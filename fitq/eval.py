@@ -1706,9 +1706,16 @@ def evaluate_checkpoint(
                 quant_h = _run_batched_embed(arch, ids, eff_bs)
             finally:
                 arch.embed_w = orig_embed_w
+            del orig_embed_w
             tensors_applied += 1
         else:
             quant_h = orig_h.clone()
+
+        if getattr(arch, "model_type", None) == "qwen3_5" and not arch.tied:
+            # These decoder layers only use hidden states and the untied head has its own weights.
+            # Release both embedding tables before the trunk and the large-vocabulary logits.
+            arch.embed_w = None
+            q_embed_w = None
 
         # Keep hidden states resident on GPU when VRAM headroom is ample (eliminating 2*L CPU<->GPU copies)
         if dev.type == "cuda":
