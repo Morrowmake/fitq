@@ -172,6 +172,33 @@ def unrotate_weight(Wr: torch.Tensor, U: RHT, V: RHT) -> torch.Tensor:
 
 def rotate_hessian(H: torch.Tensor, U: RHT) -> torch.Tensor:
     """U H U^T."""
+    n = int(H.shape[0])
+    if H.is_cuda and n >= 8192:
+        import torch
+        step = 2048
+        out_dev = H.device
+        try:
+            free_b, _ = torch.cuda.mem_get_info(H.device)
+            if free_b < n * n * 8 * 2 + (2 << 30):
+                out_dev = torch.device("cpu")
+        except Exception:
+            pass
+        out = torch.empty((n, n), dtype=torch.float64, device=out_dev)
+        for r0 in range(0, n, step):
+            r1 = min(n, r0 + step)
+            chunk = U.fwd(H[r0:r1].double())
+            out[r0:r1] = chunk.to(out_dev) if out_dev != H.device else chunk
+            del chunk
+        res = torch.empty_like(H)
+        for c0 in range(0, n, step):
+            c1 = min(n, c0 + step)
+            col_t = out[:, c0:c1].T.contiguous()
+            if out_dev != H.device:
+                col_t = col_t.to(H.device)
+            res[:, c0:c1] = U.fwd(col_t).to(H.dtype).T
+            del col_t
+        del out
+        return res
     return U.fwd(U.fwd(H.double()).T).T.to(H.dtype)
 
 

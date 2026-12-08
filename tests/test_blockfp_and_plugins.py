@@ -68,7 +68,7 @@ def test_family_and_router_plugin_discovery():
     from fitq.convert.arch import ROUTER_FUNCTIONS, register_router
 
     cp = discover_family_code_paths(force=True)
-    for expected in ("qwen35", "decoder", "qwen4x", "glimmer", "glm5n", "inkling2_loop", "inkling2_small", "ergo", "deepseek_v41"):
+    for expected in ("qwen35", "decoder", "qwen4x", "glimmer", "glm5n", "inkling2_loop", "inkling2_small", "ergo", "deepseek_v41", "hy_v4_flash"):
         assert expected in cp, f"missing registered code_path {expected!r}"
 
     # Verify custom router registration

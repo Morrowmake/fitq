@@ -116,7 +116,8 @@ PKG = Path(__file__).resolve().parent
 DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "rows_sha256",
              "labels_k",         # what a result is of (labels_k: only K > 1 records it; absent = one draw)
              "position_weights",   # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
-             "arith")              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
+             "arith",              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
+             "width_map_sha256")   # --width-map: recorded only when given; absent = all dense linears captured
 EXPERT_SUMS = ("Rg", "Ru", "Rd", "Ad")   # label-dependent expert sums (averaged over draws); gsum / n / ntok are not
 CODE_FILES = ("hout.py", "arch.py", "ckpt.py")   # + the model's code-path file (code_sha256)
 _clock = time.time              # one clock for budgets and step times (tests replace it)
@@ -895,6 +896,59 @@ class _ExpertStats:
         return d
 
 
+def _layer_skip_dense(arch, layer_idx: int, module: nn.Module, wm_groups: dict | None) -> set[str]:
+    """Dense linears in decoder layer ``layer_idx`` that ``round_dense`` will never round two-sided given ``wm_groups``.
+
+    Skips non-packed/non-optional roles (``exact_misc``, ``router``), ``onesided`` linears, optional roles absent from
+    the map, and any linear mapped to ``'8'`` (plain8), ``'6'`` (plain6), or ``'exact'``. ``layer.py`` still raises
+    ``StatsError`` if any two-sided linear is missing from ``hout`` (no silent fallback).
+    """
+    if wm_groups is None:
+        return set()
+    from fitq.convert.roles import OPTIONAL_ROLES, PACKED_ROLES
+    st = arch.st
+    pfx = arch.layer_prefix(layer_idx)
+    onesided = set(getattr(st, "onesided", ()) or ())
+    skip: set[str] = set()
+    for n, m in module.named_modules():
+        if not isinstance(m, nn.Linear):
+            continue
+        loc = n[len("layers.0."):] if n.startswith("layers.0.") else n
+        role = st.linear_role(loc, layer_idx)
+        if role not in PACKED_ROLES and role not in OPTIONAL_ROLES:
+            skip.add(n)
+            continue
+        if loc in onesided:
+            skip.add(n)
+            continue
+        unit = f"{pfx}{st.checkpoint_local(n)}"
+        w = wm_groups.get(unit)
+        if w in ("8", "6", "exact") or (role in OPTIONAL_ROLES and w is None):
+            skip.add(n)
+    return skip
+
+
+def _all_dense_skipped(arch, wm_groups: dict) -> bool:
+    """Return True iff every decoder layer has zero dense linears needing two-sided H_out under ``wm_groups``."""
+    no_grad = tuple(getattr(arch, "no_grad_linears", ()))
+    try:
+        for l in range(int(arch.n_layers)):
+            with torch.device("meta"):
+                lay = arch.new_layer(l)
+            sk = _layer_skip_dense(arch, l, lay, wm_groups)
+            need = [
+                n for n, m in lay.named_modules()
+                if isinstance(m, nn.Linear)
+                and not any(n == s or n.endswith("." + s) for s in no_grad)
+                and n not in sk
+            ]
+            if need:
+                return False
+        return True
+    except Exception:
+        return False
+
+
 class _Capture:
     """Hooks of one rebuilt block (a decoder layer, or the MTP block): dense nn.Linear output-gradient sums (names
     relative to `module`), and for a MoE `moe_layer` the routed experts' tap (input, routing) and the gradient of the
@@ -902,17 +956,19 @@ class _Capture:
     thread that runs a row's forward names it first (set_row); the tap and the MoE output gradient are kept per row."""
 
     def __init__(self, arch, module, moe_layer, prec: _Ieee, dev, what: str, init: dict | None = None,
-                 sums: str = "ieee", experts_hout: bool = True):
+                 sums: str = "ieee", experts_hout: bool = True, skip_dense: set[str] | frozenset[str] = frozenset()):
         """init: state() of the same block's capture over the earlier rows (a row-chunked build): the sums continue
         from it, in row order, as if those rows had run in this capture (same bits). sums: arithmetic of the
         statistics' products and sums (SUM_MODES, _gram_add; 'ieee' = today's). experts_hout: False skips routed-expert
-        H_out (dense / attention / shared H_out still captured identically)."""
+        H_out (dense / attention / shared H_out still captured identically). skip_dense: optional set of linear names
+        already known to be one-sided/plain/exact from --width-map."""
         self.prec, self.what, self.sums = prec, what, sums
         self.dense: dict[str, torch.Tensor] = {}
         # linears whose output reaches the loss only through an index selection (Flash-Next's QSA indexer projection:
         # bool mask from a top-k) get no gradient by design: no output statistics (rounded one-sided)
         skip = tuple(getattr(arch, "no_grad_linears", ()))
         lin = [(n, m) for n, m in module.named_modules() if isinstance(m, nn.Linear)
+               and n not in skip_dense
                and not any(n == s or n.endswith("." + s) for s in skip)]
         self.names = [n for n, _ in lin]
         self.handles = [m.register_forward_hook(self._fwd(n)) for n, m in lin]
@@ -1180,7 +1236,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
           budget_min: float | None = None, log=print, row0: int = 0, labels: int = 1, posw: dict | None = None,
           row_threads: int = 1, experts: str = "loop", row_chunk: int | None = None, chunk_dir=None,
           sums: str = "ieee", segment: int = 1, grad_dir=None, keep_draws: bool = False,
-          keep_work: bool = False) -> Path:
+          keep_work: bool = False, width_map: tuple[dict, str] | None = None) -> Path:
     """Output statistics of every decoder layer of `arch` (fitq.convert.arch.Qwen35Arch) on the token rows `ids` [rows, S]
     into out_dir (see the module docstring). text = {text_id, ids_sha256 (of the text), rows (= the rows used), and
     optionally base_ids_sha256 (of the rows used; checked)}: stored as given in the manifest, next to the sha256 of the
@@ -1261,6 +1317,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         if tuple(posw["sqrt"].shape) != (N, S) or posw["sqrt"].dtype != torch.float32:
             raise HoutError(f"position weights {tuple(posw['sqrt'].shape)} {posw['sqrt'].dtype} for token rows {(N, S)}")
         sig["position_weights"] = json.loads(json.dumps(posw["rec"]))   # unweighted builds record nothing
+    wm_groups: dict | None = None
+    wm_sha: str | None = None
+    if width_map is not None:
+        wm_groups, wm_sha = width_map
+        sig["width_map_sha256"] = wm_sha
     arith = arith_record(experts, sums)
     if arith:
         sig["arith"] = arith    # today's arithmetic records nothing (existing results stay valid)
@@ -1661,7 +1722,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         ts, w0 = _clock(), time.time()
         lay = seg_layers(list(range(top, c - 1, -1)), c - 1 if c else None)
         caps = {l: _Capture(arch, lay[l], lay[l], prec, dev, f"layer {l}", sums=sums,
-                            experts_hout=(experts != "off")) for l in range(top, c - 1, -1)}
+                            experts_hout=(experts != "off"),
+                            skip_dense=_layer_skip_dense(arch, l, lay[l], wm_groups)) for l in range(top, c - 1, -1)}
         w1 = time.time()
         src = X(c) if c else None
         gin = G(st["gpar"])
@@ -1752,6 +1814,20 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     prec = _Ieee()
     reads = _LayerReads(arch)
     try:
+        if (wm_groups is not None and experts == "off" and not mtp
+                and st["phase"] == "fwd" and st["next"] == 0 and _all_dense_skipped(arch, wm_groups)):
+            for l in range(L):
+                empty_res = {"dense": {}}
+                save(names[l], empty_res)
+                if keep_draws:
+                    for k in range(K):
+                        save(_draw_name(names[l], k), empty_res)
+            st["phase"] = HoutPhase.FINAL.value
+            st["next"] = -1
+            if K > 1:
+                st["ce_draws"] = [0.0] * K
+            _atomic_json(st_p, st)
+            log(f"hout: width map leaves 0 two-sided dense linears with --experts off (no MTP); wrote empty layer statistics")
         while st["phase"] in ("fwd", "head", "mtp", "bwd"):   # row chunk by row chunk (one pass: one chunk)
             # 1. forward ---------------------------------------------------------------------------------------------------
             while st["phase"] == "fwd":
@@ -1905,7 +1981,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     _set_experts(arch, layer, experts)
                     init = loop_in(l, min(later)) if later else carry_in(names[l], k)
                     cap = _Capture(arch, layer, layer, prec, dev, f"layer {l}", init=init, sums=sums,
-                                   experts_hout=(experts != "off"))
+                                   experts_hout=(experts != "off"),
+                                   skip_dense=_layer_skip_dense(arch, l, layer, wm_groups))
                     w1 = time.time()
                     src = X(a) if a else None
                     gin = G(st["gpar"])
@@ -2003,6 +2080,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                        signature=sig)
             if posw is not None:
                 man["position_weights"] = sig["position_weights"]
+            if wm_sha is not None:
+                man["width_map_sha256"] = wm_sha
+                man["arithmetic"] += "; plain/exact dense linears skipped per --width-map"
             if arith:
                 man["arith"] = arith
                 if "experts" in arith:
@@ -2083,6 +2163,9 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         if m.get("position_weights") != mans[0].get("position_weights"):
             raise HoutError(f"{p}: position weights {m.get('position_weights')!r} differ from the first block's "
                             f"{mans[0].get('position_weights')!r} (every block of a build takes the same weights file)")
+        if m.get("width_map_sha256") != mans[0].get("width_map_sha256"):
+            raise HoutError(f"{p}: width_map_sha256 {m.get('width_map_sha256')!r} differs from the first block's "
+                            f"{mans[0].get('width_map_sha256')!r}")
         r0 += m["rows"]
     if r0 != N:
         raise HoutError(f"blocks cover rows 0..{r0 - 1}, the text has {N}")
@@ -2188,6 +2271,8 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
         sig["position_weights"] = man["position_weights"] = mans[0]["position_weights"]
     if mans[0].get("arith"):                          # today's arithmetic: no key (as before)
         sig["arith"] = man["arith"] = mans[0]["arith"]
+    if mans[0].get("width_map_sha256") is not None:
+        sig["width_map_sha256"] = man["width_map_sha256"] = mans[0]["width_map_sha256"]
     _atomic_json(out / "manifest.json", man)
 
 
@@ -2571,6 +2656,8 @@ def main(argv=None) -> int:
                    help="with --merge: statistics files merged at once, one spawned process each (default: 4; "
                         "byte-identical output for any value; 1 = serial)")
     p.add_argument("--poll-sec", type=float, default=60.0)
+    p.add_argument("--width-map", default=None,
+                   help="optional qf-widthmap/1 JSON file: skip dense H_out capture for linears assigned plain8/plain6/exact")
     p.add_argument("--stop-file", default=None, help="with --follow: stop (exit 0, resumable) when this file exists")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
                    help="within-layer MoE expert CPU offload: auto (default) | always | never")
@@ -2640,6 +2727,10 @@ def main(argv=None) -> int:
         row0 = r0
         ids = ids[r0:r1].contiguous()
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
+    wm = None
+    if a.width_map:
+        from fitq.convert import widthmap as _wm
+        wm = _wm.load(a.width_map)
     arch = load_arch(
         a.model,
         a.device,
@@ -2658,7 +2749,7 @@ def main(argv=None) -> int:
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
         build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
               row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
-              segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work)
+              segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, width_map=wm)
     except Budget as e:
         log(str(e))
         return 3

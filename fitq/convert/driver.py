@@ -1464,7 +1464,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
         if all((parts / f"{k}.pt").exists() for k in keys + ["dense"]):
             # every part saved: only shapes are needed (round_experts loads the parts, no tap, no rounding)
             I = st.value(arch.tc, "expert_width")
-            D = st.value(arch.tc, "hidden_size")
+            D = st.value(arch.tc, "expert_hidden_size") or st.value(arch.tc, "hidden_size")
             I2 = I if st.arch.get("code_path") == "ergo" else I * 2
             ex = types.SimpleNamespace(
                 gate_up_proj=torch.empty(E, I2, D, device="meta"),
