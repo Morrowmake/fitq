@@ -520,9 +520,15 @@ def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
         if not c:
             continue
         t = tok[a0:a0 + c]
-        gu = F.linear(hidden_states[t], self.gate_up_proj[e])
+        w_gu = self.gate_up_proj[e]
+        if w_gu.dtype != hidden_states.dtype:
+            w_gu = w_gu.to(hidden_states.dtype)
+        gu = F.linear(hidden_states[t], w_gu)
         h = self._apply_gate(gu) if hasattr(self, "_apply_gate") else self.act_fn(gu.chunk(2, -1)[0]) * gu.chunk(2, -1)[1]
-        h = F.linear(h, self.down_proj[e]) * wts[a0:a0 + c, None]
+        w_dn = self.down_proj[e]
+        if w_dn.dtype != h.dtype:
+            w_dn = w_dn.to(h.dtype)
+        h = F.linear(h, w_dn) * wts[a0:a0 + c, None]
         out.index_add_(0, t, h.to(out.dtype))
         a0 += c
     return out

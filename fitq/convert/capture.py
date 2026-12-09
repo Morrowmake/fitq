@@ -98,11 +98,26 @@ class HessianHooks:
                 X = X.float() * w.to(X.device, torch.float32)[:, None]
             from fitq.convert.syrk import syrk_gram
 
-            h = syrk_gram(X)
+            # Wide (D >= 8192) BF16 Tensor Core Gram matrices can accumulate non-IEEE rounding drift exceeding
+            # 0.01 * mean_diag on ill-conditioned gated attention outputs; use exact IEEE FP32 SYRK there.
+            h = syrk_gram(X.float()) if (X.is_cuda and X.dtype != torch.float32 and X.shape[1] >= 8192) else syrk_gram(X)
             if name not in self.H:
-                self.H[name] = torch.zeros_like(h, dtype=torch.float64)
+                need_fp64_b = h.numel() * 8
+                offload_cpu = False
+                if h.is_cuda and need_fp64_b >= (512 << 20):
+                    try:
+                        free_b, _ = torch.cuda.mem_get_info(h.device)
+                        if free_b < need_fp64_b + (4 << 30):
+                            offload_cpu = True
+                    except Exception:
+                        pass
+                self.H[name] = torch.zeros(h.shape, dtype=torch.float64, device="cpu" if offload_cpu else h.device)
                 self.n[name] = 0
-            self.H[name].add_(h)
+            if self.H[name].device != h.device:
+                self.H[name].add_(h.cpu())
+            else:
+                self.H[name].add_(h)
+            del h
             self.n[name] += X.shape[0]
 
         return f

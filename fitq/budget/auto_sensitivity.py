@@ -568,6 +568,7 @@ def _rotated_standin_3d(
     rot_out: bool = True,
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
+    inplace: bool = False,
 ) -> tuple[torch.Tensor, float, float, list[float]]:
     """Batched 3D MoE rotated-basis stand-in quantization (B1 + H4).
 
@@ -575,6 +576,7 @@ def _rotated_standin_3d(
     ``err_e`` / ``norm_e`` accumulation (ONE host sync for all E experts instead of 2*E ``.item()`` syncs).
     When ``W3`` is CPU-offloaded and ``compute_dev`` is CUDA, streams chunks of ``expert_batch`` experts
     through ``compute_dev`` while keeping ``out`` on ``W3.device`` (bounded GPU VRAM).
+    When ``inplace=True``, overwrites ``W3`` slice-by-slice to avoid a second full 3D allocation in VRAM.
     Returns ``(Q_3d, total_err_sq, total_norm_sq, per_expert_rel_err)``.
     """
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
@@ -591,10 +593,19 @@ def _rotated_standin_3d(
     H_in = hadamard_matrix(b_in, dev, torch.float32) if use_rot_in else None
     H_out = hadamard_matrix(b_out, dev, torch.float32) if use_rot_out else None
 
-    out = torch.empty_like(W3)
+    out = W3 if inplace else torch.empty_like(W3)
     err_vec = torch.empty(E, dtype=torch.float64, device=dev)
     norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
     step = max(1, int(expert_batch))
+    if dev.type == "cuda":
+        # ~8 live fp32 [Be, N, K] temporaries per batch (Wf, rotations, scale/Qr, Q, squared diffs): bound them by the
+        # free VRAM so 16 GiB cards holding a whole MoE layer never OOM. Batching does not change any result.
+        try:
+            free_b, _ = torch.cuda.mem_get_info(dev)
+            per_e = N * K * 4 * 12
+            step = max(1, min(step, int(max(0, free_b - (1 << 30)) // max(1, per_e))))
+        except Exception:
+            pass
 
     for e0 in range(0, E, step):
         e1 = min(E, e0 + step)
@@ -646,11 +657,12 @@ def _rotated_standin_detail(
     chunk_rows: int = 8192,
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
+    inplace: bool = False,
 ) -> tuple[torch.Tensor, float, float, list[float] | None]:
     """Return ``(W_q, err_sq, norm_sq, per_expert_rel_err_or_None)``."""
     if W.ndim == 3:
         return _rotated_standin_3d(
-            W, bits=bits, seed=seed, rot_out=rot_out, expert_batch=expert_batch, compute_dev=compute_dev
+            W, bits=bits, seed=seed, rot_out=rot_out, expert_batch=expert_batch, compute_dev=compute_dev, inplace=inplace,
         )
     if W.ndim == 2:
         q2, err_sq, norm_sq = _rotated_standin_2d(W, bits=bits, seed=seed, rot_out=rot_out, chunk_rows=chunk_rows)
@@ -1430,10 +1442,20 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
 
 
 def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[torch.Tensor]:
-    """Save parameter originals in GPU VRAM when ample headroom exists (avoiding PCIe stalls), else CPU RAM."""
+    """Save parameter originals in GPU VRAM when ample headroom exists (avoiding PCIe stalls), else CPU RAM.
+
+    On < 32 GiB cards the probe that follows (stand-in quantization temporaries + the layer forward) needs several GiB
+    beyond the saved copy, so originals stay in VRAM only if >= 8 GiB remain free afterwards."""
     if dev.type == "cuda":
         p_bytes = sum(int(p.numel()) * int(p.element_size()) for p in params)
-        if p_bytes <= _vram_budget_bytes(dev, reserve_gib=4.0):
+        reserve = 4.0
+        try:
+            _f, total_b = torch.cuda.mem_get_info(dev)
+            if int(total_b) < (32 << 30):
+                reserve = 8.0
+        except Exception:
+            pass
+        if p_bytes <= _vram_budget_bytes(dev, reserve_gib=reserve):
             return [p.data.detach().clone() for p in params]
     return [p.data.detach().cpu().clone() for p in params]
 
@@ -2894,7 +2916,7 @@ def run_auto_sensitivity(
                             del y_c
                             for jk in [k for k in list(chunk_hist) if ex_last_use.get(k, -1) <= app_idx]:
                                 chunk_hist.pop(jk, None)
-                            _free_mem(dev)
+                            _free_mem(dev, force=True)
                     finally:
                         chunk_hist.clear()
                 else:
@@ -2914,7 +2936,7 @@ def run_auto_sensitivity(
                                 del layer_mod
                             h_c = y_c
                             del y_c
-                            _free_mem(dev)
+                            _free_mem(dev, force=True)
                     finally:
                         h_c = None
 
@@ -3071,9 +3093,10 @@ def run_auto_sensitivity(
                             del cached_q
                             continue
                     q_w, _e, _n, _pe = _rotated_standin_detail(
-                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
+                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev, inplace=True,
                     )
-                    p.data.copy_(q_w)
+                    if q_w.data_ptr() != p.data.data_ptr():
+                        p.data.copy_(q_w)
                     if store_in_qcache and q_cache is not None:
                         q_cache.put(pid, q_w)
                     del q_w
@@ -3267,9 +3290,10 @@ def run_auto_sensitivity(
                                 u_seed = _unit_seed(u.uid, seed)
                                 for idx_p, p in enumerate(params):
                                     q_w, err_sq, norm_sq, per_exp_err = _rotated_standin_detail(
-                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
+                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev, inplace=True,
                                     )
-                                    p.data.copy_(q_w)
+                                    if q_w.data_ptr() != p.data.data_ptr():
+                                        p.data.copy_(q_w)
                                     if q_cache is not None and not is_last_keep:
                                         q_cache.put(id(p), q_w)
                                     if is_last_keep:
@@ -3391,8 +3415,15 @@ def run_auto_sensitivity(
                     else:
                         del h_cur_cpu
                         h_cur_cpu = h_out_cpu
+                    # Drop every loop local that can still reference this layer's parameters / module (param lists,
+                    # saved originals, memo / quant caches): otherwise the old layer stays alive while the next one is
+                    # built (two ~8 GB MoE layers on a 16 GiB card).
+                    matched_by_uid = params = p = saved = attn_memo = q_cache = None
+                    probe_order = units_to_probe = mlp_params_all = saved_mlp = single_unit_y_q = None
                     del layer_mod
-                _free_mem(dev)
+                # layer modules sit in reference cycles (patched forwards bound to their own module): always collect
+                # before the next layer is built, or two layers can coexist on a 16 GiB card
+                _free_mem(dev, force=True)
 
             if h_extra_cpu is not None:
                 del h_extra_cpu
@@ -3483,7 +3514,7 @@ def run_auto_sensitivity(
                             )
                         del y_clean
                     del layer_mod
-                    _free_mem(dev)
+                    _free_mem(dev, force=True)
 
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
                     _run_extra_routing_pass(extra_route_ids, extra_route_domains)
@@ -3600,9 +3631,10 @@ def run_auto_sensitivity(
                             u_seed = _unit_seed(u.uid, seed)
                             for idx_p, p in enumerate(params):
                                 q_w, err_sq, norm_sq, per_exp_err = _rotated_standin_detail(
-                                    p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev,
+                                    p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, compute_dev=dev, inplace=True,
                                 )
-                                p.data.copy_(q_w)
+                                if q_w.data_ptr() != p.data.data_ptr():
+                                    p.data.copy_(q_w)
                                 if q_cache is not None and not is_last_keep:
                                     q_cache.put(id(p), q_w)
                                 if is_last_keep:
@@ -3758,7 +3790,7 @@ def run_auto_sensitivity(
                             attn_memo.clear()
 
                     del layer_mod, y0_by_app, y0_norms_by_app
-                _free_mem(dev)
+                _free_mem(dev, force=True)
 
             # Live Bug #1: ONE single fused downstream sweep over app = min_start+1 .. len(sched)-1!
             # Every downstream layer application is built AT MOST ONCE across all assigned direct + anchor streams!
@@ -3796,9 +3828,10 @@ def run_auto_sensitivity(
                                 u_seed_s = _unit_seed(u_s.uid, seed)
                                 for idx_p, p in enumerate(params_s):
                                     q_w, _e, _n, _pe = _rotated_standin_detail(
-                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed_s + idx_p * 17, rot_out=True, compute_dev=dev,
+                                        p.data, bits=TRUNK_PROBE_BITS, seed=u_seed_s + idx_p * 17, rot_out=True, compute_dev=dev, inplace=True,
                                     )
-                                    p.data.copy_(q_w)
+                                    if q_w.data_ptr() != p.data.data_ptr():
+                                        p.data.copy_(q_w)
                                     del q_w
                                 ov_h = _OverlayHist(hist_store, st_s["overrides"], _load_stream_slice)
                                 nxt_h = _run_layer_batched(lm2, l2, ov_h, app2, record_routes=False)

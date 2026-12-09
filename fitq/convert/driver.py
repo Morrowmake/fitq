@@ -1464,7 +1464,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
         if all((parts / f"{k}.pt").exists() for k in keys + ["dense"]):
             # every part saved: only shapes are needed (round_experts loads the parts, no tap, no rounding)
             I = st.value(arch.tc, "expert_width")
-            D = st.value(arch.tc, "hidden_size")
+            D = st.value(arch.tc, "expert_hidden_size") or st.value(arch.tc, "hidden_size")
             I2 = I if st.arch.get("code_path") == "ergo" else I * 2
             ex = types.SimpleNamespace(
                 gate_up_proj=torch.empty(E, I2, D, device="meta"),
@@ -1616,7 +1616,12 @@ def main(argv=None, *, hout_legacy: str | None = None):
             hres = load_dense_task(cap / f"{name}.dense.pt")
             if hres is not None:                                      # else: the layer was assembled meanwhile
                 t = time.time()
-                blk = _w_get_layer(l) if a.worker else arch.build_layer(l)
+                build_dense = getattr(arch, "build_dense_rounding_layer", None)
+                if build_dense is not None and not up_on:
+                    _w_clear_layer()
+                    blk = build_dense(l)
+                else:
+                    blk = _w_get_layer(l) if a.worker else arch.build_layer(l)
                 try:
                     hl = hsrc.layer(l) if hsrc is not None else {"dense": None, "experts": None}
                 except InputError:
@@ -1626,6 +1631,7 @@ def main(argv=None, *, hout_legacy: str | None = None):
                 with clock.phase("rounding"):
                     store.before()
                     dp = dense_part(blk, l, hres, hl["dense"], dataclasses.replace(ctx, signs_done=set()))
+                del blk
                 task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
                 tt = store.dir / f"dense.task.json.{os.getpid()}.tmp"
                 tt.write_text(json.dumps(task))

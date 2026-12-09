@@ -627,6 +627,7 @@ def _build_hout_waves_plan(
     has_history: bool = False,
     carry_mult: int | None = None,
     segment: int = 1,
+    width_map: str | None = None,
     free_bytes_override: int | None = None,
     defer_disk_error: bool = False,
     offload_argv: list[str] | None = None,
@@ -714,6 +715,8 @@ def _build_hout_waves_plan(
                 s_argv += ["--model-settings", model_settings]
             if offload_argv:
                 s_argv += list(offload_argv)
+            if width_map:
+                s_argv += ["--width-map", str(width_map)]
             sh_spec: dict = {
                 "gpu": gid,
                 "row_range": f"{r0}:{r1}",
@@ -763,6 +766,7 @@ def _build_hout_waves_plan(
             "is_looped": bool(is_looped),
             "model_settings": model_settings,
             "offload_argv": list(offload_argv or ()),
+            "width_map": width_map,
         },
     }
 
@@ -772,9 +776,34 @@ def _compute_moe_tap_chunk(n_experts: int, n_gpus: int) -> int:
     return max(16, min(64, ((int(n_experts) // max(1, 2 * int(n_gpus))) // 16) * 16))
 
 
-def _compute_calib_bs(seq_len: int) -> int:
-    """R9: Token-budget-safe ``--calib-bs`` so ``--seq-len > 4096`` never crashes driver.py."""
-    return min(8, max(1, 32768 // max(1, int(seq_len))))
+def _compute_calib_bs(
+    seq_len: int,
+    *,
+    n_layers: int = 0,
+    total_params: int = 0,
+    gpus: list[str] | None = None,
+    stage_device: str = "auto",
+) -> int:
+    """R9: Token-budget-safe ``--calib-bs`` (also bounded on <=20 GiB GPUs for >5 GB/layer MoE checkpoints)."""
+    bs = min(8, max(1, 32768 // max(1, int(seq_len))))
+    if bs > 4 and n_layers > 0 and total_params > 0:
+        layer_bytes = (int(total_params) * 2) // int(n_layers)
+        if layer_bytes > (5 << 30):
+            want_cuda = bool(gpus) or str(stage_device).startswith("cuda") or str(stage_device) == "auto"
+            if want_cuda:
+                smi = _query_nvidia_smi_gpus()
+                if smi:
+                    sel = [str(g) for g in (gpus or ()) if str(g) in smi]
+                    if not sel:
+                        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+                        if cvd is not None:
+                            sel = [t.strip() for t in cvd.split(",") if t.strip() in smi]
+                    if not sel:
+                        sel = [sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)[0]]
+                    min_free = min(smi[gid][0] for gid in sel)
+                    if min_free < (20 << 30):
+                        bs = 4
+    return bs
 
 
 def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
@@ -1258,6 +1287,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             hout_argv += ["--model-settings", opts["model_settings"]]
         if offload_argv:
             hout_argv += offload_argv
+        if effective_width_map:
+            hout_argv += ["--width-map", str(effective_width_map)]
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         defer_hout_disk = (not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file()
         mg_hout = _build_hout_waves_plan(
@@ -1280,6 +1311,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             has_history=has_history,
             carry_mult=carry_mult,
             segment=est_hout_seg,
+            width_map=effective_width_map,
             defer_disk_error=defer_hout_disk,
             offload_argv=offload_argv,
         )
@@ -1303,7 +1335,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     )
     conv_out = out_dir
     conv_work = work_dir
-    eff_calib_bs = _compute_calib_bs(eff_seq_len)
+    eff_calib_bs = _compute_calib_bs(
+        eff_seq_len,
+        n_layers=n_layers_i,
+        total_params=int(total_params or 0),
+        gpus=gpus,
+        stage_device=stage_device,
+    )
     conv_argv = [
         "--model", str(model_dir),
         "--text", str(effective_text_dir),
@@ -1784,6 +1822,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
                 carry_mult=wpp.get("carry_mult"),
                 segment=int(wpp.get("segment", 1)),
                 offload_argv=list(wpp.get("offload_argv") or ()),
+                width_map=wpp.get("width_map"),
             )
             if rebuilt is None:
                 st.pop("multi_gpu", None)
@@ -2076,6 +2115,12 @@ def _run_parallel_shard_merge(
                 f"[fitq quantize] cleaned up {removed} merged hout shard dir(s) after verifying {merge_out_dir / 'manifest.json'}",
                 flush=True,
             )
+    # The shared sensitivity clean cache (every layer's FP32 hidden states: ~70 GB on a 42-layer 3072x4-wide model)
+    # is only read by the shards; drop it once the merged sensitivity.json exists.
+    if merge_rc == 0 and not is_hout and clean_cache_dir and merge_out_dir is not None \
+            and (merge_out_dir / "sensitivity.json").is_file() and Path(clean_cache_dir).is_dir():
+        shutil.rmtree(clean_cache_dir, ignore_errors=True)
+        print(f"[fitq quantize] removed sensitivity clean cache {clean_cache_dir} after merge", flush=True)
     return merge_rc
 
 

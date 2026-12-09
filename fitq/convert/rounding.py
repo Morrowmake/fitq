@@ -339,6 +339,7 @@ def _ldlq_steps(
             W1[:, j + d:] -= e @ U1[j:j + d, j + d:]
             E1[:, j:j + d] = e
         W[:, i2:] -= E1 @ U[i1:i2, i2:]
+    del U, Ubinv, W
     if W_ref is not None:
         Q = refit_fn(W_ref, H, Q)
     return Q
@@ -363,9 +364,20 @@ def proxy_error(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) -> float:
     h_scale = math.ldexp(1.0, -math.frexp(h_max)[1])
     Ws = Wf * w_scale
     dWs = dW * w_scale
-    Hs = Hf * h_scale
-    num = ((dWs @ Hs).double() * dWs.double()).sum()
-    den = ((Ws @ Hs).double() * Ws.double()).sum()
+    if Wf.numel() >= 16_000_000:
+        dWH = (dWs @ Hf) * h_scale
+        WH = (Ws @ Hf) * h_scale
+        num = torch.zeros((), dtype=torch.float64, device=W.device)
+        den = torch.zeros((), dtype=torch.float64, device=W.device)
+        for r0 in range(0, Wf.shape[0], 1024):
+            r1 = min(Wf.shape[0], r0 + 1024)
+            num += (dWH[r0:r1].double() * dWs[r0:r1].double()).sum()
+            den += (WH[r0:r1].double() * Ws[r0:r1].double()).sum()
+        del dWH, WH
+    else:
+        Hs = Hf * h_scale
+        num = ((dWs @ Hs).double() * dWs.double()).sum()
+        den = ((Ws @ Hs).double() * Ws.double()).sum()
     if float(den.item()) <= 0.0:
         return 0.0 if float(num.item()) <= 0.0 else float("inf")
     return float((num / den).item())

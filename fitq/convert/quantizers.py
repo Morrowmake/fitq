@@ -118,11 +118,22 @@ class Plain8Quantizer(Quantizer):
             return Q
         Wf = W.float()
         Hf = H.to(device=W.device, dtype=torch.float32)
-        Hf = 0.5 * (Hf + Hf.T)
         q = self._u8.to(device=W.device, dtype=torch.float32) - self.z
-        qH = q @ Hf
-        num = (qH.double() * Wf.double()).sum(dim=1, keepdim=True)
-        den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
+        qH = 0.5 * (q @ Hf + q @ Hf.T)
+        del Hf
+        if Wf.numel() >= 16_000_000:
+            num = torch.empty((Wf.shape[0], 1), dtype=torch.float64, device=W.device)
+            den = torch.empty((Wf.shape[0], 1), dtype=torch.float64, device=W.device)
+            for r0 in range(0, Wf.shape[0], 1024):
+                r1 = min(Wf.shape[0], r0 + 1024)
+                qh_d = qH[r0:r1].double()
+                num[r0:r1] = (qh_d * Wf[r0:r1].double()).sum(dim=1, keepdim=True)
+                den[r0:r1] = (qh_d * q[r0:r1].double()).sum(dim=1, keepdim=True)
+                del qh_d
+        else:
+            num = (qH.double() * Wf.double()).sum(dim=1, keepdim=True)
+            den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
+        del qH, Wf
         s_old = self.s.to(device=W.device, dtype=torch.float32)
         valid = (den > 0) & (num > 0)
         s_cand = fp16_round(torch.where(valid, (num / den.clamp_min(1e-30)).float(), s_old))
