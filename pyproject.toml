@@ -25,6 +25,13 @@ cuda = [
     "ninja",
     "xxhash>=3.0",
 ]
+mps = [
+    "torch>=2.3",
+    "safetensors>=0.4",
+    "transformers>=4.45,<6",
+    "datasets>=2.18",
+    "xxhash>=3.0",
+]
 dev = [
     "pytest>=8.0",
 ]
@@ -48,7 +55,7 @@ include = [
 
 [tool.setuptools.package-data]
 "fitq.format" = ["models/*.json", "specs/*.json"]
-"fitq.convert" = ["enc/*.cu", "enc/*.cuh"]
+"fitq.convert" = ["enc/*.cu", "enc/*.cuh", "enc/metal/*.metal", "enc/metal/*.mm"]
 "fitq.budget" = ["presets/*.json"]
 "fitq.text" = ["*.jsonl.gz", "*.json", "*.md"]
 

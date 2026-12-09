@@ -17,6 +17,7 @@ import threading
 
 import torch
 
+from fitq.convert.enc import metal as _metal
 from fitq.convert.runtime.build import load
 from fitq.convert.runtime.compat import max_smem_optin
 
@@ -35,9 +36,23 @@ _ENCODE_TLS = threading.local()
 _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
 
 
+def _use_metal_backend(dev: torch.device | None = None) -> bool:
+    """True when encoding should dispatch to the Apple Silicon Metal backend."""
+    if dev is not None:
+        return dev.type == "mps"
+    return (not torch.cuda.is_available()) and _metal.is_mps_available()
+
+
+def _load_enc(name: str, dev: torch.device | None = None):
+    """Load encoder extension ``name`` for CUDA or Apple Silicon Metal based on tensor/host device."""
+    if _use_metal_backend(dev):
+        return _metal.load_metal(name)
+    return load(name)
+
+
 def clear_workspaces() -> int:
-    """Release persistent per-stream CUDA spill buffers on any already-loaded encoder extensions
-    (``hx_pmfast32``, ``hx_pmsplit``). Guarded with ``hasattr``; never builds or imports new extensions."""
+    """Release persistent per-stream spill buffers on any already-loaded encoder extensions
+    (``hx_pmfast32``, ``hx_pmsplit``, and Metal equivalents). Guarded with ``hasattr``; never builds or imports new extensions."""
     from fitq.convert.runtime import build as _build
 
     cleared = 0
@@ -47,6 +62,7 @@ def clear_workspaces() -> int:
         if hasattr(ext, "clear_workspace") and callable(ext.clear_workspace):
             ext.clear_workspace()
             cleared += 1
+    cleared += _metal.clear_workspaces()
     return cleared
 
 
@@ -393,8 +409,23 @@ class PMCode:
         return torch.cat([X, X.new_full(X.shape[:-1] + (4 - self.V,), self.xpad)], -1).contiguous()
 
     def fast32_ok(self) -> bool:
-        """pmfast32.cu covers: hash codes whose state product splits into group + symbol shares, and modes 4 / 5;
-        kS >= 8, mode 4 also kS 7"""
+        """pmfast32 covers: hash codes whose state product splits into group + symbol shares, and modes 4 / 5;
+        kS >= 8, mode 4 also kS 7 (Metal pmfast32_mps covers mode 5 / L=32 / kS>=8 SyAv codes)."""
+        if _use_metal_backend():
+            return (
+                self.mode == 5
+                and self.L == 32
+                and self.kS >= 8
+                and self.esh == 0
+                and self.oadd in (0, self.kS)
+                and self.L - self.kS <= 24
+                and self.L - 2 * self.kS <= 12
+                and float(256 * self.centre).is_integer()
+                and int(self.fv[2]) == 0
+                and int(self.fv[4]) == 0
+                and (int(self.fv[5]) & 31) == 0
+                and ((int(self.fv[5]) >> 8) & 1) == 1
+            )
         R1 = (1 << self.kS) - 1
         m3 = self.mode in (4, 5)   # value modes that see the whole state (the kernel sets em itself)
         return (self.esh == 0 and ((self.em & R1) == R1 or m3) and self.oadd in (0, self.kS)
@@ -433,12 +464,14 @@ class PMCode:
         )
 
     def fast32_max(self) -> int:
-        """the largest keep pmfast32 runs: 4096 for mode 4 with the L3 table and a compact layout (u16
-        groups, LG <= 16, LB <= 8; or u32 groups and 17-bit u, LG 17, LB <= 10); 2048 for syav_fast-eligible
-        FITQ 1.0 SyAv codes (t2/t2p5/t3, ~78 KiB SMEM at K=2048) on >= 80 KiB opt-in SMEM GPUs (including 99 KiB
-        consumer GPUs sm_86/sm_89/sm_120); else 2048 on >= 115 KiB opt-in SMEM GPUs (sm_80/sm_90) or 1024 on
-        smaller opt-in SMEM GPUs (legacy K=2048 plain layout needs ~104-112 KiB, so K=2048 routes cleanly and
-        bit-identically to pm_viterbi)."""
+        """the largest keep pmfast32 runs: 512 on Apple Silicon Metal (larger keeps route bit-identically to
+        pm_viterbi); 4096 for CUDA mode 4 with the L3 table and a compact layout (u16 groups, LG <= 16, LB <= 8;
+        or u32 groups and 17-bit u, LG 17, LB <= 10); 2048 for syav_fast-eligible FITQ 1.0 SyAv codes (t2/t2p5/t3,
+        ~78 KiB SMEM at K=2048) on >= 80 KiB opt-in SMEM GPUs (including 99 KiB consumer GPUs sm_86/sm_89/sm_120);
+        else 2048 on >= 115 KiB opt-in SMEM GPUs (sm_80/sm_90) or 1024 on smaller opt-in SMEM GPUs (legacy K=2048
+        plain layout needs ~104-112 KiB, so K=2048 routes cleanly and bit-identically to pm_viterbi)."""
+        if _use_metal_backend():
+            return 512
         LB = self.LG - self.kS
         cw = (self.LG <= 16 and LB <= 8) or (self.LG == 17 and LB <= 10)
         if self.tab4_ok() and cw:
@@ -499,14 +532,15 @@ class PMCode:
             assert par0 % 2 == 0, "free start needs an even first step"
         kern = self.pass_kernel(K)
         if kern in ("pmsplit", "pmsplit_ref"):
-            ext = load("hx_pmsplit")
+            ext = _load_enc("hx_pmsplit", X.device)
             fn = ext.encode_pass_ref if kern == "pmsplit_ref" else ext.encode_pass
             return fn(X, cs, ce, self.L, self.kS_c, self.f_bits, self.is_q2, self.sc, self.delta, K, par0,
                       self.fv, self.centre, self.unit)
         if kern == "pmfast32":
-            st, status = load("hx_pmfast32").encode_pass(X, cs, ce, self.L, self.kS, K, par0, self.C0, self.C1,
-                                                         self.em, self.esh, self.oadd | ((self.oam & M32) << 8),
-                                                         self.XR, self.xre, self.x17, self.centre, self.unit, self.fv)
+            st, status = _load_enc("hx_pmfast32", X.device).encode_pass(
+                X, cs, ce, self.L, self.kS, K, par0, self.C0, self.C1,
+                self.em, self.esh, self.oadd | ((self.oam & M32) << 8),
+                self.XR, self.xre, self.x17, self.centre, self.unit, self.fv)
             return self._trunc_rerun(X, cs, ce, K, par0, st, status)
         return self._forward_generic(X, cs, ce, K, par0)
 
@@ -539,8 +573,8 @@ class PMCode:
 
     def _forward_generic(self, X, cs, ce, K, par0):
         """pm_viterbi's pass + backtrack -> (states [B, n] int64, status [B] int32)"""
-        gl, gp, status, _ = load("hx_pmvit").forward(X.float().contiguous(), cs, ce, self.L, self.kS, K, par0,
-                                                     *self._args(), self.centre, self.unit, 4.0)
+        gl, gp, status, _ = _load_enc("hx_pmvit", X.device).forward(X.float().contiguous(), cs, ce, self.L, self.kS, K, par0,
+                                                                    *self._args(), self.centre, self.unit, 4.0)
         return self._backtrack(gl, gp, cs, X.shape[1]), status
 
     def _backtrack(self, gl, gp, cs, n):
@@ -577,21 +611,24 @@ class PMCode:
         g32 = g.to(torch.int32).contiguous()
         e0 = torch.empty(0, dtype=torch.int32, device=X.device)
         if plan.startswith("pmfast32"):
-            gl, gp, status, gc = load("hx_pmfast32").encode_raw(Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K,
-                                                                par0, self.C0, self.C1, self.em, self.esh,
-                                                                self.oadd | ((self.oam & M32) << 8), self.XR,
-                                                                self.xre, self.x17, self.centre, self.unit, self.fv)
+            gl, gp, status, gc = _load_enc("hx_pmfast32", X.device).encode_raw(
+                Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K,
+                par0, self.C0, self.C1, self.em, self.esh,
+                self.oadd | ((self.oam & M32) << 8), self.XR,
+                self.xre, self.x17, self.centre, self.unit, self.fv)
             i = self._trunc_rows(status, "widened closure")   # as _trunc_rerun (same raw outputs)
             if i is not None:
-                gl[i], gp[i], status[i], gc[i] = load("hx_pmvit").forward(
+                gl[i], gp[i], status[i], gc[i] = _load_enc("hx_pmvit", X.device).forward(
                     Xf[i, :T].contiguous(), g32[i].contiguous(), e0, self.L, self.kS, K, par0, *self._args(),
                     self.centre, self.unit, 4.0)
         else:
-            gl, gp, status, gc = load("hx_pmvit").forward(Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K, par0,
-                                                          *self._args(), self.centre, self.unit, 4.0)
+            gl, gp, status, gc = _load_enc("hx_pmvit", X.device).forward(
+                Xf[:, :T].contiguous(), g32, e0, self.L, self.kS, K, par0,
+                *self._args(), self.centre, self.unit, 4.0)
         _check_status(status, f"{self.name} widened closure, kernel part")
-        st, s2 = load("hx_pmvit").close_widen(Xf, g32, gl, gp, gc, self.L, self.kS, K, par0, *self._args(),
-                                              self.centre, self.unit)
+        st, s2 = _load_enc("hx_pmvit", X.device).close_widen(
+            Xf, g32, gl, gp, gc, self.L, self.kS, K, par0, *self._args(),
+            self.centre, self.unit)
         if bool((s2 != 0).any()):
             raise KernelStatusError(f"{self.name} widened closure: no finite path ends in the start group")
         return st, s2
@@ -608,7 +645,7 @@ class PMCode:
         assert T >= 1, "sequence too short for the closure"
         Xf = X.float().contiguous()
         e0 = torch.empty(0, dtype=torch.int32, device=dev)
-        ext = load("hx_pmvit")
+        ext = _load_enc("hx_pmvit", dev)
         gl, gp, status, gc = ext.forward(Xf[:, :T].contiguous(), g.to(torch.int32).contiguous(), e0, self.L, kS, K,
                                          par0, *self._args(), self.centre, self.unit, 4.0)
         _check_status(status, f"{self.name} widened closure, kernel part")
@@ -820,15 +857,16 @@ class PMCode:
 
     def qbytes(self, st, par0=0):
         if self.is_split:
-            if st.is_cuda:
-                return load("hx_pmsplit").decode(st.contiguous(), par0, self.is_q2, self.sc, self.delta, self.fv).long()
+            if st.is_cuda or st.is_mps:
+                return _load_enc("hx_pmsplit", st.device).decode(
+                    st.contiguous(), par0, self.is_q2, self.sc, self.delta, self.fv).long()
             n = st.shape[-1]
             out = torch.empty(*st.shape, 4, dtype=torch.long, device=st.device)
             for ph in range(4):
                 idx = torch.arange(ph, n, 4, device=st.device)
                 out[..., idx, :] = qbytes_ref(st[..., idx], (ph + par0) & 3, self)
             return out
-        return load("hx_pmvit").decode(st.contiguous(), par0, *self._args()).long()[..., :self.V]
+        return _load_enc("hx_pmvit", st.device).decode(st.contiguous(), par0, *self._args()).long()[..., :self.V]
 
     def decode(self, st, par0=0):
         return (self.qbytes(st, par0).float() - self.centre) * self.unit
@@ -939,6 +977,13 @@ def beam_ref(code, X, K, start=None, end=None, par0=0):
     """float64 dense-group reference of the kernel's rule (top-K successor groups by (cost, u), end forced reachable
     at n - 2); returns (states, cost). Memory 2^LG per sequence per step: fine for LG <= 20 and a few sequences."""
     B, n, _ = X.shape
+    orig_dev = X.device
+    if orig_dev.type == "mps":
+        X = X.cpu()
+        if start is not None:
+            start = start.cpu()
+        if end is not None:
+            end = end.cpu()
     dev = X.device
     kS, LG = code.kS, code.LG
     NG, R = 1 << LG, 1 << kS
@@ -994,11 +1039,13 @@ def beam_ref(code, X, K, start=None, end=None, par0=0):
             states[b, t] = ((g << kS) | (us[t] & (R - 1))) & code.maskL
             g = us[t]
         costs[b] = float(Mk[0])
-    return states, costs
+    return states.to(orig_dev), costs.to(orig_dev if orig_dev.type != "mps" else "cpu")
 
 
 def path_cost(code, X, st, par0=0):
     n = X.shape[1]
     pm = code.phases - 1   # mode 5: the step phase t mod 4 (kernel-review 13-11, b2396c0)
-    v = torch.stack([values_ref(st[:, t], (t + par0) & pm, code) for t in range(n)], 1)
-    return ((X.double() - v[..., :X.shape[-1]]) ** 2).sum((1, 2))
+    x_ref = X.cpu() if X.is_mps else X
+    st_ref = st.cpu() if st.is_mps else st
+    v = torch.stack([values_ref(st_ref[:, t], (t + par0) & pm, code) for t in range(n)], 1)
+    return ((x_ref.double() - v[..., :x_ref.shape[-1]]) ** 2).sum((1, 2))

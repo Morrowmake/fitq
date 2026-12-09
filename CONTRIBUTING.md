@@ -13,7 +13,7 @@ Thank you for contributing to **FITQ**! This repository contains the open FITQ c
 | [`reader2/`](reader2/) | Independent Python + NumPy reader written strictly from `FORMAT.md` |
 | [`fitq/format/`](fitq/format/) | Container I/O (`header.py`, `writer.py`, `reader.py`, facade `container.py`), Hadamard rotations, trellis code specs (`t2`–`t6`), source-format decoders (`blockfp.py`), and model profiles (`models/*.json`) |
 | [`fitq/convert/families/`](fitq/convert/families/) | **Model-family plugins** (`@register_family`, `@register_router`) — auto-discovered with zero core edits |
-| [`fitq/convert/enc/`](fitq/convert/enc/) | Multi-arch CUDA trellis Viterbi search kernels (`pmfast32.cu`, `pmsplit.cu`, `pm_viterbi.cu`) |
+| [`fitq/convert/enc/`](fitq/convert/enc/) | Multi-arch CUDA trellis Viterbi search kernels (`pmfast32.cu`, `pmsplit.cu`, `pm_viterbi.cu`) and Apple Silicon Metal MPS backend (`metal/`) |
 | [`fitq/convert/`](fitq/convert/) | Streaming layer-by-layer driver (`driver.py`), CLI/recipe parsing (`cli_args.py`), container assembly (`assembly.py`), worker/stream runtime (`runtime/workers.py`), backward output-sensitivity statistics (`hout.py`, `H_out`), block error-feedback LDLQ rounding (`rounding.py`, `layer.py`), and checkpoint loader (`ckpt.py`) |
 | [`fitq/budget/`](fitq/budget/) | Unified mixed-width allocator (`automap.py`, `solve.py`, `rules.py`, `memory.py`, `auto_sensitivity.py`, `tools/perexpert.py`) |
 | [`fitq/eval.py`](fitq/eval.py) | Streaming held-out evaluation (forward KL, top-1/top-5 agreement, high-confidence token flips, perplexity) |
@@ -86,6 +86,12 @@ All tests in `tests/` run cleanly from the repository root on CPU (GPU-only kern
 ### 3. CUDA Kernel Bit-Exactness Proofs (NVIDIA `sm_80+` GPU)
 ```bash
 pytest tests/test_pmfast32_fast.py tests/test_pmsplit_fast.py -v
+```
+
+### 4. Apple Silicon Metal Kernel Bit-Exactness Proofs (macOS `arm64` MPS)
+```bash
+python -m fitq.convert.enc.metal.build
+pytest tests/test_metal_enc.py -v
 ```
 
 ---
