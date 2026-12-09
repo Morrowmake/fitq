@@ -825,6 +825,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         )
     if a.calib_rows is not None and int(a.calib_rows) < 1:
         raise QuantizeError(f"--calib-rows must be >= 1, got {a.calib_rows}")
+    calib_bs = getattr(a, "calib_bs", None)
+    if calib_bs is not None and calib_bs < 1:
+        raise QuantizeError(f"--calib-bs must be >= 1, got {calib_bs}")
     if getattr(a, "coverage_rows", None) is not None and int(a.coverage_rows) < 0:
         raise QuantizeError(f"--coverage-rows must be >= 0, got {a.coverage_rows}")
     if int(a.seq_len) < 16:
@@ -1304,6 +1307,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     conv_out = out_dir
     conv_work = work_dir
     eff_calib_bs = _compute_calib_bs(eff_seq_len)
+    if calib_bs is not None:
+        eff_calib_bs = min(eff_calib_bs, calib_bs)
     conv_argv = [
         "--model", str(model_dir),
         "--text", str(effective_text_dir),
@@ -1566,6 +1571,8 @@ def parser() -> argparse.ArgumentParser:
                         help="GPUs to convert on: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
     g_exec.add_argument("--calib-rows", type=int, default=None,
                         help="Base calibration rows to pack from plain text (default: auto — 256 dense max [default], 128 dense standard/fast & MoE)")
+    g_exec.add_argument("--calib-bs", type=int, default=None,
+                        help="Upper limit on rows per conversion forward batch (default: automatic sizing)")
     g_exec.add_argument("--coverage-rows", type=int, default=None,
                         help="Extra MoE coverage pool rows to pack from plain text (default: auto-sized from expert count)")
     g_exec.add_argument("--seq-len", type=int, default=2048, help="Sequence length per packed calibration row (default: 2048)")
