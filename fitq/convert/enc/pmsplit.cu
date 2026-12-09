@@ -29,7 +29,6 @@
 #define QINF __int_as_float(0x7f800000)
 
 constexpr int NT = 512;
-constexpr int NW = NT / 32;
 constexpr int NBIN = 256;
 constexpr int DEFAULT_SPN = 16384;
 
@@ -53,36 +52,36 @@ struct SplitArgs {
 //   - BUF = 2048 at K <= 512 (3 blocks/SM) and IS_Q2 K <= 1024 (3 blocks/SM); 4096 at Q3 K = 1024 (2 blocks/SM)
 constexpr float DEFAULT_TMUL = 2.00f;
 
-// All fixed-size shared arrays packed at compile-time offset 0 of smem_raw (eliminates ~16 pointer registers!)
-// symK + e0s + e0lb = 4096 B contiguous region, reused as bin_off/bin_cnt/bin_cur during Step 2 and Step 4!
+// All fixed-size shared arrays packed at compile-time offset 0 of smem_raw (eliminates ~16 pointer registers!).
+// Compact layout (3520 B vs 6976 B) enables 3 blocks/SM occupancy at K <= 512 on 99 KiB GPUs (sm_86/89/120).
 struct alignas(16) FixedSmem {
   float tab_err[256];      // 1024 B (offset 0)
-  uint2 symK[256];         // 2048 B (.x = sym*K0p, .y = sym*K1p; LDS.64 for Q3, LDS.32 for Q2!)
-  float e0s[256];          // 1024 B
-  float e0lb[256];         // 1024 B
-  uint16_t ro[256];        //  512 B
-  int hist[NBIN];          // 1024 B
-  int sci[64];             //  256 B
+  float e0s[256];          // 1024 B (reused as bin_cnt during Step 2 & Step 4)
+  uint8_t ro[256];         //  256 B
+  int hist[NBIN];          // 1024 B (reused as bin_cur during Step 2 & Step 4)
+  int sci[32];             //  128 B
   float scf[16];           //   64 B
-};                         // Total: 6976 B (16-byte aligned)
+};                         // Total: 3520 B (16-byte aligned)
 
 static_assert((sizeof(FixedSmem) & 15) == 0, "FixedSmem must be 16-byte aligned");
 
 struct SplitLay {
-  int xs, bG, bM, sbk, sst, mem, j_slot, slotA, slotB, buf;
+  int bG, bM, sbk, sst, mem, j_slot, slotA, slotB, buf;
   int total;
   __host__ __device__ static int up(int o) { return (o + 15) & ~15; }
   __host__ __device__ SplitLay(int K, int n, int buf_smem, int is_q2, int kS_c) {
+    (void)n;
     const int sbk_elem = (kS_c == 8) ? 2 : 4;  // L<=32, kS_c==8 => LB<=16 (fits u16 cleanly!)
+    const int bG_n = (K < 512) ? 512 : K;      // >= 2048 B so dead bG holds symK[256] (2048 B) & bin_off[256]
+    const int slotA_n = (K < 256) ? 256 : K;   // >= 1024 B so Step-2 radix bin_off[256] is always in-bounds
     int o = (int)sizeof(FixedSmem);
-    xs     = o; o = up(o + n * 4 * 4);
-    bG     = o; o = up(o + K * 4);
+    bG     = o; o = up(o + bG_n * 4);
     bM     = o; o = up(o + K * 4);
     sbk    = o; o = up(o + K * sbk_elem);
     sst    = o; o = up(o + (K + 1) * 2);
     mem    = o; o = up(o + K * 2);
     j_slot = o; o = up(o + K * 2);
-    slotA  = o; o = up(o + K * 4);
+    slotA  = o; o = up(o + slotA_n * 4);
     slotB  = o; o = up(o + (is_q2 ? 0 : K * 4));
     buf    = o; o = up(o + buf_smem * 8);
     total  = o;
@@ -133,6 +132,28 @@ __device__ __forceinline__ void warp_bitonic_step(T& val, int lane, int j2, bool
   const T other = __shfl_xor_sync(0xFFFFFFFFu, val, j2);
   const bool take_min = (((lane & j2) == 0) == ascending);
   val = take_min ? min(val, other) : max(val, other);
+}
+
+template <typename T>
+__device__ __forceinline__ void sort_small4(T* p, int n) {
+  if (n == 2) {
+    T a = p[0], b = p[1];
+    if (a > b) { p[0] = b; p[1] = a; }
+  } else if (n == 3) {
+    T a = p[0], b = p[1], c = p[2];
+    if (a > b) { T t = a; a = b; b = t; }
+    if (b > c) { T t = b; b = c; c = t; }
+    if (a > b) { T t = a; a = b; b = t; }
+    p[0] = a; p[1] = b; p[2] = c;
+  } else if (n == 4) {
+    T a = p[0], b = p[1], c = p[2], d = p[3];
+    if (a > b) { T t = a; a = b; b = t; }
+    if (c > d) { T t = c; c = d; d = t; }
+    if (a > c) { T t = a; a = c; c = t; }
+    if (b > d) { T t = b; b = d; d = t; }
+    if (b > c) { T t = b; b = c; c = t; }
+    p[0] = a; p[1] = b; p[2] = c; p[3] = d;
+  }
 }
 
 template <typename T>
@@ -195,7 +216,7 @@ __device__ __forceinline__ void warp_bitonic_sort64(T& ka, T& kb, int lane) {
   }
 }
 
-template <typename T>
+template <int NT, typename T>
 __device__ __noinline__ void bitonic_fast(T* keys, int m) {
   if (m <= 1) return;
   const int tid = threadIdx.x;
@@ -287,14 +308,15 @@ __device__ __forceinline__ void scan_hist_edge(FixedSmem* F, int target_k, int i
 
 // Ultra-fast 256-bin bucket-radix + warp-register sort of bkeys32[0..Kcur) = (bk << 12) | j!
 // Replaces 21-barrier bitonic sort with ONLY 4 barriers on >99.9% of steps (exact bitonic fallback on ties).
-// Uses F->symK / F->e0s / F->e0lb (dead during Step 2!) as temporary bin_off[256], bin_cnt[256], bin_cur[256].
+// Reuses F->e0s / F->hist / caller-provided bin_off (dead during Step 2!) as bin_cnt/bin_cur/bin_off.
+template <int NT>
 __device__ __noinline__ void sort_bkeys32_radix_dev(
-    FixedSmem* F, const uint32_t* bG, uint32_t* bkeys32, int16_t* j_slot,
+    FixedSmem* F, const uint32_t* bG, uint32_t* bkeys32, int16_t* j_slot, int* bin_off,
     int Kcur, uint32_t maskB, int LB) {
+  constexpr int NW = NT / 32;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  int* const bin_cnt = reinterpret_cast<int*>(F->symK);          // 256 ints (1024 B)
-  int* const bin_off = reinterpret_cast<int*>(F->symK) + 256;    // 256 ints (1024 B)
-  int* const bin_cur = reinterpret_cast<int*>(F->e0s);           // 256 ints (1024 B)
+  int* const bin_cnt = reinterpret_cast<int*>(F->e0s);           // 256 ints (1024 B)
+  int* const bin_cur = F->hist;                                  // 256 ints (1024 B)
   const int bk_shift = (LB > 8) ? (LB - 8) : 0;
 
   if (tid < NBIN) bin_cnt[tid] = 0;
@@ -340,41 +362,49 @@ __device__ __noinline__ void sort_bkeys32_radix_dev(
 
   const int mx = F->sci[15];
   if (mx <= 64) {
-    // 16 warps sort all 256 bins (16 bins/warp) purely in warp registers with ZERO barriers!
-    for (int b_idx = wid; b_idx < NBIN; b_idx += NW) {
-      const int cnt_b = bin_cnt[b_idx];
-      if (cnt_b <= 1) continue;
-      uint32_t* const ptr = bkeys32 + bin_off[b_idx];
-      if (cnt_b <= 32) {
-        warp_bitonic_sort32_bounded<uint32_t>(ptr, cnt_b, lane);
-      } else {
-        uint32_t ka = ptr[lane];
-        uint32_t kb = (lane + 32 < cnt_b) ? ptr[lane + 32] : 0xFFFFFFFFu;
-        warp_bitonic_sort64<uint32_t>(ka, kb, lane);
-        ptr[lane] = ka;
-        if (lane + 32 < cnt_b) ptr[lane + 32] = kb;
+    if (tid < NBIN) {
+      const int cnt_t = bin_cnt[tid];
+      if (cnt_t >= 2 && cnt_t <= 4) {
+        sort_small4<uint32_t>(bkeys32 + bin_off[tid], cnt_t);
+      }
+    }
+    if (mx > 4) {
+      for (int b_idx = wid; b_idx < NBIN; b_idx += NW) {
+        const int cnt_b = bin_cnt[b_idx];
+        if (cnt_b <= 4) continue;
+        uint32_t* const ptr = bkeys32 + bin_off[b_idx];
+        if (cnt_b <= 32) {
+          warp_bitonic_sort32_bounded<uint32_t>(ptr, cnt_b, lane);
+        } else {
+          uint32_t ka = ptr[lane];
+          uint32_t kb = (lane + 32 < cnt_b) ? ptr[lane + 32] : 0xFFFFFFFFu;
+          warp_bitonic_sort64<uint32_t>(ka, kb, lane);
+          ptr[lane] = ka;
+          if (lane + 32 < cnt_b) ptr[lane + 32] = kb;
+        }
       }
     }
     __syncthreads();
   } else {
     // Rare heavy-tie fallback (e.g., all-zero tensor with all keys in 1 bin)
-    bitonic_fast<uint32_t>(bkeys32, Kcur);
+    bitonic_fast<NT, uint32_t>(bkeys32, Kcur);
   }
 }
 
 // Ultra-fast bit-exact bucket-radix top-K selection + full ascending sort of buf[0..n_collected) -> buf[0..min(n_collected, K))!
 // Replaces BOTH top-K pre-selection AND 21-barrier bitonic sort with ONLY 5 barriers on >99.5% of steps!
-// Uses F->symK / F->e0s / F->e0lb (100% dead at Step 4!) as bin_off/bin_cnt/bin_cur.
+// Reuses F->e0s / F->hist / caller-provided bin_off (100% dead at Step 4!) as bin_cnt/bin_cur/bin_off.
+template <int NT>
 __device__ __noinline__ void topk_and_sort_radix_dev(
-    FixedSmem* F, unsigned long long* buf, int n_collected, int K, int BUF) {
+    FixedSmem* F, unsigned long long* buf, int* bin_off, int n_collected, int K, int BUF) {
   if (n_collected <= 64) {
-    bitonic_fast<unsigned long long>(buf, n_collected);
+    bitonic_fast<NT, unsigned long long>(buf, n_collected);
     return;
   }
+  constexpr int NW = NT / 32;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-  int* const bin_cnt = reinterpret_cast<int*>(F->symK);          // 256 ints
-  int* const bin_off = reinterpret_cast<int*>(F->symK) + 256;    // 256 ints
-  int* const bin_cur = reinterpret_cast<int*>(F->e0s);           // 256 ints
+  int* const bin_cnt = reinterpret_cast<int*>(F->e0s);           // 256 ints
+  int* const bin_cur = F->hist;                                  // 256 ints
 
   uint32_t l_min = 0x7F800000u, l_max = 0u;
   unsigned long long k0 = 0, k1 = 0, k2 = 0, k3 = 0, k4 = 0, k5 = 0, k6 = 0, k7 = 0;
@@ -408,7 +438,7 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
   const uint32_t umin = (uint32_t)F->sci[14];
   const uint32_t umax = (uint32_t)F->sci[15];
   if (umax <= umin) {
-    bitonic_fast<unsigned long long>(buf, n_collected);
+    bitonic_fast<NT, unsigned long long>(buf, n_collected);
     return;
   }
 
@@ -484,29 +514,37 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
   __syncthreads();
 
   if (mx <= 64) {
-    // 16 warps sort bins 0..eb purely in warp registers with ZERO barriers!
-    for (int b_idx = wid; b_idx <= eb; b_idx += NW) {
-      const int cnt_b = bin_cnt[b_idx];
-      if (cnt_b <= 1) continue;
-      unsigned long long* const ptr = buf + bin_off[b_idx];
-      if (cnt_b <= 32) {
-        warp_bitonic_sort32_bounded<unsigned long long>(ptr, cnt_b, lane);
-      } else {
-        unsigned long long ka = ptr[lane];
-        unsigned long long kb = (lane + 32 < cnt_b) ? ptr[lane + 32] : ~0ull;
-        warp_bitonic_sort64<unsigned long long>(ka, kb, lane);
-        ptr[lane] = ka;
-        if (lane + 32 < cnt_b) ptr[lane + 32] = kb;
+    if (tid <= eb) {
+      const int cnt_t = bin_cnt[tid];
+      if (cnt_t >= 2 && cnt_t <= 4) {
+        sort_small4<unsigned long long>(buf + bin_off[tid], cnt_t);
+      }
+    }
+    if (mx > 4) {
+      for (int b_idx = wid; b_idx <= eb; b_idx += NW) {
+        const int cnt_b = bin_cnt[b_idx];
+        if (cnt_b <= 4) continue;
+        unsigned long long* const ptr = buf + bin_off[b_idx];
+        if (cnt_b <= 32) {
+          warp_bitonic_sort32_bounded<unsigned long long>(ptr, cnt_b, lane);
+        } else {
+          unsigned long long ka = ptr[lane];
+          unsigned long long kb = (lane + 32 < cnt_b) ? ptr[lane + 32] : ~0ull;
+          warp_bitonic_sort64<unsigned long long>(ka, kb, lane);
+          ptr[lane] = ka;
+          if (lane + 32 < cnt_b) ptr[lane + 32] = kb;
+        }
       }
     }
     __syncthreads();
   } else {
     // Some bin has > 64 keys: sort each <= 64 bin in parallel, and any > 64 bin with bitonic_fast!
     // Simple exact path: sort all cnt_le keys with bitonic_fast (still skipped all bins > eb!)
-    bitonic_fast<unsigned long long>(buf, cnt_le);
+    bitonic_fast<NT, unsigned long long>(buf, cnt_le);
   }
 }
 
+template <int NT>
 __device__ __noinline__ int gather_stored_dev(
     FixedSmem* F, unsigned long long* buf, const unsigned long long* __restrict__ my_spill,
     int BUF, uint32_t u_cut, int cnt_tot) {
@@ -563,6 +601,7 @@ __device__ __noinline__ int gather_stored_dev(
   return F->sci[2];
 }
 
+template <int NT>
 __device__ __noinline__ int resolve_spill_dev(
     FixedSmem* F, unsigned long long* buf, const unsigned long long* __restrict__ my_spill,
     int BUF, int K, int cnt, uint32_t u_base_step, uint32_t u_T0, uint32_t u_Tfinal) {
@@ -584,7 +623,7 @@ __device__ __noinline__ int resolve_spill_dev(
     __syncthreads();
     const int c_sub = F->sci[9];
     if (c_sub >= K && c_sub <= BUF) {
-      return gather_stored_dev(F, buf, my_spill, BUF, g_hi, cnt);
+      return gather_stored_dev<NT>(F, buf, my_spill, BUF, g_hi, cnt);
     }
   }
 
@@ -620,7 +659,7 @@ __device__ __noinline__ int resolve_spill_dev(
     g_lo = new_lo;
     g_hi = new_hi;
     if (c_le >= K && c_le <= BUF) {
-      return gather_stored_dev(F, buf, my_spill, BUF, g_hi, cnt);
+      return gather_stored_dev<NT>(F, buf, my_spill, BUF, g_hi, cnt);
     }
   }
   if (tid == 0) {
@@ -631,7 +670,7 @@ __device__ __noinline__ int resolve_spill_dev(
   return 0;
 }
 
-template <bool IS_Q2, int KSC, typename SbkT>
+template <int NT, bool IS_Q2, int KSC, typename SbkT>
 __device__ __noinline__ int tie_fill_dev(
     FixedSmem* F, unsigned long long* buf,
     const SbkT* sbk, const uint16_t* sst, const uint16_t* mem,
@@ -726,9 +765,9 @@ __device__ __noinline__ int tie_fill_dev(
   return F->sci[2];
 }
 
-template <bool REF, bool IS_Q2, int KSC, typename SbkT>
+template <int NT, bool REF, bool IS_Q2, int KSC, typename SbkT>
 __device__ __noinline__ void hist_fallback_dev(
-    FixedSmem* F, const SbkT* sbk, const uint16_t* sst, const uint16_t* mem,
+    FixedSmem* F, const uint2* symK, const SbkT* sbk, const uint16_t* sst, const uint16_t* mem,
     const uint32_t* slotA, const uint32_t* slotB, const float* bM,
     int nslots, int K, float emin0123,
     uint32_t u_lo, uint32_t u_hi, bool no_end_filter,
@@ -759,20 +798,25 @@ __device__ __noinline__ void hist_fallback_dev(
       const uint32_t bk = (uint32_t)sbk[s];
       if constexpr (!REF && (KSC == 8 || KSC == 6)) {
         const int qoff = (KSC == 6) ? ((int)(bk & 3u) << 6) : 0;
+        const float em123_h = (F->scf[1] + F->scf[2]) + F->scf[3];
+        const float em123_h_safe = em123_h * 0.999999f;
+        const float gap_h = T_hi_f - m_min;
+        const float e0_cap_h = (gap_h - em123_h) + fmaxf(gap_h, 1e-30f) * 1e-5f;
         for (int i0 = 0; i0 < R; i0 += 32) {
-          if (m_min + F->e0lb[qoff + i0] >= T_hi_f) break;
+          if (F->e0s[qoff + i0] >= e0_cap_h) break;
           const int i = qoff + i0 + lane;
           const uint32_t u = (bk << KSC) | (uint32_t)F->ro[i];
           if (!no_end_filter && !valid_u(u)) continue;
-          const float lbv = F->e0lb[i];
+          const float lbv = fmaf(F->e0s[i], 0.999999f, em123_h_safe);
           if (m_min + lbv >= T_hi_f) continue;
-          const uint2 sk = F->symK[i];
+          const uint32_t skx = IS_Q2 ? reinterpret_cast<const uint32_t*>(symK)[i] : symK[i].x;
+          const uint32_t sky = IS_Q2 ? 0u : symK[i].y;
           const float e0v = F->e0s[i];
           float best = T_hi_f;
           for (int m = m0; m < m1; m++) {
             const float M = bM[mem[m]];
             if (M + lbv >= best) break;
-            const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+            const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
             const float cst = M + step_err_tail3(c, e0v, F->tab_err);
             if (cst < best) best = cst;
           }
@@ -788,10 +832,11 @@ __device__ __noinline__ void hist_fallback_dev(
           if (i >= R) continue;
           const uint32_t u = (bk << KSC) | (uint32_t)F->ro[i];
           if (!valid_u(u)) continue;
-          const uint2 sk = F->symK[i];
+          const uint32_t skx = IS_Q2 ? reinterpret_cast<const uint32_t*>(symK)[i] : symK[i].x;
+          const uint32_t sky = IS_Q2 ? 0u : symK[i].y;
           float best = T_hi_f;
           for (int m = m0; m < m1; m++) {
-            const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+            const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
             const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
             if (cst < best) best = cst;
           }
@@ -820,14 +865,15 @@ __device__ __noinline__ void hist_fallback_dev(
   __syncthreads();
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+template <int NT, bool REF, bool IS_Q2, int KSC>
 __device__ __noinline__ void finalize_and_reconstruct_dev(
-    FixedSmem* F, const float* xs, const uint32_t* bG, const float* bM,
+    FixedSmem* F, const float* __restrict__ X_row, const uint32_t* bG, const float* bM,
     unsigned long long* buf, const uint32_t* __restrict__ bt_tbl,
     int b, int n, int K, int par0, int st, int en, bool fused_close,
     const SplitArgs& a, int64_t* __restrict__ states_out, int* __restrict__ status_out) {
   constexpr int R = 1 << KSC;
   constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
+  constexpr int NW = NT / 32;
   constexpr int cmax = IS_Q2 ? 30 : 45;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
   const int nf = 1 << a.f_bits;
@@ -846,16 +892,15 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
     const uint32_t K0_2 = a.K0[(t0 + 2 + par0) & 3], K1_2 = IS_Q2 ? 0u : a.K1[(t0 + 2 + par0) & 3];
     const uint32_t K0_3 = a.K0[(t0 + 3 + par0) & 3], K1_3 = IS_Q2 ? 0u : a.K1[(t0 + 3 + par0) & 3];
 
-    // 4 x 1024 B step tables directly inside F->symK + F->e0s + F->e0lb (4096 B contiguous, dead here!)
-    float* const t_err_all = reinterpret_cast<float*>(F->symK);
-    for (int pass_r = 0; pass_r < 2; pass_r++) {
-      const int idx = pass_r * NT + tid;
+    // 4 x 1024 B step tables directly inside buf (4096 B, dead here; us/syms are written only after __syncthreads)
+    float* const t_err_all = reinterpret_cast<float*>(buf);
+    for (int idx = tid; idx < 1024; idx += NT) {
       const int r = idx >> 8;
       const int v = (idx >> 6) & 3;
       const int cv = idx & 63;
       float best_e = QINF;
       if (cv <= cmax) {
-        const float xv = xs[4 * (t0 + r) + v];
+        const float xv = X_row[4 * (t0 + r) + v];
         const int base_q = a.sc * cv;
         for (int f = 0; f < nf; f++) {
           const float e = lane_err_q(xv, base_q + a.delta * f, a.centre, a.unit);
@@ -867,7 +912,7 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
       for (int off = 16; off > 0; off >>= 1) {
         best_e = fminf(best_e, __shfl_xor_sync(0xFFFFFFFFu, best_e, off));
       }
-      if (lane == 0) F->hist[pass_r * NW + wid] = __float_as_int(best_e);
+      if (lane == 0) F->hist[idx >> 5] = __float_as_int(best_e);
     }
     __syncthreads();
     if (tid < 16) {
@@ -913,7 +958,7 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
     if (wid == 0) {
       win = (lane < NW) ? wbuf[lane] : ~0ull;
       #pragma unroll
-      for (int off = NW >> 1; off > 0; off >>= 1) {
+      for (int off = 16; off > 0; off >>= 1) {
         win = min(win, __shfl_xor_sync(0xFFFFFFFFu, win, off));
       }
       if (lane == 0) {
@@ -977,7 +1022,7 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
     uint32_t f_pack = 0u;
     for (int v = 0; v < 4; v++) {
       const int cv = (int)((c >> (8 * v)) & 0xFFu);
-      const float xv = xs[4 * t + v];
+      const float xv = X_row[4 * t + v];
       const int base_q = a.sc * cv;
       float best_e = QINF;
       int best_f = 0;
@@ -995,7 +1040,7 @@ __device__ __noinline__ void finalize_and_reconstruct_dev(
   }
 }
 
-template <bool REF, bool IS_Q2, int KSC>
+template <int NT, bool REF, bool IS_Q2, int KSC>
 __device__ __forceinline__ void pmsplit_fwd_impl(
     const float* __restrict__ X,
     const int* __restrict__ cstart,
@@ -1006,10 +1051,12 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
     unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out,
     int* __restrict__ status_out) {
+  constexpr int NW = NT / 32;
   constexpr int R = 1 << KSC;
   constexpr uint32_t SYM_MASK = (uint32_t)(R - 1);
   constexpr int cmax = IS_Q2 ? 30 : 45;
   using SbkT = typename std::conditional<KSC == 8, uint16_t, uint32_t>::type;
+  const bool pack_parent = (!REF) && (KSC == 6) && (a.LG <= 20);
   const int b = blockIdx.x;
   if (b >= B) return;
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -1017,8 +1064,10 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   extern __shared__ __align__(16) unsigned char smem_raw[];
 
   FixedSmem* const F = reinterpret_cast<FixedSmem*>(smem_raw);
-  float* const xs = reinterpret_cast<float*>(smem_raw + L.xs);
+  const float* const X_row = X + (size_t)b * (size_t)(n * 4);
   uint32_t* const bG = reinterpret_cast<uint32_t*>(smem_raw + L.bG);
+  uint2* const symK = reinterpret_cast<uint2*>(bG);
+  uint32_t* const symK0 = bG;
   float* const bM = reinterpret_cast<float*>(smem_raw + L.bM);
   SbkT* const sbk = reinterpret_cast<SbkT*>(smem_raw + L.sbk);
   uint16_t* const sst = reinterpret_cast<uint16_t*>(smem_raw + L.sst);
@@ -1033,8 +1082,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   // 0. Load targets + in-kernel non-finite guard (-999999)
   int bad_x = 0;
   for (int i = tid; i < n * 4; i += NT) {
-    const float xv = X[(size_t)b * (size_t)(n * 4) + i];
-    xs[i] = xv;
+    const float xv = X_row[i];
     if (!isfinite(xv)) bad_x = 1;
   }
   if (__syncthreads_or(bad_x)) {
@@ -1044,7 +1092,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
 
   const int st = cstart[b];
   const int en = cend ? cend[b] : -1;
-  const bool have_spill = (!REF) && (a.spn > 0) && (a.spill != nullptr) && (BUF <= 4096);
+  const bool have_spill = (!REF) && (a.spn > 0) && (a.spill != nullptr) && (BUF <= 8 * NT);
   if (tid == 0) {
     bG[0] = (uint32_t)st & a.maskG;
     bM[0] = 0.0f;
@@ -1089,7 +1137,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       const int cv = tid & 63;
       float best_e = QINF;
       if (cv <= cmax) {
-        const float xv = xs[4 * t + v];
+        const float xv = X_row[4 * t + v];
         const int base_q = a.sc * cv;
         for (int f = 0; f < nf; f++) {
           const float e = lane_err_q(xv, base_q + a.delta * f, a.centre, a.unit);
@@ -1102,8 +1150,6 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         best_e = fminf(best_e, __shfl_xor_sync(0xFFFFFFFFu, best_e, off));
       }
       if (lane == 0) F->scf[8 + wid] = best_e;
-    } else if (tid < 320) {
-      F->hist[tid - 256] = 0;
     }
 
     // 2. Group current beam via 4-barrier bucket-radix sort on u32 bkeys ((bk << 12) | j) + parallel slot build!
@@ -1128,6 +1174,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         float e0123 = em0 + em1; e0123 += em2; e0123 += em3;
         F->scf[4] = e0123;
       }
+      if (tid < 64) F->hist[tid] = 0;
     } else {
       uint32_t* const bkeys32 = reinterpret_cast<uint32_t*>(buf);
       if (Kcur <= 64) {
@@ -1136,9 +1183,9 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
           j_slot[j] = (int16_t)-1;
         }
         __syncthreads();
-        bitonic_fast<uint32_t>(bkeys32, Kcur);
+        bitonic_fast<NT, uint32_t>(bkeys32, Kcur);
       } else {
-        sort_bkeys32_radix_dev(F, bG, bkeys32, j_slot, Kcur, a.maskB, a.LB);
+        sort_bkeys32_radix_dev<NT>(F, bG, bkeys32, j_slot, reinterpret_cast<int*>(slotA), Kcur, a.maskB, a.LB);
       }
       if (tid == 0) {
         const float em0 = fminf(F->scf[8], F->scf[9]);
@@ -1175,7 +1222,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
           int v = (lane < NW) ? F->sci[16 + lane] : 0;
           int incl = v;
           #pragma unroll
-          for (int off = 1; off < NW; off <<= 1) {
+          for (int off = 1; off < 16; off <<= 1) {
             const int y = __shfl_up_sync(0xFFFFFFFFu, incl, off);
             if (lane >= off) incl += y;
           }
@@ -1193,6 +1240,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         if (base + NT < Kcur) __syncthreads();
       }
       if (tid == 0) sst[ns_base] = (uint16_t)Kcur;
+      if (tid < 64) F->hist[tid] = 0;
     }
     __syncthreads();
 
@@ -1241,10 +1289,10 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         const int pos = atomicAdd(&F->hist[64 + c0], 1);
         const float e0v = F->tab_err[c0];
         float lb = e0v + F->scf[1]; lb += F->scf[2]; lb += F->scf[3];
-        F->ro[pos] = (uint16_t)tid;
-        F->symK[pos] = make_uint2((uint32_t)tid * K0p, IS_Q2 ? 0u : ((uint32_t)tid * K1p));
+        F->ro[pos] = (uint8_t)tid;
+        if constexpr (IS_Q2) symK0[pos] = (uint32_t)tid * K0p;
+        else symK[pos] = make_uint2((uint32_t)tid * K0p, (uint32_t)tid * K1p);
         F->e0s[pos] = e0v;
-        F->e0lb[pos] = lb;
       }
     } else if constexpr (!REF && KSC == 6) {
       if (wid < 4) {
@@ -1268,27 +1316,31 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         const float em1 = F->scf[1], em2 = F->scf[2], em3 = F->scf[3];
         float lba = e0a + em1; lba += em2; lba += em3;
         float lbb = e0b + em1; lbb += em2; lbb += em3;
-        F->ro[base_q + lane] = (uint16_t)sa;
-        F->ro[base_q + lane + 32] = (uint16_t)sb;
-        F->symK[base_q + lane] = make_uint2(sa * K0p, IS_Q2 ? 0u : (sa * K1p));
-        F->symK[base_q + lane + 32] = make_uint2(sb * K0p, IS_Q2 ? 0u : (sb * K1p));
+        F->ro[base_q + lane] = (uint8_t)sa;
+        F->ro[base_q + lane + 32] = (uint8_t)sb;
+        if constexpr (IS_Q2) {
+          symK0[base_q + lane] = sa * K0p;
+          symK0[base_q + lane + 32] = sb * K0p;
+        } else {
+          symK[base_q + lane] = make_uint2(sa * K0p, sa * K1p);
+          symK[base_q + lane + 32] = make_uint2(sb * K0p, sb * K1p);
+        }
         F->e0s[base_q + lane] = e0a;
         F->e0s[base_q + lane + 32] = e0b;
-        F->e0lb[base_q + lane] = lba;
-        F->e0lb[base_q + lane + 32] = lbb;
       }
     } else {
       if (tid < R) {
-        F->ro[tid] = (uint16_t)tid;
-        F->symK[tid] = make_uint2((uint32_t)tid * K0p, IS_Q2 ? 0u : ((uint32_t)tid * K1p));
+        F->ro[tid] = (uint8_t)tid;
+        if constexpr (IS_Q2) symK0[tid] = (uint32_t)tid * K0p;
+        else symK[tid] = make_uint2((uint32_t)tid * K0p, (uint32_t)tid * K1p);
         F->e0s[tid] = 0.0f;
-        F->e0lb[tid] = 0.0f;
       }
     }
     __syncthreads();
 
     const int nslots = F->sci[1];
     const float emin0123 = F->scf[4];
+    const float em123_step = (F->scf[1] + F->scf[2]) + F->scf[3];
     const float Mmin = bM[0];
 
     const int cdd = n - 1 - t;
@@ -1325,7 +1377,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
 
     int n_collected = 0;
     bool used_tie_fill = false;
-    const int j_chunk = (Kcur >= 64) ? 4 : 1;
+    const int j_chunk = (Kcur >= 64) ? (KSC == 6 ? 8 : 4) : 1;
 
     for (int iter = 0; iter < 32; iter++) {
       const float T = F->scf[7];
@@ -1337,7 +1389,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         F->sci[2] = 0;
         F->sci[3] = 0;
         F->sci[11] = (int)u_T0;
-        F->sci[12] = K + (K >> 3);
+        F->sci[12] = IS_Q2 ? K : (K + (K >> 3));
         F->sci[13] = 0;
       }
       if (use_l46 && tid < NBIN) F->hist[tid] = 0;
@@ -1406,7 +1458,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                   atomicMin(reinterpret_cast<unsigned int*>(&F->sci[11]), u_new);
                 }
               }
-              atomicAdd(&F->sci[12], max(128, K >> 2));
+              atomicAdd(&F->sci[12], IS_Q2 ? max(64, K >> 3) : max(128, K >> 2));
               atomicExch(&F->sci[13], 0);
             }
             uint32_t uw = 0;
@@ -1438,22 +1490,28 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
           const uint32_t bk = (uint32_t)sbk[s];
 
           if constexpr (!REF && KSC == 8) {
+            const float em123_s = em123_step;
+            const float em123_safe = em123_s * 0.999999f;
+            auto calc_cap = [&](float Tw) __attribute__((always_inline)) -> float {
+              return fmaf(Tw - m_min, 1.00001f, -em123_s);
+            };
+            float e0_cap = calc_cap(T_work);
             if (m1 == m0 + 1 && no_end_filter) {
               const uint32_t sA = slotA[m0];
               const uint32_t sB = IS_Q2 ? 0u : slotB[m0];
               for (int i0 = 0; i0 < 256; i0 += 64) {
-                if (m_min + F->e0lb[i0] >= T_work) break;
-                const bool do_b = (m_min + F->e0lb[i0 + 32] < T_work);
-                if (do_b && (m_min + F->e0lb[i0 + 63] < T_work)) {
+                if (F->e0s[i0] >= e0_cap) break;
+                const bool do_b = (F->e0s[i0 + 32] < e0_cap);
+                if (do_b && (F->e0s[i0 + 63] < e0_cap)) {
                   const int ia = i0 + lane;
                   const int ib = i0 + 32 + lane;
                   uint32_t ca, cb;
                   if constexpr (IS_Q2) {
-                    ca = coarse_word_t<true>(sA + F->symK[ia].x, 0u);
-                    cb = coarse_word_t<true>(sA + F->symK[ib].x, 0u);
+                    ca = coarse_word_t<true>(sA + symK0[ia], 0u);
+                    cb = coarse_word_t<true>(sA + symK0[ib], 0u);
                   } else {
-                    const uint2 ka = F->symK[ia];
-                    const uint2 kb = F->symK[ib];
+                    const uint2 ka = symK[ia];
+                    const uint2 kb = symK[ib];
                     ca = coarse_word_t<false>(sA + ka.x, sB + ka.y);
                     cb = coarse_word_t<false>(sA + kb.x, sB + kb.y);
                   }
@@ -1476,15 +1534,17 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 } else if (do_b) {
                   const int ia = i0 + lane;
                   const int ib = i0 + 32 + lane;
-                  const uint2 ka = F->symK[ia];
-                  const uint32_t ca = coarse_word_t<IS_Q2>(sA + ka.x, IS_Q2 ? 0u : (sB + ka.y));
+                  const uint32_t ca = IS_Q2
+                      ? coarse_word_t<true>(sA + symK0[ia], 0u)
+                      : coarse_word_t<false>(sA + symK[ia].x, sB + symK[ia].y);
                   const float csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                   const bool ha = (csta < T_work);
                   float cstb = QINF;
                   bool hb = false;
-                  if (m_min + F->e0lb[ib] < T_work) {
-                    const uint2 kb = F->symK[ib];
-                    const uint32_t cb = coarse_word_t<IS_Q2>(sA + kb.x, IS_Q2 ? 0u : (sB + kb.y));
+                  if (F->e0s[ib] < e0_cap) {
+                    const uint32_t cb = IS_Q2
+                        ? coarse_word_t<true>(sA + symK0[ib], 0u)
+                        : coarse_word_t<false>(sA + symK[ib].x, sB + symK[ib].y);
                     cstb = m_min + step_err_tail3(cb, F->e0s[ib], F->tab_err);
                     hb = (cstb < T_work);
                   }
@@ -1498,9 +1558,10 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                   const int ia = i0 + lane;
                   float csta = QINF;
                   bool ha = false;
-                  if (m_min + F->e0lb[ia] < T_work) {
-                    const uint2 ka = F->symK[ia];
-                    const uint32_t ca = coarse_word_t<IS_Q2>(sA + ka.x, IS_Q2 ? 0u : (sB + ka.y));
+                  if (F->e0s[ia] < e0_cap) {
+                    const uint32_t ca = IS_Q2
+                        ? coarse_word_t<true>(sA + symK0[ia], 0u)
+                        : coarse_word_t<false>(sA + symK[ia].x, sB + symK[ia].y);
                     csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                     ha = (csta < T_work);
                   }
@@ -1513,20 +1574,21 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
               }
             } else {
               for (int i0 = 0; i0 < 256; i0 += 32) {
-                if (m_min + F->e0lb[i0] >= T_work) break;
+                if (F->e0s[i0] >= e0_cap) break;
                 const int i = i0 + lane;
                 const uint32_t u = (bk << 8) | (uint32_t)F->ro[i];
                 bool ok = no_end_filter ? true : valid_u(u);
                 float best = T_work;
                 if (ok) {
-                  const float lbv = F->e0lb[i];
+                  const float lbv = fmaf(F->e0s[i], 0.999999f, em123_safe);
                   if (m_min + lbv < T_work) {
-                    const uint2 sk = F->symK[i];
+                    const uint32_t skx = IS_Q2 ? symK0[i] : symK[i].x;
+                    const uint32_t sky = IS_Q2 ? 0u : symK[i].y;
                     const float e0v = F->e0s[i];
                     for (int m = m0; m < m1; m++) {
                       const float M = bM[mem[m]];
                       if (M + lbv >= best) break;
-                      const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+                      const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
                       const float cst = M + step_err_tail3(c, e0v, F->tab_err);
                       if (cst < best) best = cst;
                     }
@@ -1540,21 +1602,25 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
             }
           } else if constexpr (!REF && KSC == 6) {
             const int qoff = (int)(bk & 3u) << 6;
-            if (m_min + F->e0lb[qoff] >= T_work) continue;
+            const float em123_s = em123_step;
+            const float em123_safe = em123_s * 0.999999f;
+            const float e0_cap = fmaf(T_work - m_min, 1.00001f, -em123_s);
+            if (F->e0s[qoff] >= e0_cap) continue;
             if (m1 == m0 + 1 && no_end_filter) {
               const uint32_t sA = slotA[m0];
               const uint32_t sB = IS_Q2 ? 0u : slotB[m0];
+              const uint32_t pj = (uint32_t)mem[m0];
               const int ia = qoff + lane;
               const int ib = qoff + 32 + lane;
-              const bool do_b = (m_min + F->e0lb[qoff + 32] < T_work);
-              if (do_b && (m_min + F->e0lb[qoff + 63] < T_work)) {
+              const bool do_b = (F->e0s[qoff + 32] < e0_cap);
+              if (do_b && (F->e0s[qoff + 63] < e0_cap)) {
                 uint32_t ca, cb;
                 if constexpr (IS_Q2) {
-                  ca = coarse_word_t<true>(sA + F->symK[ia].x, 0u);
-                  cb = coarse_word_t<true>(sA + F->symK[ib].x, 0u);
+                  ca = coarse_word_t<true>(sA + symK0[ia], 0u);
+                  cb = coarse_word_t<true>(sA + symK0[ib], 0u);
                 } else {
-                  const uint2 ka = F->symK[ia];
-                  const uint2 kb = F->symK[ib];
+                  const uint2 ka = symK[ia];
+                  const uint2 kb = symK[ib];
                   ca = coarse_word_t<false>(sA + ka.x, sB + ka.y);
                   cb = coarse_word_t<false>(sA + kb.x, sB + kb.y);
                 }
@@ -1570,63 +1636,77 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 const bool ha = (csta < T_work);
                 const bool hb = (cstb < T_work);
                 if (__any_sync(0xFFFFFFFFu, ha || hb)) {
-                  const uint32_t ua = ha ? ((bk << 6) | (uint32_t)F->ro[ia]) : 0u;
-                  const uint32_t ub = hb ? ((bk << 6) | (uint32_t)F->ro[ib]) : 0u;
+                  const uint32_t raw_ua = (bk << 6) | (uint32_t)F->ro[ia];
+                  const uint32_t raw_ub = (bk << 6) | (uint32_t)F->ro[ib];
+                  const uint32_t ua = ha ? (pack_parent ? ((raw_ua << 12) | pj) : raw_ua) : 0u;
+                  const uint32_t ub = hb ? (pack_parent ? ((raw_ub << 12) | pj) : raw_ub) : 0u;
                   commit_hits(ha, csta, ua, hb, cstb, ub, T_work);
                 }
               } else if (do_b) {
-                const uint32_t ca = coarse_word_t<IS_Q2>(sA + F->symK[ia].x, IS_Q2 ? 0u : (sB + F->symK[ia].y));
+                const uint32_t ca = IS_Q2
+                    ? coarse_word_t<true>(sA + symK0[ia], 0u)
+                    : coarse_word_t<false>(sA + symK[ia].x, sB + symK[ia].y);
                 const float csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                 const bool ha = (csta < T_work);
                 float cstb = QINF;
                 bool hb = false;
-                if (m_min + F->e0lb[ib] < T_work) {
-                  const uint32_t cb = coarse_word_t<IS_Q2>(sA + F->symK[ib].x, IS_Q2 ? 0u : (sB + F->symK[ib].y));
+                if (F->e0s[ib] < e0_cap) {
+                  const uint32_t cb = IS_Q2
+                      ? coarse_word_t<true>(sA + symK0[ib], 0u)
+                      : coarse_word_t<false>(sA + symK[ib].x, sB + symK[ib].y);
                   cstb = m_min + step_err_tail3(cb, F->e0s[ib], F->tab_err);
                   hb = (cstb < T_work);
                 }
                 if (__any_sync(0xFFFFFFFFu, ha || hb)) {
-                  const uint32_t ua = ha ? ((bk << 6) | (uint32_t)F->ro[ia]) : 0u;
-                  const uint32_t ub = hb ? ((bk << 6) | (uint32_t)F->ro[ib]) : 0u;
+                  const uint32_t raw_ua = (bk << 6) | (uint32_t)F->ro[ia];
+                  const uint32_t raw_ub = (bk << 6) | (uint32_t)F->ro[ib];
+                  const uint32_t ua = ha ? (pack_parent ? ((raw_ua << 12) | pj) : raw_ua) : 0u;
+                  const uint32_t ub = hb ? (pack_parent ? ((raw_ub << 12) | pj) : raw_ub) : 0u;
                   commit_hits(ha, csta, ua, hb, cstb, ub, T_work);
                 }
               } else {
                 float csta = QINF;
                 bool ha = false;
-                if (m_min + F->e0lb[ia] < T_work) {
-                  const uint32_t ca = coarse_word_t<IS_Q2>(sA + F->symK[ia].x, IS_Q2 ? 0u : (sB + F->symK[ia].y));
+                if (F->e0s[ia] < e0_cap) {
+                  const uint32_t ca = IS_Q2
+                      ? coarse_word_t<true>(sA + symK0[ia], 0u)
+                      : coarse_word_t<false>(sA + symK[ia].x, sB + symK[ia].y);
                   csta = m_min + step_err_tail3(ca, F->e0s[ia], F->tab_err);
                   ha = (csta < T_work);
                 }
                 if (__any_sync(0xFFFFFFFFu, ha)) {
-                  const uint32_t ua = ha ? ((bk << 6) | (uint32_t)F->ro[ia]) : 0u;
+                  const uint32_t raw_ua = (bk << 6) | (uint32_t)F->ro[ia];
+                  const uint32_t ua = ha ? (pack_parent ? ((raw_ua << 12) | pj) : raw_ua) : 0u;
                   commit_hits(ha, csta, ua, false, QINF, 0u, T_work);
                 }
               }
             } else {
               for (int i0 = 0; i0 < 64; i0 += 32) {
-                if (m_min + F->e0lb[qoff + i0] >= T_work) break;
+                if (F->e0s[qoff + i0] >= e0_cap) break;
                 const int i = qoff + i0 + lane;
                 const uint32_t u = (bk << 6) | (uint32_t)F->ro[i];
                 bool ok = no_end_filter ? true : valid_u(u);
                 float best = T_work;
+                uint32_t best_j = 0u;
                 if (ok) {
-                  const float lbv = F->e0lb[i];
+                  const float lbv = fmaf(F->e0s[i], 0.999999f, em123_safe);
                   if (m_min + lbv < T_work) {
-                    const uint2 sk = F->symK[i];
+                    const uint32_t skx = IS_Q2 ? symK0[i] : symK[i].x;
+                    const uint32_t sky = IS_Q2 ? 0u : symK[i].y;
                     const float e0v = F->e0s[i];
                     for (int m = m0; m < m1; m++) {
                       const float M = bM[mem[m]];
                       if (M + lbv >= best) break;
-                      const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+                      const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
                       const float cst = M + step_err_tail3(c, e0v, F->tab_err);
-                      if (cst < best) best = cst;
+                      if (cst < best) { best = cst; best_j = (uint32_t)mem[m]; }
                     }
                   }
                 }
                 const bool hit = ok && (best < T_work);
                 if (__any_sync(0xFFFFFFFFu, hit)) {
-                  commit_hits(hit, best, u, false, QINF, 0u, T_work);
+                  const uint32_t payload = pack_parent ? ((u << 12) | best_j) : u;
+                  commit_hits(hit, best, payload, false, QINF, 0u, T_work);
                 }
               }
             }
@@ -1640,9 +1720,10 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
                 u = (bk << KSC) | (uint32_t)F->ro[i];
                 ok = valid_u(u);
                 if (ok) {
-                  const uint2 sk = F->symK[i];
+                  const uint32_t skx = IS_Q2 ? symK0[i] : symK[i].x;
+                  const uint32_t sky = IS_Q2 ? 0u : symK[i].y;
                   for (int m = m0; m < m1; m++) {
-                    const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + sk.x, IS_Q2 ? 0u : (slotB[m] + sk.y));
+                    const uint32_t c = coarse_word_t<IS_Q2>(slotA[m] + skx, IS_Q2 ? 0u : (slotB[m] + sky));
                     const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
                     if (cst < best) best = cst;
                   }
@@ -1689,7 +1770,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       }
 
       if (have_spill && cnt <= BUF + SPN) {
-        const int resolved = resolve_spill_dev(F, buf, my_spill, BUF, K, cnt, u_base_step, u_T0, u_Tfinal);
+        const int resolved = resolve_spill_dev<NT>(F, buf, my_spill, BUF, K, cnt, u_base_step, u_T0, u_Tfinal);
         if (resolved > 0) {
           n_collected = resolved;
           break;
@@ -1711,7 +1792,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
       const uint32_t u_hi = (uint32_t)F->sci[6];
 
       if (u_lo + 1u >= u_hi) {
-        const int got = tie_fill_dev<IS_Q2, KSC, SbkT>(F, buf, sbk, sst, mem, slotA, slotB, bM,
+        const int got = tie_fill_dev<NT, IS_Q2, KSC, SbkT>(F, buf, sbk, sst, mem, slotA, slotB, bM,
                                                        nslots, K, BUF, K0p, K1p, u_lo,
                                                        end_exact, end_u, cbits, cmask, cval);
         if (got < 0) {
@@ -1724,7 +1805,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
         break;
       }
 
-      hist_fallback_dev<REF, IS_Q2, KSC, SbkT>(F, sbk, sst, mem, slotA, slotB, bM,
+      hist_fallback_dev<NT, REF, IS_Q2, KSC, SbkT>(F, symK, sbk, sst, mem, slotA, slotB, bM,
                                                nslots, K, emin0123, u_lo, u_hi, no_end_filter,
                                                end_exact, end_u, cbits, cmask, cval);
     }
@@ -1736,53 +1817,65 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
     }
 
     // 4. Bit-exact 5-barrier bucket-radix top-K selection + warp-register sort!
-    if (BUF <= 4096) {
-      topk_and_sort_radix_dev(F, buf, n_collected, K, BUF);
+    if (BUF <= 8 * NT) {
+      topk_and_sort_radix_dev<NT>(F, buf, reinterpret_cast<int*>(bG), n_collected, K, BUF);
     } else {
-      bitonic_fast<unsigned long long>(buf, n_collected);
+      bitonic_fast<NT, unsigned long long>(buf, n_collected);
     }
 
     const int Knext = min(n_collected, K);
     const size_t step_off = ((size_t)b * (size_t)n + (size_t)t) * (size_t)K;
 
-    // 5. Recover parent beam index (O(1) when m1==m0+1!) + write packed u32 bt_tbl; then update bG/bM cleanly!
-    for (int k = tid; k < Knext; k += NT) {
-      const unsigned long long kv = buf[k];
-      const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
-      const uint32_t bk = u >> KSC;
-      const uint32_t sym_v = u & SYM_MASK;
-      int lo = 0, hi = nslots - 1;
-      while (lo < hi) {
-        const int mid = (lo + hi) >> 1;
-        if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+    // 5. Recover parent beam index (O(1) packed-parent for !REF && KSC==6 && LG<=20 && !used_tie_fill) + update bG/bM!
+    if (pack_parent && !used_tie_fill) {
+      for (int k = tid; k < Knext; k += NT) {
+        const unsigned long long kv = buf[k];
+        const uint32_t low = (uint32_t)(kv & 0xFFFFFFFFu);
+        const uint32_t u = low >> 12;
+        const uint32_t best_j = low & 0xFFFu;
+        bt_tbl[step_off + k] = (best_j << 8) | (u & SYM_MASK);
+        bG[k] = u;
+        bM[k] = __uint_as_float((uint32_t)(kv >> 32));
       }
-      const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
-      int best_j;
-      if (m1 == m0 + 1) {
-        best_j = (int)mem[m0];
-      } else {
-        const uint32_t sK0 = sym_v * K0p;
-        const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
-        float mn = QINF;
-        best_j = 0;
-        for (int m = m0; m < m1; m++) {
-          const uint32_t A = slotA[m] + sK0;
-          const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
-          const uint32_t c = coarse_word_t<IS_Q2>(A, B);
-          const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
-          if (cst < mn) {
-            mn = cst;
-            best_j = (int)mem[m];
+    } else {
+      for (int k = tid; k < Knext; k += NT) {
+        const unsigned long long kv = buf[k];
+        const uint32_t u = (uint32_t)(kv & 0xFFFFFFFFu);
+        const uint32_t bk = u >> KSC;
+        const uint32_t sym_v = u & SYM_MASK;
+        int lo = 0, hi = nslots - 1;
+        while (lo < hi) {
+          const int mid = (lo + hi) >> 1;
+          if ((uint32_t)sbk[mid] < bk) lo = mid + 1; else hi = mid;
+        }
+        const int m0 = (int)sst[lo], m1 = (int)sst[lo + 1];
+        int best_j;
+        if (m1 == m0 + 1) {
+          best_j = (int)mem[m0];
+        } else {
+          const uint32_t sK0 = sym_v * K0p;
+          const uint32_t sK1 = IS_Q2 ? 0u : (sym_v * K1p);
+          float mn = QINF;
+          best_j = 0;
+          for (int m = m0; m < m1; m++) {
+            const uint32_t A = slotA[m] + sK0;
+            const uint32_t B = IS_Q2 ? 0u : (slotB[m] + sK1);
+            const uint32_t c = coarse_word_t<IS_Q2>(A, B);
+            const float cst = bM[mem[m]] + step_err_exact(c, F->tab_err);
+            if (cst < mn) {
+              mn = cst;
+              best_j = (int)mem[m];
+            }
           }
         }
+        bt_tbl[step_off + k] = ((uint32_t)best_j << 8) | sym_v;
       }
-      bt_tbl[step_off + k] = ((uint32_t)best_j << 8) | sym_v;
-    }
-    __syncthreads();
-    for (int k = tid; k < Knext; k += NT) {
-      const unsigned long long kv = buf[k];
-      bG[k] = (uint32_t)(kv & 0xFFFFFFFFu);
-      bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+      __syncthreads();
+      for (int k = tid; k < Knext; k += NT) {
+        const unsigned long long kv = buf[k];
+        bG[k] = (uint32_t)(kv & 0xFFFFFFFFu);
+        bM[k] = __uint_as_float((uint32_t)(kv >> 32));
+      }
     }
     if (tid == 0) {
       F->sci[0] = Knext;
@@ -1796,7 +1889,7 @@ __device__ __forceinline__ void pmsplit_fwd_impl(
   }
 
   // 6 & 7. Finalize closure, backtrack, and reconstruct states + fine nibbles
-  finalize_and_reconstruct_dev<REF, IS_Q2, KSC>(F, xs, bG, bM, buf, bt_tbl,
+  finalize_and_reconstruct_dev<NT, REF, IS_Q2, KSC>(F, X_row, bG, bM, buf, bt_tbl,
                                                 b, n, K, par0, st, en, fused_close,
                                                 a, states_out, status_out);
   RELEASE_SPILL;
@@ -1809,8 +1902,8 @@ __global__ void __launch_bounds__(NT, 2) pmsplit_fwd(
     int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
     uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out) {
-  pmsplit_fwd_impl<REF, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
-                                    bt_tbl, gbuf_all, states_out, status_out);
+  pmsplit_fwd_impl<NT, REF, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                        bt_tbl, gbuf_all, states_out, status_out);
 }
 
 template <bool IS_Q2, int KSC>
@@ -1819,8 +1912,18 @@ __global__ void __launch_bounds__(NT, 3) pmsplit_fwd_3b(
     int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
     uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
     int64_t* __restrict__ states_out, int* __restrict__ status_out) {
-  pmsplit_fwd_impl<false, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
-                                      bt_tbl, gbuf_all, states_out, status_out);
+  pmsplit_fwd_impl<NT, false, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                          bt_tbl, gbuf_all, states_out, status_out);
+}
+
+template <bool IS_Q2, int KSC>
+__global__ void __launch_bounds__(384, 3) pmsplit_fwd_384_3b(
+    const float* __restrict__ X, const int* __restrict__ cstart, const int* __restrict__ cend,
+    int B, int n, int K, int BUF, int buf_in_smem, int par0, int use_l46_cfg, SplitArgs a,
+    uint32_t* __restrict__ bt_tbl, unsigned long long* __restrict__ gbuf_all,
+    int64_t* __restrict__ states_out, int* __restrict__ status_out) {
+  pmsplit_fwd_impl<384, false, IS_Q2, KSC>(X, cstart, cend, B, n, K, BUF, buf_in_smem, par0, use_l46_cfg, a,
+                                           bt_tbl, gbuf_all, states_out, status_out);
 }
 
 __global__ void pmsplit_decode_kern(
@@ -1939,12 +2042,19 @@ void clear_workspace() {
 
 template <bool REF, bool IS_Q2, int KSC>
 static void launch_spec(
-    int dev, cudaStream_t stream, bool use_3b,
+    int dev, cudaStream_t stream, bool use_384_3b, bool use_3b,
     const float* Xp, const int* csp, const int* cep,
     int B, int n, int K, int BUF, bool buf_in_smem, int smem_bytes, int par0, int use_l46_cfg,
     const SplitArgs& a, uint32_t* bt_p, unsigned long long* gbuf_p,
     int64_t* states_p, int* status_p) {
   if constexpr (!REF) {
+    if (use_384_3b) {
+      auto kern = pmsplit_fwd_384_3b<IS_Q2, KSC>;
+      configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes);
+      kern<<<B, 384, smem_bytes, stream>>>(
+          Xp, csp, cep, B, n, K, BUF, buf_in_smem ? 1 : 0, par0, use_l46_cfg, a, bt_p, gbuf_p, states_p, status_p);
+      return;
+    }
     if (use_3b) {
       auto kern = pmsplit_fwd_3b<IS_Q2, KSC>;
       configure_kernel_smem(dev, reinterpret_cast<const void*>(kern), smem_bytes);
@@ -2003,7 +2113,7 @@ static std::vector<torch::Tensor> run_encode(
   a.delta = (int)delta;
   a.centre = (float)centre;
   a.unit = (float)unit;
-  a.tmul = DEFAULT_TMUL;
+  a.tmul = is_q2 ? 2.40f : 2.00f;
 
   const int dev = X.get_device();
   const DevInfo di = get_dev_info(dev);
@@ -2015,10 +2125,10 @@ static std::vector<torch::Tensor> run_encode(
 
   // Dynamic architecture-portable BUF & occupancy selection across sm_80 (163 KiB),
   // sm_86/89/120 (99 KiB RTX PRO 6000 Blackwell), and sm_90/100 (227 KiB H100/H200/B200):
-  //   - K <= 512: BUF = 2048 (~34-36 KiB -> 3 blk/SM on sm_80/90/100, 2 blk/SM on sm_86/89/120)
+  //   - K <= 512: BUF = 2048 (~30-32 KiB -> 3 blk/SM x 384 threads even on 99 KiB sm_86/89/120!)
   //   - K <= 1024: Q3 uses BUF = 4096 when 2 blocks/SM still fit (sm_80/90/100), else BUF = 2048
-  //     (~47.8 KiB -> preserves 2 blocks/SM occupancy on 99 KiB sm_86/89/120 GPUs!)
-  //   - K <= 2048: BUF = 4096 (~87.8 KiB -> fits in SMEM even on 99 KiB sm_120, 2 blk/SM on sm_90/100!)
+  //     (~43.5 KiB -> preserves 2 blocks/SM occupancy on 99 KiB sm_86/89/120 GPUs!)
+  //   - K <= 2048: BUF = 4096 (~83.5 KiB -> fits in SMEM even on 99 KiB sm_120, 2 blk/SM on sm_90/100!)
   //   - K <= 4096: BUF = 8192 (uses global gbuf cleanly whenever SMEM exceeds opt-in limit)
   int BUF;
   if (K <= 512) {
@@ -2052,7 +2162,7 @@ static std::vector<torch::Tensor> run_encode(
 
   SpillPool sp_pool;
   if (!REF && BUF <= 4096) {
-    const int blk_per_sm = max(1, di.max_threads_sm / NT);
+    const int blk_per_sm = max(1, min(4, di.max_threads_sm / 256));
     const int nres = max(1, di.sm_count * blk_per_sm);
     sp_pool = get_spill_pool(dev, stream, nres, DEFAULT_SPN, X.device());
     a.spill = reinterpret_cast<unsigned long long*>(sp_pool.spill.data_ptr<int64_t>());
@@ -2072,8 +2182,11 @@ static std::vector<torch::Tensor> run_encode(
   auto cs = cstart.is_contiguous() ? cstart : cstart.contiguous();
   auto ce = (cend.numel() && !cend.is_contiguous()) ? cend.contiguous() : cend;
 
-  const bool want_3b = (K <= 512) || (is_q2 != 0);
-  const bool use_3b = (!REF) && want_3b && (di.max_threads_sm >= 3 * NT) && (smem_bytes * 3 <= smem_per_sm_avail);
+  const bool use_384_3b = (!REF) && (K <= 512) && (BUF <= 2048) && (B > 2 * di.sm_count) &&
+                          (di.max_threads_sm >= 3 * 384) && (smem_bytes * 3 <= smem_per_sm_avail);
+  const bool want_3b = (!use_384_3b) && ((K <= 512) || (is_q2 != 0));
+  const bool use_3b = (!REF) && want_3b && (di.max_threads_sm >= 3 * NT) && (smem_bytes * 3 <= smem_per_sm_avail) &&
+                      (di.max_threads_sm >= 2048);
 
   const float* Xp = Xc.data_ptr<float>();
   const int* csp = cs.data_ptr<int>();
@@ -2085,18 +2198,18 @@ static std::vector<torch::Tensor> run_encode(
 
   if (is_q2) {
     if (kS_c == 6) {
-      launch_spec<REF, true, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, true, 6>(dev, stream, use_384_3b, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                 (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     } else {
-      launch_spec<REF, true, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, true, 8>(dev, stream, use_384_3b, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                 (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     }
   } else {
     if (kS_c == 8) {
-      launch_spec<REF, false, 8>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, false, 8>(dev, stream, use_384_3b, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                  (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     } else {
-      launch_spec<REF, false, 6>(dev, stream, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
+      launch_spec<REF, false, 6>(dev, stream, use_384_3b, use_3b, Xp, csp, cep, B, n, (int)K, BUF, buf_in_smem, smem_bytes,
                                  (int)par0, 1, a, bt_p, gbuf_p, states_p, status_p);
     }
   }
