@@ -360,22 +360,34 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
             role, unit, leader, key, plain, two, c = (
                 e["role"], e["unit"], e["leader"], e["key"], e["plain"], e["two"], e["c"]
             )
-            if leader not in h_gpu:
-                h_gpu[leader] = hres["H"][leader].to(dev)
-            H = h_gpu[leader]
-            n_in = H.shape[0]
-            U = ctx.rots.get(key, n_in)
+            H_src = hres["H"][leader]
+            n_in = H_src.shape[0]
             up = ctx.up_on and leader in hres.get("up", {})
+            host_metric = (up and is_cuda and n_in >= 8192
+                           and torch.cuda.get_device_properties(dev).total_memory < (20 << 30))
+            if host_metric:
+                H = H_src.cpu()
+            else:
+                if leader not in h_gpu:
+                    h_gpu[leader] = H_src.to(dev)
+                H = h_gpu[leader]
+            U = ctx.rots.get(key, n_in)
             if up and leader not in up_cache:
+                if host_metric:
+                    log(f"  {unit}: solving the {n_in}-wide upstream correction in host RAM")
                 up_cache[leader] = upstream_metric(H, hres["up"][leader], ctx.up_lambda, ctx.up_rho, ctx.damp,
                                                    ctx.up_ridge)
             if (leader, key) not in hq_cache:
-                hq_cache[(leader, key)] = rotate_hessian(up_cache[leader][0] if up else H, U)
+                metric = up_cache[leader][0].to(dev) if up else H
+                hq_cache[(leader, key)] = rotate_hessian(metric, U)
+                del metric
             Hq = hq_cache[(leader, key)]
             W = layer.get_submodule(name).weight.data.to(dev, torch.float32)
             V = ctx.rots.get(f"{rk}.out.{name}", W.shape[0])
             if up:   # the rounding target W F (original basis), rounded in the metric G
-                Wt = (W.double() @ up_cache[leader][1]).float()
+                correction = up_cache[leader][1]
+                Wt = (W.to(device=correction.device, dtype=torch.float64) @ correction).to(dev, torch.float32)
+                del correction
                 pstats.setdefault(unit, {})["upstream"] = dict(
                     up_cache[leader][2], corr=float((Wt - W).pow(2).sum() / W.pow(2).sum().clamp_min(1e-30)))
                 Wq = rotate_weight(Wt, U, V)

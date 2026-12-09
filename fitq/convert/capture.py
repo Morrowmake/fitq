@@ -229,14 +229,18 @@ class UpstreamTap:
             X0 = self.X.pop(name)
             E = (X.float() - X0.float()).to(X.dtype)
             Et = E.T.contiguous()
-            c = _mm32(X0.T.contiguous(), Et)
-            nn_ = _mm32(Et, Et)
             if name not in self.C:
-                self.C[name] = torch.zeros_like(c, dtype=torch.float64)
-                self.N[name] = torch.zeros_like(nn_, dtype=torch.float64)
+                width = X.shape[1]
+                device = X.device
+                if X.is_cuda and width >= 8192 and torch.cuda.get_device_properties(device).total_memory < (20 << 30):
+                    device = torch.device("cpu")
+                self.C[name] = torch.zeros((width, width), dtype=torch.float64, device=device)
+                self.N[name] = torch.zeros_like(self.C[name])
                 self.n[name] = 0
-            self.C[name].add_(c)
-            self.N[name].add_(nn_)
+            # Transfer each FP32 product separately. Accumulation remains FP64
+            # in call order, with no pair of wide GPU products kept live.
+            self.C[name].add_(_mm32(X0.T.contiguous(), Et).to(self.C[name].device))
+            self.N[name].add_(_mm32(Et, Et).to(self.N[name].device))
             self.n[name] += X.shape[0]
             if self._allow_stop and not self.X:
                 raise _StopForward()
