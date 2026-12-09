@@ -767,6 +767,14 @@ def main(argv=None, *, hout_legacy: str | None = None):
         sc = streams["comp"]
         if l > 0:
             return sc.h[par][rows].to(dev)
+        if a.embedding_choice == "int8row" and getattr(arch, "model_type", None) == "qwen3_5":
+            from fitq.format.tables import int8_rows
+
+            # This architecture directly looks up rows. Int8 scales are per row,
+            # so encoding only the current batch reconstructs the same values.
+            raw = arch.embed(sc.ids[rows])
+            _, reconstructed = int8_rows(st.embedding_name, raw.flatten(0, -2), need_record=False)
+            return reconstructed.reshape(raw.shape).to(dev, raw.dtype)
         if "w" not in emb_q:   # once: the whole table as stored (per row, so equal to the file's rows)
             from fitq.format.tables import int8_rows, rows_values
             if a.embedding_choice == "int8row":
