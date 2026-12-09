@@ -595,6 +595,15 @@ def _rotated_standin_3d(
     err_vec = torch.empty(E, dtype=torch.float64, device=dev)
     norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
     step = max(1, int(expert_batch))
+    batch_limit = os.environ.get("FITQ_STANDIN_EXPERT_BATCH")
+    if batch_limit is not None:
+        try:
+            limit = int(batch_limit)
+            if limit < 1:
+                raise ValueError
+        except ValueError:
+            raise ValueError("FITQ_STANDIN_EXPERT_BATCH must be a positive integer") from None
+        step = min(step, limit)
 
     for e0 in range(0, E, step):
         e1 = min(E, e0 + step)
@@ -1260,6 +1269,18 @@ def _check_cold_expert_coverage(
         "low_frac": low_frac,
         "warned": warned,
     }
+
+
+def _qcache_reserve_gib() -> float:
+    """Leave free GPU memory for temporary probe weights on small cards."""
+    raw = os.environ.get("FITQ_SENS_VRAM_RESERVE_GIB", "6")
+    try:
+        reserve = float(raw)
+        if not math.isfinite(reserve) or reserve < 0:
+            raise ValueError
+    except ValueError:
+        raise ValueError("FITQ_SENS_VRAM_RESERVE_GIB must be a finite, non-negative number") from None
+    return reserve
 
 
 def _vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
@@ -3243,7 +3264,7 @@ def run_auto_sensitivity(
                                 spill_dir / f"qcache_l{l}",
                                 mem_cap_bytes=q_cache_cap_bytes,
                                 vram_dev=dev,
-                                vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=6.0),
+                                vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=_qcache_reserve_gib()),
                             )
                             if (need_whole and (probe_order or need_submap))
                             else None
@@ -3569,7 +3590,7 @@ def run_auto_sensitivity(
                             spill_dir / f"qcache_l{l}",
                             mem_cap_bytes=q_cache_cap_bytes,
                             vram_dev=dev,
-                            vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=6.0),
+                            vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=_qcache_reserve_gib()),
                         )
                         if (need_whole and (probe_order or need_submap))
                         else None

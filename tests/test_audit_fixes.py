@@ -1034,6 +1034,36 @@ def test_qwen4_moe_settings_and_automap_source_files(tmp_path):
     assert "encoding_qwen4.py" in sf
 
 
+def test_qwen4_sensitivity_memory_limits(monkeypatch):
+    from fitq.budget import auto_sensitivity as sens
+
+    weight = torch.randn(7, 32, 64, generator=torch.Generator().manual_seed(101)).to(torch.bfloat16)
+    baseline = sens._rotated_standin_3d(weight, bits=4, seed=13, expert_batch=7)
+    batches = []
+    make_signs = sens._rht_signs_batched
+
+    def record_batch(count, *args):
+        batches.append(count)
+        return make_signs(count, *args)
+
+    monkeypatch.setattr(sens, "_rht_signs_batched", record_batch)
+    monkeypatch.setenv("FITQ_STANDIN_EXPERT_BATCH", "2")
+    bounded = sens._rotated_standin_3d(weight, bits=4, seed=13, expert_batch=7)
+    assert max(batches) == 2
+    torch.testing.assert_close(baseline[0], bounded[0], rtol=0, atol=5e-4)
+    assert bounded[1:3] == pytest.approx(baseline[1:3], rel=1e-6)
+    assert bounded[3] == pytest.approx(baseline[3], rel=1e-6)
+    monkeypatch.setenv("FITQ_STANDIN_EXPERT_BATCH", "0")
+    with pytest.raises(ValueError, match="positive integer"):
+        sens._rotated_standin_3d(weight, bits=4, seed=13, expert_batch=7)
+
+    monkeypatch.setenv("FITQ_SENS_VRAM_RESERVE_GIB", "13")
+    assert sens._qcache_reserve_gib() == 13.0
+    monkeypatch.setenv("FITQ_SENS_VRAM_RESERVE_GIB", "nan")
+    with pytest.raises(ValueError, match="finite, non-negative"):
+        sens._qcache_reserve_gib()
+
+
 def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
     """Bug 1: fitq quantize passes --moe-cover-cap and --moe-cover-n so >128-row coverage pools are never
     truncated by driver.py's default cap 2.0, and stop_at aligns with d_in / --moe-cover-n."""
