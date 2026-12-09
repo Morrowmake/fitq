@@ -3857,6 +3857,10 @@ def run_auto_sensitivity(
 
         # Release any cached looped raw layers before loading W_head so head scoring gets full VRAM headroom.
         prefetcher.clear_cache()
+        if getattr(arch, "model_type", None) == "qwen3_5" and not arch.tied:
+            # The decoder passes are complete and this head has its own weights.
+            # Keeping the FP32 embeddings here would crowd the head probes off 16 GiB cards.
+            arch.embed_w = None
         _free_mem(dev, force=True)
 
         # Load W_head ONCE directly onto dev and reuse across final_eval_items and lm_head scoring (0 redundant PCIe copies!)
