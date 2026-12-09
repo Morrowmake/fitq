@@ -150,7 +150,7 @@ class _Job:
                 del Uo_blk
         else:
             Uo64 = hinv_chol(Hop, f"{what}: output factor")
-            Uo = Uo64.float()
+            Uo = Uo64.float().to(W.device)
             del Uo64
         d = q.block_cols
         if d != 16:
@@ -200,14 +200,16 @@ class _Job:
         else:
             # Pre-reverse Uo along block-row axis while preserving exact inner strides of UoA = Uo.view(m, R, tr)[:kmax, a_sl, :].permute(1, 2, 0)
             # so prepare() computes bmm(UoA_rev, Gc_asc).flip(0) with zero-copy Gc_asc (eliminates ~500 GB/linear of Gm[:, c, :] copies, 0 ULP diff).
+            col_major = Uo.stride(0) == 1
             uo_p = Uo.view(m, self.R, tr).permute(1, 2, 0).flip(0)
-            if Uo.stride(0) == 1:
+            del Uo
+            if col_major:
                 self.UoA_all_rev = uo_p.contiguous()
             else:
                 self.UoA_all_rev = uo_p.transpose(-1, -2).contiguous().transpose(-1, -2)
             self.UoA_blk = None
             self.UoA_blk_rev = None
-            del Uo, uo_p
+            del uo_p
         self.Ui3_rev = Ui.view(self.C, d, n).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
         del Ui
         self.state = {}

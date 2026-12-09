@@ -44,6 +44,7 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.checkpoint import checkpoint
 
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.families import (
@@ -450,6 +451,16 @@ class HyV4FlashAttention(nn.Module):
 
         self.compressed_indexer = None if self.is_sliding else HyV4FlashCompressedIndexer(tc)
 
+    @staticmethod
+    def _attend_chunk(q, k, v, sink, mask, scale):
+        scores = torch.einsum("bqhd,bkhd->bhqk", q.float(), k.float()) * scale
+        scores = scores.masked_fill(~mask, float("-inf"))
+        max_s = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
+        exp_s = torch.where(mask, torch.exp(scores - max_s), torch.zeros_like(scores))
+        denom = exp_s.sum(dim=-1, keepdim=True) + torch.exp(sink - max_s)
+        probs = (exp_s / denom).to(v.dtype)
+        return torch.einsum("bhqk,bkhd->bqhd", probs, v)
+
     def _attend_with_sinks(
         self,
         q: torch.Tensor,
@@ -465,6 +476,9 @@ class HyV4FlashAttention(nn.Module):
         win = self.sliding_window
 
         q_chunk = 256
+        # H_out differentiates a full row. Recompute each query chunk separately so the graph
+        # never retains the score and softmax matrices for every chunk at once.
+        recompute = q.is_cuda and torch.is_grad_enabled() and q.requires_grad
         out_chunks = []
         for q0 in range(0, seqlen, q_chunk):
             q1 = min(q0 + q_chunk, seqlen)
@@ -473,7 +487,6 @@ class HyV4FlashAttention(nn.Module):
             qb = q[:, q0:q1]
             kb = k[:, k0:k1]
             vb = v[:, k0:k1]
-            scores = torch.einsum("bqhd,bkhd->bhqk", qb.float(), kb.float()) * scale
             if sel_mask is not None:
                 m = sel_mask[:, q0:q1, k0:k1].unsqueeze(1)
             else:
@@ -483,12 +496,10 @@ class HyV4FlashAttention(nn.Module):
                 if win > 0:
                     m = m & (qp - kp < win)
                 m = m.view(1, 1, q1 - q0, k1 - k0)
-            scores = scores.masked_fill(~m, float("-inf"))
-            max_s = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
-            exp_s = torch.where(m, torch.exp(scores - max_s), torch.zeros_like(scores))
-            denom = exp_s.sum(dim=-1, keepdim=True) + torch.exp(sink - max_s)
-            probs = (exp_s / denom).to(vb.dtype)
-            out_chunks.append(torch.einsum("bhqk,bkhd->bqhd", probs, vb))
+            args = (qb, kb, vb, sink, m, scale)
+            out = (checkpoint(self._attend_chunk, *args, use_reentrant=False, preserve_rng_state=False)
+                   if recompute else self._attend_chunk(*args))
+            out_chunks.append(out)
         return torch.cat(out_chunks, dim=1) if len(out_chunks) > 1 else out_chunks[0]
 
     def forward(self, x: torch.Tensor, freqs_cis: torch.Tensor) -> torch.Tensor:
@@ -982,18 +993,20 @@ class HyV4FlashArch(BaseArch):
         is_dense = self._mlp_types[l] == "dense"
         return HyV4FlashBlock(self.tc, l, is_sliding=is_sliding, is_dense_mlp=is_dense, engram_layout=self.engram_layout)
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts=False) -> dict:
         p = self.layer_prefix(l)
         # Skip giant host-side Engram table and CPU lookup_table (handled host-side in _HyV4EngramHasher).
         skip_suffixes = ("engram_layer.multi_head_embedding.embedding.weight", "engram_layer.lookup_table")
         names = [k for k in self.layer_names(l) if not k.endswith(skip_suffixes)]
+        if skip_routed_experts:
+            names = [k for k in names if not k.startswith(p + "mlp.experts.")]
         got = self.ck.get_many(names, pool) if pool is not None else [self.ck.get(k) for k in names]
         return {k[len(p) :]: t for k, t in zip(names, got)}
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts=False) -> nn.Module:
         from fitq.convert.arch import set_module_tensor
 
-        raw = self.read_layer(l, self.read_pool) if raw is None else raw
+        raw = self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
         params = dict(layer.named_parameters()) | dict(layer.named_buffers())
@@ -1012,18 +1025,23 @@ class HyV4FlashArch(BaseArch):
                 target_dt = self.dtype
             set_module_tensor(layer, name, t.to(self.dev, target_dt))
             filled.add(name)
-        missing = [n for n, _ in layer.named_parameters() if n not in filled]
+        missing = [n for n, _ in layer.named_parameters() if n not in filled
+                   and not (skip_routed_experts and n.startswith("mlp.experts."))]
         if missing:
             raise KeyError(f"layer {l}: parameters without a checkpoint tensor: {missing}")
         refuse_empty_buffers(layer, f"layer {l}", filled)
         layer.eval().requires_grad_(False)
         ex = self.experts(layer)
-        if ex is not None:
+        if ex is not None and not skip_routed_experts:
             ex.forward = grouped_experts_forward.__get__(ex)
             pin_router(self.router(layer), self.st.arch["routers"])
             ex.fitq_blocks = self.expert_blocks(l)
         self.patch_layer(layer, l)
         return layer
+
+    def build_dense_rounding_layer(self, l: int) -> nn.Module:
+        """Materialize the dense weights for rounding from captured statistics, without the routed expert banks."""
+        return self.build_layer(l, skip_routed_experts=True)
 
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         e = F.embedding(ids.to(self.dev), self.embed_w)  # [B, S, D]

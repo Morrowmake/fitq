@@ -964,6 +964,9 @@ class _Capture:
         already known to be one-sided/plain/exact from --width-map."""
         self.prec, self.what, self.sums = prec, what, sums
         self.dense: dict[str, torch.Tensor] = {}
+        # Hy4's dense Gram matrices can occupy several GiB beside the rebuilt block.
+        # Keep inactive accumulators on the host and retain GPU accumulation order.
+        self.host_dense = getattr(arch, "model_type", None) == "hy_v4_flash" and torch.device(dev).type == "cuda"
         # linears whose output reaches the loss only through an index selection (Flash-Next's QSA indexer projection:
         # bool mask from a top-k) get no gradient by design: no output statistics (rounded one-sided)
         skip = tuple(getattr(arch, "no_grad_linears", ()))
@@ -1012,7 +1015,7 @@ class _Capture:
 
             self.handles.append(arch.moe_block(moe_layer).register_forward_hook(moe_out))
         if init is not None:
-            self.dense = {n: t.to(dev) for n, t in init["dense"].items()}
+            self.dense = {n: t.to("cpu" if self.host_dense else dev) for n, t in init["dense"].items()}
 
     def _fwd(self, name):
         def f(mod, inp, out):
@@ -1025,9 +1028,12 @@ class _Capture:
             g2 = g.reshape(-1, g.shape[-1])
             acc = self.dense.get(name)
             if acc is None:
-                acc = self.dense[name] = torch.zeros(g2.shape[1], g2.shape[1], device=g2.device)
+                acc = torch.zeros(g2.shape[1], g2.shape[1], device=g2.device)
+            elif self.host_dense:
+                acc = acc.to(g2.device)
             self.prec.check()
             _gram_add(acc, g2, self.sums)
+            self.dense[name] = acc.cpu() if self.host_dense else acc
         return h
 
     def set_row(self, i: int) -> None:
