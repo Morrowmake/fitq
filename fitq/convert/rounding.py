@@ -399,6 +399,7 @@ def _ldlq_steps(
     assert G % d == 0 and n_in % d == 0, (G, d, n_in)
     B = _lazy_size(n_in, d, G, lazy)
     Q = torch.empty_like(W_work)
+    use_fused_q = bool(getattr(q, "_supports_ldlq_fused", False) and d == 16 and W_work.is_cuda)
     for i1 in range(0, n_in, B):
         i2 = min(i1 + B, n_in)
         if i1 % G == 0 and G > B:
@@ -411,13 +412,23 @@ def _ldlq_steps(
             if col % G == 0 and G <= B:
                 q.fit_group(W1[:, j:j + G], col)
             wb = W1[:, j:j + d]
+            need_fb = (j + d < i2 - i1 or i2 < n_in)
+            q_dst = Q[:, col:col + d] if use_fused_q else None
+            if use_fused_q:
+                q._ldlq_out_dst = q_dst
+                q._ldlq_want_diff = need_fb
             qb = yield wb, col
-            Q[:, col:col + d] = qb
-            if j + d < i2 - i1 or i2 < n_in:
+            diff_fb = getattr(q, "last_diff", None) if use_fused_q else None
+            if use_fused_q:
+                q.last_diff = None
+            if qb is not q_dst:
+                Q[:, col:col + d] = qb
+            if need_fb:
+                err = diff_fb if diff_fb is not None else (wb - qb)
                 if d == 1:
-                    e = (wb - qb) / U1[j, j]
+                    e = err / U1[j, j]
                 else:
-                    e = (wb - qb) @ Ubinv[col // d]
+                    e = err @ Ubinv[col // d]
                 if j + d < i2 - i1:
                     W1[:, j + d:] -= e @ U1[j:j + d, j + d:]
                 if E1 is not None:

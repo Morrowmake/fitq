@@ -70,14 +70,78 @@ struct KernelIO {
   const float* X;
   uint32_t* bt_pool;
   int64_t* states_out;
-  float* out_dec;      // optional [B, n, 4] fp32 decoded values (nullptr if unused)
-  int* status_out;     // [B] int32: 0 = ok, -999999 = non-finite, < 0 = error
-  int* tile_ctr;       // meta[2]
-  int* retry_ctr;      // meta[3]
-  int* hdr;            // meta[0] = number of tiles queued for on-stream retry
-  int* retry_idx;      // [B] int32 tile indices for on-stream retry
+  float* out_dec;          // optional fp32 decoded output (scaled when s_row != nullptr)
+  float* diff_out;         // optional contiguous [B, 16, 16] fp32 diff = __fsub_rn(X_raw, out_dec)
+  const float* s_row;      // optional [B*16] fp32 per-row scales (row-major 16x16 LDLQ mode when != nullptr)
+  int* status_out;         // optional [B] int32: 0 = ok, -999999 = non-finite, < 0 = error
+  int* status_acc;         // optional [1] int32 device accumulator (bit 0: non-finite, bit 1: error)
+  int* tile_ctr;           // meta[2]
+  int* retry_ctr;          // meta[3]
+  int* hdr;                // meta[0] = number of tiles queued for on-stream retry
+  int* retry_idx;          // [B] int32 tile indices for on-stream retry
+  int64_t x_row_stride;    // row stride of X in elements when s_row != nullptr
+  int64_t dec_row_stride;  // row stride of out_dec in elements when s_row != nullptr
   int B, n, K, persistent, all_retry;
 };
+
+__device__ __forceinline__ void record_tile_status(const KernelIO& io, int b, int code) {
+  if (io.status_out) io.status_out[b] = code;
+  if (io.status_acc && code != 0) {
+    atomicOr(io.status_acc, (code == -999999) ? 1 : 2);
+  }
+}
+
+__device__ __forceinline__ float load_tile_elem(const KernelIO& io, int b, int i) {
+  if (!io.s_row) {
+    return io.X[(size_t)b * (size_t)(io.n * 4) + (size_t)i];
+  }
+  const int r_loc = i >> 4;
+  const int c_loc = i & 15;
+  const int64_t grow = (int64_t)b * 16 + r_loc;
+  const float xr = io.X[grow * io.x_row_stride + c_loc];
+  const float sv = io.s_row[grow];
+  return __fdiv_rn(xr, sv);
+}
+
+__device__ __forceinline__ void store_step_dec_diff(
+    const KernelIO& io, int b, int t, float dq0, float dq1, float dq2, float dq3) {
+  if (!io.out_dec && !io.diff_out) return;
+  if (!io.s_row) {
+    if (io.out_dec) {
+      const size_t out_off = (size_t)b * (size_t)io.n + (size_t)t;
+      reinterpret_cast<float4*>(io.out_dec)[out_off] = make_float4(dq0, dq1, dq2, dq3);
+    }
+    return;
+  }
+  const int r_loc = t >> 2;
+  const int c_base = (t & 3) << 2;
+  const int64_t grow = (int64_t)b * 16 + r_loc;
+  const float sv = io.s_row[grow];
+  const float s0 = __fmul_rn(dq0, sv);
+  const float s1 = __fmul_rn(dq1, sv);
+  const float s2 = __fmul_rn(dq2, sv);
+  const float s3 = __fmul_rn(dq3, sv);
+  if (io.out_dec) {
+    float* const dp = io.out_dec + grow * io.dec_row_stride + c_base;
+    if (((io.dec_row_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u)) {
+      *reinterpret_cast<float4*>(dp) = make_float4(s0, s1, s2, s3);
+    } else {
+      dp[0] = s0; dp[1] = s1; dp[2] = s2; dp[3] = s3;
+    }
+  }
+  if (io.diff_out) {
+    const float* const xp = io.X + grow * io.x_row_stride + c_base;
+    float4 xr;
+    if (((io.x_row_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u)) {
+      xr = *reinterpret_cast<const float4*>(xp);
+    } else {
+      xr = make_float4(xp[0], xp[1], xp[2], xp[3]);
+    }
+    const size_t out_off = (size_t)b * (size_t)io.n + (size_t)t;
+    reinterpret_cast<float4*>(io.diff_out)[out_off] = make_float4(
+        __fsub_rn(xr.x, s0), __fsub_rn(xr.y, s1), __fsub_rn(xr.z, s2), __fsub_rn(xr.w, s3));
+  }
+}
 
 struct alignas(16) Fixed {
   float tab_err[256];             // 1024 B
@@ -1370,18 +1434,16 @@ __device__ __noinline__ void close_and_reconstruct(
           if (e < best_e) { best_e = e; best_f = f; }
         }
         f_pack |= ((uint32_t)best_f << (4 * v));
-        if (io.out_dec) {
+        if (io.out_dec || io.diff_out) {
           dq[v] = __fmul_rn(__fsub_rn((float)(base_q + a.delta * best_f), a.centre), a.unit);
         }
       }
       const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
       io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
-      if (io.out_dec) {
-        reinterpret_cast<float4*>(io.out_dec)[out_off] = make_float4(dq[0], dq[1], dq[2], dq[3]);
-      }
+      store_step_dec_diff(io, b, t, dq[0], dq[1], dq[2], dq[3]);
     }
   }
-  if (tid == 0) io.status_out[b] = 0;
+  if (tid == 0) record_tile_status(io, b, 0);
 }
 
 template <int KM, int NT, int UNR>
@@ -1396,7 +1458,7 @@ __device__ __forceinline__ void encode_one_tile(
   const int n4_u = (n * 4 + NT - 1) & ~(NT - 1);
   for (int i = tid; i < n4_u; i += NT) {
     if (i < n * 4) {
-      const float xv = io.X[(size_t)b * (size_t)(n * 4) + i];
+      const float xv = load_tile_elem(io, b, i);
       L::xs()[i] = xv;
       if (!isfinite(xv)) nonfin = 1;
       else if (fabsf(xv) > X_LIMIT) huge = 1;
@@ -1414,7 +1476,7 @@ __device__ __forceinline__ void encode_one_tile(
   if (F->flag) {
     if (tid == 0) {
       if (F->flag & 1) {
-        io.status_out[b] = -999999;
+        record_tile_status(io, b, -999999);
       } else {
         io.retry_idx[atomicAdd(&io.hdr[0], 1)] = b;
       }
@@ -1808,7 +1870,7 @@ __global__ void __launch_bounds__(256, 1) pmsplit_q2_retry_kern(
     const int n4_u = (n * 4 + NT - 1) & ~(NT - 1);
     for (int i = tid; i < n4_u; i += NT) {
       if (i < n * 4) {
-        const float xv = io.X[(size_t)b * (size_t)(n * 4) + i];
+        const float xv = load_tile_elem(io, b, i);
         S->xs[i] = xv;
         if (!isfinite(xv)) nonfin = 1;
       }
@@ -1820,14 +1882,14 @@ __global__ void __launch_bounds__(256, 1) pmsplit_q2_retry_kern(
     if (lane == 0 && nonfin) atomicOr(&S->flag, 1);
     __syncthreads();
     if (S->flag) {
-      if (tid == 0) io.status_out[b] = -999999;
+      if (tid == 0) record_tile_status(io, b, -999999);
       __syncthreads();
       continue;
     }
 
     int err1 = retry_beam_steps_q2(S, a, n, n, n - h, true, h, 0, K, nullptr);
     if (err1 != 0) {
-      if (tid == 0) io.status_out[b] = err1;
+      if (tid == 0) record_tile_status(io, b, err1);
       __syncthreads();
       continue;
     }
@@ -1835,7 +1897,7 @@ __global__ void __launch_bounds__(256, 1) pmsplit_q2_retry_kern(
     const int st = S->o_state;
     int err2 = retry_beam_steps_q2(S, a, n, n - 4, 0, false, h, st, K, bt_tile);
     if (err2 != 0) {
-      if (tid == 0) io.status_out[b] = err2;
+      if (tid == 0) record_tile_status(io, b, err2);
       __syncthreads();
       continue;
     }
@@ -1961,7 +2023,7 @@ __global__ void __launch_bounds__(256, 1) pmsplit_q2_retry_kern(
     }
     __syncthreads();
     if (S->flag) {
-      if (tid == 0) io.status_out[b] = -n;
+      if (tid == 0) record_tile_status(io, b, -n);
       __syncthreads();
       continue;
     }
@@ -1987,18 +2049,16 @@ __global__ void __launch_bounds__(256, 1) pmsplit_q2_retry_kern(
             if (e < best_e) { best_e = e; best_f = f; }
           }
           f_pack |= ((uint32_t)best_f << (4 * v));
-          if (io.out_dec) {
+          if (io.out_dec || io.diff_out) {
             dq[v] = __fmul_rn(__fsub_rn((float)(base_q + a.delta * best_f), a.centre), a.unit);
           }
         }
         const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
         io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
-        if (io.out_dec) {
-          reinterpret_cast<float4*>(io.out_dec)[out_off] = make_float4(dq[0], dq[1], dq[2], dq[3]);
-        }
+        store_step_dec_diff(io, b, t, dq[0], dq[1], dq[2], dq[3]);
       }
     }
-    if (tid == 0) io.status_out[b] = 0;
+    if (tid == 0) record_tile_status(io, b, 0);
     __syncthreads();
   }
 }
@@ -2134,7 +2194,8 @@ template <int KM, int NT, int MIN_BLKS, int UNR>
 static void dispatch_one(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
     const float* Xp, int B, int n, int K, const BeamArgs& a,
-    int64_t* states_p, float* out_dec_p, int* status_p) {
+    int64_t* states_p, float* out_dec_p, float* diff_out_p, const float* s_row_p,
+    int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
   constexpr int smem = Lay<KM, NT>::total;
   constexpr int smem_retry = (int)sizeof(RetrySmemQ2);
   auto kern = pmsplit_q2_fused_kern<KM, NT, MIN_BLKS, UNR>;
@@ -2158,11 +2219,16 @@ static void dispatch_one(
   io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
   io.states_out = states_p;
   io.out_dec = out_dec_p;
+  io.diff_out = diff_out_p;
+  io.s_row = s_row_p;
   io.status_out = status_p;
+  io.status_acc = status_acc_p;
   io.tile_ctr = meta_p + 2;
   io.retry_ctr = meta_p + 3;
   io.hdr = meta_p;
   io.retry_idx = ws.retry.data_ptr<int>();
+  io.x_row_stride = x_row_stride;
+  io.dec_row_stride = dec_row_stride;
   io.B = B;
   io.n = n;
   io.K = K;
@@ -2177,11 +2243,48 @@ static void dispatch_one(
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+static void dispatch_q2(
+    int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
+    const float* Xp, int B, int n, int K, const BeamArgs& a,
+    int64_t* states_p, float* out_dec_p, float* diff_out_p, const float* s_row_p,
+    int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
+  if (K <= 512) {
+    constexpr int smem_512 = Lay<512, 256>::total;
+    const bool six_blk_fits = (6 * (smem_512 + 1024) <= di.smem_per_sm);
+    if (B <= di.sm_count) {
+      dispatch_one<512, 512, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else if (B <= 8 * di.sm_count || !six_blk_fits) {
+      dispatch_one<512, 256, 4, 4>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else {
+      dispatch_one<512, 256, 6, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    }
+  } else if (K <= 1024) {
+    constexpr int smem_1024 = Lay<1024, 512>::total;
+    const bool three_blk_fits = (3 * (smem_1024 + 1024) <= di.smem_per_sm);
+    if (B <= di.sm_count) {
+      dispatch_one<1024, 1024, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else if (B <= 4 * di.sm_count || !three_blk_fits) {
+      dispatch_one<1024, 512, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else {
+      dispatch_one<1024, 512, 3, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    }
+  } else {
+    constexpr int smem_2048 = Lay<2048, 512>::total;
+    const bool two_blk_fits = (2 * (smem_2048 + 1024) <= di.smem_per_sm);
+    if (B <= di.sm_count || !two_blk_fits) {
+      dispatch_one<2048, 1024, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else {
+      dispatch_one<2048, 512, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    }
+  }
+}
+
 }  // namespace
 
 std::vector<torch::Tensor> encode_tiles(
     torch::Tensor X, int64_t f_bits, int64_t sc, int64_t delta, int64_t K, torch::Tensor fv, double centre,
-    double unit, c10::optional<torch::Tensor> out_dec = c10::nullopt) {
+    double unit, c10::optional<torch::Tensor> out_dec = c10::nullopt,
+    c10::optional<torch::Tensor> status_acc = c10::nullopt) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4 && X.size(0) > 0,
               "pmsplit_q2_fused: X must be a non-empty CUDA float32 [B, n, 4]");
   TORCH_CHECK(X.size(0) <= std::numeric_limits<int>::max(), "pmsplit_q2_fused: batch size exceeds int32 range");
@@ -2202,6 +2305,14 @@ std::vector<torch::Tensor> encode_tiles(
                 "pmsplit_q2_fused: out_dec must be contiguous CUDA float32 [B, n, 4] on X's device");
     out_dec_p = od.data_ptr<float>();
   }
+  int* status_acc_p = nullptr;
+  if (status_acc.has_value() && status_acc->defined()) {
+    const auto& sa = *status_acc;
+    TORCH_CHECK(sa.is_cuda() && sa.dtype() == torch::kInt32 && sa.is_contiguous() &&
+                sa.numel() >= 1 && sa.device() == X.device(),
+                "pmsplit_q2_fused: status_acc must be contiguous CUDA int32 [>=1] on X's device");
+    status_acc_p = sa.data_ptr<int>();
+  }
 
   const at::cuda::OptionalCUDAGuard device_guard(X.device());
   const int dev = X.get_device();
@@ -2210,53 +2321,125 @@ std::vector<torch::Tensor> encode_tiles(
   auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
   auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
   auto states = torch::empty({B, n}, opts_i64);
-  auto status = torch::empty({B}, opts_i32);
+  torch::Tensor status;
+  int* status_p = nullptr;
+  if (status_acc_p == nullptr) {
+    status = torch::empty({B}, opts_i32);
+    status_p = status.data_ptr<int>();
+  } else {
+    status = *status_acc;
+  }
 
   const float tmul = (K > 1024) ? 1.22f : 1.30f;
   const BeamArgs a = make_args(f_bits, sc, delta, fv, centre, unit, tmul);
   const DevInfo di = get_dev_info(dev);
   auto ws = get_workspace(dev, stream);
   std::lock_guard<std::mutex> ws_lock(ws->mu);
-  const float* Xp = Xc.data_ptr<float>();
-  int64_t* states_p = states.data_ptr<int64_t>();
-  int* status_p = status.data_ptr<int>();
+  dispatch_q2(dev, stream, di, X.device(), *ws, Xc.data_ptr<float>(), B, n, (int)K, a,
+              states.data_ptr<int64_t>(), out_dec_p, nullptr, nullptr, status_p, status_acc_p, 0, 0);
+  return {states, status};
+}
 
-  if (K <= 512) {
-    constexpr int smem_512 = Lay<512, 256>::total;
-    const bool six_blk_fits = (6 * (smem_512 + 1024) <= di.smem_per_sm);
-    if (B <= di.sm_count) {
-      dispatch_one<512, 512, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
-    } else if (B <= 8 * di.sm_count || !six_blk_fits) {
-      // 4 blocks / SM (64 regs, UNR=4): wave-tail guard + 99 KiB SMEM GPUs (sm_86/89/120, zero spills)
-      dispatch_one<512, 256, 4, 4>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
+std::vector<torch::Tensor> encode_tiles_ldlq(
+    torch::Tensor X_raw, torch::Tensor s_row, int64_t f_bits, int64_t sc, int64_t delta, int64_t K,
+    torch::Tensor fv, double centre, double unit,
+    c10::optional<torch::Tensor> out_dec = c10::nullopt,
+    c10::optional<torch::Tensor> diff_out = c10::nullopt,
+    c10::optional<torch::Tensor> status_acc = c10::nullopt) {
+  TORCH_CHECK(X_raw.is_cuda() && X_raw.dtype() == torch::kFloat32,
+              "pmsplit_q2_fused: X_raw must be CUDA float32");
+  int64_t m_rows = 0, x_row_stride = 16;
+  torch::Tensor X_use = X_raw;
+  if (X_raw.dim() == 2) {
+    TORCH_CHECK(X_raw.size(1) == 16 && X_raw.size(0) > 0 && (X_raw.size(0) % 16) == 0,
+                "pmsplit_q2_fused: 2D X_raw must have shape [B*16, 16]");
+    m_rows = X_raw.size(0);
+    if (X_raw.stride(1) != 1) {
+      X_use = X_raw.contiguous();
+      x_row_stride = 16;
     } else {
-      // ~26.5 KiB SMEM -> 6 blocks / SM (1536 thr / SM, UNR=2) on 164+ KiB GPUs (sm_80/90)
-      dispatch_one<512, 256, 6, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
+      x_row_stride = X_raw.stride(0);
     }
-  } else if (K <= 1024) {
-    constexpr int smem_1024 = Lay<1024, 512>::total;
-    const bool three_blk_fits = (3 * (smem_1024 + 1024) <= di.smem_per_sm);
-    if (B <= di.sm_count) {
-      dispatch_one<1024, 1024, 1, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
-    } else if (B <= 4 * di.sm_count || !three_blk_fits) {
-      // Mid-batch wave-tail guard + 99 KiB SMEM GPUs (sm_86/89/120): 2 blocks / SM (64 regs, zero spills)
-      dispatch_one<1024, 512, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
-    } else {
-      // ~44.8 KiB SMEM -> 3 blocks / SM (1536 thr / SM) on 164+ KiB GPUs (sm_80/90)
-      dispatch_one<1024, 512, 3, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
-    }
+  } else if (X_raw.dim() == 3) {
+    TORCH_CHECK(X_raw.size(0) > 0 && X_raw.size(1) == 16 && X_raw.size(2) == 16,
+                "pmsplit_q2_fused: 3D X_raw must have shape [B, 16, 16]");
+    m_rows = X_raw.size(0) * 16;
+    if (!X_raw.is_contiguous()) X_use = X_raw.contiguous();
+    x_row_stride = 16;
   } else {
-    constexpr int smem_2048 = Lay<2048, 512>::total;
-    const bool two_blk_fits = (2 * (smem_2048 + 1024) <= di.smem_per_sm);
-    if (B <= di.sm_count || !two_blk_fits) {
-      // 99 KiB GPUs (sm_86/89/120) or small batches: 1 block / SM with 1024 thr / SM (2x occupancy vs NT=512!)
-      dispatch_one<2048, 1024, 1, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
+    TORCH_CHECK(false, "pmsplit_q2_fused: X_raw must be 2D [B*16, 16] or 3D [B, 16, 16]");
+  }
+  const int64_t B64 = m_rows / 16;
+  TORCH_CHECK(B64 <= std::numeric_limits<int>::max(), "pmsplit_q2_fused: batch size exceeds int32 range");
+  const int B = static_cast<int>(B64);
+  constexpr int n = 64;
+  TORCH_CHECK(s_row.is_cuda() && s_row.dtype() == torch::kFloat32 && s_row.device() == X_raw.device() &&
+              s_row.numel() == m_rows,
+              "pmsplit_q2_fused: s_row must be CUDA float32 with B*16 elements on X_raw's device");
+  auto sr = s_row.reshape({m_rows}).contiguous();
+  TORCH_CHECK(f_bits >= 2 && f_bits <= 4, "pmsplit_q2_fused: f_bits must be 2, 3 or 4");
+  TORCH_CHECK(K >= 1 && K <= 2048, "pmsplit_q2_fused: K must be in 1..2048");
+  TORCH_CHECK(fv.numel() == 8, "pmsplit_q2_fused: fv must hold 8 uint32 constants (K0[0..3], K1[0..3])");
+
+  float* out_dec_p = nullptr;
+  int64_t dec_row_stride = 16;
+  if (out_dec.has_value() && out_dec->defined()) {
+    const auto& od = *out_dec;
+    TORCH_CHECK(od.is_cuda() && od.dtype() == torch::kFloat32 && od.device() == X_raw.device(),
+                "pmsplit_q2_fused: out_dec must be CUDA float32 on X_raw's device");
+    if (od.dim() == 2) {
+      TORCH_CHECK(od.size(0) == m_rows && od.size(1) == 16 && od.stride(1) == 1,
+                  "pmsplit_q2_fused: 2D out_dec must be [B*16, 16] with stride(1)==1");
+      dec_row_stride = od.stride(0);
+    } else if (od.dim() == 3) {
+      TORCH_CHECK(od.is_contiguous() && od.size(0) == B && od.size(1) == 16 && od.size(2) == 16,
+                  "pmsplit_q2_fused: 3D out_dec must be contiguous [B, 16, 16]");
+      dec_row_stride = 16;
     } else {
-      // ~78.8 KiB SMEM -> 2 blocks / SM (1024 thr / SM, 64 regs) on 164+ KiB GPUs (sm_80/90)
-      dispatch_one<2048, 512, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
+      TORCH_CHECK(false, "pmsplit_q2_fused: out_dec must be [B*16, 16] or [B, 16, 16]");
     }
+    out_dec_p = od.data_ptr<float>();
+  }
+  float* diff_out_p = nullptr;
+  if (diff_out.has_value() && diff_out->defined()) {
+    const auto& df = *diff_out;
+    TORCH_CHECK(df.is_cuda() && df.dtype() == torch::kFloat32 && df.is_contiguous() &&
+                df.device() == X_raw.device() && df.numel() == m_rows * 16,
+                "pmsplit_q2_fused: diff_out must be contiguous CUDA float32 with B*256 elements on X_raw's device");
+    diff_out_p = df.data_ptr<float>();
+  }
+  int* status_acc_p = nullptr;
+  if (status_acc.has_value() && status_acc->defined()) {
+    const auto& sa = *status_acc;
+    TORCH_CHECK(sa.is_cuda() && sa.dtype() == torch::kInt32 && sa.is_contiguous() &&
+                sa.numel() >= 1 && sa.device() == X_raw.device(),
+                "pmsplit_q2_fused: status_acc must be contiguous CUDA int32 [>=1] on X_raw's device");
+    status_acc_p = sa.data_ptr<int>();
   }
 
+  const at::cuda::OptionalCUDAGuard device_guard(X_raw.device());
+  const int dev = X_raw.get_device();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+  auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
+  auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
+  auto states = torch::empty({B, n}, opts_i64);
+  torch::Tensor status;
+  int* status_p = nullptr;
+  if (status_acc_p == nullptr) {
+    status = torch::empty({B}, opts_i32);
+    status_p = status.data_ptr<int>();
+  } else {
+    status = *status_acc;
+  }
+
+  const float tmul = (K > 1024) ? 1.22f : 1.30f;
+  const BeamArgs a = make_args(f_bits, sc, delta, fv, centre, unit, tmul);
+  const DevInfo di = get_dev_info(dev);
+  auto ws = get_workspace(dev, stream);
+  std::lock_guard<std::mutex> ws_lock(ws->mu);
+  dispatch_q2(dev, stream, di, X_raw.device(), *ws, X_use.data_ptr<float>(), B, n, (int)K, a,
+              states.data_ptr<int64_t>(), out_dec_p, diff_out_p, sr.data_ptr<float>(),
+              status_p, status_acc_p, x_row_stride, dec_row_stride);
   return {states, status};
 }
 
@@ -2274,6 +2457,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
         "Fused 2-pass Q2 split-trellis (t3p5) beam Viterbi encoder (sm_80+, async zero-sync)",
         py::arg("X"), py::arg("f_bits"), py::arg("sc"), py::arg("delta"),
         py::arg("K"), py::arg("fv"), py::arg("centre"), py::arg("unit"),
-        py::arg("out_dec") = c10::nullopt);
+        py::arg("out_dec") = c10::nullopt, py::arg("status_acc") = c10::nullopt);
+  m.def("encode_tiles_ldlq", &encode_tiles_ldlq,
+        "Fused row-major 16x16 LDLQ scale/encode/dequant/diff Q2 split-trellis encoder",
+        py::arg("X_raw"), py::arg("s_row"), py::arg("f_bits"), py::arg("sc"), py::arg("delta"),
+        py::arg("K"), py::arg("fv"), py::arg("centre"), py::arg("unit"),
+        py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
+        py::arg("status_acc") = c10::nullopt);
   m.def("clear_workspace", &clear_workspace, "Release persistent per-stream workspace");
 }

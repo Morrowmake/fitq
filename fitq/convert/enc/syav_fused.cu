@@ -113,14 +113,78 @@ struct KernelIO {
   const float* X;
   uint32_t* bt_pool;
   int64_t* states_out;
-  float* dec_out;
-  int* status_out;
+  float* dec_out;          // optional fp32 decoded output (scaled when s_row != nullptr)
+  float* diff_out;         // optional contiguous [B, 16, 16] fp32 diff = __fsub_rn(X_raw, dec_out)
+  const float* s_row;      // optional [B*16] fp32 per-row scales (row-major 16x16 LDLQ mode when != nullptr)
+  int* status_out;         // optional [B] int32 per-tile status (nullptr when status_acc-only)
+  int* status_acc;         // optional [1] int32 device accumulator (bit 0: non-finite, bit 1: error, bit 2: non-std fv)
   int* tile_ctr;
   int* retry_ctr;
-  int* hdr;        // [0] = number of tiles queued for on-stream syav_retry_kern
-  int* retry_idx;  // their tile indices
+  int* hdr;                // [0] = number of tiles queued for on-stream syav_retry_kern
+  int* retry_idx;          // their tile indices
+  int64_t x_row_stride;    // row stride of X in elements when s_row != nullptr
+  int64_t dec_row_stride;  // row stride of dec_out in elements when s_row != nullptr
   int B, n, K, persistent;
 };
+
+__device__ __forceinline__ void record_tile_status(const KernelIO& io, int b, int code) {
+  if (io.status_out) io.status_out[b] = code;
+  if (io.status_acc && code != 0) {
+    atomicOr(io.status_acc, (code == -999999) ? 1 : ((code > 0) ? 4 : 2));
+  }
+}
+
+__device__ __forceinline__ float load_tile_elem(const KernelIO& io, int b, int i) {
+  if (!io.s_row) {
+    return io.X[(size_t)b * (size_t)(io.n * 4) + (size_t)i];
+  }
+  const int r_loc = i >> 4;
+  const int c_loc = i & 15;
+  const int64_t grow = (int64_t)b * 16 + r_loc;
+  const float xr = io.X[grow * io.x_row_stride + c_loc];
+  const float sv = io.s_row[grow];
+  return __fdiv_rn(xr, sv);
+}
+
+__device__ __forceinline__ void store_step_dec_diff(
+    const KernelIO& io, int b, int t, float dq0, float dq1, float dq2, float dq3) {
+  if (!io.dec_out && !io.diff_out) return;
+  if (!io.s_row) {
+    if (io.dec_out) {
+      const size_t out_off = (size_t)b * (size_t)io.n + (size_t)t;
+      reinterpret_cast<float4*>(io.dec_out)[out_off] = make_float4(dq0, dq1, dq2, dq3);
+    }
+    return;
+  }
+  const int r_loc = t >> 2;
+  const int c_base = (t & 3) << 2;
+  const int64_t grow = (int64_t)b * 16 + r_loc;
+  const float sv = io.s_row[grow];
+  const float s0 = __fmul_rn(dq0, sv);
+  const float s1 = __fmul_rn(dq1, sv);
+  const float s2 = __fmul_rn(dq2, sv);
+  const float s3 = __fmul_rn(dq3, sv);
+  if (io.dec_out) {
+    float* const dp = io.dec_out + grow * io.dec_row_stride + c_base;
+    if (((io.dec_row_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u)) {
+      *reinterpret_cast<float4*>(dp) = make_float4(s0, s1, s2, s3);
+    } else {
+      dp[0] = s0; dp[1] = s1; dp[2] = s2; dp[3] = s3;
+    }
+  }
+  if (io.diff_out) {
+    const float* const xp = io.X + grow * io.x_row_stride + c_base;
+    float4 xr;
+    if (((io.x_row_stride & 3) == 0) && ((reinterpret_cast<uintptr_t>(xp) & 15u) == 0u)) {
+      xr = *reinterpret_cast<const float4*>(xp);
+    } else {
+      xr = make_float4(xp[0], xp[1], xp[2], xp[3]);
+    }
+    const size_t out_off = (size_t)b * (size_t)io.n + (size_t)t;
+    reinterpret_cast<float4*>(io.diff_out)[out_off] = make_float4(
+        __fsub_rn(xr.x, s0), __fsub_rn(xr.y, s1), __fsub_rn(xr.z, s2), __fsub_rn(xr.w, s3));
+  }
+}
 
 struct alignas(16) Fixed {
   float e0s[256];               // 1024 B: sorted lane-0 exact error e0(ro[pos])
@@ -1915,7 +1979,7 @@ __device__ __forceinline__ void encode_one_tile(
   const int n4_u = (n4 + NT - 1) & ~(NT - 1);
   for (int i = tid; i < n4_u; i += NT) {
     if (i < n4) {
-      const float xv = io.X[(size_t)b * (size_t)n4 + i];
+      const float xv = load_tile_elem(io, b, i);
       L::xs()[i] = xv;
       if (!isfinite(xv)) bad_nf = 1;
       else if (!(fabsf(xv) <= X_LIMIT)) bad_x = 1;
@@ -1936,7 +2000,7 @@ __device__ __forceinline__ void encode_one_tile(
   }
   __syncthreads();
   if (F->bad_nf) {
-    if (tid == 0) io.status_out[b] = -999999;
+    if (tid == 0) record_tile_status(io, b, -999999);
     return;
   }
   if (F->flag) {
@@ -2132,13 +2196,13 @@ __device__ __forceinline__ void encode_one_tile(
       const uint32_t prev = (t == 0) ? g_end : us[t - 1];
       const uint32_t st32 = (prev << KS) | (us[t] & L::SYM_MASK);
       io.states_out[(size_t)b * (size_t)n + (size_t)t] = (int64_t)st32;
-      if (io.dec_out != nullptr) {
+      if (io.dec_out != nullptr || io.diff_out != nullptr) {
         const uint32_t w = syav_word(st32 * a.K0[t & 3], a.M1);
-        float* const dst = io.dec_out + ((size_t)b * (size_t)n + (size_t)t) * 4;
-        dst[0] = ((float)(w & 0xFFu) - a.centre) * a.unit;
-        dst[1] = ((float)((w >> 8) & 0xFFu) - a.centre) * a.unit;
-        dst[2] = ((float)((w >> 16) & 0xFFu) - a.centre) * a.unit;
-        dst[3] = ((float)(w >> 24) - a.centre) * a.unit;
+        const float dq0 = __fmul_rn(__fsub_rn((float)(w & 0xFFu), a.centre), a.unit);
+        const float dq1 = __fmul_rn(__fsub_rn((float)((w >> 8) & 0xFFu), a.centre), a.unit);
+        const float dq2 = __fmul_rn(__fsub_rn((float)((w >> 16) & 0xFFu), a.centre), a.unit);
+        const float dq3 = __fmul_rn(__fsub_rn((float)(w >> 24), a.centre), a.unit);
+        store_step_dec_diff(io, b, t, dq0, dq1, dq2, dq3);
       }
     }
   }
@@ -2225,7 +2289,7 @@ __global__ void __launch_bounds__(256, 1) syav_retry_kern(
     const int n4 = n * 4;
     const int n4_u = (n4 + NT - 1) & ~(NT - 1);
     for (int i = tid; i < n4_u; i += NT) {
-      if (i < n4) S->xs[i] = io.X[(size_t)b * (size_t)n4 + i];
+      if (i < n4) S->xs[i] = load_tile_elem(io, b, i);
     }
     if (tid == 0) { S->o_state = 0; S->fail = 0; }
     __syncthreads();
@@ -2430,7 +2494,7 @@ __global__ void __launch_bounds__(256, 1) syav_retry_kern(
         scan_radix(0, 0u, R::MASK_G, 0);
         const int n_fin = S->cnt_fin;
         if (n_fin <= 0) {
-          if (tid == 0) io.status_out[b] = -(t + 1);
+          if (tid == 0) record_tile_status(io, b, -(t + 1));
           tile_failed = true;
           break;
         }
@@ -2627,7 +2691,7 @@ __global__ void __launch_bounds__(256, 1) syav_retry_kern(
     if (tid == 0) {
       int j = S->besti;
       if (S->ub >= 0x7F800000u || j < 0) {
-        io.status_out[b] = -n;
+        record_tile_status(io, b, -n);
         S->fail = 1;
       } else {
         if constexpr (KS == 8) {
@@ -2662,13 +2726,13 @@ __global__ void __launch_bounds__(256, 1) syav_retry_kern(
         const uint32_t prev = (t == 0) ? g_end : S->us[t - 1];
         const uint32_t st32 = (prev << KS) | (S->us[t] & R::SYM_MASK);
         io.states_out[(size_t)b * (size_t)n + (size_t)t] = (int64_t)st32;
-        if (io.dec_out != nullptr) {
+        if (io.dec_out != nullptr || io.diff_out != nullptr) {
           const uint32_t w = syav_word(st32 * a.K0[t & 3], a.M1);
-          float* const dst = io.dec_out + ((size_t)b * (size_t)n + (size_t)t) * 4;
-          dst[0] = ((float)(w & 0xFFu) - a.centre) * a.unit;
-          dst[1] = ((float)((w >> 8) & 0xFFu) - a.centre) * a.unit;
-          dst[2] = ((float)((w >> 16) & 0xFFu) - a.centre) * a.unit;
-          dst[3] = ((float)(w >> 24) - a.centre) * a.unit;
+          const float dq0 = __fmul_rn(__fsub_rn((float)(w & 0xFFu), a.centre), a.unit);
+          const float dq1 = __fmul_rn(__fsub_rn((float)((w >> 8) & 0xFFu), a.centre), a.unit);
+          const float dq2 = __fmul_rn(__fsub_rn((float)((w >> 16) & 0xFFu), a.centre), a.unit);
+          const float dq3 = __fmul_rn(__fsub_rn((float)(w >> 24), a.centre), a.unit);
+          store_step_dec_diff(io, b, t, dq0, dq1, dq2, dq3);
         }
       }
     }
@@ -2815,7 +2879,8 @@ template <int KS, int KM, int BUF_V, int NT, int CAP, int HS, int MIN_BLKS, int 
 static void dispatch_one(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
     const float* Xp, int B, int n, int K, const SyAvFusedArgs& a,
-    int64_t* states_p, float* dec_p, int* status_p) {
+    int64_t* states_p, float* dec_p, float* diff_p, const float* s_row_p,
+    int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
   constexpr int smem = Lay<KS, KM, BUF_V, NT, CAP, HS>::total;
   constexpr int retry_smem = (int)((sizeof(RetrySmem<KS>) + 15) & ~15);
   auto kern = syav_fused_kern<KS, KM, BUF_V, NT, CAP, HS, MIN_BLKS, UNR>;
@@ -2839,11 +2904,16 @@ static void dispatch_one(
   io.bt_pool = reinterpret_cast<uint32_t*>(ws.bt.data_ptr<int>());
   io.states_out = states_p;
   io.dec_out = dec_p;
+  io.diff_out = diff_p;
+  io.s_row = s_row_p;
   io.status_out = status_p;
+  io.status_acc = status_acc_p;
   io.tile_ctr = meta_p + 2;
   io.retry_ctr = meta_p + 3;
   io.hdr = meta_p;
   io.retry_idx = ws.retry.data_ptr<int>();
+  io.x_row_stride = x_row_stride;
+  io.dec_row_stride = dec_row_stride;
   io.B = B;
   io.n = n;
   io.K = K;
@@ -2859,71 +2929,86 @@ template <int KS>
 static void dispatch_ks(
     int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
     const float* Xp, int B, int n, int K, const SyAvFusedArgs& a,
-    int64_t* states_p, float* dec_p, int* status_p) {
+    int64_t* states_p, float* dec_p, float* diff_p, const float* s_row_p,
+    int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
   if constexpr (KS == 12) {
     if (K <= 512) {
       if (B <= di.sm_count) {
-        dispatch_one<KS, 512, 2048, 1024, 96, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 512, 2048, 1024, 96, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else if (B <= 3 * di.sm_count) {
-        dispatch_one<KS, 512, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 512, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 512, 2048, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 512, 2048, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     } else if (K <= 1024) {
       if (B <= di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     } else {
       constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
       if (B <= di.sm_count || !two_blk_fits) {
-        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     }
   } else if constexpr (KS == 10) {
     if (K <= 512) {
       if (B <= 2 * di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     } else if (K <= 1024) {
       if (B <= di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 1024, 2048, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     } else {
       constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
       if (B <= di.sm_count || !two_blk_fits) {
-        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     }
   } else {
     if (K <= 512) {
       if (B <= 2 * di.sm_count) {
-        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 512, 1024, 256, 96, 1024, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     } else if (K <= 1024) {
-      dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+      dispatch_one<KS, 1024, 2048, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
     } else {
       constexpr int smem_512 = Lay<KS, 2048, 4096, 512, 96, 2048>::total;
       const bool two_blk_fits = (2 * (smem_512 + 1024) <= di.smem_per_sm);
       if (B <= di.sm_count || !two_blk_fits) {
-        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 2048, 4096, 1024, 64, 2048, 1, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       } else {
-        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, status_p);
+        dispatch_one<KS, 2048, 4096, 512, 96, 2048, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
       }
     }
+  }
+}
+
+static void dispatch_syav(
+    int64_t kS, int dev, cudaStream_t stream, const DevInfo& di, const torch::Device& tdev, BeamWorkspace& ws,
+    const float* Xp, int B, int n, int K, const SyAvFusedArgs& a,
+    int64_t* states_p, float* dec_p, float* diff_p, const float* s_row_p,
+    int* status_p, int* status_acc_p, int64_t x_row_stride, int64_t dec_row_stride) {
+  if (kS == 8) {
+    dispatch_ks<8>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+  } else if (kS == 10) {
+    dispatch_ks<10>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+  } else {
+    dispatch_ks<12>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, dec_p, diff_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
   }
 }
 
@@ -2932,14 +3017,11 @@ static void dispatch_ks(
 // Asynchronous tail-biting encode (both passes, zero host cudaStreamSynchronize) of targets X [B, n, 4]
 // (CUDA fp32; n a multiple of 8 in 8..64) for FITQ 1.0 SyAv codes (L = 32, kS in {8, 10, 12}, K in 1..2048).
 // Optional `out_dec` ([B, n, 4] contiguous CUDA fp32) receives bit-exact decoded weights when provided.
-// Returns {states [B, n] int64, status [B] int32}:
-//   status[b] == 0: encoded successfully;
-//   status[b] == 1: non-standard fv constants (caller must route to pmfast32.cu);
-//   status[b] == -999999: non-finite targets (NaN / Inf);
-//   status[b] < 0: lost every finite candidate at step -status[b] - 1.
+// Optional `status_acc` ([1] contiguous CUDA int32) accumulates fault bitmask without per-tile status[B].
 std::vector<torch::Tensor> encode_tiles(
     torch::Tensor X, int64_t kS, int64_t K, int64_t C0, int64_t C1, torch::Tensor fv,
-    double centre, double unit, c10::optional<torch::Tensor> out_dec = c10::nullopt) {
+    double centre, double unit, c10::optional<torch::Tensor> out_dec = c10::nullopt,
+    c10::optional<torch::Tensor> status_acc = c10::nullopt) {
   TORCH_CHECK(X.is_cuda() && X.dtype() == torch::kFloat32 && X.dim() == 3 && X.size(2) == 4 && X.size(0) > 0,
               "syav_fused: X must be a non-empty CUDA float32 [B, n, 4]");
   TORCH_CHECK(X.size(0) <= std::numeric_limits<int>::max(), "syav_fused: batch size exceeds int32 range");
@@ -2960,6 +3042,14 @@ std::vector<torch::Tensor> encode_tiles(
                 "syav_fused: out_dec must be contiguous CUDA float32 [B, n, 4] on X.device()");
     dec_p = dec.data_ptr<float>();
   }
+  int* status_acc_p = nullptr;
+  if (status_acc.has_value() && status_acc->defined()) {
+    const auto& sa = *status_acc;
+    TORCH_CHECK(sa.is_cuda() && sa.dtype() == torch::kInt32 && sa.is_contiguous() &&
+                    sa.numel() >= 1 && sa.device() == X.device(),
+                "syav_fused: status_acc must be contiguous CUDA int32 [>=1] on X.device()");
+    status_acc_p = sa.data_ptr<int>();
+  }
 
   const at::cuda::OptionalCUDAGuard device_guard(X.device());
   const int dev = X.get_device();
@@ -2971,24 +3061,138 @@ std::vector<torch::Tensor> encode_tiles(
 
   const float tmul = (kS == 12) ? 1.26f : ((kS == 8) ? 1.22f : ((K >= 1024) ? 1.16f : 1.26f));
   const SyAvFusedArgs a = make_args(C0, C1, fv, centre, unit, tmul);
-  if (!a.is_std_fv) return {states, torch::ones({B}, opts_i32)};
+  if (!a.is_std_fv) {
+    if (status_acc_p != nullptr) {
+      status_acc->bitwise_or_(4);
+      return {states, *status_acc};
+    }
+    return {states, torch::ones({B}, opts_i32)};
+  }
 
-  auto status = torch::zeros({B}, opts_i32);
+  torch::Tensor status;
+  int* status_p = nullptr;
+  if (status_acc_p == nullptr) {
+    status = torch::zeros({B}, opts_i32);
+    status_p = status.data_ptr<int>();
+  } else {
+    status = *status_acc;
+  }
   const DevInfo di = get_dev_info(dev);
   auto ws = get_workspace(dev, stream);
   std::lock_guard<std::mutex> ws_lock(ws->mu);
-  const float* Xp = Xc.data_ptr<float>();
-  int64_t* states_p = states.data_ptr<int64_t>();
-  int* status_p = status.data_ptr<int>();
+  dispatch_syav(kS, dev, stream, di, X.device(), *ws, Xc.data_ptr<float>(), B, n, (int)K, a,
+                states.data_ptr<int64_t>(), dec_p, nullptr, nullptr, status_p, status_acc_p, 0, 0);
+  return {states, status};
+}
 
-  if (kS == 8) {
-    dispatch_ks<8>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, dec_p, status_p);
-  } else if (kS == 10) {
-    dispatch_ks<10>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, dec_p, status_p);
+std::vector<torch::Tensor> encode_tiles_ldlq(
+    torch::Tensor X_raw, torch::Tensor s_row, int64_t kS, int64_t K, int64_t C0, int64_t C1,
+    torch::Tensor fv, double centre, double unit,
+    c10::optional<torch::Tensor> out_dec = c10::nullopt,
+    c10::optional<torch::Tensor> diff_out = c10::nullopt,
+    c10::optional<torch::Tensor> status_acc = c10::nullopt) {
+  TORCH_CHECK(X_raw.is_cuda() && X_raw.dtype() == torch::kFloat32,
+              "syav_fused: X_raw must be CUDA float32");
+  int64_t m_rows = 0, x_row_stride = 16;
+  torch::Tensor X_use = X_raw;
+  if (X_raw.dim() == 2) {
+    TORCH_CHECK(X_raw.size(1) == 16 && X_raw.size(0) > 0 && (X_raw.size(0) % 16) == 0,
+                "syav_fused: 2D X_raw must have shape [B*16, 16]");
+    m_rows = X_raw.size(0);
+    if (X_raw.stride(1) != 1) {
+      X_use = X_raw.contiguous();
+      x_row_stride = 16;
+    } else {
+      x_row_stride = X_raw.stride(0);
+    }
+  } else if (X_raw.dim() == 3) {
+    TORCH_CHECK(X_raw.size(0) > 0 && X_raw.size(1) == 16 && X_raw.size(2) == 16,
+                "syav_fused: 3D X_raw must have shape [B, 16, 16]");
+    m_rows = X_raw.size(0) * 16;
+    if (!X_raw.is_contiguous()) X_use = X_raw.contiguous();
+    x_row_stride = 16;
   } else {
-    dispatch_ks<12>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, dec_p, status_p);
+    TORCH_CHECK(false, "syav_fused: X_raw must be 2D [B*16, 16] or 3D [B, 16, 16]");
+  }
+  const int64_t B64 = m_rows / 16;
+  TORCH_CHECK(B64 <= std::numeric_limits<int>::max(), "syav_fused: batch size exceeds int32 range");
+  const int B = static_cast<int>(B64);
+  constexpr int n = 64;
+  TORCH_CHECK(s_row.is_cuda() && s_row.dtype() == torch::kFloat32 && s_row.device() == X_raw.device() &&
+              s_row.numel() == m_rows,
+              "syav_fused: s_row must be CUDA float32 with B*16 elements on X_raw's device");
+  auto sr = s_row.reshape({m_rows}).contiguous();
+  TORCH_CHECK(kS == 8 || kS == 10 || kS == 12, "syav_fused: kS must be 8, 10 or 12");
+  TORCH_CHECK(K >= 1 && K <= 2048, "syav_fused: K must be in 1..2048");
+  TORCH_CHECK(fv.numel() == 6, "syav_fused: fv must hold 6 int64 values");
+
+  float* dec_p = nullptr;
+  int64_t dec_row_stride = 16;
+  if (out_dec.has_value() && out_dec->defined()) {
+    const auto& od = *out_dec;
+    TORCH_CHECK(od.is_cuda() && od.dtype() == torch::kFloat32 && od.device() == X_raw.device(),
+                "syav_fused: out_dec must be CUDA float32 on X_raw's device");
+    if (od.dim() == 2) {
+      TORCH_CHECK(od.size(0) == m_rows && od.size(1) == 16 && od.stride(1) == 1,
+                  "syav_fused: 2D out_dec must be [B*16, 16] with stride(1)==1");
+      dec_row_stride = od.stride(0);
+    } else if (od.dim() == 3) {
+      TORCH_CHECK(od.is_contiguous() && od.size(0) == B && od.size(1) == 16 && od.size(2) == 16,
+                  "syav_fused: 3D out_dec must be contiguous [B, 16, 16]");
+      dec_row_stride = 16;
+    } else {
+      TORCH_CHECK(false, "syav_fused: out_dec must be [B*16, 16] or [B, 16, 16]");
+    }
+    dec_p = od.data_ptr<float>();
+  }
+  float* diff_p = nullptr;
+  if (diff_out.has_value() && diff_out->defined()) {
+    const auto& df = *diff_out;
+    TORCH_CHECK(df.is_cuda() && df.dtype() == torch::kFloat32 && df.is_contiguous() &&
+                df.device() == X_raw.device() && df.numel() == m_rows * 16,
+                "syav_fused: diff_out must be contiguous CUDA float32 with B*256 elements on X_raw's device");
+    diff_p = df.data_ptr<float>();
+  }
+  int* status_acc_p = nullptr;
+  if (status_acc.has_value() && status_acc->defined()) {
+    const auto& sa = *status_acc;
+    TORCH_CHECK(sa.is_cuda() && sa.dtype() == torch::kInt32 && sa.is_contiguous() &&
+                sa.numel() >= 1 && sa.device() == X_raw.device(),
+                "syav_fused: status_acc must be contiguous CUDA int32 [>=1] on X_raw's device");
+    status_acc_p = sa.data_ptr<int>();
   }
 
+  const at::cuda::OptionalCUDAGuard device_guard(X_raw.device());
+  const int dev = X_raw.get_device();
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+  auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
+  auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
+  auto states = torch::empty({B, n}, opts_i64);
+
+  const float tmul = (kS == 12) ? 1.26f : ((kS == 8) ? 1.22f : ((K >= 1024) ? 1.16f : 1.26f));
+  const SyAvFusedArgs a = make_args(C0, C1, fv, centre, unit, tmul);
+  if (!a.is_std_fv) {
+    if (status_acc_p != nullptr) {
+      status_acc->bitwise_or_(4);
+      return {states, *status_acc};
+    }
+    return {states, torch::ones({B}, opts_i32)};
+  }
+
+  torch::Tensor status;
+  int* status_p = nullptr;
+  if (status_acc_p == nullptr) {
+    status = torch::zeros({B}, opts_i32);
+    status_p = status.data_ptr<int>();
+  } else {
+    status = *status_acc;
+  }
+  const DevInfo di = get_dev_info(dev);
+  auto ws = get_workspace(dev, stream);
+  std::lock_guard<std::mutex> ws_lock(ws->mu);
+  dispatch_syav(kS, dev, stream, di, X_raw.device(), *ws, X_use.data_ptr<float>(), B, n, (int)K, a,
+                states.data_ptr<int64_t>(), dec_p, diff_p, sr.data_ptr<float>(),
+                status_p, status_acc_p, x_row_stride, dec_row_stride);
   return {states, status};
 }
 
@@ -3005,7 +3209,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("encode_tiles", &encode_tiles,
         py::arg("X"), py::arg("kS"), py::arg("K"), py::arg("C0"), py::arg("C1"),
         py::arg("fv"), py::arg("centre"), py::arg("unit"),
-        py::arg("out_dec") = c10::nullopt,
-        "FITQ 1.0 SyAv fused 2-pass beam Viterbi encoder (asynchronous, optional fused out_dec)");
+        py::arg("out_dec") = c10::nullopt, py::arg("status_acc") = c10::nullopt,
+        "FITQ 1.0 SyAv fused 2-pass beam Viterbi encoder (asynchronous, optional fused out_dec & status_acc)");
+  m.def("encode_tiles_ldlq", &encode_tiles_ldlq,
+        py::arg("X_raw"), py::arg("s_row"), py::arg("kS"), py::arg("K"), py::arg("C0"), py::arg("C1"),
+        py::arg("fv"), py::arg("centre"), py::arg("unit"),
+        py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
+        py::arg("status_acc") = c10::nullopt,
+        "Fused row-major 16x16 LDLQ scale/encode/dequant/diff SyAv encoder");
   m.def("clear_workspace", &clear_workspace, "Release persistent per-stream CUDA workspaces");
 }

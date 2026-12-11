@@ -490,7 +490,7 @@ class _Job:
         self.cur = (s, a0, a1, c_hi, c_lo, a_sl, c_rev_sl)
         return X, st
 
-    def finish(self, X, Qt, states):
+    def finish(self, X, Qt, states, diff=None):
         s, a0, a1, c_hi, c_min, a_sl, c_rev_sl = self.cur
         T = a1 + 1 - a0
         if self._w_row_major:
@@ -521,7 +521,9 @@ class _Job:
         ).copy_(states)
         if s == self.steps - 1:
             return
-        E = torch.bmm(torch.bmm(self.Uobinv_T[a_sl], X - Qt), self.Uibinv_rev[c_rev_sl])  # [T, tr, d]
+        # Preserve exact col-major cuBLAS strides when X is col-major; reuse fused row-major diff when contiguous.
+        err = diff if (diff is not None and X.is_contiguous()) else (X - Qt)
+        E = torch.bmm(torch.bmm(self.Uobinv_T[a_sl], err), self.Uibinv_rev[c_rev_sl])  # [T, tr, d]
         n_lo = c_min * self.d
         upd = torch.bmm(E, self.Ui3_rev[c_rev_sl, :, n_lo:])  # [T, tr, n - n_lo] (zero-copy view!)
         self.Gm.view(self.R, self.tr, self.n)[a_sl, :, n_lo:] += upd
@@ -627,12 +629,25 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
                     if hasattr(q0, "_has_floored_nz"):
                         q0._has_floored_nz = False if (guard is not None and guard.all_fits_clean) else None
                 T = X.shape[0]
+                use_fused_diff = bool(
+                    getattr(q0, "_supports_ldlq_fused", False)
+                    and X.is_cuda
+                    and any(s < j.steps - 1 and Xj.is_contiguous() for j, Xj in zip(act, Xs))
+                )
+                if use_fused_diff:
+                    q0._ldlq_want_diff = True
                 Qt = q0.quantize(X.reshape(T * tr, d), 0).view(T, tr, d)
+                diff_all = getattr(q0, "last_diff", None) if use_fused_diff else None
+                if use_fused_diff:
+                    q0.last_diff = None
+                if diff_all is not None:
+                    diff_all = diff_all.view(T, tr, d)
                 sts = q0.last_states
                 o = 0
                 for j, Xj in zip(act, Xs):
                     t = Xj.shape[0]
-                    j.finish(Xj, Qt[o:o + t], sts[o:o + t])
+                    dj = None if (diff_all is None or not Xj.is_contiguous()) else diff_all[o:o + t]
+                    j.finish(Xj, Qt[o:o + t], sts[o:o + t], diff=dj)
                     o += t
             if guard is not None:
                 guard.mark_fits_done()
