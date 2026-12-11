@@ -22,7 +22,7 @@ from fitq.convert.runtime.compat import mm_f32
 _ROUTER_OK: dict = {}
 
 OFFLOAD_EXPERTS_MODES = ("auto", "always", "never")
-EXPERT_SOURCE_MODES = ("copy", "mmap")
+EXPERT_SOURCE_MODES = ("auto", "copy", "mmap")
 DEFAULT_OFFLOAD_HEADROOM_BYTES = 10 << 30      # 10 GiB working headroom on GPU
 DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES = 4 << 30   # <= 4 GiB per streamed expert chunk
 DEFAULT_OFFLOAD_TAP_CHUNK = 64                 # conservative fallback tap_chunk when caller leaves it unset

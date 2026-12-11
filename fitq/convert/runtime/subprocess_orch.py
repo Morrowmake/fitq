@@ -519,10 +519,13 @@ def run_parallel_shard_merge(
     else:
         clean_argv_eff = list(mg.get("clean_argv") or [])
 
+    from fitq.convert.runtime.ux import shm_signal_guard
+    _shm_cm = shm_signal_guard((shm_clean_dir,) if shm_clean_dir is not None else ())
+    _shm_cm.__enter__()
     try:
         if mg.get("clean_argv") and eff_clean_cache_dir is not None and not (eff_clean_cache_dir / "clean_meta.json").is_file():
             clean_gpus = [str(g) for g in (mg.get("gpus") or ["0"])]
-            if is_sens and len(clean_gpus) > 1 and _extract_flag_value(clean_argv_eff, "--model") is not None:
+            if is_sens and len(clean_gpus) > 1 and mg.get("clean_shard") != "off" and _extract_flag_value(clean_argv_eff, "--model") is not None:
                 rc_clean = run_parallel_clean(
                     mod, clean_argv_eff, clean_cache_dir=eff_clean_cache_dir, gpus=clean_gpus,
                     extra_env=extra_env, run_stage_fn=_run, spawn_stage_fn=_spawn, terminate_procs_fn=_term,
@@ -657,6 +660,7 @@ def run_parallel_shard_merge(
                     print(f"[fitq quantize] cleaned up {removed} sensitivity transient dir(s) after verifying {sens_p}", flush=True)
         return merge_rc
     finally:
+        _shm_cm.__exit__(None, None, None)
         if shm_clean_dir is not None:
             shutil.rmtree(shm_clean_dir, ignore_errors=True)
             _ACTIVE_SHM_DIRS.discard(shm_clean_dir)

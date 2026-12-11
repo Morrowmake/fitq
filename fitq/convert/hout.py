@@ -1192,6 +1192,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             _set_experts(arch, lay[l], experts)
         return lay
 
+    from fitq.convert.runtime.ux import RollingProgress
+    fwd_prog = RollingProgress(max(1, (L + SEG - 1) // SEG) if SEG > 1 else A, disk_path=out, unit="step")
+    bwd_prog = RollingProgress(max(1, (L + SEG - 1) // SEG) if SEG > 1 else A, disk_path=out, unit="step")
+
     def _step_fwd() -> None:
         """Unified forward step for both ``SEG == 1`` (incl. looped/history/row_threads) and ``SEG > 1``."""
         a = st["next"]
@@ -1239,8 +1243,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             HoutPhase.FWD, cur_next=a, gpar=st["gpar"], draw=st["draw"], chunk=st["chunk"],
             A=L if is_seg else A, K=K, nchunks=nchunks, mtp=mtp, seg_end=e if is_seg else None,
         ))
+        fwd_prog.record(st["secs"]["fwd"][-1])
+        fwd_stat = fwd_prog.format_status()
         log(f"hout: forward {tag}/{L}{'' if is_seg else ctag()} {st['secs']['fwd'][-1]:.0f}s "
-            f"(layer read {w1 - w0:.1f}s, rows {w2 - w1:.1f}s, files closed {w3 - w2:.1f}s)")
+            f"(layer read {w1 - w0:.1f}s, rows {w2 - w1:.1f}s, files closed {w3 - w2:.1f}s"
+            + (f"; {fwd_stat}" if fwd_stat else "") + ")")
 
     def _step_bwd() -> None:
         """Unified backward step for both ``SEG == 1`` (incl. looped/row_threads/chunks) and ``SEG > 1``."""
@@ -1444,8 +1451,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 (work / "carry" / n_c).unlink(missing_ok=True)
                 st["carry"].pop(n_c)
             _atomic_json(st_p, st)
+        bwd_prog.record(st["secs"]["bwd"][-1])
+        bwd_stat = bwd_prog.format_status()
         log(f"hout: backward {ltag}{dtag}{tag_c} {st['secs']['bwd'][-1]:.0f}s (layer read {w1 - w0:.1f}s, rows "
-            f"{w2 - w1:.1f}s, files closed {w3 - w2:.1f}s, statistics + saved {w4 - w3:.1f}s) -> {p}")
+            f"{w2 - w1:.1f}s, files closed {w3 - w2:.1f}s, statistics + saved {w4 - w3:.1f}s"
+            + (f"; {bwd_stat}" if bwd_stat else "") + f") -> {p}")
 
     def _step_head_or_mtp(is_mtp: bool) -> None:
         kind = "mtp" if is_mtp else "head"
@@ -1717,8 +1727,8 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--stop-file", default=None, help="with --follow: stop cleanly when this file exists")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="experts per GPU transfer chunk")
-    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
-                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views into checkpoint files)")
+    p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"],
+                   help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     a = p.parse_args(argv)

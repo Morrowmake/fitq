@@ -230,7 +230,7 @@ class FamilyAdapter(ABC):
         mode: str = "auto",
         chunk_size: int | None = None,
         *,
-        source: str = "copy",
+        source: str = "auto",
         vram_headroom_bytes: int | None = None,
         chunk_budget_bytes: int | None = None,
         tap_chunk: int | None = None,
@@ -244,19 +244,29 @@ class FamilyAdapter(ABC):
             chunk_size = int(chunk_size)
         if source not in EXPERT_SOURCE_MODES:
             raise ValueError(f"expert_source must be one of {EXPERT_SOURCE_MODES}, got {source!r}")
-        if source == "mmap" and not getattr(self, "expert_source_mmap_ok", False):
-            raise ValueError(
-                f"expert source 'mmap' is not supported for code path {self.CODE_PATH!r}: its read path does not "
-                f"preserve the checkpoint's routed-expert layout directly, so there is nothing to share; "
-                f"use --expert-source copy"
+        is_auto = (source == "auto")
+        if is_auto:
+            eff_source = (
+                "mmap"
+                if (os.name == "posix" and getattr(self, "expert_source_mmap_ok", False) and mode != "never")
+                else "copy"
             )
+        else:
+            if source == "mmap" and not getattr(self, "expert_source_mmap_ok", False):
+                raise ValueError(
+                    f"expert source 'mmap' is not supported for code path {self.CODE_PATH!r}: its read path does not "
+                    f"preserve the checkpoint's routed-expert layout directly, so there is nothing to share; "
+                    f"use --expert-source copy"
+                )
+            eff_source = source
         if tap_chunk is not None:
             if isinstance(tap_chunk, bool) or int(tap_chunk) < 0:
                 raise ValueError(f"tap_chunk must be a non-negative integer >= 0, got {tap_chunk!r}")
             self.offload_tap_chunk = int(tap_chunk)
         self.offload_experts = mode
         self.offload_expert_chunk = chunk_size
-        self.expert_source = source
+        self.expert_source = eff_source
+        self._expert_source_auto = is_auto
         if vram_headroom_bytes is not None:
             self.offload_vram_headroom_bytes = max(0, int(vram_headroom_bytes))
         if chunk_budget_bytes is not None:
@@ -411,6 +421,11 @@ class FamilyAdapter(ABC):
         names = self.layer_names(l)
         use_mmap = getattr(self, "expert_source", "copy") == "mmap"
         mm_sel = set(getattr(self, "expert_source_names", self.expert_tensor_names)(p)) if use_mmap else ()
+        if use_mmap and getattr(self, "_expert_source_auto", False):
+            ck_blocks = getattr(self.ck, "blocks", ())
+            if any(k in ck_blocks for k in mm_sel if k in names):
+                use_mmap = False
+                mm_sel = ()
         raw = read_layer_tensors(self.ck, p, names, pool=pool, mmap_names=mm_sel)
         if use_mmap:
             mm_hit = [
@@ -418,9 +433,10 @@ class FamilyAdapter(ABC):
                 for k in names
                 if k in mm_sel and k[len(p) :] in raw and torch.is_tensor(raw[k[len(p) :]])
             ]
-            mapped_b = sum(raw[r].numel() * raw[r].element_size() for r in mm_hit)
-            log_fn = getattr(self, "offload_log", None) or (lambda m: print(m, flush=True))
-            log_fn(f"expert-source mmap: layer {l}: mapped {len(mm_hit)} expert tensors, {mapped_b / 2**30:.2f} GiB")
+            if mm_hit:
+                mapped_b = sum(raw[r].numel() * raw[r].element_size() for r in mm_hit)
+                log_fn = getattr(self, "offload_log", None) or (lambda m: print(m, flush=True))
+                log_fn(f"expert-source mmap: layer {l}: mapped {len(mm_hit)} expert tensors, {mapped_b / 2**30:.2f} GiB")
         return raw
 
     @abstractmethod

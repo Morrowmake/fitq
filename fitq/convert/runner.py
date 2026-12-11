@@ -143,6 +143,34 @@ def available_host_ram_bytes(
     return min(candidates) if candidates else fallback
 
 
+def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:
+    """Return ``(used_bytes, total_bytes, avail_bytes)`` for host RAM (respecting cgroup caps)."""
+    avail = available_host_ram_bytes(meminfo_path=meminfo_path, fallback=None, use_sysconf_fallback=True)
+    total: int | None = None
+    mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
+    try:
+        if mi_p.is_file():
+            for ln in mi_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if ln.startswith("MemTotal:"):
+                    parts = ln.split()
+                    if len(parts) >= 2 and parts[1].isdigit():
+                        total = int(parts[1]) * 1024
+                    break
+    except OSError:
+        pass
+    if total is None:
+        try:
+            t_sc = int(os.sysconf("SC_PAGE_SIZE")) * int(os.sysconf("SC_PHYS_PAGES"))
+            if t_sc > 0:
+                total = t_sc
+        except (AttributeError, OSError, ValueError):
+            pass
+    if total is not None and avail is not None:
+        avail = min(avail, total)
+        return max(0, total - avail), total, avail
+    return None, total, avail
+
+
 def free_vram_bytes(dev: torch.device | None) -> int:
     """Return free CUDA VRAM in bytes on ``dev`` (0 on CPU or unavailable CUDA)."""
     if dev is None or dev.type != "cuda" or not torch.cuda.is_available():

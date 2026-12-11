@@ -719,11 +719,13 @@ def main(argv=None):
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
             streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype, valid_mask=base_vm)
         if auto_shm_dir is not None and not a.worker:
-            atexit.register(
-                lambda _d=auto_shm_dir: cleanup_auto_shm_streams(
+            from fitq.convert.runtime.ux import register_shm_cleanup_path
+            def _clean_auto_shm(_d=auto_shm_dir):
+                cleanup_auto_shm_streams(
                     _d, streams, keep=bool(a.budget_min is not None and state.get("phase") not in WORKER_EXIT_PHASES)
                 )
-            )
+            atexit.register(_clean_auto_shm)
+            register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda _d=auto_shm_dir: cleanup_auto_shm_streams(_d, streams, keep=False))
         if a.mode == "streamed" and state["next"] > 0:
             if need_trunk:
                 # Resuming inside decoder applications (including looped passes past max(todo))
@@ -1452,6 +1454,15 @@ def main(argv=None):
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
         atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
+    from fitq.convert.runtime.ux import RollingProgress, shm_signal_guard
+    layer_prog = RollingProgress(max(1, last_app + 1), disk_path=folder, unit="layer")
+    if auto_shm_dir is not None and not a.worker:
+        _shm_cm = shm_signal_guard(
+            (auto_shm_dir,),
+            cleanup_cb=lambda _d=auto_shm_dir: cleanup_auto_shm_streams(_d, streams, keep=False),
+        )
+        _shm_cm.__enter__()
+        atexit.register(_shm_cm.__exit__, None, None, None)
     if qual.on:
         qual.start(arch, state["next"], dev)
     while state["next"] <= last_app:
@@ -1735,7 +1746,9 @@ def main(argv=None):
         if looped and last_of_l:   # only after the state is past layer l's last application: a kill before this
             loop_drop(l)           # save reruns that application, and its merge needs the earlier ones' files
         t_layer.append(time.time() - t1)
-        log(f"{done}: {t_layer[-1]:.0f}s")
+        layer_prog.record(t_layer[-1], done=state["next"])
+        _pstat = layer_prog.format_status(state["next"])
+        log(f"{done}: {t_layer[-1]:.0f}s" + (f" ({_pstat})" if _pstat else ""))
         prof.dump(work / "prof" / f"lead_{os.getpid()}.json")
 
     if role == RunRole.LEAD_RECORD:   # every --layers layer recorded (recording.json); rounding is the --round-from runs' job

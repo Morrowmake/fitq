@@ -43,8 +43,8 @@ def main():
                    help="within-layer MoE expert CPU offload: auto (default) | always | never")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
                    help="experts per GPU transfer chunk when --offload-experts is active")
-    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
-                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views into checkpoint files)")
+    p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"],
+                   help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
@@ -74,16 +74,21 @@ def main():
     )
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())
+    from fitq.convert.sources import load_valid_mask
     kl_mask = None
     if a.kl_mask == "auto":
         kl_mask, _kl_src = hout._load_or_infer_kl_mask(a.text_dir, ids, model_dir=a.model)
+    valid_mask = load_valid_mask(a.text_dir, ids, text) if a.text_dir is not None else None
+    if valid_mask is not None and bool(valid_mask.all().item()):
+        valid_mask = None
     log = lambda m: print(m, flush=True)
     chunk, cdir = hout.chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
     seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
     try:
         hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                    log=log, labels=a.hout_labels, experts=a.experts, sums=a.sums,
-                   row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map)
+                   row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
+                   valid_mask=valid_mask)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

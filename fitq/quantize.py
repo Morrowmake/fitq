@@ -160,8 +160,9 @@ def _strip_argv_flags(
 
 
 def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, --offload-experts*, --pipeline, disk/cleanup flags) from plan_signature."""
-    ephemeral_offload = ("--offload-experts", "--offload-expert-chunk")
+    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, --offload-experts*, --expert-source, --stream-wave-size, --clean-shard, --pipeline, disk/cleanup flags) from plan_signature."""
+    ephemeral_offload = ("--offload-experts", "--offload-expert-chunk", "--expert-source")
+    ephemeral_sens = (*ephemeral_offload, "--stream-wave-size", "--clean-shard")
     name = stage.get("name")
     if name == "hout":
         return {
@@ -169,28 +170,33 @@ def _normalize_stage_for_signature(stage: dict) -> dict:
             "module": stage.get("module"),
             "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", *ephemeral_offload)),
         }
-    conv_val_strip = (*ephemeral_offload, "--pipeline") if name == "convert" else ephemeral_offload
+    val_strip = (
+        (*ephemeral_offload, "--pipeline")
+        if name == "convert"
+        else (ephemeral_sens if name == "sensitivity" else ephemeral_offload)
+    )
     bool_strip = _CONVERT_SIGNATURE_STRIP_FLAGS if name == "convert" else ()
     out = {
         "name": name,
         "module": stage.get("module"),
-        "argv": _strip_argv_flags(list(stage.get("argv") or ()), conv_val_strip, bool_strip),
+        "argv": _strip_argv_flags(list(stage.get("argv") or ()), val_strip, bool_strip),
     }
     if "multi_gpu" in stage:
         mg = dict(stage["multi_gpu"])
+        mg.pop("clean_shard", None)
         if isinstance(mg.get("lead"), dict) and "argv" in mg["lead"]:
-            mg["lead"] = {**mg["lead"], "argv": _strip_argv_flags(list(mg["lead"]["argv"]), conv_val_strip, bool_strip)}
+            mg["lead"] = {**mg["lead"], "argv": _strip_argv_flags(list(mg["lead"]["argv"]), val_strip, bool_strip)}
         if isinstance(mg.get("workers"), list):
             mg["workers"] = [
-                {**w, "argv": _strip_argv_flags(list(w["argv"]), conv_val_strip, bool_strip)}
+                {**w, "argv": _strip_argv_flags(list(w["argv"]), val_strip, bool_strip)}
                 if isinstance(w, dict) and "argv" in w else w
                 for w in mg["workers"]
             ]
         if isinstance(mg.get("clean_argv"), list):
-            mg["clean_argv"] = _strip_argv_flags(list(mg["clean_argv"]), conv_val_strip, bool_strip)
+            mg["clean_argv"] = _strip_argv_flags(list(mg["clean_argv"]), val_strip, bool_strip)
         if isinstance(mg.get("shards"), list):
             mg["shards"] = [
-                {**sh, "argv": _strip_argv_flags(list(sh["argv"]), conv_val_strip, bool_strip)}
+                {**sh, "argv": _strip_argv_flags(list(sh["argv"]), val_strip, bool_strip)}
                 if isinstance(sh, dict) and "argv" in sh else sh
                 for sh in mg["shards"]
             ]
@@ -522,11 +528,43 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     offload_chunk = getattr(a, "offload_expert_chunk", None)
     if offload_chunk is not None and int(offload_chunk) < 1:
         raise QuantizeError(f"--offload-expert-chunk must be >= 1, got {offload_chunk}")
+    expert_source = str(getattr(a, "expert_source", "auto") or "auto").strip().lower()
+    if expert_source not in ("auto", "mmap", "copy"):
+        raise QuantizeError(f"--expert-source must be one of ('auto', 'mmap', 'copy'), got {expert_source!r}")
+    pack_mode = str(getattr(a, "pack_mode", "single-doc") or "single-doc").strip().lower()
+    if pack_mode not in ("single-doc", "pack"):
+        raise QuantizeError(f"--pack-mode must be 'single-doc' or 'pack', got {pack_mode!r}")
+    stream_wave_size = str(getattr(a, "stream_wave_size", "auto") or "auto").strip()
+    if stream_wave_size.lower() == "auto":
+        stream_wave_size = "auto"
+    else:
+        try:
+            sw_i = int(stream_wave_size)
+        except ValueError:
+            raise QuantizeError(f"--stream-wave-size must be 'auto' or a positive integer, got {stream_wave_size!r}") from None
+        if sw_i < 1:
+            raise QuantizeError(f"--stream-wave-size must be >= 1, got {sw_i}")
+        stream_wave_size = str(sw_i)
+    clean_shard = str(getattr(a, "clean_shard", "auto") or "auto").strip()
+    if clean_shard.lower() in ("auto", "off"):
+        clean_shard = clean_shard.lower()
+    else:
+        cs_parts = clean_shard.split("/")
+        if len(cs_parts) != 2 or not all(p.strip().isdigit() for p in cs_parts):
+            raise QuantizeError(f"--clean-shard must be 'auto', 'off', or 'I/N', got {clean_shard!r}")
+        cs_i, cs_n = int(cs_parts[0]), int(cs_parts[1])
+        if not (0 <= cs_i < cs_n):
+            raise QuantizeError(f"--clean-shard {clean_shard!r}: expected 0 <= I < N")
+        if len(gpus) > 1:
+            raise QuantizeError("--clean-shard I/N cannot be combined with multi-GPU --gpus (use --clean-shard auto|off)")
+        clean_shard = f"{cs_i}/{cs_n}"
     offload_argv: list[str] = []
     if offload_mode != "auto":
         offload_argv += ["--offload-experts", offload_mode]
     if offload_chunk is not None:
         offload_argv += ["--offload-expert-chunk", str(int(offload_chunk))]
+    if expert_source != "auto":
+        offload_argv += ["--expert-source", expert_source]
 
     parsed_text, text_is_prebuilt, used_default_text, used_bundled_default = _validate_text_inputs(a.text, a.domain_weights)
     if used_default_text:
@@ -740,6 +778,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "extra_coverage_rows": eff_extra_cov,
             "seq_len": eff_seq_len,
             "domain_weights": eff_domain_weights,
+            "pack_mode": pack_mode,
             "no_stitch": bool(getattr(a, "no_stitch", False)),
             "pad_coverage_from_default": not bool(getattr(a, "no_coverage_pad", False)),
             "trust_remote_code": bool(getattr(a, "trust_remote_code", False)),
@@ -761,12 +800,19 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                    "--device", dev_s, "--sensitivity-mode", sens_mode]
             if sens_mode == "2pt-fp32":
                 cmd += ["--probe-pair", sens_pair]
+            if stream_wave_size != "auto":
+                cmd += ["--stream-wave-size", stream_wave_size]
             cmd += [*(extra or ()), "--route-rows", "auto"]
             if opts["model_settings"]:
                 cmd += ["--model-settings", opts["model_settings"]]
             return cmd + list(offload_argv)
 
-        sens_stage: dict = {"name": "sensitivity", "module": "fitq.budget.auto_sensitivity", "argv": _sens_cmd(sens_dir, stage_device)}
+        single_extra = (
+            ["--clean-shard", clean_shard, "--clean-cache", str(sens_dir / "clean_cache")]
+            if clean_shard not in ("auto", "off")
+            else None
+        )
+        sens_stage: dict = {"name": "sensitivity", "module": "fitq.budget.auto_sensitivity", "argv": _sens_cmd(sens_dir, stage_device, single_extra)}
         if len(gpus) > 1:
             n_g = len(gpus)
             clean_cache_dir = sens_dir / "clean_cache"
@@ -780,6 +826,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 })
             sens_stage["multi_gpu"] = {
                 "mode": "shard_merge", "gpus": list(gpus), "clean_cache_dir": str(clean_cache_dir),
+                **({"clean_shard": "off"} if clean_shard == "off" else {}),
                 "clean_argv": _sens_cmd(sens_dir, "cuda:0", ["--clean-cache", str(clean_cache_dir), "--clean-only"]),
                 "shards": shard_specs, "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
             }
@@ -1025,6 +1072,9 @@ def parser() -> argparse.ArgumentParser:
     g_exec.add_argument("--seq-len", type=int, default=2048, help="Sequence length per packed calibration row (default: 2048)")
     g_exec.add_argument("--domain-weights", default=None, metavar="CAT=W,...",
                         help="Optional category weights for plain text ingestion (e.g. code=0.6,chat=0.4)")
+    g_exec.add_argument("--pack-mode", default="single-doc", choices=("single-doc", "pack"),
+                        help="Calibration row packing mode: single-doc (default — 1 doc/row with right-padding & exact valid_mask) "
+                             "or pack (legacy cross-document concatenation)")
     g_exec.add_argument("--no-stitch", action="store_true",
                         help="Refuse to concatenate short documents across row boundaries during text ingestion "
                              "(recommended for hybrid linear-attention/SSM models)")
@@ -1052,6 +1102,12 @@ def parser() -> argparse.ArgumentParser:
                             "exceed GPU VRAM headroom) | always | never")
     g_adv.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
                        help="Experts per GPU transfer chunk when --offload-experts is active (default: auto <= 4 GiB/chunk)")
+    g_adv.add_argument("--expert-source", default="auto", choices=("auto", "mmap", "copy"),
+                       help="Host backing for offloaded MoE experts: auto (default — mmap on POSIX when supported, else copy) | mmap | copy")
+    g_adv.add_argument("--stream-wave-size", default="auto", metavar="auto|N",
+                       help="Max concurrent propagated streams per sensitivity wave: auto (default) or positive integer")
+    g_adv.add_argument("--clean-shard", default="auto", metavar="auto|off|I/N",
+                       help="Sensitivity clean-cache sharding: auto (default — row-sharded across multi-GPU), off, or explicit I/N")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
@@ -1074,6 +1130,7 @@ def _run_ingest_stage(stage: dict) -> int:
             extra_coverage_rows=cfg["extra_coverage_rows"],
             seq_len=cfg["seq_len"],
             domain_weights=cfg["domain_weights"],
+            pack_mode=str(cfg.get("pack_mode", "single-doc")),
             no_stitch=bool(cfg.get("no_stitch", False)),
             pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),
             trust_remote_code=bool(cfg.get("trust_remote_code", False)),
@@ -1332,6 +1389,24 @@ def main(argv: list[str] | None = None) -> int:
     except QuantizeError as e:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
+    from fitq.convert.runtime.ux import format_preflight_summary, shm_signal_guard
+    try:
+        pf_info = automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
+    except Exception:
+        pf_info = {}
+    print(
+        format_preflight_summary(
+            plan,
+            info=pf_info,
+            smi_gpus=_query_nvidia_smi_gpus(),
+            expert_source=str(getattr(a, "expert_source", "auto") or "auto"),
+            offload_experts=str(getattr(a, "offload_experts", "auto") or "auto"),
+            pack_mode=str(getattr(a, "pack_mode", "single-doc") or "single-doc"),
+            stream_wave_size=str(getattr(a, "stream_wave_size", "auto") or "auto"),
+            clean_shard=str(getattr(a, "clean_shard", "auto") or "auto"),
+        ),
+        flush=True,
+    )
     work_dir, out_dir, gpus = Path(plan["work"]), Path(plan["out"]), list(plan.get("gpus") or [])
     has_plan_map = any(s["name"] == "plan_map" for s in plan["stages"])
     has_ingest = any(s["name"] == "ingest" for s in plan["stages"])
@@ -1347,93 +1422,94 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq quantize: {msg}", file=sys.stderr)
         return 2
 
-    for idx, stage in enumerate(stages):
-        sname = stage["name"]
-        if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
-            print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
-            continue
-        state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
-        _write_pipeline_state(state_path, state)
-        print(f"[fitq quantize] stage={sname} module={stage['module']}", flush=True)
+    with shm_signal_guard():
+        for idx, stage in enumerate(stages):
+            sname = stage["name"]
+            if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
+                print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
+                continue
+            state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
+            _write_pipeline_state(state_path, state)
+            print(f"[fitq quantize] stage={sname} module={stage['module']}", flush=True)
 
-        if sname == "ingest":
-            rc = _run_ingest_stage(stage)
-        elif sname == "plan_map":
-            rc = _run_plan_map_stage(stage)
-        elif sname == "sensitivity" and "multi_gpu" in stage:
-            rc = _run_parallel_shard_merge(stage)
-        elif sname == "hout":
-            saved_hout = state.get("hout_exec_plan")
-            try:
-                if isinstance(saved_hout, dict) and saved_hout.get("name") == "hout":
-                    eff_stage = saved_hout
-                else:
-                    if stage.get("disk_error"):
-                        raise QuantizeError(str(stage["disk_error"]))
-                    eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
-                    state["hout_exec_plan"] = eff_stage
-                    _write_pipeline_state(state_path, state)
-                if "multi_gpu" in eff_stage:
-                    rc = _run_parallel_shard_merge(
-                        eff_stage, extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
-                        keep_work=bool(plan.get("keep_work", False)),
-                    )
-                else:
-                    rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"],
-                                               extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
-            except QuantizeError as e:
-                return _fail_stage(sname, str(e))
-        elif sname == "convert":
-            req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
-            if req_loop_b > 0:
-                c_argv_p = stage.get("argv") or []
-                conv_work_p = (Path(c_argv_p[c_argv_p.index("--work") + 1])
-                               if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p)) else work_dir)
-                if not (conv_work_p / "state.json").is_file():
-                    free_b = _free_disk_bytes(conv_work_p)
-                    if free_b is not None and req_loop_b > 0.95 * free_b:
-                        return _fail_stage(
-                            sname,
-                            f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
-                            f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
-                            f"Point --work to a larger filesystem or reduce --calib-rows.",
+            if sname == "ingest":
+                rc = _run_ingest_stage(stage)
+            elif sname == "plan_map":
+                rc = _run_plan_map_stage(stage)
+            elif sname == "sensitivity" and "multi_gpu" in stage:
+                rc = _run_parallel_shard_merge(stage)
+            elif sname == "hout":
+                saved_hout = state.get("hout_exec_plan")
+                try:
+                    if isinstance(saved_hout, dict) and saved_hout.get("name") == "hout":
+                        eff_stage = saved_hout
+                    else:
+                        if stage.get("disk_error"):
+                            raise QuantizeError(str(stage["disk_error"]))
+                        eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
+                        state["hout_exec_plan"] = eff_stage
+                        _write_pipeline_state(state_path, state)
+                    if "multi_gpu" in eff_stage:
+                        rc = _run_parallel_shard_merge(
+                            eff_stage, extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+                            keep_work=bool(plan.get("keep_work", False)),
                         )
-            try:
-                mg = stage.get("multi_gpu")
-                if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                    rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None)
-                else:
-                    if mg:
-                        kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
-                        print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
-                              f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
-                    stage_argv = (
-                        _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True,
-                                                          effort_auto=bool(stage.get("effort_auto", False)))
-                        if has_plan_map else stage["argv"]
-                    )
-                    env_c = {"CUDA_VISIBLE_DEVICES": str(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None)
-                    rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
-            except QuantizeError as e:
-                return _fail_stage(sname, str(e))
-        else:
-            rc = _run_stage_subprocess(stage["module"], stage["argv"],
-                                       extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else None)
+                    else:
+                        rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"],
+                                                   extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
+                except QuantizeError as e:
+                    return _fail_stage(sname, str(e))
+            elif sname == "convert":
+                req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
+                if req_loop_b > 0:
+                    c_argv_p = stage.get("argv") or []
+                    conv_work_p = (Path(c_argv_p[c_argv_p.index("--work") + 1])
+                                   if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p)) else work_dir)
+                    if not (conv_work_p / "state.json").is_file():
+                        free_b = _free_disk_bytes(conv_work_p)
+                        if free_b is not None and req_loop_b > 0.95 * free_b:
+                            return _fail_stage(
+                                sname,
+                                f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
+                                f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
+                                f"Point --work to a larger filesystem or reduce --calib-rows.",
+                            )
+                try:
+                    mg = stage.get("multi_gpu")
+                    if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
+                        rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None)
+                    else:
+                        if mg:
+                            kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
+                            print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
+                                  f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
+                        stage_argv = (
+                            _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True,
+                                                              effort_auto=bool(stage.get("effort_auto", False)))
+                            if has_plan_map else stage["argv"]
+                        )
+                        env_c = {"CUDA_VISIBLE_DEVICES": str(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None)
+                        rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
+                except QuantizeError as e:
+                    return _fail_stage(sname, str(e))
+            else:
+                rc = _run_stage_subprocess(stage["module"], stage["argv"],
+                                           extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else None)
 
-        if rc == 0:
-            state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}
-            if state_path.parent.exists() or idx + 1 < len(stages):
+            if rc == 0:
+                state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}
+                if state_path.parent.exists() or idx + 1 < len(stages):
+                    _write_pipeline_state(state_path, state)
+            elif rc == 3:
+                state["stages"][sname] = {"state": StageState.PAUSED.value, "rc": 3}
                 _write_pipeline_state(state_path, state)
-        elif rc == 3:
-            state["stages"][sname] = {"state": StageState.PAUSED.value, "rc": 3}
-            _write_pipeline_state(state_path, state)
-            print(f"[fitq quantize] stage {sname} paused (resumable, exit 3)", file=sys.stderr)
-            return 3
-        else:
-            state["stages"][sname] = {"state": StageState.FAILED.value, "rc": int(rc)}
-            _write_pipeline_state(state_path, state)
-            print(f"[fitq quantize] stage {sname} exited with code {rc}", file=sys.stderr)
-            return rc
+                print(f"[fitq quantize] stage {sname} paused (resumable, exit 3)", file=sys.stderr)
+                return 3
+            else:
+                state["stages"][sname] = {"state": StageState.FAILED.value, "rc": int(rc)}
+                _write_pipeline_state(state_path, state)
+                print(f"[fitq quantize] stage {sname} exited with code {rc}", file=sys.stderr)
+                return rc
 
     if not plan.get("keep_work", False) and work_dir.is_dir():
         protected_inputs: list[Path | str] = [plan["model"]]

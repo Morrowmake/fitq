@@ -102,7 +102,7 @@ def load_arch(
     *,
     offload_experts: str = "auto",
     offload_expert_chunk: int | None = None,
-    expert_source: str = "copy",
+    expert_source: str = "auto",
     tap_chunk: int | None = None,
 ) -> Any:
     """Instantiate the model source for ``path`` using ``settings.architecture.code_path``."""

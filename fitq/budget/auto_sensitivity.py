@@ -665,6 +665,7 @@ def run_auto_sensitivity(
     clean_shard: str | None = None, route_only_slice: str | None = None,
     clean_merge: int | None = None, stream_wave_size: int | str = "auto",
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
+    expert_source: str = "auto",
     sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
@@ -744,7 +745,8 @@ def run_auto_sensitivity(
     arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = clean_reader = origin_hist = None
     try:
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
-                         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk)
+                         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
+                         expert_source=expert_source)
         if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
             own_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sens-ck-read")
             arch.read_pool = own_read_pool
@@ -1048,18 +1050,26 @@ def run_auto_sensitivity(
         t_sweep0 = time.monotonic()
         prog_tag = (f"clean {cs_idx}/{cs_num}" if clean_shard else "clean") if clean_only else (f"shard {shard_idx}/{num_shards}" if num_shards > 1 else "sweep")
         last_prog_t = t_sweep0
+        from fitq.convert.runtime.ux import RollingProgress
+        prog_by_phase: dict[str, RollingProgress] = {}
 
         def _maybe_log_progress(phase: str, done_i: int, total_i: int, extra: str = "") -> None:
             nonlocal last_prog_t
             now = time.monotonic()
+            rp = prog_by_phase.get(phase)
+            if rp is None or rp.total != total_i:
+                rp = prog_by_phase[phase] = RollingProgress(total_i, disk_path=out_path, unit="step")
+            rp.mark(done_i, now=now)
             if total_i <= 0 or (now - last_prog_t) < 30.0:
                 return
             last_prog_t = now
             pct = 100.0 * float(done_i) / float(total_i)
             sfx = f", {extra}" if extra else ""
+            stat_s = rp.format_status(done_i)
+            stat_sfx = f", {stat_s}" if stat_s else ""
             print(
                 f"[fitq auto_sensitivity] {prog_tag} {phase} {done_i}/{total_i} "
-                f"({pct:.0f}%, spill={streams.disk_count}{sfx}, {now - t_sweep0:.0f}s)",
+                f"({pct:.0f}%, spill={streams.disk_count}{sfx}{stat_sfx}, {now - t_sweep0:.0f}s)",
                 file=sys.stderr, flush=True,
             )
 
@@ -1959,6 +1969,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--merge", nargs="+", default=None, metavar="SHARD", help="Merge shard files/dirs into --out/sensitivity.json")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="Within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="Experts per GPU transfer chunk")
+    p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"], help="How offloaded routed experts are backed on host (default: auto)")
     return p
 
 
@@ -1986,6 +1997,7 @@ def main(argv: list[str] | None = None) -> int:
             clean_shard=a.clean_shard, route_only_slice=a.route_only_slice,
             stream_wave_size=a.stream_wave_size,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+            expert_source=a.expert_source,
             sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
