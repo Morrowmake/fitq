@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -137,6 +138,43 @@ def _rotated_standin_2d(
     )[0]
 
 
+def _parse_standin_expert_batch_env() -> int | None:
+    """Parse optional ``FITQ_STANDIN_EXPERT_BATCH`` env cap (raises loudly on non-int or ``<= 0``)."""
+    raw = os.environ.get("FITQ_STANDIN_EXPERT_BATCH")
+    if raw is None:
+        return None
+    try:
+        limit = int(raw)
+        if limit < 1:
+            raise ValueError
+    except ValueError:
+        raise ValueError("FITQ_STANDIN_EXPERT_BATCH must be a positive integer") from None
+    return limit
+
+
+def _resolve_standin_expert_batch(N: int, K: int, expert_batch: int, dev: torch.device) -> int:
+    """Resolve effective 3D MoE stand-in batch size: honors ``FITQ_STANDIN_EXPERT_BATCH`` and auto-clamps on tight VRAM (<= 20 GiB free)."""
+    step = max(1, int(expert_batch))
+    env_limit = _parse_standin_expert_batch_env()
+    if env_limit is not None:
+        step = min(step, env_limit)
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, total_b = torch.cuda.mem_get_info(dev)
+            cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        except Exception:
+            free_b, total_b, cached_free = 0, 0, 0
+        avail_b = int(free_b) + cached_free
+        if int(total_b) > 0 and avail_b <= (20 << 30):
+            # Transient FP32 RHT scratch is ~8x [N, K] fp32 per expert; keep proportional headroom above it.
+            headroom_b = min(4 << 30, max(1 << 30, int(total_b * 0.15)))
+            usable_b = max(0, avail_b - headroom_b)
+            per_expert_b = max(1, 8 * 4 * int(N) * int(K))
+            auto_step = max(1, usable_b // per_expert_b)
+            step = min(step, auto_step)
+    return step
+
+
 def _rotated_standin_3d_multi(
     W3: torch.Tensor,
     specs: list[tuple[float, float | None]],
@@ -150,6 +188,8 @@ def _rotated_standin_3d_multi(
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
     orig_dtype, out_dev = W3.dtype, W3.device
     dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else out_dev
+    # Validate env override up front before any allocations so invalid values fail loudly immediately.
+    _parse_standin_expert_batch_env()
     use_rot_in, use_rot_out = (K >= 16 and K % 16 == 0), (bool(rot_out) and N >= 16 and N % 16 == 0)
     from fitq.format.hadamard import hadamard_matrix, pow2_block
     b_in, b_out = (pow2_block(K) if use_rot_in else 1), (pow2_block(N, 128) if use_rot_out else 1)
@@ -174,7 +214,7 @@ def _rotated_standin_3d_multi(
     outs = [torch.empty(W3.shape, dtype=orig_dtype, device=out_storage_dev) for _ in range(M)]
     err_mat = torch.empty((M, E), dtype=torch.float64, device=dev)
     norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
-    step = max(1, int(expert_batch))
+    step = _resolve_standin_expert_batch(N, K, expert_batch, dev)
     for e0 in range(0, E, step):
         e1 = min(E, e0 + step)
         Be = e1 - e0

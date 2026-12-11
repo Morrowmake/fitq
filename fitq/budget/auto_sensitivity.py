@@ -59,6 +59,7 @@ from fitq.budget.probe_math import (
     _median_pos,
     _merge_probe_state,
     _order_probe_units,
+    _parse_standin_expert_batch_env,
     _probe_spec_for_unit,
     _rht_signs_batched,
     _role_group_of_unit,
@@ -425,6 +426,20 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
     _runner_free_cuda_mem(dev)
 
 
+def _qcache_reserve_gib(dev: torch.device | None = None) -> float:
+    """VRAM headroom reserve (GiB) for sensitivity q-cache: honors ``FITQ_SENS_VRAM_RESERVE_GIB``, else proportional."""
+    raw = os.environ.get("FITQ_SENS_VRAM_RESERVE_GIB")
+    if raw is not None:
+        try:
+            reserve = float(raw)
+            if not math.isfinite(reserve) or reserve < 0.0:
+                raise ValueError
+        except ValueError:
+            raise ValueError("FITQ_SENS_VRAM_RESERVE_GIB must be a finite, non-negative number") from None
+        return reserve
+    return _proportional_vram_reserve_gib(dev, max_gib=6.0, frac=0.15)
+
+
 def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[torch.Tensor]:
     tot_b = sum(int(p.numel()) * int(p.element_size()) for p in params)
     # Require >= 2x tensor bytes + proportional headroom (capped at 8 GiB) so _rotated_standin_3d + forward never OOM on 512-expert layers.
@@ -517,10 +532,12 @@ class _TensorSpillStore:
     """Bounded-VRAM / bounded-RAM CPU / raw-binary disk spill store (shared by history, stream bank, and q-cache)."""
 
     def __init__(self, spill_dir: Path, mem_cap_bytes: int, *, prefix: str = "h",
-                 vram_dev: torch.device | None = None, vram_cap_bytes: int = 0):
+                 vram_dev: torch.device | None = None, vram_cap_bytes: int = 0,
+                 vram_reserve_gib: float | None = None):
         self.spill_dir, self.mem_cap_bytes, self._prefix = Path(spill_dir), max(0, int(mem_cap_bytes)), prefix
         self.vram_dev = vram_dev if (vram_dev is not None and vram_dev.type == "cuda") else None
         self.vram_cap_bytes = max(0, int(vram_cap_bytes)) if self.vram_dev is not None else 0
+        self._vram_reserve_gib = None if vram_reserve_gib is None else float(vram_reserve_gib)
         self._vram: dict[int, torch.Tensor] = {}
         self._mem: dict[int, torch.Tensor] = {}
         self._disk: dict[int, tuple[Path, tuple[int, ...], torch.dtype, int]] = {}
@@ -532,11 +549,16 @@ class _TensorSpillStore:
         tb = int(t.numel()) * int(t.element_size())
         if not first_wins:
             self.pop(key, keep_disk=overwrite_file)
+        put_reserve_gib = (
+            self._vram_reserve_gib
+            if self._vram_reserve_gib is not None
+            else _proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)
+        )
         can_vram = (
             self.vram_dev is not None
             and _same_device(t.device, self.vram_dev)
             and (self._vram_bytes + tb <= self.vram_cap_bytes)
-            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=_proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)))
+            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=put_reserve_gib))
         )
         if can_vram:
             self._vram[key] = t.detach().clone()
@@ -905,6 +927,8 @@ def run_auto_sensitivity(
     dev = torch.device(device)
     if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
         dev = torch.device("cuda", torch.cuda.current_device())
+    _qcache_reserve_gib(dev)
+    _parse_standin_expert_batch_env()
     dtype = torch.float32
     from fitq.convert.runtime.compat import restore_fp32_state, set_tf32_fp32
     prev_fp32_state = set_tf32_fp32() if dev.type == "cuda" else None
@@ -1228,8 +1252,10 @@ def run_auto_sensitivity(
             need_submap = bool(need_anchor_here and len(nonempty_grps) >= 2)
             matched_by_uid = {u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st)
                               for u in (layer_units if (need_iso or need_submap or need_whole) else units_to_probe)}
+            q_res_gib = _qcache_reserve_gib(dev)
             q_cache = (_TensorSpillStore(spill_dir / f"qcache_l{l}", q_cache_cap_bytes, prefix="q",
-                                         vram_dev=dev, vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=6.0))
+                                         vram_dev=dev, vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=q_res_gib),
+                                         vram_reserve_gib=q_res_gib)
                        if ((need_whole and (units_to_probe or need_submap)) or (is_2pt and bool(units_to_probe))) else None)
             y0_src_map: dict[int, torch.Tensor] = {}
             y0_norms_dev: dict[int, torch.Tensor] = {}
