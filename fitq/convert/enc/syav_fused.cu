@@ -1871,7 +1871,7 @@ __device__ __forceinline__ bool beam_steps(
       if (cnt > BUF) {
         if (all_fit) return false;
         cal = fminf(fmaxf((float)raw / ptarget, 0.0625f), 16.0f);
-        if (mate || Kcur == 1 || rho <= 1.25f) {
+        if (mate || Kcur == 1) {
           if (mate) rho = fminf(fmaxf((float)raw / (float)cnt, 1.0f), 8.0f);
           if (tid == 0) F->T_hi = F->T;
           ptarget = fminf(want * rho / cal, ptarget * 0.9f);

@@ -56,6 +56,10 @@ def test_t1_source_and_99kib_occupancy_invariants():
     assert "dispatch_one<1024, 512, 2, 2>" in q2_src
     assert "dispatch_one<2048, 1024, 1, 2>" in q2_src
 
+    # syav_fused must never set F->T_hi on duplicate-inflated (!mate && Kcur > 1) overflow
+    assert "if (mate || Kcur == 1)" in syav_src
+    assert "if (mate || Kcur == 1 || rho <= 1.25f)" not in syav_src
+
 
 def test_t1_python_dispatch_helpers_cpu():
     """Verify uses_bounded_bt and ldlq_fused_ok return False cleanly on CPU tensors."""
@@ -107,7 +111,8 @@ def test_cuda_encode_tiles_ldlq_all_7_codes_strided_and_retry_exact():
     m = B * 16
     # Non-contiguous strided parent buffers matching rounding.py W1[:, j:j+16] (stride 128) & Q[:, col:col+16] (stride 256)
     W_parent = torch.randn(m, 128, generator=g, dtype=torch.float32).to(dev)
-    W_parent[3 * 16 : 4 * 16, 32:48] *= 1e18  # huge tile forces on-stream retry in fused mode!
+    W_parent[3 * 16 + 5, 32 + 9] = 1e18  # single huge element (> X_LIMIT=1e15) forces on-stream retry
+    W_parent[7 * 16 : 8 * 16, 32:48] *= 1e16  # whole-tile huge (> X_LIMIT=1e15, finite sum of squares) forces retry
     X_raw_strided = W_parent[:, 32:48]
     assert X_raw_strided.stride() == (128, 1)
 
@@ -284,4 +289,26 @@ def test_cuda_status_acc_and_spot_check_planted_controls_red(monkeypatch):
     out_big = type(q_big).quantize_many([q_big], [W_big], [0])[0]
     assert fused_calls == [5120], f"expected single unchunked 5120-tile launch, got {fused_calls}"
     assert out_big.shape == W_big.shape
+
+    # 5. syav_fused t2 poisoned-T_hi fix: tile 1129 (K=1024) & tile 382 (K=2048) stay on fast path
+    #    (previously triggered 175-328 ms syav_retry_kern<8>) and remain 0-bit identical to pmfast32.
+    import time
+
+    for K, seed, idx, max_ms in ((1024, 20261211, 1129, 40.0), (2048, 123, 382, 50.0)):
+        gt = torch.Generator(device="cpu").manual_seed(seed)
+        Xt = torch.randn(idx + 1, 64, 4, generator=gt, dtype=torch.float32)[idx : idx + 1].contiguous().to(dev)
+        pm_t2 = CodeChoice("t2", effort=f"keep{K}", snapshot="1.0").pm
+        # Warmup once, then measure
+        st_fast = pm_t2.encode(Xt, True)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        st_fast = pm_t2.encode(Xt, True)
+        torch.cuda.synchronize()
+        dt_ms = (time.perf_counter() - t0) * 1000.0
+        assert dt_ms < max_ms, f"t2 K={K} tile {idx} took {dt_ms:.1f} ms (>= {max_ms} ms; regressed to retry kernel)"
+        monkeypatch.setattr(pmvit, "SYAV_FUSED_KERNEL", False)
+        st_ref = pm_t2.encode(Xt, True)
+        monkeypatch.setattr(pmvit, "SYAV_FUSED_KERNEL", True)
+        assert torch.equal(st_fast, st_ref), f"t2 K={K} tile {idx}: syav_fused != pmfast32"
+
     pmvit.clear_workspaces()
