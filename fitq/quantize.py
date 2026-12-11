@@ -333,12 +333,19 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
 
     from fitq.convert.runtime import build as cuda_build
     ch = cuda_build.cuda_home()
-    nvcc = (Path(ch) / "bin" / "nvcc") if ch else None
-    if not (nvcc and nvcc.is_file()) and shutil.which("nvcc") is None:
-        raise QuantizeError(
-            "preflight failed: CUDA compiler 'nvcc' not found (install the CUDA toolkit or set CUDA_HOME "
-            "so FITQ CUDA trellis extensions can compile)"
-        )
+    if cuda_build.is_hip():
+        hipcc = (Path(ch) / "bin" / "hipcc") if ch else None
+        if not (hipcc and hipcc.is_file()) and shutil.which("hipcc") is None:
+            raise QuantizeError(
+                "preflight failed: ROCm compiler 'hipcc' not found (install ROCm or set ROCM_HOME)"
+            )
+    else:
+        nvcc = (Path(ch) / "bin" / "nvcc") if ch else None
+        if not (nvcc and nvcc.is_file()) and shutil.which("nvcc") is None:
+            raise QuantizeError(
+                "preflight failed: CUDA compiler 'nvcc' not found (install the CUDA toolkit or set CUDA_HOME "
+                "so FITQ CUDA trellis extensions can compile)"
+            )
 
 
 def _hout_cmd(

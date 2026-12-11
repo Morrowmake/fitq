@@ -479,6 +479,7 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
 def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
     return (
         hidden_states.is_cuda
+        and not getattr(torch.version, "hip", None)
         and hidden_states.dtype in (torch.bfloat16, torch.float16)
         and ex.gate_up_proj.dtype == hidden_states.dtype
         and ex.down_proj.dtype == hidden_states.dtype

@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-runnable unit tests for AMD ROCm / HIP build, runtime, and encoder dispatch support."""
+from __future__ import annotations
+
+import types
+from pathlib import Path
+from unittest import mock
+
+import pytest
+import torch
+
+from fitq.convert.enc import pmvit
+from fitq.convert.runtime import build as cuda_build
+from fitq.convert.runtime import compat, subprocess_orch
+from fitq.format.codes import CodeChoice
+
+
+def _fake_hip(monkeypatch, hip_ver: str = "7.1.0", gcn_arch: str = "gfx1201:sramecc-:xnack-"):
+    monkeypatch.setattr(torch.version, "hip", hip_ver, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: types.SimpleNamespace(gcnArchName=gcn_arch),
+    )
+
+
+def test_build_rocm_detection_flags_and_stamp(monkeypatch, tmp_path):
+    rocm_dir = tmp_path / "rocm"
+    (rocm_dir / "bin").mkdir(parents=True)
+    monkeypatch.setenv("ROCM_HOME", str(rocm_dir))
+    _fake_hip(monkeypatch, hip_ver="7.14.0", gcn_arch="gfx1201:sramecc-")
+
+    assert cuda_build.is_hip() is True
+    assert cuda_build.rocm_arch() == "gfx1201"
+    assert cuda_build.arch_suffix((12, 0)) == "gfx1201"
+    assert cuda_build.arch_kernels((12, 0)) == []
+    assert cuda_build.cuda_home() == str(rocm_dir)
+
+    host, dev = cuda_build.flags("hx_pmsplit", (12, 0), [("/tmp/x", "/home")])
+    assert "--offload-arch=gfx1201" in dev
+    assert not any(f.startswith("-arch=sm_") for f in dev)
+    assert not any(f == "-Xcompiler" for f in dev)
+    assert host == ["-ffile-prefix-map=/tmp/x=/home"]
+
+    st = cuda_build.stamp()
+    assert st["hip"] == "7.14.0"
+
+
+def test_build_cuda_path_unchanged_when_not_hip(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    assert cuda_build.is_hip() is False
+    assert cuda_build.arch_suffix((8, 0)) == ""
+    assert cuda_build.arch_suffix((9, 0)) == "sm90"
+    assert "hx_pmsplit_sm12x" in cuda_build.arch_kernels((12, 0))
+
+    _host, dev = cuda_build.flags("hx_pmsplit", (9, 0), [("/tmp/x", "/home")])
+    assert "-arch=sm_90" in dev
+    assert "-Xcompiler" in dev
+    assert "hip" not in cuda_build.stamp()
+
+
+def test_build_rocm_missing_toolkit_fails_loudly(monkeypatch):
+    """Planted fault: missing ROCM_HOME / hipcc / /opt/rocm must raise an actionable RuntimeError."""
+    monkeypatch.setattr(torch.version, "hip", "7.1.0", raising=False)
+    monkeypatch.delenv("ROCM_HOME", raising=False)
+    monkeypatch.delenv("ROCM_PATH", raising=False)
+    monkeypatch.setattr(cuda_build.shutil, "which", lambda _name: None)
+    orig_is_dir = Path.is_dir
+    monkeypatch.setattr(Path, "is_dir", lambda self: False if str(self) == "/opt/rocm" else orig_is_dir(self))
+    with mock.patch("torch.utils.cpp_extension.ROCM_HOME", None, create=True):
+        with pytest.raises(RuntimeError, match="ROCm toolkit not found"):
+            cuda_build.cuda_home()
+
+
+def test_compat_hip_smem_cap_and_tf32_noop(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.1.0", raising=False)
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: types.SimpleNamespace(shared_memory_per_block=65536),
+    )
+    assert compat.max_smem_optin(0) == 65536
+    saved = compat.set_tf32_fp32()
+    assert isinstance(saved, dict) and "_api" in saved
+    compat.restore_fp32_state(saved)
+
+
+def test_pmvit_bypasses_cuda_fused_smem_kernels_on_hip(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", "7.1.0", raising=False)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+
+    class _FakeCudaTensor:
+        is_cuda = True
+        shape = (4, 64, 4)
+        device = torch.device("cpu")
+
+    t4 = CodeChoice("t4", effort="keep512").pm
+    t3p5 = CodeChoice("t3p5", effort="1x").pm
+    t3 = CodeChoice("t3", effort="1x").pm
+
+    x = _FakeCudaTensor()
+    assert t4.sm12x_ok(x) is False
+    assert t3p5.q2_fused_ok(x) is False
+    assert t3.syav_fused_ok(x) is False
+    assert t4.uses_bounded_bt(x) is False
+    assert t3p5.uses_bounded_bt(x) is False
+    assert t3.uses_bounded_bt(x) is False
+
+
+def test_subprocess_env_mirrors_cuda_visible_devices_to_hip(monkeypatch):
+    monkeypatch.setenv("ROCR_VISIBLE_DEVICES", "0,1")
+    monkeypatch.setattr(subprocess_orch.shutil, "which", lambda name: "/opt/rocm/bin/hipcc" if name == "hipcc" else None)
+    env = subprocess_orch.subprocess_env({"CUDA_VISIBLE_DEVICES": "1"})
+    assert env["CUDA_VISIBLE_DEVICES"] == "1"
+    assert env["HIP_VISIBLE_DEVICES"] == "1"
+    assert "ROCR_VISIBLE_DEVICES" not in env
+
+
+def test_hip_kernel_sources_have_warp_mask_and_no_raw_ptx_on_amd():
+    enc_dir = Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc"
+    for fname in ("pmsplit.cu", "pmfast32.cu", "pm_viterbi.cu"):
+        src = (enc_dir / fname).read_text(encoding="utf-8")
+        assert "#ifdef __HIP_PLATFORM_AMD__" in src, f"{fname} missing HIP guard"
+        assert "#define WARP_MASK 0xFFFFFFFFull" in src, f"{fname} missing 64-bit HIP WARP_MASK"
+        for intr in ("__shfl_sync(", "__shfl_xor_sync(", "__shfl_up_sync(", "__ballot_sync(", "__any_sync(", "__reduce_add_sync("):
+            assert f"{intr}0xFFFFFFFFu" not in src and f"{intr}0xffffffffu" not in src, (
+                f"{fname} still passes 32-bit literal mask to {intr}"
+            )

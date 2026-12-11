@@ -162,6 +162,9 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     env["PYTHONPATH"] = os.pathsep.join(pp)
     if extra_env:
         env.update(extra_env)
+        if "CUDA_VISIBLE_DEVICES" in extra_env and (shutil.which("hipcc") is not None or Path("/opt/rocm").is_dir()):
+            env["HIP_VISIBLE_DEVICES"] = str(extra_env["CUDA_VISIBLE_DEVICES"])
+            env.pop("ROCR_VISIBLE_DEVICES", None)
     return env
 
 

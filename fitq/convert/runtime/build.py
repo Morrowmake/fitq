@@ -90,6 +90,8 @@ def kernel_entry(name: str) -> tuple:
 
 def arch_kernels(arch: tuple) -> list:
     """Names of the ARCH_KERNELS built for compute capability `arch`."""
+    if is_hip():
+        return []
     t = tuple(arch)
     return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs or (n == "hx_pmsplit_sm12x" and is_supported_arch(t))]
 
@@ -114,8 +116,25 @@ def is_supported_arch(arch: tuple[int, int]) -> bool:
     )
 
 
+def is_hip() -> bool:
+    """True when running on AMD ROCm / HIP PyTorch."""
+    return bool(getattr(torch.version, "hip", None))
+
+
+def rocm_arch() -> str:
+    """Return the visible AMD GCN/RDNA target arch (e.g. 'gfx1201')."""
+    if torch.cuda.is_available():
+        props = torch.cuda.get_device_properties(torch.cuda.current_device())
+        gcn = str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip()
+        if gcn:
+            return gcn
+    return os.environ.get("FITQ_ROCM_ARCH", "gfx1201").split(":")[0].strip()
+
+
 def arch_suffix(arch: tuple[int, int]) -> str:
     """Build directory / module suffix for compute capability ``arch`` (sm_80 keeps '' for backwards compatibility)."""
+    if is_hip():
+        return rocm_arch()
     arch = tuple(arch)
     if not is_supported_arch(arch):
         raise RuntimeError(
@@ -148,13 +167,31 @@ def device_arch() -> tuple:
 
 
 def cuda_home() -> str:
-    """Resolve CUDA toolkit root portably:
-    1. $CUDA_HOME
-    2. torch.utils.cpp_extension.CUDA_HOME
-    3. parent of shutil.which('nvcc')
-    4. /usr/local/cuda
-    5. optional fitq.site.value('cuda_home') fallback
-    Sets os.environ['CUDA_HOME'] when resolved; raises RuntimeError with actionable guidance if none found."""
+    """Resolve CUDA (or ROCm when running on HIP) toolkit root portably."""
+    if is_hip():
+        for env_key in ("ROCM_HOME", "ROCM_PATH"):
+            v = os.environ.get(env_key)
+            if v and Path(v).is_dir():
+                return v
+        try:
+            from torch.utils import cpp_extension
+            rh = getattr(cpp_extension, "ROCM_HOME", None)
+            if rh and Path(rh).is_dir():
+                os.environ["ROCM_HOME"] = str(rh)
+                return str(rh)
+        except Exception:
+            pass
+        hipcc = shutil.which("hipcc")
+        if hipcc:
+            cand = Path(hipcc).resolve().parent.parent
+            if cand.is_dir():
+                os.environ["ROCM_HOME"] = str(cand)
+                return str(cand)
+        default_rocm = Path("/opt/rocm")
+        if default_rocm.is_dir():
+            os.environ["ROCM_HOME"] = str(default_rocm)
+            return str(default_rocm)
+        raise RuntimeError("ROCm toolkit not found: set ROCM_HOME or ensure hipcc is on PATH")
     env_home = os.environ.get("CUDA_HOME")
     if env_home:
         return env_home
@@ -204,8 +241,10 @@ def prefix_map() -> list:
 
 
 def flags(name: str, arch: tuple, pmap: list) -> tuple:
-    """(host C++ flags, nvcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
+    """(host C++ flags, nvcc/hipcc flags) of kernel `name` for `arch` with the prefix map `pmap`."""
     host = [f"-ffile-prefix-map={old}={new}" for old, new in pmap]
+    if is_hip():
+        return host, [*NVCC, f"--offload-arch={rocm_arch()}", *host, *kernel_entry(name)[1]]
     return host, [*NVCC, f"-arch=sm_{arch[0]}{arch[1]}", *(x for h in host for x in ("-Xcompiler", h)),
                   *kernel_entry(name)[1]]
 
@@ -262,7 +301,10 @@ def build_dir(name: str, arch: tuple = (8, 0)) -> Path:
 def stamp() -> dict:
     """What a built .so depends on beyond its directory name (source sha + flag recipe): the torch / CUDA / Python
     it was built against."""
-    return {"torch": torch.__version__, "cuda": torch.version.cuda, "python": list(sys.version_info[:2])}
+    out = {"torch": torch.__version__, "cuda": torch.version.cuda, "python": list(sys.version_info[:2])}
+    if is_hip():
+        out["hip"] = torch.version.hip
+    return out
 
 
 def load(name: str, arch: tuple | None = None):
@@ -315,7 +357,10 @@ def load(name: str, arch: tuple | None = None):
                     return ext
                 from torch.utils import cpp_extension
 
-                cpp_extension.CUDA_HOME = cuda_home()
+                if is_hip():
+                    cpp_extension.ROCM_HOME = cuda_home()
+                else:
+                    cpp_extension.CUDA_HOME = cuda_home()
                 path_parts = os.environ.get("PATH", "").split(":")
                 bindir = str(Path(sys.executable).parent)
                 if bindir and bindir not in path_parts:

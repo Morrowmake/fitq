@@ -26,6 +26,12 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#ifdef __HIP_PLATFORM_AMD__
+#define WARP_MASK 0xFFFFFFFFull
+#else
+#define WARP_MASK 0xFFFFFFFFu
+#endif
+
 #define QINF __int_as_float(0x7f800000)
 #define BUFN 8192
 #define NBIN 256
@@ -39,6 +45,22 @@ void set_smem_cap(int64_t cap) {
   g_smem_cap = (int)cap;
 }
 // Clear the thread-local CUDA error before throwing so an SMEM/attribute refusal never poisons subsequent CUDA calls.
+static inline cudaError_t fitq_get_max_smem_per_block(int* out, int dev) {
+#ifdef __HIP_PLATFORM_AMD__
+  return hipDeviceGetAttribute(out, hipDeviceAttributeMaxSharedMemoryPerBlock, dev);
+#else
+  return cudaDeviceGetAttribute(out, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+#endif
+}
+static inline cudaError_t fitq_set_max_dyn_smem(const void* fn, int sm) {
+#ifdef __HIP_PLATFORM_AMD__
+  (void)fn;
+  (void)sm;
+  return cudaSuccess;
+#else
+  return cudaFuncSetAttribute(fn, cudaFuncAttributeMaxDynamicSharedMemorySize, sm);
+#endif
+}
 static inline cudaError_t check_cuda_clear(cudaError_t err) {
   if (err != cudaSuccess) (void)cudaGetLastError();
   return err;
@@ -371,7 +393,7 @@ __device__ __forceinline__ void pm_fwd_impl(const float* __restrict__ X, const i
         unsigned long long best = ~0ull;
         for (int i = tid; i < cnt; i += nt) best = min(best, buf[i]);
         #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+        for (int off = 16; off > 0; off >>= 1) best = min(best, __shfl_xor_sync(WARP_MASK, best, off));
         if (lane == 0) {
           hist[wid] = (int)(uint32_t)(best & 0xFFFFFFFFull);
           hist[32 + wid] = (int)(uint32_t)(best >> 32);
@@ -382,7 +404,7 @@ __device__ __forceinline__ void pm_fwd_impl(const float* __restrict__ X, const i
               ? (((unsigned long long)(uint32_t)hist[32 + lane] << 32) | (unsigned long long)(uint32_t)hist[lane])
               : ~0ull;
           #pragma unroll
-          for (int off = 16; off > 0; off >>= 1) wb = min(wb, __shfl_xor_sync(0xFFFFFFFFu, wb, off));
+          for (int off = 16; off > 0; off >>= 1) wb = min(wb, __shfl_xor_sync(WARP_MASK, wb, off));
           if (lane == 0) {
             const uint32_t u = (uint32_t)(wb & 0xFFFFFFFFull);
             int par = 0;
@@ -601,7 +623,7 @@ __device__ uint32_t block_select(int n, int k, KeyF key, PredF pred, int* hist, 
         ok = (u & pmask) == prefix;
         d = (u >> shift) & 255u;
       }
-      const unsigned act = __ballot_sync(0xffffffffu, ok);
+      const unsigned act = __ballot_sync(WARP_MASK, ok);
       if (ok) {
         const unsigned same = __match_any_sync(act, d);
         if (lane == __ffs(same) - 1) atomicAdd(&hist[d], __popc(same));
@@ -723,8 +745,8 @@ __global__ void __launch_bounds__(NTC) pm_close(const float* __restrict__ X, con
       dmin = min(dmin, __float_as_uint(best));
       dmax = max(dmax, __float_as_uint(best));
     }
-    dmin = __reduce_min_sync(0xffffffffu, dmin);
-    dmax = __reduce_max_sync(0xffffffffu, dmax);
+    dmin = __reduce_min_sync(WARP_MASK, dmin);
+    dmax = __reduce_max_sync(WARP_MASK, dmax);
     if ((tid & 31) == 0) { atomicMin((unsigned*)&shr[6], dmin); atomicMax((unsigned*)&shr[7], dmax); }
     __syncthreads();
     // ---- keep the count0 smallest (D, h) of step T. opt L9: a histogram of 1024 linear bins over [Dmin,
@@ -920,7 +942,7 @@ std::vector<torch::Tensor> forward(torch::Tensor X, torch::Tensor cstart, torch:
   {
     cudaError_t e1 = check_cuda_clear(cudaGetDevice(&dev));
     TORCH_CHECK(e1 == cudaSuccess, "pm_viterbi: cudaGetDevice failed: ", cudaGetErrorString(e1));
-    cudaError_t e2 = check_cuda_clear(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    cudaError_t e2 = check_cuda_clear(fitq_get_max_smem_per_block(&optin, dev));
     TORCH_CHECK(e2 == cudaSuccess, "pm_viterbi: cudaDeviceGetAttribute(optin) failed: ", cudaGetErrorString(e2));
   }
   if (g_smem_cap > 0 && g_smem_cap < optin) optin = g_smem_cap;
@@ -945,7 +967,7 @@ std::vector<torch::Tensor> forward(torch::Tensor X, torch::Tensor cstart, torch:
   auto k = pm_fwd;
   {
     cudaError_t attr_err = check_cuda_clear(
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+        fitq_set_max_dyn_smem((const void*)k, (int)sm));
     TORCH_CHECK(attr_err == cudaSuccess, "shared memory request too large: ", sm,
                 " (", cudaGetErrorString(attr_err), ")");
   }
@@ -980,7 +1002,7 @@ std::vector<torch::Tensor> forward_pass1_overlap(torch::Tensor X, torch::Tensor 
   {
     cudaError_t e1 = check_cuda_clear(cudaGetDevice(&dev));
     TORCH_CHECK(e1 == cudaSuccess, "pm_viterbi: cudaGetDevice failed: ", cudaGetErrorString(e1));
-    cudaError_t e2 = check_cuda_clear(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+    cudaError_t e2 = check_cuda_clear(fitq_get_max_smem_per_block(&optin, dev));
     TORCH_CHECK(e2 == cudaSuccess, "pm_viterbi: cudaDeviceGetAttribute(optin) failed: ", cudaGetErrorString(e2));
   }
   if (g_smem_cap > 0 && g_smem_cap < optin) optin = g_smem_cap;
@@ -1009,7 +1031,7 @@ std::vector<torch::Tensor> forward_pass1_overlap(torch::Tensor X, torch::Tensor 
   auto k = pm_fwd_p1;
   {
     cudaError_t attr_err = check_cuda_clear(
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+        fitq_set_max_dyn_smem((const void*)k, (int)sm));
     TORCH_CHECK(attr_err == cudaSuccess, "shared memory request too large: ", sm,
                 " (", cudaGetErrorString(attr_err), ")");
   }
@@ -1091,7 +1113,7 @@ std::vector<torch::Tensor> close_widen(torch::Tensor X, torch::Tensor g, torch::
   {
     cudaError_t e1 = check_cuda_clear(cudaGetDevice(&dev));
     cudaError_t e2 = e1 == cudaSuccess ? check_cuda_clear(cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev)) : e1;
-    cudaError_t e3 = e2 == cudaSuccess ? check_cuda_clear(cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev)) : e2;
+    cudaError_t e3 = e2 == cudaSuccess ? check_cuda_clear(fitq_get_max_smem_per_block(&optin, dev)) : e2;
     TORCH_CHECK(e3 == cudaSuccess, "close_widen: device query failed: ", cudaGetErrorString(e3));
   }
   if (g_smem_cap > 0 && g_smem_cap < optin) optin = g_smem_cap;
@@ -1106,7 +1128,7 @@ std::vector<torch::Tensor> close_widen(torch::Tensor X, torch::Tensor g, torch::
   auto k = pm_close;
   {
     cudaError_t attr_err = check_cuda_clear(
-        cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)sm));
+        fitq_set_max_dyn_smem((const void*)k, (int)sm));
     TORCH_CHECK(attr_err == cudaSuccess, "shared memory request too large: ", sm,
                 " (", cudaGetErrorString(attr_err), ")");
   }

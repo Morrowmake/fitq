@@ -36,6 +36,7 @@ CALLS_AHEAD = 2       # recorded calls loaded ahead of the tap
 CACHE_SHARE = 0.25    # a written stream file above this share of the available memory is not kept cached (RowWriter)
 _PUNCH = 0x01 | 0x02  # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
 _END = object()
+_IS_HIP = bool(getattr(torch.version, "hip", None))
 
 
 def _mem_available() -> int:
@@ -137,7 +138,7 @@ _STREAMS: dict = {}
 
 
 def _host(nbytes: int, pin: bool) -> torch.Tensor:
-    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=pin)
+    return torch.empty(nbytes, dtype=torch.uint8, pin_memory=(pin and not _IS_HIP))
 
 
 def _get(q: queue.Queue, stop: threading.Event):
@@ -208,6 +209,10 @@ class RowReader:
         h = buf[:(i1 - i0) * self.rowb].view(self.dtype).view(i1 - i0, *self.shape)
         if not self.cuda:
             return i0, i1, buf, h, h.clone(), None
+        if _IS_HIP:
+            x = h.to(self.dev)
+            torch.cuda.current_stream(self.dev).synchronize()
+            return i0, i1, buf, h, x, None
         cur = torch.cuda.current_stream(self.dev)
         cs = _copy_stream(self.dev)
         x = torch.empty(h.shape, dtype=self.dtype, device=self.dev)   # allocated on the compute stream
@@ -330,7 +335,7 @@ class RowWriter:
             raise RuntimeError("RowWriter: the writer thread failed") from self.err
         h = buf[:n].view(self.dtype).view(y.shape)
         ev = None
-        if y.is_cuda and y.dtype == self.dtype:
+        if y.is_cuda and y.dtype == self.dtype and not _IS_HIP:
             cs = _copy_stream(y.device)
             cs.wait_stream(torch.cuda.current_stream(y.device))
             with torch.cuda.stream(cs):
@@ -339,6 +344,8 @@ class RowWriter:
             ev = torch.cuda.Event()
             ev.record(cs)
         else:
+            if y.is_cuda:
+                torch.cuda.current_stream(y.device).synchronize()
             h.copy_(y.cpu())
         self.work.put((i0 * self.rowb, n, buf, ev))
 
@@ -417,7 +424,7 @@ def calls_on(calls, dev):
     def load():
         try:
             for c in calls:
-                if cuda:
+                if cuda and not _IS_HIP:
                     slot = None
                     while not stop.is_set():
                         try:
@@ -453,6 +460,10 @@ def calls_on(calls, dev):
         c, slot = item
         if not cuda:
             return c, None, None
+        if _IS_HIP:
+            out = tuple(None if t is None else t.to(dev) for t in c)
+            torch.cuda.current_stream(dev).synchronize()
+            return out, None, None
         cur, cs = torch.cuda.current_stream(dev), _copy_stream(dev)
         out = [None if t is None else torch.empty_like(t, device=dev) for t in c]   # t.to(dev)'s layout
         cs.wait_stream(cur)
