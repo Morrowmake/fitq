@@ -893,7 +893,10 @@ def run_auto_sensitivity(
                     if return_output:
                         out_chunks.append(yb_out.detach().cpu())
                     if rtap is not None and need_clean_routes:
-                        rtap.accumulate(route_counts, l, cur_doms[r0:r1], n_experts, valid_mask=vm_c)
+                        if vm_c is not None:
+                            rtap.accumulate(route_counts, l, cur_doms[r0:r1], n_experts, valid_mask=vm_c)
+                        else:
+                            rtap.accumulate(route_counts, l, cur_doms[r0:r1], n_experts)
                     del xb, yb, yb_out
                 if attn_memo is not None and attn_mode == "record":
                     attn_memo.finish_record(app_idx, n_chunks)

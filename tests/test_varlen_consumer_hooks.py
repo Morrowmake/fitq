@@ -258,18 +258,17 @@ def test_hout_and_auto_sensitivity_valid_mask_invariance_and_red_control(tmp_pat
     )["document"]
     assert sa["units"].keys() == sb["units"].keys() and len(sa["units"]) > 0
     for uid in sa["units"]:
-        assert sa["units"][uid]["kl"] == sb["units"][uid]["kl"], f"auto_sensitivity KL drifted on {uid}"
-        assert sa["units"][uid].get("iso_sq") == sb["units"][uid].get("iso_sq"), f"iso_sq drifted on {uid}"
+        assert sa["units"][uid] == sb["units"][uid], f"auto_sensitivity unit {uid} drifted under pad-token change"
     assert sa.get("head_curve") == sb.get("head_curve")
 
-    # Planted-fault RED control for auto_sensitivity: without valid_mask, KL immediately drifts
+    # Planted-fault RED control for auto_sensitivity: without valid_mask, unit sensitivity immediately drifts
     sa_u = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir_a_un, tmp_path / "sens_a_u", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
     )["document"]
     sb_u = auto_sensitivity.run_auto_sensitivity(
         mdir, cdir_b_un, tmp_path / "sens_b_u", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
     )["document"]
-    any_kl_diff = any(sa_u["units"][uid]["kl"] != sb_u["units"][uid]["kl"] for uid in sa_u["units"])
+    any_kl_diff = any(sa_u["units"][uid] != sb_u["units"][uid] for uid in sa_u["units"])
     assert any_kl_diff, "planted-fault RED control failed: auto_sensitivity without valid_mask did not drift"
 
 

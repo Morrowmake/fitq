@@ -1130,7 +1130,7 @@ def _run_ingest_stage(stage: dict) -> int:
             extra_coverage_rows=cfg["extra_coverage_rows"],
             seq_len=cfg["seq_len"],
             domain_weights=cfg["domain_weights"],
-            pack_mode=str(cfg.get("pack_mode", "single-doc")),
+            pack_mode=str(cfg.get("pack_mode", "pack")),
             no_stitch=bool(cfg.get("no_stitch", False)),
             pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),
             trust_remote_code=bool(cfg.get("trust_remote_code", False)),

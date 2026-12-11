@@ -77,7 +77,8 @@ def _make_pass_calls(n_passes: int, calls_per_pass: int, T: int, D: int, E: int,
 def test_pack_unpack_sym_f64_roundtrip():
     g = torch.Generator().manual_seed(3)
     a = torch.randn(4, 16, 16, generator=g, dtype=torch.float64)
-    sym = a @ a.transpose(-2, -1)
+    raw = a @ a.transpose(-2, -1)
+    sym = 0.5 * (raw + raw.transpose(-2, -1))
     packed = pack_sym_f64(sym)
     assert packed.shape == (4, 16 * 17 // 2)
     unpacked = unpack_sym_f64(packed, 16)

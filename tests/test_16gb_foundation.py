@@ -144,6 +144,7 @@ def test_qcache_reserve_gib_env_and_proportional_default(monkeypatch, tmp_path: 
     monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 0)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 16 * GIB))
     monkeypatch.setattr(sens, "_same_device", lambda _a, _b: True)
+    monkeypatch.setattr(runner, "same_device", lambda _a, _b: True)
 
     seen_reserves: list[float] = []
     orig_budget = runner.vram_budget_bytes
@@ -153,6 +154,7 @@ def test_qcache_reserve_gib_env_and_proportional_default(monkeypatch, tmp_path: 
         return orig_budget(d, reserve_gib=reserve_gib)
 
     monkeypatch.setattr(sens, "_vram_budget_bytes", spy_budget)
+    monkeypatch.setattr(runner, "vram_budget_bytes", spy_budget)
     store = sens._TensorSpillStore(
         tmp_path / "qcache", mem_cap_bytes=1 << 20, vram_dev=dev, vram_cap_bytes=1 << 30, vram_reserve_gib=13.0
     )

@@ -14,7 +14,7 @@ import pytest
 
 from fitq import quantize as fq_quantize
 from fitq.budget import memory as fq_mem
-from fitq.convert.families.base import BaseArch
+from fitq.convert.families.base import FamilyAdapter
 from fitq.convert.families.qwen35 import Qwen35Arch
 from fitq.convert.runtime import ux
 
@@ -84,9 +84,12 @@ def test_expert_source_auto_smart_default_and_fallback(monkeypatch):
     monkeypatch.undo()
 
     # Unsupported family -> auto falls back to copy, explicit mmap STILL strictly refuses!
-    class _UnsupportedArch(BaseArch):
+    class _UnsupportedArch(FamilyAdapter):
         CODE_PATH = "test_unsupported"
         expert_source_mmap_ok = False
+
+        def new_layer(self, l: int):
+            return None
 
     arch_no = object.__new__(_UnsupportedArch)
     arch_no.configure_expert_offload(mode="auto", source="auto")

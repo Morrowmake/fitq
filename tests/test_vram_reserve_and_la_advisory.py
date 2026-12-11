@@ -156,6 +156,7 @@ def test_proportional_vram_reserve_cpu_and_oom_guard_integrity(monkeypatch, tmp_
         return orig_budget(d, reserve_gib=reserve_gib)
 
     monkeypatch.setattr(auto_sensitivity, "_vram_budget_bytes", _spy_budget)
+    monkeypatch.setattr(runner, "vram_budget_bytes", _spy_budget)
     p = nn.Parameter(torch.zeros(4, 4, dtype=torch.float32))
 
     # On 24 GiB card with 16 GiB free -> reserve 3.6 GiB
@@ -178,6 +179,7 @@ def test_proportional_vram_reserve_cpu_and_oom_guard_integrity(monkeypatch, tmp_
     # Verify _TensorSpillStore.put uses proportional reserve too (when tensor device matches vram_dev)
     store = auto_sensitivity._TensorSpillStore(tmp_path / "spill", mem_cap_bytes=1 << 20, vram_dev=dev, vram_cap_bytes=1 << 30)
     monkeypatch.setattr(auto_sensitivity, "_same_device", lambda _a, _b: True)
+    monkeypatch.setattr(runner, "same_device", lambda _a, _b: True)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 16 * GIB))
     store.put(1, torch.zeros(4, 4, dtype=torch.float32))
     assert seen_reserves[-1] == pytest.approx(2.4, abs=1e-9)
