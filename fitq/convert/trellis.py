@@ -272,14 +272,24 @@ class _TileTrellisQuantizer(Quantizer):
         else:
             Xs = [q._tiles(Wb / q.s) for q, Wb in zip(qs, Wbs)]
             X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
-        # sequences per Viterbi call: as many as fit 2 GiB of back-pointers (does not change the result)
-        bs = max(1, (2 << 30) // code.bp_bytes_per_seq(n))
+        # sequences per Viterbi call: persistent-CTA O(nres) fused kernels use O(sm_count) backtrack
+        # scratch regardless of B, so size chunks by per-sequence I/O (~4 KiB/seq) instead of legacy O(B*n*K) bt
+        if hasattr(code, "uses_bounded_bt") and code.uses_bounded_bt(X):
+            bs = max(1, (2 << 30) // max(1, n * 64))
+        else:
+            bs = max(1, (2 << 30) // code.bp_bytes_per_seq(n))
+        use_enc_dec = hasattr(code, "encode_and_decode")
         if X.shape[0] <= bs:
             with packing_timer(X.device):   # the conversion clock's 'packing' phase
-                sts = code.encode(X, True)
+                if use_enc_dec:
+                    sts, out = code.encode_and_decode(X, True)
+                else:
+                    sts = code.encode(X, True)
+                    out = None
             if sts.dtype != torch.int64:
                 sts = sts.to(torch.int64)
-            out = code.decode(sts)
+            if out is None:
+                out = code.decode(sts)
             if out.dtype != X.dtype:
                 out = out.to(X.dtype)
         else:
@@ -287,9 +297,13 @@ class _TileTrellisQuantizer(Quantizer):
             sts = torch.empty(X.shape[0], X.shape[1], dtype=torch.int64, device=X.device)
             for i in range(0, X.shape[0], bs):
                 with packing_timer(X.device):   # the conversion clock's 'packing' phase
-                    st = code.encode(X[i:i + bs], True)
+                    if use_enc_dec:
+                        st, dec = code.encode_and_decode(X[i:i + bs], True)
+                    else:
+                        st = code.encode(X[i:i + bs], True)
+                        dec = None
                 sts[i:i + bs] = st
-                out[i:i + bs] = code.decode(st)
+                out[i:i + bs] = dec if dec is not None else code.decode(st)
         from fitq.convert.enc import pmvit
         from fitq.format.tables import SCALE_FLOOR
 

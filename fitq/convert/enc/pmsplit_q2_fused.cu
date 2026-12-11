@@ -2222,25 +2222,37 @@ std::vector<torch::Tensor> encode_tiles(
   int* status_p = status.data_ptr<int>();
 
   if (K <= 512) {
+    constexpr int smem_512 = Lay<512, 256>::total;
+    const bool six_blk_fits = (6 * (smem_512 + 1024) <= di.smem_per_sm);
     if (B <= di.sm_count) {
       dispatch_one<512, 512, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
-    } else if (B <= 8 * di.sm_count) {
-      // 4 blocks / SM (64 regs, UNR=4) avoids 6-blk/SM wave-tail quantization on small/medium batches
+    } else if (B <= 8 * di.sm_count || !six_blk_fits) {
+      // 4 blocks / SM (64 regs, UNR=4): wave-tail guard + 99 KiB SMEM GPUs (sm_86/89/120, zero spills)
       dispatch_one<512, 256, 4, 4>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     } else {
-      // ~26.5 KiB SMEM -> 6 blocks / SM (1536 thr / SM, UNR=2) on sm_80/90, 3 blocks / SM on 99 KiB GPUs
+      // ~26.5 KiB SMEM -> 6 blocks / SM (1536 thr / SM, UNR=2) on 164+ KiB GPUs (sm_80/90)
       dispatch_one<512, 256, 6, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     }
   } else if (K <= 1024) {
+    constexpr int smem_1024 = Lay<1024, 512>::total;
+    const bool three_blk_fits = (3 * (smem_1024 + 1024) <= di.smem_per_sm);
     if (B <= di.sm_count) {
       dispatch_one<1024, 1024, 1, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
+    } else if (B <= 4 * di.sm_count || !three_blk_fits) {
+      // Mid-batch wave-tail guard + 99 KiB SMEM GPUs (sm_86/89/120): 2 blocks / SM (64 regs, zero spills)
+      dispatch_one<1024, 512, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     } else {
+      // ~44.8 KiB SMEM -> 3 blocks / SM (1536 thr / SM) on 164+ KiB GPUs (sm_80/90)
       dispatch_one<1024, 512, 3, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     }
   } else {
-    if (B <= di.sm_count) {
+    constexpr int smem_2048 = Lay<2048, 512>::total;
+    const bool two_blk_fits = (2 * (smem_2048 + 1024) <= di.smem_per_sm);
+    if (B <= di.sm_count || !two_blk_fits) {
+      // 99 KiB GPUs (sm_86/89/120) or small batches: 1 block / SM with 1024 thr / SM (2x occupancy vs NT=512!)
       dispatch_one<2048, 1024, 1, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     } else {
+      // ~78.8 KiB SMEM -> 2 blocks / SM (1024 thr / SM, 64 regs) on 164+ KiB GPUs (sm_80/90)
       dispatch_one<2048, 512, 2, 2>(dev, stream, di, X.device(), *ws, Xp, B, n, (int)K, a, states_p, out_dec_p, status_p);
     }
   }
