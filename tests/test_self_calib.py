@@ -492,6 +492,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
             "--count", "20",
             "--concurrency", "4",
             "--max-tokens", "1024",
+            "--turns", "1",
             "--external-anchor", "0.20",
             "--report-json", str(report_p),
         ])
@@ -708,6 +709,7 @@ def test_resume_crash_recovery_and_idempotence(tmp_path: Path):
             "--count", "12",
             "--concurrency", "2",
             "--retries", "0",
+            "--turns", "1",
             "--external-anchor", "0.0",
         ])
         assert rc1 == 2
@@ -728,6 +730,7 @@ def test_resume_crash_recovery_and_idempotence(tmp_path: Path):
             "--count", "12",
             "--concurrency", "2",
             "--retries", "0",
+            "--turns", "1",
             "--external-anchor", "0.20",
             "--resume",
         ])
@@ -998,6 +1001,7 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
             prompts_path=custom_p,
             count=3,
             concurrency=2,
+            turns=1,
             external_anchor=0.0,
             no_thinking_toggle=True,
         )
@@ -1500,6 +1504,103 @@ def test_end_to_end_self_calib_v2_low_off_mix_backfill_and_ingest(tmp_path: Path
     assert set(man["categories"].keys()) == set(CANONICAL_V4_DOMAINS)
     assert tok.tools_rendered >= 4
     assert tok.thinking_enabled_calls >= 1
+
+
+def test_default_mixed_turns_and_native_multilingual_followups(tmp_path: Path):
+    """Default turns=2 naturally mixes 1-turn (long docs) and 2-turn (short docs), and all 10 bundled
+    multilingual languages receive native-language Turn-2 follow-ups (never falling back to English)."""
+    assert sc.DEFAULT_TURNS == 2
+    assert sc.DEFAULT_MIN_DOC_TOKENS == 1600
+
+    # 1. Verify every bundled multilingual seed sub_lang maps to a native-language follow-up
+    all_seeds = sc.load_prompt_seeds()
+    ml_seeds = [s for s in all_seeds if s["category"] == "multilingual"]
+    langs = {str(s.get("sub_lang") or "").strip().lower() for s in ml_seeds}
+    assert langs == {"ar", "zh", "es", "ja", "fr", "de", "ru", "ko", "pt", "hi"}
+    english_fallbacks = set(sc._DOMAIN_FOLLOWUP_PROMPTS["multilingual"])
+    for lang in sorted(langs):
+        sample = next(s for s in ml_seeds if str(s.get("sub_lang") or "").strip().lower() == lang)
+        fu = sc.build_followup_turns(sample, {"role": "assistant", "content": "ok"})
+        assert len(fu) == 1 and fu[0]["role"] == "user"
+        assert fu[0]["content"] not in english_fallbacks, f"lang={lang} fell back to English!"
+        assert fu[0]["content"] in sc._MULTILINGUAL_FOLLOWUP_BY_LANG[lang]
+
+    # 2. Default run_self_calib (no explicit turns arg) leaves long Turn-1 answers as 1-turn and extends short ones
+    prompts_p = tmp_path / "mix_prompts.jsonl"
+    mix_prompts = [
+        {"id": "short_ja", "category": "multilingual", "sub_lang": "ja", "messages": [{"role": "user", "content": "SHORT_JA"}]},
+        {"id": "long_code", "category": "code", "sub_lang": "python", "messages": [{"role": "user", "content": "LONG_CODE"}]},
+    ]
+    prompts_p.write_text("\n".join(json.dumps(r) for r in mix_prompts) + "\n", encoding="utf-8")
+
+    def _mix_handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        first_u = payload["messages"][0]["content"]
+        if first_u == "LONG_CODE":
+            return 200, {
+                "usage": {"total_tokens": 2000},
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "Comprehensive single-turn Python implementation covering invariants, algorithmic complexity, "
+                            "edge-case handling, streaming I/O safety, and full deterministic verification cases."
+                        ),
+                    },
+                }],
+            }
+        # SHORT_JA: short Turn-1 triggers native Japanese Turn-2 follow-up
+        if len(payload["messages"]) == 1:
+            return 200, {
+                "usage": {"total_tokens": 350},
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "This initial reply establishes the core concept, outlines primary constraints, "
+                            "provides a concrete working example, and summarizes the key takeaways cleanly."
+                        ),
+                    },
+                }],
+            }
+        assert payload["messages"][-1]["content"] in sc._MULTILINGUAL_FOLLOWUP_BY_LANG["ja"]
+        return 200, {
+            "usage": {"total_tokens": 1100},
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "This follow-up reply expands on practical edge cases, contrasts two concrete scenarios, "
+                        "addresses common misconceptions, and provides an actionable verification checklist."
+                    ),
+                },
+            }],
+        }
+
+    out_gz = tmp_path / "mixed.jsonl.gz"
+    with _MockOpenAIServer(_mix_handler) as srv:
+        summ = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-mix",
+            out_path=out_gz,
+            prompts_path=prompts_p,
+            count=2,
+            concurrency=2,
+            external_anchor=0.0,
+            no_thinking_toggle=True,
+        )
+    assert summ["accepted"] == 2
+    assert summ["turns"] == 2
+    assert summ["turn2_attempted"] == 1
+    assert summ["turn2_accepted"] == 1
+    by_id = {r["id"]: r for r in _read_jsonl_gz(out_gz)}
+    assert len(by_id["long_code"]["messages"]) == 2
+    assert "turns_generated" not in by_id["long_code"]
+    assert len(by_id["short_ja"]["messages"]) == 4
+    assert by_id["short_ja"]["turns_generated"] == 2
+
 
 
 

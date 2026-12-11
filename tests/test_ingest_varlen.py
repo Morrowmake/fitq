@@ -659,11 +659,22 @@ def test_self_calib_multiturn_turns2_followup_and_tool_observation_to_single_doc
     assert [m["role"] for m in by_id["long_inelig"]["messages"]] == ["user", "assistant"]
     assert [m["role"] for m in by_id["code_already_long"]["messages"]] == ["user", "assistant"]
 
-    # Verify all 6 short-reply domains have 8 distinct follow-up prompts (48 total)
-    from fitq.text.self_calib import _DOMAIN_FOLLOWUP_PROMPTS
+    # Verify all 6 short-reply domains have 8 distinct follow-up prompts + native prompts for all 10 multilingual langs
+    from fitq.text.self_calib import (
+        DEFAULT_TURNS,
+        _DOMAIN_FOLLOWUP_PROMPTS,
+        _MULTILINGUAL_FOLLOWUP_BY_LANG,
+        build_followup_turns,
+    )
+    assert DEFAULT_TURNS == 2
     for dom in ("code", "structured", "agentic", "chat", "stem", "multilingual"):
         opts = _DOMAIN_FOLLOWUP_PROMPTS[dom]
         assert len(opts) == 8 and len(set(opts)) == 8
+    for lang in ("ar", "zh", "es", "ja", "fr", "de", "ru", "ko", "pt", "hi"):
+        lopts = _MULTILINGUAL_FOLLOWUP_BY_LANG[lang]
+        assert len(lopts) == 4 and len(set(lopts)) == 4
+        msg = build_followup_turns({"id": f"ml_{lang}", "category": "multilingual", "sub_lang": lang}, {"role": "assistant", "content": "ok"})
+        assert msg[0]["role"] == "user" and msg[0]["content"] in lopts
 
     # Plug directly into single-doc ingest!
     tok = _ThinkChatMLTok()

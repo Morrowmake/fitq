@@ -82,7 +82,7 @@ DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
 DEFAULT_MAX_THINK_CHARS = 4800
 DEFAULT_MIN_ANSWER_TOKENS = 32
-DEFAULT_TURNS = 1
+DEFAULT_TURNS = 2
 DEFAULT_MIN_DOC_TOKENS = 1600
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
@@ -156,6 +156,69 @@ _DOMAIN_FOLLOWUP_PROMPTS: dict[str, tuple[str, ...]] = {
         "Reply in the exact same language as your previous answer: rewrite the main explanation for a non-specialist audience with clear analogies.",
         "Reply in the exact same language as your previous answer: outline step-by-step next actions and potential pitfalls to avoid.",
         "Reply in the exact same language as your previous answer: provide a deeper historical or cultural context relevant to the topic.",
+    ),
+}
+
+_MULTILINGUAL_FOLLOWUP_BY_LANG: dict[str, tuple[str, ...]] = {
+    "ar": (
+        "توسّع في التفاصيل العملية والاستثناءات المحتملة مع مثالين واقعيين وملخص واضح للنقاط الأساسية.",
+        "ناقش أبرز الاعتراضات الشائعة على هذا الطرح وقدّم خطوات عملية لتطبيقه بدقة.",
+        "اشرح المفاهيم الخاطئة الأكثر شيوعاً حول هذا الموضوع وصحّح كل منها بأسلوب مبسّط.",
+        "قارن بين زاويتين مختلفتين لهذه المسألة ثم اختم بخلاصة متوازنة وعملية.",
+    ),
+    "zh": (
+        "请进一步分析其中的实际权衡和边界情况，结合两个具体例子说明，并给出简洁的行动清单。",
+        "请针对这一方案最常见的反驳意见和误区逐一回应，并给出可落地的分步建议。",
+        "请用通俗易懂的语言和生活化类比重新阐释核心观点，并说明不同场景下的适用条件。",
+        "请对比两种不同的处理思路，分析各自优缺点，并总结做出选择的关键依据。",
+    ),
+    "es": (
+        "Profundiza en las ventajas, desventajas y casos límite prácticos, incluye dos ejemplos concretos y cierra con una lista de verificación.",
+        "Responde a las objeciones y errores más comunes sobre este enfoque y ofrece una guía clara paso a paso.",
+        "Explica los malentendidos más frecuentes sobre este tema y aclara cada uno con ejemplos cotidianos.",
+        "Compara dos perspectivas distintas sobre esta cuestión y concluye con una recomendación equilibrada.",
+    ),
+    "ja": (
+        "実用上のトレードオフや例外ケースをさらに掘り下げ、具体例を二つ挙げて要点を簡潔にまとめてください。",
+        "このアプローチに対する代表的な反論や陥りやすい落とし穴を取り上げ、実践的な手順を示してください。",
+        "専門外の読者にも伝わるように身近な例えを使って説明し直し、注意すべきポイントを整理してください。",
+        "対照的な二つの視点を比較し、状況に応じた判断基準とバランスの取れた結論を述べてください。",
+    ),
+    "fr": (
+        "Approfondis les compromis pratiques et les cas limites avec deux exemples concrets, puis résume les points clés en une liste d'actions.",
+        "Réponds aux principales objections et erreurs courantes concernant cette approche, puis propose un guide clair étape par étape.",
+        "Clarifie les idées reçues les plus fréquentes sur ce sujet en illustrant chaque point par un exemple simple.",
+        "Compare deux points de vue contrastés sur cette question et conclus par une synthèse équilibrée.",
+    ),
+    "de": (
+        "Geh näher auf praktische Zielkonflikte und Grenzfälle ein, nenne zwei konkrete Beispiele und schließe mit einer kompakten Checkliste ab.",
+        "Gehe auf die häufigsten Gegenargumente und typischen Stolpersteine ein und skizziere einen klaren Schritt-für-Schritt-Plan.",
+        "Erkläre die verbreitetsten Missverständnisse zu diesem Thema und stelle jedes kurz und verständlich richtig.",
+        "Vergleiche zwei unterschiedliche Perspektiven auf diese Frage und fasse die wichtigsten Entscheidungskriterien zusammen.",
+    ),
+    "ru": (
+        "Разбери подробнее практические компромиссы и пограничные случаи, приведи два конкретных примера и заверши кратким чек-листом.",
+        "Ответь на основные возражения и типичные ошибки при таком подходе, а затем дай понятный пошаговый план.",
+        "Объясни самые распространённые заблуждения по этой теме и кратко проясни каждое на понятных примерах.",
+        "Сравни две разные точки зрения на этот вопрос и сформулируй взвешенный практический вывод.",
+    ),
+    "ko": (
+        "실무에서의 장단점과 예외 상황을 더 깊이 설명하고, 구체적인 사례 두 가지와 핵심 체크리스트로 정리해 주세요.",
+        "이 접근법에 대한 대표적인 반론과 흔한 실수를 짚어 보고, 단계별 실행 가이드를 제시해 주세요.",
+        "이 주제에 대해 자주 생기는 오해를 정리하고, 비전문가도 이해하기 쉬운 비유로 각각 바로잡아 주세요.",
+        "서로 다른 두 가지 관점을 비교한 뒤, 상황에 따라 선택할 기준과 균형 잡힌 결론을 제시해 주세요.",
+    ),
+    "pt": (
+        "Aprofunde os trade-offs práticos e casos extremos com dois exemplos concretos e finalize com uma lista de verificação objetiva.",
+        "Aborde as objeções e armadilhas mais comuns dessa abordagem e apresente um guia claro passo a passo.",
+        "Esclareça os equívocos mais frequentes sobre esse tema usando analogias simples do dia a dia.",
+        "Compare duas perspectivas contrastantes sobre a questão e conclua com critérios práticos de decisão.",
+    ),
+    "hi": (
+        "इसके व्यावहारिक फायदे-नुकसान और सीमांत स्थितियों को विस्तार से समझाइए, दो ठोस उदाहरण दीजिए और मुख्य बिंदुओं की संक्षिप्त सूची बनाइए।",
+        "इस दृष्टिकोण पर उठने वाली प्रमुख आपत्तियों और आम गलतियों का उत्तर दीजिए तथा चरण-दर-चरण व्यावहारिक मार्गदर्शन प्रस्तुत कीजिए।",
+        "इस विषय से जुड़ी सबसे आम गलतफहमियों को सरल भाषा और रोज़मर्रा के उदाहरणों के साथ स्पष्ट कीजिए।",
+        "इस मुद्दे पर दो भिन्न दृष्टिकोणों की तुलना कीजिए और संतुलित, व्यावहारिक निष्कर्ष प्रस्तुत कीजिए।",
     ),
 }
 
@@ -919,7 +982,11 @@ def build_followup_turns(prompt_rec: dict[str, Any], asst_msg: dict[str, Any]) -
         dom_key = "stem"
     else:
         dom_key = raw_cat if raw_cat in _DOMAIN_FOLLOWUP_PROMPTS else "chat"
-    options = _DOMAIN_FOLLOWUP_PROMPTS[dom_key]
+    if dom_key == "multilingual":
+        lang = str(prompt_rec.get("sub_lang") or "").strip().lower().split("-")[0].split("_")[0]
+        options = _MULTILINGUAL_FOLLOWUP_BY_LANG.get(lang, _DOMAIN_FOLLOWUP_PROMPTS["multilingual"])
+    else:
+        options = _DOMAIN_FOLLOWUP_PROMPTS[dom_key]
     pid = str(prompt_rec.get("id") or "")
     pick = hashlib.sha256(pid.encode("utf-8")).digest()[0] % len(options)
     return [{"role": "user", "content": options[pick]}]
