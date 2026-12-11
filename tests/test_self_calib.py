@@ -294,7 +294,11 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
     )
 
     def _ok_handler(_payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Clean complete reply."}}]}
+        body = (
+            "Clean complete reply explaining the requested topic with concrete details, clear steps, "
+            "verified invariants, and practical boundary conditions for calibration."
+        )
+        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": body}}]}
 
     rep_def_p = tmp_path / "preset_def_rep.json"
     rep_p = tmp_path / "preset_rep.json"
@@ -488,6 +492,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
             "--count", "20",
             "--concurrency", "4",
             "--max-tokens", "1024",
+            "--turns", "1",
             "--external-anchor", "0.20",
             "--report-json", str(report_p),
         ])
@@ -609,7 +614,13 @@ def test_quality_gates_length_empty_loop_and_allow_partial(tmp_path: Path, capsy
             "choices": [
                 {
                     "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": f"Clean complete answer for item {idx} with code."},
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            f"Clean complete answer for item {idx} with working code, complexity analysis, "
+                            "boundary input validation, and deterministic verification examples."
+                        ),
+                    },
                 }
             ]
         }
@@ -674,7 +685,13 @@ def test_resume_crash_recovery_and_idempotence(tmp_path: Path):
             "choices": [
                 {
                     "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": f"Completed reply for prompt {idx}."},
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            f"Completed reply for prompt {idx} covering concrete reasoning, explicit edge cases, "
+                            "verification criteria, and concise actionable summary notes."
+                        ),
+                    },
                 }
             ]
         }
@@ -692,6 +709,7 @@ def test_resume_crash_recovery_and_idempotence(tmp_path: Path):
             "--count", "12",
             "--concurrency", "2",
             "--retries", "0",
+            "--turns", "1",
             "--external-anchor", "0.0",
         ])
         assert rc1 == 2
@@ -712,6 +730,7 @@ def test_resume_crash_recovery_and_idempotence(tmp_path: Path):
             "--count", "12",
             "--concurrency", "2",
             "--retries", "0",
+            "--turns", "1",
             "--external-anchor", "0.20",
             "--resume",
         ])
@@ -817,6 +836,7 @@ def test_non_think_floor_warning_and_no_thinking_toggle(tmp_path: Path, capsys):
             "--out", str(out1),
             "--count", "3",
             "--thinking-mix", "on:50,off:50",
+            "--min-answer-tokens", "0",
             "--external-anchor", "0.0",
             "--report-json", str(rep1),
         ])
@@ -843,6 +863,7 @@ def test_non_think_floor_warning_and_no_thinking_toggle(tmp_path: Path, capsys):
             "--out", str(out2),
             "--count", "3",
             "--no-thinking-toggle",
+            "--min-answer-tokens", "0",
             "--external-anchor", "0.0",
         ])
         assert rc2 == 0
@@ -865,6 +886,9 @@ def test_cli_help_lists_self_calib(capsys):
     assert "--preset" in sub_help
     assert "--thinking-mix" in sub_help
     assert "--max-think-chars" in sub_help
+    assert "--min-answer-tokens" in sub_help
+    assert "--turns" in sub_help
+    assert "--min-doc-tokens" in sub_help
     assert "--external-anchor" in sub_help
     assert "--resume" in sub_help
     assert "--allow-partial" in sub_help
@@ -959,7 +983,10 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
                     "finish_reason": "stop",
                     "message": {
                         "role": "assistant",
-                        "content": "Based on the tool results above, here is the verified summary and next action.",
+                        "content": (
+                            "Based on the tool results above, here is the verified summary, key diagnostic findings, "
+                            "boundary checks, and the concrete recommended next action for the operator."
+                        ),
                     },
                 }
             ]
@@ -974,6 +1001,7 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
             prompts_path=custom_p,
             count=3,
             concurrency=2,
+            turns=1,
             external_anchor=0.0,
             no_thinking_toggle=True,
         )
@@ -1045,11 +1073,16 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
     short_rc = _make_non_repeating_think(300)
     assert len(short_rc) < sc.DEFAULT_MAX_THINK_CHARS
 
+    final_ans = (
+        "Final verified answer summarizing the derivation, key edge cases, complexity bounds, "
+        "and concrete verification checks clearly for downstream calibration."
+    )
+
     # 1. reasoning_content > 4800 rejected by default
     resp_rc = {
         "choices": [{
             "finish_reason": "stop",
-            "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Final concise answer."},
+            "message": {"role": "assistant", "reasoning_content": long_rc, "content": final_ans},
         }]
     }
     msg, rej, fr = sc.validate_completion(resp_rc)
@@ -1059,7 +1092,7 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
     resp_inline = {
         "choices": [{
             "finish_reason": "stop",
-            "message": {"role": "assistant", "content": f"<think>{long_rc}</think>\nFinal concise answer."},
+            "message": {"role": "assistant", "content": f"<think>{long_rc}</think>\n{final_ans}"},
         }]
     }
     msg_i, rej_i, fr_i = sc.validate_completion(resp_inline)
@@ -1073,7 +1106,7 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
             "message": {
                 "role": "assistant",
                 "reasoning_content": half_rc,
-                "content": f"<think>{half_rc}</think>\nFinal concise answer.",
+                "content": f"<think>{half_rc}</think>\n{final_ans}",
             },
         }]
     }
@@ -1089,7 +1122,7 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
     resp_ok = {
         "choices": [{
             "finish_reason": "stop",
-            "message": {"role": "assistant", "reasoning_content": short_rc, "content": "Final concise answer."},
+            "message": {"role": "assistant", "reasoning_content": short_rc, "content": final_ans},
         }]
     }
     ok_msg2, ok_rej2, _ = sc.validate_completion(resp_ok)
@@ -1176,7 +1209,13 @@ def test_spare_seed_backfill_keeps_exact_domain_counts_bounded_and_resume_idempo
                     "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Late answer."},
                 }]
             }
-        msg: dict[str, Any] = {"role": "assistant", "content": f"Clean final answer for {pid}."}
+        msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": (
+                f"Clean final answer for {pid} detailing the core algorithm, boundary conditions, "
+                "error handling guarantees, and worked verification examples."
+            ),
+        }
         if think_on:
             msg["reasoning_content"] = f"Brief check for {pid}."
         return 200, {"choices": [{"finish_reason": "stop", "message": msg}]}
@@ -1465,6 +1504,103 @@ def test_end_to_end_self_calib_v2_low_off_mix_backfill_and_ingest(tmp_path: Path
     assert set(man["categories"].keys()) == set(CANONICAL_V4_DOMAINS)
     assert tok.tools_rendered >= 4
     assert tok.thinking_enabled_calls >= 1
+
+
+def test_default_mixed_turns_and_native_multilingual_followups(tmp_path: Path):
+    """Default turns=2 naturally mixes 1-turn (long docs) and 2-turn (short docs), and all 10 bundled
+    multilingual languages receive native-language Turn-2 follow-ups (never falling back to English)."""
+    assert sc.DEFAULT_TURNS == 2
+    assert sc.DEFAULT_MIN_DOC_TOKENS == 1600
+
+    # 1. Verify every bundled multilingual seed sub_lang maps to a native-language follow-up
+    all_seeds = sc.load_prompt_seeds()
+    ml_seeds = [s for s in all_seeds if s["category"] == "multilingual"]
+    langs = {str(s.get("sub_lang") or "").strip().lower() for s in ml_seeds}
+    assert langs == {"ar", "zh", "es", "ja", "fr", "de", "ru", "ko", "pt", "hi"}
+    english_fallbacks = set(sc._DOMAIN_FOLLOWUP_PROMPTS["multilingual"])
+    for lang in sorted(langs):
+        sample = next(s for s in ml_seeds if str(s.get("sub_lang") or "").strip().lower() == lang)
+        fu = sc.build_followup_turns(sample, {"role": "assistant", "content": "ok"})
+        assert len(fu) == 1 and fu[0]["role"] == "user"
+        assert fu[0]["content"] not in english_fallbacks, f"lang={lang} fell back to English!"
+        assert fu[0]["content"] in sc._MULTILINGUAL_FOLLOWUP_BY_LANG[lang]
+
+    # 2. Default run_self_calib (no explicit turns arg) leaves long Turn-1 answers as 1-turn and extends short ones
+    prompts_p = tmp_path / "mix_prompts.jsonl"
+    mix_prompts = [
+        {"id": "short_ja", "category": "multilingual", "sub_lang": "ja", "messages": [{"role": "user", "content": "SHORT_JA"}]},
+        {"id": "long_code", "category": "code", "sub_lang": "python", "messages": [{"role": "user", "content": "LONG_CODE"}]},
+    ]
+    prompts_p.write_text("\n".join(json.dumps(r) for r in mix_prompts) + "\n", encoding="utf-8")
+
+    def _mix_handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
+        first_u = payload["messages"][0]["content"]
+        if first_u == "LONG_CODE":
+            return 200, {
+                "usage": {"total_tokens": 2000},
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "Comprehensive single-turn Python implementation covering invariants, algorithmic complexity, "
+                            "edge-case handling, streaming I/O safety, and full deterministic verification cases."
+                        ),
+                    },
+                }],
+            }
+        # SHORT_JA: short Turn-1 triggers native Japanese Turn-2 follow-up
+        if len(payload["messages"]) == 1:
+            return 200, {
+                "usage": {"total_tokens": 350},
+                "choices": [{
+                    "finish_reason": "stop",
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            "This initial reply establishes the core concept, outlines primary constraints, "
+                            "provides a concrete working example, and summarizes the key takeaways cleanly."
+                        ),
+                    },
+                }],
+            }
+        assert payload["messages"][-1]["content"] in sc._MULTILINGUAL_FOLLOWUP_BY_LANG["ja"]
+        return 200, {
+            "usage": {"total_tokens": 1100},
+            "choices": [{
+                "finish_reason": "stop",
+                "message": {
+                    "role": "assistant",
+                    "content": (
+                        "This follow-up reply expands on practical edge cases, contrasts two concrete scenarios, "
+                        "addresses common misconceptions, and provides an actionable verification checklist."
+                    ),
+                },
+            }],
+        }
+
+    out_gz = tmp_path / "mixed.jsonl.gz"
+    with _MockOpenAIServer(_mix_handler) as srv:
+        summ = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-mix",
+            out_path=out_gz,
+            prompts_path=prompts_p,
+            count=2,
+            concurrency=2,
+            external_anchor=0.0,
+            no_thinking_toggle=True,
+        )
+    assert summ["accepted"] == 2
+    assert summ["turns"] == 2
+    assert summ["turn2_attempted"] == 1
+    assert summ["turn2_accepted"] == 1
+    by_id = {r["id"]: r for r in _read_jsonl_gz(out_gz)}
+    assert len(by_id["long_code"]["messages"]) == 2
+    assert "turns_generated" not in by_id["long_code"]
+    assert len(by_id["short_ja"]["messages"]) == 4
+    assert by_id["short_ja"]["turns_generated"] == 2
+
 
 
 

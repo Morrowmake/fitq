@@ -107,6 +107,210 @@ _THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
 _THINK_PAIR_CACHE: weakref.WeakKeyDictionary[
     Any, dict[tuple[tuple[str, str], ...], list[tuple[tuple[int, ...], tuple[int, ...]]]]
 ] = weakref.WeakKeyDictionary()
+_WS_TOK_CACHE: weakref.WeakKeyDictionary[Any, frozenset[int]] = weakref.WeakKeyDictionary()
+_TURN_END_CACHE: weakref.WeakKeyDictionary[Any, list[tuple[int, ...]]] = weakref.WeakKeyDictionary()
+
+
+def _compiled_ws_token_ids(tok: Any) -> frozenset[int]:
+    try:
+        cached = _WS_TOK_CACHE.get(tok)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
+    ws_ids: set[int] = set()
+    for s in (" ", "\n", "\n\n", "\t", "\r", "\r\n", "  "):
+        enc = _encode_marker(tok, s)
+        if enc is not None and len(enc) == 1:
+            ws_ids.add(enc[0])
+    out = frozenset(ws_ids)
+    try:
+        _WS_TOK_CACHE[tok] = out
+    except TypeError:
+        pass
+    return out
+
+
+def _compiled_turn_end_markers(tok: Any) -> list[tuple[int, ...]]:
+    try:
+        cached = _TURN_END_CACHE.get(tok)
+        if cached is not None:
+            return cached
+    except TypeError:
+        cached = None
+    special_set: set[str] | None = None
+    if hasattr(tok, "added_tokens_encoder") or hasattr(tok, "all_special_tokens"):
+        special_set = set()
+        ate = getattr(tok, "added_tokens_encoder", None)
+        if isinstance(ate, dict):
+            special_set.update(str(k) for k in ate.keys())
+        ast = getattr(tok, "all_special_tokens", None)
+        if isinstance(ast, (list, tuple, set)):
+            special_set.update(str(x) for x in ast)
+    markers: set[tuple[int, ...]] = set()
+    raw_eos = getattr(tok, "eos_token_id", None)
+    if isinstance(raw_eos, (list, tuple)):
+        for x in raw_eos:
+            try:
+                ix = int(x)
+                if ix >= 0:
+                    markers.add((ix,))
+            except (TypeError, ValueError):
+                pass
+    elif raw_eos is not None:
+        try:
+            ix = int(raw_eos)
+            if ix >= 0:
+                markers.add((ix,))
+        except (TypeError, ValueError):
+            pass
+    for delim in _TURN_END_DELIMS:
+        enc = _encode_marker(tok, delim)
+        if enc is None:
+            continue
+        if special_set is not None and len(enc) > 1 and delim not in special_set:
+            continue
+        markers.add(enc)
+    out = sorted(markers, key=len, reverse=True)
+    try:
+        _TURN_END_CACHE[tok] = out
+    except TypeError:
+        pass
+    return out
+
+
+def _is_empty_think_interior(interior: list[int], tok: Any) -> bool:
+    """True iff the token slice between ``<think>`` and ``</think>`` is empty or whitespace-only."""
+    if not interior:
+        return True
+    if len(interior) > 8:
+        return False
+    if hasattr(tok, "decode"):
+        try:
+            decoded = tok.decode(interior, skip_special_tokens=False)
+            if isinstance(decoded, str):
+                return decoded.strip() == ""
+        except Exception:
+            pass
+    ws_ids = _compiled_ws_token_ids(tok)
+    return bool(ws_ids) and all(t in ws_ids for t in interior)
+
+
+def _to_int_list(seq: Any) -> list[int]:
+    if isinstance(seq, torch.Tensor):
+        return [int(x) for x in seq.reshape(-1).tolist()]
+    if isinstance(seq, list):
+        return seq
+    return [int(x) for x in seq]
+
+
+def _to_bool_list(seq: Any) -> list[bool]:
+    if isinstance(seq, torch.Tensor):
+        return [bool(x) for x in seq.bool().reshape(-1).tolist()]
+    if isinstance(seq, list):
+        return seq
+    return [bool(x) for x in seq]
+
+
+def _find_think_blocks(
+    ids_seq: list[int],
+    mask_seq: list[bool],
+    tok: Any,
+    st: Any = None,
+) -> tuple[list[tuple[int, int, int, int, bool]], int | None]:
+    """Scan ``ids_seq``/``mask_seq`` for assistant think blocks.
+
+    Returns ``(closed_blocks, unclosed_open_start)`` where each closed block is
+    ``(open_start, open_end, close_start, close_end, is_empty)``.
+    """
+    n = min(len(ids_seq), len(mask_seq))
+    if n <= 1:
+        return [], None
+    pairs = _compiled_think_tag_pairs(tok, st=st)
+    if not pairs:
+        return [], None
+
+    def _open_touches_asst(p: int, k: int) -> bool:
+        # Match tags inside masked assistant spans OR immediately preceding one (e.g. Qwen3/Qwen4
+        # chat templates emit `<|im_start|>assistant\n<think>\n` or `<think>\n\n</think>\n\n` in
+        # add_generation_prompt so `<think>` itself is unmasked while assistant tokens start nearby).
+        return all(mask_seq[p : p + k]) or any(mask_seq[p + k : min(n, p + k + 6)])
+
+    def _close_touches_asst(p: int, k: int, open_end: int) -> bool:
+        if all(mask_seq[p : p + k]) or any(mask_seq[p + k : min(n, p + k + 6)]):
+            return True
+        if p > open_end and mask_seq[p - 1]:
+            return True
+        return False
+
+    closed: list[tuple[int, int, int, int, bool]] = []
+    in_think = False
+    open_start = -1
+    open_end = -1
+    active_close: tuple[int, ...] = ()
+    pos = 0
+    while pos < n:
+        if not in_think:
+            matched_open = False
+            for o_seq, c_seq in pairs:
+                ko = len(o_seq)
+                if pos + ko <= n and ids_seq[pos] == o_seq[0]:
+                    if (ko == 1 or tuple(ids_seq[pos : pos + ko]) == o_seq) and _open_touches_asst(pos, ko):
+                        in_think = True
+                        open_start = pos
+                        open_end = pos + ko
+                        active_close = c_seq
+                        pos += ko
+                        matched_open = True
+                        break
+            if not matched_open:
+                pos += 1
+        else:
+            kc = len(active_close)
+            if kc > 0 and pos + kc <= n and ids_seq[pos] == active_close[0]:
+                if (kc == 1 or tuple(ids_seq[pos : pos + kc]) == active_close) and _close_touches_asst(pos, kc, open_end):
+                    is_empty = _is_empty_think_interior(ids_seq[open_end:pos], tok)
+                    closed.append((open_start, open_end, pos, pos + kc, is_empty))
+                    in_think = False
+                    open_start = -1
+                    open_end = -1
+                    active_close = ()
+                    pos += kc
+                    continue
+            pos += 1
+
+    return closed, (open_start if in_think else None)
+
+
+def _turn_ended_cleanly_after(
+    ids_seq: list[int],
+    mask_seq: list[bool],
+    start_pos: int,
+    tok: Any,
+) -> bool:
+    """True iff an assistant turn after ``start_pos`` emitted answer content and reached natural EOS/turn end."""
+    n = min(len(ids_seq), len(mask_seq))
+    if start_pos >= n:
+        return False
+    end_markers = _compiled_turn_end_markers(tok)
+    content_masked = 0
+    saw_masked = False
+    i = start_pos
+    while i < n:
+        m_end = _match_any_at(ids_seq, i, end_markers) if end_markers else None
+        if m_end is not None:
+            if content_masked >= 1:
+                return True
+            i += len(m_end)
+            continue
+        if mask_seq[i]:
+            saw_masked = True
+            content_masked += 1
+        elif saw_masked:
+            # Assistant mask transitioned True -> False (turn ended cleanly before padding / EOS / next turn)
+            return content_masked >= 1
+        i += 1
+    return False
 
 
 def _compiled_think_tag_pairs(tok: Any, st: Any = None) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
@@ -158,75 +362,88 @@ def window_truncates_inside_think(
     *,
     min_post_think_tokens: int = MIN_DOC_MASK_TOKENS,
 ) -> bool:
-    """Return True iff ``win_ids`` opens a think block inside a masked assistant span and either never
-    reaches its closing tag or leaves fewer than ``min_post_think_tokens`` masked tokens after closing."""
+    """Return True iff ``win_ids`` opens a non-empty think block inside a masked assistant span and either
+    never reaches its closing tag or gets cut off with fewer than ``min_post_think_tokens`` masked tokens
+    after closing (ignoring empty ``<think></think>`` stubs and natural-EOS completed short replies)."""
     if tok is None or win_ids is None or win_mask is None:
         return False
-    if isinstance(win_ids, torch.Tensor):
-        ids_seq = [int(x) for x in win_ids.reshape(-1).tolist()]
-    elif isinstance(win_ids, list):
-        ids_seq = win_ids
-    else:
-        ids_seq = [int(x) for x in win_ids]
-
-    if isinstance(win_mask, torch.Tensor):
-        mask_seq = [bool(x) for x in win_mask.bool().reshape(-1).tolist()]
-    elif isinstance(win_mask, list):
-        mask_seq = win_mask
-    else:
-        mask_seq = [bool(x) for x in win_mask]
-
+    ids_seq = _to_int_list(win_ids)
+    mask_seq = _to_bool_list(win_mask)
     n = min(len(ids_seq), len(mask_seq))
     if n <= 1:
         return False
 
-    pairs = _compiled_think_tag_pairs(tok, st=st)
-    if not pairs:
-        return False
-
-    def _tag_touches_asst(p: int, k: int) -> bool:
-        # Match tags inside masked assistant spans OR immediately preceding one (e.g. Qwen3/Qwen4
-        # chat templates emit `<|im_start|>assistant\n<think>\n` in add_generation_prompt so `<think>`
-        # itself is unmasked while assistant tokens begin 1-3 tokens later).
-        return all(mask_seq[p : p + k]) or any(mask_seq[p + k : min(n, p + k + 4)])
-
-    saw_think = False
-    in_think = False
-    active_close: tuple[int, ...] = ()
-    last_close_end = -1
-    pos = 0
-    while pos < n:
-        if not in_think:
-            matched_open = False
-            for o_seq, c_seq in pairs:
-                ko = len(o_seq)
-                if pos + ko <= n and ids_seq[pos] == o_seq[0]:
-                    if (ko == 1 or tuple(ids_seq[pos : pos + ko]) == o_seq) and _tag_touches_asst(pos, ko):
-                        saw_think = True
-                        in_think = True
-                        active_close = c_seq
-                        pos += ko
-                        matched_open = True
-                        break
-            if not matched_open:
-                pos += 1
-        else:
-            kc = len(active_close)
-            if kc > 0 and pos + kc <= n and ids_seq[pos] == active_close[0]:
-                if (kc == 1 or tuple(ids_seq[pos : pos + kc]) == active_close) and _tag_touches_asst(pos, kc):
-                    in_think = False
-                    last_close_end = pos + kc
-                    pos += kc
-                    continue
-            pos += 1
-
-    if not saw_think:
-        return False
-    if in_think:
+    closed_blocks, unclosed_open = _find_think_blocks(ids_seq, mask_seq, tok, st=st)
+    if unclosed_open is not None:
         return True
+    non_empty = [blk for blk in closed_blocks if not blk[4]]
+    if not non_empty:
+        return False
+    last_close_end = non_empty[-1][3]
     eff_min_post = min(int(min_post_think_tokens), max(2, n // 8))
     post_masked = sum(1 for v in mask_seq[last_close_end:n] if v)
-    return post_masked < eff_min_post
+    if post_masked >= eff_min_post:
+        return False
+    if post_masked > 0 and _turn_ended_cleanly_after(ids_seq, mask_seq, last_close_end, tok):
+        return False
+    return True
+
+
+def _base_chat_window_start(
+    doc_mask: Any,
+    seq_len: int,
+    *,
+    min_prefix_tokens: int = MIN_WINDOW_MASK_TOKENS,
+    min_doc_tokens: int = MIN_DOC_MASK_TOKENS,
+) -> tuple[int, int]:
+    s = int(seq_len)
+    if isinstance(doc_mask, torch.Tensor):
+        m = doc_mask.bool().reshape(-1)
+        n_tok = int(m.numel())
+        if n_tok <= s:
+            return 0, n_tok
+        eff_pref, eff_doc = effective_window_thresholds(
+            s, min_prefix_tokens=min_prefix_tokens, min_doc_tokens=min_doc_tokens
+        )
+        if int(m[:s].sum().item()) >= eff_pref:
+            return 0, n_tok
+        if int(m.sum().item()) < eff_doc:
+            return 0, n_tok
+        nz = torch.nonzero(m, as_tuple=False)
+        if nz.numel() == 0:
+            return 0, n_tok
+        a0 = int(nz[0].item())
+        center = max(0, min(a0 - s // 2, n_tok - s))
+        if int(m[center : center + s].sum().item()) >= eff_pref:
+            return center, n_tok
+        cs = torch.zeros(n_tok + 1, dtype=torch.int32)
+        cs[1:] = m.to(torch.int32).cumsum(0)
+        win_sums = cs[s:] - cs[:-s]
+        return int(torch.argmax(win_sums).item()), n_tok
+
+    n_tok = len(doc_mask)
+    if n_tok <= s:
+        return 0, n_tok
+    eff_pref, eff_doc = effective_window_thresholds(
+        s, min_prefix_tokens=min_prefix_tokens, min_doc_tokens=min_doc_tokens
+    )
+    if sum(1 for v in doc_mask[:s] if v) >= eff_pref:
+        return 0, n_tok
+    total = sum(1 for v in doc_mask if v)
+    if total < eff_doc:
+        return 0, n_tok
+    a0 = next((i for i, v in enumerate(doc_mask) if v), 0)
+    center = max(0, min(a0 - s // 2, n_tok - s))
+    if sum(1 for v in doc_mask[center : center + s] if v) >= eff_pref:
+        return center, n_tok
+    cur = sum(1 for v in doc_mask[:s] if v)
+    best_s, best_v = 0, cur
+    for start in range(1, n_tok - s + 1):
+        cur += (1 if doc_mask[start + s - 1] else 0) - (1 if doc_mask[start - 1] else 0)
+        if cur > best_v:
+            best_v = cur
+            best_s = start
+    return best_s, n_tok
 
 
 def select_chat_window_start(
@@ -235,66 +452,73 @@ def select_chat_window_start(
     *,
     min_prefix_tokens: int = MIN_WINDOW_MASK_TOKENS,
     min_doc_tokens: int = MIN_DOC_MASK_TOKENS,
+    doc_ids: Any = None,
+    tok: Any = None,
+    st: Any = None,
+    min_post_think_tokens: int = MIN_DOC_MASK_TOKENS,
+    allow_drop_prompt: bool = False,
 ) -> int:
     """Choose a contiguous ``seq_len`` window start so long system prompts shift into real assistant turns.
 
     If ``doc_mask[:seq_len]`` already has ``>= min_prefix_tokens`` True entries (exact 64 for ``seq_len >= 256``),
-    returns ``0``. Otherwise, if the full document has ``>= min_doc_tokens`` True entries (exact 32 for
-    ``seq_len >= 256``), centers the window around the first assistant token ``a0`` via
-    ``max(0, min(a0 - seq_len // 2, n_tok - seq_len))`` so both preceding prompt context and assistant tokens fit.
+    starts at ``0``. Otherwise centers around the first assistant token (or sliding-window argmax for multi-turn
+    docs). When ``doc_ids`` and ``tok`` are provided and the initial window would truncate mid-``<think>``,
+    shifts forward cleanly past ``</think>`` whenever assistant answer tokens can be captured while keeping
+    preceding prompt context (or past the think body when ``allow_drop_prompt=True``).
     """
     s = int(seq_len)
     if s <= 0:
         return 0
-    if isinstance(doc_mask, torch.Tensor):
-        m = doc_mask.bool().reshape(-1)
-        n_tok = int(m.numel())
+    w0, n_tok = _base_chat_window_start(
+        doc_mask, s, min_prefix_tokens=min_prefix_tokens, min_doc_tokens=min_doc_tokens
+    )
+    if doc_ids is None or tok is None or n_tok <= s:
+        return w0
+
+    ids_list = _to_int_list(doc_ids)
+    mask_list = _to_bool_list(doc_mask)
+    if len(ids_list) < n_tok:
+        n_tok = len(ids_list)
         if n_tok <= s:
             return 0
-        eff_pref, eff_doc = effective_window_thresholds(
-            s, min_prefix_tokens=min_prefix_tokens, min_doc_tokens=min_doc_tokens
-        )
-        if int(m[:s].sum().item()) >= eff_pref:
-            return 0
-        if int(m.sum().item()) < eff_doc:
-            return 0
-        nz = torch.nonzero(m, as_tuple=False)
-        if nz.numel() == 0:
-            return 0
-        a0 = int(nz[0].item())
-        center = max(0, min(a0 - s // 2, n_tok - s))
-        if int(m[center : center + s].sum().item()) >= eff_pref:
-            return center
-        # Short Turn-1 tool call + huge observation + long Turn-2: pick window with max assistant tokens.
-        cs = torch.zeros(n_tok + 1, dtype=torch.int32)
-        cs[1:] = m.to(torch.int32).cumsum(0)
-        win_sums = cs[s:] - cs[:-s]
-        return int(torch.argmax(win_sums).item())
+        w0 = min(w0, n_tok - s)
 
-    n_tok = len(doc_mask)
-    if n_tok <= s:
-        return 0
-    eff_pref, eff_doc = effective_window_thresholds(
-        s, min_prefix_tokens=min_prefix_tokens, min_doc_tokens=min_doc_tokens
-    )
-    if sum(1 for v in doc_mask[:s] if v) >= eff_pref:
-        return 0
-    total = sum(1 for v in doc_mask if v)
-    if total < eff_doc:
-        return 0
-    a0 = next((i for i, v in enumerate(doc_mask) if v), 0)
-    center = max(0, min(a0 - s // 2, n_tok - s))
-    if sum(1 for v in doc_mask[center : center + s] if v) >= eff_pref:
-        return center
-    # O(n_tok) sliding window argmax for multi-turn docs with a tiny Turn-1 tool call.
-    cur = sum(1 for v in doc_mask[:s] if v)
-    best_s, best_v = 0, cur
-    for start in range(1, n_tok - s + 1):
-        cur += (1 if doc_mask[start + s - 1] else 0) - (1 if doc_mask[start - 1] else 0)
-        if cur > best_v:
-            best_v = cur
-            best_s = start
-    return best_s
+    if not window_truncates_inside_think(
+        ids_list[w0 : w0 + s],
+        mask_list[w0 : w0 + s],
+        tok,
+        st=st,
+        min_post_think_tokens=min_post_think_tokens,
+    ):
+        return w0
+
+    closed_blocks, _ = _find_think_blocks(ids_list, mask_list, tok, st=st)
+    non_empty = [blk for blk in closed_blocks if not blk[4] and blk[3] > w0]
+    if not non_empty:
+        return w0
+
+    eff_post = min(int(min_post_think_tokens), max(2, s // 8))
+    for open_start, _open_end, _close_start, close_end, _is_empty in non_empty:
+        post_tot = sum(1 for v in mask_list[close_end:n_tok] if v)
+        if post_tot == 0:
+            continue
+        prompt_keep = 0 if allow_drop_prompt else min(64, open_start)
+        max_cand = (n_tok - s) if allow_drop_prompt else min(n_tok - s, max(0, open_start - prompt_keep))
+        want_end = min(n_tok, close_end + min(post_tot, eff_post))
+        min_cand = max(0, want_end - s)
+        if min_cand > max_cand:
+            continue
+        ideal = max(0, min(n_tok - s, close_end - s // 2))
+        cand = min(max_cand, max(min_cand, ideal))
+        if not window_truncates_inside_think(
+            ids_list[cand : cand + s],
+            mask_list[cand : cand + s],
+            tok,
+            st=st,
+            min_post_think_tokens=min_post_think_tokens,
+        ):
+            return cand
+    return w0
 
 
 def _encode_marker(tok: Any, text: str) -> tuple[int, ...] | None:
@@ -744,4 +968,160 @@ def resolve_pad_token_id(tok: Any) -> int:
             except (TypeError, ValueError):
                 pass
     return 0
+
+
+def pack_stream_docs_guarded(
+    docs: list[tuple[list[int], list[bool], bool]],
+    seq_len: int,
+    eos_id: int,
+    tok: Any,
+    *,
+    max_rows: int | None = None,
+    st: Any = None,
+    think_guard_fn: Any = None,
+) -> tuple[list[list[int]], list[list[bool]], list[tuple[list[int], list[bool], bool]]]:
+    """Pack short/remainder documents into ``seq_len`` rows with EOS separators without slicing mid-``<think>``.
+
+    Whenever appending a chat document across the ``seq_len`` boundary would leave an unclosed ``<think>``
+    or cut off its final answer, that document is deferred until the next row starts cleanly at offset 0.
+    If no remaining document can fill the trailing gap without slicing mid-``<think>``, the current row is
+    closed cleanly with right-padded ``eos_id`` (``kl_mask=False``) so the deferred document stays intact.
+    """
+    s = int(seq_len)
+    cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
+    guard = think_guard_fn if think_guard_fn is not None else window_truncates_inside_think
+
+    pending: list[tuple[list[int], list[bool], bool]] = [
+        (d_ids, d_mask, bool(is_chat)) for d_ids, d_mask, is_chat in docs if d_ids
+    ]
+    deferred: list[tuple[list[int], list[bool], bool]] = []
+    rows: list[list[int]] = []
+    masks: list[list[bool]] = []
+    cur_ids: list[int] = []
+    cur_mask: list[bool] = []
+
+    while (pending or deferred) and (cap is None or len(rows) < cap):
+        if not pending:
+            if cur_ids:
+                pad_n = s - len(cur_ids)
+                rows.append(cur_ids + [int(eos_id)] * pad_n)
+                masks.append(cur_mask + [False] * pad_n)
+                cur_ids = []
+                cur_mask = []
+                pending = deferred
+                deferred = []
+                continue
+            break
+
+        d_ids, d_mask, is_chat = pending.pop(0)
+        if not d_ids:
+            continue
+        space = s - len(cur_ids)
+        if len(d_ids) + 1 <= space:
+            cur_ids.extend(d_ids)
+            cur_ids.append(int(eos_id))
+            cur_mask.extend(d_mask)
+            cur_mask.append(False)
+            if len(cur_ids) == s:
+                rows.append(cur_ids)
+                masks.append(cur_mask)
+                cur_ids = []
+                cur_mask = []
+                if deferred:
+                    pending = deferred + pending
+                    deferred = []
+        elif len(d_ids) == space:
+            cur_ids.extend(d_ids)
+            cur_mask.extend(d_mask)
+            rows.append(cur_ids)
+            masks.append(cur_mask)
+            cur_ids = []
+            cur_mask = []
+            if deferred:
+                pending = deferred + pending
+                deferred = []
+        else:
+            if is_chat and tok is not None:
+                cand_ids = cur_ids + d_ids[:space]
+                cand_mask = cur_mask + d_mask[:space]
+                if guard(cand_ids, cand_mask, tok, st=st) or guard(d_ids[:space], d_mask[:space], tok, st=st):
+                    deferred.append((d_ids, d_mask, is_chat))
+                    continue
+            cur_ids.extend(d_ids[:space])
+            cur_mask.extend(d_mask[:space])
+            rows.append(cur_ids)
+            masks.append(cur_mask)
+            rem = (d_ids[space:], d_mask[space:], is_chat)
+            cur_ids = []
+            cur_mask = []
+            if deferred:
+                pending = deferred + ([rem] if rem[0] else []) + pending
+                deferred = []
+            elif rem[0]:
+                pending.insert(0, rem)
+
+    leftover: list[tuple[list[int], list[bool], bool]] = []
+    if cur_ids:
+        if cur_ids[-1] == int(eos_id) and not cur_mask[-1]:
+            cur_ids = cur_ids[:-1]
+            cur_mask = cur_mask[:-1]
+        if cur_ids:
+            leftover.append((cur_ids, cur_mask, True))
+    leftover.extend(deferred)
+    leftover.extend(pending)
+    return rows, masks, leftover
+
+
+def allocate_single_doc_rows_by_tokens(
+    row_lens_by_cat: dict[str, list[int]],
+    target_tokens: int,
+    weights: dict[str, float] | None,
+    *,
+    max_rows: int | None = None,
+    strict_missing: bool = True,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, int]:
+    """Allocate per-category row counts in ``single-doc`` mode to match ``target_tokens`` active tokens
+    while preserving domain token-share proportions (water-filling if a domain runs out of documents)."""
+    cats = sorted(k for k, v in row_lens_by_cat.items() if v)
+    if not cats:
+        return {}
+    if target_tokens <= 0:
+        return {c: 0 for c in cats}
+    tot_avail_toks = {c: sum(int(x) for x in row_lens_by_cat[c]) for c in cats}
+    tot_all_toks = sum(tot_avail_toks.values())
+    if weights is None:
+        w = {c: float(tot_avail_toks[c]) / float(max(1, tot_all_toks)) for c in cats}
+    else:
+        if strict_missing:
+            missing = [c for c in weights if c not in row_lens_by_cat or not row_lens_by_cat[c]]
+            if missing:
+                raise error_cls(
+                    f"--domain-weights references categories not found in text input: {missing} (have {cats})"
+                )
+        w_sum = sum(weights.get(c, 0.0) for c in cats)
+        if w_sum <= 0.0:
+            if strict_missing:
+                raise error_cls("--domain-weights leaves 0 weight on available categories")
+            w = {c: float(tot_avail_toks[c]) / float(max(1, tot_all_toks)) for c in cats}
+        else:
+            w = {c: weights.get(c, 0.0) / w_sum for c in cats}
+
+    cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
+    take = {c: 0 for c in cats}
+    toks = {c: 0 for c in cats}
+    tot_rows = 0
+    tot_toks = 0
+    while tot_toks < int(target_tokens) and (cap is None or tot_rows < cap):
+        active = [c for c in cats if w[c] > 0.0 and take[c] < len(row_lens_by_cat[c])]
+        if not active:
+            break
+        best = min(active, key=lambda c: (float(toks[c]) / w[c], c))
+        rlen = int(row_lens_by_cat[best][take[best]])
+        take[best] += 1
+        toks[best] += rlen
+        tot_rows += 1
+        tot_toks += rlen
+    return take
+
 
