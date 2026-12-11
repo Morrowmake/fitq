@@ -145,6 +145,7 @@ class _TileTrellisQuantizer(Quantizer):
     order of `_tiles` (row-block major), and `s` the row scales used."""
 
     multi_block = True
+    _supports_ldlq_fused = True
     tr = tc = 16
     block_cols = 16
     group = "row"
@@ -154,6 +155,7 @@ class _TileTrellisQuantizer(Quantizer):
         self.code = None
         self.tensor_name = tensor_name
         self.last_states = None
+        self.last_diff = None
 
     def batch_key(self):
         """Canonical value-equality key for lockstep batching across quantizer instances."""
@@ -247,9 +249,16 @@ class _TileTrellisQuantizer(Quantizer):
     def quantize_many(cls, qs, Wbs, b0s):
         """quantize() of blocks of several matrices (quantisers of this class = one code) in one encoder call over
         all their tiles: each tile is its own sequence, so every block gets the tiles quantize() alone gives it
-        (lockstep one-sided LDLQ). Sets every quantiser's last_states."""
+        (lockstep one-sided LDLQ). Sets every quantiser's last_states (and last_diff when requested)."""
         code, n = qs[0].code, qs[0].n
         tr, tc = qs[0].tr, qs[0].tc
+        want_diffs = [bool(getattr(q, "_ldlq_want_diff", False)) for q in qs]
+        out_dst = getattr(qs[0], "_ldlq_out_dst", None) if len(qs) == 1 else None
+        for q in qs:
+            q._ldlq_want_diff = False
+            q._ldlq_out_dst = None
+            q.last_diff = None
+
         uniform = (
             len(qs) > 1
             and all(
@@ -257,39 +266,154 @@ class _TileTrellisQuantizer(Quantizer):
                 for q, Wb in zip(qs, Wbs)
             )
         )
-        if uniform:
-            B = len(qs)
-            m, c = Wbs[0].shape
-            Wb_b = torch.stack(Wbs, dim=0)
-            s_b = torch.stack([q.s for q in qs], dim=0)
-            t_per = (m // tr) * (c // tc)
-            X = (
-                (Wb_b / s_b)
-                .reshape(B, m // tr, tr, c // tc, tc)
-                .permute(0, 1, 3, 2, 4)
-                .reshape(B * t_per, n, code.V)
+        can_fused = (
+            tr == 16
+            and tc == 16
+            and n == 64
+            and hasattr(code, "ldlq_fused_ok")
+            and all(
+                Wb.dim() == 2
+                and Wb.shape[1] == 16
+                and Wb.dtype == torch.float32
+                and q.s.dtype == torch.float32
+                for q, Wb in zip(qs, Wbs)
             )
-        else:
-            Xs = [q._tiles(Wb / q.s) for q, Wb in zip(qs, Wbs)]
-            X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
-        # sequences per Viterbi call: as many as fit 2 GiB of back-pointers (does not change the result)
-        bs = max(1, (2 << 30) // code.bp_bytes_per_seq(n))
-        if X.shape[0] <= bs:
-            with packing_timer(X.device):   # the conversion clock's 'packing' phase
-                sts = code.encode(X, True)
-            if sts.dtype != torch.int64:
-                sts = sts.to(torch.int64)
-            out = code.decode(sts)
-            if out.dtype != X.dtype:
-                out = out.to(X.dtype)
-        else:
-            out = torch.empty_like(X)
-            sts = torch.empty(X.shape[0], X.shape[1], dtype=torch.int64, device=X.device)
-            for i in range(0, X.shape[0], bs):
+        )
+        fused_done = False
+        if can_fused:
+            if len(qs) == 1:
+                Wb0 = Wbs[0]
+                if code.ldlq_fused_ok(Wb0):
+                    use_dst = (
+                        out_dst is not None
+                        and out_dst.is_cuda
+                        and out_dst.dtype == torch.float32
+                        and out_dst.shape == Wb0.shape
+                        and out_dst.stride(1) == 1
+                    )
+                    out_dec = out_dst if use_dst else torch.empty(Wb0.shape, dtype=torch.float32, device=Wb0.device)
+                    diff_out = (
+                        torch.empty(Wb0.shape, dtype=torch.float32, device=Wb0.device)
+                        if want_diffs[0]
+                        else None
+                    )
+                    with packing_timer(Wb0.device):
+                        sts = code.encode_ldlq_fused(Wb0, qs[0].s, out_dec=out_dec, diff_out=diff_out)
+                    qs[0].last_states = sts
+                    qs[0].last_diff = diff_out
+                    res = [out_dec]
+                    fused_done = True
+            elif uniform:
+                B = len(qs)
+                m, c = Wbs[0].shape
+                Wb_b = torch.stack(Wbs, dim=0)
+                Wb_2d = Wb_b.view(B * m, c)
+                if code.ldlq_fused_ok(Wb_2d):
+                    s_b = torch.stack([q.s for q in qs], dim=0).view(B * m)
+                    out_b = torch.empty_like(Wb_b)
+                    diff_b = torch.empty_like(Wb_b) if any(want_diffs) else None
+                    with packing_timer(Wb_b.device):
+                        sts = code.encode_ldlq_fused(
+                            Wb_2d,
+                            s_b,
+                            out_dec=out_b.view(B * m, c),
+                            diff_out=None if diff_b is None else diff_b.view(B * m, c),
+                        )
+                    t_per = m // 16
+                    sts_b = sts.view(B, t_per, n)
+                    res = []
+                    for k, q in enumerate(qs):
+                        q.last_states = sts_b[k]
+                        q.last_diff = None if (diff_b is None or not want_diffs[k]) else diff_b[k]
+                        res.append(out_b[k])
+                    fused_done = True
+            else:
+                Wb_cat = torch.cat(Wbs, dim=0)
+                if code.ldlq_fused_ok(Wb_cat):
+                    s_cat = torch.cat([q.s for q in qs], dim=0).view(-1)
+                    out_cat = torch.empty_like(Wb_cat)
+                    diff_cat = torch.empty_like(Wb_cat) if any(want_diffs) else None
+                    with packing_timer(Wb_cat.device):
+                        sts = code.encode_ldlq_fused(Wb_cat, s_cat, out_dec=out_cat, diff_out=diff_cat)
+                    res, ro, to = [], 0, 0
+                    for k, (q, Wb) in enumerate(zip(qs, Wbs)):
+                        mk = Wb.shape[0]
+                        tk = mk // 16
+                        q.last_states = sts[to:to + tk]
+                        q.last_diff = None if (diff_cat is None or not want_diffs[k]) else diff_cat[ro:ro + mk]
+                        res.append(out_cat[ro:ro + mk])
+                        ro += mk
+                        to += tk
+                    fused_done = True
+
+        if not fused_done:
+            if uniform:
+                B = len(qs)
+                m, c = Wbs[0].shape
+                Wb_b = torch.stack(Wbs, dim=0)
+                s_b = torch.stack([q.s for q in qs], dim=0)
+                t_per = (m // tr) * (c // tc)
+                X = (
+                    (Wb_b / s_b)
+                    .reshape(B, m // tr, tr, c // tc, tc)
+                    .permute(0, 1, 3, 2, 4)
+                    .reshape(B * t_per, n, code.V)
+                )
+            else:
+                Xs = [q._tiles(Wb / q.s) for q, Wb in zip(qs, Wbs)]
+                X = torch.cat(Xs) if len(Xs) > 1 else Xs[0]
+            # sequences per Viterbi call: persistent-CTA O(nres) fused kernels use O(sm_count) backtrack
+            # scratch regardless of B, so size chunks by per-sequence I/O (~4 KiB/seq) instead of legacy O(B*n*K) bt
+            if hasattr(code, "uses_bounded_bt") and code.uses_bounded_bt(X):
+                bs = max(1, (2 << 30) // max(1, n * 64))
+            else:
+                bs = max(1, (2 << 30) // code.bp_bytes_per_seq(n))
+            use_enc_dec = hasattr(code, "encode_and_decode")
+            if X.shape[0] <= bs:
                 with packing_timer(X.device):   # the conversion clock's 'packing' phase
-                    st = code.encode(X[i:i + bs], True)
-                sts[i:i + bs] = st
-                out[i:i + bs] = code.decode(st)
+                    if use_enc_dec:
+                        sts, out = code.encode_and_decode(X, True)
+                    else:
+                        sts = code.encode(X, True)
+                        out = None
+                if sts.dtype != torch.int64:
+                    sts = sts.to(torch.int64)
+                if out is None:
+                    out = code.decode(sts)
+                if out.dtype != X.dtype:
+                    out = out.to(X.dtype)
+            else:
+                out = torch.empty_like(X)
+                sts = torch.empty(X.shape[0], X.shape[1], dtype=torch.int64, device=X.device)
+                for i in range(0, X.shape[0], bs):
+                    with packing_timer(X.device):   # the conversion clock's 'packing' phase
+                        if use_enc_dec:
+                            st, dec = code.encode_and_decode(X[i:i + bs], True)
+                        else:
+                            st = code.encode(X[i:i + bs], True)
+                            dec = None
+                    sts[i:i + bs] = st
+                    out[i:i + bs] = dec if dec is not None else code.decode(st)
+            if uniform:
+                out_b = (
+                    out.reshape(B, m // tr, c // tc, tr, tc)
+                    .permute(0, 1, 3, 2, 4)
+                    .reshape(B, m, c)
+                    * s_b
+                )
+                sts_b = sts.view(B, t_per, n)
+                res = []
+                for k, q in enumerate(qs):
+                    q.last_states = sts_b[k]
+                    res.append(out_b[k])
+            else:
+                res, o = [], 0
+                for q, Wb, Xq in zip(qs, Wbs, Xs):
+                    t = Xq.shape[0]
+                    q.last_states = sts[o:o + t]
+                    res.append(q._untile(out[o:o + t], *Wb.shape) * q.s)
+                    o += t
+
         from fitq.convert.enc import pmvit
         from fitq.format.tables import SCALE_FLOOR
 
@@ -298,25 +422,6 @@ class _TileTrellisQuantizer(Quantizer):
         for q in qs:
             fnz = getattr(q, "_floored_nz", None)
             fnz_list.append(fnz if (fnz is not None and fnz.shape == q.s.shape) else None)
-        if uniform:
-            out_b = (
-                out.reshape(B, m // tr, c // tc, tr, tc)
-                .permute(0, 1, 3, 2, 4)
-                .reshape(B, m, c)
-                * s_b
-            )
-            sts_b = sts.view(B, t_per, n)
-            res = []
-            for k, q in enumerate(qs):
-                q.last_states = sts_b[k]
-                res.append(out_b[k])
-        else:
-            res, o = [], 0
-            for q, Wb, Xq in zip(qs, Wbs, Xs):
-                t = Xq.shape[0]
-                q.last_states = sts[o:o + t]
-                res.append(q._untile(out[o:o + t], *Wb.shape) * q.s)
-                o += t
         if ctx is not None:
             # Deferred path: NEVER run FP64 casts/reductions unless a row is actually scale-floored.
             guard = getattr(qs[0], "_amp_guard", None) if len(qs) == 1 else None
