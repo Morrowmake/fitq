@@ -196,6 +196,38 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     return max(0, avail - int(eff_reserve * (1 << 30)))
 
 
+def wide_fp64_to_host(
+    dev: torch.device | str | None,
+    width: int,
+    *,
+    fp64_matrices: int = 2,
+    min_width: int = 8192,
+) -> bool:
+    """Return True when wide (>= ``min_width``) FP64 buffers should live in host RAM instead of CUDA VRAM.
+
+    Triggers on tight GPUs (<= 20 GiB total VRAM) or whenever free+cached VRAM cannot hold the requested
+    FP64 matrices plus one FP32 working product and proportional headroom.
+    """
+    if dev is None or int(width) < int(min_width):
+        return False
+    dev_obj = torch.device(dev)
+    if dev_obj.type != "cuda" or not torch.cuda.is_available():
+        return False
+    try:
+        free_b, total_b = torch.cuda.mem_get_info(dev_obj)
+        cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
+    except Exception:
+        return False
+    if int(total_b) <= 0:
+        return False
+    if int(total_b) <= (20 << 30):
+        return True
+    w = int(width)
+    need_b = int(fp64_matrices) * w * w * 8 + w * w * 4
+    headroom_b = min(4 << 30, max(2 << 30, int(total_b * 0.15)))
+    return (int(free_b) + cached_free) < (need_b + headroom_b)
+
+
 def same_device(a: torch.device, b: torch.device) -> bool:
     """Compare torch devices safely (handles ``torch.device('cuda')`` vs ``torch.device('cuda:0')``)."""
     if a.type != b.type:

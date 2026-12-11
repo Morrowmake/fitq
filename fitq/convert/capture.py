@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert.runner import wide_fp64_to_host
 from fitq.convert.runtime.compat import mm_f32
 
 
@@ -229,14 +230,20 @@ class UpstreamTap:
             X0 = self.X.pop(name)
             E = (X.float() - X0.float()).to(X.dtype)
             Et = E.T.contiguous()
-            c = _mm32(X0.T.contiguous(), Et)
-            nn_ = _mm32(Et, Et)
             if name not in self.C:
-                self.C[name] = torch.zeros_like(c, dtype=torch.float64)
-                self.N[name] = torch.zeros_like(nn_, dtype=torch.float64)
+                width = int(X.shape[1])
+                acc_dev = torch.device("cpu") if wide_fp64_to_host(X.device, width, fp64_matrices=2) else X.device
+                self.C[name] = torch.zeros((width, width), dtype=torch.float64, device=acc_dev)
+                self.N[name] = torch.zeros_like(self.C[name])
                 self.n[name] = 0
-            self.C[name].add_(c)
-            self.N[name].add_(nn_)
+            # Transfer each FP32 product separately so accumulation stays FP64 in call order
+            # without keeping two wide GPU products live simultaneously.
+            c = _mm32(X0.T.contiguous(), Et)
+            self.C[name].add_(c.to(self.C[name].device))
+            del c
+            nn_ = _mm32(Et, Et)
+            self.N[name].add_(nn_.to(self.N[name].device))
+            del nn_, Et, E, X0
             self.n[name] += X.shape[0]
             if self._allow_stop and not self.X:
                 raise _StopForward()

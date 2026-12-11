@@ -101,8 +101,8 @@ def _check_scale(name: str, s: torch.Tensor):
 
 
 # ------------------------------------------------------------------------------------------------ encoders
-def int8_rows(name: str, E: torch.Tensor, role: str = "embedding"):
-    """(record, reconstruction fp32 [R, d]) of a table in int8 rows."""
+def int8_rows(name: str, E: torch.Tensor, role: str = "embedding", *, need_record: bool = True):
+    """(optional record, reconstruction fp32 [R, d]) of a table in int8 rows."""
     import torch
     from fitq.convert.quantizers import fp16_round
     with torch.no_grad():
@@ -110,8 +110,12 @@ def int8_rows(name: str, E: torch.Tensor, role: str = "embedding"):
         s = _floor_scale(fp16_round(Ef.abs().amax(1, keepdim=True) / 127))
         _check_scale(name, s)
         q = torch.round(Ef / s).clamp(-127, 127) + 0.0      # + 0.0: -0 -> +0, the reader's fp32(u - 128) (bit-identical)
-        rec = TableRowsTensor(name, "int8row", tuple(E.shape), s.view(-1).to(torch.float16).cpu(),
-                              (q + 128).to(torch.uint8).cpu(), role=role)
+        rec = (
+            TableRowsTensor(name, "int8row", tuple(E.shape), s.view(-1).to(torch.float16).cpu(),
+                            (q + 128).to(torch.uint8).cpu(), role=role)
+            if need_record
+            else None
+        )
         return rec, s * q
 
 

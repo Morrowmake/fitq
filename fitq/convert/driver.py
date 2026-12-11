@@ -58,6 +58,33 @@ from fitq import __version__ as fitq_version
 from fitq.convert.runtime.version import deploy_record, package_digest, package_hashes, version as converter_version
 
 HERE = Path(__file__).resolve().parent
+
+
+def _embed_int8row_batch(arch, emb_name: str, batch_ids: torch.Tensor) -> torch.Tensor:
+    """Reconstruct only the unique rows of ``arch.embed_w`` referenced by ``batch_ids`` via ``int8_rows``
+    (before any architecture-specific ``embed_norm``, ``embed_scale``, or carry packing in ``arch.embed``).
+
+    Avoids materializing a full-vocabulary FP32+BF16 copy of ``embed_w`` while staying bit-identical to
+    encoding the whole table first and calling ``arch.embed(batch_ids)``.
+    """
+    from fitq.format.tables import int8_rows
+
+    emb_dev = arch.embed_w.device
+    emb_dtype = arch.embed_w.dtype
+    uniq, inv = torch.unique(batch_ids.reshape(-1), return_inverse=True)
+    if uniq.numel() == 0:
+        small_w = arch.embed_w[:0]
+    else:
+        sub_w = arch.embed_w.index_select(0, uniq.to(emb_dev))
+        _, recon = int8_rows(emb_name, sub_w, need_record=False)
+        small_w = recon.to(emb_dev, emb_dtype)
+        del sub_w, recon
+    remapped = inv.reshape(batch_ids.shape).to(batch_ids.device)
+    w0, arch.embed_w = arch.embed_w, small_w
+    try:
+        return arch.embed(remapped)
+    finally:
+        arch.embed_w = w0
 ROOT = HERE.parents[1]
 T0 = time.time()
 
@@ -728,11 +755,11 @@ def main(argv=None):
         sc = streams["comp"]
         if l > 0:
             return sc.h[par][rows].to(dev)
+        if a.embedding_choice == "int8row":
+            return _embed_int8row_batch(arch, st.embedding_name, sc.ids[rows]).to(dev)
         if "w" not in emb_q:   # once: the whole table as stored (per row, so equal to the file's rows)
-            from fitq.format.tables import int8_rows, rows_values
-            if a.embedding_choice == "int8row":
-                _, R = int8_rows(st.embedding_name, arch.embed_w)
-            elif a.embedding_choice == "exact":
+            from fitq.format.tables import rows_values
+            if a.embedding_choice == "exact":
                 R = arch.embed_w
             else:
                 R = rows_values(embedding_record())
