@@ -59,6 +59,7 @@ class LayerCtx:
     attn_plain8: bool = False       # REFERENCE (D1 reproduction): attention / DeltaNet / shared expert plain 8-bit, one-sided
     sign_groups: str = "pinned"     # 'pinned' (shared expert gate/up share the routed experts' input signs) | 'legacy'
     moe_eps: float = 0.01
+    moe_router_power: int = 1       # router weight exponent for expert H_in: 1 (linear g_te) or 2 (second-order g_te^2)
     cover_N: int | None = None      # coverage minimum N (--moe-cover-n; default 2 x d_in(gate/up))
     expert_chunk: int = 16          # experts per lockstep rounding call (memory; does not change the result)
     keep_orig: bool = False         # also return the original-basis fp32 weights (regression fingerprints)
@@ -1041,7 +1042,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
         eres = None
         if any(v is None for v in saved.values()):
             _ps = prof.start("experts.tap")   # FITQ_CONV_PROF (off: None)
-            tap = ExpertTap(ex, es_tap, cached_hall=cached_hall, device=dev, route_cache=route_cache)
+            tap = ExpertTap(
+                ex, es_tap, cached_hall=cached_hall, device=dev,
+                route_cache=route_cache, router_power=ctx.moe_router_power,
+            )
             if prior_etap is not None:
                 chunk_st, hall_st = load_loop_etap_chunk(
                     prior_etap,

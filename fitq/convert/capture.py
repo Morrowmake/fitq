@@ -673,7 +673,11 @@ class ExpertTap:
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
     def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None,
-                 route_cache: dict | None = None):
+                 route_cache: dict | None = None, router_power: int = 1):
+        rp = int(router_power)
+        if rp not in (1, 2):
+            raise ValueError(f"ExpertTap: router_power must be 1 or 2, got {router_power!r}")
+        self.router_power = rp
         self.ex = ex
         self.ids = [int(e) for e in subset]
         self._route_cache = route_cache
@@ -776,6 +780,8 @@ class ExpertTap:
                     s0 = offs[e]
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c]
+                    if self.router_power == 2:
+                        w = w * w
                     sw = w.sqrt()[:, None]
                     self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
@@ -795,6 +801,8 @@ class ExpertTap:
                     s0 = offs[e]
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c]
+                    if self.router_power == 2:
+                        w = w * w
                     sw = w.sqrt()[:, None]
                     self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
@@ -822,7 +830,8 @@ class ExpertTap:
                 if c:
                     s0 = offs[e]
                     tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c] * pw[tk]
+                    rw = w_all[s0:s0 + c]
+                    w = (rw * rw if self.router_power == 2 else rw) * pw[tk]
                     sw = w.sqrt()[:, None]
                     self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()
@@ -841,7 +850,8 @@ class ExpertTap:
                 if c:
                     s0 = offs[e]
                     tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c] * pw[tk]
+                    rw = w_all[s0:s0 + c]
+                    w = (rw * rw if self.router_power == 2 else rw) * pw[tk]
                     sw = w.sqrt()[:, None]
                     self.R[j].add_(_gram(x[tk].float() * sw))
                     self.gsum[j] += w.sum().double()

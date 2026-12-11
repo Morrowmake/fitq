@@ -214,6 +214,7 @@ def plan_signature(plan: dict) -> str:
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
         **({"embedding": plan.get("embedding")} if plan.get("embedding", "int8row") != "int8row" else {}),
+        **({"moe_router_power": int(plan["moe_router_power"])} if int(plan.get("moe_router_power", 1)) != 1 else {}),
         "tp_safe": plan.get("tp_safe"),
         "gpus": plan.get("gpus") or [],
         "sizing": plan.get("sizing"),
@@ -953,6 +954,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv.append("--allow-split-groups")
     if a.allow_lowbit or needs_lowbit:
         conv_argv.append("--allow-lowbit")
+    if int(getattr(a, "moe_router_power", 1)) != 1:
+        conv_argv += ["--moe-router-power", str(int(a.moe_router_power))]
     if opts["tp_safe"] > 1:
         conv_argv += ["--tp-safe", str(opts["tp_safe"])]
     applied_effort: str | None = None
@@ -1014,7 +1017,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "moe": is_moe, "looped": is_looped, "total_params": total_params, "quality": quality,
         "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": opts["probe_pair"],
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"], "vision": opts["vision"],
-        "mtp": opts["mtp"], "embedding": opts["embedding"], "tp_safe": opts["tp_safe"], "gpus": gpus,
+        "mtp": opts["mtp"], "embedding": opts["embedding"],
+        **({"moe_router_power": int(getattr(a, "moe_router_power", 1))} if int(getattr(a, "moe_router_power", 1)) != 1 else {}),
+        "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": "1.0", "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         "stages": stages,
@@ -1109,6 +1114,8 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--clean-shard", default="auto", metavar="auto|off|I/N",
                        help="Sensitivity clean-cache sharding: auto (default — row-sharded across multi-GPU), off, or explicit I/N")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
+    g_adv.add_argument("--moe-router-power", type=int, choices=[1, 2], default=1,
+                       help="MoE expert H_in router weight exponent: 1 (default, linear g_te) or 2 (second-order g_te^2)")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
     g_adv.add_argument("--trust-remote-code", action="store_true",

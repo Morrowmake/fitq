@@ -792,6 +792,7 @@ def main(argv=None):
                    twosided=a.rounding == "twosided",
                    dense_twosided=(not arch.moe) or a.moe_dense == "twosided",
                    attn_plain8=a.attn == "plain8", sign_groups=a.sign_groups, moe_eps=a.moe_eps,
+                   moe_router_power=int(getattr(a, "moe_router_power", 1)),
                    cover_N=a.moe_cover_n, expert_chunk=a.expert_chunk,
                    keep_orig=a.fingerprint or a.save_orig or (up_on and a.upstream_stages == "input"),
                    role_choice=role_choice, width_choice=width_choice, protect=prot,

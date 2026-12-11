@@ -188,6 +188,8 @@ def parser():
                    help="MoE coverage minimum N: coverage pool rows are read while an expert has fewer tokens; also the "
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
+    p.add_argument("--moe-router-power", type=int, choices=[1, 2], default=1,
+                   help="Router weight exponent for MoE expert H_in weighting: 1 (default, g_te) or 2 (Gauss-Newton g_te^2)")
     p.add_argument("--cover-policy", default=None, metavar="POLICY.json", help=argparse.SUPPRESS)
     p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"],
                    help="cap of the input Hadamard block size (default: largest power-of-2 divisor of K)")
@@ -597,6 +599,8 @@ def recipe_of(a, choice, st=None) -> dict:
         r["width_map"] = dict(dev["width_map"])
     if getattr(a, "embedding", "int8row") != "int8row":   # recorded only when not the default int8 rows
         r["embedding"] = dev["embedding"] = canonical_value(a.embedding)
+    if int(getattr(a, "moe_router_power", 1)) != 1:
+        r["moe_router_power"] = dev["moe_router_power"] = int(a.moe_router_power)
     r["deviations"] = dev
     return r
 
