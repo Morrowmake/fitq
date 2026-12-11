@@ -121,7 +121,11 @@ def _rotated_standin_2d_multi(
         Wf = W2[r0:r1].float()
         Wr_in = Ui.fwd(Wf) if Ui is not None else Wf
         Uo_c = None if Uo is None else (Uo if (r0 == 0 and r1 == N) else RHT.from_signs(Uo.signs[r0:r1] < 0, b_out, device=dev))
-        Wr = Uo_c.fwd(Wr_in.T).T if Uo_c is not None else Wr_in
+        # Materialize contiguous [N, K] after output-side transpose so row-wise amax/std reductions
+        # run along stride-1 memory (avoids multi-GiB non-contiguous reduction scratch on ROCm/CUDA).
+        Wr = Uo_c.fwd(Wr_in.T).T.contiguous() if Uo_c is not None else Wr_in
+        if Uo_c is not None:
+            Wr_in = None
         norm_acc += Wf.pow(2).sum(dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None
@@ -234,8 +238,13 @@ def _rotated_standin_3d_multi(
         si = _rht_signs_batched(Be, K, seed + e0 * 31, 31, dev) if use_rot_in else None
         Wr_in = ((Wf * si[:, None, :]).reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) if use_rot_in else Wf
         so = _rht_signs_batched(Be, N, seed + e0 * 31 + 1, 31, dev) if use_rot_out else None
+        # Materialize contiguous [Be, N, K] after output-side transpose so row-wise amax/std reductions
+        # run along stride-1 memory (avoids 4+ GiB non-contiguous Welford reduction scratch on ROCm)
+        # and release Wr_in immediately before the multi-spec loop.
         Wr = (((Wr_in.transpose(-2, -1) * so[:, None, :]).reshape(Be, K, N // b_out, b_out) @ H_out)
-              .reshape(Be, K, N).transpose(-2, -1)) if use_rot_out else Wr_in
+              .reshape(Be, K, N).transpose(-2, -1).contiguous()) if use_rot_out else Wr_in
+        if use_rot_out:
+            Wr_in = None
         norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None

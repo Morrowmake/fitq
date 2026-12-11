@@ -160,3 +160,26 @@ def test_readonly_clean_store_uses_readonly_mmap_and_bounded_lru(tmp_path):
     assert len(store._views) == 0
 
 
+def test_rotated_standin_wr_contiguous_before_std(monkeypatch) -> None:
+    """Output-rotated Wr must be contiguous along the reduction dim before Wr.std(dim=-1)."""
+    orig_std = torch.Tensor.std
+    seen_contig: list[bool] = []
+
+    def _spy_std(self, *args, **kwargs):
+        seen_contig.append(bool(self.is_contiguous()))
+        return orig_std(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "std", _spy_std)
+    w3 = torch.randn(4, 32, 64, dtype=torch.float32)
+    res3 = probe_math._rotated_standin_3d_multi(w3, [(6.0, 2.88), (31.0, 3.85)], seed=7, rot_out=True, expert_batch=2)
+    assert len(res3) == 2
+    assert seen_contig and all(seen_contig)
+
+    seen_contig.clear()
+    w2 = torch.randn(32, 64, dtype=torch.float32)
+    res2 = probe_math._rotated_standin_2d_multi(w2, [(6.0, 2.88), (31.0, 3.85)], seed=7, rot_out=True)
+    assert len(res2) == 2
+    assert seen_contig and all(seen_contig)
+
+
+
