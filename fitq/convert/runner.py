@@ -271,14 +271,15 @@ def free_cuda_mem(
     min_free_gib: float | None = None,
     collect_gc: bool = True,
 ) -> None:
-    """Release Python garbage and cached CUDA blocks (optionally only when free VRAM falls below ``min_free_gib``)."""
+    """Release Python cyclic garbage (always when ``collect_gc=True``) and cached CUDA blocks
+    (optionally only when free VRAM falls below ``min_free_gib``)."""
+    if collect_gc:
+        gc.collect()
     if min_free_gib is not None:
         if dev is None or dev.type != "cuda":
             return
         if free_vram_bytes(dev) >= int(min_free_gib * (1 << 30)):
             return
-    if collect_gc:
-        gc.collect()
     if torch.cuda.is_available() and (dev is None or dev.type == "cuda"):
         torch.cuda.empty_cache()
 

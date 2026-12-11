@@ -77,3 +77,51 @@ def test_ple_ctx_forwards_max_bytes_when_supported():
     with ple_ctx(_ArchLegacy(), [2], ids, max_bytes=1234):
         pass
     assert seen == [([0, 1], 1234), ([2], "legacy")]
+
+
+def test_free_mem_collects_bound_method_cycles_even_when_vram_has_headroom(monkeypatch):
+    """Regression test: bound-method patches (e.g. attn.forward / ex.forward) create reference
+    cycles that keep CPU-offloaded expert layers alive if _free_mem skips gc.collect() when
+    free VRAM >= 25%."""
+    import gc
+    import weakref
+    import torch.nn as nn
+    from fitq.convert import runner
+
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _dev=None: (16 << 30, 32 << 30))
+    monkeypatch.setattr(runner, "free_vram_bytes", lambda _dev=None: 16 << 30)
+    empty_calls: list[int] = []
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: empty_calls.append(1))
+
+    class _CyclicLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.w = nn.Parameter(torch.zeros(4, 4))
+
+    def _patched_fwd(self, x):
+        return x
+
+    gc.disable()
+    try:
+        m = _CyclicLayer()
+        m.forward = _patched_fwd.__get__(m)  # reference cycle: m -> bound method -> m
+        ref = weakref.ref(m)
+        del m
+        assert ref() is not None  # CPython refcount alone cannot free the cycle!
+        auto_sensitivity._free_mem(torch.device("cuda"))
+        assert ref() is None  # _free_mem MUST collect the cycle even with 50% VRAM free
+        assert empty_calls == []  # while still skipping unnecessary torch.cuda.empty_cache()
+
+        # Same guarantee for runner.free_cuda_mem(dev, min_free_gib=8.0)
+        m2 = _CyclicLayer()
+        m2.forward = _patched_fwd.__get__(m2)
+        ref2 = weakref.ref(m2)
+        del m2
+        assert ref2() is not None
+        runner.free_cuda_mem(torch.device("cuda"), min_free_gib=8.0)
+        assert ref2() is None
+        assert empty_calls == []
+    finally:
+        gc.enable()
+

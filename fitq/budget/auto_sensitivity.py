@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import os
+import gc
 import shutil
 import sys
 import time
@@ -472,6 +473,10 @@ def _accumulate_routed_energy_chunk(
 
 # ---------------------------------------------------------------------------------------------------- stores & memo
 def _free_mem(dev: torch.device, *, force: bool = False) -> None:
+    # Always collect cyclic Python garbage (e.g. bound-method monkeypatches like attn.forward /
+    # offloaded ex.forward) so dropped layer_mod CPU-offloaded experts never leak across layers
+    # even when GPU VRAM has ample headroom.
+    gc.collect()
     if not force and dev.type == "cuda" and torch.cuda.is_available():
         try:
             free_vram, total_vram = torch.cuda.mem_get_info(dev)
@@ -479,7 +484,7 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
                 return
         except Exception:
             pass
-    _runner_free_cuda_mem(dev)
+    _runner_free_cuda_mem(dev, collect_gc=False)
 
 
 def _qcache_reserve_gib(dev: torch.device | None = None) -> float:
