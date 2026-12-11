@@ -350,23 +350,39 @@ def parse_thinking_mix(raw: str) -> dict[str, float]:
     return {k: weights[k] / tot for k in _CANONICAL_MODE_ORDER if k in weights}
 
 
+def resolve_effort_map(effort_values: Any = None) -> dict[str, str]:
+    """Resolve canonical ``{'max', 'med', 'low'}`` -> API ``reasoning_effort`` map.
+
+    Defaults to OpenAI-standard ``{'max': 'high', 'med': 'medium', 'low': 'low'}``. When a model
+    spec declares ``xhigh`` and ``high`` without ``medium``, maps ``{'max': 'xhigh', 'med': 'high', 'low': 'low'}``
+    so invalid ``'medium'`` is never emitted.
+    """
+    if effort_values:
+        vals = {str(v).strip().lower() for v in effort_values if v is not None}
+        if "xhigh" in vals and "high" in vals and "medium" not in vals:
+            return {"max": "xhigh", "med": "high", "low": "low"}
+    return dict(_REASONING_EFFORT_MAP)
+
+
 def thinking_request_kwargs(
     mode: str,
     *,
     use_toggle: bool = True,
     send_reasoning_effort: bool = True,
+    effort_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build OpenAI request extra fields for a thinking mode."""
     if not use_toggle or mode == "native":
         return {}
+    emap = _REASONING_EFFORT_MAP if effort_map is None else effort_map
     if mode == "off":
         return {"chat_template_kwargs": {"enable_thinking": False}}
     if mode == "on":
         return {"chat_template_kwargs": {"enable_thinking": True}}
-    if mode in _REASONING_EFFORT_MAP:
+    if mode in emap:
         out: dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": True}}
         if send_reasoning_effort:
-            out["reasoning_effort"] = _REASONING_EFFORT_MAP[mode]
+            out["reasoning_effort"] = emap[mode]
         return out
     raise SelfCalibError(f"unsupported thinking mode: {mode!r}")
 
@@ -1272,6 +1288,7 @@ def run_self_calib(
     thinking_mix: str = DEFAULT_THINKING_MIX,
     no_thinking_toggle: bool = False,
     no_reasoning_effort: bool = False,
+    effort_map: dict[str, str] | None = None,
     external_anchor: float = DEFAULT_EXTERNAL_ANCHOR,
     external_anchor_path: str | Path | None = None,
     resume: bool = False,
@@ -1422,6 +1439,7 @@ def run_self_calib(
                     mode,
                     use_toggle=not no_thinking_toggle,
                     send_reasoning_effort=not no_reasoning_effort,
+                    effort_map=effort_map,
                 )
             )
             return payload

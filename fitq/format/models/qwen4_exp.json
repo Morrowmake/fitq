@@ -368,7 +368,7 @@
       "name": "reasoning_effort",
       "values": [
         "xhigh",
-        "medium",
+        "high",
         "low"
       ],
       "default": "xhigh"
@@ -384,7 +384,7 @@
     "template_kwargs": {
       "reasoning_effort": "xhigh"
     },
-    "source": "Qwen3.8-Flash-Next model card, thinking mode: temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0.0; reasoning_effort xhigh (template default) | medium | low; preserve_thinking (default on); 32,768 max new tokens per turn within 262,144 context",
+    "source": "Qwen3.8-Flash-Next model card, thinking mode: temperature 1.0, top_p 0.95, top_k 20, presence_penalty 0.0; reasoning_effort xhigh (template default) | high | low | off; preserve_thinking (default on); 32,768 max new tokens per turn within 262,144 context",
     "think_max_new": 32768,
     "think_max_len": 98304
   },
