@@ -104,6 +104,8 @@ def add_targeting_arguments(
                        help="Built-in MTP drafting block: keep (default, packed4) | omit")
     g_adv.add_argument("--embedding", choices=list(automap.VALID_EMBEDDING), default="int8row",
                        help="Token embedding storage: int8row (default, per-row int8) | exact (as shipped)")
+    g_adv.add_argument("--table", choices=list(automap.VALID_TABLE), default=automap.rules.TABLE_DEFAULT,
+                       help="Host-side lookup table storage (e.g. PLE n-gram tables): int8row (default) | t4 | t6 | exact")
     g_adv.add_argument("--tp-safe", type=_positive_int_arg, default=None, metavar="N",
                        help="Cap column-sharded input Hadamard blocks for TP=N (any integer N >= 1; default: --cards)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
@@ -161,6 +163,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "vision": a.vision,
         "mtp": a.mtp,
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
+        "table": str(getattr(a, "table", automap.rules.TABLE_DEFAULT) or automap.rules.TABLE_DEFAULT),
         "tp_safe": tp_safe,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,

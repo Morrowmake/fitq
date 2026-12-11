@@ -66,6 +66,7 @@ ALLOCATION_SOURCE = ALLOCATION_SOURCE_FAST
 VALID_VISION = ("omit", "int8", "exact")
 VALID_MTP = ("keep", "omit")
 VALID_EMBEDDING = ("int8row", "exact")
+VALID_TABLE = ("int8row", "t4", "t6", "exact")
 VALID_ALLOC = ("fast", "sensitivity")
 
 # Intermediate fractional per-expert mean widths offered inside DP for skewed MoE units (exact half-bit sums)
@@ -419,6 +420,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
     fixed_text_non_head_bytes = 0.0
     replicated_text_vram_bytes = 0.0
     host_table_bytes = 0.0
+    host_table_const_bytes = 0.0
+    table_bytes_int8 = 0.0
+    table_bytes_t4 = 0.0
+    table_bytes_t6 = 0.0
+    table_bytes_exact = 0.0
     vision_bytes_exact = 0.0
     vision_bytes_int8 = 0.0
     vision_vram_bytes_int8 = 0.0
@@ -526,9 +532,19 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             elif role == "table":
                 # Host-side PLE n-gram lookup table: defaults to int8row (0 GPU VRAM)
                 has_table = True
-                host_table_bytes += float(mem.tensor_storage_bytes(shape, rules.TABLE_DEFAULT))
+                tb_int8 = float(mem.tensor_storage_bytes(shape, "int8row"))
+                tb_t4 = float(mem.tensor_storage_bytes(shape, "packed", bits=4.0))
+                tb_t6 = float(mem.tensor_storage_bytes(shape, "packed", bits=6.0))
+                tb_ex = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                table_bytes_int8 += tb_int8
+                table_bytes_t4 += tb_t4
+                table_bytes_t6 += tb_t6
+                table_bytes_exact += tb_ex
+                host_table_bytes += tb_int8
             elif st is not None and st.host_side(name):
-                host_table_bytes += float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                hc_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                host_table_const_bytes += hc_b
+                host_table_bytes += hc_b
             else:
                 ex_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
                 fixed_text_non_head_bytes += ex_b
@@ -742,6 +758,13 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
         "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
         "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
+        "host_table_const_bytes": host_table_const_bytes,
+        "table_bytes_by_mode": {
+            "int8row": table_bytes_int8,
+            "t4": table_bytes_t4,
+            "t6": table_bytes_t6,
+            "exact": table_bytes_exact,
+        },
         "has_table": has_table, "table_mode": rules.TABLE_DEFAULT if has_table else None,
         "has_vision": has_vision, "has_mtp": has_mtp,
         "vision_bytes_by_mode": {"omit": 0.0, "int8": vision_bytes_int8, "exact": vision_bytes_exact},
@@ -1422,7 +1445,8 @@ def generate(
     vram_gib: float | None = None, uniform_bits: int | float | None = None, cards: int = 1,
     context_tokens: int = 4096, users: int = 1, kv_dtype: str = "bf16", reserve_gib: float = 2.0,
     drafter: str | float | None = "none", include_vision_vram: bool = False, vision: str = "int8",
-    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, prefer_speed: bool = False,
+    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str = rules.TABLE_DEFAULT,
+    prefer_speed: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, quality: str = "max", per_expert: bool | None = None,
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
@@ -1432,7 +1456,8 @@ def generate(
     if sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits)) != 1:
         raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
-                             ("--embedding", embedding, VALID_EMBEDDING), ("--alloc", alloc, VALID_ALLOC)):
+                             ("--embedding", embedding, VALID_EMBEDDING), ("--table", table, VALID_TABLE),
+                             ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
     if cards < 1:
@@ -1494,7 +1519,11 @@ def generate(
     lm_head_plain8_bytes: float = info["lm_head_bytes_plain8"]
     fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_plain8_bytes)
     replicated_text_bytes: float = info["replicated_text_vram_bytes"] + emb_delta_bytes
-    host_table_bytes: float = info["host_table_bytes"]
+    tbl_bytes_map = info.get("table_bytes_by_mode")
+    if tbl_bytes_map is not None:
+        host_table_bytes: float = float(info.get("host_table_const_bytes", 0.0)) + float(tbl_bytes_map[table])
+    else:
+        host_table_bytes = info["host_table_bytes"]
     vis_disk_bytes: float = info["vision_bytes_by_mode"][vision]
     vis_vram_map = info.get("vision_vram_bytes_by_mode") or info["vision_bytes_by_mode"]
     vis_vram_bytes: float = 0.0 if vision == "omit" else vis_vram_map[vision]
@@ -1792,7 +1821,8 @@ def generate(
         "group_count": len(groups), "unit_count": len(trunk_units),
         "mapped_params": mapped_params, "total_params": total_params,
         "lowbit_params": lowbit_params, "needs_lowbit": needs_lowbit, "head_width": head_width,
-        "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"], "table_mode": info["table_mode"],
+        "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"],
+        "table_mode": table if info["has_table"] else None,
         "end_floor_relax": end_floor_relax, "floor_relax": floor_relax,
         "target_bpw": round(target_bpw, 4), "target_gb": target_gb_val, "target_vram_gib": vram_gib,
         "predicted_bpw": round(predicted_trunk_bpw, 4), "predicted_total_bpw": round(predicted_total_bpw, 4),
