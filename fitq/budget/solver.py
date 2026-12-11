@@ -443,6 +443,8 @@ def build_automap_kwargs(
         kw["uniform_bits"] = uniform_bits
     if per_expert is not None:
         kw["per_expert"] = per_expert
+    if opts.get("role_widths"):
+        kw["role_widths"] = opts["role_widths"]
     return kw
 
 

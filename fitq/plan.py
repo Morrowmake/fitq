@@ -114,6 +114,9 @@ def add_targeting_arguments(
                        help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR})")
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
                        help="Optional explicit model settings JSON path")
+    g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
+                       help="Restrict allowed Option-2 widths for a role (repeatable, e.g. --role-widths experts=4,t6 "
+                            "--role-widths attn=8; roles: experts, mlp, attn, linear_attn, shared, lm_head)")
     # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)
     p.add_argument("--alloc", choices=list(automap.VALID_ALLOC), default=None, help=argparse.SUPPRESS)
 
@@ -126,6 +129,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         reserve_gib = mem.parse_vram_gib(a.reserve)
         context_tokens = mem.parse_context(a.context) if context_explicit else 4096
         mem.drafter_footprint_gib(a.drafter)
+        role_widths = automap.rules.parse_role_widths(getattr(a, "role_widths", None))
     except ValueError as e:
         raise PlanError(str(e)) from None
 
@@ -170,6 +174,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
         "allow_lowbit": bool(getattr(a, "allow_lowbit", False)),
+        "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }
 
 
