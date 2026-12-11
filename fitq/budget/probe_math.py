@@ -3,13 +3,16 @@
 """Pure-math stand-in quantization, floor-cancelling 2-point curve fitting, and regime interpolation for auto_sensitivity."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import shutil
 from typing import Any, Callable
+import warnings
 
 import torch
 
@@ -1476,7 +1479,8 @@ class _ReadOnlyCleanStore:
         entries = meta.get("entries") or {}
         self._disk = {idx: self._parse_entry(entries.get(str(idx)), f"entry {idx}") for idx in range(len(want_sig["schedule"]) + 1)}
         self._final_norm = self._parse_entry(meta.get("final_norm"), "final_norm entry")
-        self._views: dict[int | str, torch.Tensor] = {}
+        self._views: OrderedDict[int | str, torch.Tensor] = OrderedDict()
+        self._max_views = 4
         self.route_counts: dict[str, dict[str, list[int]]] | None = meta.get("route_counts")
         self.route_rows_used: int | None = int(meta["route_rows_used"]) if meta.get("route_rows_used") is not None else None
 
@@ -1496,14 +1500,27 @@ class _ReadOnlyCleanStore:
     def _view(self, key: int | str, meta: tuple[Path, tuple[int, ...], torch.dtype, int]) -> torch.Tensor:
         t = self._views.get(key)
         if t is not None:
+            self._views.move_to_end(key)
             return t
         fp, shape, dt, _row_b = meta
         numel = math.prod(shape) if shape else 0
         if numel == 0:
             t = torch.empty(shape, dtype=dt)
         else:
-            t = torch.from_file(str(fp), shared=False, size=numel, dtype=dt).reshape(shape)
+            # Use true read-only MAP_SHARED|PROT_READ mmap via mmap.ACCESS_READ instead of
+            # torch.from_file(shared=False) (MAP_PRIVATE|PROT_WRITE). On ROCm/HIP and Linux,
+            # GPU H2D transfers from MAP_PRIVATE mappings trigger Copy-On-Write across every
+            # 4 KiB page, turning shared clean-cache files into unreclaimable private Pss_Anon
+            # RAM (up to 40+ GiB/shard). Bound the view cache to <= _max_views LRU entries so
+            # inactive mappings are released cleanly.
+            with open(fp, "rb") as f:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                t = torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
         self._views[key] = t
+        while len(self._views) > self._max_views:
+            self._views.popitem(last=False)
         return t
 
     def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:

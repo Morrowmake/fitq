@@ -125,3 +125,38 @@ def test_free_mem_collects_bound_method_cycles_even_when_vram_has_headroom(monke
     finally:
         gc.enable()
 
+
+def test_readonly_clean_store_uses_readonly_mmap_and_bounded_lru(tmp_path):
+    """_ReadOnlyCleanStore must open read-only shared mmap views (zero COW on H2D) and bound
+    cached views so 40-layer checkpoints never accumulate 40+ GiB of open mappings per shard."""
+    import json
+    sig = {"schedule": [[i, 0] for i in range(6)]}
+    entries = {}
+    tensors = {}
+    for i in range(7):
+        t = torch.arange(i * 16, (i + 1) * 16, dtype=torch.bfloat16).reshape(4, 4)
+        fp = tmp_path / f"h{i:03d}.bin"
+        fp.write_bytes(t.contiguous().view(torch.uint8).numpy().tobytes())
+        entries[str(i)] = {"file": fp.name, "shape": [4, 4], "dtype": "torch.bfloat16", "nbytes": 32, "row_bytes": 8}
+        tensors[i] = t
+    fn_t = torch.ones((4, 4), dtype=torch.bfloat16)
+    fn_p = tmp_path / "h_final_norm.bin"
+    fn_p.write_bytes(fn_t.contiguous().view(torch.uint8).numpy().tobytes())
+    meta = {
+        "signature": sig,
+        "entries": entries,
+        "final_norm": {"file": fn_p.name, "shape": [4, 4], "dtype": "torch.bfloat16", "nbytes": 32, "row_bytes": 8},
+    }
+    (tmp_path / "clean_meta.json").write_text(json.dumps(meta), encoding="utf-8")
+
+    store = probe_math._ReadOnlyCleanStore(tmp_path, sig)
+    for i in range(7):
+        got = store.get_full(i)
+        assert torch.equal(got, tensors[i])
+        assert len(store._views) <= store._max_views
+    assert torch.equal(store.get_final_norm(), fn_t)
+    assert len(store._views) <= store._max_views
+    store.close()
+    assert len(store._views) == 0
+
+
