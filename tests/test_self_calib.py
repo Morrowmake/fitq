@@ -1507,9 +1507,9 @@ def test_end_to_end_self_calib_v2_low_off_mix_backfill_and_ingest(tmp_path: Path
 
 
 def test_default_mixed_turns_and_native_multilingual_followups(tmp_path: Path):
-    """Default turns=2 naturally mixes 1-turn (long docs) and 2-turn (short docs), and all 10 bundled
-    multilingual languages receive native-language Turn-2 follow-ups (never falling back to English)."""
-    assert sc.DEFAULT_TURNS == 2
+    """Default turns=1 preserves 1-turn self-calib; opt-in turns=2 naturally mixes 1-turn (long docs) and
+    2-turn (short docs), and all 10 bundled multilingual languages receive native-language Turn-2 follow-ups."""
+    assert sc.DEFAULT_TURNS == 1
     assert sc.DEFAULT_MIN_DOC_TOKENS == 1600
 
     # 1. Verify every bundled multilingual seed sub_lang maps to a native-language follow-up
@@ -1579,6 +1579,23 @@ def test_default_mixed_turns_and_native_multilingual_followups(tmp_path: Path):
             }],
         }
 
+    # 2. Default run_self_calib stays 1-turn; explicit turns=2 leaves long answers 1-turn and extends short ones
+    out_t1 = tmp_path / "default_t1.jsonl.gz"
+    with _MockOpenAIServer(_mix_handler) as srv:
+        summ_t1 = sc.run_self_calib(
+            base_url=srv.base_url,
+            model="demo-mix",
+            out_path=out_t1,
+            prompts_path=prompts_p,
+            count=2,
+            concurrency=2,
+            external_anchor=0.0,
+            no_thinking_toggle=True,
+        )
+    assert summ_t1["accepted"] == 2
+    assert summ_t1["turns"] == 1
+    assert summ_t1["turn2_attempted"] == 0
+
     out_gz = tmp_path / "mixed.jsonl.gz"
     with _MockOpenAIServer(_mix_handler) as srv:
         summ = sc.run_self_calib(
@@ -1588,6 +1605,7 @@ def test_default_mixed_turns_and_native_multilingual_followups(tmp_path: Path):
             prompts_path=prompts_p,
             count=2,
             concurrency=2,
+            turns=2,
             external_anchor=0.0,
             no_thinking_toggle=True,
         )

@@ -666,7 +666,7 @@ def test_self_calib_multiturn_turns2_followup_and_tool_observation_to_single_doc
         _MULTILINGUAL_FOLLOWUP_BY_LANG,
         build_followup_turns,
     )
-    assert DEFAULT_TURNS == 2
+    assert DEFAULT_TURNS == 1
     for dom in ("code", "structured", "agentic", "chat", "stem", "multilingual"):
         opts = _DOMAIN_FOLLOWUP_PROMPTS[dom]
         assert len(opts) == 8 and len(set(opts)) == 8

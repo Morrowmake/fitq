@@ -431,17 +431,27 @@ def test_wave_batched_propagation_exact_parity_and_3x_memory_drop(
 
 
 def test_stream_wave_size_auto_clamping_and_validation():
-    """``resolve_stream_wave_size`` clamps auto to [2, 16] (non-history) and [2, 8] (history), rejecting invalid inputs."""
+    """``resolve_stream_wave_size`` divides RAM budget by ``num_shards``, scales uncapped up to ``total_streams`` on
+    high-RAM hosts, floors at 2 on tight hosts, and rejects invalid inputs."""
     slot_256m = 256 << 20
-    # High-RAM host: clamped to 16 (non-history) and 8 (history)
+    # High-RAM host (e.g. 256-512 GiB server): no artificial 16/8 cap; runs in 1-2 sweeps up to total_streams!
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
         est_live_slots_per_stream=1, total_streams=40, has_history=False,
-    ) == 16
+    ) == 40
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
         est_live_slots_per_stream=10, total_streams=40, has_history=True,
-    ) == 8
+    ) == 25
+    # Multi-GPU num_shards division avoids N* overshoot on 64-128 GiB hosts
+    assert probe_math.resolve_stream_wave_size(
+        "auto", stream_ram_cap_bytes=16 << 30, slot_bytes=slot_256m,
+        est_live_slots_per_stream=1, total_streams=40, has_history=False, num_shards=4,
+    ) == 16
+    assert probe_math.resolve_stream_wave_size(
+        "auto", stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
+        est_live_slots_per_stream=10, total_streams=40, has_history=True, num_shards=4,
+    ) == 6
     # Tight host: dynamically sized & floored at 2
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=2 << 30, slot_bytes=slot_256m,
@@ -457,6 +467,12 @@ def test_stream_wave_size_auto_clamping_and_validation():
             probe_math.resolve_stream_wave_size(
                 bad, stream_ram_cap_bytes=1 << 30, slot_bytes=1024,
                 est_live_slots_per_stream=1, total_streams=4, has_history=False,
+            )
+    for bad_s in (0, -1, True, False):
+        with pytest.raises(auto_sensitivity.AutoSensitivityError, match="num_shards"):
+            probe_math.resolve_stream_wave_size(
+                "auto", stream_ram_cap_bytes=1 << 30, slot_bytes=1024,
+                est_live_slots_per_stream=1, total_streams=4, has_history=False, num_shards=bad_s,
             )
 
 
@@ -495,6 +511,33 @@ def test_shm_clean_cache_fast_path_selection_and_guaranteed_cleanup(tmp_path: Pa
     est_b = memory.estimate_sens_clean_cache_bytes(mdir, max_rows=32, max_tokens=1024)
     # 4 layers + 2 extra loop apps = 6 apps -> ((6 + 1) * 32 + 32) * 32 * 1024 * 4 = 33,554,432 bytes
     assert est_b == 8 * 32 * 1024 * 32 * 4
+    # Looped model with loop_layer_index_start/end + loop_num_passes (24 layers, 6..18 looped 3x -> 48 apps, ~15.10 GB)
+    mdir_ink = tmp_path / "m_shm_loop_passes"
+    mdir_ink.mkdir()
+    (mdir_ink / "config.json").write_text(json.dumps({
+        "model_type": "inkling2_loop",
+        "text_config": {
+            "hidden_size": 2304,
+            "num_hidden_layers": 24,
+            "loop_layer_index_start": 6,
+            "loop_layer_index_end": 18,
+            "loop_num_passes": 3,
+        },
+    }), encoding="utf-8")
+    est_ink = memory.estimate_sens_clean_cache_bytes(mdir_ink, max_rows=32, max_tokens=1024)
+    assert est_ink == (49 * 2304 + 2304) * 32 * 1024 * 4
+    # Nested loop_config (core_start/core_end/num_passes) resolves identically
+    mdir_lc = tmp_path / "m_shm_loop_cfg"
+    mdir_lc.mkdir()
+    (mdir_lc / "config.json").write_text(json.dumps({
+        "text_config": {
+            "hidden_size": 2304,
+            "num_hidden_layers": 24,
+            "loop_config": {"core_start": 6, "core_end": 18, "num_passes": 3},
+        },
+    }), encoding="utf-8")
+    assert memory.estimate_sens_clean_cache_bytes(mdir_lc, max_rows=32, max_tokens=1024) == est_ink
+
     # Non-looped hc_count=4 model: (n_layers + 1) * (4 * D) + D
     mdir_hc = tmp_path / "m_shm_hc"
     mdir_hc.mkdir()

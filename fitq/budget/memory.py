@@ -430,23 +430,10 @@ def has_linear_attention_layers(st: Any = None, cfg_json: dict | None = None) ->
 
 
 def linear_attention_dependency_warning(st: Any = None, cfg_json: dict | None = None) -> str | None:
-    """Return a 1-paragraph advisory if a linear-attention/SSM model is missing ``fla`` or ``causal_conv1d``."""
-    if not has_linear_attention_layers(st=st, cfg_json=cfg_json):
-        return None
-    missing: list[str] = []
-    if not _module_spec_present("fla"):
-        missing.append("flash-linear-attention")
-    if not _module_spec_present("causal_conv1d"):
-        missing.append("causal-conv1d")
-    if not missing:
-        return None
-    missing_str = " and ".join(missing)
-    return (
-        f"Tip: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers and optional fast-kernel "
-        f"package(s) ({missing_str}) are not installed — PyTorch fallback works but is significantly slower; "
-        f"installing `pip install flash-linear-attention causal-conv1d` speeds up linear-attention calibration "
-        f"~5-6x and cuts VRAM ~45%."
-    )
+    """Return a 1-line advisory if a linear-attention/SSM/short-conv model is missing ``fla`` or ``causal_conv1d``."""
+    from fitq.convert.runtime.ux import format_fast_kernel_speedup_tip
+
+    return format_fast_kernel_speedup_tip(st=st, cfg_json=cfg_json)
 
 
 def _estimate_recurrent_state_gib_per_seq(
@@ -1259,26 +1246,54 @@ def estimate_sens_clean_cache_bytes(
         return None
     if not isinstance(cfg, dict):
         return None
-    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    tc = next(
+        (cfg[k] for k in ("text_config", "llm_config", "language_config") if isinstance(cfg.get(k), dict)),
+        cfg,
+    )
     hidden = tc.get("hidden_size") or cfg.get("hidden_size")
     n_layers = tc.get("num_hidden_layers") or cfg.get("num_hidden_layers")
     if not (isinstance(hidden, int) and hidden > 0 and isinstance(n_layers, int) and n_layers > 0):
         return None
-    n_apps = int(n_layers)
-    loop_count = tc.get("loop_count") or cfg.get("loop_count") or 1
-    loop_start = tc.get("loop_start") if tc.get("loop_start") is not None else cfg.get("loop_start")
-    loop_end = tc.get("loop_end") if tc.get("loop_end") is not None else cfg.get("loop_end")
-    if isinstance(loop_count, int) and loop_count > 1:
-        if isinstance(loop_start, int) and isinstance(loop_end, int) and loop_end > loop_start:
-            n_apps = int(n_layers) + (loop_count - 1) * (loop_end - loop_start)
-        else:
-            n_apps = int(n_layers) * loop_count
-    hc_mult = 1
-    for hk in ("hc_count", "hc_mult", "hyper_connection_expansion_rate", "mhc_n"):
-        v = tc.get(hk) if tc.get(hk) is not None else cfg.get(hk)
-        if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
-            hc_mult = int(v)
-            break
+    from fitq.convert.settings import compute_carry_spec, for_config
+
+    try:
+        st_cfg = for_config(cfg)
+    except Exception:
+        st_cfg = None
+    spec = compute_carry_spec(cfg, st_cfg, int(n_layers))
+    n_apps = int(spec.n_apps) if int(spec.n_apps) > int(n_layers) else int(n_layers)
+    if n_apps == int(n_layers):
+        # Also honor generic / synthetic loop keys (loop_count, loop_repeat, loop_start, loop_end).
+        lc = tc.get("loop_config") if isinstance(tc.get("loop_config"), dict) else (
+            cfg.get("loop_config") if isinstance(cfg.get("loop_config"), dict) else {}
+        )
+        loop_count = next(
+            (v for d in (tc, lc, cfg) for k in ("loop_count", "loop_repeat", "loop_num_passes", "num_passes")
+             if isinstance((v := d.get(k)), int) and not isinstance(v, bool) and v > 1),
+            1,
+        )
+        loop_start = next(
+            (v for d in (tc, lc, cfg) for k in ("loop_layer_index_start", "core_start", "loop_start")
+             if isinstance((v := d.get(k)), int) and not isinstance(v, bool)),
+            None,
+        )
+        loop_end = next(
+            (v for d in (tc, lc, cfg) for k in ("loop_layer_index_end", "core_end", "loop_end")
+             if isinstance((v := d.get(k)), int) and not isinstance(v, bool)),
+            None,
+        )
+        if loop_count > 1:
+            if loop_start is not None and loop_end is not None and loop_end > loop_start:
+                n_apps = int(n_layers) + (loop_count - 1) * (loop_end - loop_start)
+            else:
+                n_apps = int(n_layers) * loop_count
+    hc_mult = max(1, int(spec.hc_mult))
+    if hc_mult == 1:
+        for hk in ("hc_count", "hc_mult", "hyper_connection_expansion_rate", "mhc_n"):
+            v = tc.get(hk) if tc.get(hk) is not None else cfg.get(hk)
+            if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+                hc_mult = int(v)
+                break
     # h000 .. h{n_apps} (width D * hc_mult for non-looped, D for looped/history) + h_final_norm (width D) in FP32 (4 B/elem).
     eff_width = int(hidden) * (1 if n_apps > int(n_layers) else hc_mult)
     rows_toks_4 = max(1, int(max_rows)) * max(1, int(max_tokens)) * 4

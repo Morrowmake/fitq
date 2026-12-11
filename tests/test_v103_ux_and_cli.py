@@ -102,18 +102,18 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     mdir = _make_header_llama(tmp_path / "m")
     out = tmp_path / "out"
 
-    # Default --pack-mode is single-doc on fitq quantize; pack is opt-in
+    # Default --pack-mode is pack on fitq quantize; single-doc is opt-in
     a_def = fq_quantize.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--dry-run"])
     plan_def = fq_quantize.build_plan(a_def)
     ing_def = next(s for s in plan_def["stages"] if s["name"] == "ingest")
-    assert ing_def["config"]["pack_mode"] == "single-doc"
+    assert ing_def["config"]["pack_mode"] == "pack"
 
-    a_pack = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--pack-mode", "pack", "--dry-run",
+    a_sd = fq_quantize.parser().parse_args([
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--pack-mode", "single-doc", "--dry-run",
     ])
-    plan_pack = fq_quantize.build_plan(a_pack)
-    ing_pack = next(s for s in plan_pack["stages"] if s["name"] == "ingest")
-    assert ing_pack["config"]["pack_mode"] == "pack"
+    plan_sd = fq_quantize.build_plan(a_sd)
+    ing_sd = next(s for s in plan_sd["stages"] if s["name"] == "ingest")
+    assert ing_sd["config"]["pack_mode"] == "single-doc"
 
     # Ephemeral execution knobs (--expert-source, --stream-wave-size, --clean-shard off) wire cleanly
     # and preserve identical plan_signature for safe crash-resume!
@@ -165,8 +165,11 @@ def test_preflight_summary_card_is_five_lines_with_disk_advisory(tmp_path: Path,
     assert len(lines_ok) == 5
     assert "32 layers" in lines_ok[0] and "~20.0 GB" in lines_ok[0]
     assert "64 GiB VRAM" in lines_ok[1]
-    assert "pack=single-doc" in lines_ok[2]
+    assert "pack=pack" in lines_ok[2]
     assert "Disk check: OK" in lines_ok[4]
+
+    card_sd = ux.format_preflight_summary(plan, info={"n_layers": 32}, pack_mode="single-doc")
+    assert "pack=single-doc" in card_sd.splitlines()[2]
 
     # Tight disk -> upfront WARNING advising --low-disk
     monkeypatch.setattr(ux, "_probe_free_disk_bytes", lambda _p: int(10e9))
@@ -178,17 +181,95 @@ def test_preflight_summary_card_is_five_lines_with_disk_advisory(tmp_path: Path,
 
 def test_linear_attention_one_line_speedup_tip(monkeypatch):
     import importlib.util
+    from types import SimpleNamespace
 
     orig_fs = importlib.util.find_spec
-    monkeypatch.setattr(
-        importlib.util,
-        "find_spec",
-        lambda name, package=None: None if name in ("fla", "causal_conv1d") else orig_fs(name, package),
-    )
+
+    def _mock_specs(*, has_fla: bool, has_cc1d: bool):
+        def _fake(name: str, package=None):
+            if name == "fla":
+                return object() if has_fla else None
+            if name == "causal_conv1d":
+                return object() if has_cc1d else None
+            return orig_fs(name, package)
+        monkeypatch.setattr(importlib.util, "find_spec", _fake)
+
+    _mock_specs(has_fla=False, has_cc1d=False)
     tip = fq_mem.linear_attention_dependency_warning(None, {"layer_types": ["linear_attention", "full_attention"]})
     assert tip is not None and "\n" not in tip
     assert "flash-linear-attention" in tip and "causal-conv1d" in tip
     assert "~5-6x" in tip and "~45%" in tip
+
+    # Generic conv1d / SSM / gated_delta / linear_attn / mamba config-key detection in ux.py
+    for conv_cfg in (
+        {"conv_kernel": 4, "num_hidden_layers": 24},
+        {"d_conv": 4, "num_hidden_layers": 24},
+        {"text_config": {"conv_kernel": 4, "num_hidden_layers": 24}},
+    ):
+        ctip = ux.format_fast_kernel_speedup_tip(None, conv_cfg)
+        assert ctip is not None and "\n" not in ctip and "causal-conv1d" in ctip
+    # Declarative conv_mask in ModelSettings (e.g. short-conv hybrid models) triggers causal-conv1d tip
+    st_conv = SimpleNamespace(arch={"conv_mask": "create_recurrent_attention_mask"}, memory={})
+    ctip_st = ux.format_fast_kernel_speedup_tip(st_conv, {"num_hidden_layers": 24})
+    assert ctip_st is not None and "\n" not in ctip_st and "causal-conv1d" in ctip_st
+    # Conv-only config stays silent once causal_conv1d is installed (even without fla)
+    _mock_specs(has_fla=False, has_cc1d=True)
+    assert ux.format_fast_kernel_speedup_tip(None, {"conv_kernel": 4}) is None
+    assert ux.format_fast_kernel_speedup_tip(st_conv, {"num_hidden_layers": 24}) is None
+    # Generic linear_attn / gated_delta / mamba keys include causal-conv1d and flash-linear-attention
+    _mock_specs(has_fla=False, has_cc1d=False)
+    for rec_cfg in (
+        {"linear_attn_heads": 16},
+        {"gated_delta_heads": 16},
+        {"mamba_expand": 2},
+    ):
+        rtip = ux.format_fast_kernel_speedup_tip(None, rec_cfg)
+        assert rtip is not None and "\n" not in rtip and "causal-conv1d" in rtip and "flash-linear-attention" in rtip
+    # Plain standard transformer stays silent
+    assert ux.format_fast_kernel_speedup_tip(None, {"num_hidden_layers": 32, "hidden_size": 4096}) is None
+
+
+def test_expert_source_mmap_logs_once_per_process(monkeypatch):
+    import torch
+    from fitq.convert.families import base as fam_base
+
+    class _FakeCkpt:
+        blocks = ()
+
+        def names(self, prefix: str) -> list[str]:
+            return [f"{prefix}mlp.experts.gate_up_proj", f"{prefix}mlp.experts.down_proj"]
+
+    class _DummyArch(FamilyAdapter):
+        CODE_PATH = "dummy_mmap_log"
+        expert_source_mmap_ok = True
+
+        def new_layer(self, l: int):
+            return None
+
+        def layer_prefix(self, l: int) -> str:
+            return f"model.layers.{l}."
+
+        def expert_tensor_names(self, prefix: str = "") -> tuple[str, ...]:
+            return (f"{prefix}mlp.experts.gate_up_proj", f"{prefix}mlp.experts.down_proj")
+
+    monkeypatch.setattr(
+        fam_base,
+        "read_layer_tensors",
+        lambda ck, p, names, pool=None, mmap_names=(): {
+            k[len(p):]: torch.zeros((4, 4), dtype=torch.bfloat16) for k in names
+        },
+    )
+    arch = object.__new__(_DummyArch)
+    arch.ck = _FakeCkpt()
+    arch.expert_source = "mmap"
+    arch._expert_source_auto = False
+    logs: list[str] = []
+    arch.offload_log = logs.append
+
+    for l in range(4):
+        arch.read_layer(l)
+    assert len(logs) == 1, f"expected 1 mmap log line across 4 layers, got {logs}"
+    assert "expert-source mmap: active" in logs[0] and "shared via OS page cache" in logs[0]
 
 
 def test_rolling_progress_waits_for_two_steps_before_eta(tmp_path: Path):

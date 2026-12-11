@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections import deque
 from contextlib import contextmanager
+import importlib.util
 import os
 from pathlib import Path
 import shutil
@@ -14,13 +15,124 @@ import threading
 import time
 from typing import Any, Callable, Iterable
 
-from fitq.convert.runner import host_ram_status_bytes
-
 RESUME_HINT = "Interrupted cleanly — re-run the same command to resume from your saved checkpoint."
 
 _SHM_LOCK = threading.Lock()
 _SHM_ENTRIES: dict[Path, Callable[[], None] | None] = {}
 _SHM_BASE_PREFIX = "fitq-"
+
+_LINEAR_ATTN_KEYS: tuple[str, ...] = (
+    "linear_num_value_heads",
+    "linear_key_head_dim",
+    "linear_value_head_dim",
+    "linear_conv_kernel_dim",
+)
+_SSM_KEYS: tuple[str, ...] = (
+    "state_size",
+    "ssm_state_size",
+    "d_state",
+    "mamba_d_inner",
+    "ssm_d_inner",
+)
+_CONV1D_KEYS: tuple[str, ...] = (
+    "conv_kernel",
+    "d_conv",
+    "conv_kernel_size",
+    "short_conv_kernel_size",
+    "linear_conv_kernel_dim",
+)
+_RECURRENT_KEY_TOKENS: tuple[str, ...] = ("linear_attn", "gated_delta", "mamba")
+_RECURRENT_LAYER_TOKENS: tuple[str, ...] = ("linear", "recurrent", "ssm", "mamba", "deltanet", "gated_delta", "kda")
+
+
+def host_ram_status_bytes(*args: Any, **kwargs: Any) -> tuple[int | None, int | None, int | None]:
+    """Lazy wrapper around ``fitq.convert.runner.host_ram_status_bytes`` so ``ux`` stays torch-free."""
+    from fitq.convert.runner import host_ram_status_bytes as _fn
+
+    return _fn(*args, **kwargs)
+
+
+def _module_spec_present(mod_name: str) -> bool:
+    try:
+        return importlib.util.find_spec(mod_name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def _is_truthy_config_val(val: Any) -> bool:
+    if val is None or val is False:
+        return False
+    if isinstance(val, (int, float)) and val == 0:
+        return False
+    return True
+
+
+def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None) -> str | None:
+    """Return a friendly 1-line speedup tip if a linear-attention/SSM/short-conv model lacks ``fla`` or ``causal_conv1d``."""
+    mem = (getattr(st, "memory", None) if st is not None else None) or {}
+    arch = (getattr(st, "arch", None) if st is not None else None) or {}
+    extra_rec_lt = frozenset(str(x).lower() for x in (mem.get("recurrent_layer_types") or ()))
+
+    def _is_rec_lt(lt: Any) -> bool:
+        s = str(lt).lower()
+        return s in extra_rec_lt or any(tok in s for tok in _RECURRENT_LAYER_TOKENS)
+
+    needs_fla = False
+    needs_cc1d = False
+
+    if isinstance(cfg_json, dict):
+        tc_key = arch.get("text_config")
+        if tc_key and isinstance(cfg_json.get(tc_key), dict):
+            tc = cfg_json[tc_key]
+        else:
+            tc = next(
+                (cfg_json[k] for k in ("text_config", "llm_config", "language_config") if isinstance(cfg_json.get(k), dict)),
+                cfg_json,
+            )
+        if isinstance(tc, dict):
+            ltypes = tc.get("layer_types")
+            if isinstance(ltypes, list) and any(_is_rec_lt(lt) for lt in ltypes):
+                needs_fla = needs_cc1d = True
+            if any(tc.get(k) is not None for k in (*_LINEAR_ATTN_KEYS, *_SSM_KEYS)):
+                needs_fla = needs_cc1d = True
+            for k, v in tc.items():
+                kl = str(k).lower()
+                if not _is_truthy_config_val(v):
+                    continue
+                if any(tok in kl for tok in _RECURRENT_KEY_TOKENS):
+                    needs_fla = needs_cc1d = True
+                if kl in _CONV1D_KEYS:
+                    needs_cc1d = True
+
+    if st is not None:
+        arch_lt = arch.get("layer_types") or {}
+        if any(_is_rec_lt(k) for k in arch_lt) or extra_rec_lt:
+            needs_fla = needs_cc1d = True
+        if arch.get("conv_mask"):
+            needs_cc1d = True
+
+    if not needs_fla and not needs_cc1d:
+        return None
+    missing: list[str] = []
+    if needs_fla and not _module_spec_present("fla"):
+        missing.append("flash-linear-attention")
+    if needs_cc1d and not _module_spec_present("causal_conv1d"):
+        missing.append("causal-conv1d")
+    if not missing:
+        return None
+    missing_str = " and ".join(missing)
+    if needs_fla:
+        return (
+            f"Tip: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers and optional fast-kernel "
+            f"package(s) ({missing_str}) are not installed — PyTorch fallback works but is significantly slower; "
+            f"installing `pip install flash-linear-attention causal-conv1d` speeds up linear-attention calibration "
+            f"~5-6x and cuts VRAM ~45%."
+        )
+    return (
+        f"Tip: this model uses causal 1D short-convolution / SSM layers and optional fast-kernel package "
+        f"({missing_str}) is not installed — PyTorch fallback works but is slower; "
+        f"installing `pip install causal-conv1d` speeds up calibration and evaluation."
+    )
 
 
 def format_duration(seconds: float) -> str:
@@ -126,7 +238,7 @@ def format_preflight_summary(
     smi_gpus: dict[str, tuple[int, tuple[int, int]]] | None = None,
     expert_source: str = "auto",
     offload_experts: str = "auto",
-    pack_mode: str = "single-doc",
+    pack_mode: str = "pack",
     stream_wave_size: str = "auto",
     clean_shard: str = "auto",
     shm_root: Path = Path("/dev/shm"),

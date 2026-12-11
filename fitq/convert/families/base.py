@@ -33,6 +33,8 @@ from fitq.convert.families._common import (
 )
 from fitq.convert.settings import DEFAULT_FP32_LEAVES, SettingsError, discover_hf_classes, for_model
 
+_EXPERT_MMAP_LOGGED_KEYS: set[tuple[int, int]] = set()
+
 
 class FamilyAdapter(ABC):
     """Canonical lifecycle contract for every FITQ model family."""
@@ -434,9 +436,16 @@ class FamilyAdapter(ABC):
                 if k in mm_sel and k[len(p) :] in raw and torch.is_tensor(raw[k[len(p) :]])
             ]
             if mm_hit:
-                mapped_b = sum(raw[r].numel() * raw[r].element_size() for r in mm_hit)
-                log_fn = getattr(self, "offload_log", None) or (lambda m: print(m, flush=True))
-                log_fn(f"expert-source mmap: layer {l}: mapped {len(mm_hit)} expert tensors, {mapped_b / 2**30:.2f} GiB")
+                custom_log = getattr(self, "offload_log", None)
+                log_key = (os.getpid(), id(custom_log) if custom_log is not None else 0)
+                if log_key not in _EXPERT_MMAP_LOGGED_KEYS:
+                    _EXPERT_MMAP_LOGGED_KEYS.add(log_key)
+                    mapped_b = sum(raw[r].numel() * raw[r].element_size() for r in mm_hit)
+                    log_fn = custom_log or (lambda m: print(m, flush=True))
+                    log_fn(
+                        f"expert-source mmap: active ({len(mm_hit)} expert tensors, "
+                        f"{mapped_b / 2**30:.2f} GiB/layer shared via OS page cache)"
+                    )
         return raw
 
     @abstractmethod

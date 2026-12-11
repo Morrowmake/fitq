@@ -1737,9 +1737,17 @@ def resolve_stream_wave_size(
     est_live_slots_per_stream: int,
     total_streams: int,
     has_history: bool,
+    num_shards: int = 1,
 ) -> int:
-    """Resolve ``--stream-wave-size`` (``'auto'`` or positive int) for bounded-RAM wave propagation."""
+    """Resolve ``--stream-wave-size`` (``'auto'`` or positive int) for bounded-RAM wave propagation.
+
+    Divides ``stream_ram_cap_bytes`` by ``num_shards`` (default ``1``) and sizes waves from
+    the per-shard RAM budget (clamped to ``[2, total_streams]``) so multi-GPU 64-128 GiB hosts
+    stay memory-bounded with zero spill while high-RAM servers finish in 1-2 fast sweeps.
+    """
     is_auto = stream_wave_size is None or (isinstance(stream_wave_size, str) and stream_wave_size.strip().lower() == "auto")
+    if isinstance(num_shards, bool) or int(num_shards) < 1:
+        raise AutoSensitivityError(f"num_shards must be a positive integer, got {num_shards!r}")
     if not is_auto:
         if isinstance(stream_wave_size, bool):
             raise AutoSensitivityError(f"--stream-wave-size must be 'auto' or a positive integer, got {stream_wave_size!r}")
@@ -1754,12 +1762,12 @@ def resolve_stream_wave_size(
     if tot_s <= 1:
         return max(1, tot_s)
     per_stream_bytes = max(1, int(est_live_slots_per_stream)) * max(1, int(slot_bytes))
-    cap_b = max(0, int(stream_ram_cap_bytes))
-    # Tiny synthetic tensors (< 64 MiB total AND within RAM cap) stay single-wave to avoid pointless layer rebuilds.
-    if tot_s * per_stream_bytes <= min(cap_b, 64 << 20):
+    per_shard_cap_b = max(0, int(stream_ram_cap_bytes)) // int(num_shards)
+    # Tiny synthetic tensors (< 64 MiB total AND within per-shard RAM cap) stay single-wave.
+    if tot_s * per_stream_bytes <= min(per_shard_cap_b, 64 << 20):
         return tot_s
-    hi = 8 if has_history else 16
-    return max(2, min(hi, int(cap_b // per_stream_bytes)))
+    fit = int(per_shard_cap_b // per_stream_bytes)
+    return max(2, min(tot_s, fit))
 
 
 def enumerate_layer_stream_items(

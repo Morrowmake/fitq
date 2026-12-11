@@ -1533,9 +1533,11 @@ def run_auto_sensitivity(
             max(2, max((sum(1 for k_i in range(a_i + 2) if last_use.get(k_i, -1) > a_i) + 1) for a_i in range(len(sched))) if sched else 2)
             if has_history else 1
         )
+        eff_shards = cs_num if clean_shard else num_shards
         W_wave = resolve_stream_wave_size(
-            stream_wave_size, stream_ram_cap_bytes=stream_ram_cap_bytes, slot_bytes=slot_bytes,
-            est_live_slots_per_stream=est_live_slots, total_streams=total_planned_streams, has_history=has_history,
+            stream_wave_size, stream_ram_cap_bytes=stream_ram_cap_bytes * eff_shards, slot_bytes=slot_bytes,
+            est_live_slots_per_stream=est_live_slots, total_streams=total_planned_streams,
+            has_history=has_history, num_shards=eff_shards,
         )
         waves, _ = (([], 0) if clean_only else plan_stream_waves(
             origin_layers, by_layer, my_anchor_layers=my_anchor_layers, my_direct_uids=my_direct_uids,
