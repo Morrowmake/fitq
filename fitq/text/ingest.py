@@ -863,6 +863,7 @@ def _pack_single_bucket(
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
     bucket_sd: str | None = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack one homogeneous bucket (category or sub-domain) into ``seq_len`` rows with aligned ``kl_mask``."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
@@ -890,7 +891,8 @@ def _pack_single_bucket(
             if need_tokens is not None and tot_tok >= need_tokens + seq_len:
                 break
         rows, masks, _ = pack_stream_docs_guarded(
-            docs_stream, seq_len, eos_id, tok, max_rows=cap, think_guard_fn=window_truncates_inside_think
+            docs_stream, seq_len, eos_id, tok, max_rows=cap, think_guard_fn=window_truncates_inside_think,
+            conv_seam_width=conv_seam_width,
         )
         return rows, masks, [False] * len(rows), [(bucket_sd, None)] * len(rows), [seq_len] * len(rows)
 
@@ -1028,7 +1030,8 @@ def _pack_single_bucket(
         sl_stitched: dict[str, list[RowRec]] = {}
         for k in strat_keys:
             sl_rows, sl_masks, sl_left = pack_stream_docs_guarded(
-                fb_docs_by_sl[k], seq_len, eos_id, tok, max_rows=per_sl_cap, think_guard_fn=window_truncates_inside_think
+                fb_docs_by_sl[k], seq_len, eos_id, tok, max_rows=per_sl_cap, think_guard_fn=window_truncates_inside_think,
+                conv_seam_width=conv_seam_width,
             )
             sl_val = k if k else None
             sl_stitched[k] = [
@@ -1058,7 +1061,8 @@ def _pack_single_bucket(
     if (cap is None or len(rows) < cap) and fallback_docs:
         need_fb = None if cap is None else (cap - len(rows))
         fb_rows, fb_masks, _ = pack_stream_docs_guarded(
-            fallback_docs, seq_len, eos_id, tok, max_rows=need_fb, think_guard_fn=window_truncates_inside_think
+            fallback_docs, seq_len, eos_id, tok, max_rows=need_fb, think_guard_fn=window_truncates_inside_think,
+            conv_seam_width=conv_seam_width,
         )
         for r_fb, m_fb in zip(fb_rows, fb_masks):
             rows.append(r_fb)
@@ -1093,6 +1097,7 @@ def _pack_category_rows_with_masks(
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack documents of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
@@ -1107,6 +1112,7 @@ def _pack_category_rows_with_masks(
             texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
             prefer_unbroken=prefer_unbroken, no_stitch=no_stitch, pack_mode=pack_mode,
             sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, bucket_sd=single_sd,
+            conv_seam_width=conv_seam_width,
         )
 
     assert sub_domains is not None
@@ -1136,6 +1142,7 @@ def _pack_category_rows_with_masks(
             sub_domains=[sub_domains[i] for i in idxs],
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
             bucket_sd=(k if k else None),
+            conv_seam_width=conv_seam_width,
         )
 
     packed_sd = {k: _pack_sd(k, init_cap) for k in sd_keys}
@@ -1377,6 +1384,8 @@ def ingest_calibration_text(
         pad_src_sha = _sha256_file(pad_src)
 
     # Signature for resumable cache hit (includes tokenizer identity so switching models never reuses wrong tokens)
+    from fitq.text.schema import detect_conv_seam_width
+    seam_w = detect_conv_seam_width(model_path, default=1)
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload: dict[str, Any] = {
         "format": INGEST_FORMAT,
@@ -1394,6 +1403,8 @@ def ingest_calibration_text(
         "pad_coverage_from_default": bool(pad_coverage_from_default),
         "pad_source_sha256": pad_src_sha,
     }
+    if seam_w > 1 and not is_single_doc:
+        sig_payload["conv_seam_width"] = int(seam_w)
     if is_single_doc:
         sig_payload["target_tokens"] = int(target_tokens) if target_tokens is not None else None
         sig_payload["max_rows"] = int(max_rows) if max_rows is not None else None
@@ -1477,6 +1488,7 @@ def ingest_calibration_text(
             sub_langs=by_cat_sub_langs[cat],
             sub_domains=by_cat_sub_domains[cat],
             chat_docs=by_cat_docs[cat],
+            conv_seam_width=seam_w,
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
@@ -1639,6 +1651,7 @@ def ingest_calibration_text(
                     sub_langs=pad_by_cat_sl[p_cat],
                     sub_domains=pad_by_cat_sd[p_cat],
                     chat_docs=pad_by_cat_docs[p_cat],
+                    conv_seam_width=seam_w,
                 )
                 deduped_rows: list[PackedRow] = []
                 for idx_r, r in enumerate(p_rows):

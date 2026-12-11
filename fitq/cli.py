@@ -5,6 +5,7 @@
 Usage:
     fitq plan [args...]             Preview size, VRAM, KV cache, and bit breakdown (no GPU)
     fitq self-calib [args...]       Generate on-policy calibration text via an OpenAI-compatible API
+    fitq calib-build [args...]      Build model-adaptive calibration contracts & gated corpora
     fitq quantize [args...]         End-to-end FITQ quantization (single or multi-GPU)
     fitq eval [args...]             Measure KL divergence, top-1 match, and perplexity vs. original
     fitq eval-compare A B [args...] Paired statistical comparison of two fitq eval JSON reports
@@ -52,6 +53,8 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.plan", rest)
     if cmd == "self-calib":
         return _dispatch_module("fitq.text.self_calib", rest)
+    if cmd == "calib-build":
+        return _dispatch_module("fitq.text.calib_build", rest)
     if cmd == "quantize":
         return _dispatch_module("fitq.quantize", rest)
     if cmd == "eval":
