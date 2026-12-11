@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fitq"
-version = "1.0.2"
+version = "1.0.3"
 description = "FITQ weight-compression format, CUDA trellis converter, sensitivity-aware bit allocator, and verifier"
 readme = "README.md"
 license = {text = "Apache-2.0"}
@@ -56,6 +56,8 @@ include = [
 [tool.setuptools.package-data]
 "fitq.format" = ["models/*.json", "specs/*.json"]
 "fitq.convert" = ["enc/*.cu", "enc/*.cuh", "enc/metal/*.metal", "enc/metal/*.mm"]
+"fitq.convert.enc" = ["*.cu", "*.cuh"]
+"fitq.convert.enc.metal" = ["*.metal", "*.mm"]
 "fitq.budget" = ["presets/*.json"]
 "fitq.text" = ["*.jsonl.gz", "*.json", "*.md"]
 

@@ -3,6 +3,34 @@
 All notable changes to the `fitq` converter and tooling are documented here.
 The **FITQ binary format (`FORMAT.md` v1.0)** remains frozen and 100% backward-compatible across all `1.0.x` releases.
 
+## [1.0.3] — 2026-12-11
+
+> **Binary format unchanged & 0-bit exact on default calibration:** Every `.fitq` checkpoint created by `1.0.3` conforms to frozen `FORMAT.md` v1.0 and is 100% compatible with existing FITQ decoders, `fitq verify`, and serving engines. Default calibration packing (`--pack-mode pack`) and 1-turn `fitq self-calib` (`--turns 1`) are preserved unchanged from `1.0.2`, so every speed, memory, disk, and evaluation optimization in `1.0.3` is **0-bit identical** to `1.0.2` on the same calibration input.
+
+### Performance & Hardware Backends (0-Bit Exact)
+- **Faster CUDA quantization across datacenter & consumer GPUs:** Fixed a `syav_fused` duplicate-overflow retry bug (`1.50×–5.65×` faster on `t2` tiles), added fused 1-sync row-major 16×16 LDLQ + direct decoded output (`out_dec`), lifted legacy `O(B)` batch chunking, and fixed `99 KiB` shared-memory occupancy on consumer GPUs (`RTX 3090/4090/5090`: `6.25×` less register spilling, `2×` higher SM occupancy).
+  - **Consumer GPU (`RTX 3090`, `sm_86`, 0-bit exact):** **`1.82×–4.38×`** faster `t2`, **`1.24×–1.28×`** faster `t3p5`, and **`1.17×–1.19×`** faster `t4`/`t5`/`t6`.
+  - **Real MoE layer (`Qwen3.8-Flash-Next` Layer 0):** **`1.32×`** faster full layer (`1.42×` faster MoE experts) with identical `model.fitq` SHA-256 across `210/210` records.
+- **Native Apple Silicon Metal (MPS) encoder (PR `#12`, thanks [`@jeberly`](https://github.com/jeberly) / `bot.dev Labs`):** Added bit-exact Metal trellis encoder backend (`pip install -e ".[mps]"`) across all 7 codes (`t2..t6`) using safe IEEE-754 math, full workspace buffer release (`clear_workspace()`), and checked-in CUDA-golden state parity tests.
+
+### Host RAM, VRAM, Disk & 16K Evaluation Efficiency
+- **Automatic memory-mapped offloaded experts (`--expert-source auto|mmap|copy`, PR `#20`, thanks [`@0xSandberg`](https://github.com/0xSandberg)):** Enabled automatically on POSIX whenever routed experts are offloaded — eliminates per-process private RAM duplication (`-100%` private expert RSS, shifting offloaded experts to the shared OS page cache, verified 0-bit exact on real `Qwen4-35B-A3B` Layer 0).
+- **`3.8×` lower sensitivity host RAM & zero clean-pass SSD wear:** Added wave-batched stream propagation with per-shard host-RAM wave sizing (`171+ GiB → 45.1 GiB` peak private RAM on 2-GPU `Qwen4-35B-A3B`, `0` SSD spill, `0` swap) plus multi-GPU row-sharded `--clean-only` with automatic `/dev/shm` staging (`44.3 GB → 0 GB` SSD writes, `0` leftover files) and accurate looped-model `/dev/shm` size estimation.
+- **`6.1×` lower evaluation RAM & `16K` long-context fix:** Dropped redundant CPU `orig_cache`, sharded loop cache budgets across GPUs, added chunked-Q attention for eager/MLA families (`Inkling-2-Mini` 2-GPU `fitq eval` host RAM **`91.4 GiB → 15.01 GiB`**, `84/84` docs including all `12×16K` with `0` OOMs and **`2.40×` faster** wall time, 0-bit exact), and raised the adaptive `hout` host-RAM cap (`25% → 55%`).
+- **16 GB consumer GPU conversion fixes (PRs `#13` & `#14`, thanks [`@needmorevram`](https://github.com/needmorevram)):** Automatic 16 GB sensitivity clamping, `--calib-bs`, wide FP64 host offload, and generic per-batch `int8row` embeddings.
+- **Looped-model online Hessian accumulation & RAM-disk streams:** Earlier loop passes accumulate directly into packed symmetric FP64 Hessians and immediately drop raw pass spills; parity streams auto-route to `/dev/shm` when RAM headroom allows; upfront low-disk warning before Layer 0.
+
+### Compatibility & Opt-In Calibration Enhancements
+- **Compatibility bug fixes (PR `#21`, thanks [`@radbrad86`](https://github.com/radbrad86)):** Fixed `transformers >= 5.27` `indexer_mask` `block_topk` crash on Qwen4 and replaced invalid `'medium'` reasoning effort with `'high'` + `resolve_effort_map()`.
+- **Opt-in single-document calibration packing (`--pack-mode single-doc`):** Available alongside the default `--pack-mode pack` for causal right-padded 1-doc/row packing (`0` stitched rows) with exact `valid_mask` enforcement across sensitivity, `H_out`, and Hessian capture.
+- **Opt-in mixed 1-turn / 2-turn self-calibration (`fitq self-calib --turns 2`):** Available alongside the default `--turns 1` to leave long replies (`>= 1,600` tokens) single-turn while automatically extending shorter replies with domain-matched follow-ups or simulated tool observations, including 40 native-language follow-ups across all 10 bundled languages (`ar, zh, es, ja, fr, de, ru, ko, pt, hi`) and `< 32`-token stub rejection.
+
+### User Experience Polish
+- **Zero-flag smart defaults:** Auto `mmap` offloaded experts, dynamic per-shard wave-batched sensitivity, and automatic `/dev/shm` clean-cache staging.
+- **5-line Pre-Flight Summary Card** before Stage 0 (model, estimated `.fitq` size, detected GPUs/RAM/disk, active modes, and upfront disk space check).
+- **Friendly 1-line fast-kernel speedup tip** covering both `flash-linear-attention` and `causal-conv1d` via generic config-key detection (`conv_kernel`, `d_conv`, `linear_attn`, `gated_delta`, `mamba`, recurrent layer types, and short-conv masks).
+- **Live rolling ETA + RAM/disk progress readout** during sensitivity, `hout`, and conversion stages, single-line per-process `expert-source mmap` logging, and clean `Ctrl-C` (`SIGINT`/`SIGTERM`) `/dev/shm` cleanup with a clear resume hint.
+
 ## [1.0.2] — 2026-12-11
 
 > **Binary format unchanged:** Every `.fitq` checkpoint created by `1.0.2` conforms to frozen `FORMAT.md` v1.0 and is 100% compatible with existing FITQ decoders, `fitq verify`, and serving engines.
