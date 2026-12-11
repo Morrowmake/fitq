@@ -43,6 +43,8 @@ def main():
                    help="within-layer MoE expert CPU offload: auto (default) | always | never")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N",
                    help="experts per GPU transfer chunk when --offload-experts is active")
+    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
+                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views into checkpoint files)")
     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
@@ -68,6 +70,7 @@ def main():
         settings=a.model_settings,
         offload_experts=a.offload_experts,
         offload_expert_chunk=a.offload_expert_chunk,
+        expert_source=a.expert_source,
     )
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())

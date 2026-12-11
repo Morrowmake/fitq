@@ -796,10 +796,19 @@ class WorkerCoordinator:
                     else:
                         raise
             if calls is not None:
+                prior_etap = prior_etap_apps = None
+                if l >= 0 and (self.capd / f"{name}.etap.json").is_file():
+                    em = json.loads((self.capd / f"{name}.etap.json").read_text())
+                    if em.get("sig") != self.sig:
+                        raise RuntimeError(f"{name}.etap.json: signature mismatch")
+                    prior_etap = Path(em["etap_dir"])
+                    prior_etap_apps = list(em["apps"])
                 self.log(f"{who}: {name}, {len(open_)} open expert chunks")
                 with self.clock.phase("rounding"):
                     round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
-                                  chunks=store, shared_down_hout=shared_dn_hout)
+                                  chunks=store, shared_down_hout=shared_dn_hout,
+                                  prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                                  prior_etap_apps=prior_etap_apps)
                 del exb, calls, shared_dn_hout
                 did = True
         if blk is not None and not (self.a.worker and l >= 0 and blk is self._cache["layer"]):

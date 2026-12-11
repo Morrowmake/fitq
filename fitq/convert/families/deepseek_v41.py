@@ -611,6 +611,7 @@ class DeepSeekV41Arch(FamilyAdapter):
     """DeepSeek-V4.1-Flash streaming adapter (packs 4-stream HC + pre_mix + shared KV/indexer into carry width W)."""
 
     CODE_PATH = "deepseek_v41"
+    expert_source_mmap_ok = False   # read_layer restacks / dequantizes per-expert checkpoint tensors
     _FP32_PARAMS = FP32_PARAMS = frozenset({
         "attn.attn_sink", "ffn.gate.bias", "ffn.gate.bias_vl",
         "hc_attn_fn", "hc_ffn_fn", "hc_attn_base", "hc_ffn_base", "hc_attn_scale", "hc_ffn_scale",

@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import gc
+import hashlib
+import json
 import os
 import platform
 import shutil
@@ -32,10 +34,192 @@ from fitq.format.container import (
 from fitq.format.records import ExactTensor
 
 DELETE_AS_WRITTEN_FREE_RATIO = 1.25
+PREFLIGHT_LOW_DISK_RATIO = 2.1
+SHM_STREAMS_HEADROOM_BYTES = 8 << 30       # 8 GiB free headroom on /dev/shm
+SHM_STREAMS_RAM_HEADROOM_BYTES = 16 << 30  # 16 GiB host RAM headroom above 2-parity streams
+SHM_STREAMS_PREFIX = "fitq-streams-"
 
 
 class InsufficientDiskError(RuntimeError):
     """Raised before writing model.fitq when free disk space is below the safety threshold without --low-disk."""
+
+
+def resolve_auto_stream_roots(
+    *,
+    stream_dirs: str | None,
+    tdir: Path,
+    work: Path,
+    sig: str,
+    est_stream_bytes: int,
+    keep_work: bool = False,
+    is_worker: bool = False,
+    resumed: bool = False,
+    log=print,
+    shm_root: Path | None = None,
+    shm_free_override: int | None = None,
+    avail_ram_override: int | None = None,
+) -> tuple[dict[int, Path], Path | None]:
+    """Resolve 2-parity stream directories, auto-routing to ``/dev/shm/fitq-streams-<hash>`` when safe headroom fits.
+
+    - Explicit ``--stream-dirs`` always wins.
+    - Existing ``<tdir>/streams/placement.json`` (resume or joining ``--worker``) or existing ``*.h[01].bin`` files on
+      disk are preserved verbatim so crash-resume never switches drives mid-run.
+    - ``--keep-work``, ``FITQ_SHM_STREAMS=0|off|false``, small/missing ``/dev/shm``, or insufficient host RAM
+      seamlessly fall back to ``<tdir>/streams``.
+    """
+    from fitq.convert.runner import available_host_ram_bytes
+    from fitq.convert.runtime.workers import PLACEMENT, stream_roots
+
+    if stream_dirs is not None:
+        return stream_roots(stream_dirs, tdir), None
+    rec = Path(tdir) / "streams" / PLACEMENT
+    if rec.is_file():
+        have = json.loads(rec.read_text())
+        r0, r1 = Path(have["h0"]), Path(have["h1"])
+        auto_dir = r0 if (r0 == r1 and r0.name.startswith(SHM_STREAMS_PREFIX)) else None
+        return {0: r0, 1: r1}, auto_dir
+    disk_dir = Path(tdir) / "streams"
+    if disk_dir.is_dir() and any(disk_dir.glob("*.h[01].bin")):
+        return stream_roots(None, tdir), None
+    if is_worker or keep_work or resumed or int(est_stream_bytes) <= 0:
+        return stream_roots(None, tdir), None
+    env_flag = os.environ.get("FITQ_SHM_STREAMS", "auto").strip().lower()
+    if env_flag in ("0", "off", "false", "no"):
+        return stream_roots(None, tdir), None
+    shm_base = Path("/dev/shm") if shm_root is None else Path(shm_root)
+    if not (shm_base.is_dir() and os.access(shm_base, os.W_OK | os.X_OK)):
+        return stream_roots(None, tdir), None
+    try:
+        shm_free = int(shm_free_override) if shm_free_override is not None else int(shutil.disk_usage(shm_base).free)
+    except OSError:
+        return stream_roots(None, tdir), None
+    two_par = int(2 * int(est_stream_bytes))
+    if shm_free < two_par + SHM_STREAMS_HEADROOM_BYTES:
+        return stream_roots(None, tdir), None
+    avail_ram = int(avail_ram_override) if avail_ram_override is not None else available_host_ram_bytes()
+    if avail_ram is not None and avail_ram < two_par + SHM_STREAMS_RAM_HEADROOM_BYTES:
+        return stream_roots(None, tdir), None
+    tag = hashlib.sha256(f"{Path(work).resolve()}:{sig}".encode()).hexdigest()[:16]
+    shm_dir = shm_base / f"{SHM_STREAMS_PREFIX}{tag}"
+    shm_dir.mkdir(parents=True, exist_ok=True)
+    log(
+        f"streams: auto-routing 2-parity hidden states ({two_par / (1 << 30):.2f} GiB) to {shm_dir} "
+        f"(/dev/shm free {shm_free / (1 << 30):.1f} GiB)"
+    )
+    return {0: shm_dir, 1: shm_dir}, shm_dir
+
+
+def cleanup_auto_shm_streams(shm_dir: Path | None, streams: dict | None = None, *, keep: bool = False) -> None:
+    """Close stream mmaps and remove an auto-routed ``/dev/shm/fitq-streams-*`` directory (used by atexit)."""
+    if keep or shm_dir is None:
+        return
+    if streams:
+        for st_obj in list(streams.values()):
+            if hasattr(st_obj, "h") and isinstance(st_obj.h, dict):
+                st_obj.h.clear()
+        streams.clear()
+        gc.collect()
+    p = Path(shm_dir)
+    if p.name.startswith(SHM_STREAMS_PREFIX) and p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+
+
+def estimate_planned_fitq_bytes(arch, st, choice, *, prot=None) -> int:
+    """Fast header-only estimate of planned ``model.fitq`` size in bytes (reuses ``prot.file_bytes`` when present)."""
+    if prot is not None and getattr(prot, "file_bytes", 0):
+        return int(prot.file_bytes)
+    bpw = float(getattr(choice, "bits_per_weight", 4.0))
+    total = 0
+    for k in arch.ck.map:
+        info = arch.ck.info(k)
+        n = 1
+        for s in (info.get("shape") or ()):
+            n *= int(s)
+        _role, kind = st.classify(k)
+        if kind == "exact":
+            dt = str(info.get("dtype", "BF16"))
+            eb = 4 if dt in ("F32", "I32") else (8 if dt in ("F64", "I64") else (1 if dt in ("U8", "I8", "BOOL") else 2))
+            total += n * eb
+        else:
+            total += int(n * (bpw / 8.0) * 1.04)
+    return int(total)
+
+
+def preflight_disk_advisory(
+    *,
+    work: Path,
+    folder: Path,
+    planned_bytes: int,
+    low_disk: bool,
+    keep_work: bool = False,
+    partial: bool = False,
+    record_to: str | None = None,
+    scratch_bytes: int = 0,
+    free_bytes_override: int | None = None,
+    same_fs_override: bool | None = None,
+    existing_layers_override: int | None = None,
+) -> str | None:
+    """Upfront disk headroom check before Layer 0: returns a loud WARNING advising ``--low-disk`` when tight, else None."""
+    if low_disk or partial or record_to or int(planned_bytes) <= 0:
+        return None
+    out_probe = Path(folder)
+    while not out_probe.exists() and out_probe != out_probe.parent:
+        out_probe = out_probe.parent
+    work_probe = Path(work)
+    while not work_probe.exists() and work_probe != work_probe.parent:
+        work_probe = work_probe.parent
+    if same_fs_override is not None:
+        same_fs = bool(same_fs_override)
+    else:
+        try:
+            same_fs = (os.stat(work_probe).st_dev == os.stat(out_probe).st_dev)
+        except OSError:
+            same_fs = True
+    if free_bytes_override is not None:
+        free_bytes = int(free_bytes_override)
+    else:
+        try:
+            free_bytes = int(shutil.disk_usage(out_probe).free)
+        except OSError:
+            return None
+    existing_layers = (
+        int(existing_layers_override)
+        if existing_layers_override is not None
+        else _dir_bytes(Path(work) / "layers")
+    )
+    planned = int(planned_bytes)
+    scratch = max(0, int(scratch_bytes))
+    if same_fs:
+        need = max(
+            int(PREFLIGHT_LOW_DISK_RATIO * planned),
+            int(DELETE_AS_WRITTEN_FREE_RATIO * planned) + scratch,
+        )
+        if free_bytes + existing_layers >= need:
+            return None
+        action = (
+            "Move --work to another drive or free disk space before continuing."
+            if keep_work
+            else "Pass --low-disk now, move --work to another drive, or free disk space before continuing."
+        )
+        return (
+            f"WARNING: tight free disk space on target filesystem before Layer 0: "
+            f"{free_bytes / 1e9:.2f} GB free vs ~{planned / 1e9:.2f} GB planned {WEIGHTS_NAME} "
+            f"(~{need / 1e9:.2f} GB recommended without --low-disk"
+            + (f", incl. ~{scratch / 1e9:.2f} GB scratch" if scratch > 0 else "")
+            + ").\n"
+            f"WARNING: Final assembly requires >= {DELETE_AS_WRITTEN_FREE_RATIO:.2f}x planned size free "
+            f"alongside work/layers/*.pt and will refuse after conversion unless space is freed or --low-disk is set.\n"
+            f"WARNING: {action}"
+        )
+    need_out = int(DELETE_AS_WRITTEN_FREE_RATIO * planned)
+    if free_bytes >= need_out:
+        return None
+    return (
+        f"WARNING: tight free disk space on output filesystem before Layer 0: "
+        f"{free_bytes / 1e9:.2f} GB free vs ~{planned / 1e9:.2f} GB planned {WEIGHTS_NAME} "
+        f"(~{need_out / 1e9:.2f} GB needed with {DELETE_AS_WRITTEN_FREE_RATIO:.2f}x margin). "
+        f"Free space on {out_probe} before continuing."
+    )
 
 
 def prune_internal_hout_file(
@@ -192,17 +376,34 @@ def _reclaim_pre_assembly_scratch(
         gc.collect()
 
     sdir = tdir / "streams"
+    auto_shm_dirs: set[Path] = set()
+    placement_p = sdir / "placement.json"
+    if placement_p.is_file():
+        try:
+            have_p = json.loads(placement_p.read_text())
+            for pv in have_p.values():
+                pp = Path(pv)
+                if pp.name.startswith(SHM_STREAMS_PREFIX):
+                    auto_shm_dirs.add(pp)
+        except (OSError, ValueError, TypeError):
+            pass
     stream_reclaimed = 0
     if sdir.is_dir() and not _path_overlaps(sdir, protected):
         stream_reclaimed += _dir_bytes(sdir)
         shutil.rmtree(sdir, ignore_errors=True)
     for sf in extra_stream_files:
+        if sf.parent.name.startswith(SHM_STREAMS_PREFIX):
+            auto_shm_dirs.add(sf.parent)
         if sf.is_file() and not _path_overlaps(sf, protected):
             stream_reclaimed += _dir_bytes(sf)
             try:
                 sf.unlink(missing_ok=True)
             except OSError:
                 pass
+    for adir in auto_shm_dirs:
+        if adir.is_dir() and not _path_overlaps(adir, protected):
+            stream_reclaimed += _dir_bytes(adir)
+            shutil.rmtree(adir, ignore_errors=True)
     if stream_reclaimed > 0:
         reclaimed += stream_reclaimed
         removed_labels.append("streams")

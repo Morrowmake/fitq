@@ -29,6 +29,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.hout_plan import (
     BLK,
     BUILDER,
@@ -262,8 +263,8 @@ def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, c
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             h_c = _apply_expert_gate(ex, _gmm(hidden_states.index_select(0, tok[s0:s1]), gu_c.transpose(-2, -1), offs_c))
             y_all[s0:s1] = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * wts[s0:s1, None]
@@ -310,8 +311,8 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             x_c = hidden_states.index_select(0, tok[s0:s1]).detach().requires_grad_(need_x)
             w_c = wts[s0:s1].detach().requires_grad_(need_w)
@@ -522,7 +523,11 @@ class _ExpertStats:
             for e in range(self.E):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 != s1:
-                    _accum_expert(e, tok[s0:s1], wts[s0:s1], ex.gate_up_proj[e], ex.down_proj[e])
+                    _accum_expert(
+                        e, tok[s0:s1], wts[s0:s1],
+                        expert_to_device(ex.gate_up_proj[e], x.device),
+                        expert_to_device(ex.down_proj[e], x.device),
+                    )
             return
         from fitq.convert.arch import _offload_chunk_size
         chunk, dev = _offload_chunk_size(ex, self.E), x.device
@@ -530,8 +535,8 @@ class _ExpertStats:
             c1 = min(self.E, c0 + chunk)
             if offs_all[c0] == offs_all[c1]:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             for e in range(c0, c1):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 != s1:
@@ -1643,6 +1648,8 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--stop-file", default=None, help="with --follow: stop cleanly when this file exists")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="experts per GPU transfer chunk")
+    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
+                   help="how offloaded routed experts are held in host RAM: copy (default) | mmap (read-only views into checkpoint files)")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     a = p.parse_args(argv)
@@ -1711,7 +1718,8 @@ def _main_impl(argv=None) -> int:
         kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
     arch = load_arch(a.model, a.device, settings=a.model_settings,
-                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk)
+                     offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+                     expert_source=a.expert_source)
     arch.offload_log = log
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"

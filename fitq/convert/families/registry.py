@@ -102,6 +102,7 @@ def load_arch(
     *,
     offload_experts: str = "auto",
     offload_expert_chunk: int | None = None,
+    expert_source: str = "copy",
     tap_chunk: int | None = None,
 ) -> Any:
     """Instantiate the model source for ``path`` using ``settings.architecture.code_path``."""
@@ -121,5 +122,10 @@ def load_arch(
         mod, cls_name = CODE_PATHS[cp]
         cls_obj = getattr(importlib.import_module(mod), cls_name)
     arch = cls_obj(path, device=device, dtype=dtype, settings=st)
-    arch.configure_expert_offload(mode=offload_experts, chunk_size=offload_expert_chunk, tap_chunk=tap_chunk)
+    arch.configure_expert_offload(
+        mode=offload_experts,
+        chunk_size=offload_expert_chunk,
+        source=expert_source,
+        tap_chunk=tap_chunk,
+    )
     return arch
