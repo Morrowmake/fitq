@@ -81,9 +81,14 @@ def calibrate_chunk(arch, model, a: int, streams: dict, par: int, bs: int, moe_c
     def run(st, with_hooks: bool):
         for i in range(0, st.N, bs):
             rows = slice(i, min(st.N, i + bs))
+            vm_b = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
             x = arch.embed(st.ids[rows]) if a == 0 else st.h[par][rows].to(arch.dev)
             for hk in hooks:
+                hk.valid_mask = vm_b
                 hk.reset_call()
+            for r in recs:
+                if r is not None:
+                    r.valid_mask = vm_b
             model(inputs_embeds=x, use_cache=False)
             st.h[out_par][rows] = last["y"].cpu()
 

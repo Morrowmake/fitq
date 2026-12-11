@@ -119,6 +119,7 @@ from fitq.convert.runner import (
     vram_budget_bytes as _vram_budget_bytes,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.sources import load_valid_mask as _load_valid_mask
 from fitq.text.kl_mask import (
     effective_window_thresholds as _effective_window_thresholds,
     infer_kl_mask_from_tokens as _infer_kl_mask_from_tokens,
@@ -189,7 +190,7 @@ def _resolve_route_rows(route_rows: int | str | None, *, base_rows: int, n_exper
 def _load_calib_tokens_stratified_plan(
     text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
     *, route_rows: int | None = None, model_dir: Path | str | None = None,
-    tokenizer: Any = None, return_kl_mask: bool = False,
+    tokenizer: Any = None, return_kl_mask: bool = False, return_valid_mask: bool = False,
 ):
     """Load stratified KL token IDs ``[B, S]`` plus strictly disjoint extra routing rows up to ``route_rows``.
 
@@ -227,9 +228,14 @@ def _load_calib_tokens_stratified_plan(
     raw_unb = man.get("row_is_unbroken") if isinstance(man, dict) else None
     raw_sds = man.get("row_sub_domains") if isinstance(man, dict) else None
 
+    full_valid_mask = _load_valid_mask(p if p.is_dir() else None, ids)
+    if full_valid_mask is not None and bool(full_valid_mask.all().item()):
+        full_valid_mask = None
     full_kl_mask, kl_mask_source = _load_or_infer_kl_mask(
         p if p.is_dir() else None, ids, model_dir=model_dir, tokenizer=tokenizer,
     )
+    if full_kl_mask is not None and full_valid_mask is not None:
+        full_kl_mask = (full_kl_mask & full_valid_mask).contiguous()
     seq = max(2, min(int(max_tokens), full_seq))
     min_pref, _ = _effective_window_thresholds(seq)
     kl_ok = (
@@ -251,11 +257,19 @@ def _load_calib_tokens_stratified_plan(
         sel_kl_mask: torch.Tensor | None = torch.stack(
             [full_kl_mask[i, st : st + seq] for i, st in zip(chosen, starts)], dim=0
         ).contiguous()
+        sel_valid_mask: torch.Tensor | None = (
+            torch.stack([full_valid_mask[i, st : st + seq] for i, st in zip(chosen, starts)], dim=0).contiguous()
+            if full_valid_mask is not None else None
+        )
     else:
         sel_ids = ids[chosen, :seq].contiguous()
         sel_kl_mask = full_kl_mask[chosen, :seq].contiguous() if full_kl_mask is not None else None
+        sel_valid_mask = full_valid_mask[chosen, :seq].contiguous() if full_valid_mask is not None else None
+    if sel_valid_mask is not None and bool(sel_valid_mask.all().item()):
+        sel_valid_mask = None
 
     extra_ids: torch.Tensor | None = None
+    extra_valid_mask: torch.Tensor | None = None
     extra_domains: list[str] = []
     extra_indices: list[int] = []
     target_route = int(route_rows) if route_rows is not None else len(chosen)
@@ -284,8 +298,15 @@ def _load_calib_tokens_stratified_plan(
             raise AutoSensitivityError("internal error: extra routing row indices overlap KL rows or contain duplicates")
         if extra_indices:
             extra_ids = ids[extra_indices, :seq].contiguous()
+            if full_valid_mask is not None:
+                evm = full_valid_mask[extra_indices, :seq].contiguous()
+                extra_valid_mask = None if bool(evm.all().item()) else evm
+    if return_kl_mask and return_valid_mask:
+        return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices, sel_kl_mask, kl_mask_source, sel_valid_mask, extra_valid_mask
     if return_kl_mask:
         return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices, sel_kl_mask, kl_mask_source
+    if return_valid_mask:
+        return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices, sel_valid_mask, extra_valid_mask
     return sel_ids, sel_domains, chosen, extra_ids, extra_domains, extra_indices
 
 
@@ -301,14 +322,14 @@ def _match_unit_params(layer_mod, layer_idx: int, layer_pfx: str, u: automap.All
 def _stream_kl_batched(
     arch, h_ref_norm_cpu: torch.Tensor, W_ref_dev: torch.Tensor, targets: list[torch.Tensor],
     dev: torch.device, dtype: torch.dtype, *, mode: str, chunk_tokens: int = DEFAULT_KL_CHUNK_TOKENS,
-    head_u=None, kl_mask: torch.Tensor | None = None,
+    head_u=None, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
 ) -> list[list[float]]:
     """Per-row KL for K perturbed hidden states (``mode='hidden'``) or head weights (``mode='head'``).
 
     When ``kl_mask`` (token-aligned ``bool[B, S]``) is provided, follows ``fitq/eval.py`` causal next-token
     alignment: hidden state ``h[r, t]`` predicts ``ids[r, t + 1]``, so position ``t in [0, S - 1)`` is scored
     iff ``kl_mask[r, t + 1]`` is True. Computes ``arch.logits`` ONLY on selected positions; rows with 0 True
-    prediction positions fall back safely to all ``S - 1`` positions (never dividing by zero).
+    prediction positions fall back safely to valid positions (never dividing by zero or scoring padded tokens).
     """
     K = len(targets)
     if K == 0:
@@ -316,18 +337,32 @@ def _stream_kl_batched(
     B, S = int(h_ref_norm_cpu.shape[0]), int(h_ref_norm_cpu.shape[1])
     if kl_mask is not None and (kl_mask.ndim != 2 or int(kl_mask.shape[0]) != B or int(kl_mask.shape[1]) != S):
         raise AutoSensitivityError(f"kl_mask shape {tuple(kl_mask.shape)} != expected {(B, S)}")
+    if valid_mask is not None and (valid_mask.ndim != 2 or int(valid_mask.shape[0]) != B or int(valid_mask.shape[1]) != S):
+        raise AutoSensitivityError(f"valid_mask shape {tuple(valid_mask.shape)} != expected {(B, S)}")
     step = max(1, int(chunk_tokens))
     accs = torch.zeros((B, K), dtype=torch.float64, device=dev)
     inv_s_list: list[float] = []
     for r in range(B):
-        if kl_mask is None:
+        if kl_mask is None and valid_mask is None:
             inv_s = 1.0 / float(max(1, S))
             slices: list[tuple[int, int] | torch.Tensor] = [(t0, min(S, t0 + step)) for t0 in range(0, S, step)]
-        else:
+        elif kl_mask is not None:
             pos_mask = kl_mask[r, 1:].bool() if S > 1 else kl_mask[r, :1].bool()
+            if valid_mask is not None:
+                pos_mask = pos_mask & (valid_mask[r, 1:].bool() if S > 1 else valid_mask[r, :1].bool())
             active_idx = torch.nonzero(pos_mask, as_tuple=False).squeeze(-1)
+            if active_idx.numel() == 0 and valid_mask is not None:
+                active_idx = torch.nonzero(valid_mask[r].bool(), as_tuple=False).squeeze(-1)
             if active_idx.numel() == 0:
                 active_idx = torch.arange(max(1, S - 1), dtype=torch.int64)
+            n_scored = int(active_idx.numel())
+            inv_s = 1.0 / float(n_scored)
+            slices = [active_idx[c0 : min(n_scored, c0 + step)] for c0 in range(0, n_scored, step)]
+        else:
+            assert valid_mask is not None
+            active_idx = torch.nonzero(valid_mask[r].bool(), as_tuple=False).squeeze(-1)
+            if active_idx.numel() == 0:
+                active_idx = torch.arange(max(1, S), dtype=torch.int64)
             n_scored = int(active_idx.numel())
             inv_s = 1.0 / float(n_scored)
             slices = [active_idx[c0 : min(n_scored, c0 + step)] for c0 in range(0, n_scored, step)]
@@ -374,6 +409,7 @@ def _accumulate_routed_energy_chunk(
     ex_mod: torch.nn.Module, kind: str, orig_w: torch.Tensor, x: torch.Tensor,
     top_k_index: torch.Tensor, top_k_weights: torch.Tensor, chunk_dom_ids: list[int],
     n_experts: int, e_acc: torch.Tensor, c_acc: torch.Tensor | None,
+    chunk_valid_mask: torch.Tensor | None = None,
 ) -> None:
     """Accumulate per-domain per-expert routed perturbation energy ``E_d[||g_e (y_{q,e} - y_{0,e})||^2]``."""
     W_gu_cur, W_dn_cur = getattr(ex_mod, "gate_up_proj", None), getattr(ex_mod, "down_proj", None)
@@ -391,6 +427,12 @@ def _accumulate_routed_energy_chunk(
     if T <= 0 or K <= 0 or T != int(x_flat.shape[0]) or (T % b_cur != 0):
         return
     tok_dom = torch.tensor(chunk_dom_ids, device=dev, dtype=torch.int64).repeat_interleave(T // b_cur)
+    if chunk_valid_mask is not None:
+        vm_flat = chunk_valid_mask.reshape(-1).to(device=dev, dtype=torch.bool)
+        if vm_flat.numel() == T:
+            x_eff, idx_flat, wts_flat, tok_dom = x_eff[vm_flat], idx_flat[vm_flat], wts_flat[vm_flat], tok_dom[vm_flat]
+            if int(x_eff.shape[0]) == 0:
+                return
     flat_e = idx_flat.reshape(-1).long()
     order = torch.argsort(flat_e, stable=True)
     cnt_list = torch.bincount(flat_e, minlength=n_experts).tolist()
@@ -669,19 +711,21 @@ def run_auto_sensitivity(
     is_adaptive_route = bool(is_moe and n_experts > 0 and _is_auto_route_rows(route_rows))
     resolved_route_rows = _resolve_route_rows(route_rows, base_rows=int(max_rows), n_experts=(n_experts if is_moe else 0), top_k=top_k)
     route_ceiling = auto_route_rows_ceiling(n_experts, top_k, base_rows=int(max_rows)) if is_adaptive_route else resolved_route_rows
-    ids, row_domains, _kl_idxs, all_extra_ids, all_extra_domains, _extra_idxs, kl_mask, kl_mask_source = _load_calib_tokens_stratified_plan(
+    ids, row_domains, _kl_idxs, all_extra_ids, all_extra_domains, _extra_idxs, kl_mask, kl_mask_source, valid_mask, all_extra_vm = _load_calib_tokens_stratified_plan(
         text_path, max_rows=max_rows, max_tokens=max_tokens,
         route_rows=(route_ceiling if (is_moe and n_experts > 0) else None),
-        model_dir=model_path, return_kl_mask=True,
+        model_dir=model_path, return_kl_mask=True, return_valid_mask=True,
     )
     B, S = int(ids.shape[0]), int(ids.shape[1])
     kl_mask_summary = _summarize_kl_mask(kl_mask, row_domains, S, source=kl_mask_source)
     init_extra_n = min(len(all_extra_domains), max(0, resolved_route_rows - B)) if all_extra_ids is not None else 0
     extra_route_ids = all_extra_ids[:init_extra_n] if (all_extra_ids is not None and init_extra_n > 0) else None
+    extra_route_vm = all_extra_vm[:init_extra_n] if (all_extra_vm is not None and init_extra_n > 0) else None
     extra_route_domains = all_extra_domains[:init_extra_n] if init_extra_n > 0 else []
     adapt_extra_ids = (all_extra_ids[init_extra_n:] if (is_adaptive_route and all_extra_ids is not None and len(all_extra_domains) > init_extra_n) else None)
+    adapt_extra_vm = (all_extra_vm[init_extra_n:] if (adapt_extra_ids is not None and all_extra_vm is not None) else None)
     adapt_extra_domains = all_extra_domains[init_extra_n:] if adapt_extra_ids is not None else []
-    del all_extra_ids
+    del all_extra_ids, all_extra_vm
     eff_route_rows = B + init_extra_n
     sig_route_rows: int | str = f"auto:{route_ceiling}" if is_adaptive_route else eff_route_rows
     dom_rows = _group_rows_by_domain(row_domains)
@@ -728,6 +772,7 @@ def run_auto_sensitivity(
         clean_sig = _clean_cache_sig(
             model_path, ids, domains, n_layers, sched, dtype, is_moe, n_experts,
             route_rows=sig_route_rows, sensitivity_mode=sensitivity_mode, seed=seed, kl_mask=kl_mask,
+            valid_mask=valid_mask,
         )
         clean_reader: _ReadOnlyCleanStore | None = None
         write_clean_cache = False
@@ -751,10 +796,13 @@ def run_auto_sensitivity(
             cs_e0 = (cs_idx * init_extra_n) // cs_num if init_extra_n > 0 else 0
             cs_e1 = ((cs_idx + 1) * init_extra_n) // cs_num if init_extra_n > 0 else 0
             ids, row_domains = ids[cs_r0:cs_r1], row_domains[cs_r0:cs_r1]
+            if valid_mask is not None:
+                valid_mask = valid_mask[cs_r0:cs_r1]
             B = int(ids.shape[0])
             extra_route_ids = extra_route_ids[cs_e0:cs_e1] if (extra_route_ids is not None and cs_e1 > cs_e0) else None
+            extra_route_vm = extra_route_vm[cs_e0:cs_e1] if (extra_route_vm is not None and cs_e1 > cs_e0) else None
             extra_route_domains = extra_route_domains[cs_e0:cs_e1] if cs_e1 > cs_e0 else []
-            adapt_extra_ids, adapt_extra_domains = None, []
+            adapt_extra_ids, adapt_extra_vm, adapt_extra_domains = None, None, []
             eff_b_for_bs = max(B, int(extra_route_ids.shape[0]) if extra_route_ids is not None else 1)
             row_bs = max(1, min(eff_b_for_bs, tok_target // max(1, S)))
 
@@ -791,14 +839,17 @@ def run_auto_sensitivity(
             layer_mod, l: int, hist_map: Any, app_idx: int, record_routes: bool = False,
             attn_memo: _AttnMemo | None = None, attn_mode: str = "off", *,
             tok_ids: torch.Tensor | None = None, tok_domains: list[str] | None = None,
+            tok_valid_mask: torch.Tensor | None = None,
             routed_energy_ctx: dict[str, Any] | None = None,
             iso_ref: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
             return_output: bool = True,
         ) -> torch.Tensor | None:
             cur_ids, cur_doms = (ids if tok_ids is None else tok_ids), (row_domains if tok_domains is None else tok_domains)
+            cur_vm = valid_mask if tok_ids is None else tok_valid_mask
             cur_B, out_chunks, hook_handles, n_chunks = int(cur_ids.shape[0]), [], [], 0
             rtap = RoutingTap(arch, layer_mod) if (record_routes and is_moe and n_experts > 0) else None
             re_chunk_dom_ids: list[int] = []
+            re_chunk_vm: list[torch.Tensor | None] = [None]
             if routed_energy_ctx is not None:
                 def _pre_re(_mod, args, kwargs):
                     xh, ti, tw = _extract_experts_inputs(args, kwargs)
@@ -806,6 +857,7 @@ def run_auto_sensitivity(
                         _accumulate_routed_energy_chunk(
                             routed_energy_ctx["ex_mod"], routed_energy_ctx["kind"], routed_energy_ctx["orig_w"],
                             xh, ti, tw, re_chunk_dom_ids, n_experts, routed_energy_ctx["e_acc"], routed_energy_ctx["c_acc"],
+                            chunk_valid_mask=re_chunk_vm[0],
                         )
                 hook_handles.append(routed_energy_ctx["ex_mod"].register_forward_pre_hook(_pre_re, with_kwargs=True))
             try:
@@ -813,10 +865,12 @@ def run_auto_sensitivity(
                     n_chunks += 1
                     r1 = min(cur_B, r0 + row_bs)
                     xb, idsb = _pack_input_chunk(hist_map, app_idx, r0, r1), cur_ids[r0:r1]
+                    vm_c = cur_vm[r0:r1] if cur_vm is not None else None
                     if rtap is not None:
                         rtap.reset_chunk()
                     if routed_energy_ctx is not None:
                         re_chunk_dom_ids[:] = [dom_to_idx[cur_doms[i]] for i in range(r0, r1)]
+                        re_chunk_vm[0] = vm_c
                     fn_run = lambda: _run_app(arch, layer_mod, l, xb, idsb, app_idx, is_looped)  # noqa: E731
                     if attn_memo is not None and attn_mode == "record" and attn_memo.can_record(app_idx):
                         yb = attn_memo.record_chunk(app_idx, c_idx, fn_run)
@@ -828,13 +882,16 @@ def run_auto_sensitivity(
                     if iso_ref is not None:
                         y0_src, y0_norm_d, iso_sq_buf = iso_ref
                         y0_c = y0_src[r0:r1] if _same_device(y0_src.device, yb_out.device) else y0_src[r0:r1].to(yb_out.device)
-                        iso_c = ((yb_out.float() - y0_c.float()).reshape(r1 - r0, -1).norm(dim=-1) / y0_norm_d[r0:r1]).double()
+                        diff = yb_out.float() - y0_c.float()
+                        if vm_c is not None and diff.ndim >= 3:
+                            diff = torch.where(vm_c.to(diff.device).unsqueeze(-1), diff, 0.0)
+                        iso_c = (diff.reshape(r1 - r0, -1).norm(dim=-1) / y0_norm_d[r0:r1]).double()
                         iso_sq_buf[r0:r1] += iso_c.pow(2)
-                        del y0_c, iso_c
+                        del y0_c, diff, iso_c
                     if return_output:
                         out_chunks.append(yb_out.detach().cpu())
                     if rtap is not None and need_clean_routes:
-                        rtap.accumulate(route_counts, l, cur_doms[r0:r1], n_experts)
+                        rtap.accumulate(route_counts, l, cur_doms[r0:r1], n_experts, valid_mask=vm_c)
                     del xb, yb, yb_out
                 if attn_memo is not None and attn_mode == "record":
                     attn_memo.finish_record(app_idx, n_chunks)
@@ -855,7 +912,7 @@ def run_auto_sensitivity(
                         lu[int(j)] = max(lu.get(int(j), -1), a_i)
             return lu
 
-        def _run_extra_routing_pass(ex_ids: torch.Tensor, ex_domains: list[str]) -> None:
+        def _run_extra_routing_pass(ex_ids: torch.Tensor, ex_domains: list[str], ex_vm: torch.Tensor | None = None) -> None:
             ex_B = int(ex_ids.shape[0])
             if ex_B <= 0 or not need_clean_routes:
                 return
@@ -882,6 +939,7 @@ def run_auto_sensitivity(
             for m0 in range(0, ex_B, macro_bs):
                 m1 = min(ex_B, m0 + macro_bs)
                 m_ids, m_doms = ex_ids[m0:m1], ex_domains[m0:m1]
+                m_vm = ex_vm[m0:m1] if ex_vm is not None else None
                 m_B = int(m_ids.shape[0])
                 h0 = torch.cat(
                     [
@@ -901,7 +959,7 @@ def run_auto_sensitivity(
                             with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
                                 y_c = _run_layer_batched(
                                     layer_mod, l, chunk_hist, app_idx, record_routes=True,
-                                    tok_ids=m_ids, tok_domains=m_doms,
+                                    tok_ids=m_ids, tok_domains=m_doms, tok_valid_mask=m_vm,
                                 )
                             del layer_mod
                         if ex_last_use.get(app_idx + 1, -1) > app_idx:
@@ -925,7 +983,10 @@ def run_auto_sensitivity(
             n_pool, cursor, batch_sz = int(adapt_extra_ids.shape[0]), 0, max(1, ADAPTIVE_ROUTE_BATCH_ROWS)
             while not should_stop and cursor < n_pool:
                 c1 = min(n_pool, cursor + batch_sz)
-                _run_extra_routing_pass(adapt_extra_ids[cursor:c1], adapt_extra_domains[cursor:c1])
+                _run_extra_routing_pass(
+                    adapt_extra_ids[cursor:c1], adapt_extra_domains[cursor:c1],
+                    adapt_extra_vm[cursor:c1] if adapt_extra_vm is not None else None,
+                )
                 eff_route_rows += (c1 - cursor)
                 cursor = c1
                 should_stop, st_info = stopper.update(route_counts)
@@ -947,7 +1008,10 @@ def run_auto_sensitivity(
                 raise AutoSensitivityError(
                     f"--route-only-slice {route_only_slice}: slice [{rs_r0}, {rs_r1}) exceeds adaptive routing pool ({pool_n} rows)"
                 )
-            _run_extra_routing_pass(adapt_extra_ids[rs_r0:rs_r1], adapt_extra_domains[rs_r0:rs_r1])
+            _run_extra_routing_pass(
+                adapt_extra_ids[rs_r0:rs_r1], adapt_extra_domains[rs_r0:rs_r1],
+                adapt_extra_vm[rs_r0:rs_r1] if adapt_extra_vm is not None else None,
+            )
             cache_path.mkdir(parents=True, exist_ok=True)
             rs_path = cache_path / f"clean_route_{rs_r0}_{rs_r1}.json"
             atomic_write_json(
@@ -1096,8 +1160,11 @@ def run_auto_sensitivity(
                     for r0 in range(0, B, row_bs):
                         r1 = min(B, r0 + row_bs)
                         c0 = y0_src[r0:r1] if _same_device(y0_src.device, dev) else y0_src[r0:r1].to(dev)
-                        n_vec[r0:r1] = c0.float().reshape(r1 - r0, -1).norm(dim=-1).clamp_min(1e-12)
-                        del c0
+                        c0_f = c0.float()
+                        if valid_mask is not None and c0_f.ndim >= 3:
+                            c0_f = torch.where(valid_mask[r0:r1].to(dev).unsqueeze(-1), c0_f, 0.0)
+                        n_vec[r0:r1] = c0_f.reshape(r1 - r0, -1).norm(dim=-1).clamp_min(1e-12)
+                        del c0, c0_f
                     y0_norms_dev[a_i] = n_vec
 
             hi_stats: dict[tuple[str, int, int], tuple[float, float, list[float] | None]] = {}
@@ -1406,7 +1473,7 @@ def run_auto_sensitivity(
             w_h = _ensure_head_dev()
             kl_batches = _stream_kl_batched(
                 arch, h_fn_cpu, w_h, [it[3] for it in items], dev, dtype,
-                mode="hidden", head_u=head_u, kl_mask=kl_mask,
+                mode="hidden", head_u=head_u, kl_mask=kl_mask, valid_mask=valid_mask,
             )
             for (pt, kind, key, _hn, also_submap), kl_rows in zip(items, kl_batches):
                 ps = probes[pt]
@@ -1582,7 +1649,8 @@ def run_auto_sensitivity(
                                 clean_entries_written[str(l + 1)] = _write_clean_step(f"h{l + 1:03d}.bin", h_out_cpu)
                             if h_extra_cpu is not None and extra_route_ids is not None:
                                 h_extra_cpu = _run_layer_batched(layer_mod, l, {l: h_extra_cpu}, l, record_routes=True,
-                                                                 tok_ids=extra_route_ids, tok_domains=extra_route_domains)
+                                                                 tok_ids=extra_route_ids, tok_domains=extra_route_domains,
+                                                                 tok_valid_mask=extra_route_vm)
                             for st_item in fused_streams:
                                 cur_h = streams.get_full(st_item[3], drop_cache=True)
                                 streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
@@ -1599,7 +1667,7 @@ def run_auto_sensitivity(
 
                 del h_extra_cpu
                 if defer_extra_routes and extra_route_ids is not None:
-                    _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+                    _run_extra_routing_pass(extra_route_ids, extra_route_domains, extra_route_vm)
                 h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache({len(sched): h_cur_cpu})
                 del h_cur_cpu
                 if early_ret is not None:
@@ -1638,7 +1706,7 @@ def run_auto_sensitivity(
                     _free_mem(dev)
                     _maybe_log_progress("clean_step", app_idx + 1, len(sched))
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
-                    _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+                    _run_extra_routing_pass(extra_route_ids, extra_route_domains, extra_route_vm)
             h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache(hist_store)
             if early_ret is not None:
                 return early_ret
@@ -1765,7 +1833,8 @@ def run_auto_sensitivity(
                 W_qs = [_rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
                         for b_h, off_h in ((6, 0), (8, 101))]
                 kl6_rows, kl8_rows = _stream_kl_batched(
-                    arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head", head_u=head_u, kl_mask=kl_mask,
+                    arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head", head_u=head_u,
+                    kl_mask=kl_mask, valid_mask=valid_mask,
                 )
                 del W_qs
             else:
@@ -1773,7 +1842,8 @@ def run_auto_sensitivity(
                 for b_h, off_h in ((6, 0), (8, 101)):
                     W_q = _rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
                     res_h.append(_stream_kl_batched(
-                        arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head", head_u=head_u, kl_mask=kl_mask,
+                        arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head", head_u=head_u,
+                        kl_mask=kl_mask, valid_mask=valid_mask,
                     )[0])
                     del W_q
                     _free_mem(dev)

@@ -36,9 +36,10 @@ class Stream:
     root: one directory for both parities, or {0: DIR0, 1: DIR1} (--stream-dirs). created[p]: the file of parity p
     was made (or resized) by this process, i.e. it held no earlier layer's rows."""
 
-    def __init__(self, root, name: str, ids: torch.Tensor, D: int, dtype):
+    def __init__(self, root, name: str, ids: torch.Tensor, D: int, dtype, *, valid_mask: torch.Tensor | None = None):
         self.roots = {p: Path(root[p] if isinstance(root, dict) else root) for p in (0, 1)}
         self.name, self.ids = name, ids
+        self.valid_mask = valid_mask
         shape = [ids.shape[0], ids.shape[1], D]
         self.nbytes = math.prod(shape) * torch.empty((), dtype=dtype).element_size()
         self.created = {p: not self.path(p).exists() or self.path(p).stat().st_size != self.nbytes for p in (0, 1)}

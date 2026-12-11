@@ -230,7 +230,7 @@ def main(argv=None):
     from fitq.format.hadamard import Rotations
     from fitq.convert.layer import LayerCtx, plan_expert_tap_chunks, round_dense, round_experts, shared_down_hout_from_dense
     from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
-    from fitq.convert.sources import HoutSource, InputError, load_coverage, load_text, ids_sha256
+    from fitq.convert.sources import HoutSource, InputError, load_coverage, load_text, load_valid_mask, ids_sha256
     # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
     stored = (PackedTensor, Plain8Tensor, Plain6Tensor, NVFP4Tensor, MXFP8Tensor)
     for k in FIXED:   # constants of the recipe, recorded with the options (no switch)
@@ -435,6 +435,20 @@ def main(argv=None):
         cov["rows_cap"] = extra
     elif a.coverage is not None:
         raise SystemExit("--coverage is for MoE models only")
+    valid_mask_all = load_valid_mask(a.text, ids, text) if a.text is not None else None
+    if valid_mask_all is not None and bool(valid_mask_all.all().item()):
+        valid_mask_all = None
+    base_vm = valid_mask_all[:calib_n].contiguous() if valid_mask_all is not None else None
+    pool_vm = None
+    if pool.shape[0]:
+        if a.coverage in ("auto", "legacy-tail"):
+            pool_vm = valid_mask_all[calib_n:calib_n + pool.shape[0]].contiguous() if valid_mask_all is not None else None
+        elif a.coverage and a.coverage != "none":
+            pvm = load_valid_mask(a.coverage, pool)
+            pool_vm = None if (pvm is None or bool(pvm.all().item())) else pvm
+    if base_vm is not None:
+        n_act, n_tot = int(base_vm.sum().item()), int(base_vm.numel())
+        log(f"valid_mask: {100.0 * n_act / max(1, n_tot):.1f}% active tokens ({n_act:,}/{n_tot:,}, padded {n_tot - n_act:,}) across {calib_n} base rows")
     rots = Rotations(a.seed, dev, a.rot_in_max, a.rot_out_max, tp_div=getattr(a, "tp_safe", 1), tp_spec=st.caps.tp_spec)
 
     # ---- signature of everything that determines the result (content hashes only: no machine path, SPEC Q9)
@@ -699,11 +713,11 @@ def main(argv=None):
             log=log,
         )
         check_placement(tdir, roots)
-        streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype)}
+        streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype, valid_mask=base_vm)}
         if pool.shape[0]:
-            streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype)
+            streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype, valid_mask=pool_vm)
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
-            streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype)
+            streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype, valid_mask=base_vm)
         if auto_shm_dir is not None and not a.worker:
             atexit.register(
                 lambda _d=auto_shm_dir: cleanup_auto_shm_streams(
@@ -847,6 +861,7 @@ def main(argv=None):
                 )
                 for i in range(0, st_base.N, a.calib_bs):
                     rows = slice(i, min(st_base.N, i + a.calib_bs))
+                    tap.valid_mask = st_base.valid_mask[rows] if getattr(st_base, "valid_mask", None) is not None else None
                     x = next(bit)[2] if bit is not None else arch.embed(st_base.ids[rows])
                     xt = next(cit)[2] if cit is not None else comp_input(l, par, rows)
                     tap.pair(lambda h: arch.run_layer(layer, l, h, st_base.ids[rows]), x, xt, run_t)
@@ -1524,12 +1539,17 @@ def main(argv=None):
                     )
                     for i in range(0, st.N, bs):
                         rows = slice(i, min(st.N, i + bs))
+                        vm_b = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
                         x, hx = (next(it)[2:] if it is not None else (arch.embed(st.ids[rows]), None))
                         if hooks is not None:
+                            hooks.valid_mask = vm_b
                             hooks.reset_call()
+                        if recd is not None:
+                            recd.valid_mask = vm_b
                         tap = utap.get("t")
                         with torch.no_grad():
                             if with_up and tap is not None:
+                                tap.valid_mask = vm_b
                                 tap.first()
                             y = arch.run_layer(layer, l, x, st.ids[rows], **app_kw)
                             if with_up:
@@ -1546,8 +1566,10 @@ def main(argv=None):
                                         else:
                                             tap_leaders = dict(hooks.leader)
                                         tap = utap["t"] = UpstreamTap(layer, tap_leaders)
+                                        tap.valid_mask = vm_b
                                         tap.pair(fwd, arch.embed(st.ids[rows]) if l == 0 else hx.to(dev), xt)
                                     else:
+                                        tap.valid_mask = vm_b
                                         tap.second(fwd, xt)
                                 finally:
                                     hooks.on = True
@@ -1767,7 +1789,12 @@ def main(argv=None):
         def run_m(st: Stream):
             for i in range(0, st.N, a.calib_bs):
                 rows = slice(i, min(st.N, i + a.calib_bs))
+                vm_raw = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
+                vm_mtp = (vm_raw[:, :-1] & vm_raw[:, 1:]) if (vm_raw is not None and vm_raw.shape[1] > 1) else vm_raw
+                hooks.valid_mask = vm_mtp
                 hooks.reset_call()
+                if recd is not None:
+                    recd.valid_mask = vm_mtp
                 with torch.no_grad():
                     arch.run_mtp(m, arch.mtp_input(st.h[par][rows].to(dev)), st.ids[rows].to(dev))
 

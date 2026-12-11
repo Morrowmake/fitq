@@ -1421,7 +1421,9 @@ def _clean_cache_sig(
     model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
     dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
     sensitivity_mode: str = "1pt-legacy", seed: int = 0, kl_mask: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
 ) -> dict[str, Any]:
+    from fitq.convert.sources import _mask_sha256
     from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256
 
     cfg_p = model_path / "config.json"
@@ -1438,6 +1440,8 @@ def _clean_cache_sig(
     }
     if kl_mask is not None:
         sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
+    if valid_mask is not None:
+        sig["valid_mask_sha256"] = _mask_sha256(valid_mask)
     if sensitivity_mode != "1pt-legacy":
         sig["sensitivity_mode"] = str(sensitivity_mode)
         sig["a8_seed"] = int(seed)

@@ -663,6 +663,8 @@ class RoutingTap:
         layer_idx: int,
         domains: list[str],
         n_experts: int,
+        *,
+        valid_mask: torch.Tensor | None = None,
     ) -> None:
         top_idx = self.last_indices()
         if top_idx is None:
@@ -670,8 +672,20 @@ class RoutingTap:
         b_cur = len(domains)
         if b_cur <= 0:
             return
-        top_idx_b = top_idx.reshape(b_cur, -1)
         l_key = str(layer_idx)
+        if valid_mask is not None:
+            seq_m = int(valid_mask.shape[1])
+            top_idx_3d = top_idx.reshape(b_cur, seq_m, -1)
+            for j, dom in enumerate(domains):
+                cnts = route_counts.setdefault(dom, {}).setdefault(l_key, [0] * n_experts)
+                row_idx = top_idx_3d[j][valid_mask[j].to(dtype=torch.bool, device=top_idx_3d.device)].reshape(-1)
+                if row_idx.numel() == 0:
+                    continue
+                bc = torch.bincount(row_idx.long(), minlength=n_experts)[:n_experts].tolist()
+                for e_i, v_i in enumerate(bc):
+                    cnts[e_i] += int(v_i)
+            return
+        top_idx_b = top_idx.reshape(b_cur, -1)
         for j, dom in enumerate(domains):
             cnts = route_counts.setdefault(dom, {}).setdefault(l_key, [0] * n_experts)
             bc = torch.bincount(top_idx_b[j].long(), minlength=n_experts)[:n_experts].tolist()

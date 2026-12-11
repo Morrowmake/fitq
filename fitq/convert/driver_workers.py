@@ -443,12 +443,17 @@ class CaptureShardCoordinator:
                         cit = iter(csrc) if csrc is not None else None
                         for i in range(r0, r1, bs):
                             rows = slice(i, min(r1, i + bs))
+                            vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
                             x, hx = (next(it)[2:] if it is not None else (self.arch.embed(st_s.ids[rows]), None))
                             if hooks is not None:
+                                hooks.valid_mask = vm_b
                                 hooks.reset_call()
+                            if recd is not None:
+                                recd.valid_mask = vm_b
                             clog.before()
                             tap = utap.get("t")
                             if up_this and tap is not None:
+                                tap.valid_mask = vm_b
                                 tap.first()
                             y = self.arch.run_layer(layer, l, x, st_s.ids[rows], **app_kw_s)
                             if up_this:
@@ -460,8 +465,10 @@ class CaptureShardCoordinator:
                                 try:
                                     if tap is None:
                                         tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader))
+                                        tap.valid_mask = vm_b
                                         tap.pair(fwd, self.arch.embed(st_s.ids[rows]) if l == 0 else hx.to(self.dev), xt)
                                     else:
+                                        tap.valid_mask = vm_b
                                         tap.second(fwd, xt)
                                 finally:
                                     hooks.on = True

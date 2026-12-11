@@ -62,8 +62,21 @@ class HessianHooks:
         # --position-weights (fitq.convert.posw): sqrt of the per-token weights of the current call, flattened in the input's
         # row order [batch * seq]; None = unweighted (the decided recipe, unchanged arithmetic)
         self.w: torch.Tensor | None = None
+        # Optional bool[B, S] (or [B*S]) valid-token mask for right-padded single-doc calibration; None = all valid
+        self.valid_mask: torch.Tensor | None = None
         self.on = True   # False: a forward call the statistics must not see (the fused correction pass on x~)
         self.handles = [m.register_forward_hook(self._hook(n)) for n, m in self.lin.items()]
+
+    def _resolve_valid_mask(self, x: torch.Tensor, X: torch.Tensor, name: str) -> torch.Tensor | None:
+        if self.valid_mask is None:
+            return None
+        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+        if vm.numel() == X.shape[0]:
+            return vm
+        k = X.shape[0] // max(vm.numel(), 1)
+        if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
+            return vm.repeat_interleave(k)
+        raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
 
     def _set(self, name: str, lead: str):
         if name in self._call or (name in self.leader and self.leader[name] != lead):
@@ -77,7 +90,13 @@ class HessianHooks:
             if not self.on:
                 return
             x = inp[0]
-            if x.dim() >= 3:
+            if self.valid_mask is not None:
+                n_act = int(self.valid_mask.reshape(-1).bool().sum().item())
+                if x.dim() >= 3:
+                    self._call_tok_3d = max(self._call_tok_3d, n_act)
+                elif x.dim() == 2:
+                    self._call_tok_2d = max(self._call_tok_2d, n_act)
+            elif x.dim() >= 3:
                 self._call_tok_3d = max(self._call_tok_3d, int(x.shape[0] * x.shape[1]))
             elif x.dim() == 2:
                 self._call_tok_2d = max(self._call_tok_2d, int(x.shape[0]))
@@ -87,16 +106,27 @@ class HessianHooks:
             self._seen.append((x, name))
             self._set(name, name)
             X = x.reshape(-1, x.shape[-1])
-            if self.w is not None:
-                w = self.w
-                if w.numel() != X.shape[0]:
-                    # several rows per token in token-major order (an input [B, S, k, d] whose first two dims are the
-                    # call's rows and positions, e.g. hyper-connection streams): every row of token t weighs w_t
-                    k = X.shape[0] // max(w.numel(), 1)
-                    if x.dim() < 3 or x.shape[0] * x.shape[1] != w.numel() or k * w.numel() != X.shape[0]:
-                        raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {w.numel()} position "
-                                           f"weights (a linear whose input is not rows of tokens)")
-                    w = w.repeat_interleave(k)
+            vm = self._resolve_valid_mask(x, X, name)
+            w = self.w
+            if w is not None and w.numel() != X.shape[0]:
+                # several rows per token in token-major order (an input [B, S, k, d] whose first two dims are the
+                # call's rows and positions, e.g. hyper-connection streams): every row of token t weighs w_t
+                k = X.shape[0] // max(w.numel(), 1)
+                if x.dim() < 3 or x.shape[0] * x.shape[1] != w.numel() or k * w.numel() != X.shape[0]:
+                    raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {w.numel()} position "
+                                       f"weights (a linear whose input is not rows of tokens)")
+                w = w.repeat_interleave(k)
+            if vm is not None:
+                vm_dev = vm.to(X.device)
+                X = X[vm_dev]
+                if w is not None:
+                    w = w[vm.to(w.device)]
+                if X.shape[0] == 0:
+                    if name not in self.H:
+                        self.H[name] = torch.zeros((x.shape[-1], x.shape[-1]), dtype=torch.float64, device=x.device)
+                        self.n[name] = 0
+                    return
+            if w is not None:
                 X = X.float() * w.to(X.device, torch.float32)[:, None]
             from fitq.convert.syrk import syrk_gram
 
@@ -131,7 +161,7 @@ class HessianHooks:
 
         out_H = {}
         for k, v in self.H.items():
-            h64 = v / self.n[k]
+            h64 = v / max(1, self.n[k])
             h32 = h64.float()
             out_H[k] = (h32 if is_gram_psd(h32, 1e-3) else h64).cpu()
         return {"H": out_H, "leader": dict(self.leader), "n": dict(self.n), "n_tok": self.total_tokens()}
@@ -211,6 +241,7 @@ class UpstreamTap:
         self.C: dict[str, torch.Tensor] = {}
         self.N: dict[str, torch.Tensor] = {}
         self.n: dict[str, int] = {}
+        self.valid_mask: torch.Tensor | None = None
 
     @property
     def mode(self) -> str | None:
@@ -218,7 +249,17 @@ class UpstreamTap:
 
     def _hook(self, name):
         def f(mod, inp):
-            X = inp[0].reshape(-1, inp[0].shape[-1])
+            x = inp[0]
+            X = x.reshape(-1, x.shape[-1])
+            if self.valid_mask is not None:
+                vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+                if vm.numel() != X.shape[0]:
+                    k = X.shape[0] // max(vm.numel(), 1)
+                    if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
+                        vm = vm.repeat_interleave(k)
+                    else:
+                        raise RuntimeError(f"UpstreamTap: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+                X = X[vm.to(X.device)]
             if self._state == _TapState.PASS_X:
                 if name in self.X:
                     raise RuntimeError(f"UpstreamTap: {name} ran twice in one call")
@@ -229,6 +270,10 @@ class UpstreamTap:
             if self._state != _TapState.PASS_XT:
                 raise RuntimeError(f"UpstreamTap: {name} ran outside a pass (state={self._state.value!r})")
             X0 = self.X.pop(name)
+            if X.shape[0] == 0:
+                if self._allow_stop and not self.X:
+                    raise _StopForward()
+                return
             E = (X.float() - X0.float()).to(X.dtype)
             Et = E.T.contiguous()
             if name not in self.C:
@@ -314,7 +359,7 @@ class UpstreamTap:
         self._state = _TapState.REMOVED
 
     def result(self) -> dict:
-        return {k: {"C": (self.C[k] / self.n[k]).float().cpu(), "N": (self.N[k] / self.n[k]).float().cpu()}
+        return {k: {"C": (self.C[k] / max(1, self.n[k])).float().cpu(), "N": (self.N[k] / max(1, self.n[k])).float().cpu()}
                 for k in self.C}
 
 
@@ -333,6 +378,7 @@ class ExpertRecorder:
     def __init__(self, ex, inputs: bool = True, spill: Path | None = None):
         self.ex, self.calls = ex, ([] if spill is None else SpilledCalls(spill))
         self.w: torch.Tensor | None = None
+        self.valid_mask: torch.Tensor | None = None
         E = ex.gate_up_proj.shape[0]
         self.counts, self.ntok, self.stop_at = torch.zeros(E, dtype=torch.long), 0, None
         self.per_call: list[torch.Tensor] = []
@@ -341,19 +387,36 @@ class ExpertRecorder:
 
         def f(hidden_states, top_k_index, top_k_weights, *args, **kw):
             if self.on and (self.stop_at is None or int(self.counts.min()) < self.stop_at):
-                idx = top_k_index.detach().to(torch.int32).cpu()
-                if not inputs:
-                    call, src = (None, idx, None), (None, top_k_index, None)
-                elif self.w is None:
-                    call = (hidden_states.detach().cpu(), idx, top_k_weights.detach().cpu())
-                    src = (hidden_states, top_k_index, top_k_weights)
-                else:
-                    if self.w.numel() != hidden_states.shape[0]:
+                hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
+                if self.valid_mask is not None:
+                    vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+                    if vm.numel() != hidden_states.shape[0]:
                         raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
-                                           f"{self.w.numel()} position weights")
-                    call = (hidden_states.detach().cpu(), idx, top_k_weights.detach().cpu(),
-                            self.w.detach().to(torch.float32).cpu())
-                    src = (hidden_states, top_k_index, top_k_weights, self.w)
+                                           f"{vm.numel()} valid_mask entries")
+                    vm_dev = vm.to(hidden_states.device)
+                    hs_use = hidden_states[vm_dev]
+                    idx_use = top_k_index[vm_dev]
+                    wt_use = top_k_weights[vm_dev]
+                    if w_use is not None:
+                        if w_use.numel() != hidden_states.shape[0]:
+                            raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
+                                               f"{w_use.numel()} position weights")
+                        w_use = w_use[vm.to(w_use.device)]
+                    if hs_use.shape[0] == 0:
+                        return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
+                idx = idx_use.detach().to(torch.int32).cpu()
+                if not inputs:
+                    call, src = (None, idx, None), (None, idx_use, None)
+                elif w_use is None:
+                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu())
+                    src = (hs_use, idx_use, wt_use)
+                else:
+                    if w_use.numel() != hs_use.shape[0]:
+                        raise RuntimeError(f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
+                                           f"{w_use.numel()} position weights")
+                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu(),
+                            w_use.detach().to(torch.float32).cpu())
+                    src = (hs_use, idx_use, wt_use, w_use)
                 if isinstance(self.calls, SpilledCalls):
                     # a host copy of its own (a card's tensors): the shard is written behind the forward; an element
                     # that IS the caller's tensor (a CPU run) is written at once, before the caller can change it
@@ -364,7 +427,7 @@ class ExpertRecorder:
                 n_e = torch.bincount(idx.reshape(-1).long(), minlength=E)[:E]
                 self.per_call.append(n_e)
                 self.counts += n_e
-                self.ntok += hidden_states.shape[0]
+                self.ntok += hs_use.shape[0]
             return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
 
         self._fwd = fwd
@@ -684,7 +747,19 @@ class ExpertTap:
         return tok_all, w_all, counts, offs
 
     @torch.no_grad()
-    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None):
+    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None):
+        if valid_mask is not None:
+            vm = valid_mask.reshape(-1).to(dtype=torch.bool)
+            if vm.numel() != x.shape[0]:
+                raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {vm.numel()} valid_mask entries")
+            vm_dev = vm.to(x.device)
+            x = x[vm_dev]
+            top_k_index = top_k_index[vm_dev]
+            top_k_weights = top_k_weights[vm_dev]
+            if pw is not None:
+                pw = pw[vm.to(pw.device)]
+            if x.shape[0] == 0:
+                return
         if (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("ExpertTap: calls with and without position weights mixed")
         if pw is not None:
