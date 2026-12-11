@@ -1241,3 +1241,48 @@ def select_hout_row_chunk(
     if free_bytes is None:
         return "off"
     return "off" if free_bytes >= 2 * est_bytes else "auto"
+
+
+def estimate_sens_clean_cache_bytes(
+    model_dir: Path | str,
+    *,
+    max_rows: int = 32,
+    max_tokens: int = 1024,
+) -> int | None:
+    """Estimate FP32 byte size of ``auto_sensitivity`` shared ``clean_cache`` from ``config.json`` (no CUDA/weights)."""
+    import json
+
+    cfg_p = Path(model_dir) / "config.json"
+    if not cfg_p.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    hidden = tc.get("hidden_size") or cfg.get("hidden_size")
+    n_layers = tc.get("num_hidden_layers") or cfg.get("num_hidden_layers")
+    if not (isinstance(hidden, int) and hidden > 0 and isinstance(n_layers, int) and n_layers > 0):
+        return None
+    n_apps = int(n_layers)
+    loop_count = tc.get("loop_count") or cfg.get("loop_count") or 1
+    loop_start = tc.get("loop_start") if tc.get("loop_start") is not None else cfg.get("loop_start")
+    loop_end = tc.get("loop_end") if tc.get("loop_end") is not None else cfg.get("loop_end")
+    if isinstance(loop_count, int) and loop_count > 1:
+        if isinstance(loop_start, int) and isinstance(loop_end, int) and loop_end > loop_start:
+            n_apps = int(n_layers) + (loop_count - 1) * (loop_end - loop_start)
+        else:
+            n_apps = int(n_layers) * loop_count
+    hc_mult = 1
+    for hk in ("hc_count", "hc_mult", "hyper_connection_expansion_rate", "mhc_n"):
+        v = tc.get(hk) if tc.get(hk) is not None else cfg.get(hk)
+        if isinstance(v, int) and not isinstance(v, bool) and v >= 1:
+            hc_mult = int(v)
+            break
+    # h000 .. h{n_apps} (width D * hc_mult for non-looped, D for looped/history) + h_final_norm (width D) in FP32 (4 B/elem).
+    eff_width = int(hidden) * (1 if n_apps > int(n_layers) else hc_mult)
+    rows_toks_4 = max(1, int(max_rows)) * max(1, int(max_tokens)) * 4
+    return (int(n_apps + 1) * eff_width + int(hidden)) * rows_toks_4
+
