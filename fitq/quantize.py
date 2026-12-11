@@ -759,10 +759,24 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 eff_extra_cov = eff_calib_rows
         else:
             eff_extra_cov = 0
+        from fitq.text.schema import resolve_calib_profile
+        raw_profile = getattr(a, "calib_profile", None)
+        prof_weights: dict[str, float] | None = None
+        if raw_profile is not None:
+            try:
+                prof_weights = resolve_calib_profile(raw_profile)
+            except ValueError as exc:
+                raise QuantizeError(str(exc)) from None
+            if a.domain_weights is not None and str(raw_profile).strip().lower() != "default":
+                raise QuantizeError("--calib-profile cannot be combined with explicit --domain-weights")
         eff_domain_weights = (
             a.domain_weights
             if a.domain_weights is not None
-            else (dict(text_ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS) if used_bundled_default else None)
+            else (
+                prof_weights
+                if prof_weights is not None
+                else (dict(text_ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS) if used_bundled_default else None)
+            )
         )
         eff_text_specs = list(a.text) if a.text else [parsed_text[0][1]]
         ingest_meta = {
@@ -1066,6 +1080,9 @@ def parser() -> argparse.ArgumentParser:
                         help="Sequence length per packed calibration row: 'auto' (>= 4096 on QSA sparse models, 2048 otherwise) or integer >= 16 (default: auto)")
     g_exec.add_argument("--domain-weights", default=None, metavar="CAT=W,...",
                         help="Optional category weights for plain text ingestion (e.g. code=0.6,chat=0.4)")
+    g_exec.add_argument("--calib-profile", default=None,
+                        choices=["default", "coding-agent", "reasoning-stem", "long-context", "general", "creative"],
+                        help="Named 7-domain calibration weight preset (default: canonical v4 weights)")
     g_exec.add_argument("--no-stitch", action="store_true",
                         help="Refuse to concatenate short documents across row boundaries during text ingestion "
                              "(recommended for hybrid linear-attention/SSM models)")

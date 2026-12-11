@@ -859,6 +859,24 @@ def _doc_kl_mask(doc: StructuredDoc | None, rendered: str, ids: list[int], tok: 
     return build_token_kl_mask_from_spans(len(ids), spans)
 
 
+def _append_stitched(
+    stream: list[int],
+    mask: list[bool],
+    tok_ids: list[int],
+    doc_mask: list[bool],
+    eos_id: int,
+    seam_width: int = 1,
+) -> None:
+    """Append a document to a stitched fallback stream, masking ``conv1d`` seam tokens across boundaries."""
+    if stream and seam_width > 1:
+        k = min(int(seam_width) - 1, len(doc_mask))
+        doc_mask = [False] * k + list(doc_mask[k:])
+    stream.extend(tok_ids)
+    stream.append(eos_id)
+    mask.extend(doc_mask)
+    mask.append(False)
+
+
 def _pack_single_bucket(
     texts: list[str],
     tok: Any,
@@ -874,6 +892,7 @@ def _pack_single_bucket(
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
     bucket_sd: str | None = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]]]:
     """Pack one homogeneous bucket (category or sub-domain) into ``seq_len`` rows with aligned ``kl_mask``."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
@@ -891,10 +910,7 @@ def _pack_single_bucket(
                 if not ids:
                     continue
                 cdoc = chat_docs[doc_idx] if (chat_docs is not None and doc_idx < len(chat_docs)) else None
-                stream.extend(ids)
-                stream.append(eos_id)
-                m_stream.extend(_doc_kl_mask(cdoc, txt, ids, tok))
-                m_stream.append(False)
+                _append_stitched(stream, m_stream, ids, _doc_kl_mask(cdoc, txt, ids, tok), eos_id, conv_seam_width)
                 if need_tokens is not None and len(stream) >= need_tokens:
                     break
             if need_tokens is not None and len(stream) >= need_tokens:
@@ -960,28 +976,16 @@ def _pack_single_bucket(
                         if strat_keys is not None:
                             st_s, st_m = fb_by_sl[sl_key]
                             if per_sl_tok_need is None or len(st_s) < per_sl_tok_need:
-                                st_s.extend(rem_tok)
-                                st_s.append(eos_id)
-                                st_m.extend(rem_m)
-                                st_m.append(False)
+                                _append_stitched(st_s, st_m, rem_tok, rem_m, eos_id, conv_seam_width)
                         elif need_tokens is None or len(fallback_stream) < need_tokens:
-                            fallback_stream.extend(rem_tok)
-                            fallback_stream.append(eos_id)
-                            fallback_mask.extend(rem_m)
-                            fallback_mask.append(False)
+                            _append_stitched(fallback_stream, fallback_mask, rem_tok, rem_m, eos_id, conv_seam_width)
             elif not no_stitch:
                 if strat_keys is not None:
                     st_s, st_m = fb_by_sl[sl_key]
                     if per_sl_tok_need is None or len(st_s) < per_sl_tok_need:
-                        st_s.extend(ids)
-                        st_s.append(eos_id)
-                        st_m.extend(dmask)
-                        st_m.append(False)
+                        _append_stitched(st_s, st_m, ids, dmask, eos_id, conv_seam_width)
                 elif need_tokens is None or len(fallback_stream) < need_tokens:
-                    fallback_stream.extend(ids)
-                    fallback_stream.append(eos_id)
-                    fallback_mask.extend(dmask)
-                    fallback_mask.append(False)
+                    _append_stitched(fallback_stream, fallback_mask, ids, dmask, eos_id, conv_seam_width)
         if strat_keys is None:
             if cap is not None and len(first_unbroken) >= cap:
                 break
@@ -1094,6 +1098,7 @@ def _pack_category_rows_with_masks(
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]]]:
     """Pack documents of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
@@ -1108,6 +1113,7 @@ def _pack_category_rows_with_masks(
             texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
             prefer_unbroken=prefer_unbroken, no_stitch=no_stitch,
             sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, bucket_sd=single_sd,
+            conv_seam_width=conv_seam_width,
         )
 
     assert sub_domains is not None
@@ -1136,6 +1142,7 @@ def _pack_category_rows_with_masks(
             sub_domains=[sub_domains[i] for i in idxs],
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
             bucket_sd=(k if k else None),
+            conv_seam_width=conv_seam_width,
         )
 
     packed_sd = {k: _pack_sd(k, init_cap) for k in sd_keys}
@@ -1431,6 +1438,8 @@ def ingest_calibration_text(
     cat_chars = {c: sum(len(t) for t in ts) for c, ts in by_cat.items()}
     tot_chars = max(1, sum(cat_chars.values()))
     rng = random.Random(seed)
+    from fitq.text.schema import detect_conv_seam_width
+    seam_w = detect_conv_seam_width(model_path, default=1)
     PackedRow = tuple[list[int], list[bool], bool, str | None, str | None]
     packed_by_cat: dict[str, list[PackedRow]] = {}
     any_capped_unweighted = False
@@ -1452,6 +1461,7 @@ def ingest_calibration_text(
             sub_langs=by_cat_sub_langs[cat],
             sub_domains=by_cat_sub_domains[cat],
             chat_docs=by_cat_docs[cat],
+            conv_seam_width=seam_w,
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True

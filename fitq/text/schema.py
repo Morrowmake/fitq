@@ -474,3 +474,118 @@ def recommended_seq_len(model_dir_or_cfg: Path | str | dict[str, Any] | None, *,
     while cand <= s_sparse:
         cand *= 2
     return max(cand, s_sparse + 1)
+
+
+def _read_model_cfg_dict(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> dict[str, Any] | None:
+    if model_dir_or_cfg is None:
+        return None
+    if isinstance(model_dir_or_cfg, dict):
+        return model_dir_or_cfg
+    p = Path(model_dir_or_cfg)
+    cfg_path = p / "config.json" if p.is_dir() else p
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def detect_ssm_or_linear_attention(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> tuple[bool, list[str]]:
+    """Detect whether a model configures recurrent SSM / Gated DeltaNet / linear-attention layers."""
+    cfg = _read_model_cfg_dict(model_dir_or_cfg)
+    if cfg is None:
+        return False, []
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    reasons: list[str] = []
+    mt = str(cfg.get("model_type") or tc.get("model_type") or "").lower()
+    if any(tok in mt for tok in ("mamba", "jamba", "rwkv", "qwen3_5", "qwen4", "gla", "deltanet", "hybrid")):
+        reasons.append(f"model_type={mt}")
+    lts = tc.get("layer_types") or cfg.get("layer_types") or ()
+    if any(any(tok in str(lt).lower() for tok in ("linear_attention", "mamba", "ssm", "deltanet", "recurrent")) for lt in lts):
+        reasons.append("layer_types:linear_attention/ssm")
+    for k in ("linear_conv_kernel_dim", "conv_kernel_size", "d_conv", "ple_conv_kernel_size"):
+        v = tc.get(k, cfg.get(k))
+        if isinstance(v, int) and v > 1:
+            reasons.append(f"{k}={v}")
+    return bool(reasons), reasons
+
+
+def detect_conv_seam_width(model_dir_or_cfg: Path | str | dict[str, Any] | None, *, default: int = 1) -> int:
+    """Return ``conv1d`` seam width ``k`` for SSM/GDN/linear-attention models (e.g. 4 on Qwen4), else ``default`` (1)."""
+    is_ssm, _ = detect_ssm_or_linear_attention(model_dir_or_cfg)
+    if not is_ssm:
+        return max(1, int(default))
+    cfg = _read_model_cfg_dict(model_dir_or_cfg) or {}
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    ks: list[int] = []
+    for k in ("linear_conv_kernel_dim", "conv_kernel_size", "d_conv", "ple_conv_kernel_size"):
+        v = tc.get(k, cfg.get(k))
+        if isinstance(v, int) and v > 1:
+            ks.append(int(v))
+    return max(ks) if ks else 4
+
+
+# Named 7-domain calibration corpus profiles mapped onto CANONICAL_V4_DOMAINS with >=0.05 non-gutting floors.
+CALIB_PROFILES_V4: dict[str, dict[str, float]] = {
+    "default": dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS),
+    "coding-agent": {
+        "code": 0.30,
+        "agentic": 0.28,
+        "long_context": 0.12,
+        "structured": 0.10,
+        "stem": 0.08,
+        "chat": 0.07,
+        "multilingual": 0.05,
+    },
+    "reasoning-stem": {
+        "stem": 0.32,
+        "code": 0.22,
+        "agentic": 0.14,
+        "long_context": 0.10,
+        "structured": 0.08,
+        "chat": 0.08,
+        "multilingual": 0.06,
+    },
+    "long-context": {
+        "long_context": 0.32,
+        "agentic": 0.18,
+        "code": 0.14,
+        "stem": 0.10,
+        "chat": 0.10,
+        "structured": 0.08,
+        "multilingual": 0.08,
+    },
+    "general": {
+        "chat": 0.26,
+        "multilingual": 0.18,
+        "agentic": 0.14,
+        "code": 0.12,
+        "stem": 0.12,
+        "long_context": 0.10,
+        "structured": 0.08,
+    },
+    "creative": {
+        "chat": 0.34,
+        "multilingual": 0.18,
+        "long_context": 0.16,
+        "agentic": 0.10,
+        "code": 0.08,
+        "stem": 0.07,
+        "structured": 0.07,
+    },
+}
+
+
+def resolve_calib_profile(name: str | None) -> dict[str, float] | None:
+    """Resolve a named ``--calib-profile`` preset into a 7-domain calibration weight dict (or None if omitted)."""
+    if name is None:
+        return None
+    key = str(name).strip().lower().replace("_", "-")
+    if not key:
+        return None
+    if key not in CALIB_PROFILES_V4:
+        valid = ", ".join(sorted(CALIB_PROFILES_V4))
+        raise ValueError(f"unknown --calib-profile {name!r}; expected one of: {valid}")
+    return dict(CALIB_PROFILES_V4[key])
