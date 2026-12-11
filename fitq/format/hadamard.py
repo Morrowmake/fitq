@@ -22,6 +22,91 @@ if TYPE_CHECKING:
     import torch
 
 _HCACHE: dict = {}
+_XOR_CACHE: dict = {}
+
+
+def _xor_index(b: int, device) -> "torch.Tensor":
+    import torch
+    key = (int(b), str(device))
+    idx = _XOR_CACHE.get(key)
+    if idx is None:
+        r = torch.arange(int(b), dtype=torch.long, device=device)
+        idx = r[:, None] ^ r[None, :]
+        _XOR_CACHE[key] = idx
+    return idx
+
+
+def fwht_1d(x: "torch.Tensor", *, normalize: bool = False) -> "torch.Tensor":
+    """Iterative butterfly Walsh-Hadamard transform along the last power-of-two dimension.
+
+    With ``normalize=False``, applies the unnormalized Sylvester matrix ``S_b``; with
+    ``normalize=True``, applies the orthonormal matrix ``H_b = S_b / sqrt(b)``, matching
+    ``hadamard_matrix(b)`` up to floating-point associativity.
+    """
+    import torch
+    n = int(x.shape[-1])
+    if n <= 0 or (n & (n - 1)) != 0:
+        raise ValueError(f"fwht_1d requires power-of-two length, got {n}")
+    y = x.clone()
+    if n == 1:
+        return y
+    lead = x.shape[:-1]
+    h = 1
+    while h < n:
+        y2 = y.reshape(*lead, n // (2 * h), 2, h)
+        a = y2[..., 0, :]
+        b = y2[..., 1, :]
+        y = torch.cat((a + b, a - b), dim=-1).reshape(*lead, n)
+        h *= 2
+    if normalize:
+        y = y * (1.0 / math.sqrt(n))
+    return y
+
+
+def dyadic_hout_from_diag(d: "torch.Tensor", damp_out: float, v_block: int) -> "torch.Tensor":
+    """Closed-form rotated block-diagonal ``H_out`` from a diagonal empirical output Fisher vector ``d [..., M]``.
+
+    Mirrors ``rotate_blocks(prepare_hout_blocks(diag_embed(d), damp_out), signs, v_block=b)`` in ``O(M log b)``
+    via the exact Sylvester Hadamard identity:
+
+        (H_b diag(d_prep) H_b)_{u,v} = (1 / b) * (S_b d_prep)_{u ^ v}
+
+    Random output signs ``sigma_out`` cancel identically on diagonal matrices, reducing per-expert storage
+    from ``[E, M/b, b, b]`` to a compact ``[E, M]`` vector while preserving exact intra-block covariances.
+    Returns FP64 blocks of shape ``[..., M // blk, blk, blk]`` where ``blk = max(16, int(v_block))``.
+    """
+    import torch
+    M = int(d.shape[-1])
+    vb = int(v_block)
+    if vb <= 0 or (vb & (vb - 1)) != 0 or M % vb != 0:
+        raise ValueError(f"v_block {vb} must be a power of two dividing M={M}")
+    blk = max(16, vb)
+    if M % blk != 0:
+        raise ValueError(f"M={M} must be a multiple of {blk} for two-sided rounding")
+
+    dg = d.double()
+    dead = dg <= 0
+    keep_f = (~dead).double()
+    sum_live = (dg * keep_f).sum(dim=-1, keepdim=True)
+    cnt_live = keep_f.sum(dim=-1, keepdim=True)
+    mean_live = torch.where(cnt_live > 0, sum_live / cnt_live.clamp_min(1.0), torch.ones_like(sum_live))
+    d_prep = torch.where(dead, torch.ones_like(dg), dg / mean_live.clamp_min(1e-30)) + float(damp_out)
+    lead = d_prep.shape[:-1]
+    if vb == 1:
+        return torch.diag_embed(d_prep.reshape(*lead, M // blk, blk))
+    d_hat = fwht_1d(d_prep.reshape(*lead, M // vb, vb), normalize=False)
+    idx = _xor_index(vb, d_prep.device)
+    hb = d_hat[..., idx] * (1.0 / float(vb))
+    if vb == blk:
+        return hb
+    g = blk // vb
+    nb = M // blk
+    out = torch.zeros(*lead, nb, blk, blk, dtype=torch.float64, device=d_prep.device)
+    hb_g = hb.reshape(*lead, nb, g, vb, vb)
+    for k in range(g):
+        s = k * vb
+        out[..., s:s + vb, s:s + vb] = hb_g[..., k, :, :]
+    return out
 
 
 def hadamard_matrix(b: int, device, dtype=None) -> torch.Tensor:

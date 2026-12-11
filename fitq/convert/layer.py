@@ -45,7 +45,7 @@ class LayerCtx:
     rots: Rotations
     device: str
     damp: float = 0.01
-    damp_out: float = 1.0
+    damp_out: float = 0.25
     lazy: int = 128
     onesided: tuple | None = None   # linears rounded one-sided; None: the settings' rounding.onesided (no settings: none)
     twosided: bool = True           # --rounding: False = REFERENCE basic recipe (every linear and expert one-sided)
@@ -709,6 +709,46 @@ def expert_out_blocks(hx: dict, es: list[int], p: str, D: int, device=None) -> t
     return blend(R, gsum, n, 2 * D, kind, Ad, hx.get("ntok", 0))
 
 
+def _is_diag_expert_hout(hx: dict | None) -> bool:
+    if not isinstance(hx, dict):
+        return False
+    if hx.get("format") == "diag":
+        return True
+    for k in ("Rg", "Ru", "Rd"):
+        t = hx.get(k)
+        if isinstance(t, torch.Tensor):
+            return t.dim() == 2
+    return False
+
+
+def blend_diag(R: torch.Tensor, gsum: torch.Tensor, n: torch.Tensor, N: float, kind: str,
+               A: torch.Tensor | None = None, ntok: int = 0) -> torch.Tensor:
+    """Coverage blend for compact diagonal expert output Fisher vectors [E', M] -> [E', M] fp64."""
+    assert kind in FALLBACKS, kind
+    R = R.double()
+    g = gsum.double().view(-1, 1)
+    Rn = torch.where(g > 0, R / g.clamp_min(1e-300), torch.zeros_like(R))
+    if N <= 0 or kind == "diag":
+        return Rn
+    F = (A.double() / max(int(ntok), 1)).unsqueeze(0)
+    a = (n.double() / (n.double() + N)).view(-1, 1)
+    return a * Rn + (1 - a) * F
+
+
+def expert_out_diag(hx: dict, es: list[int], p: str, D: int, device=None) -> torch.Tensor:
+    """Blended diagonal output Fisher vectors [E', M] (fp64) for projection ``p`` and experts ``es``."""
+    key = {"gate": "Rg", "up": "Ru", "down": "Rd"}[p]
+    if key not in hx:
+        raise StatsError(f"output statistics lack {key} (projection {p}): no identity fallback")
+    kind = "layer" if p == "down" else "diag"
+    R, gsum, n, Ad = hx[key][es], hx["gsum"][es], hx["n"][es], hx.get("Ad")
+    if device is not None:
+        R, gsum, n = R.to(device), gsum.to(device), n.to(device)
+        if Ad is not None:
+            Ad = Ad.to(device)
+    return blend_diag(R, gsum, n, 2 * D, kind, Ad, hx.get("ntok", 0))
+
+
 def asis_record(ex, kind: str, e: int, name: str, l: int, n, orig, got):
     """the pass-through record (nvfp4 / mxfp8, SPEC §5.10 / §5.11) of expert e's `kind` (gate_up | down) for width
     'asis' (keep as released): the shipped bytes of the block-scaled source the arch attached to the experts module
@@ -951,13 +991,18 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
         for e in range(E) for k in ("gate_up", "down"))
     if hx is None and two:
         raise StatsError(f"{pfx}: no expert output statistics (two-sided experts need them)")
+    is_diag = bool(two and _is_diag_expert_hout(hx))
     if shared_down_hout is not None and (shared_down_hout.dim() != 2 or tuple(shared_down_hout.shape) != (D, D)):
         raise ValueError(
             f"{pfx}: shared_down_hout shape {tuple(shared_down_hout.shape)} != expected {(D, D)}"
         )
+    # Hybrid two-sided rule: when per-expert H_out is off OR compact diagonal (--experts diag),
+    # prefer full [D, D] shared_down_hout on routed down_proj whenever a shared expert exists
+    # (retains off-diagonal residual-stream Fisher covariance), while routed gate_up uses
+    # closed-form 1D-FWHT dyadic H_out from Rg/Ru (and shared-less MoE uses dyadic Rd on down).
     use_shared_down = bool(
         ctx.twosided
-        and not two
+        and (not two or is_diag)
         and shared_down_hout is not None
         and any(
             ctx.choice_of("experts", f"{pfx}{xm}.{e}.down") not in ("plain8", "plain6", "asis")
@@ -1105,9 +1150,18 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 Hq, R = expert_hessians(eres, pos_sub, down, ctx.moe_eps, covN, dev, mode=ctx.expert_stats)
                 prof.stop(_ps)
                 _ps = prof.start("experts.hout_blocks")
-                hb = {p: expert_out_blocks(hx, es_sub, p, D, device=dev) for p in projs} if two else None
+                need_exp_hout = bool(two and not (down and use_shared_down and is_diag))
+                if need_exp_hout:
+                    hb = (
+                        {p: expert_out_diag(hx, es_sub, p, D, device=dev) for p in projs}
+                        if is_diag
+                        else {p: expert_out_blocks(hx, es_sub, p, D, device=dev) for p in projs}
+                    )
+                else:
+                    hb = None
                 prof.stop(_ps)
                 _ps = prof.start("experts.prep")
+                from fitq.format.hadamard import dyadic_hout_from_diag
                 items, aux, srec = [], {}, []
                 for i, e in enumerate(es_sub):
                     kind = "down" if down else "gate_up"
@@ -1121,26 +1175,28 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     if down:
                         _sign_record(ctx, k_dn, U, srec)
                     plain = c if c in ("plain8", "plain6") else None
-                    two_e = two and not plain   # plain 6 / 8-bit experts: one-sided, as every plain matrix (their
-                    #                             output statistic, when the layer has one, only scores them: proxy2)
                     shared_dn_e = down and use_shared_down and not plain
+                    two_e = need_exp_hout and not plain   # plain 6 / 8-bit experts stay one-sided
                     Ws, Vs, Hps = [], [], []
                     for p in projs:
                         Wp = (ex.down_proj[e] if down else
                               (ex.gate_up_proj[e] if not gated else
                                (ex.gate_up_proj[e, :I] if p == "gate" else ex.gate_up_proj[e, I:]))).to(dev, torch.float32)
                         Vp = ctx.rots.get(f"{rk}.out.{kp}{xm}.{e}.{p}", Wp.shape[0])
-                        if two and (Vp.b <= 0 or Vp.b > BLK or BLK % Vp.b != 0):
+                        if need_exp_hout and not is_diag and (Vp.b <= 0 or Vp.b > BLK or BLK % Vp.b != 0):
                             raise ValueError(f"expert output rotation block {Vp.b} must divide {BLK} (the experts' output "
                                              f"statistics are {BLK}-blocks: --rot-out-max must be <= {BLK} with "
                                              f"two-sided experts)")
-                        if two:
-                            Hp = prepare_hout_blocks(hb[p][i], ctx.damp_out)
-                            Hps.append(rotate_blocks(Hp, Vp.signs, v_block=Vp.b))
+                        if need_exp_hout:
+                            if is_diag:
+                                Hps.append(dyadic_hout_from_diag(hb[p][i], ctx.damp_out, Vp.b))
+                            else:
+                                Hp = prepare_hout_blocks(hb[p][i], ctx.damp_out)
+                                Hps.append(rotate_blocks(Hp, Vp.signs, v_block=Vp.b))
                         Ws.append(Wp)
                         Vs.append(Vp)
                     Wr = torch.cat([rotate_weight(Wp, U, Vp) for Wp, Vp in zip(Ws, Vs)])
-                    Hob = torch.cat(Hps) if two else None
+                    Hob = torch.cat(Hps) if need_exp_hout else None
                     if two_e:
                         hop_item = Hob
                     elif shared_dn_e and not defer_shared_hop:

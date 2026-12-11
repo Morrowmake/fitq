@@ -717,6 +717,11 @@ class WorkerCoordinator:
             return self._cache["layer"]
         self.clear_layer()
         blk_new = self.arch.build_layer(layer_idx)
+        sm_wp = self.capd / f"L{layer_idx:03d}.smooth.pt"
+        if sm_wp.is_file():
+            from fitq.convert.smooth import apply_saved_smooth_scales
+            sm_d = torch.load(sm_wp, weights_only=False)
+            apply_saved_smooth_scales(blk_new, sm_d.get("scales") or {})
         self._cache["layer_idx"], self._cache["layer"] = layer_idx, blk_new
         return blk_new
 

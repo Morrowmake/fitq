@@ -193,9 +193,7 @@
     "hyper_connection_mixer.input_mix_weight_up": "mixer"
   },
   "rounding": {
-    "onesided": [
-      "self_attn.v_proj"
-    ],
+    "onesided": [],
     "shared_expert_inputs": [
       "mlp.shared_expert.gate_proj",
       "mlp.shared_expert.up_proj"

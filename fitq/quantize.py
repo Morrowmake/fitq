@@ -339,12 +339,12 @@ def _hout_cmd(
     model_dir: Path, text_dir: Path, out_dir: Path, device: str, threads: int,
     hout_row_chunk: str, hout_rows: int | None, model_settings: str | None,
     offload_argv: list[str] | None = None, extra: list[str] | None = None,
-    width_map: str | None = None,
+    width_map: str | None = None, hout_experts: str = "off",
 ) -> list[str]:
     argv = [
         "--model", str(model_dir), "--text", str(text_dir), "--out", str(out_dir),
         "--device", device, "--threads", str(threads),
-        "--experts", "off", "--sums", "split", "--row-chunk", hout_row_chunk,
+        "--experts", str(hout_experts), "--sums", "split", "--row-chunk", hout_row_chunk,
         "--segment", "auto", "--max-minutes", "0",
     ]
     if extra:
@@ -367,7 +367,7 @@ def _build_hout_waves_plan(
     hc_mult: int, is_looped: bool, model_settings: str | None, has_history: bool = False,
     carry_mult: int | None = None, segment: int = 1, free_bytes_override: int | None = None,
     defer_disk_error: bool = False, offload_argv: list[str] | None = None,
-    width_map: str | None = None,
+    width_map: str | None = None, hout_experts: str = "off",
 ) -> dict | None:
     """Build disk-bounded sequential multi-wave ``hout`` plan when ``--row-chunk off`` exceeds free disk or N GPUs > 1."""
     n_rows_i = max(1, int(n_est_rows))
@@ -418,7 +418,7 @@ def _build_hout_waves_plan(
                 "gpu": gid, "row_range": f"{r0}:{r1}", "out": str(sdir), "wave": w_idx,
                 "argv": _hout_cmd(model_dir, effective_text_dir, sdir, "cuda:0" if gid is not None else stage_device,
                                   threads, hout_row_chunk, hout_rows, model_settings, offload_argv, extra,
-                                  width_map=width_map),
+                                  width_map=width_map, hout_experts=hout_experts),
             }
             wave_shards.append(sh_spec)
             flat_shards.append(sh_spec)
@@ -441,7 +441,7 @@ def _build_hout_waves_plan(
             "seq_len": int(seq_len), "hidden_size": int(hidden_size), "hc_mult": int(hc_mult),
             "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
             "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
-            "width_map": width_map,
+            "width_map": width_map, "hout_experts": str(hout_experts),
         },
     }
 
@@ -859,10 +859,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             is_looped=is_looped, has_history=has_history, hc_mult=hc_mult, carry_mult=carry_mult,
             n_apps=n_apps_i, segment=est_hout_seg,
         )
+        eff_moe_exp = (getattr(a, "moe_experts", None) or "twosided") if is_moe else "onesided"
+        eff_hout_exp = "diag" if (is_moe and eff_moe_exp == "twosided") else "off"
         hout_argv = _hout_cmd(
             model_dir, effective_text_dir, hout_dir, stage_device, int(a.threads),
             hout_row_chunk, hout_rows, opts["model_settings"], offload_argv,
-            width_map=effective_width_map,
+            width_map=effective_width_map, hout_experts=eff_hout_exp,
         )
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         mg_hout = _build_hout_waves_plan(
@@ -873,7 +875,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             has_history=has_history, carry_mult=carry_mult, segment=est_hout_seg,
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
-            width_map=effective_width_map,
+            width_map=effective_width_map, hout_experts=eff_hout_exp,
         )
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -900,6 +902,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv.append("--low-disk")
     if offload_argv:
         conv_argv += offload_argv
+    if is_moe and getattr(a, "moe_experts", None) is not None:
+        conv_argv += ["--moe-experts", str(a.moe_experts)]
+    if getattr(a, "damp_out", None) is not None:
+        conv_argv += ["--damp-out", str(a.damp_out)]
+    if getattr(a, "smooth_norms", False):
+        conv_argv.append("--smooth-norms")
     if is_moe and not is_looped:
         conv_argv.append("--capture-spill")
     if info.get("has_table"):
@@ -1074,6 +1082,12 @@ def parser() -> argparse.ArgumentParser:
                             "(default: 2x on default/--quality max, 1x on explicit --quality standard/fast)")
     g_adv.add_argument("--width-map", default=None, help="Optional explicit mixed-width map (from 'fitq plan --write-map')")
     g_adv.add_argument("--hout", default=None, help="Precomputed H_out statistics dir (skips hout stage)")
+    g_adv.add_argument("--moe-experts", default=None, choices=["twosided", "onesided"],
+                       help="MoE routed-expert rounding mode (default: twosided via compact 1D-FWHT dyadic H_out on gate/up + shared_down_hout on down)")
+    g_adv.add_argument("--damp-out", type=float, default=None,
+                       help="Relative output-Hessian damping for two-sided LDLQ (default: 0.25)")
+    g_adv.add_argument("--smooth-norms", action="store_true",
+                       help="Apply architecture-guarded SmoothQuant pre-norm scaling (+0 B, folds into exact RMSNorms)")
     g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,
                        help="MoE only: disable per-expert mixed widths even when sensitivity routing counts are present")
     g_adv.add_argument("--coverage", default=None, help="MoE coverage override: DIR | auto (default on MoE) | none")
@@ -1251,6 +1265,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
                 carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
                 offload_argv=list(wpp.get("offload_argv") or ()),
                 width_map=wpp.get("width_map"),
+                hout_experts=str(wpp.get("hout_experts", "off")),
             )
             if rebuilt is None:
                 st.pop("multi_gpu", None)

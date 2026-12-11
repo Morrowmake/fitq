@@ -202,7 +202,7 @@ def _swiglu_limit(arch, ex):
 # ----------------------------------------------------------------------------------------------------------------------
 # routed experts as one grouped computation (--experts grouped)
 # ----------------------------------------------------------------------------------------------------------------------
-EXPERT_MODES = ("off", "loop", "grouped_seq")
+EXPERT_MODES = ("off", "loop", "grouped_seq", "diag", "diag_seq")
 
 
 def _gmm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
@@ -390,10 +390,17 @@ def _set_experts(arch, block, mode: str) -> None:
     ex = arch.experts(block)
     if ex is None or getattr(ex, "_custom_forward", False):
         return
-    if mode == "grouped_seq":
+    if mode in ("grouped_seq", "diag_seq"):
         ex._seq_sum = True
         ex.forward = experts_grouped_forward.__get__(ex)
-    elif mode == "loop":
+    elif mode in ("loop", "diag"):
+        if mode == "diag" and torch.device(arch.dev).type == "cuda" and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
+            if (hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
+                    and ex.gate_up_proj.shape[1] % 8 == 0 and ex.gate_up_proj.shape[2] % 8 == 0
+                    and ex.down_proj.shape[1] % 8 == 0 and ex.down_proj.shape[2] % 8 == 0):
+                ex._seq_sum = True
+                ex.forward = experts_grouped_forward.__get__(ex)
+                return
         ex._force_loop = True
     elif mode == "off" and torch.device(arch.dev).type == "cuda" and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
         if (hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
@@ -450,21 +457,36 @@ class _Ieee:
 
 
 class _ExpertStats:
-    """Device accumulators for one MoE layer's block-diagonal routed-expert output statistics."""
+    """Device accumulators for one MoE layer's routed-expert output statistics (block-diagonal or compact diagonal)."""
 
-    def __init__(self, ex, dev, limit: float | None = None, sums: str = "ieee", gate=None):
+    def __init__(self, ex, dev, limit: float | None = None, sums: str = "ieee", gate=None, *, diag_only: bool = False):
         E, I2, D = ex.gate_up_proj.shape
         I = ex.down_proj.shape[2]
-        if I % BLK or D % BLK:
+        if diag_only:
+            if I % 16 or D % 16:
+                raise HoutError(f"expert widths I={I}, D={D} are not multiples of 16")
+        elif I % BLK or D % BLK:
             raise HoutError(f"expert widths I={I}, D={D} are not multiples of the {BLK}-row block")
         self.E, self.limit, self.sums, self.gate, self.gated = E, limit, sums, gate, (I2 == 2 * I)
-        self.Rg = torch.zeros(E, I // BLK, BLK, BLK, device=dev)
-        self.Ru = torch.zeros_like(self.Rg)
-        self.Rd = torch.zeros(E, D // BLK, BLK, BLK, device=dev)
-        self.Ad = torch.zeros(D // BLK, BLK, BLK, device=dev)
+        self.diag_only = bool(diag_only)
+        if self.diag_only:
+            self.Rg = torch.zeros(E, I, device=dev)
+            self.Ru = torch.zeros(E, I, device=dev)
+            self.Rd = torch.zeros(E, D, device=dev)
+            self.Ad = torch.zeros(D, device=dev)
+        else:
+            self.Rg = torch.zeros(E, I // BLK, BLK, BLK, device=dev)
+            self.Ru = torch.zeros_like(self.Rg)
+            self.Rd = torch.zeros(E, D // BLK, BLK, BLK, device=dev)
+            self.Ad = torch.zeros(D // BLK, BLK, BLK, device=dev)
         self.gsum = torch.zeros(E, dtype=torch.float64, device=dev)
         self.n = torch.zeros(E, dtype=torch.long, device=dev)
         self.ntok = 0
+
+    def _acc(self, y: torch.Tensor) -> torch.Tensor:
+        if self.diag_only:
+            return y.float().pow(2).sum(dim=0)
+        return _blocks(y, sums=self.sums)
 
     @torch.no_grad()
     def add(self, ex, x, idx, w, dz):
@@ -474,7 +496,7 @@ class _ExpertStats:
                 "with post_expert_norm; use --moe-experts onesided"
             )
         S, dzf = self.sums, dz.float()
-        self.Ad += _blocks(dz if S != "ieee" else dzf, sums=S)
+        self.Ad += self._acc(dz if (S != "ieee" and not self.diag_only) else dzf)
         self.ntok += x.shape[0]
         T, k = idx.shape
         flat = idx.reshape(-1).long()
@@ -492,25 +514,25 @@ class _ExpertStats:
                     ug = gu.detach().requires_grad_(True)
                     fn = self.gate if self.gate is not None else (lambda z: F.relu(z).square())
                     (du,) = torch.autograd.grad(fn(ug).sum(), (ug,))
-                self.Ru[e] += _blocks(dh * du * sw, sums=S)
+                self.Ru[e] += self._acc(dh * du * sw)
             elif self.gate is not None:
                 a, b = gu.chunk(2, dim=-1)
                 with torch.enable_grad():
                     ag, bg = a.detach().requires_grad_(True), b.detach().requires_grad_(True)
                     da, db = torch.autograd.grad(self.gate(torch.cat([ag, bg], dim=-1)).sum(), (ag, bg))
-                self.Rg[e] += _blocks(dh * da * sw, sums=S)
-                self.Ru[e] += _blocks(dh * db * sw, sums=S)
+                self.Rg[e] += self._acc(dh * da * sw)
+                self.Ru[e] += self._acc(dh * db * sw)
             elif self.limit is None:
                 a, b = gu.chunk(2, dim=-1)
-                self.Rg[e] += _blocks(dh * b * _silu_grad(a) * sw, sums=S)
-                self.Ru[e] += _blocks(dh * F.silu(a) * sw, sums=S)
+                self.Rg[e] += self._acc(dh * b * _silu_grad(a) * sw)
+                self.Ru[e] += self._acc(dh * F.silu(a) * sw)
             else:
                 a, b = gu.chunk(2, dim=-1)
                 L = self.limit
                 ac, bc = a.clamp(max=L), b.clamp(-L, L)
-                self.Rg[e] += _blocks(dh * bc * (_silu_grad(ac) * (a < L)) * sw, sums=S)
-                self.Ru[e] += _blocks(dh * (F.silu(ac) * ((b > -L) & (b < L))) * sw, sums=S)
-            self.Rd[e] += _blocks(De * sw, sums=S)
+                self.Rg[e] += self._acc(dh * bc * (_silu_grad(ac) * (a < L)) * sw)
+                self.Ru[e] += self._acc(dh * (F.silu(ac) * ((b > -L) & (b < L))) * sw)
+            self.Rd[e] += self._acc(De * sw)
             self.gsum[e] += g.double().sum()
             self.n[e] += int(t.shape[0])
 
@@ -539,7 +561,10 @@ class _ExpertStats:
             del gu_c, dn_c
 
     def result(self) -> dict:
-        return {**{k: getattr(self, k).cpu() for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n")}, "ntok": self.ntok}
+        out = {**{k: getattr(self, k).cpu() for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n")}, "ntok": self.ntok}
+        if self.diag_only:
+            out["format"] = "diag"
+        return out
 
 
 class _Capture:
@@ -573,12 +598,13 @@ class _Capture:
                     "with post_expert_norm; use --moe-experts onesided"
                 )
             st_arch = getattr(st_obj, "arch", None) or {}
+            diag_only = experts_mode in ("diag", "diag_seq")
             if (st_arch.get("experts") or {}).get("gate_grad") == "module":
-                self.stats = _ExpertStats(self.ex, dev, None, sums, gate=self.ex._apply_gate)
+                self.stats = _ExpertStats(self.ex, dev, None, sums, gate=self.ex._apply_gate, diag_only=diag_only)
             else:
                 if arch.tc.hidden_act != "silu":
                     raise HoutError(f"expert activation {arch.tc.hidden_act!r}: defined for silu or gate_grad='module'")
-                self.stats = _ExpertStats(self.ex, dev, _swiglu_limit(arch, self.ex), sums)
+                self.stats = _ExpertStats(self.ex, dev, _swiglu_limit(arch, self.ex), sums, diag_only=diag_only)
             self._ex_fwd = fwd = self.ex.forward
             if init is not None and init.get("stats") is not None:
                 for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
@@ -1538,6 +1564,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     man["arithmetic"] += (
                         "; routed experts output statistics omitted (--experts off; dense layers only)"
                         if arith["experts"] == "off" else
+                        "; routed experts compact diagonal output Fisher (--experts diag: closed-form 1D-FWHT dyadic H_out)"
+                        if arith["experts"] in ("diag", "diag_seq") else
                         "; routed experts as ONE grouped computation (experts_grouped_forward: grouped GEMMs, "
                         + ("a token's expert outputs added in the model dtype in the loop's order)"
                            if arith["experts"] == "grouped_seq" else "a token's expert outputs summed in fp32)"))
@@ -1626,7 +1654,7 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--row-chunk", default="auto", help="rows per chunk: int >= 1, 'auto' (default), or 'off'")
     p.add_argument("--chunk-mem-gib", type=float, default=None, help="host memory budget (GiB) per row chunk")
     p.add_argument("--chunk-dir", default=None, help="directory for chunk hidden-state/gradient files (default /dev/shm)")
-    p.add_argument("--experts", choices=("off", "on", "loop", "grouped_seq"), default="off", help="routed-expert H_out mode")
+    p.add_argument("--experts", choices=("off", "on", "loop", "grouped_seq", "diag", "diag_seq"), default="off", help="routed-expert H_out mode")
     p.add_argument("--segment", default="1", help="layers per step: positive integer N or 'auto'")
     p.add_argument("--keep-draws", action="store_true", help="--hout-labels K > 1: also keep per-draw statistics")
     p.add_argument("--keep-work", action="store_true", help="retain temporary work files after verified completion")

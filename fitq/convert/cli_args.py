@@ -19,7 +19,7 @@ from fitq.format.codes import canonical_value
 # ----------------------------------------------------------------------------------------------------------------------
 # options
 # ----------------------------------------------------------------------------------------------------------------------
-DEFAULTS = dict(effort=None, end=None, kernel="auto", seed=0, damp=0.01, damp_out=1.0, lazy=128, calib_bs=8,
+DEFAULTS = dict(effort=None, end=None, kernel="auto", seed=0, damp=0.01, damp_out=0.25, lazy=128, calib_bs=8,
                 calib_n=None, moe_cover_cap=2.0, moe_cover_n=None, moe_eps=0.01, rot_in_max=None, rot_out_max=128,
                 rounding="twosided", onesided=None, attn="packed", sign_groups="pinned", hout_seed=0,
                 hout_labels=1, vision="exact", moe_dense="onesided", mtp="packed4", head="plain8", table="exact",
@@ -48,20 +48,23 @@ def effective_moe_keep(a) -> int:
 
 
 def effective_moe_experts(a) -> str:
-    """Resolved --moe-experts: explicit CLI value if given, else 'onesided' in FITQ 1.0 and 'twosided' in legacy formats."""
+    """Resolved --moe-experts: explicit CLI value if given, else 'twosided' (compact 1D-FWHT dyadic H_out on
+    gate/up + full shared_down_hout on down when present in FITQ 1.0)."""
     v = getattr(a, "moe_experts", None)
     if v is not None:
         return v
-    return "onesided" if getattr(a, "format", "0.1") == "1.0" else "twosided"
+    return "twosided"
 
 
 def effective_hout_experts(a) -> str:
     """Resolved --hout-experts for building H_out: explicit CLI value if given, else 'off' when routed experts are
-    one-sided (skips routed-expert H_out, ~5x faster/smaller), else 'loop'."""
+    one-sided, 'diag' for FITQ 1.0 two-sided MoE, or 'loop' for legacy formats."""
     v = getattr(a, "hout_experts", None)
     if v is not None:
         return v
-    return "off" if effective_moe_experts(a) == "onesided" else "loop"
+    if effective_moe_experts(a) == "onesided":
+        return "off"
+    return "diag" if getattr(a, "format", "0.1") == "1.0" else "loop"
 
 
 def vision_record(name: str, tensor: torch.Tensor, mode: str):
@@ -168,6 +171,8 @@ def parser():
                    help="disable post-LDLQ coupled (H_in, H_out) Schur row-scale refit")
     p.add_argument("--no-fine-coldlq", action="store_true",
                    help="disable zero-Viterbi split-trellis fine-bit Coordinate Descent refinement")
+    p.add_argument("--smooth-norms", action="store_true",
+                   help="apply architecture-guarded SmoothQuant pre-norm scaling (+0 B, folds into exact RMSNorms)")
     p.add_argument("--trunc-rerun", default="off", choices=["off", "pm_viterbi"],
                    help="handling when a fast encoder kernel's candidate buffer truncates under ties: off = hard error "
                         "(default) | pm_viterbi = re-run those sequences on the reference pm_viterbi kernel (counted, logged)")
@@ -213,7 +218,7 @@ def parser():
     p.add_argument("--hout-labels", type=int, default=DEFAULTS["hout_labels"],
                    help="label draws per position of the output statistics (built here or given by --hout), the "
                         "statistics averaged over them (fitq.convert.hout; default 1)")
-    p.add_argument("--hout-experts", default=None, choices=["off", "loop", "grouped_seq"],
+    p.add_argument("--hout-experts", default=None, choices=["off", "loop", "grouped_seq", "diag", "diag_seq"],
                    help="the arithmetic the output statistics must have (fitq.convert.hout --experts; the manifest's `arith`): "
                         "off = skip routed-expert H_out (default when --moe-experts onesided); loop / grouped_seq = "
                         "build routed-expert H_out. When omitted under --moe-experts onesided, any existing hout dir "
@@ -567,7 +572,7 @@ def recipe_of(a, choice, st=None) -> dict:
     if a.hout_sums != "ieee":      # recorded only when not today's statistics arithmetic
         r["hout_sums"] = dev["hout_sums"] = a.hout_sums
     me = effective_moe_experts(a)
-    me_default = "onesided" if getattr(a, "format", "0.1") == "1.0" else "twosided"
+    me_default = "twosided"
     if getattr(a, "format", "0.1") == "1.0" or me != "twosided":
         r["moe_experts"] = me
     if me != me_default:
@@ -600,6 +605,8 @@ def recipe_of(a, choice, st=None) -> dict:
         dev["schur_refit"] = False
     if getattr(a, "no_fine_coldlq", False):
         dev["fine_coldlq"] = False
+    if getattr(a, "smooth_norms", False):
+        r["smooth_norms"] = dev["smooth_norms"] = True
     r["deviations"] = dev
     return r
 

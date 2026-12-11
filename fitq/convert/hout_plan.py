@@ -235,8 +235,8 @@ def _load_width_map_groups(width_map) -> tuple[dict[str, str] | None, str | None
 
 
 def _needs_shared_down_hout(st, layer_idx: int, wm_groups: dict[str, str] | None, experts: str) -> bool:
-    """True when routed MoE ``down_proj`` may consume shared-expert ``H_out`` (``experts == 'off'``)."""
-    if not getattr(st, "moe", False) or experts != "off":
+    """True when routed MoE ``down_proj`` may consume full ``[D, D]`` shared-expert ``H_out``."""
+    if not getattr(st, "moe", False) or experts not in ("off", "diag", "diag_seq"):
         return False
     if wm_groups is None or layer_idx < 0:
         return True
@@ -373,6 +373,8 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
             for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
                 ea[k] = ea[k] + eb[k]
             ea["ntok"] += eb["ntok"]
+            if "format" in eb and "format" not in ea:
+                ea["format"] = eb["format"]
     return acc
 
 

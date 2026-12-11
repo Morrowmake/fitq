@@ -32,7 +32,7 @@ def main():
     p.add_argument("--hout-labels", type=int, default=1, help="label draws per position (fitq.convert.hout.build labels)")
     p.add_argument("--budget-min", type=float, default=None)
     p.add_argument("--device", default="cuda")
-    p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
+    p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq", "diag", "diag_seq"], help="fitq.convert.hout --experts")
     p.add_argument("--sums", default="ieee", choices=["ieee", "bf16", "split"], help="fitq.convert.hout --sums")
     p.add_argument("--row-chunk", default="auto", help="fitq.convert.hout --row-chunk (default: auto)")
     p.add_argument("--chunk-mem-gib", type=float, default=None)

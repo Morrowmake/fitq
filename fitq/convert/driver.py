@@ -606,10 +606,22 @@ def main(argv=None):
                 if rc != 0:
                     raise SystemExit(f"output statistics failed (fitq.convert.hout_run exit {rc})")
             exp_opt = effective_moe_experts(a) == "onesided" and a.hout_experts is None
+            ext_hout_off = False
+            if a.hout and a.moe_experts is None and a.hout_experts is None and (hdir / "manifest.json").is_file():
+                try:
+                    _eman = json.loads((hdir / "manifest.json").read_text(encoding="utf-8"))
+                    if (_eman.get("arith") or {}).get("experts") == "off":
+                        ext_hout_off = True
+                        exp_opt = True
+                except (OSError, json.JSONDecodeError):
+                    pass
             hsrc = HoutSource(hdir, legacy=False,
                               expect=hout_expect(model_id, rows_text, a.hout_seed, a.hout_labels,
-                                                 None, effective_hout_experts(a), a.hout_sums),
+                                                 None, "off" if ext_hout_off else effective_hout_experts(a), a.hout_sums),
                               experts_optional=exp_opt)
+            if ext_hout_off and ctx.experts_twosided:
+                ctx = dataclasses.replace(ctx, experts_twosided=False)
+                log("hout: external statistics omit routed-expert H_out (--experts off); falling back to shared-down/one-sided experts")
             if role not in (RunRole.LEAD_RECORD, RunRole.WORKER, RunRole.SWAP_VERIFY):
                 prior_read = (state.get("hout") or {}).get("files_read")
                 hsrc.verify_available(
@@ -987,6 +999,14 @@ def main(argv=None):
                 del shared_dn_hout
             records += r2
             stats.update(s2)
+        sm_p_out = capd / f"L{l:03d}.smooth.pt"
+        if sm_p_out.is_file():
+            sm_exact = (torch.load(sm_p_out, weights_only=False).get("exact") or {})
+            if sm_exact:
+                existing = {getattr(r, "name", None) for r in records}
+                for k_ex, t_ex in sm_exact.items():
+                    if k_ex not in existing:
+                        records.append(ExactTensor(name=k_ex, tensor=t_ex, role="norms" if "norm" in k_ex else "router"))
         return _commit_layer(
             f"L{l:03d}", records, stats, orig, o2,
             use_prepacked=not (up_on or layer_diag_on),
@@ -1353,6 +1373,42 @@ def main(argv=None):
                 else None
             )
             layer = _prefetcher.build(l, nxt_l) if _prefetcher is not None else arch.build_layer(l)
+            if getattr(a, "smooth_norms", False) and l in todo and not looped:
+                from fitq.convert.smooth import apply_saved_smooth_scales, apply_smooth_to_layer, discover_smooth_groups
+                sm_p = capd / f"L{l:03d}.smooth.pt"
+                if sm_p.is_file():
+                    apply_saved_smooth_scales(layer, torch.load(sm_p, weights_only=False).get("scales") or {})
+                elif not (work / "layers" / f"L{l:03d}.pt").exists():
+                    sm_groups = discover_smooth_groups(layer, st)
+                    if sm_groups:
+                        st_b = streams["base"]
+                        bs_p = min(4, int(st_b.N), int(a.calib_bs))
+                        if ai > 0:
+                            with stream_reader(st_b, par, bs_p, dev, drop=False) as rd_sm:
+                                x_sm, _ = next(iter(rd_sm))[2:]
+                        else:
+                            x_sm = arch.embed(st_b.ids[:bs_p])
+                        ids_sm = st_b.ids[:bs_p]
+                        sm_rms: dict[str, torch.Tensor] = {}
+                        sm_hooks = []
+                        for sg in sm_groups:
+                            def _mk_pre(nn_k: str):
+                                def _pre(_mod, inp):
+                                    if inp and isinstance(inp[0], torch.Tensor) and nn_k not in sm_rms:
+                                        sm_rms[nn_k] = inp[0].detach().float().pow(2).reshape(-1, inp[0].shape[-1]).mean(dim=0).sqrt()
+                                return _pre
+                            sm_hooks.append(sg.norm_mod.register_forward_pre_hook(_mk_pre(sg.norm_name)))
+                        with torch.no_grad():
+                            arch.run_layer(layer, l, x_sm, ids_sm, **app_kw)
+                        for h_sm in sm_hooks:
+                            h_sm.remove()
+                        scales_sm, exact_sm = apply_smooth_to_layer(
+                            layer, arch.layer_prefix(l), sm_rms, probe_x=x_sm[:1].to(dtype=arch.dtype),
+                        )
+                        if scales_sm:
+                            capd.mkdir(parents=True, exist_ok=True)
+                            atomic_torch_save({"scales": scales_sm, "exact": exact_sm}, sm_p)
+                            log(f"  smooth-norms L{l}: folded {sorted(scales_sm)}")
             ex = arch.experts(layer)
             # a layer outside --layers is only forwarded (its output feeds the next layer): no input statistics and no
             # host copies of its experts' inputs, only their routing (the coverage record); the same hidden states

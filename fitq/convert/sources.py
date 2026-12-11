@@ -256,7 +256,7 @@ class HoutSource:
                         wa = dict(want_v) if isinstance(want_v, dict) else {}
                         hexp = ha.pop("experts", None)
                         wa.pop("experts", None)
-                        if hexp in (None, "off", "loop", "grouped_seq") and ha == wa:
+                        if hexp in (None, "off", "loop", "grouped_seq", "diag", "diag_seq") and ha == wa:
                             continue
                     if have_v != want_v:
                         raise InputError(f"{self.root}: output statistics were made for {k}={self.manifest.get(k)!r}, "

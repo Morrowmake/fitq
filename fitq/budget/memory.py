@@ -1062,7 +1062,8 @@ def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") ->
                     i_e = int(getattr(tc, "moe_intermediate_size", 0) or getattr(tc, "intermediate_size", 0) or 0) if tc is not None else 0
                     d_e = int(getattr(arch, "D", 0) or 0)
                     if n_e > 0 and i_e > 0 and d_e > 0:
-                        acc_b += n_e * (2 * i_e + d_e) * int(blk) * 4
+                        eff_blk = 1 if experts in ("diag", "diag_seq") else int(blk)
+                        acc_b += n_e * (2 * i_e + d_e) * eff_blk * 4
                 layer_bytes = max(layer_bytes, lb)
                 hout_acc_bytes = max(hout_acc_bytes, acc_b)
                 max_gram_dim = max(max_gram_dim, max_g)
