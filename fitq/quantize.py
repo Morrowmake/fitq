@@ -516,8 +516,31 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--calib-bs must be >= 1, got {calib_bs}")
     if getattr(a, "coverage_rows", None) is not None and int(a.coverage_rows) < 0:
         raise QuantizeError(f"--coverage-rows must be >= 0, got {a.coverage_rows}")
-    if int(a.seq_len) < 16:
-        raise QuantizeError(f"--seq-len must be >= 16, got {a.seq_len}")
+    raw_seq_len = getattr(a, "seq_len", "auto")
+    if isinstance(raw_seq_len, str) and raw_seq_len.strip().lower() == "auto":
+        req_seq_len: int | None = None
+    else:
+        if isinstance(raw_seq_len, bool):
+            raise QuantizeError(f"--seq-len must be 'auto' or an integer >= 16, got {raw_seq_len!r}")
+        try:
+            req_seq_len = int(raw_seq_len)
+        except (TypeError, ValueError):
+            raise QuantizeError(f"--seq-len must be 'auto' or an integer >= 16, got {raw_seq_len!r}") from None
+        if req_seq_len < 16:
+            raise QuantizeError(f"--seq-len must be >= 16, got {req_seq_len}")
+    raw_sens_mt = getattr(a, "sensitivity_max_tokens", "auto")
+    if raw_sens_mt is None or (isinstance(raw_sens_mt, str) and raw_sens_mt.strip().lower() == "auto"):
+        sens_max_tokens_arg: str = "auto"
+    else:
+        if isinstance(raw_sens_mt, bool):
+            raise QuantizeError(f"--sensitivity-max-tokens must be 'auto' or an integer >= 2, got {raw_sens_mt!r}")
+        try:
+            smt_i = int(raw_sens_mt)
+        except (TypeError, ValueError):
+            raise QuantizeError(f"--sensitivity-max-tokens must be 'auto' or an integer >= 2, got {raw_sens_mt!r}") from None
+        if smt_i < 2:
+            raise QuantizeError(f"--sensitivity-max-tokens must be >= 2, got {smt_i}")
+        sens_max_tokens_arg = str(smt_i)
     if int(a.threads) < 1:
         raise QuantizeError(f"--threads must be >= 1, got {a.threads}")
     if getattr(a, "low_disk", False) and a.keep_work:
@@ -719,15 +742,25 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     else:
         eff_calib_rows = DEFAULT_DENSE_CALIB_ROWS
 
+    from fitq.text.schema import detect_sparse_attention_threshold, recommended_seq_len
+
     hout_rows: int | None = None
     eff_base_rows: int = eff_calib_rows
     eff_extra_cov: int = 0
-    eff_seq_len: int = int(a.seq_len)
+    s_sparse = detect_sparse_attention_threshold(model_dir)
+    eff_seq_len: int = recommended_seq_len(model_dir, default=2048) if req_seq_len is None else int(req_seq_len)
     if text_is_prebuilt:
         effective_text_dir = Path(parsed_text[0][1])
         pre_total, pre_base, pre_seq_len = _peek_prebuilt_calib_meta(effective_text_dir)
         if pre_seq_len is not None:
             eff_seq_len = pre_seq_len
+        if s_sparse is not None and eff_seq_len <= s_sparse:
+            print(
+                f"[fitq quantize] WARNING: sparse-indexer model has S_sparse={s_sparse} tokens, but effective "
+                f"seq_len={eff_seq_len} <= {s_sparse} (attention stays in dense fallback); use seq_len >= {recommended_seq_len(model_dir)}.",
+                file=sys.stderr,
+                flush=True,
+            )
         # P0-1: When prebuilt calib dir packs base + extra coverage rows for MoE auto-coverage,
         # hout MUST run on exact base_rows matching driver.py's calib_n!
         if is_moe and eff_coverage == "auto" and pre_base is not None:
@@ -752,6 +785,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         except Exception:
             pass
     else:
+        if s_sparse is not None and eff_seq_len <= s_sparse:
+            print(
+                f"[fitq quantize] WARNING: sparse-indexer model has S_sparse={s_sparse} tokens, but --seq-len={eff_seq_len} "
+                f"<= {s_sparse} (attention stays in dense fallback); pass --seq-len auto or >= {recommended_seq_len(model_dir)}.",
+                file=sys.stderr,
+                flush=True,
+            )
         effective_text_dir = work_dir / "calib"
         hout_rows = eff_calib_rows
         eff_base_rows = eff_calib_rows
@@ -800,6 +840,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                    "--device", dev_s, "--sensitivity-mode", sens_mode]
             if sens_mode == "2pt-fp32":
                 cmd += ["--probe-pair", sens_pair]
+            if sens_max_tokens_arg != "auto":
+                cmd += ["--max-tokens", sens_max_tokens_arg]
+            elif s_sparse is not None:
+                cmd += ["--max-tokens", "auto"]
             if stream_wave_size != "auto":
                 cmd += ["--stream-wave-size", stream_wave_size]
             cmd += [*(extra or ()), "--route-rows", "auto"]
@@ -1069,7 +1113,8 @@ def parser() -> argparse.ArgumentParser:
                         help="Upper limit on rows per conversion forward batch (default: automatic sizing)")
     g_exec.add_argument("--coverage-rows", type=int, default=None,
                         help="Extra MoE coverage pool rows to pack from plain text (default: auto-sized from expert count)")
-    g_exec.add_argument("--seq-len", type=int, default=2048, help="Sequence length per packed calibration row (default: 2048)")
+    g_exec.add_argument("--seq-len", default="auto", metavar="auto|N",
+                        help="Sequence length per packed calibration row: 'auto' (>= 4096 on QSA sparse models, 2048 otherwise) or integer >= 16 (default: auto)")
     g_exec.add_argument("--domain-weights", default=None, metavar="CAT=W,...",
                         help="Optional category weights for plain text ingestion (e.g. code=0.6,chat=0.4)")
     g_exec.add_argument("--pack-mode", default="pack", choices=("pack", "single-doc"),
@@ -1083,6 +1128,8 @@ def parser() -> argparse.ArgumentParser:
                              "when custom --text has fewer rows than base + coverage")
     g_exec.add_argument("--dry-run", action="store_true", help="Validate inputs and print the stage plan JSON without running")
 
+    g_adv.add_argument("--sensitivity-max-tokens", default="auto", metavar="auto|N",
+                       help="Tokens per row passed to auto_sensitivity: 'auto' (> S_sparse on QSA sparse models, else 1024) or integer >= 2 (default: auto)")
     g_adv.add_argument("--effort", default=None, metavar="EFFORT",
                        help="Search effort label for trellis codes: 1x, 2x (asymmetric max effort: t2=2048, "
                             "t2p5=1024, t3=512 constrained, t3p5..t6=1024 dense / 512 routed), or keep<N> "

@@ -71,6 +71,9 @@ class StructuredDoc:
     tools: list[dict[str, Any]] | None = None
     sub_domain: str | None = None
     sub_lang: str | None = None
+    reasoning_effort: str | None = None
+    preserve_thinking: bool | None = None
+    enable_thinking: bool | None = None
 
 INGEST_FORMAT = "fitq-calib-ingest/1"
 TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
@@ -244,57 +247,73 @@ def _apply_chat_template_safe(
     add_generation_prompt: bool = False,
     enable_thinking: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
 ) -> str | None:
-    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` and optional ``tools`` when accepted.
+    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` and optional ``tools`` / ``reasoning_effort`` /
+    ``preserve_thinking`` when accepted.
 
-    When ``tools`` is non-empty and the tokenizer/template rejects ``tools=`` (via ``TypeError`` or a
-    Jinja ``TemplateError`` / runtime error), falls back cleanly by retrying without ``tools=`` and
-    increments ``_CHAT_TEMPLATE_TOOLS_FALLBACKS``. When ``tools`` is absent or empty, behavior is
-    byte-identical to calling without ``tools``.
+    Strict ``ValueError``s raised on explicit ``reasoning_effort`` / ``preserve_thinking`` controls are
+    propagated rather than silently swallowed; ``TypeError`` falls back cleanly on tokenizers that do not accept them.
     """
     global _CHAT_TEMPLATE_TOOLS_FALLBACKS
     if not hasattr(tok, "apply_chat_template"):
         return None
     norm = _merge_leading_system_messages(msgs)
     has_tools = isinstance(tools, list) and len(tools) > 0
+    extra_rc: dict[str, Any] = {}
+    if reasoning_effort is not None:
+        extra_rc["reasoning_effort"] = str(reasoning_effort)
+    if preserve_thinking is not None:
+        extra_rc["preserve_thinking"] = bool(preserve_thinking)
 
     def _try_call(**kwargs: Any) -> tuple[bool, str | None, BaseException | None]:
         try:
             rendered = tok.apply_chat_template(
-                norm,
-                tokenize=False,
-                add_generation_prompt=add_generation_prompt,
-                **kwargs,
+                norm, tokenize=False, add_generation_prompt=add_generation_prompt, **kwargs,
             )
             if isinstance(rendered, str) and rendered.strip():
                 return True, rendered, None
             return True, None, None
+        except ValueError:
+            if extra_rc:
+                raise
+            return False, None, None
         except Exception as exc:
             return False, None, exc
 
+    def _call_with_rc(base_kw: dict[str, Any]) -> tuple[bool, str | None, BaseException | None]:
+        if extra_rc:
+            ok, rendered, exc = _try_call(**base_kw, **extra_rc)
+            if ok:
+                return True, rendered, None
+            if not isinstance(exc, TypeError):
+                return False, None, exc
+        return _try_call(**base_kw)
+
     if has_tools:
-        ok, rendered, exc = _try_call(enable_thinking=enable_thinking, tools=tools)
+        ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking, "tools": tools})
         if ok:
             return rendered
         if isinstance(exc, TypeError):
-            ok2, rendered2, _ = _try_call(tools=tools)
+            ok2, rendered2, _ = _call_with_rc({"tools": tools})
             if ok2:
                 return rendered2
         _CHAT_TEMPLATE_TOOLS_FALLBACKS += 1
-        ok3, rendered3, exc3 = _try_call(enable_thinking=enable_thinking)
+        ok3, rendered3, exc3 = _call_with_rc({"enable_thinking": enable_thinking})
         if ok3:
             return rendered3
         if isinstance(exc3, TypeError):
-            ok4, rendered4, _ = _try_call()
+            ok4, rendered4, _ = _call_with_rc({})
             if ok4:
                 return rendered4
         return None
 
-    ok, rendered, exc = _try_call(enable_thinking=enable_thinking)
+    ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking})
     if ok:
         return rendered
     if isinstance(exc, TypeError):
-        ok2, rendered2, _ = _try_call()
+        ok2, rendered2, _ = _call_with_rc({})
         if ok2:
             return rendered2
     return None
@@ -308,14 +327,10 @@ def _render_chat_messages(
     enable_thinking: bool | None = None,
     tools: list[dict[str, Any]] | None = None,
     st: Any = None,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
 ) -> str:
-    """Format normalized chat messages using the model's chat template when available.
-
-    Disables thinking mode (``enable_thinking=False``) for records without an explicit reasoning trace
-    (no ``reasoning_content`` and no reasoning tag in assistant turns) so thinking-capable templates do
-    not inject high-effort reasoning system prompts before non-reasoning replies. Passes optional
-    ``tools`` definitions natively when supported by the tokenizer's chat template.
-    """
+    """Format normalized chat messages using the model's chat template when available."""
     from fitq.text.schema import reasoning_tag_pairs
 
     if not msgs:
@@ -323,11 +338,8 @@ def _render_chat_messages(
     norm = _merge_leading_system_messages(msgs)
     want_thinking = _has_reasoning_trace(norm, st=st) if enable_thinking is None else bool(enable_thinking)
     rendered = _apply_chat_template_safe(
-        tok,
-        norm,
-        add_generation_prompt=add_generation_prompt,
-        enable_thinking=want_thinking,
-        tools=tools,
+        tok, norm, add_generation_prompt=add_generation_prompt, enable_thinking=want_thinking,
+        tools=tools, reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
     )
     if rendered is not None:
         return rendered
@@ -349,23 +361,28 @@ def _render_chat_messages(
     return "\n".join(lines)
 
 
-def _render_record_text(obj: dict, tok: Any) -> str:
-    """Extract plain text from a JSONL / Hugging Face record.
+def _extract_thinking_controls(obj: dict) -> tuple[str | None, bool | None, bool | None]:
+    raw_re = obj.get("reasoning_effort")
+    re_val = str(raw_re).strip() if isinstance(raw_re, str) and raw_re.strip() else None
+    raw_pt = obj.get("preserve_thinking")
+    pt_val = bool(raw_pt) if isinstance(raw_pt, bool) else None
+    raw_et = obj.get("enable_thinking")
+    et_val = bool(raw_et) if isinstance(raw_et, bool) else None
+    if et_val is None and re_val is not None:
+        et_val = re_val.lower() not in ("off", "none", "disabled")
+    return re_val, pt_val, et_val
 
-    Supports common public schemas:
-      - ``text``, ``content``
-      - ``prompt`` + ``completion`` (raw concatenation) or ``prompt`` + ``response`` / ``code`` (chat turn)
-      - ``messages`` (OpenAI / Hugging Face chat format)
-      - ``conversations`` (ShareGPT ``from``/``value`` or ``role``/``content`` chat format)
-      - ``instruction`` (+ optional ``input``) + ``output`` (Alpaca format)
-      - ``question`` + ``answer`` (QA / math datasets such as GSM8K)
-      - ``problem`` + ``solution`` (math / reasoning datasets)
-      - ``code`` (standalone code field)
-    """
+
+def _render_record_text(obj: dict, tok: Any) -> str:
+    """Extract plain text from a JSONL / Hugging Face record."""
     msgs, plain = _extract_record_chat_or_text(obj)
     if msgs is not None:
         tools = _extract_record_tools(obj)
-        return _render_chat_messages(msgs, tok, tools=tools)
+        re_val, pt_val, et_val = _extract_thinking_controls(obj)
+        return _render_chat_messages(
+            msgs, tok, enable_thinking=et_val, tools=tools,
+            reasoning_effort=re_val, preserve_thinking=pt_val,
+        )
     return plain
 
 
@@ -581,7 +598,8 @@ def _read_jsonl_structured(
             msgs, plain = _extract_record_chat_or_text(obj)
             if msgs is not None:
                 tools = _extract_record_tools(obj)
-                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang))
+                re_val, pt_val, et_val = _extract_thinking_controls(obj)
+                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
                 docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
@@ -628,7 +646,8 @@ def _load_hf_structured(
             msgs, plain = _extract_record_chat_or_text(row)
             if msgs is not None:
                 tools = _extract_record_tools(row)
-                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang))
+                re_val, pt_val, et_val = _extract_thinking_controls(row)
+                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
                 docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
@@ -809,7 +828,10 @@ def _stratified_doc_order(
 def _render_structured_doc(doc: StructuredDoc, tok: Any) -> str:
     """Render a ``StructuredDoc`` into text using the model's chat template for chat records."""
     if doc.messages is not None:
-        return _render_chat_messages(doc.messages, tok, tools=doc.tools)
+        return _render_chat_messages(
+            doc.messages, tok, enable_thinking=doc.enable_thinking, tools=doc.tools,
+            reasoning_effort=doc.reasoning_effort, preserve_thinking=doc.preserve_thinking,
+        )
     return doc.text
 
 
