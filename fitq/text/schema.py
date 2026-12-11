@@ -416,3 +416,61 @@ def compile_think_patterns(st: Any = None) -> tuple[re.Pattern[str], re.Pattern[
         re.compile(f"(?:{closed_alt})", re.DOTALL),
         re.compile(f"(?:{open_alt}).*$", re.DOTALL),
     )
+
+
+def detect_sparse_attention_threshold(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> int | None:
+    """Return the QSA / sparse-indexer activation threshold ``S_sparse = budget + compress_ratio - 1`` if the
+    model configures block-sparse indexed attention, else ``None``.
+
+    Models such as ``qwen4_exp`` / ``qwen4_moe`` run dense causal attention whenever ``S <= S_sparse``
+    (e.g. ``2048 + 4 - 1 = 2051``) and only activate top-k block selection strictly above ``S_sparse``.
+    """
+    if model_dir_or_cfg is None:
+        return None
+    cfg: dict[str, Any] | None = None
+    if isinstance(model_dir_or_cfg, dict):
+        cfg = model_dir_or_cfg
+    else:
+        p = Path(model_dir_or_cfg)
+        cfg_path = p / "config.json" if p.is_dir() else p
+        if not cfg_path.is_file():
+            return None
+        try:
+            raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                cfg = raw
+        except Exception:
+            return None
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    layer_types = tc.get("layer_types") or cfg.get("layer_types") or ()
+    has_indexed = any(
+        str(lt) in ("indexed_attention", "qwen_sparse_attention", "deepseek_sparse_attention")
+        for lt in layer_types
+    )
+    budget = tc.get("indexer_budget", tc.get("token_budget", cfg.get("indexer_budget", cfg.get("token_budget"))))
+    cr = tc.get("indexer_compress_ratio", tc.get("compress_ratio", cfg.get("indexer_compress_ratio", cfg.get("compress_ratio"))))
+    if budget is None:
+        return None
+    if not has_indexed and str(cfg.get("model_type", "")) not in ("qwen4_exp", "qwen4_moe"):
+        return None
+    try:
+        b_i = int(budget)
+        cr_i = max(1, int(cr) if cr is not None else 1)
+    except (TypeError, ValueError):
+        return None
+    if b_i <= 0:
+        return None
+    return b_i + cr_i - 1
+
+
+def recommended_seq_len(model_dir_or_cfg: Path | str | dict[str, Any] | None, *, default: int = 2048) -> int:
+    """Return recommended calibration ``seq_len`` (strictly above ``S_sparse`` for sparse-indexer models)."""
+    s_sparse = detect_sparse_attention_threshold(model_dir_or_cfg)
+    if s_sparse is None or default > s_sparse:
+        return int(default)
+    cand = int(default)
+    while cand <= s_sparse:
+        cand *= 2
+    return max(cand, s_sparse + 1)

@@ -219,23 +219,49 @@ def parse_thinking_mix(raw: str) -> dict[str, float]:
     return {k: weights[k] / tot for k in _CANONICAL_MODE_ORDER if k in weights}
 
 
+def resolve_effort_map(effort_values: Any = None) -> dict[str, str]:
+    """Resolve canonical ``{'max', 'med', 'low'}`` -> API ``reasoning_effort`` map.
+
+    Defaults to OpenAI-standard ``{'max': 'high', 'med': 'medium', 'low': 'low'}``. When a model
+    spec declares ``xhigh`` and ``high`` without ``medium`` (such as Qwen4), maps
+    ``{'max': 'xhigh', 'med': 'high', 'low': 'low'}`` so invalid ``'medium'`` is never emitted.
+    """
+    if effort_values:
+        vals = {str(v).strip().lower() for v in effort_values if v is not None}
+        if "xhigh" in vals and "high" in vals and "medium" not in vals:
+            return {"max": "xhigh", "med": "high", "low": "low"}
+    return dict(_REASONING_EFFORT_MAP)
+
+
 def thinking_request_kwargs(
     mode: str,
     *,
     use_toggle: bool = True,
     send_reasoning_effort: bool = True,
+    preserve_thinking: bool | None = None,
+    effort_map: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build OpenAI request extra fields for a thinking mode."""
     if not use_toggle or mode == "native":
         return {}
+    emap = _REASONING_EFFORT_MAP if effort_map is None else effort_map
     if mode == "off":
-        return {"chat_template_kwargs": {"enable_thinking": False}}
+        ctk: dict[str, Any] = {"enable_thinking": False}
+        if preserve_thinking is not None:
+            ctk["preserve_thinking"] = bool(preserve_thinking)
+        return {"chat_template_kwargs": ctk}
     if mode == "on":
-        return {"chat_template_kwargs": {"enable_thinking": True}}
-    if mode in _REASONING_EFFORT_MAP:
-        out: dict[str, Any] = {"chat_template_kwargs": {"enable_thinking": True}}
+        ctk = {"enable_thinking": True}
+        if preserve_thinking is not None:
+            ctk["preserve_thinking"] = bool(preserve_thinking)
+        return {"chat_template_kwargs": ctk}
+    if mode in emap:
+        ctk = {"enable_thinking": True}
+        if preserve_thinking is not None:
+            ctk["preserve_thinking"] = bool(preserve_thinking)
+        out: dict[str, Any] = {"chat_template_kwargs": ctk}
         if send_reasoning_effort:
-            out["reasoning_effort"] = _REASONING_EFFORT_MAP[mode]
+            out["reasoning_effort"] = emap[mode]
         return out
     raise SelfCalibError(f"unsupported thinking mode: {mode!r}")
 
@@ -1007,6 +1033,8 @@ def run_self_calib(
     thinking_mix: str = DEFAULT_THINKING_MIX,
     no_thinking_toggle: bool = False,
     no_reasoning_effort: bool = False,
+    preserve_thinking: bool | None = None,
+    effort_map: dict[str, str] | None = None,
     external_anchor: float = DEFAULT_EXTERNAL_ANCHOR,
     external_anchor_path: str | Path | None = None,
     resume: bool = False,
@@ -1144,11 +1172,14 @@ def run_self_calib(
                 payload["presence_penalty"] = float(presence_penalty)
             if "tools" in prompt_rec:
                 payload["tools"] = prompt_rec["tools"]
+            eff_emap = _REASONING_EFFORT_MAP if effort_map is None else effort_map
             payload.update(
                 thinking_request_kwargs(
                     mode,
                     use_toggle=not no_thinking_toggle,
                     send_reasoning_effort=not no_reasoning_effort,
+                    preserve_thinking=preserve_thinking,
+                    effort_map=eff_emap,
                 )
             )
             try:
@@ -1179,6 +1210,13 @@ def run_self_calib(
                 "finish_reason": finish_reason,
                 "messages": [*prompt_rec["messages"], asst_msg],
             }
+            if not no_thinking_toggle:
+                if mode in eff_emap and not no_reasoning_effort:
+                    out_rec["reasoning_effort"] = eff_emap[mode]
+                elif mode == "off":
+                    out_rec["reasoning_effort"] = "off"
+                if preserve_thinking is not None:
+                    out_rec["preserve_thinking"] = bool(preserve_thinking)
             for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
                 if meta_k in prompt_rec:
                     out_rec[meta_k] = prompt_rec[meta_k]
@@ -1495,6 +1533,12 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Send chat_template_kwargs.enable_thinking without the reasoning_effort field",
     )
     p.add_argument(
+        "--preserve-thinking",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Optional chat_template_kwargs.preserve_thinking control (--preserve-thinking or --no-preserve-thinking)",
+    )
+    p.add_argument(
         "--external-anchor",
         type=float,
         default=DEFAULT_EXTERNAL_ANCHOR,
@@ -1542,6 +1586,7 @@ def main(argv: list[str] | None = None) -> int:
             thinking_mix=args.thinking_mix,
             no_thinking_toggle=args.no_thinking_toggle,
             no_reasoning_effort=args.no_reasoning_effort,
+            preserve_thinking=args.preserve_thinking,
             external_anchor=args.external_anchor,
             resume=args.resume,
             allow_partial=args.allow_partial,

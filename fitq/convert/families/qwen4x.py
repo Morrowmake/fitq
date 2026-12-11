@@ -194,7 +194,8 @@ class PrecomputedNGram(nn.Module):
 def indexer_mask(ix, qk, cos, sin, qchunk: int = 1024):
     rot = M().apply_rotary_pos_emb
     B, S, _ = qk.shape
-    cr, k = ix.compress_ratio, ix.block_topk
+    cr = ix.compress_ratio
+    k = getattr(ix, "block_topk", None) or (ix.token_budget // cr)
     if S <= ix.token_budget + cr - 1:
         return None
     d, H = ix.index_head_dim, ix.index_n_heads

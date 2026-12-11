@@ -171,8 +171,34 @@ def _resolve_route_rows(route_rows: int | str | None, *, base_rows: int, n_exper
     return val
 
 
+def _resolve_sensitivity_max_tokens(
+    max_tokens: int | str | None,
+    model_dir: Path | str | None = None,
+    *,
+    available_seq_len: int | None = None,
+) -> int:
+    """Resolve ``--max-tokens`` (``auto`` or explicit int) with QSA sparse-attention guard."""
+    from fitq.text.schema import detect_sparse_attention_threshold
+
+    if max_tokens is None or (isinstance(max_tokens, str) and max_tokens.strip().lower() == "auto"):
+        s_sparse = detect_sparse_attention_threshold(model_dir)
+        if s_sparse is not None:
+            want = max(DEFAULT_MAX_TOKENS, ((s_sparse + 256) // 256 + 1) * 256)
+            if available_seq_len is not None and available_seq_len >= 2:
+                return max(2, min(want, int(available_seq_len)))
+            return want
+        return DEFAULT_MAX_TOKENS
+    try:
+        val = int(max_tokens)
+    except (TypeError, ValueError) as exc:
+        raise AutoSensitivityError(f"--max-tokens must be 'auto' or an integer >= 2, got {max_tokens!r}") from exc
+    if val < 2:
+        raise AutoSensitivityError(f"--max-tokens must be >= 2, got {val}")
+    return val
+
+
 def _load_calib_tokens_stratified_plan(
-    text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
+    text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int | str = DEFAULT_MAX_TOKENS,
     *, route_rows: int | None = None, model_dir: Path | str | None = None,
     tokenizer: Any = None, return_kl_mask: bool = False,
 ):
@@ -215,7 +241,8 @@ def _load_calib_tokens_stratified_plan(
     full_kl_mask, kl_mask_source = _load_or_infer_kl_mask(
         p if p.is_dir() else None, ids, model_dir=model_dir, tokenizer=tokenizer,
     )
-    seq = max(2, min(int(max_tokens), full_seq))
+    eff_max_tokens = _resolve_sensitivity_max_tokens(max_tokens, model_dir=model_dir, available_seq_len=full_seq)
+    seq = max(2, min(eff_max_tokens, full_seq))
     min_pref, _ = _effective_window_thresholds(seq)
     kl_ok = (
         [int(full_kl_mask[i].sum().item()) >= min_pref for i in range(n_pool)]
@@ -854,7 +881,7 @@ class _ReadOnlyCleanStore:
 def run_auto_sensitivity(
     model_dir: Path | str, text_dir: Path | str, out_dir: Path | str, *,
     device: str = "cuda", model_settings: str | None = None,
-    max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int | str = DEFAULT_MAX_TOKENS,
     route_rows: int | str | None = "auto", seed: int = 0, shard: str | None = None,
     clean_cache_dir: Path | str | None = None, clean_only: bool = False,
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
@@ -1827,7 +1854,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda", help="Execution device (default: cuda)")
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
     p.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help=f"Stratified calibration rows to sweep (default: {DEFAULT_MAX_ROWS})")
-    p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help=f"Tokens per row to sweep (default: {DEFAULT_MAX_TOKENS})")
+    p.add_argument("--max-tokens", default="auto", metavar="auto|N",
+                   help=f"Tokens per row to sweep: 'auto' (> S_sparse on QSA sparse models, else {DEFAULT_MAX_TOKENS}) or integer >= 2 (default: auto)")
     p.add_argument("--route-rows", default="auto", metavar="auto|N",
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
