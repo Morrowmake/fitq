@@ -101,13 +101,67 @@ def _check_scale(name: str, s: torch.Tensor):
 
 
 # ------------------------------------------------------------------------------------------------ encoders
-def int8_rows(name: str, E: torch.Tensor, role: str = "embedding"):
-    """(record, reconstruction fp32 [R, d]) of a table in int8 rows."""
+def _mse_optimal_int8_scales(Ef: torch.Tensor, s0: torch.Tensor) -> torch.Tensor:
+    """Two-stage batched per-row MSE scale search (strictly <= naive absmax MSE per row, fp16-exact, >= SCALE_FLOOR)."""
     import torch
     from fitq.convert.quantizers import fp16_round
+
+    R, d = Ef.shape
+    if R == 0 or d <= 1:
+        return s0
+    s_best = s0.clone()
+    chunk_rows = max(1, (4 << 20) // max(1, d))
+    coarse_alphas = (1.00, 0.996, 0.992, 0.986, 0.980, 0.972, 0.962, 0.945, 0.920, 0.880, 0.800)
+    fine_deltas = (-0.004, -0.002, 0.002, 0.004)
+    for r0 in range(0, R, chunk_rows):
+        r1 = min(R, r0 + chunk_rows)
+        E_c = Ef[r0:r1]
+        s0_c = s0[r0:r1]
+        live = s0_c.view(-1) > SCALE_FLOOR
+        if not bool(live.any()):
+            continue
+        E_live = E_c[live]
+        s_live = s0_c[live]
+        q0 = torch.round(E_live / s_live).clamp(-127, 127)
+        best_mse = (E_live - s_live * q0).pow(2).sum(dim=1, dtype=torch.float64)
+        best_s = s_live.clone()
+        best_a = torch.ones_like(best_s)
+        for alpha in coarse_alphas[1:]:
+            sc = _floor_scale(fp16_round(s_live * alpha))
+            ok = torch.isfinite(sc) & (sc > 0)
+            sc_safe = torch.where(ok, sc, best_s)
+            qc = torch.round(E_live / sc_safe).clamp(-127, 127)
+            mse = (E_live - sc_safe * qc).pow(2).sum(dim=1, dtype=torch.float64)
+            better = ok.view(-1) & (mse < best_mse)
+            best_mse = torch.where(better, mse, best_mse)
+            best_s = torch.where(better[:, None], sc_safe, best_s)
+            best_a = torch.where(better[:, None], torch.full_like(best_a, alpha), best_a)
+        for delta in fine_deltas:
+            a_f = (best_a + delta).clamp(min=0.75, max=1.00)
+            sc = _floor_scale(fp16_round(s_live * a_f))
+            ok = torch.isfinite(sc) & (sc > 0)
+            sc_safe = torch.where(ok, sc, best_s)
+            qc = torch.round(E_live / sc_safe).clamp(-127, 127)
+            mse = (E_live - sc_safe * qc).pow(2).sum(dim=1, dtype=torch.float64)
+            better = ok.view(-1) & (mse < best_mse)
+            best_mse = torch.where(better, mse, best_mse)
+            best_s = torch.where(better[:, None], sc_safe, best_s)
+        s_best[r0:r1][live] = best_s
+    return s_best
+
+
+def int8_rows(name: str, E: torch.Tensor, role: str = "embedding", *, mse_clip: bool | None = None):
+    """(record, reconstruction fp32 [R, d]) of a table in int8 rows (batched MSE-optimal clipping by default)."""
+    import os
+    import torch
+    from fitq.convert.quantizers import fp16_round
+    if mse_clip is None:
+        mse_clip = os.environ.get("FITQ_INT8_MSE_CLIP", "1") != "0"
     with torch.no_grad():
         Ef = E.float()
-        s = _floor_scale(fp16_round(Ef.abs().amax(1, keepdim=True) / 127))
+        s0 = _floor_scale(fp16_round(Ef.abs().amax(1, keepdim=True) / 127))
+        _check_scale(name, s0)
+        s = _mse_optimal_int8_scales(Ef, s0) if mse_clip else s0
         _check_scale(name, s)
         q = torch.round(Ef / s).clamp(-127, 127) + 0.0      # + 0.0: -0 -> +0, the reader's fp32(u - 128) (bit-identical)
         rec = TableRowsTensor(name, "int8row", tuple(E.shape), s.view(-1).to(torch.float16).cpu(),

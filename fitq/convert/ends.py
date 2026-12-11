@@ -130,11 +130,20 @@ def _round_head_chunk(
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(torch.float16).cpu())
     elif head_chol is not None:
+        from fitq.convert.refit import fine_coldlq_enabled, post_ldlq_refit_item, schur_refit_enabled
+
+        do_schur, do_fine = schur_refit_enabled(), fine_coldlq_enabled()
         q = head_choice.quantizer("lm_head")
         cap = _Capture(q, Wr.shape[0], Din)
-        Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
+        Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol,
+                 inplace=not (do_schur or do_fine))
+        states_c, s_c = cap.states, q.s.reshape(Wr.shape[0]).float().clone()
+        if (do_schur or do_fine) and states_c is not None:
+            Q, states_c, s_c = post_ldlq_refit_item(
+                Wr, Hq, None, q, Q, states_c, s_c, damp=ctx.damp, do_schur=do_schur, do_fine=do_fine,
+            )
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
-        got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(torch.float16).cpu())
+        got = dict(codes=states_c.to(st_dtype).cpu(), s=s_c.to(torch.float16).cpu())
     else:
         r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head"), consume_w=True)],
                         damp=ctx.damp, lazy=ctx.lazy)["lm_head"]

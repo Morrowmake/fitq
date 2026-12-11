@@ -164,6 +164,10 @@ def parser():
                         "(pins literal beam keep N at the spec's default unit). Recorded in every tensor entry")
     p.add_argument("--end", default=DEFAULTS["end"], choices=[None, "widened", "constrained"])
     p.add_argument("--kernel", default=DEFAULTS["kernel"], choices=["auto", "generic"])
+    p.add_argument("--no-schur-refit", action="store_true",
+                   help="disable post-LDLQ coupled (H_in, H_out) Schur row-scale refit")
+    p.add_argument("--no-fine-coldlq", action="store_true",
+                   help="disable zero-Viterbi split-trellis fine-bit Coordinate Descent refinement")
     p.add_argument("--trunc-rerun", default="off", choices=["off", "pm_viterbi"],
                    help="handling when a fast encoder kernel's candidate buffer truncates under ties: off = hard error "
                         "(default) | pm_viterbi = re-run those sequences on the reference pm_viterbi kernel (counted, logged)")
@@ -592,6 +596,10 @@ def recipe_of(a, choice, st=None) -> dict:
         r["width_map"] = dict(dev["width_map"])
     if getattr(a, "embedding", "int8row") != "int8row":   # recorded only when not the default int8 rows
         r["embedding"] = dev["embedding"] = canonical_value(a.embedding)
+    if getattr(a, "no_schur_refit", False):
+        dev["schur_refit"] = False
+    if getattr(a, "no_fine_coldlq", False):
+        dev["fine_coldlq"] = False
     r["deviations"] = dev
     return r
 
@@ -765,9 +773,13 @@ def fp32_ieee(set_: bool = True) -> dict:
 
 
 def set_l1(a, choice):
-    """--block-order (off by default): set process-wide (twosided.BLOCK_ORDER, read by round_items)."""
-    from fitq.convert import twosided
+    """--block-order and post-LDLQ refit toggles: set process-wide."""
+    from fitq.convert import refit, twosided
     twosided.BLOCK_ORDER = a.block_order
+    if getattr(a, "no_schur_refit", False):
+        refit.SCHUR_REFIT = False
+    if getattr(a, "no_fine_coldlq", False):
+        refit.FINE_COLDLQ = False
 
 
 def layer_set(layers: str | None, L: int) -> tuple[list, bool]:

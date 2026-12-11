@@ -1058,6 +1058,14 @@ class PMCode:
                 idx = torch.arange(ph, n, 4, device=st.device)
                 out[..., idx, :] = qbytes_ref(st[..., idx], (ph + par0) & 3, self)
             return out
+        if not st.is_cuda:
+            n = st.shape[-1]
+            out = torch.empty(*st.shape, self.V, dtype=torch.long, device=st.device)
+            p = max(1, int(self.phases))
+            for ph in range(p):
+                idx = torch.arange(ph, n, p, device=st.device)
+                out[..., idx, :] = qbytes_ref(st[..., idx], (ph + par0) % p, self)
+            return out
         return load("hx_pmvit").decode(st.contiguous(), par0, *self._args()).long()[..., :self.V]
 
     def decode(self, st, par0=0):

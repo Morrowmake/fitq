@@ -806,6 +806,7 @@ class Item:
     group: str | None = None
     precomputed_in: tuple[torch.Tensor, ...] | None = None
     consume_w: bool = False
+    damp_out: float | None = None
 
 
 @dataclass
@@ -879,7 +880,10 @@ def input_block_order(H: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return blocks, (blocks[:, None] * 16 + torch.arange(16)).flatten()
 
 
-def _round_input_order(items: list[Item], damp: float, lazy: int, log) -> dict[str, Result]:
+def _round_input_order(
+    items: list[Item], damp: float, lazy: int, log,
+    *, schur_refit: bool | None = None, fine_coldlq: bool | None = None,
+) -> dict[str, Result]:
     """round_items with --block-order input: every tile-trellis item rounded on its column-permuted W and H (items
     sharing one H share one permuted copy, so stacked groups stay stacked), results back in storage order; other
     items (plain 8-bit) unchanged."""
@@ -897,7 +901,9 @@ def _round_input_order(items: list[Item], damp: float, lazy: int, log) -> dict[s
         perm[it.name] = (blocks, cols)
         pit.append(replace(it, W=it.W[:, cols.to(it.W.device)], H=Hp, precomputed_in=None, consume_w=True))
     del hp
-    out = _round_storage_order(pit, damp, lazy, log)
+    out = _round_storage_order(
+        pit, damp, lazy, log, schur_refit=schur_refit, fine_coldlq=fine_coldlq,
+    )
     del pit
     for name, (blocks, cols) in perm.items():
         inv, binv = torch.empty_like(cols), torch.empty_like(blocks)
@@ -910,8 +916,10 @@ def _round_input_order(items: list[Item], damp: float, lazy: int, log) -> dict[s
 
 
 @torch.no_grad()
-def round_items(items: list[Item], damp: float, lazy: int = 128, log=None, order: str | None = None
-                ) -> dict[str, Result]:
+def round_items(
+    items: list[Item], damp: float, lazy: int = 128, log=None, order: str | None = None,
+    *, schur_refit: bool | None = None, fine_coldlq: bool | None = None,
+) -> dict[str, Result]:
     """Rounds every item: the two-sided ones (Hop given) in lockstep (one quantiser call per wavefront), then the
     one-sided ones (stacked per group when row-separable). Returns {name: Result}. order: the LDLQ block order of the
     tile-trellis items (BLOCK_ORDERS; None = BLOCK_ORDER, the --block-order of the run)."""
@@ -919,24 +927,33 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None, order
     if order not in BLOCK_ORDERS:
         raise ValueError(f"block order {order!r}: one of {BLOCK_ORDERS}")
     if order == "input":
-        return _round_input_order(items, damp, lazy, log)
-    return _round_storage_order(items, damp, lazy, log)
+        return _round_input_order(
+            items, damp, lazy, log, schur_refit=schur_refit, fine_coldlq=fine_coldlq,
+        )
+    return _round_storage_order(
+        items, damp, lazy, log, schur_refit=schur_refit, fine_coldlq=fine_coldlq,
+    )
 
 
-def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict[str, Result]:
-    """round_items in storage order (the decided recipe)."""
+def _round_storage_order(
+    items: list[Item], damp: float, lazy: int, log,
+    *, schur_refit: bool | None = None, fine_coldlq: bool | None = None,
+) -> dict[str, Result]:
+    """round_items in storage order with optional post-LDLQ Schur row-scale refit + split fine-bit CD."""
+    from fitq.convert.refit import fine_coldlq_enabled, post_ldlq_refit_item, schur_refit_enabled
+
+    do_schur = schur_refit_enabled() if schur_refit is None else bool(schur_refit)
+    do_fine = fine_coldlq_enabled() if fine_coldlq is None else bool(fine_coldlq)
+
     out: dict[str, Result] = {}
     two = [it for it in items if it.Hop is not None]
     one = [it for it in items if it.Hop is None]
-    # Deduplicate input-side Cholesky + reversed block inverses across two-sided projections sharing the same H tensor
-    # (e.g. q/k/v or gate/up sharing rotated Hq in round_dense): 0-bit identical and reduces peak VRAM.
     h_counts: dict[int, int] = {}
     for it in two:
         if it.precomputed_in is None:
             hid = id(it.H)
             h_counts[hid] = h_counts.get(hid, 0) + 1
     pre_in_cache: dict[int, tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
-    # lockstep groups by canonical encoder value key (never fragile CodeChoice object identity)
     by_code: dict = {}
     for it in two:
         by_code.setdefault(_quantizer_group_key(it.q), []).append(it)
@@ -944,6 +961,7 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
         for part in by_code.values():
             t0 = time.time()
             specs = []
+            hops_saved: list[torch.Tensor | None] = []
             for it in part:
                 pin = it.precomputed_in
                 if pin is None:
@@ -954,12 +972,21 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                             if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
                                 pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
                         pin = pre_in_cache.get(hid)
+                hops_saved.append(it.Hop if (do_schur or do_fine) else None)
                 specs.append((it.W, it.H, it.Hop, it.q, it.name, pin))
                 it.Hop = None
             res = ldlq2_multi(specs, damp=damp)
             dt = time.time() - t0
             ntot = sum(it.W.numel() for it in part)
-            for it, (Q, states, s) in zip(part, res):
+            for idx_p, (it, (Q, states, s)) in enumerate(zip(part, res)):
+                hop_ref = hops_saved[idx_p]
+                hops_saved[idx_p] = None
+                if do_schur or do_fine:
+                    Q, states, s = post_ldlq_refit_item(
+                        it.W, it.H, hop_ref, it.q, Q, states, s,
+                        damp=damp, damp_out=it.damp_out, do_schur=do_schur, do_fine=do_fine,
+                    )
+                del hop_ref
                 out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
     finally:
         pre_in_cache.clear()
@@ -974,9 +1001,6 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
             units.append([it])
         else:
             grp.append(it)
-    # rows are independent given H for a row-separable quantiser: a unit of several items = one stacked matrix,
-    # identical result. Units sharing the same canonical encoder value key run in lockstep: one encoder call per
-    # column block over all of them to maximise GPU utilisation; the others one by one
     batches: list[list[list[Item]]] = []
     batch_by_key: dict = {}
     for u in units:
@@ -999,14 +1023,14 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
         for u in b:
             if len(u) == 1:
                 W = u[0].W
-                can_inplace = bool(u[0].consume_w)
+                # Keep original W intact for post-LDLQ refit when Schur/fine-CD is active
+                can_inplace = bool(u[0].consume_w) and not (do_schur or do_fine)
             else:
                 W = torch.cat([it.W for it in u])
                 can_inplace = True
             caps.append(_Capture(u[0].q, *W.shape))
             jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
             job_inplace.append(can_inplace)
-        # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
         if len(jobs) > 1:
             ptr_counts: dict[int, int] = {}
             for jW, _, _, _ in jobs:
@@ -1038,8 +1062,15 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
             r0 = 0
             for it in u:
                 mi = it.W.shape[0]
-                res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
-                                      states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                Qi = Q[r0:r0 + mi]
+                si = s_all[r0:r0 + mi]
+                sti = None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16]
+                if (do_schur or do_fine) and sti is not None:
+                    Qi, sti, si = post_ldlq_refit_item(
+                        it.W, it.H, None, q, Qi, sti, si,
+                        damp=damp, do_schur=do_schur, do_fine=do_fine,
+                    )
+                res[it.name] = Result(Q=Qi, s=si, states=sti,
                                       u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
                 r0 += mi
     for u in units:   # the items' order (callers write records in it)
