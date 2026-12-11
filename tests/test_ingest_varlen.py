@@ -553,10 +553,10 @@ def test_self_calib_multiturn_turns2_followup_and_tool_observation_to_single_doc
             "messages": [{"role": "user", "content": "Explain backpressure in streaming queues."}],
         },
         {
-            "id": "stem_inelig",
-            "category": "stem",
-            "sub_domain": "stem_math",
-            "messages": [{"role": "user", "content": "Prove the Cauchy-Schwarz inequality."}],
+            "id": "long_inelig",
+            "category": "long_context",
+            "sub_domain": "long_papers",
+            "messages": [{"role": "user", "content": "Summarize the methodology section."}],
         },
         {
             "id": "code_already_long",
@@ -655,9 +655,15 @@ def test_self_calib_multiturn_turns2_followup_and_tool_observation_to_single_doc
     assert [m["role"] for m in by_id["chat_fail_t2"]["messages"]] == ["user", "assistant"]
     assert "turns_generated" not in by_id["chat_fail_t2"]
 
-    # stem_inelig & code_already_long stayed 1 turn
-    assert [m["role"] for m in by_id["stem_inelig"]["messages"]] == ["user", "assistant"]
+    # long_inelig & code_already_long stayed 1 turn
+    assert [m["role"] for m in by_id["long_inelig"]["messages"]] == ["user", "assistant"]
     assert [m["role"] for m in by_id["code_already_long"]["messages"]] == ["user", "assistant"]
+
+    # Verify all 6 short-reply domains have 8 distinct follow-up prompts (48 total)
+    from fitq.text.self_calib import _DOMAIN_FOLLOWUP_PROMPTS
+    for dom in ("code", "structured", "agentic", "chat", "stem", "multilingual"):
+        opts = _DOMAIN_FOLLOWUP_PROMPTS[dom]
+        assert len(opts) == 8 and len(set(opts)) == 8
 
     # Plug directly into single-doc ingest!
     tok = _ThinkChatMLTok()

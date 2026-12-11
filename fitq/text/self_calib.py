@@ -94,48 +94,68 @@ NON_THINK_FLOOR_RATIO = 0.40
 
 NATURAL_EOS_REASONS = frozenset({"stop", "tool_calls", "function_call", "end_turn", "eos"})
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
-MULTITURN_ELIGIBLE_DOMAINS = frozenset({"agentic", "tools", "chat", "code", "structured"})
+MULTITURN_ELIGIBLE_DOMAINS = frozenset({"agentic", "tools", "chat", "code", "structured", "stem", "math", "multilingual"})
 
 _DOMAIN_FOLLOWUP_PROMPTS: dict[str, tuple[str, ...]] = {
     "code": (
-        (
-            "Now walk through the main edge cases, failure modes, and time/space complexity of your solution, "
-            "then add concrete unit tests covering boundary inputs and any hardening improvements."
-        ),
-        (
-            "Review your implementation for production robustness: handle malformed or extreme inputs explicitly, "
-            "explain the key invariants, and show worked input/output examples verifying each case."
-        ),
+        "Walk through the edge cases, failure modes, and time/space complexity of your solution, then add unit tests covering boundary inputs.",
+        "Review your implementation for production robustness: handle malformed or extreme inputs explicitly and show worked input/output examples.",
+        "Refactor the core logic for clarity and maintainability without changing behavior, then explain what changed and why.",
+        "How would this behave under high concurrency or very large inputs? Identify bottlenecks and show an optimized variant.",
+        "Write a concise debugging guide for the three most likely bugs a caller could introduce when integrating this code.",
+        "Compare this approach against one alternative design, explaining the trade-offs and when you would switch.",
+        "Add strict input validation and typed error handling, then show example tests verifying both success and error paths.",
+        "Trace your code step-by-step on a tricky non-trivial example and verify every intermediate state.",
     ),
     "structured": (
-        (
-            "Validate this structured output against strict edge cases (missing optional fields, nulls, escaping, "
-            "and boundary types), then provide a contrasting second valid record plus a concise schema checklist."
-        ),
-        (
-            "Extend the structured output with explicit error/status handling fields and a second realistic example, "
-            "explaining each constraint and normalization rule clearly."
-        ),
+        "Validate this structured output against strict edge cases (missing optional fields, nulls, escaping, boundary types) and add a second valid record.",
+        "Extend the structured output with explicit status/error handling fields and a contrasting realistic example explaining each rule.",
+        "Show one subtly invalid version of this structure, explain why it violates the schema, and provide the corrected version.",
+        "Convert the same payload into a stricter normalized representation (consistent types, explicit units/defaults) and document each constraint.",
+        "Add a second example representing an unusual corner case and verify both examples against a concise validation checklist.",
+        "Write a compact query or transformation over this structure that extracts summary fields and handles missing entries safely.",
+        "Compare two schema design choices here (strict vs extensible fields) and show how versioning should be represented.",
+        "Audit the output for ambiguity, precision loss, or quoting/delimiter traps, then tighten any weak fields.",
     ),
     "agentic": (
-        (
-            "Verify the key assumptions behind that answer: outline concrete verification checks, a fallback or "
-            "rollback plan if an upstream tool returns partial or stale data, and a concise operator summary."
-        ),
-        (
-            "Detail what follow-up diagnostic checks and recovery actions should be taken if the primary dependency "
-            "degrades or times out, including a step-by-step remediation checklist."
-        ),
+        "Verify the key assumptions behind that answer: outline concrete verification checks, a rollback plan if a tool returns stale data, and an operator summary.",
+        "Detail what follow-up diagnostic checks and recovery actions to take if the primary dependency degrades or times out.",
+        "Suppose the first check returns an unexpected partial error — walk through your exact branching decision tree and next actions.",
+        "List the minimum permissions, preconditions, and idempotency checks needed before executing those steps safely in production.",
+        "Summarize what telemetry or logs would prove the action succeeded versus silently failed, and how to detect drift.",
+        "Propose a dry-run validation plan that tests the workflow end-to-end without mutating live state.",
+        "Identify the highest-risk step in your plan, explain how it could fail, and add an explicit safeguard.",
+        "Rewrite the operational handoff as a concise runbook with clear stop conditions and escalation triggers.",
     ),
     "chat": (
-        (
-            "Go deeper on the practical trade-offs and edge cases involved, illustrate with two concrete real-world "
-            "examples, and close with a structured actionable checklist."
-        ),
-        (
-            "Address the strongest counterarguments and common pitfalls with this approach, then provide a clear "
-            "step-by-step guide someone could follow to apply it reliably."
-        ),
+        "Go deeper on the practical trade-offs and edge cases involved, illustrate with two concrete examples, and close with an actionable checklist.",
+        "Address the strongest counterarguments and common pitfalls with this approach, then give a clear step-by-step guide.",
+        "How would your recommendation change for a beginner versus an experienced practitioner? Contrast both briefly.",
+        "Give a realistic scenario where this advice would backfire and explain how to recognize it early.",
+        "Distill the core principles into a short decision framework someone can apply under time pressure.",
+        "Compare two concrete real-world cases where different choices make sense, highlighting the decisive factors.",
+        "What misconceptions do people most often have about this topic, and how would you correct each one clearly?",
+        "Turn the main takeaways into a practical one-week plan with measurable checkpoints.",
+    ),
+    "stem": (
+        "Double-check the derivation using an independent method or limiting-case sanity check, and verify all units/dimensions.",
+        "Test your result on two concrete numerical boundary cases and explain what happens at the extremes.",
+        "What assumptions were required for this derivation to hold, and how does the conclusion change when one assumption is relaxed?",
+        "Provide a clear physical or geometric intuition for why the result takes this form, plus one related follow-up problem with its solution.",
+        "Check for subtle sign, domain, or convergence pitfalls in the proof and tighten any hand-waved step.",
+        "Generalize the problem by one degree (or parameter) and derive how the answer scales.",
+        "Walk through a common mistake students make on this type of problem and prove why that shortcut fails.",
+        "Summarize the key theorem/principle used and apply it to a fresh analogous example.",
+    ),
+    "multilingual": (
+        "Reply in the exact same language as your previous answer: expand on the nuances, give two concrete examples, and summarize the key points.",
+        "Reply in the exact same language as your previous answer: address likely counterarguments or exceptions and provide practical guidance.",
+        "Reply in the exact same language as your previous answer: illustrate the idea with a realistic dialogue or everyday scenario.",
+        "Reply in the exact same language as your previous answer: explain common misunderstandings and clarify each one concisely.",
+        "Reply in the exact same language as your previous answer: compare two contrasting perspectives and conclude with a balanced takeaway.",
+        "Reply in the exact same language as your previous answer: rewrite the main explanation for a non-specialist audience with clear analogies.",
+        "Reply in the exact same language as your previous answer: outline step-by-step next actions and potential pitfalls to avoid.",
+        "Reply in the exact same language as your previous answer: provide a deeper historical or cultural context relevant to the topic.",
     ),
 }
 
@@ -893,7 +913,12 @@ def build_followup_turns(prompt_rec: dict[str, Any], asst_msg: dict[str, Any]) -
         }]
 
     raw_cat = str(prompt_rec.get("category") or "chat").strip().lower()
-    dom_key = "agentic" if raw_cat == "tools" else (raw_cat if raw_cat in _DOMAIN_FOLLOWUP_PROMPTS else "chat")
+    if raw_cat == "tools":
+        dom_key = "agentic"
+    elif raw_cat == "math":
+        dom_key = "stem"
+    else:
+        dom_key = raw_cat if raw_cat in _DOMAIN_FOLLOWUP_PROMPTS else "chat"
     options = _DOMAIN_FOLLOWUP_PROMPTS[dom_key]
     pid = str(prompt_rec.get("id") or "")
     pick = hashlib.sha256(pid.encode("utf-8")).digest()[0] % len(options)
