@@ -3,17 +3,26 @@
 """Pure-math stand-in quantization, floor-cancelling 2-point curve fitting, and regime interpolation for auto_sensitivity."""
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
-from typing import Any
+import shutil
+from typing import Any, Callable
 
 import torch
 
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
 
 SHARD_FORMAT = "fitq-sensitivity-shard/2"
+CLEAN_CACHE_FORMAT = "fitq-sens-clean-cache/1"
+CLEAN_SHARD_FORMAT = "fitq-sens-clean-shard/1"
+CLEAN_ROUTE_FORMAT = "fitq-sens-clean-route/1"
+_DTYPE_BY_STR: dict[str, torch.dtype] = {
+    "torch.float32": torch.float32, "torch.float16": torch.float16,
+    "torch.bfloat16": torch.bfloat16, "torch.float64": torch.float64,
+}
 ADAPTIVE_ROUTE_MIN_HITS = 10
 ADAPTIVE_ROUTE_TAIL_FRAC = 0.05
 ADAPTIVE_ROUTE_SPEARMAN_TARGET = 0.99
@@ -1156,3 +1165,695 @@ def _order_probe_units(
     best_i = max(range(len(units_to_probe)),
                  key=lambda i: sum(int(p.numel()) * int(p.element_size()) for p in matched_by_uid[units_to_probe[i].uid]))
     return [u for i, u in enumerate(units_to_probe) if i != best_i] + [units_to_probe[best_i]], True
+
+
+# ---------------------------------------------------------------------------------------------------- spill & clean-cache I/O
+def _fadvise_dontneed(fd: int, off: int = 0, nbytes: int = 0) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
+def _write_raw_tensor_bin(fp: Path, t_cpu: torch.Tensor) -> tuple[Path, tuple[int, ...], torch.dtype, int]:
+    t_c = t_cpu.detach().cpu().contiguous()
+    tb = int(t_c.numel()) * int(t_c.element_size())
+    row_b = int(t_c[0].numel()) * int(t_c.element_size()) if (t_c.ndim >= 1 and t_c.shape[0] > 0) else tb
+    fd = os.open(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with memoryview(t_c.view(torch.uint8).numpy()).cast("B") as mv:
+            off = 0
+            while off < len(mv):
+                off += os.write(fd, mv[off:])
+        _fadvise_dontneed(fd)
+    finally:
+        os.close(fd)
+    return (fp, tuple(t_c.shape), t_c.dtype, row_b)
+
+
+def _read_raw_tensor_slice(
+    meta: tuple[Path, tuple[int, ...], torch.dtype, int], r0: int, r1: int, *, drop_cache: bool = True,
+) -> torch.Tensor:
+    fp, shape, dt, row_b = meta
+    n_total = int(shape[0]) if shape else 0
+    r0_c = max(0, min(n_total, int(r0)))
+    r1_c = max(r0_c, min(n_total, int(r1)))
+    n_rows = r1_c - r0_c
+    if n_rows == 0:
+        return torch.empty((0, *shape[1:]), dtype=dt)
+    nbytes, off = n_rows * row_b, r0_c * row_b
+    fd = os.open(fp, os.O_RDONLY)
+    try:
+        buf, rem, cur_off = bytearray(), nbytes, off
+        while rem > 0:
+            chunk = os.pread(fd, rem, cur_off)
+            if not chunk:
+                raise EOFError(f"{fp}: short read at byte {cur_off}")
+            buf.extend(chunk)
+            cur_off += len(chunk)
+            rem -= len(chunk)
+        if drop_cache:
+            _fadvise_dontneed(fd, off, nbytes)
+    finally:
+        os.close(fd)
+    return torch.frombuffer(buf, dtype=dt).reshape((n_rows, *shape[1:]))
+
+
+def pwrite_raw_tensor_rows(
+    cache_dir: Path, filename: str, t_cpu: torch.Tensor, row0: int, total_rows: int,
+) -> dict[str, Any]:
+    """Write a disjoint contiguous row slice into ``cache_dir/.tmp_<filename>`` at byte offset ``row0 * row_bytes``."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    t_c = t_cpu.detach().cpu().contiguous()
+    if t_c.ndim < 1 or int(t_c.shape[0]) <= 0:
+        raise AutoSensitivityError(f"pwrite_raw_tensor_rows({filename}): expected non-empty tensor, got shape {tuple(t_c.shape)}")
+    n_rows = int(t_c.shape[0])
+    r0_i, tot_i = int(row0), int(total_rows)
+    if r0_i < 0 or (r0_i + n_rows) > tot_i:
+        raise AutoSensitivityError(f"pwrite_raw_tensor_rows({filename}): row slice [{r0_i}, {r0_i + n_rows}) out of [0, {tot_i})")
+    row_b = int(t_c[0].numel()) * int(t_c.element_size())
+    byte_off = r0_i * row_b
+    tmp_name = f".tmp_{filename}"
+    fp = cache_dir / tmp_name
+    fd = os.open(fp, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        with memoryview(t_c.view(torch.uint8).numpy()).cast("B") as mv:
+            written = 0
+            while written < len(mv):
+                written += os.pwrite(fd, mv[written:], byte_off + written)
+        _fadvise_dontneed(fd, byte_off, n_rows * row_b)
+    finally:
+        os.close(fd)
+    return {
+        "file": filename,
+        "tmp_file": tmp_name,
+        "shape": [tot_i, *(int(x) for x in t_c.shape[1:])],
+        "dtype": str(t_c.dtype),
+        "row_bytes": int(row_b),
+        "nbytes": int(tot_i) * int(row_b),
+    }
+
+
+class _TensorSpillStore:
+    """Bounded-VRAM / bounded-RAM CPU / raw-binary disk spill store (shared by history, stream bank, and q-cache)."""
+
+    def __init__(self, spill_dir: Path, mem_cap_bytes: int, *, prefix: str = "h",
+                 vram_dev: torch.device | None = None, vram_cap_bytes: int = 0,
+                 vram_reserve_gib: float | None = None):
+        self.spill_dir, self.mem_cap_bytes, self._prefix = Path(spill_dir), max(0, int(mem_cap_bytes)), prefix
+        self.vram_dev = vram_dev if (vram_dev is not None and vram_dev.type == "cuda") else None
+        self.vram_cap_bytes = max(0, int(vram_cap_bytes)) if self.vram_dev is not None else 0
+        self._vram_reserve_gib = None if vram_reserve_gib is None else float(vram_reserve_gib)
+        self._vram: dict[int, torch.Tensor] = {}
+        self._mem: dict[int, torch.Tensor] = {}
+        self._disk: dict[int, tuple[Path, tuple[int, ...], torch.dtype, int]] = {}
+        self._vram_bytes = self._mem_bytes = self._disk_bytes = self._seq = 0
+        self.peak_live_slots = self.peak_live_bytes = 0
+
+    def _record_peak(self) -> None:
+        live_slots = len(self._vram) + len(self._mem) + len(self._disk)
+        live_bytes = self._vram_bytes + self._mem_bytes + self._disk_bytes
+        if live_slots > self.peak_live_slots:
+            self.peak_live_slots = live_slots
+        if live_bytes > self.peak_live_bytes:
+            self.peak_live_bytes = live_bytes
+
+    def put(self, key: int, t: torch.Tensor, *, first_wins: bool = False, overwrite_file: bool = False) -> None:
+        from fitq.convert.runner import (
+            proportional_vram_reserve_gib as _proportional_vram_reserve_gib,
+            same_device as _same_device,
+            vram_budget_bytes as _vram_budget_bytes,
+        )
+
+        if first_wins and (key in self._vram or key in self._mem or key in self._disk):
+            return
+        tb = int(t.numel()) * int(t.element_size())
+        if not first_wins:
+            self.pop(key, keep_disk=overwrite_file)
+        put_reserve_gib = (
+            self._vram_reserve_gib
+            if self._vram_reserve_gib is not None
+            else _proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)
+        )
+        can_vram = (
+            self.vram_dev is not None
+            and _same_device(t.device, self.vram_dev)
+            and (self._vram_bytes + tb <= self.vram_cap_bytes)
+            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=put_reserve_gib))
+        )
+        if can_vram:
+            self._vram[key] = t.detach().clone()
+            self._vram_bytes += tb
+            self._record_peak()
+            return
+        t_cpu = t.detach().to("cpu", copy=True).contiguous() if (first_wins or t.is_cuda) else t.detach().cpu().contiguous()
+        if not (overwrite_file and key in self._disk) and (self._mem_bytes + tb <= self.mem_cap_bytes):
+            if key in self._disk:
+                old_m = self._disk.pop(key)
+                self._disk_bytes = max(0, self._disk_bytes - (int(old_m[1][0]) * int(old_m[3]) if old_m[1] else 0))
+            self._mem[key] = t_cpu
+            self._mem_bytes += tb
+            self._record_peak()
+            return
+        self.spill_dir.mkdir(parents=True, exist_ok=True)
+        if overwrite_file and key in self._disk:
+            old_m = self._disk[key]
+            self._disk_bytes = max(0, self._disk_bytes - (int(old_m[1][0]) * int(old_m[3]) if old_m[1] else 0))
+            fp = old_m[0]
+        else:
+            fp = self.spill_dir / f"{self._prefix}{self._seq if first_wins else key:03d}.bin"
+        self._seq += 1
+        meta = _write_raw_tensor_bin(fp, t_cpu)
+        self._disk[key] = meta
+        self._disk_bytes += int(meta[1][0]) * int(meta[3]) if meta[1] else tb
+        del t_cpu
+        self._record_peak()
+
+    def alloc_slot(self, t: torch.Tensor) -> int:
+        k = self._seq
+        self._seq += 1
+        self.put(k, t)
+        return k
+
+    def get_slice(self, key: int, r0: int, r1: int, *, drop_cache: bool = False) -> torch.Tensor:
+        return self._mem[key][r0:r1] if key in self._mem else _read_raw_tensor_slice(self._disk[key], r0, r1, drop_cache=drop_cache)
+
+    def get_full(self, key: int, *, drop_cache: bool = False) -> torch.Tensor:
+        return self._mem[key] if key in self._mem else self.get_slice(key, 0, int(self._disk[key][1][0]), drop_cache=drop_cache)
+
+    def get(self, key: int, dev: torch.device) -> torch.Tensor | None:
+        from fitq.convert.runner import same_device as _same_device
+
+        if key in self._vram:
+            t = self._vram[key]
+            return t if _same_device(t.device, dev) else t.to(dev)
+        if key in self._mem:
+            return self._mem[key].to(dev)
+        if key in self._disk:
+            return self.get_full(key, drop_cache=True).to(dev)
+        return None
+
+    def can_fit_in_mem_or_vram(self, t: torch.Tensor) -> bool:
+        from fitq.convert.runner import (
+            proportional_vram_reserve_gib as _proportional_vram_reserve_gib,
+            same_device as _same_device,
+            vram_budget_bytes as _vram_budget_bytes,
+        )
+
+        tb = int(t.numel()) * int(t.element_size())
+        if (
+            self.vram_dev is not None
+            and _same_device(t.device, self.vram_dev)
+            and (self._vram_bytes + tb <= self.vram_cap_bytes)
+            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=_proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)))
+        ):
+            return True
+        return (self._mem_bytes + tb) <= self.mem_cap_bytes
+
+    def pop_matching(self, pred: Callable[[int], bool]) -> None:
+        keys = [k for k in (set(self._vram) | set(self._mem) | set(self._disk)) if pred(k)]
+        for k in keys:
+            self.pop(k)
+
+    def pop(self, key: int, *, keep_disk: bool = False) -> None:
+        if key in self._vram:
+            old = self._vram.pop(key)
+            self._vram_bytes = max(0, self._vram_bytes - int(old.numel()) * int(old.element_size()))
+        if key in self._mem:
+            old = self._mem.pop(key)
+            self._mem_bytes = max(0, self._mem_bytes - int(old.numel()) * int(old.element_size()))
+        if not keep_disk and key in self._disk:
+            old_m = self._disk.pop(key)
+            self._disk_bytes = max(0, self._disk_bytes - (int(old_m[1][0]) * int(old_m[3]) if old_m[1] else 0))
+            Path(old_m[0]).unlink(missing_ok=True)
+
+    @property
+    def disk_count(self) -> int:
+        return len(self._disk)
+
+    def clear(self) -> None:
+        self._vram.clear()
+        self._mem.clear()
+        for meta in self._disk.values():
+            Path(meta[0]).unlink(missing_ok=True)
+        self._disk.clear()
+        self._vram_bytes = self._mem_bytes = self._disk_bytes = 0
+        if self.spill_dir.exists():
+            shutil.rmtree(self.spill_dir, ignore_errors=True)
+
+    close = clear
+
+
+class _OverlayHist:
+    """Per-stream history view over clean store with mutated overrides."""
+
+    def __init__(self, base: Any, overrides: dict[int, int], slice_fn):
+        self.base, self.overrides, self.slice_fn = base, overrides, slice_fn
+
+    def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:
+        if idx in self.overrides:
+            return self.slice_fn(self.overrides[idx], r0, r1)
+        return self.base.get_slice(idx, r0, r1) if hasattr(self.base, "get_slice") else self.base[idx][r0:r1]
+
+
+def _clean_cache_sig(
+    model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
+    dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
+    sensitivity_mode: str = "1pt-legacy", seed: int = 0, kl_mask: torch.Tensor | None = None,
+) -> dict[str, Any]:
+    from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256
+
+    cfg_p = model_path / "config.json"
+    ids_c = ids.detach().cpu().contiguous()
+    rr_val: int | str = int(ids_c.shape[0]) if route_rows is None else (str(route_rows) if isinstance(route_rows, str) else int(route_rows))
+    sig: dict[str, Any] = {
+        "format": CLEAN_CACHE_FORMAT,
+        "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else "",
+        "ids_sha256": hashlib.sha256(ids_c.view(torch.uint8).numpy().tobytes()).hexdigest(),
+        "rows": int(ids_c.shape[0]), "route_rows": rr_val, "seq_len": int(ids_c.shape[1]),
+        "domains": list(domains), "n_layers": int(n_layers),
+        "schedule": [[int(l), int(p)] for l, p in sched],
+        "dtype": str(dtype), "is_moe": bool(is_moe), "n_experts": int(n_experts),
+    }
+    if kl_mask is not None:
+        sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
+    if sensitivity_mode != "1pt-legacy":
+        sig["sensitivity_mode"] = str(sensitivity_mode)
+        sig["a8_seed"] = int(seed)
+    return sig
+
+
+def _write_clean_bin(cache_dir: Path, filename: str, t_cpu: torch.Tensor) -> dict[str, Any]:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    dst, tmp = cache_dir / filename, cache_dir / f".{filename}.tmp.{os.getpid()}"
+    meta = _write_raw_tensor_bin(tmp, t_cpu)
+    os.replace(tmp, dst)
+    return {"file": filename, "shape": [int(x) for x in meta[1]], "dtype": str(meta[2]),
+            "row_bytes": int(meta[3]), "nbytes": int(dst.stat().st_size)}
+
+
+class _ReadOnlyCleanStore:
+    """Verified read-only view of a shared clean-pass activation cache across shards."""
+
+    def __init__(self, cache_dir: Path, want_sig: dict[str, Any]):
+        self.cache_dir, meta_p = Path(cache_dir), Path(cache_dir) / "clean_meta.json"
+        if not meta_p.is_file():
+            raise AutoSensitivityError(f"--clean-cache {cache_dir}: missing clean_meta.json")
+        try:
+            meta = json.loads(meta_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise AutoSensitivityError(f"--clean-cache {cache_dir}: unreadable clean_meta.json: {e}") from None
+        have_sig = meta.get("signature")
+        if have_sig != want_sig:
+            diffs = [f"{k}: {have_sig.get(k) if isinstance(have_sig, dict) else None!r} != {want_sig[k]!r}"
+                     for k in want_sig if not isinstance(have_sig, dict) or have_sig.get(k) != want_sig[k]]
+            raise AutoSensitivityError(f"--clean-cache {cache_dir}: signature mismatch ({'; '.join(diffs[:4])})")
+        entries = meta.get("entries") or {}
+        self._disk = {idx: self._parse_entry(entries.get(str(idx)), f"entry {idx}") for idx in range(len(want_sig["schedule"]) + 1)}
+        self._final_norm = self._parse_entry(meta.get("final_norm"), "final_norm entry")
+        self._views: dict[int | str, torch.Tensor] = {}
+        self.route_counts: dict[str, dict[str, list[int]]] | None = meta.get("route_counts")
+        self.route_rows_used: int | None = int(meta["route_rows_used"]) if meta.get("route_rows_used") is not None else None
+
+    def _parse_entry(self, ent: Any, label: str) -> tuple[Path, tuple[int, ...], torch.dtype, int]:
+        if not isinstance(ent, dict):
+            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: missing {label}")
+        fp = self.cache_dir / str(ent["file"])
+        if not fp.is_file():
+            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: missing file {fp.name}")
+        if fp.stat().st_size != int(ent["nbytes"]):
+            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: {fp.name} size {fp.stat().st_size} != expected {ent['nbytes']}")
+        dt = _DTYPE_BY_STR.get(str(ent["dtype"]))
+        if dt is None:
+            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: unsupported dtype {ent['dtype']!r}")
+        return (fp, tuple(int(x) for x in ent["shape"]), dt, int(ent["row_bytes"]))
+
+    def _view(self, key: int | str, meta: tuple[Path, tuple[int, ...], torch.dtype, int]) -> torch.Tensor:
+        t = self._views.get(key)
+        if t is not None:
+            return t
+        fp, shape, dt, _row_b = meta
+        numel = math.prod(shape) if shape else 0
+        if numel == 0:
+            t = torch.empty(shape, dtype=dt)
+        else:
+            t = torch.from_file(str(fp), shared=False, size=numel, dtype=dt).reshape(shape)
+        self._views[key] = t
+        return t
+
+    def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:
+        return self._view(idx, self._disk[idx])[r0:r1]
+
+    def get_full(self, idx: int) -> torch.Tensor:
+        return self._view(idx, self._disk[idx])
+
+    def get_final_norm(self) -> torch.Tensor:
+        return self._view("final_norm", self._final_norm)
+
+    def close(self) -> None:
+        self._views.clear()
+
+
+# ---------------------------------------------------------------------------------------------------- clean-shard merge & waves
+def parse_row_slice(spec: str, *, flag_name: str = "--route-only-slice") -> tuple[int, int]:
+    """Parse half-open row slice ``r0:r1`` with ``0 <= r0 < r1``."""
+    parts = str(spec).strip().split(":")
+    if len(parts) != 2:
+        raise AutoSensitivityError(f"{flag_name} {spec!r}: expected r0:r1 (e.g. 0:16)")
+    try:
+        r0, r1 = int(parts[0]), int(parts[1])
+    except ValueError:
+        raise AutoSensitivityError(f"{flag_name} {spec!r}: bounds must be integers") from None
+    if r0 < 0 or r1 <= r0:
+        raise AutoSensitivityError(f"{flag_name} {spec!r}: require 0 <= r0 < r1")
+    return r0, r1
+
+
+def accumulate_route_counts(dst: dict[str, dict[str, list[int]]], src: dict[str, dict[str, list[int]]] | None) -> None:
+    """Exact integer elementwise addition of ``src`` MoE route_counts into ``dst``."""
+    if not isinstance(src, dict):
+        return
+    for dom, by_l in src.items():
+        if not isinstance(by_l, dict):
+            continue
+        d_dst = dst.setdefault(str(dom), {})
+        for lk, vec in by_l.items():
+            if not isinstance(vec, list):
+                continue
+            lk_s = str(lk)
+            if lk_s not in d_dst:
+                d_dst[lk_s] = [int(x) for x in vec]
+            else:
+                cur = d_dst[lk_s]
+                if len(cur) != len(vec):
+                    raise AutoSensitivityError(f"route_counts length mismatch for domain={dom!r} layer={lk_s}: {len(cur)} != {len(vec)}")
+                for i, v in enumerate(vec):
+                    cur[i] += int(v)
+
+
+def merge_clean_shards(cache_dir: Path | str, num_shards: int) -> dict[str, Any]:
+    """Verify and atomically finalize ``N`` parallel ``--clean-shard`` outputs (+ optional ``--route-only-slice`` waves)."""
+    from fitq.convert.runner import check_cold_expert_coverage as _check_cold_expert_coverage
+    from fitq.convert.runtime.atomic import atomic_write_json
+
+    cdir = Path(cache_dir)
+    n = int(num_shards)
+    if n < 1:
+        raise AutoSensitivityError(f"--clean-merge: expected N >= 1, got {num_shards!r}")
+    shard_paths = [cdir / f"clean_shard_{i}.json" for i in range(n)]
+    shards: list[dict[str, Any]] = []
+    for i, sp in enumerate(shard_paths):
+        if not sp.is_file():
+            raise AutoSensitivityError(f"--clean-merge: missing {sp.name} in {cdir}")
+        try:
+            doc = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise AutoSensitivityError(f"--clean-merge: unreadable {sp.name}: {e}") from None
+        if not isinstance(doc, dict) or doc.get("format") != CLEAN_SHARD_FORMAT:
+            raise AutoSensitivityError(f"--clean-merge: {sp.name} has unexpected format {doc.get('format') if isinstance(doc, dict) else None!r}")
+        if int(doc.get("shard", -1)) != i or int(doc.get("num_shards", -1)) != n:
+            raise AutoSensitivityError(f"--clean-merge: {sp.name} claims shard {doc.get('shard')}/{doc.get('num_shards')}, expected {i}/{n}")
+        shards.append(doc)
+
+    ref = shards[0]
+    ref_sig = ref.get("signature")
+    if not isinstance(ref_sig, dict):
+        raise AutoSensitivityError("--clean-merge: shard 0 missing signature")
+    total_rows = int(ref["total_rows"])
+    is_moe = bool(ref.get("is_moe"))
+    n_experts = int(ref.get("n_experts") or 0)
+    n_layers = int(ref.get("n_layers") or 0)
+    domains = list(ref.get("domains") or [])
+
+    row_ranges: list[tuple[int, int]] = []
+    extra_ranges: list[tuple[int, int]] = []
+    entries_ref: dict[str, dict[str, Any]] | None = None
+    fn_ref: dict[str, Any] | None = None
+    route_counts: dict[str, dict[str, list[int]]] = {d: {} for d in domains} if (is_moe and n_experts > 0) else {}
+    total_route_rows = 0
+
+    for i, doc in enumerate(shards):
+        if doc.get("signature") != ref_sig:
+            raise AutoSensitivityError(f"--clean-merge: clean_shard_{i}.json signature mismatch against shard 0")
+        for k in ("total_rows", "is_moe", "n_experts", "n_layers", "domains"):
+            if doc.get(k) != ref.get(k):
+                raise AutoSensitivityError(f"--clean-merge: clean_shard_{i}.json mismatch on {k!r}")
+        rr = doc.get("row_range")
+        if not (isinstance(rr, list) and len(rr) == 2):
+            raise AutoSensitivityError(f"--clean-merge: clean_shard_{i}.json malformed row_range {rr!r}")
+        r0, r1 = int(rr[0]), int(rr[1])
+        if r0 < 0 or r1 < r0 or r1 > total_rows:
+            raise AutoSensitivityError(f"--clean-merge: clean_shard_{i}.json row_range [{r0}, {r1}) out of [0, {total_rows})")
+        if r1 > r0:
+            row_ranges.append((r0, r1))
+            if entries_ref is None:
+                entries_ref = doc.get("entries")
+                fn_ref = doc.get("final_norm")
+            elif doc.get("entries") != entries_ref or doc.get("final_norm") != fn_ref:
+                raise AutoSensitivityError(f"--clean-merge: clean_shard_{i}.json tensor metadata disagrees with prior shard")
+        er = doc.get("extra_row_range")
+        if isinstance(er, list) and len(er) == 2 and int(er[1]) > int(er[0]):
+            extra_ranges.append((int(er[0]), int(er[1])))
+        if is_moe and n_experts > 0:
+            accumulate_route_counts(route_counts, doc.get("route_counts"))
+        total_route_rows += int(doc.get("route_rows_used") or 0)
+
+    # Verify exact disjoint contiguous partition of [0, total_rows)
+    row_ranges.sort()
+    cursor = 0
+    for r0, r1 in row_ranges:
+        if r0 != cursor:
+            raise AutoSensitivityError(f"--clean-merge: KL row_ranges do not form contiguous partition of [0, {total_rows}): {row_ranges}")
+        cursor = r1
+    if cursor != total_rows:
+        raise AutoSensitivityError(f"--clean-merge: KL row_ranges cover [0, {cursor}), expected [0, {total_rows})")
+    if extra_ranges:
+        extra_ranges.sort()
+        ecur = 0
+        for e0, e1 in extra_ranges:
+            if e0 != ecur:
+                raise AutoSensitivityError(f"--clean-merge: extra_row_ranges have gap/overlap: {extra_ranges}")
+            ecur = e1
+
+    # Merge any Phase-2 adaptive --route-only-slice files
+    route_files = sorted(cdir.glob("clean_route_*.json"))
+    route_slices: list[tuple[int, int, Path, dict[str, Any]]] = []
+    for rf in route_files:
+        try:
+            rdoc = json.loads(rf.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise AutoSensitivityError(f"--clean-merge: unreadable {rf.name}: {e}") from None
+        if not isinstance(rdoc, dict) or rdoc.get("format") != CLEAN_ROUTE_FORMAT:
+            raise AutoSensitivityError(f"--clean-merge: {rf.name} has unexpected format {rdoc.get('format') if isinstance(rdoc, dict) else None!r}")
+        if rdoc.get("signature") != ref_sig:
+            raise AutoSensitivityError(f"--clean-merge: {rf.name} signature mismatch against clean shards")
+        sl = rdoc.get("slice")
+        if not (isinstance(sl, list) and len(sl) == 2 and int(sl[0]) >= 0 and int(sl[1]) > int(sl[0])):
+            raise AutoSensitivityError(f"--clean-merge: {rf.name} malformed slice {sl!r}")
+        route_slices.append((int(sl[0]), int(sl[1]), rf, rdoc))
+    route_slices.sort(key=lambda t: (t[0], t[1]))
+    rcur = 0
+    for a0, a1, rf, rdoc in route_slices:
+        if a0 != rcur:
+            raise AutoSensitivityError(f"--clean-merge: adaptive route slice {rf.name} [{a0}, {a1}) has gap/overlap at cursor {rcur}")
+        rcur = a1
+        if is_moe and n_experts > 0:
+            accumulate_route_counts(route_counts, rdoc.get("route_counts"))
+        total_route_rows += int(rdoc.get("rows_used") or (a1 - a0))
+
+    if not isinstance(entries_ref, dict) or not isinstance(fn_ref, dict):
+        raise AutoSensitivityError("--clean-merge: no shard produced activation cache entries")
+    n_steps = len(ref_sig.get("schedule") or []) + 1
+    clean_entries: dict[str, dict[str, Any]] = {}
+    renames: list[tuple[Path, Path]] = []
+    for idx in range(n_steps):
+        ent = entries_ref.get(str(idx))
+        if not isinstance(ent, dict):
+            raise AutoSensitivityError(f"--clean-merge: missing activation entry {idx}")
+        tmp_p = cdir / str(ent.get("tmp_file") or f".tmp_{ent['file']}")
+        dst_p = cdir / str(ent["file"])
+        if not tmp_p.is_file():
+            raise AutoSensitivityError(f"--clean-merge: missing temp activation file {tmp_p.name}")
+        if tmp_p.stat().st_size != int(ent["nbytes"]):
+            raise AutoSensitivityError(
+                f"--clean-merge: {tmp_p.name} size {tmp_p.stat().st_size} != expected {ent['nbytes']}"
+            )
+        renames.append((tmp_p, dst_p))
+        clean_entries[str(idx)] = {k: v for k, v in ent.items() if k != "tmp_file"}
+
+    fn_tmp = cdir / str(fn_ref.get("tmp_file") or f".tmp_{fn_ref['file']}")
+    fn_dst = cdir / str(fn_ref["file"])
+    if not fn_tmp.is_file():
+        raise AutoSensitivityError(f"--clean-merge: missing temp final_norm file {fn_tmp.name}")
+    if fn_tmp.stat().st_size != int(fn_ref["nbytes"]):
+        raise AutoSensitivityError(f"--clean-merge: {fn_tmp.name} size {fn_tmp.stat().st_size} != expected {fn_ref['nbytes']}")
+    renames.append((fn_tmp, fn_dst))
+    fn_meta = {k: v for k, v in fn_ref.items() if k != "tmp_file"}
+
+    if is_moe and n_experts > 0:
+        if sum(sum(c) for dm in route_counts.values() for c in dm.values()) <= 0:
+            raise AutoSensitivityError("MoE route_counts captured 0 routed tokens across clean shards")
+        _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)
+
+    for src_p, dst_p in renames:
+        os.replace(src_p, dst_p)
+
+    meta_p = cdir / "clean_meta.json"
+    atomic_write_json(
+        meta_p,
+        {
+            "signature": ref_sig,
+            "entries": clean_entries,
+            "final_norm": fn_meta,
+            "route_counts": route_counts if (is_moe and n_experts > 0) else None,
+            "route_rows_used": int(total_route_rows),
+        },
+        indent=2,
+        sort_keys=True,
+        trailing_newline=True,
+    )
+    for sp in shard_paths:
+        sp.unlink(missing_ok=True)
+    for _, _, rf, _ in route_slices:
+        rf.unlink(missing_ok=True)
+    return {
+        "path": str(meta_p),
+        "clean_only": True,
+        "clean_merge": n,
+        "route_rows_used": int(total_route_rows),
+    }
+
+
+def resolve_stream_wave_size(
+    stream_wave_size: int | str | None,
+    *,
+    stream_ram_cap_bytes: int,
+    slot_bytes: int,
+    est_live_slots_per_stream: int,
+    total_streams: int,
+    has_history: bool,
+) -> int:
+    """Resolve ``--stream-wave-size`` (``'auto'`` or positive int) for bounded-RAM wave propagation."""
+    is_auto = stream_wave_size is None or (isinstance(stream_wave_size, str) and stream_wave_size.strip().lower() == "auto")
+    if not is_auto:
+        if isinstance(stream_wave_size, bool):
+            raise AutoSensitivityError(f"--stream-wave-size must be 'auto' or a positive integer, got {stream_wave_size!r}")
+        try:
+            val = int(stream_wave_size)
+        except (TypeError, ValueError):
+            raise AutoSensitivityError(f"--stream-wave-size must be 'auto' or a positive integer, got {stream_wave_size!r}") from None
+        if val < 1:
+            raise AutoSensitivityError(f"--stream-wave-size must be >= 1, got {val}")
+        return val
+    tot_s = max(0, int(total_streams))
+    if tot_s <= 1:
+        return max(1, tot_s)
+    per_stream_bytes = max(1, int(est_live_slots_per_stream)) * max(1, int(slot_bytes))
+    cap_b = max(0, int(stream_ram_cap_bytes))
+    # Tiny synthetic tensors (< 64 MiB total AND within RAM cap) stay single-wave to avoid pointless layer rebuilds.
+    if tot_s * per_stream_bytes <= min(cap_b, 64 << 20):
+        return tot_s
+    hi = 8 if has_history else 16
+    return max(2, min(hi, int(cap_b // per_stream_bytes)))
+
+
+def enumerate_layer_stream_items(
+    l: int,
+    layer_units: list[Any],
+    *,
+    is_anchor: bool,
+    my_direct_uids: set[str],
+    is_2pt: bool,
+    sub_order: tuple[str, ...],
+) -> list[tuple[str, str | None]]:
+    """Return per-probe-tag atomic stream descriptors ``('direct', uid) | ('submap', grp) | ('map', None)`` for layer ``l``."""
+    grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+    nonempty_grps = [(g, us) for g in sub_order if (us := [u for u in layer_units if grp_fn(u) == g])]
+    need_submap = bool(is_anchor and len(nonempty_grps) >= 2)
+    direct_units = [u for u in layer_units if u.uid in my_direct_uids]
+    single_grp_by_uid = {us[0].uid: g for g, us in nonempty_grps if len(us) == 1} if need_submap else {}
+    direct_covered_grps = {single_grp_by_uid[u.uid] for u in direct_units if u.uid in single_grp_by_uid}
+    items: list[tuple[str, str | None]] = [("direct", u.uid) for u in direct_units]
+    if need_submap:
+        items.extend(("submap", g) for g, _ in nonempty_grps if g not in direct_covered_grps)
+    if is_anchor:
+        items.append(("map", None))
+    return items
+
+
+def plan_stream_waves(
+    origin_layers: list[int],
+    by_layer: dict[int, list[Any]],
+    *,
+    my_anchor_layers: set[int],
+    my_direct_uids: set[str],
+    probe_tags: tuple[str, ...],
+    is_2pt: bool,
+    sub_order: tuple[str, ...],
+    wave_size: int,
+) -> tuple[list[dict[int, dict[str, dict[str, Any]]]], int]:
+    """Partition shard stream origins into ascending waves each emitting ``<= wave_size`` streams."""
+    w_lim = max(1, int(wave_size))
+    waves: list[dict[int, dict[str, dict[str, Any]]]] = []
+    cur_wave: dict[int, dict[str, dict[str, Any]]] = {}
+    cur_count = 0
+    total_streams = 0
+
+    def _flush() -> None:
+        nonlocal cur_wave, cur_count
+        if cur_count > 0:
+            waves.append(cur_wave)
+            cur_wave = {}
+            cur_count = 0
+
+    def _add_item(l_i: int, pt_i: str, kind: str, ident: str | None) -> None:
+        nonlocal cur_count
+        l_map = cur_wave.setdefault(l_i, {})
+        wf = l_map.setdefault(pt_i, {"direct_uids": set(), "sub_grps": set(), "map": False})
+        if kind == "direct" and ident is not None:
+            wf["direct_uids"].add(ident)
+        elif kind == "submap" and ident is not None:
+            wf["sub_grps"].add(ident)
+        elif kind == "map":
+            wf["map"] = True
+        cur_count += 1
+
+    for l in sorted(origin_layers):
+        items_pt = enumerate_layer_stream_items(
+            l, by_layer.get(l, []), is_anchor=(l in my_anchor_layers),
+            my_direct_uids=my_direct_uids, is_2pt=is_2pt, sub_order=sub_order,
+        )
+        c_pt = len(items_pt)
+        if c_pt == 0:
+            continue
+        c_layer = c_pt * len(probe_tags)
+        total_streams += c_layer
+        if c_layer <= w_lim:
+            if cur_count + c_layer > w_lim:
+                _flush()
+            for pt in probe_tags:
+                for kind, ident in items_pt:
+                    _add_item(l, pt, kind, ident)
+        elif c_pt <= w_lim:
+            for pt in probe_tags:
+                if cur_count + c_pt > w_lim:
+                    _flush()
+                for kind, ident in items_pt:
+                    _add_item(l, pt, kind, ident)
+        else:
+            for pt in probe_tags:
+                idx = 0
+                while idx < c_pt:
+                    rem = c_pt - idx
+                    if cur_count > 0 and (cur_count + rem) > w_lim and (w_lim - cur_count) < min(rem, w_lim):
+                        _flush()
+                    take = min(rem, w_lim - cur_count)
+                    for kind, ident in items_pt[idx : idx + take]:
+                        _add_item(l, pt, kind, ident)
+                    idx += take
+                    if cur_count >= w_lim:
+                        _flush()
+    _flush()
+    return waves, total_streams
+

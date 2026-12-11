@@ -34,6 +34,9 @@ from fitq.budget.probe_math import (
     ADAPTIVE_ROUTE_SPEARMAN_TARGET,
     ADAPTIVE_ROUTE_TAIL_FRAC,
     AutoSensitivityError,
+    CLEAN_CACHE_FORMAT,
+    CLEAN_ROUTE_FORMAT,
+    CLEAN_SHARD_FORMAT,
     DEFAULT_PROBE_PAIR,
     DEFAULT_SENSITIVITY_MODE,
     GAMMA_DEFAULT,
@@ -46,14 +49,20 @@ from fitq.budget.probe_math import (
     SHARD_FORMAT,
     TRUNK_PROBE_BITS,
     _AdaptiveRoutingStopper,
+    _DTYPE_BY_STR,
+    _OverlayHist,
+    _ReadOnlyCleanStore,
+    _TensorSpillStore,
     _assemble_sensitivity_doc,
     _assemble_sensitivity_doc_2pt,
     _assign_shard_work,
     _average_ranks,
+    _clean_cache_sig,
     _combine_domain_curves,
     _curve_from_2pt,
     _curve_from_probe,
     _empty_probe_state,
+    _fadvise_dontneed,
     _interp_map_kl_by_regime,
     _layer_regimes,
     _median_pos,
@@ -61,6 +70,7 @@ from fitq.budget.probe_math import (
     _order_probe_units,
     _parse_standin_expert_batch_env,
     _probe_spec_for_unit,
+    _read_raw_tensor_slice,
     _rht_signs_batched,
     _role_group_of_unit,
     _rotated_standin,
@@ -77,8 +87,17 @@ from fitq.budget.probe_math import (
     _spearman_rank_corr,
     _sublayer_of_role,
     _sublayer_of_uid,
+    _write_clean_bin,
+    _write_raw_tensor_bin,
     _write_sensitivity_json,
+    accumulate_route_counts,
+    enumerate_layer_stream_items,
+    merge_clean_shards,
     merge_shards,
+    parse_row_slice,
+    plan_stream_waves,
+    pwrite_raw_tensor_rows,
+    resolve_stream_wave_size,
 )
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER, preset_role_ratio
 from fitq.convert.a8 import a8_layer_context, head_a8_rht, quantize_activation_a8_orig_basis
@@ -114,7 +133,6 @@ from fitq.text.schema import (
 )
 
 SENSITIVITY_FORMAT = "fitq-sensitivity/1"
-CLEAN_CACHE_FORMAT = "fitq-sens-clean-cache/1"
 DEFAULT_MAX_ROWS = 32
 DEFAULT_MAX_TOKENS = 1024
 DEFAULT_KL_CHUNK_TOKENS = 512
@@ -125,10 +143,6 @@ ADAPTIVE_ROUTE_BATCH_ROWS = 64
 _UNCACHEABLE = object()
 _ATTN_ATTRS = ("self_attn", "linear_attn", "attn", "self_attention")
 _MLP_ATTRS = ("mlp", "feed_forward", "block_sparse_moe", "ffn")
-_DTYPE_BY_STR: dict[str, torch.dtype] = {
-    "torch.float32": torch.float32, "torch.float16": torch.float16,
-    "torch.bfloat16": torch.bfloat16, "torch.float64": torch.float64,
-}
 
 
 _DEFAULT_ROTATED_STANDIN_DETAIL = _rotated_standin_detail
@@ -454,18 +468,18 @@ def _restore_params(params: list[torch.nn.Parameter], saved: list[torch.Tensor],
         p.data.copy_(orig if orig.device == p.device else orig.to(p.device))
 
 
-def _parse_shard(spec: str | None) -> tuple[int, int]:
+def _parse_shard(spec: str | None, *, flag: str = "--shard") -> tuple[int, int]:
     if not spec:
         return 0, 1
     parts = str(spec).strip().split("/")
     if len(parts) != 2:
-        raise AutoSensitivityError(f"--shard {spec!r}: expected I/N (e.g. 0/2)")
+        raise AutoSensitivityError(f"{flag} {spec!r}: expected I/N (e.g. 0/2)")
     try:
         idx, total = int(parts[0]), int(parts[1])
     except ValueError:
-        raise AutoSensitivityError(f"--shard {spec!r}: shard index and count must be integers") from None
+        raise AutoSensitivityError(f"{flag} {spec!r}: shard index and count must be integers") from None
     if total < 1 or not (0 <= idx < total):
-        raise AutoSensitivityError(f"--shard {spec!r}: require 0 <= I < N and N >= 1")
+        raise AutoSensitivityError(f"{flag} {spec!r}: require 0 <= I < N and N >= 1")
     return idx, total
 
 
@@ -474,183 +488,6 @@ def _group_rows_by_domain(row_domains: list[str]) -> dict[str, list[int]]:
     for idx, d in enumerate(row_domains):
         out.setdefault(d, []).append(idx)
     return out
-
-
-def _fadvise_dontneed(fd: int, off: int = 0, nbytes: int = 0) -> None:
-    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
-        try:
-            os.posix_fadvise(fd, off, nbytes, os.POSIX_FADV_DONTNEED)
-        except OSError:
-            pass
-
-
-def _write_raw_tensor_bin(fp: Path, t_cpu: torch.Tensor) -> tuple[Path, tuple[int, ...], torch.dtype, int]:
-    t_c = t_cpu.detach().cpu().contiguous()
-    tb = int(t_c.numel()) * int(t_c.element_size())
-    row_b = int(t_c[0].numel()) * int(t_c.element_size()) if (t_c.ndim >= 1 and t_c.shape[0] > 0) else tb
-    fd = os.open(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        with memoryview(t_c.view(torch.uint8).numpy()).cast("B") as mv:
-            off = 0
-            while off < len(mv):
-                off += os.write(fd, mv[off:])
-        _fadvise_dontneed(fd)
-    finally:
-        os.close(fd)
-    return (fp, tuple(t_c.shape), t_c.dtype, row_b)
-
-
-def _read_raw_tensor_slice(
-    meta: tuple[Path, tuple[int, ...], torch.dtype, int], r0: int, r1: int, *, drop_cache: bool = True,
-) -> torch.Tensor:
-    fp, shape, dt, row_b = meta
-    n_total = int(shape[0]) if shape else 0
-    r0_c = max(0, min(n_total, int(r0)))
-    r1_c = max(r0_c, min(n_total, int(r1)))
-    n_rows = r1_c - r0_c
-    if n_rows == 0:
-        return torch.empty((0, *shape[1:]), dtype=dt)
-    nbytes, off = n_rows * row_b, r0_c * row_b
-    fd = os.open(fp, os.O_RDONLY)
-    try:
-        buf, rem, cur_off = bytearray(), nbytes, off
-        while rem > 0:
-            chunk = os.pread(fd, rem, cur_off)
-            if not chunk:
-                raise EOFError(f"{fp}: short read at byte {cur_off}")
-            buf.extend(chunk)
-            cur_off += len(chunk)
-            rem -= len(chunk)
-        if drop_cache:
-            _fadvise_dontneed(fd, off, nbytes)
-    finally:
-        os.close(fd)
-    return torch.frombuffer(buf, dtype=dt).reshape((n_rows, *shape[1:]))
-
-
-class _TensorSpillStore:
-    """Bounded-VRAM / bounded-RAM CPU / raw-binary disk spill store (shared by history, stream bank, and q-cache)."""
-
-    def __init__(self, spill_dir: Path, mem_cap_bytes: int, *, prefix: str = "h",
-                 vram_dev: torch.device | None = None, vram_cap_bytes: int = 0,
-                 vram_reserve_gib: float | None = None):
-        self.spill_dir, self.mem_cap_bytes, self._prefix = Path(spill_dir), max(0, int(mem_cap_bytes)), prefix
-        self.vram_dev = vram_dev if (vram_dev is not None and vram_dev.type == "cuda") else None
-        self.vram_cap_bytes = max(0, int(vram_cap_bytes)) if self.vram_dev is not None else 0
-        self._vram_reserve_gib = None if vram_reserve_gib is None else float(vram_reserve_gib)
-        self._vram: dict[int, torch.Tensor] = {}
-        self._mem: dict[int, torch.Tensor] = {}
-        self._disk: dict[int, tuple[Path, tuple[int, ...], torch.dtype, int]] = {}
-        self._vram_bytes = self._mem_bytes = self._seq = 0
-
-    def put(self, key: int, t: torch.Tensor, *, first_wins: bool = False, overwrite_file: bool = False) -> None:
-        if first_wins and (key in self._vram or key in self._mem or key in self._disk):
-            return
-        tb = int(t.numel()) * int(t.element_size())
-        if not first_wins:
-            self.pop(key, keep_disk=overwrite_file)
-        put_reserve_gib = (
-            self._vram_reserve_gib
-            if self._vram_reserve_gib is not None
-            else _proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)
-        )
-        can_vram = (
-            self.vram_dev is not None
-            and _same_device(t.device, self.vram_dev)
-            and (self._vram_bytes + tb <= self.vram_cap_bytes)
-            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=put_reserve_gib))
-        )
-        if can_vram:
-            self._vram[key] = t.detach().clone()
-            self._vram_bytes += tb
-            return
-        t_cpu = t.detach().to("cpu", copy=True).contiguous() if (first_wins or t.is_cuda) else t.detach().cpu().contiguous()
-        if not (overwrite_file and key in self._disk) and (self._mem_bytes + tb <= self.mem_cap_bytes):
-            self._disk.pop(key, None)
-            self._mem[key] = t_cpu
-            self._mem_bytes += tb
-            return
-        self.spill_dir.mkdir(parents=True, exist_ok=True)
-        fp = self._disk[key][0] if (overwrite_file and key in self._disk) else (self.spill_dir / f"{self._prefix}{self._seq if first_wins else key:03d}.bin")
-        self._seq += 1
-        self._disk[key] = _write_raw_tensor_bin(fp, t_cpu)
-        del t_cpu
-
-    def alloc_slot(self, t: torch.Tensor) -> int:
-        k = self._seq
-        self._seq += 1
-        self.put(k, t)
-        return k
-
-    def get_slice(self, key: int, r0: int, r1: int, *, drop_cache: bool = False) -> torch.Tensor:
-        return self._mem[key][r0:r1] if key in self._mem else _read_raw_tensor_slice(self._disk[key], r0, r1, drop_cache=drop_cache)
-
-    def get_full(self, key: int, *, drop_cache: bool = False) -> torch.Tensor:
-        return self._mem[key] if key in self._mem else self.get_slice(key, 0, int(self._disk[key][1][0]), drop_cache=drop_cache)
-
-    def get(self, key: int, dev: torch.device) -> torch.Tensor | None:
-        if key in self._vram:
-            t = self._vram[key]
-            return t if _same_device(t.device, dev) else t.to(dev)
-        if key in self._mem:
-            return self._mem[key].to(dev)
-        if key in self._disk:
-            return self.get_full(key, drop_cache=True).to(dev)
-        return None
-
-    def can_fit_in_mem_or_vram(self, t: torch.Tensor) -> bool:
-        tb = int(t.numel()) * int(t.element_size())
-        if (
-            self.vram_dev is not None
-            and _same_device(t.device, self.vram_dev)
-            and (self._vram_bytes + tb <= self.vram_cap_bytes)
-            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=_proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)))
-        ):
-            return True
-        return (self._mem_bytes + tb) <= self.mem_cap_bytes
-
-    def pop_matching(self, pred: Callable[[int], bool]) -> None:
-        keys = [k for k in (set(self._vram) | set(self._mem) | set(self._disk)) if pred(k)]
-        for k in keys:
-            self.pop(k)
-
-    def pop(self, key: int, *, keep_disk: bool = False) -> None:
-        if key in self._vram:
-            old = self._vram.pop(key)
-            self._vram_bytes = max(0, self._vram_bytes - int(old.numel()) * int(old.element_size()))
-        if key in self._mem:
-            old = self._mem.pop(key)
-            self._mem_bytes = max(0, self._mem_bytes - int(old.numel()) * int(old.element_size()))
-        if not keep_disk and key in self._disk:
-            Path(self._disk.pop(key)[0]).unlink(missing_ok=True)
-
-    @property
-    def disk_count(self) -> int:
-        return len(self._disk)
-
-    def clear(self) -> None:
-        self._vram.clear()
-        self._mem.clear()
-        for meta in self._disk.values():
-            Path(meta[0]).unlink(missing_ok=True)
-        self._disk.clear()
-        self._vram_bytes = self._mem_bytes = 0
-        if self.spill_dir.exists():
-            shutil.rmtree(self.spill_dir, ignore_errors=True)
-
-    close = clear
-
-
-class _OverlayHist:
-    """Per-stream history view over clean store with mutated overrides."""
-
-    def __init__(self, base: Any, overrides: dict[int, int], slice_fn):
-        self.base, self.overrides, self.slice_fn = base, overrides, slice_fn
-
-    def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:
-        if idx in self.overrides:
-            return self.slice_fn(self.overrides[idx], r0, r1)
-        return self.base.get_slice(idx, r0, r1) if hasattr(self.base, "get_slice") else self.base[idx][r0:r1]
 
 
 def _clone_attn_out(obj: Any, keep_on_dev: bool) -> Any:
@@ -775,102 +612,6 @@ def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int) -> int:
     return max(256 << 20, agg_cap // n)
 
 
-def _clean_cache_sig(
-    model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
-    dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
-    sensitivity_mode: str = "1pt-legacy", seed: int = 0, kl_mask: torch.Tensor | None = None,
-) -> dict[str, Any]:
-    cfg_p = model_path / "config.json"
-    ids_c = ids.detach().cpu().contiguous()
-    rr_val: int | str = int(ids_c.shape[0]) if route_rows is None else (str(route_rows) if isinstance(route_rows, str) else int(route_rows))
-    sig: dict[str, Any] = {
-        "format": CLEAN_CACHE_FORMAT,
-        "config_sha256": hashlib.sha256(cfg_p.read_bytes()).hexdigest() if cfg_p.is_file() else "",
-        "ids_sha256": hashlib.sha256(ids_c.view(torch.uint8).numpy().tobytes()).hexdigest(),
-        "rows": int(ids_c.shape[0]), "route_rows": rr_val, "seq_len": int(ids_c.shape[1]),
-        "domains": list(domains), "n_layers": int(n_layers),
-        "schedule": [[int(l), int(p)] for l, p in sched],
-        "dtype": str(dtype), "is_moe": bool(is_moe), "n_experts": int(n_experts),
-    }
-    if kl_mask is not None:
-        sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
-    if sensitivity_mode != "1pt-legacy":
-        sig["sensitivity_mode"] = str(sensitivity_mode)
-        sig["a8_seed"] = int(seed)
-    return sig
-
-
-def _write_clean_bin(cache_dir: Path, filename: str, t_cpu: torch.Tensor) -> dict[str, Any]:
-    cache_dir.mkdir(parents=True, exist_ok=True)
-    dst, tmp = cache_dir / filename, cache_dir / f".{filename}.tmp.{os.getpid()}"
-    meta = _write_raw_tensor_bin(tmp, t_cpu)
-    os.replace(tmp, dst)
-    return {"file": filename, "shape": [int(x) for x in meta[1]], "dtype": str(meta[2]),
-            "row_bytes": int(meta[3]), "nbytes": int(dst.stat().st_size)}
-
-
-class _ReadOnlyCleanStore:
-    """Verified read-only view of a shared clean-pass activation cache across shards."""
-
-    def __init__(self, cache_dir: Path, want_sig: dict[str, Any]):
-        self.cache_dir, meta_p = Path(cache_dir), Path(cache_dir) / "clean_meta.json"
-        if not meta_p.is_file():
-            raise AutoSensitivityError(f"--clean-cache {cache_dir}: missing clean_meta.json")
-        try:
-            meta = json.loads(meta_p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as e:
-            raise AutoSensitivityError(f"--clean-cache {cache_dir}: unreadable clean_meta.json: {e}") from None
-        have_sig = meta.get("signature")
-        if have_sig != want_sig:
-            diffs = [f"{k}: {have_sig.get(k) if isinstance(have_sig, dict) else None!r} != {want_sig[k]!r}"
-                     for k in want_sig if not isinstance(have_sig, dict) or have_sig.get(k) != want_sig[k]]
-            raise AutoSensitivityError(f"--clean-cache {cache_dir}: signature mismatch ({'; '.join(diffs[:4])})")
-        entries = meta.get("entries") or {}
-        self._disk = {idx: self._parse_entry(entries.get(str(idx)), f"entry {idx}") for idx in range(len(want_sig["schedule"]) + 1)}
-        self._final_norm = self._parse_entry(meta.get("final_norm"), "final_norm entry")
-        self._views: dict[int | str, torch.Tensor] = {}
-        self.route_counts: dict[str, dict[str, list[int]]] | None = meta.get("route_counts")
-        self.route_rows_used: int | None = int(meta["route_rows_used"]) if meta.get("route_rows_used") is not None else None
-
-    def _parse_entry(self, ent: Any, label: str) -> tuple[Path, tuple[int, ...], torch.dtype, int]:
-        if not isinstance(ent, dict):
-            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: missing {label}")
-        fp = self.cache_dir / str(ent["file"])
-        if not fp.is_file():
-            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: missing file {fp.name}")
-        if fp.stat().st_size != int(ent["nbytes"]):
-            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: {fp.name} size {fp.stat().st_size} != expected {ent['nbytes']}")
-        dt = _DTYPE_BY_STR.get(str(ent["dtype"]))
-        if dt is None:
-            raise AutoSensitivityError(f"--clean-cache {self.cache_dir}: unsupported dtype {ent['dtype']!r}")
-        return (fp, tuple(int(x) for x in ent["shape"]), dt, int(ent["row_bytes"]))
-
-    def _view(self, key: int | str, meta: tuple[Path, tuple[int, ...], torch.dtype, int]) -> torch.Tensor:
-        t = self._views.get(key)
-        if t is not None:
-            return t
-        fp, shape, dt, _row_b = meta
-        numel = math.prod(shape) if shape else 0
-        if numel == 0:
-            t = torch.empty(shape, dtype=dt)
-        else:
-            t = torch.from_file(str(fp), shared=False, size=numel, dtype=dt).reshape(shape)
-        self._views[key] = t
-        return t
-
-    def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:
-        return self._view(idx, self._disk[idx])[r0:r1]
-
-    def get_full(self, idx: int) -> torch.Tensor:
-        return self._view(idx, self._disk[idx])
-
-    def get_final_norm(self) -> torch.Tensor:
-        return self._view("final_norm", self._final_norm)
-
-    def close(self) -> None:
-        self._views.clear()
-
-
 # ---------------------------------------------------------------------------------------------------- main sweep
 @torch.no_grad()
 def run_auto_sensitivity(
@@ -879,10 +620,33 @@ def run_auto_sensitivity(
     max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
     route_rows: int | str | None = "auto", seed: int = 0, shard: str | None = None,
     clean_cache_dir: Path | str | None = None, clean_only: bool = False,
+    clean_shard: str | None = None, route_only_slice: str | None = None,
+    clean_merge: int | None = None, stream_wave_size: int | str = "auto",
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
     sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
+    cache_path = Path(clean_cache_dir) if clean_cache_dir is not None else None
+    if clean_merge is not None:
+        if cache_path is None:
+            raise AutoSensitivityError("--clean-merge requires --clean-cache DIR")
+        if shard or clean_shard or route_only_slice:
+            raise AutoSensitivityError("--clean-merge cannot be combined with --shard, --clean-shard, or --route-only-slice")
+        return merge_clean_shards(cache_path, int(clean_merge))
+    if clean_shard and (shard or route_only_slice):
+        raise AutoSensitivityError("--clean-shard cannot be combined with --shard or --route-only-slice")
+    if route_only_slice and shard:
+        raise AutoSensitivityError("--route-only-slice cannot be combined with --shard")
+    if (clean_shard or route_only_slice) and cache_path is None:
+        raise AutoSensitivityError("--clean-shard / --route-only-slice require --clean-cache DIR")
+    cs_idx, cs_num = _parse_shard(clean_shard, flag="--clean-shard") if clean_shard else (0, 1)
+    rs_r0, rs_r1 = parse_row_slice(route_only_slice) if route_only_slice else (0, 0)
+    if clean_shard or route_only_slice:
+        clean_only = True
+    resolve_stream_wave_size(
+        stream_wave_size, stream_ram_cap_bytes=1 << 30, slot_bytes=1,
+        est_live_slots_per_stream=1, total_streams=1, has_history=False,
+    )
     if sensitivity_mode not in SENSITIVITY_MODES:
         raise AutoSensitivityError(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
     if probe_pair not in PROBE_PAIRS:
@@ -893,7 +657,6 @@ def run_auto_sensitivity(
     group_names: tuple[str, ...] = ROLE_GROUPS_2PT if is_2pt else ("attn", "mlp")
     sub_order: tuple[str, ...] = ("experts_down", "experts_gate_up", "mlp", "attn") if is_2pt else ("mlp", "attn")
     model_path, text_path, out_path = Path(model_dir), Path(text_dir), Path(out_dir)
-    cache_path = Path(clean_cache_dir) if clean_cache_dir is not None else None
     shard_idx, num_shards = _parse_shard(shard)
 
     info = automap.inspect_model(model_path, model_settings=model_settings)
@@ -934,7 +697,7 @@ def run_auto_sensitivity(
     prev_fp32_state = set_tf32_fp32() if dev.type == "cuda" else None
 
     from fitq.convert.arch import load_arch
-    arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = clean_reader = None
+    arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = clean_reader = origin_hist = None
     try:
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk)
@@ -968,7 +731,7 @@ def run_auto_sensitivity(
         )
         clean_reader: _ReadOnlyCleanStore | None = None
         write_clean_cache = False
-        if cache_path is not None:
+        if cache_path is not None and not clean_shard and not route_only_slice:
             if (cache_path / "clean_meta.json").is_file():
                 clean_reader = _ReadOnlyCleanStore(cache_path, clean_sig)
                 if clean_reader.route_rows_used is not None:
@@ -977,8 +740,25 @@ def run_auto_sensitivity(
                     return {"path": str(cache_path / "clean_meta.json"), "clean_only": True}
             else:
                 write_clean_cache = True
+        elif clean_shard:
+            write_clean_cache = True
 
-        need_clean_routes = is_moe and n_experts > 0 and (shard_idx == 0 or write_clean_cache)
+        B_full = B
+        adapt_pool_rows = len(adapt_extra_domains)
+        cs_r0, cs_r1, cs_e0, cs_e1 = 0, B_full, 0, init_extra_n
+        if clean_shard:
+            cs_r0, cs_r1 = (cs_idx * B_full) // cs_num, ((cs_idx + 1) * B_full) // cs_num
+            cs_e0 = (cs_idx * init_extra_n) // cs_num if init_extra_n > 0 else 0
+            cs_e1 = ((cs_idx + 1) * init_extra_n) // cs_num if init_extra_n > 0 else 0
+            ids, row_domains = ids[cs_r0:cs_r1], row_domains[cs_r0:cs_r1]
+            B = int(ids.shape[0])
+            extra_route_ids = extra_route_ids[cs_e0:cs_e1] if (extra_route_ids is not None and cs_e1 > cs_e0) else None
+            extra_route_domains = extra_route_domains[cs_e0:cs_e1] if cs_e1 > cs_e0 else []
+            adapt_extra_ids, adapt_extra_domains = None, []
+            eff_b_for_bs = max(B, int(extra_route_ids.shape[0]) if extra_route_ids is not None else 1)
+            row_bs = max(1, min(eff_b_for_bs, tok_target // max(1, S)))
+
+        need_clean_routes = is_moe and n_experts > 0 and (shard_idx == 0 or write_clean_cache or bool(route_only_slice))
         route_counts: dict[str, dict[str, list[int]]] = {d: {} for d in domains} if need_clean_routes else {}
         if not need_clean_routes or clean_reader is not None:
             extra_route_ids = adapt_extra_ids = None
@@ -987,6 +767,14 @@ def run_auto_sensitivity(
         dom_to_idx, n_doms = {d: i for i, d in enumerate(domains)}, len(domains)
         routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
         re_counts_done_layers: set[int] = set()
+        raw_env_cap = os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES")
+        if raw_env_cap is not None and raw_env_cap.strip() != "":
+            try:
+                stream_ram_cap_bytes = max(0, int(raw_env_cap.strip()))
+            except ValueError as e:
+                raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
+        else:
+            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(avail_host_ram, cs_num if clean_shard else num_shards)
 
         def _ple_ctx(layers_seq, *tok_ids_list: torch.Tensor):
             return _runner_ple_ctx(arch, layers_seq, *(tok_ids_list if tok_ids_list else (ids,)))
@@ -1150,6 +938,31 @@ def run_auto_sensitivity(
             return torch.cat([arch.final(_pack_input_chunk(hist_map, len(sched), r0, min(B, r0 + row_bs))).detach().cpu()
                               for r0 in range(0, B, row_bs)], dim=0)
 
+        if route_only_slice:
+            assert cache_path is not None
+            if not (is_moe and n_experts > 0):
+                raise AutoSensitivityError("--route-only-slice is only valid for MoE models")
+            if adapt_extra_ids is None or rs_r1 > int(adapt_extra_ids.shape[0]):
+                pool_n = int(adapt_extra_ids.shape[0]) if adapt_extra_ids is not None else 0
+                raise AutoSensitivityError(
+                    f"--route-only-slice {route_only_slice}: slice [{rs_r0}, {rs_r1}) exceeds adaptive routing pool ({pool_n} rows)"
+                )
+            _run_extra_routing_pass(adapt_extra_ids[rs_r0:rs_r1], adapt_extra_domains[rs_r0:rs_r1])
+            cache_path.mkdir(parents=True, exist_ok=True)
+            rs_path = cache_path / f"clean_route_{rs_r0}_{rs_r1}.json"
+            atomic_write_json(
+                rs_path,
+                {
+                    "format": CLEAN_ROUTE_FORMAT, "signature": clean_sig,
+                    "slice": [int(rs_r0), int(rs_r1)], "rows_used": int(rs_r1 - rs_r0),
+                    "route_counts": route_counts,
+                },
+                indent=2, sort_keys=True, trailing_newline=True,
+            )
+            prefetcher.clear_cache()
+            _free_mem(dev, force=True)
+            return {"path": str(rs_path), "clean_only": True, "route_only_slice": [rs_r0, rs_r1], "rows_used": rs_r1 - rs_r0}
+
         regimes = _layer_regimes(n_layers, arch, loop_passes=loop_passes)
         anchor_layers = _select_anchor_layers(n_layers, loop_passes=loop_passes, regimes=regimes)
         direct_layers = {l for l in ((0, 1, n_layers - 1) if is_2pt else (0, 1)) if 0 <= l < n_layers}
@@ -1165,19 +978,11 @@ def run_auto_sensitivity(
         probes = {pt: _empty_probe_state(domains, group_names) for pt in probe_tags}
 
         spill_dir, hist_dir = out_path / f".sens_spill_s{shard_idx}", out_path / f".sens_hist_s{shard_idx}"
-        raw_env_cap = os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES")
-        if raw_env_cap is not None and raw_env_cap.strip() != "":
-            try:
-                stream_ram_cap_bytes = max(0, int(raw_env_cap.strip()))
-            except ValueError as e:
-                raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
-        else:
-            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(avail_host_ram, num_shards)
         hist_ram_cap_bytes = max(2 << 30, stream_ram_cap_bytes // 2)
         q_cache_cap_bytes = max(2 << 30, min(16 << 30, stream_ram_cap_bytes // 2))
         streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
         t_sweep0 = time.monotonic()
-        prog_tag = "clean" if clean_only else (f"shard {shard_idx}/{num_shards}" if num_shards > 1 else "sweep")
+        prog_tag = (f"clean {cs_idx}/{cs_num}" if clean_shard else "clean") if clean_only else (f"shard {shard_idx}/{num_shards}" if num_shards > 1 else "sweep")
         last_prog_t = t_sweep0
 
         def _maybe_log_progress(phase: str, done_i: int, total_i: int, extra: str = "") -> None:
@@ -1242,21 +1047,38 @@ def run_auto_sensitivity(
             layer_mod, l: int, l_apps: list[int], hist_map: Any, y0_by_app: dict[int, torch.Tensor],
             attn_memo: _AttnMemo | None, *, need_iso: bool, need_direct_here: list[automap.AllocUnit],
             need_anchor_here: bool, emit_stream: Callable,
+            wave_filter: dict[str, dict[str, Any]] | None = None,
         ) -> None:
             """Unified per-layer unit/submap/whole-layer perturbation engine (1-pt & 2-pt, non-looped & looped)."""
             layer_units, layer_pfx = by_layer.get(l, []), arch.layer_prefix(l)
-            need_whole = bool(need_iso or need_anchor_here)
-            units_to_probe = layer_units if need_iso else need_direct_here
             grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
             nonempty_grps = [(g, us) for g in sub_order if (us := [u for u in layer_units if grp_fn(u) == g])]
             need_submap = bool(need_anchor_here and len(nonempty_grps) >= 2)
-            matched_by_uid = {u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st)
-                              for u in (layer_units if (need_iso or need_submap or need_whole) else units_to_probe)}
+            active_pts = probe_tags if (need_iso or wave_filter is None) else tuple(pt for pt in probe_tags if pt in wave_filter)
+            if not active_pts:
+                return
+            all_sub_grps = {g for g, _ in nonempty_grps} if need_submap else set()
+            all_direct_uids_set = {u.uid for u in need_direct_here}
+            any_submap = any(
+                bool(wave_filter.get(pt, {}).get("sub_grps")) if wave_filter is not None else need_submap
+                for pt in active_pts
+            )
+            any_map = any(
+                bool(wave_filter.get(pt, {}).get("map")) if wave_filter is not None else bool(need_anchor_here)
+                for pt in active_pts
+            )
+            any_whole = bool(need_iso or any_map or any_submap)
+            req_direct_uids = (
+                {uid for pt in active_pts for uid in wave_filter.get(pt, {}).get("direct_uids", ())}
+                if wave_filter is not None else all_direct_uids_set
+            )
+            units_needed = layer_units if (need_iso or any_submap or any_map) else [u for u in need_direct_here if u.uid in req_direct_uids]
+            matched_by_uid = {u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st) for u in units_needed}
             q_res_gib = _qcache_reserve_gib(dev)
             q_cache = (_TensorSpillStore(spill_dir / f"qcache_l{l}", q_cache_cap_bytes, prefix="q",
                                          vram_dev=dev, vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=q_res_gib),
                                          vram_reserve_gib=q_res_gib)
-                       if ((need_whole and (units_to_probe or need_submap)) or (is_2pt and bool(units_to_probe))) else None)
+                       if ((any_whole and (units_needed or any_submap)) or (is_2pt and len(active_pts) > 1 and bool(units_needed))) else None)
             y0_src_map: dict[int, torch.Tensor] = {}
             y0_norms_dev: dict[int, torch.Tensor] = {}
             if need_iso:
@@ -1280,14 +1102,21 @@ def run_auto_sensitivity(
 
             hi_stats: dict[tuple[str, int, int], tuple[float, float, list[float] | None]] = {}
             try:
-                for pt_idx, pt in enumerate(probe_tags):
-                    is_last_pt = pt_idx == len(probe_tags) - 1
+                for pt_idx, pt in enumerate(active_pts):
+                    is_last_pt = pt_idx == len(active_pts) - 1
+                    wf = wave_filter.get(pt) if wave_filter is not None else None
+                    pt_direct_uids = (set(wf["direct_uids"]) if wf is not None else set()) if wave_filter is not None else all_direct_uids_set
+                    pt_sub_grps = (set(wf["sub_grps"]) if wf is not None else set()) if wave_filter is not None else all_sub_grps
+                    pt_want_map = (bool(wf["map"]) if wf is not None else False) if wave_filter is not None else bool(need_anchor_here)
+                    pt_need_submap = bool(pt_sub_grps)
+                    pt_need_whole = bool(need_iso or pt_want_map or pt_need_submap)
+                    pt_units_to_probe = layer_units if need_iso else [u for u in need_direct_here if u.uid in pt_direct_uids]
                     ps = probes[pt]
                     want_re_pt = pt in ("legacy", "hi")
                     single_grp_by_uid = {us[0].uid: g for g, us in nonempty_grps if len(us) == 1} if need_submap else {}
                     emitted_sub_grps: set[str] = set()
                     probe_order, keep_last_inplace = _order_probe_units(
-                        units_to_probe, matched_by_uid, need_iso, need_whole, allow_keep_last=(not need_submap),
+                        pt_units_to_probe, matched_by_uid, need_iso, (need_iso or pt_want_map), allow_keep_last=(not pt_need_submap),
                     )
                     already_q_pids: set[int] = set()
                     last_keep_params: list[torch.nn.Parameter] = []
@@ -1322,10 +1151,10 @@ def run_auto_sensitivity(
                                 if is_last_keep:
                                     already_q_pids.add(pid)
                                 del cached_hi
-                            elif is_2pt and pt == "lo" and _standin_pair_enabled() and q_cache is not None and q_cache.can_fit_in_mem_or_vram(p.data):
+                            elif is_2pt and pt == "lo" and ("hi" in active_pts) and _standin_pair_enabled() and q_cache is not None and q_cache.can_fit_in_mem_or_vram(p.data):
                                 (q_w, err_sq, norm_sq, per_exp_err), (q_hi, e_hi, n_hi, pe_hi) = _standin_param_pair(p.data, u, u_seed, idx_p)
                                 p.data.copy_(q_w)
-                                if not is_last_keep and need_whole:
+                                if not is_last_keep and pt_need_whole:
                                     q_cache.put(_qcache_key(pid, "lo"), q_w, first_wins=True)
                                 if is_last_keep:
                                     already_q_pids.add(pid)
@@ -1337,7 +1166,7 @@ def run_auto_sensitivity(
                             else:
                                 q_w, err_sq, norm_sq, per_exp_err = _standin_param(p.data, u, u_seed, idx_p, pt)
                                 p.data.copy_(q_w)
-                                if q_cache is not None and not is_last_keep and need_whole:
+                                if q_cache is not None and not is_last_keep and pt_need_whole:
                                     q_cache.put(_qcache_key(pid, pt), q_w, first_wins=True)
                                 if is_last_keep:
                                     already_q_pids.add(pid)
@@ -1355,7 +1184,7 @@ def run_auto_sensitivity(
                         pure_mlp = attn_memo is not None and attn_memo.is_pure_mlp(params)
                         sg_name = single_grp_by_uid.get(u.uid)
                         is_single_unit_layer = is_last_keep and len(layer_units) == 1 and len(l_apps) == 1
-                        need_first_out = bool((u.uid in my_direct_uids) or (sg_name is not None) or (is_single_unit_layer and need_anchor_here))
+                        need_first_out = bool((u.uid in pt_direct_uids) or (sg_name is not None and sg_name in pt_sub_grps) or (is_single_unit_layer and pt_want_map))
                         iso_sq_accum_dev = torch.zeros(B, dtype=torch.float64, device=dev) if need_iso else None
                         first_y_q: torch.Tensor | None = None
                         for app_idx in (l_apps if need_iso else [l_apps[0]]):
@@ -1391,12 +1220,12 @@ def run_auto_sensitivity(
                             frob_mse = (tot_err_sq / tot_norm_sq) if tot_norm_sq > 0.0 else def_mse
                             for d, r_idxs in dom_rows.items():
                                 ps["unit_iso_sq_by_domain"][d][u.uid] = [sum(iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs)), frob_mse]
-                        if u.uid in my_direct_uids and first_y_q is not None:
+                        if u.uid in pt_direct_uids and first_y_q is not None:
                             emit_stream("direct", u.uid, first_y_q, pt=pt, l=l, start_app=l_apps[0], unit=u,
-                                        also_submap=(l, sg_name) if sg_name else None)
+                                        also_submap=(l, sg_name) if (sg_name and need_submap) else None)
                             if sg_name is not None:
                                 emitted_sub_grps.add(sg_name)
-                        elif sg_name is not None and first_y_q is not None:
+                        elif sg_name is not None and sg_name in pt_sub_grps and first_y_q is not None:
                             emit_stream("submap", (l, sg_name), first_y_q, pt=pt, l=l, start_app=l_apps[0], sublayer=sg_name)
                             emitted_sub_grps.add(sg_name)
                         if is_single_unit_layer:
@@ -1408,7 +1237,7 @@ def run_auto_sensitivity(
                             _restore_params(params, saved, dev)
                             del saved
 
-                    if need_whole:
+                    if pt_need_whole:
                         first_layer_y_q: torch.Tensor | None = None
                         layer_iso_sq_accum_dev = torch.zeros(B, dtype=torch.float64, device=dev) if need_iso else None
                         if single_unit_iso_sq_dev is not None or single_unit_y_q is not None:
@@ -1421,9 +1250,9 @@ def run_auto_sensitivity(
                                 last_keep_saved = None
                                 last_keep_params = []
                         else:
-                            if need_submap:
+                            if pt_need_submap:
                                 for g_name, g_units in nonempty_grps:
-                                    if g_name in emitted_sub_grps:
+                                    if g_name not in pt_sub_grps or g_name in emitted_sub_grps:
                                         continue
                                     g_params = [p for ug in g_units for p in matched_by_uid[ug.uid]]
                                     saved_g = _save_params(g_params, dev)
@@ -1445,41 +1274,42 @@ def run_auto_sensitivity(
                                     emit_stream("submap", (l, g_name), sub_y, pt=pt, l=l, start_app=l_apps[0], sublayer=g_name)
                                     _restore_params(g_params, saved_g, dev)
                                     del saved_g
-                            need_restore_whole = not is_last_pt
-                            all_params = (
-                                [p for ua in layer_units for p in matched_by_uid[ua.uid] if id(p) not in already_q_pids]
-                                if need_restore_whole else []
-                            )
-                            saved_all = _save_params(all_params, dev) if (need_restore_whole and all_params) else None
-                            _apply_whole_layer_quant_inplace(
-                                layer_mod, l, layer_pfx, layer_units, pt=pt, q_cache=q_cache,
-                                skip_pids=already_q_pids, matched_by_uid=matched_by_uid,
-                            )
-                            for app_idx in (l_apps if need_iso else [l_apps[0]]):
-                                want_out_l = bool(need_anchor_here and app_idx == l_apps[0])
-                                iso_arg_l = (y0_src_map[app_idx], y0_norms_dev[app_idx], layer_iso_sq_accum_dev) if (need_iso and layer_iso_sq_accum_dev is not None) else None
-                                y_ql = _run_layer_batched(
-                                    layer_mod, l, hist_map, app_idx, record_routes=False,
-                                    iso_ref=iso_arg_l, return_output=want_out_l,
+                            if need_iso or pt_want_map:
+                                need_restore_whole = not is_last_pt
+                                all_params = (
+                                    [p for ua in layer_units for p in matched_by_uid[ua.uid] if id(p) not in already_q_pids]
+                                    if need_restore_whole else []
                                 )
-                                if want_out_l:
-                                    first_layer_y_q = y_ql
-                                else:
-                                    del y_ql
-                            if saved_all is not None:
-                                _restore_params(all_params, saved_all, dev)
-                                del saved_all
-                            if last_keep_saved is not None:
-                                _restore_params(last_keep_params, last_keep_saved, dev)
-                                last_keep_saved = None
-                                last_keep_params = []
+                                saved_all = _save_params(all_params, dev) if (need_restore_whole and all_params) else None
+                                _apply_whole_layer_quant_inplace(
+                                    layer_mod, l, layer_pfx, layer_units, pt=pt, q_cache=q_cache,
+                                    skip_pids=already_q_pids, matched_by_uid=matched_by_uid,
+                                )
+                                for app_idx in (l_apps if need_iso else [l_apps[0]]):
+                                    want_out_l = bool(pt_want_map and app_idx == l_apps[0])
+                                    iso_arg_l = (y0_src_map[app_idx], y0_norms_dev[app_idx], layer_iso_sq_accum_dev) if (need_iso and layer_iso_sq_accum_dev is not None) else None
+                                    y_ql = _run_layer_batched(
+                                        layer_mod, l, hist_map, app_idx, record_routes=False,
+                                        iso_ref=iso_arg_l, return_output=want_out_l,
+                                    )
+                                    if want_out_l:
+                                        first_layer_y_q = y_ql
+                                    else:
+                                        del y_ql
+                                if saved_all is not None:
+                                    _restore_params(all_params, saved_all, dev)
+                                    del saved_all
+                                if last_keep_saved is not None:
+                                    _restore_params(last_keep_params, last_keep_saved, dev)
+                                    last_keep_saved = None
+                                    last_keep_params = []
                         if need_iso and layer_iso_sq_accum_dev is not None:
                             if not bool(torch.isfinite(layer_iso_sq_accum_dev).all()):
                                 raise AutoSensitivityError(f"non-finite whole-layer isolated error on layer {l}")
                             layer_iso_sq_per_row = (layer_iso_sq_accum_dev / float(len(l_apps))).cpu().tolist()
                             for d, r_idxs in dom_rows.items():
                                 ps["layer_iso_sq_by_domain"][d][l] = sum(layer_iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs))
-                        if need_anchor_here and first_layer_y_q is not None:
+                        if pt_want_map and first_layer_y_q is not None:
                             emit_stream("map", l, first_layer_y_q, pt=pt, l=l, start_app=l_apps[0])
                         del first_layer_y_q, layer_iso_sq_accum_dev
                     elif last_keep_saved is not None:
@@ -1496,6 +1326,12 @@ def run_auto_sensitivity(
                 if attn_memo is not None:
                     attn_memo.clear()
 
+        def _write_clean_step(filename: str, t_cpu: torch.Tensor) -> dict[str, Any]:
+            assert cache_path is not None
+            if clean_shard:
+                return pwrite_raw_tensor_rows(cache_path, filename, t_cpu, cs_r0, B_full)
+            return _write_clean_bin(cache_path, filename, t_cpu)
+
         def _finalize_clean_routes_and_cache(final_hist_map: Any) -> tuple[torch.Tensor | None, dict | None]:
             """Validate route_counts, compute/load final-norm hidden states, and write clean cache if requested."""
             nonlocal route_counts
@@ -1505,12 +1341,31 @@ def run_auto_sensitivity(
                     if sum(sum(c) for dm in route_counts.values() for c in dm.values()) <= 0:
                         raise AutoSensitivityError("MoE route_counts captured 0 routed tokens in clean cache (router/experts hook matched no routing indices)")
                 return clean_reader.get_final_norm(), None
+            if clean_shard:
+                assert cache_path is not None
+                fn_meta = _write_clean_step("h_final_norm.bin", _final_norm_from_hist(final_hist_map)) if B > 0 else None
+                cache_path.mkdir(parents=True, exist_ok=True)
+                sh_meta_p = cache_path / f"clean_shard_{cs_idx}.json"
+                atomic_write_json(sh_meta_p, {
+                    "format": CLEAN_SHARD_FORMAT, "shard": int(cs_idx), "num_shards": int(cs_num),
+                    "signature": clean_sig, "row_range": [int(cs_r0), int(cs_r1)], "total_rows": int(B_full),
+                    "extra_row_range": [int(cs_e0), int(cs_e1)],
+                    "entries": clean_entries_written if B > 0 else None, "final_norm": fn_meta,
+                    "route_counts": route_counts if (is_moe and n_experts > 0) else None,
+                    "route_rows_used": int(B + (cs_e1 - cs_e0)),
+                    "is_moe": bool(is_moe), "n_experts": int(n_experts), "n_layers": int(n_layers),
+                    "is_adaptive_route": bool(is_adaptive_route), "adapt_pool_rows": int(adapt_pool_rows),
+                    "route_ceiling": int(route_ceiling), "domains": list(domains),
+                }, indent=2, sort_keys=True, trailing_newline=True)
+                prefetcher.clear_cache()
+                _free_mem(dev, force=True)
+                return None, {"path": str(sh_meta_p), "clean_only": True, "clean_shard": clean_shard}
             _run_adaptive_routing_batches()
             if need_clean_routes and sum(sum(c) for dm in route_counts.values() for c in dm.values()) <= 0:
                 raise AutoSensitivityError("MoE route_counts captured 0 routed tokens during clean reference pass (router/experts hook matched no routing indices)")
             h_fn = _final_norm_from_hist(final_hist_map)
             if write_clean_cache and cache_path is not None:
-                fn_meta = _write_clean_bin(cache_path, "h_final_norm.bin", h_fn)
+                fn_meta = _write_clean_step("h_final_norm.bin", h_fn)
                 atomic_write_json(cache_path / "clean_meta.json", {
                     "signature": clean_sig, "entries": clean_entries_written, "final_norm": fn_meta,
                     "route_counts": route_counts if (is_moe and n_experts > 0) else None, "route_rows_used": int(eff_route_rows),
@@ -1525,28 +1380,167 @@ def run_auto_sensitivity(
                 route_counts = {}
             return h_fn, None
 
+        W_head_dev: torch.Tensor | None = None
+        head_u = None
+        keep_head_on_dev = False
+
+        def _ensure_head_dev() -> torch.Tensor:
+            nonlocal W_head_dev, head_u, keep_head_on_dev
+            if W_head_dev is None:
+                W_head_dev = arch.head_weight().detach().to(dev, dtype)
+                head_u = head_a8_rht(int(W_head_dev.shape[1]), seed, dev) if use_a8 else None
+                hb = int(W_head_dev.numel()) * int(W_head_dev.element_size())
+                keep_head_on_dev = (dev.type != "cuda") or (_vram_budget_bytes(dev, reserve_gib=8.0) >= 2 * hb)
+            return W_head_dev
+
+        def _release_head_if_tight() -> None:
+            nonlocal W_head_dev, head_u
+            if not keep_head_on_dev and W_head_dev is not None:
+                W_head_dev = None
+                head_u = None
+                _free_mem(dev)
+
+        def _score_eval_items(items: list[tuple[str, str, Any, torch.Tensor, tuple[int, str] | None]], h_fn_cpu: torch.Tensor) -> None:
+            if not items:
+                return
+            w_h = _ensure_head_dev()
+            kl_batches = _stream_kl_batched(
+                arch, h_fn_cpu, w_h, [it[3] for it in items], dev, dtype,
+                mode="hidden", head_u=head_u, kl_mask=kl_mask,
+            )
+            for (pt, kind, key, _hn, also_submap), kl_rows in zip(items, kl_batches):
+                ps = probes[pt]
+                for d, r_idxs in dom_rows.items():
+                    d_kl = sum(kl_rows[r] for r in r_idxs) / float(len(r_idxs))
+                    if kind == "map":
+                        ps["layer_map_kl_by_domain"][d][int(key)] = max(d_kl, 1e-12)
+                    elif kind == "submap":
+                        ps["sublayer_map_kl_by_domain"][d][str(key[1])][int(key[0])] = max(d_kl, 1e-12)
+                    else:
+                        ps["direct_unit_kl_by_domain"][d][str(key)] = max(d_kl, 0.0)
+                        if also_submap is not None:
+                            ps["sublayer_map_kl_by_domain"][d][str(also_submap[1])][int(also_submap[0])] = max(d_kl, 1e-12)
+            items.clear()
+            _release_head_if_tight()
+
         if clean_reader is not None and not getattr(arch, "tied", False) and hasattr(arch, "embed_w"):
             arch.embed_w = None
             _free_mem(dev)
 
         h_embed_cpu: torch.Tensor | None = None
         clean_entries_written: dict[str, dict[str, Any]] = {}
-        if clean_reader is None:
+        if clean_reader is None and B > 0:
             h_embed_cpu = torch.cat([(arch.history_out(eb) if has_history else eb).detach().cpu()
                                      for r0 in range(0, B, row_bs) for eb in (arch.embed(ids[r0:min(B, r0 + row_bs)]),)], dim=0)
             if write_clean_cache and cache_path is not None:
-                clean_entries_written["0"] = _write_clean_bin(cache_path, "h000.bin", h_embed_cpu)
-        final_eval_items: list[tuple[str, str, Any, torch.Tensor, tuple[int, str] | None]] = []
+                clean_entries_written["0"] = _write_clean_step("h000.bin", h_embed_cpu)
+
+        origin_hist_dir = out_path / f".sens_orig_s{shard_idx}"
+        origin_hist: _TensorSpillStore | None = None
+        last_use = _compute_last_use(len(sched) + 1)
+        origin_layers = sorted(my_anchor_layers | {u.layer for u in units if u.uid in my_direct_uids})
+        total_planned_streams = 0 if clean_only else sum(
+            len(enumerate_layer_stream_items(
+                l, by_layer.get(l, []), is_anchor=(l in my_anchor_layers),
+                my_direct_uids=my_direct_uids, is_2pt=is_2pt, sub_order=sub_order,
+            )) * len(probe_tags)
+            for l in origin_layers
+        )
+        sample_slot = clean_reader.get_full(0) if clean_reader is not None else h_embed_cpu
+        slot_bytes = max(1, int(sample_slot.numel()) * int(sample_slot.element_size())) if sample_slot is not None else 1
+        del sample_slot
+        est_live_slots = (
+            max(2, max((sum(1 for k_i in range(a_i + 2) if last_use.get(k_i, -1) > a_i) + 1) for a_i in range(len(sched))) if sched else 2)
+            if has_history else 1
+        )
+        W_wave = resolve_stream_wave_size(
+            stream_wave_size, stream_ram_cap_bytes=stream_ram_cap_bytes, slot_bytes=slot_bytes,
+            est_live_slots_per_stream=est_live_slots, total_streams=total_planned_streams, has_history=has_history,
+        )
+        waves, _ = (([], 0) if clean_only else plan_stream_waves(
+            origin_layers, by_layer, my_anchor_layers=my_anchor_layers, my_direct_uids=my_direct_uids,
+            probe_tags=probe_tags, is_2pt=is_2pt, sub_order=sub_order, wave_size=W_wave,
+        ))
+        iso_wave_owner: dict[int, int] = {}
+        for w_idx, w_spec in enumerate(waves):
+            for l_orig in w_spec:
+                if l_orig in my_layers_set and l_orig not in iso_wave_owner:
+                    iso_wave_owner[l_orig] = w_idx
+        standalone_iso_layers = [l for l in sorted(my_layers_set) if l not in iso_wave_owner]
+
+        if clean_shard and B == 0:
+            if extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
+                _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+            _, early_ret = _finalize_clean_routes_and_cache(None)
+            assert early_ret is not None
+            return early_ret
 
         if not is_looped and not has_history:
-            fused_streams: list[list[Any]] = []
-            h_extra_cpu: torch.Tensor | None = None
-            defer_extra_routes = False
+            def _run_nl_wave(w_idx: int, w_spec: dict[int, dict[str, dict[str, Any]]], src_store: Any, h_fn_cpu: torch.Tensor, *, allow_iso: bool) -> None:
+                wave_streams: list[list[Any]] = []
+                def _emit_w(kind, key, tensor, *, pt="legacy", also_submap=None, **_kw):
+                    wave_streams.append([pt, kind, key, streams.alloc_slot(tensor), also_submap])
+                min_l = min(w_spec.keys())
+                for l in range(min_l, n_layers):
+                    nxt_l = l + 1 if l + 1 < n_layers else None
+                    with _ple_ctx([l]):
+                        layer_mod = prefetcher.build(l, nxt_l)
+                        with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                            for st_item in wave_streams:
+                                cur_h = streams.get_full(st_item[3], drop_cache=True)
+                                streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
+                                del cur_h
+                            if l in w_spec:
+                                do_iso = bool(allow_iso and iso_wave_owner.get(l) == w_idx)
+                                h_cur_o = src_store.get_full(l)
+                                h_out_o = src_store.get_full(l + 1) if do_iso else None
+                                h_cur_run = (h_cur_o.to(dev, dtype) if (dev.type == "cuda" and int(h_cur_o.numel()) * int(h_cur_o.element_size())
+                                             <= min(2 << 30, _vram_budget_bytes(dev, reserve_gib=6.0))) else h_cur_o)
+                                attn_memo = _AttnMemo(layer_mod, dev=dev)
+                                need_direct_here = [u for u in by_layer.get(l, []) if u.uid in my_direct_uids]
+                                _probe_layer(layer_mod, l, [l], {l: h_cur_run}, ({l: h_out_o} if h_out_o is not None else {}),
+                                             attn_memo, need_iso=do_iso, need_direct_here=need_direct_here,
+                                             need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_w, wave_filter=w_spec[l])
+                                del h_cur_run, h_cur_o, h_out_o
+                        del layer_mod
+                    _free_mem(dev)
+                    _maybe_log_progress(f"wave {w_idx + 1}/{len(waves)}", l - min_l + 1, n_layers - min_l, f"streams={len(wave_streams)}")
+                wave_eval: list[tuple[str, str, Any, torch.Tensor, tuple[int, str] | None]] = []
+                for pt, kind, key, slot, also_submap in wave_streams:
+                    end_h = streams.get_full(slot, drop_cache=True)
+                    wave_eval.append((pt, kind, key, _final_norm_from_hist({len(sched): end_h}), also_submap))
+                    del end_h
+                    streams.pop(slot)
+                wave_streams.clear()
+                _score_eval_items(wave_eval, h_fn_cpu)
+                _free_mem(dev)
+
             if clean_reader is not None:
-                first_stream_layer = min(list(my_anchor_layers) + [u.layer for u in units if u.uid in my_direct_uids], default=n_layers)
-                layers_to_run = [l for l in range(n_layers) if (l in my_layers_set) or (l >= first_stream_layer)]
-                h_cur_cpu = None
+                h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache(clean_reader)
+                if early_ret is not None:
+                    return early_ret
+                assert h_final_norm_cpu is not None
+                for pos_i, l in enumerate(standalone_iso_layers):
+                    nxt_i = standalone_iso_layers[pos_i + 1] if pos_i + 1 < len(standalone_iso_layers) else None
+                    with _ple_ctx([l]):
+                        layer_mod = prefetcher.build(l, nxt_i)
+                        h_cur_cpu, h_out_cpu = clean_reader.get_full(l), clean_reader.get_full(l + 1)
+                        h_cur_run = (h_cur_cpu.to(dev, dtype) if (dev.type == "cuda" and int(h_cur_cpu.numel()) * int(h_cur_cpu.element_size())
+                                     <= min(2 << 30, _vram_budget_bytes(dev, reserve_gib=6.0))) else h_cur_cpu)
+                        attn_memo = _AttnMemo(layer_mod, dev=dev)
+                        with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                            _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
+                                         need_iso=True, need_direct_here=[], need_anchor_here=False,
+                                         emit_stream=lambda *_a, **_k: None)
+                        del h_cur_run, h_cur_cpu, h_out_cpu, layer_mod
+                    _free_mem(dev)
+                    _maybe_log_progress("iso_layer", pos_i + 1, len(standalone_iso_layers))
+                for w_idx, w_spec in enumerate(waves):
+                    _run_nl_wave(w_idx, w_spec, clean_reader, h_final_norm_cpu, allow_iso=True)
             else:
+                fused_streams: list[list[Any]] = []
+                h_extra_cpu: torch.Tensor | None = None
+                defer_extra_routes = False
                 layers_to_run, h_cur_cpu = list(range(n_layers)), h_embed_cpu
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
                     row_b_est = int(h_cur_cpu[0].numel()) * int(h_cur_cpu.element_size()) if (h_cur_cpu is not None and h_cur_cpu.shape[0] > 0) else 0
@@ -1555,62 +1549,75 @@ def run_auto_sensitivity(
                                                  for r0 in range(0, int(extra_route_ids.shape[0]), row_bs)], dim=0)
                     else:
                         defer_extra_routes = True
-            del h_embed_cpu
+                del h_embed_cpu
+                use_multi_wave_nl = (not clean_only) and (len(waves) > 1)
+                w0_spec = waves[0] if use_multi_wave_nl else None
+                later_origins = {l_o for w in waves[1:] for l_o in w} if use_multi_wave_nl else set()
+                if later_origins:
+                    origin_hist = _TensorSpillStore(origin_hist_dir, hist_ram_cap_bytes, prefix="oh")
 
-            def _emit_fused(kind, key, tensor, *, pt="legacy", also_submap=None, **_kw):
-                fused_streams.append([pt, kind, key, streams.alloc_slot(tensor), also_submap])
+                def _emit_fused(kind, key, tensor, *, pt="legacy", also_submap=None, **_kw):
+                    fused_streams.append([pt, kind, key, streams.alloc_slot(tensor), also_submap])
 
-            for pos_l, l in enumerate(layers_to_run):
-                nxt_l = layers_to_run[pos_l + 1] if pos_l + 1 < len(layers_to_run) else None
-                ple_ids = (ids, extra_route_ids) if (h_extra_cpu is not None and extra_route_ids is not None) else (ids,)
-                with _ple_ctx([l], *ple_ids):
-                    layer_mod = prefetcher.build(l, nxt_l)
-                    need_iso = (not clean_only) and (l in my_layers_set)
-                    need_direct_here = [] if clean_only else [u for u in by_layer.get(l, []) if u.uid in my_direct_uids]
-                    need_anchor_here = (not clean_only) and (l in my_anchor_layers)
-                    attn_memo = _AttnMemo(layer_mod, dev=dev) if (need_iso or need_direct_here or need_anchor_here) else None
-                    if clean_reader is not None:
-                        h_cur_cpu, h_out_cpu = clean_reader.get_full(l), clean_reader.get_full(l + 1)
-                    want_pin = dev.type == "cuda" and (clean_reader is not None or need_iso or need_direct_here or need_anchor_here)
-                    h_cur_run = (h_cur_cpu.to(dev, dtype) if (want_pin and int(h_cur_cpu.numel()) * int(h_cur_cpu.element_size())
-                                 <= min(2 << 30, _vram_budget_bytes(dev, reserve_gib=6.0))) else h_cur_cpu)
-                    with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
-                        if clean_reader is None:
+                for pos_l, l in enumerate(layers_to_run):
+                    nxt_l = layers_to_run[pos_l + 1] if pos_l + 1 < len(layers_to_run) else None
+                    ple_ids = (ids, extra_route_ids) if (h_extra_cpu is not None and extra_route_ids is not None) else (ids,)
+                    if origin_hist is not None and l in later_origins and h_cur_cpu is not None:
+                        origin_hist.put(l, h_cur_cpu)
+                    with _ple_ctx([l], *ple_ids):
+                        layer_mod = prefetcher.build(l, nxt_l)
+                        need_iso = (not clean_only) and (l in my_layers_set)
+                        wf_l = (w0_spec.get(l, {}) if w0_spec is not None else None)
+                        need_direct_here = [] if clean_only else [u for u in by_layer.get(l, []) if u.uid in my_direct_uids]
+                        need_anchor_here = (not clean_only) and (l in my_anchor_layers)
+                        want_probe = bool(need_iso or (bool(wf_l) if wf_l is not None else (need_direct_here or need_anchor_here)))
+                        attn_memo = _AttnMemo(layer_mod, dev=dev) if want_probe else None
+                        want_pin = dev.type == "cuda" and want_probe
+                        h_cur_run = (h_cur_cpu.to(dev, dtype) if (want_pin and int(h_cur_cpu.numel()) * int(h_cur_cpu.element_size())
+                                     <= min(2 << 30, _vram_budget_bytes(dev, reserve_gib=6.0))) else h_cur_cpu)
+                        with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
                             h_out_cpu = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=need_clean_routes,
                                                            attn_memo=attn_memo, attn_mode="record" if attn_memo is not None else "off")
                             if write_clean_cache and cache_path is not None:
-                                clean_entries_written[str(l + 1)] = _write_clean_bin(cache_path, f"h{l + 1:03d}.bin", h_out_cpu)
+                                clean_entries_written[str(l + 1)] = _write_clean_step(f"h{l + 1:03d}.bin", h_out_cpu)
                             if h_extra_cpu is not None and extra_route_ids is not None:
                                 h_extra_cpu = _run_layer_batched(layer_mod, l, {l: h_extra_cpu}, l, record_routes=True,
                                                                  tok_ids=extra_route_ids, tok_domains=extra_route_domains)
-                        for st_item in fused_streams:
-                            cur_h = streams.get_full(st_item[3], drop_cache=True)
-                            streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
-                            del cur_h
-                        if need_iso or need_direct_here or need_anchor_here:
-                            _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
-                                         need_iso=need_iso, need_direct_here=need_direct_here,
-                                         need_anchor_here=need_anchor_here, emit_stream=_emit_fused)
-                    del h_cur_run, layer_mod
-                    h_cur_cpu = None if clean_reader is not None else h_out_cpu
-                    del h_out_cpu
-                _free_mem(dev)
-                _maybe_log_progress("layer", pos_l + 1, len(layers_to_run), f"streams={len(fused_streams)}")
+                            for st_item in fused_streams:
+                                cur_h = streams.get_full(st_item[3], drop_cache=True)
+                                streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
+                                del cur_h
+                            if want_probe:
+                                _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
+                                             need_iso=need_iso, need_direct_here=need_direct_here,
+                                             need_anchor_here=need_anchor_here, emit_stream=_emit_fused, wave_filter=wf_l)
+                        del h_cur_run, layer_mod
+                        h_cur_cpu = h_out_cpu
+                        del h_out_cpu
+                    _free_mem(dev)
+                    _maybe_log_progress("layer", pos_l + 1, len(layers_to_run), f"streams={len(fused_streams)}")
 
-            del h_extra_cpu
-            if clean_reader is None and defer_extra_routes and extra_route_ids is not None:
-                _run_extra_routing_pass(extra_route_ids, extra_route_domains)
-            h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache({len(sched): h_cur_cpu})
-            del h_cur_cpu
-            if early_ret is not None:
-                return early_ret
-            for pt, kind, key, slot, also_submap in fused_streams:
-                end_h = streams.get_full(slot, drop_cache=True)
-                final_eval_items.append((pt, kind, key, _final_norm_from_hist({len(sched): end_h}), also_submap))
-                del end_h
-                streams.pop(slot)
-            fused_streams.clear()
-            _free_mem(dev)
+                del h_extra_cpu
+                if defer_extra_routes and extra_route_ids is not None:
+                    _run_extra_routing_pass(extra_route_ids, extra_route_domains)
+                h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache({len(sched): h_cur_cpu})
+                del h_cur_cpu
+                if early_ret is not None:
+                    return early_ret
+                assert h_final_norm_cpu is not None
+                wave_eval = []
+                for pt, kind, key, slot, also_submap in fused_streams:
+                    end_h = streams.get_full(slot, drop_cache=True)
+                    wave_eval.append((pt, kind, key, _final_norm_from_hist({len(sched): end_h}), also_submap))
+                    del end_h
+                    streams.pop(slot)
+                fused_streams.clear()
+                _score_eval_items(wave_eval, h_final_norm_cpu)
+                _free_mem(dev)
+                if use_multi_wave_nl and origin_hist is not None:
+                    for w_idx, w_spec in enumerate(waves[1:], start=1):
+                        _run_nl_wave(w_idx, w_spec, origin_hist, h_final_norm_cpu, allow_iso=False)
+                    origin_hist.clear()
         else:
             if clean_reader is not None:
                 hist_store = clean_reader
@@ -1626,7 +1633,7 @@ def run_auto_sensitivity(
                             y_clean = _run_layer_batched(layer_mod, l, hist_store, app_idx, record_routes=need_clean_routes)
                         hist_store.put(app_idx + 1, y_clean)
                         if write_clean_cache and cache_path is not None:
-                            clean_entries_written[str(app_idx + 1)] = _write_clean_bin(cache_path, f"h{app_idx + 1:03d}.bin", y_clean)
+                            clean_entries_written[str(app_idx + 1)] = _write_clean_step(f"h{app_idx + 1:03d}.bin", y_clean)
                         del y_clean, layer_mod
                     _free_mem(dev)
                     _maybe_log_progress("clean_step", app_idx + 1, len(sched))
@@ -1635,95 +1642,113 @@ def run_auto_sensitivity(
             h_final_norm_cpu, early_ret = _finalize_clean_routes_and_cache(hist_store)
             if early_ret is not None:
                 return early_ret
+            assert h_final_norm_cpu is not None
             _free_mem(dev)
 
-            last_use = _compute_last_use(len(sched) + 1)
-            layers_to_visit = sorted(my_layers_set | my_anchor_layers | {u.layer for u in units if u.uid in my_direct_uids})
-            looped_streams: list[dict[str, Any]] = []
-
-            def _emit_looped(kind, key, tensor, *, pt="legacy", l, start_app, unit=None, sublayer=None, also_submap=None):
-                entry = {"pt": pt, "kind": kind, "key": key, "layer": l, "unit": unit, "start_app": start_app,
-                         "also_submap": also_submap, "overrides": {start_app + 1: streams.alloc_slot(tensor)}}
-                if sublayer is not None:
-                    entry["sublayer"] = sublayer
-                looped_streams.append(entry)
-
-            for pos_v, l in enumerate(layers_to_visit):
-                nxt_v = layers_to_visit[pos_v + 1] if pos_v + 1 < len(layers_to_visit) else None
+            for pos_i, l in enumerate(standalone_iso_layers):
+                nxt_i = standalone_iso_layers[pos_i + 1] if pos_i + 1 < len(standalone_iso_layers) else None
                 with _ple_ctx([l]):
-                    layer_mod = prefetcher.build(l, nxt_v)
+                    layer_mod = prefetcher.build(l, nxt_i)
                     l_apps = apps_of.get(l, [l])
-                    need_iso = l in my_layers_set
-                    need_direct_here = [u for u in by_layer.get(l, []) if u.uid in my_direct_uids]
-                    need_anchor_here = l in my_anchor_layers
-                    y0_by_app = {a_i: hist_store.get_full(a_i + 1) for a_i in l_apps} if need_iso else {}
-                    attn_memo = _AttnMemo(layer_mod, dev=dev) if (need_iso or need_direct_here or need_anchor_here) else None
+                    y0_by_app = {a_i: hist_store.get_full(a_i + 1) for a_i in l_apps}
+                    attn_memo = _AttnMemo(layer_mod, dev=dev)
                     with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
                         _probe_layer(layer_mod, l, l_apps, hist_store, y0_by_app, attn_memo,
-                                     need_iso=need_iso, need_direct_here=need_direct_here,
-                                     need_anchor_here=need_anchor_here, emit_stream=_emit_looped)
+                                     need_iso=True, need_direct_here=[], need_anchor_here=False,
+                                     emit_stream=lambda *_a, **_k: None)
                     del layer_mod, y0_by_app
                 _free_mem(dev)
-                _maybe_log_progress("probe_layer", pos_v + 1, len(layers_to_visit), f"streams={len(looped_streams)}")
+                _maybe_log_progress("iso_layer", pos_i + 1, len(standalone_iso_layers))
 
-            if looped_streams:
-                _stream_slice = lambda slot, r0, r1: streams.get_slice(slot, r0, r1, drop_cache=True)  # noqa: E731
-                def _adv(st_s: dict[str, Any], lm2, l2: int, app2: int) -> None:
-                    ov_h = _OverlayHist(hist_store, st_s["overrides"], _stream_slice)
-                    st_s["overrides"][app2 + 1] = streams.alloc_slot(_run_layer_batched(lm2, l2, ov_h, app2, record_routes=False))
+            _stream_slice = lambda slot, r0, r1: streams.get_slice(slot, r0, r1, drop_cache=True)  # noqa: E731
+            grp_fn_l = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+            for w_idx, w_spec in enumerate(waves):
+                wave_streams_l: list[dict[str, Any]] = []
 
-                min_start = min(int(s["start_app"]) for s in looped_streams)
-                active_apps = [a2 for a2 in range(min_start + 1, len(sched)) if any(int(s["start_app"]) < a2 for s in looped_streams)]
-                grp_fn_l = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
-                for pos_a, app2 in enumerate(active_apps):
-                    l2 = sched[app2][0]
-                    nxt_l2 = sched[active_apps[pos_a + 1]][0] if pos_a + 1 < len(active_apps) else None
-                    active = [s for s in looped_streams if int(s["start_app"]) < app2]
-                    with _ple_ctx([l2]):
-                        lm2, lpfx2 = prefetcher.build(l2, nxt_l2), arch.layer_prefix(l2)
-                        with a8_layer_context(lm2, arch, l2, seed, device=dev, enabled=use_a8):
-                            for s in active:
-                                if int(s["layer"]) != l2:
-                                    _adv(s, lm2, l2, app2)
-                            same_l = [s for s in active if int(s["layer"]) == l2]
-                            for pt in probe_tags:
-                                same_pt = [s for s in same_l if s["pt"] == pt]
-                                if not same_pt:
-                                    continue
-                                for target_units, grp in (
-                                    [([s["unit"]], [s]) for s in same_pt if s["kind"] == "direct"]
-                                    + [([u for u in by_layer.get(l2, []) if grp_fn_l(u) == sb],
-                                        [s for s in same_pt if s["kind"] == "submap" and s.get("sublayer") == sb])
-                                       for sb in sub_order]
-                                    + [(by_layer.get(l2, []), [s for s in same_pt if s["kind"] == "map"])]
-                                ):
-                                    if not grp:
-                                        continue
-                                    t_params = [p for u in target_units for p in _match_unit_params(lm2, l2, lpfx2, u, st=st)]
-                                    saved_t = _save_params(t_params, dev)
-                                    _apply_whole_layer_quant_inplace(lm2, l2, lpfx2, target_units, pt=pt)
-                                    for s in grp:
-                                        _adv(s, lm2, l2, app2)
-                                    _restore_params(t_params, saved_t, dev)
-                                    del saved_t
-                        del lm2
-                    for s in active:
-                        ov = s["overrides"]
-                        for jk in [jk for jk in ov if last_use.get(int(jk), -1) <= app2]:
-                            streams.pop(ov.pop(jk))
+                def _emit_looped(kind, key, tensor, *, pt="legacy", l, start_app, unit=None, sublayer=None, also_submap=None):
+                    entry = {"pt": pt, "kind": kind, "key": key, "layer": l, "unit": unit, "start_app": start_app,
+                             "also_submap": also_submap, "overrides": {start_app + 1: streams.alloc_slot(tensor)}}
+                    if sublayer is not None:
+                        entry["sublayer"] = sublayer
+                    wave_streams_l.append(entry)
+
+                w_layers = sorted(w_spec.keys())
+                for pos_v, l in enumerate(w_layers):
+                    nxt_v = w_layers[pos_v + 1] if pos_v + 1 < len(w_layers) else None
+                    with _ple_ctx([l]):
+                        layer_mod = prefetcher.build(l, nxt_v)
+                        l_apps = apps_of.get(l, [l])
+                        do_iso = iso_wave_owner.get(l) == w_idx
+                        need_direct_here = [u for u in by_layer.get(l, []) if u.uid in my_direct_uids]
+                        y0_by_app = {a_i: hist_store.get_full(a_i + 1) for a_i in l_apps} if do_iso else {}
+                        attn_memo = _AttnMemo(layer_mod, dev=dev)
+                        with a8_layer_context(layer_mod, arch, l, seed, device=dev, enabled=use_a8):
+                            _probe_layer(layer_mod, l, l_apps, hist_store, y0_by_app, attn_memo,
+                                         need_iso=do_iso, need_direct_here=need_direct_here,
+                                         need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_looped,
+                                         wave_filter=w_spec[l])
+                        del layer_mod, y0_by_app
                     _free_mem(dev)
-                    _maybe_log_progress("prop_step", pos_a + 1, len(active_apps), f"active={len(active)}")
-                for s in looped_streams:
-                    final_eval_items.append((
-                        s["pt"], s["kind"], s["key"],
-                        _final_norm_from_hist(_OverlayHist(hist_store, s["overrides"], _stream_slice)),
-                        s.get("also_submap"),
-                    ))
-                    for slot in s["overrides"].values():
-                        streams.pop(slot)
-                    s["overrides"].clear()
-                looped_streams.clear()
-                _free_mem(dev)
+                    _maybe_log_progress(f"wave {w_idx + 1}/{len(waves)} probe", pos_v + 1, len(w_layers), f"streams={len(wave_streams_l)}")
+
+                if wave_streams_l:
+                    def _adv(st_s: dict[str, Any], lm2, l2: int, app2: int) -> None:
+                        ov_h = _OverlayHist(hist_store, st_s["overrides"], _stream_slice)
+                        st_s["overrides"][app2 + 1] = streams.alloc_slot(_run_layer_batched(lm2, l2, ov_h, app2, record_routes=False))
+
+                    min_start = min(int(s["start_app"]) for s in wave_streams_l)
+                    active_apps = [a2 for a2 in range(min_start + 1, len(sched)) if any(int(s["start_app"]) < a2 for s in wave_streams_l)]
+                    for pos_a, app2 in enumerate(active_apps):
+                        l2 = sched[app2][0]
+                        nxt_l2 = sched[active_apps[pos_a + 1]][0] if pos_a + 1 < len(active_apps) else None
+                        active = [s for s in wave_streams_l if int(s["start_app"]) < app2]
+                        with _ple_ctx([l2]):
+                            lm2, lpfx2 = prefetcher.build(l2, nxt_l2), arch.layer_prefix(l2)
+                            with a8_layer_context(lm2, arch, l2, seed, device=dev, enabled=use_a8):
+                                for s in active:
+                                    if int(s["layer"]) != l2:
+                                        _adv(s, lm2, l2, app2)
+                                same_l = [s for s in active if int(s["layer"]) == l2]
+                                for pt in probe_tags:
+                                    same_pt = [s for s in same_l if s["pt"] == pt]
+                                    if not same_pt:
+                                        continue
+                                    for target_units, grp in (
+                                        [([s["unit"]], [s]) for s in same_pt if s["kind"] == "direct"]
+                                        + [([u for u in by_layer.get(l2, []) if grp_fn_l(u) == sb],
+                                            [s for s in same_pt if s["kind"] == "submap" and s.get("sublayer") == sb])
+                                           for sb in sub_order]
+                                        + [(by_layer.get(l2, []), [s for s in same_pt if s["kind"] == "map"])]
+                                    ):
+                                        if not grp:
+                                            continue
+                                        t_params = [p for u in target_units for p in _match_unit_params(lm2, l2, lpfx2, u, st=st)]
+                                        saved_t = _save_params(t_params, dev)
+                                        _apply_whole_layer_quant_inplace(lm2, l2, lpfx2, target_units, pt=pt)
+                                        for s in grp:
+                                            _adv(s, lm2, l2, app2)
+                                        _restore_params(t_params, saved_t, dev)
+                                        del saved_t
+                            del lm2
+                        for s in active:
+                            ov = s["overrides"]
+                            for jk in [jk for jk in ov if last_use.get(int(jk), -1) <= app2]:
+                                streams.pop(ov.pop(jk))
+                        _free_mem(dev)
+                        _maybe_log_progress(f"wave {w_idx + 1}/{len(waves)} prop", pos_a + 1, len(active_apps), f"active={len(active)}")
+                    wave_eval = []
+                    for s in wave_streams_l:
+                        wave_eval.append((
+                            s["pt"], s["kind"], s["key"],
+                            _final_norm_from_hist(_OverlayHist(hist_store, s["overrides"], _stream_slice)),
+                            s.get("also_submap"),
+                        ))
+                        for slot in s["overrides"].values():
+                            streams.pop(slot)
+                        s["overrides"].clear()
+                    wave_streams_l.clear()
+                    _score_eval_items(wave_eval, h_final_norm_cpu)
+                    _free_mem(dev)
 
         prefetcher.clear_cache()
         if not getattr(arch, "tied", False) and hasattr(arch, "embed_w"):
@@ -1731,29 +1756,9 @@ def run_auto_sensitivity(
         _free_mem(dev, force=True)
 
         need_head_curve = lm_head_unit is not None and shard_idx == head_shard
-        W_head_dev = arch.head_weight().detach().to(dev, dtype) if (final_eval_items or need_head_curve) else None
-        head_u = head_a8_rht(int(W_head_dev.shape[1]), seed, dev) if (use_a8 and W_head_dev is not None) else None
-        if final_eval_items and W_head_dev is not None:
-            kl_batches = _stream_kl_batched(
-                arch, h_final_norm_cpu, W_head_dev, [it[3] for it in final_eval_items], dev, dtype,
-                mode="hidden", head_u=head_u, kl_mask=kl_mask,
-            )
-            for (pt, kind, key, _hn, also_submap), kl_rows in zip(final_eval_items, kl_batches):
-                ps = probes[pt]
-                for d, r_idxs in dom_rows.items():
-                    d_kl = sum(kl_rows[r] for r in r_idxs) / float(len(r_idxs))
-                    if kind == "map":
-                        ps["layer_map_kl_by_domain"][d][int(key)] = max(d_kl, 1e-12)
-                    elif kind == "submap":
-                        ps["sublayer_map_kl_by_domain"][d][str(key[1])][int(key[0])] = max(d_kl, 1e-12)
-                    else:
-                        ps["direct_unit_kl_by_domain"][d][str(key)] = max(d_kl, 0.0)
-                        if also_submap is not None:
-                            ps["sublayer_map_kl_by_domain"][d][str(also_submap[1])][int(also_submap[0])] = max(d_kl, 1e-12)
-            final_eval_items.clear()
-
         head_curve_by_domain: dict[str, dict[str, float]] | None = None
-        if need_head_curve and W_head_dev is not None:
+        if need_head_curve:
+            W_head_dev = _ensure_head_dev()
             head_curve_by_domain, h_seed = {}, _unit_seed("head", seed)
             head_bytes = int(W_head_dev.numel()) * int(W_head_dev.element_size())
             if dev.type != "cuda" or _vram_budget_bytes(dev, reserve_gib=3.0) >= 3 * head_bytes:
@@ -1777,15 +1782,21 @@ def run_auto_sensitivity(
                 kl_p8 = sum(kl8_rows[r] for r in r_idxs) / float(len(r_idxs))
                 kl_t6 = max((sum(kl6_rows[r] for r in r_idxs) / float(len(r_idxs))) * HEAD_T6_VS_PLAIN6_RATIO, kl_p8)
                 head_curve_by_domain[d] = {"t6": round(kl_t6, 10), "8": round(kl_p8, 10)}
+        stream_stats = {
+            "wave_size": int(W_wave), "num_waves": len(waves),
+            "peak_live_slots": int(streams.peak_live_slots), "peak_live_bytes": int(streams.peak_live_bytes),
+        }
         del W_head_dev, h_final_norm_cpu
     finally:
         if prefetcher is not None:
             prefetcher.close()
         if hist_store is not None:
             hist_store.close()
+        if origin_hist is not None:
+            origin_hist.close()
         if clean_reader is not None and clean_reader is not hist_store:
             clean_reader.close()
-        for d_rm in (spill_dir, hist_dir):
+        for d_rm in (spill_dir, hist_dir, out_path / f".sens_orig_s{shard_idx}"):
             if d_rm is not None and d_rm.exists():
                 shutil.rmtree(d_rm, ignore_errors=True)
         if own_read_pool is not None:
@@ -1819,10 +1830,12 @@ def run_auto_sensitivity(
             shard_doc["probes"] = {pt: _serialize_probe_state(probes[pt]) for pt in probe_tags}
         else:
             shard_doc.update(_serialize_probe_state(probes["legacy"]))
-        return _write_sensitivity_json(out_path, shard_doc, f"shard_{shard_idx}_of_{num_shards}.json")
+        res_out = _write_sensitivity_json(out_path, shard_doc, f"shard_{shard_idx}_of_{num_shards}.json")
+        res_out["stream_stats"] = stream_stats
+        return res_out
 
     if is_2pt:
-        return _write_sensitivity_json(out_path, _assemble_sensitivity_doc_2pt(
+        res_out = _write_sensitivity_json(out_path, _assemble_sensitivity_doc_2pt(
             model_path=str(model_path), rows=B, seq_len=S, seed=seed, n_layers=n_layers, domains=domains,
             units_meta=units_meta, probes=probes, probe_pair=probe_pair, layer_regimes=regimes,
             head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
@@ -1830,9 +1843,11 @@ def run_auto_sensitivity(
             routed_energy=routed_energy if has_routed_energy else None,
             kl_mask_summary=kl_mask_summary,
         ))
+        res_out["stream_stats"] = stream_stats
+        return res_out
     ps_leg = probes["legacy"]
     has_sub_maps = any(bool(ps_leg["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
-    return _write_sensitivity_json(out_path, _assemble_sensitivity_doc(
+    res_out = _write_sensitivity_json(out_path, _assemble_sensitivity_doc(
         model_path=str(model_path), rows=B, seq_len=S, seed=seed, n_layers=n_layers, domains=domains,
         units_meta=units_meta, unit_iso_sq_by_domain=ps_leg["unit_iso_sq_by_domain"],
         layer_iso_sq_by_domain=ps_leg["layer_iso_sq_by_domain"], layer_map_kl_by_domain=ps_leg["layer_map_kl_by_domain"],
@@ -1842,6 +1857,8 @@ def run_auto_sensitivity(
         route_rows=eff_route_rows, routed_energy=routed_energy if has_routed_energy else None,
         kl_mask_summary=kl_mask_summary,
     ))
+    res_out["stream_stats"] = stream_stats
+    return res_out
 
 
 def parser() -> argparse.ArgumentParser:
@@ -1858,12 +1875,17 @@ def parser() -> argparse.ArgumentParser:
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
     p.add_argument("--sensitivity-mode", default=DEFAULT_SENSITIVITY_MODE, choices=list(SENSITIVITY_MODES),
-                   help=f"Sensitivity probe mode: 2pt-fp32 (default) or 1pt-legacy (A/B validation)")
+                   help="Sensitivity probe mode: 2pt-fp32 (default) or 1pt-legacy (A/B validation)")
     p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(PROBE_PAIRS),
                    help=f"2-point low+high probe pair for 2pt-fp32 mode (default: {DEFAULT_PROBE_PAIR})")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit")
+    p.add_argument("--clean-shard", default=None, metavar="I/N", help="Row-sharded clean-cache worker I/N (writes disjoint rows via pwrite)")
+    p.add_argument("--route-only-slice", default=None, metavar="R0:R1", help="Adaptive MoE routing slice [R0, R1) into extra routing pool")
+    p.add_argument("--clean-merge", type=int, default=None, metavar="N", help="Verify and atomically finalize N --clean-shard outputs in --clean-cache")
+    p.add_argument("--stream-wave-size", default="auto", metavar="auto|N",
+                   help="Max concurrent propagated streams per wave ('auto' or positive integer; default: auto)")
     p.add_argument("--merge", nargs="+", default=None, metavar="SHARD", help="Merge shard files/dirs into --out/sensitivity.json")
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help="Within-layer MoE expert CPU offload")
     p.add_argument("--offload-expert-chunk", type=int, default=None, metavar="N", help="Experts per GPU transfer chunk")
@@ -1879,19 +1901,31 @@ def main(argv: list[str] | None = None) -> int:
             res = merge_shards(a.merge, a.out)
             print(f"[fitq auto_sensitivity] merged {len(a.merge)} shards ({len(res['document']['units'])} units) -> {res['path']}", flush=True)
             return 0
+        if a.clean_merge is not None:
+            if not a.clean_cache:
+                raise AutoSensitivityError("--clean-merge requires --clean-cache DIR")
+            res = merge_clean_shards(a.clean_cache, int(a.clean_merge))
+            print(f"[fitq auto_sensitivity] merged {a.clean_merge} clean shards -> {res['path']}", flush=True)
+            return 0
         if not a.model or not a.text:
-            raise AutoSensitivityError("--model and --text are required unless --merge is given")
+            raise AutoSensitivityError("--model and --text are required unless --merge or --clean-merge is given")
         res = run_auto_sensitivity(
             a.model, a.text, a.out, device=a.device, model_settings=a.model_settings,
             max_rows=a.max_rows, max_tokens=a.max_tokens, route_rows=a.route_rows, seed=a.seed,
             shard=a.shard, clean_cache_dir=a.clean_cache, clean_only=bool(a.clean_only),
+            clean_shard=a.clean_shard, route_only_slice=a.route_only_slice,
+            stream_wave_size=a.stream_wave_size,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
         print(f"fitq auto_sensitivity: {e}", file=sys.stderr)
         return 2
-    if a.clean_only:
+    if a.route_only_slice:
+        print(f"[fitq auto_sensitivity] route slice {a.route_only_slice} -> {res['path']}", flush=True)
+    elif a.clean_shard:
+        print(f"[fitq auto_sensitivity] clean shard {a.clean_shard} -> {res['path']}", flush=True)
+    elif a.clean_only:
         print(f"[fitq auto_sensitivity] clean cache populated -> {res['path']}", flush=True)
     elif a.shard:
         print(f"[fitq auto_sensitivity] shard {a.shard} -> {res['path']}", flush=True)
