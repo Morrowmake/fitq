@@ -28,41 +28,70 @@ def clear_a8_memo() -> None:
     _A8_MEMO.entry = None
 
 
-def quantize_activation_a8(x: torch.Tensor, U: RHT) -> tuple[torch.Tensor, torch.Tensor]:
+def quantize_activation_a8(
+    x: torch.Tensor,
+    U: RHT,
+    *,
+    tp_ranks: int = 1,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """FORMAT.md §9.2 per-token symmetric INT8 activation quantization in the input-rotated basis.
 
     Returns ``(a_fp32, scale_fp32)`` where ``a_fp32`` holds exact integer values in ``[-127, 127]``
-    and ``scale_fp32 = amax / 127`` has shape ``[..., 1]``.
-    Memoizes the most recent ``(x, U)`` quantization per thread (keyed by identity, tensor version,
-    and ``U`` identity/signs version via weakrefs) so sibling projections (``q/k/v``, ``gate/up``,
-    ``in_proj_qkv/z``) share bit-identical ``(a, scale)`` without retaining input tensors.
+    and ``scale_fp32 = amax / 127`` has shape ``[..., 1]`` when ``tp_ranks == 1`` or
+    ``[..., tp_ranks, 1]`` when simulating row-parallel TP=N serving (per-rank ``amax`` over each
+    ``K // tp_ranks`` shard).
+    Memoizes the most recent ``(x, U, tp_ranks)`` quantization per thread (keyed by identity, tensor
+    version, and ``U`` identity/signs version via weakrefs) so sibling projections (``q/k/v``,
+    ``gate/up``, ``in_proj_qkv/z``) share bit-identical ``(a, scale)`` without retaining input tensors.
     """
+    tp = int(tp_ranks)
+    if tp < 1:
+        raise ValueError(f"tp_ranks must be >= 1, got {tp_ranks!r}")
+    k_dim = int(x.shape[-1])
+    if tp > 1:
+        if k_dim % tp != 0:
+            raise ValueError(f"A8 TP={tp} simulation requires K={k_dim} divisible by {tp}")
+        k_rank = k_dim // tp
+        if k_rank % int(U.b) != 0:
+            raise ValueError(
+                f"A8 TP={tp} simulation requires rot_in={U.b} to divide K/tp={k_rank} "
+                f"(checkpoint was not quantized with --tp-safe {tp})"
+            )
     if U.signs.device != x.device:
         U.to(x.device)
     can_memo = not x.requires_grad
     if can_memo:
         ent = getattr(_A8_MEMO, "entry", None)
         if ent is not None:
-            x_id, x_ver, u_id, s_ver, dev_s, x_ref, u_ref, a_cached, s_cached = ent
+            x_id, x_ver, u_id, s_ver, dev_s, tp_c, x_ref, u_ref, a_cached, s_cached = ent
             if (
                 x_id == id(x)
                 and x_ver == x._version
                 and u_id == id(U)
                 and s_ver == U.signs._version
                 and dev_s == x.device
+                and tp_c == tp
                 and x_ref() is x
                 and u_ref() is U
             ):
                 return a_cached, s_cached
     x_rot = U.fwd(x.float())
-    amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
-    s_inv = 127.0 / amax
-    a = torch.round(x_rot * s_inv).clamp(-127.0, 127.0)
-    scale = amax / 127.0
+    if tp == 1:
+        amax = x_rot.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        s_inv = 127.0 / amax
+        a = torch.round(x_rot * s_inv).clamp(-127.0, 127.0)
+        scale = amax / 127.0
+    else:
+        k_rank = k_dim // tp
+        x_sh = x_rot.reshape(*x_rot.shape[:-1], tp, k_rank)
+        amax = x_sh.abs().amax(dim=-1, keepdim=True).clamp_min(1e-8)
+        s_inv = 127.0 / amax
+        a = torch.round(x_sh * s_inv).clamp(-127.0, 127.0).reshape_as(x_rot)
+        scale = amax / 127.0
     if can_memo:
         try:
             _A8_MEMO.entry = (
-                id(x), x._version, id(U), U.signs._version, x.device,
+                id(x), x._version, id(U), U.signs._version, x.device, tp,
                 weakref.ref(x), weakref.ref(U), a, scale,
             )
         except TypeError:
@@ -75,9 +104,32 @@ def a8_matmul_hilo(
     w_hi: torch.Tensor,
     w_lo: torch.Tensor | None,
     scale: torch.Tensor,
+    *,
+    tp_ranks: int = 1,
+    partial_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
-    """FORMAT.md §9.2 exact A8 matmul: ``(fl32(a @ hi^T) + fl32(a @ lo^T)) * scale`` (fp32 output before rescale)."""
+    """FORMAT.md §9.2 exact A8 matmul: ``(fl32(a @ hi^T) + fl32(a @ lo^T)) * scale`` (fp32 output before rescale).
+
+    When ``tp_ranks > 1``, computes each row-parallel rank's local matmul over its ``K // tp_ranks``
+    slice with its rank-local scale, optionally rounds each rank partial to ``partial_dtype`` (to
+    match BF16 AllReduce serving numerics), and sums across ranks.
+    """
     from fitq.convert.runtime.compat import mm_f32
+
+    tp = int(tp_ranks)
+    if tp > 1:
+        k_dim = int(a.shape[-1])
+        k_rank = k_dim // tp
+        acc: torch.Tensor | None = None
+        for r in range(tp):
+            k0, k1 = r * k_rank, (r + 1) * k_rank
+            w_lo_r = w_lo[:, k0:k1] if w_lo is not None else None
+            y_r = a8_matmul_hilo(a[..., k0:k1], w_hi[:, k0:k1], w_lo_r, scale[..., r, :])
+            if partial_dtype is not None:
+                y_r = y_r.to(partial_dtype).float()
+            acc = y_r if acc is None else (acc + y_r)
+        assert acc is not None
+        return acc
 
     if w_lo is not None:
         if a.is_cuda and w_hi.dtype == torch.bfloat16:
@@ -92,14 +144,18 @@ def a8_matmul_hilo(
     return F.linear(a.to(w_hi.dtype), w_hi).float() * scale
 
 
-def bind_a8_linear(mod: nn.Module, U: RHT, w_lo: torch.Tensor | None = None) -> None:
+def bind_a8_linear(mod: nn.Module, U: RHT, w_lo: torch.Tensor | None = None, *, tp_ranks: int = 1) -> None:
     """Bind FORMAT.md §9.2 A8 forward onto an ``nn.Linear`` (weight already in input-rotated basis ``W_c``)."""
     if w_lo is not None:
         mod.register_buffer("_fitq_w_lo", w_lo, persistent=False)
+    tp = int(tp_ranks)
 
     def _fwd(self, x: torch.Tensor) -> torch.Tensor:
-        a, scale = quantize_activation_a8(x, U)
-        y = a8_matmul_hilo(a, self.weight, getattr(self, "_fitq_w_lo", None), scale)
+        a, scale = quantize_activation_a8(x, U, tp_ranks=tp)
+        y = a8_matmul_hilo(
+            a, self.weight, getattr(self, "_fitq_w_lo", None), scale,
+            tp_ranks=tp, partial_dtype=(x.dtype if tp > 1 else None),
+        )
         if self.bias is not None:
             y = y + self.bias.float()
         return y.to(x.dtype)
@@ -107,12 +163,19 @@ def bind_a8_linear(mod: nn.Module, U: RHT, w_lo: torch.Tensor | None = None) -> 
     mod.forward = types.MethodType(_fwd, mod)
 
 
-def attach_a8_input_hook(mod: nn.Module, U: RHT):
+def attach_a8_input_hook(mod: nn.Module, U: RHT, *, tp_ranks: int = 1):
     """Attach equivalent A8 input quantization pre-hook for custom ``nn.Linear`` subclasses (original-basis weight)."""
+    tp = int(tp_ranks)
+
     def _pre(_m, args):
         x = args[0]
-        a, scale = quantize_activation_a8(x, U)
-        x_q = U.inv(a * scale).to(x.dtype)
+        a, scale = quantize_activation_a8(x, U, tp_ranks=tp)
+        if tp == 1:
+            a_scaled = a * scale
+        else:
+            k_rank = int(x.shape[-1]) // tp
+            a_scaled = (a.reshape(*a.shape[:-1], tp, k_rank) * scale).reshape_as(a)
+        x_q = U.inv(a_scaled).to(x.dtype)
         return (x_q, *args[1:])
 
     return mod.register_forward_pre_hook(_pre)
@@ -126,6 +189,7 @@ def bind_a8_experts(
     *,
     gu_lo: torch.Tensor | None = None,
     dn_lo: torch.Tensor | None = None,
+    dn_tp_ranks: int = 1,
 ) -> None:
     """Bind FORMAT.md §9.2 A8 forward onto a fused MoE experts module (supports gated SiLU, ReLU², post_expert_norm)."""
     if gu_lo is not None:
@@ -185,11 +249,15 @@ def bind_a8_experts(
             if u_dn is not None:
                 if u_dn.signs.device != dev:
                     u_dn.to(dev)
-                a_dn, s_dn = quantize_activation_a8(h, u_dn)
+                dn_tp = int(dn_tp_ranks)
+                a_dn, s_dn = quantize_activation_a8(h, u_dn, tp_ranks=dn_tp)
                 w_dn_lo = dn_lo_buf[e] if dn_lo_buf is not None else None
                 if w_dn_lo is not None and w_dn_lo.device != dev:
                     w_dn_lo = w_dn_lo.to(dev)
-                y = a8_matmul_hilo(a_dn, w_dn, w_dn_lo, s_dn).to(hidden_states.dtype)
+                y = a8_matmul_hilo(
+                    a_dn, w_dn, w_dn_lo, s_dn,
+                    tp_ranks=dn_tp, partial_dtype=(hidden_states.dtype if dn_tp > 1 else None),
+                ).to(hidden_states.dtype)
             else:
                 y = F.linear(h, w_dn)
             if has_post_norm:

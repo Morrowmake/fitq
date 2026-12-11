@@ -860,6 +860,7 @@ def run_sharded_eval(
     batch_size: int | None,
     logit_chunk: int,
     activation: str,
+    sim_tp: int = 1,
     dtype: str,
     model_settings: str | Path | None,
     trust_remote_code: bool,
@@ -1025,6 +1026,7 @@ def run_sharded_eval(
                     "--orig", str(orig_dir),
                     "--quant", str(quant_path),
                     "--activation", activation,
+                    "--sim-tp", str(int(sim_tp)),
                     "--dtype", dtype,
                     "--logit-chunk", str(int(logit_chunk)),
                     "--device", w_dev,
@@ -1077,6 +1079,7 @@ def run_eval_shard_worker(
     orig_dir: Path,
     quant_path: Path,
     activation: str,
+    sim_tp: int = 1,
     dtype: str,
     dev: torch.device,
     dt: torch.dtype,
@@ -1155,7 +1158,11 @@ def run_eval_shard_worker(
         base_pname = p_plan.get("pass_name")
         pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
         try:
-            pass_extra = {"num_shards": m} if "num_shards" in inspect.signature(run_pass_fn).parameters else {}
+            pass_extra = {}
+            if "num_shards" in inspect.signature(run_pass_fn).parameters:
+                pass_extra["num_shards"] = m
+            if "sim_tp" in inspect.signature(run_pass_fn).parameters:
+                pass_extra["sim_tp"] = int(sim_tp)
             res = run_pass_fn(
                 arch,
                 hx,
@@ -1242,7 +1249,11 @@ def run_eval_shard_worker(
                 assert p2_plan is not None and ids_2 is not None and score_mask_2 is not None
                 idx_p2 = len(fused_specs)
                 fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
-            passes_extra = {"num_shards": m} if "num_shards" in inspect.signature(run_passes_fn).parameters else {}
+            passes_extra = {}
+            if "num_shards" in inspect.signature(run_passes_fn).parameters:
+                passes_extra["num_shards"] = m
+            if "sim_tp" in inspect.signature(run_passes_fn).parameters:
+                passes_extra["sim_tp"] = int(sim_tp)
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,
