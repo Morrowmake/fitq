@@ -24,6 +24,8 @@ class Qwen35Arch(DecoderArch):
     """Qwen3.5 dense / MoE text model (4D mRoPE + ``mtp.*`` multi-token prediction block)."""
 
     CODE_PATH = "qwen35"
+    # Fused routed experts match the checkpoint layout directly (inherited by qwen4x).
+    expert_source_mmap_ok = True
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         """Per-layer-type kwargs using Qwen3.5 4D mRoPE position tensor ``[4, B, S]``."""

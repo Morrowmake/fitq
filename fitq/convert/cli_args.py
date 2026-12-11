@@ -424,6 +424,12 @@ def parser():
     p.add_argument("--offload-expert-chunk", type=_positive_int_arg, default=None, metavar="N",
                    help="experts per GPU transfer chunk when --offload-experts is active (default: auto-sized to "
                         "<= 4 GiB/chunk, aligned to 16). Execution/memory only: not a recipe or signature input")
+    p.add_argument("--expert-source", default="copy", choices=["copy", "mmap"],
+                   help="how offloaded routed experts are held in host RAM: copy (default, a materialized private "
+                        "copy per process) | mmap (read-only views into the checkpoint's own mapped files: the "
+                        "pages stay shared in the host page cache instead of one private copy per process; "
+                        "supported for families that preserve checkpoint expert layout directly). "
+                        "Execution/memory only: not a recipe or signature input")
     return p
 
 

@@ -15,12 +15,14 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
 from fitq.convert.runtime.compat import mm_f32
 
 _ROUTER_OK: dict = {}
 
 OFFLOAD_EXPERTS_MODES = ("auto", "always", "never")
+EXPERT_SOURCE_MODES = ("copy", "mmap")
 DEFAULT_OFFLOAD_HEADROOM_BYTES = 10 << 30      # 10 GiB working headroom on GPU
 DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES = 4 << 30   # <= 4 GiB per streamed expert chunk
 DEFAULT_OFFLOAD_TAP_CHUNK = 64                 # conservative fallback tap_chunk when caller leaves it unset
@@ -391,8 +393,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                 c1 = min(E, c0 + chunk_size)
                 if offs_all[c0] == offs_all[c1]:
                     continue
-                gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-                dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+                gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
                 for e in range(c0, c1):
                     s0, s1 = offs_all[e], offs_all[e + 1]
                     if s0 == s1:
@@ -442,8 +444,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
             c1 = min(E, c0 + chunk_size)
             if offs_all[c0] == offs_all[c1]:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             for e in range(c1 - 1, c0 - 1, -1):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 == s1:
@@ -532,8 +534,8 @@ def offloaded_experts_forward(
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-            dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             tok_c = tok[s0:s1]
             x_c = hidden_states.index_select(0, tok_c)
@@ -565,8 +567,8 @@ def offloaded_experts_forward(
         c1 = min(E, c0 + chunk_size)
         if offs_all[c0] == offs_all[c1]:
             continue
-        gu_c = ex.gate_up_proj[c0:c1].to(dev, non_blocking=True)
-        dn_c = ex.down_proj[c0:c1].to(dev, non_blocking=True)
+        gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+        dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
         for e in range(c0, c1):
             s0, s1 = offs_all[e], offs_all[e + 1]
             if s0 == s1:
@@ -633,9 +635,9 @@ def dispatch_grouped_experts(
         if not c:
             continue
         t = tok[a0 : a0 + c]
-        gu = F.linear(hidden_states[t], ex.gate_up_proj[e])
+        gu = F.linear(hidden_states[t], expert_to_device(ex.gate_up_proj[e], hidden_states.device))
         h = apply_expert_gate(ex, gu)
-        y = F.linear(h, ex.down_proj[e])
+        y = F.linear(h, expert_to_device(ex.down_proj[e], h.device))
         if post_expert_fn is not None:
             y = post_expert_fn(y, e)
             out.index_add_(0, t, y.float() * wts[a0 : a0 + c].float()[:, None])
@@ -654,8 +656,9 @@ def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
 # ----------------------------------------------------------------------------------------------------------------------
 # Layer tensor I/O, declarative checkpoint transforms, and meta-device materialisation
 # ----------------------------------------------------------------------------------------------------------------------
-def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
-    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``."""
+def read_layer_tensors(ck, prefix: str, names: list[str], pool=None, *, mmap_names=None) -> dict:
+    """Read layer tensors from ``ck``, staging block-scaled FP4/FP8 weights compactly as ``PackedBlockFP``.
+    Plain tensors whose checkpoint name is in ``mmap_names`` are returned as read-only mmap views."""
     from fitq.format.blockfp_gpu import PackedBlockFP, is_packed_blockfp_source
 
     plain_names, blk_items = [], []
@@ -665,11 +668,15 @@ def read_layer_tensors(ck, prefix: str, names: list[str], pool=None) -> dict:
             blk_items.append((k, bfp))
         else:
             plain_names.append(k)
+    mm_set = {k for k in plain_names if k in mmap_names} if mmap_names else set()
+    copy_names = [k for k in plain_names if k not in mm_set]
     got_plain = (
-        dict(zip(plain_names, ck.get_many(plain_names, pool)))
-        if (plain_names and pool is not None)
-        else {k: ck.get(k) for k in plain_names}
+        dict(zip(copy_names, ck.get_many(copy_names, pool)))
+        if (copy_names and pool is not None)
+        else {k: ck.get(k) for k in copy_names}
     )
+    if mm_set:
+        got_plain.update({k: ck.mmap_tensor(k) for k in mm_set})
     if blk_items:
         if pool is not None and len(blk_items) > 1:
             got_blk = {k: pk for (k, _), pk in zip(blk_items, pool.map(lambda it: PackedBlockFP.from_block_source(it[1]), blk_items))}
@@ -729,14 +736,23 @@ def stack_per_expert_tensors(
         ])
 
 
-def apply_checkpoint_transforms(raw: dict, st, layer_idx: int) -> dict:
+def apply_checkpoint_transforms(
+    raw: dict,
+    st,
+    layer_idx: int,
+    *,
+    preserve_mmap_names: set[str] | frozenset[str] = frozenset(),
+) -> dict:
     """Apply declarative checkpoint_renames, checkpoint_transposes, gate_up_rows, per-expert stacking, and concat."""
     from fitq.format.blockfp_gpu import PackedBlockFP, materialize_tensor
 
     for a, b in (st.arch.get("checkpoint_renames") or {}).items():
         raw = {k.replace(a, b): t for k, t in raw.items()}
 
-    # Declarative checkpoint transposes (supports both dense tensors and PackedBlockFP)
+    # Declarative checkpoint transposes (supports both dense tensors and PackedBlockFP).
+    # Under --expert-source mmap, preserve_mmap_names keeps non-contiguous transposed views
+    # of checkpoint mmap pages instead of calling .contiguous() (which would materialize
+    # private copies in host RAM and defeat shared page-cache mmap).
     caps = getattr(st, "caps", None)
     for tx_match, tx_when in (caps.checkpoint_transposes if caps is not None else ()):
         if tx_match not in raw:
@@ -748,7 +764,10 @@ def apply_checkpoint_transforms(raw: dict, st, layer_idx: int) -> dict:
         if is_bfp:
             raw[tx_match] = t.with_transpose()
         elif torch.is_tensor(t) and t.dim() >= 2:
-            raw[tx_match] = t.transpose(-2, -1).contiguous()
+            if tx_match in preserve_mmap_names:
+                raw[tx_match] = t.transpose(-2, -1)
+            else:
+                raw[tx_match] = t.transpose(-2, -1).contiguous()
 
     ex = st.arch.get("experts") or {}
     ex_mod = ex.get("module")
@@ -809,7 +828,10 @@ def fill_module(
             raise ValueError(f"{where}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
         dst_dt = torch.float32 if name in fp32_exact else arch._param_dtype(name, p, t)
         target_dev = torch.device("cpu") if name in offload_names else arch.dev
-        set_module_tensor(mod, name, materialize_tensor(t, target_dev, dst_dt, compute_device=arch.dev))
+        val = materialize_tensor(t, target_dev, dst_dt, compute_device=arch.dev)
+        if torch.device(target_dev).type != "cpu" and not val.is_contiguous():
+            val = val.contiguous()
+        set_module_tensor(mod, name, val)
         filled.add(name)
     for opt in optional_zeros:
         if opt in params and opt not in filled:

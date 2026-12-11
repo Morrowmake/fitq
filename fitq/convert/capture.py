@@ -23,6 +23,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.runner import wide_fp64_to_host
 from fitq.convert.runtime.compat import mm_f32
 
@@ -592,8 +593,8 @@ def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None)
     gate rows first in gate_up_proj)."""
     w = w_gu if w_gu is not None else ex.gate_up_proj[e]
     if w.device != x.device:
-        w = w.to(x.device, non_blocking=True)
-    gu = F.linear(x, w)
+        w = expert_to_device(w, x.device, non_blocking=True)
+    gu = F.linear(x, expert_to_device(w, x.device))
     if hasattr(ex, "_apply_gate"):
         return ex._apply_gate(gu)
     g, u = gu.chunk(2, -1)
@@ -639,7 +640,7 @@ class ExpertTap:
             else:
                 max_stage = max(1, chunk_budget // max(1, single_gu_b))
             if E <= max_stage:
-                self._gu_sub = ex.gate_up_proj[self.ids].to(dev, non_blocking=True)
+                self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)
                 self._gu_chunk = E
             else:
                 self._gu_chunk = max(1, max_stage)
@@ -711,7 +712,7 @@ class ExpertTap:
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = self.ex.gate_up_proj[self.ids[j0:j1]].to(self.dev, non_blocking=True)
+            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
             for k, j in enumerate(range(j0, j1)):
                 e = self.ids[j]
                 c = counts[e]
@@ -758,7 +759,7 @@ class ExpertTap:
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = self.ex.gate_up_proj[self.ids[j0:j1]].to(self.dev, non_blocking=True)
+            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
             for k, j in enumerate(range(j0, j1)):
                 e = self.ids[j]
                 c = counts[e]
@@ -783,6 +784,226 @@ class ExpertTap:
         return {"Hall": hall_out, "R": (self.R / N).float(), "Rd": (self.Rd / N).float(),
                 "Ad": (self.Ad / N).float(), "gbar": (self.gsum / N).float(), "n": self.n.cpu(), "ntok": self.N,
                 "experts": self.ids}
+
+    def load_state(self, state: dict, *, hall_state: dict | None = None) -> None:
+        """Restore exact FP64 accumulators saved from earlier passes of a looped layer before feeding new calls."""
+        if self.N != 0 or self.Wsum is not None:
+            raise RuntimeError("ExpertTap.load_state must be called on a fresh tap before feeding calls")
+        if state.get("format") != ETAP_ACCUM_FORMAT:
+            raise ValueError(f"ExpertTap.load_state: unexpected format {state.get('format')!r}")
+        if list(state.get("experts", ())) != self.ids:
+            raise ValueError("ExpertTap.load_state: expert ids mismatch")
+        D, I = int(self.R.shape[-1]), int(self.Rd.shape[-1])
+        if int(state["D"]) != D or int(state["I"]) != I:
+            raise ValueError(f"ExpertTap.load_state: dims ({state['D']}, {state['I']}) != ({D}, {I})")
+        packed = bool(state.get("packed_triu", False))
+        self.R.copy_(unpack_sym_f64(state["R"], D, device=self.dev) if packed else state["R"].to(self.dev, torch.float64))
+        self.Rd.copy_(unpack_sym_f64(state["Rd"], I, device=self.dev) if packed else state["Rd"].to(self.dev, torch.float64))
+        self.Ad.copy_(unpack_sym_f64(state["Ad"], I, device=self.dev) if packed else state["Ad"].to(self.dev, torch.float64))
+        self.gsum.copy_(state["gsum"].to(self.dev, torch.float64))
+        self.n.copy_(state["n"].to(self.dev, torch.long))
+        self.N = int(state["N"])
+        self.Wsum = None if state.get("Wsum") is None else float(state["Wsum"])
+        if self.Hall is not None:
+            hsrc = hall_state if hall_state is not None else state
+            if hsrc.get("Hall") is None:
+                raise ValueError("ExpertTap.load_state: missing Hall accumulator")
+            if int(hsrc["D"]) != D or int(hsrc["N"]) != self.N:
+                raise ValueError("ExpertTap.load_state: Hall dims or token count mismatch")
+            h_packed = bool(hsrc.get("packed_triu", packed))
+            self.Hall.copy_(
+                unpack_sym_f64(hsrc["Hall"], D, device=self.dev) if h_packed else hsrc["Hall"].to(self.dev, torch.float64)
+            )
+
+    def save_state(self, *, packed_triu: bool = True, include_hall: bool = True, meta: dict | None = None) -> dict:
+        """Snapshot exact FP64 accumulators to CPU (upper-triangle packed by default for 2x smaller storage)."""
+        out = {
+            "format": ETAP_ACCUM_FORMAT,
+            "experts": list(self.ids),
+            "D": int(self.R.shape[-1]),
+            "I": int(self.Rd.shape[-1]),
+            "packed_triu": bool(packed_triu),
+            "Hall": (
+                (pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone())
+                if (include_hall and self.Hall is not None)
+                else None
+            ),
+            "R": pack_sym_f64(self.R.cpu()) if packed_triu else self.R.cpu().clone(),
+            "Rd": pack_sym_f64(self.Rd.cpu()) if packed_triu else self.Rd.cpu().clone(),
+            "Ad": pack_sym_f64(self.Ad.cpu()) if packed_triu else self.Ad.cpu().clone(),
+            "gsum": self.gsum.cpu().clone(),
+            "n": self.n.cpu().clone(),
+            "N": int(self.N),
+            "Wsum": self.Wsum,
+        }
+        if meta:
+            out.update(meta)
+        return out
+
+    def save_hall_state(self, *, packed_triu: bool = True, meta: dict | None = None) -> dict:
+        """Snapshot only the layer-shared FP64 ``Hall`` accumulator to CPU."""
+        if self.Hall is None:
+            raise RuntimeError("ExpertTap.save_hall_state: Hall is not tracked on this tap")
+        out = {
+            "format": ETAP_ACCUM_FORMAT,
+            "D": int(self.Hall.shape[-1]),
+            "packed_triu": bool(packed_triu),
+            "Hall": pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone(),
+            "N": int(self.N),
+            "Wsum": self.Wsum,
+        }
+        if meta:
+            out.update(meta)
+        return out
+
+
+ETAP_ACCUM_FORMAT = "fitq-etap-accum/1"
+
+
+def pack_sym_f64(m: torch.Tensor) -> torch.Tensor:
+    """Pack symmetric ``[..., n, n]`` FP64 tensor(s) into upper-triangle ``[..., n*(n+1)//2]`` FP64."""
+    n = int(m.shape[-1])
+    if m.dim() < 2 or int(m.shape[-2]) != n:
+        raise ValueError(f"pack_sym_f64: expected [..., n, n], got {tuple(m.shape)}")
+    r, c = torch.triu_indices(n, n, device=m.device)
+    return m[..., r, c].to(dtype=torch.float64).contiguous()
+
+
+def unpack_sym_f64(triu: torch.Tensor, n: int, device=None) -> torch.Tensor:
+    """Unpack upper-triangle ``[..., n*(n+1)//2]`` FP64 into symmetric ``[..., n, n]`` FP64 on ``device``."""
+    n = int(n)
+    expected = n * (n + 1) // 2
+    if triu.dim() < 1 or int(triu.shape[-1]) != expected:
+        raise ValueError(f"unpack_sym_f64: expected trailing dim {expected} for n={n}, got {tuple(triu.shape)}")
+    dst_dev = torch.device(device) if device is not None else triu.device
+    src = triu.to(device=dst_dev, dtype=torch.float64)
+    out = torch.empty((*src.shape[:-1], n, n), dtype=torch.float64, device=dst_dev)
+    r, c = torch.triu_indices(n, n, device=dst_dev)
+    out[..., r, c] = src
+    out[..., c, r] = src
+    return out
+
+
+def accumulate_loop_etap(
+    ex,
+    rec_calls,
+    etap_dir: Path,
+    tap_plans: list[tuple[int, list[int], list[str]]],
+    *,
+    device,
+    sig: str,
+    prev_apps: list[int],
+    app_idx: int,
+    packed_triu: bool = True,
+) -> int:
+    """Run ``ExpertTap`` online over one looped pass's calls and atomically accumulate FP64 stats per tap chunk.
+
+    Crash-resume idempotent: if ``hall.pt`` or ``t{c0:04d}.pt`` already records ``prev_apps + [app_idx]`` with
+    matching ``sig`` and ``experts``, that chunk is skipped; any other state raises ``RuntimeError``.
+    Returns total bytes stored across ``etap_dir``.
+    """
+    from fitq.convert.runtime.atomic import atomic_torch_save
+    from fitq.convert.runtime.streamio import calls_on
+
+    etap_dir = Path(etap_dir)
+    etap_dir.mkdir(parents=True, exist_ok=True)
+    want_apps = list(prev_apps) + [int(app_idx)]
+    hall_p = etap_dir / "hall.pt"
+    hall_done = False
+    prev_hall = None
+    if hall_p.is_file():
+        h_obj = torch.load(hall_p, weights_only=False)
+        if h_obj.get("format") != ETAP_ACCUM_FORMAT or h_obj.get("sig") != sig:
+            raise RuntimeError(f"{hall_p}: incompatible loop ExpertTap accumulator (sig/format mismatch)")
+        if h_obj.get("apps") == want_apps:
+            hall_done = True
+        elif h_obj.get("apps") == list(prev_apps):
+            prev_hall = h_obj
+        else:
+            raise RuntimeError(f"{hall_p}: expected apps {prev_apps} or {want_apps}, got {h_obj.get('apps')}")
+    elif prev_apps:
+        raise RuntimeError(f"{hall_p}: missing prior loop ExpertTap Hall accumulator for apps {prev_apps}")
+
+    route_cache: dict = {}
+    dummy_hall = torch.empty(0, device=device)
+    for c0, es_tap, _keys in tap_plans:
+        tp = etap_dir / f"t{c0:04d}.pt"
+        prev_chunk = None
+        if tp.is_file():
+            c_obj = torch.load(tp, weights_only=False)
+            if (
+                c_obj.get("format") != ETAP_ACCUM_FORMAT
+                or c_obj.get("sig") != sig
+                or list(c_obj.get("experts", ())) != list(es_tap)
+            ):
+                raise RuntimeError(f"{tp}: incompatible loop ExpertTap chunk (sig/format/experts mismatch)")
+            if c_obj.get("apps") == want_apps:
+                continue
+            if c_obj.get("apps") != list(prev_apps):
+                raise RuntimeError(f"{tp}: expected apps {prev_apps} or {want_apps}, got {c_obj.get('apps')}")
+            prev_chunk = c_obj
+        elif prev_apps:
+            raise RuntimeError(f"{tp}: missing prior loop ExpertTap chunk for apps {prev_apps}")
+
+        need_hall = not hall_done
+        tap = ExpertTap(
+            ex,
+            es_tap,
+            cached_hall=(None if need_hall else dummy_hall),
+            device=device,
+            route_cache=route_cache,
+        )
+        if prev_chunk is not None:
+            tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
+        for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, device)):
+            tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
+        meta = {"sig": sig, "apps": want_apps}
+        # Save hall.pt before t{c0}.pt so a crash between the two still replays only this chunk without duplicating Hall.
+        if need_hall:
+            atomic_torch_save(tap.save_hall_state(packed_triu=packed_triu, meta=meta), hall_p)
+            hall_done = True
+        atomic_torch_save(tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta), tp)
+        del tap, prev_chunk
+    route_cache.clear()
+    return sum(p.stat().st_size for p in etap_dir.glob("*.pt"))
+
+
+def load_loop_etap_chunk(
+    etap_dir: Path,
+    c0: int,
+    es_tap: list[int],
+    *,
+    need_hall: bool,
+    sig: str | None = None,
+    expect_apps: list[int] | None = None,
+) -> tuple[dict, dict | None]:
+    """Load and validate one tap chunk's accumulated FP64 state (and optional ``hall.pt``) from ``etap_dir``."""
+    etap_dir = Path(etap_dir)
+    tp = etap_dir / f"t{c0:04d}.pt"
+    if not tp.is_file():
+        raise FileNotFoundError(f"{tp}: missing accumulated loop ExpertTap chunk")
+    chunk_st = torch.load(tp, weights_only=False)
+    if chunk_st.get("format") != ETAP_ACCUM_FORMAT:
+        raise RuntimeError(f"{tp}: unexpected ExpertTap accumulator format {chunk_st.get('format')!r}")
+    if sig is not None and chunk_st.get("sig") != sig:
+        raise RuntimeError(f"{tp}: loop ExpertTap signature mismatch")
+    if expect_apps is not None and chunk_st.get("apps") != list(expect_apps):
+        raise RuntimeError(f"{tp}: loop ExpertTap apps {chunk_st.get('apps')} != expected {list(expect_apps)}")
+    if list(chunk_st.get("experts", ())) != list(es_tap):
+        raise RuntimeError(f"{tp}: loop ExpertTap experts mismatch")
+    hall_st = None
+    if need_hall:
+        hp = etap_dir / "hall.pt"
+        if not hp.is_file():
+            raise FileNotFoundError(f"{hp}: missing accumulated loop ExpertTap Hall")
+        hall_st = torch.load(hp, weights_only=False)
+        if hall_st.get("format") != ETAP_ACCUM_FORMAT:
+            raise RuntimeError(f"{hp}: unexpected ExpertTap Hall format {hall_st.get('format')!r}")
+        if sig is not None and hall_st.get("sig") != sig:
+            raise RuntimeError(f"{hp}: loop ExpertTap Hall signature mismatch")
+        if expect_apps is not None and hall_st.get("apps") != list(expect_apps):
+            raise RuntimeError(f"{hp}: loop ExpertTap Hall apps {hall_st.get('apps')} != expected {list(expect_apps)}")
+    return chunk_st, hall_st
 
 
 def shrink_alpha(n: torch.Tensor, N: int) -> torch.Tensor:

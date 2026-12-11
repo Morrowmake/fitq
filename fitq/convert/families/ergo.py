@@ -245,6 +245,8 @@ class ErgoArch(FamilyAdapter):
     """Amazon Ergo adapter (BF16, MXFP8, and MXFP4 checkpoints), one decoder layer at a time."""
 
     CODE_PATH = "ergo"
+    # BF16 routed experts are served as strided transposed views of the checkpoint's own pages under mmap.
+    expert_source_mmap_ok = True
     _FP32_PARAMS = FP32_PARAMS = frozenset({
         "attention_norm.weight", "post_attention_norm.weight", "ffn_norm.weight", "post_ffn_norm.weight",
         "attention.q_norm.weight", "attention.k_norm.weight",
@@ -287,10 +289,19 @@ class ErgoArch(FamilyAdapter):
     def new_layer(self, l: int) -> nn.Module:
         return ErgoDecoderLayer(self.tc, l)
 
+    def expert_source_names(self, prefix: str = "") -> tuple[str, ...]:
+        """Checkpoint names of routed experts under ``prefix`` (module names differ from checkpoint names)."""
+        return (f"{prefix}feed_forward.up_proj", f"{prefix}feed_forward.down_proj")
+
     def read_layer(self, l: int, pool=None) -> dict:
         from fitq.format.blockfp_gpu import PackedBlockFP
 
-        raw = apply_checkpoint_transforms(super().read_layer(l, pool), self.st, l)
+        preserve = (
+            frozenset(self.expert_source_names(""))
+            if getattr(self, "expert_source", "copy") == "mmap"
+            else frozenset()
+        )
+        raw = apply_checkpoint_transforms(super().read_layer(l, pool), self.st, l, preserve_mmap_names=preserve)
         out: dict = {}
         for k, t in raw.items():
             if k == "feed_forward.gate_kernel":

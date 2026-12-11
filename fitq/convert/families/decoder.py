@@ -21,6 +21,7 @@ class DecoderArch(FamilyAdapter):
     """Plain transformers decoder-only text model driven declaratively by ``fitq/format/models/<arch>.json``."""
 
     CODE_PATH = "decoder"
+    expert_source_mmap_ok = False   # generic decoder checkpoints may rename / restack / reorder experts
 
     def _load_ends(self) -> None:
         super()._load_ends()
@@ -46,7 +47,12 @@ class DecoderArch(FamilyAdapter):
 
     def read_layer(self, l: int, pool=None) -> dict:
         raw = super().read_layer(l, pool)
-        return apply_checkpoint_transforms(raw, self.st, l)
+        preserve = (
+            frozenset(getattr(self, "expert_source_names", self.expert_tensor_names)(""))
+            if getattr(self, "expert_source", "copy") == "mmap"
+            else frozenset()
+        )
+        return apply_checkpoint_transforms(raw, self.st, l, preserve_mmap_names=preserve)
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         """Per-layer-type kwargs constructed via transformers' mask and rotary helpers."""

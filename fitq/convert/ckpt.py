@@ -15,6 +15,7 @@ import json
 import os
 import struct
 import threading
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -143,6 +144,20 @@ class Checkpoint:
             return torch.from_numpy(self.blocks[name].all_values())
         dt = self.dtype(name)
         t = torch.from_numpy(np.array(self.memmap(name)))
+        return t.view(torch.bfloat16) if dt == "BF16" else t
+
+    def mmap_tensor(self, name: str) -> torch.Tensor:
+        """``get()`` for a plain weight without the host copy: a READ-ONLY CPU tensor aliasing the checkpoint
+        file's mapped pages (same bytes, same torch dtype as ``get``; BF16 storage viewed as torch.bfloat16).
+        The caller must treat the result as immutable: it shares memory with the page cache, and a write would
+        fault (the mapping is PROT_READ) or corrupt the file's cached pages. Block-scaled weights: not supported
+        (their shipped bytes are decoded, not mapped; ``get()`` handles them)."""
+        if name in self.blocks:
+            raise TypeError(f"{name}: a block-scaled weight has no plain map (get() decodes it, blockfp() its bytes)")
+        dt = self.dtype(name)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")   # torch warns once per process on read-only numpy arrays
+            t = torch.from_numpy(self.memmap(name))
         return t.view(torch.bfloat16) if dt == "BF16" else t
 
     raw = get

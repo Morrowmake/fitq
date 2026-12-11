@@ -113,8 +113,12 @@ from fitq.convert.assembly import (
     _cleanup_work_after_verify,
     _reclaim_pre_assembly_scratch,
     assemble_and_write,
+    cleanup_auto_shm_streams,
     encode_tables,
+    estimate_planned_fitq_bytes,
+    preflight_disk_advisory,
     prune_internal_hout_file,
+    resolve_auto_stream_roots,
     table_key,
 )
 from fitq.convert.cli_args import (
@@ -219,8 +223,8 @@ def main(argv=None):
     apply_model_recipe(a, st, argv)
     kind_defaults(a, st, argv)
     from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
-    from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, cover_summary, drop_spill,
-                          format_coverage_warning, load_calls, merge_results, spill_dir)
+    from fitq.convert.capture import (ExpertRecorder, HessianHooks, UpstreamTap, _mm32, accumulate_loop_etap,
+                          cover_summary, drop_spill, format_coverage_warning, load_calls, merge_results, spill_dir)
     from fitq.format.codes import CodeChoice, default_code, resolve_effort
     from fitq.convert.runtime.build import sources as kernel_sources
     from fitq.format.hadamard import Rotations
@@ -304,6 +308,7 @@ def main(argv=None):
         settings=st,
         offload_experts=a.offload_experts,
         offload_expert_chunk=a.offload_expert_chunk,
+        expert_source=a.expert_source,
         tap_chunk=a.tap_chunk,
     )
     arch.offload_log = log
@@ -614,7 +619,8 @@ def main(argv=None):
                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
                        str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
-                       "--device", dev, "--offload-experts", a.offload_experts, "--kl-mask", "auto"] + (
+                       "--device", dev, "--offload-experts", a.offload_experts,
+                       "--expert-source", a.expert_source, "--kl-mask", "auto"] + (
                        ["--text-dir", str(a.text)] if a.text else []) + (
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
                        ["--model-settings", a.model_settings] if a.model_settings else []) + (
@@ -669,19 +675,41 @@ def main(argv=None):
     file_names_hdr = _HxNames.of(st.record_names())
     S = ids.shape[1]
     last_app = len(sched) - 1 if looped else max(todo)
-    roots = stream_roots(a.stream_dirs, tdir)   # --stream-dirs: parity 0 / 1 on two drives (placement only)
     need_trunk = state["next"] <= last_app
     need_mtp_stream = bool(ends_too and arch.has_mtp and mtp_choice is not None
                            and not (work / "layers" / "MTP.pt").exists())
     need_head_stream = bool(ends_too and head_choice not in ("int8row", "exact") and not _head_is_done())
     need_streams = (need_trunk or need_mtp_stream or need_head_stream) and (not a.worker or a.capture_shards > 1)
+    _elem_b = torch.empty((), dtype=arch.dtype).element_size()
+    est_stream_bytes = (
+        int(base.shape[0]) * int(base.shape[1]) * int(arch.W) * _elem_b * (2 if up_on else 1)
+        + (int(pool.shape[0]) * int(pool.shape[1]) * int(arch.W) * _elem_b if pool.shape[0] else 0)
+    )
+    auto_shm_dir = None
     if need_streams:
+        roots, auto_shm_dir = resolve_auto_stream_roots(
+            stream_dirs=a.stream_dirs,
+            tdir=tdir,
+            work=work,
+            sig=sig,
+            est_stream_bytes=est_stream_bytes,
+            keep_work=bool(a.keep_work),
+            is_worker=bool(a.worker),
+            resumed=bool(resumed and state["next"] > 0),
+            log=log,
+        )
         check_placement(tdir, roots)
         streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype)}
         if pool.shape[0]:
             streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype)
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
             streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype)
+        if auto_shm_dir is not None and not a.worker:
+            atexit.register(
+                lambda _d=auto_shm_dir: cleanup_auto_shm_streams(
+                    _d, streams, keep=bool(a.budget_min is not None and state.get("phase") not in WORKER_EXIT_PHASES)
+                )
+            )
         if a.mode == "streamed" and state["next"] > 0:
             if need_trunk:
                 # Resuming inside decoder applications (including looped passes past max(todo))
@@ -706,7 +734,35 @@ def main(argv=None):
                         f"(or had another size): give the run's own --transient / --stream-dirs, or convert again in a new work directory"
                     )
     else:
+        roots = stream_roots(a.stream_dirs, tdir)
         streams = {}
+    if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+        out_probe = folder
+        while not out_probe.exists() and out_probe != out_probe.parent:
+            out_probe = out_probe.parent
+        try:
+            out_dev = os.stat(out_probe).st_dev
+            stream_scratch_b = sum(
+                unallocated(s.path(p), s.nbytes)
+                for s in streams.values()
+                for p in (0, 1)
+                if s.path(p).parent.exists() and os.stat(s.path(p).parent).st_dev == out_dev
+            )
+        except OSError:
+            stream_scratch_b = 0
+        pf_warn = preflight_disk_advisory(
+            work=work,
+            folder=folder,
+            planned_bytes=estimate_planned_fitq_bytes(arch, st, choice, prot=prot),
+            low_disk=bool(getattr(a, "low_disk", False)),
+            keep_work=bool(a.keep_work),
+            partial=bool(partial),
+            record_to=a.record_to,
+            scratch_bytes=stream_scratch_b,
+        )
+        if pf_warn:
+            for _wl in pf_warn.splitlines():
+                log(_wl)
     floors = [parse_floor(s) for s in a.disk_floor]
     mk = effective_moe_keep(a)
     # Only an explicit per-role :EFFORT pin on `experts=` bypasses --moe-keep; run-level --effort (e.g. 2x under
@@ -951,6 +1007,7 @@ def main(argv=None):
                 _pf.unlink(missing_ok=True)
         if not a.round_from:
             (capd / f"{name}.calls.pt").unlink(missing_ok=True)
+            (capd / f"{name}.etap.json").unlink(missing_ok=True)
             drop_spill(capd, name)
             (capd / f"{name}.dense.pt").unlink(missing_ok=True)
             shutil.rmtree(capd / f"{name}.dshards", ignore_errors=True)
@@ -965,7 +1022,8 @@ def main(argv=None):
         state.setdefault("layers", {})[layer_key or name] = LayerStatus.ASSEMBLED.value
         return sum(math.prod(r.shape) for r in records if isinstance(r, stored))
 
-    def quantise_layer(l, layer, hres, calls, defer: bool = False, ex=None):
+    def quantise_layer(l, layer, hres, calls, defer: bool = False, ex=None, *,
+                       prior_etap=None, prior_etap_apps: list[int] | None = None):
         """Rounds and saves layer l; returns the number of packed / plain weights it stored (0 when done in an earlier job),
         or None when defer and expert chunks are still with card workers (finish_layer assembles it later). layer None:
         the dense part and every expert part are saved already (ex: an object with the experts' shape only)."""
@@ -1005,7 +1063,10 @@ def main(argv=None):
             try:
                 r2, s2, o2 = round_experts(ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctx, log,
                                            tap_chunk=a.tap_chunk, chunks=store,
-                                           shared_down_hout=shared_dn_hout)
+                                           shared_down_hout=shared_dn_hout,
+                                           prior_etap=prior_etap,
+                                           prior_etap_sig=(sig if prior_etap is not None else None),
+                                           prior_etap_apps=prior_etap_apps)
             except Pending:
                 if not had:
                     ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
@@ -1126,8 +1187,15 @@ def main(argv=None):
             layer = arch.build_layer(l)
             ex_l = arch.experts(layer)
             calls_l = load_calls(cp) if ex_l is not None else None
+            etap_p, etap_apps = None, None
+            ep_meta = capd / f"L{l:03d}.etap.json"
+            if ep_meta.is_file():
+                em = json.loads(ep_meta.read_text())
+                if em.get("sig") != sig:
+                    raise RuntimeError(f"{ep_meta}: signature mismatch")
+                etap_p, etap_apps = Path(em["etap_dir"]), list(em["apps"])
             with clock.phase("rounding"):
-                nw = quantise_layer(l, layer, hres, calls_l)
+                nw = quantise_layer(l, layer, hres, calls_l, prior_etap=etap_p, prior_etap_apps=etap_apps)
             del layer
             gc.collect()   # see the layer loop: patched forwards keep a layer's modules in reference cycles
         else:
@@ -1141,13 +1209,32 @@ def main(argv=None):
     def layers_done():
         return sum((work / "layers" / f"L{j:03d}.pt").exists() for j in todo)
 
-    # looped layers: the earlier applications' input statistics and expert calls of a layer, kept in the work directory
-    # (<work>/loop/L###.a###.pt, written before the state advances: a resumed job finds them) until its last application
-    def loop_save(l: int, ai: int, hres: dict, calls) -> None:
+    # looped layers: earlier applications' input statistics and online FP64 ExpertTap accumulators are kept in
+    # <work>/loop/ (written atomically before state advances) and raw pass activations are dropped immediately.
+    def loop_save(l: int, ai: int, hres: dict, calls, ex=None) -> None:
         from fitq.convert.capture import SpilledCalls
         d = work / "loop"
         d.mkdir(exist_ok=True)
         p = d / f"L{l:03d}.a{ai:03d}.pt"
+        if ex is not None and calls is not None and not a.dense_only:
+            prev_apps = [j for j, (m, _) in enumerate(sched) if m == l and j < ai]
+            E = int(ex.gate_up_proj.shape[0])
+            tp = plan_expert_tap_chunks(E, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(l), st.experts_module)
+            etap_dir = d / f"L{l:03d}.etap"
+            etap_b = accumulate_loop_etap(
+                ex, calls, etap_dir, tp, device=dev, sig=sig, prev_apps=prev_apps, app_idx=ai,
+            )
+            atomic_torch_save(
+                {"hres": hres, "calls": None, "etap_dir": str(etap_dir), "etap_apps": prev_apps + [ai]}, p
+            )
+            if isinstance(calls, SpilledCalls):
+                calls.flush(raise_on_error=False)
+                drop_spill(capd, f"L{l:03d}")
+                if calls.dir.resolve() != capd.resolve() and calls.dir.name.startswith(f"L{l:03d}.spill."):
+                    shutil.rmtree(calls.dir, ignore_errors=True)
+            log(f"  layer {l} application {ai}: online ExpertTap accumulated ({etap_b / 1e9:.2f} GB in {etap_dir.name}; "
+                f"raw pass activations dropped)")
+            return
         if isinstance(calls, SpilledCalls):
             calls.flush()
             saved_calls = {"spilled_dir": str(calls.dir), "shards": list(calls.shards)}
@@ -1156,13 +1243,23 @@ def main(argv=None):
         atomic_torch_save({"hres": hres, "calls": saved_calls}, p)
 
     def loop_merge(l: int, ai: int, hres: dict, calls):
-        """(statistics, expert calls) of layer l over all its applications: the saved earlier ones + application ai's
-        (merge_results; the calls in application order; supports both in-memory lists and --capture-spill SpilledCalls)"""
+        """(statistics, expert calls, prior_etap_dir, prev_apps) of layer l over all its applications."""
         from fitq.convert.capture import SpilledCalls
         apps = [j for j, (m, _) in enumerate(sched) if m == l and j < ai]
         parts = [torch.load(work / "loop" / f"L{l:03d}.a{j:03d}.pt", weights_only=False) for j in apps]
+        etap_flags = [bool(p.get("etap_dir")) for p in parts]
+        prior_etap, prior_apps = None, None
         if calls is None:
             all_calls = None
+        elif parts and all(etap_flags):
+            last_etap = parts[-1]
+            if last_etap.get("etap_apps") != apps:
+                raise RuntimeError(f"layer {l}: loop ExpertTap apps {last_etap.get('etap_apps')} != expected {apps}")
+            prior_etap = Path(last_etap["etap_dir"])
+            prior_apps = list(apps)
+            all_calls = calls
+        elif any(etap_flags):
+            raise RuntimeError(f"layer {l}: mixed incremental ExpertTap and raw-calls loop state in {work / 'loop'}")
         elif isinstance(calls, SpilledCalls):
             calls.flush()
             sh = []
@@ -1184,13 +1281,19 @@ def main(argv=None):
         else:
             all_calls = [c for p in parts for c in p["calls"]] + list(calls)
         merged = merge_results([p["hres"] for p in parts] + [hres])
+        suffix = (
+            f", online ExpertTap prior {prior_apps} + {len(all_calls)} final-pass calls)"
+            if (prior_etap is not None and all_calls is not None)
+            else (f", {len(all_calls)} expert calls)" if all_calls is not None else ")")
+        )
         log(f"  layer {l}: statistics of applications {apps + [ai]} merged ({len(merged['leader'])} linears in "
-            f"{len(merged['H'])} input groups" + (f", {len(all_calls)} expert calls)" if all_calls is not None else ")"))
-        return merged, all_calls
+            f"{len(merged['H'])} input groups{suffix}")
+        return merged, all_calls, prior_etap, prior_apps
 
     def loop_drop(l: int) -> None:
         for p in (work / "loop").glob(f"L{l:03d}.a*.pt"):
             p.unlink()
+        shutil.rmtree(work / "loop" / f"L{l:03d}.etap", ignore_errors=True)
 
     # layers the lead captured (reached their last application) and left to card workers in an earlier job
     last_app_of = {l: max(j for j, (m, _) in enumerate(sched) if m == l) for l in todo}
@@ -1547,20 +1650,28 @@ def main(argv=None):
                 clock.progress(layers_done(), 0)
                 log(f"layer {l}: captured in {time.time() - tc:.0f}s, open dense layers {pending}")
             elif l in todo and not last_of_l:   # looped: an earlier application of l: its statistics kept for the last
-                loop_save(l, ai, hres, recd.calls if recd is not None else None)
+                loop_save(l, ai, hres, recd.calls if recd is not None else None, ex=ex)
                 state.setdefault("layers", {})[str(l)] = LayerStatus.LOOP_PARTIAL.value
                 clock.progress(layers_done(), 0)
                 log(f"layer {l} application {ai}: captured in {time.time() - tc:.0f}s (rounded after its last)")
             elif l in todo:
                 calls = recd.calls if recd is not None else None
+                prior_etap = prior_etap_apps = None
                 if looped:   # the sums over every application of l (the earlier ones from the work directory)
-                    hres, calls = loop_merge(l, ai, hres, calls)
+                    hres, calls, prior_etap, prior_etap_apps = loop_merge(l, ai, hres, calls)
                     if (a.expert_workers and calls is not None
                             and not (work / "layers" / f"L{l:03d}.pt").exists()):
+                        capd.mkdir(parents=True, exist_ok=True)
+                        if prior_etap is not None:
+                            atomic_write_json(
+                                capd / f"L{l:03d}.etap.json",
+                                {"etap_dir": str(prior_etap), "sig": sig, "apps": prior_etap_apps},
+                            )
                         calls_max[0] = max(calls_max[0], _save_calls_file(calls, capd / f"L{l:03d}.calls.pt", a.capture_spill))
                 with clock.phase("rounding"):
                     _ps = prof.start("lead.quantise_layer")
-                    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped))
+                    nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped),
+                                        prior_etap=prior_etap, prior_etap_apps=prior_etap_apps)
                     prof.stop(_ps)
                 if nw is None:   # expert chunks still with card workers: assembled after a later layer
                     pending.append(l)
