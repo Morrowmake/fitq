@@ -44,7 +44,9 @@ from fitq.text.chat import (
     _normalize_tool_calls,
 )
 from fitq.text.kl_mask import (
+    allocate_single_doc_rows_by_tokens,
     build_token_kl_mask_from_spans,
+    pack_stream_docs_guarded,
     select_chat_window_start,
     window_truncates_inside_think,
 )
@@ -834,20 +836,23 @@ def _pack_single_bucket(
     batch_size: int = 64,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
+    pack_mode: str = "pack",
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
     bucket_sd: str | None = None,
-) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]]]:
+) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack one homogeneous bucket (category or sub-domain) into ``seq_len`` rows with aligned ``kl_mask``."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
     step = max(1, int(batch_size))
     cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
     need_tokens = (cap * int(seq_len)) if cap is not None else None
+    is_single_doc = pack_mode == "single-doc"
+    pad_id = resolve_pad_token_id(tok) if is_single_doc else eos_id
 
-    if not prefer_unbroken and not no_stitch:
-        stream: list[int] = []
-        m_stream: list[bool] = []
+    if not is_single_doc and not prefer_unbroken and not no_stitch:
+        docs_stream: list[tuple[list[int], list[bool], bool]] = []
+        tot_tok = 0
         for off in range(0, len(order), step):
             batch_indices = order[off : off + step]
             batch_texts = [texts[idx] for idx in batch_indices]
@@ -855,34 +860,31 @@ def _pack_single_bucket(
                 if not ids:
                     continue
                 cdoc = chat_docs[doc_idx] if (chat_docs is not None and doc_idx < len(chat_docs)) else None
-                stream.extend(ids)
-                stream.append(eos_id)
-                m_stream.extend(_doc_kl_mask(cdoc, txt, ids, tok))
-                m_stream.append(False)
-                if need_tokens is not None and len(stream) >= need_tokens:
+                is_chat_doc = cdoc is not None and cdoc.messages is not None
+                docs_stream.append((ids, _doc_kl_mask(cdoc, txt, ids, tok), is_chat_doc))
+                tot_tok += len(ids) + 1
+                if need_tokens is not None and tot_tok >= need_tokens + seq_len:
                     break
-            if need_tokens is not None and len(stream) >= need_tokens:
+            if need_tokens is not None and tot_tok >= need_tokens + seq_len:
                 break
-        rows: list[list[int]] = []
-        masks: list[list[bool]] = []
-        limit = len(stream) - seq_len + 1
-        for off in range(0, limit, seq_len):
-            rows.append(stream[off : off + seq_len])
-            masks.append(m_stream[off : off + seq_len])
-            if cap is not None and len(rows) >= cap:
-                break
-        return rows, masks, [False] * len(rows), [(bucket_sd, None)] * len(rows)
+        rows, masks, _ = pack_stream_docs_guarded(
+            docs_stream, seq_len, eos_id, tok, max_rows=cap, think_guard_fn=window_truncates_inside_think
+        )
+        return rows, masks, [False] * len(rows), [(bucket_sd, None)] * len(rows), [seq_len] * len(rows)
 
-    RowRec = tuple[list[int], list[bool], tuple[str | None, str | None]]
+    RowRec = tuple[list[int], list[bool], tuple[str | None, str | None], int]
     first_unbroken: list[RowRec] = []
     first_unbroken_by_sl: dict[str, list[RowRec]] = {k: [] for k in strat_keys} if strat_keys else {}
     deferred_think_overflow: list[RowRec] = []
     extra_doc_chunks: list[list[RowRec]] = []
-    fb_by_sl: dict[str, tuple[list[int], list[bool]]] = {k: ([], []) for k in strat_keys} if strat_keys else {}
-    fallback_stream: list[int] = []
-    fallback_mask: list[bool] = []
+    DocStreamItem = tuple[list[int], list[bool], bool]
+    fb_docs_by_sl: dict[str, list[DocStreamItem]] = {k: [] for k in strat_keys} if strat_keys else {}
+    fb_tok_by_sl: dict[str, int] = {k: 0 for k in strat_keys} if strat_keys else {}
+    fallback_docs: list[DocStreamItem] = []
+    fb_tok_tot = 0
     per_sl_cap = int(math.ceil(cap / len(strat_keys))) + 1 if (strat_keys and cap is not None) else None
-    per_sl_tok_need = (per_sl_cap * int(seq_len)) if per_sl_cap is not None else None
+    per_sl_tok_need = ((per_sl_cap * int(seq_len)) + int(seq_len)) if per_sl_cap is not None else None
+    fb_tok_limit = (need_tokens + int(seq_len)) if need_tokens is not None else None
 
     for off in range(0, len(order), step):
         batch_indices = order[off : off + step]
@@ -890,17 +892,19 @@ def _pack_single_bucket(
         for doc_idx, txt, ids in zip(batch_indices, batch_texts, _encode_batch(tok, batch_texts)):
             if not ids:
                 continue
-            cdoc = chat_docs[doc_idx] if (chat_docs is not None and doc_idx < len(chat_docs)) else None
-            dmask = _doc_kl_mask(cdoc, txt, ids, tok)
             n_tok = len(ids)
+            if is_single_doc and n_tok < 2:
+                continue
+            cdoc = chat_docs[doc_idx] if (chat_docs is not None and doc_idx < len(chat_docs)) else None
+            is_chat_doc = cdoc is not None and cdoc.messages is not None
+            dmask = _doc_kl_mask(cdoc, txt, ids, tok)
             doc_sd = sub_domains[doc_idx] if (sub_domains is not None and doc_idx < len(sub_domains)) else bucket_sd
             doc_sl = sub_langs[doc_idx] if (sub_langs is not None and doc_idx < len(sub_langs)) else None
             meta = (doc_sd if doc_sd is not None else bucket_sd, doc_sl)
             sl_key = (doc_sl if (isinstance(doc_sl, str) and doc_sl) else "") if strat_keys is not None else ""
             if n_tok >= seq_len:
-                is_chat_doc = cdoc is not None and cdoc.messages is not None
-                w0 = select_chat_window_start(dmask, seq_len) if is_chat_doc else 0
-                item0: RowRec = (ids[w0 : w0 + seq_len], dmask[w0 : w0 + seq_len], meta)
+                w0 = select_chat_window_start(dmask, seq_len, doc_ids=ids, tok=tok) if is_chat_doc else 0
+                item0: RowRec = (ids[w0 : w0 + seq_len], dmask[w0 : w0 + seq_len], meta, seq_len)
                 if is_chat_doc and window_truncates_inside_think(item0[0], item0[1], tok):
                     # Demote chat docs whose seq_len window cuts off mid-<think> behind complete replies.
                     deferred_think_overflow.append(item0)
@@ -909,43 +913,42 @@ def _pack_single_bucket(
                     first_unbroken_by_sl[sl_key].append(item0)
                 else:
                     first_unbroken.append(item0)
-                chunks = [
-                    (ids[co : co + seq_len], dmask[co : co + seq_len], meta)
+                chunks: list[RowRec] = [
+                    (ids[co : co + seq_len], dmask[co : co + seq_len], meta, seq_len)
                     for co in range(w0 + seq_len, n_tok - seq_len + 1, seq_len)
                 ]
                 if chunks:
                     extra_doc_chunks.append(chunks)
                 if strat_keys is None and cap is not None and len(first_unbroken) >= cap:
                     break
-                if not no_stitch:
+                if not is_single_doc and not no_stitch:
                     end_cov = w0 + seq_len * (1 + len(chunks))
                     rem_tok, rem_m = ids[end_cov:], dmask[end_cov:]
                     if rem_tok:
                         if strat_keys is not None:
-                            st_s, st_m = fb_by_sl[sl_key]
-                            if per_sl_tok_need is None or len(st_s) < per_sl_tok_need:
-                                st_s.extend(rem_tok)
-                                st_s.append(eos_id)
-                                st_m.extend(rem_m)
-                                st_m.append(False)
-                        elif need_tokens is None or len(fallback_stream) < need_tokens:
-                            fallback_stream.extend(rem_tok)
-                            fallback_stream.append(eos_id)
-                            fallback_mask.extend(rem_m)
-                            fallback_mask.append(False)
+                            if per_sl_tok_need is None or fb_tok_by_sl[sl_key] < per_sl_tok_need:
+                                fb_docs_by_sl[sl_key].append((rem_tok, rem_m, is_chat_doc))
+                                fb_tok_by_sl[sl_key] += len(rem_tok) + 1
+                        elif fb_tok_limit is None or fb_tok_tot < fb_tok_limit:
+                            fallback_docs.append((rem_tok, rem_m, is_chat_doc))
+                            fb_tok_tot += len(rem_tok) + 1
+            elif is_single_doc:
+                pad_n = seq_len - n_tok
+                item_short: RowRec = (ids + [pad_id] * pad_n, dmask + [False] * pad_n, meta, n_tok)
+                if strat_keys is not None and sub_langs is not None:
+                    first_unbroken_by_sl[sl_key].append(item_short)
+                else:
+                    first_unbroken.append(item_short)
+                if strat_keys is None and cap is not None and len(first_unbroken) >= cap:
+                    break
             elif not no_stitch:
                 if strat_keys is not None:
-                    st_s, st_m = fb_by_sl[sl_key]
-                    if per_sl_tok_need is None or len(st_s) < per_sl_tok_need:
-                        st_s.extend(ids)
-                        st_s.append(eos_id)
-                        st_m.extend(dmask)
-                        st_m.append(False)
-                elif need_tokens is None or len(fallback_stream) < need_tokens:
-                    fallback_stream.extend(ids)
-                    fallback_stream.append(eos_id)
-                    fallback_mask.extend(dmask)
-                    fallback_mask.append(False)
+                    if per_sl_tok_need is None or fb_tok_by_sl[sl_key] < per_sl_tok_need:
+                        fb_docs_by_sl[sl_key].append((ids, dmask, is_chat_doc))
+                        fb_tok_by_sl[sl_key] += n_tok + 1
+                elif fb_tok_limit is None or fb_tok_tot < fb_tok_limit:
+                    fallback_docs.append((ids, dmask, is_chat_doc))
+                    fb_tok_tot += n_tok + 1
         if strat_keys is None:
             if cap is not None and len(first_unbroken) >= cap:
                 break
@@ -980,43 +983,49 @@ def _pack_single_bucket(
                 break
             round_idx += 1
 
-    if no_stitch or (cap is not None and len(unbroken_items) >= cap):
-        if no_stitch and deferred_think_overflow and (cap is None or len(unbroken_items) < cap):
+    if is_single_doc or no_stitch or (cap is not None and len(unbroken_items) >= cap):
+        if (is_single_doc or no_stitch) and deferred_think_overflow and (cap is None or len(unbroken_items) < cap):
             need_ov = None if cap is None else (cap - len(unbroken_items))
             unbroken_items.extend(deferred_think_overflow[:need_ov])
         kept = unbroken_items[:cap] if cap is not None else unbroken_items
-        return [r for r, _, _ in kept], [m for _, m, _ in kept], [True] * len(kept), [mt for _, _, mt in kept]
+        return (
+            [r for r, _, _, _ in kept],
+            [m for _, m, _, _ in kept],
+            [True] * len(kept),
+            [mt for _, _, mt, _ in kept],
+            [rl for _, _, _, rl in kept],
+        )
 
-    rows = [r for r, _, _ in unbroken_items]
-    masks = [m for _, m, _ in unbroken_items]
+    rows = [r for r, _, _, _ in unbroken_items]
+    masks = [m for _, m, _, _ in unbroken_items]
     unb_flags = [True] * len(unbroken_items)
-    metas = [mt for _, _, mt in unbroken_items]
+    metas = [mt for _, _, mt, _ in unbroken_items]
+    row_lens = [rl for _, _, _, rl in unbroken_items]
 
     if strat_keys is not None:
         sl_stitched: dict[str, list[RowRec]] = {}
         for k in strat_keys:
-            st_s, st_m = fb_by_sl[k]
-            n_full_sl = len(st_s) // seq_len
+            sl_rows, sl_masks, sl_left = pack_stream_docs_guarded(
+                fb_docs_by_sl[k], seq_len, eos_id, tok, max_rows=per_sl_cap, think_guard_fn=window_truncates_inside_think
+            )
             sl_val = k if k else None
             sl_stitched[k] = [
-                (st_s[j * seq_len : (j + 1) * seq_len], st_m[j * seq_len : (j + 1) * seq_len], (bucket_sd, sl_val))
-                for j in range(n_full_sl)
+                (sl_rows[j], sl_masks[j], (bucket_sd, sl_val), seq_len)
+                for j in range(len(sl_rows))
             ]
-            rem_off = n_full_sl * seq_len
-            if rem_off < len(st_s):
-                fallback_stream.extend(st_s[rem_off:])
-                fallback_mask.extend(st_m[rem_off:])
+            fallback_docs.extend(sl_left)
         pos = 0
         while cap is None or len(rows) < cap:
             progressed = False
             for k in strat_keys:
                 bk = sl_stitched[k]
                 if pos < len(bk):
-                    r_i, m_i, mt_i = bk[pos]
+                    r_i, m_i, mt_i, rl_i = bk[pos]
                     rows.append(r_i)
                     masks.append(m_i)
                     unb_flags.append(False)
                     metas.append(mt_i)
+                    row_lens.append(rl_i)
                     progressed = True
                     if cap is not None and len(rows) >= cap:
                         break
@@ -1024,24 +1033,27 @@ def _pack_single_bucket(
                 break
             pos += 1
 
-    if cap is None or len(rows) < cap:
-        limit = len(fallback_stream) - seq_len + 1
-        for off in range(0, limit, seq_len):
-            rows.append(fallback_stream[off : off + seq_len])
-            masks.append(fallback_mask[off : off + seq_len])
+    if (cap is None or len(rows) < cap) and fallback_docs:
+        need_fb = None if cap is None else (cap - len(rows))
+        fb_rows, fb_masks, _ = pack_stream_docs_guarded(
+            fallback_docs, seq_len, eos_id, tok, max_rows=need_fb, think_guard_fn=window_truncates_inside_think
+        )
+        for r_fb, m_fb in zip(fb_rows, fb_masks):
+            rows.append(r_fb)
+            masks.append(m_fb)
             unb_flags.append(False)
             metas.append((bucket_sd, None))
-            if cap is not None and len(rows) >= cap:
-                break
+            row_lens.append(seq_len)
     if deferred_think_overflow and (cap is None or len(rows) < cap):
-        for r_ov, m_ov, mt_ov in deferred_think_overflow:
+        for r_ov, m_ov, mt_ov, rl_ov in deferred_think_overflow:
             rows.append(r_ov)
             masks.append(m_ov)
             unb_flags.append(True)
             metas.append(mt_ov)
+            row_lens.append(rl_ov)
             if cap is not None and len(rows) >= cap:
                 break
-    return rows, masks, unb_flags, metas
+    return rows, masks, unb_flags, metas, row_lens
 
 
 def _pack_category_rows_with_masks(
@@ -1055,10 +1067,11 @@ def _pack_category_rows_with_masks(
     batch_size: int = 64,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
+    pack_mode: str = "pack",
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
-) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]]]:
+) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack documents of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
     has_multi_sd = (
@@ -1070,7 +1083,7 @@ def _pack_category_rows_with_masks(
         single_sd = next((s for s in (sub_domains or ()) if isinstance(s, str) and s), None)
         return _pack_single_bucket(
             texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
-            prefer_unbroken=prefer_unbroken, no_stitch=no_stitch,
+            prefer_unbroken=prefer_unbroken, no_stitch=no_stitch, pack_mode=pack_mode,
             sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, bucket_sd=single_sd,
         )
 
@@ -1096,6 +1109,7 @@ def _pack_category_rows_with_masks(
             batch_size=batch_size,
             prefer_unbroken=prefer_unbroken,
             no_stitch=no_stitch,
+            pack_mode=pack_mode,
             sub_langs=([sub_langs[i] for i in idxs] if sub_langs is not None else None),
             sub_domains=[sub_domains[i] for i in idxs],
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
@@ -1110,7 +1124,7 @@ def _pack_category_rows_with_masks(
 
     avail_sd = {k: len(packed_sd[k][0]) for k in sd_keys if len(packed_sd[k][0]) > 0}
     if not avail_sd:
-        return [], [], [], []
+        return [], [], [], [], []
     sd_take = (
         _schema_allocate_counts(avail_sd, cap, {k: 1.0 for k in avail_sd}, strict_missing=False)
         if cap is not None
@@ -1123,21 +1137,23 @@ def _pack_category_rows_with_masks(
     masks: list[list[bool]] = []
     unb_flags: list[bool] = []
     metas: list[tuple[str | None, str | None]] = []
+    row_lens: list[int] = []
     pos = 0
     while True:
         progressed = False
         for k in sd_order:
             if pos < sd_take[k]:
-                r_k, m_k, u_k, mt_k = packed_sd[k]
+                r_k, m_k, u_k, mt_k, rl_k = packed_sd[k]
                 rows.append(r_k[pos])
                 masks.append(m_k[pos])
                 unb_flags.append(u_k[pos])
                 metas.append(mt_k[pos])
+                row_lens.append(rl_k[pos])
                 progressed = True
         if not progressed:
             break
         pos += 1
-    return rows, masks, unb_flags, metas
+    return rows, masks, unb_flags, metas, row_lens
 
 
 def _pack_category_rows_with_meta(
@@ -1155,7 +1171,7 @@ def _pack_category_rows_with_meta(
     sub_domains: list[str | None] | None = None,
 ) -> tuple[list[list[int]], int, list[tuple[str | None, str | None]]]:
     """Pack documents of one category into ``seq_len`` token rows, stratified across sub-domains and sub-langs."""
-    rows, _masks, unb_flags, metas = _pack_category_rows_with_masks(
+    rows, _masks, unb_flags, metas, _row_lens = _pack_category_rows_with_masks(
         texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
         prefer_unbroken=prefer_unbroken, no_stitch=no_stitch, sub_langs=sub_langs, sub_domains=sub_domains,
     )
@@ -1282,6 +1298,9 @@ def ingest_calibration_text(
     trust_remote_code: bool = False,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
+    pack_mode: str = "pack",
+    target_tokens: int | None = None,
+    max_rows: int | None = None,
     pad_coverage_from_default: bool = True,
     default_coverage_path: Path | str | None = None,
 ) -> dict:
@@ -1290,14 +1309,11 @@ def ingest_calibration_text(
     If ``specs`` is already a single pre-built calibration directory (``tokens.pt`` + ``manifest.json``),
     returns its path and manifest directly without re-tokenizing.
 
-    When ``extra_coverage_rows > 0`` (MoE coverage pool) and a custom ``--text`` source produces fewer
-    extra coverage rows than requested:
-      - All ``base`` rows (for ``H_out``, sensitivity, and dense ``H_in``) remain 100% from ``--text``.
-      - When ``pad_coverage_from_default=True`` (default), only the missing extra coverage rows are drawn
-        from bundled ``default_calib.jsonl.gz`` (deduplicated against ``--text``) with an explicit log notice
-        and ``coverage_padded_rows`` recorded in ``manifest.json``.
-      - When ``pad_coverage_from_default=False`` (``--no-coverage-pad``), refuses cleanly with ``IngestError``
-        naming the shortfall.
+    ``pack_mode``:
+      - ``"pack"`` (default): fixed-length packed rows (unbroken-first, guarded EOS stitching fallback).
+      - ``"single-doc"``: causal right-padded variable-length single-document rows (0 cross-EOS stitching,
+        ``row_lengths`` persisted in ``manifest.json``, ``valid_mask.pt`` written, ``kl_mask[r, row_len:] == False``,
+        and automatic active-token budget parity via ``target_tokens`` / ``max_rows``).
     """
     parsed = parse_text_specs(specs)
     if len(parsed) == 1 and parsed[0][0] is None and is_prebuilt_calib_dir(parsed[0][1]):
@@ -1307,6 +1323,14 @@ def ingest_calibration_text(
 
     if rows < 1 or seq_len < 16:
         raise IngestError(f"rows ({rows}) must be >= 1 and seq_len ({seq_len}) must be >= 16")
+    pack_mode_s = str(pack_mode or "pack").strip().lower()
+    if pack_mode_s not in ("pack", "single-doc"):
+        raise IngestError(f"unsupported pack_mode {pack_mode!r} (expected 'pack' or 'single-doc')")
+    is_single_doc = pack_mode_s == "single-doc"
+    if target_tokens is not None and int(target_tokens) < 0:
+        raise IngestError(f"target_tokens ({target_tokens}) must be >= 0")
+    if max_rows is not None and int(max_rows) < 1:
+        raise IngestError(f"max_rows ({max_rows}) must be >= 1")
 
     weights = parse_domain_weights(domain_weights)
     model_path = Path(model_dir)
@@ -1332,9 +1356,10 @@ def ingest_calibration_text(
 
     # Signature for resumable cache hit (includes tokenizer identity so switching models never reuses wrong tokens)
     tok_identity = _tokenizer_identity(model_path, tok)
-    sig_payload = {
+    sig_payload: dict[str, Any] = {
         "format": INGEST_FORMAT,
-        "packing_v": 5,
+        "packing_v": 6,
+        "pack_mode": pack_mode_s,
         "sources": src_meta,
         "tokenizer": tok_identity,
         "rows": int(rows),
@@ -1347,12 +1372,16 @@ def ingest_calibration_text(
         "pad_coverage_from_default": bool(pad_coverage_from_default),
         "pad_source_sha256": pad_src_sha,
     }
+    if is_single_doc:
+        sig_payload["target_tokens"] = int(target_tokens) if target_tokens is not None else None
+        sig_payload["max_rows"] = int(max_rows) if max_rows is not None else None
     ingest_sig = hashlib.sha256(json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     man_path = out_path / "manifest.json"
     tok_path = out_path / "tokens.pt"
     mask_path = out_path / "kl_mask.pt"
-    if man_path.is_file() and tok_path.is_file() and mask_path.is_file():
+    valid_mask_path = out_path / "valid_mask.pt"
+    if man_path.is_file() and tok_path.is_file() and mask_path.is_file() and (not is_single_doc or valid_mask_path.is_file()):
         try:
             prev = json.loads(man_path.read_text(encoding="utf-8"))
             if prev.get("format") == INGEST_FORMAT and prev.get("ingest_signature") == ingest_sig:
@@ -1361,8 +1390,17 @@ def ingest_calibration_text(
             pass
 
     want_total = int(rows) + want_extra
+    eff_target_base_tokens = (int(rows) * int(seq_len)) if target_tokens is None else int(target_tokens)
+    eff_max_base_rows = (
+        max(int(rows), int(max_rows)) if max_rows is not None else max(int(rows), int(rows) * 4)
+    ) if is_single_doc else int(rows)
+    eff_target_extra_tokens = want_extra * int(seq_len)
+    eff_max_extra_rows = (
+        max(want_extra, want_extra * 4) if (is_single_doc and want_extra > 0) else want_extra
+    )
+    cap_pack_total = (eff_max_base_rows + eff_max_extra_rows) if is_single_doc else want_total
     # Bound raw text loaded per source (generous 16 chars/tok + 64 MiB floor) so multi-GB JSONL files never OOM host RAM
-    max_chars_src = max(64 << 20, want_total * int(seq_len) * 16)
+    max_chars_src = max(64 << 20, cap_pack_total * int(seq_len) * 16)
     sdocs = _load_plan_structured_documents(plan_items, max_chars_per_source=max_chars_src)
 
     by_cat: dict[str, list[str]] = {}
@@ -1390,21 +1428,21 @@ def ingest_calibration_text(
         if auto_w is not None:
             weights = auto_w
 
-    # Cap tokenization per category: exact want_total when single-cat or weighted, or proportional char-budget cap
+    # Cap tokenization per category: exact cap_pack_total when single-cat or weighted, or proportional char-budget cap
     # when unweighted multi-cat so huge multi-GB corpora don't tokenize 100% of unused rows.
     cat_chars = {c: sum(len(t) for t in ts) for c, ts in by_cat.items()}
     tot_chars = max(1, sum(cat_chars.values()))
     rng = random.Random(seed)
-    PackedRow = tuple[list[int], list[bool], bool, str | None, str | None]
+    PackedRow = tuple[list[int], list[bool], bool, str | None, str | None, int]
     packed_by_cat: dict[str, list[PackedRow]] = {}
     any_capped_unweighted = False
     for cat in sorted(by_cat):
         if len(by_cat) == 1 or weights is not None:
-            cap_c = want_total
+            cap_c = cap_pack_total
         else:
             share = float(cat_chars[cat]) / float(tot_chars)
-            cap_c = min(want_total, max(1, int(math.ceil(want_total * share * 1.5)) + 16))
-        cat_rows, cat_masks, cat_unb, cat_metas = _pack_category_rows_with_masks(
+            cap_c = min(cap_pack_total, max(1, int(math.ceil(cap_pack_total * share * 1.5)) + 16))
+        cat_rows, cat_masks, cat_unb, cat_metas, cat_rlens = _pack_category_rows_with_masks(
             by_cat[cat],
             tok,
             seq_len,
@@ -1413,6 +1451,7 @@ def ingest_calibration_text(
             max_rows=cap_c,
             prefer_unbroken=prefer_unbroken,
             no_stitch=no_stitch,
+            pack_mode=pack_mode_s,
             sub_langs=by_cat_sub_langs[cat],
             sub_domains=by_cat_sub_domains[cat],
             chat_docs=by_cat_docs[cat],
@@ -1421,13 +1460,15 @@ def ingest_calibration_text(
             any_capped_unweighted = True
         if cat_rows:
             packed_by_cat[cat] = [
-                (r, cat_masks[idx], bool(cat_unb[idx]), cat_metas[idx][0], cat_metas[idx][1])
+                (r, cat_masks[idx], bool(cat_unb[idx]), cat_metas[idx][0], cat_metas[idx][1], int(cat_rlens[idx]))
                 for idx, r in enumerate(cat_rows)
             ]
 
     avail = {c: len(rs) for c, rs in packed_by_cat.items()}
     total_avail = sum(avail.values())
     if total_avail == 0:
+        if is_single_doc:
+            raise IngestError("pack_mode='single-doc' produced 0 documents with >= 2 tokens")
         if no_stitch:
             raise IngestError(
                 f"no_stitch=True produced 0 single-document rows of length >= {seq_len} tokens; "
@@ -1441,27 +1482,74 @@ def ingest_calibration_text(
     if eff_alloc_weights is None and any_capped_unweighted:
         c_sum = float(sum(cat_chars[c] for c in avail))
         eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
-    take = _allocate_counts(avail, want_total, eff_alloc_weights)
 
-    TaggedRow = tuple[str, list[int], list[bool], bool, str | None, str | None]
+    TaggedRow = tuple[str, list[int], list[bool], bool, str | None, str | None, int]
     selected_base: list[TaggedRow] = []
     selected_extra_user: list[TaggedRow] = []
     cat_counts: dict[str, int] = {}
 
-    # Interleave categories deterministically; split base rows vs extra coverage rows cleanly.
-    base_quota = _allocate_counts(take, min(int(rows), sum(take.values())), weights)
-    for cat in sorted(take):
-        n_tot = take[cat]
-        n_base = base_quota.get(cat, 0)
-        cat_counts[cat] = n_tot
-        selected_base.extend((cat, r, m, is_unb, sd, sl) for r, m, is_unb, sd, sl in packed_by_cat[cat][:n_base])
-        selected_extra_user.extend((cat, r, m, is_unb, sd, sl) for r, m, is_unb, sd, sl in packed_by_cat[cat][n_base:n_tot])
+    if is_single_doc:
+        if eff_target_base_tokens > 0:
+            base_quota = allocate_single_doc_rows_by_tokens(
+                {c: [x[5] for x in rs] for c, rs in packed_by_cat.items()},
+                eff_target_base_tokens,
+                eff_alloc_weights,
+                max_rows=eff_max_base_rows,
+                strict_missing=True,
+                error_cls=IngestError,
+            )
+        else:
+            base_quota = _allocate_counts(avail, min(int(rows), total_avail), eff_alloc_weights)
+        rem_by_cat = {c: packed_by_cat[c][base_quota.get(c, 0) :] for c in packed_by_cat}
+        rem_nonempty = {c: rs for c, rs in rem_by_cat.items() if rs}
+        if want_extra > 0 and rem_nonempty:
+            if eff_target_base_tokens > 0:
+                extra_quota = allocate_single_doc_rows_by_tokens(
+                    {c: [x[5] for x in rs] for c, rs in rem_nonempty.items()},
+                    eff_target_extra_tokens,
+                    eff_alloc_weights,
+                    max_rows=eff_max_extra_rows,
+                    strict_missing=False,
+                    error_cls=IngestError,
+                )
+            else:
+                extra_quota = _schema_allocate_counts(
+                    {c: len(rs) for c, rs in rem_nonempty.items()}, want_extra, eff_alloc_weights, strict_missing=False
+                )
+        else:
+            extra_quota = {}
+        for cat in sorted(packed_by_cat):
+            n_base = base_quota.get(cat, 0)
+            n_ext = extra_quota.get(cat, 0)
+            if n_base + n_ext > 0:
+                cat_counts[cat] = n_base + n_ext
+            selected_base.extend((cat, *row_t) for row_t in packed_by_cat[cat][:n_base])
+            selected_extra_user.extend((cat, *row_t) for row_t in packed_by_cat[cat][n_base : n_base + n_ext])
+    else:
+        take = _allocate_counts(avail, want_total, eff_alloc_weights)
+        base_quota = _allocate_counts(take, min(int(rows), sum(take.values())), weights)
+        for cat in sorted(take):
+            n_tot = take[cat]
+            n_base = base_quota.get(cat, 0)
+            cat_counts[cat] = n_tot
+            selected_base.extend((cat, *row_t) for row_t in packed_by_cat[cat][:n_base])
+            selected_extra_user.extend((cat, *row_t) for row_t in packed_by_cat[cat][n_base:n_tot])
 
     selected_extra_padded: list[TaggedRow] = []
     coverage_padded_rows = 0
     coverage_pad_source: str | None = None
-    extra_shortfall = want_extra - len(selected_extra_user)
-    base_shortfall = int(rows) - len(selected_base)
+    if is_single_doc and eff_target_base_tokens > 0:
+        extra_tok_got = sum(x[6] for x in selected_extra_user)
+        extra_tok_shortfall = max(0, eff_target_extra_tokens - extra_tok_got)
+        extra_shortfall = (
+            int(math.ceil(extra_tok_shortfall / float(seq_len)))
+            if (extra_tok_shortfall > 0 and len(selected_extra_user) < eff_max_extra_rows)
+            else 0
+        )
+    else:
+        extra_tok_shortfall = 0
+        extra_shortfall = max(0, want_extra - len(selected_extra_user))
+    base_shortfall = max(0, int(rows) - len(selected_base))
 
     if want_extra > 0 and extra_shortfall > 0:
         if not pad_coverage_from_default:
@@ -1491,10 +1579,11 @@ def ingest_calibration_text(
                 if nt:
                     user_norms.add(nt)
                     user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
-            existing_row_keys = {tuple(r) for _, r, _, _, _, _ in selected_base}
-            existing_row_keys.update(tuple(r) for _, r, _, _, _, _ in selected_extra_user)
+            existing_row_keys = {tuple(r) for _, r, _, _, _, _, _ in selected_base}
+            existing_row_keys.update(tuple(r) for _, r, _, _, _, _, _ in selected_extra_user)
 
-            pad_max_chars = max(64 << 20, extra_shortfall * int(seq_len) * 20)
+            pad_row_cap = (eff_max_extra_rows - len(selected_extra_user)) if is_single_doc else extra_shortfall
+            pad_max_chars = max(64 << 20, max(extra_shortfall, pad_row_cap) * int(seq_len) * 20)
             raw_pad_docs = _read_jsonl_structured(pad_src, "general", max_chars=pad_max_chars)
             pad_by_cat: dict[str, list[str]] = {}
             pad_by_cat_docs: dict[str, list[StructuredDoc]] = {}
@@ -1515,15 +1604,16 @@ def ingest_calibration_text(
             pad_rng = random.Random(seed + 1337)
             pad_packed_by_cat: dict[str, list[PackedRow]] = {}
             for p_cat in sorted(pad_by_cat):
-                p_rows, p_masks, p_unb, p_metas = _pack_category_rows_with_masks(
+                p_rows, p_masks, p_unb, p_metas, p_rlens = _pack_category_rows_with_masks(
                     pad_by_cat[p_cat],
                     tok,
                     seq_len,
                     eos_id,
                     pad_rng,
-                    max_rows=extra_shortfall,
+                    max_rows=pad_row_cap,
                     prefer_unbroken=prefer_unbroken,
                     no_stitch=no_stitch,
+                    pack_mode=pack_mode_s,
                     sub_langs=pad_by_cat_sl[p_cat],
                     sub_domains=pad_by_cat_sd[p_cat],
                     chat_docs=pad_by_cat_docs[p_cat],
@@ -1533,21 +1623,31 @@ def ingest_calibration_text(
                     rk = tuple(r)
                     if rk not in existing_row_keys:
                         existing_row_keys.add(rk)
-                        deduped_rows.append((r, p_masks[idx_r], bool(p_unb[idx_r]), p_metas[idx_r][0], p_metas[idx_r][1]))
+                        deduped_rows.append(
+                            (r, p_masks[idx_r], bool(p_unb[idx_r]), p_metas[idx_r][0], p_metas[idx_r][1], int(p_rlens[idx_r]))
+                        )
                 if deduped_rows:
                     pad_packed_by_cat[p_cat] = deduped_rows
 
             pad_avail = {c: len(rs) for c, rs in pad_packed_by_cat.items()}
             if sum(pad_avail.values()) > 0:
                 pad_weights = default_calib_domain_weights_for(pad_avail)
-                pad_take = _allocate_counts(pad_avail, extra_shortfall, pad_weights)
+                if is_single_doc and eff_target_base_tokens > 0:
+                    pad_take = allocate_single_doc_rows_by_tokens(
+                        {c: [x[5] for x in rs] for c, rs in pad_packed_by_cat.items()},
+                        extra_tok_shortfall,
+                        pad_weights,
+                        max_rows=pad_row_cap,
+                        strict_missing=False,
+                        error_cls=IngestError,
+                    )
+                else:
+                    pad_take = _allocate_counts(pad_avail, extra_shortfall, pad_weights)
                 for p_cat in sorted(pad_take):
                     n_p = pad_take[p_cat]
                     if n_p > 0:
                         cat_counts[p_cat] = cat_counts.get(p_cat, 0) + n_p
-                        selected_extra_padded.extend(
-                            (p_cat, r, m, is_unb, sd, sl) for r, m, is_unb, sd, sl in pad_packed_by_cat[p_cat][:n_p]
-                        )
+                        selected_extra_padded.extend((p_cat, *row_t) for row_t in pad_packed_by_cat[p_cat][:n_p])
                 coverage_padded_rows = len(selected_extra_padded)
                 if coverage_padded_rows > 0:
                     coverage_pad_source = str(pad_src)
@@ -1566,31 +1666,60 @@ def ingest_calibration_text(
     # Keep user --text extra coverage rows ahead of padded rows so MoE early-stop consumes on-policy rows first!
     selected_extra = selected_extra_user + selected_extra_padded
     all_tagged = selected_base + selected_extra
-    all_rows = [r for _, r, _, _, _, _ in all_tagged]
-    all_masks = [m for _, _, m, _, _, _ in all_tagged]
-    row_categories = [c for c, _, _, _, _, _ in all_tagged]
-    row_is_unbroken = [bool(u) for _, _, _, u, _, _ in all_tagged]
-    row_sub_domains = [sd for _, _, _, _, sd, _ in all_tagged]
-    row_sub_langs = [sl for _, _, _, _, _, sl in all_tagged]
-    base_unbroken_rows = sum(1 for _, _, _, u, _, _ in selected_base if u)
+    all_rows = [r for _, r, _, _, _, _, _ in all_tagged]
+    all_masks = [m for _, _, m, _, _, _, _ in all_tagged]
+    row_categories = [c for c, _, _, _, _, _, _ in all_tagged]
+    row_is_unbroken = [bool(u) for _, _, _, u, _, _, _ in all_tagged]
+    row_sub_domains = [sd for _, _, _, _, sd, _, _ in all_tagged]
+    row_sub_langs = [sl for _, _, _, _, _, sl, _ in all_tagged]
+    row_lengths = [int(rl) for _, _, _, _, _, _, rl in all_tagged]
+    base_unbroken_rows = sum(1 for _, _, _, u, _, _, _ in selected_base if u)
     base_stitched_rows = len(selected_base) - base_unbroken_rows
     total_unbroken_rows = sum(1 for u in row_is_unbroken if u)
     total_stitched_rows = len(row_is_unbroken) - total_unbroken_rows
     import torch
     tensor = torch.tensor(all_rows, dtype=torch.int64).contiguous()
     mask_tensor = torch.tensor(all_masks, dtype=torch.bool).contiguous()
+    valid_mask_tensor: Any = None
+    valid_mask_sha: str | None = None
+    if is_single_doc:
+        rl_t = torch.tensor(row_lengths, dtype=torch.int64).unsqueeze(1)
+        valid_mask_tensor = (torch.arange(int(seq_len), dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
+        mask_tensor = (mask_tensor & valid_mask_tensor).contiguous()
+        valid_mask_sha = hashlib.sha256(valid_mask_tensor.numpy().tobytes()).hexdigest()
     ids_sha = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
     mask_sha = hashlib.sha256(mask_tensor.numpy().tobytes()).hexdigest()
     kl_scored_tok = int(mask_tensor.sum().item())
-    kl_total_tok = int(mask_tensor.numel())
+    kl_total_tok = int(sum(row_lengths)) if is_single_doc else int(mask_tensor.numel())
 
     out_path.mkdir(parents=True, exist_ok=True)
     atomic_torch_save(tensor, tok_path)
     atomic_torch_save(mask_tensor, mask_path)
+    if valid_mask_tensor is not None:
+        atomic_torch_save(valid_mask_tensor, valid_mask_path)
+    files_rec: dict[str, Any] = {
+        "tokens.pt": {
+            "rows": int(tensor.shape[0]),
+            "seq_len": int(seq_len),
+            "ids_sha256": ids_sha,
+        },
+        "kl_mask.pt": {
+            "rows": int(mask_tensor.shape[0]),
+            "seq_len": int(seq_len),
+            "mask_sha256": mask_sha,
+        },
+    }
+    if valid_mask_tensor is not None and valid_mask_sha is not None:
+        files_rec["valid_mask.pt"] = {
+            "rows": int(valid_mask_tensor.shape[0]),
+            "seq_len": int(seq_len),
+            "mask_sha256": valid_mask_sha,
+        }
     manifest: dict[str, Any] = {
         "format": INGEST_FORMAT,
         "text_id": f"ingest_{ids_sha[:16]}",
         "ingest_signature": ingest_sig,
+        "pack_mode": pack_mode_s,
         "tokenizer": tok_identity,
         "rows": int(tensor.shape[0]),
         "base_rows": len(selected_base),
@@ -1614,19 +1743,21 @@ def ingest_calibration_text(
         "kl_scored_tokens": kl_scored_tok,
         "kl_total_tokens": kl_total_tok,
         "kl_scored_fraction": round(float(kl_scored_tok) / float(max(1, kl_total_tok)), 6),
-        "files": {
-            "tokens.pt": {
-                "rows": int(tensor.shape[0]),
-                "seq_len": int(seq_len),
-                "ids_sha256": ids_sha,
-            },
-            "kl_mask.pt": {
-                "rows": int(mask_tensor.shape[0]),
-                "seq_len": int(seq_len),
-                "mask_sha256": mask_sha,
-            },
-        },
+        "files": files_rec,
     }
+    if is_single_doc:
+        dom_lens: dict[str, list[int]] = {}
+        for c_i, rl_i in zip(row_categories, row_lengths):
+            dom_lens.setdefault(c_i, []).append(rl_i)
+        manifest["pad_token_id"] = int(resolve_pad_token_id(tok))
+        manifest["row_lengths"] = row_lengths
+        manifest["active_tokens"] = int(sum(row_lengths))
+        manifest["base_active_tokens"] = int(sum(row_lengths[: len(selected_base)]))
+        manifest["mean_row_len"] = round(float(sum(row_lengths)) / float(max(1, len(row_lengths))), 2)
+        manifest["mean_row_len_by_domain"] = {
+            c: round(float(sum(v)) / float(len(v)), 2) for c, v in sorted(dom_lens.items())
+        }
+        manifest["active_tokens_by_domain"] = {c: int(sum(v)) for c, v in sorted(dom_lens.items())}
     if any(sd is not None for sd in row_sub_domains):
         sd_counts: dict[str, int] = {}
         for sd in row_sub_domains:
@@ -1772,6 +1903,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rows", type=int, default=128, help="Base calibration rows (default: 128)")
     p.add_argument("--extra-coverage-rows", type=int, default=0, help="Extra MoE coverage rows (default: 0)")
     p.add_argument("--seq-len", type=int, default=2048, help="Tokens per row (default: 2048)")
+    p.add_argument("--pack-mode", choices=("pack", "single-doc"), default="pack",
+                   help="Row packing mode: 'pack' (default fixed-length) or 'single-doc' (right-padded variable-length, 0 stitching)")
+    p.add_argument("--target-tokens", type=int, default=None,
+                   help="Target base active tokens in single-doc mode (default: rows*seq_len; 0 disables auto-scaling)")
+    p.add_argument("--max-rows", type=int, default=None,
+                   help="Maximum base rows cap when auto-scaling in single-doc mode (default: 4*rows)")
+    p.add_argument("--domain-weights", default=None, help="Optional category=weight pairs (e.g. code=0.6,chat=0.4)")
+    p.add_argument("--seed", type=int, default=0, help="Deterministic packing seed (default: 0)")
     p.add_argument("--no-stitch", action="store_true", help="Refuse to stitch short documents across EOS boundaries")
     p.add_argument("--no-coverage-pad", action="store_true", help="Refuse to pad missing coverage rows from default_calib")
     p.add_argument("--trust-remote-code", action="store_true", help="Allow custom tokenizer code")
@@ -1792,7 +1931,11 @@ def main(argv: list[str] | None = None) -> int:
             extra_coverage_rows=int(cfg.get("extra_coverage_rows", 0)),
             seq_len=int(cfg.get("seq_len", 2048)),
             domain_weights=cfg.get("domain_weights"),
+            seed=int(cfg.get("seed", 0)),
             no_stitch=bool(cfg.get("no_stitch", False)),
+            pack_mode=str(cfg.get("pack_mode", "pack")),
+            target_tokens=(int(cfg["target_tokens"]) if cfg.get("target_tokens") is not None else None),
+            max_rows=(int(cfg["max_rows"]) if cfg.get("max_rows") is not None else None),
             pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),
             trust_remote_code=bool(cfg.get("trust_remote_code", False)),
         )
@@ -1806,12 +1949,18 @@ def main(argv: list[str] | None = None) -> int:
             rows=a.rows,
             extra_coverage_rows=a.extra_coverage_rows,
             seq_len=a.seq_len,
+            domain_weights=a.domain_weights,
+            seed=a.seed,
             no_stitch=a.no_stitch,
+            pack_mode=a.pack_mode,
+            target_tokens=a.target_tokens,
+            max_rows=a.max_rows,
             pad_coverage_from_default=not a.no_coverage_pad,
             trust_remote_code=a.trust_remote_code,
         )
     man = res["manifest"]
-    print(f"[fitq.text.ingest] packed {man['rows']}x{man['seq_len']} rows -> {res['dir']}", flush=True)
+    mode_tag = f" ({man['pack_mode']}, active_tokens={man['active_tokens']})" if man.get("pack_mode") == "single-doc" else ""
+    print(f"[fitq.text.ingest] packed {man['rows']}x{man['seq_len']} rows{mode_tag} -> {res['dir']}", flush=True)
     return 0
 
 

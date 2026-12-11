@@ -151,6 +151,22 @@ def load_text(text_dir: str | None, legacy: str | None, model_dir: str, samplete
     return ids, rec
 
 
+def _mask_sha256(mask: torch.Tensor) -> str:
+    m = mask.detach().cpu().to(torch.bool).contiguous()
+    return hashlib.sha256(m.view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def _validate_row_lengths(raw: object, n_rows: int, seq_len: int, src: Path) -> list[int]:
+    if not isinstance(raw, list) or len(raw) != n_rows:
+        raise InputError(f"{src}: manifest row_lengths must be a list of length {n_rows}")
+    out: list[int] = []
+    for i, v in enumerate(raw):
+        if isinstance(v, bool) or not isinstance(v, int) or v < 1 or v > seq_len:
+            raise InputError(f"{src}: invalid row_lengths[{i}]={v!r} (expected int in [1, {seq_len}])")
+        out.append(int(v))
+    return out
+
+
 def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, sampletext_root: Path) -> tuple[torch.Tensor, dict]:
     """(ids int64 [rows, S], text record for the signature)."""
     if (text_dir is None) == (legacy is None):
@@ -175,15 +191,38 @@ def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, samplet
             got_sha = ids_sha256(ids)
             if not want_sha or got_sha != want_sha:
                 raise InputError(f"{d}: tokens.pt does not match its manifest")
-            return ids.contiguous(), {
+            n_rows, seq_len = int(ids.shape[0]), int(ids.shape[1])
+            trec: dict = {
                 "kind": "ingest",
                 "text_id": man_peek.get("text_id"),
                 "ids_sha256": got_sha,
-                "rows": int(ids.shape[0]),
-                "base_rows": int(man_peek.get("base_rows") or ids.shape[0]),
-                "seq_len": int(ids.shape[1]),
+                "rows": n_rows,
+                "base_rows": int(man_peek.get("base_rows") or n_rows),
+                "seq_len": seq_len,
                 "builder": "fitq.text.ingest",
             }
+            pack_mode = man_peek.get("pack_mode")
+            raw_rl = man_peek.get("row_lengths")
+            if pack_mode == "single-doc" or raw_rl is not None:
+                rl = _validate_row_lengths(raw_rl, n_rows, seq_len, d)
+                trec["pack_mode"] = str(pack_mode or "single-doc")
+                trec["row_lengths"] = rl
+                trec["active_tokens"] = int(sum(rl))
+                if man_peek.get("pad_token_id") is not None:
+                    trec["pad_token_id"] = int(man_peek["pad_token_id"])
+                vm_rec = (man_peek.get("files") or {}).get("valid_mask.pt")
+                vm_path = d / "valid_mask.pt"
+                if isinstance(vm_rec, dict) and vm_rec.get("mask_sha256"):
+                    if not vm_path.is_file():
+                        raise InputError(f"{d}: manifest declares valid_mask.pt but file is missing")
+                    vm = torch.load(vm_path, map_location="cpu", weights_only=True)
+                    if not (isinstance(vm, torch.Tensor) and vm.ndim == 2 and tuple(vm.shape) == (n_rows, seq_len)):
+                        raise InputError(f"{d}: valid_mask.pt shape mismatch (expected {(n_rows, seq_len)})")
+                    got_vm_sha = _mask_sha256(vm)
+                    if got_vm_sha != vm_rec["mask_sha256"]:
+                        raise InputError(f"{d}: valid_mask.pt does not match its manifest")
+                    trec["valid_mask_sha256"] = got_vm_sha
+            return ids.contiguous(), trec
     check = _checker(sampletext_root)
     man = check(str(d), str(model_dir))
     openings_rule(d, man)
@@ -196,6 +235,51 @@ def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, samplet
     if man.get("base_rows") is not None and int(man["base_rows"]) < int(ids.shape[0]):
         trec["base_rows"] = int(man["base_rows"])
     return ids.contiguous(), trec
+
+
+def load_valid_mask(
+    text_dir: str | Path | None,
+    ids: torch.Tensor,
+    text_rec: dict | None = None,
+) -> torch.Tensor | None:
+    """Return ``bool[rows, seq_len]`` valid-token mask for right-padded ``single-doc`` texts, else ``None``.
+
+    Loads and verifies ``valid_mask.pt`` when present alongside ``tokens.pt``, or derives
+    ``arange(seq_len) < row_lengths[:, None]`` from ``text_rec['row_lengths']`` / ``manifest.json``.
+    """
+    n_rows, seq_len = int(ids.shape[0]), int(ids.shape[1])
+    if text_dir is not None:
+        d = Path(text_dir)
+        vm_path = d / "valid_mask.pt"
+        if vm_path.is_file():
+            vm = torch.load(vm_path, map_location="cpu", weights_only=True)
+            if not (isinstance(vm, torch.Tensor) and vm.ndim == 2 and int(vm.shape[0]) >= n_rows and int(vm.shape[1]) >= seq_len):
+                raise InputError(f"{d}: valid_mask.pt shape mismatch for ids {(n_rows, seq_len)}")
+            vm = vm[:n_rows, :seq_len].to(torch.bool).contiguous()
+            want_sha = (text_rec or {}).get("valid_mask_sha256")
+            if want_sha and int(vm.shape[0]) == int((text_rec or {}).get("rows", n_rows)):
+                if _mask_sha256(vm) != want_sha:
+                    raise InputError(f"{d}: valid_mask.pt SHA-256 mismatch")
+            return vm
+        if text_rec is None:
+            mp = d / "manifest.json"
+            if mp.is_file():
+                try:
+                    man = json.loads(mp.read_text(encoding="utf-8"))
+                    if isinstance(man, dict) and man.get("row_lengths") is not None:
+                        rl = _validate_row_lengths(man["row_lengths"][:n_rows], n_rows, seq_len, d)
+                        rl_t = torch.tensor(rl, dtype=torch.int64).unsqueeze(1)
+                        return (torch.arange(seq_len, dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
+                except (OSError, json.JSONDecodeError):
+                    pass
+    if isinstance(text_rec, dict) and text_rec.get("row_lengths") is not None:
+        raw_rl = text_rec["row_lengths"]
+        if not isinstance(raw_rl, list) or len(raw_rl) < n_rows:
+            raise InputError(f"text_rec row_lengths has length {len(raw_rl) if isinstance(raw_rl, list) else 'invalid'}, expected >= {n_rows}")
+        rl = _validate_row_lengths(raw_rl[:n_rows], n_rows, seq_len, Path(text_dir or "."))
+        rl_t = torch.tensor(rl, dtype=torch.int64).unsqueeze(1)
+        return (torch.arange(seq_len, dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
+    return None
 
 
 def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: int, model_dir: str,

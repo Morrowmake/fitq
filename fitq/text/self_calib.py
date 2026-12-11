@@ -34,6 +34,7 @@ import argparse
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 import gzip
+import hashlib
 import json
 import math
 import os
@@ -80,6 +81,9 @@ DEFAULT_COUNT = PRESET_COUNTS[DEFAULT_PRESET]
 DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
 DEFAULT_MAX_THINK_CHARS = 4800
+DEFAULT_MIN_ANSWER_TOKENS = 32
+DEFAULT_TURNS = 1
+DEFAULT_MIN_DOC_TOKENS = 1600
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
 DEFAULT_THINKING_MIX = "0,0,50,50"
@@ -90,6 +94,50 @@ NON_THINK_FLOOR_RATIO = 0.40
 
 NATURAL_EOS_REASONS = frozenset({"stop", "tool_calls", "function_call", "end_turn", "eos"})
 TRUNCATED_FINISH_REASONS = frozenset({"length", "max_tokens"})
+MULTITURN_ELIGIBLE_DOMAINS = frozenset({"agentic", "tools", "chat", "code", "structured"})
+
+_DOMAIN_FOLLOWUP_PROMPTS: dict[str, tuple[str, ...]] = {
+    "code": (
+        (
+            "Now walk through the main edge cases, failure modes, and time/space complexity of your solution, "
+            "then add concrete unit tests covering boundary inputs and any hardening improvements."
+        ),
+        (
+            "Review your implementation for production robustness: handle malformed or extreme inputs explicitly, "
+            "explain the key invariants, and show worked input/output examples verifying each case."
+        ),
+    ),
+    "structured": (
+        (
+            "Validate this structured output against strict edge cases (missing optional fields, nulls, escaping, "
+            "and boundary types), then provide a contrasting second valid record plus a concise schema checklist."
+        ),
+        (
+            "Extend the structured output with explicit error/status handling fields and a second realistic example, "
+            "explaining each constraint and normalization rule clearly."
+        ),
+    ),
+    "agentic": (
+        (
+            "Verify the key assumptions behind that answer: outline concrete verification checks, a fallback or "
+            "rollback plan if an upstream tool returns partial or stale data, and a concise operator summary."
+        ),
+        (
+            "Detail what follow-up diagnostic checks and recovery actions should be taken if the primary dependency "
+            "degrades or times out, including a step-by-step remediation checklist."
+        ),
+    ),
+    "chat": (
+        (
+            "Go deeper on the practical trade-offs and edge cases involved, illustrate with two concrete real-world "
+            "examples, and close with a structured actionable checklist."
+        ),
+        (
+            "Address the strongest counterarguments and common pitfalls with this approach, then provide a clear "
+            "step-by-step guide someone could follow to apply it reliably."
+        ),
+    ),
+}
 
 from fitq.text.schema import compile_think_patterns as _compile_think_patterns
 
@@ -638,6 +686,48 @@ def detect_repetition_loop(text: str) -> str | None:
     return None
 
 
+def strip_think_text(content: str, *, st: Any = None) -> str:
+    """Return ``content`` with all closed and unclosed ``<think>`` blocks removed."""
+    block_re, unclosed_re = _compile_think_patterns(st) if st is not None else (_THINK_BLOCK_RE, _UNCLOSED_THINK_RE)
+    rem = block_re.sub("", content or "")
+    unclosed = unclosed_re.search(rem)
+    if unclosed is not None:
+        rem = rem[: unclosed.start()]
+    return rem.strip()
+
+
+def estimate_token_count(text: str) -> int:
+    """Tokenizer-free deterministic token count estimate (works across Latin, CJK, Cyrillic, Arabic, code, JSON)."""
+    s = (text or "").strip()
+    if not s:
+        return 0
+    return max(1, int(math.ceil(len(s.encode("utf-8")) / 3.8)))
+
+
+def estimate_messages_tokens(
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None = None,
+) -> int:
+    """Estimate total conversation tokens including chat framing, reasoning, tool calls, and tool schemas."""
+    tot = 0
+    if isinstance(tools, list) and tools:
+        tot += estimate_token_count(json.dumps(tools, ensure_ascii=False, separators=(",", ":")))
+    for m in messages:
+        if not isinstance(m, dict):
+            continue
+        tot += 8  # role / template framing overhead per turn
+        c = _extract_message_content(m.get("content"))
+        if c:
+            tot += estimate_token_count(c)
+        rc = _extract_response_reasoning(m)
+        if rc:
+            tot += estimate_token_count(rc)
+        tc = m.get("tool_calls") or m.get("function_call")
+        if tc:
+            tot += estimate_token_count(json.dumps(tc, ensure_ascii=False, separators=(",", ":")))
+    return tot
+
+
 def split_think_and_target_chars(
     content: str,
     reasoning_content: str | None = None,
@@ -677,6 +767,7 @@ def validate_completion(
     resp: dict[str, Any],
     *,
     max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
+    min_answer_tokens: int = DEFAULT_MIN_ANSWER_TOKENS,
 ) -> tuple[dict[str, Any] | None, str | None, str]:
     """Validate an OpenAI ``/v1/chat/completions`` JSON response.
 
@@ -714,6 +805,18 @@ def validate_completion(
     if int(max_think_chars) > 0 and think_chars > int(max_think_chars):
         return None, "think_too_long", finish_reason
 
+    if int(min_answer_tokens) > 0 and tool_calls is None and function_call is None:
+        non_think_text = strip_think_text(content)
+        ans_tokens = estimate_token_count(non_think_text)
+        if think_chars == 0:
+            usage = resp.get("usage")
+            if isinstance(usage, dict):
+                ct = usage.get("completion_tokens")
+                if isinstance(ct, int) and not isinstance(ct, bool) and ct > 0:
+                    ans_tokens = ct
+        if ans_tokens < int(min_answer_tokens):
+            return None, "answer_too_short", finish_reason
+
     loop_hit = detect_repetition_loop(content)
     if loop_hit is None and reasoning is not None:
         loop_hit = detect_repetition_loop(reasoning)
@@ -731,6 +834,70 @@ def validate_completion(
     if function_call is not None:
         assistant_msg["function_call"] = function_call
     return assistant_msg, None, finish_reason
+
+
+def _simulate_tool_observation(fn_name: str, raw_args: Any) -> str:
+    parsed_args: Any = raw_args
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+        except json.JSONDecodeError:
+            parsed_args = raw_args
+    obs = {
+        "status": "ok",
+        "tool": fn_name,
+        "request": parsed_args if isinstance(parsed_args, (dict, list)) else {"raw": str(parsed_args or "")},
+        "result": {
+            "summary": f"Completed {fn_name} query with 2 matching records.",
+            "items": [
+                {"id": "rec-01", "state": "active", "verified": True, "score": 0.94},
+                {"id": "rec-02", "state": "pending", "verified": True, "score": 0.87},
+            ],
+            "total_count": 2,
+            "truncated": False,
+        },
+    }
+    return json.dumps(obs, ensure_ascii=False, separators=(",", ":"))
+
+
+def build_followup_turns(prompt_rec: dict[str, Any], asst_msg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Build deterministic Turn-2 follow-up message(s): simulated ``role:tool`` observations for tool calls,
+    or a domain-appropriate follow-up ``role:user`` prompt for ``agentic``/``chat``/``code``/``structured``."""
+    tc = asst_msg.get("tool_calls")
+    if isinstance(tc, list) and tc:
+        obs_msgs: list[dict[str, Any]] = []
+        for idx, item in enumerate(tc, 1):
+            if not isinstance(item, dict):
+                continue
+            call_id = str(item.get("id") or f"call_sim_{idx}").strip() or f"call_sim_{idx}"
+            fn = item.get("function") if isinstance(item.get("function"), dict) else {}
+            fn_name = str(fn.get("name") or item.get("name") or "tool").strip() or "tool"
+            raw_args = fn.get("arguments")
+            obs_msgs.append({
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": fn_name,
+                "content": _simulate_tool_observation(fn_name, raw_args),
+            })
+        if obs_msgs:
+            return obs_msgs
+
+    fc = asst_msg.get("function_call")
+    if isinstance(fc, dict) and fc:
+        fn_name = str(fc.get("name") or "tool").strip() or "tool"
+        return [{
+            "role": "tool",
+            "tool_call_id": "call_sim_1",
+            "name": fn_name,
+            "content": _simulate_tool_observation(fn_name, fc.get("arguments")),
+        }]
+
+    raw_cat = str(prompt_rec.get("category") or "chat").strip().lower()
+    dom_key = "agentic" if raw_cat == "tools" else (raw_cat if raw_cat in _DOMAIN_FOLLOWUP_PROMPTS else "chat")
+    options = _DOMAIN_FOLLOWUP_PROMPTS[dom_key]
+    pid = str(prompt_rec.get("id") or "")
+    pick = hashlib.sha256(pid.encode("utf-8")).digest()[0] % len(options)
+    return [{"role": "user", "content": options[pick]}]
 
 
 def _post_chat_completion(
@@ -930,20 +1097,23 @@ def compute_non_think_domain_stats(records: list[dict[str, Any]]) -> tuple[dict[
         msgs = rec.get("messages")
         if not isinstance(msgs, list) or not msgs:
             continue
-        # Score the generated final assistant turn
-        last_asst = None
+        # Score generated assistant turn(s) (last 1 turn by default, or last turns_generated when multi-turn)
+        want_turns = max(1, int(rec.get("turns_generated") or 1))
+        gen_assts: list[dict[str, Any]] = []
         for m in reversed(msgs):
             if isinstance(m, dict) and str(m.get("role", "")).strip().lower() == "assistant":
-                last_asst = m
-                break
-        if last_asst is None:
+                gen_assts.append(m)
+                if len(gen_assts) >= want_turns:
+                    break
+        if not gen_assts:
             continue
-        content = _extract_message_content(last_asst.get("content"))
-        reasoning = _extract_response_reasoning(last_asst)
-        tc = last_asst.get("tool_calls") if isinstance(last_asst.get("tool_calls"), list) else None
-        t_ch, nt_ch = split_think_and_target_chars(content, reasoning, tc)
-        think_by_cat[cat] += t_ch
-        non_think_by_cat[cat] += nt_ch
+        for am in gen_assts:
+            content = _extract_message_content(am.get("content"))
+            reasoning = _extract_response_reasoning(am)
+            tc = am.get("tool_calls") if isinstance(am.get("tool_calls"), list) else None
+            t_ch, nt_ch = split_think_and_target_chars(content, reasoning, tc)
+            think_by_cat[cat] += t_ch
+            non_think_by_cat[cat] += nt_ch
         count_by_cat[cat] += 1
 
     stats: dict[str, dict[str, Any]] = {}
@@ -1003,6 +1173,9 @@ def run_self_calib(
     presence_penalty: float | None = None,
     max_tokens: int = DEFAULT_MAX_TOKENS,
     max_think_chars: int = DEFAULT_MAX_THINK_CHARS,
+    min_answer_tokens: int = DEFAULT_MIN_ANSWER_TOKENS,
+    turns: int = DEFAULT_TURNS,
+    min_doc_tokens: int = DEFAULT_MIN_DOC_TOKENS,
     api_key: str | None = None,
     thinking_mix: str = DEFAULT_THINKING_MIX,
     no_thinking_toggle: bool = False,
@@ -1028,6 +1201,12 @@ def run_self_calib(
         raise SelfCalibError(f"--max-tokens must be >= 16, got {max_tokens}")
     if int(max_think_chars) < 0:
         raise SelfCalibError(f"--max-think-chars must be >= 0, got {max_think_chars}")
+    if int(min_answer_tokens) < 0:
+        raise SelfCalibError(f"--min-answer-tokens must be >= 0, got {min_answer_tokens}")
+    if int(turns) not in (1, 2):
+        raise SelfCalibError(f"--turns must be 1 or 2, got {turns}")
+    if int(min_doc_tokens) < 0:
+        raise SelfCalibError(f"--min-doc-tokens must be >= 0, got {min_doc_tokens}")
     if not math.isfinite(external_anchor) or external_anchor < 0.0 or external_anchor >= 1.0:
         raise SelfCalibError(f"--external-anchor must be in [0.0, 1.0), got {external_anchor}")
 
@@ -1113,6 +1292,9 @@ def run_self_calib(
 
     ckpt_lock = threading.Lock()
     rejections: Counter[str] = Counter()
+    turn2_rejections: Counter[str] = Counter()
+    turn2_attempted = 0
+    turn2_accepted = 0
     n_attempted_new = 0
     natural_eos_new = 0
     new_accepted: dict[str, dict[str, Any]] = {}
@@ -1127,11 +1309,10 @@ def run_self_calib(
                 cf.flush()
                 os.fsync(cf.fileno())
 
-        def _worker(item: tuple[dict[str, Any], str]) -> tuple[str, dict[str, Any] | None, str | None, bool]:
-            prompt_rec, mode = item
+        def _make_payload(prompt_rec: dict[str, Any], msgs: list[dict[str, Any]], mode: str) -> dict[str, Any]:
             payload: dict[str, Any] = {
                 "model": model_id,
-                "messages": prompt_rec["messages"],
+                "messages": msgs,
                 "max_tokens": int(max_tokens),
             }
             if temperature is not None:
@@ -1151,6 +1332,13 @@ def run_self_calib(
                     send_reasoning_effort=not no_reasoning_effort,
                 )
             )
+            return payload
+
+        def _worker(
+            item: tuple[dict[str, Any], str],
+        ) -> tuple[str, dict[str, Any] | None, str | None, bool, bool, bool, str | None]:
+            prompt_rec, mode = item
+            payload = _make_payload(prompt_rec, prompt_rec["messages"], mode)
             try:
                 resp = _post_chat_completion(
                     url,
@@ -1160,15 +1348,64 @@ def run_self_calib(
                     retries=retries,
                 )
             except Exception as exc:
-                return prompt_rec["id"], None, f"api_error:{exc}", False
+                return prompt_rec["id"], None, f"api_error:{exc}", False, False, False, None
 
             asst_msg, reject_reason, finish_reason = validate_completion(
                 resp,
                 max_think_chars=int(max_think_chars),
+                min_answer_tokens=int(min_answer_tokens),
             )
             is_nat_eos = finish_reason in NATURAL_EOS_REASONS
             if reject_reason is not None or asst_msg is None:
-                return prompt_rec["id"], None, reject_reason or "rejected", is_nat_eos
+                return prompt_rec["id"], None, reject_reason or "rejected", is_nat_eos, False, False, None
+
+            out_messages: list[dict[str, Any]] = [*prompt_rec["messages"], asst_msg]
+            out_fr = finish_reason
+            turns_gen = 1
+            t2_tried = False
+            t2_ok = False
+            t2_rej: str | None = None
+
+            if (
+                int(turns) >= 2
+                and str(prompt_rec.get("category", "")).strip().lower() in MULTITURN_ELIGIBLE_DOMAINS
+            ):
+                usage = resp.get("usage")
+                total_tok = None
+                if isinstance(usage, dict):
+                    ut = usage.get("total_tokens")
+                    if isinstance(ut, int) and not isinstance(ut, bool) and ut > 0:
+                        total_tok = ut
+                doc_tokens_t1 = (
+                    total_tok if total_tok is not None else estimate_messages_tokens(out_messages, prompt_rec.get("tools"))
+                )
+                if doc_tokens_t1 < int(min_doc_tokens):
+                    t2_tried = True
+                    followups = build_followup_turns(prompt_rec, asst_msg)
+                    msgs_req2 = [*out_messages, *followups]
+                    payload2 = _make_payload(prompt_rec, msgs_req2, mode)
+                    try:
+                        resp2 = _post_chat_completion(
+                            url,
+                            payload2,
+                            api_key=eff_api_key,
+                            timeout=timeout,
+                            retries=retries,
+                        )
+                        asst_msg2, rej2, fr2 = validate_completion(
+                            resp2,
+                            max_think_chars=int(max_think_chars),
+                            min_answer_tokens=int(min_answer_tokens),
+                        )
+                        if rej2 is None and asst_msg2 is not None:
+                            out_messages = [*msgs_req2, asst_msg2]
+                            out_fr = fr2
+                            turns_gen = 2
+                            t2_ok = True
+                        else:
+                            t2_rej = rej2 or "rejected"
+                    except Exception as exc:
+                        t2_rej = f"api_error:{exc}"
 
             out_rec: dict[str, Any] = {
                 "id": prompt_rec["id"],
@@ -1176,18 +1413,23 @@ def run_self_calib(
                 "model": model_id,
                 "category": prompt_rec["category"],
                 "thinking_mode": mode,
-                "finish_reason": finish_reason,
-                "messages": [*prompt_rec["messages"], asst_msg],
+                "finish_reason": out_fr,
+                "messages": out_messages,
             }
+            if turns_gen > 1:
+                out_rec["turns_generated"] = turns_gen
             for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
                 if meta_k in prompt_rec:
                     out_rec[meta_k] = prompt_rec[meta_k]
             if "tools" in prompt_rec:
                 out_rec["tools"] = prompt_rec["tools"]
-            return prompt_rec["id"], out_rec, None, is_nat_eos
+            return prompt_rec["id"], out_rec, None, is_nat_eos, t2_tried, t2_ok, t2_rej
 
         work_queue: deque[tuple[dict[str, Any], str, bool]] = deque((p, m, False) for p, m in pending)
-        in_flight: dict[Future[tuple[str, dict[str, Any] | None, str | None, bool]], tuple[dict[str, Any], str, bool]] = {}
+        in_flight: dict[
+            Future[tuple[str, dict[str, Any] | None, str | None, bool, bool, bool, str | None]],
+            tuple[dict[str, Any], str, bool],
+        ] = {}
 
         with open(ckpt_p, "a", encoding="utf-8") as ckpt_f:
             with ThreadPoolExecutor(max_workers=int(concurrency)) as pool:
@@ -1202,10 +1444,21 @@ def run_self_calib(
                     done, _ = wait(in_flight.keys(), return_when=FIRST_COMPLETED)
                     for fut in done:
                         prompt_rec, mode, is_bf = in_flight.pop(fut)
-                        pid, rec, rej, is_nat_eos = fut.result()
+                        pid, rec, rej, is_nat_eos, t2_tried, t2_ok, t2_rej = fut.result()
                         n_attempted_new += 1
                         if is_nat_eos:
                             natural_eos_new += 1
+                        if t2_tried:
+                            turn2_attempted += 1
+                            if t2_ok:
+                                turn2_accepted += 1
+                            elif t2_rej:
+                                t2_b = (
+                                    "api_error"
+                                    if t2_rej.startswith("api_error:")
+                                    else ("loop" if t2_rej.startswith("loop:") else t2_rej)
+                                )
+                                turn2_rejections[t2_b] += 1
                         if rej is not None or rec is None:
                             bucket = (
                                 "api_error"
@@ -1304,6 +1557,9 @@ def run_self_calib(
         "preset": eff_preset,
         "requested_count": eff_count,
         "max_think_chars": int(max_think_chars),
+        "min_answer_tokens": int(min_answer_tokens),
+        "turns": int(turns),
+        "min_doc_tokens": int(min_doc_tokens),
         "wrote_output": wrote_output,
         "scheduled": n_scheduled,
         "attempts": n_attempts_total,
@@ -1311,6 +1567,8 @@ def run_self_calib(
         "requested": len(pending),
         "backfills_attempted": backfills_attempted,
         "backfills_accepted": backfills_accepted,
+        "turn2_attempted": turn2_attempted,
+        "turn2_accepted": turn2_accepted,
         "accepted": n_accepted,
         "external_anchor_count": len(anchors),
         "total_written": (n_accepted + len(anchors)) if wrote_output else 0,
@@ -1329,10 +1587,13 @@ def run_self_calib(
         "sub_langs": sub_lang_counts,
         "warnings": list(non_think_warnings),
     }
+    if turn2_rejections:
+        summary["turn2_rejections"] = dict(sorted(turn2_rejections.items()))
     if not eos_gate_passed:
         summary["warnings"].append(
             f"natural-EOS rate {natural_eos_rate * 100.0:.2f}% is below {NATURAL_EOS_FLOOR * 100.0:.0f}% gate "
             f"(length cutoffs: {rejections.get('length', 0)}, think_too_long: {rejections.get('think_too_long', 0)}, "
+            f"answer_too_short: {rejections.get('answer_too_short', 0)}, "
             f"empty: {rejections.get('empty_final', 0)}, loops: {rejections.get('loop', 0)}, "
             f"api_errors: {rejections.get('api_error', 0)})"
         )
@@ -1350,11 +1611,14 @@ def format_summary(summary: dict[str, Any]) -> str:
     bf_att = int(summary.get("backfills_attempted", 0))
     bf_acc = int(summary.get("backfills_accepted", 0))
     bf_tag = f" backfills={bf_acc}/{bf_att}" if bf_att > 0 else ""
+    t2_att = int(summary.get("turn2_attempted", 0))
+    t2_acc = int(summary.get("turn2_accepted", 0))
+    t2_tag = f" turn2={t2_acc}/{t2_att}" if t2_att > 0 else ""
     lines = [
         f"[fitq self-calib] model={summary['model']}{preset_tag} out={summary['out']}",
         (
             f"  Prompts: scheduled={summary['scheduled']} resumed={summary['resumed']} "
-            f"accepted={summary['accepted']}{bf_tag} external_anchor={summary['external_anchor_count']} "
+            f"accepted={summary['accepted']}{bf_tag}{t2_tag} external_anchor={summary['external_anchor_count']} "
             f"total_written={summary['total_written']}"
         ),
         (
@@ -1472,6 +1736,34 @@ def _build_parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--min-answer-tokens",
+        type=int,
+        default=DEFAULT_MIN_ANSWER_TOKENS,
+        help=(
+            f"Minimum estimated non-<think> final-answer tokens for non-tool replies before rejecting as "
+            f"'answer_too_short' and backfilling from unused domain spares (default: {DEFAULT_MIN_ANSWER_TOKENS}; 0 disables)"
+        ),
+    )
+    p.add_argument(
+        "--turns",
+        type=int,
+        choices=(1, 2),
+        default=DEFAULT_TURNS,
+        help=(
+            "Assistant turns to generate per prompt (default: 1; set 2 to append a domain-appropriate follow-up "
+            "or simulated tool observation when an agentic/chat/code/structured doc finishes below --min-doc-tokens)"
+        ),
+    )
+    p.add_argument(
+        "--min-doc-tokens",
+        type=int,
+        default=DEFAULT_MIN_DOC_TOKENS,
+        help=(
+            f"Estimated total document token threshold below which --turns 2 generates a second turn "
+            f"(default: {DEFAULT_MIN_DOC_TOKENS})"
+        ),
+    )
+    p.add_argument(
         "--api-key",
         default=None,
         help="Optional Bearer API key (falls back to OPENAI_API_KEY environment variable)",
@@ -1538,6 +1830,9 @@ def main(argv: list[str] | None = None) -> int:
             presence_penalty=args.presence_penalty,
             max_tokens=args.max_tokens,
             max_think_chars=args.max_think_chars,
+            min_answer_tokens=args.min_answer_tokens,
+            turns=args.turns,
+            min_doc_tokens=args.min_doc_tokens,
             api_key=args.api_key,
             thinking_mix=args.thinking_mix,
             no_thinking_toggle=args.no_thinking_toggle,

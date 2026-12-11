@@ -294,7 +294,11 @@ def test_presets_default_and_preset_count_conflict_red(tmp_path: Path, capsys):
     )
 
     def _ok_handler(_payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "Clean complete reply."}}]}
+        body = (
+            "Clean complete reply explaining the requested topic with concrete details, clear steps, "
+            "verified invariants, and practical boundary conditions for calibration."
+        )
+        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": body}}]}
 
     rep_def_p = tmp_path / "preset_def_rep.json"
     rep_p = tmp_path / "preset_rep.json"
@@ -609,7 +613,13 @@ def test_quality_gates_length_empty_loop_and_allow_partial(tmp_path: Path, capsy
             "choices": [
                 {
                     "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": f"Clean complete answer for item {idx} with code."},
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            f"Clean complete answer for item {idx} with working code, complexity analysis, "
+                            "boundary input validation, and deterministic verification examples."
+                        ),
+                    },
                 }
             ]
         }
@@ -674,7 +684,13 @@ def test_resume_crash_recovery_and_idempotence(tmp_path: Path):
             "choices": [
                 {
                     "finish_reason": "stop",
-                    "message": {"role": "assistant", "content": f"Completed reply for prompt {idx}."},
+                    "message": {
+                        "role": "assistant",
+                        "content": (
+                            f"Completed reply for prompt {idx} covering concrete reasoning, explicit edge cases, "
+                            "verification criteria, and concise actionable summary notes."
+                        ),
+                    },
                 }
             ]
         }
@@ -817,6 +833,7 @@ def test_non_think_floor_warning_and_no_thinking_toggle(tmp_path: Path, capsys):
             "--out", str(out1),
             "--count", "3",
             "--thinking-mix", "on:50,off:50",
+            "--min-answer-tokens", "0",
             "--external-anchor", "0.0",
             "--report-json", str(rep1),
         ])
@@ -843,6 +860,7 @@ def test_non_think_floor_warning_and_no_thinking_toggle(tmp_path: Path, capsys):
             "--out", str(out2),
             "--count", "3",
             "--no-thinking-toggle",
+            "--min-answer-tokens", "0",
             "--external-anchor", "0.0",
         ])
         assert rc2 == 0
@@ -865,6 +883,9 @@ def test_cli_help_lists_self_calib(capsys):
     assert "--preset" in sub_help
     assert "--thinking-mix" in sub_help
     assert "--max-think-chars" in sub_help
+    assert "--min-answer-tokens" in sub_help
+    assert "--turns" in sub_help
+    assert "--min-doc-tokens" in sub_help
     assert "--external-anchor" in sub_help
     assert "--resume" in sub_help
     assert "--allow-partial" in sub_help
@@ -959,7 +980,10 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
                     "finish_reason": "stop",
                     "message": {
                         "role": "assistant",
-                        "content": "Based on the tool results above, here is the verified summary and next action.",
+                        "content": (
+                            "Based on the tool results above, here is the verified summary, key diagnostic findings, "
+                            "boundary checks, and the concrete recommended next action for the operator."
+                        ),
                     },
                 }
             ]
@@ -1045,11 +1069,16 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
     short_rc = _make_non_repeating_think(300)
     assert len(short_rc) < sc.DEFAULT_MAX_THINK_CHARS
 
+    final_ans = (
+        "Final verified answer summarizing the derivation, key edge cases, complexity bounds, "
+        "and concrete verification checks clearly for downstream calibration."
+    )
+
     # 1. reasoning_content > 4800 rejected by default
     resp_rc = {
         "choices": [{
             "finish_reason": "stop",
-            "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Final concise answer."},
+            "message": {"role": "assistant", "reasoning_content": long_rc, "content": final_ans},
         }]
     }
     msg, rej, fr = sc.validate_completion(resp_rc)
@@ -1059,7 +1088,7 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
     resp_inline = {
         "choices": [{
             "finish_reason": "stop",
-            "message": {"role": "assistant", "content": f"<think>{long_rc}</think>\nFinal concise answer."},
+            "message": {"role": "assistant", "content": f"<think>{long_rc}</think>\n{final_ans}"},
         }]
     }
     msg_i, rej_i, fr_i = sc.validate_completion(resp_inline)
@@ -1073,7 +1102,7 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
             "message": {
                 "role": "assistant",
                 "reasoning_content": half_rc,
-                "content": f"<think>{half_rc}</think>\nFinal concise answer.",
+                "content": f"<think>{half_rc}</think>\n{final_ans}",
             },
         }]
     }
@@ -1089,7 +1118,7 @@ def test_max_think_chars_rejection_and_disable(tmp_path: Path, capsys):
     resp_ok = {
         "choices": [{
             "finish_reason": "stop",
-            "message": {"role": "assistant", "reasoning_content": short_rc, "content": "Final concise answer."},
+            "message": {"role": "assistant", "reasoning_content": short_rc, "content": final_ans},
         }]
     }
     ok_msg2, ok_rej2, _ = sc.validate_completion(resp_ok)
@@ -1176,7 +1205,13 @@ def test_spare_seed_backfill_keeps_exact_domain_counts_bounded_and_resume_idempo
                     "message": {"role": "assistant", "reasoning_content": long_rc, "content": "Late answer."},
                 }]
             }
-        msg: dict[str, Any] = {"role": "assistant", "content": f"Clean final answer for {pid}."}
+        msg: dict[str, Any] = {
+            "role": "assistant",
+            "content": (
+                f"Clean final answer for {pid} detailing the core algorithm, boundary conditions, "
+                "error handling guarantees, and worked verification examples."
+            ),
+        }
         if think_on:
             msg["reasoning_content"] = f"Brief check for {pid}."
         return 200, {"choices": [{"finish_reason": "stop", "message": msg}]}
