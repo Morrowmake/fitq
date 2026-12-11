@@ -5,8 +5,11 @@ streaming adapters: looped/unlooped attention-residual carry, transformers conve
 and FP32-accumulated softcapped SwiGLU MoE experts."""
 from __future__ import annotations
 
+from collections import OrderedDict
+import inspect
 import re
 import threading
+import types
 
 import numpy as np
 import torch
@@ -21,6 +24,174 @@ from fitq.convert.families.decoder import DecoderArch
 from fitq.convert.families.registry import register_family
 
 _CONV_PROBE_LOCK = threading.Lock()
+_KW_CACHE_MAX = 2
+_CHUNK_Q_MIN_S = 8192
+_BATCH_CHUNK_MIN_ELEMS = 1 << 23  # 8M (e.g. B=8, S>=1024): bit-exact B-chunking cuts B=8@4K VRAM 10x
+
+
+def _should_chunk_attn(B: int, S: int, min_s: int = _CHUNK_Q_MIN_S) -> bool:
+    return int(S) >= int(min_s)
+
+
+def _should_batch_chunk_attn(B: int, S: int, min_s: int = _CHUNK_Q_MIN_S) -> bool:
+    return int(B) > 1 and int(S) < int(min_s) and (int(B) * int(S) * int(S) > _BATCH_CHUNK_MIN_ELEMS)
+
+
+def _repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
+    if n_rep == 1:
+        return hidden_states
+    b, h_kv, s, d = hidden_states.shape
+    return hidden_states[:, :, None, :, :].expand(b, h_kv, n_rep, s, d).reshape(b, h_kv * n_rep, s, d)
+
+
+def _bind_chunked_attention(attn: nn.Module) -> None:
+    """Bind memory-bounded bit-exact chunked-Q eager attention onto an Inkling2 attention module."""
+    if getattr(attn, "_fitq_chunked_attn_bound", False):
+        return
+    cls_fwd = type(attn).forward
+    sig = inspect.signature(cls_fwd)
+
+    def _chunked_forward(self, *args, **kwargs):
+        ba = sig.bind(self, *args, **kwargs)
+        ba.apply_defaults()
+        args_d = ba.arguments
+        hidden_states = args_d["hidden_states"]
+        attention_mask = args_d.get("attention_mask")
+        relative_distance = args_d.get("relative_distance")
+        cache = args_d.get("cache")
+        extra_kw = args_d.get("kwargs") or {}
+        B_in = int(hidden_states.shape[0])
+        S_q = int(hidden_states.shape[1])
+        min_s = int(getattr(self, "_fitq_chunk_min_s", _CHUNK_Q_MIN_S))
+        use_q_chunk = _should_chunk_attn(B_in, S_q, min_s) or attention_mask is None or relative_distance is None
+        use_b_chunk = (not use_q_chunk) and _should_batch_chunk_attn(B_in, S_q, min_s)
+        if cache is not None or self.training or extra_kw.get("output_attentions") or not (use_q_chunk or use_b_chunk):
+            return cls_fwd(self, *args, **kwargs)
+
+        key_hidden_states = args_d.get("key_hidden_states")
+        value_hidden_states = args_d.get("value_hidden_states")
+        if key_hidden_states is None:
+            key_hidden_states = hidden_states
+        if value_hidden_states is None:
+            value_hidden_states = hidden_states
+        conv_mask = args_d.get("conv_mask")
+        cache_offset = args_d.get("cache_offset", 0)
+        input_shape = hidden_states.shape[:-1]
+        pos_ids = extra_kw["position_ids"]
+
+        query_states = self.q_proj(hidden_states, pos_ids)
+        key_states = self.k_proj(
+            key_hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kw
+        )
+        value_states = self.v_proj(
+            value_hidden_states, cache=cache, conv_mask=conv_mask, cache_offset=cache_offset, **extra_kw
+        )
+
+        rpb = self.relative_position_bias
+        rel_states = rpb.linear(hidden_states).view(*input_shape, rpb.num_heads, -1)
+        rel_states = rpb.norm(rel_states, pos_ids)
+        sinks = self.sink_proj(hidden_states).transpose(1, 2).unsqueeze(-1)
+
+        key_full = _repeat_kv(key_states, self.num_key_value_groups)
+        val_full = _repeat_kv(value_states, self.num_key_value_groups)
+        del key_states, value_states
+
+        B, H, _, _ = query_states.shape
+        S_k = int(key_full.shape[2])
+        dev = query_states.device
+        q_dtype = query_states.dtype
+        rel_extent = int(rpb.rel_extent)
+
+        if use_b_chunk:
+            # Bit-exact batch-element chunking: preserves full [S, S] GEMM shapes per row while cutting
+            # B=8@4K attention VRAM from ~38.6 GiB to ~3.8 GiB (0.000000e+00 max diff vs unchunked).
+            g_idx_1 = relative_distance.clamp(0, rel_extent - 1).expand(1, H, -1, -1)
+            out_of_range = (relative_distance < 0) | (relative_distance >= rel_extent)
+            out_b: list[torch.Tensor] = []
+            mask_batched = int(attention_mask.shape[0]) == int(B)
+            for b in range(int(B)):
+                rel_logits_b = (rel_states[b : b + 1] @ rpb.proj).transpose(1, 2)
+                pb_b = rel_logits_b.gather(-1, g_idx_1).masked_fill(out_of_range, 0.0)
+                del rel_logits_b
+                mask_b = attention_mask[b : b + 1] if mask_batched else attention_mask
+                aw = torch.matmul(query_states[b : b + 1], key_full[b : b + 1].transpose(2, 3)) * self.scaling
+                aw = aw + pb_b
+                del pb_b
+                aw = aw + mask_b
+                combined = torch.cat([aw, sinks[b : b + 1]], dim=-1).float()
+                del aw
+                probs = F.softmax(combined, dim=-1)[..., :-1].to(q_dtype)
+                del combined
+                out_b.append(torch.matmul(probs, val_full[b : b + 1]).transpose(1, 2))
+                del probs
+            attn_output = torch.cat(out_b, dim=0).contiguous().reshape(*input_shape, -1)
+            attn_output = self.o_proj(attn_output, hidden_states)
+            return attn_output, None
+
+        sw = getattr(self, "sliding_window", None)
+        is_causal = bool(getattr(self, "is_causal", True))
+        neg_fill = torch.finfo(q_dtype).min
+
+        override_chunk = getattr(self, "_fitq_q_chunk", None)
+        if override_chunk is not None:
+            q_chunk = max(1, int(override_chunk))
+        elif sw is not None:
+            q_chunk = max(256, min(2048, 2048 // max(1, int(B))))
+        else:
+            # Cap FP32 attention score tile at <= ~1.5 GiB across all batch sizes and sequence lengths.
+            max_q = int((1536 << 20) // max(1, int(B) * int(H) * S_k * 4))
+            q_chunk = max(128, min(2048, (max_q // 128) * 128 or 128))
+
+        out_chunks: list[torch.Tensor] = []
+        for q0 in range(0, S_q, q_chunk):
+            q1 = min(S_q, q0 + q_chunk)
+            if is_causal and S_q == S_k:
+                k1 = q1
+                k0 = max(0, q0 - (int(sw) - 1)) if sw is not None else 0
+            else:
+                k0, k1 = 0, S_k
+
+            if relative_distance is not None:
+                rel_dist_c = relative_distance[q0:q1, k0:k1]
+            else:
+                q_pos = torch.arange(q0, q1, device=dev)
+                k_pos = torch.arange(k0, k1, device=dev)
+                rel_dist_c = q_pos[:, None] - k_pos[None, :]
+
+            if attention_mask is not None:
+                mask_c = attention_mask[:, :, q0:q1, k0:k1]
+            else:
+                invalid = rel_dist_c < 0
+                if sw is not None:
+                    invalid = invalid | (rel_dist_c >= int(sw))
+                mask_c = torch.zeros((1, 1, q1 - q0, k1 - k0), dtype=q_dtype, device=dev)
+                mask_c.masked_fill_(invalid.unsqueeze(0).unsqueeze(0), neg_fill)
+
+            rel_c = (rel_states[:, q0:q1] @ rpb.proj).transpose(1, 2)
+            g_idx = rel_dist_c.clamp(0, rel_extent - 1).expand(B, H, -1, -1)
+            pos_bias_c = rel_c.gather(-1, g_idx)
+            pos_bias_c = pos_bias_c.masked_fill((rel_dist_c < 0) | (rel_dist_c >= rel_extent), 0.0)
+            del rel_c, g_idx
+
+            aw = torch.matmul(query_states[:, :, q0:q1, :], key_full[:, :, k0:k1, :].transpose(2, 3)) * self.scaling
+            aw = aw + pos_bias_c
+            del pos_bias_c
+            aw = aw + mask_c
+            del mask_c, rel_dist_c
+
+            combined = torch.cat([aw, sinks[:, :, q0:q1, :]], dim=-1).float()
+            del aw
+            probs = F.softmax(combined, dim=-1)[..., :-1].to(q_dtype)
+            del combined
+            out_chunks.append(torch.matmul(probs, val_full[:, :, k0:k1, :]).transpose(1, 2))
+            del probs
+
+        attn_output = torch.cat(out_chunks, dim=1).reshape(*input_shape, -1).contiguous()
+        attn_output = self.o_proj(attn_output, hidden_states)
+        return attn_output, None
+
+    attn.forward = types.MethodType(_chunked_forward, attn)
+    attn._fitq_chunked_attn_bound = True
 
 
 def experts_forward_f32(self, hidden_states, top_k_index, top_k_weights):
@@ -256,6 +427,9 @@ class Inkling2LoopArch(DecoderArch):
         ex = self.experts(mod)
         if ex is not None:
             ex.forward = experts_forward_f32.__get__(ex)
+        attn = getattr(mod, "self_attn", None)
+        if attn is not None and hasattr(attn, "relative_position_bias") and hasattr(attn, "q_proj"):
+            _bind_chunked_attention(attn)
         return mod
 
     def expert_blocks(self, l: int) -> dict:
@@ -282,22 +456,41 @@ class Inkling2LoopArch(DecoderArch):
         return self._fill(layer, raw, f"layer {l}", layer_idx=l)
 
     def layer_kwargs(self, B: int, S: int) -> dict:
+        if not isinstance(self._kw, OrderedDict):
+            self._kw = OrderedDict(self._kw)
         key = (B, S)
-        if key not in self._kw:
+        if key in self._kw:
+            self._kw.move_to_end(key)
+            return self._kw[key]
+        pos = torch.arange(S, device=self.dev).unsqueeze(0)
+        if _should_chunk_attn(B, S):
+            # Chunked-Q attention builds [q0:q1, k0:k1] masks & relative_distance slices on the fly,
+            # avoiding multi-GiB full [B, 1, S, S] / [S, S] allocations at 4K/16K+ or large batches.
+            x_tiny = torch.empty((B, 1, self.D), dtype=self.dtype, device=self.dev)
+            conv = getattr(self.M, self.st.arch["conv_mask"])(
+                config=self.tc, inputs_embeds=x_tiny, attention_mask=None, cache=None, position_ids=pos[:, :1],
+            )
+            entry = {
+                t: dict(attention_mask=None, conv_mask=conv, cache=None, position_ids=pos, relative_distance=None)
+                for t in self.st.arch["layer_types"]
+            }
+        else:
             x = torch.zeros(B, S, self.D, dtype=self.dtype, device=self.dev)
-            pos = torch.arange(S, device=self.dev).unsqueeze(0)
             mk = dict(config=self.tc, inputs_embeds=x, attention_mask=None, cache=None, position_ids=pos)
             conv = getattr(self.M, self.st.arch["conv_mask"])(**mk)
-            self._kw = {
-                key: {
-                    t: dict(
-                        attention_mask=getattr(self.M, fn)(**mk), conv_mask=conv, cache=None, position_ids=pos,
-                        relative_distance=self.M.get_relative_distance(x, None, is_sliding=(t == self.st.arch["sliding_type"])),
-                    )
-                    for t, fn in self.st.arch["layer_types"].items()
-                }
+            # When cache is None, get_relative_distance is identical across full and sliding layers.
+            rel_dist = self.M.get_relative_distance(x, None, is_sliding=False)
+            entry = {
+                t: dict(
+                    attention_mask=getattr(self.M, fn)(**mk), conv_mask=conv, cache=None, position_ids=pos,
+                    relative_distance=rel_dist,
+                )
+                for t, fn in self.st.arch["layer_types"].items()
             }
-        return self._kw[key]
+        self._kw[key] = entry
+        while len(self._kw) > _KW_CACHE_MAX:
+            self._kw.popitem(last=False)
+        return entry
 
     # -- carried state & history ----------------------------------------------------------------------------------------
     def app_of(self, l: int, app: int | None) -> int:

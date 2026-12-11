@@ -223,12 +223,25 @@ def free_cuda_mem(
         torch.cuda.empty_cache()
 
 
-def loop_cache_budget_bytes(*, env_disable: str = "FITQ_EVAL_NO_LOOP_CACHE") -> int:
-    """Host-RAM budget for caching repeated physical layers on looped architectures (max 32 GiB or 35% available)."""
+def loop_cache_budget_bytes(
+    *,
+    num_shards: int = 1,
+    env_disable: str = "FITQ_EVAL_NO_LOOP_CACHE",
+    max_total_gib: float = 12.0,
+) -> int:
+    """Per-worker host-RAM budget for caching repeated physical layers on looped architectures.
+
+    Divides the aggregate cap (``min(max_total_gib, 25% of available host RAM)``) across
+    ``num_shards`` concurrent workers so multi-GPU eval stays well below host/cgroup RAM ceilings.
+    """
     if env_disable and os.environ.get(env_disable, "").strip() == "1":
         return 0
     avail = available_host_ram_bytes(fallback=0, use_sysconf_fallback=True) or 0
-    return min(32 << 30, int(avail * 0.35)) if avail > 0 else 0
+    if avail <= 0:
+        return 0
+    cap_bytes = max(0, int(float(max_total_gib) * (1 << 30)))
+    total = min(cap_bytes, int(avail * 0.25))
+    return total // max(1, int(num_shards))
 
 
 def module_bytes(mod: nn.Module) -> int:

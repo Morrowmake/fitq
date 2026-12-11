@@ -19,7 +19,6 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
-import copy
 import gc
 import hashlib
 import inspect
@@ -182,11 +181,42 @@ def _kish_eff_n(weights: np.ndarray) -> float:
     return (s * s) / sq if sq > 0.0 else 0.0
 
 
-def _effective_batch_size(batch_size: int | None, seq_len: int, *, device: torch.device | None = None) -> int:
+def _arch_uses_eager_or_history(arch) -> bool:
+    """Return True if ``arch`` uses eager attention or carried attention-residual history."""
+    if arch is None:
+        return False
+    if hasattr(arch, "history_refs") or hasattr(arch, "final_blocks"):
+        return True
+    tc = getattr(arch, "tc", None)
+    return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
+
+
+def _effective_batch_size(
+    batch_size: int | None,
+    seq_len: int,
+    *,
+    device: torch.device | None = None,
+    arch=None,
+) -> int:
     """Resolve layer forward batch size: explicit positive int, or VRAM-aware auto cap."""
     if batch_size is not None and int(batch_size) > 0:
         return int(batch_size)
-    return _batch_size_from_free_bytes(batch_size, seq_len, _free_vram_bytes(device))
+    return _batch_size_from_free_bytes(
+        batch_size,
+        seq_len,
+        _free_vram_bytes(device),
+        eager_or_history=_arch_uses_eager_or_history(arch),
+    )
+
+
+def _run_final(arch, h_slice: torch.Tensor, *, chunk_tokens: int = 4096) -> torch.Tensor:
+    """Run ``arch.final(h_slice)``, chunking along tokens for long sequences on history-carrying models."""
+    s = int(h_slice.shape[1])
+    has_hist = hasattr(arch, "history_refs") or hasattr(arch, "final_blocks")
+    if has_hist and s >= 8192 and chunk_tokens > 0:
+        parts = [arch.final(h_slice[:, t0 : min(s, t0 + chunk_tokens)]) for t0 in range(0, s, chunk_tokens)]
+        return torch.cat(parts, dim=1)
+    return arch.final(h_slice)
 
 
 def _maybe_clear_cuda(dev: torch.device, *, min_free_gib: float = 8.0) -> None:
@@ -199,16 +229,21 @@ def _run_batched_embed(
     batch_size: int,
     *,
     row_lens: list[int] | None = None,
+    store_dev: torch.device | str = "cpu",
 ) -> torch.Tensor:
     out: torch.Tensor | None = None
     n, s_max = int(ids.shape[0]), int(ids.shape[1])
+    dst = torch.device(store_dev)
     for i in range(0, n, batch_size):
         j = min(n, i + batch_size)
         b_len = min(s_max, max(row_lens[i:j])) if row_lens is not None else s_max
-        yb = arch.embed(ids[i:j, :b_len]).cpu()
+        yb = arch.embed(ids[i:j, :b_len])
+        if yb.device != dst:
+            yb = yb.to(dst)
         if out is None:
-            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device="cpu")
+            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=dst)
         out[i:j, :b_len].copy_(yb)
+        del yb
     assert out is not None
     return out
 
@@ -557,8 +592,8 @@ def _score_logit_pair(
         active_idx = torch.nonzero(score_mask[r0:r1, :b_pred].reshape(-1), as_tuple=False).squeeze(-1)
         if active_idx.numel() == 0:
             continue
-        ref_f = arch.final(h_ref[r0:r1, :b_len])[:, :b_pred, :]
-        cmp_f = arch.final(h_cmp[r0:r1, :b_len])[:, :b_pred, :]
+        ref_f = _run_final(arch, h_ref[r0:r1, :b_len])[:, :b_pred, :]
+        cmp_f = _run_final(arch, h_cmp[r0:r1, :b_len])[:, :b_pred, :]
         ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
         cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
         tgt_flat = ids[r0:r1, 1:b_len].reshape(-1)
@@ -659,6 +694,7 @@ def _run_eval_passes(
     dev_str: str = "",
     quiet: bool = False,
     release_untied_embed: bool = False,
+    num_shards: int = 1,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -674,7 +710,7 @@ def _run_eval_passes(
     for spec in pass_specs:
         ids_p = spec["ids"]
         ti_p = spec["text_info"]
-        eff_bs_p = _effective_batch_size(spec.get("batch_size"), int(ids_p.shape[1]), device=dev)
+        eff_bs_p = _effective_batch_size(spec.get("batch_size"), int(ids_p.shape[1]), device=dev, arch=arch)
         row_lens_p = _extract_row_lens(ids_p, ti_p)
         pass_name_p = spec.get("pass_name")
         if not quiet:
@@ -716,7 +752,6 @@ def _run_eval_passes(
     tensors_applied = a8_matrices = 0
     skipped_tables: list[str] = []
     orig_head = quant_head = q_embed_w = None
-    orig_cache: dict[int, nn.Module] = {}
     quant_cache: dict[int, nn.Module] = {}
     prefetcher: LayerPrefetcher | None = None
 
@@ -729,22 +764,70 @@ def _run_eval_passes(
             q_embed_w = hx.weight(embed_tname).to(device=arch.dev, dtype=arch.dtype)
             tensors_applied += 1
 
+        # Pin hidden states directly on GPU during embedding when they fit in pin_budget,
+        # avoiding a transient 2x CPU RAM spike before moving them to GPU.
+        pin_budget = 0
+        pin_used = 0
+        arch_w = int(getattr(arch, "W", 0) or 0)
+        arch_d = int(getattr(arch, "D", 0) or 0)
+        est_w = arch_w or arch_d
+        item_sz = int(torch.empty((), dtype=getattr(arch, "dtype", dt)).element_size())
+        if dev.type == "cuda":
+            free_v = _free_vram_bytes(dev)
+            pin_budget = (
+                max(0, min(int(free_v * 0.40), free_v - (24 << 30)))
+                if free_v >= (40 << 30)
+                else int(free_v * 0.15)
+            )
+
         for ps in states:
+            n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
+            est_h_bytes = n_p * s_p * est_w * item_sz if est_w > 0 else 0
+            want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + 2 * est_h_bytes <= pin_budget))
+            emb_dst: torch.device | str = dev if want_gpu else "cpu"
             try:
-                ps["orig_h"] = _run_batched_embed(arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"])
-                if q_embed_w is not None:
-                    orig_embed_w = arch.embed_w
-                    try:
-                        arch.embed_w = q_embed_w
-                        ps["quant_h"] = _run_batched_embed(arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"])
-                    finally:
-                        arch.embed_w = orig_embed_w
-                else:
-                    ps["quant_h"] = ps["orig_h"].clone()
+                try:
+                    ps["orig_h"] = _run_batched_embed(
+                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
+                    )
+                    if q_embed_w is not None:
+                        orig_embed_w = arch.embed_w
+                        try:
+                            arch.embed_w = q_embed_w
+                            ps["quant_h"] = _run_batched_embed(
+                                arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
+                            )
+                        finally:
+                            arch.embed_w = orig_embed_w
+                    else:
+                        ps["quant_h"] = ps["orig_h"].clone()
+                except torch.cuda.OutOfMemoryError:
+                    if not want_gpu:
+                        raise
+                    ps["orig_h"] = ps["quant_h"] = None
+                    free_cuda_mem(dev)
+                    emb_dst = "cpu"
+                    ps["orig_h"] = _run_batched_embed(
+                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
+                    )
+                    if q_embed_w is not None:
+                        orig_embed_w = arch.embed_w
+                        try:
+                            arch.embed_w = q_embed_w
+                            ps["quant_h"] = _run_batched_embed(
+                                arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
+                            )
+                        finally:
+                            arch.embed_w = orig_embed_w
+                    else:
+                        ps["quant_h"] = ps["orig_h"].clone()
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
                 _drop_pass_oom(ps)
+                continue
+            if emb_dst == dev:
+                pin_used += 2 * int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size())
 
         is_tied = bool(getattr(arch, "tied", False))
         if not is_tied:
@@ -753,12 +836,18 @@ def _run_eval_passes(
                 arch.embed_w = None
 
         if dev.type == "cuda":
-            state_mult = max(1, int(getattr(arch, "final_blocks", 1)) + 4) if hasattr(arch, "final_blocks") else 1
-            pin_budget = int(_free_vram_bytes(dev) * 0.15)
-            pin_used = 0
             for ps in states:
-                if not ps["active"]:
+                if not ps["active"] or ps["orig_h"].device == dev:
                     continue
+                h_last = int(ps["orig_h"].shape[-1])
+                if arch_w > 0 and h_last >= arch_w:
+                    state_mult = 1
+                elif arch_w > arch_d > 0 and h_last == arch_d:
+                    state_mult = max(1, (arch_w + arch_d - 1) // arch_d)
+                elif hasattr(arch, "final_blocks"):
+                    state_mult = max(1, int(getattr(arch, "final_blocks", 1)) + 4)
+                else:
+                    state_mult = 1
                 h_bytes = int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size()) * state_mult
                 if pin_used + 2 * h_bytes <= pin_budget:
                     ps["orig_h"] = ps["orig_h"].to(dev)
@@ -796,17 +885,14 @@ def _run_eval_passes(
         # 2. Fused decoder trunk (layer-by-layer; reads BF16 layer & applies FITQ weights ONCE for all active passes)
         seen_phys: set[int] = set()
         rem_uses = Counter(phys_l for phys_l, _ in schedule)
-        max_cache_bytes = _loop_cache_budget_bytes() if any(v > 1 for v in rem_uses.values()) else 0
+        max_cache_bytes = (
+            _loop_cache_budget_bytes(num_shards=num_shards)
+            if any(v > 1 for v in rem_uses.values())
+            else 0
+        )
         cached_bytes = 0
         can_prefetch = hasattr(arch, "read_layer") and "raw" in inspect.signature(arch.build_layer).parameters
         prefetcher = LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch") if can_prefetch else None
-
-        def _next_uncached(after_step: int, *, skip_phys: int | None = None) -> int | None:
-            for nxt_idx in range(after_step + 1, len(schedule)):
-                nxt_l = schedule[nxt_idx][0]
-                if not ((nxt_l in orig_cache and nxt_l in quant_cache) or nxt_l == skip_phys):
-                    return nxt_l
-            return None
 
         def _persist_reduced_bs(ps: dict[str, Any], new_bs: int) -> None:
             ps["eff_bs"] = max(1, min(int(ps["eff_bs"]), int(new_bs)))
@@ -847,52 +933,43 @@ def _run_eval_passes(
                     _drop_pass_oom(ps)
             _clear_a8_memo()
 
-        if prefetcher is not None:
-            prefetcher.prefetch(_next_uncached(-1))
+        if prefetcher is not None and schedule:
+            prefetcher.prefetch(schedule[0][0])
         for step_idx, (phys_l, _pass_idx) in enumerate(schedule):
             rem_uses[phys_l] -= 1
             keep_after = rem_uses[phys_l] > 0
             active_ids = tuple(ps["ids"] for ps in states if ps["active"])
+            nxt_l = schedule[step_idx + 1][0] if step_idx + 1 < len(schedule) else None
             with _ple_ctx(arch, [phys_l], *active_ids):
-                if phys_l in orig_cache and phys_l in quant_cache:
-                    orig_layer = orig_cache[phys_l].to(dev)
-                    _run_orig_and_noise_all(orig_layer, phys_l, step_idx)
-                    if keep_after:
-                        orig_layer.to("cpu")
-                    else:
-                        cached_bytes -= _module_bytes(orig_layer)
-                        del orig_cache[phys_l], orig_layer
+                # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
+                layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                _run_orig_and_noise_all(layer, phys_l, step_idx)
+                if phys_l in quant_cache:
+                    del layer
                     quant_layer = quant_cache[phys_l].to(dev)
                     _run_quant_all(quant_layer, phys_l, step_idx)
                     if keep_after:
                         quant_layer.to("cpu")
                     else:
-                        cached_bytes -= _module_bytes(quant_layer)
+                        cached_bytes = max(0, cached_bytes - _module_bytes(quant_layer))
                         del quant_cache[phys_l], quant_layer
-                        _maybe_clear_cuda(dev)
+                    _maybe_clear_cuda(dev)
                     continue
 
-                nxt_l = _next_uncached(step_idx, skip_phys=(phys_l if (keep_after and max_cache_bytes > 0) else None))
-                layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
-                _run_orig_and_noise_all(layer, phys_l, step_idx)
                 ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
                 has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
-                lbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
-                will_cache = keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + 2 * lbytes <= max_cache_bytes)
-                if will_cache:
-                    orig_cpu = copy.deepcopy(layer).to("cpu")
-                    orig_cache[phys_l] = orig_cpu
-                    cached_bytes += _module_bytes(orig_cpu)
                 n_swapped, n_a8 = _apply_hx_layer(arch, layer, phys_l, hx, lin_names, activation=activation, skipped_tables=skipped_tables)
                 if phys_l not in seen_phys:
                     tensors_applied += n_swapped
                     a8_matrices += n_a8
                     seen_phys.add(phys_l)
                 _run_quant_all(layer, phys_l, step_idx)
-                if will_cache:
+                # Size quant_cache AFTER _apply_hx_layer so A8 split buffers (_fitq_*_lo) are accurately accounted for.
+                qbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
+                if keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + qbytes <= max_cache_bytes):
                     layer.to("cpu")
                     quant_cache[phys_l] = layer
-                    cached_bytes += _module_bytes(layer)
+                    cached_bytes += qbytes
                 else:
                     del layer
                 _maybe_clear_cuda(dev)
@@ -980,7 +1057,6 @@ def _run_eval_passes(
         _clear_a8_memo()
         if prefetcher is not None:
             prefetcher.close()
-        orig_cache.clear()
         quant_cache.clear()
         for ps in states:
             ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
@@ -1015,6 +1091,7 @@ def _run_eval_pass(
     quiet: bool = False,
     noise_idx_override: list[int] | None = None,
     release_untied_embed: bool = False,
+    num_shards: int = 1,
 ) -> dict[str, Any]:
     """Run one full streaming evaluation pass (embeddings -> decoder trunk -> logits) on ``ids``."""
     out = _run_eval_passes(
@@ -1035,6 +1112,7 @@ def _run_eval_pass(
         activation=activation, dev=dev, dt=dt, dtype=dtype,
         orig_name=orig_name, quant_name=quant_name, dev_str=dev_str, quiet=quiet,
         release_untied_embed=release_untied_embed,
+        num_shards=num_shards,
     )[0]
     assert out is not None
     return out
@@ -1499,6 +1577,9 @@ def evaluate_checkpoint(
             override_category="long_context",
             _preloaded=preloaded,
         )
+
+    preloaded = None
+    tok_cached = None
 
     if not text_info_1.get("unpacked_single_doc", False):
         _warn(
