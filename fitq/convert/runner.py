@@ -498,9 +498,13 @@ def run_app(arch, layer, phys_l: int, x: torch.Tensor, ids: torch.Tensor, app_id
     return arch.run_layer(layer, phys_l, x, ids)
 
 
-def ple_ctx(arch, layers: list[int], *ids: torch.Tensor):
-    """Return ``arch.ple_cache(layers, *ids)`` context manager when supported, else ``nullcontext()``."""
+def ple_ctx(arch, layers: list[int], *ids: torch.Tensor, max_bytes: int | None = None):
+    """Return ``arch.ple_cache(layers, *ids[, max_bytes=...])`` context manager when supported, else ``nullcontext()``."""
     if hasattr(arch, "ple_cache"):
+        if max_bytes is not None:
+            import inspect
+            if "max_bytes" in inspect.signature(arch.ple_cache).parameters:
+                return arch.ple_cache(layers, *ids, max_bytes=max_bytes)
         return arch.ple_cache(layers, *ids)
     return nullcontext()
 
