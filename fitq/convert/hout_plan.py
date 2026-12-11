@@ -595,6 +595,24 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     return seg
 
 
+def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
+    """Headroom-aware host-RAM budget for automatic H_out row chunking.
+
+    Preserves the conservative ``25%`` cap on small (<= 32 GiB) hosts while letting large-RAM
+    machines use up to ``min(55% of available, available - 24 GiB)`` instead of spilling to NVMe.
+    Still capped by 75% of free ``/dev/shm`` when ``chunk_dir is None``.
+    """
+    div = max(1, int(mem_div))
+    raw_cap = max(avail // 4, min(int(avail * 0.55), avail - (24 << 30)))
+    budget = raw_cap // div
+    if chunk_dir is None and Path("/dev/shm").is_dir():
+        try:
+            budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // div)
+        except OSError:
+            pass
+    return budget
+
+
 def chunk_plan(
     a, arch, n_rows: int, seq_len: int, log=print, *,
     mem_available_fn=None, segment_plan_fn=None,
@@ -628,12 +646,7 @@ def chunk_plan(
                 if a.chunk_mem_gib is not None:
                     budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
                 elif avail:
-                    budget = (avail // 4) // mem_div
-                    if a.chunk_dir is None and Path("/dev/shm").is_dir():
-                        try:
-                            budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // mem_div)
-                        except OSError:
-                            pass
+                    budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
                 else:
                     budget = None
                 if budget is not None and n_rows * per_row_seg <= budget:
@@ -651,12 +664,7 @@ def chunk_plan(
         if a.chunk_mem_gib is not None:
             budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
         elif avail:
-            budget = (avail // 4) // mem_div
-            if a.chunk_dir is None and Path("/dev/shm").is_dir():
-                try:
-                    budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // mem_div)
-                except OSError:
-                    pass
+            budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
         else:
             log("hout: no memory figure (no /proc/meminfo, no --chunk-mem-gib): one pass, work files in --work")
             return None, None

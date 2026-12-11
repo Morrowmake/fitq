@@ -64,7 +64,37 @@ TN_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
 _FLOAT_ARRAY_KEYS = frozenset({"kl", "rev_kl", "nll_o", "nll_q", "top1_prob"})
 
 
-def batch_size_from_free_bytes(batch_size: int | None, seq_len: int, free_bytes: int) -> int:
+def _model_dir_uses_eager_or_history(orig_dir: Path | None) -> bool:
+    """Detect models using eager attention or carried attention-residual history from ``config.json``."""
+    if orig_dir is None:
+        return False
+    cfg_p = Path(orig_dir) / "config.json"
+    if not cfg_p.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(cfg, dict):
+        return False
+    mt = str(cfg.get("model_type") or "").lower()
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    tmt = str(tc.get("model_type") or "").lower()
+    if mt.startswith("inkling2") or tmt.startswith("inkling2"):
+        return True
+    if tc.get("n_layers_per_attn_res_block") or tc.get("loop_config"):
+        return True
+    attn_impl = str(tc.get("_attn_implementation") or cfg.get("_attn_implementation") or "").lower()
+    return attn_impl == "eager"
+
+
+def batch_size_from_free_bytes(
+    batch_size: int | None,
+    seq_len: int,
+    free_bytes: int,
+    *,
+    eager_or_history: bool = False,
+) -> int:
     """Resolve layer forward batch size from an explicit value or free VRAM bytes."""
     if batch_size is not None:
         bs = int(batch_size)
@@ -72,6 +102,8 @@ def batch_size_from_free_bytes(batch_size: int | None, seq_len: int, free_bytes:
             raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
         return bs
     sl = max(1, int(seq_len))
+    if eager_or_history and sl >= 8192:
+        return 1
     free_gib = max(0, int(free_bytes)) / float(1 << 30)
     if free_gib >= 48.0:
         return max(1, min(16, 32768 // sl))
@@ -849,15 +881,19 @@ def run_sharded_eval(
     stagger_s = parse_stagger_seconds()
     vram_fn = query_min_free_vram_bytes if query_free_vram_fn is None else query_free_vram_fn
     min_free_b = 0 if batch_size is not None else int(vram_fn(gpu_ids))
+    eager_or_hist = _model_dir_uses_eager_or_history(orig_dir)
 
     n1 = int(ids_1.shape[0])
     s1 = int(ids_1.shape[1])
-    eff_bs_1 = batch_size_from_free_bytes(batch_size, s1, min_free_b)
+    eff_bs_1 = batch_size_from_free_bytes(batch_size, s1, min_free_b, eager_or_history=eager_or_hist)
     row_lens_1 = extract_row_lens_fn(ids_1, text_info_1)
 
     n2 = int(ids_2.shape[0]) if (dual_pass and ids_2 is not None) else 0
     s2 = int(ids_2.shape[1]) if (dual_pass and ids_2 is not None) else 0
-    eff_bs_2 = batch_size_from_free_bytes(batch_size, s2, min_free_b) if (dual_pass and ids_2 is not None) else 0
+    eff_bs_2 = (
+        batch_size_from_free_bytes(batch_size, s2, min_free_b, eager_or_history=eager_or_hist)
+        if (dual_pass and ids_2 is not None) else 0
+    )
     row_lens_2 = extract_row_lens_fn(ids_2, text_info_2) if (dual_pass and ids_2 is not None and text_info_2 is not None) else []
 
     raw_ranges_1 = compute_batch_aligned_ranges(n1, len(gpu_ids), eff_bs_1, row_lens=row_lens_1)
@@ -1119,6 +1155,7 @@ def run_eval_shard_worker(
         base_pname = p_plan.get("pass_name")
         pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
         try:
+            pass_extra = {"num_shards": m} if "num_shards" in inspect.signature(run_pass_fn).parameters else {}
             res = run_pass_fn(
                 arch,
                 hx,
@@ -1142,6 +1179,7 @@ def run_eval_shard_worker(
                 dev_str=dev_str,
                 quiet=quiet,
                 noise_idx_override=loc_noise,
+                **pass_extra,
             )
             return res, "ok", r0, r1
         except torch.cuda.OutOfMemoryError:
@@ -1204,6 +1242,7 @@ def run_eval_shard_worker(
                 assert p2_plan is not None and ids_2 is not None and score_mask_2 is not None
                 idx_p2 = len(fused_specs)
                 fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
+            passes_extra = {"num_shards": m} if "num_shards" in inspect.signature(run_passes_fn).parameters else {}
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,
@@ -1212,6 +1251,7 @@ def run_eval_shard_worker(
                 dev=dev, dt=dt, dtype=dtype,
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
+                **passes_extra,
             )
             r1_res = fused_res[idx_p1] if idx_p1 >= 0 else None
             p1_status = "ok" if r1_res is not None else "empty"
