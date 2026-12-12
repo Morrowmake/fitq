@@ -83,12 +83,12 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 | Target / Component | Status | Notes |
 |---|---|---|
-| **FITQ Converter (`fitq plan \| quantize \| self-calib \| eval \| eval-compare \| drafter \| verify`)** | **Released & tested** | Open-source Apache-2.0 Python package + multi-arch CUDA trellis encoders (`sm_80+`: Ampere, Ada, Hopper, Blackwell), streamed layer-by-layer conversion, single-pass exact FP64 reverse Cholesky + lower-triangle Triton SYRK, multi-GPU sharding, worst-domain sensitivity-aware per-expert bit allocation (`--quality max`), on-policy self-calibration (`fitq self-calib`), held-out Forward/Reverse KL + paired statistical comparison (`fitq eval` / `fitq eval-compare`), and automatic generic Hugging Face dense & MoE model support. |
+| **FITQ Converter (`fitq plan \| quantize \| self-calib \| eval \| eval-compare \| drafter \| verify`)** | **Released & tested** | Open-source Apache-2.0 Python package with NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders, streamed layer-by-layer conversion, single-pass exact FP64 reverse Cholesky + lower-triangle Triton SYRK, multi-GPU sharding, automatic `mmap` expert offload, worst-domain sensitivity-aware per-expert bit allocation (`--quality max`), single-document calibration packing (`--pack-mode single-doc` default), on-policy self-calibration (`fitq self-calib`), held-out Forward/Reverse KL + paired statistical comparison (`fitq eval` / `fitq eval-compare`), and automatic generic Hugging Face dense & MoE model support. |
 | **Normative C99 decoder (`FORMAT.md`) & Python reader (`reader2/`)** | **Tested** | `19 / 19` spec vectors and `3 / 3` golden `.fitq` files pass (`check_spec.py --plant-fault` fails loudly). Correctness references only, not fast inference kernels. |
 | **NVIDIA CUDA — Ampere (`sm_80` / `sm_86`, e.g. `CMP 170HX`, `RTX 3090`, `A100`)** | **Hardware-tested & tuned (early)** | First-generation kernels in TensorFold; verified by contract tests, sanitizers, and live serving benchmarks, with substantial optimization headroom still ahead. |
 | **NVIDIA CUDA — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Compiled only (untested on hardware)** | Release binaries emit SASS via the Ampere `mma.sync` path and should run, but have not been hardware-tested or tuned for Ada, Hopper (`WGMMA`/TMA), or Blackwell yet. |
-| **Apple Silicon (`Metal`)** | **Experimental (not yet tuned)** | Metal shaders compile cleanly and earlier `M4` kernel checks passed, but the backend is not yet end-to-end served or tuned. |
-| **AMD (`ROCm` / RDNA 4 / CDNA), Intel (`SYCL` / `Xe2`), Vulkan, fast CPU (`AVX-512` / `NEON`)** | **Not yet implemented** | No inference kernels exist yet. The format was designed so native 8-bit matrix units on these platforms can target it directly — contributions and third-party engine ports are very welcome. |
+| **Apple Silicon (`Metal`)** | **Converter released · Serving experimental** | Bit-exact Metal trellis **converter** (`pip install -e ".[mps]"`) shipped in `v1.0.3`. Serving Metal shaders compile cleanly and earlier `M4` kernel checks passed, but the serving backend is not yet end-to-end tuned. |
+| **AMD (`ROCm` / RDNA 3–4 / CDNA), Intel (`SYCL` / `Xe2`), Vulkan, fast CPU (`AVX-512` / `NEON`)** | **ROCm Wave32 converter shipped · Serving not yet implemented** | AMD ROCm / HIP Wave32 (`RDNA3`/`RDNA4`) **converter** backend shipped in `v1.0.4` (CDNA Wave64 explicitly refused). No AMD/Intel/Vulkan/CPU inference kernels exist yet — contributions and third-party engine ports are very welcome. |
 
 ---
 
@@ -129,14 +129,21 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 ## Quantizing Your Own Models (`fitq` Converter)
 
-Requirements for GPU conversion: Linux with Python 3.10+, CUDA toolkit (`nvcc`), and an NVIDIA Ampere or newer GPU (`sm_80+`: RTX 30/40/50 series, CMP 170HX, A100, H100, B200). CUDA encoder kernels JIT-compile automatically on first run into `~/.cache/fitq/torch_ext`.
+Requirements for GPU conversion: Python 3.10+ with either:
+- **NVIDIA CUDA (Linux):** CUDA toolkit (`nvcc`) and an Ampere or newer GPU (`sm_80+`: RTX 30/40/50 series, CMP 170HX, A100, H100, B200).
+- **AMD ROCm / HIP (Linux):** ROCm toolkit (`hipcc`) with a PyTorch ROCm build on a Wave32 GPU (`RDNA3` / `RDNA4`; CDNA Wave64 GPUs are not supported and are refused explicitly).
+- **Apple Silicon (macOS):** Metal (`MPS`) via `pip install -e ".[mps]"`.
+
+Encoder kernels JIT-compile automatically on first run into `~/.cache/fitq/torch_ext`.
 
 ### Install
 
 ```bash
 git clone https://github.com/Morrowmake/fitq.git
 cd fitq
-pip install -e ".[cuda]"
+pip install -e ".[cuda]"   # NVIDIA CUDA or AMD ROCm/HIP (with ROCm PyTorch)
+# or on Apple Silicon:
+# pip install -e ".[mps]"
 ```
 
 *(For CPU-only planning, verification, and container reading without PyTorch/CUDA: `pip install -e .`)*
@@ -181,9 +188,9 @@ Key options:
 - **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N]` (GPU VRAM + KV budget), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
 - **Quality tiers (`--quality`):** **`max` *(default)*** — runs a fast `32`-row worst-domain KL sensitivity probe (`0.3 × max + 0.7 × mean` across domains) paired with an automatic adaptive MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation, two-sided `H_in` + `H_out` Hessians, and `--effort 2x` on unpinned trellis codes (override explicitly with `--effort 1x` if desired; omitting `--quality` with fixed `--bits` or `--width-map` resolves cleanly to fixed-width two-sided Hessians + `2x` effort without a sensitivity scan). Opt down for quicker runs with **`--quality standard`** (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) or **`--quality fast`** (one-sided `H_in` only, `1x` effort).
 - **Fast exact Hessian math:** uses single-pass exact FP64 reverse Cholesky (`FITQ_HINV_MODE=auto|fp64|stock`, `~2×` faster than 3-pass Cholesky) and exact IEEE FP32 lower-triangle Triton SYRK (`FITQ_SYRK=auto|triton|torch`) automatically when available for faster quantization with zero precision loss.
-- **Calibration text (`--text`, repeatable):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, keeping `.txt` files continuous, and preferring unbroken `≥ seq_len` windows with `--no-stitch` available to forbid stitching). If omitted, uses the **bundled offline v4 7-domain calibration corpus** (`6,947` permissive-license records across `7` domains and `21` sub-domains: `agentic` `20%`, `code` `16%`, `chat` `15%`, `multilingual` `14%`, `stem` `13%`, `long_context` `12%`, and `structured` `10%`, with automatic MoE coverage sizing). When a custom `--text` (such as a `600`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
-- **Storage & special blocks:** `--embedding int8row|exact` (`int8row` default, or `exact` to keep token embeddings uncompressed), `--vision int8|exact|omit` (`int8` default), `--mtp keep|omit` (`keep` default).
-- **Resumable & memory-bounded:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts, or `--low-disk` on tight storage to delete each `work/layers/*.pt` checkpoint right after copying it into `model.fitq` at the cost of disabling crash-resume during final assembly). For giant MoE layers whose routed experts exceed GPU VRAM, `--offload-experts auto` *(default)* automatically streams expert chunks (`--offload-expert-chunk N`) from host RAM with zero overhead when layers fit on GPU.
+- **Calibration text & packing (`--text`, repeatable; `--pack-mode single-doc` default):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, with `--preserve-thinking` available to control reasoning rendering). Defaults to **`--pack-mode single-doc`** (one document per row, right-padded and cleanly attention-masked with zero cross-document seam contamination; pass `--pack-mode pack` for faster stitched packing, or `--seq-len auto` / `--sensitivity-max-tokens auto` to auto-expand for sparse-attention models). If `--text` is omitted, uses the **bundled offline v4 7-domain calibration corpus** (`6,947` permissive-license records across `7` domains and `21` sub-domains: `agentic` `20%`, `code` `16%`, `chat` `15%`, `multilingual` `14%`, `stem` `13%`, `long_context` `12%`, and `structured` `10%`, with automatic MoE coverage sizing). When a custom `--text` (such as a `600`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
+- **Storage, role constraints & special blocks:** `--embedding int8row|exact` (`int8row` default, or `exact` to keep token embeddings uncompressed), `--table int8row|t4|t6|exact` (host-side lookup table width, `int8row` default), `--role-widths ROLE=CODES,...` (constrain allowed FITQ codes per tensor role on `fitq plan` / `fitq quantize`), `--vision int8|exact|omit` (`int8` default), `--mtp keep|omit` (`keep` default).
+- **Resumable & memory-bounded:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts, or `--low-disk` on tight storage to delete each `work/layers/*.pt` checkpoint right after copying it into `model.fitq` at the cost of disabling crash-resume during final assembly). For giant MoE layers whose routed experts exceed GPU VRAM, `--offload-experts auto` *(default)* automatically streams memory-mapped expert chunks (`--expert-source auto|mmap|copy`, `--offload-expert-chunk N`) from host RAM with zero overhead when layers fit on GPU.
 - **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4) and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — both verified on real HF headers and synthetic GPU checkpoints; full-scale checkpoint runs pending). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
 
 ### 3. Optional: generate on-policy self-calibration data (`fitq self-calib`)
@@ -193,20 +200,23 @@ Key options:
 ```bash
 # Generate an on-policy 7-domain corpus from an OpenAI-compatible server running the unquantized BF16/FP16 model
 # (uses the bundled leak-disjoint 2,091-prompt seed bank across 7 domains and 19 sub-domains;
-#  enforces >=95% natural-EOS, --max-think-chars, and loop/empty gates with spare-seed backfill, blends 20% external non-thinking anchors by default, and supports --resume)
+#  enforces >=95% natural-EOS, --max-think-chars, and loop/empty gates with spare-seed backfill,
+#  blends 35% sub-domain-balanced external anchors by default, forces thinking OFF on multilingual
+#  prompts, caps general-chat thinking <=15%, and supports --resume)
 fitq self-calib \
   --base-url http://127.0.0.1:8000/v1 \
   --model Qwen/Qwen3-8B \
   --temperature 0.7 --top-p 0.8 --top-k 20 \
   --out ./my_self_calib.jsonl.gz
 
-# Feed directly into fitq quantize (defaults to --quality max; on MoE models, any shortfall in extra coverage rows is padded automatically from bundled default_calib)
+# Feed directly into fitq quantize (defaults to --quality max and --pack-mode single-doc;
+# on MoE models, any shortfall in extra coverage rows is padded automatically from bundled default_calib)
 fitq quantize --model Qwen/Qwen3-8B --text ./my_self_calib.jsonl.gz --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
 ```
 
 Key flags:
 - `--preset fast|standard|large`: **`standard` *(default when neither `--preset` nor `--count` is given)*** = **`600`** prompts (dense models & `<= 256`-expert MoEs), `fast` = **`300`** prompts (quick / dense models), `large` = **`1200`** prompts (`512+`-expert MoEs); legacy aliases `max` (`600`) and `moe` (`1200`) are also accepted, or pass an explicit `--count N` (cannot be combined with `--preset`).
-- `--concurrency`, `--max-tokens`, `--max-think-chars` (default `4800` ≈ `1,200` tokens; `0` disables), `--thinking-mix` (default `0,0,50,50` = `low:50,off:50`; also supports e.g. `10,15,25,50` or `on:50,off:50`; pass `--no-thinking-toggle` for single-mode non-reasoning models), `--external-anchor` (default `0.20`), `--resume`, `--allow-partial`, and `--prompts` for a custom prompt file.
+- `--concurrency`, `--max-tokens`, `--max-think-chars` (default `4800` ≈ `1,200` tokens; `0` disables), `--thinking-mix` (default `0,0,50,50` = `low:50,off:50`; also supports e.g. `10,15,25,50` or `on:50,off:50`; pass `--no-thinking-toggle` for single-mode non-reasoning models), `--external-anchor` (default `0.35`, with per-domain sub-domain water-filling), `--turns 1|2` (`1` default), `--resume`, `--allow-partial`, and `--prompts` for a custom prompt file.
 
 ### 4. Verify integrity, measure held-out quality & convert a drafter
 
@@ -219,8 +229,8 @@ fitq verify ./Qwen3-8B-FITQ-4.0bpw
 #  omitting --text runs the bundled strictly disjoint v4 7-domain dual-pass eval:
 #  72 rows @ 4K across 6 pure-4K domains + 12 rows @ 16K across long_context [84 rows total] default,
 #  or --preset full [340 @ 4K + 80 @ 16K = 420 rows, 20/sub-domain across all 21 sub-domains];
-#  pass --gpus auto to shard rows bit-exactly across multiple GPUs, --no-long to skip the 16K pass,
-#  or --no-teacher-noise to skip the BF16 floor)
+#  pass --gpus auto to shard rows bit-exactly across multiple GPUs, --sim-tp N to simulate TP=N A8 serving,
+#  --no-long to skip the 16K pass, or --no-teacher-noise to skip the BF16 floor)
 fitq eval \
   --orig Qwen/Qwen3-8B \
   --quant ./Qwen3-8B-FITQ-4.0bpw \

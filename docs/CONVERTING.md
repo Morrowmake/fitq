@@ -33,7 +33,7 @@ The converter streams **one decoder layer on GPU at a time**. Calibration activa
 |---|---:|---|
 | `fitq plan` | No | Inspect a model's headers and preview exact file size, per-GPU VRAM, KV cache headroom, and bit breakdown in seconds. |
 | `fitq self-calib` | Optional (API) | Generate on-policy 7-domain calibration corpora from an OpenAI-compatible server running the unquantized original model. |
-| `fitq quantize` | Yes (`sm_80+`) | Run the full pipeline: ingest text → plan bit map → (optional) measure sensitivity → compute statistics → quantize → assemble & verify `model.fitq`. |
+| `fitq quantize` | Yes (CUDA / ROCm Wave32 / Apple MPS) | Run the full pipeline: ingest text → plan bit map → (optional) measure sensitivity → compute statistics → quantize → assemble & verify `model.fitq`. |
 | `fitq verify` | No | Independently verify header signature, `meta.source_files`, every tensor SHA-256, finite FP16 scales, and tensor-parallel (`--tp`) alignment. |
 | `fitq eval` | Recommended | Compare your quantized `.fitq` checkpoint against the original BF16 model on held-out text (forward/reverse KL, top-1/top-5 match, high-confidence flips, perplexity, BF16 floor). |
 | `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
@@ -49,29 +49,35 @@ The converter streams **one decoder layer on GPU at a time**. Calibration activa
 git clone https://github.com/Morrowmake/fitq.git
 cd fitq
 
-# Full GPU converter (Linux + NVIDIA sm_80+ GPU + nvcc)
+# Full GPU converter (Linux + NVIDIA sm_80+ CUDA, or AMD ROCm/HIP Wave32 with ROCm PyTorch)
 pip install -e ".[cuda]"
 
-# Or CPU-only (fitq plan, fitq verify, reader2, spec checks — no PyTorch/CUDA required)
+# Apple Silicon macOS (bit-exact Metal MPS trellis encoder)
+pip install -e ".[mps]"
+
+# Or CPU-only (fitq plan, fitq verify, reader2, spec checks — no PyTorch/GPU required)
 pip install -e .
 ```
 
-> **First-run CUDA compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA trellis encoder kernels via `nvcc` + `ninja` and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
+> **First-run encoder compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA/HIP trellis encoder kernels via `nvcc`/`hipcc` + `ninja` (or Metal shaders on macOS) and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
 
 > **Optional fast kernels for hybrid linear-attention / DeltaNet / Mamba models:** Conversion works out of the box via PyTorch's reference fallback, but installing `pip install flash-linear-attention causal-conv1d` significantly speeds up linear-attention/SSM layers during `H_out` backward passes, sensitivity probing, and activation capture. (`fitq quantize` automatically checks for both and prints an advisory if either is missing.)
 
 ### Hardware Sizing Matrix
 
-| Model Class | Minimum GPU VRAM (`sm_80+`) | Host RAM | Fast Scratch Disk (`<out>.work`) | Multi-GPU Scaling |
+| Model Class | Minimum GPU VRAM | Host RAM | Fast Scratch Disk (`<out>.work`) | Multi-GPU Scaling |
 |---|---:|---:|---:|---|
 | **Dense `0.6B–14B`** | `12–16 GB` | `32 GB` | `10–30 GB` | Optional (`--gpus 0,1`) |
 | **Dense `32B–70B`** | `24 GB` | `64 GB` | `50–120 GB` | Yes (`--gpus auto`) |
 | **MoE `30B–120B`** | `24–48 GB` | `64–128 GB` | `100–250 GB` | Yes (lead + expert workers via `--gpus auto`) |
 | **Large MoE `200B–600B+`** | `48–80 GB` | `128–256 GB` | `250–600 GB` | Yes (`--gpus 0,1,2,3,...`) |
 
-- **Supported conversion GPUs:** NVIDIA Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, B200, GB10).
+- **Supported conversion GPUs:**
+  - **NVIDIA CUDA:** Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, B200, GB10).
+  - **AMD ROCm / HIP:** Wave32 GPUs (`RDNA3` / `RDNA4`) with ROCm PyTorch + `hipcc` (CDNA Wave64 GPUs are not supported and are refused explicitly).
+  - **Apple Silicon (`MPS`):** Bit-exact Metal trellis encoder via `pip install -e ".[mps]"`.
 - **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq quantize` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into `model.fitq` — disabling crash-resume during final assembly).
-- **Giant MoE layers (`> 64 GB/layer`):** `--offload-experts auto` (the default) automatically keeps routed MoE expert weights in host RAM and streams bounded chunks (`<= 4 GiB` per chunk, customizable via `--offload-expert-chunk N`) to GPU whenever a single layer's experts exceed available GPU VRAM headroom, with zero overhead when a layer fits on GPU. Pass `--offload-experts always` to force CPU offload or `--offload-experts never` to disable it.
+- **Giant MoE layers (`> 64 GB/layer`):** `--offload-experts auto` (the default) automatically keeps routed MoE expert weights in host RAM using shared memory-mapped reads on POSIX (`--expert-source auto|mmap|copy`, eliminating per-worker private RAM duplication) and streams bounded chunks (`<= 4 GiB` per chunk, customizable via `--offload-expert-chunk N`) to GPU whenever a single layer's experts exceed available GPU VRAM headroom, with zero overhead when a layer fits on GPU. Pass `--offload-experts always` to force CPU offload or `--offload-experts never` to disable it.
 
 ---
 
@@ -323,8 +329,8 @@ If you omit `--text`:
 | **Hugging Face dataset** | `--text hf:Salesforce/wikitext:wikitext-2-raw-v1` or `hf:org/ds:subset:split` | Streams from HF Hub using the same column auto-detection above (`split` defaults to `train`; use `hf:org/ds::split` when there is no subset, and `:test` or `:validation` for held-out eval). |
 | **Pre-packed directory** | `--text ./packed_calib/` | Reuses an existing `tokens.pt` + `manifest.json` directly without re-tokenizing (warns if `manifest.json` records stitched rows). |
 
-### Unbroken Packing & `--no-stitch`
-During calibration ingest, FITQ uses **two-pass document-diverse unbroken packing**: it selects unbroken `seq_len` windows from distinct full-length documents first (and prioritizes unbroken rows for `--quality max` sensitivity probes) before falling back to stitching shorter documents with EOS separators. Whenever any calibration row requires stitching, FITQ records `unbroken_rows` / `stitched_rows` in `manifest.json` and prints an explicit warning. Pass **`--no-stitch`** to refuse stitched rows outright and guarantee 100% single-document calibration windows.
+### Single-Document Calibration Packing (`--pack-mode single-doc` Default) & `--pack-mode pack`
+By default (`--pack-mode single-doc`), FITQ places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially helpful for recurrent/DeltaNet/SSM layers and own-model `self-calib` corpora, automatically scaling sensitivity rows when active token density is below `90%`). Pass **`--pack-mode pack`** to opt into faster two-pass document-diverse packing (which selects unbroken `seq_len` windows first, falls back to EOS-stitched rows with `conv1d` seam masking when needed, and accepts **`--no-stitch`** to refuse stitched rows outright).
 
 ### Public Multi-Domain Example (Custom Hugging Face Datasets)
 If you want to customize beyond the bundled offline defaults, you can also stream standard public Hugging Face datasets directly — using `train` splits for calibration and separate `test` splits for held-out evaluation:
@@ -356,7 +362,7 @@ fitq eval \
 ### How Much Calibration Text Do You Need?
 - **Auto sizing (omit `--calib-rows`, default):** `256` rows for dense default `--quality max`; `128` rows × `2,048` tokens (`262,144` tokens) for dense `--quality standard`/`fast` and MoE base rows (pass `--calib-rows N` to override).
 - **Automatic MoE coverage pool (`--coverage auto` + auto-sized coverage rows + automatic top-up):** On MoE models, `fitq quantize` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` (override with `--coverage-rows N`) so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--text` file (such as a `600`-prompt `fitq self-calib` output) that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text`, consumes all remaining `--text` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--text`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`). Pass **`--no-coverage-pad`** to refuse instead of padding from bundled `default_calib` (for example when using `fitq self-calib --preset large`).
-- **On-policy self-calibration (`fitq self-calib`):** The bundled v4 7-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`2,091`-prompt seed bank** (`7` domains, `19` sub-domains, `10` multilingual languages, native OpenAI `tools` schemas), **`--preset standard` (`600`, default) / `--preset fast` (`300`) / `--preset large` (`1200`)** (legacy aliases `max`/`moe` also accepted, or explicit `--count N`, mutually exclusive with `--preset`), default **`--thinking-mix 0,0,50,50`** (`low:50,off:50`), and **`--max-think-chars 4800`** with automatic same-domain spare-seed backfill.
+- **On-policy self-calibration (`fitq self-calib`):** The bundled v4 7-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`2,091`-prompt seed bank** (`7` domains, `19` sub-domains, `10` multilingual languages, native OpenAI `tools` schemas), **`--preset standard` (`600`, default) / `--preset fast` (`300`) / `--preset large` (`1200`)** (legacy aliases `max`/`moe` also accepted, or explicit `--count N`, mutually exclusive with `--preset`), default **`--external-anchor 0.35`** (with per-domain sub-domain water-filling), default **`--thinking-mix 0,0,50,50`** (`low:50,off:50`, forcing thinking OFF on multilingual prompts and capping general-chat thinking `<= 15%`), **`--turns 1|2`** (`1` default), and **`--max-think-chars 4800`** with automatic same-domain spare-seed backfill.
   > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
 
@@ -454,17 +460,22 @@ FITQ Held-Out Evaluation Report
 | `--reserve` | `2.0GiB` | Per-card VRAM safety reserve (raise to leave extra room for on-GPU prompt/prefix caches) |
 | `--vision` | `int8` | VLM vision tower mode: `int8` \| `exact` \| `omit` |
 | `--embedding` | `int8row` | Token embedding storage: `int8row` *(default, per-row int8)* \| `exact` *(uncompressed as shipped)* |
+| `--table` | `int8row` | Host-side lookup table width (e.g. PLE/Engram tables): `int8row` *(default)* \| `t4` \| `t6` \| `exact` |
+| `--role-widths` | *(none)* | Constrain allowed FITQ codes per tensor role (e.g. `lm_head=plain8,experts_down=t3..t4`; also on `fitq plan`) |
 | `--mtp` | `keep` | Built-in Multi-Token Prediction (MTP) drafting block: `keep` (default, packed4) \| `omit` |
-| `--calib-rows` / `--seq-len` | auto (omit) / `2048` | Packed calibration shape (omitting `--calib-rows` auto-selects `256` dense `max` [default], `128` dense `standard`/`fast` & MoE base) |
+| `--pack-mode` | `single-doc` | Calibration row packing: `single-doc` *(default, zero cross-doc seams)* \| `pack` *(faster stitched packing)* |
+| `--calib-rows` / `--seq-len` | auto (omit) / `2048` | Calibration shape (`--seq-len auto` & `--sensitivity-max-tokens auto` available to auto-expand for sparse-attention models; omitting `--calib-rows` auto-selects `256` dense `max` [default], `128` dense `standard`/`fast` & MoE base) |
+| `--preserve-thinking` | auto | Control reasoning/thinking rendering during text ingest |
 | `--coverage-rows` | auto (omit) | Explicit extra MoE coverage pool rows (omitting auto-scales from expert count, `top_k`, and hidden size) |
 | `--no-coverage-pad` | off (auto-pad ON) | MoE only: refuse instead of topping up missing extra coverage rows from bundled `default_calib` when custom `--text` is short |
-| `--no-stitch` | off | Refuse stitched multi-doc calibration rows (require 100% unbroken single-document windows) |
+| `--no-stitch` | off | With `--pack-mode pack`: refuse stitched multi-doc rows (require 100% unbroken single-document windows) |
 | `--allow-lowbit` | off | Required to place `> 1B` weights at `2.0` or `2.5` bits (also available on `fitq plan`, where default is off to match `fitq quantize`) |
 | `--trust-remote-code` | off | Allow custom Hub modeling/tokenizer code |
 | `--model-settings` | auto | Explicit custom model settings JSON path |
 | `--work` / `--keep-work` | `<out>.work` / off | Scratch directory location and retention toggle |
 | `--low-disk` | off | Delete each `work/layers/*.pt` immediately after copying into `model.fitq` (disables crash-resume during final assembly; incompatible with `--keep-work`) |
 | `--offload-experts` | `auto` | Within-layer MoE expert CPU offload: `auto` (triggers only when a layer's routed experts exceed GPU VRAM headroom) \| `always` \| `never` |
+| `--expert-source` | `auto` | Offloaded expert host storage on POSIX: `auto` *(uses shared `mmap` when offloading)* \| `mmap` \| `copy` |
 | `--offload-expert-chunk` | auto (`<= 4 GiB`) | Routed experts per GPU transfer chunk when `--offload-experts` is active |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
@@ -481,6 +492,7 @@ FITQ Held-Out Evaluation Report
 | `--kl-mask` | `auto` | `auto` (assistant-only KL on chat rows, all tokens on raw prose/code) \| `off` (score all tokens) |
 | `--score-tokens` | `auto` | `auto` (assistant tokens on chats, all tokens on raw text) \| `assistant` \| `all` |
 | `--activation` | `a8` | `a8` (FITQ rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
+| `--sim-tp` | `1` | Simulate serving-faithful `TP=N` per-rank `a8` activation quantization across row-parallel projections (`1` = standard single-rank) |
 | `--no-teacher-noise` | off (floor ON) | Skip the unquantized BF16 `bs=1` vs. batch noise-floor reference pass |
 | `--teacher-noise-rows` | `12` | Domain-stratified row count used for the Teacher BF16 noise-floor check (`+4` long rows when the `16K` pass runs with `bs >= 2`) |
 | `--batch-size` | auto | Explicit batch size for exact cross-GPU A/B reproducibility |
