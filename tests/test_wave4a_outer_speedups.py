@@ -408,3 +408,60 @@ def test_pipeline_wait_no_hol_blocking_and_spilled_verified_and_plain_row_separa
     dw_src = (root / "fitq" / "convert" / "driver_workers.py").read_text(encoding="utf-8")
     assert drv_src.count("min_free_gib=16.0") >= 2
     assert dw_src.count("min_free_gib=16.0") >= 4
+
+
+def test_onesided_reuses_packed_scales_until_job_exit(monkeypatch):
+    """One scale pack per live set, even if the fused encoder declines every block."""
+    from fitq.convert.twosided import Item, round_items
+
+    g = torch.Generator().manual_seed(20261212)
+    jobs = []
+    for i, n in enumerate((64, 32, 64)):
+        name = f"w{i}"
+        q = _make_cpu_tile_quantizer(name)
+        code = q._make_code("cpu")
+        code.ldlq_fused_ok = lambda x: False
+        q._make_code = lambda device, code=code: code
+        jobs.append(Item(name, torch.randn(32, n, generator=g), _make_spd(n, i), q))
+    refs = [round_items([Item(j.name, j.W, j.H, _make_cpu_tile_quantizer(j.name))], 0.01)[j.name]
+            for j in jobs]
+
+    packs, stacks = [], []
+    cat, stack = torch.cat, torch.stack
+
+    def count_cat(xs, *args, **kwargs):
+        if xs[0].shape == (32, 1) and xs[0].dtype == torch.float32:
+            packs.append(len(xs))
+        return cat(xs, *args, **kwargs)
+
+    def count_stack(xs, *args, **kwargs):
+        if xs[0].shape == (32, 16):
+            stacks.append(len(xs))
+        return stack(xs, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "cat", count_cat)
+    monkeypatch.setattr(torch, "stack", count_stack)
+    results = round_items(jobs, 0.01)
+    assert packs == [3, 2]
+    assert stacks == [3, 3, 2, 2]
+    for j, ref in zip(jobs, refs):
+        got = results[j.name]
+        assert torch.equal(got.Q, ref.Q)
+        assert torch.equal(got.s, ref.s)
+        assert torch.equal(got.states, ref.states)
+
+
+def test_lockstep_scales_refit_and_reorder():
+    from fitq.convert.trellis import _LockstepScales
+
+    g = torch.Generator().manual_seed(20261212)
+    qs = [_make_cpu_tile_quantizer(f"w{i}") for i in range(2)]
+    for q, rows in zip(qs, (32, 16)):
+        q.fit_group(torch.randn(rows, 64, generator=g), 0)
+
+    cache = _LockstepScales()
+    first = cache.get(qs)
+    assert cache.get(qs) is first
+    qs[1].fit_group(torch.randn(16, 64, generator=g), 0)
+    assert torch.equal(cache.get(qs), torch.cat([q.s for q in qs]))
+    assert torch.equal(cache.get(qs[::-1]), torch.cat([q.s for q in qs[::-1]]))
