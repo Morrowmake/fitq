@@ -421,3 +421,121 @@ def compile_think_patterns(st: Any = None) -> tuple[re.Pattern[str], re.Pattern[
         re.compile(f"(?:{closed_alt})", re.DOTALL),
         re.compile(f"(?:{open_alt}).*$", re.DOTALL),
     )
+
+
+def _read_model_cfg_dict(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> dict[str, Any] | None:
+    if model_dir_or_cfg is None:
+        return None
+    if isinstance(model_dir_or_cfg, dict):
+        return model_dir_or_cfg
+    p = Path(model_dir_or_cfg)
+    cfg_path = p / "config.json" if p.is_dir() else p
+    if not cfg_path.is_file():
+        return None
+    try:
+        raw = json.loads(cfg_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else None
+    except Exception:
+        return None
+
+
+def detect_sparse_attention_threshold(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> int | None:
+    """Return sparse-indexer activation threshold ``S_sparse = budget + compress_ratio - 1`` from generic config keys."""
+    cfg = _read_model_cfg_dict(model_dir_or_cfg)
+    if cfg is None:
+        return None
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    layer_types = tc.get("layer_types") or cfg.get("layer_types") or ()
+    has_indexed_lt = any(
+        any(tok in str(lt).lower() for tok in ("indexed_attention", "sparse_attention"))
+        for lt in layer_types
+    )
+    has_indexer_key = any(
+        (tc.get(k) is not None or cfg.get(k) is not None)
+        for k in ("indexer_budget", "indexer_compress_ratio", "indexer_n_heads")
+    )
+    budget = tc.get("indexer_budget", tc.get("token_budget", cfg.get("indexer_budget", cfg.get("token_budget"))))
+    cr = tc.get("indexer_compress_ratio", tc.get("compress_ratio", cfg.get("indexer_compress_ratio", cfg.get("compress_ratio"))))
+    if budget is None or (not has_indexed_lt and not has_indexer_key):
+        return None
+    try:
+        b_i = int(budget)
+        cr_i = max(1, int(cr) if cr is not None else 1)
+    except (TypeError, ValueError):
+        return None
+    return (b_i + cr_i - 1) if b_i > 0 else None
+
+
+def recommended_seq_len(model_dir_or_cfg: Path | str | dict[str, Any] | None, *, default: int = 2048) -> int:
+    """Return recommended calibration ``seq_len`` (strictly above ``S_sparse`` for sparse-indexer models)."""
+    s_sparse = detect_sparse_attention_threshold(model_dir_or_cfg)
+    if s_sparse is None or default > s_sparse:
+        return int(default)
+    cand = int(default)
+    while cand <= s_sparse:
+        cand *= 2
+    return max(cand, s_sparse + 1)
+
+
+def resolve_sensitivity_max_tokens(
+    max_tokens: int | str | None,
+    model_dir: Path | str | None = None,
+    *,
+    available_seq_len: int | None = None,
+    default: int = 1024,
+    error_cls: type[Exception] = ValueError,
+) -> int:
+    """Resolve ``--max-tokens`` (``auto`` or explicit int) with generic sparse-attention guard."""
+    if max_tokens is None or (isinstance(max_tokens, str) and max_tokens.strip().lower() == "auto"):
+        s_sparse = detect_sparse_attention_threshold(model_dir)
+        if s_sparse is not None:
+            want = max(int(default), ((s_sparse + 256) // 256 + 1) * 256)
+            if available_seq_len is not None and available_seq_len >= 2:
+                return max(2, min(want, int(available_seq_len)))
+            return want
+        return int(default)
+    if isinstance(max_tokens, bool):
+        raise error_cls(f"--max-tokens must be 'auto' or an integer >= 2, got {max_tokens!r}")
+    try:
+        val = int(max_tokens)
+    except (TypeError, ValueError) as exc:
+        raise error_cls(f"--max-tokens must be 'auto' or an integer >= 2, got {max_tokens!r}") from exc
+    if val < 2:
+        raise error_cls(f"--max-tokens must be >= 2, got {val}")
+    return val
+
+
+_CONV_SEAM_KEYS: tuple[str, ...] = ("linear_conv_kernel_dim", "conv_kernel_size", "d_conv", "ple_conv_kernel_size")
+
+
+def detect_ssm_or_linear_attention(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> tuple[bool, list[str]]:
+    """Detect recurrent SSM / linear-attention / conv1d layers from generic HF config keys."""
+    cfg = _read_model_cfg_dict(model_dir_or_cfg)
+    if cfg is None:
+        return False, []
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    reasons: list[str] = []
+    lts = tc.get("layer_types") or cfg.get("layer_types") or ()
+    if any(any(tok in str(lt).lower() for tok in ("linear_attention", "ssm", "recurrent")) for lt in lts):
+        reasons.append("layer_types:linear_attention/ssm")
+    for k in _CONV_SEAM_KEYS:
+        v = tc.get(k, cfg.get(k))
+        if isinstance(v, int) and not isinstance(v, bool) and v > 1:
+            reasons.append(f"{k}={v}")
+    return bool(reasons), reasons
+
+
+def detect_conv_seam_width(model_dir_or_cfg: Path | str | dict[str, Any] | None, *, default: int = 1) -> int:
+    """Return ``conv1d`` seam width ``k`` for recurrent/linear-attention models from generic config keys, else ``default`` (1)."""
+    is_ssm, _ = detect_ssm_or_linear_attention(model_dir_or_cfg)
+    if not is_ssm:
+        return max(1, int(default))
+    cfg = _read_model_cfg_dict(model_dir_or_cfg) or {}
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
+    ks = [
+        int(v)
+        for k in _CONV_SEAM_KEYS
+        if isinstance((v := tc.get(k, cfg.get(k))), int) and not isinstance(v, bool) and v > 1
+    ]
+    return max(ks) if ks else 4
+

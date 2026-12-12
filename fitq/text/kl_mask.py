@@ -979,6 +979,7 @@ def pack_stream_docs_guarded(
     max_rows: int | None = None,
     st: Any = None,
     think_guard_fn: Any = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[tuple[list[int], list[bool], bool]]]:
     """Pack short/remainder documents into ``seq_len`` rows with EOS separators without slicing mid-``<think>``.
 
@@ -986,10 +987,12 @@ def pack_stream_docs_guarded(
     or cut off its final answer, that document is deferred until the next row starts cleanly at offset 0.
     If no remaining document can fill the trailing gap without slicing mid-``<think>``, the current row is
     closed cleanly with right-padded ``eos_id`` (``kl_mask=False``) so the deferred document stays intact.
+    When ``conv_seam_width > 1``, masks the first ``conv_seam_width - 1`` tokens after each stitched EOS seam.
     """
     s = int(seq_len)
     cap = int(max_rows) if (max_rows is not None and max_rows > 0) else None
     guard = think_guard_fn if think_guard_fn is not None else window_truncates_inside_think
+    seam_k = max(0, int(conv_seam_width) - 1)
 
     pending: list[tuple[list[int], list[bool], bool]] = [
         (d_ids, d_mask, bool(is_chat)) for d_ids, d_mask, is_chat in docs if d_ids
@@ -1016,11 +1019,16 @@ def pack_stream_docs_guarded(
         d_ids, d_mask, is_chat = pending.pop(0)
         if not d_ids:
             continue
+        if cur_ids and seam_k > 0:
+            k = min(seam_k, len(d_mask))
+            eff_mask = [False] * k + list(d_mask[k:])
+        else:
+            eff_mask = d_mask
         space = s - len(cur_ids)
         if len(d_ids) + 1 <= space:
             cur_ids.extend(d_ids)
             cur_ids.append(int(eos_id))
-            cur_mask.extend(d_mask)
+            cur_mask.extend(eff_mask)
             cur_mask.append(False)
             if len(cur_ids) == s:
                 rows.append(cur_ids)
@@ -1032,7 +1040,7 @@ def pack_stream_docs_guarded(
                     deferred = []
         elif len(d_ids) == space:
             cur_ids.extend(d_ids)
-            cur_mask.extend(d_mask)
+            cur_mask.extend(eff_mask)
             rows.append(cur_ids)
             masks.append(cur_mask)
             cur_ids = []
@@ -1043,12 +1051,12 @@ def pack_stream_docs_guarded(
         else:
             if is_chat and tok is not None:
                 cand_ids = cur_ids + d_ids[:space]
-                cand_mask = cur_mask + d_mask[:space]
-                if guard(cand_ids, cand_mask, tok, st=st) or guard(d_ids[:space], d_mask[:space], tok, st=st):
+                cand_mask = cur_mask + eff_mask[:space]
+                if guard(cand_ids, cand_mask, tok, st=st) or guard(d_ids[:space], eff_mask[:space], tok, st=st):
                     deferred.append((d_ids, d_mask, is_chat))
                     continue
             cur_ids.extend(d_ids[:space])
-            cur_mask.extend(d_mask[:space])
+            cur_mask.extend(eff_mask[:space])
             rows.append(cur_ids)
             masks.append(cur_mask)
             rem = (d_ids[space:], d_mask[space:], is_chat)

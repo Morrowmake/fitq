@@ -195,7 +195,7 @@ def _resolve_route_rows(route_rows: int | str | None, *, base_rows: int, n_exper
 
 
 def _load_calib_tokens_stratified_plan(
-    text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
+    text_dir: Path, max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int | str = DEFAULT_MAX_TOKENS,
     *, route_rows: int | None = None, model_dir: Path | str | None = None,
     tokenizer: Any = None, return_kl_mask: bool = False, return_valid_mask: bool = False,
 ):
@@ -243,7 +243,11 @@ def _load_calib_tokens_stratified_plan(
     )
     if full_kl_mask is not None and full_valid_mask is not None:
         full_kl_mask = (full_kl_mask & full_valid_mask).contiguous()
-    seq = max(2, min(int(max_tokens), full_seq))
+    from fitq.text.schema import resolve_sensitivity_max_tokens
+    eff_max_tokens = resolve_sensitivity_max_tokens(
+        max_tokens, model_dir, available_seq_len=full_seq, default=DEFAULT_MAX_TOKENS, error_cls=AutoSensitivityError,
+    )
+    seq = max(2, min(eff_max_tokens, full_seq))
     min_pref, _ = _effective_window_thresholds(seq)
     kl_ok = _sens_kl_mask_tiers(full_kl_mask, n_pool, seq, min_pref)
 
@@ -649,7 +653,7 @@ class _AttnMemo:
 def run_auto_sensitivity(
     model_dir: Path | str, text_dir: Path | str, out_dir: Path | str, *,
     device: str = "cuda", model_settings: str | None = None,
-    max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int = DEFAULT_MAX_TOKENS,
+    max_rows: int = DEFAULT_MAX_ROWS, max_tokens: int | str = DEFAULT_MAX_TOKENS,
     route_rows: int | str | None = "auto", seed: int = 0, shard: str | None = None,
     clean_cache_dir: Path | str | None = None, clean_only: bool = False,
     clean_shard: str | None = None, route_only_slice: str | None = None,
@@ -1965,7 +1969,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--device", default="cuda", help="Execution device (default: cuda)")
     p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
     p.add_argument("--max-rows", type=int, default=DEFAULT_MAX_ROWS, help=f"Stratified calibration rows to sweep (default: {DEFAULT_MAX_ROWS})")
-    p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS, help=f"Tokens per row to sweep (default: {DEFAULT_MAX_TOKENS})")
+    p.add_argument("--max-tokens", default=str(DEFAULT_MAX_TOKENS), metavar="auto|N",
+                   help=f"Tokens per row to sweep: integer >= 2 (default: {DEFAULT_MAX_TOKENS}) or opt-in 'auto' (> S_sparse on sparse-indexer models)")
     p.add_argument("--route-rows", default="auto", metavar="auto|N",
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")

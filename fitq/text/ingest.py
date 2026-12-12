@@ -71,6 +71,9 @@ class StructuredDoc:
     tools: list[dict[str, Any]] | None = None
     sub_domain: str | None = None
     sub_lang: str | None = None
+    reasoning_effort: str | None = None
+    preserve_thinking: bool | None = None
+    enable_thinking: bool | None = None
 
 INGEST_FORMAT = "fitq-calib-ingest/1"
 TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
@@ -244,57 +247,73 @@ def _apply_chat_template_safe(
     add_generation_prompt: bool = False,
     enable_thinking: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
 ) -> str | None:
-    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` and optional ``tools`` when accepted.
+    """Call ``tok.apply_chat_template`` passing ``enable_thinking`` and optional ``tools`` / ``reasoning_effort`` /
+    ``preserve_thinking`` when accepted.
 
-    When ``tools`` is non-empty and the tokenizer/template rejects ``tools=`` (via ``TypeError`` or a
-    Jinja ``TemplateError`` / runtime error), falls back cleanly by retrying without ``tools=`` and
-    increments ``_CHAT_TEMPLATE_TOOLS_FALLBACKS``. When ``tools`` is absent or empty, behavior is
-    byte-identical to calling without ``tools``.
+    Strict ``ValueError``s raised on explicit ``reasoning_effort`` / ``preserve_thinking`` controls are
+    propagated rather than silently swallowed; ``TypeError`` falls back cleanly on tokenizers that do not accept them.
     """
     global _CHAT_TEMPLATE_TOOLS_FALLBACKS
     if not hasattr(tok, "apply_chat_template"):
         return None
     norm = _merge_leading_system_messages(msgs)
     has_tools = isinstance(tools, list) and len(tools) > 0
+    extra_rc: dict[str, Any] = {}
+    if reasoning_effort is not None:
+        extra_rc["reasoning_effort"] = str(reasoning_effort)
+    if preserve_thinking is not None:
+        extra_rc["preserve_thinking"] = bool(preserve_thinking)
 
     def _try_call(**kwargs: Any) -> tuple[bool, str | None, BaseException | None]:
         try:
             rendered = tok.apply_chat_template(
-                norm,
-                tokenize=False,
-                add_generation_prompt=add_generation_prompt,
-                **kwargs,
+                norm, tokenize=False, add_generation_prompt=add_generation_prompt, **kwargs,
             )
             if isinstance(rendered, str) and rendered.strip():
                 return True, rendered, None
             return True, None, None
+        except ValueError:
+            if extra_rc:
+                raise
+            return False, None, None
         except Exception as exc:
             return False, None, exc
 
+    def _call_with_rc(base_kw: dict[str, Any]) -> tuple[bool, str | None, BaseException | None]:
+        if extra_rc:
+            ok, rendered, exc = _try_call(**base_kw, **extra_rc)
+            if ok:
+                return True, rendered, None
+            if not isinstance(exc, TypeError):
+                return False, None, exc
+        return _try_call(**base_kw)
+
     if has_tools:
-        ok, rendered, exc = _try_call(enable_thinking=enable_thinking, tools=tools)
+        ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking, "tools": tools})
         if ok:
             return rendered
         if isinstance(exc, TypeError):
-            ok2, rendered2, _ = _try_call(tools=tools)
+            ok2, rendered2, _ = _call_with_rc({"tools": tools})
             if ok2:
                 return rendered2
         _CHAT_TEMPLATE_TOOLS_FALLBACKS += 1
-        ok3, rendered3, exc3 = _try_call(enable_thinking=enable_thinking)
+        ok3, rendered3, exc3 = _call_with_rc({"enable_thinking": enable_thinking})
         if ok3:
             return rendered3
         if isinstance(exc3, TypeError):
-            ok4, rendered4, _ = _try_call()
+            ok4, rendered4, _ = _call_with_rc({})
             if ok4:
                 return rendered4
         return None
 
-    ok, rendered, exc = _try_call(enable_thinking=enable_thinking)
+    ok, rendered, exc = _call_with_rc({"enable_thinking": enable_thinking})
     if ok:
         return rendered
     if isinstance(exc, TypeError):
-        ok2, rendered2, _ = _try_call()
+        ok2, rendered2, _ = _call_with_rc({})
         if ok2:
             return rendered2
     return None
@@ -308,14 +327,10 @@ def _render_chat_messages(
     enable_thinking: bool | None = None,
     tools: list[dict[str, Any]] | None = None,
     st: Any = None,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
 ) -> str:
-    """Format normalized chat messages using the model's chat template when available.
-
-    Disables thinking mode (``enable_thinking=False``) for records without an explicit reasoning trace
-    (no ``reasoning_content`` and no reasoning tag in assistant turns) so thinking-capable templates do
-    not inject high-effort reasoning system prompts before non-reasoning replies. Passes optional
-    ``tools`` definitions natively when supported by the tokenizer's chat template.
-    """
+    """Format normalized chat messages using the model's chat template when available."""
     from fitq.text.schema import reasoning_tag_pairs
 
     if not msgs:
@@ -323,11 +338,8 @@ def _render_chat_messages(
     norm = _merge_leading_system_messages(msgs)
     want_thinking = _has_reasoning_trace(norm, st=st) if enable_thinking is None else bool(enable_thinking)
     rendered = _apply_chat_template_safe(
-        tok,
-        norm,
-        add_generation_prompt=add_generation_prompt,
-        enable_thinking=want_thinking,
-        tools=tools,
+        tok, norm, add_generation_prompt=add_generation_prompt, enable_thinking=want_thinking,
+        tools=tools, reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
     )
     if rendered is not None:
         return rendered
@@ -349,23 +361,28 @@ def _render_chat_messages(
     return "\n".join(lines)
 
 
-def _render_record_text(obj: dict, tok: Any) -> str:
-    """Extract plain text from a JSONL / Hugging Face record.
+def _extract_thinking_controls(obj: dict) -> tuple[str | None, bool | None, bool | None]:
+    raw_re = obj.get("reasoning_effort")
+    re_val = str(raw_re).strip() if isinstance(raw_re, str) and raw_re.strip() else None
+    raw_pt = obj.get("preserve_thinking")
+    pt_val = bool(raw_pt) if isinstance(raw_pt, bool) else None
+    raw_et = obj.get("enable_thinking")
+    et_val = bool(raw_et) if isinstance(raw_et, bool) else None
+    if et_val is None and re_val is not None:
+        et_val = re_val.lower() not in ("off", "none", "disabled")
+    return re_val, pt_val, et_val
 
-    Supports common public schemas:
-      - ``text``, ``content``
-      - ``prompt`` + ``completion`` (raw concatenation) or ``prompt`` + ``response`` / ``code`` (chat turn)
-      - ``messages`` (OpenAI / Hugging Face chat format)
-      - ``conversations`` (ShareGPT ``from``/``value`` or ``role``/``content`` chat format)
-      - ``instruction`` (+ optional ``input``) + ``output`` (Alpaca format)
-      - ``question`` + ``answer`` (QA / math datasets such as GSM8K)
-      - ``problem`` + ``solution`` (math / reasoning datasets)
-      - ``code`` (standalone code field)
-    """
+
+def _render_record_text(obj: dict, tok: Any) -> str:
+    """Extract plain text from a JSONL / Hugging Face record."""
     msgs, plain = _extract_record_chat_or_text(obj)
     if msgs is not None:
         tools = _extract_record_tools(obj)
-        return _render_chat_messages(msgs, tok, tools=tools)
+        re_val, pt_val, et_val = _extract_thinking_controls(obj)
+        return _render_chat_messages(
+            msgs, tok, enable_thinking=et_val, tools=tools,
+            reasoning_effort=re_val, preserve_thinking=pt_val,
+        )
     return plain
 
 
@@ -581,7 +598,8 @@ def _read_jsonl_structured(
             msgs, plain = _extract_record_chat_or_text(obj)
             if msgs is not None:
                 tools = _extract_record_tools(obj)
-                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang))
+                re_val, pt_val, et_val = _extract_thinking_controls(obj)
+                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
                 docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
@@ -628,7 +646,8 @@ def _load_hf_structured(
             msgs, plain = _extract_record_chat_or_text(row)
             if msgs is not None:
                 tools = _extract_record_tools(row)
-                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang))
+                re_val, pt_val, et_val = _extract_thinking_controls(row)
+                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val))
                 seen_chars += sum(_message_char_len(m) for m in msgs)
             elif plain.strip():
                 docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
@@ -809,7 +828,10 @@ def _stratified_doc_order(
 def _render_structured_doc(doc: StructuredDoc, tok: Any) -> str:
     """Render a ``StructuredDoc`` into text using the model's chat template for chat records."""
     if doc.messages is not None:
-        return _render_chat_messages(doc.messages, tok, tools=doc.tools)
+        return _render_chat_messages(
+            doc.messages, tok, enable_thinking=doc.enable_thinking, tools=doc.tools,
+            reasoning_effort=doc.reasoning_effort, preserve_thinking=doc.preserve_thinking,
+        )
     return doc.text
 
 
@@ -841,6 +863,7 @@ def _pack_single_bucket(
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
     bucket_sd: str | None = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack one homogeneous bucket (category or sub-domain) into ``seq_len`` rows with aligned ``kl_mask``."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
@@ -868,7 +891,8 @@ def _pack_single_bucket(
             if need_tokens is not None and tot_tok >= need_tokens + seq_len:
                 break
         rows, masks, _ = pack_stream_docs_guarded(
-            docs_stream, seq_len, eos_id, tok, max_rows=cap, think_guard_fn=window_truncates_inside_think
+            docs_stream, seq_len, eos_id, tok, max_rows=cap, think_guard_fn=window_truncates_inside_think,
+            conv_seam_width=conv_seam_width,
         )
         return rows, masks, [False] * len(rows), [(bucket_sd, None)] * len(rows), [seq_len] * len(rows)
 
@@ -1006,7 +1030,8 @@ def _pack_single_bucket(
         sl_stitched: dict[str, list[RowRec]] = {}
         for k in strat_keys:
             sl_rows, sl_masks, sl_left = pack_stream_docs_guarded(
-                fb_docs_by_sl[k], seq_len, eos_id, tok, max_rows=per_sl_cap, think_guard_fn=window_truncates_inside_think
+                fb_docs_by_sl[k], seq_len, eos_id, tok, max_rows=per_sl_cap, think_guard_fn=window_truncates_inside_think,
+                conv_seam_width=conv_seam_width,
             )
             sl_val = k if k else None
             sl_stitched[k] = [
@@ -1036,7 +1061,8 @@ def _pack_single_bucket(
     if (cap is None or len(rows) < cap) and fallback_docs:
         need_fb = None if cap is None else (cap - len(rows))
         fb_rows, fb_masks, _ = pack_stream_docs_guarded(
-            fallback_docs, seq_len, eos_id, tok, max_rows=need_fb, think_guard_fn=window_truncates_inside_think
+            fallback_docs, seq_len, eos_id, tok, max_rows=need_fb, think_guard_fn=window_truncates_inside_think,
+            conv_seam_width=conv_seam_width,
         )
         for r_fb, m_fb in zip(fb_rows, fb_masks):
             rows.append(r_fb)
@@ -1071,6 +1097,7 @@ def _pack_category_rows_with_masks(
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
+    conv_seam_width: int = 1,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack documents of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
@@ -1085,6 +1112,7 @@ def _pack_category_rows_with_masks(
             texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
             prefer_unbroken=prefer_unbroken, no_stitch=no_stitch, pack_mode=pack_mode,
             sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, bucket_sd=single_sd,
+            conv_seam_width=conv_seam_width,
         )
 
     assert sub_domains is not None
@@ -1114,6 +1142,7 @@ def _pack_category_rows_with_masks(
             sub_domains=[sub_domains[i] for i in idxs],
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
             bucket_sd=(k if k else None),
+            conv_seam_width=conv_seam_width,
         )
 
     packed_sd = {k: _pack_sd(k, init_cap) for k in sd_keys}
@@ -1355,6 +1384,8 @@ def ingest_calibration_text(
         pad_src_sha = _sha256_file(pad_src)
 
     # Signature for resumable cache hit (includes tokenizer identity so switching models never reuses wrong tokens)
+    from fitq.text.schema import detect_conv_seam_width
+    seam_w = detect_conv_seam_width(model_path, default=1)
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload: dict[str, Any] = {
         "format": INGEST_FORMAT,
@@ -1372,6 +1403,8 @@ def ingest_calibration_text(
         "pad_coverage_from_default": bool(pad_coverage_from_default),
         "pad_source_sha256": pad_src_sha,
     }
+    if seam_w > 1 and not is_single_doc:
+        sig_payload["conv_seam_width"] = int(seam_w)
     if is_single_doc:
         sig_payload["target_tokens"] = int(target_tokens) if target_tokens is not None else None
         sig_payload["max_rows"] = int(max_rows) if max_rows is not None else None
@@ -1455,6 +1488,7 @@ def ingest_calibration_text(
             sub_langs=by_cat_sub_langs[cat],
             sub_domains=by_cat_sub_domains[cat],
             chat_docs=by_cat_docs[cat],
+            conv_seam_width=seam_w,
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
@@ -1617,6 +1651,7 @@ def ingest_calibration_text(
                     sub_langs=pad_by_cat_sl[p_cat],
                     sub_domains=pad_by_cat_sd[p_cat],
                     chat_docs=pad_by_cat_docs[p_cat],
+                    conv_seam_width=seam_w,
                 )
                 deduped_rows: list[PackedRow] = []
                 for idx_r, r in enumerate(p_rows):
