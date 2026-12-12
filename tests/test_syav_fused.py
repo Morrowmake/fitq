@@ -280,3 +280,86 @@ def test_cuda_syav_fused_fallback_and_planted_controls_red():
     st_flip = st_clean.clone()
     st_flip[0, 0] ^= 1
     assert not torch.equal(st_flip, st_ref)
+
+
+def _t2_tie_and_retry_tiles(pm):
+    """Keep the mixtures deterministic across devices and batch sizes."""
+    g = torch.Generator().manual_seed(20261212)
+    q = torch.randperm(256, generator=g).reshape(64, 4)
+    mid = ((q.double() + 0.5 - pm.centre) * pm.unit).float()
+    tail = _fwht_tiles(1, 64, seed=20261213)[0]
+    tail[32:] = 0.0
+    hits = _fwht_tiles(1, 64, seed=20261214)[0]
+    hits[33] = 2**28  # Step two of pass one rounds every candidate to the same cost.
+    return torch.stack([
+        torch.randn(64, 4, generator=g),
+        torch.zeros(64, 4),
+        torch.full((64, 4), -0.0),
+        torch.full((64, 4), -2.5),
+        torch.full((64, 4), 19.5),
+        mid,
+        torch.nextafter(mid, mid + 1.0),
+        torch.nextafter(mid, mid - 1.0),
+        ((q.double() - pm.centre) * pm.unit).float(),
+        torch.randn(64, 4, generator=g) * 1e-6,
+        torch.randn(64, 4, generator=g) * 1e4,
+        torch.randint(-2, 3, (64, 4), generator=g).float() * 0.25,
+        torch.randn(1, 4, generator=g).expand(64, 4),
+        torch.randn(2, 4, generator=g).repeat(32, 1),
+        torch.full((64, 4), (126.5 - pm.centre) * pm.unit),
+        torch.randint(-1, 2, (64, 4), generator=g).float() * pm.unit,
+        tail,
+        hits,
+        torch.randn(64, 4, generator=g) * 1e16,  # Exceeds X_LIMIT without overflowing FP32 costs.
+    ])
+
+
+def test_t2_stress_boundaries():
+    pm = CodeChoice("t2", effort="keep2048", kernel="auto", snapshot="1.0").pm
+    x = _t2_tie_and_retry_tiles(pm)
+    assert x.shape[0] % 2 and x.shape[1:] == (64, 4)
+    assert x[:-1].abs().max() < 1e15 < x[-1].abs().max()
+    assert torch.isfinite(x.square().sum((1, 2))).all()
+    assert (x[7] < x[5]).all() and (x[5] < x[6]).all()
+    assert torch.equal(x[12, 1:], x[12, :-1]) and torch.equal(x[13, 2:], x[13, :-2])
+
+
+@pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
+def test_cuda_t2_keep2048_mixed_retries_and_ties():
+    """Check states-only encoding against pmfast32, including persistent tile reuse."""
+    pm = CodeChoice("t2", effort="keep2048", kernel="auto", snapshot="1.0").pm
+    x = _t2_tie_and_retry_tiles(pm).cuda()
+    assert pm.pass_kernel(device=x.device) == "pmfast32"
+    fast, ref = _encode_pair(pm, x)
+    assert torch.equal(fast, ref) and pm.check_tailbiting(fast)
+    ext = build.load("hx_syav_fused")
+    args = (pm.kS, pm.keep, pm.C0, pm.C1, pm.fv, pm.centre, pm.unit)
+    sm = torch.cuda.get_device_properties(x.device).multi_processor_count
+    # Make the final tile a retry even beyond three resident blocks per SM.
+    waves = 2 * (3 * sm // (2 * len(x)) + 1) + 1
+    for batch, expected in ((x[:1], ref[:1]), (x[:7], ref[:7]),
+                            (x.repeat(waves, 1, 1), ref.repeat(waves, 1))):
+        states, status = ext.encode_tiles(batch, *args)
+        assert status.tolist() == [0] * len(batch)
+        assert torch.equal(states, expected) and pm.check_tailbiting(states)
+    for n in (8, 32):
+        short, expected = _encode_pair(pm, x[:, :n].contiguous())
+        assert torch.equal(short, expected) and pm.check_tailbiting(short)
+    for keep in (1025, 1536, 2047):
+        other = CodeChoice("t2", effort=f"keep{keep}", kernel="auto", snapshot="1.0").pm
+        general, expected = _encode_pair(other, x[:3])
+        assert torch.equal(general, expected) and other.check_tailbiting(general)
+
+    # Nonfinite input and finite cost overflow have distinct per-tile and
+    # accumulated error codes. Neither may contaminate neighboring retry tiles.
+    bad = x.clone()
+    bad[1:5, 5, 1] = x.new_tensor([math.nan, math.inf, -math.inf, 1e25])
+    states, status = ext.encode_tiles(bad, *args)
+    assert status[1:4].tolist() == [-999999] * 3
+    assert -64 <= status[4].item() < 0
+    valid = [0, *range(5, len(x))]
+    assert status[valid].tolist() == [0] * len(valid)
+    assert torch.equal(states[valid], ref[valid])
+    acc = x.new_zeros(1, dtype=torch.int32)
+    states, _ = ext.encode_tiles(bad, *args, None, acc)
+    assert acc.item() == 3 and torch.equal(states[valid], ref[valid])
