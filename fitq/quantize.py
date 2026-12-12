@@ -74,6 +74,9 @@ DEFAULT_MOE_BASE_CALIB_ROWS = 128
 MAX_AUTO_MOE_COVERAGE_ROWS = 2048
 
 
+DEFAULT_PACK_MODE = "single-doc"
+
+
 def _resolve_default_calib() -> tuple[str, bool]:
     """Return ``(spec, is_bundled)`` for default calibration text."""
     return text_ingest.default_calib_source()
@@ -559,7 +562,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     expert_source = str(getattr(a, "expert_source", "auto") or "auto").strip().lower()
     if expert_source not in ("auto", "mmap", "copy"):
         raise QuantizeError(f"--expert-source must be one of ('auto', 'mmap', 'copy'), got {expert_source!r}")
-    pack_mode = str(getattr(a, "pack_mode", "pack") or "pack").strip().lower()
+    pack_mode = str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE).strip().lower()
     if pack_mode not in ("pack", "single-doc"):
         raise QuantizeError(f"--pack-mode must be 'pack' or 'single-doc', got {pack_mode!r}")
     stream_wave_size = str(getattr(a, "stream_wave_size", "auto") or "auto").strip()
@@ -1120,9 +1123,10 @@ def parser() -> argparse.ArgumentParser:
                         help="Sequence length per packed calibration row: integer >= 16 (default: 2048) or opt-in 'auto' (>= 4096 on sparse-indexer models)")
     g_exec.add_argument("--domain-weights", default=None, metavar="CAT=W,...",
                         help="Optional category weights for plain text ingestion (e.g. code=0.6,chat=0.4)")
-    g_exec.add_argument("--pack-mode", default="pack", choices=("pack", "single-doc"),
-                        help="Calibration row packing mode: pack (default — standard fixed-length packing) "
-                             "or single-doc (opt-in 1 doc/row with right-padding & exact valid_mask)")
+    g_exec.add_argument("--pack-mode", default=DEFAULT_PACK_MODE, choices=("pack", "single-doc"),
+                        help="Calibration row packing mode: single-doc (default — 1 doc/row with right-padding & "
+                             "exact valid_mask, zero cross-document seams) or pack (opt-in fixed-length concatenation "
+                             "for faster runs)")
     g_exec.add_argument("--no-stitch", action="store_true",
                         help="Refuse to concatenate short documents across row boundaries during text ingestion "
                              "(recommended for hybrid linear-attention/SSM models)")
@@ -1180,7 +1184,7 @@ def _run_ingest_stage(stage: dict) -> int:
             extra_coverage_rows=cfg["extra_coverage_rows"],
             seq_len=cfg["seq_len"],
             domain_weights=cfg["domain_weights"],
-            pack_mode=str(cfg.get("pack_mode", "pack")),
+            pack_mode=str(cfg.get("pack_mode", DEFAULT_PACK_MODE)),
             no_stitch=bool(cfg.get("no_stitch", False)),
             pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),
             trust_remote_code=bool(cfg.get("trust_remote_code", False)),
@@ -1451,7 +1455,7 @@ def main(argv: list[str] | None = None) -> int:
             smi_gpus=_query_nvidia_smi_gpus(),
             expert_source=str(getattr(a, "expert_source", "auto") or "auto"),
             offload_experts=str(getattr(a, "offload_experts", "auto") or "auto"),
-            pack_mode=str(getattr(a, "pack_mode", "pack") or "pack"),
+            pack_mode=str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE),
             stream_wave_size=str(getattr(a, "stream_wave_size", "auto") or "auto"),
             clean_shard=str(getattr(a, "clean_shard", "auto") or "auto"),
         ),

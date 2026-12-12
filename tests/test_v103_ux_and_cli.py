@@ -102,18 +102,18 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     mdir = _make_header_llama(tmp_path / "m")
     out = tmp_path / "out"
 
-    # Default --pack-mode is pack on fitq quantize; single-doc is opt-in
+    # Default --pack-mode is single-doc on fitq quantize; pack is opt-in for fast runs
     a_def = fq_quantize.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--dry-run"])
     plan_def = fq_quantize.build_plan(a_def)
     ing_def = next(s for s in plan_def["stages"] if s["name"] == "ingest")
-    assert ing_def["config"]["pack_mode"] == "pack"
+    assert ing_def["config"]["pack_mode"] == "single-doc"
 
-    a_sd = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--pack-mode", "single-doc", "--dry-run",
+    a_pk = fq_quantize.parser().parse_args([
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--pack-mode", "pack", "--dry-run",
     ])
-    plan_sd = fq_quantize.build_plan(a_sd)
-    ing_sd = next(s for s in plan_sd["stages"] if s["name"] == "ingest")
-    assert ing_sd["config"]["pack_mode"] == "single-doc"
+    plan_pk = fq_quantize.build_plan(a_pk)
+    ing_pk = next(s for s in plan_pk["stages"] if s["name"] == "ingest")
+    assert ing_pk["config"]["pack_mode"] == "pack"
 
     # Ephemeral execution knobs (--expert-source, --stream-wave-size, --clean-shard off) wire cleanly
     # and preserve identical plan_signature for safe crash-resume!

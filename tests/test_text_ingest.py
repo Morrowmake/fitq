@@ -429,6 +429,7 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
             "extra_coverage_rows": 0,
             "seq_len": 32,
             "domain_weights": None,
+            "pack_mode": "pack",
             "no_stitch": False,
             "trust_remote_code": False,
         }
