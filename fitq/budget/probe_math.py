@@ -1980,13 +1980,57 @@ def _default_ple_cache_bytes(avail_bytes: int, num_shards: int) -> int | None:
     return min(8 << 30, max(512 << 20, avail // (20 * n)))
 
 
-def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int, *, extra_per_shard_bytes: int = 0) -> int:
-    """Size per-shard sensitivity stream RAM cache from cgroup-aware available host RAM."""
-    n, avail, extra = max(1, int(num_shards)), max(0, int(avail_bytes)), max(0, int(extra_per_shard_bytes))
+def _is_tmpfs_path(path: Path | None) -> bool:
+    """Return True if ``path`` resides on a RAM-backed tmpfs/ramfs mount (e.g. ``/dev/shm``)."""
+    if path is None:
+        return False
+    p_str = os.path.abspath(str(path))
+    best_mp, best_fs = "", ""
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8", errors="ignore") as f:
+            for ln in f:
+                parts = ln.split()
+                if len(parts) < 3:
+                    continue
+                mp, fs = parts[1].replace("\\040", " "), parts[2]
+                if p_str == mp or p_str.startswith(mp.rstrip("/") + "/"):
+                    if len(mp) > len(best_mp):
+                        best_mp, best_fs = mp, fs
+    except OSError:
+        return p_str == "/dev/shm" or p_str.startswith("/dev/shm/")
+    return best_fs in ("tmpfs", "ramfs", "devtmpfs")
+
+
+def _shm_dir_bytes(path: Path | None, *, fallback_bytes: int = 0) -> int:
+    """Return RAM bytes held by a tmpfs/``/dev/shm`` clean-cache directory (``0`` on disk)."""
+    if not _is_tmpfs_path(path):
+        return 0
+    assert path is not None
+    total = 0
+    try:
+        if path.is_dir():
+            for child in path.iterdir():
+                if child.is_file():
+                    total += int(child.stat().st_size)
+    except OSError:
+        pass
+    return total if total > 0 else max(0, int(fallback_bytes))
+
+
+def _default_stream_ram_cap_bytes(
+    avail_bytes: int, num_shards: int, *, extra_per_shard_bytes: int = 0, shm_cache_bytes: int = 0,
+) -> int:
+    """Size per-shard sensitivity stream RAM cache from cgroup-aware available host RAM.
+
+    Subtracts ``shm_cache_bytes`` (RAM-backed ``/dev/shm`` clean-cache footprint charged to
+    the same cgroup ``shmem``) before applying the 60% / headroom aggregate cap.
+    """
+    n, extra = max(1, int(num_shards)), max(0, int(extra_per_shard_bytes))
+    eff_avail = max(0, int(avail_bytes) - max(0, int(shm_cache_bytes)))
     headroom = (8 << 30) + ((10 << 30) + extra) * n
-    agg_cap = min(int(avail * 0.60), max(0, avail - headroom))
-    if agg_cap == 0 and avail > 0:
-        agg_cap = int(avail * 0.25)
+    agg_cap = min(int(eff_avail * 0.60), max(0, eff_avail - headroom))
+    if agg_cap == 0 and eff_avail > 0:
+        agg_cap = int(eff_avail * 0.25)
     return max(256 << 20, agg_cap // n)
 
 

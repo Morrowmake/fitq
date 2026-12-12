@@ -79,6 +79,7 @@ from fitq.budget.probe_math import (
     _role_group_of_unit,
     _rotated_standin,
     _rotated_standin_2d,
+    _shm_dir_bytes,
     _rotated_standin_3d,
     _rotated_standin_clipped,
     _rotated_standin_detail,
@@ -836,8 +837,10 @@ def run_auto_sensitivity(
             except ValueError as e:
                 raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
         else:
+            est_shm = ((len(sched) + 1) * B * S * int(getattr(arch, "D", 0) or 0) * 4) if write_clean_cache else 0
+            shm_cache_b = _shm_dir_bytes(cache_path, fallback_bytes=est_shm)
             stream_ram_cap_bytes = _default_stream_ram_cap_bytes(
-                avail_host_ram, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_ram,
+                avail_host_ram, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_ram, shm_cache_bytes=shm_cache_b,
             )
 
         def _ple_ctx(layers_seq, *tok_ids_list: torch.Tensor):

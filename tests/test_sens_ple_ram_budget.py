@@ -182,4 +182,43 @@ def test_rotated_standin_wr_contiguous_before_std(monkeypatch) -> None:
     assert seen_contig and all(seen_contig)
 
 
+def test_stream_ram_cap_subtracts_shm_clean_cache_and_bounds_wave_size(tmp_path, monkeypatch) -> None:
+    """/dev/shm clean_cache shares cgroup memory (anon + shmem) and must be subtracted before wave sizing."""
+    cgroup_cap = 198 << 30
+    shm_cache = 52 << 30
+    extra = 3 << 30
+
+    cap_no_shm = probe_math._default_stream_ram_cap_bytes(cgroup_cap, 4, extra_per_shard_bytes=extra)
+    cap_with_shm = probe_math._default_stream_ram_cap_bytes(
+        cgroup_cap, 4, extra_per_shard_bytes=extra, shm_cache_bytes=shm_cache,
+    )
+    assert cap_with_shm < cap_no_shm
+    # Total aggregate stream budget + /dev/shm cache + 4*extra + base headroom must fit inside cgroup_cap!
+    assert (4 * cap_with_shm + shm_cache + 4 * extra) < cgroup_cap
+    # Under single-doc scaled slot size (~1.27 GiB), wave size shrinks cleanly to prevent cgroup OOM
+    slot_b = int(1.27 * (1 << 30))
+    w_no_shm = probe_math.resolve_stream_wave_size(
+        "auto", stream_ram_cap_bytes=cap_no_shm * 4, slot_bytes=slot_b,
+        est_live_slots_per_stream=1, total_streams=48, has_history=False, num_shards=4,
+    )
+    w_with_shm = probe_math.resolve_stream_wave_size(
+        "auto", stream_ram_cap_bytes=cap_with_shm * 4, slot_bytes=slot_b,
+        est_live_slots_per_stream=1, total_streams=48, has_history=False, num_shards=4,
+    )
+    assert w_with_shm < w_no_shm
+    assert (4 * w_with_shm * slot_b + shm_cache) < int(cgroup_cap * 0.85)
+
+    # _shm_dir_bytes returns 0 on non-tmpfs paths, exact sum on populated tmpfs, and fallback when empty
+    (tmp_path / "h000.bin").write_bytes(b"\x00" * 4096)
+    (tmp_path / "h001.bin").write_bytes(b"\x00" * 2048)
+    monkeypatch.setattr(probe_math, "_is_tmpfs_path", lambda _p: False)
+    assert probe_math._shm_dir_bytes(tmp_path, fallback_bytes=99999) == 0
+    monkeypatch.setattr(probe_math, "_is_tmpfs_path", lambda _p: True)
+    assert probe_math._shm_dir_bytes(tmp_path, fallback_bytes=99999) == 6144
+    empty_dir = tmp_path / "empty_shm"
+    empty_dir.mkdir()
+    assert probe_math._shm_dir_bytes(empty_dir, fallback_bytes=99999) == 99999
+
+
+
 
