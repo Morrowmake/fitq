@@ -158,6 +158,29 @@ def test_cuda_encode_tiles_ldlq_all_7_codes_strided_and_retry_exact():
 
 
 @needs_sm80
+@pytest.mark.parametrize("name,keep", [("t2", 2048), ("t3", 128)])
+def test_cuda_syav_ldlq_matches_pmfast32(name, keep, monkeypatch):
+    """Check fused states, scaled decode and residuals above the SM12x dispatch boundary."""
+    pm = CodeChoice(name, effort=f"keep{keep}", snapshot="1.0").pm
+    B = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count + 1
+    g = torch.Generator().manual_seed(keep)
+    X = torch.randn(B * 16, 16, generator=g).cuda()
+    scales = (torch.rand(B * 16, generator=g) + 0.5).cuda()
+    dec, diff = torch.empty_like(X), torch.empty_like(X)
+    assert pm.ldlq_fused_ok(X, keep)
+    # A spot-check fallback could replace the outputs under test.
+    monkeypatch.setattr(pmvit, "SPOT_CALLS", 0)
+    monkeypatch.setattr(pmvit, "SPOT_EVERY", 0)
+    states = pm.encode_ldlq_fused(X, scales, out_dec=dec, diff_out=diff)
+    monkeypatch.setattr(pmvit, "SYAV_FUSED_KERNEL", False)
+    ref = pm.encode((X / scales[:, None]).reshape(B, 64, 4), True)
+    ref_dec = pm.decode(ref).reshape_as(X) * scales[:, None]
+    assert torch.equal(states, ref)
+    assert torch.equal(dec, ref_dec)
+    assert torch.equal(diff, X - ref_dec)
+
+
+@needs_sm80
 def test_cuda_onesided_and_twosided_ldlq_0bit_parity(monkeypatch):
     """Full one-sided (ldlq, ldlq_multi) and two-sided (row-major & col-major, dense & block-diag Hop)
     LDLQ runs with T1 fused kernel produce 0-bit identical Q, states, and scales vs unfused reference."""
