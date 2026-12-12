@@ -89,6 +89,64 @@ EXACT_PINNED_ROLES: frozenset[str] = frozenset({
     "table_const",
 })
 PLAIN8_PINNED_ROLES: frozenset[str] = frozenset({"mixer", "ple_proj", "indexer"})
+CONSTRAINABLE_ROLES: tuple[str, ...] = ("experts", "mlp", "attn", "linear_attn", "shared", "lm_head")
+
+
+def parse_role_widths(
+    specs: list[str] | tuple[str, ...] | dict[str, tuple[str, ...] | list[str]] | None,
+) -> dict[str, tuple[str, ...]]:
+    """Parse and validate per-role allowed-width constraints (``ROLE=W1,W2,...`` or mapping).
+
+    Returns canonical ``{role: tuple_in_WIDTH_ORDER}``. Refuses unknown roles, pinned roles,
+    empty width sets, and unknown width spellings loudly via ``ValueError``.
+    """
+    if not specs:
+        return {}
+    raw_items: list[tuple[str, list[str]]] = []
+    if isinstance(specs, dict):
+        for k, v in specs.items():
+            role = str(k).strip().lower()
+            toks = [str(t).strip() for t in v if str(t).strip()] if isinstance(v, (list, tuple, set)) else [
+                t.strip() for t in str(v).split(",") if t.strip()
+            ]
+            raw_items.append((role, toks))
+    else:
+        for spec in specs:
+            s = str(spec).strip()
+            if "=" not in s:
+                raise ValueError(
+                    f"--role-widths {spec!r}: expected ROLE=W1,W2,... (e.g. experts=4,t6 or attn=8)"
+                )
+            role_s, widths_s = s.split("=", 1)
+            role = role_s.strip().lower()
+            toks = [t.strip() for t in widths_s.split(",") if t.strip()]
+            raw_items.append((role, toks))
+
+    out: dict[str, tuple[str, ...]] = {}
+    for role, toks in raw_items:
+        if role in PLAIN8_PINNED_ROLES or role in EXACT_PINNED_ROLES:
+            raise ValueError(f"--role-widths: role {role!r} is pinned by contract and cannot be overridden")
+        if role not in CONSTRAINABLE_ROLES:
+            raise ValueError(
+                f"--role-widths: unknown role {role!r}; expected one of {', '.join(CONSTRAINABLE_ROLES)}"
+            )
+        if not toks:
+            raise ValueError(f"--role-widths: role {role!r} must specify at least one width")
+        parsed_set: set[str] = set()
+        for tok in toks:
+            canon = SENS_WIDTH_ALIAS.get(tok.lower())
+            if canon is None:
+                raise ValueError(
+                    f"--role-widths: unknown width {tok!r} for role {role!r}; "
+                    f"expected values from {', '.join(WIDTH_ORDER)}"
+                )
+            if role == "lm_head" and canon not in HEAD_SENSITIVITY_ALLOWED:
+                raise ValueError(
+                    f"--role-widths: lm_head only supports widths in {HEAD_SENSITIVITY_ALLOWED}, got {tok!r}"
+                )
+            parsed_set.add(canon)
+        out[role] = tuple(w for w in WIDTH_ORDER if w in parsed_set)
+    return out
 
 # Universal --protect defaults (used whenever a model settings file has protect=None so tiny-exact
 # ALWAYS protects tiny every-token bottlenecks on ALL architectures, including generic HF fallback).
@@ -136,11 +194,13 @@ def allowed_widths_for_unit(
     cap_level: int = 0,
     floor_relax: int = 0,
     end_floor_relax: int = 0,
+    role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Return allowed Option-2 widthmap spellings for one allocation unit.
 
     Policies enforced:
       - ``mixer`` / ``ple_proj``: pinned to ``("8",)`` (plain8 engine-fused readout contract).
+      - Explicit ``role_widths`` constraints (when supplied for ``role``): strictly enforced.
       - ``lm_head``: ``("t6", "8")`` in sensitivity mode; ``("8",)`` in fast mode.
       - Dense ``attn`` / ``linear_attn``: unlocked ``3.5..8`` (relaxes only when ``floor_relax > 0``).
       - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``4..8``, or ``4..t6`` under ``prefer_speed``
@@ -150,6 +210,8 @@ def allowed_widths_for_unit(
     """
     if role in PLAIN8_PINNED_ROLES:
         return ("8",)
+    if role_widths and role in role_widths:
+        return tuple(role_widths[role])
     if role == "lm_head":
         return HEAD_SENSITIVITY_ALLOWED if alloc == "sensitivity" else ("8",)
 

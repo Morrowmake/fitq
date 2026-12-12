@@ -1264,6 +1264,7 @@ def _evaluate_per_expert_option(
     max_weight: float = 0.7,
     beta: float = 0.5,
     usage_res: tuple[list[float], list[float]] | None = None,
+    allowed_widths: tuple[str, ...] | None = None,
 ) -> dict | None:
     """Solve & price a per-expert MoE option at mean width ``layer_width``.
 
@@ -1332,6 +1333,8 @@ def _evaluate_per_expert_option(
         w for w in _PEREXPERT_CAND_WIDTHS
         if min_bits - 1e-9 <= WIDTH_BITS[w] <= max_bits + 1e-9
     ]
+    if allowed_widths:
+        cands = [w for w in cands if w in allowed_widths]
     if (
         len(cands) <= 1
         or target_mean <= WIDTH_BITS[cands[0]] + 1e-9
@@ -1432,6 +1435,7 @@ def _allowed_for_unit(
     alloc: str = "fast",
     floor_relax: int = 0,
     end_floor_relax: int = 0,
+    role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Delegate allowed Option-2 widths to canonical ``fitq.budget.rules.allowed_widths_for_unit``."""
     return rules.allowed_widths_for_unit(
@@ -1444,6 +1448,7 @@ def _allowed_for_unit(
         cap_level=cap_level,
         floor_relax=floor_relax,
         end_floor_relax=end_floor_relax,
+        role_widths=role_widths,
     )
 
 
@@ -1458,8 +1463,13 @@ def generate(
     model_settings: str | None = None, quality: str = "max", per_expert: bool | None = None,
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
     per_expert_combine: str = "max", allow_lowbit: bool = True,
+    role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 Option-2 mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
+    try:
+        eff_role_widths = rules.parse_role_widths(role_widths)
+    except ValueError as e:
+        raise AutoMapError(str(e)) from None
     if sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits)) != 1:
         raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
@@ -1515,6 +1525,22 @@ def generate(
     # M4: Under --bpw mode, keep lm_head outside the trunk byte budget so head savings never distort trunk bpw!
     # Under --target-gb / --vram, lm_head competes directly inside the DP so head savings spill into trunk.
     head_in_dp = bool(head_in_solver and lm_head_unit is not None and bpw is None)
+    pinned_head_w: str | None = None
+    if "lm_head" in eff_role_widths and not head_in_dp:
+        if lm_head_unit is None:
+            raise AutoMapError("--role-widths lm_head=... requested, but model has no lm_head allocation unit")
+        lm_ws = eff_role_widths["lm_head"]
+        if len(lm_ws) != 1:
+            raise AutoMapError(
+                "--role-widths lm_head with multiple choices requires --target-gb or --vram with --quality max/--sensitivity; "
+                f"pass a single width (e.g. lm_head=t6 or lm_head=8) to pin lm_head explicitly (got {','.join(lm_ws)})"
+            )
+        pinned_head_w = lm_ws[0]
+        if pinned_head_w != "8" and (lm_head_unit.out_rows % 16 != 0 or lm_head_unit.in_dim % 16 != 0):
+            raise AutoMapError(
+                f"--role-widths lm_head={pinned_head_w}: lm_head shape ({lm_head_unit.out_rows}, {lm_head_unit.in_dim}) "
+                "is not 16-aligned for packed storage"
+            )
     solve_units: list[AllocUnit] = list(trunk_units) + ([lm_head_unit] if head_in_dp else [])
     all_priced_units: list[AllocUnit] = list(trunk_units) + ([lm_head_unit] if (head_in_solver and lm_head_unit is not None) else [])
 
@@ -1524,7 +1550,12 @@ def generate(
     emb_delta_bytes = emb_selected_bytes - emb_default_bytes
     fixed_text_non_head: float = info["fixed_text_non_head_bytes"] + emb_delta_bytes
     lm_head_plain8_bytes: float = info["lm_head_bytes_plain8"]
-    fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_plain8_bytes)
+    lm_head_fixed_bytes: float = (
+        lm_head_unit.storage_bytes(pinned_head_w)
+        if (pinned_head_w is not None and lm_head_unit is not None)
+        else lm_head_plain8_bytes
+    )
+    fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_fixed_bytes)
     replicated_text_bytes: float = info["replicated_text_vram_bytes"] + emb_delta_bytes
     tbl_bytes_map = info.get("table_bytes_by_mode")
     if tbl_bytes_map is not None:
@@ -1549,12 +1580,21 @@ def generate(
     def _hard_min_w(u: AllocUnit) -> str:
         if u.role in rules.PLAIN8_PINNED_ROLES:
             return "8"
+        if u.role in eff_role_widths:
+            return eff_role_widths[u.role][0]
         if u.role == "lm_head":
             return "t6" if head_in_solver else "8"
         return "2"
 
+    def _hard_max_w(u: AllocUnit) -> str:
+        if u.role in rules.PLAIN8_PINNED_ROLES:
+            return "8"
+        if u.role in eff_role_widths:
+            return eff_role_widths[u.role][-1]
+        return "8"
+
     min_solve_storage = sum(u.storage_bytes(_hard_min_w(u)) for u in solve_units)
-    max_solve_storage = sum(u.storage_bytes("8") for u in solve_units)
+    max_solve_storage = sum(u.storage_bytes(_hard_max_w(u)) for u in solve_units)
     trunk_scale_total = sum(u.scale_bytes for u in trunk_units)
 
     end_floor_relax = 0
@@ -1591,6 +1631,16 @@ def generate(
 
         solver_name = "uniform_bits"
     else:
+        def _allowed_for_unit_bound(
+            u: AllocUnit, is_moe_b: bool, prefer_speed_b: bool, cap_level_b: int = 0, *,
+            n_layers: int = 1, alloc: str = "fast", floor_relax: int = 0, end_floor_relax: int = 0,
+        ) -> tuple[str, ...]:
+            return _allowed_for_unit(
+                u, is_moe_b, prefer_speed_b, cap_level_b,
+                n_layers=n_layers, alloc=alloc, floor_relax=floor_relax,
+                end_floor_relax=end_floor_relax, role_widths=eff_role_widths,
+            )
+
         solver_name = "dp_knapsack"
         budget_res = resolve_targeting_budget(
             info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb, vram_gib=vram_gib,
@@ -1602,8 +1652,8 @@ def generate(
             fixed_text_bytes=fixed_text_bytes, replicated_text_bytes=replicated_text_bytes,
             vis_disk_bytes=vis_disk_bytes, vis_vram_bytes=vis_vram_bytes,
             min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
-            lm_head_plain8_bytes=lm_head_plain8_bytes, head_in_dp=head_in_dp,
-            allowed_fn=_allowed_for_unit, error_cls=AutoMapError,
+            lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
+            allowed_fn=_allowed_for_unit_bound, error_cls=AutoMapError,
         )
         target_bpw, target_solve_bytes = budget_res["target_bpw"], budget_res["target_solve_bytes"]
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
@@ -1617,7 +1667,7 @@ def generate(
         if sens_curves is not None:
             ratios: list[float] = []
             for u in all_priced_units:
-                u_al = allowed.get(u.uid) or _allowed_for_unit(
+                u_al = allowed.get(u.uid) or _allowed_for_unit_bound(
                     u, is_moe, prefer_speed, cap_level,
                     n_layers=n_layers, alloc=alloc, floor_relax=floor_relax, end_floor_relax=end_floor_relax,
                 )
@@ -1673,6 +1723,7 @@ def generate(
                         prefer_speed=prefer_speed, allow_lowbit=eff_pe_allow_lowbit,
                         combine=per_expert_combine, max_weight=per_expert_max_weight,
                         beta=per_expert_beta, usage_res=u_res,
+                        allowed_widths=eff_role_widths.get("experts"),
                     )
 
                 for w in base_al:
@@ -1777,11 +1828,18 @@ def generate(
 
     cur_bytes = actual_solve_bytes
 
-    # Account for default lm_head when not inside solve_units (fast/unmeasured or --bpw mode)
-    if not head_in_dp and lm_head_plain8_bytes > 0.0:
-        read_1u += lm_head_plain8_bytes
-        read_8u += lm_head_plain8_bytes / 8.0
-        role_widths.setdefault("lm_head", Counter())[head_default_kind] += 1
+    # Account for default or explicitly pinned lm_head when not inside solve_units (fast/unmeasured or --bpw mode)
+    if not head_in_dp:
+        if pinned_head_w is not None and lm_head_unit is not None:
+            cname_h = WIDTH_CODE[pinned_head_w]
+            head_width = cname_h
+            read_1u += _active_read_bytes(lm_head_unit, pinned_head_w, 1, topk, n_experts)
+            read_8u += _active_read_bytes(lm_head_unit, pinned_head_w, 8, topk, n_experts)
+            role_widths.setdefault("lm_head", Counter())[cname_h] += 1
+        elif lm_head_plain8_bytes > 0.0:
+            read_1u += lm_head_plain8_bytes
+            read_8u += lm_head_plain8_bytes / 8.0
+            role_widths.setdefault("lm_head", Counter())[head_default_kind] += 1
 
     text_weights_bytes = fixed_text_bytes + cur_bytes
     predicted_disk_bytes = fixed_disk_bytes + cur_bytes
@@ -1847,6 +1905,7 @@ def generate(
         "active_read_gb_8u": round(read_8u / float(mem.GB), 6),
         "predicted_damage_proxy": round(total_damage, 6),
         "code_shares": code_shares, "role_widths": role_summary,
+        **({"role_width_constraints": {k: list(v) for k, v in sorted(eff_role_widths.items())}} if eff_role_widths else {}),
         "tp_safe": eff_tp_safe, "native_tp": native_tp,
         "serving_vram": serving_vram, "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
