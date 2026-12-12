@@ -3,13 +3,16 @@
 """Pure-math stand-in quantization, floor-cancelling 2-point curve fitting, and regime interpolation for auto_sensitivity."""
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import json
 import math
+import mmap
 import os
 from pathlib import Path
 import shutil
 from typing import Any, Callable
+import warnings
 
 import torch
 
@@ -118,7 +121,9 @@ def _rotated_standin_2d_multi(
         Wf = W2[r0:r1].float()
         Wr_in = Ui.fwd(Wf) if Ui is not None else Wf
         Uo_c = None if Uo is None else (Uo if (r0 == 0 and r1 == N) else RHT.from_signs(Uo.signs[r0:r1] < 0, b_out, device=dev))
-        Wr = Uo_c.fwd(Wr_in.T).T if Uo_c is not None else Wr_in
+        Wr = Uo_c.fwd(Wr_in.T).T.contiguous() if Uo_c is not None else Wr_in
+        if Uo_c is not None:
+            Wr_in = None
         norm_acc += Wf.pow(2).sum(dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None
@@ -232,7 +237,9 @@ def _rotated_standin_3d_multi(
         Wr_in = ((Wf * si[:, None, :]).reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) if use_rot_in else Wf
         so = _rht_signs_batched(Be, N, seed + e0 * 31 + 1, 31, dev) if use_rot_out else None
         Wr = (((Wr_in.transpose(-2, -1) * so[:, None, :]).reshape(Be, K, N // b_out, b_out) @ H_out)
-              .reshape(Be, K, N).transpose(-2, -1)) if use_rot_out else Wr_in
+              .reshape(Be, K, N).transpose(-2, -1).contiguous()) if use_rot_out else Wr_in
+        if use_rot_out:
+            Wr_in = None
         norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None
@@ -1476,7 +1483,8 @@ class _ReadOnlyCleanStore:
         entries = meta.get("entries") or {}
         self._disk = {idx: self._parse_entry(entries.get(str(idx)), f"entry {idx}") for idx in range(len(want_sig["schedule"]) + 1)}
         self._final_norm = self._parse_entry(meta.get("final_norm"), "final_norm entry")
-        self._views: dict[int | str, torch.Tensor] = {}
+        self._views: OrderedDict[int | str, torch.Tensor] = OrderedDict()
+        self._max_views = 4
         self.route_counts: dict[str, dict[str, list[int]]] | None = meta.get("route_counts")
         self.route_rows_used: int | None = int(meta["route_rows_used"]) if meta.get("route_rows_used") is not None else None
 
@@ -1496,14 +1504,22 @@ class _ReadOnlyCleanStore:
     def _view(self, key: int | str, meta: tuple[Path, tuple[int, ...], torch.dtype, int]) -> torch.Tensor:
         t = self._views.get(key)
         if t is not None:
+            self._views.move_to_end(key)
             return t
         fp, shape, dt, _row_b = meta
         numel = math.prod(shape) if shape else 0
         if numel == 0:
             t = torch.empty(shape, dtype=dt)
         else:
-            t = torch.from_file(str(fp), shared=False, size=numel, dtype=dt).reshape(shape)
+            # Read-only MAP_SHARED|PROT_READ mmap prevents COW private-RAM inflation on GPU H2D transfers.
+            with open(fp, "rb") as f:
+                mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                t = torch.frombuffer(mm, dtype=dt, count=numel).reshape(shape)
         self._views[key] = t
+        while len(self._views) > self._max_views:
+            self._views.popitem(last=False)
         return t
 
     def get_slice(self, idx: int, r0: int, r1: int) -> torch.Tensor:
@@ -1954,5 +1970,24 @@ def _resolve_sens_max_rows(
             per_dom_need = int(math.ceil(float(SENS_MIN_DOMAIN_SCORED_TOKENS) / max(64.0, min_dom_mean)))
             scaled = max(scaled, per_dom_need * n_doms)
     return min(eff_cap, max(req, scaled))
+
+
+def _default_ple_cache_bytes(avail_bytes: int, num_shards: int) -> int | None:
+    """Per-shard host PLE/n-gram lookup cache cap (``None`` honors explicit ``PLE_CACHE_BYTES`` env)."""
+    if os.environ.get("PLE_CACHE_BYTES", "").strip():
+        return None
+    n, avail = max(1, int(num_shards)), max(0, int(avail_bytes))
+    return min(8 << 30, max(512 << 20, avail // (20 * n)))
+
+
+def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int, *, extra_per_shard_bytes: int = 0) -> int:
+    """Size per-shard sensitivity stream RAM cache from cgroup-aware available host RAM."""
+    n, avail, extra = max(1, int(num_shards)), max(0, int(avail_bytes)), max(0, int(extra_per_shard_bytes))
+    headroom = (8 << 30) + ((10 << 30) + extra) * n
+    agg_cap = min(int(avail * 0.60), max(0, avail - headroom))
+    if agg_cap == 0 and avail > 0:
+        agg_cap = int(avail * 0.25)
+    return max(256 << 20, agg_cap // n)
+
 
 

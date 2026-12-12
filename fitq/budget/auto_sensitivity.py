@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import gc
 import hashlib
 import json
 import math
@@ -61,6 +62,8 @@ from fitq.budget.probe_math import (
     _combine_domain_curves,
     _curve_from_2pt,
     _curve_from_probe,
+    _default_ple_cache_bytes,
+    _default_stream_ram_cap_bytes,
     _empty_probe_state,
     _fadvise_dontneed,
     _interp_map_kl_by_regime,
@@ -475,6 +478,7 @@ def _accumulate_routed_energy_chunk(
 
 # ---------------------------------------------------------------------------------------------------- stores & memo
 def _free_mem(dev: torch.device, *, force: bool = False) -> None:
+    gc.collect()
     if not force and dev.type == "cuda" and torch.cuda.is_available():
         try:
             free_vram, total_vram = torch.cuda.mem_get_info(dev)
@@ -482,7 +486,7 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
                 return
         except Exception:
             pass
-    _runner_free_cuda_mem(dev)
+    _runner_free_cuda_mem(dev, collect_gc=False)
 
 
 def _qcache_reserve_gib(dev: torch.device | None = None) -> float:
@@ -638,23 +642,6 @@ class _AttnMemo:
         self._ready_apps.clear()
         self._bad_apps.clear()
         self._vram_used = 0
-
-
-def _default_stream_ram_cap_bytes(avail_bytes: int, num_shards: int) -> int:
-    """Size per-shard sensitivity stream RAM cache from cgroup-aware available host RAM.
-
-    Reserves OS headroom (8 GiB) plus per-shard non-stream working set (10 GiB/shard, covering
-    looped models with raw-weight caches) and caps aggregate stream RAM at 60% of available RAM
-    divided across ``num_shards``. Stays OOM-safe on tight or cgroup-capped hosts while avoiding
-    unnecessary SSD spill on high-RAM machines.
-    """
-    n = max(1, int(num_shards))
-    avail = max(0, int(avail_bytes))
-    headroom = (8 << 30) + (10 << 30) * n
-    agg_cap = min(int(avail * 0.60), max(0, avail - headroom))
-    if agg_cap == 0 and avail > 0:
-        agg_cap = int(avail * 0.25)
-    return max(256 << 20, agg_cap // n)
 
 
 # ---------------------------------------------------------------------------------------------------- main sweep
@@ -824,6 +811,20 @@ def run_auto_sensitivity(
         dom_to_idx, n_doms = {d: i for i, d in enumerate(domains)}, len(domains)
         routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
         re_counts_done_layers: set[int] = set()
+        eff_ram_shards = cs_num if clean_shard else num_shards
+        has_ple_cache = hasattr(arch, "ple_cache")
+        ple_cache_cap = _default_ple_cache_bytes(avail_host_ram, eff_ram_shards) if has_ple_cache else None
+        extra_per_shard_ram = 0
+        if has_ple_cache:
+            if ple_cache_cap is not None:
+                extra_per_shard_ram += int(ple_cache_cap)
+            else:
+                try:
+                    extra_per_shard_ram += max(0, int(os.environ.get("PLE_CACHE_BYTES", "0").strip()))
+                except ValueError:
+                    extra_per_shard_ram += 8 << 30
+        if is_moe and offload_experts != "never":
+            extra_per_shard_ram += min(4 << 30, max(0, int(getattr(arch, "moe_layer_bytes", 0)) or (3 << 30)))
         raw_env_cap = os.environ.get("FITQ_SENS_STREAM_RAM_CAP_BYTES")
         if raw_env_cap is not None and raw_env_cap.strip() != "":
             try:
@@ -831,10 +832,12 @@ def run_auto_sensitivity(
             except ValueError as e:
                 raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_RAM_CAP_BYTES={raw_env_cap!r}: expected non-negative integer bytes") from e
         else:
-            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(avail_host_ram, cs_num if clean_shard else num_shards)
+            stream_ram_cap_bytes = _default_stream_ram_cap_bytes(
+                avail_host_ram, eff_ram_shards, extra_per_shard_bytes=extra_per_shard_ram,
+            )
 
         def _ple_ctx(layers_seq, *tok_ids_list: torch.Tensor):
-            return _runner_ple_ctx(arch, layers_seq, *(tok_ids_list if tok_ids_list else (ids,)))
+            return _runner_ple_ctx(arch, layers_seq, *(tok_ids_list if tok_ids_list else (ids,)), max_bytes=ple_cache_cap)
 
         def _pack_input_chunk(hist_map, app_idx: int, r0: int, r1: int) -> torch.Tensor:
             def _sl(idx: int) -> torch.Tensor:
@@ -1054,8 +1057,8 @@ def run_auto_sensitivity(
         probes = {pt: _empty_probe_state(domains, group_names) for pt in probe_tags}
 
         spill_dir, hist_dir = out_path / f".sens_spill_s{shard_idx}", out_path / f".sens_hist_s{shard_idx}"
-        hist_ram_cap_bytes = max(2 << 30, stream_ram_cap_bytes // 2)
-        q_cache_cap_bytes = max(2 << 30, min(16 << 30, stream_ram_cap_bytes // 2))
+        hist_ram_cap_bytes = max(256 << 20, min(2 << 30, stream_ram_cap_bytes // 2) if stream_ram_cap_bytes < (4 << 30) else stream_ram_cap_bytes // 2)
+        q_cache_cap_bytes = max(256 << 20, min(16 << 30, stream_ram_cap_bytes // 2))
         streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
         t_sweep0 = time.monotonic()
         prog_tag = (f"clean {cs_idx}/{cs_num}" if clean_shard else "clean") if clean_only else (f"shard {shard_idx}/{num_shards}" if num_shards > 1 else "sweep")
