@@ -1035,11 +1035,14 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
             W, H, q, what = jobs[0]
             Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, inplace=job_inplace[0])]
         else:
+            from fitq.convert.trellis import _LockstepScales, _TileTrellisQuantizer
+
             cls = type(jobs[0][2])
+            kwargs = {"scale_cache": _LockstepScales()} if issubclass(cls, _TileTrellisQuantizer) else {}
             cap_of = {id(c.q): c for c in caps}
 
             def quantize_many(qs, wbs, cols):
-                outs = cls.quantize_many(qs, wbs, cols)
+                outs = cls.quantize_many(qs, wbs, cols, **kwargs)
                 for q, wb, col in zip(qs, wbs, cols):
                     cap_of[id(q)].record(wb, col)
                 return outs

@@ -137,6 +137,22 @@ class AsyncAmpGuard:
             self._all_fits_clean = True
 
 
+class _LockstepScales:
+    """One packed row-scale buffer for the current one-sided LDLQ batch."""
+
+    def __init__(self):
+        self.rows = ()
+        self.packed = None
+
+    def get(self, qs):
+        # fit_group replaces s and feedback never mutates it. Keep strong references
+        # so a refit or a change in live jobs always invalidates the packed buffer.
+        if len(qs) != len(self.rows) or any(q.s is not s for q, s in zip(qs, self.rows)):
+            self.rows = tuple(q.s for q in qs)
+            self.packed = torch.cat(self.rows, dim=0)
+        return self.packed
+
+
 class _TileTrellisQuantizer(Quantizer):
     """16 x 16 tiles (row-major flattened, n * V = 256) = one tail-biting trellis sequence each = one lane stream of
     the file; LDLQ block = 16 input columns; fp16 RMS scale per row (one group = the whole row).
@@ -246,7 +262,7 @@ class _TileTrellisQuantizer(Quantizer):
         return type(self).quantize_many([self], [Wb], [b0])[0]
 
     @classmethod
-    def quantize_many(cls, qs, Wbs, b0s):
+    def quantize_many(cls, qs, Wbs, b0s, *, scale_cache: _LockstepScales | None = None):
         """quantize() of blocks of several matrices (quantisers of this class = one code) in one encoder call over
         all their tiles: each tile is its own sequence, so every block gets the tiles quantize() alone gives it
         (lockstep one-sided LDLQ). Sets every quantiser's last_states (and last_diff when requested)."""
@@ -279,6 +295,12 @@ class _TileTrellisQuantizer(Quantizer):
                 for q, Wb in zip(qs, Wbs)
             )
         )
+        if len(qs) > 1 and scale_cache is None:
+            scale_cache = _LockstepScales()
+        if uniform:
+            B = len(qs)
+            m, c = Wbs[0].shape
+            Wb_b = torch.stack(Wbs, dim=0)
         fused_done = False
         if can_fused:
             if len(qs) == 1:
@@ -304,12 +326,9 @@ class _TileTrellisQuantizer(Quantizer):
                     res = [out_dec]
                     fused_done = True
             elif uniform:
-                B = len(qs)
-                m, c = Wbs[0].shape
-                Wb_b = torch.stack(Wbs, dim=0)
                 Wb_2d = Wb_b.view(B * m, c)
                 if code.ldlq_fused_ok(Wb_2d):
-                    s_b = torch.stack([q.s for q in qs], dim=0).view(B * m)
+                    s_b = scale_cache.get(qs).view(B * m)
                     out_b = torch.empty_like(Wb_b)
                     diff_b = torch.empty_like(Wb_b) if any(want_diffs) else None
                     with packing_timer(Wb_b.device):
@@ -330,7 +349,7 @@ class _TileTrellisQuantizer(Quantizer):
             else:
                 Wb_cat = torch.cat(Wbs, dim=0)
                 if code.ldlq_fused_ok(Wb_cat):
-                    s_cat = torch.cat([q.s for q in qs], dim=0).view(-1)
+                    s_cat = scale_cache.get(qs).view(-1)
                     out_cat = torch.empty_like(Wb_cat)
                     diff_cat = torch.empty_like(Wb_cat) if any(want_diffs) else None
                     with packing_timer(Wb_cat.device):
@@ -348,10 +367,7 @@ class _TileTrellisQuantizer(Quantizer):
 
         if not fused_done:
             if uniform:
-                B = len(qs)
-                m, c = Wbs[0].shape
-                Wb_b = torch.stack(Wbs, dim=0)
-                s_b = torch.stack([q.s for q in qs], dim=0)
+                s_b = scale_cache.get(qs).view(B, *qs[0].s.shape)
                 t_per = (m // tr) * (c // tc)
                 X = (
                     (Wb_b / s_b)

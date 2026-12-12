@@ -238,9 +238,9 @@ def test_codechoice_value_equality_grouping_and_planted_fault_red(monkeypatch):
     orig_qm = _TileTrellisQuantizer.quantize_many
     calls: list[int] = []
 
-    def spy_qm(cls, qs, Wbs, b0s):
+    def spy_qm(cls, qs, Wbs, b0s, **kwargs):
         calls.append(len(qs))
-        return orig_qm.__func__(cls, qs, Wbs, b0s)
+        return orig_qm.__func__(cls, qs, Wbs, b0s, **kwargs)
 
     monkeypatch.setattr(_TileTrellisQuantizer, "quantize_many", classmethod(spy_qm))
 
