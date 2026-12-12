@@ -214,6 +214,7 @@ def plan_signature(plan: dict) -> str:
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
         **({"embedding": plan.get("embedding")} if plan.get("embedding", "int8row") != "int8row" else {}),
+        **({"table": plan.get("table")} if plan.get("table", rules.TABLE_DEFAULT) != rules.TABLE_DEFAULT else {}),
         "tp_safe": plan.get("tp_safe"),
         "gpus": plan.get("gpus") or [],
         "sizing": plan.get("sizing"),
@@ -916,7 +917,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if is_moe and not is_looped:
         conv_argv.append("--capture-spill")
     if info.get("has_table"):
-        conv_argv += ["--table", rules.TABLE_DEFAULT]
+        conv_argv += ["--table", opts["table"]]
     if opts["model_settings"]:
         conv_argv += ["--model-settings", opts["model_settings"]]
     if eff_coverage is not None:
@@ -1014,7 +1015,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "moe": is_moe, "looped": is_looped, "total_params": total_params, "quality": quality,
         "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": opts["probe_pair"],
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"], "vision": opts["vision"],
-        "mtp": opts["mtp"], "embedding": opts["embedding"], "tp_safe": opts["tp_safe"], "gpus": gpus,
+        "mtp": opts["mtp"], "embedding": opts["embedding"], "table": opts["table"], "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": "1.0", "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         "stages": stages,
