@@ -24,10 +24,18 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#if defined(__HIP_PLATFORM_AMD__) && \
+    ((defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || defined(__GFX9__) || \
+     defined(__GFX8__) || defined(__GFX7__))
+#error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
+#endif
+
 #ifdef __HIP_PLATFORM_AMD__
 #define WARP_MASK 0xFFFFFFFFull
+#define WARP_MASK_LO16 0x0000FFFFull
 #else
 #define WARP_MASK 0xFFFFFFFFu
+#define WARP_MASK_LO16 0x0000FFFFu
 #endif
 #include <map>
 #include <mutex>
@@ -289,17 +297,6 @@ struct A32 {
   int mb4;
 };
 
-// Cost type: fp32 weight-domain (default, FastConvert's arithmetic, bit-identical) or, with PMF_INT (opt-in, NOT
-// bit-identical), pmfast.cu's u8-domain int32 cost 32 sum q^2 - sum Y q (Y = rint(64 y), y = x / unit + centre),
-// renormalised by the beam minimum each step.
-#ifdef PMF_INT
-typedef int cost_t;
-#define CINF 0x7FFFFFFF
-__device__ __forceinline__ uint32_t ckey(int c) { return (uint32_t)c ^ 0x80000000u; }
-__device__ __forceinline__ int kcost(uint32_t k) { return (int)(k ^ 0x80000000u); }
-__device__ __forceinline__ int cfrom(uint32_t b) { return (int)b; }
-__device__ __forceinline__ int cmin(int a, int b) { return min(a, b); }
-__device__ __forceinline__ float cdiff(int a, int b) { return (float)(a - b); }
 #ifdef __HIP_PLATFORM_AMD__
 __device__ __forceinline__ unsigned fitq_dp4a_uu(uint32_t a, uint32_t b, unsigned c) {
   unsigned d = c;
@@ -314,6 +311,18 @@ __device__ __forceinline__ unsigned fitq_dp4a_uu(uint32_t a, uint32_t b, unsigne
   return __dp4a(a, b, c);
 }
 #endif
+
+// Cost type: fp32 weight-domain (default, FastConvert's arithmetic, bit-identical) or, with PMF_INT (opt-in, NOT
+// bit-identical), pmfast.cu's u8-domain int32 cost 32 sum q^2 - sum Y q (Y = rint(64 y), y = x / unit + centre),
+// renormalised by the beam minimum each step.
+#ifdef PMF_INT
+typedef int cost_t;
+#define CINF 0x7FFFFFFF
+__device__ __forceinline__ uint32_t ckey(int c) { return (uint32_t)c ^ 0x80000000u; }
+__device__ __forceinline__ int kcost(uint32_t k) { return (int)(k ^ 0x80000000u); }
+__device__ __forceinline__ int cfrom(uint32_t b) { return (int)b; }
+__device__ __forceinline__ int cmin(int a, int b) { return min(a, b); }
+__device__ __forceinline__ float cdiff(int a, int b) { return (float)(a - b); }
 __device__ __forceinline__ int dp4a_su(uint32_t a, uint32_t b, int c) {
 #ifdef __HIP_PLATFORM_AMD__
   int d = c;
@@ -4979,7 +4988,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_l11_pass_dev(
     int inc = nr;
     #pragma unroll
     for (int off = 1; off < 16; off <<= 1) {
-      const int y = __shfl_up_sync(0x0000FFFFu, inc, off);
+      const int y = __shfl_up_sync(WARP_MASK_LO16, inc, off);
       if (lane >= off) inc += y;
     }
     pf_lo[lane] = inc - nr;
@@ -5325,7 +5334,7 @@ __device__ __forceinline__ void syav_fwd_impl(
             int inc = c;
             #pragma unroll
             for (int off = 1; off < 16; off <<= 1) {
-              const int y = __shfl_up_sync(0x0000FFFFu, inc, off);
+              const int y = __shfl_up_sync(WARP_MASK_LO16, inc, off);
               if (lane >= off) inc += y;
             }
             const int ex = inc - c;
@@ -5987,6 +5996,11 @@ static DevInfo get_dev_info(int dev) {
   if (it != g_dev_info.end() && it->second.valid) return it->second;
   DevInfo di;
 #ifdef __HIP_PLATFORM_AMD__
+  int warp_size = 0;
+  TORCH_CHECK(hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess);
+  TORCH_CHECK(warp_size == 32,
+              "pmfast32: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), got warpSize=",
+              warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
   TORCH_CHECK(hipDeviceGetAttribute(&di.max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess &&
               hipDeviceGetAttribute(&di.smem_per_sm, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, dev) == hipSuccess &&
               hipDeviceGetAttribute(&di.sm_count, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
@@ -6475,10 +6489,15 @@ static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart
   if (m5) a.al6 = (a6 && g_al6) ? 1 : 0;
   int dev = 0, optin = 0, smsm = 0, nsm = 0;
 #ifdef __HIP_PLATFORM_AMD__
+  int warp_size = 0;
   TORCH_CHECK(hipGetDevice(&dev) == hipSuccess &&
+              hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess &&
               hipDeviceGetAttribute(&optin, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess &&
               hipDeviceGetAttribute(&smsm, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, dev) == hipSuccess &&
               hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess);
+  TORCH_CHECK(warp_size == 32,
+              "pmfast32: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), got warpSize=",
+              warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
 #else
   TORCH_CHECK(cudaGetDevice(&dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&

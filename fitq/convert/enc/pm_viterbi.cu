@@ -26,9 +26,17 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
+#if defined(__HIP_PLATFORM_AMD__) && \
+    ((defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || defined(__GFX9__) || \
+     defined(__GFX8__) || defined(__GFX7__))
+#error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
+#endif
+
 #ifdef __HIP_PLATFORM_AMD__
+using warp_mask_t = unsigned long long;
 #define WARP_MASK 0xFFFFFFFFull
 #else
+using warp_mask_t = unsigned;
 #define WARP_MASK 0xFFFFFFFFu
 #endif
 
@@ -47,6 +55,12 @@ void set_smem_cap(int64_t cap) {
 // Clear the thread-local CUDA error before throwing so an SMEM/attribute refusal never poisons subsequent CUDA calls.
 static inline cudaError_t fitq_get_max_smem_per_block(int* out, int dev) {
 #ifdef __HIP_PLATFORM_AMD__
+  int warp_size = 0;
+  hipError_t werr = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev);
+  if (werr != hipSuccess) return werr;
+  TORCH_CHECK(warp_size == 32,
+              "pm_viterbi: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), got warpSize=",
+              warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
   return hipDeviceGetAttribute(out, hipDeviceAttributeMaxSharedMemoryPerBlock, dev);
 #else
   return cudaDeviceGetAttribute(out, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
@@ -298,14 +312,14 @@ __device__ __forceinline__ void pm_fwd_impl(const float* __restrict__ X, const i
         uint32_t u = 0;
         float best = QINF;
         const bool have = it < nitems && cand(it, u, best);
-        const unsigned m = __activemask();
-        const unsigned vb = __ballot_sync(m, have);
-        if (lane == __ffs(m) - 1 && vb) atomicAdd(&sc[1], __popc(vb));
+        const warp_mask_t m = __activemask();
+        const unsigned vb = (unsigned)__ballot_sync(m, have);
+        if (lane == __ffs((unsigned)m) - 1 && vb) atomicAdd(&sc[1], __popc(vb));
         const bool below = have && best - Mmin < T;
-        const unsigned bb = __ballot_sync(m, below);
+        const unsigned bb = (unsigned)__ballot_sync(m, below);
         int base = 0;
-        if (lane == __ffs(m) - 1 && bb) base = atomicAdd(&sc[0], __popc(bb));
-        base = __shfl_sync(m, base, __ffs(m) - 1);
+        if (lane == __ffs((unsigned)m) - 1 && bb) base = atomicAdd(&sc[0], __popc(bb));
+        base = __shfl_sync(m, base, __ffs((unsigned)m) - 1);
         if (below) {
           const int idx = base + __popc(bb & ((1u << lane) - 1u));
           int bin = (int)((best - Mmin) / T * NBIN);
@@ -623,9 +637,9 @@ __device__ uint32_t block_select(int n, int k, KeyF key, PredF pred, int* hist, 
         ok = (u & pmask) == prefix;
         d = (u >> shift) & 255u;
       }
-      const unsigned act = __ballot_sync(WARP_MASK, ok);
+      const warp_mask_t act = __ballot_sync(WARP_MASK, ok);
       if (ok) {
-        const unsigned same = __match_any_sync(act, d);
+        const unsigned same = (unsigned)__match_any_sync(act, d);
         if (lane == __ffs(same) - 1) atomicAdd(&hist[d], __popc(same));
       }
     }

@@ -28,6 +28,12 @@
 
 #define QINF __int_as_float(0x7f800000)
 
+#if defined(__HIP_PLATFORM_AMD__) && \
+    ((defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || defined(__GFX9__) || \
+     defined(__GFX8__) || defined(__GFX7__))
+#error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
+#endif
+
 #ifdef __HIP_PLATFORM_AMD__
 #define WARP_MASK 0xFFFFFFFFull
 #else
@@ -2238,6 +2244,11 @@ static DevInfo get_dev_info(int dev) {
   if (it != g_dev_info.end() && it->second.valid) return it->second;
   DevInfo di;
 #ifdef __HIP_PLATFORM_AMD__
+  int warp_size = 0;
+  TORCH_CHECK(hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess);
+  TORCH_CHECK(warp_size == 32,
+              "pmsplit: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), got warpSize=",
+              warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
   (void)hipDeviceGetAttribute(&di.max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev);
   (void)hipDeviceGetAttribute(&di.smem_per_sm, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, dev);
   (void)hipDeviceGetAttribute(&di.sm_count, hipDeviceAttributeMultiprocessorCount, dev);

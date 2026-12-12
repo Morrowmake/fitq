@@ -61,6 +61,8 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_syav_fused": ("enc/syav_fused.cu", []),
     "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
 }
+# NVIDIA-only >64 KiB SMEM fused kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
+CUDA_ONLY_KERNELS = frozenset({"hx_syav_fused", "hx_pmsplit_q2_fused"})
 # Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
 # pre-Ampere architectures never build, load or sign them.
 ARCH_KERNELS = {
@@ -86,6 +88,13 @@ def sha(path: Path) -> str:
 def kernel_entry(name: str) -> tuple:
     """(source, extra flags) of kernel `name` (KERNELS or ARCH_KERNELS)."""
     return KERNELS[name] if name in KERNELS else ARCH_KERNELS[name][:2]
+
+
+def runtime_kernels() -> list[str]:
+    """Names of KERNELS supported on the active backend (filters CUDA-only fused kernels on HIP)."""
+    if is_hip():
+        return [n for n in KERNELS if n not in CUDA_ONLY_KERNELS]
+    return list(KERNELS)
 
 
 def arch_kernels(arch: tuple) -> list:
@@ -119,6 +128,20 @@ def is_supported_arch(arch: tuple[int, int]) -> bool:
 def is_hip() -> bool:
     """True when running on AMD ROCm / HIP PyTorch."""
     return bool(getattr(torch.version, "hip", None))
+
+
+def check_hip_wave32() -> None:
+    """Refuse AMD CDNA Wave64 (warpSize != 32) GPUs loudly before building or launching Wave32 HIP encoders."""
+    if is_hip() and torch.cuda.is_available():
+        dev = torch.cuda.current_device()
+        props = torch.cuda.get_device_properties(dev)
+        ws = getattr(props, "warp_size", None)
+        if ws is not None and int(ws) != 32:
+            gcn = str(getattr(props, "gcnArchName", "") or "").split(":")[0].strip() or "unknown"
+            raise RuntimeError(
+                f"FITQ ROCm/HIP encoders require Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), "
+                f"but device {dev} ({gcn}) reports warp_size={ws} (CDNA Wave64 GPUs are not supported)"
+            )
 
 
 def rocm_arch() -> str:
@@ -311,6 +334,10 @@ def load(name: str, arch: tuple | None = None):
     """The compiled extension `name` for `arch` (default: the visible device's): a prebuilt one (its .so and a
     BUILT.json equal to `stamp()`) is imported directly, otherwise built first; errors are raised, never swallowed.
     A visible card must match `arch`."""
+    if is_hip():
+        check_hip_wave32()
+        if name in CUDA_ONLY_KERNELS:
+            raise RuntimeError(f"{name}: NVIDIA CUDA-only kernel (not supported on AMD ROCm / HIP)")
     dev = device_arch()
     arch = dev if arch is None else tuple(arch)
     if not is_supported_arch(arch):
@@ -405,9 +432,10 @@ def main(argv=None):
         except ValueError as e:
             ap.error(str(e))
     for arch in archs:
-        for n in [*KERNELS, *arch_kernels(arch)]:
+        arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
+        for n in [*runtime_kernels(), *arch_kernels(arch)]:
             load(n, arch)
-            print(f"built {n} sm_{arch[0]}{arch[1]}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
+            print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
                   flush=True)
 
 

@@ -15,14 +15,19 @@ from fitq.convert.runtime import compat, subprocess_orch
 from fitq.format.codes import CodeChoice
 
 
-def _fake_hip(monkeypatch, hip_ver: str = "7.1.0", gcn_arch: str = "gfx1201:sramecc-:xnack-"):
+def _fake_hip(
+    monkeypatch,
+    hip_ver: str = "7.1.0",
+    gcn_arch: str = "gfx1201:sramecc-:xnack-",
+    warp_size: int = 32,
+):
     monkeypatch.setattr(torch.version, "hip", hip_ver, raising=False)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(
         torch.cuda,
         "get_device_properties",
-        lambda _idx=0: types.SimpleNamespace(gcnArchName=gcn_arch),
+        lambda _idx=0: types.SimpleNamespace(gcnArchName=gcn_arch, warp_size=warp_size),
     )
 
 
@@ -124,7 +129,46 @@ def test_hip_kernel_sources_have_warp_mask_and_no_raw_ptx_on_amd():
         src = (enc_dir / fname).read_text(encoding="utf-8")
         assert "#ifdef __HIP_PLATFORM_AMD__" in src, f"{fname} missing HIP guard"
         assert "#define WARP_MASK 0xFFFFFFFFull" in src, f"{fname} missing 64-bit HIP WARP_MASK"
+        assert "defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)" in src, (
+            f"{fname} missing compile-time __AMDGCN_WAVEFRONT_SIZE__ Wave64 guard"
+        )
+        assert "defined(__GFX9__)" in src, f"{fname} missing compile-time ROCm 7+ CDNA __GFX9__ Wave64 guard"
+        assert "hipDeviceAttributeWarpSize" in src, f"{fname} missing runtime warpSize == 32 guard"
         for intr in ("__shfl_sync(", "__shfl_xor_sync(", "__shfl_up_sync(", "__ballot_sync(", "__any_sync(", "__reduce_add_sync("):
             assert f"{intr}0xFFFFFFFFu" not in src and f"{intr}0xffffffffu" not in src, (
                 f"{fname} still passes 32-bit literal mask to {intr}"
             )
+
+
+def test_build_rocm_filters_cuda_only_fused_kernels(monkeypatch):
+    _fake_hip(monkeypatch, hip_ver="7.1.0", gcn_arch="gfx1201", warp_size=32)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    rk = cuda_build.runtime_kernels()
+    assert rk == ["hx_pmvit", "hx_pmfast32", "hx_pmsplit"]
+    assert "hx_syav_fused" not in rk
+    assert "hx_pmsplit_q2_fused" not in rk
+
+    for cuda_only in ("hx_syav_fused", "hx_pmsplit_q2_fused"):
+        with pytest.raises(RuntimeError, match="NVIDIA CUDA-only kernel"):
+            cuda_build.load(cuda_only, (12, 0))
+
+    built: list[str] = []
+    monkeypatch.setattr(cuda_build, "load", lambda n, _arch=None: built.append(n))
+    cuda_build.main([])
+    assert built == ["hx_pmvit", "hx_pmfast32", "hx_pmsplit"]
+
+
+def test_build_cuda_keeps_all_kernels_when_not_hip(monkeypatch):
+    monkeypatch.setattr(torch.version, "hip", None, raising=False)
+    rk = cuda_build.runtime_kernels()
+    assert set(rk) == set(cuda_build.KERNELS)
+
+
+def test_build_rocm_refuses_wave64_cdna_gpu(monkeypatch):
+    """Planted fault: AMD CDNA Wave64 GPUs (warp_size == 64) must fail loudly."""
+    _fake_hip(monkeypatch, hip_ver="7.1.0", gcn_arch="gfx942:sramecc+:xnack-", warp_size=64)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (9, 4))
+    with pytest.raises(RuntimeError, match="Wave32"):
+        cuda_build.check_hip_wave32()
+    with pytest.raises(RuntimeError, match="Wave32"):
+        cuda_build.load("hx_pmsplit", (9, 4))
