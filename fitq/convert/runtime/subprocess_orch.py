@@ -495,12 +495,17 @@ def run_parallel_shard_merge(
 
             mr_raw = _extract_flag_value(clean_argv_eff, "--max-rows")
             mt_raw = _extract_flag_value(clean_argv_eff, "--max-tokens")
+            text_arg = _extract_flag_value(clean_argv_eff, "--text")
             try:
                 mr_i = int(mr_raw) if mr_raw is not None else 32
                 mt_i = int(mt_raw) if mt_raw is not None else 1024
             except ValueError:
                 mr_i, mt_i = 32, 1024
-            est_cc_b = estimate_sens_clean_cache_bytes(model_arg, max_rows=mr_i, max_tokens=mt_i)
+            est_mr_i = mr_i
+            if text_arg and (Path(text_arg) / "valid_mask.pt").is_file():
+                # single-doc mode may scale sensitivity rows up to 2x (cap 64) to match packed active tokens
+                est_mr_i = max(mr_i, min(64, mr_i * 2))
+            est_cc_b = estimate_sens_clean_cache_bytes(model_arg, max_rows=est_mr_i, max_tokens=mt_i)
             cand_shm = select_shm_clean_cache_dir(eff_clean_cache_dir, est_cc_b, shm_root=shm_root)
             if cand_shm is not None:
                 shm_clean_dir = cand_shm

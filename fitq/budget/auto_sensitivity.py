@@ -71,6 +71,7 @@ from fitq.budget.probe_math import (
     _parse_standin_expert_batch_env,
     _probe_spec_for_unit,
     _read_raw_tensor_slice,
+    _resolve_sens_max_rows,
     _rht_signs_batched,
     _role_group_of_unit,
     _rotated_standin,
@@ -81,12 +82,15 @@ from fitq.budget.probe_math import (
     _rotated_standin_multi_detail,
     _routing_tail_under_hits_median,
     _routing_usage_weights_by_layer,
+    _row_scored_token_counts,
     _select_anchor_layers,
+    _sens_kl_mask_tiers,
     _serialize_probe_state,
     _sorted_width_keys,
     _spearman_rank_corr,
     _sublayer_of_role,
     _sublayer_of_uid,
+    _weighted_domain_mean,
     _write_clean_bin,
     _write_raw_tensor_bin,
     _write_sensitivity_json,
@@ -238,17 +242,16 @@ def _load_calib_tokens_stratified_plan(
         full_kl_mask = (full_kl_mask & full_valid_mask).contiguous()
     seq = max(2, min(int(max_tokens), full_seq))
     min_pref, _ = _effective_window_thresholds(seq)
-    kl_ok = (
-        [int(full_kl_mask[i].sum().item()) >= min_pref for i in range(n_pool)]
-        if full_kl_mask is not None
-        else None
-    )
+    kl_ok = _sens_kl_mask_tiers(full_kl_mask, n_pool, seq, min_pref)
 
     all_domains = _extract_row_domains(man, n_pool)
     row_unb = [bool(x) for x in raw_unb[:n_pool]] if (isinstance(raw_unb, list) and len(raw_unb) >= n_pool) else None
     row_sds = list(raw_sds[:n_pool]) if (isinstance(raw_sds, list) and len(raw_sds) >= n_pool) else None
+    eff_max_rows = _resolve_sens_max_rows(
+        max_rows, seq, n_pool, valid_mask=full_valid_mask, kl_mask=full_kl_mask, domains=all_domains,
+    )
     chosen = _stratified_row_indices(
-        all_domains, max_rows=max_rows, is_unbroken=row_unb, sub_domains=row_sds, kl_mask_ok=kl_ok,
+        all_domains, max_rows=eff_max_rows, is_unbroken=row_unb, sub_domains=row_sds, kl_mask_ok=kl_ok,
     )
     sel_domains = [all_domains[i] for i in chosen]
     if full_kl_mask is not None and full_seq > seq:
@@ -731,6 +734,10 @@ def run_auto_sensitivity(
     sig_route_rows: int | str = f"auto:{route_ceiling}" if is_adaptive_route else eff_route_rows
     dom_rows = _group_rows_by_domain(row_domains)
     domains = sorted(dom_rows.keys())
+    row_kl_weights = _row_scored_token_counts(B, S, kl_mask=kl_mask, valid_mask=valid_mask)
+    row_active_weights = (
+        [max(1, int(valid_mask[r].bool().sum().item())) for r in range(B)] if valid_mask is not None else [max(1, S)] * B
+    )
 
     dev = torch.device(device)
     if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
@@ -1299,7 +1306,7 @@ def run_auto_sensitivity(
                             def_mse = WIDTH_MSE["2.5"] if pt == "lo" else WIDTH_MSE["t5"]
                             frob_mse = (tot_err_sq / tot_norm_sq) if tot_norm_sq > 0.0 else def_mse
                             for d, r_idxs in dom_rows.items():
-                                ps["unit_iso_sq_by_domain"][d][u.uid] = [sum(iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs)), frob_mse]
+                                ps["unit_iso_sq_by_domain"][d][u.uid] = [_weighted_domain_mean(iso_sq_per_row, r_idxs, row_active_weights), frob_mse]
                         if u.uid in pt_direct_uids and first_y_q is not None:
                             emit_stream("direct", u.uid, first_y_q, pt=pt, l=l, start_app=l_apps[0], unit=u,
                                         also_submap=(l, sg_name) if (sg_name and need_submap) else None)
@@ -1388,7 +1395,7 @@ def run_auto_sensitivity(
                                 raise AutoSensitivityError(f"non-finite whole-layer isolated error on layer {l}")
                             layer_iso_sq_per_row = (layer_iso_sq_accum_dev / float(len(l_apps))).cpu().tolist()
                             for d, r_idxs in dom_rows.items():
-                                ps["layer_iso_sq_by_domain"][d][l] = sum(layer_iso_sq_per_row[r] for r in r_idxs) / float(len(r_idxs))
+                                ps["layer_iso_sq_by_domain"][d][l] = _weighted_domain_mean(layer_iso_sq_per_row, r_idxs, row_active_weights)
                         if pt_want_map and first_layer_y_q is not None:
                             emit_stream("map", l, first_layer_y_q, pt=pt, l=l, start_app=l_apps[0])
                         del first_layer_y_q, layer_iso_sq_accum_dev
@@ -1491,7 +1498,7 @@ def run_auto_sensitivity(
             for (pt, kind, key, _hn, also_submap), kl_rows in zip(items, kl_batches):
                 ps = probes[pt]
                 for d, r_idxs in dom_rows.items():
-                    d_kl = sum(kl_rows[r] for r in r_idxs) / float(len(r_idxs))
+                    d_kl = _weighted_domain_mean(kl_rows, r_idxs, row_kl_weights)
                     if kind == "map":
                         ps["layer_map_kl_by_domain"][d][int(key)] = max(d_kl, 1e-12)
                     elif kind == "submap":
@@ -1864,8 +1871,8 @@ def run_auto_sensitivity(
                     _free_mem(dev)
                 kl6_rows, kl8_rows = res_h
             for d, r_idxs in dom_rows.items():
-                kl_p8 = sum(kl8_rows[r] for r in r_idxs) / float(len(r_idxs))
-                kl_t6 = max((sum(kl6_rows[r] for r in r_idxs) / float(len(r_idxs))) * HEAD_T6_VS_PLAIN6_RATIO, kl_p8)
+                kl_p8 = _weighted_domain_mean(kl8_rows, r_idxs, row_kl_weights)
+                kl_t6 = max(_weighted_domain_mean(kl6_rows, r_idxs, row_kl_weights) * HEAD_T6_VS_PLAIN6_RATIO, kl_p8)
                 head_curve_by_domain[d] = {"t6": round(kl_t6, 10), "8": round(kl_p8, 10)}
         stream_stats = {
             "wave_size": int(W_wave), "num_waves": len(waves),

@@ -263,13 +263,14 @@ def stratified_row_indices(
     *,
     is_unbroken: list[bool] | None = None,
     sub_domains: list[str | None] | None = None,
-    kl_mask_ok: list[bool] | None = None,
+    kl_mask_ok: list[bool] | list[int] | None = None,
 ) -> list[int]:
     """Select up to ``max_rows`` row indices balanced round-robin across all domains (and sub-domains).
 
     Within each domain (or sub-domain when ``sub_domains`` has >= 2 distinct groups), prioritizes rows with
-    sufficient valid KL-mask tokens (``kl_mask_ok``) and unbroken single-document rows (``is_unbroken``)
-    ahead of fallback rows while preserving deterministic prefix-consistency across any ``max_rows``.
+    sufficient valid KL-mask tokens (``kl_mask_ok`` — bool or integer tier where lower sorts first) and
+    unbroken single-document rows (``is_unbroken``) ahead of fallback rows while preserving deterministic
+    prefix-consistency across any ``max_rows``.
     """
     n = len(domains)
     if n == 0 or int(max_rows) <= 0:
@@ -279,13 +280,17 @@ def stratified_row_indices(
     has_kl = kl_mask_ok is not None and len(kl_mask_ok) >= n
     has_sd = sub_domains is not None and len(sub_domains) >= n
 
+    def _kl_rank(i: int) -> int:
+        v = kl_mask_ok[i]  # type: ignore[index]
+        return (0 if v else 1) if isinstance(v, bool) else int(v)
+
     def _order_group(idxs: list[int]) -> list[int]:
         if not has_kl and not has_unb:
             return idxs
         return sorted(
             idxs,
             key=lambda i: (
-                (0 if kl_mask_ok[i] else 1) if has_kl else 0,
+                _kl_rank(i) if has_kl else 0,
                 (0 if is_unbroken[i] else 1) if has_unb else 0,
             ),
         )

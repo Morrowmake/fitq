@@ -1036,6 +1036,7 @@ _BITS_TO_WIDTH_STR: dict[float, str] = {
 _DIRICHLET_PSEUDOCOUNT_FRAC: float = 0.15
 # Empirical-Bayes pseudo-hits for per-hit routed output-perturbation energy shrinkage
 _ROUTED_ENERGY_SHRINK_HITS: float = 16.0
+_ROUTED_ENERGY_MAX_MEDIAN_MULT: float = 20.0
 _EXPERT_ROLE_MSE_CACHE: dict[str, dict[str, float]] | None = None
 
 
@@ -1205,7 +1206,13 @@ def _compute_per_expert_routed_energy_weight(
         med_hit = float(np.median(raw_hit))
         if med_hit <= 0.0 and float(ene_arr.sum()) <= 0.0:
             continue
-        hit_sm = (ene_arr + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
+        nz_hit = raw_hit[raw_hit > 0.0]
+        cap_med = float(np.median(nz_hit)) if nz_hit.size > 0 else 0.0
+        if cap_med > 0.0:
+            ene_eff = np.minimum(ene_arr, (_ROUTED_ENERGY_MAX_MEDIAN_MULT * cap_med) * cnt_arr)
+        else:
+            ene_eff = ene_arr
+        hit_sm = (ene_eff + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
         l2_sm = float(np.linalg.norm(hit_sm))
         if l2_sm <= 1e-30:
             continue

@@ -1869,3 +1869,90 @@ def plan_stream_waves(
     _flush()
     return waves, total_streams
 
+
+# ---------------------------------------------------------------------------------------------------- v1.0.4 guardrails
+SENS_RICH_SCORED_TOKENS = 256
+SENS_ACTIVE_FRAC_THRESHOLD = 0.90
+SENS_SINGLE_DOC_MAX_ROWS_CAP = 64
+SENS_MIN_DOMAIN_SCORED_TOKENS = 2500
+
+
+def _row_scored_token_counts(
+    B: int, S: int, *, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+) -> list[int]:
+    """Exact per-row scored-token counts matching ``_stream_kl_batched`` causal next-token alignment."""
+    if kl_mask is None and valid_mask is None:
+        return [max(1, int(S))] * int(B)
+    counts: list[int] = []
+    for r in range(int(B)):
+        if kl_mask is not None:
+            pm = kl_mask[r, 1:].bool() if S > 1 else kl_mask[r, :1].bool()
+            if valid_mask is not None:
+                pm = pm & (valid_mask[r, 1:].bool() if S > 1 else valid_mask[r, :1].bool())
+            n = int(pm.sum().item())
+            if n == 0 and valid_mask is not None:
+                n = int(valid_mask[r].bool().sum().item())
+            counts.append(n if n > 0 else max(1, int(S) - 1))
+        else:
+            assert valid_mask is not None
+            n = int(valid_mask[r].bool().sum().item())
+            counts.append(n if n > 0 else max(1, int(S)))
+    return counts
+
+
+def _weighted_domain_mean(
+    row_vals: list[float], r_idxs: list[int], row_weights: list[int | float] | None = None,
+) -> float:
+    """Scored-token-weighted domain mean (reduces identically to standard mean on equal-length rows)."""
+    if not r_idxs:
+        return 0.0
+    if row_weights is not None:
+        w_sum = sum(max(0.0, float(row_weights[r])) for r in r_idxs)
+        if w_sum > 0.0:
+            return sum(float(row_vals[r]) * max(0.0, float(row_weights[r])) for r in r_idxs) / w_sum
+    return sum(float(row_vals[r]) for r in r_idxs) / float(len(r_idxs))
+
+
+def _sens_kl_mask_tiers(full_kl_mask: torch.Tensor | None, n_pool: int, seq: int, min_pref: int) -> list[int] | None:
+    """3-tier priority (0: >=256 scored tokens, 1: >=min_pref, 2: fallback) for sensitivity row selection."""
+    if full_kl_mask is None:
+        return None
+    rich_pref = min(SENS_RICH_SCORED_TOKENS, max(int(min_pref), int(seq) // 4))
+    tiers: list[int] = []
+    for i in range(int(n_pool)):
+        n = int(full_kl_mask[i].bool().sum().item())
+        tiers.append(0 if n >= rich_pref else (1 if n >= int(min_pref) else 2))
+    return tiers
+
+
+def _resolve_sens_max_rows(
+    max_rows: int, seq: int, n_pool: int, *,
+    valid_mask: torch.Tensor | None, kl_mask: torch.Tensor | None = None,
+    domains: list[str] | None = None, cap: int = SENS_SINGLE_DOC_MAX_ROWS_CAP,
+) -> int:
+    """Scale sensitivity row budget in variable-length ``single-doc`` mode to match packed active tokens."""
+    req = min(max(1, int(max_rows)), max(1, int(n_pool)))
+    if valid_mask is None or int(n_pool) <= req or int(seq) <= 0:
+        return req
+    act = torch.clamp(valid_mask[: int(n_pool)].bool().sum(dim=1), max=int(seq)).float()
+    mean_frac = float(act.mean().item()) / float(seq)
+    if mean_frac >= SENS_ACTIVE_FRAC_THRESHOLD:
+        return req
+    eff_cap = min(int(n_pool), max(req, min(int(cap), req * 2)))
+    scaled = int(math.ceil(float(req) / max(0.25, mean_frac)))
+    if kl_mask is not None and domains and int(seq) >= 256:
+        dom_scored: dict[str, list[int]] = {}
+        km_cnts = torch.clamp(kl_mask[: int(n_pool)].bool().sum(dim=1), max=int(seq)).tolist()
+        for d, c in zip(domains[: int(n_pool)], km_cnts):
+            dom_scored.setdefault(d, []).append(int(c))
+        n_doms = max(1, len(dom_scored))
+        min_dom_mean = min(
+            (sum(sorted(vs, reverse=True)[: max(1, eff_cap // n_doms)]) / float(max(1, min(len(vs), eff_cap // n_doms))))
+            for vs in dom_scored.values() if vs
+        )
+        if min_dom_mean > 0.0:
+            per_dom_need = int(math.ceil(float(SENS_MIN_DOMAIN_SCORED_TOKENS) / max(64.0, min_dom_mean)))
+            scaled = max(scaled, per_dom_need * n_doms)
+    return min(eff_cap, max(req, scaled))
+
+

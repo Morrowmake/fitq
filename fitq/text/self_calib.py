@@ -87,7 +87,9 @@ DEFAULT_MIN_DOC_TOKENS = 1600
 DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
 DEFAULT_THINKING_MIX = "0,0,50,50"
-DEFAULT_EXTERNAL_ANCHOR = 0.20
+DEFAULT_EXTERNAL_ANCHOR = 0.35
+_NO_THINK_DOMAINS = frozenset({"multilingual"})
+_CHAT_GENERAL_MAX_THINK_SHARE = 0.15
 
 NATURAL_EOS_FLOOR = 0.95
 NON_THINK_FLOOR_RATIO = 0.40
@@ -706,24 +708,49 @@ def assign_thinking_modes(
     use_toggle: bool = True,
     seed: int = 0,
 ) -> list[tuple[dict[str, Any], str]]:
-    """Stratify thinking-mode assignments per domain according to ``mix``."""
+    """Stratify thinking-mode assignments per domain according to ``mix``.
+
+    When ``"off"`` is present in ``mix``, disables thinking on ``multilingual`` prompts
+    (avoiding ASCII-English ``<think>`` contamination inside non-English replies) and caps
+    thinking share on ``chat_general`` at ``<= 15%``, while preserving the full mix on
+    reasoning/technical domains (``stem``, ``code``, ``agentic``, ``structured``, ``long_context``).
+    """
     if not use_toggle or not mix:
         return [(p, "native") for p in prompts]
 
     rng = random.Random(seed + 104729)
-    by_cat_indices: dict[str, list[int]] = {}
+    has_off = "off" in mix and mix["off"] > 0.0
+    by_grp_indices: dict[tuple[str, str], list[int]] = {}
     for idx, p in enumerate(prompts):
-        by_cat_indices.setdefault(p["category"], []).append(idx)
+        cat = str(p["category"])
+        sd = str(p.get("sub_domain") or "")
+        grp = (cat, "chat_general") if (has_off and sd == "chat_general") else (cat, "")
+        by_grp_indices.setdefault(grp, []).append(idx)
 
     assigned = ["native"] * len(prompts)
     mode_keys = list(mix.keys())
-    for cat in sorted(by_cat_indices):
-        idxs = by_cat_indices[cat]
-        avail_modes = {m: len(idxs) for m in mode_keys}
-        quotas = _allocate_counts(avail_modes, len(idxs), mix)
-        mode_pool: list[str] = []
-        for m in mode_keys:
-            mode_pool.extend([m] * quotas.get(m, 0))
+    think_keys = [m for m in mode_keys if m != "off"]
+    for cat, sub_grp in sorted(by_grp_indices):
+        idxs = by_grp_indices[(cat, sub_grp)]
+        if has_off and cat in _NO_THINK_DOMAINS:
+            mode_pool = ["off"] * len(idxs)
+        elif has_off and sub_grp == "chat_general" and think_keys:
+            think_cap = int(math.floor(len(idxs) * _CHAT_GENERAL_MAX_THINK_SHARE))
+            t_quotas = _allocate_counts(
+                {m: len(idxs) for m in think_keys},
+                think_cap,
+                {m: mix[m] for m in think_keys},
+            ) if think_cap > 0 else {}
+            mode_pool = []
+            for m in think_keys:
+                mode_pool.extend([m] * t_quotas.get(m, 0))
+            mode_pool.extend(["off"] * (len(idxs) - len(mode_pool)))
+        else:
+            avail_modes = {m: len(idxs) for m in mode_keys}
+            quotas = _allocate_counts(avail_modes, len(idxs), mix)
+            mode_pool = []
+            for m in mode_keys:
+                mode_pool.extend([m] * quotas.get(m, 0))
         rng.shuffle(mode_pool)
         for i, m in zip(idxs, mode_pool):
             assigned[i] = m
@@ -1060,11 +1087,13 @@ def sample_external_anchor(
     *,
     anchor_path: Path | str | None = None,
     seed: int = 0,
+    onpolicy_records: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Sample diverse non-thinking external anchor records from ``default_calib.jsonl.gz``.
+    """Sample diverse non-thinking external anchor records from ``default_calib.jsonl.gz`` with sub-domain gap-filling.
 
-    With ``ratio = 0.20``, returns ``round(n_onpolicy * 0.20 / 0.80)`` records so the
-    final blended corpus is 80% on-policy and 20% external anchor.
+    With ``ratio = 0.35``, returns ``round(n_onpolicy * 0.35 / 0.65)`` records so the
+    final blended corpus is 65% on-policy and 35% external anchor, water-filling
+    underrepresented or zero-coverage sub-domains within each domain.
     """
     if ratio <= 0.0 or n_onpolicy <= 0:
         return []
@@ -1081,8 +1110,8 @@ def sample_external_anchor(
             f"external anchor corpus not found: {src} (pass --external-anchor 0.0 to disable blending)"
         )
 
-    text_by_cat: dict[str, list[dict[str, Any]]] = {}
-    msg_by_cat: dict[str, list[dict[str, Any]]] = {}
+    text_by_cat_sd: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    msg_by_cat_sd: dict[str, dict[str, list[dict[str, Any]]]] = {}
     with _open_text_auto(src) as f:
         for line in f:
             line = line.strip()
@@ -1095,27 +1124,32 @@ def sample_external_anchor(
             if not isinstance(obj, dict):
                 continue
             cat = str(obj.get("category") or obj.get("kind") or "general").strip() or "general"
+            sd = str(obj.get("sub_domain") or "_other").strip() or "_other"
             msgs = obj.get("messages")
             if isinstance(msgs, list) and msgs:
                 # Never inject off-policy foreign <think> traces from external anchor records
                 if _has_reasoning_trace(msgs):
                     continue
-                msg_by_cat.setdefault(cat, []).append(obj)
+                msg_by_cat_sd.setdefault(cat, {}).setdefault(sd, []).append(obj)
             elif isinstance(obj.get("text"), str) and obj["text"].strip():
-                text_by_cat.setdefault(cat, []).append(obj)
+                text_by_cat_sd.setdefault(cat, {}).setdefault(sd, []).append(obj)
 
     rng = random.Random(seed + 7919)
-    pool_by_cat: dict[str, list[dict[str, Any]]] = {}
-    all_cats = sorted(set(text_by_cat) | set(msg_by_cat))
+    pool_by_cat_sd: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    all_cats = sorted(set(text_by_cat_sd) | set(msg_by_cat_sd))
     for cat in all_cats:
-        texts = list(text_by_cat.get(cat, []))
-        msgs = list(msg_by_cat.get(cat, []))
-        rng.shuffle(texts)
-        rng.shuffle(msgs)
-        # Prefer diverse external prose/code documents first, then plain non-thinking turns
-        pool_by_cat[cat] = texts + msgs
+        all_sds = sorted(set(text_by_cat_sd.get(cat, {})) | set(msg_by_cat_sd.get(cat, {})))
+        sd_map: dict[str, list[dict[str, Any]]] = {}
+        for sd in all_sds:
+            texts = list(text_by_cat_sd.get(cat, {}).get(sd, []))
+            msgs = list(msg_by_cat_sd.get(cat, {}).get(sd, []))
+            rng.shuffle(texts)
+            rng.shuffle(msgs)
+            # Prefer prose/code documents ahead of chat turns WITHIN the same sub-domain
+            sd_map[sd] = texts + msgs
+        pool_by_cat_sd[cat] = sd_map
 
-    avail = {c: len(v) for c, v in pool_by_cat.items() if v}
+    avail = {c: sum(len(v) for v in sd_map.values()) for c, sd_map in pool_by_cat_sd.items() if sd_map}
     if not avail:
         raise SelfCalibError(f"external anchor corpus {src} contained 0 eligible non-thinking records")
 
@@ -1126,16 +1160,38 @@ def sample_external_anchor(
         tot = float(sum(avail.values()))
         weights = {c: float(n) / tot for c, n in avail.items()}
 
+    on_sd_counts: dict[str, Counter[str]] = {}
+    for rec in onpolicy_records or ():
+        rcat = str(rec.get("category") or rec.get("kind") or "general").strip() or "general"
+        rsd = str(rec.get("sub_domain") or "_other").strip() or "_other"
+        on_sd_counts.setdefault(rcat, Counter())[rsd] += 1
+
     quotas = _allocate_counts(avail, n_anchor, weights)
     anchors: list[dict[str, Any]] = []
     idx_counter = 0
     for cat in sorted(quotas):
-        for rec in pool_by_cat[cat][: quotas[cat]]:
-            idx_counter += 1
-            copied = dict(rec)
-            copied["source"] = "external_anchor"
-            copied.setdefault("id", f"ext_anchor_{cat}_{idx_counter:04d}")
-            anchors.append(copied)
+        q_cat = quotas[cat]
+        sd_map = pool_by_cat_sd[cat]
+        cur_c = on_sd_counts.get(cat, Counter())
+        taken: Counter[str] = Counter()
+        for _ in range(q_cat):
+            cands = [sd for sd in sd_map if taken[sd] < len(sd_map[sd])]
+            if not cands:
+                break
+            best_sd = min(cands, key=lambda sd: (cur_c.get(sd, 0) + taken[sd], sd))
+            taken[best_sd] += 1
+        for sd in sorted(taken):
+            k_sd = taken[sd]
+            if k_sd <= 0:
+                continue
+            grp = sd_map[sd]
+            picked = _stratified_sample_with_spares(grp, k_sd, rng)[0] if any(bool(x.get("sub_lang")) for x in grp) else grp[:k_sd]
+            for rec in picked:
+                idx_counter += 1
+                copied = dict(rec)
+                copied["source"] = "external_anchor"
+                copied.setdefault("id", f"ext_anchor_{cat}_{idx_counter:04d}")
+                anchors.append(copied)
     return anchors
 
 
@@ -1653,6 +1709,7 @@ def run_self_calib(
                 external_anchor,
                 anchor_path=external_anchor_path,
                 seed=seed,
+                onpolicy_records=ordered_onpolicy,
             )
         final_records = ordered_onpolicy + anchors
         _atomic_write_jsonl(out_p, final_records)
@@ -1902,7 +1959,7 @@ def _build_parser() -> argparse.ArgumentParser:
         default=DEFAULT_EXTERNAL_ANCHOR,
         help=(
             f"Fraction of final corpus blended from diverse external docs (default: {DEFAULT_EXTERNAL_ANCHOR} = "
-            "80%% on-policy / 20%% external anchor; 0.0 disables blending)"
+            "65%% on-policy / 35%% external anchor; 0.0 disables blending)"
         ),
     )
     p.add_argument(
