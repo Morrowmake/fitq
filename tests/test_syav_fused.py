@@ -8,8 +8,8 @@ dispatch gating).
 CUDA tests (run when an sm_80+ GPU is visible) prove:
   - 100% bit-exact equality (`torch.equal` on states, tail-biting rings, decoded fp32 `max_abs == 0.0`,
     exact N > 0 asserted) vs stock `pmfast32.cu` across FITQ 1.0 low-bit SyAv codes (`t2`, `t2p5`, `t3`),
-    production keeps (`K in (128, 512, 1024, 2048)`), tile lengths (`n in (8, 16, 32, 48, 64)`), mid-batch
-    (`B in (128, 256)`) and persistent (`B=512`) paths, and stress distributions.
+    stress batches at K=512, 1024 and 2048 and tile lengths n in (8, 16, 32, 48, 64).
+  - State and tail-biting parity at mid and large batch sizes, including t3 K=128 at B=4*SM+1.
   - Optional fused `out_dec` buffer matches `pm.decode(st)` with `max_abs == 0.0` on both fast and retry paths.
   - Bit-exact agreement with float64 `beam_ref` on small `K` (`t3 K=64`).
   - Clean on-stream retry handling on `|x| > 1e15` inputs and non-standard `fv` status reporting.
@@ -174,10 +174,11 @@ def test_cuda_syav_fused_bit_exact_parity_all_codes_and_lengths():
             dec_r = pm.decode(st_r)
             assert float((dec_f - dec_r).abs().max().item()) == 0.0
             n_compared += int(X.shape[0])
-    # Exercise mid-batch (B=128, 256, closing t3 mid-batch hole) and large-B persistent paths (B=512)
-    for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512)):
+    # Exceed the resident block count for persistent t3 keep128 on SM120/121.
+    sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    for code_name, K in (("t2", 2048), ("t2p5", 1024), ("t3", 512), ("t3", 128)):
         pm = CodeChoice(code_name, effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
-        for B in (128, 256, 512):
+        for B in (128, 256, 4 * sm + 1 if K == 128 else 512):
             Xb = torch.randn(B, 64, 4, generator=torch.Generator().manual_seed(9000 + K + B), dtype=torch.float32).cuda()
             st_f, st_r = _encode_pair(pm, Xb)
             assert torch.equal(st_f, st_r), f"B={B} mismatch for {code_name} K={K}"
