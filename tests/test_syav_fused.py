@@ -8,7 +8,7 @@ dispatch gating).
 CUDA tests (run when an sm_80+ GPU is visible) prove:
   - 100% bit-exact equality (`torch.equal` on states, tail-biting rings, decoded fp32 `max_abs == 0.0`,
     exact N > 0 asserted) vs stock `pmfast32.cu` across FITQ 1.0 low-bit SyAv codes (`t2`, `t2p5`, `t3`),
-    production keeps (`K in (512, 1024, 2048)`), tile lengths (`n in (8, 16, 32, 48, 64)`), mid-batch
+    production keeps (`K in (128, 512, 1024, 2048)`), tile lengths (`n in (8, 16, 32, 48, 64)`), mid-batch
     (`B in (128, 256)`) and persistent (`B=512`) paths, and stress distributions.
   - Optional fused `out_dec` buffer matches `pm.decode(st)` with `max_abs == 0.0` on both fast and retry paths.
   - Bit-exact agreement with float64 `beam_ref` on small `K` (`t3 K=64`).
@@ -87,6 +87,9 @@ def test_syav_fused_source_and_registration_invariants():
         s_1k = _syav_fused_smem_bytes(kS, 1024, 2048, 512, 96, 2048)
         assert s_2k <= smem_99k and (s_2k + 1024) * 2 <= smem_164k
         assert (s_1k + 1024) * 2 <= smem_99k and (s_1k + 1024) * 3 <= smem_164k
+    # SM120/121 specializations, including the 2048-hit t3 retry threshold.
+    assert _syav_fused_smem_bytes(8, 2048, 5120, 1024, 64, 4096) <= smem_99k
+    assert _syav_fused_smem_bytes(12, 128, 2048, 256, 64, 512) <= smem_99k
     s_t3_512 = _syav_fused_smem_bytes(12, 512, 2048, 256, 96, 1024)
     assert (s_t3_512 + 1024) * 2 <= smem_99k and (s_t3_512 + 1024) * 4 <= smem_164k
     s_t3_1024 = _syav_fused_smem_bytes(12, 512, 2048, 1024, 96, 2048)
@@ -181,6 +184,30 @@ def test_cuda_syav_fused_bit_exact_parity_all_codes_and_lengths():
             assert pm.check_tailbiting(st_f)
             n_compared += B
     assert n_compared > 0
+
+
+@pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
+@pytest.mark.parametrize("name,keep", [("t2", 2048), ("t3", 128)])
+def test_cuda_syav_fused_beam_boundary(name, keep):
+    """Compare the same tiles at B=SM and SM+1, where t3 switches on SM120/121."""
+    pm = CodeChoice(name, effort=f"keep{keep}", kernel="auto", snapshot="1.0").pm
+    sm = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+    X = _fwht_tiles(sm + 1, 64, seed=keep)
+    # Exercise both sides of the FP32 rounding boundary between adjacent levels.
+    mid = ((torch.arange(256, dtype=torch.float64).clamp_max(254) + 0.5 - pm.centre)
+           * pm.unit).float().view(64, 4)
+    X[0] = mid
+    X[1] = torch.nextafter(mid, mid - 1)
+    X[2] = torch.nextafter(mid, mid + 1)
+    # Pass one starts at 32. At step two every symbol rounds to the same
+    # cost, overflowing the hit buffer even at the smaller beam width.
+    X[3, 33] = 2**28
+    X = X.cuda()
+    large, reference = _encode_pair(pm, X)
+    assert torch.equal(large, reference)
+    assert pm.check_tailbiting(large)
+    small, _ = _encode_pair(pm, X[:sm])
+    assert torch.equal(small, reference[:sm])
 
 
 @pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
