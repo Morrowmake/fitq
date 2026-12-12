@@ -18,7 +18,7 @@ from fitq.convert.runner import (
 )
 from fitq.eval_text import EvalError
 from fitq.format.container import HxFile
-from fitq.format.hadamard import RHT, hadamard_matrix, unrotate_weight
+from fitq.format.hadamard import RHT, hadamard_matrix, is_tp_col_sharded, unrotate_weight
 from fitq.format.header import (
     MATRIX_KINDS,
     ROW_CHUNK,
@@ -136,6 +136,7 @@ def _apply_hx_layer(
     lin_names: dict,
     *,
     activation: str = "a8",
+    sim_tp: int = 1,
     skipped_tables: list[str] | None = None,
 ) -> tuple[int, int]:
     """Overwrite quantized weights in decoder ``layer`` from ``hx``.
@@ -143,11 +144,16 @@ def _apply_hx_layer(
     Under ``activation="a8"`` (FORMAT.md §9.2), rotated packed/plain8 matrices (``rot_in > 1``)
     are loaded in their input-rotated basis ``W_c`` (with exact BF16 ``hi/lo`` split when running
     in BF16) and paired with per-token rotated INT8 activation quantization.
+    When ``sim_tp > 1``, K-sharded (row-parallel) linears and MoE ``down`` projections simulate
+    per-rank TP=N activation amax/quantization and BF16 partial-sum reduction.
     Returns ``(tensors_applied, a8_matrices_bound)``.
     """
     params = dict(layer.named_parameters())
     modules = dict(layer.named_modules())
-    inv_local, renames = build_ckpt_local_inv(arch.st if hasattr(arch, "st") else None)
+    st_obj = arch.st if hasattr(arch, "st") else None
+    inv_local, renames = build_ckpt_local_inv(st_obj)
+    tp_spec = getattr(st_obj, "tp_sharding", None)
+    eff_sim_tp = max(1, int(sim_tp))
     use_a8 = activation == "a8"
     applied = 0
     a8_bound = 0
@@ -181,6 +187,15 @@ def _apply_hx_layer(
                 if u_in is None:
                     u_in = RHT.from_signs(hx.signs(ent_lin["sign_in"]), rot_in_lin, device=p.device)
                     u_dense_cache[dkey] = u_in
+        lin_tp = 1
+        if u_in is not None and eff_sim_tp > 1 and is_tp_col_sharded(f"L{layer_idx}.in.{short_name}", tp_spec=tp_spec):
+            k_lin = int(p.shape[-1])
+            if k_lin % eff_sim_tp != 0 or (k_lin // eff_sim_tp) % int(u_in.b) != 0:
+                raise EvalError(
+                    f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with {tname!r} "
+                    f"(K={k_lin}, rot_in={u_in.b}; checkpoint requires --tp-safe {eff_sim_tp})"
+                )
+            lin_tp = eff_sim_tp
         if u_in is not None and type(mod) is nn.Linear:
             w = _weight_in_rotated(hx, tname)
             if tuple(w.shape) != tuple(p.shape):
@@ -190,7 +205,7 @@ def _apply_hx_layer(
             w_hi = w.to(device=p.device, dtype=p.dtype)
             w_lo = (w.to(device=p.device, dtype=torch.float32) - w_hi.float()).to(torch.bfloat16) if p.dtype == torch.bfloat16 else None
             p.data.copy_(w_hi)
-            _bind_a8_linear(mod, u_in, w_lo=w_lo)
+            _bind_a8_linear(mod, u_in, w_lo=w_lo, tp_ranks=lin_tp)
             a8_bound += 1
         else:
             w = hx.weight(tname)
@@ -200,7 +215,7 @@ def _apply_hx_layer(
                 )
             p.data.copy_(w.to(device=p.device, dtype=p.dtype))
             if u_in is not None and isinstance(mod, nn.Module):
-                _attach_a8_input_hook(mod, u_in)
+                _attach_a8_input_hook(mod, u_in, tp_ranks=lin_tp)
                 a8_bound += 1
         applied += 1
 
@@ -355,8 +370,19 @@ def _apply_hx_layer(
                     _finish_expert(e, ent, hx.weight(tn), False)
 
         if use_a8 and any_ex_a8:
+            if eff_sim_tp > 1:
+                dn_k = int(p_dn.shape[-1])
+                for e_chk, u_chk in enumerate(u_dn_list):
+                    if u_chk is not None and (dn_k % eff_sim_tp != 0 or (dn_k // eff_sim_tp) % int(u_chk.b) != 0):
+                        raise EvalError(
+                            f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with expert {e_chk} down "
+                            f"(K={dn_k}, rot_in={u_chk.b}; checkpoint requires --tp-safe {eff_sim_tp})"
+                        )
             only_key = next(iter(gu_keys)) if len(gu_keys) == 1 else None
             shared_u_gu = u_cache[only_key] if only_key is not None else None
-            _bind_a8_experts(ex_mod, u_gu_list, u_dn_list, shared_u_gu, gu_lo=gu_lo, dn_lo=dn_lo)
+            _bind_a8_experts(
+                ex_mod, u_gu_list, u_dn_list, shared_u_gu,
+                gu_lo=gu_lo, dn_lo=dn_lo, dn_tp_ranks=eff_sim_tp,
+            )
 
     return applied, a8_bound

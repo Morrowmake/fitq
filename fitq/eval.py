@@ -686,6 +686,7 @@ def _run_eval_passes(
     schedule: list[tuple[int, int]],
     logit_chunk: int,
     activation: str,
+    sim_tp: int = 1,
     dev: torch.device,
     dt: torch.dtype,
     dtype: str,
@@ -721,7 +722,7 @@ def _run_eval_passes(
                 f"rows={ti_p['rows']} seq_len={ti_p['seq_len']} batch_size={eff_bs_p} "
                 f"scored={ti_p['scored_tokens']:,}/{ti_p['total_valid_tokens']:,} "
                 f"score_tokens={ti_p['score_tokens_mode']} ({doc_tag}) "
-                f"activation={activation} device={dev_str} dtype={dtype}",
+                f"activation={activation}" + (f" sim_tp={sim_tp}" if int(sim_tp) > 1 else "") + f" device={dev_str} dtype={dtype}",
                 flush=True,
             )
         states.append({
@@ -958,7 +959,10 @@ def _run_eval_passes(
 
                 ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
                 has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
-                n_swapped, n_a8 = _apply_hx_layer(arch, layer, phys_l, hx, lin_names, activation=activation, skipped_tables=skipped_tables)
+                n_swapped, n_a8 = _apply_hx_layer(
+                    arch, layer, phys_l, hx, lin_names,
+                    activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
+                )
                 if phys_l not in seen_phys:
                     tensors_applied += n_swapped
                     a8_matrices += n_a8
@@ -1078,6 +1082,7 @@ def _run_eval_pass(
     batch_size: int | None,
     logit_chunk: int,
     activation: str,
+    sim_tp: int = 1,
     dev: torch.device,
     dt: torch.dtype,
     dtype: str,
@@ -1109,7 +1114,7 @@ def _run_eval_pass(
             "allow_oom": False,
         }],
         takes_app=takes_app, schedule=schedule, logit_chunk=logit_chunk,
-        activation=activation, dev=dev, dt=dt, dtype=dtype,
+        activation=activation, sim_tp=sim_tp, dev=dev, dt=dt, dtype=dtype,
         orig_name=orig_name, quant_name=quant_name, dev_str=dev_str, quiet=quiet,
         release_untied_embed=release_untied_embed,
         num_shards=num_shards,
@@ -1134,6 +1139,7 @@ def _build_eval_report(
     dev_str: str,
     dtype: str,
     activation: str,
+    sim_tp: int = 1,
     preset_key: str | None,
     in_sample_warning: bool,
     layers_evaluated: int,
@@ -1375,6 +1381,7 @@ def _build_eval_report(
     report: dict = {
         "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),
         "device": dev_str, "dtype": dtype, "activation_route": activation, "a8_matrices": a8_matrices,
+        **({"sim_tp": int(sim_tp)} if int(sim_tp) > 1 else {}),
         "batch_size": eff_bs, "score_tokens_mode": str(text_info["score_tokens_mode"]),
         "kl_mask_mode": kl_mask_mode, "kl_mask_summary": kl_mask_summary,
         "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
@@ -1414,6 +1421,7 @@ def evaluate_checkpoint(
     score_tokens: str = "auto",
     kl_mask: str = "auto",
     activation: str = "a8",
+    sim_tp: int = 1,
     device: str = "auto",
     gpus: str | None = None,
     dtype: str = "bf16",
@@ -1432,6 +1440,11 @@ def evaluate_checkpoint(
     activation = str(activation).strip().lower()
     if activation not in ACTIVATION_ROUTES:
         raise EvalError(f"Unsupported activation route {activation!r}: expected one of {ACTIVATION_ROUTES}")
+    sim_tp = int(sim_tp)
+    if sim_tp < 1:
+        raise EvalError(f"--sim-tp must be >= 1, got {sim_tp}")
+    if sim_tp > 1 and activation != "a8":
+        raise EvalError(f"--sim-tp {sim_tp} requires --activation a8 (got {activation!r})")
     score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
     if batch_size is not None and int(batch_size) < 1:
         raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
@@ -1617,6 +1630,7 @@ def evaluate_checkpoint(
             batch_size=batch_size,
             logit_chunk=logit_chunk,
             activation=activation,
+            sim_tp=sim_tp,
             dtype=dtype,
             model_settings=model_settings,
             trust_remote_code=trust_remote_code,
@@ -1650,6 +1664,7 @@ def evaluate_checkpoint(
                 dev_str=f"cuda:{','.join(used_gpus)}",
                 dtype=dtype,
                 activation=activation,
+                sim_tp=sim_tp,
                 preset_key=preset_key,
                 in_sample_warning=in_sample_s,
                 layers_evaluated=layers_eval_s,
@@ -1717,7 +1732,7 @@ def evaluate_checkpoint(
                 arch, hx, lin_names,
                 pass_specs=pass_specs,
                 takes_app=takes_app, schedule=schedule,
-                logit_chunk=logit_chunk, activation=activation,
+                logit_chunk=logit_chunk, activation=activation, sim_tp=sim_tp,
                 dev=dev, dt=dt, dtype=dtype,
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
@@ -1732,7 +1747,7 @@ def evaluate_checkpoint(
                 arch, hx, lin_names,
                 takes_app=takes_app, schedule=schedule,
                 ids=ids_1, score_mask=score_mask_1, text_info=text_info_1,
-                batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
+                batch_size=batch_size, logit_chunk=logit_chunk, activation=activation, sim_tp=sim_tp,
                 dev=dev, dt=dt, dtype=dtype,
                 teacher_noise=teacher_noise, teacher_noise_rows=int(teacher_noise_rows),
                 teacher_noise_group_key="row_categories",
@@ -1770,6 +1785,7 @@ def evaluate_checkpoint(
         dev_str=dev_str,
         dtype=dtype,
         activation=activation,
+        sim_tp=sim_tp,
         preset_key=preset_key,
         in_sample_warning=in_sample_warning,
         layers_evaluated=len(schedule),
@@ -1821,6 +1837,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
     p.add_argument("--activation", choices=list(ACTIVATION_ROUTES), default="a8",
                    help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")
+    p.add_argument("--sim-tp", type=int, default=1, metavar="N",
+                   help="Simulate TP=N row-parallel per-rank A8 activation quantization & partial-sum reduction (default: 1; requires --activation a8)")
     p.add_argument("--no-teacher-noise", action="store_true",
                    help="Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset).")
     p.add_argument("--teacher-noise-rows", type=int, default=DEFAULT_TEACHER_NOISE_ROWS,
@@ -1868,6 +1886,7 @@ def main(argv: list[str] | None = None) -> int:
                     orig_dir=orig_dir,
                     quant_path=quant_path,
                     activation=str(a.activation).strip().lower(),
+                    sim_tp=int(a.sim_tp),
                     dtype=a.dtype,
                     dev=dev,
                     dt=dt,
@@ -1905,7 +1924,7 @@ def main(argv: list[str] | None = None) -> int:
             a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
             no_long=bool(a.no_long),
             batch_size=a.batch_size, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
-            score_tokens=a.score_tokens, kl_mask=a.kl_mask, activation=a.activation, device=a.device, gpus=a.gpus, dtype=a.dtype,
+            score_tokens=a.score_tokens, kl_mask=a.kl_mask, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=a.gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
