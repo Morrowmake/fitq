@@ -8,8 +8,8 @@ authors:
 repository-code: "https://github.com/Morrowmake/fitq"
 url: "https://github.com/Morrowmake/fitq"
 license: Apache-2.0
-version: "1.0.3"
-date-released: "2026-12-11"
+version: "1.0.4"
+date-released: "2026-12-12"
 keywords:
   - quantization
   - llm

@@ -40,7 +40,7 @@ def test_cli_help_and_version():
 
     r_ver = subprocess.run([sys.executable, "-m", "fitq", "--version"], capture_output=True, text=True)
     assert r_ver.returncode == 0
-    assert "fitq 1.0.3" in r_ver.stdout
+    assert "fitq 1.0.4" in r_ver.stdout
 
 
 @pytest.mark.parametrize(
