@@ -23,6 +23,20 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
+
+#if defined(__HIP_PLATFORM_AMD__) && \
+    ((defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || defined(__GFX9__) || \
+     defined(__GFX8__) || defined(__GFX7__))
+#error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
+#endif
+
+#ifdef __HIP_PLATFORM_AMD__
+#define WARP_MASK 0xFFFFFFFFull
+#define WARP_MASK_LO16 0x0000FFFFull
+#else
+#define WARP_MASK 0xFFFFFFFFu
+#define WARP_MASK_LO16 0x0000FFFFu
+#endif
 #include <map>
 #include <mutex>
 #include <utility>
@@ -283,6 +297,21 @@ struct A32 {
   int mb4;
 };
 
+#ifdef __HIP_PLATFORM_AMD__
+__device__ __forceinline__ unsigned fitq_dp4a_uu(uint32_t a, uint32_t b, unsigned c) {
+  unsigned d = c;
+  d += (unsigned)((a & 0xFFu) * (b & 0xFFu));
+  d += (unsigned)(((a >> 8) & 0xFFu) * ((b >> 8) & 0xFFu));
+  d += (unsigned)(((a >> 16) & 0xFFu) * ((b >> 16) & 0xFFu));
+  d += (unsigned)(((a >> 24) & 0xFFu) * ((b >> 24) & 0xFFu));
+  return d;
+}
+#else
+__device__ __forceinline__ unsigned fitq_dp4a_uu(uint32_t a, uint32_t b, unsigned c) {
+  return __dp4a(a, b, c);
+}
+#endif
+
 // Cost type: fp32 weight-domain (default, FastConvert's arithmetic, bit-identical) or, with PMF_INT (opt-in, NOT
 // bit-identical), pmfast.cu's u8-domain int32 cost 32 sum q^2 - sum Y q (Y = rint(64 y), y = x / unit + centre),
 // renormalised by the beam minimum each step.
@@ -295,13 +324,22 @@ __device__ __forceinline__ int cfrom(uint32_t b) { return (int)b; }
 __device__ __forceinline__ int cmin(int a, int b) { return min(a, b); }
 __device__ __forceinline__ float cdiff(int a, int b) { return (float)(a - b); }
 __device__ __forceinline__ int dp4a_su(uint32_t a, uint32_t b, int c) {
+#ifdef __HIP_PLATFORM_AMD__
+  int d = c;
+  d += (int)(int8_t)(a & 0xFFu) * (int)(uint8_t)(b & 0xFFu);
+  d += (int)(int8_t)((a >> 8) & 0xFFu) * (int)(uint8_t)((b >> 8) & 0xFFu);
+  d += (int)(int8_t)((a >> 16) & 0xFFu) * (int)(uint8_t)((b >> 16) & 0xFFu);
+  d += (int)(int8_t)((a >> 24) & 0xFFu) * (int)(uint8_t)((b >> 24) & 0xFFu);
+  return d;
+#else
   int d;
   asm("dp4a.s32.u32 %0, %1, %2, %3;" : "=r"(d) : "r"(a), "r"(b), "r"(c));
   return d;
+#endif
 }
 __device__ __forceinline__ int icost(uint32_t r, uint32_t Ynh, uint32_t Ynl, int M) {
-  const int acc = (int)(__dp4a(r, r, 0u) << 5) + M;
-  const int lo = (int)__dp4a(Ynl, r, (unsigned)acc);
+  const int acc = (int)(fitq_dp4a_uu(r, r, 0u) << 5) + M;
+  const int lo = (int)fitq_dp4a_uu(Ynl, r, (unsigned)acc);
   return (dp4a_su(Ynh, r, 0) << 8) + lo;
 }
 #else
@@ -483,7 +521,7 @@ __device__ __forceinline__ void rank_sort(View<unsigned long long> keys, int m, 
     int cnt = 0;
     if (i < m)
       for (int k = part; k < m; k += tpe) cnt += keys[k] < ki;
-    for (int o = tpe >> 1; o > 0; o >>= 1) cnt += __shfl_xor_sync(0xffffffffu, cnt, o);
+    for (int o = tpe >> 1; o > 0; o >>= 1) cnt += __shfl_xor_sync(WARP_MASK, cnt, o);
     if (part == 0 && i < m && cnt < K) out[cnt] = ki;
   }
 }
@@ -546,10 +584,10 @@ __device__ __forceinline__ int pair_slot(View<int> pf5, int nslots, int p, int p
   if (nslots <= 1024) {
     const int l = threadIdx.x & 31, step = (nslots + 31) >> 5;
     const int i1 = l * step;
-    const unsigned b1 = __ballot_sync(0xffffffffu, i1 < nslots && pf5[i1] <= p0);
+    const unsigned b1 = __ballot_sync(WARP_MASK, i1 < nslots && pf5[i1] <= p0);
     const int base = (31 - __clz(b1)) * step;
     const int i2 = base + l;
-    const unsigned b2 = __ballot_sync(0xffffffffu, l < step && i2 < nslots && pf5[i2] <= p0);
+    const unsigned b2 = __ballot_sync(WARP_MASK, l < step && i2 < nslots && pf5[i2] <= p0);
     lo = base + 31 - __clz(b2);
   } else if (nslots <= 2048) {
     // opt L44 (keep 2048, 2-bit: ~1230 slots; the binary search below was 20 % of the MODE-6 pass-2 samples):
@@ -557,12 +595,12 @@ __device__ __forceinline__ int pair_slot(View<int> pf5, int nslots, int p, int p
     // (the predicate holds on a prefix, so the last passing index = base + count - 1)
     const int l = threadIdx.x & 31, step = (nslots + 31) >> 5;
     const int i1 = l * step;
-    const unsigned b1 = __ballot_sync(0xffffffffu, i1 < nslots && pf5[i1] <= p0);
+    const unsigned b1 = __ballot_sync(WARP_MASK, i1 < nslots && pf5[i1] <= p0);
     const int base = (31 - __clz(b1)) * step;
     int cnt = 0;
     for (int o = 0; o < step; o += 32) {
       const int i2 = base + o + l;
-      cnt += __popc(__ballot_sync(0xffffffffu, o + l < step && i2 < nslots && pf5[i2] <= p0));
+      cnt += __popc(__ballot_sync(WARP_MASK, o + l < step && i2 < nslots && pf5[i2] <= p0));
     }
     lo = base + cnt - 1;
   } else {
@@ -579,8 +617,8 @@ __device__ __forceinline__ int pair_slot(View<int> pf5, int nslots, int p, int p
     int c = 0;
 #pragma unroll
     for (int w = 16; w > 0; w >>= 1)
-      if (__shfl_sync(0xffffffffu, S, c + w - 1) <= pq) c += w;
-    if (__shfl_sync(0xffffffffu, S, 31) <= pq) c = 32;
+      if (__shfl_sync(WARP_MASK, S, c + w - 1) <= pq) c += w;
+    if (__shfl_sync(WARP_MASK, S, 31) <= pq) c = 32;
     if (!act) return 0;
     lo += c;
   } else if (!act) return 0;
@@ -764,14 +802,14 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int inc = loc;
 #pragma unroll
           for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, inc, o);
+            const int y = __shfl_up_sync(WARP_MASK, inc, o);
             if (lane >= o) inc += y;
           }
           if (lane == 31) wofs[wid] = inc;
           __syncthreads();
           const int wv = lane < NW ? wofs[lane] : 0;
-          int off = inc - loc + __reduce_add_sync(0xffffffffu, lane < wid ? wv : 0);
-          nslots = __reduce_add_sync(0xffffffffu, wv) >> 16;
+          int off = inc - loc + __reduce_add_sync(WARP_MASK, lane < wid ? wv : 0);
+          nslots = __reduce_add_sync(WARP_MASK, wv) >> 16;
           for (int q = q0; q < q1; q++) {
             const int cq = bcu[q], o = off & 0xFFFF;
             bst[q] = o;
@@ -837,13 +875,13 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int inc = loc;
 #pragma unroll
           for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, inc, o);
+            const int y = __shfl_up_sync(WARP_MASK, inc, o);
             if (lane >= o) inc += y;
           }
           if (lane == 31) wofs[wid] = inc;
           __syncthreads();
           int off = inc - loc;
-          if constexpr (MODE == 4) off += __reduce_add_sync(0xffffffffu, lane < wid ? wofs[lane] : 0);   // HcSelection
+          if constexpr (MODE == 4) off += __reduce_add_sync(WARP_MASK, lane < wid ? wofs[lane] : 0);   // HcSelection
           else for (int w = 0; w < wid; w++) off += wofs[w];
           for (int q = q0; q < q1; q++) { const int cq = bcu[q]; bst[q] = off; bcu[q] = off; off += cq; }
         }
@@ -883,14 +921,14 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int inc = loc;
 #pragma unroll
           for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, inc, o);
+            const int y = __shfl_up_sync(WARP_MASK, inc, o);
             if (lane >= o) inc += y;
           }
-          const unsigned mxw = __reduce_max_sync(0xffffffffu, (unsigned)mx);
+          const unsigned mxw = __reduce_max_sync(WARP_MASK, (unsigned)mx);
           if (lane == 31) wofs[wid] = inc;
           if (lane == 0 && mxw > 256u) atomicMax(&sci[52], (int)mxw);
           __syncthreads();
-          int off = inc - loc + __reduce_add_sync(0xffffffffu, lane < wid ? wofs[lane] : 0);
+          int off = inc - loc + __reduce_add_sync(WARP_MASK, lane < wid ? wofs[lane] : 0);
           for (int q = q0; q < q1; q++) { const int cq = bcu[q]; bst[q] = off; bcu[q] = off; off += cq; }
         }
         __syncthreads();
@@ -922,14 +960,14 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         const int pos = r0 + tid;
         const unsigned long long k = pos < Kc ? sget(pos) : 0ull;
         const bool f = pos < Kc && (pos == 0 || (uint32_t)(sget(pos - 1) >> 32) != (uint32_t)(k >> 32));
-        const unsigned bb = __ballot_sync(0xffffffffu, f);
+        const unsigned bb = __ballot_sync(WARP_MASK, f);
         if (lane == 0) wofs[wid] = __popc(bb);
         __syncthreads();
         int off = tot;
         if constexpr (MODE == 4) {   // HcSelection: the warp offsets by two warp reductions (were two serial loops)
           const int wv = lane < NW ? wofs[lane] : 0;
-          off += __reduce_add_sync(0xffffffffu, lane < wid ? wv : 0);
-          tot += __reduce_add_sync(0xffffffffu, wv);
+          off += __reduce_add_sync(WARP_MASK, lane < wid ? wv : 0);
+          tot += __reduce_add_sync(WARP_MASK, wv);
         } else {
           for (int w = 0; w < wid; w++) off += wofs[w];
           for (int w = 0; w < NW; w++) tot += wofs[w];
@@ -980,7 +1018,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int inc = s2;
 #pragma unroll
           for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, inc, o);
+            const int y = __shfl_up_sync(WARP_MASK, inc, o);
             if (lane >= o) inc += y;
           }
           hist[64 + 2 * lane] = inc - s2;
@@ -1041,9 +1079,9 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         const float d1 = fmaf(-t256<1>(q << 8, a.K256, a.c256), a.u256, x1);
         const float d2 = fmaf(-t256<2>(q << 16, a.K256, a.c256), a.u256, x2);
         const float d3 = fmaf(-t256<3>(q << 24, a.K256, a.c256), a.u256, x3);
-        const unsigned k1 = __reduce_min_sync(0xffffffffu, __float_as_uint(fabsf(d1)));
-        const unsigned k2 = __reduce_min_sync(0xffffffffu, __float_as_uint(fabsf(d2)));
-        const unsigned k3 = __reduce_min_sync(0xffffffffu, __float_as_uint(fabsf(d3)));
+        const unsigned k1 = __reduce_min_sync(WARP_MASK, __float_as_uint(fabsf(d1)));
+        const unsigned k2 = __reduce_min_sync(WARP_MASK, __float_as_uint(fabsf(d2)));
+        const unsigned k3 = __reduce_min_sync(WARP_MASK, __float_as_uint(fabsf(d3)));
         if (lane == 0) {
           atomicMin((unsigned*)&sci[40], k1);
           atomicMin((unsigned*)&sci[41], k2);
@@ -1059,7 +1097,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         for (int sl = tid; sl < nslots; sl += NT)
           nv += ((((sbk[sl] << kS) ^ cv) & cm & ~(uint32_t)(R - 1)) == 0u) ? lowc : 0;
       }
-      nv = __reduce_add_sync(0xffffffffu, nv);
+      nv = __reduce_add_sync(WARP_MASK, nv);
       if (lane == 0 && nv) atomicAdd(&sci[43], nv);
       __syncthreads();
       const float dm1 = __uint_as_float((uint32_t)sci[40]), dm2 = __uint_as_float((uint32_t)sci[41]);
@@ -1080,8 +1118,8 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         tb5[tid] = b5;
         key5 = ((unsigned long long)__float_as_uint(b5) << 32) | r;
         buf[tid] = key5;
-        const unsigned mn = __reduce_min_sync(0xffffffffu, __float_as_uint(b5));
-        const unsigned mx = __reduce_max_sync(0xffffffffu, __float_as_uint(b5));
+        const unsigned mn = __reduce_min_sync(WARP_MASK, __float_as_uint(b5));
+        const unsigned mx = __reduce_max_sync(WARP_MASK, __float_as_uint(b5));
         if (lane == 0) { atomicMin((unsigned*)&sci[50], mn); atomicMax((unsigned*)&sci[51], mx); }
       }
       __syncthreads();
@@ -1098,7 +1136,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         int inc = c5;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-          const int y = __shfl_up_sync(0xffffffffu, inc, o);
+          const int y = __shfl_up_sync(WARP_MASK, inc, o);
           if (lane >= o) inc += y;
         }
         if (lane == 31) wofs[wid] = inc;
@@ -1201,12 +1239,12 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int inc = hist[b0 + lane];
 #pragma unroll
           for (int o = 1; o < 32; o <<= 1) {
-            const int y = __shfl_up_sync(0xffffffffu, inc, o);
+            const int y = __shfl_up_sync(WARP_MASK, inc, o);
             if (lane >= o) inc += y;
           }
-          const unsigned hit = __ballot_sync(0xffffffffu, acc + inc >= a.f6p);
+          const unsigned hit = __ballot_sync(WARP_MASK, acc + inc >= a.f6p);
           if (hit) { eb = b0 + __ffs(hit) - 1; break; }
-          acc += __shfl_sync(0xffffffffu, inc, 31);
+          acc += __shfl_sync(WARP_MASK, inc, 31);
         }
         if (lane == 0) sci[47] = eb;
       }
@@ -1229,12 +1267,12 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         int inc = racy ? atomicAdd(&hist[b0 + lane], 0) : hist[b0 + lane];
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-          const int y = __shfl_up_sync(0xffffffffu, inc, o);
+          const int y = __shfl_up_sync(WARP_MASK, inc, o);
           if (lane >= o) inc += y;
         }
-        const unsigned hit = __ballot_sync(0xffffffffu, acc + inc >= want6);
+        const unsigned hit = __ballot_sync(WARP_MASK, acc + inc >= want6);
         if (hit) { eb = b0 + __ffs(hit) - 1; break; }
-        acc += __shfl_sync(0xffffffffu, inc, 31);
+        acc += __shfl_sync(WARP_MASK, inc, 31);
       }
       return eb;
     };
@@ -1255,7 +1293,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           cnt++;
         }
       }
-      cnt = __reduce_add_sync(0xffffffffu, cnt);
+      cnt = __reduce_add_sync(WARP_MASK, cnt);
       if (lane == 0 && cnt) atomicAdd(&sci[53], cnt);
       __syncthreads();
       return sci[53];
@@ -1276,11 +1314,11 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
       __syncthreads();
 #pragma unroll
       for (int r = 0; r < 8; r++) {
-        const unsigned bb = __ballot_sync(0xffffffffu, (km >> r) & 1u);
+        const unsigned bb = __ballot_sync(WARP_MASK, (km >> r) & 1u);
         if (bb) {
           int base = 0;
           if (lane == 0) base = atomicAdd(&sci[0], __popc(bb));
-          base = __shfl_sync(0xffffffffu, base, 0);
+          base = __shfl_sync(WARP_MASK, base, 0);
           if ((km >> r) & 1u) kput(base + __popc(bb & ((1u << lane) - 1u)), kr[r]);
         }
       }
@@ -1288,11 +1326,11 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         const int i = i0 + tid;
         const unsigned long long key = i < m ? spl6[i - BUF] : 0ull;
         const bool kp = i < m && cdiff(kcost((uint32_t)(key >> 32)), Mmin) < Tg;
-        const unsigned bb = __ballot_sync(0xffffffffu, kp);
+        const unsigned bb = __ballot_sync(WARP_MASK, kp);
         if (bb) {
           int base = 0;
           if (lane == 0) base = atomicAdd(&sci[0], __popc(bb));
-          base = __shfl_sync(0xffffffffu, base, 0);
+          base = __shfl_sync(WARP_MASK, base, 0);
           if (kp) kput(base + __popc(bb & ((1u << lane) - 1u)), key);
         }
       }
@@ -1332,11 +1370,11 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
             const float d0 = fmaf(-t256<0>(w, a.K256, a.c256), a.u256, x0);
             const float d1 = fmaf(-t256<1>(w, a.K256, a.c256), a.u256, x1);
             const bool ps = cdiff((cost_t)0 + fmaf(dm3, dm3, fmaf(dm2, dm2, fmaf(d1, d1, fmaf(d0, d0, 0.f)))), Mmin) < T;
-            const unsigned bb = __ballot_sync(0xffffffffu, ps);
+            const unsigned bb = __ballot_sync(WARP_MASK, ps);
             if (bb) {
               int base = 0;
               if (lane == 0) base = atomicAdd(&sci[55], __popc(bb));
-              base = __shfl_sync(0xffffffffu, base, 0);
+              base = __shfl_sync(WARP_MASK, base, 0);
               const int idx = base + __popc(bb & ((1u << lane) - 1u));
               if (ps && idx < cap) l6[idx] = (uint16_t)s16;
             }
@@ -1376,7 +1414,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         int inc = loc;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-          const int y = __shfl_up_sync(0xffffffffu, inc, o);
+          const int y = __shfl_up_sync(WARP_MASK, inc, o);
           if (lane >= o) inc += y;
         }
         if (lane == 31) wofs[wid] = inc;
@@ -1403,11 +1441,11 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int ch;
           if (a.dyn5) {
             if (rd == 0) ch = wid;
-            else if (G6) ch = __shfl_sync(0xffffffffu, nxt5, 0);
+            else if (G6) ch = __shfl_sync(WARP_MASK, nxt5, 0);
             else {
               int v = 0;
               if (lane == 0) v = atomicAdd(&sci[49], 1);
-              ch = __shfl_sync(0xffffffffu, v, 0);
+              ch = __shfl_sync(WARP_MASK, v, 0);
             }
             if (ch >= nchunks) break;
             // opt L49 (MODE 6): the next round's chunk is claimed now, so the atomic's latency overlaps this
@@ -1424,7 +1462,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           if (G6 && a.lt6) {
             int v = 0;
             if (lane == 0) v = atomicAdd(&sci[56], 0);   // (an atomic read: other warps may lower it meanwhile)
-            Tw = __int_as_float(__shfl_sync(0xffffffffu, v, 0));
+            Tw = __int_as_float(__shfl_sync(WARP_MASK, v, 0));
           }
           const bool act = p < npairs;
           cost_t best[CPT];
@@ -1473,7 +1511,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
               bool need = act && cdiff(M0 + bnd, Mmin) < T;
               if (cend_t && u != (uint32_t)en) need = false;
               if (cbits > 0 && (u & cmask) != cval) need = false;
-              const unsigned bb = __ballot_sync(0xffffffffu, need);
+              const unsigned bb = __ballot_sync(WARP_MASK, need);
               if (need) wl[nit + __popc(bb & ((1u << lane) - 1u))] = (unsigned char)(lane * CPT + i);
               nit += __popc(bb);
               uu[i] = u;
@@ -1484,8 +1522,8 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
               const bool has = q < nit;
               const int item = has ? (int)wl[q] : 0;
               const int src = item / CPT, ii = item % CPT;
-              const int ssl = __shfl_sync(0xffffffffu, sl, src), spos = __shfl_sync(0xffffffffu, pos, src);
-              const uint32_t sr = (uint32_t)__shfl_sync(0xffffffffu, (int)r, src);
+              const int ssl = __shfl_sync(WARP_MASK, sl, src), spos = __shfl_sync(WARP_MASK, pos, src);
+              const uint32_t sr = (uint32_t)__shfl_sync(WARP_MASK, (int)r, src);
               const uint32_t sbkk = has ? sbk[ssl] : 0u;
               const uint32_t c = sr + (uint32_t)NRES5 * (uint32_t)ii, u = (sbkk << kS) | c;
               const uint32_t s17 = ((sbkk & 31u) << kS) | c;
@@ -1511,10 +1549,10 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
                 int inc = nq;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                  const int y = __shfl_up_sync(0xffffffffu, inc, o);
+                  const int y = __shfl_up_sync(WARP_MASK, inc, o);
                   if (lane >= o) inc += y;
                 }
-                const int W = __shfl_sync(0xffffffffu, inc, 31);
+                const int W = __shfl_sync(WARP_MASK, inc, 31);
                 unsigned* bw = reinterpret_cast<unsigned*>(wl + 256);   // 32 per-candidate minima of this warp
                 bw[lane] = 0x7F800000u;
                 __syncwarp();
@@ -1524,13 +1562,13 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
 #pragma unroll
                   for (int s = 0; s < 5; s++) {
                     const int mid = (ql + qh) >> 1;
-                    if (__shfl_sync(0xffffffffu, inc, mid) > f) qh = mid; else ql = mid + 1;
+                    if (__shfl_sync(WARP_MASK, inc, mid) > f) qh = mid; else ql = mid + 1;
                   }
                   const int qq = f < W ? ql : 0;
-                  const int kq = __shfl_sync(0xffffffffu, k0 - (inc - nq), qq) + f;   // k0 + (f - exclusive count)
-                  const uint32_t Bcq = (uint32_t)__shfl_sync(0xffffffffu, (int)Bc1, qq);
-                  const uint32_t Bdq = (uint32_t)__shfl_sync(0xffffffffu, (int)Bd1, qq);
-                  const float eq = __shfl_sync(0xffffffffu, e01, qq);
+                  const int kq = __shfl_sync(WARP_MASK, k0 - (inc - nq), qq) + f;   // k0 + (f - exclusive count)
+                  const uint32_t Bcq = (uint32_t)__shfl_sync(WARP_MASK, (int)Bc1, qq);
+                  const uint32_t Bdq = (uint32_t)__shfl_sync(WARP_MASK, (int)Bd1, qq);
+                  const float eq = __shfl_sync(WARP_MASK, e01, qq);
                   if (f < W) {
                     const uint2 am = E[kq];
                     const cost_t M = cfrom(am.y);
@@ -1554,11 +1592,11 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
                 }
               }
               const bool below = has && cdiff(bst, Mmin) < T;
-              const unsigned bb = __ballot_sync(0xffffffffu, below);
+              const unsigned bb = __ballot_sync(WARP_MASK, below);
               if (bb) {
                 int base = 0;
                 if (lane == 0) base = atomicAdd(&sci[0], __popc(bb));
-                base = __shfl_sync(0xffffffffu, base, 0);
+                base = __shfl_sync(WARP_MASK, base, 0);
                 if (below) {
                   const int idx = base + __popc(bb & ((1u << lane) - 1u));
                   int bin = (int)(cdiff(bst, Mmin) * bsc);
@@ -1715,18 +1753,18 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
 #pragma unroll
             for (int i = 0; i < CPT; i++) bmask |= cdiff(best[i], Mmin) < Tw ? (1u << i) : 0u;
           }
-          if (__any_sync(0xffffffffu, bmask != 0u)) {
+          if (__any_sync(WARP_MASK, bmask != 0u)) {
             // opt L29 (as in the generic pass below): one shared atomic per warp and round
             unsigned bbs[CPT];
             int tot = 0;
 #pragma unroll
             for (int i = 0; i < CPT; i++) {
-              bbs[i] = __ballot_sync(0xffffffffu, (bmask >> i) & 1u);
+              bbs[i] = __ballot_sync(WARP_MASK, (bmask >> i) & 1u);
               tot += __popc(bbs[i]);
             }
             int base = 0;
             if (lane == 0) base = atomicAdd(&sci[0], tot);
-            base = __shfl_sync(0xffffffffu, base, 0);
+            base = __shfl_sync(WARP_MASK, base, 0);
             // opt L46 (MODE 6 with the spill area): the warp whose stored keys cross the trigger count lowers the
             // working threshold to the upper edge (+1 bin) of the bin where the keys stored so far reach want: at least
             // want stored keys lie below it (hist counts only grow, so a racy read undercounts), so the final count
@@ -1734,7 +1772,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
             if (G6 && a.lt6) {
               int trg = 0;
               if (lane == 0) trg = atomicAdd(&sci[57], 0);
-              trg = __shfl_sync(0xffffffffu, trg, 0);
+              trg = __shfl_sync(WARP_MASK, trg, 0);
               if (base < trg && base + tot >= trg) {
                 const int eb = edge6(K + K / 2 < BUF ? K + K / 2 : K, true);
                 if (lane == 0) {
@@ -1800,13 +1838,13 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
                 int inc = s;
 #pragma unroll
                 for (int o = 1; o < 32; o <<= 1) {
-                  const int y = __shfl_up_sync(0xffffffffu, inc, o);
+                  const int y = __shfl_up_sync(WARP_MASK, inc, o);
                   if (lane >= o) inc += y;
                 }
                 if (lane == 31) wofs[wid] = inc;
                 if (tid == 0) sci[47] = NB;
                 __syncthreads();
-                const int ex = inc - s + __reduce_add_sync(0xffffffffu, lane < wid ? wofs[lane] : 0);
+                const int ex = inc - s + __reduce_add_sync(WARP_MASK, lane < wid ? wofs[lane] : 0);
                 if ((tid == 0 || ex < want1) && ex + h0 >= want1) sci[47] = 2 * tid;
                 else if (ex + h0 < want1 && ex + s >= want1) sci[47] = 2 * tid + 1;
                 hist[2 * tid] = 0;
@@ -1821,18 +1859,18 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
 #pragma unroll
               for (int i = 0; i < CPT; i++) {
                 const bool kp = i * NT + tid < f1 && cdiff(kcost((uint32_t)(kr[i] >> 32)), Mmin) < T;
-                const unsigned bb = __ballot_sync(0xffffffffu, kp);
+                const unsigned bb = __ballot_sync(WARP_MASK, kp);
                 if (bb) {
                   int base = 0;
                   if (lane == 0) base = atomicAdd(&sci[0], __popc(bb));
-                  base = __shfl_sync(0xffffffffu, base, 0);
+                  base = __shfl_sync(WARP_MASK, base, 0);
                   if (kp) {
                     kput(base + __popc(bb & ((1u << lane) - 1u)), kr[i]);
                   }
                 }
               }
             }
-            sld = __shfl_sync(0xffffffffu, nxt4, 0);
+            sld = __shfl_sync(WARP_MASK, nxt4, 0);
           }
           if (sld * SPW >= nslots) break;
           // Enc4 T5: the next round's slot is claimed now, so the shared atomic's latency overlaps this slot's work
@@ -1932,11 +1970,11 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
               for (int i = 0; i < CPT; i++) {
                 const uint32_t P = P0 + (uint32_t)(i & 1) * B1 + (uint32_t)(i >> 1) * B64;
                 const uint32_t H = P & 0xF0F0F0F0u;
-                const uint32_t X = __dp4a(H, 0x00030303u, __dp4a(P, 0x00010101u, 0u));
+                const uint32_t X = fitq_dp4a_uu(H, 0x00030303u, fitq_dp4a_uu(P, 0x00010101u, 0u));
                 // Enc4 T4: (65 X) & 64 = 64 x parity(w0p + w1p) (bit 6 of X + 64 X = X's bit 6 xor bit 0: no carry
                 // into bit 6); such a lane's row moves into the table copy (the same cell's float; CMP: one table)
                 rw[i] = X + (CMP ? 0u : (((X * 65u) & 64u) >> 6) * (uint32_t)TB4C);
-                const uint32_t sp = __dp4a(H, 0x03000000u, __dp4a(P, 0x01000000u, 0x30u));
+                const uint32_t sp = fitq_dp4a_uu(H, 0x03000000u, fitq_dp4a_uu(P, 0x01000000u, 0x30u));
                 if (i & 1) zp[i >> 1] |= sp << 16; else zp[i >> 1] = sp;
               }
               auto cell2 = [&](int j, uint32_t e2, float& va, float& vb) {
@@ -2062,7 +2100,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
             bmask |= (have && cdiff(best[i], Mmin) < T) ? (1u << i) : 0u;
           }
         }
-        if (__any_sync(0xffffffffu, bmask != 0u)) {
+        if (__any_sync(WARP_MASK, bmask != 0u)) {
           if constexpr (MODE == 4) {
             // HcSelection (mode 4): one warp scan of the per-lane counts reserves the warp's keys lane-major (each
             // lane's keys consecutive), one shared atomic per warp and round as L29; the key is only written, not
@@ -2075,12 +2113,12 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
             int inc = myc;
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-              const int y = __shfl_up_sync(0xffffffffu, inc, o);
+              const int y = __shfl_up_sync(WARP_MASK, inc, o);
               if (lane >= o) inc += y;
             }
             int base = 0;
             if (lane == 31) base = atomicAdd(&sci[0], inc);
-            base = __shfl_sync(0xffffffffu, base, 31) + inc - myc;
+            base = __shfl_sync(WARP_MASK, base, 31) + inc - myc;
             int pos = base;
 #pragma unroll
             for (int i = 0; i < CPT; i++) {
@@ -2113,12 +2151,12 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           int tot = 0;
 #pragma unroll
           for (int i = 0; i < CPT; i++) {
-            bbs[i] = __ballot_sync(0xffffffffu, (bmask >> i) & 1u);
+            bbs[i] = __ballot_sync(WARP_MASK, (bmask >> i) & 1u);
             tot += __popc(bbs[i]);
           }
           int base = 0;
           if (lane == 0) base = atomicAdd(&sci[0], tot);
-          base = __shfl_sync(0xffffffffu, base, 0);
+          base = __shfl_sync(WARP_MASK, base, 0);
 #pragma unroll
           for (int i = 0; i < CPT; i++) {
             if ((bmask >> i) & 1u) {
@@ -2133,7 +2171,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           }
         }
         if (!AN) {
-          lval = __reduce_add_sync(0xffffffffu, lval);
+          lval = __reduce_add_sync(WARP_MASK, lval);
           if (lane == 0 && lval) atomicAdd(&sci[1], lval);
         }
       }
@@ -2182,12 +2220,12 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
             int inc = hist[b0 + lane];
 #pragma unroll
             for (int o = 1; o < 32; o <<= 1) {
-              const int y = __shfl_up_sync(0xffffffffu, inc, o);
+              const int y = __shfl_up_sync(WARP_MASK, inc, o);
               if (lane >= o) inc += y;
             }
-            const unsigned hit = __ballot_sync(0xffffffffu, acc + inc >= want);
+            const unsigned hit = __ballot_sync(WARP_MASK, acc + inc >= want);
             if (hit) { eb = b0 + __ffs(hit) - 1; break; }
-            acc += __shfl_sync(0xffffffffu, inc, 31);
+            acc += __shfl_sync(WARP_MASK, inc, 31);
           }
           if (lane == 0) sci[47] = eb;
         }
@@ -2314,15 +2352,15 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         int inc = s, mx = m;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-          const int y = __shfl_up_sync(0xffffffffu, inc, o), z = __shfl_up_sync(0xffffffffu, mx, o);
+          const int y = __shfl_up_sync(WARP_MASK, inc, o), z = __shfl_up_sync(WARP_MASK, mx, o);
           if (lane >= o) { inc += y; mx = max(mx, z); }
         }
-        const int mxe = __shfl_up_sync(0xffffffffu, mx, 1);   // exclusive prefix max inside the warp
+        const int mxe = __shfl_up_sync(WARP_MASK, mx, 1);   // exclusive prefix max inside the warp
         if (lane == 31) { wofs[wid] = inc; sci[4 + wid] = mx; }
         if (tid == 0) { sci[44] = NB; sci[45] = 0; sci[46] = 0; }
         __syncthreads();
-        const int ex = inc - s + __reduce_add_sync(0xffffffffu, lane < wid ? wofs[lane] : 0);
-        const int pm = max(lane > 0 ? mxe : 0, (int)__reduce_max_sync(0xffffffffu, lane < wid ? (unsigned)sci[4 + lane] : 0u));
+        const int ex = inc - s + __reduce_add_sync(WARP_MASK, lane < wid ? wofs[lane] : 0);
+        const int pm = max(lane > 0 ? mxe : 0, (int)__reduce_max_sync(WARP_MASK, lane < wid ? (unsigned)sci[4 + lane] : 0u));
         if (ex < Kn && ex + h0 >= Kn) { sci[44] = 2 * tid; sci[45] = ex + h0; sci[46] = max(pm, h0); }
         else if (ex + h0 < Kn && ex + s >= Kn) { sci[44] = 2 * tid + 1; sci[45] = ex + s; sci[46] = max(pm, m); }
         hist[2 * tid] = ex;            // bin starts
@@ -2340,14 +2378,14 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
         int inc = s;
 #pragma unroll
         for (int o = 1; o < 32; o <<= 1) {
-          const int y = __shfl_up_sync(0xffffffffu, inc, o);
+          const int y = __shfl_up_sync(WARP_MASK, inc, o);
           if (lane >= o) inc += y;
         }
         if (lane == 31) wofs[wid] = inc;
         if (tid == 0) { sci[44] = NB; sci[45] = 0; sci[46] = 0; }
         __syncthreads();
         int ex = inc - s;
-        if constexpr (MODE == 4) ex += __reduce_add_sync(0xffffffffu, lane < wid ? wofs[lane] : 0);   // HcSelection
+        if constexpr (MODE == 4) ex += __reduce_add_sync(WARP_MASK, lane < wid ? wofs[lane] : 0);   // HcSelection
         else for (int w = 0; w < wid; w++) ex += wofs[w];
         if (ex < Kn && ex + h0 >= Kn) { sci[44] = 2 * tid; sci[45] = ex + h0; }
         else if (ex + h0 < Kn && ex + s >= Kn) { sci[44] = 2 * tid + 1; sci[45] = ex + s; }
@@ -2504,7 +2542,7 @@ __global__ void __launch_bounds__(NT, 1024 / NT) pm32_fwd(const float* __restric
           }
           }
         }
-        for (int o = tpw >> 1; o > 0; o >>= 1) pj = min(pj, __shfl_xor_sync(0xffffffffu, pj, o));
+        for (int o = tpw >> 1; o > 0; o >>= 1) pj = min(pj, __shfl_xor_sync(WARP_MASK, pj, o));
         if (act && part == 0) {
           const size_t ob = ((size_t)b * n + t) * K + r;
           gl[ob] = u;
@@ -2730,7 +2768,7 @@ __device__ __forceinline__ int hist_shift(uint32_t span) {
 
 template <typename T>
 __device__ __forceinline__ void warp_bitonic_step(T& val, int lane, int j2, bool ascending) {
-  const T other = __shfl_xor_sync(0xFFFFFFFFu, val, j2);
+  const T other = __shfl_xor_sync(WARP_MASK, val, j2);
   const bool take_min = (((lane & j2) == 0) == ascending);
   val = take_min ? min(val, other) : max(val, other);
 }
@@ -2882,17 +2920,17 @@ __device__ __forceinline__ void scan_hist_edge(SyAvFixed* F, int target_k, int i
       int inc = hv;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        const int y = __shfl_up_sync(WARP_MASK, inc, off);
         if (lane >= off) inc += y;
       }
-      const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= target_k);
+      const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= target_k);
       if (hb) {
         const int lhit = __ffs(hb) - 1;
         eb = b0 + lhit;
-        prev_acc = acc + __shfl_sync(0xFFFFFFFFu, inc - hv, lhit);
+        prev_acc = acc + __shfl_sync(WARP_MASK, inc - hv, lhit);
         break;
       }
-      acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+      acc += __shfl_sync(WARP_MASK, inc, 31);
     }
     if (lane == 0) {
       F->sci[7] = eb;
@@ -2932,16 +2970,16 @@ __device__ __forceinline__ void sort_bkeys32_radix_dev(
       int inc = c;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        const int y = __shfl_up_sync(WARP_MASK, inc, off);
         if (lane >= off) inc += y;
       }
       const int off_v = acc + (inc - c);
       bin_off[b0 + lane] = off_v;
       bin_cur[b0 + lane] = off_v;
-      acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+      acc += __shfl_sync(WARP_MASK, inc, 31);
     }
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+    for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(WARP_MASK, mx, off));
     if (lane == 0) F->sci[15] = mx;
   }
   __syncthreads();
@@ -3016,8 +3054,8 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    l_min = min(l_min, __shfl_xor_sync(0xFFFFFFFFu, l_min, off));
-    l_max = max(l_max, __shfl_xor_sync(0xFFFFFFFFu, l_max, off));
+    l_min = min(l_min, __shfl_xor_sync(WARP_MASK, l_min, off));
+    l_max = max(l_max, __shfl_xor_sync(WARP_MASK, l_max, off));
   }
   for (int i = tid; i < NBIN; i += NT_T) bin_cnt[i] = 0;
   if (tid == 0) { F->sci[14] = 0x7F800000; F->sci[15] = 0; }
@@ -3057,29 +3095,29 @@ __device__ __noinline__ void topk_and_sort_radix_dev(
       int inc = c;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        const int y = __shfl_up_sync(WARP_MASK, inc, off);
         if (lane >= off) inc += y;
       }
       const int off_v = acc + (inc - c);
       bin_off[b0 + lane] = off_v;
       bin_cur[b0 + lane] = off_v;
       if (!found) {
-        const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+        const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= K);
         if (hb) {
           const int lhit = __ffs(hb) - 1;
           eb = b0 + lhit;
-          eb_end = acc + __shfl_sync(0xFFFFFFFFu, inc, lhit);
+          eb_end = acc + __shfl_sync(WARP_MASK, inc, lhit);
           found = true;
           mx = max(mx, (lane <= lhit) ? c : 0);
         } else {
           mx = max(mx, c);
         }
       }
-      acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+      acc += __shfl_sync(WARP_MASK, inc, 31);
     }
     if (!found) eb_end = acc;
     #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(0xFFFFFFFFu, mx, off));
+    for (int off = 16; off > 0; off >>= 1) mx = max(mx, __shfl_xor_sync(WARP_MASK, mx, off));
     if (lane == 0) {
       F->sci[7] = eb;
       F->sci[8] = eb_end;
@@ -3163,11 +3201,11 @@ __device__ __noinline__ int gather_stored_dev(
   __syncthreads();
   auto emit_r = [&](int r, unsigned long long val) __attribute__((always_inline)) {
     const bool keep = ((km >> r) & 1u) != 0u;
-    const unsigned bb = __ballot_sync(0xFFFFFFFFu, keep);
+    const unsigned bb = __ballot_sync(WARP_MASK, keep);
     if (bb) {
       int bw = 0;
       if (lane == 0) bw = atomicAdd(&F->sci[2], __popc(bb));
-      bw = __shfl_sync(0xFFFFFFFFu, bw, 0);
+      bw = __shfl_sync(WARP_MASK, bw, 0);
       if (keep) buf[bw + __popc(bb & ((1u << lane) - 1u))] = val;
     }
   };
@@ -3185,11 +3223,11 @@ __device__ __noinline__ int gather_stored_dev(
       kv = my_spill[i - BUF];
       keep = ((uint32_t)(kv >> 32) < u_cut);
     }
-    const unsigned bb = __ballot_sync(0xFFFFFFFFu, keep);
+    const unsigned bb = __ballot_sync(WARP_MASK, keep);
     if (bb) {
       int bw = 0;
       if (lane == 0) bw = atomicAdd(&F->sci[2], __popc(bb));
-      bw = __shfl_sync(0xFFFFFFFFu, bw, 0);
+      bw = __shfl_sync(WARP_MASK, bw, 0);
       if (keep) buf[bw + __popc(bb & ((1u << lane) - 1u))] = kv;
     }
   }
@@ -3214,7 +3252,7 @@ __device__ __noinline__ int resolve_spill_dev(
       const unsigned long long kv = (i < BUF) ? buf[i] : my_spill[i - BUF];
       if ((uint32_t)(kv >> 32) < g_hi) lc++;
     }
-    lc = __reduce_add_sync(0xFFFFFFFFu, lc);
+    lc = __reduce_add_sync(WARP_MASK, lc);
     if (lane == 0 && lc) atomicAdd(&F->sci[9], lc);
     __syncthreads();
     const int c_sub = F->sci[9];
@@ -3239,7 +3277,7 @@ __device__ __noinline__ int resolve_spill_dev(
         else atomicAdd(&F->hist[(int)((uc - g_lo) >> sh)], 1);
       }
     }
-    nlt_l = __reduce_add_sync(0xFFFFFFFFu, nlt_l);
+    nlt_l = __reduce_add_sync(WARP_MASK, nlt_l);
     if (lane == 0 && nlt_l) atomicAdd(&F->sci[9], nlt_l);
     __syncthreads();
     scan_hist_edge(F, K, F->sci[9]);
@@ -3298,16 +3336,16 @@ __device__ __noinline__ void prepare_step_bounds_dev(
     unsigned long long key0 = ((unsigned long long)__float_as_uint(e0) << 8) | (unsigned long long)q;
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
-      key0 = min(key0, __shfl_xor_sync(0xFFFFFFFFu, key0, off));
+      key0 = min(key0, __shfl_xor_sync(WARP_MASK, key0, off));
     }
     if (lane == 0) atomicMin(&buf[0], key0);
 
     const float d1 = fabsf(fmaf(-t256m<1>(q << 8, K256), u256, x1));
     const float d2 = fabsf(fmaf(-t256m<2>(q << 16, K256), u256, x2));
     const float d3 = fabsf(fmaf(-t256m<3>(q << 24, K256), u256, x3));
-    const unsigned k1 = __reduce_min_sync(0xFFFFFFFFu, __float_as_uint(d1));
-    const unsigned k2 = __reduce_min_sync(0xFFFFFFFFu, __float_as_uint(d2));
-    const unsigned k3 = __reduce_min_sync(0xFFFFFFFFu, __float_as_uint(d3));
+    const unsigned k1 = __reduce_min_sync(WARP_MASK, __float_as_uint(d1));
+    const unsigned k2 = __reduce_min_sync(WARP_MASK, __float_as_uint(d2));
+    const unsigned k3 = __reduce_min_sync(WARP_MASK, __float_as_uint(d3));
     if (lane == 0) {
       atomicMin(reinterpret_cast<unsigned int*>(&F->sci[56]), k1);
       atomicMin(reinterpret_cast<unsigned int*>(&F->sci[57]), k2);
@@ -3351,11 +3389,11 @@ __device__ __noinline__ void prepare_step_bounds_dev(
       int inc = cv;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+        const int y = __shfl_up_sync(WARP_MASK, inc, off);
         if (lane >= off) inc += y;
       }
       off_q[qv] = acc + (inc - cv);
-      acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+      acc += __shfl_sync(WARP_MASK, inc, 31);
     }
   }
   __syncthreads();
@@ -3417,7 +3455,7 @@ __device__ __noinline__ int tie_fill_dev(
   while (true) {
     int s = 0;
     if (lane == 0) s = atomicAdd(&F->sci[3], 1);
-    s = __shfl_sync(0xFFFFFFFFu, s, 0);
+    s = __shfl_sync(WARP_MASK, s, 0);
     if (s >= nslots) break;
     const uint32_t bk = (uint32_t)sbk[s];
     const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
@@ -3432,11 +3470,11 @@ __device__ __noinline__ int tie_fill_dev(
         if (ok) cst = eval_full(m0, m1, (uint32_t)sym_v * Cp, T_cut);
       }
       const bool hit = ok && (cst < T_cut);
-      const unsigned mask = __ballot_sync(0xFFFFFFFFu, hit);
+      const unsigned mask = __ballot_sync(WARP_MASK, hit);
       if (mask) {
         int bw = 0;
         if (lane == 0) bw = atomicAdd(&F->sci[2], __popc(mask));
-        bw = __shfl_sync(0xFFFFFFFFu, bw, 0);
+        bw = __shfl_sync(WARP_MASK, bw, 0);
         if (hit) {
           const int idx = bw + __popc(mask & ((1u << lane) - 1u));
           if (idx < BUF) buf[idx] = ((unsigned long long)__float_as_uint(cst) << 32) | (unsigned long long)u;
@@ -3464,7 +3502,7 @@ __device__ __noinline__ int tie_fill_dev(
             hit = (__float_as_uint(cst) == u_lo);
           }
         }
-        const unsigned mask = __ballot_sync(0xFFFFFFFFu, hit);
+        const unsigned mask = __ballot_sync(WARP_MASK, hit);
         if (mask) {
           const int rank = __popc(mask & ((1u << lane) - 1u));
           if (hit && out_idx + rank < K) {
@@ -3507,7 +3545,7 @@ __device__ __noinline__ void hist_fallback_dev(
   while (true) {
     int s0 = 0;
     if (lane == 0) s0 = atomicAdd(&F->sci[3], 4);
-    s0 = __shfl_sync(0xFFFFFFFFu, s0, 0);
+    s0 = __shfl_sync(WARP_MASK, s0, 0);
     if (s0 >= nslots) break;
     const int s_end = min(s0 + 4, nslots);
     for (int s = s0; s < s_end; s++) {
@@ -3635,8 +3673,8 @@ __device__ __noinline__ int free_first_step_dev(
         if (ul > lmax) lmax = ul;
       }
     }
-    lmin = __reduce_min_sync(0xFFFFFFFFu, lmin);
-    lmax = __reduce_max_sync(0xFFFFFFFFu, lmax);
+    lmin = __reduce_min_sync(WARP_MASK, lmin);
+    lmax = __reduce_max_sync(WARP_MASK, lmax);
     for (int i = tid; i < NBIN; i += NT_T) F->hist[i] = 0;
     if (tid == 0) { F->sci[14] = 0x7F800000; F->sci[15] = 0; }
     __syncthreads();
@@ -3706,13 +3744,13 @@ __device__ __noinline__ int free_first_step_dev(
     auto commit_f0 = [&](bool hit_a, float cst_a, uint32_t u_a,
                          bool hit_b, float cst_b, uint32_t u_b,
                          float& T_work_ref) __attribute__((always_inline)) {
-      const unsigned ma = __ballot_sync(0xFFFFFFFFu, hit_a);
-      const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
+      const unsigned ma = __ballot_sync(WARP_MASK, hit_a);
+      const unsigned mb = __ballot_sync(WARP_MASK, hit_b);
       if (!(ma | mb)) return;
       const int pa = __popc(ma), pb = __popc(mb), ptot = pa + pb;
       int base_idx = 0;
       if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
-      base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+      base_idx = __shfl_sync(WARP_MASK, base_idx, 0);
       if (hit_a) {
         const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
         const uint32_t uc = __float_as_uint(cst_a);
@@ -3741,18 +3779,18 @@ __device__ __noinline__ int free_first_step_dev(
           const int trig = atomicAdd(&F->sci[12], 0);
           if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
         }
-        if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+        if (__shfl_sync(WARP_MASK, do_ret, 0)) {
           int acc = 0, eb = NBIN - 1;
           for (int b0 = 0; b0 < NBIN; b0 += 32) {
             int inc = atomicAdd(&F->hist[b0 + lane], 0);
             #pragma unroll
             for (int off = 1; off < 32; off <<= 1) {
-              const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+              const int y = __shfl_up_sync(WARP_MASK, inc, off);
               if (lane >= off) inc += y;
             }
-            const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+            const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= K);
             if (hb) { eb = b0 + __ffs(hb) - 1; break; }
-            acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+            acc += __shfl_sync(WARP_MASK, inc, 31);
           }
           if (lane == 0) {
             if (eb < NBIN - 1) {
@@ -3766,7 +3804,7 @@ __device__ __noinline__ int free_first_step_dev(
           }
           uint32_t uw = 0;
           if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-          T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+          T_work_ref = __uint_as_float(__shfl_sync(WARP_MASK, uw, 0));
         }
       }
     };
@@ -3780,9 +3818,9 @@ __device__ __noinline__ int free_first_step_dev(
         ri = atomicAdd(&F->sci[3], 1);
         if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
       }
-      ri = __shfl_sync(0xFFFFFFFFu, ri, 0);
+      ri = __shfl_sync(WARP_MASK, ri, 0);
       if (ri >= 256) break;
-      float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+      float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
       if (F->e0lb[ri] >= T_work) break;
 
       const uint32_t r0_sym = (uint32_t)F->ro[ri];
@@ -3804,7 +3842,7 @@ __device__ __noinline__ int free_first_step_dev(
           const float lb16 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01));
           pass = (lb16 < T_work);
         }
-        unsigned bb = __ballot_sync(0xFFFFFFFFu, pass);
+        unsigned bb = __ballot_sync(WARP_MASK, pass);
         if constexpr (N_HI == 16) {
           while (bb) {
             const int src_a = __ffs(bb) - 1;
@@ -3814,9 +3852,9 @@ __device__ __noinline__ int free_first_step_dev(
             if (has_b) bb &= bb - 1u;
             const int src = (lane < 16) ? src_a : src_b;
             const bool act_l = (lane < 16) || has_b;
-            const uint32_t s_cur = __shfl_sync(0xFFFFFFFFu, s16, src);
-            const uint32_t r_cur = __shfl_sync(0xFFFFFFFFu, r16, src);
-            const float e_cur = __shfl_sync(0xFFFFFFFFu, e01, src);
+            const uint32_t s_cur = __shfl_sync(WARP_MASK, s16, src);
+            const uint32_t r_cur = __shfl_sync(WARP_MASK, r16, src);
+            const float e_cur = __shfl_sync(WARP_MASK, e01, src);
             const uint32_t b2 = (uint32_t)(lane & 15);
             const uint32_t u = (b2 << 16) | s_cur;
             bool ok = act_l && (no_end_filter || valid_u(u));
@@ -3825,7 +3863,7 @@ __device__ __noinline__ int free_first_step_dev(
               cst = err23m(syav_word(r_cur + b2 * Cp16, M1), e_cur, x2, x3, K256, u256);
             }
             const bool hit = ok && (cst < T_work);
-            if (__any_sync(0xFFFFFFFFu, hit)) {
+            if (__any_sync(WARP_MASK, hit)) {
               commit_f0(hit, cst, u, false, QINF, 0u, T_work);
             }
           }
@@ -3833,9 +3871,9 @@ __device__ __noinline__ int free_first_step_dev(
           while (bb) {
             const int src = __ffs(bb) - 1;
             bb &= bb - 1u;
-            const uint32_t s_cur = __shfl_sync(0xFFFFFFFFu, s16, src);
-            const uint32_t r_cur = __shfl_sync(0xFFFFFFFFu, r16, src);
-            const float e_cur = __shfl_sync(0xFFFFFFFFu, e01, src);
+            const uint32_t s_cur = __shfl_sync(WARP_MASK, s16, src);
+            const uint32_t r_cur = __shfl_sync(WARP_MASK, r16, src);
+            const float e_cur = __shfl_sync(WARP_MASK, e01, src);
             for (uint32_t b2_0 = 0; b2_0 < (uint32_t)N_HI; b2_0 += 64u) {
               const uint32_t b2a = b2_0 + (uint32_t)lane;
               const uint32_t b2b = b2a + 32u;
@@ -3845,7 +3883,7 @@ __device__ __noinline__ int free_first_step_dev(
               const float cb = err23m(syav_word(r_cur + b2b * Cp16, M1), e_cur, x2, x3, K256, u256);
               const bool ha = (ca < T_work) && (no_end_filter || valid_u(ua));
               const bool hb = (cb < T_work) && (no_end_filter || valid_u(ub));
-              if (__any_sync(0xFFFFFFFFu, ha || hb)) {
+              if (__any_sync(WARP_MASK, ha || hb)) {
                 commit_f0(ha, ca, ua, hb, cb, ub, T_work);
               }
             }
@@ -3930,7 +3968,7 @@ __device__ __noinline__ int free_first_step_dev(
             const float cst = err4m(syav_word(u * Cp, M1), x0, x1, x2, x3, K256, u256);
             hit = (__float_as_uint(cst) == u_lo);
           }
-          const unsigned mask = __ballot_sync(0xFFFFFFFFu, hit);
+          const unsigned mask = __ballot_sync(WARP_MASK, hit);
           if (mask) {
             const int rk = __popc(mask & ((1u << lane) - 1u));
             if (hit && out_idx + rk < K) {
@@ -3954,7 +3992,7 @@ __device__ __noinline__ int free_first_step_dev(
     while (true) {
       int ri = 0;
       if (lane == 0) ri = atomicAdd(&F->sci[3], 1);
-      ri = __shfl_sync(0xFFFFFFFFu, ri, 0);
+      ri = __shfl_sync(WARP_MASK, ri, 0);
       if (ri >= 256 || F->e0lb[ri] >= T_hi_f) break;
       const uint32_t r0_sym = (uint32_t)F->ro[ri];
       if (cbits > 0 && ((r0_sym & (cmask16 & 255u)) != (cval16 & 255u))) continue;
@@ -3973,13 +4011,13 @@ __device__ __noinline__ int free_first_step_dev(
           e01 = fmaf(d1, d1, e0v);
           pass = (fmaf(dm3, dm3, fmaf(dm2, dm2, e01)) < T_hi_f);
         }
-        unsigned bb = __ballot_sync(0xFFFFFFFFu, pass);
+        unsigned bb = __ballot_sync(WARP_MASK, pass);
         while (bb) {
           const int src = __ffs(bb) - 1;
           bb &= bb - 1u;
-          const uint32_t s_cur = __shfl_sync(0xFFFFFFFFu, s16, src);
-          const uint32_t r_cur = __shfl_sync(0xFFFFFFFFu, r16, src);
-          const float e_cur = __shfl_sync(0xFFFFFFFFu, e01, src);
+          const uint32_t s_cur = __shfl_sync(WARP_MASK, s16, src);
+          const uint32_t r_cur = __shfl_sync(WARP_MASK, r16, src);
+          const float e_cur = __shfl_sync(WARP_MASK, e01, src);
           for (uint32_t b2_0 = 0; b2_0 < (uint32_t)N_HI; b2_0 += 32u) {
             const uint32_t b2 = b2_0 + (uint32_t)lane;
             const uint32_t u = (b2 << 16) | s_cur;
@@ -4063,7 +4101,7 @@ __device__ __noinline__ void build_slots_dev(
       slotA[i] = ((bG[j_val] << KS) & maskL) * Cp;
       is_new = (i == 0) || (bk != (bkeys32[i - 1] >> 12));
     }
-    const unsigned m = __ballot_sync(0xFFFFFFFFu, is_new);
+    const unsigned m = __ballot_sync(WARP_MASK, is_new);
     const int r_in_warp = __popc(m & ((1u << lane) - 1u));
     if (lane == 0) F->sci[16 + wid] = __popc(m);
     __syncthreads();
@@ -4072,7 +4110,7 @@ __device__ __noinline__ void build_slots_dev(
       int incl = v;
       #pragma unroll
       for (int off = 1; off < NW_T; off <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFu, incl, off);
+        const int y = __shfl_up_sync(WARP_MASK, incl, off);
         if (lane >= off) incl += y;
       }
       if (lane < NW_T) F->sci[16 + lane] = ns_base + (incl - v);
@@ -4117,8 +4155,8 @@ __device__ __noinline__ void build_slots_dev(
     }
     sv[r] = s;
     cls[r] = cl;
-    m1_r[r] = __ballot_sync(0xFFFFFFFFu, cl == 1);
-    m2_r[r] = __ballot_sync(0xFFFFFFFFu, cl == 2);
+    m1_r[r] = __ballot_sync(WARP_MASK, cl == 1);
+    m2_r[r] = __ballot_sync(WARP_MASK, cl == 2);
     if (lane == 0 && r < nchunks) {
       w1[r * NW_T + wid] = __popc(m1_r[r]);
       if constexpr (KS != 12) w2[r * NW_T + wid] = __popc(m2_r[r]);
@@ -4134,21 +4172,21 @@ __device__ __noinline__ void build_slots_dev(
       int inc1 = v1;
       #pragma unroll
       for (int off = 1; off < 32; off <<= 1) {
-        const int y = __shfl_up_sync(0xFFFFFFFFu, inc1, off);
+        const int y = __shfl_up_sync(WARP_MASK, inc1, off);
         if (lane >= off) inc1 += y;
       }
       if (idx < nw_tot) w1[idx] = acc1 + (inc1 - v1);
-      acc1 += __shfl_sync(0xFFFFFFFFu, inc1, 31);
+      acc1 += __shfl_sync(WARP_MASK, inc1, 31);
       if constexpr (KS != 12) {
         const int v2 = (idx < nw_tot) ? w2[idx] : 0;
         int inc2 = v2;
         #pragma unroll
         for (int off = 1; off < 32; off <<= 1) {
-          const int y = __shfl_up_sync(0xFFFFFFFFu, inc2, off);
+          const int y = __shfl_up_sync(WARP_MASK, inc2, off);
           if (lane >= off) inc2 += y;
         }
         if (idx < nw_tot) w2[idx] = acc2 + (inc2 - v2);
-        acc2 += __shfl_sync(0xFFFFFFFFu, inc2, 31);
+        acc2 += __shfl_sync(WARP_MASK, inc2, 31);
       }
     }
     if (lane == 0) F->sci[4] = acc1;
@@ -4254,7 +4292,7 @@ __device__ __noinline__ void min_key_buf_dev(SyAvFixed* F, unsigned long long* b
   }
   #pragma unroll
   for (int off = 16; off > 0; off >>= 1) {
-    best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+    best = min(best, __shfl_xor_sync(WARP_MASK, best, off));
   }
   unsigned long long* const wbuf = reinterpret_cast<unsigned long long*>(F->symK);
   if (lane == 0) wbuf[wid] = best;
@@ -4263,7 +4301,7 @@ __device__ __noinline__ void min_key_buf_dev(SyAvFixed* F, unsigned long long* b
     best = (lane < NW_T) ? wbuf[lane] : ~0ull;
     #pragma unroll
     for (int off = NW_T >> 1; off > 0; off >>= 1) {
-      best = min(best, __shfl_xor_sync(0xFFFFFFFFu, best, off));
+      best = min(best, __shfl_xor_sync(WARP_MASK, best, off));
     }
     if (lane == 0) buf[0] = best;
   }
@@ -4493,13 +4531,13 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
   auto commit_hits = [&](bool hit_a, float cst_a, uint32_t u_a,
                          bool hit_b, float cst_b, uint32_t u_b,
                          float& T_work_ref) __attribute__((always_inline)) {
-    const unsigned ma = __ballot_sync(0xFFFFFFFFu, hit_a);
-    const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
+    const unsigned ma = __ballot_sync(WARP_MASK, hit_a);
+    const unsigned mb = __ballot_sync(WARP_MASK, hit_b);
     if (!(ma | mb)) return;
     const int pa = __popc(ma), pb = __popc(mb), ptot = pa + pb;
     int base_idx = 0;
     if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
-    base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+    base_idx = __shfl_sync(WARP_MASK, base_idx, 0);
     if (hit_a) {
       const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
       const uint32_t uc = __float_as_uint(cst_a);
@@ -4528,18 +4566,18 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
         const int trig = atomicAdd(&F->sci[12], 0);
         if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
       }
-      if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+      if (__shfl_sync(WARP_MASK, do_ret, 0)) {
         int acc = 0, eb = NBIN - 1;
         for (int b0 = 0; b0 < NBIN; b0 += 32) {
           int inc = atomicAdd(&F->hist[b0 + lane], 0);
           #pragma unroll
           for (int off = 1; off < 32; off <<= 1) {
-            const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            const int y = __shfl_up_sync(WARP_MASK, inc, off);
             if (lane >= off) inc += y;
           }
-          const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+          const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= K);
           if (hb) { eb = b0 + __ffs(hb) - 1; break; }
-          acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+          acc += __shfl_sync(WARP_MASK, inc, 31);
         }
         if (lane == 0) {
           if (eb < NBIN - 1) {
@@ -4554,7 +4592,7 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
       }
       uint32_t uw = 0u;
       if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-      T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+      T_work_ref = __uint_as_float(__shfl_sync(WARP_MASK, uw, 0));
     }
   };
 
@@ -4567,9 +4605,9 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
         idx0 = atomicAdd(&F->sci[3], 8);
         if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
       }
-      idx0 = __shfl_sync(0xFFFFFFFFu, idx0, 0);
+      idx0 = __shfl_sync(WARP_MASK, idx0, 0);
       if (idx0 >= n_single) break;
-      float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+      float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
       const int idx = idx0 + (lane >> 2);
       bool act_slot = (idx < n_single);
       float m_min = QINF;
@@ -4585,10 +4623,10 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
           act_slot = false;
         }
       }
-      if (!__any_sync(0xFFFFFFFFu, act_slot)) break;
+      if (!__any_sync(WARP_MASK, act_slot)) break;
       for (int i = 0; i < 256; i += 2) {
         const bool act_a = act_slot && (m_min + F->e0lb[i] < T_work);
-        if (!__any_sync(0xFFFFFFFFu, act_a)) break;
+        if (!__any_sync(WARP_MASK, act_a)) break;
         const bool act_b = act_slot && (m_min + F->e0lb[i + 1] < T_work);
         const uint32_t wa = syav_word(sA_h + F->symK[i], M1);
         const uint32_t wb = syav_word(sA_h + F->symK[i + 1], M1);
@@ -4605,7 +4643,7 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
         const float cb = m_min + fmaf(d3b, d3b, e2b);
         const bool ha = act_a && (ca < T_work);
         const bool hb = act_b && (cb < T_work);
-        if (__any_sync(0xFFFFFFFFu, ha || hb)) {
+        if (__any_sync(WARP_MASK, ha || hb)) {
           commit_hits(ha, ca, bk_sh | (uint32_t)F->ro[i], hb, cb, bk_sh | (uint32_t)F->ro[i + 1], T_work);
         }
       }
@@ -4623,9 +4661,9 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
         k_m = atomicAdd(&F->sci[52], 1);
         if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
       }
-      const int idx = start_idx + __shfl_sync(0xFFFFFFFFu, k_m, 0);
+      const int idx = start_idx + __shfl_sync(WARP_MASK, k_m, 0);
       if (idx >= nslots) break;
-      float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+      float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
       const int s = (int)j_slot[idx];
       const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
       const float m_min = bM[mem[m0]];
@@ -4659,7 +4697,7 @@ __device__ SYAV_CAND_ATTR void cand_ks10_pass_dev(
           }
         }
         const bool hit = (best < T_work);
-        if (__any_sync(0xFFFFFFFFu, hit)) {
+        if (__any_sync(WARP_MASK, hit)) {
           commit_hits(hit, best, u, false, QINF, 0u, T_work);
         }
       }
@@ -4692,13 +4730,13 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
   auto commit_hits = [&](bool hit_a, float cst_a, uint32_t u_a,
                          bool hit_b, float cst_b, uint32_t u_b,
                          float& T_work_ref) __attribute__((always_inline)) {
-    const unsigned ma = __ballot_sync(0xFFFFFFFFu, hit_a);
-    const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
+    const unsigned ma = __ballot_sync(WARP_MASK, hit_a);
+    const unsigned mb = __ballot_sync(WARP_MASK, hit_b);
     if (!(ma | mb)) return;
     const int pa = __popc(ma), pb = __popc(mb), ptot = pa + pb;
     int base_idx = 0;
     if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
-    base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+    base_idx = __shfl_sync(WARP_MASK, base_idx, 0);
     if (hit_a) {
       const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
       const uint32_t uc = __float_as_uint(cst_a);
@@ -4727,18 +4765,18 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
         const int trig = atomicAdd(&F->sci[12], 0);
         if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
       }
-      if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+      if (__shfl_sync(WARP_MASK, do_ret, 0)) {
         int acc = 0, eb = NBIN - 1;
         for (int b0 = 0; b0 < NBIN; b0 += 32) {
           int inc = atomicAdd(&F->hist[b0 + lane], 0);
           #pragma unroll
           for (int off = 1; off < 32; off <<= 1) {
-            const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            const int y = __shfl_up_sync(WARP_MASK, inc, off);
             if (lane >= off) inc += y;
           }
-          const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+          const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= K);
           if (hb) { eb = b0 + __ffs(hb) - 1; break; }
-          acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+          acc += __shfl_sync(WARP_MASK, inc, 31);
         }
         if (lane == 0) {
           if (eb < NBIN - 1) {
@@ -4753,7 +4791,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
       }
       uint32_t uw = 0u;
       if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-      T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+      T_work_ref = __uint_as_float(__shfl_sync(WARP_MASK, uw, 0));
     }
   };
 
@@ -4765,9 +4803,9 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
       idx = atomicAdd(&F->sci[3], 1);
       if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
     }
-    idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
+    idx = __shfl_sync(WARP_MASK, idx, 0);
     if (idx >= nslots) break;
-    float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+    float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
     const int s = (int)j_slot[idx];
     const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
     const float m_min = bM[mem[m0]];
@@ -4799,7 +4837,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
           const float cb = m_min + fmaf(d3b, d3b, e2b);
           const bool ha = acta && (ca < T_work);
           const bool hb = actb && (cb < T_work);
-          if (__any_sync(0xFFFFFFFFu, ha || hb)) {
+          if (__any_sync(WARP_MASK, ha || hb)) {
             commit_hits(ha, ca, bk_sh | (uint32_t)F->ro[ria], hb, cb, bk_sh | (uint32_t)F->ro[rib], T_work);
           }
         } else {
@@ -4809,7 +4847,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
             ca = m_min + err123m(syav_word(sA0_h + F->symK[ria], M1), F->e0s[ria], x1, x2, x3, K256, u256);
             ha = (ca < T_work);
           }
-          if (__any_sync(0xFFFFFFFFu, ha)) {
+          if (__any_sync(WARP_MASK, ha)) {
             commit_hits(ha, ca, bk_sh | (uint32_t)F->ro[ria], false, QINF, 0u, T_work);
           }
           break;
@@ -4837,7 +4875,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
         }
       }
       const bool hit = act_l && (best < T_work);
-      if (__any_sync(0xFFFFFFFFu, hit)) {
+      if (__any_sync(WARP_MASK, hit)) {
         commit_hits(hit, best, bk_sh | r_fix, false, QINF, 0u, T_work);
       }
     } else {
@@ -4863,7 +4901,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
           }
         }
         const bool hit = (lane < cnt_q) && (best < T_work);
-        if (__any_sync(0xFFFFFFFFu, hit)) {
+        if (__any_sync(WARP_MASK, hit)) {
           commit_hits(hit, best, ((uint32_t)sbk[s] << 12) | q_c, false, QINF, 0u, T_work);
         }
       };
@@ -4884,17 +4922,17 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
           lb2_cur = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_cur));
           pass2 = (m_min + lb2_cur < T_work);
         }
-        const unsigned bb = __ballot_sync(0xFFFFFFFFu, pass2);
+        const unsigned bb = __ballot_sync(WARP_MASK, pass2);
         const int np = __popc(bb);
         if (np) {
           const int take = min(np, 32 - q_cnt);
           const int dst_off = lane - q_cnt;
           const bool in_fill = (dst_off >= 0 && dst_off < take);
           const int src1 = in_fill ? (int)__fns(bb, 0, (unsigned)(dst_off + 1)) : 0;
-          const uint32_t fc1 = __shfl_sync(0xFFFFFFFFu, c_cur, src1);
-          const uint32_t fw1 = __shfl_sync(0xFFFFFFFFu, w0_cur, src1);
-          const float fe1 = __shfl_sync(0xFFFFFFFFu, e01_cur, src1);
-          const float fl1 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src1);
+          const uint32_t fc1 = __shfl_sync(WARP_MASK, c_cur, src1);
+          const uint32_t fw1 = __shfl_sync(WARP_MASK, w0_cur, src1);
+          const float fe1 = __shfl_sync(WARP_MASK, e01_cur, src1);
+          const float fl1 = __shfl_sync(WARP_MASK, lb2_cur, src1);
           if (in_fill) { q_c = fc1; q_w0 = fw1; q_e01 = fe1; q_lb2 = fl1; }
           q_cnt += take;
           if (q_cnt == 32) {
@@ -4903,10 +4941,10 @@ __device__ SYAV_CAND_ATTR void cand_ks12_pass_dev(
             if (q_cnt > 0) {
               const bool in_rem = (lane < q_cnt);
               const int src2 = in_rem ? (int)__fns(bb, 0, (unsigned)(take + lane + 1)) : 0;
-              const uint32_t fc2 = __shfl_sync(0xFFFFFFFFu, c_cur, src2);
-              const uint32_t fw2 = __shfl_sync(0xFFFFFFFFu, w0_cur, src2);
-              const float fe2 = __shfl_sync(0xFFFFFFFFu, e01_cur, src2);
-              const float fl2 = __shfl_sync(0xFFFFFFFFu, lb2_cur, src2);
+              const uint32_t fc2 = __shfl_sync(WARP_MASK, c_cur, src2);
+              const uint32_t fw2 = __shfl_sync(WARP_MASK, w0_cur, src2);
+              const float fe2 = __shfl_sync(WARP_MASK, e01_cur, src2);
+              const float fl2 = __shfl_sync(WARP_MASK, lb2_cur, src2);
               if (in_rem) { q_c = fc2; q_w0 = fw2; q_e01 = fe2; q_lb2 = fl2; }
             }
           }
@@ -4950,7 +4988,7 @@ __device__ SYAV_CAND_ATTR void cand_ks12_l11_pass_dev(
     int inc = nr;
     #pragma unroll
     for (int off = 1; off < 16; off <<= 1) {
-      const int y = __shfl_up_sync(0x0000FFFFu, inc, off);
+      const int y = __shfl_up_sync(WARP_MASK_LO16, inc, off);
       if (lane >= off) inc += y;
     }
     pf_lo[lane] = inc - nr;
@@ -5019,18 +5057,18 @@ __device__ SYAV_CAND_ATTR void cand_ks12_l11_pass_dev(
         const int trig = atomicAdd(&F->sci[12], 0);
         if (cur_n >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
       }
-      if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+      if (__shfl_sync(WARP_MASK, do_ret, 0)) {
         int acc = 0, eb = NBIN - 1;
         for (int b0 = 0; b0 < NBIN; b0 += 32) {
           int inc = atomicAdd(&F->hist[b0 + lane], 0);
           #pragma unroll
           for (int off = 1; off < 32; off <<= 1) {
-            const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+            const int y = __shfl_up_sync(WARP_MASK, inc, off);
             if (lane >= off) inc += y;
           }
-          const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+          const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= K);
           if (hb) { eb = b0 + __ffs(hb) - 1; break; }
-          acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+          acc += __shfl_sync(WARP_MASK, inc, 31);
         }
         if (lane == 0) {
           if (eb < NBIN - 1) {
@@ -5045,18 +5083,18 @@ __device__ SYAV_CAND_ATTR void cand_ks12_l11_pass_dev(
       }
       uint32_t uw = 0u;
       if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-      T_work = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+      T_work = __uint_as_float(__shfl_sync(WARP_MASK, uw, 0));
     }
   };
 
   for (int si = tid; si < tot_pad; si += NT_T) {
     const int pi = (si < tot_syms) ? (si >> 4) : 0;
-    const unsigned bm_pf = __ballot_sync(0xFFFFFFFFu, my_pf <= pi);
+    const unsigned bm_pf = __ballot_sync(WARP_MASK, my_pf <= pi);
     const int bk_lo = __popc(half_off ? (bm_pf >> 16) : (bm_pf & 0xFFFFu)) - 1;
     const int sh_src = half_off | bk_lo;
-    const int pf_base = __shfl_sync(0xFFFFFFFFu, my_pf, sh_src);
-    const float lmn_v = __shfl_sync(0xFFFFFFFFu, my_lmn, sh_src);
-    const uint32_t bkCp_v = __shfl_sync(0xFFFFFFFFu, my_bkCp, sh_src);
+    const int pf_base = __shfl_sync(WARP_MASK, my_pf, sh_src);
+    const float lmn_v = __shfl_sync(WARP_MASK, my_lmn, sh_src);
+    const uint32_t bkCp_v = __shfl_sync(WARP_MASK, my_bkCp, sh_src);
 
     bool surv = false;
     uint32_t bc_cur = 0u;
@@ -5072,15 +5110,15 @@ __device__ SYAV_CAND_ATTR void cand_ks12_l11_pass_dev(
       const float lb2 = fmaf(dm3, dm3, fmaf(dm2, dm2, e01_cur));
       surv = (lmn_v + lb2 < T_work);
     }
-    const unsigned bb = __ballot_sync(0xFFFFFFFFu, surv);
+    const unsigned bb = __ballot_sync(WARP_MASK, surv);
     const int np = __popc(bb);
     if (np) {
       const int take = min(np, 32 - q_cnt);
       const int dst_off = lane - q_cnt;
       const bool in_fill = (dst_off >= 0 && dst_off < take);
       const int src1 = in_fill ? (int)__fns(bb, 0, (unsigned)(dst_off + 1)) : 0;
-      const uint32_t fbc1 = __shfl_sync(0xFFFFFFFFu, bc_cur, src1);
-      const float fe1 = __shfl_sync(0xFFFFFFFFu, e01_cur, src1);
+      const uint32_t fbc1 = __shfl_sync(WARP_MASK, bc_cur, src1);
+      const float fe1 = __shfl_sync(WARP_MASK, e01_cur, src1);
       if (in_fill) { q_bc = fbc1; q_e01 = fe1; }
       q_cnt += take;
       if (q_cnt == 32) {
@@ -5089,8 +5127,8 @@ __device__ SYAV_CAND_ATTR void cand_ks12_l11_pass_dev(
         if (q_cnt > 0) {
           const bool in_rem = (lane < q_cnt);
           const int src2 = in_rem ? (int)__fns(bb, 0, (unsigned)(take + lane + 1)) : 0;
-          const uint32_t fbc2 = __shfl_sync(0xFFFFFFFFu, bc_cur, src2);
-          const float fe2 = __shfl_sync(0xFFFFFFFFu, e01_cur, src2);
+          const uint32_t fbc2 = __shfl_sync(WARP_MASK, bc_cur, src2);
+          const float fe2 = __shfl_sync(WARP_MASK, e01_cur, src2);
           if (in_rem) { q_bc = fbc2; q_e01 = fe2; }
         }
       }
@@ -5296,7 +5334,7 @@ __device__ __forceinline__ void syav_fwd_impl(
             int inc = c;
             #pragma unroll
             for (int off = 1; off < 16; off <<= 1) {
-              const int y = __shfl_up_sync(0x0000FFFFu, inc, off);
+              const int y = __shfl_up_sync(WARP_MASK_LO16, inc, off);
               if (lane >= off) inc += y;
             }
             const int ex = inc - c;
@@ -5348,13 +5386,13 @@ __device__ __forceinline__ void syav_fwd_impl(
         auto commit_hits = [&](bool hit_a, float cst_a, uint32_t u_a,
                                bool hit_b, float cst_b, uint32_t u_b,
                                float& T_work_ref) __attribute__((always_inline)) {
-          const unsigned ma = __ballot_sync(0xFFFFFFFFu, hit_a);
-          const unsigned mb = __ballot_sync(0xFFFFFFFFu, hit_b);
+          const unsigned ma = __ballot_sync(WARP_MASK, hit_a);
+          const unsigned mb = __ballot_sync(WARP_MASK, hit_b);
           if (!(ma | mb)) return;
           const int pa = __popc(ma), pb = __popc(mb), ptot = pa + pb;
           int base_idx = 0;
           if (lane == 0) base_idx = atomicAdd(&F->sci[2], ptot);
-          base_idx = __shfl_sync(0xFFFFFFFFu, base_idx, 0);
+          base_idx = __shfl_sync(WARP_MASK, base_idx, 0);
           if (hit_a) {
             const int idx = base_idx + __popc(ma & ((1u << lane) - 1u));
             const uint32_t uc = __float_as_uint(cst_a);
@@ -5383,18 +5421,18 @@ __device__ __forceinline__ void syav_fwd_impl(
               const int trig = atomicAdd(&F->sci[12], 0);
               if (base_idx + ptot >= trig && atomicCAS(&F->sci[13], 0, 1) == 0) do_ret = 1;
             }
-            if (__shfl_sync(0xFFFFFFFFu, do_ret, 0)) {
+            if (__shfl_sync(WARP_MASK, do_ret, 0)) {
               int acc = 0, eb = NBIN - 1;
               for (int b0 = 0; b0 < NBIN; b0 += 32) {
                 int inc = atomicAdd(&F->hist[b0 + lane], 0);
                 #pragma unroll
                 for (int off = 1; off < 32; off <<= 1) {
-                  const int y = __shfl_up_sync(0xFFFFFFFFu, inc, off);
+                  const int y = __shfl_up_sync(WARP_MASK, inc, off);
                   if (lane >= off) inc += y;
                 }
-                const unsigned hb = __ballot_sync(0xFFFFFFFFu, acc + inc >= K);
+                const unsigned hb = __ballot_sync(WARP_MASK, acc + inc >= K);
                 if (hb) { eb = b0 + __ffs(hb) - 1; break; }
-                acc += __shfl_sync(0xFFFFFFFFu, inc, 31);
+                acc += __shfl_sync(WARP_MASK, inc, 31);
               }
               if (lane == 0) {
                 if (eb < NBIN - 1) {
@@ -5409,7 +5447,7 @@ __device__ __forceinline__ void syav_fwd_impl(
             }
             uint32_t uw = 0u;
             if (lane == 0) uw = (uint32_t)atomicAdd(&F->sci[11], 0);
-            T_work_ref = __uint_as_float(__shfl_sync(0xFFFFFFFFu, uw, 0));
+            T_work_ref = __uint_as_float(__shfl_sync(WARP_MASK, uw, 0));
           }
         };
 
@@ -5439,7 +5477,7 @@ __device__ __forceinline__ void syav_fwd_impl(
               }
             }
             const bool hit = ok && (best < T);
-            if (__any_sync(0xFFFFFFFFu, hit)) {
+            if (__any_sync(WARP_MASK, hit)) {
               float Tw_dummy = T;
               commit_hits(hit, best, u, false, QINF, 0u, Tw_dummy);
             }
@@ -5463,7 +5501,7 @@ __device__ __forceinline__ void syav_fwd_impl(
               float cst = QINF;
               if (ok) cst = m_min + err123m(syav_word(sA + sk + (uint32_t)(lane & 15) * Cp256, M1), e0v, x1, x2, x3, K256, u256);
               const bool hit = ok && (cst < T_work);
-              if (__any_sync(0xFFFFFFFFu, hit)) commit_hits(hit, cst, u, false, QINF, 0u, T_work);
+              if (__any_sync(WARP_MASK, hit)) commit_hits(hit, cst, u, false, QINF, 0u, T_work);
             }
           } else {
             for (int r0 = wid * 8; r0 < 256; r0 += NW_T * 8) {
@@ -5480,7 +5518,7 @@ __device__ __forceinline__ void syav_fwd_impl(
                 if (ok) cst = m_min + err123m(syav_word(sA + F->symK[ri] + (uint32_t)h2 * Cp256, M1), F->e0s[ri], x1, x2, x3, K256, u256);
               }
               const bool hit = ok && (cst < T_work);
-              if (__any_sync(0xFFFFFFFFu, hit)) commit_hits(hit, cst, u, false, QINF, 0u, T_work);
+              if (__any_sync(WARP_MASK, hit)) commit_hits(hit, cst, u, false, QINF, 0u, T_work);
             }
           }
         } else if constexpr (KS == 8) {
@@ -5495,9 +5533,9 @@ __device__ __forceinline__ void syav_fwd_impl(
                 idx0 = atomicAdd(&F->sci[3], 32);
                 if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
               }
-              idx0 = __shfl_sync(0xFFFFFFFFu, idx0, 0);
+              idx0 = __shfl_sync(WARP_MASK, idx0, 0);
               if (idx0 >= n_single) break;
-              float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+              float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
               const int idx = idx0 + lane;
               bool act_slot = (idx < n_single);
               float m_min = QINF;
@@ -5513,11 +5551,11 @@ __device__ __forceinline__ void syav_fwd_impl(
                   act_slot = false;
                 }
               }
-              if (!__any_sync(0xFFFFFFFFu, act_slot)) break;
+              if (!__any_sync(WARP_MASK, act_slot)) break;
               for (int i = 0; i < 256; i += 2) {
                 const float lb_a = F->e0lb[i];
                 const bool act_a = act_slot && (m_min + lb_a < T_work);
-                if (!__any_sync(0xFFFFFFFFu, act_a)) break;
+                if (!__any_sync(WARP_MASK, act_a)) break;
                 const float lb_b = F->e0lb[i + 1];
                 const bool act_b = act_slot && (m_min + lb_b < T_work);
                 const uint32_t sk_a = F->symK[i], sk_b = F->symK[i + 1];
@@ -5536,7 +5574,7 @@ __device__ __forceinline__ void syav_fwd_impl(
                 const float cstb = m_min + fmaf(d3b, d3b, e2b);
                 const bool ha = act_a && (csta < T_work);
                 const bool hb = act_b && (cstb < T_work);
-                if (__any_sync(0xFFFFFFFFu, ha || hb)) {
+                if (__any_sync(WARP_MASK, ha || hb)) {
                   const uint32_t ro_a = (uint32_t)F->ro[i];
                   const uint32_t ro_b = (uint32_t)F->ro[i + 1];
                   commit_hits(ha, csta, (bk << 8) | ro_a, hb, cstb, (bk << 8) | ro_b, T_work);
@@ -5552,9 +5590,9 @@ __device__ __forceinline__ void syav_fwd_impl(
                   k_m = atomicAdd(&F->sci[52], 1);
                   if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
                 }
-                const int idx = n_single + __shfl_sync(0xFFFFFFFFu, k_m, 0);
+                const int idx = n_single + __shfl_sync(WARP_MASK, k_m, 0);
                 if (idx >= nslots) break;
-                float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+                float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
                 const int s = (int)j_slot[idx];
                 const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
                 const float m_min = bM[mem[m0]];
@@ -5584,7 +5622,7 @@ __device__ __forceinline__ void syav_fwd_impl(
                     }
                   }
                   const bool hit = (best < T_work);
-                  if (__any_sync(0xFFFFFFFFu, hit)) {
+                  if (__any_sync(WARP_MASK, hit)) {
                     commit_hits(hit, best, (bk << 8) | (uint32_t)F->ro[i], false, QINF, 0u, T_work);
                   }
                 }
@@ -5599,9 +5637,9 @@ __device__ __forceinline__ void syav_fwd_impl(
                 idx = atomicAdd(&F->sci[3], 1);
                 if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
               }
-              idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
+              idx = __shfl_sync(WARP_MASK, idx, 0);
               if (idx >= nslots) break;
-              float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+              float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
               const int s = (int)j_slot[idx];
               const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
               const float m_min = bM[mem[m0]];
@@ -5633,7 +5671,7 @@ __device__ __forceinline__ void syav_fwd_impl(
                   }
                 }
                 const bool hit = ok && (best < T_work);
-                if (__any_sync(0xFFFFFFFFu, hit)) {
+                if (__any_sync(WARP_MASK, hit)) {
                   commit_hits(hit, best, u, false, QINF, 0u, T_work);
                 }
               }
@@ -5674,9 +5712,9 @@ __device__ __forceinline__ void syav_fwd_impl(
                   idx = atomicAdd(&F->sci[3], 1);
                   if (use_l46) u_tw = (uint32_t)atomicAdd(&F->sci[11], 0);
                 }
-                idx = __shfl_sync(0xFFFFFFFFu, idx, 0);
+                idx = __shfl_sync(WARP_MASK, idx, 0);
                 if (idx >= nslots) break;
-                float T_work = use_l46 ? __uint_as_float(__shfl_sync(0xFFFFFFFFu, u_tw, 0)) : T;
+                float T_work = use_l46 ? __uint_as_float(__shfl_sync(WARP_MASK, u_tw, 0)) : T;
                 const int s = (int)j_slot[idx];
                 const int m0 = (int)sst[s], m1 = (int)sst[s + 1];
                 const float m_min = bM[mem[m0]];
@@ -5698,7 +5736,7 @@ __device__ __forceinline__ void syav_fwd_impl(
                   }
                 }
                 const bool hit = act_l && (best < T_work);
-                if (__any_sync(0xFFFFFFFFu, hit)) {
+                if (__any_sync(WARP_MASK, hit)) {
                   commit_hits(hit, best, ((uint32_t)sbk[s] << 12) | c_cur, false, QINF, 0u, T_work);
                 }
               }
@@ -5957,10 +5995,22 @@ static DevInfo get_dev_info(int dev) {
   auto it = g_dev_info.find(dev);
   if (it != g_dev_info.end() && it->second.valid) return it->second;
   DevInfo di;
+#ifdef __HIP_PLATFORM_AMD__
+  int warp_size = 0;
+  TORCH_CHECK(hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess);
+  TORCH_CHECK(warp_size == 32,
+              "pmfast32: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), got warpSize=",
+              warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
+  TORCH_CHECK(hipDeviceGetAttribute(&di.max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess &&
+              hipDeviceGetAttribute(&di.smem_per_sm, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, dev) == hipSuccess &&
+              hipDeviceGetAttribute(&di.sm_count, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess &&
+              hipDeviceGetAttribute(&di.max_threads_sm, hipDeviceAttributeMaxThreadsPerMultiProcessor, dev) == hipSuccess);
+#else
   TORCH_CHECK(cudaDeviceGetAttribute(&di.max_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&di.smem_per_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&di.sm_count, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&di.max_threads_sm, cudaDevAttrMaxThreadsPerMultiProcessor, dev) == cudaSuccess);
+#endif
   if (di.smem_per_sm < di.max_smem) di.smem_per_sm = di.max_smem;
   di.valid = true;
   g_dev_info[dev] = di;
@@ -5973,6 +6023,14 @@ static inline cudaError_t check_cuda_clear_syav(cudaError_t err) {
 }
 
 static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes, int target_blks) {
+#ifdef __HIP_PLATFORM_AMD__
+  (void)kern_ptr;
+  (void)target_blks;
+  const DevInfo di = get_dev_info(dev);
+  TORCH_CHECK(smem_bytes <= di.max_smem, "pmfast32 syav: shared memory request too large: ", smem_bytes,
+              " > ", di.max_smem);
+  return;
+#else
   const int want_carveout = (smem_bytes > 65536 || smem_bytes * target_blks > 65536)
                                 ? (int)cudaSharedmemCarveoutMaxShared
                                 : (int)cudaSharedmemCarveoutDefault;
@@ -5995,6 +6053,7 @@ static void configure_kernel_smem(int dev, const void* kern_ptr, int smem_bytes,
     TORCH_CHECK(e == cudaSuccess, "pmfast32 syav: carveout attribute failed (", cudaGetErrorString(e), ")");
   }
   g_attr_cache[key] = std::make_pair(set_smem, want_carveout);
+#endif
 }
 
 static SpillPool get_spill_pool(int dev, cudaStream_t stream, int nres, int spn, int anc_k, const torch::Device& tdev) {
@@ -6429,10 +6488,22 @@ static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart
   if (m5) a.kp6 = (a6 && g_kp6) ? 1 : 0;
   if (m5) a.al6 = (a6 && g_al6) ? 1 : 0;
   int dev = 0, optin = 0, smsm = 0, nsm = 0;
+#ifdef __HIP_PLATFORM_AMD__
+  int warp_size = 0;
+  TORCH_CHECK(hipGetDevice(&dev) == hipSuccess &&
+              hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess &&
+              hipDeviceGetAttribute(&optin, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess &&
+              hipDeviceGetAttribute(&smsm, hipDeviceAttributeMaxSharedMemoryPerMultiprocessor, dev) == hipSuccess &&
+              hipDeviceGetAttribute(&nsm, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess);
+  TORCH_CHECK(warp_size == 32,
+              "pmfast32: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), got warpSize=",
+              warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
+#else
   TORCH_CHECK(cudaGetDevice(&dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&smsm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev) == cudaSuccess &&
               cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess);
+#endif
   auto layout = [&](int buf, int ntb) {
     return Lay32((int)K, n, buf, m5, a.p5, a.t4 + a.s4, 1 << LB, a.w5, ntb, 0, a.al6);
   };
@@ -6538,21 +6609,29 @@ static std::vector<torch::Tensor> run_pass(torch::Tensor X, torch::Tensor cstart
 #endif
   auto stream = at::cuda::getCurrentCUDAStream();
   const int mode = (int)(x17 & 0xFF);
-#define PM32_LAUNCH(MD, NTB, CM, RD, SMB, BUFB, AB)                                                               \
-  {                                                                                                               \
-    auto k = pm32_fwd<MD, NTB, CM, RD>;                                                                           \
+#ifdef __HIP_PLATFORM_AMD__
+#define PM32_CONFIG_SMEM(KFN, CM, SMB) do { (void)(KFN); (void)(CM); TORCH_CHECK((int)(SMB) <= optin, "shared memory request too large: ", (SMB), " > ", optin); } while (0)
+#else
+#define PM32_CONFIG_SMEM(KFN, CM, SMB)                                                                            \
+  do {                                                                                                            \
     {                                                                                                             \
-      cudaError_t _ae = cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SMB));         \
+      cudaError_t _ae = cudaFuncSetAttribute((KFN), cudaFuncAttributeMaxDynamicSharedMemorySize, (int)(SMB));     \
       if (_ae != cudaSuccess) (void)cudaGetLastError();                                                           \
       TORCH_CHECK(_ae == cudaSuccess, "shared memory request too large: ", (SMB),                                 \
                   " (", cudaGetErrorString(_ae), ")");                                                            \
     }                                                                                                             \
     if (CM) { /* two blocks per SM need the largest shared-memory carveout */                                     \
-      cudaError_t _ce = cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout,                   \
+      cudaError_t _ce = cudaFuncSetAttribute((KFN), cudaFuncAttributePreferredSharedMemoryCarveout,               \
                                              (int)cudaSharedmemCarveoutMaxShared);                                \
       if (_ce != cudaSuccess) (void)cudaGetLastError();                                                           \
       TORCH_CHECK(_ce == cudaSuccess, "carveout (", cudaGetErrorString(_ce), ")");                                \
     }                                                                                                             \
+  } while (0)
+#endif
+#define PM32_LAUNCH(MD, NTB, CM, RD, SMB, BUFB, AB)                                                               \
+  {                                                                                                               \
+    auto k = pm32_fwd<MD, NTB, CM, RD>;                                                                           \
+    PM32_CONFIG_SMEM(k, CM, SMB);                                                                                 \
     k<<<B, NTB, (SMB), stream>>>(X.data_ptr<float>(), cstart.numel() ? cstart.data_ptr<int>() : nullptr,          \
                                 cend.numel() ? cend.data_ptr<int>() : nullptr, B, n, (int)K, (BUFB), (int)par0,  \
                                 (AB), reinterpret_cast<uint32_t*>(gl.data_ptr<int>()),                           \

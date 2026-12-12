@@ -629,6 +629,8 @@ class PMCode:
         n = X.shape[1]
         if not (8 <= n <= 64 and (n & 7) == 0):
             return False
+        if getattr(torch.version, "hip", None):
+            return False
         if torch.cuda.get_device_capability(X.device)[0] < 8:
             return False
         return True
@@ -663,6 +665,7 @@ class PMCode:
             and 8 <= n <= 64
             and n % 8 == 0
             and X.is_cuda
+            and not getattr(torch.version, "hip", None)
             and torch.cuda.get_device_capability(X.device)[0] >= 8
         )
 
@@ -688,6 +691,8 @@ class PMCode:
         if not (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
                 and not self.is_q2 and self.L == 32 and self.kS_c == 8 and SM12X_MIN_K <= K <= 2048
                 and 8 <= n <= 64 and n % 8 == 0 and X.is_cuda):
+            return False
+        if getattr(torch.version, "hip", None):
             return False
         cap = tuple(torch.cuda.get_device_capability(X.device))
         return cap in SM12X_ARCHS or cap[0] >= 8

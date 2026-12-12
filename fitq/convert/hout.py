@@ -209,7 +209,8 @@ EXPERT_MODES = ("off", "loop", "grouped_seq")
 
 def _gmm(a: torch.Tensor, b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
     """Rows of a sorted by group times b[g] ([G, K, N]) -> [rows, N] via ``F.grouped_mm`` on CUDA BF16."""
-    if (a.is_cuda and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
+    if (a.is_cuda and not getattr(torch.version, "hip", None)
+            and a.dtype == torch.bfloat16 and b.dtype == torch.bfloat16
             and hasattr(F, "grouped_mm") and a.shape[0] > 0
             and a.shape[-1] % 8 == 0 and b.shape[-1] % 8 == 0):
         return F.grouped_mm(a, b, offs=offs)
@@ -397,7 +398,8 @@ def _set_experts(arch, block, mode: str) -> None:
         ex.forward = experts_grouped_forward.__get__(ex)
     elif mode == "loop":
         ex._force_loop = True
-    elif mode == "off" and torch.device(arch.dev).type == "cuda" and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm"):
+    elif (mode == "off" and torch.device(arch.dev).type == "cuda" and not getattr(torch.version, "hip", None)
+          and arch.dtype == torch.bfloat16 and hasattr(F, "grouped_mm")):
         if (hasattr(ex, "gate_up_proj") and hasattr(ex, "down_proj")
                 and ex.gate_up_proj.shape[1] % 8 == 0 and ex.gate_up_proj.shape[2] % 8 == 0
                 and ex.down_proj.shape[1] % 8 == 0 and ex.down_proj.shape[2] % 8 == 0):
@@ -1568,7 +1570,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         raise HoutError("deterministic statistics need CUBLAS_WORKSPACE_CONFIG=:4096:8 in the environment before CUDA "
                         "starts (the CLI sets it; a caller that starts CUDA itself must set it first)")
     det = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
-    torch.use_deterministic_algorithms(True)
+    torch.use_deterministic_algorithms(True, warn_only=bool(getattr(torch.version, "hip", None)))
     prec = _Ieee()
     reads = _LayerReads(arch)
     try:

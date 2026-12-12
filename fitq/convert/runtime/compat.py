@@ -42,6 +42,9 @@ def max_smem_optin(dev=None) -> int:
     """
     d = torch.cuda.current_device() if dev is None else dev
     props = torch.cuda.get_device_properties(d)
+    if getattr(torch.version, "hip", None):
+        base = getattr(props, "shared_memory_per_block", None)
+        return int(base) if base is not None and int(base) > 0 else 65536
     optin = getattr(props, "shared_memory_per_block_optin", None)
     if optin is not None and int(optin) > 0:
         return int(optin)
@@ -118,6 +121,8 @@ def save_fp32_state() -> dict[str, object]:
 def set_tf32_fp32() -> dict[str, object]:
     """Enable TF32 for FP32 GEMMs/convs using the active PyTorch API; return saved state for restore."""
     saved = save_fp32_state()
+    if getattr(torch.version, "hip", None):
+        return saved
     if saved["_api"] == "fp32_precision":
         for _, m in _fp32_mods():
             m.fp32_precision = "tf32"

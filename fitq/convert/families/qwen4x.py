@@ -235,17 +235,23 @@ def attention_forward(self, hidden_states, position_embeddings, attention_mask=N
     k = self.k_norm(self.k_proj(hidden_states).view(hs)).transpose(1, 2)
     v = self.v_proj(hidden_states).view(hs).transpose(1, 2)
     q, k = rot(q, k, cos, sin)
-    if sel is None:
-        o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.scaling, enable_gqa=True)
-    else:
-        o = torch.empty_like(q)
-        qc = max(256, (1 << 28) // (q.shape[1] * S * 4))
-        for q0 in range(0, S, qc):
-            q1 = min(S, q0 + qc)
-            o[:, :, q0:q1] = F.scaled_dot_product_attention(
-                q[:, :, q0:q1], k[:, :, :q1], v[:, :, :q1],
-                attn_mask=sel[:, :, q0:q1, :q1], scale=self.scaling, enable_gqa=True,
-            )
+    sdpa_ctx = (
+        torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH)
+        if getattr(torch.version, "hip", None)
+        else contextlib.nullcontext()
+    )
+    with sdpa_ctx:
+        if sel is None:
+            o = F.scaled_dot_product_attention(q, k, v, is_causal=True, scale=self.scaling, enable_gqa=True)
+        else:
+            o = torch.empty_like(q)
+            qc = max(256, (1 << 28) // (q.shape[1] * S * 4))
+            for q0 in range(0, S, qc):
+                q1 = min(S, q0 + qc)
+                o[:, :, q0:q1] = F.scaled_dot_product_attention(
+                    q[:, :, q0:q1], k[:, :, :q1], v[:, :, :q1],
+                    attn_mask=sel[:, :, q0:q1, :q1], scale=self.scaling, enable_gqa=True,
+                )
     return self.o_proj(o.transpose(1, 2).reshape(B, S, -1) * torch.sigmoid(gate.reshape(B, S, -1))), None
 
 
