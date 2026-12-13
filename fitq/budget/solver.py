@@ -456,6 +456,8 @@ def build_automap_kwargs(
         "model_settings": opts["model_settings"], "quality": opts["quality"],
         "allow_lowbit": bool(opts.get("allow_lowbit", False)) if allow_lowbit is None else bool(allow_lowbit),
     }
+    if opts.get("table", "int8row") != "int8row":   # only when not the default, so default plans keep their signature
+        kw["table"] = opts["table"]
     if uniform_bits is not None:
         kw["uniform_bits"] = uniform_bits
     if per_expert is not None:

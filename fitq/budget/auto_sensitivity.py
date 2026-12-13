@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 import torch.nn.functional as F
 
 from fitq.budget import automap
@@ -486,7 +487,7 @@ def _free_mem(dev: torch.device, *, force: bool = False) -> None:
     gc.collect()
     if not force and dev.type == "cuda" and torch.cuda.is_available():
         try:
-            free_vram, total_vram = torch.cuda.mem_get_info(dev)
+            free_vram, total_vram = _cap_mem_get_info(dev)
             if total_vram > 0 and free_vram >= int(total_vram * 0.25):
                 return
         except Exception:
@@ -2045,4 +2046,6 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    from fitq.convert.runtime.stage_exit import run_stage_main
+
+    run_stage_main(main)   # ensure a failed stage exits even if a worker thread is blocked

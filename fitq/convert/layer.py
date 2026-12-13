@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass, field
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.convert.runtime import prof
 from fitq.convert.expert_upload import expert_to_device
@@ -189,7 +190,7 @@ def _dense_vram_budget_bytes(dev) -> int | None:
     dev_obj = torch.device(dev)
     if dev_obj.type != "cuda":
         return None
-    free_b, _ = torch.cuda.mem_get_info(dev_obj)
+    free_b, _ = _cap_mem_get_info(dev_obj)
     cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
     return int(0.40 * (int(free_b) + cached_free))
 
@@ -752,7 +753,7 @@ def asis_record(ex, kind: str, e: int, name: str, l: int, n, orig, got):
 
 
 def _cuda_avail_vram_bytes(dev_obj: torch.device) -> int:
-    free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+    free_b = int(_cap_mem_get_info(dev_obj)[0])
     cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
     return free_b + cached_free
 

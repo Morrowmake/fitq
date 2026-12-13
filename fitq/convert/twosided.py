@@ -947,7 +947,8 @@ def _batch_precompute_ldlq2_multi(
             out_bytes = len(entries) * nb_o * blk_o * blk_o * 4
             # Effective per-entry FP64 budget is nb_o blocks of size blk_o x blk_o
             mat_b = max(1, nb_o * blk_o * blk_o * 8)
-            avail_b = torch.cuda.mem_get_info(dev_o)[0]
+            from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
+            avail_b = _cap_mem_get_info(dev_o)[0]
             usable = max(0, int(0.65 * avail_b) - out_bytes)
             chunk_b = max(1, min(len(entries), usable // max(1, int(4.5 * mat_b))))
             for s0 in range(0, len(entries), chunk_b):

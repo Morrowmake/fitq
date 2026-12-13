@@ -17,6 +17,7 @@ import math
 import os
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 
 class HessianError(RuntimeError):
@@ -92,7 +93,7 @@ def _hinv_chol_impl(H: torch.Tensor, m: str) -> torch.Tensor:
 
 
 def _cuda_avail_bytes(dev: torch.device) -> int:
-    free_b, _ = torch.cuda.mem_get_info(dev)
+    free_b, _ = _cap_mem_get_info(dev)
     cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
     return int(free_b) + cached_free
 

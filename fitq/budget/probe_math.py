@@ -15,6 +15,7 @@ from typing import Any, Callable
 import warnings
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
 
@@ -174,7 +175,7 @@ def _resolve_standin_expert_batch(N: int, K: int, expert_batch: int, dev: torch.
         step = min(step, env_limit)
     if dev.type == "cuda" and torch.cuda.is_available():
         try:
-            free_b, total_b = torch.cuda.mem_get_info(dev)
+            free_b, total_b = _cap_mem_get_info(dev)
             cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
         except Exception:
             free_b, total_b, cached_free = 0, 0, 0
@@ -214,12 +215,12 @@ def _rotated_standin_3d_multi(
     if out_dev.type == "cuda":
         need_b = M * int(W3.numel()) * int(W3.element_size())
         try:
-            free_b, total_b = torch.cuda.mem_get_info(out_dev)
+            free_b, total_b = _cap_mem_get_info(out_dev)
             flush_res_b = min(6 << 30, int(total_b * 0.12)) if total_b > 0 else (6 << 30)
             fallback_res_b = min(4 << 30, int(total_b * 0.08)) if total_b > 0 else (4 << 30)
             if free_b < need_b + flush_res_b:
                 torch.cuda.empty_cache()
-                free_b, _ = torch.cuda.mem_get_info(out_dev)
+                free_b, _ = _cap_mem_get_info(out_dev)
             if free_b < need_b + fallback_res_b:
                 out_storage_dev = torch.device("cpu")
         except Exception:

@@ -1825,4 +1825,6 @@ def _main_impl(argv=None) -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from fitq.convert.runtime.stage_exit import run_stage_main
+
+    run_stage_main(main)   # ensure a failed stage exits even if a worker thread is blocked

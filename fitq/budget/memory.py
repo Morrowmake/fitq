@@ -1413,7 +1413,8 @@ def estimate_hout_segment(
             if smi:
                 sel: list[str] = [str(g) for g in (gpus or ()) if str(g) in smi]
                 if not sel:
-                    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+                    from fitq.convert.runtime.subprocess_orch import visible_devices_var
+                    cvd = os.environ.get(visible_devices_var())
                     if cvd is not None:
                         sel = [t.strip() for t in cvd.split(",") if t.strip() in smi]
                 if not sel:

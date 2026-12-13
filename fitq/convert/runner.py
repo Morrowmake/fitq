@@ -22,6 +22,7 @@ import sys
 from typing import Any
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -176,7 +177,7 @@ def free_vram_bytes(dev: torch.device | None) -> int:
     if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
         return 0
     try:
-        free_b, _ = torch.cuda.mem_get_info(dev)
+        free_b, _ = _cap_mem_get_info(dev)
         return int(free_b)
     except Exception:
         return 0
@@ -187,7 +188,7 @@ def looped_vram_reserve_gib(dev: torch.device) -> float:
     if dev.type != "cuda" or not torch.cuda.is_available():
         return 18.0
     try:
-        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        _free_vram, total_vram = _cap_mem_get_info(dev)
         total_gib = float(total_vram) / float(1 << 30)
     except Exception:
         return 24.0
@@ -201,7 +202,7 @@ def proportional_vram_reserve_gib(dev: torch.device | None, max_gib: float = 8.0
     if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
         return float(max_gib)
     try:
-        _free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        _free_vram, total_vram = _cap_mem_get_info(dev)
         total_gib = float(total_vram) / float(1 << 30)
     except Exception:
         return float(max_gib)
@@ -215,7 +216,7 @@ def vram_budget_bytes(dev: torch.device, reserve_gib: float = 6.0) -> int:
     if dev.type != "cuda" or not torch.cuda.is_available():
         return 0
     try:
-        free_vram, total_vram = torch.cuda.mem_get_info(dev)
+        free_vram, total_vram = _cap_mem_get_info(dev)
         cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
     except Exception:
         return 0
@@ -242,7 +243,7 @@ def wide_fp64_to_host(
     if dev_obj.type != "cuda" or not torch.cuda.is_available():
         return False
     try:
-        free_b, total_b = torch.cuda.mem_get_info(dev_obj)
+        free_b, total_b = _cap_mem_get_info(dev_obj)
         cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
     except Exception:
         return False

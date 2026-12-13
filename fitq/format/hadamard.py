@@ -223,7 +223,8 @@ def rotate_hessian(H: torch.Tensor, U: RHT) -> torch.Tensor:
         step = 2048
         out_dev = H.device
         try:
-            free_b, _ = torch.cuda.mem_get_info(H.device)
+            from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
+            free_b, _ = _cap_mem_get_info(H.device)
             if free_b < n * n * 8 * 2 + (2 << 30):
                 out_dev = torch.device("cpu")
         except Exception:

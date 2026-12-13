@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 import torch.nn as nn
 import torch.nn.functional as F
 
@@ -284,7 +285,7 @@ class FamilyAdapter(ABC):
         if d.type != "cuda" or not torch.cuda.is_available():
             return None
         try:
-            free_b, _ = torch.cuda.mem_get_info(d)
+            free_b, _ = _cap_mem_get_info(d)
             cached = max(0, int(torch.cuda.memory_reserved(d)) - int(torch.cuda.memory_allocated(d)))
             return int(free_b) + cached
         except Exception:

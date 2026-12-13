@@ -15,6 +15,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
 from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms
 from fitq.convert.runner import (
@@ -207,7 +208,7 @@ def _seg_grad_window(arch, n_layers_seg: int, seq_len: int, dev, max_window: int
     if d.type != "cuda" or not torch.cuda.is_available():
         return m
     try:
-        free_vram, _ = torch.cuda.mem_get_info(d)
+        free_vram, _ = _cap_mem_get_info(d)
         cached_free = max(0, int(torch.cuda.memory_reserved(d)) - int(torch.cuda.memory_allocated(d)))
     except Exception:
         return m
@@ -591,7 +592,7 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
         if cond:
             log(f"hout: --segment auto -> 1 ({reason})")
             return 1
-    free_bytes, _ = torch.cuda.mem_get_info(torch.device(arch.dev))
+    free_bytes, _ = _cap_mem_get_info(torch.device(arch.dev))
     layer_bytes, hout_acc_bytes, max_gram_dim = estimate_hout_segment_terms(
         arch, blk=BLK, experts=str(getattr(a, "experts", "off")),
     )
