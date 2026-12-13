@@ -379,17 +379,19 @@ def _fp64_gram_add_(H: torch.Tensor, X: torch.Tensor) -> None:
     N, D = X.shape
     if N == 0:
         return
+    X_work = X.detach().cpu() if X.is_mps else X
     chunk = max(64, (128 << 20) // max(1, D * 8))
     for i0 in range(0, N, chunk):
-        xc = X[i0 : i0 + chunk].to(dtype=torch.float64)
+        xc = X_work[i0 : i0 + chunk].to(device=H.device, dtype=torch.float64)
         H.addmm_(xc.T, xc)
         del xc
 
 
 def _fp64_gram(X: torch.Tensor) -> torch.Tensor:
     """Compute exact symmetric FP64 Gram matrix ``X^T @ X`` using bounded row-chunk staging (<= 128 MiB)."""
-    H = torch.zeros((X.shape[1], X.shape[1]), dtype=torch.float64, device=X.device)
-    _fp64_gram_add_(H, X)
+    X_work = X.detach().cpu() if X.is_mps else X
+    H = torch.zeros((X_work.shape[1], X_work.shape[1]), dtype=torch.float64, device=X_work.device)
+    _fp64_gram_add_(H, X_work)
     return _symmetrize_inplace(H)
 
 
@@ -423,9 +425,176 @@ def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) 
     Hc.mul_(live_f[:, None])
     Hc.mul_(live_f[None, :])
     Hc.diagonal().copy_(new_diag)
-    _, info = torch.linalg.cholesky_ex(Hc, check_errors=False)
+    try:
+        _, info = torch.linalg.cholesky_ex(Hc, check_errors=False)
+    except NotImplementedError:
+        if not Hc.is_mps:
+            raise
+        _, info = torch.linalg.cholesky_ex(Hc.cpu(), check_errors=False)
+        info = info.to(device=Hc.device)
     ok = all_finite & ((~any_live) | (mean_ok & (info == 0)))
     return bool(ok.item())
+
+
+_NAX_SYRK_EXT = None
+_NAX_SYRK_TRIED = False
+_MPS_LUT_CACHE: dict[tuple[int, int, int], tuple[torch.Tensor, torch.Tensor]] = {}
+
+
+def _load_nax_syrk():
+    """Load and eagerly initialize optional Metal 4 NAX SYRK extension.
+
+    Controlled by ``FITQ_MPS_NAX_SYRK`` (default disabled; set to ``1``/``true``/``on``/``yes`` to enable).
+    Returns ``None`` on hosts without Apple Silicon MPS or Metal 4 NAX runtime support.
+    """
+    global _NAX_SYRK_EXT, _NAX_SYRK_TRIED
+    if os.environ.get("FITQ_MPS_NAX_SYRK", "0").strip().lower() not in ("1", "true", "on", "yes"):
+        return None
+    if _NAX_SYRK_TRIED:
+        return _NAX_SYRK_EXT
+    _NAX_SYRK_TRIED = True
+    try:
+        from fitq.convert.enc.metal import is_apple_silicon, is_mps_available, load_metal
+
+        if is_apple_silicon() and is_mps_available():
+            ext = load_metal("hx_nax_syrk")
+            if hasattr(ext, "ensure_init"):
+                ext.ensure_init()
+            _NAX_SYRK_EXT = ext
+    except Exception:
+        _NAX_SYRK_EXT = None
+    return _NAX_SYRK_EXT
+
+
+def _get_mps_lower_lut(C: int, BM: int, BN: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    key = (C, BM, BN)
+    got = _MPS_LUT_CACHE.get(key)
+    if got is not None:
+        return got
+    nm, nn = C // BM, C // BN
+    rows, cols = [], []
+    for r in range(nm):
+        for c in range(nn):
+            if (r + 1) * BM - 1 >= c * BN:
+                rows.append(r)
+                cols.append(c)
+    lr = torch.tensor(rows, dtype=torch.int32, device=device)
+    lc = torch.tensor(cols, dtype=torch.int32, device=device)
+    _MPS_LUT_CACHE[key] = (lr, lc)
+    return lr, lc
+
+
+def syrk_nax_bf16_acc(X: torch.Tensor, out_H: torch.Tensor, *, accum: bool = True, mirror: bool = False) -> bool:
+    """Accumulate (or compute) lower-triangle BF16->FP32 Gram matrix via Metal 4 NAX tensor unit.
+
+    Returns True if executed on NAX, False if caller should fall back to standard ``syrk_gram``.
+    When ``mirror=False`` and ``accum=True``, only the lower triangle of ``out_H`` is updated; caller
+    must invoke ``mirror_sym_mps(out_H)`` before reading the full symmetric matrix.
+    """
+    global _NAX_SYRK_EXT
+    if (
+        not X.is_mps
+        or X.dtype != torch.bfloat16
+        or X.dim() != 2
+        or X.shape[0] < 512
+        or X.shape[1] < 1024
+        or (X.shape[1] % 64) != 0
+        or not out_H.is_mps
+        or out_H.dtype != torch.float32
+        or tuple(out_H.shape) != (int(X.shape[1]), int(X.shape[1]))
+        or not out_H.is_contiguous()
+    ):
+        return False
+    ext = _load_nax_syrk()
+    if ext is None:
+        return False
+    C = int(X.shape[1])
+    if C >= 4096 and (C % 128) == 0:
+        variant, BM, BN = 1, 128, 64
+    else:
+        variant, BM, BN = 0, 64, 64
+    lr, lc = _get_mps_lower_lut(C, BM, BN, X.device)
+    xc = X if X.is_contiguous() else X.contiguous()
+    try:
+        ext.syrk_bf16_fp32(xc, out_H, lr, lc, variant, 1 if accum else 0, bool(mirror))
+    except Exception:
+        _NAX_SYRK_EXT = None
+        return False
+    return True
+
+
+def mirror_sym_mps(H: torch.Tensor) -> None:
+    """Mirror lower triangle to upper triangle in-place for a 2D [C, C] or 3D [B, C, C] MPS fp32 tensor."""
+    global _NAX_SYRK_EXT
+    ext = _load_nax_syrk()
+    if (
+        ext is not None
+        and H.is_mps
+        and H.dtype == torch.float32
+        and H.is_contiguous()
+        and (
+            (H.dim() == 2 and H.shape[0] == H.shape[1])
+            or (H.dim() == 3 and H.shape[1] == H.shape[2])
+        )
+    ):
+        try:
+            ext.mirror_sym(H)
+            return
+        except Exception:
+            _NAX_SYRK_EXT = None
+    if H.dim() == 2:
+        C = H.shape[0]
+        iu = torch.triu_indices(C, C, offset=1, device=H.device)
+        H[iu[0], iu[1]] = H[iu[1], iu[0]]
+    elif H.dim() == 3:
+        C = H.shape[1]
+        iu = torch.triu_indices(C, C, offset=1, device=H.device)
+        H[:, iu[0], iu[1]] = H[:, iu[1], iu[0]]
+
+
+def _gram_syrk_mps(xf: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """Lower-triangle blocked SYRK on Apple Silicon MPS (returns ``(H, is_sym)``)."""
+    C = xf.shape[1]
+    if C >= 2048:
+        bs = next((b for b in (768, 512, 576) if C % b == 0), 0)
+        if bs > 0:
+            nb = C // bs
+            out = torch.empty(C, C, device=xf.device, dtype=torch.float32)
+            for i in range(nb):
+                r0 = i * bs
+                r1 = r0 + bs
+                blk = xf[:, r0:].T @ xf[:, r0:r1]
+                out[r0:, r0:r1] = blk
+                if r1 < C:
+                    out[r0:r1, r1:] = blk[bs:].T
+            return out, True
+    return xf.T @ xf, False
+
+
+def _gram_mps(X: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    T, C = X.shape
+    if X.dtype == torch.bfloat16 and T >= 512 and C >= 1024 and (C % 64) == 0:
+        out = torch.empty(C, C, device=X.device, dtype=torch.float32)
+        if syrk_nax_bf16_acc(X, out, accum=False, mirror=True):
+            return out, True
+    if T < C:
+        Xt = X.T.contiguous()
+        xf = Xt if Xt.dtype == torch.float32 else Xt.float()
+        return xf @ xf.T, False
+    max_t = max(1, (1 << 27) // max(C, 1))
+    if T > max_t:
+        out = None
+        all_sym = True
+        for t0 in range(0, T, max_t):
+            xf = X[t0:min(t0 + max_t, T)]
+            if xf.dtype != torch.float32:
+                xf = xf.float()
+            part, part_sym = _gram_syrk_mps(xf)
+            all_sym = all_sym and part_sym
+            out = part if out is None else out.add_(part)
+        return out, all_sym
+    xf = X if X.dtype == torch.float32 else X.float()
+    return _gram_syrk_mps(xf)
 
 
 def syrk_gram(
@@ -463,6 +632,8 @@ def syrk_gram(
     if _use_triton_for(X, m):
         H = triton_syrk(X, layout="sym")
         is_sym = True
+    elif m != "torch" and X.is_mps and X.dim() == 2 and X.shape[0] > 0:
+        H, is_sym = _gram_mps(X)
     elif X.dtype == torch.float32:
         H = X.T @ X
     else:
@@ -482,7 +653,11 @@ def syrk_gram(
             if out_dtype is None and not is_gram_psd(H32, psd_tol, symmetric=True):
                 return H64
             H = H32 if out_dtype is None else H64.to(dtype=out_dtype)
+            if X.is_mps and H.dtype != torch.float64 and H.device != X.device:
+                H = H.to(device=X.device)
 
     if out_dtype is not None and H.dtype != out_dtype:
+        if X.is_mps and out_dtype == torch.float64:
+            return H.detach().cpu().to(dtype=torch.float64)
         return H.to(dtype=out_dtype)
     return H

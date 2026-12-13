@@ -44,8 +44,16 @@ def _make_edge_inputs(B_rand: int, n: int, seed: int, device: torch.device) -> t
 
 
 def test_metal_backend_sources_and_packaging():
-    """All three Metal extensions' sources exist, hash cleanly, and are declared in pyproject.toml."""
-    assert set(metal.METAL_KERNELS.keys()) == {"hx_pmvit", "hx_pmfast32", "hx_pmsplit"}
+    """All Metal extensions' sources exist, hash cleanly, and are declared in pyproject.toml."""
+    assert set(metal.METAL_KERNELS.keys()) == {
+        "hx_pmvit",
+        "hx_pmfast32",
+        "hx_pmsplit",
+        "hx_syav_fused",
+        "hx_pmsplit_q2_fused",
+        "hx_pmsplit_sm12x",
+    }
+    assert set(metal.METAL4_KERNELS.keys()) == {"hx_nax_syrk"}
     srcs = metal.metal_sources()
     expected_files = {
         "pm_viterbi_mps.mm",
@@ -55,14 +63,22 @@ def test_metal_backend_sources_and_packaging():
         "pmsplit_mps.mm",
         "pmsplit.metal",
         "pmsplit_fast.metal",
+        "syav_fused_mps.mm",
+        "syav_fused_mps.metal",
+        "pmsplit_q2_fused_mps.mm",
+        "pmsplit_q2_fused_mps.metal",
+        "pmsplit_sm12x_mps.mm",
+        "pmsplit_sm12x_mps.metal",
+        "nax_syrk_mps.mm",
+        "nax_syrk_mps.metal",
     }
     assert set(srcs.keys()) == expected_files
     for fname, digest in srcs.items():
         assert len(digest) == 64
         assert (metal.HERE / fname).is_file()
 
-    hashes = {name: metal.kernel_hash(name) for name in metal.METAL_KERNELS}
-    assert len(set(hashes.values())) == 3
+    hashes = {name: metal.kernel_hash(name) for name in metal._ALL_KERNELS}
+    assert len(set(hashes.values())) == len(metal._ALL_KERNELS)
 
     pyproject = (Path(metal.__file__).resolve().parents[4] / "pyproject.toml").read_text(encoding="utf-8")
     assert '"enc/metal/*.metal"' in pyproject
@@ -267,3 +283,32 @@ def test_mps_planted_nan_inf_faults_raise():
         X_inf[2, 5, 1] = float("inf")
         with pytest.raises(pmvit.KernelStatusError):
             pm.encode(X_inf, keep=keep)
+
+
+@pytest.mark.skipif(not metal.is_mps_available(), reason="Apple Silicon MPS device required")
+def test_mps_fused_encoders_parity_edge_cases():
+    """Fused Metal encoders match reference 0-bit exact across small K, short n, persistent B > 320, and |x| > 1e15."""
+    dev = torch.device("mps")
+    for cname, ks in (("t2", (1, 16, 128)), ("t2p5", (1, 128)), ("t3", (1, 128, 512)),
+                      ("t3p5", (1, 16, 256)), ("t4", (1, 128, 256)), ("t6", (1, 256))):
+        pm = CodeChoice(cname, snapshot="1.0").pm
+        pm_ref = pm._reference()
+        for n in (8, 32, 64):
+            X = _make_edge_inputs(4, n, seed=20261212 + n, device=dev)
+            # Include a large finite outlier tile alongside exact-tie rows (all-zeros / constants) to exercise retries
+            X_big = X.clone()
+            X_big[0, 0, 0] = 500.0
+            for K in ks:
+                st = pm.encode(X_big, keep=K)
+                st_ref = pm_ref.encode(X_big, keep=K)
+                assert torch.equal(st, st_ref), f"{cname} n={n} K={K} fused MPS != ref"
+                assert pm.check_tailbiting(st)
+
+    # Persistent grid wave (> 320 tiles) for both SyAv and split fused kernels
+    g = torch.Generator(device="cpu").manual_seed(20261213)
+    X_big_b = torch.randn(420, 16, 4, generator=g, dtype=torch.float32).to(dev).contiguous()
+    for cname, K in (("t2", 16), ("t3", 128), ("t3p5", 128), ("t4", 128)):
+        pm = CodeChoice(cname, snapshot="1.0").pm
+        st = pm.encode(X_big_b, keep=K)
+        st_ref = pm._reference().encode(X_big_b, keep=K)
+        assert torch.equal(st, st_ref), f"{cname} persistent B=420 fused MPS != ref"

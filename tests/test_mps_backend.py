@@ -36,18 +36,27 @@ ALL_CODES = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
 # ---------------------------------------------------------------------------
 
 def test_metal_bridges_enforce_safe_ieee_math():
-    """All 3 Metal Objective-C++ bridges forbid MTLMathModeFast and explicitly select safe IEEE math."""
-    mm_files = ("pm_viterbi_mps.mm", "pmfast32_mps.mm", "pmsplit_mps.mm")
-    for fname in mm_files:
+    """All 7 Metal Objective-C++ bridges runtime-compile shaders with strict safe IEEE math (no fast-math)."""
+    mm_files = (
+        ("pm_viterbi_mps.mm", "MTLLanguageVersion3_2"),
+        ("pmfast32_mps.mm", "MTLLanguageVersion3_2"),
+        ("pmsplit_mps.mm", "MTLLanguageVersion3_2"),
+        ("syav_fused_mps.mm", "MTLLanguageVersion3_2"),
+        ("pmsplit_q2_fused_mps.mm", "MTLLanguageVersion3_2"),
+        ("pmsplit_sm12x_mps.mm", "MTLLanguageVersion3_2"),
+        ("nax_syrk_mps.mm", "MTLLanguageVersion4_0"),
+    )
+    for fname, lang_ver in mm_files:
         src = (metal.HERE / fname).read_text(encoding="utf-8")
         assert "MTLMathModeFast" not in src, f"{fname} must not enable MTLMathModeFast"
         assert "fastMathEnabled = YES" not in src, f"{fname} must not enable fastMathEnabled"
+        assert "newLibraryWithSource" in src, f"{fname} must compile shaders at runtime via newLibraryWithSource"
         assert "MTLMathModeSafe" in src, f"{fname} must explicitly set MTLMathModeSafe on macOS 15+"
         assert "MTLMathFloatingPointFunctionsPrecise" in src, (
             f"{fname} must explicitly set MTLMathFloatingPointFunctionsPrecise"
         )
         assert "fastMathEnabled = NO" in src, f"{fname} must set fastMathEnabled = NO fallback"
-        assert "MTLLanguageVersion3_2" in src, f"{fname} must target MTLLanguageVersion3_2"
+        assert lang_ver in src, f"{fname} must target {lang_ver}"
 
 
 def test_metal_pmsplit_fast_trimmed_zero_dead_ring_shaders():
@@ -84,13 +93,25 @@ def test_metal_pmsplit_fast_trimmed_zero_dead_ring_shaders():
 
 
 def test_metal_all_three_bridges_export_clear_workspace():
-    """All 3 Metal bridges define and export clear_workspace() so buffers never leak across layers."""
-    for fname in ("pm_viterbi_mps.mm", "pmfast32_mps.mm", "pmsplit_mps.mm"):
+    """All 6 Metal encoder bridges export clear_workspace(), and the 3 fused bridges export ensure_init()."""
+    fused_files = {"syav_fused_mps.mm", "pmsplit_q2_fused_mps.mm", "pmsplit_sm12x_mps.mm"}
+    for fname in (
+        "pm_viterbi_mps.mm",
+        "pmfast32_mps.mm",
+        "pmsplit_mps.mm",
+        "syav_fused_mps.mm",
+        "pmsplit_q2_fused_mps.mm",
+        "pmsplit_sm12x_mps.mm",
+    ):
         src = (metal.HERE / fname).read_text(encoding="utf-8")
         assert "void clear_workspace()" in src, f"{fname} missing clear_workspace() definition"
         assert 'm.def("clear_workspace", &clear_workspace);' in src, (
             f"{fname} missing pybind11 export for clear_workspace"
         )
+        if fname in fused_files:
+            assert 'm.def("ensure_init", &ensure_init);' in src, (
+                f"{fname} missing pybind11 export for eager ensure_init probe"
+            )
 
 
 def test_clear_workspaces_releases_all_loaded_metal_extensions(monkeypatch):
@@ -98,14 +119,15 @@ def test_clear_workspaces_releases_all_loaded_metal_extensions(monkeypatch):
     from fitq.convert.runtime import build as rt_build
 
     released: list[str] = []
+    names = tuple(metal.METAL_KERNELS.keys())
     fake_loaded = {
         name: types.SimpleNamespace(clear_workspace=lambda n=name: released.append(n))
-        for name in ("hx_pmvit", "hx_pmfast32", "hx_pmsplit")
+        for name in names
     }
     monkeypatch.setattr(rt_build, "_LOADED", {})
     monkeypatch.setattr(metal, "_LOADED", fake_loaded)
-    assert pmvit.clear_workspaces() == 3
-    assert set(released) == {"hx_pmvit", "hx_pmfast32", "hx_pmsplit"}
+    assert pmvit.clear_workspaces() == len(names)
+    assert set(released) == set(names)
 
 
 # ---------------------------------------------------------------------------
@@ -222,6 +244,107 @@ def test_mps_routing_and_non_cuda_fallbacks_with_strict_mocks(monkeypatch):
     with pytest.raises(pmvit.KernelStatusError, match="non-finite"):
         pm_t4.encode(X_nan, keep=128)
     assert calls == [], "NaN check must catch non-finite targets before kernel dispatch on non-CUDA"
+
+
+def test_mps_fused_fallback_and_t2_spot_check(monkeypatch):
+    """Fused MPS compile/init failures cache cleanly and fall back; t2 on fused MPS retains standing spot-checks."""
+    monkeypatch.setattr(pmvit, "_MPS_FUSED_FAILED", set())
+    attempts: list[str] = []
+
+    def _boom_init(name: str, dev=None):
+        attempts.append(name)
+        def _fail_pipeline():
+            raise RuntimeError("simulated shader pipeline compile error")
+        return types.SimpleNamespace(ensure_init=_fail_pipeline)
+
+    monkeypatch.setattr(pmvit, "_load_enc", _boom_init)
+    assert pmvit._try_load_mps_fused("hx_syav_fused", torch.device("mps")) is None
+    assert pmvit._try_load_mps_fused("hx_syav_fused", torch.device("mps")) is None
+    assert attempts == ["hx_syav_fused"], "failed fused Metal init probe must cache failure and not retry"
+
+    # t2 with MPS tensor must still receive standing spot-checks when fused Metal is eligible
+    monkeypatch.setattr(pmvit, "_MPS_FUSED_FAILED", set())
+    monkeypatch.setattr(pmvit, "SPOT_CALLS", 1)
+    monkeypatch.setattr(pmvit, "SPOT_RULE", "calls")
+    monkeypatch.setattr(pmvit, "SPOT_SEQS", 2)
+
+    class _FakeMPSTensor:
+        is_cuda = False
+        is_mps = True
+        dtype = torch.float32
+        device = torch.device("cpu")
+        shape = (4, 64, 4)
+
+    pm_t2 = CodeChoice("t2", snapshot="1.0").pm
+    assert pm_t2.syav_fused_mps_ok(_FakeMPSTensor(), 128) is True
+    idx = pm_t2._spot_check_indices(_FakeMPSTensor(), call_n=0, keep=128)
+    assert idx is not None and int(idx.numel()) == 2
+
+
+def test_nax_syrk_defaults_off_and_validates_out_h(monkeypatch):
+    """FITQ_MPS_NAX_SYRK defaults OFF (opt-in) and invalid out_H fails fast without poisoning _NAX_SYRK_EXT."""
+    from fitq.convert import syrk
+
+    monkeypatch.delenv("FITQ_MPS_NAX_SYRK", raising=False)
+    monkeypatch.setattr(syrk, "_NAX_SYRK_TRIED", False)
+    monkeypatch.setattr(syrk, "_NAX_SYRK_EXT", None)
+    monkeypatch.setattr(metal, "is_apple_silicon", lambda: True)
+    monkeypatch.setattr(metal, "is_mps_available", lambda: True)
+    monkeypatch.setattr(
+        metal,
+        "load_metal",
+        lambda name: (_ for _ in ()).throw(AssertionError(f"load_metal({name!r}) must not run when opt-in is OFF")),
+    )
+    assert syrk._load_nax_syrk() is None
+
+    monkeypatch.setenv("FITQ_MPS_NAX_SYRK", "0")
+    assert syrk._load_nax_syrk() is None
+
+    # Opt-in ON: validate out_H.is_mps and out_H.shape == (C, C) before invoking ext so caller bugs don't poison cache
+    calls: list[tuple] = []
+    fake_ext = types.SimpleNamespace(
+        ensure_init=lambda: None,
+        syrk_bf16_fp32=lambda *args: calls.append(args),
+    )
+    monkeypatch.setenv("FITQ_MPS_NAX_SYRK", "1")
+    monkeypatch.setattr(syrk, "_NAX_SYRK_TRIED", False)
+    monkeypatch.setattr(syrk, "_NAX_SYRK_EXT", None)
+    monkeypatch.setattr(metal, "load_metal", lambda name: fake_ext)
+    monkeypatch.setattr(syrk, "_get_mps_lower_lut", lambda C, BM, BN, dev: (torch.zeros(1), torch.zeros(1)))
+
+    class _FakeTensor:
+        def __init__(self, shape, dtype, *, is_mps=True, contig=True):
+            self.shape = shape
+            self.dtype = dtype
+            self.is_mps = is_mps
+            self.device = torch.device("cpu")
+            self._contig = contig
+
+        def dim(self):
+            return len(self.shape)
+
+        def is_contiguous(self):
+            return self._contig
+
+        def contiguous(self):
+            return self
+
+    assert syrk._load_nax_syrk() is fake_ext
+    X_ok = _FakeTensor((512, 1024), torch.bfloat16, is_mps=True)
+
+    # Non-MPS out_H rejected before extension call without disabling _NAX_SYRK_EXT
+    assert syrk.syrk_nax_bf16_acc(X_ok, _FakeTensor((1024, 1024), torch.float32, is_mps=False)) is False
+    assert syrk._NAX_SYRK_EXT is fake_ext and calls == []
+
+    # Wrong-shape out_H rejected before extension call without disabling _NAX_SYRK_EXT
+    assert syrk.syrk_nax_bf16_acc(X_ok, _FakeTensor((512, 1024), torch.float32, is_mps=True)) is False
+    assert syrk.syrk_nax_bf16_acc(X_ok, _FakeTensor((1024,), torch.float32, is_mps=True)) is False
+    assert syrk._NAX_SYRK_EXT is fake_ext and calls == []
+
+    # Valid MPS out_H succeeds via cached extension
+    assert syrk.syrk_nax_bf16_acc(X_ok, _FakeTensor((1024, 1024), torch.float32, is_mps=True)) is True
+    assert len(calls) == 1
+    assert syrk._NAX_SYRK_EXT is fake_ext
 
 
 # ---------------------------------------------------------------------------
