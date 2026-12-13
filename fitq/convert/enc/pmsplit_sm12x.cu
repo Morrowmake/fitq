@@ -1431,7 +1431,12 @@ __device__ __forceinline__ void close_and_reconstruct(
       const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
       io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
       if (io.out_dec) {
-        reinterpret_cast<float4*>(io.out_dec)[out_off] = make_float4(dq[0], dq[1], dq[2], dq[3]);
+        float* const dp = io.out_dec + out_off * 4u;
+        if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
+          *reinterpret_cast<float4*>(dp) = make_float4(dq[0], dq[1], dq[2], dq[3]);
+        } else {
+          dp[0] = dq[0]; dp[1] = dq[1]; dp[2] = dq[2]; dp[3] = dq[3];
+        }
       }
     }
   }
@@ -2036,7 +2041,12 @@ __global__ void __launch_bounds__(256, 1) pmsplit_sm12x_retry_kern(
         const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
         io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
         if (io.out_dec) {
-          reinterpret_cast<float4*>(io.out_dec)[out_off] = make_float4(dq[0], dq[1], dq[2], dq[3]);
+          float* const dp = io.out_dec + out_off * 4u;
+          if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
+            *reinterpret_cast<float4*>(dp) = make_float4(dq[0], dq[1], dq[2], dq[3]);
+          } else {
+            dp[0] = dq[0]; dp[1] = dq[1]; dp[2] = dq[2]; dp[3] = dq[3];
+          }
         }
       }
     }
@@ -2272,8 +2282,11 @@ static void dispatch_sm12x(
   if (K <= 512) {
     constexpr int smem_512 = Lay<512, 256, 128>::total;
     const bool six_blk_fits = (6 * (smem_512 + 1024) <= di.smem_per_sm);
+    const bool four_blk_fits = (4 * (smem_512 + 1024) <= di.smem_per_sm);
     if (B <= 2 * di.sm_count) {
       dispatch_one<512, 512, 128, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, status_p, status_acc_p);
+    } else if (!four_blk_fits) {
+      dispatch_one<512, 256, 128, 3, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, status_p, status_acc_p);
     } else if (B <= 8 * di.sm_count || !six_blk_fits) {
       dispatch_one<512, 256, 128, 4, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, status_p, status_acc_p);
     } else {

@@ -108,8 +108,12 @@ __device__ __forceinline__ void store_step_dec_diff(
   if (!io.out_dec && !io.diff_out) return;
   if (!io.s_row) {
     if (io.out_dec) {
-      const size_t out_off = (size_t)b * (size_t)io.n + (size_t)t;
-      reinterpret_cast<float4*>(io.out_dec)[out_off] = make_float4(dq0, dq1, dq2, dq3);
+      float* const dp = io.out_dec + ((size_t)b * (size_t)io.n + (size_t)t) * 4u;
+      if ((reinterpret_cast<uintptr_t>(dp) & 15u) == 0u) {
+        *reinterpret_cast<float4*>(dp) = make_float4(dq0, dq1, dq2, dq3);
+      } else {
+        dp[0] = dq0; dp[1] = dq1; dp[2] = dq2; dp[3] = dq3;
+      }
     }
     return;
   }
@@ -137,9 +141,16 @@ __device__ __forceinline__ void store_step_dec_diff(
     } else {
       xr = make_float4(xp[0], xp[1], xp[2], xp[3]);
     }
-    const size_t out_off = (size_t)b * (size_t)io.n + (size_t)t;
-    reinterpret_cast<float4*>(io.diff_out)[out_off] = make_float4(
-        __fsub_rn(xr.x, s0), __fsub_rn(xr.y, s1), __fsub_rn(xr.z, s2), __fsub_rn(xr.w, s3));
+    float* const dfp = io.diff_out + ((size_t)b * (size_t)io.n + (size_t)t) * 4u;
+    const float d0 = __fsub_rn(xr.x, s0);
+    const float d1 = __fsub_rn(xr.y, s1);
+    const float d2 = __fsub_rn(xr.z, s2);
+    const float d3 = __fsub_rn(xr.w, s3);
+    if ((reinterpret_cast<uintptr_t>(dfp) & 15u) == 0u) {
+      *reinterpret_cast<float4*>(dfp) = make_float4(d0, d1, d2, d3);
+    } else {
+      dfp[0] = d0; dfp[1] = d1; dfp[2] = d2; dfp[3] = d3;
+    }
   }
 }
 
@@ -1440,7 +1451,9 @@ __device__ __noinline__ void close_and_reconstruct(
       }
       const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
       io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
-      store_step_dec_diff(io, b, t, dq[0], dq[1], dq[2], dq[3]);
+      if (io.out_dec || io.diff_out) {
+        store_step_dec_diff(io, b, t, dq[0], dq[1], dq[2], dq[3]);
+      }
     }
   }
   if (tid == 0) record_tile_status(io, b, 0);
@@ -2055,7 +2068,9 @@ __global__ void __launch_bounds__(256, 1) pmsplit_q2_retry_kern(
         }
         const size_t out_off = (size_t)b * (size_t)n + (size_t)t;
         io.states_out[out_off] = (int64_t)((unsigned long long)x_t | ((unsigned long long)f_pack << 32));
-        store_step_dec_diff(io, b, t, dq[0], dq[1], dq[2], dq[3]);
+        if (io.out_dec || io.diff_out) {
+          store_step_dec_diff(io, b, t, dq[0], dq[1], dq[2], dq[3]);
+        }
       }
     }
     if (tid == 0) record_tile_status(io, b, 0);
@@ -2251,8 +2266,11 @@ static void dispatch_q2(
   if (K <= 512) {
     constexpr int smem_512 = Lay<512, 256>::total;
     const bool six_blk_fits = (6 * (smem_512 + 1024) <= di.smem_per_sm);
+    const bool four_blk_fits = (4 * (smem_512 + 1024) <= di.smem_per_sm);
     if (B <= di.sm_count) {
       dispatch_one<512, 512, 2, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
+    } else if (!four_blk_fits) {
+      dispatch_one<512, 256, 3, 2>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
     } else if (B <= 8 * di.sm_count || !six_blk_fits) {
       dispatch_one<512, 256, 4, 4>(dev, stream, di, tdev, ws, Xp, B, n, K, a, states_p, out_dec_p, diff_out_p, s_row_p, status_p, status_acc_p, x_row_stride, dec_row_stride);
     } else {

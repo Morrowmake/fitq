@@ -363,3 +363,32 @@ def test_cuda_t2_keep2048_mixed_retries_and_ties():
     acc = x.new_zeros(1, dtype=torch.int32)
     states, _ = ext.encode_tiles(bad, *args, None, acc)
     assert acc.item() == 3 and torch.equal(states[valid], ref[valid])
+
+
+@pytest.mark.skipif(not _cuda_sm80_available(), reason="sm_80+ CUDA GPU required")
+def test_cuda_syav_early_done_persistent_and_unaligned_out_dec():
+    """Verify midpoint early-exit persistence (K=1, n=8), PACK_UV t3 K=128/512, and unaligned out_dec."""
+    ext = build.load("hx_syav_fused")
+    sm = torch.cuda.get_device_properties(0).multi_processor_count
+
+    # 1. Persistent K=1, n=8 stresses pass-1 early_done convergence across repeated waves.
+    pm_k1 = CodeChoice("t3", effort="keep1", kernel="auto", snapshot="1.0").pm
+    X_k1 = torch.randn(max(256, 4 * sm + 17), 8, 4, generator=torch.Generator().manual_seed(301), dtype=torch.float32).cuda()
+    st_f, st_r = _encode_pair(pm_k1, X_k1)
+    assert torch.equal(st_f, st_r) and pm_k1.check_tailbiting(st_f)
+
+    # 2. Persistent t3 K=128 and K=512 (B > 3*sm) with unaligned out_dec view (offset by 1 float = 4 B).
+    for K in (128, 512):
+        pm = CodeChoice("t3", effort=f"keep{K}", kernel="auto", snapshot="1.0").pm
+        B = max(64, 3 * sm + 19)
+        X = torch.randn(B, 64, 4, generator=torch.Generator().manual_seed(400 + K), dtype=torch.float32).cuda()
+        st_f, st_r = _encode_pair(pm, X)
+        assert torch.equal(st_f, st_r) and pm.check_tailbiting(st_f)
+
+        backing = torch.empty(X.numel() + 1, dtype=torch.float32, device=X.device)
+        out_unaligned = backing[1:].view_as(X)
+        assert (out_unaligned.data_ptr() & 15) != 0
+        acc = torch.zeros(1, dtype=torch.int32, device=X.device)
+        st_u, _ = ext.encode_tiles(X, pm.kS, K, pm.C0, pm.C1, pm.fv, pm.centre, pm.unit, out_unaligned, acc)
+        assert acc.item() == 0 and torch.equal(st_u, st_r)
+        assert torch.equal(out_unaligned, pm.decode(st_r))
