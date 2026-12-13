@@ -204,7 +204,11 @@ def _apply_hx_layer(
                 )
             w_hi = w.to(device=p.device, dtype=p.dtype)
             w_lo = (w.to(device=p.device, dtype=torch.float32) - w_hi.float()).to(torch.bfloat16) if p.dtype == torch.bfloat16 else None
-            p.data.copy_(w_hi)
+            if p.device.type == "cpu":
+                # Detach CPU parameters instead of writing in place in case they alias read-only checkpoint mmap pages.
+                p.data = w_hi.contiguous()
+            else:
+                p.data.copy_(w_hi)
             _bind_a8_linear(mod, u_in, w_lo=w_lo, tp_ranks=lin_tp)
             a8_bound += 1
         else:
@@ -213,7 +217,11 @@ def _apply_hx_layer(
                 raise EvalError(
                     f"Layer {layer_idx}: shape mismatch for {tname!r}: FITQ {tuple(w.shape)} != model {tuple(p.shape)}"
                 )
-            p.data.copy_(w.to(device=p.device, dtype=p.dtype))
+            w_dst = w.to(device=p.device, dtype=p.dtype)
+            if p.device.type == "cpu":
+                p.data = w_dst.contiguous()
+            else:
+                p.data.copy_(w_dst)
             if u_in is not None and isinstance(mod, nn.Module):
                 _attach_a8_input_hook(mod, u_in, tp_ranks=lin_tp)
                 a8_bound += 1
@@ -227,6 +235,16 @@ def _apply_hx_layer(
         E = len(ex_map)
         p_gu = ex_mod.gate_up_proj
         p_dn = ex_mod.down_proj
+        # When experts are CPU-offloaded under --expert-source mmap, p_gu/p_dn alias read-only (PROT_READ)
+        # safetensors mmap pages (and may be non-contiguous transposed views). Detach onto fresh writable
+        # contiguous CPU buffers before overwriting expert slices in place (preserving zero-copy mmap for
+        # the preceding unquantized BF16 pass).
+        for p_ex in (p_gu, p_dn):
+            if p_ex.device.type == "cpu":
+                if E == int(p_ex.shape[0]):
+                    p_ex.data = torch.empty(p_ex.shape, dtype=p_ex.dtype, device=p_ex.device)
+                else:
+                    p_ex.data = p_ex.data.clone().contiguous()
         # When experts are CPU-offloaded (--offload-experts), p_gu/p_dn live on CPU while hidden_states run on arch.dev.
         # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) on the execution device, not p_all.device!
         raw_exec_dev = getattr(arch, "dev", None)
