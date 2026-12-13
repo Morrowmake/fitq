@@ -151,6 +151,9 @@ pip install -e ".[cuda]"   # NVIDIA CUDA or AMD ROCm/HIP (with ROCm PyTorch)
 > **Optional (hybrid linear-attention / DeltaNet / Mamba models):** Conversion works out of the box via PyTorch's reference fallback,
 > but installing fast Triton/CUDA kernels significantly speeds up linear-attention/SSM layers during `H_out`, sensitivity probing, and activation capture:
 > `pip install flash-linear-attention causal-conv1d`
+>
+> **ROCm:** install `flash-linear-attention` without dependencies so pip cannot replace the ROCm PyTorch wheel:
+> `pip install --no-deps flash-linear-attention fla-core einops` (verified on RX 7800 XT / `gfx1101`, ROCm 7.2, Triton 3.8, `fla` 0.6.1 on Qwen4's GatedDeltaNet block: ~1.9× faster bf16 forward+backward at half the memory; `causal-conv1d` is CUDA-only).
 
 ### 1. Plan size, VRAM, KV cache, and bit breakdown (no GPU needed)
 

@@ -249,6 +249,34 @@ def cuda_home() -> str:
     )
 
 
+# Headers torch's HIP extensions need, relative to a ROCm include root; a partial distro ROCm install
+# (e.g. /opt/rocm without rocThrust / hipSOLVER) may lack some, supplied via $FITQ_ROCM_INCLUDE.
+ROCM_NEED_HEADERS = ("thrust/complex.h", "hipsparse/hipsparse.h", "rocsolver/rocsolver.h", "rocrand/rocrand.h")
+
+
+def rocm_extra_includes() -> list[str]:
+    """Extra include dirs for ROCm builds when the system ROCm tree omits optional headers.
+
+    Set ``$FITQ_ROCM_INCLUDE`` (``os.pathsep``-separated include roots); ``~/.cache/fitq/rocm-ext/opt/rocm/include``
+    is also checked as a fallback. Passed via ``$CPATH`` rather than ``extra_include_paths`` because torch's
+    hipify step rewrites headers in ``extra_include_paths`` in place."""
+    rh = Path(cuda_home()) / "include"
+    missing = [h for h in ROCM_NEED_HEADERS if not (rh / h).is_file()]
+    if not missing:
+        return []
+    env_roots = os.environ.get("FITQ_ROCM_INCLUDE", "")
+    if env_roots.strip():
+        roots = [Path(p).expanduser() for p in env_roots.split(os.pathsep) if p.strip()]
+    else:
+        roots = [Path.home() / ".cache" / "fitq" / "rocm-ext" / "opt" / "rocm" / "include"]
+    out: list[str] = []
+    for h in missing:
+        for r in roots:
+            if (r / h).is_file() and str(r) not in out:
+                out.append(str(r))
+    return out
+
+
 def prefix_map() -> list:
     """[(path prefix of this machine, neutral prefix)] for MAP's roots, each also by its real path, shortest first:
     gcc applies the LAST matching -ffile-prefix-map, so a path inside the package becomes /fitq/convert/..., not the home prefix."""
@@ -401,6 +429,11 @@ def load(name: str, arch: tuple | None = None):
                     pass
                 os.environ["PATH"] = ":".join(p for p in path_parts if p)
                 host, cuda = flags(name, arch, prefix_map())
+                extra_includes = rocm_extra_includes() if is_hip() else []
+                if extra_includes:
+                    # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
+                    existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
+                    os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
                 try:
                     ext = cpp_extension.load(name=mod, sources=[str(HERE / src)], extra_cflags=host, extra_cuda_cflags=cuda,
                                              build_directory=str(build), verbose=False)

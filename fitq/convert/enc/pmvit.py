@@ -18,7 +18,7 @@ import threading
 import torch
 
 from fitq.convert.enc import metal as _metal
-from fitq.convert.runtime.build import load
+from fitq.convert.runtime.build import is_hip, load
 from fitq.convert.runtime.compat import max_smem_optin
 
 M32 = 0xFFFFFFFF
@@ -590,10 +590,30 @@ class PMCode:
         c1 = min(self.kS, LB)
         return min(K << self.kS, 1 << self.LG) >= 1 << (LB + self.kS - c1)
 
+    def close_widen_smem(self, K=None) -> int:
+        """The dynamic shared memory close_widen requests for this shape at keep K (mirrors pm_viterbi.cu's
+        formula exactly; the kernel has no shrink knob)."""
+        K = K or self.keep
+        LB = self.LG - self.kS
+        c1 = min(self.kS, LB)
+        NI = 1 << (LB + self.kS - c1)
+        NSL = min(K, 1 << LB)
+        return (8 * (NI + 1) + 4 * NI + 4 * 3 * K + 4 * (NSL + 1) + 4 * NSL + 4 * (1 << LB)
+                + 4 * (256 + 16) + 4 * 12 + 4 * 256 + 8 * ((1 << LB) + 1) + 4 * 1024)
+
+    def close_card_fits(self, K=None) -> bool:
+        """True when close_widen's shared memory fits the device's opt-in limit. ROCm's 64 KiB LDS is the
+        binding case (some widened shapes need ~65-67 KiB); the torch widened closure computes the same
+        states, so widen_kernel routes those to it on ROCm. CUDA keeps the card closure unconditionally
+        (its opt-in limits are 99-227 KiB and the C++ check stays the hard error there)."""
+        if not is_hip():
+            return True
+        return self.close_widen_smem(K) <= max_smem_optin()
+
     def widen_kernel(self, K=None, *, device: torch.device | None = None) -> str:
         """Kernels of the widened pass 2: 'auto' = pmfast32 encode_raw + card closure; 'generic' = pm_viterbi + torch."""
         K = K or self.keep
-        if self.kernel == "generic" or not self.close_ok(K):
+        if self.kernel == "generic" or not self.close_ok(K) or not self.close_card_fits(K):
             return "pm_viterbi + torch widened closure"
         part = "pmfast32 (raw)" if self.fast32_ok(device) and K <= self.fast32_max(device) else "pm_viterbi"
         return f"{part} + card widened closure"
