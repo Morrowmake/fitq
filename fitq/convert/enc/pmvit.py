@@ -12,8 +12,10 @@ from __future__ import annotations
 import contextlib
 import copy
 import math
+import os
 import sys
 import threading
+import time
 
 import torch
 
@@ -739,9 +741,13 @@ class PMCode:
         # Reuse existing dispatch guards on a zero-cost shape proxy (n=64)
         class _ShapeProxy:
             is_cuda = True
+            is_mps = False
             shape = (B, 64, 4)
             device = X_raw.device
-        return self.uses_bounded_bt(_ShapeProxy(), keep)
+        proxy = _ShapeProxy()
+        if self._remote_eligible(proxy, keep):
+            return False
+        return self.uses_bounded_bt(proxy, keep)
 
     def encode_ldlq_fused(
         self,
@@ -1126,6 +1132,30 @@ class PMCode:
         st, _ = self._finish_encode_spot_check(X, st, keep, info)
         return st
 
+    def _remote_eligible(self, X, keep=None) -> bool:
+        """True when opt-in remote worker offload is configured and eligible for this call."""
+        if (
+            X.shape[0] < 32
+            or not (X.is_mps or X.is_cuda)
+            or not (os.environ.get("FITQ_REMOTE_CONF", "").strip() or os.environ.get("FITQ_REMOTE_PMSPLIT", "").strip())
+        ):
+            return False
+        K_eff = keep or self.keep
+        if not (
+            (self.is_split and self.end == "constrained" and self.kernel != "generic")
+            or (
+                (not self.is_split)
+                and self.syav_fast_ok()
+                and self.pass_kernel(K_eff, device=X.device) == "pmfast32"
+                and K_eff <= 2048
+                and X.shape[1] <= 2048
+            )
+        ):
+            return False
+        from fitq.convert.enc.remote_pmsplit import get_eligible_specs
+
+        return bool(get_eligible_specs(self, K_eff))
+
     def encode_and_decode(self, X, tailbite=True, keep=None, info=None):
         """Tail-biting encode returning ``(states, decoded)`` in one fused kernel pass across all 7 FITQ 1.0
         codes (``syav_fused``, ``pmsplit_q2_fused``, ``pmsplit_sm12x``) without launching a separate
@@ -1134,7 +1164,7 @@ class PMCode:
         if not tailbite:
             raise ValueError("the file format stores tail-biting streams only")
         out_dec = None
-        if info is None and self.uses_bounded_bt(X, keep):
+        if info is None and self.uses_bounded_bt(X, keep) and not self._remote_eligible(X, keep):
             Xf = self._x4(X)
             out_dec = torch.empty_like(Xf)
             st = self._encode(Xf, keep, None, out_dec=out_dec)
@@ -1166,15 +1196,59 @@ class PMCode:
                     self._ref = ref
         return ref
 
-    def _encode(self, X, keep, info, out_dec=None):
+    def _encode(self, X, keep, info, out_dec=None, _allow_remote=True):
         ctx = current_deferred_status()
         n = X.shape[1]
         h = n // 2
         if h % self.phases:
             raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
+        K_eff = keep or self.keep
+        if _allow_remote and info is None and out_dec is None and self._remote_eligible(X, K_eff):
+            from fitq.convert.enc.remote_pmsplit import (
+                RPC_TIMEOUT_S,
+                submit_remote_multi,
+                update_adaptive_frac_multi,
+            )
+
+            X4 = self._x4(X).contiguous()
+            if not bool(torch.isfinite(X4).all()):
+                return self._encode(X4, keep, None, out_dec=None, _allow_remote=False)
+            mid0, rem_tasks = submit_remote_multi(X4, self, K_eff)
+            if rem_tasks:
+                t_loc0 = time.perf_counter()
+                st_l = self._encode(X4[:mid0].contiguous(), keep, None, out_dec=None, _allow_remote=False)
+                if X.is_mps:
+                    torch.mps.synchronize()
+                elif X.is_cuda:
+                    torch.cuda.synchronize(X.device)
+                t_loc = time.perf_counter() - t_loc0
+                st_parts = [st_l]
+                rem_stats = []
+                all_ok = True
+                wait_timeout = RPC_TIMEOUT_S + 30.0
+                for s_lo, s_hi, fut in rem_tasks:
+                    try:
+                        res = fut.result(timeout=wait_timeout) if fut is not None else None
+                    except Exception:
+                        res = None
+                    if res is not None:
+                        st_r, s1_r, s2_r, rpc_dt = res
+                        if bool(((s1_r != 0) | (s2_r != 0)).any()):
+                            all_ok = False
+                            st_r = self._encode(X4[s_lo:s_hi].contiguous(), keep, None, out_dec=None, _allow_remote=False)
+                        else:
+                            st_r = st_r.to(X.device)
+                            rem_stats.append((getattr(fut, "_rem_addr", "?"), s_hi - s_lo, rpc_dt))
+                    else:
+                        all_ok = False
+                        st_r = self._encode(X4[s_lo:s_hi].contiguous(), keep, None, out_dec=None, _allow_remote=False)
+                    st_parts.append(st_r)
+                if all_ok and rem_stats and mid0 > 0:
+                    update_adaptive_frac_multi(self.name, K_eff, mid0, t_loc, rem_stats)
+                return torch.cat(st_parts, dim=0)
         if info is None and self.syav_fused_ok(X, keep):
             acc = ctx.status_acc_for(X.device, self.name, self.end) if ctx is not None else None
-            st, s1, s2 = self._encode_syav_fused(X, keep or self.keep, out_dec=out_dec, status_acc=acc)
+            st, s1, s2 = self._encode_syav_fused(X, K_eff, out_dec=out_dec, status_acc=acc)
             if s1 is not None:
                 if ctx is not None:
                     ctx.record_enc(self.name, self.end, s1, s2)
@@ -1182,7 +1256,6 @@ class PMCode:
                     _check_status(s1, f"{self.name} pass 1")
                     _check_status(s2, f"{self.name} pass 2 ({self.end})")
             return st
-        K_eff = keep or self.keep
         in_kernel_fin = (
             X.is_cuda
             and (
