@@ -52,6 +52,7 @@ from fitq.convert.runtime.subprocess_orch import (
     compute_row_ranges,
     detect_visible_gpus as _detect_visible_gpus,
     free_disk_bytes as _free_disk_bytes,
+    gpu_env as _gpu_env,
     has_valid_hout_manifest as _has_valid_hout_manifest,
     is_safe_work_dir as _is_safe_work_dir_to_delete,
     parse_gpus as _orch_parse_gpus,
@@ -61,6 +62,7 @@ from fitq.convert.runtime.subprocess_orch import (
     spawn_stage as _spawn_stage_subprocess,
     subprocess_env as _subprocess_env,
     terminate_procs as _terminate_procs,
+    visible_devices_var as _visible_devices_var,
 )
 from fitq.format.codes import ASYM_MAX_EFFORT, LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
 from fitq.plan import PlanError, add_targeting_arguments, parse_targeting_options, resolve_model_dir
@@ -163,7 +165,7 @@ def _strip_argv_flags(
 
 
 def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, --offload-experts*, --expert-source, --stream-wave-size, --clean-shard, --pipeline, disk/cleanup flags) from plan_signature."""
+    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, hout --segment, --offload-experts*, --expert-source, --stream-wave-size, --clean-shard, --pipeline, disk/cleanup flags) from plan_signature."""
     ephemeral_offload = ("--offload-experts", "--offload-expert-chunk", "--expert-source")
     ephemeral_sens = (*ephemeral_offload, "--stream-wave-size", "--clean-shard")
     name = stage.get("name")
@@ -171,7 +173,7 @@ def _normalize_stage_for_signature(stage: dict) -> dict:
         return {
             "name": "hout",
             "module": stage.get("module"),
-            "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", *ephemeral_offload)),
+            "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", "--segment", *ephemeral_offload)),
         }
     val_strip = (
         (*ephemeral_offload, "--pipeline")
@@ -322,7 +324,7 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
 
     gpus = [str(g) for g in (plan.get("gpus") or [])]
     if not gpus:
-        cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+        cvd = os.environ.get(_visible_devices_var())
         if cvd is not None:
             gpus = [t.strip() for t in cvd.split(",") if t.strip()]
     smi = _query_nvidia_smi_gpus()
@@ -357,13 +359,13 @@ def _hout_cmd(
     model_dir: Path, text_dir: Path, out_dir: Path, device: str, threads: int,
     hout_row_chunk: str, hout_rows: int | None, model_settings: str | None,
     offload_argv: list[str] | None = None, extra: list[str] | None = None,
-    width_map: str | None = None,
+    width_map: str | None = None, segment: str | None = None,
 ) -> list[str]:
     argv = [
         "--model", str(model_dir), "--text", str(text_dir), "--out", str(out_dir),
         "--device", device, "--threads", str(threads),
         "--experts", "off", "--sums", "split", "--row-chunk", hout_row_chunk,
-        "--segment", "auto", "--max-minutes", "0",
+        "--segment", str(segment) if segment is not None else "auto", "--max-minutes", "0",
     ]
     if extra:
         argv += extra
@@ -385,7 +387,7 @@ def _build_hout_waves_plan(
     hc_mult: int, is_looped: bool, model_settings: str | None, has_history: bool = False,
     carry_mult: int | None = None, segment: int = 1, free_bytes_override: int | None = None,
     defer_disk_error: bool = False, offload_argv: list[str] | None = None,
-    width_map: str | None = None,
+    width_map: str | None = None, segment_arg: str | None = None,
 ) -> dict | None:
     """Build disk-bounded sequential multi-wave ``hout`` plan when ``--row-chunk off`` exceeds free disk or N GPUs > 1."""
     n_rows_i = max(1, int(n_est_rows))
@@ -436,7 +438,7 @@ def _build_hout_waves_plan(
                 "gpu": gid, "row_range": f"{r0}:{r1}", "out": str(sdir), "wave": w_idx,
                 "argv": _hout_cmd(model_dir, effective_text_dir, sdir, "cuda:0" if gid is not None else stage_device,
                                   threads, hout_row_chunk, hout_rows, model_settings, offload_argv, extra,
-                                  width_map=width_map),
+                                  width_map=width_map, segment=segment_arg),
             }
             wave_shards.append(sh_spec)
             flat_shards.append(sh_spec)
@@ -459,7 +461,7 @@ def _build_hout_waves_plan(
             "seq_len": int(seq_len), "hidden_size": int(hidden_size), "hc_mult": int(hc_mult),
             "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
             "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
-            "width_map": width_map,
+            "width_map": width_map, "segment_arg": segment_arg,
         },
     }
 
@@ -558,6 +560,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             sens_max_tokens_arg = str(smt_i)
     if int(a.threads) < 1:
         raise QuantizeError(f"--threads must be >= 1, got {a.threads}")
+    if getattr(a, "max_hours", None) is not None and not float(a.max_hours) > 0:
+        raise QuantizeError(f"--max-hours must be > 0, got {a.max_hours} (leave it out for no time limit)")
     if getattr(a, "low_disk", False) and a.keep_work:
         raise QuantizeError(
             "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
@@ -927,7 +931,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         hout_argv = _hout_cmd(
             model_dir, effective_text_dir, hout_dir, stage_device, int(a.threads),
             hout_row_chunk, hout_rows, opts["model_settings"], offload_argv,
-            width_map=effective_width_map,
+            width_map=effective_width_map, segment=a.hout_segment,
         )
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         mg_hout = _build_hout_waves_plan(
@@ -938,7 +942,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             has_history=has_history, carry_mult=carry_mult, segment=est_hout_seg,
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
-            width_map=effective_width_map,
+            width_map=effective_width_map, segment_arg=a.hout_segment,
         )
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -1150,10 +1154,25 @@ def parser() -> argparse.ArgumentParser:
                             "(default: 2x on default/--quality max, 1x on explicit --quality standard/fast)")
     g_adv.add_argument("--width-map", default=None, help="Optional explicit mixed-width map (from 'fitq plan --write-map')")
     g_adv.add_argument("--hout", default=None, help="Precomputed H_out statistics dir (skips hout stage)")
+    g_adv.add_argument("--hout-segment", default=None, metavar="auto|N",
+                       help="Layers per hout backward step: 'auto' (default, VRAM-estimated) or a positive "
+                            "integer N. Force a smaller N when hout's backward pass OOMs on a tight-VRAM card; "
+                            "segment size only schedules memory (on ROCm, segment 1 vs 4 matched to fp32 rounding on Qwen3-0.6B). "
+                            "'auto' sizes from free VRAM within any PyTorch memory-fraction cap; its per-layer "
+                            "estimate was ~3x low on Qwen3-0.6B, so a tight card may still need N. It may be changed on "
+                            "a rerun, but a hout already under way keeps the size it began with: delete its "
+                            "folder (<work>/hout, or <work>/hout_shard_* on several GPUs) to restart only hout "
+                            "with the new N.")
     g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,
                        help="MoE only: disable per-expert mixed widths even when sensitivity routing counts are present")
     g_adv.add_argument("--coverage", default=None, help="MoE coverage override: DIR | auto (default on MoE) | none")
     g_adv.add_argument("--work", default=None, help="Work directory (default: <out>.work)")
+    g_adv.add_argument("--max-hours", type=float, default=None, metavar="H",
+                       help="Stop after about H hours and exit 3 (resumable): hout and convert stop at their next\n"
+                            "checkpoint (a finished layer) inside the budget, and no new stage starts once it is used\n"
+                            "up (multi-GPU hout: every shard, and no new wave). Rerun the same command (the same or\n"
+                            "another --max-hours) to continue. Not part of the plan signature. H > 0. The ingest,\n"
+                            "sensitivity and verify stages run to their end once started.")
     g_adv.add_argument("--keep-work", action="store_true", help="Keep work directory after verified completion")
     g_adv.add_argument("--low-disk", action="store_true",
                        help="Delete each work/layers/*.pt checkpoint immediately after copying it into model.fitq "
@@ -1333,7 +1352,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
                 model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
                 carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
                 offload_argv=list(wpp.get("offload_argv") or ()),
-                width_map=wpp.get("width_map"),
+                width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"),
             )
             if rebuilt is None:
                 st.pop("multi_gpu", None)
@@ -1374,23 +1393,57 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
     return st
 
 
-def _run_parallel_shard_merge(stage: dict, *, extra_env: dict[str, str] | None = None, keep_work: bool = False) -> int:
+def _run_parallel_shard_merge(stage: dict, *, extra_env: dict[str, str] | None = None, keep_work: bool = False,
+                              deadline: float | None = None) -> int:
     """Run shard subprocesses in parallel (supporting sequential disk-bounded waves for ``hout``), then run merge."""
     return _orch_run_parallel_shard_merge(
-        stage, extra_env=extra_env, keep_work=keep_work, error_cls=QuantizeError,
+        stage, extra_env=extra_env, keep_work=keep_work, error_cls=QuantizeError, deadline=deadline,
         run_stage_fn=_run_stage_subprocess, spawn_stage_fn=_spawn_stage_subprocess, terminate_procs_fn=_terminate_procs,
     )
 
 
-def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, init_timeout_s: float = 3600.0) -> int:
+def _hout_stage_with_segment(stage: dict, segment: str) -> dict:
+    """The hout stage with ``--segment`` set to this run's --hout-segment, in its argv and every shard's (a saved
+    hout plan from an earlier run keeps the old value otherwise). A hout that has already begun keeps the segment
+    size it began with (its checkpoints are laid out per segment); delete its folder to restart it with another."""
+    st = dict(stage, argv=_rewrite_flag(list(stage.get("argv") or ()), "--segment", segment))
+    mg = st.get("multi_gpu")
+    if isinstance(mg, dict) and mg.get("mode") == "row_range_merge":
+        mg = dict(mg)
+        waves = [[dict(sh, argv=_rewrite_flag(list(sh.get("argv") or ()), "--segment", segment)) for sh in ws]
+                 for ws in (mg.get("waves") or [mg.get("shards") or []])]
+        mg["waves"] = waves
+        mg["shards"] = [sh for ws in waves for sh in ws]
+        st["multi_gpu"] = mg
+    return st
+
+
+def _rewrite_flag(argv: list[str], flag: str, val: str) -> list[str]:
+    """argv with ``flag val`` (replaced if present, else appended)."""
+    av = list(argv)
+    if flag in av and av.index(flag) + 1 < len(av):
+        av[av.index(flag) + 1] = val
+    else:
+        av += [flag, val]
+    return av
+
+
+def _argv_with_budget(argv: list[str], flag: str, minutes: float) -> list[str]:
+    """argv with `flag minutes` set (replaced if present): the time budget of --max-hours, given at run time only."""
+    return _rewrite_flag(argv, flag, f"{max(minutes, 0.01):.2f}")
+
+
+def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, init_timeout_s: float = 3600.0,
+                          budget_min: float | None = None) -> int:
     """Run MoE lead (`--expert-workers --pipeline 2`) on gpus[0] + N-1 workers (`--worker`) on gpus[1:]."""
     mg, mod = stage["multi_gpu"], stage["module"]
     effort_auto = bool(stage.get("effort_auto", False))
     def _maybe_patch(av: list[str]) -> list[str]:
-        return (_patch_convert_argv_from_plan_map(av, plan_map_result_path, required=True, effort_auto=effort_auto)
-                if plan_map_result_path is not None else list(av))
+        av = (_patch_convert_argv_from_plan_map(av, plan_map_result_path, required=True, effort_auto=effort_auto)
+              if plan_map_result_path is not None else list(av))
+        return _argv_with_budget(av, "--budget-min", budget_min) if budget_min is not None else av
     lead_ready = Path(mg["work_dir"]) / "lead.ready"
-    lead_proc = _spawn_stage_subprocess(mod, _maybe_patch(mg["lead"]["argv"]), extra_env={"CUDA_VISIBLE_DEVICES": str(mg["lead"]["gpu"])})
+    lead_proc = _spawn_stage_subprocess(mod, _maybe_patch(mg["lead"]["argv"]), extra_env=_gpu_env(mg["lead"]["gpu"]))
     worker_procs: list[subprocess.Popen] = []
 
     def _is_lead_ready() -> bool:
@@ -1415,7 +1468,7 @@ def _run_moe_lead_workers(stage: dict, plan_map_result_path: Path | None, *, ini
             _terminate_procs([lead_proc])
             return 1
         for wspec in mg["workers"]:
-            worker_procs.append(_spawn_stage_subprocess(mod, _maybe_patch(wspec["argv"]), extra_env={"CUDA_VISIBLE_DEVICES": str(wspec["gpu"])}))
+            worker_procs.append(_spawn_stage_subprocess(mod, _maybe_patch(wspec["argv"]), extra_env=_gpu_env(wspec["gpu"])))
         while lead_proc.poll() is None:
             for wp in worker_procs:
                 wrc = wp.poll()
@@ -1475,7 +1528,7 @@ def main(argv: list[str] | None = None) -> int:
         automap.write_width_map(auto_map_doc, Path(plan["auto_width_map"]["path"]))
 
     stages, plan_map_result_path = plan["stages"], work_dir / "plan_map_result.json"
-    single_gpu_env = {"CUDA_VISIBLE_DEVICES": gpus[0]} if gpus else {}
+    single_gpu_env = _gpu_env(gpus[0]) if gpus else {}
 
     def _fail_stage(sn: str, msg: str) -> int:
         state["stages"][sn] = {"state": StageState.FAILED.value, "rc": 2}
@@ -1483,12 +1536,26 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq quantize: {msg}", file=sys.stderr)
         return 2
 
+    t_budget0 = time.time()
+    max_hours = getattr(a, "max_hours", None)
+
+    def _budget_left_min() -> float | None:
+        """Minutes left of --max-hours (None: no budget)."""
+        return None if not max_hours else float(max_hours) * 60.0 - (time.time() - t_budget0) / 60.0
+
     with shm_signal_guard():
         for idx, stage in enumerate(stages):
             sname = stage["name"]
             if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
                 print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
                 continue
+            left = _budget_left_min()
+            if left is not None and left < 1.0:
+                state.setdefault("stages", {})[sname] = {"state": StageState.PAUSED.value, "rc": 3}
+                _write_pipeline_state(state_path, state)
+                print(f"[fitq quantize] --max-hours {max_hours} used up before stage {sname}: paused (exit 3); "
+                      "rerun the same command to resume", file=sys.stderr)
+                return 3
             state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
             _write_pipeline_state(state_path, state)
             print(f"[fitq quantize] stage={sname} module={stage['module']}", flush=True)
@@ -1510,13 +1577,18 @@ def main(argv: list[str] | None = None) -> int:
                         eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
                         state["hout_exec_plan"] = eff_stage
                         _write_pipeline_state(state_path, state)
+                    if a.hout_segment is not None:
+                        eff_stage = _hout_stage_with_segment(eff_stage, str(a.hout_segment))
                     if "multi_gpu" in eff_stage:
                         rc = _run_parallel_shard_merge(
                             eff_stage, extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
                             keep_work=bool(plan.get("keep_work", False)),
+                            deadline=None if left is None else time.time() + left * 60.0,
                         )
                     else:
-                        rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"],
+                        h_argv = (_argv_with_budget(eff_stage["argv"], "--max-minutes", left) if left is not None
+                                  else eff_stage["argv"])
+                        rc = _run_stage_subprocess(eff_stage["module"], h_argv,
                                                    extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))
@@ -1538,7 +1610,7 @@ def main(argv: list[str] | None = None) -> int:
                 try:
                     mg = stage.get("multi_gpu")
                     if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                        rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None)
+                        rc = _run_moe_lead_workers(stage, plan_map_result_path if has_plan_map else None, budget_min=left)
                     else:
                         if mg:
                             kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
@@ -1549,7 +1621,9 @@ def main(argv: list[str] | None = None) -> int:
                                                               effort_auto=bool(stage.get("effort_auto", False)))
                             if has_plan_map else stage["argv"]
                         )
-                        env_c = {"CUDA_VISIBLE_DEVICES": str(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None)
+                        env_c = _gpu_env(mg["gpus"][0]) if mg else (dict(single_gpu_env) or None)
+                        if left is not None:
+                            stage_argv = _argv_with_budget(stage_argv, "--budget-min", left)
                         rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))

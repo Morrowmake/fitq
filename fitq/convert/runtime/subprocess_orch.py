@@ -13,6 +13,7 @@ import shutil
 import signal as _sig
 import subprocess
 import sys
+import time
 from typing import Any
 
 _PKG_ROOT = Path(__file__).resolve().parents[3]
@@ -35,9 +36,34 @@ class MergeMode(str, Enum):
     FOLLOW_CONSUME = "follow_consume"
 
 
+def _on_rocm() -> bool:
+    """True on a PyTorch build for AMD GPUs (does not initialize the GPU runtime)."""
+    try:
+        import torch
+        return getattr(torch.version, "hip", None) is not None
+    except Exception:
+        return False
+
+
+def visible_devices_var() -> str:
+    """The variable that decides which GPUs a process sees. On ROCm, HIP lets a non-empty HIP_VISIBLE_DEVICES win
+    over CUDA_VISIBLE_DEVICES, so it is the one to read when a wrapper has set it. (An empty HIP_VISIBLE_DEVICES,
+    as used to hide the cards from CPU-only runs, falls back to CUDA_VISIBLE_DEVICES.)"""
+    if _on_rocm() and os.environ.get("HIP_VISIBLE_DEVICES"):
+        return "HIP_VISIBLE_DEVICES"
+    return "CUDA_VISIBLE_DEVICES"
+
+
+def gpu_env(gid) -> dict[str, str]:
+    """Child environment that pins one GPU: CUDA_VISIBLE_DEVICES, and on ROCm HIP_VISIBLE_DEVICES too (a
+    HIP_VISIBLE_DEVICES inherited from a wrapper would otherwise override the pin)."""
+    g = str(gid)
+    return {"CUDA_VISIBLE_DEVICES": g, **({"HIP_VISIBLE_DEVICES": g} if _on_rocm() else {})}
+
+
 def detect_visible_gpus() -> list[str]:
     """Detect visible CUDA GPU IDs WITHOUT initializing CUDA in the parent process."""
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    cvd = os.environ.get(visible_devices_var())
     if cvd is not None:
         raw = [tok.strip() for tok in cvd.split(",") if tok.strip()]
         return raw if raw else []
@@ -65,12 +91,13 @@ def parse_gpus(spec: str | None, *, error_cls: type[Exception] = ValueError) -> 
     if not s:
         return []
 
-    cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
+    vvar = visible_devices_var()
+    cvd = os.environ.get(vvar)
     if cvd is not None:
         visible = list(dict.fromkeys(t.strip() for t in cvd.split(",") if t.strip()))
         if not visible:
             raise error_cls(
-                f"--gpus {spec!r}: CUDA_VISIBLE_DEVICES is empty (no GPUs allocated to this process)"
+                f"--gpus {spec!r}: {vvar} is empty (no GPUs allocated to this process)"
             )
         if s.lower() == "auto":
             return list(visible)
@@ -89,7 +116,7 @@ def parse_gpus(spec: str | None, *, error_cls: type[Exception] = ValueError) -> 
             if idx < 0 or idx >= len(visible):
                 raise error_cls(
                     f"--gpus {spec!r}: logical GPU index {idx} is out of range for "
-                    f"CUDA_VISIBLE_DEVICES={cvd!r} (valid logical indices: 0..{len(visible) - 1})"
+                    f"{vvar}={cvd!r} (valid logical indices: 0..{len(visible) - 1})"
                 )
             mapped = visible[idx]
             if mapped in seen_mapped:
@@ -394,7 +421,7 @@ def run_parallel_clean(
     if n_g <= 1:
         lead = gpu_list[0] if gpu_list else "0"
         return int(_run(mod, _rewrite_flag_value(list(clean_argv), "--clean-cache", str(cdir)),
-                        extra_env={**(extra_env or {}), "CUDA_VISIBLE_DEVICES": lead}))
+                        extra_env={**(extra_env or {}), **gpu_env(lead)}))
 
     cdir.mkdir(parents=True, exist_ok=True)
     for stale_pat in (".tmp_h*.bin", "clean_shard_*.json", "clean_route_*.json"):
@@ -408,7 +435,7 @@ def run_parallel_clean(
     procs_p1: list[tuple[str, subprocess.Popen]] = []
     try:
         for i, gid in enumerate(gpu_list):
-            env_i = {**(extra_env or {}), "CUDA_VISIBLE_DEVICES": gid}
+            env_i = {**(extra_env or {}), **gpu_env(gid)}
             argv_i = [*base_argv, "--clean-shard", f"{i}/{n_g}"]
             procs_p1.append((gid, _spawn(mod, argv_i, extra_env=env_i)))
     except BaseException:
@@ -452,7 +479,7 @@ def run_parallel_clean(
             try:
                 for k, (a0, a1) in enumerate(sub_ranges):
                     gid = gpu_list[k]
-                    env_k = {**(extra_env or {}), "CUDA_VISIBLE_DEVICES": gid}
+                    env_k = {**(extra_env or {}), **gpu_env(gid)}
                     argv_k = [*base_argv, "--route-only-slice", f"{a0}:{a1}"]
                     procs_p2.append((gid, _spawn(mod, argv_k, extra_env=env_k)))
             except BaseException:
@@ -488,8 +515,13 @@ def run_parallel_shard_merge(
     keep_work: bool = False, error_cls: type[Exception] = ValueError,
     run_stage_fn=None, spawn_stage_fn=None, terminate_procs_fn=None,
     shm_root: Path = Path("/dev/shm"),
+    deadline: float | None = None,
 ) -> int:
-    """Run shard subprocesses in parallel (supporting sequential disk-bounded waves for ``hout``), then run merge."""
+    """Run shard subprocesses in parallel (supporting sequential disk-bounded waves for ``hout``), then run merge.
+
+    ``deadline`` (``time.time()`` value, from ``fitq quantize --max-hours``): each hout shard gets the time left as
+    ``--max-minutes`` and pauses at its next checkpoint; no new wave starts with under a minute left. A paused shard
+    (exit 3) lets the other shards of its wave reach their own pause, then the stage returns 3 (rerun to resume)."""
     _run = run_stage if run_stage_fn is None else run_stage_fn
     _spawn = spawn_stage if spawn_stage_fn is None else spawn_stage_fn
     _term = terminate_procs if terminate_procs_fn is None else terminate_procs_fn
@@ -571,7 +603,7 @@ def run_parallel_shard_merge(
             else:
                 lead_gpu = clean_gpus[0]
                 print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
-                rc_clean = _run(mod, clean_argv_eff, extra_env={**(extra_env or {}), "CUDA_VISIBLE_DEVICES": lead_gpu})
+                rc_clean = _run(mod, clean_argv_eff, extra_env={**(extra_env or {}), **gpu_env(lead_gpu)})
             if rc_clean != 0:
                 return rc_clean
 
@@ -585,6 +617,13 @@ def run_parallel_shard_merge(
         follow_proc: subprocess.Popen | None = None
 
         for w_idx, wave_shards in enumerate(waves):
+            left_min = None if deadline is None else (deadline - time.time()) / 60.0
+            if left_min is not None and left_min < 1.0:
+                if follow_proc is not None:
+                    _term([follow_proc])
+                print(f"[fitq quantize] stage={stage['name']} time budget used up before wave {w_idx + 1}/{len(waves)}: "
+                      "paused (exit 3)", file=sys.stderr)
+                return 3
             if len(waves) > 1:
                 print(f"[fitq quantize] stage={stage['name']} wave={w_idx + 1}/{len(waves)} shards={len(wave_shards)}", flush=True)
             procs: list[tuple[str, dict, subprocess.Popen]] = []
@@ -622,19 +661,28 @@ def run_parallel_shard_merge(
                     env_i = dict(extra_env or {})
                     gid = sh.get("gpu")
                     if gid is not None:
-                        env_i["CUDA_VISIBLE_DEVICES"] = str(gid)
-                    procs.append((str(gid) if gid is not None else "cpu/default", sh, _spawn(mod, sh["argv"], extra_env=env_i or None)))
+                        env_i.update(gpu_env(gid))
+                    sh_argv = (_rewrite_flag_value(sh["argv"], "--max-minutes", f"{max(left_min, 0.01):.2f}")
+                               if (is_hout and left_min is not None) else sh["argv"])
+                    procs.append((str(gid) if gid is not None else "cpu/default", sh, _spawn(mod, sh_argv, extra_env=env_i or None)))
                 if merge_mode == MergeMode.FOLLOW_CONSUME and procs:
                     follow_proc = _spawn(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
-                bad_rc = 0
+                bad_rc, paused = 0, False
                 for lbl, _sh, proc in procs:
                     rc = proc.wait()
-                    if rc != 0:
+                    if rc == 3:   # paused at the time budget: the others pause at their own checkpoint, keep them
+                        print(f"[fitq quantize] stage={stage['name']} gpu={lbl} paused (exit 3)", file=sys.stderr)
+                        paused = True
+                    elif rc != 0:
                         print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
                         bad_rc = bad_rc or rc
                         _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
                 if bad_rc != 0:
                     return bad_rc
+                if paused:
+                    if follow_proc is not None:
+                        _term([follow_proc])
+                    return 3
             except BaseException:
                 _term([p for _, _, p in procs] + ([follow_proc] if follow_proc else []))
                 raise
