@@ -186,5 +186,9 @@ def encode_tiles(x: torch.Tensor, *, qmode: int, bits: int, keep: int, unit: flo
         x.contiguous(), qmode, bits - 2, 1, delta, keep, fv, centre, unit, not cuda_baseline
     )
     if retry.numel():
-        raise RuntimeError(f"CUDA split search could not resolve {retry.numel()} tiles")
+        # The bounded CUDA search flags tiles whose exact result it cannot
+        # certify. Recompute only those tiles at the original beam width.
+        index = retry.long()
+        resolved = _reference(x.index_select(0, index), qmode, keep, delta, centre, unit)
+        states.index_copy_(0, index, resolved)
     return states

@@ -72,3 +72,25 @@ def test_cuda_matches_reference(qmode, bits):
     for baseline in (True, False):
         states = encode_tiles(x, keep=128, cuda_baseline=baseline, **params)
         assert torch.equal(states, reference)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0),
+                    reason="requires SM120")
+def test_retry_recomputes_only_flagged_tiles(monkeypatch):
+    from fitq.convert.enc import _split_cuda
+
+    x = _make_stress_batch()[:4].cuda()
+    params = dict(qmode=3, bits=3, unit=0.11967027932405472, keep=128)
+    expected = encode_tiles(x, reference=True, **params)
+    retry = torch.tensor([3, 1], dtype=torch.int32, device=x.device)
+    partial = expected.clone()
+    partial[retry] = -1
+    partial[0, 0] = -2  # A marker to detect writes to a non-retry tile.
+    expected[0, 0] = -2
+
+    class Flagged:
+        def encode_tiles(self, *args):
+            return partial, retry
+
+    monkeypatch.setattr(_split_cuda, "load", Flagged)
+    assert torch.equal(encode_tiles(x, **params), expected)

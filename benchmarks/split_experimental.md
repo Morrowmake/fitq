@@ -20,8 +20,8 @@ CPU inputs and `reference=True` use the Torch reference. Start with a small
 batch because the reference expands 256 candidate bytes per beam entry.
 CUDA inputs on SM120 use a lazily compiled extension and require a matching
 CUDA toolkit, C++ compiler and Ninja. Set `cuda_baseline=True` to run the
-class-list CUDA search on the same inputs. Both searches raise on unresolved
-tiles. Beam widths from 1 through 2048 are accepted.
+class-list CUDA search on the same inputs. Both CUDA paths retry unresolved tiles with the Torch reference at the
+same beam width. The fused LDLQ wrapper raises if its block is unresolved. Beam widths from 1 through 2048 are accepted.
 
 For a single LDLQ block, `fitq.convert.enc._split_ldlq.encode_ldlq_block`
 takes fp32 weights and compensation in [16, out] order, positive scales
