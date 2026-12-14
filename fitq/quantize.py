@@ -560,8 +560,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             sens_max_tokens_arg = str(smt_i)
     if int(a.threads) < 1:
         raise QuantizeError(f"--threads must be >= 1, got {a.threads}")
-    if getattr(a, "max_hours", None) is not None and not float(a.max_hours) > 0:
-        raise QuantizeError(f"--max-hours must be > 0, got {a.max_hours} (leave it out for no time limit)")
+    if getattr(a, "max_hours", None) is not None and not (math.isfinite(float(a.max_hours)) and float(a.max_hours) > 0):
+        raise QuantizeError(f"--max-hours must be > 0 and finite, got {a.max_hours} (leave it out for no time limit)")
     if getattr(a, "low_disk", False) and a.keep_work:
         raise QuantizeError(
             "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"

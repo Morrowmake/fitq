@@ -188,7 +188,7 @@ def bmm_f32(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return torch.bmm(a.float(), b.float())
 
 
-def _amdgpu_card_free(d) -> int | None:
+def _amdgpu_card_free(d, hip_total: int | None = None) -> int | None:
     """Free VRAM of the whole card from the amdgpu driver (sysfs), on ROCm; None elsewhere or when unreadable.
 
     On ROCm (e.g. ROCm 7.2 / gfx1101), hipMemGetInfo counts only this process's allocations and ignores
@@ -201,6 +201,8 @@ def _amdgpu_card_free(d) -> int | None:
         base = f"/sys/bus/pci/devices/{int(pr.pci_domain_id):04x}:{int(pr.pci_bus_id):02x}:{int(pr.pci_device_id):02x}.0"
         with open(base + "/mem_info_vram_total") as f:
             tot = int(f.read())
+        if hip_total is not None and tot < int(hip_total * 0.9):
+            return None
         with open(base + "/mem_info_vram_used") as f:
             used = int(f.read())
         return max(0, tot - used)
@@ -219,9 +221,16 @@ def mem_get_info(dev=None) -> tuple[int, int]:
     on ROCm free is also capped by the card's free VRAM as the amdgpu driver counts it (other processes
     included; see _amdgpu_card_free).
     """
-    d = torch.device("cuda", torch.cuda.current_device()) if dev is None else torch.device(dev)
+    if dev is None:
+        d = torch.device("cuda", torch.cuda.current_device())
+    elif isinstance(dev, int):
+        d = torch.device("cuda", dev)
+    else:
+        d = torch.device(dev)
+        if d.type == "cuda" and d.index is None:
+            d = torch.device("cuda", torch.cuda.current_device())
     free, total = torch.cuda.mem_get_info(d)
-    card_free = _amdgpu_card_free(d)
+    card_free = _amdgpu_card_free(d, hip_total=total)
     if card_free is not None:
         free = min(free, card_free)
     try:

@@ -15,14 +15,29 @@ def card(monkeypatch):
     st = {"free": 15 * GIB, "total": 16 * GIB, "frac": 1.0, "reserved": 0}
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
     monkeypatch.setattr(torch.cuda, "mem_get_info", lambda d=None: (st["free"], st["total"]))
-    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", lambda d=None: st["frac"])
+
+    def _strict_frac(d=None):
+        if isinstance(d, torch.device) and d.index is None:
+            raise ValueError(f"Expected a torch.device with a specified index or an integer, but got:{d}")
+        return st["frac"]
+
+    monkeypatch.setattr(torch.cuda, "get_per_process_memory_fraction", _strict_frac)
     monkeypatch.setattr(torch.cuda, "memory_reserved", lambda d=None: st["reserved"])
-    monkeypatch.setattr(compat, "_amdgpu_card_free", lambda d: st.get("card_free"))
+    monkeypatch.setattr(compat, "_amdgpu_card_free", lambda d, hip_total=None: st.get("card_free"))
     return st
 
 
 def test_no_cap_is_unchanged(card):
     assert compat.mem_get_info("cuda:0") == (15 * GIB, 16 * GIB)
+
+
+def test_indexless_cuda_device_resolves_current_index(card):
+    card.update(frac=0.85, reserved=2 * GIB)
+    expected = (int(16 * GIB * 0.85) - 2 * GIB, int(16 * GIB * 0.85))
+    assert compat.mem_get_info("cuda") == expected
+    assert compat.mem_get_info(torch.device("cuda")) == expected
+    assert compat.mem_get_info(None) == expected
+    assert compat.mem_get_info(0) == expected
 
 
 def test_cap_limits_free_and_total(card):
