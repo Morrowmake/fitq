@@ -3497,6 +3497,8 @@ struct V16Workspace {
     at::Tensor cand_st;     // [B * n_starts * nsteps]
     at::Tensor cand_mse;    // [B * n_starts]
     at::Tensor cand_stat;   // [B * n_starts]
+    at::Tensor x_ldlq_buf;
+    at::Tensor stat_tmp;
 };
 
 std::mutex g_v16_mu;
@@ -3532,8 +3534,70 @@ void clear_workspace() {
     g_v16_ws.clear();
 }
 
-std::tuple<at::Tensor, at::Tensor> encode_tiles(
-    at::Tensor X,
+__global__ void fitq2_v16_ldlq_scale_in_kern(
+    const float* __restrict__ X_raw,
+    const float* __restrict__ s_row,
+    float* __restrict__ x_scaled,
+    int64_t total_elems,
+    int64_t x_row_stride) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total_elems) return;
+    const int64_t r = idx >> 4;
+    const int64_t c = idx & 15;
+    x_scaled[idx] = X_raw[r * x_row_stride + c] / s_row[r];
+}
+
+__global__ void fitq2_v16_status_acc_kern(
+    const int* __restrict__ stat,
+    int B,
+    int* __restrict__ status_acc) {
+    const int b = (int)blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const int st = stat[b];
+    if (st != 0) {
+        const int bit = (st == -999999) ? 1 : 2;
+        atomicOr(status_acc, bit);
+    }
+}
+
+__global__ void fitq2_v16_ldlq_decode_unscale_diff_kern(
+    const int64_t* __restrict__ states,
+    const float* __restrict__ X_raw,
+    const float* __restrict__ s_row,
+    float* __restrict__ out_dec,
+    float* __restrict__ diff_out,
+    int64_t B,
+    int mode,
+    int sc,
+    float centre,
+    float unit,
+    int64_t x_row_stride,
+    int64_t dec_row_stride) {
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * 16) return;
+    const int64_t r = idx;  // b * 16 + t
+    const int ph = (int)(idx & 3);
+    const float sr = s_row[r];
+    const uint32_t sv = (uint32_t)((uint64_t)states[idx] & 0xFFFFFFFFull);
+    #pragma unroll
+    for (int q = 0; q < 4; ++q) {
+        const uint32_t cw = fb_coarse_eval_q(sv, ph, mode, q);
+        #pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const uint8_t qv = (uint8_t)(sc * (int)((cw >> (8 * e)) & 0xFFu));
+            const float qf = (((float)qv - centre) * unit) * sr;
+            const int64_t col = 4 * q + e;
+            if (out_dec != nullptr) out_dec[r * dec_row_stride + col] = qf;
+            if (diff_out != nullptr) diff_out[r * 16 + col] = X_raw[r * x_row_stride + col] - qf;
+        }
+    }
+}
+
+void encode_tiles_core(
+    const float* x_ptr,
+    torch::Device device,
+    int64_t B,
+    int64_t nsteps,
     int64_t K,
     int64_t starts,
     int64_t mode,
@@ -3545,37 +3609,15 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     int64_t delta,
     int64_t max_c,
     double centre,
-    double unit
+    double unit,
+    int64_t* states_out_ptr,
+    int* stat_out_ptr
 ) {
-    TORCH_CHECK(X.is_cuda(), "fitq2_v16_fused.encode_tiles: X must be a CUDA tensor");
-    TORCH_CHECK(X.dtype() == torch::kFloat32, "fitq2_v16_fused.encode_tiles: X must be float32");
-    TORCH_CHECK(X.dim() == 3, "fitq2_v16_fused.encode_tiles: X must be [B, nsteps, V]");
-    X = X.contiguous();
-    const int64_t B = X.size(0);
-    const int64_t nsteps = X.size(1);
-    TORCH_CHECK(V == 16 && X.size(2) == 16, "fitq2_v16_fused.encode_tiles: V must be 16");
-    TORCH_CHECK(mode == MODE_V16_LIN || mode == MODE_V16_TERN,
-                "fitq2_v16_fused.encode_tiles: mode must be MODE_V16_LIN (19) or MODE_V16_TERN (17)");
-    TORCH_CHECK(nsteps >= 4 && nsteps <= MAX_NSTEPS && (nsteps % 4 == 0),
-                "fitq2_v16_fused.encode_tiles: nsteps must be in 4..64 and a multiple of 4");
-    TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_v16_fused.encode_tiles: K must be in 1..2048");
-    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v16_fused.encode_tiles: kS_c must be in 1..12");
-    TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_v16_fused.encode_tiles: L must be in kS_c..32");
-    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v16_fused.encode_tiles: f_bits must be in 0..4");
-    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_v16_fused.encode_tiles: starts must be 1, 2, or 4");
-    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
-                "fitq2_v16_fused.encode_tiles: B * starts exceeds int32 persistent work counter limit");
+    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
 
-    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
-    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
-    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X.device());
-
-    at::Tensor best_states = torch::empty({B, nsteps}, opts_i64);
-    at::Tensor best_stat = torch::zeros({B}, opts_i32);
-    if (B == 0) return {best_states, best_stat};
-
-    c10::cuda::CUDAGuard device_guard(X.device());
-    const int dev = X.get_device();
+    c10::cuda::CUDAGuard device_guard(device);
+    const int dev = device.index();
     const int n_sms = get_sm_count_and_init(dev);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
@@ -3591,7 +3633,6 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     cfg.centre = (float)centre;
     cfg.unit = (float)unit;
 
-    // Build distinct phase-aligned cyclic roll offsets (exact match to fitq2_viterbi.cu)
     int rolls[4] = {0, 0, 0, 0};
     int n_starts = 0;
     for (int s = 0; s < (int)starts; ++s) {
@@ -3645,14 +3686,13 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
         ws_local = ws;
     }
 
-    // Zero task_ctr & retry_cnt on stream (8 bytes, async)
     C10_CUDA_CHECK(cudaMemsetAsync(ws_local.meta.data_ptr<int32_t>(), 0, 2 * sizeof(int32_t), stream));
 
     V16FastIO io{};
-    io.X = X.data_ptr<float>();
+    io.X = x_ptr;
     io.pool = reinterpret_cast<uint32_t*>(ws_local.pool.data_ptr<int32_t>());
-    io.states_out = best_states.data_ptr<int64_t>();
-    io.status_out = best_stat.data_ptr<int32_t>();
+    io.states_out = states_out_ptr;
+    io.status_out = stat_out_ptr;
     io.cand_st = (n_starts > 1) ? reinterpret_cast<uint32_t*>(ws_local.cand_st.data_ptr<int32_t>()) : nullptr;
     io.cand_mse = (n_starts > 1) ? ws_local.cand_mse.data_ptr<float>() : nullptr;
     io.cand_stat = (n_starts > 1) ? ws_local.cand_stat.data_ptr<int32_t>() : nullptr;
@@ -3675,7 +3715,6 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
             <<<grid_fast, NT, LayV16<512, true>::total, stream>>>(cfg, io);
     }
 
-    // Zero-host-sync on-stream exact fallback (returns immediately in <2 us when retry_cnt == 0)
     fitq2_v16_fallback_kernel
         <<<fb_grid, NT_FB, fb_smem_bytes(), stream>>>(
             cfg, io, use_fast ? 0 : 1, (int)max_trans, fb_words_per_blk
@@ -3685,12 +3724,187 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
         const int m_blocks = ((int)B + 255) / 256;
         fitq2_v16_merge_starts_kernel<<<m_blocks, 256, 0, stream>>>(
             io.cand_st, io.cand_mse, io.cand_stat, (int)B, (int)nsteps, n_starts,
-            best_states.data_ptr<int64_t>(), best_stat.data_ptr<int32_t>()
+            states_out_ptr, stat_out_ptr
         );
     }
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+std::tuple<at::Tensor, at::Tensor> encode_tiles(
+    at::Tensor X,
+    int64_t K,
+    int64_t starts,
+    int64_t mode,
+    int64_t V,
+    int64_t L,
+    int64_t kS_c,
+    int64_t f_bits,
+    int64_t sc,
+    int64_t delta,
+    int64_t max_c,
+    double centre,
+    double unit
+) {
+    TORCH_CHECK(X.is_cuda(), "fitq2_v16_fused.encode_tiles: X must be a CUDA tensor");
+    TORCH_CHECK(X.dtype() == torch::kFloat32, "fitq2_v16_fused.encode_tiles: X must be float32");
+    TORCH_CHECK(X.dim() == 3, "fitq2_v16_fused.encode_tiles: X must be [B, nsteps, V]");
+    X = X.contiguous();
+    const int64_t B = X.size(0);
+    const int64_t nsteps = X.size(1);
+    TORCH_CHECK(V == 16 && X.size(2) == 16, "fitq2_v16_fused.encode_tiles: V must be 16");
+    TORCH_CHECK(mode == MODE_V16_LIN || mode == MODE_V16_TERN,
+                "fitq2_v16_fused.encode_tiles: mode must be MODE_V16_LIN (19) or MODE_V16_TERN (17)");
+    TORCH_CHECK(nsteps >= 4 && nsteps <= MAX_NSTEPS && (nsteps % 4 == 0),
+                "fitq2_v16_fused.encode_tiles: nsteps must be in 4..64 and a multiple of 4");
+    TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_v16_fused.encode_tiles: K must be in 1..2048");
+    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v16_fused.encode_tiles: kS_c must be in 1..12");
+    TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_v16_fused.encode_tiles: L must be in kS_c..32");
+    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v16_fused.encode_tiles: f_bits must be in 0..4");
+    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_v16_fused.encode_tiles: starts must be 1, 2, or 4");
+    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
+                "fitq2_v16_fused.encode_tiles: B * starts exceeds int32 persistent work counter limit");
+
+    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
+    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
+
+    at::Tensor best_states = torch::empty({B, nsteps}, opts_i64);
+    at::Tensor best_stat = torch::zeros({B}, opts_i32);
+    if (B == 0) return {best_states, best_stat};
+
+    encode_tiles_core(
+        X.data_ptr<float>(), X.device(), B, nsteps, K, starts, mode, V, L, kS_c,
+        f_bits, sc, delta, max_c, centre, unit,
+        best_states.data_ptr<int64_t>(), best_stat.data_ptr<int32_t>());
     return {best_states, best_stat};
+}
+
+std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
+    at::Tensor X_raw,
+    at::Tensor s_row,
+    int64_t K,
+    int64_t starts,
+    int64_t mode,
+    int64_t V,
+    int64_t L,
+    int64_t kS_c,
+    int64_t f_bits,
+    int64_t sc,
+    int64_t delta,
+    int64_t max_c,
+    double centre,
+    double unit,
+    c10::optional<at::Tensor> out_dec,
+    c10::optional<at::Tensor> diff_out,
+    c10::optional<at::Tensor> status_acc
+) {
+    TORCH_CHECK(X_raw.is_cuda() && X_raw.dtype() == torch::kFloat32 && X_raw.dim() == 2,
+                "fitq2_v16_fused.encode_tiles_ldlq: X_raw must be CUDA float32 [M, 16]");
+    TORCH_CHECK(X_raw.size(1) == 16 && (X_raw.size(0) % 16) == 0,
+                "fitq2_v16_fused.encode_tiles_ldlq: X_raw must be [M, 16] with M % 16 == 0");
+    TORCH_CHECK(V == 16 && L == 32 && f_bits == 0,
+                "fitq2_v16_fused.encode_tiles_ldlq: requires V=16, L=32, f_bits=0");
+    TORCH_CHECK(mode == MODE_V16_LIN || mode == MODE_V16_TERN,
+                "fitq2_v16_fused.encode_tiles_ldlq: mode must be MODE_V16_LIN (19) or MODE_V16_TERN (17)");
+    TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_v16_fused.encode_tiles_ldlq: K must be in 1..2048");
+    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4,
+                "fitq2_v16_fused.encode_tiles_ldlq: starts must be 1, 2, or 4");
+
+    const int64_t M = X_raw.size(0);
+    const int64_t B = M >> 4;
+    at::Tensor X_use = (X_raw.stride(1) == 1) ? X_raw : X_raw.contiguous();
+    const int64_t x_row_stride = X_use.stride(0);
+
+    at::Tensor sr = s_row.reshape({M});
+    TORCH_CHECK(sr.is_cuda() && sr.device() == X_raw.device() && sr.dtype() == torch::kFloat32,
+                "fitq2_v16_fused.encode_tiles_ldlq: s_row must be CUDA float32 [M] on same device");
+    sr = sr.contiguous();
+
+    float* out_dec_p = nullptr;
+    int64_t dec_row_stride = 16;
+    if (out_dec.has_value()) {
+        TORCH_CHECK(out_dec->is_cuda() && out_dec->device() == X_raw.device() &&
+                    out_dec->dtype() == torch::kFloat32 && out_dec->dim() == 2 &&
+                    out_dec->size(0) == M && out_dec->size(1) == 16 && out_dec->stride(1) == 1,
+                    "fitq2_v16_fused.encode_tiles_ldlq: out_dec must be CUDA float32 [M, 16] with stride(1)==1");
+        out_dec_p = out_dec->data_ptr<float>();
+        dec_row_stride = out_dec->stride(0);
+    }
+    float* diff_out_p = nullptr;
+    if (diff_out.has_value()) {
+        TORCH_CHECK(diff_out->is_cuda() && diff_out->device() == X_raw.device() &&
+                    diff_out->dtype() == torch::kFloat32 && diff_out->is_contiguous() &&
+                    diff_out->dim() == 2 && diff_out->size(0) == M && diff_out->size(1) == 16,
+                    "fitq2_v16_fused.encode_tiles_ldlq: diff_out must be contiguous CUDA float32 [M, 16]");
+        diff_out_p = diff_out->data_ptr<float>();
+    }
+    int* status_acc_p = nullptr;
+    if (status_acc.has_value()) {
+        TORCH_CHECK(status_acc->is_cuda() && status_acc->device() == X_raw.device() &&
+                    status_acc->dtype() == torch::kInt32 && status_acc->numel() == 1 &&
+                    status_acc->is_contiguous(),
+                    "fitq2_v16_fused.encode_tiles_ldlq: status_acc must be CUDA int32[1]");
+        status_acc_p = status_acc->data_ptr<int32_t>();
+    }
+
+    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
+    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X_raw.device());
+    at::Tensor best_states = torch::empty({B, 16}, opts_i64);
+    if (B == 0) {
+        at::Tensor empty_stat = (status_acc_p != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
+        return {best_states, empty_stat};
+    }
+
+    c10::cuda::CUDAGuard device_guard(X_raw.device());
+    const int dev = X_raw.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+
+    at::Tensor x_scaled_buf;
+    at::Tensor stat_buf;
+    {
+        std::lock_guard<std::mutex> lk(g_v16_mu);
+        V16Workspace& ws = g_v16_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
+        if (!ws.x_ldlq_buf.defined() || ws.x_ldlq_buf.numel() < B * 256) {
+            ws.x_ldlq_buf = torch::empty({B * 256}, opts_f32);
+        }
+        x_scaled_buf = ws.x_ldlq_buf;
+        if (status_acc_p != nullptr) {
+            if (!ws.stat_tmp.defined() || ws.stat_tmp.numel() < B) {
+                ws.stat_tmp = torch::empty({B}, opts_i32);
+            }
+            stat_buf = ws.stat_tmp;
+        }
+    }
+    at::Tensor status_ret = (status_acc_p != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
+    int* stat_write_p = (status_acc_p != nullptr) ? stat_buf.data_ptr<int32_t>() : status_ret.data_ptr<int32_t>();
+
+    const int64_t total_elems = B * 256;
+    const int io_grid = (int)((total_elems + 255) / 256);
+    fitq2_v16_ldlq_scale_in_kern<<<io_grid, 256, 0, stream>>>(
+        X_use.data_ptr<float>(), sr.data_ptr<float>(), x_scaled_buf.data_ptr<float>(),
+        total_elems, x_row_stride);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    encode_tiles_core(
+        x_scaled_buf.data_ptr<float>(), X_raw.device(), B, 16, K, starts, mode, V, L, kS_c,
+        f_bits, sc, delta, max_c, centre, unit,
+        best_states.data_ptr<int64_t>(), stat_write_p);
+
+    if (status_acc_p != nullptr) {
+        const int s_grid = (int)((B + 255) / 256);
+        fitq2_v16_status_acc_kern<<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, status_acc_p);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    if (out_dec_p != nullptr || diff_out_p != nullptr) {
+        const int d_grid = (int)((B * 16 + 255) / 256);
+        fitq2_v16_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
+            best_states.data_ptr<int64_t>(), X_use.data_ptr<float>(), sr.data_ptr<float>(),
+            out_dec_p, diff_out_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
+            x_row_stride, dec_row_stride);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {best_states, status_ret};
 }
 
 } // namespace
@@ -3710,6 +3924,14 @@ std::vector<int64_t> get_and_reset_prof() {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("encode_tiles", &encode_tiles, "FITQ 2.0-dev Family A (V=16) fused persistent Viterbi encoder");
+    m.def("encode_tiles_ldlq", &encode_tiles_ldlq,
+          "Fused row-major 16x16 LDLQ scale/encode/dequant/diff FITQ 2.0-dev V=16 encoder",
+          py::arg("X_raw"), py::arg("s_row"), py::arg("K"), py::arg("starts"),
+          py::arg("mode"), py::arg("V"), py::arg("L"), py::arg("kS_c"),
+          py::arg("f_bits"), py::arg("sc"), py::arg("delta"), py::arg("max_c"),
+          py::arg("centre"), py::arg("unit"),
+          py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
+          py::arg("status_acc") = c10::nullopt);
     m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
 #ifdef V16_PROF_PHASES
     m.def("get_and_reset_prof", &get_and_reset_prof, "Read and zero internal phase cycle counters");

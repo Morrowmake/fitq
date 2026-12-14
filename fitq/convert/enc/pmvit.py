@@ -791,7 +791,25 @@ class PMCode:
 
     def ldlq_fused_ok(self, X_raw, keep=None) -> bool:
         """True when row-major 16x16 LDLQ fused scale/encode/dequant/diff kernel can run directly on ``X_raw``."""
-        if not (X_raw.is_cuda and X_raw.dtype == torch.float32 and self.V == 4):
+        if not (X_raw.is_cuda and X_raw.dtype == torch.float32):
+            return False
+        if self.is_fitq2:
+            if self.kernel != "auto" or is_hip():
+                return False
+            if X_raw.dim() != 2 or X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
+                return False
+            K_eff = self.keep if keep is None else int(keep)
+            if not (1 <= K_eff <= 2048) or int(self.starts) not in (1, 2, 4):
+                return False
+            mode_id = int(self.fitq2["mode_id"])
+            if self.V == 4 and mode_id in (1, 2, 3):
+                return True
+            if self.V == 8 and mode_id in (1, 16) and int(self.L) == 32 and int(self.f_bits) == 0:
+                return True
+            if self.V == 16 and mode_id in (17, 19) and int(self.L) == 32 and int(self.f_bits) == 0:
+                return True
+            return False
+        if self.V != 4:
             return False
         if X_raw.dim() == 2:
             if X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
@@ -828,9 +846,24 @@ class PMCode:
         and 1-sync device ``status_acc`` across all 7 FITQ 1.0 codes. Preserves standing spot-checks."""
         K = keep or self.keep
         B = (X_raw.shape[0] // 16) if X_raw.dim() == 2 else X_raw.shape[0]
+        n_steps = 256 // self.V
         ctx = current_deferred_status()
         acc = ctx.status_acc_for(X_raw.device, self.name, self.end) if ctx is not None else None
-        if not self.is_split:
+        if self.is_fitq2:
+            f2 = self.fitq2
+            mode_id = int(f2["mode_id"])
+            ext_name = (
+                "fitq2_v4_fused" if self.V == 4 else
+                ("fitq2_v8_fused" if self.V == 8 else "fitq2_v16_fused")
+            )
+            st, status = load(ext_name).encode_tiles_ldlq(
+                X_raw, s_row, int(K), int(self.starts),
+                mode_id, int(self.V), int(self.L), int(self.kS_c),
+                int(self.f_bits), int(self.sc), int(self.delta), int(f2["max_c"]),
+                float(self.centre), float(self.unit),
+                out_dec, diff_out, acc,
+            )
+        elif not self.is_split:
             st, status = load("hx_syav_fused").encode_tiles_ldlq(
                 X_raw, s_row, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit,
                 out_dec, diff_out, acc,
@@ -856,7 +889,7 @@ class PMCode:
         if do_spot:
             if SPOT_RULE == "seqhash":
                 if SPOT_EVERY:
-                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, 64, 4)
+                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, n_steps, self.V)
                     i = self._spot_check_indices(X_scaled, c)
             elif SPOT_CALLS and (c + SPOT_SEED) % SPOT_CALLS == 0:
                 gen = torch.Generator().manual_seed(SPOT_SEED + c)
@@ -865,7 +898,7 @@ class PMCode:
             if X_scaled is None:
                 Xr3 = X_raw.reshape(B, 16, 16)
                 sr3 = s_row.reshape(B, 16, 1)
-                Xi = (Xr3[i] / sr3[i]).reshape(-1, 64, 4)
+                Xi = (Xr3[i] / sr3[i]).reshape(-1, n_steps, self.V)
             else:
                 Xi = X_scaled[i]
             ref = self._reference()._encode(Xi, keep, None)
@@ -880,7 +913,7 @@ class PMCode:
                 print(f"{self.name}: SPOT-CHECK MISMATCH in call {call_n} ({B} sequences): the whole call "
                       f"re-encoded on the reference kernels", file=sys.stderr, flush=True)
                 if X_scaled is None:
-                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, 64, 4)
+                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, n_steps, self.V)
                 st = self._reference()._encode(X_scaled, keep, None)
                 dec_s = self.decode(st).reshape(B, 16, 16) * s_row.reshape(B, 16, 1)
                 if out_dec is not None:

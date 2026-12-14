@@ -366,7 +366,7 @@ class _TileTrellisQuantizer(Quantizer):
         can_fused = (
             tr == 16
             and tc == 16
-            and n == 64
+            and n in (16, 32, 64)
             and hasattr(code, "ldlq_fused_ok")
             and all(
                 Wb.dim() == 2
