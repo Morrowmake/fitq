@@ -14,7 +14,7 @@ from pathlib import Path
 from fitq.budget import memory as mem
 from fitq.budget import rules
 from fitq.budget.rules import WIDTH_BITS
-from fitq.format.codes import VALID_BITS, parse_bits
+from fitq.format.codes import CODES_20, VALID_BITS, VALID_BITS_20, parse_bits
 from fitq.format.hadamard import is_tp_col_sharded, is_tp_row_sharded
 
 WIDTHMAP_FORMAT = "qf-widthmap/1"
@@ -34,7 +34,13 @@ _PE_FRAC_MEAN_WIDTHS: tuple[str, ...] = ("2.25", "2.75", "3.125", "3.25", "3.375
 def _width_bits(width: str) -> float:
     """Bit width of a canonical FITQ width string or fractional per-expert mean width string."""
     b = WIDTH_BITS.get(width)
-    return float(b) if b is not None else float(width)
+    if b is not None:
+        return float(b)
+    if width in CODES_20:
+        return float(CODES_20[width]["bits"])
+    if width == "plain8":
+        return 8.0
+    return float(width)
 
 # Hardware-neutral role sensitivity weights:
 #   - On MoE: always-read dense layers get high priority (amplified by (E / topk)^0.85).
@@ -84,6 +90,7 @@ class AllocUnit:
     passes: int = 1
     in_dim: int = 0
     is_col_sharded: bool = False
+    scale_bytes_per_row: int = 2
 
     @property
     def id(self) -> str:
@@ -92,7 +99,7 @@ class AllocUnit:
 
     @property
     def scale_bytes(self) -> int:
-        return self.out_rows * 2  # fp16 per-row scale
+        return self.out_rows * self.scale_bytes_per_row  # fp16 (2B) in 1.0, fp32 (4B) in 2.0-dev
 
     def payload_bytes(self, width: str) -> float:
         return self.numel * (_width_bits(width) / 8.0)
@@ -101,9 +108,10 @@ class AllocUnit:
         return self.payload_bytes(width) + self.scale_bytes
 
 
-def nearest_valid_bits(bpw: float) -> int | float:
-    """Return the nearest FITQ 1.0 trellis width in VALID_BITS to ``bpw``."""
-    best = min(VALID_BITS, key=lambda b: (abs(float(b) - float(bpw)), float(b)))
+def nearest_valid_bits(bpw: float, *, fmt: str = "1.0") -> int | float:
+    """Return the nearest FITQ trellis width in VALID_BITS (1.0) or VALID_BITS_20 (2.0-dev) to ``bpw``."""
+    valid = VALID_BITS_20 if fmt == "2.0-dev" else VALID_BITS
+    best = min(valid, key=lambda b: (abs(float(b) - float(bpw)), float(b)))
     return int(best) if float(best).is_integer() else float(best)
 
 
@@ -353,8 +361,11 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
     ))
 
 
-def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
+def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "1.0") -> dict:
     """Inspect ``config.json`` + safetensors headers only and build allocation units & memory metadata."""
+    if fmt not in ("1.0", "2.0-dev"):
+        raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
+    scale_bpr = 4 if fmt == "2.0-dev" else 2
     model_dir = Path(model_dir)
     cfg_path = model_dir / "config.json"
     if not cfg_path.is_file():
@@ -484,7 +495,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             elif role == "mtp":
                 has_mtp = True
                 if st_kind == "packed":
-                    mtp_bytes_keep += float(mem.tensor_storage_bytes(shape, "packed", bits=4.0))
+                    mtp_b = float(mem.tensor_storage_bytes(shape, "packed", bits=4.0))
+                    if scale_bpr != 2 and len(shape) >= 2:
+                        mtp_rows = (int(shape[0]) * int(shape[1])) if len(shape) == 3 else int(shape[0])
+                        mtp_b += float(mtp_rows * (scale_bpr - 2))
+                    mtp_bytes_keep += mtp_b
                 else:
                     mtp_bytes_keep += float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
             elif role == "table":
@@ -589,6 +604,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
     lm_head_bytes_plain8 = (
         float(mem.tensor_storage_bytes(lm_head_shape, lm_head_default_kind)) if lm_head_shape is not None else 0.0
     )
+    if lm_head_shape is not None and lm_head_default_kind == "plain8" and scale_bpr != 2:
+        lm_head_bytes_plain8 += float(int(lm_head_shape[0]) * (scale_bpr - 2))
     fixed_text_vram_bytes = fixed_text_non_head_bytes + lm_head_bytes_plain8
 
     is_moe = bool(expert_items) or bool(st is not None and st.moe)
@@ -650,6 +667,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
         units.append(AllocUnit(
             uid=uid, layer=layer, role=role, keys=keys, numel=numel, out_rows=out_rows,
             importance=imp, is_expert=False, passes=p_mult, in_dim=in_dim, is_col_sharded=is_col,
+            scale_bytes_per_row=scale_bpr,
         ))
 
     for (layer, mkey), (numel, out_rows, _cnt, in_dim, _eids) in sorted(expert_items.items()):
@@ -670,6 +688,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
         units.append(AllocUnit(
             uid=uid, layer=layer, role="experts", keys=(mkey,), numel=numel, out_rows=out_rows,
             importance=imp, is_expert=True, passes=p_mult, in_dim=in_dim, is_col_sharded=is_down,
+            scale_bytes_per_row=scale_bpr,
         ))
 
     if not units:
@@ -689,6 +708,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None) -> dict:
             passes=1,
             in_dim=int(lm_head_shape[1]),
             is_col_sharded=False,
+            scale_bytes_per_row=scale_bpr,
         )
 
     from fitq.convert.settings import compute_carry_spec

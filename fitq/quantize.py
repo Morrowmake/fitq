@@ -225,6 +225,7 @@ def plan_signature(plan: dict) -> str:
         "gpus": plan.get("gpus") or [],
         "sizing": plan.get("sizing"),
         "fitq_format": plan.get("fitq_format"),
+        **({"starts": plan.get("starts")} if plan.get("starts", 1) != 1 else {}),
         "out": str(Path(plan["out"]).resolve()),
         "stages": [_normalize_stage_for_signature(s) for s in plan.get("stages", [])],
     }
@@ -512,6 +513,15 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     gpus = parse_gpus(getattr(a, "gpus", None))
     stage_device = "cuda:0" if gpus else a.device
 
+    fitq_fmt = str(getattr(a, "format", "1.0") or "1.0").strip()
+    if fitq_fmt not in ("1.0", "2.0-dev"):
+        raise QuantizeError(f"--format must be '1.0' or '2.0-dev', got {fitq_fmt!r}")
+    starts = int(getattr(a, "starts", 1) or 1)
+    if starts not in (1, 2, 4):
+        raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
+    if starts != 1 and fitq_fmt != "2.0-dev":
+        raise QuantizeError(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
+
     try:
         opts = parse_targeting_options(a)
     except PlanError as e:
@@ -645,7 +655,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     # Inspect model headers via automap/memory (zero weights loaded)
     try:
-        info = automap.inspect_model(model_dir, model_settings=opts["model_settings"])
+        info = (
+            automap.inspect_model(model_dir, model_settings=opts["model_settings"])
+            if fitq_fmt == "1.0"
+            else automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
+        )
     except automap.AutoMapError as e:
         raise QuantizeError(str(e)) from None
 
@@ -689,23 +703,27 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             if (opts["bpw"] is None and opts["target_gb"] is None and opts["vram_gib"] is None)
             else opts["bpw"]
         )
+        am_kw = build_automap_kwargs(
+            opts,
+            bpw=eff_bpw,
+            per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
+            allow_lowbit=bool(a.allow_lowbit),
+        )
+        if fitq_fmt != "1.0":
+            am_kw["fmt"] = fitq_fmt
         try:
-            gen = automap.generate(
-                model_dir,
-                **build_automap_kwargs(
-                    opts,
-                    bpw=eff_bpw,
-                    per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
-                    allow_lowbit=bool(a.allow_lowbit),
-                ),
-            )
+            gen = automap.generate(model_dir, **am_kw)
         except (automap.AutoMapError, ValueError) as e:
             raise QuantizeError(str(e)) from None
         auto_map_doc = gen["width_map"]
         auto_map_path = work_dir / "auto_width_map.json"
         auto_map_summary = {**gen["summary"], "path": str(auto_map_path)}
         effective_width_map = str(auto_map_path)
-        resolved_bits = automap.nearest_valid_bits(auto_map_summary["target_bpw"])
+        resolved_bits = (
+            automap.nearest_valid_bits(auto_map_summary["target_bpw"])
+            if fitq_fmt == "1.0"
+            else automap.nearest_valid_bits(auto_map_summary["target_bpw"], fmt=fitq_fmt)
+        )
         sizing = {
             "mode": "auto_vram" if opts["vram_gib"] is not None else ("auto_target_gb" if opts["target_gb"] is not None else "auto_bpw"),
             "bits": resolved_bits,
@@ -716,7 +734,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "auto_width_map": str(auto_map_path),
         }
     elif opts["bits"] is not None:
-        norm = parse_bits(opts["bits"])
+        try:
+            norm = parse_bits(opts["bits"], snapshot=fitq_fmt)
+        except ValueError as e:
+            raise QuantizeError(f"--bits: {e}") from None
         sizing = {"mode": "uniform_bits", "bits": norm, "target_bpw": float(norm)}
     else:
         sizing = {"mode": "width_map" if a.width_map else "default", "bits": 4, "target_bpw": 4.0}
@@ -910,6 +931,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=bool(a.allow_lowbit)),
             "model": str(model_dir), "out_map": str(plan_map_out),
             "out_result": str(work_dir / "plan_map_result.json"), "per_expert": per_expert_opt,
+            **({"fitq_format": fitq_fmt} if fitq_fmt != "1.0" else {}),
         }
         plan_map_cfg.pop("alloc", None)
         stages.append({
@@ -963,7 +985,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 hout_stage["multi_gpu"] = mg_hout
         stages.append(hout_stage)
 
-    # Stage 2: FITQ 1.0 conversion
+    # Stage 2: FITQ conversion
     head_default = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
     head_width = str(auto_map_summary.get("head_width") or head_default) if auto_map_summary is not None else head_default
     conv_out, conv_work = out_dir, work_dir
@@ -972,12 +994,14 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         eff_calib_bs = min(eff_calib_bs, int(calib_bs))
     conv_argv = [
         "--model", str(model_dir), "--text", str(effective_text_dir), "--bits", str(sizing["bits"]),
-        "--format", "1.0", "--out", str(conv_out), "--work", str(conv_work),
+        "--format", fitq_fmt, "--out", str(conv_out), "--work", str(conv_work),
         "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(eff_calib_bs),
         "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
         "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
         "--quality-rows", "0", "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
+    if starts != 1:
+        conv_argv += ["--starts", str(starts)]
     if opts["embedding"] != "int8row":
         conv_argv += ["--embedding", opts["embedding"]]
     if getattr(a, "low_disk", False):
@@ -1028,9 +1052,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv.append("--single-node")
     applied_effort: str | None = None
     if eff_effort is not None:
-        base_code = default_code(sizing["bits"])
+        base_code = default_code(sizing["bits"], snapshot=fitq_fmt)
         eff_supported = (eff_effort == "2x" and base_code in ASYM_MAX_EFFORT) or (
-            base_code is not None and effort_ok(base_code, eff_effort)
+            base_code is not None and effort_ok(base_code, eff_effort, snapshot=fitq_fmt)
         )
         if (not effort_auto) or eff_supported:
             conv_argv += ["--effort", eff_effort]
@@ -1088,7 +1112,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "mtp": opts["mtp"], "embedding": opts["embedding"], "table": opts["table"],
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
-        "coverage": eff_coverage, "sizing": sizing, "fitq_format": "1.0", "out": str(out_dir),
+        "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
+        **({"starts": starts} if starts != 1 else {}),
+        "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
         "stages": stages,
@@ -1134,6 +1160,17 @@ def parser() -> argparse.ArgumentParser:
     g_adv = p.add_argument_group("Advanced")
 
     add_targeting_arguments(p, hw_group=g_hw, opt_group=g_io, adv_group=g_adv)
+
+    def _quantize_bits_arg(raw: str) -> int | float:
+        try:
+            return parse_bits(raw, snapshot="2.0-dev")
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from None
+
+    for act in p._actions:
+        if "--bits" in act.option_strings:
+            act.type = _quantize_bits_arg
+            break
 
     g_exec.add_argument("--gpus", default=None, metavar="SPEC",
                         help="GPUs to convert on: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
@@ -1203,6 +1240,11 @@ def parser() -> argparse.ArgumentParser:
                        help="Sensitivity clean-cache sharding: auto (default — row-sharded across multi-GPU), off, or explicit I/N")
     g_adv.add_argument("--max-host-ram", default=None, metavar="SIZE",
                        help="Optional host RAM ceiling for this run (e.g. 64G, 48GiB), capping sensitivity stream RAM budget on shared servers")
+    g_adv.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
+                       help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 "
+                            "codebooks, FP32 linear row scales, and explicit meta.required_features)")
+    g_adv.add_argument("--starts", type=int, default=1, choices=[1, 2, 4],
+                       help="Cyclic tail-biting multi-start count for FITQ 2.0-dev codes (default: 1; 2 or 4 = multi-start)")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
@@ -1259,17 +1301,18 @@ def _run_ingest_stage(stage: dict) -> int:
 def _run_plan_map_stage(stage: dict) -> int:
     """Re-run unified ``automap.generate(..., alloc='sensitivity')`` after ``auto_sensitivity`` completes."""
     cfg = stage["config"]
+    pm_fmt = str(cfg.get("fitq_format") or "1.0")
     try:
-        gen = automap.generate(
-            Path(cfg["model"]),
-            **build_automap_kwargs(
-                cfg,
-                alloc="sensitivity",
-                sensitivity_dir=Path(cfg["sensitivity_dir"]),
-                per_expert=cfg.get("per_expert"),
-                allow_lowbit=bool(cfg.get("allow_lowbit", False)),
-            ),
+        am_kw = build_automap_kwargs(
+            cfg,
+            alloc="sensitivity",
+            sensitivity_dir=Path(cfg["sensitivity_dir"]),
+            per_expert=cfg.get("per_expert"),
+            allow_lowbit=bool(cfg.get("allow_lowbit", False)),
         )
+        if pm_fmt != "1.0":
+            am_kw["fmt"] = pm_fmt
+        gen = automap.generate(Path(cfg["model"]), **am_kw)
         s = gen["summary"]
         enforce_lowbit_gate(
             bool(s.get("needs_lowbit")),
@@ -1280,7 +1323,11 @@ def _run_plan_map_stage(stage: dict) -> int:
         automap.write_width_map(gen["width_map"], Path(cfg["out_map"]))
         result_rec = {
             "head_width": str(s.get("head_width") or rules.HEAD_FAST_DEFAULT),
-            "bits": automap.nearest_valid_bits(s["target_bpw"]),
+            "bits": (
+                automap.nearest_valid_bits(s["target_bpw"])
+                if pm_fmt == "1.0"
+                else automap.nearest_valid_bits(s["target_bpw"], fmt=pm_fmt)
+            ),
             "needs_lowbit": bool(s.get("needs_lowbit", False)),
             "per_expert": bool(s.get("per_expert", False)),
             "predicted_bpw": s["predicted_bpw"],
@@ -1324,16 +1371,21 @@ def _patch_convert_argv_from_plan_map(
     if rec.get("bits") is not None and "--bits" in out:
         out[out.index("--bits") + 1] = str(rec["bits"])
         if effort_auto:
-            new_code = default_code(rec["bits"])
+            fmt_in_out = (
+                out[out.index("--format") + 1]
+                if ("--format" in out and out.index("--format") + 1 < len(out))
+                else "1.0"
+            )
+            new_code = default_code(rec["bits"], snapshot=fmt_in_out)
             if "--effort" in out:
                 e_idx = out.index("--effort")
                 cur_eff = out[e_idx + 1]
                 cur_ok = (cur_eff == "2x" and new_code in ASYM_MAX_EFFORT) or (
-                    new_code is not None and effort_ok(new_code, cur_eff)
+                    new_code is not None and effort_ok(new_code, cur_eff, snapshot=fmt_in_out)
                 )
                 if not cur_ok:
                     del out[e_idx : e_idx + 2]
-            elif new_code is not None and (new_code in ASYM_MAX_EFFORT or effort_ok(new_code, "2x")):
+            elif new_code is not None and (new_code in ASYM_MAX_EFFORT or effort_ok(new_code, "2x", snapshot=fmt_in_out)):
                 out += ["--effort", "2x"]
     if rec.get("needs_lowbit") and "--allow-lowbit" not in out:
         out.append("--allow-lowbit")
@@ -1504,7 +1556,12 @@ def main(argv: list[str] | None = None) -> int:
     from fitq.convert.runtime.ux import format_preflight_summary, reap_stale_fitq_shm, shm_signal_guard
     reap_stale_fitq_shm()
     try:
-        pf_info = automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
+        pf_fmt = str(plan.get("fitq_format") or "1.0")
+        pf_info = (
+            automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
+            if pf_fmt == "1.0"
+            else automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None), fmt=pf_fmt)
+        )
     except Exception:
         pf_info = {}
     print(

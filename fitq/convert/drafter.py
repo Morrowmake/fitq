@@ -35,8 +35,13 @@ if TYPE_CHECKING:
     import torch
 
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
-PACKED_KINDS = ("t4", "t5", "t6")
+PACKED_KINDS_10 = ("t4", "t5", "t6")
+PACKED_KINDS_20 = ("fq4", "fq5", "fq6")
+PACKED_KINDS = PACKED_KINDS_10 + PACKED_KINDS_20
+KINDS_10 = ("plain8",) + PACKED_KINDS_10
+KINDS_20 = ("plain8",) + PACKED_KINDS_20
 KINDS = ("plain8",) + PACKED_KINDS
+FORMATS = ("1.0", "2.0-dev")
 ROLE = "drafter"
 HOT_VOCAB_RECORD = "hot_vocab"
 FILE_EXT = ".fitq"
@@ -139,17 +144,25 @@ def pairs(drafter, target) -> tuple[bool, str]:
 
 
 def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Tensor | None", keep: int) -> "torch.Tensor":
-    """Pure-torch CPU tail-biting beam pass for FITQ 1.0 V=4 split-trellis codes (t4 / t5 / t6)."""
+    """Pure-torch CPU tail-biting beam pass for V=4 split-trellis codes (t4/t5/t6 and fq4/fq5/fq6)."""
     import torch
     from fitq.convert.enc.pmvit import M32, mul32
-    sp = pm.split
+    sp = pm.split if pm.split is not None else pm.fitq2
+    if sp is None:
+        raise RuntimeError(f"{pm.name}: CPU split-trellis encoder requires a V=4 split/fitq2 code")
     L, kS_c, f_bits, sc, delta = sp["L"], sp["kS_c"], sp["f_bits"], sp["sc"], sp["delta"]
-    is_q2 = bool(sp.get("is_q2", 0))
     K0, K1 = sp["K0"], sp["K1"]
+    if pm.split is not None:
+        mode_id = 1 if bool(sp.get("is_q2", 0)) else 2
+        c_max = 31 if mode_id == 1 else 46
+    else:
+        mode_id = int(sp["mode_id"])
+        if mode_id not in (1, 2, 3):
+            raise RuntimeError(f"{pm.name}: CPU split-trellis encoder does not support mode_id={mode_id}")
+        c_max = int(sp["max_c"]) + 1
     LG = L - kS_c
     maskL, maskG = pm.maskL, pm.maskG
     R = 1 << kS_c
-    c_max = 31 if is_q2 else 46
     c_vals = torch.arange(c_max, dtype=torch.float32)
     f_vals = torch.arange(1 << f_bits, dtype=torch.float32)
     q_grid = (sc * c_vals[:, None] + delta * f_vals[None, :] - float(pm.centre)) * float(pm.unit)  # [c_max, F]
@@ -169,9 +182,12 @@ def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Te
             s_flat = s.reshape(-1)
             A = mul32(s_flat, K0[ph])
             cw = ((A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F)) & M32
-            if not is_q2:
+            if mode_id == 2:
                 Bv = mul32(s_flat, K1[ph])
                 cw = (cw + (Bv & 0x0F0F0F0F)) & M32
+            elif mode_id == 3:
+                Bv = mul32(s_flat, K1[ph])
+                cw = (cw + (Bv & 0x0F0F0F0F) + ((Bv >> 4) & 0x0F0F0F0F)) & M32
             step_e = (
                 tab_err[t, 0, cw & 0xFF]
                 + tab_err[t, 1, (cw >> 8) & 0xFF]
@@ -218,9 +234,12 @@ def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Te
             st_t = torch.tensor(st_c, dtype=torch.long)
             A = int(mul32(st_t, K0[ph]))
             cw = ((A & 0x0F0F0F0F) + ((A >> 4) & 0x0F0F0F0F)) & M32
-            if not is_q2:
+            if mode_id == 2:
                 Bv = int(mul32(st_t, K1[ph]))
                 cw = (cw + (Bv & 0x0F0F0F0F)) & M32
+            elif mode_id == 3:
+                Bv = int(mul32(st_t, K1[ph]))
+                cw = (cw + (Bv & 0x0F0F0F0F) + ((Bv >> 4) & 0x0F0F0F0F)) & M32
             f0 = int(tab_f[t, 0, cw & 0xFF])
             f1 = int(tab_f[t, 1, (cw >> 8) & 0xFF])
             f2 = int(tab_f[t, 2, (cw >> 16) & 0xFF])
@@ -273,6 +292,8 @@ def rounded(
     rots,
     layer: int,
     choice=None,
+    *,
+    fp32_scales: bool = False,
 ):
     """(matrix record, sign record) of W [N, K]: rotated W U^T, rounded with H = I (no input statistics)."""
     import torch
@@ -289,9 +310,10 @@ def rounded(
     si_key = key if U.b > 1 else None
     sv = SignVector(key=key, neg=(U.signs < 0).cpu(), block=U.b) if U.b > 1 else None
     Wr = U.fwd(W.to(rots.device).double()).float()
+    s_dtype = torch.float32 if fp32_scales else torch.float16
     if kind in PACKED_KINDS:
         assert choice is not None
-        q = choice.quantizer(name)
+        q = choice.quantizer(name, fp32_scales=fp32_scales)
         q.fit(Wr, None)
         q.fit_group(Wr, 0)
         if Wr.is_cuda:
@@ -300,17 +322,17 @@ def rounded(
         else:
             st = _encode_split_cpu(choice.pm, q._tiles(Wr / q.s))
         states = st.reshape(N // 16, K // 16, choice.nsteps).to(torch.int64).cpu()
-        s = q.s.view(-1).to(torch.float16).cpu()
+        s = q.s.view(-1).to(s_dtype).cpu()
         rec = PackedTensor(
             name=name, layer=layer, shape=(N, K), code=choice.describe(), states=states, s_row=s,
             sign_in=si_key, rot_in=U.b, out_neg=None, rot_out=1, role=ROLE,
         )
         return rec, sv
-    q = Plain8Quantizer(name)
+    q = Plain8Quantizer(name, fp32_scales=fp32_scales)
     q.fit_group(Wr, 0)
     q.quantize(Wr, 0)
     u = q.last_u.to(torch.uint8).cpu()
-    s = q.s.view(-1).to(torch.float16).cpu()
+    s = q.s.view(-1).to(s_dtype).cpu()
     rec = Plain8Tensor(
         u8=u, name=name, layer=layer, shape=(N, K), s_row=s,
         sign_in=si_key, rot_in=U.b, out_neg=None, rot_out=1, role=ROLE,
@@ -360,8 +382,9 @@ def convert(
     device: str = "auto",
     hot_vocab: str | Path | None = None,
     pin_target_weights: bool = False,
+    starts: int = 1,
 ) -> dict:
-    """Write a FITQ 1.0 drafter file ``out``; returns ``hxfile`` result dict."""
+    """Write a FITQ 1.0 or 2.0-dev drafter file ``out``; returns ``hxfile`` result dict."""
     import torch
     from fitq.convert.ckpt import Checkpoint
     from fitq.convert.runtime.version import version as converter_version
@@ -371,15 +394,26 @@ def convert(
     from fitq.format.hadamard import Rotations
     from fitq.format.records import ExactTensor
 
+    if fmt not in FORMATS:
+        raise SystemExit(f"--format {fmt}: expected one of {' / '.join(FORMATS)}")
+    if starts not in (1, 2, 4):
+        raise SystemExit(f"--starts {starts}: expected 1, 2, or 4")
+    if starts != 1 and fmt != "2.0-dev":
+        raise SystemExit(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
     if linear == "plain6":
-        raise SystemExit("--linear plain6 is retired in FITQ 1.0; use plain8, t4, t5 or t6")
-    if linear not in KINDS:
+        raise SystemExit("--linear plain6 is retired in FITQ; use plain8, t4/t5/t6 (1.0), or fq4/fq5/fq6 (2.0-dev)")
+    allowed_kinds = KINDS_20 if fmt == "2.0-dev" else KINDS_10
+    if linear not in allowed_kinds:
+        if linear in KINDS:
+            raise SystemExit(
+                f"--linear {linear} is not valid for --format {fmt} "
+                f"(allowed for {fmt}: {' / '.join(allowed_kinds)})"
+            )
         raise SystemExit(
-            f"--linear {linear}: expected one of {' / '.join(KINDS)} "
+            f"--linear {linear}: expected one of {' / '.join(allowed_kinds)} "
             f"(other packed codes need input statistics from target taps)"
         )
-    if fmt != "1.0":
-        raise SystemExit(f"--format {fmt}: FITQ 1.0 drafters require --format 1.0")
+    fp32_scales = fmt == "2.0-dev"
     if device == "auto":
         dev = "cuda" if (linear in PACKED_KINDS and torch.cuda.is_available()) else "cpu"
     elif device in ("cpu", "cuda"):
@@ -468,12 +502,14 @@ def convert(
         file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
         eff_rot_in_max = 1 if (rot_in_max is None and linear == "plain8") else rot_in_max
         rots = Rotations(seed, dev, eff_rot_in_max, None)
-        choice = CodeChoice(linear, effort=effort, snapshot=fmt) if linear in PACKED_KINDS else None
+        choice = CodeChoice(linear, effort=effort, snapshot=fmt, starts=starts) if linear in PACKED_KINDS else None
         recs, nlin = [], 0
         for k in names:
             t = ck.get(k)
             if t.dim() == 2 and rx.search(k[len(prefix):]):
-                rec, sv = rounded(k, t.float(), linear, rots, file_names.layer_of(k), choice=choice)
+                rec, sv = rounded(
+                    k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales
+                )
                 recs.append(rec)
                 if sv is not None:
                     recs.append(sv)
@@ -489,6 +525,8 @@ def convert(
         drafter_meta = dict(target=ident, source=src_rec, linear=linear, linear_re=linear_re, statistics=None)
         if choice is not None:
             drafter_meta["effort"] = choice.effort
+            if starts != 1:
+                drafter_meta["starts"] = int(starts)
         if hv_meta is not None:
             drafter_meta["hot_vocab"] = hv_meta
         meta = dict(
@@ -499,6 +537,7 @@ def convert(
             seeds={"rotation": seed},
             snapshot=fmt,
             names=file_names.as_dict(),
+            **({"required_features": ["fp32_scales"]} if fp32_scales else {}),
         )
         if out_is_folder:
             out.parent.mkdir(parents=True, exist_ok=True)
@@ -531,14 +570,20 @@ def parser() -> argparse.ArgumentParser:
     g_core.add_argument("--model", required=True, help="drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
     g_core.add_argument("--target", required=True, help="target FITQ file (or model folder) this drafter pairs with")
     g_core.add_argument("--out", required=True, help=f"output drafter folder or {FILE_EXT} file")
-    g_core.add_argument("--linear", default="plain8", choices=KINDS, help="linear weight code: plain8 (default, unrotated) | t6 | t5 | t4")
+    g_core.add_argument(
+        "--linear",
+        default="plain8",
+        choices=KINDS,
+        help="linear weight code: plain8 (default, unrotated) | t6/t5/t4 (format 1.0) | fq6/fq5/fq4 (format 2.0-dev)",
+    )
     g_core.add_argument("--hot-vocab", default=None, help="optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
 
     g_adv = ap.add_argument_group("Advanced")
     g_adv.add_argument("--effort", default=None, help="code effort for packed drafters (e.g. 1x, 2x, keep1024)")
     g_adv.add_argument("--prefix", default="", help="built-in drafter: only tensors whose name starts with PREFIX")
     g_adv.add_argument("--linear-re", default=LINEAR_RE, help="regex for 2D matrices (after PREFIX) stored in --linear")
-    g_adv.add_argument("--format", default="1.0", choices=("1.0",), help="FITQ container format (default: 1.0)")
+    g_adv.add_argument("--format", default="1.0", choices=FORMATS, help="FITQ container format (default: 1.0; or 2.0-dev)")
+    g_adv.add_argument("--starts", type=int, default=1, choices=(1, 2, 4), help="cyclic multi-start count for 2.0-dev packed drafters (default: 1)")
     g_adv.add_argument("--seed", type=int, default=0)
     g_adv.add_argument(
         "--rot-in-max",
@@ -563,6 +608,7 @@ def main(argv=None) -> int:
         convert(
             a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, a.format,
             effort=a.effort, device=a.device, hot_vocab=a.hot_vocab, pin_target_weights=a.pin_target_weights,
+            starts=a.starts,
         )
     except (FileNotFoundError, ValueError, re.error, HxFormatError, BlockFPError, OSError) as exc:
         print(f"fitq drafter: {exc}", file=sys.stderr)
