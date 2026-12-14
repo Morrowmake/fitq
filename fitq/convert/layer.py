@@ -72,6 +72,7 @@ class LayerCtx:
     up_rho: float = 0.0             # the decided recipe bit for bit): see upstream_metric
     up_ridge: float | None = None   # --upstream-ridge: relative ridge of the correction (None: damp)
     moe_keep: int = 0               # --moe-keep: routed-expert t3p5/t4/t5/t6 keep cap for unmapped experts (0 = off)
+    fp32_scales: bool = False       # FITQ 2.0-dev: store linear s_row in fp32 (tables remain fp16)
 
     @property
     def up_on(self) -> bool:
@@ -447,7 +448,9 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                 else:
                     del Hoq
             full = f"{unit}.weight"
-            q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain else c.quantizer(full))
+            q = (Plain8Quantizer(full, fp32_scales=ctx.fp32_scales) if plain == "plain8"
+                 else Plain6Quantizer(full) if plain
+                 else c.quantizer(full, fp32_scales=ctx.fp32_scales))
             items.append(Item(name=name, W=Wq, H=Hq, q=q, Hop=Hop, group=key if not two else None, consume_w=(Hop is None)))
             meta_b[name] = (role, leader, key, None if slim_vram else W, U, V, plain, c, tuple(W.shape))
             if slim_vram:
@@ -511,19 +514,19 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                 orig[it.name] = Q.cpu()
             del Q
             full = f"{unit}.weight"
-            s16 = r.s.to(torch.float16).cpu()
+            s_row = (r.s.to(torch.float32) if ctx.fp32_scales else r.s.to(torch.float16)).cpu()
             si_key = key if U.b > 1 else None
             o_neg = _neg(V) if V.b > 1 else None
             if plain == "plain8":
-                rec = Plain8Tensor(name=full, layer=l, shape=w_shape, u8=r.u8.cpu(), s_row=s16,
+                rec = Plain8Tensor(name=full, layer=l, shape=w_shape, u8=r.u8.cpu(), s_row=s_row,
                                    sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st)
             elif plain:
-                rec = Plain6Tensor(name=full, layer=l, shape=w_shape, u6=r.u8.cpu(), s_row=s16,
+                rec = Plain6Tensor(name=full, layer=l, shape=w_shape, u6=r.u8.cpu(), s_row=r.s.to(torch.float16).cpu(),
                                    sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st)
             else:
                 st_dtype = torch.int64 if getattr(c.pm, "is_split", False) else torch.int32
                 rec = PackedTensor(name=full, layer=l, shape=w_shape, code=c.describe(),
-                                   states=r.states.to(st_dtype).cpu(), s_row=s16, sign_in=si_key, rot_in=U.b,
+                                   states=r.states.to(st_dtype).cpu(), s_row=s_row, sign_in=si_key, rot_in=U.b,
                                    out_neg=o_neg, rot_out=V.b, role=role, stats=st)
             built_by_name[it.name] = (key, U, rec)
             it.W = None
@@ -1174,8 +1177,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         del Hoq
                     else:
                         hop_item = None
-                    q = (Plain8Quantizer(full) if plain == "plain8" else Plain6Quantizer(full) if plain
-                         else c.quantizer(full))
+                    q = (Plain8Quantizer(full, fp32_scales=ctx.fp32_scales) if plain == "plain8"
+                         else Plain6Quantizer(full) if plain
+                         else c.quantizer(full, fp32_scales=ctx.fp32_scales))
                     need_it_w = bool(hop_item is not None or Hob is not None or shared_dn_e)
                     items.append(
                         Item(name=full, W=Wr, H=rotate_hessian(Hq[i], U), q=q, Hop=hop_item, consume_w=(not need_it_w))
@@ -1225,7 +1229,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     if orig is not None:
                         got_sub["orig"][(kind, e)] = Q.cpu()
                     si_exp = (f"{rk}.in.{kp}{xm}.{e}.down" if down else k_gu) if U.b > 1 else None
-                    common = dict(name=it.name, layer=l, shape=tuple(W.shape), s_row=r.s.to(torch.float16).cpu(),
+                    s_row_e = (r.s.to(torch.float32) if (ctx.fp32_scales and plain != "plain6") else r.s.to(torch.float16)).cpu()
+                    common = dict(name=it.name, layer=l, shape=tuple(W.shape), s_row=s_row_e,
                                   sign_in=si_exp,   # this expert's own (or None when rot_in == 1)
                                   rot_in=U.b, out_neg=out_neg, rot_out=Vs[0].b, role="experts", stats=st)
                     if plain == "plain8":

@@ -705,8 +705,10 @@ def assemble_and_write(
                 model_sums=model_sums,                         # checkpoint matched checksum record
                 **({"trim": trim} if trim else {}),            # cut checkpoint marker
                 source_files=source_files_meta(a.model))       # source files copied beside model.fitq
-    if a.format in ("0.2", "1.0"):   # 1.0 = FITQ 1.0 header form
+    if a.format in ("0.2", "1.0", "2.0-dev"):   # 1.0 / 2.0-dev = modern FITQ header form
         meta["snapshot"] = a.format
+    if a.format == "2.0-dev":
+        meta["required_features"] = ["fp32_scales"]
     file_names = Names.of(st.record_names())   # SPEC §4.2.3: meta.names is always explicit in FITQ 1.0
     meta["names"] = file_names.as_dict()
     for line in protect_table(stats):   # --protect: what was protected, at what width, at what cost (estimate)
@@ -738,7 +740,7 @@ def assemble_and_write(
     with clock.phase("writing"):
         folder.mkdir(parents=True, exist_ok=True)
         src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
-        if a.format == "1.0":   # SPEC §4.2.1: stats leave the 1.0 header for the sidecar, listed in meta.source_files
+        if a.format in ("1.0", "2.0-dev"):   # SPEC §4.2.1: stats leave the header for the sidecar, listed in meta.source_files
             stats_extra = None
             if getattr(a, "text", None):
                 tman = Path(a.text) / "manifest.json"

@@ -135,23 +135,25 @@ def _round_head_chunk(
     Din = int(W_full.shape[1])
     Wc = W_full[r0:r0 + head_chunk].to(dev, torch.float32)
     Wr = U.fwd(Wc.double()).float()                     # W U^T row-wise (rot_out = 1)
+    fp32_s = bool(getattr(ctx, "fp32_scales", False))
+    s_dt = torch.float32 if fp32_s else torch.float16
     if head_choice is None or head_choice == "plain6":
-        q = Plain8Quantizer("lm_head") if head_choice is None else Plain6Quantizer("lm_head")
+        q = Plain8Quantizer("lm_head", fp32_scales=fp32_s) if head_choice is None else Plain6Quantizer("lm_head")
         cap = _Capture(q, Wr.shape[0], Din)
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
-        got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(torch.float16).cpu())
+        got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(s_dt if head_choice is None else torch.float16).cpu())
     elif head_chol is not None:
-        q = head_choice.quantizer("lm_head")
+        q = head_choice.quantizer("lm_head", fp32_scales=fp32_s)
         cap = _Capture(q, Wr.shape[0], Din)
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
-        got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(torch.float16).cpu())
+        got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(s_dt).cpu())
     else:
-        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head"), consume_w=True)],
+        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head", fp32_scales=fp32_s), consume_w=True)],
                         damp=ctx.damp, lazy=ctx.lazy)["lm_head"]
         Q = r.Q
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
-        got = dict(codes=r.states.to(st_dtype).cpu(), s=r.s.to(torch.float16).cpu())
+        got = dict(codes=r.states.to(st_dtype).cpu(), s=r.s.to(s_dt).cpu())
     Qo = U.inv(Q.double()).float()
     dW = Wc - Qo
     got.update(err_num=float(((dW @ Hd) * dW).sum()), err_den=float(((Wc @ Hd) * Wc).sum()),

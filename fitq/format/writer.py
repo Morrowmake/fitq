@@ -265,8 +265,10 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
         N, K = _check_shape16(name, rec.shape)
         cc, ce = _code_fields(name, rec.code)
         _check_matrix_rot(name, rec, N, K)
-        _check_scale(name, "s_row", rec.s_row, N)
+        _check_scale(name, "s_row", rec.s_row, N, allow_fp32=True)
         e = dict(kind="packed", shape=[N, K], **ce)
+        if rec.s_row.dtype == torch.float32:
+            e["s_row_dtype"] = "fp32"
         packed_w = (check_and_pack_split_streams(name, rec.states, cc, N, K) if cc.pm.is_split
                     else check_and_pack_streams(name, rec.states, cc.L, cc.kS, cc.V, N, K))
         parts = {"streams": _u32_bytes(packed_w)}
@@ -274,10 +276,12 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
         name = rec.name
         N, K = _check_shape16(name, rec.shape)
         _check_matrix_rot(name, rec, N, K)
-        _check_scale(name, "s_row", rec.s_row, N)
+        _check_scale(name, "s_row", rec.s_row, N, allow_fp32=True)
         if rec.u8.dtype != torch.uint8 or tuple(rec.u8.shape) != (N, K):
             raise HxFormatError(f"{name}: u8 must be uint8 [{N}, {K}], got {rec.u8.dtype} {tuple(rec.u8.shape)}")
         e = dict(kind="plain8", shape=[N, K])
+        if rec.s_row.dtype == torch.float32:
+            e["s_row_dtype"] = "fp32"
         parts = {"u8": _as_bytes(rec.u8)}
     elif isinstance(rec, Plain6Tensor):
         name = rec.name
@@ -390,10 +394,12 @@ def pack_packed_matrix_u32(
         raise HxFormatError(f"{name}: out_neg {'missing' if out_neg is None else 'given'} with rot_out {rot_out}")
     if out_neg is not None and (out_neg.dtype != torch.bool or tuple(out_neg.shape) != (N,)):
         raise HxFormatError(f"{name}: out_neg must be bool [{N}], got {out_neg.dtype} {tuple(out_neg.shape)}")
-    _check_scale(name, "s_row", s_row, N)
+    _check_scale(name, "s_row", s_row, N, allow_fp32=True)
     if not _int(layer) or layer != names.layer_of(name):
         raise HxFormatError(f"{name}: layer {layer!r}, the name gives {names.layer_of(name)}")
     e = dict(kind="packed", shape=[N, K], **ce)
+    if s_row.dtype == torch.float32:
+        e["s_row_dtype"] = "fp32"
     e.update(layer=layer, role=role, rot_in=int(rot_in), rot_out=int(rot_out), sign_in=sign_in)
     want_stream_bytes = (N // TILE) * (K // TILE) * 4 * words_per_stream(cc.V, cc.kS)
     streams_owned = False

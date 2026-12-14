@@ -88,7 +88,13 @@ WRITER_META_KEYS_10 = ("signature", "tensor_sha256", "weights_sha256")   # 1.0 f
 READER_META_KEYS = ("file_bytes",)   # added by the reader to HxFile.meta, never stored
 
 
-WRITE_SNAPSHOTS = ("0.2", "1.0")     # meta.snapshot values a writer records (absent = 0.1)
+WRITE_SNAPSHOTS = ("0.2", "1.0", "2.0-dev")     # meta.snapshot values a writer records (absent = 0.1)
+
+
+KNOWN_REQUIRED_FEATURES = frozenset({"fp32_scales"})
+
+
+OPTIONAL_MATRIX_KEYS = ("s_row_dtype",)
 
 
 PLAN_SIDECAR_FORMAT = "fitq-plan-sidecar/1"
@@ -336,12 +342,12 @@ class Names:
     @classmethod
     def of_meta(cls, meta) -> "Names":
         """the names of a file's meta (SPEC §4.2.3).
-        In FITQ 1.0 (meta.snapshot == '1.0'), meta.names is REQUIRED and always explicit (no implicit Qwen default).
+        In FITQ 1.0 / 2.0-dev (meta.snapshot in ('1.0', '2.0-dev')), meta.names is REQUIRED and always explicit.
         For legacy pre-1.0 headers (snapshot absent / '0.1' / '0.2'), absent meta.names falls back to NAMES_01."""
-        if isinstance(meta, dict) and meta.get("snapshot") == "1.0":
+        if isinstance(meta, dict) and meta.get("snapshot") in ("1.0", "2.0-dev"):
             if meta.get("names") is None:
                 raise HxFormatError(
-                    "meta.names: missing (FITQ 1.0 requires explicit meta.names with no implicit default; SPEC §4.2.3)"
+                    f"meta.names: missing (FITQ {meta.get('snapshot')} requires explicit meta.names with no implicit default; SPEC §4.2.3)"
                 )
             return cls.of(meta["names"])
         if not isinstance(meta, dict) or meta.get("names") is None:
@@ -639,14 +645,16 @@ def split_ring_words(n_steps: int, kS_c: int, f_bits: int) -> tuple[int, int]:
     if n_steps <= 0 or n_steps % 4:
         raise HxFormatError(f"split ring n_steps {n_steps}: must be a positive multiple of 4")
     W_c = -(-n_steps * kS_c // 32)
-    if f_bits == 2:
+    if f_bits == 1:
+        W_f = -(-n_steps // 8)
+    elif f_bits == 2:
         W_f = n_steps // 4
     elif f_bits == 3:
         W_f = -(-3 * n_steps // 8)
     elif f_bits == 4:
         W_f = n_steps // 2
     else:
-        raise HxFormatError(f"split ring f_bits {f_bits}: expected 2, 3 or 4")
+        raise HxFormatError(f"split ring f_bits {f_bits}: expected 1, 2, 3 or 4")
     return W_c, W_f
 
 
@@ -662,6 +670,21 @@ def pack_fine_words(f_pack: np.ndarray, f_bits: int, name: str) -> np.ndarray:
           | ((f_pack & np.uint32(0xF0)) << np.uint32(4))
           | ((f_pack & np.uint32(0xF00)) << np.uint32(8))
           | ((f_pack & np.uint32(0xF000)) << np.uint32(12))).astype(np.uint32)
+    if f_bits == 1:
+        ng, rem = divmod(n_steps, 8)
+        W_f = ng + (1 if rem else 0)
+        out = np.zeros((B, W_f), np.uint32)
+        if ng:
+            g = fw[:, :8 * ng].reshape(B, ng, 8)
+            acc = g[:, :, 0].copy()
+            for s in range(1, 8):
+                acc |= g[:, :, s] << np.uint32(s)
+            out[:, :ng] = acc
+        if rem:
+            assert rem == 4
+            h = fw[:, 8 * ng:]
+            out[:, ng] = h[:, 0] | (h[:, 1] << np.uint32(1)) | (h[:, 2] << np.uint32(2)) | (h[:, 3] << np.uint32(3))
+        return np.ascontiguousarray(out)
     if f_bits == 2:
         g = fw.reshape(B, n_steps // 4, 4)
         return np.ascontiguousarray(g[:, :, 0] | (g[:, :, 1] << np.uint32(2))
@@ -694,7 +717,22 @@ def unpack_fine_words(wf: np.ndarray, n_steps: int, f_bits: int, name: str) -> n
     """Planar fine uint32 [B, W_f] -> f_pack int64 [B, n_steps] (f0 | f1<<4 | f2<<8 | f3<<12)."""
     B = wf.shape[0]
     wf = np.asarray(wf, np.uint32)
-    if f_bits == 2:
+    if f_bits == 1:
+        ng, rem = divmod(n_steps, 8)
+        fw = np.empty((B, n_steps), np.uint32)
+        if ng:
+            g = wf[:, :ng]
+            fw[:, :8 * ng] = np.stack(
+                [(g >> np.uint32(s)) & np.uint32(0x01010101) for s in range(8)], axis=2
+            ).reshape(B, 8 * ng)
+        if rem:
+            assert rem == 4
+            u = wf[:, ng]
+            if np.any(u & np.uint32(0xF0F0F0F0)):
+                raise HxFormatError(f"{name}: non-zero fine pad bits in f_bits=1 half-group tail (SPEC §5.9)")
+            for s in range(4):
+                fw[:, 8 * ng + s] = (u >> np.uint32(s)) & np.uint32(0x01010101)
+    elif f_bits == 2:
         fw = np.stack([(wf >> np.uint32(2 * s)) & np.uint32(0x03030303) for s in range(4)], axis=2).reshape(B, n_steps)
     elif f_bits == 4:
         fw = np.stack([wf & np.uint32(0x0F0F0F0F), (wf >> np.uint32(4)) & np.uint32(0x0F0F0F0F)],
@@ -751,7 +789,20 @@ def check_and_pack_split_rings(name: str, st: torch.Tensor, L: int, kS_c: int, f
 def _unpack_fine_words_torch(wf: torch.Tensor, n_steps: int, f_bits: int, name: str) -> torch.Tensor:
     """Planar fine int64 (unsigned u32 values) [B, W_f] -> f_pack int64 [B, n_steps] on ``wf.device``."""
     B = wf.shape[0]
-    if f_bits == 2:
+    if f_bits == 1:
+        ng, rem = divmod(n_steps, 8)
+        fw = torch.empty((B, n_steps), dtype=torch.int64, device=wf.device)
+        if ng:
+            g = wf[:, :ng]
+            fw[:, :8 * ng] = torch.stack([(g >> s) & 0x01010101 for s in range(8)], dim=2).reshape(B, 8 * ng)
+        if rem:
+            assert rem == 4
+            u = wf[:, ng]
+            if bool((u & 0xF0F0F0F0).any()):
+                raise HxFormatError(f"{name}: non-zero fine pad bits in f_bits=1 half-group tail (SPEC §5.9)")
+            for s in range(4):
+                fw[:, 8 * ng + s] = (u >> s) & 0x01010101
+    elif f_bits == 2:
         fw = torch.stack([(wf >> (2 * s)) & 0x03030303 for s in range(4)], dim=2).reshape(B, n_steps)
     elif f_bits == 4:
         fw = torch.stack([wf & 0x0F0F0F0F, (wf >> 4) & 0x0F0F0F0F], dim=2).reshape(B, n_steps)
@@ -888,7 +939,8 @@ def part_sizes(e: dict) -> dict:
     kind, shape = e["kind"], e["shape"]
     if kind in MATRIX_KINDS:
         N, K = shape
-        d = {"s_row": 2 * N}
+        s_item = 4 if e.get("s_row_dtype") == "fp32" else 2
+        d = {"s_row": s_item * N}
         if kind == "packed":
             d["streams"] = (N // TILE) * (K // TILE) * 4 * words_per_stream(e["V"], e["kS"])
         elif kind == "plain8":
@@ -930,10 +982,16 @@ def _payload_end(sizes_by_name: dict) -> int:
 def record_fields(rec) -> tuple[str, dict]:
     """(name, the size-relevant header fields) of a record, from the record alone."""
     if isinstance(rec, PackedTensor):
-        return rec.name, dict(kind="packed", shape=list(rec.shape), V=int(rec.code["V"]), kS=int(rec.code["kS"]),
-                              rot_out=int(rec.rot_out))
+        f = dict(kind="packed", shape=list(rec.shape), V=int(rec.code["V"]), kS=int(rec.code["kS"]),
+                 rot_out=int(rec.rot_out))
+        if rec.s_row.dtype == torch.float32:
+            f["s_row_dtype"] = "fp32"
+        return rec.name, f
     if isinstance(rec, Plain8Tensor):
-        return rec.name, dict(kind="plain8", shape=list(rec.shape), rot_out=int(rec.rot_out))
+        f = dict(kind="plain8", shape=list(rec.shape), rot_out=int(rec.rot_out))
+        if rec.s_row.dtype == torch.float32:
+            f["s_row_dtype"] = "fp32"
+        return rec.name, f
     if isinstance(rec, Plain6Tensor):
         return rec.name, dict(kind="plain6", shape=list(rec.shape), rot_out=int(rec.rot_out))
     if isinstance(rec, TableRowsTensor):
@@ -988,9 +1046,11 @@ def _as_bytes(t: torch.Tensor) -> np.ndarray:
     return t.reshape(-1).view(torch.uint8).numpy() if t.numel() else np.zeros(0, np.uint8)
 
 
-def _check_scale(name: str, what: str, s: torch.Tensor, n: int):
-    if s.dtype != torch.float16:
-        raise HxFormatError(f"{name}: {what} must be fp16, got {s.dtype}")
+def _check_scale(name: str, what: str, s: torch.Tensor, n: int, *, allow_fp32: bool = False):
+    want_dtypes = (torch.float16, torch.float32) if allow_fp32 else (torch.float16,)
+    if s.dtype not in want_dtypes:
+        want_str = "fp16 or fp32" if allow_fp32 else "fp16"
+        raise HxFormatError(f"{name}: {what} must be {want_str}, got {s.dtype}")
     if tuple(s.shape) != (n,):
         raise HxFormatError(f"{name}: {what} shape {tuple(s.shape)}, expected ({n},)")
     bad = ~torch.isfinite(s) | (s == 0)
@@ -1066,25 +1126,56 @@ def _close_checks(entries: dict, meta, what: str, names: Names) -> None:
     check_source_files(meta, what)
 
 
+def check_required_features(meta: dict, what: str) -> list[str]:
+    """Validate meta.required_features (if present) and refuse any feature not supported by this reader."""
+    if "required_features" not in meta:
+        return []
+    rf = meta["required_features"]
+    if not (isinstance(rf, list) and all(isinstance(x, str) and x for x in rf) and rf == sorted(set(rf))):
+        raise HxFormatError(f"{what}: meta.required_features must be a sorted list of distinct non-empty strings, got {rf!r}")
+    unknown = [x for x in rf if x not in KNOWN_REQUIRED_FEATURES]
+    if unknown:
+        raise HxFormatError(
+            f"{what}: unsupported required_features {unknown} (this reader supports {sorted(KNOWN_REQUIRED_FEATURES)})"
+        )
+    if "optional_extensions" in meta and not isinstance(meta["optional_extensions"], dict):
+        raise HxFormatError(f"{what}: meta.optional_extensions must be a JSON object when present")
+    return rf
+
+
 def _check_snapshot(entries: dict, meta: dict, what: str) -> None:
-    """meta.snapshot is 0.1 (absent), 0.2 (legacy form) or 1.0 (the 1.0 header form), and a file holding a FITQ 0.2
-    code or kind records 0.2 or 1.0 (test-switch files of those codes aside: they record none and only a switched-on
-    reader reads them). A 1.0 meta holds no `stats` (the converter writes them to the STATS_NAME sidecar)."""
-    from fitq.format.codes import is_code_02, test_codes_on
+    """Validate meta.snapshot ('0.1' absent, '0.2', '1.0', or '2.0-dev'), code sets, required_features, and table rules."""
+    from fitq.format.codes import is_code_02, is_code_20, test_codes_on
     if "snapshot" in meta and meta["snapshot"] not in WRITE_SNAPSHOTS:
         raise HxFormatError(f"{what}: meta.snapshot {meta['snapshot']!r}: this writer writes {WRITE_SNAPSHOTS} "
                             f"(absent = 0.1)")
     snap = meta.get("snapshot", "0.1")
-    if snap == "1.0" and "stats" in meta:
-        raise HxFormatError(f"{what}: meta.stats is not in a 1.0 header: write it to the {STATS_NAME} sidecar "
+    rf = check_required_features(meta, what)
+    if snap in ("1.0", "2.0-dev") and "stats" in meta:
+        raise HxFormatError(f"{what}: meta.stats is not in a {snap} header: write it to the {STATS_NAME} sidecar "
                             f"(write_stats_sidecar) and list it in meta.source_files")
-    if snap == "1.0":
+    if snap in ("1.0", "2.0-dev"):
         retired = sorted({e["kind"] for e in entries.values() if e["kind"] in RETIRED_10})
         if retired:
-            raise HxFormatError(f"{what}: kinds {retired} are retired in FITQ 1.0 (use packed/plain8/int8row/packedrow/exact/signs)")
+            raise HxFormatError(f"{what}: kinds {retired} are retired in FITQ {snap} (use packed/plain8/int8row/packedrow/exact/signs)")
         bad_d = sorted(n for n, e in entries.items() if e["kind"] == "packedrow" and e["shape"][1] % 32 != 0)
         if bad_d:
             raise HxFormatError(f"{what}: packedrow tensor(s) {bad_d[:5]} have row width d not divisible by 32 (SPEC §5.6)")
+    fp32_recs = sorted(n for n, e in entries.items() if e.get("s_row_dtype") == "fp32")
+    codes20 = sorted({e["code"] for e in entries.values() if is_code_20(e.get("code"))})
+    codes10 = sorted({e["code"] for e in entries.values() if is_code_02(e.get("code"))})
+    if snap != "2.0-dev":
+        if codes20:
+            raise HxFormatError(f"{what}: codes {codes20} are FITQ 2.0-dev codes: the file must record meta.snapshot '2.0-dev'")
+        if fp32_recs:
+            raise HxFormatError(f"{what}: fp32 linear row scales ({fp32_recs[:3]}) require meta.snapshot '2.0-dev'")
+    else:
+        if codes10:
+            raise HxFormatError(f"{what}: FITQ 1.0 codes {codes10} cannot be written in a '2.0-dev' file (use fq0p5..fq6)")
+        if fp32_recs and "fp32_scales" not in rf:
+            raise HxFormatError(
+                f"{what}: fp32 linear row scales ({fp32_recs[:3]}) require 'fp32_scales' in meta.required_features"
+            )
     on = test_codes_on()
     late = sorted({e["code"] for e in entries.values() if is_code_02(e.get("code")) and e["code"] not in on})
     if late and snap == "0.1":
@@ -1111,7 +1202,7 @@ def _layout(entries: dict, sizes: dict, hashes: dict, meta: dict):
         tensors[name] = e
     m = dict(meta)
     m["tensor_sha256"] = {n: hashes[n] for n in sorted(hashes)}
-    if meta.get("snapshot") == "1.0":
+    if meta.get("snapshot") in ("1.0", "2.0-dev"):
         text = header10_text(m, tensors)
         sig = json.loads(text)["meta"]["signature"]
     else:

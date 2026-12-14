@@ -72,6 +72,10 @@ ARCH_KERNELS = {
         ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
     ),
 }
+# Optional / experimental kernels (built lazily on first use; kept out of FITQ 1.0 KERNELS contract).
+DEV_KERNELS = {
+    "fitq2_enc": ("enc/fitq2_viterbi.cu", []),
+}
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
 STAMP = "BUILT.json"
@@ -86,8 +90,12 @@ def sha(path: Path) -> str:
 
 
 def kernel_entry(name: str) -> tuple:
-    """(source, extra flags) of kernel `name` (KERNELS or ARCH_KERNELS)."""
-    return KERNELS[name] if name in KERNELS else ARCH_KERNELS[name][:2]
+    """(source, extra flags) of kernel `name` (KERNELS, ARCH_KERNELS, or DEV_KERNELS)."""
+    if name in KERNELS:
+        return KERNELS[name]
+    if name in DEV_KERNELS:
+        return DEV_KERNELS[name]
+    return ARCH_KERNELS[name][:2]
 
 
 def runtime_kernels() -> list[str]:

@@ -208,8 +208,12 @@ def main(argv=None):
                                                    or a.dense_only):
         raise SystemExit("cut checkpoint (TRIM.json): a whole run only (no --record-to / --round-from / --layers / "
                          "--with-ends / --dense-only)")
-    from fitq.format.codes import set_snapshot
+    from fitq.format.codes import parse_bits, set_snapshot
     set_snapshot(code_set_of(a))
+    try:
+        a.bits = parse_bits(a.bits, snapshot=code_set_of(a))
+    except ValueError as e:
+        raise SystemExit(f"--bits: {e}") from None
     from fitq.convert.enc import pmvit
     pmvit.TRUNC_RERUN = a.trunc_rerun
     if a.spot_every < 1:
@@ -276,25 +280,27 @@ def main(argv=None):
         raise SystemExit(f"--hout-labels {a.hout_labels}: must be >= 1")
     try:   # an --end / --effort the code does not have (e.g. --end widened with a constrained-only code)
         base_code = a.code or default_code(a.bits)
-        choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel)
+        choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel,
+                            starts=getattr(a, "starts", 1))
     except ValueError as e:
         raise SystemExit(f"--code / --bits / --effort / --end: {e}") from None
     if abs(float(choice.bits_per_weight) - float(a.bits)) > 1e-6:
         raise SystemExit(f"--code {choice.name} is a {choice.bits_per_weight}-bit code, --bits is {a.bits}")
     set_l1(a, choice)
-    mtp_choice = ends_choice("mtp", a.mtp, a.kernel)
+    mtp_choice = ends_choice("mtp", a.mtp, a.kernel, starts=getattr(a, "starts", 1))
     if a.mtp_code:   # --mtp packed4 with an explicit 4-bit code
         if a.mtp != "packed4":
             raise SystemExit("--mtp-code: only with --mtp packed4")
-        mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel)
+        mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel, starts=getattr(a, "starts", 1))
         if getattr(mtp_choice, "bits_per_weight", None) != 4:
             raise SystemExit(f"--mtp-code {a.mtp_code}: packed4 takes a 4-bit code")
     mtp_choice = None if mtp_choice in ("asshipped", "omit") else mtp_choice   # a CodeChoice: the drafting block packed
-    head_choice = ends_choice("head", a.head, a.kernel)
+    head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice
     if a.head == "plain6":
         raise SystemExit("--head plain6: plain6 is retired in FITQ 1.0; use t6")
-    a.table_choice, a.embedding_choice = ends_choice("table", a.table, a.kernel), ends_choice("embedding", a.embedding, a.kernel)
+    a.table_choice = ends_choice("table", a.table, a.kernel, starts=getattr(a, "starts", 1))
+    a.embedding_choice = ends_choice("embedding", a.embedding, a.kernel, starts=getattr(a, "starts", 1))
     for opt, c in (("table", a.table_choice), ("embedding", a.embedding_choice)):
         if c == "int6row":
             raise SystemExit(f"--{opt} int6row: int6row is retired in FITQ 1.0; use int8row or t6")
@@ -806,7 +812,8 @@ def main(argv=None):
                    role_choice=role_choice, width_choice=width_choice, protect=prot,
                    expert_stats=a.expert_stats, experts_twosided=effective_moe_experts(a) == "twosided",
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
-                   up_ridge=a.upstream_ridge, moe_keep=(0 if explicit_role_exp_effort else mk), settings=st)
+                   up_ridge=a.upstream_ridge, moe_keep=(0 if explicit_role_exp_effort else mk),
+                   fp32_scales=(a.format == "2.0-dev"), settings=st)
     from fitq.convert.quality import LayerQuality
     # the quality line follows the forward: opt-in (--layer-diag, --check-text, or --dense-only); off in a worker / recording
     layer_diag_on = bool(a.layer_diag or a.check_text is not None or a.dense_only)

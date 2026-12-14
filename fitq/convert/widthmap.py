@@ -45,12 +45,21 @@ from collections import Counter
 
 FORMAT = "qf-widthmap/1"
 # A coded width resolves via codes.default_code(w); 6 = plain6 (Plain6Quantizer), 8 = plain8.
-WIDTHS = ("2", "2.5", "3", "3.5", "4", "5", "6", "6p", "8", "exact", "asis")
-NAMED = ("t6", "t5", "t4")   # codes a map names by themselves (no width of their own: "6" stays plain6)
+WIDTHS = (
+    "0.5", "0.75", "1", "1.25", "1.5", "1.75",
+    "2", "2.5", "3", "3.5", "4", "4.5", "5", "6", "6p", "8", "exact", "asis",
+)
+NAMED = (
+    "t6", "t5", "t4",
+    "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
+    "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq6",
+)   # codes a map names by themselves
 # the old spellings are aliases (codes.PUBLIC_NAME): WIDTH_RX accepts both, width_choice canonicalises with code_name
-WIDTH_RX = re.compile(r"(?:(?:[2345]|[23]\.5|6p|t[456]|pdf[56]|sd_pair_famA24k8)(?::[^:\s]+)?|6|8|exact|asis)")   # fullmatch
+WIDTH_RX = re.compile(
+    r"(?:(?:0\.5|0\.75|1(?:\.(?:25|5|75))?|[2345]|(?:[234]\.5)|6p|t[456]|fq(?:0p5|0p75|1p25|1p5|1p75|[123456]|2p5|3p5|4p5)|pdf[56]|sd_pair_famA24k8)(?::[^:\s]+)?|6|8|exact|asis)"
+)   # fullmatch
 PLAIN = {"8": "plain8", "6": "plain6"}   # plain widths -> the choice sentinel the layer code stores them by
-MOE_KEEP_CODES = frozenset({"t3p5", "t4", "t5", "t6"})   # FITQ 1.0 split-trellis codes capped by --moe-keep on routed experts
+MOE_KEEP_CODES = frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq6"})   # split-trellis codes capped by --moe-keep on routed experts
 _RX: dict = {}
 
 
@@ -61,12 +70,12 @@ def apply_moe_keep(c, moe_keep: int):
     """Cap routed-expert beam keep for t3p5 / t4 / t5 / t6 when moe_keep > 0 and no explicit :EFFORT was pinned."""
     if not moe_keep or isinstance(c, str) or c.name not in MOE_KEEP_CODES or c.keep <= moe_keep:
         return c
-    key = (c.name, c.end, c.kernel, int(moe_keep))
+    key = (c.name, c.end, c.kernel, int(moe_keep), int(getattr(c, "starts", 1)))
     cached = _MOE_KEEP_CACHE.get(key)
     if cached is not None:
         return cached
     from fitq.format.codes import CodeChoice
-    out = CodeChoice(c.name, f"keep{moe_keep}", c.end, c.kernel)
+    out = CodeChoice(c.name, f"keep{moe_keep}", c.end, c.kernel, starts=getattr(c, "starts", 1))
     _MOE_KEEP_CACHE[key] = out
     return out
 
@@ -226,9 +235,12 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
     ws, _, effort = w.partition(":")
     if ws in ("5", "6p"):
         from fitq.format.codes import SNAPSHOT
-        if SNAPSHOT != "1.0":
-            raise SystemExit(f"--width-map: width {w} is FITQ 1.0 (convert --format 1.0); use t5 / t6 in 0.2")
-        ws = "t5" if ws == "5" else "t6"
+        if SNAPSHOT == "1.0":
+            ws = "t5" if ws == "5" else "t6"
+        elif SNAPSHOT == "2.0-dev":
+            ws = "fq5" if ws == "5" else "fq6"
+        else:
+            raise SystemExit(f"--width-map: width {w} is FITQ 1.0 / 2.0-dev; use t5 / t6 in 0.2")
     ws = code_name(ws)   # an old spelling is an alias of the registered (new) name
     if ws in NAMED:   # a code chosen by name (t6: not the meaning of width "6")
         try:
@@ -237,16 +249,17 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
             eff_use = effort or resolve_effort(ws, default_effort_override, fallback_default=True)
             if ws == choice.name and (not eff_use or eff_use == choice.effort):
                 return choice
-            return CodeChoice(ws, eff_use, end if ws == choice.name else None, kernel)
+            return CodeChoice(ws, eff_use, end if ws == choice.name else None, kernel,
+                              starts=getattr(choice, "starts", 1))
         except ValueError as e:
             raise SystemExit(f"--width-map: width {w}: {e}") from None
     b = float(ws)
     b = int(b) if b.is_integer() else b
     own = abs(float(b) - float(choice.bits_per_weight)) < 1e-6
-    dflt = default_code(b)   # this process's snapshot (0.1: 3 / 4; 0.2: 2 / 2.5 / 3 / 4)
+    dflt = default_code(b)   # this process's snapshot (1.0: 2..6; 2.0-dev: 0.5..6)
     test = None if own or dflt else test_code_for_bits(b)
     if not own and not dflt and test is None:
-        raise SystemExit(f"--width-map: width {w}: no {ws}-bit code in this format (needs format 0.2)")
+        raise SystemExit(f"--width-map: width {w}: no {ws}-bit code in this format")
     name = choice.name if own else test or dflt
     if effort:
         if not effort_ok(name, effort):   # 0.2: 1x / Nx (the effort table), keep<N>; spec efforts; e labels
@@ -254,7 +267,8 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
     eff_use = effort or resolve_effort(name, default_effort_override, fallback_default=True)
     if own and (not eff_use or eff_use == choice.effort):
         return choice
-    return CodeChoice(name, eff_use, end if name == choice.name else None, kernel)
+    return CodeChoice(name, eff_use, end if name == choice.name else None, kernel,
+                      starts=getattr(choice, "starts", 1))
 
 
 def label(c) -> str:

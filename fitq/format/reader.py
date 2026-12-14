@@ -31,6 +31,7 @@ from fitq.format.header import (
     KINDS_02,
     MATRIX_KINDS,
     NAMES_01,
+    OPTIONAL_MATRIX_KEYS,
     PREFIX_BYTES,
     READER_META_KEYS,
     RETIRED_10,
@@ -61,6 +62,7 @@ from fitq.format.header import (
     calc_size,
     canonical_json,
     check_partial,
+    check_required_features,
     check_source_files,
     check_stored_unit,
     code_choice,
@@ -130,10 +132,14 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
     if kind not in KIND_KEYS or (not legacy and kind in RETIRED_10):
         raise HxUnknownRecord(name, "kind", f"unknown or retired kind {kind!r}")
     want = set(COMMON_KEYS) | set(KIND_KEYS[kind])
+    opt = set(OPTIONAL_MATRIX_KEYS) if (kind in MATRIX_KINDS and snapshot == "2.0-dev") else set()
     if not want <= set(e):
         raise HxFormatError(f"{name}: keys {sorted(e)}, kind {kind} has exactly {sorted(want)}")
-    if set(e) != want:
-        raise HxUnknownRecord(name, sorted(set(e) - want)[0], f"key not defined for kind {kind}")
+    extra = set(e) - want
+    if extra - opt:
+        raise HxUnknownRecord(name, sorted(extra - opt)[0], f"key not defined for kind {kind}")
+    if "s_row_dtype" in e and e["s_row_dtype"] != "fp32":
+        raise HxFormatError(f"{name}: s_row_dtype {e['s_row_dtype']!r} must be 'fp32' when present")
     if "code" in e and not known_code(e["code"]):
         raise HxUnknownRecord(name, "code", removed_message(e["code"]) if e["code"] in REMOVED_CODES
                               else f"unknown code type {e['code']!r}")
@@ -184,6 +190,13 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
         if not legacy and kind == "packedrow":
             if e["shape"][1] % 32:
                 raise HxFormatError(f"{name}: packedrow shape {e['shape']}: row width d must be a multiple of 32 (SPEC §5.6)")
+            if e["V"] == 16 and e["shape"][1] < 64:
+                raise HxFormatError(f"{name}: packedrow shape {e['shape']}: V=16 codes require row width d >= 64")
+            _, tail_r = pieces(e["shape"][1])
+            if tail_r and (tail_r // e["V"]) * cc.pm.kS_c < e["L"]:
+                raise HxFormatError(
+                    f"{name}: packedrow tail of {tail_r} values has {(tail_r // e['V']) * cc.pm.kS_c} coarse bits < L={e['L']}"
+                )
         elif kind != "int8row" and e["shape"][1] % 16:
             raise HxFormatError(f"{name}: {kind} shape {e['shape']} must be [R, d] (d a multiple of 16)")
     if kind == "signs":
@@ -261,8 +274,9 @@ class HxFile:
         self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
         self.tensors = tensors = hdr["tensors"]
         from fitq.format.codes import is_legacy, snapshot_of
+        check_required_features(hdr["meta"], what)
         self.legacy = is_legacy(hdr["meta"])   # the header form; the snapshot value itself is information
-        self.snapshot = snapshot_of(hdr["meta"])   # the code set: 0.1 (no key / "0.1") or 0.2 (0.2 and 1.0 files)
+        self.snapshot = snapshot_of(hdr["meta"])   # the code set: 0.1/0.2, 1.0, or 2.0-dev
         needed = (lambda n, e: True) if need is None else need if callable(need) else (lambda n, e, s=set(need): n in s)
         self.skipped: dict = {}
         for name in tensors:
@@ -368,7 +382,8 @@ class HxFile:
             if name in self.skipped:
                 continue
             if e["kind"] in MATRIX_KINDS:
-                _check_scale(name, "s_row", self._fp16(name, "s_row"), e["shape"][0])
+                is_f32 = e.get("s_row_dtype") == "fp32"
+                _check_scale(name, "s_row", self._s_row(name), e["shape"][0], allow_fp32=is_f32)
                 if e["rot_out"] > 1:
                     unpack_signs(self._raw(name, "out_signs"), e["shape"][0], f"{name}.out_signs")
             elif e["kind"] in TABLE_KINDS:
@@ -393,6 +408,8 @@ class HxFile:
                             if cc.pm.f_bits == 3 and (n_st % 8 == 4):
                                 u0, u1 = arr[:, rw - 2], arr[:, rw - 1]
                                 fbad = int(np.count_nonzero((u0 | u1) & np.uint32(0xC0C0C0C0)))
+                            elif cc.pm.f_bits == 1 and (n_st % 8 == 4):
+                                fbad = int(np.count_nonzero(arr[:, rw - 1] & np.uint32(0xF0F0F0F0)))
                             del arr
                             if bad or fbad:
                                 raise HxFormatError(f"{what}: {name}: {bad + fbad} row(s) with non-zero pad bits after the "
@@ -455,6 +472,13 @@ class HxFile:
 
     def _fp16(self, name: str, part: str) -> torch.Tensor:
         return torch.from_numpy(self._raw(name, part).view("<f2"))
+
+    def _fp32(self, name: str, part: str) -> torch.Tensor:
+        return torch.from_numpy(self._raw(name, part).view("<f4"))
+
+    def _s_row(self, name: str) -> torch.Tensor:
+        e = self.entry(name)
+        return self._fp32(name, "s_row") if e.get("s_row_dtype") == "fp32" else self._fp16(name, "s_row")
 
     def signs(self, key: str) -> torch.Tensor:
         """bool [n] (True = multiply by -1) of a stored sign vector."""
@@ -563,7 +587,7 @@ class HxFile:
         if e["kind"] not in MATRIX_KINDS:
             raise KeyError(f"{name!r} is a {e['kind']} tensor, not packed / plain")
         d = {k: v for k, v in e.items() if k != "parts"}
-        d["s_row"] = self._fp16(name, "s_row")
+        d["s_row"] = self._s_row(name)
         d["in_signs"] = self.signs(e["sign_in"]) if e["sign_in"] is not None else None
         d["out_signs"] = unpack_signs(self._raw(name, "out_signs"), e["shape"][0], name) if e["rot_out"] > 1 \
             else None
@@ -609,19 +633,19 @@ class HxFile:
         e = self.entry(name)
         dev = torch.device(device) if device is not None else None
         if e["kind"] == "packed":
-            s_row = self._fp16(name, "s_row")
+            s_row = self._s_row(name)
             if dev is not None and dev.type != "cpu":
                 s_row = s_row.to(dev)
             return dequant_packed(self.qvalues(name, device=dev), e["centre"], e["unit"], s_row)
         if e["kind"] == "plain8":
             u = self.u8(name)
-            s_row = self._fp16(name, "s_row")
+            s_row = self._s_row(name)
             if dev is not None and dev.type != "cpu":
                 u, s_row = u.to(dev), s_row.to(dev)
             return dequant_u8(u, s_row)
         if e["kind"] == "plain6":
             u = self.u6(name)
-            s_row = self._fp16(name, "s_row")
+            s_row = self._s_row(name)
             if dev is not None and dev.type != "cpu":
                 u, s_row = u.to(dev), s_row.to(dev)
             return dequant_u8(u, s_row, 32)

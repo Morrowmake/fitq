@@ -68,8 +68,9 @@ class Plain8Quantizer(Quantizer):
     row_separable = True
     kind = "plain8"
 
-    def __init__(self, tensor_name: str = "?"):
+    def __init__(self, tensor_name: str = "?", *, fp32_scales: bool = False):
         self.tensor_name = tensor_name
+        self.fp32_scales = bool(fp32_scales)
         self.k, self.minq, self.maxq = 8, 1, 255
         self.headroom_q = 127.0
         self.last_u = None
@@ -82,11 +83,12 @@ class Plain8Quantizer(Quantizer):
         if not bool(torch.isfinite(Wg).all()):
             raise HessianError(f"{self.tensor_name}: non-finite values in {self.kind} fit_group input")
         amax = Wg.abs().amax(1, keepdim=True)
-        s = fp16_round(amax / self.headroom_q)
+        s = (amax / self.headroom_q).float() if self.fp32_scales else fp16_round(amax / self.headroom_q)
         s = torch.where(s == 0, torch.full_like(s, SCALE_FLOOR), s)
         bad = ~torch.isfinite(s) | (s <= 0)
         if bool(bad.any()):
-            raise ValueError(f"{self.tensor_name}: plain 8-bit row scale not representable in fp16 for "
+            dt_name = "fp32" if self.fp32_scales else "fp16"
+            raise ValueError(f"{self.tensor_name}: plain 8-bit row scale not representable in {dt_name} for "
                              f"{int(bad.sum())} row(s) (overflow or non-finite rows)")
         self.s = s
         self.z = torch.full_like(s, 128.0)
@@ -126,7 +128,8 @@ class Plain8Quantizer(Quantizer):
         den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
         s_old = self.s.to(device=W.device, dtype=torch.float32)
         valid = (den > 0) & (num > 0)
-        s_cand = fp16_round(torch.where(valid, (num / den.clamp_min(1e-30)).float(), s_old))
+        raw_cand = torch.where(valid, (num / den.clamp_min(1e-30)).float(), s_old)
+        s_cand = raw_cand if self.fp32_scales else fp16_round(raw_cand)
         ok = valid & torch.isfinite(s_cand) & (s_cand > 0)
         # Factored delta weighted MSE(s_cand) - MSE(s_old) in fp64 (no catastrophic cancellation):
         # (s_cand - s_old) * ((s_cand + s_old) * den - 2 * num) <= 0
@@ -138,7 +141,7 @@ class Plain8Quantizer(Quantizer):
         return s_refit * q
 
     def bits(self, n_out, n_in):
-        return BitCount(n_out * n_in * 8, n_out * 16)
+        return BitCount(n_out * n_in * 8, n_out * (32 if self.fp32_scales else 16))
 
     def describe(self) -> dict:
         return dict(kind="plain8", scale="fp16 refit (q H w)/(q H q) per row", centre=128)

@@ -64,10 +64,15 @@ def rows_refusal(d: int, choice) -> str | None:
         return None if d > 0 and d % 16 == 0 else f"row length d = {d}: int6row needs a positive multiple of 16"
     if d <= 0 or d % 32:
         return f"row length d = {d}: {getattr(choice, 'name', choice)} packedrow needs a positive multiple of 32 (SPEC §5.6)"
+    V = choice.V
+    if V == 16 and d < 64:
+        return f"row length d = {d}: V=16 code {choice.name} packedrow requires d >= 64"
     r = d % PIECE
     if not r:
         return None
-    V = choice.V
+    if (r // V) * choice.pm.kS_c < choice.L:
+        return (f"{choice.name} cannot encode a tail ring of {r} values ({(r // V) * choice.pm.kS_c} coarse bits < "
+                f"state length L={choice.L})")
     if (r // V // 2) % choice.phases:
         return (f"{choice.name} cannot encode a tail ring of {r} values ({r // V} steps): half a ring must keep the "
                 f"step phase (period {choice.phases}), so d mod 256 must be a multiple of {2 * V * choice.phases}")

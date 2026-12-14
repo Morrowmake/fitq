@@ -151,9 +151,10 @@ class _TileTrellisQuantizer(Quantizer):
     group = "row"
     row_separable = True
 
-    def __init__(self, tensor_name: str = "?"):
+    def __init__(self, tensor_name: str = "?", *, fp32_scales: bool = False):
         self.code = None
         self.tensor_name = tensor_name
+        self.fp32_scales = bool(fp32_scales)
         self.last_states = None
         self.last_diff = None
 
@@ -198,7 +199,7 @@ class _TileTrellisQuantizer(Quantizer):
         from fitq.format.tables import SCALE_FLOOR
 
         rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
-        s_raw = fp16_round(rms)
+        s_raw = rms.float() if self.fp32_scales else fp16_round(rms)
         nz = (Wg != 0).any(dim=1, keepdim=True)
         floored_nz = (s_raw == 0) & nz
         s = torch.where(s_raw == 0, torch.full_like(s_raw, SCALE_FLOOR), s_raw)
@@ -486,5 +487,5 @@ class _TileTrellisQuantizer(Quantizer):
         return res
 
     def bits(self, n_out, n_in):
-        """Stored bits: the streams (kS bits per step) + one fp16 scale per row (signs are counted by the caller)."""
-        return BitCount(n_out * n_in * self.code.kS // self.code.V, 16 * n_out)
+        """Stored bits: the streams (kS bits per step) + one fp16 or fp32 scale per row."""
+        return BitCount(n_out * n_in * self.code.kS // self.code.V, (32 if self.fp32_scales else 16) * n_out)

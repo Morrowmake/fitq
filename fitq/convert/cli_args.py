@@ -40,21 +40,21 @@ MOE_KEEP_10 = 512   # default routed-expert beam keep for t3p5/t4/t5/t6 in FITQ 
 
 
 def effective_moe_keep(a) -> int:
-    """Resolved --moe-keep for this run: explicit CLI value if given (>= 0; 0 = off), else 512 in FITQ 1.0 and 0 in 0.1/0.2."""
+    """Resolved --moe-keep for this run: explicit CLI value if given (>= 0; 0 = off), else 512 in FITQ 1.0/2.0-dev and 0 in 0.1/0.2."""
     v = getattr(a, "moe_keep", None)
     if v is not None:
         if v < 0:
             raise SystemExit(f"--moe-keep {v}: must be >= 0 (0 = off / full spec keep)")
         return int(v)
-    return MOE_KEEP_10 if getattr(a, "format", "0.1") == "1.0" else 0
+    return MOE_KEEP_10 if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else 0
 
 
 def effective_moe_experts(a) -> str:
-    """Resolved --moe-experts: explicit CLI value if given, else 'onesided' in FITQ 1.0 and 'twosided' in legacy formats."""
+    """Resolved --moe-experts: explicit CLI value if given, else 'onesided' in FITQ 1.0/2.0-dev and 'twosided' in legacy formats."""
     v = getattr(a, "moe_experts", None)
     if v is not None:
         return v
-    return "onesided" if getattr(a, "format", "0.1") == "1.0" else "twosided"
+    return "onesided" if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else "twosided"
 
 
 def effective_hout_experts(a) -> str:
@@ -104,10 +104,10 @@ GPTQ_V2_KEYS = frozenset({"upstream_lambda", "upstream_rho", "upstream_stages"})
 
 
 def _bits_arg(raw: str) -> int | float:
-    """Parse --bits for argparse: accepts FITQ 1.0 trellis widths (2, 2.5, 3, 3.5, 4, 5, 6), normalizing integers."""
+    """Parse --bits for argparse: accepts FITQ 1.0 (2..6) and 2.0-dev (0.5..6) widths; snapshot is enforced in driver."""
     from fitq.format.codes import parse_bits
     try:
-        return parse_bits(raw)
+        return parse_bits(raw, snapshot="2.0-dev")
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 
@@ -154,10 +154,11 @@ def parser():
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--code", default=None,
                    help="FITQ trellis code for --bits (default: t2 / t2p5 / t3 / t3p5 / t4 / t5 / t6)")
-    p.add_argument("--format", default="1.0", choices=["1.0"],
-                   help="FITQ container format snapshot (default: 1.0): unified header (meta.snapshot 1.0, "
-                        "weights_sha256, stored-byte signature, stats in fitq_stats.json beside model.fitq) with all "
-                        "7 canonical trellis codes (t2..t6)")
+    p.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
+                   help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 "
+                        "codebooks, FP32 linear row scales, and explicit meta.required_features)")
+    p.add_argument("--starts", type=int, default=1, choices=[1, 2, 4],
+                   help="cyclic tail-biting multi-start count for FITQ 2.0-dev codes (1 = standard, 2 or 4 = multi-start)")
     p.add_argument("--allow-lowbit", action="store_true",
                    help="allow more than 1e9 weights at 2 / 2.5 bits in a single run")
     p.add_argument("--effort", default=DEFAULTS["effort"],
@@ -470,7 +471,7 @@ def code_set_of(a) -> str:
 
 
 def kind_defaults(a, st, argv) -> None:
-    if code_set_of(a) not in ("0.2", "1.0"):
+    if code_set_of(a) not in ("0.2", "1.0", "2.0-dev"):
         return
     dests = {x.dest: x.option_strings for x in parser()._actions if x.option_strings}
     given = set(sys.argv[1:] if argv is None else argv)
@@ -540,7 +541,9 @@ def recipe_of(a, choice, st=None) -> dict:
     dev = {}
     if getattr(a, "single_node", False):
         dev["single_node"] = True
-    if getattr(a, "format", "0.1") != "0.1":   # recorded only for 0.2/1.0 files (0.1 files keep their recipe keys)
+    if getattr(a, "starts", 1) != 1:
+        r["starts"] = dev["starts"] = int(a.starts)
+    if getattr(a, "format", "0.1") != "0.1":   # recorded only for 0.2/1.0/2.0-dev files
         r["format"] = dev["format"] = a.format
     for k, v in defaults.items():
         if v is not None and getattr(a, k) != v and k not in CHUNKING:   # chunking: recorded, never a deviation
@@ -548,10 +551,10 @@ def recipe_of(a, choice, st=None) -> dict:
     if a.code is not None and canonical_value(a.code) != choice.name:
         dev["code"] = choice.name
     from fitq.format.codes import code_info, default_code, default_effort, load_spec
-    if choice.name != default_code(a.bits):
-        dev["code"] = choice.name
     cs = code_set_of(a)
-    want = (default_effort(choice.name, cs) if cs in ("0.2", "1.0")
+    if choice.name != default_code(a.bits, cs):
+        dev["code"] = choice.name
+    want = (default_effort(choice.name, cs) if cs in ("0.2", "1.0", "2.0-dev")
             else load_spec(choice.name, cs).DEFAULT_EFFORT)
     if choice.effort != want:
         dev["effort"] = choice.effort
@@ -574,14 +577,14 @@ def recipe_of(a, choice, st=None) -> dict:
     if a.hout_sums != "ieee":      # recorded only when not today's statistics arithmetic
         r["hout_sums"] = dev["hout_sums"] = a.hout_sums
     me = effective_moe_experts(a)
-    me_default = "onesided" if getattr(a, "format", "0.1") == "1.0" else "twosided"
-    if getattr(a, "format", "0.1") == "1.0" or me != "twosided":
+    me_default = "onesided" if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else "twosided"
+    if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") or me != "twosided":
         r["moe_experts"] = me
     if me != me_default:
         dev["moe_experts"] = me
     mk = effective_moe_keep(a)
-    mk_default = MOE_KEEP_10 if getattr(a, "format", "0.1") == "1.0" else 0
-    if getattr(a, "format", "0.1") == "1.0" or mk != 0:
+    mk_default = MOE_KEEP_10 if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else 0
+    if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") or mk != 0:
         r["moe_keep"] = mk
     if mk != mk_default:
         dev["moe_keep"] = mk
@@ -624,9 +627,9 @@ def role_code_table(specs: list, st=None, default_effort_override: str | None = 
         if role in out:
             raise SystemExit(f"--role-code: role {role} given twice")
         if val == "asis":
-            if codes.SNAPSHOT == "1.0":
-                raise SystemExit(f"--role-code {s!r}: asis (nvfp4 / mxfp8) is retired in FITQ 1.0 (0.2 only); "
-                                 f"encode to FITQ 1.0 trellis / plain8")
+            if codes.SNAPSHOT in ("1.0", "2.0-dev"):
+                raise SystemExit(f"--role-code {s!r}: asis (nvfp4 / mxfp8) is retired in FITQ {codes.SNAPSHOT} (0.2 only); "
+                                 f"encode to FITQ trellis / plain8")
             if role != "experts" or codes.SNAPSHOT != "0.2":
                 raise SystemExit(f"--role-code {s!r}: asis (keep as released, nvfp4 / mxfp8) is for the routed experts "
                                  f"of a block-scaled source, FITQ 0.2 (--format 0.2)")
@@ -635,11 +638,11 @@ def role_code_table(specs: list, st=None, default_effort_override: str | None = 
         if val in ("plain8", "plain6", "exact"):
             if role == "experts" and val == "exact":
                 raise SystemExit("--role-code experts=exact: the routed experts are packed / plain 6 / plain 8")
-            if role == "experts" and codes.SNAPSHOT not in ("0.2", "1.0"):
+            if role == "experts" and codes.SNAPSHOT not in ("0.2", "1.0", "2.0-dev"):
                 raise SystemExit(f"--role-code experts={val}: plain routed experts are FITQ 0.2 (--format 0.2)")
             if val == "plain6" and codes.SNAPSHOT != "0.2":
-                if codes.SNAPSHOT == "1.0":
-                    raise SystemExit(f"--role-code {s!r}: plain6 is retired in FITQ 1.0 (0.2 only); use t6")
+                if codes.SNAPSHOT in ("1.0", "2.0-dev"):
+                    raise SystemExit(f"--role-code {s!r}: plain6 is retired in FITQ {codes.SNAPSHOT} (0.2 only)")
                 raise SystemExit(f"--role-code {s!r}: plain6 is FITQ 0.2 (--format 0.2)")
             out[role] = val
             continue
@@ -671,7 +674,8 @@ def role_choices(a, choice, st=None) -> dict:
             out[role] = choice
             continue
         try:
-            out[role] = CodeChoice(code, effort, a.end if code == choice.name else None, a.kernel)
+            out[role] = CodeChoice(code, effort, a.end if code == choice.name else None, a.kernel,
+                                   starts=getattr(a, "starts", 1))
         except ValueError as e:
             raise SystemExit(f"--role-code {role}={v}: {e}") from None
     return out
@@ -687,26 +691,25 @@ def ends_value(opt: str):
     code name of any snapshot (the snapshot and the effort are checked by ends_choice once --format is known); anything
     else is refused at parse time (e.g. the retired `--mtp exact`)."""
     def check(value: str) -> str:
-        from fitq.format.codes import CODES, CODES_02, PUBLIC_NAME, TEST_CODES
-        if value in END_NAMED[opt] or value.partition(":")[0] in {**CODES, **CODES_02, **PUBLIC_NAME, **TEST_CODES}:
+        from fitq.format.codes import ALL_CODES, CODES_02, PUBLIC_NAME, TEST_CODES
+        if value in END_NAMED[opt] or value.partition(":")[0] in {**ALL_CODES, **CODES_02, **PUBLIC_NAME, **TEST_CODES}:
             return value
         raise argparse.ArgumentTypeError(f"{value!r}: one of {list(END_NAMED[opt])} or CODE[:EFFORT]")
     return check
 
 
-def ends_choice(opt: str, value: str, kernel: str = "auto"):
+def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
     """--mtp / --head / --table / --embedding value -> one of END_NAMED[opt], or the CodeChoice of packed4 /
-    packed4row (the run's 4-bit code, codes.default_code(4), i.e. t4 in FITQ 1.0) or of
-    CODE[:EFFORT]; an unknown name, code or effort: SystemExit."""
+    packed4row (the run's 4-bit code, codes.default_code(4)) or of CODE[:EFFORT]; an unknown name, code or effort: SystemExit."""
     from fitq.format.codes import CodeChoice, default_code
     if value not in END_NAMED[opt]:
         code, _, effort = value.partition(":")
         try:
-            return CodeChoice(code, effort or None, None, kernel)
+            return CodeChoice(code, effort or None, None, kernel, starts=starts)
         except ValueError as e:
             raise SystemExit(f"--{opt} {value!r}: {e} (or one of {list(END_NAMED[opt])})") from None
     if value in ("packed4", "packed4row"):
-        return CodeChoice(default_code(4), None, None, "auto" if opt == "table" else kernel)
+        return CodeChoice(default_code(4), None, None, "auto" if opt == "table" else kernel, starts=starts)
     return value
 
 

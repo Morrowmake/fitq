@@ -352,13 +352,16 @@ class PMCode:
     V = 4
 
     def __init__(self, L, kS, C0, C1, XR, em, x17, centre, unit, keep, name="pm", esh=0, xre=0, oadd=0, oam=M32, V=4,
-                 end="constrained", kernel="auto"):
+                 end="constrained", kernel="auto", starts=1):
         self.L, self.kS, self.C0, self.C1, self.XR, self.em, self.x17 = int(L), int(kS), C0, C1, int(XR), em, int(x17)
         self.esh, self.xre, self.oadd, self.oam = int(esh), int(xre), int(oadd), int(oam)   # odd addend ((s>>oadd)&oam)*C0
         self.fields = None   # field-sum kinds (Climb4 K4) archived
         self.fv = torch.tensor([], dtype=torch.int64)
         self.is_split = False
         self.split = None
+        self.is_fitq2 = False
+        self.fitq2 = None
+        self.starts = int(starts)
         self.kS_c = self.kS
         self.f_bits = 0
         self.is_q2 = 0
@@ -377,7 +380,7 @@ class PMCode:
         self.xpad = float((torch.tensor(float(self.pad)) - torch.tensor(self.centre)) * torch.tensor(self.unit))
         if (self.x17 & 0xFF) in (4, 7):
             self.x17 = (self.x17 & ~0xFF00) | (self.pad << 8)
-        assert self.V == 4 or (self.x17 & 0xFF) in (4, 7), "V < 4 only for the nibble-sum modes 4 / 7"
+        assert self.V == 4 or (self.x17 & 0xFF) in (4, 7, 9), "V != 4 only for nibble-sum (4/7) or FITQ 2.0-dev (9)"
         self.k = self.kS / self.V
         self.LG = self.L - self.kS
         self.maskL = (1 << self.L) - 1
@@ -393,17 +396,22 @@ class PMCode:
 
     @property
     def phases(self) -> int:
-        """Step phase period of the value function: 4 for modes 5 / 8 (split-trellis), else 2."""
+        """Step phase period of the value function: 4 for modes 5 / 8 / 9, else 2."""
 
-        return 4 if self.mode in (5, 8) else 2
+        return 4 if self.mode in (5, 8, 9) else 2
 
     @classmethod
-    def from_spec(cls, spec, rate, keep, unit, centre, end="constrained", kernel="auto"):
-        """Load a FITQ 1.0 code from spec.SPLIT[rate] (mode 8: t3p5 / t4 / t5 / t6) or spec.ES5[rate]
-        (mode 5: t2 / t2p5 / t3). `keep`, `unit` and `centre` come from fitq.format.codes."""
+    def from_spec(cls, spec, rate, keep, unit, centre, end="constrained", kernel="auto", starts=1):
+        """Load a FITQ 1.0 or FITQ 2.0-dev code from spec.SPLIT[rate] (mode 8), spec.FITQ2[rate] (mode 9), or
+        spec.ES5[rate] (mode 5). `keep`, `unit` and `centre` come from fitq.format.codes."""
         name = getattr(spec, "NAME", "pm")
         rate = float(rate)
-        if hasattr(spec, "SPLIT") and rate in spec.SPLIT:   # FITQ 1.0 Option-2 unified V=4 split-trellis (mode 8, pmsplit.cu)
+        starts = int(starts)
+        if starts not in (1, 2, 4):
+            raise ValueError(f"{name}: starts must be 1, 2, or 4, got {starts!r}")
+        # FITQ 1.0 Option-2 unified V=4 split-trellis (mode 8, pmsplit.cu / fused CUDA kernels).
+        # Also used for FITQ 2.0-dev fq3p5 / fq4 / fq5 when starts == 1 for zero-overhead fused kernel speed.
+        if starts == 1 and hasattr(spec, "SPLIT") and rate in spec.SPLIT:
             h = spec.SPLIT[rate]
             L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
             is_q2, sc, delta = int(h["is_q2"]), int(h["sc"]), int(h["delta"])
@@ -414,7 +422,7 @@ class PMCode:
             if len(K0) != 4 or len(K1) != 4 or is_q2 not in (0, 1):
                 raise ValueError(f"{name}: invalid SPLIT constants/kind {h!r}")
             code = cls(L, kS, K0[0], K1[0], 0, 0, 8, centre, unit, keep, name=f"{name}_k{rate:g}", V=V, end=end,
-                       kernel=kernel)
+                       kernel=kernel, starts=starts)
             code.is_split = True
             code.kS_c, code.f_bits, code.is_q2, code.sc, code.delta = kS_c, f_bits, is_q2, sc, delta
             code.LG = L - kS_c
@@ -423,6 +431,36 @@ class PMCode:
             code.split = dict(L=L, kS_c=kS_c, f_bits=f_bits, is_q2=is_q2, sc=sc, delta=delta, K0=K0, K1=K1)
             code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
             return code
+        if hasattr(spec, "FITQ2") and rate in spec.FITQ2:   # FITQ 2.0-dev unified u8 trellis (mode 9, hx_fitq2)
+            h = spec.FITQ2[rate]
+            L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
+            sc, delta, max_c, mode_id = int(h["sc"]), int(h["delta"]), int(h["max_c"]), int(h["mode_id"])
+            coarse_kind = str(h["coarse_kind"])
+            K0 = [int(x) & M32 for x in h["K0"]]
+            K1 = [int(x) & M32 for x in h["K1"]]
+            if V not in (4, 8, 16) or kS != kS_c + V * f_bits or f_bits not in (0, 1, 2, 3, 4) or not (1 <= kS_c <= 12):
+                raise ValueError(f"{name}: invalid FITQ2 geometry {h!r}")
+            if f_bits > 0 and V != 4:
+                raise ValueError(f"{name}: FITQ2 fine bits require V == 4 (got V={V}, f_bits={f_bits})")
+            if len(K0) != 4 or len(K1) != 4:
+                raise ValueError(f"{name}: invalid FITQ2 constants {h!r}")
+            code = cls(L, kS, K0[0], K1[0], 0, 0, 9, centre, unit, keep, name=f"{name}_k{rate:g}", V=V, end=end,
+                       kernel=kernel, starts=starts)
+            code.is_fitq2 = True
+            code.is_split = (f_bits > 0)
+            code.kS_c, code.f_bits, code.sc, code.delta = kS_c, f_bits, sc, delta
+            code.is_q2 = 1 if coarse_kind == "Q2" else 0
+            code.LG = L - kS_c
+            code.maskG = (1 << code.LG) - 1
+            code.free_ok = False
+            code.fitq2 = dict(
+                coarse_kind=coarse_kind, mode_id=mode_id, L=L, kS_c=kS_c, f_bits=f_bits,
+                sc=sc, delta=delta, max_c=max_c, K0=K0, K1=K1,
+            )
+            code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
+            return code
+        if starts != 1:
+            raise ValueError(f"{name}: cyclic multi-start (starts={starts}) requires a FITQ 2.0-dev spec")
         if hasattr(spec, "NIB4") and rate in spec.NIB4:
             h = spec.NIB4[rate]
             ysel, nbm = int(h["YSEL"]), int(h["NBM"])
@@ -576,6 +614,8 @@ class PMCode:
     def pass_kernel(self, K=None, *, device: torch.device | None = None) -> str:
         """Kernel of a constrained / pass-1 beam pass at keep K."""
         K = K or self.keep
+        if self.is_fitq2:
+            return "fitq2"
         if self.is_split:
             return "pmsplit_ref" if self.kernel == "generic" else "pmsplit"
         if self.kernel == "generic" or not (self.fast32_ok(device) and K <= self.fast32_max(device)):
@@ -678,6 +718,7 @@ class PMCode:
         return (
             Q2_FUSED_KERNEL
             and self.is_split
+            and not self.is_fitq2
             and self.kernel != "generic"
             and self.end == "constrained"
             and bool(self.is_q2)
@@ -710,7 +751,7 @@ class PMCode:
         (`kernel_plan`) stays 'pmsplit': same states, and rare edge tiles resolve on-stream via exact retry."""
         K = K or self.keep
         n = X.shape[1]
-        if not (SM12X_KERNEL and self.is_split and self.kernel != "generic" and self.end == "constrained"
+        if not (SM12X_KERNEL and self.is_split and not self.is_fitq2 and self.kernel != "generic" and self.end == "constrained"
                 and not self.is_q2 and self.L == 32 and self.kS_c == 8 and SM12X_MIN_K <= K <= 2048
                 and 8 <= n <= 64 and n % 8 == 0 and X.is_cuda):
             return False
@@ -1154,6 +1195,8 @@ class PMCode:
 
     def _remote_eligible(self, X, keep=None) -> bool:
         """True when opt-in remote worker offload is configured and eligible for this call."""
+        if self.is_fitq2:
+            return False
         if (
             X.shape[0] < 32
             or not (X.is_mps or X.is_cuda)
@@ -1223,6 +1266,30 @@ class PMCode:
         if h % self.phases:
             raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
         K_eff = keep or self.keep
+        if self.is_fitq2:
+            if not X.is_cuda:
+                raise RuntimeError(f"{self.name}: FITQ 2.0-dev encoder (fitq2_enc) currently requires a CUDA device")
+            f2 = self.fitq2
+            st, status = load("fitq2_enc").encode_tiles(
+                X.float().contiguous(),
+                int(K_eff),
+                int(self.starts),
+                int(f2["mode_id"]),
+                int(self.V),
+                int(self.L),
+                int(self.kS_c),
+                int(self.f_bits),
+                int(self.sc),
+                int(self.delta),
+                int(f2["max_c"]),
+                float(self.centre),
+                float(self.unit),
+            )
+            if ctx is not None:
+                ctx.record_enc(self.name, self.end, status, status)
+            elif bool((status != 0).any()):
+                _check_status(status, f"{self.name} pass 2 ({self.end})")
+            return st
         if _allow_remote and info is None and out_dec is None and self._remote_eligible(X, K_eff):
             from fitq.convert.enc.remote_pmsplit import (
                 RPC_TIMEOUT_S,
@@ -1380,6 +1447,19 @@ class PMCode:
         return st
 
     def qbytes(self, st, par0=0):
+        if self.is_fitq2:
+            f2 = self.fitq2
+            if st.is_cuda:
+                return load("fitq2_enc").decode(
+                    st.contiguous(), int(par0), int(f2["mode_id"]), int(self.V),
+                    int(self.f_bits), int(self.sc), int(self.delta),
+                ).long()
+            n = st.shape[-1]
+            out = torch.empty(*st.shape, self.V, dtype=torch.long, device=st.device)
+            for ph in range(4):
+                idx = torch.arange(ph, n, 4, device=st.device)
+                out[..., idx, :] = qbytes_ref(st[..., idx], (ph + par0) & 3, self)
+            return out
         if self.is_split:
             if st.is_cuda or st.is_mps:
                 return _load_enc("hx_pmsplit", st.device).decode(
@@ -1408,7 +1488,7 @@ class PMCode:
 
         def __get__(self, inst, owner=None):
             def _check(states, kS=None, L=None, *, is_split: bool | None = None):
-                split = bool(getattr(inst, "is_split", False)) if is_split is None else bool(is_split)
+                split = bool(getattr(inst, "is_split", False) or getattr(inst, "is_fitq2", False)) if is_split is None else bool(is_split)
                 if split:
                     use_kS = inst.kS_c if (inst is not None and (kS is None or kS == inst.kS)) else kS
                     use_L = inst.L if (inst is not None and L is None) else L
@@ -1487,6 +1567,49 @@ def word_ref(s, odd, code):
 
 def qbytes_ref(s, odd, code):
     """u8 values [.., V] of states s at phase `odd` (pure torch, CPU: the file reader's decoder)."""
+    if code.mode == 9:   # FITQ 2.0-dev unified u8 trellis (V in {4, 8, 16}, f_bits in 0..4)
+        f2 = code.fitq2
+        ph = int(odd) & 3
+        x = s & M32
+        fp = (s >> 32) & 0xFFFF
+        mode_id = int(f2["mode_id"])
+        k0, k1 = int(f2["K0"][ph]), int(f2["K1"][ph])
+        sc, delta, f_bits = int(f2["sc"]), int(f2["delta"]), int(f2["f_bits"])
+        nq = code.V // 4
+        lanes = []
+        for q in range(nq):
+            if mode_id == 1:       # MODE_Q2 (V=4 or V=8)
+                A = mul32(x, k0 if q == 0 else k1)
+                cw = (A - 15 * ((A >> 4) & 0x0F0F0F0F)) & M32
+            elif mode_id == 2:     # MODE_Q3 (V=4)
+                A = mul32(x, k0)
+                B = mul32(x, k1)
+                cw = ((A - 15 * ((A >> 4) & 0x0F0F0F0F)) + (B & 0x0F0F0F0F)) & M32
+            elif mode_id == 3:     # MODE_Q4 (V=4)
+                A = mul32(x, k0)
+                B = mul32(x, k1)
+                cw = ((A - 15 * ((A >> 4) & 0x0F0F0F0F)) + (B - 15 * ((B >> 4) & 0x0F0F0F0F))) & M32
+            elif mode_id == 16:    # MODE_U4_V8 (V=8)
+                A = mul32(x, k0)
+                cw = (A & 0x0F0F0F0F) if q == 0 else ((A >> 4) & 0x0F0F0F0F)
+            elif mode_id == 17:    # MODE_V16_TERN (V=16)
+                A = mul32(x, k0)
+                S = (A - ((A >> 1) & 0x55555555)) & M32
+                cw = (S >> (2 * q)) & 0x03030303
+            elif mode_id == 19:    # MODE_V16_LIN (V=16)
+                A = mul32(x, k0)
+                cw = (A >> (2 * q)) & 0x03030303
+            else:
+                raise ValueError(f"{code.name}: unsupported FITQ2 coarse mode_id {mode_id}")
+            for e in range(4):
+                v = 4 * q + e
+                cv = (cw >> (8 * e)) & 255
+                if f_bits > 0 and v < 4:
+                    fv = (fp >> (4 * v)) & 0xF
+                    lanes.append(sc * cv + delta * fv)
+                else:
+                    lanes.append(sc * cv)
+        return torch.stack(lanes, -1)
     r = word_ref(s, odd, code)
     return torch.stack([(r >> (8 * v)) & 255 for v in range(code.V)], -1)
 
