@@ -38,6 +38,14 @@ def read_header(f) -> dict:
     return h
 
 
+def _fadvise_dontneed_fd(fd: int) -> None:
+    if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED"):
+        try:
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        except OSError:
+            pass
+
+
 class Checkpoint:
     """Tensor access by name over the safetensors shards of a model directory (index file or plain shards)."""
 
@@ -60,6 +68,7 @@ class Checkpoint:
             raise FileNotFoundError(f"{raw_path}: no safetensors tensors found")
         self._headers: dict[str, dict] = {}
         self._lock = threading.Lock()
+        self.drop_read_cache: bool = False
         from fitq.format.blockfp import discover_sources, quant_groups
         groups = quant_groups(self.path)
         self.blocks: dict = {}       # block-scaled weight name -> fitq.format.blockfp.BlockSource
@@ -204,10 +213,29 @@ class Checkpoint:
 
             list(pool.map(piece, jobs)) if pool is not None else list(map(piece, jobs))
         finally:
+            drop_rc = bool(getattr(self, "drop_read_cache", False))
             for fd in fds.values():
+                if drop_rc:
+                    _fadvise_dontneed_fd(fd)
                 os.close(fd)
         return [torch.from_numpy(arr).view(torch.bfloat16) if self.dtype(n) == "BF16" else torch.from_numpy(arr)
                 for n, arr in out]
+
+    def drop_page_cache(self, files: list[str] | None = None) -> None:
+        """Best-effort ``POSIX_FADV_DONTNEED`` hint across safetensors shards so read-once weights don't bloat page cache."""
+        if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
+            return
+        targets = self.files() if files is None else list(files)
+        for fn in targets:
+            fp = Path(fn) if Path(fn).is_absolute() else (self.path / fn)
+            try:
+                fd = os.open(fp, os.O_RDONLY)
+            except OSError:
+                continue
+            try:
+                _fadvise_dontneed_fd(fd)
+            finally:
+                os.close(fd)
 
     def names(self, prefix: str = "") -> list[str]:
         return [k for k in self.map if k.startswith(prefix)]

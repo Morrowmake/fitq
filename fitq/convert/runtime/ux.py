@@ -24,8 +24,10 @@ RESUME_HINT = "Interrupted cleanly — re-run the same command to resume from yo
 _SHM_LOCK = threading.Lock()
 _SHM_ENTRIES: dict[Path, Callable[[], None] | None] = {}
 _SHM_BASE_PREFIX = "fitq-"
+_SHM_CAPSHARD_PREFIX = "fitq_capshard_"
 FITQ_SHM_OWNER_FILE = ".fitq_owner.json"
 _SHM_DIR_RE = re.compile(r"^fitq-([a-z0-9_]+)-(\d+)-([a-zA-Z0-9_-]+)$")
+_SHM_CAPSHARD_PID_RE = re.compile(r"^fitq_capshard_(\d+)(?:_.*)?$")
 
 _LINEAR_ATTN_KEYS: tuple[str, ...] = (
     "linear_num_value_heads",
@@ -340,7 +342,7 @@ def format_preflight_summary(
 
 
 def _is_fitq_shm_dir(p: Path) -> bool:
-    return p.name.startswith(_SHM_BASE_PREFIX)
+    return p.name.startswith(_SHM_BASE_PREFIX) or p.name.startswith(_SHM_CAPSHARD_PREFIX)
 
 
 def _proc_stat_info(pid: int, *, proc_root: Path = Path("/proc")) -> tuple[str | None, int | None]:
@@ -477,7 +479,9 @@ def reap_stale_fitq_shm(
         if not child.is_dir() or child.is_symlink():
             continue
         m = _SHM_DIR_RE.match(child.name)
-        if not m:
+        m_cap = None if m else (_SHM_CAPSHARD_PID_RE.match(child.name) if child.name.startswith(_SHM_CAPSHARD_PREFIX) else None)
+        is_capshard_name = child.name.startswith(_SHM_CAPSHARD_PREFIX)
+        if not m and not is_capshard_name:
             continue
         if my_uid is not None:
             try:
@@ -485,8 +489,7 @@ def reap_stale_fitq_shm(
                     continue
             except OSError:
                 continue
-        dir_pid = int(m.group(2))
-        owner_pid = dir_pid
+        owner_pid: int | None = int(m.group(2)) if m else (int(m_cap.group(1)) if m_cap else None)
         start_ticks: int | None = None
         cmdline: str | None = None
         meta_p = child / FITQ_SHM_OWNER_FILE
@@ -502,6 +505,8 @@ def reap_stale_fitq_shm(
                         cmdline = doc["cmdline"]
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
+        if owner_pid is None:
+            continue
         if not _is_pid_live_owner(owner_pid, start_ticks, cmdline, proc_root=proc_root, kill_fn=kill_fn):
             shutil.rmtree(child, ignore_errors=True)
             reaped.append(child)

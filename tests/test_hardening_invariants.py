@@ -847,8 +847,8 @@ def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
                 assert avail_b - agg >= (8 << 30) + (10 << 30) * n_shards, (
                     f"insufficient headroom left on {avail_gib} GiB / {n_shards} shards: agg={agg}"
                 )
-    # 225 GiB host with 4 shards gets >= 33 GiB/shard (avoids thrashing SSD on 1 GiB mHC / MoE streams)
-    assert auto_sensitivity._default_stream_ram_cap_bytes(225 << 30, 4) >= (33 << 30)
+    # 225 GiB host with 4 shards caps cleanly at 16 GiB/shard (64 GiB aggregate)
+    assert auto_sensitivity._default_stream_ram_cap_bytes(225 << 30, 4) == (16 << 30)
     # 128 GiB host with 4 shards leaves >= 48 GiB headroom (protects looped models)
     assert auto_sensitivity._default_stream_ram_cap_bytes(128 << 30, 4) * 4 <= (80 << 30)
     # 88 GiB cgroup-capped host with 4 shards leaves >= 48 GiB headroom (<= 40 GiB aggregate)

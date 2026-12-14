@@ -311,6 +311,8 @@ def run_auto_sensitivity(
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
                          expert_source=expert_source)
+        if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
+            arch.ck.drop_read_cache = True
         if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
             own_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="sens-ck-read")
             arch.read_pool = own_read_pool
@@ -1367,6 +1369,8 @@ def run_auto_sensitivity(
         for d_rm in (spill_dir, hist_dir, out_path / f".sens_orig_s{shard_idx}"):
             if d_rm is not None and d_rm.exists():
                 shutil.rmtree(d_rm, ignore_errors=True)
+        if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_page_cache"):
+            arch.ck.drop_page_cache()
         if own_read_pool is not None:
             own_read_pool.shutdown(wait=True)
             if arch is not None:

@@ -621,6 +621,11 @@ def merge_clean_shards(cache_dir: Path | str, num_shards: int) -> dict[str, Any]
     }
 
 
+DEFAULT_AUTO_STREAM_WAVE_MAX: int = 12
+DEFAULT_SENS_STREAM_RAM_CAP_PER_SHARD_BYTES: int = 16 << 30
+DEFAULT_SENS_STREAM_RAM_CAP_AGG_BYTES: int = 64 << 30
+
+
 def resolve_stream_wave_size(
     stream_wave_size: int | str | None,
     *,
@@ -633,9 +638,9 @@ def resolve_stream_wave_size(
 ) -> int:
     """Resolve ``--stream-wave-size`` (``'auto'`` or positive int) for bounded-RAM wave propagation.
 
-    Divides ``stream_ram_cap_bytes`` by ``num_shards`` (default ``1``) and sizes waves from
-    the per-shard RAM budget (clamped to ``[2, total_streams]``) so multi-GPU 64-128 GiB hosts
-    stay memory-bounded with zero spill while high-RAM servers finish in 1-2 fast sweeps.
+    Divides ``stream_ram_cap_bytes`` by ``num_shards`` (default ``1``) and sizes auto waves from
+    the per-shard RAM budget (clamped to ``[2, min(total_streams, 12)]``) so multi-GPU hosts stay
+    memory-bounded without holding dozens of full hidden-state streams per shard in RAM.
     """
     is_auto = stream_wave_size is None or (isinstance(stream_wave_size, str) and stream_wave_size.strip().lower() == "auto")
     if isinstance(num_shards, bool) or int(num_shards) < 1:
@@ -659,7 +664,7 @@ def resolve_stream_wave_size(
     if tot_s * per_stream_bytes <= min(per_shard_cap_b, 64 << 20):
         return tot_s
     fit = int(per_shard_cap_b // per_stream_bytes)
-    return max(2, min(tot_s, fit))
+    return max(2, min(tot_s, fit, DEFAULT_AUTO_STREAM_WAVE_MAX))
 
 
 def enumerate_layer_stream_items(
@@ -899,15 +904,16 @@ def _default_stream_ram_cap_bytes(
     """Size per-shard sensitivity stream RAM cache from cgroup-aware available host RAM.
 
     Subtracts ``shm_cache_bytes`` (RAM-backed ``/dev/shm`` clean-cache footprint charged to
-    the same cgroup ``shmem``) before applying the 60% / headroom aggregate cap.
+    the same cgroup ``shmem``), applies the 60% / headroom aggregate cap, and bounds per-shard
+    memory at 16 GiB (64 GiB aggregate) so high-RAM hosts never hoard hundreds of GiB of buffers.
     """
     n, extra = max(1, int(num_shards)), max(0, int(extra_per_shard_bytes))
     eff_avail = max(0, int(avail_bytes) - max(0, int(shm_cache_bytes)))
     headroom = (8 << 30) + ((10 << 30) + extra) * n
-    agg_cap = min(int(eff_avail * 0.60), max(0, eff_avail - headroom))
+    agg_cap = min(int(eff_avail * 0.60), max(0, eff_avail - headroom), DEFAULT_SENS_STREAM_RAM_CAP_AGG_BYTES)
     if agg_cap == 0 and eff_avail > 0:
-        agg_cap = int(eff_avail * 0.25)
-    return max(256 << 20, agg_cap // n)
+        agg_cap = min(int(eff_avail * 0.25), DEFAULT_SENS_STREAM_RAM_CAP_AGG_BYTES)
+    return max(256 << 20, min(agg_cap // n, DEFAULT_SENS_STREAM_RAM_CAP_PER_SHARD_BYTES))
 
 
 

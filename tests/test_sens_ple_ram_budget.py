@@ -49,11 +49,11 @@ def test_stream_ram_cap_accounts_for_ple_and_offload_experts_without_swap():
     )
     assert 2 <= w_auto <= 7
 
-    # High-RAM 450 GiB 4-GPU server still gets ample per-shard stream cap (>= 30 GiB)
+    # High-RAM 450 GiB 4-GPU server caps cleanly at 16 GiB/shard (64 GiB aggregate)
     big_cap = auto_sensitivity._default_stream_ram_cap_bytes(
         450 << 30, 4, extra_per_shard_bytes=(8 << 30) + (3 << 30),
     )
-    assert big_cap >= (30 << 30)
+    assert big_cap == (16 << 30)
 
 
 def test_ple_ctx_forwards_max_bytes_when_supported():
@@ -184,7 +184,7 @@ def test_rotated_standin_wr_contiguous_before_std(monkeypatch) -> None:
 
 def test_stream_ram_cap_subtracts_shm_clean_cache_and_bounds_wave_size(tmp_path, monkeypatch) -> None:
     """/dev/shm clean_cache shares cgroup memory (anon + shmem) and must be subtracted before wave sizing."""
-    cgroup_cap = 198 << 30
+    cgroup_cap = 136 << 30
     shm_cache = 52 << 30
     extra = 3 << 30
 

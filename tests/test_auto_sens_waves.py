@@ -431,23 +431,27 @@ def test_wave_batched_propagation_exact_parity_and_3x_memory_drop(
 
 
 def test_stream_wave_size_auto_clamping_and_validation():
-    """``resolve_stream_wave_size`` divides RAM budget by ``num_shards``, scales uncapped up to ``total_streams`` on
-    high-RAM hosts, floors at 2 on tight hosts, and rejects invalid inputs."""
+    """``resolve_stream_wave_size`` divides RAM budget by ``num_shards``, caps auto waves at <= 12
+    to prevent host RAM bloat on large servers, floors at 2 on tight hosts, and rejects invalid inputs."""
     slot_256m = 256 << 20
-    # High-RAM host (e.g. 256-512 GiB server): no artificial 16/8 cap; runs in 1-2 sweeps up to total_streams!
+    # High-RAM host (e.g. 256-512 GiB server): auto wave size caps at 12 (explicit int still overrides)
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
         est_live_slots_per_stream=1, total_streams=40, has_history=False,
-    ) == 40
+    ) == 12
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
         est_live_slots_per_stream=10, total_streams=40, has_history=True,
-    ) == 25
+    ) == 12
+    assert probe_math.resolve_stream_wave_size(
+        24, stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
+        est_live_slots_per_stream=1, total_streams=40, has_history=False,
+    ) == 24
     # Multi-GPU num_shards division avoids N* overshoot on 64-128 GiB hosts
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=16 << 30, slot_bytes=slot_256m,
         est_live_slots_per_stream=1, total_streams=40, has_history=False, num_shards=4,
-    ) == 16
+    ) == 12
     assert probe_math.resolve_stream_wave_size(
         "auto", stream_ram_cap_bytes=64 << 30, slot_bytes=slot_256m,
         est_live_slots_per_stream=10, total_streams=40, has_history=True, num_shards=4,

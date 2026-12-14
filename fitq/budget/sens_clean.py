@@ -728,6 +728,9 @@ def _finalize_clean_routes_and_cache_impl(
             "route_ceiling": int(route_ceiling), "domains": list(domains),
         }, indent=2, sort_keys=True, trailing_newline=True)
         prefetcher.clear_cache()
+        _ck = getattr(getattr(prefetcher, "arch", None), "ck", None)
+        if _ck is not None and hasattr(_ck, "drop_page_cache"):
+            _ck.drop_page_cache()
         _free_mem(dev, force=True)
         return None, {"path": str(sh_meta_p), "clean_only": True, "clean_shard": clean_shard}, route_counts, eff_route_rows
     eff_route_rows = run_adaptive_fn()
@@ -744,6 +747,9 @@ def _finalize_clean_routes_and_cache_impl(
             if route_counts:
                 _check_cold_expert_coverage(route_counts, n_layers=n_layers, n_experts=n_experts)
             prefetcher.clear_cache()
+            _ck = getattr(getattr(prefetcher, "arch", None), "ck", None)
+            if _ck is not None and hasattr(_ck, "drop_page_cache"):
+                _ck.drop_page_cache()
             _free_mem(dev, force=True)
             return None, {"path": str(cache_path / "clean_meta.json"), "clean_only": True}, route_counts, eff_route_rows
     if shard_idx != 0:
