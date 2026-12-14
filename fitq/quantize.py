@@ -1066,6 +1066,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 "workers": [{"gpu": gid, "argv": [*conv_argv, *tap_extra, "--worker", *cap_shards, *work_tail]} for gid in gpus[1:]],
             }
     stages.append(conv_stage)
+    recal_mode = str(getattr(a, "recal", "none") or "none")
+    if recal_mode != "none":
+        recal_argv = [
+            "--orig", str(model_dir),
+            "--quant", str(out_dir),
+            "--in-place",
+            "--mode", recal_mode,
+            "--text", str(effective_text_dir),
+            "--device", stage_device,
+            "--no-verify",
+        ]
+        if opts["model_settings"]:
+            recal_argv += ["--model-settings", opts["model_settings"]]
+        stages.append({"name": "recal", "module": "fitq.recal", "argv": recal_argv})
     stages.append({"name": "verify", "module": "fitq.verify", "argv": [str(out_dir), "--write-sha256"]})
 
     plan = {
@@ -1189,6 +1203,9 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--clean-shard", default="auto", metavar="auto|off|I/N",
                        help="Sensitivity clean-cache sharding: auto (default — row-sharded across multi-GPU), off, or explicit I/N")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
+    g_adv.add_argument("--recal", default="none", choices=("none", "router", "norms", "all"),
+                       help="Optional post-quant drift re-calibration of unquantized MoE routers and/or 1D norms "
+                            "(+0 B): none (default) | router | norms | all")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")
     g_adv.add_argument("--trust-remote-code", action="store_true",

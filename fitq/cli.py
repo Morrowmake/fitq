@@ -9,6 +9,7 @@ Usage:
     fitq eval [args...]             Measure KL divergence, top-1 match, and perplexity vs. original
     fitq eval-compare A B [args...] Paired statistical comparison of two fitq eval JSON reports
     fitq drafter [args...]          Convert a speculative drafter to FITQ
+    fitq recal [args...]            Post-quant router/norm drift re-calibration (+0 B, opt-in)
     fitq verify DIR [args...]       Verify integrity, SHA-256, format compliance, and TP safety
 """
 from __future__ import annotations
@@ -60,6 +61,8 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.eval_compare", rest)
     if cmd == "drafter":
         return _dispatch_module("fitq.convert.drafter", rest)
+    if cmd == "recal":
+        return _dispatch_module("fitq.recal", rest)
     if cmd == "verify":
         return _dispatch_module("fitq.verify", rest)
     if cmd == "patch-header":
