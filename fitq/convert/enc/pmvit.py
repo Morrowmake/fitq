@@ -36,6 +36,34 @@ COUNTS = {"seqs": 0, "trunc_reruns": 0, "spot_checked": 0, "spot_mismatch": 0}
 _STATE_LOCK = threading.Lock()
 _ENCODE_TLS = threading.local()
 _SPLIT_STREAMS: dict[int, tuple[torch.cuda.Stream, torch.cuda.Stream]] = {}
+_MPS_FUSED_FAILED: set[str] = set()
+
+
+def _unit_f32_ok(unit: float) -> bool:
+    """True when unit and unit/256 remain finite and strictly positive after narrowing to FP32."""
+    return math.isfinite(unit) and (1e-30 < unit < 1e30)
+
+
+def _try_load_mps_fused(name: str, dev: torch.device):
+    """Load and eagerly initialize an optional fused Metal encoder; cache errors and fall back to 2-pass Metal."""
+    with _STATE_LOCK:
+        if name in _MPS_FUSED_FAILED:
+            return None
+    try:
+        ext = _load_enc(name, dev)
+        if hasattr(ext, "ensure_init"):
+            ext.ensure_init()
+        return ext
+    except Exception as exc:
+        with _STATE_LOCK:
+            if name not in _MPS_FUSED_FAILED:
+                _MPS_FUSED_FAILED.add(name)
+                print(
+                    f"fitq: Metal fused encoder {name} unavailable, falling back to 2-pass Metal: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        return None
 
 
 def _use_metal_backend(dev: torch.device | None = None) -> bool:
@@ -848,6 +876,190 @@ class PMCode:
             COUNTS["seqs"] += B
         return st
 
+    def syav_fused_mps_ok(self, X, K=None) -> bool:
+        """Apple Silicon Metal fused 2-pass SyAv encoder (t2/t2p5/t3: L=32, kS in {8, 10, 12}, K<=512,
+        n in 8..64 multiple of 8, constrained end, standard FITQ 1.0 constants). Strictly 0-bit identical."""
+        K = K or self.keep
+        if (
+            not SYAV_FUSED_KERNEL
+            or "hx_syav_fused" in _MPS_FUSED_FAILED
+            or self.kernel == "generic"
+            or self.end != "constrained"
+            or not self.free_ok
+            or not self.syav_fast_ok()
+            or self.L != 32
+            or self.kS not in (8, 10, 12)
+            or not (1 <= K <= 512)
+            or not _unit_f32_ok(self.unit)
+            or not X.is_mps
+            or X.shape[0] <= 0
+        ):
+            return False
+        es5 = self.es5
+        if (
+            int(es5.get("M1", -1)) != 0x87878787
+            or [int(k) & M32 for k in es5.get("K", ())] != [0x229C08B7, 0x1721C301, 0x1CBE79B1, 0xEF93FDED]
+        ):
+            return False
+        n = X.shape[1]
+        if not (8 <= n <= 64 and (n & 7) == 0):
+            return False
+        return True
+
+    def _encode_syav_fused_mps(self, X, K, ext=None):
+        """Both tail-biting passes on Apple Silicon Metal syav_fused_mps -> (states, status, status).
+        Rare retry tiles (|x| > 1e15 or non-convergent: status > 0) seamlessly fall back to 2-pass Metal."""
+        X4 = self._x4(X).contiguous()
+        ext = ext if ext is not None else _load_enc("hx_syav_fused", X4.device)
+        st, status = ext.encode_tiles(
+            X4, self.kS, K, self.C0, self.C1, self.fv, self.centre, self.unit,
+            0, 160 if self.kS == 10 else 0, 0.0,
+        )
+        retry = status > 0
+        if bool(retry.any()):
+            idx = retry.nonzero().flatten()
+            Xr = X4[idx].contiguous()
+            h = Xr.shape[1] // 2
+            ref = self._reference()
+            z = None if self.free_ok else torch.zeros(Xr.shape[0], dtype=torch.int32, device=Xr.device)
+            st1_r, s1_r = ref.forward(torch.roll(Xr, h, dims=1), z, keep=K)
+            ok1 = s1_r == 0
+            if bool(ok1.all()):
+                o = ((st1_r[:, h] & M32) >> self.kS) & self.maskG
+                st_r, s2_r = ref.forward(Xr, o, o, keep=K)
+                st[idx] = st_r
+                status[idx] = s2_r
+            else:
+                st[idx] = 0
+                status[idx] = s1_r
+                if bool(ok1.any()):
+                    ok_i = ok1.nonzero().flatten()
+                    o = ((st1_r[ok_i, h] & M32) >> self.kS) & self.maskG
+                    st_ok, s2_ok = ref.forward(Xr[ok_i].contiguous(), o, o, keep=K)
+                    st[idx[ok_i]] = st_ok
+                    status[idx[ok_i]] = s2_ok
+        return st, status, status
+
+    def q2_fused_mps_ok(self, X, K=None) -> bool:
+        """Apple Silicon Metal fused 2-pass Q2 split-trellis encoder (t3p5: L=24, kS_c=6, K<=512,
+        n in 8..64 multiple of 8, constrained end, standard FITQ 1.0 Q2 K0). Strictly 0-bit identical."""
+        K = K or self.keep
+        n = X.shape[1]
+        if not (
+            Q2_FUSED_KERNEL
+            and "hx_pmsplit_q2_fused" not in _MPS_FUSED_FAILED
+            and self.is_split
+            and self.kernel != "generic"
+            and self.end == "constrained"
+            and bool(self.is_q2)
+            and self.L == 24
+            and self.kS_c == 6
+            and 1 <= K <= 512
+            and 8 <= n <= 64
+            and (n & 7) == 0
+            and X.is_mps
+            and X.shape[0] > 0
+            and _unit_f32_ok(self.unit)
+        ):
+            return False
+        k0 = [int(x) & M32 for x in self.split.get("K0", ())] if self.split else []
+        return k0 == [0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423]
+
+    def _encode_q2_fused_mps(self, X, K, ext=None):
+        """Both tail-biting passes on Apple Silicon Metal pmsplit_q2_fused_mps -> (states, status, status).
+        Rare retry tiles (|x| > 1e15 or non-convergent: status > 0) seamlessly fall back to 2-pass Metal."""
+        X4 = self._x4(X).contiguous()
+        ext = ext if ext is not None else _load_enc("hx_pmsplit_q2_fused", X4.device)
+        st, status = ext.encode_tiles(
+            X4, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
+        )
+        retry = status > 0
+        if bool(retry.any()):
+            idx = retry.nonzero().flatten()
+            Xr = X4[idx].contiguous()
+            h = Xr.shape[1] // 2
+            ref = self._reference()
+            z = torch.zeros(Xr.shape[0], dtype=torch.int32, device=Xr.device)
+            st1_r, s1_r = ref.forward(torch.roll(Xr, h, dims=1), z, keep=K)
+            ok1 = s1_r == 0
+            if bool(ok1.all()):
+                o = (((st1_r[:, h] & M32) >> self.kS_c) & self.maskG).to(torch.int32)
+                st_r, s2_r = ref.forward(Xr, o, o, keep=K)
+                st[idx] = st_r
+                status[idx] = s2_r
+            else:
+                st[idx] = 0
+                status[idx] = s1_r
+                if bool(ok1.any()):
+                    ok_i = ok1.nonzero().flatten()
+                    o = (((st1_r[ok_i, h] & M32) >> self.kS_c) & self.maskG).to(torch.int32)
+                    st_ok, s2_ok = ref.forward(Xr[ok_i].contiguous(), o, o, keep=K)
+                    st[idx[ok_i]] = st_ok
+                    status[idx[ok_i]] = s2_ok
+        return st, status, status
+
+    def sm12x_mps_ok(self, X, K=None) -> bool:
+        """Apple Silicon Metal fused 2-pass Q3 split-trellis encoder (t4/t5/t6: L=32, kS_c=8, K<=512,
+        n in 8..64 multiple of 8, constrained end, standard FITQ 1.0 K0/K1). Strictly 0-bit identical."""
+        K = K or self.keep
+        n = X.shape[1]
+        if not (
+            SM12X_KERNEL
+            and "hx_pmsplit_sm12x" not in _MPS_FUSED_FAILED
+            and self.is_split
+            and self.kernel != "generic"
+            and self.end == "constrained"
+            and not bool(self.is_q2)
+            and self.L == 32
+            and self.kS_c == 8
+            and 1 <= K <= 512
+            and 8 <= n <= 64
+            and (n & 7) == 0
+            and X.is_mps
+            and X.shape[0] > 0
+            and _unit_f32_ok(self.unit)
+        ):
+            return False
+        k0 = [int(x) & M32 for x in self.split.get("K0", ())] if self.split else []
+        k1 = [int(x) & M32 for x in self.split.get("K1", ())] if self.split else []
+        return (
+            k0 == [0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423]
+            and k1 == [0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37]
+        )
+
+    def _encode_sm12x_mps(self, X, K, ext=None):
+        """Both tail-biting passes on Apple Silicon Metal pmsplit_sm12x_mps -> (states, status, status).
+        Rare retry tiles (|x| > 1e15 or non-convergent: status > 0) seamlessly fall back to 2-pass Metal."""
+        X4 = self._x4(X).contiguous()
+        ext = ext if ext is not None else _load_enc("hx_pmsplit_sm12x", X4.device)
+        st, status = ext.encode_tiles(
+            X4, self.f_bits, self.sc, self.delta, K, self.fv, self.centre, self.unit
+        )
+        retry = status > 0
+        if bool(retry.any()):
+            idx = retry.nonzero().flatten()
+            Xr = X4[idx].contiguous()
+            h = Xr.shape[1] // 2
+            ref = self._reference()
+            z = torch.zeros(Xr.shape[0], dtype=torch.int32, device=Xr.device)
+            st1_r, s1_r = ref.forward(torch.roll(Xr, h, dims=1), z, keep=K)
+            ok1 = s1_r == 0
+            if bool(ok1.all()):
+                o = (((st1_r[:, h] & M32) >> self.kS_c) & self.maskG).to(torch.int32)
+                st_r, s2_r = ref.forward(Xr, o, o, keep=K)
+                st[idx] = st_r
+                status[idx] = s2_r
+            else:
+                st[idx] = 0
+                status[idx] = s1_r
+                if bool(ok1.any()):
+                    ok_i = ok1.nonzero().flatten()
+                    o = (((st1_r[ok_i, h] & M32) >> self.kS_c) & self.maskG).to(torch.int32)
+                    st_ok, s2_ok = ref.forward(Xr[ok_i].contiguous(), o, o, keep=K)
+                    st[idx[ok_i]] = st_ok
+                    status[idx[ok_i]] = s2_ok
+        return st, status, status
+
     def forward(self, X, start=None, end=None, par0=0, keep=None):
         """one beam pass: X [B, n, 4] -> (states [B, n] int64, status [B] int32)"""
         X = self._x4(X)
@@ -1091,8 +1303,14 @@ class PMCode:
         st = torch.cat([((prev << kS) | (us & (R - 1))) & self.maskL, tail], 1)
         return st, status
 
-    def _spot_check_indices(self, X, call_n: int):
-        if self.kernel == "generic" or self.kernel_plan() == self._reference().kernel_plan():
+    def _spot_check_indices(self, X, call_n: int, keep=None):
+        if self.kernel == "generic":
+            return None
+        uses_mps_fused = X.is_mps and (
+            self.syav_fused_mps_ok(X, keep)
+            or (self.is_split and (self.q2_fused_mps_ok(X, keep) or self.sm12x_mps_ok(X, keep)))
+        )
+        if not uses_mps_fused and self.kernel_plan() == self._reference().kernel_plan():
             return None
         if SPOT_RULE == "seqhash":
             if SPOT_EVERY:
@@ -1114,7 +1332,7 @@ class PMCode:
         """Run standing spot-check on a completed encode; returns (states, reencoded_on_ref)."""
         with _STATE_LOCK:
             c = self.stats["calls"]
-        i = self._spot_check_indices(X, c)
+        i = self._spot_check_indices(X, c, keep)
         reencoded = False
         if i is not None:
             B = X.shape[0]
@@ -1276,15 +1494,33 @@ class PMCode:
                     _check_status(s1, f"{self.name} pass 1")
                     _check_status(s2, f"{self.name} pass 2 ({self.end})")
             return st
+        mps_fused_kind = None
+        mps_fused_ext = None
+        if info is None and X.is_mps:
+            if self.syav_fused_mps_ok(X, K_eff):
+                mps_fused_ext = _try_load_mps_fused("hx_syav_fused", X.device)
+                if mps_fused_ext is not None:
+                    mps_fused_kind = "syav"
+            elif self.is_split and self.q2_fused_mps_ok(X, K_eff):
+                mps_fused_ext = _try_load_mps_fused("hx_pmsplit_q2_fused", X.device)
+                if mps_fused_ext is not None:
+                    mps_fused_kind = "q2"
+            elif self.is_split and self.sm12x_mps_ok(X, K_eff):
+                mps_fused_ext = _try_load_mps_fused("hx_pmsplit_sm12x", X.device)
+                if mps_fused_ext is not None:
+                    mps_fused_kind = "sm12x"
         in_kernel_fin = (
-            X.is_cuda
-            and (
-                self.is_split
-                or (
-                    self.syav_fast_ok()
-                    and self.pass_kernel(K_eff, device=X.device) == "pmfast32"
-                    and K_eff <= 2048
-                    and X.shape[1] <= 2048
+            (mps_fused_kind is not None)
+            or (
+                X.is_cuda
+                and (
+                    self.is_split
+                    or (
+                        self.syav_fast_ok()
+                        and self.pass_kernel(K_eff, device=X.device) == "pmfast32"
+                        and K_eff <= 2048
+                        and X.shape[1] <= 2048
+                    )
                 )
             )
         )
@@ -1350,6 +1586,12 @@ class PMCode:
             st = torch.cat((st_0, st_1), dim=0)
             s1 = torch.cat((err1_0, err1_1), dim=0)
             s2 = torch.cat((err2_0, err2_1), dim=0)
+        elif mps_fused_kind == "syav":
+            st, s1, s2 = self._encode_syav_fused_mps(X, K_eff, ext=mps_fused_ext)
+        elif mps_fused_kind == "q2":
+            st, s1, s2 = self._encode_q2_fused_mps(X, K_eff, ext=mps_fused_ext)
+        elif mps_fused_kind == "sm12x":
+            st, s1, s2 = self._encode_sm12x_mps(X, K_eff, ext=mps_fused_ext)
         else:
             if info is None and h >= 1 and X.is_cuda:
                 z = None if self.free_ok else torch.zeros(X.shape[0], dtype=torch.int32, device=X.device)

@@ -1031,17 +1031,21 @@ inline void pmsplit_fast_impl(
                     }
                 }
                 if (resolved) break;
-                // Narrow next pass to g_hi
+                // Narrow next pass to g_hi; if bracket collapsed to 1 ULP or final pass, fall through to exact tie-fill
                 if (tid == 0) {
                     scf[7] = u2f(g_hi);
                     atomic_store_explicit(&sci[5], g_lo, memory_order_relaxed);
                     atomic_store_explicit(&sci[6], g_hi, memory_order_relaxed);
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-                continue;
+                if (g_lo + 1u >= g_hi) {
+                    pass = 23;
+                } else if (pass < 23) {
+                    continue;
+                }
             }
             // Underflow (< K) or massive overflow (> 2*BUF): exact monotonic [u_lo, u_hi] bracket + 256-bin histogram!
-            if (cnt < K) {
+            if (pass < 23 && cnt < K) {
                 if (tid == 0) {
                     const uint old_lo = atomic_load_explicit(&sci[5], memory_order_relaxed);
                     atomic_store_explicit(&sci[5], max(old_lo, u_T0), memory_order_relaxed);
@@ -1055,7 +1059,7 @@ inline void pmsplit_fast_impl(
                     }
                 }
                 threadgroup_barrier(mem_flags::mem_threadgroup);
-            } else {
+            } else if (cnt > cap_tot) {
                 // Massive overflow (> 2*BUF): tighten u_hi = min(u_hi, u_Tfinal), then run 1 exact 256-bin histogram pass!
                 if (tid == 0) {
                     const uint old_hi = atomic_load_explicit(&sci[6], memory_order_relaxed);
@@ -1394,6 +1398,7 @@ inline void pmsplit_fast_impl(
                 bM[j] = u2f(uint(kv >> 32));
             }
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
             atomic_store_explicit(&sci[0], uint(Knew), memory_order_relaxed);
             if (Knew > 0) scf[6] = max(bM[Knew - 1] - bM[0], 1e-4f);

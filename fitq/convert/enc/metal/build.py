@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import argparse
 
-from . import METAL_KERNELS, build_dir, is_apple_silicon, kernel_hash, load_metal
+from . import _ALL_KERNELS, METAL_KERNELS, build_dir, is_apple_silicon, kernel_hash, load_metal
 
 
 def main(argv=None):
@@ -13,9 +13,9 @@ def main(argv=None):
     ap.add_argument(
         "--kernel",
         action="append",
-        choices=sorted(METAL_KERNELS),
+        choices=sorted(_ALL_KERNELS),
         default=None,
-        help="Specific kernel(s) to build (default: all three Metal encoder extensions)",
+        help="Specific kernel(s) to build (default: all six Metal encoder extensions; optional Metal 4 kernels via --kernel)",
     )
     args = ap.parse_args(argv)
     if not is_apple_silicon():
