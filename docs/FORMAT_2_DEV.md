@@ -44,7 +44,7 @@ w_tilde = ((fp32(q) - fp32(centre)) * fp32(unit)) * fp32(s_row)
 | `fq4` | 4.00 | `Q3+2f` | 4 | 32 | 8 | 2 | 1 | 4 | 32 | `0..57` | `28.5` | `0.12019884` | 1024 |
 | `fq4p5` | 4.50 | `Q3+2f` | 4 | 32 | 10 | 2 | 1 | 4 | 36 | `0..57` | `28.5` | `0.12894057` | 1024 |
 | `fq5` | 5.00 | `Q3+3f` | 4 | 32 | 8 | 3 | 4 | 7 | 40 | `0..229` | `114.5` | `0.03301749` | 1024 |
-| `fq6` | 6.00 | `Q4+4f` | 4 | 32 | 8 | 4 | 3 | 4 | 48 | `0..240` | `120.0` | `0.03549775` | 1024 |
+| `fq6` | 6.00 | `Q4+4f` | 4 | 32 | 8 | 4 | 3 | 4 | 48 | `0..240` | `120.0` | `0.03549775` (`0x3D116618`) | 1024 |
 
 `fq3p5`, `fq4`, and `fq5` have bit-identical math and tile layouts to FITQ 1.0 `t3p5`, `t4`, and `t5`.
 
@@ -61,4 +61,4 @@ w_tilde = ((fp32(q) - fp32(centre)) * fp32(unit)) * fp32(s_row)
 
 ## 4. Encoder Options (Non-Format-Breaking)
 
-- **Cyclic multi-start (`--starts 1|2|4`):** Runs `starts` phase-aligned cyclic roll starts (`roll0 % 4 == 0`) per tile and stores the minimum-MSE valid tail-biting ring. Stored bytes and decoder math are identical for any `--starts`.
+- **Cyclic multi-start (`--starts 1|2|4`):** Runs `starts` phase-aligned cyclic roll starts (`roll0 % 4 == 0`) per tile and stores the minimum-MSE valid tail-biting ring. Container layout, stream format, and decoder math are identical for any `--starts` (while payload bytes reflect the lower-MSE ring).

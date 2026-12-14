@@ -84,7 +84,7 @@ def _decode_packed_batch_tensors(
         sub = items[start : start + chunk]
         M = len(sub)
         raw_all = np.concatenate([hx._raw(tn, "streams").view("<u4") for _, tn in sub])
-        s_all = torch.stack([hx._fp16(tn, "s_row") for _, tn in sub], dim=0).to(device).float().unsqueeze(-1)
+        s_all = torch.stack([hx._s_row(tn) for _, tn in sub], dim=0).to(device).float().unsqueeze(-1)
         if cc.pm.is_split:
             st = split_streams_to_states(raw_all, cc, M * N, K, sub[0][1], device=device)
         else:

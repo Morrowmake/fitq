@@ -119,8 +119,8 @@ def load(path) -> tuple[dict, str]:
             raise SystemExit(f"--width-map {path}: {k}: width {w!r}, one of {list(WIDTHS)} or 'W:EFFORT' with W in "
                              f"2 / 2.5 / 3 / 3.5 / 4, or a code named by itself ({list(NAMED)}, 'NAME:EFFORT'; strings)")
         ws0 = w.partition(":")[0]
-        if ws0 in ("5", "6p") and _codes.SNAPSHOT != "1.0":
-            raise SystemExit(f"--width-map {path}: {k}: width {w!r} requires --format 1.0 (use t5 / t6 in 0.2)")
+        if ws0 in ("5", "6p") and _codes.SNAPSHOT not in ("1.0", "2.0-dev"):
+            raise SystemExit(f"--width-map {path}: {k}: width {w!r} requires --format 1.0 or 2.0-dev")
     return doc["groups"], hashlib.sha256(raw).hexdigest()
 
 
@@ -322,9 +322,8 @@ def resolve(groups: dict, unit_roles: dict, choice, role_choice: dict, allow_spl
                                      f"(convert --format 0.2)")
             elif groups[k] == "8":
                 from fitq.format.codes import SNAPSHOT
-                if SNAPSHOT not in ("0.2", "1.0"):
-                    raise SystemExit(f"--width-map: {k}={groups[k]}: plain routed experts are FITQ 0.2 "
-                                     f"(convert --format 0.2)")
+                if SNAPSHOT not in ("0.2", "1.0", "2.0-dev"):
+                    raise SystemExit(f"--width-map: {k}={groups[k]}: plain routed experts require --format 1.0 or 2.0-dev")
         else:
             if k not in unit_roles:
                 try:

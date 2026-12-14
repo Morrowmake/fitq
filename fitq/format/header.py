@@ -1127,7 +1127,9 @@ def _close_checks(entries: dict, meta, what: str, names: Names) -> None:
 
 
 def check_required_features(meta: dict, what: str) -> list[str]:
-    """Validate meta.required_features (if present) and refuse any feature not supported by this reader."""
+    """Validate meta.required_features and meta.optional_extensions (when present) and refuse unknown features."""
+    if "optional_extensions" in meta and not isinstance(meta["optional_extensions"], dict):
+        raise HxFormatError(f"{what}: meta.optional_extensions must be a JSON object when present")
     if "required_features" not in meta:
         return []
     rf = meta["required_features"]
@@ -1138,8 +1140,6 @@ def check_required_features(meta: dict, what: str) -> list[str]:
         raise HxFormatError(
             f"{what}: unsupported required_features {unknown} (this reader supports {sorted(KNOWN_REQUIRED_FEATURES)})"
         )
-    if "optional_extensions" in meta and not isinstance(meta["optional_extensions"], dict):
-        raise HxFormatError(f"{what}: meta.optional_extensions must be a JSON object when present")
     return rf
 
 

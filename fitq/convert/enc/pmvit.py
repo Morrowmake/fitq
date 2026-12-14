@@ -431,7 +431,7 @@ class PMCode:
             code.split = dict(L=L, kS_c=kS_c, f_bits=f_bits, is_q2=is_q2, sc=sc, delta=delta, K0=K0, K1=K1)
             code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
             return code
-        if hasattr(spec, "FITQ2") and rate in spec.FITQ2:   # FITQ 2.0-dev unified u8 trellis (mode 9, hx_fitq2)
+        if hasattr(spec, "FITQ2") and rate in spec.FITQ2:   # FITQ 2.0-dev unified u8 trellis (mode 9, fitq2_enc)
             h = spec.FITQ2[rate]
             L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
             sc, delta, max_c, mode_id = int(h["sc"]), int(h["delta"]), int(h["max_c"]), int(h["mode_id"])
@@ -1262,9 +1262,13 @@ class PMCode:
     def _encode(self, X, keep, info, out_dec=None, _allow_remote=True):
         ctx = current_deferred_status()
         n = X.shape[1]
-        h = n // 2
-        if h % self.phases:
-            raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
+        if self.is_fitq2:
+            if n < self.phases or (n % self.phases):
+                raise ValueError(f"{self.name}: ring length {n} steps must be a positive multiple of phase period {self.phases}")
+        else:
+            h = n // 2
+            if h % self.phases:
+                raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
         K_eff = keep or self.keep
         if self.is_fitq2:
             if not X.is_cuda:

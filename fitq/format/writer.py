@@ -247,6 +247,12 @@ def _check_prepacked_meta(rec: PrepackedRecord, names: Names) -> dict[str, int]:
         )
     if not isinstance(rec.sha256, str) or not _HEX64_RE.match(rec.sha256):
         raise HxFormatError(f"{rec.name}: PrepackedRecord.sha256 must be 64 lowercase hex chars, got {rec.sha256!r}")
+    if "s_row_dtype" in rec.entry:
+        sdt = rec.entry["s_row_dtype"]
+        if rec.entry.get("kind") not in ("packed", "plain8") or sdt != "fp32":
+            raise HxFormatError(
+                f"{rec.name}: PrepackedRecord invalid s_row_dtype {sdt!r} for kind {rec.entry.get('kind')!r}"
+            )
     want_sizes = part_sizes(rec.entry)
     have_sizes = {p: _part_nbytes(v) for p, v in rec.parts.items()}
     if have_sizes != want_sizes:

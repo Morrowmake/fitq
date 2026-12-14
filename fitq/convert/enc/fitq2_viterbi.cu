@@ -16,11 +16,13 @@
 
 #include <torch/extension.h>
 #include <ATen/cuda/CUDAContext.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cuda_runtime.h>
 #include <stdint.h>
 #include <math.h>
-#include <unordered_map>
+#include <map>
 #include <mutex>
+#include <utility>
 
 namespace {
 
@@ -186,7 +188,7 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
             const int base_q = cfg.sc * tid;
             for (int v = 0; v < cfg.V; ++v) {
                 const float xv = xb[cfg.V * tx + v];
-                float best_e = 1e30f;
+                float best_e = INFINITY;
                 for (int f = 0; f < nF; ++f) {
                     const float qv = (float)(base_q + cfg.delta * f);
                     const float d = xv - (qv - cfg.centre) * cfg.unit;
@@ -222,30 +224,30 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
             const uint32_t sym = (si << c_bits) | forced_low;
             const uint32_t s = ((bG[slot] << cfg.kS_c) | sym) & maskL;
             const uint32_t cw0 = coarse_eval_q(s, ph, cfg.mode, 0);
-            float cost = bM[slot]
-                + tab_err[0 * tab_stride + (cw0 & 0xFFu)]
-                + tab_err[1 * tab_stride + ((cw0 >> 8) & 0xFFu)]
-                + tab_err[2 * tab_stride + ((cw0 >> 16) & 0xFFu)]
-                + tab_err[3 * tab_stride + ((cw0 >> 24) & 0xFFu)];
+            float step_e = tab_err[0 * tab_stride + (cw0 & 0xFFu)];
+            step_e = __fadd_rn(step_e, tab_err[1 * tab_stride + ((cw0 >> 8) & 0xFFu)]);
+            step_e = __fadd_rn(step_e, tab_err[2 * tab_stride + ((cw0 >> 16) & 0xFFu)]);
+            step_e = __fadd_rn(step_e, tab_err[3 * tab_stride + ((cw0 >> 24) & 0xFFu)]);
             if (cfg.V >= 8) {
                 const uint32_t cw1 = coarse_eval_q(s, ph, cfg.mode, 1);
-                cost += tab_err[4 * tab_stride + (cw1 & 0xFFu)]
-                      + tab_err[5 * tab_stride + ((cw1 >> 8) & 0xFFu)]
-                      + tab_err[6 * tab_stride + ((cw1 >> 16) & 0xFFu)]
-                      + tab_err[7 * tab_stride + ((cw1 >> 24) & 0xFFu)];
+                step_e = __fadd_rn(step_e, tab_err[4 * tab_stride + (cw1 & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[5 * tab_stride + ((cw1 >> 8) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[6 * tab_stride + ((cw1 >> 16) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[7 * tab_stride + ((cw1 >> 24) & 0xFFu)]);
             }
             if (cfg.V == 16) {
                 const uint32_t cw2 = coarse_eval_q(s, ph, cfg.mode, 2);
                 const uint32_t cw3 = coarse_eval_q(s, ph, cfg.mode, 3);
-                cost += tab_err[8  * tab_stride + (cw2 & 0xFFu)]
-                      + tab_err[9  * tab_stride + ((cw2 >> 8) & 0xFFu)]
-                      + tab_err[10 * tab_stride + ((cw2 >> 16) & 0xFFu)]
-                      + tab_err[11 * tab_stride + ((cw2 >> 24) & 0xFFu)]
-                      + tab_err[12 * tab_stride + (cw3 & 0xFFu)]
-                      + tab_err[13 * tab_stride + ((cw3 >> 8) & 0xFFu)]
-                      + tab_err[14 * tab_stride + ((cw3 >> 16) & 0xFFu)]
-                      + tab_err[15 * tab_stride + ((cw3 >> 24) & 0xFFu)];
+                step_e = __fadd_rn(step_e, tab_err[8  * tab_stride + (cw2 & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[9  * tab_stride + ((cw2 >> 8) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[10 * tab_stride + ((cw2 >> 16) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[11 * tab_stride + ((cw2 >> 24) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[12 * tab_stride + (cw3 & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[13 * tab_stride + ((cw3 >> 8) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[14 * tab_stride + ((cw3 >> 16) & 0xFFu)]);
+                step_e = __fadd_rn(step_e, tab_err[15 * tab_stride + ((cw3 >> 24) & 0xFFu)]);
             }
+            const float cost = __fadd_rn(bM[slot], step_e);
             const uint32_t u = __float_as_uint(cost);
             g_cost[i] = u;
             g_tag[i] = ((uint32_t)slot << 12) | sym;
@@ -263,7 +265,7 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
             __syncthreads();
         }
 
-        const int K_cap = (K + 256 < MAX_CAND) ? (K + 256) : MAX_CAND;
+        const int K_cap = MAX_CAND;
         const int K_over = (N_trans < K_cap) ? N_trans : K_cap;
 
         if (N_trans <= K_over) {
@@ -334,14 +336,97 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
             __syncthreads();
             const uint32_t n_lt = s_meta[6];
             if (n_lt < (uint32_t)K_over) {
+                // Deterministic tie selection on u == u_th: pick the exact rem_tie transitions
+                // with smallest next-state s (4-pass radix select on s, zero arrival-order dependence).
                 const uint32_t rem_tie = (uint32_t)K_over - n_lt;
+                uint32_t s_lmin = 0xFFFFFFFFu;
+                uint32_t s_lmax = 0u;
                 for (int i = tid; i < N_trans; i += NT) {
-                    const uint32_t u = g_cost[i];
-                    if (u == u_th) {
-                        const uint32_t pos = atomicAdd(&s_meta[7], 1u);
-                        if (pos < rem_tie) {
-                            cand_u[n_lt + pos] = u;
-                            cand_tag[n_lt + pos] = g_tag[i];
+                    if (g_cost[i] == u_th) {
+                        const uint32_t tag = g_tag[i];
+                        const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
+                        if (sv < s_lmin) s_lmin = sv;
+                        if (sv > s_lmax) s_lmax = sv;
+                    }
+                }
+                s_red[tid] = s_lmin;
+                s_red2[tid] = s_lmax;
+                __syncthreads();
+                for (int off = NT >> 1; off > 0; off >>= 1) {
+                    if (tid < off) {
+                        if (s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
+                        if (s_red2[tid + off] > s_red2[tid]) s_red2[tid] = s_red2[tid + off];
+                    }
+                    __syncthreads();
+                }
+                if (tid == 0) {
+                    s_meta[11] = s_red[0];
+                    s_meta[12] = s_red2[0];
+                    s_meta[13] = rem_tie;
+                }
+                __syncthreads();
+                for (int pass = 0; pass < 4; ++pass) {
+                    const uint32_t lo = s_meta[11];
+                    const uint32_t hi = s_meta[12];
+                    if (lo >= hi) break;
+                    const uint32_t diff = hi - lo;
+                    const int hb = 31 - __clz(diff);
+                    const int sh = (hb > 7) ? (hb - 7) : 0;
+                    hist[tid] = 0;
+                    __syncthreads();
+                    for (int i = tid; i < N_trans; i += NT) {
+                        if (g_cost[i] == u_th) {
+                            const uint32_t tag = g_tag[i];
+                            const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
+                            if (sv >= lo && sv <= hi) {
+                                atomicAdd(&hist[(sv - lo) >> sh], 1u);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                    if (tid == 0) {
+                        uint32_t cum = 0;
+                        const uint32_t need = s_meta[13];
+                        int bstar = 255;
+                        for (int bb = 0; bb < 256; ++bb) {
+                            if (cum + hist[bb] >= need) { bstar = bb; break; }
+                            cum += hist[bb];
+                        }
+                        const uint32_t new_lo = lo + ((uint32_t)bstar << sh);
+                        const uint32_t span_m = (sh == 0) ? 0u : ((1u << sh) - 1u);
+                        uint32_t new_hi = new_lo + span_m;
+                        if (new_hi > hi) new_hi = hi;
+                        s_meta[11] = new_lo;
+                        s_meta[12] = new_hi;
+                        s_meta[13] = need - cum;
+                    }
+                    __syncthreads();
+                }
+                const uint32_t s_th = s_meta[11];
+                for (int i = tid; i < N_trans; i += NT) {
+                    if (g_cost[i] == u_th) {
+                        const uint32_t tag = g_tag[i];
+                        const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
+                        if (sv < s_th) {
+                            const uint32_t pos = atomicAdd(&s_meta[7], 1u);
+                            if (pos < rem_tie) {
+                                cand_u[n_lt + pos] = u_th;
+                                cand_tag[n_lt + pos] = tag;
+                            }
+                        }
+                    }
+                }
+                __syncthreads();
+                for (int i = tid; i < N_trans; i += NT) {
+                    if (g_cost[i] == u_th) {
+                        const uint32_t tag = g_tag[i];
+                        const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
+                        if (sv == s_th) {
+                            const uint32_t pos = atomicAdd(&s_meta[7], 1u);
+                            if (pos < rem_tie) {
+                                cand_u[n_lt + pos] = u_th;
+                                cand_tag[n_lt + pos] = tag;
+                            }
                         }
                     }
                 }
@@ -355,6 +440,8 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
             __syncthreads();
         }
 
+        // Deterministic deduplication by g = s & maskG (tie-break: smallest s),
+        // then deterministic top-K selection by (cost_u32, g).
         const int m = (int)s_meta[8];
         for (int i = tid; i < m; i += NT) {
             const uint32_t tag = cand_tag[i];
@@ -371,22 +458,32 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
             const bool is_head = (i == 0) || ((uint32_t)(keys[i - 1] >> 13) != gi);
             if (is_head) {
                 int best_pos = i;
-                uint32_t best_u = cand_u[keys[i] & 0x1FFFu];
+                const uint32_t idx0 = (uint32_t)(keys[i] & 0x1FFFu);
+                uint32_t best_u = cand_u[idx0];
+                const uint32_t tag0 = cand_tag[idx0];
+                uint32_t best_s = ((bG[tag0 >> 12] << cfg.kS_c) | (tag0 & 0xFFFu)) & maskL;
                 int j = i + 1;
                 while (j < m && (uint32_t)(keys[j] >> 13) == gi) {
-                    const uint32_t uj = cand_u[keys[j] & 0x1FFFu];
-                    if (uj < best_u) { best_u = uj; best_pos = j; }
+                    const uint32_t idxj = (uint32_t)(keys[j] & 0x1FFFu);
+                    const uint32_t uj = cand_u[idxj];
+                    if (uj <= best_u) {
+                        const uint32_t tagj = cand_tag[idxj];
+                        const uint32_t sj = ((bG[tagj >> 12] << cfg.kS_c) | (tagj & 0xFFFu)) & maskL;
+                        if (uj < best_u || sj < best_s) {
+                            best_u = uj;
+                            best_s = sj;
+                            best_pos = j;
+                        }
+                    }
                     ++j;
                 }
-                for (int r = i; r < j; ++r) {
-                    if (r != best_pos) cand_u[keys[r] & 0x1FFFu] = 0xFFFFFFFFu;
+                const uint32_t best_idx = (uint32_t)(keys[best_pos] & 0x1FFFu);
+                // Store surviving head at rank `i` (strictly monotonic with g!); mark duplicates inactive.
+                keys[i] = ((uint64_t)best_u << 26) | ((uint64_t)i << 13) | (uint64_t)best_idx;
+                for (int r = i + 1; r < j; ++r) {
+                    keys[r] = ~0ull;
                 }
             }
-        }
-        __syncthreads();
-
-        for (int i = tid; i < m; i += NT) {
-            keys[i] = ((uint64_t)cand_u[i] << 13) | (uint64_t)i;
         }
         __syncthreads();
         bitonic_sort_u64(keys, m);
@@ -394,9 +491,9 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
         const int Knext = (m < K) ? m : K;
         for (int k = tid; k < Knext; k += NT) {
             const uint64_t kv = keys[k];
-            const uint32_t u = (uint32_t)(kv >> 13);
+            const uint32_t u = (uint32_t)(kv >> 26);
             const uint32_t idx = (uint32_t)(kv & 0x1FFFu);
-            if (u == 0xFFFFFFFFu) {
+            if (kv == ~0ull || u == 0xFFFFFFFFu) {
                 g_cost[k] = 0xFFFFFFFFu;
                 g_tag[k] = 0u;
             } else {
@@ -466,7 +563,7 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
                     const int v = 4 * q + e;
                     const int cv = (int)((cw >> (8 * e)) & 0xFFu);
                     const float xv = xb[cfg.V * tx + v];
-                    float best_e = 1e30f;
+                    float best_e = INFINITY;
                     int best_f = 0;
                     for (int f = 0; f < nF; ++f) {
                         const float qv = (float)(cfg.sc * cv + cfg.delta * f);
@@ -504,12 +601,19 @@ __global__ void fitq2_merge_best_kernel(
     const int st = cand_stat[b];
     const float mse = cand_mse[b];
     if (first_start) {
-        best_mse[b] = mse;
         best_stat[b] = st;
-        for (int t = 0; t < nsteps; ++t) {
-            const uint64_t c = (uint64_t)cand_st[(size_t)b * nsteps + t];
-            const uint64_t f = has_fine ? (uint64_t)cand_fine[(size_t)b * nsteps + t] : 0ull;
-            best_states[(size_t)b * nsteps + t] = (int64_t)(c | (f << 32));
+        if (st == 0) {
+            best_mse[b] = mse;
+            for (int t = 0; t < nsteps; ++t) {
+                const uint64_t c = (uint64_t)cand_st[(size_t)b * nsteps + t];
+                const uint64_t f = has_fine ? (uint64_t)cand_fine[(size_t)b * nsteps + t] : 0ull;
+                best_states[(size_t)b * nsteps + t] = (int64_t)(c | (f << 32));
+            }
+        } else {
+            best_mse[b] = INFINITY;
+            for (int t = 0; t < nsteps; ++t) {
+                best_states[(size_t)b * nsteps + t] = 0;
+            }
         }
         return;
     }
@@ -532,13 +636,13 @@ __global__ void fitq2_merge_best_kernel(
 
 __global__ void fitq2_decode_kernel(
     const int64_t* __restrict__ states, // [N_seq * nsteps]
-    int N_seq, int nsteps, int par0,
+    int64_t total, int64_t nsteps, int par0,
     Fitq2Cfg cfg,
     uint8_t* __restrict__ q_out         // [N_seq * nsteps * V]
 ) {
-    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N_seq * nsteps) return;
-    const int t = idx % nsteps;
+    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int t = (int)(idx % nsteps);
     const int ph = (t + par0) & 3;
     const uint64_t packed = (uint64_t)states[idx];
     const uint32_t s = (uint32_t)(packed & 0xFFFFFFFFull);
@@ -578,8 +682,8 @@ struct DeviceWorkspace {
 };
 
 std::mutex g_ws_mu;
-std::unordered_map<int, DeviceWorkspace> g_ws;
-std::unordered_map<int, bool> g_smem_configured;
+std::map<std::pair<int, uintptr_t>, DeviceWorkspace> g_ws;
+std::map<int, bool> g_smem_configured;
 
 void ensure_smem_for_device(int dev) {
     std::lock_guard<std::mutex> lk(g_ws_mu);
@@ -642,6 +746,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
         return {best_states, best_stat};
     }
 
+    c10::cuda::CUDAGuard device_guard(X.device());
     const int dev = X.get_device();
     ensure_smem_for_device(dev);
     const size_t shmem = smem_bytes();
@@ -669,7 +774,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     DeviceWorkspace ws_local;
     {
         std::lock_guard<std::mutex> lk(g_ws_mu);
-        DeviceWorkspace& ws = g_ws[dev];
+        DeviceWorkspace& ws = g_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
         auto ensure_1d = [](at::Tensor& t, int64_t n, const torch::TensorOptions& o) {
             if (!t.defined() || t.numel() < n) t = torch::empty({n}, o);
         };
@@ -774,10 +879,13 @@ at::Tensor decode(
     cfg.sc = (int)sc;
     cfg.delta = (int)delta;
 
-    const int total = (int)(N_seq * nsteps);
+    c10::cuda::CUDAGuard device_guard(states.device());
+    const int64_t total = N_seq * nsteps;
+    const int64_t grid = (total + 255) / 256;
+    TORCH_CHECK(grid <= INT32_MAX, "fitq2_enc.decode: grid exceeds 32-bit block count");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(states.get_device());
-    fitq2_decode_kernel<<<(total + 255) / 256, 256, 0, stream>>>(
-        states.data_ptr<int64_t>(), (int)N_seq, (int)nsteps, (int)par0, cfg, q_out.data_ptr<uint8_t>()
+    fitq2_decode_kernel<<<(int)grid, 256, 0, stream>>>(
+        states.data_ptr<int64_t>(), total, nsteps, (int)par0, cfg, q_out.data_ptr<uint8_t>()
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();
     return q_out;

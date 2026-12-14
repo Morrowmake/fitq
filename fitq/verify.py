@@ -42,6 +42,8 @@ from fitq.format.hadamard import (
 
 VALID_FITQ10_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
 VALID_FITQ10_CODES = frozenset(fitq_codes.CODES_10.keys())
+VALID_FITQ20_CODES = frozenset(fitq_codes.CODES_20.keys())
+VALID_VERIFY_SNAPSHOTS = frozenset({"1.0", "2.0-dev"})
 RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
 SHA256_SIDECAR = "model.fitq.sha256"
 TOKENIZER_CANDIDATES = (
@@ -132,14 +134,21 @@ def verify_target(
     if not isinstance(tensors, dict) or not tensors:
         raise VerifyError(f"{fitq_path}: header contains no tensors")
 
-    # 1. Strict FITQ 1.0 header, explicit meta.names, forbidden 1.0 keys & signature checks
+    # 1. Strict FITQ 1.0 / 2.0-dev header, explicit meta.names, forbidden keys & signature checks
     snap = meta.get("snapshot")
-    if fitq_codes.is_legacy(meta) or snap != "1.0":
-        errors.append(f"non-1.0 FITQ snapshot {snap!r} (expected '1.0')")
+    if fitq_codes.is_legacy(meta) or snap not in VALID_VERIFY_SNAPSHOTS:
+        errors.append(f"unsupported FITQ snapshot {snap!r} (expected one of {sorted(VALID_VERIFY_SNAPSHOTS)})")
+    valid_codes = VALID_FITQ20_CODES if snap == "2.0-dev" else VALID_FITQ10_CODES
+    rf: list[str] = []
+    if snap == "2.0-dev":
+        try:
+            rf = hx.check_required_features(meta, str(fitq_path))
+        except hx.HxFormatError as e:
+            errors.append(str(e))
     if "sizes" in meta:
-        errors.append("meta.sizes: forbidden in a FITQ 1.0 header (SPEC §4.2.1 / §11.1)")
+        errors.append(f"meta.sizes: forbidden in a FITQ {snap} header (SPEC §4.2.1 / §11.1)")
     if "stats" in meta:
-        errors.append("meta.stats: forbidden in a FITQ 1.0 header (store in fitq_stats.json; SPEC §4.2.1 / §11.1)")
+        errors.append(f"meta.stats: forbidden in a FITQ {snap} header (store in fitq_stats.json; SPEC §4.2.1 / §11.1)")
 
     try:
         hx.Names.of_meta(meta)
@@ -205,12 +214,17 @@ def verify_target(
         else:
             if kind in ("packed", "packedrow"):
                 code_raw = e.get("code")
-                if not isinstance(code_raw, str) or code_raw not in VALID_FITQ10_CODES:
-                    errors.append(f"tensor {name!r}: invalid or non-string {kind} code {code_raw!r} (SPEC §5.1)")
+                if not isinstance(code_raw, str) or code_raw not in valid_codes:
+                    errors.append(f"tensor {name!r}: invalid or non-string {kind} code {code_raw!r} for snapshot {snap!r}")
                 else:
                     code_counts[code_raw] += 1
+            if e.get("s_row_dtype") == "fp32":
+                if snap != "2.0-dev":
+                    errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires snapshot '2.0-dev' (got {snap!r})")
+                elif "fp32_scales" not in rf:
+                    errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires 'fp32_scales' in meta.required_features")
             try:
-                hx_reader._check_entry(name, e, tensors, "0.2", legacy=False)
+                hx_reader._check_entry(name, e, tensors, snap if snap in VALID_VERIFY_SNAPSHOTS else "1.0", legacy=False)
             except (hx.HxFormatError, hx.HxUnknownRecord, KeyError, TypeError, ValueError) as exc:
                 errors.append(f"tensor {name!r}: {exc}")
 
@@ -284,10 +298,15 @@ def verify_target(
             for pname, abs_start, nbytes, is_scale in part_list:
                 with mv[abs_start : abs_start + nbytes] as buf:
                     if is_scale:
-                        if len(buf) != nbytes or nbytes % 2 != 0:
-                            t_errors.append(f"tensor {name!r} part {pname!r}: truncated or misaligned fp16 scale ({len(buf)} B)")
+                        is_fp32_scale = (_kind in ("packed", "plain8") and pname == "s_row" and rec_e.get("s_row_dtype") == "fp32")
+                        elem_sz = 4 if is_fp32_scale else 2
+                        scale_dt = "<f4" if is_fp32_scale else "<f2"
+                        if len(buf) != nbytes or nbytes % elem_sz != 0:
+                            t_errors.append(
+                                f"tensor {name!r} part {pname!r}: truncated or misaligned {'fp32' if is_fp32_scale else 'fp16'} scale ({len(buf)} B)"
+                            )
                         else:
-                            arr = np.frombuffer(buf, dtype="<f2")
+                            arr = np.frombuffer(buf, dtype=scale_dt)
                             t_scales += int(arr.size)
                             if not bool(np.isfinite(arr).all()):
                                 has_nan_inf = True
@@ -324,28 +343,38 @@ def verify_target(
                         if (isinstance(sh_e, list) and len(sh_e) == 2
                                 and hx._int(sh_e[0]) and sh_e[0] > 0
                                 and hx._int(sh_e[1]) and sh_e[1] > 0 and sh_e[1] % 32 == 0
-                                and cname_e in VALID_FITQ10_CODES
+                                and cname_e in valid_codes
                                 and hx._int(v_raw) and v_raw > 0 and hx._int(ks_raw) and ks_raw > 0):
                             R_e, d_e = int(sh_e[0]), int(sh_e[1])
                             nf_e, r_e = hx.pieces(d_e)
                             if r_e:
                                 V_e, kS_e = int(v_raw), int(ks_raw)
-                                rw_e = hx.row_words(d_e, V_e, kS_e)
-                                if nbytes == 4 * R_e * rw_e:
-                                    arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
-                                    cc_e = fitq_codes.CodeChoice(cname_e)
-                                    if cc_e.pm.is_split:
-                                        n_st = r_e // V_e
-                                        W_c, _ = hx.split_ring_words(n_st, cc_e.pm.kS_c, cc_e.pm.f_bits)
-                                        W_full = hx.words_per_stream(V_e, kS_e)
+                                cc_e = fitq_codes.CodeChoice(cname_e, snapshot=snap if snap in VALID_VERIFY_SNAPSHOTS else "1.0")
+                                if cc_e.pm.is_split:
+                                    n_st = r_e // V_e
+                                    W_c, W_f = hx.split_ring_words(n_st, cc_e.pm.kS_c, cc_e.pm.f_bits)
+                                    W_full = hx.words_per_stream(V_e, kS_e)
+                                    rw_e = nf_e * W_full + W_c + W_f
+                                    if nbytes == 4 * R_e * rw_e:
+                                        arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
                                         cpad = 32 * W_c - n_st * cc_e.pm.kS_c
                                         if cpad and int(np.count_nonzero(arr_u4[:, nf_e * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))):
                                             t_errors.append(f"tensor {name!r}: non-zero coarse pad bits in packedrow tail piece (SPEC §5.6)")
-                                    else:
+                                        if cc_e.pm.f_bits == 1 and (n_st % 8) != 0:
+                                            rem_f = n_st % 8
+                                            fpad_byte = (~((1 << rem_f) - 1)) & 0xFF
+                                            fpad_mask = np.uint32(fpad_byte * 0x01010101)
+                                            if int(np.count_nonzero(arr_u4[:, -1] & fpad_mask)):
+                                                t_errors.append(f"tensor {name!r}: non-zero fine pad bits in packedrow tail piece")
+                                        del arr_u4
+                                else:
+                                    rw_e = hx.row_words(d_e, V_e, kS_e)
+                                    if nbytes == 4 * R_e * rw_e:
+                                        arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
                                         pad = -(r_e // V_e * kS_e) % 32
                                         if pad and int(np.count_nonzero(arr_u4[:, -1] & np.uint32((1 << pad) - 1))):
                                             t_errors.append(f"tensor {name!r}: non-zero pad bits in packedrow tail piece (SPEC §5.6)")
-                                    del arr_u4
+                                        del arr_u4
         checked = False
         if thash is not None and want_tsha is not None:
             checked = True

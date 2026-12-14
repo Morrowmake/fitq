@@ -73,7 +73,11 @@ def rows_refusal(d: int, choice) -> str | None:
     if (r // V) * choice.pm.kS_c < choice.L:
         return (f"{choice.name} cannot encode a tail ring of {r} values ({(r // V) * choice.pm.kS_c} coarse bits < "
                 f"state length L={choice.L})")
-    if (r // V // 2) % choice.phases:
+    if choice.pm.is_fitq2:
+        if (r // V) % choice.phases:
+            return (f"{choice.name} cannot encode a tail ring of {r} values ({r // V} steps): ring step count must be "
+                    f"a multiple of step phase period {choice.phases} (d mod 256 multiple of {V * choice.phases})")
+    elif (r // V // 2) % choice.phases:
         return (f"{choice.name} cannot encode a tail ring of {r} values ({r // V} steps): half a ring must keep the "
                 f"step phase (period {choice.phases}), so d mod 256 must be a multiple of {2 * V * choice.phases}")
     return None
