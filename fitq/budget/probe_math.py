@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from collections import OrderedDict
+import functools
 import hashlib
 import json
 import math
@@ -82,6 +83,24 @@ PROBE_PAIRS: dict[str, dict[str, str]] = {
     "t3_t5": {"low_mlp": "t3_eq", "low_attn": "t3_eq", "high": "t5_eq"},
     "t2p5_t4": {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t4_eq"},
 }
+# Calibrated FITQ 2.0-dev Gaussian-sigma clipped rotated stand-in probe specs: name -> (qmax, clip_sigma)
+PROBE_SPECS_20: dict[str, tuple[float, float]] = {
+    "fq2_eq": (3.0, 2.74),    # realized Gaussian rel_mse ~ 0.0700 (matches fq2   = 0.06990)
+    "fq2p5_eq": (4.0, 2.55),  # realized Gaussian rel_mse ~ 0.0355 (matches fq2p5 = 0.03554)
+    "fq3_eq": (6.0, 2.75),    # realized Gaussian rel_mse ~ 0.0184 (matches fq3   = 0.01838)
+    "fq4_eq": (15.0, 3.47),   # realized Gaussian rel_mse ~ 0.0045 (matches fq4   = 0.00451)
+    "fq5_eq": (31.0, 3.62),   # realized Gaussian rel_mse ~ 0.00116 (matches fq5  = 0.00116)
+}
+PROBE_PAIRS_20: dict[str, dict[str, str]] = {
+    "t2p5_t5": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
+    "t3_t5": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
+    "t2p5_t4": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
+    "fq2_fq4": {"low_mlp": "fq2_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
+    "fq2_fq5": {"low_mlp": "fq2_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
+    "fq2p5_fq5": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
+    "fq3_fq5": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
+    "fq2p5_fq4": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
+}
 DEFAULT_PROBE_PAIR = "t2p5_t5"
 
 GAMMA_DEFAULT = 0.50
@@ -91,8 +110,57 @@ GAMMA_MAX = 1.35
 ROLE_GROUPS_2PT: tuple[str, ...] = ("attn", "mlp", "experts_down", "experts_gate_up")
 
 _WIDTH_SORT_ORDER: dict[str, float] = {
+    "fq0p5": 0.5, "fq0p75": 0.75, "fq1": 1.0, "fq1p25": 1.25, "fq1p5": 1.5, "fq1p75": 1.75,
+    "fq2": 2.0, "fq2p5": 2.5, "fq3": 3.0, "fq3p5": 3.5, "fq4": 4.0, "fq4p5": 4.5, "fq5": 5.0, "fq6": 6.0,
     "2": 2.0, "2.5": 2.5, "3": 3.0, "3.5": 3.5, "4": 4.0, "t5": 5.0, "t6": 6.0, "8": 8.0,
 }
+
+
+@functools.lru_cache(maxsize=2)
+def _load_fitq20_width_mse() -> tuple[tuple[str, ...], dict[str, float]]:
+    p = Path(__file__).resolve().parent / "presets" / "codes_fitq20.json"
+    codes = json.loads(p.read_text(encoding="utf-8")).get("codes") or {}
+    order: list[str] = []
+    mse_map: dict[str, float] = {}
+    for rk, entry in sorted(codes.items(), key=lambda kv: float(kv[0])):
+        code = str(entry["code"])
+        w_key = "8" if code == "plain8" else code
+        order.append(w_key)
+        mse_map[w_key] = float(entry["mse_1x_measured"]["gauss"])
+    return tuple(order), mse_map
+
+
+def width_mse_map(fmt: str = "1.0") -> dict[str, float]:
+    """Return normalized Gaussian MSE lookup map for FITQ ``1.0`` or ``2.0-dev``."""
+    if fmt == "1.0":
+        return dict(WIDTH_MSE)
+    if fmt == "2.0-dev":
+        return dict(_load_fitq20_width_mse()[1])
+    raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
+
+
+def width_order_for(fmt: str = "1.0") -> tuple[str, ...]:
+    """Return canonical ordered width keys for FITQ ``1.0`` or ``2.0-dev``."""
+    if fmt == "1.0":
+        return WIDTH_ORDER
+    if fmt == "2.0-dev":
+        return _load_fitq20_width_mse()[0]
+    raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
+
+
+def probe_points_for(probe_pair: str = DEFAULT_PROBE_PAIR, *, fmt: str = "1.0") -> dict[str, str]:
+    """Return ``{'low_mlp': ..., 'low_attn': ..., 'high': ...}`` probe spec names for ``probe_pair`` and ``fmt``."""
+    if fmt == "2.0-dev":
+        pair = PROBE_PAIRS_20.get(probe_pair)
+        if pair is None:
+            raise ValueError(f"unknown probe_pair {probe_pair!r} for format '2.0-dev'; expected one of {tuple(PROBE_PAIRS_20)}")
+        return dict(pair)
+    if fmt == "1.0":
+        pair = PROBE_PAIRS.get(probe_pair)
+        if pair is None:
+            raise ValueError(f"unknown probe_pair {probe_pair!r}; expected one of {tuple(PROBE_PAIRS)}")
+        return dict(pair)
+    raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
 
 
 def _rht_signs_batched(count: int, dim: int, seed_base: int, seed_stride: int, device: torch.device) -> torch.Tensor:
@@ -381,11 +449,11 @@ def _rotated_standin_clipped(
     return q, ((err_sq / norm_sq) if norm_sq > 0.0 else 0.0)
 
 
-def _probe_spec_for_unit(role: str, pt: str, probe_pair: str = DEFAULT_PROBE_PAIR) -> tuple[str, float, float]:
+def _probe_spec_for_unit(
+    role: str, pt: str, probe_pair: str = DEFAULT_PROBE_PAIR, *, fmt: str = "1.0",
+) -> tuple[str, float, float]:
     """Resolve ``(spec_name, qmax, clip_sigma)`` for a unit role and 2-point probe tag ``'lo'`` or ``'hi'``."""
-    pair = PROBE_PAIRS.get(probe_pair)
-    if pair is None:
-        raise ValueError(f"unknown probe_pair {probe_pair!r}; expected one of {tuple(PROBE_PAIRS)}")
+    pair = probe_points_for(probe_pair, fmt=fmt)
     if pt == "hi":
         name = pair["high"]
     elif pt == "lo":
@@ -393,7 +461,8 @@ def _probe_spec_for_unit(role: str, pt: str, probe_pair: str = DEFAULT_PROBE_PAI
         name = pair["low_mlp"] if is_mlp_low else pair["low_attn"]
     else:
         raise ValueError(f"unknown probe tag {pt!r}; expected 'lo' or 'hi'")
-    qmax, clip_sigma = PROBE_SPECS[name]
+    specs = PROBE_SPECS_20 if fmt == "2.0-dev" else PROBE_SPECS
+    qmax, clip_sigma = specs[name]
     return name, qmax, clip_sigma
 
 
@@ -474,12 +543,15 @@ def _interp_map_kl_by_regime(anchor_map_kl: dict[int, float], n_layers: int, reg
     }
 
 
-def _curve_from_probe(kl_probe: float, mse_probe: float | None = None) -> dict[str, float]:
+def _curve_from_probe(kl_probe: float, mse_probe: float | None = None, *, fmt: str = "1.0") -> dict[str, float]:
     kl_p = max(0.0, float(kl_probe))
-    ref_mse = float(mse_probe) if (mse_probe is not None and mse_probe > 1e-12) else WIDTH_MSE["t5"]
-    curve = {w: round(kl_p * (WIDTH_MSE[w] / ref_mse), 10) for w in WIDTH_ORDER}
+    w_mse = width_mse_map(fmt)
+    w_order = width_order_for(fmt)
+    hi_key = "fq5" if fmt == "2.0-dev" else "t5"
+    ref_mse = float(mse_probe) if (mse_probe is not None and mse_probe > 1e-12) else w_mse[hi_key]
+    curve = {w: round(kl_p * (w_mse[w] / ref_mse), 10) for w in w_order}
     run = None
-    for w in WIDTH_ORDER:
+    for w in w_order:
         run = curve[w] if run is None else min(run, curve[w])
         curve[w] = run
     return curve
@@ -498,8 +570,10 @@ def _slope_from_2pt(kl_l: float, ml: float, kl_h: float, mh: float) -> float:
     return 0.0
 
 
-def _curve_from_2pt(kl_lo: float, m_lo: float, kl_hi: float, m_hi: float) -> tuple[dict[str, float], float]:
-    """Reconstruct strictly convex floor-cancelled KL(w) across WIDTH_ORDER and diagnostic ``gamma``."""
+def _curve_from_2pt(
+    kl_lo: float, m_lo: float, kl_hi: float, m_hi: float, *, fmt: str = "1.0",
+) -> tuple[dict[str, float], float]:
+    """Reconstruct strictly convex floor-cancelled KL(w) across width order and diagnostic ``gamma``."""
     raw_kl_l, raw_kl_h = float(kl_lo), float(kl_hi)
     ml, mh = float(m_lo), float(m_hi)
     if not (math.isfinite(raw_kl_l) and math.isfinite(raw_kl_h) and math.isfinite(ml) and math.isfinite(mh)):
@@ -511,9 +585,11 @@ def _curve_from_2pt(kl_lo: float, m_lo: float, kl_hi: float, m_hi: float) -> tup
         raw_gamma = math.log(kl_l / kl_h) / math.log(ml / mh)
         gamma = max(GAMMA_MIN, min(GAMMA_MAX, raw_gamma))
     slope = _slope_from_2pt(kl_l, ml, kl_h, mh)
-    curve = {w: round(slope * WIDTH_MSE[w], 10) for w in WIDTH_ORDER}
+    w_mse = width_mse_map(fmt)
+    w_order = width_order_for(fmt)
+    curve = {w: round(slope * w_mse[w], 10) for w in w_order}
     run = None
-    for w in WIDTH_ORDER:
+    for w in w_order:
         run = curve[w] if run is None else min(run, curve[w])
         curve[w] = run
     return curve, float(gamma)
@@ -546,7 +622,11 @@ def _combine_domain_curves(
             for uid in all_uids if uid in domain_curves[doms[0]]
         }
     dom_scales = {
-        d: _median_pos([float(c.get("4", c.get("t6", 0.0))) for uid, c in domain_curves[d].items() if uid != "head"])
+        d: _median_pos([
+            float(c.get("4", c.get("fq4", c.get("t6", c.get("fq6", 0.0)))))
+            for uid, c in domain_curves[d].items()
+            if uid != "head"
+        ])
         for d in doms
     }
     global_scale = _median_pos(list(dom_scales.values()))
@@ -723,8 +803,12 @@ def _assemble_sensitivity_doc(
     route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
     kl_mask_summary: dict[str, Any] | None = None,
     sensitivity_format: str = "fitq-sensitivity/1",
+    fitq_fmt: str = "1.0",
+    starts: int = 1,
 ) -> dict:
     """Assemble legacy 1-point ``fitq-sensitivity/1`` document from anchor maps, iso^2, and direct L0/L1 KL."""
+    w_mse = width_mse_map(fitq_fmt)
+    default_hi_mse = w_mse["fq5" if fitq_fmt == "2.0-dev" else "t5"]
     domain_curves: dict[str, dict[str, dict[str, float]]] = {}
     layer_gains_by_domain: dict[str, dict[int, float]] = {}
     all_uids = [u["uid"] for u in units_meta] + (["head"] if head_curve_by_domain else [])
@@ -738,16 +822,17 @@ def _assemble_sensitivity_doc(
             d_map_kl=layer_map_kl_by_domain.get(d, {}),
             d_sub_raw=(sublayer_map_kl_by_domain.get(d) or {}) if sublayer_map_kl_by_domain else {},
             d_direct_raw=direct_unit_kl_by_domain.get(d, {}),
-            group_names=("attn", "mlp"), group_fn=_sublayer_of_uid, default_mse=WIDTH_MSE["t5"],
+            group_names=("attn", "mlp"), group_fn=_sublayer_of_uid, default_mse=default_hi_mse,
         )
         layer_gains_by_domain[d] = lg
-        dc = {um["uid"]: _curve_from_probe(*resolved[um["uid"]]) for um in units_meta}
+        dc = {um["uid"]: _curve_from_probe(*resolved[um["uid"]], fmt=fitq_fmt) for um in units_meta}
         if head_curve_by_domain and d in head_curve_by_domain:
             dc["head"] = {w: head_curve_by_domain[d][w] for w in _sorted_width_keys(head_curve_by_domain[d])}
         domain_curves[d] = dc
 
     doc: dict[str, Any] = {
         "format": sensitivity_format, "model": str(model_path),
+        **({"fitq_format": fitq_fmt, "starts": int(starts)} if fitq_fmt == "2.0-dev" else {}),
         "method": "rotated_standin_kl_fp32_submapinterp" if has_sublayer_maps else "rotated_standin_kl_fp32_mapinterp",
         "probe_bits": TRUNK_PROBE_BITS, "rows": int(rows), "seq_len": int(seq_len), "seed": int(seed),
         "domains": list(domains),
@@ -770,8 +855,13 @@ def _assemble_sensitivity_doc_2pt(
     route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
     kl_mask_summary: dict[str, Any] | None = None,
     sensitivity_format: str = "fitq-sensitivity/1",
+    fitq_fmt: str = "1.0",
+    starts: int = 1,
 ) -> dict:
     """Assemble floor-cancelling 2-point FP32 ``fitq-sensitivity/1`` document with role-separated anchor streams."""
+    w_mse = width_mse_map(fitq_fmt)
+    default_lo_mse = w_mse["fq2p5" if fitq_fmt == "2.0-dev" else "2.5"]
+    default_hi_mse = w_mse["fq5" if fitq_fmt == "2.0-dev" else "t5"]
     domain_curves: dict[str, dict[str, dict[str, float]]] = {}
     layer_gains_by_domain: dict[str, dict[int, float]] = {}
     gamma_accum: dict[str, list[float]] = {u["uid"]: [] for u in units_meta}
@@ -792,7 +882,7 @@ def _assemble_sensitivity_doc_2pt(
             d_map_kl=probes["lo"]["layer_map_kl_by_domain"].get(d, {}),
             d_sub_raw=probes["lo"]["sublayer_map_kl_by_domain"].get(d, {}),
             d_direct_raw=probes["lo"]["direct_unit_kl_by_domain"].get(d, {}),
-            group_names=ROLE_GROUPS_2PT, group_fn=_role_group_of_unit, default_mse=WIDTH_MSE["2.5"],
+            group_names=ROLE_GROUPS_2PT, group_fn=_role_group_of_unit, default_mse=default_lo_mse,
             grp_share_override=grp_share, layer_ratio_override=layer_ratio,
         )
         res_hi, lg_hi = _resolve_probe_kls_for_domain(
@@ -801,7 +891,7 @@ def _assemble_sensitivity_doc_2pt(
             d_map_kl=probes["hi"]["layer_map_kl_by_domain"].get(d, {}),
             d_sub_raw=probes["hi"]["sublayer_map_kl_by_domain"].get(d, {}),
             d_direct_raw=probes["hi"]["direct_unit_kl_by_domain"].get(d, {}),
-            group_names=ROLE_GROUPS_2PT, group_fn=_role_group_of_unit, default_mse=WIDTH_MSE["t5"],
+            group_names=ROLE_GROUPS_2PT, group_fn=_role_group_of_unit, default_mse=default_hi_mse,
             grp_share_override=grp_share, layer_ratio_override=layer_ratio,
         )
         layer_gains_by_domain[d] = lg_hi
@@ -810,7 +900,7 @@ def _assemble_sensitivity_doc_2pt(
             uid = um["uid"]
             kl_lo, m_lo = res_lo[uid]
             kl_hi, m_hi = res_hi[uid]
-            curve, gamma = _curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
+            curve, gamma = _curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi, fmt=fitq_fmt)
             kl_l_cl, kl_h_cl = max(0.0, float(kl_lo)), max(0.0, float(kl_hi))
             slope = _slope_from_2pt(kl_l_cl, float(m_lo), kl_h_cl, float(m_hi))
             dc[uid] = curve
@@ -822,9 +912,10 @@ def _assemble_sensitivity_doc_2pt(
 
     doc: dict[str, Any] = {
         "format": sensitivity_format, "model": str(model_path),
+        **({"fitq_format": fitq_fmt, "starts": int(starts)} if fitq_fmt == "2.0-dev" else {}),
         "method": "rotated_standin_2pt_fp32_submapinterp",
         "activation_route": "fp32", "sensitivity_mode": "2pt-fp32",
-        "probe_pair": str(probe_pair), "probe_points": dict(PROBE_PAIRS[probe_pair]),
+        "probe_pair": str(probe_pair), "probe_points": probe_points_for(probe_pair, fmt=fitq_fmt),
         "gamma_by_unit": {uid: round(sum(gs) / float(len(gs)), 6) for uid, gs in sorted(gamma_accum.items()) if gs},
         "chaos_floor_by_unit": {
             uid: round(sum(fs) / float(len(fs)), 10) for uid, fs in sorted(chaos_floor_accum.items()) if fs
@@ -1108,10 +1199,16 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     ref = shards[0]
     sens_mode = str(ref.get("sensitivity_mode") or "1pt-legacy")
     probe_pair = str(ref.get("probe_pair") or DEFAULT_PROBE_PAIR)
+    fitq_fmt = str(ref.get("fitq_format") or "1.0")
+    starts = int(ref.get("starts") or 1)
     for s in shards[1:]:
         for k in ("model", "rows", "seq_len", "seed", "n_layers", "domains"):
             if s.get(k) != ref.get(k):
                 raise AutoSensitivityError(f"--merge: shard mismatch on {k!r}: {s.get(k)!r} != {ref.get(k)!r}")
+        if str(s.get("fitq_format") or "1.0") != fitq_fmt:
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'fitq_format': {s.get('fitq_format')!r} != {fitq_fmt!r}")
+        if int(s.get("starts") or 1) != starts:
+            raise AutoSensitivityError(f"--merge: shard mismatch on 'starts': {s.get('starts')!r} != {starts!r}")
         if str(s.get("sensitivity_mode") or "1pt-legacy") != sens_mode:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'sensitivity_mode': {s.get('sensitivity_mode')!r} != {sens_mode!r}")
         if sens_mode == "2pt-fp32" and str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
@@ -1162,6 +1259,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
             expert_errors=expert_errors or None, route_rows=ref.get("route_rows"),
             routed_energy=routed_energy if has_re else None,
             kl_mask_summary=ref.get("kl_mask_summary"),
+            fitq_fmt=fitq_fmt, starts=starts,
         ))
     ps = probes_merged["legacy"]
     has_sub = any(bool(ps["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
@@ -1174,6 +1272,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
         expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps["sublayer_map_kl_by_domain"] if has_sub else None,
         route_rows=ref.get("route_rows"), routed_energy=routed_energy if has_re else None,
         kl_mask_summary=ref.get("kl_mask_summary"),
+        fitq_fmt=fitq_fmt, starts=starts,
     ))
 
 

@@ -44,7 +44,9 @@ from fitq.budget.probe_math import (
     GAMMA_MAX,
     GAMMA_MIN,
     PROBE_PAIRS,
+    PROBE_PAIRS_20,
     PROBE_SPECS,
+    PROBE_SPECS_20,
     ROLE_GROUPS_2PT,
     SENSITIVITY_MODES,
     SHARD_FORMAT,
@@ -104,8 +106,11 @@ from fitq.budget.probe_math import (
     merge_shards,
     parse_row_slice,
     plan_stream_waves,
+    probe_points_for,
     pwrite_raw_tensor_rows,
     resolve_stream_wave_size,
+    width_mse_map,
+    width_order_for,
 )
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER, preset_role_ratio
 from fitq.convert.a8 import quantize_activation_a8_orig_basis  # noqa: F401
@@ -179,6 +184,7 @@ from fitq.text.schema import (
 
 SENSITIVITY_FORMAT = "fitq-sensitivity/1"
 HEAD_T6_VS_PLAIN6_RATIO = preset_role_ratio("6", "head")
+HEAD_FQ6_VS_PLAIN6_RATIO = preset_role_ratio("6", "head", preset="codes_fitq20.json")
 
 
 _DEFAULT_ROTATED_STANDIN_DETAIL = _rotated_standin_detail
@@ -202,6 +208,7 @@ def run_auto_sensitivity(
     expert_source: str = "auto", max_host_ram_bytes: int | None = None,
     sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
     rot_in_sharded_max: int | None = 128, tp_safe: int = 1,
+    fitq_fmt: str = "1.0", starts: int = 1,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
     from fitq.format.hadamard import tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
@@ -228,10 +235,20 @@ def run_auto_sensitivity(
         stream_wave_size, stream_ram_cap_bytes=1 << 30, slot_bytes=1,
         est_live_slots_per_stream=1, total_streams=1, has_history=False,
     )
+    if fitq_fmt not in ("1.0", "2.0-dev"):
+        raise AutoSensitivityError(f"--format must be '1.0' or '2.0-dev', got {fitq_fmt!r}")
+    starts = int(starts)
+    if starts not in (1, 2, 4):
+        raise AutoSensitivityError(f"--starts must be 1, 2, or 4, got {starts!r}")
+    if starts != 1 and fitq_fmt != "2.0-dev":
+        raise AutoSensitivityError(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
+    is_20 = fitq_fmt == "2.0-dev"
+    w_mse = width_mse_map(fitq_fmt)
     if sensitivity_mode not in SENSITIVITY_MODES:
         raise AutoSensitivityError(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
-    if probe_pair not in PROBE_PAIRS:
-        raise AutoSensitivityError(f"--probe-pair must be one of {tuple(PROBE_PAIRS)}, got {probe_pair!r}")
+    valid_pairs = PROBE_PAIRS_20 if is_20 else PROBE_PAIRS
+    if probe_pair not in valid_pairs:
+        raise AutoSensitivityError(f"--probe-pair must be one of {tuple(valid_pairs)} for format {fitq_fmt!r}, got {probe_pair!r}")
     is_2pt = sensitivity_mode == "2pt-fp32"
     probe_tags: tuple[str, ...] = ("lo", "hi") if is_2pt else ("legacy",)
     group_names: tuple[str, ...] = ROLE_GROUPS_2PT if is_2pt else ("attn", "mlp")
@@ -239,7 +256,11 @@ def run_auto_sensitivity(
     model_path, text_path, out_path = Path(model_dir), Path(text_dir), Path(out_dir)
     shard_idx, num_shards = _parse_shard(shard)
 
-    info = automap.inspect_model(model_path, model_settings=model_settings)
+    info = (
+        automap.inspect_model(model_path, model_settings=model_settings, fmt=fitq_fmt)
+        if is_20
+        else automap.inspect_model(model_path, model_settings=model_settings)
+    )
     units: list[automap.AllocUnit] = list(info["units"])
     lm_head_unit: automap.AllocUnit | None = info["lm_head_unit"]
     n_layers, is_moe = int(info["n_layers"]), bool(info["is_moe"])
@@ -576,7 +597,7 @@ def run_auto_sensitivity(
             rim = _unit_rot_in_max(W, u)
             if pt == "legacy":
                 return _rotated_standin_detail(W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev)
-            _sname, qmax, clip_sigma = _probe_spec_for_unit(u.role, pt, probe_pair)
+            _sname, qmax, clip_sigma = _probe_spec_for_unit(u.role, pt, probe_pair, fmt=fitq_fmt)
             return _rotated_standin_detail(
                 W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev,
                 qmax=qmax, clip_sigma=clip_sigma,
@@ -584,8 +605,8 @@ def run_auto_sensitivity(
 
         def _standin_param_pair(W: torch.Tensor, u: automap.AllocUnit, u_seed: int, idx_p: int):
             rim = _unit_rot_in_max(W, u)
-            _, qm_lo, cs_lo = _probe_spec_for_unit(u.role, "lo", probe_pair)
-            _, qm_hi, cs_hi = _probe_spec_for_unit(u.role, "hi", probe_pair)
+            _, qm_lo, cs_lo = _probe_spec_for_unit(u.role, "lo", probe_pair, fmt=fitq_fmt)
+            _, qm_hi, cs_hi = _probe_spec_for_unit(u.role, "hi", probe_pair, fmt=fitq_fmt)
             return _rotated_standin_multi_detail(
                 W, [(qm_lo, cs_lo), (qm_hi, cs_hi)], seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev,
             )
@@ -791,7 +812,7 @@ def run_auto_sensitivity(
                             if not bool(torch.isfinite(iso_sq_accum_dev).all()):
                                 raise AutoSensitivityError(f"non-finite isolated error on {u.uid}")
                             iso_sq_per_row = (iso_sq_accum_dev / float(len(l_apps))).cpu().tolist()
-                            def_mse = WIDTH_MSE["2.5"] if pt == "lo" else WIDTH_MSE["t5"]
+                            def_mse = w_mse["fq2p5" if is_20 else "2.5"] if pt == "lo" else w_mse["fq5" if is_20 else "t5"]
                             frob_mse = (tot_err_sq / tot_norm_sq) if tot_norm_sq > 0.0 else def_mse
                             for d, r_idxs in dom_rows.items():
                                 ps["unit_iso_sq_by_domain"][d][u.uid] = [_weighted_domain_mean(iso_sq_per_row, r_idxs, row_active_weights), frob_mse]
@@ -1323,10 +1344,12 @@ def run_auto_sensitivity(
                     del W_q
                     _free_mem(dev)
                 kl6_rows, kl8_rows = res_h
+            head_ratio = HEAD_FQ6_VS_PLAIN6_RATIO if is_20 else HEAD_T6_VS_PLAIN6_RATIO
+            head_hi_key = "fq6" if is_20 else "t6"
             for d, r_idxs in dom_rows.items():
                 kl_p8 = _weighted_domain_mean(kl8_rows, r_idxs, row_kl_weights)
-                kl_t6 = max(_weighted_domain_mean(kl6_rows, r_idxs, row_kl_weights) * HEAD_T6_VS_PLAIN6_RATIO, kl_p8)
-                head_curve_by_domain[d] = {"t6": round(kl_t6, 10), "8": round(kl_p8, 10)}
+                kl_hi = max(_weighted_domain_mean(kl6_rows, r_idxs, row_kl_weights) * head_ratio, kl_p8)
+                head_curve_by_domain[d] = {head_hi_key: round(kl_hi, 10), "8": round(kl_p8, 10)}
         stream_stats = {
             "wave_size": int(W_wave), "num_waves": len(waves),
             "peak_live_slots": int(streams.peak_live_slots), "peak_live_bytes": int(streams.peak_live_bytes),
@@ -1363,6 +1386,7 @@ def run_auto_sensitivity(
     if num_shards > 1:
         shard_doc: dict[str, Any] = {
             "format": SHARD_FORMAT, "model": str(model_path), "shard": int(shard_idx), "num_shards": int(num_shards),
+            **({"fitq_format": fitq_fmt, "starts": int(starts)} if is_20 else {}),
             "sensitivity_mode": sensitivity_mode, "rows": int(B), "route_rows": int(eff_route_rows), "seq_len": int(S),
             "seed": int(seed), "n_layers": int(n_layers), "domains": domains, "layer_regimes": regimes,
             "units_meta": units_meta, "head_curve_by_domain": head_curve_by_domain,
@@ -1388,6 +1412,7 @@ def run_auto_sensitivity(
             expert_errors=expert_errors or None, route_rows=eff_route_rows,
             routed_energy=routed_energy if has_routed_energy else None,
             kl_mask_summary=kl_mask_summary,
+            fitq_fmt=fitq_fmt, starts=starts,
         ))
         res_out["stream_stats"] = stream_stats
         return res_out
@@ -1402,6 +1427,7 @@ def run_auto_sensitivity(
         expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps_leg["sublayer_map_kl_by_domain"] if has_sub_maps else None,
         route_rows=eff_route_rows, routed_energy=routed_energy if has_routed_energy else None,
         kl_mask_summary=kl_mask_summary,
+        fitq_fmt=fitq_fmt, starts=starts,
     ))
     res_out["stream_stats"] = stream_stats
     return res_out
@@ -1423,8 +1449,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
     p.add_argument("--sensitivity-mode", default=DEFAULT_SENSITIVITY_MODE, choices=list(SENSITIVITY_MODES),
                    help="Sensitivity probe mode: 2pt-fp32 (default) or 1pt-legacy (A/B validation)")
-    p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(PROBE_PAIRS),
+    p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
                    help=f"2-point low+high probe pair for 2pt-fp32 mode (default: {DEFAULT_PROBE_PAIR})")
+    p.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
+                   help="FITQ container format snapshot (default: 1.0; '2.0-dev' selects fq0p5..fq6 distortion curves and probe specs)")
+    p.add_argument("--starts", type=int, default=1, choices=[1, 2, 4],
+                   help="Cyclic tail-biting multi-start count for FITQ 2.0-dev sensitivity metadata (default: 1; 2 or 4 requires --format 2.0-dev)")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit")
@@ -1471,6 +1501,7 @@ def main(argv: list[str] | None = None) -> int:
             max_host_ram_bytes=(_parse_byte_size(a.max_host_ram) if a.max_host_ram else None),
             sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
             rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128), tp_safe=1,
+            fitq_fmt=a.format, starts=a.starts,
         )
     except (AutoSensitivityError, automap.AutoMapError, ValueError, FileNotFoundError) as e:
         print(f"fitq auto_sensitivity: {e}", file=sys.stderr)

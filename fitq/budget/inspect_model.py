@@ -25,7 +25,28 @@ VALID_VISION = ("omit", "int8", "exact")
 VALID_MTP = ("keep", "omit")
 VALID_EMBEDDING = ("int8row", "exact")
 VALID_TABLE = ("int8row", "t4", "t6", "exact")
+_PACKED_TABLE_CODES_20: tuple[str, ...] = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq6")
+VALID_EMBEDDING_20: tuple[str, ...] = ("int8row", *_PACKED_TABLE_CODES_20, "exact")
+VALID_TABLE_20: tuple[str, ...] = ("int8row", "packed4row", *_PACKED_TABLE_CODES_20, "exact")
 VALID_ALLOC = ("fast", "sensitivity")
+
+
+def valid_embedding_modes(fmt: str = "1.0") -> tuple[str, ...]:
+    """Return valid ``--embedding`` storage modes for FITQ snapshot ``fmt``."""
+    if fmt == "2.0-dev":
+        return VALID_EMBEDDING_20
+    if fmt == "1.0":
+        return VALID_EMBEDDING
+    raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
+
+
+def valid_table_modes(fmt: str = "1.0") -> tuple[str, ...]:
+    """Return valid ``--table`` storage modes for FITQ snapshot ``fmt``."""
+    if fmt == "2.0-dev":
+        return VALID_TABLE_20
+    if fmt == "1.0":
+        return VALID_TABLE
+    raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
 
 # Intermediate fractional per-expert mean widths offered inside DP for skewed MoE units (exact half-bit sums)
 _PE_FRAC_MEAN_WIDTHS: tuple[str, ...] = ("2.25", "2.75", "3.125", "3.25", "3.375", "3.75", "4.5")
@@ -394,6 +415,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     table_bytes_t4 = 0.0
     table_bytes_t6 = 0.0
     table_bytes_exact = 0.0
+    table_bytes_packed4row = 0.0
+    table_bytes_packed_20: dict[str, float] = {c: 0.0 for c in _PACKED_TABLE_CODES_20} if fmt == "2.0-dev" else {}
     vision_bytes_exact = 0.0
     vision_bytes_int8 = 0.0
     vision_vram_bytes_int8 = 0.0
@@ -408,6 +431,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     embed_shape: list[int] | None = None
     embed_bytes_int8 = 0.0
     embed_bytes_exact = 0.0
+    embed_bytes_packed_20: dict[str, float] = {c: 0.0 for c in _PACKED_TABLE_CODES_20} if fmt == "2.0-dev" else {}
     lm_head_shape: list[int] | None = None
     lm_head_key: str | None = None
     pinned_non16_exact: list[str] = []
@@ -477,6 +501,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 emb_b_exact = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
                 embed_bytes_int8 += emb_b
                 embed_bytes_exact += emb_b_exact
+                if fmt == "2.0-dev":
+                    for c_emb in _PACKED_TABLE_CODES_20:
+                        embed_bytes_packed_20[c_emb] += float(
+                            mem.tensor_storage_bytes(shape, "packed", bits=float(CODES_20[c_emb]["bits"]))
+                        )
                 fixed_text_non_head_bytes += emb_b
                 replicated_text_vram_bytes += emb_b
             elif role == "lm_head":
@@ -513,6 +542,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 table_bytes_t4 += tb_t4
                 table_bytes_t6 += tb_t6
                 table_bytes_exact += tb_ex
+                if fmt == "2.0-dev":
+                    table_bytes_packed4row += tb_t4
+                    for c_tbl in _PACKED_TABLE_CODES_20:
+                        table_bytes_packed_20[c_tbl] += float(
+                            mem.tensor_storage_bytes(shape, "packed", bits=float(CODES_20[c_tbl]["bits"]))
+                        )
                 host_table_bytes += tb_int8
             elif st is not None and st.host_side(name):
                 hc_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
@@ -731,18 +766,26 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "fixed_text_vram_bytes": fixed_text_vram_bytes,
         "fixed_text_non_head_bytes": fixed_text_non_head_bytes,
         "replicated_text_vram_bytes": replicated_text_vram_bytes, "embed_shape": embed_shape,
-        "embed_bytes_by_mode": {"int8row": embed_bytes_int8, "exact": embed_bytes_exact},
+        "embed_bytes_by_mode": (
+            {"int8row": embed_bytes_int8, **embed_bytes_packed_20, "exact": embed_bytes_exact}
+            if fmt == "2.0-dev"
+            else {"int8row": embed_bytes_int8, "exact": embed_bytes_exact}
+        ),
         "lm_head_shape": lm_head_shape, "lm_head_16_aligned": lm_head_16_aligned,
         "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
         "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
         "host_table_const_bytes": host_table_const_bytes,
-        "table_bytes_by_mode": {
-            "int8row": table_bytes_int8,
-            "t4": table_bytes_t4,
-            "t6": table_bytes_t6,
-            "exact": table_bytes_exact,
-        },
+        "table_bytes_by_mode": (
+            {"int8row": table_bytes_int8, "packed4row": table_bytes_packed4row, **table_bytes_packed_20, "exact": table_bytes_exact}
+            if fmt == "2.0-dev"
+            else {
+                "int8row": table_bytes_int8,
+                "t4": table_bytes_t4,
+                "t6": table_bytes_t6,
+                "exact": table_bytes_exact,
+            }
+        ),
         "has_table": has_table, "table_mode": rules.TABLE_DEFAULT if has_table else None,
         "has_vision": has_vision, "has_mtp": has_mtp,
         "vision_bytes_by_mode": {"omit": 0.0, "int8": vision_bytes_int8, "exact": vision_bytes_exact},

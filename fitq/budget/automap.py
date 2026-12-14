@@ -74,8 +74,10 @@ from fitq.budget.inspect_model import (
     ROLE_IMPORTANCE_MOE,
     VALID_ALLOC,
     VALID_EMBEDDING,
+    VALID_EMBEDDING_20,
     VALID_MTP,
     VALID_TABLE,
+    VALID_TABLE_20,
     VALID_VISION,
     WIDTHMAP_FORMAT,
     _LAYER_RX,
@@ -95,6 +97,8 @@ from fitq.budget.inspect_model import (
     inspect_model,
     nearest_valid_bits,
     read_safetensors_headers,
+    valid_embedding_modes,
+    valid_table_modes,
 )
 
 
@@ -383,24 +387,30 @@ _BITS_TO_WIDTH_STR: dict[float, str] = {
     2.0: "2", 2.5: "2.5", 3.0: "3", 3.5: "3.5", 4.0: "4", 5.0: "t5", 6.0: "t6",
 }
 
-# FITQ 2.0-dev width ladder (fq0p5..fq6 + plain8) used strictly when fmt == "2.0-dev".
-FITQ20_LADDER: tuple[tuple[str, float, str, float], ...] = (
-    ("fq0p5", 0.5, "fq0p5", 0.5400),
-    ("fq0p75", 0.75, "fq0p75", 0.3820),
-    ("fq1", 1.0, "fq1", 0.2700),
-    ("fq1p25", 1.25, "fq1p25", 0.1910),
-    ("fq1p5", 1.5, "fq1p5", 0.1350),
-    ("fq1p75", 1.75, "fq1p75", 0.0955),
-    ("fq2", 2.0, "fq2", 0.0680),
-    ("fq2p5", 2.5, "fq2p5", 0.0352),
-    ("fq3", 3.0, "fq3", 0.0191),
-    ("fq3p5", 3.5, "fq3p5", 0.00914),
-    ("fq4", 4.0, "fq4", 0.00452),
-    ("fq4p5", 4.5, "fq4p5", 0.00228),
-    ("fq5", 5.0, "fq5", 0.00115),
-    ("fq6", 6.0, "fq6", 0.000303),
-    ("8", 8.0, "plain8", 0.000075),
-)
+# FITQ 2.0-dev width ladder (fq0p5..fq6 + plain8) loaded from presets/codes_fitq20.json (used strictly when fmt == "2.0-dev").
+def _load_codes_fitq20() -> dict:
+    codes_path = Path(__file__).resolve().parent / "presets" / "codes_fitq20.json"
+    return json.loads(codes_path.read_text(encoding="utf-8"))
+
+
+def _build_fitq20_ladder() -> tuple[tuple[str, float, str, float], ...]:
+    doc = _load_codes_fitq20()
+    codes = doc.get("codes")
+    if not isinstance(codes, dict) or not codes:
+        raise ValueError("presets/codes_fitq20.json: missing non-empty 'codes' table")
+    rows: list[tuple[str, float, str, float]] = []
+    for rk, entry in sorted(codes.items(), key=lambda kv: float(kv[0])):
+        bits = float(entry.get("bits", float(rk)))
+        code = str(entry["code"])
+        w_key = "8" if code == "plain8" else code
+        mse = float(entry["mse_1x_measured"]["gauss"])
+        if not math.isfinite(mse) or mse <= 0.0:
+            raise ValueError(f"presets/codes_fitq20.json: invalid gauss MSE for {code!r}: {mse!r}")
+        rows.append((w_key, bits, code, mse))
+    return tuple(rows)
+
+
+FITQ20_LADDER: tuple[tuple[str, float, str, float], ...] = _build_fitq20_ladder()
 WIDTH_BITS_20: dict[str, float] = {w: b for w, b, _, _ in FITQ20_LADDER}
 WIDTH_CODE_20: dict[str, str] = {w: c for w, _, c, _ in FITQ20_LADDER}
 WIDTH_MSE_20: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
@@ -484,15 +494,39 @@ _DIRICHLET_PSEUDOCOUNT_FRAC: float = 0.15
 _ROUTED_ENERGY_SHRINK_HITS: float = 16.0
 _ROUTED_ENERGY_MAX_MEDIAN_MULT: float = 20.0
 _EXPERT_ROLE_MSE_CACHE: dict[str, dict[str, float]] | None = None
+_EXPERT_ROLE_MSE_CACHE_20: dict[str, dict[str, float]] | None = None
 
 
-def _load_expert_role_mses() -> dict[str, dict[str, float]]:
-    """Load role-specific FITQ MSE curves from ``codes_fitq10.json`` for ``gate_up`` and ``down`` experts.
+def _load_expert_role_mses(fmt: str = "1.0") -> dict[str, dict[str, float]]:
+    """Load role-specific FITQ MSE curves from ``codes_fitq10.json`` (or ``codes_fitq20.json`` for ``2.0-dev``)
+    for ``gate_up`` and ``down`` experts.
 
-    Normalized so ``t3`` equals ``WIDTH_MSE['3']`` (preserving sensitivity curve scale), with ``t2``
-    extrapolated cleanly from ``t2p5`` via ``WIDTH_MSE['2'] / WIDTH_MSE['2.5']``.
+    Normalized so ``t3`` (1.0) or ``fq3`` (2.0-dev) equals its ladder Gaussian MSE, preserving sensitivity curve scale.
     """
-    global _EXPERT_ROLE_MSE_CACHE
+    global _EXPERT_ROLE_MSE_CACHE, _EXPERT_ROLE_MSE_CACHE_20
+    if fmt == "2.0-dev":
+        if _EXPERT_ROLE_MSE_CACHE_20 is not None:
+            return _EXPERT_ROLE_MSE_CACHE_20
+        out20: dict[str, dict[str, float]] = {}
+        try:
+            codes20 = _load_codes_fitq20().get("codes") or {}
+            for kind, rkey in (("gate_up", "experts_gate_up"), ("down", "experts_down")):
+                raw20: dict[str, float] = {}
+                for _rk, entry in sorted(codes20.items(), key=lambda kv: float(kv[0])):
+                    cname = str(entry["code"])
+                    if cname == "plain8":
+                        continue
+                    raw20[cname] = float(entry["vs_plain6_role"][rkey])
+                scale20 = WIDTH_MSE_20["fq3"] / raw20["fq3"]
+                out20[kind] = {w: v * scale20 for w, v in raw20.items()}
+        except Exception:
+            out20 = {
+                "gate_up": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
+                "down": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
+            }
+        _EXPERT_ROLE_MSE_CACHE_20 = out20
+        return out20
+
     if _EXPERT_ROLE_MSE_CACHE is not None:
         return _EXPERT_ROLE_MSE_CACHE
     codes_path = Path(__file__).resolve().parent / "presets" / "codes_fitq10.json"
@@ -770,7 +804,7 @@ def _evaluate_per_expert_option(
     ):
         return None
 
-    role_mse_map = w_mse if is_20 else _load_expert_role_mses().get(kind, WIDTH_MSE)
+    role_mse_map = _load_expert_role_mses(fmt=fmt).get(kind, w_mse)
     ws = np.array([w_bits[w] for w in cands], dtype=float)
     mses = np.array([role_mse_map.get(w, w_mse[w]) for w in cands], dtype=float)
     errs = weights_e[:, None] * mses[None, :]
@@ -1093,7 +1127,8 @@ def generate(
     if sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits)) != 1:
         raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
-                             ("--embedding", embedding, VALID_EMBEDDING), ("--table", table, VALID_TABLE),
+                             ("--embedding", embedding, valid_embedding_modes(fmt)),
+                             ("--table", table, valid_table_modes(fmt)),
                              ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")

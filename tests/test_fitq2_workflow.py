@@ -194,8 +194,11 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert "--starts" not in conv10
     pm10 = next(s for s in p10["stages"] if s["name"] == "plan_map")["config"]
     assert "fitq_format" not in pm10
+    sens10 = next(s for s in p10["stages"] if s["name"] == "sensitivity")["argv"]
+    assert "--format" not in sens10
+    assert "--starts" not in sens10
 
-    # 2. FITQ 2.0-dev with --starts 2 threads through plan, plan_map, and conv_argv
+    # 2. FITQ 2.0-dev with --starts 2 threads through plan, sensitivity, plan_map, and conv_argv
     r20 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
@@ -215,6 +218,9 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert conv20[conv20.index("--starts") + 1] == "2"
     pm20 = next(s for s in p20["stages"] if s["name"] == "plan_map")["config"]
     assert pm20["fitq_format"] == "2.0-dev"
+    sens20 = next(s for s in p20["stages"] if s["name"] == "sensitivity")["argv"]
+    assert sens20[sens20.index("--format") + 1] == "2.0-dev"
+    assert sens20[sens20.index("--starts") + 1] == "2"
 
     # 3. FITQ 2.0-dev supports sub-2-bit uniform --bits 1.5 --starts 4
     r20_b = subprocess.run(
@@ -397,3 +403,266 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
         "--format", "1.0", "--linear", "t4", "--starts", "2", "--device", "cpu",
     ])
     assert rc_bad3 == 2
+
+
+def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
+    from fitq.budget import probe_math, rules
+
+    preset_path = Path(automap.__file__).resolve().parent / "presets" / "codes_fitq20.json"
+    assert preset_path.is_file()
+    doc = json.loads(preset_path.read_text(encoding="utf-8"))
+    assert doc["schema"] == "fitq20-calc-codes/1"
+
+    expected_order = (
+        "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
+        "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq6", "8",
+    )
+    assert automap.WIDTH_ORDER_20 == expected_order
+    assert probe_math.width_order_for("2.0-dev") == expected_order
+    assert probe_math.width_order_for("1.0") == rules.WIDTH_ORDER
+
+    mse_20 = probe_math.width_mse_map("2.0-dev")
+    assert mse_20 == automap.WIDTH_MSE_20
+    assert probe_math.width_mse_map("1.0") == rules.WIDTH_MSE
+
+    # Strictly monotonic MSE pricing from fq0p5 down to plain8 ("8")
+    vals = [mse_20[w] for w in expected_order]
+    assert all(a > b > 0.0 for a, b in zip(vals, vals[1:])), vals
+
+    # FITQ 2.0-dev strictly beats FITQ 1.0 on identical Gaussian tiles at 2, 2.5, 3, and 6 bpw
+    ref10 = doc["fitq10_ref_gauss_measured"]
+    assert mse_20["fq2"] < ref10["t2"]
+    assert doc["codes"]["2"]["vs_fitq10_gauss"] < 1.0
+    assert mse_20["fq2p5"] < ref10["t2p5"]
+    assert mse_20["fq3"] < ref10["t3"] and mse_20["fq3"] < rules.WIDTH_MSE["3"]
+    assert mse_20["fq6"] < ref10["t6"] and mse_20["fq6"] < rules.WIDTH_MSE["t6"]
+    assert rules.preset_role_ratio("6", "head", preset="codes_fitq20.json") < rules.preset_role_ratio("6", "head")
+
+    # Role-specific expert MSE curves for 1.0 stay unchanged while 2.0-dev covers all 14 fq* codes monotonically
+    role_10 = automap._load_expert_role_mses("1.0")
+    role_20 = automap._load_expert_role_mses("2.0-dev")
+    assert set(role_10["down"].keys()) == set(automap._PEREXPERT_CAND_WIDTHS)
+    assert set(role_20["down"].keys()) == set(automap._PEREXPERT_CAND_WIDTHS_20)
+    for kind in ("gate_up", "down"):
+        rvals = [role_20[kind][w] for w in automap._PEREXPERT_CAND_WIDTHS_20]
+        assert all(a > b > 0.0 for a, b in zip(rvals, rvals[1:])), (kind, rvals)
+
+    # Planted-fault RED: unknown format rejected by width_mse_map
+    with pytest.raises(ValueError, match="unsupported FITQ format"):
+        probe_math.width_mse_map("9.9")
+
+
+def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
+    from fitq.budget import auto_sensitivity, probe_math, rules
+
+    # 1. CLI parsing for --format 2.0-dev, --starts, and 2.0-dev probe pairs
+    p = auto_sensitivity.parser()
+    a_def = p.parse_args(["--out", str(tmp_path / "s10")])
+    assert a_def.format == "1.0"
+    assert a_def.starts == 1
+
+    a_20 = p.parse_args([
+        "--out", str(tmp_path / "s20"), "--format", "2.0-dev", "--starts", "2", "--probe-pair", "fq2_fq4",
+    ])
+    assert a_20.format == "2.0-dev"
+    assert a_20.starts == 2
+    assert a_20.probe_pair == "fq2_fq4"
+
+    # 2. Probe selection: 2.0-dev selects fq* specs; 1.0 stays on t* specs and refuses fq* pairs
+    assert probe_math._probe_spec_for_unit("mlp", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq2_eq"
+    assert probe_math._probe_spec_for_unit("attn", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq3_eq"
+    assert probe_math._probe_spec_for_unit("attn", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq4_eq"
+    assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="2.0-dev")[0] == "fq2p5_eq"
+    assert probe_math._probe_spec_for_unit("attn", "hi", "t2p5_t5", fmt="2.0-dev")[0] == "fq5_eq"
+    assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="1.0")[0] == "t2p5_eq"
+    with pytest.raises(ValueError, match="unknown probe_pair"):
+        probe_math._probe_spec_for_unit("mlp", "lo", "fq2_fq4", fmt="1.0")
+
+    # 3. 2-point curve & document assembly for 2.0-dev vs 1.0 backward compatibility
+    c20, _ = probe_math._curve_from_2pt(0.08, 0.070, 0.01, 0.0045, fmt="2.0-dev")
+    c10, _ = probe_math._curve_from_2pt(0.08, 0.070, 0.01, 0.0045, fmt="1.0")
+    assert tuple(c20.keys()) == automap.WIDTH_ORDER_20
+    assert tuple(c10.keys()) == rules.WIDTH_ORDER
+    assert c20["fq0p5"] > c20["fq2"] > c20["fq4"] > c20["fq6"] > c20["8"] > 0.0
+
+    mdir = _make_stub_hf_model(tmp_path)
+    info = inspect_model(mdir, fmt="2.0-dev")
+    units_meta = [{"uid": u.uid, "layer": int(u.layer), "role": str(u.role)} for u in info["units"]]
+    probes_stub = {
+        "lo": {
+            "unit_iso_sq_by_domain": {"code": {u["uid"]: [0.1, 0.07] for u in units_meta}},
+            "layer_iso_sq_by_domain": {"code": {0: 0.4, 1: 0.4}},
+            "layer_map_kl_by_domain": {"code": {0: 0.08, 1: 0.08}},
+            "sublayer_map_kl_by_domain": {"code": {g: {0: 0.04, 1: 0.04} for g in probe_math.ROLE_GROUPS_2PT}},
+            "direct_unit_kl_by_domain": {"code": {}},
+        },
+        "hi": {
+            "unit_iso_sq_by_domain": {"code": {u["uid"]: [0.01, 0.0045] for u in units_meta}},
+            "layer_iso_sq_by_domain": {"code": {0: 0.04, 1: 0.04}},
+            "layer_map_kl_by_domain": {"code": {0: 0.01, 1: 0.01}},
+            "sublayer_map_kl_by_domain": {"code": {g: {0: 0.005, 1: 0.005} for g in probe_math.ROLE_GROUPS_2PT}},
+            "direct_unit_kl_by_domain": {"code": {}},
+        },
+    }
+    doc_20 = probe_math._assemble_sensitivity_doc_2pt(
+        model_path=str(mdir), rows=4, seq_len=32, seed=0, n_layers=2, domains=["code"],
+        units_meta=units_meta, probes=probes_stub, probe_pair="fq2_fq4", layer_regimes=None,
+        head_curve_by_domain={"code": {"fq6": 0.002, "8": 0.0005}},
+        route_counts=None, expert_errors=None, fitq_fmt="2.0-dev", starts=2,
+    )
+    assert doc_20["format"] == "fitq-sensitivity/1"
+    assert doc_20["fitq_format"] == "2.0-dev"
+    assert doc_20["starts"] == 2
+    assert doc_20["probe_points"] == {"low_mlp": "fq2_eq", "low_attn": "fq3_eq", "high": "fq4_eq"}
+    assert set(doc_20["units"][units_meta[0]["uid"]].keys()) == set(automap.WIDTH_ORDER_20)
+    assert set(doc_20["units"]["head"].keys()) == {"fq6", "8"}
+
+    # Sensitivity JSON feeds cleanly into automap.generate(..., alloc="sensitivity", fmt="2.0-dev")
+    sdir = tmp_path / "sens_20"
+    probe_math._write_sensitivity_json(sdir, doc_20)
+    gen_20 = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
+    assert gen_20["summary"]["fitq_format"] == "2.0-dev"
+    assert gen_20["summary"]["sensitivity_matched_units"] >= len(units_meta)
+
+    # 1.0 sensitivity doc stays 100% backward-compatible (no fitq_format / starts keys)
+    doc_10 = probe_math._assemble_sensitivity_doc_2pt(
+        model_path=str(mdir), rows=4, seq_len=32, seed=0, n_layers=2, domains=["code"],
+        units_meta=units_meta, probes=probes_stub, probe_pair="t2p5_t5", layer_regimes=None,
+        head_curve_by_domain={"code": {"t6": 0.002, "8": 0.0005}},
+        route_counts=None, expert_errors=None, fitq_fmt="1.0", starts=1,
+    )
+    assert doc_10["format"] == "fitq-sensitivity/1"
+    assert "fitq_format" not in doc_10
+    assert "starts" not in doc_10
+    assert doc_10["probe_points"] == {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t5_eq"}
+
+    # 4. Planted-fault RED: auto_sensitivity CLI refuses --format 1.0 --starts 2 and --format 1.0 --probe-pair fq2_fq4
+    txt_dir = tmp_path / "calib_sens"
+    txt_dir.mkdir()
+    torch.save(torch.zeros((4, 32), dtype=torch.long), txt_dir / "tokens.pt")
+    (txt_dir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 32}), encoding="utf-8")
+
+    rc_bad_s = auto_sensitivity.main([
+        "--model", str(mdir), "--text", str(txt_dir), "--out", str(tmp_path / "bad_s"),
+        "--format", "1.0", "--starts", "2", "--device", "cpu",
+    ])
+    assert rc_bad_s == 2
+
+    rc_bad_p = auto_sensitivity.main([
+        "--model", str(mdir), "--text", str(txt_dir), "--out", str(tmp_path / "bad_p"),
+        "--format", "1.0", "--probe-pair", "fq2_fq4", "--device", "cpu",
+    ])
+    assert rc_bad_p == 2
+
+
+def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Path):
+    # Build stub model WITH a host-side PLE n-gram table so --table pricing & forwarding are exercised end-to-end
+    mdir = tmp_path / "tiny_qwen3_table"
+    mdir.mkdir(parents=True, exist_ok=True)
+    vocab, hidden, inter = 1024, 256, 512
+    cfg = {
+        "model_type": "qwen3",
+        "architectures": ["Qwen3ForCausalLM"],
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": hidden // 4,
+        "vocab_size": vocab,
+        "tie_word_embeddings": False,
+        "torch_dtype": "bfloat16",
+    }
+    (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+    hdr = {
+        "model.embed_tokens.weight": {"dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, 0]},
+        "model.norm.weight": {"dtype": "BF16", "shape": [hidden], "data_offsets": [0, 0]},
+        "lm_head.weight": {"dtype": "BF16", "shape": [vocab, hidden], "data_offsets": [0, 0]},
+        "model.ple_embedding.ngram_embedding.shard_0.weight": {
+            "dtype": "BF16", "shape": [65536, hidden], "data_offsets": [0, 0],
+        },
+    }
+    for l in range(2):
+        p = f"model.layers.{l}."
+        hdr[f"{p}input_layernorm.weight"] = {"dtype": "BF16", "shape": [hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}post_attention_layernorm.weight"] = {"dtype": "BF16", "shape": [hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.q_proj.weight"] = {"dtype": "BF16", "shape": [hidden, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.k_proj.weight"] = {"dtype": "BF16", "shape": [hidden // 2, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.v_proj.weight"] = {"dtype": "BF16", "shape": [hidden // 2, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}self_attn.o_proj.weight"] = {"dtype": "BF16", "shape": [hidden, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}mlp.gate_proj.weight"] = {"dtype": "BF16", "shape": [inter, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}mlp.up_proj.weight"] = {"dtype": "BF16", "shape": [inter, hidden], "data_offsets": [0, 0]}
+        hdr[f"{p}mlp.down_proj.weight"] = {"dtype": "BF16", "shape": [hidden, inter], "data_offsets": [0, 0]}
+    hb = json.dumps(hdr).encode("utf-8")
+    (mdir / "model.safetensors").write_bytes(struct.pack("<Q", len(hb)) + hb)
+
+    txt_dir = tmp_path / "calib_tbl"
+    txt_dir.mkdir()
+    torch.save(torch.zeros((4, 32), dtype=torch.long), txt_dir / "tokens.pt")
+    (txt_dir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 32}), encoding="utf-8")
+
+    # 1. inspect_model sizes packed fq2..fq6 / packed4row accurately in 2.0-dev while keeping 1.0 strict
+    info_10 = inspect_model(mdir, fmt="1.0")
+    info_20 = inspect_model(mdir, fmt="2.0-dev")
+    assert set(info_10["table_bytes_by_mode"].keys()) == {"int8row", "t4", "t6", "exact"}
+    assert set(info_10["embed_bytes_by_mode"].keys()) == {"int8row", "exact"}
+    t20 = info_20["table_bytes_by_mode"]
+    assert t20["fq4"] == t20["packed4row"]
+    assert t20["fq2"] < t20["fq4"] < t20["fq6"] < t20["int8row"] < t20["exact"]
+    assert "t4" not in t20 and "t6" not in t20
+    e20 = info_20["embed_bytes_by_mode"]
+    assert e20["fq2"] < e20["fq4"] < e20["fq6"] < e20["int8row"] < e20["exact"]
+
+    # 2. quantize --format 2.0-dev --table fq4 / packed4row / --embedding fq4 --dry-run succeeds & prices accurately
+    def _run_q(*extra: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            [
+                sys.executable, "-m", "fitq", "quantize",
+                "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
+                "--out", str(tmp_path / "out_q"), "--device", "cpu", "--dry-run", *extra,
+            ],
+            capture_output=True, text=True,
+        )
+
+    r_fq4 = _run_q("--format", "2.0-dev", "--table", "fq4")
+    assert r_fq4.returncode == 0, f"stdout={r_fq4.stdout}\nstderr={r_fq4.stderr}"
+    p_fq4 = json.loads(r_fq4.stdout)
+    assert p_fq4["table"] == "fq4"
+    conv_fq4 = next(s for s in p_fq4["stages"] if s["name"] == "convert")["argv"]
+    assert conv_fq4[conv_fq4.index("--table") + 1] == "fq4"
+
+    r_p4 = _run_q("--format", "2.0-dev", "--table", "packed4row")
+    assert r_p4.returncode == 0, r_p4.stderr
+    p_p4 = json.loads(r_p4.stdout)
+    assert p_p4["auto_width_map"]["host_table_gb"] == p_fq4["auto_width_map"]["host_table_gb"]
+
+    r_i8 = _run_q("--format", "2.0-dev", "--table", "int8row")
+    assert r_i8.returncode == 0, r_i8.stderr
+    p_i8 = json.loads(r_i8.stdout)
+    assert p_fq4["auto_width_map"]["host_table_gb"] < p_i8["auto_width_map"]["host_table_gb"]
+
+    r_emb = _run_q("--format", "2.0-dev", "--embedding", "fq4")
+    assert r_emb.returncode == 0, r_emb.stderr
+    p_emb = json.loads(r_emb.stdout)
+    assert p_emb["embedding"] == "fq4"
+    conv_emb = next(s for s in p_emb["stages"] if s["name"] == "convert")["argv"]
+    assert conv_emb[conv_emb.index("--embedding") + 1] == "fq4"
+    assert p_emb["auto_width_map"]["embedding_disk_gb"] < p_i8["auto_width_map"]["embedding_disk_gb"]
+
+    # 3. Planted-fault RED: cross-snapshot --table and --embedding names MUST be refused!
+    for bad_args in (
+        ("--format", "1.0", "--table", "fq4"),
+        ("--format", "1.0", "--table", "packed4row"),
+        ("--format", "1.0", "--embedding", "fq4"),
+        ("--format", "2.0-dev", "--table", "t4"),
+        ("--format", "2.0-dev", "--table", "t6"),
+    ):
+        r_bad = _run_q(*bad_args)
+        assert r_bad.returncode == 2, f"expected refusal for {bad_args}, got rc={r_bad.returncode}\n{r_bad.stdout}\n{r_bad.stderr}"
+
+    with pytest.raises(AutoMapError, match="--table"):
+        automap.generate(mdir, bpw=4.0, table="t4", fmt="2.0-dev")
+    with pytest.raises(AutoMapError, match="--table"):
+        automap.generate(mdir, bpw=4.0, table="fq4", fmt="1.0")
+    with pytest.raises(AutoMapError, match="--embedding"):
+        automap.generate(mdir, bpw=4.0, embedding="fq4", fmt="1.0")

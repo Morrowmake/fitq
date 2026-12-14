@@ -527,6 +527,17 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     except PlanError as e:
         raise QuantizeError(str(e)) from None
 
+    valid_tbl = automap.valid_table_modes(fitq_fmt)
+    if opts["table"] not in valid_tbl:
+        raise QuantizeError(
+            f"--table {opts['table']!r} is not supported for --format {fitq_fmt!r}; expected one of {valid_tbl}"
+        )
+    valid_emb = automap.valid_embedding_modes(fitq_fmt)
+    if opts["embedding"] not in valid_emb:
+        raise QuantizeError(
+            f"--embedding {opts['embedding']!r} is not supported for --format {fitq_fmt!r}; expected one of {valid_emb}"
+        )
+
     validate_targeting_opts(
         opts,
         width_map=a.width_map,
@@ -886,6 +897,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                    "--device", dev_s, "--sensitivity-mode", sens_mode]
             if sens_mode == "2pt-fp32":
                 cmd += ["--probe-pair", sens_pair]
+            if fitq_fmt != "1.0":
+                cmd += ["--format", fitq_fmt]
+            if starts != 1:
+                cmd += ["--starts", str(starts)]
             if sens_max_tokens_arg != "1024":
                 cmd += ["--max-tokens", sens_max_tokens_arg]
             if stream_wave_size != "auto":
@@ -1170,7 +1185,10 @@ def parser() -> argparse.ArgumentParser:
     for act in p._actions:
         if "--bits" in act.option_strings:
             act.type = _quantize_bits_arg
-            break
+        elif "--table" in act.option_strings:
+            act.choices = list(dict.fromkeys((*automap.VALID_TABLE, *automap.VALID_TABLE_20)))
+        elif "--embedding" in act.option_strings:
+            act.choices = list(dict.fromkeys((*automap.VALID_EMBEDDING, *automap.VALID_EMBEDDING_20)))
 
     g_exec.add_argument("--gpus", default=None, metavar="SPEC",
                         help="GPUs to convert on: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
