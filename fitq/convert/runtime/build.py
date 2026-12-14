@@ -61,8 +61,14 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_syav_fused": ("enc/syav_fused.cu", []),
     "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
 }
-# NVIDIA-only >64 KiB SMEM fused kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
-CUDA_ONLY_KERNELS = frozenset({"hx_syav_fused", "hx_pmsplit_q2_fused"})
+# NVIDIA-only >64 KiB SMEM / persistent fused kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
+CUDA_ONLY_KERNELS = frozenset({
+    "hx_syav_fused",
+    "hx_pmsplit_q2_fused",
+    "fitq2_v16_fused",
+    "fitq2_v8_fused",
+    "fitq2_v4_fused",
+})
 # Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
 # pre-Ampere architectures never build, load or sign them.
 ARCH_KERNELS = {
@@ -75,6 +81,9 @@ ARCH_KERNELS = {
 # Optional / experimental kernels (built lazily on first use; kept out of FITQ 1.0 KERNELS contract).
 DEV_KERNELS = {
     "fitq2_enc": ("enc/fitq2_viterbi.cu", []),
+    "fitq2_v16_fused": ("enc/fitq2_v16_fused.cu", []),
+    "fitq2_v8_fused": ("enc/fitq2_v8_fused.cu", []),
+    "fitq2_v4_fused": ("enc/fitq2_v4_fused.cu", []),
 }
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()

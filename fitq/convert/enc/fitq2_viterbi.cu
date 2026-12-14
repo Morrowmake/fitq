@@ -394,8 +394,8 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
                         }
                         const uint32_t new_lo = lo + ((uint32_t)bstar << sh);
                         const uint32_t span_m = (sh == 0) ? 0u : ((1u << sh) - 1u);
-                        uint32_t new_hi = new_lo + span_m;
-                        if (new_hi > hi) new_hi = hi;
+                        const uint64_t nh64 = (uint64_t)new_lo + (uint64_t)span_m;
+                        const uint32_t new_hi = (nh64 > (uint64_t)hi) ? hi : (uint32_t)nh64;
                         s_meta[11] = new_lo;
                         s_meta[12] = new_hi;
                         s_meta[13] = need - cum;

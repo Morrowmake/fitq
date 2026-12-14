@@ -238,11 +238,8 @@ def test_cyclic_multistart_non_regression_and_nan_refusal(code_name: str):
 
     mse1 = (X - cc1.pm.decode(st1)).pow(2).mean(dim=(1, 2))
     mse4 = (X - cc4.pm.decode(st4)).pow(2).mean(dim=(1, 2))
-    # For fq4, cc1 uses pmsplit (slightly different tie-breaking), so check cc4 against explicit starts=1 on hx_fitq2 too
-    if cc1.pm.is_fitq2:
-        assert bool((mse4 <= mse1 + 1e-6).all()), f"{code_name}: starts=4 regressed over starts=1!"
-    else:
-        assert float(mse4.mean()) <= float(mse1.mean()) + 1e-5
+    assert cc1.pm.is_fitq2 and cc4.pm.is_fitq2
+    assert bool((mse4 <= mse1 + 1e-6).all()), f"{code_name}: starts=4 regressed over starts=1!"
 
     # NaN planted fault MUST raise KernelStatusError
     X_nan = X[:4].clone()
@@ -359,4 +356,56 @@ def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
         _, Wr_batch = batches[0]
         for i, tn in enumerate(refs):
             assert torch.equal(Wr_batch[i].cpu(), f.weight(tn).cpu()), f"Batched MoE FP32 eval mismatch on {tn}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+@pytest.mark.parametrize("code_name", ALL_FQ_CODES)
+def test_all_14_fq_fused_matches_reference_bit_exact(code_name: str):
+    """Fused family CUDA encoders (V16/V8/V4) MUST match reference fitq2_enc bit-for-bit across all 14 codes."""
+    from fitq.convert.enc.pmvit import KernelStatusError
+
+    torch.manual_seed(20261215)
+    for starts in (1, 2, 4):
+        cc = CodeChoice(code_name, effort="1x", snapshot="2.0-dev", starts=starts)
+        assert cc.pm.pass_kernel() == "fitq2_fused"
+        assert cc.pm._reference().pass_kernel() == "fitq2_ref"
+        nsteps = 256 // cc.V
+        X = torch.randn(32, nsteps, cc.V, dtype=torch.float32, device="cuda")
+        st_fused = cc.pm.encode(X, tailbite=True)
+        st_ref = cc.pm._reference().encode(X, tailbite=True)
+        assert torch.equal(st_fused, st_ref), f"{code_name} starts={starts}: fused != reference fitq2_enc!"
+        # All-zero tie stress
+        X0 = torch.zeros(8, nsteps, cc.V, dtype=torch.float32, device="cuda")
+        assert torch.equal(cc.pm.encode(X0, tailbite=True), cc.pm._reference().encode(X0, tailbite=True)), (
+            f"{code_name} starts={starts}: all-zero tie mismatch!"
+        )
+    # Boundary keep (K=1, K=256), explicit keep=0 refusal, extreme finite inputs, short rings, Inf refusal
+    cc = CodeChoice(code_name, effort="1x", snapshot="2.0-dev", starts=2)
+    nsteps = 256 // cc.V
+    X_b = torch.randn(16, nsteps, cc.V, dtype=torch.float32, device="cuda")
+    for k_b in (1, 256):
+        assert torch.equal(
+            cc.pm.encode(X_b, tailbite=True, keep=k_b),
+            cc.pm._reference().encode(X_b, tailbite=True, keep=k_b),
+        ), f"{code_name} K={k_b}: fused != ref"
+    with pytest.raises(ValueError):
+        cc.pm.encode(X_b[:2], tailbite=True, keep=0)
+    # Extreme finite inputs (> 1e15 fallback trigger + large finite scale)
+    X_ext = X_b[:8].clone()
+    X_ext[0] *= 1e16
+    X_ext[1] *= 1e4
+    assert torch.equal(cc.pm.encode(X_ext, tailbite=True), cc.pm._reference().encode(X_ext, tailbite=True)), (
+        f"{code_name}: extreme finite input mismatch!"
+    )
+    # Short rings (d=64 for V16, d=160 for V8, d=128 for V4)
+    short_steps = 4 if cc.V == 16 else (20 if cc.V == 8 else 32)
+    X_sh = torch.randn(8, short_steps, cc.V, dtype=torch.float32, device="cuda")
+    assert torch.equal(cc.pm.encode(X_sh, tailbite=True), cc.pm._reference().encode(X_sh, tailbite=True)), (
+        f"{code_name}: short ring (nsteps={short_steps}) mismatch!"
+    )
+    # Inf refusal
+    X_inf = X_b[:4].clone()
+    X_inf[0, 0, 0] = float("-inf")
+    with pytest.raises(KernelStatusError):
+        cc.pm.encode(X_inf, tailbite=True)
 

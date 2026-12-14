@@ -409,29 +409,10 @@ class PMCode:
         starts = int(starts)
         if starts not in (1, 2, 4):
             raise ValueError(f"{name}: starts must be 1, 2, or 4, got {starts!r}")
-        # FITQ 1.0 Option-2 unified V=4 split-trellis (mode 8, pmsplit.cu / fused CUDA kernels).
-        # Also used for FITQ 2.0-dev fq3p5 / fq4 / fq5 when starts == 1 for zero-overhead fused kernel speed.
-        if starts == 1 and hasattr(spec, "SPLIT") and rate in spec.SPLIT:
-            h = spec.SPLIT[rate]
-            L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
-            is_q2, sc, delta = int(h["is_q2"]), int(h["sc"]), int(h["delta"])
-            K0 = [int(x) & M32 for x in h["K0"]]
-            K1 = [int(x) & M32 for x in h["K1"]]
-            if V != 4 or kS != kS_c + 4 * f_bits or f_bits not in (2, 3, 4) or L not in (24, 32) or kS_c not in (6, 8):
-                raise ValueError(f"{name}: invalid SPLIT geometry {h!r}")
-            if len(K0) != 4 or len(K1) != 4 or is_q2 not in (0, 1):
-                raise ValueError(f"{name}: invalid SPLIT constants/kind {h!r}")
-            code = cls(L, kS, K0[0], K1[0], 0, 0, 8, centre, unit, keep, name=f"{name}_k{rate:g}", V=V, end=end,
-                       kernel=kernel, starts=starts)
-            code.is_split = True
-            code.kS_c, code.f_bits, code.is_q2, code.sc, code.delta = kS_c, f_bits, is_q2, sc, delta
-            code.LG = L - kS_c
-            code.maskG = (1 << code.LG) - 1
-            code.free_ok = False
-            code.split = dict(L=L, kS_c=kS_c, f_bits=f_bits, is_q2=is_q2, sc=sc, delta=delta, K0=K0, K1=K1)
-            code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
-            return code
-        if hasattr(spec, "FITQ2") and rate in spec.FITQ2:   # FITQ 2.0-dev unified u8 trellis (mode 9, fitq2_enc)
+        # FITQ 2.0-dev unified u8 trellis (mode 9): all 14 fq0p5..fq6 codes route uniformly through
+        # the fused family encoders (fitq2_v16/v8/v4_fused, or reference fitq2_enc when kernel='generic'),
+        # ensuring faster encoding than pmsplit and strict per-tile non-regression across starts in {1, 2, 4}.
+        if hasattr(spec, "FITQ2") and rate in spec.FITQ2:
             h = spec.FITQ2[rate]
             L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
             sc, delta, max_c, mode_id = int(h["sc"]), int(h["delta"]), int(h["max_c"]), int(h["mode_id"])
@@ -457,6 +438,27 @@ class PMCode:
                 coarse_kind=coarse_kind, mode_id=mode_id, L=L, kS_c=kS_c, f_bits=f_bits,
                 sc=sc, delta=delta, max_c=max_c, K0=K0, K1=K1,
             )
+            code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
+            return code
+        # FITQ 1.0 Option-2 unified V=4 split-trellis (mode 8, pmsplit.cu / fused CUDA kernels).
+        if starts == 1 and hasattr(spec, "SPLIT") and rate in spec.SPLIT:
+            h = spec.SPLIT[rate]
+            L, kS_c, f_bits, kS, V = int(h["L"]), int(h["kS_c"]), int(h["f_bits"]), int(h["kS"]), int(h["V"])
+            is_q2, sc, delta = int(h["is_q2"]), int(h["sc"]), int(h["delta"])
+            K0 = [int(x) & M32 for x in h["K0"]]
+            K1 = [int(x) & M32 for x in h["K1"]]
+            if V != 4 or kS != kS_c + 4 * f_bits or f_bits not in (2, 3, 4) or L not in (24, 32) or kS_c not in (6, 8):
+                raise ValueError(f"{name}: invalid SPLIT geometry {h!r}")
+            if len(K0) != 4 or len(K1) != 4 or is_q2 not in (0, 1):
+                raise ValueError(f"{name}: invalid SPLIT constants/kind {h!r}")
+            code = cls(L, kS, K0[0], K1[0], 0, 0, 8, centre, unit, keep, name=f"{name}_k{rate:g}", V=V, end=end,
+                       kernel=kernel, starts=starts)
+            code.is_split = True
+            code.kS_c, code.f_bits, code.is_q2, code.sc, code.delta = kS_c, f_bits, is_q2, sc, delta
+            code.LG = L - kS_c
+            code.maskG = (1 << code.LG) - 1
+            code.free_ok = False
+            code.split = dict(L=L, kS_c=kS_c, f_bits=f_bits, is_q2=is_q2, sc=sc, delta=delta, K0=K0, K1=K1)
             code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
             return code
         if starts != 1:
@@ -613,9 +615,11 @@ class PMCode:
 
     def pass_kernel(self, K=None, *, device: torch.device | None = None) -> str:
         """Kernel of a constrained / pass-1 beam pass at keep K."""
-        K = K or self.keep
+        K = self.keep if K is None else int(K)
         if self.is_fitq2:
-            return "fitq2"
+            if self.kernel == "generic" or is_hip() or not (1 <= K <= 2048):
+                return "fitq2_ref"
+            return "fitq2_fused"
         if self.is_split:
             return "pmsplit_ref" if self.kernel == "generic" else "pmsplit"
         if self.kernel == "generic" or not (self.fast32_ok(device) and K <= self.fast32_max(device)):
@@ -1203,7 +1207,9 @@ class PMCode:
             or not (os.environ.get("FITQ_REMOTE_CONF", "").strip() or os.environ.get("FITQ_REMOTE_PMSPLIT", "").strip())
         ):
             return False
-        K_eff = keep or self.keep
+        K_eff = self.keep if keep is None else int(keep)
+        if K_eff <= 0:
+            raise ValueError(f"{self.name}: keep must be positive, got {K_eff}")
         if not (
             (self.is_split and self.end == "constrained" and self.kernel != "generic")
             or (
@@ -1269,16 +1275,27 @@ class PMCode:
             h = n // 2
             if h % self.phases:
                 raise ValueError(f"{self.name}: roll by {h} steps would change the step phase (period {self.phases})")
-        K_eff = keep or self.keep
+        K_eff = self.keep if keep is None else int(keep)
+        if K_eff <= 0:
+            raise ValueError(f"{self.name}: keep must be positive, got {K_eff}")
         if self.is_fitq2:
             if not X.is_cuda:
-                raise RuntimeError(f"{self.name}: FITQ 2.0-dev encoder (fitq2_enc) currently requires a CUDA device")
+                raise RuntimeError(f"{self.name}: FITQ 2.0-dev encoder currently requires a CUDA device")
             f2 = self.fitq2
-            st, status = load("fitq2_enc").encode_tiles(
+            mode_id = int(f2["mode_id"])
+            ext_name = "fitq2_enc"
+            if self.kernel == "auto" and not is_hip() and 1 <= int(K_eff) <= 2048 and 4 <= n <= 64 and (n % 4 == 0):
+                if self.V == 16 and mode_id in (17, 19):
+                    ext_name = "fitq2_v16_fused"
+                elif self.V == 8 and mode_id in (1, 16):
+                    ext_name = "fitq2_v8_fused"
+                elif self.V == 4 and mode_id in (1, 2, 3):
+                    ext_name = "fitq2_v4_fused"
+            st, status = load(ext_name).encode_tiles(
                 X.float().contiguous(),
                 int(K_eff),
                 int(self.starts),
-                int(f2["mode_id"]),
+                mode_id,
                 int(self.V),
                 int(self.L),
                 int(self.kS_c),
