@@ -35,8 +35,17 @@ VALID_COMBINE = ("weighted_mean", "max", "blend", "pnorm")
 
 
 def wnum(w: str) -> float:
-    """a width string's bits (6p = pdf6 at 6 bits)"""
-    return 6.0 if w == "6p" else float(w)
+    """a width string's bits (accepts numeric strings, 6p, plain8, t2..t6, fq0p5..fq6)"""
+    s = str(w).strip()
+    if s in ("6p", "t6", "fq6"):
+        return 6.0
+    if s in ("plain8", "8"):
+        return 8.0
+    if s.startswith("fq"):
+        return float(s[2:].replace("p", "."))
+    if s.startswith("t") and len(s) >= 2 and s[1].isdigit():
+        return float(s[1:].replace("p", "."))
+    return float(s)
 
 
 def auto_min_width(target_mean: float) -> str:
@@ -132,10 +141,22 @@ def w_equiv(Sx: float, Su: np.ndarray, ws: np.ndarray) -> float:
 
 
 def d_at(row: dict, w: float, above: bool = False) -> float:
-    """a unit's damage at a fractional width: log D linear in width between its table widths 2 .. 4 (or 2 .. 8 when
-    above=True and wide rows are present); past the widest, flat, or (above) the last segment's log slope carried on"""
-    valid = ("2", "2.5", "3", "3.5", "4", "5", "6p", "8") if above else ("2", "2.5", "3", "3.5", "4")
-    pts = sorted((wnum(k), v) for k, v in row.items() if k in valid and v > 0)
+    """a unit's damage at a fractional width: log D linear in width across its numeric table widths (up to 4.0 unless
+    above=True); handles both FITQ 1.0 and 2.0-dev spellings ('3', '3.0', 'fq3', etc.) and empty/single-point rows."""
+    pts_map: dict[float, float] = {}
+    max_w = 8.0 if above else 4.0
+    for k, v in row.items():
+        if not (isinstance(v, (int, float)) and v > 0):
+            continue
+        try:
+            xk = wnum(k)
+        except (TypeError, ValueError):
+            continue
+        if xk <= max_w + 1e-9:
+            pts_map[xk] = float(v)
+    if not pts_map:
+        return 0.0
+    pts = sorted(pts_map.items())
     xs = [p[0] for p in pts]
     if w <= xs[0]:
         return pts[0][1]

@@ -39,8 +39,9 @@ class PlanError(ValueError):
 
 
 def _bits_arg(raw: str) -> int | float:
+    from fitq.format.codes import VALID_BITS_20
     try:
-        return parse_bits(raw)
+        return parse_bits(raw, valid=VALID_BITS_20)
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 
@@ -143,7 +144,12 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         reserve_gib = mem.parse_vram_gib(a.reserve)
         context_tokens = mem.parse_context(a.context) if context_explicit else 4096
         mem.drafter_footprint_gib(a.drafter)
-        role_widths = automap.rules.parse_role_widths(getattr(a, "role_widths", None))
+        fitq_fmt = str(getattr(a, "format", "1.0") or "1.0")
+        role_widths = (
+            automap._parse_role_widths_20(getattr(a, "role_widths", None))
+            if fitq_fmt == "2.0-dev"
+            else automap.rules.parse_role_widths(getattr(a, "role_widths", None))
+        )
     except ValueError as e:
         raise PlanError(str(e)) from None
 
@@ -236,7 +242,7 @@ def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int,
     model_path = Path(model_dir)
     _validate_plan_inputs(model_path, opts)
     try:
-        info = automap.inspect_model(model_path, model_settings=opts["model_settings"])
+        info = automap.inspect_model(model_path, model_settings=opts["model_settings"], fmt=str(opts.get("fmt") or "1.0"))
     except (automap.AutoMapError, ValueError, OSError) as e:
         raise PlanError(str(e)) from None
     enforce_prefer_speed_moe(bool(opts.get("prefer_speed")), bool(info.get("is_moe")), error_cls=PlanError)

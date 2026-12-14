@@ -280,17 +280,13 @@ class HxFile:
         from fitq.format.codes import is_legacy, snapshot_of
         self.legacy = is_legacy(hdr["meta"])   # the header form; the snapshot value itself is information
         self.snapshot = snapshot_of(hdr["meta"])   # the code set: 0.1/0.2, 1.0, or 2.0-dev
-        # Enforce feature-signaling strictly for 2.0-dev files (preserving FITQ 1.0 §11.1 tolerance of unknown meta keys).
+        # Enforce feature-signaling strictly for 2.0-dev files (preserving FITQ 1.0 §11.1 unknown-record skip/meta rules).
         self.required_features: list[str] = (
             check_required_features(hdr["meta"], what) if self.snapshot == "2.0-dev" else []
         )
-        fp32_recs = [n for n, e in tensors.items() if isinstance(e, dict) and e.get("s_row_dtype") == "fp32"]
-        if fp32_recs:
-            if self.snapshot != "2.0-dev":
-                raise HxFormatError(
-                    f"{what}: s_row_dtype='fp32' on {fp32_recs[:3]} requires meta.snapshot='2.0-dev' (got {self.snapshot!r})"
-                )
-            if "fp32_scales" not in self.required_features:
+        if self.snapshot == "2.0-dev":
+            fp32_recs = [n for n, e in tensors.items() if isinstance(e, dict) and e.get("s_row_dtype") == "fp32"]
+            if fp32_recs and "fp32_scales" not in self.required_features:
                 raise HxFormatError(
                     f"{what}: s_row_dtype='fp32' on {fp32_recs[:3]} requires 'fp32_scales' in meta.required_features"
                 )

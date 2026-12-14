@@ -244,13 +244,14 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
     ws = code_name(ws)   # an old spelling is an alias of the registered (new) name
     if ws in NAMED:   # a code chosen by name (t6: not the meaning of width "6")
         try:
+            from fitq.format.codes import SNAPSHOT
             if effort and not effort_ok(ws, effort):
                 raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {ws} has {efforts_of(ws)}")
             eff_use = effort or resolve_effort(ws, default_effort_override, fallback_default=True)
             if ws == choice.name and (not eff_use or eff_use == choice.effort):
                 return choice
             return CodeChoice(ws, eff_use, end if ws == choice.name else None, kernel,
-                              starts=getattr(choice, "starts", 1))
+                              snapshot=SNAPSHOT, starts=getattr(choice, "starts", 1))
         except ValueError as e:
             raise SystemExit(f"--width-map: width {w}: {e}") from None
     b = float(ws)

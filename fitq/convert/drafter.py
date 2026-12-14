@@ -320,6 +320,10 @@ def rounded(
             q.quantize(Wr, 0)
             st = q.last_states
         else:
+            if getattr(choice, "starts", 1) != 1:
+                raise SystemExit(
+                    f"--starts {choice.starts}: CPU drafter encoding supports --starts 1 only; use --device cuda for multi-start"
+                )
             st = _encode_split_cpu(choice.pm, q._tiles(Wr / q.s))
         states = st.reshape(N // 16, K // 16, choice.nsteps).to(torch.int64).cpu()
         s = q.s.view(-1).to(s_dtype).cpu()

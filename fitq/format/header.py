@@ -1150,7 +1150,7 @@ def _check_snapshot(entries: dict, meta: dict, what: str) -> None:
         raise HxFormatError(f"{what}: meta.snapshot {meta['snapshot']!r}: this writer writes {WRITE_SNAPSHOTS} "
                             f"(absent = 0.1)")
     snap = meta.get("snapshot", "0.1")
-    rf = check_required_features(meta, what)
+    rf = check_required_features(meta, what) if snap == "2.0-dev" else []
     if snap in ("1.0", "2.0-dev") and "stats" in meta:
         raise HxFormatError(f"{what}: meta.stats is not in a {snap} header: write it to the {STATS_NAME} sidecar "
                             f"(write_stats_sidecar) and list it in meta.source_files")

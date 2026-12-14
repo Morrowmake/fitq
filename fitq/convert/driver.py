@@ -281,7 +281,7 @@ def main(argv=None):
     try:   # an --end / --effort the code does not have (e.g. --end widened with a constrained-only code)
         base_code = a.code or default_code(a.bits)
         choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel,
-                            starts=getattr(a, "starts", 1))
+                            snapshot=a.format, starts=getattr(a, "starts", 1))
     except ValueError as e:
         raise SystemExit(f"--code / --bits / --effort / --end: {e}") from None
     if abs(float(choice.bits_per_weight) - float(a.bits)) > 1e-6:
