@@ -448,9 +448,11 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                 else:
                     del Hoq
             full = f"{unit}.weight"
+            n_cov = int(hres.get("n", {}).get(leader, n_tok))
+            use_srow_refit = bool(ctx.fp32_scales and n_cov >= 2048)
             q = (Plain8Quantizer(full, fp32_scales=ctx.fp32_scales) if plain == "plain8"
                  else Plain6Quantizer(full) if plain
-                 else c.quantizer(full, fp32_scales=ctx.fp32_scales))
+                 else c.quantizer(full, fp32_scales=ctx.fp32_scales, srow_refit=use_srow_refit))
             items.append(Item(name=name, W=Wq, H=Hq, q=q, Hop=Hop, group=key if not two else None, consume_w=(Hop is None)))
             meta_b[name] = (role, leader, key, None if slim_vram else W, U, V, plain, c, tuple(W.shape))
             if slim_vram:
@@ -1177,9 +1179,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         del Hoq
                     else:
                         hop_item = None
+                    use_srow_refit = bool(ctx.fp32_scales and int(eres["n"][pos_sub[i]]) >= 2048)
                     q = (Plain8Quantizer(full, fp32_scales=ctx.fp32_scales) if plain == "plain8"
                          else Plain6Quantizer(full) if plain
-                         else c.quantizer(full, fp32_scales=ctx.fp32_scales))
+                         else c.quantizer(full, fp32_scales=ctx.fp32_scales, srow_refit=use_srow_refit))
                     need_it_w = bool(hop_item is not None or Hob is not None or shared_dn_e)
                     items.append(
                         Item(name=full, W=Wr, H=rotate_hessian(Hq[i], U), q=q, Hop=hop_item, consume_w=(not need_it_w))

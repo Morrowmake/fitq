@@ -71,6 +71,9 @@ VALID_BITS_20 = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6)
 #   - Low-bit SyAv codes receive high search effort where it lowers KL (t2=2048, t2p5=1024, t3=512 constrained).
 #   - Split-trellis codes (t3p5..t6) stay at 1x (keep=1024) on dense layers to avoid the 3.1-3.5x K=2048
 #     shared-memory spill cliff, and are further capped by --moe-keep (default 512) on routed experts.
+#   - FITQ 2.0-dev codes (fq0p5..fq6) stay at 1x so every code runs strictly inside its fused CUDA fast path
+#     (V16: fq0p5<=2048, fq0p75<=512; V8: fq1..fq1p5<=1024 at 7 CTAs/SM; V4: fq1p75<=2048, fq2..fq6<=1024;
+#     routed experts >= 3.5-bit are further capped by --moe-keep (512)).
 ASYM_MAX_EFFORT: dict[str, str] = {
     "t2": "1x",      # keep=2048, constrained
     "t2p5": "2x",    # keep=1024, constrained
@@ -79,6 +82,20 @@ ASYM_MAX_EFFORT: dict[str, str] = {
     "t4": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
     "t5": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
     "t6": "1x",      # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq0p5": "1x",   # keep=2048 (fitq2_v16_fused fast_lin K<=2048)
+    "fq0p75": "1x",  # keep=512  (fitq2_v16_fused fast_tern K<=512)
+    "fq1": "1x",     # keep=1024 (fitq2_v8_fused 7 CTAs/SM)
+    "fq1p25": "1x",  # keep=1024 (fitq2_v8_fused 7 CTAs/SM)
+    "fq1p5": "1x",   # keep=512  (fitq2_v8_fused 7 CTAs/SM)
+    "fq1p75": "1x",  # keep=2048 (fitq2_v4_fused fast_ok K<=2048)
+    "fq2": "1x",     # keep=1024 (fitq2_v4_fused fast_ok K<=1024)
+    "fq2p5": "1x",   # keep=1024 (fitq2_v4_fused fast_ok K<=1024)
+    "fq3": "1x",     # keep=1024 (fitq2_v4_fused fast_ok K<=1024)
+    "fq3p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq4": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq4p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq5": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq6": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
 }
 
 _TILE_CLS_CACHE: dict[tuple, type] = {}
@@ -419,19 +436,20 @@ class CodeChoice:
             int(self.starts),
         )
 
-    def quantizer(self, tensor_name: str = "?", *, fp32_scales: bool = False):
-        key = self.batch_key() + (bool(fp32_scales),)
+    def quantizer(self, tensor_name: str = "?", *, fp32_scales: bool = False, srow_refit: bool = False):
+        use_f32 = bool(fp32_scales)
+        use_refit = bool(srow_refit) and use_f32
+        key = self.batch_key() + (use_f32, use_refit)
         tile_cls = _TILE_CLS_CACHE.get(key)
         if tile_cls is None:
             from fitq.convert.trellis import _TileTrellisQuantizer
             default_pm = self.pm
-            use_f32 = bool(fp32_scales)
 
             class Tile(_TileTrellisQuantizer):
                 _batch_key = key
 
                 def __init__(self, name: str = "?", pm=None):
-                    super().__init__(name, fp32_scales=use_f32)
+                    super().__init__(name, fp32_scales=use_f32, srow_refit=use_refit)
                     self._pm = default_pm if pm is None else pm
 
                 def _make_code(self, device):

@@ -39,9 +39,8 @@ class PlanError(ValueError):
 
 
 def _bits_arg(raw: str) -> int | float:
-    from fitq.format.codes import VALID_BITS_20
     try:
-        return parse_bits(raw, valid=VALID_BITS_20)
+        return parse_bits(raw, snapshot="2.0-dev")
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
 

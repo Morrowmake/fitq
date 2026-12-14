@@ -1231,6 +1231,9 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
             dt = time.time() - t0
             ntot = sum(it.W.numel() for it in part)
             for it, (Q, states, s) in zip(part, res):
+                refit_fn = getattr(it.q, "refit_row_scales", None)
+                if callable(refit_fn):
+                    Q, s = refit_fn(it.W, it.H, Q, s_init=s)
                 out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
     finally:
         pre_in_cache.clear()

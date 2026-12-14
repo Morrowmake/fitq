@@ -130,12 +130,15 @@ def _round_head_chunk(
     ctx,
     a,
     dev,
+    *,
+    n_tok: int = 0,
 ) -> dict:
     """Round one [r0:r0+head_chunk] slice of lm_head (100% bit-identical to serial convert_ends)."""
     Din = int(W_full.shape[1])
     Wc = W_full[r0:r0 + head_chunk].to(dev, torch.float32)
     Wr = U.fwd(Wc.double()).float()                     # W U^T row-wise (rot_out = 1)
     fp32_s = bool(getattr(ctx, "fp32_scales", False))
+    use_srow_refit = bool(fp32_s and int(n_tok) >= 2048)
     s_dt = torch.float32 if fp32_s else torch.float16
     if head_choice is None or head_choice == "plain6":
         q = Plain8Quantizer("lm_head", fp32_scales=fp32_s) if head_choice is None else Plain6Quantizer("lm_head")
@@ -143,13 +146,14 @@ def _round_head_chunk(
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(s_dt if head_choice is None else torch.float16).cpu())
     elif head_chol is not None:
-        q = head_choice.quantizer("lm_head", fp32_scales=fp32_s)
+        q = head_choice.quantizer("lm_head", fp32_scales=fp32_s, srow_refit=use_srow_refit)
         cap = _Capture(q, Wr.shape[0], Din)
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
         got = dict(codes=cap.states.to(st_dtype).cpu(), s=q.s.view(-1).to(s_dt).cpu())
     else:
-        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=head_choice.quantizer("lm_head", fp32_scales=fp32_s), consume_w=True)],
+        q = head_choice.quantizer("lm_head", fp32_scales=fp32_s, srow_refit=use_srow_refit)
+        r = round_items([Item(name="lm_head", W=Wr, H=Hq, q=q, consume_w=True)],
                         damp=ctx.damp, lazy=ctx.lazy)["lm_head"]
         Q = r.Q
         st_dtype = torch.int64 if getattr(head_choice.pm, "is_split", False) else torch.int32
@@ -198,6 +202,7 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
     dev = ctx.device
     Hq = inp["Hq"].to(dev)
     Hd = inp["Hd"].to(dev)
+    n_tok = int(inp.get("n_tok", 0))
     del inp
     W = arch.head_weight()
     Din = int(W.shape[1])
@@ -215,7 +220,7 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
             r0 = int(key[len("rows"):])
             t0 = time.time()
             store.before()
-            got = _round_head_chunk(W, r0, head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+            got = _round_head_chunk(W, r0, head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok)
             store.save(key, got)
             log(f"{who}: HEAD chunk {key} ({time.time() - t0:.1f}s)")
             did = True
@@ -270,13 +275,14 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
         records.append(SignVector(key="HEAD.in.lm_head", neg=(U.signs < 0).cpu(), block=U.b))
     Hq = Hd = None   # the head Hessian: computed only when a row chunk is still to round (a resumed write needs none)
     head_chol = None # S1: precomputed (dead, U, Ubinv) shared across all V / head_chunk chunks (bit-exact!)
+    n_tok_head = 0
     claim = getattr(store, "claim", None)
     sharded = claim is not None and head_cap_dir is not None and sig is not None
     r0s = list(range(0, V, a.head_chunk))
     keys = [f"rows{r0:07d}" for r0 in r0s]
 
     def _ensure_hessian():
-        nonlocal Hq, Hd, head_chol
+        nonlocal Hq, Hd, head_chol, n_tok_head
         if Hq is not None:
             return
         if stream is None:
@@ -285,6 +291,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 "(HEAD.done exists yet one or more work/layers/HEAD.parts/*.pt chunks are missing)"
             )
         S, n_tok = head_hessian_sums(arch, stream, parity, a.calib_bs, dev)
+        n_tok_head = int(n_tok)
         if getattr(a, "work_dir", None):   # tests and tools call convert_ends without a work directory
             save_head_hessian(a.work_dir, S, n_tok, stream.N, None, log)
         H = (S / n_tok).float()
@@ -300,7 +307,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
         hcap.mkdir(parents=True, exist_ok=True)
         in_p = hcap / "head.in.pt"
         in_tmp = hcap / f"head.in.{os.getpid()}.tmp"
-        torch.save({"Hq": Hq.cpu(), "Hd": Hd.cpu()}, in_tmp)
+        torch.save({"Hq": Hq.cpu(), "Hd": Hd.cpu(), "n_tok": n_tok_head}, in_tmp)
         os.replace(in_tmp, in_p)
         man_p = hcap / "manifest.json"
         man_tmp = hcap / f"manifest.{os.getpid()}.tmp"
@@ -316,7 +323,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                     continue
                 if claim(key) and store.load(key) is None:
                     store.before()
-                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok_head)
                     store.save(key, got)
                     parts_by_key[key] = got
                 else:
@@ -325,7 +332,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 got_list = store.wait(key, [key], poll_sec=1.0)
                 if got_list is None:
                     store.before()
-                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+                    got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok_head)
                     store.save(key, got)
                     parts_by_key[key] = got
                 else:
@@ -341,7 +348,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 _ensure_hessian()
                 if store is not None:
                     store.before()
-                got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev)
+                got = _round_head_chunk(W, r0, a.head_chunk, U, Hq, Hd, head_chol, head_choice, ctx, a, dev, n_tok=n_tok_head)
                 if store is not None:
                     store.save(key, got)
             parts.append(got)

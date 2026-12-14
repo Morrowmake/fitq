@@ -151,10 +151,15 @@ class _TileTrellisQuantizer(Quantizer):
     group = "row"
     row_separable = True
 
-    def __init__(self, tensor_name: str = "?", *, fp32_scales: bool = False):
+    SROW_REFIT_CLAMP = (0.8, 1.25)
+
+    def __init__(self, tensor_name: str = "?", *, fp32_scales: bool = False, srow_refit: bool = False):
         self.code = None
         self.tensor_name = tensor_name
         self.fp32_scales = bool(fp32_scales)
+        self.srow_refit = bool(srow_refit) and self.fp32_scales
+        if not self.srow_refit:
+            self.refit_row_scales = None
         self.last_states = None
         self.last_diff = None
 
@@ -168,6 +173,19 @@ class _TileTrellisQuantizer(Quantizer):
             hasattr(code, attr) for attr in ("L", "kS", "V", "mode", "keep", "unit", "centre", "end", "kernel")
         ):
             pm = code
+            f2 = getattr(pm, "fitq2", None)
+            f2_key = (
+                (
+                    int(f2["mode_id"]),
+                    int(f2["kS_c"]),
+                    int(f2["f_bits"]),
+                    int(f2["sc"]),
+                    int(f2["delta"]),
+                    int(f2["max_c"]),
+                )
+                if isinstance(f2, dict)
+                else None
+            )
             return (
                 "fitq_pm",
                 int(pm.L),
@@ -179,8 +197,86 @@ class _TileTrellisQuantizer(Quantizer):
                 float(pm.centre),
                 pm.end,
                 pm.kernel,
+                bool(getattr(self, "fp32_scales", False)),
+                int(getattr(pm, "starts", 1)),
+                f2_key,
+                bool(getattr(self, "srow_refit", False)),
             )
-        return type(self)
+        return (type(self), bool(getattr(self, "fp32_scales", False)), bool(getattr(self, "srow_refit", False)))
+
+    @torch.no_grad()
+    def refit_row_scales(
+        self,
+        W: torch.Tensor,
+        H: torch.Tensor,
+        Q: torch.Tensor,
+        s_init: torch.Tensor | None = None,
+    ):
+        """Guarded closed-form FP32 per-row scale refit on fixed trellis codes.
+
+        Computes ``alpha_i = (Q_i^T H_sym W_i) / (Q_i^T H_sym Q_i)`` in exact FP64 on undamped
+        rotated ``H``, clamps ``alpha`` to ``[0.8, 1.25]``, evaluates exact FP64 factored ``delta_e``
+        after FP32 scale rounding, and accepts per row only when ``delta_e < 0``.
+        """
+        if not (getattr(self, "fp32_scales", False) and getattr(self, "srow_refit", False)):
+            return (Q, s_init) if s_init is not None else Q
+        s_src = self.s if s_init is None else s_init
+        if s_src is None or int(W.shape[0]) == 0:
+            return (Q, s_init) if s_init is not None else Q
+
+        dev = Q.device
+        M = int(W.shape[0])
+        s_old = s_src.reshape(M).to(device=dev, dtype=torch.float32)
+        H64 = H.to(device=dev, dtype=torch.float64)
+        H64 = 0.5 * (H64 + H64.T)
+        lo, hi = self.SROW_REFIT_CLAMP
+
+        row_chunk = 4096 if M > 4096 else M
+        s_new = s_old.clone()
+        Q_out = Q.to(device=dev, dtype=torch.float32).clone() if M > row_chunk else None
+        for r0 in range(0, M, row_chunk):
+            r1 = min(r0 + row_chunk, M)
+            W64 = W[r0:r1].to(device=dev, dtype=torch.float64)
+            Q64 = Q[r0:r1].to(device=dev, dtype=torch.float64)
+            QH = Q64 @ H64
+            num = (QH * W64).sum(dim=1)
+            den = (QH * Q64).sum(dim=1)
+            valid = (den > 0.0) & (num > 0.0) & torch.isfinite(num) & torch.isfinite(den)
+            alpha_raw = torch.where(valid, num / den.clamp_min(1e-30), torch.ones_like(den))
+            alpha_clamped = alpha_raw.clamp(lo, hi)
+
+            s_old_c = s_old[r0:r1]
+            s_old64 = s_old_c.double()
+            s_cand32 = (s_old64 * alpha_clamped).float()
+            alpha_eff64 = torch.where(
+                s_old64 > 0.0,
+                s_cand32.double() / s_old64.clamp_min(1e-30),
+                torch.ones_like(s_old64),
+            )
+            delta_e = (alpha_eff64 - 1.0) * ((alpha_eff64 + 1.0) * den - 2.0 * num)
+            accept = (
+                valid
+                & (s_old64 > 0.0)
+                & torch.isfinite(s_cand32)
+                & (s_cand32 > 0.0)
+                & torch.isfinite(delta_e)
+                & (delta_e < 0.0)
+            )
+            s_chunk = torch.where(accept, s_cand32, s_old_c)
+            Q_scaled = (Q64 * alpha_eff64[:, None]).float()
+            Q_chunk = torch.where(accept[:, None], Q_scaled, Q[r0:r1].to(device=dev, dtype=torch.float32))
+            if Q_out is None:
+                s_new = s_chunk
+                Q_out = Q_chunk
+            else:
+                s_new[r0:r1] = s_chunk
+                Q_out[r0:r1] = Q_chunk
+
+        s_shaped = s_new.reshape(s_src.shape)
+        if s_init is None:
+            self.s = s_shaped
+            return Q_out
+        return Q_out, s_shaped
 
     def _make_code(self, device):
         raise NotImplementedError

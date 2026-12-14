@@ -118,12 +118,12 @@ def test_tp_sharding_completeness_across_all_models_and_families():
 def test_code_table_effort_completeness_dense_and_routed():
     """All 7 canonical FITQ codes resolve cleanly through resolve_effort() for dense and routed-MoE roles."""
     from fitq.convert.widthmap import MOE_KEEP_CODES, apply_moe_keep
-    from fitq.format.codes import ASYM_MAX_EFFORT, FITQ10_NEW_CODES, CodeChoice, resolve_effort
+    from fitq.format.codes import ASYM_MAX_EFFORT, CODES_20, FITQ10_NEW_CODES, CodeChoice, resolve_effort
 
     expected_codes = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
     assert tuple(FITQ10_NEW_CODES) == expected_codes
-    assert set(ASYM_MAX_EFFORT.keys()) == set(expected_codes)
-    assert MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6"})
+    assert set(ASYM_MAX_EFFORT.keys()) == set(expected_codes) | set(CODES_20.keys())
+    assert MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq6"})
 
     for code in expected_codes:
         eff_2x = resolve_effort(code, "2x")

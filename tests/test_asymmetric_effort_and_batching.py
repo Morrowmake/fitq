@@ -36,7 +36,7 @@ def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
     """t6 is capped at keep=512 on MoE widthmap AND fixed-bits / role-code MoE runs,
     while explicit --moe-keep 0 or explicit :EFFORT pins override it cleanly."""
     assert "t6" in fq_wm.MOE_KEEP_CODES
-    assert fq_wm.MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6"})
+    assert fq_wm.MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq6"})
 
     # 1. Widthmap: routed t6 capped at keep=512; dense t6 stays keep=1024; explicit :2x pin stays keep=2048
     st = _dummy_moe_settings()
