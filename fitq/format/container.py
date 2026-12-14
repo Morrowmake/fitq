@@ -229,6 +229,8 @@ from fitq.format.header import (
     _u32_bytes,
     _check_refs,
     _close_checks,
+    KNOWN_REQUIRED_FEATURES,
+    check_required_features,
     _check_snapshot,
     _layout,
     header10_text,

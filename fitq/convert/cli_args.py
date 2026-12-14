@@ -80,6 +80,20 @@ def vision_record(name: str, tensor: torch.Tensor, mode: str):
         return vrec
     if mode == "plain8":
         if tensor.shape[0] % 16 == 0 and tensor.shape[1] % 16 == 0:
+            from fitq.format import codes as _codes
+            if _codes.SNAPSHOT == "2.0-dev":
+                from fitq.format.tables import SCALE_FLOOR
+                with torch.no_grad():
+                    Ef = tensor.float()
+                    s = Ef.abs().amax(1, keepdim=True) / 127.0
+                    s = torch.where(s == 0, torch.full_like(s, SCALE_FLOOR), s)
+                    if not bool((torch.isfinite(s) & (s > 0)).all()):
+                        raise ValueError(f"{name}: non-finite or non-positive fp32 row scale")
+                    q = torch.round(Ef / s).clamp(-127, 127) + 0.0
+                    u8 = (q + 128).to(torch.uint8).cpu()
+                    s_row = s.view(-1).to(torch.float32).cpu()
+                return Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=u8, s_row=s_row,
+                                    sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="vision")
             vrec, _ = int8_rows(name, tensor, role="vision")
             return Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=vrec.data, s_row=vrec.scale,
                                 sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="vision")
@@ -674,8 +688,9 @@ def role_choices(a, choice, st=None) -> dict:
             out[role] = choice
             continue
         try:
+            from fitq.format import codes as _codes
             out[role] = CodeChoice(code, effort, a.end if code == choice.name else None, a.kernel,
-                                   starts=getattr(a, "starts", 1))
+                                   snapshot=_codes.SNAPSHOT, starts=getattr(a, "starts", 1))
         except ValueError as e:
             raise SystemExit(f"--role-code {role}={v}: {e}") from None
     return out
@@ -701,15 +716,17 @@ def ends_value(opt: str):
 def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
     """--mtp / --head / --table / --embedding value -> one of END_NAMED[opt], or the CodeChoice of packed4 /
     packed4row (the run's 4-bit code, codes.default_code(4)) or of CODE[:EFFORT]; an unknown name, code or effort: SystemExit."""
+    from fitq.format import codes as _codes
     from fitq.format.codes import CodeChoice, default_code
     if value not in END_NAMED[opt]:
         code, _, effort = value.partition(":")
         try:
-            return CodeChoice(code, effort or None, None, kernel, starts=starts)
+            return CodeChoice(code, effort or None, None, kernel, snapshot=_codes.SNAPSHOT, starts=starts)
         except ValueError as e:
             raise SystemExit(f"--{opt} {value!r}: {e} (or one of {list(END_NAMED[opt])})") from None
     if value in ("packed4", "packed4row"):
-        return CodeChoice(default_code(4), None, None, "auto" if opt == "table" else kernel, starts=starts)
+        return CodeChoice(default_code(4), None, None, "auto" if opt == "table" else kernel,
+                          snapshot=_codes.SNAPSHOT, starts=starts)
     return value
 
 

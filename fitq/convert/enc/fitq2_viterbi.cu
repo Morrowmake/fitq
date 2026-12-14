@@ -453,6 +453,14 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
         __syncthreads();
         bitonic_sort_u64(keys, m);
 
+        // Write dedup decisions into g_cost/g_tag (indexed by sorted position i) before rewriting keys[],
+        // so threads reading keys[i-1] / keys[j] never race with writes to keys[].
+        for (int i = tid; i < m; i += NT) {
+            g_cost[i] = 0xFFFFFFFFu;
+            g_tag[i] = 0u;
+        }
+        __syncthreads();
+
         for (int i = tid; i < m; i += NT) {
             const uint32_t gi = (uint32_t)(keys[i] >> 13);
             const bool is_head = (i == 0) || ((uint32_t)(keys[i - 1] >> 13) != gi);
@@ -478,11 +486,19 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
                     ++j;
                 }
                 const uint32_t best_idx = (uint32_t)(keys[best_pos] & 0x1FFFu);
-                // Store surviving head at rank `i` (strictly monotonic with g!); mark duplicates inactive.
-                keys[i] = ((uint64_t)best_u << 26) | ((uint64_t)i << 13) | (uint64_t)best_idx;
-                for (int r = i + 1; r < j; ++r) {
-                    keys[r] = ~0ull;
-                }
+                g_cost[i] = best_u;
+                g_tag[i] = best_idx;
+            }
+        }
+        __syncthreads();
+
+        for (int i = tid; i < m; i += NT) {
+            const uint32_t u_i = g_cost[i];
+            if (u_i == 0xFFFFFFFFu) {
+                keys[i] = ~0ull;
+            } else {
+                // Rank `i` is strictly monotonic with g across surviving heads!
+                keys[i] = ((uint64_t)u_i << 26) | ((uint64_t)i << 13) | (uint64_t)g_tag[i];
             }
         }
         __syncthreads();

@@ -249,3 +249,114 @@ def test_cyclic_multistart_non_regression_and_nan_refusal(code_name: str):
     X_nan[2, 0, 0] = float("nan")
     with pytest.raises(KernelStatusError):
         cc4.pm.encode(X_nan, tailbite=True)
+
+    # Inf planted fault MUST raise KernelStatusError
+    X_inf = X[:4].clone()
+    X_inf[1, 0, 0] = float("inf")
+    with pytest.raises(KernelStatusError):
+        cc4.pm.encode(X_inf, tailbite=True)
+
+
+def test_short_ring_geometry_and_cross_snapshot_cli_refusals():
+    """Unified short-ring geometry (V16 d=64/192 & V8 d=160 ok; V16 d=160 refused) + cross-snapshot CLI refusal."""
+    from fitq.convert.cli_args import ends_choice, vision_record
+    from fitq.format import codes as _codes
+    from fitq.format.tables import rows_refusal
+
+    cc_v16 = CodeChoice("fq0p5", snapshot="2.0-dev")
+    cc_v8 = CodeChoice("fq1", snapshot="2.0-dev")
+    assert rows_refusal(64, cc_v16) is None
+    assert rows_refusal(192, cc_v16) is None
+    assert rows_refusal(160, cc_v8) is None
+    assert rows_refusal(160, cc_v16) is not None  # 10 steps not divisible by phase period 4
+
+    old = _codes.SNAPSHOT
+    try:
+        _codes.set_snapshot("2.0-dev")
+        with pytest.raises(SystemExit):
+            ends_choice("head", "t4")
+        W_vis = torch.randn(32, 32, dtype=torch.float32) * 1.234567
+        rec = vision_record("vision.proj.weight", W_vis, "plain8")
+        assert rec.s_row.dtype == torch.float32
+        _codes.set_snapshot("1.0")
+        with pytest.raises(SystemExit):
+            ends_choice("head", "fq4")
+    finally:
+        _codes.set_snapshot(old)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
+def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
+    """Test concurrent CUDA streams, deterministic ties, fitq verify on 2.0-dev, and batched MoE FP32 eval."""
+    from fitq.eval_weights import _decode_packed_batch_tensors
+    from fitq.format.container import HxFormatError
+    from fitq.verify import verify_target
+
+    cc = CodeChoice("fq3", effort="keep256", snapshot="2.0-dev", starts=1)
+    # 1. Deterministic ties on all-zero input across repeated runs
+    X_zero = torch.zeros(16, 64, 4, dtype=torch.float32, device="cuda")
+    st_z1 = cc.pm.encode(X_zero, tailbite=True)
+    st_z2 = cc.pm.encode(X_zero, tailbite=True)
+    assert torch.equal(st_z1, st_z2), "All-zero deterministic tie-breaking failed!"
+
+    # 2. Concurrent CUDA streams produce bit-identical results to serial execution
+    torch.manual_seed(999)
+    Xa = torch.randn(32, 64, 4, dtype=torch.float32, device="cuda")
+    Xb = torch.randn(32, 64, 4, dtype=torch.float32, device="cuda")
+    ref_a = cc.pm.encode(Xa, tailbite=True)
+    ref_b = cc.pm.encode(Xb, tailbite=True)
+    s1 = torch.cuda.Stream()
+    s2 = torch.cuda.Stream()
+    with torch.cuda.stream(s1):
+        out_a = cc.pm.encode(Xa, tailbite=True)
+    with torch.cuda.stream(s2):
+        out_b = cc.pm.encode(Xb, tailbite=True)
+    torch.cuda.synchronize()
+    assert torch.equal(out_a, ref_a), "Concurrent stream A diverged!"
+    assert torch.equal(out_b, ref_b), "Concurrent stream B diverged!"
+
+    # 3. Write a 2.0-dev checkpoint with 2 FP32-scale packed experts, verify via fitq verify & batched MoE eval
+    N, K = 32, 32
+    out_dir = tmp_path / "draft_ckpt"
+    out_dir.mkdir()
+    (out_dir / "config.json").write_text("{}\n")
+    (out_dir / "tokenizer.json").write_text("{}\n")
+    out_path = out_dir / "model.fitq"
+    refs = []
+    w = Writer(out_path, tmp_path / "spool_draft", names=NAMES_01)
+    for eidx in range(2):
+        torch.manual_seed(100 + eidx)
+        W = torch.randn(N, K, dtype=torch.float32, device="cuda")
+        s_row = (W.abs().amax(dim=1).clamp(min=1e-4) / 3.0).to(torch.float32)
+        X_tile = (W / s_row[:, None]).reshape(N // 16, 16, K // 16, 16).permute(0, 2, 1, 3).reshape(-1, 64, 4)
+        st = cc.pm.encode(X_tile, tailbite=True).reshape(N // 16, K // 16, 64).cpu()
+        rec = PackedTensor(
+            name=f"model.language_model.layers.0.mlp.experts.{eidx}.down_proj.weight",
+            layer=0,
+            shape=(N, K),
+            code=cc.describe(),
+            states=st,
+            s_row=s_row.cpu(),
+            sign_in=None,
+            rot_in=1,
+            out_neg=None,
+            rot_out=1,
+            role="moe_down",
+        )
+        w.add(rec)
+        refs.append(rec.name)
+    w.close(_base_meta_20(required_features=["fp32_scales"]))
+
+    # fitq verify MUST PASS on 2.0-dev checkpoint
+    rep = verify_target(out_dir, check_payloads=True)
+    assert rep["ok"], f"verify_target failed on 2.0-dev: {rep['errors']}"
+
+    # Batched MoE eval MUST match single-tensor f.weight() bit-for-bit with FP32 scales
+    with fitq_read(out_path, device="cuda") as f:
+        items = [(i, tn) for i, tn in enumerate(refs)]
+        batches = list(_decode_packed_batch_tensors(f, items, device=torch.device("cuda")))
+        assert len(batches) == 1
+        _, Wr_batch = batches[0]
+        for i, tn in enumerate(refs):
+            assert torch.equal(Wr_batch[i].cpu(), f.weight(tn).cpu()), f"Batched MoE FP32 eval mismatch on {tn}"
+
