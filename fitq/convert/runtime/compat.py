@@ -222,20 +222,26 @@ def mem_get_info(dev=None) -> tuple[int, int]:
     included; see _amdgpu_card_free).
     """
     if dev is None:
-        d = torch.device("cuda", torch.cuda.current_device())
+        try:
+            d = torch.device("cuda", torch.cuda.current_device())
+        except (AssertionError, RuntimeError):
+            d = torch.device("cuda")
     elif isinstance(dev, int):
         d = torch.device("cuda", dev)
     else:
         d = torch.device(dev)
         if d.type == "cuda" and d.index is None:
-            d = torch.device("cuda", torch.cuda.current_device())
+            try:
+                d = torch.device("cuda", torch.cuda.current_device())
+            except (AssertionError, RuntimeError):
+                pass
     free, total = torch.cuda.mem_get_info(d)
     card_free = _amdgpu_card_free(d, hip_total=total)
     if card_free is not None:
         free = min(free, card_free)
     try:
         frac = float(torch.cuda.get_per_process_memory_fraction(d))
-    except (AttributeError, RuntimeError, TypeError):
+    except (AssertionError, AttributeError, RuntimeError, TypeError):
         frac = 1.0
     if not (0.0 < frac < 1.0):
         return int(free), int(total)
