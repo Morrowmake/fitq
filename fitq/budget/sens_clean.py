@@ -9,6 +9,7 @@ import json
 import math
 import os
 import sys
+import weakref
 from pathlib import Path
 from typing import Any, Callable
 
@@ -403,17 +404,318 @@ def _qcache_reserve_gib(dev: torch.device | None = None) -> float:
     return _runner.proportional_vram_reserve_gib(dev, max_gib=6.0, frac=0.15)
 
 
-def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[torch.Tensor]:
+# ---------------------------------------------------------------------------------------------------- sens-expert-src
+# Local patch (sens-expert-src, file-backed variant, rebased onto main 6d336d2): fused routed-expert parameters
+# [E, N, K] built from a packed block-FP source (PackedBlockFP) are not copied to save them: their saved original is
+# a handle that re-dequantizes the packed source (the same per-expert dequant the layer fill used; checked bit-exact
+# once per layer before use), and their stand-ins are written in place. This removes the full-size fp32 host copies
+# (`.cpu().clone()` and the CPU stand-in output) that a layer whose fp32 experts exceed the free VRAM otherwise needs
+# (about 2 x 18 GiB for GLM-5.3-Flash gate_up [288, 4096, 4096]). FITQ_SENS_EXPERT_SOURCE: off (default - the
+# original code paths), auto (only where the original code would go to host RAM), force (every registered parameter; for tests).
+SENS_EXPERT_SOURCE_MODES = ("auto", "force", "off")
+_EXPERT_MODE = "off"
+_EXPERT_PENDING: dict[str, Any] = {}     # {"mod": weakref to the layer module, "packed": {name: PackedBlockFP}, "dev": device}
+_EXPERT_SRC: dict[int, Any] = {}         # parameter data_ptr -> _SourceSaved, for the layer built last
+_EXPERT_STATS: dict[str, int] = {}       # per-layer counts of the patched paths taken (logged on the next build / exit)
+
+
+def _expert_stat(k: str) -> None:
+    _EXPERT_STATS[k] = _EXPERT_STATS.get(k, 0) + 1
+
+
+def _expert_mode() -> str:
+    """Cross-module read of the active mode (auto_sensitivity sees the module attribute, not a copy)."""
+    return _EXPERT_MODE
+
+
+def _expert_stats_flush(tag: str) -> None:
+    if _EXPERT_STATS:
+        print(f"[fitq auto_sensitivity] sens-expert-src {tag}: " + ", ".join(f"{k}={v}" for k, v in sorted(_EXPERT_STATS.items())),
+              file=sys.stderr, flush=True)
+        _EXPERT_STATS.clear()
+
+
+def _sens_expert_source_mode() -> str:
+    raw = os.environ.get("FITQ_SENS_EXPERT_SOURCE", "off").strip().lower()
+    if raw not in SENS_EXPERT_SOURCE_MODES:
+        raise AutoSensitivityError(f"FITQ_SENS_EXPERT_SOURCE={raw!r}: expected one of {SENS_EXPERT_SOURCE_MODES}")
+    return raw
+
+
+def _expert_src_ok(src: Any) -> bool:
+    from fitq.format.blockfp_gpu import PackedBlockFP
+    if not isinstance(src, PackedBlockFP) or len(src.shape) != 3:
+        return False
+    if src.cat_parts is not None:
+        return (not src.transpose) and src.row_order is None and all(
+            len(pp.shape) == 3 and pp.cat_parts is None for pp in src.cat_parts)
+    return True
+
+
+def _dequant_expert_range(src: Any, e0: int, e1: int, dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    """Experts [e0, e1) of a packed 3D source, as PackedBlockFP.dequant_to builds them (per-expert slices)."""
+    E = int(src.shape[0])
+    if src.cat_parts is not None:
+        vals = []
+        for part in src.cat_parts:
+            ro_t = None if part.row_order is None else torch.from_numpy(part.row_order).to(device=dev, dtype=torch.long)
+            vals.append(part._dequant_3d_slice(e0, e1, E, dev, dtype, ro_t))
+        return torch.cat(vals, dim=-2)
+    ro_t = None if src.row_order is None else torch.from_numpy(src.row_order).to(device=dev, dtype=torch.long)
+    return src._dequant_3d_slice(e0, e1, E, dev, dtype, ro_t)
+
+
+# Retained expert sources FILE-BACKED, not anon (2026-12-13): stock PackedBlockFP.from_block_source()
+# np.array()s the shard-file memmaps into fresh anon copies (blockfp_gpu.py:523-524), so every captured
+# source holds its full packed bytes as anonymous memory for its whole (layer-lifetime) retention. The
+# wrapper below calls the stock classmethod and then swaps data/scale for read-only np.memmaps of the
+# SAME file regions (np.memmap of the same file/offset/dtype/shape -> identical values, so every
+# dequant is bit-identical; the retained bytes become evictable file-backed page cache instead of anon
+# that counts against the host budget). Stock logic stays canonical: the swap happens only when the
+# memmaps verify shape/dtype-exact against the stock copies, else the stock anon copy is kept, and the
+# per-layer equals() check still gates every retained source before use. A short-lived anon copy still
+# exists inside the stock call (one tensor at a time, freed as soon as the swap rebinds it).
+_FILEBACKED_ON = False
+
+
+def _packed_backing_bytes(obj: Any) -> tuple[int, int]:
+    """(anon_bytes, file_bytes) of one PackedBlockFP's data/scale storage (np.memmap = file-backed)."""
+    if obj is None:
+        return 0, 0
+    import numpy as np
+    from fitq.format.blockfp_gpu import PackedBlockFP
+    if isinstance(obj, PackedBlockFP):
+        if obj.cat_parts is not None:
+            an = fi = 0
+            for pp in obj.cat_parts:
+                a2, f2 = _packed_backing_bytes(pp)
+                an, fi = an + a2, fi + f2
+            return an, fi
+
+        def _one(x: Any) -> tuple[int, int]:
+            if x is None:
+                return 0, 0
+            n = int(getattr(x, "nbytes", 0) or 0)
+            return (0, n) if isinstance(x, np.memmap) else (n, 0)
+
+        an = fi = 0
+        for storage in (obj.data, obj.scale):
+            if isinstance(storage, (list, tuple)):
+                for x in storage:
+                    a2, f2 = _one(x)
+                    an, fi = an + a2, fi + f2
+            else:
+                a2, f2 = _one(storage)
+                an, fi = an + a2, fi + f2
+        return an, fi
+    if isinstance(obj, (list, tuple)):
+        an = fi = 0
+        for x in obj:
+            a2, f2 = _packed_backing_bytes(x)
+            an, fi = an + a2, fi + f2
+        return an, fi
+    return 0, 0
+
+
+def _rssanon_line(l: int, packed: dict) -> None:
+    """One stderr line per layer: /proc RssAnon/RssFile + the captured sources' anon-vs-file inventory
+    (shows the file-backed swap and what the layer actually costs; -1 where /proc is absent)."""
+    try:
+        an = fi = n = 0
+        for v in packed.values():
+            a2, f2 = _packed_backing_bytes(v)
+            an, fi = an + a2, fi + f2
+            n += 1
+        rss_anon = rss_file = -1
+        with open("/proc/self/status", "r") as fh:
+            for line in fh:
+                if line.startswith("RssAnon:"):
+                    rss_anon = int(line.split()[1])
+                elif line.startswith("RssFile:"):
+                    rss_file = int(line.split()[1])
+        print(f"[fitq auto_sensitivity] sens-expert-src: layer={l} rssanon_kib={rss_anon} rssfile_kib={rss_file} "
+              f"src_tensors={n} src_anon_bytes={an} src_file_bytes={fi}", file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _install_filebacked_from_block_source() -> None:
+    import dataclasses
+    import numpy as np
+    from fitq.format.blockfp_gpu import PackedBlockFP, _canonical_kind
+    global _FILEBACKED_ON
+    if _FILEBACKED_ON:
+        return
+    _orig = PackedBlockFP.from_block_source.__func__
+
+    def _fb(cls, src, *, row_order=None, transpose=False):
+        p = _orig(cls, src, row_order=row_order, transpose=transpose)
+        try:
+            if p.cat_parts is None and not isinstance(p.data, np.memmap):
+                k = _canonical_kind(src.kind)
+                sk = src.scale_name or (src.name + ("_scale_inv" if k in ("fp8_f32", "fp8_e8m0_2d") else "_scale"))
+                md, ms = src._mm(src.name), src._mm(sk)
+                if (isinstance(md, np.memmap) and isinstance(ms, np.memmap)
+                        and md.shape == tuple(p.data.shape) and md.dtype == p.data.dtype
+                        and ms.shape == tuple(p.scale.shape) and ms.dtype == p.scale.dtype
+                        and bool(md.flags["C_CONTIGUOUS"]) and bool(ms.flags["C_CONTIGUOUS"])):
+                    p = dataclasses.replace(p, data=md, scale=ms)
+                    _expert_stat("src_filebacked")
+                    return p
+        except Exception:
+            pass
+        _expert_stat("src_kept_anon")
+        return p
+
+    PackedBlockFP.from_block_source = classmethod(_fb)
+    _FILEBACKED_ON = True
+
+
+class _SourceSaved:
+    """Saved original of a fused expert parameter, re-dequantized from its packed source on demand (no copy)."""
+
+    def __init__(self, src: Any, ref: torch.Tensor):
+        from fitq.format.blockfp_gpu import DEFAULT_EXPERT_CHUNK, _effective_expert_chunk
+        self.src, self.shape, self.dtype, self.device = src, tuple(ref.shape), ref.dtype, ref.device
+        self.chunk = _effective_expert_chunk(DEFAULT_EXPERT_CHUNK, int(ref.shape[1]), int(ref.shape[2]))
+
+    def __getitem__(self, e: int) -> torch.Tensor:
+        e = int(e)
+        return _dequant_expert_range(self.src, e, e + 1, self.device, self.dtype)[0]
+
+    def restore_into(self, dst: torch.Tensor) -> None:
+        _expert_stat("restore")
+        for e0 in range(0, self.shape[0], self.chunk):
+            e1 = min(self.shape[0], e0 + self.chunk)
+            dst[e0:e1].copy_(_dequant_expert_range(self.src, e0, e1, dst.device, dst.dtype))
+
+    def equals(self, t: torch.Tensor) -> bool:
+        for e0 in range(0, self.shape[0], self.chunk):
+            e1 = min(self.shape[0], e0 + self.chunk)
+            if not torch.equal(t[e0:e1], _dequant_expert_range(self.src, e0, e1, t.device, t.dtype)):
+                return False
+        return True
+
+
+def _expert_pending_set(mod: torch.nn.Module | None, packed: dict, dev: torch.device) -> None:
+    """Remember the layer just built and its packed expert sources (registered lazily on first lookup)."""
+    _expert_stats_flush("layer done")
+    _EXPERT_SRC.clear()
+    _EXPERT_PENDING.clear()
+    if _EXPERT_MODE != "off" and mod is not None and packed:
+        # a weak reference: the caller's `del layer_mod` must free the layer (a strong one kept the previous layer's
+        # GPU weights alive while the next layer was built)
+        _EXPERT_PENDING.update(mod=weakref.ref(mod), packed=packed, dev=dev)
+
+
+def _expert_register_pending() -> None:
+    if not _EXPERT_PENDING:
+        return
+    mod, packed, dev = _EXPERT_PENDING["mod"](), _EXPERT_PENDING["packed"], _EXPERT_PENDING["dev"]
+    _EXPERT_PENDING.clear()
+    if mod is None:
+        return
+    params = dict(mod.named_parameters())
+    for name, src in packed.items():
+        p = params.get(name)
+        if p is None or p.ndim != 3 or tuple(p.shape) != tuple(src.shape) or not _expert_src_ok(src):
+            continue
+        if not _same_device(p.device, dev):
+            continue
+        h = _SourceSaved(src, p.data)
+        if not h.equals(p.data):
+            print(f"[fitq auto_sensitivity] sens-expert-src: {name} does not re-dequantize bit-exactly; original path kept",
+                  file=sys.stderr, flush=True)
+            continue
+        _EXPERT_SRC[int(p.data_ptr())] = h
+        _expert_stat("registered")
+
+
+def _expert_saved_for_tensor(t: torch.Tensor) -> _SourceSaved | None:
+    if _EXPERT_MODE == "off" or t.ndim != 3:
+        return None
+    _expert_register_pending()
+    h = _EXPERT_SRC.get(int(t.data_ptr()))
+    return h if (h is not None and h.shape == tuple(t.shape) and h.dtype == t.dtype and _same_device(h.device, t.device)) else None
+
+
+def _qcache_put(q_cache: Any, key: int, t: torch.Tensor) -> None:
+    """q_cache.put(first_wins=True). A registered expert parameter the cache cannot hold in VRAM or RAM goes to the
+    store's disk spill in row chunks (the same file and metadata put() writes, without its full-size host copy)."""
+    if _expert_saved_for_tensor(t) is not None and (_EXPERT_MODE == "force" or not q_cache.can_fit_in_mem_or_vram(t)):
+        _expert_stat("qcache_spill_chunked")
+        _qcache_spill_chunked(q_cache, key, t)
+        return
+    q_cache.put(key, t, first_wins=True)
+
+
+def _qcache_spill_chunked(q_cache: Any, key: int, t: torch.Tensor, chunk_bytes: int = 1 << 30) -> None:
+    from fitq.budget.sens_io import _fadvise_dontneed
+    if key in q_cache._vram or key in q_cache._mem or key in q_cache._disk:
+        return  # first_wins
+    q_cache.spill_dir.mkdir(parents=True, exist_ok=True)
+    fp = q_cache.spill_dir / f"{q_cache._prefix}{q_cache._seq:03d}.bin"
+    q_cache._seq += 1
+    n0 = int(t.shape[0])
+    row_b = int(t[0].numel()) * int(t.element_size())
+    step = max(1, int(chunk_bytes) // max(1, row_b))
+    fd = os.open(fp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        for r0 in range(0, n0, step):
+            c = t[r0:min(n0, r0 + step)].detach().to("cpu", copy=True).contiguous()
+            with memoryview(c.view(torch.uint8).numpy()).cast("B") as mv:
+                off = 0
+                while off < len(mv):
+                    off += os.write(fd, mv[off:])
+            del c
+        _fadvise_dontneed(fd)
+    finally:
+        os.close(fd)
+    q_cache._disk[key] = (fp, tuple(t.shape), t.dtype, row_b)
+    q_cache._disk_bytes += n0 * row_b
+    q_cache._record_peak()
+
+
+def _qcache_copy_into(q_cache: Any, key: int, dst: torch.Tensor, chunk_bytes: int = 1 << 30) -> bool:
+    """dst.copy_(q_cache.get(key)) without materializing a disk entry in full on the host; False if absent."""
+    from fitq.budget.sens_io import _read_raw_tensor_slice
+    if key in q_cache._vram or key in q_cache._mem:
+        dst.copy_(q_cache.get(key, dst.device))
+        return True
+    meta = q_cache._disk.get(key)
+    if meta is None:
+        return False
+    n0, row_b = int(meta[1][0]), int(meta[3])
+    step = max(1, int(chunk_bytes) // max(1, row_b))
+    for r0 in range(0, n0, step):
+        r1 = min(n0, r0 + step)
+        dst[r0:r1].copy_(_read_raw_tensor_slice(meta, r0, r1, drop_cache=True))
+    return True
+
+
+def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[Any]:
     tot_b = sum(int(p.numel()) * int(p.element_size()) for p in params)
     # Require >= 2x tensor bytes + proportional headroom (capped at 8 GiB) so _rotated_standin_3d + forward never OOM on 512-expert layers.
     res_gib = _runner.proportional_vram_reserve_gib(dev, max_gib=8.0, frac=0.15)
-    if dev.type == "cuda" and (2 * tot_b) <= _runner.vram_budget_bytes(dev, reserve_gib=res_gib):
+    fits = dev.type == "cuda" and (2 * tot_b) <= _vram_budget_bytes(dev, reserve_gib=res_gib)
+    if _EXPERT_MODE == "force" or (_EXPERT_MODE == "auto" and not fits):
+        out: list[Any] = []
+        for p in params:
+            h = _expert_saved_for_tensor(p.data)
+            if h is not None:
+                _expert_stat("save_handle")
+            out.append(h if h is not None else (p.data.detach().clone() if fits else p.data.detach().cpu().clone()))
+        return out
+    if fits:
         return [p.data.detach().clone() for p in params]
     return [p.data.detach().cpu().clone() for p in params]
 
 
-def _restore_params(params: list[torch.nn.Parameter], saved: list[torch.Tensor], dev: torch.device) -> None:
+def _restore_params(params: list[torch.nn.Parameter], saved: list[Any], dev: torch.device) -> None:
     for p, orig in zip(params, saved):
+        if isinstance(orig, _SourceSaved):
+            orig.restore_into(p.data)
+            continue
         p.data.copy_(orig if orig.device == p.device else orig.to(p.device))
 
 

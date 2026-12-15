@@ -230,8 +230,14 @@ def _rotated_standin_3d_multi(
     rot_in_max: int | None = None,
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
+    inplace: bool | str = False,
 ) -> list[tuple[torch.Tensor, float, float, list[float]]]:
-    """Fused multi-spec batched 3D MoE rotated stand-in: runs sign RNG, forward RHT, and norm ONCE."""
+    """Fused multi-spec batched 3D MoE rotated stand-in: runs sign RNG, forward RHT, and norm ONCE.
+
+    ``inplace`` (single spec only): True writes the stand-in into ``W3`` itself, chunk by chunk, each chunk after its
+    original values were read (no full-size output buffer); ``"auto"`` does so only when the full-size output would
+    otherwise be allocated on the CPU for lack of VRAM. The caller must be able to restore ``W3`` (sens-expert-src).
+    """
     E, N, K = int(W3.shape[0]), int(W3.shape[1]), int(W3.shape[2])
     orig_dtype, out_dev = W3.dtype, W3.device
     dev = compute_dev if (compute_dev is not None and compute_dev.type == "cuda") else out_dev
@@ -258,7 +264,14 @@ def _rotated_standin_3d_multi(
         except Exception:
             pass
     need_std = any(cs is not None for _qm, cs in specs)
-    outs = [torch.empty(W3.shape, dtype=orig_dtype, device=out_storage_dev) for _ in range(M)]
+    if inplace and M != 1:
+        raise ValueError("_rotated_standin_3d_multi: inplace needs exactly one spec")
+    write_inplace = bool(inplace is True or (inplace == "auto" and out_dev.type == "cuda" and out_storage_dev.type == "cpu"))
+    if write_inplace:
+        out_storage_dev = out_dev
+        outs = [W3]
+    else:
+        outs = [torch.empty(W3.shape, dtype=orig_dtype, device=out_storage_dev) for _ in range(M)]
     err_mat = torch.empty((M, E), dtype=torch.float64, device=dev)
     norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
     step = _resolve_standin_expert_batch(N, K, expert_batch, dev)
