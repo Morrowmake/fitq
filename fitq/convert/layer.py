@@ -801,17 +801,65 @@ def _max_shared_down_expert_batch(I: int, D: int, dev) -> int:
     return max(1, min(128, vram_budget // max(1, per_exp_b)))
 
 
+# Measured per-code encoder cost table (tenths of ms per 512 tiles at starts=1) as ``(cost_k512, cost_k1024)``.
+# Anchored on sm_80 interleaved encoder benchmarks; piecewise-linear in beam ``keep`` and linear in ``starts``.
+_CODE_COST_512_1024: dict[str, tuple[int, int]] = {
+    # FITQ 2.0-dev codes (V16, V8, V4)
+    "fq0p5": (53, 93),
+    "fq0p75": (156, 285),
+    "fq1": (72, 106),
+    "fq1p25": (181, 340),
+    "fq1p5": (492, 900),
+    "fq1p75": (119, 172),
+    "fq2": (134, 209),
+    "fq2p5": (186, 323),
+    "fq3": (163, 254),
+    "fq3p5": (152, 226),
+    "fq4": (203, 339),
+    "fq4p5": (355, 660),
+    "fq5": (177, 300),
+    "fq5p5": (158, 240),
+    "fq6": (205, 350),
+    # FITQ 1.0 codes (SyAv low-bit ~2x split-trellis per beam)
+    "t2": (300, 520),
+    "t2p5": (280, 480),
+    "t3": (160, 260),
+    "t3p5": (145, 230),
+    "t4": (160, 260),
+    "t5": (170, 275),
+    "t6": (185, 300),
+}
+
+
 def _choice_sort_key(c) -> tuple:
     if isinstance(c, str):
-        return (0, c, 0, "", "")
-    return (1, str(c.name), int(c.keep), str(getattr(c, "end", "")), str(getattr(c, "kernel", "")))
+        return (0, c, 0, 0, "", "")
+    return (
+        1,
+        str(c.name),
+        int(c.keep),
+        int(getattr(c, "starts", 1)),
+        str(getattr(c, "end", "")),
+        str(getattr(c, "kernel", "")),
+    )
 
 
 def _choice_cost_weight(c) -> int:
+    """Deterministic integer cost per tile unit from code family, beam ``keep``, and multi-start ``starts``."""
     if isinstance(c, str):
         return 1 if c == "asis" else 16
-    mult = 2 if str(c.name) in ("t2", "t2p5") else 1
-    return max(1, int(c.keep)) * mult
+    name = str(c.name)
+    keep = max(1, int(c.keep))
+    starts = max(1, int(getattr(c, "starts", 1)))
+    pair = _CODE_COST_512_1024.get(name)
+    if pair is None:
+        return max(1, (keep * starts) // 4)
+    c512, c1024 = pair
+    if keep >= 512:
+        base = c512 + ((c1024 - c512) * (keep - 512) + 256) // 512
+    else:
+        base = max(1, (c512 * keep + 256) // 512)
+    return max(1, int(base) * starts)
 
 
 def plan_expert_tap_chunks(
@@ -826,7 +874,8 @@ def plan_expert_tap_chunks(
 
     Returns ``[(c0_offset, es_tap, sub_keys), ...]`` where each chunk's claim tag is ``t{c0_offset:04d}`` and
     sub-chunk keys are ``e{c0_offset + s0:04d}``. When ``E <= tap_chunk`` or all experts share one code, keys
-    match legacy ``0, tap_chunk, ...`` / ``e0000, e0008, ...`` identically.
+    match legacy ``0, tap_chunk, ...`` / ``e0000, e0008, ...`` identically. Chunk identities and ordering are
+    strictly deterministic from the width map and ``_CODE_COST_512_1024`` so multi-GPU resume never mismatches.
     """
     if E <= 0:
         return []
@@ -838,7 +887,8 @@ def plan_expert_tap_chunks(
         c_gu = ctx.choice_of("experts", f"{pfx}{xm}.{e}.gate_up")
         c_dn = ctx.choice_of("experts", f"{pfx}{xm}.{e}.down")
         sigs.append((_choice_sort_key(c_gu), _choice_sort_key(c_dn)))
-        costs.append(_choice_cost_weight(c_gu) + _choice_cost_weight(c_dn))
+        # gate_up has 2x the tiles of down (2*I x D vs D x I)
+        costs.append(2 * _choice_cost_weight(c_gu) + _choice_cost_weight(c_dn))
 
     if E <= tap_c:
         order = sorted(range(E), key=lambda e: (sigs[e], e))

@@ -496,7 +496,9 @@ class HoutSource:
         self.read[p.name] = sha
         d = torch.load(p, map_location="cpu")
         if not self.legacy:
-            return {"dense": d.get("dense", {}), "experts": d.get("experts")}
+            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+            dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
+            return {"dense": dense, "experts": d.get("experts")}
         if "Rg" in d or "Rd" in d:          # MoE rounding hout_moe layout (experts only)
             return {"dense": {}, "experts": d}
         return {"dense": d, "experts": None}   # hout.py layout {linear name: H_out}
@@ -513,7 +515,9 @@ class HoutSource:
             raise InputError(f"{p}: sha256 differs from the manifest")
         self.read[p.name] = sha
         d = torch.load(p, map_location="cpu")
-        return {"dense": d.get("dense", {}), "experts": d.get("experts")}
+        from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+        dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
+        return {"dense": dense, "experts": d.get("experts")}
 
     def describe(self) -> dict:
         """What the file records about the statistics: the manifest's data identity (no location, no job times)."""

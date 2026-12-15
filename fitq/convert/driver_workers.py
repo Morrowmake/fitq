@@ -223,8 +223,13 @@ def load_dense_shard_inputs(dcap: Path, man: dict, task: dict) -> tuple[dict, di
             up_sub[ld] = ldata["up"]
     if up_sub:
         hres_sub["up"] = up_sub
-    hout_sub = (torch.load(dcap / task["hout_file"], map_location="cpu", weights_only=False)
+    raw_hout = (torch.load(dcap / task["hout_file"], map_location="cpu", weights_only=False)
                 if task.get("hout_file") else None)
+    if isinstance(raw_hout, dict) and "__dense_triu__" in raw_hout:
+        from fitq.convert.hout import unpack_dense_hout
+        hout_sub = unpack_dense_hout(raw_hout["dense"], raw_hout["__dense_triu__"])
+    else:
+        hout_sub = raw_hout
     return hres_sub, hout_sub
 
 
@@ -256,7 +261,11 @@ def post_dense_shards(
                 hf = f"{t['tag']}_hout.pt"
                 hp = dcap / hf
                 if not hp.exists():
-                    atomic_torch_save({n: hd[n].cpu() for n in t["names"] if hd and n in hd}, hp)
+                    from fitq.convert.hout import pack_dense_hout
+                    hout_d = {n: hd[n] for n in t["names"] if hd and n in hd}
+                    packed_d, triu_dims = pack_dense_hout(hout_d)
+                    payload = {"__dense_triu__": triu_dims, "dense": packed_d} if triu_dims else packed_d
+                    atomic_torch_save(payload, hp)
             man_tasks.append({"tag": t["tag"], "names": t["names"], "leaders": t["leaders"],
                               "numel": t["numel"], "hout_file": hf})
     else:

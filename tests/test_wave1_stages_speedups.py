@@ -198,7 +198,7 @@ def test_hout_all_dense_skipped_and_min_bwd_layer(tmp_path):
     assert build_calls == [0, 1, 2, 2], f"expected fwd [0,1,2] + bwd [2] only, got {build_calls}"
     assert torch.load(out2 / "layer000.pt", map_location="cpu")["dense"] == {}
     assert torch.load(out2 / "layer001.pt", map_location="cpu")["dense"] == {}
-    d2 = torch.load(out2 / "layer002.pt", map_location="cpu")["dense"]
+    d2 = fq_hout.unpack_hout_record(torch.load(out2 / "layer002.pt", map_location="cpu"))["dense"]
     assert "proj" in d2 and tuple(d2["proj"].shape) == (16, 16)
 
 
@@ -285,7 +285,7 @@ def test_is_gram_psd_single_sync_and_hout_fp64_fallback_red_control(tmp_path, mo
             return contextlib.nullcontext()
 
     ref_out = fq_hout.build(_OneLayerArch(), ids, tmp_path / "ref", text=text, experts="off", sums="ieee", log=lambda *_: None)
-    H_ref = torch.load(ref_out / "layer000.pt", map_location="cpu")["dense"]["proj"]
+    H_ref = fq_hout.unpack_hout_record(torch.load(ref_out / "layer000.pt", map_location="cpu"))["dense"]["proj"]
 
     orig_gram_add = fq_hout._gram_add
     tripped_logs: list[str] = []
@@ -298,7 +298,7 @@ def test_is_gram_psd_single_sync_and_hout_fp64_fallback_red_control(tmp_path, mo
 
     monkeypatch.setattr(fq_hout, "_gram_add", _corrupt_gram_add)
     fb_out = fq_hout.build(_OneLayerArch(), ids, tmp_path / "fb", text=text, experts="off", sums="split", log=tripped_logs.append)
-    H_fb = torch.load(fb_out / "layer000.pt", map_location="cpu")["dense"]["proj"]
+    H_fb = fq_hout.unpack_hout_record(torch.load(fb_out / "layer000.pt", map_location="cpu"))["dense"]["proj"]
     assert any("is_gram_psd tripped" in m for m in tripped_logs), "planted non-PSD corruption must trigger FP64 fallback"
     assert fq_syrk.is_gram_psd(H_fb, 1e-3), "FP64 fallback Gram must be PSD"
     assert torch.allclose(H_fb.float(), H_ref.float(), rtol=1e-5, atol=1e-5)

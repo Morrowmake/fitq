@@ -1183,10 +1183,59 @@ def _codes_snapshot() -> str:
     return SNAPSHOT
 
 
-_POOL: dict = {}   # a pool process's shared claim counter and stop flag (set by _pool_init)
+_POOL: dict = {}   # a pool process's shared claim/throttle state (set by _pool_init)
 
 
-def _pool_init(counter, stop, threads: int, snapshot: str = "0.1"):
+def _default_write_pool_max_resident_bytes() -> int:
+    """Resolve the default resident-byte cap for WritePool from env override or 45% of available host RAM."""
+    raw = os.environ.get("FITQ_WRITE_POOL_MAX_RESIDENT_BYTES")
+    if raw is not None and raw.strip() != "":
+        try:
+            val = int(raw.strip())
+        except ValueError as e:
+            raise HxFormatError(f"WritePool: invalid FITQ_WRITE_POOL_MAX_RESIDENT_BYTES={raw!r}") from e
+        if val < 0:
+            raise HxFormatError(f"WritePool: FITQ_WRITE_POOL_MAX_RESIDENT_BYTES must be >= 0, got {val}")
+        return val
+    try:
+        from fitq.convert.runner import available_host_ram_bytes
+        avail = int(available_host_ram_bytes())
+    except Exception:
+        return 0
+    return max(256 << 20, int(avail * 0.45)) if avail > 0 else 0
+
+
+def _source_resident_bytes(sources: list[str], job: str) -> list[int]:
+    """Estimate in-memory resident bytes per source file for ``plan`` (sidecar-aware) or ``put``."""
+    out: list[int] = []
+    for s in sources:
+        p = Path(s)
+        if job == "plan":
+            sc = plan_sidecar_path(p)
+            if sc.is_file():
+                try:
+                    out.append(max(1, int(sc.stat().st_size)))
+                    continue
+                except OSError:
+                    pass
+        try:
+            out.append(max(0, int(p.stat().st_size)))
+        except OSError:
+            out.append(0)
+    return out
+
+
+def _pool_init(
+    counter,
+    stop,
+    threads: int,
+    snapshot: str = "0.1",
+    res_cond=None,
+    res_bytes=None,
+    res_active=None,
+    peak_res_bytes=None,
+    max_resident_bytes: int = 0,
+):
     from fitq.format.codes import set_snapshot
     set_snapshot(snapshot)   # the parent's FITQ snapshot (a spawned process starts at 0.1): its records' codes
     torch.set_num_threads(threads)
@@ -1194,22 +1243,64 @@ def _pool_init(counter, stop, threads: int, snapshot: str = "0.1"):
         torch.set_num_interop_threads(1)
     except RuntimeError:   # already set / inter-op work started (encode_record does not use the inter-op pool)
         pass
-    _POOL.update(counter=counter, stop=stop)
+    _POOL.update(
+        counter=counter,
+        stop=stop,
+        res_cond=res_cond,
+        res_bytes=res_bytes,
+        res_active=res_active,
+        peak_res_bytes=peak_res_bytes,
+        max_resident_bytes=int(max_resident_bytes),
+    )
 
 
-def _drain(job: str, sources: list, arg, counter=None, stop=None) -> dict:
-    """Claims file sources (shared counter) until none is left or another process failed; {'res': {source index:
-    result}, 'stats': [per source: pid, wall / cpu / load seconds, torch and OS threads]}. Runs in every pool process
-    and in the main process."""
+def _drain(
+    job: str,
+    sources: list,
+    arg,
+    counter=None,
+    stop=None,
+    source_bytes: list[int] | None = None,
+    res_state: tuple | None = None,
+) -> dict:
+    """Claims file sources (shared counter + resident-byte throttle) until none is left or another process failed;
+    {'res': {source index: result}, 'stats': [per source: pid, wall / cpu / load seconds, torch and OS threads]}.
+    Runs in every pool process and in the main process."""
     counter = counter if counter is not None else _POOL["counter"]
     stop = stop if stop is not None else _POOL["stop"]
+    if res_state is not None:
+        res_cond, res_bytes, res_active, peak_res_bytes, max_res = res_state
+    else:
+        res_cond = _POOL.get("res_cond")
+        res_bytes = _POOL.get("res_bytes")
+        res_active = _POOL.get("res_active")
+        peak_res_bytes = _POOL.get("peak_res_bytes")
+        max_res = int(_POOL.get("max_resident_bytes", 0))
     out, stats = {}, []
     while True:
-        with counter.get_lock():
-            if stop.value or counter.value >= len(sources):
-                return {"res": out, "stats": stats}
-            i = counter.value
-            counter.value += 1
+        need = 0
+        if res_cond is not None:
+            with res_cond:
+                while True:
+                    if stop.value or counter.value >= len(sources):
+                        return {"res": out, "stats": stats}
+                    i = int(counter.value)
+                    need = int(source_bytes[i]) if (source_bytes is not None and i < len(source_bytes)) else 0
+                    # Deadlock-free invariant: always allow at least 1 active worker even if a single file > cap
+                    if max_res <= 0 or res_active.value == 0 or (res_bytes.value + need) <= max_res:
+                        counter.value = i + 1
+                        res_active.value += 1
+                        res_bytes.value += need
+                        if res_bytes.value > peak_res_bytes.value:
+                            peak_res_bytes.value = res_bytes.value
+                        break
+                    res_cond.wait(timeout=0.5)
+        else:
+            with counter.get_lock():
+                if stop.value or counter.value >= len(sources):
+                    return {"res": out, "stats": stats}
+                i = int(counter.value)
+                counter.value = i + 1
         tm: dict = {}
         t0, c0 = time.time(), time.process_time()
         try:
@@ -1223,9 +1314,20 @@ def _drain(job: str, sources: list, arg, counter=None, stop=None) -> dict:
                 )
             )
         except BaseException as e:
-            stop.value = 1
+            if res_cond is not None:
+                with res_cond:
+                    stop.value = 1
+                    res_cond.notify_all()
+            else:
+                stop.value = 1
             raise HxFormatError(f"write pool ({job}, pid {os.getpid()}): {sources[i]}: {type(e).__name__}: {e}") \
                 from None
+        finally:
+            if res_cond is not None:
+                with res_cond:
+                    res_active.value = max(0, int(res_active.value) - 1)
+                    res_bytes.value = max(0, int(res_bytes.value) - need)
+                    res_cond.notify_all()
         stats.append(dict(source=i, pid=os.getpid(), wall=time.time() - t0, cpu=time.process_time() - c0,
                           load=tm.get("load"), reused=tm.get("reused", 0), prepacked=tm.get("prepacked", 0),
                           meta_only=bool(tm.get("plan_meta_only", False)), torch_threads=torch.get_num_threads(),
@@ -1243,34 +1345,53 @@ class WritePool:
     """DirectWriter's two passes over N processes (convert --write-procs N > 1) with T threads each (--write-threads);
     the same file as the serial passes. procs 1: no pool process (this process takes every file source; tests).
     Records come from FILE SOURCES (work-directory files: layer / MTP files, table parts), each loaded, encoded and
-    put by one process (procs - 1 pool processes and this one claim them in turn: at most `procs` files in memory),
-    and the MAIN SOURCE: main(names), records of this process (planned and put through the DirectWriter); names() ->
-    the set of the file sources' record .name attributes (this process first works off the remaining file sources),
-    so main records may depend on them. main must give the same records on both passes. Pool processes are spawned
-    with OMP / MKL / OPENBLAS_NUM_THREADS = threads in their environment (the parent's restored), then
-    torch.set_num_threads(threads), torch.set_num_interop_threads(1); this process runs torch.set_num_threads(threads)
-    during plan() / put(): procs x threads threads in all. stats[job]: per source, which process, wall / cpu / load
-    seconds, threads. Every planned tuple goes through DirectWriter.plan_planned (plan()'s duplicate checks), every
-    put name through put_done; begin() and finish() are the caller's, unchanged. A failed process stops the others and
-    raises HxFormatError with its message (the .partial stays, never <path>)."""
+    put by one process (procs - 1 pool processes and this one claim them in turn, throttled by both ``procs`` and
+    ``max_resident_bytes`` so giant models never spike host RAM), and the MAIN SOURCE: main(names), records of this
+    process (planned and put through the DirectWriter); names() -> the set of the file sources' record .name attributes
+    (this process first works off the remaining file sources), so main records may depend on them. main must give the
+    same records on both passes. Pool processes are spawned with OMP / MKL / OPENBLAS_NUM_THREADS = threads in their
+    environment (the parent's restored), then torch.set_num_threads(threads), torch.set_num_interop_threads(1); this
+    process runs torch.set_num_threads(threads) during plan() / put(): procs x threads threads in all. stats[job]: per
+    source, which process, wall / cpu / load seconds, threads. Every planned tuple goes through
+    DirectWriter.plan_planned (plan()'s duplicate checks), every put name through put_done; begin() and finish() are
+    the caller's, unchanged. A failed process stops the others and raises HxFormatError with its message (the .partial
+    stays, never <path>)."""
 
-    def __init__(self, w: DirectWriter, sources: list, procs: int, threads: int = 1):
+    def __init__(self, w: DirectWriter, sources: list, procs: int, threads: int = 1, *, max_resident_bytes: int | None = None):
         import multiprocessing as mp
         from concurrent.futures import ProcessPoolExecutor
         if procs < 1 or threads < 1:
             raise HxFormatError(f"WritePool: procs {procs}, threads {threads}: each at least 1")
+        if max_resident_bytes is None:
+            cap_b = _default_write_pool_max_resident_bytes()
+        else:
+            cap_b = int(max_resident_bytes)
+            if cap_b < 0:
+                raise HxFormatError(f"WritePool: max_resident_bytes must be >= 0, got {cap_b}")
         self.w, self.sources, self.threads = w, [str(s) for s in sources], threads
+        self.max_resident_bytes = cap_b
         ctx = mp.get_context("spawn")
         self.counter, self.stop = ctx.Value("q", 0), ctx.Value("b", 0)
+        self.res_cond = ctx.Condition(ctx.Lock())
+        self.res_bytes = ctx.Value("q", 0, lock=False)
+        self.res_active = ctx.Value("q", 0, lock=False)
+        self.peak_res_bytes = ctx.Value("q", 0, lock=False)
         self.nw = min(procs - 1, len(self.sources))
         with _thread_env(threads):
-            self.ex = (ProcessPoolExecutor(self.nw, mp_context=ctx, initializer=_pool_init,
-                                           initargs=(self.counter, self.stop, threads, _codes_snapshot()))
-                       if self.nw else None)
+            self.ex = (ProcessPoolExecutor(
+                self.nw,
+                mp_context=ctx,
+                initializer=_pool_init,
+                initargs=(
+                    self.counter, self.stop, threads, _codes_snapshot(),
+                    self.res_cond, self.res_bytes, self.res_active, self.peak_res_bytes, self.max_resident_bytes,
+                ),
+            ) if self.nw else None)
         self.names: set | None = None    # the file sources' record .name attributes (after plan)
         self.src: dict = {}              # source index -> its record names (after plan)
         self.futs: list = []             # the pool processes' _drain futures of the running pass
         self.stats: dict = {}            # 'plan' / 'put' -> [per-source stats of _drain]
+        self.peak_resident: dict[str, int] = {}
         self._phase = _PoolPhase.INIT
 
     def __enter__(self):
@@ -1284,7 +1405,9 @@ class WritePool:
         if self.ex is None:
             return
         if abort:
-            self.stop.value = 1
+            with self.res_cond:
+                self.stop.value = 1
+                self.res_cond.notify_all()
             for p in list((getattr(self.ex, "_processes", None) or {}).values()):
                 p.terminate()
         self.ex.shutdown(wait=True, cancel_futures=True)
@@ -1294,19 +1417,28 @@ class WritePool:
         """Starts the pool on the file sources, runs main(names) here, joins; {source index: result}."""
         from concurrent.futures import FIRST_EXCEPTION, wait
         from concurrent.futures.process import BrokenProcessPool
-        self.counter.value, self.stop.value = 0, 0
+        with self.res_cond:
+            self.counter.value = 0
+            self.stop.value = 0
+            self.res_bytes.value = 0
+            self.res_active.value = 0
+            self.peak_res_bytes.value = 0
+        src_bytes = _source_resident_bytes(self.sources, job)
+        main_res_state = (self.res_cond, self.res_bytes, self.res_active, self.peak_res_bytes, self.max_resident_bytes)
         with _thread_env(self.threads):   # the executor spawns its processes on submit
-            futs = self.futs = ([self.ex.submit(_drain, job, self.sources, arg) for _ in range(self.nw)]
+            futs = self.futs = ([self.ex.submit(_drain, job, self.sources, arg, None, None, src_bytes) for _ in range(self.nw)]
                                 if self.ex else [])
         res: dict = {}
 
         def names():
             if "joined" not in res:
-                mine = _drain(job, self.sources, arg, self.counter, self.stop)
+                mine = _drain(job, self.sources, arg, self.counter, self.stop, src_bytes, main_res_state)
                 wait(futs, return_when=FIRST_EXCEPTION)
                 for f in futs:
                     if f.done() and f.exception() is not None:
-                        self.stop.value = 1
+                        with self.res_cond:
+                            self.stop.value = 1
+                            self.res_cond.notify_all()
                         e = f.exception()
                         if isinstance(e, BrokenProcessPool):
                             raise HxFormatError(f"write pool ({job}): a pool process died (killed / out of memory?): "
@@ -1321,6 +1453,7 @@ class WritePool:
                                         f"{sorted(set(range(len(self.sources))) - set(mine['res']))} not done")
                 res["joined"] = mine["res"]
                 self.stats[job] = sorted(mine["stats"], key=lambda s: s["source"])
+                self.peak_resident[job] = int(self.peak_res_bytes.value)
             return self.names if job == "put" else {n for i in res["joined"] for n in res["joined"][i][1]}
 
         old = torch.get_num_threads()
@@ -1330,7 +1463,9 @@ class WritePool:
                 (self.w.plan if job == "plan" else self.w.put)(r)
             names()
         except BaseException:
-            self.stop.value = 1
+            with self.res_cond:
+                self.stop.value = 1
+                self.res_cond.notify_all()
             raise
         finally:
             torch.set_num_threads(old)

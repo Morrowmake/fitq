@@ -614,9 +614,10 @@ class _Capture:
             self.handles.append(arch.moe_block(moe_layer).register_forward_hook(moe_out))
         if init is not None:
             keep_set = set(self.names)
+            init_dense = unpack_dense_hout(init["dense"], init.get(HOUT_DENSE_TRIU_KEY))
             self.dense = {
                 n: (t.to(dev, dtype=torch.float64) if self.fp64_gram else t.to(dev))
-                for n, t in init["dense"].items()
+                for n, t in init_dense.items()
                 if n in keep_set
             }
 
@@ -703,7 +704,10 @@ class _Capture:
         """Running sums to carry into the next row chunk or loop application (no flush)."""
         self.prec.check()
         self._detach()
-        st = {"dense": {n: t.cpu() for n, t in self.dense.items()}, "stats": None, "pend": []}
+        dense_p, triu_dims = pack_dense_hout(self.dense)
+        st: dict = {"dense": dense_p, "stats": None, "pend": []}
+        if triu_dims:
+            st[HOUT_DENSE_TRIU_KEY] = triu_dims
         if self.ex is not None:
             st["stats"] = self.stats.result()
             st["pend"] = [tuple(t.cpu() for t in p) for p in self.pend]
@@ -716,7 +720,10 @@ class _Capture:
         missing = [n for n in self.names if n not in self.dense]
         if missing:
             raise HoutError(f"{self.what}: no gradient reached linear(s) {missing}")
-        out = {"dense": {n: self.dense[n].cpu() for n in self.names}}
+        dense_p, triu_dims = pack_dense_hout({n: self.dense[n] for n in self.names})
+        out: dict = {"dense": dense_p}
+        if triu_dims:
+            out[HOUT_DENSE_TRIU_KEY] = triu_dims
         if self.ex is not None:
             out["experts"] = self.stats.result()
         for kind, d in (("dense", out["dense"]), ("experts", out.get("experts", {}))):
@@ -724,6 +731,98 @@ class _Capture:
                 if torch.is_tensor(v) and v.is_floating_point() and not _finite(v):
                     raise HoutError(f"{self.what}: non-finite {kind} statistic {k}")
         return out
+
+
+HOUT_DENSE_TRIU_KEY = "dense_triu"
+
+
+def pack_sym_triu(t: torch.Tensor) -> torch.Tensor:
+    """Pack a 2-D square symmetric tensor ``[n, n]`` into contiguous 1-D upper-triangular storage ``[n*(n+1)//2]``."""
+    if t.ndim != 2 or t.shape[0] != t.shape[1]:
+        raise ValueError(f"pack_sym_triu expects a 2-D square tensor, got shape {tuple(t.shape)}")
+    n = int(t.shape[0])
+    if n == 0:
+        return torch.empty((0,), dtype=t.dtype, device=t.device)
+    tc = t.detach().contiguous()
+    out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
+    off = 0
+    for i in range(n):
+        k = n - i
+        out[off : off + k] = tc[i, i:]
+        off += k
+    return out
+
+
+def unpack_sym_triu(packed: torch.Tensor, n: int) -> torch.Tensor:
+    """Reconstruct the bit-exact 2-D symmetric matrix ``[n, n]`` from 1-D upper-triangular ``packed``."""
+    ni = int(n)
+    if ni < 0:
+        raise ValueError(f"unpack_sym_triu: invalid dim {ni}")
+    expect = ni * (ni + 1) // 2
+    if packed.ndim != 1 or int(packed.numel()) != expect:
+        raise ValueError(
+            f"unpack_sym_triu: expected 1-D tensor of length {expect} for dim {ni}, got shape {tuple(packed.shape)}"
+        )
+    if ni == 0:
+        return torch.empty((0, 0), dtype=packed.dtype, device=packed.device)
+    p = packed.detach().contiguous()
+    out = torch.empty((ni, ni), dtype=p.dtype, device=p.device)
+    off = 0
+    for i in range(ni):
+        k = ni - i
+        out[i, i:] = p[off : off + k]
+        off += k
+    blk = 256
+    for i0 in range(0, ni, blk):
+        i1 = min(ni, i0 + blk)
+        sub = out[i0:i1, i0:i1]
+        for r in range(1, i1 - i0):
+            sub[r, :r] = sub[:r, r]
+        for j0 in range(i1, ni, blk):
+            j1 = min(ni, j0 + blk)
+            out[j0:j1, i0:i1] = out[i0:i1, j0:j1].T
+    return out
+
+
+def pack_dense_hout(dense: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
+    """Move dense ``H_out`` tensors to CPU and pack 2-D square symmetric matrices as 1-D upper triangles."""
+    packed: dict[str, torch.Tensor] = {}
+    triu_dims: dict[str, int] = {}
+    for name, t in dense.items():
+        if torch.is_tensor(t):
+            tc = t.detach().cpu()
+            if tc.ndim == 2 and tc.shape[0] == tc.shape[1] and tc.shape[0] > 0:
+                packed[name] = pack_sym_triu(tc)
+                triu_dims[name] = int(tc.shape[0])
+            else:
+                packed[name] = tc
+            del tc
+        else:
+            packed[name] = t
+    return packed, triu_dims
+
+
+def unpack_dense_hout(dense: dict[str, torch.Tensor], triu_dims: dict[str, int] | None = None) -> dict[str, torch.Tensor]:
+    """Reconstruct packed upper-triangular dense ``H_out`` entries; passes full-matrix entries through unchanged."""
+    if not triu_dims:
+        return dense
+    out: dict[str, torch.Tensor] = {}
+    for name, t in dense.items():
+        if name in triu_dims:
+            out[name] = unpack_sym_triu(t, int(triu_dims[name]))
+        else:
+            out[name] = t
+    return out
+
+
+def unpack_hout_record(obj: dict) -> dict:
+    """Unpack a loaded ``layer###.pt`` / ``mtp.pt`` dict if packed with ``dense_triu``; backward-compatible."""
+    if isinstance(obj, dict) and HOUT_DENSE_TRIU_KEY in obj and isinstance(obj.get("dense"), dict):
+        out = dict(obj)
+        triu_dims = out.pop(HOUT_DENSE_TRIU_KEY)
+        out["dense"] = unpack_dense_hout(out["dense"], triu_dims)
+        return out
+    return obj
 
 
 def _draw_name(name: str, k: int) -> str:
@@ -737,7 +836,11 @@ def _add_draw(acc: dict, res: dict, what: str) -> dict:
     gsum / n / ntok are forward quantities, equal in every draw (checked, acc's kept)."""
     if sorted(acc["dense"]) != sorted(res["dense"]) or ("experts" in acc) != ("experts" in res):
         raise HoutError(f"{what}: the label draws captured different statistics")
+    if acc.get(HOUT_DENSE_TRIU_KEY) != res.get(HOUT_DENSE_TRIU_KEY):
+        raise HoutError(f"{what}: the label draws have mismatched {HOUT_DENSE_TRIU_KEY} metadata")
     out = {"dense": {n: acc["dense"][n] + res["dense"][n] for n in acc["dense"]}}
+    if HOUT_DENSE_TRIU_KEY in acc:
+        out[HOUT_DENSE_TRIU_KEY] = dict(acc[HOUT_DENSE_TRIU_KEY])
     if "experts" in acc:
         ea, eb = acc["experts"], res["experts"]
         for k in ("gsum", "n", "ntok"):
@@ -750,6 +853,8 @@ def _add_draw(acc: dict, res: dict, what: str) -> dict:
 def _mean_draws(acc: dict, K: int) -> dict:
     """Sum over the K draws -> mean (the label-dependent sums divided by K once, in fp32)."""
     out = {"dense": {n: v / K for n, v in acc["dense"].items()}}
+    if HOUT_DENSE_TRIU_KEY in acc:
+        out[HOUT_DENSE_TRIU_KEY] = dict(acc[HOUT_DENSE_TRIU_KEY])
     if "experts" in acc:
         out["experts"] = dict(acc["experts"], **{k: acc["experts"][k] / K for k in EXPERT_SUMS})
     return out

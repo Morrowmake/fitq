@@ -161,31 +161,60 @@ class _TensorSpillStore:
         if live_bytes > self.peak_live_bytes:
             self.peak_live_bytes = live_bytes
 
-    def put(self, key: int, t: torch.Tensor, *, first_wins: bool = False, overwrite_file: bool = False) -> None:
-        from fitq.convert.runner import (
-            proportional_vram_reserve_gib as _proportional_vram_reserve_gib,
-            same_device as _same_device,
-            vram_budget_bytes as _vram_budget_bytes,
-        )
+    def _effective_vram_reserve_gib(self) -> float:
+        from fitq.convert.runner import proportional_vram_reserve_gib as _proportional_vram_reserve_gib
+
+        if self._vram_reserve_gib is not None:
+            return self._vram_reserve_gib
+        return _proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)
+
+    def _has_vram_headroom(self, needed_new_bytes: int) -> bool:
+        from fitq.convert.runner import vram_budget_bytes as _vram_budget_bytes
+
+        if self.vram_dev is None or self.vram_cap_bytes <= 0:
+            return False
+        res_gib = self._effective_vram_reserve_gib()
+        budget = _vram_budget_bytes(self.vram_dev, reserve_gib=res_gib)
+        if needed_new_bytes <= 0:
+            return budget > 0
+        return needed_new_bytes <= budget
+
+    def can_keep_on_vram(self, nbytes: int, *, replace_key: int | None = None) -> bool:
+        """True when a new tensor of ``nbytes`` fits inside both the logical VRAM cap and live free headroom."""
+        if self.vram_dev is None or self.vram_cap_bytes <= 0 or nbytes <= 0:
+            return False
+        repl_b = 0
+        if replace_key is not None and replace_key in self._vram:
+            old = self._vram[replace_key]
+            repl_b = int(old.numel()) * int(old.element_size())
+        if (self._vram_bytes - repl_b + int(nbytes)) > self.vram_cap_bytes:
+            return False
+        return self._has_vram_headroom(int(nbytes))
+
+    def put(
+        self, key: int, t: torch.Tensor, *, first_wins: bool = False, overwrite_file: bool = False,
+        copy_vram: bool = True,
+    ) -> None:
+        from fitq.convert.runner import same_device as _same_device
 
         if first_wins and (key in self._vram or key in self._mem or key in self._disk):
             return
         tb = int(t.numel()) * int(t.element_size())
         if not first_wins:
             self.pop(key, keep_disk=overwrite_file)
-        put_reserve_gib = (
-            self._vram_reserve_gib
-            if self._vram_reserve_gib is not None
-            else _proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)
-        )
+        need_new_vram = tb if copy_vram else 0
         can_vram = (
             self.vram_dev is not None
             and _same_device(t.device, self.vram_dev)
             and (self._vram_bytes + tb <= self.vram_cap_bytes)
-            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=put_reserve_gib))
+            and self._has_vram_headroom(need_new_vram)
         )
         if can_vram:
-            self._vram[key] = t.detach().clone()
+            if key in self._disk:
+                old_m = self._disk.pop(key)
+                self._disk_bytes = max(0, self._disk_bytes - (int(old_m[1][0]) * int(old_m[3]) if old_m[1] else 0))
+                Path(old_m[0]).unlink(missing_ok=True)
+            self._vram[key] = t.detach().clone() if copy_vram else t.detach()
             self._vram_bytes += tb
             self._record_peak()
             return
@@ -212,17 +241,25 @@ class _TensorSpillStore:
         del t_cpu
         self._record_peak()
 
-    def alloc_slot(self, t: torch.Tensor) -> int:
+    def alloc_slot(self, t: torch.Tensor, *, copy_vram: bool = True) -> int:
         k = self._seq
         self._seq += 1
-        self.put(k, t)
+        self.put(k, t, copy_vram=copy_vram)
         return k
 
     def get_slice(self, key: int, r0: int, r1: int, *, drop_cache: bool = False) -> torch.Tensor:
-        return self._mem[key][r0:r1] if key in self._mem else _read_raw_tensor_slice(self._disk[key], r0, r1, drop_cache=drop_cache)
+        if key in self._vram:
+            return self._vram[key][r0:r1]
+        if key in self._mem:
+            return self._mem[key][r0:r1]
+        return _read_raw_tensor_slice(self._disk[key], r0, r1, drop_cache=drop_cache)
 
     def get_full(self, key: int, *, drop_cache: bool = False) -> torch.Tensor:
-        return self._mem[key] if key in self._mem else self.get_slice(key, 0, int(self._disk[key][1][0]), drop_cache=drop_cache)
+        if key in self._vram:
+            return self._vram[key]
+        if key in self._mem:
+            return self._mem[key]
+        return self.get_slice(key, 0, int(self._disk[key][1][0]), drop_cache=drop_cache)
 
     def get(self, key: int, dev: torch.device) -> torch.Tensor | None:
         from fitq.convert.runner import same_device as _same_device
@@ -236,19 +273,40 @@ class _TensorSpillStore:
             return self.get_full(key, drop_cache=True).to(dev)
         return None
 
+    def evict_vram_to_cpu(self, target_bytes: int | None = None) -> int:
+        """Demote resident GPU entries to CPU RAM (or disk spill if RAM cap is full), returning bytes freed."""
+        freed = 0
+        for key in list(self._vram.keys()):
+            if target_bytes is not None and freed >= int(target_bytes):
+                break
+            t_gpu = self._vram.pop(key)
+            tb = int(t_gpu.numel()) * int(t_gpu.element_size())
+            self._vram_bytes = max(0, self._vram_bytes - tb)
+            t_cpu = t_gpu.detach().to("cpu", copy=True).contiguous()
+            del t_gpu
+            if self._mem_bytes + tb <= self.mem_cap_bytes:
+                self._mem[key] = t_cpu
+                self._mem_bytes += tb
+            else:
+                self.spill_dir.mkdir(parents=True, exist_ok=True)
+                fp = self.spill_dir / f"{self._prefix}{key:03d}.bin"
+                meta = _write_raw_tensor_bin(fp, t_cpu)
+                self._disk[key] = meta
+                self._disk_bytes += int(meta[1][0]) * int(meta[3]) if meta[1] else tb
+            del t_cpu
+            freed += tb
+        self._record_peak()
+        return freed
+
     def can_fit_in_mem_or_vram(self, t: torch.Tensor) -> bool:
-        from fitq.convert.runner import (
-            proportional_vram_reserve_gib as _proportional_vram_reserve_gib,
-            same_device as _same_device,
-            vram_budget_bytes as _vram_budget_bytes,
-        )
+        from fitq.convert.runner import same_device as _same_device
 
         tb = int(t.numel()) * int(t.element_size())
         if (
             self.vram_dev is not None
             and _same_device(t.device, self.vram_dev)
             and (self._vram_bytes + tb <= self.vram_cap_bytes)
-            and (tb <= _vram_budget_bytes(self.vram_dev, reserve_gib=_proportional_vram_reserve_gib(self.vram_dev, max_gib=8.0, frac=0.15)))
+            and self._has_vram_headroom(tb)
         ):
             return True
         return (self._mem_bytes + tb) <= self.mem_cap_bytes
@@ -269,6 +327,14 @@ class _TensorSpillStore:
             old_m = self._disk.pop(key)
             self._disk_bytes = max(0, self._disk_bytes - (int(old_m[1][0]) * int(old_m[3]) if old_m[1] else 0))
             Path(old_m[0]).unlink(missing_ok=True)
+
+    @property
+    def vram_count(self) -> int:
+        return len(self._vram)
+
+    @property
+    def vram_bytes(self) -> int:
+        return self._vram_bytes
 
     @property
     def disk_count(self) -> int:

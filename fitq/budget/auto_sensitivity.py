@@ -425,6 +425,7 @@ def run_auto_sensitivity(
             routed_energy_ctx: dict[str, Any] | None = None,
             iso_ref: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
             return_output: bool = True,
+            keep_on_dev: bool = False,
         ) -> torch.Tensor | None:
             cur_ids, cur_doms = (ids if tok_ids is None else tok_ids), (row_domains if tok_domains is None else tok_domains)
             cur_vm = valid_mask if tok_ids is None else tok_valid_mask
@@ -471,7 +472,7 @@ def run_auto_sensitivity(
                         iso_sq_buf[r0:r1] += iso_c.pow(2)
                         del y0_c, diff, iso_c
                     if return_output:
-                        out_chunks.append(yb_out.detach().cpu())
+                        out_chunks.append(yb_out.detach() if keep_on_dev else yb_out.detach().cpu())
                     if rtap is not None and need_clean_routes:
                         if vm_c is not None:
                             rtap.accumulate(route_counts, l, cur_doms[r0:r1], n_experts, valid_mask=vm_c)
@@ -485,7 +486,9 @@ def run_auto_sensitivity(
                     rtap.remove()
                 for hh in hook_handles:
                     hh.remove()
-            return torch.cat(out_chunks, dim=0) if return_output else None
+            if not return_output:
+                return None
+            return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=0)
 
         def _compute_last_use(n_steps: int) -> dict[int, int]:
             return _compute_history_last_use(arch, n_steps, has_history)
@@ -558,7 +561,26 @@ def run_auto_sensitivity(
         spill_dir, hist_dir = out_path / f".sens_spill_s{shard_idx}", out_path / f".sens_hist_s{shard_idx}"
         hist_ram_cap_bytes = max(256 << 20, min(2 << 30, stream_ram_cap_bytes // 2) if stream_ram_cap_bytes < (4 << 30) else stream_ram_cap_bytes // 2)
         q_cache_cap_bytes = max(256 << 20, min(16 << 30, stream_ram_cap_bytes // 2))
-        streams = _TensorSpillStore(spill_dir, stream_ram_cap_bytes, prefix="s")
+        stream_vram_res_gib = _proportional_vram_reserve_gib(dev, max_gib=10.0, frac=0.25) if dev.type == "cuda" else 0.0
+        _raw_svram = os.environ.get("FITQ_SENS_STREAM_VRAM_CAP_BYTES")
+        if dev.type != "cuda" or not torch.cuda.is_available():
+            stream_vram_cap_bytes = 0
+        elif _raw_svram is not None and _raw_svram.strip() != "":
+            try:
+                stream_vram_cap_bytes = int(_raw_svram.strip())
+            except ValueError as e:
+                raise AutoSensitivityError(f"invalid FITQ_SENS_STREAM_VRAM_CAP_BYTES={_raw_svram!r}") from e
+            if stream_vram_cap_bytes < 0:
+                raise AutoSensitivityError(f"FITQ_SENS_STREAM_VRAM_CAP_BYTES must be >= 0, got {stream_vram_cap_bytes}")
+        else:
+            stream_vram_cap_bytes = _vram_budget_bytes(dev, reserve_gib=stream_vram_res_gib) // 2
+        streams = _TensorSpillStore(
+            spill_dir, stream_ram_cap_bytes, prefix="s",
+            vram_dev=(dev if stream_vram_cap_bytes > 0 else None),
+            vram_cap_bytes=stream_vram_cap_bytes,
+            vram_reserve_gib=(stream_vram_res_gib if stream_vram_cap_bytes > 0 else None),
+        )
+        stream_slot_bytes_ref = [0]
         t_sweep0 = time.monotonic()
         prog_tag = (f"clean {cs_idx}/{cs_num}" if clean_shard else "clean") if clean_only else (f"shard {shard_idx}/{num_shards}" if num_shards > 1 else "sweep")
         last_prog_t = t_sweep0
@@ -581,7 +603,7 @@ def run_auto_sensitivity(
             stat_sfx = f", {stat_s}" if stat_s else ""
             print(
                 f"[fitq auto_sensitivity] {prog_tag} {phase} {done_i}/{total_i} "
-                f"({pct:.0f}%, spill={streams.disk_count}{sfx}{stat_sfx}, {now - t_sweep0:.0f}s)",
+                f"({pct:.0f}%, vram={streams.vram_count}, spill={streams.disk_count}{sfx}{stat_sfx}, {now - t_sweep0:.0f}s)",
                 file=sys.stderr, flush=True,
             )
 
@@ -669,6 +691,9 @@ def run_auto_sensitivity(
             )
             units_needed = layer_units if (need_iso or any_submap or any_map) else [u for u in need_direct_here if u.uid in req_direct_uids]
             matched_by_uid = {u.uid: _match_unit_params(layer_mod, l, layer_pfx, u, st=st) for u in units_needed}
+            if streams.vram_bytes > 0 and _vram_budget_bytes(dev, reserve_gib=stream_vram_res_gib) == 0:
+                streams.evict_vram_to_cpu()
+                _free_mem(dev)
             q_res_gib = _qcache_reserve_gib(dev)
             q_cache = (_TensorSpillStore(spill_dir / f"qcache_l{l}", q_cache_cap_bytes, prefix="q",
                                          vram_dev=dev, vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=q_res_gib),
@@ -794,6 +819,7 @@ def run_auto_sensitivity(
                                 layer_mod, l, hist_map, app_idx, record_routes=False,
                                 attn_memo=attn_memo if pure_mlp else None, attn_mode=a_mode,
                                 routed_energy_ctx=re_ctx, iso_ref=iso_arg, return_output=want_out_app,
+                                keep_on_dev=(want_out_app and streams.can_keep_on_vram(stream_slot_bytes_ref[0])),
                             )
                             if want_out_app:
                                 first_y_q = y_q
@@ -867,6 +893,7 @@ def run_auto_sensitivity(
                                         layer_mod, l, hist_map, l_apps[0], record_routes=False,
                                         attn_memo=attn_memo if g_pure_mlp else None,
                                         attn_mode=g_a_mode,
+                                        keep_on_dev=streams.can_keep_on_vram(stream_slot_bytes_ref[0]),
                                     )
                                     assert sub_y is not None
                                     emit_stream("submap", (l, g_name), sub_y, pt=pt, l=l, start_app=l_apps[0], sublayer=g_name)
@@ -889,6 +916,7 @@ def run_auto_sensitivity(
                                     y_ql = _run_layer_batched(
                                         layer_mod, l, hist_map, app_idx, record_routes=False,
                                         iso_ref=iso_arg_l, return_output=want_out_l,
+                                        keep_on_dev=(want_out_l and streams.can_keep_on_vram(stream_slot_bytes_ref[0])),
                                     )
                                     if want_out_l:
                                         first_layer_y_q = y_ql
@@ -1013,6 +1041,7 @@ def run_auto_sensitivity(
         )
         sample_slot = clean_reader.get_full(0) if clean_reader is not None else h_embed_cpu
         slot_bytes = max(1, int(sample_slot.numel()) * int(sample_slot.element_size())) if sample_slot is not None else 1
+        stream_slot_bytes_ref[0] = slot_bytes
         del sample_slot
         est_live_slots = (
             max(2, max((sum(1 for k_i in range(a_i + 2) if last_use.get(k_i, -1) > a_i) + 1) for a_i in range(len(sched))) if sched else 2)
@@ -1053,9 +1082,15 @@ def run_auto_sensitivity(
                     with _ple_ctx([l]):
                         layer_mod = prefetcher.build(l, nxt_l)
                         for st_item in wave_streams:
-                            cur_h = streams.get_full(st_item[3], drop_cache=True)
-                            streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
+                            slot_id = st_item[3]
+                            cur_h = streams.get_full(slot_id, drop_cache=True)
+                            keep_gpu = streams.can_keep_on_vram(slot_bytes, replace_key=slot_id)
+                            nxt_h = _run_layer_batched(
+                                layer_mod, l, {l: cur_h}, l, record_routes=False, keep_on_dev=keep_gpu,
+                            )
                             del cur_h
+                            streams.put(slot_id, nxt_h, overwrite_file=True, copy_vram=False)
+                            del nxt_h
                         if l in w_spec:
                             do_iso = bool(allow_iso and iso_wave_owner.get(l) == w_idx)
                             h_cur_o = src_store.get_full(l)
@@ -1151,9 +1186,15 @@ def run_auto_sensitivity(
                                                              tok_ids=extra_route_ids, tok_domains=extra_route_domains,
                                                              tok_valid_mask=extra_route_vm)
                         for st_item in fused_streams:
-                            cur_h = streams.get_full(st_item[3], drop_cache=True)
-                            streams.put(st_item[3], _run_layer_batched(layer_mod, l, {l: cur_h}, l, record_routes=False), overwrite_file=True)
+                            slot_id = st_item[3]
+                            cur_h = streams.get_full(slot_id, drop_cache=True)
+                            keep_gpu = streams.can_keep_on_vram(slot_bytes, replace_key=slot_id)
+                            nxt_h = _run_layer_batched(
+                                layer_mod, l, {l: cur_h}, l, record_routes=False, keep_on_dev=keep_gpu,
+                            )
                             del cur_h
+                            streams.put(slot_id, nxt_h, overwrite_file=True, copy_vram=False)
+                            del nxt_h
                         if want_probe:
                             _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
                                          need_iso=need_iso, need_direct_here=need_direct_here,
@@ -1261,7 +1302,12 @@ def run_auto_sensitivity(
                 if wave_streams_l:
                     def _adv(st_s: dict[str, Any], lm2, l2: int, app2: int) -> None:
                         ov_h = _OverlayHist(hist_store, st_s["overrides"], _stream_slice)
-                        st_s["overrides"][app2 + 1] = streams.alloc_slot(_run_layer_batched(lm2, l2, ov_h, app2, record_routes=False))
+                        keep_gpu = streams.can_keep_on_vram(slot_bytes)
+                        nxt_h = _run_layer_batched(
+                            lm2, l2, ov_h, app2, record_routes=False, keep_on_dev=keep_gpu,
+                        )
+                        st_s["overrides"][app2 + 1] = streams.alloc_slot(nxt_h, copy_vram=False)
+                        del nxt_h
 
                     min_start = min(int(s["start_app"]) for s in wave_streams_l)
                     active_apps = [a2 for a2 in range(min_start + 1, len(sched)) if any(int(s["start_app"]) < a2 for s in wave_streams_l)]
