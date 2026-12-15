@@ -578,6 +578,8 @@ def encode_tables(
     if a.table != "exact" and tables:
         import numpy as np
         from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows, packed_rows
+        from fitq.format.writer import PrepackedRecord, pack_record, write_plan_sidecar
+        file_names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
         with clock.phase("rounding"):
             for k in tables:
@@ -598,7 +600,10 @@ def encode_tables(
                         def _read_rows(r0: int, r1: int, _mm=mm, _dt=dt):
                             t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
                             return t.view(torch.bfloat16) if _dt == "BF16" else t
-                    trec = encode_table_streamed(k, (int(sh[0]), int(sh[1])), _read_rows, c, role="table", device=dev)
+                    trec = encode_table_streamed(
+                        k, (int(sh[0]), int(sh[1])), _read_rows, c, role="table", device=dev,
+                        prepack=True, names=file_names,
+                    )
                 else:
                     E = arch.ck.get(k).to(dev)
                     if isinstance(c, CodeChoice):   # packedrow
@@ -606,7 +611,11 @@ def encode_tables(
                     else:
                         trec, _ = (int8_rows if c == "int8row" else int6_rows)(k, E, role="table")
                     del E
+                    trec = pack_record(trec, file_names)
                 tstore.save(key, trec)
+                pt_path = tstore.dir / f"{key}.pt"
+                if isinstance(trec, PrepackedRecord) and pt_path.is_file():
+                    write_plan_sidecar(pt_path, [trec], file_names)
                 del trec
         log(f"n-gram table: {len(tables)} shards as {a.table}")
     return unique_leaf

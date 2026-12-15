@@ -3,9 +3,13 @@
 """FITQ weight decoding, batched GPU unrotation, and layer weight/A8 hook binding for ``fitq.eval``."""
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import os
 import re
-from typing import Any
+import threading
+from typing import Any, Callable
 
 import numpy as np
 import torch
@@ -34,6 +38,11 @@ from fitq.format.header import (
     unpack_signs,
     untile,
 )
+from fitq.format.tables import TABLE_KINDS
+
+DEFAULT_EVAL_TABLE_CACHE_BYTES = int(os.environ.get("FITQ_EVAL_TABLE_CACHE_BYTES", str(256 << 20)))
+_TABLE_DECODE_CHUNK_ROWS = 16384
+_TABLE_GATHER_THREADS = 6
 
 
 def _input_rht(hx: HxFile, tname: str, device) -> RHT | None:
@@ -260,6 +269,7 @@ def _apply_hx_layer(
     activation: str = "a8",
     sim_tp: int = 1,
     skipped_tables: list[str] | None = None,
+    handled_tables: set[str] | frozenset[str] | None = None,
 ) -> tuple[int, int]:
     """Overwrite quantized AND exact weights in decoder ``layer`` from ``hx``.
 
@@ -286,13 +296,17 @@ def _apply_hx_layer(
     a8_bound = 0
     u_dense_cache: dict[tuple[str, int, str], RHT] = {}
     applied_tnames: set[str] = set()
+    handled_tbl_set = frozenset(handled_tables) if handled_tables else frozenset()
 
     for (li, short_name), tname in sorted(lin_names.items()):
         if li != layer_idx:
             continue
         if hx.entry(tname).get("role") == "table":
-            # Host-side n-gram tables (PLE / Engram) are gathered on host via ple_cache, not layer parameters
-            if skipped_tables is not None and tname not in skipped_tables:
+            # Host-side n-gram tables (PLE / Engram) are evaluated on-demand via _hx_host_tables_ctx when bound.
+            if tname in handled_tbl_set:
+                applied_tnames.add(tname)
+                applied += 1
+            elif skipped_tables is not None and tname not in skipped_tables:
                 skipped_tables.append(tname)
             continue
         candidates = candidate_param_keys(short_name, inv_local, renames)
@@ -366,11 +380,7 @@ def _apply_hx_layer(
             continue
         role_ex = str(ent_ex.get("role", ""))
         if role_ex == "table":
-            if (layer_pfx is not None and tname.startswith(layer_pfx)) or (
-                layer_pfx is None and ent_ex.get("layer") == layer_idx
-            ):
-                if skipped_tables is not None and tname not in skipped_tables:
-                    skipped_tables.append(tname)
+            # Stored kind == "exact": original host lookup is already bit-identical (zero-overhead fast path).
             continue
         if role_ex in _EXACT_SKIP_ROLES:
             continue
@@ -585,3 +595,444 @@ def _apply_hx_layer(
             )
 
     return applied, a8_bound
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# On-demand quantized host lookup-table evaluation (PLE / Engram) with bounded LRU cache
+# ----------------------------------------------------------------------------------------------------------------------
+class HxTableRowCache:
+    """Bounded-RAM on-demand decoder & LRU cache for quantized host tables (``int8row`` / ``packedrow``).
+
+    Decodes ONLY touched row IDs via ``hx.table_rows(tname, unique_ids)`` in bounded chunks and keeps total
+    cached decoded row bytes strictly ``<= max_bytes``. Supports optional planted-fault row-index permutation
+    (``permute_rows=True``) or custom ``row_index_transform(tname, local_ids, num_rows)`` for RED proofs.
+    """
+
+    def __init__(
+        self,
+        hx: HxFile,
+        *,
+        dtype: torch.dtype = torch.bfloat16,
+        max_bytes: int | None = None,
+        per_shard_cap_bytes: int | None = None,
+        decode_chunk_rows: int = _TABLE_DECODE_CHUNK_ROWS,
+        permute_rows: bool = False,
+        row_index_transform: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    ):
+        self.hx = hx
+        self.dtype = dtype
+        self.max_bytes = int(DEFAULT_EVAL_TABLE_CACHE_BYTES if max_bytes is None else max(0, int(max_bytes)))
+        self._per_shard_cap_bytes = None if per_shard_cap_bytes is None else max(0, int(per_shard_cap_bytes))
+        self._decode_chunk_rows = max(1, int(decode_chunk_rows))
+        self.permute_rows = bool(permute_rows)
+        self._row_index_transform = row_index_transform
+        self._elem_bytes = int(torch.empty((), dtype=self.dtype).element_size())
+        self._lock = threading.Lock()
+        # tname -> (sorted_keys_np[M], vals_tensor[M, d], nbytes, pinned_hot)
+        self._entries: OrderedDict[str, tuple[np.ndarray, torch.Tensor, int, bool]] = OrderedDict()
+        self._total_bytes = 0
+        self.peak_bytes = 0
+        self.rows_requested = 0
+        self.rows_decoded = 0
+        self.cache_hits = 0
+        self.cache_misses = 0
+        self.evictions = 0
+
+    def _transform_indices(self, tname: str, local_ids: np.ndarray, num_rows: int) -> np.ndarray:
+        if self._row_index_transform is not None:
+            return np.asarray(self._row_index_transform(tname, local_ids, num_rows), dtype=np.int64)
+        if self.permute_rows and num_rows > 1:
+            return (local_ids + 1) % int(num_rows)
+        return local_ids
+
+    def _decode_unique(self, tname: str, uniq_ids: np.ndarray) -> torch.Tensor:
+        ent = self.hx.entry(tname)
+        num_rows, dim = int(ent["shape"][0]), int(ent["shape"][1])
+        n = int(uniq_ids.size)
+        if n == 0:
+            return torch.empty((0, dim), dtype=self.dtype)
+        fetch_ids = self._transform_indices(tname, uniq_ids, num_rows)
+        if n <= self._decode_chunk_rows:
+            return self.hx.table_rows(tname, fetch_ids).to(dtype=self.dtype)
+        out = torch.empty((n, dim), dtype=self.dtype)
+        for a in range(0, n, self._decode_chunk_rows):
+            b = min(n, a + self._decode_chunk_rows)
+            out[a:b] = self.hx.table_rows(tname, fetch_ids[a:b]).to(dtype=self.dtype)
+        return out
+
+    def _shard_row_cap(self, dim: int) -> int:
+        if self.max_bytes <= 0:
+            return 0
+        row_b = max(1, int(dim) * self._elem_bytes)
+        cap_b = self.max_bytes if self._per_shard_cap_bytes is None else min(self.max_bytes, self._per_shard_cap_bytes)
+        return cap_b // row_b
+
+    def _evict_locked(self, keep_tname: str | None = None) -> None:
+        while self._total_bytes > self.max_bytes and self._entries:
+            victim = next(iter(self._entries))
+            if victim == keep_tname and len(self._entries) == 1:
+                break
+            if victim == keep_tname:
+                self._entries.move_to_end(victim)
+                victim = next(iter(self._entries))
+            _, _, nb, _ = self._entries.pop(victim)
+            self._total_bytes -= nb
+            self.evictions += 1
+
+    def preload(self, tname: str, raw_local_ids: np.ndarray, *, max_shard_bytes: int | None = None) -> int:
+        """Preload frequency-sorted hottest touched rows for ``tname`` strictly within budget."""
+        if self.max_bytes <= 0:
+            return 0
+        flat = np.asarray(raw_local_ids, dtype=np.int64).reshape(-1)
+        if flat.size == 0:
+            return 0
+        ent = self.hx.entry(tname)
+        dim = int(ent["shape"][1])
+        row_b = max(1, dim * self._elem_bytes)
+        cap_b = self.max_bytes if max_shard_bytes is None else min(self.max_bytes, max(0, int(max_shard_bytes)))
+        if self._per_shard_cap_bytes is not None:
+            cap_b = min(cap_b, self._per_shard_cap_bytes)
+        cap_rows = cap_b // row_b
+        if cap_rows <= 0:
+            return 0
+        uniq, counts = np.unique(flat, return_counts=True)
+        if uniq.size > cap_rows:
+            top_i = np.argpartition(-counts, cap_rows - 1)[:cap_rows]
+            uniq = np.sort(uniq[top_i])
+        vals = self._decode_unique(tname, uniq)
+        nb = int(vals.numel()) * self._elem_bytes
+        with self._lock:
+            self.rows_decoded += int(uniq.size)
+            old = self._entries.pop(tname, None)
+            if old is not None:
+                self._total_bytes -= old[2]
+            if nb <= self.max_bytes:
+                self._entries[tname] = (uniq, vals, nb, True)
+                self._total_bytes += nb
+                self._evict_locked(keep_tname=tname)
+                if self._total_bytes > self.peak_bytes:
+                    self.peak_bytes = self._total_bytes
+        return int(uniq.size)
+
+    def fetch(self, tname: str, local_ids: np.ndarray) -> torch.Tensor:
+        """Fetch decoded rows ``[len(local_ids), d]`` in ``self.dtype``, decoding only cache misses."""
+        flat = np.asarray(local_ids, dtype=np.int64).reshape(-1)
+        ent = self.hx.entry(tname)
+        dim = int(ent["shape"][1])
+        if flat.size == 0:
+            return torch.empty((0, dim), dtype=self.dtype)
+        uniq, inv = np.unique(flat, return_inverse=True)
+
+        hit_mask: np.ndarray | None = None
+        hit_vals: torch.Tensor | None = None
+        miss_u = uniq
+        with self._lock:
+            self.rows_requested += int(flat.size)
+            cached = self._entries.get(tname)
+            if cached is not None:
+                c_keys, c_vals, _, _ = cached
+                self._entries.move_to_end(tname)
+                pos = np.searchsorted(c_keys, uniq)
+                in_b = pos < c_keys.size
+                spos = np.where(in_b, pos, 0)
+                hit = in_b & (c_keys[spos] == uniq)
+                if bool(hit.all()):
+                    self.cache_hits += int(uniq.size)
+                    out_u = c_vals.index_select(0, torch.from_numpy(spos.astype(np.int64)))
+                    return out_u.index_select(0, torch.from_numpy(inv))
+                n_hit = int(hit.sum())
+                if n_hit > 0:
+                    hit_mask = hit
+                    hit_vals = c_vals.index_select(0, torch.from_numpy(spos[hit].astype(np.int64)))
+                    miss_u = uniq[~hit]
+
+        miss_vals = self._decode_unique(tname, miss_u)
+        if hit_mask is not None and hit_vals is not None:
+            out_u = torch.empty((uniq.size, dim), dtype=self.dtype)
+            out_u[torch.from_numpy(np.nonzero(hit_mask)[0])] = hit_vals
+            out_u[torch.from_numpy(np.nonzero(~hit_mask)[0])] = miss_vals
+            n_hit_u = int(hit_mask.sum())
+        else:
+            out_u = miss_vals
+            n_hit_u = 0
+
+        cap_rows = self._shard_row_cap(dim)
+        with self._lock:
+            self.cache_hits += n_hit_u
+            self.cache_misses += int(miss_u.size)
+            self.rows_decoded += int(miss_u.size)
+            if cap_rows > 0:
+                existing = self._entries.get(tname)
+                if existing is not None:
+                    old_k, old_v, old_nb, pinned_hot = existing
+                    if pinned_hot and old_k.size >= cap_rows:
+                        # Keep frequency-selected hot set intact; do not thrash for cold 1-hit misses.
+                        self._entries.move_to_end(tname)
+                    else:
+                        new_k = np.concatenate([old_k, miss_u])
+                        new_v = torch.cat([old_v, miss_vals], dim=0)
+                        if new_k.size > cap_rows:
+                            # Retain most recently used (current request) + newest residual up to cap_rows.
+                            if uniq.size >= cap_rows:
+                                keep_k = uniq[:cap_rows]
+                                keep_v = out_u[:cap_rows]
+                            else:
+                                rem_cap = cap_rows - int(uniq.size)
+                                keep_old = ~np.isin(old_k, uniq)
+                                ok_rem = old_k[keep_old][-rem_cap:]
+                                ov_rem = old_v[torch.from_numpy(np.nonzero(keep_old)[0][-rem_cap:])]
+                                comb_k = np.concatenate([ok_rem, uniq])
+                                comb_v = torch.cat([ov_rem, out_u], dim=0)
+                                ord_i = np.argsort(comb_k, kind="mergesort")
+                                keep_k = comb_k[ord_i]
+                                keep_v = comb_v.index_select(0, torch.from_numpy(ord_i))
+                        else:
+                            ord_i = np.argsort(new_k, kind="mergesort")
+                            keep_k = new_k[ord_i]
+                            keep_v = new_v.index_select(0, torch.from_numpy(ord_i))
+                        new_nb = int(keep_v.numel()) * self._elem_bytes
+                        self._total_bytes -= old_nb
+                        self._entries[tname] = (keep_k, keep_v, new_nb, pinned_hot)
+                        self._entries.move_to_end(tname)
+                        self._total_bytes += new_nb
+                        self._evict_locked(keep_tname=tname)
+                else:
+                    if uniq.size > cap_rows:
+                        keep_k = uniq[:cap_rows]
+                        keep_v = out_u[:cap_rows]
+                    else:
+                        keep_k = uniq
+                        keep_v = out_u
+                    new_nb = int(keep_v.numel()) * self._elem_bytes
+                    if new_nb <= self.max_bytes:
+                        self._entries[tname] = (keep_k, keep_v, new_nb, False)
+                        self._total_bytes += new_nb
+                        self._evict_locked(keep_tname=tname)
+                if self._total_bytes > self.peak_bytes:
+                    self.peak_bytes = self._total_bytes
+        return out_u.index_select(0, torch.from_numpy(inv))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._entries.clear()
+            self._total_bytes = 0
+
+    def stats(self) -> dict[str, int]:
+        with self._lock:
+            return {
+                "rows_requested": int(self.rows_requested),
+                "rows_decoded": int(self.rows_decoded),
+                "cache_hits": int(self.cache_hits),
+                "cache_misses": int(self.cache_misses),
+                "evictions": int(self.evictions),
+                "peak_bytes": int(self.peak_bytes),
+            }
+
+
+def _layer_quant_table_names(arch, hx: HxFile, layer_idx: int) -> list[str]:
+    """Sorted quantized (non-exact) host table tensor names in ``hx`` belonging to ``layer_idx``."""
+    st_obj = arch.st if hasattr(arch, "st") else None
+    layer_pfx = (
+        arch.layer_prefix(layer_idx)
+        if hasattr(arch, "layer_prefix")
+        else (st_obj.layer_prefix(layer_idx) if (st_obj is not None and hasattr(st_obj, "layer_prefix")) else None)
+    )
+    skipped = getattr(hx, "skipped", ())
+    out: list[str] = []
+    for tname in sorted(getattr(hx, "tensors", ()) or ()):
+        if tname in skipped:
+            continue
+        ent = hx.tensors[tname]
+        if ent.get("role") != "table" or ent.get("kind") not in TABLE_KINDS:
+            continue
+        if layer_pfx is not None:
+            if not tname.startswith(layer_pfx):
+                continue
+        elif ent.get("layer") != layer_idx:
+            continue
+        out.append(tname)
+    return out
+
+
+def _warm_table_code_params(hx: HxFile, tnames: list[str]) -> None:
+    """Resolve code_params on the main thread before multi-threaded ``hx.table_rows`` fetches."""
+    for tn in tnames:
+        ent = hx.entry(tn)
+        if ent["kind"] in ("packedrow", "packed4row"):
+            hx.code_params(ent)
+
+
+@contextlib.contextmanager
+def _hx_host_tables_ctx(
+    arch,
+    hx: HxFile,
+    layer_idx: int,
+    active_ids: tuple[torch.Tensor, ...],
+    *,
+    dtype: torch.dtype = torch.bfloat16,
+    max_bytes: int | None = None,
+    permute_rows: bool = False,
+    row_index_transform: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+):
+    """Bind on-demand ``hx.table_rows`` lookup for quantized host tables on ``layer_idx``.
+
+    Yields ``(handled_table_names, cache_or_None)``. When ``layer_idx`` has no quantized host tables
+    (e.g. tables are ``exact`` or absent), yields ``([], None)`` immediately with zero overhead.
+    """
+    quant_tnames = _layer_quant_table_names(arch, hx, layer_idx)
+    if not quant_tnames:
+        yield [], None
+        return
+
+    quant_set = set(quant_tnames)
+    _warm_table_code_params(hx, quant_tnames)
+    eff_max_b = int(DEFAULT_EVAL_TABLE_CACHE_BYTES if max_bytes is None else max(0, int(max_bytes)))
+    per_shard_b = max(0, eff_max_b // max(1, len(quant_tnames))) if eff_max_b > 0 else 0
+    cache = HxTableRowCache(
+        hx,
+        dtype=dtype,
+        max_bytes=eff_max_b,
+        per_shard_cap_bytes=per_shard_b,
+        permute_rows=permute_rows,
+        row_index_transform=row_index_transform,
+    )
+
+    # 1. Custom / generic architecture hook (e.g. lightweight test harnesses)
+    if hasattr(arch, "bind_hx_table_fetcher"):
+        with arch.bind_hx_table_fetcher(layer_idx, quant_tnames, cache) as handled:
+            try:
+                yield list(handled), cache
+            finally:
+                cache.clear()
+        return
+
+    # 2. Qwen4 / Flash-Next PLE n-gram sharded tables (arch.ngram(layer_idx))
+    if hasattr(arch, "ngram") and layer_idx in getattr(arch, "ple_layers", ()):
+        ng = arch.ngram(layer_idx)
+        bound = [tn for tn in ng.names if tn in quant_set]
+        if bound:
+            orig_cache = ng._cache
+            orig_fetch = ng._fetch_tensor
+            n_shards = len(ng.names)
+            n_workers = min(_TABLE_GATHER_THREADS, max(1, n_shards))
+
+            def _hx_fetch_tensor(r: np.ndarray) -> torch.Tensor:
+                if r.size == 0:
+                    return torch.empty((0, ng.dim), dtype=dtype)
+                sh, lo = np.divmod(r, ng.rows)
+                order = np.argsort(r, kind="stable")
+                sh_o, lo_o = sh[order], lo[order]
+                bounds = np.searchsorted(sh_o, np.arange(n_shards + 1))
+                out = torch.empty((r.size, ng.dim), dtype=dtype)
+
+                def _one(s: int) -> None:
+                    a, b = int(bounds[s]), int(bounds[s + 1])
+                    if a >= b:
+                        return
+                    tn_s = ng.names[s]
+                    idx_s = lo_o[a:b]
+                    if tn_s in quant_set:
+                        vals_s = cache.fetch(tn_s, idx_s)
+                    else:
+                        raw_s = np.array(ng.tables[s][idx_s], copy=True)
+                        t_s = torch.from_numpy(raw_s)
+                        vals_s = (t_s.view(torch.bfloat16) if raw_s.dtype == np.uint16 else t_s).to(dtype=dtype)
+                    out[torch.from_numpy(order[a:b])] = vals_s
+
+                if n_workers > 1:
+                    with ThreadPoolExecutor(n_workers) as ex:
+                        list(ex.map(_one, range(n_shards)))
+                else:
+                    for s in range(n_shards):
+                        _one(s)
+                return out
+
+            try:
+                ng._cache = None
+                ng._fetch_tensor = _hx_fetch_tensor
+                if eff_max_b > 0 and active_ids:
+                    parts = [ng.ids(x).reshape(-1).numpy() for x in active_ids if x is not None and x.numel()]
+                    if parts:
+                        all_r = parts[0] if len(parts) == 1 else np.concatenate(parts)
+                        sh_all, lo_all = np.divmod(all_r, ng.rows)
+                        ord_all = np.argsort(sh_all, kind="stable")
+                        sh_s, lo_s = sh_all[ord_all], lo_all[ord_all]
+                        b_all = np.searchsorted(sh_s, np.arange(n_shards + 1))
+
+                        def _pre_one(s: int) -> None:
+                            tn_s = ng.names[s]
+                            if tn_s not in quant_set:
+                                return
+                            a, b = int(b_all[s]), int(b_all[s + 1])
+                            if a < b:
+                                cache.preload(tn_s, lo_s[a:b], max_shard_bytes=per_shard_b)
+
+                        if n_workers > 1:
+                            with ThreadPoolExecutor(n_workers) as ex:
+                                list(ex.map(_pre_one, range(n_shards)))
+                        else:
+                            for s in range(n_shards):
+                                _pre_one(s)
+                yield bound, cache
+            finally:
+                ng._cache = orig_cache
+                ng._fetch_tensor = orig_fetch
+                cache.clear()
+            return
+
+    # 3. HyV4Flash / DeepSeekV41 Engram single-table per layer
+    engram_layout = getattr(arch, "engram_layout", None)
+    if engram_layout is not None and hasattr(arch, "_engram_row_cache"):
+        pfx = arch.layer_prefix(layer_idx)
+        hy_name = f"{pfx}engram_layer.multi_head_embedding.embedding.weight"
+        ds_name = f"{pfx}engram.embed.weight"
+        if hy_name in quant_set and hasattr(arch, "_read_engram_rows_np"):
+            orig_entry = arch._engram_row_cache.pop(layer_idx, None)
+            orig_read = arch._read_engram_rows_np
+
+            def _hx_read_hy(lid: int, uniq: np.ndarray) -> np.ndarray:
+                if int(lid) == int(layer_idx):
+                    return cache.fetch(hy_name, uniq).float().numpy()
+                return orig_read(lid, uniq)
+
+            try:
+                arch._read_engram_rows_np = _hx_read_hy
+                if eff_max_b > 0 and active_ids and getattr(arch, "engram_hasher", None) is not None:
+                    parts = [arch.engram_hasher.hash_layer(x, layer_idx)[0].reshape(-1) for x in active_ids if x is not None and x.numel()]
+                    if parts:
+                        cache.preload(hy_name, np.concatenate(parts), max_shard_bytes=eff_max_b)
+                yield [hy_name], cache
+            finally:
+                arch._read_engram_rows_np = orig_read
+                if orig_entry is not None:
+                    arch._engram_row_cache[layer_idx] = orig_entry
+                cache.clear()
+            return
+
+        if ds_name in quant_set and hasattr(arch, "_fetch_engram_rows_np"):
+            orig_entry = arch._engram_row_cache.pop(layer_idx, None)
+            orig_fetch_ds = arch._fetch_engram_rows_np
+
+            def _hx_fetch_ds(lid: int, uniq: np.ndarray) -> np.ndarray:
+                if int(lid) == int(layer_idx):
+                    return cache.fetch(ds_name, uniq).float().numpy()
+                return orig_fetch_ds(lid, uniq)
+
+            try:
+                arch._fetch_engram_rows_np = _hx_fetch_ds
+                if eff_max_b > 0 and active_ids and getattr(arch, "engram_hasher", None) is not None:
+                    lhi = engram_layout.layer_ids.index(layer_idx)
+                    parts = [arch.engram_hasher.hash_layer(x, lhi).reshape(-1) for x in active_ids if x is not None and x.numel()]
+                    if parts:
+                        cache.preload(ds_name, np.concatenate(parts), max_shard_bytes=eff_max_b)
+                yield [ds_name], cache
+            finally:
+                arch._fetch_engram_rows_np = orig_fetch_ds
+                if orig_entry is not None:
+                    arch._engram_row_cache[layer_idx] = orig_entry
+                cache.clear()
+            return
+
+    # Fallback: architecture has quantized table tensor(s) we do not know how to bind -> leave unhandled so warning fires.
+    cache.clear()
+    yield [], None

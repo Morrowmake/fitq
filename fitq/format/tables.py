@@ -204,11 +204,17 @@ def encode_table_streamed(
     role: str = "table",
     device="cuda",
     chunk_rows: int | None = None,
-) -> TableRowsTensor:
+    prepack: bool = False,
+    names=None,
+):
     """Encode a 2-D host-side table in bounded row chunks (bit-exact with full-tensor encoding, <=32 MiB peak VRAM).
 
     ``read_rows(r0, r1)`` returns a CPU ``torch.Tensor`` of shape ``[r1 - r0, d]``.
+    When ``prepack=True``, completed row chunks are immediately bit-packed into compact wire-format
+    ``streams``/``u8``/``u6`` + ``scale`` buffers and returned as a validated ``PrepackedRecord`` without
+    materializing full-table ``int64`` states in host RAM (~4x lower host RAM for 4-bit V=4 tables).
     """
+    import numpy as np
     import torch
     from fitq.format.codes import CodeChoice
 
@@ -217,6 +223,91 @@ def encode_table_streamed(
         # Target <= 32 MiB fp32 per chunk, rounded to a multiple of 128 for 2D FP8 block-aligned slicing
         raw_rows = max(128, min(65536, (32 << 20) // max(1, d * 4)))
         chunk_rows = max(128, (raw_rows // 128) * 128)
+
+    if prepack:
+        from fitq.format.header import (
+            NAMES_01,
+            _check_little_endian,
+            _code_fields,
+            check_and_pack_rows,
+            check_and_pack_split_rows,
+        )
+        from fitq.format.writer import PrepackedRecord, _check_prepacked_meta, _parts_sha256
+
+        _check_little_endian()
+        file_names = NAMES_01 if names is None else names
+        scales = torch.empty(R, dtype=torch.float16)
+        if isinstance(choice, CodeChoice):
+            bad = rows_refusal(d, choice)
+            if bad:
+                raise ValueError(f"{name}: {bad}")
+            kind = packed_row_kind(choice.bits_per_weight)
+            code_desc = choice.describe()
+            cc, ce = _code_fields(name, code_desc)
+            rw = row_words(d, cc.V, cc.kS)
+            streams_u32 = np.empty((R, rw), dtype=np.uint32)
+            with torch.no_grad():
+                for r0 in range(0, R, chunk_rows):
+                    r1 = min(R, r0 + chunk_rows)
+                    chunk = read_rows(r0, r1)
+                    sub, _ = packed_rows(name, chunk, role=role, device=device, choice=choice, need_recon=False)
+                    n_r = r1 - r0
+                    packed_w = (
+                        check_and_pack_split_rows(name, sub.data, cc, n_r, d)
+                        if cc.pm.is_split
+                        else check_and_pack_rows(name, sub.data, cc.L, cc.kS, cc.V, n_r, d)
+                    )
+                    streams_u32[r0:r1] = packed_w
+                    scales[r0:r1].copy_(sub.scale)
+                    del chunk, sub, packed_w
+            entry = dict(kind=kind, shape=[R, d], layer=file_names.layer_of(name), role=role, **ce)
+            scale_u8 = scales.view(torch.uint8).reshape(-1)
+            streams_u8_np = streams_u32.view(np.uint8).reshape(-1)
+            sha = _parts_sha256({"scale": scale_u8.numpy(), "streams": streams_u8_np})
+            rec = PrepackedRecord(
+                name=name,
+                entry=entry,
+                parts={"scale": scale_u8, "streams": torch.from_numpy(streams_u8_np)},
+                sha256=sha,
+                record_name=name,
+                names_meta=file_names.meta(),
+            )
+            _check_prepacked_meta(rec, file_names)
+            return rec
+        if choice in ("int8row", "int6row"):
+            if choice == "int6row":
+                pieces(d)
+                data_part = "u6"
+                data_buf = torch.empty((R, d // 16 * 12), dtype=torch.uint8)
+            else:
+                data_part = "u8"
+                data_buf = torch.empty((R, d), dtype=torch.uint8)
+            with torch.no_grad():
+                for r0 in range(0, R, chunk_rows):
+                    r1 = min(R, r0 + chunk_rows)
+                    chunk = read_rows(r0, r1)
+                    sub, _ = (int8_rows if choice == "int8row" else int6_rows)(name, chunk.to(device), role=role)
+                    scales[r0:r1].copy_(sub.scale)
+                    if choice == "int6row":
+                        data_buf[r0:r1].copy_(pack_u6(sub.data.cpu()))
+                    else:
+                        data_buf[r0:r1].copy_(sub.data)
+                    del chunk, sub
+            entry = dict(kind=choice, shape=[R, d], layer=file_names.layer_of(name), role=role)
+            scale_u8 = scales.view(torch.uint8).reshape(-1)
+            data_u8 = data_buf.reshape(-1)
+            sha = _parts_sha256({"scale": scale_u8.numpy(), data_part: data_u8.numpy()})
+            rec = PrepackedRecord(
+                name=name,
+                entry=entry,
+                parts={"scale": scale_u8, data_part: data_u8},
+                sha256=sha,
+                record_name=name,
+                names_meta=file_names.meta(),
+            )
+            _check_prepacked_meta(rec, file_names)
+            return rec
+        raise ValueError(f"{name}: unsupported table encoding choice {choice!r}")
 
     scales = torch.empty(R, dtype=torch.float16)
     if isinstance(choice, CodeChoice):

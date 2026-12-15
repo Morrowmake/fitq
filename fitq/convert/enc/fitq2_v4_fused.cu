@@ -642,7 +642,7 @@ __device__ __forceinline__ int sf_dp4a_eval(
 struct V4Args {
   int f_bits, sc, delta;
   float centre, unit, tmul;
-  int n_starts;
+  int n_starts, nsteps;
   int rolls[4];
 };
 
@@ -719,7 +719,7 @@ struct alignas(16) FixedV4 {
   int has_tie, bad_nf, bad_x, p_large;
   unsigned umin, umax, umax_sel, ub, anc_min, anc_max;
   uint32_t raw_cap_u, raw_cap_s;
-  int raw_cap_on;
+  int raw_cap_on, nsteps;
 };
 
 template <int QMODE, int KS_C, int KM_V, int HT_N_V, int BUF_UNIQ_V, int NT>
@@ -1109,9 +1109,10 @@ __device__ __noinline__ void prepare_v4(int t) {
 
   FixedV4<QMODE>* const F = L::F();
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  const int nsteps = F->nsteps;
   const int shift = F->pass_shift;
   int t_idx = t + shift;
-  if (t_idx >= 64) t_idx -= 64;
+  if (t_idx >= nsteps) t_idx -= nsteps;
   const int ph = t_idx & 3;
   const int Kcur = F->Kcur;
   const uint32_t K0p = F->K0[ph], K1p = F->K1[ph];
@@ -1120,8 +1121,9 @@ __device__ __noinline__ void prepare_v4(int t) {
   const float unit = F->cur_unit, centre = F->cur_centre;
   const int sc = F->cur_sc, delta = F->cur_delta, nf = F->cur_nf;
 
-  // Check if this is the Pass-2 partial-constraint step (kS_c=7 at t=60 -> ns=8; kS_c=10 at t=61 -> ns=256)
-  const bool is_partial = (PARTIAL_STEP >= 0) && (F->pass_is2 != 0) && (t == PARTIAL_STEP);
+  // Check if this is the Pass-2 partial-constraint step (kS_c=7 at t=nsteps-4 -> ns=8; kS_c=10 at t=nsteps-3 -> ns=256)
+  const int partial_step = (PARTIAL_STEP >= 0) ? (nsteps - 1 - KsTraits<KS_C>::FORCED_STEPS) : -1;
+  const bool is_partial = (partial_step >= 0) && (F->pass_is2 != 0) && (t == partial_step);
   int c_bits = 0;
   uint32_t forced_low = 0u;
   int ns_step = L::NS;
@@ -3357,13 +3359,14 @@ __device__ __noinline__ void close_and_trace_v4(
   constexpr int NC = L::NC;
   constexpr int CSTRIDE = L::CSTRIDE;
   constexpr int FORCED_STEPS = KsTraits<KS_C>::FORCED_STEPS;  // 3 for kS_c in {6,7,8}, 2 for kS_c=10
-  constexpr int T_CLOSE = 64 - FORCED_STEPS;                   // 61 or 62
   constexpr uint32_t MASK_L = L::MASK_L;
   constexpr uint32_t MASK_G = L::MASK_G;
   constexpr uint32_t MASK_SYM = L::MASK_SYM;
 
   FixedV4<QMODE>* const F = L::F();
   const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
+  const int nsteps = F->nsteps;
+  const int T_CLOSE = nsteps - FORCED_STEPS;
   const int K = F->K, Kcur = F->Kcur, roll0 = F->roll0;
   const uint32_t g_end = F->o_state & MASK_G;
   const float unit = F->cur_unit, centre = F->cur_centre;
@@ -3389,7 +3392,7 @@ __device__ __noinline__ void close_and_trace_v4(
     const int st = sv >> 2;
     const int v = sv & 3;
     int tx = T_CLOSE + st + roll0;
-    if (tx >= 64) tx -= 64;
+    if (tx >= nsteps) tx -= nsteps;
     const float xv = __ldg(&F->x_tile[4 * tx + v]);
     float be = QINF;
     const int base_q = sc * c;
@@ -3406,7 +3409,7 @@ __device__ __noinline__ void close_and_trace_v4(
 
   auto eval_step = [&](uint32_t sv, int st) __attribute__((always_inline)) -> float {
     int tx = T_CLOSE + st + roll0;
-    if (tx >= 64) tx -= 64;
+    if (tx >= nsteps) tx -= nsteps;
     const int ph = tx & 3;
     const uint32_t cw = sf_coarse_from_ab<QMODE>(sv * F->K0[ph], (QMODE >= 2) ? (sv * F->K1[ph]) : 0u);
     const int base_t = st * 4 * CSTRIDE;
@@ -3475,7 +3478,7 @@ __device__ __noinline__ void close_and_trace_v4(
         j = (int)(entry >> KS_C);
       }
       uint32_t g = g_end;
-      for (int t = 0; t < 64; t++) {
+      for (int t = 0; t < nsteps; t++) {
         const uint32_t sv = ((g << KS_C) | (uint32_t)syms[t]) & MASK_L;
         st_rot[t] = sv;
         g = sv & MASK_G;
@@ -3487,10 +3490,10 @@ __device__ __noinline__ void close_and_trace_v4(
   if (!F->tile_ok) return;
 
   const int out_row = F->item_idx;
-  if (tid < 64) {
+  if (tid < nsteps) {
     const int t = tid;
     int tx = t + roll0;
-    if (tx >= 64) tx -= 64;
+    if (tx >= nsteps) tx -= nsteps;
     const int ph = tx & 3;
     const uint32_t sv = st_rot[t];
     uint64_t f_pack = 0ull;
@@ -3515,15 +3518,16 @@ __device__ __noinline__ void close_and_trace_v4(
         if (write_mse) step_e[t * 4 + v] = be;
       }
     }
-    states_out_base[(size_t)out_row * 64u + (size_t)tx] = (int64_t)((uint64_t)sv | (f_pack << 32));
+    states_out_base[(size_t)out_row * (size_t)nsteps + (size_t)tx] = (int64_t)((uint64_t)sv | (f_pack << 32));
   }
   __syncthreads();
   if (tid == 0) {
     if (write_mse) {
       // Exact element-by-element sequential FP64 accumulation matching fitq2_viterbi.cu:591!
+      const int n_vals = nsteps * 4;
       double se_tot = 0.0;
-      for (int i = 0; i < 256; i++) se_tot += (double)step_e[i];
-      mse_out_base[out_row] = (float)(se_tot / 256.0);
+      for (int i = 0; i < n_vals; i++) se_tot += (double)step_e[i];
+      mse_out_base[out_row] = (float)(se_tot / (double)n_vals);
     }
     status_out_base[out_row] = 0;
   }
@@ -3649,7 +3653,7 @@ __device__ __noinline__ void run_pass_v4() {
           F->next_cal = (F->attempt == 0) ? (0.5f * cal + 0.5f * new_cal) : new_cal;
           F->sel_cnt = nu;
           F->sel_upd_cal = (!F->cur_all_fit && F->T != QINF) ? 1 : 0;
-          constexpr int h = 32;
+          const int h = F->nsteps >> 1;
           uint32_t* const bt = F->bt_tile;
           if (F->pass_is2) { F->sel_anc_mode = 0; F->sel_dst_ptr = bt + (size_t)t * (size_t)K; F->sel_src_anc = nullptr; }
           else if (t < h - 1) { F->sel_anc_mode = 1; F->sel_dst_ptr = nullptr; F->sel_src_anc = nullptr; }
@@ -3698,9 +3702,11 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
     const V4_GRID_CONST V4Args a,
     const V4_GRID_CONST V4IO io) {
   using L = LayV4<QMODE, KS_C, KM_V, HT_N_V, BUF_UNIQ_V, NT>;
-  constexpr int PASS2_BEAM_STEPS = KsTraits<KS_C>::PASS2_BEAM_STEPS;
+  constexpr int FORCED_STEPS = KsTraits<KS_C>::FORCED_STEPS;
   FixedV4<QMODE>* const F = L::F();
   const int tid = threadIdx.x;
+  const int nsteps = a.nsteps;
+  const int n_vals = nsteps * 4;
 
   if (tid == 0) {
     #pragma unroll
@@ -3712,6 +3718,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
     F->cur_delta = a.delta;
     F->cur_nf = 1 << a.f_bits;
     F->cur_f_bits = a.f_bits;
+    F->nsteps = nsteps;
     F->K = io.K;
     const size_t per_blk = (size_t)L::pool_words_per_blk(io.K);
     uint32_t* p = io.pool + (size_t)blockIdx.x * per_blk;
@@ -3741,7 +3748,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
         F->tile_ok = 1;
         F->bad_nf = 0;
         F->bad_x = 0;
-        F->x_tile = io.x_in + (size_t)b * 256u;
+        F->x_tile = io.x_in + (size_t)b * (size_t)n_vals;
       }
     }
     __syncthreads();
@@ -3749,7 +3756,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
     if (item >= io.n_items) break;
 
     const float* const xp = F->x_tile;
-    {
+    if (tid < n_vals) {
       const float xv = __ldg(&xp[tid]);
       if (!isfinite(xv)) sf_smem_red_or_u32(&F->bad_nf, 1u);
       else if (fabsf(xv) > X_LIMIT) sf_smem_red_or_u32(&F->bad_x, 1u);
@@ -3757,7 +3764,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
     __syncthreads();
 
     if (F->bad_nf) {
-      if (tid < 64) io.states_out[(size_t)item * 64u + (size_t)tid] = 0;
+      if (tid < nsteps) io.states_out[(size_t)item * (size_t)nsteps + (size_t)tid] = 0;
       if (tid == 0) {
         io.status_out[item] = -999999;
         if (io.mse_out) io.mse_out[item] = QINF;
@@ -3774,11 +3781,13 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
       continue;
     }
 
-    // Pass 1: rolled by (roll0 + 32) % 64, start = 0, free end (with anc_min == anc_max early exit!)
+    // Pass 1: rolled by (roll0 + nsteps / 2) % nsteps, start = 0, free end (with anc_min == anc_max early exit!)
     if (tid == 0) {
+      int p1_shift = F->roll0 + (nsteps >> 1);
+      if (p1_shift >= nsteps) p1_shift -= nsteps;
       F->pass_is2 = 0;
-      F->pass_shift = (F->roll0 + 32) & 63;
-      F->pass_n_loop = 64;
+      F->pass_shift = p1_shift;
+      F->pass_n_loop = nsteps;
     }
     __syncthreads();
     run_pass_v4<QMODE, KS_C, SCREEN, KM_V, HT_N_V, BUF_UNIQ_V, NT, NSP>();
@@ -3791,7 +3800,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
       if (tid == 0) {
         F->pass_is2 = 1;
         F->pass_shift = F->roll0;
-        F->pass_n_loop = PASS2_BEAM_STEPS;
+        F->pass_n_loop = nsteps - FORCED_STEPS;
       }
       __syncthreads();
       run_pass_v4<QMODE, KS_C, SCREEN, KM_V, HT_N_V, BUF_UNIQ_V, NT, NSP>();
@@ -4587,7 +4596,7 @@ void encode_tiles_core(
                    : ((f_bits == 2 && sc == 1 && delta == 4) ? SCR_MOD4 : SCR_INTV);
 
   const bool fast_ok =
-      (nsteps == 64) && (
+      (nsteps >= 8 && nsteps <= 64 && (nsteps % 4) == 0) && (
         (mode == MODE_Q2 && max_c == 30 && L_bits == 32 && kS_c == 7 && screen == SCR_UNI) ||
         (K <= 1024 && mode == MODE_Q2 && max_c == 30 && L_bits == 32 && kS_c == 8 && screen == SCR_BIMOD) ||
         (K <= 1024 && mode == MODE_Q2 && max_c == 30 && L_bits == 24 && kS_c == 6 && screen == SCR_MOD4) ||
@@ -4639,6 +4648,7 @@ void encode_tiles_core(
     args.unit = (float)unit;
     args.tmul = (K >= 2048) ? 1.18f : ((K >= 512) ? 1.38f : 1.6f);
     args.n_starts = n_starts;
+    args.nsteps = (int)nsteps;
     for (int s = 0; s < 4; s++) args.rolls[s] = rolls[s];
 
     V4IO io{};

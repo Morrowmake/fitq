@@ -88,7 +88,9 @@ from fitq.eval_weights import (
     _collect_hx_final_overrides,
     _decode_packed_batch,
     _decode_packed_batch_tensors,
+    _hx_host_tables_ctx,
     _input_rht,
+    _layer_quant_table_names,
     _unrotate_weight_batch,
     _weight_in_rotated,
     _with_module_overrides,
@@ -702,6 +704,9 @@ def _run_eval_passes(
     release_untied_embed: bool = False,
     num_shards: int = 1,
     collect_flips: bool = False,
+    table_row_permute: bool = False,
+    table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    table_cache_bytes: int | None = None,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -962,42 +967,57 @@ def _run_eval_passes(
             keep_after = rem_uses[phys_l] > 0
             active_ids = tuple(ps["ids"] for ps in states if ps["active"])
             nxt_l = schedule[step_idx + 1][0] if step_idx + 1 < len(schedule) else None
-            with _ple_ctx(arch, [phys_l], *active_ids):
-                # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
-                layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
-                _run_orig_and_noise_all(layer, phys_l, step_idx)
-                if phys_l in quant_cache:
-                    del layer
-                    quant_layer = quant_cache[phys_l].to(dev)
-                    _run_quant_all(quant_layer, phys_l, step_idx)
-                    if keep_after:
-                        quant_layer.to("cpu")
-                    else:
-                        cached_bytes = max(0, cached_bytes - _module_bytes(quant_layer))
-                        del quant_cache[phys_l], quant_layer
-                    _maybe_clear_cuda(dev)
-                    continue
-
-                ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
-                has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
-                n_swapped, n_a8 = _apply_hx_layer(
-                    arch, layer, phys_l, hx, lin_names,
-                    activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
+            has_q_tables = bool(_layer_quant_table_names(arch, hx, phys_l))
+            if has_q_tables:
+                with _ple_ctx(arch, [phys_l], *active_ids):
+                    layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                    _run_orig_and_noise_all(layer, phys_l, step_idx)
+                q_ctx = _hx_host_tables_ctx(
+                    arch, hx, phys_l, active_ids, dtype=getattr(arch, "dtype", dt),
+                    max_bytes=table_cache_bytes, permute_rows=table_row_permute, row_index_transform=table_row_hook,
                 )
-                if phys_l not in seen_phys:
-                    tensors_applied += n_swapped
-                    a8_matrices += n_a8
-                    seen_phys.add(phys_l)
-                _run_quant_all(layer, phys_l, step_idx)
-                # Size quant_cache AFTER _apply_hx_layer so A8 split buffers (_fitq_*_lo) are accurately accounted for.
-                qbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
-                if keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + qbytes <= max_cache_bytes):
-                    layer.to("cpu")
-                    quant_cache[phys_l] = layer
-                    cached_bytes += qbytes
-                else:
-                    del layer
-                _maybe_clear_cuda(dev)
+            else:
+                q_ctx = contextlib.nullcontext(([], None))
+            outer_ctx = contextlib.nullcontext() if has_q_tables else _ple_ctx(arch, [phys_l], *active_ids)
+            with outer_ctx:
+                if not has_q_tables:
+                    # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
+                    layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                    _run_orig_and_noise_all(layer, phys_l, step_idx)
+                with q_ctx as (handled_tbls, _tcache):
+                    if phys_l in quant_cache:
+                        del layer
+                        quant_layer = quant_cache[phys_l].to(dev)
+                        _run_quant_all(quant_layer, phys_l, step_idx)
+                        if keep_after:
+                            quant_layer.to("cpu")
+                        else:
+                            cached_bytes = max(0, cached_bytes - _module_bytes(quant_layer))
+                            del quant_cache[phys_l], quant_layer
+                        _maybe_clear_cuda(dev)
+                        continue
+
+                    ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
+                    has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
+                    n_swapped, n_a8 = _apply_hx_layer(
+                        arch, layer, phys_l, hx, lin_names,
+                        activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
+                        handled_tables=set(handled_tbls) if handled_tbls else None,
+                    )
+                    if phys_l not in seen_phys:
+                        tensors_applied += n_swapped
+                        a8_matrices += n_a8
+                        seen_phys.add(phys_l)
+                    _run_quant_all(layer, phys_l, step_idx)
+                    # Size quant_cache AFTER _apply_hx_layer so A8 split buffers (_fitq_*_lo) are accurately accounted for.
+                    qbytes = _module_bytes(layer) if (keep_after and max_cache_bytes > 0 and not has_offload) else 0
+                    if keep_after and not has_offload and max_cache_bytes > 0 and (cached_bytes + qbytes <= max_cache_bytes):
+                        layer.to("cpu")
+                        quant_cache[phys_l] = layer
+                        cached_bytes += qbytes
+                    else:
+                        del layer
+                    _maybe_clear_cuda(dev)
 
         # 3. Final norm + output head + chunked fp32 logit metrics (head & final overrides loaded ONCE for all passes)
         final_overrides = _collect_hx_final_overrides(arch, hx)
@@ -1127,6 +1147,9 @@ def _run_eval_pass(
     release_untied_embed: bool = False,
     num_shards: int = 1,
     collect_flips: bool = False,
+    table_row_permute: bool = False,
+    table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    table_cache_bytes: int | None = None,
 ) -> dict[str, Any]:
     """Run one full streaming evaluation pass (embeddings -> decoder trunk -> logits) on ``ids``."""
     out = _run_eval_passes(
@@ -1149,6 +1172,9 @@ def _run_eval_pass(
         release_untied_embed=release_untied_embed,
         num_shards=num_shards,
         collect_flips=collect_flips,
+        table_row_permute=table_row_permute,
+        table_row_hook=table_row_hook,
+        table_cache_bytes=table_cache_bytes,
     )[0]
     assert out is not None
     return out
@@ -1486,6 +1512,9 @@ def evaluate_checkpoint(
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
     dump_flips: str | Path | None = None,
+    table_row_permute: bool = False,
+    table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    table_cache_bytes: int | None = None,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
     t0 = time.time()
@@ -1793,6 +1822,9 @@ def evaluate_checkpoint(
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 release_untied_embed=True,
                 collect_flips=(dump_flips is not None),
+                table_row_permute=table_row_permute,
+                table_row_hook=table_row_hook,
+                table_cache_bytes=table_cache_bytes,
             )
             r1 = pass_results[0]
             assert r1 is not None
