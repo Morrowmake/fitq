@@ -467,6 +467,10 @@ def build_automap_kwargs(
         kw["vram_per_card"] = list(opts["vram_per_card"])
     if opts.get("parallel") and str(opts["parallel"]).lower() != "tp":
         kw["parallel"] = str(opts["parallel"]).lower()
+    if opts.get("dense_chaos_debias"):
+        kw["debias_dense"] = True
+    if opts.get("depth_rebalance_beta") is not None:
+        kw["depth_rebalance_beta"] = float(opts["depth_rebalance_beta"])
     return kw
 
 

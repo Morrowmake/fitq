@@ -608,9 +608,10 @@ def _sorted_width_keys(keys) -> list[str]:
 
 
 def _combine_domain_curves(
-    domain_curves: dict[str, dict[str, dict[str, float]]], all_uids: list[str], *, max_weight: float = 0.3,
+    domain_curves: dict[str, dict[str, dict[str, float]]], all_uids: list[str], *,
+    max_weight: float = 0.3, outlier_cap_mult: float = 2.5,
 ) -> dict[str, dict[str, float]]:
-    """Combine median-normalized per-domain curves via ``max_weight*max + (1-max_weight)*mean``."""
+    """Combine median-normalized per-domain curves via ``max_weight*max + (1-max_weight)*mean`` with >=3-domain spike winsorization."""
     if not (0.0 <= max_weight <= 1.0):
         raise ValueError(f"max_weight must be in [0, 1], got {max_weight}")
     doms = sorted(domain_curves.keys())
@@ -639,6 +640,11 @@ def _combine_domain_curves(
         curve: dict[str, float] = {}
         for w in w_keys:
             norm_vals = [float(domain_curves[d][uid][w]) / max(dom_scales[d], 1e-12) for d in present if w in domain_curves[d][uid]]
+            if outlier_cap_mult > 0.0 and len(norm_vals) >= 3:
+                med_v = _median_pos(norm_vals)
+                if med_v > 0.0:
+                    cap_v = float(outlier_cap_mult) * med_v
+                    norm_vals = [min(v, cap_v) for v in norm_vals]
             mean_v = sum(norm_vals) / float(max(1, len(norm_vals)))
             max_v = max(norm_vals) if norm_vals else 0.0
             curve[w] = round((max_weight * max_v + (1.0 - max_weight) * mean_v) * global_scale, 10)

@@ -112,6 +112,7 @@ class AllocUnit:
     in_dim: int = 0
     is_col_sharded: bool = False
     scale_bytes_per_row: int = 2
+    expert_kind: str | None = None
 
     @property
     def id(self) -> str:
@@ -724,6 +725,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             uid=uid, layer=layer, role="experts", keys=(mkey,), numel=numel, out_rows=out_rows,
             importance=imp, is_expert=True, passes=p_mult, in_dim=in_dim, is_col_sharded=is_down,
             scale_bytes_per_row=scale_bpr,
+            expert_kind="down" if is_down else "gate_up",
         ))
 
     if not units:

@@ -17,6 +17,8 @@
 
 This repository contains the complete **FITQ** format specification, normative C99 reference decoder and test-vector checker, independent Python + NumPy reader, binary conformance vectors, **and the open-source FITQ converter (`fitq` Python package + multi-arch CUDA trellis encoders)** for quantizing dense and MoE Hugging Face models into `.fitq` checkpoints.
 
+> **Private FITQ `2.0-dev` Preview:** This branch (`dev`) tracks the unfrozen **FITQ 2.0-dev** working draft ([docs/FORMAT_2_DEV.md](docs/FORMAT_2_DEV.md)) — 14-code `fq0p5`..`fq6` ladder (`0.50–6.00 bpw` + `plain8`), FP32 linear row scales, block-128 dynamic `A8` activations, fused `V16`/`V8`/`V4` CUDA encoders (`--starts 2` default), and global depth-rebalanced per-expert allocation. Frozen FITQ 1.0 (`main` / [FORMAT.md](FORMAT.md)) is unchanged. Licensed under Apache-2.0 (spec CC BY 4.0); please keep private preview discussions and draft benchmarks internal until public `v2.0` release.
+
 > **Early-format note:** FITQ is brand new. Our first-generation inference kernels (launching first in TensorFold) have only been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** are early/experimental and not yet hardware-tuned, and **AMD, Intel, Vulkan, and fast CPU** inference backends do not exist yet. The CUDA **converter** requires NVIDIA Ampere or newer (`sm_80+`). See [Current Implementation Status](#current-implementation-status) below.
 
 ---

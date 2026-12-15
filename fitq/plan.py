@@ -122,6 +122,10 @@ def add_targeting_arguments(
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
                        help="Restrict allowed Option-2 widths for a role (repeatable, e.g. --role-widths experts=4,t6 "
                             "--role-widths attn=8; roles: experts, mlp, attn, linear_attn, shared, lm_head)")
+    g_adv.add_argument("--dense-chaos-debias", action="store_true",
+                       help="Opt-in: apply chaos_floor sensitivity debiasing to non-tiny dense/recurrent/GDN trunk units (default: off)")
+    g_adv.add_argument("--depth-rebalance-beta", type=float, default=None, metavar="BETA",
+                       help="Routed-expert depth rebalancing exponent (default: 1.2; 0.0 disables)")
     # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)
     p.add_argument("--alloc", choices=list(automap.VALID_ALLOC), default=None, help=argparse.SUPPRESS)
 
@@ -222,6 +226,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
         "allow_lowbit": bool(getattr(a, "allow_lowbit", False)),
+        "dense_chaos_debias": bool(getattr(a, "dense_chaos_debias", False)),
+        "depth_rebalance_beta": getattr(a, "depth_rebalance_beta", None),
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }
 
@@ -252,6 +258,8 @@ def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int,
                 info["units"],
                 head_unit=info.get("lm_head_unit"),
                 st=info.get("settings"),
+                fmt=str(opts.get("fmt") or "1.0"),
+                debias_dense=bool(opts.get("dense_chaos_debias", False)),
             )
         except (automap.AutoMapError, ValueError, OSError) as e:
             raise PlanError(str(e)) from None

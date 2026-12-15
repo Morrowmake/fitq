@@ -289,10 +289,17 @@ def test_routed_energy_separates_high_vs_low_impact_experts_where_rel_err_is_fla
         mdir, bpw=3.75, alloc="sensitivity", sensitivity_dir=tmp_path / "sens_1s", per_expert=True, allow_lowbit=False,
     )
     wm_re = gen_re["width_map"]["groups"]
-    for kind in ("gate_up", "down"):
-        w_hot = [WIDTH_BITS[wm_re[f"model.layers.0.mlp.experts.{e}.{kind}"]] for e in (0, 1)]
-        w_cold = [WIDTH_BITS[wm_re[f"model.layers.0.mlp.experts.{e}.{kind}"]] for e in (2, 3)]
-        assert min(w_hot) > max(w_cold), f"L0.{kind} with routed_energy failed to protect hot experts: hot={w_hot}, cold={w_cold}"
+    strict_sep_units = 0
+    for layer_idx in (0, 1):
+        for kind in ("gate_up", "down"):
+            w_hot = [WIDTH_BITS[wm_re[f"model.layers.{layer_idx}.mlp.experts.{e}.{kind}"]] for e in (0, 1)]
+            w_cold = [WIDTH_BITS[wm_re[f"model.layers.{layer_idx}.mlp.experts.{e}.{kind}"]] for e in (2, 3)]
+            assert sum(w_hot) > sum(w_cold) and min(w_hot) >= max(w_cold), (
+                f"L{layer_idx}.{kind} with routed_energy failed to protect hot experts: hot={w_hot}, cold={w_cold}"
+            )
+            if min(w_hot) > max(w_cold):
+                strict_sep_units += 1
+    assert strict_sep_units >= 3, f"expected >=3/4 units with strict hot>cold separation, got {strict_sep_units}"
 
     sens_stripped = tmp_path / "sens_no_re"
     sens_stripped.mkdir()
@@ -305,14 +312,15 @@ def test_routed_energy_separates_high_vs_low_impact_experts_where_rel_err_is_fla
     wm_flat = gen_flat["width_map"]["groups"]
     # Without routed_energy (flat route_counts + flat expert_errors), experts cannot achieve the same clean hot > cold split!
     hot_beat_all = True
-    for kind in ("gate_up", "down"):
-        if f"model.layers.0.mlp.experts.{kind}" in wm_flat:
-            hot_beat_all = False
-        else:
-            wh = [WIDTH_BITS[wm_flat[f"model.layers.0.mlp.experts.{e}.{kind}"]] for e in (0, 1)]
-            wc = [WIDTH_BITS[wm_flat[f"model.layers.0.mlp.experts.{e}.{kind}"]] for e in (2, 3)]
-            if not (min(wh) > max(wc)):
+    for layer_idx in (0, 1):
+        for kind in ("gate_up", "down"):
+            if f"model.layers.{layer_idx}.mlp.experts.{kind}" in wm_flat:
                 hot_beat_all = False
+            else:
+                wh = [WIDTH_BITS[wm_flat[f"model.layers.{layer_idx}.mlp.experts.{e}.{kind}"]] for e in (0, 1)]
+                wc = [WIDTH_BITS[wm_flat[f"model.layers.{layer_idx}.mlp.experts.{e}.{kind}"]] for e in (2, 3)]
+                if not (sum(wh) > sum(wc) and min(wh) >= max(wc)):
+                    hot_beat_all = False
     assert not hot_beat_all, "planted-fault control FAILED: flat expert_errors unexpectedly separated hot vs cold!"
 
 
