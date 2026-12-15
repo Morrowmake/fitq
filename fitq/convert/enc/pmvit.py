@@ -918,17 +918,17 @@ class PMCode:
 
         with _STATE_LOCK:
             c = self.stats["calls"]
-        do_spot = self.kernel != "generic" and self.kernel_plan() != self._reference().kernel_plan()
-        if do_spot and self.is_fitq2 and X_raw.is_cuda and max_smem_optin(X_raw.device) < FITQ2_REF_SMEM_BYTES:
-            do_spot = False
+        spot_may_run = (
+            (SPOT_RULE == "seqhash" and bool(SPOT_EVERY))
+            or (SPOT_RULE != "seqhash" and bool(SPOT_CALLS) and ((c + SPOT_SEED) % SPOT_CALLS == 0))
+        )
         i = None
         X_scaled = None
-        if do_spot:
+        if spot_may_run and self._spot_eligible_cached(X_raw.device):
             if SPOT_RULE == "seqhash":
-                if SPOT_EVERY:
-                    X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, n_steps, self.V)
-                    i = self._spot_check_indices(X_scaled, c)
-            elif SPOT_CALLS and (c + SPOT_SEED) % SPOT_CALLS == 0:
+                X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, n_steps, self.V)
+                i = self._spot_check_indices(X_scaled, c)
+            else:
                 gen = torch.Generator().manual_seed(SPOT_SEED + c)
                 i = torch.randperm(B, generator=gen)[:SPOT_SEQS].to(X_raw.device)
         if i is not None:
@@ -1206,10 +1206,25 @@ class PMCode:
         st = torch.cat([((prev << kS) | (us & (R - 1))) & self.maskL, tail], 1)
         return st, status
 
+    def _spot_eligible_cached(self, device: torch.device) -> bool:
+        if self.kernel == "generic":
+            return False
+        key = (device.type, device.index, self.kernel)
+        cache = getattr(self, "_spot_ok_cache", None)
+        if cache is None:
+            cache = {}
+            self._spot_ok_cache = cache
+        res = cache.get(key)
+        if res is not None:
+            return res
+        ok = self.kernel_plan() != self._reference().kernel_plan()
+        if ok and self.is_fitq2 and device.type == "cuda" and max_smem_optin(device) < FITQ2_REF_SMEM_BYTES:
+            ok = False
+        cache[key] = ok
+        return ok
+
     def _spot_check_indices(self, X, call_n: int):
-        if self.kernel == "generic" or self.kernel_plan() == self._reference().kernel_plan():
-            return None
-        if self.is_fitq2 and X.is_cuda and max_smem_optin(X.device) < FITQ2_REF_SMEM_BYTES:
+        if not self._spot_eligible_cached(X.device):
             return None
         if SPOT_RULE == "seqhash":
             if SPOT_EVERY:
@@ -1333,6 +1348,8 @@ class PMCode:
                     ref = copy.copy(self)
                     ref.kernel = "generic"
                     ref.stats = dict(self.stats)
+                    ref._spot_ok_cache = {}
+                    ref._fitq2_smem_ok_cache = {}
                     ref._ref = ref
                     self._ref = ref
         return ref
@@ -1371,14 +1388,21 @@ class PMCode:
                 )
             elif X.is_cuda:
                 ext_name = self._fitq2_fused_ext(K_eff, n) or "fitq2_enc"
-                if ext_name == "fitq2_enc":
-                    _check_fitq2_ref_smem(X.device, self.name)
-                elif max_smem_optin(X.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
-                    raise RuntimeError(
-                        f"{self.name}: compact fused FITQ 2.0-dev encoder ({ext_name}) requires up to "
-                        f"{FITQ2_FUSED_MAX_SMEM_BYTES} B dynamic shared memory, exceeding device limit "
-                        f"({max_smem_optin(X.device)} B)"
-                    )
+                smem_cache = getattr(self, "_fitq2_smem_ok_cache", None)
+                if smem_cache is None:
+                    smem_cache = {}
+                    self._fitq2_smem_ok_cache = smem_cache
+                smem_key = (X.device.index, ext_name)
+                if not smem_cache.get(smem_key):
+                    if ext_name == "fitq2_enc":
+                        _check_fitq2_ref_smem(X.device, self.name)
+                    elif max_smem_optin(X.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
+                        raise RuntimeError(
+                            f"{self.name}: compact fused FITQ 2.0-dev encoder ({ext_name}) requires up to "
+                            f"{FITQ2_FUSED_MAX_SMEM_BYTES} B dynamic shared memory, exceeding device limit "
+                            f"({max_smem_optin(X.device)} B)"
+                        )
+                    smem_cache[smem_key] = True
                 st, status = load(ext_name).encode_tiles(
                     X.float().contiguous(),
                     int(K_eff),

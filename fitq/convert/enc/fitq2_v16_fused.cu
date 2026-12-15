@@ -2275,6 +2275,7 @@ __device__ __noinline__ void select_beam_v16() {
         const uint32_t r_max = __reduce_max_sync(V16_FULL, l_max);
         if (v16_elect_one()) v16_smem_red_max_u32(&F->umax_sel, r_max);
     }
+    if (tid == 0) { F->anc_min = 0xFFFFFFFFu; F->anc_max = 0u; }
     __syncthreads();
 
     const int n_out = all ? cnt : K;
@@ -2316,16 +2317,14 @@ __device__ __noinline__ void select_beam_v16() {
     }
 
     if (anc_mode == 2 || anc_mode == 3) {
-        if (tid == 0) { F->anc_min = 0xFFFFFFFFu; F->anc_max = 0u; }
-        __syncthreads();
         const uint32_t w_amin = __reduce_min_sync(V16_FULL, a_min);
         const uint32_t w_amax = __reduce_max_sync(V16_FULL, a_max);
         if (v16_elect_one() && w_amax >= w_amin) {
             v16_smem_red_min_u32(&F->anc_min, w_amin);
             v16_smem_red_max_u32(&F->anc_max, w_amax);
         }
+        __syncthreads();
     }
-    __syncthreads();
 
     if (tid == 0) {
         F->Kcur = n_out;
@@ -2518,6 +2517,9 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
     }
     __syncthreads();
 
+    uint32_t* const st_rev_s = reinterpret_cast<uint32_t*>(g_v16_smem + L::o_scratch);
+    float* const step_e = reinterpret_cast<float*>(st_rev_s + 64);
+
     if (tid == 0) {
         int j = F->besti;
         if (F->ub >= 0x7F800000u || j < 0) {
@@ -2538,53 +2540,60 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
                 j = (int)(entry >> L::KS_C);
             }
 
-            uint32_t st_rev[MAX_NSTEPS];
             uint32_t g = ge;
             for (int t = 0; t < nsteps; ++t) {
                 const uint32_t s = (g << L::KS_C) | (uint32_t)syms[t];
-                st_rev[t] = s;
+                st_rev_s[t] = s;
                 g = s & L::MASK_G;
-            }
-
-            const int b = F->tile_b;
-            if (io.n_starts == 1) {
-                int64_t* const dst = io.states_out + (size_t)b * (size_t)nsteps;
-                for (int t = 0; t < nsteps; ++t) {
-                    int tx = t + roll0;
-                    if (tx >= nsteps) tx -= nsteps;
-                    dst[tx] = (int64_t)(uint64_t)st_rev[t];
-                }
-                io.status_out[b] = 0;
-            } else {
-                // Exact double MSE in rolled t = 0..nsteps-1, v = 0..15 order (bit-identical to fitq2_viterbi.cu)
-                double se = 0.0;
-                const int task_idx = b * io.n_starts + F->start_idx;
-                uint32_t* const dst = io.cand_st + (size_t)task_idx * (size_t)nsteps;
-                for (int t = 0; t < nsteps; ++t) {
-                    int tx = t + roll0;
-                    if (tx >= nsteps) tx -= nsteps;
-                    const int ph = tx & 3;
-                    const uint32_t A = st_rev[t] * D_K0[ph];
-                    const uint32_t S = IS_TERN ? (A - ((A >> 1) & 0x55555555u)) : A;
-                    for (int q = 0; q < 4; ++q) {
-                        const uint32_t cw = (S >> (2 * q)) & 0x03030303u;
-                        for (int e = 0; e < 4; ++e) {
-                            const int v = 4 * q + e;
-                            const int cv = (int)((cw >> (8 * e)) & 0xFFu);
-                            const float xv = F->x_tile[16 * tx + v];
-                            const float qv = (float)(cfg.sc * cv);
-                            const float d = xv - (qv - cfg.centre) * cfg.unit;
-                            se += (double)(d * d);
-                        }
-                    }
-                    dst[tx] = st_rev[t];
-                }
-                io.cand_mse[task_idx] = (float)(se / (double)(nsteps * 16));
-                io.cand_stat[task_idx] = 0;
             }
         }
     }
     __syncthreads();
+    if (!F->tile_ok) return;
+
+    const int b = F->tile_b;
+    if (io.n_starts == 1) {
+        int64_t* const dst = io.states_out + (size_t)b * (size_t)nsteps;
+        if (tid < nsteps) {
+            int tx = tid + roll0;
+            if (tx >= nsteps) tx -= nsteps;
+            dst[tx] = (int64_t)(uint64_t)st_rev_s[tid];
+        }
+        if (tid == 0) io.status_out[b] = 0;
+        __syncthreads();
+    } else {
+        const int task_idx = b * io.n_starts + F->start_idx;
+        uint32_t* const dst = io.cand_st + (size_t)task_idx * (size_t)nsteps;
+        const int n_vals = nsteps * 16;
+        for (int idx = tid; idx < n_vals; idx += NT) {
+            const int t = idx >> 4;
+            const int v = idx & 15;
+            int tx = t + roll0;
+            if (tx >= nsteps) tx -= nsteps;
+            const int ph = tx & 3;
+            const uint32_t stv = st_rev_s[t];
+            if (v == 0) dst[tx] = stv;
+            const uint32_t A = stv * D_K0[ph];
+            const uint32_t S = IS_TERN ? (A - ((A >> 1) & 0x55555555u)) : A;
+            const int q = v >> 2;
+            const int e = v & 3;
+            const uint32_t cw = (S >> (2 * q)) & 0x03030303u;
+            const int cv = (int)((cw >> (8 * e)) & 0xFFu);
+            const float xv = __ldg(&F->x_tile[16 * tx + v]);
+            const float qv = (float)(cfg.sc * cv);
+            const float d = xv - (qv - cfg.centre) * cfg.unit;
+            step_e[idx] = d * d;
+        }
+        __syncthreads();
+        if (tid == 0) {
+            // Exact double MSE in rolled t = 0..nsteps-1, v = 0..15 order (bit-identical to fitq2_viterbi.cu)
+            double se = 0.0;
+            for (int i = 0; i < n_vals; ++i) se += (double)step_e[i];
+            io.cand_mse[task_idx] = (float)(se / (double)n_vals);
+            io.cand_stat[task_idx] = 0;
+        }
+        __syncthreads();
+    }
 }
 
 // --- Pass 1 final-step direct min (skips dedup + select_beam + pass1_pick_best!) ---
@@ -3625,6 +3634,25 @@ std::mutex g_v16_mu;
 std::map<std::pair<int, uintptr_t>, V16Workspace> g_v16_ws;
 std::map<int, int> g_v16_sm_count;
 std::map<int, bool> g_v16_fb_configured;
+std::map<std::pair<int, const void*>, int> g_v16_blks_per_sm;
+
+int get_v16_blks_per_sm(int dev, const void* kptr, int smem_bytes, int fallback_blks) {
+    std::lock_guard<std::mutex> lk(g_v16_mu);
+    auto it = g_v16_blks_per_sm.find({dev, kptr});
+    if (it != g_v16_blks_per_sm.end()) return it->second;
+    int bpsm = 0;
+#ifdef __HIP_PLATFORM_AMD__
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, smem_bytes) != hipSuccess || bpsm < 1) {
+        bpsm = fallback_blks;
+    }
+#else
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, smem_bytes) != cudaSuccess || bpsm < 1) {
+        bpsm = fallback_blks;
+    }
+#endif
+    g_v16_blks_per_sm[{dev, kptr}] = bpsm;
+    return bpsm;
+}
 
 int get_sm_count_and_init(int dev) {
     std::lock_guard<std::mutex> lk(g_v16_mu);
@@ -3708,6 +3736,8 @@ __global__ void fitq2_v16_ldlq_decode_unscale_diff_kern(
     const float* __restrict__ s_row,
     float* __restrict__ out_dec,
     float* __restrict__ diff_out,
+    const int* __restrict__ stat_in,
+    int* __restrict__ status_acc,
     int64_t B,
     int mode,
     int sc,
@@ -3718,6 +3748,10 @@ __global__ void fitq2_v16_ldlq_decode_unscale_diff_kern(
     const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * 16) return;
     const int64_t r = idx;  // b * 16 + t
+    if ((idx & 15) == 0 && status_acc != nullptr) {
+        const int st = stat_in[idx >> 4];
+        if (st != 0) atomicOr(status_acc, (st == -999999) ? 1 : 2);
+    }
     const int ph = (int)(idx & 3);
     const float sr = s_row[r];
     const uint32_t sv = (uint32_t)((uint64_t)states[idx] & 0xFFFFFFFFull);
@@ -3791,7 +3825,16 @@ void encode_tiles_core(
     const bool use_fast = fast_lin || fast_tern;
 
     const int64_t n_tasks = B * n_starts;
-    const int blks_per_sm = 2;
+    int blks_per_sm = 2;
+    if (fast_lin) {
+        blks_per_sm = get_v16_blks_per_sm(
+            dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<2048, false, 2>),
+            LayV16<2048, false>::total, 2);
+    } else if (fast_tern) {
+        blks_per_sm = get_v16_blks_per_sm(
+            dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 2>),
+            LayV16<512, true>::total, 2);
+    }
     const int max_grid = n_sms * blks_per_sm;
     const int grid_fast = (int)std::min<int64_t>(n_tasks, max_grid);
     const int persistent = (n_tasks > grid_fast) ? 1 : 0;
@@ -4037,17 +4080,16 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
         f_bits, sc, delta, max_c, centre, unit,
         best_states.data_ptr<int64_t>(), stat_write_p);
 
-    if (status_acc_p != nullptr) {
-        const int s_grid = (int)((B + 255) / 256);
-        fitq2_v16_status_acc_kern<<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, status_acc_p);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
     if (out_dec_p != nullptr || diff_out_p != nullptr) {
         const int d_grid = (int)((B * 16 + 255) / 256);
         fitq2_v16_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
             best_states.data_ptr<int64_t>(), X_use.data_ptr<float>(), sr.data_ptr<float>(),
-            out_dec_p, diff_out_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
+            out_dec_p, diff_out_p, stat_write_p, status_acc_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
             x_row_stride, dec_row_stride);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else if (status_acc_p != nullptr) {
+        const int s_grid = (int)((B + 255) / 256);
+        fitq2_v16_status_acc_kern<<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, status_acc_p);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {best_states, status_ret};

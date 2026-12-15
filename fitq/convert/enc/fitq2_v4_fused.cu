@@ -385,6 +385,22 @@ __device__ __forceinline__ void sf_st_smem_u32(uint32_t off, uint32_t val) {
 #endif
 }
 
+__device__ __forceinline__ uint32_t sf_byte1(uint32_t x) {
+#ifdef __HIP_PLATFORM_AMD__
+  return (x >> 8) & 0xFFu;
+#else
+  return __byte_perm(x, 0u, 0x4441u);
+#endif
+}
+
+__device__ __forceinline__ uint32_t sf_byte2(uint32_t x) {
+#ifdef __HIP_PLATFORM_AMD__
+  return (x >> 16) & 0xFFu;
+#else
+  return __byte_perm(x, 0u, 0x4442u);
+#endif
+}
+
 __device__ __forceinline__ uint32_t sf_bfind_u32(uint32_t x) {
 #ifdef __HIP_PLATFORM_AMD__
   return (x == 0u) ? 0xFFFFFFFFu : (uint32_t)(31 - __clz(x));
@@ -593,45 +609,47 @@ __device__ __forceinline__ int sf_dp4a_eval(
     uint32_t r0, uint32_t r1,
     uint32_t p0, uint32_t p1, uint32_t p2, int neg_thr) {
   const uint32_t c = sf_coarse_from_ab<QMODE>(r0, r1);
-  const uint32_t w = (QMODE == 1) ? (c << 2) : (c << 1);
-  uint32_t err_b;
-  if constexpr (SCREEN == SCR_UNI) {
-    // p0 = bias_minus_q = 0x80808080 - q_pack
-    err_b = (w + p0) ^ 0x80808080u;
-  } else if constexpr (SCREEN == SCR_BIMOD) {
-    // p0 = bias_minus_q, p1 = bias_minus_r
-    const uint32_t u = w + p0;
-    const uint32_t sb = (~u) & 0x80808080u;
-    const uint32_t s1 = sb >> 7;
-    const uint32_t m_lo = sb - s1;
-    const uint32_t dm = (u & 0x7F7F7F7Fu) ^ m_lo;
-    err_b = (dm + s1 + p1) ^ 0x80808080u;
-  } else if constexpr (SCREEN == SCR_INTV) {
-    // p0 = bias_minus_hi = 0x80808080 - hi_pack, p1 = bias_plus_lo = 0x80808080 + lo_pack
-    const uint32_t a = w + p0;
-    const uint32_t b = p1 - w;
-    const uint32_t ap = a & 0x80808080u;
-    const uint32_t bp = b & 0x80808080u;
-    const uint32_t am = ap - (ap >> 7);
-    const uint32_t bm = bp - (bp >> 7);
-    err_b = (a & am) | (b & bm);
+  if constexpr (SCREEN == SCR_UNI && QMODE >= 2) {
+    // 2-IDP exact screen (S=2): (2*c - q)^2 = 4*(c.c + c.(-q)) + q.q; p0 = pack(-q)
+    return sf_dp4a_s8(c, p0, sf_dp4a_s8(c, c, neg_thr));
   } else {
-    // SCR_MOD4: p0 = bias_minus_hi, p1 = bias_plus_lo, p2 = off_q0
-    constexpr uint32_t PMASK = (QMODE == 1) ? 0x0F0F0F0Fu : 0x07070707u;
-    constexpr uint32_t PBIAS = (QMODE == 1) ? 0x78787878u : 0x7C7C7C7Cu;
-    const uint32_t a = w + p0;
-    const uint32_t b = p1 - w;
-    const uint32_t ap = a & 0x80808080u;
-    const uint32_t bp = b & 0x80808080u;
-    const uint32_t am = ap - (ap >> 7);
-    const uint32_t bm = bp - (bp >> 7);
-    const uint32_t out = (a & am) | (b & bm);
-    const uint32_t t = (w + p2) & PMASK;
-    const uint32_t per = (t + PBIAS) ^ 0x80808080u;
-    const uint32_t out_m8 = (ap | bp) | (am | bm);
-    err_b = (per & ~out_m8) | out;
+    const uint32_t w = (QMODE == 1) ? (c << 2) : (c << 1);
+    uint32_t err_b;
+    if constexpr (SCREEN == SCR_UNI) {
+      // QMODE==1 (S=4): p0 = 0x80808080 - q_pack
+      err_b = (w + p0) ^ 0x80808080u;
+    } else if constexpr (SCREEN == SCR_BIMOD) {
+      const uint32_t u = w + p0;
+      const uint32_t sb = (~u) & 0x80808080u;
+      const uint32_t s1 = sb >> 7;
+      const uint32_t m_lo = sb - s1;
+      const uint32_t dm = (u & 0x7F7F7F7Fu) ^ m_lo;
+      err_b = (dm + s1 + p1) ^ 0x80808080u;
+    } else if constexpr (SCREEN == SCR_INTV) {
+      const uint32_t a = w + p0;
+      const uint32_t b = p1 - w;
+      const uint32_t ap = a & 0x80808080u;
+      const uint32_t bp = b & 0x80808080u;
+      const uint32_t am = ap - (ap >> 7);
+      const uint32_t bm = bp - (bp >> 7);
+      err_b = (a & am) | (b & bm);
+    } else {
+      constexpr uint32_t PMASK = (QMODE == 1) ? 0x0F0F0F0Fu : 0x07070707u;
+      constexpr uint32_t PBIAS = (QMODE == 1) ? 0x78787878u : 0x7C7C7C7Cu;
+      const uint32_t a = w + p0;
+      const uint32_t b = p1 - w;
+      const uint32_t ap = a & 0x80808080u;
+      const uint32_t bp = b & 0x80808080u;
+      const uint32_t am = ap - (ap >> 7);
+      const uint32_t bm = bp - (bp >> 7);
+      const uint32_t out = (a & am) | (b & bm);
+      const uint32_t t = (w + p2) & PMASK;
+      const uint32_t per = (t + PBIAS) ^ 0x80808080u;
+      const uint32_t out_m8 = (ap | bp) | (am | bm);
+      err_b = (per & ~out_m8) | out;
+    }
+    return sf_dp4a_s8(err_b, err_b, neg_thr);
   }
-  return sf_dp4a_s8(err_b, err_b, neg_thr);
 }
 
 // -----------------------------------------------------------------------------
@@ -769,11 +787,13 @@ struct LayV4 {
 
   // Eval / Prepare transient (starts at o_after_ro)
   static constexpr int o_qlow     = o_after_ro;                                   // 8 * 96 * 4 = 3072 B
+  static constexpr int o_q_e0     = o_qlow + NW * Q_PER_WARP * 4;                 //  272 B (u8[256] + 16 B pad)
+  static constexpr int o_qerr     = o_q_e0 + 272;                                 //  256 B (u8[4][64] -> 16 banks, 0 conflicts!)
   static constexpr int o_pred_H   = o_qlow;                                       //  640 B (i32[160])
   static constexpr int o_c0_off   = o_pred_H + 160 * 4;                           //  768 B (u32[192]: up to 4x48 or 64)
   static constexpr int o_conv_buf = o_c0_off + 192 * 4;                           //  768 B (6x32 f32)
   static_assert(o_conv_buf + 768 <= o_qlow + NW * Q_PER_WARP * 4, "prep scratch must fit in qlow");
-  static_assert(o_qlow + NW * Q_PER_WARP * 4 <= o_after_ro + HT_N * 8, "qlow must fit in overlay");
+  static_assert(o_qerr + 256 <= o_after_ro + HT_N * 8, "eval scratch (qlow+q_e0+qerr) must fit in overlay");
 
   // Pure-SMEM hash table (preserves e0s/ro_sc/ro)
   static constexpr int o_ht_u     = o_after_ro;                                   // 4 * HT_N B
@@ -803,6 +823,8 @@ struct LayV4 {
   static __device__ __forceinline__ RoScT* ro_sc() { return reinterpret_cast<RoScT*>(g_v4_smem + o_ro_sc); }
   static __device__ __forceinline__ uint8_t* ro() { return reinterpret_cast<uint8_t*>(g_v4_smem + o_ro); }
   static __device__ __forceinline__ uint32_t* qlow_base() { return reinterpret_cast<uint32_t*>(g_v4_smem + o_qlow); }
+  static __device__ __forceinline__ uint8_t* q_e0() { return reinterpret_cast<uint8_t*>(g_v4_smem + o_q_e0); }
+  static __device__ __forceinline__ uint8_t* qerr() { return reinterpret_cast<uint8_t*>(g_v4_smem + o_qerr); }
   static __device__ __forceinline__ int* pred_H() { return reinterpret_cast<int*>(g_v4_smem + o_pred_H); }
   static __device__ __forceinline__ uint32_t* c0_off() { return reinterpret_cast<uint32_t*>(g_v4_smem + o_c0_off); }
   static __device__ __forceinline__ float* conv_buf() { return reinterpret_cast<float*>(g_v4_smem + o_conv_buf); }
@@ -829,7 +851,9 @@ __device__ __forceinline__ float sf_compute_dp_slack_1lane(
   constexpr int P = (QMODE == 1) ? 16 : 8;
   constexpr int HALFP = P >> 1;
   const float e_lim_v = __fsub_ru(dTM_hi, e_other_rd);
-  const int av = (int)((F->dp_a_pack >> (8 * v)) & 0xFFu);
+  const int av = (SCREEN == SCR_UNI && QMODE >= 2)
+      ? (int)(int8_t)((F->dp_a_pack >> (8 * v)) & 0xFFu)
+      : (int)((F->dp_a_pack >> (8 * v)) & 0xFFu);
   const int bv = (int)((F->dp_b_pack >> (8 * v)) & 0xFFu);
   const int cv = (int)((F->dp_c_pack >> (8 * v)) & 0xFFu);
   float smax = -1e30f;
@@ -899,16 +923,28 @@ __device__ __forceinline__ void sf_compute_dp_slack_warp(FixedV4<QMODE>* const F
   }
 }
 
+template <int QMODE>
 __device__ __forceinline__ int sf_dp4a_neg_thr(
-    float T, float M, bool use_dp4a, float dp_A_mul, float dp_slack_sum) {
+    float T, float M, bool use_dp4a, float dp_A_mul, float dp_slack_sum, int sum_q2) {
+  if (!(M < T)) return 100000;
   if (!use_dp4a) return -100000;
-  if (dp_slack_sum < -1e20f) return 1;
+  if (dp_slack_sum < -1e20f) return 100000;
   const float lim = __fadd_ru(__fmul_ru(__fsub_ru(T, M), dp_A_mul), dp_slack_sum);
-  if (!(lim >= 0.0f)) return 1;
-  if (lim >= 99998.0f) return -100000;
-  int t = __float2int_ru(lim) + 1;
-  if (t > 100000) t = 100000;
-  return -t;
+  if (!(lim >= 0.0f)) return 100000;
+  if constexpr (QMODE >= 2) {
+    if (lim >= 200000.0f) return -100000;
+    const int thr = __float2int_ru(lim) + 1;
+    const int diff = thr - sum_q2;
+    const int t4 = (diff + 3) >> 2;
+    if (t4 < -50000) return 100000;
+    if (t4 > 50000) return -100000;
+    return -t4;
+  } else {
+    if (lim >= 99998.0f) return -100000;
+    int t = __float2int_ru(lim) + 1;
+    if (t > 100000) t = 100000;
+    return -t;
+  }
 }
 
 // -----------------------------------------------------------------------------
@@ -983,7 +1019,7 @@ __device__ __forceinline__ void sf_conv32_finish(
     }
     F->dp_done_T = done_T;
   }
-  if constexpr (RUN_SLACK) {
+  if constexpr (RUN_SLACK && SCREEN == SCR_UNI) {
     done_T = __shfl_sync(FULL, done_T, 0);
     if (done_T) {
       T_out = __shfl_sync(FULL, T_out, 0);
@@ -1144,7 +1180,9 @@ __device__ __noinline__ void prepare_v4(int t) {
 
   const bool all_fit = (Kcur * ns_step <= F->K);
   const bool do_pred = (!all_fit) && (Kcur > 1);
-  const float ptarget = (float)F->K * F->cur_tmul * F->rho / F->cal;
+  const bool is_p1_last = (!F->pass_is2 && t == nsteps - 1);
+  const float want_k = is_p1_last ? 16.0f : ((float)F->K * F->cur_tmul);
+  const float ptarget = want_k * F->rho / F->cal;
 
   if (do_pred && tid < 160) L::pred_H()[tid] = 0;
   if (tid < 16) F->p_cnt[tid] = 0;
@@ -1178,75 +1216,42 @@ __device__ __noinline__ void prepare_v4(int t) {
     F->tab_err[v][c] = be;
   }
 
-  // Static DP4A screen parameter packing (runs on tid == 255 in parallel with tab_err!)
-  if (tid == 255) {
-    const float eff_u = unit * (float)sc;
-    const bool ok = (eff_u > 1e-6f) && isfinite(x0) && isfinite(x1) && isfinite(x2) && isfinite(x3);
-    if (ok) {
-      const float inv_eu = 1.0f / eff_u;
-      const float xv[4] = {x0, x1, x2, x3};
-      uint32_t ap = 0u, bp = 0u, cp = 0u;
-      constexpr int P = (QMODE == 1) ? 16 : 8;
-      constexpr int HALFP = P >> 1;
-      const float span_c = (float)(delta * (nf - 1)) / (float)sc;
-      const float r_c = 0.5f * span_c;
-      const int r_int = (int)rintf((float)S * r_c);
-
-      #pragma unroll
-      for (int v = 0; v < 4; v++) {
-        const float hi_c = fmaf(xv[v], inv_eu, centre / (float)sc);
-        const float lo_c = hi_c - span_c;
-        const float mid_c = hi_c - r_c;
-        int av = 0, bv = 0, cv = 0;
-        if constexpr (SCREEN == SCR_UNI) {
-          av = (int)rintf(fminf(fmaxf((float)S * hi_c, 0.0f), (float)(S * CMAX)));
-        } else if constexpr (SCREEN == SCR_BIMOD) {
-          if (mid_c < 0.0f) {
-            av = (int)rintf(fminf(fmaxf((float)S * (mid_c + r_c), 0.0f), 127.0f));
-            bv = 0;
-          } else if (mid_c > (float)CMAX) {
-            av = (int)rintf(fminf(fmaxf((float)S * (mid_c - r_c), 0.0f), 127.0f));
-            bv = 0;
+  // Static DP4A screen parameter packing (only needed for SCR_UNI; non-UNI codes use exact q8 LUT!)
+  if constexpr (SCREEN == SCR_UNI) {
+    if (tid == 255) {
+      const float eff_u = unit * (float)sc;
+      const bool ok = (eff_u > 1e-6f) && isfinite(x0) && isfinite(x1) && isfinite(x2) && isfinite(x3);
+      if (ok) {
+        const float inv_eu = 1.0f / eff_u;
+        const float xv[4] = {x0, x1, x2, x3};
+        uint32_t ap = 0u, neg_qp = 0u;
+        int sum_q2 = 0;
+        #pragma unroll
+        for (int v = 0; v < 4; v++) {
+          const float hi_c = fmaf(xv[v], inv_eu, centre / (float)sc);
+          if constexpr (QMODE >= 2) {
+            const int av = (int)rintf(fminf(fmaxf((float)S * hi_c, -64.0f), (float)(S * CMAX)));
+            ap |= ((uint32_t)(uint8_t)(int8_t)av << (8 * v));
+            neg_qp |= ((uint32_t)(uint8_t)(int8_t)(-av) << (8 * v));
+            sum_q2 += av * av;
           } else {
-            av = (int)rintf(fminf(fmaxf((float)S * mid_c, 0.0f), 127.0f));
-            bv = r_int;
-          }
-        } else {
-          // SCR_INTV or SCR_MOD4: av = hi_i, bv = lo_i in [0, S*CMAX]
-          av = (int)rintf(fminf(fmaxf((float)S * hi_c, 0.0f), (float)(S * CMAX)));
-          bv = (int)rintf(fminf(fmaxf((float)S * lo_c, 0.0f), (float)(S * CMAX)));
-          if (bv > av) bv = av;
-          if constexpr (SCREEN == SCR_MOD4) {
-            const int q0v = ((int)rintf((float)S * fminf(fmaxf(hi_c, -1000.0f), 1000.0f))) & (P - 1);
-            cv = (P + HALFP - q0v) & (P - 1);
+            const int av = (int)rintf(fminf(fmaxf((float)S * hi_c, 0.0f), (float)(S * CMAX)));
+            ap |= ((uint32_t)av << (8 * v));
           }
         }
-        ap |= ((uint32_t)av << (8 * v));
-        bp |= ((uint32_t)bv << (8 * v));
-        cp |= ((uint32_t)cv << (8 * v));
-      }
-      const float A = ((float)(S * S) / (eff_u * eff_u)) * 1.0005f;
-      F->dp_a_pack = ap;
-      F->dp_b_pack = bp;
-      F->dp_c_pack = cp;
-      if constexpr (SCREEN == SCR_UNI) {
-        F->dp_p0 = 0x80808080u - ap;
-        F->dp_p1 = 0u;
+        const float A = ((float)(S * S) / (eff_u * eff_u)) * 1.0005f;
+        F->dp_a_pack = ap;
+        F->dp_b_pack = 0u;
+        F->dp_c_pack = 0u;
+        F->dp_p0 = (QMODE >= 2) ? neg_qp : (0x80808080u - ap);
+        F->dp_p1 = (QMODE >= 2) ? (uint32_t)sum_q2 : 0u;
         F->dp_p2 = 0u;
-      } else if constexpr (SCREEN == SCR_BIMOD) {
-        F->dp_p0 = 0x80808080u - ap;
-        F->dp_p1 = 0x80808080u - bp;
-        F->dp_p2 = 0u;
+        F->dp_A = A;
+        F->dp_A_mul = __fmul_ru(A, 1.00001f);
+        F->dp4a_ok = 1;
       } else {
-        F->dp_p0 = 0x80808080u - ap;  // bias_minus_hi
-        F->dp_p1 = 0x80808080u + bp;  // bias_plus_lo
-        F->dp_p2 = cp;                // off_q0 (SCR_MOD4)
+        F->dp4a_ok = 0;
       }
-      F->dp_A = A;
-      F->dp_A_mul = __fmul_ru(A, 1.00001f);
-      F->dp4a_ok = 1;
-    } else {
-      F->dp4a_ok = 0;
     }
   }
   __syncthreads();  // Sync 1
@@ -1549,26 +1554,28 @@ __device__ __noinline__ void prepare_v4(int t) {
       const float q_tot = (acc3 + cbuf[3 * 32 + lane]) + (cbuf[4 * 32 + lane] + cbuf[5 * 32 + lane]);
       sf_conv32_finish<QMODE, SCREEN, false>(F, q_tot, ptarget, D0, 0, lane, true);
     }
-    __syncthreads();
-    if (F->dp_done_T) {
-      const float T_out = F->T;
-      if (F->dp4a_ok && (T_out < 1e12f)) {
-        if (wid >= 4) {
-          const float dTM_hi = __fmul_ru(__fsub_ru(T_out, F->Mmin), 1.00001f);
-          const float smax = sf_compute_dp_slack_1lane<QMODE, SCREEN>(
-              F, gw, dTM_hi, F->emin_other_rd[gw], F->dp_A, lane);
-          if (lane == 0) F->dp_slack_v[gw] = smax;
+    if constexpr (SCREEN == SCR_UNI) {
+      __syncthreads();
+      if (F->dp_done_T) {
+        const float T_out = F->T;
+        if (F->dp4a_ok && (T_out < 1e12f)) {
+          if (wid >= 4) {
+            const float dTM_hi = __fmul_ru(__fsub_ru(T_out, F->Mmin), 1.00001f);
+            const float smax = sf_compute_dp_slack_1lane<QMODE, SCREEN>(
+                F, gw, dTM_hi, F->emin_other_rd[gw], F->dp_A, lane);
+            if (lane == 0) F->dp_slack_v[gw] = smax;
+          }
+          __syncthreads();
+          if (wid == 4 && lane == 0) {
+            const float s0 = F->dp_slack_v[0], s1 = F->dp_slack_v[1];
+            const float s2 = F->dp_slack_v[2], s3 = F->dp_slack_v[3];
+            F->dp_slack_sum = (s0 < -1e20f || s1 < -1e20f || s2 < -1e20f || s3 < -1e20f)
+                ? -1e30f : __fadd_ru(__fadd_ru(__fadd_ru(s0, s1), s2), s3);
+            F->dp_use = 1;
+          }
+        } else if (wid == 4 && lane == 0) {
+          F->dp_use = 0;
         }
-        __syncthreads();
-        if (wid == 4 && lane == 0) {
-          const float s0 = F->dp_slack_v[0], s1 = F->dp_slack_v[1];
-          const float s2 = F->dp_slack_v[2], s3 = F->dp_slack_v[3];
-          F->dp_slack_sum = (s0 < -1e20f || s1 < -1e20f || s2 < -1e20f || s3 < -1e20f)
-              ? -1e30f : __fadd_ru(__fadd_ru(__fadd_ru(s0, s1), s2), s3);
-          F->dp_use = 1;
-        }
-      } else if (wid == 4 && lane == 0) {
-        F->dp_use = 0;
       }
     }
   } else if (wid == 4 && lane == 0) {
@@ -1633,24 +1640,26 @@ __device__ __noinline__ void prepare_v4(int t) {
         const float q_tot = (acc3 + cbuf[3 * 32 + lane]) + (cbuf[4 * 32 + lane] + cbuf[5 * 32 + lane]);
         sf_conv32_finish<QMODE, SCREEN, false>(F, q_tot, ptarget, D0, 0, lane, true);
       }
-      asm volatile("barrier.sync 2, 128;" ::: "memory");
-      if (F->dp_done_T) {
-        const float T_out = F->T;
-        if (F->dp4a_ok && (T_out < 1e12f)) {
-          const float dTM_hi = __fmul_ru(__fsub_ru(T_out, F->Mmin), 1.00001f);
-          const float smax = sf_compute_dp_slack_1lane<QMODE, SCREEN>(
-              F, gw, dTM_hi, F->emin_other_rd[gw], F->dp_A, lane);
-          if (lane == 0) F->dp_slack_v[gw] = smax;
-          asm volatile("barrier.sync 2, 128;" ::: "memory");
-          if (gw == 0 && lane == 0) {
-            const float s0 = F->dp_slack_v[0], s1 = F->dp_slack_v[1];
-            const float s2 = F->dp_slack_v[2], s3 = F->dp_slack_v[3];
-            F->dp_slack_sum = (s0 < -1e20f || s1 < -1e20f || s2 < -1e20f || s3 < -1e20f)
-                ? -1e30f : __fadd_ru(__fadd_ru(__fadd_ru(s0, s1), s2), s3);
-            F->dp_use = 1;
+      if constexpr (SCREEN == SCR_UNI) {
+        asm volatile("barrier.sync 2, 128;" ::: "memory");
+        if (F->dp_done_T) {
+          const float T_out = F->T;
+          if (F->dp4a_ok && (T_out < 1e12f)) {
+            const float dTM_hi = __fmul_ru(__fsub_ru(T_out, F->Mmin), 1.00001f);
+            const float smax = sf_compute_dp_slack_1lane<QMODE, SCREEN>(
+                F, gw, dTM_hi, F->emin_other_rd[gw], F->dp_A, lane);
+            if (lane == 0) F->dp_slack_v[gw] = smax;
+            asm volatile("barrier.sync 2, 128;" ::: "memory");
+            if (gw == 0 && lane == 0) {
+              const float s0 = F->dp_slack_v[0], s1 = F->dp_slack_v[1];
+              const float s2 = F->dp_slack_v[2], s3 = F->dp_slack_v[3];
+              F->dp_slack_sum = (s0 < -1e20f || s1 < -1e20f || s2 < -1e20f || s3 < -1e20f)
+                  ? -1e30f : __fadd_ru(__fadd_ru(__fadd_ru(s0, s1), s2), s3);
+              F->dp_use = 1;
+            }
+          } else if (gw == 0 && lane == 0) {
+            F->dp_use = 0;
           }
-        } else if (gw == 0 && lane == 0) {
-          F->dp_use = 0;
         }
       }
     } else if (wid == 4 && lane == 0) {
@@ -1816,17 +1825,61 @@ __device__ __noinline__ void eval_hits_v4() {
       sf_smem_red_max_u32(&F->umax, r_max);
     }
     __syncthreads();
-    if (tid == 0) { F->nraw = F->cnt; F->p_ovf = 0; F->p_large = 0; }
+    if (tid == 0) { F->nraw = F->cnt; F->p_ovf = 0; F->p_large = 0; F->raw_cap_on = 0; }
     __syncthreads();
     return;
+  }
+
+  constexpr bool USE_Q8 = (SCREEN != SCR_UNI);
+  float q8_scale = 0.0f;
+  float T_hi = QINF;
+  float em_sum_rd = 0.0f;
+  bool use_q8 = false;
+  if constexpr (USE_Q8) {
+    em_sum_rd = __fadd_rd(__fadd_rd(__fadd_rd(F->emin[0], F->emin[1]), F->emin[2]), F->emin[3]);
+    const float base_rd = __fadd_rd(F->Mmin, em_sum_rd);
+    T_hi = __fmul_ru(T, 1.00001f);
+    const float span = __fsub_ru(T_hi, base_rd);
+    if (T < 1e12f && span > 1e-30f && isfinite(span)) {
+      q8_scale = __fdiv_rd(240.0f, span);
+      use_q8 = isfinite(q8_scale) && (q8_scale > 0.0f);
+    }
+    if (use_q8) {
+      const float e0 = L::e0s()[tid];
+      uint8_t qe = 255u;
+      if (e0 < QINF) {
+        const float sv = __fmul_rd(__fsub_rd(e0, F->emin[0]), q8_scale);
+        qe = (uint8_t)(!(sv > 0.0f) ? 0 : ((sv >= 255.0f) ? 255 : __float2int_rd(sv)));
+      }
+      L::q_e0()[tid] = qe;
+      if (tid < 192) {
+        const int v = 1 + (tid >> 6);
+        const int c = tid & 63;
+        uint8_t qv = 255u;
+        if (c <= L::CMAX) {
+          const float ev = F->tab_err[v][c];
+          const float sv = __fmul_rd(__fsub_rd(ev, F->emin[v]), q8_scale);
+          qv = (uint8_t)(!(sv > 0.0f) ? 0 : ((sv >= 255.0f) ? 255 : __float2int_rd(sv)));
+        }
+        L::qerr()[v * 64 + c] = qv;
+      }
+    } else {
+      L::q_e0()[tid] = 0u;
+      L::qerr()[tid] = 0u;
+    }
+    __syncthreads();
   }
 
   const unsigned lt = sf_lanemask_lt();
   const uint32_t dp_p0 = F->dp_p0, dp_p1 = F->dp_p1, dp_p2 = F->dp_p2;
   const float em1 = F->emin[1], em2 = F->emin[2], em3 = F->emin[3];
-  const bool use_dp4a = (F->dp_use != 0) && (F->dp4a_ok != 0) && (T < 1e12f);
+  const bool use_dp4a = (!USE_Q8) && (F->dp_use != 0) && (F->dp4a_ok != 0) && (T < 1e12f);
   const float dp_A_mul = F->dp_A_mul;
   const float dp_slack_sum = F->dp_slack_sum;
+  const uint8_t* const qerr1 = L::qerr() + 64;
+  const uint8_t* const qerr2 = L::qerr() + 128;
+  const uint8_t* const qerr3 = L::qerr() + 192;
+  const uint32_t* const q_e0_u32 = reinterpret_cast<const uint32_t*>(L::q_e0());
   const uint32_t ro_sc_off = sf_smem_off(L::ro_sc());
   uint32_t q0_off = sf_smem_off(L::qlow_base() + wid * L::Q_PER_WARP);
 #ifndef __HIP_PLATFORM_AMD__
@@ -1839,36 +1892,71 @@ __device__ __noinline__ void eval_hits_v4() {
   const int ns_p = (NSP > 0 && nw_tot > NSP) ? NSP : ((NSP > 0) ? nw_tot : 0);
   const int n_tasks = nw_tot + ns_p;
 
-  auto score4_q2 = [&](uint4 sc, uint32_t hi0, int neg_thr, uint32_t& hmask) __attribute__((always_inline)) {
-    const int s0 = sf_dp4a_eval<1, SCREEN>(sc.x + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s1 = sf_dp4a_eval<1, SCREEN>(sc.y + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s2 = sf_dp4a_eval<1, SCREEN>(sc.z + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s3 = sf_dp4a_eval<1, SCREEN>(sc.w + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+  auto q8_eval = [&](uint32_t r0, uint32_t r1, int q0_neg) __attribute__((always_inline)) -> int {
+    const uint32_t c = sf_coarse_from_ab<QMODE>(r0, r1);
+    return (int)qerr1[sf_byte1(c)] + (int)qerr2[sf_byte2(c)] + (int)qerr3[c >> 24] + q0_neg;
+  };
+
+  auto score4_q2 = [&](uint4 sc, uint32_t hi0, int neg_thr, uint32_t qe4, uint32_t& hmask) __attribute__((always_inline)) {
+    int s0, s1, s2, s3;
+    if constexpr (USE_Q8) {
+      s0 = q8_eval(sc.x + hi0, 0u, neg_thr + (int)(qe4 & 0xFFu));
+      s1 = q8_eval(sc.y + hi0, 0u, neg_thr + (int)sf_byte1(qe4));
+      s2 = q8_eval(sc.z + hi0, 0u, neg_thr + (int)sf_byte2(qe4));
+      s3 = q8_eval(sc.w + hi0, 0u, neg_thr + (int)(qe4 >> 24));
+    } else {
+      s0 = sf_dp4a_eval<1, SCR_UNI>(sc.x + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s1 = sf_dp4a_eval<1, SCR_UNI>(sc.y + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s2 = sf_dp4a_eval<1, SCR_UNI>(sc.z + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s3 = sf_dp4a_eval<1, SCR_UNI>(sc.w + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+    }
     hmask = __funnelshift_l((uint32_t)s0, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s1, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s2, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s3, hmask, 1);
   };
 
-  auto score4_q34 = [&](uint4 sc01, uint4 sc23, uint32_t hi0, uint32_t hi1, int neg_thr, uint32_t& hmask) __attribute__((always_inline)) {
-    const int s0 = sf_dp4a_eval<QMODE, SCREEN>(sc01.x + hi0, sc01.y + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s1 = sf_dp4a_eval<QMODE, SCREEN>(sc01.z + hi0, sc01.w + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s2 = sf_dp4a_eval<QMODE, SCREEN>(sc23.x + hi0, sc23.y + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s3 = sf_dp4a_eval<QMODE, SCREEN>(sc23.z + hi0, sc23.w + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
+  auto score4_q34 = [&](uint4 sc01, uint4 sc23, uint32_t hi0, uint32_t hi1, int neg_thr, uint32_t qe4, uint32_t& hmask) __attribute__((always_inline)) {
+    int s0, s1, s2, s3;
+    if constexpr (USE_Q8) {
+      s0 = q8_eval(sc01.x + hi0, sc01.y + hi1, neg_thr + (int)(qe4 & 0xFFu));
+      s1 = q8_eval(sc01.z + hi0, sc01.w + hi1, neg_thr + (int)sf_byte1(qe4));
+      s2 = q8_eval(sc23.x + hi0, sc23.y + hi1, neg_thr + (int)sf_byte2(qe4));
+      s3 = q8_eval(sc23.z + hi0, sc23.w + hi1, neg_thr + (int)(qe4 >> 24));
+    } else {
+      s0 = sf_dp4a_eval<QMODE, SCR_UNI>(sc01.x + hi0, sc01.y + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
+      s1 = sf_dp4a_eval<QMODE, SCR_UNI>(sc01.z + hi0, sc01.w + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
+      s2 = sf_dp4a_eval<QMODE, SCR_UNI>(sc23.x + hi0, sc23.y + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
+      s3 = sf_dp4a_eval<QMODE, SCR_UNI>(sc23.z + hi0, sc23.w + hi1, dp_p0, dp_p1, dp_p2, neg_thr);
+    }
     hmask = __funnelshift_l((uint32_t)s0, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s1, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s2, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s3, hmask, 1);
   };
 
-  auto score4_k10 = [&](uint32_t sc0, uint32_t sc1,
-                        uint32_t h00, uint32_t h10, uint32_t h01, uint32_t h11,
-                        uint32_t h02, uint32_t h12, uint32_t h03, uint32_t h13,
-                        int neg_thr, uint32_t& hmask) __attribute__((always_inline)) {
-    const int s0 = sf_dp4a_eval<QMODE, SCREEN>(sc0 + h00, sc1 + h10, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s1 = sf_dp4a_eval<QMODE, SCREEN>(sc0 + h01, sc1 + h11, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s2 = sf_dp4a_eval<QMODE, SCREEN>(sc0 + h02, sc1 + h12, dp_p0, dp_p1, dp_p2, neg_thr);
-    const int s3 = sf_dp4a_eval<QMODE, SCREEN>(sc0 + h03, sc1 + h13, dp_p0, dp_p1, dp_p2, neg_thr);
+  auto score4_k10 = [&](uint32_t sc0, uint32_t sc1, uint32_t hi0, uint32_t hi1,
+                        int q0_neg, uint32_t& hmask) __attribute__((always_inline)) {
+    uint32_t r0 = sc0 + hi0;
+    uint32_t r1 = sc1 + hi1;
+    int s0, s1, s2, s3;
+    if constexpr (USE_Q8) {
+      s0 = q8_eval(r0, r1, q0_neg);
+      r0 += K0p8; r1 += K1p8;
+      s1 = q8_eval(r0, r1, q0_neg);
+      r0 += K0p8; r1 += K1p8;
+      s2 = q8_eval(r0, r1, q0_neg);
+      r0 += K0p8; r1 += K1p8;
+      s3 = q8_eval(r0, r1, q0_neg);
+    } else {
+      s0 = sf_dp4a_eval<QMODE, SCR_UNI>(r0, r1, dp_p0, dp_p1, dp_p2, q0_neg);
+      r0 += K0p8; r1 += K1p8;
+      s1 = sf_dp4a_eval<QMODE, SCR_UNI>(r0, r1, dp_p0, dp_p1, dp_p2, q0_neg);
+      r0 += K0p8; r1 += K1p8;
+      s2 = sf_dp4a_eval<QMODE, SCR_UNI>(r0, r1, dp_p0, dp_p1, dp_p2, q0_neg);
+      r0 += K0p8; r1 += K1p8;
+      s3 = sf_dp4a_eval<QMODE, SCR_UNI>(r0, r1, dp_p0, dp_p1, dp_p2, q0_neg);
+    }
     hmask = __funnelshift_l((uint32_t)s0, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s1, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s2, hmask, 1);
@@ -1877,6 +1965,7 @@ __device__ __noinline__ void eval_hits_v4() {
 
   auto scan_n4 = [&](int k_start, int n_it, uint32_t hi0, uint32_t hi1, int neg_thr) __attribute__((always_inline)) -> uint32_t {
     uint32_t hmask = 0u;
+    int q_idx = k_start >> 2;
     if constexpr (QMODE == 1) {
       uint32_t sc_off = ro_sc_off + ((uint32_t)k_start << 2);
       uint4 scA = sf_ld_smem_u4(sc_off);
@@ -1884,17 +1973,21 @@ __device__ __noinline__ void eval_hits_v4() {
       if (rem & 1) {
         sc_off += 16u;
         const uint4 scN = sf_ld_smem_u4(sc_off);
-        score4_q2(scA, hi0, neg_thr, hmask);
+        const uint32_t qe4 = USE_Q8 ? q_e0_u32[q_idx++] : 0u;
+        score4_q2(scA, hi0, neg_thr, qe4, hmask);
         scA = scN;
         rem--;
       }
       #pragma unroll 1
       for (; rem > 0; rem -= 2) {
         const uint4 scB = sf_ld_smem_u4(sc_off + 16u);
-        score4_q2(scA, hi0, neg_thr, hmask);
+        const uint32_t qeA = USE_Q8 ? q_e0_u32[q_idx] : 0u;
+        score4_q2(scA, hi0, neg_thr, qeA, hmask);
         sc_off += 32u;
         scA = sf_ld_smem_u4(sc_off);
-        score4_q2(scB, hi0, neg_thr, hmask);
+        const uint32_t qeB = USE_Q8 ? q_e0_u32[q_idx + 1] : 0u;
+        q_idx += 2;
+        score4_q2(scB, hi0, neg_thr, qeB, hmask);
       }
     } else {
       uint32_t sc_off = ro_sc_off + ((uint32_t)k_start << 3);
@@ -1908,7 +2001,8 @@ __device__ __noinline__ void eval_hits_v4() {
           scN0 = sf_ld_smem_u4(sc_off);
           scN1 = sf_ld_smem_u4(sc_off + 16u);
         }
-        score4_q34(scA0, scA1, hi0, hi1, neg_thr, hmask);
+        const uint32_t qe4 = USE_Q8 ? q_e0_u32[q_idx++] : 0u;
+        score4_q34(scA0, scA1, hi0, hi1, neg_thr, qe4, hmask);
         scA0 = scN0;
         scA1 = scN1;
       }
@@ -2019,25 +2113,50 @@ __device__ __noinline__ void eval_hits_v4() {
 
     const uint32_t hi0 = lane_act ? (gm.x * K0p_sh) : 0u;
     const uint32_t hi1 = (QMODE >= 2 && lane_act) ? (gm.x * K1p_sh) : 0u;
-    const int neg_thr = lane_act ? sf_dp4a_neg_thr(T, mj, use_dp4a, dp_A_mul, dp_slack_sum) : 1;
+    int neg_thr;
+    if constexpr (USE_Q8) {
+      if (!lane_act) {
+        neg_thr = 1;
+      } else if (!use_q8) {
+        neg_thr = -100000;
+      } else {
+        const float Rj = __fsub_ru(T_hi, __fadd_rd(mj, em_sum_rd));
+        if (!(Rj > 0.0f)) {
+          neg_thr = 1;
+        } else {
+          const float lim = __fmul_ru(Rj, q8_scale);
+          neg_thr = (lim >= 1020.0f) ? -1021 : -(__float2int_ru(lim) + 1);
+        }
+      }
+    } else {
+      neg_thr = lane_act ? sf_dp4a_neg_thr<QMODE>(T, mj, use_dp4a, dp_A_mul, dp_slack_sum, (int)dp_p1) : 100000;
+    }
 
     if constexpr (KS_C == 10) {
-      const uint32_t h01 = hi0 + K0p8, h11 = hi1 + K1p8;
-      const uint32_t h02 = h01 + K0p8, h12 = h11 + K1p8;
-      const uint32_t h03 = h02 + K0p8, h13 = h12 + K1p8;
-
       int kc = k_beg;
       #pragma unroll 1
       for (; kc + 16 <= k_end; kc += 16) {
         uint32_t h0 = 0u, h1 = 0u;
         uint32_t sc_off = ro_sc_off + ((uint32_t)kc << 3);
         uint4 scA = sf_ld_smem_u4(sc_off);
+        const int qb = kc >> 2;
         #pragma unroll
         for (int it = 0; it < 4; it++) {
           sc_off += 16u;
           const uint4 scN = sf_ld_smem_u4(sc_off);
-          score4_k10(scA.x, scA.y, hi0, hi1, h01, h11, h02, h12, h03, h13, neg_thr, h0);
-          score4_k10(scA.z, scA.w, hi0, hi1, h01, h11, h02, h12, h03, h13, neg_thr, h0);
+          int qnA = neg_thr, qnB = neg_thr;
+          if constexpr (USE_Q8) {
+            const uint32_t qe4 = q_e0_u32[qb + (it >> 1)];
+            if ((it & 1) == 0) {
+              qnA = neg_thr + (int)(qe4 & 0xFFu);
+              qnB = neg_thr + (int)sf_byte1(qe4);
+            } else {
+              qnA = neg_thr + (int)sf_byte2(qe4);
+              qnB = neg_thr + (int)(qe4 >> 24);
+            }
+          }
+          score4_k10(scA.x, scA.y, hi0, hi1, qnA, h0);
+          score4_k10(scA.z, scA.w, hi0, hi1, qnB, h0);
           scA = scN;
         }
         #pragma unroll
@@ -2045,8 +2164,19 @@ __device__ __noinline__ void eval_hits_v4() {
           sc_off += 16u;
           uint4 scN{};
           if (it < 3) scN = sf_ld_smem_u4(sc_off);
-          score4_k10(scA.x, scA.y, hi0, hi1, h01, h11, h02, h12, h03, h13, neg_thr, h1);
-          score4_k10(scA.z, scA.w, hi0, hi1, h01, h11, h02, h12, h03, h13, neg_thr, h1);
+          int qnA = neg_thr, qnB = neg_thr;
+          if constexpr (USE_Q8) {
+            const uint32_t qe4 = q_e0_u32[qb + 2 + (it >> 1)];
+            if ((it & 1) == 0) {
+              qnA = neg_thr + (int)(qe4 & 0xFFu);
+              qnB = neg_thr + (int)sf_byte1(qe4);
+            } else {
+              qnA = neg_thr + (int)sf_byte2(qe4);
+              qnB = neg_thr + (int)(qe4 >> 24);
+            }
+          }
+          score4_k10(scA.x, scA.y, hi0, hi1, qnA, h1);
+          score4_k10(scA.z, scA.w, hi0, hi1, qnB, h1);
           scA = scN;
         }
         drain64(h0, h1, kc, j);
@@ -2057,16 +2187,19 @@ __device__ __noinline__ void eval_hits_v4() {
         const int nB = (left > 8) ? (left - 8) : 0;
         uint32_t h0 = 0u, h1 = 0u;
         const uint2* const rsc = L::ro_sc();
+        const uint8_t* const qe_b = L::q_e0();
         #pragma unroll 1
         for (int i = 0; i < nA; i++) {
           const uint2 sc = rsc[kc + i];
-          score4_k10(sc.x, sc.y, hi0, hi1, h01, h11, h02, h12, h03, h13, neg_thr, h0);
+          const int qn = USE_Q8 ? (neg_thr + (int)qe_b[kc + i]) : neg_thr;
+          score4_k10(sc.x, sc.y, hi0, hi1, qn, h0);
         }
         if (nA < 8) h0 <<= (32 - 4 * nA);
         #pragma unroll 1
         for (int i = 0; i < nB; i++) {
           const uint2 sc = rsc[kc + 8 + i];
-          score4_k10(sc.x, sc.y, hi0, hi1, h01, h11, h02, h12, h03, h13, neg_thr, h1);
+          const int qn = USE_Q8 ? (neg_thr + (int)qe_b[kc + 8 + i]) : neg_thr;
+          score4_k10(sc.x, sc.y, hi0, hi1, qn, h1);
         }
         if (nB > 0 && nB < 8) h1 <<= (32 - 4 * nB);
         drain64(h0, h1, kc, j);
@@ -2077,24 +2210,27 @@ __device__ __noinline__ void eval_hits_v4() {
       #pragma unroll 1
       for (; kc + 64 <= k_abs_end; kc += 64) {
         uint32_t h0 = 0u, h1 = 0u;
+        int q_idx = kc >> 2;
         if constexpr (QMODE == 1) {
           uint32_t sc_off = ro_sc_off + ((uint32_t)kc << 2);
           uint4 scA = sf_ld_smem_u4(sc_off);
           #pragma unroll
           for (int it = 0; it < 4; it++) {
             const uint4 scB = sf_ld_smem_u4(sc_off + 16u);
-            score4_q2(scA, hi0, neg_thr, h0);
+            score4_q2(scA, hi0, neg_thr, USE_Q8 ? q_e0_u32[q_idx] : 0u, h0);
             sc_off += 32u;
             scA = sf_ld_smem_u4(sc_off);
-            score4_q2(scB, hi0, neg_thr, h0);
+            score4_q2(scB, hi0, neg_thr, USE_Q8 ? q_e0_u32[q_idx + 1] : 0u, h0);
+            q_idx += 2;
           }
           #pragma unroll
           for (int it = 0; it < 4; it++) {
             const uint4 scB = sf_ld_smem_u4(sc_off + 16u);
-            score4_q2(scA, hi0, neg_thr, h1);
+            score4_q2(scA, hi0, neg_thr, USE_Q8 ? q_e0_u32[q_idx] : 0u, h1);
             sc_off += 32u;
             if (it < 3) scA = sf_ld_smem_u4(sc_off);
-            score4_q2(scB, hi0, neg_thr, h1);
+            score4_q2(scB, hi0, neg_thr, USE_Q8 ? q_e0_u32[q_idx + 1] : 0u, h1);
+            q_idx += 2;
           }
         } else {
           uint32_t sc_off = ro_sc_off + ((uint32_t)kc << 3);
@@ -2105,7 +2241,7 @@ __device__ __noinline__ void eval_hits_v4() {
             sc_off += 32u;
             const uint4 scN0 = sf_ld_smem_u4(sc_off);
             const uint4 scN1 = sf_ld_smem_u4(sc_off + 16u);
-            score4_q34(scA0, scA1, hi0, hi1, neg_thr, h0);
+            score4_q34(scA0, scA1, hi0, hi1, neg_thr, USE_Q8 ? q_e0_u32[q_idx++] : 0u, h0);
             scA0 = scN0; scA1 = scN1;
           }
           #pragma unroll
@@ -2116,7 +2252,7 @@ __device__ __noinline__ void eval_hits_v4() {
               scN0 = sf_ld_smem_u4(sc_off);
               scN1 = sf_ld_smem_u4(sc_off + 16u);
             }
-            score4_q34(scA0, scA1, hi0, hi1, neg_thr, h1);
+            score4_q34(scA0, scA1, hi0, hi1, neg_thr, USE_Q8 ? q_e0_u32[q_idx++] : 0u, h1);
             scA0 = scN0; scA1 = scN1;
           }
         }
@@ -2126,15 +2262,17 @@ __device__ __noinline__ void eval_hits_v4() {
         if constexpr (QMODE == 1) {
           if (kc + 32 <= k_abs_end) {
             uint32_t h0 = 0u;
+            int q_idx = kc >> 2;
             uint32_t sc_off = ro_sc_off + ((uint32_t)kc << 2);
             uint4 scA = sf_ld_smem_u4(sc_off);
             #pragma unroll
             for (int it = 0; it < 4; it++) {
               const uint4 scB = sf_ld_smem_u4(sc_off + 16u);
-              score4_q2(scA, hi0, neg_thr, h0);
+              score4_q2(scA, hi0, neg_thr, USE_Q8 ? q_e0_u32[q_idx] : 0u, h0);
               sc_off += 32u;
               if (it < 3) scA = sf_ld_smem_u4(sc_off);
-              score4_q2(scB, hi0, neg_thr, h0);
+              score4_q2(scB, hi0, neg_thr, USE_Q8 ? q_e0_u32[q_idx + 1] : 0u, h0);
+              q_idx += 2;
             }
             const int left2 = k_abs_end - (kc + 32);
             uint32_t h1 = 0u;
@@ -2193,6 +2331,7 @@ __device__ __noinline__ void eval_hits_v4() {
       F->nraw = tot;
       F->p_ovf = ovf;
       F->p_large = large;
+      F->raw_cap_on = 0;
     }
   }
   __syncthreads();
@@ -3256,7 +3395,7 @@ __device__ __noinline__ void select_beam_v4() {
     for (int k = tid; k < n_out; k += NT) bGM[k].x = new_bG[k];
   }
 
-  __syncthreads();
+  if (anc_mode == 2 || anc_mode == 3) __syncthreads();
   if (tid == 0) {
     F->Kcur = n_out;
     const float mmin = __uint_as_float(umin0), mmax = __uint_as_float(F->umax_sel);
@@ -3570,6 +3709,8 @@ __device__ __noinline__ void run_pass_v4() {
   #pragma unroll 1
   for (int t = 0; t < n_loop; t++) {
     prepare_v4<QMODE, KS_C, SCREEN, KM_V, HT_N_V, BUF_UNIQ_V, NT>(t);
+    const bool is_p1_last = (!F->pass_is2 && t == n_loop - 1);
+    const int need_k = is_p1_last ? 1 : F->K;
 
     while (true) {
       if (!F->cur_all_fit && F->Kcur > 1) {
@@ -3602,13 +3743,10 @@ __device__ __noinline__ void run_pass_v4() {
       const int raw_cnt = F->nraw;
       // Exact MAX_CAND = 4096 parity: if raw_cnt > 4096 (!p_ovf), select exact top-4096 (cost, s)
       // in buf_raw, dedup those exact 4096 transitions, and accept min(nu, K) immediately (0 retries!).
+      // Note: eval_hits_v4 already resets F->raw_cap_on = 0 before its exit sync!
       const bool capped_4096 = (!F->cur_all_fit && raw_cnt > MAX_CAND);
       if (capped_4096) {
         select_top4096_raw_v4<QMODE, KS_C, KM_V, HT_N_V, BUF_UNIQ_V, NT>();
-      } else {
-        __syncthreads();
-        if (tid == 0) F->raw_cap_on = 0;
-        __syncthreads();
       }
 
       if (F->Kcur > 1 && raw_cnt > 0) {
@@ -3627,7 +3765,8 @@ __device__ __noinline__ void run_pass_v4() {
         if (tid == 0) {
           if (F->cur_all_fit || F->attempt >= 15) { F->tile_ok = 0; }
           else {
-            const float raw = (float)raw_cnt, pt = F->cur_ptarget, want = (float)K * F->cur_tmul;
+            const float raw = (float)raw_cnt, pt = F->cur_ptarget;
+            const float want = is_p1_last ? 16.0f : ((float)K * F->cur_tmul);
             const float cal = fminf(fmaxf(raw / pt, 0.0625f), 16.0f);
             const float rho = fminf(fmaxf(raw / (float)nu, 1.0f), 64.0f);
             F->step_cal = cal; F->step_rho = rho; F->T_hi = F->T;
@@ -3640,9 +3779,51 @@ __device__ __noinline__ void run_pass_v4() {
         continue;
       }
 
-      if (nu >= K || capped_4096 || F->cur_all_fit || F->T == QINF) {
+      if (nu >= need_k || capped_4096 || F->cur_all_fit || F->T == QINF) {
         if (nu <= 0) { __syncthreads(); if (tid == 0) F->tile_ok = 0; __syncthreads(); return; }
-        __syncthreads();
+        if (is_p1_last) {
+          // Pass-1 final step: exact min (cost, g) directly from buf_uniq (skips select_beam + pass0_pick_best!)
+          const uint2* const bGM = L::bGM();
+          const uint2* const buf_uniq = F->buf_uniq_ptr;
+          const int lane = tid & 31, wid = tid >> 5;
+          unsigned long long best_k = ~0ull;
+          int best_jb = -1;
+          for (int i = tid; i < nu; i += NT) {
+            const uint2 cl = buf_uniq[i];
+            const uint32_t low = cl.y;
+            const uint32_t jb = low >> KS_C;
+            const uint32_t uv = ((bGM[jb].x << KS_C) | (low & L::MASK_SYM)) & L::MASK_G;
+            const unsigned long long key = ((unsigned long long)cl.x << 32) | (unsigned long long)uv;
+            if (key < best_k) { best_k = key; best_jb = (int)jb; }
+          }
+          #pragma unroll
+          for (int off = 16; off > 0; off >>= 1) {
+            const unsigned long long ok = __shfl_xor_sync(FULL, best_k, off);
+            const int ojb = __shfl_xor_sync(FULL, best_jb, off);
+            if (ok < best_k) { best_k = ok; best_jb = ojb; }
+          }
+          unsigned long long* const wb = L::wbest();
+          int* const wjb = reinterpret_cast<int*>(wb + L::NW);
+          if (lane == 0) { wb[wid] = best_k; wjb[wid] = best_jb; }
+          __syncthreads();
+          if (wid == 0) {
+            unsigned long long bk = (lane < L::NW) ? wb[lane] : ~0ull;
+            int bjb = (lane < L::NW) ? wjb[lane] : -1;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+              const unsigned long long ok = __shfl_xor_sync(FULL, bk, off);
+              const int ojb = __shfl_xor_sync(FULL, bjb, off);
+              if (ok < bk) { bk = ok; bjb = ojb; }
+            }
+            if (lane == 0) {
+              const uint32_t* const anc_cur = (((t - 1) & 1) ? (F->bt_tile + K) : F->bt_tile);
+              if (bk >= 0x7F80000000000000ull || bjb < 0) F->tile_ok = 0;
+              else { F->o_state = anc_cur[bjb]; F->pass_early_done = 1; }
+            }
+          }
+          __syncthreads();
+          return;
+        }
         if (tid == 0) {
           float rho = F->step_rho, cal = F->step_cal;
           const float eff_raw = capped_4096 ? (float)MAX_CAND : (float)raw_cnt;
@@ -3669,7 +3850,8 @@ __device__ __noinline__ void run_pass_v4() {
         if (F->attempt >= 15) { F->tile_ok = 0; }
         else {
           float rho = F->step_rho, cal = F->step_cal;
-          const float pt = F->cur_ptarget, want = (float)K * F->cur_tmul;
+          const float pt = F->cur_ptarget;
+          const float want = is_p1_last ? 16.0f : ((float)K * F->cur_tmul);
           if (nu > 0) {
             const float raw = (float)raw_cnt;
             const float new_rho = fminf(fmaxf(raw / (float)nu, 1.0f), 64.0f);
@@ -4360,19 +4542,12 @@ constexpr size_t EXACT_SMEM_BYTES =
   + (size_t)(256 + 2 * 256 + 16) * sizeof(uint32_t);
 
 struct V4Workspace {
-  at::Tensor pool;
+  at::Tensor pool;        // overlaid: fast per-CTA pool OR sequential exact retry scratch
   at::Tensor meta;        // [4] int32: [0]=n_retry, [1]=tile_ctr, [2]=retry_ctr
   at::Tensor retry_items; // [n_items] int32
   at::Tensor cand_st;     // [n_items * nsteps] int64 (multi-start)
   at::Tensor cand_mse;    // [n_items] float32 (multi-start)
   at::Tensor cand_stat;   // [n_items] int32 (multi-start)
-  at::Tensor ex_cost;     // [EX_BLKS * max_trans] int32
-  at::Tensor ex_tag;      // [EX_BLKS * max_trans] int32
-  at::Tensor ex_gl;       // [EX_BLKS * nsteps * K] int32
-  at::Tensor ex_gp;       // [EX_BLKS * nsteps * K] int16
-#ifdef __HIP_PLATFORM_AMD__
-  at::Tensor ex_cand;     // [EX_BLKS * 2 * MAX_CAND] int64
-#endif
   at::Tensor x_ldlq_buf;  // [B * 256] float32
   at::Tensor stat_tmp;    // [B] int32
 };
@@ -4381,7 +4556,7 @@ std::mutex g_v4_mu;
 std::map<std::pair<int, uintptr_t>, V4Workspace> g_v4_ws;
 std::map<int, int> g_v4_sm_count;
 std::map<int, bool> g_v4_ex_smem_set;
-std::map<std::pair<int, const void*>, bool> g_v4_kern_attr_set;
+std::map<std::pair<int, const void*>, int> g_v4_kern_blks_per_sm;
 
 int get_sm_count(int dev) {
   std::lock_guard<std::mutex> lk(g_v4_mu);
@@ -4432,38 +4607,50 @@ void clear_workspace() {
 template <int QMODE, int KS_C, int SCREEN, int KM_V, int NSP>
 void launch_v4_spec(
     const V4Args& args, V4IO& io, int dev, cudaStream_t stream, int n_sm,
-    V4Workspace& ws, const torch::TensorOptions& opts_i32) {
+    int64_t min_pool_words, V4Workspace& ws, const torch::TensorOptions& opts_i32) {
   constexpr int NT = 256;
   constexpr int HT_N = 2048;
   constexpr int BUF_UNIQ = 4480;
   constexpr int MIN_BLKS = 4;
   using L = LayV4<QMODE, KS_C, KM_V, HT_N, BUF_UNIQ, NT>;
 
-  const int max_grid = n_sm * MIN_BLKS;
-  const int grid = (io.n_items < max_grid) ? io.n_items : max_grid;
-  io.persistent = (io.n_items > grid) ? 1 : 0;
-
-  const int64_t pool_words = (int64_t)grid * L::pool_words_per_blk(io.K);
-  if (!ws.pool.defined() || ws.pool.numel() < pool_words) {
-    ws.pool = torch::empty({pool_words}, opts_i32);
-  }
-  io.pool = reinterpret_cast<uint32_t*>(ws.pool.data_ptr<int32_t>());
-
   auto kern = fitq2_v4_fast_kern<QMODE, KS_C, SCREEN, KM_V, HT_N, BUF_UNIQ, NT, NSP, MIN_BLKS>;
   const void* kptr = reinterpret_cast<const void*>(kern);
-  if (!g_v4_kern_attr_set[{dev, kptr}]) {
+  int bpsm = 0;
+  auto it_b = g_v4_kern_blks_per_sm.find({dev, kptr});
+  if (it_b != g_v4_kern_blks_per_sm.end()) {
+    bpsm = it_b->second;
+  } else {
 #ifdef __HIP_PLATFORM_AMD__
     int max_smem = 0;
     TORCH_CHECK(hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
     TORCH_CHECK(max_smem >= L::total,
                 "fitq2_v4_fused: fast kernel dynamic shared memory (", L::total,
                 " B) exceeds ROCm device ", dev, " LDS limit (", max_smem, " B)");
+    if (hipOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != hipSuccess || bpsm < 1) {
+      bpsm = MIN_BLKS;
+    }
 #else
     C10_CUDA_CHECK(cudaFuncSetAttribute(kern, cudaFuncAttributePreferredSharedMemoryCarveout,
                                         cudaSharedmemCarveoutMaxShared));
+    if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&bpsm, kptr, NT, L::total) != cudaSuccess || bpsm < 1) {
+      bpsm = MIN_BLKS;
+    }
 #endif
-    g_v4_kern_attr_set[{dev, kptr}] = true;
+    g_v4_kern_blks_per_sm[{dev, kptr}] = bpsm;
   }
+
+  const int max_grid = n_sm * bpsm;
+  const int grid = (io.n_items < max_grid) ? io.n_items : max_grid;
+  io.persistent = (io.n_items > grid) ? 1 : 0;
+
+  const int64_t fast_words = (int64_t)grid * L::pool_words_per_blk(io.K);
+  const int64_t need_words = (fast_words > min_pool_words) ? fast_words : min_pool_words;
+  if (!ws.pool.defined() || ws.pool.numel() < need_words) {
+    ws.pool = torch::empty({need_words}, opts_i32);
+  }
+  io.pool = reinterpret_cast<uint32_t*>(ws.pool.data_ptr<int32_t>());
+
   kern<<<grid, NT, L::total, stream>>>(args, io);
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
@@ -4504,6 +4691,8 @@ __global__ void fitq2_v4_ldlq_decode_unscale_diff_kern(
     const float* __restrict__ s_row,
     float* __restrict__ out_dec,
     float* __restrict__ diff_out,
+    const int* __restrict__ stat_in,
+    int* __restrict__ status_acc,
     int64_t B,
     int mode,
     int f_bits,
@@ -4517,6 +4706,10 @@ __global__ void fitq2_v4_ldlq_decode_unscale_diff_kern(
   if (idx >= B * 64) return;
   const int64_t b = idx >> 6;
   const int t = (int)(idx & 63);
+  if (t == 0 && status_acc != nullptr) {
+    const int st = stat_in[b];
+    if (st != 0) atomicOr(status_acc, (st == -999999) ? 1 : 2);
+  }
   const int ph = t & 3;
   const int64_t r = (b << 4) + (t >> 2);
   const int64_t c0 = (t & 3) << 2;
@@ -4607,6 +4800,17 @@ void encode_tiles_core(
       );
 
   const int ex_grid = fast_ok ? std::min<int>((int)n_items, 4) : std::min<int>((int)n_items, std::min<int>(n_sm, 32));
+  auto align4 = [](int64_t x) -> int64_t { return (x + 3) & ~3LL; };
+  const int64_t w_cost = align4((int64_t)ex_grid * max_trans);
+  const int64_t w_tag  = align4((int64_t)ex_grid * max_trans);
+  const int64_t w_gl   = align4((int64_t)ex_grid * nsteps * K);
+  const int64_t w_gp   = align4(((int64_t)ex_grid * nsteps * K + 1) / 2);
+#ifdef __HIP_PLATFORM_AMD__
+  const int64_t w_cand = align4((int64_t)ex_grid * 4 * MAX_CAND);
+#else
+  const int64_t w_cand = 0;
+#endif
+  const int64_t ex_words = w_cost + w_tag + w_gl + w_gp + w_cand;
 
   V4Workspace ws_local;
   {
@@ -4622,13 +4826,7 @@ void encode_tiles_core(
       ensure_1d(ws.cand_mse, n_items, opts_f32);
       ensure_1d(ws.cand_stat, n_items, opts_i32);
     }
-    ensure_1d(ws.ex_cost, (int64_t)ex_grid * max_trans, opts_i32);
-    ensure_1d(ws.ex_tag,  (int64_t)ex_grid * max_trans, opts_i32);
-    ensure_1d(ws.ex_gl,   (int64_t)ex_grid * nsteps * K, opts_i32);
-    ensure_1d(ws.ex_gp,   (int64_t)ex_grid * nsteps * K, opts_i16);
-#ifdef __HIP_PLATFORM_AMD__
-    ensure_1d(ws.ex_cand, (int64_t)ex_grid * 2 * MAX_CAND, opts_i64);
-#endif
+    if (!fast_ok) ensure_1d(ws.pool, ex_words, opts_i32);
     ws_local = ws;
   }
 
@@ -4667,34 +4865,42 @@ void encode_tiles_core(
       std::lock_guard<std::mutex> lk(g_v4_mu);
       V4Workspace& ws = g_v4_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
       launch_fn(ws);
+      ws_local.pool = ws.pool;
     };
 
     if (mode == MODE_Q2 && kS_c == 7) {
-      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 7, SCR_UNI,   2048, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
+      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 7, SCR_UNI,   2048, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q2 && kS_c == 6) {
-      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 512, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
-      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 1024, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
+      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 512, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 1024, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q2 && kS_c == 8) {
-      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 8, SCR_BIMOD, 1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
+      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 8, SCR_BIMOD, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 6) {
-      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
-      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
+      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 8) {
-      if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
-      else if (screen == SCR_MOD4) {
-        if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_MOD4, 512, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
-        else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_MOD4, 1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
-      } else dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
+      if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      else if (K <= 512)           dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_INTV,  512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      else                         dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 10) {
-      if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
+      if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
       else {
-        if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 512, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
-        else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
+        if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+        else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
       }
     } else {
-      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<3, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
+      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<3, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     }
   }
+
+  uint32_t* pool_base = reinterpret_cast<uint32_t*>(ws_local.pool.data_ptr<int32_t>());
+  uint32_t* ex_cost_p = pool_base;
+  uint32_t* ex_tag_p  = ex_cost_p + w_cost;
+  uint32_t* ex_gl_p   = ex_tag_p + w_tag;
+  uint16_t* ex_gp_p   = reinterpret_cast<uint16_t*>(ex_gl_p + w_gl);
+#ifdef __HIP_PLATFORM_AMD__
+  uint64_t* ex_cand_p = reinterpret_cast<uint64_t*>(ex_gl_p + w_gl + w_gp);
+#endif
 
   ExactCfg ecfg{};
   ecfg.mode = (int)mode;
@@ -4721,12 +4927,12 @@ void encode_tiles_core(
       fast_ok ? 0 : 1,
       (int)max_trans,
       ecfg,
-      reinterpret_cast<uint32_t*>(ws_local.ex_cost.data_ptr<int32_t>()),
-      reinterpret_cast<uint32_t*>(ws_local.ex_tag.data_ptr<int32_t>()),
-      reinterpret_cast<uint32_t*>(ws_local.ex_gl.data_ptr<int32_t>()),
-      reinterpret_cast<uint16_t*>(ws_local.ex_gp.data_ptr<int16_t>()),
+      ex_cost_p,
+      ex_tag_p,
+      ex_gl_p,
+      ex_gp_p,
 #ifdef __HIP_PLATFORM_AMD__
-      reinterpret_cast<uint64_t*>(ws_local.ex_cand.data_ptr<int64_t>()),
+      ex_cand_p,
 #endif
       out_st_items,
       out_ms_items,
@@ -4896,17 +5102,16 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
       f_bits, sc, delta, max_c, centre, unit,
       best_states.data_ptr<int64_t>(), stat_write_p);
 
-  if (status_acc_p != nullptr) {
-    const int s_grid = (int)((B + 255) / 256);
-    fitq2_v4_status_acc_kern<<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, status_acc_p);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-  }
   if (out_dec_p != nullptr || diff_out_p != nullptr) {
     const int d_grid = (int)((B * 64 + 255) / 256);
     fitq2_v4_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
         best_states.data_ptr<int64_t>(), X_use.data_ptr<float>(), sr.data_ptr<float>(),
-        out_dec_p, diff_out_p, B, (int)mode, (int)f_bits, (int)sc, (int)delta,
+        out_dec_p, diff_out_p, stat_write_p, status_acc_p, B, (int)mode, (int)f_bits, (int)sc, (int)delta,
         (float)centre, (float)unit, x_row_stride, dec_row_stride);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+  } else if (status_acc_p != nullptr) {
+    const int s_grid = (int)((B + 255) / 256);
+    fitq2_v4_status_acc_kern<<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, status_acc_p);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
   }
   return {best_states, status_ret};
