@@ -350,7 +350,7 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="Drop meta.drafter.target.weights_sha256 so a generic drafter pairs by (model_type, config_sha256)",
     )
-    ap.add_argument("--write-sha256", action="store_true", help="Write model.fitq.sha256 sidecar after verification")
+    ap.add_argument("--write-sha256", action="store_true", help="Write <fitq file>.sha256 sidecar after verification")
     ap.add_argument(
         "--test-corrupt-payload",
         type=int,

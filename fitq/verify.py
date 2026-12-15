@@ -5,7 +5,9 @@
 Verifies:
   1. ``model.fitq`` header syntax, signature, ``weights_sha256``, exact file size, and non-overlapping payload offsets.
   2. Per-tensor payload SHA-256 hashes (every tensor byte checked against ``meta.tensor_sha256``).
-  3. Whole-file SHA-256 sidecar (``model.fitq.sha256``): checked if present, written if ``--write-sha256``.
+  3. Whole-file SHA-256 sidecar (``<fitq file>.sha256``): checked if present (a digest-matching sidecar whose
+     embedded filename differs from the verified file warns instead of passing silently), written or refreshed
+     if ``--write-sha256``.
   4. Strict FITQ format & code allow-list (6 kinds: ``packed, plain8, int8row, packedrow, exact, signs``;
      7 codes: ``t2, t2p5, t3, t3p5, t4, t5, t6``; explicit ``meta.names`` required; ``packedrow`` ``d % 32 == 0`` &
      zero tail pad bits; unified ``int8row`` ``u in [0..255]``; refuses retired kinds and legacy snapshots).
@@ -43,7 +45,6 @@ from fitq.format.hadamard import (
 VALID_FITQ10_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
 VALID_FITQ10_CODES = frozenset(fitq_codes.CODES_10.keys())
 RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
-SHA256_SIDECAR = "model.fitq.sha256"
 TOKENIZER_CANDIDATES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -67,14 +68,23 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _parse_sha256_sidecar(path: Path) -> str:
+def _parse_sha256_sidecar(path: Path) -> tuple[str, str | None]:
+    """Return ``(digest, filename)`` from a ``sha256sum``-style sidecar.
+
+    ``filename`` is the optional second field (leading ``*`` binary-mode marker stripped),
+    or ``None`` when the sidecar carries only the digest. The digest is always validated.
+    """
     txt = path.read_text(encoding="utf-8").strip()
     if not txt:
         raise VerifyError(f"{path}: empty sha256 sidecar")
-    first = txt.splitlines()[0].strip().split()[0].lower()
-    if len(first) != 64 or any(c not in "0123456789abcdef" for c in first):
-        raise VerifyError(f"{path}: malformed SHA-256 digest {first!r}")
-    return first
+    parts = txt.splitlines()[0].strip().split(None, 1)
+    digest = parts[0].lower()
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise VerifyError(f"{path}: malformed SHA-256 digest {digest!r}")
+    name: str | None = None
+    if len(parts) > 1:
+        name = parts[1].strip().lstrip("*").strip() or None
+    return digest, name
 
 
 def _is_col_sharded_tensor(name: str) -> bool:
@@ -499,12 +509,24 @@ def verify_target(
     sidecar_status = "absent"
     if sidecar_path.is_file():
         try:
-            want_sha = _parse_sha256_sidecar(sidecar_path)
+            want_sha, sidecar_name = _parse_sha256_sidecar(sidecar_path)
             if want_sha != file_sha:
                 errors.append(
                     f"{sidecar_path.name} mismatch: file {file_sha[:16]} != sidecar {want_sha[:16]}"
                 )
                 sidecar_status = "mismatch"
+            elif sidecar_name is not None and sidecar_name != fitq_path.name:
+                # Digest matches but the sidecar names another file (e.g. a renamed/branded
+                # copy kept the original sidecar): warn instead of passing silently —
+                # sha256sum -c would fail on the filename even though the bytes match.
+                warnings.append(
+                    f"{sidecar_path.name}: digest matches but the sidecar names {sidecar_name!r}, "
+                    f"not {fitq_path.name!r} (sha256sum -c would fail); re-run with --write-sha256 to refresh it"
+                )
+                sidecar_status = "verified (stale name)"
+                if write_sha256 and not errors:
+                    atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
+                    sidecar_status = "rewritten"
             else:
                 sidecar_status = "verified"
         except VerifyError as e:
@@ -577,7 +599,7 @@ def format_receipt(r: dict) -> str:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="fitq verify", description=__doc__.split("\n")[0])
     ap.add_argument("target", help="FITQ model folder (containing model.fitq) or standalone .fitq file")
-    ap.add_argument("--write-sha256", action="store_true", help="Write model.fitq.sha256 if absent and verification passes")
+    ap.add_argument("--write-sha256", action="store_true", help="Write the .sha256 sidecar if absent, or refresh one whose embedded filename is stale (digest must match), when verification passes")
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print verification receipt as JSON")
     return ap
 
