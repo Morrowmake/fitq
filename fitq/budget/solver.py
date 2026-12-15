@@ -27,7 +27,7 @@ from fitq.budget.probe_math import (
     SENSITIVITY_MODES,
 )
 from fitq.budget.rules import WIDTH_BITS
-from fitq.format.codes import LOWBIT_GATE_WEIGHTS
+from fitq.format.codes import CODES_20, LOWBIT_GATE_WEIGHTS
 
 # Width ladder ordering from narrowest to exact (matches fitq.budget.rules.OPTION2_LADDER)
 ORDER: list[str] = ["2", "2.5", "3", "3.5", "4", "5", "6", "6p", "8", "exact"]
@@ -53,6 +53,8 @@ def from_solve_w(sw: str) -> str:
 def _width_sort_key(w: str) -> tuple[float, int, str]:
     if w in _ORDER_BITS:
         return (_ORDER_BITS[w], ORDER.index(w), w)
+    if w in CODES_20:
+        return (float(CODES_20[w]["bits"]), 40, w)
     try:
         return (float(w), 50, w)
     except ValueError:
@@ -422,6 +424,18 @@ def validate_targeting_opts(
     valid_pairs = PROBE_PAIRS_20 if eff_fmt == "2.0-dev" else PROBE_PAIRS
     if probe_pair is not None and probe_pair not in valid_pairs:
         raise error_cls(f"--probe-pair must be one of {tuple(valid_pairs)} for format {eff_fmt!r}, got {probe_pair!r}")
+    from fitq.budget.inspect_model import valid_embedding_modes, valid_table_modes
+
+    tbl_mode = opts.get("table")
+    if tbl_mode is not None:
+        v_tbl = valid_table_modes(eff_fmt)
+        if tbl_mode not in v_tbl:
+            raise error_cls(f"--table {tbl_mode!r} is not supported for --format {eff_fmt!r}; expected one of {v_tbl}")
+    emb_mode = opts.get("embedding")
+    if emb_mode is not None:
+        v_emb = valid_embedding_modes(eff_fmt)
+        if emb_mode not in v_emb:
+            raise error_cls(f"--embedding {emb_mode!r} is not supported for --format {eff_fmt!r}; expected one of {v_emb}")
 
 
 def enforce_prefer_speed_moe(prefer_speed: bool, is_moe: bool, *, error_cls: type[Exception] = ValueError) -> None:
@@ -474,6 +488,8 @@ def build_automap_kwargs(
         kw["debias_dense"] = True
     if opts.get("depth_rebalance_beta") is not None:
         kw["depth_rebalance_beta"] = float(opts["depth_rebalance_beta"])
+    if opts.get("fmt") and str(opts["fmt"]) != "1.0":
+        kw["fmt"] = str(opts["fmt"])
     return kw
 
 

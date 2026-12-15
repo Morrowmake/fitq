@@ -153,11 +153,7 @@
  },
  "rounding": {
   "onesided": [],
-  "shared_expert_inputs": [
-   "mlp.shared_experts.gate_proj",
-   "mlp.shared_experts.up_proj",
-   "mlp.routed_expert_down_proj"
-  ]
+  "shared_expert_inputs": []
  },
  "engine_groups": [
   [

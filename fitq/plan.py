@@ -113,10 +113,10 @@ def add_targeting_arguments(
                        help="Vision-tower weights on VLMs: omit | int8 (default, int8row) | exact")
     g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="keep",
                        help="Built-in MTP drafting block: keep (default, packed4) | omit")
-    g_adv.add_argument("--embedding", choices=list(automap.VALID_EMBEDDING), default="int8row",
-                       help="Token embedding storage: int8row (default, per-row int8) | exact (as shipped)")
-    g_adv.add_argument("--table", choices=list(automap.VALID_TABLE), default=automap.rules.TABLE_DEFAULT,
-                       help="Host-side lookup table storage (e.g. PLE n-gram tables): int8row (default, recommended for quality) | t4 | t6 | exact")
+    g_adv.add_argument("--embedding", choices=list(dict.fromkeys((*automap.VALID_EMBEDDING, *automap.VALID_EMBEDDING_20))), default="int8row",
+                       help="Token embedding storage: int8row (default, per-row int8) | fq2..fq6 (2.0-dev) | exact (as shipped)")
+    g_adv.add_argument("--table", choices=list(dict.fromkeys((*automap.VALID_TABLE, *automap.VALID_TABLE_20))), default=automap.rules.TABLE_DEFAULT,
+                       help="Host-side lookup table storage (e.g. PLE n-gram tables): int8row (default, recommended for quality) | t4 | t6 | fq2..fq6 (2.0-dev) | exact")
     g_adv.add_argument("--single-node", action="store_true",
                        help="Opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
                             "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
@@ -469,6 +469,8 @@ def parser() -> argparse.ArgumentParser:
     g_opt = p.add_argument_group("Options")
     g_adv = p.add_argument_group("Advanced")
     add_targeting_arguments(p, hw_group=g_hw, opt_group=g_opt, adv_group=g_adv)
+    g_adv.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
+                       help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 codebooks & FP32 linear scales)")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_opt.add_argument("--write-map", default=None, metavar="FILE", help="Optional path to write the planned qf-widthmap/1 JSON")
     g_opt.add_argument("--json", action="store_true", dest="as_json", help="Emit full plan as JSON")

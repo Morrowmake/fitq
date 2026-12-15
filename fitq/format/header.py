@@ -1149,13 +1149,18 @@ def classify_shard_group(name: str, entry: dict) -> str:
         return "vision"
     if role in ("table", "table_const"):
         return "tables"
-    if role in ("mtp", "mtp_fc", "mtp_experts"):
+    if (
+        role in ("mtp", "mtp_fc", "mtp_experts")
+        or name.startswith(("mtp.", "MTP."))
+        or ".mtp." in name
+        or str(entry.get("sign_in") or "").startswith("MTP.")
+    ):
         return "mtp"
     if role == "experts":
         return "experts"
     if entry.get("kind") == "signs" and (".experts." in name or ".in.experts" in name):
         return "experts"
-    if entry.get("kind") == "exact" or role in ("embedding", "embed", "norm", "router", "gate", "lm_head_norm"):
+    if entry.get("kind") == "exact" or role in ("embedding", "embed", "norm", "norms", "router", "gate", "lm_head_norm"):
         return "native"
     return "core"
 

@@ -65,8 +65,8 @@ def rows_refusal(d: int, choice) -> str | None:
     if d <= 0 or d % 32:
         return f"row length d = {d}: {getattr(choice, 'name', choice)} packedrow needs a positive multiple of 32 (SPEC §5.6)"
     V = choice.V
-    if V == 16 and d < 64:
-        return f"row length d = {d}: V=16 code {choice.name} packedrow requires d >= 64"
+    if V == 16 and (d < 64 or d % 64 != 0):
+        return f"row length d = {d}: V=16 code {choice.name} packedrow requires d divisible by 64"
     r = d % PIECE
     if not r:
         return None

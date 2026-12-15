@@ -220,7 +220,9 @@ def _collect_hx_final_overrides(arch, hx: HxFile) -> list[tuple[nn.Module, str, 
     st_obj = getattr(arch, "st", None)
     st_prefix = str(getattr(st_obj, "prefix", "") or "")
     final_norm_name = str(getattr(st_obj, "final_norm_name", "") or f"{st_prefix}norm.weight")
-    norm_stem = final_norm_name[: -len(".weight")] if final_norm_name.endswith(".weight") else final_norm_name
+    norm_stem = (
+        final_norm_name[: -len(".weight")] if final_norm_name.endswith(".weight") else final_norm_name
+    ).rstrip(".")
 
     def _norm_cands(pname: str) -> list[str]:
         if pname == "weight":
