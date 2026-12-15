@@ -352,6 +352,146 @@ def _load_sensitivity_costs(
     return out
 
 
+DENSE_DIP_SHRINK_RATIO: float = 0.25
+DENSE_DIP_SHRINK_BLEND: float = 0.20
+DENSE_DIP_NEIGHBOR_RADIUS: int = 2
+_DENSE_EVERY_TOKEN_ROLES: frozenset[str] = frozenset({"mlp", "attn", "linear_attn", "shared"})
+
+
+def apply_dense_dip_shrinkage(
+    sens_curves: dict[str, dict[str, float]],
+    units: list[AllocUnit],
+    *,
+    fmt: str = "1.0",
+    dip_ratio: float = DENSE_DIP_SHRINK_RATIO,
+    blend_weight: float = DENSE_DIP_SHRINK_BLEND,
+    neighbor_radius: int = DENSE_DIP_NEIGHBOR_RADIUS,
+) -> dict[str, dict[str, float]]:
+    """Mild neighbor/role empirical-Bayes shrinkage for extreme downward dips on every-token dense units.
+
+    If a dense every-token unit measures ``< dip_ratio * neighbor_median`` (default ``< 0.25x``) relative
+    to same-subrole neighboring layers (requiring ``>= 2`` neighbors), blend
+    ``(1 - blend_weight) * measured + blend_weight * neighbor_median`` (default ``0.80/0.20``) so noisy
+    single-layer probe dips cannot attract catastrophic low-bit cuts. Never lowers any sensitivity value.
+    """
+    if not sens_curves or dip_ratio <= 0.0 or blend_weight <= 0.0:
+        return {}
+    is_20 = fmt == "2.0-dev"
+    w_order = WIDTH_ORDER_20 if is_20 else WIDTH_ORDER
+    ref_w = "fq3" if is_20 else "3"
+
+    by_subrole: dict[tuple[str, str], list[AllocUnit]] = {}
+    for u in units:
+        if u.is_expert or u.role not in _DENSE_EVERY_TOKEN_ROLES or u.uid not in sens_curves:
+            continue
+        sub = re.sub(r"^L\d+\.", "", u.uid)
+        by_subrole.setdefault((u.role, sub), []).append(u)
+
+    orig_curves = {uid: dict(c) for uid, c in sens_curves.items()}
+    shrunk: dict[str, dict[str, float]] = {}
+
+    for _key, grp in sorted(by_subrole.items()):
+        grp_sorted = sorted(grp, key=lambda x: (int(x.layer), x.uid))
+        n = len(grp_sorted)
+        if n < 3:
+            continue
+        refs = [float(orig_curves[u.uid].get(ref_w, 0.0)) for u in grp_sorted]
+        for i, u in enumerate(grp_sorted):
+            lo = max(0, i - int(neighbor_radius))
+            hi = min(n, i + int(neighbor_radius) + 1)
+            nbr_idxs = [j for j in range(lo, hi) if j != i]
+            if len(nbr_idxs) < 2:
+                continue
+            nbr_ref_med = _median([refs[j] for j in nbr_idxs])
+            u_ref = refs[i]
+            if nbr_ref_med <= 1e-18 or u_ref >= float(dip_ratio) * nbr_ref_med:
+                continue
+            u_orig = orig_curves[u.uid]
+            new_c: dict[str, float] = {}
+            for w in w_order:
+                u_val = float(u_orig.get(w, 0.0))
+                nbr_vals = [float(orig_curves[grp_sorted[j].uid][w]) for j in nbr_idxs if w in orig_curves[grp_sorted[j].uid]]
+                if nbr_vals:
+                    nbr_med_w = _median(nbr_vals)
+                    blended = (1.0 - float(blend_weight)) * u_val + float(blend_weight) * nbr_med_w
+                    new_c[w] = round(max(u_val, blended), 10)
+                else:
+                    new_c[w] = u_val
+            run = None
+            for w in w_order:
+                run = new_c[w] if run is None else min(run, new_c[w])
+                new_c[w] = run
+            sens_curves[u.uid] = new_c
+            shrunk[u.uid] = {
+                "ratio_before": round(u_ref / nbr_ref_med, 6),
+                "ratio_after": round(float(new_c.get(ref_w, u_ref)) / nbr_ref_med, 6),
+                "neighbor_count": len(nbr_idxs),
+            }
+    return shrunk
+
+
+def find_dense_units_below_probe(
+    width_map: dict,
+    units: list[AllocUnit],
+    sensitivity_dir: Path | str | None,
+    *,
+    fmt: str = "1.0",
+) -> list[dict[str, float | int | str]]:
+    """Return every-token dense units assigned a width strictly below their lowest probed width."""
+    from fitq.budget.probe_math import low_probe_width_for_unit
+
+    docs = _iter_sens_docs(sensitivity_dir)
+    if not docs:
+        return []
+    groups = width_map.get("groups") if isinstance(width_map, dict) else None
+    if not isinstance(groups, dict) or not groups:
+        return []
+
+    probe_points: dict[str, str] | None = None
+    probe_pair: str | None = None
+    verified_map: dict[str, dict] = {}
+    for _fp, doc in docs:
+        if probe_points is None and isinstance(doc.get("probe_points"), dict):
+            probe_points = doc["probe_points"]
+        if probe_pair is None and isinstance(doc.get("probe_pair"), str):
+            probe_pair = doc["probe_pair"]
+        lv = doc.get("lowbit_verified_units")
+        if isinstance(lv, dict):
+            for uid_k, w_rec in lv.items():
+                if isinstance(w_rec, dict):
+                    verified_map.setdefault(str(uid_k), {}).update(w_rec)
+
+    if probe_points is None and probe_pair is None:
+        return []
+    w_bits = WIDTH_BITS_20 if fmt == "2.0-dev" else WIDTH_BITS
+    flagged: list[dict[str, float | int | str]] = []
+    for u in units:
+        if u.is_expert or u.role not in _DENSE_EVERY_TOKEN_ROLES:
+            continue
+        w_assigned = None
+        for k in u.keys:
+            if k in groups:
+                w_assigned = str(groups[k])
+                break
+        if w_assigned is None or w_assigned not in w_bits:
+            continue
+        lp_w, lp_bits = low_probe_width_for_unit(u.role, probe_points, probe_pair=probe_pair, fmt=fmt)
+        if lp_bits is None or w_bits[w_assigned] >= lp_bits - 1e-9:
+            continue
+        if w_assigned in (verified_map.get(u.uid) or {}):
+            continue
+        flagged.append({
+            "uid": u.uid,
+            "layer": int(u.layer),
+            "role": str(u.role),
+            "width": w_assigned,
+            "bits": float(w_bits[w_assigned]),
+            "low_probe_width": str(lp_w),
+            "low_probe_bits": float(lp_bits),
+        })
+    return flagged
+
+
 def _load_route_counts(sensitivity_dir: Path | str | None) -> dict[str, dict[int, list[float]]] | None:
     """Load optional per-domain, per-layer MoE expert routing counts from ``sensitivity_dir``."""
     merged: dict[str, dict[int, list[float]]] = {}
@@ -1279,6 +1419,7 @@ def generate(
     alloc_source = "uniform_bits" if norm_uniform_bits is not None else ALLOCATION_SOURCE_FAST
     head_in_solver = False
     depth_rebal_mults: dict[int, float] = {}
+    dense_dip_shrunk: dict[str, dict[str, float]] = {}
     if norm_uniform_bits is None and alloc == "sensitivity":
         if sensitivity_dir is None:
             raise AutoMapError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
@@ -1286,6 +1427,7 @@ def generate(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
             fmt=fmt, debias_dense=debias_dense,
         )
+        dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and depth_rebalance_beta and abs(float(depth_rebalance_beta)) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
             depth_rebal_mults = apply_depth_rebalance(
@@ -1797,6 +1939,7 @@ def generate(
         "serving_vram": serving_vram, "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         **({"dense_chaos_debias": True} if debias_dense else {}),
+        **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
         **({"depth_rebalance_beta": float(depth_rebalance_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else {}),
         **({
             "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),

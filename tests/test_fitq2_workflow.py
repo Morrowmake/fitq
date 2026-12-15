@@ -497,8 +497,9 @@ def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
 
     # 2. Probe selection: 2.0-dev selects fq* specs; 1.0 stays on t* specs and refuses fq* pairs
     assert probe_math._probe_spec_for_unit("mlp", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq2_eq"
+    assert probe_math._probe_spec_for_unit("mlp", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq4_eq"
     assert probe_math._probe_spec_for_unit("attn", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq3_eq"
-    assert probe_math._probe_spec_for_unit("attn", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq4_eq"
+    assert probe_math._probe_spec_for_unit("attn", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq5_eq"
     assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="2.0-dev")[0] == "fq2p5_eq"
     assert probe_math._probe_spec_for_unit("attn", "hi", "t2p5_t5", fmt="2.0-dev")[0] == "fq5_eq"
     assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="1.0")[0] == "t2p5_eq"
@@ -540,7 +541,10 @@ def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
     assert doc_20["format"] == "fitq-sensitivity/1"
     assert doc_20["fitq_format"] == "2.0-dev"
     assert doc_20["starts"] == 2
-    assert doc_20["probe_points"] == {"low_mlp": "fq2_eq", "low_attn": "fq3_eq", "high": "fq4_eq"}
+    assert doc_20["probe_points"] == {
+        "low_mlp": "fq2_eq", "high_mlp": "fq4_eq",
+        "low_attn": "fq3_eq", "high_attn": "fq5_eq",
+    }
     assert set(doc_20["units"][units_meta[0]["uid"]].keys()) == set(automap.WIDTH_ORDER_20)
     assert set(doc_20["units"]["head"].keys()) == {"fq6", "8"}
 

@@ -23,6 +23,7 @@ from fitq.budget.probe_math import (
     DEFAULT_PROBE_PAIR,
     DEFAULT_SENSITIVITY_MODE,
     PROBE_PAIRS,
+    PROBE_PAIRS_20,
     SENSITIVITY_MODES,
 )
 from fitq.budget.rules import WIDTH_BITS
@@ -417,8 +418,10 @@ def validate_targeting_opts(
     if sens_mode is not None and sens_mode not in SENSITIVITY_MODES:
         raise error_cls(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sens_mode!r}")
     probe_pair = opts.get("probe_pair")
-    if probe_pair is not None and probe_pair not in PROBE_PAIRS:
-        raise error_cls(f"--probe-pair must be one of {tuple(PROBE_PAIRS)}, got {probe_pair!r}")
+    eff_fmt = str(opts.get("fmt") or "1.0")
+    valid_pairs = PROBE_PAIRS_20 if eff_fmt == "2.0-dev" else PROBE_PAIRS
+    if probe_pair is not None and probe_pair not in valid_pairs:
+        raise error_cls(f"--probe-pair must be one of {tuple(valid_pairs)} for format {eff_fmt!r}, got {probe_pair!r}")
 
 
 def enforce_prefer_speed_moe(prefer_speed: bool, is_moe: bool, *, error_cls: type[Exception] = ValueError) -> None:

@@ -73,10 +73,13 @@ DEFAULT_SENSITIVITY_MODE = "2pt-fp32"
 
 # Gaussian-sigma clipped rotated stand-in probe specs: name -> (qmax, clip_sigma)
 PROBE_SPECS: dict[str, tuple[float, float]] = {
+    "t2_eq": (3.0, 2.70),     # realized post-RHT rel_mse ~ 0.0680 (matches t2   = 0.06800)
     "t2p5_eq": (4.0, 2.55),   # realized post-RHT rel_mse ~ 0.0355 (matches t2p5 = 0.03520)
     "t3_eq": (6.0, 2.88),     # realized post-RHT rel_mse ~ 0.0198 (matches t3   = 0.01910)
+    "t3p5_eq": (10.0, 3.29),  # realized post-RHT rel_mse ~ 0.0091 (matches t3p5 = 0.00914)
     "t4_eq": (15.0, 3.55),    # realized post-RHT rel_mse ~ 0.0047 (matches t4   = 0.00452)
     "t5_eq": (31.0, 3.85),    # realized post-RHT rel_mse ~ 0.00116 (matches t5  = 0.00115)
+    "t6_eq": (66.0, 3.91),    # realized post-RHT rel_mse ~ 0.00030 (matches t6  = 0.000303)
 }
 PROBE_PAIRS: dict[str, dict[str, str]] = {
     "t2p5_t5": {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t5_eq"},
@@ -85,23 +88,56 @@ PROBE_PAIRS: dict[str, dict[str, str]] = {
 }
 # Calibrated FITQ 2.0-dev Gaussian-sigma clipped rotated stand-in probe specs: name -> (qmax, clip_sigma)
 PROBE_SPECS_20: dict[str, tuple[float, float]] = {
-    "fq2_eq": (3.0, 2.74),    # realized Gaussian rel_mse ~ 0.0700 (matches fq2   = 0.06990)
-    "fq2p5_eq": (4.0, 2.55),  # realized Gaussian rel_mse ~ 0.0355 (matches fq2p5 = 0.03554)
-    "fq3_eq": (6.0, 2.75),    # realized Gaussian rel_mse ~ 0.0184 (matches fq3   = 0.01838)
-    "fq4_eq": (15.0, 3.47),   # realized Gaussian rel_mse ~ 0.0045 (matches fq4   = 0.00451)
-    "fq5_eq": (31.0, 3.62),   # realized Gaussian rel_mse ~ 0.00116 (matches fq5  = 0.00116)
+    "fq0p5_eq": (1.0, 2.68),   # realized Gaussian rel_mse ~ 0.5521 (matches fq0p5  = 0.55206)
+    "fq0p75_eq": (1.0, 2.17),  # realized Gaussian rel_mse ~ 0.3865 (matches fq0p75 = 0.38617)
+    "fq1_eq": (1.0, 1.82),     # realized Gaussian rel_mse ~ 0.2819 (matches fq1    = 0.28281)
+    "fq1p25_eq": (1.0, 1.33),  # realized Gaussian rel_mse ~ 0.1936 (matches fq1p25 = 0.19335)
+    "fq1p5_eq": (2.0, 2.57),   # realized Gaussian rel_mse ~ 0.1385 (matches fq1p5  = 0.13897)
+    "fq1p75_eq": (2.0, 2.14),  # realized Gaussian rel_mse ~ 0.1004 (matches fq1p75 = 0.10022)
+    "fq2_eq": (3.0, 2.74),     # realized Gaussian rel_mse ~ 0.0700 (matches fq2    = 0.06990)
+    "fq2p5_eq": (4.0, 2.55),   # realized Gaussian rel_mse ~ 0.0355 (matches fq2p5  = 0.03554)
+    "fq3_eq": (6.0, 2.75),     # realized Gaussian rel_mse ~ 0.0184 (matches fq3    = 0.01838)
+    "fq3p5_eq": (10.0, 3.30),  # realized Gaussian rel_mse ~ 0.0092 (matches fq3p5  = 0.00919)
+    "fq4_eq": (15.0, 3.47),    # realized Gaussian rel_mse ~ 0.0045 (matches fq4    = 0.00451)
+    "fq4p5_eq": (22.0, 3.65),  # realized Gaussian rel_mse ~ 0.0023 (matches fq4p5  = 0.00231)
+    "fq5_eq": (31.0, 3.62),    # realized Gaussian rel_mse ~ 0.00116 (matches fq5   = 0.00116)
+    "fq5p5_eq": (45.0, 3.24),  # realized Gaussian rel_mse ~ 0.00060 (matches fq5p5 = 0.00060)
+    "fq6_eq": (66.0, 3.87),    # realized Gaussian rel_mse ~ 0.00030 (matches fq6   = 0.00030)
 }
 PROBE_PAIRS_20: dict[str, dict[str, str]] = {
     "t2p5_t5": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
     "t3_t5": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
     "t2p5_t4": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
-    "fq2_fq4": {"low_mlp": "fq2_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
+    "fq3_fq5": {
+        "low_experts": "fq3_eq", "high_experts": "fq5_eq",
+        "low_mlp": "fq2p5_eq", "high_mlp": "fq5_eq",
+        "low_attn": "fq4_eq", "high_attn": "fq6_eq",
+    },
+    "fq2_fq4": {
+        "low_mlp": "fq2_eq", "high_mlp": "fq4_eq",
+        "low_attn": "fq3_eq", "high_attn": "fq5_eq",
+    },
+    "fq1_fq2p5": {
+        "low_experts": "fq1_eq", "high_experts": "fq2p5_eq",
+        "low_mlp": "fq1_eq", "high_mlp": "fq3_eq",
+        "low_attn": "fq3_eq", "high_attn": "fq5_eq",
+    },
+    "fq0p5_fq1p75": {
+        "low_experts": "fq0p5_eq", "high_experts": "fq1p75_eq",
+        "low_mlp": "fq0p75_eq", "high_mlp": "fq2_eq",
+        "low_attn": "fq2p5_eq", "high_attn": "fq4_eq",
+    },
     "fq2_fq5": {"low_mlp": "fq2_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
     "fq2p5_fq5": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
-    "fq3_fq5": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
     "fq2p5_fq4": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
 }
 DEFAULT_PROBE_PAIR = "t2p5_t5"
+
+_WIDTH_TO_SPEC_10: dict[str, str] = {
+    "2": "t2_eq", "2.5": "t2p5_eq", "3": "t3_eq", "3.5": "t3p5_eq",
+    "4": "t4_eq", "t5": "t5_eq", "t6": "t6_eq",
+}
+_SPEC_TO_WIDTH_10: dict[str, str] = {v: k for k, v in _WIDTH_TO_SPEC_10.items()}
 
 GAMMA_DEFAULT = 0.50
 GAMMA_MIN = 0.25
@@ -449,18 +485,153 @@ def _rotated_standin_clipped(
     return q, ((err_sq / norm_sq) if norm_sq > 0.0 else 0.0)
 
 
+def select_probe_pair_for_budget(target_bpw: float | None, *, fmt: str = "1.0") -> str:
+    """Select budget-matched 2-point probe bracket for ``fmt`` (preserves ``t2p5_t5`` unchanged on FITQ 1.0)."""
+    if fmt == "1.0":
+        return DEFAULT_PROBE_PAIR
+    if fmt != "2.0-dev":
+        raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
+    if target_bpw is None or not math.isfinite(float(target_bpw)):
+        return "fq2_fq4"
+    b = float(target_bpw)
+    if b >= 3.75:
+        return "fq3_fq5"
+    if b >= 2.50:
+        return "fq2_fq4"
+    if b > 1.50:
+        return "fq1_fq2p5"
+    return "fq0p5_fq1p75"
+
+
+def standin_spec_for_width(width_key: str, *, fmt: str = "1.0") -> tuple[str, float, float]:
+    """Return calibrated rotated stand-in ``(spec_name, qmax, clip_sigma)`` for any canonical width key."""
+    wk = str(width_key).strip()
+    if fmt == "2.0-dev":
+        sname = wk if wk.endswith("_eq") else f"{wk}_eq"
+        if sname not in PROBE_SPECS_20:
+            raise ValueError(f"no 2.0-dev stand-in probe spec for width {width_key!r}")
+        qm, cs = PROBE_SPECS_20[sname]
+        return sname, qm, cs
+    if fmt == "1.0":
+        sname = wk if wk.endswith("_eq") else _WIDTH_TO_SPEC_10.get(wk)
+        if sname is None or sname not in PROBE_SPECS:
+            raise ValueError(f"no 1.0 stand-in probe spec for width {width_key!r}")
+        qm, cs = PROBE_SPECS[sname]
+        return sname, qm, cs
+    raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
+
+
+def probe_spec_to_width(spec_name: str, *, fmt: str = "1.0") -> str | None:
+    """Map a stand-in probe spec name (e.g. ``'fq1_eq'``, ``'t2p5_eq'``) to its canonical width key."""
+    s = str(spec_name).strip()
+    if fmt == "2.0-dev":
+        w = s[:-3] if s.endswith("_eq") else s
+        return w if w in _WIDTH_SORT_ORDER else None
+    if s in _SPEC_TO_WIDTH_10:
+        return _SPEC_TO_WIDTH_10[s]
+    return s if s in _WIDTH_TO_SPEC_10 else None
+
+
+def _probe_spec_name_from_points(role: str, pt: str, pair: dict[str, str]) -> str:
+    r = str(role).lower()
+    if pt == "lo":
+        if r == "experts":
+            return pair.get("low_experts") or pair["low_mlp"]
+        if r in ("mlp", "mlp_up", "mlp_down"):
+            return pair["low_mlp"]
+        return pair["low_attn"]
+    if pt == "hi":
+        if r == "experts":
+            return pair.get("high_experts") or pair.get("high_mlp") or pair["high"]
+        if r in ("mlp", "mlp_up", "mlp_down"):
+            return pair.get("high_mlp") or pair["high"]
+        return pair.get("high_attn") or pair["high"]
+    raise ValueError(f"unknown probe tag {pt!r}; expected 'lo' or 'hi'")
+
+
+def low_probe_width_for_unit(
+    role: str,
+    probe_points: dict[str, str] | None = None,
+    *,
+    probe_pair: str | None = None,
+    fmt: str = "1.0",
+) -> tuple[str | None, float | None]:
+    """Return ``(low_width_key, low_bits)`` actually probed for ``role`` in a 2-point sensitivity run."""
+    pair = dict(probe_points) if isinstance(probe_points, dict) and probe_points else None
+    if pair is None and probe_pair:
+        try:
+            pair = probe_points_for(str(probe_pair), fmt=fmt)
+        except ValueError:
+            return None, None
+    if not pair or "low_mlp" not in pair or "low_attn" not in pair:
+        return None, None
+    sname = _probe_spec_name_from_points(role, "lo", pair)
+    w_key = probe_spec_to_width(sname, fmt=fmt)
+    if w_key is None or w_key not in _WIDTH_SORT_ORDER:
+        return None, None
+    return w_key, float(_WIDTH_SORT_ORDER[w_key])
+
+
+def patch_curve_with_measured_lowbit(
+    curve: dict[str, float],
+    width_key: str,
+    measured_kl: float,
+    low_probe_width: str | None,
+    *,
+    fmt: str = "1.0",
+) -> dict[str, float]:
+    """Replace blind extrapolation below ``low_probe_width`` with a directly measured low-bit KL point."""
+    kl_m = float(measured_kl)
+    if not math.isfinite(kl_m) or kl_m < 0.0:
+        raise ValueError(f"measured_kl must be finite and >= 0, got {measured_kl!r}")
+    w_order = width_order_for(fmt)
+    w_mse = width_mse_map(fmt)
+    if width_key not in w_mse:
+        raise ValueError(f"unknown width {width_key!r} for format {fmt!r}")
+
+    out = {w: float(curve.get(w, 0.0)) for w in w_order}
+    b_meas = _WIDTH_SORT_ORDER[width_key]
+    m_meas = float(w_mse[width_key])
+    lp_w = low_probe_width if (low_probe_width in w_mse and _WIDTH_SORT_ORDER[low_probe_width] > b_meas) else None
+    kl_lp = float(out[lp_w]) if lp_w is not None else 0.0
+    m_lp = float(w_mse[lp_w]) if lp_w is not None else 0.0
+
+    # Clamp measured low-bit KL >= low_probe KL to preserve monotonicity
+    kl_eff = max(kl_m, kl_lp) if lp_w is not None else kl_m
+    old_at_meas = float(out[width_key])
+    out[width_key] = round(kl_eff, 10)
+
+    # Interpolate linearly in MSE for widths strictly between width_key and low_probe_width
+    if lp_w is not None and m_meas > m_lp + 1e-12:
+        b_lp = _WIDTH_SORT_ORDER[lp_w]
+        for w in w_order:
+            bw = _WIDTH_SORT_ORDER[w]
+            if b_meas < bw < b_lp:
+                t = (float(w_mse[w]) - m_lp) / (m_meas - m_lp)
+                out[w] = round(max(0.0, kl_lp + t * (kl_eff - kl_lp)), 10)
+
+    # Extrapolate widths strictly narrower than width_key from the measured low-bit anchor
+    for w in w_order:
+        if _WIDTH_SORT_ORDER[w] < b_meas:
+            scaled = kl_eff * (float(w_mse[w]) / max(m_meas, 1e-12))
+            if kl_eff > old_at_meas:
+                scaled = max(scaled, float(out[w]))
+            out[w] = round(max(0.0, scaled), 10)
+
+    # Enforce strict non-increasing monotonicity from narrowest to widest
+    run = None
+    for w in w_order:
+        run = out[w] if run is None else min(run, out[w])
+        out[w] = run
+    return out
+
+
 def _probe_spec_for_unit(
     role: str, pt: str, probe_pair: str = DEFAULT_PROBE_PAIR, *, fmt: str = "1.0",
 ) -> tuple[str, float, float]:
     """Resolve ``(spec_name, qmax, clip_sigma)`` for a unit role and 2-point probe tag ``'lo'`` or ``'hi'``."""
     pair = probe_points_for(probe_pair, fmt=fmt)
-    if pt == "hi":
-        name = pair["high"]
-    elif pt == "lo":
-        is_mlp_low = str(role).lower() in ("experts", "mlp", "mlp_up", "mlp_down")
-        name = pair["low_mlp"] if is_mlp_low else pair["low_attn"]
-    else:
-        raise ValueError(f"unknown probe tag {pt!r}; expected 'lo' or 'hi'")
+    name = _probe_spec_name_from_points(role, pt, pair)
     specs = PROBE_SPECS_20 if fmt == "2.0-dev" else PROBE_SPECS
     qmax, clip_sigma = specs[name]
     return name, qmax, clip_sigma

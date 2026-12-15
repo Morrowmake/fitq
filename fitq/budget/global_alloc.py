@@ -113,6 +113,7 @@ def _resolve_probe_pair_keys(
     fmt: str,
     sens_alias: dict[str, str],
     width_bits: dict[str, float],
+    role: str | None = None,
 ) -> tuple[str, str] | None:
     """Dynamically choose ``(lo_key, hi_key)`` from ``probe_points`` and available keys in ``curve_map``."""
     if len(curve_map) < 2:
@@ -120,8 +121,16 @@ def _resolve_probe_pair_keys(
     lo_cand: str | None = None
     hi_cand: str | None = None
     if isinstance(probe_points, dict) and probe_points:
-        lo_spec = probe_points.get("low_mlp" if is_mlp_or_exp else "low_attn") or probe_points.get("low_mlp")
-        hi_spec = probe_points.get("high")
+        r = str(role or "").lower()
+        if r == "experts":
+            lo_spec = probe_points.get("low_experts") or probe_points.get("low_mlp")
+            hi_spec = probe_points.get("high_experts") or probe_points.get("high_mlp") or probe_points.get("high")
+        elif is_mlp_or_exp:
+            lo_spec = probe_points.get("low_mlp")
+            hi_spec = probe_points.get("high_mlp") or probe_points.get("high")
+        else:
+            lo_spec = probe_points.get("low_attn") or probe_points.get("low_mlp")
+            hi_spec = probe_points.get("high_attn") or probe_points.get("high")
         lo_cand = _probe_spec_to_width_key(lo_spec, sens_alias)
         hi_cand = _probe_spec_to_width_key(hi_spec, sens_alias)
         if lo_cand in curve_map and hi_cand in curve_map and width_bits[lo_cand] < width_bits[hi_cand]:
@@ -275,7 +284,7 @@ def debias_sensitivity_doc(
                 dc_map = _extract_curve_kl_map((dom_units.get(d) or {}).get(uid), sens_alias, width_bits)
                 pair = _resolve_probe_pair_keys(
                     dc_map, probe_points, is_mlp_or_exp=is_mlp_or_exp,
-                    fmt=eff_fmt, sens_alias=sens_alias, width_bits=width_bits,
+                    fmt=eff_fmt, sens_alias=sens_alias, width_bits=width_bits, role=role,
                 )
                 if pair is not None:
                     dv = max(0.0, dc_map[pair[0]] - dc_map[pair[1]])
@@ -285,7 +294,7 @@ def debias_sensitivity_doc(
             raw_curve = _extract_curve_kl_map(raw_map.get(uid), sens_alias, width_bits)
             pair = _resolve_probe_pair_keys(
                 raw_curve, probe_points, is_mlp_or_exp=is_mlp_or_exp,
-                fmt=eff_fmt, sens_alias=sens_alias, width_bits=width_bits,
+                fmt=eff_fmt, sens_alias=sens_alias, width_bits=width_bits, role=role,
             )
             if pair is not None:
                 dv = max(0.0, raw_curve[pair[0]] - raw_curve[pair[1]])

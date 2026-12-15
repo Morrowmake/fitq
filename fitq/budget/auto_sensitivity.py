@@ -102,13 +102,17 @@ from fitq.budget.probe_math import (
     _write_sensitivity_json,
     accumulate_route_counts,
     enumerate_layer_stream_items,
+    low_probe_width_for_unit,
     merge_clean_shards,
     merge_shards,
     parse_row_slice,
+    patch_curve_with_measured_lowbit,
     plan_stream_waves,
     probe_points_for,
     pwrite_raw_tensor_rows,
     resolve_stream_wave_size,
+    select_probe_pair_for_budget,
+    standin_spec_for_width,
     width_mse_map,
     width_order_for,
 )
@@ -1483,6 +1487,322 @@ def run_auto_sensitivity(
     return res_out
 
 
+@torch.no_grad()
+def verify_lowbit_dense_units(
+    model_dir: Path | str,
+    text_dir: Path | str,
+    sens_dir: Path | str,
+    targets: list[tuple[str, str]],
+    *,
+    device: str = "cuda",
+    model_settings: str | None = None,
+    max_rows: int | None = None,
+    max_tokens: int | str | None = None,
+    seed: int | None = None,
+    clean_cache_dir: Path | str | None = None,
+    offload_experts: str = "auto",
+    offload_expert_chunk: int | None = None,
+    expert_source: str = "auto",
+    rot_in_sharded_max: int | None = 128,
+    tp_safe: int = 1,
+    fitq_fmt: str | None = None,
+) -> dict[str, Any]:
+    """Directly measure real end-to-end KL at proposed low widths (< low_probe_bits) for flagged dense units
+    and patch ``sensitivity.json`` atomically so nonlinear SwiGLU/attention cliffs are caught before conversion.
+    """
+    from fitq.convert.arch import load_arch
+    from fitq.convert.runtime.compat import restore_fp32_state, set_tf32_fp32
+    from fitq.format.hadamard import tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
+
+    sp = Path(sens_dir)
+    sens_path = sp if sp.is_file() else (sp / "sensitivity.json")
+    if not sens_path.is_file():
+        raise AutoSensitivityError(f"verify_lowbit_dense_units: sensitivity file not found at {sens_path}")
+    doc = json.loads(sens_path.read_text(encoding="utf-8"))
+    if not isinstance(doc, dict) or not isinstance(doc.get("units"), dict):
+        raise AutoSensitivityError(f"verify_lowbit_dense_units: invalid sensitivity document {sens_path}")
+    if not targets:
+        return {"path": str(sens_path), "verified": {}, "document": doc}
+
+    eff_fmt = str(fitq_fmt or doc.get("fitq_format") or "1.0")
+    eff_rows = int(max_rows if max_rows is not None else doc.get("rows", DEFAULT_MAX_ROWS))
+    eff_tokens = max_tokens if max_tokens is not None else int(doc.get("seq_len", DEFAULT_MAX_TOKENS))
+    eff_seed = int(seed if seed is not None else doc.get("seed", 0))
+    eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
+    eff_tp_safe = validate_tp_safe(int(tp_safe))
+
+    model_path, text_path = Path(model_dir), Path(text_dir)
+    info = (
+        automap.inspect_model(model_path, model_settings=model_settings, fmt=eff_fmt)
+        if eff_fmt == "2.0-dev"
+        else automap.inspect_model(model_path, model_settings=model_settings)
+    )
+    units_by_uid: dict[str, automap.AllocUnit] = {u.uid: u for u in info["units"]}
+    n_layers, st = int(info["n_layers"]), info.get("settings")
+
+    resolved_targets: list[tuple[automap.AllocUnit, str, str, float, float]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    for uid, w_key in targets:
+        if (uid, w_key) in seen_pairs:
+            continue
+        seen_pairs.add((uid, w_key))
+        u = units_by_uid.get(uid)
+        if u is None:
+            raise AutoSensitivityError(f"verify_lowbit_dense_units: unknown unit {uid!r} for model {model_path}")
+        sname, qm, cs = standin_spec_for_width(w_key, fmt=eff_fmt)
+        resolved_targets.append((u, str(w_key), sname, float(qm), float(cs)))
+    by_target_layer: dict[int, list[tuple[automap.AllocUnit, str, str, float, float]]] = {}
+    for item in resolved_targets:
+        by_target_layer.setdefault(int(item[0].layer), []).append(item)
+
+    ids, row_domains, _kl_i, _ex_i, _ex_d, _ex_idx, kl_mask, _km_src, valid_mask, _ex_vm = _load_calib_tokens_stratified_plan(
+        text_path, max_rows=eff_rows, max_tokens=eff_tokens, route_rows=None,
+        model_dir=model_path, return_kl_mask=True, return_valid_mask=True,
+    )
+    B, S = int(ids.shape[0]), int(ids.shape[1])
+    dom_rows = _group_rows_by_domain(row_domains)
+    domains = sorted(dom_rows.keys())
+    row_kl_weights = _row_scored_token_counts(B, S, kl_mask=kl_mask, valid_mask=valid_mask)
+
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
+    dtype = torch.float32
+    prev_fp32_state = set_tf32_fp32() if dev.type == "cuda" else None
+
+    arch = prefetcher = clean_reader = own_read_pool = None
+    verified_out: dict[str, dict[str, Any]] = {}
+    try:
+        arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
+                         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
+                         expert_source=expert_source)
+        if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
+            arch.ck.drop_read_cache = True
+        if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
+            own_read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="vlow-ck-read")
+            arch.read_pool = own_read_pool
+        sched_info = arch_schedule_info(arch, n_layers=n_layers)
+        sched, is_looped, has_history, apps_of = sched_info.sched, sched_info.is_looped, sched_info.has_history, sched_info.apps_of
+        prefetcher = _LayerPrefetcher(
+            arch, dev=dev, raw_cache_cap_bytes=0,
+            vram_reserve_gib=_proportional_vram_reserve_gib(dev, max_gib=18.0, frac=0.35),
+        )
+        tok_target = (16384 if (fb := _vram_budget_bytes(dev, reserve_gib=4.0)) >= (32 << 30) else (8192 if fb >= (16 << 30) else 4096)) if dev.type == "cuda" else 4096
+        row_bs = max(1, min(B, tok_target // max(1, S)))
+
+        if clean_cache_dir is not None and (Path(clean_cache_dir) / "clean_meta.json").is_file():
+            try:
+                clean_sig = _clean_cache_sig(
+                    model_path, ids, domains, n_layers, sched, dtype, bool(info["is_moe"]), int(info.get("n_experts") or 0),
+                    route_rows=eff_rows, sensitivity_mode=str(doc.get("sensitivity_mode") or DEFAULT_SENSITIVITY_MODE),
+                    seed=eff_seed, kl_mask=kl_mask, valid_mask=valid_mask,
+                )
+                clean_reader = _ReadOnlyCleanStore(Path(clean_cache_dir), clean_sig)
+            except Exception:
+                clean_reader = None
+
+        def _ple_ctx_v(layers_seq):
+            return _runner_ple_ctx(arch, layers_seq, ids, max_bytes=None)
+
+        def _unit_rot_in_max_v(W: torch.Tensor, u: automap.AllocUnit) -> int | None:
+            if not getattr(u, "is_col_sharded", False) or W.ndim < 2:
+                return None
+            if eff_tp_safe <= 1 and eff_rot_in_sharded_max is None:
+                return None
+            return tp_safe_block(int(W.shape[-1]), tp_div=eff_tp_safe, max_block=eff_rot_in_sharded_max)
+
+        def _run_l(layer_mod, l: int, h_in: torch.Tensor, app_idx: int) -> torch.Tensor:
+            chunks = []
+            for r0 in range(0, B, row_bs):
+                r1 = min(B, r0 + row_bs)
+                xb = h_in[r0:r1].to(dev, dtype)
+                yb = _run_app(arch, layer_mod, l, xb, ids[r0:r1], app_idx, is_looped)
+                chunks.append((arch.history_out(yb) if has_history else yb).detach().cpu())
+                del xb, yb
+            return torch.cat(chunks, dim=0)
+
+        def _final_norm_v(h_end: torch.Tensor) -> torch.Tensor:
+            return torch.cat([arch.final(h_end[r0:min(B, r0 + row_bs)].to(dev, dtype)).detach().cpu()
+                              for r0 in range(0, B, row_bs)], dim=0)
+
+        min_l = min(by_target_layer.keys())
+        active_streams: list[tuple[automap.AllocUnit, str, torch.Tensor]] = []
+        if not is_looped and not has_history:
+            if clean_reader is not None:
+                h_final_norm_cpu = _final_norm_v(clean_reader.get_full(n_layers))
+                start_l = min_l
+                h_cur_cpu = None
+            else:
+                h_cur_cpu = torch.cat([arch.embed(ids[r0:min(B, r0 + row_bs)]).detach().cpu()
+                                       for r0 in range(0, B, row_bs)], dim=0)
+                start_l = 0
+                h_final_norm_cpu = None
+            for l in range(start_l, n_layers):
+                nxt_l = l + 1 if l + 1 < n_layers else None
+                with _ple_ctx_v([l]):
+                    layer_mod = prefetcher.build(l, nxt_l)
+                    if clean_reader is None:
+                        assert h_cur_cpu is not None
+                        h_in_l = h_cur_cpu
+                        h_out_l = _run_l(layer_mod, l, h_in_l, l)
+                    else:
+                        h_in_l = clean_reader.get_full(l) if l in by_target_layer else None
+                        h_out_l = None
+                    active_streams = [(u_s, w_s, _run_l(layer_mod, l, hs, l)) for (u_s, w_s, hs) in active_streams]
+                    if l in by_target_layer:
+                        assert h_in_l is not None
+                        lpfx = arch.layer_prefix(l)
+                        for u_t, w_t, _sn, qm, cs in by_target_layer[l]:
+                            params = _match_unit_params(layer_mod, l, lpfx, u_t, st=st)
+                            saved = _save_params(params, dev)
+                            u_seed = _unit_seed(u_t.uid, eff_seed)
+                            for idx_p, p in enumerate(params):
+                                rim = _unit_rot_in_max_v(p.data, u_t)
+                                q_w, _e, _n, _pe = _rotated_standin_detail(
+                                    p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17,
+                                    rot_out=True, rot_in_max=rim, compute_dev=dev, qmax=qm, clip_sigma=cs,
+                                )
+                                p.data.copy_(q_w)
+                                del q_w
+                            y_q = _run_l(layer_mod, l, h_in_l, l)
+                            active_streams.append((u_t, w_t, y_q))
+                            _restore_params(params, saved, dev)
+                            del saved
+                    if clean_reader is None:
+                        h_cur_cpu = h_out_l
+                    del layer_mod, h_in_l, h_out_l
+                _free_mem(dev)
+            if h_final_norm_cpu is None:
+                assert h_cur_cpu is not None
+                h_final_norm_cpu = _final_norm_v(h_cur_cpu)
+                del h_cur_cpu
+        else:
+            # Looped / history fallback: compute clean activations per app, then propagate target unit streams
+            h_embed_v = torch.cat([(arch.history_out(eb) if has_history else eb).detach().cpu()
+                                   for r0 in range(0, B, row_bs) for eb in (arch.embed(ids[r0:min(B, r0 + row_bs)]),)], dim=0)
+            clean_hist: dict[int, torch.Tensor] = {0: h_embed_v}
+            for app_idx, (l, _p) in enumerate(sched):
+                with _ple_ctx_v([l]):
+                    lm = prefetcher.build(l, sched[app_idx + 1][0] if app_idx + 1 < len(sched) else None)
+                    chunks = []
+                    for r0 in range(0, B, row_bs):
+                        r1 = min(B, r0 + row_bs)
+                        if has_history:
+                            need = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
+                            xb = arch.history_pack(app_idx, {j: clean_hist[j][r0:r1].to(dev, dtype) for j in need})
+                        else:
+                            xb = clean_hist[app_idx][r0:r1].to(dev, dtype)
+                        yb = _run_app(arch, lm, l, xb, ids[r0:r1], app_idx, is_looped)
+                        chunks.append((arch.history_out(yb) if has_history else yb).detach().cpu())
+                        del xb, yb
+                    clean_hist[app_idx + 1] = torch.cat(chunks, dim=0)
+                    del lm
+                _free_mem(dev)
+            h_final_norm_cpu = _final_norm_v(clean_hist[len(sched)])
+            for u_t, w_t, _sn, qm, cs in resolved_targets:
+                ov = dict(clean_hist)
+                first_app = apps_of.get(u_t.layer, [u_t.layer])[0]
+                for app_idx in range(first_app, len(sched)):
+                    l2 = sched[app_idx][0]
+                    with _ple_ctx_v([l2]):
+                        lm = prefetcher.build(l2, None)
+                        saved = params = None
+                        if l2 == u_t.layer:
+                            lpfx = arch.layer_prefix(l2)
+                            params = _match_unit_params(lm, l2, lpfx, u_t, st=st)
+                            saved = _save_params(params, dev)
+                            u_seed = _unit_seed(u_t.uid, eff_seed)
+                            for idx_p, p in enumerate(params):
+                                rim = _unit_rot_in_max_v(p.data, u_t)
+                                q_w, _e, _n, _pe = _rotated_standin_detail(
+                                    p.data, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17,
+                                    rot_out=True, rot_in_max=rim, compute_dev=dev, qmax=qm, clip_sigma=cs,
+                                )
+                                p.data.copy_(q_w)
+                                del q_w
+                        chunks = []
+                        for r0 in range(0, B, row_bs):
+                            r1 = min(B, r0 + row_bs)
+                            if has_history:
+                                need = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
+                                xb = arch.history_pack(app_idx, {j: ov[j][r0:r1].to(dev, dtype) for j in need})
+                            else:
+                                xb = ov[app_idx][r0:r1].to(dev, dtype)
+                            yb = _run_app(arch, lm, l2, xb, ids[r0:r1], app_idx, is_looped)
+                            chunks.append((arch.history_out(yb) if has_history else yb).detach().cpu())
+                            del xb, yb
+                        ov[app_idx + 1] = torch.cat(chunks, dim=0)
+                        if saved is not None and params is not None:
+                            _restore_params(params, saved, dev)
+                        del lm, saved
+                    _free_mem(dev)
+                active_streams.append((u_t, w_t, ov[len(sched)]))
+
+        W_head_dev = arch.head_weight().detach().to(dev, dtype)
+        end_norms = [_final_norm_v(hs) for (_u, _w, hs) in active_streams]
+        kl_batches = _stream_kl_batched(
+            arch, h_final_norm_cpu, W_head_dev, end_norms, dev, dtype,
+            mode="hidden", kl_mask=kl_mask, valid_mask=valid_mask,
+        )
+        del W_head_dev, end_norms, h_final_norm_cpu
+
+        probe_points = doc.get("probe_points") if isinstance(doc.get("probe_points"), dict) else None
+        probe_pair = doc.get("probe_pair") if isinstance(doc.get("probe_pair"), str) else None
+        dom_units = doc.get("domain_units") if isinstance(doc.get("domain_units"), dict) else None
+        all_uids = list(doc["units"].keys())
+        lv_sec = doc.setdefault("lowbit_verified_units", {})
+
+        for (u_t, w_t, _hs), kl_rows in zip(active_streams, kl_batches):
+            d_kls: dict[str, float] = {}
+            for d, r_idxs in dom_rows.items():
+                d_val = _weighted_domain_mean(kl_rows, r_idxs, row_kl_weights)
+                if not math.isfinite(d_val) or d_val < 0.0:
+                    raise AutoSensitivityError(f"non-finite low-bit verification KL on {u_t.uid}@{w_t} ({d}): {d_val!r}")
+                d_kls[d] = max(0.0, float(d_val))
+            lp_w, _ = low_probe_width_for_unit(u_t.role, probe_points, probe_pair=probe_pair, fmt=eff_fmt)
+            old_curve = doc["units"].get(u_t.uid) or {}
+            old_pred = float(old_curve.get(w_t, 0.0))
+            if dom_units is not None and len(domains) > 1:
+                for d in domains:
+                    if isinstance(dom_units.get(d), dict) and u_t.uid in dom_units[d]:
+                        dom_units[d][u_t.uid] = patch_curve_with_measured_lowbit(
+                            dom_units[d][u_t.uid], w_t, d_kls[d], lp_w, fmt=eff_fmt,
+                        )
+                recomb = _combine_domain_curves(dom_units, all_uids)
+                if u_t.uid in recomb:
+                    doc["units"][u_t.uid] = recomb[u_t.uid]
+            else:
+                meas_mean = sum(d_kls.values()) / float(max(1, len(d_kls)))
+                doc["units"][u_t.uid] = patch_curve_with_measured_lowbit(
+                    old_curve, w_t, meas_mean, lp_w, fmt=eff_fmt,
+                )
+            new_kl = float(doc["units"][u_t.uid][w_t])
+            rec = {
+                "width": w_t,
+                "low_probe_width": lp_w,
+                "predicted_kl": round(old_pred, 10),
+                "measured_kl": round(new_kl, 10),
+                "ratio": round(new_kl / max(old_pred, 1e-12), 4),
+                "per_domain": {d: round(v, 10) for d, v in sorted(d_kls.items())},
+            }
+            lv_sec.setdefault(u_t.uid, {})[w_t] = rec
+            verified_out.setdefault(u_t.uid, {})[w_t] = rec
+        atomic_write_json(sens_path, doc, indent=2, sort_keys=True, trailing_newline=True)
+    finally:
+        if prefetcher is not None:
+            prefetcher.close()
+        if clean_reader is not None:
+            clean_reader.close()
+        if own_read_pool is not None:
+            own_read_pool.shutdown(wait=True)
+        if arch is not None:
+            del arch
+        if dev.type == "cuda" and prev_fp32_state is not None:
+            restore_fp32_state(prev_fp32_state)
+        _free_mem(dev, force=True)
+    return {"path": str(sens_path), "verified": verified_out, "document": doc}
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m fitq.budget.auto_sensitivity", description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1520,6 +1840,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--max-host-ram", default=None, metavar="SIZE", help="Optional host RAM ceiling (e.g. 64G) capping stream RAM budget")
     p.add_argument("--single-node", action="store_true",
                    help="Probe row-parallel inputs with uncapped wide Hadamard blocks (default caps cut inputs at 128)")
+    p.add_argument("--verify-lowbit", action="append", default=None, metavar="UID=WIDTH",
+                   help="Directly verify real KL for flagged every-token dense unit(s) below low_probe_bits and patch --out/sensitivity.json")
     return p
 
 
@@ -1528,6 +1850,28 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if a.offload_expert_chunk is not None and int(a.offload_expert_chunk) < 1:
             raise AutoSensitivityError(f"--offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
+        if a.verify_lowbit:
+            if not a.model or not a.text:
+                raise AutoSensitivityError("--verify-lowbit requires --model and --text")
+            v_targets: list[tuple[str, str]] = []
+            for raw_spec in a.verify_lowbit:
+                for tok in str(raw_spec).split(","):
+                    t = tok.strip()
+                    if not t:
+                        continue
+                    if "=" not in t:
+                        raise AutoSensitivityError(f"--verify-lowbit {t!r}: expected UID=WIDTH")
+                    uid_s, w_s = t.split("=", 1)
+                    v_targets.append((uid_s.strip(), w_s.strip()))
+            res_v = verify_lowbit_dense_units(
+                a.model, a.text, a.out, v_targets, device=a.device, model_settings=a.model_settings,
+                clean_cache_dir=a.clean_cache, offload_experts=a.offload_experts,
+                offload_expert_chunk=a.offload_expert_chunk, expert_source=a.expert_source,
+                rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128), tp_safe=1,
+                fitq_fmt=a.format if a.format != "1.0" else None,
+            )
+            print(f"[fitq auto_sensitivity] verified {len(v_targets)} low-bit dense unit(s) -> {res_v['path']}", flush=True)
+            return 0
         if a.merge:
             res = merge_shards(a.merge, a.out)
             print(f"[fitq auto_sensitivity] merged {len(a.merge)} shards ({len(res['document']['units'])} units) -> {res['path']}", flush=True)

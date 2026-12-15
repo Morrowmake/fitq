@@ -34,6 +34,7 @@ import time
 from pathlib import Path
 
 from fitq.budget import automap, rules
+from fitq.budget.probe_math import select_probe_pair_for_budget
 from fitq.budget.memory import (
     estimate_hout_segment as _estimate_hout_segment,
     hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes,
@@ -944,11 +945,19 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "config": ingest_meta,
         })
 
+    # Budget-matched probe pair auto-selection on FITQ 2.0-dev when --probe-pair was not explicitly given
+    # (preserves FITQ 1.0 default t2p5_t5 unchanged).
+    eff_probe_pair = (
+        select_probe_pair_for_budget(sizing.get("target_bpw"), fmt=fitq_fmt)
+        if (fitq_fmt == "2.0-dev" and not opts.get("probe_pair_explicit", False))
+        else str(opts["probe_pair"])
+    )
+
     # Optional sensitivity + plan_map stages when --quality max is chosen without precomputed --sensitivity DIR
     if runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
         sens_mode = str(opts["sensitivity_mode"])
-        sens_pair = str(opts["probe_pair"])
+        sens_pair = eff_probe_pair
         def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
             cmd = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
                    "--device", dev_s, "--sensitivity-mode", sens_mode]
@@ -1195,7 +1204,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     plan = {
         "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
         "moe": is_moe, "looped": is_looped, "total_params": total_params, "quality": quality,
-        "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": opts["probe_pair"],
+        "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": eff_probe_pair,
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"], "vision": opts["vision"],
         "mtp": opts["mtp"], "embedding": opts["embedding"], "table": opts["table"],
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
@@ -1402,8 +1411,17 @@ def _run_ingest_stage(stage: dict) -> int:
         return 2
 
 
-def _run_plan_map_stage(stage: dict) -> int:
-    """Re-run unified ``automap.generate(..., alloc='sensitivity')`` after ``auto_sensitivity`` completes."""
+def _run_plan_map_stage(
+    stage: dict,
+    *,
+    verify_lowbit_ctx: dict | None = None,
+    single_gpu_env: dict[str, str] | None = None,
+) -> int:
+    """Re-run unified ``automap.generate(..., alloc='sensitivity')`` after ``auto_sensitivity`` completes.
+
+    If any every-token dense unit is assigned a width strictly below its lowest probed width,
+    directly measures that unit's real KL at the proposed low width in a clean subprocess and re-solves.
+    """
     cfg = stage["config"]
     pm_fmt = str(cfg.get("fitq_format") or "1.0")
     try:
@@ -1416,7 +1434,46 @@ def _run_plan_map_stage(stage: dict) -> int:
         )
         if pm_fmt != "1.0":
             am_kw["fmt"] = pm_fmt
-        gen = automap.generate(Path(cfg["model"]), **am_kw)
+        model_p = Path(cfg["model"])
+        gen = automap.generate(model_p, **am_kw)
+        if verify_lowbit_ctx is not None:
+            info_v = (
+                automap.inspect_model(model_p, model_settings=cfg.get("model_settings"), fmt=pm_fmt)
+                if pm_fmt == "2.0-dev"
+                else automap.inspect_model(model_p, model_settings=cfg.get("model_settings"))
+            )
+            for _round in range(2):
+                flagged = automap.find_dense_units_below_probe(
+                    gen["width_map"], info_v["units"], Path(cfg["sensitivity_dir"]), fmt=pm_fmt,
+                )
+                if not flagged:
+                    break
+                v_argv = [
+                    "--model", str(model_p),
+                    "--text", str(verify_lowbit_ctx["text_dir"]),
+                    "--out", str(cfg["sensitivity_dir"]),
+                    "--device", str(verify_lowbit_ctx["device"]),
+                ]
+                if pm_fmt != "1.0":
+                    v_argv += ["--format", pm_fmt]
+                if cfg.get("model_settings"):
+                    v_argv += ["--model-settings", str(cfg["model_settings"])]
+                if verify_lowbit_ctx.get("single_node"):
+                    v_argv.append("--single-node")
+                v_argv += list(verify_lowbit_ctx.get("offload_argv") or ())
+                for fl in flagged:
+                    v_argv += ["--verify-lowbit", f"{fl['uid']}={fl['width']}"]
+                print(
+                    f"[fitq quantize] verifying {len(flagged)} dense unit(s) assigned below low probe width: "
+                    + ", ".join(f"{fl['uid']}@{fl['width']}(<{fl['low_probe_width']})" for fl in flagged[:6]),
+                    flush=True,
+                )
+                v_rc = _run_stage_subprocess(
+                    "fitq.budget.auto_sensitivity", v_argv, extra_env=(dict(single_gpu_env) if single_gpu_env else None),
+                )
+                if v_rc != 0:
+                    raise automap.AutoMapError(f"low-bit dense verification failed with exit code {v_rc}")
+                gen = automap.generate(model_p, **am_kw)
         s = gen["summary"]
         enforce_lowbit_gate(
             bool(s.get("needs_lowbit")),
@@ -1724,7 +1781,22 @@ def main(argv: list[str] | None = None) -> int:
             if sname == "ingest":
                 rc = _run_ingest_stage(stage)
             elif sname == "plan_map":
-                rc = _run_plan_map_stage(stage)
+                sens_st = next((st_s for st_s in stages if st_s["name"] == "sensitivity"), None)
+                vl_ctx = None
+                if sens_st is not None:
+                    s_argv = sens_st.get("argv") or []
+                    t_dir = s_argv[s_argv.index("--text") + 1] if "--text" in s_argv else str(work_dir / "calib")
+                    s_dev = s_argv[s_argv.index("--device") + 1] if "--device" in s_argv else ("cuda:0" if gpus else a.device)
+                    vl_ctx = {
+                        "text_dir": t_dir,
+                        "device": s_dev,
+                        "single_node": "--single-node" in s_argv,
+                        "offload_argv": [
+                            tok for flag in ("--offload-experts", "--offload-expert-chunk", "--expert-source")
+                            if flag in s_argv for tok in (flag, s_argv[s_argv.index(flag) + 1])
+                        ],
+                    }
+                rc = _run_plan_map_stage(stage, verify_lowbit_ctx=vl_ctx, single_gpu_env=single_gpu_env or None)
             elif sname == "sensitivity" and "multi_gpu" in stage:
                 rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
             elif sname == "hout":

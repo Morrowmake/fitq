@@ -25,6 +25,7 @@ from fitq.budget.solver import (
     DEFAULT_PROBE_PAIR,
     DEFAULT_SENSITIVITY_MODE,
     PROBE_PAIRS,
+    PROBE_PAIRS_20,
     SENSITIVITY_MODES,
     build_automap_kwargs,
     enforce_prefer_speed_moe,
@@ -43,6 +44,14 @@ def _bits_arg(raw: str) -> int | float:
         return parse_bits(raw, snapshot="2.0-dev")
     except ValueError as e:
         raise argparse.ArgumentTypeError(str(e)) from None
+
+
+class _ExplicitProbePairAction(argparse.Action):
+    """Store ``--probe-pair`` while recording that the user supplied it explicitly."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_probe_pair_explicit", True)
 
 
 def _positive_int_arg(raw: str) -> int:
@@ -115,8 +124,9 @@ def add_targeting_arguments(
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
     g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
                        help="Sensitivity probe mode for --quality max: 2pt-fp32 (default) or 1pt-legacy")
-    g_adv.add_argument("--probe-pair", choices=list(PROBE_PAIRS), default=DEFAULT_PROBE_PAIR,
-                       help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR})")
+    g_adv.add_argument("--probe-pair", choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
+                       default=DEFAULT_PROBE_PAIR, action=_ExplicitProbePairAction,
+                       help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR} on 1.0, budget-matched on 2.0-dev)")
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
                        help="Optional explicit model settings JSON path")
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
@@ -222,6 +232,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "sensitivity": a.sensitivity,
         "sensitivity_mode": str(getattr(a, "sensitivity_mode", DEFAULT_SENSITIVITY_MODE) or DEFAULT_SENSITIVITY_MODE),
         "probe_pair": str(getattr(a, "probe_pair", DEFAULT_PROBE_PAIR) or DEFAULT_PROBE_PAIR),
+        "probe_pair_explicit": bool(getattr(a, "_probe_pair_explicit", False)),
+        "fmt": fitq_fmt,
         "quality": eff_quality,
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
