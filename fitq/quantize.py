@@ -491,6 +491,24 @@ def _compute_moe_pipeline_depth(
     return max(2, min(target, max_by_disk))
 
 
+def _model_max_position_embeddings(model_dir: Path) -> int | None:
+    """Return positive ``max_position_embeddings`` from ``config.json`` (text_config first), else None."""
+    cfg_p = Path(model_dir) / "config.json"
+    if not cfg_p.is_file():
+        return None
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(cfg, dict):
+        return None
+    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    for raw in (tc.get("max_position_embeddings"), cfg.get("max_position_embeddings")):
+        if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
+            return int(raw)
+    return None
+
+
 def _compute_calib_bs(seq_len: int) -> int:
     """R9: Token-budget-safe ``--calib-bs`` so ``--seq-len > 4096`` never crashes driver.py."""
     return min(8, max(1, 32768 // max(1, int(seq_len))))
@@ -556,6 +574,21 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--calib-bs must be >= 1, got {calib_bs}")
     if getattr(a, "coverage_rows", None) is not None and int(a.coverage_rows) < 0:
         raise QuantizeError(f"--coverage-rows must be >= 0, got {a.coverage_rows}")
+    raw_long_rows = getattr(a, "long_calib_rows", None)
+    if raw_long_rows is not None and (isinstance(raw_long_rows, bool) or int(raw_long_rows) < 0):
+        raise QuantizeError(f"--long-calib-rows must be >= 0, got {raw_long_rows}")
+    raw_long_seq_len = getattr(a, "long_seq_len", text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN)
+    if raw_long_seq_len is None:
+        req_long_seq_len = text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN
+    elif isinstance(raw_long_seq_len, bool):
+        raise QuantizeError(f"--long-seq-len must be an integer >= 16, got {raw_long_seq_len!r}")
+    else:
+        try:
+            req_long_seq_len = int(raw_long_seq_len)
+        except (TypeError, ValueError):
+            raise QuantizeError(f"--long-seq-len must be an integer >= 16, got {raw_long_seq_len!r}") from None
+        if req_long_seq_len < 16:
+            raise QuantizeError(f"--long-seq-len must be >= 16, got {req_long_seq_len}")
     raw_seq_len = getattr(a, "seq_len", 2048)
     if isinstance(raw_seq_len, str) and raw_seq_len.strip().lower() == "auto":
         req_seq_len: int | None = None
@@ -813,12 +846,28 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     eff_extra_cov: int = 0
     s_sparse = detect_sparse_attention_threshold(model_dir)
     eff_seq_len: int = recommended_seq_len(model_dir, default=2048) if req_seq_len is None else int(req_seq_len)
+    model_max_pos = _model_max_position_embeddings(model_dir)
+    eff_long_seq_len = min(req_long_seq_len, model_max_pos) if model_max_pos is not None else req_long_seq_len
+    eff_long_rows = (
+        int(raw_long_rows)
+        if raw_long_rows is not None
+        else (text_ingest.DEFAULT_LONG_CALIB_ROWS if fitq_fmt == "2.0-dev" else 0)
+    )
+    if eff_long_seq_len <= eff_seq_len:
+        eff_long_rows = 0
     if text_is_prebuilt:
         effective_text_dir = Path(parsed_text[0][1])
         pre_total, pre_base, pre_seq_len = _peek_prebuilt_calib_meta(effective_text_dir)
         if pre_seq_len is not None:
             eff_seq_len = pre_seq_len
-        if s_sparse is not None and eff_seq_len <= s_sparse:
+        pre_long_seq_len = 0
+        try:
+            _pm_pre = json.loads((effective_text_dir / "manifest.json").read_text(encoding="utf-8"))
+            if int(_pm_pre.get("long_rows") or 0) > 0:
+                pre_long_seq_len = int(_pm_pre.get("long_seq_len") or 0)
+        except Exception:
+            pass
+        if s_sparse is not None and max(eff_seq_len, pre_long_seq_len) <= s_sparse:
             print(
                 f"[fitq quantize] WARNING: sparse-indexer model has S_sparse={s_sparse} tokens, but effective "
                 f"seq_len={eff_seq_len} <= {s_sparse} (attention stays in dense fallback); pass --seq-len auto or >= {recommended_seq_len(model_dir)} to activate sparse indexing.",
@@ -848,7 +897,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         except Exception:
             pass
     else:
-        if s_sparse is not None and eff_seq_len <= s_sparse:
+        if s_sparse is not None and max(eff_seq_len, eff_long_seq_len if eff_long_rows > 0 else 0) <= s_sparse:
             print(
                 f"[fitq quantize] WARNING: sparse-indexer model has S_sparse={s_sparse} tokens, but --seq-len={eff_seq_len} "
                 f"<= {s_sparse} (attention stays in dense fallback); pass --seq-len auto or >= {recommended_seq_len(model_dir)} to activate sparse indexing.",
@@ -885,6 +934,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "pad_coverage_from_default": not bool(getattr(a, "no_coverage_pad", False)),
             "trust_remote_code": bool(getattr(a, "trust_remote_code", False)),
         }
+        if eff_long_rows > 0:
+            ingest_meta["long_rows"] = eff_long_rows
+            ingest_meta["long_seq_len"] = eff_long_seq_len
         stages.append({
             "name": "ingest",
             "module": "fitq.text.ingest",
@@ -1022,6 +1074,21 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     ]
     if fitq_fmt == "2.0-dev" or starts != 1:
         conv_argv += ["--starts", str(starts)]
+    raw_shard_gb = str(getattr(a, "shard_gb", "auto") if getattr(a, "shard_gb", None) is not None else "auto").strip().lower()
+    if raw_shard_gb == "auto":
+        est_disk_gib = float(sizing.get("est_disk_gib") or sizing.get("est_gpu_gib") or 0.0)
+        eff_shard_gb = 4.0 if (fitq_fmt == "2.0-dev" and est_disk_gib > 8.0) else 0.0
+    else:
+        try:
+            eff_shard_gb = float(raw_shard_gb)
+        except ValueError:
+            raise QuantizeError(f"--shard-gb {raw_shard_gb!r}: expected 'auto', '0', or a positive GiB float") from None
+        if not math.isfinite(eff_shard_gb) or eff_shard_gb < 0.0:
+            raise QuantizeError(f"--shard-gb {raw_shard_gb!r}: must be >= 0")
+        if eff_shard_gb > 0.0 and fitq_fmt != "2.0-dev":
+            raise QuantizeError(f"--shard-gb {eff_shard_gb}: sharded storage requires --format 2.0-dev (got {fitq_fmt!r})")
+    if eff_shard_gb > 0.0:
+        conv_argv += ["--shard-gb", f"{eff_shard_gb:g}"]
     if opts["embedding"] != "int8row":
         conv_argv += ["--embedding", opts["embedding"]]
     if getattr(a, "low_disk", False):
@@ -1086,8 +1153,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if is_looped:
         eff_carry_i = max(1, int(carry_mult)) if carry_mult is not None else max(hc_mult, 9)
         h_dim_l = int(info.get("hidden_size") or 4096)
+        long_tok_est = (eff_long_rows * eff_long_seq_len) if eff_long_rows > 0 else 0
         conv_stage["looped_scratch_bytes"] = int(
-            (max(0, n_apps_i - n_layers_i) + 2 * eff_carry_i) * n_est_rows * eff_seq_len * h_dim_l * 2
+            (max(0, n_apps_i - n_layers_i) + 2 * eff_carry_i) * (n_est_rows * eff_seq_len + long_tok_est) * h_dim_l * 2
         )
     if len(gpus) > 1:
         cap_shards = ["--capture-shards", str(len(gpus))]
@@ -1205,6 +1273,10 @@ def parser() -> argparse.ArgumentParser:
                         help="Extra MoE coverage pool rows to pack from plain text (default: auto-sized from expert count)")
     g_exec.add_argument("--seq-len", default="2048", metavar="auto|N",
                         help="Sequence length per packed calibration row: integer >= 16 (default: 2048) or opt-in 'auto' (>= 4096 on sparse-indexer models)")
+    g_exec.add_argument("--long-calib-rows", type=int, default=None, metavar="N",
+                        help=f"Unpacked long-context calibration rows fed into H_in capture (default: {text_ingest.DEFAULT_LONG_CALIB_ROWS} on 2.0-dev, 0 on 1.0; 0 disables)")
+    g_exec.add_argument("--long-seq-len", type=int, default=text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN, metavar="N",
+                        help=f"Sequence length for long-context calibration rows (default: {text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN}, capped by model max_position_embeddings)")
     g_exec.add_argument("--domain-weights", default=None, metavar="CAT=W,...",
                         help="Optional category weights for plain text ingestion (e.g. code=0.6,chat=0.4)")
     g_exec.add_argument("--pack-mode", default=DEFAULT_PACK_MODE, choices=("pack", "single-doc"),
@@ -1250,6 +1322,9 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--low-disk", action="store_true",
                        help="Delete each work/layers/*.pt checkpoint immediately after copying it into model.fitq "
                             "(disables crash-resume during final assembly; cannot be combined with --keep-work)")
+    g_adv.add_argument("--shard-gb", default="auto", metavar="auto|0|GIB",
+                       help="FITQ 2.x output sharding target in GiB: auto (default: 4 GiB shards on 2.0-dev when "
+                            "estimated output > 8 GiB, single file on 1.0 or small models), 0 (single file), or GIB > 0")
     g_adv.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"],
                        help="Within-layer MoE expert CPU offload: auto (default, triggers only when a layer's experts "
                             "exceed GPU VRAM headroom) | always | never")
@@ -1290,6 +1365,8 @@ def _run_ingest_stage(stage: dict) -> int:
             rows=cfg["rows"],
             extra_coverage_rows=cfg["extra_coverage_rows"],
             seq_len=cfg["seq_len"],
+            long_rows=int(cfg.get("long_rows", 0)),
+            long_seq_len=int(cfg.get("long_seq_len", text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN)),
             domain_weights=cfg["domain_weights"],
             pack_mode=str(cfg.get("pack_mode", DEFAULT_PACK_MODE)),
             no_stitch=bool(cfg.get("no_stitch", False)),
@@ -1302,8 +1379,11 @@ def _run_ingest_stage(stage: dict) -> int:
         base_st = int(man.get("base_stitched_rows", 0))
         cov_pad = int(man.get("coverage_padded_rows", 0))
         pad_suffix = f", coverage_padded={cov_pad}" if cov_pad > 0 else ""
+        long_r = int(man.get("long_rows") or 0)
+        long_s = int(man.get("long_seq_len") or 0)
+        long_suffix = f" + {long_r}x{long_s} long_context" if long_r > 0 else ""
         print(
-            f"[fitq quantize] ingested {man['rows']}x{man['seq_len']} calibration rows "
+            f"[fitq quantize] ingested {man['rows']}x{man['seq_len']}{long_suffix} calibration rows "
             f"(unbroken={unb}, stitched={st}{pad_suffix}) -> {res['dir']}",
             flush=True,
         )

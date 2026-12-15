@@ -420,18 +420,22 @@ def _prepare_hessians_batch_fp64(
     diag = Hc.diagonal(dim1=-2, dim2=-1)
     dead = diag <= 0
     live = ~dead
-    if bool(dead.any()):
+    has_dead = bool(dead.any())
+    if has_dead:
         # Explicit zero fill avoids signed zeros and Inf*0 -> NaN on extreme off-diagonals
         Hc.masked_fill_(dead.unsqueeze(1) | dead.unsqueeze(2), 0.0)
-    # Always use the exact per-matrix scalar live-diagonal mean so damping is batch-independent to 0 ULP
-    mean_live = torch.empty((B,), dtype=torch.float64, device=dev)
-    for i in range(B):
-        if bool(live[i].any()):
-            mean_live[i] = diag[i][live[i]].mean()
-        else:
-            mean_live[i] = 1.0
+        mean_live = torch.empty((B,), dtype=torch.float64, device=dev)
+        for i in range(B):
+            if bool(live[i].any()):
+                mean_live[i] = diag[i][live[i]].mean()
+            else:
+                mean_live[i] = 1.0
+    else:
+        # Contiguous 1D slice matches prepare_hessian's diag[live].mean() to 0 ULP with 0 CPU-GPU syncs
+        d_c = diag.contiguous()
+        mean_live = torch.stack([d_c[i].mean() for i in range(B)])
     diag.add_((damp * mean_live).unsqueeze(1))
-    if bool(dead.any()):
+    if has_dead:
         diag.masked_fill_(dead, 1.0)
     if not bool(torch.isfinite(Hc).all()):
         for i in range(B):

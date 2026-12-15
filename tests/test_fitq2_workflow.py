@@ -322,7 +322,6 @@ def _make_tiny_target_fitq(path: Path, *, fmt: str = "2.0-dev") -> Path:
         "names": NAMES_01.as_dict(),
         "partial": None,
         "model": {"model_type": "qwen3", "config_sha256": cfg_sha},
-        **({"required_features": ["fp32_scales"]} if fmt == "2.0-dev" else {}),
     }
     w = Writer(path, path.parent / f"spool_{path.stem}", names=NAMES_01)
     w.add(rec)
@@ -367,10 +366,11 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
     assert ok_pair, why_pair
 
     with fitq_read(out_p8) as f:
+        assert f.version == 2
         assert f.snapshot == "2.0-dev"
-        assert f.meta["required_features"] == ["fp32_scales"]
+        assert "required_features" not in f.meta
         qname = "model.layers.0.self_attn.q_proj.weight"
-        assert f.entry(qname)["s_row_dtype"] == "fp32"
+        assert "s_row_dtype" not in f.entry(qname)
         s_row = f.packed(qname)["s_row"]
         assert s_row.dtype == torch.float32
         assert not torch.equal(s_row, s_row.to(torch.float16).to(torch.float32))
@@ -387,11 +387,12 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
         rep_pk = verify_target(out_pk, check_payloads=True)
         assert rep_pk["ok"], f"verify_target failed for {code_name}: {rep_pk['errors']}"
         with fitq_read(out_pk) as f:
+            assert f.version == 2
             assert f.snapshot == "2.0-dev"
-            assert f.meta["required_features"] == ["fp32_scales"]
+            assert "required_features" not in f.meta
             qname = "model.layers.0.self_attn.q_proj.weight"
             assert f.entry(qname)["code"] == code_name
-            assert f.entry(qname)["s_row_dtype"] == "fp32"
+            assert "s_row_dtype" not in f.entry(qname)
             assert f.packed(qname)["s_row"].dtype == torch.float32
 
     # 3. FITQ 1.0 plain8 drafter stays strict (FP16 scales, no required_features)

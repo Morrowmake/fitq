@@ -1513,18 +1513,9 @@ def generate(
                     continue
                 err_vec = expert_errors.get(u.uid)
                 u_res = usage_by_layer.get(u.layer)
-                kind_u = expert_kind_of_unit(u)
-                re_w = (
-                    _compute_per_expert_routed_energy_weight(
-                        u.layer, kind_u, n_experts, route_counts, routed_energy,
-                        combine=per_expert_combine, max_weight=per_expert_max_weight,
-                    )
-                    if routed_energy is not None
-                    else None
-                )
                 w_res = _compute_per_expert_weights(
                     u, n_experts, route_counts,
-                    expert_err_vec=err_vec, routed_energy_weight=re_w,
+                    expert_err_vec=err_vec, routed_energy=routed_energy,
                     combine=per_expert_combine, max_weight=per_expert_max_weight,
                     beta=per_expert_beta, usage_res=u_res,
                 )
@@ -1572,15 +1563,6 @@ def generate(
                     u_curve = {w: base_q(u, w) for w in w_order}
                     err_vec = expert_errors.get(u.uid)
                     u_res = usage_by_layer.get(u.layer)
-                    kind_u = u.expert_kind if u.expert_kind in ("down", "gate_up") else ("down" if u.uid.endswith(".down") else "gate_up")
-                    re_w = (
-                        _compute_per_expert_routed_energy_weight(
-                            u.layer, kind_u, n_experts, route_counts, routed_energy,
-                            combine=per_expert_combine, max_weight=per_expert_max_weight,
-                        )
-                        if routed_energy is not None
-                        else None
-                    )
                     base_al = list(allowed[u.uid])
                     lo_b, hi_b = _width_bits(base_al[0]), _width_bits(base_al[-1])
                     base_bits = {_width_bits(bw) for bw in base_al}
@@ -1588,7 +1570,7 @@ def generate(
                     def _eval_pe(w_arg: str):
                         return _evaluate_per_expert_option(
                             u, w_arg, n_experts, topk, route_counts,
-                            expert_err_vec=err_vec, routed_energy_weight=re_w, unit_damage_curve=u_curve,
+                            expert_err_vec=err_vec, routed_energy=routed_energy, unit_damage_curve=u_curve,
                             prefer_speed=prefer_speed, allow_lowbit=eff_pe_allow_lowbit,
                             combine=per_expert_combine, max_weight=per_expert_max_weight,
                             beta=per_expert_beta, usage_res=u_res,

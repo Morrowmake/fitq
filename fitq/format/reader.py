@@ -27,10 +27,13 @@ from fitq.format.header import (
     FORMAT_MAGIC,
     FORMAT_NAME,
     FORMAT_VERSION,
+    FORMAT_VERSION_20,
     KIND_KEYS,
+    KIND_KEYS_V2,
     KINDS_02,
     MATRIX_KINDS,
     NAMES_01,
+    OPTIONAL_COMMON_KEYS,
     OPTIONAL_MATRIX_KEYS,
     PREFIX_BYTES,
     READER_META_KEYS,
@@ -63,12 +66,16 @@ from fitq.format.header import (
     canonical_json,
     check_partial,
     check_required_features,
+    check_shards_meta,
     check_source_files,
     check_stored_unit,
     code_choice,
     dequant_packed,
     dequant_u8,
+    entry_code_params,
+    expected_shard_sizes,
     expected_size,
+    header_weights_sha256,
     part_sizes,
     record_choice,
     resolve_weights_path,
@@ -121,7 +128,15 @@ def _check_common(name: str, e) -> None:
             raise HxFormatError(f"{name}.{p}: part must be [offset, nbytes], got {v!r}")
 
 
-def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, legacy: bool = False):
+def _check_entry(
+    name: str,
+    e: dict,
+    tensors: dict,
+    snapshot: str = "0.1",
+    *,
+    legacy: bool = False,
+    version: int = FORMAT_VERSION,
+):
     """Every rule of a record. Raises HxUnknownRecord for a record this reader does not know (after _check_common),
     HxFormatError for a broken known one. snapshot: the file's code set (codes.snapshot_of); a code or kind of the
     other set is read in its own (meta.snapshot never refuses, SPEC 1.0 §B)."""
@@ -129,15 +144,24 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
                         removed_message, test_codes_on)
     _check_common(name, e)
     kind = e["kind"]
+    is_v2 = int(version) >= FORMAT_VERSION_20
     if kind not in KIND_KEYS or (not legacy and kind in RETIRED_10):
         raise HxUnknownRecord(name, "kind", f"unknown or retired kind {kind!r}")
-    want = set(COMMON_KEYS) | set(KIND_KEYS[kind])
-    opt = set(OPTIONAL_MATRIX_KEYS) if (kind in MATRIX_KINDS and snapshot == "2.0-dev") else set()
+    if is_v2:
+        want = set(COMMON_KEYS) | set(KIND_KEYS_V2[kind])
+        opt = set(OPTIONAL_COMMON_KEYS)
+    else:
+        want = set(COMMON_KEYS) | set(KIND_KEYS[kind])
+        opt = set(OPTIONAL_MATRIX_KEYS) if (kind in MATRIX_KINDS and snapshot == "2.0-dev") else set()
+        if snapshot == "2.0-dev":
+            opt |= set(OPTIONAL_COMMON_KEYS)
     if not want <= set(e):
         raise HxFormatError(f"{name}: keys {sorted(e)}, kind {kind} has exactly {sorted(want)}")
     extra = set(e) - want
     if extra - opt:
         raise HxUnknownRecord(name, sorted(extra - opt)[0], f"key not defined for kind {kind}")
+    if "shard" in e and not (_int(e["shard"]) and e["shard"] >= 0):
+        raise HxFormatError(f"{name}: shard must be a non-negative int, got {e['shard']!r}")
     if "s_row_dtype" in e and e["s_row_dtype"] != "fp32":
         raise HxFormatError(f"{name}: s_row_dtype {e['s_row_dtype']!r} must be 'fp32' when present")
     if "code" in e and not known_code(e["code"]):
@@ -170,6 +194,8 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
             if not isinstance(s, dict) or s.get("kind") != "signs" or s.get("n") != K or s.get("block") != e["rot_in"]:
                 raise HxFormatError(f"{name}: sign_in {e['sign_in']!r} is not a stored sign vector of n = {K}, "
                                     f"block = {e['rot_in']}")
+    cc = None
+    L_e = kS_e = V_e = 0
     if kind == "packed" or kind in PACKED_ROW_KINDS:
         if not (isinstance(e["code"], str) and isinstance(e["effort"], str)):
             raise HxFormatError(f"{name}: code / effort must be strings")
@@ -179,10 +205,12 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
             if want_k != kind:
                 raise HxFormatError(f"{name}: {kind} code {e['code']!r} ({cc.bits_per_weight} bits): a 4-bit code type's "
                                     f"table is a packed4row, any other code type's a packedrow (legacy 0.2)")
-        mine = dict(centre=float(cc.centre), L=int(cc.L), kS=int(cc.kS), V=int(cc.V))
-        for k, v in mine.items():
-            if e[k] != v or type(e[k]) is not type(v):
-                raise HxFormatError(f"{name}: {k} = {e[k]!r}, code type {cc.name} has {v!r}")
+        if not is_v2:
+            mine = dict(centre=float(cc.centre), L=int(cc.L), kS=int(cc.kS), V=int(cc.V))
+            for k, v in mine.items():
+                if e[k] != v or type(e[k]) is not type(v):
+                    raise HxFormatError(f"{name}: {k} = {e[k]!r}, code type {cc.name} has {v!r}")
+        L_e, kS_e, V_e = int(cc.L), int(cc.kS), int(cc.V)
         check_stored_unit(name, e["unit"])
     if kind in TABLE_KINDS:
         if len(e["shape"]) != 2 or min(e["shape"]) <= 0:
@@ -190,16 +218,16 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
         if not legacy and kind == "packedrow":
             if e["shape"][1] % 32:
                 raise HxFormatError(f"{name}: packedrow shape {e['shape']}: row width d must be a multiple of 32 (SPEC §5.6)")
-            if e["V"] == 16 and e["shape"][1] < 64:
-                raise HxFormatError(f"{name}: packedrow shape {e['shape']}: V=16 codes require row width d >= 64")
+            if V_e == 16 and e["shape"][1] % 64:
+                raise HxFormatError(f"{name}: packedrow shape {e['shape']}: V=16 codes require row width d divisible by 64")
             _, tail_r = pieces(e["shape"][1])
-            if tail_r and (tail_r // e["V"]) * cc.pm.kS_c < e["L"]:
+            if tail_r and (tail_r // V_e) * cc.pm.kS_c < L_e:
                 raise HxFormatError(
-                    f"{name}: packedrow tail of {tail_r} values has {(tail_r // e['V']) * cc.pm.kS_c} coarse bits < L={e['L']}"
+                    f"{name}: packedrow tail of {tail_r} values has {(tail_r // V_e) * cc.pm.kS_c} coarse bits < L={L_e}"
                 )
-            if tail_r and (tail_r // e["V"]) % cc.phases:
+            if tail_r and (tail_r // V_e) % cc.phases:
                 raise HxFormatError(
-                    f"{name}: packedrow tail of {tail_r} values ({tail_r // e['V']} steps) is not a multiple of phase period {cc.phases}"
+                    f"{name}: packedrow tail of {tail_r} values ({tail_r // V_e} steps) is not a multiple of phase period {cc.phases}"
                 )
         elif kind != "int8row" and e["shape"][1] % 16:
             raise HxFormatError(f"{name}: {kind} shape {e['shape']} must be [R, d] (d a multiple of 16)")
@@ -218,7 +246,7 @@ def _check_entry(name: str, e: dict, tensors: dict, snapshot: str = "0.1", *, le
                                 f"fp32 value >= 0")
         if kind == "mxfp8" and e["elem"] not in blockfp.ELEM:
             raise HxFormatError(f"{name}: elem {e['elem']!r}; one of {sorted(blockfp.ELEM)}")
-    want_p = part_sizes(e)
+    want_p = part_sizes(e, version=version, snapshot=snapshot)
     if not set(want_p) <= set(e["parts"]):
         raise HxFormatError(f"{name}: parts {sorted(e['parts'])}, kind {kind} needs {sorted(want_p)}")
     if set(e["parts"]) != set(want_p):
@@ -263,6 +291,9 @@ class HxFile:
         self.device = torch.device(device)
         what = str(self.path)
         self._mm = None
+        self._shard_fs: list = []
+        self._shard_mms: list = []
+        self.shards: list[dict] = []
         self._f = open(self.path, "rb")
         try:
             self._init_opened(what, need)
@@ -274,56 +305,112 @@ class HxFile:
         size = os.fstat(self._f.fileno()).st_size
         H, hdr, text = _read_prefix_header_text(self._f, size, what)
         self.header_len, self.header = H, hdr
+        self.version = int(hdr["version"])
+        is_v2 = self.version >= FORMAT_VERSION_20
         self.base = PREFIX_BYTES + H
         self._mm = mmap.mmap(self._f.fileno(), 0, access=mmap.ACCESS_READ)
         self.tensors = tensors = hdr["tensors"]
         from fitq.format.codes import is_legacy, snapshot_of
-        self.legacy = is_legacy(hdr["meta"])   # the header form; the snapshot value itself is information
+        self.legacy = is_legacy(hdr["meta"]) and not is_v2   # v2+ is never legacy
         self.snapshot = snapshot_of(hdr["meta"])   # the code set: 0.1/0.2, 1.0, or 2.0-dev
-        # Enforce feature-signaling strictly for 2.0-dev files (preserving FITQ 1.0 §11.1 unknown-record skip/meta rules).
+        # Enforce feature-signaling strictly for container version >= 2 (and legacy v1 2.0-dev drafts).
         self.required_features: list[str] = (
-            check_required_features(hdr["meta"], what) if self.snapshot == "2.0-dev" else []
+            check_required_features(hdr["meta"], what, version=self.version)
+            if (is_v2 or self.snapshot == "2.0-dev")
+            else []
         )
-        if self.snapshot == "2.0-dev":
+        if not is_v2 and self.snapshot == "2.0-dev":
             fp32_recs = [n for n, e in tensors.items() if isinstance(e, dict) and e.get("s_row_dtype") == "fp32"]
             if fp32_recs and "fp32_scales" not in self.required_features:
                 raise HxFormatError(
                     f"{what}: s_row_dtype='fp32' on {fp32_recs[:3]} requires 'fp32_scales' in meta.required_features"
                 )
+        self.shards = check_shards_meta(
+            hdr["meta"], tensors, what, required_features=self.required_features, version=self.version
+        )
         needed = (lambda n, e: True) if need is None else need if callable(need) else (lambda n, e, s=set(need): n in s)
         self.skipped: dict = {}
         for name in tensors:
             try:
-                _check_entry(name, tensors[name], tensors, self.snapshot, legacy=self.legacy)
+                _check_entry(name, tensors[name], tensors, self.snapshot, legacy=self.legacy, version=self.version)
             except HxUnknownRecord as u:
                 if needed(name, tensors[name]):
                     raise HxFormatError(f"{what}: {u} (needed)") from None
                 self.skipped[name] = f"{u.field}: {u.reason}"
         for name, why in sorted(self.skipped.items()):
             print(f"{what}: skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
-        # layout: order, alignment, overlap, gaps, total size
-        pos = 0
-        for name in sorted(tensors):
-            for p in sorted(tensors[name]["parts"]):
-                off, nb = tensors[name]["parts"][p]
-                if off % ALIGN:
-                    raise HxFormatError(f"{what}: {name}.{p} offset {off} is not a multiple of {ALIGN}")
-                if off < pos:
-                    raise HxFormatError(f"{what}: {name}.{p} at {off} overlaps the previous part (ends at {pos})")
-                if off != _align(pos):
-                    raise HxFormatError(f"{what}: {name}.{p} at {off}: gap after the previous part (expected "
-                                        f"{_align(pos)})")
-                if self.base + off + nb > size:
-                    raise HxFormatError(f"{what}: {name}.{p} [{off}, +{nb}] runs past the end of the file")
-                if any(self._mm[self.base + pos:self.base + off]):
-                    raise HxFormatError(f"{what}: gap before {name}.{p} is not zero bytes")
-                pos = off + nb
-        if self.base + pos != size:
-            raise HxFormatError(f"{what}: file is {size} bytes, the parts end at {self.base + pos}")
-        want_size = PREFIX_BYTES + H + _payload_end({n: {p: v[1] for p, v in e["parts"].items()} if n in self.skipped
-                                                     else part_sizes(e) for n, e in tensors.items()})
-        if size != want_size:
-            raise HxFormatError(f"{what}: file is {size} bytes, the format rules give {want_size}")
+        # layout: order, alignment, overlap, gaps, total size (single-file or per-shard)
+        shard_stats: list[tuple[str, int, int, int]] = []
+        if self.shards:
+            if size != PREFIX_BYTES + H:
+                raise HxFormatError(f"{what}: sharded entry file is {size} bytes, expected {PREFIX_BYTES + H} (header only)")
+            per_shard_names: list[list[str]] = [[] for _ in range(len(self.shards))]
+            for name in sorted(tensors):
+                per_shard_names[int(tensors[name]["shard"])].append(name)
+            for si, sm in enumerate(self.shards):
+                sp = self.folder / sm["file"]
+                if not sp.is_file():
+                    raise HxFormatError(f"{what}: missing shard file {sm['file']!r}")
+                sf = open(sp, "rb")
+                self._shard_fs.append(sf)
+                sst = os.fstat(sf.fileno())
+                if sst.st_size != sm["bytes"]:
+                    raise HxFormatError(
+                        f"{what}: shard {sm['file']!r} is {sst.st_size} bytes, header declares {sm['bytes']}"
+                    )
+                smm = mmap.mmap(sf.fileno(), 0, access=mmap.ACCESS_READ) if sst.st_size > 0 else b""
+                self._shard_mms.append(smm)
+                shard_stats.append((os.path.realpath(sp), sst.st_size, sst.st_mtime_ns, sst.st_ino))
+                pos = 0
+                for name in per_shard_names[si]:
+                    for p in sorted(tensors[name]["parts"]):
+                        off, nb = tensors[name]["parts"][p]
+                        if off % ALIGN:
+                            raise HxFormatError(f"{what}: {name}.{p} offset {off} is not a multiple of {ALIGN}")
+                        if off < pos:
+                            raise HxFormatError(f"{what}: {name}.{p} at {off} overlaps the previous part (ends at {pos})")
+                        if off != _align(pos):
+                            raise HxFormatError(
+                                f"{what}: {name}.{p} at {off}: gap after the previous part (expected {_align(pos)})"
+                            )
+                        if off + nb > sst.st_size:
+                            raise HxFormatError(f"{what}: {name}.{p} [{off}, +{nb}] runs past shard {sm['file']!r}")
+                        if off > pos and any(smm[pos:off]):
+                            raise HxFormatError(f"{what}: gap before {name}.{p} in {sm['file']!r} is not zero bytes")
+                        pos = off + nb
+                if pos != sst.st_size:
+                    raise HxFormatError(f"{what}: shard {sm['file']!r} is {sst.st_size} bytes, parts end at {pos}")
+                want_sb = _payload_end({
+                    n: ({p: v[1] for p, v in tensors[n]["parts"].items()} if n in self.skipped
+                        else part_sizes(tensors[n], version=self.version, snapshot=self.snapshot))
+                    for n in per_shard_names[si]
+                })
+                if sst.st_size != want_sb:
+                    raise HxFormatError(f"{what}: shard {sm['file']!r} is {sst.st_size} bytes, format rules give {want_sb}")
+        else:
+            pos = 0
+            for name in sorted(tensors):
+                for p in sorted(tensors[name]["parts"]):
+                    off, nb = tensors[name]["parts"][p]
+                    if off % ALIGN:
+                        raise HxFormatError(f"{what}: {name}.{p} offset {off} is not a multiple of {ALIGN}")
+                    if off < pos:
+                        raise HxFormatError(f"{what}: {name}.{p} at {off} overlaps the previous part (ends at {pos})")
+                    if off != _align(pos):
+                        raise HxFormatError(f"{what}: {name}.{p} at {off}: gap after the previous part (expected "
+                                            f"{_align(pos)})")
+                    if self.base + off + nb > size:
+                        raise HxFormatError(f"{what}: {name}.{p} [{off}, +{nb}] runs past the end of the file")
+                    if any(self._mm[self.base + pos:self.base + off]):
+                        raise HxFormatError(f"{what}: gap before {name}.{p} is not zero bytes")
+                    pos = off + nb
+            if self.base + pos != size:
+                raise HxFormatError(f"{what}: file is {size} bytes, the parts end at {self.base + pos}")
+            want_size = PREFIX_BYTES + H + _payload_end({n: {p: v[1] for p, v in e["parts"].items()} if n in self.skipped
+                                                         else part_sizes(e, version=self.version, snapshot=self.snapshot)
+                                                         for n, e in tensors.items()})
+            if size != want_size:
+                raise HxFormatError(f"{what}: file is {size} bytes, the format rules give {want_size}")
         # hashes, sizes, signature
         meta = hdr["meta"]
         if not self.legacy and "sizes" in meta:
@@ -335,34 +422,51 @@ class HxFile:
                 raise HxFormatError(f"{what}: meta has no {k!r}")
         if set(meta["tensor_sha256"]) != set(tensors) or (self.legacy and set(meta["sizes"]) != set(tensors)):
             raise HxFormatError(f"{what}: meta tensor_sha256 / sizes do not list exactly the stored tensors")
-        # payload hashes; verified once by default so repeated opens do not re-hash multi-GB files:
-        # a file whose payload hashes passed once is recorded in DIR under a key of
-        # (real path, size, mtime_ns, inode, signature); the same key skips only this hash loop (every other check
-        # still runs). A rewrite, copy or touch changes the key; an in-place change that keeps mtime is not seen (the
-        # documented limit). DIR = HXFILE_VERIFIED if set ('' = off: always hashed), else verified_dir().
         vdir = os.environ.get("HXFILE_VERIFIED")
         vdir = verified_dir() if vdir is None else vdir
         vrec = None
         if vdir:
             st = os.fstat(self._f.fileno())
-            vkey = hashlib.sha256(json.dumps([os.path.realpath(self.path), st.st_size, st.st_mtime_ns, st.st_ino,
-                                              meta["signature"]]).encode()).hexdigest()
+            vkey_payload: list[Any] = [os.path.realpath(self.path), st.st_size, st.st_mtime_ns, st.st_ino, meta["signature"]]
+            if shard_stats:
+                vkey_payload.append(shard_stats)
+            vkey = hashlib.sha256(json.dumps(vkey_payload).encode()).hexdigest()
             vrec = Path(vdir) / f"{vkey}.json"
         if vrec is None or not vrec.exists():
             names = sorted(tensors)
-            with memoryview(self._mm) as mv:
-                def tensor_sha(name):   # memoryview slices: no copy; hashlib drops the GIL on large updates
-                    h = hashlib.sha256()
-                    for p in sorted(tensors[name]["parts"]):
-                        off, nb = tensors[name]["parts"][p]
-                        a = self.base + off
-                        for c in range(a, a + nb, 1 << 26):
-                            with mv[c:min(c + (1 << 26), a + nb)] as piece:
-                                h.update(piece)
-                    return h.hexdigest()
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=hash_threads()) as pool:
-                    got = list(pool.map(tensor_sha, names))
+            if self.shards:
+                mvs = [memoryview(m) for m in self._shard_mms]
+                try:
+                    def tensor_sha(name):
+                        e = tensors[name]
+                        mv_s = mvs[int(e["shard"])]
+                        h = hashlib.sha256()
+                        for p in sorted(e["parts"]):
+                            off, nb = e["parts"][p]
+                            for c in range(off, off + nb, 1 << 26):
+                                with mv_s[c:min(c + (1 << 26), off + nb)] as piece:
+                                    h.update(piece)
+                        return h.hexdigest()
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=hash_threads()) as pool:
+                        got = list(pool.map(tensor_sha, names))
+                finally:
+                    for mv_s in mvs:
+                        mv_s.release()
+            else:
+                with memoryview(self._mm) as mv:
+                    def tensor_sha(name):   # memoryview slices: no copy; hashlib drops the GIL on large updates
+                        h = hashlib.sha256()
+                        for p in sorted(tensors[name]["parts"]):
+                            off, nb = tensors[name]["parts"][p]
+                            a = self.base + off
+                            for c in range(a, a + nb, 1 << 26):
+                                with mv[c:min(c + (1 << 26), a + nb)] as piece:
+                                    h.update(piece)
+                        return h.hexdigest()
+                    from concurrent.futures import ThreadPoolExecutor
+                    with ThreadPoolExecutor(max_workers=hash_threads()) as pool:
+                        got = list(pool.map(tensor_sha, names))
             for name, g in zip(names, got):   # the first mismatch in name order, as the one-thread loop reported
                 if g != meta["tensor_sha256"][name]:
                     raise HxFormatError(f"{what}: {name}: payload sha256 mismatch (stored "
@@ -379,12 +483,15 @@ class HxFile:
         if sig != meta["signature"]:
             raise HxFormatError(f"{what}: signature mismatch (stored {str(meta['signature'])[:16]}..., computed "
                                 f"{sig[:16]}...)")
-        self.weights_sha256 = stored_weights_sha256(text)   # every file (drafter pairing, SPEC §4.2.4)
+        self.weights_sha256 = header_weights_sha256(hdr, text)   # every file (drafter pairing; v2+ layout-invariant)
         if not self.legacy and meta["weights_sha256"] != self.weights_sha256:
             raise HxFormatError(f"{what}: meta.weights_sha256: does not match the records")
         # hashes and signature passed: record it (atomic). Not for a file changed in the last FRESH_S seconds: the
         # kernel's coarse mtime clock (~4 ms ticks) could give an in-place change right after this read the same key.
-        if vrec is not None and not vrec.exists() and time.time() - st.st_mtime > FRESH_S:
+        all_aged = time.time() - st.st_mtime > FRESH_S if vrec is not None else False
+        if all_aged and self._shard_fs:
+            all_aged = all(time.time() - os.fstat(sf.fileno()).st_mtime > FRESH_S for sf in self._shard_fs)
+        if vrec is not None and not vrec.exists() and all_aged:
             vrec.parent.mkdir(parents=True, exist_ok=True)
             tmp = vrec.with_name(f"{vrec.name}.{os.getpid()}.tmp")
             tmp.write_text(json.dumps({"path": os.path.realpath(self.path), "signature": meta["signature"],
@@ -395,8 +502,8 @@ class HxFile:
             if name in self.skipped:
                 continue
             if e["kind"] in MATRIX_KINDS:
-                is_f32 = e.get("s_row_dtype") == "fp32"
-                _check_scale(name, "s_row", self._s_row(name), e["shape"][0], allow_fp32=is_f32)
+                is_f32 = is_v2 or (e.get("s_row_dtype") == "fp32")
+                _check_scale(name, "s_row", self._s_row(name), e["shape"][0], allow_fp32=is_f32, require_fp32=is_v2)
                 if e["rot_out"] > 1:
                     unpack_signs(self._raw(name, "out_signs"), e["shape"][0], f"{name}.out_signs")
             elif e["kind"] in TABLE_KINDS:
@@ -407,14 +514,15 @@ class HxFile:
                     R, d = e["shape"]
                     nf, r = pieces(d)
                     if r:
-                        cc = self._cc(e["code"], V=e.get("V"), centre=e.get("centre"))
+                        cc, _, kS_e, V_e, _ = entry_code_params(e, snapshot=self.snapshot)
                         off, _ = e["parts"]["streams"]
-                        rw = row_words(d, e["V"], e["kS"])
-                        arr = np.frombuffer(self._mm, "<u4", R * rw, self.base + off).reshape(R, rw)
+                        rw = row_words(d, V_e, kS_e)
+                        buf_mm, buf_base = self._part_buf(name)
+                        arr = np.frombuffer(buf_mm, "<u4", R * rw, buf_base + off).reshape(R, rw)
                         if cc.pm.is_split:
-                            n_st = r // e["V"]
+                            n_st = r // V_e
                             W_c, W_f = split_ring_words(n_st, cc.pm.kS_c, cc.pm.f_bits)
-                            W_full = words_per_stream(e["V"], e["kS"])
+                            W_full = words_per_stream(V_e, kS_e)
                             cpad = 32 * W_c - n_st * cc.pm.kS_c
                             bad = int(np.count_nonzero(arr[:, nf * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))) if cpad else 0
                             fbad = 0
@@ -428,7 +536,7 @@ class HxFile:
                                 raise HxFormatError(f"{what}: {name}: {bad + fbad} row(s) with non-zero pad bits after the "
                                                     f"tail piece (SPEC §5.9)")
                         else:
-                            pad = -(r // e["V"] * e["kS"]) % 32
+                            pad = -(r // V_e * kS_e) % 32
                             bad = int(np.count_nonzero(arr[:, -1] & np.uint32((1 << pad) - 1))) if pad else 0
                             del arr   # a view of the map: release it, or close() cannot unmap
                             if bad:
@@ -443,20 +551,46 @@ class HxFile:
                     blockfp.check_bytes(e["kind"], *self._block_raw(name), name)
                 except blockfp.BlockFPError as x:
                     raise HxFormatError(f"{what}: {x}") from None
+        if is_v2:
+            check_partial(meta, tensors, what)
         check_source_files(meta, what, self.folder)
         self.partial = meta.get("partial")    # information (SPEC): only load() acts on it
         self.meta = dict(meta, file_bytes=size)
+        if self.shards:
+            self.meta["total_bytes"] = size + sum(int(s["bytes"]) for s in self.shards)
         self.names = Names.of_meta(meta)    # the record names (SPEC §4.2.3): meta.names, else the 0.1 names
         self._index()
 
     # ---------------------------------------------------------------------------------------------- raw access
     def close(self):
+        for smm in getattr(self, "_shard_mms", ()):
+            if isinstance(smm, mmap.mmap) and not smm.closed:
+                smm.close()
+        self._shard_mms = []
+        for sf in getattr(self, "_shard_fs", ()):
+            if sf is not None and not sf.closed:
+                sf.close()
+        self._shard_fs = []
         mm = getattr(self, "_mm", None)
         if mm is not None and not mm.closed:
             mm.close()
         f = getattr(self, "_f", None)
         if f is not None and not f.closed:
             f.close()
+
+    def _part_buf(self, name: str):
+        e = self.entry(name)
+        if self.shards:
+            si = int(e["shard"])
+            if si >= len(self._shard_mms):
+                raise HxFormatError(f"{self.path}: HxFile is closed")
+            mm = self._shard_mms[si]
+            if isinstance(mm, mmap.mmap) and mm.closed:
+                raise HxFormatError(f"{self.path}: HxFile is closed")
+            return mm, 0
+        if self._mm is None or self._mm.closed:
+            raise HxFormatError(f"{self.path}: HxFile is closed")
+        return self._mm, self.base
 
     def __enter__(self):
         return self
@@ -478,10 +612,9 @@ class HxFile:
 
     def _raw(self, name: str, part: str) -> np.ndarray:
         """A copy of the part's bytes (uint8)."""
-        if self._mm is None or self._mm.closed:
-            raise HxFormatError(f"{self.path}: HxFile is closed")
+        mm, base = self._part_buf(name)
         off, nb = self.entry(name)["parts"][part]
-        return np.frombuffer(self._mm, np.uint8, nb, self.base + off).copy()
+        return np.frombuffer(mm, np.uint8, nb, base + off).copy()
 
     def _fp16(self, name: str, part: str) -> torch.Tensor:
         return torch.from_numpy(self._raw(name, part).view("<f2"))
@@ -489,9 +622,17 @@ class HxFile:
     def _fp32(self, name: str, part: str) -> torch.Tensor:
         return torch.from_numpy(self._raw(name, part).view("<f4"))
 
+    def code_params(self, e: dict) -> tuple[Any, int, int, int, float]:
+        """Resolve ``(cc, L, kS, V, centre)`` for a ``packed`` / ``packedrow`` entry (supports compact v2 headers)."""
+        return entry_code_params(e, snapshot=self.snapshot)
+
     def _s_row(self, name: str) -> torch.Tensor:
         e = self.entry(name)
-        return self._fp32(name, "s_row") if e.get("s_row_dtype") == "fp32" else self._fp16(name, "s_row")
+        return (
+            self._fp32(name, "s_row")
+            if (self.version >= FORMAT_VERSION_20 or e.get("s_row_dtype") == "fp32")
+            else self._fp16(name, "s_row")
+        )
 
     def signs(self, key: str) -> torch.Tensor:
         """bool [n] (True = multiply by -1) of a stored sign vector."""
@@ -505,11 +646,11 @@ class HxFile:
         if e["kind"] != "packed":
             raise KeyError(f"{name!r} is a {e['kind']} tensor, not packed")
         N, K = e["shape"]
-        cc = self._cc(e["code"], V=e.get("V"), centre=e.get("centre"))
+        cc, L_e, kS_e, V_e, _ = self.code_params(e)
         raw = self._raw(name, "streams").view("<u4")
         if cc.pm.is_split:
             return split_streams_to_states(raw, cc, N, K, name, device=device)
-        return streams_to_states(raw, e["L"], e["kS"], e["V"], N, K, device=device)
+        return streams_to_states(raw, L_e, kS_e, V_e, N, K, device=device)
 
     def u8(self, name: str) -> torch.Tensor:
         e = self.entry(name)
@@ -540,10 +681,14 @@ class HxFile:
         elif e["kind"] == "int6row":
             out["data"] = unpack_u6(torch.from_numpy(self._raw(name, "u6")).reshape(R, d // 16 * 12), d)
         else:
-            cc = self._cc(e["code"], V=e.get("V"), centre=e.get("centre"))
+            cc, L_e, kS_e, V_e, centre_e = self.code_params(e)
+            out.setdefault("L", L_e)
+            out.setdefault("kS", kS_e)
+            out.setdefault("V", V_e)
+            out.setdefault("centre", centre_e)
             raw = self._raw(name, "streams").view("<u4")
             out["data"] = (split_rows_to_states(raw, cc, R, d, name) if cc.pm.is_split
-                           else rows_to_states(raw, e["L"], e["kS"], e["V"], R, d))
+                           else rows_to_states(raw, L_e, kS_e, V_e, R, d))
         return out
 
     def table_values(self, name: str) -> torch.Tensor:
@@ -553,9 +698,9 @@ class HxFile:
             return dequant_u8(t["data"], t["scale"], 128)
         if t["kind"] == "int6row":
             return dequant_u8(t["data"], t["scale"], 32)
-        cc = self._cc(t["code"], V=t.get("V"), centre=t.get("centre"))
+        cc, _, _, _, centre_e = self.code_params(t)
         q = packed_row_qvalues(cc, t["data"], t["shape"][1])
-        return dequant_packed(q, t["centre"], t["unit"], t["scale"])
+        return dequant_packed(q, centre_e, t["unit"], t["scale"])
 
     def table_rows(self, name: str, idx) -> torch.Tensor:
         """fp32 [len(idx), d] values of the selected rows of a table (CPU, pure torch), bit-equal to
@@ -571,15 +716,20 @@ class HxFile:
             raise IndexError(f"{name}: row index out of range [0, {R})")
         if not ix.numel():
             return torch.zeros(0, d)
-        rb = (4 * row_words(d, e["V"], e["kS"]) if e["kind"] in PACKED_ROW_KINDS else
-              {"int8row": d, "int6row": d // 16 * 12}[e["kind"]])   # bytes per row
+        if e["kind"] in PACKED_ROW_KINDS:
+            cc, L_e, kS_e, V_e, centre_e = self.code_params(e)
+            rb = 4 * row_words(d, V_e, kS_e)
+        else:
+            cc = None
+            L_e = kS_e = V_e = 0
+            centre_e = 0.0
+            rb = {"int8row": d, "int6row": d // 16 * 12}[e["kind"]]
         part = {"int8row": "u8", "int6row": "u6"}.get(e["kind"], "streams")
-        if self._mm is None or self._mm.closed:
-            raise HxFormatError(f"{self.path}: HxFile is closed")
+        mm, buf_base = self._part_buf(name)
         off, _ = e["parts"][part]
         soff, _ = e["parts"]["scale"]
-        base = np.frombuffer(self._mm, np.uint8, R * rb, self.base + off).reshape(R, rb)
-        sc = np.frombuffer(self._mm, "<f2", R, self.base + soff)
+        base = np.frombuffer(mm, np.uint8, R * rb, buf_base + off).reshape(R, rb)
+        sc = np.frombuffer(mm, "<f2", R, buf_base + soff)
         n = ix.numpy()
         raw, scale = np.ascontiguousarray(base[n]), torch.from_numpy(sc[n].copy())
         del base, sc   # views of the map: release them, or close() cannot unmap
@@ -587,11 +737,10 @@ class HxFile:
             return dequant_u8(torch.from_numpy(raw), scale, 128)
         if e["kind"] == "int6row":
             return dequant_u8(unpack_u6(torch.from_numpy(raw), d), scale, 32)
-        cc = self._cc(e["code"], V=e.get("V"), centre=e.get("centre"))
         raw_u32 = raw.reshape(-1).view("<u4")
         st = (split_rows_to_states(raw_u32, cc, len(n), d, name) if cc.pm.is_split
-              else rows_to_states(raw_u32, e["L"], e["kS"], e["V"], len(n), d))
-        return dequant_packed(packed_row_qvalues(cc, st, d), e["centre"], e["unit"], scale)
+              else rows_to_states(raw_u32, L_e, kS_e, V_e, len(n), d))
+        return dequant_packed(packed_row_qvalues(cc, st, d), centre_e, e["unit"], scale)
 
     def packed(self, name: str) -> dict:
         """The raw stored fields of a packed or plain tensor: states (packed), u8 (plain8) or u6 values (plain6),
@@ -605,6 +754,11 @@ class HxFile:
         d["out_signs"] = unpack_signs(self._raw(name, "out_signs"), e["shape"][0], name) if e["rot_out"] > 1 \
             else None
         if e["kind"] == "packed":
+            _, L_e, kS_e, V_e, centre_e = self.code_params(e)
+            d.setdefault("L", L_e)
+            d.setdefault("kS", kS_e)
+            d.setdefault("V", V_e)
+            d.setdefault("centre", centre_e)
             d["states"] = self.states(name)
         elif e["kind"] == "plain8":
             d["u8"] = self.u8(name)
@@ -646,10 +800,11 @@ class HxFile:
         e = self.entry(name)
         dev = torch.device(device) if device is not None else None
         if e["kind"] == "packed":
+            _, _, _, _, centre_e = self.code_params(e)
             s_row = self._s_row(name)
             if dev is not None and dev.type != "cpu":
                 s_row = s_row.to(dev)
-            return dequant_packed(self.qvalues(name, device=dev), e["centre"], e["unit"], s_row)
+            return dequant_packed(self.qvalues(name, device=dev), centre_e, e["unit"], s_row)
         if e["kind"] == "plain8":
             u = self.u8(name)
             s_row = self._s_row(name)

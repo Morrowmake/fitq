@@ -131,6 +131,8 @@ def verify_target(
 
     meta = hdr.get("meta") or {}
     tensors = hdr.get("tensors") or {}
+    hdr_ver = int(hdr.get("version", hx.FORMAT_VERSION))
+    is_v2 = hdr_ver >= hx.FORMAT_VERSION_20
     if not isinstance(tensors, dict) or not tensors:
         raise VerifyError(f"{fitq_path}: header contains no tensors")
 
@@ -138,22 +140,55 @@ def verify_target(
     snap = meta.get("snapshot")
     if fitq_codes.is_legacy(meta) or snap not in VALID_VERIFY_SNAPSHOTS:
         errors.append(f"unsupported FITQ snapshot {snap!r} (expected one of {sorted(VALID_VERIFY_SNAPSHOTS)})")
-    valid_codes = VALID_FITQ20_CODES if snap == "2.0-dev" else VALID_FITQ10_CODES
+    valid_codes = VALID_FITQ20_CODES if (is_v2 or snap == "2.0-dev") else VALID_FITQ10_CODES
     rf: list[str] = []
-    if snap == "2.0-dev":
+    if is_v2 or snap == "2.0-dev":
         try:
-            rf = hx.check_required_features(meta, str(fitq_path))
+            rf = hx.check_required_features(meta, str(fitq_path), version=hdr_ver)
         except hx.HxFormatError as e:
             errors.append(str(e))
     if "sizes" in meta:
         errors.append(f"meta.sizes: forbidden in a FITQ {snap} header (SPEC §4.2.1 / §11.1)")
     if "stats" in meta:
         errors.append(f"meta.stats: forbidden in a FITQ {snap} header (store in fitq_stats.json; SPEC §4.2.1 / §11.1)")
+    if is_v2:
+        try:
+            hx.check_partial(meta, tensors, str(fitq_path))
+        except hx.HxFormatError as e:
+            errors.append(str(e))
 
     try:
         hx.Names.of_meta(meta)
     except hx.HxFormatError as e:
         errors.append(str(e))
+
+    shards_meta: list[dict] = []
+    try:
+        shards_meta = hx.check_shards_meta(meta, tensors, str(fitq_path), required_features=rf, version=hdr_ver)
+    except hx.HxFormatError as e:
+        errors.append(str(e))
+    is_sharded = bool(shards_meta)
+    shard_sizes_actual: list[int] = []
+    shard_paths: list[Path] = []
+    if is_sharded:
+        try:
+            exp_shard_sizes = hx.expected_shard_sizes(hdr)
+        except Exception as e:
+            errors.append(f"expected_shard_sizes check failed: {e}")
+            exp_shard_sizes = []
+        for si, sm in enumerate(shards_meta):
+            sp = fitq_path.parent / sm["file"]
+            shard_paths.append(sp)
+            if not sp.is_file():
+                errors.append(f"missing shard file {sm['file']!r}")
+                shard_sizes_actual.append(0)
+            else:
+                sz_s = sp.stat().st_size
+                shard_sizes_actual.append(sz_s)
+                if sz_s != sm["bytes"]:
+                    errors.append(f"shard {sm['file']!r}: file size {sz_s} B != header declared {sm['bytes']} B")
+                if si < len(exp_shard_sizes) and sz_s != exp_shard_sizes[si]:
+                    errors.append(f"shard {sm['file']!r}: file size {sz_s} B != format-rule size {exp_shard_sizes[si]} B")
 
     try:
         exp_size = hx.expected_size(hdr)
@@ -166,7 +201,7 @@ def verify_target(
         stored_sig, comp_sig = hx.stored_signature10(raw_text)
         if stored_sig != comp_sig:
             errors.append(f"header signature mismatch: stored {stored_sig[:16]} != computed {comp_sig[:16]}")
-        comp_wsha = hx.stored_weights_sha256(raw_text)
+        comp_wsha = hx.header_weights_sha256(hdr, raw_text)
         if meta.get("weights_sha256") != comp_wsha:
             errors.append(
                 f"weights_sha256 mismatch: stored {str(meta.get('weights_sha256'))[:16]} != computed {comp_wsha[:16]}"
@@ -200,17 +235,23 @@ def verify_target(
         tsha_map = tsha_map if isinstance(tsha_map, dict) else {}
 
     # Pre-validate metadata, entry schemas, and strict SPEC §4.3/§11.1 layout order/alignment
-    tensor_jobs: list[tuple[str, str, list[tuple[str, int, int, bool]], str | None]] = []
-    gap_spans: list[tuple[int, int, str]] = []
-    pos_rel = 0
-    layout_ok = True
+    tensor_jobs_by_shard: dict[int, list[tuple[str, str, list[tuple[str, int, int, bool]], str | None]]] = {}
+    gap_spans_by_shard: dict[int, list[tuple[int, int, str]]] = {}
+    pos_rel_by_shard: dict[int, int] = {}
+    layout_ok_by_shard: dict[int, bool] = {}
     for name, e in sorted(tensors.items()):
         kind = e.get("kind")
         kind_s = str(kind or "")
         kind_counts[kind_s] += 1
+        s_key = int(e["shard"]) if (is_sharded and hx._int(e.get("shard")) and 0 <= int(e["shard"]) < len(shards_meta)) else -1
+        if s_key not in pos_rel_by_shard:
+            pos_rel_by_shard[s_key] = 0
+            layout_ok_by_shard[s_key] = True
+            tensor_jobs_by_shard[s_key] = []
+            gap_spans_by_shard[s_key] = []
         if not isinstance(kind, str) or kind in RETIRED_KINDS or kind not in VALID_FITQ10_KINDS:
             errors.append(f"tensor {name!r}: invalid or retired FITQ 1.0 kind {kind!r}")
-            layout_ok = False
+            layout_ok_by_shard[s_key] = False
         else:
             if kind in ("packed", "packedrow"):
                 code_raw = e.get("code")
@@ -218,13 +259,15 @@ def verify_target(
                     errors.append(f"tensor {name!r}: invalid or non-string {kind} code {code_raw!r} for snapshot {snap!r}")
                 else:
                     code_counts[code_raw] += 1
-            if e.get("s_row_dtype") == "fp32":
+            if not is_v2 and e.get("s_row_dtype") == "fp32":
                 if snap != "2.0-dev":
                     errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires snapshot '2.0-dev' (got {snap!r})")
                 elif "fp32_scales" not in rf:
                     errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires 'fp32_scales' in meta.required_features")
             try:
-                hx_reader._check_entry(name, e, tensors, snap if snap in VALID_VERIFY_SNAPSHOTS else "1.0", legacy=False)
+                hx_reader._check_entry(
+                    name, e, tensors, snap if snap in VALID_VERIFY_SNAPSHOTS else "1.0", legacy=False, version=hdr_ver
+                )
             except (hx.HxFormatError, hx.HxUnknownRecord, KeyError, TypeError, ValueError) as exc:
                 errors.append(f"tensor {name!r}: {exc}")
 
@@ -239,33 +282,36 @@ def verify_target(
         role = str(e.get("role") or "other")
         part_bytes_sum = 0
         part_list: list[tuple[str, int, int, bool]] = []
+        buf_base = 0 if is_sharded else data_base
+        buf_limit = shard_sizes_actual[s_key] if (is_sharded and s_key >= 0) else file_size
         if isinstance(parts, dict):
             for pname, pv in sorted(parts.items()):
                 if not isinstance(pv, list) or len(pv) != 2 or not (hx._int(pv[0]) and hx._int(pv[1])):
                     errors.append(f"tensor {name!r} part {pname!r}: invalid [offset, nbytes] {pv!r}")
-                    layout_ok = False
+                    layout_ok_by_shard[s_key] = False
                     continue
                 off, nbytes = int(pv[0]), int(pv[1])
-                abs_start = data_base + off
+                abs_start = buf_base + off
                 abs_end = abs_start + nbytes
-                if off < 0 or nbytes < 0 or abs_end > file_size:
-                    errors.append(f"tensor {name!r} part {pname!r}: out-of-bounds [{abs_start}, {abs_end}) > {file_size}")
-                    layout_ok = False
+                if off < 0 or nbytes < 0 or abs_end > buf_limit:
+                    errors.append(f"tensor {name!r} part {pname!r}: out-of-bounds [{abs_start}, {abs_end}) > {buf_limit}")
+                    layout_ok_by_shard[s_key] = False
                     continue
-                if layout_ok:
+                if layout_ok_by_shard[s_key]:
+                    pos_rel = pos_rel_by_shard[s_key]
                     if off % hx.ALIGN != 0:
                         errors.append(f"tensor {name!r} part {pname!r}: offset {off} is not {hx.ALIGN}-byte aligned (SPEC §4.3)")
-                        layout_ok = False
+                        layout_ok_by_shard[s_key] = False
                     elif off < pos_rel:
                         errors.append(f"tensor {name!r} part {pname!r}: offset {off} overlaps previous part (ends at {pos_rel})")
-                        layout_ok = False
+                        layout_ok_by_shard[s_key] = False
                     elif off != hx._align(pos_rel):
                         errors.append(f"tensor {name!r} part {pname!r}: offset {off} != expected aligned offset {hx._align(pos_rel)} (SPEC §4.3)")
-                        layout_ok = False
+                        layout_ok_by_shard[s_key] = False
                     else:
                         if off > pos_rel:
-                            gap_spans.append((data_base + pos_rel, data_base + off, f"{name}.{pname}"))
-                        pos_rel = off + nbytes
+                            gap_spans_by_shard[s_key].append((buf_base + pos_rel, buf_base + off, f"{name}.{pname}"))
+                        pos_rel_by_shard[s_key] = off + nbytes
                 part_bytes_sum += nbytes
                 is_scale = (
                     (kind in ("packed", "plain8") and pname == "s_row")
@@ -277,10 +323,15 @@ def verify_target(
         want_tsha = tsha_map.get(name) if check_payloads else None
         if check_payloads and name not in tsha_map:
             errors.append(f"tensor {name!r}: missing from meta.tensor_sha256")
-        tensor_jobs.append((name, kind_s, part_list, want_tsha))
+        tensor_jobs_by_shard[s_key].append((name, kind_s, part_list, want_tsha))
 
-    if layout_ok and data_base + pos_rel != file_size:
-        errors.append(f"file size {file_size} B != end of payload {data_base + pos_rel} B")
+    if is_sharded:
+        for si, sm in enumerate(shards_meta):
+            if layout_ok_by_shard.get(si, True) and shard_paths[si].is_file():
+                if pos_rel_by_shard.get(si, 0) != shard_sizes_actual[si]:
+                    errors.append(f"shard {sm['file']!r}: size {shard_sizes_actual[si]} B != end of payload {pos_rel_by_shard.get(si, 0)} B")
+    elif layout_ok_by_shard.get(-1, True) and data_base + pos_rel_by_shard.get(-1, 0) != file_size:
+        errors.append(f"file size {file_size} B != end of payload {data_base + pos_rel_by_shard.get(-1, 0)} B")
 
     # Lockstep windowed mmap verification: hashes the whole file in 128 MiB sequential windows in lockstep with
     # parallel per-tensor hashing + scale/sign/pad/BOOL checks so files larger than host RAM are read ONCE from disk.
@@ -298,7 +349,11 @@ def verify_target(
             for pname, abs_start, nbytes, is_scale in part_list:
                 with mv[abs_start : abs_start + nbytes] as buf:
                     if is_scale:
-                        is_fp32_scale = (_kind in ("packed", "plain8") and pname == "s_row" and rec_e.get("s_row_dtype") == "fp32")
+                        is_fp32_scale = (
+                            _kind in ("packed", "plain8")
+                            and pname == "s_row"
+                            and (is_v2 or rec_e.get("s_row_dtype") == "fp32")
+                        )
                         elem_sz = 4 if is_fp32_scale else 2
                         scale_dt = "<f4" if is_fp32_scale else "<f2"
                         if len(buf) != nbytes or nbytes % elem_sz != 0:
@@ -311,6 +366,8 @@ def verify_target(
                             if not bool(np.isfinite(arr).all()):
                                 has_nan_inf = True
                             if bool((arr == 0).any()):
+                                has_zero = True
+                            if is_fp32_scale and bool((np.abs(arr) < hx.FP32_NORMAL_MIN).any()):
                                 has_zero = True
                             del arr
                         if thash is not None:
@@ -339,17 +396,16 @@ def verify_target(
                     elif _kind == "packedrow" and pname == "streams":
                         sh_e = rec_e.get("shape") or []
                         cname_e = rec_e.get("code")
-                        v_raw, ks_raw = rec_e.get("V"), rec_e.get("kS")
                         if (isinstance(sh_e, list) and len(sh_e) == 2
                                 and hx._int(sh_e[0]) and sh_e[0] > 0
                                 and hx._int(sh_e[1]) and sh_e[1] > 0 and sh_e[1] % 32 == 0
-                                and cname_e in valid_codes
-                                and hx._int(v_raw) and v_raw > 0 and hx._int(ks_raw) and ks_raw > 0):
+                                and cname_e in valid_codes):
                             R_e, d_e = int(sh_e[0]), int(sh_e[1])
                             nf_e, r_e = hx.pieces(d_e)
                             if r_e:
-                                V_e, kS_e = int(v_raw), int(ks_raw)
-                                cc_e = fitq_codes.CodeChoice(cname_e, snapshot=snap if snap in VALID_VERIFY_SNAPSHOTS else "1.0")
+                                cc_e, _, kS_e, V_e, _ = hx.entry_code_params(
+                                    rec_e, snapshot=snap if snap in VALID_VERIFY_SNAPSHOTS else "1.0"
+                                )
                                 if cc_e.pm.is_split:
                                     n_st = r_e // V_e
                                     W_c, W_f = hx.split_ring_words(n_st, cc_e.pm.kS_c, cc_e.pm.f_bits)
@@ -386,62 +442,57 @@ def verify_target(
                 )
         return name, t_errors, t_scales, has_nan_inf, has_zero, checked
 
-    file_sha: str
-    if file_size > 0:
-        tensor_jobs_io = sorted(tensor_jobs, key=lambda jb: (jb[2][0][1] if jb[2] else 0, jb[0]))
-        gap_spans.sort(key=lambda g: g[0])
+    def _verify_mmap_file(target_p: Path, target_size: int, hdr_prefix_end: int, jobs_in: list, gaps_in: list) -> tuple[str, list]:
+        jobs_io = sorted(jobs_in, key=lambda jb: (jb[2][0][1] if jb[2] else 0, jb[0]))
+        gaps_io = sorted(gaps_in, key=lambda g: g[0])
         win_bytes = 128 << 20  # 128 MiB lockstep window
         page_sz = mmap.PAGESIZE
-        with open(fitq_path, "rb") as f:
-            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+        out_res = []
+        with open(target_p, "rb") as f_v:
+            with mmap.mmap(f_v.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 if hasattr(mm, "madvise") and hasattr(mmap, "MADV_SEQUENTIAL"):
                     try:
                         mm.madvise(mmap.MADV_SEQUENTIAL)
                     except OSError:
                         pass
                 whole_h = hashlib.sha256()
-                results = []
-                # Hash prefix + header before payload windows
                 with memoryview(mm) as mv:
-                    hdr_end = min(file_size, data_base)
+                    hdr_end = min(target_size, hdr_prefix_end)
                     for p0 in range(0, hdr_end, 1 << 24):
                         with mv[p0 : min(hdr_end, p0 + (1 << 24))] as sl:
                             whole_h.update(sl)
                     gap_idx = 0
                     job_idx = 0
-                    n_jobs = len(tensor_jobs_io)
+                    n_jobs = len(jobs_io)
                     with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="fitq-verify") as pool:
                         win_pos = hdr_end
-                        while win_pos < file_size or job_idx < n_jobs:
-                            batch: list[tuple[str, str, list[tuple[str, int, int, bool]], str | None]] = []
-                            batch_end = min(file_size, win_pos + win_bytes)
+                        while win_pos < target_size or job_idx < n_jobs:
+                            batch = []
+                            batch_end = min(target_size, win_pos + win_bytes)
                             while job_idx < n_jobs:
-                                jb = tensor_jobs_io[job_idx]
+                                jb = jobs_io[job_idx]
                                 jb_start = jb[2][0][1] if jb[2] else win_pos
                                 jb_end = max((s + nb for _, s, nb, _ in jb[2]), default=jb_start)
                                 if batch and jb_start >= batch_end:
                                     break
                                 batch.append(jb)
                                 if jb_end > batch_end:
-                                    batch_end = min(file_size, jb_end)
+                                    batch_end = min(target_size, jb_end)
                                 job_idx += 1
-                            if not batch and win_pos < file_size:
-                                batch_end = min(file_size, win_pos + win_bytes)
-                            # Verify gap bytes inside [win_pos, batch_end) while hot in page cache
-                            while gap_idx < len(gap_spans) and gap_spans[gap_idx][0] < batch_end:
-                                gs, ge, glbl = gap_spans[gap_idx]
+                            if not batch and win_pos < target_size:
+                                batch_end = min(target_size, win_pos + win_bytes)
+                            while gap_idx < len(gaps_io) and gaps_io[gap_idx][0] < batch_end:
+                                gs, ge, glbl = gaps_io[gap_idx]
                                 if any(mv[gs:ge]):
                                     errors.append(f"non-zero padding gap before {glbl} [{gs}, {ge}) (SPEC §4.3)")
                                 gap_idx += 1
-                            # Run per-tensor checks in parallel while advancing whole-file SHA-256 across the same window
                             futs = [pool.submit(_check_one_tensor, jb, mm) for jb in batch]
                             for p0 in range(win_pos, batch_end, 1 << 24):
                                 with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
                                     whole_h.update(sl)
                             for fut in futs:
-                                results.append(fut.result())
-                            # Release finished pages cleanly on Linux to avoid evicting the rest of OS page cache
-                            if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED") and file_size > (256 << 20):
+                                out_res.append(fut.result())
+                            if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED") and target_size > (256 << 20):
                                 adv_start = (win_pos // page_sz) * page_sz
                                 adv_len = ((batch_end - adv_start) // page_sz) * page_sz
                                 if adv_len > 0:
@@ -450,7 +501,28 @@ def verify_target(
                                     except OSError:
                                         pass
                             win_pos = batch_end
-                file_sha = whole_h.hexdigest()
+                return whole_h.hexdigest(), out_res
+
+    file_sha: str
+    results = []
+    if is_sharded:
+        file_sha = _file_sha256(fitq_path)
+        for si, sm in enumerate(shards_meta):
+            sp = shard_paths[si]
+            sz_s = shard_sizes_actual[si]
+            if sp.is_file() and sz_s > 0:
+                _, s_res = _verify_mmap_file(
+                    sp, sz_s, 0, tensor_jobs_by_shard.get(si, []), gap_spans_by_shard.get(si, [])
+                )
+                results.extend(s_res)
+    elif file_size > 0:
+        file_sha, results = _verify_mmap_file(
+            fitq_path, file_size, data_base, tensor_jobs_by_shard.get(-1, []), gap_spans_by_shard.get(-1, [])
+        )
+    else:
+        file_sha = _file_sha256(fitq_path)
+
+    if results:
         results.sort(key=lambda r: r[0])
         for name, t_errors, t_scales, has_nan_inf, has_zero, checked in results:
             errors.extend(t_errors)
@@ -461,8 +533,6 @@ def verify_target(
                 zero_scales.append(name)
             if checked:
                 payloads_checked += 1
-    else:
-        file_sha = _file_sha256(fitq_path)
 
     if nan_inf_scales:
         sample = ", ".join(nan_inf_scales[:5])
@@ -551,14 +621,18 @@ def verify_target(
     mtp_b = float(sum(role_bytes.get(r, 0) for r in ("mtp", "mtp_experts", "mtp_fc")))
     text_vram_b = max(0.0, float(sum(role_bytes.values())) - vision_b - table_b - mtp_b)
 
+    total_disk_bytes = file_size + sum(shard_sizes_actual)
     receipt = {
         "ok": len(errors) == 0,
         "path": str(fitq_path),
         "folder": str(folder),
+        "version": hdr_ver,
         "snapshot": snap,
         "is_drafter": is_drafter,
         "file_bytes": file_size,
-        "disk_gb": round(file_size / float(mem.GB), 4),
+        "total_bytes": total_disk_bytes,
+        "shards": len(shards_meta),
+        "disk_gb": round(total_disk_bytes / float(mem.GB), 4),
         "text_gpu_vram_gib": round(text_vram_b / float(mem.GIB), 4),
         "file_sha256": file_sha,
         "weights_sha256": comp_wsha,
@@ -584,15 +658,19 @@ def format_receipt(r: dict) -> str:
     codes_str = ", ".join(f"{k}:{v}" for k, v in r["codes"].items()) or "none"
     kinds_str = ", ".join(f"{k}:{v}" for k, v in r["kinds"].items())
     weights_label = "Drafter GPU weights:" if r["is_drafter"] else "Text GPU weights:"
+    tot_b = int(r.get("total_bytes", r["file_bytes"]))
+    n_sh = int(r.get("shards", 0))
+    shard_note = f", {n_sh} shards" if n_sh else ""
+    scale_label = "FP32/FP16 scales finite" if int(r.get("version", 1)) >= 2 else "FP16 scales finite"
     lines = [
         "FITQ Verification Receipt — PASS",
         f"  File:              {r['path']}",
-        f"  Format:            FITQ {r['snapshot']}" + (" (drafter)" if r["is_drafter"] else ""),
-        f"  On-disk size:      {r['disk_gb']:.3f} GB ({r['file_bytes']:,} B)",
+        f"  Format:            FITQ {r['snapshot']} (v{r.get('version', 1)}{shard_note})" + (" (drafter)" if r["is_drafter"] else ""),
+        f"  On-disk size:      {r['disk_gb']:.3f} GB ({tot_b:,} B)",
         f"  {weights_label:18s} {r['text_gpu_vram_gib']:.3f} GiB",
         f"  SHA-256:           {r['file_sha256']} ({r['sha256_sidecar']})",
         f"  Weights SHA-256:   {r['weights_sha256']}",
-        f"  Tensors checked:   {r['tensors_total']:,} ({r['payloads_verified']:,} payload hashes, {r['scales_verified']:,} FP16 scales finite)",
+        f"  Tensors checked:   {r['tensors_total']:,} ({r['payloads_verified']:,} payload hashes, {r['scales_verified']:,} {scale_label})",
         f"  Storage kinds:     {kinds_str}",
         f"  Trellis codes:     {codes_str}",
         f"  Native TP compat:  {tp_str}",

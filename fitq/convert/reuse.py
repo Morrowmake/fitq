@@ -96,30 +96,47 @@ class ReuseIndex:
         if hdr["meta"]["signature"] != d["signature"]:
             raise ValueError(f"{self.ref}: signature {hdr['meta']['signature'][:12]}, the index was built on "
                              f"{d['signature'][:12]}")
+        from fitq.format.codes import snapshot_of
         self.base = PREFIX_BYTES + H
+        self.version = int(hdr.get("version", 1))
+        self.snapshot = snapshot_of(hdr["meta"])
+        self.shards = hdr["meta"].get("shards") if isinstance(hdr["meta"].get("shards"), list) else None
         self.tensors, self.sha = hdr["tensors"], hdr["meta"]["tensor_sha256"]
         self.names = Names.of_meta(hdr["meta"])   # a write reuses only into a file of the same record names
         self.keys = d["records"]
         self._fd = None
+        self._shard_fds: dict[int, int] = {}
         self.hits = self.bytes = 0
 
     def hit(self, name: str, key: str):
         if self.keys.get(name) != key or name not in self.tensors:
             return None
-        e = dict(self.tensors[name])
-        parts = e.pop("parts")
+        from fitq.format.container import hydrate_entry
+        raw = self.tensors[name]
+        parts = raw["parts"]
+        e = hydrate_entry(raw, version=self.version, snapshot=self.snapshot)
         return e, {p: nb for p, (_, nb) in parts.items()}, self.sha[name], {p: off for p, (off, _) in parts.items()}
 
     def copy(self, name: str, fd: int, base: int, offs: dict, sha: str) -> None:
-        if self._fd is None:
-            self._fd = os.open(self.ref, os.O_RDONLY)
+        if self.shards is not None:
+            si = int(self.tensors[name]["shard"])
+            src_fd = self._shard_fds.get(si)
+            if src_fd is None:
+                src_fd = os.open(self.ref.with_name(self.shards[si]["file"]), os.O_RDONLY)
+                self._shard_fds[si] = src_fd
+            src_base = 0
+        else:
+            if self._fd is None:
+                self._fd = os.open(self.ref, os.O_RDONLY)
+            src_fd = self._fd
+            src_base = self.base
         parts = self.tensors[name]["parts"]
         h = hashlib.sha256()
         for p in sorted(parts):
             src, nb = parts[p]
             done = 0
             while done < nb:
-                b = os.pread(self._fd, min(COPY_CHUNK, nb - done), self.base + src + done)
+                b = os.pread(src_fd, min(COPY_CHUNK, nb - done), src_base + src + done)
                 if not b:
                     raise ValueError(f"{self.ref}: short read in {name}/{p}")
                 h.update(b)
@@ -156,17 +173,20 @@ def work_sources(work: Path) -> list:
 
 def _index_source(args) -> tuple[dict, list]:
     path, ref, wv = args
-    from fitq.format.container import Names, _parts_sha256, encode_record, header, load_source
+    from fitq.format.container import Names, _parts_sha256, encode_record, header, hydrate_entry, load_source
     _, hdr = header(ref)
     from fitq.format.codes import set_snapshot, snapshot_of
-    set_snapshot(snapshot_of(hdr["meta"]))   # encode the work records as the reference file's snapshot (a spawned
+    snap = snapshot_of(hdr["meta"])
+    hdr_ver = int(hdr.get("version", 1))
+    set_snapshot(snap)   # encode the work records as the reference file's snapshot (a spawned
     tens, sha = hdr["tensors"], hdr["meta"]["tensor_sha256"]   # process starts at 0.1)
     names = Names.of_meta(hdr["meta"])
     keys, missed = {}, []
     for rec in load_source(path):
         name, e, parts = encode_record(rec, names)
-        st = dict(tens.get(name, {}))
-        sp = st.pop("parts", {})
+        raw_st = tens.get(name)
+        sp = raw_st.get("parts", {}) if isinstance(raw_st, dict) else {}
+        st = hydrate_entry(raw_st, version=hdr_ver, snapshot=snap) if isinstance(raw_st, dict) else {}
         if name in tens and st == e and {p: nb for p, (_, nb) in sp.items()} == {p: parts[p].nbytes for p in parts} \
                 and sha.get(name) == _parts_sha256(parts):
             keys[name] = record_key(rec, wv)

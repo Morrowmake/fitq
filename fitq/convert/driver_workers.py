@@ -423,13 +423,17 @@ class CaptureShardCoordinator:
         recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp) if ex is not None else None
         clog = capshard.CallLog(recd)
         _ps = prof.start("capture.slice")
+        stream_order = ("base", "long", "pool") if "long" in plan else ("base", "pool")
         slice_ids = [self.streams[nm].ids[plan[nm][j][0]:plan[nm][j][1]]
-                     for nm in ("base", "pool") if plan[nm][j][0] < plan[nm][j][1]]
+                     for nm in stream_order if nm in self.streams and plan[nm][j][0] < plan[nm][j][1]]
         try:
             with self.arch.ple_cache([l], *slice_ids):
-                for name in ("base", "pool"):
+                for name in stream_order:
                     r0, r1 = plan[name][j]
-                    if name == "pool":
+                    if name == "long":
+                        if "t" in utap:
+                            utap["t"].remove()
+                    elif name == "pool":
                         if "t" in utap:
                             utap["t"].remove()
                         if hooks is not None:
@@ -439,16 +443,18 @@ class CaptureShardCoordinator:
                     if r0 == r1:
                         continue
                     st_s = self.streams[name]
+                    bs_s = int(plan["long_bs"]) if name == "long" else bs
                     up_this = with_up and name == "base"
-                    src = stream_reader(st_s, par, bs, self.dev, rows=(r0, r1)) if ai_s > 0 else None
-                    csrc = (stream_reader(self.streams["comp"], par, bs, self.dev, rows=(r0, r1), drop=False)
+                    clog_part = "base" if name in ("base", "long") else "pool"
+                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1)) if ai_s > 0 else None
+                    csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
-                    with (stream_writer(st_s, 1 - par, bs, self.dev, rows=(r0, r1)) as out,
+                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1)) as out,
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
-                        for i in range(r0, r1, bs):
-                            rows = slice(i, min(r1, i + bs))
+                        for i in range(r0, r1, bs_s):
+                            rows = slice(i, min(r1, i + bs_s))
                             vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
                             x, hx = (next(it)[2:] if it is not None else (self.arch.embed(st_s.ids[rows]), None))
                             if hooks is not None:
@@ -480,7 +486,7 @@ class CaptureShardCoordinator:
                                     hooks.on = True
                                     if recd is not None:
                                         recd.on = True
-                            clog.after(name)
+                            clog.after(clog_part)
                             out.put(i, y)
         finally:
             if "t" in utap:
@@ -544,11 +550,17 @@ class CaptureShardCoordinator:
                        and not (self.work / "layers" / f"L{l:03d}.pt").exists())
         d = capshard.layer_dir(self.shard_root, l, app)
         self._active_accum_dirs.add(d)
+        long_st = self.streams.get("long")
+        n_long = long_st.N if long_st is not None else 0
+        long_bs = (
+            1 if int(long_st.ids.shape[1]) >= 8192 else max(1, min(self.a.calib_bs, 8192 // max(1, int(long_st.ids.shape[1]))))
+        ) if long_st is not None else 1
         for attempt in range(2):
             plan = capshard.make_plan(l, par, self.a.capture_shards, self.a.calib_bs, self.streams["base"].N,
                                       self.streams["pool"].N if "pool" in self.streams else 0, l in self.todo,
                                       l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
-                                      self.sig, up=want_up, app=app, epoch=attempt)
+                                      self.sig, up=want_up, app=app, epoch=attempt,
+                                      n_long=n_long, long_bs=long_bs)
             kept = capshard.open_plan(d, plan)
             if self.a.record_to and l in self.todo:
                 self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
@@ -586,7 +598,11 @@ class CaptureShardCoordinator:
             try:
                 parts = capshard.load_partials(d, plan, None)
                 if plan["stats"]:
-                    need_reduced = [p for p in parts if plan["base"][int(p["slice"])][1] > plan["base"][int(p["slice"])][0]]
+                    need_reduced = [
+                        p for p in parts
+                        if plan["base"][int(p["slice"])][1] > plan["base"][int(p["slice"])][0]
+                        or (plan.get("long") and plan["long"][int(p["slice"])][1] > plan["long"][int(p["slice"])][0])
+                    ]
                     if need_reduced and all(p.get("reduced") for p in need_reduced):
                         hres = capshard.finalize_accum(d, plan, self.dev)
                     elif any(p.get("reduced") for p in parts):

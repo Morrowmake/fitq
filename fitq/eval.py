@@ -1008,7 +1008,7 @@ def _run_eval_passes(
         if head_tname is None and arch.head_name in hx.tensors:
             head_tname = arch.head_name
         head_u: RHT | None = None
-        a8_block_size = _a8_block_size_for(getattr(hx, "snapshot", "1.0")) if activation == "a8" else None
+        a8_block_size = _a8_block_size_for(getattr(hx, "snapshot", "1.0"), meta=getattr(hx, "meta", None)) if activation == "a8" else None
         if head_tname is not None:
             head_u = _input_rht(hx, head_tname, dev) if activation == "a8" else None
             if head_u is not None:

@@ -4298,7 +4298,7 @@ void encode_tiles_core(
     const bool persistent = (total_work > grid_fast);
 
     const int64_t max_trans = K * (1LL << kS_c);
-    const int fb_cap = (int)std::min<int64_t>(total_work, fast_ok ? 16LL : std::max<int64_t>(16LL, (256LL << 20) / std::max<int64_t>(1, max_trans * 8 + nsteps * K * 6)));
+    const int fb_cap = (int)std::min<int64_t>(total_work, fast_ok ? 4LL : std::max<int64_t>(16LL, (256LL << 20) / std::max<int64_t>(1, max_trans * 8 + nsteps * K * 6)));
     const int fb_blocks = std::max(1, std::min<int>((int)total_work, fb_cap));
 
     const int64_t per_blk_words = (mode == MODE_U4_V8)

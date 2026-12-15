@@ -76,9 +76,8 @@ def _decode_packed_batch_tensors(
         return
     e0 = hx.entry(items[0][1])
     N, K = int(e0["shape"][0]), int(e0["shape"][1])
-    L, kS, V = int(e0["L"]), int(e0["kS"]), int(e0["V"])
-    centre, unit = float(e0["centre"]), float(e0["unit"])
-    cc = hx._cc(e0["code"], V=V, centre=centre)
+    cc, L, kS, V, centre = hx.code_params(e0)
+    unit = float(e0["unit"])
     c32 = torch.tensor(centre, dtype=torch.float32, device=device)
     u32 = torch.tensor(unit, dtype=torch.float32, device=device)
     for start in range(0, len(items), chunk):
@@ -275,7 +274,7 @@ def _apply_hx_layer(
     tp_spec = getattr(st_obj, "tp_sharding", None)
     eff_sim_tp = max(1, int(sim_tp))
     use_a8 = activation == "a8"
-    a8_block = _a8_block_size_for(getattr(hx, "snapshot", "1.0")) if use_a8 else None
+    a8_block = _a8_block_size_for(getattr(hx, "snapshot", "1.0"), meta=getattr(hx, "meta", None)) if use_a8 else None
     applied = 0
     a8_bound = 0
     u_dense_cache: dict[tuple[str, int, str], RHT] = {}
@@ -482,8 +481,9 @@ def _apply_hx_layer(
                 ent = hx.entry(tn)
                 N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
                 if p_all.device.type == "cuda" and ent["kind"] == "packed" and N_e * K_e <= ROW_CHUNK_ABOVE:
+                    _, _, _, V_e, centre_e = hx.code_params(ent)
                     gkey = (
-                        str(ent["code"]), N_e, K_e, int(ent["V"]), float(ent["centre"]), float(ent["unit"]),
+                        str(ent["code"]), N_e, K_e, int(V_e), float(centre_e), float(ent["unit"]),
                         int(ent.get("rot_in", 1)), int(ent.get("rot_out", 1)),
                     )
                     packed_groups.setdefault(gkey, []).append((e, tn))

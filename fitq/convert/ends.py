@@ -233,7 +233,7 @@ def work_head_chunks(arch, ctx, a, head_choice, store, head_cap_dir, sig: str, l
 
 @torch.no_grad()
 def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store=None, emb_rec=None,
-                 *, head_cap_dir=None, sig: str | None = None) -> dict:
+                 *, head_cap_dir=None, sig: str | None = None, long_stream=None, long_bs: int = 1) -> dict:
     """head_choice: None = plain 8-bit head, 'plain6' = plain 6-bit head, else the fitq.format.codes.CodeChoice of a packed
     head. store: the chunk store of the output layer (load(key) / before() / save(key, obj), as the layers'
     ChunkStore; when SharedChunkStore with `head_cap_dir` + `sig`, row chunks are shared with `--worker` GPUs)."""
@@ -291,6 +291,10 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 "(HEAD.done exists yet one or more work/layers/HEAD.parts/*.pt chunks are missing)"
             )
         S, n_tok = head_hessian_sums(arch, stream, parity, a.calib_bs, dev)
+        if long_stream is not None:
+            S_l, n_l = head_hessian_sums(arch, long_stream, parity, max(1, int(long_bs)), dev)
+            S = S + S_l
+            n_tok = int(n_tok) + int(n_l)
         n_tok_head = int(n_tok)
         if getattr(a, "work_dir", None):   # tests and tools call convert_ends without a work directory
             save_head_hessian(a.work_dir, S, n_tok, stream.N, None, log)

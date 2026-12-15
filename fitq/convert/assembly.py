@@ -6,6 +6,7 @@ from __future__ import annotations
 import gc
 import hashlib
 import json
+import math
 import os
 import platform
 import shutil
@@ -705,10 +706,17 @@ def assemble_and_write(
                 model_sums=model_sums,                         # checkpoint matched checksum record
                 **({"trim": trim} if trim else {}),            # cut checkpoint marker
                 source_files=source_files_meta(a.model))       # source files copied beside model.fitq
-    if a.format in ("0.2", "1.0", "2.0-dev"):   # 1.0 / 2.0-dev = modern FITQ header form
+    if a.format in ("0.2", "1.0", "2.0-dev"):   # 1.0 (v1) / 2.0-dev (v2) = modern FITQ header form
         meta["snapshot"] = a.format
     if a.format == "2.0-dev":
-        meta["required_features"] = ["fp32_scales"]
+        from fitq.convert.a8 import A8_BLOCK_SIZE_20
+        meta["a8_block_size"] = A8_BLOCK_SIZE_20
+    shard_gb = float(getattr(a, "shard_gb", 0.0) or 0.0)
+    if shard_gb < 0.0 or not math.isfinite(shard_gb):
+        raise SystemExit(f"--shard-gb {shard_gb!r}: must be a finite number >= 0")
+    if shard_gb > 0.0 and a.format != "2.0-dev":
+        raise SystemExit(f"--shard-gb {shard_gb}: sharded output requires --format 2.0-dev (got {a.format!r})")
+    shard_bytes = int(round(shard_gb * float(1 << 30))) if shard_gb > 0.0 else 0
     file_names = Names.of(st.record_names())   # SPEC §4.2.3: meta.names is always explicit in FITQ 1.0
     meta["names"] = file_names.as_dict()
     for line in protect_table(stats):   # --protect: what was protected, at what width, at what cost (estimate)
@@ -862,7 +870,7 @@ def assemble_and_write(
 
         # Written once (no spool): prepacked sources skip pass-1 payload read & double pack/hash; verify_prepacked=False
         # trusts records just packed by save_prepacked_source in this process, while resumed runs re-verify disk blobs.
-        w = DirectWriter(out, file_names, reuse=a.write_reuse, verify_prepacked=verify_prepacked)
+        w = DirectWriter(out, file_names, reuse=a.write_reuse, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)
         t_w = time.time()
         if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
             ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -875,11 +883,14 @@ def assemble_and_write(
             log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
             try:
                 w.begin(meta)
+                planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
                 try:
-                    deletable = _resolve_deletable_sources(int(w.total))
+                    deletable = _resolve_deletable_sources(planned_out_b)
                 except InsufficientDiskError:
                     w.abort()
                     w.tmp.unlink(missing_ok=True)
+                    for stmp in w.shard_tmps:
+                        stmp.unlink(missing_ok=True)
                     raise
                 copy_source_files(a.model, folder, src_files)
                 names_done = set()
@@ -891,6 +902,8 @@ def assemble_and_write(
                     del d
                     if f in deletable:
                         w._f.flush()
+                        for sf in w._shard_fs:
+                            sf.flush()
                         _unlink_source_with_sidecars(f)
                 for r in ends["records"]:
                     names_done.add(getattr(r, "name", None))
@@ -901,6 +914,8 @@ def assemble_and_write(
                         w.put(torch.load(tp, weights_only=False))
                         if tp in deletable:
                             w._f.flush()
+                            for sf in w._shard_fs:
+                                sf.flush()
                             _unlink_source_with_sidecars(tp)
                 for r in exact_records(names_done):
                     w.put(r)
@@ -919,11 +934,14 @@ def assemble_and_write(
                         f"processes x {a.write_threads} threads)")
                     log(f"write pool {pool.summary('plan')}")
                     w.begin(meta)
+                    planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
                     try:
-                        deletable = _resolve_deletable_sources(int(w.total))
+                        deletable = _resolve_deletable_sources(planned_out_b)
                     except InsufficientDiskError:
                         w.abort()
                         w.tmp.unlink(missing_ok=True)
+                        for stmp in w.shard_tmps:
+                            stmp.unlink(missing_ok=True)
                         raise
                     copy_source_files(a.model, folder, src_files)
                     pool.put(main_records, delete_sources=(deletable if deletable else False))
@@ -939,7 +957,12 @@ def assemble_and_write(
         pooled = sum(s.get("reused", 0) for s in (wstats if a.write_procs > 1 else {}).get("put", []))
         log(f"write reuse: {w.reuse.hits} records ({w.reuse.bytes / 1e9:.3f} GB) copied from {w.reuse.ref} in this "
             f"process; {pooled} in the pool processes")
-    log(f"wrote {folder}: {WEIGHTS_NAME} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
+    if w.shards_meta:
+        tot_out_b = out.stat().st_size + sum(int(s["bytes"]) for s in w.shards_meta)
+        log(f"wrote {folder}: {WEIGHTS_NAME} + {len(w.shards_meta)} shard(s) ({tot_out_b / 1e9:.3f} GB total) "
+            f"+ {len(meta['source_files'])} model files")
+    else:
+        log(f"wrote {folder}: {WEIGHTS_NAME} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
     log(clock.summary())
     atomic_write_json(work / "run.json", dict(
         converter=converter_version(), deploy=deploy_record(), host=platform.node(),

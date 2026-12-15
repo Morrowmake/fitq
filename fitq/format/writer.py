@@ -25,6 +25,8 @@ from fitq.format.header import (
     FORMAT_MAGIC,
     FORMAT_NAME,
     FORMAT_VERSION,
+    FORMAT_VERSION_20,
+    container_version_for_snapshot,
     KIND_KEYS,
     KINDS_02,
     MATRIX_KINDS,
@@ -56,6 +58,7 @@ from fitq.format.header import (
     _int,
     _layer_of_key,
     _layout,
+    _layout_sharded,
     _padded_header_len,
     _payload_end,
     _pow2,
@@ -530,7 +533,7 @@ class Writer:
     and removes the spool. The final file appears under `path` only when complete (written as <path>.partial, then
     renamed). names: the file's record names (meta.names, SPEC §4.2.3; the 0.1 names by default)."""
 
-    def __init__(self, path, spool_dir, names: Names = NAMES_01):
+    def __init__(self, path, spool_dir, names: Names = NAMES_01, *, shard_bytes: int = 0, split_shard_groups: bool = True):
         _check_little_endian()
         self.path = Path(path)
         if self.path.suffix != FILE_EXT:
@@ -542,6 +545,8 @@ class Writer:
         self._pos = 0
         self._phase = _WriterPhase.ADDING
         self.names = names
+        self.shard_bytes = int(shard_bytes)
+        self.split_shard_groups = bool(split_shard_groups)
         self.entries: dict = {}    # name -> header entry without parts
         self.spool: dict = {}      # name -> {part: (spool offset, nbytes)}
         self.hashes: dict = {}
@@ -579,17 +584,75 @@ class Writer:
         _check_refs(self.entries)
 
     def close(self, meta: dict) -> dict:
-        """Writes the file; returns {'path', 'file_bytes', 'signature'}."""
+        """Writes the file (or sharded entry + ``*.fitq.shard`` files); returns {'path', 'file_bytes', 'signature'}."""
         self._require(_WriterPhase.ADDING, "close")
         _close_checks(self.entries, meta, str(self.path), self.names)
         sizes = {n: {p: nb for p, (_, nb) in loc.items()} for n, loc in self.spool.items()}
-        text, H, total, offs, sig = _layout(self.entries, sizes, self.hashes, meta)
-        order = sorted((offs[n][p], so, nb) for n, loc in self.spool.items() for p, (so, nb) in loc.items())
-        tmp = self.path.with_name(self.path.name + ".partial")
         self._spool.flush()
+        tmp = self.path.with_name(self.path.name + ".partial")
+        if self.shard_bytes > 0:
+            text, H, total, offs, shard_map, shards_meta, sig = _layout_sharded(
+                self.entries, sizes, self.hashes, meta,
+                shard_bytes=self.shard_bytes, shard_stem=self.path.stem, split_groups=self.split_shard_groups,
+            )
+            per_shard: list[list[tuple[int, int, int]]] = [[] for _ in range(len(shards_meta))]
+            for n, loc in self.spool.items():
+                si = shard_map[n]
+                for p, (so, nb) in loc.items():
+                    per_shard[si].append((offs[n][p], so, nb))
+            shard_tmps: list[tuple[Path, Path]] = []
+            try:
+                for si, sm in enumerate(shards_meta):
+                    sp = self.path.with_name(sm["file"])
+                    stmp = self.path.with_name(sm["file"] + ".partial")
+                    shard_tmps.append((stmp, sp))
+                    with open(stmp, "wb") as sf:
+                        pos = 0
+                        for off, so, nb in sorted(per_shard[si]):
+                            if off > pos:
+                                sf.write(b"\0" * (off - pos))
+                            self._spool.seek(so)
+                            left = nb
+                            while left:
+                                chunk = self._spool.read(min(left, 1 << 26))
+                                if not chunk:
+                                    raise HxFormatError(f"spool {self.spool_path} ended early")
+                                sf.write(chunk)
+                                left -= len(chunk)
+                            pos = off + nb
+                        sf.flush()
+                        os.fsync(sf.fileno())
+                    if stmp.stat().st_size != sm["bytes"]:
+                        raise HxFormatError(f"{stmp}: wrote {stmp.stat().st_size} bytes, expected {sm['bytes']}")
+                ver = container_version_for_snapshot(meta.get("snapshot"))
+                with open(tmp, "wb") as f:
+                    f.write(FORMAT_MAGIC + ver.to_bytes(4, "little") + H.to_bytes(8, "little"))
+                    f.write(text + b" " * (H - len(text)))
+                    f.flush()
+                    os.fsync(f.fileno())
+                if tmp.stat().st_size != total:
+                    raise HxFormatError(f"{tmp}: wrote {tmp.stat().st_size} bytes, expected {total}")
+                for stmp, sp in shard_tmps:
+                    os.replace(stmp, sp)
+                os.replace(tmp, self.path)
+            except BaseException:
+                tmp.unlink(missing_ok=True)
+                for stmp, _ in shard_tmps:
+                    stmp.unlink(missing_ok=True)
+                raise
+            if not self._spool.closed:
+                self._spool.close()
+            if self.spool_path.exists():
+                self.spool_path.unlink()
+            self._phase = _WriterPhase.CLOSED
+            total_all = total + sum(s["bytes"] for s in shards_meta)
+            return dict(path=str(self.path), file_bytes=total, total_bytes=total_all, shards=shards_meta, signature=sig)
+        text, H, total, offs, sig = _layout(self.entries, sizes, self.hashes, meta)
+        ver = container_version_for_snapshot(meta.get("snapshot"))
+        order = sorted((offs[n][p], so, nb) for n, loc in self.spool.items() for p, (so, nb) in loc.items())
         try:
             with open(tmp, "wb") as f:
-                f.write(FORMAT_MAGIC + FORMAT_VERSION.to_bytes(4, "little") + H.to_bytes(8, "little"))
+                f.write(FORMAT_MAGIC + ver.to_bytes(4, "little") + H.to_bytes(8, "little"))
                 f.write(text + b" " * (H - len(text)))
                 pos = 0
                 for off, so, nb in order:
@@ -663,7 +726,8 @@ class DirectWriter:
     records and meta (one layout rule, _layout). A killed process leaves only <path>.partial (never <path>); a rerun
     starts it again. names: as Writer."""
 
-    def __init__(self, path, names: Names = NAMES_01, *, reuse=None, verify_prepacked: bool = True):
+    def __init__(self, path, names: Names = NAMES_01, *, reuse=None, verify_prepacked: bool = True,
+                 shard_bytes: int = 0, split_shard_groups: bool = True):
         _check_little_endian()
         self.path = Path(path)
         if self.path.suffix != FILE_EXT:
@@ -673,6 +737,12 @@ class DirectWriter:
         self.sizes: dict = {}
         self.hashes: dict = {}
         self._f = None
+        self.shard_bytes = int(shard_bytes)
+        self.split_shard_groups = bool(split_shard_groups)
+        self.shards_meta: list[dict] = []
+        self.shard_map: dict[str, int] = {}
+        self.shard_tmps: list[Path] = []
+        self._shard_fs: list = []
         self._phase = _DirectPhase.PLANNING
         self._put: set = set()
         self.names = names
@@ -713,22 +783,47 @@ class DirectWriter:
             raise HxFormatError(f"tensor {name!r} {'not planned' if name not in self.entries else 'put twice'}")
 
     def begin(self, meta: dict) -> dict:
-        """Lays out the file and writes its prefix + header into <path>.partial; returns {'file_bytes', 'signature'}."""
+        """Lays out the file (or sharded files) and writes prefix + header into <path>.partial."""
         self._require(_DirectPhase.PLANNING, "begin")
         _close_checks(self.entries, meta, str(self.path), self.names)
-        text, H, self.total, self.offs, self.signature = _layout(self.entries, self.sizes, self.hashes, meta)
-        self.base = PREFIX_BYTES + H
-        self.header = FORMAT_MAGIC + FORMAT_VERSION.to_bytes(4, "little") + H.to_bytes(8, "little") + text \
+        if self.shard_bytes > 0:
+            text, H, self.total, self.offs, self.shard_map, self.shards_meta, self.signature = _layout_sharded(
+                self.entries, self.sizes, self.hashes, meta,
+                shard_bytes=self.shard_bytes, shard_stem=self.path.stem, split_groups=self.split_shard_groups,
+            )
+            self.base = 0
+            self.shard_tmps = [self.path.with_name(s["file"] + ".partial") for s in self.shards_meta]
+        else:
+            text, H, self.total, self.offs, self.signature = _layout(self.entries, self.sizes, self.hashes, meta)
+            self.base = PREFIX_BYTES + H
+            self.shards_meta, self.shard_map, self.shard_tmps = [], {}, []
+        ver = container_version_for_snapshot(meta.get("snapshot"))
+        self.header = FORMAT_MAGIC + ver.to_bytes(4, "little") + H.to_bytes(8, "little") + text \
             + b" " * (H - len(text))
         self._f = open(self.tmp, "wb")   # truncates a killed run's .partial
         try:
             self._f.write(self.header)
+            if self.shard_tmps:
+                self._shard_fs = [open(tp, "wb") for tp in self.shard_tmps]
         except BaseException:
             self._f.close()
             self._f = None
+            for sf in self._shard_fs:
+                if not sf.closed:
+                    sf.close()
+            self._shard_fs = []
             raise
         self._phase = _DirectPhase.WRITING
-        return dict(file_bytes=self.total, signature=self.signature)
+        res = dict(file_bytes=self.total, signature=self.signature)
+        if self.shards_meta:
+            res["total_bytes"] = self.total + sum(s["bytes"] for s in self.shards_meta)
+            res["shards"] = self.shards_meta
+        return res
+
+    def _dst_for(self, name: str):
+        if self.shards_meta:
+            return self._shard_fs[self.shard_map[name]], 0
+        return self._f, self.base
 
     def put(self, rec) -> str:
         self._require(_DirectPhase.WRITING, "put")
@@ -738,13 +833,14 @@ class DirectWriter:
             self._check_put(name)
             if rec.entry != self.entries[name] or sizes != self.sizes[name] or rec.sha256 != self.hashes[name]:
                 raise HxFormatError(f"{name}: prepacked record differs from its planned entry / part sizes / sha256")
+            f_dst, base_dst = self._dst_for(name)
             h = hashlib.sha256() if self.verify_prepacked else None
             for p in sorted(rec.parts):
                 b = _part_view(rec.parts[p])
                 if h is not None:
                     h.update(b)
-                self._f.seek(self.base + self.offs[name][p])
-                self._f.write(b)
+                f_dst.seek(base_dst + self.offs[name][p])
+                f_dst.write(b)
             if h is not None and h.hexdigest() != self.hashes[name]:
                 raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
             self._put.add(name)
@@ -755,20 +851,22 @@ class DirectWriter:
             self._check_put(name)
             if e != self.entries[name] or sizes != self.sizes[name] or sha != self.hashes[name]:
                 raise HxFormatError(f"{name}: reused record differs from its planned entry / part sizes / sha256")
-            self._f.flush()
-            self.reuse.copy(name, self._f.fileno(), self.base, self.offs[name], sha)
+            f_dst, base_dst = self._dst_for(name)
+            f_dst.flush()
+            self.reuse.copy(name, f_dst.fileno(), base_dst, self.offs[name], sha)
             self._put.add(name)
             return name
         name, e, parts = encode_record(rec, self.names)
         self._check_put(name)
         if e != self.entries[name] or {p: parts[p].nbytes for p in parts} != self.sizes[name]:
             raise HxFormatError(f"{name}: record differs from its planned entry / part sizes")
+        f_dst, base_dst = self._dst_for(name)
         h = hashlib.sha256()
         for p in sorted(parts):
             b = memoryview(parts[p])
             h.update(b)
-            self._f.seek(self.base + self.offs[name][p])
-            self._f.write(b)
+            f_dst.seek(base_dst + self.offs[name][p])
+            f_dst.write(b)
         if h.hexdigest() != self.hashes[name]:
             raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
         self._put.add(name)
@@ -781,11 +879,20 @@ class DirectWriter:
         return name
 
     def finish(self) -> dict:
-        """Every planned record put -> the file sized, synced, its header re-read and checked, renamed to <path>."""
+        """Every planned record put -> files sized, synced, header re-read and checked, renamed atomically."""
         self._require(_DirectPhase.WRITING, "finish")
         missing = sorted(set(self.entries) - self._put)
         if missing:
             raise HxFormatError(f"{len(missing)} planned tensor(s) never put, e.g. {missing[:3]}")
+        for sf, sm, stmp in zip(self._shard_fs, self.shards_meta, self.shard_tmps):
+            sf.truncate(sm["bytes"])
+            sf.flush()
+            os.fsync(sf.fileno())
+            sf.close()
+            if stmp.stat().st_size != sm["bytes"]:
+                self._phase = _DirectPhase.ABORTED
+                raise HxFormatError(f"{stmp}: {stmp.stat().st_size} bytes, expected {sm['bytes']}")
+        self._shard_fs = []
         self._f.truncate(self.total)   # the alignment gaps and the tail read as zero bytes
         self._f.flush()
         os.fsync(self._f.fileno())
@@ -798,15 +905,25 @@ class DirectWriter:
             if f.read(len(self.header)) != self.header:
                 self._phase = _DirectPhase.ABORTED
                 raise HxFormatError(f"{self.tmp}: header bytes differ from the laid-out header")
+        for stmp, sm in zip(self.shard_tmps, self.shards_meta):
+            os.replace(stmp, self.path.with_name(sm["file"]))
         os.replace(self.tmp, self.path)
         self._phase = _DirectPhase.FINISHED
-        return dict(path=str(self.path), file_bytes=self.total, signature=self.signature)
+        res = dict(path=str(self.path), file_bytes=self.total, signature=self.signature)
+        if self.shards_meta:
+            res["total_bytes"] = self.total + sum(s["bytes"] for s in self.shards_meta)
+            res["shards"] = self.shards_meta
+        return res
 
     def abort(self):
-        """Closes the file (idempotent); the .partial stays (never mistaken for the model: only <path> is read)."""
+        """Closes all open handles (idempotent); .partial files stay (never mistaken for the model)."""
         if self._f is not None and not self._f.closed:
             self._f.close()
         self._f = None
+        for sf in self._shard_fs:
+            if not sf.closed:
+                sf.close()
+        self._shard_fs = []
         if self._phase in (_DirectPhase.PLANNING, _DirectPhase.WRITING):
             self._phase = _DirectPhase.ABORTED
 
@@ -909,20 +1026,28 @@ def _unlink_source_with_sidecars(path) -> None:
             pass
 
 
-def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names, reuse=None,
+def _put_source(path, tmp: str | list[str], base: int, planned: dict, tm: dict, names: Names, reuse=None,
                 verify_prepacked: bool = True, delete_after: bool = False) -> list:
-    """DirectWriter.put() of a file source's records on this process's own handle of <path>.partial. planned: {name:
-    (entry, part sizes, sha256, {part: offset in the data region})} of exactly this source's records. PrepackedRecords
-    stream directly to ``tmp`` with ZERO bit-packing (and single streaming SHA-256 verification when
-    ``verify_prepacked`` is True)."""
+    """DirectWriter.put() of a file source's records on this process's own handle(s) of <path>.partial (or shard
+    .partial files when ``tmp`` is a list of shard paths and each planned tuple ends with shard index)."""
     from fitq.convert.reuse import load as reuse_load
     ri = reuse_load(reuse)
     done = set()
     t0 = time.time()
     recs = load_source(path)
     tm["load"] = time.time() - t0
-    with open(tmp, "r+b") as f:
-        fd = f.fileno()
+    sharded = isinstance(tmp, list)
+    open_fs: dict[str, Any] = {}
+
+    def _fd_for(shard_idx: int | None) -> int:
+        p_key = tmp[int(shard_idx)] if sharded else tmp
+        f_obj = open_fs.get(p_key)
+        if f_obj is None:
+            f_obj = open(p_key, "r+b")
+            open_fs[p_key] = f_obj
+        return f_obj.fileno()
+
+    try:
         for rec in recs:
             if isinstance(rec, PrepackedRecord):
                 sizes = _check_prepacked_meta(rec, names)
@@ -931,9 +1056,12 @@ def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names
                     raise HxFormatError(
                         f"tensor {name!r} {'not planned in this source' if name not in planned else 'put twice'}"
                     )
-                pe, ps, sha, offs = planned[name]
+                p_ent = planned[name]
+                pe, ps, sha, offs = p_ent[:4]
+                s_idx = p_ent[4] if len(p_ent) > 4 else None
                 if rec.entry != pe or sizes != ps or rec.sha256 != sha:
                     raise HxFormatError(f"{name}: prepacked record differs from its planned entry / part sizes / sha256")
+                fd = _fd_for(s_idx)
                 h = hashlib.sha256() if verify_prepacked else None
                 for p in sorted(rec.parts):
                     b = _part_view(rec.parts[p])
@@ -951,7 +1079,10 @@ def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names
                 name, e, parts = encode_record(rec, names)
             if name not in planned or name in done:
                 raise HxFormatError(f"tensor {name!r} {'not planned in this source' if name not in planned else 'put twice'}")
-            pe, ps, sha, offs = planned[name]
+            p_ent = planned[name]
+            pe, ps, sha, offs = p_ent[:4]
+            s_idx = p_ent[4] if len(p_ent) > 4 else None
+            fd = _fd_for(s_idx)
             if hit is not None:
                 if hit[1][:3] != (pe, ps, sha):
                     raise HxFormatError(f"{name}: reused record differs from its planned entry / part sizes / sha256")
@@ -969,6 +1100,9 @@ def _put_source(path, tmp: str, base: int, planned: dict, tm: dict, names: Names
             if h.hexdigest() != sha:
                 raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
             done.add(name)
+    finally:
+        for f_obj in open_fs.values():
+            f_obj.close()
     missing = sorted(set(planned) - done)
     if missing:
         raise HxFormatError(f"{len(missing)} planned tensor(s) not in the source at put, e.g. {missing[:3]}")
@@ -1188,7 +1322,17 @@ class WritePool:
         if self.names is None or w._phase != _DirectPhase.WRITING:
             raise HxFormatError("WritePool.put() before plan() and the DirectWriter's begin()")
         w._f.flush()
-        plans = {i: {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n]) for n in self.src[i]} for i in self.src}
+        for sf in w._shard_fs:
+            sf.flush()
+        if w.shards_meta:
+            plans = {
+                i: {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n], w.shard_map[n]) for n in self.src[i]}
+                for i in self.src
+            }
+            dst_arg: str | list[str] = [str(p) for p in w.shard_tmps]
+        else:
+            plans = {i: {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n]) for n in self.src[i]} for i in self.src}
+            dst_arg = str(w.tmp)
         if delete_sources is True:
             del_indices: frozenset[int] = frozenset(range(len(self.sources)))
         elif delete_sources:
@@ -1199,7 +1343,7 @@ class WritePool:
         else:
             del_indices = frozenset()
         got = self._run(
-            "put", main, (str(w.tmp), w.base, plans, w.names, w.reuse_path, w.verify_prepacked, del_indices)
+            "put", main, (dst_arg, w.base, plans, w.names, w.reuse_path, w.verify_prepacked, del_indices)
         )
         for i in range(len(self.sources)):
             if sorted(got[i]) != sorted(self.src[i]):
@@ -1227,10 +1371,16 @@ class WritePool:
             for pid, p in sorted(per.items()))
 
 
-def write(path, records: list, meta: dict, spool_dir=None) -> dict:
+def write(path, records: list, meta: dict, spool_dir=None, *, shard_bytes: int = 0, split_shard_groups: bool = True) -> dict:
     """Convenience wrapper: Writer(path, spool_dir or the output directory, the names of meta), add every record,
     close(meta)."""
-    w = Writer(path, spool_dir if spool_dir is not None else Path(path).resolve().parent, Names.of_meta(meta))
+    w = Writer(
+        path,
+        spool_dir if spool_dir is not None else Path(path).resolve().parent,
+        Names.of_meta(meta),
+        shard_bytes=shard_bytes,
+        split_shard_groups=split_shard_groups,
+    )
     try:
         for r in records:
             w.add(r)

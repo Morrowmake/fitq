@@ -16,6 +16,7 @@ from fitq.format.codes import CODES_10, CODES_20, CodeChoice, DEFAULT_CODE_20, V
 from fitq.format.container import (
     FORMAT_MAGIC,
     FORMAT_VERSION,
+    FORMAT_VERSION_20,
     NAMES_01,
     PREFIX_BYTES,
     HxFormatError,
@@ -75,13 +76,18 @@ def test_v16_short_packedrow_refusal():
 
 
 def test_required_features_and_fp32_scales_contract(tmp_path: Path):
-    """FP32 linear scales require 'fp32_scales' in meta.required_features; unknown required_features MUST hard-fail."""
+    """Container v2 mandates FP32 linear scales, rejects obsolete fp32_scales & unknown required_features, and keeps tables FP16."""
     N, K = 32, 32
     u8 = torch.randint(1, 255, (N, K), dtype=torch.uint8)
     s32 = torch.linspace(0.01, 0.25, N, dtype=torch.float32) + 1e-6  # non-fp16-exact values
     rec_lin = Plain8Tensor(
         name="model.language_model.layers.0.self_attn.q_proj.weight",
         layer=0, shape=(N, K), u8=u8, s_row=s32,
+        sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
+    )
+    rec_lin_fp16 = Plain8Tensor(
+        name="model.language_model.layers.0.self_attn.k_proj.weight",
+        layer=0, shape=(N, K), u8=u8, s_row=s32.to(torch.float16),
         sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
     )
     tbl_rec, _ = int8_rows("model.language_model.embed_tokens.weight", torch.randn(16, 64), role="embedding")
@@ -94,25 +100,37 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
         w.close({"snapshot": "1.0", "names": NAMES_01.as_dict(), "partial": None})
     w.abort()
 
-    # 2. Writing FP32 s_row into 2.0-dev WITHOUT 'fp32_scales' in required_features must fail
+    # 2. Writing FP16 linear s_row into container v2 (2.0-dev) must fail
+    p_bad_fp16 = tmp_path / "bad_fp16.fitq"
+    w = Writer(p_bad_fp16, tmp_path / "spool_badfp16", names=NAMES_01)
+    w.add(rec_lin_fp16)
+    with pytest.raises(HxFormatError, match="FP32 linear s_row"):
+        w.close(_base_meta_20())
+    w.abort()
+
+    # 2b. Obsolete 'fp32_scales' required_feature is refused on container v2
     p_bad_rf = tmp_path / "bad_rf.fitq"
     w = Writer(p_bad_rf, tmp_path / "spool_badrf", names=NAMES_01)
     w.add(rec_lin)
     with pytest.raises(HxFormatError, match="fp32_scales"):
-        w.close(_base_meta_20(required_features=[]))
+        w.close(_base_meta_20(required_features=["fp32_scales"]))
     w.abort()
 
-    # 3. Valid 2.0-dev write with FP32 linear scales + FP16 table scales + optional_extensions
+    # 3. Valid container v2 write with mandatory FP32 linear scales + FP16 table scales + optional_extensions
     p_ok = tmp_path / "ok20.fitq"
     w = Writer(p_ok, tmp_path / "spool_ok", names=NAMES_01)
     w.add(rec_lin)
     w.add(tbl_rec)
-    w.close(_base_meta_20(required_features=["fp32_scales"], optional_extensions={"draft_note": "m1"}))
+    w.close(_base_meta_20(optional_extensions={"draft_note": "m1"}))
 
+    raw_bytes = p_ok.read_bytes()
+    assert int.from_bytes(raw_bytes[4:8], "little") == FORMAT_VERSION_20
     with fitq_read(p_ok) as f:
+        assert f.version == FORMAT_VERSION_20
         assert f.snapshot == "2.0-dev"
-        assert f.meta["required_features"] == ["fp32_scales"]
+        assert "required_features" not in f.meta
         assert f.meta["optional_extensions"] == {"draft_note": "m1"}
+        assert "s_row_dtype" not in f.entry(rec_lin.name)
         pk = f.packed(rec_lin.name)
         assert pk["s_row"].dtype == torch.float32
         assert torch.equal(pk["s_row"], s32)
@@ -124,18 +142,20 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
         assert torch.equal(f.weight(rec_lin.name), want)
 
     # 4. Planted-fault RED: inject an unknown feature into meta.required_features -> reader MUST hard-refuse
-    raw = bytearray(p_ok.read_bytes())
+    #    even if meta.snapshot is an unknown future string (bound to container version >= 2, not snapshot!)
+    raw = bytearray(raw_bytes)
     H = int.from_bytes(raw[8:16], "little")
     hdr = json.loads(raw[PREFIX_BYTES:PREFIX_BYTES + H].rstrip(b" ").decode("utf-8"))
     meta_mut = dict(hdr["meta"])
     for k in ("signature", "weights_sha256"):
         meta_mut.pop(k, None)
-    meta_mut["required_features"] = ["fp32_scales", "future_lora_v99"]
-    new_text = header10_text(meta_mut, hdr["tensors"])
+    meta_mut["snapshot"] = "2.9-future"
+    meta_mut["required_features"] = ["future_lora_v99"]
+    new_text = header10_text(meta_mut, hdr["tensors"], version=FORMAT_VERSION_20)
     new_H = ((PREFIX_BYTES + len(new_text) + 63) // 64) * 64 - PREFIX_BYTES
     p_unknown = tmp_path / "unknown_feat.fitq"
     p_unknown.write_bytes(
-        FORMAT_MAGIC + FORMAT_VERSION.to_bytes(4, "little") + new_H.to_bytes(8, "little")
+        FORMAT_MAGIC + FORMAT_VERSION_20.to_bytes(4, "little") + new_H.to_bytes(8, "little")
         + new_text + b" " * (new_H - len(new_text))
         + bytes(raw[PREFIX_BYTES + H:])
     )
@@ -191,11 +211,14 @@ def test_all_14_fq_codes_gpu_encode_decode_container_roundtrip(code_name: str, t
     out_path = tmp_path / f"{code_name}.fitq"
     w = Writer(out_path, tmp_path / f"spool_{code_name}", names=NAMES_01)
     w.add(rec)
-    w.close(_base_meta_20(required_features=["fp32_scales"]))
+    w.close(_base_meta_20())
 
     with fitq_read(out_path) as f:
+        assert f.version == FORMAT_VERSION_20
         assert f.snapshot == "2.0-dev"
-        assert f.entry(rec.name)["s_row_dtype"] == "fp32"
+        ent = f.entry(rec.name)
+        for stripped_k in ("L", "kS", "V", "centre", "s_row_dtype"):
+            assert stripped_k not in ent
         st_read = f.states(rec.name)
         assert torch.equal(st_read, st_grid), f"{code_name}: packed/unpacked states mismatch"
         w_read = f.weight(rec.name)
@@ -342,11 +365,12 @@ def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
         )
         w.add(rec)
         refs.append(rec.name)
-    w.close(_base_meta_20(required_features=["fp32_scales"]))
+    w.close(_base_meta_20())
 
     # fitq verify MUST PASS on 2.0-dev checkpoint
     rep = verify_target(out_dir, check_payloads=True)
     assert rep["ok"], f"verify_target failed on 2.0-dev: {rep['errors']}"
+    assert rep["version"] == FORMAT_VERSION_20
 
     # Batched MoE eval MUST match single-tensor f.weight() bit-for-bit with FP32 scales
     with fitq_read(out_path, device="cuda") as f:

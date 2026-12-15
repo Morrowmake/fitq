@@ -112,13 +112,16 @@ class Plain8Quantizer(Quantizer):
             self._u8[:, b0:b0 + Wb.shape[1]] = u.to(torch.uint8)
         return Q
 
+    SROW_REFIT_CLAMP = (0.8, 1.25)
+    FP32_NORMAL_MIN = 1.1754944e-38
+
     @torch.no_grad()
-    def refit_row_scales(self, W: torch.Tensor, H: torch.Tensor, Q: torch.Tensor) -> torch.Tensor:
-        """Closed-form Hessian-weighted row-scale refit on fixed u8 codes:
-        s_row = fp16((q H w) / (q H q)) per row, keeping the initial scale whenever non-finite, non-positive,
-        or if fp16 rounding would not reduce weighted MSE."""
+    def refit_row_scales(self, W: torch.Tensor, H: torch.Tensor, Q: torch.Tensor,
+                         s_init: torch.Tensor | None = None, H_out: torch.Tensor | None = None):
+        """Closed-form Hessian-weighted row-scale refit on fixed u8 codes (clamped to [0.8, 1.25] for FP32,
+        monotonicity-guarded, and optionally guarded against the coupled two-sided objective when H_out is given)."""
         if self._u8 is None:
-            return Q
+            return (Q, s_init) if s_init is not None else Q
         Wf = W.float()
         Hf = H.to(device=W.device, dtype=torch.float32)
         Hf = 0.5 * (Hf + Hf.T)
@@ -126,19 +129,48 @@ class Plain8Quantizer(Quantizer):
         qH = q @ Hf
         num = (qH.double() * Wf.double()).sum(dim=1, keepdim=True)
         den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
-        s_old = self.s.to(device=W.device, dtype=torch.float32)
+        s_src = self.s if s_init is None else s_init
+        s_old = s_src.to(device=W.device, dtype=torch.float32)
         valid = (den > 0) & (num > 0)
         raw_cand = torch.where(valid, (num / den.clamp_min(1e-30)).float(), s_old)
-        s_cand = raw_cand if self.fp32_scales else fp16_round(raw_cand)
-        ok = valid & torch.isfinite(s_cand) & (s_cand > 0)
-        # Factored delta weighted MSE(s_cand) - MSE(s_old) in fp64 (no catastrophic cancellation):
-        # (s_cand - s_old) * ((s_cand + s_old) * den - 2 * num) <= 0
+        if self.fp32_scales:
+            lo, hi = self.SROW_REFIT_CLAMP
+            raw_cand = torch.where(s_old > 0, (s_old * (raw_cand / s_old.clamp_min(1e-30)).clamp(lo, hi)), s_old)
+            s_cand = raw_cand
+            min_s = self.FP32_NORMAL_MIN
+        else:
+            s_cand = fp16_round(raw_cand)
+            min_s = 0.0
+        ok = valid & torch.isfinite(s_cand) & (s_cand > min_s if min_s == 0.0 else (s_cand >= min_s))
         s_old64 = s_old.double()
         s_cand64 = s_cand.double()
         delta_mse = (s_cand64 - s_old64) * ((s_cand64 + s_old64) * den - 2.0 * num)
         s_refit = torch.where(ok & (delta_mse <= 0.0), s_cand, s_old)
-        self.s = s_refit
-        return s_refit * q
+        Q_new = s_refit * q
+        if H_out is not None and int(W.shape[0]) <= 16384:
+            M_h = int(W.shape[0])
+            Ho32 = H_out.to(device=W.device, dtype=torch.float32)
+            D_old = Q.to(device=W.device, dtype=torch.float32) - Wf
+            D_new = Q_new - Wf
+            e_old = e_new = None
+            if Ho32.ndim == 2 and tuple(Ho32.shape) == (M_h, M_h):
+                Ho32 = 0.5 * (Ho32 + Ho32.T)
+                e_old = float(((Ho32 @ D_old).double() * (D_old @ Hf).double()).sum().item())
+                e_new = float(((Ho32 @ D_new).double() * (D_new @ Hf).double()).sum().item())
+            elif Ho32.ndim == 3 and Ho32.shape[1] == Ho32.shape[2] and Ho32.shape[0] * Ho32.shape[1] == M_h:
+                nb_o, bs_o, _ = Ho32.shape
+                Ho32 = 0.5 * (Ho32 + Ho32.mT)
+                hd_old = torch.bmm(Ho32, D_old.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
+                hd_new = torch.bmm(Ho32, D_new.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
+                e_old = float((hd_old.double() * (D_old @ Hf).double()).sum().item())
+                e_new = float((hd_new.double() * (D_new @ Hf).double()).sum().item())
+            if e_old is not None and not (e_new <= e_old and e_new == e_new):
+                s_refit = s_old
+                Q_new = Q.to(device=W.device, dtype=torch.float32)
+        if s_init is None:
+            self.s = s_refit
+            return Q_new
+        return Q_new, s_refit
 
     def bits(self, n_out, n_in):
         return BitCount(n_out * n_in * 8, n_out * (32 if self.fp32_scales else 16))

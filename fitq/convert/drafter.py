@@ -67,7 +67,7 @@ def _target_header(target):
             ok = sig == m.get("signature")
         else:
             stored, sig = hx.stored_signature10(text)
-            ok = sig == stored and m.get("weights_sha256") == hx.stored_weights_sha256(text)
+            ok = sig == stored and m.get("weights_sha256") == hx.header_weights_sha256(hdr, text)
     except (hx.HxFormatError, ValueError, KeyError) as e:
         raise SystemExit(f"--target {p}: not a readable FITQ header ({e})") from None
     if not ok or p.stat().st_size != size:
@@ -100,7 +100,7 @@ def target_identity(target, *, pin_target_weights: bool = False) -> dict:
         )
     ident: dict[str, str] = {"model_type": model_type, "config_sha256": config_sha256}
     if pin_target_weights:
-        ident["weights_sha256"] = hx.stored_weights_sha256(text)
+        ident["weights_sha256"] = hx.header_weights_sha256(hdr, text)
     return ident
 
 
@@ -136,7 +136,7 @@ def pairs(drafter, target) -> tuple[bool, str]:
         w_sha = want["weights_sha256"]
         if not isinstance(w_sha, str) or not _HEX64_RE.match(w_sha):
             return False, "meta.drafter.target.weights_sha256 is not 64 lowercase hex digits"
-        got = hx.stored_weights_sha256(text)
+        got = hx.header_weights_sha256(th, text)
         if w_sha != got:
             return False, f"weights_sha256 differs (drafter {w_sha[:16]}, target {got[:16]})"
         return True, f"pinned: model_type={w_type}, config_sha256={w_cfg[:16]}, weights_sha256={got[:16]}"
@@ -543,7 +543,7 @@ def convert(
             seeds={"rotation": seed},
             snapshot=fmt,
             names=file_names.as_dict(),
-            **({"required_features": ["fp32_scales"]} if fp32_scales else {}),
+            **({"a8_block_size": 128} if (fmt == "2.0-dev" and eff_rot_in_max != 1) else {}),
         )
         if out_is_folder:
             out.parent.mkdir(parents=True, exist_ok=True)

@@ -50,6 +50,12 @@ from fitq.text.kl_mask import (
     select_chat_window_start,
     window_truncates_inside_think,
 )
+from fitq.text.long_calib import (
+    DEFAULT_LONG_CALIB_ROWS, DEFAULT_LONG_CALIB_SEQ_LEN,
+    select_long_context_rows as _select_long_context_rows_impl,
+    validate_long_calib_args as _validate_long_calib_args,
+    write_long_calib_files as _write_long_calib_files,
+)
 from fitq.text.schema import (
     DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_V4_EVAL_DOMAIN_WEIGHTS,
@@ -1322,6 +1328,8 @@ def ingest_calibration_text(
     rows: int = 128,
     extra_coverage_rows: int = 0,
     seq_len: int = 2048,
+    long_rows: int = 0,
+    long_seq_len: int = DEFAULT_LONG_CALIB_SEQ_LEN,
     domain_weights: str | dict[str, float] | None = None,
     seed: int = 0,
     tokenizer: Any = None,
@@ -1353,6 +1361,7 @@ def ingest_calibration_text(
 
     if rows < 1 or seq_len < 16:
         raise IngestError(f"rows ({rows}) must be >= 1 and seq_len ({seq_len}) must be >= 16")
+    want_long_rows, eff_long_seq_len = _validate_long_calib_args(long_rows, long_seq_len, seq_len, IngestError)
     pack_mode_s = str(pack_mode or "pack").strip().lower()
     if pack_mode_s not in ("pack", "single-doc"):
         raise IngestError(f"unsupported pack_mode {pack_mode!r} (expected 'pack' or 'single-doc')")
@@ -1409,16 +1418,22 @@ def ingest_calibration_text(
     if is_single_doc:
         sig_payload["target_tokens"] = int(target_tokens) if target_tokens is not None else None
         sig_payload["max_rows"] = int(max_rows) if max_rows is not None else None
+    if want_long_rows > 0:
+        sig_payload["long_rows"] = want_long_rows
+        sig_payload["long_seq_len"] = eff_long_seq_len
     ingest_sig = hashlib.sha256(json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     man_path = out_path / "manifest.json"
     tok_path = out_path / "tokens.pt"
     mask_path = out_path / "kl_mask.pt"
     valid_mask_path = out_path / "valid_mask.pt"
+    long_tok_path = out_path / "tokens_long.pt"
+    long_vm_path = out_path / "valid_mask_long.pt"
     if man_path.is_file() and tok_path.is_file() and mask_path.is_file() and (not is_single_doc or valid_mask_path.is_file()):
         try:
             prev = json.loads(man_path.read_text(encoding="utf-8"))
-            if prev.get("format") == INGEST_FORMAT and prev.get("ingest_signature") == ingest_sig:
+            long_ok = int(prev.get("long_rows") or 0) == 0 or (long_tok_path.is_file() and long_vm_path.is_file())
+            if prev.get("format") == INGEST_FORMAT and prev.get("ingest_signature") == ingest_sig and long_ok:
                 return {"dir": str(out_path), "prebuilt": False, "resumed": True, "manifest": prev}
         except (OSError, json.JSONDecodeError):
             pass
@@ -1728,6 +1743,16 @@ def ingest_calibration_text(
     kl_scored_tok = int(mask_tensor.sum().item())
     kl_total_tok = int(sum(row_lengths)) if is_single_doc else int(mask_tensor.numel())
 
+    long_rows_ids, long_row_lens, long_row_cats, long_row_sds = (
+        _select_long_context_rows_impl(
+            by_cat, by_cat_docs, by_cat_sub_domains, tok, long_rows=want_long_rows, long_seq_len=eff_long_seq_len,
+            min_seq_len=int(seq_len), seed=int(seed), pad_id=resolve_pad_token_id(tok),
+            encode_batch=_encode_batch, doc_kl_mask=_doc_kl_mask,
+        )
+        if want_long_rows > 0
+        else ([], [], [], [])
+    )
+
     out_path.mkdir(parents=True, exist_ok=True)
     atomic_torch_save(tensor, tok_path)
     atomic_torch_save(mask_tensor, mask_path)
@@ -1803,6 +1828,10 @@ def ingest_calibration_text(
         manifest["row_sub_domains"] = row_sub_domains
     if any(sl is not None for sl in row_sub_langs):
         manifest["row_sub_langs"] = row_sub_langs
+    _write_long_calib_files(
+        out_path, long_rows_ids=long_rows_ids, long_row_lens=long_row_lens, long_row_cats=long_row_cats,
+        long_row_sds=long_row_sds, long_seq_len=eff_long_seq_len, files_rec=files_rec, manifest=manifest,
+    )
     calib_doc_hashes = sorted({h for d in sdocs if (h := structured_doc_hash(d))})
     if calib_doc_hashes:
         manifest["calib_doc_hashes"] = calib_doc_hashes
@@ -1942,6 +1971,10 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--rows", type=int, default=128, help="Base calibration rows (default: 128)")
     p.add_argument("--extra-coverage-rows", type=int, default=0, help="Extra MoE coverage rows (default: 0)")
     p.add_argument("--seq-len", type=int, default=2048, help="Tokens per row (default: 2048)")
+    p.add_argument("--long-calib-rows", type=int, default=0,
+                   help="Optional unpacked long-context calibration rows (default: 0; e.g. 16)")
+    p.add_argument("--long-seq-len", type=int, default=DEFAULT_LONG_CALIB_SEQ_LEN,
+                   help=f"Tokens per long-context calibration row (default: {DEFAULT_LONG_CALIB_SEQ_LEN})")
     p.add_argument("--pack-mode", choices=("pack", "single-doc"), default="pack",
                    help="Row packing mode: 'pack' (default fixed-length) or 'single-doc' (right-padded variable-length, 0 stitching)")
     p.add_argument("--target-tokens", type=int, default=None,
@@ -1969,6 +2002,8 @@ def main(argv: list[str] | None = None) -> int:
             rows=int(cfg.get("rows", 128)),
             extra_coverage_rows=int(cfg.get("extra_coverage_rows", 0)),
             seq_len=int(cfg.get("seq_len", 2048)),
+            long_rows=int(cfg.get("long_rows", 0)),
+            long_seq_len=int(cfg.get("long_seq_len", DEFAULT_LONG_CALIB_SEQ_LEN)),
             domain_weights=cfg.get("domain_weights"),
             seed=int(cfg.get("seed", 0)),
             no_stitch=bool(cfg.get("no_stitch", False)),
@@ -1988,6 +2023,8 @@ def main(argv: list[str] | None = None) -> int:
             rows=a.rows,
             extra_coverage_rows=a.extra_coverage_rows,
             seq_len=a.seq_len,
+            long_rows=a.long_calib_rows,
+            long_seq_len=a.long_seq_len,
             domain_weights=a.domain_weights,
             seed=a.seed,
             no_stitch=a.no_stitch,

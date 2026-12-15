@@ -222,6 +222,37 @@ def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, samplet
                     if got_vm_sha != vm_rec["mask_sha256"]:
                         raise InputError(f"{d}: valid_mask.pt does not match its manifest")
                     trec["valid_mask_sha256"] = got_vm_sha
+            long_rec = (man_peek.get("files") or {}).get("tokens_long.pt")
+            if isinstance(long_rec, dict) and long_rec.get("ids_sha256"):
+                long_path = d / "tokens_long.pt"
+                if not long_path.is_file():
+                    raise InputError(f"{d}: manifest declares tokens_long.pt but file is missing")
+                long_ids = torch.load(long_path, map_location="cpu", weights_only=True)
+                if not (isinstance(long_ids, torch.Tensor) and long_ids.dtype == torch.int64 and long_ids.ndim == 2):
+                    raise InputError(f"{d}: tokens_long.pt must be an int64 [rows, seq_len] tensor")
+                want_lr, want_ls = int(long_rec.get("rows") or 0), int(long_rec.get("seq_len") or 0)
+                if tuple(long_ids.shape) != (want_lr, want_ls) or want_lr < 1 or want_ls < 16:
+                    raise InputError(f"{d}: tokens_long.pt shape {tuple(long_ids.shape)} != manifest {(want_lr, want_ls)}")
+                got_lsha = ids_sha256(long_ids)
+                if got_lsha != long_rec["ids_sha256"]:
+                    raise InputError(f"{d}: tokens_long.pt does not match its manifest")
+                trec["long_rows"] = want_lr
+                trec["long_seq_len"] = want_ls
+                trec["long_ids_sha256"] = got_lsha
+                if man_peek.get("long_row_lengths") is not None:
+                    trec["long_row_lengths"] = _validate_row_lengths(man_peek["long_row_lengths"], want_lr, want_ls, d)
+                lvm_rec = (man_peek.get("files") or {}).get("valid_mask_long.pt")
+                if isinstance(lvm_rec, dict) and lvm_rec.get("mask_sha256"):
+                    lvm_path = d / "valid_mask_long.pt"
+                    if not lvm_path.is_file():
+                        raise InputError(f"{d}: manifest declares valid_mask_long.pt but file is missing")
+                    lvm = torch.load(lvm_path, map_location="cpu", weights_only=True)
+                    if not (isinstance(lvm, torch.Tensor) and lvm.ndim == 2 and tuple(lvm.shape) == (want_lr, want_ls)):
+                        raise InputError(f"{d}: valid_mask_long.pt shape mismatch (expected {(want_lr, want_ls)})")
+                    got_lvm_sha = _mask_sha256(lvm)
+                    if got_lvm_sha != lvm_rec["mask_sha256"]:
+                        raise InputError(f"{d}: valid_mask_long.pt does not match its manifest")
+                    trec["long_valid_mask_sha256"] = got_lvm_sha
             return ids.contiguous(), trec
     check = _checker(sampletext_root)
     man = check(str(d), str(model_dir))
@@ -280,6 +311,52 @@ def load_valid_mask(
         rl_t = torch.tensor(rl, dtype=torch.int64).unsqueeze(1)
         return (torch.arange(seq_len, dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
     return None
+
+
+def load_long_text(
+    text_dir: str | Path | None,
+    text_rec: dict | None = None,
+) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+    """Load optional long-context calibration tokens ``(ids [N_long, S_long], valid_mask | None)``.
+
+    Verifies SHA-256 digests against ``text_rec`` (refusing any missing or corrupted file). Returns ``(None, None)``
+    when the calibration directory has no long-context pass.
+    """
+    if text_dir is None or not isinstance(text_rec, dict) or not text_rec.get("long_ids_sha256"):
+        return None, None
+    d = Path(text_dir)
+    lp = d / "tokens_long.pt"
+    if not lp.is_file():
+        raise InputError(f"{d}: text record declares tokens_long.pt but file is missing")
+    long_ids = torch.load(lp, map_location="cpu", weights_only=True)
+    if not (isinstance(long_ids, torch.Tensor) and long_ids.dtype == torch.int64 and long_ids.ndim == 2):
+        raise InputError(f"{d}: tokens_long.pt must be an int64 [rows, seq_len] tensor")
+    want_r, want_s = int(text_rec.get("long_rows") or 0), int(text_rec.get("long_seq_len") or 0)
+    if tuple(long_ids.shape) != (want_r, want_s):
+        raise InputError(f"{d}: tokens_long.pt shape {tuple(long_ids.shape)} != expected {(want_r, want_s)}")
+    if ids_sha256(long_ids) != text_rec["long_ids_sha256"]:
+        raise InputError(f"{d}: tokens_long.pt SHA-256 mismatch")
+    long_vm: torch.Tensor | None = None
+    lvm_path = d / "valid_mask_long.pt"
+    want_vm_sha = text_rec.get("long_valid_mask_sha256")
+    if want_vm_sha or lvm_path.is_file():
+        if not lvm_path.is_file():
+            raise InputError(f"{d}: text record declares valid_mask_long.pt but file is missing")
+        lvm = torch.load(lvm_path, map_location="cpu", weights_only=True)
+        if not (isinstance(lvm, torch.Tensor) and lvm.ndim == 2 and tuple(lvm.shape) == (want_r, want_s)):
+            raise InputError(f"{d}: valid_mask_long.pt shape mismatch for ids {(want_r, want_s)}")
+        lvm = lvm.to(torch.bool).contiguous()
+        if want_vm_sha and _mask_sha256(lvm) != want_vm_sha:
+            raise InputError(f"{d}: valid_mask_long.pt SHA-256 mismatch")
+        if not bool(lvm.all().item()):
+            long_vm = lvm
+    elif text_rec.get("long_row_lengths") is not None:
+        rl = _validate_row_lengths(text_rec["long_row_lengths"], want_r, want_s, d)
+        rl_t = torch.tensor(rl, dtype=torch.int64).unsqueeze(1)
+        lvm = (torch.arange(want_s, dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
+        if not bool(lvm.all().item()):
+            long_vm = lvm
+    return long_ids.contiguous(), long_vm
 
 
 def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: int, model_dir: str,

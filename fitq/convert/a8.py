@@ -25,8 +25,15 @@ A8_BLOCK_SIZE_20 = 128
 _A8_MEMO = threading.local()
 
 
-def a8_block_size_for(fmt: str | None) -> int | None:
-    """Return canonical A8 block size: ``128`` for FITQ ``2.0-dev`` / ``2.0``, ``None`` (whole-token) for ``1.0``."""
+def a8_block_size_for(fmt: str | None, meta: dict[str, Any] | None = None) -> int | None:
+    """Return A8 block size: explicit ``meta['a8_block_size']`` when present, else ``128`` for FITQ 2.x or ``None`` (whole-token) for 1.0."""
+    if isinstance(meta, dict) and "a8_block_size" in meta:
+        v = meta["a8_block_size"]
+        if v is None:
+            return None
+        if isinstance(v, bool) or not isinstance(v, int) or v < 16 or (v & (v - 1)) != 0:
+            raise ValueError(f"meta.a8_block_size must be null or a power of 2 >= 16, got {v!r}")
+        return int(v)
     s = str(fmt or "1.0").strip()
     return A8_BLOCK_SIZE_20 if s.startswith("2.") else None
 

@@ -96,10 +96,14 @@ def slices(n: int, bs: int, k: int) -> list:
 
 def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, stats: bool, inputs: bool,
               spill: bool, stop_at: int | None, sig: str, *, up: bool = False, app: int | None = None,
-              epoch: int = 0) -> dict:
+              epoch: int = 0, n_long: int = 0, long_bs: int = 1) -> dict:
     plan = {"format": FORMAT, "layer": l, "parity": parity, "k": k, "calib_bs": bs, "base": slices(n_base, bs, k),
             "pool": slices(n_pool, bs, k), "stats": stats, "inputs": inputs, "spill": spill, "stop_at": stop_at,
             "sig": sig, "epoch": int(epoch)}
+    if int(n_long) > 0:
+        eff_lbs = max(1, int(long_bs))
+        plan["long"] = slices(int(n_long), eff_lbs, k)
+        plan["long_bs"] = eff_lbs
     if up:
         plan["up"] = True
     if app is not None:
@@ -362,7 +366,10 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
         meta = json.loads(meta_p.read_text())
         if meta.get("plan") != plan_id(plan):
             raise AccumCorruptError(f"{adir}: accumulator plan mismatch")
-        need_slices = {j for j, (r0, r1) in enumerate(plan["base"]) if r1 > r0}
+        need_up_slices = {j for j, (r0, r1) in enumerate(plan["base"]) if r1 > r0}
+        need_slices = set(need_up_slices)
+        if plan.get("long"):
+            need_slices |= {j for j, (r0, r1) in enumerate(plan["long"]) if r1 > r0}
         have_slices = set(meta["slices"])
         if need_slices != have_slices:
             raise AccumCorruptError(f"{adir}: expected slices {sorted(need_slices)}, reduced {sorted(have_slices)}")
@@ -374,7 +381,7 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
             for idx in range(len(meta["up_keys"])):
                 for pfx in ("C", "N"):
                     sl_p = adir / f"{pfx}_{idx:04d}.slices.json"
-                    if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_slices:
+                    if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_up_slices:
                         raise AccumCorruptError(f"{adir}/{pfx}_{idx:04d}: incomplete slice set")
         H_out = {}
         for idx, k in enumerate(meta["keys"]):

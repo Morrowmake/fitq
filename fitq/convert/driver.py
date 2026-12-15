@@ -238,7 +238,7 @@ def main(argv=None):
     from fitq.format.hadamard import Rotations
     from fitq.convert.layer import LayerCtx, plan_expert_tap_chunks, round_dense, round_experts, shared_down_hout_from_dense
     from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
-    from fitq.convert.sources import HoutSource, InputError, load_coverage, load_text, load_valid_mask, ids_sha256
+    from fitq.convert.sources import HoutSource, InputError, load_coverage, load_long_text, load_text, load_valid_mask, ids_sha256
     # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
     stored = (PackedTensor, Plain8Tensor, Plain6Tensor, NVFP4Tensor, MXFP8Tensor)
     for k in FIXED:   # constants of the recipe, recorded with the options (no switch)
@@ -459,6 +459,14 @@ def main(argv=None):
     if base_vm is not None:
         n_act, n_tot = int(base_vm.sum().item()), int(base_vm.numel())
         log(f"valid_mask: {100.0 * n_act / max(1, n_tot):.1f}% active tokens ({n_act:,}/{n_tot:,}, padded {n_tot - n_act:,}) across {calib_n} base rows")
+    long_ids, long_vm = load_long_text(a.text, text) if a.text is not None else (None, None)
+    long_bs = (
+        1 if int(long_ids.shape[1]) >= 8192 else max(1, min(a.calib_bs, 8192 // max(1, int(long_ids.shape[1]))))
+    ) if long_ids is not None else 1
+    if long_ids is not None:
+        l_act = int(long_vm.sum().item()) if long_vm is not None else int(long_ids.numel())
+        log(f"long_context calibration pass: {int(long_ids.shape[0])}x{int(long_ids.shape[1])} rows "
+            f"(active={l_act:,} tokens, batch_size={long_bs})")
     from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max
     if getattr(a, "single_node", False):
         a.rot_in_sharded_max = None
@@ -716,6 +724,7 @@ def main(argv=None):
     _elem_b = torch.empty((), dtype=arch.dtype).element_size()
     est_stream_bytes = (
         int(base.shape[0]) * int(base.shape[1]) * int(arch.W) * _elem_b * (2 if up_on else 1)
+        + (int(long_ids.shape[0]) * int(long_ids.shape[1]) * int(arch.W) * _elem_b if long_ids is not None else 0)
         + (int(pool.shape[0]) * int(pool.shape[1]) * int(arch.W) * _elem_b if pool.shape[0] else 0)
     )
     auto_shm_dir = None
@@ -733,6 +742,8 @@ def main(argv=None):
         )
         check_placement(tdir, roots)
         streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype, valid_mask=base_vm)}
+        if long_ids is not None:
+            streams["long"] = Stream(roots, "long", long_ids, arch.W, arch.dtype, valid_mask=long_vm)
         if pool.shape[0]:
             streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype, valid_mask=pool_vm)
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
@@ -760,6 +771,8 @@ def main(argv=None):
                 req_streams = []
                 if need_mtp_stream or need_head_stream:
                     req_streams.append(streams["base"])
+                    if "long" in streams:
+                        req_streams.append(streams["long"])
                 if need_mtp_stream and "pool" in streams:
                     req_streams.append(streams["pool"])
                 lost = [str(s.path(state["parity"])) for s in req_streams if s.created[state["parity"]]]
@@ -1622,6 +1635,8 @@ def main(argv=None):
                         qual.capture(arch, layer, l, l in todo and not qual_held(l), dev)
                 else:
                     cap_ids = [streams["base"].ids]
+                    if "long" in streams:
+                        cap_ids.append(streams["long"].ids)
                     if "pool" in streams:
                         cap_ids.append(streams["pool"].ids)
                     if qual.on and qual.ids is not None:
@@ -1630,9 +1645,13 @@ def main(argv=None):
                         _ps = prof.start("capture.base")   # FITQ_CONV_PROF (off: None)
                         run(streams["base"], a.calib_bs, with_up=fuse_up)
                         prof.stop(_ps)
-                        if "t" in utap:   # before the pool rows and the check rows: their forwards are not the tap's
+                        if "t" in utap:   # before the long/pool/check rows: their forwards are not the tap's
                             utap["t"].remove()
-                        if recd is not None:   # routed tokens per expert and base batch (work directory: coverage plan)
+                        if "long" in streams:
+                            _ps = prof.start("capture.long")
+                            run(streams["long"], long_bs, with_up=False)
+                            prof.stop(_ps)
+                        if recd is not None:   # routed tokens per expert and base+long batch (work directory: coverage plan)
                             coverage_file(l, recd.per_call, ai if looped else None)   # the recorder's counts per call
                         if hooks is not None:
                             hooks.remove()
@@ -1820,9 +1839,9 @@ def main(argv=None):
         recd = (ExpertRecorder(exm, spill=spill_dir(tdir / "capture", "MTP") if a.capture_spill else None)
                 if exm is not None else None)
 
-        def run_m(st: Stream):
-            for i in range(0, st.N, a.calib_bs):
-                rows = slice(i, min(st.N, i + a.calib_bs))
+        def run_m(st: Stream, row_bs: int = a.calib_bs):
+            for i in range(0, st.N, row_bs):
+                rows = slice(i, min(st.N, i + row_bs))
                 vm_raw = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
                 vm_mtp = (vm_raw[:, :-1] & vm_raw[:, 1:]) if (vm_raw is not None and vm_raw.shape[1] > 1) else vm_raw
                 hooks.valid_mask = vm_mtp
@@ -1834,6 +1853,8 @@ def main(argv=None):
 
         with clock.phase("capture"):
             run_m(streams["base"])
+            if "long" in streams:
+                run_m(streams["long"], row_bs=long_bs)
             hooks.remove()
             if "pool" in streams and recd is not None:
                 n_base, ntok_base = recd.counts.clone(), recd.ntok
@@ -1896,7 +1917,7 @@ def main(argv=None):
             ends = convert_ends(arch, streams.get("base"), par, ctx, a, log, head_choice=head_choice,
                                 store=head_store, emb_rec=embedding_record(),
                                 head_cap_dir=(capd / "HEAD.dshards") if a.expert_workers else None,
-                                sig=sig)
+                                sig=sig, long_stream=streams.get("long"), long_bs=long_bs)
             atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
             state["head_done"] = True
             set_phase(RunPhase.TABLES if tables else RunPhase.WRITE)

@@ -204,6 +204,8 @@ class _TileTrellisQuantizer(Quantizer):
             )
         return (type(self), bool(getattr(self, "fp32_scales", False)), bool(getattr(self, "srow_refit", False)))
 
+    FP32_NORMAL_MIN = 1.1754944e-38
+
     @torch.no_grad()
     def refit_row_scales(
         self,
@@ -211,12 +213,14 @@ class _TileTrellisQuantizer(Quantizer):
         H: torch.Tensor,
         Q: torch.Tensor,
         s_init: torch.Tensor | None = None,
+        H_out: torch.Tensor | None = None,
     ):
         """Guarded closed-form FP32 per-row scale refit on fixed trellis codes.
 
-        Computes ``alpha_i = (Q_i^T H_sym W_i) / (Q_i^T H_sym Q_i)`` in exact FP64 on undamped
-        rotated ``H``, clamps ``alpha`` to ``[0.8, 1.25]``, evaluates exact FP64 factored ``delta_e``
-        after FP32 scale rounding, and accepts per row only when ``delta_e < 0``.
+        Computes ``QH = Q32 @ H32`` in strict IEEE FP32 SGEMM (avoiding consumer-GPU 1/64-rate FP64 DGEMM stalls),
+        evaluates exact FP64 ``alpha_i = (Q_i^T H_sym W_i) / (Q_i^T H_sym Q_i)`` clamped to ``[0.8, 1.25]``,
+        enforces normal non-subnormal FP32 scales, checks exact FP64 factored ``delta_e < 0``, and when ``H_out`` is
+        provided guards against increasing the coupled two-sided objective ``tr(H_out (Q - W) H_in (Q - W)^T)``.
         """
         if not (getattr(self, "fp32_scales", False) and getattr(self, "srow_refit", False)):
             return (Q, s_init) if s_init is not None else Q
@@ -227,20 +231,24 @@ class _TileTrellisQuantizer(Quantizer):
         dev = Q.device
         M = int(W.shape[0])
         s_old = s_src.reshape(M).to(device=dev, dtype=torch.float32)
-        H64 = H.to(device=dev, dtype=torch.float64)
-        H64 = 0.5 * (H64 + H64.T)
+        H32 = H.to(device=dev, dtype=torch.float32)
+        H32 = 0.5 * (H32 + H32.T)
         lo, hi = self.SROW_REFIT_CLAMP
+        f32_min = self.FP32_NORMAL_MIN
 
         row_chunk = 4096 if M > 4096 else M
         s_new = s_old.clone()
-        Q_out = Q.to(device=dev, dtype=torch.float32).clone() if M > row_chunk else None
+        Q_in32 = Q.to(device=dev, dtype=torch.float32)
+        Q_out = Q_in32.clone() if M > row_chunk else None
         for r0 in range(0, M, row_chunk):
             r1 = min(r0 + row_chunk, M)
-            W64 = W[r0:r1].to(device=dev, dtype=torch.float64)
-            Q64 = Q[r0:r1].to(device=dev, dtype=torch.float64)
-            QH = Q64 @ H64
-            num = (QH * W64).sum(dim=1)
-            den = (QH * Q64).sum(dim=1)
+            W32 = W[r0:r1].to(device=dev, dtype=torch.float32)
+            Q32 = Q_in32[r0:r1]
+            QH64 = (Q32 @ H32).double()
+            W64 = W32.double()
+            Q64 = Q32.double()
+            num = (QH64 * W64).sum(dim=1)
+            den = (QH64 * Q64).sum(dim=1)
             valid = (den > 0.0) & (num > 0.0) & torch.isfinite(num) & torch.isfinite(den)
             alpha_raw = torch.where(valid, num / den.clamp_min(1e-30), torch.ones_like(den))
             alpha_clamped = alpha_raw.clamp(lo, hi)
@@ -258,19 +266,40 @@ class _TileTrellisQuantizer(Quantizer):
                 valid
                 & (s_old64 > 0.0)
                 & torch.isfinite(s_cand32)
-                & (s_cand32 > 0.0)
+                & (s_cand32 >= f32_min)
                 & torch.isfinite(delta_e)
                 & (delta_e < 0.0)
             )
             s_chunk = torch.where(accept, s_cand32, s_old_c)
             Q_scaled = (Q64 * alpha_eff64[:, None]).float()
-            Q_chunk = torch.where(accept[:, None], Q_scaled, Q[r0:r1].to(device=dev, dtype=torch.float32))
+            Q_chunk = torch.where(accept[:, None], Q_scaled, Q32)
             if Q_out is None:
                 s_new = s_chunk
                 Q_out = Q_chunk
             else:
                 s_new[r0:r1] = s_chunk
                 Q_out[r0:r1] = Q_chunk
+
+        if H_out is not None and M <= 16384:
+            Ho32 = H_out.to(device=dev, dtype=torch.float32)
+            Wf = W.to(device=dev, dtype=torch.float32)
+            D_old = Q_in32 - Wf
+            D_new = Q_out - Wf
+            e_old = e_new = None
+            if Ho32.ndim == 2 and tuple(Ho32.shape) == (M, M):
+                Ho32 = 0.5 * (Ho32 + Ho32.T)
+                e_old = float(((Ho32 @ D_old).double() * (D_old @ H32).double()).sum().item())
+                e_new = float(((Ho32 @ D_new).double() * (D_new @ H32).double()).sum().item())
+            elif Ho32.ndim == 3 and Ho32.shape[1] == Ho32.shape[2] and Ho32.shape[0] * Ho32.shape[1] == M:
+                nb_o, bs_o, _ = Ho32.shape
+                Ho32 = 0.5 * (Ho32 + Ho32.mT)
+                hd_old = torch.bmm(Ho32, D_old.reshape(nb_o, bs_o, -1)).reshape(M, -1)
+                hd_new = torch.bmm(Ho32, D_new.reshape(nb_o, bs_o, -1)).reshape(M, -1)
+                e_old = float((hd_old.double() * (D_old @ H32).double()).sum().item())
+                e_new = float((hd_new.double() * (D_new @ H32).double()).sum().item())
+            if e_old is not None and not (e_new < e_old and e_new == e_new):
+                s_new = s_old
+                Q_out = Q_in32
 
         s_shaped = s_new.reshape(s_src.shape)
         if s_init is None:

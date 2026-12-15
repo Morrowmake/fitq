@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -181,7 +182,7 @@ def patch_header(
         stored_sig, comp_sig = hx.stored_signature10(src_text)
         if stored_sig != comp_sig:
             raise PatchError(f"{src_fitq}: source header signature mismatch")
-        src_weights_sha = hx.stored_weights_sha256(src_text)
+        src_weights_sha = hx.header_weights_sha256(hdr, src_text)
         if meta.get("weights_sha256") != src_weights_sha:
             raise PatchError(f"{src_fitq}: source weights_sha256 mismatch")
     except hx.HxFormatError as e:
@@ -221,8 +222,10 @@ def patch_header(
             unpinned_drafter = True
         new_meta["drafter"] = dict(dmeta, target=dtgt)
 
-    new_text = hx.header10_text(new_meta, tensors)
-    out_weights_sha = hx.stored_weights_sha256(new_text)
+    hdr_ver = int(hdr.get("version", hx.FORMAT_VERSION))
+    new_text = hx.header10_text(new_meta, tensors, version=hdr_ver)
+    new_hdr = json.loads(new_text.decode("ascii"))
+    out_weights_sha = hx.header_weights_sha256(new_hdr, new_text)
     if out_weights_sha != src_weights_sha:
         raise PatchError(
             f"internal error: weights_sha256 changed during header patch "
@@ -256,7 +259,7 @@ def patch_header(
     copied = 0
     try:
         with open(src_fitq, "rb") as fi, open(tmp_fitq, "wb") as fo:
-            fo.write(hx.FORMAT_MAGIC + hx.FORMAT_VERSION.to_bytes(4, "little") + new_H.to_bytes(8, "little"))
+            fo.write(hx.FORMAT_MAGIC + hdr_ver.to_bytes(4, "little") + new_H.to_bytes(8, "little"))
             fo.write(new_text + b" " * (new_H - len(new_text)))
             fi.seek(src_base)
             while True:

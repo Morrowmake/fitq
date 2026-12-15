@@ -365,6 +365,10 @@ def parser():
     p.add_argument("--write-reuse", default=None, metavar="INDEX",
                    help="fitq.convert.reuse index of a finished reference file: reuse byte-identical records instead "
                         "of re-encoding (verified by sha256; off by default)")
+    p.add_argument("--shard-gb", type=float, default=0.0, metavar="GIB",
+                   help="FITQ 2.x only: split payload into <= GIB GiB *.fitq.shard files grouped by storage tier "
+                        "(native/core/experts/mtp/vision/tables) with a header-only model.fitq entry point; "
+                        "0 = single file (default). Not a signature input")
     p.add_argument("--read-threads", type=int, default=4,
                    help="threads reading each decoder layer's checkpoint tensors in 64 MiB pieces (0 = single-threaded)")
     p.add_argument("--idle-exit-min", type=float, default=None,

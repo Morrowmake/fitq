@@ -78,14 +78,15 @@ def calibrate_chunk(arch, model, a: int, streams: dict, par: int, bs: int, moe_c
     last = {}
     h = model.layers[-1].register_forward_hook(lambda m, i, o: last.__setitem__("y", o[0] if isinstance(o, tuple) else o))
 
-    def run(st, with_hooks: bool):
-        for i in range(0, st.N, bs):
-            rows = slice(i, min(st.N, i + bs))
+    def run(st, with_hooks: bool, row_bs: int = bs):
+        for i in range(0, st.N, row_bs):
+            rows = slice(i, min(st.N, i + row_bs))
             vm_b = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
             x = arch.embed(st.ids[rows]) if a == 0 else st.h[par][rows].to(arch.dev)
-            for hk in hooks:
-                hk.valid_mask = vm_b
-                hk.reset_call()
+            if with_hooks:
+                for hk in hooks:
+                    hk.valid_mask = vm_b
+                    hk.reset_call()
             for r in recs:
                 if r is not None:
                     r.valid_mask = vm_b
@@ -93,6 +94,10 @@ def calibrate_chunk(arch, model, a: int, streams: dict, par: int, bs: int, moe_c
             st.h[out_par][rows] = last["y"].cpu()
 
     run(streams["base"], True)
+    if "long" in streams:
+        l_st = streams["long"]
+        long_bs = 1 if int(l_st.ids.shape[1]) >= 8192 else max(1, min(bs, 8192 // max(1, int(l_st.ids.shape[1]))))
+        run(l_st, True, row_bs=long_bs)
     for hk in hooks:
         hk.remove()
     cov = {}
