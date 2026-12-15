@@ -29,7 +29,7 @@ HISTORY_KEYS = ("trunc_reruns", "repaired", "retabled", "coverage_layers", "sear
 
 _LAYER_PFX_RE = re.compile(r"^(.+?\.)(\d+)\.")
 _LAYER_BARE_RE = re.compile(r"^(layers\.)(\d+)\.")
-_EXPERT_MOD_RE = re.compile(r"^.+?\.\d+\.(.+?)\.\d+\.(?:gate_up|down)$")
+_EXPERT_MOD_RE = re.compile(r"^.+?\.\d+\.(.+?)\.\d+\.(?:gate_up|up|down)$")
 
 
 class PatchError(ValueError):

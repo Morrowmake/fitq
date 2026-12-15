@@ -1747,7 +1747,7 @@ def ingest_calibration_text(
         _select_long_context_rows_impl(
             by_cat, by_cat_docs, by_cat_sub_domains, tok, long_rows=want_long_rows, long_seq_len=eff_long_seq_len,
             min_seq_len=int(seq_len), seed=int(seed), pad_id=resolve_pad_token_id(tok),
-            encode_batch=_encode_batch, doc_kl_mask=_doc_kl_mask,
+            encode_batch=_encode_batch, doc_kl_mask=_doc_kl_mask, exclude_rows=all_rows,
         )
         if want_long_rows > 0
         else ([], [], [], [])

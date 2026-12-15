@@ -89,7 +89,18 @@ def target_identity(target, *, pin_target_weights: bool = False) -> dict:
     """
     from fitq.format import container as hx
     p, hdr, text = _target_header(target)
-    model = hdr["meta"].get("model") or {}
+    t_meta = hdr["meta"]
+    if t_meta.get("partial") is not None:
+        raise SystemExit(
+            f"--target {p}: target is a partial layer-set file (meta.partial={t_meta['partial']!r}), "
+            f"not a complete model; drafter pairing requires a complete target checkpoint"
+        )
+    if t_meta.get("trim") is not None:
+        raise SystemExit(
+            f"--target {p}: target is a trimmed engine-check file (meta.trim={t_meta['trim']!r}), "
+            f"not a complete model; drafter pairing requires a complete target checkpoint"
+        )
+    model = t_meta.get("model") or {}
     model_type = model.get("model_type")
     config_sha256 = model.get("config_sha256")
     if not isinstance(model_type, str) or not model_type:
@@ -113,7 +124,12 @@ def pairs(drafter, target) -> tuple[bool, str]:
     """
     from fitq.format import container as hx
     _, dh = hx.header(hx.resolve_weights_path(drafter))
-    want = ((dh["meta"].get("drafter") or {}).get("target")) or {}
+    d_meta = dh["meta"]
+    if d_meta.get("partial") is not None:
+        return False, f"drafter is a partial layer-set checkpoint (meta.partial={d_meta['partial']!r}), not a complete model"
+    if d_meta.get("trim") is not None:
+        return False, f"drafter is a trimmed engine-check checkpoint (meta.trim={d_meta['trim']!r}), not a complete model"
+    want = ((d_meta.get("drafter") or {}).get("target")) or {}
     if not isinstance(want, dict):
         return False, "meta.drafter.target is missing or not an object"
     w_type = want.get("model_type")
@@ -124,7 +140,12 @@ def pairs(drafter, target) -> tuple[bool, str]:
         return False, "meta.drafter.target.config_sha256 is missing or not 64 lowercase hex digits"
 
     _, th, text = _target_header(target)
-    t_model = th["meta"].get("model") or {}
+    t_meta = th["meta"]
+    if t_meta.get("partial") is not None:
+        return False, f"target is a partial layer-set checkpoint (meta.partial={t_meta['partial']!r}), not a complete model"
+    if t_meta.get("trim") is not None:
+        return False, f"target is a trimmed engine-check checkpoint (meta.trim={t_meta['trim']!r}), not a complete model"
+    t_model = t_meta.get("model") or {}
     t_type = t_model.get("model_type")
     t_cfg = t_model.get("config_sha256")
     if w_type != t_type:

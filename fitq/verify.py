@@ -30,6 +30,7 @@ from pathlib import Path
 import numpy as np
 
 from fitq.budget import memory as mem
+from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.runtime.atomic import atomic_write_text
 from fitq.format import codes as fitq_codes
 from fitq.format import container as hx
@@ -37,6 +38,7 @@ from fitq.format import reader as hx_reader
 from fitq.format.hadamard import (
     TP_COL_SHARDED_SUFFIXES,
     TP_ROW_SHARDED_SUFFIXES,
+    is_fused_gate_up_name,
     native_tp_compatibility,
 )
 
@@ -87,6 +89,25 @@ def _is_col_sharded_tensor(name: str) -> bool:
 def _is_row_sharded_tensor(name: str) -> bool:
     stem = name[:-len(".weight")] if name.endswith(".weight") else name
     return stem.endswith(TP_ROW_SHARDED_SUFFIXES)
+
+
+def _is_fused_gate_up_tensor(name: str, shape: list, tensors: dict) -> bool:
+    """True when a row-sharded tensor is a fused ``[gate; up]`` matrix (both halves TP-sharded individually)."""
+    if not is_fused_gate_up_name(name):
+        return False
+    stem = name[:-len(".weight")] if name.endswith(".weight") else name
+    if stem.endswith(".gate_up"):
+        down_name = (
+            name[: -len(".gate_up")] + ".down"
+            if name.endswith(".gate_up")
+            else stem[: -len(".gate_up")] + ".down.weight"
+        )
+        down_e = tensors.get(down_name)
+        if isinstance(down_e, dict):
+            dsh = down_e.get("shape")
+            if isinstance(dsh, list) and len(dsh) >= 2 and int(dsh[-1]) == int(shape[-2]):
+                return False
+    return True
 
 
 def verify_target(
@@ -217,6 +238,7 @@ def verify_target(
     role_bytes: Counter[str] = Counter()
     col_sharded: list[tuple[int, int]] = []
     row_sharded: list[tuple[int, int]] = []
+    fused_gate_up: list[tuple[int, int]] = []
     scales_checked = 0
     nan_inf_scales: list[str] = []
     zero_scales: list[str] = []
@@ -275,7 +297,9 @@ def verify_target(
         if kind in ("packed", "plain8") and isinstance(shape, list) and len(shape) >= 2:
             if _is_col_sharded_tensor(name):
                 col_sharded.append((int(shape[-1]), int(e.get("rot_in") or 1)))
-            if _is_row_sharded_tensor(name):
+            if _is_fused_gate_up_tensor(name, shape, tensors):
+                fused_gate_up.append((int(shape[-2]), int(e.get("rot_out") or 1)))
+            elif _is_row_sharded_tensor(name):
                 row_sharded.append((int(shape[-2]), int(e.get("rot_out") or 1)))
 
         parts = e.get("parts") or {}
@@ -613,7 +637,14 @@ def verify_target(
         atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
         sidecar_status = "written"
 
-    native_tp = native_tp_compatibility(col_sharded, row_sharded=row_sharded)
+    try:
+        a8_blk = a8_block_size_for(snap, meta=meta)
+    except ValueError as exc:
+        errors.append(str(exc))
+        a8_blk = None
+    native_tp = native_tp_compatibility(
+        col_sharded, row_sharded=row_sharded, fused_gate_up=fused_gate_up, a8_block_size=a8_blk,
+    )
 
     # Compute on-disk GB vs text-only GPU VRAM GiB summary
     vision_b = float(role_bytes.get("vision", 0))

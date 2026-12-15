@@ -15,7 +15,7 @@ from fitq.budget import memory as mem
 from fitq.budget import rules
 from fitq.budget.rules import WIDTH_BITS
 from fitq.format.codes import CODES_20, VALID_BITS, VALID_BITS_20, parse_bits
-from fitq.format.hadamard import is_tp_col_sharded, is_tp_row_sharded
+from fitq.format.hadamard import is_fused_gate_up_name, is_tp_col_sharded, is_tp_row_sharded
 
 WIDTHMAP_FORMAT = "qf-widthmap/1"
 ALLOCATION_SOURCE_FAST = "heuristic_no_sensitivity"
@@ -412,6 +412,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     replicated_text_vram_bytes = 0.0
     host_table_bytes = 0.0
     host_table_const_bytes = 0.0
+    host_table_params = 0
     table_bytes_int8 = 0.0
     table_bytes_t4 = 0.0
     table_bytes_t6 = 0.0
@@ -550,10 +551,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                             mem.tensor_storage_bytes(shape, "packed", bits=float(CODES_20[c_tbl]["bits"]))
                         )
                 host_table_bytes += tb_int8
+                host_table_params += numel
             elif st is not None and st.host_side(name):
                 hc_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
                 host_table_const_bytes += hc_b
                 host_table_bytes += hc_b
+                host_table_params += numel
             else:
                 ex_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
                 fixed_text_non_head_bytes += ex_b
@@ -672,6 +675,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     units: list[AllocUnit] = []
     col_sharded_dims: list[int] = []
     row_sharded_dims: list[int] = []
+    fused_gate_up_dims: list[int] = []
 
     grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int]]] = {}
     for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim) in sorted(dense_items.items()):
@@ -691,7 +695,10 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             col_sharded_dims.append(in_dim)
         for m in members:
             if is_tp_row_sharded(f"L{layer}.out.{m[4]}", tp_spec=tp_spec) and m[3] > 0:
-                row_sharded_dims.append(m[3])
+                if is_fused_gate_up_name(m[4]):
+                    fused_gate_up_dims.append(m[3])
+                else:
+                    row_sharded_dims.append(m[3])
         dm = _depth_multiplier(layer, n_layers)
         p_mult = loop_passes.get(layer, 1)
         # M1: Output projection boost covers down_proj, Mixtral w2, and GPT/Falcon fc2
@@ -706,6 +713,10 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             scale_bytes_per_row=scale_bpr,
         ))
 
+    experts_gated_cfg = bool((st.arch.get("experts") or {}).get("gated", True)) if (st is not None and isinstance(st.arch, dict)) else True
+    down_in_by_layer: dict[int, int] = {
+        lay: in_d for (lay, mk), (_n, _or, _c, in_d, _ei) in expert_items.items() if mk.endswith(".down") and in_d > 0
+    }
     for (layer, mkey), (numel, out_rows, _cnt, in_dim, _eids) in sorted(expert_items.items()):
         dm = _depth_multiplier(layer, n_layers)
         p_mult = loop_passes.get(layer, 1)
@@ -715,7 +726,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         elif not is_down and out_rows > 0:
             per_exp_out = out_rows // max(1, _cnt)
             if per_exp_out > 0:
-                row_sharded_dims.append(per_exp_out)
+                dn_in = down_in_by_layer.get(layer)
+                is_fused_gu = experts_gated_cfg and (dn_in is None or per_exp_out == 2 * dn_in)
+                if is_fused_gu:
+                    fused_gate_up_dims.append(per_exp_out)
+                else:
+                    row_sharded_dims.append(per_exp_out)
         sub_mult = 1.15 if is_down else 1.0
         # M2: Super-linear looped pass scaling for experts (passes**1.2)
         pass_scale = float(p_mult) ** 1.2
@@ -777,7 +793,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
         "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
-        "host_table_const_bytes": host_table_const_bytes,
+        "host_table_const_bytes": host_table_const_bytes, "host_table_params": host_table_params,
         "table_bytes_by_mode": (
             {"int8row": table_bytes_int8, "packed4row": table_bytes_packed4row, **table_bytes_packed_20, "exact": table_bytes_exact}
             if fmt == "2.0-dev"
@@ -796,6 +812,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_int8,
         "pinned_non16_exact": pinned_non16_exact,
         "col_sharded_dims": sorted(set(col_sharded_dims)), "row_sharded_dims": sorted(set(row_sharded_dims)),
+        "fused_gate_up_dims": sorted(set(fused_gate_up_dims)),
         "max_layer_params": max_layer_p, "max_linear_dim": max_linear_dim,
         "role_params": dict(sorted(role_params.items())), "units": units,
     }

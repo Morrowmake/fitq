@@ -100,7 +100,9 @@ from fitq.budget.probe_math import (
     _write_clean_bin,
     _write_raw_tensor_bin,
     _write_sensitivity_json,
+    HEAD_STANDIN_CALIB_20,
     accumulate_route_counts,
+    calibrate_head_curve_point,
     enumerate_layer_stream_items,
     low_probe_width_for_unit,
     merge_clean_shards,
@@ -1397,11 +1399,12 @@ def run_auto_sensitivity(
                     _free_mem(dev)
                 kl6_rows, kl8_rows = res_h
             head_ratio = HEAD_FQ6_VS_PLAIN6_RATIO if is_20 else HEAD_T6_VS_PLAIN6_RATIO
-            head_hi_key = "fq6" if is_20 else "t6"
             for d, r_idxs in dom_rows.items():
-                kl_p8 = _weighted_domain_mean(kl8_rows, r_idxs, row_kl_weights)
-                kl_hi = max(_weighted_domain_mean(kl6_rows, r_idxs, row_kl_weights) * head_ratio, kl_p8)
-                head_curve_by_domain[d] = {head_hi_key: round(kl_hi, 10), "8": round(kl_p8, 10)}
+                kl_p8_raw = _weighted_domain_mean(kl8_rows, r_idxs, row_kl_weights)
+                kl_p6_raw = _weighted_domain_mean(kl6_rows, r_idxs, row_kl_weights)
+                head_curve_by_domain[d] = calibrate_head_curve_point(
+                    kl_p6_raw, kl_p8_raw, head_ratio=head_ratio, fmt=("2.0-dev" if is_20 else "1.0"),
+                )
         stream_stats = {
             "wave_size": int(W_wave), "num_waves": len(waves),
             "peak_live_slots": int(streams.peak_live_slots), "peak_live_bytes": int(streams.peak_live_bytes),

@@ -1205,11 +1205,15 @@ def _resolve_targeting_budget_20(
     vis_disk_bytes: float, vis_vram_bytes: float, min_solve_storage: float, max_solve_storage: float,
     lm_head_plain8_bytes: float, head_in_dp: bool, allowed_fn,
     vram_per_card: list[float] | None = None, parallel: str = "tp", embed_bytes: float = 0.0,
+    fixed_target_bytes: float | None = None, host_table_bytes: float = 0.0, kept_gpu_params: int | None = None,
 ) -> dict:
     """Resolve FITQ 2.0-dev byte budget (0.5..8.0 bpw) and progressive floor relaxation."""
     vram_budget_info: dict | None = None
     target_gb_val: float | None = None
     head_nom = lm_head_plain8_bytes if head_in_dp else 0.0
+    target_base = fixed_disk_bytes if fixed_target_bytes is None else float(fixed_target_bytes)
+    gpu_params = kept_total_params if kept_gpu_params is None else int(kept_gpu_params)
+    has_host_tables = float(host_table_bytes) > 0.0
 
     def _bpw_from_bytes(sb: float) -> float:
         return round(max(0.5, min(8.0, (sb - head_nom - trunk_scale_total) * 8.0 / float(mapped_params))), 4)
@@ -1221,18 +1225,28 @@ def _resolve_targeting_budget_20(
     elif target_gb is not None:
         target_gb_val = float(target_gb)
         target_total_bytes = target_gb_val * float(mem.GB)
-        min_total_storage, max_total_storage = fixed_disk_bytes + min_solve_storage, fixed_disk_bytes + max_solve_storage
+        min_total_storage, max_total_storage = target_base + min_solve_storage, target_base + max_solve_storage
         if target_total_bytes < min_total_storage - 1e-6:
+            if has_host_tables:
+                raise AutoMapError(
+                    f"--target-gb {target_gb_val:g} is below the 0.5-bit floor for {gpu_params / 1e9:.2f}B kept GPU params "
+                    f"(need >= {min_total_storage / float(mem.GB):.2f} GB GPU weights; host tables +{host_table_bytes / float(mem.GB):.2f} GB)"
+                )
             raise AutoMapError(
                 f"--target-gb {target_gb_val:g} is below the 0.5-bit floor for {kept_total_params / 1e9:.2f}B kept params "
                 f"(need >= {min_total_storage / float(mem.GB):.2f} GB)"
             )
         if target_total_bytes > max_total_storage + 1e-6:
+            if has_host_tables:
+                raise AutoMapError(
+                    f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {gpu_params / 1e9:.2f}B kept GPU params "
+                    f"(max <= {max_total_storage / float(mem.GB):.2f} GB GPU weights; host tables +{host_table_bytes / float(mem.GB):.2f} GB)"
+                )
             raise AutoMapError(
                 f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {kept_total_params / 1e9:.2f}B kept params "
                 f"(max <= {max_total_storage / float(mem.GB):.2f} GB)"
             )
-        target_solve_bytes = min(max_solve_storage, target_total_bytes - fixed_disk_bytes)
+        target_solve_bytes = min(max_solve_storage, target_total_bytes - target_base)
         target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
     else:
         eff_par = str(parallel or "tp").lower()
@@ -1252,7 +1266,7 @@ def _resolve_targeting_budget_20(
             if avail_text_bytes < min_text_vram - 1e-6:
                 v_spec = ",".join(f"{v:g}" for v in pp_cards)
                 raise AutoMapError(
-                    f"--vram {v_spec} GiB (PP) cannot fit {kept_total_params / 1e9:.2f}B model + "
+                    f"--vram {v_spec} GiB (PP) cannot fit {gpu_params / 1e9:.2f}B model + "
                     f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_total']:.2f} GiB total); "
                     f"minimum 0.5-bit text weights need {min_text_vram / float(mem.GIB):.2f} GiB across stages "
                     f"(only {max(0.0, avail_text_bytes) / float(mem.GIB):.2f} GiB available after per-stage overhead)"
@@ -1279,7 +1293,7 @@ def _resolve_targeting_budget_20(
                     + vram_budget_info["drafter_gib_per_card"] + vram_budget_info["overhead_per_card_gib"]
                 )
                 raise AutoMapError(
-                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {kept_total_params / 1e9:.2f}B model + "
+                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {gpu_params / 1e9:.2f}B model + "
                     f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_per_card']:.2f} GiB/card); "
                     f"even 0.5-bit needs >= {need_gib:.2f} GiB/card"
                 )
@@ -1497,7 +1511,8 @@ def generate(
     vis_vram_map = info.get("vision_vram_bytes_by_mode") or info["vision_bytes_by_mode"]
     vis_vram_bytes: float = 0.0 if vision == "omit" else vis_vram_map[vision]
     mtp_bytes: float = info["mtp_bytes_by_mode"][mtp]
-    fixed_disk_bytes = fixed_text_bytes + host_table_bytes + vis_disk_bytes + mtp_bytes
+    fixed_gpu_target_bytes = fixed_text_bytes + vis_disk_bytes + mtp_bytes
+    fixed_disk_bytes = fixed_gpu_target_bytes + host_table_bytes
 
     dropped_params = (
         (role_params.get("vision", 0) if vision == "omit" else 0)
@@ -1507,6 +1522,8 @@ def generate(
         1,
         total_params - dropped_params + (lm_head_unit.numel if info["tied_embeddings"] and lm_head_unit is not None else 0),
     )
+    host_table_params = int(info.get("host_table_params", role_params.get("table", 0)))
+    kept_gpu_params = max(1, kept_total_params - host_table_params)
 
     def _hard_min_w(u: AllocUnit) -> str:
         if u.role in rules.PLAIN8_PINNED_ROLES:
@@ -1589,6 +1606,7 @@ def generate(
                 lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
                 allowed_fn=_allowed_for_unit_bound,
                 vram_per_card=eff_vram_cards, parallel=eff_parallel, embed_bytes=emb_selected_bytes,
+                fixed_target_bytes=fixed_gpu_target_bytes, host_table_bytes=host_table_bytes, kept_gpu_params=kept_gpu_params,
             )
         else:
             budget_res = resolve_targeting_budget(
@@ -1604,6 +1622,7 @@ def generate(
                 lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
                 allowed_fn=_allowed_for_unit_bound, error_cls=AutoMapError,
                 vram_per_card=eff_vram_cards, parallel=eff_parallel, embed_bytes=emb_selected_bytes,
+                fixed_target_bytes=fixed_gpu_target_bytes, host_table_bytes=host_table_bytes, kept_gpu_params=kept_gpu_params,
             )
         target_bpw, target_solve_bytes = budget_res["target_bpw"], budget_res["target_solve_bytes"]
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
@@ -1854,6 +1873,7 @@ def generate(
             role_widths.setdefault("lm_head", Counter())[head_default_kind] += 1
 
     text_weights_bytes = fixed_text_bytes + cur_bytes
+    gpu_weights_bytes = text_weights_bytes + vis_disk_bytes + mtp_bytes
     predicted_disk_bytes = fixed_disk_bytes + cur_bytes
     predicted_trunk_bpw = (mapped_payload * 8.0) / float(mapped_params)
     predicted_total_bpw = (predicted_disk_bytes * 8.0) / float(kept_total_params)
@@ -1881,6 +1901,8 @@ def generate(
     native_tp = native_tp_compatibility(
         [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=col_in_cap)) for k in info["col_sharded_dims"]],
         row_sharded=[(n_out, tp_safe_block(n_out, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n_out in info.get("row_sharded_dims", [])],
+        fused_gate_up=[(n2i, tp_safe_block(n2i // 2, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n2i in info.get("fused_gate_up_dims", [])],
+        a8_block_size=(128 if is_20 else None),
     )
 
     conv_est = mem.estimate_conversion_resources(
@@ -1907,6 +1929,7 @@ def generate(
         "loop_passes": {str(k): v for k, v in sorted(loop_passes.items())},
         "group_count": len(groups), "unit_count": len(trunk_units),
         "mapped_params": mapped_params, "total_params": total_params,
+        "kept_gpu_params": kept_gpu_params, "host_table_params": host_table_params,
         "lowbit_params": lowbit_params, "needs_lowbit": needs_lowbit, "head_width": head_width,
         "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"],
         "table_mode": table if info["has_table"] else None,
@@ -1915,6 +1938,7 @@ def generate(
         "predicted_bpw": round(predicted_trunk_bpw, 4), "predicted_total_bpw": round(predicted_total_bpw, 4),
         "predicted_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "disk_gb": round(predicted_disk_bytes / float(mem.GB), 4),
+        "gpu_weights_gb": round(gpu_weights_bytes / float(mem.GB), 4),
         "text_gpu_vram_gib": round(text_weights_bytes / float(mem.GIB), 4),
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
         "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),

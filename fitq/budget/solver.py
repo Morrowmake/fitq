@@ -487,11 +487,15 @@ def resolve_targeting_budget(
     vis_disk_bytes: float, vis_vram_bytes: float, min_solve_storage: float, max_solve_storage: float,
     lm_head_plain8_bytes: float, head_in_dp: bool, allowed_fn, error_cls: type[Exception] = ValueError,
     vram_per_card: list[float] | None = None, parallel: str = "tp", embed_bytes: float = 0.0,
+    fixed_target_bytes: float | None = None, host_table_bytes: float = 0.0, kept_gpu_params: int | None = None,
 ) -> dict[str, Any]:
     """Resolve byte budget (``bpw`` / ``target_gb`` / ``vram_gib``) and apply progressive floor relaxation."""
     vram_budget_info: dict | None = None
     target_gb_val: float | None = None
     head_nom = lm_head_plain8_bytes if head_in_dp else 0.0
+    target_base = fixed_disk_bytes if fixed_target_bytes is None else float(fixed_target_bytes)
+    gpu_params = kept_total_params if kept_gpu_params is None else int(kept_gpu_params)
+    has_host_tables = float(host_table_bytes) > 0.0
 
     def _bpw_from_bytes(sb: float) -> float:
         return round(max(2.0, min(8.0, (sb - head_nom - trunk_scale_total) * 8.0 / float(mapped_params))), 4)
@@ -503,18 +507,28 @@ def resolve_targeting_budget(
     elif target_gb is not None:
         target_gb_val = float(target_gb)
         target_total_bytes = target_gb_val * float(mem.GB)
-        min_total_storage, max_total_storage = fixed_disk_bytes + min_solve_storage, fixed_disk_bytes + max_solve_storage
+        min_total_storage, max_total_storage = target_base + min_solve_storage, target_base + max_solve_storage
         if target_total_bytes < min_total_storage - 1e-6:
+            if has_host_tables:
+                raise error_cls(
+                    f"--target-gb {target_gb_val:g} is below the 2-bit floor for {gpu_params / 1e9:.2f}B kept GPU params "
+                    f"(need >= {min_total_storage / float(mem.GB):.2f} GB GPU weights; host tables +{host_table_bytes / float(mem.GB):.2f} GB)"
+                )
             raise error_cls(
                 f"--target-gb {target_gb_val:g} is below the 2-bit floor for {kept_total_params / 1e9:.2f}B kept params "
                 f"(need >= {min_total_storage / float(mem.GB):.2f} GB)"
             )
         if target_total_bytes > max_total_storage + 1e-6:
+            if has_host_tables:
+                raise error_cls(
+                    f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {gpu_params / 1e9:.2f}B kept GPU params "
+                    f"(max <= {max_total_storage / float(mem.GB):.2f} GB GPU weights; host tables +{host_table_bytes / float(mem.GB):.2f} GB)"
+                )
             raise error_cls(
                 f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {kept_total_params / 1e9:.2f}B kept params "
                 f"(max <= {max_total_storage / float(mem.GB):.2f} GB)"
             )
-        target_solve_bytes = min(max_solve_storage, target_total_bytes - fixed_disk_bytes)
+        target_solve_bytes = min(max_solve_storage, target_total_bytes - target_base)
         target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
     else:
         eff_par = str(parallel or "tp").lower()
@@ -534,7 +548,7 @@ def resolve_targeting_budget(
             if avail_text_bytes < min_text_vram - 1e-6:
                 v_spec = ",".join(f"{v:g}" for v in pp_cards)
                 raise error_cls(
-                    f"--vram {v_spec} GiB (PP) cannot fit {kept_total_params / 1e9:.2f}B model + "
+                    f"--vram {v_spec} GiB (PP) cannot fit {gpu_params / 1e9:.2f}B model + "
                     f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_total']:.2f} GiB total); "
                     f"minimum 2-bit text weights need {min_text_vram / float(mem.GIB):.2f} GiB across stages "
                     f"(only {max(0.0, avail_text_bytes) / float(mem.GIB):.2f} GiB available after per-stage overhead)"
@@ -561,7 +575,7 @@ def resolve_targeting_budget(
                     + vram_budget_info["drafter_gib_per_card"] + vram_budget_info["overhead_per_card_gib"]
                 )
                 raise error_cls(
-                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {kept_total_params / 1e9:.2f}B model + "
+                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {gpu_params / 1e9:.2f}B model + "
                     f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_per_card']:.2f} GiB/card); "
                     f"even 2-bit needs >= {need_gib:.2f} GiB/card"
                 )

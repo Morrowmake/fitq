@@ -51,6 +51,13 @@ UNIVERSAL_TP_ROW_SHARDED_SUFFIXES = (
     ".gate", ".gate_up",
     ".lm_head",
 )
+FUSED_GATE_UP_SUFFIXES = (".gate_up_proj", ".gate_up")
+
+
+def is_fused_gate_up_name(name: str) -> bool:
+    """True when a tensor or module name identifies a fused ``[gate; up]`` row-sharded projection."""
+    stem = name[:-len(".weight")] if name.endswith(".weight") else name
+    return stem.endswith(FUSED_GATE_UP_SUFFIXES)
 
 
 def _load_registered_tp_sharding() -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
@@ -169,22 +176,47 @@ def native_tp_compatibility(
     candidates: tuple[int, ...] = DEFAULT_TP_CANDIDATES,
     *,
     row_sharded: list[tuple[int, int]] | None = None,
+    fused_gate_up: list[tuple[int, int]] | None = None,
+    a8_block_size: int | None = None,
 ) -> list[int]:
-    """Return TP degrees in ``candidates`` supported natively without cross-shard Hadamard mixing.
+    """Return TP degrees in ``candidates`` supported natively without cross-shard Hadamard or A8 mixing.
 
-    Each entry in ``col_sharded`` is ``(K, rot_in)`` for a column-sharded projection; each optional
-    entry in ``row_sharded`` is ``(N, rot_out)`` for a row-sharded projection (FORMAT.md §7.2).
-    TP degree N is natively compatible iff for every projection ``dim % N == 0`` and ``(dim // N) % rot == 0``.
+    - ``col_sharded``: ``(K, rot_in)`` for column-sharded (row-parallel) projections. Each physical slice
+      ``K // N`` must divide cleanly by ``rot_in`` and (when ``a8_block_size`` is set) by ``a8_block_size``.
+    - ``row_sharded``: ``(M, rot_out)`` for single-output row-sharded (column-parallel) projections. Each
+      physical slice ``M // N`` must divide cleanly by ``rot_out``.
+    - ``fused_gate_up``: ``(M_2I, rot_out)`` for fused ``[gate; up]`` row-sharded projections. Both ``gate``
+      and ``up`` halves (each ``M_2I // 2`` rows) are checked individually: ``M_2I % 2 == 0``,
+      ``(M_2I // 2) % N == 0``, and ``((M_2I // 2) // N) % rot_out == 0``.
     """
-    all_pairs = list(col_sharded) + (list(row_sharded) if row_sharded else [])
-    if not all_pairs:
+    if a8_block_size is not None:
+        if isinstance(a8_block_size, bool) or not isinstance(a8_block_size, int) or a8_block_size < 1:
+            raise ValueError(f"a8_block_size must be None or a positive integer, got {a8_block_size!r}")
+    cols = list(col_sharded)
+    rows = list(row_sharded) if row_sharded else []
+    fused = list(fused_gate_up) if fused_gate_up else []
+    if not cols and not rows and not fused:
         return [1]
+    a8_req = int(a8_block_size) if a8_block_size is not None else 1
     ok: list[int] = []
     for n in candidates:
         if n == 1:
             ok.append(1)
             continue
-        if all((dim % n == 0) and ((dim // n) % max(1, r) == 0) for dim, r in all_pairs):
+        col_ok = all(
+            (dim % n == 0)
+            and ((dim // n) % max(1, r) == 0)
+            and ((dim // n) % a8_req == 0)
+            for dim, r in cols
+        )
+        row_ok = all((dim % n == 0) and ((dim // n) % max(1, r) == 0) for dim, r in rows)
+        fused_ok = all(
+            (dim % 2 == 0)
+            and ((dim // 2) % n == 0)
+            and (((dim // 2) // n) % max(1, r) == 0)
+            for dim, r in fused
+        )
+        if col_ok and row_ok and fused_ok:
             ok.append(n)
     return ok
 

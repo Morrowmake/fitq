@@ -7,7 +7,7 @@ import hashlib
 import math
 import random
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Sequence
 
 from fitq.convert.runtime.atomic import atomic_torch_save
 from fitq.text.kl_mask import select_chat_window_start
@@ -43,20 +43,31 @@ def select_long_context_rows(
     encode_batch: Callable[[Any, list[str]], list[list[int]]],
     doc_kl_mask: Callable[[Any, str, list[int], Any], list[bool]],
     batch_size: int = 32,
+    exclude_rows: Sequence[Sequence[int]] | None = None,
 ) -> tuple[list[list[int]], list[int], list[str], list[str | None]]:
     """Select up to ``long_rows`` unbroken single-document rows longer than ``min_seq_len`` up to ``long_seq_len``.
 
-    Prefers ``long_context`` documents stratified round-robin across ``sub_domains`` (full ``>= long_seq_len`` rows
-    first, then right-padded ``min_seq_len < len < long_seq_len`` rows; 0 cross-document stitching). Falls back to
-    other categories only if ``long_context`` has fewer than ``long_rows`` qualifying documents.
+    Prefers ``long_context`` documents stratified round-robin across ``sub_domains`` with fair water-filling
+    redistribution when some subdomains run dry. Avoids duplicating prefixes already sampled in ``exclude_rows``
+    (base ``2K`` rows) by prioritizing unseen documents and disjoint offset windows (``w0 >= min_seq_len``),
+    falling back to tail-shifted windows and right-padded shorter rows only if needed.
     """
     want = int(long_rows)
-    if want <= 0 or int(long_seq_len) <= int(min_seq_len):
+    l_seq = int(long_seq_len)
+    m_seq = int(min_seq_len)
+    if want <= 0 or l_seq <= m_seq:
         return [], [], [], []
     rng = random.Random(int(seed) + 1009)
     cat_order = (["long_context"] if "long_context" in by_cat else []) + [
         c for c in sorted(by_cat) if c != "long_context"
     ]
+    dedup_len = max(1, min(64, m_seq))
+    base_prefixes: set[tuple[int, ...]] = set()
+    if exclude_rows is not None:
+        for row in exclude_rows:
+            if len(row) >= dedup_len:
+                base_prefixes.add(tuple(int(t) for t in row[:dedup_len]))
+
     LongRec = tuple[list[int], int, str, str | None]
     selected: list[LongRec] = []
     seen_prefix: set[tuple[int, ...]] = set()
@@ -64,6 +75,7 @@ def select_long_context_rows(
     for cat in cat_order:
         if len(selected) >= want:
             break
+        remaining = want - len(selected)
         texts = by_cat[cat]
         docs = by_cat_docs[cat]
         sds = by_cat_sub_domains[cat]
@@ -75,46 +87,96 @@ def select_long_context_rows(
         for k in sd_keys:
             rng.shuffle(sd_groups[k])
 
-        per_sd_target = max(1, int(math.ceil((want - len(selected)) / float(max(1, len(sd_keys))))))
-        full_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
-        short_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
+        full_disjoint_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
+        full_offset_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
+        short_disjoint_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
+        short_overlap_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
+        sd_pos: dict[str, int] = {k: 0 for k in sd_keys}
+        sd_buf: dict[str, list[tuple[int, str, list[int]]]] = {k: [] for k in sd_keys}
         step = max(1, int(batch_size))
-        for k in sd_keys:
-            idxs = sd_groups[k]
-            for off in range(0, len(idxs), step):
-                b_idxs = idxs[off : off + step]
-                b_texts = [texts[i] for i in b_idxs]
-                for doc_idx, txt, ids in zip(b_idxs, b_texts, encode_batch(tok, b_texts)):
-                    n_tok = len(ids)
-                    if n_tok <= int(min_seq_len):
-                        continue
-                    cdoc = docs[doc_idx] if doc_idx < len(docs) else None
-                    is_chat = cdoc is not None and cdoc.messages is not None
-                    sd_val = sds[doc_idx] if doc_idx < len(sds) else (k or None)
-                    if n_tok >= int(long_seq_len):
-                        if is_chat:
-                            dmask = doc_kl_mask(cdoc, txt, ids, tok)
-                            w0 = select_chat_window_start(dmask, int(long_seq_len), doc_ids=ids, tok=tok)
-                        else:
-                            w0 = 0
-                        row_ids = ids[w0 : w0 + int(long_seq_len)]
-                        key_dedup = tuple(row_ids[:64])
-                        if key_dedup in seen_prefix:
-                            continue
-                        seen_prefix.add(key_dedup)
-                        full_by_sd[k].append((row_ids, int(long_seq_len), cat, sd_val))
-                        if len(full_by_sd[k]) >= per_sd_target and len(sd_keys) > 1:
-                            break
-                    else:
-                        row_ids = ids + [pad_id] * (int(long_seq_len) - n_tok)
-                        key_dedup = tuple(ids[:64])
-                        if key_dedup in seen_prefix:
-                            continue
-                        seen_prefix.add(key_dedup)
-                        short_by_sd[k].append((row_ids, n_tok, cat, sd_val))
-                if len(full_by_sd[k]) >= per_sd_target and len(sd_keys) > 1:
-                    break
 
+        def _classify_doc(k: str, doc_idx: int, txt: str, ids: list[int]) -> None:
+            n_tok = len(ids)
+            if n_tok <= m_seq:
+                return
+            cdoc = docs[doc_idx] if doc_idx < len(docs) else None
+            is_chat = cdoc is not None and cdoc.messages is not None
+            sd_val = sds[doc_idx] if doc_idx < len(sds) else (k or None)
+            if n_tok >= l_seq:
+                if is_chat:
+                    dmask = doc_kl_mask(cdoc, txt, ids, tok)
+                    w0 = select_chat_window_start(dmask, l_seq, doc_ids=ids, tok=tok)
+                else:
+                    w0 = 0
+                pref0 = tuple(ids[w0 : w0 + dedup_len])
+                if pref0 not in seen_prefix and pref0 not in base_prefixes:
+                    seen_prefix.add(pref0)
+                    full_disjoint_by_sd[k].append((ids[w0 : w0 + l_seq], l_seq, cat, sd_val))
+                    return
+                if pref0 in base_prefixes:
+                    # Prefer a completely disjoint full window starting at/after min_seq_len
+                    w_off = max(m_seq, w0 + m_seq)
+                    while w_off + l_seq <= n_tok:
+                        pref_off = tuple(ids[w_off : w_off + dedup_len])
+                        if pref_off not in seen_prefix and pref_off not in base_prefixes:
+                            seen_prefix.add(pref_off)
+                            full_disjoint_by_sd[k].append((ids[w_off : w_off + l_seq], l_seq, cat, sd_val))
+                            return
+                        w_off += m_seq
+                    # Otherwise shift to tail offset (distinct prefix, lower priority than fully disjoint docs)
+                    w_tail = n_tok - l_seq
+                    if w_tail > 0:
+                        pref_tail = tuple(ids[w_tail : w_tail + dedup_len])
+                        if pref_tail not in seen_prefix and pref_tail not in base_prefixes:
+                            seen_prefix.add(pref_tail)
+                            full_offset_by_sd[k].append((ids[w_tail : w_tail + l_seq], l_seq, cat, sd_val))
+                return
+            # Right-padded medium document (min_seq_len < n_tok < long_seq_len)
+            pref_s = tuple(ids[:dedup_len])
+            if pref_s not in seen_prefix and pref_s not in base_prefixes:
+                seen_prefix.add(pref_s)
+                short_disjoint_by_sd[k].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
+                return
+            if pref_s in base_prefixes:
+                if n_tok - m_seq > m_seq:
+                    suf = ids[m_seq:]
+                    pref_suf = tuple(suf[:dedup_len])
+                    if pref_suf not in seen_prefix and pref_suf not in base_prefixes:
+                        seen_prefix.add(pref_suf)
+                        short_disjoint_by_sd[k].append((suf + [pad_id] * (l_seq - len(suf)), len(suf), cat, sd_val))
+                        return
+                if pref_s not in seen_prefix:
+                    seen_prefix.add(pref_s)
+                    short_overlap_by_sd[k].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
+
+        def _sd_full_count(k: str) -> int:
+            return len(full_disjoint_by_sd[k]) + len(full_offset_by_sd[k])
+
+        # Water-filling scan across subdomains so unfilled quotas redistribute fairly without re-encoding
+        while sum(_sd_full_count(k) for k in sd_keys) < remaining:
+            active = [k for k in sd_keys if sd_buf[k] or sd_pos[k] < len(sd_groups[k])]
+            if not active:
+                break
+            deficit = remaining - sum(_sd_full_count(k) for k in sd_keys)
+            bump = max(1, int(math.ceil(deficit / float(len(active)))))
+            for k in active:
+                target_k = _sd_full_count(k) + bump
+                idxs = sd_groups[k]
+                while _sd_full_count(k) < target_k:
+                    if not sd_buf[k]:
+                        if sd_pos[k] >= len(idxs):
+                            break
+                        b_idxs = idxs[sd_pos[k] : sd_pos[k] + step]
+                        sd_pos[k] += len(b_idxs)
+                        b_texts = [texts[i] for i in b_idxs]
+                        sd_buf[k] = list(zip(b_idxs, b_texts, encode_batch(tok, b_texts)))
+                    while sd_buf[k] and _sd_full_count(k) < target_k:
+                        doc_idx, txt, ids = sd_buf[k].pop(0)
+                        _classify_doc(k, doc_idx, txt, ids)
+
+        # Within each subdomain, prioritize completely disjoint windows before tail-offset windows
+        full_by_sd = {k: full_disjoint_by_sd[k] + full_offset_by_sd[k] for k in sd_keys}
+        short_by_sd = {k: short_disjoint_by_sd[k] + short_overlap_by_sd[k] for k in sd_keys}
         sd_rr = list(sd_keys)
         rng.shuffle(sd_rr)
         for bucket in (full_by_sd, short_by_sd):

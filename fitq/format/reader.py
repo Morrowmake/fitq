@@ -555,6 +555,7 @@ class HxFile:
             check_partial(meta, tensors, what)
         check_source_files(meta, what, self.folder)
         self.partial = meta.get("partial")    # information (SPEC): only load() acts on it
+        self.trim = meta.get("trim")          # cut/trimmed engine-check marker (not a complete model)
         self.meta = dict(meta, file_bytes=size)
         if self.shards:
             self.meta["total_bytes"] = size + sum(int(s["bytes"]) for s in self.shards)
@@ -597,6 +598,11 @@ class HxFile:
 
     def __exit__(self, *a):
         self.close()
+
+    @property
+    def is_complete_model(self) -> bool:
+        """True when neither ``meta.partial`` nor ``meta.trim`` marks this file as an incomplete/trimmed checkpoint."""
+        return self.partial is None and self.trim is None
 
     def entry(self, name: str) -> dict:
         if name not in self.tensors:
@@ -888,8 +894,14 @@ class HxFile:
                 raise HxFormatError(f"{name} and {self._lin[key]} both map to linear {key}")
             self._lin[key] = name
         for l, ex in self._experts.items():
-            if sorted(ex) != list(range(len(ex))) or any(set(v) != {"gate_up", "down"} for v in ex.values()):
-                raise HxFormatError(f"layer {l}: experts must be 0..E-1, each with gate_up and down")
+            if sorted(ex) != list(range(len(ex))):
+                raise HxFormatError(f"layer {l}: experts must be 0..E-1, each with gate_up (or up) and down")
+            kind_sets = {frozenset(v) for v in ex.values()}
+            if len(kind_sets) != 1 or next(iter(kind_sets)) not in (
+                frozenset({"gate_up", "down"}),
+                frozenset({"up", "down"}),
+            ):
+                raise HxFormatError(f"layer {l}: experts must be 0..E-1, each with gate_up (or up) and down")
 
     def linears(self):
         """(layer, name, W fp32 original basis) of every packed / plain 8-bit matrix and table, in (layer, name)
@@ -915,7 +927,8 @@ class HxFile:
         if ex is None:
             return None
         E = len(ex)
-        return {"gate_up_proj": torch.stack([self.weight(ex[e]["gate_up"]) for e in range(E)]),
+        up_key = "gate_up" if "gate_up" in ex[0] else "up"
+        return {"gate_up_proj": torch.stack([self.weight(ex[e][up_key]) for e in range(E)]),
                 "down_proj": torch.stack([self.weight(ex[e]["down"]) for e in range(E)])}
 
     def input_rotation(self, layer, name: str):
@@ -925,8 +938,8 @@ class HxFile:
         m = self.names.short_expert_re.fullmatch(name)
         if m:
             ex = self._experts.get("mtp.0" if layer == "mtp" else layer, {}).get(int(m.group(1)))
-            if ex is None:
-                raise KeyError(f"{self.path}: no routed expert {m.group(1)} in layer {layer!r}")
+            if ex is None or m.group(2) not in ex:
+                raise KeyError(f"{self.path}: no routed expert {m.group(1)}.{m.group(2)} in layer {layer!r}")
             e = self.tensors[ex[m.group(2)]]
         elif (layer, name) in self._lin:
             e = self.tensors[self._lin[(layer, name)]]
@@ -951,15 +964,20 @@ def read(path, device="cpu", need=None) -> HxFile:
     return HxFile(path, device, need)
 
 
-def load(path, device="cpu", allow_partial: bool = False, need=None) -> HxFile:
+def load(path, device="cpu", allow_partial: bool = False, need=None, *, allow_trim: bool = False) -> HxFile:
     """The bench's entry point: read(path, device); meta, linears(), experts(layer), input_rotation(layer, name),
-    exact(), packed(name), table(name). A layer-set file (meta partial not None) is refused unless
-    allow_partial=True."""
+    exact(), packed(name), table(name). A layer-set file (meta.partial not None) is refused unless
+    allow_partial=True; a trimmed engine-check file (meta.trim not None) is refused unless
+    allow_trim=True (or allow_partial=True)."""
     f = HxFile(path, device, need)
     if f.partial is not None and not allow_partial:
         f.close()
         raise HxFormatError(f"{path}: a layer-set file (meta partial {f.partial!r}), not a complete model; "
                             f"load(..., allow_partial=True) to read it")
+    if f.trim is not None and not (allow_trim or allow_partial):
+        f.close()
+        raise HxFormatError(f"{path}: a trimmed engine-check file (meta trim {f.trim!r}), not a complete model; "
+                            f"load(..., allow_trim=True) to read it")
     return f
 
 

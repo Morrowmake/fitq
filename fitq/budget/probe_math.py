@@ -143,6 +143,32 @@ GAMMA_DEFAULT = 0.50
 GAMMA_MIN = 0.25
 GAMMA_MAX = 1.35
 
+# Calibrated LDLQ + FP32 row-scale refit scaling for lm_head stand-in probes (0 extra runtime):
+# un-LDLQ rotated RTN overpredicts real FITQ 2.0 fq6-vs-plain8 lm_head delta KL by ~2x; frozen 1.0 stays 1.0x.
+HEAD_STANDIN_CALIB_10 = 1.0
+HEAD_STANDIN_CALIB_20 = 0.5
+
+
+def calibrate_head_curve_point(
+    kl_plain6: float,
+    kl_plain8: float,
+    *,
+    head_ratio: float,
+    fmt: str = "1.0",
+) -> dict[str, float]:
+    """Calibrate ``lm_head`` ``{t6|fq6, 8}`` KL curve from rotated plain-6 / plain-8 stand-in KL means."""
+    if fmt == "2.0-dev":
+        hi_key = "fq6"
+        calib = HEAD_STANDIN_CALIB_20
+    elif fmt == "1.0":
+        hi_key = "t6"
+        calib = HEAD_STANDIN_CALIB_10
+    else:
+        raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
+    kl_p8 = max(0.0, float(kl_plain8)) * calib
+    kl_hi = max(max(0.0, float(kl_plain6)) * float(head_ratio) * calib, kl_p8)
+    return {hi_key: round(kl_hi, 10), "8": round(kl_p8, 10)}
+
 ROLE_GROUPS_2PT: tuple[str, ...] = ("attn", "mlp", "experts_down", "experts_gate_up")
 
 _WIDTH_SORT_ORDER: dict[str, float] = {
