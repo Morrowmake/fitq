@@ -20,6 +20,7 @@ import torch
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.cli_args import _mtp_ctx
 from fitq.convert.dense_io import BoundedLayerPrefetcher
+from fitq.convert.moe_pipe import AsyncPartSaver
 from fitq.convert.enc import pmvit
 from fitq.convert.layer import (
     assemble_dense_tasks,
@@ -51,25 +52,46 @@ class Pending(Exception):
     """Expert chunks of a layer are still with card workers (the lead goes on with the next layer)."""
 
 
+def _est_part_obj_bytes(obj) -> int:
+    if not isinstance(obj, dict):
+        return 0
+    total = 0
+    for rec in obj.get("records") or ():
+        for attr in ("states", "u8", "u6", "s_row", "neg", "out_neg", "tensor", "data", "scale"):
+            t = getattr(rec, attr, None)
+            if isinstance(t, torch.Tensor):
+                total += int(t.numel()) * int(t.element_size())
+    return total
+
+
 class ChunkStore:
     """Resumable per-step part store (``<work>/layers/<name>.parts/<key>.pt`` + encoder counts)."""
 
     def __init__(
         self, name: str, *, work: Path, budget_min: float | None = None,
         t0: float = 0.0, log: Callable[[str], None] = print, on_active: Callable[[], None] | None = None,
+        part_saver: AsyncPartSaver | None = None,
     ):
         self.dir = work / "layers" / f"{name}.parts"
         self.dir.mkdir(exist_ok=True)
         self.budget_min, self.t0, self.log, self._on_active = budget_min, t0, log, on_active
+        self._part_saver = part_saver
         self.secs: list[float] = []
         self.t, self.c0 = time.time(), None
 
+    def flush(self) -> None:
+        if self._part_saver is not None:
+            self._part_saver.flush()
+
     def load(self, key: str):
+        if self._part_saver is not None:
+            self._part_saver.flush_key(self.dir, key)
         p = self.dir / f"{key}.pt"
         return torch.load(p, weights_only=False) if p.exists() else None
 
     def before(self) -> None:
         if self.budget_min and self.secs and (time.time() - self.t0 + max(self.secs)) / 60 > self.budget_min:
+            self.flush()
             self.log(f"budget: stopping inside a step before its part {len(self.secs) + 1} of this run (parts saved, rerun to resume)")
             sys.exit(3)
         self.t = time.time()
@@ -87,9 +109,16 @@ class ChunkStore:
     def save(self, key: str, obj) -> None:
         c0 = self.c0 if self.c0 is not None else dict(pmvit.COUNTS)
         enc = {k: pmvit.COUNTS[k] - c0[k] for k in pmvit.COUNTS}
-        self._write_part(key, obj, enc)
         self.secs.append(time.time() - self.t)
         self.c0 = None
+        if self._part_saver is not None:
+            self._part_saver.submit(
+                lambda _k=key, _o=obj, _e=enc: self._write_part(_k, _o, _e),
+                {(self.dir, key)},
+                est_bytes=_est_part_obj_bytes(obj),
+            )
+        else:
+            self._write_part(key, obj, enc)
         if self._on_active is not None:
             self._on_active()
 
@@ -111,10 +140,21 @@ class ChunkStore:
         tot_enc = {k: pmvit.COUNTS[k] - c0[k] for k in pmvit.COUNTS}
         zero_enc = {k: 0 for k in pmvit.COUNTS}
         per_sec = (time.time() - self.t) / len(items)
-        for idx, (key, obj) in enumerate(items):
-            self._write_part(key, obj, tot_enc if idx == 0 else zero_enc)
-            self.secs.append(per_sec)
+        self.secs.extend([per_sec] * len(items))
         self.c0 = None
+        batch_payload = [(key, obj, tot_enc if idx == 0 else zero_enc) for idx, (key, obj) in enumerate(items)]
+        if self._part_saver is not None:
+            est_b = sum(_est_part_obj_bytes(obj) for _, obj, _ in batch_payload)
+            keys_set = {(self.dir, key) for key, _, _ in batch_payload}
+
+            def _write_all(_bp=batch_payload) -> None:
+                for key, obj, enc in _bp:
+                    self._write_part(key, obj, enc)
+
+            self._part_saver.submit(_write_all, keys_set, est_bytes=est_b)
+        else:
+            for key, obj, enc in batch_payload:
+                self._write_part(key, obj, enc)
         if self._on_active is not None:
             self._on_active()
 
@@ -129,6 +169,8 @@ class SharedChunkStore(ChunkStore):
         self._poll_backoff = 0.02
 
     def load(self, key: str):
+        if self._part_saver is not None:
+            self._part_saver.flush_key(self.dir, key)
         if self.lead:
             return super().load(key)
         return {"records": [], "stats": {}, "orig": {}} if (self.dir / f"{key}.pt").exists() else None
@@ -932,6 +974,7 @@ class WorkerCoordinator:
             if (getattr(a, "worker", False) and getattr(a, "mode", "streamed") == "streamed")
             else None
         )
+        self._part_saver = AsyncPartSaver(thread_prefix="fitq-w-partsave")
 
     def _acquire_layer(self, layer_idx: int):
         return self.get_layer(layer_idx) if self.a.worker else self.arch.build_layer(layer_idx)
@@ -963,112 +1006,121 @@ class WorkerCoordinator:
         return blk_new
 
     def close(self) -> None:
-        self.clear_layer()
-        if self._prefetcher is not None:
-            self._prefetcher.close()
+        try:
+            self._part_saver.close()
+        finally:
+            self.clear_layer()
+            if self._prefetcher is not None:
+                self._prefetcher.close()
 
-    def work_layer(self, name: str, who: str = "worker") -> bool:
+    def work_layer(self, name: str, who: str = "worker", *, should_yield=None) -> bool:
         l = -1 if name == "MTP" else int(name[1:])
         if (self.work / "layers" / f"{name}.pt").exists():
             return False
-        store = self.shared_store_cls(name, lead=False)
+        store = self.shared_store_cls(name, lead=False, part_saver=self._part_saver)
         if who == "lead" and self.lead_gate_fn is not None:
             store.gate = self.lead_gate_fn
         blk, hl, did = None, None, False
-        if (l >= 0 and (self.capd / f"{name}.dense.pt").exists() and not (store.dir / "dense.pt").exists()
-                and store.claim("dense") and not (store.dir / "dense.pt").exists()):
-            hres = load_dense_task(self.capd / f"{name}.dense.pt")
-            if hres is not None:
-                t = time.time()
-                build_dense = getattr(self.arch, "build_dense_rounding_layer", None)
-                use_dense_only = build_dense is not None and not self.ctx.up_on
-                if use_dense_only:
-                    self.clear_layer()
-                    blk = build_dense(l)
-                else:
-                    blk = self.get_layer(l) if self.a.worker else self.arch.build_layer(l)
-                try:
-                    hl = self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None}
-                except InputError:
-                    if (self.work / "layers" / f"{name}.pt").exists():
-                        return did
-                    raise
-                with self.clock.phase("rounding"):
-                    store.before()
-                    dp = self.dense_part_fn(blk, l, hres, hl["dense"], dataclasses.replace(self.ctx, signs_done=set()))
-                if use_dense_only:
-                    blk = None
-                task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
-                atomic_write_json(store.dir / "dense.task.json", task)
-                store.save("dense", dp)
-                self.log(f"{who}: {name} dense task {task['sec']:.0f}s")
-                del hres
-                did = True
-        if self.arch.moe:
-            E = self.st.value(self.arch.tc, "num_experts")
-            if l >= 0:
-                pfx_t, ctx_t = self.arch.layer_prefix(l), self.ctx
-            else:
-                _ml, _kp = self.arch.mtp_records
-                pfx_t, ctx_t = self.st.drafting["prefix"] + _kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a)
-            tp_w = plan_expert_tap_chunks(E, self.a.tap_chunk, self.a.expert_chunk, ctx_t, pfx_t, self.st.experts_module)
-            taps = [f"t{c0:04d}" for c0, _, _ in tp_w]
-            keys_of = {f"t{c0:04d}": ks for c0, _, ks in tp_w}
-            open_ = [t for t in taps if is_claimable(store.dir / f"{t}.claim", [store.dir / f"{k}.pt" for k in keys_of[t]])]
-            calls = None
-            if open_:
-                try:
-                    calls = load_calls(self.capd / f"{name}.calls.pt")
-                except FileNotFoundError:
-                    pass
-            shared_dn_hout = None
-            if calls is not None:
-                try:
-                    if l >= 0:
-                        blk = blk if blk is not None else (self.get_layer(l) if self.a.worker else self.arch.build_layer(l))
-                        hl = hl or (self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None})
-                        exb, hx = self.arch.experts(blk), hl["experts"]
-                        shared_dn_hout = shared_down_hout_from_dense(
-                            hl.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, l
-                        )
-                        hl["dense"] = None
-                        args = (l, self.arch.layer_prefix(l), f"L{l}", "", dataclasses.replace(self.ctx, signs_done=set()))
-                    else:
+        try:
+            if (l >= 0 and (self.capd / f"{name}.dense.pt").exists() and not (store.dir / "dense.pt").exists()
+                    and store.claim("dense") and not (store.dir / "dense.pt").exists()):
+                hres = load_dense_task(self.capd / f"{name}.dense.pt")
+                if hres is not None:
+                    t = time.time()
+                    build_dense = getattr(self.arch, "build_dense_rounding_layer", None)
+                    has_moe_calls = bool(self.arch.moe and (self.capd / f"{name}.calls.pt").exists())
+                    use_dense_only = bool(build_dense is not None and not self.ctx.up_on and not has_moe_calls)
+                    if use_dense_only:
                         self.clear_layer()
-                        blk = self.arch.build_mtp()
-                        hm_w = self.hsrc.mtp() if self.hsrc is not None else {"dense": None, "experts": None}
-                        hx = hm_w["experts"]
-                        exb = self.arch.experts(self.arch.mtp_layer(blk))
-                        ml, kp = self.arch.mtp_records
-                        shared_dn_hout = shared_down_hout_from_dense(
-                            hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, ml, kp=kp
-                        )
-                        del hm_w
-                        args = (ml, self.st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a))
-                except InputError:
-                    if (self.work / "layers" / f"{name}.pt").exists():
-                        calls = None
+                        blk = build_dense(l)
                     else:
+                        blk = self.get_layer(l)
+                    try:
+                        hl = self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None}
+                    except InputError:
+                        if (self.work / "layers" / f"{name}.pt").exists():
+                            return did
                         raise
-            if calls is not None:
-                prior_etap = prior_etap_apps = None
-                if l >= 0 and (self.capd / f"{name}.etap.json").is_file():
-                    em = json.loads((self.capd / f"{name}.etap.json").read_text())
-                    if em.get("sig") != self.sig:
-                        raise RuntimeError(f"{name}.etap.json: signature mismatch")
-                    prior_etap = Path(em["etap_dir"])
-                    prior_etap_apps = list(em["apps"])
-                self.log(f"{who}: {name}, {len(open_)} open expert chunks")
-                with self.clock.phase("rounding"):
-                    round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
-                                  chunks=store, shared_down_hout=shared_dn_hout,
-                                  prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
-                                  prior_etap_apps=prior_etap_apps)
-                del exb, calls, shared_dn_hout
-                did = True
-        if blk is not None and not (self.a.worker and l >= 0 and blk is self._cache["layer"]):
-            del blk, hl
-            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
+                    with self.clock.phase("rounding"):
+                        store.before()
+                        dp = self.dense_part_fn(blk, l, hres, hl["dense"], dataclasses.replace(self.ctx, signs_done=set()))
+                    if use_dense_only:
+                        blk = None
+                    task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
+                    atomic_write_json(store.dir / "dense.task.json", task)
+                    store.save("dense", dp)
+                    self.log(f"{who}: {name} dense task {task['sec']:.0f}s")
+                    del hres
+                    did = True
+                    if should_yield is not None and should_yield():
+                        return did
+            if self.arch.moe:
+                E = self.st.value(self.arch.tc, "num_experts")
+                if l >= 0:
+                    pfx_t, ctx_t = self.arch.layer_prefix(l), self.ctx
+                else:
+                    _ml, _kp = self.arch.mtp_records
+                    pfx_t, ctx_t = self.st.drafting["prefix"] + _kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a)
+                tp_w = plan_expert_tap_chunks(E, self.a.tap_chunk, self.a.expert_chunk, ctx_t, pfx_t, self.st.experts_module)
+                taps = [f"t{c0:04d}" for c0, _, _ in tp_w]
+                keys_of = {f"t{c0:04d}": ks for c0, _, ks in tp_w}
+                open_ = [t for t in taps if is_claimable(store.dir / f"{t}.claim", [store.dir / f"{k}.pt" for k in keys_of[t]])]
+                calls = None
+                if open_:
+                    try:
+                        calls = load_calls(self.capd / f"{name}.calls.pt")
+                    except FileNotFoundError:
+                        pass
+                shared_dn_hout = None
+                if calls is not None:
+                    try:
+                        if l >= 0:
+                            blk = blk if blk is not None else self.get_layer(l)
+                            hl = hl or (self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None})
+                            exb, hx = self.arch.experts(blk), hl["experts"]
+                            shared_dn_hout = shared_down_hout_from_dense(
+                                hl.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, l
+                            )
+                            hl["dense"] = None
+                            args = (l, self.arch.layer_prefix(l), f"L{l}", "", dataclasses.replace(self.ctx, signs_done=set()))
+                        else:
+                            self.clear_layer()
+                            blk = self.arch.build_mtp()
+                            hm_w = self.hsrc.mtp() if self.hsrc is not None else {"dense": None, "experts": None}
+                            hx = hm_w["experts"]
+                            exb = self.arch.experts(self.arch.mtp_layer(blk))
+                            ml, kp = self.arch.mtp_records
+                            shared_dn_hout = shared_down_hout_from_dense(
+                                hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, ml, kp=kp
+                            )
+                            del hm_w
+                            args = (ml, self.st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a))
+                    except InputError:
+                        if (self.work / "layers" / f"{name}.pt").exists():
+                            calls = None
+                        else:
+                            raise
+                if calls is not None:
+                    prior_etap = prior_etap_apps = None
+                    if l >= 0 and (self.capd / f"{name}.etap.json").is_file():
+                        em = json.loads((self.capd / f"{name}.etap.json").read_text())
+                        if em.get("sig") != self.sig:
+                            raise RuntimeError(f"{name}.etap.json: signature mismatch")
+                        prior_etap = Path(em["etap_dir"])
+                        prior_etap_apps = list(em["apps"])
+                    self.log(f"{who}: {name}, {len(open_)} open expert chunks")
+                    with self.clock.phase("rounding"):
+                        round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
+                                      chunks=store, shared_down_hout=shared_dn_hout,
+                                      prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
+                                      prior_etap_apps=prior_etap_apps, should_yield=should_yield)
+                    del exb, calls, shared_dn_hout
+                    did = True
+        finally:
+            store.flush()
+            if blk is not None and not (l >= 0 and blk is self._cache["layer"]):
+                del blk, hl
+                free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         return did
 
     def work_dense_shards(self, who: str = "worker", *, only_layer: int | None = None, gate=None) -> bool:
@@ -1086,7 +1138,7 @@ class WorkerCoordinator:
             l = int(man["layer"])
             if (only_layer is not None and l != only_layer) or l not in self.todo or (self.work / "layers" / f"L{l:03d}.pt").exists():
                 continue
-            store = self.shared_store_cls(f"L{l:03d}", lead=False)
+            store = self.shared_store_cls(f"L{l:03d}", lead=False, part_saver=self._part_saver)
             if gate is not None:
                 store.gate = gate
             open_tasks = [mt for mt in man.get("tasks", [])
@@ -1121,6 +1173,7 @@ class WorkerCoordinator:
                     if who == "worker" and self.cap_coord.has_open_capture():
                         return True
             finally:
+                store.flush()
                 if blk is not None and not (self.a.worker and blk is self._cache["layer"]):
                     del blk
                     free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)

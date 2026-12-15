@@ -49,7 +49,20 @@ from fitq.convert.driver_workers import (
     post_dense_shards as _post_dense_shards_impl,
     save_calls_file as _save_calls_file,
 )
-from fitq.convert.dense_io import AsyncLayerCommitter, BoundedLayerPrefetcher
+from fitq.convert.dense_io import AsyncLayerCommitter, BoundedLayerPrefetcher, estimate_layer_raw_bytes
+from fitq.convert.moe_pipe import (
+    AsyncPartSaver,
+    commit_saved_moe_layer,
+    drop_loop_state,
+    estimate_moe_layer_calls_bytes,
+    merge_loop_applications,
+    moe_layer_parts_ready,
+    moe_pipe_effective_window,
+    publish_moe_layer_tasks,
+    resolve_moe_pipeline_plan,
+    save_loop_application,
+    write_and_cleanup_layer_commit,
+)
 from fitq.convert.runner import arch_schedule_info, free_cuda_mem
 from fitq.convert.runtime import capshard
 from fitq.convert.runtime import prof
@@ -1065,36 +1078,26 @@ def main(argv=None):
 
     _committer = AsyncLayerCommitter(enabled=(a.mode == "streamed" and not qual.on and not up_on and not a.worker))
     atexit.register(_committer.close)
+    _part_saver = AsyncPartSaver(enabled=(a.mode == "streamed" and not a.worker), thread_prefix="fitq-partsave")
+    atexit.register(_part_saver.close)
+
+    def _write_commit(name: str, records: list, stats: dict, orig, orig_experts, use_prepacked: bool) -> None:
+        write_and_cleanup_layer_commit(
+            name=name, work=work, capd=capd, records=records, stats=stats, orig=orig, orig_experts=orig_experts,
+            use_prepacked=use_prepacked, file_names_hdr=file_names_hdr, save_prepacked_fn=_save_prepacked_source,
+            atomic_torch_save_fn=atomic_torch_save, atomic_write_json_fn=atomic_write_json,
+            enc_total_fn=enc_total, drop_spill_fn=drop_spill, round_from=a.round_from,
+            save_orig=bool(a.save_orig), fingerprint=bool(a.fingerprint), arch_dtype=arch.dtype,
+        )
 
     def _commit_layer(name: str, records: list, stats: dict, orig, orig_experts, *,
                       use_prepacked: bool = True, layer_key: str | None = None,
                       async_ok: bool = False, on_committed=None) -> int:
         """Unified commit tail for decoder layers, dense shards, and MTP (supports 1-slot async disk overlap)."""
         nw = sum(math.prod(r.shape) for r in records if isinstance(r, stored))
-        layer_out_p = work / "layers" / f"{name}.pt"
 
         def _do_write() -> int:
-            if use_prepacked:
-                _save_prepacked_source(layer_out_p, records, stats=stats, names=file_names_hdr, write_sidecar=True)
-            else:
-                atomic_torch_save({"records": records, "stats": stats}, layer_out_p)
-            enc_total(name)
-            _parts_d = work / "layers" / f"{name}.parts"
-            if _parts_d.exists():
-                for _pf in _parts_d.glob("*.pt"):
-                    _pf.unlink(missing_ok=True)
-            if not a.round_from:
-                (capd / f"{name}.calls.pt").unlink(missing_ok=True)
-                (capd / f"{name}.etap.json").unlink(missing_ok=True)
-                drop_spill(capd, name)
-                (capd / f"{name}.dense.pt").unlink(missing_ok=True)
-                shutil.rmtree(capd / f"{name}.dshards", ignore_errors=True)
-            if a.save_orig:
-                atomic_torch_save({"dense": orig, "experts": orig_experts}, work / "orig" / f"{name}.pt")
-            if a.fingerprint and name != "MTP":
-                from fitq.convert.runtime.fingerprint import layer_fingerprint
-                fp = layer_fingerprint(orig, orig_experts, arch.dtype)
-                atomic_write_json(work / "fp" / f"{name}.json", fp, indent=1, sort_keys=True)
+            _write_commit(name, records, stats, orig, orig_experts, use_prepacked)
             return nw
 
         def _on_done(nw_done: int) -> None:
@@ -1106,6 +1109,17 @@ def main(argv=None):
             est_bytes=int(nw), sync=not (async_ok and use_prepacked),
         )
         return nw
+
+    def _commit_moe_saved(l: int, parts: Path, E: int, I: int, I2: int, D: int, gu_sign_rec, *,
+                          use_prepacked: bool, async_ok: bool) -> None:
+        commit_saved_moe_layer(
+            l=l, parts=parts, E=E, I=I, I2=I2, D=D, gu_sign_rec=gu_sign_rec,
+            tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx, layer_prefix=arch.layer_prefix(l),
+            experts_module=st.experts_module, stored_types=stored, use_prepacked=use_prepacked,
+            async_ok=async_ok, committer=_committer, write_commit_fn=_write_commit, state=state, work=work,
+            hsrc=hsrc, hout_internal=bool(hout_internal), hout_state_fn=hout_state, save_state_fn=save_state,
+            prune_internal_hout_fn=_prune_internal_hout, clock=clock, layers_done_fn=layers_done, log=log,
+        )
 
     def quantise_layer(l, layer, hres, calls, defer: bool = False, ex=None, *,
                        prior_etap=None, prior_etap_apps: list[int] | None = None,
@@ -1128,46 +1142,49 @@ def main(argv=None):
         hl = ({"dense": hsrc.layer_dense_keys(l), "experts": None} if lazy_h
               else (hsrc.layer(l) if hsrc is not None else {"dense": None, "experts": None}))
         pfx = arch.layer_prefix(l)
-        store = (SharedChunkStore(f"L{l:03d}", lead=True, defer=bool(defer and ex is not None)) if a.expert_workers
-                 else ChunkStore(f"L{l:03d}"))
-        got = store.load("dense")
-        if got is None:
-            if a.expert_workers and dense_only_l:
-                got = dense_part(layer, l, hres, hl["dense"], ctx, store=store)
-            else:
-                store.before()
-                got = dense_part(layer, l, hres, hl["dense"], ctx)
-                if dense_only_l:
-                    store.record_enc("dense")   # pure dense: skip throwaway dense.pt double-write
+        store = (SharedChunkStore(f"L{l:03d}", lead=True, defer=bool(defer and ex is not None), part_saver=_part_saver)
+                 if a.expert_workers else ChunkStore(f"L{l:03d}", part_saver=_part_saver))
+        try:
+            got = store.load("dense")
+            if got is None:
+                if a.expert_workers and dense_only_l:
+                    got = dense_part(layer, l, hres, hl["dense"], ctx, store=store)
                 else:
-                    store.save("dense", got)
-        shared_dn_hout = (
-            shared_down_hout_from_dense(hl["dense"], int(ex.gate_up_proj.shape[2]), st, l)
-            if (ex is not None and not a.dense_only and isinstance(hl["dense"], dict))
-            else None
-        )
-        hl["dense"] = None
-        records, stats, orig = got["records"], got["stats"], got["orig"]
-        ctx.signs_done.update(r.key for r in records if isinstance(r, SignVector))   # loaded part: no second record
-        o2 = None
-        if ex is not None and not a.dense_only:   # --dense-only: the routed experts stay original (no records)
-            k_gu = f"L{l}.in.{st.experts_module}.gate_up"
-            had = k_gu in ctx.signs_done
-            try:
-                r2, s2, o2 = round_experts(ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctx, log,
-                                           tap_chunk=a.tap_chunk, chunks=store,
-                                           shared_down_hout=shared_dn_hout,
-                                           prior_etap=prior_etap,
-                                           prior_etap_sig=(sig if prior_etap is not None else None),
-                                           prior_etap_apps=prior_etap_apps)
-            except Pending:
-                if not had:
-                    ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
-                return None
-            finally:
-                del shared_dn_hout
-            records += r2
-            stats.update(s2)
+                    store.before()
+                    got = dense_part(layer, l, hres, hl["dense"], ctx)
+                    if dense_only_l:
+                        store.record_enc("dense")   # pure dense: skip throwaway dense.pt double-write
+                    else:
+                        store.save("dense", got)
+            shared_dn_hout = (
+                shared_down_hout_from_dense(hl["dense"], int(ex.gate_up_proj.shape[2]), st, l)
+                if (ex is not None and not a.dense_only and isinstance(hl["dense"], dict))
+                else None
+            )
+            hl["dense"] = None
+            records, stats, orig = got["records"], got["stats"], got["orig"]
+            ctx.signs_done.update(r.key for r in records if isinstance(r, SignVector))   # loaded part: no second record
+            o2 = None
+            if ex is not None and not a.dense_only:   # --dense-only: the routed experts stay original (no records)
+                k_gu = f"L{l}.in.{st.experts_module}.gate_up"
+                had = k_gu in ctx.signs_done
+                try:
+                    r2, s2, o2 = round_experts(ex, l, pfx, f"L{l}", "", calls, hl["experts"], ctx, log,
+                                               tap_chunk=a.tap_chunk, chunks=store,
+                                               shared_down_hout=shared_dn_hout,
+                                               prior_etap=prior_etap,
+                                               prior_etap_sig=(sig if prior_etap is not None else None),
+                                               prior_etap_apps=prior_etap_apps)
+                except Pending:
+                    if not had:
+                        ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
+                    return None
+                finally:
+                    del shared_dn_hout
+                records += r2
+                stats.update(s2)
+        finally:
+            store.flush()
         return _commit_layer(
             f"L{l:03d}", records, stats, orig, o2,
             use_prepacked=not (up_on or layer_diag_on),
@@ -1251,16 +1268,19 @@ def main(argv=None):
         tp_f = plan_expert_tap_chunks(E, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(l), st.experts_module)
         keys = [k for _, _, ks in tp_f for k in ks]
         if all((parts / f"{k}.pt").exists() for k in keys + ["dense"]):
-            # every part saved: only shapes are needed (round_experts loads the parts, no tap, no rounding)
             I = st.value(arch.tc, "expert_width")
             D = st.value(arch.tc, "expert_hidden_size") or st.value(arch.tc, "hidden_size")
             I2 = I * (2 if st.caps.experts_gated else 1)
-            ex = types.SimpleNamespace(
-                gate_up_proj=torch.empty(E, I2, D, device="meta"),
-                down_proj=torch.empty(E, D, I, device="meta"),
+            k_gu = f"L{l}.in.{st.experts_module}.gate_up"
+            U_gu = ctx.rots.get(k_gu, D)
+            gu_sign_rec = SignVector(key=k_gu, neg=(U_gu.signs < 0).cpu(), block=U_gu.b) if U_gu.b > 1 else None
+            _commit_moe_saved(
+                l, parts, E, I, I2, D, gu_sign_rec,
+                use_prepacked=not (up_on or layer_diag_on),
+                async_ok=bool(not block and not a.record_to),
             )
-            with clock.phase("rounding"):
-                nw = quantise_layer(l, None, None, None, ex=ex)
+            pending.remove(l)
+            return
         elif block:
             cp = capd / f"L{l:03d}.calls.pt"
             hres = None
@@ -1296,91 +1316,19 @@ def main(argv=None):
     def layers_done():
         return sum((work / "layers" / f"L{j:03d}.pt").exists() for j in todo)
 
-    # looped layers: earlier applications' input statistics and online FP64 ExpertTap accumulators are kept in
-    # <work>/loop/ (written atomically before state advances) and raw pass activations are dropped immediately.
     def loop_save(l: int, ai: int, hres: dict, calls, ex=None) -> None:
-        from fitq.convert.capture import SpilledCalls
-        d = work / "loop"
-        d.mkdir(exist_ok=True)
-        p = d / f"L{l:03d}.a{ai:03d}.pt"
-        if ex is not None and calls is not None and not a.dense_only:
-            prev_apps = [j for j, (m, _) in enumerate(sched) if m == l and j < ai]
-            E = int(ex.gate_up_proj.shape[0])
-            tp = plan_expert_tap_chunks(E, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(l), st.experts_module)
-            etap_dir = d / f"L{l:03d}.etap"
-            etap_b = accumulate_loop_etap(
-                ex, calls, etap_dir, tp, device=dev, sig=sig, prev_apps=prev_apps, app_idx=ai,
-            )
-            atomic_torch_save(
-                {"hres": hres, "calls": None, "etap_dir": str(etap_dir), "etap_apps": prev_apps + [ai]}, p
-            )
-            if isinstance(calls, SpilledCalls):
-                calls.flush(raise_on_error=False)
-                drop_spill(capd, f"L{l:03d}")
-                if calls.dir.resolve() != capd.resolve() and calls.dir.name.startswith(f"L{l:03d}.spill."):
-                    shutil.rmtree(calls.dir, ignore_errors=True)
-            log(f"  layer {l} application {ai}: online ExpertTap accumulated ({etap_b / 1e9:.2f} GB in {etap_dir.name}; "
-                f"raw pass activations dropped)")
-            return
-        if isinstance(calls, SpilledCalls):
-            calls.flush()
-            saved_calls = {"spilled_dir": str(calls.dir), "shards": list(calls.shards)}
-        else:
-            saved_calls = calls
-        atomic_torch_save({"hres": hres, "calls": saved_calls}, p)
+        save_loop_application(
+            l, ai, hres, calls, ex, work=work, capd=capd, sched=sched, dense_only=bool(a.dense_only),
+            tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx, layer_prefix=arch.layer_prefix(l),
+            experts_module=st.experts_module, dev=dev, sig=sig,
+            atomic_torch_save_fn=atomic_torch_save, drop_spill_fn=drop_spill, log=log,
+        )
 
     def loop_merge(l: int, ai: int, hres: dict, calls):
-        """(statistics, expert calls, prior_etap_dir, prev_apps) of layer l over all its applications."""
-        from fitq.convert.capture import SpilledCalls
-        apps = [j for j, (m, _) in enumerate(sched) if m == l and j < ai]
-        parts = [torch.load(work / "loop" / f"L{l:03d}.a{j:03d}.pt", weights_only=False) for j in apps]
-        etap_flags = [bool(p.get("etap_dir")) for p in parts]
-        prior_etap, prior_apps = None, None
-        if calls is None:
-            all_calls = None
-        elif parts and all(etap_flags):
-            last_etap = parts[-1]
-            if last_etap.get("etap_apps") != apps:
-                raise RuntimeError(f"layer {l}: loop ExpertTap apps {last_etap.get('etap_apps')} != expected {apps}")
-            prior_etap = Path(last_etap["etap_dir"])
-            prior_apps = list(apps)
-            all_calls = calls
-        elif any(etap_flags):
-            raise RuntimeError(f"layer {l}: mixed incremental ExpertTap and raw-calls loop state in {work / 'loop'}")
-        elif isinstance(calls, SpilledCalls):
-            calls.flush()
-            sh = []
-            for p in parts:
-                pc = p["calls"]
-                p_dir = Path(pc["spilled_dir"])
-                if p_dir.resolve() == Path(capd).resolve():
-                    sh += [dict(e) for e in pc["shards"]]
-                else:
-                    sdir_name = p_dir.name
-                    sh += [dict(e, file=f"{sdir_name}/{e['file']}") for e in pc["shards"]]
-            c_dir = Path(calls.dir)
-            if c_dir.resolve() == Path(capd).resolve():
-                sh += [dict(e) for e in calls.shards]
-            else:
-                cur_name = c_dir.name
-                sh += [dict(e, file=f"{cur_name}/{e['file']}") for e in calls.shards]
-            all_calls = SpilledCalls(Path(capd), sh)
-        else:
-            all_calls = [c for p in parts for c in p["calls"]] + list(calls)
-        merged = merge_results([p["hres"] for p in parts] + [hres])
-        suffix = (
-            f", online ExpertTap prior {prior_apps} + {len(all_calls)} final-pass calls)"
-            if (prior_etap is not None and all_calls is not None)
-            else (f", {len(all_calls)} expert calls)" if all_calls is not None else ")")
-        )
-        log(f"  layer {l}: statistics of applications {apps + [ai]} merged ({len(merged['leader'])} linears in "
-            f"{len(merged['H'])} input groups{suffix}")
-        return merged, all_calls, prior_etap, prior_apps
+        return merge_loop_applications(l, ai, hres, calls, work=work, capd=capd, sched=sched, log=log)
 
     def loop_drop(l: int) -> None:
-        for p in (work / "loop").glob(f"L{l:03d}.a*.pt"):
-            p.unlink()
-        shutil.rmtree(work / "loop" / f"L{l:03d}.etap", ignore_errors=True)
+        drop_loop_state(work, l)
 
     # layers the lead captured (reached their last application) and left to card workers in an earlier job
     last_app_of = {l: max(j for j, (m, _) in enumerate(sched) if m == l) for l in todo}
@@ -1423,9 +1371,22 @@ def main(argv=None):
         a.expert_workers and a.mode == "streamed" and not arch.moe
         and not up_on and not layer_diag_on and not looped and not a.record_to and len(todo) >= 2
     )
+    _est_layer_raw_b = estimate_layer_raw_bytes(arch, min(todo)) if todo else 0
+    _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0
+    moe_pipe_plan = resolve_moe_pipeline_plan(
+        is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode=a.mode, up_on=up_on,
+        layer_diag_on=layer_diag_on, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
+        n_todo=len(todo), explicit_pipeline=int(a.pipeline), est_calls_bytes=_est_moe_calls_b,
+        est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
+    )
+    moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker)
+    cross_pipe = bool(a.pipeline or dense_cross_pipe or moe_cross_pipe)
+    if arch.moe and a.expert_workers and not a.worker:
+        log(f"moe cross-layer pipeline: {'on' if moe_cross_pipe else 'off'} "
+            f"(window={moe_pipe_plan.window}, extra_inflight={moe_pipe_plan.extra_inflight}, reason={moe_pipe_plan.reason})")
 
     def lead_gate() -> bool:
-        if dense_cross_pipe and not a.pipeline:
+        if (dense_cross_pipe or moe_cross_pipe) and not a.pipeline:
             return True
         now = time.time()
         if not claim_asked:
@@ -1458,8 +1419,10 @@ def main(argv=None):
     if a.worker:
         worker_coord.run_worker_loop(state_p)
         return
+    atexit.register(worker_coord.close)
 
     _lead_idle_sec = [0.02]
+    _moe_num_experts = int(st.value(arch.tc, "num_experts")) if arch.moe else 0
 
     def lead_work(j: int) -> bool:
         name = f"L{j:03d}"
@@ -1480,8 +1443,14 @@ def main(argv=None):
                     f"{a.lead_claim_idle_min:g} min)" + ("" if n else
                     f"; grace: no worker registered since this start, {a.lead_claim_grace_min:g} min"))
             return False
+        yield_fn = None
+        if arch.moe and cross_pipe and pending and j > min(pending):
+            oldest = min(pending)
+            yield_fn = lambda _old=oldest: moe_layer_parts_ready(  # noqa: E731
+                work, _old, _moe_num_experts, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(_old), st.experts_module,
+            )
         did = (worker_coord.work_dense_shards(who="lead", only_layer=j, gate=lead_gate) if is_dshard
-               else worker_coord.work_layer(name, who="lead"))
+               else worker_coord.work_layer(name, who="lead", should_yield=yield_fn))
         if did:
             _lead_idle_sec[0] = 0.02
         return did
@@ -1497,6 +1466,8 @@ def main(argv=None):
 
     def lead_assemble(j: int):
         _committer.poll_completed()
+        if arch.moe and cross_pipe and pending and j != min(pending):
+            return   # deterministic 0, 1, 2, ... layer commit order on cross-layer MoE pipeline
         finish_layer(j, block=False)
         if j not in pending:
             _lead_idle_sec[0] = 0.02
@@ -1537,7 +1508,7 @@ def main(argv=None):
             set_phase(RunPhase.TRUNK)
         atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
     from fitq.convert.runtime.ux import RollingProgress, reap_stale_fitq_shm, shm_signal_guard
-    if not a.worker:
+    if not a.worker and not (resumed and auto_shm_dir is not None):
         reap_stale_fitq_shm()
     layer_prog = RollingProgress(max(1, last_app + 1), disk_path=folder, unit="layer")
     if auto_shm_dir is not None and not a.worker:
@@ -1559,9 +1530,17 @@ def main(argv=None):
             log(f"budget: stopping before layer {l} (state saved, rerun to resume)")
             sys.exit(3)
         t1 = time.time()
-        if a.pipeline or dense_cross_pipe:   # K captured layers open: work on any open layer until one is assembled
-            _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
+        if cross_pipe:   # K captured layers open: work on any open layer until one is assembled
+            if arch.moe:
+                _pw, _pw_why = moe_pipe_effective_window(
+                    moe_pipe_plan, measured_calls_bytes=calls_max[0], est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
+                )
+                if _pw == 1 and moe_pipe_plan.window > 1:
+                    log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")
+            else:
+                _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
+            worker_coord.clear_layer()
             if a.budget_min and t_layer and (time.time() - T0) / 60 + max(t_layer) / 60 > a.budget_min:
                 _committer.flush()
                 log(f"budget: stopping before the capture of layer {l} (state saved, rerun to resume)")
@@ -1599,8 +1578,8 @@ def main(argv=None):
             if (hsrc is not None and not hsrc.legacy and nxt_l is not None and nxt_l != l
                     and nxt_l in todo and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):
                 hsrc.prefetch(nxt_l, unpack_dense=(not a.expert_workers and not arch.moe))
-            # Flush non-pipelined async commit BEFORE capture overwrites h[par]; --pipeline keeps manifest + .parts on disk
-            if a.pipeline:
+            # Flush non-pipelined async commit BEFORE capture overwrites h[par]; cross_pipe keeps manifest + .parts on disk
+            if cross_pipe:
                 _committer.poll_completed()
             else:
                 _committer.flush()
@@ -1757,10 +1736,12 @@ def main(argv=None):
                     save_dense_task(capd / f"L{l:03d}.dense.pt", hres)
                 if ((a.expert_workers or a.record_to) and recd is not None and l in todo and not looped
                         and not (work / "layers" / f"L{l:03d}.pt").exists()):
-                    capd.mkdir(parents=True, exist_ok=True)
-                    if a.pipeline and not a.record_to:
-                        save_dense_task(capd / f"L{l:03d}.dense.pt", hres)
-                    calls_max[0] = max(calls_max[0], _save_calls_file(recd.calls, capd / f"L{l:03d}.calls.pt", a.capture_spill))
+                    calls_max[0] = max(calls_max[0], publish_moe_layer_tasks(
+                        capd, l, hres=hres, calls=recd.calls,
+                        save_dense=bool((a.pipeline or moe_cross_pipe) and not a.record_to),
+                        capture_spill=bool(a.capture_spill),
+                        save_dense_fn=save_dense_task, save_calls_fn=_save_calls_file,
+                    ))
             if l in todo and a.record_to:   # recorded, nothing rounded: the manifest names the layer last
                 record_layer(capd, rec_inputs, converter_version(), f"L{l:03d}", dict(
                     coverage=state["coverage"].get(str(l)), calls=len(recd.calls) if recd is not None else 0,
@@ -1769,7 +1750,7 @@ def main(argv=None):
                     package=package_hashes(), time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
                 clock.progress(layers_done(), 0)
                 log(f"layer {l}: recorded in {time.time() - tc:.0f}s ({capd})")
-            elif l in todo and a.pipeline and recd is not None and not (work / "layers" / f"L{l:03d}.pt").exists():
+            elif l in todo and (a.pipeline or moe_cross_pipe) and recd is not None and not (work / "layers" / f"L{l:03d}.pt").exists():
                 pending.append(l)   # rounded by card workers and by this process's window (pipeline_wait)
                 state.setdefault("layers", {})[str(l)] = LayerStatus.CAPTURED_PENDING.value
                 clock.progress(layers_done(), 0)
@@ -1819,28 +1800,33 @@ def main(argv=None):
                 elif not _committer.has_inflight:
                     assembled_this_step.append((l, last_of_l))
                 clock.progress(layers_done(), nw)
-            _ps = prof.start("lead.assemble")
-            for j in list(pending):
-                if a.pipeline or dense_cross_pipe:
-                    lead_assemble(j)
-                else:
-                    finish_layer(j, block=False)
-                    if j not in pending and not _committer.has_inflight:
-                        assembled_this_step.append((j, True))
-            prof.stop(_ps)
             if up_on:   # the compressed stream through this layer (decoded records; resumable: written before the state)
                 with clock.phase("capture"):
                     _ps = prof.start("capture.comp_advance")
                     comp_advance(l, layer, par)
                     prof.stop(_ps)
             if qual.on:
+                for j in list(pending):
+                    finish_layer(j, block=False)
+                    if j not in pending and not _committer.has_inflight:
+                        assembled_this_step.append((j, True))
                 with clock.phase("other"):   # the quality line (its time is logged per layer)
                     qual.advance(arch, qual_held, qual_recs, dev, layer_of=lambda j: layer if j == l else None)
             del hooks, recd, layer, ex
             state.update(next=ai + 1, parity=1 - par)
+            if not qual.on:
+                _ps = prof.start("lead.assemble")
+                for j in list(pending):
+                    if cross_pipe:
+                        lead_assemble(j)
+                    else:
+                        finish_layer(j, block=False)
+                        if j not in pending and not _committer.has_inflight:
+                            assembled_this_step.append((j, True))
+                prof.stop(_ps)
             done = f"layer {l} application {ai}" if looped else f"layer {l}"
         free_cuda_mem(torch.device(dev), min_free_gib=16.0)
-        if not _committer.has_inflight or a.pipeline:
+        if not _committer.has_inflight or cross_pipe:
             state["hout"] = hout_state()
             save_state()
         for _pl, _pl_last in assembled_this_step:
@@ -1866,8 +1852,9 @@ def main(argv=None):
         return
     if pending:
         set_phase(RunPhase.DRAIN_PENDING)
-    if (a.pipeline or dense_cross_pipe) and pending:   # the capture is through: drain every open layer
+    if cross_pipe and pending:   # the capture is through: drain every open layer
         pipeline_wait(pending, 1, lead_work, lead_assemble, lead_idle)
+        worker_coord.clear_layer()
         _committer.flush()
         state["hout"] = hout_state()
         save_state()
@@ -1877,6 +1864,7 @@ def main(argv=None):
         state["hout"] = hout_state()
         save_state()
         _prune_internal_hout(f"layer{l:03d}.pt", str(l), work / "layers" / f"L{l:03d}.pt", last_of_layer=True)
+    worker_coord.clear_layer()
     if qual.on:
         with clock.phase("other"):
             qual.advance(arch, qual_held, qual_recs, dev)
