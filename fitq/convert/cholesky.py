@@ -1,0 +1,591 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Exact FP64 Cholesky helpers, hardware FP64-tier auto-detection, and overlapped CPU-BLAS fast path.
+
+Consumer and workstation GPUs (e.g. compute capabilities 7.5, 8.6, 8.9, 12.0, 12.1) provide 1/64 FP64
+throughput relative to FP32, whereas datacenter GPUs (7.0, 8.0, 9.0, 10.x) provide 1/2 FP64.
+All Cholesky factorisations and triangular solves here stay in exact FP64 (never downgraded to FP32).
+"""
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
+import os
+import threading
+import time
+from typing import Any
+
+import torch
+
+CHOLESKY_DEVICES = ("auto", "cpu", "gpu")
+
+# Datacenter architectures with 1/2-rate FP64 (default stays GPU).
+_HIGH_FP64_CAPS = frozenset({(6, 0), (7, 0), (8, 0), (9, 0)})
+# Consumer / workstation / inference architectures with 1/64 (or 1/32) FP64.
+_LOW_FP64_CAPS = frozenset({(7, 5), (8, 6), (8, 7), (8, 9)})
+
+# Auto CPU-BLAS threshold on 1/64-FP64 consumer/workstation GPUs: small MoE Hessians (D <= 2048) stay on GPU,
+# while large dense Hessians (D >= 4096, e.g. 4096..22016) route to exact FP64 CPU-BLAS + async background prefetch.
+_AUTO_CPU_MIN_DIM = 4096
+_PROBE_DIM = 768
+
+_CACHE_LOCK = threading.Lock()
+_THREADS_LOCK = threading.Lock()
+_ACTIVE_THREAD_OVERRIDES = 0
+_SAVED_NUM_THREADS: int | None = None
+_LOW_FP64_CACHE: dict[int, bool] = {}
+_PROBE_CACHE: dict[tuple[int, int], dict[str, float | bool]] = {}
+
+
+def clear_cholesky_cache() -> None:
+    """Clear cached hardware FP64-tier detections and micro-probe results (primarily for tests)."""
+    with _CACHE_LOCK:
+        _LOW_FP64_CACHE.clear()
+        _PROBE_CACHE.clear()
+
+
+def cholesky_device_mode() -> str:
+    """Return validated ``FITQ_CHOLESKY_DEVICE`` setting (``auto`` | ``cpu`` | ``gpu``)."""
+    raw = os.environ.get("FITQ_CHOLESKY_DEVICE", "auto").strip().lower()
+    if raw not in CHOLESKY_DEVICES:
+        raise ValueError(f"FITQ_CHOLESKY_DEVICE={raw!r}: expected one of {CHOLESKY_DEVICES}")
+    return raw
+
+
+def _available_cpu_threads() -> int:
+    try:
+        aff = os.sched_getaffinity(0)
+        if aff:
+            return max(1, len(aff))
+    except (AttributeError, OSError):
+        pass
+    return max(1, os.cpu_count() or 1)
+
+
+def _normalize_cuda_device(device: torch.device | str | int | None) -> torch.device | None:
+    if device is None:
+        if not torch.cuda.is_available():
+            return None
+        return torch.device("cuda", torch.cuda.current_device())
+    dev = torch.device(f"cuda:{device}" if isinstance(device, int) else device)
+    if dev.type != "cuda" or not torch.cuda.is_available():
+        return None
+    if dev.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return dev
+
+
+def _classify_compute_capability(major: int, minor: int) -> bool | None:
+    """Return True for known 1/64-FP64 consumer/workstation caps, False for 1/2-FP64 datacenter, None if unknown."""
+    cap = (int(major), int(minor))
+    if cap in _HIGH_FP64_CAPS or major == 10:
+        return False
+    if cap in _LOW_FP64_CAPS or major == 12 or major < 7:
+        return True
+    return None
+
+
+def hinv_onepass_fp64(
+    H: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Single-pass exact FP64 reverse Cholesky + triangular solve: ``U = J @ inv(chol(J H J)) @ J``.
+
+    Flips narrow inputs (e.g. FP32) before promoting to FP64 and casts ``Urev`` to ``out_dtype`` before
+    the trailing flip (0-bit identical, halves flip memory traffic and peak memory, preserves column-major
+    inner stride ``(1, n)`` on CUDA). Supports both 2-D ``[n, n]`` and 3-D ``[B, n, n]`` inputs.
+    """
+    n = H.shape[-1]
+    if H.dtype == torch.float64:
+        Hrev = H.flip(-2, -1)
+    else:
+        Hrev = H.flip(-2, -1).double()
+    Lrev = torch.linalg.cholesky(Hrev)
+    del Hrev
+    eye = torch.eye(n, dtype=torch.float64, device=Lrev.device).expand_as(Lrev)
+    Urev = torch.linalg.solve_triangular(Lrev, eye, upper=False)
+    del Lrev, eye
+    if out_dtype is not None and out_dtype != torch.float64:
+        U = Urev.to(dtype=out_dtype).flip(-2, -1)
+    else:
+        U = Urev.flip(-2, -1)
+    del Urev
+    return U
+
+
+def hinv_stock_fp64(
+    H: torch.Tensor,
+    *,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Legacy 3-pass exact FP64 ``chol -> cholesky_inverse -> chol(upper=True)``."""
+    Hd = H.double()
+    L = torch.linalg.cholesky(Hd)
+    if Hd is not H:
+        del Hd
+    Hinv = torch.cholesky_inverse(L)
+    del L
+    U = torch.linalg.cholesky(Hinv, upper=True)
+    del Hinv
+    if out_dtype is not None and U.dtype != out_dtype:
+        U = U.to(dtype=out_dtype)
+    return U
+
+
+def _ensure_col_major_gpu(U: torch.Tensor) -> torch.Tensor:
+    """Ensure inner matrix strides are column-major ``(1, n)`` matching CUDA ``solve_triangular``."""
+    n = U.shape[-1]
+    if n <= 1 or (U.stride(-2) == 1 and U.stride(-1) == n):
+        return U
+    out = torch.empty(U.shape, dtype=U.dtype, device=U.device).transpose(-1, -2)
+    out.copy_(U)
+    return out
+
+
+def copy_to_cpu_pinned(
+    tensor: torch.Tensor,
+    *,
+    stream: torch.cuda.Stream | None = None,
+) -> torch.Tensor:
+    """Copy a CUDA tensor into pinned host memory asynchronously and synchronize that copy."""
+    if tensor.device.type != "cuda":
+        return tensor.detach().cpu()
+    dev = tensor.device
+    buf = torch.empty(tensor.shape, dtype=tensor.dtype, pin_memory=True)
+    cur = torch.cuda.current_stream(dev)
+    if stream is None:
+        buf.copy_(tensor, non_blocking=True)
+        cur.synchronize()
+    else:
+        stream.wait_stream(cur)
+        with torch.cuda.stream(stream):
+            buf.copy_(tensor, non_blocking=True)
+        tensor.record_stream(stream)
+        stream.synchronize()
+    return buf
+
+
+def copy_to_gpu_pinned(
+    tensor_cpu: torch.Tensor,
+    device: torch.device,
+    *,
+    col_major: bool = False,
+    stream: torch.cuda.Stream | None = None,
+) -> torch.Tensor:
+    """Copy a CPU tensor to CUDA via pinned memory with optional column-major inner stride ``(1, n)``."""
+    if device.type != "cuda":
+        out = tensor_cpu.to(device=device)
+        if col_major:
+            n = out.shape[-1]
+            if n > 1 and not (out.stride(-2) == 1 and out.stride(-1) == n):
+                cm = torch.empty(out.shape, dtype=out.dtype, device=device).transpose(-1, -2)
+                cm.copy_(out)
+                return cm
+        return out
+
+    if col_major:
+        src = tensor_cpu
+        n = src.shape[-1]
+        if not (src.is_pinned() and src.stride(-2) == 1 and src.stride(-1) == n):
+            pin = torch.empty(src.shape, dtype=src.dtype, pin_memory=True).transpose(-1, -2)
+            pin.copy_(src)
+            src = pin
+        dst = torch.empty(src.shape, dtype=src.dtype, device=device).transpose(-1, -2)
+    else:
+        src = tensor_cpu if tensor_cpu.is_pinned() else tensor_cpu.contiguous().pin_memory()
+        dst = torch.empty(src.shape, dtype=src.dtype, device=device)
+
+    cur = torch.cuda.current_stream(device)
+    if stream is None:
+        dst.copy_(src, non_blocking=True)
+        # Ensure pinned host buffer stays alive until H2D finishes when caller drops src.
+        cur.synchronize()
+    else:
+        with torch.cuda.stream(stream):
+            dst.copy_(src, non_blocking=True)
+        cur.wait_stream(stream)
+        dst.record_stream(stream)
+        stream.synchronize()
+    return dst
+
+
+def hinv_chol_cpu_single(
+    H: torch.Tensor,
+    mode: str,
+    out_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Run exact FP64 ``hinv_chol`` on CPU with pinned async D2H/H2D transfers (2-D or 3-D).
+
+    Transfers ``H`` in its input dtype (e.g. FP32 -> half PCIe D2H bandwidth), performs exact FP64
+    Cholesky + triangular solve on CPU, casts to ``out_dtype`` on CPU before flipping, and returns on
+    ``H.device`` with column-major inner stride ``(1, n)``.
+    """
+    orig_dev = H.device
+    if orig_dev.type == "cuda":
+        copy_stream = torch.cuda.Stream(device=orig_dev)
+        H_cpu = copy_to_cpu_pinned(H.detach(), stream=copy_stream)
+    else:
+        copy_stream = None
+        H_cpu = H.detach()
+    if mode == "stock":
+        U_cpu = hinv_stock_fp64(H_cpu, out_dtype=out_dtype)
+    elif mode in ("auto", "fp64"):
+        U_cpu = hinv_onepass_fp64(H_cpu, out_dtype=out_dtype)
+    else:
+        raise ValueError(f"Unhandled mode {mode!r}")
+    del H_cpu
+    if orig_dev.type != "cuda":
+        return U_cpu
+    out = copy_to_gpu_pinned(U_cpu, orig_dev, col_major=True, stream=copy_stream)
+    del U_cpu
+    return out
+
+
+def probe_fp64_cholesky_speed(
+    device: torch.device | str | int | None = None,
+    *,
+    dim: int = _PROBE_DIM,
+) -> dict[str, float | bool]:
+    """Fast (< 50 ms) micro-probe comparing GPU FP64 vs pinned CPU-BLAS FP64 ``hinv_onepass``."""
+    dev = _normalize_cuda_device(device)
+    if dev is None:
+        return {"dim": int(dim), "gpu_ms": 0.0, "cpu_ms": 0.0, "cpu_faster": False}
+    n = int(dim)
+    # Diagonally dominant SPD matrix constructed cleanly on GPU without RNG state perturbation.
+    eye = torch.eye(n, dtype=torch.float32, device=dev)
+    H = eye.mul(2.0)
+    if n > 1:
+        idx = torch.arange(n - 1, device=dev)
+        H[idx, idx + 1] = 0.05
+        H[idx + 1, idx] = 0.05
+
+    # Short warmup on smaller slice to avoid first-call cuSOLVER init skewing the probe.
+    w = min(128, n)
+    _ = hinv_onepass_fp64(H[:w, :w], out_dtype=torch.float32)
+    _ = hinv_chol_cpu_single(H[:w, :w], "fp64", out_dtype=torch.float32)
+    torch.cuda.synchronize(dev)
+
+    t0 = time.perf_counter()
+    _ = hinv_onepass_fp64(H, out_dtype=torch.float32)
+    torch.cuda.synchronize(dev)
+    gpu_ms = (time.perf_counter() - t0) * 1000.0
+
+    t1 = time.perf_counter()
+    _ = hinv_chol_cpu_single(H, "fp64", out_dtype=torch.float32)
+    torch.cuda.synchronize(dev)
+    cpu_ms = (time.perf_counter() - t1) * 1000.0
+
+    return {
+        "dim": n,
+        "gpu_ms": float(gpu_ms),
+        "cpu_ms": float(cpu_ms),
+        "cpu_faster": bool(cpu_ms < gpu_ms),
+    }
+
+
+def _cached_probe(dev: torch.device) -> dict[str, float | bool]:
+    key = (int(dev.index or 0), int(torch.get_num_threads()))
+    with _CACHE_LOCK:
+        hit = _PROBE_CACHE.get(key)
+        if hit is not None:
+            return hit
+    res = probe_fp64_cholesky_speed(dev, dim=_PROBE_DIM)
+    with _CACHE_LOCK:
+        _PROBE_CACHE[key] = res
+    return res
+
+
+def is_low_fp64_gpu(device: torch.device | str | int | None = None) -> bool:
+    """Return True if ``device`` is a 1/64-FP64 consumer/workstation CUDA GPU (False on 1/2-FP64 datacenter/CPU)."""
+    dev = _normalize_cuda_device(device)
+    if dev is None:
+        return False
+    idx = int(dev.index or 0)
+    with _CACHE_LOCK:
+        cached = _LOW_FP64_CACHE.get(idx)
+        if cached is not None:
+            return cached
+    major, minor = torch.cuda.get_device_capability(dev)
+    classified = _classify_compute_capability(major, minor)
+    if classified is None:
+        # Unknown future SM: fall back to fast < 50 ms micro-probe.
+        classified = bool(_cached_probe(dev)["cpu_faster"])
+    with _CACHE_LOCK:
+        _LOW_FP64_CACHE[idx] = classified
+    return classified
+
+
+def should_use_cpu_cholesky(
+    device: torch.device | str | int | None,
+    n: int,
+    batch_size: int = 1,
+    *,
+    cholesky_device: str | None = None,
+    for_async_prefetch: bool = False,
+) -> bool:
+    """Decide whether exact FP64 Cholesky for shape ``[batch_size, n, n]`` should run on CPU-BLAS.
+
+    In ``auto`` mode:
+      - Datacenter 1/2-FP64 GPUs (sm_70/80/90/10x) always stay on GPU.
+      - Consumer/workstation 1/64-FP64 GPUs keep small/MoE Hessians (``n < 4096``) on GPU and
+        route large dense Hessians (``n >= 4096``) to exact FP64 CPU-BLAS (always enabled for
+        ``for_async_prefetch=True`` since background CPU work hides behind concurrent GPU LDLQ,
+        and gated by the cached < 50 ms micro-probe for synchronous calls).
+    """
+    dev = _normalize_cuda_device(device)
+    if dev is None:
+        return False
+    mode = cholesky_device_mode() if cholesky_device is None else cholesky_device.strip().lower()
+    if mode not in CHOLESKY_DEVICES:
+        raise ValueError(f"cholesky_device={mode!r}: expected one of {CHOLESKY_DEVICES}")
+    if mode == "cpu":
+        return True
+    if mode == "gpu":
+        return False
+    # mode == "auto"
+    if not is_low_fp64_gpu(dev):
+        return False
+    if int(n) < _AUTO_CPU_MIN_DIM:
+        return False
+    if for_async_prefetch:
+        return True
+    return bool(_cached_probe(dev)["cpu_faster"])
+
+
+def _choose_cpu_batch_workers(B: int, n: int) -> tuple[int, int]:
+    """Choose ``(workers, threads_per_worker)`` to parallelize batched CPU FP64 Cholesky without oversubscription."""
+    n_cpu = min(_available_cpu_threads(), max(1, int(torch.get_num_threads())))
+    if B <= 1 or n_cpu <= 1:
+        return 1, max(1, int(torch.get_num_threads()))
+    if n <= 1024:
+        tpw = 1
+    elif n <= 2048:
+        tpw = min(2, n_cpu)
+    else:
+        tpw = min(4, n_cpu)
+    workers = min(B, max(1, n_cpu // tpw))
+    tpw = max(1, n_cpu // workers)
+    return workers, tpw
+
+
+def _cpu_hinv_one_ex(
+    H_cpu: torch.Tensor,
+    mode: str,
+    out_dtype: torch.dtype | None,
+    eye_fp64: torch.Tensor | None,
+    *,
+    assume_finite: bool = False,
+) -> tuple[torch.Tensor | None, int, str | None]:
+    """Exact FP64 single-item CPU Cholesky inverse with non-PD / non-finite diagnostics."""
+    if not assume_finite and not bool(torch.isfinite(H_cpu).all()):
+        return None, 0, "input_nonfinite"
+    if mode == "stock":
+        Hd = H_cpu.double()
+        L, info = torch.linalg.cholesky_ex(Hd, check_errors=False)
+        if Hd is not H_cpu:
+            del Hd
+        info_i = int(info.item())
+        if info_i != 0:
+            return None, info_i, "non_pd"
+        Hinv = torch.cholesky_inverse(L)
+        del L
+        U, info2 = torch.linalg.cholesky_ex(Hinv, upper=True, check_errors=False)
+        del Hinv
+        info2_i = int(info2.item())
+        if info2_i != 0:
+            return None, info2_i, "non_pd"
+        if out_dtype is not None and U.dtype != out_dtype:
+            U = U.to(dtype=out_dtype)
+    elif mode in ("auto", "fp64"):
+        Hrev = H_cpu.flip(-2, -1) if H_cpu.dtype == torch.float64 else H_cpu.flip(-2, -1).double()
+        Lrev, info = torch.linalg.cholesky_ex(Hrev, check_errors=False)
+        del Hrev
+        info_i = int(info.item())
+        if info_i != 0:
+            return None, info_i, "non_pd"
+        eye = eye_fp64 if eye_fp64 is not None else torch.eye(Lrev.shape[-1], dtype=torch.float64)
+        Urev = torch.linalg.solve_triangular(Lrev, eye, upper=False)
+        del Lrev
+        if out_dtype is not None and out_dtype != torch.float64:
+            U = Urev.to(dtype=out_dtype).flip(-2, -1)
+        else:
+            U = Urev.flip(-2, -1)
+        del Urev
+    else:
+        raise ValueError(f"Unhandled mode {mode!r}")
+    if not bool(torch.isfinite(U).all()):
+        return None, 0, "output_nonfinite"
+    return U, 0, None
+
+
+def hinv_chol_batch_cpu_overlapped(
+    Hs: torch.Tensor,
+    labels: Sequence[str],
+    mode: str,
+    out_dtype: torch.dtype | None,
+    *,
+    err_cls: type[Exception] = RuntimeError,
+    assume_finite: bool = False,
+) -> torch.Tensor:
+    """Overlapped 3-stage pinned D2H -> parallel CPU-BLAS FP64 Cholesky -> pinned async H2D pipeline.
+
+    Preserves exact FP64 math, exact per-item error reporting via ``err_cls``, and column-major inner
+    stride ``(1, n)`` on the returned CUDA tensor.
+    """
+    B, n, _ = Hs.shape
+    dev = Hs.device
+    res_dtype = out_dtype if out_dtype is not None else torch.float64
+    if B == 0:
+        return torch.empty((0, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
+
+    is_cuda = dev.type == "cuda"
+    workers, tpw = _choose_cpu_batch_workers(B, n)
+    # Chunk size balances D2H/CPU/H2D overlap without inflating event overhead.
+    chunk = max(1, min(B, workers))
+
+    if is_cuda:
+        d2h_stream = torch.cuda.Stream(device=dev)
+        h2d_stream = torch.cuda.Stream(device=dev)
+        cur_stream = torch.cuda.current_stream(dev)
+        d2h_stream.wait_stream(cur_stream)
+        h_pin = torch.empty((B, n, n), dtype=Hs.dtype, pin_memory=True)
+        u_pin = torch.empty((B, n, n), dtype=res_dtype, pin_memory=True).transpose(-1, -2)
+        out = torch.empty((B, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
+
+        # Stage 1: enqueue chunked async D2H transfers with per-chunk completion events.
+        d2h_events: list[tuple[int, int, torch.cuda.Event]] = []
+        with torch.cuda.stream(d2h_stream):
+            for s0 in range(0, B, chunk):
+                s1 = min(B, s0 + chunk)
+                h_pin[s0:s1].copy_(Hs[s0:s1], non_blocking=True)
+                ev = torch.cuda.Event()
+                ev.record(d2h_stream)
+                d2h_events.append((s0, s1, ev))
+        Hs.record_stream(d2h_stream)
+    else:
+        d2h_stream = None
+        h2d_stream = None
+        h_pin = Hs.detach()
+        u_pin = torch.empty((B, n, n), dtype=res_dtype).transpose(-1, -2)
+        out = u_pin
+        d2h_events = [(s0, min(B, s0 + chunk), None) for s0 in range(0, B, chunk)]
+
+    eye_fp64 = torch.eye(n, dtype=torch.float64) if mode in ("auto", "fp64") else None
+    err_lock = threading.Lock()
+    first_err: list[tuple[int, str, int]] = []  # (idx, kind, info)
+
+    def _run_item(i: int) -> None:
+        if first_err:
+            return
+        H_i = h_pin[i]
+        U_i, info_i, kind = _cpu_hinv_one_ex(H_i, mode, out_dtype, eye_fp64, assume_finite=assume_finite)
+        if kind is not None:
+            with err_lock:
+                first_err.append((i, kind, info_i))
+            return
+        assert U_i is not None
+        u_pin[i].copy_(U_i)
+
+    global _ACTIVE_THREAD_OVERRIDES, _SAVED_NUM_THREADS
+    entered_override = False
+    try:
+        if workers > 1:
+            with _THREADS_LOCK:
+                if _ACTIVE_THREAD_OVERRIDES == 0:
+                    _SAVED_NUM_THREADS = torch.get_num_threads()
+                    if _SAVED_NUM_THREADS != tpw:
+                        torch.set_num_threads(tpw)
+                _ACTIVE_THREAD_OVERRIDES += 1
+                entered_override = True
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for s0, s1, ev in d2h_events:
+                    if ev is not None:
+                        ev.synchronize()
+                    futs = [pool.submit(_run_item, i) for i in range(s0, s1)]
+                    for f in futs:
+                        f.result()
+                    if first_err:
+                        break
+                    # Stage 3: full-duplex async H2D on h2d_stream while d2h_stream/CPU process later chunks.
+                    if is_cuda and h2d_stream is not None:
+                        with torch.cuda.stream(h2d_stream):
+                            out[s0:s1].copy_(u_pin[s0:s1], non_blocking=True)
+        else:
+            for s0, s1, ev in d2h_events:
+                if ev is not None:
+                    ev.synchronize()
+                for i in range(s0, s1):
+                    _run_item(i)
+                    if first_err:
+                        break
+                if first_err:
+                    break
+                if is_cuda and h2d_stream is not None:
+                    with torch.cuda.stream(h2d_stream):
+                        out[s0:s1].copy_(u_pin[s0:s1], non_blocking=True)
+    finally:
+        if entered_override:
+            with _THREADS_LOCK:
+                _ACTIVE_THREAD_OVERRIDES -= 1
+                if _ACTIVE_THREAD_OVERRIDES == 0 and _SAVED_NUM_THREADS is not None:
+                    if torch.get_num_threads() != _SAVED_NUM_THREADS:
+                        torch.set_num_threads(_SAVED_NUM_THREADS)
+                    _SAVED_NUM_THREADS = None
+        # Always drain DMA streams before pinned host buffers go out of scope.
+        if is_cuda:
+            if d2h_stream is not None:
+                d2h_stream.synchronize()
+            if h2d_stream is not None:
+                h2d_stream.synchronize()
+                torch.cuda.current_stream(dev).wait_stream(h2d_stream)
+                out.record_stream(h2d_stream)
+
+    if first_err:
+        first_err.sort(key=lambda x: x[0])
+        bad_idx, kind, info_i = first_err[0]
+        lbl = labels[bad_idx]
+        if kind == "input_nonfinite":
+            raise err_cls(f"{lbl}: Hessian contains NaN or Inf before Cholesky")
+        if kind == "non_pd":
+            raise err_cls(
+                f"{lbl} is not positive definite after the stated damping (no silent retry; raise the "
+                f"damping explicitly or check the statistics): leading minor of order {info_i} is not positive definite"
+            )
+        raise err_cls(f"{lbl}: Cholesky inverse factor U contains NaN or Inf")
+
+    return out
+
+
+class CholeskyPrefetcher:
+    """Overlaps background CPU-BLAS exact FP64 Cholesky work with concurrent GPU execution.
+
+    Example::
+        with CholeskyPrefetcher() as pf:
+            pf.submit("next_h", fn, H_gpu)
+            # ... GPU executes current LDLQ / encoding ...
+            U_gpu = pf.get("next_h")
+    """
+
+    def __init__(self, max_workers: int = 1) -> None:
+        self._pool = ThreadPoolExecutor(max_workers=max(1, int(max_workers)), thread_name_prefix="fitq-chol-pf")
+        self._futs: dict[Any, Future] = {}
+
+    def submit(self, key: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> None:
+        if key in self._futs:
+            raise ValueError(f"CholeskyPrefetcher: duplicate key {key!r}")
+        self._futs[key] = self._pool.submit(fn, *args, **kwargs)
+
+    def get(self, key: Any) -> Any:
+        fut = self._futs.pop(key)
+        return fut.result()
+
+    def close(self) -> None:
+        self._futs.clear()
+        self._pool.shutdown(wait=True)
+
+    def __enter__(self) -> CholeskyPrefetcher:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()

@@ -20,8 +20,15 @@ from dataclasses import dataclass, field, replace
 
 import torch
 
+from fitq.convert.cholesky import (
+    CholeskyPrefetcher,
+    copy_to_cpu_pinned,
+    copy_to_gpu_pinned,
+    should_use_cpu_cholesky,
+)
 from fitq.convert.rounding import (
     HessianError,
+    _cuda_avail_bytes,
     _cuda_batch_chunk_size,
     _prepare_hessians_batch_fp64,
     hinv_chol,
@@ -29,6 +36,7 @@ from fitq.convert.rounding import (
     is_oom_error,
     ldlq,
     ldlq_multi,
+    precompute_ldlq,
     prepare_hessian,
 )
 
@@ -56,20 +64,24 @@ def prepare_hout(Ho: torch.Tensor, damp_out: float) -> torch.Tensor:
     """Dense output factor: symmetrised, dead outputs (diag <= 0) decoupled, normalised to mean diagonal 1 over
     LIVE outputs FIRST (matching prepare_hessian so dead channels never wash out small live Fisher entries), then
     dead diagonals set to 1.0, plus damp_out * I (fp64)."""
-    if not bool(torch.isfinite(Ho).all()):
-        raise HessianError("prepare_hout: output Hessian contains NaN or Inf")
     Ho = Ho.to(dtype=torch.float64, copy=True)
+    in_fin = torch.isfinite(Ho).all()
     Ho = (Ho + Ho.T).mul_(0.5)
-    dead = torch.diagonal(Ho) <= 0
-    live = ~dead
-    if bool(dead.any()):
+    diag = torch.diagonal(Ho)
+    dead = diag <= 0
+    fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
+    if not fin_ok:
+        raise HessianError("prepare_hout: output Hessian contains NaN or Inf")
+    if has_dead:
         Ho[dead, :] = 0.0
         Ho[:, dead] = 0.0
-    if bool(live.any()):
-        Ho /= torch.diagonal(Ho)[live].mean()
-    if bool(dead.any()):
+        live = ~dead
+        if bool(live.any()):
+            Ho /= diag[live].mean()
         Ho[dead, dead] = 1.0
-    Ho.diagonal().add_(damp_out)
+    elif diag.numel() > 0:
+        Ho /= diag.contiguous().mean()
+    diag.add_(damp_out)
     if not bool(torch.isfinite(Ho).all()):
         raise HessianError("prepare_hout: prepared output Hessian is non-finite")
     return Ho
@@ -79,17 +91,24 @@ def prepare_hout_blocks(Hb: torch.Tensor, damp_out: float) -> torch.Tensor:
     """Block-diagonal output statistics Hb [nb, b, b] of one matrix (routed experts: 128-row blocks): symmetrised,
     dead outputs decoupled, normalised to mean diagonal 1 over LIVE outputs FIRST, then dead diagonals set to 1.0,
     plus damp_out * I (fp64)."""
-    if not bool(torch.isfinite(Hb).all()):
-        raise HessianError("prepare_hout_blocks: output Hessian blocks contain NaN or Inf")
-    H = 0.5 * (Hb.double() + Hb.double().transpose(-1, -2))
+    Hb64 = Hb.double()
+    in_fin = torch.isfinite(Hb64).all()
+    H = (Hb64 + Hb64.transpose(-1, -2)).mul_(0.5)
+    del Hb64
     dg = torch.diagonal(H, dim1=-2, dim2=-1)                      # [nb, b]
     dead = dg <= 0
-    live = ~dead
-    keep = live.double()
-    H = H * keep.unsqueeze(-1) * keep.unsqueeze(-2)
-    if bool(live.any()):
-        H = H / dg[live].mean()
-    H = H + torch.diag_embed(dead.double())
+    fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
+    if not fin_ok:
+        raise HessianError("prepare_hout_blocks: output Hessian blocks contain NaN or Inf")
+    if has_dead:
+        live = ~dead
+        keep = live.double()
+        H = H * keep.unsqueeze(-1) * keep.unsqueeze(-2)
+        if bool(live.any()):
+            H = H / dg[live].mean()
+        H = H + torch.diag_embed(dead.double())
+    elif dg.numel() > 0:
+        H = H / dg.contiguous().mean()
     out = H + damp_out * torch.eye(H.shape[-1], dtype=H.dtype, device=H.device)
     if not bool(torch.isfinite(out).all()):
         raise HessianError("prepare_hout_blocks: prepared output Hessian blocks are non-finite")
@@ -122,30 +141,33 @@ def precompute_twosided_in(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Precompute shared input-side two-sided LDLQ factors ``(dead, Ui, Uibinv_rev, Ui3_rev)`` once for an input
     Hessian ``H`` shared across multiple two-sided projections (0-bit identical to per-job ``_Job.__init__``)."""
-    if not bool(torch.isfinite(H).all()):
-        raise HessianError(f"{what}: input Hessian contains NaN or Inf")
     Hc = H.to(dtype=torch.float64, copy=True)
+    in_fin = torch.isfinite(Hc).all()
     Hc = (Hc + Hc.T).mul_(0.5)
-    dead = torch.diagonal(Hc) <= 0
-    live = ~dead
-    if bool(dead.any()):
+    diag = torch.diagonal(Hc)
+    dead = diag <= 0
+    fin_ok, has_dead = torch.stack([in_fin, dead.any()]).tolist()
+    if not fin_ok:
+        raise HessianError(f"{what}: input Hessian contains NaN or Inf")
+    if has_dead:
         Hc[dead, :] = 0.0
         Hc[:, dead] = 0.0
-    mean_live = torch.diagonal(Hc)[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
-    Hc.diagonal().add_(damp * mean_live)
-    if bool(dead.any()):
+        live = ~dead
+        mean_live = diag[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
+    else:
+        mean_live = diag.contiguous().mean() if diag.numel() > 0 else torch.tensor(1.0, dtype=Hc.dtype, device=Hc.device)
+    diag.add_(damp * mean_live)
+    if has_dead:
         Hc[dead, dead] = 1.0
     if not bool(torch.isfinite(Hc).all()):
         raise HessianError(f"{what}: damped Hessian is non-finite")
-    Ui64 = hinv_chol(Hc, f"{what}: input Hessian")
+    Ui = hinv_chol(Hc, f"{what}: input Hessian", out_dtype=torch.float32, _assume_finite=True)
     del Hc
-    Ui = Ui64.float()
-    del Ui64
     n = int(Ui.shape[0])
     if n % d != 0:
         raise ValueError(f"{what}: input width {n} is not divisible by block_cols {d}")
     Uibinv = _diag_block_inv(Ui, d)
-    if not (torch.isfinite(Ui).all() and torch.isfinite(Uibinv).all()):
+    if not torch.isfinite(Uibinv).all():
         raise ValueError(f"{what}: non-finite two-sided input Hessian factor")
     Uibinv_rev = Uibinv.flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
     del Uibinv
@@ -159,7 +181,7 @@ def _precompute_twosided_in_chunk_try(
     """Run batched two-sided input prep + Cholesky + block inversion for one memory-bounded chunk."""
     B = len(Hs)
     Hc, dead = _prepare_hessians_batch_fp64(Hs, damp, labels)
-    Us = hinv_chol_batch(Hc, [f"{w}: input Hessian" for w in labels], out_dtype=torch.float32)
+    Us = hinv_chol_batch(Hc, [f"{w}: input Hessian" for w in labels], out_dtype=torch.float32, _assume_finite=True)
     del Hc
     n = int(Us.shape[1])
     if n % d != 0:
@@ -169,9 +191,9 @@ def _precompute_twosided_in_chunk_try(
     eye_d = torch.eye(d, device=Us.device, dtype=Us.dtype).expand(B, nb, d, d).contiguous()
     Uibinv_all = torch.linalg.solve_triangular(Ub, eye_d, upper=True)
     del Ub, eye_d
-    if not (bool(torch.isfinite(Us).all()) and bool(torch.isfinite(Uibinv_all).all())):
+    if not bool(torch.isfinite(Uibinv_all).all()):
         for i in range(B):
-            if not (bool(torch.isfinite(Us[i]).all()) and bool(torch.isfinite(Uibinv_all[i]).all())):
+            if not bool(torch.isfinite(Uibinv_all[i]).all()):
                 raise ValueError(f"{labels[i]}: non-finite two-sided input Hessian factor")
     out = []
     for i in range(B):
@@ -262,7 +284,7 @@ class _Job:
             Ui = Ui.to(device=W.device, dtype=torch.float32)
         else:
             Hd, W = prepare_hessian(H, W, damp)
-            Ui = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32)
+            Ui = hinv_chol(Hd, f"{what}: input Hessian", out_dtype=torch.float32, _assume_finite=True)
             del Hd
         self.blk_size: int | None = None
         if Hop.dim() == 3:
@@ -947,8 +969,7 @@ def _batch_precompute_ldlq2_multi(
             out_bytes = len(entries) * nb_o * blk_o * blk_o * 4
             # Effective per-entry FP64 budget is nb_o blocks of size blk_o x blk_o
             mat_b = max(1, nb_o * blk_o * blk_o * 8)
-            from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
-            avail_b = _cap_mem_get_info(dev_o)[0]
+            avail_b = _cuda_avail_bytes(dev_o)
             usable = max(0, int(0.65 * avail_b) - out_bytes)
             chunk_b = max(1, min(len(entries), usable // max(1, int(4.5 * mat_b))))
             for s0 in range(0, len(entries), chunk_b):
@@ -1211,21 +1232,62 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
     by_code: dict = {}
     for it in two:
         by_code.setdefault(_quantizer_group_key(it.q), []).append(it)
+    parts = list(by_code.values())
+    prefetcher: CholeskyPrefetcher | None = None
+    prefetched_hids: set[int] = set()
+
+    def _submit_prefetch_for_part(next_part: list[Item]) -> None:
+        nonlocal prefetcher
+        for nit in next_part:
+            if nit.precomputed_in is not None:
+                continue
+            nhid = id(nit.H)
+            if nhid in pre_in_cache or nhid in prefetched_hids:
+                continue
+            d_n = getattr(nit.q, "block_cols", 16)
+            if (
+                d_n == 16
+                and nit.H.device.type == "cuda"
+                and nit.H.dim() == 2
+                and nit.H.shape[0] % d_n == 0
+                and should_use_cpu_cholesky(nit.H.device, int(nit.H.shape[0]), for_async_prefetch=True)
+            ):
+                if prefetcher is None:
+                    prefetcher = CholeskyPrefetcher(max_workers=1)
+                h_cpu = copy_to_cpu_pinned(nit.H.detach())
+                prefetcher.submit(nhid, precompute_twosided_in, h_cpu, damp, d_n, nit.name)
+                prefetched_hids.add(nhid)
+
     try:
-        for part in by_code.values():
+        for pi, part in enumerate(parts):
             t0 = time.time()
             specs = []
             for it in part:
                 pin = it.precomputed_in
                 if pin is None:
                     hid = id(it.H)
-                    if h_counts.get(hid, 0) >= 2:
-                        if hid not in pre_in_cache:
-                            d_it = getattr(it.q, "block_cols", 16)
-                            if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
-                                pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
+                    if hid in pre_in_cache:
+                        pin = pre_in_cache[hid]
+                    elif hid in prefetched_hids and prefetcher is not None:
+                        dead_c, ui_c, uib_c, _ui3_c = prefetcher.get(hid)
+                        prefetched_hids.discard(hid)
+                        dev_h = it.H.device
+                        ui_d = copy_to_gpu_pinned(ui_c, dev_h, col_major=True)
+                        d_i = getattr(it.q, "block_cols", 16)
+                        nb_i = int(ui_d.shape[0]) // d_i
+                        uib_d = copy_to_gpu_pinned(uib_c, dev_h, col_major=True)
+                        ui3_d = ui_d.view(nb_i, d_i, int(ui_d.shape[0])).flip(0).transpose(-1, -2).contiguous().transpose(-1, -2)
+                        pin = (dead_c.to(dev_h), ui_d, uib_d, ui3_d)
+                        if h_counts.get(hid, 0) >= 2:
+                            pre_in_cache[hid] = pin
+                    elif h_counts.get(hid, 0) >= 2:
+                        d_it = getattr(it.q, "block_cols", 16)
+                        if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
+                            pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
                         pin = pre_in_cache.get(hid)
                 specs.append((it.W, it.H, it.Hop, it.q, it.name, pin))
+            if pi + 1 < len(parts):
+                _submit_prefetch_for_part(parts[pi + 1])
             res = ldlq2_multi(specs, damp=damp)
             dt = time.time() - t0
             ntot = sum(it.W.numel() for it in part)
@@ -1236,6 +1298,8 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                 it.Hop = None
                 out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
     finally:
+        if prefetcher is not None:
+            prefetcher.close()
         pre_in_cache.clear()
     units: list[list[Item]] = []
     for it in one:
@@ -1267,55 +1331,96 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
         else:
             batches.append([u])
     res: dict[str, Result] = {}
-    for b in batches:
-        t0 = time.time()
-        jobs, caps, job_inplace = [], [], []
-        for u in b:
-            if len(u) == 1:
-                W = u[0].W
-                can_inplace = bool(u[0].consume_w)
+    one_prefetcher: CholeskyPrefetcher | None = None
+    one_prefetched: set[int] = set()
+
+    def _submit_one_prefetch(next_idx: int) -> None:
+        nonlocal one_prefetcher
+        if next_idx >= len(batches) or next_idx in one_prefetched:
+            return
+        nb_next = batches[next_idx]
+        if len(nb_next) != 1:
+            return
+        u0 = nb_next[0][0]
+        H_next = u0.H
+        d_next = getattr(u0.q, "block_cols", 1)
+        if (
+            H_next.device.type == "cuda"
+            and H_next.dim() == 2
+            and H_next.shape[0] == H_next.shape[1]
+            and H_next.shape[0] % d_next == 0
+            and should_use_cpu_cholesky(H_next.device, int(H_next.shape[0]), for_async_prefetch=True)
+        ):
+            if one_prefetcher is None:
+                one_prefetcher = CholeskyPrefetcher(max_workers=1)
+            h_cpu = copy_to_cpu_pinned(H_next.detach())
+            lbl = "+".join(it.name for it in nb_next[0])
+            one_prefetcher.submit(next_idx, precompute_ldlq, h_cpu, damp, d_next, lbl)
+            one_prefetched.add(next_idx)
+
+    try:
+        for bi, b in enumerate(batches):
+            t0 = time.time()
+            jobs, caps, job_inplace = [], [], []
+            for u in b:
+                if len(u) == 1:
+                    W = u[0].W
+                    can_inplace = bool(u[0].consume_w)
+                else:
+                    W = torch.cat([it.W for it in u])
+                    can_inplace = True
+                caps.append(_Capture(u[0].q, *W.shape))
+                jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+                job_inplace.append(can_inplace)
+            # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
+            if len(jobs) > 1:
+                ptr_counts: dict[int, int] = {}
+                for jW, _, _, _ in jobs:
+                    p = jW.data_ptr()
+                    ptr_counts[p] = ptr_counts.get(p, 0) + 1
+                job_inplace = [
+                    flag and ptr_counts.get(jW.data_ptr(), 0) == 1
+                    for flag, (jW, _, _, _) in zip(job_inplace, jobs)
+                ]
+            pre_one = None
+            if len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
+                dead_c, u_c, ubinv_c = one_prefetcher.get(bi)
+                one_prefetched.discard(bi)
+                dev_h = jobs[0][1].device
+                u_d = copy_to_gpu_pinned(u_c, dev_h, col_major=True)
+                ubinv_d = None if ubinv_c is None else copy_to_gpu_pinned(ubinv_c, dev_h, col_major=False)
+                pre_one = (dead_c.to(dev_h), u_d, ubinv_d)
+            if bi + 1 < len(batches):
+                _submit_one_prefetch(bi + 1)
+            if len(jobs) == 1:
+                W, H, q, what = jobs[0]
+                Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=pre_one, inplace=job_inplace[0])]
             else:
-                W = torch.cat([it.W for it in u])
-                can_inplace = True
-            caps.append(_Capture(u[0].q, *W.shape))
-            jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
-            job_inplace.append(can_inplace)
-        # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
-        if len(jobs) > 1:
-            ptr_counts: dict[int, int] = {}
-            for jW, _, _, _ in jobs:
-                p = jW.data_ptr()
-                ptr_counts[p] = ptr_counts.get(p, 0) + 1
-            job_inplace = [
-                flag and ptr_counts.get(jW.data_ptr(), 0) == 1
-                for flag, (jW, _, _, _) in zip(job_inplace, jobs)
-            ]
-        if len(jobs) == 1:
-            W, H, q, what = jobs[0]
-            Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, inplace=job_inplace[0])]
-        else:
-            cls = type(jobs[0][2])
-            cap_of = {id(c.q): c for c in caps}
+                cls = type(jobs[0][2])
+                cap_of = {id(c.q): c for c in caps}
 
-            def quantize_many(qs, wbs, cols):
-                outs = cls.quantize_many(qs, wbs, cols)
-                for q, wb, col in zip(qs, wbs, cols):
-                    cap_of[id(q)].record(wb, col)
-                return outs
+                def quantize_many(qs, wbs, cols):
+                    outs = cls.quantize_many(qs, wbs, cols)
+                    for q, wb, col in zip(qs, wbs, cols):
+                        cap_of[id(q)].record(wb, col)
+                    return outs
 
-            Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
-        dt = time.time() - t0
-        ntot = sum(j[0].numel() for j in jobs)
-        for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
-            m, n = W.shape
-            s_all = _row_scales(q, m)
-            r0 = 0
-            for it in u:
-                mi = it.W.shape[0]
-                res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
-                                      states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
-                                      u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
-                r0 += mi
+                Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+            dt = time.time() - t0
+            ntot = sum(j[0].numel() for j in jobs)
+            for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
+                m, n = W.shape
+                s_all = _row_scales(q, m)
+                r0 = 0
+                for it in u:
+                    mi = it.W.shape[0]
+                    res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
+                                          states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                                          u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
+                    r0 += mi
+    finally:
+        if one_prefetcher is not None:
+            one_prefetcher.close()
     for u in units:   # the items' order (callers write records in it)
         for it in u:
             out[it.name] = res[it.name]
