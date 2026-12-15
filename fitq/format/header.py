@@ -968,6 +968,7 @@ def rht_from_signs(n: int, block: int, neg: torch.Tensor | None, device) -> RHT:
     r = RHT.__new__(RHT)
     r.n, r.b = n, block
     r.signs = (torch.ones(n) if neg is None else 1.0 - 2.0 * neg.float()).to(device=device, dtype=torch.float32)
+    r._signs_cache = {}
     return r
 
 

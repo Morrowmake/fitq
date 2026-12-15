@@ -241,17 +241,25 @@ class RHT:
 
     def to(self, device):
         self.signs = self.signs.to(device)
-        self._signs_cache.clear()
+        cache = getattr(self, "_signs_cache", None)
+        if cache is not None:
+            cache.clear()
+        else:
+            self._signs_cache = {}
         return self
 
     def _signs_for(self, x: torch.Tensor) -> torch.Tensor:
         if self.signs.dtype == x.dtype and self.signs.device == x.device:
             return self.signs
+        cache = getattr(self, "_signs_cache", None)
+        if cache is None:
+            cache = {}
+            self._signs_cache = cache
         key = (x.device, x.dtype)
-        s = self._signs_cache.get(key)
+        s = cache.get(key)
         if s is None:
             s = self.signs.to(device=x.device, dtype=x.dtype)
-            self._signs_cache[key] = s
+            cache[key] = s
         return s
 
     def _had(self, x: torch.Tensor) -> torch.Tensor:
