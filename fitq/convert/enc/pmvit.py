@@ -409,7 +409,7 @@ class PMCode:
         starts = int(starts)
         if starts not in (1, 2, 4):
             raise ValueError(f"{name}: starts must be 1, 2, or 4, got {starts!r}")
-        # FITQ 2.0-dev unified u8 trellis (mode 9): all 14 fq0p5..fq6 codes route uniformly through
+        # FITQ 2.0-dev unified u8 trellis (mode 9): all 15 fq0p5..fq6 codes route uniformly through
         # the fused family encoders (fitq2_v16/v8/v4_fused, or reference fitq2_enc when kernel='generic'),
         # ensuring faster encoding than pmsplit and strict per-tile non-regression across starts in {1, 2, 4}.
         if hasattr(spec, "FITQ2") and rate in spec.FITQ2:

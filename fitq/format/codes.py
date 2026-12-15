@@ -52,6 +52,7 @@ CODES_20 = {
     "fq4": dict(bits=4, rate=4.0, kind="pm", ends=("constrained",), role="2.0-dev"),
     "fq4p5": dict(bits=4.5, rate=4.5, kind="pm", ends=("constrained",), role="2.0-dev"),
     "fq5": dict(bits=5, rate=5.0, kind="pm", ends=("constrained",), role="2.0-dev"),
+    "fq5p5": dict(bits=5.5, rate=5.5, kind="pm", ends=("constrained",), role="2.0-dev"),
     "fq6": dict(bits=6, rate=6.0, kind="pm", ends=("constrained",), role="2.0-dev"),
 }
 CODES = CODES_10
@@ -61,11 +62,11 @@ ALL_CODES = {**CODES_10, **CODES_20}
 DEFAULT_CODE = {2: "t2", 2.5: "t2p5", 3: "t3", 3.5: "t3p5", 4: "t4", 5: "t5", 6: "t6"}
 DEFAULT_CODE_20 = {
     0.5: "fq0p5", 0.75: "fq0p75", 1: "fq1", 1.25: "fq1p25", 1.5: "fq1p5", 1.75: "fq1p75",
-    2: "fq2", 2.5: "fq2p5", 3: "fq3", 3.5: "fq3p5", 4: "fq4", 4.5: "fq4p5", 5: "fq5", 6: "fq6",
+    2: "fq2", 2.5: "fq2p5", 3: "fq3", 3.5: "fq3p5", 4: "fq4", 4.5: "fq4p5", 5: "fq5", 5.5: "fq5p5", 6: "fq6",
 }
 DEFAULT_CODES = {"1.0": DEFAULT_CODE, "2.0-dev": DEFAULT_CODE_20}
 VALID_BITS = (2, 2.5, 3, 3.5, 4, 5, 6)
-VALID_BITS_20 = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 6)
+VALID_BITS_20 = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)
 
 # Asymmetric per-code effort table ("Arm C-constrained") used under --quality max / --effort 2x:
 #   - Low-bit SyAv codes receive high search effort where it lowers KL (t2=2048, t2p5=1024, t3=512 constrained).
@@ -95,6 +96,7 @@ ASYM_MAX_EFFORT: dict[str, str] = {
     "fq4": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
     "fq4p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
     "fq5": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
+    "fq5p5": "1x",   # keep=1024 dense; routed experts capped by --moe-keep (512)
     "fq6": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
 }
 

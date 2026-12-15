@@ -123,7 +123,7 @@ def test_code_table_effort_completeness_dense_and_routed():
     expected_codes = ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6")
     assert tuple(FITQ10_NEW_CODES) == expected_codes
     assert set(ASYM_MAX_EFFORT.keys()) == set(expected_codes) | set(CODES_20.keys())
-    assert MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq6"})
+    assert MOE_KEEP_CODES == frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"})
 
     for code in expected_codes:
         eff_2x = resolve_effort(code, "2x")

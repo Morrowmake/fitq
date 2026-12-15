@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ 2.0-dev Milestone 1 test suite: all 14 fq0p5..fq6 codes, FP32 linear scales,
+"""FITQ 2.0-dev Milestone 1 test suite: all 15 fq0p5..fq6 codes, FP32 linear scales,
 required_features hard-refusal, cyclic multi-start non-regression, and planted-fault RED checks."""
 from __future__ import annotations
 
@@ -48,13 +48,14 @@ def _base_meta_20(*, required_features: list[str] | None = None, optional_extens
 
 
 def test_fq_registry_and_snapshot_isolation():
-    assert len(CODES_20) == 14
+    assert len(CODES_20) == 15
     assert set(DEFAULT_CODE_20.values()) == set(CODES_20.keys())
     assert tuple(DEFAULT_CODE_20.keys()) == VALID_BITS_20
     # FITQ 1.0 refuses fq* codes and sub-2-bit widths
     with pytest.raises(ValueError):
         parse_bits("1.5", snapshot="1.0")
     assert parse_bits("1.5", snapshot="2.0-dev") == 1.5
+    assert parse_bits("5.5", snapshot="2.0-dev") == 5.5
     assert parse_bits("1.0", snapshot="2.0-dev") == 1
     with pytest.raises(ValueError):
         CodeChoice("fq4", snapshot="1.0")
@@ -165,8 +166,8 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required for FITQ 2.0-dev encoder tests")
 @pytest.mark.parametrize("code_name", ALL_FQ_CODES)
-def test_all_14_fq_codes_gpu_encode_decode_container_roundtrip(code_name: str, tmp_path: Path):
-    """Every one of the 14 fq0p5..fq6 codes:
+def test_all_15_fq_codes_gpu_encode_decode_container_roundtrip(code_name: str, tmp_path: Path):
+    """Every one of the 15 fq0p5..fq6 codes:
     1. Encodes on CUDA -> valid tail-biting states.
     2. GPU decode matches pure-torch CPU qbytes_ref bit-for-bit (0 mismatches).
     3. Full Writer -> fitq_read round-trip with FP32 s_row matches exact dequantized weights bit-for-bit.
@@ -244,7 +245,7 @@ def test_all_14_fq_codes_gpu_encode_decode_container_roundtrip(code_name: str, t
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
-@pytest.mark.parametrize("code_name", ("fq0p5", "fq1", "fq2", "fq3", "fq4", "fq6"))
+@pytest.mark.parametrize("code_name", ("fq0p5", "fq1", "fq2", "fq3", "fq4", "fq5p5", "fq6"))
 def test_cyclic_multistart_non_regression_and_nan_refusal(code_name: str):
     """starts=4 must produce <= starts=1 exact MSE on every tile, valid tail-biting, and NaN targets must fail."""
     from fitq.convert.enc.pmvit import KernelStatusError
@@ -384,8 +385,8 @@ def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 @pytest.mark.parametrize("code_name", ALL_FQ_CODES)
-def test_all_14_fq_fused_matches_reference_bit_exact(code_name: str):
-    """Fused family CUDA encoders (V16/V8/V4) MUST match reference fitq2_enc bit-for-bit across all 14 codes."""
+def test_all_15_fq_fused_matches_reference_bit_exact(code_name: str):
+    """Fused family CUDA encoders (V16/V8/V4) MUST match reference fitq2_enc bit-for-bit across all 15 codes."""
     from fitq.convert.enc.pmvit import KernelStatusError
 
     torch.manual_seed(20261215)

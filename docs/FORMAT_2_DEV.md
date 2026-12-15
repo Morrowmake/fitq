@@ -19,9 +19,9 @@ Container version `2` bumps the 4-byte little-endian prefix version (`bytes[4:8]
 
 ---
 
-## 2. Unified 14-Code `fq` Ladder (`0.50–6.00 bpw` + `plain8`)
+## 2. Unified 15-Code `fq` Ladder (`0.50–6.00 bpw` + `plain8`)
 
-All 14 trellis codes share the frozen FITQ 32-bit hash constant tables:
+All 15 trellis codes share the frozen FITQ 32-bit hash constant tables:
 - `K0 = (0xA4B0A0D3, 0x56A38BFB, 0x67BC822D, 0xED744423)`
 - `K1 = (0xCA260199, 0xE0A3BAE7, 0x30541CA5, 0x6764AA37)`
 
@@ -43,8 +43,9 @@ w_tilde = ((fp32(q) - fp32(centre)) * fp32(unit)) * fp32(s_row)
 | `fq3` | 3.00 | `Q2+1f` | 4 | 32 | 8 | 1 | 1 | 8 | 24 | `0..38` | `19.0` | `0.14904827` (`0x3E18A01C`) | 1024 |
 | `fq3p5` | 3.50 | `Q2+2f` | 4 | 24 | 6 | 2 | 1 | 4 | 28 | `0..42` | `21.0` | `0.14546478` (`0x3E14F4B8`) | 1024 |
 | `fq4` | 4.00 | `Q3+2f` | 4 | 32 | 8 | 2 | 1 | 4 | 32 | `0..57` | `28.5` | `0.12019884` (`0x3DF62ACF`) | 1024 |
-| `fq4p5` | 4.50 | `Q3+2f` | 4 | 32 | 10 | 2 | 1 | 4 | 36 | `0..57` | `28.5` | `0.12894057` (`0x3E0408FF`) | 1024 |
+| `fq4p5` | 4.50 | `Q3+2f` | 4 | 32 | 10 | 2 | 1 | 4 | 36 | `0..57` | `28.5` | `0.12347699` (`0x3DFCE181`) | 1024 |
 | `fq5` | 5.00 | `Q3+3f` | 4 | 32 | 8 | 3 | 4 | 7 | 40 | `0..229` | `114.5` | `0.03301749` (`0x3D073D59`) | 1024 |
+| `fq5p5` | 5.50 | `Q3+4f` | 4 | 24 | 6 | 4 | 3 | 4 | 44 | `0..195` | `97.5` | `0.03854005` (`0x3D1DDC2B`) | 1024 |
 | `fq6` | 6.00 | `Q4+4f` | 4 | 32 | 8 | 4 | 3 | 4 | 48 | `0..240` | `120.0` | `0.03549775` (`0x3D116618`) | 1024 |
 
 `fq3p5`, `fq4`, and `fq5` have bit-identical math and tile layouts to FITQ 1.0 `t3p5`, `t4`, and `t5`.
@@ -64,7 +65,7 @@ For each quad `q in 0 .. (V / 4) - 1`, compute the 4-byte packed word `cw` and e
 - **`V16_TERN` (`fq0p75`, `V=16`, `q=0..3`):** `S = uint32(A - ((A >> 1) & 0x55555555))`; `cw = (S >> (2 * q)) & 0x03030303` (values `0..2`, 2-bit `{0,1,2,3} -> {0,1,1,2}`).
 - **`U4_V8` (`fq1`, `V=8`, `q=0..1`):** `cw = (A & 0x0F0F0F0F)` for `q = 0`, `((A >> 4) & 0x0F0F0F0F)` for `q = 1` (values `0..15`).
 - **`Q2` (`V=8`: `fq1p25`, `fq1p5`; `V=4`: `fq1p75`, `fq3`, `fq3p5`):** `X = A` for `q = 0`, `B` for `q = 1`; `cw = uint32(X - 15 * ((X >> 4) & 0x0F0F0F0F))` (sum of low & high nibble of each byte, values `0..30`).
-- **`Q3` (`V=4`: `fq2`, `fq2p5`, `fq4`, `fq4p5`, `fq5`):** `cw = uint32((A - 15 * ((A >> 4) & 0x0F0F0F0F)) + (B & 0x0F0F0F0F))` (values `0..45`).
+- **`Q3` (`V=4`: `fq2`, `fq2p5`, `fq4`, `fq4p5`, `fq5`, `fq5p5`):** `cw = uint32((A - 15 * ((A >> 4) & 0x0F0F0F0F)) + (B & 0x0F0F0F0F))` (values `0..45`).
 - **`Q4` (`V=4`: `fq6`):** `cw = uint32((A - 15 * ((A >> 4) & 0x0F0F0F0F)) + (B - 15 * ((B >> 4) & 0x0F0F0F0F)))` (values `0..60`).
 - **Vernier fine combination (`f_bits > 0`):** `q[v] = sc * c[v] + delta * f[v]`.
 
@@ -74,7 +75,7 @@ For each quad `q in 0 .. (V / 4) - 1`, compute the 4-byte packed word `cw` and e
   ```text
   y[r] = s_row[r] * unit * (sum_b scale[b] * acc_{r,b} - centre * (sum_b scale[b] * sum_a[b]))
   ```
-- **Signed `s8 × s8` tensor cores:** For `12` of the `14` codes (`fq0p5` .. `fq4p5`), `q <= 57 <= 127`, so unsigned `q` is already a valid signed `int8` with zero bit manipulation. Only `fq5` (`0..229`), `fq6` (`0..240`), and `plain8` (`0..255`) exceed `127`; signed `s8` tensor-core kernels apply `q_s8 = int8(q ^ 0x80)` (equivalently `q - 128`) and replace `centre` with `centre - 128.0` in the factored epilogue above.
+- **Signed `s8 × s8` tensor cores:** For `12` of the `15` codes (`fq0p5` .. `fq4p5`), `q <= 57 <= 127`, so unsigned `q` is already a valid signed `int8` with zero bit manipulation. Only `fq5` (`0..229`), `fq5p5` (`0..195`), `fq6` (`0..240`), and `plain8` (`0..255`) exceed `127`; signed `s8` tensor-core kernels apply `q_s8 = int8(q ^ 0x80)` (equivalently `q - 128`) and replace `centre` with `centre - 128.0` in the factored epilogue above.
 
 ---
 

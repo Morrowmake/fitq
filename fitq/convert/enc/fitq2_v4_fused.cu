@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 Morrowmake
 //
-// FITQ 2.0-dev Family C (V=4) fused persistent-CTA DP4A beam Viterbi encoder covering ALL 9 V=4 codes:
+// FITQ 2.0-dev Family C (V=4) fused persistent-CTA DP4A beam Viterbi encoder covering ALL 10 V=4 codes:
 //   fq1p75 (Q2, L=32, kS_c=7, f=0)   | fq2   (Q3, L=32, kS_c=8,  f=0) | fq2p5 (Q3, L=32, kS_c=10, f=0)
 //   fq3    (Q2, L=32, kS_c=8, f=1)   | fq3p5 (Q2, L=24, kS_c=6,  f=2) | fq4   (Q3, L=32, kS_c=8,  f=2)
-//   fq4p5  (Q3, L=32, kS_c=10, f=2)  | fq5   (Q3, L=32, kS_c=8,  f=3) | fq6   (Q4, L=32, kS_c=8,  f=4)
+//   fq4p5  (Q3, L=32, kS_c=10, f=2)  | fq5   (Q3, L=32, kS_c=8,  f=3) | fq5p5 (Q3, L=24, kS_c=6,  f=4)
+//   fq6    (Q4, L=32, kS_c=8, f=4)
 //
 // Strictly 100.000% bit-identical to fitq2_viterbi.cu (exact FP32 tab_err & left-associated __fadd_rn,
 // exact MAX_CAND=4096 parity, exact smallest-s dedup tie-break, exact Pass-1 anc_min==anc_max early exit,
@@ -13,11 +14,11 @@
 // Key architectural features (sm_80+, <= 32 KiB SMEM, 4 active CTAs/SM = 1024 thr/SM, 64 regs/thr):
 // - Zero-multiply inner loop: precomputes ro_sc (sym*K0p[, sym*K1p]) and parent hi once; kS_c=10 reuses
 //   256-entry lo8 table across all 4 hi2 values (4x lower LDS bandwidth, same <= 32 KiB SMEM!).
-// - Generalized 1-instruction DP4A lower-bound screen for ALL 9 codes with 100% sound per-T exact slack:
+// - Generalized 1-instruction DP4A lower-bound screen for ALL 10 codes with 100% sound per-T exact slack:
 //     * SCR_UNI   (f=0: fq1p75, fq2, fq2p5):   SWAR signed diff d = S*c - q
 //     * SCR_BIMOD (f=1: fq3):                  SWAR folded bimodal |S*c - q| - r
 //     * SCR_MOD4  (f=2, sc=1, delta=4: fq3p5, fq4, fq4p5): SWAR clamped-interval + periodic mod-4 interior
-//     * SCR_INTV  (f>=3: fq5, fq6):            SWAR two-sided clamped-interval max(0, w-hi, lo-w)
+//     * SCR_INTV  (f>=3: fq5, fq5p5, fq6):     SWAR two-sided clamped-interval max(0, w-hi, lo-w)
 // - Parent-independent e0(sym) sorted early-break (1 bucket for kS_c in {8,10}, 2 buckets for kS_c=7,
 //   4 buckets for kS_c=6; fused cost+bucket sorting in 512-bin select_beam with zero extra passes).
 // - 4-warp tree 32-bin conv32 predict_T overlapped with ro/ro_sc/e0s scatter in 3-sync prepare.
@@ -63,7 +64,7 @@ enum ScreenKind : int {
   SCR_UNI   = 0,  // f_bits == 0 (fq1p75, fq2, fq2p5)
   SCR_BIMOD = 1,  // f_bits == 1 (fq3)
   SCR_MOD4  = 2,  // f_bits == 2, sc == 1, delta == 4 (fq3p5, fq4, fq4p5)
-  SCR_INTV  = 3,  // f_bits >= 2 general clamped interval (fq5, fq6)
+  SCR_INTV  = 3,  // f_bits >= 2 general clamped interval (fq5, fq5p5, fq6)
 };
 
 static __device__ const uint8_t c_n_q2[32] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0};
@@ -178,6 +179,38 @@ static __device__ const uint8_t c_sym_rank_q2_k6[4][256] = {
     {0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 0, 5, 5, 1, 6, 6, 2, 7, 7, 3, 8, 8, 4, 9, 9, 5, 0, 10, 6, 1, 11, 7, 2, 12, 8, 3, 13, 9, 4, 14, 10, 5, 0, 11, 6, 1, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 0, 5, 6, 1, 6, 7, 2, 7, 8, 3, 8, 9, 4, 9, 10, 5, 0, 11, 6, 1, 12, 7, 2, 0, 0, 0, 1, 1, 1, 2, 2, 2, 0, 3, 3, 1, 4, 4, 2, 5, 5, 3, 6, 6, 4, 7, 7, 5, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 0, 5, 6, 1, 6, 7, 2, 7, 8, 3, 0, 0, 0, 1, 1, 1, 0, 2, 2, 1, 3, 3, 2, 4, 4, 3, 5, 5, 4, 6, 6, 5, 0, 7, 6, 1, 8, 7, 2, 9, 8, 3, 10, 9, 4, 11, 10, 5, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 0, 0, 0, 0, 1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 5, 5, 0, 6, 6, 1, 7, 7, 2, 8, 8, 3, 9, 9, 4, 10, 10, 5, 0, 11, 6, 1, 12, 7, 2, 13, 8, 3, 14, 9, 4, 15, 10, 5},
     {0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 0, 0, 1, 2, 3, 0, 1, 0, 1, 2, 3, 0, 1, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 0, 1, 2, 3, 0, 0, 0, 1, 2, 3, 0, 0, 1, 2, 3, 0, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 0, 1, 0, 1, 2, 3, 0, 0, 1, 2, 3, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 3, 0, 1, 0, 1, 2, 0, 1, 0, 1, 2, 3, 0, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 0, 0, 1, 2, 3, 0, 0, 1, 2, 3, 0, 0, 0, 1, 2, 3, 0, 1, 0, 1, 2, 0, 1, 0, 1, 2, 3, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1, 0, 1, 2, 3, 0, 0, 1, 2, 3, 0, 1, 0, 1, 2, 3, 0, 0, 1, 2, 3, 4, 0, 1, 2, 3, 4},
     {0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 0, 0, 2, 1, 1, 3, 2, 1, 4, 0, 2, 2, 2, 3, 3, 3, 1, 2, 1, 1, 3, 2, 1, 1, 1, 1, 2, 2, 2, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 2, 1, 2, 2, 2, 3, 3, 3, 1, 3, 1, 2, 4, 1, 1, 0, 1, 1, 2, 2, 1, 3, 3, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 1, 0, 0, 2, 0, 1, 1, 1, 1, 2, 2, 2, 2, 2, 1, 3, 3, 1, 1, 1, 1, 2, 2, 2, 0, 3, 0, 2, 2, 2, 3, 3, 3, 1, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 2, 2, 1, 3, 3, 2, 2, 2, 1, 3, 3, 2, 1, 3, 1, 2, 4, 1, 1},
+};
+static __device__ const uint8_t c_c0_cnt_q3_k6[4][4][48] = {
+    {
+        {1, 0, 0, 1, 0, 1, 1, 0, 2, 1, 1, 2, 1, 2, 1, 1, 2, 1, 4, 0, 3, 2, 1, 4, 1, 5, 2, 3, 2, 2, 3, 2, 3, 2, 1, 3, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 1, 0, 1, 1, 0, 1, 0, 1, 1, 0, 3, 0, 3, 1, 2, 3, 0, 4, 2, 4, 3, 3, 3, 2, 3, 3, 3, 3, 2, 3, 2, 0, 3, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0},
+        {0, 1, 0, 0, 0, 0, 1, 0, 2, 0, 1, 1, 0, 3, 1, 2, 3, 2, 3, 3, 3, 3, 2, 3, 3, 3, 4, 2, 4, 0, 3, 2, 0, 3, 0, 2, 0, 1, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0},
+        {0, 0, 0, 0, 1, 0, 0, 1, 0, 2, 1, 1, 3, 2, 2, 3, 2, 3, 2, 2, 3, 2, 5, 1, 4, 1, 2, 3, 0, 4, 1, 2, 1, 1, 2, 1, 2, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0},
+    },
+    {
+        {1, 1, 0, 0, 0, 0, 2, 0, 0, 0, 1, 2, 0, 1, 1, 2, 2, 1, 2, 2, 3, 4, 2, 2, 4, 3, 3, 4, 3, 2, 2, 1, 3, 3, 1, 2, 0, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 1, 0, 0, 0, 0, 2, 0, 0, 1, 1, 3, 1, 1, 1, 2, 3, 2, 2, 3, 3, 4, 3, 3, 3, 2, 2, 3, 4, 2, 3, 1, 2, 3, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 0, 1, 0, 0, 0, 0, 2, 1, 0, 1, 1, 3, 3, 1, 3, 2, 4, 3, 2, 2, 3, 3, 3, 4, 3, 3, 2, 2, 3, 2, 1, 1, 0, 2, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 0, 0, 1, 1, 0, 0, 1, 2, 2, 0, 2, 1, 3, 4, 1, 2, 2, 3, 4, 3, 3, 4, 2, 2, 4, 3, 2, 2, 1, 2, 2, 1, 1, 0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+    },
+    {
+        {1, 0, 0, 0, 0, 0, 0, 2, 0, 0, 3, 1, 0, 4, 2, 2, 4, 1, 3, 3, 1, 4, 2, 0, 6, 2, 1, 5, 1, 1, 3, 0, 2, 2, 0, 3, 1, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+        {0, 1, 0, 0, 2, 0, 0, 0, 0, 0, 0, 2, 2, 0, 4, 2, 0, 4, 3, 2, 4, 2, 3, 4, 2, 5, 3, 0, 4, 3, 0, 4, 1, 0, 2, 0, 1, 1, 0, 2, 0, 0, 1, 0, 0, 0, 0, 0},
+        {0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 1, 1, 0, 2, 0, 2, 4, 0, 3, 4, 0, 3, 5, 2, 4, 3, 2, 4, 2, 3, 4, 0, 2, 3, 0, 2, 1, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0},
+        {0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 1, 1, 4, 0, 2, 2, 0, 3, 1, 1, 5, 1, 2, 6, 0, 2, 4, 1, 3, 3, 1, 4, 2, 2, 3, 0, 1, 2, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0},
+    },
+    {
+        {1, 0, 0, 1, 0, 0, 1, 0, 2, 1, 0, 2, 2, 1, 1, 3, 1, 1, 4, 1, 3, 4, 2, 3, 1, 5, 3, 1, 4, 2, 2, 3, 2, 2, 1, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 2, 0, 3, 2, 2, 3, 1, 3, 3, 3, 3, 2, 6, 2, 2, 5, 2, 3, 2, 2, 1, 1, 3, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0},
+        {0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 2, 1, 0, 3, 2, 1, 2, 2, 3, 2, 5, 2, 2, 6, 2, 3, 3, 3, 3, 1, 3, 2, 1, 3, 0, 1, 1, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0},
+        {0, 0, 0, 0, 1, 0, 0, 1, 0, 2, 1, 0, 2, 2, 2, 2, 3, 2, 2, 4, 1, 3, 5, 1, 3, 2, 4, 3, 1, 4, 1, 1, 3, 1, 1, 2, 2, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0},
+    },
+};
+static __device__ const uint8_t c_sym_rank_q3_k6[4][256] = {
+    {0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0, 1, 1, 2, 0, 0, 0, 1, 2, 2, 0, 0, 0, 1, 2, 0, 0, 0, 1, 1, 0, 0, 1, 0, 1, 2, 0, 0, 0, 0, 1, 0, 1, 1, 0, 1, 0, 2, 1, 2, 1, 1, 0, 3, 3, 2, 0, 0, 3, 1, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 1, 1, 2, 0, 0, 1, 1, 2, 2, 0, 0, 1, 2, 2, 0, 0, 1, 1, 2, 0, 0, 0, 1, 2, 2, 0, 0, 1, 1, 2, 0, 1, 0, 1, 2, 0, 2, 1, 0, 1, 2, 1, 3, 0, 2, 1, 0, 3, 2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 2, 0, 0, 0, 1, 1, 2, 0, 0, 1, 1, 2, 0, 0, 0, 1, 2, 2, 0, 1, 1, 1, 2, 0, 1, 1, 2, 2, 2, 1, 1, 2, 2, 3, 0, 1, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 1, 1, 0, 1, 0, 0, 1, 2, 0, 0, 1, 1, 1, 0, 1, 2, 1, 2, 2, 0, 1, 2, 3, 2, 3, 1, 2, 2, 3, 4},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 2, 1, 2, 0, 2, 0, 1, 0, 1, 2, 1, 0, 2, 3, 2, 1, 2, 2, 1, 3, 1, 3, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 1, 1, 0, 1, 0, 1, 0, 1, 1, 1, 1, 0, 2, 2, 1, 1, 1, 0, 2, 0, 2, 1, 0, 1, 0, 1, 0, 2, 2, 2, 1, 2, 3, 2, 2, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 1, 0, 1, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 2, 1, 1, 1, 0, 2, 1, 1, 2, 0, 2, 1, 2, 1, 1, 2, 1, 2, 2, 3, 2, 2, 2, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 1, 1, 2, 1, 0, 2, 1, 2, 1, 2, 1, 1, 1, 1, 2, 0, 2, 1, 1, 2, 0, 3, 0, 1, 3, 2, 3, 1, 3, 1, 2},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 1, 0, 0, 1, 2, 2, 1, 1, 0, 0, 2, 1, 0, 1, 0, 3, 2, 0, 1, 2, 3, 2, 1, 2, 1, 4, 3, 1, 0, 3, 0, 0, 2, 0, 2, 5, 0, 2, 1, 4, 1, 3, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 1, 0, 0, 1, 1, 1, 0, 0, 2, 1, 2, 1, 0, 0, 2, 0, 1, 1, 0, 2, 3, 2, 1, 0, 0, 1, 2, 2, 1, 1, 0, 1, 2, 1, 0, 2, 3, 3, 2, 0, 1, 3, 3, 2, 1, 3, 0, 4, 3, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 0, 2, 0, 2, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0, 3, 2, 1, 0, 0, 3, 2, 1, 1, 0, 4, 3, 2, 1, 0, 0, 3, 2, 2, 1, 0, 0, 3, 2, 1, 1, 1, 3, 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 1, 2, 0, 1, 1, 0, 2, 1, 2, 1, 2, 3, 1, 0, 2, 1, 0, 2, 0, 2, 3, 0, 0, 1, 3, 2, 3, 0, 1, 0, 4, 1, 1, 0, 0, 3, 4, 1, 0, 0, 5, 2, 2, 1, 0},
+    {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 1, 0, 1, 1, 1, 2, 1, 0, 0, 3, 0, 1, 1, 1, 0, 2, 1, 0, 1, 1, 1, 2, 1, 2, 0, 3, 0, 2, 1, 1, 4, 3, 3, 0, 2, 1, 0, 2, 1, 2, 0, 2, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 1, 1, 1, 3, 2, 1, 1, 0, 0, 0, 1, 1, 1, 1, 0, 1, 0, 1, 1, 2, 4, 2, 0, 1, 5, 0, 2, 2, 1, 1, 0, 2, 0, 2, 2, 1, 3, 1, 2, 1, 4, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 0, 1, 0, 3, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 2, 0, 0, 1, 3, 4, 1, 2, 1, 0, 0, 2, 2, 1, 2, 0, 1, 0, 2, 2, 2, 4, 1, 1, 2, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 1, 0, 1, 1, 1, 1, 1, 1, 0, 2, 0, 1, 0, 1, 2, 2, 2, 0, 1, 1, 0, 2, 1, 2, 0, 2, 1, 0, 2, 1, 3, 1, 3, 1, 0, 3, 4, 3, 1, 2, 0, 1},
 };
 
 template <int QMODE>
@@ -632,8 +665,8 @@ struct LayV4 {
   // Eval / Prepare transient (starts at o_after_ro)
   static constexpr int o_qlow     = o_after_ro;                                   // 8 * 96 * 4 = 3072 B
   static constexpr int o_pred_H   = o_qlow;                                       //  640 B (i32[160])
-  static constexpr int o_c0_off   = o_pred_H + 160 * 4;                           //  512 B (u32[128]: up to 4x32 or 64)
-  static constexpr int o_conv_buf = o_c0_off + 128 * 4;                           //  768 B (6x32 f32)
+  static constexpr int o_c0_off   = o_pred_H + 160 * 4;                           //  768 B (u32[192]: up to 4x48 or 64)
+  static constexpr int o_conv_buf = o_c0_off + 192 * 4;                           //  768 B (6x32 f32)
   static_assert(o_conv_buf + 768 <= o_qlow + NW * Q_PER_WARP * 4, "prep scratch must fit in qlow");
   static_assert(o_qlow + NW * Q_PER_WARP * 4 <= o_after_ro + HT_N * 8, "qlow must fit in overlay");
 
@@ -1174,18 +1207,37 @@ __device__ __noinline__ void prepare_v4(int t) {
         warp_bitonic_sort64<unsigned long long>(ka, kb, lane);
         const int c0_a = (int)(ka & 0xFFu);
         const int c0_b = (int)(kb & 0xFFu);
-        const int cnt_a = (c0_a <= CMAX) ? c0_cnt_q<QMODE>(ph, c0_a) : 0;
-        const int cnt_b = (c0_b <= CMAX) ? c0_cnt_q<QMODE>(ph, c0_b) : 0;
-        int inc_a = cnt_a, inc_b = cnt_b;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-          const int ya = __shfl_up_sync(FULL, inc_a, off);
-          const int yb = __shfl_up_sync(FULL, inc_b, off);
-          if (lane >= off) { inc_a += ya; inc_b += yb; }
+        if constexpr (KS_C == 6) {
+          // Q3, KS_C == 6 (4 buckets of 64, stride 48 per bucket in c0_off[192])
+          #pragma unroll
+          for (int b = 0; b < 4; b++) {
+            const int cnt_a = (c0_a <= CMAX) ? (int)__ldg(&c_c0_cnt_q3_k6[ph][b][c0_a]) : 0;
+            const int cnt_b = (c0_b <= CMAX) ? (int)__ldg(&c_c0_cnt_q3_k6[ph][b][c0_b]) : 0;
+            int inc_a = cnt_a, inc_b = cnt_b;
+            #pragma unroll
+            for (int off = 1; off < 32; off <<= 1) {
+              const int ya = __shfl_up_sync(FULL, inc_a, off);
+              const int yb = __shfl_up_sync(FULL, inc_b, off);
+              if (lane >= off) { inc_a += ya; inc_b += yb; }
+            }
+            const int tot_a = __shfl_sync(FULL, inc_a, 31);
+            if (c0_a <= CMAX) L::c0_off()[b * 48 + c0_a] = (uint32_t)(b * 64 + inc_a - cnt_a);
+            if (c0_b <= CMAX) L::c0_off()[b * 48 + c0_b] = (uint32_t)(b * 64 + tot_a + inc_b - cnt_b);
+          }
+        } else {
+          const int cnt_a = (c0_a <= CMAX) ? c0_cnt_q<QMODE>(ph, c0_a) : 0;
+          const int cnt_b = (c0_b <= CMAX) ? c0_cnt_q<QMODE>(ph, c0_b) : 0;
+          int inc_a = cnt_a, inc_b = cnt_b;
+          #pragma unroll
+          for (int off = 1; off < 32; off <<= 1) {
+            const int ya = __shfl_up_sync(FULL, inc_a, off);
+            const int yb = __shfl_up_sync(FULL, inc_b, off);
+            if (lane >= off) { inc_a += ya; inc_b += yb; }
+          }
+          const int tot_a = __shfl_sync(FULL, inc_a, 31);
+          if (c0_a <= CMAX) L::c0_off()[c0_a] = (uint32_t)(inc_a - cnt_a);
+          if (c0_b <= CMAX) L::c0_off()[c0_b] = (uint32_t)(tot_a + inc_b - cnt_b);
         }
-        const int tot_a = __shfl_sync(FULL, inc_a, 31);
-        if (c0_a <= CMAX) L::c0_off()[c0_a] = (uint32_t)(inc_a - cnt_a);
-        if (c0_b <= CMAX) L::c0_off()[c0_b] = (uint32_t)(tot_a + inc_b - cnt_b);
       }
     }
   }
@@ -1260,7 +1312,11 @@ __device__ __noinline__ void prepare_v4(int t) {
         } else {
           const int bkt = s_full >> 6;
           sym = (uint32_t)(s_full & 0x3F);
-          pos = (int)c0o[bkt * 32 + c0] + (int)__ldg(&c_sym_rank_q2_k6[ph][s_full]);
+          if constexpr (QMODE == 1) {
+            pos = (int)c0o[bkt * 32 + c0] + (int)__ldg(&c_sym_rank_q2_k6[ph][s_full]);
+          } else {
+            pos = (int)c0o[bkt * 48 + c0] + (int)__ldg(&c_sym_rank_q3_k6[ph][s_full]);
+          }
         }
         const float e0 = F->tab_err[0][c0];
         L::ro()[pos] = (uint8_t)sym;
@@ -4278,6 +4334,7 @@ void encode_tiles_core(
         (mode == MODE_Q2 && max_c == 30 && L_bits == 32 && kS_c == 7 && screen == SCR_UNI) ||
         (K <= 1024 && mode == MODE_Q2 && max_c == 30 && L_bits == 32 && kS_c == 8 && screen == SCR_BIMOD) ||
         (K <= 1024 && mode == MODE_Q2 && max_c == 30 && L_bits == 24 && kS_c == 6 && screen == SCR_MOD4) ||
+        (K <= 1024 && mode == MODE_Q3 && max_c == 45 && L_bits == 24 && kS_c == 6 && screen == SCR_INTV) ||
         (K <= 1024 && mode == MODE_Q3 && max_c == 45 && L_bits == 32 && kS_c == 8 && (screen == SCR_UNI || screen == SCR_MOD4 || screen == SCR_INTV)) ||
         (K <= 1024 && mode == MODE_Q3 && max_c == 45 && L_bits == 32 && kS_c == 10 && (screen == SCR_UNI || screen == SCR_MOD4)) ||
         (K <= 1024 && mode == MODE_Q4 && max_c == 60 && L_bits == 32 && kS_c == 8 && screen == SCR_INTV)
@@ -4349,6 +4406,9 @@ void encode_tiles_core(
       else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 1024, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
     } else if (mode == MODE_Q2 && kS_c == 8) {
       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 8, SCR_BIMOD, 1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
+    } else if (mode == MODE_Q3 && kS_c == 6) {
+      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
+      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 8) {
       if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, w, opts_i32); });
       else if (screen == SCR_MOD4) {

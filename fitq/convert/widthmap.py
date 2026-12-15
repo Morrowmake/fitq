@@ -47,19 +47,19 @@ FORMAT = "qf-widthmap/1"
 # A coded width resolves via codes.default_code(w); 6 = plain6 (Plain6Quantizer), 8 = plain8.
 WIDTHS = (
     "0.5", "0.75", "1", "1.25", "1.5", "1.75",
-    "2", "2.5", "3", "3.5", "4", "4.5", "5", "6", "6p", "8", "exact", "asis",
+    "2", "2.5", "3", "3.5", "4", "4.5", "5", "5.5", "6", "6p", "8", "exact", "asis",
 )
 NAMED = (
     "t6", "t5", "t4",
     "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
-    "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq6",
+    "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6",
 )   # codes a map names by themselves
 # the old spellings are aliases (codes.PUBLIC_NAME): WIDTH_RX accepts both, width_choice canonicalises with code_name
 WIDTH_RX = re.compile(
-    r"(?:(?:0\.5|0\.75|1(?:\.(?:25|5|75))?|[2345]|(?:[234]\.5)|6p|t[456]|fq(?:0p5|0p75|1p25|1p5|1p75|[123456]|2p5|3p5|4p5)|pdf[56]|sd_pair_famA24k8)(?::[^:\s]+)?|6|8|exact|asis)"
+    r"(?:(?:0\.5|0\.75|1(?:\.(?:25|5|75))?|[2345]|(?:[2345]\.5)|6p|t[456]|fq(?:0p5|0p75|1p25|1p5|1p75|[123456]|2p5|3p5|4p5|5p5)|pdf[56]|sd_pair_famA24k8)(?::[^:\s]+)?|6|8|exact|asis)"
 )   # fullmatch
 PLAIN = {"8": "plain8", "6": "plain6"}   # plain widths -> the choice sentinel the layer code stores them by
-MOE_KEEP_CODES = frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq6"})   # split-trellis codes capped by --moe-keep on routed experts
+MOE_KEEP_CODES = frozenset({"t3p5", "t4", "t5", "t6", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"})   # split-trellis codes capped by --moe-keep on routed experts
 _RX: dict = {}
 
 

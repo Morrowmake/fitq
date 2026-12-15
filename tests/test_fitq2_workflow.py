@@ -116,6 +116,7 @@ def test_inspect_model_fp32_vs_fp16_scale_accounting_and_nearest_bits(tmp_path: 
     assert nearest_valid_bits(0.5, fmt="2.0-dev") == 0.5
     assert nearest_valid_bits(1.2, fmt="2.0-dev") == 1.25
     assert nearest_valid_bits(4.5, fmt="2.0-dev") == 4.5
+    assert nearest_valid_bits(5.5, fmt="2.0-dev") == 5.5
 
     # Planted-fault RED: unknown format rejected
     with pytest.raises(AutoMapError, match="--format"):
@@ -441,7 +442,7 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
 
     expected_order = (
         "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
-        "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq6", "8",
+        "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8",
     )
     assert automap.WIDTH_ORDER_20 == expected_order
     assert probe_math.width_order_for("2.0-dev") == expected_order
@@ -464,7 +465,7 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
     assert mse_20["fq6"] < ref10["t6"] and mse_20["fq6"] < rules.WIDTH_MSE["t6"]
     assert rules.preset_role_ratio("6", "head", preset="codes_fitq20.json") < rules.preset_role_ratio("6", "head")
 
-    # Role-specific expert MSE curves for 1.0 stay unchanged while 2.0-dev covers all 14 fq* codes monotonically
+    # Role-specific expert MSE curves for 1.0 stay unchanged while 2.0-dev covers all 15 fq* codes monotonically
     role_10 = automap._load_expert_role_mses("1.0")
     role_20 = automap._load_expert_role_mses("2.0-dev")
     assert set(role_10["down"].keys()) == set(automap._PEREXPERT_CAND_WIDTHS)

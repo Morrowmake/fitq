@@ -33,8 +33,8 @@ def _brute_solve_capped(errs: np.ndarray, ws: np.ndarray, budget: float, max_cod
 @pytest.mark.parametrize("max_codes", [3, 4])
 def test_solve_capped_rank1_matches_brute_force_fitq20_ladder(seed: int, max_codes: int) -> None:
     rng = np.random.default_rng(seed)
-    ws = np.array([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0], dtype=float)
-    mses = np.array([0.525, 0.371, 0.268, 0.193, 0.139, 0.098, 0.070, 0.0355, 0.0184, 0.0091, 0.0045, 0.0023, 0.00116, 0.00029], dtype=float)
+    ws = np.array([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0], dtype=float)
+    mses = np.array([0.525, 0.371, 0.268, 0.193, 0.139, 0.098, 0.070, 0.0355, 0.0184, 0.0091, 0.0045, 0.0023, 0.00116, 0.000595, 0.00029], dtype=float)
     n_exp = 64
     weights = rng.lognormal(mean=0.0, sigma=1.1, size=n_exp)
     if seed == 7:
@@ -55,8 +55,8 @@ def test_solve_capped_rank1_matches_brute_force_fitq20_ladder(seed: int, max_cod
 
 def test_solve_capped_fitq20_512_experts_fast() -> None:
     rng = np.random.default_rng(42)
-    ws = np.array([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 6.0], dtype=float)
-    mses = np.array([0.525, 0.371, 0.268, 0.193, 0.139, 0.098, 0.070, 0.0355, 0.0184, 0.0091, 0.0045, 0.0023, 0.00116, 0.00029], dtype=float)
+    ws = np.array([0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5, 5.0, 5.5, 6.0], dtype=float)
+    mses = np.array([0.525, 0.371, 0.268, 0.193, 0.139, 0.098, 0.070, 0.0355, 0.0184, 0.0091, 0.0045, 0.0023, 0.00116, 0.000595, 0.00029], dtype=float)
     weights = rng.lognormal(mean=0.0, sigma=1.2, size=512)
     errs = weights[:, None] * mses[None, :]
 
@@ -70,7 +70,7 @@ def test_solve_capped_fitq20_512_experts_fast() -> None:
         max_step = float(np.max(np.diff(used_w))) if len(used_w) > 1 else 0.0
         assert budget - float(ws[x].sum()) <= max_step + 1e-6
     dt = time.monotonic() - t0
-    assert dt < 2.0, f"rank-1 branch-and-bound solve_capped took {dt:.2f}s for 6x512x14 solves (expected < 2.0s)"
+    assert dt < 2.0, f"rank-1 branch-and-bound solve_capped took {dt:.2f}s for 6x512x15 solves (expected < 2.0s)"
 
 
 def test_fitq20_asym_max_effort_stays_in_fused_cuda_fast_path() -> None:
@@ -91,6 +91,7 @@ def test_fitq20_asym_max_effort_stays_in_fused_cuda_fast_path() -> None:
         "fq4": 1024,
         "fq4p5": 1024,
         "fq5": 1024,
+        "fq5p5": 1024,
         "fq6": 1024,
     }
     assert set(fused_k_ceil) == set(codes.CODES_20)

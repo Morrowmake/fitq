@@ -3,10 +3,10 @@
 //
 // FITQ 2.0-dev unified GPU tail-biting Viterbi encoder & decoder (fitq2_enc).
 //
-// Supports all 14 FITQ 2.0-dev codes (fq0p5..fq6) across three u8 families:
+// Supports all 15 FITQ 2.0-dev codes (fq0p5..fq6) across three u8 families:
 //   - V=16 (16 steps/tile): MODE_V16_LIN (0.50), MODE_V16_TERN (0.75)
 //   - V=8  (32 steps/tile): MODE_U4_V8 (1.00), MODE_Q2 (1.25, 1.50)
-//   - V=4  (64 steps/tile): MODE_Q2 (1.75, 3.00, 3.50), MODE_Q3 (2.00, 2.50, 4.00, 4.50, 5.00),
+//   - V=4  (64 steps/tile): MODE_Q2 (1.75, 3.00, 3.50), MODE_Q3 (2.00, 2.50, 4.00, 4.50, 5.00, 5.50),
 //                           MODE_Q4 (6.00)
 //   - Arbitrary cyclic multi-start tail-biting (starts in {1, 2, 4}): runs `starts` evenly spaced
 //     phase-aligned cyclic roll starts (roll0 % 4 == 0) completely on GPU and selects the exact

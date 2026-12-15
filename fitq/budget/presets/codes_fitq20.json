@@ -627,8 +627,8 @@
     "q_max": 57,
     "centre": 28.5,
     "centre256": 7296,
-    "unit_f32": 0.12894056737422943,
-    "unit_f32_hex": "3E0408FF"
+    "unit_f32": 0.12347698956727982,
+    "unit_f32_hex": "3DFCE181"
    },
    "efforts_keep": {
     "1x": 1024,
@@ -636,25 +636,25 @@
     "fast": 512
    },
    "e1_keep": 1024,
-   "vs_plain6": 2.0265,
+   "vs_plain6": 2.0093,
    "vs_plain6_role": {
-    "attn": 1.9646,
-    "linear_attn": 1.9265,
-    "shared": 2.1552,
-    "mixer": 2.0777,
-    "head": 2.0164,
-    "experts": 2.2054,
-    "experts_down": 2.4628,
-    "experts_gate_up": 1.9992,
-    "glm_experts": 1.9513
+    "attn": 1.9479,
+    "linear_attn": 1.9101,
+    "shared": 2.1369,
+    "mixer": 2.0601,
+    "head": 1.9993,
+    "experts": 2.1867,
+    "experts_down": 2.4419,
+    "experts_gate_up": 1.9822,
+    "glm_experts": 1.9347
    },
    "mse_1x_measured": {
-    "gauss": 0.00232533,
-    "gauss_raw": 0.00232605
+    "gauss": 0.0023055,
+    "gauss_raw": 0.00230621
    },
    "shannon_eff_1x_measured": {
-    "mse_eff_pct": 83.99,
-    "rate_eff": 0.972
+    "mse_eff_pct": 84.72,
+    "rate_eff": 0.9734
    }
   },
   "5": {
@@ -709,6 +709,58 @@
     "rate_eff": 0.9749
    },
    "vs_fitq10_gauss": 1.0
+  },
+  "5.5": {
+   "code": "fq5p5",
+   "bits": 5.5,
+   "variant": "fq5p5_q3",
+   "adopted": true,
+   "geometry": {
+    "V": 4,
+    "L": 24,
+    "kS_c": 6,
+    "f_bits": 4,
+    "kS": 22,
+    "W": 44,
+    "W_c": 12,
+    "W_f": 32,
+    "coarse": "Q3",
+    "mode_id": 2,
+    "sc": 3,
+    "delta": 4,
+    "max_c": 45,
+    "q_max": 195,
+    "centre": 97.5,
+    "centre256": 24960,
+    "unit_f32": 0.03854004666209221,
+    "unit_f32_hex": "3D1DDC2B"
+   },
+   "efforts_keep": {
+    "1x": 1024,
+    "2x": 2048,
+    "fast": 512
+   },
+   "e1_keep": 1024,
+   "vs_plain6": 0.5185,
+   "vs_plain6_role": {
+    "attn": 0.488,
+    "linear_attn": 0.5023,
+    "shared": 0.5444,
+    "mixer": 0.5482,
+    "head": 0.5089,
+    "experts": 0.5722,
+    "experts_down": 0.6084,
+    "experts_gate_up": 0.5431,
+    "glm_experts": 0.4855
+   },
+   "mse_1x_measured": {
+    "gauss": 0.00059492,
+    "gauss_raw": 0.00059514
+   },
+   "shannon_eff_1x_measured": {
+    "mse_eff_pct": 82.08,
+    "rate_eff": 0.9741
+   }
   },
   "6": {
    "code": "fq6",
