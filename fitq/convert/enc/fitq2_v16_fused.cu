@@ -56,8 +56,8 @@ namespace {
 #define V16_SYNCWARP() __syncwarp(V16_FULL)
 #endif
 
-constexpr int NT = 512;
-constexpr int NW = NT / 32;            // 16 warps (2 CTAs/SM = 1024 thr/SM, 96 KiB L1, 14 MB L2!)
+constexpr int NT = 256;
+constexpr int NW = NT / 32;            // 8 warps (4 CTAs/SM = 1024 thr/SM, 64 regs/thr, 164 KiB SMEM carveout)
 constexpr int NT_FB = 256;             // Fallback kernel block size
 constexpr int MAX_K = 2048;
 constexpr int MAX_CAND = 4096;
@@ -411,9 +411,9 @@ struct LayV16 {
     static constexpr int P_CAP_L = IS_TERN ? 1024 : 512;
     static constexpr int P_SHIFT = IS_TERN ? 10 : 9;
     static constexpr int BUF_RAW_L = NP * P_CAP_L;                    // 8192 (LIN, 64KB L2-fit) / 16384 (TERN)
-    static constexpr int HT_N_L = IS_TERN ? 1024 : 2048;              // 16-part SMEM HT (LF<=0.50, 3 batches LIN!)
-    static constexpr int M_MAX_L = IS_TERN ? 512 : 1024;              // 1024 (LIN, 2/thr) / 512 (TERN, 1/thr)
-    static constexpr int RMAX_SEL = (BUF_UNIQ + NT - 1) / NT;         // 8 (NT=512!)
+    static constexpr int HT_N_L = 1024;                               // 16-part SMEM HT (LF<=0.50, 4 CTAs/SM!)
+    static constexpr int M_MAX_L = 512;                               // 512 (2/thr at NT=256)
+    static constexpr int RMAX_SEL = (BUF_UNIQ + NT - 1) / NT;         // 16 (NT=256)
     static constexpr int MAX_SYM_SMEM = IS_TERN ? 4096 : 256;
 
     static constexpr int up(int o) { return (o + 15) & ~15; }
@@ -460,7 +460,7 @@ struct LayV16 {
     static constexpr int sz_ovl     = (sz_ad > sz_b) ? sz_ad : sz_b;
     static constexpr int total      = up(o_scratch + sz_ovl);
 
-    static_assert(total <= 49152, "LayV16 exceeds 48 KiB SMEM budget (2 CTAs/SM in 96 KiB SMEM + 96 KiB L1!)");
+    static_assert(total <= 40704, "LayV16 exceeds 40 KiB SMEM budget (4 CTAs/SM in 164 KiB SMEM)");
 
     static __device__ __forceinline__ FixedV16* F() { return reinterpret_cast<FixedV16*>(g_v16_smem); }
     static __device__ __forceinline__ uint2* bGM() { return reinterpret_cast<uint2*>(g_v16_smem + o_bGM); }
@@ -614,22 +614,20 @@ __device__ __noinline__ void predict_T_v16() {
                 if (b < 16) v16_smem_red_add_s32(&h[b], w);
             }
         };
-        if (tid < 256) {
+        {
             const float b1_v = IS_TERN ? __fadd_rd(L::B1lo_err()[tid & 15], L::B1hi_err()[tid >> 4]) : L::B1_full()[tid];
             add_h16(&pred_H[0],  (L::B1_or_B0()[tid] - F->B_min[0]) * inv, 1);
             add_h16(&pred_H[16], (b1_v               - b1_m)        * inv, 1);
             add_h16(&pred_H[32], (L::B2_err()[tid]   - F->B_min[IS_TERN ? 3 : 2]) * inv, 1);
             add_h16(&pred_H[48], (L::B3_err()[tid]   - F->B_min[IS_TERN ? 4 : 3]) * inv, 1);
-        } else {
-            const int ltid = tid - 256;
             if (Kcur >= 1024) {
-                const int j = ltid * 8;
+                const int j = tid * 8;
                 if (j < Kcur) add_h16(&pred_H[64], (__uint_as_float(bGM[j].y) - Mmin) * inv, 8);
             } else if (Kcur >= 512) {
-                const int j = ltid * 2;
+                const int j = tid * 2;
                 if (j < Kcur) add_h16(&pred_H[64], (__uint_as_float(bGM[j].y) - Mmin) * inv, 2);
             } else {
-                for (int j = ltid; j < Kcur; j += 256) {
+                for (int j = tid; j < Kcur; j += NT) {
                     add_h16(&pred_H[64], (__uint_as_float(bGM[j].y) - Mmin) * inv, 1);
                 }
             }
@@ -821,8 +819,9 @@ __device__ __noinline__ void prepare_v16(const Fitq2V16Cfg& cfg, int t) {
             L::B1lo_err()[tid] = __fadd_rd(F->tab_err[1][c0], F->tab_err[5][c1]);
             L::B1hi_err()[tid] = __fadd_rd(F->tab_err[9][c0], F->tab_err[13][c1]);
         }
-    } else if (tid < 272) {
-        const int v = tid - 256;
+    }
+    if (tid < 16) {
+        const int v = tid;
         const float mv = fminf(fminf(F->tab_err[v][0], F->tab_err[v][1]),
                                fminf(F->tab_err[v][2], F->tab_err[v][3]));
         L::conv_buf()[v] = mv;
@@ -1387,13 +1386,18 @@ __device__ __noinline__ void eval_hits_v16() {
 
 __device__ __forceinline__ void v16_parallel_scan_hist512_ptr(
     FixedV16* const F, int* const h, int* const ws, int need) {
-    // NT == 512 == NBIN_SEL (16 warps x 32 lanes = 512 bins in 1 single pass!)
+    // NT == 256 -> 2 items/thr across 8 warps = 16 warp sums covering 512 bins
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    const int hv = h[tid];
-    int inc = hv;
+    const int hv0 = h[tid];
+    int inc0 = hv0;
     #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) { const int y = __shfl_up_sync(V16_FULL, inc, off); if (lane >= off) inc += y; }
-    if (lane == 31) ws[wid] = inc;
+    for (int off = 1; off < 32; off <<= 1) { const int y = __shfl_up_sync(V16_FULL, inc0, off); if (lane >= off) inc0 += y; }
+    if (lane == 31) ws[wid] = inc0;
+    const int hv1 = h[tid + 256];
+    int inc1 = hv1;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) { const int y = __shfl_up_sync(V16_FULL, inc1, off); if (lane >= off) inc1 += y; }
+    if (lane == 31) ws[wid + 8] = inc1;
     __syncthreads();
 
     if (wid == 0) {
@@ -1456,7 +1460,7 @@ __device__ __noinline__ void truncate_raw_4096_v16() {
         const uint32_t diff = hi - lo;
         const int hb = 31 - __clz(diff);
         const int sh = (hb >= 9) ? (hb - 8) : 0;
-        hist[tid] = 0;
+        hist[tid] = 0; hist[tid + 256] = 0;
         __syncthreads();
         for (int p = 0; p < NP; p++) {
             const int c = F->p_cnt[p];
@@ -1546,7 +1550,7 @@ __device__ __noinline__ void truncate_raw_4096_v16() {
             const uint32_t diff = s_hi - s_lo;
             const int hb = 31 - __clz(diff);
             const int sh = (hb >= 9) ? (hb - 8) : 0;
-            hist[tid] = 0;
+            hist[tid] = 0; hist[tid + 256] = 0;
             __syncthreads();
             for (int p = 0; p < NP; p++) {
                 const int c = F->p_cnt[p];
@@ -1694,12 +1698,9 @@ __device__ __noinline__ void dedup_smem_v16() {
     auto clear_ht = [&]() __attribute__((always_inline)) {
         uint4* const u4 = reinterpret_cast<uint4*>(ht_u);
         uint4* const c4 = reinterpret_cast<uint4*>(ht_uc);
-        if constexpr (HT_N_L == 2048) {
-            u4[tid] = ones4;
-            c4[tid] = ones4;
-        } else {
-            if (tid < HT_N_L / 4) u4[tid] = ones4;
-            else if (tid < HT_N_L / 2) c4[tid - HT_N_L / 4] = ones4;
+        for (int i = tid; i < HT_N_L / 4; i += NT) {
+            u4[i] = ones4;
+            c4[i] = ones4;
         }
     };
 
@@ -1988,12 +1989,17 @@ __device__ __forceinline__ void v16_parallel_scan_hist512(int need, bool save_se
     int* const ws = L::wsum();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
 
-    // NT == 512 == NBIN_SEL -> 16 warps x 32 lanes in 1 single pass!
-    const int hv = h[tid];
-    int inc = hv;
+    // NT == 256 -> 2 items/thr across 8 warps = 16 warp sums covering 512 bins
+    const int hv0 = h[tid];
+    int inc0 = hv0;
     #pragma unroll
-    for (int off = 1; off < 32; off <<= 1) { const int y = __shfl_up_sync(V16_FULL, inc, off); if (lane >= off) inc += y; }
-    if (lane == 31) ws[wid] = inc;
+    for (int off = 1; off < 32; off <<= 1) { const int y = __shfl_up_sync(V16_FULL, inc0, off); if (lane >= off) inc0 += y; }
+    if (lane == 31) ws[wid] = inc0;
+    const int hv1 = h[tid + 256];
+    int inc1 = hv1;
+    #pragma unroll
+    for (int off = 1; off < 32; off <<= 1) { const int y = __shfl_up_sync(V16_FULL, inc1, off); if (lane >= off) inc1 += y; }
+    if (lane == 31) ws[wid + 8] = inc1;
     __syncthreads();
 
     if (wid == 0) {
@@ -2017,7 +2023,8 @@ __device__ __forceinline__ void v16_parallel_scan_hist512(int need, bool save_se
     }
     __syncthreads();
     if (save_sel_off) {
-        L::sel_off()[tid] = ws[wid] + (inc - hv);
+        L::sel_off()[tid] = ws[wid] + (inc0 - hv0);
+        L::sel_off()[tid + 256] = ws[wid + 8] + (inc1 - hv1);
         __syncthreads();
     }
 }
@@ -2053,12 +2060,16 @@ __device__ __noinline__ void select_beam_v16() {
     const uint2* const buf_uniq = F->buf_uniq_ptr;
     uint2* const bGM = L::bGM();
 
-    uint2 cv_reg[RMAX];
+    constexpr int R_CACHE = 8;
+    uint32_t uc_reg[R_CACHE];
     #pragma unroll
-    for (int r = 0; r < RMAX; r++) {
+    for (int r = 0; r < R_CACHE; r++) {
         const int i = r * NT + tid;
-        cv_reg[r] = (i < cnt) ? buf_uniq[i] : make_uint2(0x7F800000u, 0u);
+        uc_reg[r] = (i < cnt) ? buf_uniq[i].x : 0x7F800000u;
     }
+    auto get_uc = [&](int r, int i) __attribute__((always_inline)) -> uint32_t {
+        return (r < R_CACHE) ? uc_reg[r] : buf_uniq[i].x;
+    };
 
     const uint32_t umin0 = F->umin;
     const uint32_t umax0 = F->umax;
@@ -2077,14 +2088,14 @@ __device__ __noinline__ void select_beam_v16() {
             sh = sh0;
             bool first_round = true;
             while (true) {
-                L::hist()[tid] = 0;
+                L::hist()[tid] = 0; L::hist()[tid + 256] = 0;
                 __syncthreads();
                 #pragma unroll
                 for (int r = 0; r < RMAX; r++) {
                     if (r * NT >= cnt) break;
                     const int i = r * NT + tid;
                     if (i < cnt) {
-                        const uint32_t uc = cv_reg[r].x;
+                        const uint32_t uc = get_uc(r, i);
                         if (uc >= edge_lo && ((uc - edge_lo) >> sh) < (uint32_t)NBIN_SEL) {
                             v16_smem_red_add_s32(&L::hist()[(int)((uc - edge_lo) >> sh)], 1);
                         }
@@ -2112,10 +2123,10 @@ __device__ __noinline__ void select_beam_v16() {
                     if (r * NT >= cnt) break;
                     const int i = r * NT + tid;
                     if (i < cnt) {
-                        const uint32_t uc = cv_reg[r].x;
+                        const uint32_t uc = get_uc(r, i);
                         if (uc >= edge_lo && ((uc - edge_lo) >> sh) == 0u) {
                             edge[v16_smem_atomic_add_s32(&F->ecur, 1)] =
-                                ((unsigned long long)uc << 32) | (unsigned long long)L::tag_g_next(cv_reg[r].y);
+                                ((unsigned long long)uc << 32) | (unsigned long long)L::tag_g_next(buf_uniq[i].y);
                         }
                     }
                 }
@@ -2147,8 +2158,8 @@ __device__ __noinline__ void select_beam_v16() {
                     for (int r = 0; r < RMAX; r++) {
                         if (r * NT >= cnt) break;
                         const int i = r * NT + tid;
-                        if (i < cnt && cv_reg[r].x == edge_lo) {
-                            const uint32_t uv = L::tag_g_next(cv_reg[r].y);
+                        if (i < cnt && get_uc(r, i) == edge_lo) {
+                            const uint32_t uv = L::tag_g_next(buf_uniq[i].y);
                             if (uv >= u_lo && ((uv - u_lo) >> u_sh) < 256u) {
                                 v16_smem_red_add_s32(&L::hist()[(int)((uv - u_lo) >> u_sh)], 1);
                             }
@@ -2175,8 +2186,8 @@ __device__ __noinline__ void select_beam_v16() {
                     for (int r = 0; r < RMAX; r++) {
                         if (r * NT >= cnt) break;
                         const int i = r * NT + tid;
-                        if (i < cnt && cv_reg[r].x == edge_lo) {
-                            const uint32_t uv = L::tag_g_next(cv_reg[r].y);
+                        if (i < cnt && get_uc(r, i) == edge_lo) {
+                            const uint32_t uv = L::tag_g_next(buf_uniq[i].y);
                             if (uv >= u_lo && ((uv - u_lo) >> u_sh) == 0u) {
                                 edge[v16_smem_atomic_add_s32(&F->ecur, 1)] =
                                     ((unsigned long long)edge_lo << 32) | (unsigned long long)uv;
@@ -2220,9 +2231,9 @@ __device__ __noinline__ void select_beam_v16() {
             if (r * NT >= cnt) break;
             const int i = r * NT + tid;
             if (i < cnt) {
-                const uint32_t uc = cv_reg[r].x;
+                const uint32_t uc = get_uc(r, i);
                 if (uc < edge_lo || ((uc - edge_lo) >> sh) == 0u) {
-                    const uint32_t low = cv_reg[r].y;
+                    const uint32_t low = buf_uniq[i].y;
                     const uint32_t uv = L::tag_g_next(low);
                     if (uc < edge_lo || ((((unsigned long long)uc << 32) | (unsigned long long)uv) <= cut)) {
                         l_ecur++;
@@ -2246,7 +2257,7 @@ __device__ __noinline__ void select_beam_v16() {
             if (r * NT >= cnt) break;
             const int i = r * NT + tid;
             bool sel = false;
-            uint32_t uc = cv_reg[r].x, low = cv_reg[r].y, uv = 0u;
+            uint32_t uc = get_uc(r, i), low = buf_uniq[i].y, uv = 0u;
             if (i < cnt) {
                 if (all || uc < edge_lo) { sel = true; uv = L::tag_g_next(low); }
                 else if (((uc - edge_lo) >> sh) == 0u) {
@@ -2287,10 +2298,15 @@ __device__ __noinline__ void select_beam_v16() {
 
     uint32_t a_min = 0xFFFFFFFFu, a_max = 0u;
     if (anc_mode == 0) {
-        // Pass 2 backtrack write
+        // Pass 2 backtrack write (streaming store avoids L2 eviction of buf_raw/buf_uniq)
         for (int k = tid; k < n_out; k += NT) {
             const uint32_t uv = new_bG[k];
-            bt_or_anc_nxt[k] = ((uint32_t)sel_jb[k] << L::KS_C) | (uv & L::MASK_SYM);
+            const uint32_t bt_val = ((uint32_t)sel_jb[k] << L::KS_C) | (uv & L::MASK_SYM);
+#ifdef __HIP_PLATFORM_AMD__
+            bt_or_anc_nxt[k] = bt_val;
+#else
+            __stcs(&bt_or_anc_nxt[k], bt_val);
+#endif
             bGM[k].x = uv;
         }
     } else if (anc_mode == 2) {
@@ -3204,7 +3220,7 @@ __device__ void fb_run_one_pass(
                 const uint32_t diff = hi - lo;
                 const int hb = 31 - __clz(diff);
                 const int sh = (hb > 7) ? (hb - 7) : 0;
-                hist[tid] = 0;
+                hist[tid] = 0; hist[tid + 256] = 0;
                 __syncthreads();
                 for (int i = tid; i < N_trans; i += NT_FB) {
                     const uint32_t u = g_cost[i];
@@ -3269,7 +3285,7 @@ __device__ void fb_run_one_pass(
                     const uint32_t diff = hi - lo;
                     const int hb = 31 - __clz(diff);
                     const int sh = (hb > 7) ? (hb - 7) : 0;
-                    hist[tid] = 0;
+                    hist[tid] = 0; hist[tid + 256] = 0;
                     __syncthreads();
                     for (int i = tid; i < N_trans; i += NT_FB) {
                         if (g_cost[i] == u_th) {
@@ -3689,11 +3705,11 @@ int get_sm_count_and_init(int dev) {
         (int)fb_sz
     );
     TORCH_CHECK(err == cudaSuccess, "fitq2_v16_fused: cudaFuncSetAttribute(fallback) failed: ", cudaGetErrorString(err));
-    // Balance 96 KiB SMEM + 96 KiB L1 on sm_80: BOTH LIN (~41 KiB) and TERN (~38 KiB) run 2 CTAs/SM with 96 KiB L1!
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false>::total));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 2>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true>::total));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, 50));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 2>,   cudaFuncAttributePreferredSharedMemoryCarveout, 50));
+    // Maximize SMEM carveout on sm_80: BOTH LIN (~31 KiB) and TERN (~36 KiB) run 4 CTAs/SM (1024 thr/SM, 64 regs/thr)!
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false>::total));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 4>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true>::total));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 4>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     g_v16_fb_configured[dev] = true;
     return prop.multiProcessorCount;
 #endif
@@ -3825,15 +3841,15 @@ void encode_tiles_core(
     const bool use_fast = fast_lin || fast_tern;
 
     const int64_t n_tasks = B * n_starts;
-    int blks_per_sm = 2;
+    int blks_per_sm = 4;
     if (fast_lin) {
         blks_per_sm = get_v16_blks_per_sm(
-            dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<2048, false, 2>),
-            LayV16<2048, false>::total, 2);
+            dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<2048, false, 4>),
+            LayV16<2048, false>::total, 4);
     } else if (fast_tern) {
         blks_per_sm = get_v16_blks_per_sm(
-            dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 2>),
-            LayV16<512, true>::total, 2);
+            dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 4>),
+            LayV16<512, true>::total, 4);
     }
     const int max_grid = n_sms * blks_per_sm;
     const int grid_fast = (int)std::min<int64_t>(n_tasks, max_grid);
@@ -3897,10 +3913,10 @@ void encode_tiles_core(
     io.pool_words_per_blk = fast_words_per_blk;
 
     if (fast_lin) {
-        fitq2_v16_fused_kernel<2048, false, 2>
+        fitq2_v16_fused_kernel<2048, false, 4>
             <<<grid_fast, NT, LayV16<2048, false>::total, stream>>>(cfg, io);
     } else if (fast_tern) {
-        fitq2_v16_fused_kernel<512, true, 2>
+        fitq2_v16_fused_kernel<512, true, 4>
             <<<grid_fast, NT, LayV16<512, true>::total, stream>>>(cfg, io);
     }
 

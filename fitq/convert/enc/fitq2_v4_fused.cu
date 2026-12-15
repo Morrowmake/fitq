@@ -619,12 +619,18 @@ __device__ __forceinline__ int sf_dp4a_eval(
       // QMODE==1 (S=4): p0 = 0x80808080 - q_pack
       err_b = (w + p0) ^ 0x80808080u;
     } else if constexpr (SCREEN == SCR_BIMOD) {
+#ifdef __HIP_PLATFORM_AMD__
       const uint32_t u = w + p0;
       const uint32_t sb = (~u) & 0x80808080u;
       const uint32_t s1 = sb >> 7;
       const uint32_t m_lo = sb - s1;
       const uint32_t dm = (u & 0x7F7F7F7Fu) ^ m_lo;
       err_b = (dm + s1 + p1) ^ 0x80808080u;
+#else
+      // Native sm_80 VABSDIFF4.U8 x2 + 1-IDP (S=4): ||4*c - mid| - r| <= 120 -> fits int8
+      const uint32_t d1 = __vabsdiffu4(w, p0);
+      err_b = __vabsdiffu4(d1, p1);
+#endif
     } else if constexpr (SCREEN == SCR_INTV) {
       const uint32_t a = w + p0;
       const uint32_t b = p1 - w;
@@ -1019,7 +1025,7 @@ __device__ __forceinline__ void sf_conv32_finish(
     }
     F->dp_done_T = done_T;
   }
-  if constexpr (RUN_SLACK && SCREEN == SCR_UNI) {
+  if constexpr (RUN_SLACK && (SCREEN == SCR_UNI || SCREEN == SCR_BIMOD)) {
     done_T = __shfl_sync(FULL, done_T, 0);
     if (done_T) {
       T_out = __shfl_sync(FULL, T_out, 0);
@@ -1216,20 +1222,36 @@ __device__ __noinline__ void prepare_v4(int t) {
     F->tab_err[v][c] = be;
   }
 
-  // Static DP4A screen parameter packing (only needed for SCR_UNI; non-UNI codes use exact q8 LUT!)
-  if constexpr (SCREEN == SCR_UNI) {
-    if (tid == 255) {
+  // Static DP4A screen parameter packing (SCR_UNI + SCR_BIMOD; MOD4/INTV use exact q8 LUT)
+  if constexpr (SCREEN == SCR_UNI || SCREEN == SCR_BIMOD) {
+    if (tid == NT - 1) {
       const float eff_u = unit * (float)sc;
       const bool ok = (eff_u > 1e-6f) && isfinite(x0) && isfinite(x1) && isfinite(x2) && isfinite(x3);
       if (ok) {
         const float inv_eu = 1.0f / eff_u;
         const float xv[4] = {x0, x1, x2, x3};
-        uint32_t ap = 0u, neg_qp = 0u;
+        uint32_t ap = 0u, bp = 0u, neg_qp = 0u;
         int sum_q2 = 0;
+        const float d_sc = (float)delta / (float)sc;
+        const float half_d = 0.5f * d_sc;
         #pragma unroll
         for (int v = 0; v < 4; v++) {
           const float hi_c = fmaf(xv[v], inv_eu, centre / (float)sc);
-          if constexpr (QMODE >= 2) {
+          if constexpr (SCREEN == SCR_BIMOD) {
+            int av, bv;
+            if (hi_c <= half_d) {
+              av = (int)rintf(fminf(fmaxf((float)S * hi_c, 0.0f), (float)(S * CMAX)));
+              bv = 0;
+            } else if (hi_c >= (float)CMAX + half_d) {
+              av = (int)rintf(fminf(fmaxf((float)S * (hi_c - d_sc), 0.0f), (float)(S * CMAX)));
+              bv = 0;
+            } else {
+              av = (int)rintf(fminf(fmaxf((float)S * (hi_c - half_d), 0.0f), (float)(S * CMAX)));
+              bv = (int)rintf((float)S * half_d);
+            }
+            ap |= ((uint32_t)av << (8 * v));
+            bp |= ((uint32_t)bv << (8 * v));
+          } else if constexpr (QMODE >= 2) {
             const int av = (int)rintf(fminf(fmaxf((float)S * hi_c, -64.0f), (float)(S * CMAX)));
             ap |= ((uint32_t)(uint8_t)(int8_t)av << (8 * v));
             neg_qp |= ((uint32_t)(uint8_t)(int8_t)(-av) << (8 * v));
@@ -1241,10 +1263,20 @@ __device__ __noinline__ void prepare_v4(int t) {
         }
         const float A = ((float)(S * S) / (eff_u * eff_u)) * 1.0005f;
         F->dp_a_pack = ap;
-        F->dp_b_pack = 0u;
+        F->dp_b_pack = bp;
         F->dp_c_pack = 0u;
-        F->dp_p0 = (QMODE >= 2) ? neg_qp : (0x80808080u - ap);
-        F->dp_p1 = (QMODE >= 2) ? (uint32_t)sum_q2 : 0u;
+        if constexpr (SCREEN == SCR_BIMOD) {
+#ifdef __HIP_PLATFORM_AMD__
+          F->dp_p0 = 0x80808080u - ap;
+          F->dp_p1 = 0x80808080u - bp;
+#else
+          F->dp_p0 = ap;
+          F->dp_p1 = bp;
+#endif
+        } else {
+          F->dp_p0 = (QMODE >= 2) ? neg_qp : (0x80808080u - ap);
+          F->dp_p1 = (QMODE >= 2) ? (uint32_t)sum_q2 : 0u;
+        }
         F->dp_p2 = 0u;
         F->dp_A = A;
         F->dp_A_mul = __fmul_ru(A, 1.00001f);
@@ -1554,7 +1586,7 @@ __device__ __noinline__ void prepare_v4(int t) {
       const float q_tot = (acc3 + cbuf[3 * 32 + lane]) + (cbuf[4 * 32 + lane] + cbuf[5 * 32 + lane]);
       sf_conv32_finish<QMODE, SCREEN, false>(F, q_tot, ptarget, D0, 0, lane, true);
     }
-    if constexpr (SCREEN == SCR_UNI) {
+    if constexpr (SCREEN == SCR_UNI || SCREEN == SCR_BIMOD) {
       __syncthreads();
       if (F->dp_done_T) {
         const float T_out = F->T;
@@ -1640,7 +1672,7 @@ __device__ __noinline__ void prepare_v4(int t) {
         const float q_tot = (acc3 + cbuf[3 * 32 + lane]) + (cbuf[4 * 32 + lane] + cbuf[5 * 32 + lane]);
         sf_conv32_finish<QMODE, SCREEN, false>(F, q_tot, ptarget, D0, 0, lane, true);
       }
-      if constexpr (SCREEN == SCR_UNI) {
+      if constexpr (SCREEN == SCR_UNI || SCREEN == SCR_BIMOD) {
         asm volatile("barrier.sync 2, 128;" ::: "memory");
         if (F->dp_done_T) {
           const float T_out = F->T;
@@ -1830,7 +1862,7 @@ __device__ __noinline__ void eval_hits_v4() {
     return;
   }
 
-  constexpr bool USE_Q8 = (SCREEN != SCR_UNI);
+  constexpr bool USE_Q8 = (SCREEN != SCR_UNI && SCREEN != SCR_BIMOD);
   float q8_scale = 0.0f;
   float T_hi = QINF;
   float em_sum_rd = 0.0f;
@@ -1905,10 +1937,10 @@ __device__ __noinline__ void eval_hits_v4() {
       s2 = q8_eval(sc.z + hi0, 0u, neg_thr + (int)sf_byte2(qe4));
       s3 = q8_eval(sc.w + hi0, 0u, neg_thr + (int)(qe4 >> 24));
     } else {
-      s0 = sf_dp4a_eval<1, SCR_UNI>(sc.x + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
-      s1 = sf_dp4a_eval<1, SCR_UNI>(sc.y + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
-      s2 = sf_dp4a_eval<1, SCR_UNI>(sc.z + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
-      s3 = sf_dp4a_eval<1, SCR_UNI>(sc.w + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s0 = sf_dp4a_eval<1, SCREEN>(sc.x + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s1 = sf_dp4a_eval<1, SCREEN>(sc.y + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s2 = sf_dp4a_eval<1, SCREEN>(sc.z + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
+      s3 = sf_dp4a_eval<1, SCREEN>(sc.w + hi0, 0u, dp_p0, dp_p1, dp_p2, neg_thr);
     }
     hmask = __funnelshift_l((uint32_t)s0, hmask, 1);
     hmask = __funnelshift_l((uint32_t)s1, hmask, 1);
@@ -4844,7 +4876,7 @@ void encode_tiles_core(
     args.delta = (int)delta;
     args.centre = (float)centre;
     args.unit = (float)unit;
-    args.tmul = (K >= 2048) ? 1.18f : ((K >= 512) ? 1.38f : 1.6f);
+    args.tmul = (K >= 2048) ? 1.24f : ((K >= 512) ? 1.38f : 1.6f);
     args.n_starts = n_starts;
     args.nsteps = (int)nsteps;
     for (int s = 0; s < 4; s++) args.rolls[s] = rolls[s];

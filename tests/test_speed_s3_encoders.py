@@ -57,7 +57,15 @@ def test_s3_source_invariants():
     for forbidden in ("ex_cost", "ex_tag", "ex_gl", "ex_gp", "ex_cand"):
         assert forbidden not in m_v4.group(1), f"V4Workspace still allocates separate {forbidden}"
 
-    # 3. pmvit.py stays within the <= 2,050-line budget
+    # 3. S3B Wave-2 invariants: native VABSDIFF4 bimodal screen (V4),
+    #    and NT=256 / 4 CTAs/SM + streaming bt stores (V16) with HIP/ROCm guards preserved.
+    assert "__vabsdiffu4" in v4, "v4: missing native VABSDIFF4.U8 bimodal screen for fq3"
+    assert "__stcs" in v16, "v16: missing streaming L2-evict-first bt_tile stores"
+    assert "constexpr int NT = 256;" in v16, "v16: expected NT=256 (4 CTAs/SM)"
+    assert "fitq2_v16_fused_kernel<2048, false, 4>" in v16, "v16: expected 4 CTAs/SM launch bounds for LIN"
+    assert "fitq2_v16_fused_kernel<512, true, 4>" in v16, "v16: expected 4 CTAs/SM launch bounds for TERN"
+
+    # 4. pmvit.py stays within the <= 2,050-line budget
     pmvit_lines = len((ENC_DIR / "pmvit.py").read_text(encoding="utf-8").splitlines())
     assert pmvit_lines <= 2050, f"pmvit.py exceeded 2050 lines ({pmvit_lines})"
 
@@ -142,7 +150,7 @@ def test_s3_all15_ldlq_fused_exact_parity(code_name: str):
 
 
 @pytest.mark.skipif(not _cuda_ok(), reason="CUDA GPU required for planted-fault RED controls")
-@pytest.mark.parametrize("code_name", ("fq0p75", "fq1p5", "fq4p5"))
+@pytest.mark.parametrize("code_name", ("fq0p75", "fq1p5", "fq3", "fq4p5"))
 def test_s3_planted_fault_red_controls(code_name: str):
     dev = torch.device("cuda:0")
     pm_fast = CodeChoice(code_name, effort="1x", snapshot="2.0-dev", starts=2).pm
