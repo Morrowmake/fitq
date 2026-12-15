@@ -542,6 +542,14 @@ def _mtp_ctx(ctx, mtp_choice, a):
     )
 
 
+def effective_starts(a) -> int:
+    """Resolve effective cyclic multi-start count when CLI ``--starts`` is omitted (2 on 2.0-dev, 1 on 1.0)."""
+    raw = getattr(a, "starts", None)
+    if raw is not None:
+        return int(raw)
+    return 2 if getattr(a, "format", "1.0") == "2.0-dev" else 1
+
+
 def recipe_of(a, choice, st=None) -> dict:
     defaults = model_defaults(st)
     if a.onesided is None:
@@ -555,8 +563,8 @@ def recipe_of(a, choice, st=None) -> dict:
     dev = {}
     if getattr(a, "single_node", False):
         dev["single_node"] = True
-    if getattr(a, "starts", 1) != 1:
-        r["starts"] = dev["starts"] = int(a.starts)
+    if effective_starts(a) != 1:
+        r["starts"] = dev["starts"] = effective_starts(a)
     if getattr(a, "format", "0.1") != "0.1":   # recorded only for 0.2/1.0/2.0-dev files
         r["format"] = dev["format"] = a.format
     for k, v in defaults.items():
@@ -690,7 +698,7 @@ def role_choices(a, choice, st=None) -> dict:
         try:
             from fitq.format import codes as _codes
             out[role] = CodeChoice(code, effort, a.end if code == choice.name else None, a.kernel,
-                                   snapshot=_codes.SNAPSHOT, starts=getattr(a, "starts", 1))
+                                   snapshot=_codes.SNAPSHOT, starts=effective_starts(a))
         except ValueError as e:
             raise SystemExit(f"--role-code {role}={v}: {e}") from None
     return out

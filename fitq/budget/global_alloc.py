@@ -1013,6 +1013,37 @@ def solve_global_per_expert(
             f"global per-expert allocator exceeded strict byte cap: {used_bytes:.1f} > {target_solve_bytes:.1f}"
         )
 
+    # Exact Lagrangian dual lower bounds at lam_star >= 0 (weak duality certificate for proxy objective)
+    min_b = sum(float(c.min()) for c in dense_costs) + sum(float(c.min(axis=1).sum()) for c in exp_costs)
+    if min_b >= target_solve_bytes - 1e-6:
+        lagrange_capped_lb = total_obj
+        lagrange_uncapped_lb = total_obj
+    else:
+        lam_eval = max(0.0, float(lam_star))
+        d_dual = sum(float((dense_objs[i] + lam_eval * dense_costs[i]).min()) for i in range(len(dense_units)))
+        e_dual_uncapped = sum(
+            float((exp_objs[u_i] + lam_eval * exp_costs[u_i]).min(axis=1).sum())
+            for u_i in range(len(expert_units))
+        )
+        e_dual_capped = 0.0
+        for u_i in range(len(expert_units)):
+            ss = all_subsets[u_i]
+            if len(ss) == 1:
+                sub_idx = np.asarray(ss[0], dtype=np.int64)
+                e_dual_capped += float((exp_objs[u_i][:, sub_idx] + lam_eval * exp_costs[u_i][:, sub_idx]).min(axis=1).sum())
+            else:
+                _, picks_cap = _best_subset_for_unit(exp_objs[u_i], exp_costs[u_i], lam_eval, ss, all_sub_arrs[u_i])
+                e_dual_capped += float(
+                    (exp_objs[u_i][rows_arr, picks_cap] + lam_eval * exp_costs[u_i][rows_arr, picks_cap]).sum()
+                )
+        budget_ref = max(float(target_solve_bytes), float(used_bytes))
+        lagrange_uncapped_lb = float(d_dual + e_dual_uncapped - lam_eval * budget_ref)
+        lagrange_capped_lb = float(d_dual + e_dual_capped - lam_eval * budget_ref)
+
+    denom_obj = max(abs(float(total_obj)), 1e-18)
+    solver_regret_pct = 100.0 * max(0.0, float(total_obj) - lagrange_capped_lb) / denom_obj
+    cap_regret_pct = 100.0 * max(0.0, float(total_obj) - lagrange_uncapped_lb) / denom_obj
+
     return {
         "dense_pos": dense_pos,
         "expert_widths": expert_widths,
@@ -1020,4 +1051,8 @@ def solve_global_per_expert(
         "used_bytes": used_bytes,
         "total_obj": total_obj,
         "lagrange_lambda": float(lam_star),
+        "lagrange_lower_bound": lagrange_capped_lb,
+        "lagrange_uncapped_lower_bound": lagrange_uncapped_lb,
+        "solver_regret_pct": solver_regret_pct,
+        "cap_regret_pct": cap_regret_pct,
     }

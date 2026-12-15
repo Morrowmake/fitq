@@ -400,12 +400,6 @@ def convert(
 
     if fmt not in FORMATS:
         raise SystemExit(f"--format {fmt}: expected one of {' / '.join(FORMATS)}")
-    if starts is None:
-        starts = 2 if fmt == "2.0-dev" else 1
-    if starts not in (1, 2, 4):
-        raise SystemExit(f"--starts {starts}: expected 1, 2, or 4")
-    if starts != 1 and fmt != "2.0-dev":
-        raise SystemExit(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
     if linear == "plain6":
         raise SystemExit("--linear plain6 is retired in FITQ; use plain8, t4/t5/t6 (1.0), or fq4/fq5/fq6 (2.0-dev)")
     allowed_kinds = KINDS_20 if fmt == "2.0-dev" else KINDS_10
@@ -428,6 +422,12 @@ def convert(
         dev = device
     else:
         raise SystemExit(f"--device {device}: auto, cpu or cuda")
+    if starts is None:
+        starts = 2 if (fmt == "2.0-dev" and dev == "cuda") else 1
+    if starts not in (1, 2, 4):
+        raise SystemExit(f"--starts {starts}: expected 1, 2, or 4")
+    if starts != 1 and fmt != "2.0-dev":
+        raise SystemExit(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
 
     old_snap = _codes.SNAPSHOT
     set_snapshot(code_set(fmt))

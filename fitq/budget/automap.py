@@ -713,6 +713,81 @@ def _compute_per_expert_routed_energy_weight(
     return e_hit.tolist()
 
 
+def _compute_per_expert_joint_usage_energy(
+    layer: int,
+    kind: str,
+    n_experts: int,
+    route_counts: dict[str, dict[int, list[float]]],
+    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None,
+    *,
+    combine: str = "max",
+    max_weight: float = 0.7,
+    beta: float = 0.5,
+) -> list[float] | None:
+    """Compute per-expert importance by multiplying usage and per-hit routed energy *within each domain first*.
+
+    Combining ``(u_d * e_hit_d) ** beta`` per domain before L2-normalized cross-domain aggregation
+    prevents fictitious cross-domain worst cases (e.g., max usage from domain A paired with max
+    per-hit energy from domain B).
+    """
+    if not routed_energy:
+        return None
+    re_kind = routed_energy.get(kind)
+    if not isinstance(re_kind, dict) or not re_kind:
+        return None
+    re_counts = routed_energy.get("counts") if isinstance(routed_energy.get("counts"), dict) else None
+
+    import numpy as np
+
+    dom_joint: list[np.ndarray] = []
+    for dom in sorted(re_kind.keys()):
+        ene = re_kind[dom].get(layer)
+        if ene is None or len(ene) != n_experts:
+            continue
+        cnt = re_counts.get(dom, {}).get(layer) if (re_counts and dom in re_counts) else None
+        rc = route_counts.get(dom, {}).get(layer)
+        if cnt is None or len(cnt) != n_experts:
+            cnt = rc
+        if rc is None or len(rc) != n_experts:
+            rc = cnt
+        if cnt is None or rc is None or len(cnt) != n_experts or len(rc) != n_experts:
+            continue
+        cnt_arr = np.maximum(np.asarray(cnt, dtype=float), 0.0)
+        ene_arr = np.maximum(np.asarray(ene, dtype=float), 0.0)
+        rc_arr = np.maximum(np.asarray(rc, dtype=float), 0.0)
+        tot_rc = float(rc_arr.sum())
+        pos = cnt_arr > 0.0
+        if tot_rc <= 0.0 or not pos.any():
+            continue
+        mean_c = tot_rc / float(n_experts)
+        u_d = rc_arr + _DIRICHLET_PSEUDOCOUNT_FRAC * mean_c
+        u_d = u_d / max(1e-12, float(u_d.mean()))
+
+        raw_hit = ene_arr[pos] / cnt_arr[pos]
+        med_hit = float(np.median(raw_hit))
+        if med_hit <= 0.0 and float(ene_arr.sum()) <= 0.0:
+            continue
+        nz_hit = raw_hit[raw_hit > 0.0]
+        cap_med = float(np.median(nz_hit)) if nz_hit.size > 0 else 0.0
+        if cap_med > 0.0:
+            ene_eff = np.minimum(ene_arr, (_ROUTED_ENERGY_MAX_MEDIAN_MULT * cap_med) * cnt_arr)
+        else:
+            ene_eff = ene_arr
+        hit_sm = (ene_eff + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
+        eh_d = hit_sm / max(1e-12, float(hit_sm.mean()))
+
+        joint_d = (np.maximum(u_d, 1e-6) * np.maximum(eh_d, 1e-12)) ** float(beta)
+        l2_j = float(np.linalg.norm(joint_d))
+        if l2_j <= 1e-30:
+            continue
+        dom_joint.append(joint_d / l2_j)
+    if not dom_joint:
+        return None
+
+    combined = _combine_domain_vectors(dom_joint, combine=combine, max_weight=max_weight)
+    return combined.tolist()
+
+
 def _compute_per_expert_weights(
     u: AllocUnit,
     n_experts: int,
@@ -739,9 +814,8 @@ def _compute_per_expert_weights(
     u_norm = np.asarray(u_norm_list, dtype=float)
 
     kind = u.expert_kind if u.expert_kind in ("down", "gate_up") else ("down" if u.uid.endswith(".down") else "gate_up")
-    e_hit_list = routed_energy_weight
-    if e_hit_list is None and routed_energy is not None:
-        e_hit_list = _compute_per_expert_routed_energy_weight(
+    if routed_energy_weight is None and routed_energy is not None:
+        joint_list = _compute_per_expert_joint_usage_energy(
             u.layer,
             kind,
             n_experts,
@@ -749,11 +823,14 @@ def _compute_per_expert_weights(
             routed_energy,
             combine=combine,
             max_weight=max_weight,
+            beta=beta,
         )
+        if joint_list is not None and len(joint_list) == n_experts:
+            return joint_list, list(p_true_list)
 
     weights_e = np.maximum(u_norm, 1e-6) ** float(beta)
-    if e_hit_list is not None and len(e_hit_list) == n_experts:
-        eh = np.asarray(e_hit_list, dtype=float)
+    if routed_energy_weight is not None and len(routed_energy_weight) == n_experts:
+        eh = np.asarray(routed_energy_weight, dtype=float)
         eh_mean = float(eh.mean())
         if eh_mean > 1e-12:
             weights_e = ((np.maximum(eh, 1e-12) / eh_mean) ** float(beta)) * weights_e
@@ -1738,6 +1815,10 @@ def generate(
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         **({"dense_chaos_debias": True} if debias_dense else {}),
         **({"depth_rebalance_beta": float(depth_rebalance_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else {}),
+        **({
+            "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),
+            "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),
+        } if global_pe_res is not None and "solver_regret_pct" in global_pe_res else {}),
         "warnings": warnings,
         **({"fitq_format": fmt} if is_20 else {}),
     }

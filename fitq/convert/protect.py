@@ -220,7 +220,8 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
                 total += nb
         else:
             total += nb
-    floor = CodeChoice(default_code(const["floor_bits"]), None, None, a.kernel, starts=getattr(a, "starts", 1))
+    from fitq.convert.cli_args import effective_starts
+    floor = CodeChoice(default_code(const["floor_bits"]), None, None, a.kernel, starts=effective_starts(a))
     exempt = tuple(sorted({r for r in (a.protect_tiny_exempt or "").split(",") if r}))
     bad = [r for r in exempt if r == "experts" or r not in PACKED_ROLES]
     if bad:

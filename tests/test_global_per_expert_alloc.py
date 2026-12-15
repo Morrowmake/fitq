@@ -680,3 +680,35 @@ def test_depth_rebalance_inverts_early_bias_and_keeps_dense_untouched(tmp_path: 
     assert early_ctrl > late_ctrl, f"control unexpectedly not early-heavy: {early_ctrl} vs {late_ctrl}"
     assert late_rb > early_rb, f"Depth rebalancing failed to protect late layers: early={early_rb}, late={late_rb}"
     assert late_rb > late_ctrl + 0.3
+    # Lagrangian dual optimality certificate surfaced on summary and strictly tight (< 1% regret)
+    assert "solver_regret_pct" in res_rebal["summary"]
+    assert "cap_regret_pct" in res_rebal["summary"]
+    assert 0.0 <= res_rebal["summary"]["solver_regret_pct"] <= res_rebal["summary"]["cap_regret_pct"] + 1e-6
+    assert res_rebal["summary"]["solver_regret_pct"] < 1.0
+
+
+def test_within_domain_usage_energy_prevents_fictitious_cross_domain_inflation():
+    """Combining usage * per-hit energy within each domain first prevents a fictitious cross-domain
+    worst case (hot in domain A + high per-hit energy only in domain B) from outranking a genuinely
+    hot-and-high-energy expert."""
+    E = 8
+    u = automap.AllocUnit(
+        uid="L0.experts.down", layer=0, role="experts",
+        keys=("model.layers.0.mlp.experts.down",), numel=E * 64 * 64,
+        out_rows=E * 64, importance=1.0, is_expert=True, expert_kind="down",
+    )
+    # Domain A: expert 0 is hot (500 hits) with LOW energy (1.0/hit); expert 1 is hot (500 hits) with HIGH energy (40.0/hit)
+    # Domain B: expert 0 is cold (2 hits) with HIGH energy (80.0/hit); expert 1 is moderate (50 hits) with moderate energy (5.0/hit)
+    rc = {
+        "dom_a": {0: [500, 500, 100, 100, 100, 100, 100, 100]},
+        "dom_b": {0: [2, 50, 100, 100, 100, 100, 100, 100]},
+    }
+    re_doc = {
+        "down": {
+            "dom_a": {0: [500 * 1.0, 500 * 40.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0]},
+            "dom_b": {0: [2 * 80.0, 50 * 5.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0]},
+        },
+        "counts": rc,
+    }
+    w_e, _ = automap._compute_per_expert_weights(u, E, rc, routed_energy=re_doc, combine="max", max_weight=0.7, beta=0.5)
+    assert w_e[1] > w_e[0] * 1.5, f"Fictitious cross-domain worst case inflated expert 0: w[0]={w_e[0]:.4f}, w[1]={w_e[1]:.4f}"
