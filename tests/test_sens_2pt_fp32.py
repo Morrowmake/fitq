@@ -606,10 +606,11 @@ def test_sensitivity_mode_cli_wiring_across_plan_quantize_and_auto_sensitivity(t
     mdir = _make_dense_headers(tmp_path / "m_cli", n_layers=2, D=32, I=64, V=64)
     cdir = _make_calib_dir(tmp_path / "c_cli", rows=4, seq_len=16, vocab=64)
 
-    # Defaults are 2pt-fp32 and t2p5_t5 everywhere
-    pa_def = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0"])
+    # Defaults are 2pt-fp32 everywhere; 1.0 stays on t2p5_t5 while 2.0-dev auto-selects budget bracket
+    pa_def = plan_mod.parser().parse_args(["--model", str(mdir), "--format", "1.0", "--bpw", "4.0"])
     qa_def = quant_mod.parser().parse_args([
-        "--model", str(mdir), "--out", str(tmp_path / "out_def"), "--text", str(cdir), "--bpw", "4.0", "--dry-run",
+        "--model", str(mdir), "--out", str(tmp_path / "out_def"), "--text", str(cdir),
+        "--format", "1.0", "--bpw", "4.0", "--dry-run",
     ])
     sa_def = auto_sensitivity.parser().parse_args(["--out", str(tmp_path / "s_def")])
     assert pa_def.sensitivity_mode == qa_def.sensitivity_mode == sa_def.sensitivity_mode == "2pt-fp32"
@@ -622,6 +623,13 @@ def test_sensitivity_mode_cli_wiring_across_plan_quantize_and_auto_sensitivity(t
     assert "--sensitivity-mode" in sens_stage_2pt["argv"]
     assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--sensitivity-mode") + 1] == "2pt-fp32"
     assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--probe-pair") + 1] == "t2p5_t5"
+
+    qa_20 = quant_mod.parser().parse_args([
+        "--model", str(mdir), "--out", str(tmp_path / "out_20"), "--text", str(cdir),
+        "--bpw", "4.0", "--dry-run",
+    ])
+    q_plan_20 = quant_mod.build_plan(qa_20)
+    assert q_plan_20["probe_pair"] == "fq3_fq5"
 
     # Switching to 1pt-legacy propagates cleanly and changes plan_signature!
     qa_leg = quant_mod.parser().parse_args([

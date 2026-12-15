@@ -215,10 +215,10 @@ def test_quantize_auto_selects_budget_probe_pair_on_20_dev_and_preserves_10(tmp_
     assert sens_ovr[sens_ovr.index("--probe-pair") + 1] == "t2p5_t5"
 
     # 1.0 stays on t2p5_t5 across all budgets and refuses 2.0-dev pairs
-    p_10 = _plan_for("--bpw", "3.2")
+    p_10 = _plan_for("--format", "1.0", "--bpw", "3.2")
     assert p_10["probe_pair"] == "t2p5_t5"
     with pytest.raises(quant_mod.QuantizeError, match="--probe-pair"):
-        _plan_for("--bpw", "3.2", "--probe-pair", "fq1_fq2p5")
+        _plan_for("--format", "1.0", "--bpw", "3.2", "--probe-pair", "fq1_fq2p5")
 
 
 def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
