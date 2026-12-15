@@ -323,8 +323,12 @@ class _TileTrellisQuantizer(Quantizer):
         from fitq.convert.enc import pmvit
         from fitq.format.tables import SCALE_FLOOR
 
-        rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
-        s_raw = rms.float() if self.fp32_scales else fp16_round(rms)
+        if self.fp32_scales:
+            # FP64 reduction keeps FP32 row scales 0-bit invariant across 1-GPU batched vs multi-GPU sharded fit_group
+            s_raw = Wg.double().pow(2).mean(1, keepdim=True).sqrt().float()
+        else:
+            rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
+            s_raw = fp16_round(rms)
         nz = (Wg != 0).any(dim=1, keepdim=True)
         floored_nz = (s_raw == 0) & nz
         s = torch.where(s_raw == 0, torch.full_like(s_raw, SCALE_FLOOR), s_raw)

@@ -393,18 +393,46 @@ def save_part(path: Path, obj) -> str:
 
 
 def save_dense_task(p: Path, hres: dict) -> None:
-    """--pipeline: a captured layer's dense task (<transient>/capture/L###.dense.pt = {'hres': HessianHooks.result()},
-    host fp32 tensors and plain dicts, pickled exactly), written atomically next to its expert calls."""
-    torch.save({"hres": hres}, p.with_name(p.name + ".tmp"))
-    os.replace(p.with_name(p.name + ".tmp"), p)
+    """--pipeline: a captured layer's dense task (<transient>/capture/L###.dense.pt), packing bit-exact symmetric
+    2D H_in matrices as upper triangles (2x smaller & faster) and written atomically next to its expert calls."""
+    from fitq.convert.hout import pack_sym_triu
+
+    h_raw = hres.get("H") or {}
+    h_triu, h_dim, h_full = {}, {}, {}
+    for k, H in h_raw.items():
+        H_cpu = H.detach().cpu() if isinstance(H, torch.Tensor) else H
+        if (isinstance(H_cpu, torch.Tensor) and H_cpu.dim() == 2 and H_cpu.shape[0] == H_cpu.shape[1]
+                and torch.equal(H_cpu, H_cpu.T)):
+            h_triu[k] = pack_sym_triu(H_cpu)
+            h_dim[k] = int(H_cpu.shape[0])
+        else:
+            h_full[k] = H_cpu
+    payload = {k: v for k, v in hres.items() if k != "H"}
+    payload["H"] = h_full
+    if h_triu:
+        payload["H_triu"] = h_triu
+        payload["H_dim"] = h_dim
+    tmp = p.with_name(p.name + ".tmp")
+    torch.save({"hres": payload}, tmp)
+    os.replace(tmp, p)
 
 
 def load_dense_task(p: Path) -> dict | None:
     """The hres of a dense task; None when the file is gone (the layer was assembled, or the task was never written)."""
+    from fitq.convert.hout import unpack_sym_triu
+
     try:
-        return torch.load(p, weights_only=False)["hres"]
+        hres = torch.load(p, weights_only=False)["hres"]
     except FileNotFoundError:
         return None
+    if "H_triu" in hres:
+        H_map = dict(hres.get("H") or {})
+        dims = hres.get("H_dim") or {}
+        for k, triu in hres["H_triu"].items():
+            H_map[k] = unpack_sym_triu(triu, int(dims[k]))
+        hres = {k: v for k, v in hres.items() if k not in ("H_triu", "H_dim")}
+        hres["H"] = H_map
+    return hres
 
 
 RECORDING = "recording.json"   # --record-to: {format, inputs, converter, layers: {L###: {coverage, calls, ...}}}

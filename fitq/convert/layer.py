@@ -550,9 +550,9 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     return records, stats, orig
 
 
-def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None, ctx: LayerCtx, log,
+def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | set | None, ctx: LayerCtx, log,
                      only: set | None = None, stage: int = 0) -> dict:
-    """Partition the independent dense linears of one stage into LPT-ordered, 100% bit-exact tasks.
+    """Partition the independent dense linears of one stage into code-aware LPT-ordered, 100% bit-exact tasks.
 
     Model-agnostic (zero model/projection/shape hardcoding):
       - Every two-sided linear (dense H_out [m, m]) is its own independent task.
@@ -560,7 +560,9 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
         row-separable tile codes sharing the same `(in_key, code_choice)` stay in one task so
         `torch.cat` stacking matches 1-GPU bit-for-bit; non-row-separable linears (`plain8`, `plain6`)
         are each their own task.
-      - Tasks are ordered by descending total weight count (LPT) so workers claim the heaviest linears first.
+      - Tasks are ordered by descending code-aware cost (`numel * _choice_cost_weight * (2 if two else 1)`)
+        so workers claim the heaviest/slowest linears first (identical to descending numel for uniform codes).
+      - ``hout`` may be either a ``{name: Tensor}`` dict or a ``set[str]`` of available dense linear names.
     Returns `{"tasks": [...], "order": [...], "pstats_exact": {...}}`.
     """
     names = _validate_dense_linears(layer, pfx, hres)
@@ -586,10 +588,13 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
         plain = entry["plain"]
         two = bool(entry["two"])
         c = entry["c"]
+        cost = max(1, numel * _choice_cost_weight(c) * (2 if two else 1))
         idx = len(order)
         order.append(name)
         if two:
-            groups.append({"names": [name], "leaders": [leader], "numel": numel, "first_idx": idx, "two": two})
+            groups.append({
+                "names": [name], "leaders": [leader], "numel": numel, "cost": cost, "first_idx": idx, "two": two,
+            })
         else:
             bk = plain if plain is not None else (
                 c.batch_key() if hasattr(c, "batch_key") else (
@@ -599,7 +604,9 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
             gkey = (key, bk)
             grp = one_groups.get(gkey)
             if grp is None:
-                grp = {"names": [name], "leaders": [leader], "numel": numel, "first_idx": idx, "two": False}
+                grp = {
+                    "names": [name], "leaders": [leader], "numel": numel, "cost": cost, "first_idx": idx, "two": False,
+                }
                 one_groups[gkey] = grp
                 groups.append(grp)
             else:
@@ -607,7 +614,8 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
                 if leader not in grp["leaders"]:
                     grp["leaders"].append(leader)
                 grp["numel"] += numel
-    groups.sort(key=lambda g: (-g["numel"], g["first_idx"]))
+                grp["cost"] += cost
+    groups.sort(key=lambda g: (-g["cost"], -g["numel"], g["first_idx"]))
     tasks = []
     for ti, g in enumerate(groups):
         tasks.append({
@@ -615,6 +623,7 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
             "names": list(g["names"]),
             "leaders": list(g["leaders"]),
             "numel": int(g["numel"]),
+            "cost": int(g["cost"]),
             "two": bool(g["two"]),
         })
     return {"tasks": tasks, "order": order, "pstats_exact": pstats_exact}

@@ -19,8 +19,10 @@ signature by content hashes; a mismatch is a hard error (no silent substitute).
 """
 from __future__ import annotations
 
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -395,10 +397,16 @@ def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: i
 class HoutSource:
     """Per-layer output statistics: {'dense': {linear name: [out, out]}, 'experts': {...} | None}."""
 
+    _MAX_RAW_CACHE_BYTES = 4 << 30
+
     def __init__(self, root: Path, legacy: bool, expect: dict | None = None, experts_optional: bool = False):
         self.root, self.legacy = Path(root), legacy
         self.read: dict[str, str] = {}
         self.manifest = None
+        self._cached_layer: tuple[int, dict] | None = None
+        self._cached_unpacked: tuple[int, dict] | None = None
+        self._pf_pool: ThreadPoolExecutor | None = None
+        self._pf_fut: tuple[int, bool, Future] | None = None
         if not self.root.is_dir():
             raise InputError(f"output statistics directory {self.root} does not exist")
         if not legacy:
@@ -486,15 +494,132 @@ class HoutSource:
                 else:
                     raise InputError(f"no output statistics for the MTP block: {p} missing")
 
-    def layer(self, l: int) -> dict:
-        p = self.root / f"layer{l:03d}.pt"
+    def _can_cache_raw(self, file_bytes: int) -> bool:
+        if file_bytes <= 0 or file_bytes > self._MAX_RAW_CACHE_BYTES:
+            return False
+        from fitq.convert.runner import available_host_ram_bytes
+        avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+        if avail is None:
+            return True
+        return int(file_bytes) <= max(0, int(avail) // 8)
+
+    def _load_and_verify_file(self, li: int, *, unpack_dense: bool = False) -> tuple[str, int, dict, dict | None]:
+        p = self.root / f"layer{li:03d}.pt"
         if not p.exists():
-            raise InputError(f"no output statistics for layer {l}: {p} missing (no one-sided fallback)")
+            raise InputError(f"no output statistics for layer {li}: {p} missing (no one-sided fallback)")
         sha = file_sha256(p)
         if self.manifest is not None and self.manifest["files"].get(p.name) != sha:
             raise InputError(f"{p}: sha256 differs from the manifest")
-        self.read[p.name] = sha
+        fsize = int(p.stat().st_size)
         d = torch.load(p, map_location="cpu")
+        unpacked = None
+        if unpack_dense and not self.legacy and isinstance(d, dict):
+            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+            dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
+            unpacked = {"dense": dense, "experts": d.get("experts")}
+        return sha, fsize, d, unpacked
+
+    def prefetch(self, l: int, *, unpack_dense: bool = False) -> bool:
+        """RAM-bounded 1-layer-ahead background prefetch (SHA-256 + torch.load + optional triu unpack)."""
+        raw_env = os.environ.get("FITQ_HOUT_PREFETCH", "1").strip().lower()
+        if self.legacy or raw_env in ("0", "off", "false", "no"):
+            return False
+        li = int(l)
+        if self._cached_layer is not None and self._cached_layer[0] == li and (not unpack_dense or (
+                self._cached_unpacked is not None and self._cached_unpacked[0] == li)):
+            return True
+        if self._pf_fut is not None:
+            if self._pf_fut[0] == li and (self._pf_fut[1] or not unpack_dense):
+                return True
+            self._pf_fut[2].cancel()
+            self._pf_fut = None
+        p = self.root / f"layer{li:03d}.pt"
+        if not p.is_file():
+            return False
+        try:
+            fsize = int(p.stat().st_size)
+        except OSError:
+            return False
+        est_need = fsize * (3 if unpack_dense else 1)
+        if not self._can_cache_raw(est_need):
+            return False
+        if self._pf_pool is None:
+            self._pf_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-prefetch")
+        fut = self._pf_pool.submit(self._load_and_verify_file, li, unpack_dense=unpack_dense)
+        self._pf_fut = (li, bool(unpack_dense), fut)
+        return True
+
+    def _consume_prefetch(self, li: int) -> bool:
+        if self._pf_fut is None:
+            return False
+        pf_l, _pf_unp, fut = self._pf_fut
+        self._pf_fut = None
+        if pf_l != li:
+            fut.cancel()
+            return False
+        sha, fsize, d, unpacked = fut.result()
+        self.read[f"layer{li:03d}.pt"] = sha
+        self._cached_layer = (li, d) if (not self.legacy and isinstance(d, dict) and self._can_cache_raw(fsize)) else None
+        self._cached_unpacked = (li, unpacked) if unpacked is not None else None
+        if self._cached_layer is None and unpacked is None:
+            # Even if over cache threshold, temporarily stash raw dict for this immediate call
+            self._cached_layer = (li, d)
+        return True
+
+    def _load_raw_layer(self, l: int) -> dict:
+        li = int(l)
+        if self._cached_layer is not None and self._cached_layer[0] == li:
+            return self._cached_layer[1]
+        if self._consume_prefetch(li) and self._cached_layer is not None and self._cached_layer[0] == li:
+            return self._cached_layer[1]
+        self._cached_layer = None
+        self._cached_unpacked = None
+        sha, fsize, d, _ = self._load_and_verify_file(li, unpack_dense=False)
+        self.read[f"layer{li:03d}.pt"] = sha
+        if not self.legacy and isinstance(d, dict) and self._can_cache_raw(fsize):
+            self._cached_layer = (li, d)
+        return d
+
+    def layer_dense_keys(self, l: int) -> set[str]:
+        """Verify ``layer{l:03d}.pt`` SHA-256 and return available dense linear names without unpacking triu tensors."""
+        d = self._load_raw_layer(l)
+        if not self.legacy:
+            dense = d.get("dense", {})
+            return set(dense.keys()) if isinstance(dense, dict) else set()
+        if "Rg" in d or "Rd" in d:
+            return set()
+        return set(d.keys()) if isinstance(d, dict) else set()
+
+    def layer_dense_subset(self, l: int, names) -> dict[str, torch.Tensor]:
+        """Load and unpack ONLY the requested dense linear ``H_out`` matrices for layer ``l`` (0-bit exact)."""
+        want = set(names)
+        if not want:
+            return {}
+        d = self._load_raw_layer(l)
+        if not self.legacy:
+            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+            raw_dense = d.get("dense", {})
+            sub_raw = {k: raw_dense[k] for k in want if k in raw_dense}
+            triu_all = d.get(HOUT_DENSE_TRIU_KEY)
+            triu_sub = ({k: triu_all[k] for k in sub_raw if k in triu_all} if isinstance(triu_all, dict) else None)
+            return unpack_dense_hout(sub_raw, triu_sub)
+        if "Rg" in d or "Rd" in d:
+            return {}
+        return {k: d[k] for k in want if k in d}
+
+    def layer(self, l: int) -> dict:
+        li = int(l)
+        if self._cached_unpacked is not None and self._cached_unpacked[0] == li:
+            out = self._cached_unpacked[1]
+            self._cached_unpacked = None
+            return out
+        if self._pf_fut is not None and self._pf_fut[0] == li:
+            self._consume_prefetch(li)
+            if self._cached_unpacked is not None and self._cached_unpacked[0] == li:
+                out = self._cached_unpacked[1]
+                self._cached_unpacked = None
+                return out
+        d = self._load_raw_layer(li)
         if not self.legacy:
             from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
             dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
@@ -502,6 +627,11 @@ class HoutSource:
         if "Rg" in d or "Rd" in d:          # MoE rounding hout_moe layout (experts only)
             return {"dense": {}, "experts": d}
         return {"dense": d, "experts": None}   # hout.py layout {linear name: H_out}
+
+    def clear_cache(self) -> None:
+        """Drop any cached packed/unpacked layer dict immediately (e.g. before pruning or switching layers)."""
+        self._cached_layer = None
+        self._cached_unpacked = None
 
     def mtp(self) -> dict:
         """Output statistics of the MTP block (<root>/mtp.pt, same layout as a layer file)."""
@@ -526,5 +656,13 @@ class HoutSource:
         return {"legacy": self.legacy, "manifest": man, "files_read": dict(self.read)}
 
     def close(self) -> None:
-        """Release any held state before the underlying output-statistics directory is removed."""
+        """Release any held state and stop any background prefetch thread."""
+        if self._pf_fut is not None:
+            self._pf_fut[2].cancel()
+            self._pf_fut = None
+        if self._pf_pool is not None:
+            self._pf_pool.shutdown(wait=True)
+            self._pf_pool = None
+        self._cached_layer = None
+        self._cached_unpacked = None
         self.manifest = None
