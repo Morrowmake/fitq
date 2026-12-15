@@ -30,6 +30,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.convert.expert_upload import expert_to_device
+from fitq.convert.hout_fast import (
+    ScatterSeqSum as _ScatterSeqSum,
+    gather_seq_sum as _gather_seq_sum,
+    load_verified_torch as _load_verified_torch_checked,
+    pack_sym_triu_fast,
+    syrk_add_inplace,
+    unpack_sym_triu_fast,
+)
 from fitq.convert.hout_plan import (
     BLK,
     BUILDER,
@@ -144,23 +152,7 @@ def _hilo(X: torch.Tensor, sums: str):
 
 def _gram_add(acc: torch.Tensor, X: torch.Tensor, sums: str) -> None:
     """``acc [m, m] fp32 += X^T X`` for ``X [T, m]`` under ``sums`` (``ieee`` | ``bf16`` | ``split``)."""
-    if sums == "ieee" or not _tc_ok(X):
-        Xf = X.float()
-        if Xf.is_cuda:
-            from fitq.convert.syrk import _use_triton_for, syrk_mode, triton_syrk
-            if _use_triton_for(Xf, syrk_mode()):
-                acc += triton_syrk(Xf, layout="sym")
-                return
-        acc.addmm_(Xf.T, Xf)
-        return
-    hi, lo = _hilo(X, sums)
-    from fitq.convert.runtime.compat import mm_f32
-    from fitq.convert.syrk import syrk_gram
-    acc += syrk_gram(hi, psd_tol=None)
-    if lo is not None:
-        c = mm_f32(hi.T, lo)
-        acc += c
-        acc += c.T
+    syrk_add_inplace(acc, X, sums)
 
 
 def _blocks(X: torch.Tensor, b: int = BLK, sums: str = "ieee") -> torch.Tensor:
@@ -230,15 +222,7 @@ def _scatter_sum_slots(
     if not seq:
         return slots.index_select(0, inv).view(T, K, -1).sum(1, dtype=torch.float32).to(out_dtype)
     pos = inv.view(T, K).gather(1, torch.argsort(top_k_index, dim=1))
-    if reverse:
-        out = slots.index_select(0, pos[:, K - 1])
-        for j in range(K - 2, -1, -1):
-            out = out + slots.index_select(0, pos[:, j])
-        return out
-    out = torch.zeros(T, slots.shape[-1], dtype=out_dtype, device=slots.device)
-    for j in range(K):
-        out = out + slots.index_select(0, pos[:, j])
-    return out.to(out_dtype)
+    return _gather_seq_sum(slots, pos, out_dtype, reverse=reverse)
 
 
 def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, chunk_size: int, seq: bool):
@@ -350,11 +334,12 @@ def experts_grouped_forward(self, hidden_states, top_k_index, top_k_weights):
     order = torch.argsort(flat, stable=True)
     offs = torch.cumsum(torch.bincount(flat, minlength=self.num_experts)[: self.num_experts], 0).to(torch.int32)
     seq = getattr(self, "_seq_sum", False)
+    tok = order // K
     if seq:
         pos = torch.argsort(order).view(T, K).gather(1, torch.argsort(top_k_index, dim=1))
-        x = _GatherSeq.apply(hidden_states, order // K, pos)
+        x = _GatherSeq.apply(hidden_states, tok, pos)
     else:
-        x = hidden_states.index_select(0, order // K)
+        x = hidden_states.index_select(0, tok)
     gu = _gmm(x, self.gate_up_proj.transpose(-2, -1), offs)
     if hasattr(self, "_apply_gate"):
         h = self._apply_gate(gu)
@@ -364,10 +349,7 @@ def experts_grouped_forward(self, hidden_states, top_k_index, top_k_weights):
     y = _gmm(h, self.down_proj.transpose(-2, -1), offs) * top_k_weights.reshape(-1).index_select(0, order)[:, None]
     if not seq:
         return y.index_select(0, torch.argsort(order)).view(T, K, -1).sum(1, dtype=torch.float32).to(hidden_states.dtype)
-    out = torch.zeros(T, y.shape[-1], dtype=hidden_states.dtype, device=y.device)
-    for j in range(K):
-        out = out + y.index_select(0, pos[:, j])
-    return out.to(hidden_states.dtype)
+    return _ScatterSeqSum.apply(y, pos, tok, hidden_states.dtype)
 
 
 class _GatherSeq(torch.autograd.Function):
@@ -381,11 +363,7 @@ class _GatherSeq(torch.autograd.Function):
     @staticmethod
     def backward(ctx, g):
         (pos,) = ctx.saved_tensors
-        K = pos.shape[1]
-        gx = g.index_select(0, pos[:, K - 1])
-        for j in range(K - 2, -1, -1):
-            gx = gx + g.index_select(0, pos[:, j])
-        return gx, None, None
+        return _gather_seq_sum(g, pos, g.dtype, reverse=True), None, None
 
 
 def _set_experts(arch, block, mode: str) -> None:
@@ -614,12 +592,17 @@ class _Capture:
             self.handles.append(arch.moe_block(moe_layer).register_forward_hook(moe_out))
         if init is not None:
             keep_set = set(self.names)
-            init_dense = unpack_dense_hout(init["dense"], init.get(HOUT_DENSE_TRIU_KEY))
-            self.dense = {
-                n: (t.to(dev, dtype=torch.float64) if self.fp64_gram else t.to(dev))
-                for n, t in init_dense.items()
-                if n in keep_set
-            }
+            triu_dims = init.get(HOUT_DENSE_TRIU_KEY) or {}
+            dst_dt = torch.float64 if self.fp64_gram else None
+            self.dense = {}
+            for n, t in init["dense"].items():
+                if n not in keep_set:
+                    continue
+                if n in triu_dims:
+                    u = unpack_sym_triu_fast(t, int(triu_dims[n]), device=dev)
+                    self.dense[n] = u.to(dtype=dst_dt) if (dst_dt is not None and u.dtype != dst_dt) else u
+                else:
+                    self.dense[n] = t.to(dev, dtype=dst_dt) if dst_dt is not None else t.to(dev)
 
     def _fwd(self, name):
         def f(mod, inp, out):
@@ -720,16 +703,22 @@ class _Capture:
         missing = [n for n in self.names if n not in self.dense]
         if missing:
             raise HoutError(f"{self.what}: no gradient reached linear(s) {missing}")
+        # Check finiteness on-device before D2H packing (avoids slow 450 MB CPU scans per layer).
+        gpu_fin = [torch.isfinite(self.dense[n]).all() for n in self.names if torch.is_tensor(self.dense[n]) and self.dense[n].is_floating_point()]
+        if gpu_fin and not bool(torch.stack(gpu_fin).all().item()):
+            for n in self.names:
+                t = self.dense[n]
+                if torch.is_tensor(t) and t.is_floating_point() and not _finite(t):
+                    raise HoutError(f"{self.what}: non-finite dense statistic {n}")
         dense_p, triu_dims = pack_dense_hout({n: self.dense[n] for n in self.names})
         out: dict = {"dense": dense_p}
         if triu_dims:
             out[HOUT_DENSE_TRIU_KEY] = triu_dims
         if self.ex is not None:
             out["experts"] = self.stats.result()
-        for kind, d in (("dense", out["dense"]), ("experts", out.get("experts", {}))):
-            for k, v in d.items():
+            for k, v in out["experts"].items():
                 if torch.is_tensor(v) and v.is_floating_point() and not _finite(v):
-                    raise HoutError(f"{self.what}: non-finite {kind} statistic {k}")
+                    raise HoutError(f"{self.what}: non-finite experts statistic {k}")
         return out
 
 
@@ -738,65 +727,25 @@ HOUT_DENSE_TRIU_KEY = "dense_triu"
 
 def pack_sym_triu(t: torch.Tensor) -> torch.Tensor:
     """Pack a 2-D square symmetric tensor ``[n, n]`` into contiguous 1-D upper-triangular storage ``[n*(n+1)//2]``."""
-    if t.ndim != 2 or t.shape[0] != t.shape[1]:
-        raise ValueError(f"pack_sym_triu expects a 2-D square tensor, got shape {tuple(t.shape)}")
-    n = int(t.shape[0])
-    if n == 0:
-        return torch.empty((0,), dtype=t.dtype, device=t.device)
-    tc = t.detach().contiguous()
-    out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
-    off = 0
-    for i in range(n):
-        k = n - i
-        out[off : off + k] = tc[i, i:]
-        off += k
-    return out
+    return pack_sym_triu_fast(t)
 
 
 def unpack_sym_triu(packed: torch.Tensor, n: int) -> torch.Tensor:
     """Reconstruct the bit-exact 2-D symmetric matrix ``[n, n]`` from 1-D upper-triangular ``packed``."""
-    ni = int(n)
-    if ni < 0:
-        raise ValueError(f"unpack_sym_triu: invalid dim {ni}")
-    expect = ni * (ni + 1) // 2
-    if packed.ndim != 1 or int(packed.numel()) != expect:
-        raise ValueError(
-            f"unpack_sym_triu: expected 1-D tensor of length {expect} for dim {ni}, got shape {tuple(packed.shape)}"
-        )
-    if ni == 0:
-        return torch.empty((0, 0), dtype=packed.dtype, device=packed.device)
-    p = packed.detach().contiguous()
-    out = torch.empty((ni, ni), dtype=p.dtype, device=p.device)
-    off = 0
-    for i in range(ni):
-        k = ni - i
-        out[i, i:] = p[off : off + k]
-        off += k
-    blk = 256
-    for i0 in range(0, ni, blk):
-        i1 = min(ni, i0 + blk)
-        sub = out[i0:i1, i0:i1]
-        for r in range(1, i1 - i0):
-            sub[r, :r] = sub[:r, r]
-        for j0 in range(i1, ni, blk):
-            j1 = min(ni, j0 + blk)
-            out[j0:j1, i0:i1] = out[i0:i1, j0:j1].T
-    return out
+    return unpack_sym_triu_fast(packed, n)
 
 
 def pack_dense_hout(dense: dict[str, torch.Tensor]) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
-    """Move dense ``H_out`` tensors to CPU and pack 2-D square symmetric matrices as 1-D upper triangles."""
+    """Pack 2-D square symmetric dense ``H_out`` matrices as 1-D upper triangles (on-device before D2H) and move to CPU."""
     packed: dict[str, torch.Tensor] = {}
     triu_dims: dict[str, int] = {}
     for name, t in dense.items():
         if torch.is_tensor(t):
-            tc = t.detach().cpu()
-            if tc.ndim == 2 and tc.shape[0] == tc.shape[1] and tc.shape[0] > 0:
-                packed[name] = pack_sym_triu(tc)
-                triu_dims[name] = int(tc.shape[0])
+            if t.ndim == 2 and t.shape[0] == t.shape[1] and t.shape[0] > 0:
+                packed[name] = pack_sym_triu_fast(t).detach().cpu()
+                triu_dims[name] = int(t.shape[0])
             else:
-                packed[name] = tc
-            del tc
+                packed[name] = t.detach().cpu()
         else:
             packed[name] = t
     return packed, triu_dims
@@ -1167,23 +1116,44 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         return _Rows(gdir / f"g{par}.bin", (span()[1], S, CW), arch.dtype, create, dev=dev)
 
     def _load_checked(p: Path, expected_sha: str | None, label: str, *, weights_only: bool | None = False) -> dict:
-        if not p.exists() or file_sha256(p) != expected_sha:
-            raise HoutError(f"{p}: {label} missing or altered; delete {work} and the output to restart")
-        return torch.load(p, map_location="cpu") if weights_only is None else torch.load(p, map_location="cpu", weights_only=weights_only)
+        return _load_verified_torch_checked(
+            p, expected_sha, label, work_dir=work, weights_only=weights_only, error_cls=HoutError,
+        )
 
     def _save_checked(p: Path, obj: dict, table: dict, key: str | None = None) -> Path:
         p.parent.mkdir(exist_ok=True)
         table[p.name if key is None else key] = atomic_hash_torch_save(obj, p)
         return p
 
+    carry_read_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-carry-rd")
+    carry_pref: dict = {}
+
+    def _carry_prefetch(name: str, k: int) -> None:
+        if st["chunk"] == 0:
+            return
+        ck = (st["chunk"] - 1, k, name)
+        if ck in carry_pref:
+            return
+        p = work / "carry" / f"c{st['chunk'] - 1}_k{k}_{name}"
+        sha = st["carry"].get(p.name)
+        carry_pref[ck] = carry_read_pool.submit(_load_checked, p, sha, "carried sums")
+
     def carry_in(name: str, k: int) -> dict | None:
         if st["chunk"] == 0:
             return None
+        ck = (st["chunk"] - 1, k, name)
+        fut = carry_pref.pop(ck, None)
+        if fut is not None:
+            return fut.result()
         p = work / "carry" / f"c{st['chunk'] - 1}_k{k}_{name}"
         return _load_checked(p, st["carry"].get(p.name), "carried sums")
 
     def carry_out(name: str, k: int, state: dict) -> Path:
-        return _save_checked(work / "carry" / f"c{st['chunk']}_k{k}_{name}", state, st["carry"])
+        p = work / "carry" / f"c{st['chunk']}_k{k}_{name}"
+        p.parent.mkdir(exist_ok=True)
+        _drain_saves(max_keep=3)
+        save_q.append(("carry", p.name, save_pool.submit(atomic_hash_torch_save, state, p)))
+        return p
 
     def loop_in(l: int, j: int) -> dict:
         p = work / "loop" / f"{names[l]}.a{j:03d}"
@@ -1220,16 +1190,16 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     )
     min_bwd_layer = ((min_needed_layer // SEG) * SEG) if (SEG > 1 and min_needed_layer < L) else min(min_needed_layer, L)
 
-    save_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-save")
+    save_pool = ThreadPoolExecutor(max_workers=3, thread_name_prefix="hout-save")
     save_q: deque = deque()
 
     def _drain_saves(max_keep: int = 0, *, nonblocking: bool = False) -> bool:
         drained = False
         while len(save_q) > max_keep:
-            if nonblocking and not save_q[0][1].done():
+            if nonblocking and not save_q[0][2].done():
                 break
-            k_f, fut = save_q.popleft()
-            st["files"][k_f] = fut.result()
+            tbl_k, k_f, fut = save_q.popleft()
+            st[tbl_k][k_f] = fut.result()
             drained = True
         return drained
 
@@ -1239,15 +1209,27 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         st.update(upd)
         _atomic_json(st_p, st)
 
-    def free():
-        free_cuda_mem(torch.device(dev), min_free_gib=8.0)
+    def _release_layer(lm) -> None:
+        """Break bound-method reference cycles on routed experts so ``del`` frees VRAM without ``gc.collect()``."""
+        ex = arch.experts(lm) if lm is not None else None
+        if ex is not None and "forward" in getattr(ex, "__dict__", ()):
+            del ex.__dict__["forward"]
+
+    def free(*, force_gc: bool = False):
+        d = torch.device(dev)
+        eff_force = bool(force_gc or SEG > 1)
+        if not eff_force and d.type == "cuda" and torch.cuda.is_available():
+            from fitq.convert.runner import free_vram_bytes
+            if free_vram_bytes(d) >= (12 << 30):
+                return
+        free_cuda_mem(d, min_free_gib=None if eff_force else 12.0, collect_gc=True)
 
     def save(name: str, res: dict, *, async_ok: bool = True) -> Path:
         p = out / name
         p.parent.mkdir(exist_ok=True)
         if async_ok:
-            _drain_saves(max_keep=1)
-            save_q.append((name, save_pool.submit(atomic_hash_torch_save, res, p)))
+            _drain_saves(max_keep=3)
+            save_q.append(("files", name, save_pool.submit(atomic_hash_torch_save, res, p)))
             return p
         st["files"][name] = atomic_hash_torch_save(res, p)
         return p
@@ -1348,6 +1330,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         if src is not None:
             src.close()
         w3 = time.time()
+        for _lm in lay.values():
+            _release_layer(_lm)
         lay.clear()
         del src, dst
         free()
@@ -1395,6 +1379,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         else:
             l0 = seq_rev[0]
             init = loop_in(l0, min(later)) if later else carry_in(names[l0], k)
+            if nxt_pref is not None and st["chunk"] > 0 and not looped:
+                _carry_prefetch(names[nxt_pref], k)
             init_by_l[l0] = init
             caps = {
                 l0: _Capture(
@@ -1540,6 +1526,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             for l_skip in range(min_bwd_layer):
                 p = store(names[l_skip], {"dense": {}}, k)
         w4 = time.time()
+        for _lm in lay.values():
+            _release_layer(_lm)
         lay.clear()
         del src, gin, gout
         free()
@@ -1549,6 +1537,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"], min_bwd_layer=min_bwd_layer,
         )
         tag_c = "" if is_seg else ctag()
+        if not is_seg and nxt.get("phase") == "fwd":
+            _drain_saves(0)
         done_step("bwd", ts, **nxt)
         if is_seg or (was_last and first_app):
             for l in seq_rev:
@@ -1571,6 +1561,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 (work / "carry" / n_c).unlink(missing_ok=True)
                 st["carry"].pop(n_c)
             _atomic_json(st_p, st)
+            free(force_gc=True)
         bwd_prog.record(st["secs"]["bwd"][-1])
         bwd_stat = bwd_prog.format_status()
         log(f"hout: backward {ltag}{dtag}{tag_c} {st['secs']['bwd'][-1]:.0f}s (layer read {w1 - w0:.1f}s, rows "
@@ -1664,6 +1655,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         if g0 is not None:
             g0.close()
         src.close()
+        if m is not None:
+            _release_layer(arch.mtp_layer(m))
         del m, cap, W, src, g0
         free()
         if valid_mask is not None:
@@ -1785,6 +1778,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         try:
             _drain_saves(0)
         finally:
+            for fut_c in carry_pref.values():
+                fut_c.cancel()
+            carry_pref.clear()
+            carry_read_pool.shutdown(wait=True, cancel_futures=True)
             save_pool.shutdown(wait=True)
             reads.close()
             prec.restore()

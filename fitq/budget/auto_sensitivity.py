@@ -119,6 +119,11 @@ from fitq.budget.probe_math import (
     width_order_for,
 )
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER, preset_role_ratio
+from fitq.budget.sens_fast import (
+    AsyncCleanWriter,
+    AsyncLayerBuildPrefetcher,
+    release_layer_mod as _release_layer_mod,
+)
 from fitq.convert.a8 import quantize_activation_a8_orig_basis  # noqa: F401
 from fitq.budget.sens_clean import (
     ADAPTIVE_ROUTE_BATCH_ROWS,
@@ -310,7 +315,7 @@ def run_auto_sensitivity(
     prev_fp32_state = set_tf32_fp32() if dev.type == "cuda" else None
 
     from fitq.convert.arch import load_arch
-    arch = own_read_pool = prefetcher = spill_dir = hist_dir = hist_store = clean_reader = origin_hist = None
+    arch = own_read_pool = prefetcher = clean_writer = spill_dir = hist_dir = hist_store = clean_reader = origin_hist = None
     _shm_cm = guard_fitq_shm_cache(cache_path, kind="clean", reap=(shard is None and clean_shard is None and route_only_slice is None))
     _shm_cm.__enter__()
     try:
@@ -329,7 +334,7 @@ def run_auto_sensitivity(
             min(32 << 30, max(1 << 30, int(max(0, avail_host_ram) * 0.20) // max(1, num_shards)))
             if is_looped else 0
         )
-        prefetcher = _LayerPrefetcher(
+        _base_prefetcher = _LayerPrefetcher(
             arch, dev=dev, raw_cache_cap_bytes=raw_cache_cap,
             priority_layers={l for l, apps in apps_of.items() if len(apps) > 1},
             vram_reserve_gib=(
@@ -338,6 +343,7 @@ def run_auto_sensitivity(
                 else _proportional_vram_reserve_gib(dev, max_gib=18.0, frac=0.35)
             ),
         )
+        prefetcher = AsyncLayerBuildPrefetcher(_base_prefetcher, arch, dev, is_looped=is_looped)
         tok_target = (16384 if (fb := _vram_budget_bytes(dev, reserve_gib=4.0)) >= (32 << 30) else (8192 if fb >= (16 << 30) else 4096)) if dev.type == "cuda" else 4096
         row_bs = max(1, min(B, tok_target // max(1, S)))
 
@@ -964,8 +970,29 @@ def run_auto_sensitivity(
                 return pwrite_raw_tensor_rows(cache_path, filename, t_cpu, cs_r0, B_full)
             return _write_clean_bin(cache_path, filename, t_cpu)
 
+        clean_writer = AsyncCleanWriter(_write_clean_step) if (write_clean_cache and cache_path is not None) else None
+
+        def _submit_clean_step(key: str, filename: str, t_cpu: torch.Tensor) -> None:
+            if clean_writer is not None:
+                clean_writer.submit(key, filename, t_cpu, clean_entries_written)
+            else:
+                clean_entries_written[key] = _write_clean_step(filename, t_cpu)
+
+        def _free_mem_step() -> None:
+            if dev.type == "cuda" and torch.cuda.is_available():
+                try:
+                    from fitq.convert.runtime.compat import mem_get_info as _step_mem_info
+                    free_v, tot_v = _step_mem_info(dev)
+                    if tot_v > 0 and free_v >= int(tot_v * 0.25):
+                        return
+                except Exception:
+                    pass
+            _free_mem(dev)
+
         def _finalize_clean_routes_and_cache(final_hist_map: Any) -> tuple[torch.Tensor | None, dict | None]:
             nonlocal route_counts, eff_route_rows
+            if clean_writer is not None:
+                clean_writer.drain(clean_entries_written)
             h_fn, early_ret, route_counts, eff_route_rows = _finalize_clean_routes_and_cache_impl(
                 final_hist_map, clean_reader=clean_reader, clean_shard=clean_shard, cache_path=cache_path,
                 write_clean_cache=write_clean_cache, clean_only=clean_only, clean_sig=clean_sig,
@@ -1032,7 +1059,7 @@ def run_auto_sensitivity(
             h_embed_cpu = torch.cat([(arch.history_out(eb) if has_history else eb).detach().cpu()
                                      for r0 in range(0, B, row_bs) for eb in (arch.embed(ids[r0:min(B, r0 + row_bs)]),)], dim=0)
             if write_clean_cache and cache_path is not None:
-                clean_entries_written["0"] = _write_clean_step("h000.bin", h_embed_cpu)
+                _submit_clean_step("0", "h000.bin", h_embed_cpu)
 
         origin_hist_dir = out_path / f".sens_orig_s{shard_idx}"
         origin_hist: _TensorSpillStore | None = None
@@ -1057,7 +1084,7 @@ def run_auto_sensitivity(
         W_wave = resolve_stream_wave_size(
             stream_wave_size, stream_ram_cap_bytes=stream_ram_cap_bytes * eff_shards, slot_bytes=slot_bytes,
             est_live_slots_per_stream=est_live_slots, total_streams=total_planned_streams,
-            has_history=has_history, num_shards=eff_shards,
+            has_history=has_history, num_shards=eff_shards, stream_vram_cap_bytes=stream_vram_cap_bytes,
         )
         waves, _ = (([], 0) if clean_only else plan_stream_waves(
             origin_layers, by_layer, my_anchor_layers=my_anchor_layers, my_direct_uids=my_direct_uids,
@@ -1109,9 +1136,10 @@ def run_auto_sensitivity(
                                          attn_memo, need_iso=do_iso, need_direct_here=need_direct_here,
                                          need_anchor_here=(l in my_anchor_layers), emit_stream=_emit_w, wave_filter=w_spec[l])
                             del h_cur_run, h_cur_o, h_out_o
+                        _release_layer_mod(arch, layer_mod)
                         del layer_mod
                         attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
-                    _free_mem(dev)
+                    _free_mem_step()
                     _maybe_log_progress(f"wave {w_idx + 1}/{len(waves)}", l - min_l + 1, n_layers - min_l, f"streams={len(wave_streams)}")
                 wave_eval: list[tuple[str, str, Any, torch.Tensor, tuple[int, str] | None]] = []
                 for pt, kind, key, slot, also_submap in wave_streams:
@@ -1139,9 +1167,10 @@ def run_auto_sensitivity(
                         _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
                                      need_iso=True, need_direct_here=[], need_anchor_here=False,
                                      emit_stream=lambda *_a, **_k: None)
+                        _release_layer_mod(arch, layer_mod)
                         del h_cur_run, h_cur_cpu, h_out_cpu, layer_mod
                         attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
-                    _free_mem(dev)
+                    _free_mem_step()
                     _maybe_log_progress("iso_layer", pos_i + 1, len(standalone_iso_layers))
                 for w_idx, w_spec in enumerate(waves):
                     _run_nl_wave(w_idx, w_spec, clean_reader, h_final_norm_cpu, allow_iso=True)
@@ -1186,7 +1215,7 @@ def run_auto_sensitivity(
                         h_out_cpu = _run_layer_batched(layer_mod, l, {l: h_cur_run}, l, record_routes=need_clean_routes,
                                                        attn_memo=attn_memo, attn_mode="record" if attn_memo is not None else "off")
                         if write_clean_cache and cache_path is not None:
-                            clean_entries_written[str(l + 1)] = _write_clean_step(f"h{l + 1:03d}.bin", h_out_cpu)
+                            _submit_clean_step(str(l + 1), f"h{l + 1:03d}.bin", h_out_cpu)
                         if h_extra_cpu is not None and extra_route_ids is not None:
                             h_extra_cpu = _run_layer_batched(layer_mod, l, {l: h_extra_cpu}, l, record_routes=True,
                                                              tok_ids=extra_route_ids, tok_domains=extra_route_domains,
@@ -1205,11 +1234,12 @@ def run_auto_sensitivity(
                             _probe_layer(layer_mod, l, [l], {l: h_cur_run}, {l: h_out_cpu}, attn_memo,
                                          need_iso=need_iso, need_direct_here=need_direct_here,
                                          need_anchor_here=need_anchor_here, emit_stream=_emit_fused, wave_filter=wf_l)
+                        _release_layer_mod(arch, layer_mod)
                         del h_cur_run, layer_mod
                         attn_memo = None  # _AttnMemo holds the layer's attn/MLP modules; release it with the layer
                         h_cur_cpu = h_out_cpu
                         del h_out_cpu
-                    _free_mem(dev)
+                    _free_mem_step()
                     _maybe_log_progress("layer", pos_l + 1, len(layers_to_run), f"streams={len(fused_streams)}")
 
                 del h_extra_cpu
@@ -1247,9 +1277,10 @@ def run_auto_sensitivity(
                         y_clean = _run_layer_batched(layer_mod, l, hist_store, app_idx, record_routes=need_clean_routes)
                         hist_store.put(app_idx + 1, y_clean)
                         if write_clean_cache and cache_path is not None:
-                            clean_entries_written[str(app_idx + 1)] = _write_clean_step(f"h{app_idx + 1:03d}.bin", y_clean)
+                            _submit_clean_step(str(app_idx + 1), f"h{app_idx + 1:03d}.bin", y_clean)
+                        _release_layer_mod(arch, layer_mod)
                         del y_clean, layer_mod
-                    _free_mem(dev)
+                    _free_mem_step()
                     _maybe_log_progress("clean_step", app_idx + 1, len(sched))
                 if need_clean_routes and extra_route_ids is not None and int(extra_route_ids.shape[0]) > 0:
                     _run_extra_routing_pass(extra_route_ids, extra_route_domains, extra_route_vm)
@@ -1411,6 +1442,8 @@ def run_auto_sensitivity(
         }
         del W_head_dev, h_final_norm_cpu
     finally:
+        if clean_writer is not None:
+            clean_writer.close()
         if prefetcher is not None:
             prefetcher.close()
         if hist_store is not None:

@@ -701,12 +701,14 @@ def resolve_stream_wave_size(
     total_streams: int,
     has_history: bool,
     num_shards: int = 1,
+    stream_vram_cap_bytes: int = 0,
 ) -> int:
-    """Resolve ``--stream-wave-size`` (``'auto'`` or positive int) for bounded-RAM wave propagation.
+    """Resolve ``--stream-wave-size`` (``'auto'`` or positive int) for bounded-RAM/VRAM wave propagation.
 
-    Divides ``stream_ram_cap_bytes`` by ``num_shards`` (default ``1``) and sizes auto waves from
-    the per-shard RAM budget (clamped to ``[2, min(total_streams, 12)]``) so multi-GPU hosts stay
-    memory-bounded without holding dozens of full hidden-state streams per shard in RAM.
+    Divides ``stream_ram_cap_bytes`` by ``num_shards`` (default ``1``), accounts for bounded GPU
+    stream capacity ``stream_vram_cap_bytes`` when resident streams stay in VRAM, and clamps auto
+    waves to ``[2, min(total_streams, 12)]`` so multi-GPU hosts stay memory-bounded without
+    re-running full model passes needlessly.
     """
     is_auto = stream_wave_size is None or (isinstance(stream_wave_size, str) and stream_wave_size.strip().lower() == "auto")
     if isinstance(num_shards, bool) or int(num_shards) < 1:
@@ -726,10 +728,11 @@ def resolve_stream_wave_size(
         return max(1, tot_s)
     per_stream_bytes = max(1, int(est_live_slots_per_stream)) * max(1, int(slot_bytes))
     per_shard_cap_b = max(0, int(stream_ram_cap_bytes)) // int(num_shards)
+    eff_cap_b = max(per_shard_cap_b, max(0, int(stream_vram_cap_bytes)))
     # Tiny synthetic tensors (< 64 MiB total AND within per-shard RAM cap) stay single-wave.
-    if tot_s * per_stream_bytes <= min(per_shard_cap_b, 64 << 20):
+    if tot_s * per_stream_bytes <= min(eff_cap_b, 64 << 20):
         return tot_s
-    fit = int(per_shard_cap_b // per_stream_bytes)
+    fit = int(eff_cap_b // per_stream_bytes)
     return max(2, min(tot_s, fit, DEFAULT_AUTO_STREAM_WAVE_MAX))
 
 
