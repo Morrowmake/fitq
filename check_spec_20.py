@@ -1,0 +1,499 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""FITQ 2.0-dev specification conformance checker (S2-v2):
+
+Compiles an independent C99 reference decoder (-std=c99 -O2 -Wall -Wextra -Werror) implementing
+all 15 unified FITQ 2.0-dev trellis codes (fq0p5..fq6), planar fine unpacking (f_bits 0..4),
+short packedrow rings, signed-i8 (q ^ 0x80) factored-centre dot equivalence, and normative
+block-128 A8 FP32 ties-to-even quantization, and cross-checks every vector bit-for-bit (0 ULP)
+against the Python reference implementation.
+
+Usage:
+  python3 check_spec_20.py
+  python3 check_spec_20.py --plant-fault   # planted 1-bit faults (must exit 1)
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import math
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from fitq.convert.a8 import quantize_activation_a8
+from fitq.format.codes import CODES_20, CodeChoice
+from fitq.format.container import (
+    FORMAT_VERSION_20,
+    NAMES_01,
+    ExactTensor,
+    HxFormatError,
+    Plain8Tensor,
+    Writer,
+    dequant_packed,
+    read as fitq_read,
+    split_rings_to_states,
+    rings_to_states,
+    split_ring_words,
+    weights_sha256_of,
+)
+from fitq.format.hadamard import RHT
+
+
+ALL_15_CODES = (
+    "fq0p5", "fq0p75", "fq1", "fq1p25", "fq1p5", "fq1p75",
+    "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6",
+)
+SHORT_RINGS = (
+    ("fq0p5", 64),
+    ("fq0p75", 192),
+    ("fq1", 160),
+    ("fq5p5", 128),
+)
+
+
+C99_DECODER = r"""
+#include <fenv.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static const uint32_t K0[4] = { 0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u };
+static const uint32_t K1[4] = { 0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u };
+
+typedef struct {
+  const char *name;
+  int mode_id; /* 1=Q2, 2=Q3, 3=Q4, 16=U4_V8, 17=V16_TERN, 19=V16_LIN */
+  int V;
+  int L;
+  int kS_c;
+  int f_bits;
+  int sc;
+  int delta;
+  int W;
+  float centre;
+  uint32_t unit_u32;
+} fq2_code;
+
+static const fq2_code FQ2_CODES[] = {
+  { "fq0p5",  19, 16, 32,  8, 0, 1, 0,  4,   1.5f, 0x3F40BFF2u },
+  { "fq0p75", 17, 16, 32, 12, 0, 1, 0,  6,   1.0f, 0x3FA43882u },
+  { "fq1",    16,  8, 32,  8, 0, 1, 0,  8,   7.5f, 0x3E56958Au },
+  { "fq1p25",  1,  8, 32, 10, 0, 1, 0, 10,  15.0f, 0x3E18AD25u },
+  { "fq1p5",   1,  8, 32, 12, 0, 1, 0, 12,  15.0f, 0x3E19EED5u },
+  { "fq1p75",  1,  4, 32,  7, 0, 1, 0, 14,  15.0f, 0x3E24ED9Bu },
+  { "fq2",     2,  4, 32,  8, 0, 1, 0, 16,  22.5f, 0x3E004030u },
+  { "fq2p5",   2,  4, 32, 10, 0, 1, 0, 20,  22.5f, 0x3E05617Au },
+  { "fq3",     1,  4, 32,  8, 1, 1, 8, 24,  19.0f, 0x3E18A01Cu },
+  { "fq3p5",   1,  4, 24,  6, 2, 1, 4, 28,  21.0f, 0x3E14F4B8u },
+  { "fq4",     2,  4, 32,  8, 2, 1, 4, 32,  28.5f, 0x3DF62ACFu },
+  { "fq4p5",   2,  4, 32, 10, 2, 1, 4, 36,  28.5f, 0x3DFCE181u },
+  { "fq5",     2,  4, 32,  8, 3, 4, 7, 40, 114.5f, 0x3D073D59u },
+  { "fq5p5",   2,  4, 24,  6, 4, 3, 4, 44,  97.5f, 0x3D1DDC2Bu },
+  { "fq6",     3,  4, 32,  8, 4, 3, 4, 48, 120.0f, 0x3D116618u },
+};
+
+static const int N_FQ2_CODES = (int)(sizeof(FQ2_CODES) / sizeof(FQ2_CODES[0]));
+
+static const fq2_code *fq2_by_name(const char *name) {
+  for (int i = 0; i < N_FQ2_CODES; i++) {
+    if (strcmp(FQ2_CODES[i].name, name) == 0) return &FQ2_CODES[i];
+  }
+  return NULL;
+}
+
+static float u32_to_f32(uint32_t b) {
+  float f;
+  memcpy(&f, &b, 4);
+  return f;
+}
+
+static uint32_t f32_to_u32(float f) {
+  uint32_t b;
+  memcpy(&b, &f, 4);
+  return b;
+}
+
+static void ring_word_counts(const fq2_code *c, int n_steps, int *w_c, int *w_f) {
+  *w_c = (n_steps * c->kS_c + 31) / 32;
+  if (c->f_bits == 0) *w_f = 0;
+  else if (c->f_bits == 1) *w_f = (n_steps + 7) / 8;
+  else if (c->f_bits == 2) *w_f = n_steps / 4;
+  else if (c->f_bits == 3) *w_f = (3 * n_steps + 7) / 8;
+  else *w_f = n_steps / 2;
+}
+
+static int check_pad_bits_v2(const fq2_code *c, const uint32_t *w, int ring_vals) {
+  if (ring_vals <= 0 || ring_vals > 256 || (ring_vals % 32) != 0) return -1;
+  if (c->V == 16 && (ring_vals % 64) != 0) return -1;
+  int n_steps = ring_vals / c->V;
+  if (n_steps * c->kS_c < c->L) return -1;
+  if ((n_steps % 4) != 0) return -1;
+  int wc = 0, wf = 0;
+  ring_word_counts(c, n_steps, &wc, &wf);
+  int cpad = 32 * wc - n_steps * c->kS_c;
+  if (cpad > 0 && (w[wc - 1] & ((1u << cpad) - 1u)) != 0u) return -2;
+  if (c->f_bits == 1 && (n_steps % 8) == 4) {
+    if ((w[wc + wf - 1] & 0xF0F0F0F0u) != 0u) return -3;
+  } else if (c->f_bits == 3 && (n_steps % 8) == 4) {
+    if (((w[wc + wf - 2] | w[wc + wf - 1]) & 0xC0C0C0C0u) != 0u) return -3;
+  }
+  return 0;
+}
+
+static int get_bit_msb(const uint32_t *w, int bit_pos) {
+  return (int)((w[bit_pos >> 5] >> (31 - (bit_pos & 31))) & 1u);
+}
+
+static void decode_ring_v2(const fq2_code *c, const uint32_t *w, int ring_vals, uint8_t *out_q) {
+  int n_steps = ring_vals / c->V;
+  int wc = 0, wf = 0;
+  ring_word_counts(c, n_steps, &wc, &wf);
+  int B = n_steps * c->kS_c;
+
+  uint32_t fw[64];
+  memset(fw, 0, sizeof(fw));
+  if (c->f_bits > 0) {
+    const uint32_t *pw = w + wc;
+    if (c->f_bits == 1) {
+      int ng = n_steps / 8, rem = n_steps % 8;
+      for (int g = 0; g < ng; g++) {
+        uint32_t u = pw[g];
+        for (int s = 0; s < 8; s++) fw[8 * g + s] = (u >> s) & 0x01010101u;
+      }
+      if (rem == 4) {
+        uint32_t u = pw[ng];
+        for (int s = 0; s < 4; s++) fw[8 * ng + s] = (u >> s) & 0x01010101u;
+      }
+    } else if (c->f_bits == 2) {
+      for (int g = 0; g < n_steps / 4; g++) {
+        uint32_t u = pw[g];
+        for (int s = 0; s < 4; s++) fw[4 * g + s] = (u >> (2 * s)) & 0x03030303u;
+      }
+    } else if (c->f_bits == 3) {
+      int ng = n_steps / 8, rem = n_steps % 8;
+      for (int g = 0; g < ng; g++) {
+        uint32_t u0 = pw[3 * g + 0], u1 = pw[3 * g + 1], u2 = pw[3 * g + 2];
+        fw[8 * g + 0] = u0 & 0x07070707u;
+        fw[8 * g + 1] = (u0 >> 3) & 0x07070707u;
+        fw[8 * g + 2] = u1 & 0x07070707u;
+        fw[8 * g + 3] = (u1 >> 3) & 0x07070707u;
+        fw[8 * g + 4] = u2 & 0x07070707u;
+        fw[8 * g + 5] = (u2 >> 3) & 0x07070707u;
+        fw[8 * g + 6] = ((u0 >> 6) & 0x03030303u) | ((u1 >> 4) & 0x04040404u);
+        fw[8 * g + 7] = ((u1 >> 7) & 0x01010101u) | ((u2 >> 5) & 0x06060606u);
+      }
+      if (rem == 4) {
+        uint32_t u0 = pw[3 * ng + 0], u1 = pw[3 * ng + 1];
+        fw[8 * ng + 0] = u0 & 0x07070707u;
+        fw[8 * ng + 1] = (u0 >> 3) & 0x07070707u;
+        fw[8 * ng + 2] = u1 & 0x07070707u;
+        fw[8 * ng + 3] = (u1 >> 3) & 0x07070707u;
+      }
+    } else if (c->f_bits == 4) {
+      for (int g = 0; g < n_steps / 2; g++) {
+        uint32_t u = pw[g];
+        fw[2 * g + 0] = u & 0x0F0F0F0Fu;
+        fw[2 * g + 1] = (u >> 4) & 0x0F0F0F0Fu;
+      }
+    }
+  }
+
+  for (int t = 0; t < n_steps; t++) {
+    int end_bit = (t + 1) * c->kS_c;
+    uint32_t st = 0;
+    for (int i = 0; i < c->L; i++) {
+      int pos = (end_bit - c->L + i) % B;
+      if (pos < 0) pos += B;
+      st = (st << 1) | (uint32_t)get_bit_msb(w, pos);
+    }
+    int ph = t & 3;
+    uint32_t A = st * K0[ph];
+    uint32_t Bw = st * K1[ph];
+    int nq = c->V / 4;
+    for (int q = 0; q < nq; q++) {
+      uint32_t cw = 0;
+      if (c->mode_id == 1) {
+        uint32_t X = (q == 0) ? A : Bw;
+        cw = X - 15u * ((X >> 4) & 0x0F0F0F0Fu);
+      } else if (c->mode_id == 2) {
+        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw & 0x0F0F0F0Fu);
+      } else if (c->mode_id == 3) {
+        cw = (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (Bw - 15u * ((Bw >> 4) & 0x0F0F0F0Fu));
+      } else if (c->mode_id == 16) {
+        cw = (q == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
+      } else if (c->mode_id == 17) {
+        uint32_t S = A - ((A >> 1) & 0x55555555u);
+        cw = (S >> (2 * q)) & 0x03030303u;
+      } else if (c->mode_id == 19) {
+        cw = (A >> (2 * q)) & 0x03030303u;
+      }
+      for (int e = 0; e < 4; e++) {
+        int v = 4 * q + e;
+        uint32_t cv = (cw >> (8 * e)) & 0xFFu;
+        uint32_t fv = (c->f_bits > 0 && v < 4) ? ((fw[t] >> (8 * v)) & 0xFFu) : 0u;
+        out_q[t * c->V + v] = (uint8_t)((uint32_t)c->sc * cv + (uint32_t)c->delta * fv);
+      }
+    }
+  }
+}
+
+static void quantize_a8_block128(const float *x, int n, int8_t *a_out, float *scale_out) {
+  fesetround(FE_TONEAREST);
+  for (int b0 = 0; b0 < n; b0 += 128) {
+    float amax = 0.0f;
+    for (int i = 0; i < 128; i++) {
+      float v = fabsf(x[b0 + i]);
+      if (v > amax) amax = v;
+    }
+    if (amax < 1e-8f) amax = 1e-8f;
+    float s_inv = 127.0f / amax;
+    scale_out[b0 / 128] = amax / 127.0f;
+    for (int i = 0; i < 128; i++) {
+      float r = nearbyintf(x[b0 + i] * s_inv);
+      if (r < -127.0f) r = -127.0f;
+      if (r > 127.0f) r = 127.0f;
+      a_out[b0 + i] = (int8_t)((int)r);
+    }
+  }
+}
+"""
+
+
+def _deterministic_words(code_name: str, ring_vals: int) -> list[int]:
+    cc = CodeChoice(code_name, snapshot="2.0-dev")
+    n_steps = ring_vals // cc.V
+    wc = (n_steps * cc.pm.kS_c + 31) // 32
+    if cc.pm.f_bits > 0:
+        wc, wf = split_ring_words(n_steps, cc.pm.kS_c, cc.pm.f_bits)
+    else:
+        wf = 0
+    total = wc + wf
+    words: list[int] = []
+    for i in range(total):
+        h = hashlib.sha256(f"fitq20-golden:{code_name}:{ring_vals}:{i}".encode()).digest()
+        words.append(int.from_bytes(h[:4], "little"))
+    # Clear valid trailing pad bits cleanly
+    cpad = 32 * wc - n_steps * cc.pm.kS_c
+    if cpad > 0:
+        words[wc - 1] &= (~((1 << cpad) - 1)) & 0xFFFFFFFF
+    if cc.pm.f_bits == 1 and (n_steps % 8) == 4:
+        words[wc + wf - 1] &= 0x0F0F0F0F
+    elif cc.pm.f_bits == 3 and (n_steps % 8) == 4:
+        words[wc + wf - 2] &= 0x3F3F3F3F
+        words[wc + wf - 1] &= 0x3F3F3F3F
+    return words
+
+
+def _python_decode_ring(code_name: str, words: list[int], ring_vals: int) -> tuple[list[int], list[int]]:
+    cc = CodeChoice(code_name, snapshot="2.0-dev")
+    n_steps = ring_vals // cc.V
+    arr = np.asarray(words, dtype=np.uint32).reshape(1, -1)
+    if cc.pm.is_split:
+        st = split_rings_to_states(arr, cc.L, cc.pm.kS_c, cc.pm.f_bits, n_steps, f"{code_name}/{ring_vals}")
+    else:
+        wc_t = torch.from_numpy(arr.astype(np.int64))
+        st = rings_to_states(wc_t, cc.L, cc.kS, n_steps)
+    q = cc.qbytes_cpu(st).reshape(-1)
+    s_row = torch.tensor([0.1375], dtype=torch.float32)
+    w_f32 = dequant_packed(q.unsqueeze(0), float(cc.centre), float(np.float32(cc.unit)), s_row).reshape(-1)
+    w_u32 = [struct.unpack("<I", struct.pack("<f", float(x)))[0] for x in w_f32.tolist()]
+    return [int(x) for x in q.tolist()], w_u32
+
+
+def check(plant_fault: bool = False) -> int:
+    # 1. Build 19 deterministic golden vectors (15 full tiles + 4 short rings) from Python reference
+    vectors: list[tuple[str, int, list[int], list[int], list[int]]] = []
+    for cname in ALL_15_CODES:
+        w = _deterministic_words(cname, 256)
+        q, wu = _python_decode_ring(cname, w, 256)
+        vectors.append((cname, 256, w, q, wu))
+    for cname, rvals in SHORT_RINGS:
+        w = _deterministic_words(cname, rvals)
+        q, wu = _python_decode_ring(cname, w, rvals)
+        vectors.append((cname, rvals, w, q, wu))
+
+    # Verify Python spec unit hex matches C99 table for every code
+    for cname in ALL_15_CODES:
+        cc = CodeChoice(cname, snapshot="2.0-dev")
+        u_hex = struct.unpack("<I", struct.pack("<f", float(np.float32(cc.unit))))[0]
+        if f"0x{u_hex:08X}u" not in C99_DECODER:
+            print(f"S2-v2 FAIL: {cname} Python unit 0x{u_hex:08X} does not match C99 table!", file=sys.stderr)
+            return 1
+
+    # 2. Build deterministic block-128 A8 tie/spike/zero-floor test vector (256 floats = 2 blocks)
+    x_a8 = np.zeros(256, dtype=np.float32)
+    # Block 0: exact half-way ties (0.5, 1.5, 2.5, -0.5, -1.5, -2.5) with amax = 127.0 -> s_inv = 1.0 exactly!
+    x_a8[0] = 127.0
+    x_a8[1] = 0.5
+    x_a8[2] = 1.5
+    x_a8[3] = 2.5
+    x_a8[4] = -0.5
+    x_a8[5] = -1.5
+    x_a8[6] = -2.5
+    x_a8[7] = -127.0
+    for i in range(8, 128):
+        x_a8[i] = float(np.float32(math.sin(i * 1.3) * 37.25))
+    # Block 1: all zeros -> tests exact 1e-8 zero floor
+    U_id = RHT(256, 0, 1)
+    a_py, sc_py = quantize_activation_a8(torch.from_numpy(x_a8).unsqueeze(0), U_id, block_size=128)
+    a_py_list = [int(v) for v in a_py.reshape(-1).tolist()]
+    sc_py_u32 = [struct.unpack("<I", struct.pack("<f", float(v)))[0] for v in sc_py.reshape(-1).tolist()]
+
+    if plant_fault:
+        # Flip 1 bit in fq5p5 vector word 0 (must trigger C99 mismatch!)
+        c0, r0, w0, q0, wu0 = vectors[13]  # fq5p5
+        w0 = list(w0)
+        w0[0] ^= 1
+        vectors[13] = (c0, r0, w0, q0, wu0)
+
+    # 3. Emit standalone C99 test driver and compile with -std=c99 -O2 -Wall -Wextra -Werror
+    lines = [
+        C99_DECODER,
+        "int main(void) {",
+        "  uint8_t q[256];",
+        "  const fq2_code *c;",
+        "  /* Unknown code refusal */",
+        '  if (fq2_by_name("t4") || fq2_by_name("fq7") || fq2_by_name("")) return 9;',
+        "  /* All-zero invariant for all 15 codes */",
+        "  for (int ci = 0; ci < N_FQ2_CODES; ci++) {",
+        "    static const uint32_t z[48] = {0};",
+        "    decode_ring_v2(&FQ2_CODES[ci], z, 256, q);",
+        "    for (int i = 0; i < 256; i++) if (q[i] != 0) return 11;",
+        "  }",
+        "  /* Planted pad-bit & V16 width faults MUST be refused */",
+        '  { uint32_t b[4] = {0}; if (check_pad_bits_v2(fq2_by_name("fq0p5"), b, 32) == 0) return 12; }',
+        '  { uint32_t b[4] = {0}; if (check_pad_bits_v2(fq2_by_name("fq0p5"), b, 96) == 0) return 12; }',
+        '  { uint32_t b[8] = {0}; b[7] = 1u; if (check_pad_bits_v2(fq2_by_name("fq2p5"), b, 96) == 0) return 12; }',
+        '  { uint32_t b[8] = {0}; b[5] = 1u; if (check_pad_bits_v2(fq2_by_name("fq1p75"), b, 96) == 0) return 12; }',
+        '  { uint32_t b[24] = {0}; if (check_pad_bits_v2(fq2_by_name("fq5"), b, 112) == 0) return 12; }',
+    ]
+
+    for idx, (cname, rvals, words, q_ref, wu_ref) in enumerate(vectors):
+        ws = ", ".join(f"0x{x:08X}u" for x in words)
+        qs = ", ".join(str(x) for x in q_ref)
+        wus = ", ".join(f"0x{x:08X}u" for x in wu_ref[:8])
+        lines += [
+            f'  {{ static const uint32_t ww[{len(words)}] = {{{ws}}};',
+            f'    static const uint8_t qref[{rvals}] = {{{qs}}};',
+            f'    static const uint32_t wref[8] = {{{wus}}};',
+            f'    c = fq2_by_name("{cname}"); if (!c) return 2;',
+            f'    if (check_pad_bits_v2(c, ww, {rvals}) != 0) {{ fprintf(stderr, "{cname}/{rvals} pad FAIL\\n"); return 5; }}',
+            f'    decode_ring_v2(c, ww, {rvals}, q);',
+            f'    for (int i = 0; i < {rvals}; i++) {{',
+            f'      if (q[i] != qref[i]) {{ fprintf(stderr, "{cname}/{rvals} q[%d] got %u want %u\\n", i, q[i], qref[i]); return 100 + {idx}; }}',
+            f'    }}',
+            f'    float u = u32_to_f32(c->unit_u32), sr = 0.1375f;',
+            f'    for (int i = 0; i < 8; i++) {{',
+            f'      float wf = (((float)q[i] - c->centre) * u) * sr;',
+            f'      if (f32_to_u32(wf) != wref[i]) {{ fprintf(stderr, "{cname}/{rvals} w[%d] bit mismatch\\n", i); return 200 + {idx}; }}',
+            f'    }}',
+            f'    /* Exact signed-i8 factored-centre dot equivalence + planted dropped-centre RED */',
+            f'    int64_t dot_u = 0, dot_s = 0, sum_a = 0;',
+            f'    int needs_xor = (c->centre >= 64.0f);',
+            f'    for (int i = 0; i < {rvals}; i++) {{',
+            f'      int8_t av = (int8_t)((i * 7 - 31) % 61);',
+            f'      if (av == 0) av = 1;',
+            f'      sum_a += (int64_t)av;',
+            f'      dot_u += (int64_t)q[i] * (int64_t)av;',
+            f'      int8_t qs8 = needs_xor ? (int8_t)(q[i] ^ 0x80u) : (int8_t)q[i];',
+            f'      dot_s += (int64_t)qs8 * (int64_t)av;',
+            f'    }}',
+            f'    double exact_u = (double)dot_u - (double)c->centre * (double)sum_a;',
+            f'    double exact_s = (double)dot_s - (double)(c->centre - (needs_xor ? 128.0f : 0.0f)) * (double)sum_a;',
+            f'    if (fabs(exact_u - exact_s) > 1e-9) {{ fprintf(stderr, "{cname}: signed-i8 mismatch\\n"); return 30; }}',
+            f'    if (sum_a != 0 && fabs((double)dot_u - exact_u) < 1e-6) {{ fprintf(stderr, "{cname}: dropped-centre control failed\\n"); return 31; }}',
+            f'  }}',
+        ]
+
+    # Normative block-128 A8 tie/spike/zero-floor check
+    x_hex = ", ".join(f"u32_to_f32(0x{struct.unpack('<I', struct.pack('<f', float(v)))[0]:08X}u)" for v in x_a8)
+    a_ref_s = ", ".join(str(v) for v in a_py_list)
+    sc_ref_s = ", ".join(f"0x{v:08X}u" for v in sc_py_u32)
+    lines += [
+        f"  {{ float xa[256] = {{{x_hex}}};",
+        f"    int8_t ao[256]; float so[2];",
+        f"    static const int8_t aref[256] = {{{a_ref_s}}};",
+        f"    static const uint32_t sref[2] = {{{sc_ref_s}}};",
+        f"    quantize_a8_block128(xa, 256, ao, so);",
+        f"    for (int i = 0; i < 256; i++) if (ao[i] != aref[i]) {{ fprintf(stderr, \"A8 tie[%d] got %d want %d\\n\", i, ao[i], aref[i]); return 40; }}",
+        f"    for (int b = 0; b < 2; b++) if (f32_to_u32(so[b]) != sref[b]) {{ fprintf(stderr, \"A8 scale[%d] mismatch\\n\", b); return 41; }}",
+        f"  }}",
+        '  printf("S2-v2 C99 PASS (%d vectors + signed-i8 + A8 ties)\\n", ' + str(len(vectors)) + ');',
+        "  return 0;",
+        "}",
+    ]
+
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        c_file = td_p / "spec20.c"
+        exe = td_p / "spec20"
+        c_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        cc_res = subprocess.run(
+            ["cc", "-std=c99", "-O2", "-Wall", "-Wextra", "-Werror", str(c_file), "-lm", "-o", str(exe)],
+            capture_output=True, text=True,
+        )
+        if cc_res.returncode != 0:
+            print(f"S2-v2 C99 compile FAIL:\n{cc_res.stderr}", file=sys.stderr)
+            return 1
+        run_res = subprocess.run([str(exe)], capture_output=True, text=True)
+        if run_res.returncode != 0:
+            print(f"S2-v2 C99 FAIL (rc={run_res.returncode}): {run_res.stderr.strip()}", file=sys.stderr)
+            return 1
+        print(run_res.stdout.strip())
+
+        # 4. Container v2 + sharded layout-invariant weights_sha256 + crash-safe overwrite check
+        s32 = torch.linspace(0.02, 0.2, 32, dtype=torch.float32) + 1e-6
+        rec_p8 = Plain8Tensor(
+            name="model.language_model.layers.0.self_attn.q_proj.weight",
+            layer=0, shape=(32, 32), u8=torch.full((32, 32), 140, dtype=torch.uint8),
+            s_row=s32, sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
+        )
+        rec_ex = ExactTensor(
+            name="model.language_model.layers.0.input_layernorm.weight",
+            tensor=torch.ones(32, dtype=torch.bfloat16), role="norm",
+        )
+        meta_v2 = {"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128}
+        d_single, d_sh = td_p / "c_single", td_p / "c_sh"
+        d_single.mkdir(); d_sh.mkdir()
+        w1 = Writer(d_single / "model.fitq", td_p / "sp1", names=NAMES_01)
+        w1.add(rec_p8); w1.add(rec_ex); w1.close(meta_v2)
+        w2 = Writer(d_sh / "model.fitq", td_p / "sp2", names=NAMES_01, shard_bytes=512)
+        w2.add(rec_p8); w2.add(rec_ex); w2.close(meta_v2)
+        if weights_sha256_of(d_single) != weights_sha256_of(d_sh):
+            print("S2-v2 FAIL: layout-invariant weights_sha256 diverged between single and sharded!", file=sys.stderr)
+            return 1
+        with fitq_read(d_sh) as f:
+            if f.version != FORMAT_VERSION_20:
+                print(f"S2-v2 FAIL: expected container version 2, got {f.version}", file=sys.stderr)
+                return 1
+        # Crash-safe overwrite refusal
+        w3 = Writer(d_sh / "model.fitq", td_p / "sp3", names=NAMES_01, shard_bytes=512)
+        w3.add(rec_p8); w3.add(rec_ex)
+        try:
+            w3.close(meta_v2)
+            print("S2-v2 FAIL: in-place sharded overwrite was not refused!", file=sys.stderr)
+            return 1
+        except HxFormatError:
+            w3.abort()
+        print("S2-v2 Container PASS (v2 + sharded weights_sha256 + overwrite guard)")
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--plant-fault", action="store_true", help="Plant a 1-bit fault (must exit 1)")
+    args = ap.parse_args()
+    return check(plant_fault=args.plant_fault)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

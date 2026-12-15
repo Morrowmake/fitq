@@ -54,13 +54,20 @@ def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
         Wr = hx.rotated(tname, device=hx.device)
         V = rht_from_signs(N, int(e["rot_out"]), neg, hx.device)
         return unrotate_weight(Wr, U_id, V)
-    Wr = hx.rotated(tname)
+    try:
+        Wr = hx.rotated(tname, device=hx.device)
+    except (torch.cuda.OutOfMemoryError, RuntimeError) as exc:
+        if hx.device.type != "cuda" or "out of memory" not in str(exc).lower():
+            raise
+        torch.cuda.empty_cache()
+        Wr = hx.rotated(tname)
     out = torch.empty(N, K, dtype=torch.float32, device=hx.device)
     step = max(ROW_CHUNK, int(e["rot_out"]))
     for a in range(0, N, step):
         b = min(N, a + step)
         V = rht_from_signs(b - a, int(e["rot_out"]), neg[a:b] if neg is not None else None, hx.device)
         out[a:b] = unrotate_weight(Wr[a:b].to(hx.device), U_id, V)
+    del Wr
     return out
 
 

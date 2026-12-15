@@ -292,6 +292,15 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
         w_10.close({"snapshot": "1.0", "names": NAMES_01.as_dict(), "partial": None})
     w_10.abort()
 
+    # Fault 8: crash-safe refusal of in-place overwrite onto an existing sharded checkpoint
+    d_ow = _clone("overwrite_sharded")
+    w_ow = Writer(d_ow / "model.fitq", tmp_path / "sp_ow", names=NAMES_01, shard_bytes=4096)
+    for r in recs:
+        w_ow.add(r)
+    with pytest.raises(HxFormatError, match="refusing to overwrite"):
+        w_ow.close(_meta_v2())
+    w_ow.abort()
+
 
 def test_automap_within_domain_joint_expert_weighting_not_dead_code():
     """Verify automap.generate passes routed_energy directly into _compute_per_expert_weights so

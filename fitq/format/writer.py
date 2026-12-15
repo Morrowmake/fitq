@@ -632,9 +632,12 @@ class Writer:
                     os.fsync(f.fileno())
                 if tmp.stat().st_size != total:
                     raise HxFormatError(f"{tmp}: wrote {tmp.stat().st_size} bytes, expected {total}")
+                _check_no_shard_overwrite(self.path, shards_meta)
                 for stmp, sp in shard_tmps:
                     os.replace(stmp, sp)
+                _fsync_dir(self.path.parent)
                 os.replace(tmp, self.path)
+                _fsync_dir(self.path.parent)
             except BaseException:
                 tmp.unlink(missing_ok=True)
                 for stmp, _ in shard_tmps:
@@ -690,6 +693,34 @@ class Writer:
             self.spool_path.unlink()
         if self._phase == _WriterPhase.ADDING:
             self._phase = _WriterPhase.ABORTED
+
+
+def _fsync_dir(d: Path) -> None:
+    """Best-effort directory fsync on POSIX so atomic renames survive power loss."""
+    if not hasattr(os, "O_DIRECTORY"):
+        return
+    try:
+        fd = os.open(str(d), os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
+def _check_no_shard_overwrite(entry_path: Path, shards_meta: list[dict]) -> None:
+    """Refuse overwriting an existing live sharded checkpoint in-place (prevents mixed old/new shards on crash)."""
+    if not shards_meta or not entry_path.exists():
+        return
+    clashes = [sm["file"] for sm in shards_meta if entry_path.with_name(sm["file"]).exists()]
+    if clashes:
+        raise HxFormatError(
+            f"{entry_path}: refusing to overwrite existing sharded checkpoint in place "
+            f"(existing shard(s) {clashes[:3]}); write to a clean output folder or remove the previous checkpoint first"
+        )
 
 
 def _parts_sha256(parts: dict) -> str:
@@ -905,9 +936,13 @@ class DirectWriter:
             if f.read(len(self.header)) != self.header:
                 self._phase = _DirectPhase.ABORTED
                 raise HxFormatError(f"{self.tmp}: header bytes differ from the laid-out header")
+        _check_no_shard_overwrite(self.path, self.shards_meta)
         for stmp, sm in zip(self.shard_tmps, self.shards_meta):
             os.replace(stmp, self.path.with_name(sm["file"]))
+        if self.shards_meta:
+            _fsync_dir(self.path.parent)
         os.replace(self.tmp, self.path)
+        _fsync_dir(self.path.parent)
         self._phase = _DirectPhase.FINISHED
         res = dict(path=str(self.path), file_bytes=self.total, signature=self.signature)
         if self.shards_meta:
