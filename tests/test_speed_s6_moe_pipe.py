@@ -17,6 +17,7 @@ Covers:
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -321,6 +322,19 @@ def test_s6_moe_pipe_policy_ram_disk_and_up_on_guards(tmp_path: Path):
 # ----------------------------------------------------------------------------------------------------
 # 2. 1-GPU vs 2-GPU overlapped MoE 0-bit exact parity + deterministic commit order + planted fault RED
 # ----------------------------------------------------------------------------------------------------
+def _make_calib_dir(path: Path, ids: torch.Tensor) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    ids = ids.contiguous().to(torch.int64)
+    torch.save(ids, path / "tokens.pt")
+    sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    (path / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1", "text_id": f"s6_{sha[:12]}",
+        "rows": int(ids.shape[0]), "base_rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]),
+        "files": {"tokens.pt": {"rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]), "ids_sha256": sha}},
+    }), encoding="utf-8")
+    return path
+
+
 @needs_trellis_encoder
 def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_path: Path):
     """End-to-end 4-layer FITQ 2.0-dev MoE conversion proves 0-bit exact parity across:
@@ -330,14 +344,13 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
     plus deterministic layer commit order 0..3 and planted-fault RED control."""
     dev, lead_gpu, worker_gpu = _gpu_pair()
     model_dir = _make_moe_fixture(tmp_path / "model", n_layers=4, D=128, I=64, E=32, top_k=4, V=128)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(77), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = _make_calib_dir(tmp_path / "calib", ids)
 
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
             "--model", str(model_dir),
-            "--text-legacy", str(tokens_p),
+            "--text", str(calib_dir),
             "--calib-n", "4",
             "--coverage", "none",
             "--format", "2.0-dev",
@@ -444,14 +457,13 @@ def test_s6_crash_resume_interrupt_after_layer1_while_layer2_inflight(tmp_path: 
     conversion and assert bit-identical final weights_sha256 vs clean 1-GPU reference."""
     dev, lead_gpu, worker_gpu = _gpu_pair()
     model_dir = _make_moe_fixture(tmp_path / "model_cr", n_layers=4, D=128, I=64, E=32, top_k=4, V=128)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(91), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = _make_calib_dir(tmp_path / "calib_cr", ids)
 
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
             "--model", str(model_dir),
-            "--text-legacy", str(tokens_p),
+            "--text", str(calib_dir),
             "--calib-n", "4",
             "--coverage", "none",
             "--format", "2.0-dev",
@@ -569,14 +581,13 @@ def test_s6_tight_max_host_ram_fallback_end_to_end(tmp_path: Path):
     """Under tight FITQ_MAX_HOST_RAM_BYTES, 2-GPU MoE falls back cleanly to K=0 sync with 0-bit parity."""
     dev, lead_gpu, worker_gpu = _gpu_pair()
     model_dir = _make_moe_fixture(tmp_path / "model_ram", n_layers=3, D=128, I=64, E=16, top_k=2, V=128)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(55), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = _make_calib_dir(tmp_path / "calib_ram", ids)
 
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
             "--model", str(model_dir),
-            "--text-legacy", str(tokens_p),
+            "--text", str(calib_dir),
             "--calib-n", "4",
             "--coverage", "none",
             "--format", "2.0-dev",

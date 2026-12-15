@@ -287,12 +287,26 @@ def test_s2_dense_task_code_aware_lpt_triu_hin_and_direct_hout(tmp_path: Path, m
 # 2. 1-GPU vs 2-GPU dense conversion 0-bit exact parity (pipelined & non-pipelined) + planted fault
 # ----------------------------------------------------------------------------------------------------
 @needs_trellis_encoder
-def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path):
+def _make_calib_dir(path: Path, ids: torch.Tensor) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    ids = ids.contiguous().to(torch.int64)
+    torch.save(ids, path / "tokens.pt")
+    sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    (path / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1", "text_id": f"s2_{sha[:12]}",
+        "rows": int(ids.shape[0]), "base_rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]),
+        "files": {"tokens.pt": {"rows": int(ids.shape[0]), "seq_len": int(ids.shape[1]), "ids_sha256": sha}},
+    }), encoding="utf-8")
+    return path
+
+
+def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path, monkeypatch):
     """End-to-end 4-layer FITQ 2.0-dev two-sided dense conversion proves 100% 0-bit exact parity between:
       - 1-GPU serial driver,
       - 2-worker non-pipelined dense shard fanout (--expert-workers + --worker),
       - 2-worker pipelined dense shard fanout (--expert-workers --pipeline 2 + --worker),
     plus planted-fault RED verification on a 1-bit stream flip."""
+    monkeypatch.setenv("FITQ_UPSTREAM", "0")
     has_cuda = torch.cuda.is_available()
     n_cuda = torch.cuda.device_count() if has_cuda else 0
     dev = "cuda:0" if has_cuda else "cpu"
@@ -305,9 +319,8 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path)
         lead_gpu = worker_gpu = None
 
     model_dir = _make_dense_llama_model(tmp_path / "model", n_layers=4, D=128, I=256, V=128)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 128, (4, 16), generator=torch.Generator().manual_seed(42), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = _make_calib_dir(tmp_path / "calib", ids)
 
     # Prebuild shared external H_out once so all arms share identical two-sided H_out
     out_ref = tmp_path / "out_1gpu"
@@ -316,7 +329,7 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path)
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
             "--model", str(model_dir),
-            "--text-legacy", str(tokens_p),
+            "--text", str(calib_dir),
             "--format", "2.0-dev",
             "--bits", "4",
             "--code", "fq4",
@@ -324,8 +337,6 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path)
             "--effort", "1x",
             "--kernel", "generic",
             "--head", "int8row",
-            "--upstream-lambda", "0",
-            "--upstream-rho", "0",
             "--calib-bs", "2",
             "--write-procs", "1",
             "--quality-rows", "0",
@@ -417,18 +428,17 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
     """Managed work/hout/layer###.pt files are freed immediately after each layer commits (monotonically
     reducing disk usage) and work/hout_work is freed before Layer 0; external user --hout dirs are NEVER
     deleted even when read-only (chmod 0555/0444) and --low-disk is set."""
+    monkeypatch.setenv("FITQ_UPSTREAM", "0")
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     model_dir = _make_dense_llama_model(tmp_path / "model", n_layers=3, D=64, I=128, V=64)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(7), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = _make_calib_dir(tmp_path / "calib", ids)
 
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
-            "--model", str(model_dir), "--text-legacy", str(tokens_p),
+            "--model", str(model_dir), "--text", str(calib_dir),
             "--format", "2.0-dev", "--bits", "4", "--code", "fq4", "--starts", "1",
             "--effort", "1x", "--kernel", "generic", "--head", "int8row",
-            "--upstream-lambda", "0", "--upstream-rho", "0",
             "--calib-bs", "2", "--write-procs", "1", "--quality-rows", "0",
             "--device", dev, "--out", str(out_d), "--work", str(work_d),
         ]
@@ -580,18 +590,17 @@ def test_s2_bounded_prefetch_and_async_commit_guards(tmp_path: Path):
 @needs_trellis_encoder
 def test_s2_prefetch_and_async_commit_end_to_end_zero_bit_parity(tmp_path: Path, monkeypatch):
     """End-to-end driver.main with prefetch+async commit ON vs OFF produces byte-identical model.fitq."""
+    monkeypatch.setenv("FITQ_UPSTREAM", "0")
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     model_dir = _make_dense_llama_model(tmp_path / "model", n_layers=3, D=64, I=128, V=64)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(13), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = _make_calib_dir(tmp_path / "calib", ids)
 
     def _argv(out_d: Path, work_d: Path, extra: list[str] | None = None) -> list[str]:
         av = [
-            "--model", str(model_dir), "--text-legacy", str(tokens_p),
+            "--model", str(model_dir), "--text", str(calib_dir),
             "--format", "2.0-dev", "--bits", "4", "--code", "fq4", "--starts", "1",
             "--effort", "1x", "--kernel", "generic", "--head", "int8row",
-            "--upstream-lambda", "0", "--upstream-rho", "0",
             "--calib-bs", "2", "--write-procs", "1", "--quality-rows", "0",
             "--device", dev, "--out", str(out_d), "--work", str(work_d),
         ]

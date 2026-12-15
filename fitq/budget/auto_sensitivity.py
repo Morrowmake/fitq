@@ -3,8 +3,8 @@
 """Stratified multi-domain per-unit sensitivity sweep for ``fitq quantize --quality max``.
 
 Runs in FP32 with TF32 on CUDA, streaming one layer at a time with floor-cancelling 2-point low+high
-Gaussian-clipped rotated stand-ins under smooth FP32 activations (``--sensitivity-mode 2pt-fp32``, default;
-``1pt-legacy`` kept for A/B validation), role-separated anchor streams (``experts_down``, ``experts_gate_up``,
+Gaussian-clipped rotated stand-ins under smooth FP32 activations (``2pt-fp32``),
+role-separated anchor streams (``experts_down``, ``experts_gate_up``,
 ``attn``, ``mlp``), direct boundary end-to-end KL (``{0, 1, L-1}``), batched 3D MoE stand-ins, adaptive MoE
 routing coverage, per-expert routed perturbation energy, multi-GPU sharding (``--shard I/N`` +
 ``--clean-cache``), and deterministic merging (``--merge``).
@@ -56,7 +56,6 @@ from fitq.budget.probe_math import (
     _OverlayHist,
     _ReadOnlyCleanStore,
     _TensorSpillStore,
-    _assemble_sensitivity_doc,
     _assemble_sensitivity_doc_2pt,
     _assign_shard_work,
     _average_ranks,
@@ -94,7 +93,6 @@ from fitq.budget.probe_math import (
     _serialize_probe_state,
     _sorted_width_keys,
     _spearman_rank_corr,
-    _sublayer_of_role,
     _sublayer_of_uid,
     _weighted_domain_mean,
     _write_clean_bin,
@@ -266,14 +264,13 @@ def run_auto_sensitivity(
     is_20 = fitq_fmt == "2.0-dev"
     w_mse = width_mse_map(fitq_fmt)
     if sensitivity_mode not in SENSITIVITY_MODES:
-        raise AutoSensitivityError(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
+        raise AutoSensitivityError(f"sensitivity_mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
     valid_pairs = PROBE_PAIRS_20 if is_20 else PROBE_PAIRS
     if probe_pair not in valid_pairs:
         raise AutoSensitivityError(f"--probe-pair must be one of {tuple(valid_pairs)} for format {fitq_fmt!r}, got {probe_pair!r}")
-    is_2pt = sensitivity_mode == "2pt-fp32"
-    probe_tags: tuple[str, ...] = ("lo", "hi") if is_2pt else ("legacy",)
-    group_names: tuple[str, ...] = ROLE_GROUPS_2PT if is_2pt else ("attn", "mlp")
-    sub_order: tuple[str, ...] = ("experts_down", "experts_gate_up", "mlp", "attn") if is_2pt else ("mlp", "attn")
+    probe_tags: tuple[str, ...] = ("lo", "hi")
+    group_names: tuple[str, ...] = ROLE_GROUPS_2PT
+    sub_order: tuple[str, ...] = ("experts_down", "experts_gate_up", "mlp", "attn")
     model_path, text_path, out_path = Path(model_dir), Path(text_dir), Path(out_dir)
     shard_idx, num_shards = _parse_shard(shard)
 
@@ -572,13 +569,13 @@ def run_auto_sensitivity(
 
         regimes = _layer_regimes(n_layers, arch, loop_passes=loop_passes)
         anchor_layers = _select_anchor_layers(n_layers, loop_passes=loop_passes, regimes=regimes)
-        direct_layers = {l for l in ((0, 1, n_layers - 1) if is_2pt else (0, 1)) if 0 <= l < n_layers}
+        direct_layers = {l for l in (0, 1, n_layers - 1) if 0 <= l < n_layers}
         by_layer: dict[int, list[automap.AllocUnit]] = {}
         for u in units:
             by_layer.setdefault(u.layer, []).append(u)
         my_layers, my_anchor_layers, my_direct_uids, head_shard = _assign_shard_work(
             n_layers, units, anchor_layers, direct_layers, shard_idx, num_shards,
-            schedule=sched, return_head_shard=True, is_2pt=is_2pt,
+            schedule=sched, return_head_shard=True,
         )
         my_layers_set = set(my_layers)
 
@@ -708,9 +705,9 @@ def run_auto_sensitivity(
             need_anchor_here: bool, emit_stream: Callable,
             wave_filter: dict[str, dict[str, Any]] | None = None,
         ) -> None:
-            """Unified per-layer unit/submap/whole-layer perturbation engine (1-pt & 2-pt, non-looped & looped)."""
+            """Unified per-layer unit/submap/whole-layer perturbation engine (2-pt FP32, non-looped & looped)."""
             layer_units, layer_pfx = by_layer.get(l, []), arch.layer_prefix(l)
-            grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+            grp_fn = lambda u: _role_group_of_unit(u.uid, u.role)
             nonempty_grps = [(g, us) for g in sub_order if (us := [u for u in layer_units if grp_fn(u) == g])]
             need_submap = bool(need_anchor_here and len(nonempty_grps) >= 2)
             active_pts = probe_tags if (need_iso or wave_filter is None) else tuple(pt for pt in probe_tags if pt in wave_filter)
@@ -740,7 +737,7 @@ def run_auto_sensitivity(
             q_cache = (_TensorSpillStore(spill_dir / f"qcache_l{l}", q_cache_cap_bytes, prefix="q",
                                          vram_dev=dev, vram_cap_bytes=_vram_budget_bytes(dev, reserve_gib=q_res_gib),
                                          vram_reserve_gib=q_res_gib)
-                       if ((any_whole and (units_needed or any_submap)) or (is_2pt and len(active_pts) > 1 and bool(units_needed))) else None)
+                       if ((any_whole and (units_needed or any_submap)) or (len(active_pts) > 1 and bool(units_needed))) else None)
             y0_src_map: dict[int, torch.Tensor] = {}
             y0_norms_dev: dict[int, torch.Tensor] = {}
             if need_iso:
@@ -777,7 +774,7 @@ def run_auto_sensitivity(
                     pt_need_whole = bool(need_iso or pt_want_map or pt_need_submap)
                     pt_units_to_probe = layer_units if need_iso else [u for u in need_direct_here if u.uid in pt_direct_uids]
                     ps = probes[pt]
-                    want_re_pt = pt in ("legacy", "hi")
+                    want_re_pt = pt == "hi"
                     single_grp_by_uid = {us[0].uid: g for g, us in nonempty_grps if len(us) == 1} if need_submap else {}
                     emitted_sub_grps: set[str] = set()
                     probe_order, keep_last_inplace = _order_probe_units(
@@ -806,7 +803,7 @@ def run_auto_sensitivity(
                         u_seed = _unit_seed(u.uid, seed)
                         for idx_p, p in enumerate(params):
                             pid = id(p)
-                            if is_2pt and pt == "hi" and (u.uid, idx_p, pid) in hi_stats and q_cache is not None:
+                            if pt == "hi" and (u.uid, idx_p, pid) in hi_stats and q_cache is not None:
                                 cached_hi = q_cache.get(_qcache_key(pid, "hi"), p.device)
                             else:
                                 cached_hi = None
@@ -817,7 +814,7 @@ def run_auto_sensitivity(
                                     already_q_pids.add(pid)
                                 del cached_hi
                             elif (
-                                is_2pt and pt == "lo" and ("hi" in active_pts) and _standin_pair_enabled()
+                                pt == "lo" and ("hi" in active_pts) and _standin_pair_enabled()
                                 and q_cache is not None and q_cache.can_fit_in_mem_or_vram(p.data)
                                 and not (_expert_mode() == "force" and _expert_saved_for_tensor(p.data) is not None)
                             ):
@@ -1103,7 +1100,7 @@ def run_auto_sensitivity(
         total_planned_streams = 0 if clean_only else sum(
             len(enumerate_layer_stream_items(
                 l, by_layer.get(l, []), is_anchor=(l in my_anchor_layers),
-                my_direct_uids=my_direct_uids, is_2pt=is_2pt, sub_order=sub_order,
+                my_direct_uids=my_direct_uids, sub_order=sub_order,
             )) * len(probe_tags)
             for l in origin_layers
         )
@@ -1123,7 +1120,7 @@ def run_auto_sensitivity(
         )
         waves, _ = (([], 0) if clean_only else plan_stream_waves(
             origin_layers, by_layer, my_anchor_layers=my_anchor_layers, my_direct_uids=my_direct_uids,
-            probe_tags=probe_tags, is_2pt=is_2pt, sub_order=sub_order, wave_size=W_wave,
+            probe_tags=probe_tags, sub_order=sub_order, wave_size=W_wave,
         ))
         iso_wave_owner: dict[int, int] = {}
         for w_idx, w_spec in enumerate(waves):
@@ -1341,11 +1338,11 @@ def run_auto_sensitivity(
                 _maybe_log_progress("iso_layer", pos_i + 1, len(standalone_iso_layers))
 
             _stream_slice = lambda slot, r0, r1: streams.get_slice(slot, r0, r1, drop_cache=True)  # noqa: E731
-            grp_fn_l = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+            grp_fn_l = lambda u: _role_group_of_unit(u.uid, u.role)
             for w_idx, w_spec in enumerate(waves):
                 wave_streams_l: list[dict[str, Any]] = []
 
-                def _emit_looped(kind, key, tensor, *, pt="legacy", l, start_app, unit=None, sublayer=None, also_submap=None):
+                def _emit_looped(kind, key, tensor, *, pt="hi", l, start_app, unit=None, sublayer=None, also_submap=None):
                     entry = {"pt": pt, "kind": kind, "key": key, "layer": l, "unit": unit, "start_app": start_app,
                              "also_submap": also_submap, "overrides": {start_app + 1: streams.alloc_slot(tensor)}}
                     if sublayer is not None:
@@ -1521,38 +1518,19 @@ def run_auto_sensitivity(
             "routed_energy": routed_energy if has_routed_energy else None,
             "kl_mask_sha256": _kl_mask_sha256(kl_mask) if kl_mask is not None else None,
             "kl_mask_summary": kl_mask_summary,
+            "probe_pair": probe_pair,
+            "probes": {pt: _serialize_probe_state(probes[pt]) for pt in probe_tags},
         }
-        if is_2pt:
-            shard_doc["probe_pair"] = probe_pair
-            shard_doc["probes"] = {pt: _serialize_probe_state(probes[pt]) for pt in probe_tags}
-        else:
-            shard_doc.update(_serialize_probe_state(probes["legacy"]))
         res_out = _write_sensitivity_json(out_path, shard_doc, f"shard_{shard_idx}_of_{num_shards}.json")
         res_out["stream_stats"] = stream_stats
         return res_out
 
-    if is_2pt:
-        res_out = _write_sensitivity_json(out_path, _assemble_sensitivity_doc_2pt(
-            model_path=str(model_path), rows=B, seq_len=S, seed=seed, n_layers=n_layers, domains=domains,
-            units_meta=units_meta, probes=probes, probe_pair=probe_pair, layer_regimes=regimes,
-            head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
-            expert_errors=expert_errors or None, route_rows=eff_route_rows,
-            routed_energy=routed_energy if has_routed_energy else None,
-            kl_mask_summary=kl_mask_summary,
-            fitq_fmt=fitq_fmt, starts=starts,
-        ))
-        res_out["stream_stats"] = stream_stats
-        return res_out
-    ps_leg = probes["legacy"]
-    has_sub_maps = any(bool(ps_leg["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
-    res_out = _write_sensitivity_json(out_path, _assemble_sensitivity_doc(
+    res_out = _write_sensitivity_json(out_path, _assemble_sensitivity_doc_2pt(
         model_path=str(model_path), rows=B, seq_len=S, seed=seed, n_layers=n_layers, domains=domains,
-        units_meta=units_meta, unit_iso_sq_by_domain=ps_leg["unit_iso_sq_by_domain"],
-        layer_iso_sq_by_domain=ps_leg["layer_iso_sq_by_domain"], layer_map_kl_by_domain=ps_leg["layer_map_kl_by_domain"],
-        direct_unit_kl_by_domain=ps_leg["direct_unit_kl_by_domain"], layer_regimes=regimes,
+        units_meta=units_meta, probes=probes, probe_pair=probe_pair, layer_regimes=regimes,
         head_curve_by_domain=head_curve_by_domain, route_counts=route_counts or None,
-        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps_leg["sublayer_map_kl_by_domain"] if has_sub_maps else None,
-        route_rows=eff_route_rows, routed_energy=routed_energy if has_routed_energy else None,
+        expert_errors=expert_errors or None, route_rows=eff_route_rows,
+        routed_energy=routed_energy if has_routed_energy else None,
         kl_mask_summary=kl_mask_summary,
         fitq_fmt=fitq_fmt, starts=starts,
     ))
@@ -1890,10 +1868,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--route-rows", default="auto", metavar="auto|N",
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
-    p.add_argument("--sensitivity-mode", default=DEFAULT_SENSITIVITY_MODE, choices=list(SENSITIVITY_MODES),
-                   help="Sensitivity probe mode: 2pt-fp32 (default) or 1pt-legacy (A/B validation)")
     p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
-                   help=f"2-point low+high probe pair for 2pt-fp32 mode (default: {DEFAULT_PROBE_PAIR})")
+                   help=f"2-point low+high probe pair (default: {DEFAULT_PROBE_PAIR})")
     p.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
                    help="FITQ container format snapshot (default: 1.0; '2.0-dev' selects fq0p5..fq6 distortion curves and probe specs)")
     p.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
@@ -1966,7 +1942,7 @@ def main(argv: list[str] | None = None) -> int:
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source,
             max_host_ram_bytes=(_parse_byte_size(a.max_host_ram) if a.max_host_ram else None),
-            sensitivity_mode=a.sensitivity_mode, probe_pair=a.probe_pair,
+            probe_pair=a.probe_pair,
             rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128), tp_safe=1,
             fitq_fmt=a.format, starts=a.starts,
         )

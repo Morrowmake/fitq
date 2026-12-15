@@ -149,7 +149,7 @@ def test_long_context_ingest_stratified_and_resumable(tmp_path: Path):
     man_pad = res_pad["manifest"]
     assert man_pad["long_rows"] == 14
     assert sorted(man_pad["long_row_lengths"]) == [60, 60] + [96] * 12
-    _, trec_pad = load_text(str(out_pad), None, str(model_dir), tmp_path)
+    _, trec_pad = load_text(str(out_pad), str(model_dir))
     l_ids, l_vm = load_long_text(out_pad, trec_pad)
     assert l_ids is not None and tuple(l_ids.shape) == (14, 96)
     assert l_vm is not None and tuple(l_vm.shape) == (14, 96)
@@ -167,7 +167,7 @@ def test_long_context_planted_faults_refused(tmp_path: Path):
         rows=12, seq_len=32, long_rows=8, long_seq_len=96,
         pack_mode="single-doc", tokenizer=tok, seed=0,
     )
-    ids, trec = load_text(str(out_dir), None, str(model_dir), tmp_path)
+    ids, trec = load_text(str(out_dir), str(model_dir))
     assert trec["long_rows"] == 8 and trec["long_seq_len"] == 96 and trec["long_ids_sha256"]
     l_ids, l_vm = load_long_text(out_dir, trec)
     assert l_ids is not None and tuple(l_ids.shape) == (8, 96)
@@ -178,7 +178,7 @@ def test_long_context_planted_faults_refused(tmp_path: Path):
     bad[0, 0] += 1
     torch.save(bad, out_dir / "tokens_long.pt")
     with pytest.raises(InputError, match="tokens_long.pt"):
-        load_text(str(out_dir), None, str(model_dir), tmp_path)
+        load_text(str(out_dir), str(model_dir))
     with pytest.raises(InputError, match="tokens_long.pt"):
         load_long_text(out_dir, trec)
     torch.save(l_ids, out_dir / "tokens_long.pt")
@@ -189,7 +189,7 @@ def test_long_context_planted_faults_refused(tmp_path: Path):
     vm_bad[0, -1] = False
     torch.save(vm_bad, out_dir / "valid_mask_long.pt")
     with pytest.raises(InputError, match="valid_mask_long.pt"):
-        load_text(str(out_dir), None, str(model_dir), tmp_path)
+        load_text(str(out_dir), str(model_dir))
     with pytest.raises(InputError, match="valid_mask_long.pt"):
         load_long_text(out_dir, trec)
     torch.save(vm_orig, out_dir / "valid_mask_long.pt")
@@ -197,7 +197,7 @@ def test_long_context_planted_faults_refused(tmp_path: Path):
     # Planted fault 3: missing tokens_long.pt -> REFUSED
     (out_dir / "tokens_long.pt").unlink()
     with pytest.raises(InputError, match="missing"):
-        load_text(str(out_dir), None, str(model_dir), tmp_path)
+        load_text(str(out_dir), str(model_dir))
 
 
 def test_long_context_zero_disables_and_cleans_stale(tmp_path: Path):

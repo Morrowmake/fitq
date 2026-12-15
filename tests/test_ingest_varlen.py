@@ -212,7 +212,7 @@ def test_single_doc_mode_zero_stitch_exact_lengths_masks_and_sources_roundtrip(t
     assert res_resume["manifest"]["row_lengths"] == r_lens
 
     # sources.load_text + sources.load_valid_mask round-trip
-    loaded_ids, trec = sources.load_text(str(out_dir), None, str(tmp_path), None, row_len=160)
+    loaded_ids, trec = sources.load_text(str(out_dir), str(tmp_path), row_len=160)
     assert torch.equal(loaded_ids, ids)
     assert trec["pack_mode"] == "single-doc"
     assert trec["row_lengths"] == r_lens
@@ -235,7 +235,7 @@ def test_single_doc_mode_zero_stitch_exact_lengths_masks_and_sources_roundtrip(t
     corrupt_vm[0, -1] = not corrupt_vm[0, -1]
     torch.save(corrupt_vm, bad_dir / "valid_mask.pt")
     with pytest.raises(sources.InputError, match="valid_mask.pt"):
-        sources.load_text(str(bad_dir), None, str(tmp_path), None)
+        sources.load_text(str(bad_dir), str(tmp_path))
 
     # Planted-fault RED control: invalid row_lengths entry (> seq_len) MUST refuse!
     bad_rl_dir = tmp_path / "single_doc_bad_rl"
@@ -246,7 +246,7 @@ def test_single_doc_mode_zero_stitch_exact_lengths_masks_and_sources_roundtrip(t
     bad_man["row_lengths"] = [999, *r_lens[1:]]
     (bad_rl_dir / "manifest.json").write_text(json.dumps(bad_man), encoding="utf-8")
     with pytest.raises(sources.InputError, match="row_lengths"):
-        sources.load_text(str(bad_rl_dir), None, str(tmp_path), None)
+        sources.load_text(str(bad_rl_dir), str(tmp_path))
 
 
 # -------------------------------------------------------------------------------------- 2. Active-token parity & CLI

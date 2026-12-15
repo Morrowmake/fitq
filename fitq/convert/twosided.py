@@ -1186,69 +1186,10 @@ def _row_scales(q, m):
     return s.reshape(m).float().clone()
 
 
-# --block-order (study arm L1; off by default): the order in which LDLQ visits the 16-column blocks of the
-# packed (tile-trellis) matrices. storage = 0, 1, ... (the decided recipe); input = descending strength, strength of
-# block b = sum of diag(H_in) over its 16 columns (ties: lower index first). The rounding runs on the permuted
-# matrix; Q and the tile states are put back in storage order, so nothing stored changes form (every tile is its own
-# tail-biting stream at its own place, SPEC 5.1). Set once per process by fitq.convert.driver main (recipe key `block_order`
-# when not storage).
-BLOCK_ORDERS = ("storage", "input")
-BLOCK_ORDER = "storage"
-
-
-def input_block_order(H: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """(blocks, cols) on the CPU: the 16-column blocks of input statistics H [n, n] in descending diag(H) sum (stable:
-    ties keep ascending index) and the column permutation they give."""
-    blocks = torch.argsort(torch.diagonal(H).reshape(-1, 16).sum(1).cpu(), descending=True, stable=True)
-    return blocks, (blocks[:, None] * 16 + torch.arange(16)).flatten()
-
-
-def _round_input_order(items: list[Item], damp: float, lazy: int, log) -> dict[str, Result]:
-    """round_items with --block-order input: every tile-trellis item rounded on its column-permuted W and H (items
-    sharing one H share one permuted copy, so stacked groups stay stacked), results back in storage order; other
-    items (plain 8-bit) unchanged."""
-    from fitq.convert.trellis import _TileTrellisQuantizer
-    perm, hp, pit = {}, {}, []
-    for it in items:
-        if not isinstance(it.q, _TileTrellisQuantizer):
-            pit.append(it)
-            continue
-        if id(it.H) not in hp:
-            blocks, cols = input_block_order(it.H)
-            ch = cols.to(it.H.device)
-            hp[id(it.H)] = (blocks, cols, it.H[ch][:, ch])
-        blocks, cols, Hp = hp[id(it.H)]
-        perm[it.name] = (blocks, cols)
-        pit.append(replace(it, W=it.W[:, cols.to(it.W.device)], H=Hp, precomputed_in=None, consume_w=True))
-    del hp
-    out = _round_storage_order(pit, damp, lazy, log)
-    del pit
-    for name, (blocks, cols) in perm.items():
-        inv, binv = torch.empty_like(cols), torch.empty_like(blocks)
-        inv[cols] = torch.arange(cols.numel())
-        binv[blocks] = torch.arange(blocks.numel())
-        r = out[name]
-        r.Q = r.Q[:, inv.to(r.Q.device)]
-        r.states = r.states[:, binv.to(r.states.device)]
-    return out
-
-
 @torch.no_grad()
-def round_items(items: list[Item], damp: float, lazy: int = 128, log=None, order: str | None = None
-                ) -> dict[str, Result]:
-    """Rounds every item: the two-sided ones (Hop given) in lockstep (one quantiser call per wavefront), then the
-    one-sided ones (stacked per group when row-separable). Returns {name: Result}. order: the LDLQ block order of the
-    tile-trellis items (BLOCK_ORDERS; None = BLOCK_ORDER, the --block-order of the run)."""
-    order = order or BLOCK_ORDER
-    if order not in BLOCK_ORDERS:
-        raise ValueError(f"block order {order!r}: one of {BLOCK_ORDERS}")
-    if order == "input":
-        return _round_input_order(items, damp, lazy, log)
-    return _round_storage_order(items, damp, lazy, log)
-
-
-def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict[str, Result]:
-    """round_items in storage order (the decided recipe)."""
+def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> dict[str, Result]:
+    """Rounds every item in storage order: the two-sided ones (Hop given) in lockstep (one quantiser call per
+    wavefront), then the one-sided ones (stacked per group when row-separable). Returns {name: Result}."""
     out: dict[str, Result] = {}
     two = [it for it in items if it.Hop is not None]
     one = [it for it in items if it.Hop is None]

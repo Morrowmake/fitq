@@ -450,16 +450,12 @@ def test_2pt_fp32_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monk
         if archetype == "moe":
             assert builds_2pt == [0, 1, 2, 3]
 
-    # 2) Run 1pt-legacy on the exact same model & verify legacy schema stays intact
-    ArchLeg, _ = _make_synth_arch(arch_kind, n_layers=n_layers, D=32, I=I_dim, V=64, E=4, sched=sched)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLeg())
-    doc_leg = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, tmp_path / f"out_leg_{archetype}", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-        sensitivity_mode="1pt-legacy",
-    )["document"]
-    assert doc_leg["method"] == "rotated_standin_kl_fp32_submapinterp"
-    assert "gamma_by_unit" not in doc_leg
-    assert set(doc_leg["units"].keys()) == set(doc["units"].keys())
+    # 2) Legacy 1pt-legacy generation mode is refused cleanly
+    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="sensitivity_mode"):
+        auto_sensitivity.run_auto_sensitivity(
+            mdir, cdir, tmp_path / f"out_leg_{archetype}", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
+            sensitivity_mode="1pt-legacy",
+        )
 
     # 3) Multi-shard (0/2 + 1/2) with shared clean-cache MUST match 1-shard 2pt-fp32 bit-exactly!
     cc_dir = tmp_path / f"cc_{archetype}"
@@ -475,20 +471,18 @@ def test_2pt_fp32_and_1pt_legacy_multi_archetype_end_to_end(tmp_path: Path, monk
     )["document"]
     assert merged == doc, f"{archetype}: 2-shard merged 2pt-fp32 differs from 1-shard baseline!"
 
-    # 4) Planted-fault RED control: cross-mode clean-cache reuse (1pt-legacy reading 2pt-fp32 cache) MUST fail!
+    # 4) Planted-fault RED control: mismatched seed clean-cache reuse MUST fail!
     ArchBad, _ = _make_synth_arch(arch_kind, n_layers=n_layers, D=32, I=I_dim, V=64, E=4, sched=sched)
     monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchBad())
     with pytest.raises(auto_sensitivity.AutoSensitivityError, match="signature mismatch"):
         auto_sensitivity.run_auto_sensitivity(
             mdir, cdir, tmp_path / f"bad_cc_{archetype}", device="cpu", max_rows=4, max_tokens=8, route_rows=4,
-            shard="1/2", clean_cache_dir=cc_dir, sensitivity_mode="1pt-legacy",
+            shard="1/2", clean_cache_dir=cc_dir, seed=99,
         )
 
-    # 5) automap.generate consumes BOTH 2pt-fp32 and 1pt-legacy sensitivity.json with 0 unmatched units!
+    # 5) automap.generate consumes 2pt-fp32 sensitivity.json with 0 unmatched units!
     gen_2pt = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=tmp_path / f"out_2pt_{archetype}", allow_lowbit=True)
-    gen_leg = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=tmp_path / f"out_leg_{archetype}", allow_lowbit=True)
     assert gen_2pt["summary"]["sensitivity_unmatched_units"] == 0
-    assert gen_leg["summary"]["sensitivity_unmatched_units"] == 0
 
 
 def test_probe_pair_ablation_arms_and_direct_last_layer_zero_downstream(tmp_path: Path, monkeypatch):
@@ -602,26 +596,24 @@ def test_planted_fault_late_layer_and_down_proj_shift_automap_bits(tmp_path: Pat
 
 
 def test_sensitivity_mode_cli_wiring_across_plan_quantize_and_auto_sensitivity(tmp_path: Path):
-    """--sensitivity-mode and --probe-pair wire consistently through plan, quantize, and auto_sensitivity."""
+    """2pt-fp32 is the sole sensitivity mode and --probe-pair wires consistently across plan, quantize, and auto_sensitivity."""
     mdir = _make_dense_headers(tmp_path / "m_cli", n_layers=2, D=32, I=64, V=64)
     cdir = _make_calib_dir(tmp_path / "c_cli", rows=4, seq_len=16, vocab=64)
 
-    # Defaults are 2pt-fp32 everywhere; 1.0 stays on t2p5_t5 while 2.0-dev auto-selects budget bracket
+    # 2pt-fp32 everywhere; 1.0 stays on t2p5_t5 while 2.0-dev auto-selects budget bracket
     pa_def = plan_mod.parser().parse_args(["--model", str(mdir), "--format", "1.0", "--bpw", "4.0"])
     qa_def = quant_mod.parser().parse_args([
         "--model", str(mdir), "--out", str(tmp_path / "out_def"), "--text", str(cdir),
         "--format", "1.0", "--bpw", "4.0", "--dry-run",
     ])
     sa_def = auto_sensitivity.parser().parse_args(["--out", str(tmp_path / "s_def")])
-    assert pa_def.sensitivity_mode == qa_def.sensitivity_mode == sa_def.sensitivity_mode == "2pt-fp32"
     assert pa_def.probe_pair == qa_def.probe_pair == sa_def.probe_pair == "t2p5_t5"
 
     p_plan = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(pa_def))
     q_plan_2pt = quant_mod.build_plan(qa_def)
     assert p_plan["sensitivity_mode"] == q_plan_2pt["sensitivity_mode"] == "2pt-fp32"
     sens_stage_2pt = next(s for s in q_plan_2pt["stages"] if s["name"] == "sensitivity")
-    assert "--sensitivity-mode" in sens_stage_2pt["argv"]
-    assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--sensitivity-mode") + 1] == "2pt-fp32"
+    assert "--sensitivity-mode" not in sens_stage_2pt["argv"]
     assert sens_stage_2pt["argv"][sens_stage_2pt["argv"].index("--probe-pair") + 1] == "t2p5_t5"
 
     qa_20 = quant_mod.parser().parse_args([
@@ -630,14 +622,11 @@ def test_sensitivity_mode_cli_wiring_across_plan_quantize_and_auto_sensitivity(t
     ])
     q_plan_20 = quant_mod.build_plan(qa_20)
     assert q_plan_20["probe_pair"] == "fq3_fq5"
+    assert quant_mod.plan_signature(q_plan_2pt) != quant_mod.plan_signature(q_plan_20)
 
-    # Switching to 1pt-legacy propagates cleanly and changes plan_signature!
-    qa_leg = quant_mod.parser().parse_args([
-        "--model", str(mdir), "--out", str(tmp_path / "out_def"), "--text", str(cdir),
-        "--bpw", "4.0", "--sensitivity-mode", "1pt-legacy", "--dry-run",
-    ])
-    q_plan_leg = quant_mod.build_plan(qa_leg)
-    sens_stage_leg = next(s for s in q_plan_leg["stages"] if s["name"] == "sensitivity")
-    assert sens_stage_leg["argv"][sens_stage_leg["argv"].index("--sensitivity-mode") + 1] == "1pt-legacy"
-    assert "--probe-pair" not in sens_stage_leg["argv"]
-    assert quant_mod.plan_signature(q_plan_2pt) != quant_mod.plan_signature(q_plan_leg)
+    # Legacy --sensitivity-mode CLI knob is gone on plan, quantize, and auto_sensitivity
+    with pytest.raises(SystemExit):
+        quant_mod.parser().parse_args([
+            "--model", str(mdir), "--out", str(tmp_path / "out_def"), "--text", str(cdir),
+            "--bpw", "4.0", "--sensitivity-mode", "1pt-legacy", "--dry-run",
+        ])

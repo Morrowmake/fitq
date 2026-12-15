@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -20,14 +21,14 @@ from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sha
 # ----------------------------------------------------------------------------------------------------------------------
 # options
 # ----------------------------------------------------------------------------------------------------------------------
-DEFAULTS = dict(effort=None, end=None, kernel="auto", seed=0, damp=0.01, damp_out=1.0, lazy=128, calib_bs=8,
+DEFAULTS = dict(effort=None, kernel="auto", seed=0, damp=0.01, damp_out=1.0, lazy=128, calib_bs=8,
                 calib_n=None, moe_cover_cap=2.0, moe_cover_n=None, moe_eps=0.01, rot_in_max=None,
                 rot_in_sharded_max=DEFAULT_SHARDED_ROT_IN_MAX, rot_out_max=128,
-                rounding="twosided", onesided=None, attn="packed", sign_groups="pinned", hout_seed=0,
-                hout_labels=1, vision="exact", moe_dense="onesided", mtp="packed4", head="plain8", table="exact",
+                rounding="twosided", onesided=None, hout_seed=0,
+                vision="exact", moe_dense="onesided", mtp="packed4", head="plain8", table="exact",
                 head_chunk=8192, expert_chunk=16, tap_chunk=64)
 CODE_OPTS = ("mtp", "head", "table", "embedding")   # options whose value may be CODE[:EFFORT]: recorded with the new names
-REFERENCE_OPTS = {"attn": "plain8", "sign_groups": "legacy", "rounding": "onesided"}
+REFERENCE_OPTS = {"rounding": "onesided"}
 # fixed constants (no command-line switch): head rows per LDLQ call and experts per lockstep rounding call (memory only;
 # chunking does not change the result)
 FIXED = ("head_chunk", "expert_chunk")
@@ -101,22 +102,6 @@ def vision_record(name: str, tensor: torch.Tensor, mode: str):
     raise SystemExit(f"--vision {mode!r}: expected exact, int8row, or plain8")
 
 
-class _GptqV2Action(argparse.Action):
-    """Shorthand --gptq-v2 flag expanding cleanly to --upstream-lambda 1.0 --upstream-rho 0.0 --upstream-stages input."""
-
-    def __init__(self, option_strings, dest, **kwargs):
-        super().__init__(option_strings, dest, nargs=0, default=False, **kwargs)
-
-    def __call__(self, parser, namespace, values, option_string=None):
-        setattr(namespace, self.dest, True)
-        namespace.upstream_lambda = 1.0
-        namespace.upstream_rho = 0.0
-        namespace.upstream_stages = "input"
-
-
-GPTQ_V2_KEYS = frozenset({"upstream_lambda", "upstream_rho", "upstream_stages"})
-
-
 def _bits_arg(raw: str) -> int | float:
     """Parse --bits for argparse: accepts FITQ 1.0 (2..6) and 2.0-dev (0.5..6) widths; snapshot is enforced in driver."""
     from fitq.format.codes import parse_bits
@@ -147,10 +132,7 @@ def parser():
     p.add_argument("--out", required=True, help="output model folder: model.fitq + the model's tokenizer / chat template "
                                                 "/ config files (copied byte-exact, hashes in the header)")
     p.add_argument("--text", default=None, help="tokenized calibration text directory (tokens.pt + manifest.json)")
-    p.add_argument("--text-legacy", default=None, help="bare int64 [rows, S] token file (.pt)")
-    p.add_argument("--coverage", default=None, help="MoE: calibration coverage pool dir | none | legacy-tail")
-    p.add_argument("--sampletext-root", default=None,
-                   help="optional external text-pack package directory (for legacy manifest readers)")
+    p.add_argument("--coverage", default=None, help="MoE: calibration coverage pool dir | auto | none")
     p.add_argument("--hout", default=None, help="output statistics from fitq.convert.hout (default: built in --work)")
     p.add_argument("--hout-internal", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--work", default=None, help="work directory (default: <out>.work); place on fast local storage")
@@ -179,18 +161,7 @@ def parser():
                    help="search effort label: 1x (default), 2x (asymmetric per-code max effort: t2=2048, t2p5=1024, "
                         "t3=512 constrained, t3p5..t6=1024 dense / --moe-keep routed), 4x (where defined), or keep<N> "
                         "(pins literal beam keep N at the spec's default unit). Recorded in every tensor entry")
-    p.add_argument("--end", default=DEFAULTS["end"], choices=[None, "widened", "constrained"])
     p.add_argument("--kernel", default=DEFAULTS["kernel"], choices=["auto", "generic"])
-    p.add_argument("--trunc-rerun", default="off", choices=["off", "pm_viterbi"],
-                   help="handling when a fast encoder kernel's candidate buffer truncates under ties: off = hard error "
-                        "(default) | pm_viterbi = re-run those sequences on the reference pm_viterbi kernel (counted, logged)")
-    p.add_argument("--spot-rule", default="calls", choices=["calls", "seqhash"],
-                   help="which sequences the standing spot-check re-encodes on reference kernels: calls = periodic sample "
-                        "(default) | seqhash = every sequence whose target hash is 0 mod --spot-every (batch-independent)")
-    p.add_argument("--spot-every", type=int, default=140,
-                   help="seqhash spot-check rate: 1 in N sequences (default: 140)")
-    p.add_argument("--spot-log", default=None,
-                   help="append the hash of every spot-checked sequence to this file (seqhash only)")
     p.add_argument("--seed", type=int, default=DEFAULTS["seed"], help="rotation sign seed")
     p.add_argument("--damp", type=float, default=DEFAULTS["damp"])
     p.add_argument("--damp-out", type=float, default=DEFAULTS["damp_out"])
@@ -205,7 +176,6 @@ def parser():
                    help="MoE coverage minimum N: coverage pool rows are read while an expert has fewer tokens; also the "
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
-    p.add_argument("--cover-policy", default=None, metavar="POLICY.json", help=argparse.SUPPRESS)
     p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"],
                    help="cap of the input Hadamard block size for all inputs (default: largest power-of-2 divisor of K)")
     p.add_argument("--single-node", action="store_true",
@@ -218,14 +188,7 @@ def parser():
                         "dense linears per --moe-dense) | onesided (input-Hessian LDLQ only; skips H_out)")
     p.add_argument("--onesided", default=None, help="comma list of linears rounded one-sided (default: the model "
                                                     "settings' rounding.onesided)")
-    p.add_argument("--attn", default=DEFAULTS["attn"], choices=["packed", "plain8"],
-                   help="attention / linear-attn / shared-expert storage mode: packed (default) | plain8")
-    p.add_argument("--sign-groups", default=DEFAULTS["sign_groups"], choices=["pinned", "legacy"],
-                   help="shared-expert input sign grouping: pinned (default, shared gate/up signs) | legacy")
     p.add_argument("--hout-seed", type=int, default=DEFAULTS["hout_seed"])
-    p.add_argument("--hout-labels", type=int, default=DEFAULTS["hout_labels"],
-                   help="label draws per position of the output statistics (built here or given by --hout), the "
-                        "statistics averaged over them (fitq.convert.hout; default 1)")
     p.add_argument("--hout-experts", default=None, choices=["off", "loop", "grouped_seq"],
                    help="the arithmetic the output statistics must have (fitq.convert.hout --experts; the manifest's `arith`): "
                         "off = skip routed-expert H_out (default when --moe-experts onesided); loop / grouped_seq = "
@@ -253,49 +216,21 @@ def parser():
                    help="protection rule (fitq/convert/protect.py): tiny every-token tensors are stored exact; "
                         "auto = every-token tensors above the bulk usage threshold get a 4-bit floor; "
                         "on = all every-token tensors get the floor; off = disabled")
-    p.add_argument("--protect-tensor-frac", type=float, default=1e-4,
-                   help="--protect: an every-token tensor below this share of the (estimated) file is tiny")
-    p.add_argument("--protect-role-frac", type=float, default=1e-3,
-                   help="--protect: every-token tensors of a role whose whole-model total is below this share are tiny")
-    p.add_argument("--protect-small", default="exact", choices=["exact", "plain8"],
-                   help="--protect: how tiny every-token tensors are stored")
     p.add_argument("--protect-tiny-exempt", default="", metavar="ROLE[,ROLE]",
                    help="--protect: comma-separated trunk roles exempt from the tiny-exact override (keep the "
                         "role table or width map width instead; e.g. `mixer,ple_proj`)")
-    p.add_argument("--protect-bulk-factor", type=float, default=10.0,
-                   help="--protect auto: floor when usage share >= this x the size-weighted usage of the packed bulk")
     p.add_argument("--layer-diag", action="store_true",
                    help="enable per-layer quality diagnostic (fitq/convert/quality.py; off by default; also enabled "
-                        "implicitly when --check-text or --dense-only is given)")
+                        "implicitly when --dense-only is given)")
     p.add_argument("--quality-rows", type=int, default=4,
-                   help="per-layer quality diagnostic (when --layer-diag / --check-text is on): "
+                   help="per-layer quality diagnostic (when --layer-diag is on): "
                         "calibration rows held for it (0 = off); does not alter output weights")
     p.add_argument("--quality-tokens", type=int, default=256, help="--quality-rows: first positions of each held row")
     p.add_argument("--quality-warn", type=float, default=2.0,
                    help="emit a quality warning when a layer's isolated error is > this x the median of its neighbours")
-    p.add_argument("--check-text", default=None,
-                   help="per-layer check rows (int64 token ids [rows, S], torch.save) disjoint from the sample "
-                        "text (verified by hash at start); without it the figures are labelled in-sample")
     p.add_argument("--expert-stats", default="blend", choices=["blend", "routed", "all"],
                    help="routed-expert input statistics: blend = routed tokens shrunk toward layer-wide tokens by "
                         "coverage (default) | routed = routed tokens only | all = all tokens of the layer")
-    p.add_argument("--block-order", default="storage", choices=["storage", "input"],
-                   help="LDLQ 16-column block visit order: storage (default) | input (descending diag(H_in), "
-                        "results restored to storage order)")
-    p.add_argument("--upstream-lambda", type=float, default=0.0,
-                   help="asymmetric upstream-error compensation weight (off = 0). Runs a second hidden-state stream "
-                        "through compressed layers so dense linears minimize E||Q(x + lambda*eta) - W(x + rho*eta)||^2 "
-                        "(lambda=1, rho=1-beta corresponds to GPTAQ/QEP). Requires --mode streamed, --pipeline 0")
-    p.add_argument("--upstream-rho", type=float, default=0.0,
-                   help="--upstream-lambda: share of upstream error kept in the target")
-    p.add_argument("--upstream-ridge", type=float, default=None,
-                   help="--upstream-lambda: relative ridge a / mean diag(G0) of the correction (default: --damp)")
-    p.add_argument("--upstream-stages", default="layer", choices=["layer", "input"],
-                   help="--upstream-lambda: layer = upstream error from earlier layers only | input = sequential "
-                        "per-input-group capture within each layer (q/k/v, o, gate/up, down)")
-    p.add_argument("--gptq-v2", action=_GptqV2Action,
-                   help="shorthand for GPTQ-v2 / asymmetric error compensation: expands to "
-                        "--upstream-lambda 1.0 --upstream-rho 0.0 --upstream-stages input")
     p.add_argument("--dense-only", action="store_true",
                    help="diagnostic check: with --layers, round dense parts only (routed experts stay original) and write no file")
     p.add_argument("--vision", default=DEFAULTS["vision"], choices=["exact", "int8row", "plain8", "omit"],
@@ -307,10 +242,7 @@ def parser():
     p.add_argument("--moe-experts", default=None, choices=["twosided", "onesided"],
                    help="MoE models, trunk layers: routed experts onesided (default, skips routed-expert H_out) "
                         "or twosided; dense linears follow --moe-dense; --rounding onesided forces one-sided everywhere")
-    p.add_argument("--moe-keep", type=int, default=None, metavar="N",
-                   help="MoE models, trunk routed experts (t3p5 / t4 / t5 / t6) without an explicit :EFFORT pin: max "
-                        "beam keep N (default: 512; 0 = off / uncap to run effort; e.g. 256 for fast drafts). Dense / "
-                        "attention / shared / head / MTP stay at their own effort (1024 on t3p5..t6 under --effort 2x)")
+    p.add_argument("--moe-keep", type=int, default=None, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--mtp", default=DEFAULTS["mtp"], type=ends_value("mtp"), metavar="packed4|asshipped|omit|CODE[:EFFORT]",
                    help="MTP / drafting block: packed4 (default) = packed with the 4-bit code (t4), two-sided "
                         "(needs MTP output statistics); CODE[:EFFORT] = any FITQ code; asshipped = stored exact "
@@ -339,8 +271,6 @@ def parser():
     p.add_argument("--chunk-layers", type=int, default=2, help="--mode inmemory: layers built and kept per chunk")
     p.add_argument("--fingerprint", action="store_true",
                    help="also write original-basis weight fingerprints per layer")
-    p.add_argument("--save-orig", action="store_true",
-                   help="also save in-memory original-basis fp32 weights per layer to <work>/orig")
     p.add_argument("--budget-min", type=float, default=None, help="stop (exit 3, resumable) before exceeding this")
     p.add_argument("--expert-workers", action="store_true",
                    help="this process (the lead: capture, dense parts, file) shares each layer's routed-expert chunks "
@@ -348,12 +278,6 @@ def parser():
     p.add_argument("--worker", action="store_true",
                    help="card worker of a running --expert-workers conversion (same command and work dir): rounds "
                         "the expert chunks it claims, writes nothing else")
-    p.add_argument("--swap-proof", default=None, metavar="JSON",
-                   help="continue a run written by an earlier tree whose only differences are verified search-code "
-                        "swaps (fitq/format/specs/search_swap.json; fitq.convert.runtime.swap)")
-    p.add_argument("--swap-verify", type=int, default=None, metavar="LAYER",
-                   help="with --worker on a scratch copy of a paused run: re-round the missing parts of layer LAYER "
-                        "with this tree, then exit")
     p.add_argument("--stop-before-write", action="store_true",
                    help="exit 4 once all layers are quantized and saved, before assembling model.fitq (rerun the same "
                         "command with --device cpu to assemble without a GPU)")
@@ -466,19 +390,17 @@ def apply_model_recipe(a, st, argv) -> None:
     command line wins. Qwen's settings have no recipe block (the decided recipe = DEFAULTS)."""
     dests = {x.dest: x.option_strings for x in parser()._actions if x.option_strings}
     given = set(sys.argv[1:] if argv is None else argv)
-    gptq_v2_on = "--gptq-v2" in given or getattr(a, "gptq_v2", False)
     for k, v in st.recipe.items():
         if k not in dests or k in CHUNKING:
             raise SystemExit(f"model settings {st.name}: recipe key {k!r} is not a convert option")
-        if gptq_v2_on and k in GPTQ_V2_KEYS:
-            continue
         if not any(o in given or any(g.startswith(o + "=") for g in given) for o in dests[k]):
             setattr(a, k, v)
 
 
-# Architecture-kind defaults: dense models enable upstream error correction; MoE models keep upstream correction
-# off and round dense projections two-sided (requiring --coverage DIR | auto | none). Only applied when neither the
-# CLI nor the model's recipe block sets the switch; --mode inmemory dense runs keep upstream correction off.
+# Architecture-kind defaults: dense models enable upstream error correction (layer-level, lam=0.5, rho=0.25);
+# MoE models keep upstream correction off and round dense projections two-sided (requiring --coverage DIR | auto | none).
+# Only applied when neither the CLI nor the model's recipe block sets the switch; --mode inmemory dense runs keep
+# upstream correction off. Set FITQ_UPSTREAM=0 to disable dense upstream correction for pipeline/IO testing.
 KIND_DEFAULTS = {"dense": {"upstream_lambda": 0.5, "upstream_rho": 0.25}, "moe": {"moe_dense": "twosided"}}
 
 
@@ -489,46 +411,44 @@ def code_set_of(a) -> str:
 
 
 def kind_defaults(a, st, argv) -> None:
+    a.upstream_lambda = float(getattr(a, "upstream_lambda", 0.0))
+    a.upstream_rho = float(getattr(a, "upstream_rho", 0.0))
     if code_set_of(a) not in ("0.2", "1.0", "2.0-dev"):
         return
     dests = {x.dest: x.option_strings for x in parser()._actions if x.option_strings}
     given = set(sys.argv[1:] if argv is None else argv)
-    gptq_v2_on = "--gptq-v2" in given or getattr(a, "gptq_v2", False)
     kind = "moe" if st.moe else "dense"
-    if kind == "dense" and a.mode != "streamed":
-        return
+    if kind == "dense":
+        if a.mode != "streamed":
+            return
+        if os.environ.get("FITQ_UPSTREAM", "1").strip().lower() in ("0", "false", "no", "off"):
+            return
     for k, v in KIND_DEFAULTS[kind].items():
-        if (gptq_v2_on and k in GPTQ_V2_KEYS) or k in st.recipe or any(
-                o in given or any(g.startswith(o + "=") for g in given) for o in dests[k]):
+        if k in st.recipe:
+            continue
+        if k in dests and any(o in given or any(g.startswith(o + "=") for g in given) for o in dests[k]):
             continue
         setattr(a, k, v)
 
 
 def role_checks(a, moe: bool) -> None:
     """Startup refusals of a process's role switches (lead --expert-workers [--pipeline K], card --worker, --dense-only,
-    the correction), from the arguments and the model kind alone; drivers check their emitted lines with it
-    (tests/test_conv02_lines.py)."""
+    the correction), from the arguments and the model kind alone; drivers check their emitted lines with it."""
     if a.pipeline < 0 or (a.pipeline and (not a.expert_workers or a.mode != "streamed")):
         raise SystemExit(f"--pipeline {a.pipeline}: K >= 1 is for the lead of a streamed conversion with card "
                          f"workers (--expert-workers, --mode streamed; --worker processes take no --pipeline); "
                          f"0 = off")
-    if (a.upstream_lambda or a.upstream_rho) and (a.upstream_lambda < 0 or a.upstream_rho < 0 or a.mode != "streamed"
-                                                  or a.pipeline):
-        raise SystemExit("--upstream-lambda / --upstream-rho: >= 0, --mode streamed, --pipeline 0 (the compressed "
-                         "stream of layer l must exist before layer l+1's capture; --expert-workers / --worker are fine: "
-                         "routed experts stay original in that stream)")
+    up_l, up_r = getattr(a, "upstream_lambda", 0.0), getattr(a, "upstream_rho", 0.0)
+    if (up_l or up_r) and (up_l < 0 or up_r < 0 or a.mode != "streamed" or a.pipeline):
+        raise SystemExit("upstream error correction requires --mode streamed and --pipeline 0 (the compressed "
+                         "stream of layer l must exist before layer l+1's capture)")
     if a.dense_only and (not a.layers or a.expert_workers or a.worker or a.mode != "streamed"):
         raise SystemExit("--dense-only: a check of some --layers in one streamed process (no workers), no file")
     if a.worker and a.expert_workers:
         raise SystemExit("--worker and --expert-workers are exclusive (one lead, any number of workers)")
-    if a.swap_verify is not None and (not a.worker or a.swap_proof):
-        raise SystemExit("--swap-verify: a --worker on a scratch copy of the paused run (tools swap_check.py), without "
-                         "--swap-proof (it makes the proof)")
     k = getattr(a, "capture_shards", 1)
-    up_input = bool((a.upstream_lambda or a.upstream_rho) and getattr(a, "upstream_stages", "layer") != "layer")
-    if k < 1 or (k > 1 and (a.mode != "streamed" or up_input or a.round_from)):
-        raise SystemExit(f"--capture-shards {k}: K >= 1; K > 1 only for a streamed capture without "
-                         f"--upstream-stages input and not with --round-from (nothing is captured)")
+    if k < 1 or (k > 1 and (a.mode != "streamed" or a.round_from)):
+        raise SystemExit(f"--capture-shards {k}: K >= 1; K > 1 only for a streamed capture and not with --round-from")
 
 
 def _mtp_ctx(ctx, mtp_choice, a):
@@ -586,16 +506,11 @@ def recipe_of(a, choice, st=None) -> dict:
         dev["effort"] = choice.effort
     if choice.end != code_info(choice.name)["ends"][0]:
         dev["end"] = choice.end
-    for k in ("text_legacy", "hout_legacy", "layers", "with_ends", "dense_only"):
+    for k in ("hout_legacy", "layers", "with_ends", "dense_only"):
         if getattr(a, k, None):
-            dev[k] = (Path(getattr(a, k)).name if k in ("text_legacy", "hout_legacy")   # no machine path in the file
-                      else getattr(a, k))
-    if a.coverage in ("none", "legacy-tail"):
+            dev[k] = Path(getattr(a, k)).name if k == "hout_legacy" else getattr(a, k)
+    if a.coverage == "none":
         dev["coverage"] = a.coverage
-    if a.trunc_rerun != "off":   # not a recipe key: recorded only when on, as a deviation from the decided recipe
-        dev["trunc_rerun"] = a.trunc_rerun
-    if a.spot_rule != "calls":   # recorded only when not today's rule
-        dev["spot_rule"] = f"{a.spot_rule}/{a.spot_every}"
     if a.expert_stats != (st.recipe.get("expert_stats", "blend") if st else "blend"):   # not the model's own
         r["expert_stats"] = dev["expert_stats"] = a.expert_stats
     if a.hout_experts is not None and a.hout_experts != "loop":   # recorded only when explicitly not loop
@@ -614,18 +529,15 @@ def recipe_of(a, choice, st=None) -> dict:
         r["moe_keep"] = mk
     if mk != mk_default:
         dev["moe_keep"] = mk
-    if a.upstream_lambda or a.upstream_rho:   # study option: recorded only when on (off = the decided recipe's keys)
-        r["upstream"] = dev["upstream"] = dict(form="measured-eta/layer", lam=a.upstream_lambda, rho=a.upstream_rho,
-                                               **({} if a.upstream_ridge is None else {"ridge": a.upstream_ridge}),
-                                               **({} if a.upstream_stages == "layer" else {"stages": a.upstream_stages}))
+    up_l, up_r = getattr(a, "upstream_lambda", 0.0), getattr(a, "upstream_rho", 0.0)
+    if up_l or up_r:
+        r["upstream"] = dev["upstream"] = dict(form="measured-eta/layer", lam=up_l, rho=up_r)
     if st is not None and st.recipe:   # the model's own defaults (settings recipe block), with its settings file
         r["model_recipe"] = dict(settings=st.record(), switches=dict(sorted(st.recipe.items())))
     if a.role_code:              # recorded only when given: the decided recipe's files keep their recipe keys
         r["role_code"] = dev["role_code"] = role_code_table(a.role_code, st, default_effort_override=a.effort)
     if a.mtp_code:               # recorded only when given (default: the 4-bit default code, the decided recipe's keys)
         r["mtp_code"] = dev["mtp_code"] = canonical_value(a.mtp_code)
-    if a.block_order != "storage":   # study arm L1: recorded only when on
-        r["block_order"] = dev["block_order"] = a.block_order
     if getattr(a, "width_map", None):   # recorded only when given (budget mode)
         from fitq.convert.widthmap import read as width_read   # the resolved choices are added by main (recipe.width_map.choices)
         dev["width_map"] = dict(sha256=width_read(a)[1], allow_split=a.allow_split_groups)
@@ -701,7 +613,7 @@ def role_choices(a, choice, st=None) -> dict:
             continue
         try:
             from fitq.format import codes as _codes
-            out[role] = CodeChoice(code, effort, a.end if code == choice.name else None, a.kernel,
+            out[role] = CodeChoice(code, effort, None, a.kernel,
                                    snapshot=_codes.SNAPSHOT, starts=effective_starts(a))
         except ValueError as e:
             raise SystemExit(f"--role-code {role}={v}: {e}") from None
@@ -763,23 +675,15 @@ def exact_stored(stats: dict, width_choice: dict) -> set:
     return out
 
 
-def hout_expect(model_id: dict, rows_text: dict, seed: int, labels: int, posw: dict | None = None,
+def hout_expect(model_id: dict, rows_text: dict, seed: int, posw: dict | None = None,
                 experts: str = "loop", sums: str = "ieee") -> dict:
     """What the output statistics must have been built for (fitq.convert.sources.HoutSource checks the manifest): model,
-    text rows, label seed, and K > 1 label draws (`labels_k`; one draw records no key, HoutSource reads its absence as
-    1 on both sides, so a single-draw directory is refused under K > 1 and a K > 1 directory under K = 1), and the
-    position weights' record (--position-weights; None both ways when off, so a weighted directory is refused by an
-    unweighted conversion and the reverse), and the statistics' arithmetic (`arith`, fitq.convert.hout.arith_record:
-    includes non-default `experts`/`sums` plus active fast DeltaNet kernel versions `fla`/`causal_conv1d` when
-    installed in this environment): any other arithmetic is refused."""
+    text rows, label seed, optional position weights, and statistics arithmetic."""
     from fitq.convert.hout import arith_record
     arith = arith_record(experts, sums)
-    expect = {"model": json.loads(json.dumps(model_id)), "text": rows_text, "seed": seed,
-              "position_weights": json.loads(json.dumps(posw)) if posw is not None else None,
-              "arith": arith or None}
-    if labels > 1:
-        expect["labels_k"] = labels
-    return expect
+    return {"model": json.loads(json.dumps(model_id)), "text": rows_text, "seed": seed,
+            "position_weights": json.loads(json.dumps(posw)) if posw is not None else None,
+            "arith": arith or None}
 
 
 def banner(rec: dict):
@@ -792,7 +696,7 @@ def banner(rec: dict):
         print("DEVIATIONS FROM THE DECIDED RECIPE (stored in the file):")
         for k, v in sorted(dev.items()):
             tag = (" [TEST-ONLY]" if k == "hout_legacy" else
-                   " [REFERENCE]" if k in REFERENCE_OPTS or k in ("text_legacy", "code") else "")
+                   " [REFERENCE]" if k in REFERENCE_OPTS or k == "code" else "")
             print(f"  {k} = {v}{tag}")
     print("=" * 100, flush=True)
 
@@ -805,12 +709,6 @@ def fp32_ieee(set_: bool = True) -> dict:
     if any(v != "ieee" for v in rec.values()):
         raise SystemExit(f"fp32 arithmetic is not IEEE: {rec}")
     return rec
-
-
-def set_l1(a, choice):
-    """--block-order (off by default): set process-wide (twosided.BLOCK_ORDER, read by round_items)."""
-    from fitq.convert import twosided
-    twosided.BLOCK_ORDER = a.block_order
 
 
 def layer_set(layers: str | None, L: int) -> tuple[list, bool]:

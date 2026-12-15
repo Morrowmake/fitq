@@ -57,8 +57,6 @@ class LayerCtx:
                                     # onesided
     experts_twosided: bool = True   # --moe-experts onesided: False = routed experts one-sided (needs no expert output
                                     # statistics; dense linears follow --moe-dense; the MTP block keeps True)
-    attn_plain8: bool = False       # REFERENCE (D1 reproduction): attention / DeltaNet / shared expert plain 8-bit, one-sided
-    sign_groups: str = "pinned"     # 'pinned' (shared expert gate/up share the routed experts' input signs) | 'legacy'
     moe_eps: float = 0.01
     cover_N: int | None = None      # coverage minimum N (--moe-cover-n; default 2 x d_in(gate/up))
     expert_chunk: int = 16          # experts per lockstep rounding call (memory; does not change the result)
@@ -68,9 +66,9 @@ class LayerCtx:
     width_choice: dict = field(default_factory=dict)  # --width-map: unit (fitq.convert.widthmap) -> CodeChoice / "plain8|6" / "exact"
     protect: object = None          # fitq.convert.protect.Protect (--protect; off: decisions only logged); MTP: None
     expert_stats: str = "blend"     # --expert-stats: routed experts' input statistics (capture.expert_hessians)
-    up_lambda: float = 0.0          # --upstream-lambda / --upstream-rho: earlier layers' error (study option; both 0 = off,
-    up_rho: float = 0.0             # the decided recipe bit for bit): see upstream_metric
-    up_ridge: float | None = None   # --upstream-ridge: relative ridge of the correction (None: damp)
+    up_lambda: float = 0.0          # earlier layers' upstream-error compensation (dense default: 0.5/0.25; 0 = off)
+    up_rho: float = 0.0
+    up_ridge: float | None = None   # relative ridge of upstream correction (None: damp)
     moe_keep: int = 0               # --moe-keep: routed-expert t3p5/t4/t5/t6 keep cap for unmapped experts (0 = off)
     fp32_scales: bool = False       # FITQ 2.0-dev: store linear s_row in fp32 (tables remain fp16)
 
@@ -122,7 +120,7 @@ def role_of(name: str, st, layer: int | None = None) -> str:
 
 
 def in_key(ctx: LayerCtx, rk: str, name: str, leader: str) -> str:
-    if ctx.sign_groups == "pinned" and local_name(name) in ctx.settings.shared_expert_inputs:
+    if local_name(name) in getattr(ctx.settings, "shared_expert_inputs", ()):
         return f"{rk}.in.{name[:len(name) - len(local_name(name))]}{ctx.settings.experts_module}.gate_up"
     return f"{rk}.in.{leader}"
 
@@ -297,8 +295,7 @@ def _classify_dense_linear(
     if role not in PACKED_ROLES and role not in OPTIONAL_ROLES:
         return None, None, None
     unit = f"{pfx}{ck(name)}"   # the tensor's checkpoint name without '.weight' (records keep checkpoint names)
-    cur = ("plain8" if ctx.attn_plain8 and role in ("attn", "linear_attn", "shared")
-           else ctx.choice_of(role, unit))
+    cur = ctx.choice_of(role, unit)
     c = cur
     pstat: dict | None = None
     if ctx.protect is not None and cur != "exact" and role not in OPTIONAL_ROLES:   # an optional role: the plan wins

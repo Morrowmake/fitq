@@ -7,9 +7,8 @@ Computes sampled-label Fisher statistics ``H_out = sum_t d_t d_t^T`` for every d
   1. Forward pass across layers/applications storing boundary hidden states on disk.
   2. Head (and optional MTP) sampled-label gradient generation (``seed * 1000003 + r``).
   3. Backward pass recomputing each layer with autograd and accumulating dense/expert H_out.
-Supports multi-draw averaging (``--hout-labels K``), row chunking (``--row-chunk``),
-multi-layer segments (``--segment``), looped/history-carried schedules, CPU expert offload,
-and parallel row-slice sharding + streaming ``--merge --follow``.
+Supports row chunking (``--row-chunk``), multi-layer segments (``--segment``), looped/history-carried
+schedules, CPU expert offload, and parallel row-slice sharding + streaming ``--merge --follow``.
 """
 from __future__ import annotations
 
@@ -94,19 +93,16 @@ from fitq.text.kl_mask import (
 )
 
 MTP_SEED_ADD = 500000007        # the MTP block's own labels: generator seed * SEED_MUL + r + MTP_SEED_ADD
-LABEL_DRAW_ADD = 2147483647     # label draw k (prime 2^31 - 1): generator seed ... + k * LABEL_DRAW_ADD (k = 0: 1 draw)
 EXPERT_PEND = 32768             # tokens per expert-statistics call (hout_moe.py's grouping)
 SEED_MUL = 1000003              # label generator of row r: seed * SEED_MUL + r (hout.py)
 GRAD_BLOCK = 4096               # tokens per softmax / multinomial block of the sampled-label gradient (see sampled_grad)
 PKG = Path(__file__).resolve().parent
 DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "rows_sha256",
-             "labels_k",         # what a result is of (labels_k: only K > 1 records it; absent = one draw)
              "position_weights",   # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
              "kl_mask_sha256",     # assistant-only Fisher mask (--kl-mask auto): recorded only when active; absent = unmasked
              "valid_mask_sha256",  # right-padded single-doc valid-token mask: recorded only when active; absent = all valid
              "width_map_sha256",   # --width-map: recorded only when given; absent = no width-map dense linear skipping
              "arith")              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
-EXPERT_SUMS = ("Rg", "Ru", "Rd", "Ad")   # label-dependent expert sums (averaged over draws); gsum / n / ntok are not
 CODE_FILES = ("hout.py", "arch.py", "ckpt.py")   # + the model's code-path file (code_sha256)
 _clock = time.time              # one clock for budgets and step times (tests replace it)
 
@@ -774,41 +770,6 @@ def unpack_hout_record(obj: dict) -> dict:
     return obj
 
 
-def _draw_name(name: str, k: int) -> str:
-    """layer003.pt -> layer003.d1.pt (--keep-draws: label draw k's own statistics)"""
-    stem, ext = name.rsplit(".", 1)
-    return f"{stem}.d{k}.{ext}"
-
-
-def _add_draw(acc: dict, res: dict, what: str) -> dict:
-    """Statistics of draws 0..k-1 (acc) plus draw k (res): the label-dependent fp32 sums added (dense, EXPERT_SUMS);
-    gsum / n / ntok are forward quantities, equal in every draw (checked, acc's kept)."""
-    if sorted(acc["dense"]) != sorted(res["dense"]) or ("experts" in acc) != ("experts" in res):
-        raise HoutError(f"{what}: the label draws captured different statistics")
-    if acc.get(HOUT_DENSE_TRIU_KEY) != res.get(HOUT_DENSE_TRIU_KEY):
-        raise HoutError(f"{what}: the label draws have mismatched {HOUT_DENSE_TRIU_KEY} metadata")
-    out = {"dense": {n: acc["dense"][n] + res["dense"][n] for n in acc["dense"]}}
-    if HOUT_DENSE_TRIU_KEY in acc:
-        out[HOUT_DENSE_TRIU_KEY] = dict(acc[HOUT_DENSE_TRIU_KEY])
-    if "experts" in acc:
-        ea, eb = acc["experts"], res["experts"]
-        for k in ("gsum", "n", "ntok"):
-            if not (torch.equal(ea[k], eb[k]) if torch.is_tensor(ea[k]) else ea[k] == eb[k]):
-                raise HoutError(f"{what}: expert {k} differs between label draws (the forward is not deterministic)")
-        out["experts"] = dict(ea, **{k: ea[k] + eb[k] for k in EXPERT_SUMS})
-    return out
-
-
-def _mean_draws(acc: dict, K: int) -> dict:
-    """Sum over the K draws -> mean (the label-dependent sums divided by K once, in fp32)."""
-    out = {"dense": {n: v / K for n, v in acc["dense"].items()}}
-    if HOUT_DENSE_TRIU_KEY in acc:
-        out[HOUT_DENSE_TRIU_KEY] = dict(acc[HOUT_DENSE_TRIU_KEY])
-    if "experts" in acc:
-        out["experts"] = dict(acc["experts"], **{k: acc["experts"][k] / K for k in EXPERT_SUMS})
-    return out
-
-
 def _LayerReads(arch, read_threads: int = 4) -> LayerPrefetcher:
     return LayerPrefetcher(arch, read_threads=read_threads, thread_prefix="hout-layer-read")
 
@@ -918,12 +879,12 @@ def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None
 
 
 def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = None, work_dir=None,
-          budget_min: float | None = None, log=print, row0: int = 0, labels: int = 1, posw: dict | None = None,
+          budget_min: float | None = None, log=print, row0: int = 0, posw: dict | None = None,
           row_threads: int = 1, experts: str = "loop", row_chunk: int | None = None, chunk_dir=None,
-          sums: str = "ieee", segment: int = 1, grad_dir=None, keep_draws: bool = False,
+          sums: str = "ieee", segment: int = 1, grad_dir=None,
           keep_work: bool = False, kl_mask: torch.Tensor | None = None,
           width_map=None, valid_mask: torch.Tensor | None = None) -> Path:
-    """Build layer-streamed output-side Fisher statistics for ``arch`` on ``ids`` into ``out_dir``."""
+    """Build layer-streamed 1-draw Fisher output statistics for ``arch`` on ``ids`` into ``out_dir``."""
     t0 = _clock()
     deadline = None if budget_min is None else t0 + 60.0 * budget_min
     out = Path(out_dir)
@@ -940,12 +901,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         raise HoutError(f"text {text['text_id']}: the text dict says {text['rows']} rows, {N} token rows passed in")
     if text.get("base_ids_sha256", rows_sha) != rows_sha:
         raise HoutError(f"text {text['text_id']}: base_ids_sha256 of the text dict does not match the token rows")
-    for name_i, val_i in (("labels", labels), ("row_threads", row_threads), ("segment", segment)):
+    for name_i, val_i in (("row_threads", row_threads), ("segment", segment)):
         if isinstance(val_i, bool) or not isinstance(val_i, int) or val_i < 1:
             raise HoutError(f"{name_i} must be an int >= 1, got {val_i!r}")
-    K = labels
-    if keep_draws and K < 2:
-        raise HoutError("keep_draws (--keep-draws) needs --hout-labels >= 2")
     if experts not in EXPERT_MODES:
         raise HoutError(f"experts must be one of {EXPERT_MODES}, got {experts!r}")
     if sums not in SUM_MODES:
@@ -959,10 +917,6 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                torch=torch.__version__, transformers=__import__("transformers").__version__)
     if row0:
         sig["row0"] = row0
-    if K > 1:
-        sig["labels_k"] = K
-    if keep_draws:
-        sig["keep_draws"] = True
     if posw is not None:
         if tuple(posw["sqrt"].shape) != (N, S) or posw["sqrt"].dtype != torch.float32:
             raise HoutError(f"position weights {tuple(posw['sqrt'].shape)} {posw['sqrt'].dtype} for token rows {(N, S)}")
@@ -995,15 +949,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     names = [f"layer{l:03d}.pt" for l in range(L)]
     mtp = bool(arch.has_mtp)
     all_files = names + (["mtp.pt"] if mtp else [])
-    if keep_draws:
-        all_files += [_draw_name(n, k) for n in list(all_files) for k in range(K)]
     sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(L)])
     looped = [j for j, _ in sched] != list(range(L))
     compact_history = looped or _has_history(arch)
     A = len(sched)
     app_kw = (lambda a: {"app": a}) if looped else (lambda a: {})
-    if looped and (K > 1 or segment > 1 or (row_chunk is not None and row_chunk < N)):
-        raise HoutError(f"looped layers ({A} applications of {L} layers): --hout-labels 1, --segment 1, no --row-chunk only")
+    if looped and (segment > 1 or (row_chunk is not None and row_chunk < N)):
+        raise HoutError(f"looped layers ({A} applications of {L} layers): --segment 1, no --row-chunk only")
     if compact_history and segment > 1:
         raise HoutError(f"history-carried architecture ({L} layers): one layer step at a time (--segment 1)")
 
@@ -1035,9 +987,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             raise HoutError(f"{out}: statistics files without a state ({stale[:3]}...): output of another run")
         st = dict(sig=sig, phase="fwd", next=0, gpar=0, files={}, secs={k: [] for k in ("fwd", "head", "mtp", "bwd")},
                   ce=None, ce_mtp=None, jobs=[])
-    for k_d, v_d in (("draw", 0), ("acc", {}), ("ce_draws", []), ("ce_mtp_draws", []), ("chunk", 0),
-                     ("ce_acc", [0.0] * K), ("ce_mtp_acc", [0.0] * K), ("ce_acc0", [0.0] * K),
-                     ("ce_mtp_acc0", [0.0] * K), ("carry", {})):
+    for k_d, v_d in (("chunk", 0), ("ce_acc", [0.0]), ("ce_mtp_acc", [0.0]),
+                     ("ce_acc0", [0.0]), ("ce_mtp_acc0", [0.0]), ("carry", {})):
         st.setdefault(k_d, v_d)
     C = N if row_chunk is None or row_chunk >= N else int(row_chunk)
     if C < 1:
@@ -1128,28 +1079,28 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     carry_read_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-carry-rd")
     carry_pref: dict = {}
 
-    def _carry_prefetch(name: str, k: int) -> None:
+    def _carry_prefetch(name: str) -> None:
         if st["chunk"] == 0:
             return
-        ck = (st["chunk"] - 1, k, name)
+        ck = (st["chunk"] - 1, name)
         if ck in carry_pref:
             return
-        p = work / "carry" / f"c{st['chunk'] - 1}_k{k}_{name}"
+        p = work / "carry" / f"c{st['chunk'] - 1}_k0_{name}"
         sha = st["carry"].get(p.name)
         carry_pref[ck] = carry_read_pool.submit(_load_checked, p, sha, "carried sums")
 
-    def carry_in(name: str, k: int) -> dict | None:
+    def carry_in(name: str) -> dict | None:
         if st["chunk"] == 0:
             return None
-        ck = (st["chunk"] - 1, k, name)
+        ck = (st["chunk"] - 1, name)
         fut = carry_pref.pop(ck, None)
         if fut is not None:
             return fut.result()
-        p = work / "carry" / f"c{st['chunk'] - 1}_k{k}_{name}"
+        p = work / "carry" / f"c{st['chunk'] - 1}_k0_{name}"
         return _load_checked(p, st["carry"].get(p.name), "carried sums")
 
-    def carry_out(name: str, k: int, state: dict) -> Path:
-        p = work / "carry" / f"c{st['chunk']}_k{k}_{name}"
+    def carry_out(name: str, state: dict) -> Path:
+        p = work / "carry" / f"c{st['chunk']}_k0_{name}"
         p.parent.mkdir(exist_ok=True)
         _drain_saves(max_keep=3)
         save_q.append(("carry", p.name, save_pool.submit(atomic_hash_torch_save, state, p)))
@@ -1233,24 +1184,6 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             return p
         st["files"][name] = atomic_hash_torch_save(res, p)
         return p
-
-    def store(name: str, res: dict, k: int) -> Path:
-        if K == 1:
-            return save(name, res)
-        if keep_draws:
-            save(_draw_name(name, k), res)
-        if k:
-            prev = work / f"acc{k - 1}_{name}"
-            res = _add_draw(_load_checked(prev, st["acc"].get(prev.name), "label-draw accumulator", weights_only=None),
-                            res, f"{name} draw {k}")
-            st["acc"].pop(prev.name)
-        if k == K - 1:
-            return save(name, _mean_draws(res, K))
-        return _save_checked(work / f"acc{k}_{name}", res, st["acc"])
-
-    def drop_acc(name: str, k: int) -> None:
-        if K > 1 and k:
-            (work / f"acc{k - 1}_{name}").unlink(missing_ok=True)
 
     def inputs(src, a: int):
         """Application (= layer without a loop) a's input rows of the current chunk: the embedding (the first,
@@ -1336,8 +1269,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         del src, dst
         free()
         done_step("fwd", ts, **_next_hout_step(
-            HoutPhase.FWD, cur_next=a, gpar=st["gpar"], draw=st["draw"], chunk=st["chunk"],
-            A=L if is_seg else A, K=K, nchunks=nchunks, mtp=mtp, seg_end=e if is_seg else None,
+            HoutPhase.FWD, cur_next=a, gpar=st["gpar"], chunk=st["chunk"],
+            A=L if is_seg else A, nchunks=nchunks, mtp=mtp, seg_end=e if is_seg else None,
         ))
         fwd_prog.record(st["secs"]["fwd"][-1])
         fwd_stat = fwd_prog.format_status()
@@ -1350,8 +1283,6 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         top = st["next"]
         is_seg = SEG > 1
         c = (top // SEG * SEG) if is_seg else top
-        k = st["draw"]
-        dtag = f" (label draw {k + 1}/{K})" if K > 1 else ""
         seq_rev = list(range(top, c - 1, -1)) if is_seg else [sched[top][0]]
         nxt_pref = (
             (c - 1 if c > min_bwd_layer else None)
@@ -1378,9 +1309,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             }
         else:
             l0 = seq_rev[0]
-            init = loop_in(l0, min(later)) if later else carry_in(names[l0], k)
+            init = loop_in(l0, min(later)) if later else carry_in(names[l0])
             if nxt_pref is not None and st["chunk"] > 0 and not looped:
-                _carry_prefetch(names[nxt_pref], k)
+                _carry_prefetch(names[nxt_pref])
             init_by_l[l0] = init
             caps = {
                 l0: _Capture(
@@ -1519,12 +1450,12 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         for l in seq_rev:
             cap_l = caps.pop(l)
             res = cap_l.result() if (is_seg or (was_last and first_app)) else cap_l.state()
-            p = (store(names[l], res, k) if (is_seg or (was_last and first_app)) else
-                 loop_out(l, top, res) if not first_app else carry_out(names[l], k, res))
+            p = (save(names[l], res) if (is_seg or (was_last and first_app)) else
+                 loop_out(l, top, res) if not first_app else carry_out(names[l], res))
             del res
         if c <= min_bwd_layer and min_bwd_layer > 0 and (is_seg or was_last):
             for l_skip in range(min_bwd_layer):
-                p = store(names[l_skip], {"dense": {}}, k)
+                p = save(names[l_skip], {"dense": {}})
         w4 = time.time()
         for _lm in lay.values():
             _release_layer(_lm)
@@ -1532,23 +1463,17 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         del src, gin, gout
         free()
         nxt = _next_hout_step(
-            HoutPhase.BWD, cur_next=top, gpar=st["gpar"], draw=k, chunk=st["chunk"],
-            A=L if is_seg else A, K=K, nchunks=nchunks, mtp=mtp, seg_start=c if is_seg else None,
+            HoutPhase.BWD, cur_next=top, gpar=st["gpar"], chunk=st["chunk"],
+            A=L if is_seg else A, nchunks=nchunks, mtp=mtp, seg_start=c if is_seg else None,
             ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"], min_bwd_layer=min_bwd_layer,
         )
         tag_c = "" if is_seg else ctag()
         if not is_seg and nxt.get("phase") == "fwd":
             _drain_saves(0)
         done_step("bwd", ts, **nxt)
-        if is_seg or (was_last and first_app):
-            for l in seq_rev:
-                drop_acc(names[l], k)
-            if c <= min_bwd_layer and min_bwd_layer > 0:
-                for l_skip in range(min_bwd_layer):
-                    drop_acc(names[l_skip], k)
         if later:
             loop_drop(seq_rev[0], min(later))
-        if c and k == K - 1:
+        if c:
             (wdir / f"x{c:03d}.bin").unlink(missing_ok=True)
             if c <= min_bwd_layer and min_bwd_layer > 0:
                 for l_skip in range(1, min_bwd_layer):
@@ -1564,19 +1489,18 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             free(force_gc=True)
         bwd_prog.record(st["secs"]["bwd"][-1])
         bwd_stat = bwd_prog.format_status()
-        log(f"hout: backward {ltag}{dtag}{tag_c} {st['secs']['bwd'][-1]:.0f}s (layer read {w1 - w0:.1f}s, rows "
+        log(f"hout: backward {ltag}{tag_c} {st['secs']['bwd'][-1]:.0f}s (layer read {w1 - w0:.1f}s, rows "
             f"{w2 - w1:.1f}s, files closed {w3 - w2:.1f}s, statistics + saved {w4 - w3:.1f}s"
             + (f"; {bwd_stat}" if bwd_stat else "") + f") -> {p}")
 
     def _step_head_or_mtp(is_mtp: bool) -> None:
         kind = "mtp" if is_mtp else "head"
         guard(kind, "MTP statistics" if is_mtp else "head gradient")
-        ts, k = _clock(), st["draw"]
-        dtag = f" (label draw {k + 1}/{K})" if K > 1 else ""
+        ts = _clock()
         W, src, (r0, n_c) = arch.head_weight().to(dev, arch.dtype), X(A), span()
-        acc_key, ce_key, draws_key = ("ce_mtp_acc", "ce_mtp", "ce_mtp_draws") if is_mtp else ("ce_acc", "ce", "ce_draws")
-        ce = st[acc_key][k] if st["chunk"] else 0.0
-        mtp_init = carry_in("mtp.pt", k) if is_mtp else None
+        acc_key, ce_key = ("ce_mtp_acc", "ce_mtp") if is_mtp else ("ce_acc", "ce")
+        ce = st[acc_key][0] if st["chunk"] else 0.0
+        mtp_init = carry_in("mtp.pt") if is_mtp else None
         mtp_masks = (
             (valid_mask[r0:r0 + n_c, :-1] & valid_mask[r0:r0 + n_c, 1:])
             if (is_mtp and valid_mask is not None and S > 1)
@@ -1602,7 +1526,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 with torch.enable_grad():
                     logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
                 row_vm = mtp_masks[i] if mtp_masks is not None else None
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD + k * LABEL_DRAW_ADD,
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD,
                                            valid_mask=row_vm)
             else:
                 x = h.detach().requires_grad_(True)
@@ -1612,7 +1536,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 if kl_scale is not None:
                     row_sc = kl_scale[r0 + i] if row_sc is None else (row_sc * kl_scale[r0 + i])
                 row_vm = valid_mask[r0 + i] if valid_mask is not None else None
-                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + k * LABEL_DRAW_ADD, row_sc,
+                grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i, row_sc,
                                            valid_mask=row_vm)
             ce += c_val
             logits.backward(grad)
@@ -1640,7 +1564,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     with torch.enable_grad():
                         logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
                     row_vm = mtp_masks[i] if mtp_masks is not None else None
-                    grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD + k * LABEL_DRAW_ADD,
+                    grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD,
                                            valid_mask=row_vm)
                     logits.backward(grad)
                     del h, x, logits, grad
@@ -1651,7 +1575,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     H32 = H64.float()
                     cap.dense[bn] = H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64
                 del fb_cap
-        p = (store("mtp.pt", cap.result(), k) if last_chunk() else carry_out("mtp.pt", k, cap.state())) if is_mtp else None
+        p = (save("mtp.pt", cap.result()) if last_chunk() else carry_out("mtp.pt", cap.state())) if is_mtp else None
         if g0 is not None:
             g0.close()
         src.close()
@@ -1663,19 +1587,16 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             denom = max(1, int((valid_mask[:, :-1] & valid_mask[:, 1:]).sum().item()) if (is_mtp and S > 1) else int(valid_mask.sum().item()))
         else:
             denom = N * (S - 1 if is_mtp else S)
-        ce_upd = ({ce_key: ce / denom, draws_key: st[draws_key][:k] + [ce / denom]} if last_chunk() else
-                  {acc_key: st[acc_key][:k] + [ce] + st[acc_key][k + 1:]})
+        ce_upd = ({ce_key: ce / denom} if last_chunk() else {acc_key: [ce]})
         done_step(kind, ts, **_next_hout_step(
-            HoutPhase.MTP if is_mtp else HoutPhase.HEAD, cur_next=A, gpar=st["gpar"], draw=k,
-            chunk=st["chunk"], A=A, K=K, nchunks=nchunks, mtp=mtp,
+            HoutPhase.MTP if is_mtp else HoutPhase.HEAD, cur_next=A, gpar=st["gpar"],
+            chunk=st["chunk"], A=A, nchunks=nchunks, mtp=mtp,
         ), **ce_upd)
-        if is_mtp and last_chunk():
-            drop_acc("mtp.pt", k)
-        if (is_mtp or not mtp) and k == K - 1:
+        if is_mtp or not mtp:
             (wdir / f"x{A:03d}.bin").unlink(missing_ok=True)
         lbl = "MTP" if is_mtp else "head"
         ce_msg = f", mean CE of {'its ' if is_mtp else 'the '}sampled labels {st[ce_key]:.4f}" if last_chunk() else ""
-        log(f"hout: {lbl}{dtag}{ctag()} {st['secs'][kind][-1]:.0f}s{ce_msg}" + (f" -> {p}" if is_mtp else ""))
+        log(f"hout: {lbl}{ctag()} {st['secs'][kind][-1]:.0f}s{ce_msg}" + (f" -> {p}" if is_mtp else ""))
 
     if torch.device(dev).type == "cuda" and os.environ.get("CUBLAS_WORKSPACE_CONFIG") not in (":4096:8", ":16:8"):
         raise HoutError("deterministic statistics need CUBLAS_WORKSPACE_CONFIG=:4096:8 in the environment before CUDA "
@@ -1743,13 +1664,6 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 fast = {k: v for k, v in arith.items() if k not in ("experts", "sums")}
                 if fast:
                     man["arithmetic"] += f"; fast DeltaNet kernels {fast}"
-            if K > 1:
-                d0 = f"; draws k = 0..{K - 1}: + k * {LABEL_DRAW_ADD} (draw 0 = the single-draw labels); every statistic is the mean over the {K} draws"
-                man.update(labels_k=K, ce_sampled=sum(st["ce_draws"]) / K, ce_sampled_draws=st["ce_draws"],
-                           ce_sampled_mtp=sum(st["ce_mtp_draws"]) / K if mtp else None,
-                           ce_sampled_mtp_draws=st["ce_mtp_draws"] if mtp else None,
-                           labels={kk: v + d0 if v else v for kk, v in man["labels"].items()},
-                           arithmetic=man["arithmetic"] + f"; mean over {K} label draws: the per-draw fp32 sums added in draw order in fp32, divided by {K} (gsum / n / ntok: equal in every draw)")
             if nchunks > 1:
                 man["row_chunk"] = C
             if SEG > 1:
@@ -1810,14 +1724,11 @@ def _main_impl(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True)
     p.add_argument("--model-settings", default=None, help="model settings file (default: matched by model_type)")
-    p.add_argument("--text", default=None, help="sampletext text dir (tokens.pt + manifest.json)")
-    p.add_argument("--text-legacy", default=None, help="REFERENCE: bare int64 [rows, S] token file")
-    p.add_argument("--sampletext-root", default=None, help="directory containing sampletext package")
+    p.add_argument("--text", required=True, help="calibration text dir (tokens.pt + manifest.json)")
     p.add_argument("--out", required=True)
     p.add_argument("--rows", type=int, default=None, help="first N rows of the text (default all)")
     p.add_argument("--row-len", type=int, default=None, help="required calibration row length (tokens)")
     p.add_argument("--seed", type=int, default=0, help="label sampling seed")
-    p.add_argument("--hout-labels", type=int, default=1, help="K label draws per position (default 1)")
     p.add_argument("--work", default=None, help="work dir (default OUT/work)")
     p.add_argument("--max-minutes", type=float, default=45.0, help="job budget in minutes; 0 = unlimited; exit 3 at budget")
     p.add_argument("--mem-divisor", type=int, default=1, help="divide auto row-chunk memory budget by N (multi-GPU shards)")
@@ -1829,7 +1740,6 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--chunk-dir", default=None, help="directory for chunk hidden-state/gradient files (default /dev/shm)")
     p.add_argument("--experts", choices=("off", "on", "loop", "grouped_seq"), default="off", help="routed-expert H_out mode")
     p.add_argument("--segment", default="1", help="layers per step: positive integer N or 'auto'")
-    p.add_argument("--keep-draws", action="store_true", help="--hout-labels K > 1: also keep per-draw statistics")
     p.add_argument("--keep-work", action="store_true", help="retain temporary work files after verified completion")
     p.add_argument("--grad-dir", default=None, help="optional directory override for gradient files g0.bin / g1.bin")
     p.add_argument("--sums", choices=SUM_MODES, default="ieee", help="statistics product/sum arithmetic: ieee | bf16 | split")
@@ -1853,8 +1763,6 @@ def _main_impl(argv=None) -> int:
         p.error(f"--offload-expert-chunk {a.offload_expert_chunk}: must be >= 1")
     if a.experts == "on":
         a.experts = "loop"
-    if a.hout_labels < 1:
-        p.error(f"--hout-labels {a.hout_labels}: must be >= 1")
     t0 = _clock()
     os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")      # before CUDA starts: deterministic cuBLAS
     torch.set_num_threads(a.threads)
@@ -1863,15 +1771,7 @@ def _main_impl(argv=None) -> int:
         print(f"[{_clock() - t0:7.1f}s] {m}", flush=True)
 
     from fitq.convert.arch import load_arch
-    from fitq.convert.runtime.version import sampletext_root
-    a.sampletext_root = sampletext_root(a.sampletext_root)   # given, else deployed / installed fitq.text package
-    if a.sampletext_root is None and a.text is not None:
-        from fitq.site import SiteError, value
-        try:
-            a.sampletext_root = value("roots", "sampletext_pkg")
-        except SiteError:
-            a.sampletext_root = None
-    ids, text = text_rows(a.text, a.text_legacy, a.model, a.rows, a.sampletext_root, a.row_len)
+    ids, text = text_rows(a.text, a.model, a.rows, a.row_len)
     kl_mask, kl_src = (_load_or_infer_kl_mask(a.text, ids, model_dir=a.model) if a.kl_mask == "auto" else (None, "off"))
     valid_mask = load_valid_mask(a.text, ids, text) if a.text is not None else None
     if valid_mask is not None and bool(valid_mask.all().item()):
@@ -1881,7 +1781,7 @@ def _main_impl(argv=None) -> int:
     if a.merge and a.follow:
         consume = bool(a.consume) if a.consume is not None else (not a.keep_work)
         try:
-            merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels,
+            merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log,
                          works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
                          stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask, valid_mask=valid_mask)
         except Budget as e:
@@ -1891,7 +1791,7 @@ def _main_impl(argv=None) -> int:
     if a.follow or a.consume or a.block_work:
         p.error("--follow / --consume / --block-work need --merge")
     if a.merge:
-        merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, labels=a.hout_labels, procs=a.merge_procs,
+        merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, procs=a.merge_procs,
               kl_mask=kl_mask, valid_mask=valid_mask)
         return 0
     row0 = 0
@@ -1924,7 +1824,7 @@ def _main_impl(argv=None) -> int:
     # --experts off: no expert H_out capture in this run, so no expert tap/stats buffers to reserve in _plan_layer_offload.
     arch.expert_taps_alloc = (a.experts != "off")
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
-        f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"
+        f"seed {a.seed}{f', rows from {row0}' if row0 else ''}"
         f"{f', kl_mask={kl_src}' if kl_mask is not None else ''}"
         f"{f', valid_mask={100.0 * float(valid_mask.float().mean().item()):.1f}%' if valid_mask is not None else ''} -> {a.out}")
     budget = None if max_min is None else max_min - (_clock() - t0) / 60.0
@@ -1935,9 +1835,9 @@ def _main_impl(argv=None) -> int:
         chunk, cdir = chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
         with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
-            build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0, labels=a.hout_labels,
+            build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0,
                   row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
-                  segment=seg, grad_dir=a.grad_dir, keep_draws=a.keep_draws, keep_work=a.keep_work, kl_mask=kl_mask,
+                  segment=seg, grad_dir=a.grad_dir, keep_work=a.keep_work, kl_mask=kl_mask,
                   width_map=a.width_map, valid_mask=valid_mask)
     except Budget as e:
         log(str(e))

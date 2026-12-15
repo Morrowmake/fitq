@@ -184,12 +184,12 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert r_def.returncode == 0
     for f in ("--bpw", "--size", "--preset", "--calib", "--gpus", "--shard-gb", "--eval", "--yes", "--help-all"):
         assert f in r_def.stdout, f"Tier 1 flag {f} missing from default --help"
-    for adv_only in ("--max-codes", "--width-map", "--low-disk", "--starts"):
+    for adv_only in ("--max-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
         assert adv_only not in r_def.stdout, f"Advanced flag {adv_only} leaked into default --help"
 
     r_all = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help-all"], capture_output=True, text=True)
     assert r_all.returncode == 0
-    for adv_f in ("--format", "--starts", "--max-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run"):
+    for adv_f in ("--format", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
 
     mdir_small = _make_stub_dense(tmp_path / "small")
@@ -442,3 +442,76 @@ def test_official_skill_md_structure_and_public_hygiene():
     )
     for pat in forbidden:
         assert not re.search(pat, text, flags=re.IGNORECASE), f"Public hygiene leak in SKILL.md matching {pat!r}"
+
+
+def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: Path):
+    """--head, --mtp-code, and --seed forward cleanly in build_plan(), default --help stays at the 6 everyday
+    flags, and deleted legacy R&D flags are genuinely gone across convert/driver/hout/sensitivity/plan."""
+    from fitq.budget import auto_sensitivity
+    from fitq.convert import cli_args as drv_cli_args
+
+    mdir = _make_stub_dense(tmp_path / "m")
+    cdir = _make_prebuilt_calib(tmp_path / "c")
+    out = tmp_path / "o"
+
+    # 1. --head, --mtp-code (with --mtp keep), and --seed forward cleanly to sensitivity + convert
+    a = fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
+        "--head", "fq6", "--mtp", "keep", "--mtp-code", "fq5", "--seed", "42",
+        "--device", "cpu", "--dry-run",
+    ])
+    p = fq_quantize.build_plan(a)
+    assert p["head"] == "fq6"
+    assert p["mtp_code"] == "fq5"
+    assert p["seed"] == 42
+    st_map = {s["name"]: s for s in p["stages"]}
+    s_argv = st_map["sensitivity"]["argv"]
+    c_argv = st_map["convert"]["argv"]
+    assert s_argv[s_argv.index("--seed") + 1] == "42"
+    assert c_argv[c_argv.index("--head") + 1] == "fq6"
+    assert c_argv[c_argv.index("--mtp") + 1] == "packed4"
+    assert c_argv[c_argv.index("--mtp-code") + 1] == "fq5"
+    assert c_argv[c_argv.index("--seed") + 1] == "42"
+    assert st_map["convert"]["head_explicit"] is True
+
+    # Explicit --head MUST survive _patch_convert_argv_from_plan_map!
+    pm_res = tmp_path / "plan_map_result.json"
+    pm_res.write_text(json.dumps({"head_width": "plain8", "bits": 4}), encoding="utf-8")
+    patched = fq_quantize._patch_convert_argv_from_plan_map(c_argv, pm_res, required=True, head_explicit=True)
+    assert patched[patched.index("--head") + 1] == "fq6"
+    patched_auto = fq_quantize._patch_convert_argv_from_plan_map(c_argv, pm_res, required=True, head_explicit=False)
+    assert patched_auto[patched_auto.index("--head") + 1] == "plain8"
+
+    # --head exact & plain8 accepted; format-mismatched fq6 on --format 1.0 refused; --mtp-code with --mtp omit refused
+    p_ex = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir), "--head", "exact", "--device", "cpu", "--dry-run",
+    ]))
+    assert p_ex["head"] == "exact"
+    assert fq_quantize.plan_signature(p_ex) != fq_quantize.plan_signature(p)
+
+    with pytest.raises(fq_quantize.QuantizeError, match="--head"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(mdir), str(out), "--format", "1.0", "--bpw", "4.0", "--calib", str(cdir),
+            "--head", "fq6", "--device", "cpu", "--dry-run",
+        ]))
+    with pytest.raises(fq_quantize.QuantizeError, match="--mtp-code requires --mtp keep"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
+            "--mtp", "omit", "--mtp-code", "fq4", "--device", "cpu", "--dry-run",
+        ]))
+
+    # 2. Deleted dead legacy R&D flags are genuinely gone from driver, sensitivity, plan, and quantize parsers
+    drv_opts = {o for act in drv_cli_args.parser()._actions for o in act.option_strings}
+    for dead in (
+        "--block-order", "--hout-labels", "--gptq-v2", "--sign-groups", "--text-legacy", "--sampletext-root",
+        "--swap-proof", "--swap-verify", "--upstream-lambda", "--upstream-rho", "--upstream-ridge",
+        "--upstream-stages", "--attn", "--end", "--save-orig", "--check-text", "--trunc-rerun",
+        "--protect-bulk-factor", "--spot-rule", "--spot-every", "--spot-log", "--cover-policy",
+    ):
+        assert dead not in drv_opts, f"dead flag {dead} still present on fitq.convert.cli_args"
+
+    sens_opts = {o for act in auto_sensitivity.parser()._actions for o in act.option_strings}
+    plan_opts = {o for act in fq_plan.parser()._actions for o in act.option_strings}
+    quant_opts = {o for act in fq_quantize.parser()._actions for o in act.option_strings}
+    for name, opts in (("auto_sensitivity", sens_opts), ("plan", plan_opts), ("quantize", quant_opts)):
+        assert "--sensitivity-mode" not in opts, f"dead --sensitivity-mode still present on {name}"

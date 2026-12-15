@@ -77,7 +77,7 @@ def test_t6_moe_keep_widthmap_and_fixed_bits_decoupling(monkeypatch):
             ["--model", "m", "--out", "o", *argv]
         )
         base_code = a.code or ("t" + str(a.bits).replace(".", "p"))
-        ch = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel)
+        ch = CodeChoice(base_code, resolve_effort(base_code, a.effort), None, a.kernel)
         rc = cli_args.role_choices(a, ch, st)
         mk = cli_args.effective_moe_keep(a)
         explicit_role_exp_effort = any(

@@ -785,7 +785,7 @@ def assemble_and_write(
                 low_disk=bool(getattr(a, "low_disk", False)),
                 keep_work=bool(a.keep_work),
                 partial=bool(partial),
-                save_orig=bool(a.save_orig),
+                save_orig=False,
                 fingerprint=bool(a.fingerprint),
                 free_bytes_override=free_bytes_override,
                 same_fs_override=same_fs_override,
@@ -978,14 +978,14 @@ def assemble_and_write(
         gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
         write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
         write_pool=wstats if a.write_procs > 1 else None,
-        paths=dict(model=a.model, text=a.text, text_legacy=a.text_legacy, coverage=a.coverage, hout=a.hout or
+        paths=dict(model=a.model, text=a.text, coverage=a.coverage, hout=a.hout or
                    (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
                    work=str(work), transient=str(tdir)),
         clock=clock.d, stats=state["stats"] | ends["stats"], quality=qual.summary(), pipeline=a.pipeline,
         capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
     _cleanup_work_after_verify(
         out, folder, work, tdir,
-        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.save_orig or a.fingerprint),
+        keep_work=(a.keep_work or getattr(a, "defer_work_cleanup", False) or partial or a.fingerprint),
         log=log,
     )
 

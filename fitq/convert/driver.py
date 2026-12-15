@@ -142,12 +142,10 @@ from fitq.convert.cli_args import (
     DEFAULTS,
     END_NAMED,
     FIXED,
-    GPTQ_V2_KEYS,
     KIND_DEFAULTS,
     MAX_BATCH_TOKENS,
     MOE_KEEP_10,
     REFERENCE_OPTS,
-    _GptqV2Action,
     _bits_arg,
     _mtp_ctx,
     _positive_int_arg,
@@ -171,7 +169,6 @@ from fitq.convert.cli_args import (
     role_checks,
     role_choices,
     role_code_table,
-    set_l1,
     vision_record,
 )
 from fitq.convert.runtime.workers import (
@@ -233,11 +230,6 @@ def main(argv=None):
         a.bits = parse_bits(a.bits, snapshot=code_set_of(a))
     except ValueError as e:
         raise SystemExit(f"--bits: {e}") from None
-    from fitq.convert.enc import pmvit
-    pmvit.TRUNC_RERUN = a.trunc_rerun
-    if a.spot_every < 1:
-        raise SystemExit(f"--spot-every {a.spot_every}: must be >= 1")
-    pmvit.SPOT_RULE, pmvit.SPOT_EVERY, pmvit.SPOT_LOG = a.spot_rule, a.spot_every, a.spot_log
     torch.set_num_threads(a.threads)
     precision = fp32_ieee()
     from fitq.convert.arch import load_arch
@@ -271,8 +263,8 @@ def main(argv=None):
     work.mkdir(parents=True, exist_ok=True)
     a.work_dir = str(work)
     # a card worker registers at once (<work>/workers), before its minutes of loading: the pipelined lead leaves open
-    # work to live, recently active workers, loading ones included (lead_may_claim); not --swap-verify (a scratch copy)
-    registered = bool(a.worker and a.swap_verify is None)
+    # work to live, recently active workers, loading ones included (lead_may_claim)
+    registered = bool(a.worker)
     if registered:
         worker_beat(work, T0)
     if prof.ON:   # FITQ_CONV_PROF: every process's section times at exit (workers too), the lead's also per layer
@@ -295,24 +287,19 @@ def main(argv=None):
         raise SystemExit("--chunk-layers must be >= 1")
     if a.capture_spill and a.mode != "streamed":
         raise SystemExit("--capture-spill: --mode streamed only (the in-memory chunks record their calls in memory)")
-    if a.hout_labels < 1:
-        raise SystemExit(f"--hout-labels {a.hout_labels}: must be >= 1")
-    try:   # an --end / --effort the code does not have (e.g. --end widened with a constrained-only code)
+    try:
         base_code = a.code or default_code(a.bits)
-        choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), a.end, a.kernel,
+        choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), None, a.kernel,
                             snapshot=a.format, starts=getattr(a, "starts", 1))
     except ValueError as e:
-        raise SystemExit(f"--code / --bits / --effort / --end: {e}") from None
+        raise SystemExit(f"--code / --bits / --effort: {e}") from None
     if abs(float(choice.bits_per_weight) - float(a.bits)) > 1e-6:
         raise SystemExit(f"--code {choice.name} is a {choice.bits_per_weight}-bit code, --bits is {a.bits}")
-    set_l1(a, choice)
     mtp_choice = ends_choice("mtp", a.mtp, a.kernel, starts=getattr(a, "starts", 1))
-    if a.mtp_code:   # --mtp packed4 with an explicit 4-bit code
+    if a.mtp_code:   # explicit MTP code override when --mtp packed4 / keep
         if a.mtp != "packed4":
             raise SystemExit("--mtp-code: only with --mtp packed4")
         mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel, starts=getattr(a, "starts", 1))
-        if getattr(mtp_choice, "bits_per_weight", None) != 4:
-            raise SystemExit(f"--mtp-code {a.mtp_code}: packed4 takes a 4-bit code")
     mtp_choice = None if mtp_choice in ("asshipped", "omit") else mtp_choice   # a CodeChoice: the drafting block packed
     head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice
@@ -357,9 +344,9 @@ def main(argv=None):
         bad = [s for s, on in (("--mode inmemory", a.mode != "streamed"),
                                ("--pipeline", a.pipeline), ("--record-to", a.record_to),
                                ("--round-from", a.round_from),
-                               ("--upstream-lambda / --upstream-rho", up_on), ("--layers", a.layers),
+                               ("upstream error correction", up_on), ("--layers", a.layers),
                                ("--layer-diag / --quality-rows > 0 (pass --quality-rows 0)",
-                                bool(a.layer_diag or a.check_text is not None or a.dense_only) and a.quality_rows > 0)) if on]
+                                bool(a.layer_diag or a.dense_only) and a.quality_rows > 0)) if on]
         if bad:
             raise SystemExit(f"{st.name}: looped layers ({len(sched)} applications of {arch.n_layers} layers) are "
                              f"converted by streamed mode (--expert-workers / --worker / --capture-shards / "
@@ -425,16 +412,7 @@ def main(argv=None):
         log(f"2 / 2.5-bit weights in this run: {nlow / 1e9:.3f}e9" + (" (--allow-lowbit)" if a.allow_lowbit else ""))
     if a.width_map:   # in the recipe, so in the signature
         rec["width_map"]["choices"] = width_record(width_choice, width_units(arch.ck), st)
-    from fitq.convert.runtime.version import sampletext_root
-    a.sampletext_root = sampletext_root(a.sampletext_root)   # given, else deployed / installed fitq.text package
-    if a.sampletext_root is None and (a.text is not None or a.coverage not in (None, "none", "legacy-tail")):
-        from fitq.site import SiteError, value
-        try:
-            a.sampletext_root = value("roots", "sampletext_pkg")
-        except SiteError:
-            a.sampletext_root = None
-    st_root = Path(a.sampletext_root) if a.sampletext_root else None
-    ids, text = load_text(a.text, a.text_legacy, a.model, st_root, row_len=a.row_len)
+    ids, text = load_text(a.text, a.model, row_len=a.row_len)
     if a.calib_bs * int(ids.shape[1]) > MAX_BATCH_TOKENS:
         raise SystemExit(f"--calib-bs {a.calib_bs} x rows of {int(ids.shape[1])} tokens = {a.calib_bs * int(ids.shape[1])} "
                          f"tokens per forward batch > {MAX_BATCH_TOKENS} (today's 8 x 2,048 = 16,384; measured on a 64 GB "
@@ -443,16 +421,12 @@ def main(argv=None):
         calib_n = a.calib_n
     elif arch.moe and a.coverage == "auto" and text.get("base_rows"):
         calib_n = int(text["base_rows"])
-    elif not arch.moe or a.text_legacy is None:
-        calib_n = int(ids.shape[0])
     else:
-        calib_n = None
-    if calib_n is None:
-        raise SystemExit("--text-legacy with an MoE model: give --calib-n (the base rows; the rest is the top-up pool)")
+        calib_n = int(ids.shape[0])
     if calib_n > ids.shape[0]:
         raise SystemExit(f"--calib-n {calib_n} > {ids.shape[0]} text rows")
     base = ids[:calib_n]
-    pool, cov = (load_coverage(a.coverage, text, ids, calib_n, a.model, st_root) if arch.moe
+    pool, cov = (load_coverage(a.coverage, text, ids, calib_n, a.model) if arch.moe
                  else (ids[:0], {"kind": "dense model"}))
     if arch.moe:
         extra = max(0, int(round((a.moe_cover_cap - 1.0) * calib_n)))
@@ -566,36 +540,19 @@ def main(argv=None):
         "coverage": {},
         "hout": None,
     }
-    if role in (RunRole.WORKER, RunRole.SWAP_VERIFY) and not state_p.exists():
+    if role == RunRole.WORKER and not state_p.exists():
         raise SystemExit(f"--worker: no conversion in {work} (start the lead with --expert-workers first)")
     if (a.write_procs is not None and a.write_procs < 1) or a.write_threads < 1:
         raise SystemExit(f"--write-procs {a.write_procs} --write-threads {a.write_threads}: each at least 1")
-    swapped = None
     resumed = False
     if state_p.exists():
         resumed = True
         old = json.loads(state_p.read_text())
         if old["sig"] != sig:
-            from fitq.convert.runtime import swap
             new_in, old_in = json.loads(json.dumps(sig_inputs, default=str)), old.get("inputs", {})
-            srec = swap.load_record() if (a.swap_proof or a.swap_verify is not None) else None
-            acc = swap.accept(old_in, new_in, srec) if srec is not None else None
-            if acc is None or not acc["ok"]:
-                diff = {k: "differs" for k in sig_inputs if json.dumps(old_in.get(k), sort_keys=True, default=str)
-                        != json.dumps(sig_inputs[k], sort_keys=True, default=str)}
-                raise SystemExit(f"--work {work} was written by another configuration / converter version: {diff}"
-                                 + (f"; search swap refused: {acc['why']}" if acc is not None else ""))
-            psha = None
-            if a.swap_verify is None:   # a real resume: the switch-over proof on this run's own data
-                pb = Path(a.swap_proof).read_bytes()
-                why = swap.check_proof(json.loads(pb), old["sig"], new_in, srec, acc["used"])
-                if why:
-                    raise SystemExit(f"--swap-proof {a.swap_proof}: {why}")
-                psha = hashlib.sha256(pb).hexdigest()
-            swapped = dict(entries=acc["used"], files=acc["files"], proof_sha256=psha, converter=converter_version())
-            sig = old["sig"]   # the run keeps its signature; the switch is recorded (state, file meta)
-            log(f"search swap accepted ({', '.join(acc['used'])}): {len(acc['files'])} files differ from the run's "
-                f"tree, all named in {swap.RECORD.name}" + ("" if psha is None else f"; proof {psha[:12]}"))
+            diff = {k: "differs" for k in sig_inputs if json.dumps(old_in.get(k), sort_keys=True, default=str)
+                    != json.dumps(sig_inputs[k], sort_keys=True, default=str)}
+            raise SystemExit(f"--work {work} was written by another configuration / converter version: {diff}")
         old_had_phase = "phase" in old
         state.update(old)
         if not old_had_phase:
@@ -603,18 +560,13 @@ def main(argv=None):
         state.setdefault("layers", {})
         state.setdefault("head_done", False)
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
-    if swapped is None:
-        state["inputs"] = json.loads(json.dumps(sig_inputs, default=str))
-    elif a.swap_verify is None:   # inputs stay the run's original ones; the switch once per tree in the record
-        sw = state.setdefault("search_swap", [])
-        if not any(s["files"] == swapped["files"] for s in sw):
-            sw.append(dict(swapped, at_layer=state["next"], time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
+    state["inputs"] = json.loads(json.dumps(sig_inputs, default=str))
     def save_state():
         atomic_write_json(state_p, state)
 
     def set_phase(ph: RunPhase) -> None:
         state["phase"] = ph.value
-        if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+        if role != RunRole.WORKER:
             save_state()
 
     def _head_is_done() -> bool:
@@ -629,7 +581,7 @@ def main(argv=None):
         except (OSError, ValueError, TypeError):
             return False
 
-    if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+    if role != RunRole.WORKER:
         state["lead_boot"] = f"{os.getpid()}:{time.time():.6f}"
         save_state()
     L = arch.n_layers
@@ -673,14 +625,13 @@ def main(argv=None):
                 if a.worker:
                     raise SystemExit("--worker: the output statistics are not built yet (start workers after the lead "
                                      "has built them)")
-                log(f"building output statistics in {hdir} (seed {a.hout_seed}, {a.hout_labels} label draw(s), {calib_n} "
-                    f"rows; child process)")
+                log(f"building output statistics in {hdir} (seed {a.hout_seed}, {calib_n} rows; child process)")
                 (work / "hout_in").mkdir(exist_ok=True)
                 atomic_torch_save(base.clone(), work / "hout_in" / "ids.pt")
                 atomic_write_json(work / "hout_in" / "text.json", rows_text)
                 hout_argv = ["--model", a.model, "--ids", str(work / "hout_in" / "ids.pt"),
                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
-                       str(tdir / "hout_work"), "--seed", str(a.hout_seed), "--hout-labels", str(a.hout_labels),
+                       str(tdir / "hout_work"), "--seed", str(a.hout_seed),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
                        "--device", dev, "--offload-experts", a.offload_experts,
                        "--expert-source", a.expert_source, "--kl-mask", "auto"] + (
@@ -706,11 +657,11 @@ def main(argv=None):
                     shutil.rmtree(work / "hout_in", ignore_errors=True)
             exp_opt = effective_moe_experts(a) == "onesided" and a.hout_experts is None
             hsrc = HoutSource(hdir, legacy=False,
-                              expect=hout_expect(model_id, rows_text, a.hout_seed, a.hout_labels,
+                              expect=hout_expect(model_id, rows_text, a.hout_seed,
                                                  None, effective_hout_experts(a), a.hout_sums),
                               experts_optional=exp_opt)
             atexit.register(hsrc.close)
-            if role not in (RunRole.LEAD_RECORD, RunRole.WORKER, RunRole.SWAP_VERIFY):
+            if role not in (RunRole.LEAD_RECORD, RunRole.WORKER):
                 prior_read = (state.get("hout") or {}).get("files_read")
                 hsrc.verify_available(
                     todo,
@@ -738,7 +689,7 @@ def main(argv=None):
             filename=filename, layer_key=layer_key, layer_file=layer_file, state=state, work=work,
             folder=folder, model_dir=Path(a.model), hout_dir=hdir, hout_internal=hout_internal,
             hout_legacy=False, keep_work=bool(a.keep_work), partial=bool(partial), record_to=a.record_to,
-            is_worker=(role in (RunRole.WORKER, RunRole.SWAP_VERIFY)), last_of_layer=last_of_layer,
+            is_worker=(role == RunRole.WORKER), last_of_layer=last_of_layer,
         )
         if freed > 0:
             _hout_reclaimed[0] += int(freed)
@@ -818,7 +769,7 @@ def main(argv=None):
     else:
         roots = stream_roots(a.stream_dirs, tdir)
         streams = {}
-    if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+    if role != RunRole.WORKER:
         out_probe = folder
         while not out_probe.exists() and out_probe != out_probe.parent:
             out_probe = out_probe.parent
@@ -857,30 +808,29 @@ def main(argv=None):
                    onesided=tuple(x for x in a.onesided.split(",") if x) + arch.no_grad_linears,
                    twosided=a.rounding == "twosided",
                    dense_twosided=(not arch.moe) or a.moe_dense == "twosided",
-                   attn_plain8=a.attn == "plain8", sign_groups=a.sign_groups, moe_eps=a.moe_eps,
+                   moe_eps=a.moe_eps,
                    cover_N=a.moe_cover_n, expert_chunk=a.expert_chunk,
-                   keep_orig=a.fingerprint or a.save_orig or (up_on and a.upstream_stages == "input"),
+                   keep_orig=bool(a.fingerprint),
                    role_choice=role_choice, width_choice=width_choice, protect=prot,
                    expert_stats=a.expert_stats, experts_twosided=effective_moe_experts(a) == "twosided",
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
-                   up_ridge=a.upstream_ridge, moe_keep=(0 if explicit_role_exp_effort else mk),
+                   moe_keep=(0 if explicit_role_exp_effort else mk),
                    fp32_scales=(a.format == "2.0-dev"), settings=st)
     from fitq.convert.quality import LayerQuality
-    # the quality line follows the forward: opt-in (--layer-diag, --check-text, or --dense-only); off in a worker / recording
-    layer_diag_on = bool(a.layer_diag or a.check_text is not None or a.dense_only)
+    # the quality line follows the forward: opt-in (--layer-diag or --dense-only); off in a worker / recording
+    layer_diag_on = bool(a.layer_diag or a.dense_only)
     qual = LayerQuality(a.quality_rows if layer_diag_on and a.mode == "streamed" and not a.worker
                         and not (a.record_to or a.round_from)
                         else 0, a.quality_tokens,
                         a.quality_warn, log, work=work)
     if qual.on:   # the check rows, verified disjoint from the whole sample text (base + top-up candidates)
         from fitq.site import SiteError
-        check_text = a.check_text
-        if check_text is None:   # the site's default clean set (site.json texts.check), if the site names one
-            try:
-                check_text = site_value("texts", "check")
-            except SiteError:
-                pass
-        qual.set_rows(check_text, ids, vocab=getattr(arch.tc, "vocab_size", None), explicit=a.check_text is not None)
+        check_text = None
+        try:
+            check_text = site_value("texts", "check")
+        except SiteError:
+            pass
+        qual.set_rows(check_text, ids, vocab=getattr(arch.tc, "vocab_size", None), explicit=False)
     qual_held = lambda j: (work / "layers" / f"L{j:03d}.pt").exists()   # noqa: E731
     qual_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
 
@@ -908,35 +858,6 @@ def main(argv=None):
             return arch.embed(sc.ids[rows]).to(dev)
         finally:
             arch.embed_w = w0
-
-    @torch.no_grad()
-    def upstream_capture(l: int, layer, hres: dict, par: int, layer_t=None, *, drop_base: bool = True) -> dict:
-        """C, N per dense input of layer l (fitq.convert.capture.UpstreamTap): the ORIGINAL layer on x, on x~ the original
-        layer (layer_t None) or layer_t (--upstream-stages input: the groups rounded so far decoded in).
-        A3-A2: streams base and comp via RowReader (overlapping I/O + page-cache reuse; comp kept hot for comp_advance)."""
-        tap, st_base = UpstreamTap(layer, hres["leader"], layer_t), streams["base"]
-        run_t = None if layer_t is None else (lambda h: arch.run_layer(layer_t, l, h, st_base.ids[rows]))
-        try:
-            with arch.ple_cache([l], st_base.ids), contextlib.ExitStack() as rd:
-                bit = (
-                    iter(rd.enter_context(stream_reader(st_base, par, a.calib_bs, dev, drop=drop_base)))
-                    if l > 0
-                    else None
-                )
-                cit = (
-                    iter(rd.enter_context(stream_reader(streams["comp"], par, a.calib_bs, dev, drop=False)))
-                    if l > 0
-                    else None
-                )
-                for i in range(0, st_base.N, a.calib_bs):
-                    rows = slice(i, min(st_base.N, i + a.calib_bs))
-                    tap.valid_mask = st_base.valid_mask[rows] if getattr(st_base, "valid_mask", None) is not None else None
-                    x = next(bit)[2] if bit is not None else arch.embed(st_base.ids[rows])
-                    xt = next(cit)[2] if cit is not None else comp_input(l, par, rows)
-                    tap.pair(lambda h: arch.run_layer(layer, l, h, st_base.ids[rows]), x, xt, run_t)
-        finally:
-            tap.remove()
-        return upstream_report(l, tap.result(), hres)
 
     def upstream_report(l: int, up: dict, hres: dict) -> dict:
         d = sorted(float(torch.diagonal(v["N"]).sum() / torch.diagonal(hres["H"][k]).sum().clamp_min(1e-30))
@@ -1030,51 +951,8 @@ def main(argv=None):
         work_layer; dense `--expert-workers`: intra-layer linear sharding via `store`). hd: the layer's output statistics
         'dense' dict (or None), c: the LayerCtx (its signs_done decides which sign records the part holds)."""
         pfx = arch.layer_prefix(l)
-        if not (up_on and a.upstream_stages == "input"):
-            return dict(zip(("records", "stats", "orig"),
-                            _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
-        # --upstream-stages input: one input group (HessianHooks leader) at a time in call order; the 'xt' pass runs a
-        # copy of the layer holding the groups rounded before it (decoded: round_dense's original-basis Q), so each
-        # group's eta holds the earlier layers' AND this layer's earlier groups' error (GPTAQ / QEP granularity)
-        import copy
-        from fitq.convert.layer import role_of
-        from fitq.convert.roles import OPTIONAL_ROLES, PACKED_ROLES
-        ck_local = st.checkpoint_local if st is not None else (lambda n: n)
-        out, par = {"records": [], "stats": {}, "orig": {}}, state["parity"]
-        active_groups = []
-        for k in dict.fromkeys(hres["leader"].values()):
-            names = [n for n, ld in hres["leader"].items() if ld == k]
-            if not any(
-                (r := role_of(n, st, l)) in PACKED_ROLES
-                or (r in OPTIONAL_ROLES and c.choice_of(r, f"{pfx}{ck_local(n)}") != "exact")
-                for n in names
-            ):
-                continue   # exact tensors only (written from the checkpoint): original in both passes
-            active_groups.append((k, names))
-        lt = None
-        fused_up = hres.get("up") or {}
-        for g_idx, (k, names) in enumerate(active_groups):
-            last_group = (g_idx == len(active_groups) - 1)
-            if g_idx == 0 and k in fused_up:
-                up = {k: fused_up[k]}   # A3-A2: group 0 fused during base capture (zero extra forwards)
-            else:
-                # A3-A2: group 0 has no rounded weights yet (lt is None -> layer_t=None, skips deepcopy)
-                up = upstream_capture(l, layer, {**hres, "leader": {n: k for n in names}}, par,
-                                      layer_t=lt, drop_base=last_group)
-            r, s, o = _dense_stage_sharded(layer, l, pfx, dict(hres, up=up), hd or None, c, store,
-                                           only=set(names), stage=g_idx)
-            out["records"] += r
-            out["stats"].update(s)
-            out["orig"].update(o)
-            if not last_group:
-                if lt is None:
-                    lt = copy.deepcopy(layer)
-                for n, Q in o.items():
-                    w = lt.get_submodule(n).weight
-                    w.data.copy_(Q.to(w.device, w.dtype))
-        if lt is not None:
-            del lt
-        return out
+        return dict(zip(("records", "stats", "orig"),
+                        _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
 
     _committer = AsyncLayerCommitter(enabled=(a.mode == "streamed" and not qual.on and not up_on and not a.worker))
     atexit.register(_committer.close)
@@ -1087,7 +965,7 @@ def main(argv=None):
             use_prepacked=use_prepacked, file_names_hdr=file_names_hdr, save_prepacked_fn=_save_prepacked_source,
             atomic_torch_save_fn=atomic_torch_save, atomic_write_json_fn=atomic_write_json,
             enc_total_fn=enc_total, drop_spill_fn=drop_spill, round_from=a.round_from,
-            save_orig=bool(a.save_orig), fingerprint=bool(a.fingerprint), arch_dtype=arch.dtype,
+            save_orig=False, fingerprint=bool(a.fingerprint), arch_dtype=arch.dtype,
         )
 
     def _commit_layer(name: str, records: list, stats: dict, orig, orig_experts, *,
@@ -1334,7 +1212,7 @@ def main(argv=None):
     last_app_of = {l: max(j for j, (m, _) in enumerate(sched) if m == l) for l in todo}
     pending = [l for l in todo if a.expert_workers and last_app_of[l] < state["next"]
                and not (work / "layers" / f"L{l:03d}.pt").exists()]
-    if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+    if role != RunRole.WORKER:
         # a layer (or MTP) assembled after the last state save (kill / budget exit in between): restore its stats
         mtp_pfx = st.drafting["prefix"] if (arch.has_mtp and st.drafting) else None
         got = restore_layer_stats(state, work / "layers", todo, st.prefix + "layers.", mtp_prefix=mtp_pfx)
@@ -1413,9 +1291,6 @@ def main(argv=None):
         lead_gate_fn=lead_gate,
     )
 
-    if a.worker and a.swap_verify is not None:
-        worker_coord.run_swap_verify()
-        return
     if a.worker:
         worker_coord.run_worker_loop(state_p)
         return
@@ -1503,7 +1378,7 @@ def main(argv=None):
     )
     if _prefetcher is not None:
         atexit.register(_prefetcher.close)
-    if role not in (RunRole.WORKER, RunRole.SWAP_VERIFY):
+    if role != RunRole.WORKER:
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
         atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
@@ -1595,25 +1470,17 @@ def main(argv=None):
                                    else None) if ex is not None and not shards else None)
 
             # the correction's 'x' pass is the base forward itself (UpstreamTap.first/second): per base batch the layer
-            # runs on x (statistics, recorder, tap) and then on x~ (tap only); the same batches in the same order as a
-            # separate pass, one forward of the original layer less per batch (same tensors: tests/test_upstream.py part 6).
-            # A3-A2: also fuse group 0 (first leader) under --upstream-stages input and keep base in page cache (drop=False).
-            fuse_up_mode = (
-                a.upstream_stages
-                if (up_on and a.upstream_stages in ("layer", "input") and hooks is not None
-                    and not (work / "layers" / f"L{l:03d}.pt").exists())
-                else None
-            )
-            fuse_up = fuse_up_mode is not None
+            # runs on x (statistics, recorder, tap) and then on x~ (tap only), one forward of the original layer less
+            # per batch.
+            fuse_up = bool(up_on and hooks is not None and not (work / "layers" / f"L{l:03d}.pt").exists())
             utap = {}
 
             def run(st: Stream, bs: int, with_up: bool = False):
                 # host I/O beside the card's work (fitq.convert.runtime.streamio): the input rows read and copied to the card one
                 # batch ahead, the output rows copied back and written by a thread; the same rows in the same order
-                keep_base = (fuse_up_mode == "input" and st is streams["base"])
                 with stream_writer(st, 1 - par, bs, dev) as out, contextlib.ExitStack() as rd:
                     it = (
-                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=not keep_base)))
+                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True)))
                         if ai > 0
                         else None
                     )
@@ -1645,12 +1512,7 @@ def main(argv=None):
                                     recd.on = False
                                 try:
                                     if tap is None:   # first batch: the leader map exists only after its forward
-                                        if fuse_up_mode == "input":
-                                            k0 = next(iter(dict.fromkeys(hooks.leader.values())))
-                                            tap_leaders = {k0: k0}
-                                        else:
-                                            tap_leaders = dict(hooks.leader)
-                                        tap = utap["t"] = UpstreamTap(layer, tap_leaders)
+                                        tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader))
                                         tap.valid_mask = vm_b
                                         tap.pair(fwd, arch.embed(st.ids[rows]) if l == 0 else hx.to(dev), xt)
                                     else:

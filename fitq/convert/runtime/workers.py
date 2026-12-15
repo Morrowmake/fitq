@@ -182,7 +182,6 @@ class RunRole(str, Enum):
     LEAD_ROUND_FROM = "lead_round_from"
     LEAD_DENSE_ONLY = "lead_dense_only"
     WORKER = "worker"
-    SWAP_VERIFY = "swap_verify"
 
 
 class RunPhase(str, Enum):
@@ -218,8 +217,6 @@ WORKER_EXIT_PHASES = frozenset({
 def resolve_run_role(a) -> RunRole:
     """Resolve the converter's single explicit RunRole from parsed CLI args."""
     if getattr(a, "worker", False):
-        if getattr(a, "swap_verify", None) is not None:
-            return RunRole.SWAP_VERIFY
         return RunRole.WORKER
     if getattr(a, "record_to", None):
         return RunRole.LEAD_RECORD

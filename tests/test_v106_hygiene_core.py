@@ -194,7 +194,6 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
     }
     ctx = types.SimpleNamespace(
         settings=None,
-        attn_plain8=False,
         choice_of=lambda role, unit: "plain8",
         protect=_FakeProtect(),
         width_choice={},
@@ -204,7 +203,6 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
         shared_expert_inputs=set(),
         experts_module="mlp.experts",
         in_rot_shared=False,
-        sign_groups={},
     )
     st_fake = types.SimpleNamespace(
         linear_role=lambda name, l: "attn",

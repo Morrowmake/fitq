@@ -590,7 +590,7 @@ def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
     }), encoding="utf-8")
 
     # Same fast-kernel environment -> PASS
-    exp = hout_expect(model_id, rows_text, 0, 1, None, experts="off", sums="split")
+    exp = hout_expect(model_id, rows_text, 0, None, experts="off", sums="split")
     assert exp["arith"] == fake_arith
     src = HoutSource(hdir, legacy=False, expect=exp, experts_optional=False)
     assert src.manifest["arith"] == fake_arith
@@ -601,7 +601,7 @@ def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
         "arith_record",
         lambda experts, sums="ieee": {"experts": "off", "sums": "split", "fla": "0.5.0", "causal_conv1d": "1.7.0"},
     )
-    exp_bad = hout_expect(model_id, rows_text, 0, 1, None, experts="off", sums="split")
+    exp_bad = hout_expect(model_id, rows_text, 0, None, experts="off", sums="split")
     with pytest.raises(InputError, match="arith"):
         HoutSource(hdir, legacy=False, expect=exp_bad, experts_optional=False)
 
@@ -640,25 +640,25 @@ def test_sampletext_builtin_verifier_text_and_coverage(tmp_path):
     tdir, tid = _make_pack(tmp_path / "calib", 4, "text")
     cdir, _ = _make_pack(tmp_path / "cov", 3, "coverage_pool", main_text_id=tid)
 
-    ids, trec = load_text(str(tdir), None, str(mdir), None)
+    ids, trec = load_text(str(tdir), str(mdir))
     assert ids.shape == (4, 16) and trec["text_id"] == tid
-    pool, crec = load_coverage(str(cdir), trec, ids, 4, str(mdir), None)
+    pool, crec = load_coverage(str(cdir), trec, ids, 4, str(mdir))
     assert pool.shape == (3, 16) and crec["rows"] == 3
 
     # Refusal: non-zero guard hit
     bad_g, _ = _make_pack(tmp_path / "bad_guard", 2, "text", guard_hits=1)
     with pytest.raises(InputError, match="guard"):
-        load_text(str(bad_g), None, str(mdir), None)
+        load_text(str(bad_g), str(mdir))
 
     # Refusal: wrong role (eval)
     bad_r, _ = _make_pack(tmp_path / "bad_role", 2, "eval")
     with pytest.raises(InputError, match="reserved"):
-        load_text(str(bad_r), None, str(mdir), None)
+        load_text(str(bad_r), str(mdir))
 
     # Refusal: mismatched main_text_id on coverage pool
     bad_c, _ = _make_pack(tmp_path / "bad_cov", 2, "coverage_pool", main_text_id="st1-deadbeef")
     with pytest.raises(InputError, match="belongs to text"):
-        load_coverage(str(bad_c), trec, ids, 4, str(mdir), None)
+        load_coverage(str(bad_c), trec, ids, 4, str(mdir))
 
     # ST-6: base_rows < rows on hx-sampletext/1 propagates into text record; omitted when absent
     assert "base_rows" not in trec
@@ -667,7 +667,7 @@ def test_sampletext_builtin_verifier_text_and_coverage(tmp_path):
     m_obj = json.loads(mp.read_text(encoding="utf-8"))
     m_obj["base_rows"] = 4
     mp.write_text(json.dumps(m_obj), encoding="utf-8")
-    _, trec_b = load_text(str(tdir_b), None, str(mdir), None)
+    _, trec_b = load_text(str(tdir_b), str(mdir))
     assert trec_b.get("base_rows") == 4
 
 

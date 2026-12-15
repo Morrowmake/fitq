@@ -368,7 +368,7 @@ class _OverlayHist:
 def _clean_cache_sig(
     model_path: Path, ids: torch.Tensor, domains: list[str], n_layers: int, sched: list[tuple[int, int]],
     dtype: torch.dtype, is_moe: bool, n_experts: int, *, route_rows: int | str | None = None,
-    sensitivity_mode: str = "1pt-legacy", seed: int = 0, kl_mask: torch.Tensor | None = None,
+    sensitivity_mode: str = "2pt-fp32", seed: int = 0, kl_mask: torch.Tensor | None = None,
     valid_mask: torch.Tensor | None = None,
 ) -> dict[str, Any]:
     from fitq.convert.sources import _mask_sha256
@@ -385,14 +385,12 @@ def _clean_cache_sig(
         "domains": list(domains), "n_layers": int(n_layers),
         "schedule": [[int(l), int(p)] for l, p in sched],
         "dtype": str(dtype), "is_moe": bool(is_moe), "n_experts": int(n_experts),
+        "sensitivity_mode": str(sensitivity_mode), "a8_seed": int(seed),
     }
     if kl_mask is not None:
         sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
     if valid_mask is not None:
         sig["valid_mask_sha256"] = _mask_sha256(valid_mask)
-    if sensitivity_mode != "1pt-legacy":
-        sig["sensitivity_mode"] = str(sensitivity_mode)
-        sig["a8_seed"] = int(seed)
     return sig
 
 
@@ -742,12 +740,10 @@ def enumerate_layer_stream_items(
     *,
     is_anchor: bool,
     my_direct_uids: set[str],
-    is_2pt: bool,
     sub_order: tuple[str, ...],
 ) -> list[tuple[str, str | None]]:
     """Return per-probe-tag atomic stream descriptors ``('direct', uid) | ('submap', grp) | ('map', None)`` for layer ``l``."""
-    grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
-    nonempty_grps = [(g, us) for g in sub_order if (us := [u for u in layer_units if grp_fn(u) == g])]
+    nonempty_grps = [(g, us) for g in sub_order if (us := [u for u in layer_units if _role_group_of_unit(u.uid, u.role) == g])]
     need_submap = bool(is_anchor and len(nonempty_grps) >= 2)
     direct_units = [u for u in layer_units if u.uid in my_direct_uids]
     single_grp_by_uid = {us[0].uid: g for g, us in nonempty_grps if len(us) == 1} if need_submap else {}
@@ -767,7 +763,6 @@ def plan_stream_waves(
     my_anchor_layers: set[int],
     my_direct_uids: set[str],
     probe_tags: tuple[str, ...],
-    is_2pt: bool,
     sub_order: tuple[str, ...],
     wave_size: int,
 ) -> tuple[list[dict[int, dict[str, dict[str, Any]]]], int]:
@@ -800,7 +795,7 @@ def plan_stream_waves(
     for l in sorted(origin_layers):
         items_pt = enumerate_layer_stream_items(
             l, by_layer.get(l, []), is_anchor=(l in my_anchor_layers),
-            my_direct_uids=my_direct_uids, is_2pt=is_2pt, sub_order=sub_order,
+            my_direct_uids=my_direct_uids, sub_order=sub_order,
         )
         c_pt = len(items_pt)
         if c_pt == 0:

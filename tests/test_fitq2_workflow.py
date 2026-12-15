@@ -177,11 +177,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     out_10 = tmp_path / "out_10"
     out_20 = tmp_path / "out_20"
 
-    # 1. Default (FITQ 1.0) stays backward-compatible
+    # 1. Explicit FITQ 1.0 stays backward-compatible
     r10 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
             "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0",
+            "--format", "1.0",
             "--out", str(out_10), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -199,12 +200,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert "--format" not in sens10
     assert "--starts" not in sens10
 
-    # 2. FITQ 2.0-dev defaults to --starts 2 (under default --quality max) and threads through all stages
+    # 2. FITQ 2.0-dev --preset max defaults to --starts 2 and threads through all stages
     r20 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
             "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
-            "--format", "2.0-dev",
+            "--format", "2.0-dev", "--preset", "max",
             "--out", str(out_20), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -257,9 +258,9 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert conv20_b[conv20_b.index("--format") + 1] == "2.0-dev"
     assert conv20_b[conv20_b.index("--starts") + 1] == "4"
 
-    # Signatures distinguish format and starts even with identical --out (default 2.0-dev == explicit --starts 2)
+    # Signatures distinguish format and starts even with identical --out (default balanced -> starts=1, --preset max -> starts=2)
     a10 = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--out", str(out_10), "--device", "cpu",
+        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "1.0", "--out", str(out_10), "--device", "cpu",
     ])
     a20_def = fq_quantize.parser().parse_args([
         "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--out", str(out_10), "--device", "cpu",
@@ -278,7 +279,7 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     sig_20_s1 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s1))
     sig_20_s2 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s2))
     sig_20_s4 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s4))
-    assert sig_20_def == sig_20_s2
+    assert sig_20_def == sig_20_s1
     assert len({sig_10, sig_20_s1, sig_20_s2, sig_20_s4}) == 4
 
     # 4. Planted-fault RED: --starts 2 or --bits 1.5 refused under --format 1.0

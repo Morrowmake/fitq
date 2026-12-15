@@ -591,7 +591,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
             mdir, calib_dir, sens_dir,
             device="cpu", model_settings=str(json_path),
             max_rows=2, max_tokens=12, route_rows=2,
-            sensitivity_mode="1pt-legacy",
         )
         assert (sens_dir / "sensitivity.json").is_file()
         sens_doc = sens_res["document"]

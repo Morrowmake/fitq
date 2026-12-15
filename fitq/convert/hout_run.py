@@ -8,7 +8,7 @@ be run-to-run nondeterministic otherwise). The conversion itself must keep the d
 stores were made with them: A1). So convert runs the statistics here, in a child process with that environment.
 
     python -m fitq.convert.hout_run --model DIR --ids FILE.pt --text-json FILE.json --out DIR --work DIR --seed S
-                              [--hout-labels K] [--budget-min M]
+                              [--budget-min M]
 exit 3 = budget reached (resumable), 0 = done.
 """
 from __future__ import annotations
@@ -29,7 +29,6 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--work", required=True)
     p.add_argument("--seed", type=int, required=True)
-    p.add_argument("--hout-labels", type=int, default=1, help="label draws per position (fitq.convert.hout.build labels)")
     p.add_argument("--budget-min", type=float, default=None)
     p.add_argument("--device", default="cuda")
     p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
@@ -88,7 +87,7 @@ def main():
     seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
     try:
         hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
-                   log=log, labels=a.hout_labels, experts=a.experts, sums=a.sums,
+                   log=log, experts=a.experts, sums=a.sums,
                    row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
                    valid_mask=valid_mask)
     except hout.Budget:

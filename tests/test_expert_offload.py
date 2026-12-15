@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import types
@@ -541,8 +542,15 @@ def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
     dev = _test_device()
     m_dir = _make_synthetic_dsv41_128(tmp_path / "m_e2e", E=8, K=2, n_layers=2, seed=31)
     ids = torch.randint(0, 128, (4, 16), dtype=torch.int64)
-    text_pt = tmp_path / "tokens.pt"
-    torch.save(ids, text_pt)
+    calib_dir = tmp_path / "calib_e2e"
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(ids, calib_dir / "tokens.pt")
+    sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    (calib_dir / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1", "text_id": f"eo_{sha[:12]}",
+        "rows": 4, "base_rows": 4, "seq_len": 16,
+        "files": {"tokens.pt": {"rows": 4, "seq_len": 16, "ids_sha256": sha}},
+    }), encoding="utf-8")
 
     # Run full driver.main (which spawns hout_run with CUBLAS_WORKSPACE_CONFIG=:4096:8, builds two-sided
     # dense + routed-expert H_out, captures activations, rounds all dense & expert tensors, and writes model.fitq)
@@ -552,7 +560,7 @@ def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
     work_always = tmp_path / "work_always"
     common = [
         "--model", str(m_dir),
-        "--text-legacy", str(text_pt),
+        "--text", str(calib_dir),
         "--calib-n", "4",
         "--coverage", "none",
         "--bits", "4",

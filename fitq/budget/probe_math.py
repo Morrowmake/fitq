@@ -68,7 +68,7 @@ ADAPTIVE_ROUTE_DEAD_EXPERT_CONSECUTIVE = 2
 
 
 TRUNK_PROBE_BITS = 5
-SENSITIVITY_MODES: tuple[str, ...] = ("2pt-fp32", "1pt-legacy")
+SENSITIVITY_MODES: tuple[str, ...] = ("2pt-fp32",)
 DEFAULT_SENSITIVITY_MODE = "2pt-fp32"
 
 # Gaussian-sigma clipped rotated stand-in probe specs: name -> (qmax, clip_sigma)
@@ -1008,61 +1008,6 @@ def _finalize_optional_sections(
     return doc
 
 
-def _assemble_sensitivity_doc(
-    *, model_path: str, rows: int, seq_len: int, seed: int, n_layers: int, domains: list[str],
-    units_meta: list[dict], unit_iso_sq_by_domain: dict[str, dict[str, list[float]]],
-    layer_iso_sq_by_domain: dict[str, dict[int, float]], layer_map_kl_by_domain: dict[str, dict[int, float]],
-    direct_unit_kl_by_domain: dict[str, dict[str, float]], layer_regimes: list[str] | None,
-    head_curve_by_domain: dict[str, dict[str, float]] | None, route_counts: dict[str, dict[str, list[int]]] | None,
-    expert_errors: dict[str, list[float]] | None,
-    sublayer_map_kl_by_domain: dict[str, dict[str, dict[int, float]]] | None = None,
-    route_rows: int | None = None, routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] | None = None,
-    kl_mask_summary: dict[str, Any] | None = None,
-    sensitivity_format: str = "fitq-sensitivity/1",
-    fitq_fmt: str = "1.0",
-    starts: int = 1,
-) -> dict:
-    """Assemble legacy 1-point ``fitq-sensitivity/1`` document from anchor maps, iso^2, and direct L0/L1 KL."""
-    w_mse = width_mse_map(fitq_fmt)
-    default_hi_mse = w_mse["fq5" if fitq_fmt == "2.0-dev" else "t5"]
-    domain_curves: dict[str, dict[str, dict[str, float]]] = {}
-    layer_gains_by_domain: dict[str, dict[int, float]] = {}
-    all_uids = [u["uid"] for u in units_meta] + (["head"] if head_curve_by_domain else [])
-    has_sublayer_maps = bool(sublayer_map_kl_by_domain and any(
-        bool((sublayer_map_kl_by_domain.get(d) or {}).get(sb)) for d in domains for sb in ("attn", "mlp")))
-
-    for d in domains:
-        resolved, lg = _resolve_probe_kls_for_domain(
-            units_meta=units_meta, n_layers=n_layers, layer_regimes=layer_regimes,
-            d_iso=unit_iso_sq_by_domain.get(d, {}), d_l_iso=layer_iso_sq_by_domain.get(d, {}),
-            d_map_kl=layer_map_kl_by_domain.get(d, {}),
-            d_sub_raw=(sublayer_map_kl_by_domain.get(d) or {}) if sublayer_map_kl_by_domain else {},
-            d_direct_raw=direct_unit_kl_by_domain.get(d, {}),
-            group_names=("attn", "mlp"), group_fn=_sublayer_of_uid, default_mse=default_hi_mse,
-        )
-        layer_gains_by_domain[d] = lg
-        dc = {um["uid"]: _curve_from_probe(*resolved[um["uid"]], fmt=fitq_fmt) for um in units_meta}
-        if head_curve_by_domain and d in head_curve_by_domain:
-            dc["head"] = {w: head_curve_by_domain[d][w] for w in _sorted_width_keys(head_curve_by_domain[d])}
-        domain_curves[d] = dc
-
-    doc: dict[str, Any] = {
-        "format": sensitivity_format, "model": str(model_path),
-        **({"fitq_format": fitq_fmt, "starts": int(starts)} if fitq_fmt == "2.0-dev" else {}),
-        "method": "rotated_standin_kl_fp32_submapinterp" if has_sublayer_maps else "rotated_standin_kl_fp32_mapinterp",
-        "probe_bits": TRUNK_PROBE_BITS, "rows": int(rows), "seq_len": int(seq_len), "seed": int(seed),
-        "domains": list(domains),
-        "layer_gains": {str(l): round(sum(layer_gains_by_domain[d].get(l, 1.0) for d in domains) / float(max(1, len(domains))), 10)
-                        for l in range(n_layers)},
-        "units": _combine_domain_curves(domain_curves, all_uids),
-    }
-    return _finalize_optional_sections(
-        doc, domains=domains, domain_curves=domain_curves, rows=rows,
-        route_counts=route_counts, route_rows=route_rows, expert_errors=expert_errors, routed_energy=routed_energy,
-        kl_mask_summary=kl_mask_summary,
-    )
-
-
 def _assemble_sensitivity_doc_2pt(
     *, model_path: str, rows: int, seq_len: int, seed: int, n_layers: int, domains: list[str],
     units_meta: list[dict], probes: dict[str, dict[str, Any]], probe_pair: str,
@@ -1290,7 +1235,7 @@ def _assign_shard_work(
     for u in units:
         by_l.setdefault(u.layer, []).append(u)
 
-    grp_fn = (lambda u: _role_group_of_unit(u.uid, u.role)) if is_2pt else (lambda u: _sublayer_of_role(u.role))
+    grp_fn = lambda u: _role_group_of_unit(u.uid, u.role)
     grps_by_l: dict[int, dict[str, list[Any]]] = {}
     for l, us in by_l.items():
         gm: dict[str, list[Any]] = {}
@@ -1413,7 +1358,7 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     if sorted(int(s["shard"]) for s in shards) != list(range(num_shards)):
         raise AutoSensitivityError(f"--merge: expected shard indices 0..{num_shards - 1}, got {sorted(int(s['shard']) for s in shards)}")
     ref = shards[0]
-    sens_mode = str(ref.get("sensitivity_mode") or "1pt-legacy")
+    sens_mode = str(ref.get("sensitivity_mode") or "2pt-fp32")
     probe_pair = str(ref.get("probe_pair") or DEFAULT_PROBE_PAIR)
     fitq_fmt = str(ref.get("fitq_format") or "1.0")
     starts = int(ref.get("starts") or 1)
@@ -1425,9 +1370,9 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'fitq_format': {s.get('fitq_format')!r} != {fitq_fmt!r}")
         if int(s.get("starts") or 1) != starts:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'starts': {s.get('starts')!r} != {starts!r}")
-        if str(s.get("sensitivity_mode") or "1pt-legacy") != sens_mode:
+        if str(s.get("sensitivity_mode") or "2pt-fp32") != sens_mode:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'sensitivity_mode': {s.get('sensitivity_mode')!r} != {sens_mode!r}")
-        if sens_mode == "2pt-fp32" and str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
+        if str(s.get("probe_pair") or DEFAULT_PROBE_PAIR) != probe_pair:
             raise AutoSensitivityError(f"--merge: shard mismatch on 'probe_pair': {s.get('probe_pair')!r} != {probe_pair!r}")
         if "route_rows" in ref and "route_rows" in s and s.get("route_rows") != ref.get("route_rows"):
             raise AutoSensitivityError(f"--merge: shard mismatch on 'route_rows': {s.get('route_rows')!r} != {ref.get('route_rows')!r}")
@@ -1439,23 +1384,18 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
             raise AutoSensitivityError(
                 f"--merge: shard mismatch on 'kl_mask_summary': {s.get('kl_mask_summary')!r} != {ref.get('kl_mask_summary')!r}"
             )
+    if sens_mode != "2pt-fp32":
+        raise AutoSensitivityError(f"--merge: unsupported sensitivity_mode {sens_mode!r} (only '2pt-fp32' is supported)")
 
     domains = list(ref["domains"])
     head_curve = route_counts = None
     expert_errors: dict[str, list[float]] = {}
     routed_energy: dict[str, dict[str, dict[str, list[float | int]]]] = {sec: {d: {} for d in domains} for sec in ("gate_up", "down", "counts")}
-    probes_merged = (
-        {pt: _empty_probe_state(domains, ROLE_GROUPS_2PT) for pt in ("lo", "hi")}
-        if sens_mode == "2pt-fp32"
-        else {"legacy": _empty_probe_state(domains, ("attn", "mlp"))}
-    )
+    probes_merged = {pt: _empty_probe_state(domains, ROLE_GROUPS_2PT) for pt in ("lo", "hi")}
     for s in sorted(shards, key=lambda d: int(d["shard"])):
-        if sens_mode == "2pt-fp32":
-            s_probes = s.get("probes") or {}
-            for pt in ("lo", "hi"):
-                _merge_probe_state(probes_merged[pt], s_probes.get(pt) or {}, domains, ROLE_GROUPS_2PT)
-        else:
-            _merge_probe_state(probes_merged["legacy"], s, domains, ("attn", "mlp"))
+        s_probes = s.get("probes") or {}
+        for pt in ("lo", "hi"):
+            _merge_probe_state(probes_merged[pt], s_probes.get(pt) or {}, domains, ROLE_GROUPS_2PT)
         head_curve = s["head_curve_by_domain"] if s.get("head_curve_by_domain") else head_curve
         route_counts = s["route_counts"] if (s.get("route_counts") and route_counts is None) else route_counts
         expert_errors.update(s.get("expert_errors") or {})
@@ -1466,27 +1406,13 @@ def merge_shards(shard_inputs: list[Path | str], out_dir: Path | str) -> dict:
     if route_counts:
         _check_cold_expert_coverage(route_counts, n_layers=int(ref["n_layers"]))
     has_re = any(bool(routed_energy[sec][d]) for sec in ("gate_up", "down") for d in domains)
-    if sens_mode == "2pt-fp32":
-        return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc_2pt(
-            model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
-            n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
-            probes=probes_merged, probe_pair=probe_pair, layer_regimes=ref.get("layer_regimes"),
-            head_curve_by_domain=head_curve, route_counts=route_counts,
-            expert_errors=expert_errors or None, route_rows=ref.get("route_rows"),
-            routed_energy=routed_energy if has_re else None,
-            kl_mask_summary=ref.get("kl_mask_summary"),
-            fitq_fmt=fitq_fmt, starts=starts,
-        ))
-    ps = probes_merged["legacy"]
-    has_sub = any(bool(ps["sublayer_map_kl_by_domain"][d][sb]) for d in domains for sb in ("attn", "mlp"))
-    return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc(
+    return _write_sensitivity_json(out_dir, _assemble_sensitivity_doc_2pt(
         model_path=ref["model"], rows=int(ref["rows"]), seq_len=int(ref["seq_len"]), seed=int(ref["seed"]),
         n_layers=int(ref["n_layers"]), domains=domains, units_meta=ref["units_meta"],
-        unit_iso_sq_by_domain=ps["unit_iso_sq_by_domain"], layer_iso_sq_by_domain=ps["layer_iso_sq_by_domain"],
-        layer_map_kl_by_domain=ps["layer_map_kl_by_domain"], direct_unit_kl_by_domain=ps["direct_unit_kl_by_domain"],
-        layer_regimes=ref.get("layer_regimes"), head_curve_by_domain=head_curve, route_counts=route_counts,
-        expert_errors=expert_errors or None, sublayer_map_kl_by_domain=ps["sublayer_map_kl_by_domain"] if has_sub else None,
-        route_rows=ref.get("route_rows"), routed_energy=routed_energy if has_re else None,
+        probes=probes_merged, probe_pair=probe_pair, layer_regimes=ref.get("layer_regimes"),
+        head_curve_by_domain=head_curve, route_counts=route_counts,
+        expert_errors=expert_errors or None, route_rows=ref.get("route_rows"),
+        routed_energy=routed_energy if has_re else None,
         kl_mask_summary=ref.get("kl_mask_summary"),
         fitq_fmt=fitq_fmt, starts=starts,
     ))

@@ -222,8 +222,8 @@ def test_hout_and_auto_sensitivity_valid_mask_invariance_and_red_control(tmp_pat
     cdir_b_un = _write_varlen_calib_dir(tmp_path / "calib_b_un", ids_b, None, include_mask=False)
 
     # 1. H_out backward Fisher invariance
-    ids_la, trec_a = load_text(str(cdir_a), None, str(mdir), None)
-    ids_lb, trec_b = load_text(str(cdir_b), None, str(mdir), None)
+    ids_la, trec_a = load_text(str(cdir_a), str(mdir))
+    ids_lb, trec_b = load_text(str(cdir_b), str(mdir))
     vm_a = load_valid_mask(cdir_a, ids_la, trec_a)
     vm_b = load_valid_mask(cdir_b, ids_lb, trec_b)
     assert vm_a is not None and vm_b is not None and torch.equal(vm_a, vm_b)

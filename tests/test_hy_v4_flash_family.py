@@ -563,7 +563,6 @@ def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
         d, cdir, sens_dir,
         device="cpu",
         max_rows=2, max_tokens=12, route_rows=2,
-        sensitivity_mode="1pt-legacy",
     )
     assert (sens_dir / "sensitivity.json").is_file()
     units_map = res["document"]["units"]

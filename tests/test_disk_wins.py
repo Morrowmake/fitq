@@ -1115,14 +1115,21 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     """
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     model_dir, _ = _make_tiny_llama_hf_model(tmp_path / "model", n_layers=3, hidden=64, vocab=64)
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(9), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = tmp_path / "calib"
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(ids, calib_dir / "tokens.pt")
+    sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    (calib_dir / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1", "text_id": f"dw_{sha[:12]}",
+        "rows": 2, "base_rows": 2, "seq_len": 16,
+        "files": {"tokens.pt": {"rows": 2, "seq_len": 16, "ids_sha256": sha}},
+    }), encoding="utf-8")
 
     def _base_argv(out_dir: Path, work_dir: Path, extra: list[str] | None = None) -> list[str]:
         argv = [
             "--model", str(model_dir),
-            "--text-legacy", str(tokens_p),
+            "--text", str(calib_dir),
             "--bits", "4",
             "--code", "t4",
             "--effort", "1x",
@@ -1252,15 +1259,22 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
         tmp_path / "model_tbl", n_layers=2, hidden=64, vocab=64, with_tables=True,
     )
     assert settings_p is not None
-    tokens_p = tmp_path / "tokens.pt"
     ids = torch.randint(0, 64, (2, 16), generator=torch.Generator().manual_seed(11), dtype=torch.int64)
-    torch.save(ids, tokens_p)
+    calib_dir = tmp_path / "calib_tbl"
+    calib_dir.mkdir(parents=True, exist_ok=True)
+    torch.save(ids, calib_dir / "tokens.pt")
+    sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
+    (calib_dir / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1", "text_id": f"dwt_{sha[:12]}",
+        "rows": 2, "base_rows": 2, "seq_len": 16,
+        "files": {"tokens.pt": {"rows": 2, "seq_len": 16, "ids_sha256": sha}},
+    }), encoding="utf-8")
 
     def _tbl_argv(out_dir: Path, work_dir: Path, extra: list[str] | None = None) -> list[str]:
         argv = [
             "--model", str(model_dir),
             "--model-settings", str(settings_p),
-            "--text-legacy", str(tokens_p),
+            "--text", str(calib_dir),
             "--bits", "4",
             "--code", "t4",
             "--effort", "1x",

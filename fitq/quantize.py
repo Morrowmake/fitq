@@ -230,6 +230,9 @@ def plan_signature(plan: dict) -> str:
         **({"max_codes": plan.get("max_codes")} if plan.get("max_codes") is not None else {}),
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
+        **({"mtp_code": plan.get("mtp_code")} if plan.get("mtp_code") is not None else {}),
+        **({"head": plan.get("head")} if plan.get("head") is not None else {}),
+        **({"seed": int(plan["seed"])} if plan.get("seed", 0) != 0 else {}),
         **({"embedding": plan.get("embedding")} if plan.get("embedding", "int8row") != "int8row" else {}),
         **({"table": plan.get("table")} if plan.get("table", rules.TABLE_DEFAULT) != rules.TABLE_DEFAULT else {}),
         **({"role_widths": plan.get("role_widths")} if plan.get("role_widths") else {}),
@@ -528,6 +531,37 @@ def _compute_calib_bs(seq_len: int) -> int:
     return min(8, max(1, 32768 // max(1, int(seq_len))))
 
 
+def _parse_int_opt(flag: str, raw, *, lo: int, default: int | None = None, allow_auto: bool = False) -> int | None:
+    if raw is None:
+        return default
+    if allow_auto and isinstance(raw, str) and raw.strip().lower() == "auto":
+        return None
+    if isinstance(raw, bool):
+        raise QuantizeError(f"{flag} must be {'auto or ' if allow_auto else ''}an integer >= {lo}, got {raw!r}")
+    try:
+        v = int(raw)
+    except (TypeError, ValueError):
+        raise QuantizeError(f"{flag} must be {'auto or ' if allow_auto else ''}an integer >= {lo}, got {raw!r}") from None
+    if v < lo:
+        raise QuantizeError(f"{flag} must be >= {lo}, got {v}")
+    return v
+
+
+def _validate_end_opt(opt: str, val: str, fitq_fmt: str, named: tuple[str, ...]) -> str:
+    v = str(val).strip()
+    if v in named:
+        return v
+    code, _, eff = v.partition(":")
+    from fitq.format.codes import code_info, effort_ok, efforts_of
+    try:
+        code_info(code, snapshot=fitq_fmt)
+    except ValueError as e:
+        raise QuantizeError(f"--{opt} {val!r}: {e} (expected one of {list(named)} or CODE[:EFFORT])") from None
+    if eff and not effort_ok(code, eff, snapshot=fitq_fmt):
+        raise QuantizeError(f"--{opt} {val!r}: effort {eff!r} not valid for {code} ({efforts_of(code, snapshot=fitq_fmt)})")
+    return v
+
+
 def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     """Validate inputs and construct the deterministic multi-stage plan plus optional auto width-map doc."""
     try:
@@ -596,6 +630,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(
             f"--embedding {opts['embedding']!r} is not supported for --format {fitq_fmt!r}; expected one of {valid_emb}"
         )
+    raw_head = getattr(a, "head", None)
+    head_override = _validate_end_opt("head", raw_head, fitq_fmt, ("plain8", "int8row", "exact", "packed4")) if raw_head is not None else None
+    raw_mtp_code = getattr(a, "mtp_code", None)
+    if raw_mtp_code is not None:
+        if opts["mtp"] != "keep":
+            raise QuantizeError("--mtp-code requires --mtp keep")
+        mtp_code_val: str | None = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("packed4", "asshipped"))
+    else:
+        mtp_code_val = None
+    raw_seed = getattr(a, "seed", 0)
+    if isinstance(raw_seed, bool):
+        raise QuantizeError(f"--seed must be an integer, got {raw_seed!r}")
+    seed_val = int(raw_seed)
+    seed_explicit = bool(getattr(a, "_seed_explicit", False)) or seed_val != 0
 
     validate_targeting_opts(
         opts,
@@ -603,58 +651,21 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         require_context_for_vram=True,
         error_cls=QuantizeError,
     )
-    if a.calib_rows is not None and int(a.calib_rows) < 1:
-        raise QuantizeError(f"--calib-rows must be >= 1, got {a.calib_rows}")
-    calib_bs = getattr(a, "calib_bs", None)
-    if calib_bs is not None and (isinstance(calib_bs, bool) or int(calib_bs) < 1):
-        raise QuantizeError(f"--calib-bs must be >= 1, got {calib_bs}")
-    if getattr(a, "coverage_rows", None) is not None and int(a.coverage_rows) < 0:
-        raise QuantizeError(f"--coverage-rows must be >= 0, got {a.coverage_rows}")
-    raw_long_rows = getattr(a, "long_calib_rows", None)
-    if raw_long_rows is not None and (isinstance(raw_long_rows, bool) or int(raw_long_rows) < 0):
-        raise QuantizeError(f"--long-calib-rows must be >= 0, got {raw_long_rows}")
-    raw_long_seq_len = getattr(a, "long_seq_len", text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN)
-    if raw_long_seq_len is None:
-        req_long_seq_len = text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN
-    elif isinstance(raw_long_seq_len, bool):
-        raise QuantizeError(f"--long-seq-len must be an integer >= 16, got {raw_long_seq_len!r}")
-    else:
-        try:
-            req_long_seq_len = int(raw_long_seq_len)
-        except (TypeError, ValueError):
-            raise QuantizeError(f"--long-seq-len must be an integer >= 16, got {raw_long_seq_len!r}") from None
-        if req_long_seq_len < 16:
-            raise QuantizeError(f"--long-seq-len must be >= 16, got {req_long_seq_len}")
-    raw_seq_len = getattr(a, "seq_len", 2048)
-    if isinstance(raw_seq_len, str) and raw_seq_len.strip().lower() == "auto":
-        req_seq_len: int | None = None
-    else:
-        if isinstance(raw_seq_len, bool):
-            raise QuantizeError(f"--seq-len must be 'auto' or an integer >= 16, got {raw_seq_len!r}")
-        try:
-            req_seq_len = int(raw_seq_len)
-        except (TypeError, ValueError):
-            raise QuantizeError(f"--seq-len must be 'auto' or an integer >= 16, got {raw_seq_len!r}") from None
-        if req_seq_len < 16:
-            raise QuantizeError(f"--seq-len must be >= 16, got {req_seq_len}")
-    raw_sens_mt = getattr(a, "sensitivity_max_tokens", "1024")
-    if isinstance(raw_sens_mt, str) and raw_sens_mt.strip().lower() == "auto":
-        sens_max_tokens_arg: str = "auto"
-    else:
-        if raw_sens_mt is None:
-            sens_max_tokens_arg = "1024"
-        elif isinstance(raw_sens_mt, bool):
-            raise QuantizeError(f"--sensitivity-max-tokens must be 'auto' or an integer >= 2, got {raw_sens_mt!r}")
-        else:
-            try:
-                smt_i = int(raw_sens_mt)
-            except (TypeError, ValueError):
-                raise QuantizeError(f"--sensitivity-max-tokens must be 'auto' or an integer >= 2, got {raw_sens_mt!r}") from None
-            if smt_i < 2:
-                raise QuantizeError(f"--sensitivity-max-tokens must be >= 2, got {smt_i}")
-            sens_max_tokens_arg = str(smt_i)
-    if int(a.threads) < 1:
-        raise QuantizeError(f"--threads must be >= 1, got {a.threads}")
+    if a.calib_rows is not None:
+        _parse_int_opt("--calib-rows", a.calib_rows, lo=1)
+    calib_bs = _parse_int_opt("--calib-bs", getattr(a, "calib_bs", None), lo=1)
+    if getattr(a, "coverage_rows", None) is not None:
+        _parse_int_opt("--coverage-rows", a.coverage_rows, lo=0)
+    raw_long_rows = _parse_int_opt("--long-calib-rows", getattr(a, "long_calib_rows", None), lo=0)
+    req_long_seq_len = _parse_int_opt(
+        "--long-seq-len", getattr(a, "long_seq_len", text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN),
+        lo=16, default=text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN,
+    )
+    assert req_long_seq_len is not None
+    req_seq_len = _parse_int_opt("--seq-len", getattr(a, "seq_len", 2048), lo=16, allow_auto=True)
+    smt_parsed = _parse_int_opt("--sensitivity-max-tokens", getattr(a, "sensitivity_max_tokens", "1024"), lo=2, default=1024, allow_auto=True)
+    sens_max_tokens_arg = "auto" if smt_parsed is None else str(smt_parsed)
+    _parse_int_opt("--threads", a.threads, lo=1)
     if getattr(a, "max_hours", None) is not None and not (math.isfinite(float(a.max_hours)) and float(a.max_hours) > 0):
         raise QuantizeError(f"--max-hours must be > 0 and finite, got {a.max_hours} (leave it out for no time limit)")
     if getattr(a, "low_disk", False) and a.keep_work:
@@ -662,26 +673,15 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
         )
     offload_mode = str(getattr(a, "offload_experts", "auto") or "auto")
-    offload_chunk = getattr(a, "offload_expert_chunk", None)
-    if offload_chunk is not None and int(offload_chunk) < 1:
-        raise QuantizeError(f"--offload-expert-chunk must be >= 1, got {offload_chunk}")
+    offload_chunk = _parse_int_opt("--offload-expert-chunk", getattr(a, "offload_expert_chunk", None), lo=1)
     expert_source = str(getattr(a, "expert_source", "auto") or "auto").strip().lower()
     if expert_source not in ("auto", "mmap", "copy"):
         raise QuantizeError(f"--expert-source must be one of ('auto', 'mmap', 'copy'), got {expert_source!r}")
     pack_mode = str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE).strip().lower()
     if pack_mode not in ("pack", "single-doc"):
         raise QuantizeError(f"--pack-mode must be 'pack' or 'single-doc', got {pack_mode!r}")
-    stream_wave_size = str(getattr(a, "stream_wave_size", "auto") or "auto").strip()
-    if stream_wave_size.lower() == "auto":
-        stream_wave_size = "auto"
-    else:
-        try:
-            sw_i = int(stream_wave_size)
-        except ValueError:
-            raise QuantizeError(f"--stream-wave-size must be 'auto' or a positive integer, got {stream_wave_size!r}") from None
-        if sw_i < 1:
-            raise QuantizeError(f"--stream-wave-size must be >= 1, got {sw_i}")
-        stream_wave_size = str(sw_i)
+    sw_parsed = _parse_int_opt("--stream-wave-size", str(getattr(a, "stream_wave_size", "auto") or "auto").strip(), lo=1, allow_auto=True)
+    stream_wave_size = "auto" if sw_parsed is None else str(sw_parsed)
     clean_shard = str(getattr(a, "clean_shard", "auto") or "auto").strip()
     if clean_shard.lower() in ("auto", "off"):
         clean_shard = clean_shard.lower()
@@ -1006,18 +1006,17 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else str(opts["probe_pair"])
     )
 
-    # Optional sensitivity + plan_map stages when --quality max is chosen without precomputed --sensitivity DIR
+    # Optional sensitivity + plan_map stages when --quality max/balanced is chosen without precomputed --sensitivity DIR
     if runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
-        sens_mode = str(opts["sensitivity_mode"])
         sens_pair = eff_probe_pair
         def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
             cmd = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
-                   "--device", dev_s, "--sensitivity-mode", sens_mode]
+                   "--device", dev_s, "--probe-pair", sens_pair]
             if preset == "balanced":
                 cmd += ["--max-rows", "16"]
-            if sens_mode == "2pt-fp32":
-                cmd += ["--probe-pair", sens_pair]
+            if seed_explicit:
+                cmd += ["--seed", str(seed_val)]
             if fitq_fmt != "1.0":
                 cmd += ["--format", fitq_fmt]
             if fitq_fmt == "2.0-dev" or starts != 1:
@@ -1123,7 +1122,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     # Stage 2: FITQ conversion
     head_default = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
-    head_width = str(auto_map_summary.get("head_width") or head_default) if auto_map_summary is not None else head_default
+    head_width = (
+        head_override
+        if head_override is not None
+        else (str(auto_map_summary.get("head_width") or head_default) if auto_map_summary is not None else head_default)
+    )
     conv_out, conv_work = out_dir, work_dir
     eff_calib_bs = _compute_calib_bs(eff_seq_len)
     if calib_bs is not None:
@@ -1136,6 +1139,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
         "--quality-rows", "0", "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
+    if mtp_code_val is not None:
+        conv_argv += ["--mtp-code", mtp_code_val]
+    if seed_explicit:
+        conv_argv += ["--seed", str(seed_val)]
     if fitq_fmt == "2.0-dev" or starts != 1:
         conv_argv += ["--starts", str(starts)]
     raw_shard_gb = str(getattr(a, "shard_gb", "auto") if getattr(a, "shard_gb", None) is not None else "auto").strip().lower()
@@ -1218,6 +1225,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             applied_effort = eff_effort
 
     conv_stage: dict = {"name": "convert", "module": "fitq.convert.driver", "argv": conv_argv}
+    if head_override is not None:
+        conv_stage["head_explicit"] = True
     if effort_auto:
         conv_stage["effort_auto"] = True
     if is_looped:
@@ -1281,7 +1290,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
         **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
         "vision": opts["vision"],
-        "mtp": opts["mtp"], "embedding": opts["embedding"], "table": opts["table"],
+        "mtp": opts["mtp"],
+        **({"mtp_code": mtp_code_val} if mtp_code_val is not None else {}),
+        **({"head": head_override} if head_override is not None else {}),
+        **({"seed": seed_val} if seed_explicit else {}),
+        "embedding": opts["embedding"], "table": opts["table"],
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
@@ -1409,6 +1422,12 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
                        help=H("FITQ container format (default: 2.0-dev; '1.0' selects frozen FITQ 1.0)"))
     g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
                        help=H("Cyclic multi-start count on 2.0-dev (default: 1 balanced/fast, 2 max; 4 opt-in)"))
+    g_adv.add_argument("--head", default=None, metavar="plain8|fq6|exact",
+                       help=H("Output layer (lm_head) storage: plain8, fq6, exact, int8row, or CODE[:EFFORT] (default: auto)"))
+    g_adv.add_argument("--mtp-code", default=None, metavar="CODE[:EFFORT]",
+                       help=H("MTP drafting block code when --mtp keep (e.g. fq4, fq5, asshipped; default: 4-bit code)"))
+    g_adv.add_argument("--seed", type=int, default=0, action=_ExplicitFlagAction, metavar="N",
+                       help=H("Random seed for sensitivity probes and rotation signs (default: 0)"))
     g_adv.add_argument("--width-map", default=None, help=H("Explicit mixed-width map JSON (from 'fitq plan --write-map')"))
     g_adv.add_argument("--hout", default=None, help=H("Precomputed H_out statistics dir (skips hout stage)"))
     g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,
@@ -1550,6 +1569,8 @@ def _run_plan_map_stage(
                     v_argv += ["--model-settings", str(cfg["model_settings"])]
                 if verify_lowbit_ctx.get("single_node"):
                     v_argv.append("--single-node")
+                if verify_lowbit_ctx.get("seed") is not None:
+                    v_argv += ["--seed", str(verify_lowbit_ctx["seed"])]
                 v_argv += list(verify_lowbit_ctx.get("offload_argv") or ())
                 for fl in flagged:
                     v_argv += ["--verify-lowbit", f"{fl['uid']}={fl['width']}"]
@@ -1602,6 +1623,7 @@ def _patch_convert_argv_from_plan_map(
     *,
     required: bool = False,
     effort_auto: bool = False,
+    head_explicit: bool = False,
 ) -> list[str]:
     """Update ``convert`` stage ``--head`` / ``--bits`` / ``--allow-lowbit`` / ``--allow-split-groups`` from ``plan_map_result.json``."""
     if not result_path.is_file():
@@ -1614,7 +1636,7 @@ def _patch_convert_argv_from_plan_map(
     rec = json.loads(result_path.read_text(encoding="utf-8"))
     out = list(argv)
     head_w = rec.get("head_width")
-    if head_w:
+    if head_w and not head_explicit:
         if "--head" in out:
             out[out.index("--head") + 1] = str(head_w)
         else:
@@ -1738,9 +1760,10 @@ def _run_moe_lead_workers(
     """Run MoE lead (`--expert-workers --pipeline 2`) on gpus[0] + N-1 workers (`--worker`) on gpus[1:]."""
     mg, mod = stage["multi_gpu"], stage["module"]
     effort_auto = bool(stage.get("effort_auto", False))
+    head_explicit = bool(stage.get("head_explicit", False))
     base_env = dict(extra_env) if extra_env else {}
     def _maybe_patch(av: list[str]) -> list[str]:
-        av = (_patch_convert_argv_from_plan_map(av, plan_map_result_path, required=True, effort_auto=effort_auto)
+        av = (_patch_convert_argv_from_plan_map(av, plan_map_result_path, required=True, effort_auto=effort_auto, head_explicit=head_explicit)
               if plan_map_result_path is not None else list(av))
         return _argv_with_budget(av, "--budget-min", budget_min) if budget_min is not None else av
     lead_ready = Path(mg["work_dir"]) / "lead.ready"
@@ -1887,6 +1910,7 @@ def main(argv: list[str] | None = None) -> int:
                         "text_dir": t_dir,
                         "device": s_dev,
                         "single_node": "--single-node" in s_argv,
+                        "seed": (s_argv[s_argv.index("--seed") + 1] if "--seed" in s_argv else None),
                         "offload_argv": [
                             tok for flag in ("--offload-experts", "--offload-expert-chunk", "--expert-source")
                             if flag in s_argv for tok in (flag, s_argv[s_argv.index(flag) + 1])
@@ -1949,8 +1973,11 @@ def main(argv: list[str] | None = None) -> int:
                             print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
                                   f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
                         stage_argv = (
-                            _patch_convert_argv_from_plan_map(stage["argv"], plan_map_result_path, required=True,
-                                                              effort_auto=bool(stage.get("effort_auto", False)))
+                            _patch_convert_argv_from_plan_map(
+                                stage["argv"], plan_map_result_path, required=True,
+                                effort_auto=bool(stage.get("effort_auto", False)),
+                                head_explicit=bool(stage.get("head_explicit", False)),
+                            )
                             if has_plan_map else stage["argv"]
                         )
                         env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))

@@ -25,7 +25,6 @@ from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
 from fitq.format.records import ExactTensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
 from fitq.convert.rounding import ldlq, precompute_ldlq
 from fitq.format.tables import int8_rows
-import fitq.convert.twosided as _twosided
 from fitq.convert.twosided import Item, _Capture, round_items
 
 
@@ -104,17 +103,14 @@ def save_head_hessian(work_dir, S: torch.Tensor, n: int, rows: int, seq_len: int
 
 
 @torch.no_grad()
-def _head_precompute(Hq: torch.Tensor, damp: float, head_choice, block_order: str | None = None):
+def _head_precompute(Hq: torch.Tensor, damp: float, head_choice):
     """Precompute shared LDLQ Cholesky factor for lm_head chunks (bit-exact)."""
-    order = _twosided.BLOCK_ORDER if block_order is None else block_order
     if head_choice is None or head_choice == "plain6":
         return precompute_ldlq(Hq, damp, 1, "lm_head")
-    if order == "storage":
-        q_probe = head_choice.quantizer("lm_head")
-        res = precompute_ldlq(Hq, damp, q_probe.block_cols, "lm_head")
-        del q_probe
-        return res
-    return None
+    q_probe = head_choice.quantizer("lm_head")
+    res = precompute_ldlq(Hq, damp, q_probe.block_cols, "lm_head")
+    del q_probe
+    return res
 
 
 @torch.no_grad()
@@ -160,8 +156,7 @@ def _round_head_chunk(
         got = dict(codes=r.states.to(st_dtype).cpu(), s=r.s.to(s_dt).cpu())
     Qo = U.inv(Q.double()).float()
     dW = Wc - Qo
-    got.update(err_num=float(((dW @ Hd) * dW).sum()), err_den=float(((Wc @ Hd) * Wc).sum()),
-               orig=Qo.cpu() if getattr(a, "save_orig", False) else None)
+    got.update(err_num=float(((dW @ Hd) * dW).sum()), err_den=float(((Wc @ Hd) * Wc).sum()))
     return got
 
 
@@ -302,7 +297,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
         Hq = U.fwd(U.fwd(H.double()).T).T.float().to(dev)
         Hd = H.to(dev)
         del H, S
-        head_chol = _head_precompute(Hq, ctx.damp, head_choice, block_order=_twosided.BLOCK_ORDER)
+        head_chol = _head_precompute(Hq, ctx.damp, head_choice)
 
     parts_by_key: dict[str, dict] = {}
     if sharded and len(r0s) > 1 and any(store.load(k) is None for k in keys):
@@ -356,10 +351,6 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                 if store is not None:
                     store.save(key, got)
             parts.append(got)
-    if getattr(a, "save_orig", False):   # the in-memory original basis (A3 read-back check)
-        from fitq.convert.runtime.atomic import atomic_torch_save
-
-        atomic_torch_save({"lm_head": torch.cat([p["orig"] for p in parts])}, Path(a.work_dir) / "orig" / "head.pt")
     codes, s_row = torch.cat([p["codes"] for p in parts]), torch.cat([p["s"] for p in parts])
     err_num, err_den = sum(p["err_num"] for p in parts), sum(p["err_den"] for p in parts)
     kind = "plain8" if head_choice is None else "plain6" if head_choice == "plain6" else "packed"

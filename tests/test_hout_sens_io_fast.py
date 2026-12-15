@@ -387,15 +387,6 @@ def test_t16_auto_sensitivity_zero_dup_attn_skip_prefetch_and_clean_cache(tmp_pa
     assert raw_fast[0] >= 3 and len(read_fast) >= 3, (raw_fast, read_fast)
     assert build_fast == [0, 1, 2, 3]
 
-    # Legacy 1pt-legacy control: 4 layers x 7 params x 1 probe + 2 head = 30 exact calls!
-    standin_calls[0] = 0
-    ArchLeg, attn_leg, _, _, _ = _make_fake_arch(4)
-    monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchLeg())
-    auto_sensitivity.run_auto_sensitivity(
-        mdir, tdir, tmp_path / "out_leg", device="cpu", max_rows=4, max_tokens=8, sensitivity_mode="1pt-legacy",
-    )
-    assert standin_calls[0] == 30, f"expected 30 standin calls in 1pt-legacy, got {standin_calls[0]}"
-
     # 2) Compare against attention-skip DISABLED: must be 100% IDENTICAL, and attn calls strictly fewer with skip!
     ArchCls2, attn_noskip, _, _, _ = _make_fake_arch(4)
     monkeypatch.setattr(conv_arch, "load_arch", lambda *a, **k: ArchCls2())
@@ -517,39 +508,32 @@ def test_auto_sensitivity_sublayer_isolation_and_direct_kl_cap():
         "L1.experts.gate_up": 0.007,
     }
 
+    from fitq.budget import probe_math
+
     # Control (OLD single-gain without sublayer maps): L3 experts get crushed >10x vs L2/L4!
-    doc_old = auto_sensitivity._assemble_sensitivity_doc(
-        model_path="stub", rows=8, seq_len=64, seed=0, n_layers=n_layers, domains=["code"],
-        units_meta=units_meta,
-        unit_iso_sq_by_domain={"code": unit_iso},
-        layer_iso_sq_by_domain={"code": layer_iso},
-        layer_map_kl_by_domain={"code": map_kl},
-        direct_unit_kl_by_domain={"code": direct_kl},
-        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
-        sublayer_map_kl_by_domain=None,
+    res_old, _ = probe_math._resolve_probe_kls_for_domain(
+        units_meta=units_meta, n_layers=n_layers, layer_regimes=None,
+        d_iso=unit_iso, d_l_iso=layer_iso, d_map_kl=map_kl,
+        d_sub_raw={}, d_direct_raw=direct_kl,
+        group_names=("attn", "mlp"), group_fn=probe_math._sublayer_of_uid, default_mse=0.00115,
     )
-    assert doc_old["units"]["L3.experts.down"]["t5"] < 0.15 * doc_old["units"]["L2.experts.down"]["t5"]
+    assert res_old["L3.experts.down"][0] < 0.15 * res_old["L2.experts.down"][0]
 
     # Fixed (with sublayer_map_kl): L3 experts stay smoothly between L2 and L4 (zero 33x dilution)!
-    doc_new = auto_sensitivity._assemble_sensitivity_doc(
-        model_path="stub", rows=8, seq_len=64, seed=0, n_layers=n_layers, domains=["code"],
-        units_meta=units_meta,
-        unit_iso_sq_by_domain={"code": unit_iso},
-        layer_iso_sq_by_domain={"code": layer_iso},
-        layer_map_kl_by_domain={"code": map_kl},
-        direct_unit_kl_by_domain={"code": direct_kl},
-        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
-        sublayer_map_kl_by_domain={"code": sub_map_kl},
+    res_new, _ = probe_math._resolve_probe_kls_for_domain(
+        units_meta=units_meta, n_layers=n_layers, layer_regimes=None,
+        d_iso=unit_iso, d_l_iso=layer_iso, d_map_kl=map_kl,
+        d_sub_raw=sub_map_kl, d_direct_raw=direct_kl,
+        group_names=("attn", "mlp"), group_fn=probe_math._sublayer_of_uid, default_mse=0.00115,
     )
-    assert doc_new["method"] == "rotated_standin_kl_fp32_submapinterp"
-    l2_e = doc_new["units"]["L2.experts.down"]["t5"]
-    l3_e = doc_new["units"]["L3.experts.down"]["t5"]
-    l4_e = doc_new["units"]["L4.experts.down"]["t5"]
+    l2_e = res_new["L2.experts.down"][0]
+    l3_e = res_new["L3.experts.down"][0]
+    l4_e = res_new["L4.experts.down"][0]
     assert l4_e <= l3_e <= l2_e, f"L3 expert should interpolate smoothly between L2 and L4: {l2_e}, {l3_e}, {l4_e}"
     # Chaotic L0 direct_kl capped to mlp sublayer map_kl (0.02 total -> 0.01 each), while linear L1 stays exact!
-    assert abs(doc_new["units"]["L0.experts.down"]["t5"] + doc_new["units"]["L0.experts.gate_up"]["t5"] - 0.02) < 1e-6
-    assert abs(doc_new["units"]["L1.experts.down"]["t5"] - 0.008) < 1e-6
-    assert abs(doc_new["units"]["L1.experts.gate_up"]["t5"] - 0.007) < 1e-6
+    assert abs(res_new["L0.experts.down"][0] + res_new["L0.experts.gate_up"][0] - 0.02) < 1e-6
+    assert abs(res_new["L1.experts.down"][0] - 0.008) < 1e-6
+    assert abs(res_new["L1.experts.gate_up"][0] - 0.007) < 1e-6
 
 
 # ------------------------------------------------------------------------------------------------- T1.3a: container.py

@@ -129,27 +129,6 @@ def test_precomputed_in_exact_and_guards():
     with pytest.raises(ValueError, match="precomputed_in shapes"):
         _Job(W, H, Hop, _IdentityTileQ(), damp=0.01, tr=16, what="bad", precomputed_in=(dead[:-1], Ui))
 
-    # --block-order input must not silently misalign precomputed_in
-    from fitq.convert.trellis import _TileTrellisQuantizer
-
-    class _MockTrellis(_TileTrellisQuantizer):
-        block_cols = 16
-        def __init__(self):
-            pass
-        def group_cols(self, cols: int) -> int:
-            return cols
-        def fit(self, W_, H_):
-            pass
-        def fit_group(self, Xg, col0):
-            self.s = torch.ones((Xg.shape[0], 1), device=Xg.device, dtype=torch.float32)
-        def quantize(self, Xb, col0):
-            self.last_states = torch.zeros((Xb.shape[0] // 16, 4), dtype=torch.int64, device=Xb.device)
-            return torch.round(Xb * 8.0) / 8.0
-
-    r_in_ref = round_items([Item("b", W, H, _MockTrellis(), Hop=Hop)], damp=0.01, order="input")["b"]
-    r_in_pre = round_items([Item("b", W, H, _MockTrellis(), Hop=Hop, precomputed_in=(dead, Ui))], damp=0.01, order="input")["b"]
-    assert torch.equal(r_in_ref.Q, r_in_pre.Q)
-
 
 def test_deepseek_v41_mxfp4_gpu_lut_and_engram_guards(tmp_path: Path):
     from fitq.convert.arch import load_arch

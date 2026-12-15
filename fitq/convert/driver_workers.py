@@ -754,7 +754,7 @@ class CaptureShardCoordinator:
                 shutil.rmtree(p, ignore_errors=True)
         stop_at = (self.resolve_cover_stop_at(self.a.moe_cover_n, self.a.coverage, ex.gate_up_proj.shape[2])
                    if ex is not None and "pool" in self.streams else None)
-        want_up = bool(self.up_on and self.a.upstream_stages == "layer" and l in self.todo
+        want_up = bool(self.up_on and l in self.todo
                        and not (self.work / "layers" / f"L{l:03d}.pt").exists())
         d = capshard.layer_dir(self.shard_root, l, app)
         self._active_accum_dirs.add(d)
@@ -1178,14 +1178,6 @@ class WorkerCoordinator:
                     del blk
                     free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         return did
-
-    def run_swap_verify(self) -> None:
-        name = f"L{self.a.swap_verify:03d}"
-        if not (self.tdir / "capture" / f"{name}.calls.pt").exists():
-            raise SystemExit(f"--swap-verify {self.a.swap_verify}: no captured calls of {name} in {self.tdir}/capture "
-                             f"(the layer is not open in this copy)")
-        did = self.work_layer(name, who="swap-verify")
-        self.log(f"swap-verify: {name} {'re-rounded' if did else 'NOTHING re-rounded (no part left missing)'}")
 
     def run_worker_loop(self, state_p: Path) -> None:
         from fitq.convert.ends import work_head_chunks

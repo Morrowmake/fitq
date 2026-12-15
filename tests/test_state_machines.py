@@ -307,8 +307,7 @@ def test_sm_run_role_phase_and_mtp_stats_restore(tmp_path):
         restore_layer_stats,
     )
 
-    assert resolve_run_role(types.SimpleNamespace(worker=True, swap_verify=None)) == RunRole.WORKER
-    assert resolve_run_role(types.SimpleNamespace(worker=True, swap_verify=0)) == RunRole.SWAP_VERIFY
+    assert resolve_run_role(types.SimpleNamespace(worker=True)) == RunRole.WORKER
     assert resolve_run_role(types.SimpleNamespace(worker=False, record_to="/x")) == RunRole.LEAD_RECORD
     assert resolve_run_role(types.SimpleNamespace(worker=False, record_to=None, round_from="/y")) == RunRole.LEAD_ROUND_FROM
     assert resolve_run_role(types.SimpleNamespace(worker=False, record_to=None, round_from=None, dense_only=True)) == RunRole.LEAD_DENSE_ONLY
@@ -418,27 +417,25 @@ def test_sm_quantize_follow_resume_sensitivity_skip_and_plan_map_refusal(tmp_pat
 def test_sm_hout_next_step_transitions():
     from fitq.convert.hout import HoutError, HoutPhase, _next_hout_step
 
-    # Single-layer, K=2 draws, 2 chunks, with MTP: trace full state machine from (fwd, 0, draw=0, chunk=0) -> FINAL
-    st = dict(phase=HoutPhase.FWD.value, next=0, gpar=0, draw=0, chunk=0, ce_acc=[1.0, 2.0], ce_mtp_acc=[0.5, 0.6])
+    # 2-layer, 1-draw Fisher, 2 chunks, with MTP: trace full state machine from (fwd, 0, chunk=0) -> FINAL
+    st = dict(phase=HoutPhase.FWD.value, next=0, gpar=0, chunk=0, ce_acc=[1.0], ce_mtp_acc=[0.5])
     seen = []
     while st["phase"] != HoutPhase.FINAL.value:
-        seen.append((st["phase"], st["next"], st["draw"], st["chunk"]))
+        seen.append((st["phase"], st["next"], st["chunk"]))
         upd = _next_hout_step(
-            st["phase"], cur_next=st["next"], gpar=st["gpar"], draw=st["draw"], chunk=st["chunk"],
-            A=2, K=2, nchunks=2, mtp=True, ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"],
+            st["phase"], cur_next=st["next"], gpar=st["gpar"], chunk=st["chunk"],
+            A=2, nchunks=2, mtp=True, ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"],
         )
         st.update(upd)
     assert seen == [
-        ("fwd", 0, 0, 0), ("fwd", 1, 0, 0),
-        ("head", 2, 0, 0), ("mtp", 2, 0, 0), ("bwd", 1, 0, 0), ("bwd", 0, 0, 0),
-        ("head", 2, 1, 0), ("mtp", 2, 1, 0), ("bwd", 1, 1, 0), ("bwd", 0, 1, 0),
-        ("fwd", 0, 0, 1), ("fwd", 1, 0, 1),
-        ("head", 2, 0, 1), ("mtp", 2, 0, 1), ("bwd", 1, 0, 1), ("bwd", 0, 0, 1),
-        ("head", 2, 1, 1), ("mtp", 2, 1, 1), ("bwd", 1, 1, 1), ("bwd", 0, 1, 1),
+        ("fwd", 0, 0), ("fwd", 1, 0),
+        ("head", 2, 0), ("mtp", 2, 0), ("bwd", 1, 0), ("bwd", 0, 0),
+        ("fwd", 0, 1), ("fwd", 1, 1),
+        ("head", 2, 1), ("mtp", 2, 1), ("bwd", 1, 1), ("bwd", 0, 1),
     ]
     assert st["phase"] == HoutPhase.FINAL.value and st["next"] == -1
     with pytest.raises(HoutError, match="terminal phase"):
-        _next_hout_step(HoutPhase.FINAL, cur_next=-1, gpar=0, draw=0, chunk=1, A=2, K=2, nchunks=2, mtp=True)
+        _next_hout_step(HoutPhase.FINAL, cur_next=-1, gpar=0, chunk=1, A=2, nchunks=2, mtp=True)
 
 
 # ====================================================================================================

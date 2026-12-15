@@ -227,9 +227,8 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
     if bad:
         raise SystemExit(f"--protect-tiny-exempt: {bad} not trunk roles; one or more of "
                          f"{sorted(PACKED_ROLES - {'experts'})}, comma-separated")
-    return Protect(mode=a.protect, tensor_frac=a.protect_tensor_frac, role_frac=a.protect_role_frac,
-                   small=a.protect_small, floor_bits=const["floor_bits"], share_min=const["share_min"],
-                   bulk_factor=a.protect_bulk_factor,
+    return Protect(mode=a.protect, tensor_frac=1e-4, role_frac=1e-3, small="exact",
+                   floor_bits=const["floor_bits"], share_min=const["share_min"], bulk_factor=10.0,
                    floor_choice=floor, file_bytes=total, role_bytes=role_bytes,
                    bulk_share=bulk_s / bulk_w if bulk_w else 1.0, tiny_exempt=exempt)
 

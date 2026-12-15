@@ -428,12 +428,10 @@ def plan(a, ck, choice, role_choice: dict, log) -> dict:
         if a.allow_split_groups:
             raise SystemExit("--allow-split-groups without --width-map")
         return {}
-    if a.attn == "plain8":
-        raise SystemExit("--width-map with --attn plain8 (REFERENCE): one of the two decides the attention widths")
     groups, _ = read(a)
     from fitq.convert.driver import effective_moe_keep
     mk = effective_moe_keep(a)
-    out = resolve(groups, units(ck), choice, role_choice, a.allow_split_groups, a.end, a.kernel, st=ck.settings,
+    out = resolve(groups, units(ck), choice, role_choice, a.allow_split_groups, None, a.kernel, st=ck.settings,
                   moe_keep=mk, default_effort_override=a.effort)
     log(f"width map: {len(groups)} keys -> {len(out)} tensors: "
         + (", ".join(f"{k} {n}" for k, n in counts(out).items()) or "none")

@@ -1,21 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Inputs of a conversion that come from outside the checkpoint: the sample text (corpus-builder's text directory, checked
-against the model), the MoE coverage pool, and the output statistics (H_out). Every input is identified in the file
+"""Inputs of a conversion that come from outside the checkpoint: the calibration text directory,
+the MoE coverage pool, and the output statistics (H_out). Every input is identified in the file
 signature by content hashes; a mismatch is a hard error (no silent substitute).
 
-- text: `--text DIR` = corpus-builder's `texts/<model>/<recipe>/` (tokens.pt int64 [rows, 2048] + manifest.json), checked by
-  corpus-builder's own checker `sampletext.check.check` (model config / tokenizer / chat-template sha256, ids sha256, guards,
-  reserved sets refused). REFERENCE only: `--text-legacy FILE` = a bare token file of an earlier run (its sha256 is
-  recorded; the banner says so).
-- coverage pool (MoE): `--coverage DIR` = corpus-builder's `designed_coverage/` (role coverage_pool, main_text_id must equal
-  the text's id); rows are read in pool order while an expert of the layer is below coverage minimum N, at most
-  (cap - 1) x the base rows. REFERENCE: `--coverage legacy-tail` = the rows of the legacy token file after the base rows.
-- output statistics: `--hout DIR` = fitq.convert.hout output (manifest checked against model, text rows, seed and label
-  draws), or built by `convert` itself into the work directory when not given. TEST-ONLY (A1 regressions,
-  tests/legacy_convert.py, not a converter option): `hout_legacy` = an earlier run's
-  directory without manifest (old layouts: dense {name: H} per layer file, or MoE rounding's expert blocks); the
-  sha256 of every file read is recorded.
+- text: ``--text DIR`` = packed calibration directory (``tokens.pt`` int64 ``[rows, S]`` + ``manifest.json``),
+  verified strictly in-package (model config / tokenizer / chat-template sha256, ids sha256, guards,
+  reserved sets refused).
+- coverage pool (MoE): ``--coverage DIR | auto | none`` = coverage pool directory (``role=coverage_pool``,
+  ``main_text_id`` must equal the text's id), ``auto`` (extra rows beyond ``calib_n``), or ``none``.
+- output statistics: ``--hout DIR`` = ``fitq.convert.hout`` output (manifest checked against model, text rows,
+  and seed), or built by ``driver`` into the work directory when not given.
 """
 from __future__ import annotations
 
@@ -23,7 +18,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import os
-import sys
 from pathlib import Path
 
 import torch
@@ -112,20 +106,6 @@ def _verify_sampletext_dir(d: Path, model_dir: str, *, role: str = "text") -> di
     return man
 
 
-def _checker(root: Path | None):
-    if root is not None:
-        from fitq.convert.runtime.version import check_sampletext
-        check_sampletext(root)   # a deployed converter: only the sampletext of its own commit
-        if str(root) not in sys.path:
-            sys.path.insert(0, str(root))
-        try:
-            from fitq.text.corpus.check import check
-            return check
-        except ImportError:
-            pass
-    return lambda d, model_dir, role="text": _verify_sampletext_dir(Path(d), str(model_dir), role=role)
-
-
 def openings_rule(d: Path, man: dict) -> None:
     """Thought-opening calibration prefixes are only allowed in texts without model own-answers."""
     if not man.get("openings"):
@@ -142,13 +122,12 @@ def openings_rule(d: Path, man: dict) -> None:
                          f"only with texts without own answers")
 
 
-def load_text(text_dir: str | None, legacy: str | None, model_dir: str, sampletext_root: Path,
-              row_len: int | None = None) -> tuple[torch.Tensor, dict]:
+def load_text(text_dir: str | None, model_dir: str, *, row_len: int | None = None) -> tuple[torch.Tensor, dict]:
     """(ids int64 [rows, S], text record for the signature). row_len (--row-len N, the plan's calibration row length):
     a text whose rows have another length is REFUSED (a short-row text for a long-row plan, or the reverse)."""
-    ids, rec = _load_text(text_dir, legacy, model_dir, sampletext_root)
+    ids, rec = _load_text(text_dir, model_dir)
     if row_len is not None and int(ids.shape[1]) != int(row_len):
-        raise InputError(f"{text_dir or legacy}: rows of {int(ids.shape[1])} tokens, but the plan says --row-len "
+        raise InputError(f"{text_dir}: rows of {int(ids.shape[1])} tokens, but the plan says --row-len "
                          f"{int(row_len)}: refused (give the text the plan was written for)")
     return ids, rec
 
@@ -169,17 +148,10 @@ def _validate_row_lengths(raw: object, n_rows: int, seq_len: int, src: Path) -> 
     return out
 
 
-def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, sampletext_root: Path) -> tuple[torch.Tensor, dict]:
+def _load_text(text_dir: str | None, model_dir: str) -> tuple[torch.Tensor, dict]:
     """(ids int64 [rows, S], text record for the signature)."""
-    if (text_dir is None) == (legacy is None):
-        raise InputError("give exactly one of --text DIR (corpus-builder text) or --text-legacy FILE (reference runs)")
-    if legacy is not None:
-        p = Path(legacy)
-        ids = torch.load(p, map_location="cpu")
-        if not (isinstance(ids, torch.Tensor) and ids.dtype == torch.int64 and ids.dim() == 2):
-            raise InputError(f"{p}: expected an int64 [rows, S] token tensor")
-        return ids.contiguous(), {"kind": "legacy", "file_sha256": file_sha256(p), "ids_sha256": ids_sha256(ids),
-                                  "rows": int(ids.shape[0]), "seq_len": int(ids.shape[1])}
+    if text_dir is None:
+        raise InputError("--text DIR is required (tokenized calibration directory with tokens.pt + manifest.json)")
     d = Path(text_dir)
     mp = d / "manifest.json"
     if mp.is_file():
@@ -256,8 +228,7 @@ def _load_text(text_dir: str | None, legacy: str | None, model_dir: str, samplet
                         raise InputError(f"{d}: valid_mask_long.pt does not match its manifest")
                     trec["long_valid_mask_sha256"] = got_lvm_sha
             return ids.contiguous(), trec
-    check = _checker(sampletext_root)
-    man = check(str(d), str(model_dir))
+    man = _verify_sampletext_dir(d, str(model_dir))
     openings_rule(d, man)
     ids = torch.load(d / "tokens.pt", map_location="cpu")
     if ids_sha256(ids) != man["files"]["tokens.pt"]["ids_sha256"]:
@@ -361,8 +332,7 @@ def load_long_text(
     return long_ids.contiguous(), long_vm
 
 
-def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: int, model_dir: str,
-                  sampletext_root: Path) -> tuple[torch.Tensor, dict]:
+def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: int, model_dir: str) -> tuple[torch.Tensor, dict]:
     """(pool ids [P, S], record). 'auto': scan extra rows beyond calib_n from the calibration text (D2)."""
     if cov is None:
         raise InputError("MoE model: give --coverage DIR | auto | none")
@@ -371,14 +341,8 @@ def load_coverage(cov: str | None, text: dict, ids_all: torch.Tensor, calib_n: i
     if cov == "auto":
         pool = ids_all[calib_n:].contiguous()
         return pool, {"kind": "auto", "rows": int(pool.shape[0]), "ids_sha256": ids_sha256(pool)}
-    if cov == "legacy-tail":
-        if text["kind"] != "legacy":
-            raise InputError("--coverage legacy-tail requires --text-legacy")
-        pool = ids_all[calib_n:]
-        return pool, {"kind": "legacy-tail", "rows": int(pool.shape[0]), "ids_sha256": ids_sha256(pool)}
-    check = _checker(sampletext_root)
     d = Path(cov)
-    man = check(str(d), str(model_dir), role="coverage_pool")
+    man = _verify_sampletext_dir(d, str(model_dir), role="coverage_pool")
     if man.get("main_text_id") is not None and man.get("main_text_id") != text.get("text_id"):
         raise InputError(f"{d}: coverage pool belongs to text {man.get('main_text_id')}, not {text.get('text_id')}")
     pool = torch.load(d / "tokens.pt", map_location="cpu", weights_only=True)
@@ -430,11 +394,10 @@ class HoutSource:
                     if have_v != want_v:
                         raise InputError(f"{self.root}: output statistics were made for {k}={self.manifest.get(k)!r}, "
                                          f"this conversion needs {v!r}")
-                # label draws per position: a single-draw directory and expectation record none (absent = 1)
-                have, want = self.manifest.get("labels_k", 1), expect.get("labels_k", 1)
-                if have != want:
+                have = self.manifest.get("labels_k", 1)
+                if have != 1:
                     raise InputError(f"{self.root}: output statistics were made with {have} label draw(s) per "
-                                     f"position, this conversion needs {want} (--hout-labels)")
+                                     f"position, this conversion requires 1-draw Fisher statistics")
 
     def note(self, l: int, *, prior_files_read: dict[str, str] | None = None, allow_pruned: bool = False) -> None:
         """layer l's statistics file recorded as read (sha256 checked against the manifest) without loading it: a

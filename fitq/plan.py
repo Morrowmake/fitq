@@ -133,8 +133,6 @@ def add_targeting_arguments(
                             "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
-    g_adv.add_argument("--sensitivity-mode", choices=list(SENSITIVITY_MODES), default=DEFAULT_SENSITIVITY_MODE,
-                       help="Sensitivity probe mode for --quality max: 2pt-fp32 (default) or 1pt-legacy")
     g_adv.add_argument("--probe-pair", choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
                        default=DEFAULT_PROBE_PAIR, action=_ExplicitProbePairAction,
                        help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR} on 1.0, budget-matched on 2.0-dev)")
