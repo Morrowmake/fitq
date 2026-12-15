@@ -396,6 +396,7 @@ class _Job:
         self.ar = torch.arange(tr, device=W.device) if need_ar else None
         self.ar_R = torch.arange(self.R, device=W.device) if need_ar else None
         self.states = None
+        self._upd_buf: torch.Tensor | None = None
 
     def _blk_bmm_groups(self, a_indices: list[int], g_indices: list[int], ng: int, G: int) -> torch.Tensor:
         """Compute [len(a_indices), tr, G] block-diagonal Uo @ Gm for scale-group fits using only <= blk rows per tile."""
@@ -651,8 +652,31 @@ class _Job:
         err = diff if (diff is not None and X.is_contiguous()) else (X - Qt)
         E = torch.bmm(torch.bmm(self.Uobinv_T[a_sl], err), self.Uibinv_rev[c_rev_sl])  # [T, tr, d]
         n_lo = c_min * self.d
-        upd = torch.bmm(E, self.Ui3_rev[c_rev_sl, :, n_lo:])  # [T, tr, n - n_lo] (zero-copy view!)
-        self.Gm.view(self.R, self.tr, self.n)[a_sl, :, n_lo:] += upd
+        Gm_v = self.Gm.view(self.R, self.tr, self.n)
+        if _ENABLE_TRI_FINISH and T >= 64 and (self.n - n_lo) >= 2048:
+            # Upper-triangular Ui3_rev[c, :, :c*d] == 0: split wavefront into P sub-chunks with tighter n_lo_k.
+            # Keeps K=16 and col-major inner strides (1, d) unchanged -> 0-bit identical to unchunked bmm.
+            P = 16 if T >= 256 else (8 if T >= 128 else 4)
+            max_chunk_t = (T + P - 1) // P
+            if self._upd_buf is None or self._upd_buf.shape[0] < max_chunk_t:
+                self._upd_buf = torch.empty((max_chunk_t, self.tr, self.n), dtype=self.W.dtype, device=self.W.device)
+            c_rev0 = self.C - 1 - c_hi
+            for k in range(P):
+                t0 = (T * k) // P
+                t1 = (T * (k + 1)) // P
+                if t0 >= t1:
+                    continue
+                n_lo_k = (c_hi - (t1 - 1)) * self.d
+                out_k = self._upd_buf[: t1 - t0, :, : self.n - n_lo_k]
+                torch.bmm(E[t0:t1], self.Ui3_rev[c_rev0 + t0 : c_rev0 + t1, :, n_lo_k:], out=out_k)
+                Gm_v[a0 + t0 : a0 + t1, :, n_lo_k:].add_(out_k)
+        else:
+            upd = torch.bmm(E, self.Ui3_rev[c_rev_sl, :, n_lo:])  # [T, tr, n - n_lo] (zero-copy view!)
+            Gm_v[a_sl, :, n_lo:] += upd
+
+
+_ENABLE_TRI_FINISH = True
+_ENABLE_BATCHED_2S = True
 
 
 # Lockstep groups of one two-sided round: 1 (default) keeps the full batch together on one CUDA stream so
@@ -667,6 +691,11 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
     """wavefronts of `jobs` in lockstep: wavefront s of every matrix quantised in one call of jobs[0]'s quantiser"""
     from fitq.convert.enc import pmvit
     from fitq.convert.trellis import AsyncAmpGuard, _TileTrellisQuantizer
+    from fitq.convert.twosided_batched import can_batch_twosided_jobs, run_batched_lockstep
+
+    if _ENABLE_BATCHED_2S and can_batch_twosided_jobs(jobs):
+        run_batched_lockstep(jobs, tr, in_pipelined=in_pipelined)
+        return
 
     q0 = jobs[0].q
     d = jobs[0].d
@@ -1120,13 +1149,16 @@ class _Capture:
         self.states = None
         self.u8 = None
         orig = q.quantize
+        self._orig_quantize = orig
 
         def quantize(Wb, b0):
             out = orig(Wb, b0)
             self.record(Wb, b0)
             return out
 
+        quantize._fitq_capture_wrap = orig
         q.quantize = quantize
+        q._capture = self
 
     def record(self, Wb, b0):
         q, m, n = self.q, self.m, self.n
@@ -1405,6 +1437,7 @@ def _round_storage_order(items: list[Item], damp: float, lazy: int, log) -> dict
                         cap_of[id(q)].record(wb, col)
                     return outs
 
+                quantize_many._fitq_default_capture = cap_of
                 Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
             dt = time.time() - t0
             ntot = sum(j[0].numel() for j in jobs)

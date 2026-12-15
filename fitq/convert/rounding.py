@@ -616,6 +616,10 @@ def ldlq(
     apply error feedback directly on ``W`` without allocating an extra ``[out, in]`` FP32 clone.
     """
     from fitq.convert.enc import pmvit
+    from fitq.convert.rounding_fast import can_use_plain_triton, ldlq_plain_triton
+
+    if can_use_plain_triton(W, q, lazy):
+        return ldlq_plain_triton(W, H, q, damp, lazy, what, precomputed=precomputed, inplace=inplace)
 
     with pmvit.deferred_status(every=32, allow_split_microbatch=True):
         steps = _ldlq_steps(W, H, q, damp, lazy, what, precomputed=precomputed, inplace=inplace)
@@ -675,6 +679,7 @@ def ldlq_multi(
     sequence, so every matrix gets the blocks `ldlq` alone gives it). Each matrix's arithmetic is `ldlq`'s, in the same
     order. jobs: list of (W, H, q, what). Returns the dequantised weights in job order."""
     from fitq.convert.enc import pmvit
+    from fitq.convert.rounding_fast import can_batch_onesided_jobs, ldlq_multi_batched
 
     if isinstance(inplace, bool):
         inplace_flags = [inplace] * len(jobs)
@@ -683,6 +688,11 @@ def ldlq_multi(
         if len(inplace_flags) != len(jobs):
             raise ValueError(f"ldlq_multi: inplace length {len(inplace_flags)} != jobs length {len(jobs)}")
     pre_by_key = _batch_precompute_ldlq_multi(jobs, damp)
+
+    if can_batch_onesided_jobs(jobs, quantize_many, lazy):
+        batched_res = ldlq_multi_batched(jobs, quantize_many, pre_by_key, damp, lazy, inplace_flags)
+        if batched_res is not None:
+            return batched_res
 
     with pmvit.deferred_status(every=32, allow_split_microbatch=True):
         steps = [
@@ -782,12 +792,16 @@ def _ldlq_steps(
     B = _lazy_size(n_in, d, G, lazy)
     Q = torch.empty_like(W_work)
     use_fused_q = bool(getattr(q, "_supports_ldlq_fused", False) and d == 16 and W_work.is_cuda)
+    W1_buf = torch.empty((n_out, B), dtype=W_work.dtype, device=W_work.device)
+    E1_buf = torch.empty((n_out, B), dtype=W_work.dtype, device=W_work.device) if B < n_in else None
     for i1 in range(0, n_in, B):
         i2 = min(i1 + B, n_in)
+        bw = i2 - i1
         if i1 % G == 0 and G > B:
             q.fit_group(W_work[:, i1:i1 + G], i1)  # all earlier feedback already applied to W_work[:, i1:]
-        W1 = W_work[:, i1:i2].clone()
-        E1 = torch.empty_like(W1) if i2 < n_in else None
+        W1 = W1_buf[:, :bw]
+        W1.copy_(W_work[:, i1:i2])
+        E1 = E1_buf[:, :bw] if (E1_buf is not None and i2 < n_in) else None
         U1 = U[i1:i2, i1:i2]
         for j in range(0, i2 - i1, d):
             col = i1 + j

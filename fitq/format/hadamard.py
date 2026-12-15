@@ -237,23 +237,41 @@ class RHT:
         else:
             g = torch.Generator().manual_seed(seed)
             self.signs = (torch.randint(0, 2, (n,), generator=g) * 2 - 1).to(device=device, dtype=torch.float32)
+        self._signs_cache: dict = {}
 
     def to(self, device):
         self.signs = self.signs.to(device)
+        self._signs_cache.clear()
         return self
 
+    def _signs_for(self, x: torch.Tensor) -> torch.Tensor:
+        if self.signs.dtype == x.dtype and self.signs.device == x.device:
+            return self.signs
+        key = (x.device, x.dtype)
+        s = self._signs_cache.get(key)
+        if s is None:
+            s = self.signs.to(device=x.device, dtype=x.dtype)
+            self._signs_cache[key] = s
+        return s
+
     def _had(self, x: torch.Tensor) -> torch.Tensor:
+        if self.b == 1:
+            return x
         shp = x.shape
         h = hadamard_matrix(self.b, x.device, x.dtype)
         return (x.reshape(*shp[:-1], self.n // self.b, self.b) @ h).reshape(shp)
 
     def fwd(self, x: torch.Tensor) -> torch.Tensor:
         """U x along the last dim."""
-        return self._had(x * self.signs.to(x.dtype))
+        if self.b == 1:
+            return x
+        return self._had(x * self._signs_for(x))
 
     def inv(self, y: torch.Tensor) -> torch.Tensor:
         """U^T y along the last dim."""
-        return self._had(y) * self.signs.to(y.dtype)
+        if self.b == 1:
+            return y
+        return self._had(y) * self._signs_for(y)
 
 
 # Weight / Hessian rotations are done in fp64 (exact to ~1e-16; FP64 is full rate on GA100) so that a
@@ -309,6 +327,7 @@ def _from_signs(cls, neg: torch.Tensor, block: int, device="cpu") -> "RHT":
     assert block > 0 and block & (block - 1) == 0 and self.n % block == 0, (self.n, block)
     self.b = int(block)
     self.signs = (1.0 - 2.0 * neg.to(torch.float32)).to(device)
+    self._signs_cache = {}
     return self
 
 

@@ -124,11 +124,24 @@ class Plain8Quantizer(Quantizer):
             return (Q, s_init) if s_init is not None else Q
         Wf = W.float()
         Hf = H.to(device=W.device, dtype=torch.float32)
-        Hf = 0.5 * (Hf + Hf.T)
+        Hf = (Hf + Hf.T).mul_(0.5)
         q = self._u8.to(device=W.device, dtype=torch.float32) - self.z
         qH = q @ Hf
-        num = (qH.double() * Wf.double()).sum(dim=1, keepdim=True)
-        den = (qH.double() * q.double()).sum(dim=1, keepdim=True)
+        M_h = int(W.shape[0])
+        sub = 1024
+        if M_h <= sub:
+            qH64 = qH.double()
+            num = (qH64 * Wf.double()).sum(dim=1, keepdim=True)
+            den = (qH64 * q.double()).sum(dim=1, keepdim=True)
+            del qH64
+        else:
+            num = torch.empty((M_h, 1), dtype=torch.float64, device=W.device)
+            den = torch.empty((M_h, 1), dtype=torch.float64, device=W.device)
+            for r0 in range(0, M_h, sub):
+                r1 = min(r0 + sub, M_h)
+                qh64 = qH[r0:r1].double()
+                num[r0:r1] = (qh64 * Wf[r0:r1].double()).sum(dim=1, keepdim=True)
+                den[r0:r1] = (qh64 * q[r0:r1].double()).sum(dim=1, keepdim=True)
         s_src = self.s if s_init is None else s_init
         s_old = s_src.to(device=W.device, dtype=torch.float32)
         valid = (den > 0) & (num > 0)
@@ -147,26 +160,50 @@ class Plain8Quantizer(Quantizer):
         delta_mse = (s_cand64 - s_old64) * ((s_cand64 + s_old64) * den - 2.0 * num)
         s_refit = torch.where(ok & (delta_mse <= 0.0), s_cand, s_old)
         Q_new = s_refit * q
-        if H_out is not None and int(W.shape[0]) <= 16384:
-            M_h = int(W.shape[0])
+        if H_out is not None and M_h <= 16384:
             Ho32 = H_out.to(device=W.device, dtype=torch.float32)
-            D_old = Q.to(device=W.device, dtype=torch.float32) - Wf
-            D_new = Q_new - Wf
-            e_old = e_new = None
+            Q_old32 = Q.to(device=W.device, dtype=torch.float32)
+            D_sum = Q_old32 - Wf
+            D_sum.add_(Q_new).sub_(Wf)
+            ds = (s_refit - s_old).reshape(M_h, 1)
+            dQH = qH * ds
+            Ho_Dsum = None
             if Ho32.ndim == 2 and tuple(Ho32.shape) == (M_h, M_h):
-                Ho32 = 0.5 * (Ho32 + Ho32.T)
-                e_old = float(((Ho32 @ D_old).double() * (D_old @ Hf).double()).sum().item())
-                e_new = float(((Ho32 @ D_new).double() * (D_new @ Hf).double()).sum().item())
+                Ho32 = (Ho32 + Ho32.T).mul_(0.5)
+                Ho_Dsum = Ho32 @ D_sum
             elif Ho32.ndim == 3 and Ho32.shape[1] == Ho32.shape[2] and Ho32.shape[0] * Ho32.shape[1] == M_h:
                 nb_o, bs_o, _ = Ho32.shape
-                Ho32 = 0.5 * (Ho32 + Ho32.mT)
-                hd_old = torch.bmm(Ho32, D_old.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
-                hd_new = torch.bmm(Ho32, D_new.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
-                e_old = float((hd_old.double() * (D_old @ Hf).double()).sum().item())
-                e_new = float((hd_new.double() * (D_new @ Hf).double()).sum().item())
-            if e_old is not None and not (e_new <= e_old and e_new == e_new):
-                s_refit = s_old
-                Q_new = Q.to(device=W.device, dtype=torch.float32)
+                Ho32 = (Ho32 + Ho32.mT).mul_(0.5)
+                Ho_Dsum = torch.bmm(Ho32, D_sum.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
+            del D_sum
+            if Ho_Dsum is not None:
+                acc = torch.zeros((), dtype=torch.float64, device=W.device)
+                abs_acc = torch.zeros((), dtype=torch.float64, device=W.device)
+                for r0 in range(0, M_h, sub):
+                    r1 = min(r0 + sub, M_h)
+                    prod64 = Ho_Dsum[r0:r1].double() * dQH[r0:r1].double()
+                    acc.add_(prod64.sum())
+                    abs_acc.add_(prod64.abs().sum())
+                del Ho_Dsum, dQH
+                delta_2s, abs_2s = torch.stack([acc, abs_acc]).tolist()
+                if delta_2s == delta_2s and abs_2s > 0.0 and abs(delta_2s) <= 1e-5 * abs_2s:
+                    D_old = Q_old32 - Wf
+                    D_new = Q_new - Wf
+                    if Ho32.ndim == 2:
+                        e_old = float(((Ho32 @ D_old).double() * (D_old @ Hf).double()).sum().item())
+                        e_new = float(((Ho32 @ D_new).double() * (D_new @ Hf).double()).sum().item())
+                    else:
+                        nb_o, bs_o, _ = Ho32.shape
+                        hd_old = torch.bmm(Ho32, D_old.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
+                        hd_new = torch.bmm(Ho32, D_new.reshape(nb_o, bs_o, -1)).reshape(M_h, -1)
+                        e_old = float((hd_old.double() * (D_old @ Hf).double()).sum().item())
+                        e_new = float((hd_new.double() * (D_new @ Hf).double()).sum().item())
+                    keep_refit = bool(e_new <= e_old and e_new == e_new)
+                else:
+                    keep_refit = bool(delta_2s <= 0.0 and delta_2s == delta_2s)
+                if not keep_refit:
+                    s_refit = s_old
+                    Q_new = Q_old32
         if s_init is None:
             self.s = s_refit
             return Q_new
