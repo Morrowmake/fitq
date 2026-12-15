@@ -37,6 +37,37 @@ def _mm32(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     return mm_f32(x, w.T)
 
 
+def _resolve_projection_valid_mask(
+    valid_mask: torch.Tensor | None,
+    x: torch.Tensor,
+    X: torch.Tensor,
+    *,
+    caller: str,
+    name: str,
+) -> torch.Tensor | None:
+    """Align a token-level ``valid_mask`` with a linear input ``x`` (exact, repeated, or sequence-compressed)."""
+    if valid_mask is None:
+        return None
+    vm = valid_mask.reshape(-1).to(dtype=torch.bool)
+    if vm.numel() == X.shape[0]:
+        return vm
+    k = X.shape[0] // max(vm.numel(), 1)
+    if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
+        return vm.repeat_interleave(k)
+    # Sequence-compressed projections (e.g. DeepSeek-V4.1 indexer wk with stride-r pooling):
+    # input is [B, S // r, D] while valid_mask has B * S tokens.
+    r = vm.numel() // max(X.shape[0], 1)
+    if (
+        x.dim() >= 3
+        and r > 1
+        and r * X.shape[0] == vm.numel()
+        and x.shape[0] * x.shape[1] == X.shape[0]
+        and (valid_mask.dim() < 2 or valid_mask.shape[0] == x.shape[0])
+    ):
+        return vm.reshape(X.shape[0], r).any(dim=-1)
+    raise RuntimeError(f"{caller}: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+
+
 class HessianHooks:
     """Accumulates E[x x^T] for every distinct linear input of a layer. Linears consuming the same input tensor (q/k/v,
     gate/up, DeltaNet in_proj_*) share one Hessian keyed by the first linear's name ('leader').
@@ -68,15 +99,7 @@ class HessianHooks:
         self.handles = [m.register_forward_hook(self._hook(n)) for n, m in self.lin.items()]
 
     def _resolve_valid_mask(self, x: torch.Tensor, X: torch.Tensor, name: str) -> torch.Tensor | None:
-        if self.valid_mask is None:
-            return None
-        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
-        if vm.numel() == X.shape[0]:
-            return vm
-        k = X.shape[0] // max(vm.numel(), 1)
-        if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
-            return vm.repeat_interleave(k)
-        raise RuntimeError(f"HessianHooks: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+        return _resolve_projection_valid_mask(self.valid_mask, x, X, caller="HessianHooks", name=name)
 
     def _set(self, name: str, lead: str):
         if name in self._call or (name in self.leader and self.leader[name] != lead):
@@ -260,14 +283,8 @@ class UpstreamTap:
         def f(mod, inp):
             x = inp[0]
             X = x.reshape(-1, x.shape[-1])
-            if self.valid_mask is not None:
-                vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
-                if vm.numel() != X.shape[0]:
-                    k = X.shape[0] // max(vm.numel(), 1)
-                    if x.dim() >= 3 and x.shape[0] * x.shape[1] == vm.numel() and k * vm.numel() == X.shape[0]:
-                        vm = vm.repeat_interleave(k)
-                    else:
-                        raise RuntimeError(f"UpstreamTap: {name}: input {tuple(x.shape)}, {vm.numel()} valid_mask tokens")
+            vm = _resolve_projection_valid_mask(self.valid_mask, x, X, caller="UpstreamTap", name=name)
+            if vm is not None:
                 X = X[vm.to(X.device)]
             if self._state == _TapState.PASS_X:
                 if name in self.X:

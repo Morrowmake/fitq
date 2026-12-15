@@ -14,7 +14,14 @@ from fitq.convert.runner import free_vram_bytes as _free_vram_bytes
 
 def release_layer_mod(arch, layer_mod) -> None:
     """Break bound-method reference cycles on routed experts so ``del layer_mod`` releases VRAM immediately."""
-    if layer_mod is None or not hasattr(arch, "experts"):
+    if layer_mod is None:
+        return
+    if hasattr(layer_mod, "_fitq_sens_packed_meta"):
+        try:
+            delattr(layer_mod, "_fitq_sens_packed_meta")
+        except Exception:
+            pass
+    if not hasattr(arch, "experts"):
         return
     try:
         ex = arch.experts(layer_mod)
@@ -93,10 +100,20 @@ class AsyncLayerBuildPrefetcher:
     Automatically degrades to synchronous ``fast_build_layer`` / ``LayerPrefetcher`` on CPU, looped models, or tight VRAM.
     """
 
-    def __init__(self, base, arch, dev: torch.device, *, is_looped: bool = False, min_free_gib: float = 12.0):
+    def __init__(
+        self,
+        base,
+        arch,
+        dev: torch.device,
+        *,
+        is_looped: bool = False,
+        min_free_gib: float = 12.0,
+        on_build: Callable[[Any], None] | None = None,
+    ):
         self._base = base
         self.arch = arch
         self._dev = dev
+        self._on_build = on_build
         self._min_free_bytes = int(min_free_gib * (1 << 30))
         self._async_ok = bool(
             not is_looped
@@ -162,6 +179,8 @@ class AsyncLayerBuildPrefetcher:
                 del raw
             else:
                 mod = self._base.build(l, None if self._async_ok else next_l)
+        if self._on_build is not None:
+            self._on_build(mod)
         if next_l is not None and self._async_ok:
             if self._can_prefetch_build():
                 assert self._pool is not None

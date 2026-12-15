@@ -14,8 +14,12 @@ Usage:
 """
 from __future__ import annotations
 
+import os
 import runpy
 import sys
+
+# Ensure NumPy MADV_HUGEPAGE is disabled by default before any subcommand imports numpy (#48).
+os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
 
 
 def _dispatch_module(modname: str, argv: list[str]) -> int:

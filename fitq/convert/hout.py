@@ -1921,6 +1921,8 @@ def _main_impl(argv=None) -> int:
                      offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
                      expert_source=a.expert_source)
     arch.offload_log = log
+    # --experts off: no expert H_out capture in this run, so no expert tap/stats buffers to reserve in _plan_layer_offload.
+    arch.expert_taps_alloc = (a.experts != "off")
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}{f', {a.hout_labels} label draws' if a.hout_labels > 1 else ''}"
         f"{f', kl_mask={kl_src}' if kl_mask is not None else ''}"

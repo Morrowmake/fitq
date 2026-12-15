@@ -11,6 +11,12 @@ Public entry points:
 """
 from __future__ import annotations
 
+import os
+
+# Avoid NumPy MADV_HUGEPAGE kernel compaction stalls on Linux THP=madvise hosts under cgroup memory caps (#48).
+# Must run before numpy is imported; respects any explicit user setting (e.g. NUMPY_MADVISE_HUGEPAGE=1).
+os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+
 __version__ = "1.0.5"
 
 

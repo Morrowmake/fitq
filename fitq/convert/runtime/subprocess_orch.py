@@ -185,6 +185,7 @@ def compute_row_ranges(total_rows: int, n_shards: int) -> list[tuple[int, int]]:
 def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """Build a clean child-process environment preserving repo PYTHONPATH and merging ``extra_env``."""
     env = dict(os.environ)
+    env.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
     pp = [str(_PKG_ROOT)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(_PKG_ROOT)]
     env["PYTHONPATH"] = os.pathsep.join(pp)
     if extra_env:

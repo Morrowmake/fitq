@@ -23,6 +23,8 @@ from __future__ import annotations
 
 import threading
 from dataclasses import dataclass
+from typing import Callable
+import warnings
 
 import numpy as np
 import torch
@@ -37,6 +39,28 @@ MAX_CHUNK_ELEMS = 256 << 20  # cap temporary FP32 chunk buffer (~1 GiB) for 1T-c
 
 _LUT_LOCK = threading.Lock()
 _LUT_CACHE: dict[torch.device, dict[str, torch.Tensor]] = {}
+_FILEBACKED_BLOCK_SOURCE: bool = False
+_FILEBACKED_ON_RESULT: Callable[[bool], None] | None = None
+
+
+def set_filebacked_block_source(
+    enabled: bool,
+    on_result: Callable[[bool], None] | None = None,
+) -> tuple[bool, Callable[[bool], None] | None]:
+    """Toggle file-backed ``np.memmap`` retention in ``PackedBlockFP.from_block_source``; returns prior state."""
+    global _FILEBACKED_BLOCK_SOURCE, _FILEBACKED_ON_RESULT
+    prev = (_FILEBACKED_BLOCK_SOURCE, _FILEBACKED_ON_RESULT)
+    _FILEBACKED_BLOCK_SOURCE = bool(enabled)
+    _FILEBACKED_ON_RESULT = on_result
+    return prev
+
+
+def _from_numpy_ro(a: np.ndarray) -> torch.Tensor:
+    if a.flags.writeable:
+        return torch.from_numpy(a)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message="The given NumPy array is not writable", category=UserWarning)
+        return torch.from_numpy(a)
 
 
 def _canonical_kind(kind: str) -> str:
@@ -77,7 +101,7 @@ def _as_u8_tensor(arr, dev: torch.device) -> torch.Tensor:
         t = arr.contiguous().view(torch.uint8)
         return t.to(device=dev, non_blocking=non_blocking)
     a = np.ascontiguousarray(arr).view(np.uint8)
-    return torch.from_numpy(a).to(device=dev, non_blocking=non_blocking)
+    return _from_numpy_ro(a).to(device=dev, non_blocking=non_blocking)
 
 
 def _as_scale_f32_tensor(arr, scale_dtype: str, dev: torch.device) -> torch.Tensor:
@@ -89,9 +113,9 @@ def _as_scale_f32_tensor(arr, scale_dtype: str, dev: torch.device) -> torch.Tens
         return t.to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
     a = np.ascontiguousarray(arr)
     if scale_dtype == "BF16":
-        t = torch.from_numpy(a.view(np.uint16)).view(torch.bfloat16)
+        t = _from_numpy_ro(a.view(np.uint16)).view(torch.bfloat16)
         return t.to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
-    return torch.from_numpy(a).to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
+    return _from_numpy_ro(a).to(device=dev, dtype=torch.float32, non_blocking=non_blocking)
 
 
 def _validate_fp8_elem(kind: str, elem: str | None) -> str:
@@ -520,8 +544,26 @@ class PackedBlockFP:
             raise BlockFPError(f"{src.name}: source format {src.kind!r} is not supported by PackedBlockFP")
         k = _canonical_kind(src.kind)
         sk = src.scale_name or (src.name + ("_scale_inv" if k in ("fp8_f32", "fp8_e8m0_2d") else "_scale"))
-        d = np.array(src._mm(src.name), order="C")
-        s = np.array(src._mm(sk), order="C")
+        md = src._mm(src.name)
+        ms = src._mm(sk)
+        if _FILEBACKED_BLOCK_SOURCE:
+            if (
+                isinstance(md, np.memmap)
+                and isinstance(ms, np.memmap)
+                and bool(md.flags["C_CONTIGUOUS"])
+                and bool(ms.flags["C_CONTIGUOUS"])
+            ):
+                d, s = md, ms
+                if _FILEBACKED_ON_RESULT is not None:
+                    _FILEBACKED_ON_RESULT(True)
+            else:
+                d = np.array(md, order="C")
+                s = np.array(ms, order="C")
+                if _FILEBACKED_ON_RESULT is not None:
+                    _FILEBACKED_ON_RESULT(False)
+        else:
+            d = np.array(md, order="C")
+            s = np.array(ms, order="C")
         sd = str(src.raw[sk]["dtype"])
         if k == "nvfp4":
             ts = float(src.scales[0]) if src.experts is None else np.asarray(src.scales, dtype=np.float32)

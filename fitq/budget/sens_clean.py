@@ -407,17 +407,34 @@ def _qcache_reserve_gib(dev: torch.device | None = None) -> float:
     return _runner.proportional_vram_reserve_gib(dev, max_gib=6.0, frac=0.15)
 
 
-def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[torch.Tensor]:
+def _save_params(params: list[torch.nn.Parameter], dev: torch.device) -> list[Any]:
+    from fitq.budget.sens_expert_src import _expert_mode, _expert_saved_for_tensor, _expert_stat
+
     tot_b = sum(int(p.numel()) * int(p.element_size()) for p in params)
     # Require >= 2x tensor bytes + proportional headroom (capped at 8 GiB) so _rotated_standin_3d + forward never OOM on 512-expert layers.
     res_gib = _runner.proportional_vram_reserve_gib(dev, max_gib=8.0, frac=0.15)
-    if dev.type == "cuda" and (2 * tot_b) <= _runner.vram_budget_bytes(dev, reserve_gib=res_gib):
+    fits = dev.type == "cuda" and (2 * tot_b) <= _runner.vram_budget_bytes(dev, reserve_gib=res_gib)
+    mode = _expert_mode()
+    if mode == "force" or (mode == "auto" and not fits):
+        out: list[Any] = []
+        for p in params:
+            h = _expert_saved_for_tensor(p.data)
+            if h is not None:
+                _expert_stat("save_handle")
+            out.append(h if h is not None else (p.data.detach().clone() if fits else p.data.detach().cpu().clone()))
+        return out
+    if fits:
         return [p.data.detach().clone() for p in params]
     return [p.data.detach().cpu().clone() for p in params]
 
 
-def _restore_params(params: list[torch.nn.Parameter], saved: list[torch.Tensor], dev: torch.device) -> None:
+def _restore_params(params: list[torch.nn.Parameter], saved: list[Any], dev: torch.device) -> None:
+    from fitq.budget.sens_expert_src import _SourceSaved
+
     for p, orig in zip(params, saved):
+        if isinstance(orig, _SourceSaved):
+            orig.restore_into(p.data)
+            continue
         p.data.copy_(orig if orig.device == p.device else orig.to(p.device))
 
 

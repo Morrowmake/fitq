@@ -118,7 +118,17 @@ from fitq.budget.probe_math import (
     width_mse_map,
     width_order_for,
 )
+from fitq.budget.probe_math import _rotated_standin_3d_multi
 from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER, preset_role_ratio
+from fitq.budget.sens_expert_src import (
+    _expert_mode,
+    _expert_saved_for_tensor,
+    _expert_stat,
+    _qcache_copy_into,
+    _qcache_put,
+    _sens_expert_source_mode,
+    start_expert_source_session as _start_expert_source_session,
+)
 from fitq.budget.sens_fast import (
     AsyncCleanWriter,
     AsyncLayerBuildPrefetcher,
@@ -316,12 +326,14 @@ def run_auto_sensitivity(
 
     from fitq.convert.arch import load_arch
     arch = own_read_pool = prefetcher = clean_writer = spill_dir = hist_dir = hist_store = clean_reader = origin_hist = None
+    _expert_src_cleanup = None
     _shm_cm = guard_fitq_shm_cache(cache_path, kind="clean", reap=(shard is None and clean_shard is None and route_only_slice is None))
     _shm_cm.__enter__()
     try:
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
                          expert_source=expert_source)
+        _exp_mode, _on_layer_build, _expert_src_cleanup = _start_expert_source_session(arch, dev)
         if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
             arch.ck.drop_read_cache = True
         if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
@@ -343,7 +355,9 @@ def run_auto_sensitivity(
                 else _proportional_vram_reserve_gib(dev, max_gib=18.0, frac=0.35)
             ),
         )
-        prefetcher = AsyncLayerBuildPrefetcher(_base_prefetcher, arch, dev, is_looped=is_looped)
+        prefetcher = AsyncLayerBuildPrefetcher(
+            _base_prefetcher, arch, dev, is_looped=is_looped, on_build=_on_layer_build,
+        )
         tok_target = (16384 if (fb := _vram_budget_bytes(dev, reserve_gib=4.0)) >= (32 << 30) else (8192 if fb >= (16 << 30) else 4096)) if dev.type == "cuda" else 4096
         row_bs = max(1, min(B, tok_target // max(1, S)))
 
@@ -631,6 +645,17 @@ def run_auto_sensitivity(
 
         def _standin_param(W: torch.Tensor, u: automap.AllocUnit, u_seed: int, idx_p: int, pt: str):
             rim = _unit_rot_in_max(W, u)
+            if _expert_saved_for_tensor(W) is not None:
+                if pt == "legacy":
+                    qm_e, cs_e = None, None
+                else:
+                    _sn_e, qm_e, cs_e = _probe_spec_for_unit(u.role, pt, probe_pair, fmt=fitq_fmt)
+                eff_qm = float(qm_e) if qm_e is not None else float((1 << (int(TRUNK_PROBE_BITS) - 1)) - 1)
+                _expert_stat("standin_" + ("inplace" if _expert_mode() == "force" else "inplace_auto"))
+                return _rotated_standin_3d_multi(
+                    W, [(eff_qm, cs_e)], seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev,
+                    inplace=(True if _expert_mode() == "force" else "auto"),
+                )[0]
             if pt == "legacy":
                 return _rotated_standin_detail(W, bits=TRUNK_PROBE_BITS, seed=u_seed + idx_p * 17, rot_out=True, rot_in_max=rim, compute_dev=dev)
             _sname, qmax, clip_sigma = _probe_spec_for_unit(u.role, pt, probe_pair, fmt=fitq_fmt)
@@ -662,14 +687,19 @@ def run_auto_sensitivity(
                         continue
                     seen_pids.add(pid)
                     qkey = _qcache_key(pid, pt)
-                    if q_cache is not None and (cached_q := q_cache.get(qkey, p.device)) is not None:
+                    if q_cache is not None and _expert_saved_for_tensor(p.data) is not None:
+                        if _qcache_copy_into(q_cache, qkey, p.data):
+                            _expert_stat("qcache_copy_into")
+                            continue
+                    elif q_cache is not None and (cached_q := q_cache.get(qkey, p.device)) is not None:
                         p.data.copy_(cached_q)
                         del cached_q
                         continue
                     q_w, _e, _n, _pe = _standin_param(p.data, u, u_seed, idx_p, pt)
-                    p.data.copy_(q_w)
+                    if q_w is not p.data:
+                        p.data.copy_(q_w)
                     if store_in_qcache and q_cache is not None:
-                        q_cache.put(qkey, q_w, first_wins=True)
+                        _qcache_put(q_cache, qkey, q_w)
                     del q_w
 
         def _probe_layer(
@@ -786,7 +816,11 @@ def run_auto_sensitivity(
                                 if is_last_keep:
                                     already_q_pids.add(pid)
                                 del cached_hi
-                            elif is_2pt and pt == "lo" and ("hi" in active_pts) and _standin_pair_enabled() and q_cache is not None and q_cache.can_fit_in_mem_or_vram(p.data):
+                            elif (
+                                is_2pt and pt == "lo" and ("hi" in active_pts) and _standin_pair_enabled()
+                                and q_cache is not None and q_cache.can_fit_in_mem_or_vram(p.data)
+                                and not (_expert_mode() == "force" and _expert_saved_for_tensor(p.data) is not None)
+                            ):
                                 (q_w, err_sq, norm_sq, per_exp_err), (q_hi, e_hi, n_hi, pe_hi) = _standin_param_pair(p.data, u, u_seed, idx_p)
                                 p.data.copy_(q_w)
                                 if not is_last_keep and pt_need_whole:
@@ -800,9 +834,10 @@ def run_auto_sensitivity(
                                 del q_hi
                             else:
                                 q_w, err_sq, norm_sq, per_exp_err = _standin_param(p.data, u, u_seed, idx_p, pt)
-                                p.data.copy_(q_w)
+                                if q_w is not p.data:
+                                    p.data.copy_(q_w)
                                 if q_cache is not None and not is_last_keep and pt_need_whole:
-                                    q_cache.put(_qcache_key(pid, pt), q_w, first_wins=True)
+                                    _qcache_put(q_cache, _qcache_key(pid, pt), q_w)
                                 if is_last_keep:
                                     already_q_pids.add(pid)
                                 del q_w
@@ -1446,6 +1481,8 @@ def run_auto_sensitivity(
             clean_writer.close()
         if prefetcher is not None:
             prefetcher.close()
+        if _expert_src_cleanup is not None:
+            _expert_src_cleanup()
         if hist_store is not None:
             hist_store.close()
         if origin_hist is not None:
