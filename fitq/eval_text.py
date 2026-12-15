@@ -775,7 +775,14 @@ def format_eval_report(r: dict) -> str:
     m = r["metrics"]
     act = str(r.get("activation_route", "a16")).upper()
     a8_n = int(r.get("a8_matrices", 0))
-    act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)" if act == "A8" else f"{act} ({r.get('dtype', 'bf16')})"
+    a8_blk = r.get("a8_block_size")
+    if act == "A8":
+        if a8_blk is not None:
+            act_str = f"{act} (block-{int(a8_blk)}, FORMAT_2_DEV.md, {a8_n:,} rotated matrices)"
+        else:
+            act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)"
+    else:
+        act_str = f"{act} ({r.get('dtype', 'bf16')})"
     score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))
     kl_mask_mode = str(r.get("kl_mask_mode", "off" if score_mode == "all" else "auto"))
     unpacked = bool(r.get("unpacked_single_doc", r.get("text", {}).get("unpacked_single_doc", False)))

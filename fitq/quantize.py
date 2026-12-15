@@ -516,16 +516,21 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     fitq_fmt = str(getattr(a, "format", "1.0") or "1.0").strip()
     if fitq_fmt not in ("1.0", "2.0-dev"):
         raise QuantizeError(f"--format must be '1.0' or '2.0-dev', got {fitq_fmt!r}")
-    starts = int(getattr(a, "starts", 1) or 1)
-    if starts not in (1, 2, 4):
-        raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
-    if starts != 1 and fitq_fmt != "2.0-dev":
-        raise QuantizeError(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
+    raw_starts = getattr(a, "starts", None)
 
     try:
         opts = parse_targeting_options(a)
     except PlanError as e:
         raise QuantizeError(str(e)) from None
+
+    if raw_starts is None:
+        starts = 1 if (fitq_fmt != "2.0-dev" or opts["quality"] == "fast") else 2
+    else:
+        starts = int(raw_starts)
+    if starts not in (1, 2, 4):
+        raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
+    if starts != 1 and fitq_fmt != "2.0-dev":
+        raise QuantizeError(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
 
     valid_tbl = automap.valid_table_modes(fitq_fmt)
     if opts["table"] not in valid_tbl:
@@ -899,7 +904,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 cmd += ["--probe-pair", sens_pair]
             if fitq_fmt != "1.0":
                 cmd += ["--format", fitq_fmt]
-            if starts != 1:
+            if fitq_fmt == "2.0-dev" or starts != 1:
                 cmd += ["--starts", str(starts)]
             if sens_max_tokens_arg != "1024":
                 cmd += ["--max-tokens", sens_max_tokens_arg]
@@ -1015,7 +1020,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
         "--quality-rows", "0", "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
-    if starts != 1:
+    if fitq_fmt == "2.0-dev" or starts != 1:
         conv_argv += ["--starts", str(starts)]
     if opts["embedding"] != "int8row":
         conv_argv += ["--embedding", opts["embedding"]]
@@ -1128,7 +1133,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
-        **({"starts": starts} if starts != 1 else {}),
+        **({"starts": starts} if (fitq_fmt == "2.0-dev" or starts != 1) else {}),
         "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
@@ -1261,8 +1266,9 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
                        help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 "
                             "codebooks, FP32 linear row scales, and explicit meta.required_features)")
-    g_adv.add_argument("--starts", type=int, default=1, choices=[1, 2, 4],
-                       help="Cyclic tail-biting multi-start count for FITQ 2.0-dev codes (default: 1; 2 or 4 = multi-start)")
+    g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
+                       help="Cyclic tail-biting multi-start count for FITQ 2.0-dev codes "
+                            "(default: 2 on 2.0-dev, 1 on 2.0-dev --quality fast and on 1.0; 4 = opt-in max search)")
     g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
     g_adv.add_argument("--device", default="cuda", help="Target device when --gpus is omitted (default: cuda)")
     g_adv.add_argument("--threads", type=int, default=6, help="CPU worker threads (default: 6)")

@@ -59,6 +59,19 @@ w_tilde = ((fp32(q) - fp32(centre)) * fp32(unit)) * fp32(s_row)
 
 ---
 
-## 4. Encoder Options (Non-Format-Breaking)
+## 4. Block-128 Dynamic INT8 Activations (`A8`)
 
-- **Cyclic multi-start (`--starts 1|2|4`):** Runs `starts` phase-aligned cyclic roll starts (`roll0 % 4 == 0`) per tile and stores the minimum-MSE valid tail-biting ring. Container layout, stream format, and decoder math are identical for any `--starts` (while payload bytes reflect the lower-MSE ring).
+FITQ `2.0-dev` replaces FITQ 1.0's whole-token dynamic activation quantization with **block-128 symmetric INT8 quantization** in the input-rotated basis:
+
+- Given rotated activation vector `x_rot = U_in(x)` of width `K`, partition `x_rot` into contiguous blocks of width `b_a8 = min(128, largest_pow2_divisor(K))` (`128` for all standard dimensions `K % 128 == 0`, `K / 128` blocks per token).
+- Each block `j` computes its own FP32 symmetric scale `scale[j] = max(|x_rot[j]|, 1e-8) / 127.0` and quantizes `a[j] = clamp(round(x_rot[j] / scale[j]), -127, 127)`.
+- **Zero extra weight bytes:** Activation scales are computed dynamically at runtime; stored weight records keep pure `±1` Hadamard signs (`rot_in`, `rot_out` explicitly recorded per tensor) with no per-channel input scales (`s_in`).
+- **Exact multi-node TP invariance:** Because every 128-channel block has its own scale and TP-sharded inputs use `rot_in <= 128`, quantized activations and scales are bit-identical across `TP=1, 2, 4, 8` (whenever `128` divides `K / TP`).
+
+Frozen FITQ `1.0` checkpoints (`meta.snapshot = "1.0"`) retain whole-token `A8` (`FORMAT.md §9.2`) for backward compatibility.
+
+---
+
+## 5. Encoder Options (Non-Format-Breaking)
+
+- **Cyclic multi-start (`--starts 1|2|4`):** Runs `starts` phase-aligned cyclic roll starts (`roll0 % 4 == 0`) per tile and stores the minimum-MSE valid tail-biting ring. FITQ `2.0-dev` defaults to `--starts 2` (`--starts 1` under `--quality fast`; `--starts 4` available as an explicit opt-in). Container layout, stream format, and decoder math are identical for any `--starts` (while payload bytes reflect the lower-MSE ring).

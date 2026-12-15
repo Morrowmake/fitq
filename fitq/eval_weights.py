@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 
 from fitq.convert.a8 import (
+    a8_block_size_for as _a8_block_size_for,
     attach_a8_input_hook as _attach_a8_input_hook,
     bind_a8_experts as _bind_a8_experts,
     bind_a8_linear as _bind_a8_linear,
@@ -274,6 +275,7 @@ def _apply_hx_layer(
     tp_spec = getattr(st_obj, "tp_sharding", None)
     eff_sim_tp = max(1, int(sim_tp))
     use_a8 = activation == "a8"
+    a8_block = _a8_block_size_for(getattr(hx, "snapshot", "1.0")) if use_a8 else None
     applied = 0
     a8_bound = 0
     u_dense_cache: dict[tuple[str, int, str], RHT] = {}
@@ -325,7 +327,7 @@ def _apply_hx_layer(
             w_hi = w.to(device=p.device, dtype=p.dtype)
             w_lo = (w.to(device=p.device, dtype=torch.float32) - w_hi.float()).to(torch.bfloat16) if p.dtype == torch.bfloat16 else None
             _assign_param_tensor(p, w_hi)
-            _bind_a8_linear(mod, u_in, w_lo=w_lo, tp_ranks=lin_tp)
+            _bind_a8_linear(mod, u_in, w_lo=w_lo, tp_ranks=lin_tp, block_size=a8_block)
             a8_bound += 1
         else:
             w = hx.weight(tname)
@@ -335,7 +337,7 @@ def _apply_hx_layer(
                 )
             _assign_param_tensor(p, w)
             if u_in is not None and isinstance(mod, nn.Module):
-                _attach_a8_input_hook(mod, u_in, tp_ranks=lin_tp)
+                _attach_a8_input_hook(mod, u_in, tp_ranks=lin_tp, block_size=a8_block)
                 a8_bound += 1
         applied_tnames.add(tname)
         applied += 1
@@ -572,7 +574,7 @@ def _apply_hx_layer(
             shared_u_gu = u_cache[only_key] if only_key is not None else None
             _bind_a8_experts(
                 ex_mod, u_gu_list, u_dn_list, shared_u_gu,
-                gu_lo=gu_lo, dn_lo=dn_lo, dn_tp_ranks=eff_sim_tp,
+                gu_lo=gu_lo, dn_lo=dn_lo, dn_tp_ranks=eff_sim_tp, block_size=a8_block,
             )
 
     return applied, a8_bound

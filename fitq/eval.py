@@ -38,9 +38,11 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq.convert.a8 import (
+    a8_block_size_for as _a8_block_size_for,
     a8_matmul_hilo as _a8_matmul_hilo,
     clear_a8_memo as _clear_a8_memo,
     quantize_activation_a8,
+    rescale_a8_activation as _rescale_a8_activation,
 )
 from fitq.convert.runner import (
     LayerPrefetcher,
@@ -563,6 +565,7 @@ def _score_logit_pair(
     dev: torch.device,
     row_lens: list[int] | None = None,
     cmp_head_u: RHT | None = None,
+    cmp_head_a8_block: int | None = None,
     cmp_final_overrides: list[tuple[nn.Module, str, torch.Tensor]] | None = None,
     return_top1_prob: bool = False,
     flips_out: list[dict[str, Any]] | None = None,
@@ -607,8 +610,8 @@ def _score_logit_pair(
             c1 = min(total_b, c0 + logit_chunk)
             ol = arch.logits(ref_act[c0:c1], ref_head).float()
             if cmp_head_u is not None:
-                a_h, sc_h = quantize_activation_a8(cmp_act[c0:c1], cmp_head_u)
-                ql = arch.logits(a_h * sc_h, cmp_head).float()
+                a_h, sc_h = quantize_activation_a8(cmp_act[c0:c1], cmp_head_u, block_size=cmp_head_a8_block)
+                ql = arch.logits(_rescale_a8_activation(a_h, sc_h), cmp_head).float()
             else:
                 ql = arch.logits(cmp_act[c0:c1], cmp_head).float()
             res = _compute_logit_tensors(ol, ql, tgt_act[c0:c1], return_top1_prob=return_top1_prob)
@@ -1005,6 +1008,7 @@ def _run_eval_passes(
         if head_tname is None and arch.head_name in hx.tensors:
             head_tname = arch.head_name
         head_u: RHT | None = None
+        a8_block_size = _a8_block_size_for(getattr(hx, "snapshot", "1.0")) if activation == "a8" else None
         if head_tname is not None:
             head_u = _input_rht(hx, head_tname, dev) if activation == "a8" else None
             if head_u is not None:
@@ -1041,7 +1045,7 @@ def _run_eval_passes(
                     arch, ps["orig_h"], ps["quant_h"], ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
-                    cmp_head_u=head_u, cmp_final_overrides=final_overrides,
+                    cmp_head_u=head_u, cmp_head_a8_block=a8_block_size, cmp_final_overrides=final_overrides,
                     return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
                 )
                 tn_scored: dict[str, np.ndarray] | None = None
@@ -1067,6 +1071,7 @@ def _run_eval_passes(
                     "eff_bs": ps["eff_bs"],
                     "tensors_applied": tensors_applied,
                     "a8_matrices": a8_matrices,
+                    **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
                     "skipped_tables": list(skipped_tables),
                     "row_lens": ps["row_lens"],
                 }
@@ -1178,6 +1183,7 @@ def _build_eval_report(
     """Assemble a ``fitq-eval/1`` report from Pass 1 (and optional Pass 2) metric arrays."""
     tensors_applied = int(r1["tensors_applied"])
     a8_matrices = int(r1["a8_matrices"])
+    a8_block_size = r1.get("a8_block_size")
     eff_bs = int(r1["eff_bs"])
     skipped_tables = list(r1["skipped_tables"])
     if r2 is not None:
@@ -1425,6 +1431,7 @@ def _build_eval_report(
     report: dict = {
         "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),
         "device": dev_str, "dtype": dtype, "activation_route": activation, "a8_matrices": a8_matrices,
+        **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
         **({"sim_tp": int(sim_tp)} if int(sim_tp) > 1 else {}),
         "batch_size": eff_bs, "score_tokens_mode": str(text_info["score_tokens_mode"]),
         "kl_mask_mode": kl_mask_mode, "kl_mask_summary": kl_mask_summary,

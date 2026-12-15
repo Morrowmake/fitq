@@ -208,7 +208,7 @@ def run_auto_sensitivity(
     expert_source: str = "auto", max_host_ram_bytes: int | None = None,
     sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
     rot_in_sharded_max: int | None = 128, tp_safe: int = 1,
-    fitq_fmt: str = "1.0", starts: int = 1,
+    fitq_fmt: str = "1.0", starts: int | None = None,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
     from fitq.format.hadamard import tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
@@ -237,7 +237,7 @@ def run_auto_sensitivity(
     )
     if fitq_fmt not in ("1.0", "2.0-dev"):
         raise AutoSensitivityError(f"--format must be '1.0' or '2.0-dev', got {fitq_fmt!r}")
-    starts = int(starts)
+    starts = (2 if fitq_fmt == "2.0-dev" else 1) if starts is None else int(starts)
     if starts not in (1, 2, 4):
         raise AutoSensitivityError(f"--starts must be 1, 2, or 4, got {starts!r}")
     if starts != 1 and fitq_fmt != "2.0-dev":
@@ -1457,8 +1457,8 @@ def parser() -> argparse.ArgumentParser:
                    help=f"2-point low+high probe pair for 2pt-fp32 mode (default: {DEFAULT_PROBE_PAIR})")
     p.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
                    help="FITQ container format snapshot (default: 1.0; '2.0-dev' selects fq0p5..fq6 distortion curves and probe specs)")
-    p.add_argument("--starts", type=int, default=1, choices=[1, 2, 4],
-                   help="Cyclic tail-biting multi-start count for FITQ 2.0-dev sensitivity metadata (default: 1; 2 or 4 requires --format 2.0-dev)")
+    p.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
+                   help="Cyclic tail-biting multi-start count for FITQ 2.0-dev sensitivity metadata (default: 2 on 2.0-dev, 1 on 1.0)")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit")

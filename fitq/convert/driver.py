@@ -210,6 +210,10 @@ def main(argv=None):
                          "--with-ends / --dense-only)")
     from fitq.format.codes import parse_bits, set_snapshot
     set_snapshot(code_set_of(a))
+    if getattr(a, "starts", None) is None:
+        a.starts = 2 if a.format == "2.0-dev" else 1
+    if a.starts != 1 and a.format != "2.0-dev":
+        raise SystemExit(f"--starts {a.starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
     try:
         a.bits = parse_bits(a.bits, snapshot=code_set_of(a))
     except ValueError as e:

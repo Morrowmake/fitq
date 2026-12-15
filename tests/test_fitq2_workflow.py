@@ -198,12 +198,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert "--format" not in sens10
     assert "--starts" not in sens10
 
-    # 2. FITQ 2.0-dev with --starts 2 threads through plan, sensitivity, plan_map, and conv_argv
+    # 2. FITQ 2.0-dev defaults to --starts 2 (under default --quality max) and threads through all stages
     r20 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
             "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
-            "--format", "2.0-dev", "--starts", "2",
+            "--format", "2.0-dev",
             "--out", str(out_20), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -221,6 +221,22 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     sens20 = next(s for s in p20["stages"] if s["name"] == "sensitivity")["argv"]
     assert sens20[sens20.index("--format") + 1] == "2.0-dev"
     assert sens20[sens20.index("--starts") + 1] == "2"
+
+    # 2b. FITQ 2.0-dev --quality fast defaults to --starts 1 when --starts is omitted
+    r20_fast = subprocess.run(
+        [
+            sys.executable, "-m", "fitq", "quantize",
+            "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
+            "--format", "2.0-dev", "--quality", "fast",
+            "--out", str(tmp_path / "out_20_fast"), "--device", "cpu", "--dry-run",
+        ],
+        capture_output=True, text=True,
+    )
+    assert r20_fast.returncode == 0, f"stdout={r20_fast.stdout}\nstderr={r20_fast.stderr}"
+    p20_fast = json.loads(r20_fast.stdout)
+    assert p20_fast["starts"] == 1
+    conv20_fast = next(s for s in p20_fast["stages"] if s["name"] == "convert")["argv"]
+    assert conv20_fast[conv20_fast.index("--starts") + 1] == "1"
 
     # 3. FITQ 2.0-dev supports sub-2-bit uniform --bits 1.5 --starts 4
     r20_b = subprocess.run(
@@ -240,20 +256,29 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert conv20_b[conv20_b.index("--format") + 1] == "2.0-dev"
     assert conv20_b[conv20_b.index("--starts") + 1] == "4"
 
-    # Signatures distinguish format and starts even with identical --out
+    # Signatures distinguish format and starts even with identical --out (default 2.0-dev == explicit --starts 2)
     a10 = fq_quantize.parser().parse_args([
         "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--out", str(out_10), "--device", "cpu",
     ])
-    a20_s1 = fq_quantize.parser().parse_args([
+    a20_def = fq_quantize.parser().parse_args([
         "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--out", str(out_10), "--device", "cpu",
+    ])
+    a20_s1 = fq_quantize.parser().parse_args([
+        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--starts", "1", "--out", str(out_10), "--device", "cpu",
     ])
     a20_s2 = fq_quantize.parser().parse_args([
         "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--starts", "2", "--out", str(out_10), "--device", "cpu",
     ])
+    a20_s4 = fq_quantize.parser().parse_args([
+        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--starts", "4", "--out", str(out_10), "--device", "cpu",
+    ])
     sig_10 = fq_quantize.plan_signature(fq_quantize.build_plan(a10))
+    sig_20_def = fq_quantize.plan_signature(fq_quantize.build_plan(a20_def))
     sig_20_s1 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s1))
     sig_20_s2 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s2))
-    assert len({sig_10, sig_20_s1, sig_20_s2}) == 3
+    sig_20_s4 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s4))
+    assert sig_20_def == sig_20_s2
+    assert len({sig_10, sig_20_s1, sig_20_s2, sig_20_s4}) == 4
 
     # 4. Planted-fault RED: --starts 2 or --bits 1.5 refused under --format 1.0
     r_bad_starts = subprocess.run(
@@ -459,7 +484,7 @@ def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
     p = auto_sensitivity.parser()
     a_def = p.parse_args(["--out", str(tmp_path / "s10")])
     assert a_def.format == "1.0"
-    assert a_def.starts == 1
+    assert a_def.starts is None
 
     a_20 = p.parse_args([
         "--out", str(tmp_path / "s20"), "--format", "2.0-dev", "--starts", "2", "--probe-pair", "fq2_fq4",

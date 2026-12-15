@@ -797,6 +797,7 @@ def _reconstruct_pass_from_shards(
 
     # Collect per-pass metadata consistent across active shards
     tensors_applied = a8_matrices = 0
+    a8_block_size: int | None = None
     skipped_tables: list[str] = []
     has_flips = False
     merged_flips: list[dict[str, Any]] = []
@@ -805,6 +806,8 @@ def _reconstruct_pass_from_shards(
         if str(pm_s["status"]) == "ok":
             tensors_applied = int(meta["tensors_applied"])
             a8_matrices = int(meta["a8_matrices"])
+            if meta.get("a8_block_size") is not None:
+                a8_block_size = int(meta["a8_block_size"])
             if "flips" in pm_s and pm_s["flips"] is not None:
                 has_flips = True
                 merged_flips.extend(pm_s["flips"])
@@ -821,6 +824,7 @@ def _reconstruct_pass_from_shards(
         "eff_bs": eff_bs,
         "tensors_applied": tensors_applied,
         "a8_matrices": a8_matrices,
+        **({"a8_block_size": a8_block_size} if a8_block_size is not None else {}),
         "skipped_tables": skipped_tables,
         "row_lens": row_lens_full,
     }
@@ -1473,6 +1477,10 @@ def run_eval_shard_worker(
 
     tensors_applied = int(r1_res["tensors_applied"]) if r1_res is not None else (int(r2_res["tensors_applied"]) if r2_res is not None else 0)
     a8_matrices = int(r1_res["a8_matrices"]) if r1_res is not None else (int(r2_res["a8_matrices"]) if r2_res is not None else 0)
+    a8_block_size = (
+        r1_res.get("a8_block_size") if r1_res is not None
+        else (r2_res.get("a8_block_size") if r2_res is not None else None)
+    )
     skipped_tables: list[str] = []
     for res_p in (r1_res, r2_res):
         if res_p is not None:
@@ -1496,6 +1504,7 @@ def run_eval_shard_worker(
         "layers_evaluated": len(schedule),
         "tensors_applied": tensors_applied,
         "a8_matrices": a8_matrices,
+        **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
         "skipped_tables": skipped_tables,
         "in_sample_warning": bool(in_sample_warning),
         "warnings": [],

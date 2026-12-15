@@ -228,7 +228,7 @@ def _match_unit_params(layer_mod, layer_idx: int, layer_pfx: str, u: automap.All
 def _stream_kl_batched(
     arch, h_ref_norm_cpu: torch.Tensor, W_ref_dev: torch.Tensor, targets: list[torch.Tensor],
     dev: torch.device, dtype: torch.dtype, *, mode: str, chunk_tokens: int = DEFAULT_KL_CHUNK_TOKENS,
-    head_u=None, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+    head_u=None, a8_block_size: int | None = None, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
 ) -> list[list[float]]:
     """Per-row KL for K perturbed hidden states (``mode='hidden'``) or head weights (``mode='head'``).
 
@@ -280,7 +280,7 @@ def _stream_kl_batched(
                 else h_ref_norm_cpu[r : r + 1].index_select(1, sl).to(dev, dtype)
             )
             if head_u is not None:
-                hr = quantize_activation_a8_orig_basis(hr, head_u)
+                hr = quantize_activation_a8_orig_basis(hr, head_u, block_size=a8_block_size)
             lp0 = F.log_softmax(arch.logits(hr, W_ref_dev).float(), dim=-1)
             p0 = lp0.exp()
             for k, tgt in enumerate(targets):
@@ -291,7 +291,7 @@ def _stream_kl_batched(
                         else tgt[r : r + 1].index_select(1, sl).to(dev, dtype)
                     )
                     if head_u is not None:
-                        hq = quantize_activation_a8_orig_basis(hq, head_u)
+                        hq = quantize_activation_a8_orig_basis(hq, head_u, block_size=a8_block_size)
                     lq = arch.logits(hq, W_ref_dev)
                     del hq
                 else:
@@ -327,7 +327,8 @@ def _accumulate_routed_energy_chunk(
     x_flat = x.reshape(-1, x.shape[-1])
     u_gu = getattr(ex_mod, "_fitq_a8_u_gu", None)
     u_dn_list = getattr(ex_mod, "_fitq_a8_u_dn", None)
-    x_eff = quantize_activation_a8_orig_basis(x_flat, u_gu) if u_gu is not None else x_flat
+    a8_blk = getattr(ex_mod, "_fitq_a8_block_size", None)
+    x_eff = quantize_activation_a8_orig_basis(x_flat, u_gu, block_size=a8_blk) if u_gu is not None else x_flat
     idx_flat, wts_flat = top_k_index.reshape(-1, top_k_index.shape[-1]), top_k_weights.reshape(-1, top_k_weights.shape[-1])
     T, K = int(idx_flat.shape[0]), int(idx_flat.shape[1])
     if T <= 0 or K <= 0 or T != int(x_flat.shape[0]) or (T % b_cur != 0):
@@ -360,14 +361,17 @@ def _accumulate_routed_energy_chunk(
             w0_gu = orig_w[e_i] if orig_same else orig_w[e_i].to(dev, W_gu_d.dtype)
             h0, hq = _apply_expert_gate(ex_mod, F.linear(x_e, w0_gu), inter_dim), _apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
             if u_dn is not None:
-                h0, hq = quantize_activation_a8_orig_basis(h0, u_dn), quantize_activation_a8_orig_basis(hq, u_dn)
+                h0, hq = (
+                    quantize_activation_a8_orig_basis(h0, u_dn, block_size=a8_blk),
+                    quantize_activation_a8_orig_basis(hq, u_dn, block_size=a8_blk),
+                )
             dy = ((post_norm(F.linear(hq, w_dn_e), e_i) - post_norm(F.linear(h0, w_dn_e), e_i)).float() * g
                   if post_norm is not None else F.linear(hq - h0, w_dn_e).float() * g)
         else:
             w0_dn = orig_w[e_i] if orig_same else orig_w[e_i].to(dev, W_dn_d.dtype)
             h0 = _apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
             if u_dn is not None:
-                h0 = quantize_activation_a8_orig_basis(h0, u_dn)
+                h0 = quantize_activation_a8_orig_basis(h0, u_dn, block_size=a8_blk)
             dy = ((post_norm(F.linear(h0, w_dn_e), e_i) - post_norm(F.linear(h0, w0_dn), e_i)).float() * g
                   if post_norm is not None else F.linear(h0, w_dn_e - w0_dn).float() * g)
         e_acc[e_i].scatter_add_(0, d_vec, dy.pow(2).sum(dim=-1, dtype=torch.float64))
