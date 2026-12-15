@@ -35,10 +35,26 @@
 #include <mutex>
 #include <utility>
 
+#if defined(__HIP_PLATFORM_AMD__) && \
+    ((defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || defined(__GFX9__) || \
+     defined(__GFX8__) || defined(__GFX7__))
+#error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
+#endif
+
 namespace {
 
 #define V16_INF __int_as_float(0x7F800000)
+#ifdef __HIP_PLATFORM_AMD__
+#define WARP_MASK 0xFFFFFFFFull
+#define V16_FULL 0xFFFFFFFFull
+#define V16_GRID_CONST
+#define V16_SYNCWARP() asm volatile("" ::: "memory")
+#else
+#define WARP_MASK 0xFFFFFFFFu
 #define V16_FULL 0xFFFFFFFFu
+#define V16_GRID_CONST __grid_constant__
+#define V16_SYNCWARP() __syncwarp(V16_FULL)
+#endif
 
 constexpr int NT = 512;
 constexpr int NW = NT / 32;            // 16 warps (2 CTAs/SM = 1024 thr/SM, 96 KiB L1, 14 MB L2!)
@@ -89,26 +105,71 @@ struct Fitq2V16Cfg {
     float unit;
 };
 
-// --- PTX / warp helpers (sm_80+) ---
+// --- PTX / warp helpers (sm_80+ CUDA & Wave32 ROCm/HIP) ---
+
+extern __shared__ __align__(16) unsigned char g_v16_smem[];
+
+#ifdef __HIP_PLATFORM_AMD__
+__device__ __forceinline__ int v16_hip_reduce_add_sync(unsigned long long mask, int val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(mask, val, off);
+    return val;
+}
+__device__ __forceinline__ uint32_t v16_hip_reduce_min_sync(unsigned long long mask, uint32_t val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t o = __shfl_xor_sync(mask, val, off);
+        if (o < val) val = o;
+    }
+    return val;
+}
+__device__ __forceinline__ uint32_t v16_hip_reduce_max_sync(unsigned long long mask, uint32_t val) {
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        const uint32_t o = __shfl_xor_sync(mask, val, off);
+        if (o > val) val = o;
+    }
+    return val;
+}
+#define __reduce_add_sync(m, v) v16_hip_reduce_add_sync((m), (v))
+#define __reduce_min_sync(m, v) v16_hip_reduce_min_sync((m), (v))
+#define __reduce_max_sync(m, v) v16_hip_reduce_max_sync((m), (v))
+#endif
 
 __device__ __forceinline__ uint32_t v16_lanemask_lt() {
+#ifdef __HIP_PLATFORM_AMD__
+    return (1u << (threadIdx.x & 31u)) - 1u;
+#else
     uint32_t r;
     asm("mov.u32 %0, %%lanemask_lt;" : "=r"(r));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t v16_smem_off(const void* p) {
+#ifdef __HIP_PLATFORM_AMD__
+    return static_cast<uint32_t>(reinterpret_cast<const unsigned char*>(p) - g_v16_smem);
+#else
     return static_cast<uint32_t>(__cvta_generic_to_shared(p));
+#endif
 }
 
 __device__ __forceinline__ void v16_st_smem_u32(uint32_t off, uint32_t val) {
+#ifdef __HIP_PLATFORM_AMD__
+    *reinterpret_cast<uint32_t*>(g_v16_smem + off) = val;
+#else
     asm volatile("st.shared.u32 [%0], %1;" : : "r"(off), "r"(val) : "memory");
+#endif
 }
 
 __device__ __forceinline__ uint32_t v16_bfind_u32(uint32_t x) {
+#ifdef __HIP_PLATFORM_AMD__
+    return (x == 0u) ? 0xFFFFFFFFu : (uint32_t)(31 - __clz(x));
+#else
     uint32_t r;
     asm("bfind.u32 %0, %1;" : "=r"(r) : "r"(x));
     return r;
+#endif
 }
 
 __device__ __forceinline__ bool v16_elect_one() {
@@ -116,45 +177,73 @@ __device__ __forceinline__ bool v16_elect_one() {
 }
 
 __device__ __forceinline__ uint32_t v16_smem_ld_relaxed_u32(const uint32_t* p) {
+#ifdef __HIP_PLATFORM_AMD__
+    return *reinterpret_cast<const volatile uint32_t*>(p);
+#else
     const uint32_t off = v16_smem_off(p);
     uint32_t r;
     asm volatile("ld.relaxed.cta.shared.b32 %0, [%1];" : "=r"(r) : "r"(off));
     return r;
+#endif
 }
 
 __device__ __forceinline__ void v16_smem_red_add_s32(int* p, int v) {
+#ifdef __HIP_PLATFORM_AMD__
+    (void)atomicAdd(p, v);
+#else
     const uint32_t off = v16_smem_off(p);
     asm volatile("red.shared.add.s32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ int v16_smem_atomic_add_s32(int* p, int v) {
+#ifdef __HIP_PLATFORM_AMD__
+    return atomicAdd(p, v);
+#else
     const uint32_t off = v16_smem_off(p);
     int old;
     asm volatile("atom.shared.add.s32 %0, [%1], %2;" : "=r"(old) : "r"(off), "r"(v) : "memory");
     return old;
+#endif
 }
 
 __device__ __forceinline__ uint32_t v16_smem_atomic_cas_u32(uint32_t* p, uint32_t cmp, uint32_t val) {
+#ifdef __HIP_PLATFORM_AMD__
+    return atomicCAS(p, cmp, val);
+#else
     const uint32_t off = v16_smem_off(p);
     uint32_t old;
     asm volatile("atom.shared.cas.b32 %0, [%1], %2, %3;"
                  : "=r"(old) : "r"(off), "r"(cmp), "r"(val) : "memory");
     return old;
+#endif
 }
 
 __device__ __forceinline__ void v16_smem_red_min_u32(uint32_t* p, uint32_t v) {
+#ifdef __HIP_PLATFORM_AMD__
+    (void)atomicMin(p, v);
+#else
     const uint32_t off = v16_smem_off(p);
     asm volatile("red.shared.min.u32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void v16_smem_red_max_u32(uint32_t* p, uint32_t v) {
+#ifdef __HIP_PLATFORM_AMD__
+    (void)atomicMax(p, v);
+#else
     const uint32_t off = v16_smem_off(p);
     asm volatile("red.shared.max.u32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ void v16_smem_red_or_u32(uint32_t* p, uint32_t v) {
+#ifdef __HIP_PLATFORM_AMD__
+    (void)atomicOr(p, v);
+#else
     const uint32_t off = v16_smem_off(p);
     asm volatile("red.shared.or.b32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
+#endif
 }
 
 __device__ __forceinline__ int v16_hist_shift_512(uint32_t span) {
@@ -997,7 +1086,7 @@ __device__ __noinline__ void eval_hits_v16() {
                 }
             }
         }
-        __syncwarp(V16_FULL);
+        V16_SYNCWARP();
         const uint32_t r_min = __reduce_min_sync(V16_FULL, l_min);
         const uint32_t r_max = __reduce_max_sync(V16_FULL, l_max);
         if (v16_elect_one() && r_max >= r_min) {
@@ -1017,7 +1106,9 @@ __device__ __noinline__ void eval_hits_v16() {
     const bool use_q8 = (F->use_q8 != 0);
 
     uint32_t q0_off = v16_smem_off(L::qlow_base() + wid * Q_PER_WARP);
+#ifndef __HIP_PLATFORM_AMD__
     asm("" : "+r"(q0_off));
+#endif
     int qn0 = 0;
 
     // Unified parent-parallel 3-table zero-multiply uint8 screen (M-sorted bGM + 32-bucket exact-prefix sorted syms!)
@@ -1057,15 +1148,15 @@ __device__ __noinline__ void eval_hits_v16() {
                 qn0 += cm;
                 q_wr_b += (uint32_t)(cm << 2);
                 if (qn0 >= 64) {
-                    __syncwarp(V16_FULL);
+                    V16_SYNCWARP();
                     flush_exact_v16<KM, IS_TERN>(wid * Q_PER_WARP, 64);
-                    __syncwarp(V16_FULL);
+                    V16_SYNCWARP();
                     qn0 -= 64;
                     if (lane < qn0) {
                         uint32_t* const qb = L::qlow_base() + wid * Q_PER_WARP;
                         qb[lane] = qb[64 + lane];
                     }
-                    __syncwarp(V16_FULL);
+                    V16_SYNCWARP();
                     q_wr_b = q0_off + ((uint32_t)qn0 << 2);
                 }
                 m = __ballot_sync(V16_FULL, any_h != 0u);
@@ -1265,7 +1356,7 @@ __device__ __noinline__ void eval_hits_v16() {
     }
 
     if (qn0 > 0) {
-        __syncwarp(V16_FULL);
+        V16_SYNCWARP();
         flush_exact_v16<KM, IS_TERN>(wid * Q_PER_WARP, qn0);
     }
     __syncthreads();
@@ -2796,8 +2887,8 @@ __device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
 
 template <int KM, bool IS_TERN, int MIN_BLKS>
 __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
-    const __grid_constant__ Fitq2V16Cfg cfg,
-    const __grid_constant__ V16FastIO io
+    const V16_GRID_CONST Fitq2V16Cfg cfg,
+    const V16_GRID_CONST V16FastIO io
 ) {
     using L = LayV16<KM, IS_TERN>;
     FixedV16* const F = L::F();
@@ -2958,6 +3049,9 @@ __device__ void fb_run_one_pass(
     uint32_t* __restrict__ g_tag,
     uint32_t* __restrict__ gl,
     uint16_t* __restrict__ gp,
+#ifdef __HIP_PLATFORM_AMD__
+    uint64_t* __restrict__ fb_cand64,
+#endif
     uint32_t* __restrict__ st_rev_out,
     uint32_t* __restrict__ overlap_out,
     int* __restrict__ stat_out
@@ -2966,11 +3060,18 @@ __device__ void fb_run_one_pass(
     const int tab_stride = 16;
 
     extern __shared__ uint64_t fb_smem64[];
+#ifdef __HIP_PLATFORM_AMD__
+    uint64_t* keys     = fb_cand64;                                         // [4096] = 32 KB (global scratch)
+    uint32_t* cand_u   = reinterpret_cast<uint32_t*>(keys + MAX_CAND);      // [4096] = 16 KB (global scratch)
+    uint32_t* cand_tag = cand_u + MAX_CAND;                                 // [4096] = 16 KB (global scratch)
+    uint32_t* bG       = reinterpret_cast<uint32_t*>(fb_smem64);            // [2048] = 8 KB (LDS)
+#else
     uint64_t* keys     = fb_smem64;                                         // [4096] = 32 KB
     uint32_t* s32      = reinterpret_cast<uint32_t*>(keys + MAX_CAND);
     uint32_t* cand_u   = s32;                                               // [4096] = 16 KB
     uint32_t* cand_tag = cand_u + MAX_CAND;                                 // [4096] = 16 KB
     uint32_t* bG       = cand_tag + MAX_CAND;                               // [2048] = 8 KB
+#endif
     float*    bM       = reinterpret_cast<float*>(bG + MAX_K);              // [2048] = 8 KB
     float*    tab_err  = bM + MAX_K;                                        // [16*16] = 1 KB
     uint32_t* hist     = reinterpret_cast<uint32_t*>(tab_err + 16 * 16);    // [256] = 1 KB
@@ -3324,8 +3425,8 @@ __device__ void fb_run_one_pass(
 }
 
 __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
-    const __grid_constant__ Fitq2V16Cfg cfg,
-    const __grid_constant__ V16FastIO io,
+    const V16_GRID_CONST Fitq2V16Cfg cfg,
+    const V16_GRID_CONST V16FastIO io,
     int all_fallback,
     int max_trans,
     int64_t fb_words_per_blk
@@ -3339,6 +3440,11 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
     uint32_t* g_tag  = base; base += (size_t)max_trans;
     uint32_t* gl     = base; base += (size_t)io.nsteps * (size_t)io.K;
     uint16_t* gp     = reinterpret_cast<uint16_t*>(base);
+#ifdef __HIP_PLATFORM_AMD__
+    base += (size_t)(((size_t)io.nsteps * (size_t)io.K + 1u) / 2u);
+    if ((reinterpret_cast<uintptr_t>(base) & 7u) != 0u) ++base;
+    uint64_t* fb_cand64 = reinterpret_cast<uint64_t*>(base);
+#endif
 
     __shared__ uint32_t sh_st_rev[MAX_NSTEPS];
     __shared__ uint32_t sh_ov;
@@ -3376,13 +3482,21 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
 
         // Pass 1
         fb_run_one_pass(xb, 0u, false, 0u, io.nsteps, io.K, roll1, cfg,
-                        g_cost, g_tag, gl, gp, sh_st_rev, &sh_ov, &sh_stat);
+                        g_cost, g_tag, gl, gp,
+#ifdef __HIP_PLATFORM_AMD__
+                        fb_cand64,
+#endif
+                        sh_st_rev, &sh_ov, &sh_stat);
         const int p1_stat = sh_stat;
         __syncthreads();
         // Pass 2
         if (p1_stat == 0) {
             fb_run_one_pass(xb, sh_ov, true, sh_ov, io.nsteps, io.K, roll0, cfg,
-                            g_cost, g_tag, gl, gp, sh_st_rev, nullptr, &sh_stat);
+                            g_cost, g_tag, gl, gp,
+#ifdef __HIP_PLATFORM_AMD__
+                            fb_cand64,
+#endif
+                            sh_st_rev, nullptr, &sh_stat);
         }
 
         if (tid == 0) {
@@ -3483,11 +3597,17 @@ __global__ void fitq2_v16_merge_starts_kernel(
 // --- Host Workspace & Dispatch ---
 
 size_t fb_smem_bytes() {
+#ifdef __HIP_PLATFORM_AMD__
+    return (size_t)MAX_K * sizeof(uint32_t) * 2
+         + (size_t)(16 * 16) * sizeof(float)
+         + (size_t)(256 + 2 * NT_FB + 16) * sizeof(uint32_t);
+#else
     return (size_t)MAX_CAND * sizeof(uint64_t)
          + (size_t)MAX_CAND * sizeof(uint32_t) * 2
          + (size_t)MAX_K * sizeof(uint32_t) * 2
          + (size_t)(16 * 16) * sizeof(float)
          + (size_t)(256 + 2 * NT_FB + 16) * sizeof(uint32_t);
+#endif
 }
 
 struct V16Workspace {
@@ -3510,6 +3630,27 @@ int get_sm_count_and_init(int dev) {
     std::lock_guard<std::mutex> lk(g_v16_mu);
     auto it = g_v16_sm_count.find(dev);
     if (it != g_v16_sm_count.end() && g_v16_fb_configured[dev]) return it->second;
+#ifdef __HIP_PLATFORM_AMD__
+    int warp_size = 0;
+    TORCH_CHECK(hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev) == hipSuccess);
+    TORCH_CHECK(warp_size == 32,
+                "fitq2_v16_fused: ROCm/HIP encoder requires Wave32 (warpSize == 32), got warpSize=",
+                warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
+    int max_smem = 0;
+    TORCH_CHECK(hipDeviceGetAttribute(&max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
+    int sm_cnt = 0;
+    TORCH_CHECK(hipDeviceGetAttribute(&sm_cnt, hipDeviceAttributeMultiprocessorCount, dev) == hipSuccess);
+    const size_t need_smem = std::max<size_t>(
+        fb_smem_bytes(),
+        std::max<size_t>((size_t)LayV16<2048, false>::total, (size_t)LayV16<512, true>::total)
+    );
+    TORCH_CHECK((size_t)max_smem >= need_smem,
+                "fitq2_v16_fused: required dynamic shared memory (", need_smem,
+                " B) exceeds ROCm device ", dev, " LDS limit (", max_smem, " B)");
+    g_v16_sm_count[dev] = sm_cnt;
+    g_v16_fb_configured[dev] = true;
+    return sm_cnt;
+#else
     cudaDeviceProp prop{};
     C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
     g_v16_sm_count[dev] = prop.multiProcessorCount;
@@ -3527,6 +3668,7 @@ int get_sm_count_and_init(int dev) {
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 2>,   cudaFuncAttributePreferredSharedMemoryCarveout, 50));
     g_v16_fb_configured[dev] = true;
     return prop.multiProcessorCount;
+#endif
 }
 
 void clear_workspace() {
@@ -3661,7 +3803,11 @@ void encode_tiles_core(
         + buf_raw_words + (int64_t)(2 * BUF_UNIQ + 3 * HT_N_MAX);
 
     const int64_t max_trans = K * (1LL << kS_c);
+#ifdef __HIP_PLATFORM_AMD__
+    const int64_t fb_words_per_blk = 2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 4 * MAX_CAND + 32;
+#else
     const int64_t fb_words_per_blk = 2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 16;
+#endif
     const int fb_grid = (int)std::min<int64_t>(n_tasks, use_fast ? 4 : std::min<int64_t>(n_sms, 32));
     const int64_t pool_words = std::max<int64_t>(
         use_fast ? ((int64_t)grid_fast * fast_words_per_blk) : 0,

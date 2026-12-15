@@ -26,6 +26,10 @@ from fitq.convert.runtime.compat import max_smem_optin
 M32 = 0xFFFFFFFF
 END_RULES = ("constrained", "widened")
 KERNELS = ("auto", "generic")
+# Dynamic shared memory required by the reference FITQ 2.0-dev encoder (fitq2_viterbi.cu::smem_bytes()).
+FITQ2_REF_SMEM_BYTES = 93248
+# Upper bound on dynamic shared memory used by compact fused FITQ 2.0-dev encoders (<= 48 KiB, fits ROCm 64 KiB LDS).
+FITQ2_FUSED_MAX_SMEM_BYTES = 49152
 # fitq.convert.driver --trunc-rerun (recorded in the recipe): "off" (default) = a fast kernel's candidate buffer
 # truncated under ties stays a hard error (_check_status); "pm_viterbi" = those sequences are re-run on pm_viterbi (the
 # reference the fast kernels equal whenever neither truncates), counted in PMCode.stats['trunc_reruns'] and logged
@@ -50,6 +54,18 @@ def _load_enc(name: str, dev: torch.device | None = None):
     if _use_metal_backend(dev):
         return _metal.load_metal(name)
     return load(name)
+
+
+def _check_fitq2_ref_smem(dev: torch.device | int | None, code_name: str = "fitq2_enc") -> None:
+    """Hard-refuse launching fitq2_viterbi.cu (93,248 B dynamic SMEM) if the device limit is too small."""
+    limit = max_smem_optin(dev)
+    if limit < FITQ2_REF_SMEM_BYTES:
+        raise RuntimeError(
+            f"{code_name}: reference FITQ 2.0-dev encoder (fitq2_enc) requires {FITQ2_REF_SMEM_BYTES} B "
+            f"dynamic shared memory, exceeding device limit ({limit} B); use the compact fused encoder "
+            f"(kernel='auto', <= {FITQ2_FUSED_MAX_SMEM_BYTES} B SMEM) or a GPU with >= {FITQ2_REF_SMEM_BYTES} B "
+            f"shared memory per block"
+        )
 
 
 def clear_workspaces() -> int:
@@ -613,11 +629,28 @@ class PMCode:
         """Retired pre-1.0 pruned-beam path (unused by FITQ t2..t6)."""
         return False
 
+    def _fitq2_fused_ext(self, K_eff: int, n: int) -> str | None:
+        """Return the compact (<= 48 KiB SMEM) fused CUDA/ROCm extension for this FITQ 2.0-dev code, or None."""
+        if not self.is_fitq2 or self.kernel != "auto":
+            return None
+        if not (1 <= int(K_eff) <= 2048 and 4 <= int(n) <= 64 and (int(n) % 4 == 0)):
+            return None
+        mode_id = int(self.fitq2["mode_id"])
+        if self.V == 16 and mode_id in (17, 19):
+            return "fitq2_v16_fused"
+        if self.V == 8 and mode_id in (1, 16):
+            return "fitq2_v8_fused"
+        if self.V == 4 and mode_id in (1, 2, 3):
+            return "fitq2_v4_fused"
+        return None
+
     def pass_kernel(self, K=None, *, device: torch.device | None = None) -> str:
         """Kernel of a constrained / pass-1 beam pass at keep K."""
         K = self.keep if K is None else int(K)
         if self.is_fitq2:
-            if self.kernel == "generic" or is_hip() or not (1 <= K <= 2048):
+            if _use_metal_backend(device):
+                return "fitq2_metal"
+            if self.kernel == "generic" or not (1 <= K <= 2048):
                 return "fitq2_ref"
             return "fitq2_fused"
         if self.is_split:
@@ -794,7 +827,9 @@ class PMCode:
         if not (X_raw.is_cuda and X_raw.dtype == torch.float32):
             return False
         if self.is_fitq2:
-            if self.kernel != "auto" or is_hip():
+            if self.kernel != "auto":
+                return False
+            if max_smem_optin(X_raw.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
                 return False
             if X_raw.dim() != 2 or X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
                 return False
@@ -884,6 +919,8 @@ class PMCode:
         with _STATE_LOCK:
             c = self.stats["calls"]
         do_spot = self.kernel != "generic" and self.kernel_plan() != self._reference().kernel_plan()
+        if do_spot and self.is_fitq2 and X_raw.is_cuda and max_smem_optin(X_raw.device) < FITQ2_REF_SMEM_BYTES:
+            do_spot = False
         i = None
         X_scaled = None
         if do_spot:
@@ -1172,6 +1209,8 @@ class PMCode:
     def _spot_check_indices(self, X, call_n: int):
         if self.kernel == "generic" or self.kernel_plan() == self._reference().kernel_plan():
             return None
+        if self.is_fitq2 and X.is_cuda and max_smem_optin(X.device) < FITQ2_REF_SMEM_BYTES:
+            return None
         if SPOT_RULE == "seqhash":
             if SPOT_EVERY:
                 h = seq_hash(X)
@@ -1312,33 +1351,51 @@ class PMCode:
         if K_eff <= 0:
             raise ValueError(f"{self.name}: keep must be positive, got {K_eff}")
         if self.is_fitq2:
-            if not X.is_cuda:
-                raise RuntimeError(f"{self.name}: FITQ 2.0-dev encoder currently requires a CUDA device")
             f2 = self.fitq2
             mode_id = int(f2["mode_id"])
-            ext_name = "fitq2_enc"
-            if self.kernel == "auto" and not is_hip() and 1 <= int(K_eff) <= 2048 and 4 <= n <= 64 and (n % 4 == 0):
-                if self.V == 16 and mode_id in (17, 19):
-                    ext_name = "fitq2_v16_fused"
-                elif self.V == 8 and mode_id in (1, 16):
-                    ext_name = "fitq2_v8_fused"
-                elif self.V == 4 and mode_id in (1, 2, 3):
-                    ext_name = "fitq2_v4_fused"
-            st, status = load(ext_name).encode_tiles(
-                X.float().contiguous(),
-                int(K_eff),
-                int(self.starts),
-                mode_id,
-                int(self.V),
-                int(self.L),
-                int(self.kS_c),
-                int(self.f_bits),
-                int(self.sc),
-                int(self.delta),
-                int(f2["max_c"]),
-                float(self.centre),
-                float(self.unit),
-            )
+            if X.is_mps:
+                st, status = _load_enc("fitq2_enc", X.device).encode_tiles(
+                    X.float().contiguous(),
+                    int(K_eff),
+                    int(self.starts),
+                    mode_id,
+                    int(self.V),
+                    int(self.L),
+                    int(self.kS_c),
+                    int(self.f_bits),
+                    int(self.sc),
+                    int(self.delta),
+                    int(f2["max_c"]),
+                    float(self.centre),
+                    float(self.unit),
+                )
+            elif X.is_cuda:
+                ext_name = self._fitq2_fused_ext(K_eff, n) or "fitq2_enc"
+                if ext_name == "fitq2_enc":
+                    _check_fitq2_ref_smem(X.device, self.name)
+                elif max_smem_optin(X.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
+                    raise RuntimeError(
+                        f"{self.name}: compact fused FITQ 2.0-dev encoder ({ext_name}) requires up to "
+                        f"{FITQ2_FUSED_MAX_SMEM_BYTES} B dynamic shared memory, exceeding device limit "
+                        f"({max_smem_optin(X.device)} B)"
+                    )
+                st, status = load(ext_name).encode_tiles(
+                    X.float().contiguous(),
+                    int(K_eff),
+                    int(self.starts),
+                    mode_id,
+                    int(self.V),
+                    int(self.L),
+                    int(self.kS_c),
+                    int(self.f_bits),
+                    int(self.sc),
+                    int(self.delta),
+                    int(f2["max_c"]),
+                    float(self.centre),
+                    float(self.unit),
+                )
+            else:
+                raise RuntimeError(f"{self.name}: FITQ 2.0-dev encoder requires a CUDA, ROCm, or Apple Silicon MPS device")
             if ctx is not None:
                 ctx.record_enc(self.name, self.end, status, status)
             elif bool((status != 0).any()):
@@ -1503,8 +1560,8 @@ class PMCode:
     def qbytes(self, st, par0=0):
         if self.is_fitq2:
             f2 = self.fitq2
-            if st.is_cuda:
-                return load("fitq2_enc").decode(
+            if st.is_cuda or st.is_mps:
+                return _load_enc("fitq2_enc", st.device).decode(
                     st.contiguous(), int(par0), int(f2["mode_id"]), int(self.V),
                     int(self.f_bits), int(self.sc), int(self.delta),
                 ).long()

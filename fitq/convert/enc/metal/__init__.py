@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 bot.dev Labs (contributed to FITQ)
-"""Apple Silicon Metal trellis encoder backend for FITQ 1.0 (PyTorch MPS).
+"""Apple Silicon Metal trellis encoder backend for FITQ 1.0 and FITQ 2.0-dev (PyTorch MPS).
 
 Provides bit-exact Metal implementations of all three FITQ 1.0 Viterbi encoder
-extensions (``hx_pmvit``, ``hx_pmfast32``, and ``hx_pmsplit``). Extensions are
-compiled on demand into a writable cache directory keyed by the SHA-256 of their
-Objective-C++ wrapper, Metal shaders, and build flags (mirroring
+extensions (``hx_pmvit``, ``hx_pmfast32``, and ``hx_pmsplit``) and the unified
+FITQ 2.0-dev encoder/decoder extension (``fitq2_enc``, covering all 15 ``fq`` codes).
+Extensions are compiled on demand into a writable cache directory keyed by the
+SHA-256 of their Objective-C++ wrapper, Metal shaders, and build flags (mirroring
 ``fitq.convert.runtime.build``), or prebuilt ahead of time with::
 
     python -m fitq.convert.enc.metal.build
@@ -36,6 +37,16 @@ METAL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
     "hx_pmsplit": ("hx_pmsplit_mps", "pmsplit_mps.mm", ("pmsplit.metal", "pmsplit_fast.metal")),
 }
 
+# FITQ 2.0-dev Metal kernels (kept separate from FITQ 1.0 METAL_KERNELS contract, mirroring build.DEV_KERNELS).
+METAL_DEV_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    "fitq2_enc": ("fitq2_enc_mps", "fitq2_viterbi_mps.mm", ("fitq2_viterbi.metal",)),
+}
+
+ALL_METAL_KERNELS: dict[str, tuple[str, str, tuple[str, ...]]] = {
+    **METAL_KERNELS,
+    **METAL_DEV_KERNELS,
+}
+
 _LOADED: dict[str, object] = {}
 _LOAD_LOCK = threading.Lock()
 
@@ -56,7 +67,7 @@ def _sha_file(path: Path) -> str:
 
 
 def metal_sources() -> dict[str, str]:
-    """Return ``{filename: sha256}`` for every Metal wrapper and shader in this backend."""
+    """Return ``{filename: sha256}`` for every FITQ 1.0 Metal wrapper and shader in this backend."""
     out: dict[str, str] = {}
     for _, mm_name, shaders in METAL_KERNELS.values():
         for fname in (mm_name, *shaders):
@@ -65,11 +76,21 @@ def metal_sources() -> dict[str, str]:
     return dict(sorted(out.items()))
 
 
+def metal_dev_sources() -> dict[str, str]:
+    """Return ``{filename: sha256}`` for every FITQ 2.0-dev Metal wrapper and shader in this backend."""
+    out: dict[str, str] = {}
+    for _, mm_name, shaders in METAL_DEV_KERNELS.values():
+        for fname in (mm_name, *shaders):
+            if fname not in out:
+                out[fname] = _sha_file(HERE / fname)
+    return dict(sorted(out.items()))
+
+
 def kernel_hash(name: str) -> str:
     """Combined SHA-256 of the Objective-C++ wrapper and all Metal shaders for ``name``."""
-    if name not in METAL_KERNELS:
-        raise ValueError(f"unknown Metal encoder kernel {name!r}; expected one of {sorted(METAL_KERNELS)}")
-    _, mm_name, shaders = METAL_KERNELS[name]
+    if name not in ALL_METAL_KERNELS:
+        raise ValueError(f"unknown Metal encoder kernel {name!r}; expected one of {sorted(ALL_METAL_KERNELS)}")
+    _, mm_name, shaders = ALL_METAL_KERNELS[name]
     h = hashlib.sha256()
     for fname in (mm_name, *shaders):
         h.update(fname.encode("utf-8"))
@@ -107,7 +128,7 @@ def _ext_suffix() -> str:
 
 def build_dir(name: str) -> Path:
     """Per-kernel build directory keyed by source SHA-256 and compile flag recipe."""
-    mod, _, _ = METAL_KERNELS[name]
+    mod, _, _ = ALL_METAL_KERNELS[name]
     return cache_root() / f"{mod}-{kernel_hash(name)[:12]}-{_recipe()}"
 
 
@@ -128,7 +149,7 @@ def _compile_extension(name: str, output_path: Path) -> None:
         )
     from torch.utils.cpp_extension import include_paths
 
-    _, mm_name, _ = METAL_KERNELS[name]
+    _, mm_name, _ = ALL_METAL_KERNELS[name]
     source = HERE / mm_name
     if not source.is_file():
         raise RuntimeError(f"Metal encoder source missing: {source}")
@@ -188,8 +209,8 @@ def _import_so(mod: str, so_path: Path, primary_shader: Path):
 
 def load_metal(name: str):
     """Load (and JIT-compile on first use) the Metal encoder extension ``name``."""
-    if name not in METAL_KERNELS:
-        raise ValueError(f"unknown Metal encoder kernel {name!r}; expected one of {sorted(METAL_KERNELS)}")
+    if name not in ALL_METAL_KERNELS:
+        raise ValueError(f"unknown Metal encoder kernel {name!r}; expected one of {sorted(ALL_METAL_KERNELS)}")
     if name in _LOADED:
         return _LOADED[name]
     with _LOAD_LOCK:
@@ -200,7 +221,7 @@ def load_metal(name: str):
                 f"Metal encoder {name} requires Apple Silicon macOS (Darwin arm64); "
                 f"got {platform.system()} {platform.machine()}"
             )
-        mod, _, shaders = METAL_KERNELS[name]
+        mod, _, shaders = ALL_METAL_KERNELS[name]
         primary_shader = HERE / shaders[0]
         for sh in shaders:
             if not (HERE / sh).is_file():

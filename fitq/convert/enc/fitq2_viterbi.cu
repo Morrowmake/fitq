@@ -24,6 +24,18 @@
 #include <mutex>
 #include <utility>
 
+#if defined(__HIP_PLATFORM_AMD__) && \
+    ((defined(__AMDGCN_WAVEFRONT_SIZE__) && (__AMDGCN_WAVEFRONT_SIZE__ != 32)) || defined(__GFX9__) || \
+     defined(__GFX8__) || defined(__GFX7__))
+#error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
+#endif
+
+#ifdef __HIP_PLATFORM_AMD__
+#define WARP_MASK 0xFFFFFFFFull
+#else
+#define WARP_MASK 0xFFFFFFFFu
+#endif
+
 namespace {
 
 constexpr int NT = 256;
@@ -701,16 +713,53 @@ std::mutex g_ws_mu;
 std::map<std::pair<int, uintptr_t>, DeviceWorkspace> g_ws;
 std::map<int, bool> g_smem_configured;
 
+static inline cudaError_t check_cuda_clear(cudaError_t err) {
+    if (err != cudaSuccess) (void)cudaGetLastError();
+    return err;
+}
+
+static inline cudaError_t fitq2_get_max_smem_per_block(int* out, int dev) {
+#ifdef __HIP_PLATFORM_AMD__
+    int warp_size = 0;
+    hipError_t werr = hipDeviceGetAttribute(&warp_size, hipDeviceAttributeWarpSize, dev);
+    if (werr != hipSuccess) return werr;
+    TORCH_CHECK(warp_size == 32,
+                "fitq2_enc: ROCm/HIP encoder requires Wave32 (warpSize == 32, RDNA gfx10xx/gfx11xx/gfx12xx), "
+                "got warpSize=", warp_size, " on device ", dev, " (CDNA Wave64 GPUs are not supported)");
+    return hipDeviceGetAttribute(out, hipDeviceAttributeMaxSharedMemoryPerBlock, dev);
+#else
+    int optin = 0;
+    cudaError_t err = cudaDeviceGetAttribute(&optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev);
+    if (err == cudaSuccess && optin > 0) {
+        *out = optin;
+        return cudaSuccess;
+    }
+    (void)cudaGetLastError();
+    return cudaDeviceGetAttribute(out, cudaDevAttrMaxSharedMemoryPerBlock, dev);
+#endif
+}
+
 void ensure_smem_for_device(int dev) {
     std::lock_guard<std::mutex> lk(g_ws_mu);
     if (g_smem_configured[dev]) return;
     const size_t sz = smem_bytes();
-    cudaError_t err = cudaFuncSetAttribute(
+    int max_smem = 0;
+    cudaError_t qerr = check_cuda_clear(fitq2_get_max_smem_per_block(&max_smem, dev));
+    TORCH_CHECK(qerr == cudaSuccess,
+                "fitq2_enc: failed to query max dynamic shared memory on device ", dev, ": ",
+                cudaGetErrorString(qerr));
+    TORCH_CHECK(max_smem > 0 && (size_t)max_smem >= sz,
+                "fitq2_enc: dynamic shared memory requirement (", sz, " B) exceeds device ", dev,
+                " limit (", max_smem, " B); use the compact fused FITQ 2.0 encoder (<= 48 KiB SMEM) "
+                "or a GPU with >= ", sz, " B shared memory per block");
+#if !defined(__HIP_PLATFORM_AMD__)
+    cudaError_t err = check_cuda_clear(cudaFuncSetAttribute(
         fitq2_viterbi_pass_kernel,
         cudaFuncAttributeMaxDynamicSharedMemorySize,
         (int)sz
-    );
+    ));
     TORCH_CHECK(err == cudaSuccess, "fitq2_enc: cudaFuncSetAttribute failed: ", cudaGetErrorString(err));
+#endif
     g_smem_configured[dev] = true;
 }
 
@@ -912,5 +961,7 @@ at::Tensor decode(
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
     m.def("encode_tiles", &encode_tiles, "FITQ 2.0-dev tail-biting Viterbi encoder with cyclic multi-start");
     m.def("decode", &decode, "FITQ 2.0-dev u8 decoder");
+    m.def("smem_bytes", []() -> int64_t { return (int64_t)smem_bytes(); },
+          "Dynamic shared memory requirement (bytes) of fitq2_viterbi_pass_kernel");
     m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
 }

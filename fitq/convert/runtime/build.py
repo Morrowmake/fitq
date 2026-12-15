@@ -61,13 +61,11 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "hx_syav_fused": ("enc/syav_fused.cu", []),
     "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
 }
-# NVIDIA-only >64 KiB SMEM / persistent fused kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
+# NVIDIA-only >64 KiB SMEM / persistent fused FITQ 1.0 kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
+# FITQ 2.0-dev compact fused kernels (fitq2_v16_fused / fitq2_v8_fused / fitq2_v4_fused) use <= 48 KiB SMEM and are HIP-clean.
 CUDA_ONLY_KERNELS = frozenset({
     "hx_syav_fused",
     "hx_pmsplit_q2_fused",
-    "fitq2_v16_fused",
-    "fitq2_v8_fused",
-    "fitq2_v4_fused",
 })
 # Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
 # pre-Ampere architectures never build, load or sign them.
