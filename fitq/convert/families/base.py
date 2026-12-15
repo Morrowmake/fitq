@@ -51,6 +51,10 @@ class FamilyAdapter(ABC):
     # checkpoint's own pages without renaming/restacking/concatenating) opt in by setting this True.
     expert_source_mmap_ok: bool = False
     offload_tap_chunk: int | None = None
+    # False = this run never allocates ExpertTap/expert_hessians buffers (no expert Hessian
+    # capture or consumption): _plan_layer_offload then plans without them; None/True = unknown
+    # or present, keeping the conservative estimate. Set by the hout/convert runners.
+    expert_taps_alloc: bool | None = None
     offload_vram_headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES
     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
     offload_log = None
@@ -321,7 +325,13 @@ class FamilyAdapter(ABC):
         per_exp_bytes = max(1, exp_bytes // E)
         dense_bytes = sum(_bytes(t) for k, t in raw.items() if k not in exp_names)
         tap_cfg = getattr(self, "offload_tap_chunk", None)
-        tap_c = min(E, DEFAULT_OFFLOAD_TAP_CHUNK if tap_cfg is None else int(tap_cfg))
+        if tap_cfg is None:
+            # The tap working set below only exists when this run actually captures (hout) or
+            # consumes (convert) expert Hessian statistics; runners set expert_taps_alloc=False
+            # when they do not (e.g. --experts off). Unknown (None) keeps the conservative default.
+            tap_c = 0 if (getattr(self, "expert_taps_alloc", None) is False) else min(E, DEFAULT_OFFLOAD_TAP_CHUNK)
+        else:
+            tap_c = min(E, int(tap_cfg))
         # Peak ExpertTap + expert_hessians GPU working set for C = tap_c experts:
         # ExpertTap accumulates R [C, D, D] + Rd [C, I, I] + Ad [C, I, I] in fp64 (8 B) and
         # materializes fp32 copies (4 B) simultaneously in tap.result() (+ Hall [D, D] 12 B):

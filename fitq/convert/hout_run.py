@@ -72,6 +72,9 @@ def main():
         offload_expert_chunk=a.offload_expert_chunk,
         expert_source=a.expert_source,
     )
+    # only --experts off means no expert H_out capture in this run -> no ExpertTap/expert_hessians
+    # buffers to plan for (see _plan_layer_offload); loop/on/twosided keep the conservative estimate.
+    arch.expert_taps_alloc = (a.experts != "off")
     ids = torch.load(a.ids, map_location="cpu")
     text = json.loads(Path(a.text_json).read_text())
     from fitq.convert.sources import load_valid_mask

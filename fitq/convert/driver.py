@@ -677,6 +677,14 @@ def main(argv=None):
                     mtp_assembled=mtp_assembled,
                 )
 
+    # ExpertTap + expert_hessians buffers exist only when this run captures or consumes expert
+    # Hessian statistics: with no HoutSource there is nothing to tap; with one, the manifest's
+    # verified arith.experts records whether the statistics carry expert H_out ("off" = none).
+    _hsrc_exp_mode = None
+    if hsrc is not None and hsrc.manifest is not None:
+        _hsrc_exp_mode = (hsrc.manifest.get("arith") or {}).get("experts")
+    arch.expert_taps_alloc = (_hsrc_exp_mode not in (None, "off"))
+
     def hout_state():
         if hsrc is None:
             return dict(state["hout"]) if state.get("hout") else None
