@@ -174,9 +174,10 @@ def test_lm_head_fq6_standin_calibration_and_tight_vram_trade(tmp_path: Path):
     kl_p6_raw = 3.30e-4 / HEAD_FQ6_VS_PLAIN6_RATIO
 
     c20 = calibrate_head_curve_point(kl_p6_raw, kl_p8_raw, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev")
-    assert set(c20) == {"fq6", "8"}
+    assert set(c20) == {"fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8"}
     assert c20["8"] == pytest.approx(kl_p8_raw * HEAD_STANDIN_CALIB_20, rel=1e-6)
     assert c20["fq6"] == pytest.approx(3.30e-4 * HEAD_STANDIN_CALIB_20, rel=1e-6)
+    assert c20["fq4"] > c20["fq4p5"] > c20["fq5"] > c20["fq5p5"] > c20["fq6"] > c20["8"]
     delta_20 = c20["fq6"] - c20["8"]
     assert delta_20 == pytest.approx(0.0001258, rel=1e-3)
     # Ratio fq6/plain8 is preserved
@@ -211,7 +212,12 @@ def test_lm_head_fq6_standin_calibration_and_tight_vram_trade(tmp_path: Path):
     tight = automap.generate(
         mdir, target_gb=ref_4b * 0.96, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True,
     )
-    assert tight["summary"]["head_width"] == "fq6"
+    assert tight["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
+    tight_fq6 = automap.generate(
+        mdir, target_gb=ref_4b * 0.96, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir,
+        allow_lowbit=True, role_widths=["lm_head=fq6,8"],
+    )
+    assert tight_fq6["summary"]["head_width"] == "fq6"
 
 
 # ---------------------------------------------------------------------------------------------------- Fix 3

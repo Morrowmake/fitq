@@ -149,25 +149,62 @@ HEAD_STANDIN_CALIB_10 = 1.0
 HEAD_STANDIN_CALIB_20 = 0.5
 
 
+HEAD_ALLOWED_20: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
+
+
 def calibrate_head_curve_point(
     kl_plain6: float,
     kl_plain8: float,
     *,
     head_ratio: float,
     fmt: str = "1.0",
+    kl_fq4: float | None = None,
 ) -> dict[str, float]:
-    """Calibrate ``lm_head`` ``{t6|fq6, 8}`` KL curve from rotated plain-6 / plain-8 stand-in KL means."""
-    if fmt == "2.0-dev":
-        hi_key = "fq6"
-        calib = HEAD_STANDIN_CALIB_20
-    elif fmt == "1.0":
-        hi_key = "t6"
-        calib = HEAD_STANDIN_CALIB_10
-    else:
+    """Calibrate ``lm_head`` KL curve from rotated stand-in KL means.
+
+    - ``fmt='1.0'``: frozen ``{"t6", "8"}`` at ``1.0x``.
+    - ``fmt='2.0-dev'``: monotone calibrated curve across ``("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")``
+      at ``HEAD_STANDIN_CALIB_20 = 0.5`` (linearly interpolating in ``WIDTH_MSE_20`` between calibrated
+      ``fq4`` and ``fq6``; extrapolating ``fq4`` from ``fq6`` via ``WIDTH_MSE_20`` when ``kl_fq4`` is absent).
+    """
+    if fmt == "1.0":
+        kl_p8 = max(0.0, float(kl_plain8)) * HEAD_STANDIN_CALIB_10
+        kl_hi = max(max(0.0, float(kl_plain6)) * float(head_ratio) * HEAD_STANDIN_CALIB_10, kl_p8)
+        return {"t6": round(kl_hi, 10), "8": round(kl_p8, 10)}
+    if fmt != "2.0-dev":
         raise ValueError(f"unsupported FITQ format {fmt!r}; expected '1.0' or '2.0-dev'")
+
+    calib = HEAD_STANDIN_CALIB_20
     kl_p8 = max(0.0, float(kl_plain8)) * calib
-    kl_hi = max(max(0.0, float(kl_plain6)) * float(head_ratio) * calib, kl_p8)
-    return {hi_key: round(kl_hi, 10), "8": round(kl_p8, 10)}
+    kl_fq6 = max(max(0.0, float(kl_plain6)) * float(head_ratio) * calib, kl_p8)
+    w_mse = width_mse_map("2.0-dev")
+    m4 = float(w_mse["fq4"])
+    m6 = float(w_mse["fq6"])
+    if kl_fq4 is not None:
+        fq4_val = float(kl_fq4)
+        if not math.isfinite(fq4_val) or fq4_val < 0.0:
+            raise ValueError(f"kl_fq4 must be finite and >= 0, got {kl_fq4!r}")
+        kl_4 = max(fq4_val * calib, kl_fq6)
+    else:
+        kl_4 = max(kl_fq6 * (m4 / max(m6, 1e-12)), kl_fq6)
+
+    dm = max(m4 - m6, 1e-12)
+    curve: dict[str, float] = {}
+    for w in HEAD_ALLOWED_20[:-1]:
+        if w == "fq4":
+            v = kl_4
+        elif w == "fq6":
+            v = kl_fq6
+        else:
+            t = max(0.0, min(1.0, (float(w_mse[w]) - m6) / dm))
+            v = kl_fq6 + t * (kl_4 - kl_fq6)
+        curve[w] = round(v, 10)
+    curve["8"] = round(kl_p8, 10)
+    run = None
+    for w in HEAD_ALLOWED_20:
+        run = curve[w] if run is None else min(run, curve[w])
+        curve[w] = run
+    return curve
 
 ROLE_GROUPS_2PT: tuple[str, ...] = ("attn", "mlp", "experts_down", "experts_gate_up")
 
@@ -565,7 +602,11 @@ def probe_spec_to_width(spec_name: str, *, fmt: str = "1.0") -> str | None:
     s = str(spec_name).strip()
     if fmt == "2.0-dev":
         w = s[:-3] if s.endswith("_eq") else s
-        return w if w in _WIDTH_SORT_ORDER else None
+        if w in _WIDTH_SORT_ORDER:
+            return w
+        if w.startswith("t") and ("fq" + w[1:]) in _WIDTH_SORT_ORDER:
+            return "fq" + w[1:]
+        return None
     if s in _SPEC_TO_WIDTH_10:
         return _SPEC_TO_WIDTH_10[s]
     return s if s in _WIDTH_TO_SPEC_10 else None
@@ -628,7 +669,21 @@ def patch_curve_with_measured_lowbit(
     if width_key not in w_mse:
         raise ValueError(f"unknown width {width_key!r} for format {fmt!r}")
 
-    out = {w: float(curve.get(w, 0.0)) for w in w_order}
+    if fmt == "2.0-dev" and not any(w in curve for w in w_order if w != "8"):
+        _alias_10_to_20 = {"2": "fq2", "2.5": "fq2p5", "3": "fq3", "3.5": "fq3p5", "4": "fq4", "t5": "fq5", "t6": "fq6", "8": "8"}
+        mapped = {_alias_10_to_20[k]: float(v) for k, v in curve.items() if k in _alias_10_to_20}
+        if mapped:
+            out = {}
+            for w in w_order:
+                if w in mapped:
+                    out[w] = mapped[w]
+                else:
+                    nw = min(mapped, key=lambda mw: abs(_WIDTH_SORT_ORDER[mw] - _WIDTH_SORT_ORDER[w]))
+                    out[w] = mapped[nw] * (float(w_mse[w]) / max(float(w_mse[nw]), 1e-12))
+        else:
+            out = {w: float(curve.get(w, 0.0)) for w in w_order}
+    else:
+        out = {w: float(curve.get(w, 0.0)) for w in w_order}
     b_meas = _WIDTH_SORT_ORDER[width_key]
     m_meas = float(w_mse[width_key])
     lp_w = low_probe_width if (low_probe_width in w_mse and _WIDTH_SORT_ORDER[low_probe_width] > b_meas) else None

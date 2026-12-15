@@ -587,7 +587,7 @@ _SENS_WIDTH_ALIAS_20: dict[str, str] = {
 _DENSE_ATTN_FLOOR_LADDER_20: tuple[str, ...] = ("fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
 _MOE_ATTN_SHARED_FLOOR_LADDER_20: tuple[str, ...] = ("fq4", "fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
 _END_LAYER_SOFT_FLOOR_LADDER_20: tuple[str, ...] = ("fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
-_HEAD_SENSITIVITY_ALLOWED_20: tuple[str, ...] = ("fq6", "8")
+_HEAD_SENSITIVITY_ALLOWED_20: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
 
 
 def _parse_role_widths_20(
@@ -1185,15 +1185,19 @@ def _allowed_for_unit_20(
         return _HEAD_SENSITIVITY_ALLOWED_20 if alloc == "sensitivity" else ("8",)
     max_w = "fq6" if (is_moe and prefer_speed and u.role in ("attn", "linear_attn", "shared") and cap_level == 0) else "8"
     hi_idx = WIDTH_ORDER_20.index(max_w)
-    if is_moe and u.role in ("attn", "linear_attn", "shared"):
-        role_floor = _MOE_ATTN_SHARED_FLOOR_LADDER_20[min(max(0, floor_relax), len(_MOE_ATTN_SHARED_FLOOR_LADDER_20) - 1)]
-    elif (not is_moe) and u.role in ("attn", "linear_attn"):
-        role_floor = _DENSE_ATTN_FLOOR_LADDER_20[min(max(0, floor_relax), len(_DENSE_ATTN_FLOOR_LADDER_20) - 1)]
+    if alloc == "fast":
+        if is_moe and u.role in ("attn", "linear_attn", "shared"):
+            role_floor = _MOE_ATTN_SHARED_FLOOR_LADDER_20[min(max(0, floor_relax), len(_MOE_ATTN_SHARED_FLOOR_LADDER_20) - 1)]
+        elif (not is_moe) and u.role in ("attn", "linear_attn"):
+            role_floor = _DENSE_ATTN_FLOOR_LADDER_20[min(max(0, floor_relax), len(_DENSE_ATTN_FLOOR_LADDER_20) - 1)]
+        else:
+            role_floor = "fq0p5"
+        if n_layers >= 2 and u.layer in (0, n_layers - 1):
+            end_floor = _END_LAYER_SOFT_FLOOR_LADDER_20[min(max(0, end_floor_relax), len(_END_LAYER_SOFT_FLOOR_LADDER_20) - 1)]
+        else:
+            end_floor = "fq0p5"
     else:
         role_floor = "fq0p5"
-    if alloc == "fast" and n_layers >= 2 and u.layer in (0, n_layers - 1):
-        end_floor = _END_LAYER_SOFT_FLOOR_LADDER_20[min(max(0, end_floor_relax), len(_END_LAYER_SOFT_FLOOR_LADDER_20) - 1)]
-    else:
         end_floor = "fq0p5"
     lo_idx = min(hi_idx, max(WIDTH_ORDER_20.index(role_floor), WIDTH_ORDER_20.index(end_floor)))
     return WIDTH_ORDER_20[lo_idx : hi_idx + 1]
@@ -1517,7 +1521,7 @@ def generate(
         if u.role in eff_role_widths:
             return eff_role_widths[u.role][0]
         if u.role == "lm_head":
-            return ("fq6" if is_20 else "t6") if head_in_solver else "8"
+            return ("fq4" if is_20 else "t6") if head_in_solver else "8"
         return "fq0p5" if is_20 else "2"
 
     def _hard_max_w(u: AllocUnit) -> str:

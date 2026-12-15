@@ -1442,31 +1442,46 @@ def run_auto_sensitivity(
             W_head_dev = _ensure_head_dev()
             head_curve_by_domain, h_seed = {}, _unit_seed("head", seed)
             head_bytes = int(W_head_dev.numel()) * int(W_head_dev.element_size())
-            if dev.type != "cuda" or _vram_budget_bytes(dev, reserve_gib=3.0) >= 3 * head_bytes:
-                W_qs = [_rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
-                        for b_h, off_h in ((6, 0), (8, 101))]
-                kl6_rows, kl8_rows = _stream_kl_batched(
+            head_specs: list[tuple[int, int, float | None, float | None]] = [(6, 0, None, None), (8, 101, None, None)]
+            if is_20:
+                _, fq4_qm, fq4_cs = standin_spec_for_width("fq4", fmt="2.0-dev")
+                head_specs.append((TRUNK_PROBE_BITS, 202, fq4_qm, fq4_cs))
+            if dev.type != "cuda" or _vram_budget_bytes(dev, reserve_gib=3.0) >= (len(head_specs) + 1) * head_bytes:
+                W_qs = [
+                    _rotated_standin_detail(
+                        W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192,
+                        qmax=qm_h, clip_sigma=cs_h,
+                    )[0]
+                    for b_h, off_h, qm_h, cs_h in head_specs
+                ]
+                kl_list = _stream_kl_batched(
                     arch, h_final_norm_cpu, W_head_dev, W_qs, dev, dtype, mode="head", head_u=head_u,
                     kl_mask=kl_mask, valid_mask=valid_mask,
                 )
                 del W_qs
             else:
-                res_h = []
-                for b_h, off_h in ((6, 0), (8, 101)):
-                    W_q = _rotated_standin_detail(W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192)[0]
-                    res_h.append(_stream_kl_batched(
+                kl_list = []
+                for b_h, off_h, qm_h, cs_h in head_specs:
+                    W_q = _rotated_standin_detail(
+                        W_head_dev, bits=b_h, seed=h_seed + off_h, rot_out=False, chunk_rows=8192,
+                        qmax=qm_h, clip_sigma=cs_h,
+                    )[0]
+                    kl_list.append(_stream_kl_batched(
                         arch, h_final_norm_cpu, W_head_dev, [W_q], dev, dtype, mode="head", head_u=head_u,
                         kl_mask=kl_mask, valid_mask=valid_mask,
                     )[0])
                     del W_q
                     _free_mem(dev)
-                kl6_rows, kl8_rows = res_h
+            kl6_rows, kl8_rows = kl_list[0], kl_list[1]
+            kl4_rows = kl_list[2] if is_20 else None
             head_ratio = HEAD_FQ6_VS_PLAIN6_RATIO if is_20 else HEAD_T6_VS_PLAIN6_RATIO
             for d, r_idxs in dom_rows.items():
                 kl_p8_raw = _weighted_domain_mean(kl8_rows, r_idxs, row_kl_weights)
                 kl_p6_raw = _weighted_domain_mean(kl6_rows, r_idxs, row_kl_weights)
+                kl_fq4_raw = _weighted_domain_mean(kl4_rows, r_idxs, row_kl_weights) if kl4_rows is not None else None
                 head_curve_by_domain[d] = calibrate_head_curve_point(
                     kl_p6_raw, kl_p8_raw, head_ratio=head_ratio, fmt=("2.0-dev" if is_20 else "1.0"),
+                    kl_fq4=kl_fq4_raw,
                 )
         stream_stats = {
             "wave_size": int(W_wave), "num_waves": len(waves),

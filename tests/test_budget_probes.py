@@ -272,10 +272,11 @@ def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     assert automap.WIDTH_BITS_20[l2_w_shrunk] > automap.WIDTH_BITS_20[l2_w_raw], (l2_w_shrunk, l2_w_raw)
     assert automap.WIDTH_BITS_20[l2_w_shrunk] >= 1.5
 
-    # At ultra-low 2.0 bpw, any dense unit pushed below low_probe_bits (< 1.0) is flagged by cliff verification
-    gen_low = automap.generate(mdir, bpw=2.0, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
+    # At ultra-low 1.5 bpw (floorless 2.0-dev), L2.mlp.down_proj pushed below low_probe_bits (< 1.0) is flagged
+    gen_low = automap.generate(mdir, bpw=1.5, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
     flagged_low = automap.find_dense_units_below_probe(gen_low["width_map"], info["units"], sdir, fmt="2.0-dev")
     assert any(fl["uid"] == "L2.mlp.down_proj" for fl in flagged_low)
+    assert any(fl["role"] == "attn" for fl in flagged_low)
 
 
 def test_patch_curve_and_real_verify_lowbit_dense_cliff(tmp_path: Path):
