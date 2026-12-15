@@ -1815,7 +1815,7 @@ def format_summary(summary: dict[str, Any]) -> str:
     for w in summary.get("warnings") or []:
         lines.append(f"  WARNING: {w}")
     if summary.get("wrote_output"):
-        lines.append(f"  Ready for quantization: fitq quantize --text {summary['out']} ...")
+        lines.append(f"  Ready for conversion: fitq convert MODEL OUT --calib {summary['out']}")
     return "\n".join(lines)
 
 
@@ -1974,7 +1974,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--seed", type=int, default=0, help="Deterministic prompt/anchor sampling seed (default: 0)")
     p.add_argument("--timeout", type=float, default=300.0, help="Per-request HTTP timeout in seconds (default: 300)")
     p.add_argument("--retries", type=int, default=2, help="Transient HTTP retry count (default: 2)")
-    p.add_argument("--report-json", default=None, help="Optional path to write the machine-readable JSON summary")
+    p.add_argument("--report", "--report-json", dest="report_json", default=None, metavar="REPORT.json",
+                   help="Optional path to write the machine-readable JSON summary (alias: --report-json)")
     return p
 
 

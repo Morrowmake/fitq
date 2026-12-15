@@ -3,13 +3,14 @@
 """Unified ``fitq`` command-line interface.
 
 Usage:
-    fitq plan [args...]             Preview size, VRAM, KV cache, and bit breakdown (no GPU)
-    fitq self-calib [args...]       Generate on-policy calibration text via an OpenAI-compatible API
-    fitq quantize [args...]         End-to-end FITQ quantization (single or multi-GPU)
-    fitq eval [args...]             Measure KL divergence, top-1 match, and perplexity vs. original
-    fitq eval-compare A B [args...] Paired statistical comparison of two fitq eval JSON reports
-    fitq drafter [args...]          Convert a speculative drafter to FITQ
-    fitq verify DIR [args...]       Verify integrity, SHA-256, format compliance, and TP safety
+    fitq convert MODEL OUT [args...]  End-to-end FITQ quantization (single or multi-GPU; alias: fitq quantize)
+    fitq plan MODEL [args...]         Preview FITQ 2.0 bitrates, sizes, and estimated time (no GPU)
+    fitq probe [--json]               Detect GPUs, FP64 tier, RAM, /dev/shm, disk, and fast kernels
+    fitq self-calib [args...]         Generate on-policy calibration text via an OpenAI-compatible API
+    fitq verify DIR [args...]         Verify integrity, SHA-256, format compliance, and TP safety
+    fitq eval ORIG QUANT [args...]    Measure KL divergence, top-1 match, and perplexity vs. original
+    fitq eval-compare A B [args...]   Paired statistical comparison of two fitq eval JSON reports
+    fitq drafter SRC TARGET OUT       Convert a speculative drafter to FITQ
 """
 from __future__ import annotations
 
@@ -48,25 +49,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq {__version__}")
         return 0
     cmd, rest = args[0], args[1:]
+    if cmd in ("convert", "quantize", "encode"):
+        return _dispatch_module("fitq.quantize", rest)
     if cmd == "plan":
         return _dispatch_module("fitq.plan", rest)
+    if cmd == "probe":
+        return _dispatch_module("fitq.probe", rest)
     if cmd == "self-calib":
         return _dispatch_module("fitq.text.self_calib", rest)
-    if cmd == "quantize":
-        return _dispatch_module("fitq.quantize", rest)
+    if cmd == "verify":
+        return _dispatch_module("fitq.verify", rest)
     if cmd == "eval":
         return _dispatch_module("fitq.eval", rest)
     if cmd == "eval-compare":
         return _dispatch_module("fitq.eval_compare", rest)
     if cmd == "drafter":
         return _dispatch_module("fitq.convert.drafter", rest)
-    if cmd == "verify":
-        return _dispatch_module("fitq.verify", rest)
+    # Internal / advanced module dispatch aliases (intentionally omitted from top-level --help)
     if cmd == "patch-header":
         return _dispatch_module("fitq.format.patch_header", rest)
-    # Internal / advanced module dispatch aliases (intentionally omitted from top-level --help)
-    if cmd == "convert":
-        return _dispatch_module("fitq.convert.driver", rest)
     if cmd == "hout":
         return _dispatch_module("fitq.convert.hout", rest)
     print(f"fitq: unknown subcommand {cmd!r}\n\n{__doc__.strip()}", file=sys.stderr)

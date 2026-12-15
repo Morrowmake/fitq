@@ -591,17 +591,41 @@ def convert(
         clear_workspaces()
 
 
+class _DrafterArgumentParser(argparse.ArgumentParser):
+    """Support positional ``fitq drafter SRC TARGET OUT`` alongside ``--model`` / ``--target`` / ``--out``."""
+
+    def parse_args(self, args=None, namespace=None):
+        ns = super().parse_args(args, namespace)
+        for pos_k, opt_k, lbl in (("model_pos", "model", "SRC/--model"), ("target_pos", "target", "TARGET/--target"), ("out_pos", "out", "OUT/--out")):
+            pv, ov = getattr(ns, pos_k, None), getattr(ns, opt_k, None)
+            if pv and ov and pv != ov:
+                self.error(f"{lbl} specified twice: {pv!r} and {ov!r}")
+            val = ov or pv
+            if not val:
+                self.error(f"{lbl} is required")
+            setattr(ns, opt_k, val)
+        if getattr(ns, "format", None) == "2.0":
+            ns.format = "2.0-dev"
+        return ns
+
+
 def parser() -> argparse.ArgumentParser:
-    ap = argparse.ArgumentParser(prog="fitq drafter", description=__doc__.split("\n")[0])
+    ap = _DrafterArgumentParser(prog="fitq drafter", description=__doc__.split("\n")[0])
     g_core = ap.add_argument_group("Core")
-    g_core.add_argument("--model", required=True, help="drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
-    g_core.add_argument("--target", required=True, help="target FITQ file (or model folder) this drafter pairs with")
-    g_core.add_argument("--out", required=True, help=f"output drafter folder or {FILE_EXT} file")
+    g_core.add_argument("model_pos", nargs="?", default=None, metavar="SRC",
+                        help="drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
+    g_core.add_argument("target_pos", nargs="?", default=None, metavar="TARGET",
+                        help="target FITQ file (or model folder) this drafter pairs with")
+    g_core.add_argument("out_pos", nargs="?", default=None, metavar="OUT",
+                        help=f"output drafter folder or {FILE_EXT} file")
+    g_core.add_argument("--model", default=None, help=argparse.SUPPRESS)
+    g_core.add_argument("--target", default=None, help=argparse.SUPPRESS)
+    g_core.add_argument("--out", default=None, help=argparse.SUPPRESS)
     g_core.add_argument(
         "--linear",
         default="plain8",
         choices=KINDS,
-        help="linear weight code: plain8 (default, unrotated) | t6/t5/t4 (format 1.0) | fq6/fq5/fq4 (format 2.0-dev)",
+        help="linear weight code: plain8 (default, unrotated) | fq6/fq5/fq4 (2.0-dev) | t6/t5/t4 (1.0)",
     )
     g_core.add_argument("--hot-vocab", default=None, help="optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
 
@@ -609,7 +633,8 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--effort", default=None, help="code effort for packed drafters (e.g. 1x, 2x, keep1024)")
     g_adv.add_argument("--prefix", default="", help="built-in drafter: only tensors whose name starts with PREFIX")
     g_adv.add_argument("--linear-re", default=LINEAR_RE, help="regex for 2D matrices (after PREFIX) stored in --linear")
-    g_adv.add_argument("--format", default="1.0", choices=FORMATS, help="FITQ container format (default: 1.0; or 2.0-dev)")
+    g_adv.add_argument("--format", default="2.0-dev", choices=("2.0-dev", "2.0", "1.0"),
+                       help="FITQ container format (default: 2.0-dev; or 1.0)")
     g_adv.add_argument("--starts", type=int, default=None, choices=(1, 2, 4), help="cyclic multi-start count for 2.0-dev packed drafters (default: 2 on 2.0-dev, 1 on 1.0)")
     g_adv.add_argument("--seed", type=int, default=0)
     g_adv.add_argument(

@@ -6,10 +6,10 @@ Inspects ONLY ``config.json`` and ``*.safetensors`` headers (zero weight bytes l
 and prints a plain-English sizing, VRAM, KV cache, width-breakdown, TP-compatibility, and conversion-resource plan.
 
 Examples:
+    fitq plan /path/to/model
+    fitq plan /path/to/model --bpw 3.5 --json
+    fitq plan /path/to/model --size 14G
     fitq plan --model /path/to/model --vram 24GB --context 32k --users 1
-    fitq plan --model /path/to/model --vram 64GiB --cards 2 --context 128k --users 8 --kv-dtype q8
-    fitq plan --model /path/to/model --target-gb 18.6 --context 128k --users 1
-    fitq plan --model /path/to/model --bpw 4.0 --prefer-speed --json
 """
 from __future__ import annotations
 
@@ -30,6 +30,16 @@ from fitq.budget.solver import (
     build_automap_kwargs,
     enforce_prefer_speed_moe,
     validate_targeting_opts,
+)
+from fitq.cli_ux import (
+    DEFAULT_FORMAT,
+    VALID_PRESETS,
+    VALID_QUALITY_LEGACY,
+    compute_bitrate_menu,
+    format_bitrate_menu,
+    normalize_format_arg,
+    normalize_preset_and_quality,
+    parse_size_gb,
 )
 from fitq.format.codes import parse_bits
 from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max, validate_tp_safe
@@ -86,20 +96,21 @@ def add_targeting_arguments(
                       help="Concurrent users / sequences (default: 1)")
     g_hw.add_argument("--kv-dtype", choices=["bf16", "q8"], default="bf16",
                       help="KV cache dtype: bf16 (default) or q8")
-    g_hw.add_argument("--target-gb", type=float, default=None,
-                      help="Target on-disk size in GB (1e9 bytes; mixed-width FITQ auto-allocation)")
+    g_hw.add_argument("--size", "--target-gb", dest="target_gb", default=None, metavar="GB",
+                      help="Target GPU weight size in GB (accepts e.g. 14G, 14GB, 14; host tables shown separately)")
     g_hw.add_argument("--bpw", type=float, default=None,
-                      help="Target average bits per weight (2.0..8.0; mixed-width FITQ auto-allocation)")
+                      help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
-    g_opt.add_argument("--quality", choices=["fast", "standard", "max"], default=None,
-                       help="Calibration quality tier: max (default — two-sided Hessians + asymmetric 2x search effort "
-                            "(t2=2048, t2p5=1024, t3=512 constrained, t3p5..t6=1024 dense / 512 routed) + "
-                            "fast 32-row KL sensitivity & auto-scaled clean MoE routing pass; resolves cleanly to "
-                            "fixed-width two-sided + 2x effort with --bits/--width-map), "
-                            "standard (two-sided Hessians, 1x effort, no sensitivity scan), "
-                            "fast (one-sided H_in only, 1x effort)")
+    g_opt.add_argument("--preset", choices=list(VALID_PRESETS), default=None,
+                       help="Speed/quality preset: balanced (default — 2-sided H_out, lighter sens, starts=1), "
+                            "max (flagship — full sens, 16x8K long-ctx, starts=2, H_out), "
+                            "fast (1-sided H_in only, skips H_out & heavy sens)")
+    g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None,
+                       help="Backward-compatible alias for --preset (fast | standard | balanced | max)")
     g_opt.add_argument("--prefer-speed", action="store_true",
-                       help="MoE only: cap always-read non-expert layers at t6 with mild active-read weight (refused on dense)")
+                       help="MoE only: cap always-read non-expert layers and bias toward faster active reads (refused on dense)")
+    g_adv.add_argument("--max-codes", type=int, default=None, metavar="N",
+                       help="MoE per-expert allocator: max distinct codes per expert unit (default: 4, or 3 with --prefer-speed)")
 
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="{2,2.5,3,3.5,4,5,6}",
                        help="Uniform FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")
@@ -157,7 +168,11 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         reserve_gib = mem.parse_vram_gib(a.reserve)
         context_tokens = mem.parse_context(a.context) if context_explicit else 4096
         mem.drafter_footprint_gib(a.drafter)
-        fitq_fmt = str(getattr(a, "format", "1.0") or "1.0")
+        fitq_fmt = normalize_format_arg(getattr(a, "format", None), default=DEFAULT_FORMAT)
+        target_gb_val = parse_size_gb(a.target_gb) if a.target_gb is not None else None
+        preset_lbl, eff_quality, quality_explicit = normalize_preset_and_quality(
+            getattr(a, "preset", None), getattr(a, "quality", None)
+        )
         role_widths = (
             automap._parse_role_widths_20(getattr(a, "role_widths", None))
             if fitq_fmt == "2.0-dev"
@@ -193,8 +208,6 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     single_node = bool(getattr(a, "single_node", False))
     rot_in_sharded_max = None if single_node else DEFAULT_SHARDED_ROT_IN_MAX
     tp_safe = 1
-    quality_explicit = a.quality is not None
-    eff_quality = str(a.quality) if quality_explicit else "max"
 
     if a.alloc is not None:
         eff_alloc = a.alloc
@@ -217,10 +230,11 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "reserve_gib": reserve_gib,
         "drafter": a.drafter,
         "include_vision_vram": bool(a.include_vision_vram),
-        "target_gb": a.target_gb,
+        "target_gb": target_gb_val,
         "bpw": a.bpw,
         "bits": a.bits,
         "prefer_speed": bool(a.prefer_speed),
+        "max_codes": getattr(a, "max_codes", None),
         "vision": a.vision,
         "mtp": a.mtp,
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
@@ -234,10 +248,11 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "probe_pair": str(getattr(a, "probe_pair", DEFAULT_PROBE_PAIR) or DEFAULT_PROBE_PAIR),
         "probe_pair_explicit": bool(getattr(a, "_probe_pair_explicit", False)),
         "fmt": fitq_fmt,
+        "preset": preset_lbl,
         "quality": eff_quality,
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
-        "allow_lowbit": bool(getattr(a, "allow_lowbit", False)),
+        "allow_lowbit": True if fitq_fmt == "2.0-dev" else bool(getattr(a, "allow_lowbit", False)),
         "dense_chaos_debias": bool(getattr(a, "dense_chaos_debias", False)),
         "depth_rebalance_beta": getattr(a, "depth_rebalance_beta", None),
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
@@ -403,10 +418,20 @@ def format_plan_table(plan: dict) -> str:
     tp_str = ", ".join(f"TP={n}" for n in s["native_tp"])
     codes_str = ", ".join(f"{k} {v * 100:.1f}%" for k, v in s["code_shares"].items())
 
+    fmt_tag = "FITQ 2.0" if s.get("fitq_format") == "2.0-dev" else "FITQ 1.0"
+    gpu_gb = float(s.get("gpu_weights_gb", s["disk_gb"]))
+    host_tbl_gb = float(s.get("host_table_gb", 0.0))
     lines = [
-        f"FITQ Quantization Plan ({arch_kind}, {s['n_layers']} layers, {s['total_params'] / 1e9:.2f}B params)",
+        f"{fmt_tag} Quantization Plan ({arch_kind}, {s['n_layers']} layers, {s['total_params'] / 1e9:.2f}B params)",
         "=" * 74,
         f"  {'On-disk size (calculated):':30s} {s['disk_gb']:7.2f} GB  ({vis_note})",
+        *(
+            [
+                f"  {'GPU weights / Host tables:':30s} {gpu_gb:7.2f} GB GPU + {host_tbl_gb:.2f} GB host tables ({s.get('table_mode', 'int8row')})"
+            ]
+            if host_tbl_gb > 0.0
+            else []
+        ),
         f"  {'Average width (trunk):':30s} {s['predicted_bpw']:7.2f} bpw  (total {s['predicted_total_bpw']:.2f} bpw)",
         f"  {'Width breakdown:':30s} {codes_str}",
         f"  {'Allocator / quality:':30s} {s['alloc']} ({s['allocation_source']}) / {plan['quality']}"
@@ -457,21 +482,39 @@ def format_plan_table(plan: dict) -> str:
     return "\n".join(lines)
 
 
+class _PlanArgumentParser(argparse.ArgumentParser):
+    """Support positional ``fitq plan MODEL`` alongside backward-compatible ``--model``."""
+
+    def parse_args(self, args=None, namespace=None):
+        ns = super().parse_args(args, namespace)
+        pos = getattr(ns, "model_pos", None)
+        opt = getattr(ns, "model", None)
+        if pos and opt and pos != opt:
+            self.error(f"model specified twice: positional {pos!r} and --model {opt!r}")
+        resolved = opt or pos
+        if not resolved:
+            self.error("MODEL is required (pass positional MODEL or --model PATH)")
+        ns.model = resolved
+        return ns
+
+
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+    p = _PlanArgumentParser(
         prog="fitq plan",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     g_model = p.add_argument_group("Model")
-    g_model.add_argument("--model", required=True, help="HuggingFace model directory (config.json + safetensors)")
+    g_model.add_argument("model_pos", nargs="?", default=None, metavar="MODEL",
+                         help="Local Hugging Face model directory or Hub repo ID (e.g. Qwen/Qwen3-8B)")
+    g_model.add_argument("--model", default=None, help="Backward-compatible alias for positional MODEL")
     g_hw = p.add_argument_group("Target Serving Hardware / Size")
     g_opt = p.add_argument_group("Options")
     g_adv = p.add_argument_group("Advanced")
     add_targeting_arguments(p, hw_group=g_hw, opt_group=g_opt, adv_group=g_adv)
-    g_adv.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
-                       help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 codebooks & FP32 linear scales)")
-    g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit")
+    g_adv.add_argument("--format", default=DEFAULT_FORMAT, choices=["2.0-dev", "2.0", "1.0"],
+                       help="FITQ container format (default: 2.0-dev; '1.0' selects frozen FITQ 1.0)")
+    g_adv.add_argument("--allow-lowbit", action="store_true", help="Allow >1B weights at 2/2.5-bit on FITQ 1.0")
     g_opt.add_argument("--write-map", default=None, metavar="FILE", help="Optional path to write the planned qf-widthmap/1 JSON")
     g_opt.add_argument("--json", action="store_true", dest="as_json", help="Emit full plan as JSON")
     return p
@@ -611,6 +654,16 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(menu, indent=2))
             else:
                 print(format_context_menu(menu))
+            if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
+                print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
+            return 0
+        no_target = all(opts.get(k) is None for k in ("vram_gib", "target_gb", "bpw", "bits"))
+        if no_target and not a.write_map:
+            bmenu = compute_bitrate_menu(model_dir, opts)
+            if a.as_json:
+                print(json.dumps(bmenu, indent=2))
+            else:
+                print(format_bitrate_menu(bmenu))
             if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
                 print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
             return 0

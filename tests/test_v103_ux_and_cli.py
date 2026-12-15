@@ -159,7 +159,7 @@ def test_preflight_summary_card_is_five_lines_with_disk_advisory(tmp_path: Path,
     card_ok = ux.format_preflight_summary(
         plan,
         info={"n_layers": 32, "n_experts": 0},
-        smi_gpus={"0": (64 << 30, (8, 0))},
+        smi_gpus={g: (64 << 30, (8, 0)) for g in (plan.get("gpus") or ["0"])},
     )
     lines_ok = card_ok.splitlines()
     assert len(lines_ok) == 5

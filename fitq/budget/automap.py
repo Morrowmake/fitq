@@ -1004,6 +1004,7 @@ def _evaluate_per_expert_option(
     usage_res: tuple[list[float], list[float]] | None = None,
     allowed_widths: tuple[str, ...] | None = None,
     fmt: str = "1.0",
+    max_codes: int | None = None,
 ) -> dict | None:
     """Solve & price a per-expert MoE option at mean width ``layer_width``."""
     import numpy as np
@@ -1052,8 +1053,8 @@ def _evaluate_per_expert_option(
     mses = np.array([role_mse_map.get(w, w_mse[w]) for w in cands], dtype=float)
     errs = weights_e[:, None] * mses[None, :]
     budget = target_mean * float(n_experts) + 1e-9
-    max_codes = 3 if prefer_speed else 4
-    idx = pe.solve_capped(errs, ws, budget, max_codes=max_codes)
+    eff_max_codes = int(max_codes) if max_codes is not None else (3 if prefer_speed else 4)
+    idx = pe.solve_capped(errs, ws, budget, max_codes=eff_max_codes)
     pe_widths = [cands[int(i)] for i in idx]
 
     # Strict byte-budget conservation: mean width must match target_mean exactly (+0 B delta).
@@ -1371,10 +1372,14 @@ def generate(
     vram_per_card: list[float] | tuple[float, ...] | None = None, parallel: str = "tp",
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
     fmt: str = "1.0",
+    max_codes: int | None = None,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     if fmt not in ("1.0", "2.0-dev"):
         raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
+    if max_codes is not None and (isinstance(max_codes, bool) or int(max_codes) < 1):
+        raise AutoMapError(f"--max-codes must be an integer >= 1, got {max_codes!r}")
+    eff_max_codes = int(max_codes) if max_codes is not None else (3 if prefer_speed else 4)
     is_20 = fmt == "2.0-dev"
     w_bits = WIDTH_BITS_20 if is_20 else WIDTH_BITS
     w_code = WIDTH_CODE_20 if is_20 else WIDTH_CODE
@@ -1702,7 +1707,7 @@ def generate(
                 strict_cap=strict_cap,
                 speed_weight=speed_weight,
                 allow_lowbit=eff_pe_allow_lowbit,
-                max_codes=3 if prefer_speed else 4,
+                max_codes=eff_max_codes,
                 allowed_expert_widths=eff_role_widths.get("experts"),
                 cand_widths=_PEREXPERT_CAND_WIDTHS_20 if is_20 else _PEREXPERT_CAND_WIDTHS,
                 fmt=fmt,
@@ -1738,6 +1743,7 @@ def generate(
                             beta=per_expert_beta, usage_res=u_res,
                             allowed_widths=eff_role_widths.get("experts"),
                             fmt=fmt,
+                            max_codes=eff_max_codes,
                         )
 
                     for w in base_al:
@@ -1970,6 +1976,7 @@ def generate(
             "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),
         } if global_pe_res is not None and "solver_regret_pct" in global_pe_res else {}),
         "warnings": warnings,
+        **({"max_codes": eff_max_codes} if max_codes is not None else {}),
         **({"fitq_format": fmt} if is_20 else {}),
     }
     return {"width_map": width_map, "summary": summary}

@@ -290,10 +290,10 @@ def test_cross_command_budget_parity_plan_quantize_automap(tmp_path: Path, kind:
     common = ["--model", str(mdir), "--quality", "standard", "--allow-lowbit"]
     if mode == "bpw":
         target_args = ["--bpw", "4.0"]
-        am_kw = {"bpw": 4.0, "quality": "standard", "allow_lowbit": True}
+        am_kw = {"bpw": 4.0, "quality": "standard", "allow_lowbit": True, "fmt": "2.0-dev"}
     else:
         target_args = ["--vram", "8", "--context", "4096"]
-        am_kw = {"vram_gib": 8.0, "context_tokens": 4096, "quality": "standard", "allow_lowbit": True}
+        am_kw = {"vram_gib": 8.0, "context_tokens": 4096, "quality": "standard", "allow_lowbit": True, "fmt": "2.0-dev"}
 
     p_args = plan_mod.parser().parse_args([*common, *target_args])
     p_res = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_args))

@@ -861,10 +861,12 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Deterministic RNG seed for paired bootstrap (default: {DEFAULT_BOOTSTRAP_SEED})",
     )
     p.add_argument(
+        "--out",
         "--json-out",
+        dest="json_out",
         default=None,
         metavar="REPORT.json",
-        help="Optional path to write structured JSON comparison report",
+        help="Optional path to write structured JSON comparison report (alias: --json-out)",
     )
     p.add_argument(
         "--json",

@@ -3,6 +3,7 @@
 """Held-out evaluation text loading, sub-domain/sub-language stratification, and overlap checks."""
 from __future__ import annotations
 
+import argparse
 from collections import Counter
 import hashlib
 import json
@@ -771,6 +772,167 @@ def check_calib_doc_overlap(
     return overlap_count, dict(sorted(by_dom.items()))
 
 
+def compute_ext11_diagnostics(
+    scored: dict[str, Any],
+    score_mask_np,
+    *,
+    by_domain: dict[str, dict] | None = None,
+    by_sub_domain: dict[str, dict] | None = None,
+) -> dict[str, Any] | None:
+    """Compute lightweight EXT-11 diagnostics (high-entropy pivot-token KL & reasoning domain summary).
+
+    Uses already-computed per-token ``kl``, ``top1``, and ``top1_prob`` arrays with zero extra forward passes.
+    """
+    import numpy as np
+
+    mask = np.asarray(score_mask_np, dtype=np.bool_).reshape(-1)
+    n_tot = int(mask.sum())
+    if n_tot <= 0:
+        return None
+    diag: dict[str, Any] = {}
+    top1_prob = scored.get("top1_prob")
+    kl_arr = scored.get("kl")
+    top1_arr = scored.get("top1")
+    if top1_prob is not None and kl_arr is not None and top1_arr is not None:
+        p1 = np.asarray(top1_prob, dtype=np.float64).reshape(-1)[mask]
+        kl_f = np.asarray(kl_arr, dtype=np.float64).reshape(-1)[mask]
+        t1_f = np.asarray(top1_arr, dtype=np.bool_).reshape(-1)[mask]
+        piv = p1 < 0.50
+        conf = p1 >= 0.90
+        n_piv = int(piv.sum())
+        n_conf = int(conf.sum())
+        if n_piv > 0:
+            piv_kl = float(kl_f[piv].mean())
+            diag["pivot_tokens"] = {
+                "threshold_top1_prob_lt": 0.50,
+                "count": n_piv,
+                "share": round(n_piv / float(n_tot), 4),
+                "kl_mean": piv_kl,
+                "top1_match": float(t1_f[piv].mean()),
+            }
+        if n_conf > 0:
+            conf_kl = float(kl_f[conf].mean())
+            diag["confident_tokens"] = {
+                "threshold_top1_prob_ge": 0.90,
+                "count": n_conf,
+                "share": round(n_conf / float(n_tot), 4),
+                "kl_mean": conf_kl,
+            }
+            if n_piv > 0 and conf_kl > 1e-9:
+                diag["pivot_to_confident_kl_ratio"] = round(float(kl_f[piv].mean()) / conf_kl, 3)
+
+    if isinstance(by_domain, dict) and by_domain:
+        reasoning_keys = [k for k in ("agentic", "code", "stem") if k in by_domain]
+        if reasoning_keys:
+            diag["reasoning_domains"] = {
+                "domains": reasoning_keys,
+                "kl_mean": float(sum(float(by_domain[k]["kl_mean"]) for k in reasoning_keys) / len(reasoning_keys)),
+                "by_domain": {k: float(by_domain[k]["kl_mean"]) for k in reasoning_keys},
+            }
+    if isinstance(by_sub_domain, dict) and by_sub_domain:
+        cot_keys = [k for k in sorted(by_sub_domain) if any(t in k.lower() for t in ("math", "stem", "code", "tool", "agent", "reason"))]
+        if cot_keys:
+            diag["reasoning_sub_domains"] = {
+                "count": len(cot_keys),
+                "kl_mean": float(sum(float(by_sub_domain[k]["kl_mean"]) for k in cot_keys) / len(cot_keys)),
+            }
+    return diag or None
+
+
+class EvalArgumentParser(argparse.ArgumentParser):
+    """Support positional ``fitq eval ORIG QUANT`` alongside backward-compatible ``--orig`` / ``--quant``."""
+
+    def parse_args(self, args=None, namespace=None):
+        ns = super().parse_args(args, namespace)
+        po, oo = getattr(ns, "orig_pos", None), getattr(ns, "orig", None)
+        pq, oq = getattr(ns, "quant_pos", None), getattr(ns, "quant", None)
+        if po and oo and po != oo:
+            self.error(f"orig model specified twice: positional {po!r} and --orig {oo!r}")
+        if pq and oq and pq != oq:
+            self.error(f"quant model specified twice: positional {pq!r} and --quant {oq!r}")
+        ns.orig = oo or po
+        ns.quant = oq or pq
+        if not ns.orig:
+            self.error("ORIG model is required (pass positional ORIG QUANT or --orig PATH --quant PATH)")
+        if not ns.quant:
+            self.error("QUANT model is required (pass positional ORIG QUANT or --orig PATH --quant PATH)")
+        return ns
+
+
+def build_eval_parser(
+    *,
+    eval_presets: dict[str, int],
+    default_eval_rows: int,
+    default_long_eval_rows: int,
+    default_eval_seq_len: int,
+    default_long_eval_seq_len: int,
+    activation_routes: tuple[str, ...],
+    default_teacher_noise_rows: int,
+) -> argparse.ArgumentParser:
+    p = EvalArgumentParser(
+        prog="fitq eval",
+        description="Measure held-out forward KL divergence, top-1 agreement, and perplexity of a FITQ model vs. its original checkpoint.",
+    )
+    p.add_argument("orig_pos", nargs="?", default=None, metavar="ORIG", help="Original Hugging Face model directory or Hub repo ID")
+    p.add_argument("quant_pos", nargs="?", default=None, metavar="QUANT", help="Quantized FITQ model folder or standalone .fitq file")
+    p.add_argument("--orig", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--quant", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--text", action="append", required=False, default=None, metavar="SRC",
+                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 7-domain held-out set)")
+    p.add_argument("--domain-weights", default=None, metavar="SPEC",
+                   help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
+    p.add_argument("--preset", choices=list(eval_presets.keys()), default=None,
+                   help=(
+                       "Evaluation preset (mutually exclusive with --rows): full "
+                       "(340 rows @ 4K + 80 rows @ 16K = 20/sub-domain across all 21 bundled sub-domains; "
+                       "default without --preset is 72 @ 4K + 12 @ 16K = 84 rows)"
+                   ))
+    p.add_argument("--rows", type=int, default=None,
+                   help=(
+                       f"Number of evaluation rows / documents (overrides dual-pass on bundled eval; "
+                       f"default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len} "
+                       f"on bundled v4 eval, or {default_eval_rows} on custom --text)"
+                   ))
+    p.add_argument("--seq-len", type=int, default=None,
+                   help=(
+                       f"Maximum sequence length per row (default: dual-pass {default_eval_seq_len} + "
+                       f"{default_long_eval_seq_len} on bundled v4 eval; {default_eval_seq_len} for custom --text)"
+                   ))
+    p.add_argument("--no-long", action="store_true",
+                   help=(
+                       f"Skip the {default_long_eval_seq_len}-token long_context pass "
+                       f"(evaluates the 6 standard 4K domains / 17 sub-domains at {default_eval_seq_len} only)"
+                   ))
+    p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
+                   help="Which tokens to score: auto (default: assistant response tokens on chat records, all valid tokens on raw text), assistant, or all")
+    p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto", help=argparse.SUPPRESS)
+    p.add_argument("--batch-size", type=int, default=None,
+                   help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
+    p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
+    p.add_argument("--activation", choices=list(activation_routes), default="a8",
+                   help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")
+    p.add_argument("--sim-tp", type=int, default=1, metavar="N",
+                   help="Simulate TP=N row-parallel per-rank A8 activation quantization & partial-sum reduction (default: 1; requires --activation a8)")
+    p.add_argument("--no-teacher-noise", action="store_true",
+                   help="Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset).")
+    p.add_argument("--teacher-noise-rows", type=int, default=default_teacher_noise_rows,
+                   help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {default_teacher_noise_rows})")
+    p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, mps, cuda:0, or cpu")
+    p.add_argument("--gpus", default=None, metavar="SPEC",
+                   help="GPUs to shard evaluation across: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
+    p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
+    p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
+    p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
+    p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
+    p.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help="Optional path to dump per-token high-confidence flip records as JSONL")
+    p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
+    p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_shard-out", default=None, help=argparse.SUPPRESS)
+    p.add_argument("--_quiet", action="store_true", help=argparse.SUPPRESS)
+    return p
+
+
 def format_eval_report(r: dict) -> str:
     m = r["metrics"]
     act = str(r.get("activation_route", "a16")).upper()
@@ -805,8 +967,23 @@ def format_eval_report(r: dict) -> str:
         f"  Activation route:   {act_str}",
         f"  Tensors applied:    {r['tensors_applied']:,} across {r['layers_evaluated']} layer pass(es) ({r['elapsed_s']:.1f}s)",
         "-" * 72,
-        f"  Forward KL (mean):  {m['kl_mean']:.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})",
     ]
+    dom_mac_top = r.get("domain_macro")
+    if isinstance(dom_mac_top, dict) and isinstance(dom_mac_top.get("all_domains"), dict):
+        dm_all = dom_mac_top["all_domains"]
+        dm_2k = dom_mac_top.get("domains_2k") if isinstance(dom_mac_top.get("domains_2k"), dict) else None
+        extra_2k = f"; 2K domains={dm_2k['kl_mean']:.6f}" if dm_2k else ""
+        lines.append(
+            f"  Equal-Domain Macro: {dm_all['kl_mean']:.6f} nats/tok  "
+            f"({dm_all['domain_count']} domains{extra_2k})"
+        )
+    elif isinstance(m.get("domain_macro_kl_mean"), (int, float)):
+        lines.append(f"  Equal-Domain Macro: {float(m['domain_macro_kl_mean']):.6f} nats/tok")
+    if "row_kl_median" in m:
+        p90_s = f"p90={m['row_kl_p90']:.4f}, " if isinstance(m.get("row_kl_p90"), (int, float)) else ""
+        max_s = f"worst_row={m['row_kl_max']:.4f}" if isinstance(m.get("row_kl_max"), (int, float)) else ""
+        spread_s = f"  ({p90_s}{max_s})" if (p90_s or max_s) else ""
+        lines.append(f"  Doc Median KL:      {m['row_kl_median']:.6f} nats/doc{spread_s}")
     if "kl_macro_mean" in m:
         doc_n, eff_n = m.get("doc_count", r.get("text", {}).get("rows")), m.get("eff_n")
         doc_s = (
@@ -814,6 +991,9 @@ def format_eval_report(r: dict) -> str:
             else (f"  (docs={int(doc_n)})" if isinstance(doc_n, (int, float)) else "")
         )
         lines.append(f"  Forward KL (macro): {m['kl_macro_mean']:.6f} nats/doc{doc_s}")
+    lines.append(
+        f"  Forward KL (pooled):{m['kl_mean']:10.6f} nats/tok  (p95={m['kl_p95']:.4f}, p99={m['kl_p99']:.4f}, max={m['kl_max']:.4f})"
+    )
     if "rev_kl_mean" in m:
         parts = [
             f"{lbl}={m[k]:{fmt}}"
@@ -832,6 +1012,19 @@ def format_eval_report(r: dict) -> str:
         )
     if "row_kl_median" in m and "row_kl_max" in m:
         lines.append(f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok")
+    if isinstance(diag := r.get("diagnostics"), dict) and diag:
+        piv = diag.get("pivot_tokens")
+        conf = diag.get("confident_tokens")
+        rdom = diag.get("reasoning_domains")
+        d_parts: list[str] = []
+        if isinstance(piv, dict):
+            d_parts.append(f"pivot(p<0.5) KL={piv['kl_mean']:.5f} ({piv['share'] * 100:.1f}% tok, top1={piv['top1_match'] * 100:.1f}%)")
+        if isinstance(conf, dict):
+            d_parts.append(f"confident(p>=0.9) KL={conf['kl_mean']:.5f}")
+        if isinstance(rdom, dict):
+            d_parts.append(f"reasoning({'/'.join(rdom['domains'])}) KL={rdom['kl_mean']:.5f}")
+        if d_parts:
+            lines.append(f"  Diagnostics (EXT-11): {'; '.join(d_parts)}")
     lines.extend([
         f"  Top-1 agreement:    {m['top1_match'] * 100:.2f}%  (top-5: {m['top5_match'] * 100:.2f}%)",
         f"  HC flips (p>=0.90): {m['hc_flip_rate'] * 100:.4f}%  ({m['hc_flips']:,} / {m['hc_total']:,})",

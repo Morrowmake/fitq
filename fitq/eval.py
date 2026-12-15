@@ -77,8 +77,10 @@ from fitq.eval_text import (
     _combined_trimmed_sha256,
     _load_eval_tokens,
     _trim_tokens,
+    build_eval_parser,
     build_kl_mask_summary,
     check_calib_doc_overlap as _check_calib_doc_overlap,
+    compute_ext11_diagnostics,
     format_eval_report,
     resolve_eval_mask_modes,
 )
@@ -1477,6 +1479,7 @@ def _build_eval_report(
         ("calib_doc_overlap_domains", doc_overlap_domains if (doc_overlap_count > 0 and doc_overlap_domains) else None),
         ("by_domain", by_domain), ("domain_macro", domain_macro),
         ("by_sub_domain", by_sub_domain), ("by_position", by_position),
+        ("diagnostics", compute_ext11_diagnostics(scored, score_mask_np, by_domain=by_domain, by_sub_domain=by_sub_domain)),
         ("per_row", per_row or None),
     ):
         if rv is not None:
@@ -1766,7 +1769,11 @@ def evaluate_checkpoint(
             )
         dev_str = _resolve_single_gpu_device(gpu_ids[0])
     else:
-        dev_str = ("cuda" if torch.cuda.is_available() else "cpu") if device == "auto" else device
+        if device == "auto":
+            from fitq.probe import detect_best_device
+            dev_str = detect_best_device()
+        else:
+            dev_str = device
     dev = torch.device(dev_str)
 
     from fitq.convert.arch import load_arch
@@ -1889,67 +1896,15 @@ def evaluate_checkpoint(
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
-        prog="fitq eval",
-        description="Measure held-out forward KL divergence, top-1 agreement, and perplexity of a FITQ model vs. its original checkpoint.",
+    return build_eval_parser(
+        eval_presets=EVAL_PRESETS,
+        default_eval_rows=DEFAULT_EVAL_ROWS,
+        default_long_eval_rows=DEFAULT_LONG_EVAL_ROWS,
+        default_eval_seq_len=DEFAULT_EVAL_SEQ_LEN,
+        default_long_eval_seq_len=DEFAULT_LONG_EVAL_SEQ_LEN,
+        activation_routes=ACTIVATION_ROUTES,
+        default_teacher_noise_rows=DEFAULT_TEACHER_NOISE_ROWS,
     )
-    p.add_argument("--orig", required=True, help="Original Hugging Face model directory or Hub repo ID")
-    p.add_argument("--quant", required=True, help="Quantized FITQ model folder or standalone .fitq file")
-    p.add_argument("--text", action="append", required=False, default=None, metavar="SRC",
-                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 7-domain held-out set)")
-    p.add_argument("--domain-weights", default=None, metavar="SPEC",
-                   help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
-    p.add_argument("--preset", choices=list(EVAL_PRESETS.keys()), default=None,
-                   help=(
-                       "Evaluation preset (mutually exclusive with --rows): full "
-                       "(340 rows @ 4K + 80 rows @ 16K = 20/sub-domain across all 21 bundled sub-domains; "
-                       "default without --preset is 72 @ 4K + 12 @ 16K = 84 rows)"
-                   ))
-    p.add_argument("--rows", type=int, default=None,
-                   help=(
-                       f"Number of evaluation rows / documents (overrides dual-pass on bundled eval; "
-                       f"default: {DEFAULT_EVAL_ROWS} @ {DEFAULT_EVAL_SEQ_LEN} + {DEFAULT_LONG_EVAL_ROWS} @ {DEFAULT_LONG_EVAL_SEQ_LEN} "
-                       f"on bundled v4 eval, or {DEFAULT_EVAL_ROWS} on custom --text)"
-                   ))
-    p.add_argument("--seq-len", type=int, default=None,
-                   help=(
-                       f"Maximum sequence length per row (default: dual-pass {DEFAULT_EVAL_SEQ_LEN} + "
-                       f"{DEFAULT_LONG_EVAL_SEQ_LEN} on bundled v4 eval; {DEFAULT_EVAL_SEQ_LEN} for custom --text)"
-                   ))
-    p.add_argument("--no-long", action="store_true",
-                   help=(
-                       f"Skip the {DEFAULT_LONG_EVAL_SEQ_LEN}-token long_context pass "
-                       f"(evaluates the 6 standard 4K domains / 17 sub-domains at {DEFAULT_EVAL_SEQ_LEN} only)"
-                   ))
-    p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
-                   help="Which tokens to score: auto (default: assistant response tokens on chat/messages records, all valid tokens on raw text records), assistant (assistant response tokens only), or all (all valid non-padding tokens)")
-    p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto",
-                   help="Assistant-only chat KL masking: auto (default: score assistant tokens on chat records and all valid tokens on raw non-chat records) or off (score all valid tokens without chat masking)")
-    p.add_argument("--batch-size", type=int, default=None,
-                   help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
-    p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
-    p.add_argument("--activation", choices=list(ACTIVATION_ROUTES), default="a8",
-                   help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")
-    p.add_argument("--sim-tp", type=int, default=1, metavar="N",
-                   help="Simulate TP=N row-parallel per-rank A8 activation quantization & partial-sum reduction (default: 1; requires --activation a8)")
-    p.add_argument("--no-teacher-noise", action="store_true",
-                   help="Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset).")
-    p.add_argument("--teacher-noise-rows", type=int, default=DEFAULT_TEACHER_NOISE_ROWS,
-                   help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {DEFAULT_TEACHER_NOISE_ROWS})")
-    p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, cuda:0, or cpu")
-    p.add_argument("--gpus", default=None, metavar="SPEC",
-                   help="GPUs to shard evaluation across: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
-    p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
-    p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
-    p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
-    p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
-    p.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help="Optional path to dump per-token high-confidence flip records as JSONL")
-    p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
-    p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--_shard-out", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--_quiet", action="store_true", help=argparse.SUPPRESS)
-    return p
 
 
 def main(argv: list[str] | None = None) -> int:

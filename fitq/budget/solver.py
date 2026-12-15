@@ -416,6 +416,9 @@ def validate_targeting_opts(
     for key, flag in (("cards", "--cards"), ("users", "--users")):
         if opts.get(key, 1) < 1:
             raise error_cls(f"{flag} must be >= 1, got {opts[key]}")
+    mc = opts.get("max_codes")
+    if mc is not None and (isinstance(mc, bool) or int(mc) < 1):
+        raise error_cls(f"--max-codes must be >= 1, got {mc}")
     sens_mode = opts.get("sensitivity_mode")
     if sens_mode is not None and sens_mode not in SENSITIVITY_MODES:
         raise error_cls(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sens_mode!r}")
@@ -490,6 +493,8 @@ def build_automap_kwargs(
         kw["depth_rebalance_beta"] = float(opts["depth_rebalance_beta"])
     if opts.get("fmt") and str(opts["fmt"]) != "1.0":
         kw["fmt"] = str(opts["fmt"])
+    if opts.get("max_codes") is not None:
+        kw["max_codes"] = int(opts["max_codes"])
     return kw
 
 
