@@ -82,9 +82,9 @@ def normalize_preset_and_quality(
 ) -> tuple[str, str, bool]:
     """Resolve ``(--preset, --quality)`` -> ``(preset_label, automap_quality, is_explicit)``.
 
-    - ``balanced`` (default): 2-sided H_out, lighter sensitivity (16 rows), starts=1, no extra 16x8K pass.
-    - ``max``: full sensitivity (32 rows), 2-sided H_out, 16x8K long-context pass, starts=2 on 2.0-dev.
-    - ``fast``: 1-sided H_in only, skips H_out and sensitivity, starts=1.
+    - ``balanced`` (default): 2-sided H_out, Smart MoE (0-sens 1-pass route+energy) on MoE >= 1.75 bpw or lighter sensitivity (16 rows), starts=1.
+    - ``max``: full sensitivity (32 rows), 2-sided H_out, 16x8K long-context pass, starts=1.
+    - ``fast``: 1-sided H_in only, Knee_Safe beams on 2.0-dev, Smart MoE on MoE, skips H_out and full sensitivity, starts=1.
     - Legacy ``--quality standard``: 2-sided H_out, skips sensitivity, starts=1 (exact backward compat).
     """
     p_raw = str(preset).strip().lower() if preset is not None else None
@@ -129,8 +129,8 @@ def estimate_convert_eta_seconds(
     and 1/64-FP64 consumer/workstation ratios (with auto CPU-BLAS Cholesky active).
     """
     params_b = max(0.05, float(kept_gpu_params) / 1e9)
-    # Base single-card 1/2-FP64 datacenter GPU seconds for preset='max' (starts=2 on 2.0)
-    base_max_1gpu_s = (params_b * 190.0) if is_moe else (params_b * 100.0)
+    # Base single-card 1/2-FP64 datacenter GPU seconds for preset='max' (starts=1 on 2.0)
+    base_max_1gpu_s = (params_b * 160.0) if is_moe else (params_b * 85.0)
     if fitq_fmt == "1.0":
         base_max_1gpu_s *= 1.10
 
@@ -152,20 +152,14 @@ def estimate_convert_eta_seconds(
     gpu_scale = 1.0 / (1.0 + 0.78 * float(ng - 1)) if backend in ("cuda", "rocm") else 1.0
 
     def _for_preset(p_name: str, st_override: int | None = None) -> float:
+        eff_st = st_override if st_override is not None else 1
         if p_name == "max":
             p_mult = 1.0
-            eff_st = st_override if st_override is not None else (2 if fitq_fmt == "2.0-dev" else 1)
         elif p_name in ("balanced", "standard"):
-            p_mult = 0.50 if p_name == "balanced" else 0.42
-            eff_st = st_override if st_override is not None else 1
+            p_mult = 0.45 if (p_name == "balanced" and is_moe) else (0.55 if p_name == "balanced" else 0.48)
         else:  # fast
-            p_mult = 0.24
-            eff_st = st_override if st_override is not None else 1
-        st_mult = 1.0 if eff_st <= 1 else (1.18 if eff_st == 2 else 1.55)
-        if p_name == "max" and eff_st == 2:
-            st_mult = 1.0  # already baked into base_max_1gpu_s
-        elif p_name == "max" and eff_st == 1:
-            st_mult = 0.84
+            p_mult = 0.22
+        st_mult = 1.0 if eff_st <= 1 else (1.20 if eff_st == 2 else 1.60)
         return max(15.0, base_max_1gpu_s * hw_mult * gpu_scale * p_mult * st_mult)
 
     cur_s = _for_preset(preset, st_override=starts)

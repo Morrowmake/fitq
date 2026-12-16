@@ -200,7 +200,7 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert "--format" not in sens10
     assert "--starts" not in sens10
 
-    # 2. FITQ 2.0-dev --preset max defaults to --starts 2 and threads through all stages
+    # 2. FITQ 2.0-dev --preset max defaults to --starts 1 and threads through all stages
     r20 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
@@ -213,16 +213,16 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert r20.returncode == 0, f"stdout={r20.stdout}\nstderr={r20.stderr}"
     p20 = json.loads(r20.stdout)
     assert p20["fitq_format"] == "2.0-dev"
-    assert p20["starts"] == 2
+    assert p20["starts"] == 1
     assert p20["auto_width_map"]["fitq_format"] == "2.0-dev"
     conv20 = next(s for s in p20["stages"] if s["name"] == "convert")["argv"]
     assert conv20[conv20.index("--format") + 1] == "2.0-dev"
-    assert conv20[conv20.index("--starts") + 1] == "2"
+    assert conv20[conv20.index("--starts") + 1] == "1"
     pm20 = next(s for s in p20["stages"] if s["name"] == "plan_map")["config"]
     assert pm20["fitq_format"] == "2.0-dev"
     sens20 = next(s for s in p20["stages"] if s["name"] == "sensitivity")["argv"]
     assert sens20[sens20.index("--format") + 1] == "2.0-dev"
-    assert sens20[sens20.index("--starts") + 1] == "2"
+    assert sens20[sens20.index("--starts") + 1] == "1"
 
     # 2b. FITQ 2.0-dev --quality fast defaults to --starts 1 when --starts is omitted
     r20_fast = subprocess.run(

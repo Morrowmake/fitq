@@ -102,9 +102,9 @@ def add_targeting_arguments(
                       help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
     g_opt.add_argument("--preset", choices=list(VALID_PRESETS), default=None,
-                       help="Speed/quality preset: balanced (default — 2-sided H_out, lighter sens, starts=1), "
-                            "max (flagship — full sens, 16x8K long-ctx, starts=2, H_out), "
-                            "fast (1-sided H_in only, skips H_out & heavy sens)")
+                       help="Speed/quality preset: balanced (default — 2-sided H_out, Smart MoE >=1.75 bpw / lighter sens, starts=1), "
+                            "max (flagship — full sens, 16x8K long-ctx, 2-sided H_out, starts=1), "
+                            "fast (1-sided H_in, Knee_Safe beams, Smart MoE on MoE, skips H_out & full sens)")
     g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None,
                        help="Backward-compatible alias for --preset (fast | standard | balanced | max)")
     g_opt.add_argument("--prefer-speed", action="store_true",
@@ -139,8 +139,10 @@ def add_targeting_arguments(
     g_adv.add_argument("--model-settings", default=None, metavar="FILE",
                        help="Optional explicit model settings JSON path")
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
-                       help="Restrict allowed Option-2 widths for a role (repeatable, e.g. --role-widths experts=4,t6 "
-                            "--role-widths attn=8; roles: experts, mlp, attn, linear_attn, shared, lm_head)")
+                       help="Restrict or pin widths per role (repeatable or comma-separated pairs, e.g. "
+                            "--role-widths core=6,experts=4 or --role-widths core=6,mlp=4 or "
+                            "--role-widths experts=fq3,fq4; roles: core [attn/linear_attn/shared/mlp], "
+                            "experts, mlp, attn, linear_attn, shared, lm_head)")
     g_adv.add_argument("--dense-chaos-debias", action="store_true",
                        help="Opt-in: apply chaos_floor sensitivity debiasing to non-tiny dense/recurrent/GDN trunk units (default: off)")
     g_adv.add_argument("--depth-rebalance-beta", type=float, default=None, metavar="BETA",
@@ -376,8 +378,12 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
     model_path = Path(model_dir)
     _validate_plan_inputs(model_path, opts)
     spec_count = sum(opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits"))
+    bpw = opts["bpw"]
+    if spec_count == 0:
+        from fitq.budget.preset_helpers import is_all_model_roles_pinned
 
-    bpw = 4.0 if spec_count == 0 else opts["bpw"]
+        info_p = automap.inspect_model(model_path, model_settings=opts["model_settings"], fmt=str(opts.get("fmt") or "1.0"))
+        bpw = None if is_all_model_roles_pinned(info_p, opts.get("role_widths")) else 4.0
     try:
         gen = automap.generate(
             model_path,
@@ -656,7 +662,13 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
             return 0
         no_target = all(opts.get(k) is None for k in ("vram_gib", "target_gb", "bpw", "bits"))
-        if no_target and not a.write_map:
+        all_pinned = False
+        if no_target and opts.get("role_widths"):
+            from fitq.budget.preset_helpers import is_all_model_roles_pinned
+
+            info_p = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=str(opts.get("fmt") or "1.0"))
+            all_pinned = is_all_model_roles_pinned(info_p, opts.get("role_widths"))
+        if no_target and not a.write_map and not all_pinned:
             bmenu = compute_bitrate_menu(model_dir, opts)
             if a.as_json:
                 print(json.dumps(bmenu, indent=2))

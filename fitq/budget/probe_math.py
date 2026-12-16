@@ -119,8 +119,8 @@ PROBE_PAIRS_20: dict[str, dict[str, str]] = {
     },
     "fq1_fq2p5": {
         "low_experts": "fq1_eq", "high_experts": "fq2p5_eq",
-        "low_mlp": "fq1_eq", "high_mlp": "fq3_eq",
-        "low_attn": "fq3_eq", "high_attn": "fq5_eq",
+        "low_mlp": "fq0p75_eq", "high_mlp": "fq3_eq",
+        "low_attn": "fq2_eq", "high_attn": "fq5_eq",
     },
     "fq0p5_fq1p75": {
         "low_experts": "fq0p5_eq", "high_experts": "fq1p75_eq",

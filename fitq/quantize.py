@@ -34,6 +34,12 @@ import time
 from pathlib import Path
 
 from fitq.budget import automap, rules
+from fitq.budget.preset_helpers import (
+    build_smart_moe_stages as _build_smart_moe_stages,
+    is_all_model_roles_pinned as _is_all_model_roles_pinned,
+    run_verify_lowbit_for_plan_map as _run_verify_lowbit_for_plan_map,
+    should_use_smart_moe as _should_use_smart_moe,
+)
 from fitq.budget.probe_math import select_probe_pair_for_budget
 from fitq.budget.memory import (
     estimate_hout_segment as _estimate_hout_segment,
@@ -611,10 +617,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(str(e)) from None
 
     preset = str(opts.get("preset") or opts["quality"])
-    if raw_starts is None:
-        starts = 2 if (fitq_fmt == "2.0-dev" and preset == "max") else 1
-    else:
-        starts = int(raw_starts)
+    starts = 1 if raw_starts is None else int(raw_starts)
     if starts not in (1, 2, 4):
         raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
     if starts != 1 and fitq_fmt != "2.0-dev":
@@ -760,35 +763,23 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     enforce_prefer_speed_moe(opts["prefer_speed"], is_moe, error_cls=QuantizeError)
 
     quality = opts["quality"]
-    runs_auto_sensitivity = (
-        preset in ("max", "balanced") and opts["sensitivity"] is None and a.width_map is None and opts["bits"] is None
-    )
-
+    all_roles_pinned = _is_all_model_roles_pinned(info, opts.get("role_widths"))
     per_expert_opt = getattr(a, "per_expert", None)
     if per_expert_opt is True and not is_moe:
         raise QuantizeError("--per-expert is only supported on MoE models")
-    if per_expert_opt is True and opts["sensitivity"] is None and not runs_auto_sensitivity:
-        raise QuantizeError(
-            "--per-expert requires per-domain routing counts from sensitivity "
-            "(use --preset balanced|max, or pass --sensitivity DIR containing route_counts)"
-        )
 
-    # Auto mixed-width allocation when --vram, --size/--target-gb, --bpw, or --sensitivity DIR is requested without --width-map
+    # Auto mixed-width allocation when --vram, --size/--target-gb, --bpw, --sensitivity DIR, or all-pinned --role-widths is used
     auto_map_doc: dict | None = None
     auto_map_summary: dict | None = None
     effective_width_map: str | None = a.width_map
+    has_sizing_target = any(opts[k] is not None for k in ("vram_gib", "target_gb", "bpw"))
     needs_automap = (a.width_map is None) and (
-        any(opts[k] is not None for k in ("vram_gib", "target_gb", "bpw"))
-        or opts["sensitivity"] is not None
+        has_sizing_target or opts["sensitivity"] is not None or (all_roles_pinned and opts["bits"] is None)
     )
     eff_allow_lowbit = True if fitq_fmt == "2.0-dev" else bool(a.allow_lowbit)
 
     if needs_automap:
-        eff_bpw = (
-            4.0
-            if (opts["bpw"] is None and opts["target_gb"] is None and opts["vram_gib"] is None)
-            else opts["bpw"]
-        )
+        eff_bpw = None if (all_roles_pinned and not has_sizing_target) else (4.0 if not has_sizing_target else opts["bpw"])
         am_kw = build_automap_kwargs(
             opts,
             bpw=eff_bpw,
@@ -811,8 +802,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             else automap.nearest_valid_bits(auto_map_summary["target_bpw"], fmt=fitq_fmt)
         )
         am_disk_gb = float(auto_map_summary.get("disk_gb", auto_map_summary["predicted_gb"]))
+        sz_mode = (
+            "auto_vram" if opts["vram_gib"] is not None
+            else ("auto_target_gb" if opts["target_gb"] is not None
+                  else ("role_widths" if (all_roles_pinned and not has_sizing_target) else "auto_bpw"))
+        )
         sizing = {
-            "mode": "auto_vram" if opts["vram_gib"] is not None else ("auto_target_gb" if opts["target_gb"] is not None else "auto_bpw"),
+            "mode": sz_mode,
             "bits": resolved_bits,
             "target_bpw": auto_map_summary["target_bpw"],
             "predicted_bpw": auto_map_summary["predicted_bpw"],
@@ -834,6 +830,21 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     else:
         est_gib = round(float(total_params or 0) * (4.0 / 8.0) * 1.04 / float(1 << 30), 4)
         sizing = {"mode": "width_map" if a.width_map else "default", "bits": 4, "target_bpw": 4.0, "est_disk_gib": est_gib}
+
+    uses_smart_moe = _should_use_smart_moe(
+        fitq_fmt=fitq_fmt, is_moe=is_moe, preset=preset, target_bpw=sizing.get("target_bpw"),
+        has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
+        has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
+    )
+    runs_auto_sensitivity = (
+        preset in ("max", "balanced") and opts["sensitivity"] is None and a.width_map is None
+        and opts["bits"] is None and not all_roles_pinned and not uses_smart_moe
+    )
+    if per_expert_opt is True and opts["sensitivity"] is None and not runs_auto_sensitivity and not uses_smart_moe:
+        raise QuantizeError(
+            "--per-expert requires per-domain routing counts from sensitivity or Smart MoE "
+            "(use --preset balanced|max|fast, or pass --sensitivity DIR containing route_counts)"
+        )
 
     # Lowbit safety gate: enforced on frozen FITQ 1.0 (< 3.0 bpw); retired on FITQ 2.0-dev (warn < 1.5 bpw)
     needs_lowbit = False
@@ -876,6 +887,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         effort_auto = False
     elif fitq_fmt == "1.0" and preset == "max":
         eff_effort = "2x"
+        effort_auto = True
+    elif fitq_fmt == "2.0-dev" and preset == "fast":
+        eff_effort = "fast"
         effort_auto = True
     else:
         eff_effort = None
@@ -1006,8 +1020,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else str(opts["probe_pair"])
     )
 
-    # Optional sensitivity + plan_map stages when --quality max/balanced is chosen without precomputed --sensitivity DIR
-    if runs_auto_sensitivity:
+    # Optional Smart MoE 1-pass route+energy OR full 2-point sensitivity + plan_map
+    if uses_smart_moe:
+        sm_stages, effective_width_map = _build_smart_moe_stages(
+            model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
+            effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus, opts=opts,
+            offload_argv=offload_argv, eff_base_rows=eff_base_rows, eff_seq_len=eff_seq_len,
+            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
+        )
+        stages.extend(sm_stages)
+    elif runs_auto_sensitivity:
         sens_dir = work_dir / "sensitivity"
         sens_pair = eff_probe_pair
         def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
@@ -1298,6 +1320,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
+        **({"smart_moe": True} if uses_smart_moe else {}),
         **({"starts": starts} if (fitq_fmt == "2.0-dev" or starts != 1) else {}),
         "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
@@ -1421,7 +1444,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--format", default=DEFAULT_FORMAT, choices=["2.0-dev", "2.0", "1.0"],
                        help=H("FITQ container format (default: 2.0-dev; '1.0' selects frozen FITQ 1.0)"))
     g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
-                       help=H("Cyclic multi-start count on 2.0-dev (default: 1 balanced/fast, 2 max; 4 opt-in)"))
+                       help=H("Cyclic multi-start count on 2.0-dev (default: 1; 2 or 4 opt-in)"))
     g_adv.add_argument("--head", default=None, metavar="plain8|fq6|exact",
                        help=H("Output layer (lm_head) storage: plain8, fq6, exact, int8row, or CODE[:EFFORT] (default: auto)"))
     g_adv.add_argument("--mtp-code", default=None, metavar="CODE[:EFFORT]",
@@ -1533,58 +1556,28 @@ def _run_plan_map_stage(
     """
     cfg = stage["config"]
     pm_fmt = str(cfg.get("fitq_format") or "1.0")
+    is_sm = bool(cfg.get("smart_moe", False))
     try:
         am_kw = build_automap_kwargs(
             cfg,
-            alloc="sensitivity",
+            alloc=("fast" if is_sm else "sensitivity"),
             sensitivity_dir=Path(cfg["sensitivity_dir"]),
             per_expert=cfg.get("per_expert"),
             allow_lowbit=(True if pm_fmt == "2.0-dev" else bool(cfg.get("allow_lowbit", False))),
         )
         if pm_fmt != "1.0":
             am_kw["fmt"] = pm_fmt
+        if is_sm:
+            am_kw["smart_moe"] = True
         model_p = Path(cfg["model"])
         gen = automap.generate(model_p, **am_kw)
-        if verify_lowbit_ctx is not None:
-            info_v = (
-                automap.inspect_model(model_p, model_settings=cfg.get("model_settings"), fmt=pm_fmt)
-                if pm_fmt == "2.0-dev"
-                else automap.inspect_model(model_p, model_settings=cfg.get("model_settings"))
+        if not is_sm and verify_lowbit_ctx is not None:
+            gen = _run_verify_lowbit_for_plan_map(
+                model_p=model_p, cfg=cfg, gen=gen, am_kw=am_kw, pm_fmt=pm_fmt,
+                verify_lowbit_ctx=verify_lowbit_ctx, single_gpu_env=single_gpu_env,
+                run_stage_fn=_run_stage_subprocess, spawn_stage_fn=_spawn_stage_subprocess,
+                terminate_procs_fn=_terminate_procs, gpu_env_fn=_gpu_env,
             )
-            for _round in range(2):
-                flagged = automap.find_dense_units_below_probe(
-                    gen["width_map"], info_v["units"], Path(cfg["sensitivity_dir"]), fmt=pm_fmt,
-                )
-                if not flagged:
-                    break
-                v_argv = [
-                    "--model", str(model_p),
-                    "--text", str(verify_lowbit_ctx["text_dir"]),
-                    "--out", str(cfg["sensitivity_dir"]),
-                    "--device", str(verify_lowbit_ctx["device"]),
-                ]
-                if pm_fmt != "1.0":
-                    v_argv += ["--format", pm_fmt]
-                if cfg.get("model_settings"):
-                    v_argv += ["--model-settings", str(cfg["model_settings"])]
-                if verify_lowbit_ctx.get("single_node"):
-                    v_argv.append("--single-node")
-                if verify_lowbit_ctx.get("seed") is not None:
-                    v_argv += ["--seed", str(verify_lowbit_ctx["seed"])]
-                v_argv += list(verify_lowbit_ctx.get("offload_argv") or ())
-                for fl in flagged:
-                    v_argv += ["--verify-lowbit", f"{fl['uid']}={fl['width']}"]
-                print(
-                    f"[fitq quantize] verifying {len(flagged)} dense unit(s) assigned below low probe width: "
-                    + ", ".join(f"{fl['uid']}@{fl['width']}(<{fl['low_probe_width']})" for fl in flagged[:6]),
-                    flush=True,
-                )
-                v_rc = _run_stage_subprocess(
-                    "fitq.budget.auto_sensitivity", v_argv, extra_env=(dict(single_gpu_env) if single_gpu_env else None),
-                )
-                if v_rc != 0:
-                    raise automap.AutoMapError(f"low-bit dense verification failed with exit code {v_rc}")
-                gen = automap.generate(model_p, **am_kw)
         s = gen["summary"]
         if pm_fmt == "1.0":
             enforce_lowbit_gate(
@@ -1910,6 +1903,8 @@ def main(argv: list[str] | None = None) -> int:
                     vl_ctx = {
                         "text_dir": t_dir,
                         "device": s_dev,
+                        "gpus": list(gpus),
+                        "ram_env": dict(ram_env),
                         "single_node": "--single-node" in s_argv,
                         "seed": (s_argv[s_argv.index("--seed") + 1] if "--seed" in s_argv else None),
                         "offload_argv": [
@@ -1918,7 +1913,7 @@ def main(argv: list[str] | None = None) -> int:
                         ],
                     }
                 rc = _run_plan_map_stage(stage, verify_lowbit_ctx=vl_ctx, single_gpu_env=single_gpu_env or None)
-            elif sname == "sensitivity" and "multi_gpu" in stage:
+            elif sname in ("sensitivity", "route_stats") and "multi_gpu" in stage:
                 rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
             elif sname == "hout":
                 saved_hout = state.get("hout_exec_plan")
@@ -1991,8 +1986,10 @@ def main(argv: list[str] | None = None) -> int:
                 ev_env = (dict(ram_env) or None) if len(gpus) > 1 else (dict(single_gpu_env) or None)
                 rc = _run_stage_subprocess(stage["module"], stage["argv"], extra_env=ev_env)
             else:
-                rc = _run_stage_subprocess(stage["module"], stage["argv"],
-                                           extra_env=(dict(single_gpu_env) or None) if sname == "sensitivity" else (ram_env or None))
+                rc = _run_stage_subprocess(
+                    stage["module"], stage["argv"],
+                    extra_env=(dict(single_gpu_env) or None) if sname in ("sensitivity", "route_stats") else (ram_env or None),
+                )
 
             if rc == 0:
                 state["stages"][sname] = {"state": StageState.DONE.value, "rc": 0}

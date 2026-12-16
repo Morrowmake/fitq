@@ -593,51 +593,18 @@ _HEAD_SENSITIVITY_ALLOWED_20: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5",
 def _parse_role_widths_20(
     specs: list[str] | tuple[str, ...] | dict[str, tuple[str, ...] | list[str]] | None,
 ) -> dict[str, tuple[str, ...]]:
-    """Parse per-role allowed-width constraints for FITQ 2.0-dev (``fq0p5..fq6``, ``0.5..6``, ``8``)."""
+    """Parse per-role allowed-width constraints for FITQ 2.0-dev (``fq0p5..fq6``, ``0.5..6``, ``8``, ``core=``)."""
     if not specs:
         return {}
-    raw_items: list[tuple[str, list[str]]] = []
-    if isinstance(specs, dict):
-        for k, v in specs.items():
-            role = str(k).strip().lower()
-            toks = [str(t).strip() for t in v if str(t).strip()] if isinstance(v, (list, tuple, set)) else [
-                t.strip() for t in str(v).split(",") if t.strip()
-            ]
-            raw_items.append((role, toks))
-    else:
-        for spec in specs:
-            s = str(spec).strip()
-            if "=" not in s:
-                raise ValueError(
-                    f"--role-widths {spec!r}: expected ROLE=W1,W2,... (e.g. experts=fq4,fq6 or attn=8)"
-                )
-            role_s, widths_s = s.split("=", 1)
-            raw_items.append((role_s.strip().lower(), [t.strip() for t in widths_s.split(",") if t.strip()]))
-    out: dict[str, tuple[str, ...]] = {}
-    for role, toks in raw_items:
-        if role in rules.PLAIN8_PINNED_ROLES or role in rules.EXACT_PINNED_ROLES:
-            raise ValueError(f"--role-widths: role {role!r} is pinned by contract and cannot be overridden")
-        if role not in rules.CONSTRAINABLE_ROLES:
-            raise ValueError(
-                f"--role-widths: unknown role {role!r}; expected one of {', '.join(rules.CONSTRAINABLE_ROLES)}"
-            )
-        if not toks:
-            raise ValueError(f"--role-widths: role {role!r} must specify at least one width")
-        parsed_set: set[str] = set()
-        for tok in toks:
-            canon = _SENS_WIDTH_ALIAS_20.get(tok.lower())
-            if canon is None:
-                raise ValueError(
-                    f"--role-widths: unknown width {tok!r} for role {role!r} in 2.0-dev; "
-                    f"expected values from {', '.join(WIDTH_ORDER_20)}"
-                )
-            if role == "lm_head" and canon not in _HEAD_SENSITIVITY_ALLOWED_20:
-                raise ValueError(
-                    f"--role-widths: lm_head only supports widths in {_HEAD_SENSITIVITY_ALLOWED_20}, got {tok!r}"
-                )
-            parsed_set.add(canon)
-        out[role] = tuple(w for w in WIDTH_ORDER_20 if w in parsed_set)
-    return out
+    from fitq.budget.preset_helpers import parse_role_widths_with_core
+
+    return parse_role_widths_with_core(
+        specs,
+        width_alias=_SENS_WIDTH_ALIAS_20,
+        width_order=WIDTH_ORDER_20,
+        head_allowed=_HEAD_SENSITIVITY_ALLOWED_20,
+        fmt_label="2.0-dev",
+    )
 # M3: Smooth Empirical-Bayes / Dirichlet pseudocount fraction (eliminates 0-vs-1 routing cliff!)
 _DIRICHLET_PSEUDOCOUNT_FRAC: float = 0.15
 # Empirical-Bayes pseudo-hits for per-hit routed output-perturbation energy shrinkage
@@ -1358,6 +1325,7 @@ def generate(
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
     fmt: str = "1.0",
     max_codes: int | None = None,
+    smart_moe: bool = False,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     if fmt not in ("1.0", "2.0-dev"):
@@ -1374,7 +1342,8 @@ def generate(
         eff_role_widths = _parse_role_widths_20(role_widths) if is_20 else rules.parse_role_widths(role_widths)
     except ValueError as e:
         raise AutoMapError(str(e)) from None
-    if sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits)) != 1:
+    n_target_specs = sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits))
+    if n_target_specs > 1 or (n_target_specs == 0 and not eff_role_widths):
         raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
                              ("--embedding", embedding, valid_embedding_modes(fmt)),
@@ -1413,6 +1382,12 @@ def generate(
         if not is_20
         else inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
     )
+    if n_target_specs == 0:
+        from fitq.budget.preset_helpers import implied_pinned_bpw, is_all_model_roles_pinned
+
+        if not is_all_model_roles_pinned(info, eff_role_widths):
+            raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
+        bpw = implied_pinned_bpw(info, eff_role_widths, width_bits=w_bits)
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
     total_params, mapped_params, role_params = info["total_params"], info["mapped_params"], info.get("role_params") or {}
@@ -1439,7 +1414,7 @@ def generate(
             )
         alloc_source = ALLOCATION_SOURCE_SENS
         head_in_solver = bool(
-            lm_head_unit is not None and lm_head_unit.uid in sens_curves and bpw is None
+            lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
     route_counts = _load_route_counts(sensitivity_dir) if sensitivity_dir is not None else None
@@ -1450,11 +1425,18 @@ def generate(
         raise AutoMapError("--per-expert is only supported on MoE models")
     if per_expert is True and not route_counts:
         raise AutoMapError("--per-expert requires per-domain expert route_counts in --sensitivity DIR")
+    is_smart_moe = bool(smart_moe and is_20 and is_moe and norm_uniform_bits is None and alloc != "sensitivity")
+    if is_smart_moe:
+        from fitq.budget.smart_moe import SMART_MOE_ALLOCATION_SOURCE
+        alloc_source = SMART_MOE_ALLOCATION_SOURCE
     use_per_expert = bool(
         is_moe
         and norm_uniform_bits is None
         and route_counts
-        and (per_expert is True or (per_expert is None and (alloc == "sensitivity" or quality == "max")))
+        and (
+            per_expert is True
+            or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe))
+        )
     )
 
     # M4: Under --bpw mode, keep lm_head outside the trunk byte budget so head savings never distort trunk bpw!
@@ -1618,8 +1600,20 @@ def generate(
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
         allowed, cap_level = budget_res["allowed"], budget_res["cap_level"]
         floor_relax, end_floor_relax = budget_res["floor_relax"], budget_res["end_floor_relax"]
+        smart_depth_prior: dict[int, float] | None = None
+        if is_smart_moe:
+            from fitq.budget.smart_moe import apply_smart_moe_dense_priors, depth_prior_by_layer
+
+            allowed = apply_smart_moe_dense_priors(
+                solve_units, allowed, target_bpw=target_bpw, target_solve_bytes=target_solve_bytes,
+                eff_role_widths=eff_role_widths, prefer_speed=prefer_speed,
+            )
+            smart_depth_prior = depth_prior_by_layer(n_layers, beta=float(depth_rebalance_beta))
+            depth_rebal_mults = dict(smart_depth_prior)
 
         def proxy_q(u: AllocUnit, w: str) -> float:
+            if smart_depth_prior is not None and u.is_expert:
+                return smart_depth_prior[int(u.layer)] * (float(u.numel) ** 0.35) * w_mse[w]
             return u.importance * (float(u.numel) ** 0.35) * w_mse[w]
 
         sens_calib_scale = 1.0
@@ -1852,7 +1846,7 @@ def generate(
 
     cur_bytes = actual_solve_bytes
 
-    # Account for default or explicitly pinned lm_head when not inside solve_units (fast/unmeasured or --bpw mode)
+    # Account for default, shadow-priced (--bpw on 2.0-dev), or explicitly pinned lm_head when not in solve_units
     if not head_in_dp:
         if pinned_head_w is not None and lm_head_unit is not None:
             cname_h = w_code[pinned_head_w]
@@ -1860,6 +1854,32 @@ def generate(
             read_1u += _active_read_bytes(lm_head_unit, pinned_head_w, 1, topk, n_experts)
             read_8u += _active_read_bytes(lm_head_unit, pinned_head_w, 8, topk, n_experts)
             role_widths.setdefault("lm_head", Counter())[cname_h] += 1
+        elif is_20 and head_in_solver and lm_head_unit is not None and norm_uniform_bits is None:
+            from fitq.budget.preset_helpers import price_lm_head_from_trunk
+
+            head_al = eff_role_widths.get("lm_head") or _HEAD_SENSITIVITY_ALLOWED_20
+            w_h, _ = price_lm_head_from_trunk(
+                lm_head_unit=lm_head_unit,
+                head_allowed=head_al,
+                solve_units=solve_units,
+                allowed=allowed,
+                pos=pos,
+                raw_q=raw_q,
+                base_q=base_q,
+                global_pe_res=global_pe_res,
+                speed_weight=speed_weight,
+            )
+            cname_h = w_code[w_h]
+            head_width = cname_h
+            lm_head_actual_bytes = lm_head_unit.storage_bytes(w_h)
+            head_delta = lm_head_actual_bytes - lm_head_fixed_bytes
+            fixed_text_bytes += head_delta
+            fixed_gpu_target_bytes += head_delta
+            fixed_disk_bytes += head_delta
+            read_1u += _active_read_bytes(lm_head_unit, w_h, 1, topk, n_experts)
+            read_8u += _active_read_bytes(lm_head_unit, w_h, 8, topk, n_experts)
+            role_widths.setdefault("lm_head", Counter())[cname_h] += 1
+            total_damage += float(base_q(lm_head_unit, w_h))
         elif lm_head_plain8_bytes > 0.0:
             read_1u += lm_head_plain8_bytes
             read_8u += lm_head_plain8_bytes / 8.0

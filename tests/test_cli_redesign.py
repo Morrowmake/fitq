@@ -211,12 +211,12 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert "--effort" not in st_bal["convert"]["argv"]
     assert "--shard-gb" not in st_bal["convert"]["argv"]  # small model <= 8 GiB -> single file
 
-    # --preset max: full sensitivity (no --max-rows 16), starts=2, 16x8K long-ctx on raw text, NO --effort 2x on 2.0-dev!
+    # --preset max: full sensitivity (no --max-rows 16), starts=1, 16x8K long-ctx on raw text, NO --effort 2x on 2.0-dev!
     p_max = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--preset", "max", "--eval", "--device", "cpu", "--dry-run"])
     )
     assert p_max["preset"] == "max"
-    assert p_max["starts"] == 2
+    assert p_max["starts"] == 1
     assert p_max["effort"] is None
     st_max = {s["name"]: s for s in p_max["stages"]}
     assert st_max["ingest"]["config"]["long_rows"] == 16

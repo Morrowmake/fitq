@@ -100,6 +100,26 @@ ASYM_MAX_EFFORT: dict[str, str] = {
     "fq6": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
 }
 
+# Knee_Safe beam widths used strictly under --preset fast / --effort fast on FITQ 2.0-dev
+# (all 1x beam widths remain untouched for --preset balanced and --preset max).
+KNEE_SAFE_KEEP: dict[str, int] = {
+    "fq0p5": 512,
+    "fq0p75": 256,
+    "fq1": 512,
+    "fq1p25": 512,
+    "fq1p5": 256,
+    "fq1p75": 1024,
+    "fq2": 512,
+    "fq2p5": 512,
+    "fq3": 512,
+    "fq3p5": 512,
+    "fq4": 512,
+    "fq4p5": 512,
+    "fq5": 512,
+    "fq5p5": 512,
+    "fq6": 512,
+}
+
 _TILE_CLS_CACHE: dict[tuple, type] = {}
 
 SNAPSHOTS = ("1.0", "2.0-dev")

@@ -130,7 +130,7 @@ def test_automap_enforces_role_widths_in_dp_and_per_expert(tmp_path):
 def test_plan_and_quantize_cli_wire_role_widths_and_signature(tmp_path, capsys):
     mdir = _make_fake_moe_model(tmp_path, n_layers=2, n_experts=8)
     rc = fitq_plan.main([
-        "--model", str(mdir), "--bpw", "5.0", "--json",
+        "--model", str(mdir), "--bpw", "5.0", "--format", "1.0", "--json",
         "--role-widths", "experts=4,t6", "--role-widths", "attn=8",
     ])
     assert rc == 0

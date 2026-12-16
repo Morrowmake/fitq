@@ -302,7 +302,7 @@ def _classify_dense_linear(
         w = layer.get_submodule(name).weight
         share = min(1.0, hres["n"][hres["leader"][name]] / n_tok) if n_tok else 0.0
         want, info = ctx.protect.decide(role, cur, share, w.numel() * w.element_size(), w.numel(),
-                                        mapped=unit in ctx.width_choice)   # the map's width wins
+                                        mapped=unit in ctx.width_choice, unit=unit, shape=tuple(w.shape))   # the map's width wins
         if info is not None:
             if ctx.protect.mode == "off":
                 ctx.protect.would[unit] = dict(role=role, **info)

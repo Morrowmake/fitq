@@ -150,10 +150,10 @@ def test_budget_matched_probe_brackets_and_role_resolution():
         },
         "fq1_fq2p5": {
             "experts": ("fq1_eq", "fq2p5_eq"),
-            "mlp": ("fq1_eq", "fq3_eq"),
-            "attn": ("fq3_eq", "fq5_eq"),
-            "linear_attn": ("fq3_eq", "fq5_eq"),
-            "shared": ("fq3_eq", "fq5_eq"),
+            "mlp": ("fq0p75_eq", "fq3_eq"),
+            "attn": ("fq2_eq", "fq5_eq"),
+            "linear_attn": ("fq2_eq", "fq5_eq"),
+            "shared": ("fq2_eq", "fq5_eq"),
         },
         "fq0p5_fq1p75": {
             "experts": ("fq0p5_eq", "fq1p75_eq"),
@@ -272,8 +272,8 @@ def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     assert automap.WIDTH_BITS_20[l2_w_shrunk] > automap.WIDTH_BITS_20[l2_w_raw], (l2_w_shrunk, l2_w_raw)
     assert automap.WIDTH_BITS_20[l2_w_shrunk] >= 1.5
 
-    # At ultra-low 1.5 bpw (floorless 2.0-dev), L2.mlp.down_proj pushed below low_probe_bits (< 1.0) is flagged
-    gen_low = automap.generate(mdir, bpw=1.5, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
+    # At ultra-low 1.0 bpw (floorless 2.0-dev), L2.mlp.down_proj (< 0.75) and attn (< 2.0) are flagged below fq1_fq2p5
+    gen_low = automap.generate(mdir, bpw=1.0, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
     flagged_low = automap.find_dense_units_below_probe(gen_low["width_map"], info["units"], sdir, fmt="2.0-dev")
     assert any(fl["uid"] == "L2.mlp.down_proj" for fl in flagged_low)
     assert any(fl["role"] == "attn" for fl in flagged_low)

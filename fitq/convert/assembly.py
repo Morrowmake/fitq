@@ -865,9 +865,19 @@ def assemble_and_write(
                     if role == "vision" and a.vision != "exact":
                         yield vision_record(k, arch.ck.get(k), a.vision)
                     else:
+                        t_exact = arch.ck.get(k)
+                        if (
+                            getattr(a, "format", "1.0") == "2.0-dev"
+                            and hasattr(arch.ck, "blockfp")
+                            and arch.ck.blockfp(k) is not None
+                            and t_exact.dtype == torch.float32
+                        ):
+                            t_bf16 = t_exact.to(torch.bfloat16)
+                            if bool(torch.isfinite(t_bf16).all()):
+                                t_exact = t_bf16
                         yield ExactTensor(
                             name=k,
-                            tensor=arch.ck.get(k),
+                            tensor=t_exact,
                             role="mtp" if role in ("mtp_experts", "mtp_fc") else role,
                         )
                 elif role in ("experts", "mtp_experts"):

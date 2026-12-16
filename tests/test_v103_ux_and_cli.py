@@ -103,13 +103,15 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     out = tmp_path / "out"
 
     # Default --pack-mode is single-doc on fitq quantize; pack is opt-in for fast runs
-    a_def = fq_quantize.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--dry-run"])
+    a_def = fq_quantize.parser().parse_args([
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--dry-run",
+    ])
     plan_def = fq_quantize.build_plan(a_def)
     ing_def = next(s for s in plan_def["stages"] if s["name"] == "ingest")
     assert ing_def["config"]["pack_mode"] == "single-doc"
 
     a_pk = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--pack-mode", "pack", "--dry-run",
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--pack-mode", "pack", "--dry-run",
     ])
     plan_pk = fq_quantize.build_plan(a_pk)
     ing_pk = next(s for s in plan_pk["stages"] if s["name"] == "ingest")
@@ -118,7 +120,7 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     # Ephemeral execution knobs (--expert-source, --stream-wave-size, --clean-shard off) wire cleanly
     # and preserve identical plan_signature for safe crash-resume!
     a_alt = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out),
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1",
         "--expert-source", "copy", "--stream-wave-size", "4", "--clean-shard", "off", "--dry-run",
     ])
     plan_alt = fq_quantize.build_plan(a_alt)
@@ -130,7 +132,7 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
 
     # Explicit --clean-shard I/N wires into single-process sensitivity; invalid syntax refused
     a_cs = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--clean-shard", "0/2", "--dry-run",
+        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--clean-shard", "0/2", "--dry-run",
     ])
     plan_cs = fq_quantize.build_plan(a_cs)
     sens_cs = next(s for s in plan_cs["stages"] if s["name"] == "sensitivity")

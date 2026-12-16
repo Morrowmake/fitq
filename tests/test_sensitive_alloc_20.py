@@ -214,12 +214,16 @@ def test_lm_head_multipoint_calibration_and_solver_selection(tmp_path: Path):
         encoding="utf-8",
     )
 
-    # Under --bpw, lm_head stays plain8 (trunk bitrate stays pure)
+    # Under --bpw with sensitivity on 2.0-dev, lm_head prices consistently with --target-gb while trunk bpw stays exact;
+    # alloc='fast' keeps lm_head at plain8.
+    g_fast = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast", allow_lowbit=True)
+    assert g_fast["summary"]["head_width"] == "plain8"
     g_bpw = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True)
-    assert g_bpw["summary"]["head_width"] == "plain8"
+    assert g_bpw["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
+    assert abs(g_bpw["summary"]["predicted_bpw"] - 2.0) < 0.08
 
-    # Under tight --target-gb, lm_head trades into fq4..fq5p5
-    ref_2b_gb = g_bpw["summary"]["gpu_weights_gb"]
+    # Under tight --target-gb, lm_head trades into fq4..fq6 consistently
+    ref_2b_gb = g_fast["summary"]["gpu_weights_gb"]
     g_tight = automap.generate(
         mdir, target_gb=ref_2b_gb * 0.90, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True,
     )
@@ -273,7 +277,7 @@ def test_dense_every_token_roles_coverage_dip_shrinkage_and_below_probe(tmp_path
     )
     groups = {}
     for u in info["units"]:
-        w = "fq2" if u.role in ("attn", "linear_attn", "shared") else "fq1p5"
+        w = "fq1p5" if u.role in ("attn", "linear_attn", "shared") else "fq0p5"
         for k in u.keys:
             groups[k] = w
     flagged = automap.find_dense_units_below_probe({"groups": groups}, info["units"], sdir, fmt="2.0-dev")

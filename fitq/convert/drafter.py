@@ -444,7 +444,7 @@ def convert(
     else:
         raise SystemExit(f"--device {device}: auto, cpu or cuda")
     if starts is None:
-        starts = 2 if (fmt == "2.0-dev" and dev == "cuda") else 1
+        starts = 1
     if starts not in (1, 2, 4):
         raise SystemExit(f"--starts {starts}: expected 1, 2, or 4")
     if starts != 1 and fmt != "2.0-dev":
@@ -635,7 +635,7 @@ def parser() -> argparse.ArgumentParser:
     g_adv.add_argument("--linear-re", default=LINEAR_RE, help="regex for 2D matrices (after PREFIX) stored in --linear")
     g_adv.add_argument("--format", default="2.0-dev", choices=("2.0-dev", "2.0", "1.0"),
                        help="FITQ container format (default: 2.0-dev; or 1.0)")
-    g_adv.add_argument("--starts", type=int, default=None, choices=(1, 2, 4), help="cyclic multi-start count for 2.0-dev packed drafters (default: 2 on 2.0-dev, 1 on 1.0)")
+    g_adv.add_argument("--starts", type=int, default=None, choices=(1, 2, 4), help="cyclic multi-start count for 2.0-dev packed drafters (default: 1; 2 or 4 opt-in)")
     g_adv.add_argument("--seed", type=int, default=0)
     g_adv.add_argument(
         "--rot-in-max",

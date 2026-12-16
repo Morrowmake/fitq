@@ -71,6 +71,7 @@ class Protect:
     tiny_exempt: tuple = ()         # --protect-tiny-exempt: trunk roles the tiny test skips (empty = off)
     would: dict = field(default_factory=dict)        # --protect off: this process's would-protect decisions (log only)
     map_below: tuple = ()           # width-map units kept below floor_bits by the map (set by map_wins)
+    blockfp_units: frozenset = field(default_factory=frozenset)  # 2.0-dev: block-FP tiny 16-aligned linears -> plain8
 
     def record(self) -> dict:
         """meta.recipe.protect (signature input)"""
@@ -115,7 +116,8 @@ class Protect:
         self.map_below = tuple(out)
         return self.map_below
 
-    def decide(self, role: str, current, share: float, nbytes: int, numel: int, mapped: bool = False):
+    def decide(self, role: str, current, share: float, nbytes: int, numel: int, mapped: bool = False,
+               *, unit: str | None = None, shape: tuple[int, ...] | None = None):
         """(choice, info): the choice a tensor is rounded / stored with ('exact', 'plain8' or a CodeChoice) and the
         decision record (None when the rule leaves it as the role table says). mapped: the width map names the
         tensor; its width then wins over the floor (tiny-exact still applies)."""
@@ -123,7 +125,15 @@ class Protect:
             return current, None
         cur_bits = bits_of(current)
         if self.tiny(role, nbytes):
-            want, why = self.small, "tiny"
+            is_bfp_16 = (
+                unit is not None
+                and unit in self.blockfp_units
+                and shape is not None
+                and len(shape) == 2
+                and int(shape[0]) % 16 == 0
+                and int(shape[1]) % 16 == 0
+            )
+            want, why = ("plain8" if is_bfp_16 else self.small), "tiny"
         elif mapped:
             return current, None
         elif self.mode == "on" or share >= self.bulk_factor * self.bulk_share:   # off: logged under the auto rule
@@ -227,10 +237,20 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
     if bad:
         raise SystemExit(f"--protect-tiny-exempt: {bad} not trunk roles; one or more of "
                          f"{sorted(PACKED_ROLES - {'experts'})}, comma-separated")
+    bfp_units = (
+        frozenset(
+            k[:-len(".weight")] if k.endswith(".weight") else k
+            for k in ck.map
+            if hasattr(ck, "blockfp") and ck.blockfp(k) is not None
+        )
+        if getattr(a, "format", "1.0") == "2.0-dev"
+        else frozenset()
+    )
     return Protect(mode=a.protect, tensor_frac=1e-4, role_frac=1e-3, small="exact",
                    floor_bits=const["floor_bits"], share_min=const["share_min"], bulk_factor=10.0,
                    floor_choice=floor, file_bytes=total, role_bytes=role_bytes,
-                   bulk_share=bulk_s / bulk_w if bulk_w else 1.0, tiny_exempt=exempt)
+                   bulk_share=bulk_s / bulk_w if bulk_w else 1.0, tiny_exempt=exempt,
+                   blockfp_units=bfp_units)
 
 
 def table(stats: dict) -> list[str]:

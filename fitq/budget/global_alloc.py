@@ -1059,6 +1059,7 @@ def solve_global_per_expert(
         "expert_meta": expert_meta,
         "used_bytes": used_bytes,
         "total_obj": total_obj,
+        "s_q": float(s_q),
         "lagrange_lambda": float(lam_star),
         "lagrange_lower_bound": lagrange_capped_lb,
         "lagrange_uncapped_lower_bound": lagrange_uncapped_lb,

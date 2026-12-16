@@ -225,7 +225,7 @@ def run_auto_sensitivity(
     clean_merge: int | None = None, stream_wave_size: int | str = "auto",
     offload_experts: str = "auto", offload_expert_chunk: int | None = None,
     expert_source: str = "auto", max_host_ram_bytes: int | None = None,
-    sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str = DEFAULT_PROBE_PAIR,
+    sensitivity_mode: str = DEFAULT_SENSITIVITY_MODE, probe_pair: str | None = None,
     rot_in_sharded_max: int | None = 128, tp_safe: int = 1,
     fitq_fmt: str = "1.0", starts: int | None = None,
 ) -> dict:
@@ -256,12 +256,14 @@ def run_auto_sensitivity(
     )
     if fitq_fmt not in ("1.0", "2.0-dev"):
         raise AutoSensitivityError(f"--format must be '1.0' or '2.0-dev', got {fitq_fmt!r}")
-    starts = (2 if fitq_fmt == "2.0-dev" else 1) if starts is None else int(starts)
+    starts = 1 if starts is None else int(starts)
     if starts not in (1, 2, 4):
         raise AutoSensitivityError(f"--starts must be 1, 2, or 4, got {starts!r}")
     if starts != 1 and fitq_fmt != "2.0-dev":
         raise AutoSensitivityError(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
     is_20 = fitq_fmt == "2.0-dev"
+    if probe_pair is None:
+        probe_pair = "fq2_fq4" if is_20 else DEFAULT_PROBE_PAIR
     w_mse = width_mse_map(fitq_fmt)
     if sensitivity_mode not in SENSITIVITY_MODES:
         raise AutoSensitivityError(f"sensitivity_mode must be one of {SENSITIVITY_MODES}, got {sensitivity_mode!r}")
@@ -1572,6 +1574,7 @@ def verify_lowbit_dense_units(
     rot_in_sharded_max: int | None = 128,
     tp_safe: int = 1,
     fitq_fmt: str | None = None,
+    verify_out: Path | str | None = None,
 ) -> dict[str, Any]:
     """Directly measure real end-to-end KL at proposed low widths (< low_probe_bits) for flagged dense units
     and patch ``sensitivity.json`` atomically so nonlinear SwiGLU/attention cliffs are caught before conversion.
@@ -1818,6 +1821,7 @@ def verify_lowbit_dense_units(
         all_uids = list(doc["units"].keys())
         lv_sec = doc.setdefault("lowbit_verified_units", {})
 
+        shard_results: list[dict[str, Any]] = []
         for (u_t, w_t, _hs), kl_rows in zip(active_streams, kl_batches):
             d_kls: dict[str, float] = {}
             for d, r_idxs in dom_rows.items():
@@ -1825,6 +1829,12 @@ def verify_lowbit_dense_units(
                 if not math.isfinite(d_val) or d_val < 0.0:
                     raise AutoSensitivityError(f"non-finite low-bit verification KL on {u_t.uid}@{w_t} ({d}): {d_val!r}")
                 d_kls[d] = max(0.0, float(d_val))
+            if verify_out is not None:
+                shard_results.append({
+                    "uid": u_t.uid, "width": w_t, "role": str(u_t.role),
+                    "per_domain": {d: round(v, 10) for d, v in sorted(d_kls.items())},
+                })
+                continue
             lp_w, _ = low_probe_width_for_unit(u_t.role, probe_points, probe_pair=probe_pair, fmt=eff_fmt)
             old_curve = doc["units"].get(u_t.uid) or {}
             old_pred = float(old_curve.get(w_t, 0.0))
@@ -1853,6 +1863,11 @@ def verify_lowbit_dense_units(
             }
             lv_sec.setdefault(u_t.uid, {})[w_t] = rec
             verified_out.setdefault(u_t.uid, {})[w_t] = rec
+        if verify_out is not None:
+            vp = Path(verify_out)
+            atomic_write_json(vp, {"format": "fitq-lowbit-verify-shard/1", "results": shard_results},
+                              indent=2, sort_keys=True, trailing_newline=True)
+            return {"path": str(vp), "results": shard_results}
         atomic_write_json(sens_path, doc, indent=2, sort_keys=True, trailing_newline=True)
     finally:
         if prefetcher is not None:
@@ -1869,9 +1884,19 @@ def verify_lowbit_dense_units(
     return {"path": str(sens_path), "verified": verified_out, "document": doc}
 
 
+class _SensArgumentParser(argparse.ArgumentParser):
+    """Resolve format-aware default ``--probe-pair`` (``fq2_fq4`` on ``2.0-dev``, ``t2p5_t5`` on ``1.0``)."""
+
+    def parse_args(self, args=None, namespace=None):
+        ns = super().parse_args(args, namespace)
+        if ns.probe_pair is None:
+            ns.probe_pair = "fq2_fq4" if ns.format == "2.0-dev" else DEFAULT_PROBE_PAIR
+        return ns
+
+
 def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(prog="python -m fitq.budget.auto_sensitivity", description=__doc__,
-                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = _SensArgumentParser(prog="python -m fitq.budget.auto_sensitivity", description=__doc__,
+                            formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", default=None, help="HuggingFace model directory (config.json + safetensors)")
     p.add_argument("--text", default=None, help="Packed calibration text directory (tokens.pt / manifest.json)")
     p.add_argument("--out", required=True, help="Output directory for sensitivity.json (or shard file)")
@@ -1883,12 +1908,12 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--route-rows", default="auto", metavar="auto|N",
                    help="Clean MoE routing rows: 'auto' (adaptive convergence) or positive integer (default: auto)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic rotation seed (default: 0)")
-    p.add_argument("--probe-pair", default=DEFAULT_PROBE_PAIR, choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
-                   help=f"2-point low+high probe pair (default: {DEFAULT_PROBE_PAIR})")
+    p.add_argument("--probe-pair", default=None, choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
+                   help=f"2-point low+high probe pair (default: {DEFAULT_PROBE_PAIR} on 1.0, fq2_fq4 on 2.0-dev)")
     p.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
                    help="FITQ container format snapshot (default: 1.0; '2.0-dev' selects fq0p5..fq6 distortion curves and probe specs)")
     p.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
-                   help="Cyclic tail-biting multi-start count for FITQ 2.0-dev sensitivity metadata (default: 2 on 2.0-dev, 1 on 1.0)")
+                   help="Cyclic tail-biting multi-start count for FITQ 2.0-dev sensitivity metadata (default: 1; 2 or 4 opt-in)")
     p.add_argument("--shard", default=None, metavar="I/N", help="Optional 0-based GPU shard I/N (e.g. 0/2, 1/2)")
     p.add_argument("--clean-cache", default=None, metavar="DIR", help="Shared directory to cache/reuse clean-pass activations across shards")
     p.add_argument("--clean-only", action="store_true", help="Populate --clean-cache and exit")
@@ -1906,6 +1931,8 @@ def parser() -> argparse.ArgumentParser:
                    help="Probe row-parallel inputs with uncapped wide Hadamard blocks (default caps cut inputs at 128)")
     p.add_argument("--verify-lowbit", action="append", default=None, metavar="UID=WIDTH",
                    help="Directly verify real KL for flagged every-token dense unit(s) below low_probe_bits and patch --out/sensitivity.json")
+    p.add_argument("--verify-out", default=None, metavar="FILE",
+                   help="Optional shard JSON output for parallel --verify-lowbit workers (skips in-place sensitivity.json write)")
     return p
 
 
@@ -1933,6 +1960,7 @@ def main(argv: list[str] | None = None) -> int:
                 offload_expert_chunk=a.offload_expert_chunk, expert_source=a.expert_source,
                 rot_in_sharded_max=(None if getattr(a, "single_node", False) else 128), tp_safe=1,
                 fitq_fmt=a.format if a.format != "1.0" else None,
+                verify_out=a.verify_out,
             )
             print(f"[fitq auto_sensitivity] verified {len(v_targets)} low-bit dense unit(s) -> {res_v['path']}", flush=True)
             return 0

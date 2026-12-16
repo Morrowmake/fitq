@@ -97,56 +97,22 @@ def parse_role_widths(
 ) -> dict[str, tuple[str, ...]]:
     """Parse and validate per-role allowed-width constraints (``ROLE=W1,W2,...`` or mapping).
 
+    Supports comma-separated role pairs (e.g. ``core=6,experts=4``) and ``core`` shorthand
+    (expanding to ``attn, linear_attn, shared, mlp`` with explicit roles overriding ``core``).
     Returns canonical ``{role: tuple_in_WIDTH_ORDER}``. Refuses unknown roles, pinned roles,
     empty width sets, and unknown width spellings loudly via ``ValueError``.
     """
     if not specs:
         return {}
-    raw_items: list[tuple[str, list[str]]] = []
-    if isinstance(specs, dict):
-        for k, v in specs.items():
-            role = str(k).strip().lower()
-            toks = [str(t).strip() for t in v if str(t).strip()] if isinstance(v, (list, tuple, set)) else [
-                t.strip() for t in str(v).split(",") if t.strip()
-            ]
-            raw_items.append((role, toks))
-    else:
-        for spec in specs:
-            s = str(spec).strip()
-            if "=" not in s:
-                raise ValueError(
-                    f"--role-widths {spec!r}: expected ROLE=W1,W2,... (e.g. experts=4,t6 or attn=8)"
-                )
-            role_s, widths_s = s.split("=", 1)
-            role = role_s.strip().lower()
-            toks = [t.strip() for t in widths_s.split(",") if t.strip()]
-            raw_items.append((role, toks))
+    from fitq.budget.preset_helpers import parse_role_widths_with_core
 
-    out: dict[str, tuple[str, ...]] = {}
-    for role, toks in raw_items:
-        if role in PLAIN8_PINNED_ROLES or role in EXACT_PINNED_ROLES:
-            raise ValueError(f"--role-widths: role {role!r} is pinned by contract and cannot be overridden")
-        if role not in CONSTRAINABLE_ROLES:
-            raise ValueError(
-                f"--role-widths: unknown role {role!r}; expected one of {', '.join(CONSTRAINABLE_ROLES)}"
-            )
-        if not toks:
-            raise ValueError(f"--role-widths: role {role!r} must specify at least one width")
-        parsed_set: set[str] = set()
-        for tok in toks:
-            canon = SENS_WIDTH_ALIAS.get(tok.lower())
-            if canon is None:
-                raise ValueError(
-                    f"--role-widths: unknown width {tok!r} for role {role!r}; "
-                    f"expected values from {', '.join(WIDTH_ORDER)}"
-                )
-            if role == "lm_head" and canon not in HEAD_SENSITIVITY_ALLOWED:
-                raise ValueError(
-                    f"--role-widths: lm_head only supports widths in {HEAD_SENSITIVITY_ALLOWED}, got {tok!r}"
-                )
-            parsed_set.add(canon)
-        out[role] = tuple(w for w in WIDTH_ORDER if w in parsed_set)
-    return out
+    return parse_role_widths_with_core(
+        specs,
+        width_alias=SENS_WIDTH_ALIAS,
+        width_order=WIDTH_ORDER,
+        head_allowed=HEAD_SENSITIVITY_ALLOWED,
+        fmt_label="1.0",
+    )
 
 # Universal --protect defaults (used whenever a model settings file has protect=None so tiny-exact
 # ALWAYS protects tiny every-token bottlenecks on ALL architectures, including generic HF fallback).

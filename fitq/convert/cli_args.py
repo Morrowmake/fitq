@@ -154,7 +154,7 @@ def parser():
                    help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 "
                         "codebooks, FP32 linear row scales, and explicit meta.required_features)")
     p.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
-                   help="cyclic tail-biting multi-start count for FITQ 2.0-dev codes (default: 2 on 2.0-dev, 1 on 1.0; 4 = opt-in)")
+                   help="cyclic tail-biting multi-start count for FITQ 2.0-dev codes (default: 1; 2 or 4 opt-in)")
     p.add_argument("--allow-lowbit", action="store_true",
                    help="allow more than 1e9 weights at 2 / 2.5 bits in a single run")
     p.add_argument("--effort", default=DEFAULTS["effort"],
@@ -467,11 +467,11 @@ def _mtp_ctx(ctx, mtp_choice, a):
 
 
 def effective_starts(a) -> int:
-    """Resolve effective cyclic multi-start count when CLI ``--starts`` is omitted (2 on 2.0-dev, 1 on 1.0)."""
+    """Resolve effective cyclic multi-start count when CLI ``--starts`` is omitted (default: 1)."""
     raw = getattr(a, "starts", None)
     if raw is not None:
         return int(raw)
-    return 2 if getattr(a, "format", "1.0") == "2.0-dev" else 1
+    return 1
 
 
 def recipe_of(a, choice, st=None) -> dict:
