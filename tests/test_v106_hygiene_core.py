@@ -168,7 +168,7 @@ def test_layer_classify_dense_linear_dedup_and_no_hardcoded_24576():
         def __init__(self):
             self.would = {}
 
-        def decide(self, role, cur, share, nbytes, numel, mapped=False, unit=None):
+        def decide(self, role, cur, share, nbytes, numel, mapped=False, **kwargs):
             if share < 0.5:
                 return "exact", {"protected": "exact", "protect_from": "plain8", "protect_why": "tiny", "share": share, "delta_bytes": 0}
             return "plain8", {"protected": "plain8", "protect_from": "t4", "protect_why": "floor", "share": share, "delta_bytes": 16}

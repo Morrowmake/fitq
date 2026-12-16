@@ -1395,8 +1395,8 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
     from fitq.convert import widthmap as fq_wm
     from fitq.format.codes import CodeChoice
 
-    # CLI full help (--help-all) mentions --effort
-    assert "--effort" in fq_quantize.parser(show_all=True).format_help()
+    # --effort is accepted as a backward-compatible flag on fitq convert/quantize
+    assert fq_quantize.parser().parse_args(["--model", "m", "--out", "o", "--bpw", "4.0", "--effort", "2x"]).effort == "2x"
     assert "--preset" in fq_plan.parser().format_help()
 
     mdir = tmp_path / "tiny_q3"
@@ -1948,12 +1948,12 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert rc_pbad == 2
     assert "--sensitivity DIR" in err_pbad and "cannot be combined with fixed" in err_pbad
 
-    # 5. Explicit --quality standard (balanced) runs light sensitivity on Dense; --quality fast skips hout & sens
+    # 5. Explicit --quality standard (legacy 1.0 standard) skips sensitivity; --quality fast skips hout & sens
     rc_std, doc_std, err_std = _run_q("--bpw", "4.0", "--quality", "standard", use_raw=True)
     assert rc_std == 0 and doc_std is not None
     assert doc_std["quality"] == "standard"
     assert doc_std["effort"] is None
-    assert [s["name"] for s in doc_std["stages"]] == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
+    assert [s["name"] for s in doc_std["stages"]] == ["ingest", "hout", "convert", "verify"]
     assert next(s["config"] for s in doc_std["stages"] if s["name"] == "ingest")["rows"] == 128
     conv_std = next(s["argv"] for s in doc_std["stages"] if s["name"] == "convert")
     assert "--effort" not in conv_std and conv_std[conv_std.index("--rounding") + 1] == "twosided"
