@@ -18,6 +18,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import math
+import re
 import struct
 import subprocess
 import sys
@@ -34,9 +35,12 @@ from fitq.format.container import (
     NAMES_01,
     ExactTensor,
     HxFormatError,
+    PackedTensor,
     Plain8Tensor,
+    SignVector,
     Writer,
     dequant_packed,
+    logical_weights_sha256,
     read as fitq_read,
     split_rings_to_states,
     rings_to_states,
@@ -450,12 +454,61 @@ def check(plant_fault: bool = False) -> int:
             return 1
         print(run_res.stdout.strip())
 
-        # 4. Container v2 + sharded layout-invariant weights_sha256 + crash-safe overwrite check
+        # 4. Normative float-free v2 weights_sha256 vector from docs/FORMAT_2_DEV.md
+        spec_md = Path(__file__).resolve().parent / "docs" / "FORMAT_2_DEV.md"
+        if spec_md.is_file():
+            m_vec = re.search(
+                r"<!-- weights-sha256-v2:begin -->\s*```[a-z]*\n(.*?)```\s*<!-- weights-sha256-v2:end -->",
+                spec_md.read_text(encoding="utf-8"),
+                re.S,
+            )
+            if not m_vec:
+                print("S2-v2 FAIL: weights-sha256-v2 vector block missing in docs/FORMAT_2_DEV.md", file=sys.stderr)
+                return 1
+            v_lines = dict(line.split(" ", 1) for line in m_vec.group(1).splitlines() if line.strip())
+            u_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
+            tsha_vec = {
+                "L0.in.q": "11" * 32,
+                "model.layers.0.self_attn.q_proj.weight": "22" * 32,
+            }
+            tens_vec = {
+                "L0.in.q": {
+                    "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": [0, 4]},
+                    "role": "signs", "shape": [16], "shard": 0,
+                },
+                "model.layers.0.self_attn.q_proj.weight": {
+                    "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
+                    "parts": {"s_row": [64, 64], "streams": [128, 16]}, "role": "attn",
+                    "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+                    "unit": u_f32, "shard": 1,
+                },
+            }
+            got_vec = logical_weights_sha256(tsha_vec, tens_vec)
+            pre_sha = hashlib.sha256(v_lines["preimage"].encode("ascii")).hexdigest()
+            if got_vec != v_lines["weights_sha256"] or pre_sha != v_lines["weights_sha256"]:
+                print(
+                    f"S2-v2 FAIL: weights_sha256 vector mismatch: got={got_vec} pre={pre_sha} want={v_lines['weights_sha256']}",
+                    file=sys.stderr,
+                )
+                return 1
+
+        # 5. Container v2 + sharded layout-invariant weights_sha256 (incl. packed unit) + crash-safe overwrite check
         s32 = torch.linspace(0.02, 0.2, 32, dtype=torch.float32) + 1e-6
         rec_p8 = Plain8Tensor(
             name="model.language_model.layers.0.self_attn.q_proj.weight",
             layer=0, shape=(32, 32), u8=torch.full((32, 32), 140, dtype=torch.uint8),
             s_row=s32, sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
+        )
+        cc_fq0p5 = CodeChoice("fq0p5", snapshot="2.0-dev")
+        w_fq0p5 = np.asarray(_deterministic_words("fq0p5", 256), dtype=np.uint32).reshape(1, -1)
+        st_fq0p5 = rings_to_states(torch.from_numpy(w_fq0p5.astype(np.int64)), cc_fq0p5.L, cc_fq0p5.kS, 16).reshape(1, 1, 16)
+        rec_sig = SignVector(key="L0.in.self_attn.k_proj", neg=torch.zeros(16, dtype=torch.bool), block=16)
+        rec_pk = PackedTensor(
+            name="model.language_model.layers.0.self_attn.k_proj.weight",
+            layer=0, shape=(16, 16), states=st_fq0p5,
+            s_row=torch.linspace(0.05, 0.25, 16, dtype=torch.float32),
+            code=cc_fq0p5.describe(), sign_in="L0.in.self_attn.k_proj", rot_in=16,
+            out_neg=None, rot_out=1, role="attn",
         )
         rec_ex = ExactTensor(
             name="model.language_model.layers.0.input_layernorm.weight",
@@ -465,9 +518,13 @@ def check(plant_fault: bool = False) -> int:
         d_single, d_sh = td_p / "c_single", td_p / "c_sh"
         d_single.mkdir(); d_sh.mkdir()
         w1 = Writer(d_single / "model.fitq", td_p / "sp1", names=NAMES_01)
-        w1.add(rec_p8); w1.add(rec_ex); w1.close(meta_v2)
+        for rec in (rec_p8, rec_sig, rec_pk, rec_ex):
+            w1.add(rec)
+        w1.close(meta_v2)
         w2 = Writer(d_sh / "model.fitq", td_p / "sp2", names=NAMES_01, shard_bytes=512)
-        w2.add(rec_p8); w2.add(rec_ex); w2.close(meta_v2)
+        for rec in (rec_p8, rec_sig, rec_pk, rec_ex):
+            w2.add(rec)
+        w2.close(meta_v2)
         if weights_sha256_of(d_single) != weights_sha256_of(d_sh):
             print("S2-v2 FAIL: layout-invariant weights_sha256 diverged between single and sharded!", file=sys.stderr)
             return 1
@@ -477,14 +534,15 @@ def check(plant_fault: bool = False) -> int:
                 return 1
         # Crash-safe overwrite refusal
         w3 = Writer(d_sh / "model.fitq", td_p / "sp3", names=NAMES_01, shard_bytes=512)
-        w3.add(rec_p8); w3.add(rec_ex)
+        for rec in (rec_p8, rec_sig, rec_pk, rec_ex):
+            w3.add(rec)
         try:
             w3.close(meta_v2)
             print("S2-v2 FAIL: in-place sharded overwrite was not refused!", file=sys.stderr)
             return 1
         except HxFormatError:
             w3.abort()
-        print("S2-v2 Container PASS (v2 + sharded weights_sha256 + overwrite guard)")
+        print("S2-v2 Container PASS (v2 + float-free weights_sha256 + sharded invariance + overwrite guard)")
     return 0
 
 

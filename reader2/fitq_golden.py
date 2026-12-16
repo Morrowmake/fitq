@@ -104,7 +104,7 @@ def check_entry(key: str, ent: dict, path: str, magic: str) -> int:
         print(f"FAIL {key}: refused ({e})")
         return 1
     bad = 0
-    extra = set(ent) - {"file_sha256", "bytes", "source_files", "tensors"}
+    extra = set(ent) - {"file_sha256", "bytes", "source_files", "tensors", "weights_sha256", "shards"}
     if extra:
         print(f"FAIL {key}: unknown entry keys {sorted(extra)}")
         bad += 1
@@ -114,6 +114,17 @@ def check_entry(key: str, ent: dict, path: str, magic: str) -> int:
     if "bytes" in ent and ent["bytes"] != fq.size:
         print(f"FAIL {key}: bytes {ent['bytes']} != {fq.size}")
         bad += 1
+    if "weights_sha256" in ent and ent["weights_sha256"] != fq.weights_sha256:
+        print(f"FAIL {key}: weights_sha256 {ent['weights_sha256']} != {fq.weights_sha256}")
+        bad += 1
+    if "shards" in ent:
+        got_shards = [
+            {"file": sm["file"], "bytes": sm["bytes"], "sha256": sha256_file(os.path.join(fq.folder, sm["file"]))}
+            for sm in fq.shards
+        ]
+        if ent["shards"] != got_shards:
+            print(f"FAIL {key}: shards mismatch")
+            bad += 1
     if "source_files" in ent and ent["source_files"] != fq.source_files:
         print(f"FAIL {key}: source_files != meta.source_files")
         bad += 1
@@ -164,18 +175,26 @@ def check_golden(exp_path: str, file_arg=None, magic: str = "FITQ") -> int:
 
 
 def main(argv=None) -> int:
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     ap = argparse.ArgumentParser(description="FITQ golden vector & specification verifier (reader2)")
     ap.add_argument("file", nargs="?", help="optional single .fitq file or folder to check against --check")
-    ap.add_argument("--vectors", metavar="FORMAT.md", help="verify the §6.8 test vectors in FORMAT.md")
+    ap.add_argument("--vectors", nargs="?", const=os.path.join(repo_root, "FORMAT.md"), metavar="FORMAT.md",
+                    help="verify the §6.8 test vectors in FORMAT.md")
+    ap.add_argument("--vectors-v2", nargs="?", const=os.path.join(repo_root, "docs", "FORMAT_2_DEV.md"),
+                    metavar="FORMAT_2_DEV.md",
+                    help="verify the FITQ 2.0-dev weights_sha256 vector and vectors_v2/EXPECTED.json")
     ap.add_argument("--check", metavar="EXPECTED.json", help="verify binary golden files against fitq-golden/1 manifest")
     ap.add_argument("--magic", default="FITQ", help=argparse.SUPPRESS)
     a = ap.parse_args(argv)
     if a.vectors:
         from fitq_codec import run_vectors
         return run_vectors(a.vectors)
+    if a.vectors_v2:
+        from fitq_codec import run_vectors_v2
+        return run_vectors_v2(a.vectors_v2, a.check or os.path.join(repo_root, "vectors_v2", "EXPECTED.json"))
     if a.check:
         return check_golden(a.check, a.file, a.magic)
-    ap.error("pass --vectors FORMAT.md or --check vectors/EXPECTED.json")
+    ap.error("pass --vectors [FORMAT.md], --vectors-v2 [docs/FORMAT_2_DEV.md], or --check vectors/EXPECTED.json")
     return 2
 
 

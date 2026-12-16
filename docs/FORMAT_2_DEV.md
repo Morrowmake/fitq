@@ -26,20 +26,39 @@ Container version `2` bumps the 4-byte little-endian prefix version (`bytes[4:8]
 
 1. **Immutable code names:** Once frozen, each code name (`fq0p5` .. `fq6`) identifies one exact mathematical formula (`V`, `L`, `kS_c`, `f_bits`, `sc`, `delta`, `centre`, hash constants) forever. A future codebook improvement at any bit-width receives a new code name rather than redefining an old one.
 2. **`meta.names` (REQUIRED, explicit):** Every v2 file MUST store explicit `meta.names` with exact non-empty string keys `{"embedding", "experts", "head", "layers"}` (zero implicit model default).
-3. **`meta.partial` (REQUIRED):** Must be `null` for a complete model, or `{"layers": [l, ...]}` (sorted distinct non-negative integers, optionally with `"ends": true`) for a layer-set file; readers validate `meta.partial` on open.
-4. **`meta.required_features` (hard-fail if unknown):** Bound to `version >= 2` regardless of `meta.snapshot`. A sorted list of distinct non-empty feature strings required to decode this file. On container version `2`, the only defined required feature is `"sharded"` (present iff sharded; absent or `[]` when single-file). Because FP32 linear `s_row` is unconditional in container version `2`, `"fp32_scales"` is NOT a v2 required feature. Every reader MUST refuse the file with a clear error if `meta.required_features` contains any feature it does not implement.
-5. **`meta.optional_extensions` (safe to ignore):** Optional JSON object holding strictly non-semantic metadata (provenance, hints, stats pointers) that readers may safely ignore without altering decoded weights.
-6. **Forbidden `meta` keys & `meta.source_files`:** `meta.sizes` and `meta.stats` are forbidden in v2 headers; per-tensor stats live in the `fitq_stats.json` sidecar listed in `meta.source_files`. Every entry in `meta.source_files` maps a plain filename (`[A-Za-z0-9_.-]+`, never `.`, `..`, `*.fitq`, or `*.fitq.shard`) to `{"bytes": int, "sha256": hex64}` and is verified byte-exact beside the `.fitq` file.
-7. **Unconditional FP32 linear scales:** In container version `2`, every `packed` and `plain8` linear weight matrix stores `s_row` as IEEE-754 little-endian **FP32** (`4 * N` bytes, finite normal values `|s| >= 2^-126`). Lookup tables (`int8row`, `packedrow`) store `scale` as IEEE-754 little-endian **FP16** (`2 * R` bytes, finite non-zero) to avoid multi-hundred-MB overhead on large n-gram / PLE tables.
-8. **Compact v2 tensor records:** Because `(L, kS, V, centre)` are immutable properties of `code` and FP32 linear `s_row` is mandatory on `version >= 2`, v2 tensor records MUST omit `L`, `kS`, `V`, `centre`, and `s_row_dtype` from the header JSON (`~16%` smaller header JSON on 512-expert MoE models). `unit` remains explicitly stored as an exact FP32 JSON float, and decoders MUST decode with the stored `unit`.
-9. **Integrity & layout-invariant `meta.weights_sha256`:** Every v2 header stores `meta.tensor_sha256`, `meta.weights_sha256`, and `meta.signature`:
-   - `meta.tensor_sha256`: `{tensor_name: sha256_hex}` over each tensor's part bytes concatenated in sorted part-name order.
-   - `meta.weights_sha256`: SHA-256 of canonical JSON `{"tensor_sha256": meta.tensor_sha256, "tensors": logical_tensors}` where `logical_tensors` strips physical layout keys (`"parts"`, `"shard"`) from every tensor entry. Re-sharding a checkpoint or converting between single-file and sharded preserves identical `weights_sha256` (preserving pinned drafters).
-   - `meta.signature`: SHA-256 of the stored unpadded header JSON bytes with the 64 hex characters of `meta.signature` replaced by ASCII `'0'`. Covers the complete physical header (every offset, shard index, and `meta.shards` descriptor).
+3. **`meta.partial` (REQUIRED):** Must be `null` for a complete model, or `{"layers": [l, ...]}` (sorted distinct non-negative integers, optionally with `"ends": true`) for a layer-set file. Readers MUST validate `meta.partial` on open; `load()` refuses non-`null` `meta.partial` by default (unless `allow_partial=True`), and drafter pairing refuses partial checkpoints.
+4. **`meta.trim` (optional, non-complete marker):** Optional object marking a cut/trimmed engine-check checkpoint (e.g., `{"layers": k, "of": L, ...}`). A checkpoint carrying non-`null` `meta.trim` is NOT a complete model and MUST be refused by `load()` (unless explicitly opted in via `allow_trim=True` / `allow_partial=True`), drafter pairing, `fitq verify` (default), and independent reference readers (`reader2`).
+5. **`meta.a8_block_size` (optional, default `128` on `2.x`):** Valid values when present are `null` (whole-token `A8`) or a power-of-2 integer `>= 16`. When absent, engines MUST default to `128` for container `version >= 2` / `"2.*"` checkpoints (and whole-token `A8` for FITQ `1.0`). Readers MUST refuse malformed values.
+6. **`meta.required_features` (hard-fail if unknown):** Bound to `version >= 2` regardless of `meta.snapshot`. A sorted list of distinct non-empty feature strings required to decode this file. On container version `2`, the only defined required feature is `"sharded"` (present iff sharded; absent or `[]` when single-file). Because FP32 linear `s_row` is unconditional in container version `2`, `"fp32_scales"` is NOT a v2 required feature. Every reader MUST refuse the file with a clear error if `meta.required_features` contains any feature it does not implement.
+7. **`meta.optional_extensions` (safe to ignore):** Optional JSON object holding strictly non-semantic metadata (provenance, hints, stats pointers) that readers may safely ignore without altering decoded weights.
+8. **Forbidden `meta` keys & `meta.source_files`:** `meta.sizes` and `meta.stats` are forbidden in v2 headers; per-tensor stats live in the `fitq_stats.json` sidecar listed in `meta.source_files`. Every entry in `meta.source_files` maps a plain filename (`[A-Za-z0-9_.-]+`, never `.`, `..`, `*.fitq`, or `*.fitq.shard`) to `{"bytes": int, "sha256": hex64}` and is verified byte-exact beside the `.fitq` file.
+9. **Unconditional FP32 linear scales:** In container version `2`, every `packed` and `plain8` linear weight matrix stores `s_row` as IEEE-754 little-endian **FP32** (`4 * N` bytes, finite normal values `|s| >= 2^-126`). Lookup tables (`int8row`, `packedrow`) store `scale` as IEEE-754 little-endian **FP16** (`2 * R` bytes, finite non-zero) to avoid multi-hundred-MB overhead on large n-gram / PLE tables.
+10. **Compact v2 tensor records & illegal `1.0` codes:** Because `(L, kS, V, centre)` are immutable properties of `code` and FP32 linear `s_row` is mandatory on `version >= 2`, v2 tensor records MUST omit `L`, `kS`, `V`, `centre`, and `s_row_dtype` from the header JSON (`~16%` smaller header JSON on 512-expert MoE models). `unit` remains explicitly stored as an exact FP32 JSON float, and decoders MUST decode with the stored `unit`. FITQ `1.0` trellis codes (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`) are **illegal** in container version `2`: both writers and readers MUST refuse them unconditionally (they MUST NOT be skipped as unknown records).
+11. **Integrity & unambiguous, engine-friendly `meta.weights_sha256`:** Every v2 header stores `meta.tensor_sha256`, `meta.weights_sha256`, and `meta.signature`:
+    - `meta.tensor_sha256`: `{tensor_name: sha256_hex}` over each tensor's part bytes concatenated in sorted part-name order. Multi-GPU / distributed serving loaders MAY verify `meta.tensor_sha256` lazily per shard (or per needed tensor) at load time after verifying `meta.signature` and `meta.weights_sha256` on open; full offline verifiers (`fitq verify` and independent reference readers) MUST check every tensor across all shards.
+    - `meta.weights_sha256` **(normative float-free algorithm for `version >= 2`):** Layout-invariant digest reproducible bit-for-bit in any language (Zig, C, Rust, Python) with zero floating-point formatting:
+      1. Build `logical_tensors` by copying `tensors` with physical layout keys `"parts"` and `"shard"` omitted from every tensor record.
+      2. In every tensor record containing a numeric `"unit"` field (`packed` and `packedrow`), replace `"unit"` with its exact **8-character lowercase big-endian IEEE-754 binary32 hex string** — i.e., `struct.pack(">f", float(unit)).hex()` in Python, `snprintf(buf, 9, "%08x", f32_bits)` in C, `format!("{:08x}", unit_f32.to_bits())` in Rust, or `std.fmt.bufPrint(&buf, "{x:0>8}", .{@as(u32, @bitCast(unit_f32))})` in Zig (e.g., `0.75292885` -> `"3f40bff2"`).
+      3. Serialize `{"tensor_sha256": meta.tensor_sha256, "tensors": logical_tensors}` as canonical ASCII JSON: object keys sorted by Unicode code point, separators `","` and `":"` with zero whitespace, ASCII string escaping (`ensure_ascii=True`), base-10 integer literals only (zero floating-point literals remain in any standard v2 record).
+      4. Compute `SHA-256` over those ASCII bytes and encode as 64 lowercase hex digits. Re-sharding a checkpoint or converting between single-file and sharded preserves identical `weights_sha256` (preserving pinned drafters).
+    - `meta.signature`: SHA-256 of the stored unpadded header JSON bytes with the 64 hex characters of `meta.signature` replaced by ASCII `'0'`. Covers the complete physical header (every offset, shard index, and `meta.shards` descriptor).
+
+#### Normative `v2 weights_sha256` Test Vector
+
+Given a v2 header with two tensors (whether single-file or sharded, ignoring their `"parts"` and `"shard"` fields):
+- `"L0.in.q"`: `kind="signs"`, `layer=0`, `role="signs"`, `shape=[16]`, `n=16`, `block=16`, `tensor_sha256 = "11" * 32`
+- `"model.layers.0.self_attn.q_proj.weight"`: `kind="packed"`, `layer=0`, `role="attn"`, `shape=[16, 16]`, `code="fq0p5"`, `effort="1x"`, `rot_in=16`, `rot_out=1`, `sign_in="L0.in.q"`, `unit=0.7529288530349731` (IEEE-754 binary32 `0x3F40BFF2` -> `"3f40bff2"`), `tensor_sha256 = "22" * 32`
+
+<!-- weights-sha256-v2:begin -->
+```text
+preimage {"tensor_sha256":{"L0.in.q":"1111111111111111111111111111111111111111111111111111111111111111","model.layers.0.self_attn.q_proj.weight":"2222222222222222222222222222222222222222222222222222222222222222"},"tensors":{"L0.in.q":{"block":16,"kind":"signs","layer":0,"n":16,"role":"signs","shape":[16]},"model.layers.0.self_attn.q_proj.weight":{"code":"fq0p5","effort":"1x","kind":"packed","layer":0,"role":"attn","rot_in":16,"rot_out":1,"shape":[16,16],"sign_in":"L0.in.q","unit":"3f40bff2"}}}
+weights_sha256 5360ad7ef9e52b4287eab8ac42b2ce4081c2863abc7ebfc5cd30a924aedfeb27
+```
+<!-- weights-sha256-v2:end -->
 
 ### 1.3 Storage Kinds & Exact v2 Record Schemas
 
-Container version `2` supports exactly **6 orthogonal storage kinds** (legacy kinds `plain6`, `int6row`, `packed4row`, `nvfp4`, `mxfp8` and FITQ 1.0 codes `t2..t6` are refused):
+Container version `2` supports exactly **6 orthogonal storage kinds** (legacy kinds `plain6`, `int6row`, `packed4row`, `nvfp4`, `mxfp8` are refused, and FITQ `1.0` trellis codes `t2..t6` are illegal in container version `2` and MUST be refused unconditionally by both writers and readers):
 
 Every tensor entry carries the 5 common keys `kind`, `layer` (`int`), `parts` (`{part: [offset, nbytes]}`), `role` (`str`), `shape` (`list[int]`), plus optional `"shard"` (`int`, present iff `"sharded"` is in `meta.required_features`).
 
@@ -67,7 +86,7 @@ All codes emit unsigned 8-bit code values `q in [0, 240]` and dequantize with th
 w_tilde = ((fp32(q) - fp32(centre)) * fp32(unit)) * fp32(s_row)
 ```
 
-| Code | Rate (bpw) | Family | `V` | `L` | `kS_c` | `f_bits` | `sc` | `delta` | `W` (u32/tile) | `q` range | `centre` | `unit` (exact fp32 hex) | Default `keep` | `fast` `keep` |
+| Code | Rate (bpw) | Family | `V` | `L` | `kS_c` | `f_bits` | `sc` | `delta` | `W` (u32/tile) | `q` range | `centre` | `unit` *(informative default, fp32 hex)* | Default `keep` | `fast` `keep` |
 |---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---|---:|---:|
 | `fq0p5` | 0.50 | `V16_LIN` | 16 | 32 | 8 | 0 | 1 | 0 | 4 | `0..3` | `1.5` | `0.75292885` (`0x3F40BFF2`) | 2048 | 512 |
 | `fq0p75` | 0.75 | `V16_TERN` | 16 | 32 | 12 | 0 | 1 | 0 | 6 | `0..2` | `1.0` | `1.28297448` (`0x3FA43882`) | 512 | 256 |
@@ -85,7 +104,7 @@ w_tilde = ((fp32(q) - fp32(centre)) * fp32(unit)) * fp32(s_row)
 | `fq5p5` | 5.50 | `Q3+4f` | 4 | 24 | 6 | 4 | 3 | 4 | 44 | `0..195` | `97.5` | `0.03854005` (`0x3D1DDC2B`) | 1024 | 512 |
 | `fq6` | 6.00 | `Q4+4f` | 4 | 32 | 8 | 4 | 3 | 4 | 48 | `0..240` | `120.0` | `0.03549775` (`0x3D116618`) | 1024 | 512 |
 
-`fq3p5`, `fq4`, and `fq5` have bit-identical math and tile layouts to FITQ 1.0 `t3p5`, `t4`, and `t5`. (`fast` `keep` is an encoder-only beam preset under `--preset fast` and does not affect wire format or decoding.)
+`fq3p5`, `fq4`, and `fq5` have bit-identical math and tile layouts to FITQ 1.0 `t3p5`, `t4`, and `t5`; however, FITQ `1.0` code names (`t2..t6`) are illegal inside container version `2` (both writers and readers refuse them unconditionally). **The `unit` column above is informative** (the converter's canonical default for each code): decoders MUST ALWAYS decode using the stored FP32 `unit` from each tensor's header record (`tensors[name].unit`). (`fast` `keep` is an encoder-only beam preset under `--preset fast` and does not affect wire format or decoding.)
 
 ### 2.1 Normative Decoder Formulas (Wrapping `uint32` Arithmetic)
 
@@ -183,21 +202,25 @@ Single-file `model.fitq` remains the default for small checkpoints (`<= 8 GiB` u
   ```
 - **One integer per tensor (never split mid-tensor):** Every tensor record in `tensors` carries `"shard": i` (`0 <= i < len(meta.shards)`). All parts of a tensor live contiguously in `meta.shards[i].file` at `[offset, nbytes]` relative to byte `0` of that shard.
 - **Canonical per-shard layout:** Within each shard `i`, assigned tensors are laid out in sorted code-point order of tensor name, and parts in sorted part-name order, 64-byte aligned, with zero-byte alignment gaps, ending at exact byte `meta.shards[i].bytes`. Every payload byte is verified by `meta.tensor_sha256` and bound into `meta.weights_sha256` (layout-invariant) and `meta.signature` (physical header).
-- **Storage-group separation (dedup-friendly):** Writers separate `"native"` (unquantized `exact` tensors, embeddings, norms, router gates), `"core"` (quantized dense trunk & `lm_head`), `"experts"` (routed experts & their input sign vectors), `"mtp"`, `"vision"`, and `"tables"` (n-gram / PLE host lookup tables) into dedicated shard streams (`2–5 GiB` target), so variants that only change routed-expert bit-widths share byte-identical `native`/`core`/`tables`/`vision`/`mtp` shards on Hugging Face / Xet.
+- **Storage-group separation *(informative writer recommendation)* vs. shard layout *(normative)*:** Separating `"native"` (unquantized `exact` tensors, embeddings, norms, router gates), `"core"` (quantized dense trunk & `lm_head`), `"experts"` (routed experts & their input sign vectors), `"mtp"`, `"vision"`, and `"tables"` (n-gram / PLE host lookup tables) into dedicated shard streams (`2–5 GiB` target) and tagging `meta.shards[i].group` is **informative** — a recommended writer layout so variants that only change routed-expert bit-widths share byte-identical `native`/`core`/`tables`/`vision`/`mtp` shards on Hugging Face / Xet and local caches. **Readers are strictly offset-driven (normative):** readers MUST follow only `meta.shards[i].file`, `meta.shards[i].bytes`, `tensors[name].shard`, and `tensors[name].parts[part] = [offset, nbytes]`, and MUST NOT infer tensor placement or semantics from `meta.shards[i].group` or shard filenames.
+- **Lazy per-shard `tensor_sha256` verification *(multi-GPU loaders)*:** Multi-GPU / distributed serving loaders MAY verify `meta.tensor_sha256` lazily per shard (or per tensor loaded onto each rank) after verifying `meta.signature` and `meta.weights_sha256` on open; full offline verification (`fitq verify` and independent reference readers) MUST verify every tensor across all shards.
 - **Crash-safe write guard:** Writers refuse to overwrite an existing live sharded checkpoint in place (preventing mixed old/new shard files on crash).
 
 ---
 
-## 8. Conformance Verification (`check_spec_20.py`)
+## 8. Conformance Verification (`check_spec_20.py` & `reader2`)
 
-An independent C99 reference decoder (`-std=c99 -O2 -Wall -Wextra -Werror`) and container v2 verifier live in [`check_spec_20.py`](../check_spec_20.py):
+An independent C99 reference decoder (`-std=c99 -O2 -Wall -Wextra -Werror`) and container v2 verifier live in [`check_spec_20.py`](../check_spec_20.py), alongside the standalone Python + NumPy independent reference reader in [`reader2/`](../reader2/README.md) and compact binary conformance vectors in [`vectors_v2/`](../vectors_v2/README.md):
 
 ```bash
 # Verify all 19 deterministic vectors (15 full tiles + 4 short rings), pad-bit & V=16 refusals,
 # signed-i8 factored-centre dot equivalence, block-128 A8 ties-to-even + 1e-8 floor,
-# and container v2 sharded weights_sha256 invariance + in-place overwrite refusal
+# normative float-free v2 weights_sha256 vector, and container v2 sharded invariance + overwrite guard
 python3 check_spec_20.py
 
 # Planted 1-bit corruption control (MUST fail loudly with non-zero exit code)
 python3 check_spec_20.py --plant-fault
+
+# Independent Python + NumPy reader2 verification (v2 weights_sha256 vector + vectors_v2 single & sharded)
+python3 reader2/fitq_read.py --vectors-v2
 ```

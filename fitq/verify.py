@@ -126,6 +126,7 @@ def verify_target(
     write_sha256: bool = False,
     check_payloads: bool = True,
     require_folder_files: bool | None = None,
+    allow_trim: bool = False,
 ) -> dict:
     """Verify a FITQ 1.0 model folder (containing ``model.fitq``) or standalone ``.fitq`` file.
 
@@ -187,6 +188,10 @@ def verify_target(
             hx.check_partial(meta, tensors, str(fitq_path))
         except hx.HxFormatError as e:
             errors.append(str(e))
+    if meta.get("trim") is not None and not allow_trim:
+        errors.append(
+            f"meta.trim: trimmed engine-check checkpoint ({meta['trim']!r}) is not a complete model"
+        )
 
     try:
         hx.Names.of_meta(meta)

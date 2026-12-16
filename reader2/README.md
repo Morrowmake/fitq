@@ -1,7 +1,9 @@
 # reader2: Independent Reference Reader for FITQ
 
-A minimal, standalone reader for the FITQ weight file format written directly from [`FORMAT.md`](../FORMAT.md) using
-only Python 3 and NumPy. It verifies both the specification's §6.8 test vectors and binary `.fitq` conformance files.
+A minimal, standalone reader for the FITQ weight file format written directly from [`FORMAT.md`](../FORMAT.md)
+and [`docs/FORMAT_2_DEV.md`](../docs/FORMAT_2_DEV.md) using only Python 3 and NumPy. It independently verifies
+container version `1` (frozen FITQ 1.0) and container version `2` (FITQ `2.0-dev` compact records, FP32 linear
+`s_row`, all 15 `fq0p5`–`fq6` codes, sharded `*.fitq.shard` storage, and float-free `v2 weights_sha256`).
 
 ## Files
 
@@ -16,8 +18,9 @@ only Python 3 and NumPy. It verifies both the specification's §6.8 test vectors
 From the repository root:
 
 ```bash
-python3 reader2/fitq_golden.py --vectors FORMAT.md
+python3 reader2/fitq_read.py --vectors
 python3 reader2/fitq_golden.py --check vectors/EXPECTED.json
+python3 reader2/fitq_read.py --vectors-v2
 python3 reader2/fitq_read.py vectors/rows.fitq --list
 python3 reader2/fitq_read.py PATH --dump NAME [--npy OUTDIR]
 python3 reader2/fitq_read.py PATH --sample N

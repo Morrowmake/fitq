@@ -18,15 +18,18 @@ import time
 
 import numpy as np
 
-from fitq_codec import (CODE_TYPES, DTYPES, F32, F64, check_ring_pad_bits, code_type_for_record, decode_rings,
-                        exact_to_f32, f16_bits_to_f32, packed_rows_q, q_to_weight, row_words, run_vectors, sign_bits,
-                        tiles_to_matrix, unrotate)
+from fitq_codec import (CODE_TYPES, CODE_TYPES_V2, DTYPES, F32, F64, check_ring_pad_bits, code_type_for_record,
+                        decode_rings, exact_to_f32, f16_bits_to_f32, logical_weights_sha256_v2, packed_rows_q,
+                        q_to_weight, row_words, run_vectors, run_vectors_v2, sign_bits, tiles_to_matrix, unrotate)
 from fitq_golden import GOLDEN_FORMAT, check_golden, golden_class, jnum
 
 # §3.1: the only places the format's name appears.
 FORMAT_MAGIC = "FITQ"
 FORMAT_NAME = "FITQ"
 FILE_EXTENSION = ".fitq"
+SHARD_EXTENSION = ".fitq.shard"
+KNOWN_REQUIRED_FEATURES_V2 = frozenset({"sharded"})
+_REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 class Refused(Exception):
@@ -120,6 +123,14 @@ KIND_KEYS = {
     "exact": {"dtype"},
     "signs": {"n", "block"},
 }
+KIND_KEYS_V2 = {
+    "packed": {"code", "effort", "unit", "rot_in", "rot_out", "sign_in"},
+    "plain8": {"rot_in", "rot_out", "sign_in"},
+    "int8row": set(),
+    "packedrow": {"code", "effort", "unit"},
+    "exact": {"dtype"},
+    "signs": {"n", "block"},
+}
 TABLE_KINDS = ("int8row", "packedrow")
 MATRIX_KINDS = ("packed", "plain8")
 
@@ -127,7 +138,8 @@ MATRIX_KINDS = ("packed", "plain8")
 class FitqFile:
     """Open a .fitq file or a model folder holding a single *.fitq file; every check runs on open."""
 
-    def __init__(self, path: str, magic: str = FORMAT_MAGIC, verify_hashes: bool = True, need=None):
+    def __init__(self, path: str, magic: str = FORMAT_MAGIC, verify_hashes: bool = True, need=None,
+                 allow_trim: bool = False):
         """need: None = every record is needed (reference reader); else callable(name, record) -> bool naming the
         records the caller needs. Unknown records not needed are skipped and listed in self.skipped."""
         self.is_folder = os.path.isdir(path)
@@ -154,14 +166,16 @@ class FitqFile:
             if pre[:4] != magic.encode("ascii"):
                 refuse("magic", f"{pre[:4]!r} != {magic!r}")
             (cver,) = struct.unpack("<I", pre[4:8])
-            if cver != 1:
-                refuse("container version", f"{cver} != 1")
+            if cver not in (1, 2):
+                refuse("container version", f"{cver} not in (1, 2)")
             (H,) = struct.unpack("<Q", pre[8:16])
             if (16 + H) % 64 != 0:
                 refuse("header length", f"16 + {H} is not a multiple of 64")
             if 16 + H > self.size:
                 refuse("header length", f"16 + {H} runs past the end of the file ({self.size})")
             raw = f.read(H)
+        self.version = cver
+        self.is_v2 = cver >= 2
         self.H = H
         text = raw.rstrip(b" ")
         if _align64(16 + len(text)) - 16 != H:
@@ -178,21 +192,38 @@ class FitqFile:
             refuse("header keys", f"{sorted(hdr)} != ['format', 'meta', 'tensors', 'version']")
         if hdr["format"] != magic:
             refuse("format", f"{hdr['format']!r} != {magic!r}")
-        if not _is_int(hdr["version"]) or hdr["version"] != 1:
-            refuse("version", f"{hdr['version']!r} != 1")
+        if not _is_int(hdr["version"]) or hdr["version"] != cver:
+            refuse("version", f"{hdr['version']!r} != {cver}")
         if type(hdr["tensors"]) is not dict or not hdr["tensors"]:
             refuse("tensors", "missing, not an object, or empty")
         if type(hdr["meta"]) is not dict:
             refuse("meta", "not an object")
         self.meta, self.tensors = hdr["meta"], hdr["tensors"]
-        self.snapshot = self.meta.get("snapshot", "1.0")
+        self.snapshot = self.meta.get("snapshot", "1.0" if not self.is_v2 else "2.0-dev")
         mn = self.meta.get("names")
         if (type(mn) is not dict or set(mn) != {"embedding", "experts", "head", "layers"}
                 or not all(type(mn[k]) is str and mn[k] for k in mn)):
             refuse("meta.names", "missing or malformed (explicit non-empty strings required for "
                                  "embedding, experts, head, layers; §4.2.3)")
+        self.required_features = []
+        self.shards = []
+        self._shard_mmaps = []
+        if self.is_v2:
+            self._check_v2_meta(allow_trim=allow_trim)
         self.payload0 = 16 + H
-        self.payload = np.memmap(self.path, dtype=np.uint8, mode="r")[self.payload0:]
+        if self.shards:
+            self.payload = np.empty(0, dtype=np.uint8)
+            for sm in self.shards:
+                sp = os.path.join(self.folder, sm["file"])
+                if not os.path.isfile(sp):
+                    refuse("meta.shards", f"missing shard file {sm['file']!r}")
+                sz = os.path.getsize(sp)
+                if sz != sm["bytes"]:
+                    refuse("meta.shards", f"shard {sm['file']!r} is {sz} bytes, header declares {sm['bytes']}")
+                self._shard_mmaps.append(np.memmap(sp, dtype=np.uint8, mode="r"))
+        else:
+            self.payload = (np.memmap(self.path, dtype=np.uint8, mode="r")[self.payload0:]
+                            if self.size > self.payload0 else np.empty(0, dtype=np.uint8))
         self.skipped = {}
         for name in sorted(self.tensors):
             try:
@@ -209,6 +240,87 @@ class FitqFile:
         for name in sorted(self.tensors):
             if name not in self.skipped:
                 self._check_values(name, self.tensors[name])
+
+    def _check_v2_meta(self, *, allow_trim: bool = False):
+        meta = self.meta
+        if "optional_extensions" in meta and type(meta["optional_extensions"]) is not dict:
+            refuse("meta.optional_extensions", "must be a JSON object when present")
+        if "required_features" in meta:
+            rf = meta["required_features"]
+            if not (type(rf) is list and all(type(x) is str and x for x in rf) and rf == sorted(set(rf))):
+                refuse("meta.required_features", f"must be a sorted list of distinct non-empty strings: {rf!r}")
+            unknown = [x for x in rf if x not in KNOWN_REQUIRED_FEATURES_V2]
+            if unknown:
+                refuse("meta.required_features", f"unsupported required feature(s) {unknown} for container version 2")
+            self.required_features = list(rf)
+        if "partial" not in meta:
+            refuse("meta.partial", "missing (required in container version 2: null or {'layers': [...]})")
+        p = meta["partial"]
+        if p is not None:
+            if not (type(p) is dict and set(p) in ({"layers"}, {"layers", "ends"})
+                    and type(p["layers"]) is list and p["layers"]
+                    and all(_is_int(l) and l >= 0 for l in p["layers"])
+                    and p["layers"] == sorted(set(p["layers"]))
+                    and p.get("ends", True) is True):
+                refuse("meta.partial", f"malformed meta.partial {p!r}")
+            keep = set(p["layers"])
+            ends = p.get("ends", False)
+            for tn, te in sorted(self.tensors.items()):
+                if type(te) is not dict or not _is_int(te.get("layer")):
+                    continue
+                if te["layer"] not in keep and not (ends and (te["layer"] == -1 or te.get("role") in ("table", "table_const"))):
+                    refuse("meta.partial", f"tensor {tn!r} (layer {te['layer']}) is outside partial layers {p['layers']}")
+        if meta.get("trim") is not None and not allow_trim:
+            refuse("meta.trim", f"trimmed engine-check checkpoint ({meta['trim']!r}) is not a complete model")
+        if "a8_block_size" in meta:
+            a8 = meta["a8_block_size"]
+            if a8 is not None and not (_is_pow2(a8) and a8 >= 16):
+                refuse("meta.a8_block_size", f"must be null or a power of 2 >= 16, got {a8!r}")
+        has_feat = "sharded" in self.required_features
+        has_shards = "shards" in meta
+        if not has_feat and not has_shards:
+            for tn, te in sorted(self.tensors.items()):
+                if type(te) is dict and "shard" in te:
+                    refuse(f"tensors[{tn!r}].shard", "declared without 'sharded' in meta.required_features")
+            return
+        if not has_feat:
+            refuse("meta.shards", "present without 'sharded' in meta.required_features")
+        if not has_shards:
+            refuse("meta.required_features", "'sharded' requires meta.shards")
+        shards = meta["shards"]
+        if type(shards) is not list or not shards:
+            refuse("meta.shards", "must be a non-empty list")
+        seen = set()
+        for idx, sm in enumerate(shards):
+            f = f"meta.shards[{idx}]"
+            if type(sm) is not dict:
+                refuse(f, "must be an object")
+            extra = set(sm) - {"file", "bytes", "group"}
+            if extra:
+                refuse(f, f"unknown key(s) {sorted(extra)}")
+            fn, nb, grp = sm.get("file"), sm.get("bytes"), sm.get("group")
+            if (type(fn) is not str or not re.fullmatch(r"[A-Za-z0-9_.-]+", fn)
+                    or fn in (".", "..") or not fn.endswith(SHARD_EXTENSION) or fn.endswith(FILE_EXTENSION)):
+                refuse(f + ".file", f"{fn!r} must be a plain filename ending in {SHARD_EXTENSION!r}")
+            if fn in seen:
+                refuse(f + ".file", f"duplicate shard filename {fn!r}")
+            seen.add(fn)
+            if not _is_int(nb) or nb <= 0:
+                refuse(f + ".bytes", f"must be an integer > 0, got {nb!r}")
+            if grp is not None and not (type(grp) is str and grp):
+                refuse(f + ".group", "must be a non-empty string when present")
+        counts = [0] * len(shards)
+        for tn, te in sorted(self.tensors.items()):
+            if type(te) is not dict:
+                continue
+            si = te.get("shard")
+            if not _is_int(si) or si < 0 or si >= len(shards):
+                refuse(f"tensors[{tn!r}].shard", f"must be int in 0..{len(shards) - 1}, got {si!r}")
+            counts[si] += 1
+        empty = [i for i, c in enumerate(counts) if c == 0]
+        if empty:
+            refuse("meta.shards", f"empty shard(s) with zero assigned tensors: {empty}")
+        self.shards = list(shards)
 
     # ---- §11.1 / §4.3 / §5 record checks ----
     def _check_record(self, name, rec):
@@ -233,9 +345,10 @@ class FitqFile:
         for pn, pv in rec["parts"].items():
             if type(pv) is not list or len(pv) != 2 or not all(_is_int(x) and x >= 0 for x in pv):
                 refuse(f"{f}.parts[{pn!r}]", f"not [integer, integer]: {pv!r}")
-        if kind not in KIND_KEYS:
+        kind_keys = KIND_KEYS_V2 if self.is_v2 else KIND_KEYS
+        if kind not in kind_keys:
             raise Unknown("kind", f"unknown kind {kind!r}")
-        want = COMMON | KIND_KEYS[kind]
+        want = COMMON | ({"shard"} if self.shards else set()) | kind_keys[kind]
         if not want <= set(rec):
             refuse(f, f"keys missing {sorted(want - set(rec))}")
         if set(rec) != want:
@@ -243,7 +356,12 @@ class FitqFile:
         if "code" in rec:
             if type(rec["code"]) is not str:
                 refuse(f + ".code", f"not a string: {rec['code']!r}")
-            if rec["code"] not in CODE_TYPES:
+            if self.is_v2:
+                if rec["code"] in CODE_TYPES:
+                    refuse(f + ".code", f"FITQ 1.0 code {rec['code']!r} is illegal in container version 2 (use fq0p5..fq6)")
+                if rec["code"] not in CODE_TYPES_V2:
+                    raise Unknown("code", f"unknown code type {rec['code']!r} (known v2: {', '.join(sorted(CODE_TYPES_V2))})")
+            elif rec["code"] not in CODE_TYPES:
                 raise Unknown("code", f"unknown code type {rec['code']!r} (known: {', '.join(sorted(CODE_TYPES))})")
         if kind == "exact":
             if type(rec["dtype"]) is not str:
@@ -277,8 +395,19 @@ class FitqFile:
         if kind in TABLE_KINDS:
             if len(shape) != 2 or min(shape) < 1:
                 refuse(f + ".shape", f"{shape} is not [R, d] with R, d >= 1")
-            if kind == "packedrow" and shape[1] % 32:
-                refuse(f + ".shape", f"d = {shape[1]} is not a multiple of 32 (§5.6)")
+            if kind == "packedrow":
+                if shape[1] % 32:
+                    refuse(f + ".shape", f"d = {shape[1]} is not a multiple of 32 (§5.6)")
+                ct = code_type_for_record(rec, version=self.version)
+                if ct.V == 16 and shape[1] % 64:
+                    refuse(f + ".shape", f"d = {shape[1]}: V=16 code {ct.name} requires d divisible by 64")
+                r = shape[1] % 256
+                if r:
+                    ns = r // ct.V
+                    if ns * ct.kS_c < ct.L:
+                        refuse(f + ".shape", f"tail of {r} values has {ns * ct.kS_c} coarse bits < L={ct.L}")
+                    if ns % 4:
+                        refuse(f + ".shape", f"tail of {r} values ({ns} steps) is not a multiple of 4")
         if kind == "exact":
             if math.prod(shape) < 1:
                 refuse(f + ".shape", f"{shape} has no element")
@@ -290,7 +419,7 @@ class FitqFile:
                 refuse(f + ".n", f"n = {n} does not equal shape {shape} or is < 1")
             if not _is_pow2(b) or n % b:
                 refuse(f + ".block", f"{b} is not a power of two dividing {n}")
-        want_parts = self.part_sizes(rec)
+        want_parts = self.part_sizes(rec, version=self.version)
         have = set(rec["parts"])
         if not set(want_parts) <= have:
             refuse(f + ".parts", f"missing {sorted(set(want_parts) - have)}")
@@ -302,18 +431,19 @@ class FitqFile:
 
     def _check_code(self, f, rec):
         code = rec["code"]
-        ct = code_type_for_record(rec)
+        ct = code_type_for_record(rec, version=self.version)
         if type(rec["effort"]) is not str:
             refuse(f + ".effort", "not a string")
-        for key, val in (("L", ct.L), ("kS", ct.kS), ("V", ct.V)):
-            if not _is_int(rec[key]) or rec[key] < 0:
-                refuse(f"{f}.{key}", "not an integer >= 0")
-            if rec[key] != val:
-                refuse(f"{f}.{key}", f"{rec[key]} != {code} constant {val}")
-        if type(rec["centre"]) is not float:
-            refuse(f + ".centre", "not a real")
-        if rec["centre"] != ct.centre:
-            refuse(f + ".centre", f"{rec['centre']} != {code} constant {ct.centre}")
+        if not self.is_v2:
+            for key, val in (("L", ct.L), ("kS", ct.kS), ("V", ct.V)):
+                if not _is_int(rec[key]) or rec[key] < 0:
+                    refuse(f"{f}.{key}", "not an integer >= 0")
+                if rec[key] != val:
+                    refuse(f"{f}.{key}", f"{rec[key]} != {code} constant {val}")
+            if type(rec["centre"]) is not float:
+                refuse(f + ".centre", "not a real")
+            if rec["centre"] != ct.centre:
+                refuse(f + ".centre", f"{rec['centre']} != {code} constant {ct.centre}")
         u = rec["unit"]
         if type(u) is not float:
             refuse(f + ".unit", "not a real")
@@ -323,13 +453,13 @@ class FitqFile:
             refuse(f + ".unit", f"{u!r} is not exactly an fp32 value (§6.7)")
 
     @staticmethod
-    def part_sizes(rec) -> dict:
+    def part_sizes(rec, version: int = 1) -> dict:
         kind, shape = rec["kind"], rec["shape"]
         if kind in MATRIX_KINDS:
             N, K = shape
-            p = {"s_row": 2 * N}
+            p = {"s_row": (4 if version >= 2 else 2) * N}
             if kind == "packed":
-                p["streams"] = (N // 16) * (K // 16) * code_type_for_record(rec).W * 4
+                p["streams"] = (N // 16) * (K // 16) * code_type_for_record(rec, version=version).W * 4
             else:
                 p["u8"] = N * K
             if rec["rot_out"] > 1:
@@ -338,13 +468,39 @@ class FitqFile:
         if kind == "int8row":
             return {"scale": 2 * shape[0], "u8": shape[0] * shape[1]}
         if kind == "packedrow":
-            return {"scale": 2 * shape[0], "streams": 4 * shape[0] * row_words(shape[1], code_type_for_record(rec))}
+            return {"scale": 2 * shape[0], "streams": 4 * shape[0] * row_words(shape[1], code_type_for_record(rec, version=version))}
         if kind == "exact":
             return {"data": math.prod(shape) * DTYPES[rec["dtype"]][0]}
         return {"bits": 4 * ((rec["n"] + 31) // 32)}
 
-    # ---- §3.3 layout ----
+    # ---- §3.3 / FORMAT_2_DEV §7 layout ----
     def _check_layout(self):
+        if self.shards:
+            if self.size != self.payload0:
+                refuse("file size", f"sharded entry file is {self.size} bytes, expected {self.payload0} (header only)")
+            per_shard = [[] for _ in range(len(self.shards))]
+            for name in sorted(self.tensors):
+                per_shard[self.tensors[name]["shard"]].append(name)
+            for si, sm in enumerate(self.shards):
+                buf, plen = self._shard_mmaps[si], sm["bytes"]
+                end, first = 0, True
+                for name in per_shard[si]:
+                    parts = self.tensors[name]["parts"]
+                    for pn in sorted(parts):
+                        off, nb = parts[pn]
+                        want = 0 if first else _align64(end)
+                        first = False
+                        f = f"tensors[{name!r}].parts[{pn!r}]"
+                        if off != want:
+                            refuse(f, f"offset {off} != expected {want} in shard {sm['file']!r}")
+                        if off + nb > plen:
+                            refuse(f, f"[{off}, {nb}] runs past shard {sm['file']!r}")
+                        if off > end and np.any(buf[end:off]):
+                            refuse(f, f"non-zero gap bytes before the part in shard {sm['file']!r}")
+                        end = off + nb
+                if plen != end:
+                    refuse("meta.shards", f"shard {sm['file']!r}: {plen - end} trailing bytes after the last part")
+            return
         plen = self.size - self.payload0
         end, first = 0, True
         for name in sorted(self.tensors):
@@ -365,10 +521,13 @@ class FitqFile:
             refuse("file size", f"{plen - end} trailing bytes after the last part")
 
     def part(self, name, pn) -> np.ndarray:
-        off, nb = self.tensors[name]["parts"][pn]
+        rec = self.tensors[name]
+        off, nb = rec["parts"][pn]
+        if self.shards:
+            return self._shard_mmaps[rec["shard"]][off:off + nb]
         return self.payload[off:off + nb]
 
-    # ---- §4.2.1 integrity ----
+    # ---- §4.2.1 / FORMAT_2_DEV §1.2 integrity ----
     def _check_integrity(self, verify_hashes):
         meta = self.meta
         for forbidden in ("sizes", "stats"):
@@ -383,10 +542,16 @@ class FitqFile:
         s = self.text.decode("latin-1")
         top = object_spans(s, _ws(s, 0))
         msp = object_spans(s, top["meta"][0])
-        (t0, t1), (r0, r1) = msp["tensor_sha256"], top["tensors"]
-        self.weights_sha256 = hashlib.sha256(
-            b'{"tensor_sha256":' + self.text[t0:t1] + b',"tensors":' + self.text[r0:r1] + b"}"
-        ).hexdigest()
+        if self.is_v2:
+            try:
+                self.weights_sha256 = logical_weights_sha256_v2(ts, self.tensors)
+            except ValueError as e:
+                refuse("meta.weights_sha256", str(e))
+        else:
+            (t0, t1), (r0, r1) = msp["tensor_sha256"], top["tensors"]
+            self.weights_sha256 = hashlib.sha256(
+                b'{"tensor_sha256":' + self.text[t0:t1] + b',"tensors":' + self.text[r0:r1] + b"}"
+            ).hexdigest()
         a, b = msp["signature"]
         if not re.fullmatch(r'"[0-9a-f]{64}"', s[a:b]):
             refuse("meta.signature", "not a string of 64 lowercase hex digits")
@@ -417,8 +582,9 @@ class FitqFile:
             refuse("meta.source_files", "not an object")
         for fn, ent in sorted(sf.items()):
             f = f"meta.source_files[{fn!r}]"
-            if not re.fullmatch(r"[A-Za-z0-9_.-]+", fn) or fn in (".", "..") or fn.endswith(FILE_EXTENSION):
-                refuse(f, "not a plain non-.fitq file name (letters, digits, _ . -; not ., .. or *.fitq)")
+            if (not re.fullmatch(r"[A-Za-z0-9_.-]+", fn) or fn in (".", "..")
+                    or fn.endswith(FILE_EXTENSION) or fn.endswith(SHARD_EXTENSION)):
+                refuse(f, "not a plain non-.fitq / non-.fitq.shard file name")
             if type(ent) is not dict or set(ent) != {"bytes", "sha256"} or not _is_int(ent["bytes"]) \
                     or ent["bytes"] < 0 or type(ent["sha256"]) is not str \
                     or not re.fullmatch(r"[0-9a-f]{64}", ent["sha256"]):
@@ -432,22 +598,30 @@ class FitqFile:
                 refuse(f, "sha256 does not match")
         self.source_files = sf
 
-    # ---- value rules of §11.1 ----
+    # ---- value rules of §11.1 / FORMAT_2_DEV §1.2 ----
     def _check_values(self, name, rec):
         f = f"tensors[{name!r}]"
         for pn in ("s_row", "scale"):
             if pn in rec["parts"]:
-                b = self.part(name, pn).view("<u2")
-                if np.any((b & 0x7C00) == 0x7C00):
-                    refuse(f"{f}.parts[{pn!r}]", "row scale not finite")
-                if np.any((b & 0x7FFF) == 0):
-                    refuse(f"{f}.parts[{pn!r}]", "row scale zero")
+                if pn == "s_row" and self.is_v2:
+                    u = self.part(name, pn).view("<u4")
+                    exp = (u >> np.uint32(23)) & np.uint32(0xFF)
+                    if np.any(exp == 0xFF):
+                        refuse(f"{f}.parts[{pn!r}]", "fp32 row scale not finite")
+                    if np.any(exp == 0):
+                        refuse(f"{f}.parts[{pn!r}]", "fp32 row scale zero or subnormal")
+                else:
+                    b = self.part(name, pn).view("<u2")
+                    if np.any((b & 0x7C00) == 0x7C00):
+                        refuse(f"{f}.parts[{pn!r}]", "row scale not finite")
+                    if np.any((b & 0x7FFF) == 0):
+                        refuse(f"{f}.parts[{pn!r}]", "row scale zero")
         for pn in ("out_signs", "bits"):
             n = rec["shape"][0] if pn in rec["parts"] else 0
             if n % 32 and int(self.part(name, pn)[-4:].view("<u4")[0]) >> (n % 32):
                 refuse(f"{f}.parts[{pn!r}]", "non-zero unused sign bits")
         if rec["kind"] == "packedrow":
-            ct, (R, d) = code_type_for_record(rec), rec["shape"]
+            ct, (R, d) = code_type_for_record(rec, version=self.version), rec["shape"]
             nfull, r = divmod(d, 256)
             if r:
                 tail = self.part(name, "streams").view("<u4").reshape(R, row_words(d, ct))[:, ct.W * nfull:]
@@ -483,13 +657,14 @@ class FitqFile:
         R, d = shape
         step = self.row_chunk(name)
         if kind in MATRIX_KINDS:
-            srow = f16_bits_to_f32(self.part(name, "s_row").view("<u2"))
+            srow = (self.part(name, "s_row").view("<f4").astype(F32)
+                    if self.is_v2 else f16_bits_to_f32(self.part(name, "s_row").view("<u2")))
             sig_in = self._signs(rec["sign_in"]) if rec["sign_in"] is not None else None
             sig_out = sign_bits(self.part(name, "out_signs"), R) if rec["rot_out"] > 1 else None
             for lo in range(0, R, step):
                 hi = min(R, lo + step)
                 if kind == "packed":
-                    ct = code_type_for_record(rec)
+                    ct = code_type_for_record(rec, version=self.version)
                     w = self.part(name, "streams").view("<u4").reshape(R // 16, d // 16, ct.W)
                     q = tiles_to_matrix(decode_rings(w[lo // 16:hi // 16].reshape(-1, ct.W), 256, ct), hi - lo, d)
                     rot = q_to_weight(q, ct, rec["unit"], srow[lo:hi])
@@ -506,7 +681,7 @@ class FitqFile:
                 q = self.part(name, "u8").reshape(R, d)[lo:hi]
                 v = scale[lo:hi, None] * (q.astype(F32) - F32(128.0))
             else:
-                ct = code_type_for_record(rec)
+                ct = code_type_for_record(rec, version=self.version)
                 q = packed_rows_q(self.part(name, "streams").view("<u4").reshape(R, row_words(d, ct))[lo:hi], d, ct)
                 v = q_to_weight(q, ct, rec["unit"], scale[lo:hi])
             yield q, v, v
@@ -569,6 +744,13 @@ class FitqFile:
     def golden_entry(self) -> dict:
         ent = {"file_sha256": sha256_file(self.path), "bytes": self.size,
                "tensors": {n: self.summary(n, diag=False, orig_b64=True) for n in sorted(self.tensors)}}
+        if self.is_v2:
+            ent["weights_sha256"] = self.weights_sha256
+        if self.shards:
+            ent["shards"] = [
+                {"file": sm["file"], "bytes": sm["bytes"], "sha256": sha256_file(os.path.join(self.folder, sm["file"]))}
+                for sm in self.shards
+            ]
         if self.is_folder or self.source_files:
             ent["source_files"] = self.source_files
         return ent
@@ -589,11 +771,18 @@ def main(argv=None) -> int:
     ap.add_argument("--check", metavar="EXPECTED.json", help="fitq-golden/1 file; without FILE: check all entries")
     ap.add_argument("--emit", metavar="OUT.json", help="write a fitq-golden/1 file for FILE")
     ap.add_argument("--sample", type=int, metavar="N", help="decode the first N records of every kind / code type")
-    ap.add_argument("--vectors", metavar="FORMAT.md", help="check the §6.8 test vectors")
+    ap.add_argument("--vectors", nargs="?", const=os.path.join(_REPO_ROOT, "FORMAT.md"), metavar="FORMAT.md",
+                    help="check the FITQ 1.0 §6.8 test vectors (default: FORMAT.md)")
+    ap.add_argument("--vectors-v2", nargs="?", const=os.path.join(_REPO_ROOT, "docs", "FORMAT_2_DEV.md"),
+                    metavar="FORMAT_2_DEV.md",
+                    help="check the FITQ 2.0-dev weights_sha256 vector and vectors_v2/EXPECTED.json")
     ap.add_argument("--need", metavar="REGEX", help="only records matching REGEX are needed; other unknown records are skipped")
     a = ap.parse_args(argv)
     if a.vectors:
         return run_vectors(a.vectors)
+    if a.vectors_v2:
+        default_golden = os.path.join(_REPO_ROOT, "vectors_v2", "EXPECTED.json")
+        return run_vectors_v2(a.vectors_v2, a.check or default_golden)
     if a.check and (not a.file or not (a.list or a.dump or a.sample or a.emit)):
         return check_golden(a.check, a.file, a.magic)
     if not a.file:

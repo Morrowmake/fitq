@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import struct
 import sys
 from pathlib import Path
 from typing import Any
@@ -977,9 +978,18 @@ def _sign_bytes(n: int) -> int:
     return 4 * (-(-n // 32))
 
 
-def entry_code_params(e: dict, snapshot: str = "2.0-dev") -> tuple[Any, int, int, int, float]:
+def entry_code_params(
+    e: dict,
+    snapshot: str = "2.0-dev",
+    *,
+    version: int | None = None,
+) -> tuple[Any, int, int, int, float]:
     """Resolve ``(cc, L, kS, V, centre)`` for a ``packed`` or ``packedrow`` entry (supporting compact v2 headers)."""
-    from fitq.format.codes import read_code_set
+    from fitq.format.codes import is_code_02, read_code_set
+    if version is not None and int(version) >= FORMAT_VERSION_20 and is_code_02(e.get("code")):
+        raise HxFormatError(
+            f"FITQ 1.0 code {e.get('code')!r} is forbidden in container version {int(version)} (use fq0p5..fq6)"
+        )
     c_snap = read_code_set(e["code"], snapshot, V=e.get("V"), centre=e.get("centre"))
     cc = code_choice(e["code"], snapshot=c_snap)
     L = int(e["L"]) if "L" in e else int(cc.L)
@@ -1020,10 +1030,10 @@ def part_sizes(e: dict, *, version: int = 1, snapshot: str = "1.0") -> dict:
         s_item = 4 if (version >= FORMAT_VERSION_20 or e.get("s_row_dtype") == "fp32") else 2
         d = {"s_row": s_item * N}
         if kind == "packed":
-            if "V" in e and "kS" in e:
+            if "V" in e and "kS" in e and version < FORMAT_VERSION_20:
                 V, kS = int(e["V"]), int(e["kS"])
             else:
-                _, _, kS, V, _ = entry_code_params(e, snapshot=snapshot)
+                _, _, kS, V, _ = entry_code_params(e, snapshot=snapshot, version=version)
             d["streams"] = (N // TILE) * (K // TILE) * 4 * words_per_stream(V, kS)
         elif kind == "plain8":
             d["u8"] = N * K
@@ -1035,10 +1045,10 @@ def part_sizes(e: dict, *, version: int = 1, snapshot: str = "1.0") -> dict:
     if kind in TABLE_KINDS:
         R, dd = shape
         if kind in PACKED_ROW_KINDS:
-            if "V" in e and "kS" in e:
+            if "V" in e and "kS" in e and version < FORMAT_VERSION_20:
                 V, kS = int(e["V"]), int(e["kS"])
             else:
-                _, _, kS, V, _ = entry_code_params(e, snapshot=snapshot)
+                _, _, kS, V, _ = entry_code_params(e, snapshot=snapshot, version=version)
             data = ("streams", 4 * R * row_words(dd, V, kS))
         else:
             data = {"int8row": ("u8", R * dd), "int6row": ("u6", R * dd // 16 * 12)}[kind]
@@ -1490,14 +1500,35 @@ def _check_snapshot(entries: dict, meta: dict, what: str) -> None:
         raise HxFormatError(f"{what}: kinds {kinds} are FITQ 0.2 kinds: the file must record meta.snapshot 0.2 or 1.0")
 
 
+def _logical_v2_record(entry: dict) -> dict:
+    """Return a layout-invariant, float-free logical tensor record for container v2 ``weights_sha256``.
+
+    Strips physical layout keys (``parts``, ``shard``) and normalizes numeric ``unit`` to its exact
+    8-character lowercase big-endian IEEE-754 binary32 hex string (``struct.pack('>f', float(unit)).hex()``,
+    e.g. ``'3f40bff2'``) so any language reproduces the exact SHA-256 without float-formatting ambiguity.
+    """
+    out: dict[str, Any] = {}
+    for k, v in entry.items():
+        if k in ("parts", "shard"):
+            continue
+        if k == "unit" and isinstance(v, (int, float)) and not isinstance(v, bool):
+            fv = float(v)
+            if not math.isfinite(fv):
+                raise HxFormatError(f"logical_weights_sha256: non-finite unit {v!r}")
+            try:
+                out[k] = struct.pack(">f", fv).hex()
+            except OverflowError:
+                raise HxFormatError(f"logical_weights_sha256: unit {v!r} overflows IEEE-754 binary32") from None
+        else:
+            out[k] = v
+    return out
+
+
 def logical_weights_sha256(tensor_sha256: dict, tensors: dict) -> str:
-    """Layout-invariant weights digest for container version >= 2 (strips physical ``parts`` and ``shard``)."""
-    logical = {
-        n: {k: v for k, v in e.items() if k not in ("parts", "shard")}
-        for n, e in tensors.items()
-    }
+    """Layout-invariant, float-free weights digest for container version >= 2."""
+    logical = {n: _logical_v2_record(e) for n, e in tensors.items()}
     return hashlib.sha256(
-        canonical_json({"tensor_sha256": tensor_sha256, "tensors": logical}).encode()
+        canonical_json({"tensor_sha256": tensor_sha256, "tensors": logical}).encode("ascii")
     ).hexdigest()
 
 

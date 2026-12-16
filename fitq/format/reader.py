@@ -140,8 +140,18 @@ def _check_entry(
     """Every rule of a record. Raises HxUnknownRecord for a record this reader does not know (after _check_common),
     HxFormatError for a broken known one. snapshot: the file's code set (codes.snapshot_of); a code or kind of the
     other set is read in its own (meta.snapshot never refuses, SPEC 1.0 §B)."""
-    from fitq.format.codes import (PUBLIC_NAME, REMOVED_CODES, TEST_CODES, TEST_CODES_ENV, known_code, read_code_set,
-                        removed_message, test_codes_on)
+    from fitq.format.codes import (
+        PUBLIC_NAME,
+        REMOVED_CODES,
+        TEST_CODES,
+        TEST_CODES_ENV,
+        is_code_02,
+        is_code_20,
+        known_code,
+        read_code_set,
+        removed_message,
+        test_codes_on,
+    )
     _check_common(name, e)
     kind = e["kind"]
     is_v2 = int(version) >= FORMAT_VERSION_20
@@ -164,9 +174,23 @@ def _check_entry(
         raise HxFormatError(f"{name}: shard must be a non-negative int, got {e['shard']!r}")
     if "s_row_dtype" in e and e["s_row_dtype"] != "fp32":
         raise HxFormatError(f"{name}: s_row_dtype {e['s_row_dtype']!r} must be 'fp32' when present")
-    if "code" in e and not known_code(e["code"]):
-        raise HxUnknownRecord(name, "code", removed_message(e["code"]) if e["code"] in REMOVED_CODES
-                              else f"unknown code type {e['code']!r}")
+    if "code" in e:
+        if not isinstance(e["code"], str):
+            raise HxFormatError(f"{name}: code must be a string")
+        if is_v2:
+            if is_code_02(e["code"]):
+                raise HxFormatError(
+                    f"{name}: FITQ 1.0 code {e['code']!r} is forbidden in container version {version} (use fq0p5..fq6)"
+                )
+            if not is_code_20(e["code"]):
+                raise HxUnknownRecord(
+                    name,
+                    "code",
+                    removed_message(e["code"]) if e["code"] in REMOVED_CODES else f"unknown code type {e['code']!r}",
+                )
+        elif not known_code(e["code"]):
+            raise HxUnknownRecord(name, "code", removed_message(e["code"]) if e["code"] in REMOVED_CODES
+                                  else f"unknown code type {e['code']!r}")
     if "code" in e and snapshot == "0.1" and e["code"] in TEST_CODES and e["code"] in PUBLIC_NAME \
             and e["code"] not in test_codes_on():   # 0.1 files: the name of a pre-0.1 test-only code (a twin)
         raise HxUnknownRecord(name, "code", f"code type {e['code']} is a FITQ 0.2 code only in 0.2 / 1.0 files; in "
@@ -514,7 +538,7 @@ class HxFile:
                     R, d = e["shape"]
                     nf, r = pieces(d)
                     if r:
-                        cc, _, kS_e, V_e, _ = entry_code_params(e, snapshot=self.snapshot)
+                        cc, _, kS_e, V_e, _ = entry_code_params(e, snapshot=self.snapshot, version=self.version)
                         off, _ = e["parts"]["streams"]
                         rw = row_words(d, V_e, kS_e)
                         buf_mm, buf_base = self._part_buf(name)
@@ -553,6 +577,12 @@ class HxFile:
                     raise HxFormatError(f"{what}: {x}") from None
         if is_v2:
             check_partial(meta, tensors, what)
+            if "a8_block_size" in meta:
+                a8_v = meta["a8_block_size"]
+                if a8_v is not None and not (_pow2(a8_v) and a8_v >= 16):
+                    raise HxFormatError(
+                        f"{what}: meta.a8_block_size must be null or a power of 2 >= 16, got {a8_v!r}"
+                    )
         check_source_files(meta, what, self.folder)
         self.partial = meta.get("partial")    # information (SPEC): only load() acts on it
         self.trim = meta.get("trim")          # cut/trimmed engine-check marker (not a complete model)
@@ -630,7 +660,7 @@ class HxFile:
 
     def code_params(self, e: dict) -> tuple[Any, int, int, int, float]:
         """Resolve ``(cc, L, kS, V, centre)`` for a ``packed`` / ``packedrow`` entry (supports compact v2 headers)."""
-        return entry_code_params(e, snapshot=self.snapshot)
+        return entry_code_params(e, snapshot=self.snapshot, version=self.version)
 
     def _s_row(self, name: str) -> torch.Tensor:
         e = self.entry(name)
