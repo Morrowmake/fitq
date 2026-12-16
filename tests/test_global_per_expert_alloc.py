@@ -715,3 +715,89 @@ def test_within_domain_usage_energy_prevents_fictitious_cross_domain_inflation()
     }
     w_e, _ = automap._compute_per_expert_weights(u, E, rc, routed_energy=re_doc, combine="max", max_weight=0.7, beta=0.5)
     assert w_e[1] > w_e[0] * 1.5, f"Fictitious cross-domain worst case inflated expert 0: w[0]={w_e[0]:.4f}, w[1]={w_e[1]:.4f}"
+
+
+def test_automap_generate_e2e_reaches_within_domain_usage_energy(tmp_path: Path):
+    """End-to-end through automap.generate (not just helper unit test): within-domain usage*energy
+    must drive actual width_map allocation so genuinely hot+high-energy expert 1 outranks fictitious
+    cross-domain expert 0."""
+    n_layers, n_experts = 4, 8
+    mdir = _make_moe_model(tmp_path / "m_e2e_joint", n_layers=n_layers, n_experts=n_experts)
+    sdir = tmp_path / "sens_e2e_joint"
+    sdir.mkdir()
+    rc_a = {str(l): [500, 500, 100, 100, 100, 100, 100, 100] for l in range(n_layers)}
+    rc_b = {str(l): [2, 50, 100, 100, 100, 100, 100, 100] for l in range(n_layers)}
+    re_a = {str(l): [500 * 1.0, 500 * 40.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0] for l in range(n_layers)}
+    re_b = {str(l): [2 * 80.0, 50 * 5.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0, 100 * 2.0] for l in range(n_layers)}
+    units_sens = {}
+    for l in range(n_layers):
+        for role in ("experts.gate_up", "experts.down"):
+            units_sens[f"L{l}.{role}"] = {"fq2": 0.08, "fq3": 0.02, "fq4": 0.005, "fq5": 0.0012, "fq6": 0.0003}
+        units_sens[f"L{l}.self_attn"] = {"fq2": 0.04, "fq3": 0.01, "fq4": 0.0025, "fq5": 0.0006, "fq6": 0.00015}
+    doc = {
+        "format": "fitq-sensitivity/1",
+        "fitq_format": "2.0-dev",
+        "domains": ["dom_a", "dom_b"],
+        "units": units_sens,
+        "domain_units": {"dom_a": units_sens, "dom_b": units_sens},
+        "route_counts": {"dom_a": rc_a, "dom_b": rc_b},
+        "routed_energy": {
+            "gate_up": {"dom_a": re_a, "dom_b": re_b},
+            "down": {"dom_a": re_a, "dom_b": re_b},
+            "counts": {"dom_a": rc_a, "dom_b": rc_b},
+        },
+    }
+    (sdir / "sensitivity.json").write_text(json.dumps(doc), encoding="utf-8")
+
+    res = automap.generate(
+        mdir, bpw=3.00, alloc="sensitivity", sensitivity_dir=sdir,
+        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+    )
+    groups = res["width_map"]["groups"]
+    e0_bits = [automap.WIDTH_BITS_20[groups[f"model.layers.{l}.mlp.experts.0.down"]] for l in range(n_layers)]
+    e1_bits = [automap.WIDTH_BITS_20[groups[f"model.layers.{l}.mlp.experts.1.down"]] for l in range(n_layers)]
+    assert sum(e1_bits) > sum(e0_bits), (
+        f"E2E automap.generate failed to apply within-domain usage*energy: e1={e1_bits}, e0={e0_bits}"
+    )
+
+
+def test_depth_rebalance_zero_layer_warns_and_preserves_remaining_layers(tmp_path: Path):
+    """One zero-valued MoE layer must NOT silently turn off depth rebalancing for the whole model:
+    it must warn explicitly and still rebalance the remaining positive layers; non-finite must raise."""
+    n_layers, n_experts = 12, 8
+    mdir = _make_moe_model(tmp_path / "m_zero_l", n_layers=n_layers, n_experts=n_experts)
+    info = automap.inspect_model(mdir, fmt="2.0-dev")
+
+    def _make_curves(zero_layers: set[int]) -> dict[str, dict[str, float]]:
+        out: dict[str, dict[str, float]] = {}
+        for u in info["units"]:
+            if u.is_expert and u.layer in zero_layers:
+                out[u.uid] = {"fq2": 0.0, "fq3": 0.0, "fq4": 0.0}
+            else:
+                early_bias = 4.0 * math.exp(-0.22 * u.layer)
+                out[u.uid] = {"fq2": 0.08 * early_bias, "fq3": 0.02 * early_bias, "fq4": 0.005 * early_bias}
+        return out
+
+    # 1. Single zero layer: warns explicitly AND still rebalances the other 11 layers!
+    c1 = _make_curves({5})
+    warns: list[str] = []
+    with pytest.warns(RuntimeWarning, match="zero measured sensitivity"):
+        mults = global_alloc.apply_depth_rebalance(c1, info["units"], fmt="2.0-dev", beta=1.2, warnings_out=warns)
+    assert len(mults) == n_layers - 1 and 5 not in mults
+    assert mults[n_layers - 1] > mults[0] * 2.0
+    assert any("layer(s) had zero measured sensitivity" in w for w in warns)
+
+    # 2. Too many zero layers (< min_layers positive): warns explicitly rather than failing silently
+    c2 = _make_curves({0, 1, 2, 3, 4, 5})
+    warns2: list[str] = []
+    with pytest.warns(RuntimeWarning, match="depth rebalance skipped"):
+        mults2 = global_alloc.apply_depth_rebalance(c2, info["units"], fmt="2.0-dev", beta=1.2, warnings_out=warns2)
+    assert mults2 == {}
+    assert any("depth rebalance skipped" in w for w in warns2)
+
+    # 3. Non-finite sensitivity raises ValueError loudly (planted fault control)
+    c3 = _make_curves(set())
+    first_exp = next(u.uid for u in info["units"] if u.is_expert)
+    c3[first_exp]["fq3"] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        global_alloc.apply_depth_rebalance(c3, info["units"], fmt="2.0-dev", beta=1.2)

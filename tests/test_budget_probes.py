@@ -201,15 +201,15 @@ def test_quantize_auto_selects_budget_probe_pair_on_20_dev_and_preserves_10(tmp_
         ])
         return quant_mod.build_plan(args)
 
-    # 2.0-dev auto-selection by bpw
+    # 2.0-dev auto-selection by bpw (use --preset max so sensitivity stage runs on dense models)
     for bpw_s, want_pair in (("1.0", "fq0p5_fq1p75"), ("2.0", "fq1_fq2p5"), ("3.2", "fq2_fq4"), ("4.5", "fq3_fq5")):
-        p = _plan_for("--format", "2.0-dev", "--bpw", bpw_s)
+        p = _plan_for("--format", "2.0-dev", "--preset", "max", "--bpw", bpw_s)
         assert p["probe_pair"] == want_pair
         sens_argv = next(s for s in p["stages"] if s["name"] == "sensitivity")["argv"]
         assert sens_argv[sens_argv.index("--probe-pair") + 1] == want_pair
 
     # Explicit --probe-pair overrides auto-selection on 2.0-dev (even explicit t2p5_t5)
-    p_ovr = _plan_for("--format", "2.0-dev", "--bpw", "2.0", "--probe-pair", "t2p5_t5")
+    p_ovr = _plan_for("--format", "2.0-dev", "--preset", "max", "--bpw", "2.0", "--probe-pair", "t2p5_t5")
     assert p_ovr["probe_pair"] == "t2p5_t5"
     sens_ovr = next(s for s in p_ovr["stages"] if s["name"] == "sensitivity")["argv"]
     assert sens_ovr[sens_ovr.index("--probe-pair") + 1] == "t2p5_t5"

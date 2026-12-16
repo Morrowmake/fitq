@@ -525,7 +525,7 @@ def test_per_expert_l2_domain_symmetry_t3_floor_and_max_bits_bound():
     assert res_scaled is not None
     assert np.allclose(res_scaled[0], u_norm, rtol=1e-9, atol=1e-9)
 
-    # Same L2 symmetry holds for _compute_per_expert_routed_energy_weight
+    # Same L2 symmetry holds for within-domain _compute_per_expert_joint_usage_energy (beta=1.0 -> linear energy scale)
     rc_eq = {
         "concentrated": {0: [100.0] * E},
         "spread": {0: [100.0] * E},
@@ -537,7 +537,7 @@ def test_per_expert_l2_domain_symmetry_t3_floor_and_max_bits_bound():
         },
         "counts": rc_eq,
     }
-    eh_l2 = automap._compute_per_expert_routed_energy_weight(0, "gate_up", E, rc_eq, re_sym)
+    eh_l2 = automap._compute_per_expert_joint_usage_energy(0, "gate_up", E, rc_eq, re_sym, beta=1.0)
     assert eh_l2 is not None
     assert float(np.mean(eh_l2)) == pytest.approx(1.0, rel=1e-6)
     eh_ratio = eh_l2[0] / eh_l2[1]

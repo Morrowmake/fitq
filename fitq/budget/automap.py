@@ -759,71 +759,6 @@ def _compute_per_expert_usage_and_shares(
     return u_norm.tolist(), p_true.tolist()
 
 
-def _compute_per_expert_routed_energy_weight(
-    layer: int,
-    kind: str,
-    n_experts: int,
-    route_counts: dict[str, dict[int, list[float]]],
-    routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None,
-    *,
-    combine: str = "max",
-    max_weight: float = 0.7,
-) -> list[float] | None:
-    """Compute domain-balanced per-hit routed output-perturbation energy ``e_hit``.
-
-    Uses empirical-Bayes shrinkage (``16`` pseudo-hits toward the layer median per-hit energy) and
-    per-domain L2 normalization so concentrated domains cannot overwhelm spread-out domains.
-    """
-    if not routed_energy:
-        return None
-    re_kind = routed_energy.get(kind)
-    if not isinstance(re_kind, dict) or not re_kind:
-        return None
-    re_counts = routed_energy.get("counts") if isinstance(routed_energy.get("counts"), dict) else None
-
-    import numpy as np
-
-    dom_ehit: list[np.ndarray] = []
-    for dom in sorted(re_kind.keys()):
-        ene = re_kind[dom].get(layer)
-        if ene is None or len(ene) != n_experts:
-            continue
-        cnt = (
-            re_counts.get(dom, {}).get(layer)
-            if (re_counts and dom in re_counts)
-            else None
-        )
-        if cnt is None or len(cnt) != n_experts:
-            cnt = route_counts.get(dom, {}).get(layer)
-        if cnt is None or len(cnt) != n_experts:
-            continue
-        cnt_arr = np.maximum(np.asarray(cnt, dtype=float), 0.0)
-        ene_arr = np.maximum(np.asarray(ene, dtype=float), 0.0)
-        pos = cnt_arr > 0.0
-        if not pos.any():
-            continue
-        raw_hit = ene_arr[pos] / cnt_arr[pos]
-        med_hit = float(np.median(raw_hit))
-        if med_hit <= 0.0 and float(ene_arr.sum()) <= 0.0:
-            continue
-        nz_hit = raw_hit[raw_hit > 0.0]
-        cap_med = float(np.median(nz_hit)) if nz_hit.size > 0 else 0.0
-        if cap_med > 0.0:
-            ene_eff = np.minimum(ene_arr, (_ROUTED_ENERGY_MAX_MEDIAN_MULT * cap_med) * cnt_arr)
-        else:
-            ene_eff = ene_arr
-        hit_sm = (ene_eff + _ROUTED_ENERGY_SHRINK_HITS * med_hit) / (cnt_arr + _ROUTED_ENERGY_SHRINK_HITS)
-        l2_sm = float(np.linalg.norm(hit_sm))
-        if l2_sm <= 1e-30:
-            continue
-        dom_ehit.append(hit_sm / l2_sm)
-    if not dom_ehit:
-        return None
-
-    e_hit = _combine_domain_vectors(dom_ehit, combine=combine, max_weight=max_weight)
-    return e_hit.tolist()
-
-
 def _compute_per_expert_joint_usage_energy(
     layer: int,
     kind: str,
@@ -906,7 +841,6 @@ def _compute_per_expert_weights(
     *,
     expert_err_vec: list[float] | None = None,
     routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None,
-    routed_energy_weight: list[float] | None = None,
     combine: str = "max",
     max_weight: float = 0.7,
     beta: float = 0.5,
@@ -925,7 +859,7 @@ def _compute_per_expert_weights(
     u_norm = np.asarray(u_norm_list, dtype=float)
 
     kind = u.expert_kind if u.expert_kind in ("down", "gate_up") else ("down" if u.uid.endswith(".down") else "gate_up")
-    if routed_energy_weight is None and routed_energy is not None:
+    if routed_energy is not None:
         joint_list = _compute_per_expert_joint_usage_energy(
             u.layer,
             kind,
@@ -940,13 +874,7 @@ def _compute_per_expert_weights(
             return joint_list, list(p_true_list)
 
     weights_e = np.maximum(u_norm, 1e-6) ** float(beta)
-    if routed_energy_weight is not None and len(routed_energy_weight) == n_experts:
-        eh = np.asarray(routed_energy_weight, dtype=float)
-        eh_mean = float(eh.mean())
-        if eh_mean > 1e-12:
-            weights_e = ((np.maximum(eh, 1e-12) / eh_mean) ** float(beta)) * weights_e
-            weights_e = weights_e / max(1e-12, float(weights_e.mean()))
-    elif expert_err_vec is not None and len(expert_err_vec) == n_experts:
+    if expert_err_vec is not None and len(expert_err_vec) == n_experts:
         ee = np.asarray(expert_err_vec, dtype=float)
         ee_mean = float(ee.mean())
         if ee_mean > 1e-12:
@@ -964,7 +892,6 @@ def _evaluate_per_expert_option(
     *,
     expert_err_vec: list[float] | None = None,
     routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None,
-    routed_energy_weight: list[float] | None = None,
     unit_damage_curve: dict[str, float] | None = None,
     prefer_speed: bool = False,
     allow_lowbit: bool = True,
@@ -987,8 +914,7 @@ def _evaluate_per_expert_option(
     w_res = _compute_per_expert_weights(
         u, n_experts, route_counts,
         expert_err_vec=expert_err_vec, routed_energy=routed_energy,
-        routed_energy_weight=routed_energy_weight, combine=combine,
-        max_weight=max_weight, beta=beta, usage_res=usage_res,
+        combine=combine, max_weight=max_weight, beta=beta, usage_res=usage_res,
     )
     if w_res is None:
         return None
@@ -1397,6 +1323,7 @@ def generate(
     head_in_solver = False
     depth_rebal_mults: dict[int, float] = {}
     dense_dip_shrunk: dict[str, dict[str, float]] = {}
+    warnings: list[str] = []
     if norm_uniform_bits is None and alloc == "sensitivity":
         if sensitivity_dir is None:
             raise AutoMapError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
@@ -1407,9 +1334,13 @@ def generate(
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and depth_rebalance_beta and abs(float(depth_rebalance_beta)) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
+            n_warn_before = len(warnings)
             depth_rebal_mults = apply_depth_rebalance(
                 sens_curves, trunk_units, fmt=fmt, beta=float(depth_rebalance_beta),
+                warnings_out=warnings,
             )
+            for w_msg in warnings[n_warn_before:]:
+                print(f"[fitq automap] WARNING: {w_msg}", file=sys.stderr)
         alloc_source = ALLOCATION_SOURCE_SENS
         head_in_solver = bool(
             lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
@@ -1521,7 +1452,6 @@ def generate(
     speed_weight = 0.15 if (is_moe and prefer_speed) else 0.0
     matched_units_count = 0
     unmatched_units: list[str] = []
-    warnings: list[str] = []
     pe_cache: dict[tuple[str, str], dict | None] = {}
     global_pe_res: dict | None = None
 

@@ -165,8 +165,8 @@ def test_routed_energy_32813x_outlier_winsorized():
     old_l2 = old_sm / float(np.linalg.norm(old_sm))
     assert old_l2[200] > 0.9999 and old_l2[68] < 0.001  # old unclipped completely erased E68's long_context vote!
 
-    # New winsorized _compute_per_expert_routed_energy_weight caps raw hit at 20x nonzero median
-    e_hit = automap._compute_per_expert_routed_energy_weight(39, "down", E, rc, re)
+    # Winsorized within-domain _compute_per_expert_joint_usage_energy caps raw hit at 20x nonzero median
+    e_hit = automap._compute_per_expert_joint_usage_energy(39, "down", E, rc, re, beta=1.0)
     assert e_hit is not None and len(e_hit) == E
     assert float(np.mean(e_hit)) == pytest.approx(1.0, rel=1e-6)
     # Outlier E200 is bounded (<= 20x normal experts, not 32,813x!) and stays close to genuine super-expert E68
@@ -187,7 +187,7 @@ def test_routed_energy_32813x_outlier_winsorized():
         "down": {"d0": {0: [0.0] * 12 + [10.0, 10.0, 10.0, 328130.0]}},
         "counts": {"d0": {0: [10.0] * 16}},
     }
-    eh_z = automap._compute_per_expert_routed_energy_weight(0, "down", 16, re_zero["counts"], re_zero)
+    eh_z = automap._compute_per_expert_joint_usage_energy(0, "down", 16, re_zero["counts"], re_zero, beta=1.0)
     assert eh_z is not None and all(np.isfinite(eh_z))
     assert eh_z[15] / max(eh_z[12], 1e-12) <= 21.0
 

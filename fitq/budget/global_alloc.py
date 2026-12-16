@@ -330,17 +330,30 @@ def apply_depth_rebalance(
     fmt: str = "1.0",
     beta: float = DEPTH_REBALANCE_BETA_DEFAULT,
     min_layers: int = DEPTH_REBALANCE_MIN_LAYERS,
+    warnings_out: list[str] | None = None,
 ) -> dict[int, float]:
     """Apply depth rebalancing in-place to routed MoE expert units ONLY (dense units untouched).
 
-    Formula (unit geometric-mean normalized across MoE layers):
+    Formula (unit geometric-mean normalized across positive MoE layers):
       ``log_mult[l] = -poly3(d_l; log(deb_avg)) + beta * (d_l - 0.5)``
-      ``mult[l] = exp(log_mult[l] - mean(log_mult))``
+      ``mult[l] = exp(log_mult[l] - mean(log_mult[pos]))``
     where ``d_l = (l - l_min) / (l_max - l_min)`` in ``[0, 1]`` and ``deb_avg[l]`` is the mean
     debiased expert sensitivity at layer ``l``.
 
-    Returns ``{layer_idx: mult}`` actually applied (empty dict if disabled or ``< min_layers`` MoE layers).
+    Zero-valued layers are excluded from the polynomial fit with an explicit warning rather than
+    silently disabling rebalancing across the entire model. Non-finite sensitivities raise
+    ``ValueError``.
+
+    Returns ``{layer_idx: mult}`` actually applied (empty dict if disabled or ``< min_layers``
+    positive MoE layers).
     """
+    import warnings as _warnings
+
+    def _emit_warn(msg: str) -> None:
+        if warnings_out is not None:
+            warnings_out.append(msg)
+        _warnings.warn(msg, RuntimeWarning, stacklevel=2)
+
     b_val = float(beta)
     if not math.isfinite(b_val) or abs(b_val) <= 1e-12:
         return {}
@@ -349,38 +362,65 @@ def apply_depth_rebalance(
         if getattr(u, "is_expert", False) and u.uid in sens_curves:
             by_layer.setdefault(int(u.layer), []).append(u)
     layers = sorted(by_layer.keys())
-    if len(layers) < max(4, int(min_layers)):
+    min_req = max(4, int(min_layers))
+    if len(layers) < min_req:
         return {}
 
     ref_w = "fq3" if fmt == "2.0-dev" else "3"
     deb_avg = np.empty(len(layers), dtype=np.float64)
+    zero_layers: list[int] = []
     for idx, l in enumerate(layers):
         vals: list[float] = []
         for u in by_layer[l]:
             curve = sens_curves[u.uid]
+            for raw_wv in curve.values():
+                if isinstance(raw_wv, (int, float)) and not math.isfinite(float(raw_wv)):
+                    raise ValueError(f"depth rebalance: non-finite sensitivity value on {u.uid} (layer {l})")
             v = curve.get(ref_w)
-            if v is None or not math.isfinite(float(v)) or float(v) <= 0.0:
-                pos = [float(x) for x in curve.values() if isinstance(x, (int, float)) and math.isfinite(float(x)) and float(x) > 0.0]
+            if v is None or float(v) <= 0.0:
+                pos = [float(x) for x in curve.values() if isinstance(x, (int, float)) and float(x) > 0.0]
                 v = (sum(pos) / float(len(pos))) if pos else 0.0
             vals.append(max(0.0, float(v)))
         mean_l = sum(vals) / float(max(1, len(vals)))
-        if mean_l <= 0.0 or not math.isfinite(mean_l):
-            return {}
+        if not math.isfinite(mean_l):
+            raise ValueError(f"depth rebalance: non-finite layer mean sensitivity at layer {l}")
         deb_avg[idx] = mean_l
+        if mean_l <= 0.0:
+            zero_layers.append(l)
+
+    pos_mask = deb_avg > 0.0
+    n_pos = int(np.sum(pos_mask))
+    if zero_layers:
+        shown = ", ".join(str(x) for x in zero_layers[:8]) + ("..." if len(zero_layers) > 8 else "")
+        if n_pos < min_req:
+            _emit_warn(
+                f"depth rebalance skipped: {len(zero_layers)}/{len(layers)} MoE layer(s) had zero measured "
+                f"sensitivity ({shown}), leaving only {n_pos} positive layer(s) (< {min_req} required)"
+            )
+            return {}
+        _emit_warn(
+            f"depth rebalance: {len(zero_layers)}/{len(layers)} MoE layer(s) had zero measured sensitivity "
+            f"({shown}); excluded from polynomial fit and left unscaled while rebalancing remaining {n_pos} layers"
+        )
 
     l_min, l_max = float(layers[0]), float(layers[-1])
     span = max(1.0, l_max - l_min)
     d = np.array([(float(l) - l_min) / span for l in layers], dtype=np.float64)
-    log_deb = np.log(np.maximum(deb_avg, 1e-30))
-    coef = np.polyfit(d, log_deb, 3)
-    trend = np.polyval(coef, d)
-    log_mult = -trend + b_val * (d - 0.5)
-    log_mult -= float(np.mean(log_mult))
-    mults = np.exp(log_mult)
+    d_pos = d[pos_mask]
+    log_deb_pos = np.log(np.maximum(deb_avg[pos_mask], 1e-30))
+    coef = np.polyfit(d_pos, log_deb_pos, 3)
+    trend_pos = np.polyval(coef, d_pos)
+    log_mult_pos = -trend_pos + b_val * (d_pos - 0.5)
+    log_mult_pos -= float(np.mean(log_mult_pos))
+    mults_pos = np.exp(log_mult_pos)
 
     out_mults: dict[int, float] = {}
+    pos_i = 0
     for idx, l in enumerate(layers):
-        m = float(mults[idx])
+        if not pos_mask[idx]:
+            continue
+        m = float(mults_pos[pos_i])
+        pos_i += 1
         out_mults[l] = m
         for u in by_layer[l]:
             sens_curves[u.uid] = {wk: float(wv) * m for wk, wv in sens_curves[u.uid].items()}
