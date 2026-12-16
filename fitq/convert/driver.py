@@ -278,12 +278,18 @@ def main(argv=None):
     if a.tap_chunk < 1 or a.tap_chunk % a.expert_chunk:   # part keys (finish_layer, workers): whole parts per tap
         raise SystemExit(f"--tap-chunk {a.tap_chunk}: a positive multiple of the {a.expert_chunk} experts of a part")
 
-    from fitq.format.container import FILE_EXT, WEIGHTS_NAME
+    from fitq.format.container import FILE_EXT, HxFormatError, WEIGHTS_NAME
+    from fitq.format.writer import check_no_checkpoint_overwrite
     folder = Path(a.out)
     if folder.suffix == FILE_EXT or (folder.exists() and not folder.is_dir()):
         raise SystemExit(f"--out is the model folder (it gets {WEIGHTS_NAME} and the tokenizer / config files), "
                          f"got {folder}")
     out = folder / WEIGHTS_NAME
+    if not a.worker and not getattr(a, "fingerprint", False):
+        try:
+            check_no_checkpoint_overwrite(out)
+        except HxFormatError as e:
+            raise SystemExit(str(e)) from None
     work = Path(a.work) if a.work else folder.with_name(folder.name + ".work")
     work.mkdir(parents=True, exist_ok=True)
     a.work_dir = str(work)

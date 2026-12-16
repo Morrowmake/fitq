@@ -62,6 +62,11 @@ from fitq.cli_ux import (
     normalize_format_arg,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.preflight import (
+    check_cuda_preflight as _check_cuda_preflight,
+    check_out_overwrite_preflight as _check_out_overwrite_preflight,
+    collect_toolchain_metadata as _collect_toolchain_metadata,
+)
 from fitq.probe import detect_best_device, probe_hardware
 from fitq.convert.runtime.subprocess_orch import (
     MergeMode,
@@ -278,6 +283,7 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
     state = {
         "format": PIPELINE_STATE_FORMAT,
         "signature": sig,
+        "toolchain": plan.get("toolchain") or _collect_toolchain_metadata(),
         "stages": {s["name"]: {"state": StageState.PENDING.value, "rc": None} for s in plan["stages"]},
     }
     _write_pipeline_state(state_path, state)
@@ -337,6 +343,11 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
     except hx_header.HxFormatError as e:
         raise QuantizeError(f"preflight failed: {e}") from None
 
+    try:
+        _check_out_overwrite_preflight(plan, plan_signature_fn=plan_signature)
+    except RuntimeError as e:
+        raise QuantizeError(f"preflight failed: {e}") from None
+
     stage_dev = str(plan.get("device") or getattr(a, "device", "auto") or "auto").strip().lower()
     if stage_dev == "auto":
         stage_dev = detect_best_device()
@@ -352,6 +363,7 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         if cvd is not None:
             gpus = [t.strip() for t in cvd.split(",") if t.strip()]
     smi = _query_nvidia_smi_gpus()
+    selected_arch: tuple[int, int] | None = None
     if smi:
         selected = [g for g in gpus if g in smi] if gpus else sorted(smi.keys(), key=lambda x: int(x) if x.isdigit() else 0)
         for gid in selected:
@@ -361,22 +373,13 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
                     f"preflight failed: GPU {gid} has compute capability sm_{maj}{minr}; "
                     f"FITQ CUDA trellis encoders require NVIDIA Ampere or newer (sm_80+)"
                 )
+        if selected:
+            selected_arch = smi[selected[0]][1]
 
-    from fitq.convert.runtime import build as cuda_build
-    ch = cuda_build.cuda_home()
-    if cuda_build.is_hip():
-        hipcc = (Path(ch) / "bin" / "hipcc") if ch else None
-        if not (hipcc and hipcc.is_file()) and shutil.which("hipcc") is None:
-            raise QuantizeError(
-                "preflight failed: ROCm compiler 'hipcc' not found (install ROCm or set ROCM_HOME)"
-            )
-    else:
-        nvcc = (Path(ch) / "bin" / "nvcc") if ch else None
-        if not (nvcc and nvcc.is_file()) and shutil.which("nvcc") is None:
-            raise QuantizeError(
-                "preflight failed: CUDA compiler 'nvcc' not found (install the CUDA toolkit or set CUDA_HOME "
-                "so FITQ CUDA trellis extensions can compile)"
-            )
+    try:
+        plan["toolchain"] = _check_cuda_preflight(plan=plan, selected_arch=selected_arch)
+    except RuntimeError as e:
+        raise QuantizeError(f"preflight failed: {e}") from None
 
 
 def _hout_cmd(
@@ -1349,6 +1352,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
+        "toolchain": _collect_toolchain_metadata(),
         "stages": stages,
     }
     if auto_map_summary is not None:
@@ -1835,6 +1839,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
     if a.dry_run:
+        try:
+            _check_out_overwrite_preflight(plan, plan_signature_fn=plan_signature)
+        except RuntimeError as e:
+            print(f"fitq quantize: preflight failed: {e}", file=sys.stderr)
+            return 2
         print(json.dumps(plan, indent=2))
         return 0
     try:

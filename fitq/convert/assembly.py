@@ -1074,8 +1074,10 @@ def assemble_and_write(
     else:
         log(f"wrote {folder}: {WEIGHTS_NAME} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
     log(clock.summary())
+    from fitq.convert.runtime.preflight import collect_toolchain_metadata
     atomic_write_json(work / "run.json", dict(
         converter=converter_version(), deploy=deploy_record(), host=platform.node(),
+        toolchain=collect_toolchain_metadata(),
         gpu=torch.cuda.get_device_name(0) if dev.startswith("cuda") else None, seconds_this_job=time.time() - t0,
         write_procs=a.write_procs, write_threads=a.write_threads if a.write_procs > 1 else None,
         write_pool=wstats if a.write_procs > 1 else None,

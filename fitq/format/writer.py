@@ -600,6 +600,7 @@ class Writer:
                 si = shard_map[n]
                 for p, (so, nb) in loc.items():
                     per_shard[si].append((offs[n][p], so, nb))
+            check_no_checkpoint_overwrite(self.path, shards_meta)
             shard_tmps: list[tuple[Path, Path]] = []
             try:
                 for si, sm in enumerate(shards_meta):
@@ -632,17 +633,17 @@ class Writer:
                     os.fsync(f.fileno())
                 if tmp.stat().st_size != total:
                     raise HxFormatError(f"{tmp}: wrote {tmp.stat().st_size} bytes, expected {total}")
-                _check_no_shard_overwrite(self.path, shards_meta)
-                for stmp, sp in shard_tmps:
-                    os.replace(stmp, sp)
-                _fsync_dir(self.path.parent)
-                os.replace(tmp, self.path)
-                _fsync_dir(self.path.parent)
             except BaseException:
                 tmp.unlink(missing_ok=True)
                 for stmp, _ in shard_tmps:
                     stmp.unlink(missing_ok=True)
                 raise
+            check_no_checkpoint_overwrite(self.path, shards_meta)
+            for stmp, sp in shard_tmps:
+                os.replace(stmp, sp)
+            _fsync_dir(self.path.parent)
+            os.replace(tmp, self.path)
+            _fsync_dir(self.path.parent)
             if not self._spool.closed:
                 self._spool.close()
             if self.spool_path.exists():
@@ -651,6 +652,7 @@ class Writer:
             total_all = total + sum(s["bytes"] for s in shards_meta)
             return dict(path=str(self.path), file_bytes=total, total_bytes=total_all, shards=shards_meta, signature=sig)
         text, H, total, offs, sig = _layout(self.entries, sizes, self.hashes, meta)
+        check_no_checkpoint_overwrite(self.path)
         ver = container_version_for_snapshot(meta.get("snapshot"))
         order = sorted((offs[n][p], so, nb) for n, loc in self.spool.items() for p, (so, nb) in loc.items())
         try:
@@ -674,10 +676,12 @@ class Writer:
                 os.fsync(f.fileno())
             if tmp.stat().st_size != total:
                 raise HxFormatError(f"{tmp}: wrote {tmp.stat().st_size} bytes, expected {total}")
-            os.replace(tmp, self.path)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
+        check_no_checkpoint_overwrite(self.path)
+        os.replace(tmp, self.path)
+        _fsync_dir(self.path.parent)
         if not self._spool.closed:
             self._spool.close()
         if self.spool_path.exists():
@@ -711,16 +715,69 @@ def _fsync_dir(d: Path) -> None:
         os.close(fd)
 
 
-def _check_no_shard_overwrite(entry_path: Path, shards_meta: list[dict]) -> None:
-    """Refuse overwriting an existing live sharded checkpoint in-place (prevents mixed old/new shards on crash)."""
-    if not shards_meta or not entry_path.exists():
-        return
-    clashes = [sm["file"] for sm in shards_meta if entry_path.with_name(sm["file"]).exists()]
+def find_existing_checkpoint_files(out_path: Path | str) -> list[Path]:
+    """Return any existing finished FITQ checkpoint files (entry ``.fitq`` or ``*.fitq.shard``) under ``out_path``.
+
+    Ignores unfinished ``.partial`` artifacts so legitimate crash-resume into an incomplete output folder succeeds.
+    """
+    p = Path(out_path)
+    clashes: list[Path] = []
+    seen: set[Path] = set()
+
+    def _add(cand: Path) -> None:
+        if cand not in seen:
+            seen.add(cand)
+            clashes.append(cand)
+
+    if p.suffix == FILE_EXT:
+        if p.exists():
+            _add(p)
+        if p.parent.is_dir():
+            pat = "*.fitq.shard" if p.name == WEIGHTS_NAME else f"{p.stem}.*.fitq.shard"
+            for sp in sorted(p.parent.glob(pat)):
+                _add(sp)
+        return clashes
+    if p.exists() and not p.is_dir():
+        _add(p)
+        return clashes
+    if not p.is_dir():
+        return clashes
+    entry = p / WEIGHTS_NAME
+    if entry.exists():
+        _add(entry)
+    for sp in sorted(p.glob("*.fitq.shard")):
+        _add(sp)
+    return clashes
+
+
+def format_checkpoint_overwrite_error(target: Path, clashes: list[Path]) -> str:
+    """Actionable error message naming clashing checkpoint files and remedies."""
+    names = [c.name for c in clashes]
+    shown = ", ".join(names[:6]) + (f", ... (+{len(names) - 6} more)" if len(names) > 6 else "")
+    where = target.parent if target.suffix == FILE_EXT else target
+    return (
+        f"{where}: refusing to overwrite existing checkpoint file(s): {shown}. "
+        f"Pick a new --out path, or remove/move the existing file(s) before running."
+    )
+
+
+def check_no_checkpoint_overwrite(entry_path: Path, shards_meta: list[dict] | None = None) -> None:
+    """Refuse overwriting any existing checkpoint entry or shard file (including orphan ``*.fitq.shard`` files)."""
+    clashes = find_existing_checkpoint_files(entry_path)
+    if shards_meta:
+        seen = set(clashes)
+        for sm in shards_meta:
+            cand = entry_path.with_name(sm["file"])
+            if cand.exists() and cand not in seen:
+                seen.add(cand)
+                clashes.append(cand)
     if clashes:
-        raise HxFormatError(
-            f"{entry_path}: refusing to overwrite existing sharded checkpoint in place "
-            f"(existing shard(s) {clashes[:3]}); write to a clean output folder or remove the previous checkpoint first"
-        )
+        raise HxFormatError(format_checkpoint_overwrite_error(entry_path, clashes))
+
+
+def _check_no_shard_overwrite(entry_path: Path, shards_meta: list[dict]) -> None:
+    """Backwards-compatible alias for :func:`check_no_checkpoint_overwrite`."""
+    check_no_checkpoint_overwrite(entry_path, shards_meta)
 
 
 def _parts_sha256(parts: dict) -> str:
@@ -828,6 +885,7 @@ class DirectWriter:
             text, H, self.total, self.offs, self.signature = _layout(self.entries, self.sizes, self.hashes, meta)
             self.base = PREFIX_BYTES + H
             self.shards_meta, self.shard_map, self.shard_tmps = [], {}, []
+        check_no_checkpoint_overwrite(self.path, self.shards_meta)
         ver = container_version_for_snapshot(meta.get("snapshot"))
         self.header = FORMAT_MAGIC + ver.to_bytes(4, "little") + H.to_bytes(8, "little") + text \
             + b" " * (H - len(text))
@@ -936,7 +994,7 @@ class DirectWriter:
             if f.read(len(self.header)) != self.header:
                 self._phase = _DirectPhase.ABORTED
                 raise HxFormatError(f"{self.tmp}: header bytes differ from the laid-out header")
-        _check_no_shard_overwrite(self.path, self.shards_meta)
+        check_no_checkpoint_overwrite(self.path, self.shards_meta)
         for stmp, sm in zip(self.shard_tmps, self.shards_meta):
             os.replace(stmp, self.path.with_name(sm["file"]))
         if self.shards_meta:
