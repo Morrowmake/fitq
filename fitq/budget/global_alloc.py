@@ -5,15 +5,15 @@
 Replaces per-layer siloed per-expert allocation with a single joint global optimization over ALL dense
 units AND ALL individual routed experts ``(layer, role, expert_idx)`` across every MoE layer simultaneously:
 
-  - Supports BOTH FITQ 1.0 (``2..t6``, FP16 ``2 B/row``) and FITQ 2.0-dev (``fq0p5..fq6`` 14-code ladder,
+  - Supports BOTH FITQ 1.0 (``2..t6``, FP16 ``2 B/row``) and FITQ 2.0-dev (``fq0p5..plain8`` 15-code ladder,
     ``codes_fitq20.json`` MSEs, FP32 ``4 B/row`` scales).
   - Applies multi-domain median winsorization (``2.5x``), routed-expert ``chaos_floor`` debiasing,
     and routed-expert depth rebalancing (``detrend_poly3(log(deb_avg)) + exp(beta * (d - 0.5))``,
     unit geometric-mean normalized, leaving dense units 100% untouched).
   - Vectorized exact Lagrangian subset selection (``<= max_codes`` per unit, fast even across all
-    ``C(14, 4) = 1,001`` 2.0-dev subsets) + global bisection + greedy fill + boundary swap polish.
-  - Strictly conserves byte budget (``used_bytes <= target_solve_bytes``), enforces ``allow_lowbit``
-    floors (``>= 3.0`` when ``False``; ``>= 0.5`` on ``2.0-dev`` / ``>= 2.0`` on ``1.0`` when ``True``),
+    ``C(15, 4) = 1,365`` 2.0-dev subsets) + global bisection + greedy fill + boundary swap polish.
+  - Strictly conserves byte budget (``used_bytes <= target_solve_bytes``), unlocks the full
+    ``fq0p5..plain8`` ladder on ``2.0-dev`` (preserving ``allow_lowbit`` ``>= 3.0`` / ``<= 6.0`` on ``1.0``),
     honors ``--role-widths`` constraints, and breaks ties deterministically.
 """
 from __future__ import annotations
@@ -601,8 +601,8 @@ def solve_global_per_expert(
         else:
             cand_widths = ("2", "2.5", "3", "3.5", "4", "t5", "t6")
 
-    floor_bits = (0.5 if is_20 else 2.0) if allow_lowbit else 3.0
-    max_bits = 6.0
+    floor_bits = 0.5 if is_20 else (2.0 if allow_lowbit else 3.0)
+    max_bits = 8.0 if is_20 else 6.0
 
     dense_units: list[Any] = []
     expert_units: list[Any] = []

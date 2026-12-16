@@ -565,7 +565,7 @@ WIDTH_CODE_20: dict[str, str] = {w: c for w, _, c, _ in FITQ20_LADDER}
 WIDTH_MSE_20: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
 WIDTH_ORDER_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
 _BITS_TO_WIDTH_STR_20: dict[float, str] = {b: w for w, b, _, _ in FITQ20_LADDER if w != "8"}
-_PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER if w != "8")
+_PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
 _SENS_WIDTH_ALIAS_20: dict[str, str] = {
     "0.5": "fq0p5", "fq0p5": "fq0p5",
     "0.75": "fq0p75", "fq0p75": "fq0p75",
@@ -668,7 +668,10 @@ def _load_expert_role_mses(fmt: str = "1.0") -> dict[str, dict[str, float]]:
                         continue
                     raw20[cname] = float(entry["vs_plain6_role"][rkey])
                 scale20 = WIDTH_MSE_20["fq3"] / raw20["fq3"]
-                out20[kind] = {w: v * scale20 for w, v in raw20.items()}
+                scaled20 = {w: v * scale20 for w, v in raw20.items()}
+                # Price plain8 ("8") continuously from fq6's role multiplier (same role/gauss ratio as fq6).
+                scaled20["8"] = scaled20["fq6"] * (float(WIDTH_MSE_20["8"]) / max(float(WIDTH_MSE_20["fq6"]), 1e-12))
+                out20[kind] = scaled20
         except Exception:
             out20 = {
                 "gate_up": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
@@ -1026,15 +1029,15 @@ def _evaluate_per_expert_option(
     p_true = np.asarray(w_res[1], dtype=float)
     kind = u.expert_kind if u.expert_kind in ("down", "gate_up") else ("down" if u.uid.endswith(".down") else "gate_up")
 
-    # Unclamped per-expert width window: Dirichlet smoothing + beta=0.5 protect cold experts;
-    # allow_lowbit=False still strictly enforces the 3.0 bpw floor.
+    # Unclamped per-expert width window: Dirichlet smoothing + beta=0.5 protect cold experts.
+    # FITQ 2.0-dev always unlocks the full fq0p5..plain8 ladder; FITQ 1.0 keeps max_bits=6.0 and allow_lowbit clamp.
     is_20 = fmt == "2.0-dev"
     w_bits = WIDTH_BITS_20 if is_20 else WIDTH_BITS
     w_mse = WIDTH_MSE_20 if is_20 else WIDTH_MSE
     pe_cands_all = _PEREXPERT_CAND_WIDTHS_20 if is_20 else _PEREXPERT_CAND_WIDTHS
-    floor_bits = (0.5 if is_20 else 2.0) if allow_lowbit else 3.0
+    floor_bits = 0.5 if is_20 else (2.0 if allow_lowbit else 3.0)
     min_bits = floor_bits
-    max_bits = 6.0
+    max_bits = 8.0 if is_20 else 6.0
     cands = [
         w for w in pe_cands_all
         if min_bits - 1e-9 <= w_bits[w] <= max_bits + 1e-9
@@ -1301,14 +1304,11 @@ def _resolve_targeting_budget_20(
             target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
             target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
 
-    def _allowed_map(cap: int, fr: int, efr: int, *, min_3bit_fallback: dict | None = None) -> dict[str, tuple[str, ...]]:
-        out = {
+    def _allowed_map(cap: int, fr: int, efr: int) -> dict[str, tuple[str, ...]]:
+        return {
             u.uid: allowed_fn(u, is_moe, prefer_speed, cap, n_layers=n_layers, alloc=alloc, floor_relax=fr, end_floor_relax=efr)
             for u in solve_units
         }
-        if min_3bit_fallback is not None:
-            return {u.uid: tuple(w for w in out[u.uid] if WIDTH_BITS_20[w] >= 3.0 - 1e-9) or min_3bit_fallback[u.uid] for u in solve_units}
-        return out
 
     floor_relax = end_floor_relax = cap_level = 0
     max_mid_before_end = 2 if is_moe else 1
@@ -1324,28 +1324,9 @@ def _resolve_targeting_budget_20(
             break
     while cap_level < 1 and sum(u.storage_bytes(_allowed_map(cap_level, floor_relax, end_floor_relax)[u.uid][-1]) for u in solve_units) < target_solve_bytes - 1e-6:
         cap_level += 1
+    # FITQ 2.0-dev always unlocks the full fq0p5..plain8 ladder (allow_lowbit clamp is frozen FITQ 1.0 only).
+    _ = allow_lowbit
     allowed = _allowed_map(cap_level, floor_relax, end_floor_relax)
-    if not allow_lowbit:
-        al_no_lb = _allowed_map(cap_level, floor_relax, end_floor_relax, min_3bit_fallback=allowed)
-        if sum(u.storage_bytes(al_no_lb[u.uid][0]) for u in solve_units) <= target_solve_bytes + 1e-6:
-            allowed = al_no_lb
-        else:
-            fr_try, efr_try = floor_relax, end_floor_relax
-            max_end_3bit = next(
-                (i for i, w in enumerate(_END_LAYER_SOFT_FLOOR_LADDER_20) if WIDTH_BITS_20[w] <= 3.0 + 1e-9),
-                len(_END_LAYER_SOFT_FLOOR_LADDER_20) - 1,
-            )
-            while True:
-                al_relaxed = _allowed_map(cap_level, fr_try, efr_try, min_3bit_fallback=allowed)
-                if sum(u.storage_bytes(al_relaxed[u.uid][0]) for u in solve_units) <= target_solve_bytes + 1e-6:
-                    floor_relax, end_floor_relax, allowed = fr_try, efr_try, al_relaxed
-                    break
-                if fr_try < max_mid_before_end:
-                    fr_try += 1
-                elif efr_try < max_end_3bit:
-                    efr_try += 1
-                else:
-                    break
 
     return {
         "target_bpw": target_bpw, "target_solve_bytes": target_solve_bytes, "strict_cap": strict_cap,
@@ -1669,7 +1650,9 @@ def generate(
             return proxy_q(u, w)
 
         eff_pe_allow_lowbit = bool(
-            allow_lowbit or any(_width_bits(w) < 3.0 - 1e-9 for u in solve_units if u.is_expert for w in allowed[u.uid])
+            is_20
+            or allow_lowbit
+            or any(_width_bits(w) < 3.0 - 1e-9 for u in solve_units if u.is_expert for w in allowed[u.uid])
         )
         if use_per_expert and per_expert_global and route_counts is not None and n_experts > 1:
             from fitq.budget.global_alloc import expert_kind_of_unit, solve_global_per_expert
@@ -1924,7 +1907,7 @@ def generate(
     }
     role_summary = {r: dict(sorted(cnt.items())) for r, cnt in sorted(role_widths.items())}
 
-    needs_lowbit = bool(lowbit_params > LOWBIT_GATE_WEIGHTS)
+    needs_lowbit = False if is_20 else bool(lowbit_params > LOWBIT_GATE_WEIGHTS)
     loop_passes = info.get("loop_passes") or {}
 
     width_map = {"format": WIDTHMAP_FORMAT, "allocation_source": alloc_source, "groups": dict(sorted(groups.items()))}

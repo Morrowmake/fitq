@@ -617,14 +617,17 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
     w_l0_dead = g320.get("model.layers.0.mlp.experts.15.down", g320.get("model.layers.0.mlp.experts.down"))
     assert automap.WIDTH_BITS_20[w_l3_hot] > automap.WIDTH_BITS_20[w_l0_dead]
 
-    # allow_lowbit=False enforces >= 3.0 bpw across all experts on 2.0-dev
+    # On FITQ 2.0-dev, allow_lowbit=False is ignored (full fq0p5..plain8 ladder always unlocked; identical to True)
     res_nolb = automap.generate(
         mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir,
         per_expert=True, allow_lowbit=False, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
-    for k, w in res_nolb["width_map"]["groups"].items():
-        if ".experts." in k:
-            assert automap.WIDTH_BITS_20[w] >= 3.0 - 1e-9, f"{k} got {w} < 3.0 under allow_lowbit=False"
+    res_lb = automap.generate(
+        mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir,
+        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+    )
+    assert res_nolb["width_map"] == res_lb["width_map"]
+    assert res_nolb["summary"]["needs_lowbit"] is False
 
 
 def test_depth_rebalance_inverts_early_bias_and_keeps_dense_untouched(tmp_path: Path):

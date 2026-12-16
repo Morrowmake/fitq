@@ -1210,7 +1210,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             pass
     if has_split_groups:
         conv_argv.append("--allow-split-groups")
-    if a.allow_lowbit or needs_lowbit or (fitq_fmt == "2.0-dev" and float(sizing.get("target_bpw") or 4.0) < 3.0):
+    if a.allow_lowbit or needs_lowbit or fitq_fmt == "2.0-dev":
         conv_argv.append("--allow-lowbit")
     if opts.get("single_node"):
         conv_argv.append("--single-node")
@@ -1539,7 +1539,7 @@ def _run_plan_map_stage(
             alloc="sensitivity",
             sensitivity_dir=Path(cfg["sensitivity_dir"]),
             per_expert=cfg.get("per_expert"),
-            allow_lowbit=bool(cfg.get("allow_lowbit", False)),
+            allow_lowbit=(True if pm_fmt == "2.0-dev" else bool(cfg.get("allow_lowbit", False))),
         )
         if pm_fmt != "1.0":
             am_kw["fmt"] = pm_fmt
@@ -1586,12 +1586,13 @@ def _run_plan_map_stage(
                     raise automap.AutoMapError(f"low-bit dense verification failed with exit code {v_rc}")
                 gen = automap.generate(model_p, **am_kw)
         s = gen["summary"]
-        enforce_lowbit_gate(
-            bool(s.get("needs_lowbit")),
-            int(s.get("lowbit_params", 0)),
-            bool(cfg.get("allow_lowbit", False)),
-            error_cls=automap.AutoMapError,
-        )
+        if pm_fmt == "1.0":
+            enforce_lowbit_gate(
+                bool(s.get("needs_lowbit")),
+                int(s.get("lowbit_params", 0)),
+                bool(cfg.get("allow_lowbit", False)),
+                error_cls=automap.AutoMapError,
+            )
         automap.write_width_map(gen["width_map"], Path(cfg["out_map"]))
         result_rec = {
             "head_width": str(s.get("head_width") or rules.HEAD_FAST_DEFAULT),

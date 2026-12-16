@@ -463,6 +463,7 @@ def build_automap_kwargs(
     per_expert: bool | None = None, allow_lowbit: bool | None = None,
 ) -> dict[str, Any]:
     """Build canonical keyword arguments for ``automap.generate(...)`` from normalized targeting ``opts``."""
+    eff_fmt = str(opts.get("fmt") or "1.0")
     kw: dict[str, Any] = {
         "bpw": opts["bpw"] if bpw is None else bpw,
         "target_gb": opts["target_gb"], "vram_gib": opts["vram_gib"], "cards": opts["cards"],
@@ -475,7 +476,11 @@ def build_automap_kwargs(
         "rot_in_sharded_max": opts.get("rot_in_sharded_max", 128),
         "sensitivity_dir": opts["sensitivity"] if sensitivity_dir is None else sensitivity_dir,
         "model_settings": opts["model_settings"], "quality": opts["quality"],
-        "allow_lowbit": bool(opts.get("allow_lowbit", False)) if allow_lowbit is None else bool(allow_lowbit),
+        "allow_lowbit": (
+            True
+            if eff_fmt == "2.0-dev"
+            else (bool(opts.get("allow_lowbit", False)) if allow_lowbit is None else bool(allow_lowbit))
+        ),
     }
     if uniform_bits is not None:
         kw["uniform_bits"] = uniform_bits

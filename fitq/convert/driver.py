@@ -405,7 +405,7 @@ def main(argv=None):
     nlow = lowbit_weights(arch.ck, choice, role_choice, width_choice,
                           ends={"mtp": mtp_choice, "mtp_experts": mtp_choice, "mtp_fc": mtp_choice, "head": head_choice,
                                 "table": a.table_choice, "embedding": a.embedding_choice})
-    if nlow > LOWBIT_GATE_WEIGHTS and not a.allow_lowbit:
+    if a.format != "2.0-dev" and nlow > LOWBIT_GATE_WEIGHTS and not a.allow_lowbit:
         raise SystemExit(f"{nlow / 1e9:.2f}e9 weights at 2 / 2.5 bits exceeds safety limit {LOWBIT_GATE_WEIGHTS:.0e}; "
                          f"pass --allow-lowbit to override")
     if nlow:

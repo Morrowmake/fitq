@@ -307,6 +307,7 @@ def test_lm_head_fast_vs_sensitivity_and_quantize_flag(tmp_path, capsys):
     assert "lm_head" not in g_t6["width_map"]["groups"]
 
     assert quantize.main([
+        "--format", "1.0",
         "--model", str(mdir), "--out", str(tmp_path / "out_t6"), "--text", str(calib),
         "--target-gb", str(tgb), "--alloc", "sensitivity", "--sensitivity", str(sens_t6), "--dry-run",
     ]) == 0
@@ -322,6 +323,7 @@ def test_lm_head_fast_vs_sensitivity_and_quantize_flag(tmp_path, capsys):
     g_p8 = automap.generate(mdir, target_gb=tgb, alloc="sensitivity", sensitivity_dir=sens_p8)
     assert g_p8["summary"]["head_width"] == "plain8"
     assert quantize.main([
+        "--format", "1.0",
         "--model", str(mdir), "--out", str(tmp_path / "out_p8"), "--text", str(calib),
         "--target-gb", str(tgb), "--alloc", "sensitivity", "--sensitivity", str(sens_p8), "--dry-run",
     ]) == 0
@@ -791,18 +793,26 @@ def test_plan_allow_lowbit_matches_quantize_default(tmp_path: Path):
             }
     (sdir / "sensitivity.json").write_text(json.dumps({"units": units}), encoding="utf-8")
 
-    # Default fitq plan (no --allow-lowbit): zero 2/2.5-bit weights at 4.5 bpw
+    # Default FITQ 1.0 fitq plan (no --allow-lowbit): zero 2/2.5-bit weights at 4.5 bpw
     a_def = fitq_plan.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
+        "--format", "1.0", "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
     ])
     p_def = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_def))
     assert p_def["summary"]["lowbit_params"] == 0
     assert "t2" not in p_def["summary"]["code_shares"]
     assert "t2p5" not in p_def["summary"]["code_shares"]
 
-    # Explicit --allow-lowbit: unlocks 2/2.5-bit on ultra-cold layers
+    # Explicit --allow-lowbit on FITQ 1.0: unlocks 2/2.5-bit on ultra-cold layers
     a_lb = fitq_plan.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir), "--allow-lowbit",
+        "--format", "1.0", "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir), "--allow-lowbit",
     ])
     p_lb = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_lb))
     assert p_lb["summary"]["lowbit_params"] > 0
+
+    # FITQ 2.0-dev fitq plan (default): always unlocks full ladder without --allow-lowbit
+    a_20 = fitq_plan.parser().parse_args([
+        "--format", "2.0-dev", "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
+    ])
+    p_20 = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_20))
+    assert p_20["summary"]["lowbit_params"] > 0
+    assert p_20["summary"]["needs_lowbit"] is False
