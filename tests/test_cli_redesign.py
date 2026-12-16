@@ -197,7 +197,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Default preset = balanced: 2-sided H_out, lighter sensitivity (--max-rows 16), starts=1, no 16x8K, no --effort 2x
+    # Default preset = balanced on 2.0-dev Dense: 2-sided H_out, floorless 0-sens allocation, starts=1, no 16x8K, no --effort 2x
     p_bal = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
@@ -206,8 +206,8 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert p_bal["starts"] == 1
     assert p_bal["effort"] is None
     st_bal = {s["name"]: s for s in p_bal["stages"]}
-    assert "sensitivity" in st_bal and "plan_map" in st_bal and "hout" in st_bal and "convert" in st_bal and "verify" in st_bal
-    assert "--max-rows" in st_bal["sensitivity"]["argv"] and "16" in st_bal["sensitivity"]["argv"]
+    assert "sensitivity" not in st_bal and "plan_map" not in st_bal
+    assert "hout" in st_bal and "convert" in st_bal and "verify" in st_bal
     assert "--effort" not in st_bal["convert"]["argv"]
     assert "--shard-gb" not in st_bal["convert"]["argv"]  # small model <= 8 GiB -> single file
 

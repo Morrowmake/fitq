@@ -39,7 +39,7 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 ### Options Cheatsheet (Translate to Plain English & Share ONLY When Relevant)
 
 - **Presets (`--preset balanced|max|fast`, all `starts=1` by default):**
-  - `balanced` *(default)*: great everyday quality-vs-speed trade-off (2-sided rounding; fast routing-aware pass on MoE `>= 1.75 bpw`, light sensitivity on Dense or MoE `< 1.75 bpw`).
+  - `balanced` *(default)*: great everyday quality-vs-speed trade-off (2-sided rounding; fast routing-aware pass on MoE `>= 1.75 bpw`, floorless smooth depth-curved allocation on Dense with `0 min` sensitivity, or light sensitivity on MoE `< 1.75 bpw`).
   - `max`: flagship quality — deepest layer analysis + long-context calibration + 2-sided rounding.
   - `fast`: quickest turnaround — skips the heavy output-sensitivity pass and uses fast search beams.
 - **Image support (Vision models only):** `--vision int8` *(default — half the size, near-zero quality loss)*, `exact` *(untouched)*, or `omit` *(drop images for text-only use)*.

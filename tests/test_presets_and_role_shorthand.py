@@ -657,3 +657,37 @@ def test_lm_head_consistent_pricing_bpw_vs_size_20_dev(tmp_path: Path):
     )
     g10 = automap.generate(mdir, bpw=2.5, fmt="1.0", alloc="sensitivity", sensitivity_dir=sdir10, allow_lowbit=True)
     assert g10["summary"]["head_width"] == "plain8"
+
+
+def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: Path):
+    """FITQ 2.0-dev Dense alloc='fast' (used by fast & balanced) drops legacy fq3p5 floors and uses
+    monotonic exp(0.6*(d-0.5)) depth weighting so 2.00 bpw never starves middle MLPs to fq0p5."""
+    mdir = _make_stub_dense(tmp_path / "dense_8l", n_layers=8, hidden=512, inter=2048)
+    cdir = _make_prebuilt_calib(tmp_path / "calib_d8")
+    out = tmp_path / "out_d8"
+
+    g20 = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast", allow_lowbit=True)
+    wmap = g20["width_map"]["groups"]
+    wbits = automap.WIDTH_BITS_20
+    mlp_bits = [wbits[wmap[f"model.layers.{l}.mlp.gate_proj"]] for l in range(8)]
+    attn_bits = [wbits[wmap[f"model.layers.{l}.self_attn.q_proj"]] for l in range(8)]
+    # No legacy 3.5-bit hard-lock on L0/L_last MLPs starving middle MLPs below 1.5 bits
+    assert min(mlp_bits) >= 1.5, f"middle MLP starved: {mlp_bits}"
+    assert mlp_bits[-1] >= mlp_bits[0], f"expected monotonic deeper >= L0 MLP, got {mlp_bits}"
+    assert max(attn_bits) <= 3.5 and min(attn_bits) >= 2.0
+
+    # Dense --preset balanced on 2.0-dev skips sensitivity (0 min sens + 2-sided H_out); --preset max keeps sens
+    p_bal = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "2.0", "--preset", "balanced", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    s_bal = [s["name"] for s in p_bal["stages"]]
+    assert s_bal == ["hout", "convert", "verify"]
+    conv_bal = next(s["argv"] for s in p_bal["stages"] if s["name"] == "convert")
+    assert conv_bal[conv_bal.index("--rounding") + 1] == "twosided"
+    assert "--effort" not in conv_bal
+
+    p_max = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "2.0", "--preset", "max", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    s_max = [s["name"] for s in p_max["stages"]]
+    assert s_max == ["sensitivity", "plan_map", "hout", "convert", "verify"]

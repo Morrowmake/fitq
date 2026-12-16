@@ -846,9 +846,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
         has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
     )
+    uses_floorless_dense_balanced = (fitq_fmt == "2.0-dev" and (not is_moe) and preset == "balanced")
     runs_auto_sensitivity = (
         preset in ("max", "balanced") and opts["sensitivity"] is None and a.width_map is None
         and opts["bits"] is None and not all_roles_pinned and not uses_smart_moe
+        and not uses_floorless_dense_balanced
     )
     if per_expert_opt is True and opts["sensitivity"] is None and not runs_auto_sensitivity and not uses_smart_moe:
         raise QuantizeError(
@@ -1355,7 +1357,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if not opts["quality_explicit"]:
         if fitq_fmt == "2.0-dev":
             print(
-                f"[fitq convert] preset={preset} (default — 2-sided H_out, lighter sensitivity, starts={starts}; "
+                f"[fitq convert] preset={preset} (default — 2-sided H_out, floorless/smart allocation, starts={starts}; "
                 "pass --preset max for flagship quality or --preset fast for quickest turnaround)",
                 file=sys.stderr,
                 flush=True,

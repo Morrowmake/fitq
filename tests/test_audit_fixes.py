@@ -1854,7 +1854,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
         assert doc["quality"] == "standard"
         assert doc["effort"] is None
         snames = [s["name"] for s in doc["stages"]]
-        assert snames == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
+        assert snames == ["ingest", "hout", "convert", "verify"]
         conv = next(s["argv"] for s in doc["stages"] if s["name"] == "convert")
         assert conv[conv.index("--rounding") + 1] == "twosided"
 

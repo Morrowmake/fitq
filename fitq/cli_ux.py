@@ -82,7 +82,7 @@ def normalize_preset_and_quality(
 ) -> tuple[str, str, bool]:
     """Resolve ``(--preset, --quality)`` -> ``(preset_label, automap_quality, is_explicit)``.
 
-    - ``balanced`` (default): 2-sided H_out, Smart MoE (0-sens 1-pass route+energy) on MoE >= 1.75 bpw or lighter sensitivity (16 rows), starts=1.
+    - ``balanced`` (default): 2-sided H_out, Smart MoE on MoE >= 1.75 bpw, floorless depth-curved allocation on Dense (0-sens), or lighter 16-row sensitivity on MoE < 1.75 bpw; starts=1.
     - ``max``: full sensitivity (32 rows), 2-sided H_out, 16x8K long-context pass, starts=1.
     - ``fast``: 1-sided H_in only, Knee_Safe beams on 2.0-dev, Smart MoE on MoE, skips H_out and full sensitivity, starts=1.
     - Legacy ``--quality standard``: 2-sided H_out, skips sensitivity, starts=1 (exact backward compat).

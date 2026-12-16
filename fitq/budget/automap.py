@@ -1152,11 +1152,9 @@ def _allowed_for_unit_20(
         return _HEAD_SENSITIVITY_ALLOWED_20 if alloc == "sensitivity" else ("8",)
     max_w = "fq6" if (is_moe and prefer_speed and u.role in ("attn", "linear_attn", "shared") and cap_level == 0) else "8"
     hi_idx = WIDTH_ORDER_20.index(max_w)
-    if alloc == "fast":
-        if is_moe and u.role in ("attn", "linear_attn", "shared"):
+    if alloc == "fast" and is_moe:
+        if u.role in ("attn", "linear_attn", "shared"):
             role_floor = _MOE_ATTN_SHARED_FLOOR_LADDER_20[min(max(0, floor_relax), len(_MOE_ATTN_SHARED_FLOOR_LADDER_20) - 1)]
-        elif (not is_moe) and u.role in ("attn", "linear_attn"):
-            role_floor = _DENSE_ATTN_FLOOR_LADDER_20[min(max(0, floor_relax), len(_DENSE_ATTN_FLOOR_LADDER_20) - 1)]
         else:
             role_floor = "fq0p5"
         if n_layers >= 2 and u.layer in (0, n_layers - 1):
@@ -1614,6 +1612,10 @@ def generate(
         def proxy_q(u: AllocUnit, w: str) -> float:
             if smart_depth_prior is not None and u.is_expert:
                 return smart_depth_prior[int(u.layer)] * (float(u.numel) ** 0.35) * w_mse[w]
+            if is_20 and (not is_moe) and u.layer >= 0 and n_layers > 1:
+                dm_dense = math.exp(0.6 * (float(u.layer) / float(n_layers - 1) - 0.5))
+                imp = ROLE_IMPORTANCE_DENSE.get(u.role, 1.0) * dm_dense * float(u.passes)
+                return imp * (float(u.numel) ** 0.35) * w_mse[w]
             return u.importance * (float(u.numel) ** 0.35) * w_mse[w]
 
         sens_calib_scale = 1.0
