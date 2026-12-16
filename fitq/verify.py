@@ -450,7 +450,10 @@ def verify_target(
                                         cpad = 32 * W_c - n_st * cc_e.pm.kS_c
                                         if cpad and int(np.count_nonzero(arr_u4[:, nf_e * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))):
                                             t_errors.append(f"tensor {name!r}: non-zero coarse pad bits in packedrow tail piece (SPEC §5.6)")
-                                        if cc_e.pm.f_bits == 1 and (n_st % 8) != 0:
+                                        if cc_e.pm.f_bits == 3 and (n_st % 8 == 4):
+                                            if int(np.count_nonzero((arr_u4[:, -2] | arr_u4[:, -1]) & np.uint32(0xC0C0C0C0))):
+                                                t_errors.append(f"tensor {name!r}: non-zero fine pad bits in packedrow tail piece")
+                                        elif cc_e.pm.f_bits == 1 and (n_st % 8) != 0:
                                             rem_f = n_st % 8
                                             fpad_byte = (~((1 << rem_f) - 1)) & 0xFF
                                             fpad_mask = np.uint32(fpad_byte * 0x01010101)
