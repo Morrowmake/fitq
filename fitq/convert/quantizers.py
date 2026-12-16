@@ -126,7 +126,8 @@ class Plain8Quantizer(Quantizer):
         Hf = H.to(device=W.device, dtype=torch.float32)
         Hf = (Hf + Hf.T).mul_(0.5)
         q = self._u8.to(device=W.device, dtype=torch.float32) - self.z
-        qH = q @ Hf
+        from fitq.convert.dense_row_shard import mm_row_invariant
+        qH = mm_row_invariant(q, Hf)
         M_h = int(W.shape[0])
         sub = 1024
         if M_h <= sub:

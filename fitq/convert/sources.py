@@ -553,6 +553,27 @@ class HoutSource:
             return set()
         return set(d.keys()) if isinstance(d, dict) else set()
 
+    def layer_dense_shapes(self, l: int) -> dict[str, tuple[int, ...]]:
+        """Verify ``layer{l:03d}.pt`` SHA-256 and return logical ``H_out`` shapes without unpacking triu tensors."""
+        d = self._load_raw_layer(l)
+        if not self.legacy:
+            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY
+            dense = d.get("dense", {})
+            if not isinstance(dense, dict):
+                return {}
+            triu = d.get(HOUT_DENSE_TRIU_KEY)
+            out: dict[str, tuple[int, ...]] = {}
+            for k, t in dense.items():
+                if isinstance(triu, dict) and k in triu:
+                    dim = int(triu[k])
+                    out[k] = (dim, dim)
+                elif isinstance(t, torch.Tensor):
+                    out[k] = tuple(int(s) for s in t.shape)
+            return out
+        if "Rg" in d or "Rd" in d:
+            return {}
+        return {k: tuple(int(s) for s in t.shape) for k, t in d.items() if isinstance(t, torch.Tensor)} if isinstance(d, dict) else {}
+
     def layer_dense_subset(self, l: int, names) -> dict[str, torch.Tensor]:
         """Load and unpack ONLY the requested dense linear ``H_out`` matrices for layer ``l`` (0-bit exact)."""
         want = set(names)

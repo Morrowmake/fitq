@@ -1008,13 +1008,18 @@ def main(argv=None):
     def enc_total(name: str) -> dict:
         return _enc_total_impl(work, name, log=log)
 
+    def _dense_shard_n_gpus() -> int:
+        if not a.expert_workers:
+            return 1
+        return max(2, int(a.capture_shards or 1), len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
+
     def _post_dense_shards(layer, l: int, pfx: str, hres: dict, hd, c, store, *, only: set | None = None, stage: int = 0):
         return _post_dense_shards_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only,
-                                       stage=stage, hsrc=hsrc)
+                                       stage=stage, hsrc=hsrc, n_gpus=_dense_shard_n_gpus())
 
     def _dense_stage_sharded(layer, l: int, pfx: str, hres: dict, hd, c, store, *, only: set | None = None, stage: int = 0):
         return _dense_stage_sharded_impl(layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only,
-                                         stage=stage, hsrc=hsrc)
+                                         stage=stage, hsrc=hsrc, n_gpus=_dense_shard_n_gpus())
 
     def dense_part(layer, l: int, hres: dict, hd, c, *, store=None) -> dict:
         """The dense linears of decoder layer l rounded: the part 'dense' (quantise_layer; --pipeline: a dense task in
@@ -1320,7 +1325,8 @@ def main(argv=None):
 
     dense_cross_pipe = bool(
         a.expert_workers and a.mode == "streamed" and not arch.moe
-        and not up_on and not layer_diag_on and not looped and not a.record_to and len(todo) >= 2
+        and not up_on and not layer_diag_on and not looped and not a.record_to
+        and len(todo) >= _dense_shard_n_gpus()
     )
     _est_layer_raw_b = estimate_layer_raw_bytes(arch, min(todo)) if todo else 0
     _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0

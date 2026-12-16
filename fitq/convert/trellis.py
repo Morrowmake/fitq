@@ -273,12 +273,13 @@ class _TileTrellisQuantizer(Quantizer):
             )
         )
         dQH = torch.empty_like(Q_in32) if need_ho else None
+        from fitq.convert.dense_row_shard import mm_row_invariant
         for r0 in range(0, M, row_chunk):
             r1 = min(r0 + row_chunk, M)
             rc = r1 - r0
             W32 = W[r0:r1].to(device=dev, dtype=torch.float32)
             Q32 = Q_in32[r0:r1]
-            QH32 = Q32 @ H32
+            QH32 = mm_row_invariant(Q32, H32)
             if rc <= sub_chunk:
                 QH64 = QH32.double()
                 num = (QH64 * W32.double()).sum(dim=1)
@@ -338,39 +339,54 @@ class _TileTrellisQuantizer(Quantizer):
             if Ho32.ndim == 2:
                 Ho32 = (Ho32 + Ho32.T).mul_(0.5)
                 Ho_Dsum = Ho32 @ D_sum
-            else:
-                nb_o, bs_o, _ = Ho32.shape
-                Ho32 = (Ho32 + Ho32.mT).mul_(0.5)
-                Ho_Dsum = torch.bmm(Ho32, D_sum.reshape(nb_o, bs_o, -1)).reshape(M, -1)
-            del D_sum
-            acc = torch.zeros((), dtype=torch.float64, device=dev)
-            abs_acc = torch.zeros((), dtype=torch.float64, device=dev)
-            for r0 in range(0, M, sub_chunk):
-                r1 = min(r0 + sub_chunk, M)
-                prod64 = Ho_Dsum[r0:r1].double() * dQH[r0:r1].double()
-                acc.add_(prod64.sum())
-                abs_acc.add_(prod64.abs().sum())
-            del Ho_Dsum, dQH
-            delta_2s, abs_2s = torch.stack([acc, abs_acc]).tolist()
-            if delta_2s == delta_2s and abs_2s > 0.0 and abs(delta_2s) <= 1e-5 * abs_2s:
-                # Near-tie safety fallback: evaluate exact separate quadratic forms.
-                D_old = Q_in32 - Wf
-                D_new = Q_out - Wf
-                if Ho32.ndim == 2:
+                del D_sum
+                acc = torch.zeros((), dtype=torch.float64, device=dev)
+                abs_acc = torch.zeros((), dtype=torch.float64, device=dev)
+                for r0 in range(0, M, sub_chunk):
+                    r1 = min(r0 + sub_chunk, M)
+                    prod64 = Ho_Dsum[r0:r1].double() * dQH[r0:r1].double()
+                    acc.add_(prod64.sum())
+                    abs_acc.add_(prod64.abs().sum())
+                del Ho_Dsum, dQH
+                delta_2s, abs_2s = torch.stack([acc, abs_acc]).tolist()
+                if delta_2s == delta_2s and abs_2s > 0.0 and abs(delta_2s) <= 1e-5 * abs_2s:
+                    # Near-tie safety fallback: evaluate exact separate quadratic forms.
+                    D_old = Q_in32 - Wf
+                    D_new = Q_out - Wf
                     e_old = float(((Ho32 @ D_old).double() * (D_old @ H32).double()).sum().item())
                     e_new = float(((Ho32 @ D_new).double() * (D_new @ H32).double()).sum().item())
+                    keep_refit = bool(e_new < e_old and e_new == e_new)
                 else:
-                    nb_o, bs_o, _ = Ho32.shape
-                    hd_old = torch.bmm(Ho32, D_old.reshape(nb_o, bs_o, -1)).reshape(M, -1)
-                    hd_new = torch.bmm(Ho32, D_new.reshape(nb_o, bs_o, -1)).reshape(M, -1)
-                    e_old = float((hd_old.double() * (D_old @ H32).double()).sum().item())
-                    e_new = float((hd_new.double() * (D_new @ H32).double()).sum().item())
-                keep_refit = bool(e_new < e_old and e_new == e_new)
+                    keep_refit = bool(delta_2s < 0.0 and delta_2s == delta_2s)
+                if not keep_refit:
+                    s_new = s_old
+                    Q_out = Q_in32
             else:
-                keep_refit = bool(delta_2s < 0.0 and delta_2s == delta_2s)
-            if not keep_refit:
-                s_new = s_old
-                Q_out = Q_in32
+                # 3D block-diagonal H_out [nb_o, bs_o, bs_o]: blocks are decoupled, so guard per block
+                # (strictly non-worsening per block AND 0-bit invariant under block row-sharding).
+                nb_o, bs_o, _ = Ho32.shape
+                Ho32 = (Ho32 + Ho32.mT).mul_(0.5)
+                Ho_Dsum = torch.bmm(Ho32, D_sum.reshape(nb_o, bs_o, -1))
+                del D_sum
+                prod64 = Ho_Dsum.double() * dQH.reshape(nb_o, bs_o, -1).double()
+                delta_b = prod64.sum(dim=(1, 2))
+                abs_b = prod64.abs().sum(dim=(1, 2))
+                del Ho_Dsum, dQH, prod64
+                near_tie = (delta_b == delta_b) & (abs_b > 0.0) & (delta_b.abs() <= 1e-5 * abs_b)
+                keep_b = (delta_b < 0.0) & (delta_b == delta_b)
+                if bool(near_tie.any()):
+                    tie_idx = near_tie.nonzero(as_tuple=False).reshape(-1).tolist()
+                    for bi in tie_idx:
+                        r0_b, r1_b = bi * bs_o, (bi + 1) * bs_o
+                        d_old_b = Q_in32[r0_b:r1_b] - Wf[r0_b:r1_b]
+                        d_new_b = Q_out[r0_b:r1_b] - Wf[r0_b:r1_b]
+                        e_old = float(((Ho32[bi] @ d_old_b).double() * mm_row_invariant(d_old_b, H32).double()).sum().item())
+                        e_new = float(((Ho32[bi] @ d_new_b).double() * mm_row_invariant(d_new_b, H32).double()).sum().item())
+                        keep_b[bi] = bool(e_new < e_old and e_new == e_new)
+                if not bool(keep_b.all()):
+                    keep_rows = keep_b.repeat_interleave(bs_o)
+                    s_new = torch.where(keep_rows, s_new, s_old)
+                    Q_out = torch.where(keep_rows[:, None], Q_out, Q_in32)
 
         s_shaped = s_new.reshape(s_src.shape)
         if s_init is None:

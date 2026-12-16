@@ -833,7 +833,8 @@ def _ldlq_steps(
                 if E1 is not None:
                     E1[:, j:j + d] = e
         if i2 < n_in:
-            W_work[:, i2:] -= E1 @ U[i1:i2, i2:]
+            from fitq.convert.dense_row_shard import sub_mm_row_invariant
+            sub_mm_row_invariant(W_work[:, i2:], E1, U[i1:i2, i2:])
     del W_work, U, Ubinv
     if W_ref is not None:
         Q = refit_fn(W_ref, H, Q)

@@ -21,6 +21,7 @@ import torch
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.cli_args import _mtp_ctx
 from fitq.convert.dense_io import BoundedLayerPrefetcher
+from fitq.convert.dense_row_shard import validate_loaded_dense_part
 from fitq.convert.moe_pipe import AsyncPartSaver
 from fitq.convert.enc import pmvit
 from fitq.convert.layer import (
@@ -313,16 +314,79 @@ def _save_leader_file(lp: Path, H: torch.Tensor, up_dict: dict | None) -> None:
     atomic_torch_save(lobj, lp)
 
 
+def _task_row_slices(mt: dict) -> dict[str, tuple[int, int]] | None:
+    rr = mt.get("row_range")
+    if rr is None:
+        return None
+    names = mt.get("names") or ()
+    if len(names) != 1:
+        raise ValueError(f"dense row-shard {mt.get('tag')}: expected exactly 1 linear name, got {list(names)}")
+    return {names[0]: (int(rr[0]), int(rr[1]))}
+
+
+def _copy_task_meta(t: dict, *, hout_file: str | None) -> dict:
+    out = {
+        "tag": t["tag"], "names": list(t["names"]), "leaders": list(t["leaders"]),
+        "numel": int(t["numel"]), "two": bool(t["two"]), "hout_file": hout_file,
+    }
+    for k in ("row_range", "full_rows", "slice_idx", "num_slices", "hout_blk"):
+        if k in t:
+            out[k] = t[k]
+    return out
+
+
+def _load_or_build_dense_plan(
+    layer, l: int, pfx: str, hres: dict, hd, c, store, *, sig: str, log: Callable[[str], None],
+    only: set | None = None, stage: int = 0, hsrc=None, n_gpus: int = 1,
+    min_row_shard_rows: int | None = None,
+) -> dict:
+    """Return a resume-stable dense task plan for layer ``l`` (persists row-shard plans in ``store.dir``)."""
+    plan_p = (store.dir / f"d{stage:02d}_plan.json") if store is not None else None
+    if plan_p is not None and plan_p.is_file():
+        try:
+            saved = json.loads(plan_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise ValueError(f"corrupt dense shard plan {plan_p}: {e}") from e
+        if saved.get("sig") == sig and int(saved.get("layer", -1)) == int(l) and int(saved.get("stage", -1)) == int(stage):
+            return {
+                "tasks": list(saved["tasks"]),
+                "order": list(saved["order"]),
+                "pstats_exact": dict(saved.get("pstats_exact") or {}),
+                "expected_slices": dict(saved.get("expected_slices") or {}),
+            }
+    hd_plan = (
+        hsrc.layer_dense_shapes(l)
+        if (hsrc is not None and isinstance(hd, set) and hasattr(hsrc, "layer_dense_shapes"))
+        else (hd or None)
+    )
+    plan = plan_dense_tasks(
+        layer, l, pfx, f"L{l}", hres, hd_plan, c, log, only=only, stage=stage,
+        n_gpus=n_gpus, min_row_shard_rows=min_row_shard_rows,
+    )
+    if plan_p is not None and any(t.get("row_range") is not None for t in plan["tasks"]):
+        atomic_write_json(plan_p, {
+            "sig": sig, "layer": int(l), "stage": int(stage),
+            "order": list(plan["order"]), "pstats_exact": plan["pstats_exact"],
+            "expected_slices": dict(plan.get("expected_slices") or {}),
+            "tasks": list(plan["tasks"]),
+        })
+    return plan
+
+
 def post_dense_shards(
     layer, l: int, pfx: str, hres: dict, hd, c, store, *, capd: Path, sig: str, log: Callable[[str], None],
-    only: set | None = None, stage: int = 0, hsrc=None,
+    only: set | None = None, stage: int = 0, hsrc=None, n_gpus: int = 1,
+    min_row_shard_rows: int | None = None,
 ) -> tuple[dict, dict, dict, Path, list]:
     """Plan and atomically write per-leader / per-task dense shard inputs + manifest for layer ``l``.
 
     Packs symmetric ``H_in`` leader matrices with ``pack_sym_triu`` (~50% smaller, 0-bit exact) in parallel,
     and references non-legacy ``hsrc`` ``layer{l:03d}.pt`` directly (zero duplicate ``H_out`` disk writes).
     """
-    plan = plan_dense_tasks(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only, stage=stage)
+    plan = _load_or_build_dense_plan(
+        layer, l, pfx, hres, hd, c, store, sig=sig, log=log, only=only, stage=stage,
+        hsrc=hsrc, n_gpus=n_gpus, min_row_shard_rows=min_row_shard_rows,
+    )
     tasks = plan["tasks"]
     dcap = capd / f"L{l:03d}.dshards"
     dcap.mkdir(parents=True, exist_ok=True)
@@ -343,18 +407,22 @@ def post_dense_shards(
                 to_write_leaders.append((lp, hres["H"][ld], up_d))
             leader_files[ld] = lf
         to_write_hout: list[tuple[Path, dict]] = []
+        shared_hout_files: dict[tuple[str, ...], str] = {}
         for t in tasks:
             hf = None
             if t["two"] and not use_direct_hout and not (store.dir / f"{t['tag']}.pt").exists():
-                hf = f"{t['tag']}_hout.pt"
-                hp = dcap / hf
-                if not hp.exists():
-                    hout_d = {n: hd[n] for n in t["names"] if isinstance(hd, dict) and n in hd}
-                    to_write_hout.append((hp, hout_d))
-            man_tasks.append({
-                "tag": t["tag"], "names": t["names"], "leaders": t["leaders"],
-                "numel": t["numel"], "two": bool(t["two"]), "hout_file": hf,
-            })
+                nkey = tuple(t["names"])
+                if nkey in shared_hout_files:
+                    hf = shared_hout_files[nkey]
+                else:
+                    hf = (f"s{stage:02d}_hout_{len(shared_hout_files):04d}.pt"
+                          if t.get("row_range") is not None else f"{t['tag']}_hout.pt")
+                    shared_hout_files[nkey] = hf
+                    hp = dcap / hf
+                    if not hp.exists():
+                        hout_d = {n: hd[n] for n in t["names"] if isinstance(hd, dict) and n in hd}
+                        to_write_hout.append((hp, hout_d))
+            man_tasks.append(_copy_task_meta(t, hout_file=hf))
 
         def _save_hout_file(hp: Path, hout_d: dict) -> None:
             from fitq.convert.hout import pack_dense_hout
@@ -375,12 +443,10 @@ def post_dense_shards(
             for hp, hout_d in to_write_hout:
                 _save_hout_file(hp, hout_d)
     else:
-        man_tasks = [{
-            "tag": t["tag"], "names": t["names"], "leaders": t["leaders"],
-            "numel": t["numel"], "two": bool(t["two"]), "hout_file": None,
-        } for t in tasks]
+        man_tasks = [_copy_task_meta(t, hout_file=None) for t in tasks]
     man = {
         "sig": sig, "layer": l, "stage": stage, "order": list(plan["order"]), "pstats_exact": plan["pstats_exact"],
+        "expected_slices": dict(plan.get("expected_slices") or {}),
         "hres_meta": {"leader": dict(hres["leader"]), "n": dict(hres["n"]), "n_tok": hres.get("n_tok")},
         "leader_files": leader_files, "tasks": man_tasks,
     }
@@ -394,10 +460,16 @@ def post_dense_shards(
 
 def dense_stage_sharded(
     layer, l: int, pfx: str, hres: dict, hd, c, store, *, capd: Path, sig: str, log: Callable[[str], None],
-    only: set | None = None, stage: int = 0, hsrc=None,
+    only: set | None = None, stage: int = 0, hsrc=None, n_gpus: int = 1,
+    min_row_shard_rows: int | None = None,
 ) -> tuple[list, dict, dict]:
     """Run one independent dense stage across lead + ``--worker`` GPUs (bit-exact vs 1-GPU)."""
-    plan = plan_dense_tasks(layer, l, pfx, f"L{l}", hres, hd or None, c, log, only=only, stage=stage)
+    can_shard = bool(store is not None and getattr(store, "claim", None) is not None)
+    eff_gpus = max(2, int(n_gpus)) if (can_shard and int(n_gpus) >= 2) else (int(n_gpus) if can_shard else 1)
+    plan = _load_or_build_dense_plan(
+        layer, l, pfx, hres, hd, c, store if can_shard else None, sig=sig, log=log, only=only, stage=stage,
+        hsrc=hsrc, n_gpus=eff_gpus, min_row_shard_rows=min_row_shard_rows,
+    )
     tasks = plan["tasks"]
     if not tasks:
         return [], dict(plan["pstats_exact"]), {}
@@ -411,7 +483,7 @@ def dense_stage_sharded(
             return hsrc.layer_dense_subset(l, names_want)
         return None
 
-    if store is None or getattr(store, "claim", None) is None or len(tasks) <= 1:
+    if not can_shard or len(tasks) <= 1:
         if store is not None and len(tasks) == 1:
             tag = tasks[0]["tag"]
             saved = store.load(tag)
@@ -419,18 +491,26 @@ def dense_stage_sharded(
                 store.before()
                 h_one = _resolve_hout_for(set(tasks[0]["names"]), bool(tasks[0]["two"]))
                 r, s, o = round_dense(layer, l, pfx, f"L{l}", hres, h_one,
-                                      dataclasses.replace(c, signs_done=set()), log, only=set(tasks[0]["names"]))
+                                      dataclasses.replace(c, signs_done=set()), log,
+                                      only=set(tasks[0]["names"]), row_slices=_task_row_slices(tasks[0]))
                 saved = {"records": r, "stats": s, "orig": o}
                 store.save(tag, saved)
-            return assemble_dense_tasks(plan["order"], [saved], pfx, c, plan["pstats_exact"])
+            else:
+                validate_loaded_dense_part(tasks[0], saved)
+            return assemble_dense_tasks(
+                plan["order"], [saved], pfx, c, plan["pstats_exact"],
+                expected_slices=plan.get("expected_slices"),
+            )
         h_all = hd if isinstance(hd, dict) else (
             hsrc.layer_dense_subset(l, {n for t in tasks if t["two"] for n in t["names"]}) if hsrc is not None else None
         )
         return round_dense(layer, l, pfx, f"L{l}", hres, h_all, c, log, only=only)
 
     plan, man, leader_files, dcap, todo_tasks = post_dense_shards(
-        layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage, hsrc=hsrc,
+        layer, l, pfx, hres, hd, c, store, capd=capd, sig=sig, log=log, only=only, stage=stage,
+        hsrc=hsrc, n_gpus=eff_gpus, min_row_shard_rows=min_row_shard_rows,
     )
+    tasks = plan["tasks"]
     t_log = (lambda msg: None if msg.startswith("  would protect ") else log(msg))
 
     def _run_lead_task(mt: dict) -> dict:
@@ -444,7 +524,8 @@ def dense_stage_sharded(
         hout_sub = _resolve_hout_for(set(mt["names"]), bool(mt.get("two", True)))
         store.before()
         r, s, o = round_dense(layer, l, pfx, f"L{l}", hres_sub, hout_sub,
-                              dataclasses.replace(c, signs_done=set()), t_log, only=set(mt["names"]))
+                              dataclasses.replace(c, signs_done=set()), t_log,
+                              only=set(mt["names"]), row_slices=_task_row_slices(mt))
         saved_t = {"records": r, "stats": s, "orig": o}
         store.save(mt["tag"], saved_t)
         return saved_t
@@ -456,6 +537,7 @@ def dense_stage_sharded(
             tag = mt["tag"]
             saved = store.load(tag)
             if saved is not None:
+                validate_loaded_dense_part(mt, saved)
                 parts_by_tag[tag] = saved
             elif store.claim(tag) and store.load(tag) is None:
                 parts_by_tag[tag] = _run_lead_task(mt)
@@ -470,6 +552,7 @@ def dense_stage_sharded(
                     status, got_list = poll_fn(tag, [tag])
                     if status == "done":
                         del deferred[tag]
+                        validate_loaded_dense_part(mt, got_list[0])
                         parts_by_tag[tag] = got_list[0]
                         progressed = True
                     elif status == "taken_over":
@@ -484,16 +567,26 @@ def dense_stage_sharded(
                 tag, mt = next(iter(deferred.items()))
                 del deferred[tag]
                 got_list = store.wait(tag, [tag], block=True)
-                parts_by_tag[tag] = _run_lead_task(mt) if got_list is None else got_list[0]
+                if got_list is None:
+                    parts_by_tag[tag] = _run_lead_task(mt)
+                else:
+                    validate_loaded_dense_part(mt, got_list[0])
+                    parts_by_tag[tag] = got_list[0]
     finally:
         if todo_tasks:
             (dcap / f"manifest_{stage:02d}.json").unlink(missing_ok=True)
             for lf in leader_files.values():
                 (dcap / lf).unlink(missing_ok=True)
+            seen_hf: set[str] = set()
             for mt in man["tasks"]:
-                if mt.get("hout_file"):
-                    (dcap / mt["hout_file"]).unlink(missing_ok=True)
-    return assemble_dense_tasks(plan["order"], [parts_by_tag[t["tag"]] for t in tasks], pfx, c, plan["pstats_exact"])
+                hf = mt.get("hout_file")
+                if hf and hf not in seen_hf:
+                    seen_hf.add(hf)
+                    (dcap / hf).unlink(missing_ok=True)
+    return assemble_dense_tasks(
+        plan["order"], [parts_by_tag[t["tag"]] for t in tasks], pfx, c, plan["pstats_exact"],
+        expected_slices=plan.get("expected_slices"),
+    )
 
 
 def drain_dense_shards_block(
@@ -513,7 +606,8 @@ def drain_dense_shards_block(
             with clock.phase("rounding"):
                 store.before()
                 r, s, o = round_dense(blk, l, pfx, f"L{l}", hres_sub, hout_sub,
-                                      dataclasses.replace(ctx, signs_done=set()), log, only=set(mt["names"]))
+                                      dataclasses.replace(ctx, signs_done=set()), log,
+                                      only=set(mt["names"]), row_slices=_task_row_slices(mt))
             store.save(mt["tag"], {"records": r, "stats": s, "orig": o})
 
         try:
@@ -544,9 +638,14 @@ def drain_dense_shards_block(
             if blk is not None:
                 del blk
                 free_cuda_mem(torch.device(dev), min_free_gib=16.0)
-    loaded = [torch.load(parts / f"{tg}.pt", weights_only=False) for tg in tags]
+    loaded = []
+    for mt in tasks:
+        part = torch.load(parts / f"{mt['tag']}.pt", weights_only=False)
+        validate_loaded_dense_part(mt, part)
+        loaded.append(part)
     records, stats, orig = assemble_dense_tasks(
-        man["order"], loaded, arch.layer_prefix(l), ctx, man.get("pstats_exact")
+        man["order"], loaded, arch.layer_prefix(l), ctx, man.get("pstats_exact"),
+        expected_slices=man.get("expected_slices"),
     )
     return records, stats, orig, len(tags)
 
@@ -1178,9 +1277,11 @@ class WorkerCoordinator:
                     with self.clock.phase("rounding"):
                         store.before()
                         r, s, o = round_dense(blk, l, pfx, f"L{l}", hres_sub, hout_sub,
-                                              dataclasses.replace(self.ctx, signs_done=set()), self.log, only=set(mt["names"]))
+                                              dataclasses.replace(self.ctx, signs_done=set()), self.log,
+                                              only=set(mt["names"]), row_slices=_task_row_slices(mt))
                     store.save(tag, {"records": r, "stats": s, "orig": o})
-                    self.log(f"{who}: L{l:03d} dense shard {tag} ({','.join(mt['names'])}) {time.time() - t0:.1f}s")
+                    rr_sfx = f"[{mt['row_range'][0]}:{mt['row_range'][1]}]" if mt.get("row_range") is not None else ""
+                    self.log(f"{who}: L{l:03d} dense shard {tag} ({','.join(mt['names'])}{rr_sfx}) {time.time() - t0:.1f}s")
                     del hres_sub, hout_sub, r, s, o
                     did = True
                     if who == "worker" and self.cap_coord.has_open_capture():

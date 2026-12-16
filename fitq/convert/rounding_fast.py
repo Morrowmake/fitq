@@ -228,7 +228,8 @@ def ldlq_plain_triton(
                 BLOCK_K=block_k,
             )
             if i2 < n_in:
-                W_work[:, i2:] -= E1_buf[:, :bw] @ U[i1:i2, i2:]
+                from fitq.convert.dense_row_shard import sub_mm_row_invariant
+                sub_mm_row_invariant(W_work[:, i2:], E1_buf[:, :bw], U[i1:i2, i2:])
 
     st_val = int(status.item())
     if st_val & 1:
@@ -267,6 +268,9 @@ def can_batch_onesided_jobs(jobs, quantize_many, lazy: int) -> bool:
     ):
         return False
     m, n = W0.shape
+    from fitq.convert.dense_row_shard import ROW_GEMM_CHUNK
+    if m > ROW_GEMM_CHUNK and len(jobs) < 8:
+        return False
     if m % 16 != 0 or n % 16 != 0 or q0.group_cols(n) != n:
         return False
     dev = W0.device
