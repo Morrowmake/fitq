@@ -13,6 +13,7 @@ schedules, CPU expert offload, and parallel row-slice sharding + streaming ``--m
 from __future__ import annotations
 
 import argparse
+import atexit
 import gc
 import json
 import os
@@ -74,6 +75,7 @@ from fitq.convert.hout_plan import (
     merge,
     merge_follow,
     segment_plan,
+    select_shm_hout_chunk_dir,
     text_rows,
 )
 from fitq.convert.runner import (
@@ -105,6 +107,16 @@ DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "
              "arith")              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
 CODE_FILES = ("hout.py", "arch.py", "ckpt.py")   # + the model's code-path file (code_sha256)
 _clock = time.time              # one clock for budgets and step times (tests replace it)
+_ACTIVE_HOUT_SHM_DIRS: set[Path] = set()
+
+
+def _cleanup_active_hout_shm_dirs() -> None:
+    for p in list(_ACTIVE_HOUT_SHM_DIRS):
+        shutil.rmtree(p, ignore_errors=True)
+        _ACTIVE_HOUT_SHM_DIRS.discard(p)
+
+
+atexit.register(_cleanup_active_hout_shm_dirs)
 
 
 def code_sha256(st) -> dict:
@@ -1000,17 +1012,31 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         log(f"hout: {work} runs in row chunks of {st['chunk_rows']} (asked {C}): it resumes with its own")
         C = st["chunk_rows"]
     nchunks = -(-N // C)
+    from fitq.convert.runtime.ux import (
+        _is_fitq_shm_dir,
+        register_shm_cleanup_path,
+        unregister_shm_cleanup_path,
+        write_shm_owner_meta,
+    )
+
+    prev_cd = st.get("chunk_dir")
+    if prev_cd is not None and not Path(prev_cd).exists() and _is_fitq_shm_dir(Path(prev_cd)):
+        st["chunk_dir"] = str(chunk_dir) if chunk_dir is not None else None
+        if st.get("grad_dir") == prev_cd:
+            st["grad_dir"] = str(grad_dir) if grad_dir is not None else None
     wdir = Path(st.setdefault("chunk_dir", str(chunk_dir) if chunk_dir is not None else None) or work)
     wdir.mkdir(parents=True, exist_ok=True)
-    if wdir != work and wdir.name.startswith("fitq-"):
-        from fitq.convert.runtime.ux import register_shm_cleanup_path, write_shm_owner_meta
-
-        write_shm_owner_meta(wdir, kind="hout")
-        register_shm_cleanup_path(wdir)
     if st_p.exists() and "grad_dir" not in st:
         grad_dir = None
     gdir = Path(st.setdefault("grad_dir", str(grad_dir) if grad_dir is not None else None) or wdir)
     gdir.mkdir(parents=True, exist_ok=True)
+    managed_shm_dirs: list[Path] = []
+    for cand_d in (wdir, gdir):
+        if cand_d != work and _is_fitq_shm_dir(cand_d) and cand_d not in managed_shm_dirs:
+            write_shm_owner_meta(cand_d, kind="hout")
+            register_shm_cleanup_path(cand_d)
+            _ACTIVE_HOUT_SHM_DIRS.add(cand_d)
+            managed_shm_dirs.append(cand_d)
     if st_p.exists() and "segment" not in st:
         segment = 1
     if st.setdefault("segment", segment) != segment:
@@ -1020,7 +1046,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         raise HoutError(f"--segment {SEG} with row chunks ({nchunks} chunks of {C} rows): segments are one pass only")
     if SEG > 1 and compact_history:
         raise HoutError(f"--segment {SEG} with history-carried architecture: one layer step at a time (--segment 1)")
-    if nchunks > 1 and st["phase"] in (HoutPhase.FWD.value, HoutPhase.HEAD.value, HoutPhase.MTP.value, HoutPhase.BWD.value):
+    if (nchunks > 1 or wdir != work or gdir != work) and st["phase"] in (
+        HoutPhase.FWD.value, HoutPhase.HEAD.value, HoutPhase.MTP.value, HoutPhase.BWD.value
+    ):
         ph_cur = HoutPhase(st["phase"])
         def _need_x(idx: int) -> list[Path]:
             return ([wdir / f"x{j:03d}.bin" for j in sorted({j for js in arch.history_refs(idx).values() for j in js if j > 0})]
@@ -1032,15 +1060,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             need_files.extend(_need_x(A))
         elif ph_cur == HoutPhase.BWD:
             need_files.append(gdir / f"g{st['gpar']}.bin")
-            if st["next"] > 0:
-                need_files.extend(_need_x(st["next"]))
+            bwd_src_idx = (st["next"] // SEG) * SEG if SEG > 1 else st["next"]
+            if bwd_src_idx > 0:
+                need_files.extend(_need_x(bwd_src_idx))
         missing_ephemeral = [p for p in need_files if not p.exists()]
         if missing_ephemeral:
-            if K > 1 and st["draw"] > 0:
-                raise HoutError(f"hout: chunk {st['chunk'] + 1}/{nchunks} lost ephemeral work files {[str(p) for p in missing_ephemeral]} "
-                                f"mid-multi-draw (draw {st['draw']}/{K}); use a persistent --chunk-dir or fresh --work")
             log(f"hout: chunk {st['chunk'] + 1}/{nchunks}: work files {[p.name for p in missing_ephemeral]} in {wdir} are gone; restarting chunk")
-            st.update(phase=HoutPhase.FWD.value, next=0, gpar=0, draw=0,
+            st.update(phase=HoutPhase.FWD.value, next=0, gpar=0,
                       ce_acc=list(st["ce_acc0"]), ce_mtp_acc=list(st["ce_mtp_acc0"]))
     st["jobs"].append(dict(commit=commit, started=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
     _atomic_json(st_p, st)
@@ -1724,14 +1750,22 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             prec.restore()
             torch.use_deterministic_algorithms(det[0], warn_only=det[1])
             free_cuda_mem(torch.device(dev))
+            for shm_d in managed_shm_dirs:
+                shutil.rmtree(shm_d, ignore_errors=True)
+                _ACTIVE_HOUT_SHM_DIRS.discard(shm_d)
+                unregister_shm_cleanup_path(shm_d)
     return out
 
 
-def chunk_plan(a, arch, n_rows: int, seq_len: int, log=print) -> tuple[int | None, Path | None]:
+def chunk_plan(
+    a, arch, n_rows: int, seq_len: int, log=print, *,
+    shm_root: Path = Path("/dev/shm"), shm_free_bytes_fn=None,
+) -> tuple[int | None, Path | None]:
     """Resolve ``(--row-chunk, --chunk-mem-gib, --chunk-dir)`` -> ``(rows_per_chunk, chunk_dir)``."""
     return _hout_plan_chunk_plan(
         a, arch, n_rows, seq_len, log=log,
         mem_available_fn=_mem_available, segment_plan_fn=segment_plan,
+        shm_root=shm_root, shm_free_bytes_fn=shm_free_bytes_fn,
     )
 
 
@@ -1769,6 +1803,8 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--block", default=None, help="K/N: build only row block K of N (0-based)")
     p.add_argument("--row-range", default=None, help="r0:r1: build only half-open row slice [r0, r1)")
     p.add_argument("--merge", nargs="+", default=None, help="block dirs (in block order) to sum into --out")
+    p.add_argument("--prune-shards", action="store_true",
+                   help="with --merge: immediately unlink each layer's shard files after atomic fsynced merge")
     p.add_argument("--follow", action="store_true", help="with --merge: merge while blocks are still building")
     p.add_argument("--consume", action="store_true", default=None, help="with --follow: stub merged block files once verified")
     p.add_argument("--block-work", nargs="+", default=None, help="with --follow: block work dirs (default <block>/work)")
@@ -1802,7 +1838,7 @@ def _main_impl(argv=None) -> int:
 
     max_min = None if (a.max_minutes is None or a.max_minutes <= 0) else a.max_minutes
     if a.merge and a.follow:
-        consume = bool(a.consume) if a.consume is not None else (not a.keep_work)
+        consume = bool(a.consume) if a.consume is not None else (bool(a.prune_shards) or (not a.keep_work))
         try:
             merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log,
                          works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
@@ -1811,11 +1847,11 @@ def _main_impl(argv=None) -> int:
             log(str(e))
             return 3
         return 0   # finished, or stopped by the stop file (no manifest yet: rerun)
-    if a.follow or a.consume or a.block_work:
-        p.error("--follow / --consume / --block-work need --merge")
+    if a.follow or a.consume or a.block_work or (a.prune_shards and not a.merge):
+        p.error("--follow / --consume / --block-work / --prune-shards need --merge")
     if a.merge:
         merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, procs=a.merge_procs,
-              kl_mask=kl_mask, valid_mask=valid_mask)
+              kl_mask=kl_mask, valid_mask=valid_mask, prune_shards=bool(a.prune_shards))
         return 0
     row0 = 0
     if a.block and a.row_range:

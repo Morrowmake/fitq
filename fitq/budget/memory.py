@@ -1215,8 +1215,11 @@ def estimate_conversion_resources(
     hc_mult: int = 1,
     carry_mult: int | None = None,
     has_history: bool = False,
+    hout_dense_matrix_bytes: int | float | None = None,
+    orig_model_bytes: int | float | None = None,
+    n_gpus: int = 1,
 ) -> dict:
-    """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and transient scratch disk (GB) for conversion (D4)."""
+    """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB & ratio)."""
     eff_calib_rows = int(calib_rows) if calib_rows is not None else (256 if (not is_moe and quality == "max") else 128)
     eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
     eff_hc = max(1, int(hc_mult))
@@ -1230,6 +1233,7 @@ def estimate_conversion_resources(
         else (max(eff_hc, 9) if uses_history else eff_hc)
     )
     carry_width = base_hidden * eff_carry
+    n_gpus_i = max(1, int(n_gpus))
 
     # One decoder layer loaded in BF16 (2 B/param) + autograd/quantizer working buffers
     layer_bf16_gib = (max_layer_params * 2.0) / float(GIB)
@@ -1240,7 +1244,7 @@ def estimate_conversion_resources(
     # CUDA context + trellis search beam buffers (~1.5 GiB)
     cuda_base_gib = 1.5
     # Two-sided H_out backward needs ~1.8x layer weights for activations + gradients
-    twosided = quality in ("standard", "max")
+    twosided = quality in ("standard", "balanced", "max")
     vram_layer_mult = 2.2 if twosided else 1.4
     peak_gpu_vram_gib = cuda_base_gib + layer_bf16_gib * vram_layer_mult + hess_gib + act_gib
 
@@ -1250,31 +1254,76 @@ def estimate_conversion_resources(
     loop_sens_extra = 2.0 if (is_looped and quality == "max") else 0.0
     host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
 
-    # Transient disk: hidden state streams (2x parity for convert + hout boundary/gradient files if twosided).
-    # History-carried hout (looped or unlooped AttnRes) stores compact history files of width D plus 2 carried
-    # gradient files of width W = D * carry_mult.
+    # Original checkpoint size (GB): exact safetensors header sum when known, else BF16 fallback
+    if orig_model_bytes is not None and float(orig_model_bytes) > 0.0:
+        orig_model_gb = float(orig_model_bytes) / float(GB)
+    elif total_params > 0:
+        orig_model_gb = (float(total_params) * 2.0) / float(GB)
+    else:
+        orig_model_gb = (float(max(1, int(max_layer_params))) * float(max(1, int(n_layers))) * 2.0) / float(GB)
+
+    # Exact dense H_out upper-triangle FP32 matrix storage per GPU shard (0 under 1-sided / fast)
+    if twosided:
+        if hout_dense_matrix_bytes is not None:
+            hout_matrix_gb = max(0.0, float(hout_dense_matrix_bytes)) / float(GB)
+        else:
+            max_lin_i = max(base_hidden, int(max_linear_dim))
+            if not is_moe and max_lin_i > base_hidden:
+                per_layer_triu_b = (
+                    2 * (max_lin_i * (max_lin_i + 1) // 2) + 4 * (base_hidden * (base_hidden + 1) // 2)
+                ) * 4
+            else:
+                per_layer_triu_b = (4 * (base_hidden * (base_hidden + 1) // 2)) * 4
+            hout_matrix_gb = (float(max(1, int(n_layers))) * float(per_layer_triu_b)) / float(GB)
+    else:
+        hout_matrix_gb = 0.0
+
+    # Phase-by-phase transient scratch disk (GB): non-overlapping stages take max(...) rather than crude sum.
+    # Stage 0 (sensitivity): clean activation cache in FP32 (32x1024); cleaned before hout starts.
+    if quality == "max":
+        sens_width = base_hidden if is_looped else eff_hidden
+        sens_peak_gb = (((eff_apps + 1) * sens_width + base_hidden) * 32 * 1024 * 4.0) / float(GB)
+    else:
+        sens_peak_gb = 0.0
+
+    # Stage 1 (hout): n_gpus dense H_out matrix shards (per-layer merge unlink eliminates (N+1)th spike)
+    # plus ephemeral boundary/gradient activation files (x*.bin, g0/g1.bin).
     if twosided:
         if uses_history:
-            hout_disk_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
+            hout_act_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
         else:
-            hout_disk_gb = ((eff_apps + 3) * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
+            hout_act_gb = ((eff_apps + 3) * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
+        hout_peak_gb = (float(n_gpus_i) * hout_matrix_gb) + hout_act_gb
     else:
-        hout_disk_gb = 0.0
+        hout_act_gb = 0.0
+        hout_peak_gb = 0.0
+
+    # Stage 2 (convert): hidden streams + looped early captures + max(merged H_out, layer records) since
+    # internal H_out files are pruned layer-by-layer as work/layers/L*.pt records are committed.
     conv_stream_gb = (2.0 * eff_calib_rows * seq_len * carry_width * 2.0) / float(GB)
-    # Live-P1: Looped convert saves early-pass per-application activation/capture files under work/loop/
-    # (sum(max(0, p - 1)) == eff_apps - n_layers early passes * rows * seq_len * D * 2 B).
     loop_early_gb = (
         (max(0, eff_apps - int(n_layers)) * eff_calib_rows * seq_len * base_hidden * 2.0) / float(GB)
         if is_looped
         else 0.0
     )
     work_records_gb = (total_params * 0.65) / float(GB) if total_params > 0 else 0.0
-    scratch_disk_gb = max(1.0, hout_disk_gb + conv_stream_gb + loop_early_gb + work_records_gb)
+    convert_peak_gb = conv_stream_gb + loop_early_gb + max(hout_matrix_gb, work_records_gb)
+
+    # Stage 3 (assembly): streams & H_out reclaimed before assembly; work layer records remain until verified.
+    assembly_peak_gb = work_records_gb
+
+    scratch_disk_gb = max(1.0, sens_peak_gb, hout_peak_gb, convert_peak_gb, assembly_peak_gb)
+    scratch_ratio_orig = (scratch_disk_gb / orig_model_gb) if orig_model_gb > 0.0 else 0.0
 
     return {
         "estimated_host_ram_gib": round(host_ram_gib, 1),
         "estimated_gpu_vram_gib": round(peak_gpu_vram_gib, 1),
         "estimated_scratch_disk_gb": round(scratch_disk_gb, 1),
+        "estimated_scratch_ratio_orig": round(scratch_ratio_orig, 3),
+        "estimated_hout_disk_gb": round(hout_peak_gb, 1),
+        "estimated_hout_matrix_gb": round(hout_matrix_gb, 1),
+        "orig_model_gb": round(orig_model_gb, 1),
+        "n_gpus": n_gpus_i,
         "recommended_row_chunk": "off" if is_looped else "auto",
         "recommended_segment": "1" if (uses_history or peak_gpu_vram_gib >= 16.0) else "auto",
         "basis": "calculated",

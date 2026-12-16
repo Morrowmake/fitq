@@ -719,7 +719,12 @@ def run_parallel_shard_merge(
         elif merge_mode == MergeMode.FOLLOW_CONSUME:
             merge_rc = _run(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
         else:
-            merge_rc = _run(mod, merge_argv, extra_env=extra_env)
+            eff_merge_argv = (
+                [*merge_argv, "--prune-shards"]
+                if (is_hout and not keep_work and "--merge" in merge_argv and "--prune-shards" not in merge_argv)
+                else merge_argv
+            )
+            merge_rc = _run(mod, eff_merge_argv, extra_env=extra_env)
 
         if merge_rc == 0 and is_hout and has_valid_hout_manifest(merge_out_dir):
             assert merge_out_dir is not None
@@ -771,7 +776,13 @@ def run_parallel_shard_merge(
             _ACTIVE_SHM_DIRS.discard(shm_clean_dir)
 
 
-def atomic_hash_torch_save(obj: Any, dst_path: Path, *, tmp_path: Path | None = None) -> str:
+def atomic_hash_torch_save(
+    obj: Any,
+    dst_path: Path,
+    *,
+    tmp_path: Path | None = None,
+    fsync: bool = False,
+) -> str:
     """Save ``obj`` via ``torch.save`` while hashing bytes in-memory, then atomically replace ``dst_path``."""
     import torch
 
@@ -792,5 +803,8 @@ def atomic_hash_torch_save(obj: Any, dst_path: Path, *, tmp_path: Path | None = 
 
     with open(tmp, "wb") as fh:
         torch.save(obj, _HashWriter(fh))
+        if fsync:
+            fh.flush()
+            os.fsync(fh.fileno())
     os.replace(tmp, dst)
     return h.hexdigest()

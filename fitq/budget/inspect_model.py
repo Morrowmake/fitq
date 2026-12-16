@@ -447,6 +447,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int]] = {}
     # expert_items[(layer, map_key)] = [numel, out_rows, n_exp_seen, in_dim]
     expert_items: dict[tuple[int, str], list[int]] = {}
+    orig_model_bytes = 0.0
     max_layer = -1
 
     for name, meta in sorted(tensors.items()):
@@ -458,6 +459,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         numel = math.prod(shape) if shape else 0
         if numel <= 0:
             continue
+        orig_model_bytes += float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
 
         st_role = None
         st_kind = None
@@ -779,12 +781,20 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     has_history = carry.has_history
     carry_mult = carry.carry_mult
 
+    onesided_set = set(getattr(st, "onesided", ()) or ()) if st is not None else set()
+    hout_dense_matrix_bytes = sum(
+        (int(out_rows) * (int(out_rows) + 1) // 2) * 4
+        for (_lay, _lpfx, local_mod), (_role, _key, _numel, out_rows, _in_dim) in dense_items.items()
+        if int(out_rows) > 0 and local_mod not in onesided_set
+    )
+
     return {
         "model_dir": str(model_dir), "model_settings": st.name if st is not None else None,
         "settings": st, "config": cfg, "kv_spec": kv_spec, "n_layers": n_layers, "n_apps": n_apps,
         "hc_mult": hc_mult, "has_history": has_history, "carry_mult": carry_mult,
         "hidden_size": hidden_size, "is_moe": is_moe, "topk": topk, "n_experts": n_experts,
         "loop_passes": loop_passes, "total_params": total_params,
+        "orig_model_bytes": orig_model_bytes, "hout_dense_matrix_bytes": hout_dense_matrix_bytes,
         "mapped_params": sum(u.numel for u in units),
         "fixed_text_vram_bytes": fixed_text_vram_bytes,
         "fixed_text_non_head_bytes": fixed_text_non_head_bytes,

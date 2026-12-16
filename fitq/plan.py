@@ -472,6 +472,11 @@ def format_plan_table(plan: dict) -> str:
             )
         lines.append(f"  VLLM_PP_LAYER_PARTITION={s['vllm_pp_layer_partition']}")
     tp_mode = "--single-node (uncapped)" if s.get("rot_in_sharded_max") is None else f"default multi-node (cut rot_in<={s['rot_in_sharded_max']})"
+    ratio_s = (
+        f"  ({ce['estimated_scratch_ratio_orig']:.2f}x orig)"
+        if ce.get("estimated_scratch_ratio_orig")
+        else ""
+    )
     lines.extend([
         "-" * 74,
         f"  {'Native TP compatibility:':30s} {tp_str}  ({tp_mode})",
@@ -480,7 +485,7 @@ def format_plan_table(plan: dict) -> str:
         "  Estimated conversion-time resources (calculated):",
         f"  {'  Host RAM:':30s} ~{ce['estimated_host_ram_gib']:.1f} GiB",
         f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  (auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
-        f"  {'  Transient scratch disk:':30s} ~{ce['estimated_scratch_disk_gb']:.1f} GB",
+        f"  {'  Transient scratch disk:':30s} ~{ce['estimated_scratch_disk_gb']:.1f} GB{ratio_s}",
         "=" * 74,
     ])
     return "\n".join(lines)

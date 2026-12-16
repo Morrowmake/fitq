@@ -909,8 +909,9 @@ def test_inkling2_small_automap_memory_and_quantize_scratch_estimates(tmp_path: 
     )
     assert est["recommended_segment"] == "1"
     assert est["recommended_row_chunk"] == "auto"
-    # Compact has_history saves > 1,100 GB of hout scratch vs naive wide 9*D files!
-    assert est_no_hist_wide["estimated_scratch_disk_gb"] - est["estimated_scratch_disk_gb"] > 1000.0
+    # Compact has_history saves > 1,100 GB of hout scratch (> 900 GB overall phase-peak) vs naive wide 9*D files!
+    assert est_no_hist_wide["estimated_hout_disk_gb"] - est["estimated_hout_disk_gb"] > 1100.0
+    assert est_no_hist_wide["estimated_scratch_disk_gb"] - est["estimated_scratch_disk_gb"] > 900.0
 
 
 # ----------------------------------------------------------------------------------------------------

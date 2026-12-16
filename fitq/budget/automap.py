@@ -1925,6 +1925,8 @@ def generate(
         max_linear_dim=info["max_linear_dim"], is_moe=is_moe, quality=quality, total_params=total_params,
         n_apps=info.get("n_apps"), hc_mult=int(info.get("hc_mult") or 1), carry_mult=info.get("carry_mult"),
         has_history=bool(info.get("has_history", False)),
+        hout_dense_matrix_bytes=info.get("hout_dense_matrix_bytes"),
+        orig_model_bytes=info.get("orig_model_bytes"),
     )
 
     code_shares = {

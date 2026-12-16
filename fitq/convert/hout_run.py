@@ -83,13 +83,17 @@ def main():
     if valid_mask is not None and bool(valid_mask.all().item()):
         valid_mask = None
     log = lambda m: print(m, flush=True)
+    from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
+
+    reap_stale_fitq_shm()
     chunk, cdir = hout.chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
     seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
     try:
-        hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
-                   log=log, experts=a.experts, sums=a.sums,
-                   row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
-                   valid_mask=valid_mask)
+        with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
+            hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
+                       log=log, experts=a.experts, sums=a.sums,
+                       row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
+                       valid_mask=valid_mask)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

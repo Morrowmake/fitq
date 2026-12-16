@@ -194,7 +194,7 @@ def _normalize_stage_for_signature(stage: dict) -> dict:
         return {
             "name": "hout",
             "module": stage.get("module"),
-            "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", "--segment", *ephemeral_offload)),
+            "argv": _strip_argv_flags(list(stage.get("argv") or ()), ("--row-chunk", "--mem-divisor", "--segment", "--chunk-dir", "--grad-dir", *ephemeral_offload)),
         }
     val_strip = (
         (*ephemeral_offload, "--pipeline")
@@ -414,7 +414,7 @@ def _build_hout_waves_plan(
     hc_mult: int, is_looped: bool, model_settings: str | None, has_history: bool = False,
     carry_mult: int | None = None, segment: int = 1, free_bytes_override: int | None = None,
     defer_disk_error: bool = False, offload_argv: list[str] | None = None,
-    width_map: str | None = None, segment_arg: str | None = None,
+    width_map: str | None = None, segment_arg: str | None = None, keep_work: bool = False,
 ) -> dict | None:
     """Build disk-bounded sequential multi-wave ``hout`` plan when ``--row-chunk off`` exceeds free disk or N GPUs > 1."""
     n_rows_i = max(1, int(n_est_rows))
@@ -460,7 +460,7 @@ def _build_hout_waves_plan(
             sdir = work_dir / f"hout_shard_{global_idx}"
             global_idx += 1
             shard_dirs.append(str(sdir))
-            extra = ["--row-range", f"{r0}:{r1}"] + (["--mem-divisor", str(len(sub_spans))] if hout_row_chunk == "auto" else [])
+            extra = ["--row-range", f"{r0}:{r1}"] + (["--mem-divisor", str(len(sub_spans))] if len(sub_spans) > 1 else [])
             sh_spec = {
                 "gpu": gid, "row_range": f"{r0}:{r1}", "out": str(sdir), "wave": w_idx,
                 "argv": _hout_cmd(model_dir, effective_text_dir, sdir, "cuda:0" if gid is not None else stage_device,
@@ -476,7 +476,7 @@ def _build_hout_waves_plan(
         merge_argv += ["--rows", str(hout_rows)]
     if model_settings:
         merge_argv += ["--model-settings", model_settings]
-    merge_argv += ["--merge", *shard_dirs]
+    merge_argv += ["--merge", *shard_dirs] + ([] if keep_work else ["--prune-shards"])
 
     return {
         "mode": "row_range_merge", "gpus": used_gpus_set, "n_waves": len(waves),
@@ -488,7 +488,7 @@ def _build_hout_waves_plan(
             "seq_len": int(seq_len), "hidden_size": int(hidden_size), "hc_mult": int(hc_mult),
             "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
             "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
-            "width_map": width_map, "segment_arg": segment_arg,
+            "width_map": width_map, "segment_arg": segment_arg, "keep_work": bool(keep_work),
         },
     }
 
@@ -1148,7 +1148,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             has_history=has_history, carry_mult=carry_mult, segment=est_hout_seg,
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
-            width_map=effective_width_map, segment_arg=a.hout_segment,
+            width_map=effective_width_map, segment_arg=a.hout_segment, keep_work=bool(a.keep_work),
         )
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -1713,7 +1713,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
             model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
             carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
             offload_argv=list(wpp.get("offload_argv") or ()),
-            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"),
+            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)),
         )
         if rebuilt is None:
             st.pop("multi_gpu", None)
