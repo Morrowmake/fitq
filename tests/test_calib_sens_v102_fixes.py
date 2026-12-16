@@ -184,7 +184,10 @@ def test_ingest_kl_mask_generation_chat_windowing_eos_and_inference(tmp_path: Pa
         row_ids = ids[r].tolist()
         row_m = km[r].tolist()
         if cat == "code":
-            assert all(row_m), "raw non-chat doc must have all-True kl_mask"
+            # Raw non-chat doc excludes the first 64 burn-in tokens and scores the remaining 16!
+            assert row_m[:64] == [False] * 64 and row_m[64:] == [True] * 16, (
+                f"raw non-chat doc must apply default 64-token burn-in, got sum={sum(row_m)}"
+            )
         elif sd == "long_agentic_swe":
             # Smart windowing MUST have shifted past the 120-char system prompt to include the 'A'*40 assistant turn!
             a_tok = 10 + (ord("A") % 200)
@@ -210,11 +213,17 @@ def test_ingest_kl_mask_generation_chat_windowing_eos_and_inference(tmp_path: Pa
     assert inferred is not None and inferred.shape == ids.shape
     for r in range(4):
         if man["row_categories"][r] == "code":
-            assert bool(inferred[r].all())
+            assert not bool(inferred[r, :64].any()) and bool(inferred[r, 64:].all())
         elif man["row_sub_domains"][r] == "constraints":
             assert not bool(inferred[r].any())
         else:
             assert bool(inferred[r].any()) and not bool(inferred[r].all())
+    # Legacy parity with raw_burn_in=0 scores all tokens on raw rows
+    inferred_noburn = infer_kl_mask_from_tokens(ids, tok, raw_burn_in=0)
+    assert inferred_noburn is not None
+    for r in range(4):
+        if man["row_categories"][r] == "code":
+            assert bool(inferred_noburn[r].all())
 
 
 def test_stream_kl_batched_masked_planted_control_and_window_selection(tmp_path: Path):
@@ -257,13 +266,14 @@ def test_stream_kl_batched_masked_planted_control_and_window_selection(tmp_path:
     assert kl_asst[0] == pytest.approx(want_kl0, rel=1e-6, abs=1e-9)
     assert kl_asst[0] > 0.05
 
-    # Row 1 (all-False mask) falls back safely to all S-1 positions when perturbed
+    # Row 1 (all-False mask) contributes exact 0.0 KL even when perturbed (no silent prompt fallback!)
     h_r1 = h_ref.clone()
     h_r1[1, 3] += 2.0
     kl_fb = auto_sensitivity._stream_kl_batched(
         arch, h_ref, W, [h_r1], torch.device("cpu"), torch.float32, mode="hidden", kl_mask=kl_mask,
     )[0]
-    assert kl_fb[1] > 0.0 and torch.isfinite(torch.tensor(kl_fb[1]))
+    assert kl_fb[1] == 0.0 and torch.isfinite(torch.tensor(kl_fb[1]))
+    assert auto_sensitivity._row_scored_token_counts(B, S, kl_mask=kl_mask) == [4, 0]
 
     # Smart sensitivity row & window selection (2048 -> 1024 style: 64 -> 32)
     cdir = tmp_path / "prebuilt_sens"
@@ -383,12 +393,13 @@ def test_hout_kl_mask_sampled_grad_planted_control_and_resume_signature(tmp_path
     logits = torch.randn(S, V)
 
     # Row 0: assistant tokens at [5, 8) -> predicted by positions t in [4, 7)!
-    # Row 1: all-False -> safe fallback to all 1.0!
+    # Row 1: all-False -> exact 0.0 gradient (no silent prompt fallback!) + explicit warning.
     km = torch.zeros((N, S), dtype=torch.bool)
     km[0, 5:8] = True
-    sc = kl_mask_to_hout_scale(km)
+    with pytest.warns(UserWarning, match="0 scored tokens"):
+        sc = kl_mask_to_hout_scale(km)
     assert sc[0].tolist() == [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0]
-    assert sc[1].tolist() == [1.0] * S
+    assert sc[1].tolist() == [0.0] * S
 
     g_masked, _ = hout.sampled_grad(logits, gen_seed=123, scale=sc[0])
     g_unmasked, _ = hout.sampled_grad(logits, gen_seed=123, scale=None)

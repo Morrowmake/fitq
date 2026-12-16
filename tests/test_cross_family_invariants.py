@@ -450,14 +450,38 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
     """load_prompt_seeds + ingest_calibration_text preserve tools, tool_calls, tool_call_id, and name with 0 key loss."""
     from fitq.text import ingest, self_calib as sc
 
-    # 1. Bundled multi-turn tool seeds preserve every required key through load_prompt_seeds()
+    # 1. Bundled seeds have 0 off-policy assistant turns while preserving tools schemas
     seeds = sc.load_prompt_seeds()
-    mt_seeds = [s for s in seeds if s["category"] == "agentic" and len(s["messages"]) >= 3]
-    assert len(mt_seeds) >= 90
+    assert not any(
+        str(m.get("role", "")).strip().lower() == "assistant" for s in seeds for m in s["messages"]
+    )
+    tool_seeds = [s for s in seeds if s["category"] == "agentic" and s.get("tools")]
+    assert len(tool_seeds) >= 90
 
+    sample_tools = tool_seeds[0]["tools"]
     sample_recs = [
-        next(s for s in mt_seeds if len(s["messages"]) == 3),
-        next(s for s in mt_seeds if len(s["messages"]) == 5),
+        {
+            "id": "rich_3turn",
+            "category": "agentic",
+            "tools": sample_tools,
+            "messages": [
+                {"role": "user", "content": "Run primary lookup."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_info", "arguments": '{"k": 1}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "get_info", "content": '{"ok": true}'},
+            ],
+        },
+        {
+            "id": "rich_5turn",
+            "category": "agentic",
+            "tools": sample_tools,
+            "messages": [
+                {"role": "user", "content": "Run two lookups."},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "get_info", "arguments": '{"k": 1}'}}]},
+                {"role": "tool", "tool_call_id": "c1", "name": "get_info", "content": '{"ok": true}'},
+                {"role": "assistant", "content": "", "tool_calls": [{"id": "c2", "type": "function", "function": {"name": "get_info", "arguments": '{"k": 2}'}}]},
+                {"role": "tool", "tool_call_id": "c2", "name": "get_info", "content": '{"ok": false}'},
+            ],
+        },
     ]
     # Add a fresh multi-turn seed with assistant reply so ingest receives full multi-turn conversations
     rich_records: list[dict[str, Any]] = []
@@ -469,8 +493,9 @@ def test_rich_multiturn_tool_schema_preservation_load_and_ingest(tmp_path: Path)
     seed_jsonl = tmp_path / "rich_tools.jsonl"
     seed_jsonl.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rich_records) + "\n", encoding="utf-8")
 
-    # Round-trip through load_prompt_seeds(path)
-    reloaded = sc.load_prompt_seeds(seed_jsonl)
+    # Round-trip through load_prompt_seeds(path, allow_assistant_turns=True)
+    with pytest.warns(UserWarning, match="imported assistant turns"):
+        reloaded = sc.load_prompt_seeds(seed_jsonl, allow_assistant_turns=True)
     assert len(reloaded) == len(rich_records)
     for orig, got in zip(rich_records, reloaded):
         assert got.get("tools") == orig["tools"]

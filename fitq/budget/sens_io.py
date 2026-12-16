@@ -850,10 +850,7 @@ def _row_scored_token_counts(
             pm = kl_mask[r, 1:].bool() if S > 1 else kl_mask[r, :1].bool()
             if valid_mask is not None:
                 pm = pm & (valid_mask[r, 1:].bool() if S > 1 else valid_mask[r, :1].bool())
-            n = int(pm.sum().item())
-            if n == 0 and valid_mask is not None:
-                n = int(valid_mask[r].bool().sum().item())
-            counts.append(n if n > 0 else max(1, int(S) - 1))
+            counts.append(int(pm.sum().item()))
         else:
             assert valid_mask is not None
             n = int(valid_mask[r].bool().sum().item())

@@ -100,8 +100,8 @@
   },
   "self_calib_seeds": {
     "file": "self_calib_seeds_v4.jsonl.gz",
-    "sha256": "260bd0d291c96ee2f8505aa48a43c8d7a5dbc54adb5e48cd2df9cbb5b562623a",
-    "bytes": 5029633,
+    "sha256": "8ece9477a5ee6a65af98356e5cd0f6080d00b14b8f5a724ff8974fec4440811f",
+    "bytes": 4612630,
     "records": 2091,
     "records_by_domain": {
       "agentic": 298,

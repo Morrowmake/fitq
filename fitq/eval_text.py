@@ -11,6 +11,7 @@ import math
 import random
 from pathlib import Path
 from typing import Any
+import warnings
 
 import numpy as np
 import torch
@@ -33,6 +34,7 @@ from fitq.text.ingest import (
     resolve_pad_token_id as _resolve_pad_token_id,
 )
 from fitq.text.kl_mask import (
+    build_raw_token_kl_mask as _build_raw_token_kl_mask,
     build_token_kl_mask_from_spans as _build_token_kl_mask_from_spans,
     load_or_infer_kl_mask as _load_or_infer_kl_mask,
     select_chat_window_start as _select_chat_window_start,
@@ -65,7 +67,13 @@ def resolve_eval_mask_modes(score_tokens: str = "auto", kl_mask: str = "auto") -
     return score_mode, "auto"
 
 
-def build_kl_mask_summary(scored_tokens: int, total_tokens: int, fallback_unmasked_rows: int) -> dict[str, Any]:
+def build_kl_mask_summary(
+    scored_tokens: int,
+    total_tokens: int,
+    fallback_unmasked_rows: int = 0,
+    *,
+    empty_masked_rows: int = 0,
+) -> dict[str, Any]:
     """Build concise ``kl_mask_summary`` dict for ``fitq-eval/1`` JSON reports."""
     sc = max(0, int(scored_tokens))
     tot = max(0, int(total_tokens))
@@ -73,6 +81,7 @@ def build_kl_mask_summary(scored_tokens: int, total_tokens: int, fallback_unmask
         "scored_tokens": sc,
         "total_tokens": tot,
         "scored_fraction": round(float(sc) / float(max(1, tot)), 6) if tot > 0 else 0.0,
+        "empty_masked_rows": max(0, int(empty_masked_rows)),
         "fallback_unmasked_rows": max(0, int(fallback_unmasked_rows)),
     }
 
@@ -143,6 +152,7 @@ def _load_eval_tokens(
     exclude_sub_domains: set[str] | tuple[str, ...] | None = None,
     per_sub_domain: int | None = None,
     override_category: str | None = None,
+    raw_burn_in: int = 0,
     _preloaded: tuple[list[dict], list[StructuredDoc]] | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict]:
     """Load held-out evaluation token IDs ``[rows, seq_len]`` plus ``(valid_mask, score_mask, info)``.
@@ -228,7 +238,7 @@ def _load_eval_tokens(
             )
             full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
             score_mask = full_mask.clone()
-            fb_rows = 0
+            empty_rows = 0
             if kl_mask_mode == "auto":
                 raw_km: torch.Tensor | None = None
                 if is_dir and (p / "kl_mask.pt").is_file():
@@ -239,22 +249,31 @@ def _load_eval_tokens(
                         if int(loaded_km.shape[0]) >= int(trimmed.shape[0]) and int(loaded_km.shape[1]) >= int(trimmed.shape[1]):
                             raw_km = loaded_km[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
                 if raw_km is None:
-                    raw_km, _ = _load_or_infer_kl_mask(None, trimmed, model_dir=model_dir, tokenizer=tokenizer)
+                    raw_km, _ = _load_or_infer_kl_mask(
+                        None, trimmed, model_dir=model_dir, tokenizer=tokenizer, raw_burn_in=raw_burn_in,
+                    )
                 if raw_km is not None:
                     pred_m = raw_km[:, 1:].to(torch.bool).clone()
                     for r_i in range(int(pred_m.shape[0])):
                         if not bool(pred_m[r_i].any()):
-                            pred_m[r_i] = True
-                            fb_rows += 1
+                            empty_rows += 1
                     score_mask = pred_m
+                    if empty_rows > 0:
+                        warnings.warn(
+                            f"_load_eval_tokens: {empty_rows}/{int(pred_m.shape[0])} row(s) had 0 masked assistant "
+                            "tokens and were left all-False (0 scored tokens).",
+                            UserWarning,
+                            stacklevel=2,
+                        )
             scored_n = int(score_mask.sum().item())
             valid_n = int(full_mask.sum().item())
             info["tokens_evaluated"] = scored_n
             info["scored_tokens"] = scored_n
             info["total_valid_tokens"] = valid_n
             info["kl_mask_mode"] = kl_mask_mode
-            info["fallback_unmasked_rows"] = fb_rows
-            info["kl_mask_summary"] = build_kl_mask_summary(scored_n, valid_n, fb_rows)
+            info["empty_masked_rows"] = empty_rows
+            info["fallback_unmasked_rows"] = 0
+            info["kl_mask_summary"] = build_kl_mask_summary(scored_n, valid_n, 0, empty_masked_rows=empty_rows)
             return trimmed, full_mask, score_mask, info
 
     # Auto-balance rows evenly across categories when >= 2 explicitly named domains are passed (never dropping unnamed sources!)
@@ -342,7 +361,7 @@ def _load_eval_tokens(
             if doc_len < 2:
                 return None, None
 
-        was_fallback = False
+        was_empty_chat = False
         if kl_mask_mode == "off" or score_mode == "all":
             scored_spans = [(0, doc_len - 1)]
             asst_masked = False
@@ -353,21 +372,25 @@ def _load_eval_tokens(
             scored_spans = asst_pred_spans
             asst_masked = True
         else:  # auto
-            if is_chat and has_asst_role:
+            if is_chat:
                 if not asst_pred_spans:
-                    # Safe fallback to all tokens on this row so no NaN / div-by-zero can occur.
-                    scored_spans = [(0, doc_len - 1)]
+                    # Empty/unmatched chat row: keep all-False (0 scored tokens, never silently score prompt).
+                    scored_spans = []
                     asst_masked = False
-                    was_fallback = True
+                    was_empty_chat = True
                 else:
                     scored_spans = asst_pred_spans
                     asst_masked = True
             else:
-                scored_spans = [(0, doc_len - 1)]
+                if int(raw_burn_in) > 0:
+                    raw_m = _build_raw_token_kl_mask(doc_len, raw_burn_in=raw_burn_in)
+                    scored_spans = _bool_mask_to_spans(raw_m[1:])
+                else:
+                    scored_spans = [(0, doc_len - 1)]
                 asst_masked = False
 
         item: PickedItem = (
-            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_fallback, d_hash
+            doc_ids, scored_spans, is_chat, asst_masked, d.sub_domain, d.sub_lang, was_trunc, was_empty_chat, d_hash
         )
         # For long continuous raw text documents (e.g., a single user .txt book/article), collect
         # non-overlapping contiguous seq_len windows (never stitching across documents!) in case
@@ -613,10 +636,10 @@ def _load_eval_tokens(
     row_lengths: list[int] = []
     n_chat_rows = 0
     n_asst_masked_rows = 0
-    n_fallback_unmasked = 0
+    n_empty_masked = 0
     n_trunc_long_ctx = 0
 
-    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_fb, d_hash) in enumerate(selected):
+    for row_i, (cat, doc_ids, scored_spans, is_chat, asst_masked, sub_dom, sub_lang, was_trunc, was_empty, d_hash) in enumerate(selected):
         dlen = len(doc_ids)
         ids[row_i, :dlen] = torch.tensor(doc_ids, dtype=torch.int64)
         valid_mask[row_i, : dlen - 1] = True
@@ -632,10 +655,17 @@ def _load_eval_tokens(
             n_chat_rows += 1
         if asst_masked:
             n_asst_masked_rows += 1
-        if was_fb:
-            n_fallback_unmasked += 1
+        if was_empty:
+            n_empty_masked += 1
         if eff_cat == "long_context" and was_trunc:
             n_trunc_long_ctx += 1
+    if n_empty_masked > 0:
+        warnings.warn(
+            f"_load_eval_tokens: {n_empty_masked}/{r} chat row(s) had 0 assistant tokens in window "
+            "and were masked all-False (0 scored tokens).",
+            UserWarning,
+            stacklevel=2,
+        )
 
     if len(src_meta) == 1 and isinstance(src_meta[0].get("sha256"), str):
         sha = str(src_meta[0]["sha256"])
@@ -649,8 +679,9 @@ def _load_eval_tokens(
         "source": ", ".join(text_specs), "rows": r, "seq_len": s,
         "tokens_evaluated": scored_n, "scored_tokens": scored_n, "total_valid_tokens": valid_n,
         "score_tokens_mode": score_mode, "kl_mask_mode": kl_mask_mode,
-        "kl_mask_summary": build_kl_mask_summary(scored_n, valid_n, n_fallback_unmasked),
-        "fallback_unmasked_rows": int(n_fallback_unmasked),
+        "kl_mask_summary": build_kl_mask_summary(scored_n, valid_n, 0, empty_masked_rows=n_empty_masked),
+        "empty_masked_rows": int(n_empty_masked),
+        "fallback_unmasked_rows": 0,
         "unpacked_single_doc": True,
         "chat_rows": n_chat_rows, "assistant_masked_rows": n_asst_masked_rows,
         "skipped_no_asst_docs": int(skipped_no_asst), "truncated_long_context_docs": int(n_trunc_long_ctx),
@@ -686,7 +717,8 @@ def _trim_tokens(
     info: dict = {
         "source": source, "rows": r, "seq_len": s, "tokens_evaluated": n_tok, "scored_tokens": n_tok,
         "total_valid_tokens": n_tok, "score_tokens_mode": score_tokens_mode, "kl_mask_mode": kl_mask_mode,
-        "kl_mask_summary": build_kl_mask_summary(n_tok, n_tok, 0),
+        "kl_mask_summary": build_kl_mask_summary(n_tok, n_tok, 0, empty_masked_rows=0),
+        "empty_masked_rows": 0,
         "fallback_unmasked_rows": 0,
         "unpacked_single_doc": False,
         "sha256": sha256, "ids_sha256": ids_sha256 or trimmed_ids_sha, "trimmed_ids_sha256": trimmed_ids_sha,

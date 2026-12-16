@@ -46,11 +46,11 @@ def test_scored_token_weighted_domain_kl_kills_short_row_spike():
     vm[0, :10] = True
     km[0, 3:12] = True  # positions 3..9 are both kl_mask and valid_mask -> 7 causal targets (t=2..8)
     vm[1, :16] = True
-    km[1, 0] = True  # only pos 0 is True -> 0 causal targets in [1:] -> fallback to valid_mask (16)
+    km[1, 0] = True  # only pos 0 is True -> 0 causal targets in [1:] (no silent prompt fallback!)
     vm[2, :8] = True
-    # km[2] all False -> fallback to valid_mask (8)
+    # km[2] all False -> 0 causal targets (no silent prompt fallback!)
     cnts = probe_math._row_scored_token_counts(3, 16, kl_mask=km, valid_mask=vm)
-    assert cnts == [7, 16, 8]
+    assert cnts == [7, 0, 0]
     assert probe_math._row_scored_token_counts(3, 16, kl_mask=None, valid_mask=None) == [16, 16, 16]
 
 

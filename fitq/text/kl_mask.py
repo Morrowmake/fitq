@@ -7,12 +7,14 @@ import hashlib
 import os
 from pathlib import Path
 from typing import Any
+import warnings
 import weakref
 
 import torch
 
 MIN_WINDOW_MASK_TOKENS = 64
 MIN_DOC_MASK_TOKENS = 32
+DEFAULT_RAW_BURN_IN = 64
 _TOK_PROBE_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "vocab.json")
 
 # (detect_markers, asst_open_markers, stop_close_markers, next_turn_close_markers)
@@ -95,6 +97,22 @@ def build_token_kl_mask_from_spans(n_tokens: int, spans: list[tuple[int, int]]) 
         for i in range(a, b):
             mask[i] = True
     return mask
+
+
+def build_raw_token_kl_mask(n_tokens: int, *, raw_burn_in: int = DEFAULT_RAW_BURN_IN) -> list[bool]:
+    """Build a token-aligned boolean KL mask for a raw unformatted document.
+
+    Excludes the first ``raw_burn_in`` tokens (default ``64``) from loss-side scoring so
+    low-context opening positions do not distort Fisher/KL statistics. Pass ``raw_burn_in=0``
+    for legacy all-token parity.
+    """
+    n = max(0, int(n_tokens))
+    burn = max(0, int(raw_burn_in))
+    if burn == 0:
+        return [True] * n
+    if burn >= n:
+        return [False] * n
+    return [False] * burn + [True] * (n - burn)
 
 
 _THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
@@ -562,13 +580,19 @@ def _match_any_at(seq: list[int], pos: int, needles: list[tuple[int, ...]]) -> t
     return None
 
 
-def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | None:
+def infer_kl_mask_from_tokens(
+    ids: torch.Tensor,
+    tok: Any,
+    *,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+) -> torch.Tensor | None:
     """Infer a token-aligned ``bool[B, S]`` KL mask for prebuilt ``tokens.pt`` directories without ``kl_mask.pt``.
 
     Detects common chat-template markers per row:
-      - Rows containing chat-template markers score ONLY assistant turn spans (and 0 tokens if a chat row
-        contains only system/user prompt tokens).
-      - Rows with no chat-template markers (raw prose/code/papers) score all tokens.
+      - Rows containing chat-template markers score ONLY assistant turn spans (and 0 tokens / all-False
+        if a chat row contains only system/user prompt tokens, never falling back to all-True).
+      - Rows with no chat-template markers (raw prose/code/papers) score tokens after ``raw_burn_in``
+        (default ``64``; pass ``0`` for legacy all-token parity).
     """
     if tok is None or not isinstance(ids, torch.Tensor) or ids.ndim != 2 or ids.numel() == 0:
         return None
@@ -622,7 +646,9 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
     compiled.sort(key=lambda item: not item[0])
 
     B, S = int(ids.shape[0]), int(ids.shape[1])
+    burn = max(0, int(raw_burn_in))
     out = torch.ones((B, S), dtype=torch.bool)
+    empty_chat_rows = 0
     for r in range(B):
         row = [int(x) for x in ids[r].tolist()]
         matched_fam = None
@@ -637,6 +663,8 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
         if matched_fam is None:
             matched_fam = fallback_fam
         if matched_fam is None:
+            if burn > 0:
+                out[r, : min(S, burn)] = False
             continue
         _det, opens, stops, nexts = matched_fam
         row_mask = [False] * S
@@ -664,7 +692,16 @@ def infer_kl_mask_from_tokens(ids: torch.Tensor, tok: Any) -> torch.Tensor | Non
                     continue
                 row_mask[pos] = True
                 pos += 1
+        if not any(row_mask):
+            empty_chat_rows += 1
         out[r] = torch.tensor(row_mask, dtype=torch.bool)
+    if empty_chat_rows > 0:
+        warnings.warn(
+            f"infer_kl_mask_from_tokens: {empty_chat_rows}/{B} chat-formatted row(s) had 0 assistant tokens "
+            "and were masked all-False (0 scored tokens).",
+            UserWarning,
+            stacklevel=2,
+        )
     return out
 
 
@@ -694,6 +731,7 @@ def summarize_kl_mask(
                 "total_tokens": len(idxs) * s,
                 "scored_tokens": len(idxs) * s,
                 "scored_fraction": 1.0,
+                "empty_masked_rows": 0,
                 "fallback_unmasked_rows": 0,
             }
             for d, idxs in sorted(by_dom_idx.items())
@@ -704,6 +742,7 @@ def summarize_kl_mask(
             "total_tokens": tot,
             "scored_tokens": tot,
             "scored_fraction": 1.0 if tot > 0 else 0.0,
+            "empty_masked_rows": 0,
             "fallback_unmasked_rows": 0,
             "by_domain": by_dom,
         }
@@ -713,18 +752,19 @@ def summarize_kl_mask(
     row_scored = [int(pred_mask[r].sum().item()) for r in range(n_rows)]
     tot = n_rows * pred_len
     scored = sum(row_scored)
-    fb_rows = sum(1 for c in row_scored if c == 0)
+    empty_rows = sum(1 for c in row_scored if c == 0)
     by_dom = {}
     for d, idxs in sorted(by_dom_idx.items()):
         d_tot = len(idxs) * pred_len
         d_scored = sum(row_scored[i] for i in idxs)
-        d_fb = sum(1 for i in idxs if row_scored[i] == 0)
+        d_empty = sum(1 for i in idxs if row_scored[i] == 0)
         by_dom[d] = {
             "rows": len(idxs),
             "total_tokens": d_tot,
             "scored_tokens": d_scored,
             "scored_fraction": round(float(d_scored) / float(max(1, d_tot)), 6),
-            "fallback_unmasked_rows": d_fb,
+            "empty_masked_rows": d_empty,
+            "fallback_unmasked_rows": 0,
         }
     return {
         "source": str(source),
@@ -732,7 +772,8 @@ def summarize_kl_mask(
         "total_tokens": tot,
         "scored_tokens": scored,
         "scored_fraction": round(float(scored) / float(max(1, tot)), 6),
-        "fallback_unmasked_rows": fb_rows,
+        "empty_masked_rows": empty_rows,
+        "fallback_unmasked_rows": 0,
         "by_domain": by_dom,
     }
 
@@ -758,6 +799,7 @@ def load_or_infer_kl_mask(
     *,
     model_dir: Path | str | None = None,
     tokenizer: Any = None,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
 ) -> tuple[torch.Tensor | None, str]:
     """Load ``kl_mask.pt`` alongside ``tokens.pt`` when present, else infer from chat template markers."""
     if text_dir is not None:
@@ -774,7 +816,7 @@ def load_or_infer_kl_mask(
                 return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
     tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir)
     if tok is not None:
-        inferred = infer_kl_mask_from_tokens(ids, tok)
+        inferred = infer_kl_mask_from_tokens(ids, tok, raw_burn_in=raw_burn_in)
         if inferred is not None:
             return inferred.contiguous(), "inferred"
     return None, "none"
@@ -792,7 +834,8 @@ def kl_mask_to_hout_scale(kl_mask: torch.Tensor) -> torch.Tensor:
     Matches ``fitq/eval.py`` and ``auto_sensitivity.py`` next-token alignment:
       - ``logits[t]`` predicts ``ids[t + 1]``, so position ``t in [0, S - 1)`` gets ``1.0`` iff ``kl_mask[r, t + 1]`` is True.
       - Position ``S - 1`` predicts beyond the window and receives ``0.0`` (for ``S > 1``).
-      - If a row has 0 scored positions (e.g. a chat row with no assistant tokens in window), falls back safely to all ``1.0``.
+      - Rows with 0 scored positions remain all ``0.0`` (contributing 0 loss-side gradient, never silently
+        scoring prompt tokens) and emit an explicit warning.
     """
     m = kl_mask.detach().cpu().to(torch.bool).contiguous()
     N, S = int(m.shape[0]), int(m.shape[1])
@@ -802,8 +845,13 @@ def kl_mask_to_hout_scale(kl_mask: torch.Tensor) -> torch.Tensor:
     else:
         scale[:, :-1] = m[:, 1:].float()
     empty_rows = scale.sum(dim=1) <= 0.0
-    if bool(empty_rows.any()):
-        scale[empty_rows] = 1.0
+    n_empty = int(empty_rows.sum().item())
+    if n_empty > 0:
+        warnings.warn(
+            f"kl_mask_to_hout_scale: {n_empty}/{N} row(s) have 0 scored tokens and will contribute 0.0 Fisher gradient.",
+            UserWarning,
+            stacklevel=2,
+        )
     return scale
 
 

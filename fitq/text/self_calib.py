@@ -43,6 +43,7 @@ import random
 import re
 import sys
 import threading
+import warnings
 import time
 from typing import Any
 import urllib.error
@@ -413,14 +414,21 @@ def _serialize_openai_tool_calls(tc: list[Any]) -> list[Any]:
     return out
 
 
-def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
-    """Load prompt seed records from a ``.jsonl`` or ``.jsonl.gz`` file."""
+def load_prompt_seeds(
+    path: Path | str | None = None, *, allow_assistant_turns: bool = False
+) -> list[dict[str, Any]]:
+    """Load prompt seed records from a ``.jsonl`` or ``.jsonl.gz`` file.
+
+    Refuses records containing off-policy ``assistant`` turns unless ``allow_assistant_turns=True``
+    (in which case a warning is emitted and imported prefix turns are tagged ``unscored_prefix_turns``).
+    """
     src = Path(path) if path is not None else DEFAULT_SEEDS_PATH
     if not src.is_file():
         raise SelfCalibError(f"prompt seed file not found: {src}")
 
     seeds: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
+    imported_asst_records = 0
     with _open_text_auto(src) as f:
         for lineno, line in enumerate(f, 1):
             line = line.strip()
@@ -470,6 +478,14 @@ def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
                         break
             if not messages:
                 raise SelfCalibError(f"{src}:{lineno}: record has no usable 'messages' or prompt text")
+            has_asst_turn = any(str(m.get("role", "")).strip().lower() == "assistant" for m in messages)
+            if has_asst_turn:
+                if not allow_assistant_turns:
+                    raise SelfCalibError(
+                        f"{src}:{lineno}: prompt seed contains off-policy 'assistant' turn "
+                        "(strip assistant turns from seeds or pass allow_assistant_turns=True)"
+                    )
+                imported_asst_records += 1
 
             raw_id = obj.get("id")
             if isinstance(raw_id, str) and raw_id.strip():
@@ -493,10 +509,19 @@ def load_prompt_seeds(path: Path | str | None = None) -> list[dict[str, Any]]:
             tools = _extract_record_tools(obj)
             if tools:
                 rec["tools"] = tools
+            if has_asst_turn:
+                rec["unscored_prefix_turns"] = len(messages)
             seeds.append(rec)
 
     if not seeds:
         raise SelfCalibError(f"{src}: prompt seed file contains 0 records")
+    if imported_asst_records > 0:
+        warnings.warn(
+            f"{src}: {imported_asst_records} prompt seed(s) contain imported assistant turns; "
+            "they will be marked unscored in kl_mask.",
+            UserWarning,
+            stacklevel=2,
+        )
     return seeds
 
 
@@ -1349,6 +1374,7 @@ def run_self_calib(
     timeout: float = 300.0,
     retries: int = 2,
     report_json: str | Path | None = None,
+    allow_assistant_turns: bool = False,
 ) -> dict[str, Any]:
     """Execute on-policy self-calibration generation with full quality & hygiene gates."""
     url = _normalize_completions_url(base_url)
@@ -1372,7 +1398,7 @@ def run_self_calib(
         raise SelfCalibError(f"--external-anchor must be in [0.0, 1.0), got {external_anchor}")
 
     parsed_mix = None if no_thinking_toggle else parse_thinking_mix(thinking_mix)
-    seeds = load_prompt_seeds(prompts_path)
+    seeds = load_prompt_seeds(prompts_path, allow_assistant_turns=allow_assistant_turns)
     if eff_count > len(seeds):
         print(
             f"[fitq self-calib] WARNING: requested count {eff_count} exceeds available prompts ({len(seeds)}); "
@@ -1589,6 +1615,8 @@ def run_self_calib(
                     out_rec[meta_k] = prompt_rec[meta_k]
             if "tools" in prompt_rec:
                 out_rec["tools"] = prompt_rec["tools"]
+            if prompt_rec.get("unscored_prefix_turns", 0) > 0:
+                out_rec["unscored_prefix_turns"] = int(prompt_rec["unscored_prefix_turns"])
             return prompt_rec["id"], out_rec, None, is_nat_eos, t2_tried, t2_ok, t2_rej
 
         work_queue: deque[tuple[dict[str, Any], str, bool]] = deque((p, m, False) for p, m in pending)
@@ -1886,91 +1914,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument("--top-k", type=int, default=None, help="Optional top-k sampling parameter")
     p.add_argument("--presence-penalty", type=float, default=None, help="Optional presence_penalty parameter")
-    p.add_argument(
-        "--max-tokens",
-        type=int,
-        default=DEFAULT_MAX_TOKENS,
-        help=f"Maximum completion tokens per reply (default: {DEFAULT_MAX_TOKENS})",
-    )
-    p.add_argument(
-        "--max-think-chars",
-        type=int,
-        default=DEFAULT_MAX_THINK_CHARS,
-        help=(
-            f"Maximum reasoning/think characters allowed per reply before rejecting as 'think_too_long' "
-            f"and backfilling from unused domain spares (default: {DEFAULT_MAX_THINK_CHARS} ~= 1,200 tokens; "
-            "0 disables)"
-        ),
-    )
-    p.add_argument(
-        "--min-answer-tokens",
-        type=int,
-        default=DEFAULT_MIN_ANSWER_TOKENS,
-        help=(
-            f"Minimum estimated non-<think> final-answer tokens for non-tool replies before rejecting as "
-            f"'answer_too_short' and backfilling from unused domain spares (default: {DEFAULT_MIN_ANSWER_TOKENS}; 0 disables)"
-        ),
-    )
-    p.add_argument(
-        "--turns",
-        type=int,
-        choices=(1, 2),
-        default=DEFAULT_TURNS,
-        help=(
-            "Assistant turns to generate per prompt (default: 1; set 2 to append a domain-appropriate follow-up "
-            "or simulated tool observation when an agentic/chat/code/structured doc finishes below --min-doc-tokens)"
-        ),
-    )
-    p.add_argument(
-        "--min-doc-tokens",
-        type=int,
-        default=DEFAULT_MIN_DOC_TOKENS,
-        help=(
-            f"Estimated total document token threshold below which --turns 2 generates a second turn "
-            f"(default: {DEFAULT_MIN_DOC_TOKENS})"
-        ),
-    )
-    p.add_argument(
-        "--api-key",
-        default=None,
-        help="Optional Bearer API key (falls back to OPENAI_API_KEY environment variable)",
-    )
-    p.add_argument(
-        "--thinking-mix",
-        default=DEFAULT_THINKING_MIX,
-        help=(
-            f"Reasoning-effort mix as 'max,med,low,off' (default: {DEFAULT_THINKING_MIX} = low:50,off:50; "
-            "also accepts e.g. '10,15,25,50' or named pairs such as 'on:50,off:50')"
-        ),
-    )
-    p.add_argument(
-        "--no-thinking-toggle",
-        action="store_true",
-        help="Disable chat_template_kwargs/reasoning_effort injection (for single-mode non-reasoning models)",
-    )
+    p.add_argument("--max-tokens", type=int, default=DEFAULT_MAX_TOKENS,
+                   help=f"Maximum completion tokens per reply (default: {DEFAULT_MAX_TOKENS})")
+    p.add_argument("--max-think-chars", type=int, default=DEFAULT_MAX_THINK_CHARS,
+                   help=f"Max reasoning/think chars before 'think_too_long' backfill (default: {DEFAULT_MAX_THINK_CHARS}; 0 disables)")
+    p.add_argument("--min-answer-tokens", type=int, default=DEFAULT_MIN_ANSWER_TOKENS,
+                   help=f"Min non-<think> answer tokens before 'answer_too_short' backfill (default: {DEFAULT_MIN_ANSWER_TOKENS}; 0 disables)")
+    p.add_argument("--turns", type=int, choices=(1, 2), default=DEFAULT_TURNS,
+                   help="Assistant turns per prompt (default: 1; set 2 for follow-up/tool turn below --min-doc-tokens)")
+    p.add_argument("--min-doc-tokens", type=int, default=DEFAULT_MIN_DOC_TOKENS,
+                   help=f"Doc token threshold below which --turns 2 generates a second turn (default: {DEFAULT_MIN_DOC_TOKENS})")
+    p.add_argument("--api-key", default=None, help="Optional Bearer API key (falls back to OPENAI_API_KEY)")
+    p.add_argument("--thinking-mix", default=DEFAULT_THINKING_MIX,
+                   help=f"Reasoning-effort mix 'max,med,low,off' or named pairs (default: {DEFAULT_THINKING_MIX})")
+    p.add_argument("--no-thinking-toggle", action="store_true",
+                   help="Disable chat_template_kwargs/reasoning_effort injection (for single-mode non-reasoning models)")
     p.add_argument("--no-reasoning-effort", action="store_true",
                    help="Send chat_template_kwargs.enable_thinking without the reasoning_effort field")
     p.add_argument("--preserve-thinking", action=argparse.BooleanOptionalAction, default=None,
                    help="Optional chat_template_kwargs.preserve_thinking control (--preserve-thinking / --no-preserve-thinking)")
-    p.add_argument(
-        "--external-anchor",
-        type=float,
-        default=DEFAULT_EXTERNAL_ANCHOR,
-        help=(
-            f"Fraction of final corpus blended from diverse external docs (default: {DEFAULT_EXTERNAL_ANCHOR} = "
-            "65%% on-policy / 35%% external anchor; 0.0 disables blending)"
-        ),
-    )
-    p.add_argument(
-        "--resume",
-        action="store_true",
-        help="Resume an interrupted run by skipping prompt IDs already saved in the checkpoint or output file",
-    )
-    p.add_argument(
-        "--allow-partial",
-        action="store_true",
-        help="Write accepted records even when natural-EOS rate drops below 95%% (default refuses)",
-    )
+    p.add_argument("--external-anchor", type=float, default=DEFAULT_EXTERNAL_ANCHOR,
+                   help=f"External anchor blend fraction (default: {DEFAULT_EXTERNAL_ANCHOR}; 0.0 disables)")
+    p.add_argument("--resume", action="store_true", help="Resume an interrupted run by skipping saved prompt IDs")
+    p.add_argument("--allow-partial", action="store_true",
+                   help="Write accepted records even when natural-EOS rate drops below 95%% (default refuses)")
     p.add_argument("--seed", type=int, default=0, help="Deterministic prompt/anchor sampling seed (default: 0)")
     p.add_argument("--timeout", type=float, default=300.0, help="Per-request HTTP timeout in seconds (default: 300)")
     p.add_argument("--retries", type=int, default=2, help="Transient HTTP retry count (default: 2)")
@@ -1984,32 +1951,16 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         summary = run_self_calib(
-            base_url=args.base_url,
-            model=args.model,
-            out_path=args.out,
-            prompts_path=args.prompts,
-            count=args.count,
-            preset=args.preset,
-            concurrency=args.concurrency,
-            temperature=args.temperature,
-            top_p=args.top_p,
-            top_k=args.top_k,
-            presence_penalty=args.presence_penalty,
-            max_tokens=args.max_tokens,
-            max_think_chars=args.max_think_chars,
-            min_answer_tokens=args.min_answer_tokens,
-            turns=args.turns,
-            min_doc_tokens=args.min_doc_tokens,
-            api_key=args.api_key,
+            base_url=args.base_url, model=args.model, out_path=args.out, prompts_path=args.prompts,
+            count=args.count, preset=args.preset, concurrency=args.concurrency,
+            temperature=args.temperature, top_p=args.top_p, top_k=args.top_k,
+            presence_penalty=args.presence_penalty, max_tokens=args.max_tokens,
+            max_think_chars=args.max_think_chars, min_answer_tokens=args.min_answer_tokens,
+            turns=args.turns, min_doc_tokens=args.min_doc_tokens, api_key=args.api_key,
             thinking_mix=args.thinking_mix, no_thinking_toggle=args.no_thinking_toggle,
             no_reasoning_effort=args.no_reasoning_effort, preserve_thinking=args.preserve_thinking,
-            external_anchor=args.external_anchor,
-            resume=args.resume,
-            allow_partial=args.allow_partial,
-            seed=args.seed,
-            timeout=args.timeout,
-            retries=args.retries,
-            report_json=args.report_json,
+            external_anchor=args.external_anchor, resume=args.resume, allow_partial=args.allow_partial,
+            seed=args.seed, timeout=args.timeout, retries=args.retries, report_json=args.report_json,
         )
     except SelfCalibError as exc:
         print(f"[fitq self-calib] ERROR: {exc}", file=sys.stderr)

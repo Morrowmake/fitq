@@ -1239,6 +1239,7 @@ def _build_eval_report(
         scored_tot = int(text_info_1["scored_tokens"]) + int(text_info_2["scored_tokens"])
         valid_tot = int(text_info_1["total_valid_tokens"]) + int(text_info_2["total_valid_tokens"])
         fb_tot = int(text_info_1.get("fallback_unmasked_rows", 0)) + int(text_info_2.get("fallback_unmasked_rows", 0))
+        empty_tot = int(text_info_1.get("empty_masked_rows", 0)) + int(text_info_2.get("empty_masked_rows", 0))
         km_mode_c = str(text_info_1.get("kl_mask_mode", "off" if text_info_1["score_tokens_mode"] == "all" else "auto"))
         text_info: dict[str, Any] = {
             "source": text_info_1["source"],
@@ -1253,8 +1254,9 @@ def _build_eval_report(
             "total_valid_tokens": valid_tot,
             "score_tokens_mode": text_info_1["score_tokens_mode"],
             "kl_mask_mode": km_mode_c,
+            "empty_masked_rows": empty_tot,
             "fallback_unmasked_rows": fb_tot,
-            "kl_mask_summary": build_kl_mask_summary(scored_tot, valid_tot, fb_tot),
+            "kl_mask_summary": build_kl_mask_summary(scored_tot, valid_tot, fb_tot, empty_masked_rows=empty_tot),
             "unpacked_single_doc": True,
             "chat_rows": int(text_info_1.get("chat_rows", 0)) + int(text_info_2.get("chat_rows", 0)),
             "assistant_masked_rows": int(text_info_1.get("assistant_masked_rows", 0)) + int(text_info_2.get("assistant_masked_rows", 0)),
@@ -1456,6 +1458,7 @@ def _build_eval_report(
         int(n_tokens),
         int(text_info["total_valid_tokens"]),
         int(text_info.get("fallback_unmasked_rows", 0)),
+        empty_masked_rows=int(text_info.get("empty_masked_rows", 0)),
     )
     report: dict = {
         "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),

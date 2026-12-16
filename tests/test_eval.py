@@ -2529,9 +2529,8 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     txt_nt = "".join(chr(int(x)) for x in ids_nt[0].tolist())
     assert "KEEP_THIS_QUESTION" in txt_nt, "eval must never drop the user question to jump mid-<think>"
 
-    # 4. Safe fallback when chat row has 0 masked assistant tokens inside window: fallback_unmasked_rows == 1, no NaN!
+    # 4. Empty/unmatched chat row MUST stay all-False (0 scored tokens, never silently scoring prompt!)
     no_asst_jsonl = tmp_path / "zero_asst_win.jsonl"
-    # Long user prompt (>64 tokens) + tiny 1-token assistant reply (<eff_doc) -> 0 assistant tokens in [0..64)!
     no_asst_rec = {
         "category": "chat",
         "messages": [
@@ -2541,16 +2540,33 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     }
     no_asst_jsonl.write_text(json.dumps(no_asst_rec) + "\n", encoding="utf-8")
     monkeypatch.setattr("fitq.eval_text._find_assistant_token_spans", lambda *a, **kw: [])
-    rep_fb = evaluate_checkpoint(
-        orig_dir, q_p8, [str(no_asst_jsonl)], rows=1, seq_len=64, kl_mask="auto",
-        device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
-    )
-    assert rep_fb["kl_mask_mode"] == "auto"
-    assert rep_fb["kl_mask_summary"]["fallback_unmasked_rows"] == 1
-    assert rep_fb["kl_mask_summary"]["scored_tokens"] == rep_fb["kl_mask_summary"]["total_tokens"] > 0
-    assert math.isfinite(rep_fb["metrics"]["kl_mean"])
-    assert math.isfinite(rep_fb["metrics"]["rev_kl_mean"])
+    with pytest.warns(UserWarning, match="0 assistant tokens"), pytest.raises(EvalError, match="Zero scored tokens"):
+        evaluate_checkpoint(
+            orig_dir, q_p8, [str(no_asst_jsonl)], rows=1, seq_len=64, kl_mask="auto",
+            device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+        )
     monkeypatch.undo()
+    # Mixed batch (1 prompt-only chat row + 1 valid chat row): empty row contributes 0 scored tokens, no NaN!
+    mixed_jsonl = tmp_path / "mixed_empty_chat.jsonl"
+    prompt_only_rec = {"category": "chat", "messages": [{"role": "user", "content": "U" * 80}]}
+    valid_chat_rec = {
+        "category": "chat",
+        "messages": [{"role": "user", "content": "Hello"}, {"role": "assistant", "content": "VALID_REPLY_12345678"}],
+    }
+    mixed_jsonl.write_text(
+        json.dumps(prompt_only_rec) + "\n" + json.dumps(valid_chat_rec) + "\n", encoding="utf-8"
+    )
+    with pytest.warns(UserWarning, match="0 assistant tokens"):
+        rep_mix = evaluate_checkpoint(
+            orig_dir, q_p8, [str(mixed_jsonl)], rows=2, seq_len=64, kl_mask="auto",
+            device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
+        )
+    assert rep_mix["kl_mask_mode"] == "auto"
+    assert rep_mix["kl_mask_summary"]["empty_masked_rows"] == 1
+    assert rep_mix["kl_mask_summary"]["fallback_unmasked_rows"] == 0
+    assert rep_mix["metrics"]["doc_count"] == 1
+    assert math.isfinite(rep_mix["metrics"]["kl_mean"])
+    assert math.isfinite(rep_mix["metrics"]["rev_kl_mean"])
 
     # 5. End-to-end 1-GPU vs 2-GPU shard parity preserves kl_mask_mode & kl_mask_summary identically (0.0 delta)
     # Pin both parent and CPU worker subprocesses to 1 OpenMP/MKL thread so FP32 CPU GEMM reduction order is

@@ -44,7 +44,9 @@ from fitq.text.chat import (
     _normalize_tool_calls,
 )
 from fitq.text.kl_mask import (
+    DEFAULT_RAW_BURN_IN,
     allocate_single_doc_rows_by_tokens,
+    build_raw_token_kl_mask,
     build_token_kl_mask_from_spans,
     pack_stream_docs_guarded,
     select_chat_window_start,
@@ -761,15 +763,30 @@ def _render_structured_doc(doc: StructuredDoc, tok: Any) -> str:
     return doc.text
 
 
-def _doc_kl_mask(doc: StructuredDoc | None, rendered: str, ids: list[int], tok: Any) -> list[bool]:
-    """Compute token-aligned KL mask for one document (assistant-only for chat, all-True for raw text)."""
+def _doc_kl_mask(
+    doc: StructuredDoc | None,
+    rendered: str,
+    ids: list[int],
+    tok: Any,
+    *,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+) -> list[bool]:
+    """Compute token-aligned KL mask for one document (assistant-only for chat, burn-in raw mask for raw text)."""
     if doc is None or doc.messages is None:
-        return [True] * len(ids)
-    has_asst = any(str(m.get("role", "")).strip().lower() == "assistant" for m in doc.messages)
+        return build_raw_token_kl_mask(len(ids), raw_burn_in=raw_burn_in)
+    min_turn = max(0, int(getattr(doc, "unscored_prefix_turns", 0) or 0))
+    has_asst = any(
+        str(m.get("role", "")).strip().lower() == "assistant"
+        for idx, m in enumerate(doc.messages)
+        if idx >= min_turn
+    )
     if not has_asst:
         return [False] * len(ids)
     want_thinking = _has_reasoning_trace(doc.messages)
-    spans = find_assistant_token_spans(doc.messages, tok, rendered, ids, enable_thinking=want_thinking, tools=doc.tools)
+    spans = find_assistant_token_spans(
+        doc.messages, tok, rendered, ids,
+        enable_thinking=want_thinking, tools=doc.tools, min_turn_index=min_turn,
+    )
     return build_token_kl_mask_from_spans(len(ids), spans)
 
 
@@ -790,6 +807,7 @@ def _pack_single_bucket(
     chat_docs: list[StructuredDoc | None] | None = None,
     bucket_sd: str | None = None,
     conv_seam_width: int = 1,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack one homogeneous bucket (category or sub-domain) into ``seq_len`` rows with aligned ``kl_mask``."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
@@ -810,7 +828,7 @@ def _pack_single_bucket(
                     continue
                 cdoc = chat_docs[doc_idx] if (chat_docs is not None and doc_idx < len(chat_docs)) else None
                 is_chat_doc = cdoc is not None and cdoc.messages is not None
-                docs_stream.append((ids, _doc_kl_mask(cdoc, txt, ids, tok), is_chat_doc))
+                docs_stream.append((ids, _doc_kl_mask(cdoc, txt, ids, tok, raw_burn_in=raw_burn_in), is_chat_doc))
                 tot_tok += len(ids) + 1
                 if need_tokens is not None and tot_tok >= need_tokens + seq_len:
                     break
@@ -847,7 +865,7 @@ def _pack_single_bucket(
                 continue
             cdoc = chat_docs[doc_idx] if (chat_docs is not None and doc_idx < len(chat_docs)) else None
             is_chat_doc = cdoc is not None and cdoc.messages is not None
-            dmask = _doc_kl_mask(cdoc, txt, ids, tok)
+            dmask = _doc_kl_mask(cdoc, txt, ids, tok, raw_burn_in=raw_burn_in)
             doc_sd = sub_domains[doc_idx] if (sub_domains is not None and doc_idx < len(sub_domains)) else bucket_sd
             doc_sl = sub_langs[doc_idx] if (sub_langs is not None and doc_idx < len(sub_langs)) else None
             meta = (doc_sd if doc_sd is not None else bucket_sd, doc_sl)
@@ -1024,6 +1042,7 @@ def _pack_category_rows_with_masks(
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
     conv_seam_width: int = 1,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
     """Pack documents of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
@@ -1038,7 +1057,7 @@ def _pack_category_rows_with_masks(
             texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
             prefer_unbroken=prefer_unbroken, no_stitch=no_stitch, pack_mode=pack_mode,
             sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, bucket_sd=single_sd,
-            conv_seam_width=conv_seam_width,
+            conv_seam_width=conv_seam_width, raw_burn_in=raw_burn_in,
         )
 
     assert sub_domains is not None
@@ -1069,6 +1088,7 @@ def _pack_category_rows_with_masks(
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
             bucket_sd=(k if k else None),
             conv_seam_width=conv_seam_width,
+            raw_burn_in=raw_burn_in,
         )
 
     packed_sd = {k: _pack_sd(k, init_cap) for k in sd_keys}
@@ -1260,6 +1280,7 @@ def ingest_calibration_text(
     max_rows: int | None = None,
     pad_coverage_from_default: bool = True,
     default_coverage_path: Path | str | None = None,
+    raw_burn_in: int = DEFAULT_RAW_BURN_IN,
 ) -> dict:
     """Ingest calibration text into ``out_dir/tokens.pt`` + ``out_dir/manifest.json`` (deterministic & resumable).
 
@@ -1289,6 +1310,9 @@ def ingest_calibration_text(
         raise IngestError(f"target_tokens ({target_tokens}) must be >= 0")
     if max_rows is not None and int(max_rows) < 1:
         raise IngestError(f"max_rows ({max_rows}) must be >= 1")
+    eff_raw_burn_in = int(raw_burn_in)
+    if eff_raw_burn_in < 0:
+        raise IngestError(f"raw_burn_in ({raw_burn_in}) must be >= 0")
 
     weights = parse_domain_weights(domain_weights)
     model_path = Path(model_dir)
@@ -1331,6 +1355,7 @@ def ingest_calibration_text(
         "no_stitch": bool(no_stitch),
         "pad_coverage_from_default": bool(pad_coverage_from_default),
         "pad_source_sha256": pad_src_sha,
+        "raw_burn_in": eff_raw_burn_in,
     }
     if seam_w > 1 and not is_single_doc:
         sig_payload["conv_seam_width"] = int(seam_w)
@@ -1427,6 +1452,7 @@ def ingest_calibration_text(
             sub_domains=by_cat_sub_domains[cat],
             chat_docs=by_cat_docs[cat],
             conv_seam_width=seam_w,
+            raw_burn_in=eff_raw_burn_in,
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
@@ -1590,6 +1616,7 @@ def ingest_calibration_text(
                     sub_domains=pad_by_cat_sd[p_cat],
                     chat_docs=pad_by_cat_docs[p_cat],
                     conv_seam_width=seam_w,
+                    raw_burn_in=eff_raw_burn_in,
                 )
                 deduped_rows: list[PackedRow] = []
                 for idx_r, r in enumerate(p_rows):
@@ -1669,7 +1696,9 @@ def ingest_calibration_text(
         _select_long_context_rows_impl(
             by_cat, by_cat_docs, by_cat_sub_domains, tok, long_rows=want_long_rows, long_seq_len=eff_long_seq_len,
             min_seq_len=int(seq_len), seed=int(seed), pad_id=resolve_pad_token_id(tok),
-            encode_batch=_encode_batch, doc_kl_mask=_doc_kl_mask, exclude_rows=all_rows,
+            encode_batch=_encode_batch,
+            doc_kl_mask=lambda d, r, i, t: _doc_kl_mask(d, r, i, t, raw_burn_in=eff_raw_burn_in),
+            exclude_rows=all_rows,
         )
         if want_long_rows > 0
         else ([], [], [], [])
@@ -1726,6 +1755,7 @@ def ingest_calibration_text(
         "kl_scored_tokens": kl_scored_tok,
         "kl_total_tokens": kl_total_tok,
         "kl_scored_fraction": round(float(kl_scored_tok) / float(max(1, kl_total_tok)), 6),
+        "raw_burn_in": eff_raw_burn_in,
         "files": files_rec,
     }
     if is_single_doc:
@@ -1777,9 +1807,12 @@ def find_assistant_token_spans(
     *,
     enable_thinking: bool | None = None,
     tools: list[dict[str, Any]] | None = None,
+    min_turn_index: int = 0,
 ) -> list[tuple[int, int]]:
     """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``."""
+    orig_n = len(msgs)
     norm_msgs = _merge_leading_system_messages(msgs)
+    eff_min_turn = max(0, int(min_turn_index) - (orig_n - len(norm_msgs)))
     want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
     char_spans: list[tuple[int, int]] = []
     n_full = len(full_str)
@@ -1787,7 +1820,7 @@ def find_assistant_token_spans(
 
     for i, msg in enumerate(norm_msgs):
         role = str(msg.get("role", "")).strip().lower()
-        if role != "assistant":
+        if role != "assistant" or i < eff_min_turn:
             non_asst = str(msg.get("content", "")).strip()
             if non_asst:
                 pos_na = full_str.find(non_asst, cursor)

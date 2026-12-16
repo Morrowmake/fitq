@@ -30,6 +30,7 @@ class StructuredDoc:
     reasoning_effort: str | None = None
     preserve_thinking: bool | None = None
     enable_thinking: bool | None = None
+    unscored_prefix_turns: int = 0
 
 
 def open_text_auto(path: Path, *, errors: str | None = None):
@@ -66,7 +67,9 @@ def _record_to_structured_doc(
     if msgs is not None:
         tools = _extract_record_tools(obj)
         re_val, pt_val, et_val = extract_thinking_controls(obj)
-        doc = StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val)
+        raw_up = obj.get("unscored_prefix_turns")
+        up_val = max(0, int(raw_up)) if isinstance(raw_up, int) and not isinstance(raw_up, bool) else 0
+        doc = StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val, up_val)
         return doc, sum(_message_char_len(m) for m in msgs)
     if plain.strip():
         return StructuredDoc(cat, None, plain, None, sub_dom, sub_lang), len(plain)

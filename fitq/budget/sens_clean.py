@@ -235,7 +235,7 @@ def _stream_kl_batched(
     When ``kl_mask`` (token-aligned ``bool[B, S]``) is provided, follows ``fitq/eval.py`` causal next-token
     alignment: hidden state ``h[r, t]`` predicts ``ids[r, t + 1]``, so position ``t in [0, S - 1)`` is scored
     iff ``kl_mask[r, t + 1]`` is True. Computes ``arch.logits`` ONLY on selected positions; rows with 0 True
-    prediction positions fall back safely to valid positions (never dividing by zero or scoring padded tokens).
+    prediction positions contribute exact 0.0 KL (never silently falling back to prompt tokens).
     """
     K = len(targets)
     if K == 0:
@@ -257,11 +257,10 @@ def _stream_kl_batched(
             if valid_mask is not None:
                 pos_mask = pos_mask & (valid_mask[r, 1:].bool() if S > 1 else valid_mask[r, :1].bool())
             active_idx = torch.nonzero(pos_mask, as_tuple=False).squeeze(-1)
-            if active_idx.numel() == 0 and valid_mask is not None:
-                active_idx = torch.nonzero(valid_mask[r].bool(), as_tuple=False).squeeze(-1)
-            if active_idx.numel() == 0:
-                active_idx = torch.arange(max(1, S - 1), dtype=torch.int64)
             n_scored = int(active_idx.numel())
+            if n_scored == 0:
+                inv_s_list.append(0.0)
+                continue
             inv_s = 1.0 / float(n_scored)
             slices = [active_idx[c0 : min(n_scored, c0 + step)] for c0 in range(0, n_scored, step)]
         else:

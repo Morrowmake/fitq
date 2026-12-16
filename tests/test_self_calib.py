@@ -128,22 +128,14 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     gz_size = sc.DEFAULT_SEEDS_PATH.stat().st_size
     assert 1_000_000 <= gz_size <= 8_000_000, f"unexpected compressed seed bank size: {gz_size} bytes"
 
-    # Every seed MUST end on a user or tool prompt prefix (zero trailing assistant answers)
-    tool_multi = 0
+    # Every seed MUST end on a user prompt with 0 off-policy assistant/tool turns (only system/user roles)
     for s in seeds:
         assert len(s["messages"]) >= 1
-        last_role = s["messages"][-1]["role"]
-        if s["category"] == "agentic" and len(s["messages"]) > 1:
-            assert last_role == "tool", f"multi-turn agentic seed {s['id']} ends on {last_role!r}"
-            assert any(
-                m["role"] == "assistant" and isinstance(m.get("tool_calls"), list) and len(m["tool_calls"]) >= 1
-                for m in s["messages"]
-            ), f"multi-turn agentic seed {s['id']} missing assistant tool_calls"
-            assert s["messages"][-1].get("tool_call_id") and s["messages"][-1].get("name")
-            tool_multi += 1
-        else:
-            assert last_role == "user", f"seed {s['id']} ends on non-user turn {last_role!r}"
-    assert tool_multi == 90, f"expected 90 multi-turn role:tool seeds, got {tool_multi}"
+        roles = [str(m["role"]).strip().lower() for m in s["messages"]]
+        assert "assistant" not in roles, f"seed {s['id']} contains off-policy assistant turn"
+        assert all(r in ("system", "user") for r in roles), f"seed {s['id']} has unexpected roles {roles}"
+        assert roles[-1] == "user", f"seed {s['id']} ends on non-user turn {roles[-1]!r}"
+    assert sum(1 for s in seeds if s.get("sub_domain") == "tools_multistep") == 90
 
     man = json.loads((sc.DEFAULT_SEEDS_PATH.parent / "default_corpora_manifest.json").read_text(encoding="utf-8"))
     cats = Counter(s["category"] for s in seeds)
@@ -921,12 +913,18 @@ def test_bundled_corpora_no_secret_patterns():
 
 
 def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp_path: Path):
-    """load_prompt_seeds() preserves assistant tool_calls (OpenAI JSON-string arguments), tool_call_id, name,
-    and tools across 3-turn and 5-turn role:tool prefixes, forwards them intact to /v1/chat/completions,
-    and ingests them cleanly (with planted-fault RED control proving stripping fails)."""
+    """Bundled seeds contain 0 off-policy assistant turns; explicit allow_assistant_turns=True preserves
+    assistant tool_calls (OpenAI JSON-string arguments), tool_call_id, name, and tools across 3-turn and
+    5-turn role:tool prefixes, marks imported prefix turns unscored, and refuses without allow_assistant_turns."""
     all_seeds = sc.load_prompt_seeds()
-    mt_seeds = [s for s in all_seeds if s["category"] == "agentic" and len(s["messages"]) > 1]
-    assert len(mt_seeds) == 90
+    # 1. Bundled seeds MUST have 0 off-policy assistant turns while retaining tools schemas on agentic seeds
+    assert not any(
+        str(m.get("role", "")).strip().lower() == "assistant"
+        for s in all_seeds
+        for m in s["messages"]
+    )
+    agentic_tools_seeds = [s for s in all_seeds if s["category"] == "agentic" and s.get("tools")]
+    assert len(agentic_tools_seeds) == 298
 
     def _check_mt_invariants(recs: list[dict[str, Any]]) -> None:
         assert len(recs) > 0
@@ -947,16 +945,43 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
                 assert tm.get("tool_call_id") in seen_call_ids, f"{rec['id']}: missing/mismatched tool_call_id"
                 assert isinstance(tm.get("name"), str) and tm["name"].strip(), f"{rec['id']}: missing tool name"
 
-    # 1. All 96 bundled multi-turn tool seeds satisfy every invariant!
-    _check_mt_invariants(mt_seeds)
-    has_3turn = any(len(s["messages"]) == 3 for s in mt_seeds)
-    has_5turn = any(len(s["messages"]) == 5 for s in mt_seeds)
-    assert has_3turn and has_5turn
+    sample_tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "lookup_stock",
+                "description": "Check warehouse stock for a SKU",
+                "parameters": {"type": "object", "properties": {"sku": {"type": "string"}, "qty": {"type": "integer"}}},
+            },
+        }
+    ]
+    sample_3t = {
+        "id": "custom_3turn",
+        "category": "agentic",
+        "sub_domain": "tools_multistep",
+        "tools": sample_tools,
+        "messages": [
+            {"role": "user", "content": "Check stock for SKU-1."},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "lookup_stock", "arguments": '{"sku": "SKU-1", "qty": 1}'}}]},
+            {"role": "tool", "tool_call_id": "call_1", "name": "lookup_stock", "content": '{"in_stock": 14}'},
+        ],
+    }
+    sample_5t = {
+        "id": "custom_5turn",
+        "category": "agentic",
+        "sub_domain": "tools_multistep",
+        "tools": sample_tools,
+        "messages": [
+            {"role": "user", "content": "Compare SKU-1 and SKU-2."},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_a", "type": "function", "function": {"name": "lookup_stock", "arguments": '{"sku": "SKU-1", "qty": 2}'}}]},
+            {"role": "tool", "tool_call_id": "call_a", "name": "lookup_stock", "content": '{"in_stock": 14}'},
+            {"role": "assistant", "content": "", "tool_calls": [{"id": "call_b", "type": "function", "function": {"name": "lookup_stock", "arguments": '{"sku": "SKU-2", "qty": 2}'}}]},
+            {"role": "tool", "tool_call_id": "call_b", "name": "lookup_stock", "content": '{"in_stock": 9}'},
+        ],
+    }
 
-    # 2. Custom seed with dict function.arguments is serialized to OpenAI JSON-string cleanly
+    # 2. Custom seed with assistant turns refuses by default, and succeeds with warning under allow_assistant_turns=True
     custom_p = tmp_path / "mt_dict_args.jsonl"
-    sample_5t = next(s for s in mt_seeds if len(s["messages"]) == 5)
-    sample_3t = next(s for s in mt_seeds if len(s["messages"]) == 3)
     dict_arg_rec = json.loads(json.dumps(sample_3t))
     dict_arg_rec["id"] = "custom_dict_args"
     dict_arg_rec["messages"][1]["tool_calls"][0]["function"]["arguments"] = {"sku": "SKU-1", "qty": 3}
@@ -964,8 +989,13 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
         "\n".join(json.dumps(r, ensure_ascii=False) for r in (sample_3t, sample_5t, dict_arg_rec)) + "\n",
         encoding="utf-8",
     )
-    loaded_custom = sc.load_prompt_seeds(custom_p)
+    with pytest.raises(sc.SelfCalibError, match="off-policy 'assistant' turn"):
+        sc.load_prompt_seeds(custom_p)
+    with pytest.warns(UserWarning, match="imported assistant turns"):
+        loaded_custom = sc.load_prompt_seeds(custom_p, allow_assistant_turns=True)
     _check_mt_invariants(loaded_custom)
+    assert loaded_custom[0]["unscored_prefix_turns"] == 3
+    assert loaded_custom[1]["unscored_prefix_turns"] == 5
     assert loaded_custom[2]["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"sku": "SKU-1", "qty": 3}'
 
     # 3. End-to-end HTTP forwarding through run_self_calib -> fitq.text.ingest preserves all turns & metadata
@@ -993,7 +1023,7 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
         }
 
     out_gz = tmp_path / "mt_out.jsonl.gz"
-    with _MockOpenAIServer(_mt_handler) as srv:
+    with _MockOpenAIServer(_mt_handler) as srv, pytest.warns(UserWarning, match="imported assistant turns"):
         summ = sc.run_self_calib(
             base_url=srv.base_url,
             model="demo-bf16",
@@ -1004,6 +1034,7 @@ def test_multiturn_tool_seeds_preserve_fields_end_to_end_and_planted_control(tmp
             turns=1,
             external_anchor=0.0,
             no_thinking_toggle=True,
+            allow_assistant_turns=True,
         )
     assert summ["accepted"] == 3 and summ["wrote_output"] is True
     assert len(seen_payloads) == 3
