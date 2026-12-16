@@ -7,19 +7,20 @@
   <br><br>
   <a href="https://x.com/Morrowmake" target="_blank" rel="noopener noreferrer"><img src="https://img.shields.io/badge/Follow%20on%20X-@Morrowmake-000000?style=for-the-badge&logo=x&logoColor=white" alt="Follow @Morrowmake on X" height="28" /></a>
   <a href="FORMAT.md"><img src="https://img.shields.io/badge/FITQ%20Spec-v1%20(CC%20BY%204.0)-D97706?style=for-the-badge" alt="FITQ Specification v1 (CC BY 4.0)" height="28" /></a>
+  <a href="docs/FORMAT_2_DEV.md"><img src="https://img.shields.io/badge/FITQ%202.0--dev-Working%20Draft-2563EB?style=for-the-badge" alt="FITQ 2.0-dev Working Draft" height="28" /></a>
 </p>
 
 <p align="center">
   <img src=".github/fitq-hero.webp" alt="FITQ — Fewest-Instruction Trellis Quantization" width="100%" />
 </p>
 
-**FITQ** is an open, engine-agnostic, hardware-portable weight format for large dense and Mixture-of-Experts (MoE) language models. One `.fitq` file is designed to run natively across modern GPUs and unified-memory accelerators — built from first principles so any inference engine and any vendor's 8-bit integer matrix units can push both single-user decode and long-context prefill right up to silicon rooflines.
+**FITQ** is an open, engine-agnostic, hardware-portable weight format for large dense and Mixture-of-Experts (MoE) language models. One `.fitq` checkpoint is designed to run natively across modern GPUs and unified-memory accelerators — built from first principles so any inference engine and any vendor's 8-bit integer matrix units can push both single-user decode and long-context prefill right up to silicon rooflines.
 
-This repository contains the complete **FITQ** format specification, normative C99 reference decoder and test-vector checker, independent Python + NumPy reader, binary conformance vectors, **and the open-source FITQ converter (`fitq` Python package + multi-arch CUDA trellis encoders)** for quantizing dense and MoE Hugging Face models into `.fitq` checkpoints.
+This repository contains the **FITQ** format specifications (frozen `1.0` in [`FORMAT.md`](FORMAT.md) and the pre-freeze `2.0-dev` working draft in [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md)), normative C99 reference decoders and test-vector checkers (`check_spec.py` & `check_spec_20.py`), independent Python + NumPy reader (`reader2/`), binary conformance vectors, official AI agent skill ([`SKILL.md`](SKILL.md)), **and the open-source FITQ converter (`fitq` Python package + fused CUDA / ROCm HIP / Apple Metal trellis encoders)** for quantizing dense and MoE Hugging Face models into verified `.fitq` checkpoints.
 
-> **Private FITQ `2.0-dev` Preview:** This branch (`dev`) tracks the unfrozen **FITQ 2.0-dev** working draft ([docs/FORMAT_2_DEV.md](docs/FORMAT_2_DEV.md)) — 14-code `fq0p5`..`fq6` ladder (`0.50–6.00 bpw` + `plain8`), FP32 linear row scales, block-128 dynamic `A8` activations, fused `V16`/`V8`/`V4` CUDA encoders (`--starts 2` default), and global depth-rebalanced per-expert allocation. Frozen FITQ 1.0 (`main` / [FORMAT.md](FORMAT.md)) is unchanged. Licensed under Apache-2.0 (spec CC BY 4.0); please keep private preview discussions and draft benchmarks internal until public `v2.0` release.
+> **FITQ `2.0-dev` Working Draft Status:** This branch targets the upcoming **FITQ 2.0** specification ([`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md), container version `2`, `meta.snapshot = "2.0-dev"` until freeze): unified **15-code** `fq0p5`..`fq6` ladder (`0.50–6.00 bpw` + `plain8`), unconditional FP32 linear row scales, block-128 dynamic `A8` activations, optional storage-group sharding (`--shard-gb auto`), fused `V16`/`V8`/`V4` CUDA/HIP/Metal encoders (`--starts 1` default), and the redesigned `fitq convert` CLI + [`SKILL.md`](SKILL.md). Frozen FITQ 1.0 ([`FORMAT.md`](FORMAT.md), container version `1`) remains unchanged and fully supported via `--format 1.0`.
 
-> **Early-format note:** FITQ is brand new. Our first-generation inference kernels (launching first in TensorFold) have only been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** are early/experimental and not yet hardware-tuned, and **AMD, Intel, Vulkan, and fast CPU** inference backends do not exist yet. The CUDA **converter** requires NVIDIA Ampere or newer (`sm_80+`). See [Current Implementation Status](#current-implementation-status) below.
+> **Early-format note:** FITQ is brand new. First-generation inference kernels (launching first in TensorFold) have been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** inference backends are early/experimental, and **AMD, Intel, Vulkan, and fast CPU** inference backends do not exist yet. The **converter** runs on NVIDIA CUDA (`sm_80+`), AMD ROCm/HIP (`RDNA3`/`RDNA4` Wave32), and Apple Silicon (`MPS`). See [Current Implementation Status](#current-implementation-status) below.
 
 ---
 
@@ -27,16 +28,16 @@ This repository contains the complete **FITQ** format specification, normative C
 
 Scalar quantization formats (like GGUF K-quants, GPTQ, or AWQ) are fast to unpack, but leave significant model quality on the table below 4 bits per weight. Trellis quantization preserves far more accuracy per bit, yet existing trellis formats pay a heavy runtime tax: high per-weight decode instruction counts or shared-memory lookup tables that stall ALUs, exhaust registers, and bottleneck high-bandwidth GPUs or Apple Silicon.
 
-FITQ was designed to remove that tradeoff by compounding four format-level advantages:
+FITQ removes that tradeoff by compounding four format-level advantages:
 
-1. **Fast, branchless, lookup-table-free unpacking (`~0.97` ops/weight at 3-bit, `~1–2` ops across `2–6` bits):**
-   Every FITQ trellis code (`t2`–`t6`) decodes 4 weights per step using only 32-bit integer arithmetic — zero lookup tables, zero shared-memory bank conflicts, and no vendor-specific unpack instructions (compare `5.26` ops/weight in EXL3). Decode instructions hide cleanly behind memory loads, keeping single-stream weight reads at or near the memory-bandwidth roofline even on HBM GPUs and modern high-bandwidth Apple Silicon.
+1. **Fast, branchless, lookup-table-free unpacking (`< 1` op/weight at 3-bit, `~0.5–2` ops across `0.5–6` bits):**
+   Every FITQ trellis code decodes `4`, `8`, or `16` weights per step using only 32-bit integer arithmetic — zero lookup tables, zero shared-memory bank conflicts, and no vendor-specific unpack instructions (compare `5.26` ops/weight in EXL3). Decode instructions hide cleanly behind memory loads, keeping single-stream weight reads at or near the memory-bandwidth roofline even on HBM GPUs and modern high-bandwidth Apple Silicon.
 2. **Direct `INT8` output (`2×` matrix-unit compute across every major GPU vendor, virtually lossless vs. `BF16`):**
-   Instead of dequantizing weights back to `FP16`/`BF16`, FITQ unpacks straight into packed `INT8` ready for native 8-bit integer matrix multiplication — where NVIDIA Tensor Cores (`mma.sync`), Apple Silicon `Metal 4` matrix units, AMD RDNA 4 / CDNA (`WMMA` / `MFMA`, e.g. `Radeon AI PRO R9700`: `383` INT8 TOPS vs `191` FP16 TFLOPS), and Intel `Xe2` (`XMX`, e.g. `Arc Pro B70`: `367` INT8 TOPS vs `183.5` FP16 TFLOPS) all deliver **2× higher throughput** than `FP16`/`BF16`. Because FITQ applies Hadamard rotations to spread outlier channels evenly across every vector, `INT8` matrix math is virtually lossless compared to `BF16` — directly doubling matrix compute headroom on prefill, multi-user concurrency, and speculative verify batches without giving up quality (see [Current Implementation Status](#current-implementation-status) for which backends exist today).
-3. **Fine-grained mixed precision (`2.0–6.0 bpw` + `plain8` / `int8row` / `exact`):**
-   Every linear layer and individual MoE expert can be stored at the exact bit-width its sensitivity warrants (`t2`, `t2p5`, `t3`, `t3p5`, `t4`, `t5`, `t6`, or `plain8`), with Hadamard rotations baked cleanly into the format. Because single-user token generation is memory-bandwidth bound — each token must stream the active weights out of VRAM — matching quality at fewer bits per weight directly increases decode speed while freeing VRAM for longer context windows and more concurrent streams.
-4. **Self-verifying, portable model folders with generic speculative drafters:**
-   Every `.fitq` file carries per-tensor SHA-256 digests, a provenance-independent `weights_sha256`, a whole-header signature, and integrity checks over byte-exact copies of `config.json`, tokenizer files, and `LICENSE`. Companion speculative drafters pair generically by `(model_type, config_sha256)`, so a single standalone drafter works across every quantization size of the same base model.
+   Instead of dequantizing weights back to `FP16`/`BF16`, FITQ unpacks straight into packed `INT8` ready for native 8-bit integer matrix multiplication — where NVIDIA Tensor Cores (`mma.sync`), Apple Silicon `Metal 4` matrix units, AMD RDNA 4 / CDNA (`WMMA` / `MFMA`, e.g. `Radeon AI PRO R9700`: `383` INT8 TOPS vs `191` FP16 TFLOPS), and Intel `Xe2` (`XMX`, e.g. `Arc Pro B70`: `367` INT8 TOPS vs `183.5` FP16 TFLOPS) all deliver **2× higher throughput** than `FP16`/`BF16`. Because FITQ applies Hadamard rotations to spread outlier channels evenly across every vector, `INT8` matrix math (`A8`, block-128 in FITQ 2.0) is virtually lossless compared to `BF16` — doubling matrix compute headroom on prefill, multi-user concurrency, and speculative verify batches without giving up quality.
+3. **Fine-grained mixed precision (`0.50–6.00 bpw` + `plain8` / `int8row` / `exact`):**
+   FITQ 2.0 expands the unified `u8` trellis ladder to **15 codes** (`fq0p5`, `fq0p75`, `fq1`, `fq1p25`, `fq1p5`, `fq1p75`, `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, `fq4p5`, `fq5`, `fq5p5`, `fq6`, plus `plain8`), with unconditional FP32 linear row scales and baked-in Hadamard rotations. Every linear layer and individual MoE expert receives the bit-width its sensitivity warrants — shrinking active weight reads for faster single-user decode while freeing VRAM for longer context windows and more concurrent streams.
+4. **Self-verifying, dedup-friendly sharded folders & generic speculative drafters:**
+   Every `.fitq` checkpoint carries per-tensor SHA-256 digests, a layout-invariant `weights_sha256`, a whole-header signature, and byte-exact verification over `config.json`, tokenizer files, and `LICENSE`. Container v2 adds optional storage-group sharding (`--shard-gb auto`, splitting `native`/`core`/`experts`/`mtp`/`vision`/`tables` into `~4 GiB` `.fitq.shard` files for Hugging Face / Xet deduplication), while companion drafters pair generically by `(model_type, config_sha256)` across every bitrate of the same base model.
 
 <p align="center">
   <img src=".github/fitq-why-fast.webp" alt="Why FITQ Is Fast — 5.4x fewer decode ops, direct INT8" width="100%" />
@@ -46,7 +47,7 @@ FITQ was designed to remove that tradeoff by compounding four format-level advan
 
 ## Format Performance Ceiling (vs. EXL3 & FP16 Trellis Formats)
 
-FITQ's primary performance comparator is **EXL3 and other `FP16`-output trellis quantization formats**. Independent of today's early first-generation kernels, FITQ's `~5.4×` lower unpack instruction count and direct `INT8` output raise the format-level ceiling across **prefill, high-concurrency multi-user decode, speculative verify batches, and single-user decode** (calculated from published chip specs and `sm_80` SASS counts):
+FITQ's primary performance comparator is **EXL3 and other `FP16`-output trellis quantization formats**. Independent of early first-generation kernels, FITQ's `~5.4×` lower unpack instruction count and direct `INT8` output raise the format-level ceiling across **prefill, high-concurrency multi-user decode, speculative verify batches, and single-user decode** (calculated from published chip specs and `sm_80` SASS counts):
 
 <p align="center">
   <img src=".github/fitq-ceiling.webp" alt="FITQ Format Performance Ceiling vs EXL3 and FP16 trellis formats across NVIDIA, AMD, Intel, and Apple Silicon" width="100%" />
@@ -62,6 +63,18 @@ FITQ's primary performance comparator is **EXL3 and other `FP16`-output trellis 
 
 ---
 
+## Conversion Speed Highlights (FITQ `2.0-dev` Converter)
+
+FITQ 2.0 ships fused CUDA trellis encoders (`V16`/`V8`/`V4`) with `0` register spills, auto-routed CPU-BLAS FP64 Cholesky prefetching for `1/64`-FP64 consumer and workstation GPUs, Triton lower-triangle SYRK, cross-layer multi-GPU pipelining, and Smart MoE (`--preset balanced`) + `Knee_Safe` (`--preset fast`) presets (`--starts 1` default):
+
+| Hardware | Conversion Speed Highlight | Status |
+|---|---|---|
+| **`1× NVIDIA RTX PRO 6000` (`96 GB`, `sm_120`, `1/64` FP64)** | Fused CUDA encoders hit **`114K` tiles/s** (`3.20 bpw` MoE mix, `1.99×` speedup) and **`98.5K` tiles/s** (`2.00 bpw` mix); `256`-expert MoE LDLQ **`33.5–36.6 ms/expert`** (`1.93–2.04×` faster); `100%` of `17,408×17,408` FP64 Cholesky latency hidden behind GPU LDLQ. Full-model E2E (`starts=1`): `35B-A3B` MoE `3.20 bpw` **`~28 min`** (`fast`) / **`~52 min`** (`balanced`) / **`~65 min`** (`max`); `27B` Dense `3.50 bpw` **`~40 min`** (`fast`) / **`~58 min`** (`balanced`) / **`~69 min`** (`max`). | Kernel & layer timings `[measured]`; full-model E2E `[calculated]` |
+| **`1× NVIDIA GeForce RTX 3090` (`24 GB`, `sm_86`, `1/64` FP64)** | All 15 fused encoders run at **`14.9K–62.2K` tiles/s** (`+4–17%` from `99 KiB` SMEM occupancy tuning, `0` register spills, `0` `compute-sanitizer` errors); Triton SYRK **`3.77–4.82×`** faster than cuBLAS on BF16 Gram matrices; overlapped CPU-BLAS FP64 Cholesky prefetcher hides **`97.2%`** of `17,408×17,408` Cholesky latency (`1.40×` faster wide dense triad: `47.9 s → 34.3 s`, `12.54 GiB` peak reserved VRAM inside `24 GB`); `32`-expert MoE chunk `gate_up` **`9.22 s`** / `down` 2-sided **`5.30 s`** (`<= 4.21 GiB` reserved VRAM). | `[measured]` |
+| **`4× Datacenter sm_80` (`64 GB` HBM2e, `180 W`, `1/2` FP64)** | Full 40-layer `35B-A3B` MoE `3.20 bpw` (`starts=1`): **`52.9 min`** convert + **`5.6 min`** `H_out` + **`43.8 min`** full sensitivity (`verify` **`33 s`**, `84`-doc `eval` **`4.9 min`**). Preset scaling at `starts=1`: `--preset balanced` (Smart MoE, skipping full sensitivity) runs **`~1.21–1.35×`** faster E2E on MoE; `--preset fast` (1-sided `H_in` + `Knee_Safe` beams) runs **`~1.69–1.79×`** faster E2E on MoE and **`~2.95–4.51×`** faster E2E on `27B` Dense vs. full-sensitivity `max`. | 40L E2E `[measured]`; preset scaling `[calculated]` |
+
+---
+
 ## Proven Results (No Fine-Tuning)
 
 Evaluated head-to-head against published baselines by forward KL divergence against exact `BF16` references, strictly external one-shot validation (`240` external documents), and live execution benchmarks:
@@ -71,41 +84,39 @@ Evaluated head-to-head against published baselines by forward KL divergence agai
 </p>
 
 - **`Qwen3.8-Flash-Next` (`114.09 GB` vs `EXL3` at `114.19 GB` — equal disk size):**
-  `-15.8%` lower overall forward KL across `7 / 7` domain types and `-16.2%` overall (`-19.0%` per-document average) across `6 / 6` external domains (`182 / 240` item wins, `-38.2%` fewer high-confidence token flips at `p ≥ 0.90`), while hitting `81.10%` on `MBPP+`, `80.41%` on `BFCL v3` (`+0.59 pp` over BF16), and `90.66%` on `GPQA Diamond 64K`.
+  `-15.8%` lower overall forward KL across `7 / 7` domain types and `-16.2%` overall (`-19.0%` per-document average) across `6 / 6` external domains (`182 / 240` item wins, `-38.2%` fewer high-confidence token flips at `p ≥ 0.90`), while hitting `81.10%` on `MBPP+`, `80.41%` on `BFCL v3` (`+0.59 pp` over BF16), and `90.66%` on `GPQA Diamond 64K` `[measured]`.
 - **`Inkling-2-Mini` (`15.90 GB` vs `TFQ3` at `16.76 GB` — `5.1%` smaller):**
-  `-26.9%` lower overall forward KL across `6 / 6` open domains and `-14.7%` across `6 / 6` external domains (`217 / 240` wins, `98.40%` top-1 agreement), ranking #1 on both `MBPP+` (`75.75%`) and `BFCL v3` (`78.05`).
+  `-26.9%` lower overall forward KL across `6 / 6` open domains and `-14.7%` across `6 / 6` external domains (`217 / 240` wins, `98.40%` top-1 agreement), ranking #1 on both `MBPP+` (`75.75%`) and `BFCL v3` (`78.05`) `[measured]`.
 
-Full benchmark receipts, model cards, and serving recipes (launching first on TensorFold) are published alongside this release — follow [@Morrowmake](https://x.com/Morrowmake) for updates and new model drops.
+Full benchmark receipts, model cards, and serving recipes (launching first on TensorFold) are published alongside releases — follow [@Morrowmake](https://x.com/Morrowmake) for updates and new model drops.
 
 ---
 
 ## Current Implementation Status
 
-Because **FITQ** is a brand-new format, runtime coverage is still early: most inference kernels are only lightly tuned or untested on hardware, and several hardware backends do not exist yet.
-
 | Target / Component | Status | Notes |
 |---|---|---|
-| **FITQ Converter (`fitq plan \| quantize \| self-calib \| eval \| eval-compare \| drafter \| verify`)** | **Released & tested** | Open-source Apache-2.0 Python package with NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders, streamed layer-by-layer conversion, single-pass exact FP64 reverse Cholesky + lower-triangle Triton SYRK, multi-GPU sharding, automatic `mmap` expert offload, worst-domain sensitivity-aware per-expert bit allocation (`--quality max`), single-document calibration packing (`--pack-mode single-doc` default), on-policy self-calibration (`fitq self-calib`), held-out Forward/Reverse KL + paired statistical comparison (`fitq eval` / `fitq eval-compare`), and automatic generic Hugging Face dense & MoE model support. |
-| **Normative C99 decoder (`FORMAT.md`) & Python reader (`reader2/`)** | **Tested** | `19 / 19` spec vectors and `3 / 3` golden `.fitq` files pass (`check_spec.py --plant-fault` fails loudly). Correctness references only, not fast inference kernels. |
-| **NVIDIA CUDA — Ampere (`sm_80` / `sm_86`, e.g. `CMP 170HX`, `RTX 3090`, `A100`)** | **Hardware-tested & tuned (early)** | First-generation kernels in TensorFold; verified by contract tests, sanitizers, and live serving benchmarks, with substantial optimization headroom still ahead. |
-| **NVIDIA CUDA — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Compiled only (untested on hardware)** | Release binaries emit SASS via the Ampere `mma.sync` path and should run, but have not been hardware-tested or tuned for Ada, Hopper (`WGMMA`/TMA), or Blackwell yet. |
-| **Apple Silicon (`Metal`)** | **Converter released · Serving experimental** | Bit-exact Metal trellis **converter** (`pip install -e ".[mps]"`) shipped in `v1.0.3`. Serving Metal shaders compile cleanly and earlier `M4` kernel checks passed, but the serving backend is not yet end-to-end tuned. |
-| **AMD (`ROCm` / RDNA 3–4 / CDNA), Intel (`SYCL` / `Xe2`), Vulkan, fast CPU (`AVX-512` / `NEON`)** | **ROCm Wave32 converter shipped · Serving not yet implemented** | AMD ROCm / HIP Wave32 (`RDNA3`/`RDNA4`) **converter** backend shipped in `v1.0.4` (CDNA Wave64 explicitly refused). No AMD/Intel/Vulkan/CPU inference kernels exist yet — contributions and third-party engine ports are very welcome. |
+| **FITQ Converter (`fitq probe \| plan \| convert \| self-calib \| verify \| eval \| eval-compare \| drafter`)** | **Active (`2.0-dev`) & tested** | Open-source Apache-2.0 Python package with fused NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders; 6-flag everyday `fitq convert` CLI + official [`SKILL.md`](SKILL.md); container v2 with optional storage-group sharding (`--shard-gb auto`), FP32 linear scales, block-128 `A8`, Smart MoE & `Knee_Safe` presets, multi-GPU sharding, auto CPU-BLAS FP64 Cholesky prefetch, and automatic generic Hugging Face dense & MoE support. |
+| **Normative C99 decoders (`check_spec.py` & `check_spec_20.py`) & Python reader (`reader2/`)** | **Tested** | Frozen `1.0`: `19 / 19` vectors + `3 / 3` golden files pass (`check_spec.py --plant-fault` RED). Draft `2.0-dev`: `19 / 19` vectors (all 15 `fq` codes + 4 short rings), signed-`i8` factored-`centre`, block-128 `A8` ties, and sharded container v2 pass (`check_spec_20.py --plant-fault` RED). (`reader2/` covers frozen `1.0`; v2 reader support follows format freeze.) |
+| **NVIDIA CUDA Serving — Ampere (`sm_80` / `sm_86`)** | **Hardware-tested & tuned (FITQ 1.0)** | First-generation FITQ 1.0 kernels live in TensorFold; verified by contract tests, sanitizers, and live serving benchmarks. FITQ 2.0 serving kernels follow format freeze. |
+| **NVIDIA CUDA Serving — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Converter hardware-tested · Serving early** | FITQ 2.0 **converter** is hardware-tested and tuned on Blackwell (`sm_120`, RTX PRO 6000) and Ampere (`sm_80`/`sm_86`). Serving kernels are not yet tuned for Ada, Hopper, or Blackwell. |
+| **Apple Silicon (`Metal`)** | **Converter released · Serving experimental** | Bit-exact Metal trellis **converter** (`pip install -e ".[mps]"`) covers all 15 FITQ 2.0 codes (`5/5` shaders) and FITQ 1.0. Serving Metal shaders are experimental. |
+| **AMD (`ROCm` / RDNA 3–4), Intel (`Xe2`), Vulkan, fast CPU** | **ROCm Wave32 converter shipped · Serving not yet implemented** | AMD ROCm / HIP Wave32 (`RDNA3`/`RDNA4`) **converter** backend supports FITQ 1.0 and FITQ 2.0 (`<= 48 KiB` SMEM; CDNA Wave64 refused explicitly). Contributions and third-party engine ports are very welcome. |
 
 ---
 
-## Format at a Glance
+## Format at a Glance (FITQ `2.0-dev` vs. Frozen `1.0`)
 
-- **Container:** 16-byte little-endian prefix (`FITQ` magic, container `version = 1`, header length), followed by a 64-byte-aligned canonical JSON header and 64-byte-aligned tensor payloads.
-- **Six storage kinds:**
-  - `packed` — Hadamard-rotated trellis-coded linear matrices (`t2`–`t6`)
-  - `packedrow` — row-wise trellis-coded lookup tables (`t2`–`t6`, row width divisible by 32)
-  - `plain8` — Hadamard-rotated 8-bit linear matrices
-  - `int8row` — 8-bit per-row lookup tables (embeddings, n-gram tables, 2D vision projections)
+- **Container v2 (`version = 2`, [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md)):** 16-byte little-endian prefix (`FITQ` magic, `version = 2`, 64-byte-aligned header length `H`), canonical JSON header with explicit `meta.names`, `meta.partial`, `meta.a8_block_size = 128`, `meta.required_features` (hard-fail if unknown), `meta.optional_extensions` (safe to ignore), and layout-invariant `meta.weights_sha256`. Frozen FITQ 1.0 (`version = 1`, [`FORMAT.md`](FORMAT.md)) remains unchanged and supported via `--format 1.0`.
+- **Six orthogonal storage kinds:**
+  - `packed` — Hadamard-rotated trellis-coded linear matrices (`fq0p5`–`fq6` on v2 with unconditional **FP32** `s_row`; `t2`–`t6` on v1 with FP16 `s_row`)
+  - `packedrow` — row-wise trellis-coded lookup tables (`d % 32 == 0`; `d % 64 == 0` for `V=16`; FP16 per-row `scale`)
+  - `plain8` — Hadamard-rotated 8-bit linear matrices (**FP32** `s_row` on v2; FP16 on v1)
+  - `int8row` — 8-bit per-row lookup tables (embeddings, n-gram/PLE host tables, 2D vision projections; FP16 `scale`)
   - `exact` — unmodified tensors in original dtype (norms, routers, small gates)
   - `signs` — packed ±1 sign vectors for input and output Hadamard rotations
-- **Seven trellis code types:** `t2` (`2.0 bpw`), `t2p5` (`2.5 bpw`), `t3` (`3.0 bpw`), `t3p5` (`3.5 bpw`), `t4` (`4.0 bpw`), `t5` (`5.0 bpw`), and `t6` (`6.0 bpw`) — all decoding 4 `INT8` weights per step using only 32-bit integer arithmetic.
-- **Model folders:** A converted model is a folder holding a single `*.fitq` file (such as `model.fitq` or a publisher-named file like `<Model>-FITQ-<bpw>bpw-<Publisher>.fitq`) alongside verified copies of `config.json`, tokenizer files, `fitq_stats.json`, and `LICENSE`. Folders with multiple `.fitq` files are refused cleanly.
+- **Unified 15-code `fq` ladder (`0.50–6.00 bpw`):** `fq0p5`, `fq0p75`, `fq1`, `fq1p25`, `fq1p5`, `fq1p75`, `fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, `fq4p5`, `fq5`, `fq5p5`, `fq6` — all decoding unsigned `u8` weights (`0..240`) with pure 32-bit integer arithmetic and zero lookup tables (plus `plain8` at `8.00 bpw`).
+- **Optional storage-group sharding (`--shard-gb auto`):** Single `*.fitq` entry point (`16 + H` header bytes) paired with raw `*.fitq.shard` files grouped by `native`, `core`, `experts`, `mtp`, `vision`, and `tables` (`4 GiB` auto for `> 8 GiB` v2 models; `0` for single-file), preserving identical `weights_sha256` across single-file and sharded layouts.
 
 ---
 
@@ -113,26 +124,25 @@ Because **FITQ** is a brand-new format, runtime coverage is still early: most in
 
 | Path | Description |
 |---|---|
-| [`fitq/`](fitq/) | Open-source FITQ Python package (`fitq plan`, `fitq quantize`, `fitq self-calib`, `fitq eval`, `fitq eval-compare`, `fitq drafter`, `fitq verify`), CUDA trellis encoders (`t2`–`t6`), two-sided input/output sensitivity statistics (`H_in`/`H_out`), sensitivity-based bit allocator, and model profiles |
-| [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: quality tiers, calibration text, held-out `fitq eval`, hardware requirements, and adding new model architectures |
+| [`fitq/`](fitq/) | Open-source FITQ Python package (`fitq probe`, `fitq plan`, `fitq convert`, `fitq self-calib`, `fitq verify`, `fitq eval`, `fitq eval-compare`, `fitq drafter`), fused CUDA / ROCm HIP / Apple Metal trellis encoders, two-sided `H_in`/`H_out` LDLQ, sensitivity & Smart MoE allocation, and model plugins |
+| [`SKILL.md`](SKILL.md) | Official AI coding-agent skill for planning, converting, monitoring, verifying, and evaluating FITQ 2.0 checkpoints across CUDA, ROCm, and Apple Silicon |
+| [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md) | Living working draft specification for **FITQ 2.0** (container v2, 15-code `fq0p5..fq6` ladder, FP32 linear scales, block-128 `A8`, drafter pairing, sharded storage) |
+| [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: presets, `--role-widths`, calibration text, held-out `fitq eval`, hardware sizing, and adding new model architectures |
+| [`FORMAT.md`](FORMAT.md) | Frozen **FITQ 1.0** binary specification, seven `t2`–`t6` code types, normative C99 reference decoder, and 19 test vectors |
+| [`check_spec_20.py`](check_spec_20.py) | Standalone C99 reference decoder & container v2 conformance checker (`19` vectors + signed-`i8` + block-128 `A8` + sharded `weights_sha256` + `--plant-fault` RED control) |
+| [`check_spec.py`](check_spec.py) | Extracts and compiles the frozen FITQ 1.0 C99 decoder from `FORMAT.md` (`19` vectors + `--plant-fault` RED control) |
+| [`reader2/`](reader2/) | Independent Python 3 + NumPy reader for frozen FITQ 1.0 written directly from `FORMAT.md` |
+| [`vectors/`](vectors/) | Binary FITQ 1.0 conformance files (`rows.fitq`, `ends.fitq`, `drafter.fitq`) and `EXPECTED.json` |
 | [`CONTRIBUTING.md`](CONTRIBUTING.md) | Repository map, 2-file model plugin guide (`@register_family`, `@register_router`), source-format registry, and test checklist |
-| [`pyproject.toml`](pyproject.toml) | Python package metadata (`pip install -e ".[cuda]"`) |
-| [`FORMAT.md`](FORMAT.md) | Complete FITQ binary container specification, storage kinds, seven trellis code types (`t2`–`t6`), normative C99 reference decoder, and 19 test vectors |
-| [`check_spec.py`](check_spec.py) | Extracts and compiles the C99 decoder from `FORMAT.md` (`-std=c99 -O2 -Wall -Wextra -Werror`) and verifies all 19 test vectors, invariants, and fault controls |
-| [`reader2/`](reader2/) | Independent Python 3 + NumPy reader written directly from `FORMAT.md` |
-| [`vectors/`](vectors/) | Binary `.fitq` conformance files (`rows.fitq`, `ends.fitq`, `drafter.fitq`) and `EXPECTED.json` |
-| [`tests/`](tests/) | Spec, format, allocator, and CUDA kernel bit-exactness test suite |
-| [`LICENSE`](LICENSE) | Apache-2.0 licence for code and scripts (`Copyright 2026 Morrowmake`) |
-| [`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0) | CC BY 4.0 licence for `FORMAT.md` and test vectors |
-| [`NOTICE`](NOTICE) | Apache-2.0 attribution and third-party software/dataset notices |
-| [`CITATION.cff`](CITATION.cff) | Machine-readable software citation metadata |
+| [`tests/`](tests/) | Spec, format, allocator, CLI, sharding, and CUDA/HIP/Metal bit-exactness test suite |
+| [`LICENSE`](LICENSE) / [`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0) | Apache-2.0 licence for code/scripts; CC BY 4.0 licence for specs and test vectors (`Copyright 2026 Morrowmake`) |
 
 ---
 
 ## Quantizing Your Own Models (`fitq` Converter)
 
 Requirements for GPU conversion: Python 3.10+ with either:
-- **NVIDIA CUDA (Linux):** CUDA toolkit (`nvcc`) and an Ampere or newer GPU (`sm_80+`: RTX 30/40/50 series, CMP 170HX, A100, H100, B200).
+- **NVIDIA CUDA (Linux):** CUDA toolkit (`nvcc`) and an Ampere or newer GPU (`sm_80+`: RTX 30/40/50 series, RTX PRO 6000, CMP 170HX, A100, H100, B200).
 - **AMD ROCm / HIP (Linux):** ROCm toolkit (`hipcc`) with a PyTorch ROCm build on a Wave32 GPU (`RDNA3` / `RDNA4`; CDNA Wave64 GPUs are not supported and are refused explicitly).
 - **Apple Silicon (macOS):** Metal (`MPS`) via `pip install -e ".[mps]"`.
 
@@ -148,137 +158,124 @@ pip install -e ".[cuda]"   # NVIDIA CUDA or AMD ROCm/HIP (with ROCm PyTorch)
 # pip install -e ".[mps]"
 ```
 
-*(For CPU-only planning, verification, and container reading without PyTorch/CUDA: `pip install -e .`)*
+*(For CPU-only probing, planning, verification, and container reading without PyTorch/CUDA: `pip install -e .`)*
 
 > **Optional (hybrid linear-attention / DeltaNet / Mamba models):** Conversion works out of the box via PyTorch's reference fallback,
 > but installing fast Triton/CUDA kernels significantly speeds up linear-attention/SSM layers during `H_out`, sensitivity probing, and activation capture:
 > `pip install flash-linear-attention causal-conv1d`
 >
 > **ROCm:** install `flash-linear-attention` without dependencies so pip cannot replace the ROCm PyTorch wheel:
-> `pip install --no-deps flash-linear-attention fla-core einops` (verified on RX 7800 XT / `gfx1101`, ROCm 7.2, Triton 3.8, `fla` 0.6.1 on Qwen4's GatedDeltaNet block: ~1.9× faster bf16 forward+backward at half the memory; `causal-conv1d` is CUDA-only).
+> `pip install --no-deps flash-linear-attention fla-core einops` (verified on RX 7800 XT / `gfx1101`, ROCm 7.2, Triton 3.8, `fla` 0.6.1 on GatedDeltaNet blocks: ~1.9× faster bf16 forward+backward at half the memory; `causal-conv1d` is CUDA-only).
 
-### 1. Plan size, VRAM, KV cache, and bit breakdown (no GPU needed)
+### Using FITQ with AI Coding Agents (`SKILL.md`)
 
-```bash
-# Preview a 4.0 bpw mixed-precision plan (local dir or Hugging Face repo ID)
-fitq plan --model Qwen/Qwen3-8B --bpw 4.0
+This repository ships an official agent skill at [`SKILL.md`](SKILL.md) (standard YAML frontmatter + workflow). Point your coding agent at `SKILL.md` (or install it into your agent's skills folder) to get automatic `< 2 s` hardware discovery via `fitq probe --json`, zero-weight-load sizing menus via `fitq plan <MODEL> --json`, plain-English preset & vision/table/TP guidance, live GPU/RAM/disk monitoring, and full `fitq verify` + `fitq eval` ship gates.
 
-# Or target your exact GPU VRAM + context window (shows a context menu if --context is omitted)
-fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 32k
-```
-
-### 2. Quantize a model end-to-end
+### 1. Probe hardware & preview a bitrate menu (no GPU load)
 
 ```bash
-# Quick start: 4.0 bpw at default maximum quality using the bundled offline 7-domain calibration corpus
-fitq quantize --model Qwen/Qwen3-8B --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
+# Detect GPUs, FP64 tier (1/2 datacenter vs 1/64 consumer/workstation), RAM, /dev/shm, disk & compilers (< 2 s)
+fitq probe
 
-# Fit a specific VRAM budget + context length with custom calibration data
-fitq quantize \
-  --model /path/to/My-MoE-Model \
-  --text ./calib.jsonl \
-  --vram 24G --cards 1 --context 64k \
-  --out ./My-MoE-FITQ
+# Print a full FITQ 2.0 bitrate menu (2.0..5.0 bpw: GPU weights, host tables, disk size & hardware-calibrated ETAs)
+fitq plan Qwen/Qwen3-8B
 
-# Multi-GPU MoE quantization with weighted domains (uses --quality max by default: 32-row KL sensitivity + clean routing pass + 2x effort)
-fitq quantize \
-  --model /path/to/My-MoE-Model \
-  --text code=./code.jsonl --text chat=./chat.jsonl \
-  --bpw 3.9 \
-  --gpus auto \
-  --out ./My-MoE-FITQ-3.9bpw
+# Or target an exact bitrate, GPU size, or serving VRAM + context window
+fitq plan Qwen/Qwen3-30B-A3B --bpw 3.5
+fitq plan Qwen/Qwen3-30B-A3B --size 14G
+fitq plan Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
 ```
 
-Key options:
-- **Sizing targets (pick one):** `--bpw B` (average trunk bits/weight), `--target-gb G` (on-disk GB cap), `--vram SIZE --context TOK [--cards N] [--parallel {tp,pp}]` (GPU VRAM + KV budget, including comma-separated asymmetric per-card `--vram` like `--vram 32G,24G` for pipeline-parallel planning), or `--bits {2,2.5,3,3.5,4,5,6}` (uniform width).
-- **Quality tiers (`--quality`):** **`max` *(default)*** — runs a fast `32`-row worst-domain KL sensitivity probe (`0.3 × max + 0.7 × mean` across domains) paired with an automatic adaptive MoE routing pass (`--route-rows auto`) for per-layer and per-expert bit allocation, two-sided `H_in` + `H_out` Hessians, and `--effort 2x` on unpinned trellis codes (override explicitly with `--effort 1x` if desired; omitting `--quality` with fixed `--bits` or `--width-map` resolves cleanly to fixed-width two-sided Hessians + `2x` effort without a sensitivity scan). Opt down for quicker runs with **`--quality standard`** (two-sided `H_in` + `H_out`, `1x` effort, no sensitivity scan) or **`--quality fast`** (one-sided `H_in` only, `1x` effort).
-- **Fast exact Hessian math:** uses single-pass exact FP64 reverse Cholesky (`FITQ_HINV_MODE=auto|fp64|stock`, `~2×` faster than 3-pass Cholesky) and exact IEEE FP32 lower-triangle Triton SYRK (`FITQ_SYRK=auto|triton|torch`) automatically when available for faster quantization with zero precision loss.
-- **Calibration text & packing (`--text`, repeatable; `--pack-mode single-doc` default):** accepts `.jsonl`, `.jsonl.gz`, `.txt`, `.txt.gz`, a directory of text files, `category=file.jsonl`, or `hf:<dataset>[:<subset>]` (preserving `messages`, native OpenAI `tools`/`tool_calls`, `sub_lang` round-robin stratification, and reasoning fields, with `--preserve-thinking` available to control reasoning rendering). Defaults to **`--pack-mode single-doc`** (one document per row, right-padded and cleanly attention-masked with zero cross-document seam contamination; pass `--pack-mode pack` for faster stitched packing, or `--seq-len auto` / `--sensitivity-max-tokens auto` to auto-expand for sparse-attention models). If `--text` is omitted, uses the **bundled offline v4 7-domain calibration corpus** (`6,947` permissive-license records across `7` domains and `21` sub-domains: `agentic` `20%`, `code` `16%`, `chat` `15%`, `multilingual` `14%`, `stem` `13%`, `long_context` `12%`, and `structured` `10%`, with automatic MoE coverage sizing). When a custom `--text` (such as a `600`-prompt `fitq self-calib` output) is supplied on a MoE model and has fewer rows than base + automatic coverage, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--text` and automatically tops up only the missing extra MoE coverage rows from bundled `default_calib` (deduplicated against `--text`, with a clear log notice; pass `--no-coverage-pad` to require all rows from `--text`).
-- **Storage, role constraints & special blocks:** `--embedding int8row|exact` (`int8row` default, or `exact` to keep token embeddings uncompressed), `--table int8row|t4|t6|exact` (host-side lookup table width, `int8row` default), `--role-widths ROLE=CODES,...` (constrain allowed FITQ codes per tensor role on `fitq plan` / `fitq quantize`), `--vision int8|exact|omit` (`int8` default), `--mtp keep|omit` (`keep` default).
-- **Resumable & memory-bounded:** every stage checkpoints atomically into `<out>.work`; re-running the exact same command resumes where it left off and deletes `<out>.work` automatically once `fitq verify` passes (pass `--keep-work` to retain scratch artifacts, or `--low-disk` on tight storage to delete each `work/layers/*.pt` checkpoint right after copying it into `model.fitq` at the cost of disabling crash-resume during final assembly). For giant MoE layers whose routed experts exceed GPU VRAM, `--offload-experts auto` *(default)* automatically streams memory-mapped expert chunks (`--expert-source auto|mmap|copy`, `--offload-expert-chunk N`) from host RAM with zero overhead when layers fit on GPU.
-- **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Tencent Hy4-Flash`** (`hy_v4_flash`), **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4), and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections — verified on real HF headers and synthetic GPU checkpoints). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a new model plugin in 1–2 files.
+### 2. Convert a model end-to-end (`fitq convert`)
+
+`fitq convert MODEL OUT` keeps **6 everyday flags** in `--help` (`--bpw`/`--size`, `--preset`, `--calib`, `--gpus`, `--shard-gb`, `--eval`, plus `-y`; run `fitq convert --help-all` for advanced flags; `fitq quantize` stays available as a backward-compatible alias):
+
+```bash
+# Default balanced preset (2-sided H_out, Smart MoE on MoE >= 1.75 bpw, auto 4 GiB sharding > 8 GiB, all visible GPUs)
+fitq convert Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --bpw 3.5
+
+# Target a GPU weight size with automatic post-conversion verify + held-out eval
+fitq convert /path/to/My-MoE ./My-MoE-FITQ-14G --size 14G --preset balanced --eval
+
+# Flagship quality (full 32-row sensitivity + 16x8K long-context calibration + 2-sided H_out)
+fitq convert /path/to/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --preset max --eval -y
+
+# Quick turnaround (1-sided H_in, Knee_Safe fast beams, Smart MoE on MoE)
+fitq convert /path/to/My-Model ./My-Model-FITQ-4.0bpw --bpw 4.0 --preset fast -y
+
+# Manual per-role width shortcut (auto-skips sensitivity, no --bpw needed, keeps full LDLQ rounding)
+fitq convert /path/to/My-MoE ./My-MoE-FITQ-6core-4exp --role-widths core=6,experts=4
+```
+
+Everyday & key advanced options:
+- **Targets (`--bpw` / `--size` / `--role-widths`):** `--bpw B` (`0.5..8.0` on 2.0-dev, `2.0..8.0` on 1.0), `--size 14G` (target GPU weight size; host tables shown separately), or `--role-widths core=6,experts=4` (MoE) / `core=6,mlp=4` (Dense) to pin every role directly (`core` expands to `attn`, `linear_attn`, `shared`, `mlp`; omits `--bpw` and skips sensitivity automatically). Advanced `--vram SIZE --context TOK [--cards N] [--parallel tp|pp]` planning (including asymmetric comma-separated `--vram 32G,24G`) is also supported.
+- **Presets (`--preset balanced|max|fast`, all `--starts 1` by default):**
+  - `balanced` *(default)* — two-sided `H_in` + `H_out` LDLQ; on MoE `>= 1.75 bpw`, runs **Smart MoE** (a single fast routing+energy pass skipping full 2-point sensitivity); on Dense or MoE `< 1.75 bpw`, runs lighter 16-row sensitivity.
+  - `max` — flagship quality: full 32-row sensitivity + low-bit verification + `16×8K` long-context calibration + two-sided `H_out`.
+  - `fast` — quickest turnaround: one-sided `H_in` only (skips `H_out`), `Knee_Safe` fast beams, and Smart MoE on MoE models.
+- **Calibration (`--calib` / `--text`, repeatable):** defaults offline to the bundled **v4 7-domain corpus** (`6,947` permissive-license records across `agentic`, `code`, `chat`, `multilingual`, `stem`, `long_context`, `structured`) with `--pack-mode single-doc` (zero cross-document seam contamination) and automatic MoE expert coverage sizing. Accepts `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>[:<subset>[:<split>]]`.
+- **Multi-GPU & sharding (`--gpus auto`, `--shard-gb auto`):** `--gpus auto` shards sensitivity, Smart MoE routing, `H_out`, and conversion across all visible GPUs (auto-detecting CUDA / ROCm / Apple MPS); `--shard-gb auto` writes dedup-friendly `4 GiB` storage-group shards on `> 8 GiB` FITQ 2.0 models (pass `--shard-gb 0` for a single `model.fitq` file).
+- **Special blocks & TP safety (`--help-all`):** `--vision int8|exact|omit` (`int8` default), `--mtp keep|omit` (`keep` default; override with `--mtp-code fq5|asshipped`), `--table int8row|fq2..fq6|exact` (`int8row` default; `--table fq6` or `fq4` saves `25–30 GB` of host RAM/disk on large PLE/n-gram models), `--embedding int8row|fq2..fq6|exact`, `--head plain8|fq6|exact`, `--prefer-speed` / `--max-codes N`, and universal multi-node TP compatibility by default (`--single-node` opt-in strictly for 1-GPU non-TP deployments).
+- **Cryptographic crash-resume & memory bounds:** every stage checkpoints atomically into `<out>.work` keyed by a SHA-256 plan signature; if interrupted (Ctrl-C, reboot, or stop), re-running the exact same command resumes cleanly from the last completed stage or layer and deletes `<out>.work` once `fitq verify` passes. `--offload-experts auto` streams `mmap` expert chunks for giant MoE layers automatically, and `--low-disk` / `--max-ram` bound storage and host RAM.
+- **Supported architectures:** standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Tencent Hy4-Flash`** (`hy_v4_flash`), **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4), and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a 2-file plugin.
 
 ### 3. Optional: generate on-policy self-calibration data (`fitq self-calib`)
 
-> **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its **model-card sampling settings** (`--temperature`, `--top-p`, `--top-k`, `--presence-penalty`) — **never** a quantized checkpoint. Generating calibration text from a quantized model bakes quantization drift into the Hessian statistics.
+> **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its **model-card sampling settings** — **never** a quantized checkpoint.
 
 ```bash
-# Generate an on-policy 7-domain corpus from an OpenAI-compatible server running the unquantized BF16/FP16 model
-# (uses the bundled leak-disjoint 2,091-prompt seed bank across 7 domains and 19 sub-domains;
-#  enforces >=95% natural-EOS, --max-think-chars, and loop/empty gates with spare-seed backfill,
-#  blends 35% sub-domain-balanced external anchors by default, forces thinking OFF on multilingual
-#  prompts, caps general-chat thinking <=15%, and supports --resume)
 fitq self-calib \
   --base-url http://127.0.0.1:8000/v1 \
   --model Qwen/Qwen3-8B \
   --temperature 0.7 --top-p 0.8 --top-k 20 \
   --out ./my_self_calib.jsonl.gz
 
-# Feed directly into fitq quantize (defaults to --quality max and --pack-mode single-doc;
-# on MoE models, any shortfall in extra coverage rows is padded automatically from bundled default_calib)
-fitq quantize --model Qwen/Qwen3-8B --text ./my_self_calib.jsonl.gz --bpw 4.0 --out ./Qwen3-8B-FITQ-4.0bpw
+fitq convert Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --calib ./my_self_calib.jsonl.gz --bpw 3.5 --eval
 ```
 
-Key flags:
-- `--preset fast|standard|large`: **`standard` *(default when neither `--preset` nor `--count` is given)*** = **`600`** prompts (dense models & `<= 256`-expert MoEs), `fast` = **`300`** prompts (quick / dense models), `large` = **`1200`** prompts (`512+`-expert MoEs); legacy aliases `max` (`600`) and `moe` (`1200`) are also accepted, or pass an explicit `--count N` (cannot be combined with `--preset`).
-- `--concurrency`, `--max-tokens`, `--max-think-chars` (default `4800` ≈ `1,200` tokens; `0` disables), `--thinking-mix` (default `0,0,50,50` = `low:50,off:50`; also supports e.g. `10,15,25,50` or `on:50,off:50`; pass `--no-thinking-toggle` for single-mode non-reasoning models), `--external-anchor` (default `0.35`, with per-domain sub-domain water-filling), `--turns 1|2` (`1` default), `--resume`, `--allow-partial`, and `--prompts` for a custom prompt file.
+Key flags: `--preset fast|standard|large` (`300` / `600` default / `1200` prompts from the bundled leak-disjoint `2,091`-prompt 7-domain seed bank, or explicit `--count N`), `--external-anchor 0.35`, `--thinking-mix`, `--max-think-chars 4800`, `--turns 1|2`, `--resume`, and `--prompts`.
 
 ### 4. Verify integrity, measure held-out quality & convert a drafter
 
 ```bash
-# Verify header signature, per-tensor SHA-256 digests, finite scales, and multi-GPU tensor-parallel alignment
-fitq verify ./Qwen3-8B-FITQ-4.0bpw
+# Verify header signature, per-tensor SHA-256 digests, finite FP32/FP16 scales, shard layout & native TP safety
+fitq verify ./Qwen3-8B-FITQ-3.5bpw
 
-# Measure Forward & Reverse KL divergence, equal-row macro averages, top-1/top-5 agreement, perplexity,
-# and Teacher BF16 noise floor (unpacked single docs with assistant-only masking on chats;
-#  omitting --text runs the bundled strictly disjoint v4 7-domain dual-pass eval:
-#  72 rows @ 4K across 6 pure-4K domains + 12 rows @ 16K across long_context [84 rows total] default,
-#  or --preset full [340 @ 4K + 80 @ 16K = 420 rows, 20/sub-domain across all 21 sub-domains];
-#  pass --gpus auto to shard rows bit-exactly across multiple GPUs, --sim-tp N to simulate TP=N A8 serving,
-#  --no-long to skip the 16K pass, or --no-teacher-noise to skip the BF16 floor)
-fitq eval \
-  --orig Qwen/Qwen3-8B \
-  --quant ./Qwen3-8B-FITQ-4.0bpw \
-  --gpus auto \
-  --out ./eval_report.json
+# Measure Forward & Reverse KL, Equal-Domain Macro KL, Doc Median KL, Top-1/Top-5, HC flips, perplexity & BF16 noise floor
+# (defaults offline to the strictly disjoint v4 7-domain dual-pass eval: 72 @ 4K + 12 @ 16K = 84 docs;
+#  use --preset full for 420 docs [20/sub-domain], --gpus auto for bit-exact multi-GPU sharding, --sim-tp N for TP simulation)
+fitq eval Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --gpus auto --out ./eval_report.json
 
-# Run paired statistical comparison (paired bootstrap CIs + Wilcoxon signed-rank test on per-row KL)
-fitq eval-compare ./eval_a.json ./eval_b.json
+# Paired statistical comparison (paired bootstrap 95% CIs + exact Wilcoxon signed-rank test on per-row KL)
+fitq eval-compare ./eval_a.json ./eval_b.json --out ./compare.json
 
-# Convert a standalone speculative drafter (defaults to unrotated plain8; pairs generically across quant tiers)
-fitq drafter --model /path/to/DFlash2 --target ./Qwen3-8B-FITQ-4.0bpw --out ./DFlash2-FITQ
+# Convert a standalone speculative drafter (defaults to unrotated plain8 on 2.0-dev; pairs generically across all bitrates)
+fitq drafter /path/to/DFlash2 ./Qwen3-8B-FITQ-3.5bpw ./DFlash2-FITQ
 ```
 
-For full guidance on quality tiers, calibration corpora, hardware requirements, and converting unfamiliar or newly released architectures, see [`docs/CONVERTING.md`](docs/CONVERTING.md).
+For complete walkthroughs, presets, calibration details, and adding new model architectures, see [`docs/CONVERTING.md`](docs/CONVERTING.md).
 
 ---
 
 ## Format Spec & Conformance Checks (CPU Only)
 
-Requirements: Python 3.10+, a C99 compiler (`cc`), and `numpy` (for `reader2`).
+Requirements: Python 3.10+, a C99 compiler (`cc`), and `numpy` (plus `torch` for `check_spec_20.py`).
 
-### 1. Verify the C99 reference decoder and all 19 spec vectors
+### 1. Verify FITQ `2.0-dev` C99 decoder, 19 vectors, block-128 `A8` & container v2
+
+```bash
+python3 check_spec_20.py
+python3 check_spec_20.py --plant-fault   # MUST exit non-zero on planted 1-bit fault
+```
+
+### 2. Verify frozen FITQ `1.0` C99 decoder (`FORMAT.md`), 19 vectors & `reader2`
 
 ```bash
 python3 check_spec.py FORMAT.md
-```
-
-Verify that a planted 1-bit corruption fails loudly (exits non-zero):
-
-```bash
 python3 check_spec.py --plant-fault FORMAT.md
-```
 
-### 2. Verify with the independent Python + NumPy reader
-
-```bash
 python3 reader2/fitq_golden.py --vectors FORMAT.md
 python3 reader2/fitq_golden.py --check vectors/EXPECTED.json
-```
-
-Inspect any `.fitq` file or model folder directly:
-
-```bash
 python3 reader2/fitq_read.py vectors/rows.fitq --list
 ```
 
@@ -286,20 +283,20 @@ python3 reader2/fitq_read.py vectors/rows.fitq --list
 
 ## Implementing FITQ in Your Engine
 
-Everything an inference engine needs to load, verify, and decode FITQ files is self-contained in [`FORMAT.md`](FORMAT.md):
+Everything an inference engine needs to load, verify, and decode FITQ files is self-contained in [`FORMAT.md`](FORMAT.md) (frozen `1.0`) and [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md) (working draft `2.0-dev`):
 
-1. Parse the 16-byte prefix and canonical JSON header (`FORMAT.md` §3–§4) and verify `meta.signature`, `meta.source_files`, and per-tensor payload digests.
-2. Implement the two small integer decoder families (`t2`–`t3` and `t3p5`–`t6`, `FORMAT.md` §6) against the 19 normative C99 vectors via `check_spec.py`.
-3. Validate end-to-end tensor reconstruction (including Hadamard unrotation, `plain8`, `int8row`, `packedrow`, and generic drafter pairing) against `vectors/EXPECTED.json`.
+1. Parse the 16-byte prefix and canonical JSON header (`version = 1` or `2`), verify `meta.signature`, `meta.source_files`, `meta.required_features` (hard-fail on unknown features), and per-tensor SHA-256 digests (across single-file or `*.fitq.shard` payloads).
+2. Implement the integer trellis decoders (`V16`/`V8`/`Q2`/`Q3`/`Q4` on FITQ 2.0 via `check_spec_20.py`; `t2`–`t3` & `t3p5`–`t6` on FITQ 1.0 via `check_spec.py`) using the factored-`centre` epilogue and signed-`i8` lowering (`q ^ 0x80` only when `centre >= 64`).
+3. Support Hadamard unrotation, block-128 dynamic `A8` (`meta.a8_block_size`), `plain8`, `int8row`, `packedrow`, and generic `(model_type, config_sha256)` drafter pairing.
 
-FITQ is completely engine-agnostic — nothing in the container format, header schema, or trellis decoders depends on any specific runtime. Our Day-1 serving recipes (targeting TensorFold, with early CUDA and Apple Silicon Metal kernels) are live alongside this repository, and additional engine integrations (`llama.cpp`, `vLLM`, `SGLang`, `MLX`, and others) are welcome.
+FITQ is completely engine-agnostic — nothing in the container format, header schema, or trellis decoders depends on any specific runtime. Additional engine integrations (`llama.cpp`, `vLLM`, `SGLang`, `MLX`, and others) are very welcome.
 
 ---
 
 ## Licences
 
-- **Specification (`FORMAT.md`) and test vectors (`vectors/`):** Creative Commons Attribution 4.0 International ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)), `Copyright 2026 Morrowmake`.
-- **Converter package (`fitq/` code and CUDA encoders), reference C99 decoder, `check_spec.py`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
+- **Specifications (`FORMAT.md`, `docs/FORMAT_2_DEV.md`) and test vectors (`vectors/`):** Creative Commons Attribution 4.0 International ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)), `Copyright 2026 Morrowmake`.
+- **Converter package (`fitq/` code and CUDA/HIP/Metal encoders), reference C99 decoders (`check_spec.py`, `check_spec_20.py`), `SKILL.md`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
 - **Bundled default corpora & prompt seed bank (`fitq/text/*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
 
 ### Attribution & Citing
