@@ -490,9 +490,21 @@ def _build_hout_waves_plan(
     }
 
 
-def _compute_moe_tap_chunk(n_experts: int, n_gpus: int) -> int:
-    """R8: Optimal multi-GPU MoE ``--tap-chunk`` (multiple of 16, bounded to [16, 64])."""
-    return max(16, min(64, ((int(n_experts) // max(1, 2 * int(n_gpus))) // 16) * 16))
+def _compute_moe_tap_chunk(
+    n_experts: int,
+    n_gpus: int,
+    *,
+    hidden_size: int = 0,
+    moe_intermediate_size: int = 0,
+    total_vram_bytes: int | None = None,
+) -> int:
+    """R8: Optimal multi-GPU MoE ``--tap-chunk`` (aligned to 16, VRAM-capped along 64 -> 32 -> 16 -> 8)."""
+    from fitq.convert.families._common import auto_cap_moe_tap_chunk
+
+    base = max(16, min(64, ((int(n_experts) // max(1, 2 * int(n_gpus))) // 16) * 16))
+    if hidden_size > 0 and moe_intermediate_size > 0 and total_vram_bytes is not None:
+        return auto_cap_moe_tap_chunk(base, hidden_size, moe_intermediate_size, total_vram_bytes)
+    return base
 
 
 def _compute_moe_pipeline_depth(
@@ -1265,7 +1277,19 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             }
         else:
             n_exp = int(info.get("n_experts") or 0)
-            tap_extra = ["--tap-chunk", str(_compute_moe_tap_chunk(n_exp, len(gpus)))] if (is_moe and n_exp > 0) else []
+            if is_moe and n_exp > 0:
+                from fitq.convert.families._common import cuda_total_vram_bytes, read_moe_dims
+
+                d_moe, i_moe = read_moe_dims(model_dir, st)
+                d_moe = d_moe or int(info.get("hidden_size") or 0)
+                vrams = [v for gid in gpus if (v := cuda_total_vram_bytes(f"cuda:{gid}" if str(gid).isdigit() else stage_device)) is not None]
+                min_vram = min(vrams) if vrams else cuda_total_vram_bytes(stage_device)
+                tap_extra = [
+                    "--tap-chunk",
+                    str(_compute_moe_tap_chunk(n_exp, len(gpus), hidden_size=d_moe, moe_intermediate_size=i_moe, total_vram_bytes=min_vram)),
+                ]
+            else:
+                tap_extra = []
             if is_moe and not is_looped:
                 pipe_k = _compute_moe_pipeline_depth(
                     len(gpus),

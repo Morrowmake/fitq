@@ -25,6 +25,7 @@ from fitq.convert.families._common import (
     OFFLOAD_EXPERTS_MODES,
     _attr,
     dispatch_grouped_experts,
+    estimate_moe_working_bytes,
     fill_module,
     grouped_experts_forward,
     pin_router,
@@ -310,6 +311,7 @@ class FamilyAdapter(ABC):
         if len(gu.shape) != 3 or len(dn.shape) != 3 or gu.shape[0] != dn.shape[0] or gu.shape[0] <= 0:
             return set(), None
         E = int(gu.shape[0])
+        I2 = int(gu.shape[1])
         D = int(gu.shape[2])
         I = int(dn.shape[2])
         elem_b = torch.empty((), dtype=self.dtype).element_size()
@@ -325,17 +327,17 @@ class FamilyAdapter(ABC):
         dense_bytes = sum(_bytes(t) for k, t in raw.items() if k not in exp_names)
         tap_cfg = getattr(self, "offload_tap_chunk", None)
         if tap_cfg is None:
-            # The tap working set below only exists when this run actually captures or uses expert tap buffers;
+            # The tap/round working set below only exists when this run actually captures or uses expert tap buffers;
             # runners set expert_taps_alloc=False when they cannot (e.g. hout --experts off). None keeps conservative default.
             tap_c = 0 if (getattr(self, "expert_taps_alloc", None) is False) else min(E, DEFAULT_OFFLOAD_TAP_CHUNK)
         else:
             tap_c = min(E, int(tap_cfg))
-        # Peak ExpertTap + expert_hessians GPU working set for C = tap_c experts:
-        # ExpertTap accumulates R [C, D, D] + Rd [C, I, I] + Ad [C, I, I] in fp64 (8 B) and
-        # materializes fp32 copies (4 B) simultaneously in tap.result() (+ Hall [D, D] 12 B):
-        # 12 * C * (D^2 + 2 * I^2) + 12 * D^2 bytes.
-        tap_bytes = (12 * tap_c * (D * D + 2 * I * I) + 12 * D * D) if tap_c > 0 else 0
-        need_bytes = exp_bytes + dense_bytes + tap_bytes
+        # Peak MoE GPU working set for C = tap_c experts across the two sequential phases:
+        # 1) ExpertTap FP64 accumulation + FP32 materialization (tap_bytes), and
+        # 2) round_experts: live FP32 tap outputs (eres) + batched LDLQ/trellis scratch (round_bytes).
+        tap_bytes, round_bytes = estimate_moe_working_bytes(tap_c, D, I, I2=I2)
+        work_bytes = max(tap_bytes, round_bytes)
+        need_bytes = exp_bytes + dense_bytes + work_bytes
         avail_vram = self._free_vram_bytes()
         trigger = False
         usable = 0
@@ -359,9 +361,9 @@ class FamilyAdapter(ABC):
         log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, flush=True))
         reason = (
             "forced (--offload-experts always)" if mode == "always" else
-            f"auto: experts+dense+tap {need_bytes / (1 << 30):.2f} GiB "
+            f"auto: experts+dense+work {need_bytes / (1 << 30):.2f} GiB "
             f"(experts {exp_bytes / (1 << 30):.2f} + dense {dense_bytes / (1 << 30):.2f} + "
-            f"tap[{tap_c}] {tap_bytes / (1 << 30):.2f}) > "
+            f"tap[{tap_c}] {tap_bytes / (1 << 30):.2f} / round[{tap_c}] {round_bytes / (1 << 30):.2f}) > "
             f"usable VRAM {usable / (1 << 30):.2f} GiB (free {avail_vram / (1 << 30):.2f} GiB)"
         )
         log_fn(

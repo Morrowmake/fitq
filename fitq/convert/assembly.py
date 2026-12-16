@@ -626,6 +626,31 @@ def _format_low_disk_warning(free_bytes: int | None, planned_bytes: int) -> str:
     )
 
 
+def _skip_partial_tensor(
+    k: str,
+    role: str,
+    kind: str,
+    *,
+    layer_re,
+    todo,
+    with_ends: bool,
+) -> bool:
+    """Return True when ``exact_records`` should skip checkpoint tensor ``k`` during a ``partial`` (--layers) write.
+
+    Host lookup tables (``table`` / ``table_const``, e.g. ``layers.1.engram.embed.weight``) are treated as
+    outside-layer ends even when their tensor name matches ``layer_re``, so ``--layers 0,1`` without
+    ``--with-ends`` never materializes multi-hundred-GiB tables into host RAM, while ``--with-ends`` (or a
+    full non-partial conversion) includes them normally.
+    """
+    mm = layer_re.match(k)
+    outside = not mm or role in ("table", "table_const")
+    if outside and not with_ends:
+        return True
+    if not outside and (int(mm.group(1)) not in todo or kind != "exact"):
+        return True
+    return False
+
+
 def table_key(k: str, unique_leaf: bool) -> str:
     """Short unique part key for a host-side lookup table tensor."""
     return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
@@ -920,11 +945,9 @@ def assemble_and_write(
                 if role_choice.get(role) == "exact" or k in prot_exact or f"{k}.weight" in prot_exact:
                     kind = "exact"   # --role-code ROLE=exact / --protect: tensor as shipped (not rounded in layers)
                 if partial:   # a layer set: exact tensors of those layers (+ with --with-ends everything outside them)
-                    mm = st.layer_re.match(k)
-                    outside = not mm or (a.with_ends and role in ("table", "table_const"))
-                    if outside and not a.with_ends:
-                        continue
-                    if not outside and (int(mm.group(1)) not in todo or kind != "exact"):
+                    if _skip_partial_tensor(
+                        k, role, kind, layer_re=st.layer_re, todo=todo, with_ends=bool(a.with_ends),
+                    ):
                         continue
                 if kind == "exact":
                     if k in names_done:

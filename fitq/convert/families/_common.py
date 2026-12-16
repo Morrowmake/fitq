@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import contextlib
+import json
 import re
 import threading
 import types
 from collections import Counter
+from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
@@ -17,7 +19,7 @@ import torch.nn.functional as F
 
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
-from fitq.convert.runtime.compat import mm_f32
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info, mm_f32
 
 _ROUTER_OK: dict = {}
 
@@ -26,6 +28,102 @@ EXPERT_SOURCE_MODES = ("auto", "copy", "mmap")
 DEFAULT_OFFLOAD_HEADROOM_BYTES = 10 << 30      # 10 GiB working headroom on GPU
 DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES = 4 << 30   # <= 4 GiB per streamed expert chunk
 DEFAULT_OFFLOAD_TAP_CHUNK = 64                 # conservative fallback tap_chunk when caller leaves it unset
+
+
+def estimate_moe_working_bytes(tap_c: int, D: int, I: int, *, I2: int | None = None) -> tuple[int, int]:
+    """Estimate peak GPU VRAM ``(tap_bytes, round_bytes)`` for ``tap_c`` routed experts.
+
+    - ``tap_bytes``: peak ``ExpertTap`` FP64 accumulation + FP32 materialization in ``tap.result()``
+      (``12 * C * (D^2 + 2 * I^2) + 12 * D^2``).
+    - ``round_bytes``: simultaneously live ``eres`` FP32 tap outputs
+      (``4 * C * (D^2 + 2 * I^2) + 4 * D^2``) plus batched one-sided LDLQ + trellis rounding working set
+      for ``C`` experts (matching ``layer._max_onesided_expert_batch``:
+      ``4 * C * (14 * I * D + 4 * D^2 + 4 * I^2)`` for gated ``I2 = 2 * I``).
+    """
+    c = int(tap_c)
+    if c <= 0 or D <= 0 or I <= 0:
+        return 0, 0
+    d = int(D)
+    i = int(I)
+    i2_dim = 2 * i if I2 is None else int(I2)
+    d2 = d * d
+    i2 = i * i
+    tap_bytes = 12 * c * (d2 + 2 * i2) + 12 * d2
+    eres_bytes = 4 * c * (d2 + 2 * i2) + 4 * d2
+    # Live FP32 weight + LDLQ/Q/states scratch: 2*(I2+I)*D (Ws + Wr) + 4*max(I2,I)*D (W_work/Q_all/res/bufs)
+    w_elems = (2 * (i2_dim + i) + 4 * max(i2_dim, i)) * d
+    round_work_bytes = 4 * c * (w_elems + 4 * d2 + 4 * i2)
+    return tap_bytes, eres_bytes + round_work_bytes
+
+
+def auto_cap_moe_tap_chunk(
+    tap_chunk: int,
+    D: int,
+    I: int,
+    total_vram_bytes: int | None,
+    *,
+    I2: int | None = None,
+    headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES,
+    max_vram_frac: float = 0.55,
+) -> int:
+    """Auto-cap a default MoE ``tap_chunk`` (``64 -> 32 -> 16 -> 8``) when tap/round VRAM alone crowds the card.
+
+    Uses deterministic total card VRAM (not noisy instantaneous free VRAM) so multi-GPU lead/workers
+    and crash-resumes always pick the exact same chunk size.
+    """
+    c = int(tap_chunk)
+    if total_vram_bytes is None or total_vram_bytes <= 0 or c <= 8 or D <= 0 or I <= 0:
+        return c
+    budget = max(0, min(int(total_vram_bytes * max_vram_frac), int(total_vram_bytes) - int(headroom_bytes)))
+    tap_b, round_b = estimate_moe_working_bytes(c, D, I, I2=I2)
+    if max(tap_b, round_b) <= budget:
+        return c
+    for cand in (64, 32, 16, 8):
+        if cand >= c:
+            continue
+        tap_b, round_b = estimate_moe_working_bytes(cand, D, I, I2=I2)
+        if max(tap_b, round_b) <= budget:
+            return cand
+    return 8
+
+
+def read_moe_dims(model_dir: Path, st=None) -> tuple[int, int]:
+    """Read ``(hidden_size, moe_intermediate_size)`` from ``config.json`` (returns ``(0, 0)`` if unavailable)."""
+    cfg_p = Path(model_dir) / "config.json"
+    if not cfg_p.is_file():
+        return 0, 0
+    try:
+        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return 0, 0
+    if not isinstance(cfg, dict):
+        return 0, 0
+    tc_key = st.arch.get("text_config") if (st is not None and hasattr(st, "arch")) else "text_config"
+    tc = cfg.get(tc_key) if (tc_key and isinstance(cfg.get(tc_key), dict)) else cfg
+    d = int(tc.get("hidden_size") or cfg.get("hidden_size") or 0)
+    i = int(
+        tc.get("moe_intermediate_size")
+        or cfg.get("moe_intermediate_size")
+        or tc.get("intermediate_size")
+        or cfg.get("intermediate_size")
+        or 0
+    )
+    return d, i
+
+
+def cuda_total_vram_bytes(device) -> int | None:
+    """Return deterministic total VRAM bytes for a CUDA device (respecting memory-fraction caps), else None."""
+    try:
+        d = torch.device(device)
+    except (TypeError, ValueError, RuntimeError):
+        return None
+    if d.type != "cuda" or not torch.cuda.is_available():
+        return None
+    try:
+        _, total_b = _cap_mem_get_info(d)
+        return int(total_b)
+    except Exception:
+        return None
 
 
 # ----------------------------------------------------------------------------------------------------------------------

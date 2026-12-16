@@ -210,6 +210,29 @@ from fitq.convert.runtime.workers import (
 )
 
 
+def _resolve_default_tap_chunk(a, st, argv, *, total_vram_bytes: int | None = None, log_fn=None) -> None:
+    """Auto-cap default MoE ``--tap-chunk`` (64 -> 32 -> 16 -> 8) when tap/round VRAM would crowd the GPU,
+    and keep ``expert_chunk`` aligned when ``tap_chunk`` divides ``expert_chunk`` (e.g. 8)."""
+    from fitq.convert.families._common import auto_cap_moe_tap_chunk, cuda_total_vram_bytes, read_moe_dims
+
+    given = list(sys.argv[1:] if argv is None else argv)
+    explicit = any(g == "--tap-chunk" or g.startswith("--tap-chunk=") for g in given)
+    if getattr(st, "moe", False) and not explicit:
+        d_moe, i_moe = read_moe_dims(Path(a.model), st)
+        vram_b = cuda_total_vram_bytes(a.device) if total_vram_bytes is None else total_vram_bytes
+        if d_moe > 0 and i_moe > 0 and vram_b:
+            capped = auto_cap_moe_tap_chunk(a.tap_chunk, d_moe, i_moe, vram_b)
+            if capped < a.tap_chunk:
+                if log_fn is not None:
+                    log_fn(
+                        f"[tap-chunk] auto-capped default --tap-chunk {a.tap_chunk} -> {capped} "
+                        f"for MoE D={d_moe}, I={i_moe} on {vram_b / (1 << 30):.1f} GiB GPU"
+                    )
+                a.tap_chunk = capped
+    if 0 < a.tap_chunk < a.expert_chunk and (a.expert_chunk % a.tap_chunk) == 0:
+        a.expert_chunk = a.tap_chunk
+
+
 def main(argv=None):
     """CLI entry for the low-level FITQ converter driver."""
     a = parser().parse_args(argv)
@@ -251,6 +274,7 @@ def main(argv=None):
     stored = (PackedTensor, Plain8Tensor, Plain6Tensor, NVFP4Tensor, MXFP8Tensor)
     for k in FIXED:   # constants of the recipe, recorded with the options (no switch)
         setattr(a, k, DEFAULTS[k])
+    _resolve_default_tap_chunk(a, st, argv, log_fn=log)
     if a.tap_chunk < 1 or a.tap_chunk % a.expert_chunk:   # part keys (finish_layer, workers): whole parts per tap
         raise SystemExit(f"--tap-chunk {a.tap_chunk}: a positive multiple of the {a.expert_chunk} experts of a part")
 

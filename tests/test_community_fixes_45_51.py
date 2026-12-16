@@ -266,9 +266,12 @@ def test_pr50_upstream_tap_compressed_valid_mask():
 # ====================================================================================================
 _GIB = 1 << 30
 _DSV_E, _DSV_D, _DSV_I = 424, 5120, 2304
-_TAP_FORMULA = 12 * min(_DSV_E, DEFAULT_OFFLOAD_TAP_CHUNK) * (_DSV_D * _DSV_D + 2 * _DSV_I * _DSV_I) + 12 * _DSV_D * _DSV_D
+from fitq.convert.families._common import estimate_moe_working_bytes as _est_moe_work
+_TAP_FORMULA, _ROUND_FORMULA = _est_moe_work(min(_DSV_E, DEFAULT_OFFLOAD_TAP_CHUNK), _DSV_D, _DSV_I)
+_WORK_FORMULA = max(_TAP_FORMULA, _ROUND_FORMULA)
 _REASON_RE = re.compile(
-    r"experts\+dense\+tap ([\d.]+) GiB \(experts ([\d.]+) \+ dense ([\d.]+) \+ tap\[(\d+)\] ([\d.]+)\)"
+    r"experts\+dense\+work ([\d.]+) GiB \(experts ([\d.]+) \+ dense ([\d.]+) \+ "
+    r"tap\[(\d+)\] ([\d.]+) / round\[\d+\] ([\d.]+)\)"
 )
 _EXPERT_KEYS = {"mlp.experts.gate_up_proj", "mlp.experts.down_proj"}
 
@@ -295,26 +298,27 @@ def _probe_offload(taps_alloc, tap_chunk):
     if logs:
         m = _REASON_RE.search(logs[0])
         assert m is not None, f"unparsable reason line: {logs[0][:160]!r}"
-        return ex, chunk, float(m.group(1)), float(m.group(5))
-    return ex, chunk, None, None
+        return ex, chunk, float(m.group(1)), float(m.group(5)), float(m.group(6))
+    return ex, chunk, None, None, None
 
 
 @pytest.mark.parametrize(
-    "taps_alloc,tap_chunk,want_trigger,want_tap",
+    "taps_alloc,tap_chunk,want_trigger,want_tap,want_work",
     [
-        (None, None, True, _TAP_FORMULA),   # stock default: conservative term unchanged
-        (False, None, False, 0),            # taps off (e.g. hout --experts off): term dropped, no trigger
-        (True, None, True, _TAP_FORMULA),   # taps on: term kept
-        (None, 0, False, 0),                # explicit --offload-tap-chunk 0 wins
-        (False, 8, False, None),            # explicit chunk wins over False flag
+        (None, None, True, _TAP_FORMULA, _WORK_FORMULA),   # stock default: conservative term unchanged
+        (False, None, False, 0, 0),                        # taps off (e.g. hout --experts off): term dropped, no trigger
+        (True, None, True, _TAP_FORMULA, _WORK_FORMULA),   # taps on: term kept
+        (None, 0, False, 0, 0),                            # explicit --offload-tap-chunk 0 wins
+        (False, 8, False, None, None),                     # explicit chunk wins over False flag
     ],
 )
-def test_pr49_offload_tap_conditional_arms(taps_alloc, tap_chunk, want_trigger, want_tap):
-    ex, chunk, need, tap_gib = _probe_offload(taps_alloc, tap_chunk)
+def test_pr49_offload_tap_conditional_arms(taps_alloc, tap_chunk, want_trigger, want_tap, want_work):
+    ex, chunk, need, tap_gib, round_gib = _probe_offload(taps_alloc, tap_chunk)
     if want_trigger:
-        assert tap_gib is not None
+        assert tap_gib is not None and round_gib is not None
         assert abs(tap_gib - want_tap / _GIB) < 0.01
-        assert abs(need - (_DSV_E * 3 * _DSV_I * _DSV_D * 2 + int(2.5 * _GIB) + want_tap) / _GIB) < 0.02
+        assert abs(max(tap_gib, round_gib) - want_work / _GIB) < 0.02
+        assert abs(need - (_DSV_E * 3 * _DSV_I * _DSV_D * 2 + int(2.5 * _GIB) + want_work) / _GIB) < 0.02
         assert ex == _EXPERT_KEYS
         assert chunk is not None
     else:

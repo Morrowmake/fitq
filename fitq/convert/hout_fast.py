@@ -185,7 +185,8 @@ def pack_sym_triu_fast(t: torch.Tensor) -> torch.Tensor:
     if tc.is_cuda and _TRITON_OK and n >= 64 and tc.dtype in (torch.float32, torch.float64, torch.bfloat16, torch.float16):
         out = torch.empty((n * (n + 1) // 2,), dtype=tc.dtype, device=tc.device)
         blk = 256 if n <= 512 else 1024
-        _pack_triu_row_kernel[(n,)](tc, out, N=n, BLOCK=blk, num_warps=4 if blk == 256 else 8)
+        with torch.cuda.device(tc.device):
+            _pack_triu_row_kernel[(n,)](tc, out, N=n, BLOCK=blk, num_warps=4 if blk == 256 else 8)
         return out
     if n <= 1024:
         r, c = torch.triu_indices(n, n, device=tc.device)
@@ -217,7 +218,8 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
         out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
         tile = 32
         nt = (ni + tile - 1) // tile
-        _unpack_triu_tile_kernel[(nt, nt)](p, out, N=ni, TILE=tile, num_warps=4)
+        with torch.cuda.device(dst_dev):
+            _unpack_triu_tile_kernel[(nt, nt)](p, out, N=ni, TILE=tile, num_warps=4)
         return out
     if ni <= 1024:
         out = torch.empty((ni, ni), dtype=p.dtype, device=dst_dev)
@@ -245,7 +247,7 @@ def unpack_sym_triu_fast(packed: torch.Tensor, n: int, *, device=None) -> torch.
 
 def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bool = False) -> bool:
     """In-place ``acc [D, D] fp32 += X^T @ X`` via lower-triangle Triton kernel (sm_86 <= 64 KiB SMEM, 0 temp matrix)."""
-    if not (_TRITON_OK and X.is_cuda and acc.is_cuda and acc.dtype == torch.float32 and X.ndim == 2):
+    if not (_TRITON_OK and X.is_cuda and acc.is_cuda and acc.device == X.device and acc.dtype == torch.float32 and X.ndim == 2):
         return False
     if X.dtype not in (torch.bfloat16, torch.float32):
         return False
@@ -267,14 +269,15 @@ def _triton_syrk_add_inplace(acc: torch.Tensor, X: torch.Tensor, *, cast_f32: bo
     num_tri = int(lut_r.numel())
     even_k = (N % BK == 0)
     even_d = (D % BM == 0) and (D % BN == 0)
-    _syrk_add_sym_kernel[(num_tri,)](
-        X, acc, lut_r, lut_c, N, D,
-        X.stride(0), X.stride(1), acc.stride(0), acc.stride(1),
-        BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK,
-        EVEN_K=even_k, EVEN_D=even_d,
-        CAST_F32=do_cast,
-        num_warps=nw, num_stages=ns,
-    )
+    with torch.cuda.device(X.device):
+        _syrk_add_sym_kernel[(num_tri,)](
+            X, acc, lut_r, lut_c, N, D,
+            X.stride(0), X.stride(1), acc.stride(0), acc.stride(1),
+            BLOCK_M=BM, BLOCK_N=BN, BLOCK_K=BK,
+            EVEN_K=even_k, EVEN_D=even_d,
+            CAST_F32=do_cast,
+            num_warps=nw, num_stages=ns,
+        )
     return True
 
 
@@ -326,6 +329,7 @@ def gather_seq_sum(
         _TRITON_OK
         and y.is_cuda
         and pos.is_cuda
+        and y.device == pos.device
         and y.dtype in (torch.bfloat16, torch.float16, torch.float32)
         and out_dtype in (torch.bfloat16, torch.float16, torch.float32)
         and 1 <= K <= 16
@@ -336,14 +340,15 @@ def gather_seq_sum(
         out = torch.empty((T, D), dtype=acc_dt, device=yc.device)
         blk_d = 256 if D >= 256 else 128
         grid = (T, (D + blk_d - 1) // blk_d)
-        _gather_seq_sum_kernel[grid](
-            yc, pc, out, T, D,
-            yc.stride(0), yc.stride(1),
-            pc.stride(0), pc.stride(1),
-            out.stride(0), out.stride(1),
-            K=K, BLOCK_D=blk_d, REVERSE=reverse,
-            num_warps=4,
-        )
+        with torch.cuda.device(yc.device):
+            _gather_seq_sum_kernel[grid](
+                yc, pc, out, T, D,
+                yc.stride(0), yc.stride(1),
+                pc.stride(0), pc.stride(1),
+                out.stride(0), out.stride(1),
+                K=K, BLOCK_D=blk_d, REVERSE=reverse,
+                num_warps=4,
+            )
         return out.to(out_dtype) if out.dtype != out_dtype else out
     if reverse:
         out = y.index_select(0, pos[:, K - 1])

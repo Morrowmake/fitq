@@ -196,7 +196,7 @@ def ldlq_plain_triton(
     block_m = 32
     grid = ((n_out + block_m - 1) // block_m,)
 
-    with pmvit.deferred_status(every=32, allow_split_microbatch=True):
+    with torch.cuda.device(dev), pmvit.deferred_status(every=32, allow_split_microbatch=True):
         for i1 in range(0, n_in, B):
             i2 = min(i1 + B, n_in)
             bw = i2 - i1

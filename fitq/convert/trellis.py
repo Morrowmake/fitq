@@ -20,6 +20,29 @@ from fitq.convert.runtime.clock import packing_timer
 from fitq.convert.quantizers import BitCount, Quantizer, fp16_round
 
 
+def _row_rms_fp64(Wg: torch.Tensor, *, max_temp_bytes: int = 16 << 20) -> torch.Tensor:
+    """Compute ``Wg.double().pow(2).mean(1, keepdim=True).sqrt().float()`` in bounded row chunks.
+
+    Caps peak temporary FP64 VRAM at ``<= max_temp_bytes`` (16 MiB default, < 30 MiB) instead of
+    materializing a full FP64 copy of batched ``Wg``, while remaining 0-bit exact to the unchunked
+    expression (each row reduces independently along dim=1).
+    """
+    m, n = int(Wg.shape[0]), int(Wg.shape[1])
+    if m == 0:
+        return torch.empty((0, 1), dtype=torch.float32, device=Wg.device)
+    chunk = max(1, min(m, int(max_temp_bytes) // max(1, n * 8)))
+    if chunk >= m:
+        w64 = Wg.double()
+        return w64.pow_(2).mean(1, keepdim=True).sqrt().float()
+    out = torch.empty((m, 1), dtype=torch.float32, device=Wg.device)
+    for r0 in range(0, m, chunk):
+        r1 = min(m, r0 + chunk)
+        w64 = Wg[r0:r1].double()
+        out[r0:r1] = w64.pow_(2).mean(1, keepdim=True).sqrt().float()
+        del w64
+    return out
+
+
 def _compute_amp_fp64(Wb: torch.Tensor, q_out: torch.Tensor, fnz: torch.Tensor) -> torch.Tensor:
     """Exact FP64 scale-floor amplification check evaluated ONLY on rows where ``fnz`` is True."""
     amp = torch.zeros_like(fnz)
@@ -373,7 +396,7 @@ class _TileTrellisQuantizer(Quantizer):
 
         if self.fp32_scales:
             # FP64 reduction keeps FP32 row scales 0-bit invariant across 1-GPU batched vs multi-GPU sharded fit_group
-            s_raw = Wg.double().pow(2).mean(1, keepdim=True).sqrt().float()
+            s_raw = _row_rms_fp64(Wg)
         else:
             rms = Wg.pow(2).mean(1, keepdim=True).sqrt()
             s_raw = fp16_round(rms)
