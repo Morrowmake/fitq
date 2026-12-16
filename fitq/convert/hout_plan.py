@@ -396,8 +396,7 @@ def _verify_existing_merged_layer(fp: Path, expected_sha: str | None = None) -> 
 
 
 def _merge_one(job: tuple) -> tuple:
-    out, n, parts, shas, threads, prune_shards = job
-    torch.set_num_threads(threads)
+    out, n, parts, shas, _threads, prune_shards = job
     sha = atomic_hash_torch_save(_sum_file(n, parts, shas), Path(out) / n, fsync=bool(prune_shards))
     if prune_shards:
         for p in parts:
@@ -405,8 +404,10 @@ def _merge_one(job: tuple) -> tuple:
     return n, sha
 
 
-def _merge_files(out: Path, jobs: list, procs: int, done, *, prune_shards: bool = False) -> None:
-    if procs <= 1 or len(jobs) <= 1:
+def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards: bool = False) -> None:
+    eff_workers = min(4, max(1, os.cpu_count() or 1)) if procs is None else max(1, int(procs))
+    max_workers = min(eff_workers, len(jobs))
+    if max_workers <= 1:
         for n, parts, shas in jobs:
             sha = atomic_hash_torch_save(_sum_file(n, parts, shas), out / n, fsync=bool(prune_shards))
             if prune_shards:
@@ -414,12 +415,13 @@ def _merge_files(out: Path, jobs: list, procs: int, done, *, prune_shards: bool 
                     (Path(p) / n).unlink(missing_ok=True)
             done(n, sha)
         return
-    import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor, as_completed
-    threads = max(1, torch.get_num_threads() // procs)
-    with ProcessPoolExecutor(min(procs, len(jobs)), mp_context=mp.get_context("spawn")) as ex:
-        futs = [ex.submit(_merge_one, (str(out), n, [str(p) for p in parts], list(shas), threads, bool(prune_shards)))
-                for n, parts, shas in jobs]
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+
+    with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="hout-merge") as ex:
+        futs = [
+            ex.submit(_merge_one, (out, n, parts, shas, 1, bool(prune_shards)))
+            for n, parts, shas in jobs
+        ]
         try:
             for f in as_completed(futs):
                 done(*f.result())
@@ -460,7 +462,7 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
 
 
 def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print,
-          procs: int = 1, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+          procs: int | None = None, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
           prune_shards: bool = False) -> Path:
     """Sum K finished row-block builds into ``out_dir`` in block order.
 

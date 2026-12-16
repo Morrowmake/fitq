@@ -34,6 +34,7 @@ class MergeMode(str, Enum):
 
     BATCH = "batch"
     FOLLOW_CONSUME = "follow_consume"
+    SHARED_REDUCE = "shared_reduce"
 
 
 def _on_rocm() -> bool:
@@ -627,6 +628,39 @@ def run_parallel_shard_merge(
                 return rc_clean
 
         has_follow_state = bool(is_hout and merge_out_dir is not None and (merge_out_dir / "follow.json").is_file())
+        has_legacy_shards = bool(
+            is_hout and any(
+                sh.get("out") and (
+                    (Path(sh["out"]) / "manifest.json").is_file()
+                    or (Path(sh["out"]) / "work" / "state.json").is_file()
+                )
+                for ws in waves for sh in ws
+            )
+        )
+        sr_cfg = mg.get("shared_reduce") if isinstance(mg.get("shared_reduce"), dict) else None
+        if (
+            is_hout
+            and sr_cfg is not None
+            and sr_cfg.get("enabled")
+            and len(waves) == 1
+            and len(waves[0]) > 1
+            and not keep_work
+            and not has_follow_state
+            and not has_legacy_shards
+        ):
+            from fitq.convert.hout_reduce import run_shared_reduce_orchestrator
+
+            return int(
+                run_shared_reduce_orchestrator(
+                    stage,
+                    extra_env=extra_env,
+                    keep_work=keep_work,
+                    deadline=deadline,
+                    shm_root=shm_root,
+                    spawn_stage_fn=spawn_stage_fn,
+                    terminate_procs_fn=terminate_procs_fn,
+                )
+            )
         merge_mode = (
             MergeMode.FOLLOW_CONSUME
             if (has_follow_state or (is_hout and len(waves) == 1 and len(waves[0]) > 1 and not keep_work

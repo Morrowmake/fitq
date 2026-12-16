@@ -127,6 +127,7 @@ def verify_target(
     check_payloads: bool = True,
     require_folder_files: bool | None = None,
     allow_trim: bool = False,
+    workers: int | None = None,
 ) -> dict:
     """Verify a FITQ 1.0 model folder (containing ``model.fitq``) or standalone ``.fitq`` file.
 
@@ -372,9 +373,9 @@ def verify_target(
     elif layout_ok_by_shard.get(-1, True) and data_base + pos_rel_by_shard.get(-1, 0) != file_size:
         errors.append(f"file size {file_size} B != end of payload {data_base + pos_rel_by_shard.get(-1, 0)} B")
 
-    # Lockstep windowed mmap verification: hashes the whole file in 128 MiB sequential windows in lockstep with
-    # parallel per-tensor hashing + scale/sign/pad/BOOL checks so files larger than host RAM are read ONCE from disk.
-    n_workers = max(1, min(8, os.cpu_count() or 4))
+    # Lockstep windowed mmap verification: hashes payloads & scales in parallel across shards/tensors
+    # (hashlib.sha256 releases the GIL in C) with deterministic error & receipt ordering.
+    n_workers = max(1, min(8, os.cpu_count() or 4)) if workers is None else max(1, int(workers))
 
     def _check_one_tensor(job: tuple[str, str, list[tuple[str, int, int, bool]], str | None], mm_buf):
         name, _kind, part_list, want_tsha = job
@@ -484,12 +485,22 @@ def verify_target(
                 )
         return name, t_errors, t_scales, has_nan_inf, has_zero, checked
 
-    def _verify_mmap_file(target_p: Path, target_size: int, hdr_prefix_end: int, jobs_in: list, gaps_in: list) -> tuple[str, list]:
+    def _verify_mmap_file(
+        target_p: Path,
+        target_size: int,
+        hdr_prefix_end: int,
+        jobs_in: list,
+        gaps_in: list,
+        *,
+        need_whole_sha: bool = True,
+        pool_workers: int = n_workers,
+    ) -> tuple[str, list, list[str]]:
         jobs_io = sorted(jobs_in, key=lambda jb: (jb[2][0][1] if jb[2] else 0, jb[0]))
         gaps_io = sorted(gaps_in, key=lambda g: g[0])
         win_bytes = 128 << 20  # 128 MiB lockstep window
         page_sz = mmap.PAGESIZE
         out_res = []
+        gap_errors: list[str] = []
         with open(target_p, "rb") as f_v:
             with mmap.mmap(f_v.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 if hasattr(mm, "madvise") and hasattr(mmap, "MADV_SEQUENTIAL"):
@@ -497,16 +508,19 @@ def verify_target(
                         mm.madvise(mmap.MADV_SEQUENTIAL)
                     except OSError:
                         pass
-                whole_h = hashlib.sha256()
+                whole_h = hashlib.sha256() if need_whole_sha else None
                 with memoryview(mm) as mv:
                     hdr_end = min(target_size, hdr_prefix_end)
-                    for p0 in range(0, hdr_end, 1 << 24):
-                        with mv[p0 : min(hdr_end, p0 + (1 << 24))] as sl:
-                            whole_h.update(sl)
+                    if whole_h is not None:
+                        for p0 in range(0, hdr_end, 1 << 24):
+                            with mv[p0 : min(hdr_end, p0 + (1 << 24))] as sl:
+                                whole_h.update(sl)
                     gap_idx = 0
                     job_idx = 0
                     n_jobs = len(jobs_io)
-                    with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="fitq-verify") as pool:
+                    eff_pw = max(1, int(pool_workers))
+                    pool = ThreadPoolExecutor(max_workers=eff_pw, thread_name_prefix="fitq-verify") if eff_pw > 1 else None
+                    try:
                         win_pos = hdr_end
                         while win_pos < target_size or job_idx < n_jobs:
                             batch = []
@@ -526,14 +540,23 @@ def verify_target(
                             while gap_idx < len(gaps_io) and gaps_io[gap_idx][0] < batch_end:
                                 gs, ge, glbl = gaps_io[gap_idx]
                                 if any(mv[gs:ge]):
-                                    errors.append(f"non-zero padding gap before {glbl} [{gs}, {ge}) (SPEC §4.3)")
+                                    gap_errors.append(f"non-zero padding gap before {glbl} [{gs}, {ge}) (SPEC §4.3)")
                                 gap_idx += 1
-                            futs = [pool.submit(_check_one_tensor, jb, mm) for jb in batch]
-                            for p0 in range(win_pos, batch_end, 1 << 24):
-                                with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
-                                    whole_h.update(sl)
-                            for fut in futs:
-                                out_res.append(fut.result())
+                            if pool is not None:
+                                futs = [pool.submit(_check_one_tensor, jb, mm) for jb in batch]
+                                if whole_h is not None:
+                                    for p0 in range(win_pos, batch_end, 1 << 24):
+                                        with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
+                                            whole_h.update(sl)
+                                for fut in futs:
+                                    out_res.append(fut.result())
+                            else:
+                                if whole_h is not None:
+                                    for p0 in range(win_pos, batch_end, 1 << 24):
+                                        with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
+                                            whole_h.update(sl)
+                                for jb in batch:
+                                    out_res.append(_check_one_tensor(jb, mm))
                             if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED") and target_size > (256 << 20):
                                 adv_start = (win_pos // page_sz) * page_sz
                                 adv_len = ((batch_end - adv_start) // page_sz) * page_sz
@@ -543,24 +566,59 @@ def verify_target(
                                     except OSError:
                                         pass
                             win_pos = batch_end
-                return whole_h.hexdigest(), out_res
+                    finally:
+                        if pool is not None:
+                            pool.shutdown(wait=True)
+                return (whole_h.hexdigest() if whole_h is not None else ""), out_res, gap_errors
 
     file_sha: str
     results = []
     if is_sharded:
         file_sha = _file_sha256(fitq_path)
-        for si, sm in enumerate(shards_meta):
-            sp = shard_paths[si]
-            sz_s = shard_sizes_actual[si]
-            if sp.is_file() and sz_s > 0:
-                _, s_res = _verify_mmap_file(
-                    sp, sz_s, 0, tensor_jobs_by_shard.get(si, []), gap_spans_by_shard.get(si, [])
+        active_shards = [
+            (si, shard_paths[si], shard_sizes_actual[si])
+            for si in range(len(shards_meta))
+            if shard_paths[si].is_file() and shard_sizes_actual[si] > 0
+        ]
+        if len(active_shards) > 1 and n_workers > 1:
+            shard_workers = min(n_workers, len(active_shards))
+            inner_workers = max(1, n_workers // shard_workers)
+            with ThreadPoolExecutor(max_workers=shard_workers, thread_name_prefix="fitq-verify-shard") as spool:
+                sfuts = [
+                    (
+                        si,
+                        spool.submit(
+                            _verify_mmap_file,
+                            sp, sz_s, 0,
+                            tensor_jobs_by_shard.get(si, []),
+                            gap_spans_by_shard.get(si, []),
+                            need_whole_sha=False,
+                            pool_workers=inner_workers,
+                        ),
+                    )
+                    for si, sp, sz_s in active_shards
+                ]
+                for _si, sfut in sfuts:
+                    _, s_res, s_gaps = sfut.result()
+                    errors.extend(s_gaps)
+                    results.extend(s_res)
+        else:
+            for si, sp, sz_s in active_shards:
+                _, s_res, s_gaps = _verify_mmap_file(
+                    sp, sz_s, 0,
+                    tensor_jobs_by_shard.get(si, []),
+                    gap_spans_by_shard.get(si, []),
+                    need_whole_sha=False,
+                    pool_workers=n_workers,
                 )
+                errors.extend(s_gaps)
                 results.extend(s_res)
     elif file_size > 0:
-        file_sha, results = _verify_mmap_file(
-            fitq_path, file_size, data_base, tensor_jobs_by_shard.get(-1, []), gap_spans_by_shard.get(-1, [])
+        file_sha, results, single_gaps = _verify_mmap_file(
+            fitq_path, file_size, data_base, tensor_jobs_by_shard.get(-1, []), gap_spans_by_shard.get(-1, []),
+            need_whole_sha=True, pool_workers=n_workers,
         )
+        errors.extend(single_gaps)
     else:
         file_sha = _file_sha256(fitq_path)
 

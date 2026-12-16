@@ -414,7 +414,7 @@ def _build_hout_waves_plan(
     hc_mult: int, is_looped: bool, model_settings: str | None, has_history: bool = False,
     carry_mult: int | None = None, segment: int = 1, free_bytes_override: int | None = None,
     defer_disk_error: bool = False, offload_argv: list[str] | None = None,
-    width_map: str | None = None, segment_arg: str | None = None, keep_work: bool = False,
+    width_map: str | None = None, segment_arg: str | None = None, keep_work: bool = False, per_layer_hout_bytes: int | None = None,
 ) -> dict | None:
     """Build disk-bounded sequential multi-wave ``hout`` plan when ``--row-chunk off`` exceeds free disk or N GPUs > 1."""
     n_rows_i = max(1, int(n_est_rows))
@@ -478,9 +478,15 @@ def _build_hout_waves_plan(
         merge_argv += ["--model-settings", model_settings]
     merge_argv += ["--merge", *shard_dirs] + ([] if keep_work else ["--prune-shards"])
 
+    from fitq.convert.hout_reduce import build_shared_reduce_spec
+    sr_spec = build_shared_reduce_spec(
+        work_dir=work_dir, hout_dir=hout_dir, model_dir=model_dir, effective_text_dir=effective_text_dir,
+        threads=threads, hout_rows=hout_rows, model_settings=model_settings, n_ranks=len(waves[0]),
+        per_layer_bytes=per_layer_hout_bytes, keep_work=keep_work,
+    ) if (not is_looped and len(waves) == 1 and len(waves[0]) > 1) else None
     return {
-        "mode": "row_range_merge", "gpus": used_gpus_set, "n_waves": len(waves),
-        "waves": waves, "shards": flat_shards, "merge_argv": merge_argv,
+        "mode": "row_range_merge", "gpus": used_gpus_set, "n_waves": len(waves), "waves": waves,
+        "shards": flat_shards, "merge_argv": merge_argv, **({"shared_reduce": sr_spec} if sr_spec else {}),
         "wave_plan_params": {
             "work_dir": str(work_dir), "hout_dir": str(hout_dir), "model_dir": str(model_dir),
             "effective_text_dir": str(effective_text_dir), "all_gpus": list(gpus), "stage_device": stage_device,
@@ -488,7 +494,7 @@ def _build_hout_waves_plan(
             "seq_len": int(seq_len), "hidden_size": int(hidden_size), "hc_mult": int(hc_mult),
             "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
             "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
-            "width_map": width_map, "segment_arg": segment_arg, "keep_work": bool(keep_work),
+            "width_map": width_map, "segment_arg": segment_arg, "keep_work": bool(keep_work), "per_layer_hout_bytes": per_layer_hout_bytes,
         },
     }
 
@@ -1149,7 +1155,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
             width_map=effective_width_map, segment_arg=a.hout_segment, keep_work=bool(a.keep_work),
-        )
+            per_layer_hout_bytes=(int(info["hout_dense_matrix_bytes"]) // max(1, n_layers_i) if info.get("hout_dense_matrix_bytes") else None))
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
                 hout_stage["disk_error"] = mg_hout["error"]
@@ -1713,8 +1719,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
             model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
             carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
             offload_argv=list(wpp.get("offload_argv") or ()),
-            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)),
-        )
+            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)), per_layer_hout_bytes=wpp.get("per_layer_hout_bytes"))
         if rebuilt is None:
             st.pop("multi_gpu", None)
         else:

@@ -1218,6 +1218,7 @@ def estimate_conversion_resources(
     hout_dense_matrix_bytes: int | float | None = None,
     orig_model_bytes: int | float | None = None,
     n_gpus: int = 1,
+    shared_hout_reduce: bool = True,
 ) -> dict:
     """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB & ratio)."""
     eff_calib_rows = int(calib_rows) if calib_rows is not None else (256 if (not is_moe and quality == "max") else 128)
@@ -1286,14 +1287,19 @@ def estimate_conversion_resources(
     else:
         sens_peak_gb = 0.0
 
-    # Stage 1 (hout): n_gpus dense H_out matrix shards (per-layer merge unlink eliminates (N+1)th spike)
-    # plus ephemeral boundary/gradient activation files (x*.bin, g0/g1.bin).
+    # Stage 1 (hout): with shared-accumulator reduce enabled on non-looped multi-GPU runs, carries/outputs are
+    # O(1) (~1x) in N GPUs plus bounded in-flight staging (<= (1 + 2*N) layers); legacy/looped uses N*hout_matrix_gb.
+    use_shared_reduce = bool(twosided and n_gpus_i > 1 and shared_hout_reduce and not is_looped)
     if twosided:
         if uses_history:
             hout_act_gb = ((eff_apps * base_hidden + 2 * carry_width + base_hidden) * eff_calib_rows * seq_len * 2.0 * 1.25) / float(GB)
         else:
             hout_act_gb = ((eff_apps + 3) * eff_calib_rows * seq_len * eff_hidden * 2.0 * 1.25) / float(GB)
-        hout_peak_gb = (float(n_gpus_i) * hout_matrix_gb) + hout_act_gb
+        if use_shared_reduce:
+            per_layer_hout_gb = hout_matrix_gb / float(max(1, int(n_layers)))
+            hout_peak_gb = hout_matrix_gb + float(1 + 2 * n_gpus_i) * per_layer_hout_gb + hout_act_gb
+        else:
+            hout_peak_gb = (float(n_gpus_i) * hout_matrix_gb) + hout_act_gb
     else:
         hout_act_gb = 0.0
         hout_peak_gb = 0.0
@@ -1324,6 +1330,7 @@ def estimate_conversion_resources(
         "estimated_hout_matrix_gb": round(hout_matrix_gb, 1),
         "orig_model_gb": round(orig_model_gb, 1),
         "n_gpus": n_gpus_i,
+        "shared_hout_reduce": use_shared_reduce,
         "recommended_row_chunk": "off" if is_looped else "auto",
         "recommended_segment": "1" if (uses_history or peak_gpu_vram_gib >= 16.0) else "auto",
         "basis": "calculated",

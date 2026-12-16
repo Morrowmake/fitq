@@ -49,6 +49,8 @@ def main():
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
     p.add_argument("--width-map", default=None, metavar="FILE",
                    help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
+    from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
+    add_shared_reduce_args(p)
     a = p.parse_args()
     if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
         sys.exit(f"hout_run: --offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
@@ -88,12 +90,13 @@ def main():
     reap_stale_fitq_shm()
     chunk, cdir = hout.chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
     seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
+    sr_emitter = emitter_from_args(a)
     try:
         with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
             hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                        log=log, experts=a.experts, sums=a.sums,
                        row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
-                       valid_mask=valid_mask)
+                       valid_mask=valid_mask, shared_reduce=sr_emitter)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

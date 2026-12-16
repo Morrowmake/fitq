@@ -179,7 +179,8 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     assert info_d["orig_model_bytes"] > 45e9
     assert info_m["orig_model_bytes"] > 60e9
 
-    # 1. Wide Dense 2-sided (1 GPU and 2 GPUs): >= 2.0x orig, and 2 GPUs adds 1x dense H_out matrix
+    # 1. Wide Dense 2-sided (1 GPU, 2 GPUs legacy N*x, and 2 GPUs shared-reduce O(1)): >= 2.0x orig on 1 GPU;
+    # legacy shared_hout_reduce=False adds 1x dense H_out matrix, whereas default shared_hout_reduce=True stays O(1)!
     est_d_1g = mem.estimate_conversion_resources(
         n_layers=info_d["n_layers"], hidden_size=info_d["hidden_size"],
         max_layer_params=info_d["max_layer_params"], max_linear_dim=info_d["max_linear_dim"],
@@ -187,6 +188,14 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
         total_params=info_d["total_params"],
         hout_dense_matrix_bytes=info_d["hout_dense_matrix_bytes"],
         orig_model_bytes=info_d["orig_model_bytes"], n_gpus=1,
+    )
+    est_d_2g_legacy = mem.estimate_conversion_resources(
+        n_layers=info_d["n_layers"], hidden_size=info_d["hidden_size"],
+        max_layer_params=info_d["max_layer_params"], max_linear_dim=info_d["max_linear_dim"],
+        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        total_params=info_d["total_params"],
+        hout_dense_matrix_bytes=info_d["hout_dense_matrix_bytes"],
+        orig_model_bytes=info_d["orig_model_bytes"], n_gpus=2, shared_hout_reduce=False,
     )
     est_d_2g = mem.estimate_conversion_resources(
         n_layers=info_d["n_layers"], hidden_size=info_d["hidden_size"],
@@ -198,9 +207,11 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     )
     assert est_d_1g["estimated_hout_matrix_gb"] > 85.0
     assert est_d_1g["estimated_scratch_ratio_orig"] >= 2.0
-    assert est_d_2g["estimated_scratch_disk_gb"] - est_d_1g["estimated_scratch_disk_gb"] == pytest.approx(
+    assert est_d_2g_legacy["estimated_scratch_disk_gb"] - est_d_1g["estimated_scratch_disk_gb"] == pytest.approx(
         est_d_1g["estimated_hout_matrix_gb"], abs=0.5,
     )
+    assert est_d_2g["shared_hout_reduce"] is True
+    assert est_d_2g["estimated_scratch_disk_gb"] - est_d_1g["estimated_scratch_disk_gb"] < 15.0
 
     # 2. MoE 2-sided has dramatically lower ratio than wide Dense 2-sided
     est_m_1g = mem.estimate_conversion_resources(

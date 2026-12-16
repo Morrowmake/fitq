@@ -895,7 +895,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
           row_threads: int = 1, experts: str = "loop", row_chunk: int | None = None, chunk_dir=None,
           sums: str = "ieee", segment: int = 1, grad_dir=None,
           keep_work: bool = False, kl_mask: torch.Tensor | None = None,
-          width_map=None, valid_mask: torch.Tensor | None = None) -> Path:
+          width_map=None, valid_mask: torch.Tensor | None = None,
+          shared_reduce=None) -> Path:
     """Build layer-streamed 1-draw Fisher output statistics for ``arch`` on ``ids`` into ``out_dir``."""
     t0 = _clock()
     deadline = None if budget_min is None else t0 + 60.0 * budget_min
@@ -968,6 +969,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     app_kw = (lambda a: {"app": a}) if looped else (lambda a: {})
     if looped and (segment > 1 or (row_chunk is not None and row_chunk < N)):
         raise HoutError(f"looped layers ({A} applications of {L} layers): --segment 1, no --row-chunk only")
+    if shared_reduce is not None and looped:
+        raise HoutError("shared_reduce is only supported for non-looped architectures")
     if compact_history and segment > 1:
         raise HoutError(f"history-carried architecture ({L} layers): one layer step at a time (--segment 1)")
 
@@ -1012,6 +1015,21 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         log(f"hout: {work} runs in row chunks of {st['chunk_rows']} (asked {C}): it resumes with its own")
         C = st["chunk_rows"]
     nchunks = -(-N // C)
+    _sr_spans: list[tuple[int, int]] | None = None
+    if shared_reduce is not None:
+        _sr_spans = shared_reduce.chunk_spans(N)
+        nchunks = len(_sr_spans)
+        shared_reduce.write_rank_init({"n_layers": L, "has_mtp": mtp, "all_files": all_files})
+        sr_c0, sr_hi_l, sr_mtp_ok = shared_reduce.resume_floor(L, mtp)
+        if sr_c0 >= nchunks:
+            st.update(phase=HoutPhase.FINAL.value, next=-1)
+        elif (
+            st["phase"] == HoutPhase.FINAL.value
+            or int(st["chunk"]) != sr_c0
+            or (st["phase"] == HoutPhase.BWD.value and ((mtp and not sr_mtp_ok) or (sr_hi_l is not None and int(st["next"]) < sr_hi_l)))
+        ):
+            st.update(chunk=sr_c0, phase=HoutPhase.FWD.value, next=0, gpar=0,
+                      ce_acc=list(st["ce_acc0"]), ce_mtp_acc=list(st["ce_mtp_acc0"]))
     from fitq.convert.runtime.ux import (
         _is_fitq_shm_dir,
         register_shm_cleanup_path,
@@ -1073,6 +1091,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
 
     def span() -> tuple[int, int]:
         """(first row, rows) of the current chunk"""
+        if _sr_spans is not None:
+            r0_c, r1_c = _sr_spans[st["chunk"]]
+            return r0_c, r1_c - r0_c
         r0 = st["chunk"] * C
         return r0, min(N, r0 + C) - r0
 
@@ -1106,7 +1127,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     carry_pref: dict = {}
 
     def _carry_prefetch(name: str) -> None:
-        if st["chunk"] == 0:
+        if shared_reduce is not None or st["chunk"] == 0:
             return
         ck = (st["chunk"] - 1, name)
         if ck in carry_pref:
@@ -1116,7 +1137,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         carry_pref[ck] = carry_read_pool.submit(_load_checked, p, sha, "carried sums")
 
     def carry_in(name: str) -> dict | None:
-        if st["chunk"] == 0:
+        if shared_reduce is not None or st["chunk"] == 0:
             return None
         ck = (st["chunk"] - 1, name)
         fut = carry_pref.pop(ck, None)
@@ -1324,11 +1345,18 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         r0_bwd, n_bwd = span()
         bwd_masks = valid_mask[r0_bwd:r0_bwd + n_bwd] if valid_mask is not None else None
         init_by_l: dict[int, dict | None] = {}
+        cur_chunk_bwd = int(st["chunk"])
+        sr_skip_l = (
+            {l for l in seq_rev if shared_reduce.is_committed(cur_chunk_bwd, f"L{l:03d}")}
+            if shared_reduce is not None
+            else set()
+        )
         if is_seg:
             caps = {
                 l: _Capture(
                     arch, lay[l], lay[l], prec, dev, f"layer {l}", sums=sums,
-                    experts_hout=(experts != "off"), layer_idx=l, width_map=wm_groups, experts_mode=experts,
+                    experts_hout=(experts != "off" and l not in sr_skip_l), layer_idx=l, width_map=wm_groups,
+                    experts_mode=experts, only_names=(set() if l in sr_skip_l else None),
                     row_masks=bwd_masks,
                 )
                 for l in seq_rev
@@ -1342,7 +1370,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             caps = {
                 l0: _Capture(
                     arch, lay[l0], lay[l0], prec, dev, f"layer {l0}", init=init, sums=sums,
-                    experts_hout=(experts != "off"), layer_idx=l0, width_map=wm_groups, experts_mode=experts,
+                    experts_hout=(experts != "off" and l0 not in sr_skip_l), layer_idx=l0, width_map=wm_groups,
+                    experts_mode=experts, only_names=(set() if l0 in sr_skip_l else None),
                     row_masks=bwd_masks,
                 )
             }
@@ -1475,13 +1504,25 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         p, was_last = None, last_chunk()
         for l in seq_rev:
             cap_l = caps.pop(l)
+            if shared_reduce is not None:
+                if l in sr_skip_l:
+                    cap_l._detach()
+                    continue
+                res = cap_l.result()
+                p = shared_reduce.emit(cur_chunk_bwd, f"L{l:03d}", res, deadline=deadline)
+                del res
+                continue
             res = cap_l.result() if (is_seg or (was_last and first_app)) else cap_l.state()
             p = (save(names[l], res) if (is_seg or (was_last and first_app)) else
                  loop_out(l, top, res) if not first_app else carry_out(names[l], res))
             del res
-        if c <= min_bwd_layer and min_bwd_layer > 0 and (is_seg or was_last):
-            for l_skip in range(min_bwd_layer):
-                p = save(names[l_skip], {"dense": {}})
+        if c <= min_bwd_layer and min_bwd_layer > 0 and (is_seg or was_last or shared_reduce is not None):
+            for l_skip in range(min_bwd_layer - 1, -1, -1):
+                p = (
+                    shared_reduce.emit(cur_chunk_bwd, f"L{l_skip:03d}", {"dense": {}}, deadline=deadline)
+                    if shared_reduce is not None
+                    else save(names[l_skip], {"dense": {}})
+                )
         w4 = time.time()
         for _lm in lay.values():
             _release_layer(_lm)
@@ -1493,7 +1534,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             list(seq_rev)
             + (list(range(min_bwd_layer)) if (c <= min_bwd_layer and min_bwd_layer > 0 and (is_seg or was_last)) else [])
         )
-        need_per_layer_unlink = bool(not is_seg and cur_chunk > 0 and first_app)
+        need_per_layer_unlink = bool(shared_reduce is None and not is_seg and cur_chunk > 0 and first_app)
         nxt = _next_hout_step(
             HoutPhase.BWD, cur_next=top, gpar=st["gpar"], chunk=cur_chunk,
             A=L if is_seg else A, nchunks=nchunks, mtp=mtp, seg_start=c if is_seg else None,
@@ -1544,6 +1585,12 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
 
     def _step_head_or_mtp(is_mtp: bool) -> None:
         kind = "mtp" if is_mtp else "head"
+        if is_mtp and shared_reduce is not None and shared_reduce.is_committed(st["chunk"], "mtp"):
+            done_step(kind, _clock(), **_next_hout_step(
+                HoutPhase.MTP, cur_next=A, gpar=st["gpar"], chunk=st["chunk"], A=A, nchunks=nchunks, mtp=mtp,
+            ))
+            (wdir / f"x{A:03d}.bin").unlink(missing_ok=True)
+            return
         guard(kind, "MTP statistics" if is_mtp else "head gradient")
         ts = _clock()
         W, src, (r0, n_c) = arch.head_weight().to(dev, arch.dtype), X(A), span()
@@ -1624,7 +1671,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     H32 = H64.float()
                     cap.dense[bn] = H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64
                 del fb_cap
-        p = (save("mtp.pt", cap.result()) if last_chunk() else carry_out("mtp.pt", cap.state())) if is_mtp else None
+        if is_mtp:
+            if shared_reduce is not None:
+                p = shared_reduce.emit(st["chunk"], "mtp", cap.result(), deadline=deadline)
+            else:
+                p = save("mtp.pt", cap.result()) if last_chunk() else carry_out("mtp.pt", cap.state())
+        else:
+            p = None
         if g0 is not None:
             g0.close()
         src.close()
@@ -1657,8 +1710,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     try:
         if _all_dense_skipped:
             log("hout: all dense linears skipped by role/width-map (--experts off, no MTP); writing empty layer records")
-            for n_f in all_files:
-                save(n_f, {"dense": {}}, async_ok=False)
+            if shared_reduce is not None:
+                for c_sk in range(nchunks):
+                    for l_sk in range(L - 1, -1, -1):
+                        shared_reduce.emit(c_sk, f"L{l_sk:03d}", {"dense": {}}, deadline=deadline)
+            else:
+                for n_f in all_files:
+                    save(n_f, {"dense": {}}, async_ok=False)
             st["phase"] = HoutPhase.FINAL.value
             st["next"] = -1
             _atomic_json(st_p, st)
@@ -1679,10 +1737,11 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
 
         if st["phase"] == "final":
             files = {}
-            for n in all_files:
-                if not (out / n).exists() or n not in st["files"]:
-                    raise HoutError(f"{out / n}: statistics file missing")
-                files[n] = st["files"][n]
+            if shared_reduce is None:
+                for n in all_files:
+                    if not (out / n).exists() or n not in st["files"]:
+                        raise HoutError(f"{out / n}: statistics file missing")
+                    files[n] = st["files"][n]
             man = dict(builder=BUILDER, version=VERSION, model=sig["model"], text=sig["text"], rows=N, seq_len=S,
                        seed=seed, rows_sha256=rows_sha, files=files, commit=commit, row0=row0,
                        commits=sorted({j["commit"] for j in st["jobs"]}), seconds=st["secs"],
@@ -1717,22 +1776,38 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 man["row_chunk"] = C
             if SEG > 1:
                 man["segment"] = SEG
-            _atomic_json(man_p, man)
-            if not man_p.is_file() or any(not (out / n).is_file() for n in all_files):
-                raise HoutError(f"{out}: post-write manifest verification failed; work dir {work} retained")
-            if keep_work:
-                log(f"hout: done -> {man_p} (work dir {work} kept via --keep-work)")
+            if shared_reduce is not None:
+                meta_p = shared_reduce.write_rank_meta(man)
+                if keep_work:
+                    log(f"hout: rank {shared_reduce.rank} done -> {meta_p} (work dir {work} kept via --keep-work)")
+                else:
+                    for p_u in ([wdir / f"x{k:03d}.bin" for k in range(A + 1)] + [gdir / "g0.bin", gdir / "g1.bin", work / "state.json"]
+                                + list(work.glob("acc*"))):
+                        p_u.unlink(missing_ok=True)
+                    for sub in ("carry", "loop"):
+                        if (work / sub).exists():
+                            shutil.rmtree(work / sub)
+                    for d in (gdir, wdir, work, out):
+                        if d.exists() and not any(d.iterdir()):
+                            d.rmdir()
+                    log(f"hout: rank {shared_reduce.rank} done -> {meta_p}")
             else:
-                for p_u in ([wdir / f"x{k:03d}.bin" for k in range(A + 1)] + [gdir / "g0.bin", gdir / "g1.bin", work / "state.json"]
-                            + list(work.glob("acc*"))):
-                    p_u.unlink(missing_ok=True)
-                for sub in ("carry", "loop"):
-                    if (work / sub).exists():
-                        shutil.rmtree(work / sub)
-                for d in (gdir, wdir, work):
-                    if d.exists() and not any(d.iterdir()):
-                        d.rmdir()
-                log(f"hout: done -> {man_p}")
+                _atomic_json(man_p, man)
+                if not man_p.is_file() or any(not (out / n).is_file() for n in all_files):
+                    raise HoutError(f"{out}: post-write manifest verification failed; work dir {work} retained")
+                if keep_work:
+                    log(f"hout: done -> {man_p} (work dir {work} kept via --keep-work)")
+                else:
+                    for p_u in ([wdir / f"x{k:03d}.bin" for k in range(A + 1)] + [gdir / "g0.bin", gdir / "g1.bin", work / "state.json"]
+                                + list(work.glob("acc*"))):
+                        p_u.unlink(missing_ok=True)
+                    for sub in ("carry", "loop"):
+                        if (work / sub).exists():
+                            shutil.rmtree(work / sub)
+                    for d in (gdir, wdir, work):
+                        if d.exists() and not any(d.iterdir()):
+                            d.rmdir()
+                    log(f"hout: done -> {man_p}")
     except Budget:
         if _drain_saves(0):
             _atomic_json(st_p, st)
@@ -1817,6 +1892,8 @@ def _main_impl(argv=None) -> int:
                    help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
+    from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
+    add_shared_reduce_args(p)
     a = p.parse_args(argv)
     if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
         p.error(f"--offload-expert-chunk {a.offload_expert_chunk}: must be >= 1")
@@ -1893,11 +1970,12 @@ def _main_impl(argv=None) -> int:
     try:
         chunk, cdir = chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
+        sr_emitter = emitter_from_args(a)
         with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
             build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0,
                   row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
                   segment=seg, grad_dir=a.grad_dir, keep_work=a.keep_work, kl_mask=kl_mask,
-                  width_map=a.width_map, valid_mask=valid_mask)
+                  width_map=a.width_map, valid_mask=valid_mask, shared_reduce=sr_emitter)
     except Budget as e:
         log(str(e))
         return 3
