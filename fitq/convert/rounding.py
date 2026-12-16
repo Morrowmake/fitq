@@ -22,6 +22,7 @@ from fitq.convert.cholesky import (
     hinv_chol_cpu_single,
     hinv_onepass_fp64,
     hinv_stock_fp64,
+    precompute_ldlq_cpu_single,
     should_use_cpu_cholesky,
 )
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
@@ -566,6 +567,8 @@ def precompute_ldlq(H: torch.Tensor, damp: float, d: int, what: str = "Hessian")
 
     Bit-identical to calling ``prepare_hessian`` + ``hinv_chol`` + ``solve_triangular`` inside ``_ldlq_steps``.
     """
+    if H.device.type == "cuda" and should_use_cpu_cholesky(H.device, int(H.shape[-1])):
+        return precompute_ldlq_cpu_single(H, damp, d, what, mode=hinv_mode(), err_cls=HessianError)
     Hc = H.to(dtype=torch.float64, copy=True)
     in_fin = torch.isfinite(Hc).all()
     Hc = (Hc + Hc.T).mul_(0.5)

@@ -624,9 +624,9 @@ struct LayV8 {
     static constexpr int NP = 16;
     static constexpr int P_SHIFT = 10;
     static constexpr int P_CAP = 1 << P_SHIFT;     // 1024 per partition -> 16384 total (global pool, 0 extra SMEM)
-    static constexpr int R_DEDUP = (NT == 256) ? 3 : 5;
-    static constexpr int M_MAX = R_DEDUP * NT;     // 768 (NT=256) or 640 (NT=128)
-    static constexpr int HT_N = (NT == 256) ? 1536 : 1024;
+    static constexpr int R_DEDUP = 3;
+    static constexpr int M_MAX = R_DEDUP * NT;     // 768 (NT=256) or 384 (NT=128)
+    static constexpr int HT_N = (NT == 256) ? 1536 : ((KM <= 512) ? 512 : 640);
     static constexpr int BUF_RAW = NP * (1 << P_SHIFT);     // 16384 uint2
     static constexpr int BUF_UNIQ = BUF_RAW;                // 16384 uint2
     static constexpr int Q_PER_WARP = 96;
@@ -672,14 +672,15 @@ struct LayV8 {
     static constexpr int o_ht_uc    = o_ht_u + HT_N * 4;
     static constexpr int sz_dedup   = up(o_ht_uc + HT_N * 4) - o_scratch;
 
-    // Overlay B (select_beam)
+    // Overlay B (select_beam): hist/edge/wsum (2624 B) are dead before new_bG/sel_jb scatter
+    static constexpr int o_new_bG   = o_scratch;                                    // 4 * KM B
+    static constexpr int o_sel_jb   = up(o_new_bG + KM * 4);                        // 2 * KM B
+    static constexpr int o_sel_off  = up(o_sel_jb + KM * 2);                        // 2048 B (i32[512])
     static constexpr int o_hist     = o_scratch;                                    // 2048 B (i32[512])
     static constexpr int o_edge     = o_hist + V8_NBIN_SEL * 4;                     //  512 B (u64[64])
     static constexpr int o_wsum     = o_edge + 64 * 8;                              //   64 B (i32[16])
-    static constexpr int o_sel_off  = o_wsum + 16 * 4;                              // 2048 B (i32[512])
-    static constexpr int o_new_bG   = up(o_sel_off + V8_NBIN_SEL * 4);              // 4 * KM B
-    static constexpr int o_sel_jb   = up(o_new_bG + KM * 4);                        // 2 * KM B
-    static constexpr int sz_sel     = up(o_sel_jb + KM * 2) - o_scratch;
+    static_assert(o_sel_off >= o_wsum + 16 * 4, "LayV8: sel_off must not overlap hist/edge/wsum");
+    static constexpr int sz_sel     = up(o_sel_off + V8_NBIN_SEL * 4) - o_scratch;
 
     static constexpr int sz_ovl_1   = (sz_prep > sz_eval) ? sz_prep : sz_eval;
     static constexpr int sz_ovl_2   = (sz_ovl_1 > sz_dedup) ? sz_ovl_1 : sz_dedup;
@@ -4338,8 +4339,9 @@ DevInfo ensure_dev_info(int dev) {
         cudaGetDeviceProperties(&prop, dev);
         info.sm_count = prop.multiProcessorCount;
         info.max_smem = (int)prop.sharedMemPerBlockOptin;
+        const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688); // 99 KiB GPUs (sm_86/sm_89/sm_120)
         set_max_smem_and_occ(fitq2_v8_fallback_kernel, FB_NT, fb_smem_bytes(), "fallback", false);
-        info.occ_fq1_1k    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", false);
+        info.occ_fq1_1k    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", small_smem_sm);
         info.occ_fq1_2k    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, "fq1_2k",     true);
         info.occ_fq1p25_1k = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total,   "fq1p25_1k",  true);
         info.occ_fq1p25_2k = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total,   "fq1p25_2k",  true);

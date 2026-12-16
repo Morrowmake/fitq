@@ -434,16 +434,16 @@ struct LayV16 {
     static constexpr int o_q_pre    = up(o_ro_sc + (MAX_SYM_SMEM + 4) * 4);         // (MAX_SYM_SMEM+4) B
     static constexpr int o_trans    = up(o_q_pre + (MAX_SYM_SMEM + 4));
 
-    // Transient region starting at o_trans:
-    //   - During prepare/predict_T: pred_H[80] (320 B) + conv_buf[32] (128 B)
-    //   - During eval: qlow[16*96*4 = 6144 B]
-    //   - During dedup/truncate: ht_u[HT_N_L*4] + ht_uc[HT_N_L*4] = 16384 B (LIN) / 8192 B (TERN)
-    //   Total SMEM: LIN ~39.3 KiB / TERN ~36.8 KiB (2 CTAs/SM in 96 KiB SMEM + 96 KiB L1!)
-    static constexpr int o_pred_H   = o_trans;
+    // Transient region:
+    //   - During prepare/predict_T: pred_H[80] (320 B) + conv_buf[32] (128 B) overlay Bq1..q_pre (built per-attempt)
+    //   - During eval: qlow[NW*96*4 = 3072 B] sits after q_pre
+    //   - During dedup: ht_u[HT_N_L*4] + ht_uc[HT_N_L*4] = 8192 B overlay Bq1..q_pre (rebuilt on every retry by setup_attempt_screen_v16!)
+    //   Total SMEM: LIN ~29.6 KiB (3 CTAs/SM on 99 KiB, 4 on 164 KiB) / TERN ~31.8 KiB (3 CTAs/SM on 99 KiB, +50% occupancy vs 2!)
+    static constexpr int o_pred_H   = o_Bq1;
     static constexpr int o_conv     = o_pred_H + 80 * 4;
     static constexpr int o_qlow     = o_trans;
     static constexpr int end_eval   = up(o_qlow + NW * Q_PER_WARP * 4);
-    static constexpr int o_ht_u     = o_trans;
+    static constexpr int o_ht_u     = o_Bq1;
     static constexpr int o_ht_uc    = o_ht_u + HT_N_L * 4;
     static constexpr int end_ht     = up(o_ht_uc + HT_N_L * 4);
     static constexpr int sz_ad      = ((end_eval > end_ht) ? end_eval : end_ht) - o_scratch;

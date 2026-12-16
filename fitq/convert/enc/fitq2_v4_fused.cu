@@ -752,11 +752,12 @@ struct LayV4 {
   static constexpr int KM = KM_V;
   static constexpr int NW = NT / 32;            // 8
   static constexpr int Q_PER_WARP = 96;
-  static constexpr int HT_N = HT_N_V;           // 2048
+  static constexpr int HT_N = HT_N_V;           // 1024 (fits 4 CTAs/SM on 99 KiB sm_86/89/120!) or 2048
   static constexpr int NP = 16;
   static constexpr int P_CAP = 1024;            // shift = 10
   static constexpr int P_SHIFT = 10;
-  static constexpr int M_MAX = 4 * NT;          // 1024 < HT_N
+  static constexpr int K_DEDUP = (HT_N_V >= 2048) ? 4 : 2;
+  static constexpr int M_MAX = K_DEDUP * NT;    // 512 (HT_N=1024) or 1024 (HT_N=2048), LF <= 0.50
   static constexpr int BUF_RAW = NP * P_CAP;    // 16384
   static constexpr int BUF_UNIQ = BUF_UNIQ_V;   // 4480
   static constexpr int RMAX_SEL = (BUF_UNIQ + NT - 1) / NT;  // 18
@@ -2645,7 +2646,10 @@ __device__ __noinline__ void dedup_smem_v4() {
   using L = LayV4<QMODE, KS_C, KM_V, HT_N_V, BUF_UNIQ_V, NT>;
   constexpr int NP = L::NP;
   constexpr int HT_N = L::HT_N;
+  constexpr int K_DEDUP = L::K_DEDUP;
   constexpr int M_MAX = L::M_MAX;
+  constexpr int HT_SHIFT = (HT_N == 2048) ? 21 : 22;
+  static_assert(HT_N == 1024 || HT_N == 2048, "dedup_smem_v4 requires HT_N in {1024, 2048}");
   constexpr int P_SHIFT = L::P_SHIFT;
   constexpr uint32_t MASK_L = L::MASK_L;
   constexpr uint32_t MASK_G = L::MASK_G;
@@ -2683,7 +2687,7 @@ __device__ __noinline__ void dedup_smem_v4() {
     return p_start;
   };
 
-  auto load_batch4 = [&](int p_beg, int p_end, int batch_n, uint2 cl[4], bool v[4]) __attribute__((always_inline)) {
+  auto load_batch4 = [&](int p_beg, int p_end, int batch_n, uint2 cl[K_DEDUP], bool v[K_DEDUP]) __attribute__((always_inline)) {
     const int base_off = (int)p_pref[p_beg];
     const int np_b = p_end - p_beg;
     const int e1 = (np_b > 1) ? (int)p_pref[p_beg + 1] : 0x7FFFFFFF;
@@ -2703,7 +2707,7 @@ __device__ __noinline__ void dedup_smem_v4() {
       return buf_raw[((size_t)pp << P_SHIFT) + (size_t)(g_off - (int)p_pref[pp])];
     };
     #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < K_DEDUP; k++) {
       const int idx = tid + k * NT;
       v[k] = (idx < batch_n);
       if (v[k]) cl[k] = resolve_load(base_off + idx);
@@ -2723,8 +2727,8 @@ __device__ __noinline__ void dedup_smem_v4() {
   int p_cur = pick_batch(0, p_end, batch_n);
   if (p_cur >= NP || batch_n == 0) { __syncthreads(); return; }
 
-  uint2 cl[4];
-  bool v[4];
+  uint2 cl[K_DEDUP];
+  bool v[K_DEDUP];
   load_batch4(p_cur, p_end, batch_n, cl, v);
   clear_ht();
   __syncthreads();
@@ -2732,7 +2736,7 @@ __device__ __noinline__ void dedup_smem_v4() {
   uint32_t l_min = 0x7F800000u, l_max = 0u;
 
   auto insert_u = [&](uint32_t uc, uint32_t u) __attribute__((always_inline)) -> uint32_t {
-    uint32_t slot = (u * 0x85EBCA6Bu) >> 21;
+    uint32_t slot = (u * 0x85EBCA6Bu) >> HT_SHIFT;
     #pragma unroll 1
     while (true) {
       const uint32_t prev = sf_smem_atomic_cas_u32(&ht_u[slot], 0xFFFFFFFFu, u);
@@ -2745,9 +2749,9 @@ __device__ __noinline__ void dedup_smem_v4() {
 
   #pragma unroll 1
   while (true) {
-    uint32_t u[4], sl[4];
+    uint32_t u[K_DEDUP], sl[K_DEDUP];
     #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < K_DEDUP; k++) {
       if (v[k]) {
         const uint32_t sv = ((bGM[cl[k].y >> KS_C].x << KS_C) | (cl[k].y & MASK_SYM)) & MASK_L;
         if (cap_on && (cl[k].x > cap_u || (cl[k].x == cap_u && sv > cap_s))) {
@@ -2765,13 +2769,13 @@ __device__ __noinline__ void dedup_smem_v4() {
     }
     __syncthreads();
 
-    bool emit[4];
+    bool emit[K_DEDUP];
     int local_tie = 0;
-    unsigned bm[4];
-    int n_bm[4];
+    unsigned bm[K_DEDUP];
+    int n_bm[K_DEDUP];
     int w_tot = 0;
     #pragma unroll
-    for (int k = 0; k < 4; k++) {
+    for (int k = 0; k < K_DEDUP; k++) {
       const bool mk = v[k] && (cl[k].x == ht_uc[sl[k]]);
       uint32_t pk = 0xFFFFFFFFu;
       if (mk) pk = sf_smem_atomic_cas_u32(&ht_u[sl[k]], u[k], 0x80000000u);
@@ -2789,7 +2793,7 @@ __device__ __noinline__ void dedup_smem_v4() {
       base = __shfl_sync(FULL, base, 0);
       int off_b = base;
       #pragma unroll
-      for (int k = 0; k < 4; k++) {
+      for (int k = 0; k < K_DEDUP; k++) {
         if (emit[k]) {
           const int out_i = off_b + __popc(bm[k] & lt);
           if (out_i < BUF_UNIQ_V) {
@@ -2809,7 +2813,7 @@ __device__ __noinline__ void dedup_smem_v4() {
       for (int s = tid; s < HT_N; s += NT) tie_tmp[s] = ~0ull;
       __syncthreads();
       #pragma unroll
-      for (int k = 0; k < 4; k++) {
+      for (int k = 0; k < K_DEDUP; k++) {
         if (v[k] && cl[k].x == ht_uc[sl[k]]) {
           const uint32_t low = cl[k].y;
           const uint32_t sv = ((bGM[low >> KS_C].x << KS_C) | (low & MASK_SYM)) & MASK_L;
@@ -4641,7 +4645,7 @@ void launch_v4_spec(
     const V4Args& args, V4IO& io, int dev, cudaStream_t stream, int n_sm,
     int64_t min_pool_words, V4Workspace& ws, const torch::TensorOptions& opts_i32) {
   constexpr int NT = 256;
-  constexpr int HT_N = 2048;
+  constexpr int HT_N = 1024;  // <= 23.5 KiB SMEM (KM<=1024) -> 4 CTAs/SM on 99 KiB sm_86/89/120 & +32 KiB L1 on sm_80!
   constexpr int BUF_UNIQ = 4480;
   constexpr int MIN_BLKS = 4;
   using L = LayV4<QMODE, KS_C, KM_V, HT_N, BUF_UNIQ, NT>;

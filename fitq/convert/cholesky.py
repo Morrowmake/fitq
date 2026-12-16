@@ -28,6 +28,8 @@ _LOW_FP64_CAPS = frozenset({(7, 5), (8, 6), (8, 7), (8, 9)})
 # while large dense Hessians (D >= 4096, e.g. 4096..22016) route to exact FP64 CPU-BLAS + async background prefetch.
 _AUTO_CPU_MIN_DIM = 4096
 _PROBE_DIM = 768
+# Cap single-matrix MKL/OpenBLAS FP64 Cholesky threads to avoid cross-CCX/NUMA barrier thrashing on 64+ core hosts.
+_SINGLE_CPU_MAX_THREADS = 32
 
 _CACHE_LOCK = threading.Lock()
 _THREADS_LOCK = threading.Lock()
@@ -191,23 +193,58 @@ def copy_to_gpu_pinned(
             pin = torch.empty(src.shape, dtype=src.dtype, pin_memory=True).transpose(-1, -2)
             pin.copy_(src)
             src = pin
-        dst = torch.empty(src.shape, dtype=src.dtype, device=device).transpose(-1, -2)
     else:
         src = tensor_cpu if tensor_cpu.is_pinned() else tensor_cpu.contiguous().pin_memory()
-        dst = torch.empty(src.shape, dtype=src.dtype, device=device)
 
     cur = torch.cuda.current_stream(device)
     if stream is None:
+        dst = (
+            torch.empty(src.shape, dtype=src.dtype, device=device).transpose(-1, -2)
+            if col_major
+            else torch.empty(src.shape, dtype=src.dtype, device=device)
+        )
         dst.copy_(src, non_blocking=True)
         # Ensure pinned host buffer stays alive until H2D finishes when caller drops src.
         cur.synchronize()
     else:
+        # Allocate AND copy on `stream` so CUDACachingAllocator never recycles a block still
+        # owned by in-flight kernels on `cur` (fixes cross-stream overwrite race under CholeskyPrefetcher).
         with torch.cuda.stream(stream):
+            dst = (
+                torch.empty(src.shape, dtype=src.dtype, device=device).transpose(-1, -2)
+                if col_major
+                else torch.empty(src.shape, dtype=src.dtype, device=device)
+            )
             dst.copy_(src, non_blocking=True)
-        cur.wait_stream(stream)
-        dst.record_stream(stream)
         stream.synchronize()
+        dst.record_stream(cur)
     return dst
+
+
+def _acquire_thread_cap(cap: int) -> bool:
+    """Temporarily lower PyTorch intra-op CPU threads to ``cap`` (ref-counted across concurrent workers)."""
+    global _ACTIVE_THREAD_OVERRIDES, _SAVED_NUM_THREADS
+    with _THREADS_LOCK:
+        cur = int(torch.get_num_threads())
+        if _ACTIVE_THREAD_OVERRIDES == 0:
+            if cur <= cap:
+                return False
+            _SAVED_NUM_THREADS = cur
+            torch.set_num_threads(cap)
+        _ACTIVE_THREAD_OVERRIDES += 1
+        return True
+
+
+def _release_thread_cap(entered: bool) -> None:
+    global _ACTIVE_THREAD_OVERRIDES, _SAVED_NUM_THREADS
+    if not entered:
+        return
+    with _THREADS_LOCK:
+        _ACTIVE_THREAD_OVERRIDES -= 1
+        if _ACTIVE_THREAD_OVERRIDES == 0 and _SAVED_NUM_THREADS is not None:
+            if int(torch.get_num_threads()) != _SAVED_NUM_THREADS:
+                torch.set_num_threads(_SAVED_NUM_THREADS)
+            _SAVED_NUM_THREADS = None
 
 
 def hinv_chol_cpu_single(
@@ -218,7 +255,8 @@ def hinv_chol_cpu_single(
     """Run exact FP64 ``hinv_chol`` on CPU with pinned async D2H/H2D transfers (2-D or 3-D).
 
     Transfers ``H`` in its input dtype (e.g. FP32 -> half PCIe D2H bandwidth), performs exact FP64
-    Cholesky + triangular solve on CPU, casts to ``out_dtype`` on CPU before flipping, and returns on
+    Cholesky + triangular solve on CPU (capped to <= 32 intra-op threads to prevent cross-NUMA MKL
+    barrier thrashing on 64+ core hosts), casts to ``out_dtype`` on CPU before flipping, and returns on
     ``H.device`` with column-major inner stride ``(1, n)``.
     """
     orig_dev = H.device
@@ -228,18 +266,100 @@ def hinv_chol_cpu_single(
     else:
         copy_stream = None
         H_cpu = H.detach()
-    if mode == "stock":
-        U_cpu = hinv_stock_fp64(H_cpu, out_dtype=out_dtype)
-    elif mode in ("auto", "fp64"):
-        U_cpu = hinv_onepass_fp64(H_cpu, out_dtype=out_dtype)
-    else:
-        raise ValueError(f"Unhandled mode {mode!r}")
+    entered = _acquire_thread_cap(_SINGLE_CPU_MAX_THREADS)
+    try:
+        if mode == "stock":
+            U_cpu = hinv_stock_fp64(H_cpu, out_dtype=out_dtype)
+        elif mode in ("auto", "fp64"):
+            U_cpu = hinv_onepass_fp64(H_cpu, out_dtype=out_dtype)
+        else:
+            raise ValueError(f"Unhandled mode {mode!r}")
+    finally:
+        _release_thread_cap(entered)
     del H_cpu
     if orig_dev.type != "cuda":
         return U_cpu
     out = copy_to_gpu_pinned(U_cpu, orig_dev, col_major=True, stream=copy_stream)
     del U_cpu
     return out
+
+
+def precompute_ldlq_cpu_single(
+    H: torch.Tensor,
+    damp: float,
+    d: int,
+    what: str,
+    *,
+    mode: str = "auto",
+    err_cls: type[Exception] = RuntimeError,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Stream-isolated exact FP64 CPU-BLAS ``precompute_ldlq`` (avoids 2x FP64 GPU staging spikes on 24 GB GPUs).
+
+    Copies ``H`` in its input dtype (e.g. FP32 -> 2x lower PCIe D2H bytes and zero FP64 VRAM allocation),
+    runs symmetrization, dead-channel decoupling, damping, exact FP64 Cholesky inverse, and block-diagonal
+    ``Ubinv`` on CPU, and transfers ``(dead, U, Ubinv)`` back via a dedicated CUDA copy stream so
+    ``CholeskyPrefetcher`` never serializes behind active GPU LDLQ kernels on the default stream.
+    """
+    orig_dev = H.device
+    is_cuda = orig_dev.type == "cuda"
+    copy_stream = torch.cuda.Stream(device=orig_dev) if is_cuda else None
+    H_cpu = copy_to_cpu_pinned(H.detach(), stream=copy_stream) if is_cuda else H.detach()
+    entered = _acquire_thread_cap(_SINGLE_CPU_MAX_THREADS)
+    try:
+        Hc = H_cpu.to(dtype=torch.float64, copy=True)
+        del H_cpu
+        if not bool(torch.isfinite(Hc).all()):
+            raise err_cls(f"{what}: input Hessian contains NaN or Inf")
+        Hc = (Hc + Hc.T).mul_(0.5)
+        diag = torch.diagonal(Hc)
+        dead_cpu = diag <= 0
+        has_dead = bool(dead_cpu.any())
+        if has_dead:
+            Hc[dead_cpu, :] = 0.0
+            Hc[:, dead_cpu] = 0.0
+            live = ~dead_cpu
+            mean_live = diag[live].mean() if bool(live.any()) else torch.tensor(1.0, dtype=torch.float64)
+        else:
+            mean_live = diag.contiguous().mean() if diag.numel() > 0 else torch.tensor(1.0, dtype=torch.float64)
+        diag.add_(damp * mean_live)
+        if has_dead:
+            Hc[dead_cpu, dead_cpu] = 1.0
+        if not bool(torch.isfinite(Hc).all()):
+            raise err_cls(f"{what}: damped Hessian is non-finite")
+        U_cpu, info_i, kind = _cpu_hinv_one_ex(Hc, mode, torch.float32, None, assume_finite=True)
+        del Hc
+        if kind is not None:
+            if kind == "non_pd":
+                raise err_cls(
+                    f"{what}: input Hessian is not positive definite after the stated damping (no silent retry; raise "
+                    f"the damping explicitly or check the statistics): leading minor of order {info_i} is not positive definite"
+                )
+            raise err_cls(f"{what}: input Hessian: Cholesky inverse factor U contains NaN or Inf")
+        assert U_cpu is not None
+        n_in = int(U_cpu.shape[0])
+        Ubinv_cpu = None
+        if d > 1:
+            nb = n_in // d
+            Ub = U_cpu.view(nb, d, nb, d).diagonal(dim1=0, dim2=2).permute(2, 0, 1).contiguous()
+            Ubinv_cpu = torch.linalg.solve_triangular(
+                Ub, torch.eye(d, dtype=U_cpu.dtype).expand_as(Ub).contiguous(), upper=True
+            )
+            if not bool(torch.isfinite(Ubinv_cpu).all()):
+                raise err_cls(f"{what}: triangular block inverse Ubinv contains NaN or Inf")
+    finally:
+        _release_thread_cap(entered)
+
+    if not is_cuda:
+        return dead_cpu, U_cpu, Ubinv_cpu
+    dead_gpu = copy_to_gpu_pinned(dead_cpu, orig_dev, col_major=False, stream=copy_stream)
+    U_gpu = copy_to_gpu_pinned(U_cpu, orig_dev, col_major=True, stream=copy_stream)
+    del U_cpu
+    Ubinv_gpu = (
+        copy_to_gpu_pinned(Ubinv_cpu, orig_dev, col_major=False, stream=copy_stream)
+        if Ubinv_cpu is not None
+        else None
+    )
+    return dead_gpu, U_gpu, Ubinv_gpu
 
 
 def probe_fp64_cholesky_speed(
@@ -451,7 +571,8 @@ def hinv_chol_batch_cpu_overlapped(
         d2h_stream.wait_stream(cur_stream)
         h_pin = torch.empty((B, n, n), dtype=Hs.dtype, pin_memory=True)
         u_pin = torch.empty((B, n, n), dtype=res_dtype, pin_memory=True).transpose(-1, -2)
-        out = torch.empty((B, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
+        with torch.cuda.stream(h2d_stream):
+            out = torch.empty((B, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
 
         # Stage 1: enqueue chunked async D2H transfers with per-chunk completion events.
         d2h_events: list[tuple[int, int, torch.cuda.Event]] = []
@@ -538,8 +659,7 @@ def hinv_chol_batch_cpu_overlapped(
                 d2h_stream.synchronize()
             if h2d_stream is not None:
                 h2d_stream.synchronize()
-                torch.cuda.current_stream(dev).wait_stream(h2d_stream)
-                out.record_stream(h2d_stream)
+                out.record_stream(cur_stream)
 
     if first_err:
         first_err.sort(key=lambda x: x[0])
