@@ -526,7 +526,7 @@ def test_item6_generic_drafter_pairing_and_unpin_patcher(tmp_path):
 
     # 1) Default generic drafter: omits weights_sha256 -> pairs with BOTH quant tiers, refuses wrong model_type/config_sha256!
     d_gen = tmp_path / "drafter_generic.fitq"
-    assert fitq_drafter.main(["--model", str(dsrc), "--target", str(t_tier1), "--out", str(d_gen), "--linear", "plain8", "--device", "cpu"]) == 0
+    assert fitq_drafter.main(["--model", str(dsrc), "--target", str(t_tier1), "--out", str(d_gen), "--linear", "plain8", "--format", "1.0", "--device", "cpu"]) == 0
     assert verify.verify_target(d_gen, require_folder_files=False)["ok"] is True
     with hx.read(d_gen) as f:
         dtgt = f.meta["drafter"]["target"]
@@ -545,7 +545,7 @@ def test_item6_generic_drafter_pairing_and_unpin_patcher(tmp_path):
     d_pin = tmp_path / "drafter_pinned.fitq"
     assert fitq_drafter.main([
         "--model", str(dsrc), "--target", str(t_tier1), "--out", str(d_pin),
-        "--linear", "plain8", "--device", "cpu", "--pin-target-weights",
+        "--linear", "plain8", "--format", "1.0", "--device", "cpu", "--pin-target-weights",
     ]) == 0
     assert verify.verify_target(d_pin, require_folder_files=False)["ok"] is True
     with hx.read(d_pin) as f:

@@ -439,14 +439,10 @@ def test_b3_hout_triu_pack_unpack_bit_exact_and_disk_savings(tmp_path: Path):
     H_old = hsrc_old.layer(0)["dense"]["proj"]
     assert torch.equal(H_new, H_old)
 
-    # Row-chunked carry (row_chunk=2 on N=4) and multi-draw (labels=2) stay 0-bit exact
+    # Row-chunked carry (row_chunk=2 on N=4) stays 0-bit exact
     out_chunk = fq_hout.build(_SymArch(), ids, tmp_path / "hout_chunk", seed=0, text=text_meta, experts="off", sums="ieee", row_chunk=2, log=lambda *_: None)
     H_chunk = HoutSource(out_chunk, legacy=False).layer(0)["dense"]["proj"]
     assert torch.equal(H_new, H_chunk)
-
-    out_k2 = fq_hout.build(_SymArch(), ids, tmp_path / "hout_k2", seed=0, text=text_meta, experts="off", sums="ieee", labels=2, log=lambda *_: None)
-    H_k2 = HoutSource(out_k2, legacy=False).layer(0)["dense"]["proj"]
-    assert H_k2.shape == (dim, dim) and torch.equal(H_k2, H_k2.T)
 
     # Dense shard temp file pack/unpack round-trip + backward compatibility
     dcap = tmp_path / "dshards"

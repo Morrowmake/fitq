@@ -91,19 +91,19 @@ def test_automap_table_modes_resize_host_table_and_disk_only(tmp_path):
 
 def test_plan_and_quantize_forward_table_option_and_signature(tmp_path, capsys):
     mdir = _make_fake_ple_model(tmp_path)
-    rc = fitq_plan.main(["--model", str(mdir), "--bpw", "4.0", "--table", "t4", "--json"])
+    rc = fitq_plan.main(["--model", str(mdir), "--bpw", "4.0", "--format", "1.0", "--table", "t4", "--json"])
     assert rc == 0
     s = json.loads(capsys.readouterr().out)["summary"]
     assert s["table_mode"] == "t4"
 
     p_default = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
-            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0", "--quality", "standard",
+            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0", "--format", "1.0", "--quality", "standard",
         ])
     )
     p_t4 = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
-            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0", "--quality", "standard",
+            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0", "--format", "1.0", "--quality", "standard",
             "--table", "t4",
         ])
     )

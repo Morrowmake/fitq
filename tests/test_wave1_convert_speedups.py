@@ -436,7 +436,7 @@ def test_shared_chunk_store_adaptive_backoff(tmp_path: Path, monkeypatch):
     )
     for _ in range(6):
         store.wait_tick("t0000", ["e0000"])
-    assert slept == [0.1, 0.2, 0.4, 0.8, 1.0, 1.0]
+    assert slept == [0.02, 0.04, 0.08, 0.16, 0.25, 0.25]
     # Explicit poll_sec override still honored
     store.wait_tick("t0000", ["e0000"], poll_sec=0.25)
     assert slept[-1] == 0.25

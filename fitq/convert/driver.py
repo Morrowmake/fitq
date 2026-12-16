@@ -1297,7 +1297,7 @@ def main(argv=None):
     atexit.register(worker_coord.close)
 
     _lead_idle_sec = [0.02]
-    _moe_num_experts = int(st.value(arch.tc, "num_experts")) if arch.moe else 0
+    _moe_num_experts = int(st.value(arch.tc, "num_experts") or 0) if arch.moe else 0
 
     def lead_work(j: int) -> bool:
         name = f"L{j:03d}"
@@ -1319,7 +1319,7 @@ def main(argv=None):
                     f"; grace: no worker registered since this start, {a.lead_claim_grace_min:g} min"))
             return False
         yield_fn = None
-        if arch.moe and cross_pipe and pending and j > min(pending):
+        if arch.moe and _moe_num_experts > 0 and cross_pipe and pending and j > min(pending):
             oldest = min(pending)
             yield_fn = lambda _old=oldest: moe_layer_parts_ready(  # noqa: E731
                 work, _old, _moe_num_experts, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(_old), st.experts_module,

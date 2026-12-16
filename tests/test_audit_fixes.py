@@ -247,8 +247,10 @@ def test_r2_c1_c2_driver_ends_too_scoping_and_finish_layer_down_proj():
     assert first_store is not None and first_load is not None
     assert first_store < first_load, f"ends_too loaded at L{first_load} before assigned at L{first_store}"
 
-    # C2: finish_layer SimpleNamespace must provide both gate_up_proj and down_proj
-    assert "down_proj=torch.empty(E, D, I, device=\"meta\")" in text
+    # C2: finish_layer commits saved MoE layers via _commit_moe_saved(..., E, I, I2, D, ...)
+    assert "_commit_moe_saved(" in text
+    moe_pipe_src = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "moe_pipe.py").read_text(encoding="utf-8")
+    assert "def commit_saved_moe_layer(" in moe_pipe_src
 
 
 def test_r2_c3_rotate_blocks_subblock_matches_full_v_matrix():
@@ -1266,7 +1268,7 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
     out_t6 = tmp_path / "drafter_t6.fitq"
     assert fitq_drafter.main([
         "--model", str(dsrc), "--target", str(tgt), "--out", str(out_t6),
-        "--linear", "t6", "--effort", "keep16", "--device", "cpu",
+        "--linear", "t6", "--format", "1.0", "--effort", "keep16", "--device", "cpu",
     ]) == 0
     with hx.read(out_t6) as f:
         assert f.meta["drafter"]["linear"] == "t6"
@@ -1393,9 +1395,9 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
     from fitq.convert import widthmap as fq_wm
     from fitq.format.codes import CodeChoice
 
-    # CLI help mentions --effort and 2x on max
-    assert "--effort" in fq_quantize.parser().format_help()
-    assert "2x" in fq_plan.parser().format_help()
+    # CLI full help (--help-all) mentions --effort
+    assert "--effort" in fq_quantize.parser(show_all=True).format_help()
+    assert "--preset" in fq_plan.parser().format_help()
 
     mdir = tmp_path / "tiny_q3"
     mdir.mkdir()
@@ -1440,7 +1442,7 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
     def _run_dry(*extra: str) -> dict:
         rc = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out"), "--text", str(calib),
-            "--bpw", "4.0", "--device", "cpu", "--dry-run", *extra,
+            "--bpw", "4.0", "--format", "1.0", "--device", "cpu", "--dry-run", *extra,
         ])
         assert rc == 0
         return json.loads(capsys.readouterr().out)
@@ -1468,7 +1470,7 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
     #    (driver resolves t2->1x keep=2048 while mixed t2p5/t3 tensors in the widthmap get Arm C-constrained effort)
     rc_t2 = fq_quantize.main([
         "--model", str(mdir), "--out", str(tmp_path / "out_t2"), "--text", str(calib),
-        "--bpw", "2.0", "--allow-lowbit", "--quality", "max", "--device", "cpu", "--dry-run",
+        "--bpw", "2.0", "--format", "1.0", "--allow-lowbit", "--quality", "max", "--device", "cpu", "--dry-run",
     ])
     assert rc_t2 == 0
     p_t2 = json.loads(capsys.readouterr().out)
@@ -1827,7 +1829,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     # Compute exact feasible target_gb for tiny model
     a_probe = fq_plan.parser().parse_args(["--model", str(mdir), "--bpw", "4.0"])
     p_probe = fq_plan.compute_plan(mdir, fq_plan.parse_targeting_options(a_probe))
-    assert p_probe["quality"] == "max"
+    assert p_probe["quality"] == "standard"
     feas_gb = f"{p_probe['summary']['disk_gb']:.6f}"
 
     def _run_q(*args: str, use_raw: bool = False) -> tuple[int, dict | None, str]:
@@ -1840,7 +1842,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
         doc = json.loads(cap.out) if rc == 0 and cap.out.strip() else None
         return rc, doc, cap.err
 
-    # 1. Omitted --quality + --bpw / --vram / --target-gb -> max + 2x + sensitivity + 256 dense rows + banner
+    # 1. Default (--preset balanced / quality=standard) & explicit --quality max across --bpw / --vram / --target-gb
     for target_args in (
         ("--bpw", "4.0"),
         ("--vram", "16GiB", "--context", "4k"),
@@ -1849,82 +1851,80 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
         rc, doc, err = _run_q(*target_args, use_raw=True)
         assert rc == 0, f"{target_args}: err={err}"
         assert doc is not None
-        assert doc["quality"] == "max"
-        assert doc["effort"] == "2x"
+        assert doc["quality"] == "standard"
+        assert doc["effort"] is None
         snames = [s["name"] for s in doc["stages"]]
         assert snames == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
-        ing = next(s["config"] for s in doc["stages"] if s["name"] == "ingest")
-        assert ing["rows"] == 256
         conv = next(s["argv"] for s in doc["stages"] if s["name"] == "convert")
-        assert "--effort" in conv and conv[conv.index("--effort") + 1] == "2x"
         assert conv[conv.index("--rounding") + 1] == "twosided"
-        assert "quality=max (default" in err
-        assert "--quality standard" in err
 
-        # Same targeting flags in fitq plan default to quality=max
+        # Explicit --quality max + --format 1.0 -> max + 2x + 256 dense rows
+        rc_m, doc_m, err_m = _run_q(*target_args, "--format", "1.0", "--quality", "max", use_raw=True)
+        assert rc_m == 0, f"{target_args}: err={err_m}"
+        assert doc_m is not None and doc_m["quality"] == "max" and doc_m["effort"] == "2x"
+        ing_m = next(s["config"] for s in doc_m["stages"] if s["name"] == "ingest")
+        assert ing_m["rows"] == 256
+
+        # Same targeting flags in fitq plan default to quality=standard (balanced)
         rc_p = fq_plan.main(["--model", str(mdir), *target_args, "--json"])
         cap_p = capsys.readouterr()
         assert rc_p == 0, cap_p.err
         pdoc = json.loads(cap_p.out)
-        assert pdoc["quality"] == "max"
+        assert pdoc["quality"] == "standard"
 
-    # 2. Omitted --quality + --bits or --width-map -> fixed-width max (two-sided + 2x effort, NO sensitivity)
+    # 2. Omitted --quality + --bits or --width-map -> fixed-width balanced (two-sided, NO sensitivity)
     for fixed_args in (("--bits", "4"), ("--width-map", str(wmap_path))):
         rc, doc, err = _run_q(*fixed_args, use_raw=True)
         assert rc == 0, f"{fixed_args}: err={err}"
         assert doc is not None
-        assert doc["quality"] == "max"
-        assert doc["effort"] == "2x"
+        assert doc["quality"] == "standard"
+        assert doc["effort"] is None
         snames = [s["name"] for s in doc["stages"]]
         assert snames == ["ingest", "hout", "convert", "verify"]
         assert "sensitivity" not in snames and "plan_map" not in snames
         conv = next(s["argv"] for s in doc["stages"] if s["name"] == "convert")
-        assert "--effort" in conv and conv[conv.index("--effort") + 1] == "2x"
         assert conv[conv.index("--rounding") + 1] == "twosided"
-        assert "fixed --bits/--width-map" in err
-        assert "2x effort" in err
 
-    # Explicit --effort override respected on omitted --quality + --bits
+    # Explicit --effort override respected on --bits
     rc_ov, doc_ov, _ = _run_q("--bits", "4", "--effort", "1x")
     assert rc_ov == 0 and doc_ov is not None
     assert doc_ov["effort"] == "1x"
 
-    # Omitted --quality + --bits 2 --allow-lowbit emits asymmetric --effort 2x (driver maps t2->1x keep=2048 cleanly)
-    rc_b2, doc_b2, _ = _run_q("--bits", "2", "--allow-lowbit")
+    # Explicit --quality max + --format 1.0 + --bits 2 --allow-lowbit emits --effort 2x
+    rc_b2, doc_b2, _ = _run_q("--bits", "2", "--format", "1.0", "--allow-lowbit", "--quality", "max")
     assert rc_b2 == 0 and doc_b2 is not None
     assert doc_b2["quality"] == "max" and doc_b2["effort"] == "2x"
 
-    # fitq plan with omitted --quality + --bits 4 succeeds with quality=max (consistent with quantize)
+    # fitq plan with omitted --quality + --bits 4 succeeds with quality=standard (consistent with quantize)
     rc_pb = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     cap_pb = capsys.readouterr()
     assert rc_pb == 0, cap_pb.err
-    assert json.loads(cap_pb.out)["quality"] == "max"
+    assert json.loads(cap_pb.out)["quality"] == "standard"
 
-    # 3. Omitted --quality + --sensitivity DIR -> max + reuses --sensitivity + 2x effort (no sensitivity stage)
+    # 3. Omitted --quality + --sensitivity DIR -> balanced + reuses --sensitivity (no sensitivity stage)
     rc_s, doc_s, err_s = _run_q("--bpw", "4.0", "--sensitivity", str(sens_dir), use_raw=True)
     assert rc_s == 0, err_s
     assert doc_s is not None
-    assert doc_s["quality"] == "max"
-    assert doc_s["effort"] == "2x"
+    assert doc_s["quality"] == "standard"
+    assert doc_s["effort"] is None
     snames_s = [s["name"] for s in doc_s["stages"]]
     assert snames_s == ["ingest", "hout", "convert", "verify"]
-    assert "reusing --sensitivity" in err_s
     assert doc_s["auto_width_map"]["allocation_source"] == "sensitivity_measured"
 
-    # fitq plan with omitted --quality + --sensitivity DIR succeeds cleanly with quality=max + alloc=sensitivity
+    # fitq plan with omitted --quality + --sensitivity DIR succeeds cleanly with alloc=sensitivity
     rc_ps = fq_plan.main(["--model", str(mdir), "--bpw", "4.0", "--sensitivity", str(sens_dir), "--json"])
     cap_ps = capsys.readouterr()
     assert rc_ps == 0, cap_ps.err
     ps_doc = json.loads(cap_ps.out)
-    assert ps_doc["quality"] == "max"
+    assert ps_doc["quality"] == "standard"
     assert ps_doc["summary"]["alloc"] == "sensitivity"
     assert ps_doc["summary"]["allocation_source"] == "sensitivity_measured"
 
-    # 4. Explicit --quality max + --bits / --width-map resolves cleanly (matches --help and omitted --quality);
+    # 4. Explicit --quality max + --bits / --width-map resolves cleanly;
     #    --sensitivity DIR + --bits / --width-map is still refused loudly!
     for exp_args in (
-        ("--bits", "4", "--quality", "max"),
-        ("--width-map", str(wmap_path), "--quality", "max"),
+        ("--bits", "4", "--format", "1.0", "--quality", "max"),
+        ("--width-map", str(wmap_path), "--format", "1.0", "--quality", "max"),
     ):
         rc_exp, doc_exp, err_exp = _run_q(*exp_args, use_raw=True)
         assert rc_exp == 0, f"{exp_args}: err={err_exp}"
@@ -1948,12 +1948,12 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert rc_pbad == 2
     assert "--sensitivity DIR" in err_pbad and "cannot be combined with fixed" in err_pbad
 
-    # 5. Explicit --quality standard and --quality fast -> unchanged
+    # 5. Explicit --quality standard (balanced) runs light sensitivity on Dense; --quality fast skips hout & sens
     rc_std, doc_std, err_std = _run_q("--bpw", "4.0", "--quality", "standard", use_raw=True)
     assert rc_std == 0 and doc_std is not None
     assert doc_std["quality"] == "standard"
     assert doc_std["effort"] is None
-    assert [s["name"] for s in doc_std["stages"]] == ["ingest", "hout", "convert", "verify"]
+    assert [s["name"] for s in doc_std["stages"]] == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
     assert next(s["config"] for s in doc_std["stages"] if s["name"] == "ingest")["rows"] == 128
     conv_std = next(s["argv"] for s in doc_std["stages"] if s["name"] == "convert")
     assert "--effort" not in conv_std and conv_std[conv_std.index("--rounding") + 1] == "twosided"

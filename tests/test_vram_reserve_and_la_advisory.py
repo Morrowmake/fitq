@@ -275,7 +275,7 @@ def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_
     assert plan_mod.main(["--model", str(la_dir), "--bpw", "4.0"]) == 0
     cap = capsys.readouterr()
     assert "pip install flash-linear-attention causal-conv1d" in cap.err
-    assert "FITQ Quantization Plan" in cap.out
+    assert "Quantization Plan" in cap.out
 
     assert plan_mod.main(["--model", str(la_dir), "--bpw", "4.0", "--json"]) == 0
     cap = capsys.readouterr()

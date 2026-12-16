@@ -406,5 +406,6 @@ def test_pipeline_wait_no_hol_blocking_and_spilled_verified_and_plain_row_separa
     root = Path(__file__).resolve().parents[1]
     drv_src = (root / "fitq" / "convert" / "driver.py").read_text(encoding="utf-8")
     dw_src = (root / "fitq" / "convert" / "driver_workers.py").read_text(encoding="utf-8")
-    assert drv_src.count("min_free_gib=16.0") >= 2
-    assert dw_src.count("min_free_gib=16.0") >= 4
+    assert drv_src.count("min_free_gib=16.0") >= 1
+    assert dw_src.count("min_free_gib=16.0") >= 5
+    assert drv_src.count("min_free_gib=16.0") + dw_src.count("min_free_gib=16.0") >= 6

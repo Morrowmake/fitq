@@ -838,16 +838,16 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
     wm = tmp_path / "wm.json"
     wm.write_text(json.dumps({"format": "qf-widthmap/1", "groups": {"model.layers.0.mlp.down_proj": "3"}}), encoding="utf-8")
 
-    # fitq plan: omitted --quality == explicit --quality max
+    # fitq plan: omitted --quality == explicit --preset balanced (standard)
     rc1 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     p_omit = json.loads(capsys.readouterr().out)
-    rc2 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--quality", "max", "--json"])
+    rc2 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--quality", "standard", "--json"])
     p_exp = json.loads(capsys.readouterr().out)
     assert rc1 == 0 and rc2 == 0
-    assert p_omit["quality"] == "max" and p_exp["quality"] == "max"
+    assert p_omit["quality"] == "standard" and p_exp["quality"] == "standard"
     assert p_omit["summary"] == p_exp["summary"]
 
-    # fitq quantize: omitted --quality == explicit --quality max (for both --bits and --width-map)
+    # fitq quantize: omitted --quality == explicit --preset balanced (standard) for both --bits and --width-map
     for base in (("--bits", "4"), ("--width-map", str(wm))):
         rqa = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", str(calib),
@@ -856,12 +856,12 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
         qa = json.loads(capsys.readouterr().out)
         rqb = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", str(calib),
-            "--device", "cpu", "--dry-run", *base, "--quality", "max",
+            "--device", "cpu", "--dry-run", *base, "--quality", "standard",
         ])
         qb = json.loads(capsys.readouterr().out)
         assert rqa == 0 and rqb == 0
-        assert qa["quality"] == qb["quality"] == "max"
-        assert qa["effort"] == qb["effort"] == "2x"
+        assert qa["quality"] == qb["quality"] == "standard"
+        assert qa["effort"] == qb["effort"] is None
         assert [s["name"] for s in qa["stages"]] == [s["name"] for s in qb["stages"]] == ["hout", "convert", "verify"]
         assert fq_quantize.plan_signature(qa) == fq_quantize.plan_signature(qb)
 

@@ -231,30 +231,30 @@ def test_quantize_plan_long_calib_defaults_and_caps(tmp_path: Path):
         args = p.parse_args(["--model", str(mdir), "--bpw", "3.2", "--out", str(out), "--dry-run", *extra_argv])
         return build_plan(args)
 
-    # 2.0-dev defaults to 16 x 8192
-    pl_v2 = _plan_for(["--format", "2.0-dev"], tag="v2")
+    # 2.0-dev --preset max defaults to 16 x 8192
+    pl_v2 = _plan_for(["--format", "2.0-dev", "--preset", "max"], tag="v2")
     ing_v2 = next(s for s in pl_v2["stages"] if s["name"] == "ingest")["config"]
     assert ing_v2["long_rows"] == DEFAULT_LONG_CALIB_ROWS
     assert ing_v2["long_seq_len"] == DEFAULT_LONG_CALIB_SEQ_LEN
 
     # 1.0 stays at 0 (untouched)
-    pl_v1 = _plan_for(["--format", "1.0"], tag="v1")
+    pl_v1 = _plan_for(["--format", "1.0", "--preset", "max"], tag="v1")
     ing_v1 = next(s for s in pl_v1["stages"] if s["name"] == "ingest")["config"]
     assert "long_rows" not in ing_v1
 
     # Model max_position_embeddings=4096 caps long_seq_len to 4096
-    pl_4k = _plan_for(["--format", "2.0-dev"], max_pos=4096, tag="4k")
+    pl_4k = _plan_for(["--format", "2.0-dev", "--preset", "max"], max_pos=4096, tag="4k")
     ing_4k = next(s for s in pl_4k["stages"] if s["name"] == "ingest")["config"]
     assert ing_4k["long_rows"] == DEFAULT_LONG_CALIB_ROWS
     assert ing_4k["long_seq_len"] == 4096
 
     # Model max_position_embeddings=2048 (<= seq_len=2048) disables long pass cleanly
-    pl_2k = _plan_for(["--format", "2.0-dev"], max_pos=2048, tag="2k")
+    pl_2k = _plan_for(["--format", "2.0-dev", "--preset", "max"], max_pos=2048, tag="2k")
     ing_2k = next(s for s in pl_2k["stages"] if s["name"] == "ingest")["config"]
     assert "long_rows" not in ing_2k
 
     # Explicit --long-calib-rows 0 disables on 2.0-dev
-    pl_off = _plan_for(["--format", "2.0-dev", "--long-calib-rows", "0"], tag="off")
+    pl_off = _plan_for(["--format", "2.0-dev", "--preset", "max", "--long-calib-rows", "0"], tag="off")
     ing_off = next(s for s in pl_off["stages"] if s["name"] == "ingest")["config"]
     assert "long_rows" not in ing_off
 
