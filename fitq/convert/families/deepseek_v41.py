@@ -739,6 +739,12 @@ class DeepSeekV41Arch(FamilyAdapter):
         p = self.layer_prefix(l)
         names = [k for k in self.layer_names(l) if not k.endswith("engram.embed.weight")]
         rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
+        shared_ex = self._try_open_shared_experts(l)
+        if shared_ex is not None:
+            dense_names = [k for k in names if not rx.match(k[len(p) :])]
+            raw = read_layer_tensors(self.ck, p, dense_names, pool=pool)
+            raw["_shared_experts"] = shared_ex
+            return raw
         mx_names, rest_names = [], []
         for k in names:
             loc = k[len(p) :]
@@ -774,15 +780,19 @@ class DeepSeekV41Arch(FamilyAdapter):
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         mx_exp = raw.get("_mxfp4_experts")
+        shared_pre = raw.get("_shared_experts") if isinstance(raw.get("_shared_experts"), dict) else None
         clean_raw = {k: v for k, v in raw.items() if k != "_mxfp4_experts"}
         if mx_exp is not None:
             E_mx, I_mx = len(mx_exp["w2"]), int(self.tc.moe_intermediate_size)
-            plan_raw = dict(clean_raw)
+            plan_raw = {k: v for k, v in clean_raw.items() if k != "_shared_experts"}
             plan_raw["ffn.experts.gate_up_proj"] = torch.empty((E_mx, 2 * I_mx, self.D), device="meta", dtype=self.dtype)
             plan_raw["ffn.experts.down_proj"] = torch.empty((E_mx, self.D, I_mx), device="meta", dtype=self.dtype)
             offload_names, chunk_size = self._plan_layer_offload(plan_raw, f"layer {l}")
         else:
-            offload_names, chunk_size = self._plan_layer_offload(clean_raw, f"layer {l}")
+            plan_raw = {k: v for k, v in clean_raw.items() if k != "_shared_experts"}
+            if shared_pre:
+                plan_raw.update(shared_pre)
+            offload_names, chunk_size = self._plan_layer_offload(plan_raw, f"layer {l}")
         with torch.device("meta"):
             layer = self.new_layer(l)
         pre_filled: set[str] = set()
@@ -790,11 +800,13 @@ class DeepSeekV41Arch(FamilyAdapter):
             pre_filled = materialize_mxfp4_experts(
                 mx_exp, layer, offload_names, self.dev, self.dtype, self._dequant_mxfp4_batch,
                 f"layer {l}", inter_dim=int(self.tc.moe_intermediate_size), hidden_dim=self.D,
+                shared_store=getattr(self, "shared_expert_store", None), layer_tag=f"L{int(l):03d}",
             )
         layer, _, _ = fill_module(
             self, layer, clean_raw, f"layer {l}",
             optional_zeros=("ffn.gate.bias_vl",), plan_offload=False,
             pre_filled=pre_filled, offload_override=(offload_names, chunk_size),
+            layer_tag=f"L{int(l):03d}",
         )
         self._bind_experts(layer, l, offload_names, chunk_size)
         self.patch_layer(layer, l)

@@ -389,7 +389,9 @@ class Checkpoint:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")   # torch warns once per process on read-only numpy arrays
             t = torch.from_numpy(self.memmap(name))
-        return t.view(torch.bfloat16) if dt == "BF16" else t
+        out = t.view(torch.bfloat16) if dt == "BF16" else t
+        out._fitq_ro_mmap = True
+        return out
 
     raw = get
 

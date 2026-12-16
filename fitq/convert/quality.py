@@ -91,7 +91,11 @@ def apply_records(arch, layer, l: int, records: list, device) -> int:
         rest = r.name[len(pfx):]
         if rest.startswith(xm):
             e, kind = rest[len(xm):].split(".")
-            p = ex.gate_up_proj if kind == "gate_up" else ex.down_proj
+            attr = "gate_up_proj" if kind == "gate_up" else "down_proj"
+            p = getattr(ex, attr)
+            if p.device.type == "cpu" and getattr(p, "_fitq_ro_mmap", False):
+                p = torch.nn.Parameter(p.detach().clone(), requires_grad=False)
+                setattr(ex, attr, p)
             p.data[int(e)].copy_(W.to(p.dtype))
         else:
             w = layer.get_submodule(rest[:-len(".weight")]).weight

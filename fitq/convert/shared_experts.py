@@ -1,0 +1,707 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Multi-process zero-copy read-only shared expert store for offloaded MoE layers.
+
+Eliminates ``N x`` host RAM duplication across ``--expert-workers`` / ``--worker`` /
+``--capture-shards`` processes when routed experts are CPU-offloaded (especially
+block-scaled MXFP4/FP8/NVFP4 or per-expert stacked checkpoints).
+
+Protocol:
+  - Per-layer blob ``<root>/L{l:03d}.bin`` (or ``MTP.bin``) has a fixed 20-byte prefix
+    (magic ``FITQSHX1``, format version, header JSON byte length, CRC32 of header JSON),
+    a canonical UTF-8 JSON header, and 4096-byte page-aligned contiguous raw tensor payloads.
+  - Created AT MOST ONCE per layer under an exclusive ``fcntl.flock`` lock on ``<tag>.lock``
+    using a private temp file + chunked in-place population (zero 2x host double-buffering)
+    followed by atomic ``os.replace``.
+  - Mapped strictly read-only (``np.memmap(..., mode="r")`` / ``PROT_READ``) by all processes
+    so the OS shares ONE physical page-cache / tmpfs copy across all ``N`` workers
+    (``~1x`` total physical RAM, ``~0`` expert ``RssAnon``).
+  - Placement auto-routes to ``/dev/shm/fitq-ex-<pid>-<hash>`` (registered with
+    ``shm_signal_guard`` and ``write_shm_owner_meta``) when ``/dev/shm`` and host RAM have
+    safe headroom, falling back cleanly to ``<tdir>/shared_experts`` on disk.
+  - Per-layer blobs are unlinked immediately upon ``L{l:03d}.pt`` commit; corrupt or
+    mismatched headers raise ``SharedExpertCorruptError`` loudly with zero silent fallback.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import errno
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import threading
+from typing import Any, Callable
+import warnings
+import zlib
+
+import numpy as np
+import torch
+
+from fitq.convert.runner import available_host_ram_bytes
+from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.workers import pid_alive
+
+MAGIC = b"FITQSHX1"
+VERSION = 1
+PREFIX_FMT = "<8sIII"
+PREFIX_SIZE = struct.calcsize(PREFIX_FMT)  # 20 bytes
+MAX_HEADER_BYTES = 1 << 20                 # 1 MiB sanity cap
+PAGE_ALIGN = 4096
+
+SHM_EXPERTS_PREFIX = "fitq-ex-"
+SHM_EXPERTS_HEADROOM_BYTES = 8 << 30       # >= 8 GiB free headroom on /dev/shm
+SHM_EXPERTS_RAM_HEADROOM_BYTES = 16 << 30  # >= 16 GiB host RAM headroom
+PLACEMENT_FILE = "placement.json"
+
+_TORCH_TO_NP: dict[torch.dtype, Any] = {
+    torch.bfloat16: np.uint16,
+    torch.float16: np.float16,
+    torch.float32: np.float32,
+    torch.float64: np.float64,
+}
+_NAME_TO_TORCH: dict[str, torch.dtype] = {
+    "bfloat16": torch.bfloat16,
+    "float16": torch.float16,
+    "float32": torch.float32,
+    "float64": torch.float64,
+}
+_TORCH_TO_NAME: dict[torch.dtype, str] = {v: k for k, v in _NAME_TO_TORCH.items()}
+_LAYER_WHERE_RE = re.compile(r"^layer\s+(\d+)\b", re.IGNORECASE)
+_TMP_PID_RE = re.compile(r"\.bin\.(\d+)\.\d+\.tmp$")
+
+
+class SharedExpertCorruptError(ValueError):
+    """Raised when a shared expert blob has a corrupt/truncated header, bad CRC, or mismatched metadata."""
+
+
+@dataclass(frozen=True)
+class SharedTensorSpec:
+    """Tensor layout specification for one entry in a shared expert blob."""
+
+    name: str
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+
+    @property
+    def nbytes(self) -> int:
+        if self.dtype not in _TORCH_TO_NP:
+            raise ValueError(f"unsupported shared expert dtype: {self.dtype}")
+        elem_b = int(torch.empty((), dtype=self.dtype).element_size())
+        return int(math.prod(int(s) for s in self.shape)) * elem_b
+
+
+def _align_up(n: int, align: int = PAGE_ALIGN) -> int:
+    return ((int(n) + align - 1) // align) * align
+
+
+def normalize_layer_tag(layer: int | str) -> str:
+    """Canonical blob tag for a decoder layer index or named block (e.g. ``0 -> 'L000'``, ``'MTP' -> 'MTP'``)."""
+    if isinstance(layer, int) and not isinstance(layer, bool):
+        if layer < 0:
+            return "MTP"
+        return f"L{layer:03d}"
+    s = str(layer).strip()
+    if not s or "/" in s or "\\" in s or ".." in s:
+        raise ValueError(f"invalid shared expert layer tag: {layer!r}")
+    return s
+
+
+def layer_tag_from_where(where: str) -> str | None:
+    """Parse canonical layer tag from a ``fill_module`` location label (e.g. ``'layer 7' -> 'L007'``)."""
+    s = str(where or "").strip()
+    m = _LAYER_WHERE_RE.match(s)
+    if m:
+        return f"L{int(m.group(1)):03d}"
+    if s.upper().startswith("MTP"):
+        return "MTP"
+    return None
+
+
+def is_ro_mmap_tensor(t: Any) -> bool:
+    """True when ``t`` is a read-only file-backed/shared mmap CPU tensor (zero-copy immutable)."""
+    return bool(isinstance(t, torch.Tensor) and t.device.type == "cpu" and getattr(t, "_fitq_ro_mmap", False))
+
+
+def estimate_layer_expert_bytes(arch) -> int:
+    """Estimate decoded BF16/arch-dtype routed-expert bytes for one MoE layer (0 if non-MoE / unknown)."""
+    if not getattr(arch, "moe", False):
+        return 0
+    st = getattr(arch, "st", None)
+    tc = getattr(arch, "tc", None)
+    if st is None or tc is None:
+        return 0
+    try:
+        E = int(st.value(tc, "num_experts") or 0)
+        I = int(st.value(tc, "expert_width") or 0)
+        D = int(st.value(tc, "expert_hidden_size") or st.value(tc, "hidden_size") or 0)
+    except Exception:
+        return 0
+    if E <= 0 or I <= 0 or D <= 0:
+        return 0
+    caps = getattr(st, "caps", None)
+    gated = bool(caps.experts_gated) if caps is not None else True
+    elem_b = int(torch.empty((), dtype=getattr(arch, "dtype", torch.bfloat16)).element_size())
+    i2 = 2 * I if gated else I
+    return int(E) * (int(i2) * int(D) + int(D) * int(I)) * elem_b
+
+
+def _wrap_memmap_tensor(mm: np.memmap, dtype: torch.dtype, *, readonly: bool) -> torch.Tensor:
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        t = torch.from_numpy(mm)
+    if dtype == torch.bfloat16:
+        t = t.view(torch.bfloat16)
+    if readonly:
+        t._fitq_ro_mmap = True
+        t._fitq_shared_expert = True
+    return t
+
+
+def _preallocate_fd(fd: int, total_bytes: int) -> None:
+    """Reserve backing blocks upfront to avoid SIGBUS on tmpfs/disk ENOSPC; falls back to ftruncate."""
+    if total_bytes <= 0:
+        return
+    if hasattr(os, "posix_fallocate"):
+        try:
+            os.posix_fallocate(fd, 0, total_bytes)
+            return
+        except OSError as e:
+            if e.errno not in (errno.EOPNOTSUPP, errno.EINVAL, errno.ENOSYS):
+                raise
+    os.ftruncate(fd, total_bytes)
+
+
+def _flock_ex(lock_fd: int) -> None:
+    if os.name == "posix":
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+
+
+def _flock_un(lock_fd: int) -> None:
+    if os.name == "posix":
+        import fcntl
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+
+
+def _validate_and_read_header(
+    blob_path: Path,
+    *,
+    expected_sig: str | None = None,
+    expected_layer: str | None = None,
+    expected_specs: dict[str, tuple[tuple[int, ...], torch.dtype]] | None = None,
+) -> dict[str, Any]:
+    """Read and strictly validate a shared expert blob header; raises ``SharedExpertCorruptError`` on any flaw."""
+    try:
+        file_size = blob_path.stat().st_size
+    except OSError as e:
+        raise SharedExpertCorruptError(f"{blob_path}: cannot stat shared expert blob: {e}") from e
+    if file_size < PREFIX_SIZE:
+        raise SharedExpertCorruptError(
+            f"{blob_path}: truncated shared expert blob ({file_size} < {PREFIX_SIZE} bytes)"
+        )
+    try:
+        with open(blob_path, "rb") as fh:
+            prefix = fh.read(PREFIX_SIZE)
+            if len(prefix) != PREFIX_SIZE:
+                raise SharedExpertCorruptError(f"{blob_path}: short read on header prefix")
+            magic, ver, hdr_len, hdr_crc = struct.unpack(PREFIX_FMT, prefix)
+            if magic != MAGIC:
+                raise SharedExpertCorruptError(f"{blob_path}: bad magic {magic!r}, expected {MAGIC!r}")
+            if ver != VERSION:
+                raise SharedExpertCorruptError(f"{blob_path}: unsupported format version {ver}, expected {VERSION}")
+            if hdr_len == 0 or hdr_len > MAX_HEADER_BYTES:
+                raise SharedExpertCorruptError(
+                    f"{blob_path}: invalid header length {hdr_len} (limit {MAX_HEADER_BYTES})"
+                )
+            if PREFIX_SIZE + hdr_len > file_size:
+                raise SharedExpertCorruptError(
+                    f"{blob_path}: truncated header ({PREFIX_SIZE + hdr_len} > file size {file_size})"
+                )
+            raw_hdr = fh.read(hdr_len)
+            if len(raw_hdr) != hdr_len:
+                raise SharedExpertCorruptError(f"{blob_path}: short read on header JSON")
+    except SharedExpertCorruptError:
+        raise
+    except OSError as e:
+        raise SharedExpertCorruptError(f"{blob_path}: read failure: {e}") from e
+
+    got_crc = zlib.crc32(raw_hdr) & 0xFFFFFFFF
+    if got_crc != hdr_crc:
+        raise SharedExpertCorruptError(
+            f"{blob_path}: header CRC32 mismatch (got 0x{got_crc:08x}, expected 0x{hdr_crc:08x})"
+        )
+    try:
+        meta = json.loads(raw_hdr.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as e:
+        raise SharedExpertCorruptError(f"{blob_path}: corrupt header JSON: {e}") from e
+    if not isinstance(meta, dict):
+        raise SharedExpertCorruptError(f"{blob_path}: header JSON is not an object")
+
+    if expected_sig is not None and meta.get("sig") != expected_sig:
+        raise SharedExpertCorruptError(
+            f"{blob_path}: signature mismatch (blob={meta.get('sig')!r}, expected={expected_sig!r})"
+        )
+    if expected_layer is not None and meta.get("layer") != expected_layer:
+        raise SharedExpertCorruptError(
+            f"{blob_path}: layer mismatch (blob={meta.get('layer')!r}, expected={expected_layer!r})"
+        )
+    total_bytes = meta.get("total_bytes")
+    if not isinstance(total_bytes, int) or isinstance(total_bytes, bool) or total_bytes != file_size:
+        raise SharedExpertCorruptError(
+            f"{blob_path}: file size {file_size} != header total_bytes {total_bytes!r}"
+        )
+
+    tensors = meta.get("tensors")
+    if not isinstance(tensors, list) or not tensors:
+        raise SharedExpertCorruptError(f"{blob_path}: header missing non-empty tensors list")
+
+    min_off = PREFIX_SIZE + hdr_len
+    ranges: list[tuple[int, int, str]] = []
+    seen_names: set[str] = set()
+    parsed: dict[str, tuple[tuple[int, ...], torch.dtype, int, int]] = {}
+    for entry in tensors:
+        if not isinstance(entry, dict):
+            raise SharedExpertCorruptError(f"{blob_path}: tensor entry is not an object")
+        name = entry.get("name")
+        dt_name = entry.get("dtype")
+        shape_raw = entry.get("shape")
+        off = entry.get("offset")
+        nb = entry.get("nbytes")
+        if not isinstance(name, str) or not name or name in seen_names:
+            raise SharedExpertCorruptError(f"{blob_path}: invalid or duplicate tensor name {name!r}")
+        if dt_name not in _NAME_TO_TORCH:
+            raise SharedExpertCorruptError(f"{blob_path}: unsupported dtype {dt_name!r} for {name}")
+        if (
+            not isinstance(shape_raw, list)
+            or not shape_raw
+            or any(not isinstance(s, int) or isinstance(s, bool) or s < 0 for s in shape_raw)
+        ):
+            raise SharedExpertCorruptError(f"{blob_path}: invalid shape {shape_raw!r} for {name}")
+        if not isinstance(off, int) or isinstance(off, bool) or off < min_off or (off % PAGE_ALIGN) != 0:
+            raise SharedExpertCorruptError(f"{blob_path}: invalid/unaligned offset {off!r} for {name}")
+        dt = _NAME_TO_TORCH[dt_name]
+        shape = tuple(int(s) for s in shape_raw)
+        want_nb = int(math.prod(shape)) * int(torch.empty((), dtype=dt).element_size())
+        if not isinstance(nb, int) or isinstance(nb, bool) or nb != want_nb:
+            raise SharedExpertCorruptError(f"{blob_path}: nbytes {nb!r} != expected {want_nb} for {name}")
+        if off + nb > file_size:
+            raise SharedExpertCorruptError(f"{blob_path}: tensor {name} range [{off}, {off + nb}) > {file_size}")
+        seen_names.add(name)
+        ranges.append((off, off + nb, name))
+        parsed[name] = (shape, dt, off, nb)
+
+    ranges.sort()
+    for i in range(1, len(ranges)):
+        if ranges[i][0] < ranges[i - 1][1]:
+            raise SharedExpertCorruptError(
+                f"{blob_path}: overlapping tensor payloads {ranges[i - 1][2]} and {ranges[i][2]}"
+            )
+
+    if expected_specs is not None:
+        if set(parsed) != set(expected_specs):
+            raise SharedExpertCorruptError(
+                f"{blob_path}: tensor set {sorted(parsed)} != expected {sorted(expected_specs)}"
+            )
+        for name, (want_shape, want_dt) in expected_specs.items():
+            got_shape, got_dt, _, _ = parsed[name]
+            if got_shape != tuple(want_shape) or got_dt != want_dt:
+                raise SharedExpertCorruptError(
+                    f"{blob_path}: tensor {name} layout ({got_shape}, {got_dt}) != expected ({want_shape}, {want_dt})"
+                )
+
+    return {"meta": meta, "parsed": parsed}
+
+
+def copy_tensor_chunked(src: torch.Tensor, dst: torch.Tensor, *, chunk_bytes: int = 128 << 20) -> None:
+    """Copy ``src`` into ``dst`` along dim 0 in bounded chunks (no full-tensor dtype-cast temporary)."""
+    if src.shape != dst.shape:
+        raise ValueError(f"copy_tensor_chunked: shape mismatch {tuple(src.shape)} != {tuple(dst.shape)}")
+    if src.numel() == 0:
+        return
+    if src.ndim == 0:
+        dst.copy_(src.to(device=dst.device, dtype=dst.dtype))
+        return
+    n0 = int(src.shape[0])
+    per0 = max(1, int(src[0].numel()) * max(int(src.element_size()), int(dst.element_size())))
+    step = max(1, int(chunk_bytes) // per0)
+    for e0 in range(0, n0, step):
+        e1 = min(n0, e0 + step)
+        sl = src[e0:e1]
+        if sl.device != dst.device or sl.dtype != dst.dtype:
+            sl = sl.to(device=dst.device, dtype=dst.dtype)
+        dst[e0:e1].copy_(sl)
+
+
+class SharedExpertStore:
+    """Atomic, lock-coordinated, read-only per-layer shared expert blob store across processes."""
+
+    def __init__(
+        self,
+        root: Path | str,
+        *,
+        sig: str = "",
+        is_shm: bool = False,
+        placement_path: Path | None = None,
+        is_lead: bool = True,
+        log: Callable[[str], None] | None = None,
+    ):
+        self.root = Path(root)
+        self.sig = str(sig)
+        self.is_shm = bool(is_shm)
+        self.placement_path = Path(placement_path) if placement_path is not None else None
+        self.is_lead = bool(is_lead)
+        self.log = log
+        self._tlock = threading.Lock()
+        self._cleaned = False
+        # Diagnostics counters (per process)
+        self.created_count: int = 0
+        self.opened_count: int = 0
+
+    def blob_path(self, layer: int | str) -> Path:
+        return self.root / f"{normalize_layer_tag(layer)}.bin"
+
+    def lock_path(self, layer: int | str) -> Path:
+        return self.root / f"{normalize_layer_tag(layer)}.lock"
+
+    def has_layer(self, layer: int | str) -> bool:
+        return self.blob_path(layer).is_file()
+
+    def prune_stale_tmps(self) -> int:
+        """Remove orphaned ``*.bin.<deadpid>.*.tmp`` files left by crashed writers."""
+        if not self.root.is_dir():
+            return 0
+        removed = 0
+        for p in self.root.glob("*.bin.*.tmp"):
+            m = _TMP_PID_RE.search(p.name)
+            if m and not pid_alive(int(m.group(1))):
+                try:
+                    p.unlink(missing_ok=True)
+                    removed += 1
+                except OSError:
+                    pass
+        return removed
+
+    def open_readonly(
+        self,
+        layer: int | str,
+        *,
+        expected_specs: dict[str, tuple[tuple[int, ...], torch.dtype]] | None = None,
+    ) -> dict[str, torch.Tensor]:
+        """Validate and map ``<tag>.bin`` read-only (``PROT_READ``), returning zero-copy CPU tensors."""
+        tag = normalize_layer_tag(layer)
+        bp = self.blob_path(tag)
+        if not bp.is_file():
+            raise FileNotFoundError(f"{bp}: shared expert blob not found")
+        info = _validate_and_read_header(
+            bp,
+            expected_sig=(self.sig if self.sig else None),
+            expected_layer=tag,
+            expected_specs=expected_specs,
+        )
+        out: dict[str, torch.Tensor] = {}
+        for name, (shape, dt, off, nb) in info["parsed"].items():
+            if nb == 0:
+                t = torch.empty(shape, dtype=dt, device="cpu")
+                t._fitq_ro_mmap = True
+                t._fitq_shared_expert = True
+                out[name] = t
+                continue
+            mm = np.memmap(bp, dtype=_TORCH_TO_NP[dt], mode="r", offset=off, shape=shape)
+            out[name] = _wrap_memmap_tensor(mm, dt, readonly=True)
+        self.opened_count += 1
+        return out
+
+    def get_or_create(
+        self,
+        layer: int | str,
+        specs: list[SharedTensorSpec],
+        populate_fn: Callable[[dict[str, torch.Tensor]], None],
+    ) -> tuple[dict[str, torch.Tensor], bool]:
+        """Open ``<tag>.bin`` read-only if ready, else create it ONCE atomically under an exclusive lock.
+
+        Returns ``(tensors_ro, created_by_me)``. ``populate_fn(dst_map)`` writes directly into
+        writable file-backed tensor views of the temp blob (0 intermediate private copies).
+        """
+        if not specs:
+            raise ValueError("SharedExpertStore.get_or_create requires at least one tensor spec")
+        tag = normalize_layer_tag(layer)
+        exp_map = {s.name: (tuple(s.shape), s.dtype) for s in specs}
+        bp = self.blob_path(tag)
+        if bp.is_file():
+            return self.open_readonly(tag, expected_specs=exp_map), False
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        lp = self.lock_path(tag)
+        created = False
+        with self._tlock:
+            lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                _flock_ex(lfd)
+                try:
+                    if not bp.is_file():
+                        self._create_locked(tag, bp, specs, populate_fn)
+                        created = True
+                        self.created_count += 1
+                finally:
+                    _flock_un(lfd)
+            finally:
+                os.close(lfd)
+        return self.open_readonly(tag, expected_specs=exp_map), created
+
+    def _create_locked(
+        self,
+        tag: str,
+        bp: Path,
+        specs: list[SharedTensorSpec],
+        populate_fn: Callable[[dict[str, torch.Tensor]], None],
+    ) -> None:
+        # Compute header layout iteratively until page-aligned payload start stabilizes.
+        entries_base = [
+            {
+                "name": s.name,
+                "shape": [int(x) for x in s.shape],
+                "dtype": _TORCH_TO_NAME[s.dtype],
+                "offset": 0,
+                "nbytes": s.nbytes,
+            }
+            for s in sorted(specs, key=lambda x: x.name)
+        ]
+        data_start = PAGE_ALIGN
+        while True:
+            off = data_start
+            entries = []
+            for e in entries_base:
+                off = _align_up(off, PAGE_ALIGN)
+                entries.append(dict(e, offset=off))
+                off += int(e["nbytes"])
+            total_bytes = _align_up(off, PAGE_ALIGN) if off > data_start else data_start
+            meta = {
+                "magic": MAGIC.decode("ascii"),
+                "version": VERSION,
+                "sig": self.sig,
+                "layer": tag,
+                "tensors": entries,
+                "total_bytes": total_bytes,
+            }
+            hdr_bytes = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            need_start = _align_up(PREFIX_SIZE + len(hdr_bytes), PAGE_ALIGN)
+            if need_start <= data_start:
+                break
+            data_start = need_start
+
+        if len(hdr_bytes) > MAX_HEADER_BYTES:
+            raise ValueError(f"shared expert header too large ({len(hdr_bytes)} > {MAX_HEADER_BYTES})")
+        hdr_crc = zlib.crc32(hdr_bytes) & 0xFFFFFFFF
+        prefix = struct.pack(PREFIX_FMT, MAGIC, VERSION, len(hdr_bytes), hdr_crc)
+
+        tmp_p = self.root / f"{tag}.bin.{os.getpid()}.{threading.get_ident()}.tmp"
+        mms: list[np.memmap] = []
+        dst_map: dict[str, torch.Tensor] = {}
+        try:
+            fd = os.open(tmp_p, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+            try:
+                _preallocate_fd(fd, total_bytes)
+                hdr_buf = prefix + hdr_bytes
+                written = 0
+                while written < len(hdr_buf):
+                    written += os.pwrite(fd, hdr_buf[written:], written)
+            finally:
+                os.close(fd)
+
+            for e in entries:
+                dt = _NAME_TO_TORCH[e["dtype"]]
+                shape = tuple(int(s) for s in e["shape"])
+                nb = int(e["nbytes"])
+                if nb == 0:
+                    dst_map[e["name"]] = torch.empty(shape, dtype=dt, device="cpu")
+                else:
+                    mm = np.memmap(tmp_p, dtype=_TORCH_TO_NP[dt], mode="r+", offset=int(e["offset"]), shape=shape)
+                    mms.append(mm)
+                    dst_map[e["name"]] = _wrap_memmap_tensor(mm, dt, readonly=False)
+
+            populate_fn(dst_map)
+
+            for mm in mms:
+                mm.flush()
+            dst_map.clear()
+            for mm in mms:
+                if getattr(mm, "_mmap", None) is not None:
+                    mm._mmap.close()
+            mms.clear()
+            os.replace(tmp_p, bp)
+        except BaseException:
+            dst_map.clear()
+            for mm in mms:
+                try:
+                    if getattr(mm, "_mmap", None) is not None:
+                        mm._mmap.close()
+                except Exception:
+                    pass
+            mms.clear()
+            try:
+                tmp_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+
+    def unlink_layer(self, layer: int | str) -> int:
+        """Immediately unlink ``<tag>.bin`` (plus lock & stale tmps) once the layer is committed."""
+        tag = normalize_layer_tag(layer)
+        freed = 0
+        bp = self.blob_path(tag)
+        try:
+            if bp.is_file():
+                freed += int(bp.stat().st_size)
+                bp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        try:
+            self.lock_path(tag).unlink(missing_ok=True)
+        except OSError:
+            pass
+        if self.root.is_dir():
+            for tp in self.root.glob(f"{tag}.bin.*.tmp"):
+                try:
+                    tp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return freed
+
+    def cleanup(self) -> None:
+        """Tear down shared expert blobs and (when Lead owns a ``/dev/shm/fitq-ex-*`` dir) remove it."""
+        if self._cleaned or not self.is_lead:
+            return
+        self._cleaned = True
+        if self.is_shm:
+            if self.root.exists() and self.root.name.startswith(SHM_EXPERTS_PREFIX):
+                shutil.rmtree(self.root, ignore_errors=True)
+            if self.placement_path is not None:
+                try:
+                    self.placement_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        else:
+            if self.root.is_dir():
+                for pat in ("*.bin", "*.lock", "*.bin.*.tmp"):
+                    for p in self.root.glob(pat):
+                        try:
+                            p.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+            if self.placement_path is not None:
+                try:
+                    self.placement_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def resolve_shared_experts_store(
+    *,
+    tdir: Path,
+    work: Path,
+    sig: str,
+    est_layer_bytes: int,
+    is_worker: bool = False,
+    pipeline_slots: int = 2,
+    log: Callable[[str], None] = print,
+    shm_root: Path | None = None,
+    shm_free_override: int | None = None,
+    avail_ram_override: int | None = None,
+) -> tuple[SharedExpertStore | None, Path | None]:
+    """Resolve and construct the run's ``SharedExpertStore``, returning ``(store, shm_dir_or_none)``.
+
+    - ``FITQ_SHARED_EXPERTS=0|off|false|no`` disables the shared store.
+    - ``FITQ_SHARED_EXPERTS=disk`` forces ``<tdir>/shared_experts`` (never ``/dev/shm``).
+    - Lead writes ``<tdir>/shared_experts/placement.json`` so all ``--worker`` processes map the
+      exact same directory (whether ``/dev/shm/fitq-ex-<pid>-<tag>`` or ``<tdir>/shared_experts``).
+    - Crash-resume safe: if a prior ``placement.json`` points to a vanished ``/dev/shm/fitq-ex-*``
+      dir, Lead cleanly re-resolves a fresh dir on resume.
+    """
+    env_flag = os.environ.get("FITQ_SHARED_EXPERTS", "auto").strip().lower()
+    if env_flag in ("0", "off", "false", "no"):
+        return None, None
+
+    disk_dir = Path(tdir) / "shared_experts"
+    place_p = disk_dir / PLACEMENT_FILE
+
+    if place_p.is_file():
+        try:
+            doc = json.loads(place_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            doc = None
+        if isinstance(doc, dict) and doc.get("sig") == sig and isinstance(doc.get("dir"), str):
+            prev_dir = Path(doc["dir"])
+            prev_shm = bool(doc.get("is_shm", False))
+            if (not prev_shm) or prev_dir.is_dir():
+                store = SharedExpertStore(
+                    prev_dir,
+                    sig=sig,
+                    is_shm=prev_shm,
+                    placement_path=place_p,
+                    is_lead=(not is_worker),
+                    log=log,
+                )
+                if not is_worker:
+                    store.prune_stale_tmps()
+                return store, (prev_dir if (prev_shm and not is_worker) else None)
+            if not is_worker:
+                place_p.unlink(missing_ok=True)
+        elif not is_worker:
+            place_p.unlink(missing_ok=True)
+
+    if is_worker:
+        # Fallback if a worker started before placement.json was written (or standalone worker test).
+        disk_dir.mkdir(parents=True, exist_ok=True)
+        return SharedExpertStore(
+            disk_dir, sig=sig, is_shm=False, placement_path=place_p, is_lead=False, log=log
+        ), None
+
+    chosen_dir = disk_dir
+    chosen_shm = False
+    if env_flag != "disk" and os.name == "posix" and int(est_layer_bytes) > 0:
+        shm_base = Path("/dev/shm") if shm_root is None else Path(shm_root)
+        if shm_base.is_dir() and os.access(shm_base, os.W_OK | os.X_OK):
+            try:
+                shm_free = int(shm_free_override) if shm_free_override is not None else int(shutil.disk_usage(shm_base).free)
+            except OSError:
+                shm_free = 0
+            need_b = int(max(1, int(pipeline_slots))) * int(est_layer_bytes)
+            avail_ram = (
+                int(avail_ram_override)
+                if avail_ram_override is not None
+                else available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+            )
+            ram_ok = avail_ram is None or avail_ram >= need_b + SHM_EXPERTS_RAM_HEADROOM_BYTES
+            if shm_free >= need_b + SHM_EXPERTS_HEADROOM_BYTES and ram_ok:
+                from fitq.convert.runtime.ux import make_fitq_shm_dir, write_shm_owner_meta
+
+                tag = hashlib.sha256(f"{Path(work).resolve()}:{sig}".encode()).hexdigest()[:16]
+                shm_dir = make_fitq_shm_dir("ex", tag, shm_root=shm_base)
+                write_shm_owner_meta(shm_dir, kind="ex")
+                chosen_dir = shm_dir
+                chosen_shm = True
+                log(
+                    f"shared-experts: read-only layer store in {shm_dir} "
+                    f"(~{est_layer_bytes / (1 << 30):.2f} GiB/layer, /dev/shm free {shm_free / (1 << 30):.1f} GiB)"
+                )
+
+    if not chosen_shm:
+        chosen_dir.mkdir(parents=True, exist_ok=True)
+        if int(est_layer_bytes) > 0:
+            log(
+                f"shared-experts: read-only layer store in {chosen_dir} "
+                f"(~{est_layer_bytes / (1 << 30):.2f} GiB/layer, shared page-cache mmap)"
+            )
+
+    disk_dir.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(place_p, {"dir": str(chosen_dir), "sig": sig, "is_shm": chosen_shm})
+    store = SharedExpertStore(
+        chosen_dir, sig=sig, is_shm=chosen_shm, placement_path=place_p, is_lead=True, log=log
+    )
+    store.prune_stale_tmps()
+    return store, (chosen_dir if chosen_shm else None)

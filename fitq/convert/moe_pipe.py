@@ -496,6 +496,7 @@ def write_and_cleanup_layer_commit(
     save_orig: bool,
     fingerprint: bool,
     arch_dtype,
+    shared_expert_store=None,
 ) -> None:
     """Atomically write ``L###.pt`` (or ``MTP.pt``), record encoder totals, and unlink transient part/capture files."""
     layer_out_p = work / "layers" / f"{name}.pt"
@@ -503,6 +504,8 @@ def write_and_cleanup_layer_commit(
         save_prepacked_fn(layer_out_p, records, stats=stats, names=file_names_hdr, write_sidecar=True)
     else:
         atomic_torch_save_fn({"records": records, "stats": stats}, layer_out_p)
+    if shared_expert_store is not None:
+        shared_expert_store.unlink_layer(name)
     enc_total_fn(name)
     parts_d = work / "layers" / f"{name}.parts"
     if parts_d.exists():

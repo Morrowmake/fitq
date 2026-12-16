@@ -221,7 +221,10 @@ class Glm5NextArch(DecoderArch):
         tc_m.layer_types = list(self.tc.layer_types) + ["indexed_attention"]
         tc_m.mlp_layer_types = list(self.tc.mlp_layer_types) + ["sparse"]
         tc_m.indexer_types = list(self.tc.indexer_types) + ["full"]
-        moe = any(k.startswith(self.st.experts_module + ".") for k in raw)
+        moe = (
+            any(k.startswith(self.st.experts_module + ".") for k in raw)
+            or any(k.startswith(self.st.experts_module + ".") for k in (raw.get("_shared_experts") or ()))
+        )
         with torch.device("meta"):
             m = DraftLayer(self.M, tc_m, L, moe)
         return self._fill(m, raw, "drafting layer", layer_idx=L)

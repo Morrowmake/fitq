@@ -6,6 +6,7 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import dataclasses
+import gc
 import json
 import os
 import platform
@@ -982,8 +983,20 @@ class WorkerCoordinator:
     def _next_prefetch_layer(self, cur_l: int) -> int | None:
         nxt = int(cur_l) + 1
         if nxt in self.todo and not (self.work / "layers" / f"L{nxt:03d}.pt").exists():
+            # When a shared expert store is active, avoid N-1 workers prematurely reading raw next-layer
+            # safetensors experts before the lead publishes L{nxt:03d}.bin (eliminates N x staging RAM).
+            store = getattr(self.arch, "shared_expert_store", None)
+            if self.a.worker and store is not None and not store.has_layer(nxt):
+                return None
             return nxt
         return None
+
+    def evict_committed_layer(self) -> None:
+        """Drop cached layer (and any read-only shared expert mmap) once its ``L###.pt`` is committed."""
+        cl = self._cache.get("layer_idx")
+        if cl is not None and (self.work / "layers" / f"L{int(cl):03d}.pt").exists():
+            self.clear_layer()
+            gc.collect()
 
     def clear_layer(self) -> None:
         if self._cache["layer"] is not None:
@@ -1214,6 +1227,7 @@ class WorkerCoordinator:
                     idle0 = None
                     idle_sleep = 0.02
                     continue
+                self.evict_committed_layer()
                 dshards_left = any(
                     int(mp.parent.name[1:].split(".")[0]) in self.todo
                     and not (self.work / "layers" / f"{mp.parent.name.split('.')[0]}.pt").exists()

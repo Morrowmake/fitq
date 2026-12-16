@@ -405,11 +405,19 @@ class Inkling2LoopArch(DecoderArch):
         return [k for v in self.layer_src[l].values() for k in v]
 
     def read_layer(self, l: int, pool=None) -> dict:
-        items = list(self.layer_src[l].items())
+        shared_ex = self._try_open_shared_experts(l)
+        items = [
+            (local, names) for local, names in self.layer_src[l].items()
+            if shared_ex is None or local not in shared_ex
+        ]
         if pool is None or len(items) <= 1:
-            return {local: self._tensor_of(names, allow_packed=True) for local, names in items}
-        futs = {local: pool.submit(self._tensor_of, names, True) for local, names in items}
-        return {local: f.result() for local, f in futs.items()}
+            raw = {local: self._tensor_of(names, allow_packed=True) for local, names in items}
+        else:
+            futs = {local: pool.submit(self._tensor_of, names, True) for local, names in items}
+            raw = {local: f.result() for local, f in futs.items()}
+        if shared_ex is not None:
+            raw["_shared_experts"] = shared_ex
+        return raw
 
     def is_loop(self, l: int) -> bool:
         return self.loop[0] <= l < self.loop[1]

@@ -9,6 +9,7 @@ import importlib
 import json
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 import torch
@@ -59,6 +60,7 @@ class FamilyAdapter(ABC):
     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
     offload_log = None
     _offload_free_vram_override: int | None = None
+    shared_expert_store = None
 
     def __init__(self, path, device="cuda", dtype=torch.bfloat16, settings=None):
         self.path = Path(path)
@@ -429,9 +431,51 @@ class FamilyAdapter(ABC):
         full_mod = (prefix + ex_mod) if prefix else ex_mod
         return (f"{full_mod}.gate_up_proj", f"{full_mod}.down_proj")
 
+    def configure_shared_experts(self, store) -> None:
+        """Attach a multi-process ``SharedExpertStore`` (or ``None`` to disable)."""
+        self.shared_expert_store = store
+
+    def _try_open_shared_experts(self, l: int) -> dict[str, torch.Tensor] | None:
+        """If a shared read-only expert blob for layer ``l`` is ready, validate and map it (else None)."""
+        store = getattr(self, "shared_expert_store", None)
+        if store is None or getattr(self, "offload_experts", "auto") == "never":
+            return None
+        tag = f"L{int(l):03d}"
+        if not store.has_layer(tag):
+            return None
+        shared = store.open_readonly(tag)
+        want = set(self.expert_tensor_names(""))
+        return shared if (want and want <= set(shared)) else None
+
+    def _routed_expert_checkpoint_keys(self, l: int, names: list[str]) -> set[str]:
+        """Return checkpoint keys in ``names`` belonging exclusively to routed experts of layer ``l``."""
+        p = self.layer_prefix(l)
+        skip = set(getattr(self, "expert_source_names", self.expert_tensor_names)(p))
+        ex_cfg = (self.st.arch.get("experts") or {}) if hasattr(self, "st") and self.st is not None else {}
+        ex_mod = ex_cfg.get("module")
+        if ex_mod:
+            fused = ex_cfg.get("fused")
+            if isinstance(fused, dict):
+                for v in fused.values():
+                    if isinstance(v, str):
+                        skip.add(p + v)
+                        skip.add(f"{p}{ex_mod}.{v}")
+            rx = re.compile("^" + re.escape(ex_mod) + r"\.\d+\.(gate_proj|up_proj|down_proj|w1|w2|w3)\.weight$")
+            for k in names:
+                if rx.match(k[len(p) :]):
+                    skip.add(k)
+        return skip & set(names)
+
     def read_layer(self, l: int, pool=None) -> dict:
         p = self.layer_prefix(l)
         names = self.layer_names(l)
+        shared_ex = self._try_open_shared_experts(l)
+        if shared_ex is not None:
+            skip_k = self._routed_expert_checkpoint_keys(l, names)
+            names = [k for k in names if k not in skip_k]
+            raw = read_layer_tensors(self.ck, p, names, pool=pool)
+            raw["_shared_experts"] = shared_ex
+            return raw
         use_mmap = getattr(self, "expert_source", "copy") == "mmap"
         mm_sel = set(getattr(self, "expert_source_names", self.expert_tensor_names)(p)) if use_mmap else ()
         if use_mmap and getattr(self, "_expert_source_auto", False):

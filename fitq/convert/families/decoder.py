@@ -47,12 +47,16 @@ class DecoderArch(FamilyAdapter):
 
     def read_layer(self, l: int, pool=None) -> dict:
         raw = super().read_layer(l, pool)
+        shared_ex = raw.pop("_shared_experts", None)
         preserve = (
             frozenset(getattr(self, "expert_source_names", self.expert_tensor_names)(""))
             if getattr(self, "expert_source", "copy") == "mmap"
             else frozenset()
         )
-        return apply_checkpoint_transforms(raw, self.st, l, preserve_mmap_names=preserve)
+        out = apply_checkpoint_transforms(raw, self.st, l, preserve_mmap_names=preserve)
+        if shared_ex is not None:
+            out["_shared_experts"] = shared_ex
+        return out
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         """Per-layer-type kwargs constructed via transformers' mask and rotary helpers."""

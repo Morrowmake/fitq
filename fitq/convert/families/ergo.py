@@ -296,18 +296,22 @@ class ErgoArch(FamilyAdapter):
     def read_layer(self, l: int, pool=None) -> dict:
         from fitq.format.blockfp_gpu import PackedBlockFP
 
+        base_raw = super().read_layer(l, pool)
+        shared_ex = base_raw.pop("_shared_experts", None)
         preserve = (
             frozenset(self.expert_source_names(""))
             if getattr(self, "expert_source", "copy") == "mmap"
             else frozenset()
         )
-        raw = apply_checkpoint_transforms(super().read_layer(l, pool), self.st, l, preserve_mmap_names=preserve)
+        raw = apply_checkpoint_transforms(base_raw, self.st, l, preserve_mmap_names=preserve)
         out: dict = {}
         for k, t in raw.items():
             if k == "feed_forward.gate_kernel":
                 out["feed_forward.gate.weight"] = t.with_transpose() if isinstance(t, PackedBlockFP) else t.transpose(-2, -1).contiguous()
             else:
                 out[_ERGO_RENAMES.get(k, k)] = t
+        if shared_ex is not None:
+            out["_shared_experts"] = shared_ex
         return out
 
     def expert_blocks(self, l: int) -> dict:

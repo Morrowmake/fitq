@@ -612,6 +612,35 @@ def main(argv=None):
         except (OSError, ValueError, TypeError):
             return False
 
+    shared_expert_store = None
+    shared_experts_shm_dir = None
+    if (
+        arch.moe
+        and a.mode == "streamed"
+        and (a.expert_workers or a.worker or a.capture_shards > 1)
+        and a.offload_experts != "never"
+    ):
+        from fitq.convert.runtime.ux import reap_stale_fitq_shm as _reap_shm, register_shm_cleanup_path as _reg_shm
+        from fitq.convert.shared_experts import estimate_layer_expert_bytes, resolve_shared_experts_store
+
+        if not a.worker:
+            _reap_shm()
+        shared_expert_store, shared_experts_shm_dir = resolve_shared_experts_store(
+            tdir=tdir,
+            work=work,
+            sig=sig,
+            est_layer_bytes=estimate_layer_expert_bytes(arch),
+            is_worker=bool(a.worker),
+            pipeline_slots=max(2, int(a.pipeline) + 1) if a.pipeline else 2,
+            log=log,
+        )
+        if shared_expert_store is not None:
+            arch.configure_shared_experts(shared_expert_store)
+            if not a.worker:
+                atexit.register(shared_expert_store.cleanup)
+                if shared_experts_shm_dir is not None:
+                    _reg_shm(shared_experts_shm_dir, cleanup_cb=shared_expert_store.cleanup)
+
     if role != RunRole.WORKER:
         state["lead_boot"] = f"{os.getpid()}:{time.time():.6f}"
         save_state()
@@ -1007,6 +1036,7 @@ def main(argv=None):
             atomic_torch_save_fn=atomic_torch_save, atomic_write_json_fn=atomic_write_json,
             enc_total_fn=enc_total, drop_spill_fn=drop_spill, round_from=a.round_from,
             save_orig=False, fingerprint=bool(a.fingerprint), arch_dtype=arch.dtype,
+            shared_expert_store=shared_expert_store,
         )
 
     def _commit_layer(name: str, records: list, stats: dict, orig, orig_experts, *,
@@ -1047,6 +1077,8 @@ def main(argv=None):
         or None when defer and expert chunks are still with card workers (finish_layer assembles it later). layer None:
         the dense part and every expert part are saved already (ex: an object with the experts' shape only)."""
         if (work / "layers" / f"L{l:03d}.pt").exists():
+            if shared_expert_store is not None:
+                shared_expert_store.unlink_layer(f"L{l:03d}")
             if not a.round_from:   # a recording is only read
                 drop_spill(capd, f"L{l:03d}")   # --capture-spill (this or an earlier job): shards not needed
                 shutil.rmtree(capd / f"L{l:03d}.dshards", ignore_errors=True)
@@ -1427,11 +1459,8 @@ def main(argv=None):
     if not a.worker and not (resumed and auto_shm_dir is not None):
         reap_stale_fitq_shm()
     layer_prog = RollingProgress(max(1, last_app + 1), disk_path=folder, unit="layer")
-    if auto_shm_dir is not None and not a.worker:
-        _shm_cm = shm_signal_guard(
-            (auto_shm_dir,),
-            cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False),
-        )
+    if (auto_shm_dir is not None or shared_experts_shm_dir is not None) and not a.worker:
+        _shm_cm = shm_signal_guard(())
         _shm_cm.__enter__()
         atexit.register(_shm_cm.__exit__, None, None, None)
     if qual.on:
@@ -1652,6 +1681,8 @@ def main(argv=None):
                     **({"capture_shards": a.capture_shards} if shards else {}),   # fitq.convert.runtime.capshard (K > 1 only)
                     package=package_hashes(), time=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
                 clock.progress(layers_done(), 0)
+                if shared_expert_store is not None:
+                    shared_expert_store.unlink_layer(f"L{l:03d}")
                 log(f"layer {l}: recorded in {time.time() - tc:.0f}s ({capd})")
             elif l in todo and (a.pipeline or moe_cross_pipe) and recd is not None and not (work / "layers" / f"L{l:03d}.pt").exists():
                 pending.append(l)   # rounded by card workers and by this process's window (pipeline_wait)
@@ -1865,6 +1896,8 @@ def main(argv=None):
         del m, exm, hooks, recd, records
         clear_workspaces()
         free_cuda_mem(torch.device(dev))
+    if shared_expert_store is not None and not a.worker:
+        shared_expert_store.cleanup()
     # ---- ends (lm_head + embedding), pre-table scratch reclaim, host-side lookup tables (PLE / Engram), and assembly
     tables = [k for k in sorted(arch.ck.map) if st.classify(k)[0] == "table"]
     from fitq.convert.ends import convert_ends

@@ -99,8 +99,9 @@ def _try_pin_raw(raw: dict, *, dev_index: int | None, pin_cap_bytes: int) -> dic
         pinned: dict = {}
         for k, v in raw.items():
             if (isinstance(v, torch.Tensor) and v.device.type == "cpu"
-                    and not v.is_pinned() and v.is_contiguous()):
-                # Avoid copying large mmap-backed expert tensors (their storage is file-backed)
+                    and not v.is_pinned() and v.is_contiguous()
+                    and not getattr(v, "_fitq_ro_mmap", False)):
+                # Avoid copying large mmap-backed / shared-expert tensors (their storage is file-backed)
                 try:
                     if v.untyped_storage().nbytes() > 0:
                         pinned[k] = v.pin_memory()

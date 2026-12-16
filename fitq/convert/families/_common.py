@@ -265,7 +265,12 @@ def set_module_tensor(mod: nn.Module, name: str, val: torch.Tensor) -> None:
         sub = getattr(sub, part)
     leaf = parts[-1]
     if leaf in sub._parameters:
-        sub._parameters[leaf] = nn.Parameter(val, requires_grad=False)
+        p_new = nn.Parameter(val, requires_grad=False)
+        if getattr(val, "_fitq_ro_mmap", False):
+            p_new._fitq_ro_mmap = True
+        if getattr(val, "_fitq_shared_expert", False):
+            p_new._fitq_shared_expert = True
+        sub._parameters[leaf] = p_new
     elif leaf in sub._buffers:
         sub._buffers[leaf] = val
     else:
@@ -864,7 +869,10 @@ def apply_checkpoint_transforms(
             raw[tx_match] = t.with_transpose()
         elif torch.is_tensor(t) and t.dim() >= 2:
             if tx_match in preserve_mmap_names:
-                raw[tx_match] = t.transpose(-2, -1)
+                out_t = t.transpose(-2, -1)
+                if getattr(t, "_fitq_ro_mmap", False):
+                    out_t._fitq_ro_mmap = True
+                raw[tx_match] = out_t
             else:
                 raw[tx_match] = t.transpose(-2, -1).contiguous()
 
@@ -904,22 +912,88 @@ def fill_module(
     plan_offload: bool = True,
     pre_filled: set[str] | None = None,
     offload_override: tuple[set[str], int | None] | None = None,
+    layer_tag: str | None = None,
 ) -> tuple[nn.Module, set[str], int | None]:
     """Materialise meta-device module ``mod`` from ``raw`` with FP32 preservation, shape checks, and optional expert offload."""
-    from fitq.format.blockfp_gpu import materialize_tensor
+    from fitq.convert.shared_experts import (
+        SharedTensorSpec,
+        copy_tensor_chunked,
+        is_ro_mmap_tensor,
+        layer_tag_from_where,
+    )
+    from fitq.format.blockfp_gpu import PackedBlockFP, materialize_tensor
 
+    shared_pre = raw.get("_shared_experts") if isinstance(raw.get("_shared_experts"), dict) else None
+    raw_items = {k: v for k, v in raw.items() if k != "_shared_experts"}
+    plan_raw = ({**raw_items, **shared_pre} if shared_pre else raw_items)
     offload_names: set[str] = set()
     chunk_size: int | None = None
     if offload_override is not None:
         offload_names, chunk_size = offload_override
     elif plan_offload:
-        offload_names, chunk_size = arch._plan_layer_offload(raw, where, prefix=expert_prefix)
+        offload_names, chunk_size = arch._plan_layer_offload(plan_raw, where, prefix=expert_prefix)
     mod = mod.to(arch.dtype)
     params = dict(mod.named_parameters()) | dict(mod.named_buffers())
     caps = getattr(getattr(arch, "st", None), "caps", None)
     fp32_exact = (caps.fp32_params if caps is not None else frozenset()) | getattr(arch, "FP32_PARAMS", frozenset()) | extra_fp32
     filled: set[str] = set(pre_filled) if pre_filled else set()
-    for name, t in raw.items():
+
+    if shared_pre:
+        for name, st_t in shared_pre.items():
+            if name in filled:
+                continue
+            if name not in params:
+                raise KeyError(f"{where}: shared expert tensor {name} is not a parameter of {type(mod).__name__}")
+            p = params[name]
+            if tuple(p.shape) != tuple(st_t.shape):
+                raise ValueError(f"{where}: {name} shape {tuple(st_t.shape)} != module {tuple(p.shape)}")
+            dst_dt = torch.float32 if name in fp32_exact else arch._param_dtype(name, p, st_t)
+            target_dev = torch.device("cpu") if name in offload_names else arch.dev
+            if torch.device(target_dev).type == "cpu" and st_t.dtype == dst_dt:
+                val = st_t
+            else:
+                val = st_t.to(device=target_dev, dtype=dst_dt)
+                if torch.device(target_dev).type != "cpu" and not val.is_contiguous():
+                    val = val.contiguous()
+            set_module_tensor(mod, name, val)
+            filled.add(name)
+
+    shared_store = getattr(arch, "shared_expert_store", None)
+    if shared_store is not None and offload_names:
+        to_share = [n for n in sorted(offload_names) if n not in filled and n in raw_items]
+        if to_share:
+            dst_dts: dict[str, torch.dtype] = {}
+            for name in to_share:
+                if name not in params:
+                    raise KeyError(f"{where}: checkpoint tensor {name} is not a parameter of {type(mod).__name__}")
+                p = params[name]
+                t = raw_items[name]
+                if tuple(p.shape) != tuple(t.shape):
+                    raise ValueError(f"{where}: {name} shape {tuple(t.shape)} != module {tuple(p.shape)}")
+                dst_dts[name] = torch.float32 if name in fp32_exact else arch._param_dtype(name, p, t)
+            already_ro = all(
+                is_ro_mmap_tensor(raw_items[n]) and raw_items[n].dtype == dst_dts[n] for n in to_share
+            )
+            tag = layer_tag if layer_tag is not None else layer_tag_from_where(where)
+            if not already_ro and tag is not None:
+                specs = [SharedTensorSpec(n, tuple(params[n].shape), dst_dts[n]) for n in to_share]
+
+                def _populate_shared(dst_map: dict[str, torch.Tensor]) -> None:
+                    for name in to_share:
+                        t = raw_items[name]
+                        if isinstance(t, PackedBlockFP):
+                            t.dequant_into(dst_map[name], compute_device=arch.dev)
+                        else:
+                            copy_tensor_chunked(t, dst_map[name])
+
+                shared_ro, _ = shared_store.get_or_create(tag, specs, _populate_shared)
+                for name in to_share:
+                    set_module_tensor(mod, name, shared_ro[name])
+                    filled.add(name)
+
+    for name, t in raw_items.items():
+        if name in filled:
+            continue
         if name not in params:
             raise KeyError(f"{where}: checkpoint tensor {name} is not a parameter of {type(mod).__name__}")
         p = params[name]
@@ -960,6 +1034,8 @@ def materialize_mxfp4_experts(
     inter_dim: int,
     hidden_dim: int,
     chunk_size: int = 16,
+    shared_store=None,
+    layer_tag: str | None = None,
 ) -> set[str]:
     """Chunk-dequantize per-expert MXFP4 ``w1/w3/w2`` into fused ``gate_up_proj`` and ``down_proj``."""
     params = dict(mod.named_parameters()) | dict(mod.named_buffers())
@@ -973,16 +1049,36 @@ def materialize_mxfp4_experts(
         raise ValueError(f"{where}: {dn_name} shape {(E, D, I)} != module {tuple(params[dn_name].shape)}")
     gu_dev = torch.device("cpu") if gu_name in offload_names else dev
     dn_dev = torch.device("cpu") if dn_name in offload_names else dev
+
+    def _fill_pair(gu_dst: torch.Tensor, dn_dst: torch.Tensor) -> None:
+        for e0 in range(0, E, chunk_size):
+            e1 = min(E, e0 + chunk_size)
+            w1_b = dequant_fn([mx_exp["w1"][e][0] for e in range(e0, e1)], [mx_exp["w1"][e][1] for e in range(e0, e1)])
+            w3_b = dequant_fn([mx_exp["w3"][e][0] for e in range(e0, e1)], [mx_exp["w3"][e][1] for e in range(e0, e1)])
+            w2_b = dequant_fn([mx_exp["w2"][e][0] for e in range(e0, e1)], [mx_exp["w2"][e][1] for e in range(e0, e1)])
+            gu_dst[e0:e1, :I] = w1_b if w1_b.device == gu_dst.device else w1_b.to(gu_dst.device)
+            gu_dst[e0:e1, I:] = w3_b if w3_b.device == gu_dst.device else w3_b.to(gu_dst.device)
+            dn_dst[e0:e1] = w2_b if w2_b.device == dn_dst.device else w2_b.to(dn_dst.device)
+
+    if shared_store is not None and gu_name in offload_names and dn_name in offload_names:
+        from fitq.convert.shared_experts import SharedTensorSpec, layer_tag_from_where
+
+        tag = layer_tag if layer_tag is not None else layer_tag_from_where(where)
+        if tag is not None:
+            specs = [
+                SharedTensorSpec(gu_name, (E, 2 * I, D), dtype),
+                SharedTensorSpec(dn_name, (E, D, I), dtype),
+            ]
+            shared_ro, _ = shared_store.get_or_create(
+                tag, specs, lambda dst: _fill_pair(dst[gu_name], dst[dn_name])
+            )
+            set_module_tensor(mod, gu_name, shared_ro[gu_name])
+            set_module_tensor(mod, dn_name, shared_ro[dn_name])
+            return {gu_name, dn_name}
+
     gu_dst = torch.empty((E, 2 * I, D), device=gu_dev, dtype=dtype)
     dn_dst = torch.empty((E, D, I), device=dn_dev, dtype=dtype)
-    for e0 in range(0, E, chunk_size):
-        e1 = min(E, e0 + chunk_size)
-        w1_b = dequant_fn([mx_exp["w1"][e][0] for e in range(e0, e1)], [mx_exp["w1"][e][1] for e in range(e0, e1)])
-        w3_b = dequant_fn([mx_exp["w3"][e][0] for e in range(e0, e1)], [mx_exp["w3"][e][1] for e in range(e0, e1)])
-        w2_b = dequant_fn([mx_exp["w2"][e][0] for e in range(e0, e1)], [mx_exp["w2"][e][1] for e in range(e0, e1)])
-        gu_dst[e0:e1, :I] = w1_b if w1_b.device == gu_dst.device else w1_b.to(gu_dev)
-        gu_dst[e0:e1, I:] = w3_b if w3_b.device == gu_dst.device else w3_b.to(gu_dev)
-        dn_dst[e0:e1] = w2_b if w2_b.device == dn_dst.device else w2_b.to(dn_dev)
+    _fill_pair(gu_dst, dn_dst)
     set_module_tensor(mod, gu_name, gu_dst)
     set_module_tensor(mod, dn_name, dn_dst)
     return {gu_name, dn_name}

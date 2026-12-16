@@ -692,6 +692,13 @@ def down_input(ex, x: torch.Tensor, e: int, *, w_gu: torch.Tensor | None = None)
     return ex.act_fn(g) * u
 
 
+def _slice_experts(t: torch.Tensor, ids: list[int]) -> torch.Tensor:
+    """Zero-copy slice ``t[e0:e1]`` when ``ids`` is a contiguous range, else gather ``t[ids]``."""
+    if ids and ids[-1] - ids[0] + 1 == len(ids) and all(ids[k] == ids[0] + k for k in range(len(ids))):
+        return t[ids[0] : ids[-1] + 1]
+    return t[ids]
+
+
 class ExpertTap:
     """Expert Hessian ingredients over the recorded calls:
     Hall = E_t[x x^T], R_e = (1/N) sum_t g_te x x^T, Ad_e = E_t[a_e a_e^T], Rd_e = (1/N) sum_t g_te a_e a_e^T, gbar_e,
@@ -731,7 +738,7 @@ class ExpertTap:
             else:
                 max_stage = max(1, chunk_budget // max(1, single_gu_b))
             if E <= max_stage:
-                self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)
+                self._gu_sub = expert_to_device(_slice_experts(ex.gate_up_proj, self.ids), dev, non_blocking=True)
                 self._gu_chunk = E
             else:
                 self._gu_chunk = max(1, max_stage)
@@ -815,7 +822,7 @@ class ExpertTap:
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
+            gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
             for k, j in enumerate(range(j0, j1)):
                 e = self.ids[j]
                 c = counts[e]
@@ -862,7 +869,7 @@ class ExpertTap:
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
-            gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)
+            gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
             for k, j in enumerate(range(j0, j1)):
                 e = self.ids[j]
                 c = counts[e]

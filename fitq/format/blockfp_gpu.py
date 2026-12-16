@@ -809,6 +809,55 @@ class PackedBlockFP:
             val = val.transpose(-2, -1).contiguous()
         return val if dst_dev == comp_dev else val.to(dst_dev)
 
+    def dequant_into(
+        self,
+        out: torch.Tensor,
+        *,
+        compute_device=None,
+        chunk: int = DEFAULT_EXPERT_CHUNK,
+        row_chunk: int = DEFAULT_ROW_CHUNK,
+    ) -> torch.Tensor:
+        """Stream-dequantize directly into preallocated ``out`` (zero intermediate full-tensor host buffer)."""
+        if tuple(out.shape) != tuple(self.shape):
+            raise BlockFPError(f"PackedBlockFP.dequant_into: out shape {tuple(out.shape)} != {self.shape}")
+        dst_dev = _resolve_device(out.device)
+        comp_dev = _resolve_device(compute_device) if compute_device is not None else dst_dev
+        dtype = out.dtype
+
+        if self.cat_parts is not None and len(self.shape) == 3 and not self.transpose and self.row_order is None:
+            E = int(self.shape[0])
+            eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
+            part_ros = [
+                None if p.row_order is None else torch.from_numpy(p.row_order).to(device=comp_dev, dtype=torch.long)
+                for p in self.cat_parts
+            ]
+            for e0 in range(0, E, eff_chunk):
+                e1 = min(E, e0 + eff_chunk)
+                row_off = 0
+                for p, ro_t in zip(self.cat_parts, part_ros):
+                    n_p = int(p.shape[-2])
+                    val = p._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
+                    out[e0:e1, row_off : row_off + n_p] = val if dst_dev == comp_dev else val.to(dst_dev)
+                    row_off += n_p
+            return out
+
+        if self.cat_parts is None and len(self.shape) == 3:
+            E = int(self.shape[0])
+            eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
+            ro_t = (
+                None
+                if self.row_order is None
+                else torch.from_numpy(self.row_order).to(device=comp_dev, dtype=torch.long)
+            )
+            for e0 in range(0, E, eff_chunk):
+                e1 = min(E, e0 + eff_chunk)
+                val = self._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
+                out[e0:e1] = val if dst_dev == comp_dev else val.to(dst_dev)
+            return out
+
+        out.copy_(self.dequant_to(dst_dev, dtype, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk))
+        return out
+
     def dequant_to(
         self,
         device,
@@ -828,23 +877,9 @@ class PackedBlockFP:
         comp_dev = _resolve_device(compute_device) if compute_device is not None else dst_dev
 
         if self.cat_parts is not None:
-            out = torch.empty(self.shape, device=dst_dev, dtype=dtype)
             if len(self.shape) == 3 and not self.transpose and self.row_order is None:
-                E = int(self.shape[0])
-                eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
-                part_ros = [
-                    None if p.row_order is None else torch.from_numpy(p.row_order).to(device=comp_dev, dtype=torch.long)
-                    for p in self.cat_parts
-                ]
-                for e0 in range(0, E, eff_chunk):
-                    e1 = min(E, e0 + eff_chunk)
-                    row_off = 0
-                    for p, ro_t in zip(self.cat_parts, part_ros):
-                        n_p = int(p.shape[-2])
-                        val = p._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
-                        out[e0:e1, row_off : row_off + n_p] = val if dst_dev == comp_dev else val.to(dst_dev)
-                        row_off += n_p
-                return out
+                out = torch.empty(self.shape, device=dst_dev, dtype=dtype)
+                return self.dequant_into(out, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk)
             # General fallback (2D concat, or row_order / transpose applied on top of concat_rows)
             raw_parts = [
                 p.dequant_to(comp_dev, dtype, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk)
@@ -863,19 +898,8 @@ class PackedBlockFP:
             return self._dequant_2d(dst_dev, comp_dev, dtype, row_chunk)
 
         if len(self.shape) == 3:
-            E = int(self.shape[0])
-            eff_chunk = _effective_expert_chunk(chunk, self.shape[1], self.shape[2])
             out = torch.empty(self.shape, device=dst_dev, dtype=dtype)
-            ro_t = (
-                None
-                if self.row_order is None
-                else torch.from_numpy(self.row_order).to(device=comp_dev, dtype=torch.long)
-            )
-            for e0 in range(0, E, eff_chunk):
-                e1 = min(E, e0 + eff_chunk)
-                val = self._dequant_3d_slice(e0, e1, E, comp_dev, dtype, ro_t)
-                out[e0:e1] = val if dst_dev == comp_dev else val.to(dst_dev)
-            return out
+            return self.dequant_into(out, compute_device=comp_dev, chunk=chunk, row_chunk=row_chunk)
 
         raise BlockFPError(f"PackedBlockFP: unsupported tensor rank {len(self.shape)} for shape {self.shape}")
 

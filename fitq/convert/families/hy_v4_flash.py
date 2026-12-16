@@ -975,6 +975,12 @@ class HyV4FlashArch(FamilyAdapter):
         if skip_routed_experts:
             names = [k for k in names if not k.startswith(p + "mlp.experts.")]
             return read_layer_tensors(self.ck, p, names, pool=pool)
+        shared_ex = self._try_open_shared_experts(l)
+        if shared_ex is not None:
+            names = [k for k in names if not k.startswith(p + "mlp.experts.")]
+            raw = read_layer_tensors(self.ck, p, names, pool=pool)
+            raw["_shared_experts"] = shared_ex
+            return raw
         use_mmap = getattr(self, "expert_source", "copy") == "mmap"
         mm_sel = set(self.expert_tensor_names(p)) if use_mmap else ()
         if use_mmap and getattr(self, "_expert_source_auto", False):
