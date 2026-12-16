@@ -8,6 +8,7 @@ Usage:
     fitq probe [--json]               Detect GPUs, FP64 tier, RAM, /dev/shm, disk, and fast kernels
     fitq self-calib [args...]         Generate on-policy calibration text via an OpenAI-compatible API
     fitq verify DIR [args...]         Verify integrity, SHA-256, format compliance, and TP safety
+    fitq heal ORIG QUANT [args...]    Zero-byte (+0 B) FP32 row-scale KL healing for FITQ 2.0 checkpoints
     fitq eval ORIG QUANT [args...]    Measure KL divergence, top-1 match, and perplexity vs. original
     fitq eval-compare A B [args...]   Paired statistical comparison of two fitq eval JSON reports
     fitq drafter SRC TARGET OUT       Convert a speculative drafter to FITQ
@@ -63,6 +64,8 @@ def main(argv: list[str] | None = None) -> int:
         return _dispatch_module("fitq.text.self_calib", rest)
     if cmd == "verify":
         return _dispatch_module("fitq.verify", rest)
+    if cmd == "heal":
+        return _dispatch_module("fitq.heal.cli", rest)
     if cmd == "eval":
         return _dispatch_module("fitq.eval", rest)
     if cmd == "eval-compare":

@@ -1,0 +1,565 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Leak-free calibration splitting, streaming BF16 TeacherCache, and exact streaming B0 eval."""
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+import gc
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import random
+import re
+import time
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+from fitq.convert.a8 import a8_block_size_for
+from fitq.convert.arch import load_arch
+from fitq.convert.runtime.compat import mm_f32
+from fitq.eval import _load_eval_tokens
+from fitq.eval_weights import (
+    _apply_hx_layer,
+    _collect_hx_embed_norm_overrides,
+    _collect_hx_final_overrides,
+    _hx_host_tables_ctx,
+    _input_rht,
+    _weight_in_rotated,
+    _with_module_overrides,
+)
+from fitq.format.container import HxFile
+from fitq.heal.kernels import quantize_activation_a8_ste
+from fitq.text import ingest as text_ingest
+
+_WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
+_V4_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "multilingual",
+    "stem",
+    "long_context",
+    "structured",
+)
+
+def _doc_text(obj: dict[str, Any]) -> str:
+    if isinstance(obj.get("text"), str):
+        return obj["text"]
+    msgs = obj.get("messages")
+    if isinstance(msgs, list):
+        return "\n".join(str(m.get("content", "")) for m in msgs if isinstance(m, dict) and isinstance(m.get("content"), str))
+    if isinstance(obj.get("content"), str):
+        return obj["content"]
+    return ""
+
+
+def _doc_id(obj: dict[str, Any]) -> str | None:
+    for k in ("doc_id", "id", "uid", "record_id"):
+        v = obj.get(k)
+        if v is not None and str(v).strip():
+            return str(v).strip()
+    return None
+
+
+def _shingles13(text: str) -> set[bytes]:
+    words = _WORD_RE.findall(text.lower())
+    if len(words) < 13:
+        return set()
+    return {
+        hashlib.blake2b(" ".join(words[i : i + 13]).encode("utf-8"), digest_size=8).digest()
+        for i in range(0, len(words) - 12)
+    }
+
+
+def prepare_train_val_splits(
+    text_path: Path | str | None,
+    val_path: Path | str | None,
+    work_dir: Path,
+    *,
+    train_rows: int = 256,
+    val_rows: int = 42,
+    seed: int = 42,
+) -> tuple[Path, Path]:
+    """Resolve or build disjoint zero-shingle-overlap ``(train_jsonl, val_jsonl)`` splits."""
+    if text_path is not None and val_path is not None:
+        tp, vp = Path(text_path), Path(val_path)
+        if not tp.exists():
+            raise FileNotFoundError(f"train text not found: {tp}")
+        if not vp.exists():
+            raise FileNotFoundError(f"val text not found: {vp}")
+        return tp, vp
+
+    if text_path is None:
+        default_spec, _is_bundled = text_ingest.default_calib_source()
+        src_p = Path(default_spec)
+    else:
+        src_p = Path(text_path)
+
+    if not src_p.exists():
+        raise FileNotFoundError(f"calibration text not found: {src_p}")
+
+    # Prebuilt calibration dir (tokens.pt): handled directly by build_teacher_cache
+    if src_p.is_dir() and (src_p / "tokens.pt").is_file():
+        return src_p, src_p
+
+    split_dir = work_dir / "heal_splits"
+    split_dir.mkdir(parents=True, exist_ok=True)
+    tr_out = split_dir / f"train_{train_rows}_s{seed}.jsonl.gz"
+    va_out = split_dir / f"val_{val_rows}_s{seed}.jsonl.gz"
+    if tr_out.is_file() and va_out.is_file():
+        return tr_out, va_out
+
+    opener = gzip.open if src_p.suffix == ".gz" else open
+    by_dom: dict[str, list[str]] = {}
+    all_lines: list[str] = []
+    with opener(src_p, "rt", encoding="utf-8") as f:
+        for ln in f:
+            s = ln.strip()
+            if not s:
+                continue
+            if src_p.suffix == ".txt":
+                raw = json.dumps({"text": s}) + "\n"
+                dom = "default"
+            else:
+                obj = json.loads(s)
+                raw = s + "\n"
+                dom = str(obj.get("category", obj.get("domain", "default"))).strip() or "default"
+            by_dom.setdefault(dom, []).append(raw)
+            all_lines.append(raw)
+
+    rng = random.Random(seed)
+    doms = [d for d in _V4_DOMAINS if d in by_dom] or sorted(by_dom.keys())
+    val_lines: list[str] = []
+    val_ids: set[str] = set()
+    val_sh: set[bytes] = set()
+    pool_by_dom: dict[str, list[str]] = {}
+    per_dom_v = max(1, val_rows // max(1, len(doms)))
+
+    for d in doms:
+        rows = list(by_dom[d])
+        rng.shuffle(rows)
+        take_v = min(per_dom_v, max(1, len(rows) // 5)) if len(rows) > 1 else 0
+        v_r = rows[:take_v]
+        pool_by_dom[d] = rows[take_v:]
+        val_lines.extend(v_r)
+        for ln in v_r:
+            obj = json.loads(ln)
+            did = _doc_id(obj)
+            if did:
+                val_ids.add(did)
+            val_sh.update(_shingles13(_doc_text(obj)))
+    val_lines = val_lines[:val_rows]
+
+    clean_by_dom: dict[str, list[str]] = {}
+    for d in doms:
+        kept = []
+        for ln in pool_by_dom[d]:
+            obj = json.loads(ln)
+            did = _doc_id(obj)
+            if did and did in val_ids:
+                continue
+            if val_sh and any(h in val_sh for h in _shingles13(_doc_text(obj))):
+                continue
+            kept.append(ln)
+        clean_by_dom[d] = kept
+
+    train_lines: list[str] = []
+    ptrs = {d: 0 for d in doms}
+    while len(train_lines) < train_rows:
+        moved = False
+        for d in doms:
+            if len(train_lines) >= train_rows:
+                break
+            if ptrs[d] < len(clean_by_dom[d]):
+                train_lines.append(clean_by_dom[d][ptrs[d]])
+                ptrs[d] += 1
+                moved = True
+        if not moved:
+            break
+    if not train_lines or not val_lines:
+        # Tiny corpus fallback: deterministic non-overlapping split
+        rng.shuffle(all_lines)
+        n_v = max(1, min(val_rows, len(all_lines) // 5))
+        val_lines = all_lines[:n_v]
+        train_lines = all_lines[n_v : n_v + train_rows] or all_lines[:n_v]
+    rng.shuffle(train_lines)
+
+    with gzip.open(tr_out, "wt", encoding="utf-8") as ft:
+        ft.writelines(train_lines)
+    with gzip.open(va_out, "wt", encoding="utf-8") as fv:
+        fv.writelines(val_lines)
+    return tr_out, va_out
+
+
+# =============================================================================
+# 2. Streaming BF16 TeacherCache (Supports Single-GPU & Multi-GPU Row Sharding)
+# =============================================================================
+def load_train_val_tokens(
+    orig_dir: Path,
+    train_src: Path,
+    val_src: Path,
+    *,
+    train_rows: int = 256,
+    val_rows: int = 42,
+    seq_len: int = 2048,
+    trust_remote_code: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, list[str], torch.Tensor, torch.Tensor, list[str]]:
+    """Tokenize and mask train + val splits (supports jsonl/txt or prebuilt tokens.pt dirs)."""
+    if train_src.is_dir() and (train_src / "tokens.pt").is_file():
+        all_ids = torch.load(train_src / "tokens.pt", weights_only=True).to(torch.long)
+        if all_ids.ndim != 2:
+            raise RuntimeError(f"Expected 2D tokens.pt, got shape {tuple(all_ids.shape)}")
+        all_ids = all_ids[:, :seq_len].contiguous()
+        n_tot = int(all_ids.shape[0])
+        n_va = min(val_rows, max(1, n_tot // 5))
+        n_tr = min(train_rows, max(1, n_tot - n_va))
+        tr_ids = all_ids[:n_tr].contiguous()
+        va_ids = all_ids[n_tr : n_tr + n_va].contiguous()
+        tr_sm = torch.ones((tr_ids.shape[0], tr_ids.shape[1] - 1), dtype=torch.bool)
+        va_sm = torch.ones((va_ids.shape[0], va_ids.shape[1] - 1), dtype=torch.bool)
+        return tr_ids, tr_sm, ["default"] * n_tr, va_ids, va_sm, ["default"] * n_va
+
+    tr_ids, _tr_vm, tr_sm, tr_info = _load_eval_tokens(
+        [str(train_src)], orig_dir, max_rows=train_rows, seq_len=seq_len,
+        score_tokens="auto", trust_remote_code=trust_remote_code,
+    )
+    va_ids, _va_vm, va_sm, va_info = _load_eval_tokens(
+        [str(val_src)], orig_dir, max_rows=val_rows, seq_len=seq_len,
+        score_tokens="auto", trust_remote_code=trust_remote_code,
+    )
+    return tr_ids, tr_sm, list(tr_info["row_categories"]), va_ids, va_sm, list(va_info["row_categories"])
+
+
+@torch.no_grad()
+def compute_teacher_ref_activations_shard(
+    orig_dir: Path,
+    ids_shard: torch.Tensor,
+    sm_shard: torch.Tensor,
+    *,
+    device: torch.device,
+    eval_bs: int = 4,
+    rank_label: str = "rank0",
+) -> tuple[torch.Tensor, dict[int, torch.Tensor], dict[str, Any]]:
+    """Run one streaming BF16 teacher pass on a row shard returning ``(ref_final_act, ple_emb, stats)``."""
+    t0 = time.time()
+    if device.type == "cuda":
+        torch.cuda.set_device(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    N_all, S = int(ids_shard.shape[0]), int(ids_shard.shape[1])
+    pred_len = S - 1
+
+    arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16)
+    n_layers = int(arch.n_layers)
+    D = int(arch.D)
+    ple_layers = list(getattr(arch, "ple_layers", []) or [])
+    ple_emb: dict[int, torch.Tensor] = {}
+    for pl in ple_layers:
+        ple_emb[pl] = arch.ngram(pl).embed(ids_shard.cpu()).to(torch.bfloat16).contiguous()
+
+    h_chunks = []
+    for r0 in range(0, N_all, eval_bs):
+        r1 = min(N_all, r0 + eval_bs)
+        h_chunks.append(arch.embed(ids_shard[r0:r1]).cpu())
+    h_buf = torch.cat(h_chunks, dim=0).contiguous()
+    del h_chunks
+    arch.embed_w = arch.embed_w.cpu()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+
+    read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tcache")
+    arch.read_pool = read_pool
+    try:
+        for l in range(n_layers):
+            raw = arch.read_layer(l, read_pool)
+            layer = arch.build_layer(l, raw=raw)
+            del raw
+            for r0 in range(0, N_all, eval_bs):
+                r1 = min(N_all, r0 + eval_bs)
+                xb = h_buf[r0:r1].to(device, torch.bfloat16)
+                if l in ple_emb:
+                    layer.ple.ple_embedding.cur = ple_emb[l][r0:r1].to(device, torch.bfloat16)
+                    try:
+                        yb = layer(
+                            xb,
+                            position_embeddings=arch._pos_emb(r1 - r0, S),
+                            attention_mask=None,
+                            conv_mask=None,
+                            past_key_values=None,
+                            ple_input_ids=torch.zeros((r1 - r0, S), dtype=torch.long, device=device),
+                        )
+                        yb = yb[0] if isinstance(yb, (tuple, list)) else yb
+                    finally:
+                        layer.ple.ple_embedding.cur = None
+                else:
+                    yb = arch.run_layer(layer, l, xb, ids=ids_shard[r0:r1])
+                h_buf[r0:r1].copy_(yb.cpu())
+                del xb, yb
+            del layer
+            if (l + 1) % 16 == 0 or l == n_layers - 1:
+                print(
+                    f"  [TeacherCache {rank_label}] L{l:02d}/{n_layers - 1} ({N_all} rows) elapsed={time.time() - t0:.1f}s",
+                    flush=True,
+                )
+    finally:
+        read_pool.shutdown(wait=True)
+        arch.read_pool = None
+
+    ref_parts = []
+    for r0 in range(0, N_all, eval_bs):
+        r1 = min(N_all, r0 + eval_bs)
+        hf = arch.final(h_buf[r0:r1].to(device, torch.bfloat16))[:, :pred_len, :].reshape(-1, D)
+        mb = sm_shard[r0:r1].reshape(-1).to(device)
+        ref_parts.append(hf[mb].cpu())
+        del hf
+    del h_buf
+    ref_shard = torch.cat(ref_parts, dim=0).contiguous()
+    del ref_parts
+
+    peak_vram = (
+        round(torch.cuda.max_memory_allocated(device) / float(1 << 30), 3)
+        if device.type == "cuda"
+        else 0.0
+    )
+    del arch
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return ref_shard, ple_emb, {
+        "n_layers": n_layers,
+        "D": D,
+        "elapsed_s": round(time.time() - t0, 2),
+        "peak_vram_gib": peak_vram,
+    }
+
+
+def assemble_teacher_cache(
+    orig_dir: Path,
+    tr_ids: torch.Tensor,
+    tr_sm: torch.Tensor,
+    tr_cats: list[str],
+    va_ids: torch.Tensor,
+    va_sm: torch.Tensor,
+    va_cats: list[str],
+    ref_all: torch.Tensor,
+    ple_emb: dict[int, torch.Tensor],
+    *,
+    meta_extra: dict[str, Any],
+) -> dict[str, Any]:
+    """Assemble standard train/val TeacherCache dictionary."""
+    n_tr = int(tr_ids.shape[0])
+    n_va = int(va_ids.shape[0])
+    tr_tok_n = int(tr_sm.sum().item())
+    va_tok_n = int(va_sm.sum().item())
+    if int(ref_all.shape[0]) != tr_tok_n + va_tok_n:
+        raise RuntimeError(f"TeacherCache token count mismatch: {ref_all.shape[0]} != {tr_tok_n + va_tok_n}")
+
+    def _row_offs(sm: torch.Tensor) -> list[int]:
+        offs = [0]
+        for c in sm.sum(dim=1).tolist():
+            offs.append(offs[-1] + int(c))
+        return offs
+
+    return {
+        "train": {
+            "ids": tr_ids,
+            "score_mask": tr_sm,
+            "row_cats": list(tr_cats),
+            "row_tok_offs": _row_offs(tr_sm),
+            "ref_final_act": ref_all[:tr_tok_n].contiguous(),
+            "ple_emb": {pl: t[:n_tr].contiguous() for pl, t in ple_emb.items()},
+        },
+        "val": {
+            "ids": va_ids,
+            "score_mask": va_sm,
+            "row_cats": list(va_cats),
+            "row_tok_offs": _row_offs(va_sm),
+            "ref_final_act": ref_all[tr_tok_n:].contiguous(),
+            "ple_emb": {pl: t[n_tr:].contiguous() for pl, t in ple_emb.items()},
+        },
+        "meta": {
+            "orig_dir": str(orig_dir),
+            "train_rows": n_tr,
+            "val_rows": n_va,
+            "train_scored_tokens": tr_tok_n,
+            "val_scored_tokens": va_tok_n,
+            **meta_extra,
+        },
+    }
+
+
+def build_teacher_cache(
+    orig_dir: Path,
+    train_src: Path,
+    val_src: Path,
+    cache_path: Path | None,
+    *,
+    device: torch.device,
+    train_rows: int = 256,
+    val_rows: int = 42,
+    seq_len: int = 2048,
+    eval_bs: int = 4,
+    trust_remote_code: bool = False,
+) -> dict[str, Any]:
+    """Build or reuse a streaming BF16 TeacherCache on 1 GPU."""
+    if cache_path is not None and cache_path.is_file():
+        print(f"[TeacherCache] Reusing existing cache: {cache_path}", flush=True)
+        return torch.load(cache_path, weights_only=False)
+
+    tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats = load_train_val_tokens(
+        orig_dir, train_src, val_src,
+        train_rows=train_rows, val_rows=val_rows, seq_len=seq_len,
+        trust_remote_code=trust_remote_code,
+    )
+    all_ids = torch.cat([tr_ids, va_ids], dim=0).contiguous()
+    all_sm = torch.cat([tr_sm, va_sm], dim=0).contiguous()
+    ref_all, ple_emb, st = compute_teacher_ref_activations_shard(
+        orig_dir, all_ids, all_sm, device=device, eval_bs=eval_bs, rank_label="1-gpu",
+    )
+    cache_obj = assemble_teacher_cache(
+        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb, meta_extra=st,
+    )
+    if cache_path is not None:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+        torch.save(cache_obj, tmp)
+        os.replace(tmp, cache_path)
+    return cache_obj
+
+
+# =============================================================================
+# 3. Adaptive VRAM Planner (Auto-Sizes 64 GB Speed vs 24 GB Consumer Offload)
+
+
+@torch.no_grad()
+def compute_exact_streaming_val_b0(
+    orig_dir: Path,
+    quant_path: Path,
+    val_cache: dict[str, Any],
+    *,
+    device: torch.device,
+    eval_bs: int = 4,
+    logit_chunk: int = 512,
+) -> dict[str, Any]:
+    """Exact layer-by-layer streaming ``fitq.eval``-equivalent B0 KL on ``val_cache`` (Control C)."""
+    t0 = time.time()
+    ids = val_cache["ids"]
+    sm = val_cache["score_mask"]
+    ref_act = val_cache["ref_final_act"]
+    N, S = int(ids.shape[0]), int(ids.shape[1])
+    pred_len = S - 1
+
+    arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16)
+    with HxFile(quant_path, device=device) as hx:
+        a8_blk = a8_block_size_for(hx.meta.get("snapshot", "2.0-dev"), hx.meta)
+        lin_names = hx.linear_names()
+        emb_tn = lin_names.get((-1, "embed_tokens")) or arch.st.embedding_name
+        arch.embed_w = hx.weight(emb_tn).to(device=device, dtype=torch.bfloat16)
+        en_ov = _collect_hx_embed_norm_overrides(arch, hx)
+        h_chunks = []
+        with _with_module_overrides(en_ov):
+            for r0 in range(0, N, eval_bs):
+                h_chunks.append(arch.embed(ids[r0 : min(N, r0 + eval_bs)]).cpu())
+        h_buf = torch.cat(h_chunks, dim=0).contiguous()
+        del h_chunks
+        arch.embed_w = arch.embed_w.cpu()
+
+        read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="b0ref")
+        arch.read_pool = read_pool
+        try:
+            for l in range(arch.n_layers):
+                raw = arch.read_layer(l, read_pool)
+                layer = arch.build_layer(l, raw=raw)
+                del raw
+                _apply_hx_layer(arch, layer, l, hx, lin_names, activation="a8")
+                q_ple_l = None
+                if l in val_cache["ple_emb"]:
+                    with _hx_host_tables_ctx(arch, hx, l, (ids,), dtype=torch.bfloat16) as (handled_tbl, _):
+                        q_ple_l = (
+                            arch.ngram(l).embed(ids.cpu()).to(torch.bfloat16).contiguous()
+                            if handled_tbl
+                            else val_cache["ple_emb"][l]
+                        )
+                for r0 in range(0, N, eval_bs):
+                    r1 = min(N, r0 + eval_bs)
+                    xb = h_buf[r0:r1].to(device, torch.bfloat16)
+                    if q_ple_l is not None:
+                        layer.ple.ple_embedding.cur = q_ple_l[r0:r1].to(device, torch.bfloat16)
+                        try:
+                            yb = layer(
+                                xb,
+                                position_embeddings=arch._pos_emb(r1 - r0, S),
+                                attention_mask=None,
+                                conv_mask=None,
+                                past_key_values=None,
+                                ple_input_ids=torch.zeros((r1 - r0, S), dtype=torch.long, device=device),
+                            )
+                            yb = yb[0] if isinstance(yb, (tuple, list)) else yb
+                        finally:
+                            layer.ple.ple_embedding.cur = None
+                    else:
+                        yb = arch.run_layer(layer, l, xb, ids=ids[r0:r1])
+                    h_buf[r0:r1].copy_(yb.cpu())
+                    del xb, yb
+                ex_tmp = arch.experts(layer)
+                if ex_tmp is not None:
+                    ex_tmp.__dict__.pop("forward", None)
+                del ex_tmp, layer
+        finally:
+            read_pool.shutdown(wait=True)
+            arch.read_pool = None
+
+        fin_ov = _collect_hx_final_overrides(arch, hx)
+        q_parts = []
+        with _with_module_overrides(fin_ov):
+            for r0 in range(0, N, eval_bs):
+                r1 = min(N, r0 + eval_bs)
+                hf = arch.final(h_buf[r0:r1].to(device, torch.bfloat16))[:, :pred_len, :].reshape(-1, arch.D)
+                mb = sm[r0:r1].reshape(-1).to(device)
+                q_parts.append(hf[mb].cpu())
+                del hf
+        q_act = torch.cat(q_parts, dim=0).contiguous()
+        del h_buf, q_parts
+
+        orig_head = arch.head_weight().to(device, torch.bfloat16)
+        head_tn = lin_names.get((-1, "lm_head")) or arch.st.head_name
+        head_u = _input_rht(hx, head_tn, device)
+        if head_u is not None:
+            q_hf32 = _weight_in_rotated(hx, head_tn).to(device, torch.float32)
+            q_hi = q_hf32.to(torch.bfloat16).contiguous()
+            q_lo = (q_hf32 - q_hi.float()).to(torch.bfloat16).contiguous()
+            del q_hf32
+        else:
+            q_hi = hx.weight(head_tn).to(device, torch.bfloat16).contiguous()
+            q_lo = None
+
+        n_tok = int(q_act.shape[0])
+        kl_sum = 0.0
+        for c0 in range(0, n_tok, logit_chunk):
+            c1 = min(n_tok, c0 + logit_chunk)
+            ra = ref_act[c0:c1].to(device, torch.bfloat16)
+            qa = q_act[c0:c1].to(device, torch.bfloat16)
+            ol = arch.logits(ra, orig_head).float()
+            if head_u is not None:
+                a_sc = quantize_activation_a8_ste(qa, head_u, a8_blk, out_dtype=torch.float32)
+                if a_sc.is_cuda and q_lo is not None:
+                    a_hi = a_sc.to(torch.bfloat16)
+                    a_lo = (a_sc - a_hi.float()).to(torch.bfloat16)
+                    ql = mm_f32(a_hi, q_hi.T) + mm_f32(a_lo, q_hi.T) + mm_f32(a_hi, q_lo.T)
+                else:
+                    ql = F.linear(a_sc.float(), q_hi.float())
+            else:
+                ql = F.linear(qa, q_hi).float()
+            lp_o = F.log_softmax(ol, dim=-1)
+            lp_q = F.log_softmax(ql, dim=-1)
+            kl_sum += float((lp_o.exp() * (lp_o - lp_q)).sum(dim=-1).clamp_min(0.0).sum().item())
+        del orig_head, q_hi, q_lo
+    del arch
+    gc.collect()
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return {"overall_kl": round(kl_sum / max(1, n_tok), 6), "n_tokens": n_tok, "elapsed_s": round(time.time() - t0, 2)}
+

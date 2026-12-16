@@ -1325,16 +1325,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             }
     stages.append(conv_stage)
     stages.append({"name": "verify", "module": "fitq.verify", "argv": [str(out_dir), "--write-sha256"]})
+    if getattr(a, "heal", False):
+        if fitq_fmt != "2.0-dev":
+            raise QuantizeError("--heal requires FITQ 2.0-dev format (container version 2 with FP32 s_row)")
+        from fitq.heal.cli import build_heal_stage_argv
+        stages.append({"name": "heal", "module": "fitq.heal.cli", "argv": build_heal_stage_argv(model_dir, out_dir, gpus=gpus, device=stage_device, text_dir=effective_text_dir, work_dir=work_dir, trust_remote_code=bool(getattr(a, "trust_remote_code", False))), **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
     if getattr(a, "eval", False):
-        eval_argv = [str(model_dir), str(out_dir), "--out", str(out_dir / "eval_report.json")]
-        if len(gpus) > 1:
-            eval_argv += ["--gpus", "auto"]
-        elif stage_device != "auto":
-            eval_argv += ["--device", stage_device]
-        if opts["model_settings"]:
-            eval_argv += ["--model-settings", opts["model_settings"]]
-        if getattr(a, "trust_remote_code", False):
-            eval_argv.append("--trust-remote-code")
+        eval_argv = [str(model_dir), str(out_dir), "--out", str(out_dir / "eval_report.json"), *(["--gpus", "auto"] if len(gpus) > 1 else (["--device", stage_device] if stage_device != "auto" else [])), *(["--model-settings", opts["model_settings"]] if opts["model_settings"] else []), *(["--trust-remote-code"] if getattr(a, "trust_remote_code", False) else [])]
         stages.append({"name": "eval", "module": "fitq.eval", "argv": eval_argv, **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
 
     plan = {
@@ -1507,6 +1504,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--domain-weights", default=None, metavar="CAT=W,...", help=H("Custom calibration domain weights"))
     g_adv.add_argument("--pack-mode", default=DEFAULT_PACK_MODE, choices=("pack", "single-doc"),
                        help=H("Calibration row packing mode: single-doc (default) or pack"))
+    g_adv.add_argument("--heal", action="store_true", help=H("Run zero-byte (+0 B) FP32 s_row KL healing on FITQ 2.0 output after verify"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     g_adv.add_argument("--dry-run", action="store_true", help=H("Validate inputs and print stage plan JSON without running"))
 
@@ -1999,7 +1997,7 @@ def main(argv: list[str] | None = None) -> int:
                         rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))
-            elif sname == "eval":
+            elif sname in ("eval", "heal"):
                 ev_env = ({**ram_env, **_gpu_env(",".join(gpus))} if len(gpus) > 1 else (dict(single_gpu_env) or None))
                 rc = _run_stage_subprocess(stage["module"], stage["argv"], extra_env=ev_env)
             else:

@@ -11,12 +11,12 @@ from pathlib import Path
 import pytest
 
 
-def test_public_scope_excludes_heal_bench_preflight_and_pmprune():
+def test_public_scope_excludes_bench_preflight_and_pmprune():
     import fitq
     from fitq.convert.runtime.build import ARCH_KERNELS, KERNELS
 
     pkg_root = Path(fitq.__file__).resolve().parent
-    assert not (pkg_root / "heal").exists()
+    assert (pkg_root / "heal" / "engine.py").is_file()
     assert not (pkg_root / "bench").exists()
     assert not (pkg_root / "convert" / "preflight").exists()
     assert not (pkg_root / "convert" / "enc" / "pmprune32.cu").exists()
@@ -36,7 +36,7 @@ def test_cli_help_and_version():
     assert "fitq plan" in r_help.stdout
     assert "fitq quantize" in r_help.stdout
     assert "fitq verify" in r_help.stdout
-    assert "heal" not in r_help.stdout.lower()
+    assert "fitq heal" in r_help.stdout
 
     r_ver = subprocess.run([sys.executable, "-m", "fitq", "--version"], capture_output=True, text=True)
     assert r_ver.returncode == 0
