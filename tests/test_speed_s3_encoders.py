@@ -64,6 +64,9 @@ def test_s3_source_invariants():
     assert "constexpr int NT = 256;" in v16, "v16: expected NT=256 (4 CTAs/SM)"
     assert "fitq2_v16_fused_kernel<2048, false, 4>" in v16, "v16: expected 4 CTAs/SM launch bounds for LIN"
     assert "fitq2_v16_fused_kernel<512, true, 4>" in v16, "v16: expected 4 CTAs/SM launch bounds for TERN"
+    assert "__CUDA_ARCH__ >= 1000" in v4, (
+        "v4: must guard named barrier.sync 2 away from Blackwell (sm_100+/sm_120) to keep EIATTR_NUM_BARRIERS=1"
+    )
 
     # 4. pmvit.py stays within the <= 2,050-line budget
     pmvit_lines = len((ENC_DIR / "pmvit.py").read_text(encoding="utf-8").splitlines())

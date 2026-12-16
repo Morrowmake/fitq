@@ -1521,7 +1521,11 @@ __device__ __noinline__ void prepare_v4(int t) {
         if (lane == 0) { F->e0s_c8[0] = ea; F->e0s_c8[1] = eb; }
       }
     }
-#ifdef __HIP_PLATFORM_AMD__
+#if defined(__HIP_PLATFORM_AMD__) || (defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000)
+  // On HIP and Blackwell (sm_100 / sm_120), avoid inline named `barrier.sync 2, 128` inside a
+  // __noinline__ device function: ptxas on sm_100+ emits EIATTR_NUM_BARRIERS=16 (all SM barriers),
+  // which caps every fast V4 kernel to 1 CTA/SM. Using __syncthreads() keeps EIATTR_NUM_BARRIERS=1
+  // and restores full 4 CTAs/SM occupancy (3 CTAs/SM for K=2048) with 0-bit exact parity.
   }
   __syncthreads();
   if (run_pred0) {
