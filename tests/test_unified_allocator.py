@@ -571,15 +571,22 @@ def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, 
     raw_txt = tmp_path / "raw.txt"
     raw_txt.write_text("hello world test calibration text " * 20, encoding="utf-8")
 
-    # 1. Dry-run with prebuilt calib
+    # 1. Dry-run with prebuilt calib (2.0-dev defaults to fisher_sens; --sensitivity-method legacy uses auto_sensitivity)
     assert quantize.main([
         "--model", str(mdir), "--out", str(tmp_path / "out_qmax"), "--text", str(calib),
         "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
     ]) == 0
     qm = json.loads(capsys.readouterr().out)
     assert [s["name"] for s in qm["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
-    assert qm["stages"][0]["module"] == "fitq.budget.auto_sensitivity"
+    assert qm["stages"][0]["module"] == "fitq.budget.fisher_sens"
     assert qm["stages"][1]["module"] == "fitq.budget.automap"
+
+    assert quantize.main([
+        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_leg"), "--text", str(calib),
+        "--bpw", "4.0", "--quality", "max", "--sensitivity-method", "legacy", "--device", "cpu", "--dry-run",
+    ]) == 0
+    qm_leg = json.loads(capsys.readouterr().out)
+    assert qm_leg["stages"][0]["module"] == "fitq.budget.auto_sensitivity"
 
     # 2. Dry-run with raw text includes ingest first
     assert quantize.main([

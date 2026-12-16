@@ -255,7 +255,7 @@ def test_smart_moe_activation_matrix_and_end_to_end_capture(tmp_path: Path):
 
     def _plan(m: Path, *extra: str) -> dict:
         return fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--calib", str(cdir), "--device", "cpu", "--dry-run", *extra,
+            str(m), str(out), "--calib", str(cdir), "--sensitivity-method", "legacy", "--device", "cpu", "--dry-run", *extra,
         ]))
 
     # 1. MoE + --preset fast (always Smart MoE, 1-sided, no hout, --effort fast)
@@ -676,15 +676,22 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
     assert mlp_bits[-1] >= mlp_bits[0], f"expected monotonic deeper >= L0 MLP, got {mlp_bits}"
     assert max(attn_bits) <= 3.5 and min(attn_bits) >= 2.0
 
-    # Dense --preset balanced on 2.0-dev skips sensitivity (0 min sens + 2-sided H_out); --preset max keeps sens
+    # Dense --preset balanced on 2.0-dev defaults to 1-bwd Fisher (128x4) + 2-sided H_out;
+    # --sensitivity-method legacy preserves 0-sens floorless balanced; --preset max runs 256x4 Fisher.
     p_bal = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "2.0", "--preset", "balanced", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     s_bal = [s["name"] for s in p_bal["stages"]]
-    assert s_bal == ["hout", "convert", "verify"]
+    assert s_bal == ["sensitivity", "plan_map", "hout", "convert", "verify"]
     conv_bal = next(s["argv"] for s in p_bal["stages"] if s["name"] == "convert")
     assert conv_bal[conv_bal.index("--rounding") + 1] == "twosided"
     assert "--effort" not in conv_bal
+
+    p_bal_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "2.0", "--preset", "balanced", "--sensitivity-method", "legacy",
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert [s["name"] for s in p_bal_leg["stages"]] == ["hout", "convert", "verify"]
 
     p_max = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "2.0", "--preset", "max", "--calib", str(cdir), "--device", "cpu", "--dry-run",

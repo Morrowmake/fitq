@@ -102,9 +102,9 @@ def add_targeting_arguments(
                       help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
     g_opt.add_argument("--preset", choices=list(VALID_PRESETS), default=None,
-                       help="Speed/quality preset: balanced (default — 2-sided H_out, Smart MoE >=1.75 bpw / lighter sens, starts=1), "
-                            "max (flagship — full sens, 16x8K long-ctx, 2-sided H_out, starts=1), "
-                            "fast (1-sided H_in, Knee_Safe beams, Smart MoE on MoE, skips H_out & full sens)")
+                       help="Speed/quality preset: balanced (default — 1-bwd Fisher 128x4, 2-sided H_out, all codes), "
+                            "max (flagship — 1-bwd Fisher 256x4, 16x8K long-ctx, 2-sided H_out, all codes), "
+                            "fast (1-bwd Fisher 128x2, 1-sided H_in, skips H_out and slow trellis codes)")
     g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None,
                        help="Backward-compatible alias for --preset (fast | standard | balanced | max)")
     g_opt.add_argument("--prefer-speed", action="store_true",
@@ -135,6 +135,8 @@ def add_targeting_arguments(
                             "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
+    g_adv.add_argument("--sensitivity-method", choices=["auto", "fisher", "legacy"], default="auto",
+                       help="Sensitivity engine: auto (default: fisher on 2.0-dev, legacy on 1.0), fisher (1-bwd Hutchinson-Fisher), or legacy (2pt-fp32)")
     g_adv.add_argument("--probe-pair", choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
                        default=DEFAULT_PROBE_PAIR, action=_ExplicitProbePairAction,
                        help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR} on 1.0, budget-matched on 2.0-dev)")
@@ -247,6 +249,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "single_node": single_node,
         "alloc": eff_alloc,
         "sensitivity": a.sensitivity,
+        "sensitivity_method": str(getattr(a, "sensitivity_method", "auto") or "auto"),
         "sensitivity_mode": str(getattr(a, "sensitivity_mode", DEFAULT_SENSITIVITY_MODE) or DEFAULT_SENSITIVITY_MODE),
         "probe_pair": str(getattr(a, "probe_pair", DEFAULT_PROBE_PAIR) or DEFAULT_PROBE_PAIR),
         "probe_pair_explicit": bool(getattr(a, "_probe_pair_explicit", False)),

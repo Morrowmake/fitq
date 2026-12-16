@@ -34,6 +34,11 @@ import time
 from pathlib import Path
 
 from fitq.budget import automap, rules
+from fitq.budget.fisher_stage import (
+    build_fisher_sensitivity_stages as _build_fisher_sensitivity_stages,
+    build_legacy_sensitivity_stages as _build_legacy_sensitivity_stages,
+    resolve_sensitivity_method as _resolve_sensitivity_method,
+)
 from fitq.budget.preset_helpers import (
     build_smart_moe_stages as _build_smart_moe_stages,
     is_all_model_roles_pinned as _is_all_model_roles_pinned,
@@ -237,6 +242,7 @@ def plan_signature(plan: dict) -> str:
         "model_settings": plan.get("model_settings"),
         "quality": plan.get("quality"),
         **({"preset": plan.get("preset")} if plan.get("preset") not in (None, plan.get("quality")) else {}),
+        **({"sensitivity_method": plan.get("sensitivity_method")} if plan.get("sensitivity_method") not in (None, "legacy") else {}),
         "prefer_speed": plan.get("prefer_speed"),
         **({"max_codes": plan.get("max_codes")} if plan.get("max_codes") is not None else {}),
         **({"max_expert_codes_per_layer": plan.get("max_expert_codes_per_layer")} if plan.get("max_expert_codes_per_layer") is not None else {}),
@@ -851,18 +857,31 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         est_gib = round(float(total_params or 0) * (4.0 / 8.0) * 1.04 / float(1 << 30), 4)
         sizing = {"mode": "width_map" if a.width_map else "default", "bits": 4, "target_bpw": 4.0, "est_disk_gib": est_gib}
 
-    uses_smart_moe = _should_use_smart_moe(
+    sens_method = _resolve_sensitivity_method(
+        opts.get("sensitivity_method"), fitq_fmt=fitq_fmt, error_cls=QuantizeError,
+    )
+    uses_fisher_sens = (
+        fitq_fmt == "2.0-dev"
+        and sens_method == "fisher"
+        and preset in ("fast", "balanced", "max")
+        and opts["sensitivity"] is None
+        and a.width_map is None
+        and opts["bits"] is None
+        and not all_roles_pinned
+    )
+    uses_smart_moe = (not uses_fisher_sens) and _should_use_smart_moe(
         fitq_fmt=fitq_fmt, is_moe=is_moe, preset=preset, target_bpw=sizing.get("target_bpw"),
         has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
         has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
     )
-    uses_floorless_dense_balanced = (fitq_fmt == "2.0-dev" and (not is_moe) and preset == "balanced")
+    uses_floorless_dense_balanced = (not uses_fisher_sens) and (fitq_fmt == "2.0-dev" and (not is_moe) and preset == "balanced")
     runs_auto_sensitivity = (
-        preset in ("max", "balanced") and opts["sensitivity"] is None and a.width_map is None
+        (not uses_fisher_sens)
+        and preset in ("max", "balanced") and opts["sensitivity"] is None and a.width_map is None
         and opts["bits"] is None and not all_roles_pinned and not uses_smart_moe
         and not uses_floorless_dense_balanced
     )
-    if per_expert_opt is True and opts["sensitivity"] is None and not runs_auto_sensitivity and not uses_smart_moe:
+    if per_expert_opt is True and opts["sensitivity"] is None and not uses_fisher_sens and not runs_auto_sensitivity and not uses_smart_moe:
         raise QuantizeError(
             "--per-expert requires per-domain routing counts from sensitivity or Smart MoE "
             "(use --preset balanced|max|fast, or pass --sensitivity DIR containing route_counts)"
@@ -922,6 +941,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Stage 0 (D1): Calibration text ingestion when --text is raw .jsonl / .txt / dir / cat=path / hf:dataset
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
+    elif fitq_fmt == "2.0-dev" and preset == "max":
+        eff_calib_rows = DEFAULT_DENSE_MAX_CALIB_ROWS
     elif is_moe:
         eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
     elif quality == "max":
@@ -1042,8 +1063,17 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else str(opts["probe_pair"])
     )
 
-    # Optional Smart MoE 1-pass route+energy OR full 2-point sensitivity + plan_map
-    if uses_smart_moe:
+    # 1-Backward-Pass Fisher sensitivity (2.0-dev default), Smart MoE, or legacy 2-point sensitivity
+    if uses_fisher_sens:
+        fs_stages, effective_width_map = _build_fisher_sensitivity_stages(
+            model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
+            effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus,
+            preset=preset, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            seed_explicit=seed_explicit, seed_val=seed_val, max_host_ram_bytes=max_host_ram_bytes,
+            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
+        )
+        stages.extend(fs_stages)
+    elif uses_smart_moe:
         sm_stages, effective_width_map = _build_smart_moe_stages(
             model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
             effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus, opts=opts,
@@ -1052,71 +1082,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         )
         stages.extend(sm_stages)
     elif runs_auto_sensitivity:
-        sens_dir = work_dir / "sensitivity"
-        sens_pair = eff_probe_pair
-        def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
-            cmd = ["--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
-                   "--device", dev_s, "--probe-pair", sens_pair]
-            if preset == "balanced":
-                cmd += ["--max-rows", "16"]
-            if seed_explicit:
-                cmd += ["--seed", str(seed_val)]
-            if fitq_fmt != "1.0":
-                cmd += ["--format", fitq_fmt]
-            if fitq_fmt == "2.0-dev" or starts != 1:
-                cmd += ["--starts", str(starts)]
-            if sens_max_tokens_arg != "1024":
-                cmd += ["--max-tokens", sens_max_tokens_arg]
-            if stream_wave_size != "auto":
-                cmd += ["--stream-wave-size", stream_wave_size]
-            if max_host_ram_bytes is not None:
-                cmd += ["--max-host-ram", str(max_host_ram_bytes)]
-            if opts.get("single_node"):
-                cmd.append("--single-node")
-            cmd += [*(extra or ()), "--route-rows", "auto"]
-            if opts["model_settings"]:
-                cmd += ["--model-settings", opts["model_settings"]]
-            return cmd + list(offload_argv)
-
-        single_extra = (
-            ["--clean-shard", clean_shard, "--clean-cache", str(sens_dir / "clean_cache")]
-            if clean_shard not in ("auto", "off")
-            else None
+        ls_stages, effective_width_map = _build_legacy_sensitivity_stages(
+            model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
+            effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus,
+            preset=preset, opts=opts, offload_argv=offload_argv, eff_probe_pair=eff_probe_pair,
+            seed_explicit=seed_explicit, seed_val=seed_val, fitq_fmt=fitq_fmt, starts=starts,
+            sens_max_tokens_arg=sens_max_tokens_arg, stream_wave_size=stream_wave_size,
+            max_host_ram_bytes=max_host_ram_bytes, clean_shard=clean_shard,
+            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit,
         )
-        sens_stage: dict = {"name": "sensitivity", "module": "fitq.budget.auto_sensitivity", "argv": _sens_cmd(sens_dir, stage_device, single_extra)}
-        if len(gpus) > 1:
-            n_g = len(gpus)
-            clean_cache_dir = sens_dir / "clean_cache"
-            shard_specs, shard_dirs = [], []
-            for idx_g, gid in enumerate(gpus):
-                sdir = sens_dir / f"shard_{idx_g}"
-                shard_dirs.append(str(sdir))
-                shard_specs.append({
-                    "gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}",
-                    "argv": _sens_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}", "--clean-cache", str(clean_cache_dir)]),
-                })
-            sens_stage["multi_gpu"] = {
-                "mode": "shard_merge", "gpus": list(gpus), "clean_cache_dir": str(clean_cache_dir),
-                **({"clean_shard": "off"} if clean_shard == "off" else {}),
-                "clean_argv": _sens_cmd(sens_dir, "cuda:0", ["--clean-cache", str(clean_cache_dir), "--clean-only"]),
-                "shards": shard_specs, "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
-            }
-        stages.append(sens_stage)
-
-        plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")
-        effective_width_map = str(plan_map_out)
-        pm_bpw = opts["bpw"] if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None) else 4.0
-        plan_map_cfg = {
-            **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=eff_allow_lowbit),
-            "model": str(model_dir), "out_map": str(plan_map_out),
-            "out_result": str(work_dir / "plan_map_result.json"), "per_expert": per_expert_opt,
-            **({"fitq_format": fitq_fmt} if fitq_fmt != "1.0" else {}),
-        }
-        plan_map_cfg.pop("alloc", None)
-        stages.append({
-            "name": "plan_map", "module": "fitq.budget.automap",
-            "argv": ["--json-config", json.dumps(plan_map_cfg, sort_keys=True)], "config": plan_map_cfg,
-        })
+        stages.extend(ls_stages)
 
     # Stage 1: H_out statistics (skipped on --quality fast or when precomputed --hout is provided)
     hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
@@ -1339,6 +1314,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
         "moe": is_moe, "looped": is_looped, "total_params": total_params,
         "preset": preset, "quality": quality, "device": stage_device, "shard_gb": eff_shard_gb,
+        "sensitivity_method": sens_method,
         "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": eff_probe_pair,
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
         **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
@@ -1365,8 +1341,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     if not opts["quality_explicit"]:
         if fitq_fmt == "2.0-dev":
+            alloc_desc = "1-bwd Fisher" if uses_fisher_sens else "floorless/smart allocation"
             print(
-                f"[fitq convert] preset={preset} (default — 2-sided H_out, floorless/smart allocation, starts={starts}; "
+                f"[fitq convert] preset={preset} (default — 2-sided H_out, {alloc_desc}, starts={starts}; "
                 "pass --preset max for flagship quality or --preset fast for quickest turnaround)",
                 file=sys.stderr,
                 flush=True,
@@ -1455,7 +1432,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     _tier1_flags = frozenset({"--bpw", "--size", "--preset"})
     _tier2_adv_flags = frozenset({
         "--bits", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--embedding",
-        "--vision", "--mtp", "--role-widths", "--single-node", "--sensitivity", "--model-settings",
+        "--vision", "--mtp", "--role-widths", "--single-node", "--sensitivity", "--sensitivity-method", "--model-settings",
     })
     for act in p._actions:
         if "--bits" in act.option_strings:
@@ -1919,7 +1896,7 @@ def main(argv: list[str] | None = None) -> int:
             elif sname == "plan_map":
                 sens_st = next((st_s for st_s in stages if st_s["name"] == "sensitivity"), None)
                 vl_ctx = None
-                if sens_st is not None:
+                if sens_st is not None and sens_st.get("module") == "fitq.budget.auto_sensitivity":
                     s_argv = sens_st.get("argv") or []
                     t_dir = s_argv[s_argv.index("--text") + 1] if "--text" in s_argv else str(work_dir / "calib")
                     s_dev = s_argv[s_argv.index("--device") + 1] if "--device" in s_argv else ("cuda:0" if gpus else a.device)

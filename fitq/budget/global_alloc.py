@@ -309,6 +309,8 @@ def debias_sensitivity_doc(
     raw_map = doc.get("units") or doc.get("damage") or doc.get("rows") or doc
     if not isinstance(raw_map, dict):
         return {}
+    if str(doc.get("method") or "").startswith("fisher_1bwd") or (doc.get("schema") or doc.get("format")) == "fitq-sensitivity/2":
+        return {k: (dict(v) if isinstance(v, dict) else v) for k, v in raw_map.items()}
     eff_fmt = fmt or ("2.0-dev" if doc.get("fitq_format") == "2.0-dev" else "1.0")
     width_bits, _, sens_alias = _width_tables_for_fmt(eff_fmt)
 

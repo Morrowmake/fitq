@@ -220,9 +220,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert conv20[conv20.index("--starts") + 1] == "1"
     pm20 = next(s for s in p20["stages"] if s["name"] == "plan_map")["config"]
     assert pm20["fitq_format"] == "2.0-dev"
-    sens20 = next(s for s in p20["stages"] if s["name"] == "sensitivity")["argv"]
+    sens20_st = next(s for s in p20["stages"] if s["name"] == "sensitivity")
+    assert sens20_st["module"] == "fitq.budget.fisher_sens"
+    sens20 = sens20_st["argv"]
     assert sens20[sens20.index("--format") + 1] == "2.0-dev"
-    assert sens20[sens20.index("--starts") + 1] == "1"
+    assert sens20[sens20.index("--max-rows") + 1] == "256"
+    assert sens20[sens20.index("--probes") + 1] == "4"
 
     # 2b. FITQ 2.0-dev --quality fast defaults to --starts 1 when --starts is omitted
     r20_fast = subprocess.run(

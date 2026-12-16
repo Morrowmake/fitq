@@ -1248,7 +1248,8 @@ def generate(
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
     per_expert_combine: str = "max", allow_lowbit: bool = True,
     debias_dense: bool = False,
-    depth_rebalance_beta: float = 1.2,
+    depth_rebalance_beta: float | None = None,
+    within_layer_mode: str | None = None,
     role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
     vram_per_card: list[float] | tuple[float, ...] | None = None, parallel: str = "tp",
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
@@ -1336,6 +1337,19 @@ def generate(
 
     enforce_prefer_speed_moe(prefer_speed, is_moe, error_cls=AutoMapError)
 
+    from fitq.budget.fisher_stage import detect_sensitivity_method, load_expert_fisher_weights
+
+    sens_method, sens_wlm = detect_sensitivity_method(sensitivity_dir)
+    eff_depth_beta = (
+        (0.0 if sens_method == "fisher_1bwd" else 1.2)
+        if depth_rebalance_beta is None
+        else float(depth_rebalance_beta)
+    )
+    eff_within_layer_mode = (
+        str(within_layer_mode).strip().lower()
+        if within_layer_mode is not None
+        else (sens_wlm or "route_energy")
+    )
     sens_curves: dict[str, dict[str, float]] | None = None
     alloc_source = "uniform_bits" if norm_uniform_bits is not None else ALLOCATION_SOURCE_FAST
     head_in_solver = False
@@ -1350,11 +1364,11 @@ def generate(
             fmt=fmt, debias_dense=debias_dense,
         )
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
-        if is_moe and depth_rebalance_beta and abs(float(depth_rebalance_beta)) > 1e-12:
+        if is_moe and abs(eff_depth_beta) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
             n_warn_before = len(warnings)
             depth_rebal_mults = apply_depth_rebalance(
-                sens_curves, trunk_units, fmt=fmt, beta=float(depth_rebalance_beta),
+                sens_curves, trunk_units, fmt=fmt, beta=eff_depth_beta,
                 warnings_out=warnings,
             )
             for w_msg in warnings[n_warn_before:]:
@@ -1367,10 +1381,15 @@ def generate(
     route_counts = _load_route_counts(sensitivity_dir) if sensitivity_dir is not None else None
     routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
     expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
+    expert_fisher_w = (
+        load_expert_fisher_weights(sensitivity_dir, n_experts, beta=per_expert_beta)
+        if (sens_method == "fisher_1bwd" and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1)
+        else None
+    )
 
     if per_expert is True and not is_moe:
         raise AutoMapError("--per-expert is only supported on MoE models")
-    if per_expert is True and not route_counts:
+    if per_expert is True and not route_counts and not expert_fisher_w:
         raise AutoMapError("--per-expert requires per-domain expert route_counts in --sensitivity DIR")
     is_smart_moe = bool(smart_moe and is_20 and is_moe and norm_uniform_bits is None and alloc != "sensitivity")
     if is_smart_moe:
@@ -1379,7 +1398,7 @@ def generate(
     use_per_expert = bool(
         is_moe
         and norm_uniform_bits is None
-        and route_counts
+        and (route_counts or expert_fisher_w)
         and (
             per_expert is True
             or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe))
@@ -1568,7 +1587,7 @@ def generate(
                 solve_units, allowed, target_bpw=target_bpw, target_solve_bytes=target_solve_bytes,
                 eff_role_widths=eff_role_widths, prefer_speed=prefer_speed,
             )
-            smart_depth_prior = depth_prior_by_layer(n_layers, beta=float(depth_rebalance_beta))
+            smart_depth_prior = depth_prior_by_layer(n_layers, beta=eff_depth_beta)
             depth_rebal_mults = dict(smart_depth_prior)
 
         def proxy_q(u: AllocUnit, w: str) -> float:
@@ -1616,12 +1635,21 @@ def generate(
             or allow_lowbit
             or any(_width_bits(w) < 3.0 - 1e-9 for u in solve_units if u.is_expert for w in allowed[u.uid])
         )
-        if use_per_expert and per_expert_global and route_counts is not None and n_experts > 1:
+        if use_per_expert and per_expert_global and (route_counts is not None or expert_fisher_w is not None) and n_experts > 1:
             from fitq.budget.global_alloc import expert_kind_of_unit, solve_global_per_expert
 
             exp_weights_by_uid: dict[str, list[float]] = {}
             for u in solve_units:
                 if not u.is_expert:
+                    continue
+                if u.layer not in p_true_by_layer:
+                    p_true_by_layer[u.layer] = [1.0 / float(n_experts)] * n_experts
+                ek_u = expert_kind_of_unit(u)
+                ef_vec = expert_fisher_w.get(ek_u, {}).get(int(u.layer)) if expert_fisher_w else None
+                if ef_vec is not None and len(ef_vec) == n_experts:
+                    exp_weights_by_uid[u.uid] = ef_vec
+                    continue
+                if route_counts is None:
                     continue
                 err_vec = expert_errors.get(u.uid)
                 u_res = usage_by_layer.get(u.layer)
@@ -1968,7 +1996,8 @@ def generate(
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         **({"dense_chaos_debias": True} if debias_dense else {}),
         **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
-        **({"depth_rebalance_beta": float(depth_rebalance_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else {}),
+        **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if sens_method == "fisher_1bwd" else {})),
+        **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if sens_method == "fisher_1bwd" else {}),
         **({
             "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),
             "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),

@@ -425,8 +425,12 @@ def validate_targeting_opts(
     sens_mode = opts.get("sensitivity_mode")
     if sens_mode is not None and sens_mode not in SENSITIVITY_MODES:
         raise error_cls(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sens_mode!r}")
-    probe_pair = opts.get("probe_pair")
     eff_fmt = str(opts.get("fmt") or "1.0")
+    raw_smeth = opts.get("sensitivity_method")
+    if raw_smeth is not None:
+        from fitq.budget.fisher_stage import resolve_sensitivity_method
+        resolve_sensitivity_method(raw_smeth, fitq_fmt=eff_fmt, error_cls=error_cls)
+    probe_pair = opts.get("probe_pair")
     valid_pairs = PROBE_PAIRS_20 if eff_fmt == "2.0-dev" else PROBE_PAIRS
     if probe_pair is not None and probe_pair not in valid_pairs:
         raise error_cls(f"--probe-pair must be one of {tuple(valid_pairs)} for format {eff_fmt!r}, got {probe_pair!r}")

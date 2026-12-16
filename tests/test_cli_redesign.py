@@ -197,7 +197,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Default preset = balanced on 2.0-dev Dense: 2-sided H_out, floorless 0-sens allocation, starts=1, no 16x8K, no --effort 2x
+    # Default preset = balanced on 2.0-dev: 1-bwd Fisher (128x4), 2-sided H_out, starts=1, no 16x8K, no --effort 2x
     p_bal = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
@@ -206,12 +206,14 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert p_bal["starts"] == 1
     assert p_bal["effort"] is None
     st_bal = {s["name"]: s for s in p_bal["stages"]}
-    assert "sensitivity" not in st_bal and "plan_map" not in st_bal
-    assert "hout" in st_bal and "convert" in st_bal and "verify" in st_bal
+    assert st_bal["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    assert st_bal["sensitivity"]["argv"][st_bal["sensitivity"]["argv"].index("--max-rows") + 1] == "128"
+    assert st_bal["sensitivity"]["argv"][st_bal["sensitivity"]["argv"].index("--probes") + 1] == "4"
+    assert "plan_map" in st_bal and "hout" in st_bal and "convert" in st_bal and "verify" in st_bal
     assert "--effort" not in st_bal["convert"]["argv"]
     assert "--shard-gb" not in st_bal["convert"]["argv"]  # small model <= 8 GiB -> single file
 
-    # --preset max: full sensitivity (no --max-rows 16), starts=1, 16x8K long-ctx on raw text, NO --effort 2x on 2.0-dev!
+    # --preset max: 1-bwd Fisher (256x4), starts=1, 16x8K long-ctx on raw text, NO --effort 2x on 2.0-dev!
     p_max = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--preset", "max", "--eval", "--device", "cpu", "--dry-run"])
     )
@@ -220,16 +222,21 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert p_max["effort"] is None
     st_max = {s["name"]: s for s in p_max["stages"]}
     assert st_max["ingest"]["config"]["long_rows"] == 16
-    assert "--max-rows" not in st_max["sensitivity"]["argv"]
+    assert st_max["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    assert st_max["sensitivity"]["argv"][st_max["sensitivity"]["argv"].index("--max-rows") + 1] == "256"
+    assert st_max["sensitivity"]["argv"][st_max["sensitivity"]["argv"].index("--probes") + 1] == "4"
     assert "--effort" not in st_max["convert"]["argv"]
     assert "eval" in st_max and str(out / "eval_report.json") in st_max["eval"]["argv"]
 
-    # --preset fast: 1-sided H_in only, skips H_out and sensitivity, starts=1
+    # --preset fast: 1-bwd Fisher (128x2), 1-sided H_in only, skips H_out, starts=1
     p_fast = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--preset", "fast", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     st_fast = {s["name"]: s for s in p_fast["stages"]}
-    assert "sensitivity" not in st_fast and "hout" not in st_fast
+    assert st_fast["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--max-rows") + 1] == "128"
+    assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--probes") + 1] == "2"
+    assert "hout" not in st_fast
     assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--rounding") + 1] == "onesided"
 
     # Bug 1 & Bug 5 fix: --size 14G + --shard-gb auto triggers 4 GiB shards on > 8 GiB Qwen4-like MoE, and 2.5 bpw needs NO --allow-lowbit on 2.0!
