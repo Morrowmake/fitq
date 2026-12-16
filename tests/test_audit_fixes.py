@@ -1962,9 +1962,9 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     rc_fst, doc_fst, err_fst = _run_q("--bpw", "4.0", "--quality", "fast", use_raw=True)
     assert rc_fst == 0 and doc_fst is not None
     assert doc_fst["quality"] == "fast"
-    assert doc_fst["effort"] is None
+    assert doc_fst["effort"] == "fast"
     assert [s["name"] for s in doc_fst["stages"]] == ["ingest", "convert", "verify"]
     assert next(s["config"] for s in doc_fst["stages"] if s["name"] == "ingest")["rows"] == 128
     conv_fst = next(s["argv"] for s in doc_fst["stages"] if s["name"] == "convert")
-    assert "--effort" not in conv_fst and conv_fst[conv_fst.index("--rounding") + 1] == "onesided"
+    assert conv_fst[conv_fst.index("--effort") + 1] == "fast" and conv_fst[conv_fst.index("--rounding") + 1] == "onesided"
     assert "quality=max (default" not in err_fst
