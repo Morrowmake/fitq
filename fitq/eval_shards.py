@@ -15,9 +15,11 @@ import json
 import math
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -439,6 +441,7 @@ def compute_plan_signature(
     orig_model: str | Path,
     quant_model: str | Path,
     activation: str,
+    sim_tp: int = 1,
     dtype: str,
     score_tokens_mode: str,
     kl_mask_mode: str = "auto",
@@ -452,6 +455,7 @@ def compute_plan_signature(
         "orig_model": str(Path(orig_model).resolve()),
         "quant_model": str(Path(quant_model).resolve()),
         "activation": str(activation),
+        **({"sim_tp": int(sim_tp)} if int(sim_tp) != 1 else {}),
         "dtype": str(dtype),
         "score_tokens_mode": str(score_tokens_mode),
         "kl_mask_mode": str(kl_mask_mode),
@@ -893,6 +897,10 @@ def merge_shard_payloads(
                 raise EvalError(
                     f"Eval shard {key!r} mismatch vs plan: got {ref_meta.get(key)!r} != expected {plan_meta.get(key)!r}"
                 )
+        if "sim_tp" in plan_meta and int(ref_meta.get("sim_tp", 1)) != int(plan_meta["sim_tp"]):
+            raise EvalError(
+                f"Eval shard 'sim_tp' mismatch vs plan: got {ref_meta.get('sim_tp', 1)!r} != expected {plan_meta['sim_tp']!r}"
+            )
     if "kl_mask_mode" in ref_meta or any("kl_mask_mode" in m for m, _ in ordered[1:]):
         ref_km = ref_meta.get("kl_mask_mode")
         for s_idx, (meta, _arrs) in enumerate(ordered[1:], start=1):
@@ -901,18 +909,25 @@ def merge_shard_payloads(
                     f"Eval shard metadata mismatch on 'kl_mask_mode': shard 0 has {ref_km!r} "
                     f"!= shard {s_idx} {meta.get('kl_mask_mode')!r}"
                 )
+    ref_stp = int(ref_meta.get("sim_tp", 1))
+    for s_idx, (meta, _arrs) in enumerate(ordered[1:], start=1):
+        if int(meta.get("sim_tp", 1)) != ref_stp:
+            raise EvalError(
+                f"Eval shard metadata mismatch on 'sim_tp': shard 0 has {ref_stp!r} != shard {s_idx} {meta.get('sim_tp', 1)!r}"
+            )
 
-    # Verify tensors_applied / a8_matrices match across all shards that actually executed a pass
-    active_ta: tuple[int, int] | None = None
+    # Verify tensors_applied / a8_matrices / a8_block_size match across all shards that actually executed a pass
+    active_ta: tuple[int, int, int | None] | None = None
     for s_idx, (meta, _arrs) in enumerate(ordered):
         passes = meta.get("passes") or {}
         if any(isinstance(pm, dict) and pm.get("status") == "ok" for pm in passes.values()):
-            pair = (int(meta["tensors_applied"]), int(meta["a8_matrices"]))
+            blk = int(meta["a8_block_size"]) if meta.get("a8_block_size") is not None else None
+            triple = (int(meta["tensors_applied"]), int(meta["a8_matrices"]), blk)
             if active_ta is None:
-                active_ta = pair
-            elif pair != active_ta:
+                active_ta = triple
+            elif triple != active_ta:
                 raise EvalError(
-                    f"Eval shard {s_idx} (tensors_applied, a8_matrices)={pair} != {active_ta}"
+                    f"Eval shard {s_idx} (tensors_applied, a8_matrices, a8_block_size)={triple} != {active_ta}"
                 )
 
     exp_p1 = plan_meta.get("pass1") if isinstance(plan_meta, dict) else None
@@ -939,7 +954,7 @@ def merge_shard_payloads(
 
 
 def _default_worker_device_and_env(gpu_id: str) -> tuple[str, dict[str, str]]:
-    return "cuda", {"CUDA_VISIBLE_DEVICES": str(gpu_id)}
+    return "cuda:0", {"CUDA_VISIBLE_DEVICES": str(gpu_id)}
 
 
 def save_shard_plan(
@@ -1114,6 +1129,7 @@ def run_sharded_eval(
         orig_model=orig_dir,
         quant_model=quant_path,
         activation=activation,
+        sim_tp=int(sim_tp),
         dtype=dtype,
         score_tokens_mode=str(text_info_1["score_tokens_mode"]),
         kl_mask_mode=kl_mask_mode_val,
@@ -1127,6 +1143,7 @@ def run_sharded_eval(
         "orig_model": str(orig_dir.resolve()),
         "quant_model": str(quant_path.resolve()),
         "activation": activation,
+        "sim_tp": int(sim_tp),
         "dtype": dtype,
         "score_tokens_mode": str(text_info_1["score_tokens_mode"]),
         "kl_mask_mode": kl_mask_mode_val,
@@ -1153,70 +1170,81 @@ def run_sharded_eval(
 
     dev_env_fn = _default_worker_device_and_env if worker_device_env_fn is None else worker_device_env_fn
 
-    with tempfile.TemporaryDirectory(prefix="fitq_eval_shards_", dir=tmp_base) as td:
-        td_path = Path(td)
-        plan_meta_path = save_shard_plan(
-            td_path,
-            plan_meta=plan_meta,
-            ids_1=ids_1,
-            score_mask_1=score_mask_1,
-            ids_2=ids_2 if pass2_plan is not None else None,
-            score_mask_2=score_mask_2 if pass2_plan is not None else None,
-        )
-        shard_paths = [td_path / f"shard_{k}_of_{m_spawn}.npz" for k in range(m_spawn)]
-        procs: list[tuple[int, str, subprocess.Popen]] = []
-        try:
-            for k, gid in enumerate(use_gpus):
-                if k > 0 and stagger_s > 0.0:
-                    time.sleep(stagger_s)
-                w_dev, w_env = dev_env_fn(gid)
-                worker_argv = [
-                    "--orig", str(orig_dir),
-                    "--quant", str(quant_path),
-                    "--activation", activation,
-                    "--sim-tp", str(int(sim_tp)),
-                    "--dtype", dtype,
-                    "--logit-chunk", str(int(logit_chunk)),
-                    "--device", w_dev,
-                    "--_shard", f"{k}/{m_spawn}",
-                    "--_shard-plan", str(plan_meta_path),
-                    "--_shard-out", str(shard_paths[k]),
-                ]
-                if model_settings is not None:
-                    worker_argv.extend(["--model-settings", str(model_settings)])
-                if trust_remote_code:
-                    worker_argv.append("--trust-remote-code")
-                if quiet:
-                    worker_argv.append("--_quiet")
-                proc = spawn_stage("fitq.eval", worker_argv, extra_env=w_env)
-                procs.append((k, gid, proc))
+    prev_sigterm = None
+    install_sigterm = hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread()
+    if install_sigterm:
+        def _on_sigterm(_signum, _frame):
+            raise SystemExit(143)
+        prev_sigterm = signal.signal(signal.SIGTERM, _on_sigterm)
 
-            pending = list(procs)
-            while pending:
-                still_running: list[tuple[int, str, subprocess.Popen]] = []
-                for k, gid, proc in pending:
-                    rc = proc.poll()
-                    if rc is None:
-                        still_running.append((k, gid, proc))
-                    elif rc != 0:
-                        terminate_procs([p for _, _, p in procs if p is not proc])
-                        raise EvalError(
-                            f"fitq eval shard {k}/{m_spawn} (gpu={gid}) failed with exit code {rc}"
-                        )
-                pending = still_running
-                if pending:
-                    try:
-                        pending[0][2].wait(timeout=0.2)
-                    except subprocess.TimeoutExpired:
-                        pass
-        except BaseException:
-            terminate_procs([p for _, _, p in procs])
-            raise
+    try:
+        with tempfile.TemporaryDirectory(prefix="fitq_eval_shards_", dir=tmp_base) as td:
+            td_path = Path(td)
+            plan_meta_path = save_shard_plan(
+                td_path,
+                plan_meta=plan_meta,
+                ids_1=ids_1,
+                score_mask_1=score_mask_1,
+                ids_2=ids_2 if pass2_plan is not None else None,
+                score_mask_2=score_mask_2 if pass2_plan is not None else None,
+            )
+            shard_paths = [td_path / f"shard_{k}_of_{m_spawn}.npz" for k in range(m_spawn)]
+            procs: list[tuple[int, str, subprocess.Popen]] = []
+            try:
+                for k, gid in enumerate(use_gpus):
+                    if k > 0 and stagger_s > 0.0:
+                        time.sleep(stagger_s)
+                    w_dev, w_env = dev_env_fn(gid)
+                    worker_argv = [
+                        "--orig", str(orig_dir),
+                        "--quant", str(quant_path),
+                        "--activation", activation,
+                        "--sim-tp", str(int(sim_tp)),
+                        "--dtype", dtype,
+                        "--logit-chunk", str(int(logit_chunk)),
+                        "--device", w_dev,
+                        "--_shard", f"{k}/{m_spawn}",
+                        "--_shard-plan", str(plan_meta_path),
+                        "--_shard-out", str(shard_paths[k]),
+                    ]
+                    if model_settings is not None:
+                        worker_argv.extend(["--model-settings", str(model_settings)])
+                    if trust_remote_code:
+                        worker_argv.append("--trust-remote-code")
+                    if quiet:
+                        worker_argv.append("--_quiet")
+                    proc = spawn_stage("fitq.eval", worker_argv, extra_env=w_env)
+                    procs.append((k, gid, proc))
 
-        r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
-            shard_paths, plan_meta=plan_meta
-        )
-        return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
+                pending = list(procs)
+                while pending:
+                    still_running: list[tuple[int, str, subprocess.Popen]] = []
+                    for k, gid, proc in pending:
+                        rc = proc.poll()
+                        if rc is None:
+                            still_running.append((k, gid, proc))
+                        elif rc != 0:
+                            terminate_procs([p for _, _, p in procs if p is not proc])
+                            raise EvalError(
+                                f"fitq eval shard {k}/{m_spawn} (gpu={gid}) failed with exit code {rc}"
+                            )
+                    pending = still_running
+                    if pending:
+                        try:
+                            pending[0][2].wait(timeout=0.2)
+                        except subprocess.TimeoutExpired:
+                            pass
+            except BaseException:
+                terminate_procs([p for _, _, p in procs])
+                raise
+
+            r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
+                shard_paths, plan_meta=plan_meta
+            )
+            return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
+    finally:
+        if install_sigterm and prev_sigterm is not None:
+            signal.signal(signal.SIGTERM, prev_sigterm)
 
 
 def run_eval_shard_worker(
@@ -1264,6 +1292,8 @@ def run_eval_shard_worker(
         raise EvalError(f"Shard worker quant_model mismatch: {quant_path.resolve()} != {plan_meta.get('quant_model')}")
     if activation != str(plan_meta.get("activation")):
         raise EvalError(f"Shard worker activation mismatch: {activation!r} != {plan_meta.get('activation')!r}")
+    if int(sim_tp) != int(plan_meta.get("sim_tp", 1)):
+        raise EvalError(f"Shard worker sim_tp mismatch: {sim_tp!r} != {plan_meta.get('sim_tp', 1)!r}")
     if dtype != str(plan_meta.get("dtype")):
         raise EvalError(f"Shard worker dtype mismatch: {dtype!r} != {plan_meta.get('dtype')!r}")
 
@@ -1496,6 +1526,7 @@ def run_eval_shard_worker(
         "orig_model": str(orig_dir.resolve()),
         "quant_model": str(quant_path.resolve()),
         "activation": activation,
+        "sim_tp": int(sim_tp),
         "dtype": dtype,
         "score_tokens_mode": str(plan_meta["score_tokens_mode"]),
         "kl_mask_mode": str(

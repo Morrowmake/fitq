@@ -1322,14 +1322,14 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if getattr(a, "eval", False):
         eval_argv = [str(model_dir), str(out_dir), "--out", str(out_dir / "eval_report.json")]
         if len(gpus) > 1:
-            eval_argv += ["--gpus", ",".join(gpus)]
+            eval_argv += ["--gpus", "auto"]
         elif stage_device != "auto":
             eval_argv += ["--device", stage_device]
         if opts["model_settings"]:
             eval_argv += ["--model-settings", opts["model_settings"]]
         if getattr(a, "trust_remote_code", False):
             eval_argv.append("--trust-remote-code")
-        stages.append({"name": "eval", "module": "fitq.eval", "argv": eval_argv})
+        stages.append({"name": "eval", "module": "fitq.eval", "argv": eval_argv, **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
 
     plan = {
         "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
@@ -1995,7 +1995,7 @@ def main(argv: list[str] | None = None) -> int:
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))
             elif sname == "eval":
-                ev_env = (dict(ram_env) or None) if len(gpus) > 1 else (dict(single_gpu_env) or None)
+                ev_env = ({**ram_env, **_gpu_env(",".join(gpus))} if len(gpus) > 1 else (dict(single_gpu_env) or None))
                 rc = _run_stage_subprocess(stage["module"], stage["argv"], extra_env=ev_env)
             else:
                 rc = _run_stage_subprocess(
