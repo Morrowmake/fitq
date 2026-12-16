@@ -1249,6 +1249,7 @@ def generate(
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
     fmt: str = "1.0",
     max_codes: int | None = None,
+    max_expert_codes_per_layer: int | None = None,
     smart_moe: bool = False,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
@@ -1256,6 +1257,10 @@ def generate(
         raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
     if max_codes is not None and (isinstance(max_codes, bool) or int(max_codes) < 1):
         raise AutoMapError(f"--max-codes must be an integer >= 1, got {max_codes!r}")
+    if max_expert_codes_per_layer is not None and (
+        isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) not in (0, 1, 2, 3)
+    ):
+        raise AutoMapError(f"--max-expert-codes must be one of 0, 1, 2, 3, got {max_expert_codes_per_layer!r}")
     eff_max_codes = int(max_codes) if max_codes is not None else (3 if prefer_speed else 4)
     is_20 = fmt == "2.0-dev"
     w_bits = WIDTH_BITS_20 if is_20 else WIDTH_BITS
@@ -1314,6 +1319,14 @@ def generate(
         bpw = implied_pinned_bpw(info, eff_role_widths, width_bits=w_bits)
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
+    eff_max_expert_codes: int | None = (
+        int(max_expert_codes_per_layer)
+        if max_expert_codes_per_layer is not None
+        else (3 if (is_20 and is_moe) else None)
+    )
+    eff_solver_max_codes: int | None = (
+        int(max_codes) if max_codes is not None else (None if eff_max_expert_codes is not None else eff_max_codes)
+    )
     total_params, mapped_params, role_params = info["total_params"], info["mapped_params"], info.get("role_params") or {}
 
     enforce_prefer_speed_moe(prefer_speed, is_moe, error_cls=AutoMapError)
@@ -1620,7 +1633,8 @@ def generate(
                 strict_cap=strict_cap,
                 speed_weight=speed_weight,
                 allow_lowbit=eff_pe_allow_lowbit,
-                max_codes=eff_max_codes,
+                max_codes=eff_solver_max_codes,
+                max_expert_codes_per_layer=eff_max_expert_codes,
                 allowed_expert_widths=eff_role_widths.get("experts"),
                 cand_widths=_PEREXPERT_CAND_WIDTHS_20 if is_20 else _PEREXPERT_CAND_WIDTHS,
                 fmt=fmt,
@@ -1656,7 +1670,10 @@ def generate(
                             beta=per_expert_beta, usage_res=u_res,
                             allowed_widths=eff_role_widths.get("experts"),
                             fmt=fmt,
-                            max_codes=eff_max_codes,
+                            max_codes=(
+                                0 if eff_max_expert_codes == 0
+                                else (eff_max_expert_codes if eff_max_expert_codes is not None else eff_max_codes)
+                            ),
                         )
 
                     for w in base_al:
@@ -1704,6 +1721,19 @@ def generate(
             pos, cur_bytes = _solve_exact_dp_with_polish(
                 solve_units, allowed, cost, target_solve_bytes, strict_cap=strict_cap
             )
+            if eff_max_expert_codes == 1 and is_moe and not use_per_expert:
+                by_l_ex: dict[int, list[AllocUnit]] = {}
+                for u in solve_units:
+                    if u.is_expert:
+                        by_l_ex.setdefault(int(u.layer), []).append(u)
+                for _l, l_units in by_l_ex.items():
+                    if len(l_units) > 1:
+                        ws_l = [allowed[u.uid][pos[u.uid]] for u in l_units]
+                        if len(set(ws_l)) > 1:
+                            w_min = min(ws_l, key=lambda wk: float(w_bits[wk]))
+                            for u in l_units:
+                                if w_min in allowed[u.uid]:
+                                    pos[u.uid] = allowed[u.uid].index(w_min)
 
     groups: dict[str, str] = {}
     code_params: Counter[str] = Counter()
@@ -1713,6 +1743,7 @@ def generate(
     head_default_kind = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
     head_width = head_default_kind
     per_expert_applied = False
+    expert_codes_by_layer: dict[int, set[str]] = {}
     layer_w_bytes: list[float] = [max(0.0, fixed_text_non_head - emb_selected_bytes) / float(max(1, n_layers))] * max(1, n_layers)
     lm_head_actual_bytes: float = 0.0 if info["tied_embeddings"] else lm_head_fixed_bytes
 
@@ -1741,6 +1772,8 @@ def generate(
 
         if pe_widths is not None and len(set(pe_widths)) > 1:
             per_expert_applied = True
+            if u.is_expert:
+                expert_codes_by_layer.setdefault(int(u.layer), set()).update(pe_widths)
             per_exp_numel = u.numel // n_experts
             base_k, kind_suf = u.keys[0].rsplit(".", 1)
             unit_payload = 0.0
@@ -1761,6 +1794,8 @@ def generate(
             read_1u += float(pe_opt["read_1u"])
             read_8u += float(pe_opt["read_8u"])
         else:
+            if u.is_expert:
+                expert_codes_by_layer.setdefault(int(u.layer), set()).add(w)
             cname = w_code[w]
             role_widths.setdefault(u.role, Counter())[cname] += 1
             read_1u += _active_read_bytes(u, w, 1, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
@@ -1918,6 +1953,10 @@ def generate(
         } if global_pe_res is not None and "solver_regret_pct" in global_pe_res else {}),
         "warnings": warnings,
         **({"max_codes": eff_max_codes} if max_codes is not None else {}),
+        **({"max_expert_codes_per_layer": eff_max_expert_codes} if eff_max_expert_codes is not None else {}),
+        **({
+            "expert_codes_per_layer_max": max(len(cs) for cs in expert_codes_by_layer.values()),
+        } if expert_codes_by_layer else {}),
         **({"fitq_format": fmt} if is_20 else {}),
     }
     return {"width_map": width_map, "summary": summary}

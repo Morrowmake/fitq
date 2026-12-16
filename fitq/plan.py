@@ -111,6 +111,8 @@ def add_targeting_arguments(
                        help="MoE only: cap always-read non-expert layers and bias toward faster active reads (refused on dense)")
     g_adv.add_argument("--max-codes", type=int, default=None, metavar="N",
                        help="MoE per-expert allocator: max distinct codes per expert unit (default: 4, or 3 with --prefer-speed)")
+    g_adv.add_argument("--max-expert-codes", dest="max_expert_codes_per_layer", type=int, default=None, metavar="{0,1,2,3}",
+                       help="MoE allocator: max distinct routed-expert codes per layer (default: 3 on 2.0-dev, 0=unconstrained)")
 
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="{2,2.5,3,3.5,4,5,6}",
                        help="Uniform FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")
@@ -235,6 +237,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "bits": a.bits,
         "prefer_speed": bool(a.prefer_speed),
         "max_codes": getattr(a, "max_codes", None),
+        "max_expert_codes_per_layer": getattr(a, "max_expert_codes_per_layer", None),
         "vision": a.vision,
         "mtp": a.mtp,
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
@@ -438,6 +441,22 @@ def format_plan_table(plan: dict) -> str:
         ),
         f"  {'Average width (trunk):':30s} {s['predicted_bpw']:7.2f} bpw  (total {s['predicted_total_bpw']:.2f} bpw)",
         f"  {'Width breakdown:':30s} {codes_str}",
+        *(
+            [
+                f"  {'Max expert codes / layer:':30s} {int(s['expert_codes_per_layer_max']):7d}  "
+                + (
+                    "(unconstrained)"
+                    if s.get("max_expert_codes_per_layer") == 0
+                    else (
+                        f"(cap <= {int(s['max_expert_codes_per_layer'])})"
+                        if s.get("max_expert_codes_per_layer") is not None
+                        else "(default)"
+                    )
+                )
+            ]
+            if s.get("is_moe") and s.get("expert_codes_per_layer_max") is not None
+            else []
+        ),
         f"  {'Allocator / quality:':30s} {s['alloc']} ({s['allocation_source']}) / {plan['quality']}"
         + (" / prefer-speed" if s["prefer_speed"] else ""),
         "-" * 74,

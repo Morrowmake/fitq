@@ -239,6 +239,7 @@ def plan_signature(plan: dict) -> str:
         **({"preset": plan.get("preset")} if plan.get("preset") not in (None, plan.get("quality")) else {}),
         "prefer_speed": plan.get("prefer_speed"),
         **({"max_codes": plan.get("max_codes")} if plan.get("max_codes") is not None else {}),
+        **({"max_expert_codes_per_layer": plan.get("max_expert_codes_per_layer")} if plan.get("max_expert_codes_per_layer") is not None else {}),
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
         **({"mtp_code": plan.get("mtp_code")} if plan.get("mtp_code") is not None else {}),
@@ -1341,6 +1342,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": eff_probe_pair,
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
         **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
+        **({"max_expert_codes_per_layer": int(opts["max_expert_codes_per_layer"])} if opts.get("max_expert_codes_per_layer") is not None else {}),
         "vision": opts["vision"],
         "mtp": opts["mtp"],
         **({"mtp_code": mtp_code_val} if mtp_code_val is not None else {}),
@@ -1452,7 +1454,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
 
     _tier1_flags = frozenset({"--bpw", "--size", "--preset"})
     _tier2_adv_flags = frozenset({
-        "--bits", "--max-codes", "--prefer-speed", "--table", "--embedding",
+        "--bits", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--embedding",
         "--vision", "--mtp", "--role-widths", "--single-node", "--sensitivity", "--model-settings",
     })
     for act in p._actions:
@@ -1630,9 +1632,10 @@ def _run_plan_map_stage(
             "predicted_gb": s["predicted_gb"],
         }
         atomic_write_json(Path(cfg["out_result"]), result_rec, indent=2, sort_keys=True, trailing_newline=True)
+        mec_s = f", max_expert_codes/layer={s['expert_codes_per_layer_max']}" if s.get("expert_codes_per_layer_max") is not None else ""
         print(
             f"[fitq quantize] sensitivity plan_map -> {cfg['out_map']} "
-            f"(bpw={s['predicted_bpw']:.2f}, head={result_rec['head_width']}, per_expert={result_rec['per_expert']})",
+            f"(bpw={s['predicted_bpw']:.2f}, head={result_rec['head_width']}, per_expert={result_rec['per_expert']}{mec_s})",
             flush=True,
         )
         return 0

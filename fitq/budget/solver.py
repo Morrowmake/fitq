@@ -419,6 +419,9 @@ def validate_targeting_opts(
     mc = opts.get("max_codes")
     if mc is not None and (isinstance(mc, bool) or int(mc) < 1):
         raise error_cls(f"--max-codes must be >= 1, got {mc}")
+    mec = opts.get("max_expert_codes_per_layer")
+    if mec is not None and (isinstance(mec, bool) or int(mec) not in (0, 1, 2, 3)):
+        raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {mec}")
     sens_mode = opts.get("sensitivity_mode")
     if sens_mode is not None and sens_mode not in SENSITIVITY_MODES:
         raise error_cls(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sens_mode!r}")
@@ -500,6 +503,8 @@ def build_automap_kwargs(
         kw["fmt"] = str(opts["fmt"])
     if opts.get("max_codes") is not None:
         kw["max_codes"] = int(opts["max_codes"])
+    if opts.get("max_expert_codes_per_layer") is not None:
+        kw["max_expert_codes_per_layer"] = int(opts["max_expert_codes_per_layer"])
     return kw
 
 

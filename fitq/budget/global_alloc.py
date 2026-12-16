@@ -21,6 +21,7 @@ from __future__ import annotations
 import heapq
 from itertools import combinations
 import math
+import re
 from typing import Any, Callable
 
 import numpy as np
@@ -40,9 +41,87 @@ CHAOS_FLOOR_DEBIAS_MIN_SCALE: float = 0.35
 DOMAIN_OUTLIER_CAP_MULT: float = 2.5
 DEPTH_REBALANCE_BETA_DEFAULT: float = 1.2
 DEPTH_REBALANCE_MIN_LAYERS: int = 8
+DEFAULT_MAX_EXPERT_CODES_PER_LAYER_20: int = 3
+VALID_MAX_EXPERT_CODES_PER_LAYER: tuple[int, ...] = (0, 1, 2, 3)
 
+_LAYER_KEY_RX = re.compile(r"(?:^|\.)(?:layers|h|blocks)\.(\d+)\.|^L(\d+)\.")
 _DENSE_DEBIAS_ROLES: frozenset[str] = frozenset({"mlp", "attn", "linear_attn", "shared"})
 _PROTECTED_SKIP_ROLES: frozenset[str] = frozenset({"lm_head", "head"}) | PLAIN8_PINNED_ROLES | EXACT_PINNED_ROLES
+
+
+def count_expert_codes_per_layer(
+    width_map_or_groups: dict[str, Any],
+    *,
+    expert_units: list[Any] | None = None,
+) -> dict[int, set[str]]:
+    """Return ``{layer_idx: set_of_distinct_routed_expert_codes}`` from a width map, groups dict, or expert_widths dict."""
+    if isinstance(width_map_or_groups, dict) and isinstance(width_map_or_groups.get("groups"), dict):
+        src = width_map_or_groups["groups"]
+    else:
+        src = width_map_or_groups
+    out: dict[int, set[str]] = {}
+    if expert_units is not None:
+        uid_to_layer = {str(u.uid): int(u.layer) for u in expert_units if getattr(u, "is_expert", False)}
+        key_to_layer: dict[str, int] = {}
+        for u in expert_units:
+            if not getattr(u, "is_expert", False):
+                continue
+            for k in getattr(u, "keys", ()):
+                key_to_layer[str(k)] = int(u.layer)
+        for k, v in src.items():
+            ks = str(k)
+            lay = uid_to_layer.get(ks)
+            if lay is None:
+                lay = key_to_layer.get(ks)
+            if lay is None and ".experts." in ks:
+                m = _LAYER_KEY_RX.search(ks)
+                if m:
+                    lay = int(m.group(1) if m.group(1) is not None else m.group(2))
+            if lay is None:
+                continue
+            dst = out.setdefault(lay, set())
+            if isinstance(v, (list, tuple, set)):
+                dst.update(str(x) for x in v)
+            elif isinstance(v, str):
+                dst.add(v)
+        return out
+
+    for k, v in src.items():
+        ks = str(k)
+        if ".experts." not in ks:
+            continue
+        m = _LAYER_KEY_RX.search(ks)
+        if not m:
+            continue
+        lay = int(m.group(1) if m.group(1) is not None else m.group(2))
+        dst = out.setdefault(lay, set())
+        if isinstance(v, (list, tuple, set)):
+            dst.update(str(x) for x in v)
+        elif isinstance(v, str):
+            dst.add(v)
+    return out
+
+
+def verify_expert_codes_per_layer(
+    width_map_or_groups: dict[str, Any],
+    max_expert_codes_per_layer: int,
+    *,
+    expert_units: list[Any] | None = None,
+) -> dict[int, list[str]]:
+    """Verify every MoE layer uses at most ``max_expert_codes_per_layer`` distinct routed-expert codes (0 = unconstrained)."""
+    if isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) < 0:
+        raise ValueError(f"max_expert_codes_per_layer must be an integer >= 0, got {max_expert_codes_per_layer!r}")
+    cap = int(max_expert_codes_per_layer)
+    by_layer = count_expert_codes_per_layer(width_map_or_groups, expert_units=expert_units)
+    sorted_by_layer = {l: sorted(cs) for l, cs in sorted(by_layer.items())}
+    if cap > 0:
+        bad = [(l, cs) for l, cs in sorted_by_layer.items() if len(cs) > cap]
+        if bad:
+            detail = ", ".join(f"L{l}({len(cs)}: {cs})" for l, cs in bad[:6])
+            raise ValueError(
+                f"per-layer routed-expert code limit exceeded (max_expert_codes_per_layer={cap}): {detail}"
+            )
+    return sorted_by_layer
 
 
 def expert_kind_of_unit(u: Any) -> str:
@@ -536,15 +615,267 @@ def _best_subset_for_unit(
         vals = lag[:, sc].min(axis=2).sum(axis=0)
         loc_min = int(np.argmin(vals))
         v_min = float(vals[loc_min])
-        if v_min < best_val - 1e-15:
-            # Preserve exact deterministic first-index tie-breaking within 1e-15
-            ties = np.nonzero(vals < v_min + 1e-15)[0]
+        if v_min < best_val - 1e-15 * max(1.0, abs(best_val)):
+            # Preserve exact deterministic first-index tie-breaking within relative 1e-15
+            ties = np.nonzero(vals <= v_min + 1e-15 * max(1.0, abs(v_min)))[0]
             best_pos = s0 + int(ties[0])
             best_val = float(vals[int(ties[0])])
 
     best_sub = subsets[best_pos]
     sa = s2d[best_pos]
     return best_sub, sa[lag[:, sa].argmin(axis=1)]
+
+
+def _layer_subset_table(n_cands: int, k_cap: int) -> Any:
+    """Precompute compact vectorized index tables for exact ``<= k_cap`` subset evaluation over ``n_cands`` codes."""
+    if k_cap <= 1 or k_cap >= n_cands:
+        return None
+    if k_cap == 2:
+        pairs = list(combinations(range(n_cands), 2))
+        return (
+            np.array([p[0] for p in pairs], dtype=np.int64),
+            np.array([p[1] for p in pairs], dtype=np.int64),
+        )
+    if k_cap == 3:
+        tbl: list[tuple[int, np.ndarray, np.ndarray]] = []
+        for a in range(n_cands - 2):
+            rem = n_cands - 1 - a
+            pairs = list(combinations(range(rem), 2))
+            tbl.append((
+                a,
+                np.array([p[0] for p in pairs], dtype=np.int64),
+                np.array([p[1] for p in pairs], dtype=np.int64),
+            ))
+        return tbl
+    ss = [tuple(s) for s in combinations(range(n_cands), k_cap)]
+    return ss, np.asarray(ss, dtype=np.int64)
+
+
+def _best_subset_for_layer(
+    lag_l: np.ndarray,
+    k_cap: int,
+    table: Any,
+) -> tuple[tuple[int, ...], np.ndarray, float]:
+    """Exact vectorized Lagrangian-optimal ``<= k_cap`` code subset across all routed-expert projections in one layer."""
+    n_rows, n_cands = int(lag_l.shape[0]), int(lag_l.shape[1])
+    if k_cap <= 0 or k_cap >= n_cands:
+        picks = lag_l.argmin(axis=1)
+        val = float(lag_l[np.arange(n_rows), picks].sum())
+        return tuple(range(n_cands)), picks, val
+
+    if k_cap == 1:
+        col_sums = lag_l.sum(axis=0)
+        v_min = float(col_sums.min())
+        best_c = int(np.nonzero(col_sums <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
+        return (best_c,), np.full(n_rows, best_c, dtype=np.int64), float(col_sums[best_c])
+
+    # Exact fast shortcut when the unconstrained optimum already uses <= k_cap distinct codes.
+    uncap = lag_l.argmin(axis=1)
+    used = np.unique(uncap)
+    if used.size <= k_cap:
+        chosen = sorted(int(x) for x in used.tolist())
+        chosen_set = set(chosen)
+        if len(chosen) < k_cap:
+            lo_u, hi_u = chosen[0], chosen[-1]
+            interior = [c for c in range(lo_u + 1, hi_u) if c not in chosen_set]
+            exterior = sorted(
+                (c for c in range(n_cands) if c not in chosen_set and (c < lo_u or c > hi_u)),
+                key=lambda c: (min(abs(c - lo_u), abs(c - hi_u)), 0 if c > hi_u else 1, c),
+            )
+            for c in interior + exterior:
+                if len(chosen) >= k_cap:
+                    break
+                chosen.append(c)
+                chosen_set.add(c)
+        sub = tuple(sorted(chosen))
+        val = float(lag_l[np.arange(n_rows), uncap].sum())
+        return sub, uncap, val
+
+    if k_cap == 2:
+        i_arr, j_arr = table
+        vals = np.minimum(lag_l[:, i_arr], lag_l[:, j_arr]).sum(axis=0)
+        v_min = float(vals.min())
+        best_pos = int(np.nonzero(vals <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
+        best_sub2 = (int(i_arr[best_pos]), int(j_arr[best_pos]))
+        sa = np.asarray(best_sub2, dtype=np.int64)
+        return best_sub2, sa[lag_l[:, sa].argmin(axis=1)], float(vals[best_pos])
+
+    if k_cap == 3:
+        best_val = math.inf
+        best_sub3: tuple[int, int, int] = (0, 1, 2)
+        for a, b_off, c_off in table:
+            min_a = np.minimum(lag_l[:, a : a + 1], lag_l[:, a + 1 :])
+            vals_a = np.minimum(min_a[:, b_off], min_a[:, c_off]).sum(axis=0)
+            loc_min = int(np.argmin(vals_a))
+            v_min = float(vals_a[loc_min])
+            tol_b = 1e-15 * max(1.0, abs(best_val)) if math.isfinite(best_val) else 0.0
+            if v_min < best_val - tol_b:
+                tie_pos = int(np.nonzero(vals_a <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
+                best_val = float(vals_a[tie_pos])
+                best_sub3 = (a, a + 1 + int(b_off[tie_pos]), a + 1 + int(c_off[tie_pos]))
+        sa = np.asarray(best_sub3, dtype=np.int64)
+        return best_sub3, sa[lag_l[:, sa].argmin(axis=1)], best_val
+
+    subsets, s2d = table
+    sub_u, picks_u = _best_subset_for_unit(lag_l, np.zeros_like(lag_l), 0.0, subsets, s2d)
+    val_u = float(lag_l[np.arange(n_rows), picks_u].sum())
+    return sub_u, picks_u, val_u
+
+
+def _solve_lagrangian_layer_capped(
+    dense_objs: list[np.ndarray],
+    dense_costs: list[np.ndarray],
+    layer_objs: list[np.ndarray],
+    layer_costs: list[np.ndarray],
+    layer_caps: list[int],
+    layer_tables: list[Any],
+    budget_bytes: float,
+    lam_hint: float,
+) -> tuple[float, list[int], list[tuple[int, ...]], list[np.ndarray]]:
+    """Exact global bisection on ``lam >= 0`` with exact per-layer ``<= K`` subset minimization at every evaluation."""
+    layer_rows = [np.arange(lo_m.shape[0]) for lo_m in layer_objs]
+
+    def _eval(lam: float) -> tuple[float, list[int], list[tuple[int, ...]], list[np.ndarray]]:
+        total_b = 0.0
+        d_picks: list[int] = []
+        for o, c in zip(dense_objs, dense_costs):
+            idx = int(np.argmin(o + lam * c))
+            d_picks.append(idx)
+            total_b += float(c[idx])
+        l_subs: list[tuple[int, ...]] = []
+        l_picks: list[np.ndarray] = []
+        for lo_m, lc_m, k_c, tbl, r_idx in zip(layer_objs, layer_costs, layer_caps, layer_tables, layer_rows):
+            sub_l, p_l, _ = _best_subset_for_layer(lo_m + lam * lc_m, k_c, tbl)
+            total_b += float(lc_m[r_idx, p_l].sum())
+            l_subs.append(sub_l)
+            l_picks.append(p_l)
+        return total_b, d_picks, l_subs, l_picks
+
+    b0, dp0, ls0, lp0 = _eval(0.0)
+    if b0 <= budget_bytes + 1e-6:
+        return 0.0, dp0, ls0, lp0
+
+    seed = float(lam_hint) if (math.isfinite(lam_hint) and lam_hint > 1e-18) else 1e-12
+    bs, dps, lss, lps = _eval(seed)
+    hi_sol: tuple[list[int], list[tuple[int, ...]], list[np.ndarray]]
+    if bs <= budget_bytes + 1e-6:
+        hi = seed
+        hi_sol = (dps, lss, lps)
+        lo = seed * 0.5
+        for _ in range(80):
+            if lo <= 1e-30:
+                lo = 0.0
+                break
+            bl, dpl, lsl, lpl = _eval(lo)
+            if bl > budget_bytes + 1e-6:
+                break
+            hi = lo
+            hi_sol = (dpl, lsl, lpl)
+            lo *= 0.25
+        else:
+            lo = 0.0
+    else:
+        lo = seed
+        hi = seed * 2.0
+        for _ in range(160):
+            bh, dph, lsh, lph = _eval(hi)
+            if bh <= budget_bytes + 1e-6:
+                hi_sol = (dph, lsh, lph)
+                break
+            lo = hi
+            hi *= 4.0
+        else:
+            d_min = [int(np.argmin(c)) for c in dense_costs]
+            l_subs_min = [(0,) for _ in layer_objs]
+            l_picks_min = [np.zeros(lo_m.shape[0], dtype=np.int64) for lo_m in layer_objs]
+            return hi, d_min, l_subs_min, l_picks_min
+
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if mid == lo or mid == hi or (hi - lo) <= 1e-13 * max(abs(hi), 1e-30):
+            break
+        bm, dpm, lsm, lpm = _eval(mid)
+        if bm > budget_bytes + 1e-6:
+            lo = mid
+        else:
+            hi = mid
+            hi_sol = (dpm, lsm, lpm)
+            if budget_bytes - bm <= 1e-6:
+                break
+
+    return hi, hi_sol[0], hi_sol[1], hi_sol[2]
+
+
+def _polish_layer_k1(
+    dense_objs: list[np.ndarray],
+    dense_costs: list[np.ndarray],
+    d_picks: list[int],
+    layer_objs: list[np.ndarray],
+    layer_costs: list[np.ndarray],
+    layer_picks_1d: list[int],
+    budget_bytes: float,
+) -> tuple[list[int], list[int], float]:
+    """Residual greedy fill + swap polish for K=1 (whole-layer lockstep expert codes + dense units)."""
+    n_d = len(dense_objs)
+    all_o: list[np.ndarray] = list(dense_objs) + [lo_m.sum(axis=0) for lo_m in layer_objs]
+    all_c: list[np.ndarray] = list(dense_costs) + [lc_m.sum(axis=0) for lc_m in layer_costs]
+    picks: list[int] = list(d_picks) + list(layer_picks_1d)
+    cur_b = sum(float(all_c[i][picks[i]]) for i in range(len(picks)))
+
+    def _greedy_fill(p_in: list[int], used_in: float, *, skip_i: int = -1) -> tuple[list[int], float, float]:
+        p_out = list(p_in)
+        used = used_in
+        gain_tot = 0.0
+        while (rem := budget_bytes - used) > 1e-6:
+            best = None
+            for i in range(len(p_out)):
+                if i == skip_i:
+                    continue
+                j0 = p_out[i]
+                c_vec, o_vec = all_c[i], all_o[i]
+                b0, o0 = float(c_vec[j0]), float(o_vec[j0])
+                for j1 in range(j0 + 1, len(c_vec)):
+                    dc = float(c_vec[j1]) - b0
+                    if dc <= 1e-9 or dc > rem + 1e-6:
+                        continue
+                    do = o0 - float(o_vec[j1])
+                    if do > 1e-18:
+                        cand = (do / dc, -dc, -i, j1, dc, do)
+                        if best is None or cand > best:
+                            best = cand
+            if best is None:
+                break
+            _, _, neg_i, j1, dc, do = best
+            p_out[-neg_i] = j1
+            used += dc
+            gain_tot += do
+        return p_out, used, gain_tot
+
+    picks, cur_b, _ = _greedy_fill(picks, cur_b)
+    for _ in range(32):
+        rem = budget_bytes - cur_b
+        best_move: tuple[float, list[int], float] | None = None
+        for i in range(len(picks)):
+            j0 = picks[i]
+            if j0 <= 0:
+                continue
+            b0, o0 = float(all_c[i][j0]), float(all_o[i][j0])
+            for j1 in range(j0):
+                freed = b0 - float(all_c[i][j1])
+                if freed <= 1e-9:
+                    continue
+                loss = float(all_o[i][j1]) - o0
+                p_try = list(picks)
+                p_try[i] = j1
+                p_filled, used_f, gain_f = _greedy_fill(p_try, cur_b - freed, skip_i=i)
+                net = gain_f - loss
+                if net > 1e-15 and used_f <= budget_bytes + 1e-6:
+                    if best_move is None or net > best_move[0] + 1e-15:
+                        best_move = (net, p_filled, used_f)
+        if best_move is None:
+            break
+        _, picks, cur_b = best_move
+    return picks[:n_d], picks[n_d:], cur_b
 
 
 def _solve_lagrangian_fixed_subsets(
@@ -621,7 +952,8 @@ def solve_global_per_expert(
     strict_cap: bool,
     speed_weight: float = 0.0,
     allow_lowbit: bool = True,
-    max_codes: int | None = 4,
+    max_codes: int | None = None,
+    max_expert_codes_per_layer: int | None = None,
     allowed_expert_widths: tuple[str, ...] | None = None,
     cand_widths: tuple[str, ...] | None = None,
     fmt: str = "1.0",
@@ -633,6 +965,22 @@ def solve_global_per_expert(
         return None
 
     is_20 = fmt == "2.0-dev"
+    if max_expert_codes_per_layer is not None:
+        if isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) < 0:
+            raise ValueError(
+                f"max_expert_codes_per_layer must be an integer >= 0, got {max_expert_codes_per_layer!r}"
+            )
+        layer_cap = int(max_expert_codes_per_layer)
+        unit_cap: int | None = int(max_codes) if max_codes is not None else None
+    else:
+        if is_20:
+            layer_cap = DEFAULT_MAX_EXPERT_CODES_PER_LAYER_20
+            unit_cap = int(max_codes) if max_codes is not None else None
+        else:
+            layer_cap = 0
+            unit_cap = int(max_codes) if max_codes is not None else 4
+    if layer_cap > 0 and unit_cap is not None and unit_cap < layer_cap:
+        layer_cap = unit_cap
     w_bits, w_mse, _ = _width_tables_for_fmt(fmt, width_bits=width_bits, width_mse=width_mse)
     if cand_widths is None:
         if is_20:
@@ -735,10 +1083,10 @@ def solve_global_per_expert(
         exp_r1s.append(r1)
         exp_r8s.append(r8)
         M = len(cands)
-        if max_codes is not None and 0 < max_codes < M:
-            ck = (M, int(max_codes))
+        if layer_cap == 0 and unit_cap is not None and 0 < unit_cap < M:
+            ck = (M, int(unit_cap))
             if ck not in sub_cache:
-                ss = [tuple(s) for s in combinations(range(M), int(max_codes))]
+                ss = [tuple(s) for s in combinations(range(M), int(unit_cap))]
                 sub_cache[ck] = (ss, np.asarray(ss, dtype=np.int64))
             ss, s2d = sub_cache[ck]
             all_subsets.append(ss)
@@ -747,20 +1095,72 @@ def solve_global_per_expert(
             all_subsets.append([tuple(range(M))])
             all_sub_arrs.append(None)
 
+    layer_order: list[int] = sorted({int(u.layer) for u in expert_units})
+    layer_to_u_idxs: dict[int, list[int]] = {l: [] for l in layer_order}
+    for u_i, u in enumerate(expert_units):
+        layer_to_u_idxs[int(u.layer)].append(u_i)
+
+    layer_objs: list[np.ndarray] = []
+    layer_costs: list[np.ndarray] = []
+    layer_caps: list[int] = []
+    layer_tables: list[Any] = []
+    if layer_cap > 0:
+        tbl_cache: dict[tuple[int, int], Any] = {}
+        for l in layer_order:
+            u_idxs = layer_to_u_idxs[l]
+            cands_l = exp_cands_list[u_idxs[0]]
+            if not all(exp_cands_list[ui] == cands_l for ui in u_idxs):
+                raise ValueError(f"layer {l}: mismatched candidate width ladders across expert units")
+            layer_objs.append(np.vstack([exp_objs[ui] for ui in u_idxs]))
+            layer_costs.append(np.vstack([exp_costs[ui] for ui in u_idxs]))
+            m_l = len(cands_l)
+            k_l = min(layer_cap, m_l)
+            layer_caps.append(k_l)
+            tk = (m_l, k_l)
+            if tk not in tbl_cache:
+                tbl_cache[tk] = _layer_subset_table(m_l, k_l)
+            layer_tables.append(tbl_cache[tk])
+
     min_total_b = sum(float(c.min()) for c in dense_costs) + sum(float(c[:, 0].sum()) for c in exp_costs)
     if target_solve_bytes <= min_total_b + 1e-6:
         d_picks = [int(np.argmin(c)) for c in dense_costs]
         e_picks = [np.zeros(n_experts, dtype=np.int64) for _ in expert_units]
         lam_star = math.inf
-        active_subs = [tuple(range(len(c))) for c in exp_cands_list]
+        active_subs = [(0,) if layer_cap > 0 else tuple(range(len(c))) for c in exp_cands_list]
     else:
         full_subs = [tuple(range(len(c))) for c in exp_cands_list]
         lam_star, d_picks, e_picks = _solve_lagrangian_fixed_subsets(
             dense_objs, dense_costs, exp_objs, exp_costs, full_subs, target_solve_bytes,
         )
         active_subs = list(full_subs)
+        skip_expert_polish = False
 
-        if max_codes is not None and any(len(ss) > 1 for ss in all_subsets):
+        if layer_cap > 0:
+            lam_star, d_picks, layer_subs, layer_picks = _solve_lagrangian_layer_capped(
+                dense_objs, dense_costs, layer_objs, layer_costs, layer_caps, layer_tables,
+                target_solve_bytes, lam_star,
+            )
+            if layer_cap == 1:
+                lp_1d = [int(lp[0]) for lp in layer_picks]
+                d_picks, lp_1d, _ = _polish_layer_k1(
+                    dense_objs, dense_costs, d_picks, layer_objs, layer_costs, lp_1d, target_solve_bytes,
+                )
+                for li, l in enumerate(layer_order):
+                    c_l = lp_1d[li]
+                    for ui in layer_to_u_idxs[l]:
+                        e_picks[ui] = np.full(n_experts, c_l, dtype=np.int64)
+                        active_subs[ui] = (c_l,)
+                skip_expert_polish = True
+            else:
+                for li, l in enumerate(layer_order):
+                    sub_l = layer_subs[li]
+                    lp = layer_picks[li]
+                    off = 0
+                    for ui in layer_to_u_idxs[l]:
+                        e_picks[ui] = lp[off : off + n_experts].copy()
+                        active_subs[ui] = sub_l
+                        off += n_experts
+        elif unit_cap is not None and any(len(ss) > 1 for ss in all_subsets):
             for _ in range(3):
                 new_subs: list[tuple[int, ...]] = []
                 for u_i, ss in enumerate(all_subsets):
@@ -786,250 +1186,251 @@ def solve_global_per_expert(
                 if not changed:
                     break
 
-        cur_bytes = sum(float(dense_costs[i][d_picks[i]]) for i in range(len(dense_units))) + sum(
-            float(exp_costs[u_i][np.arange(n_experts), e_picks[u_i]].sum()) for u_i in range(len(expert_units))
-        )
+        if not skip_expert_polish:
+            cur_bytes = sum(float(dense_costs[i][d_picks[i]]) for i in range(len(dense_units))) + sum(
+                float(exp_costs[u_i][np.arange(n_experts), e_picks[u_i]].sum()) for u_i in range(len(expert_units))
+            )
 
-        next_in_sub: list[dict[int, int]] = []
-        for sub in active_subs:
-            nxt: dict[int, int] = {}
-            for pos_s in range(len(sub) - 1):
-                nxt[sub[pos_s]] = sub[pos_s + 1]
-            next_in_sub.append(nxt)
+            next_in_sub: list[dict[int, int]] = []
+            for sub in active_subs:
+                nxt: dict[int, int] = {}
+                for pos_s in range(len(sub) - 1):
+                    nxt[sub[pos_s]] = sub[pos_s + 1]
+                next_in_sub.append(nxt)
 
-        heap: list[tuple[float, float, int, str, int, int, int, int]] = []
-        for d_i, u in enumerate(dense_units):
-            j0 = d_picks[d_i]
-            for j1 in range(j0 + 1, len(dense_costs[d_i])):
-                dc = float(dense_costs[d_i][j1] - dense_costs[d_i][j0])
-                do = float(dense_objs[d_i][j0] - dense_objs[d_i][j1])
-                if dc > 1e-9 and do > 1e-18:
-                    heapq.heappush(heap, (-(do / dc), dc, 0, u.uid, d_i, -1, j0, j1))
-        for u_i, u in enumerate(expert_units):
-            nxt_map = next_in_sub[u_i]
-            ep = e_picks[u_i]
-            o_mat = exp_objs[u_i]
-            c_mat = exp_costs[u_i]
-            for e_idx in range(n_experts):
-                j0 = int(ep[e_idx])
-                j1 = nxt_map.get(j0)
-                if j1 is None:
-                    continue
-                dc = float(c_mat[e_idx, j1] - c_mat[e_idx, j0])
-                do = float(o_mat[e_idx, j0] - o_mat[e_idx, j1])
-                if dc > 1e-9 and do > 1e-18:
-                    heapq.heappush(heap, (-(do / dc), dc, 1, u.uid, u_i, e_idx, j0, j1))
-
-        while heap:
-            rem = target_solve_bytes - cur_bytes
-            if rem <= 1e-6:
-                break
-            neg_g, dc, is_ex, uid_s, idx_u, e_idx, j0, j1 = heapq.heappop(heap)
-            if dc > rem + 1e-6:
-                continue
-            if is_ex == 0:
-                if d_picks[idx_u] != j0:
-                    continue
-                d_picks[idx_u] = j1
-                cur_bytes += dc
-                for j2 in range(j1 + 1, len(dense_costs[idx_u])):
-                    dc2 = float(dense_costs[idx_u][j2] - dense_costs[idx_u][j1])
-                    do2 = float(dense_objs[idx_u][j1] - dense_objs[idx_u][j2])
-                    if dc2 > 1e-9 and do2 > 1e-18:
-                        heapq.heappush(heap, (-(do2 / dc2), dc2, 0, uid_s, idx_u, -1, j1, j2))
-            else:
-                if int(e_picks[idx_u][e_idx]) != j0:
-                    continue
-                e_picks[idx_u][e_idx] = j1
-                cur_bytes += dc
-                j2 = next_in_sub[idx_u].get(j1)
-                if j2 is not None:
-                    dc2 = float(exp_costs[idx_u][e_idx, j2] - exp_costs[idx_u][e_idx, j1])
-                    do2 = float(exp_objs[idx_u][e_idx, j1] - exp_objs[idx_u][e_idx, j2])
-                    if dc2 > 1e-9 and do2 > 1e-18:
-                        heapq.heappush(heap, (-(do2 / dc2), dc2, 1, uid_s, idx_u, e_idx, j1, j2))
-
-        prev_in_sub: list[dict[int, int]] = []
-        for sub in active_subs:
-            prv: dict[int, int] = {}
-            for pos_s in range(1, len(sub)):
-                prv[sub[pos_s]] = sub[pos_s - 1]
-            prev_in_sub.append(prv)
-
-        def _refill_residual(cur_b: float) -> float:
-            rem_r = target_solve_bytes - cur_b
-            if rem_r <= 1e-6:
-                return cur_b
-            while True:
-                best_step = None
-                for d_i, u in enumerate(dense_units):
-                    j0 = d_picks[d_i]
-                    if j0 + 1 < len(dense_costs[d_i]):
-                        dc_s = float(dense_costs[d_i][j0 + 1] - dense_costs[d_i][j0])
-                        do_s = float(dense_objs[d_i][j0] - dense_objs[d_i][j0 + 1])
-                        if 1e-9 < dc_s <= rem_r + 1e-6 and do_s > 1e-18:
-                            cand = (do_s / dc_s, 0, u.uid, d_i, -1, j0 + 1, dc_s)
-                            if best_step is None or cand[0] > best_step[0]:
-                                best_step = cand
-                for u_i, u in enumerate(expert_units):
-                    nxt_map = next_in_sub[u_i]
-                    ep = e_picks[u_i]
-                    o_mat = exp_objs[u_i]
-                    c_mat = exp_costs[u_i]
-                    for e_idx in range(n_experts):
-                        j0 = int(ep[e_idx])
-                        j1 = nxt_map.get(j0)
-                        if j1 is None:
-                            continue
-                        dc_s = float(c_mat[e_idx, j1] - c_mat[e_idx, j0])
-                        if dc_s > rem_r + 1e-6 or dc_s <= 1e-9:
-                            continue
-                        do_s = float(o_mat[e_idx, j0] - o_mat[e_idx, j1])
-                        if do_s > 1e-18:
-                            cand = (do_s / dc_s, 1, u.uid, u_i, e_idx, j1, dc_s)
-                            if best_step is None or cand[0] > best_step[0]:
-                                best_step = cand
-                if best_step is None:
-                    break
-                _, is_ex_s, _, idx_s, e_s, j1_s, dc_s = best_step
-                if is_ex_s == 0:
-                    d_picks[idx_s] = j1_s
-                else:
-                    e_picks[idx_s][e_s] = j1_s
-                cur_b += dc_s
-                rem_r = target_solve_bytes - cur_b
-                if rem_r <= 1e-6:
-                    break
-            return cur_b
-
-        for _ in range(12):
-            rem_now = target_solve_bytes - cur_bytes
-            up_cands: list[tuple[float, float, float, int, int, int, int]] = []
-            for d_i in range(len(dense_units)):
+            heap: list[tuple[float, float, int, str, int, int, int, int]] = []
+            for d_i, u in enumerate(dense_units):
                 j0 = d_picks[d_i]
-                if j0 + 1 < len(dense_costs[d_i]):
-                    dc_u = float(dense_costs[d_i][j0 + 1] - dense_costs[d_i][j0])
-                    do_u = float(dense_objs[d_i][j0] - dense_objs[d_i][j0 + 1])
-                    if dc_u > 1e-9 and do_u > 1e-18:
-                        up_cands.append((do_u / dc_u, dc_u, do_u, 0, d_i, -1, j0 + 1))
-            for u_i in range(len(expert_units)):
+                for j1 in range(j0 + 1, len(dense_costs[d_i])):
+                    dc = float(dense_costs[d_i][j1] - dense_costs[d_i][j0])
+                    do = float(dense_objs[d_i][j0] - dense_objs[d_i][j1])
+                    if dc > 1e-9 and do > 1e-18:
+                        heapq.heappush(heap, (-(do / dc), dc, 0, u.uid, d_i, -1, j0, j1))
+            for u_i, u in enumerate(expert_units):
                 nxt_map = next_in_sub[u_i]
                 ep = e_picks[u_i]
                 o_mat = exp_objs[u_i]
                 c_mat = exp_costs[u_i]
-                u_best: list[tuple[float, float, float, int, int, int, int]] = []
                 for e_idx in range(n_experts):
                     j0 = int(ep[e_idx])
                     j1 = nxt_map.get(j0)
                     if j1 is None:
                         continue
-                    dc_u = float(c_mat[e_idx, j1] - c_mat[e_idx, j0])
-                    do_u = float(o_mat[e_idx, j0] - o_mat[e_idx, j1])
-                    if dc_u > 1e-9 and do_u > 1e-18:
-                        u_best.append((do_u / dc_u, dc_u, do_u, 1, u_i, e_idx, j1))
-                if u_best:
-                    u_best.sort(key=lambda t: (-t[0], t[5]))
-                    up_cands.extend(u_best[:2])
-            up_cands.sort(key=lambda t: (-t[0], t[3], t[4], t[5]))
-            top_ups = up_cands[:12]
+                    dc = float(c_mat[e_idx, j1] - c_mat[e_idx, j0])
+                    do = float(o_mat[e_idx, j0] - o_mat[e_idx, j1])
+                    if dc > 1e-9 and do > 1e-18:
+                        heapq.heappush(heap, (-(do / dc), dc, 1, u.uid, u_i, e_idx, j0, j1))
 
-            ex_downs: list[tuple[float, float, float, int, int, int]] = []
-            for u_i in range(len(expert_units)):
-                prv_map = prev_in_sub[u_i]
-                ep = e_picks[u_i]
-                o_mat = exp_objs[u_i]
-                c_mat = exp_costs[u_i]
-                u_dn: list[tuple[float, float, float, int, int, int]] = []
-                for e_idx in range(n_experts):
-                    ew0 = int(ep[e_idx])
-                    ew1 = prv_map.get(ew0)
-                    if ew1 is None:
-                        continue
-                    freed = float(c_mat[e_idx, ew0] - c_mat[e_idx, ew1])
-                    loss = float(o_mat[e_idx, ew1] - o_mat[e_idx, ew0])
-                    if freed > 1e-9:
-                        u_dn.append((loss / freed, freed, loss, u_i, e_idx, ew1))
-                if u_dn:
-                    u_dn.sort(key=lambda t: (t[0], t[4]))
-                    ex_downs.extend(u_dn[:8])
-            ex_downs.sort(key=lambda t: (t[0], t[3], t[4]))
-
-            best_swap: tuple[float, str, Any] | None = None
-
-            for _, dc_u, do_u, is_ex_u, idx_u, e_u, j1_u in top_ups:
-                need_b = dc_u - rem_now
-                if need_b <= 1e-6:
-                    if best_swap is None or do_u > best_swap[0]:
-                        best_swap = (do_u, "up_only", (is_ex_u, idx_u, e_u, j1_u, dc_u))
+            while heap:
+                rem = target_solve_bytes - cur_bytes
+                if rem <= 1e-6:
+                    break
+                neg_g, dc, is_ex, uid_s, idx_u, e_idx, j0, j1 = heapq.heappop(heap)
+                if dc > rem + 1e-6:
                     continue
-                freed_sum = 0.0
-                loss_sum = 0.0
-                chosen_downs: list[tuple[int, int, int]] = []
-                for _, freed, loss, u_i, e_idx, ew1 in ex_downs:
-                    if is_ex_u == 1 and u_i == idx_u and e_idx == e_u:
+                if is_ex == 0:
+                    if d_picks[idx_u] != j0:
                         continue
-                    if loss_sum + loss >= do_u - 1e-15:
-                        break
-                    chosen_downs.append((u_i, e_idx, ew1))
-                    freed_sum += freed
-                    loss_sum += loss
-                    if freed_sum >= need_b - 1e-6:
-                        break
-                if freed_sum >= need_b - 1e-6 and loss_sum < do_u - 1e-15:
-                    net_g = do_u - loss_sum
-                    if best_swap is None or net_g > best_swap[0] + 1e-15:
-                        best_swap = (net_g, "up_vs_ex_down", (is_ex_u, idx_u, e_u, j1_u, dc_u, chosen_downs, freed_sum))
+                    d_picks[idx_u] = j1
+                    cur_bytes += dc
+                    for j2 in range(j1 + 1, len(dense_costs[idx_u])):
+                        dc2 = float(dense_costs[idx_u][j2] - dense_costs[idx_u][j1])
+                        do2 = float(dense_objs[idx_u][j1] - dense_objs[idx_u][j2])
+                        if dc2 > 1e-9 and do2 > 1e-18:
+                            heapq.heappush(heap, (-(do2 / dc2), dc2, 0, uid_s, idx_u, -1, j1, j2))
+                else:
+                    if int(e_picks[idx_u][e_idx]) != j0:
+                        continue
+                    e_picks[idx_u][e_idx] = j1
+                    cur_bytes += dc
+                    j2 = next_in_sub[idx_u].get(j1)
+                    if j2 is not None:
+                        dc2 = float(exp_costs[idx_u][e_idx, j2] - exp_costs[idx_u][e_idx, j1])
+                        do2 = float(exp_objs[idx_u][e_idx, j1] - exp_objs[idx_u][e_idx, j2])
+                        if dc2 > 1e-9 and do2 > 1e-18:
+                            heapq.heappush(heap, (-(do2 / dc2), dc2, 1, uid_s, idx_u, e_idx, j1, j2))
 
-            if dense_units and up_cands:
-                ex_ups = [t for t in up_cands if t[3] == 1]
+            prev_in_sub: list[dict[int, int]] = []
+            for sub in active_subs:
+                prv: dict[int, int] = {}
+                for pos_s in range(1, len(sub)):
+                    prv[sub[pos_s]] = sub[pos_s - 1]
+                prev_in_sub.append(prv)
+
+            def _refill_residual(cur_b: float) -> float:
+                rem_r = target_solve_bytes - cur_b
+                if rem_r <= 1e-6:
+                    return cur_b
+                while True:
+                    best_step = None
+                    for d_i, u in enumerate(dense_units):
+                        j0 = d_picks[d_i]
+                        if j0 + 1 < len(dense_costs[d_i]):
+                            dc_s = float(dense_costs[d_i][j0 + 1] - dense_costs[d_i][j0])
+                            do_s = float(dense_objs[d_i][j0] - dense_objs[d_i][j0 + 1])
+                            if 1e-9 < dc_s <= rem_r + 1e-6 and do_s > 1e-18:
+                                cand = (do_s / dc_s, 0, u.uid, d_i, -1, j0 + 1, dc_s)
+                                if best_step is None or cand[0] > best_step[0]:
+                                    best_step = cand
+                    for u_i, u in enumerate(expert_units):
+                        nxt_map = next_in_sub[u_i]
+                        ep = e_picks[u_i]
+                        o_mat = exp_objs[u_i]
+                        c_mat = exp_costs[u_i]
+                        for e_idx in range(n_experts):
+                            j0 = int(ep[e_idx])
+                            j1 = nxt_map.get(j0)
+                            if j1 is None:
+                                continue
+                            dc_s = float(c_mat[e_idx, j1] - c_mat[e_idx, j0])
+                            if dc_s > rem_r + 1e-6 or dc_s <= 1e-9:
+                                continue
+                            do_s = float(o_mat[e_idx, j0] - o_mat[e_idx, j1])
+                            if do_s > 1e-18:
+                                cand = (do_s / dc_s, 1, u.uid, u_i, e_idx, j1, dc_s)
+                                if best_step is None or cand[0] > best_step[0]:
+                                    best_step = cand
+                    if best_step is None:
+                        break
+                    _, is_ex_s, _, idx_s, e_s, j1_s, dc_s = best_step
+                    if is_ex_s == 0:
+                        d_picks[idx_s] = j1_s
+                    else:
+                        e_picks[idx_s][e_s] = j1_s
+                    cur_b += dc_s
+                    rem_r = target_solve_bytes - cur_b
+                    if rem_r <= 1e-6:
+                        break
+                return cur_b
+
+            for _ in range(12):
+                rem_now = target_solve_bytes - cur_bytes
+                up_cands: list[tuple[float, float, float, int, int, int, int]] = []
                 for d_i in range(len(dense_units)):
                     j0 = d_picks[d_i]
-                    if j0 <= 0:
-                        continue
-                    freed_d = float(dense_costs[d_i][j0] - dense_costs[d_i][j0 - 1])
-                    loss_d = float(dense_objs[d_i][j0 - 1] - dense_objs[d_i][j0])
-                    if freed_d <= 1e-9:
-                        continue
-                    avail = rem_now + freed_d
-                    cost_sum = 0.0
-                    gain_sum = 0.0
-                    chosen_ups: list[tuple[int, int, int]] = []
-                    for _, dc_e, do_e, _, u_i, e_idx, j1_e in ex_ups:
-                        if cost_sum + dc_e <= avail + 1e-6:
-                            chosen_ups.append((u_i, e_idx, j1_e))
-                            cost_sum += dc_e
-                            gain_sum += do_e
-                    if gain_sum > loss_d + 1e-15:
-                        net_g = gain_sum - loss_d
-                        if best_swap is None or net_g > best_swap[0] + 1e-15:
-                            best_swap = (net_g, "dense_down_vs_ex_up", (d_i, j0 - 1, freed_d, chosen_ups, cost_sum))
+                    if j0 + 1 < len(dense_costs[d_i]):
+                        dc_u = float(dense_costs[d_i][j0 + 1] - dense_costs[d_i][j0])
+                        do_u = float(dense_objs[d_i][j0] - dense_objs[d_i][j0 + 1])
+                        if dc_u > 1e-9 and do_u > 1e-18:
+                            up_cands.append((do_u / dc_u, dc_u, do_u, 0, d_i, -1, j0 + 1))
+                for u_i in range(len(expert_units)):
+                    nxt_map = next_in_sub[u_i]
+                    ep = e_picks[u_i]
+                    o_mat = exp_objs[u_i]
+                    c_mat = exp_costs[u_i]
+                    u_best: list[tuple[float, float, float, int, int, int, int]] = []
+                    for e_idx in range(n_experts):
+                        j0 = int(ep[e_idx])
+                        j1 = nxt_map.get(j0)
+                        if j1 is None:
+                            continue
+                        dc_u = float(c_mat[e_idx, j1] - c_mat[e_idx, j0])
+                        do_u = float(o_mat[e_idx, j0] - o_mat[e_idx, j1])
+                        if dc_u > 1e-9 and do_u > 1e-18:
+                            u_best.append((do_u / dc_u, dc_u, do_u, 1, u_i, e_idx, j1))
+                    if u_best:
+                        u_best.sort(key=lambda t: (-t[0], t[5]))
+                        up_cands.extend(u_best[:2])
+                up_cands.sort(key=lambda t: (-t[0], t[3], t[4], t[5]))
+                top_ups = up_cands[:12]
 
-            if best_swap is None:
-                break
-            _, kind_s, payload_s = best_swap
-            if kind_s == "up_only":
-                is_ex_u, idx_u, e_u, j1_u, dc_u = payload_s
-                if is_ex_u == 0:
-                    d_picks[idx_u] = j1_u
+                ex_downs: list[tuple[float, float, float, int, int, int]] = []
+                for u_i in range(len(expert_units)):
+                    prv_map = prev_in_sub[u_i]
+                    ep = e_picks[u_i]
+                    o_mat = exp_objs[u_i]
+                    c_mat = exp_costs[u_i]
+                    u_dn: list[tuple[float, float, float, int, int, int]] = []
+                    for e_idx in range(n_experts):
+                        ew0 = int(ep[e_idx])
+                        ew1 = prv_map.get(ew0)
+                        if ew1 is None:
+                            continue
+                        freed = float(c_mat[e_idx, ew0] - c_mat[e_idx, ew1])
+                        loss = float(o_mat[e_idx, ew1] - o_mat[e_idx, ew0])
+                        if freed > 1e-9:
+                            u_dn.append((loss / freed, freed, loss, u_i, e_idx, ew1))
+                    if u_dn:
+                        u_dn.sort(key=lambda t: (t[0], t[4]))
+                        ex_downs.extend(u_dn[:8])
+                ex_downs.sort(key=lambda t: (t[0], t[3], t[4]))
+
+                best_swap: tuple[float, str, Any] | None = None
+
+                for _, dc_u, do_u, is_ex_u, idx_u, e_u, j1_u in top_ups:
+                    need_b = dc_u - rem_now
+                    if need_b <= 1e-6:
+                        if best_swap is None or do_u > best_swap[0]:
+                            best_swap = (do_u, "up_only", (is_ex_u, idx_u, e_u, j1_u, dc_u))
+                        continue
+                    freed_sum = 0.0
+                    loss_sum = 0.0
+                    chosen_downs: list[tuple[int, int, int]] = []
+                    for _, freed, loss, u_i, e_idx, ew1 in ex_downs:
+                        if is_ex_u == 1 and u_i == idx_u and e_idx == e_u:
+                            continue
+                        if loss_sum + loss >= do_u - 1e-15:
+                            break
+                        chosen_downs.append((u_i, e_idx, ew1))
+                        freed_sum += freed
+                        loss_sum += loss
+                        if freed_sum >= need_b - 1e-6:
+                            break
+                    if freed_sum >= need_b - 1e-6 and loss_sum < do_u - 1e-15:
+                        net_g = do_u - loss_sum
+                        if best_swap is None or net_g > best_swap[0] + 1e-15:
+                            best_swap = (net_g, "up_vs_ex_down", (is_ex_u, idx_u, e_u, j1_u, dc_u, chosen_downs, freed_sum))
+
+                if dense_units and up_cands:
+                    ex_ups = [t for t in up_cands if t[3] == 1]
+                    for d_i in range(len(dense_units)):
+                        j0 = d_picks[d_i]
+                        if j0 <= 0:
+                            continue
+                        freed_d = float(dense_costs[d_i][j0] - dense_costs[d_i][j0 - 1])
+                        loss_d = float(dense_objs[d_i][j0 - 1] - dense_objs[d_i][j0])
+                        if freed_d <= 1e-9:
+                            continue
+                        avail = rem_now + freed_d
+                        cost_sum = 0.0
+                        gain_sum = 0.0
+                        chosen_ups: list[tuple[int, int, int]] = []
+                        for _, dc_e, do_e, _, u_i, e_idx, j1_e in ex_ups:
+                            if cost_sum + dc_e <= avail + 1e-6:
+                                chosen_ups.append((u_i, e_idx, j1_e))
+                                cost_sum += dc_e
+                                gain_sum += do_e
+                        if gain_sum > loss_d + 1e-15:
+                            net_g = gain_sum - loss_d
+                            if best_swap is None or net_g > best_swap[0] + 1e-15:
+                                best_swap = (net_g, "dense_down_vs_ex_up", (d_i, j0 - 1, freed_d, chosen_ups, cost_sum))
+
+                if best_swap is None:
+                    break
+                _, kind_s, payload_s = best_swap
+                if kind_s == "up_only":
+                    is_ex_u, idx_u, e_u, j1_u, dc_u = payload_s
+                    if is_ex_u == 0:
+                        d_picks[idx_u] = j1_u
+                    else:
+                        e_picks[idx_u][e_u] = j1_u
+                    cur_bytes += dc_u
+                elif kind_s == "up_vs_ex_down":
+                    is_ex_u, idx_u, e_u, j1_u, dc_u, chosen_downs, freed_sum = payload_s
+                    if is_ex_u == 0:
+                        d_picks[idx_u] = j1_u
+                    else:
+                        e_picks[idx_u][e_u] = j1_u
+                    for u_i, e_idx, ew1 in chosen_downs:
+                        e_picks[u_i][e_idx] = ew1
+                    cur_bytes = cur_bytes + dc_u - freed_sum
                 else:
-                    e_picks[idx_u][e_u] = j1_u
-                cur_bytes += dc_u
-            elif kind_s == "up_vs_ex_down":
-                is_ex_u, idx_u, e_u, j1_u, dc_u, chosen_downs, freed_sum = payload_s
-                if is_ex_u == 0:
-                    d_picks[idx_u] = j1_u
-                else:
-                    e_picks[idx_u][e_u] = j1_u
-                for u_i, e_idx, ew1 in chosen_downs:
-                    e_picks[u_i][e_idx] = ew1
-                cur_bytes = cur_bytes + dc_u - freed_sum
-            else:
-                d_i, j1_d, freed_d, chosen_ups, cost_sum = payload_s
-                d_picks[d_i] = j1_d
-                for u_i, e_idx, j1_e in chosen_ups:
-                    e_picks[u_i][e_idx] = j1_e
-                cur_bytes = cur_bytes - freed_d + cost_sum
-            cur_bytes = _refill_residual(cur_bytes)
+                    d_i, j1_d, freed_d, chosen_ups, cost_sum = payload_s
+                    d_picks[d_i] = j1_d
+                    for u_i, e_idx, j1_e in chosen_ups:
+                        e_picks[u_i][e_idx] = j1_e
+                    cur_bytes = cur_bytes - freed_d + cost_sum
+                cur_bytes = _refill_residual(cur_bytes)
 
     dense_pos = {u.uid: int(d_picks[i]) for i, u in enumerate(dense_units)}
     expert_widths: dict[str, list[str]] = {}
@@ -1075,19 +1476,33 @@ def solve_global_per_expert(
             for u_i in range(len(expert_units))
         )
         e_dual_capped = 0.0
-        for u_i in range(len(expert_units)):
-            ss = all_subsets[u_i]
-            if len(ss) == 1:
-                sub_idx = np.asarray(ss[0], dtype=np.int64)
-                e_dual_capped += float((exp_objs[u_i][:, sub_idx] + lam_eval * exp_costs[u_i][:, sub_idx]).min(axis=1).sum())
-            else:
-                _, picks_cap = _best_subset_for_unit(exp_objs[u_i], exp_costs[u_i], lam_eval, ss, all_sub_arrs[u_i])
-                e_dual_capped += float(
-                    (exp_objs[u_i][rows_arr, picks_cap] + lam_eval * exp_costs[u_i][rows_arr, picks_cap]).sum()
-                )
+        if layer_cap > 0:
+            for lo_m, lc_m, k_c, tbl in zip(layer_objs, layer_costs, layer_caps, layer_tables):
+                _, _, v_cap = _best_subset_for_layer(lo_m + lam_eval * lc_m, k_c, tbl)
+                e_dual_capped += v_cap
+        else:
+            for u_i in range(len(expert_units)):
+                ss = all_subsets[u_i]
+                if len(ss) == 1:
+                    sub_idx = np.asarray(ss[0], dtype=np.int64)
+                    e_dual_capped += float((exp_objs[u_i][:, sub_idx] + lam_eval * exp_costs[u_i][:, sub_idx]).min(axis=1).sum())
+                else:
+                    _, picks_cap = _best_subset_for_unit(exp_objs[u_i], exp_costs[u_i], lam_eval, ss, all_sub_arrs[u_i])
+                    e_dual_capped += float(
+                        (exp_objs[u_i][rows_arr, picks_cap] + lam_eval * exp_costs[u_i][rows_arr, picks_cap]).sum()
+                    )
         budget_ref = max(float(target_solve_bytes), float(used_bytes))
         lagrange_uncapped_lb = float(d_dual + e_dual_uncapped - lam_eval * budget_ref)
         lagrange_capped_lb = float(d_dual + e_dual_capped - lam_eval * budget_ref)
+
+    expert_codes_by_layer = verify_expert_codes_per_layer(
+        expert_widths, layer_cap, expert_units=expert_units,
+    )
+    expert_codes_by_layer = {
+        l: sorted(cs, key=lambda w: float(w_bits[w]))
+        for l, cs in sorted(expert_codes_by_layer.items())
+    }
+    expert_codes_per_layer_max = max((len(cs) for cs in expert_codes_by_layer.values()), default=0)
 
     denom_obj = max(abs(float(total_obj)), 1e-18)
     solver_regret_pct = 100.0 * max(0.0, float(total_obj) - lagrange_capped_lb) / denom_obj
@@ -1105,4 +1520,7 @@ def solve_global_per_expert(
         "lagrange_uncapped_lower_bound": lagrange_uncapped_lb,
         "solver_regret_pct": solver_regret_pct,
         "cap_regret_pct": cap_regret_pct,
+        "max_expert_codes_per_layer": layer_cap,
+        "expert_codes_per_layer_max": expert_codes_per_layer_max,
+        "expert_codes_by_layer": expert_codes_by_layer,
     }
