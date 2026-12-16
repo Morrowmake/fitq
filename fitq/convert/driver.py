@@ -131,6 +131,7 @@ from fitq.convert.assembly import (
     cleanup_auto_shm_streams,
     encode_tables,
     estimate_planned_fitq_bytes,
+    persist_active_shm_streams_to_disk,
     preflight_disk_advisory,
     prune_internal_hout_file,
     resolve_auto_stream_roots,
@@ -735,12 +736,22 @@ def main(argv=None):
             streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype, valid_mask=base_vm)
         if auto_shm_dir is not None and not a.worker:
             from fitq.convert.runtime.ux import register_shm_cleanup_path
-            def _clean_auto_shm(_d=auto_shm_dir):
-                cleanup_auto_shm_streams(
-                    _d, streams, keep=bool(a.budget_min is not None and state.get("phase") not in WORKER_EXIT_PHASES)
-                )
-            atexit.register(_clean_auto_shm)
-            register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda _d=auto_shm_dir: cleanup_auto_shm_streams(_d, streams, keep=False))
+            _shm_cleaned = [False]
+
+            def _teardown_auto_shm(*, allow_budget_keep: bool, _d=auto_shm_dir) -> None:
+                if _shm_cleaned[0]:
+                    return
+                if allow_budget_keep and a.budget_min is not None and state.get("phase") not in WORKER_EXIT_PHASES:
+                    return
+                _shm_cleaned[0] = True
+                if not a.record_to:
+                    persist_active_shm_streams_to_disk(
+                        _d, streams, tdir, state_path=state_p, exit_phases=WORKER_EXIT_PHASES,
+                    )
+                cleanup_auto_shm_streams(_d, streams, keep=False)
+
+            atexit.register(lambda: _teardown_auto_shm(allow_budget_keep=True))
+            register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False))
         if a.mode == "streamed" and state["next"] > 0:
             if need_trunk:
                 # Resuming inside decoder applications (including looped passes past max(todo))
@@ -1389,7 +1400,7 @@ def main(argv=None):
     if auto_shm_dir is not None and not a.worker:
         _shm_cm = shm_signal_guard(
             (auto_shm_dir,),
-            cleanup_cb=lambda _d=auto_shm_dir: cleanup_auto_shm_streams(_d, streams, keep=False),
+            cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False),
         )
         _shm_cm.__enter__()
         atexit.register(_shm_cm.__exit__, None, None, None)

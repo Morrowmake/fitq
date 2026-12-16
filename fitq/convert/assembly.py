@@ -78,7 +78,10 @@ def resolve_auto_stream_roots(
         have = json.loads(rec.read_text())
         r0, r1 = Path(have["h0"]), Path(have["h1"])
         auto_dir = r0 if (r0 == r1 and r0.name.startswith(SHM_STREAMS_PREFIX)) else None
-        return {0: r0, 1: r1}, auto_dir
+        if auto_dir is not None and not auto_dir.is_dir() and not resumed:
+            rec.unlink(missing_ok=True)
+        else:
+            return {0: r0, 1: r1}, auto_dir
     disk_dir = Path(tdir) / "streams"
     if disk_dir.is_dir() and any(disk_dir.glob("*.h[01].bin")):
         return stream_roots(None, tdir), None
@@ -110,6 +113,71 @@ def resolve_auto_stream_roots(
         f"(/dev/shm free {shm_free / (1 << 30):.1f} GiB)"
     )
     return {0: shm_dir, 1: shm_dir}, shm_dir
+
+
+def persist_active_shm_streams_to_disk(
+    shm_dir: Path | None,
+    streams: dict | None,
+    tdir: Path,
+    *,
+    state_path: Path,
+    exit_phases: set[str] | frozenset[str] | tuple[str, ...],
+) -> bool:
+    """Before unlinking ``/dev/shm/fitq-streams-*`` on interrupt/exit, copy the committed active parity stream(s)
+    back to ``<tdir>/streams/`` and atomically update ``placement.json`` so crash-resume stays 100% intact.
+
+    When the run has not committed layer 0 yet (``next == 0``) or has already finished trunk/ends
+    (``phase in exit_phases``), removes any stale ``placement.json`` pointing to the unlinked shm dir instead.
+    """
+    if shm_dir is None:
+        return False
+    from fitq.convert.runtime.workers import PLACEMENT
+
+    disk_dir = Path(tdir) / "streams"
+    rec_p = disk_dir / PLACEMENT
+    disk_next, disk_par, disk_phase = 0, 0, None
+    try:
+        if state_path.is_file():
+            doc = json.loads(state_path.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                disk_next = int(doc.get("next", 0))
+                disk_par = int(doc.get("parity", 0))
+                disk_phase = doc.get("phase")
+    except (OSError, ValueError, TypeError):
+        disk_next = 0
+
+    need_persist = bool(disk_next > 0 and disk_phase not in exit_phases and streams)
+    if not need_persist:
+        try:
+            if rec_p.is_file():
+                have = json.loads(rec_p.read_text(encoding="utf-8"))
+                if Path(have.get("h0", "")) == Path(shm_dir) or Path(have.get("h1", "")) == Path(shm_dir):
+                    rec_p.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            pass
+        return False
+
+    disk_dir.mkdir(parents=True, exist_ok=True)
+    copied = 0
+    for st_obj in list(streams.values()):
+        try:
+            src = st_obj.path(disk_par)
+            if not (src.is_file() and src.stat().st_size == st_obj.nbytes):
+                continue
+            dst = disk_dir / src.name
+            tmp = disk_dir / f".{src.name}.{os.getpid()}.tmp"
+            shutil.copyfile(src, tmp)
+            os.replace(tmp, dst)
+            copied += 1
+        except OSError:
+            continue
+    if copied > 0:
+        from fitq.convert.runtime.atomic import atomic_write_json
+
+        resolved = str(disk_dir.resolve())
+        atomic_write_json(rec_p, {"h0": resolved, "h1": resolved})
+        return True
+    return False
 
 
 def cleanup_auto_shm_streams(shm_dir: Path | None, streams: dict | None = None, *, keep: bool = False) -> None:

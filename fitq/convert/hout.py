@@ -1462,15 +1462,38 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         lay.clear()
         del src, gin, gout
         free()
+        cur_chunk = int(st["chunk"])
+        finished_layers = (
+            list(seq_rev)
+            + (list(range(min_bwd_layer)) if (c <= min_bwd_layer and min_bwd_layer > 0 and (is_seg or was_last)) else [])
+        )
+        need_per_layer_unlink = bool(not is_seg and cur_chunk > 0 and first_app)
         nxt = _next_hout_step(
-            HoutPhase.BWD, cur_next=top, gpar=st["gpar"], chunk=st["chunk"],
+            HoutPhase.BWD, cur_next=top, gpar=st["gpar"], chunk=cur_chunk,
             A=L if is_seg else A, nchunks=nchunks, mtp=mtp, seg_start=c if is_seg else None,
             ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"], min_bwd_layer=min_bwd_layer,
         )
         tag_c = "" if is_seg else ctag()
-        if not is_seg and nxt.get("phase") == "fwd":
+        if not is_seg and (nxt.get("phase") == "fwd" or need_per_layer_unlink):
             _drain_saves(0)
         done_step("bwd", ts, **nxt)
+        if need_per_layer_unlink:
+            unlinked_carry = False
+            for l_done in finished_layers:
+                old_k = f"c{cur_chunk - 1}_k0_{names[l_done]}"
+                if old_k not in st["carry"]:
+                    continue
+                if was_last:
+                    new_ok = (names[l_done] in st["files"]) and (out / names[l_done]).is_file()
+                else:
+                    new_k = f"c{cur_chunk}_k0_{names[l_done]}"
+                    new_ok = (new_k in st["carry"]) and (work / "carry" / new_k).is_file()
+                if new_ok:
+                    (work / "carry" / old_k).unlink(missing_ok=True)
+                    st["carry"].pop(old_k, None)
+                    unlinked_carry = True
+            if unlinked_carry:
+                _atomic_json(st_p, st)
         if later:
             loop_drop(seq_rev[0], min(later))
         if c:

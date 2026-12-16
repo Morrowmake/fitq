@@ -171,7 +171,12 @@ def read_safetensors_headers(model_dir: Path) -> dict[str, dict]:
             if len(raw_len) < 8:
                 raise AutoMapError(f"{fp}: truncated safetensors header")
             hdr_len = struct.unpack("<Q", raw_len)[0]
-            hdr = json.loads(f.read(hdr_len).decode("utf-8"))
+            if hdr_len > (256 << 20):
+                raise AutoMapError(f"{fp}: safetensors header length {hdr_len} exceeds 256 MiB limit")
+            raw_hdr = f.read(hdr_len)
+            if len(raw_hdr) < hdr_len:
+                raise AutoMapError(f"{fp}: truncated safetensors header ({len(raw_hdr)} < {hdr_len} bytes)")
+            hdr = json.loads(raw_hdr.decode("utf-8"))
         for k, meta in hdr.items():
             if k == "__metadata__":
                 continue

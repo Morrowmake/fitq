@@ -10,6 +10,9 @@ identity (config / index sha256) for the file signature.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
+from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -26,12 +29,42 @@ _NP = {"BF16": np.uint16, "F16": np.float16, "F32": np.float32, "F64": np.float6
 TORCH_DTYPE = {"BF16": torch.bfloat16, "F16": torch.float16, "F32": torch.float32, "F64": torch.float64,
                "I64": torch.int64, "I32": torch.int32, "I16": torch.int16, "I8": torch.int8, "U8": torch.uint8,
                "BOOL": torch.bool}
+_DEFAULT_MAX_OPEN_SHARDS = 8
+_MAX_SAFETENSORS_HEADER_BYTES = 256 << 20   # 256 MiB sanity cap against corrupt length prefixes
+
+
+def _resolve_max_open_shards(max_open_shards: int | None) -> int:
+    if max_open_shards is not None:
+        return max(1, int(max_open_shards))
+    raw = os.environ.get("FITQ_CKPT_MAX_OPEN_SHARDS", "").strip()
+    if raw:
+        try:
+            return max(1, int(raw))
+        except ValueError:
+            pass
+    return _DEFAULT_MAX_OPEN_SHARDS
+
+
+@dataclass
+class _ShardHandle:
+    fn: str
+    fd: int
+    in_use: int = 0
+    closed: bool = False
 
 
 def read_header(f) -> dict:
     with open(f, "rb") as fh:
-        n = struct.unpack("<Q", fh.read(8))[0]
-        h = json.loads(fh.read(n))
+        raw_len = fh.read(8)
+        if len(raw_len) < 8:
+            raise ValueError(f"{f}: truncated safetensors header length")
+        n = struct.unpack("<Q", raw_len)[0]
+        if n > _MAX_SAFETENSORS_HEADER_BYTES:
+            raise ValueError(f"{f}: safetensors header length {n} exceeds limit {_MAX_SAFETENSORS_HEADER_BYTES}")
+        raw_hdr = fh.read(n)
+        if len(raw_hdr) < n:
+            raise ValueError(f"{f}: truncated safetensors header ({len(raw_hdr)} < {n} bytes)")
+        h = json.loads(raw_hdr)
     h.pop("__metadata__", None)
     for v in h.values():
         v["base"] = 8 + n
@@ -46,10 +79,28 @@ def _fadvise_dontneed_fd(fd: int) -> None:
             pass
 
 
-class Checkpoint:
-    """Tensor access by name over the safetensors shards of a model directory (index file or plain shards)."""
+def _pread_all(fd: int, mv: memoryview, offset: int, fn: Path, name: str) -> None:
+    """Read the full ``memoryview`` from ``fd`` starting at ``offset`` without mutating the file cursor."""
+    got = 0
+    want = len(mv)
+    has_preadv = hasattr(os, "preadv")
+    while got < want:
+        if has_preadv:
+            k = os.preadv(fd, [mv[got:]], offset + got)
+        else:
+            chunk = os.pread(fd, want - got, offset + got)
+            k = len(chunk)
+            if k > 0:
+                mv[got : got + k] = chunk
+        if k <= 0:
+            raise OSError(f"{fn}: short read of tensor {name} at file byte {offset + got}")
+        got += k
 
-    def __init__(self, path):
+
+class Checkpoint:
+    """Lazy tensor access over safetensors shards with a bounded LRU shard-handle and header cache."""
+
+    def __init__(self, path, *, max_open_shards: int | None = None, max_cached_headers: int | None = None):
         raw_path = Path(path)
         if raw_path.is_file() and raw_path.suffix == ".safetensors":
             self.path = raw_path.parent
@@ -66,7 +117,15 @@ class Checkpoint:
                         self.map[k] = f.name
         if not self.map:
             raise FileNotFoundError(f"{raw_path}: no safetensors tensors found")
-        self._headers: dict[str, dict] = {}
+        self.max_open_shards: int = _resolve_max_open_shards(max_open_shards)
+        self.max_cached_headers: int = (
+            max(32, self.max_open_shards * 4) if max_cached_headers is None else max(1, int(max_cached_headers))
+        )
+        self._headers: OrderedDict[str, dict] = OrderedDict()
+        self._fd_lru: OrderedDict[str, _ShardHandle] = OrderedDict()
+        self._opening: int = 0
+        self._peak_open_shards: int = 0
+        self._total_shard_opens: int = 0
         self._lock = threading.Lock()
         self.drop_read_cache: bool = False
         from fitq.format.blockfp import discover_sources, quant_groups
@@ -91,7 +150,7 @@ class Checkpoint:
         if has_qcfg:
             hdrs = {}
             for fn in sorted(set(self.map.values())):
-                for k, v in self._header(fn).items():
+                for k, v in read_header(self.path / fn).items():
                     if self.map.get(k) == fn:
                         hdrs[k] = dict(v, file=str(self.path / fn))
             self.blocks, comp = discover_sources(hdrs, self.path)
@@ -99,9 +158,157 @@ class Checkpoint:
 
     def _header(self, fn: str) -> dict:
         with self._lock:
-            if fn not in self._headers:
-                self._headers[fn] = read_header(self.path / fn)
-        return self._headers[fn]
+            hit = self._headers.get(fn)
+            if hit is not None:
+                self._headers.move_to_end(fn)
+                return hit
+        parsed = read_header(self.path / fn)
+        with self._lock:
+            self._headers[fn] = parsed
+            self._headers.move_to_end(fn)
+            while len(self._headers) > self.max_cached_headers:
+                self._headers.popitem(last=False)
+        return parsed
+
+    def _close_handle(self, h: _ShardHandle) -> None:
+        if h.closed:
+            return
+        h.closed = True
+        if bool(getattr(self, "drop_read_cache", False)):
+            _fadvise_dontneed_fd(h.fd)
+        try:
+            os.close(h.fd)
+        except OSError:
+            pass
+
+    def _pop_evictable_locked(self, target_len: int) -> list[_ShardHandle]:
+        evicted: list[_ShardHandle] = []
+        if len(self._fd_lru) <= target_len:
+            return evicted
+        for k in list(self._fd_lru.keys()):
+            if len(self._fd_lru) <= target_len:
+                break
+            h = self._fd_lru[k]
+            if h.in_use == 0:
+                del self._fd_lru[k]
+                evicted.append(h)
+        return evicted
+
+    @contextmanager
+    def _borrow_fd(self, fn: str):
+        """Borrow a read-only shard FD from the bounded LRU cache (thread-safe across concurrent reads)."""
+        to_close: list[_ShardHandle] = []
+        h: _ShardHandle | None = None
+        reserved_open = False
+        with self._lock:
+            existing = self._fd_lru.get(fn)
+            if existing is not None and not existing.closed:
+                self._fd_lru.move_to_end(fn)
+                existing.in_use += 1
+                h = existing
+            else:
+                target = max(0, self.max_open_shards - 1 - self._opening)
+                to_close = self._pop_evictable_locked(target)
+                self._opening += 1
+                reserved_open = True
+        for old in to_close:
+            self._close_handle(old)
+        if h is None:
+            fd: int | None = None
+            dup_fd: int | None = None
+            extra_close: list[_ShardHandle] = []
+            try:
+                fd = os.open(self.path / fn, os.O_RDONLY)
+                with self._lock:
+                    self._opening = max(0, self._opening - 1)
+                    reserved_open = False
+                    existing = self._fd_lru.get(fn)
+                    if existing is not None and not existing.closed:
+                        self._fd_lru.move_to_end(fn)
+                        existing.in_use += 1
+                        h = existing
+                        dup_fd = fd
+                    else:
+                        extra_close = self._pop_evictable_locked(max(0, self.max_open_shards - 1))
+                        h = _ShardHandle(fn=fn, fd=fd, in_use=1)
+                        self._fd_lru[fn] = h
+                        self._total_shard_opens += 1
+                        if len(self._fd_lru) > self._peak_open_shards:
+                            self._peak_open_shards = len(self._fd_lru)
+            finally:
+                if reserved_open:
+                    with self._lock:
+                        self._opening = max(0, self._opening - 1)
+                if dup_fd is not None:
+                    try:
+                        os.close(dup_fd)
+                    except OSError:
+                        pass
+                for old in extra_close:
+                    self._close_handle(old)
+        try:
+            yield h.fd
+        finally:
+            rel_close: list[_ShardHandle] = []
+            with self._lock:
+                h.in_use = max(0, h.in_use - 1)
+                if h.closed and h.in_use == 0:
+                    rel_close.append(h)
+                elif len(self._fd_lru) > self.max_open_shards:
+                    rel_close.extend(self._pop_evictable_locked(self.max_open_shards))
+            for old in rel_close:
+                self._close_handle(old)
+
+    @property
+    def open_shard_count(self) -> int:
+        """Number of currently open shard file descriptors in the LRU handle cache."""
+        with self._lock:
+            return len(self._fd_lru)
+
+    @property
+    def peak_open_shards(self) -> int:
+        """Peak concurrent shard file descriptors opened through the LRU handle cache."""
+        with self._lock:
+            return self._peak_open_shards
+
+    @property
+    def cached_header_count(self) -> int:
+        """Number of currently cached safetensors shard headers."""
+        with self._lock:
+            return len(self._headers)
+
+    def evict_shards(self) -> int:
+        """Close all idle cached shard file descriptors and return how many were released."""
+        with self._lock:
+            evicted = self._pop_evictable_locked(0)
+        for h in evicted:
+            self._close_handle(h)
+        return len(evicted)
+
+    def close(self) -> None:
+        """Release all cached shard file descriptors (in-flight handles close on release)."""
+        to_close: list[_ShardHandle] = []
+        with self._lock:
+            for h in self._fd_lru.values():
+                if h.in_use == 0:
+                    to_close.append(h)
+                else:
+                    h.closed = True
+            self._fd_lru.clear()
+        for h in to_close:
+            self._close_handle(h)
+
+    def __enter__(self) -> "Checkpoint":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def files(self) -> list[str]:
         """the weight files (shards), companions' included"""
@@ -148,11 +355,26 @@ class Checkpoint:
                          shape=tuple(h["shape"]))
 
     def get(self, name: str) -> torch.Tensor:
-        """Host copy in its torch dtype (as shipped); a block-scaled weight: its fp32 values (fitq.format.blockfp)."""
+        """Host copy in its torch dtype (as shipped) via bounded LRU pread; a block-scaled weight: its fp32 values."""
         if name in self.blocks:
             return torch.from_numpy(self.blocks[name].all_values())
+        h = self.info(name)
         dt = self.dtype(name)
-        t = torch.from_numpy(np.array(self.memmap(name)))
+        a, b = h["data_offsets"]
+        arr = np.empty(tuple(h["shape"]), dtype=_NP[dt])
+        flat = arr.reshape(-1).view(np.uint8)
+        if flat.nbytes != b - a:
+            raise ValueError(f"{name}: {b - a} bytes in the file, {flat.nbytes} for its dtype and shape")
+        if flat.nbytes > 0:
+            fn = self.map[name]
+            fp = self.path / fn
+            base_off = h["base"] + a
+            mv = memoryview(flat)
+            with self._borrow_fd(fn) as fd:
+                for s in range(0, flat.nbytes, self.PIECE):
+                    e = min(flat.nbytes, s + self.PIECE)
+                    _pread_all(fd, mv[s:e], base_off + s, fp, name)
+        t = torch.from_numpy(arr)
         return t.view(torch.bfloat16) if dt == "BF16" else t
 
     def mmap_tensor(self, name: str) -> torch.Tensor:
@@ -171,13 +393,14 @@ class Checkpoint:
 
     raw = get
 
-    PIECE = 64 << 20   # bytes per read call of get_many
+    PIECE = 64 << 20   # bytes per read call of get / get_many
 
     def get_many(self, names, pool) -> list[torch.Tensor]:
         """get() of every name (the same tensors, byte for byte): each tensor's byte range read in PIECE-byte pieces by
-        the threads of `pool` (os.preadv straight into the result array; the GIL is released while a piece is read),
-        so a cold read keeps several requests in flight instead of one thread of page faults."""
-        out, jobs, fds = [], [], {}
+        the threads of `pool` through the bounded LRU shard-handle cache (keeping open FDs strictly bounded even across
+        100+ shards)."""
+        out, jobs = [], []
+        touched_shards: set[str] = set()
         if any(n in self.blocks for n in names):   # block-scaled weights decoded across thread pool in parallel
             plain = [n for n in names if n not in self.blocks]
             blks = [n for n in names if n in self.blocks]
@@ -190,36 +413,34 @@ class Checkpoint:
         try:
             for n in names:
                 h = self.info(n)
+                dt = self.dtype(n)
                 a, b = h["data_offsets"]
-                arr = np.empty(tuple(h["shape"]), dtype=_NP[self.dtype(n)])
+                arr = np.empty(tuple(h["shape"]), dtype=_NP[dt])
                 flat = arr.reshape(-1).view(np.uint8)
                 if flat.nbytes != b - a:
                     raise ValueError(f"{n}: {b - a} bytes in the file, {flat.nbytes} for its dtype and shape")
-                fn = self.path / self.map[n]
-                if fn not in fds:
-                    fds[fn] = os.open(fn, os.O_RDONLY)
-                jobs += [(fds[fn], flat, s, min(b - a, s + self.PIECE), h["base"] + a, fn, n)
-                         for s in range(0, b - a, self.PIECE)]
-                out.append((n, arr))
+                fn = self.map[n]
+                if flat.nbytes > 0:
+                    touched_shards.add(fn)
+                    jobs += [(fn, flat, s, min(b - a, s + self.PIECE), h["base"] + a, n)
+                             for s in range(0, b - a, self.PIECE)]
+                out.append((n, dt, arr))
+            # Process pieces grouped by shard + offset for sequential I/O and minimal LRU churn
+            jobs.sort(key=lambda j: (j[0], j[4] + j[2]))
 
             def piece(j):
-                fd, flat, s, e, off, fn, n = j
-                mv, got = memoryview(flat[s:e]), 0
-                while got < e - s:
-                    k = os.preadv(fd, [mv[got:]], off + s + got)
-                    if k <= 0:
-                        raise OSError(f"{fn}: short read of tensor {n} at file byte {off + s + got}")
-                    got += k
+                fn, flat, s, e, off, n = j
+                mv = memoryview(flat[s:e])
+                with self._borrow_fd(fn) as fd:
+                    _pread_all(fd, mv, off + s, self.path / fn, n)
 
             list(pool.map(piece, jobs)) if pool is not None else list(map(piece, jobs))
         finally:
-            drop_rc = bool(getattr(self, "drop_read_cache", False))
-            for fd in fds.values():
-                if drop_rc:
-                    _fadvise_dontneed_fd(fd)
-                os.close(fd)
-        return [torch.from_numpy(arr).view(torch.bfloat16) if self.dtype(n) == "BF16" else torch.from_numpy(arr)
-                for n, arr in out]
+            if bool(getattr(self, "drop_read_cache", False)) and touched_shards:
+                self.evict_shards()
+                self.drop_page_cache(sorted(touched_shards))
+        return [torch.from_numpy(arr).view(torch.bfloat16) if dt == "BF16" else torch.from_numpy(arr)
+                for _n, dt, arr in out]
 
     def drop_page_cache(self, files: list[str] | None = None) -> None:
         """Best-effort ``POSIX_FADV_DONTNEED`` hint across safetensors shards so read-once weights don't bloat page cache."""
@@ -301,6 +522,8 @@ class Checkpoint:
                             break
                         h.update(mv[:nread])
                     digest = h.hexdigest()
+                if bool(getattr(self, "drop_read_cache", False)):
+                    _fadvise_dontneed_fd(fh.fileno())
             return fn, {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": digest}
 
         if todo:

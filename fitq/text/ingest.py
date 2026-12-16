@@ -68,19 +68,15 @@ from fitq.text.schema import (
 )
 
 
-@dataclass(frozen=True)
-class StructuredDoc:
-    """Single document loaded for evaluation with optional chat turns, tools, and domain tags."""
-
-    category: str
-    messages: list[dict[str, Any]] | None
-    text: str
-    tools: list[dict[str, Any]] | None = None
-    sub_domain: str | None = None
-    sub_lang: str | None = None
-    reasoning_effort: str | None = None
-    preserve_thinking: bool | None = None
-    enable_thinking: bool | None = None
+from fitq.text.stream import (
+    StructuredDoc,
+    extract_thinking_controls as _extract_thinking_controls,
+    iter_hf_structured as _stream_iter_hf_structured,
+    iter_jsonl_structured as _stream_iter_jsonl_structured,
+    iter_plan_structured_documents as _stream_iter_plan_structured_documents,
+    iter_txt_file as _stream_iter_txt_file,
+    open_text_auto as _open_text_auto,
+)
 
 INGEST_FORMAT = "fitq-calib-ingest/1"
 TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
@@ -111,13 +107,6 @@ def _text_file_kind(path: Path) -> str | None:
     if name.endswith(".txt") or name.endswith(".txt.gz"):
         return "txt"
     return None
-
-
-def _open_text_auto(path: Path, *, errors: str | None = None):
-    """Open plain UTF-8 or gzip-compressed text files transparently."""
-    if path.name.lower().endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", errors=errors or "strict")
-    return open(path, "r", encoding="utf-8", errors=errors or "strict")
 _LOCAL_FILE_EXTS = frozenset({
     ".jsonl", ".txt", ".json", ".csv", ".tsv", ".parquet", ".pt", ".pth", ".bin",
     ".gz", ".bz2", ".xz", ".tar", ".zip", ".md", ".yaml", ".yml",
@@ -368,18 +357,6 @@ def _render_chat_messages(
     return "\n".join(lines)
 
 
-def _extract_thinking_controls(obj: dict) -> tuple[str | None, bool | None, bool | None]:
-    raw_re = obj.get("reasoning_effort")
-    re_val = str(raw_re).strip() if isinstance(raw_re, str) and raw_re.strip() else None
-    raw_pt = obj.get("preserve_thinking")
-    pt_val = bool(raw_pt) if isinstance(raw_pt, bool) else None
-    raw_et = obj.get("enable_thinking")
-    et_val = bool(raw_et) if isinstance(raw_et, bool) else None
-    if et_val is None and re_val is not None:
-        et_val = re_val.lower() not in ("off", "none", "disabled")
-    return re_val, pt_val, et_val
-
-
 def _render_record_text(obj: dict, tok: Any) -> str:
     """Extract plain text from a JSONL / Hugging Face record."""
     msgs, plain = _extract_record_chat_or_text(obj)
@@ -412,7 +389,7 @@ def _read_jsonl_file_meta(
     max_chars: int | None = None,
 ) -> list[tuple[str, str, str | None, str | None]]:
     out: list[tuple[str, str, str | None, str | None]] = []
-    for d in _read_jsonl_structured(path, default_cat, explicit_cat=explicit_cat, max_chars=max_chars):
+    for d in _iter_jsonl_structured(path, default_cat, explicit_cat=explicit_cat, max_chars=max_chars):
         txt = _render_structured_doc(d, tok)
         if txt.strip():
             out.append((d.category, txt, d.sub_domain, d.sub_lang))
@@ -452,26 +429,8 @@ def _read_jsonl_file(
 
 
 def _read_txt_file(path: Path, default_cat: str, *, max_chars: int | None = None) -> list[tuple[str, str]]:
-    """Read a plain or gzipped ``.txt`` file preserving continuous documents intact.
-
-    Splits only on explicit document-break markers (form feed ``\\f`` or ``<|endoftext|>``) when present;
-    never shatters a single continuous document on paragraph breaks (``\\n\\n``) so packing and evaluation
-    slice contiguous, unbroken in-order windows instead of shuffling isolated paragraphs.
-    """
-    if max_chars is not None and (path.name.lower().endswith(".gz") or path.stat().st_size > max_chars):
-        with _open_text_auto(path, errors="replace") as f:
-            raw = f.read(max_chars)
-    else:
-        with _open_text_auto(path) as f:
-            raw = f.read()
-    if not raw.strip():
-        return []
-    for sep in ("\f", "<|endoftext|>"):
-        if sep in raw:
-            chunks = [c.strip() for c in raw.split(sep) if c.strip()]
-            if chunks:
-                return [(default_cat, c) for c in chunks]
-    return [(default_cat, raw.strip())]
+    """Read a plain or gzipped ``.txt`` file preserving continuous documents intact."""
+    return list(_stream_iter_txt_file(path, default_cat, max_chars=max_chars))
 
 
 def _load_hf_dataset_meta(
@@ -484,7 +443,7 @@ def _load_hf_dataset_meta(
     max_chars: int | None = None,
 ) -> list[tuple[str, str, str | None, str | None]]:
     out: list[tuple[str, str, str | None, str | None]] = []
-    for d in _load_hf_structured(spec, default_cat, max_docs=max_docs, explicit_cat=explicit_cat, max_chars=max_chars):
+    for d in _iter_hf_structured(spec, default_cat, max_docs=max_docs, explicit_cat=explicit_cat, max_chars=max_chars):
         txt = _render_structured_doc(d, tok)
         if txt.strip():
             out.append((d.category, txt, d.sub_domain, d.sub_lang))
@@ -576,6 +535,19 @@ def _fingerprint_sources(specs: list[tuple[str | None, str]]) -> tuple[list[dict
     return src_meta, plan_items
 
 
+def _iter_jsonl_structured(
+    path: Path,
+    default_cat: str,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+):
+    """Lazily stream ``StructuredDoc`` records from a ``.jsonl`` or ``.jsonl.gz`` file."""
+    return _stream_iter_jsonl_structured(
+        path, default_cat, explicit_cat=explicit_cat, max_chars=max_chars, error_cls=IngestError,
+    )
+
+
 def _read_jsonl_structured(
     path: Path,
     default_cat: str,
@@ -584,36 +556,20 @@ def _read_jsonl_structured(
     max_chars: int | None = None,
 ) -> list[StructuredDoc]:
     """Read a JSONL/JSONL.GZ file into ``StructuredDoc`` items preserving optional ``sub_domain``/``sub_lang``."""
-    docs: list[StructuredDoc] = []
-    seen_chars = 0
-    with _open_text_auto(path) as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as e:
-                raise IngestError(f"{path}:{lineno}: invalid JSON ({e})") from None
-            if not isinstance(obj, dict):
-                raise IngestError(f"{path}:{lineno}: expected JSON object")
-            if explicit_cat:
-                cat = default_cat
-            else:
-                cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
-            sub_dom, sub_lang = extract_record_tags(obj)
-            msgs, plain = _extract_record_chat_or_text(obj)
-            if msgs is not None:
-                tools = _extract_record_tools(obj)
-                re_val, pt_val, et_val = _extract_thinking_controls(obj)
-                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val))
-                seen_chars += sum(_message_char_len(m) for m in msgs)
-            elif plain.strip():
-                docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
-                seen_chars += len(plain)
-            if max_chars is not None and seen_chars >= max_chars:
-                break
-    return docs
+    return list(_iter_jsonl_structured(path, default_cat, explicit_cat=explicit_cat, max_chars=max_chars))
+
+
+def _iter_hf_structured(
+    spec: str,
+    default_cat: str,
+    max_docs: int = 8192,
+    *,
+    explicit_cat: bool = False,
+    max_chars: int | None = None,
+):
+    return _stream_iter_hf_structured(
+        spec, default_cat, max_docs=max_docs, explicit_cat=explicit_cat, max_chars=max_chars, error_cls=IngestError,
+    )
 
 
 def _load_hf_structured(
@@ -624,50 +580,21 @@ def _load_hf_structured(
     explicit_cat: bool = False,
     max_chars: int | None = None,
 ) -> list[StructuredDoc]:
-    ds_name = spec[3:] if spec.startswith("hf:") else spec
-    try:
-        from datasets import load_dataset  # type: ignore
-    except ImportError as e:
-        raise IngestError(
-            f"HuggingFace dataset {ds_name!r} requires the 'datasets' package (pip install datasets)"
-        ) from e
-    parts = ds_name.split(":", 2)
-    name = parts[0]
-    subset = (parts[1] or None) if len(parts) >= 2 else None
-    split = (parts[2] or "train") if len(parts) == 3 else "train"
-    try:
-        ds = load_dataset(name, subset, split=split, streaming=True)
-    except Exception as e:
-        raise IngestError(f"failed to load HuggingFace dataset {ds_name!r}: {e}") from None
-    docs: list[StructuredDoc] = []
-    seen_chars = 0
-    for idx, row in enumerate(ds):
-        if idx >= max_docs:
-            break
-        if isinstance(row, dict):
-            if explicit_cat:
-                cat = default_cat
-            else:
-                cat = str(row.get("category") or row.get("kind") or default_cat).strip() or default_cat
-            sub_dom, sub_lang = extract_record_tags(row)
-            msgs, plain = _extract_record_chat_or_text(row)
-            if msgs is not None:
-                tools = _extract_record_tools(row)
-                re_val, pt_val, et_val = _extract_thinking_controls(row)
-                docs.append(StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val))
-                seen_chars += sum(_message_char_len(m) for m in msgs)
-            elif plain.strip():
-                docs.append(StructuredDoc(cat, None, plain, None, sub_dom, sub_lang))
-                seen_chars += len(plain)
-            if max_chars is not None and seen_chars >= max_chars:
-                break
-    if not docs:
-        raise IngestError(
-            f"HuggingFace dataset {ds_name!r} yielded 0 non-empty text records "
-            "(supported columns: text, content, code, messages, conversations, "
-            "prompt+completion/response/code, instruction+output, question+answer, problem+solution)"
-        )
-    return docs
+    return list(
+        _iter_hf_structured(spec, default_cat, max_docs=max_docs, explicit_cat=explicit_cat, max_chars=max_chars)
+    )
+
+
+def _iter_plan_structured_documents(
+    plan_items: list[tuple[str, str, Path | str, bool]],
+    *,
+    max_chars_per_source: int | None = None,
+    max_total_chars: int | None = None,
+):
+    """Lazily stream ``StructuredDoc`` items across all plan items without slurping multi-GB corpora into RAM."""
+    return _stream_iter_plan_structured_documents(
+        plan_items, max_chars_per_source=max_chars_per_source, max_total_chars=max_total_chars, error_cls=IngestError,
+    )
 
 
 def _load_plan_structured_documents(
@@ -676,15 +603,7 @@ def _load_plan_structured_documents(
     max_chars_per_source: int | None = None,
 ) -> list[StructuredDoc]:
     """Load all plan items preserving structured chat turns, optional tools, and sub_domain/sub_lang tags."""
-    docs: list[StructuredDoc] = []
-    for kind, cat, target, explicit in plan_items:
-        if kind == "jsonl":
-            docs.extend(_read_jsonl_structured(Path(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
-        elif kind == "txt":
-            for c, txt in _read_txt_file(Path(target), cat, max_chars=max_chars_per_source):
-                docs.append(StructuredDoc(c, None, txt))
-        elif kind == "hf_dataset":
-            docs.extend(_load_hf_structured(str(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source))
+    docs = list(_iter_plan_structured_documents(plan_items, max_chars_per_source=max_chars_per_source))
     if not docs:
         raise IngestError("text sources contained 0 non-empty documents")
     return docs
@@ -1448,22 +1367,25 @@ def ingest_calibration_text(
         max(want_extra, want_extra * 4) if (is_single_doc and want_extra > 0) else want_extra
     )
     cap_pack_total = (eff_max_base_rows + eff_max_extra_rows) if is_single_doc else want_total
-    # Bound raw text loaded per source (generous 16 chars/tok + 64 MiB floor) so multi-GB JSONL files never OOM host RAM
+    # Stream raw text lazily with bounded per-source + aggregate caps so multi-GB JSONL/JSONL.GZ files never OOM host RAM
     max_chars_src = max(64 << 20, cap_pack_total * int(seq_len) * 16)
-    sdocs = _load_plan_structured_documents(plan_items, max_chars_per_source=max_chars_src)
+    max_total_chars = max(256 << 20, max_chars_src * 2)
 
     by_cat: dict[str, list[str]] = {}
-    by_cat_docs: dict[str, list[StructuredDoc]] = {}
+    by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
     by_cat_sub_domains: dict[str, list[str | None]] = {}
     by_cat_sub_langs: dict[str, list[str | None]] = {}
-    rendered_all: list[str] = []
-    for d in sdocs:
+    calib_doc_hashes_set: set[str] = set()
+    for d in _iter_plan_structured_documents(
+        plan_items, max_chars_per_source=max_chars_src, max_total_chars=max_total_chars,
+    ):
+        if h := structured_doc_hash(d):
+            calib_doc_hashes_set.add(h)
         txt = _render_structured_doc(d, tok)
         if not txt.strip():
             continue
-        rendered_all.append(txt)
         by_cat.setdefault(d.category, []).append(txt)
-        by_cat_docs.setdefault(d.category, []).append(d)
+        by_cat_docs.setdefault(d.category, []).append(d if d.messages is not None else None)
         by_cat_sub_domains.setdefault(d.category, []).append(d.sub_domain)
         by_cat_sub_langs.setdefault(d.category, []).append(d.sub_lang)
     if not by_cat:
@@ -1624,22 +1546,22 @@ def ingest_calibration_text(
             # Deduplicate bundled default_calib against user's --text (exact + 100-char shingles + token rows)
             user_norms: set[str] = set()
             user_shingles: set[str] = set()
-            for txt in rendered_all:
-                nt = _norm_dedup_text(txt)
-                if nt:
-                    user_norms.add(nt)
-                    user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
+            for ts in by_cat.values():
+                for txt in ts:
+                    nt = _norm_dedup_text(txt)
+                    if nt:
+                        user_norms.add(nt)
+                        user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
             existing_row_keys = {tuple(r) for _, r, _, _, _, _, _ in selected_base}
             existing_row_keys.update(tuple(r) for _, r, _, _, _, _, _ in selected_extra_user)
 
             pad_row_cap = (eff_max_extra_rows - len(selected_extra_user)) if is_single_doc else extra_shortfall
             pad_max_chars = max(64 << 20, max(extra_shortfall, pad_row_cap) * int(seq_len) * 20)
-            raw_pad_docs = _read_jsonl_structured(pad_src, "general", max_chars=pad_max_chars)
             pad_by_cat: dict[str, list[str]] = {}
-            pad_by_cat_docs: dict[str, list[StructuredDoc]] = {}
+            pad_by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
             pad_by_cat_sd: dict[str, list[str | None]] = {}
             pad_by_cat_sl: dict[str, list[str | None]] = {}
-            for pd in raw_pad_docs:
+            for pd in _iter_jsonl_structured(pad_src, "general", max_chars=pad_max_chars):
                 p_txt = _render_structured_doc(pd, tok)
                 nt = _norm_dedup_text(p_txt)
                 if not nt or nt in user_norms:
@@ -1647,7 +1569,7 @@ def ingest_calibration_text(
                 if user_shingles and (_dedup_shingles(nt, k=100, stride=10) & user_shingles):
                     continue
                 pad_by_cat.setdefault(pd.category, []).append(p_txt)
-                pad_by_cat_docs.setdefault(pd.category, []).append(pd)
+                pad_by_cat_docs.setdefault(pd.category, []).append(pd if pd.messages is not None else None)
                 pad_by_cat_sd.setdefault(pd.category, []).append(pd.sub_domain)
                 pad_by_cat_sl.setdefault(pd.category, []).append(pd.sub_lang)
 
@@ -1832,7 +1754,7 @@ def ingest_calibration_text(
         out_path, long_rows_ids=long_rows_ids, long_row_lens=long_row_lens, long_row_cats=long_row_cats,
         long_row_sds=long_row_sds, long_seq_len=eff_long_seq_len, files_rec=files_rec, manifest=manifest,
     )
-    calib_doc_hashes = sorted({h for d in sdocs if (h := structured_doc_hash(d))})
+    calib_doc_hashes = sorted(calib_doc_hashes_set)
     if calib_doc_hashes:
         manifest["calib_doc_hashes"] = calib_doc_hashes
     atomic_write_json(man_path, manifest, indent=2, sort_keys=True, trailing_newline=True)

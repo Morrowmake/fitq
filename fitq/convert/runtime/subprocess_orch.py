@@ -197,9 +197,23 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def run_stage(modname: str, argv: list[str], *, extra_env: dict[str, str] | None = None) -> int:
-    """Execute a pipeline stage module in a clean subprocess (prevents CUDA init contamination across stages)."""
+    """Execute a pipeline stage module in a clean subprocess (forwards SIGINT/SIGTERM gracefully for crash-resume)."""
     cmd = [sys.executable, "-m", modname, *argv]
-    return int(subprocess.run(cmd, env=subprocess_env(extra_env)).returncode)
+    proc = subprocess.Popen(cmd, env=subprocess_env(extra_env))
+    try:
+        return int(proc.wait())
+    except BaseException as exc:
+        if proc.poll() is None:
+            sig = _sig.SIGINT if isinstance(exc, KeyboardInterrupt) else _sig.SIGTERM
+            try:
+                proc.send_signal(sig)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                terminate_procs([proc])
+        raise
 
 
 def spawn_stage(modname: str, argv: list[str], *, extra_env: dict[str, str] | None = None) -> subprocess.Popen:
