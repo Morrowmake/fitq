@@ -566,6 +566,11 @@ WIDTH_MSE_20: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
 WIDTH_ORDER_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
 _BITS_TO_WIDTH_STR_20: dict[float, str] = {b: w for w, b, _, _ in FITQ20_LADDER if w != "8"}
 _PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
+# Slowest FITQ 2.0-dev trellis codes excluded from routed experts under --preset fast unless overridden.
+FAST_PRESET_EXCLUDED_EXPERT_CODES_20: frozenset[str] = frozenset({"fq1p5", "fq2p5", "fq4p5"})
+_PEREXPERT_CAND_WIDTHS_20_FAST: tuple[str, ...] = tuple(
+    w for w in _PEREXPERT_CAND_WIDTHS_20 if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20
+)
 _SENS_WIDTH_ALIAS_20: dict[str, str] = {
     "0.5": "fq0p5", "fq0p5": "fq0p5",
     "0.75": "fq0p75", "fq0p75": "fq0p75",
@@ -1493,16 +1498,30 @@ def generate(
 
         solver_name = "uniform_bits"
     else:
+        fast_exclude_slow_experts = bool(
+            is_20 and is_moe and str(quality).strip().lower() == "fast" and "experts" not in eff_role_widths
+        )
+        eff_expert_role_widths = (
+            eff_role_widths.get("experts")
+            if eff_role_widths.get("experts")
+            else (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else None)
+        )
+
         def _allowed_for_unit_bound(
             u: AllocUnit, is_moe_b: bool, prefer_speed_b: bool, cap_level_b: int = 0, *,
             n_layers: int = 1, alloc: str = "fast", floor_relax: int = 0, end_floor_relax: int = 0,
         ) -> tuple[str, ...]:
             fn = _allowed_for_unit_20 if is_20 else _allowed_for_unit
-            return fn(
+            ws_u = fn(
                 u, is_moe_b, prefer_speed_b, cap_level_b,
                 n_layers=n_layers, alloc=alloc, floor_relax=floor_relax,
                 end_floor_relax=end_floor_relax, role_widths=eff_role_widths,
             )
+            if fast_exclude_slow_experts and u.is_expert:
+                ws_f = tuple(w for w in ws_u if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20)
+                if ws_f:
+                    return ws_f
+            return ws_u
 
         solver_name = "dp_knapsack"
         if is_20:
@@ -1635,8 +1654,11 @@ def generate(
                 allow_lowbit=eff_pe_allow_lowbit,
                 max_codes=eff_solver_max_codes,
                 max_expert_codes_per_layer=eff_max_expert_codes,
-                allowed_expert_widths=eff_role_widths.get("experts"),
-                cand_widths=_PEREXPERT_CAND_WIDTHS_20 if is_20 else _PEREXPERT_CAND_WIDTHS,
+                allowed_expert_widths=eff_expert_role_widths,
+                cand_widths=(
+                    (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else _PEREXPERT_CAND_WIDTHS_20)
+                    if is_20 else _PEREXPERT_CAND_WIDTHS
+                ),
                 fmt=fmt,
                 width_bits=w_bits,
                 width_mse=w_mse,
@@ -1668,7 +1690,7 @@ def generate(
                             prefer_speed=prefer_speed, allow_lowbit=eff_pe_allow_lowbit,
                             combine=per_expert_combine, max_weight=per_expert_max_weight,
                             beta=per_expert_beta, usage_res=u_res,
-                            allowed_widths=eff_role_widths.get("experts"),
+                            allowed_widths=eff_expert_role_widths,
                             fmt=fmt,
                             max_codes=(
                                 0 if eff_max_expert_codes == 0

@@ -489,3 +489,81 @@ def test_defaults_fitq20_vs_fitq10_and_cli_wiring(tmp_path: Path):
                 fq_plan.parser().parse_args([str(mdir), "--bpw", "3.2", "--max-expert-codes", str(bad)])
             )
             fq_plan.compute_plan(mdir, opts)
+
+
+def test_preset_fast_excludes_slow_expert_trellis_codes_and_keeps_cap_3(tmp_path: Path):
+    """FITQ 2.0-dev --preset fast excludes fq1p5/fq2p5/fq4p5 from routed experts while keeping
+    max_expert_codes_per_layer == 3; balanced/max still allow them; explicit overrides are honored."""
+    mdir = _make_stub_moe_dir(tmp_path / "m_fast", n_layers=4, n_experts=16)
+    sdir = _make_heavy_sens_dir(tmp_path / "s_fast", n_layers=4, n_experts=16, fmt="2.0-dev")
+    excluded = {"fq1p5", "fq2p5", "fq4p5"}
+
+    def _expert_codes(wmap: dict) -> set[str]:
+        return {w for k, w in wmap["groups"].items() if ".experts." in k}
+
+    # 1. --preset fast (quality="fast") excludes fq1p5/fq2p5/fq4p5 across Smart MoE, sensitivity, and header-only fast
+    #    at bitrates right on top of 1.5, 2.5, and 4.5 bpw, while keeping max_expert_codes_per_layer == 3!
+    for bpw in (1.5, 2.5, 4.5):
+        g_sm_fast = automap.generate(
+            mdir, bpw=bpw, alloc="fast", sensitivity_dir=sdir, smart_moe=True,
+            quality="fast", fmt="2.0-dev", depth_rebalance_beta=0.0,
+        )
+        assert g_sm_fast["summary"]["max_expert_codes_per_layer"] == 3
+        assert g_sm_fast["summary"]["expert_codes_per_layer_max"] <= 3
+        assert not (_expert_codes(g_sm_fast["width_map"]) & excluded), (
+            f"Smart MoE --preset fast at {bpw} bpw used excluded slow codes: {_expert_codes(g_sm_fast['width_map'])}"
+        )
+
+        g_sens_fast = automap.generate(
+            mdir, bpw=bpw, alloc="sensitivity", sensitivity_dir=sdir,
+            quality="fast", fmt="2.0-dev", depth_rebalance_beta=0.0,
+        )
+        assert g_sens_fast["summary"]["max_expert_codes_per_layer"] == 3
+        assert g_sens_fast["summary"]["expert_codes_per_layer_max"] <= 3
+        assert not (_expert_codes(g_sens_fast["width_map"]) & excluded)
+
+        g_hdr_fast = automap.generate(mdir, bpw=bpw, alloc="fast", quality="fast", fmt="2.0-dev")
+        assert g_hdr_fast["summary"]["max_expert_codes_per_layer"] == 3
+        assert not (_expert_codes(g_hdr_fast["width_map"]) & excluded)
+
+    # 2. --preset balanced (quality="standard") and --preset max (quality="max") STILL allow fq1p5/fq2p5/fq4p5
+    seen_bal: set[str] = set()
+    seen_max: set[str] = set()
+    for bpw in (1.5, 2.5, 4.5):
+        g_bal = automap.generate(
+            mdir, bpw=bpw, alloc="fast", sensitivity_dir=sdir, smart_moe=True,
+            quality="standard", fmt="2.0-dev", depth_rebalance_beta=0.0,
+        )
+        assert g_bal["summary"]["max_expert_codes_per_layer"] == 3
+        seen_bal |= _expert_codes(g_bal["width_map"])
+
+        g_max = automap.generate(
+            mdir, bpw=bpw, alloc="sensitivity", sensitivity_dir=sdir,
+            quality="max", fmt="2.0-dev", depth_rebalance_beta=0.0,
+        )
+        assert g_max["summary"]["max_expert_codes_per_layer"] == 3
+        seen_max |= _expert_codes(g_max["width_map"])
+
+    assert seen_bal & excluded, f"expected --preset balanced to still use slow codes across 1.5/2.5/4.5, got {seen_bal}"
+    assert seen_max & excluded, f"expected --preset max to still use slow codes across 1.5/2.5/4.5, got {seen_max}"
+
+    # 3. Explicit overrides (--role-widths experts=fq2p5,fq3 and uniform_bits=2.5) are honored even under --preset fast
+    g_rw = automap.generate(
+        mdir, bpw=2.6, alloc="sensitivity", sensitivity_dir=sdir,
+        quality="fast", fmt="2.0-dev", role_widths={"experts": ("fq2p5", "fq3")}, depth_rebalance_beta=0.0,
+    )
+    assert "fq2p5" in _expert_codes(g_rw["width_map"])
+
+    g_uni = automap.generate(mdir, uniform_bits=2.5, quality="fast", fmt="2.0-dev")
+    assert _expert_codes(g_uni["width_map"]) == {"fq2p5"}
+
+    # 4. fitq plan CLI with --preset fast excludes slow codes and keeps max_expert_codes_per_layer == 3
+    r_pf = subprocess.run(
+        [sys.executable, "-m", "fitq", "plan", str(mdir), "--bpw", "2.5", "--preset", "fast", "--json"],
+        capture_output=True, text=True,
+    )
+    assert r_pf.returncode == 0, r_pf.stderr
+    pf_doc = json.loads(r_pf.stdout)
+    assert pf_doc["summary"]["max_expert_codes_per_layer"] == 3
+    assert not (_expert_codes(pf_doc["width_map"]) & excluded)
+
