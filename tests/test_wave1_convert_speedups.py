@@ -283,9 +283,10 @@ def test_round_experts_code_sorted_tap_chunks_and_route_cache_bit_exact():
         tw1.feed(x, idx.long(), w, pw, call_idx=ci)
         tw2.feed(x, idx.long(), w, pw, call_idx=ci)
         twf.feed(x, idx.long(), w, pw)
+    rw1, rw2, rwf = tw1.result(), tw2.result(), twf.result()
     for k in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
-        assert torch.equal(tw1.result()[k], twf.result()[k])
-        assert torch.equal(tw2.result()[k], twf.result()[k])
+        assert torch.equal(rw1[k], rwf[k])
+        assert torch.equal(rw2[k], rwf[k])
 
     # (b) Mixed-code round_experts: tap_chunk=4 (triggers code-sorting across 3 tap chunks) vs tap_chunk=12
     #     AND shared_down_hout two-sided (tests deduplicated rotate_hessian in post_sub + slim chunked down)

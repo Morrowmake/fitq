@@ -881,11 +881,26 @@ class ExpertTap:
             del gu_c
 
     def result(self) -> dict:
+        if self.R is None:
+            raise RuntimeError("ExpertTap.result() already consumed")
         self._gu_sub = None
         N = max(self.N, 1) if self.Wsum is None else self.Wsum
-        hall_out = self._cached_hall if self._cached_hall is not None else (self.Hall / N).float()
-        return {"Hall": hall_out, "R": (self.R / N).float(), "Rd": (self.Rd / N).float(),
-                "Ad": (self.Ad / N).float(), "gbar": (self.gsum / N).float(), "n": self.n.cpu(), "ntok": self.N,
+        if self._cached_hall is not None:
+            hall_out = self._cached_hall
+            self.Hall = None
+        else:
+            hall_out = self.Hall.div_(N).float()
+            self.Hall = None
+        R_out = self.R.div_(N).float()
+        self.R = None
+        Rd_out = self.Rd.div_(N).float()
+        self.Rd = None
+        Ad_out = self.Ad.div_(N).float()
+        self.Ad = None
+        gbar_out = self.gsum.div_(N).float()
+        self.gsum = None
+        return {"Hall": hall_out, "R": R_out, "Rd": Rd_out,
+                "Ad": Ad_out, "gbar": gbar_out, "n": self.n.cpu(), "ntok": self.N,
                 "experts": self.ids}
 
     def load_state(self, state: dict, *, hall_state: dict | None = None) -> None:

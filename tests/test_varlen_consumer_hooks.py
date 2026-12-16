@@ -191,9 +191,10 @@ def test_expert_recorder_and_tap_valid_mask_invariance_and_red_control():
     tap_db = fq_cap.ExpertTap(ex, list(range(E)), device="cpu")
     tap_da.feed(hs_a, idx_a, wts_a, valid_mask=vm)
     tap_db.feed(hs_b, idx_b, wts_b, valid_mask=vm)
+    da_res, db_res = tap_da.result(), tap_db.result()
     for field in ("Hall", "R", "Rd", "Ad", "gbar", "n"):
-        assert torch.equal(tap_da.result()[field], tap_db.result()[field])
-        assert torch.equal(tap_da.result()[field], ta[field])
+        assert torch.equal(da_res[field], db_res[field])
+        assert torch.equal(da_res[field], ta[field])
 
     # Planted-fault RED control: disabling valid_mask breaks invariance immediately
     ca_u, na_u, ta_u = _run_rec_and_tap(hs_a, idx_a, wts_a, None)
