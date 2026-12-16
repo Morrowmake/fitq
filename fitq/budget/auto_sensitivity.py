@@ -332,6 +332,7 @@ def run_auto_sensitivity(
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
                          expert_source=expert_source)
+        arch.expert_taps_alloc = False
         _exp_mode, _on_layer_build, _expert_src_cleanup = _start_expert_source_session(arch, dev)
         if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
             arch.ck.drop_read_cache = True
@@ -1645,6 +1646,7 @@ def verify_lowbit_dense_units(
         arch = load_arch(str(model_path), str(dev), dtype, settings=model_settings,
                          offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
                          expert_source=expert_source)
+        arch.expert_taps_alloc = False
         if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
             arch.ck.drop_read_cache = True
         if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):

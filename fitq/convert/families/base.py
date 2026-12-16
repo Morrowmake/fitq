@@ -70,6 +70,10 @@ class FamilyAdapter(ABC):
         self.cfg, self.model_type, self.tc = self._load_config()
         self._validate_code_path()
         self.M = self._import_transformers_module()
+        if str(self.dev).startswith("cuda"):
+            from fitq.convert.runtime.gdn_fast import install_fast_gdn
+
+            install_fast_gdn(self.M)
         self._resolve_classes()
         self._configure_text_config()
         self.check_layer_types()

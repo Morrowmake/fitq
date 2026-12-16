@@ -142,7 +142,7 @@ def _accumulate_free_routing_energy(
 
     flat_e = idx_flat.reshape(-1).long()
     order = torch.argsort(flat_e, stable=True)
-    cnt_list = torch.bincount(flat_e, minlength=n_experts).tolist()
+    counts = torch.bincount(flat_e, minlength=n_experts)[:n_experts]
     tok_idx = order // K
     wts = wts_flat.reshape(-1)[order].float()
     dom_ord = tok_dom[tok_idx]
@@ -151,7 +151,34 @@ def _accumulate_free_routing_energy(
     W_dn = W_dn_p.data
     inter_dim = int(W_dn.shape[-1])
     gu_same, dn_same = same_device(W_gu.device, dev), same_device(W_dn.device, dev)
+    n_dom = int(cnt_acc.shape[1])
 
+    from fitq.convert.families._common import _can_use_grouped_mm
+
+    if (
+        gu_same
+        and dn_same
+        and x_flat.is_cuda
+        and _can_use_grouped_mm(ex_mod, x_flat)
+    ):
+        offs = torch.cumsum(counts, 0).to(torch.int32)
+        x_ord = x_flat.index_select(0, tok_idx)
+        gu_all = F.grouped_mm(x_ord, W_gu.transpose(-2, -1), offs=offs)
+        h_all = apply_expert_gate(ex_mod, gu_all, inter_dim)
+        y_all = F.grouped_mm(h_all, W_dn.transpose(-2, -1), offs=offs)
+
+        g2_all = wts.pow(2).double()
+        e_ord = flat_e.index_select(0, order)
+        dn_all = y_all.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_all
+        gu_all_e = h_all.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_all * w_dn_col_e.double().index_select(0, e_ord)
+        flat_key = e_ord * n_dom + dom_ord
+        e_dn_acc.reshape(-1).scatter_add_(0, flat_key, dn_all)
+        e_gu_acc.reshape(-1).scatter_add_(0, flat_key, gu_all_e)
+        cnt_acc.reshape(-1).scatter_add_(0, flat_key, torch.ones_like(flat_key, dtype=torch.int64))
+        return
+
+    cnt_list = counts.tolist()
+    w_dn_col_list = w_dn_col_e.detach().cpu().tolist()
     a0 = 0
     for e_i, c in enumerate(cnt_list[:n_experts]):
         if c == 0:
@@ -165,7 +192,7 @@ def _accumulate_free_routing_energy(
         h_e = apply_expert_gate(ex_mod, F.linear(x_e, w_gu_e), inter_dim)
         y_e = F.linear(h_e, w_dn_e)
         dn_e = y_e.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2
-        gu_e = h_e.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2 * float(w_dn_col_e[e_i].item())
+        gu_e = h_e.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2 * float(w_dn_col_list[e_i])
         e_dn_acc[e_i].scatter_add_(0, d_vec, dn_e)
         e_gu_acc[e_i].scatter_add_(0, d_vec, gu_e)
         cnt_acc[e_i].scatter_add_(0, d_vec, torch.ones_like(d_vec, dtype=torch.int64))
@@ -257,6 +284,7 @@ def capture_route_energy(
                 offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
                 expert_source=expert_source,
             )
+            arch.expert_taps_alloc = False
             if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
                 arch.ck.drop_read_cache = True
             if getattr(arch, "read_pool", None) is None and hasattr(arch, "read_layer"):
