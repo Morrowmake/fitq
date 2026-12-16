@@ -268,9 +268,9 @@ def test_max_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # --max-codes wired cleanly into plan, quantize, plan_map, and automap.generate
+    # --max-codes wired cleanly into plan, quantize, plan_map (--preset max), and automap.generate
     p_mc = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--preset", "max", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_mc["max_codes"] == 3
     pm_cfg = next(s for s in p_mc["stages"] if s["name"] == "plan_map")["config"]
@@ -454,9 +454,9 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # 1. --head, --mtp-code (with --mtp keep), and --seed forward cleanly to sensitivity + convert
+    # 1. --head, --mtp-code (with --mtp keep), and --seed forward cleanly to sensitivity (--preset max) + convert
     a = fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
+        str(mdir), str(out), "--bpw", "4.0", "--preset", "max", "--calib", str(cdir),
         "--head", "fq6", "--mtp", "keep", "--mtp-code", "fq5", "--seed", "42",
         "--device", "cpu", "--dry-run",
     ])

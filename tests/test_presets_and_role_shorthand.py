@@ -285,11 +285,11 @@ def test_smart_moe_activation_matrix_and_end_to_end_capture(tmp_path: Path):
     assert not pb_low.get("smart_moe")
     assert "sensitivity" in st_bl and "route_stats" not in st_bl
 
-    # 4. Dense + --preset balanced -> FULL 2-point sensitivity (NOT Smart MoE!)
+    # 4. Dense + --preset balanced -> floorless 0-sens + 2-sided H_out (NOT Smart MoE, NO sensitivity)
     pd_bal = _plan(dense_dir, "--bpw", "3.2", "--preset", "balanced")
     st_db = {s["name"]: s for s in pd_bal["stages"]}
     assert not pd_bal.get("smart_moe")
-    assert "sensitivity" in st_db and "route_stats" not in st_db
+    assert "sensitivity" not in st_db and "route_stats" not in st_db and "hout" in st_db
 
     # 5. MoE + --preset max -> FULL 2-point sensitivity (NOT Smart MoE!)
     pm_max = _plan(moe_dir, "--bpw", "3.2", "--preset", "max")
@@ -577,7 +577,7 @@ def test_skill_md_collaborator_blueprint_and_hygiene():
         "1-GPU",
         "--role-widths core=6,experts=4",
         "core=6,mlp=4",
-        "1-layer timing probe",
+        "1-layer timing test",
         "Under the Hood",
         "fitq.budget.auto_sensitivity",
         "fitq.budget.automap",
@@ -662,7 +662,7 @@ def test_lm_head_consistent_pricing_bpw_vs_size_20_dev(tmp_path: Path):
 def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: Path):
     """FITQ 2.0-dev Dense alloc='fast' (used by fast & balanced) drops legacy fq3p5 floors and uses
     monotonic exp(0.6*(d-0.5)) depth weighting so 2.00 bpw never starves middle MLPs to fq0p5."""
-    mdir = _make_stub_dense(tmp_path / "dense_8l", n_layers=8, hidden=512, inter=2048)
+    mdir = _make_stub_dense(tmp_path / "dense_8l", n_layers=8, D=512, I=2048)
     cdir = _make_prebuilt_calib(tmp_path / "calib_d8")
     out = tmp_path / "out_d8"
 

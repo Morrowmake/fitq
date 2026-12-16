@@ -143,16 +143,16 @@ def test_floorless_sensitivity_vs_fast_vs_frozen_10():
         "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8",
     )
 
-    # 2. FITQ 2.0-dev alloc="fast": retains fq4 (MoE attn/la/shared), fq3p5 (Dense attn/la), and fq3p5 (L0/L_last)
+    # 2. FITQ 2.0-dev alloc="fast": retains fq4 (MoE attn/la/shared), but drops legacy fq3p5 floors on Dense!
     for u in (u_attn_mid, u_la_mid, u_sh_mid):
         al_fast_moe = automap._allowed_for_unit_20(u, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast")
         assert al_fast_moe[0] == "fq4"
     for u in (u_attn_mid, u_la_mid):
         al_fast_dense = automap._allowed_for_unit_20(u, is_moe=False, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast")
-        assert al_fast_dense[0] == "fq3p5"
+        assert al_fast_dense[0] == "fq0p5"
     for u in (u_mlp_l0, u_mlp_last):
         al_fast_end = automap._allowed_for_unit_20(u, is_moe=False, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast")
-        assert al_fast_end[0] == "fq3p5"
+        assert al_fast_end[0] == "fq0p5"
     assert automap._allowed_for_unit_20(u_head, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast") == ("8",)
 
     # 3. FITQ 1.0 stays 100% frozen (still enforces t4 MoE floor, 3.5 dense attn floor, and ("t6", "8") head)
