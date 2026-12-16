@@ -397,55 +397,66 @@ __device__ __forceinline__ void v8_block_bitonic_sort256_4w(
     }
 }
 
-// 8-warp (NT=256) 256-element block bitonic sort on double-buffered uint32_t[512] (1 key/thread, 6 syncs!)
+// 8-warp (NT=256 or NT=512 with wid<8) 256-element block bitonic sort on double-buffered uint32_t[512]
+template <int NT = 256>
 __device__ __forceinline__ void v8_block_bitonic_sort256_8w(
     uint32_t* s_keys, uint32_t& k, int wid, int lane) {
     const int tid = wid * 32 + lane;
     uint32_t* b0 = s_keys;
     uint32_t* b1 = s_keys + 256;
+    const bool act = (NT == 256) || (wid < 8);
 
     // k2 <= 32 in warp registers
-    v8_warp_bitonic_sort32<uint32_t>(k, lane, (wid & 1) == 0);
-    b0[tid] = k;
+    if (act) {
+        v8_warp_bitonic_sort32<uint32_t>(k, lane, (wid & 1) == 0);
+        b0[tid] = k;
+    }
     __syncthreads();
 
     // k2 = 64: j2 = 32 across partner warp, then j2 = 16..1 in registers
-    {
+    if (act) {
         const bool asc = ((wid & 2) == 0);
         const uint32_t o = b0[(wid ^ 1) * 32 + lane];
         k = ((((wid & 1) == 0) == asc) ? min(k, o) : max(k, o));
         #pragma unroll
         for (int j2 = 16; j2 > 0; j2 >>= 1) v8_warp_bitonic_step(k, lane, j2, asc);
         b1[tid] = k;
-        __syncthreads();
     }
+    __syncthreads();
 
     // k2 = 128: j2 = 64, j2 = 32, then j2 = 16..1 in registers
-    {
+    if (act) {
         const bool asc = ((wid & 4) == 0);
-        uint32_t o = b1[(wid ^ 2) * 32 + lane];
+        const uint32_t o = b1[(wid ^ 2) * 32 + lane];
         k = ((((wid & 2) == 0) == asc) ? min(k, o) : max(k, o));
         b0[tid] = k;
-        __syncthreads();
-        o = b0[(wid ^ 1) * 32 + lane];
+    }
+    __syncthreads();
+    if (act) {
+        const bool asc = ((wid & 4) == 0);
+        const uint32_t o = b0[(wid ^ 1) * 32 + lane];
         k = ((((wid & 1) == 0) == asc) ? min(k, o) : max(k, o));
         #pragma unroll
         for (int j2 = 16; j2 > 0; j2 >>= 1) v8_warp_bitonic_step(k, lane, j2, asc);
         b1[tid] = k;
-        __syncthreads();
     }
+    __syncthreads();
 
     // k2 = 256 (all ascending): j2 = 128, 64, 32, then j2 = 16..1 in registers
-    {
-        uint32_t o = b1[(wid ^ 4) * 32 + lane];
+    if (act) {
+        const uint32_t o = b1[(wid ^ 4) * 32 + lane];
         k = (((wid & 4) == 0) ? min(k, o) : max(k, o));
         b0[tid] = k;
-        __syncthreads();
-        o = b0[(wid ^ 2) * 32 + lane];
+    }
+    __syncthreads();
+    if (act) {
+        const uint32_t o = b0[(wid ^ 2) * 32 + lane];
         k = (((wid & 2) == 0) ? min(k, o) : max(k, o));
         b1[tid] = k;
-        __syncthreads();
-        o = b1[(wid ^ 1) * 32 + lane];
+    }
+    __syncthreads();
+    if (act) {
+        const uint32_t o = b1[(wid ^ 1) * 32 + lane];
         k = (((wid & 1) == 0) ? min(k, o) : max(k, o));
         #pragma unroll
         for (int j2 = 16; j2 > 0; j2 >>= 1) v8_warp_bitonic_step(k, lane, j2, true);
@@ -615,7 +626,7 @@ struct alignas(16) FixedV8 {
 
 template <int MODE, int KSC, int KM, int NT>
 struct LayV8 {
-    static_assert(NT == 128 || NT == 256, "LayV8 requires NT=128 or NT=256");
+    static_assert(NT == 128 || NT == 256 || NT == 512, "LayV8 requires NT=128, 256, or 512");
     static constexpr int NW = NT / 32;
     static constexpr int LG = 32 - KSC;
     static constexpr uint32_t MASK_G = (1u << LG) - 1u;
@@ -623,10 +634,10 @@ struct LayV8 {
     static constexpr int HI_BITS = KSC - 8;
     static constexpr int NP = 16;
     static constexpr int P_SHIFT = 10;
-    static constexpr int P_CAP = 1 << P_SHIFT;     // 1024 per partition -> 16384 total (global pool, 0 extra SMEM)
-    static constexpr int R_DEDUP = 3;
-    static constexpr int M_MAX = R_DEDUP * NT;     // 768 (NT=256) or 384 (NT=128)
-    static constexpr int HT_N = (NT == 256) ? 1536 : ((KM <= 512) ? 512 : 640);
+    static constexpr int P_CAP = 1 << P_SHIFT;     // 1024 per partition -> 16384 total (zero overflow)
+    static constexpr int R_DEDUP = (NT == 512) ? 2 : 3;
+    static constexpr int M_MAX = R_DEDUP * NT;     // 1024 (NT=512), 768 (NT=256), or 384 (NT=128)
+    static constexpr int HT_N = (NT >= 256) ? 1536 : ((KM <= 512) ? 512 : 640);
     static constexpr int BUF_RAW = NP * (1 << P_SHIFT);     // 16384 uint2
     static constexpr int BUF_UNIQ = BUF_RAW;                // 16384 uint2
     static constexpr int Q_PER_WARP = 96;
@@ -659,7 +670,7 @@ struct LayV8 {
 
     // Prepare transient (in o_after_e0)
     static constexpr int o_sort_k   = o_after_e0;                                   // 1024 B (4w) / 2048 B (8w)
-    static constexpr int o_pred_H   = o_sort_k + ((NT == 256) ? 512 : 256) * 4;     // 1152 B (i32[9*32])
+    static constexpr int o_pred_H   = o_sort_k + ((NT >= 256) ? 512 : 256) * 4;     // 1152 B (i32[9*32])
     static constexpr int o_conv     = up(o_pred_H + 9 * 32 * 4);                    // 1024 B (f32[8*32])
     static constexpr int sz_prep    = up(o_conv + 8 * 32 * 4) - o_scratch;
 
@@ -707,11 +718,16 @@ struct LayV8 {
     static __device__ __forceinline__ uint64_t* wbest() { return reinterpret_cast<uint64_t*>(g_v8_smem + o_scratch); }
 };
 
-// Verify occupancy SMEM limits on 164 KiB sm_80!
-static_assert(LayV8<MODE_U4_V8, 8, 1024, 256>::total <= 24576, "fq1 KM=1024 NT=256 must fit 4 CTAs/SM with ~68 KiB L1 cache");
-static_assert(LayV8<MODE_Q2, 10, 1024, 128>::total <= 20864, "fq1p25 KM=1024 must fit 8 CTAs/SM on sm_80");
-static_assert(LayV8<MODE_Q2, 12, 512, 128>::total <= 20864, "fq1p5 KM=512 must fit 8 CTAs/SM on sm_80");
-static_assert(LayV8<MODE_Q2, 12, 1024, 128>::total <= 20864, "fq1p5 KM=1024 must fit 8 CTAs/SM on sm_80");
+// Verify occupancy SMEM limits on 99 KiB sm_86/89/120 & 164 KiB sm_80!
+static_assert(LayV8<MODE_U4_V8, 8, 1024, 256>::total <= 24576, "fq1 KM=1024 NT=256 must fit 4 CTAs/SM");
+static_assert(LayV8<MODE_U4_V8, 8, 1024, 512>::total <= 24576, "fq1 KM=1024 NT=512 must fit 2 CTAs/SM");
+static_assert(LayV8<MODE_Q2, 10, 1024, 128>::total <= 20864, "fq1p25 KM=1024 NT=128 must fit 8 CTAs/SM on sm_80");
+static_assert(LayV8<MODE_Q2, 10, 1024, 256>::total <= 24576, "fq1p25 KM=1024 NT=256 must fit 4 CTAs/SM");
+static_assert(LayV8<MODE_Q2, 10, 1024, 512>::total <= 24576, "fq1p25 KM=1024 NT=512 must fit 2 CTAs/SM");
+static_assert(LayV8<MODE_Q2, 12, 512, 256>::total <= 24576, "fq1p5 KM=512 NT=256 must fit 4 CTAs/SM");
+static_assert(LayV8<MODE_Q2, 12, 512, 512>::total <= 24576, "fq1p5 KM=512 NT=512 must fit 2 CTAs/SM");
+static_assert(LayV8<MODE_Q2, 12, 1024, 256>::total <= 24576, "fq1p5 KM=1024 NT=256 must fit 4 CTAs/SM");
+static_assert(LayV8<MODE_Q2, 12, 1024, 512>::total <= 24576, "fq1p5 KM=1024 NT=512 must fit 2 CTAs/SM");
 
 // ============================================================================
 // Sound per-T 8-lane DP4A slack (computed by 1 warp, zero extra __syncthreads)
@@ -922,16 +938,17 @@ __device__ __forceinline__ void v8_tree_conv32_4w(
 
 // 8-warp (NT=256) all-parallel 32-bin tree convolution (16+8+4+4 = 32 taps depth vs 128!).
 // Reuses pred_H[0..255] (dead after Stage 1) as ping-pong buffer while preserving pred_H[256..287] (HM)!
-template <int MODE>
+template <int MODE, int NT = 256>
 __device__ __forceinline__ void v8_tree_conv32_8w(
     FixedV8<MODE>* const F, int* __restrict__ pred_H, float* __restrict__ cbuf,
     float target, float D, int try_idx, int wid, int lane, float hn04) {
     constexpr float HN = V8Traits<MODE>::H_NORM;
     volatile float* const vcbuf = cbuf;
     volatile float* const vbuf2 = reinterpret_cast<volatile float*>(pred_H);
+    const bool act = (NT == 256) || (wid < 8);
 
-    // Stage 1: all 8 warps = 2 warps/pair (16 taps each) -> vcbuf[0..255]
-    {
+    // Stage 1: warps 0..7 = 2 warps/pair (16 taps each) -> vcbuf[0..255]
+    if (act) {
         const int pair = wid >> 1;
         const int sub = wid & 1;
         const float hn_a = ((pair == 0 || pair == 2) ? hn04 : HN);
@@ -949,8 +966,8 @@ __device__ __forceinline__ void v8_tree_conv32_8w(
     }
     __syncthreads();
 
-    // Stage 2: all 8 warps = 4 warps/pair (8 taps each) -> vbuf2[0..255]
-    {
+    // Stage 2: warps 0..7 = 4 warps/pair (8 taps each) -> vbuf2[0..255]
+    if (act) {
         const int pair2 = wid >> 2;
         const int sub4 = wid & 3;
         const float ha = vcbuf[(pair2 * 2) * 32 + lane] + vcbuf[(4 + pair2 * 2) * 32 + lane];
@@ -967,8 +984,8 @@ __device__ __forceinline__ void v8_tree_conv32_8w(
     }
     __syncthreads();
 
-    // Stage 3: all 8 warps compute H07 = H03 * H47 (4 taps each) -> vcbuf[0..255]
-    {
+    // Stage 3: warps 0..7 compute H07 = H03 * H47 (4 taps each) -> vcbuf[0..255]
+    if (act) {
         const float h03 = (vbuf2[0 * 32 + lane] + vbuf2[1 * 32 + lane]) +
                           (vbuf2[2 * 32 + lane] + vbuf2[3 * 32 + lane]);
         const float h47 = (vbuf2[4 * 32 + lane] + vbuf2[5 * 32 + lane]) +
@@ -985,8 +1002,8 @@ __device__ __forceinline__ void v8_tree_conv32_8w(
     }
     __syncthreads();
 
-    // Stage 4: all 8 warps compute Q = HM * H07 (4 taps each) -> vbuf2[0..255]
-    {
+    // Stage 4: warps 0..7 compute Q = HM * H07 (4 taps each) -> vbuf2[0..255]
+    if (act) {
         const float h07 = ((vcbuf[0 * 32 + lane] + vcbuf[1 * 32 + lane]) +
                            (vcbuf[2 * 32 + lane] + vcbuf[3 * 32 + lane])) +
                           ((vcbuf[4 * 32 + lane] + vcbuf[5 * 32 + lane]) +
@@ -1118,8 +1135,8 @@ __device__ __noinline__ void predict_T32_v8() {
         }
         __syncthreads();
 
-        if constexpr (NT == 256) {
-            v8_tree_conv32_8w<MODE>(F, pred_H, cbuf, target, D, tr, wid, lane, hn04);
+        if constexpr (NT >= 256) {
+            v8_tree_conv32_8w<MODE, NT>(F, pred_H, cbuf, target, D, tr, wid, lane, hn04);
         } else {
             v8_tree_conv32_4w<MODE>(F, pred_H, cbuf, target, D, tr, wid, lane, hn04);
         }
@@ -1482,14 +1499,16 @@ __device__ __noinline__ void prepare_v8(const V8FastIO& io) {
     }
 
     // Standard Phase 2: reduce emin[0..7]
-    if constexpr (NT == 256) {
-        const int v = wid;
-        float em = (lane <= CMAX) ? F->tab_err[v][lane] : V8_QINF;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            em = fminf(em, __shfl_xor_sync(V8_FULL, em, off));
+    if constexpr (NT >= 256) {
+        if (wid < 8) {
+            const int v = wid;
+            float em = (lane <= CMAX) ? F->tab_err[v][lane] : V8_QINF;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                em = fminf(em, __shfl_xor_sync(V8_FULL, em, off));
+            }
+            if (lane == 0) F->emin[v] = em;
         }
-        if (lane == 0) F->emin[v] = em;
     } else {
         #pragma unroll
         for (int p = 0; p < 2; ++p) {
@@ -1503,10 +1522,10 @@ __device__ __noinline__ void prepare_v8(const V8FastIO& io) {
         }
     }
 
-    if constexpr (NT == 256) {
-        uint32_t k0 = make_key(tid);
-        v8_block_bitonic_sort256_8w(L::sort_k(), k0, wid, lane);
-        store_sorted(tid, k0);
+    if constexpr (NT >= 256) {
+        uint32_t k0 = (NT == 256 || tid < 256) ? make_key(tid) : 0xFFFFFFFFu;
+        v8_block_bitonic_sort256_8w<NT>(L::sort_k(), k0, wid, lane);
+        if (NT == 256 || tid < 256) store_sorted(tid, k0);
     } else {
         uint32_t ka = make_key(wid * 64 + lane);
         uint32_t kb = make_key(wid * 64 + 32 + lane);
@@ -4268,11 +4287,16 @@ struct DevInfo {
     int sm_count = 0;
     int max_smem = 0;
     int occ_fq1_1k = 4;
+    int occ_fq1_1k_512 = 2;
     int occ_fq1_2k = 4;
     int occ_fq1p25_1k = 8;
+    int occ_fq1p25_1k_256 = 4;
+    int occ_fq1p25_1k_512 = 2;
     int occ_fq1p25_2k = 4;
-    int occ_fq1p5_512 = 8;
-    int occ_fq1p5_1k = 8;
+    int occ_fq1p5_512 = 4;
+    int occ_fq1p5_512_512 = 2;
+    int occ_fq1p5_1k = 4;
+    int occ_fq1p5_1k_512 = 2;
     int occ_fq1p5_2k = 4;
     bool configured = false;
 };
@@ -4318,22 +4342,32 @@ DevInfo ensure_dev_info(int dev) {
         TORCH_CHECK(hipDeviceGetAttribute(&info.max_smem, hipDeviceAttributeMaxSharedMemoryPerBlock, dev) == hipSuccess);
         size_t need_smem = fb_smem_bytes();
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_U4_V8, 8, 1024, 256>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_U4_V8, 8, 1024, 512>::total);
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_U4_V8, 8, 2048, 128>::total);
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 10, 1024, 128>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 10, 1024, 256>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 10, 1024, 512>::total);
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 10, 2048, 128>::total);
-        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 512, 128>::total);
-        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 1024, 128>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 512, 256>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 512, 512>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 1024, 256>::total);
+        need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 1024, 512>::total);
         need_smem = std::max<size_t>(need_smem, LayV8<MODE_Q2, 12, 2048, 128>::total);
         TORCH_CHECK((size_t)info.max_smem >= need_smem,
                     "fitq2_v8_fused: required dynamic shared memory (", need_smem,
                     " B) exceeds ROCm device ", dev, " LDS limit (", info.max_smem, " B)");
-        info.occ_fq1_1k    = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total);
-        info.occ_fq1_2k    = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total);
-        info.occ_fq1p25_1k = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total);
-        info.occ_fq1p25_2k = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total);
-        info.occ_fq1p5_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 128, 8>,    128, LayV8<MODE_Q2, 12, 512, 128>::total);
-        info.occ_fq1p5_1k  = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 8>,   128, LayV8<MODE_Q2, 12, 1024, 128>::total);
-        info.occ_fq1p5_2k  = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total);
+        info.occ_fq1_1k        = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total);
+        info.occ_fq1_1k_512    = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total);
+        info.occ_fq1_2k        = query_hip_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total);
+        info.occ_fq1p25_1k     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total);
+        info.occ_fq1p25_1k_256 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>,   256, LayV8<MODE_Q2, 10, 1024, 256>::total);
+        info.occ_fq1p25_1k_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>,   512, LayV8<MODE_Q2, 10, 1024, 512>::total);
+        info.occ_fq1p25_2k     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total);
+        info.occ_fq1p5_512     = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 4>,    256, LayV8<MODE_Q2, 12, 512, 256>::total);
+        info.occ_fq1p5_512_512 = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>,    512, LayV8<MODE_Q2, 12, 512, 512>::total);
+        info.occ_fq1p5_1k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 4>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total);
+        info.occ_fq1p5_1k_512  = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>,   512, LayV8<MODE_Q2, 12, 1024, 512>::total);
+        info.occ_fq1p5_2k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total);
 #else
         cudaDeviceProp prop{};
         cudaGetDeviceProperties(&prop, dev);
@@ -4341,13 +4375,18 @@ DevInfo ensure_dev_info(int dev) {
         info.max_smem = (int)prop.sharedMemPerBlockOptin;
         const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688); // 99 KiB GPUs (sm_86/sm_89/sm_120)
         set_max_smem_and_occ(fitq2_v8_fallback_kernel, FB_NT, fb_smem_bytes(), "fallback", false);
-        info.occ_fq1_1k    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", small_smem_sm);
-        info.occ_fq1_2k    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, "fq1_2k",     true);
-        info.occ_fq1p25_1k = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total,   "fq1p25_1k",  true);
-        info.occ_fq1p25_2k = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total,   "fq1p25_2k",  true);
-        info.occ_fq1p5_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 128, 8>,    128, LayV8<MODE_Q2, 12, 512, 128>::total,    "fq1p5_512",  true);
-        info.occ_fq1p5_1k  = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 8>,   128, LayV8<MODE_Q2, 12, 1024, 128>::total,   "fq1p5_1k",   true);
-        info.occ_fq1p5_2k  = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total,   "fq1p5_2k",   true);
+        info.occ_fq1_1k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", small_smem_sm);
+        info.occ_fq1_1k_512    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total, "fq1_1k_512", false);
+        info.occ_fq1_2k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, "fq1_2k",     true);
+        info.occ_fq1p25_1k     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>,   128, LayV8<MODE_Q2, 10, 1024, 128>::total,   "fq1p25_1k",  true);
+        info.occ_fq1p25_1k_256 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>,   256, LayV8<MODE_Q2, 10, 1024, 256>::total,   "fq1p25_1k_256", small_smem_sm);
+        info.occ_fq1p25_1k_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>,   512, LayV8<MODE_Q2, 10, 1024, 512>::total,   "fq1p25_1k_512", false);
+        info.occ_fq1p25_2k     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>,   128, LayV8<MODE_Q2, 10, 2048, 128>::total,   "fq1p25_2k",  true);
+        info.occ_fq1p5_512     = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 4>,    256, LayV8<MODE_Q2, 12, 512, 256>::total,    "fq1p5_512",  small_smem_sm);
+        info.occ_fq1p5_512_512 = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>,    512, LayV8<MODE_Q2, 12, 512, 512>::total,    "fq1p5_512_512", false);
+        info.occ_fq1p5_1k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 4>,   256, LayV8<MODE_Q2, 12, 1024, 256>::total,   "fq1p5_1k",   small_smem_sm);
+        info.occ_fq1p5_1k_512  = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>,   512, LayV8<MODE_Q2, 12, 1024, 512>::total,   "fq1p5_1k_512", false);
+        info.occ_fq1p5_2k      = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total,   "fq1p5_2k",   true);
 #endif
         info.configured = true;
     }
@@ -4498,10 +4537,18 @@ void encode_tiles_core(
          (mode == MODE_Q2 && (kS_c == 10 || kS_c == 12) && max_c == 30));
 
     const int64_t total_work = B * n_starts;
+    const bool use_512 = (K <= 1024) && (total_work <= 2LL * dinfo.sm_count);
+    const bool use_256_q2_10 = (K <= 1024) && (!use_512) && (total_work <= 4LL * dinfo.sm_count);
     int ctas_per_sm = 4;
-    if (mode == MODE_U4_V8) ctas_per_sm = (K <= 1024) ? dinfo.occ_fq1_1k : dinfo.occ_fq1_2k;
-    else if (kS_c == 10)    ctas_per_sm = (K <= 1024) ? dinfo.occ_fq1p25_1k : dinfo.occ_fq1p25_2k;
-    else                    ctas_per_sm = (K <= 512) ? dinfo.occ_fq1p5_512 : ((K <= 1024) ? dinfo.occ_fq1p5_1k : dinfo.occ_fq1p5_2k);
+    if (mode == MODE_U4_V8) {
+        ctas_per_sm = (K <= 1024) ? (use_512 ? dinfo.occ_fq1_1k_512 : dinfo.occ_fq1_1k) : dinfo.occ_fq1_2k;
+    } else if (kS_c == 10) {
+        ctas_per_sm = (K <= 1024) ? (use_512 ? dinfo.occ_fq1p25_1k_512 : (use_256_q2_10 ? dinfo.occ_fq1p25_1k_256 : dinfo.occ_fq1p25_1k)) : dinfo.occ_fq1p25_2k;
+    } else {
+        ctas_per_sm = (K <= 512)
+            ? (use_512 ? dinfo.occ_fq1p5_512_512 : dinfo.occ_fq1p5_512)
+            : ((K <= 1024) ? (use_512 ? dinfo.occ_fq1p5_1k_512 : dinfo.occ_fq1p5_1k) : dinfo.occ_fq1p5_2k);
+    }
     if (ctas_per_sm < 1) ctas_per_sm = 1;
     const int grid_fast = (int)std::min<int64_t>(total_work, (int64_t)dinfo.sm_count * ctas_per_sm);
     const bool persistent = (total_work > grid_fast);
@@ -4574,27 +4621,50 @@ void encode_tiles_core(
 
         if (mode == MODE_U4_V8) {
             if (K <= 1024) {
-                fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>
-                    <<<grid_fast, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, stream>>>(io);
+                if (use_512) {
+                    fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>
+                        <<<grid_fast, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total, stream>>>(io);
+                } else {
+                    fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>
+                        <<<grid_fast, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, stream>>>(io);
+                }
             } else {
                 fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>
                     <<<grid_fast, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, stream>>>(io);
             }
         } else if (kS_c == 10) {
             if (K <= 1024) {
-                fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>
-                    <<<grid_fast, 128, LayV8<MODE_Q2, 10, 1024, 128>::total, stream>>>(io);
+                if (use_512) {
+                    fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 512, 2>
+                        <<<grid_fast, 512, LayV8<MODE_Q2, 10, 1024, 512>::total, stream>>>(io);
+                } else if (use_256_q2_10) {
+                    fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 256, 4>
+                        <<<grid_fast, 256, LayV8<MODE_Q2, 10, 1024, 256>::total, stream>>>(io);
+                } else {
+                    fitq2_v8_fast_kernel<MODE_Q2, 10, 1024, 128, 8>
+                        <<<grid_fast, 128, LayV8<MODE_Q2, 10, 1024, 128>::total, stream>>>(io);
+                }
             } else {
                 fitq2_v8_fast_kernel<MODE_Q2, 10, 2048, 128, 4>
                     <<<grid_fast, 128, LayV8<MODE_Q2, 10, 2048, 128>::total, stream>>>(io);
             }
         } else {
             if (K <= 512) {
-                fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 128, 8>
-                    <<<grid_fast, 128, LayV8<MODE_Q2, 12, 512, 128>::total, stream>>>(io);
+                if (use_512) {
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 512, 2>
+                        <<<grid_fast, 512, LayV8<MODE_Q2, 12, 512, 512>::total, stream>>>(io);
+                } else {
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 512, 256, 4>
+                        <<<grid_fast, 256, LayV8<MODE_Q2, 12, 512, 256>::total, stream>>>(io);
+                }
             } else if (K <= 1024) {
-                fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 128, 8>
-                    <<<grid_fast, 128, LayV8<MODE_Q2, 12, 1024, 128>::total, stream>>>(io);
+                if (use_512) {
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 512, 2>
+                        <<<grid_fast, 512, LayV8<MODE_Q2, 12, 1024, 512>::total, stream>>>(io);
+                } else {
+                    fitq2_v8_fast_kernel<MODE_Q2, 12, 1024, 256, 4>
+                        <<<grid_fast, 256, LayV8<MODE_Q2, 12, 1024, 256>::total, stream>>>(io);
+                }
             } else {
                 fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>
                     <<<grid_fast, 128, LayV8<MODE_Q2, 12, 2048, 128>::total, stream>>>(io);
