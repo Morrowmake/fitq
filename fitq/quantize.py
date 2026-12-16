@@ -669,8 +669,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     smt_parsed = _parse_int_opt("--sensitivity-max-tokens", getattr(a, "sensitivity_max_tokens", "1024"), lo=2, default=1024, allow_auto=True)
     sens_max_tokens_arg = "auto" if smt_parsed is None else str(smt_parsed)
     _parse_int_opt("--threads", a.threads, lo=1)
-    if getattr(a, "max_hours", None) is not None and not (math.isfinite(float(a.max_hours)) and float(a.max_hours) > 0):
-        raise QuantizeError(f"--max-hours must be > 0 and finite, got {a.max_hours} (leave it out for no time limit)")
     if getattr(a, "low_disk", False) and a.keep_work:
         raise QuantizeError(
             "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
@@ -1456,8 +1454,6 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,
                        help=H("MoE only: disable per-expert mixed widths"))
     g_adv.add_argument("--work", default=None, help=H("Work directory (default: <out>.work)"))
-    g_adv.add_argument("--max-hours", type=float, default=None, metavar="H",
-                       help=H("Stop cleanly after ~H hours with exit 3 (resumable)"))
     g_adv.add_argument("--keep-work", action="store_true", help=H("Keep work directory after verified completion"))
     g_adv.add_argument("--low-disk", action="store_true", help=H("Delete layer checkpoints during assembly to save disk"))
     g_adv.add_argument("--max-ram", "--max-host-ram", dest="max_host_ram", default=None, metavar="SIZE",
@@ -1867,26 +1863,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq quantize: {msg}", file=sys.stderr)
         return 2
 
-    t_budget0 = time.time()
-    max_hours = getattr(a, "max_hours", None)
-
-    def _budget_left_min() -> float | None:
-        """Minutes left of --max-hours (None: no budget)."""
-        return None if not max_hours else float(max_hours) * 60.0 - (time.time() - t_budget0) / 60.0
-
     with shm_signal_guard():
         for idx, stage in enumerate(stages):
             sname = stage["name"]
             if ((state.get("stages") or {}).get(sname) or {}).get("state") == StageState.DONE.value:
                 print(f"[fitq quantize] stage={sname} state=done (skipping)", flush=True)
                 continue
-            left = _budget_left_min()
-            if left is not None and left < 1.0:
-                state.setdefault("stages", {})[sname] = {"state": StageState.PAUSED.value, "rc": 3}
-                _write_pipeline_state(state_path, state)
-                print(f"[fitq quantize] --max-hours {max_hours} used up before stage {sname}: paused (exit 3); "
-                      "rerun the same command to resume", file=sys.stderr)
-                return 3
             state.setdefault("stages", {})[sname] = {"state": StageState.RUNNING.value, "rc": None}
             _write_pipeline_state(state_path, state)
             print(f"[fitq quantize] stage={sname} module={stage['module']}", flush=True)
@@ -1932,12 +1914,9 @@ def main(argv: list[str] | None = None) -> int:
                         rc = _run_parallel_shard_merge(
                             eff_stage, extra_env={**ram_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
                             keep_work=bool(plan.get("keep_work", False)),
-                            deadline=None if left is None else time.time() + left * 60.0,
                         )
                     else:
-                        h_argv = (_argv_with_budget(eff_stage["argv"], "--max-minutes", left) if left is not None
-                                  else eff_stage["argv"])
-                        rc = _run_stage_subprocess(eff_stage["module"], h_argv,
+                        rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"],
                                                    extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))
@@ -1961,7 +1940,7 @@ def main(argv: list[str] | None = None) -> int:
                     if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
                         rc = _run_moe_lead_workers(
                             stage, plan_map_result_path if has_plan_map else None,
-                            extra_env=ram_env or None, budget_min=left,
+                            extra_env=ram_env or None,
                         )
                     else:
                         if mg:
@@ -1977,8 +1956,6 @@ def main(argv: list[str] | None = None) -> int:
                             if has_plan_map else stage["argv"]
                         )
                         env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
-                        if left is not None:
-                            stage_argv = _argv_with_budget(stage_argv, "--budget-min", left)
                         rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))

@@ -133,16 +133,3 @@ def test_no_budget_keeps_unlimited_shards(tmp_path):
 def test_failed_shard_still_stops_the_others(tmp_path):
     rc, spawned, termed, ran = _orch(tmp_path, [2, 0], deadline=time.time() + 3600)
     assert rc == 2 and spawned[1][2] in termed and ran == []
-
-
-# --- --max-hours must be > 0 ----------------------------------------------------------------------------------------
-
-@pytest.mark.parametrize("h", ["0", "-1"])
-def test_max_hours_must_be_positive(tmp_path, h, capsys, monkeypatch):
-    from test_max_hours import _args, _setup, _stub
-    _setup(tmp_path)
-    calls = _stub(monkeypatch, {})
-    rc = quantize.main(_args(tmp_path, "--max-hours", h))
-    assert calls == []
-    assert rc != 0 and rc != 3
-    assert "--max-hours must be > 0" in capsys.readouterr().err

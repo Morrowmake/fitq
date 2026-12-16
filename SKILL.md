@@ -13,41 +13,43 @@ Help the user turn a Hugging Face model into a verified **FITQ** checkpoint with
 
 As soon as a user names a model (or asks to quantize), **quietly inspect the machine and model before asking questions** so your very first reply is grounded in real facts.
 
-**What facts matter:**
-- **Compute hardware:** GPU model(s), count, VRAM per card, and backend/FP64 tier:
+**What facts matter (for your own reasoning — do not dump raw jargon at the user):**
+- **Compute hardware:** GPU model(s), count, VRAM per card, and backend tier:
   - Datacenter CUDA (`1/2` FP64, e.g. A100/H100/H200/B200) runs FP64 Cholesky on GPU at full rate.
   - Consumer / workstation CUDA (`1/64` FP64, e.g. RTX 3090/4090/5090/PRO 6000) automatically routes large dense FP64 Cholesky factorizations to pinned CPU-BLAS with zero precision loss.
-  - **AMD ROCm** (`rocm`, HIP backend with compact `<= 48 KiB` SMEM FITQ 2.0 encoders).
-  - **Apple Silicon** (`mps`, unified memory Metal backend via `--device auto`).
+  - **AMD ROCm** (`rocm`, HIP backend) and **Apple Silicon** (`mps`, unified memory via `--device auto`).
 - **System headroom:** available host RAM, `/dev/shm` free space, and free disk space on the target/work filesystem (recommend `>= 2.25x` estimated output size, or `>= 1.15x` with `--low-disk`).
-- **Model layout:** dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), Vision tower presence, built-in MTP drafting head, host-side lookup tables (stored in host RAM, separate from GPU weights), and whether hybrid linear-attention/SSM layers benefit from `flash-linear-attention` (`fla`) and `causal-conv1d`.
+- **Model layout:** dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), Vision tower presence, built-in MTP drafting head, host-side lookup tables (stored in system RAM, separate from GPU VRAM), and whether hybrid linear-attention layers have `flash-linear-attention` (`fla`) and `causal-conv1d` installed.
 
 **How to inspect (use whatever is fastest — no rigid ritual):**
-- Standard shell tools work anywhere: `nvidia-smi`, `rocm-smi`, `sysctl -n hw.memsize`, `free -h`, `df -h`, and reading `<MODEL>/config.json` (plus safetensors index headers).
+- Standard shell tools (`nvidia-smi`, `rocm-smi`, `sysctl -n hw.memsize`, `free -h`, `df -h`, `<MODEL>/config.json`) work anywhere.
 - Optional one-command shortcuts when `fitq` is installed:
   - `fitq probe --json` — `< 2 s` hardware, memory, compiler, and package summary.
-  - `fitq plan <MODEL> --json` — zero-weight-load sizing menu (GPU weights vs. host tables kept separate).
+  - `fitq plan <MODEL> --json` — zero-weight-load sizing menu (GPU weights vs. host RAM tables kept separate).
 
 ---
 
-## Step 2: Open-Ended, Grounded Conversation (Not a Form)
+## Step 2: Plain-English, Grounded Conversation (Not a Form or Manual)
 
-Once you know the hardware and model, open with a **short, helpful, open-ended message tailored to that specific model and machine** — summarize what you saw in 2–3 lines and ask what they are aiming for (where they plan to serve it, size/quality goal, and how long they want to wait). Do **not** dump a robotic multi-question checklist.
+**Communication Rules (CRITICAL):**
+- **Keep internal jargon behind the curtain:** Do **not** throw implementation terms (`Cholesky`, `CPU-BLAS`, `H_out`/`H_in`, `LDLQ`, `Hadamard blocks`, `KL`, `int8row`, `fla`, `causal_conv1d`, `16x8K`, `Smart MoE`) at non-technical users unless they ask for technical details. Translate concepts into plain outcomes: **quality, speed, GPU VRAM, system RAM, image support, and faster token generation**.
+- **Open short and conversational (Turn 1):** Summarize what fits on their machine in 2–3 plain lines and ask an open-ended question about what they want (where they'll run it, how much context/quality they care about, and how long they're happy to wait). **Do not dump a full CLI block or robotic checklist on Turn 1** before hearing what they want.
+- **Match a hands-off user's brevity:** If someone says *"just give me the best quant for my hardware"* or *"I don't care about details"*, give **one** clear recommendation (leaving comfortable GPU VRAM headroom for context!), a 2–3 line plain-English explanation, and ask only the 1–2 choices that genuinely change the output (e.g., whether they want image support or plan to share it). **Never silently drop Vision** (`--vision omit`) unless they say they don't need images — default `--vision int8` is tiny (`~0.5–1 GB`).
 
-### Plain-English Explainer Cheatsheet (Share ONLY When Relevant to Their Model)
+### Options Cheatsheet (Translate to Plain English & Share ONLY When Relevant)
 
 - **Presets (`--preset balanced|max|fast`, all `starts=1` by default):**
-  - `balanced` *(default)*: 2-sided `H_out` rounding; on MoE `>= 1.75 bpw`, uses **Smart MoE** (a single fast routing+energy pass + depth prior, skipping full 2-point sensitivity); on Dense or MoE `< 1.75 bpw`, runs lighter 16-row sensitivity.
-  - `max`: flagship quality — full 32-row sensitivity + low-bit verification + `16x8K` long-context calibration + 2-sided `H_out`.
-  - `fast`: quickest turnaround — 1-sided `H_in` only (skips `H_out`), `Knee_Safe` fast beams, and Smart MoE on MoE models.
-- **Vision tower (VLMs only):** `--vision int8` *(default, ~2x smaller with near-zero loss)*, `exact` *(as shipped)*, or `omit` *(drop vision weights for text-only serving)*.
-- **Built-in MTP head vs. external drafter:** `--mtp keep` *(default, packed 4-bit; override with `--mtp-code fq5|asshipped`)* keeps native multi-token prediction; pass `--mtp omit` if serving with a separate speculative drafter (e.g., `DFlash2`, converted separately via `fitq drafter` using unrotated `plain8` by default).
-- **Host-side lookup tables (PLE / n-gram models only):** live in **host RAM**, not GPU VRAM. Default `--table int8row` preserves full quality; `--table fq6` or `--table fq4` can save **25–30 GB of host RAM and disk** on large table models when host memory is tight.
-- **`--single-node` (IMPORTANT WARNING):** enables uncapped wide input Hadamard blocks **strictly for 1-GPU serving with NO tensor-parallel split**. **Never** enable `--single-node` for multi-GPU single-machine TP (`--tp 2/4/8`) or public Hugging Face uploads — the default caps row-parallel input blocks at `128` for universal out-of-the-box TP compatibility.
-- **Manual per-role widths (zero-sensitivity shortcut):** `--role-widths core=6,experts=4` (MoE) or `--role-widths core=6,mlp=4` (Dense) pins every role directly (`core` = `attn`, `linear_attn`, `shared`, `mlp`; any explicit role overrides `core`). When all roles in the model are pinned to a single width, you can omit `--bpw`/`--size` completely — FITQ auto-skips sensitivity (`0 min`) and goes straight to Hessian capture + LDLQ rounding.
-- **MoE decode-speed bias:** `--prefer-speed` (and/or `--max-codes 3`) caps always-read dense layers and trims distinct expert codes per layer for higher tokens/sec.
-- **Multi-bitrate lineups:** reuse one sensitivity pass across multiple bitrates (e.g., `2.0`, `3.2`, `4.0`, `5.0 bpw`) via `--sensitivity <WORK>/sensitivity` so you only pay the sensitivity cost once.
-- **Custom calibration data:** default uses the bundled 7-domain corpus offline; pass `--calib <file.jsonl|dir>` for domain-matched data, or generate on-policy text from an unquantized OpenAI-compatible server with `fitq self-calib`.
+  - `balanced` *(default)*: great everyday quality-vs-speed trade-off (2-sided rounding; fast routing-aware pass on MoE `>= 1.75 bpw`, light sensitivity on Dense or MoE `< 1.75 bpw`).
+  - `max`: flagship quality — deepest layer analysis + long-context calibration + 2-sided rounding.
+  - `fast`: quickest turnaround — skips the heavy output-sensitivity pass and uses fast search beams.
+- **Image support (Vision models only):** `--vision int8` *(default — half the size, near-zero quality loss)*, `exact` *(untouched)*, or `omit` *(drop images for text-only use)*.
+- **Built-in fast drafting (`MTP`, if the model has one):** Explain simply as *"a built-in speed booster that lets compatible engines predict multiple tokens at once"*. Default `--mtp keep` keeps it compact (4-bit; override with `--mtp-code fq5|asshipped`); use `--mtp omit` only if they'll pair the model with a separate external drafter (converted via `fitq drafter` using unrotated `plain8`).
+- **System-RAM lookup tables (PLE / n-gram models only):** Stored in **regular system RAM**, not GPU VRAM. Default `--table int8row` keeps full quality; `--table fq6` or `--table fq4` can cut **10–30 GB of system RAM and download size** when users have tighter system RAM (e.g., 32 GB machines).
+- **`--single-node` (IMPORTANT WARNING):** Slightly boosts quality **strictly for 1-GPU serving with no multi-GPU split**. **Never** enable `--single-node` for multi-GPU serving inside one PC (`--tp 2/4/8`) or public Hugging Face uploads — the default works everywhere out of the box.
+- **Manual per-role widths (zero-sensitivity shortcut):** `--role-widths core=6,experts=4` (MoE) or `--role-widths core=6,mlp=4` (Dense) pins every role directly (`core` = `attn`, `linear_attn`, `shared`, `mlp`; explicit roles override `core`). When all roles are pinned to one width, omit `--bpw`/`--size` completely — FITQ auto-skips sensitivity (`0 min`).
+- **MoE decode-speed bias:** `--prefer-speed` (and/or `--max-codes 3`) trades a tiny bit of quality for higher generation speed on MoE models.
+- **Multi-bitrate lineups:** Reuse one sensitivity scan across multiple sizes (e.g., `2.0`, `3.2`, `4.0 bpw`) via `--sensitivity <WORK>/sensitivity` so you only measure once.
+- **Custom calibration data:** Default uses the bundled 7-domain corpus offline; pass `--calib <file.jsonl|dir>` for domain-matched text, or generate self-calibration text with `fitq self-calib`.
 - **Output head & embeddings:** `--head plain8|fq6|exact` (default auto/plain8) and `--embedding int8row|fq6|fq4|exact` (default `int8row`).
 
 ---
@@ -55,9 +57,12 @@ Once you know the hardware and model, open with a **short, helpful, open-ended m
 ## Step 3: Honest ETAs & Safe Execution Spine
 
 ### Honest ETAs (No Hardcoded Model-Minute Tables)
-Never invent or quote a memorized wall-clock table for a model you haven't timed on the user's hardware.
-- Explain clearly what drives total runtime: **kept parameter count**, **dense vs. MoE** (expert count & routing), **preset** (`fast` vs. `balanced` vs. `max`), **GPU class** (`1/2` vs. `1/64` FP64, ROCm, or Apple Silicon MPS), and **GPU count** (`--gpus auto` shards sensitivity, Smart MoE routing, `H_out`, and conversion across visible GPUs).
-- When the user wants a real ETA before committing to a multi-hour run, **offer an optional ~1–2 minute live 1-layer timing probe** on their actual model and GPU (`python -m fitq.convert.driver --layers 0 ...` or a quick 1-layer benchmark) and scale transparently from the measured per-layer pace.
+Never invent or quote a memorized wall-clock table for a model you haven't timed on the user's machine.
+- Explain simply what drives runtime: model size, dense vs. MoE, preset (`fast` / `balanced` / `max`), GPU speed, and GPU count (`--gpus auto` shards work across visible GPUs).
+- When the user wants a real ETA before committing to a long run, **offer an optional ~1–2 minute 1-layer timing test** on their actual model and GPU:
+  1. Prepare a tiny local calibration cache once: `python -m fitq.text.ingest --model <MODEL> --out <TMP_CALIB>`
+  2. Time layer 0 directly: `python -m fitq.convert.driver --model <MODEL> --text <TMP_CALIB> --bits 4 --format 2.0-dev --layers 0 --out <TMP_PROBE>`
+  3. Scale transparently from the measured per-layer pace and delete `<TMP_PROBE>` / `<TMP_CALIB>`.
 
 ### Primary Execution Spine (`fitq convert`)
 `fitq convert` keeps 6 everyday flags in `--help` (`--bpw`/`--size`, `--preset`, `--calib`, `--gpus`, `--shard-gb`, `--eval`, plus `-y`); run `fitq convert --help-all` for all advanced options.
@@ -70,10 +75,10 @@ fitq convert <MODEL> <OUT> --size 14G --preset balanced --eval
 # Flagship quality with automatic verify + held-out eval
 fitq convert <MODEL> <OUT> --bpw 3.2 --preset max --eval -y
 
-# Quick turnaround (1-sided H_in, Knee_Safe fast beams, Smart MoE on MoE)
+# Quick turnaround
 fitq convert <MODEL> <OUT> --bpw 4.0 --preset fast -y
 
-# Manual role-pinned conversion (no --bpw needed, 0 min sensitivity, keeps LDLQ rounding)
+# Manual role-pinned conversion (no --bpw needed, skips sensitivity)
 fitq convert <MODEL> <OUT> --role-widths core=6,experts=4
 ```
 
@@ -81,7 +86,7 @@ fitq convert <MODEL> <OUT> --role-widths core=6,experts=4
 When power users need custom per-layer width maps, multi-bitrate sweeps, or custom orchestration, every stage can also be run directly:
 - **Measure sensitivity once:** `python -m fitq.budget.auto_sensitivity --model <MODEL> --text <CALIB> --out <SENS_DIR> --format 2.0-dev`
 - **Synthesize or hand-edit a per-layer width map (`qf-widthmap/1`):** `python -m fitq.budget.automap` (or `fitq plan <MODEL> --bpw 3.2 --sensitivity <SENS_DIR> --write-map my_map.json`), edit any layer/unit width in `my_map.json`, then pass `--width-map my_map.json` to `fitq convert`.
-- **Direct low-level converter driver:** `python -m fitq.convert.driver --model <MODEL> --bits 4 --format 2.0-dev --width-map my_map.json --out <OUT>` (supports `--layers 0` for a fast 1-layer timing probe).
+- **Direct low-level converter driver:** `python -m fitq.convert.driver --model <MODEL> --text <CALIB> --bits 4 --format 2.0-dev --width-map my_map.json --out <OUT>`
 - **Standalone verification, evaluation, comparison & drafter:**
   - `fitq verify <OUT>`
   - `fitq eval <ORIG> <OUT> --out <OUT>/eval_report.json`
@@ -97,14 +102,14 @@ During any multi-stage conversion, check system health periodically and surface 
 - **GPU util, VRAM & health:** `nvidia-smi` (or `rocm-smi`) — catch idle GPUs, unexpected VRAM holders, or thermal throttling early.
 - **Host RAM & swap:** `free -h` — confirm swap stays near zero and RSS does not creep monotonically across layers; cap future runs with `--max-ram` if RAM climbs past 75%.
 - **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (pass `--low-disk` if disk headroom is tight).
-- **Minute-1 warnings:** watch stderr for missing `fla`/`causal_conv1d`, stitched calibration rows, or very-low-bitrate (`< 1.5 bpw`) advisories.
+- **Minute-1 warnings:** watch stderr for missing linear-attention packages, stitched calibration rows, or very-low-bitrate advisories.
 
-### Cryptographic Crash-Resume
+### Safe Stop & Crash-Resume
 FITQ writes an atomic `pipeline_state.json` keyed by a deterministic SHA-256 plan signature inside `<OUT>.work/`.
-- If interrupted (SIGINT, SIGTERM, power loss, or `--max-hours H` exit code `3`), **re-run the exact same command** to resume cleanly from the last completed stage or layer.
+- To stop at any time (or after a power loss/crash), just interrupt manually (Ctrl-C / SIGINT) and **re-run the exact same command** later to pick up cleanly from the last completed stage or layer.
 - Never mix incompatible flags on an existing `--work` directory — FITQ refuses signature mismatches loudly.
 
 ### Post-Conversion Gate
 Before declaring a checkpoint ready to serve or upload, confirm:
-1. `fitq verify <OUT>` reports **PASS** (SHA-256 integrity, valid codes, finite non-zero scales, native TP compatibility).
-2. `fitq eval <ORIG> <OUT> --out <OUT>/eval_report.json` (or `--eval` during `fitq convert`) reports **Equal-Domain Macro KL**, **Doc Median KL**, **Pooled KL**, **Top-1 agreement**, **HC flip rate**, and **on-disk footprint (GPU weights + host tables separately)**.
+1. `fitq verify <OUT>` reports **PASS** (integrity, valid codes, finite non-zero scales, native TP compatibility).
+2. `fitq eval <ORIG> <OUT> --out <OUT>/eval_report.json` (or `--eval` during `fitq convert`) reports quality metrics and separate GPU-weight vs. host-table footprints — summarize the result to the user in plain English unless they ask for the raw metrics.
