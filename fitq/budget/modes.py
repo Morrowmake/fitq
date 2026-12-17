@@ -33,6 +33,301 @@ BLENDED_FREQ_FLOOR: float = 0.75
 BLENDED_FREQ_ALPHA: float = 0.25
 BLENDED_FISHER_BETA: float = 0.5
 BLENDED_EB_K0: float = DEFAULT_EB_K0
+DEFAULT_PERSONAL_LAYER_WEIGHT: float = 0.5
+CROSS_LAYER_SAFE_FLOOR_MAX_DROP_BITS: float = 0.5
+
+
+def validate_personal_layer_weight(
+    weight: float | None,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> float:
+    """Validate cross-layer personal sensitivity weight in ``[0.0, 1.0]`` (default ``0.5``)."""
+    if weight is None:
+        return DEFAULT_PERSONAL_LAYER_WEIGHT
+    if isinstance(weight, bool):
+        raise error_cls(f"--personal-layer-weight must be a finite number in [0.0, 1.0], got {weight!r}")
+    try:
+        val = float(weight)
+    except (TypeError, ValueError):
+        raise error_cls(f"--personal-layer-weight must be a finite number in [0.0, 1.0], got {weight!r}") from None
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise error_cls(f"--personal-layer-weight must be in [0.0, 1.0], got {weight!r}")
+    return val
+
+
+def safe_floor_index(
+    cands: tuple[str, ...],
+    gen_idx: int,
+    w_bits: dict[str, float],
+    *,
+    max_drop_bits: float = CROSS_LAYER_SAFE_FLOOR_MAX_DROP_BITS,
+    max_drop_steps: int = 1,
+) -> int:
+    """Return lowest allowed index ``j <= gen_idx`` within ``max_drop_steps`` and ``max_drop_bits`` of ``cands[gen_idx]``."""
+    if not cands:
+        return 0
+    gi = max(0, min(len(cands) - 1, int(gen_idx)))
+    min_bits = float(w_bits[cands[gi]]) - float(max_drop_bits) - 1e-9
+    lo_idx = max(0, gi - max(0, int(max_drop_steps)))
+    for j in range(lo_idx, gi + 1):
+        if float(w_bits[cands[j]]) >= min_bits:
+            return j
+    return gi
+
+
+def safe_floor_width_from_mean(
+    cands: tuple[str, ...],
+    mean_bits: float,
+    w_bits: dict[str, float],
+    *,
+    max_drop_bits: float = CROSS_LAYER_SAFE_FLOOR_MAX_DROP_BITS,
+) -> str:
+    """Return lowest candidate code ``w`` with ``bits(w) >= mean_bits - max_drop_bits`` (and ``<= mean_bits`` for feasibility)."""
+    if not cands:
+        raise ValueError("cands must be non-empty")
+    m_b = float(mean_bits)
+    min_bits = m_b - float(max_drop_bits) - 1e-9
+    idx = len(cands) - 1
+    for j, w in enumerate(cands):
+        if float(w_bits[w]) >= min_bits:
+            idx = j
+            break
+    while idx > 0 and float(w_bits[cands[idx]]) > m_b + 1e-9:
+        idx -= 1
+    return cands[idx]
+
+
+def apply_depth_multipliers(
+    sens_curves: dict[str, dict[str, float]],
+    units: list[Any],
+    depth_mults: dict[int, float],
+) -> dict[str, dict[str, float]]:
+    """Apply precomputed general MoE depth-rebalance multipliers to expert units (preserving dense/expert mass ratio)."""
+    if not depth_mults:
+        return {uid: dict(row) for uid, row in sens_curves.items()}
+    exp_layer_by_uid = {u.uid: int(u.layer) for u in units if getattr(u, "is_expert", False)}
+    raw_exp_tot = 0.0
+    adj_exp_tot = 0.0
+    for uid, row in sens_curves.items():
+        lay = exp_layer_by_uid.get(uid)
+        if lay is None:
+            continue
+        m = float(depth_mults.get(lay, 1.0))
+        u_sum = sum(max(0.0, float(wv)) for wv in row.values())
+        raw_exp_tot += u_sum
+        adj_exp_tot += u_sum * m
+    renorm = (raw_exp_tot / adj_exp_tot) if (raw_exp_tot > 1e-18 and adj_exp_tot > 1e-18) else 1.0
+    out: dict[str, dict[str, float]] = {}
+    for uid, row in sens_curves.items():
+        lay = exp_layer_by_uid.get(uid)
+        if lay is not None:
+            eff_m = float(depth_mults.get(lay, 1.0)) * renorm
+            out[uid] = {wk: float(wv) * eff_m for wk, wv in row.items()}
+        else:
+            out[uid] = dict(row)
+    return out
+
+
+def compute_cross_layer_safe_floors(
+    *,
+    solve_units: list[Any],
+    allowed: dict[str, tuple[str, ...]],
+    gen_sens_curves: dict[str, dict[str, float]],
+    proxy_q,
+    sens_calib_scale: float,
+    target_solve_bytes: float,
+    target_bpw: float,
+    strict_cap: bool,
+    speed_weight: float,
+    w_bits: dict[str, float],
+    w_mse: dict[str, float],
+    is_moe: bool,
+    is_20: bool,
+    n_experts: int,
+    topk: int,
+    eff_pe_allow_lowbit: bool,
+    eff_solver_max_codes: int | None,
+    eff_max_expert_codes: int | None,
+    eff_expert_role_widths: tuple[str, ...] | None,
+    cand_widths: tuple[str, ...],
+    use_per_expert: bool,
+    per_expert_global: bool,
+    sensitivity_dir: Path,
+    routed_energy: Any,
+    expert_errors: dict[str, list[float]],
+    is_fisher_sens: bool,
+    eff_within_layer_mode: str,
+    per_expert_beta: float,
+    per_expert_combine: str,
+    per_expert_max_weight: float,
+    role_mse_by_kind: dict[str, dict[str, float]],
+    lm_head_unit: Any,
+    head_in_dp: bool,
+    head_in_solver: bool,
+    head_al: tuple[str, ...] | None,
+    fmt: str,
+    active_read_fn,
+    load_route_counts_fn,
+    compute_usage_fn,
+    compute_pe_weights_fn,
+    solve_dp_fn,
+) -> tuple[dict[str, tuple[str, ...]], dict[int, str], str | None]:
+    """Compute Pass-1 general-calibration baseline widths and enforce ``-0.5 bpw`` / 1-step cross-layer safe floors."""
+    from fitq.budget.fisher_stage import load_expert_fisher_weights
+    from fitq.budget.global_alloc import expert_kind_of_unit, solve_global_per_expert
+    from fitq.budget.preset_helpers import price_lm_head_from_trunk
+
+    def gen_base_q(u: Any, w: str) -> float:
+        return gen_sens_curves[u.uid][w] if u.uid in gen_sens_curves else sens_calib_scale * proxy_q(u, w)
+
+    floored_allowed: dict[str, tuple[str, ...]] = dict(allowed)
+    layer_safe_floor_widths: dict[int, str] = {}
+    head_floor_w: str | None = None
+
+    gen_global_res: dict[str, Any] | None = None
+    if use_per_expert and per_expert_global and n_experts > 1:
+        gen_rc = load_route_counts_fn(sensitivity_dir)
+        gen_usage: dict[int, tuple[list[float], list[float]]] = {}
+        gen_p_true: dict[int, list[float]] = {}
+        if gen_rc is not None:
+            for u in solve_units:
+                if u.is_expert and u.layer not in gen_usage:
+                    ures = compute_usage_fn(
+                        u.layer, n_experts, gen_rc, combine=per_expert_combine, max_weight=per_expert_max_weight,
+                    )
+                    if ures is not None:
+                        gen_usage[u.layer] = ures
+                        gen_p_true[u.layer] = ures[1]
+        gen_k_cap = 1 if eff_max_expert_codes == 1 else (3 if is_20 else None)
+        gen_ef_w = (
+            load_expert_fisher_weights(sensitivity_dir, n_experts, beta=per_expert_beta, scoring_mode="blended")
+            if (is_fisher_sens and eff_within_layer_mode == "direct_fisher" and gen_k_cap != 1)
+            else None
+        )
+        gen_exp_w: dict[str, list[float]] = {}
+        for u in solve_units:
+            if not u.is_expert:
+                continue
+            if u.layer not in gen_p_true:
+                gen_p_true[u.layer] = [1.0 / float(n_experts)] * n_experts
+            if gen_k_cap == 1:
+                gen_exp_w[u.uid] = [1.0] * n_experts
+                continue
+            ek_u = expert_kind_of_unit(u)
+            ef_vec = gen_ef_w.get(ek_u, {}).get(int(u.layer)) if gen_ef_w else None
+            if ef_vec is not None and len(ef_vec) == n_experts:
+                gen_exp_w[u.uid] = ef_vec
+                continue
+            if gen_rc is not None:
+                w_res = compute_pe_weights_fn(
+                    u, n_experts, gen_rc,
+                    expert_err_vec=expert_errors.get(u.uid), routed_energy=routed_energy,
+                    combine=per_expert_combine, max_weight=per_expert_max_weight,
+                    beta=per_expert_beta, usage_res=gen_usage.get(u.layer),
+                )
+                if w_res is not None:
+                    gen_exp_w[u.uid] = w_res[0]
+                    continue
+            gen_exp_w[u.uid] = [1.0] * n_experts
+
+        def _gen_read(u: Any, w: str, n_u: int) -> float:
+            return active_read_fn(u, w, n_u, topk, n_experts, p_true=gen_p_true.get(u.layer))
+
+        if gen_exp_w:
+            gen_global_res = solve_global_per_expert(
+                solve_units=solve_units, allowed=allowed, base_q=gen_base_q, active_read_fn=_gen_read,
+                n_experts=n_experts, topk=topk, expert_weights_by_uid=gen_exp_w, p_true_by_layer=gen_p_true,
+                role_mse_by_kind=role_mse_by_kind, target_solve_bytes=target_solve_bytes, target_bpw=target_bpw,
+                strict_cap=strict_cap, speed_weight=speed_weight, allow_lowbit=eff_pe_allow_lowbit,
+                max_codes=eff_solver_max_codes, max_expert_codes_per_layer=gen_k_cap,
+                expert_safe_floor=False, allowed_expert_widths=eff_expert_role_widths,
+                cand_widths=cand_widths, fmt=fmt, width_bits=w_bits, width_mse=w_mse,
+            )
+
+    if gen_global_res is not None:
+        d_pos = gen_global_res["dense_pos"]
+        e_ws = gen_global_res["expert_widths"]
+        floor_bits_all = 0.5 if is_20 else (2.0 if eff_pe_allow_lowbit else 3.0)
+        max_bits_all = 8.0 if is_20 else 6.0
+        exp_cands = tuple(
+            w for w in cand_widths
+            if floor_bits_all - 1e-9 <= float(w_bits[w]) <= max_bits_all + 1e-9
+            and (eff_expert_role_widths is None or w in eff_expert_role_widths)
+        )
+        by_layer_units: dict[int, list[Any]] = {}
+        for u in solve_units:
+            if u.uid in d_pos:
+                al_u = allowed[u.uid]
+                f_idx = safe_floor_index(al_u, d_pos[u.uid], w_bits)
+                floored_allowed[u.uid] = al_u[f_idx:]
+            elif u.is_expert and u.uid in e_ws:
+                by_layer_units.setdefault(int(u.layer), []).append(u)
+        for lay, l_units in sorted(by_layer_units.items()):
+            tot_n = 0.0
+            tot_b = 0.0
+            for u in l_units:
+                ws_u = e_ws[u.uid]
+                mean_u = sum(float(w_bits[w]) for w in ws_u) / float(len(ws_u))
+                tot_n += float(u.numel)
+                tot_b += float(u.numel) * mean_u
+            lay_mean = tot_b / max(tot_n, 1.0)
+            cands_l = exp_cands if exp_cands else allowed[l_units[0].uid]
+            fw = safe_floor_width_from_mean(cands_l, lay_mean, w_bits)
+            layer_safe_floor_widths[lay] = fw
+            fw_bits = float(w_bits[fw])
+            for u in l_units:
+                al_u = tuple(w for w in allowed[u.uid] if float(w_bits[w]) >= fw_bits - 1e-9)
+                floored_allowed[u.uid] = al_u if al_u else (allowed[u.uid][-1],)
+        if not head_in_dp and is_20 and head_in_solver and lm_head_unit is not None and head_al:
+            w_h_gen, _ = price_lm_head_from_trunk(
+                lm_head_unit=lm_head_unit, head_allowed=head_al, solve_units=solve_units,
+                allowed=allowed, pos=d_pos, raw_q=gen_base_q, base_q=gen_base_q,
+                global_pe_res=gen_global_res, speed_weight=speed_weight,
+            )
+            if w_h_gen in head_al:
+                head_floor_w = head_al[safe_floor_index(head_al, head_al.index(w_h_gen), w_bits)]
+        return floored_allowed, layer_safe_floor_widths, head_floor_w
+
+    op_w = {u.uid: min(allowed[u.uid], key=lambda w: abs(float(w_bits[w]) - float(target_bpw))) for u in solve_units}
+    s_q = sum(gen_base_q(u, op_w[u.uid]) for u in solve_units) or 1.0
+    s_r1 = sum(active_read_fn(u, op_w[u.uid], 1, topk, n_experts) for u in solve_units) or 1.0
+    s_r8 = sum(active_read_fn(u, op_w[u.uid], 8, topk, n_experts) for u in solve_units) or 1.0
+
+    def _gen_cost(u: Any, w: str) -> float:
+        qn = gen_base_q(u, w) / s_q
+        if speed_weight <= 0.0:
+            return qn
+        rn = 0.5 * (active_read_fn(u, w, 1, topk, n_experts) / s_r1) + 0.5 * (active_read_fn(u, w, 8, topk, n_experts) / s_r8)
+        return (1.0 - speed_weight) * qn + speed_weight * rn
+
+    gen_pos, _ = solve_dp_fn(solve_units, allowed, _gen_cost, target_solve_bytes, strict_cap=strict_cap)
+    if eff_max_expert_codes == 1 and is_moe and not use_per_expert:
+        by_l_ex: dict[int, list[Any]] = {}
+        for u in solve_units:
+            if u.is_expert:
+                by_l_ex.setdefault(int(u.layer), []).append(u)
+        for _l, l_units in by_l_ex.items():
+            if len(l_units) > 1:
+                ws_l = [allowed[u.uid][gen_pos[u.uid]] for u in l_units]
+                if len(set(ws_l)) > 1:
+                    w_min = min(ws_l, key=lambda wk: float(w_bits[wk]))
+                    for u in l_units:
+                        if w_min in allowed[u.uid]:
+                            gen_pos[u.uid] = allowed[u.uid].index(w_min)
+    for u in solve_units:
+        al_u = allowed[u.uid]
+        f_idx = safe_floor_index(al_u, gen_pos[u.uid], w_bits)
+        floored_allowed[u.uid] = al_u[f_idx:]
+    if not head_in_dp and is_20 and head_in_solver and lm_head_unit is not None and head_al:
+        w_h_gen, _ = price_lm_head_from_trunk(
+            lm_head_unit=lm_head_unit, head_allowed=head_al, solve_units=solve_units,
+            allowed=allowed, pos=gen_pos, raw_q=gen_base_q, base_q=gen_base_q,
+            global_pe_res=None, speed_weight=speed_weight,
+        )
+        if w_h_gen in head_al:
+            head_floor_w = head_al[safe_floor_index(head_al, head_al.index(w_h_gen), w_bits)]
+    return floored_allowed, layer_safe_floor_widths, head_floor_w
 
 
 def resolve_alloc_mode(

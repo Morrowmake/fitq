@@ -527,6 +527,8 @@ def build_automap_kwargs(
         kw["expert_safe_floor"] = True
     if opts.get("personal_sensitivity_dir") is not None:
         kw["personal_sensitivity_dir"] = Path(opts["personal_sensitivity_dir"])
+    if opts.get("personal_layer_weight") is not None:
+        kw["personal_layer_weight"] = float(opts["personal_layer_weight"])
     return kw
 
 

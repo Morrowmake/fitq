@@ -864,3 +864,224 @@ def test_automap_storage_bytes_includes_exact_out_signs_and_in_signs(tmp_path: P
     head_wk = next(k for k, v in automap.WIDTH_CODE_20.items() if v == head_w)
     recomputed_text_bytes = info20["fixed_text_non_head_bytes"] + hu20.storage_bytes(head_wk) + recomputed_trunk
     assert res_pe["summary"]["text_gpu_vram_gib"] == pytest.approx(recomputed_text_bytes / float(mem.GIB), abs=1e-4)
+
+
+# ---------------------------------------------------------------------------------------------------- 7. Cross-Layer Safe Floor (-0.5 bpw) + K=3 Personalization
+def test_safe_floor_index_edge_cases():
+    w_order = automap.WIDTH_ORDER_20
+    w_bits = automap.WIDTH_BITS_20
+    # Already at lowest allowed -> 0 drop
+    assert modes.safe_floor_index(w_order, 0, w_bits) == 0
+    # Mid-ladder 0.5-bit step -> exact -0.5 bpw (-1 step)
+    i_fq3 = w_order.index("fq3")
+    assert w_order[modes.safe_floor_index(w_order, i_fq3, w_bits)] == "fq2p5"
+    # Low-rate 0.25-bit step -> -1 step (-0.25 bpw <= 0.5 bpw)
+    i_fq2 = w_order.index("fq2")
+    assert w_order[modes.safe_floor_index(w_order, i_fq2, w_bits)] == "fq1p75"
+    # Top plain8 -> 0 drop (dropping to fq6 would be -2.0 bpw > 0.5 bpw)
+    i_p8 = w_order.index("8")
+    assert w_order[modes.safe_floor_index(w_order, i_p8, w_bits)] == "8"
+    # Mean-based layer safe floor: always within [mean - 0.5, mean] on [0.5, 6.0]
+    assert modes.safe_floor_width_from_mean(w_order, 3.00, w_bits) == "fq2p5"
+    assert modes.safe_floor_width_from_mean(w_order, 3.25, w_bits) == "fq3"
+    assert modes.safe_floor_width_from_mean(w_order, 2.45, w_bits) == "fq2"
+    assert modes.safe_floor_width_from_mean(w_order, 0.50, w_bits) == "fq0p5"
+    # Planted-fault control: invalid personal_layer_weight rejected loudly
+    for bad in (-0.01, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            modes.validate_personal_layer_weight(bad)
+
+
+def _layer_expert_mean_bits(groups: dict[str, str], n_layers: int, n_experts: int) -> dict[int, float]:
+    w_bits = automap.WIDTH_BITS_20
+    by_l: dict[int, list[float]] = {l: [] for l in range(n_layers)}
+    for k, w in groups.items():
+        if ".experts." not in k:
+            continue
+        parts = k.split(".")
+        l_idx = int(parts[parts.index("layers") + 1])
+        tok = parts[parts.index("experts") + 1]
+        if tok.isdigit():
+            by_l[l_idx].append(float(w_bits[w]))
+        else:
+            by_l[l_idx].extend([float(w_bits[w])] * n_experts)
+    return {l: float(np.mean(vs)) for l, vs in by_l.items() if vs}
+
+
+def test_personalize_cross_layer_safe_floor_and_k3_moe(tmp_path: Path):
+    n_layers, n_experts = 10, 16
+    m = _make_stub_moe(tmp_path / "m_xl", n_layers=n_layers, n_experts=n_experts)
+
+    def _gen_fn(l, n_e, doms):
+        rf, rh = {}, {}
+        for d in doms:
+            rh[d] = [500 if e >= 12 else 20 for e in range(n_e)]
+            rf[d] = [5000.0 if e >= 12 else 10.0 for e in range(n_e)]
+        return rf, rh
+
+    def _pers_fn(l, n_e, doms):
+        rf, rh = {}, {}
+        for d in doms:
+            rh[d] = [1000 if e < 2 else 1 for e in range(n_e)]
+            rf[d] = [1e6 if e < 2 else 1e-2 for e in range(n_e)]
+        return rf, rh
+
+    s_gen = _make_fisher_sens_dir(tmp_path / "sens_gen_xl", m, expert_weights_fn=_gen_fn)
+    s_pers = _make_fisher_sens_dir(tmp_path / "sens_pers_xl", m, expert_weights_fn=_pers_fn)
+
+    # Opposing cross-layer curves: general favors early layers 0..4, personal strongly favors late layers 5..9 (1000x vs 1e-4x)
+    for sdir, late_heavy in ((s_gen, False), (s_pers, True)):
+        sp = sdir / "sensitivity.json"
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+        for uid, curve in doc["units"].items():
+            if uid == "head":
+                continue
+            l_idx = int(uid.split(".")[0][1:])
+            if late_heavy:
+                mult = 1000.0 if l_idx >= 5 else 1e-4
+            else:
+                if l_idx < 5:
+                    mult = 20.0
+                else:
+                    mult = 0.05 if "attn" in uid else 1.0
+            doc["units"][uid] = {w: float(v) * mult for w, v in curve.items()}
+        sp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    res_gen = automap.generate(m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen)
+    g_gen = res_gen["width_map"]["groups"]
+    gen_layer_means = _layer_expert_mean_bits(g_gen, n_layers, n_experts)
+    w_bits = automap.WIDTH_BITS_20
+    ladder = list(automap._PEREXPERT_CAND_WIDTHS_20)
+
+    for lw in (0.5, 1.0):
+        res_p = automap.generate(
+            m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+            sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
+            max_expert_codes_per_layer=3, personal_layer_weight=lw,
+        )
+        sp_sum = res_p["summary"]
+        assert sp_sum["cross_layer_safe_floor"] is True
+        assert sp_sum["personal_layer_weight"] == pytest.approx(lw)
+        assert sp_sum["expert_safe_floor"] is True
+        assert sp_sum["max_expert_codes_per_layer"] == 3
+        assert sp_sum["expert_codes_per_layer_max"] <= 3
+
+        g_p = res_p["width_map"]["groups"]
+        # 1. No dense/attention unit EVER drops > 0.5 bpw below general-calibration baseline (even at lw=1.0!)
+        for k, w_g in g_gen.items():
+            if ".experts." in k:
+                continue
+            assert k in g_p
+            drop = float(w_bits[w_g]) - float(w_bits[g_p[k]])
+            assert drop <= 0.5 + 1e-9, f"lw={lw}: dense/attn unit {k} dropped {drop:.3f} bpw ({w_g} -> {g_p[k]})"
+
+        # 2. No MoE layer mean or lowest expert code drops > 0.5 bpw below general baseline, and all respect K=3 consecutive safe floor
+        p_layer_means = _layer_expert_mean_bits(g_p, n_layers, n_experts)
+        by_layer_codes = global_alloc.count_expert_codes_per_layer(res_p["width_map"])
+        for l in range(n_layers):
+            drop_l = gen_layer_means[l] - p_layer_means[l]
+            assert drop_l <= 0.5 + 1e-9, f"lw={lw}: MoE L{l} mean dropped {drop_l:.3f} bpw ({gen_layer_means[l]:.3f} -> {p_layer_means[l]:.3f})"
+            cs = sorted(by_layer_codes[l], key=lambda c: w_bits[c])
+            idxs = [ladder.index(c) for c in cs]
+            assert len(idxs) <= 3, f"lw={lw}: L{l} exceeded K=3 codes: {cs}"
+            assert (idxs[-1] - idxs[0]) <= 2, f"lw={lw}: L{l} codes {cs} outside K=3 consecutive [floor,+0.5,+1.0] window"
+            assert float(w_bits[cs[0]]) >= gen_layer_means[l] - 0.5 - 1e-9, (
+                f"lw={lw}: L{l} cold-expert code {cs[0]} dropped >0.5 bpw below general mean {gen_layer_means[l]:.3f}"
+            )
+
+        # 3. Late layers (5..9, heavily used by personal logs) genuinely get boosted on BOTH experts and attention!
+        late_exp_gen = float(np.mean([gen_layer_means[l] for l in range(5, n_layers)]))
+        late_exp_p = float(np.mean([p_layer_means[l] for l in range(5, n_layers)]))
+        assert late_exp_p > late_exp_gen + 0.05, f"lw={lw}: personal late MoE layers ({late_exp_p:.3f}) did not boost over baseline ({late_exp_gen:.3f})"
+
+        late_attn_gen = float(np.mean([w_bits[w] for k, w in g_gen.items() if ".self_attn." in k and any(f"layers.{l}." in k for l in range(5, n_layers))]))
+        late_attn_p = float(np.mean([w_bits[w] for k, w in g_p.items() if ".self_attn." in k and any(f"layers.{l}." in k for l in range(5, n_layers))]))
+        assert late_attn_p >= late_attn_gen, f"lw={lw}: personal late attention ({late_attn_p:.3f}) regressed vs baseline ({late_attn_gen:.3f})"
+
+        # 4. Personal hot experts (0, 1) get strictly higher bits than personal cold experts (12..15)
+        hot_b, cold_b = [], []
+        for k, w in g_p.items():
+            if ".experts." not in k:
+                continue
+            parts = k.split(".")
+            tok = parts[parts.index("experts") + 1]
+            if tok.isdigit():
+                ei = int(tok)
+                if ei in (0, 1):
+                    hot_b.append(w_bits[w])
+                elif ei >= 12:
+                    cold_b.append(w_bits[w])
+        assert hot_b and cold_b and float(np.mean(hot_b)) > float(np.mean(cold_b))
+
+    # CLI plan_signature tracks --personal-layer-weight distinctly
+    cdir = _make_prebuilt_calib(tmp_path / "calib_xl")
+    pdata = tmp_path / "pers_xl.jsonl"
+    pdata.write_text('{"text": "coding session"}\n', encoding="utf-8")
+    p50 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(tmp_path / "out_p50"), "--bpw", "3.2", "--personalize", str(pdata),
+        "--max-expert-codes", "3", "--personal-layer-weight", "0.5",
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    p100 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(tmp_path / "out_p100"), "--bpw", "3.2", "--personalize", str(pdata),
+        "--max-expert-codes", "3", "--personal-layer-weight", "1.0",
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert fq_quantize.plan_signature(p50) != fq_quantize.plan_signature(p100)
+
+
+def test_personalize_cross_layer_safe_floor_dense_100pct(tmp_path: Path):
+    """On a pure-dense model at 100% personal weight, NO unit drops > 0.5 bpw while personal-heavy layers boost."""
+    root = tmp_path / "m_dense_xl"
+    root.mkdir(parents=True, exist_ok=True)
+    n_layers, hidden, inter, vocab = 8, 512, 1024, 1024
+    cfg = {
+        "model_type": "llama", "architectures": ["LlamaForCausalLM"], "hidden_size": hidden,
+        "intermediate_size": inter, "num_hidden_layers": n_layers, "num_attention_heads": 8,
+        "num_key_value_heads": 4, "head_dim": hidden // 8, "vocab_size": vocab, "tie_word_embeddings": False,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens.weight": (vocab, hidden), "model.norm.weight": (hidden,), "lm_head.weight": (vocab, hidden),
+    }
+    for l in range(n_layers):
+        p = f"model.layers.{l}"
+        shapes[f"{p}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.post_attention_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.self_attn.q_proj.weight"] = (hidden, hidden)
+        shapes[f"{p}.self_attn.k_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{p}.self_attn.v_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{p}.self_attn.o_proj.weight"] = (hidden, hidden)
+        shapes[f"{p}.mlp.gate_proj.weight"] = (inter, hidden)
+        shapes[f"{p}.mlp.up_proj.weight"] = (inter, hidden)
+        shapes[f"{p}.mlp.down_proj.weight"] = (hidden, inter)
+    _write_safetensors_headers(root / "model.safetensors", shapes)
+
+    info = inspect_model(root, fmt="2.0-dev")
+    mse_by_w = automap.WIDTH_MSE_20
+
+    def _write_s(sdir: Path, late_heavy: bool) -> Path:
+        sdir.mkdir(parents=True, exist_ok=True)
+        units_out = {}
+        for u in info["units"]:
+            sc = (1000.0 if u.layer >= 4 else 1e-4) if late_heavy else (50.0 if u.layer < 4 else 1.0)
+            units_out[u.uid] = {w: sc * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+        units_out["head"] = {w: 0.05 * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+        (sdir / "sensitivity.json").write_text(json.dumps({"schema": "fitq-sensitivity/2", "method": "fisher_1bwd", "fitq_format": "2.0-dev", "units": units_out}, indent=2), encoding="utf-8")
+        return sdir
+
+    s_gen = _write_s(tmp_path / "sg_d", late_heavy=False)
+    s_pers = _write_s(tmp_path / "sp_d", late_heavy=True)
+    res_gen = automap.generate(root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen)
+    res_p100 = automap.generate(
+        root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers, personal_layer_weight=1.0,
+    )
+    g_gen, g_p = res_gen["width_map"]["groups"], res_p100["width_map"]["groups"]
+    w_bits = automap.WIDTH_BITS_20
+    for k, wg in g_gen.items():
+        drop = float(w_bits[wg]) - float(w_bits[g_p[k]])
+        assert drop <= 0.5 + 1e-9, f"dense unit {k} dropped {drop:.3f} bpw ({wg} -> {g_p[k]}) at 100% personal weight"
+    late_gen = float(np.mean([w_bits[w] for k, w in g_gen.items() if any(f"layers.{l}." in k for l in range(4, 8))]))
+    late_p = float(np.mean([w_bits[w] for k, w in g_p.items() if any(f"layers.{l}." in k for l in range(4, 8))]))
+    assert late_p > late_gen + 0.1, f"late dense layers ({late_p:.3f}) must boost over general ({late_gen:.3f})"

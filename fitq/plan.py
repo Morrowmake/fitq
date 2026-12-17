@@ -154,6 +154,7 @@ def add_targeting_arguments(
                        help="Routed-expert depth rebalancing exponent (default: 1.2; 0.0 disables)")
     # Hidden backward-compatible flag (inferred automatically from --quality max / --sensitivity)
     p.add_argument("--alloc", choices=list(automap.VALID_ALLOC), default=None, help=argparse.SUPPRESS)
+    p.add_argument("--personal-layer-weight", type=float, default=None, help=argparse.SUPPRESS)
 
 
 def parse_targeting_options(a: argparse.Namespace) -> dict:
@@ -221,7 +222,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     else:
         eff_alloc = "fast"
 
-    from fitq.budget.modes import resolve_alloc_mode
+    from fitq.budget.modes import resolve_alloc_mode, validate_personal_layer_weight
 
     mode_res = resolve_alloc_mode(
         getattr(a, "personalize", None),
@@ -229,6 +230,8 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         max_expert_codes_per_layer=getattr(a, "max_expert_codes_per_layer", None),
         error_cls=PlanError,
     )
+    raw_plw = getattr(a, "personal_layer_weight", None)
+    eff_plw = validate_personal_layer_weight(raw_plw, error_cls=PlanError) if raw_plw is not None else None
 
     return {
         "vram_gib": vram_gib,
@@ -250,6 +253,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "max_expert_codes_per_layer": mode_res["max_expert_codes_per_layer"],
         "personalize": mode_res["personalize"],
         "expert_safe_floor": mode_res["expert_safe_floor"],
+        **({"personal_layer_weight": eff_plw} if eff_plw is not None else {}),
         "vision": a.vision,
         "mtp": a.mtp,
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
