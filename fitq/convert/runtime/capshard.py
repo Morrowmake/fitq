@@ -33,6 +33,8 @@ import hashlib
 import json
 import os
 import shutil
+import threading
+import time
 from enum import Enum
 from pathlib import Path
 from types import SimpleNamespace
@@ -42,6 +44,13 @@ import torch
 FORMAT = "fitq.capshard/1"
 COMP_FORMAT = "fitq.compshard/1"
 ACCUM_STATE_FILE = "accum_state.json"
+POOL_WAVE_BATCHES = 3   # mini-wave pool count publication (~15 rows <= 16 rows at calib_bs=5)
+_XSLICE_EXACT_LOCAL = threading.local()
+_CAPSHARD_LOOPED_LOCAL = threading.local()
+
+
+def is_current_slice_looped() -> bool:
+    return bool(getattr(_CAPSHARD_LOOPED_LOCAL, "value", False))
 
 
 class AccumState(str, Enum):
@@ -423,6 +432,7 @@ def plan_id(plan: dict) -> str:
 
 
 def layer_dir(root: Path, l: int, app: int | None = None) -> Path:
+    _CAPSHARD_LOOPED_LOCAL.value = app is not None
     return Path(root) / (f"L{l:03d}.a{int(app):03d}" if app is not None else f"L{l:03d}")
 
 
@@ -436,6 +446,10 @@ def base_counts_path(d: Path, j: int) -> Path:
 
 def pool_counts_path(d: Path, j: int) -> Path:
     return Path(d) / f"s{j:03d}.pool_counts.pt"
+
+
+def pool_prog_path(d: Path, j: int) -> Path:
+    return Path(d) / f"s{j:03d}.pool_prog.pt"
 
 
 def save_slice_counts(path: Path, counts: torch.Tensor, *, early_stopped: bool = False) -> None:
@@ -465,26 +479,48 @@ def cross_slice_pool_met(
     Therefore ``sum_{p in 0..k-1} base[p] + sum_{p < j} pool_recorded[p] + own_pool_counts`` is a strict
     mathematical lower bound on the serial counts before slice ``j``'s next pool call, and if any earlier
     slice ``p < j`` already proved ``early_stopped=True``, the serial rule is guaranteed met for all later calls.
+    Also publishes mini-wave pool progress every ``POOL_WAVE_BATCHES`` batches (~15 rows) and sets
+    ``_XSLICE_EXACT_LOCAL.value`` when all base counts and earlier slices' pool counts are exact.
     """
     if stop_at is None:
+        _XSLICE_EXACT_LOCAL.value = True
         return True
     base_map: dict[int, torch.Tensor] = cache.setdefault("base", {})
     pool_map: dict[int, tuple[torch.Tensor, bool]] = cache.setdefault("pool", {})
+    prog_map: dict[int, torch.Tensor] = cache.setdefault("pool_prog", {})
     base_map[j] = own_base_counts
-    for p in range(k):
-        if p in base_map:
-            continue
-        bp = base_counts_path(d, p)
-        if bp.is_file():
-            try:
-                obj = torch.load(bp, map_location="cpu", weights_only=False)
-                if isinstance(obj, dict) and isinstance(obj.get("counts"), torch.Tensor):
-                    base_map[p] = obj["counts"].to(dtype=torch.long)
-            except Exception:
-                pass
+
+    batch_no = int(cache.get("pool_batches", 0))
+    cache["pool_batches"] = batch_no + 1
+    if batch_no > 0 and (batch_no % POOL_WAVE_BATCHES == 0):
+        save_slice_counts(pool_prog_path(d, j), own_pool_counts, early_stopped=False)
+
+    def _scan_base() -> None:
+        for p in range(k):
+            if p in base_map:
+                continue
+            bp = base_counts_path(d, p)
+            if bp.is_file():
+                try:
+                    obj = torch.load(bp, map_location="cpu", weights_only=False)
+                    if isinstance(obj, dict) and isinstance(obj.get("counts"), torch.Tensor):
+                        base_map[p] = obj["counts"].to(dtype=torch.long)
+                except Exception:
+                    pass
+
+    _scan_base()
+    # On pool batch 0 with k > 1, wait briefly (<= 2s) if sibling base_counts are almost done so slice 0
+    # immediately knows exact serial counts (0 pool spill) and all slices skip pool if base already met stop_at.
+    if batch_no == 0 and k > 1 and len(base_map) < k and d.is_dir():
+        t_wait = time.monotonic()
+        while len(base_map) < k and (time.monotonic() - t_wait) < 2.0:
+            time.sleep(0.02)
+            _scan_base()
+
     for p in range(j):
         if p in pool_map:
             if pool_map[p][1]:
+                _XSLICE_EXACT_LOCAL.value = True
                 return True
             continue
         pp = pool_counts_path(d, p)
@@ -494,16 +530,34 @@ def cross_slice_pool_met(
                 if isinstance(obj, dict) and isinstance(obj.get("counts"), torch.Tensor):
                     es = bool(obj.get("early_stopped", False))
                     pool_map[p] = (obj["counts"].to(dtype=torch.long), es)
+                    prog_map.pop(p, None)
                     if es:
+                        _XSLICE_EXACT_LOCAL.value = True
                         return True
             except Exception:
                 pass
+        else:
+            pgp = pool_prog_path(d, p)
+            if pgp.is_file():
+                try:
+                    obj = torch.load(pgp, map_location="cpu", weights_only=False)
+                    if isinstance(obj, dict) and isinstance(obj.get("counts"), torch.Tensor):
+                        prog_map[p] = obj["counts"].to(dtype=torch.long)
+                except Exception:
+                    pass
+
+    all_base = (len(base_map) == k)
+    prev_done = all(p in pool_map for p in range(j))
+    _XSLICE_EXACT_LOCAL.value = bool(all_base and prev_done)
+
     lb = own_pool_counts.clone()
     for t in base_map.values():
         lb += t
     for p in range(j):
         if p in pool_map:
             lb += pool_map[p][0]
+        elif p in prog_map:
+            lb += prog_map[p]
     return int(lb.min()) >= int(stop_at)
 
 
@@ -612,10 +666,65 @@ class CallLog:
         self.recd = recd
         self.ntok = {"base": [], "pool": []}
         self.batches = {"base": 0, "pool": 0}
+        self._pending_base_freeze = False
+        self._exact_combined = False
+        self._base_frozen = False
+        self._online_base_meta: dict | None = None
+        self._online_shm_dirs: list[Path] = []
+        self._pool_spilled_flags: list[bool] = []
+        if recd is not None and getattr(recd, "_online", None) is not None:
+            recd._in_capshard = True
+            recd._spill_this_call = False
+            recd._on_stop_at_cb = self._on_stop_at
+
+    def _write_online_gram(self, kind: str) -> dict | None:
+        from fitq.convert.expert_tap_fast import _ETAP_SHM_LOC_NAME, _choose_etap_storage_dir, _triu_layout
+
+        r = self.recd
+        if r is None or r._online is None or r._online.N == 0:
+            return None
+        on = r._online
+        _, _, tot_elems = _triu_layout(on.E, on.D, on.I)
+        tag = f"cap_{kind}_{os.getpid()}_{time.time_ns()}"
+        # Pack per-slice Gram sums in FP32 (already accumulated in FP64 on GPU): 2x smaller shm & D2H,
+        # summed in exact FP64 across slices during merge (< 1e-6 rel_err).
+        store_dir, in_shm = _choose_etap_storage_dir(r._online_spill, tot_elems * 4, tag)
+        bp = store_dir / f"{kind}_gram.bin"
+        meta = on.write_packed_bin(bp, dtype=torch.float32)
+        meta["in_shm"] = bool(in_shm)
+        if in_shm:
+            meta["shm_dir"] = str(store_dir)
+            self._online_shm_dirs.append(store_dir)
+            if r._online_spill is not None:
+                r._online_spill.mkdir(parents=True, exist_ok=True)
+                (r._online_spill / f"{kind}.{_ETAP_SHM_LOC_NAME}").write_text(str(store_dir), encoding="utf-8")
+        return meta
+
+    def _on_stop_at(self, _stop_at) -> None:
+        if self._base_frozen or self._exact_combined or self.recd is None or self.recd._online is None:
+            return
+        # Defer freezing base until pool batch 0's before(): if exact serial counts are already known
+        # (always true for slice 0 once base_counts finish), base+pool stay in one GPU buffer (0 split!).
+        self._pending_base_freeze = True
 
     def before(self) -> None:
         r = self.recd
         if r is not None:
+            if getattr(r, "_online", None) is not None:
+                if self._pending_base_freeze:
+                    self._pending_base_freeze = False
+                    if bool(getattr(_XSLICE_EXACT_LOCAL, "value", False)):
+                        self._exact_combined = True
+                        r._spill_this_call = False
+                    else:
+                        self._base_frozen = True
+                        self._online_base_meta = self._write_online_gram("base")
+                        r._online.reset_accum()
+                        r._spill_this_call = True
+                elif self._base_frozen:
+                    r._spill_this_call = not bool(getattr(_XSLICE_EXACT_LOCAL, "value", False))
+                else:
+                    r._spill_this_call = False
             self.takes = bool(r.on) and (r.stop_at is None or int(r.counts.min()) < r.stop_at)
             self.c0, self.n0 = len(r.per_call), r.ntok
 
@@ -630,21 +739,55 @@ class CallLog:
                                f"(one expert call per layer forward)")
         if got:
             self.ntok[part].append(r.ntok - self.n0)
+            if part == "pool" and getattr(r, "_online", None) is not None:
+                self._pool_spilled_flags.append(bool(r._spill_this_call))
 
 
 def partial(plan: dict, j: int, hooks, recd, log: CallLog, spill: Path | None, *, reduced: bool = False, **extra) -> dict:
     """slice j's partial: the statistics hooks' fp64 sums (omitted when `reduced=True`, already accumulated into the
     shared in-place accumulator), token counts and leader map (host copies), the recorder's per-call counts and tokens
-    split into base / pool, its calls (the shard entries of its spill directory, or the tensors) and the number of pool
-    batches it forwarded"""
+    split into base / pool, its calls (the shard entries of its spill directory, or the tensors, or online Gram metas)
+    and the number of pool batches it forwarded"""
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT
+
+    _CAPSHARD_LOOPED_LOCAL.value = False
     kb = len(log.ntok["base"])
     pc = recd.per_call if recd is not None else []
     calls = None
     if recd is not None and plan["inputs"]:
-        if spill is not None:   # the merged index names them '<spill dir>/<file>'
+        if getattr(recd, "_online", None) is not None:
+            if not log._base_frozen:
+                base_meta = log._write_online_gram("base")
+                pool_meta = None
+            else:
+                base_meta = log._online_base_meta
+                pool_meta = log._write_online_gram("pool") if recd._online.N > 0 else None
+            recd._online.release_gpu()
+            recd._online = None
+            spilled_list = recd.calls.shards if spill is not None else list(recd.calls)
+            si = 0
+            pool_shards = []
+            for was_spilled in log._pool_spilled_flags:
+                if was_spilled:
+                    pool_shards.append(spilled_list[si])
+                    si += 1
+                else:
+                    pool_shards.append(None)
+            calls = {
+                "format": ONLINE_GRAM_FORMAT,
+                "dir": Path(spill).name if spill is not None else None,
+                "base_gram": base_meta,
+                "pool_gram": pool_meta,
+                "base_includes_pool": bool(log._exact_combined),
+                "pool_shards": pool_shards,
+            }
+        elif spill is not None:   # the merged index names them '<spill dir>/<file>'
             calls = {"dir": Path(spill).name, "base": recd.calls.shards[:kb], "pool": recd.calls.shards[kb:]}
         else:
             calls = {"base": recd.calls[:kb], "pool": recd.calls[kb:]}
+    elif recd is not None and getattr(recd, "_online", None) is not None:
+        recd._online.release_gpu()
+        recd._online = None
     return dict({"format": FORMAT, "plan": plan_id(plan), "slice": j,
                  "reduced": bool(reduced),
                  "H": ({} if reduced or hooks is None else {k: v.cpu() for k, v in hooks.H.items()}),
@@ -726,16 +869,223 @@ def merge_routing(parts: list, E: int, stop_at: int | None) -> SimpleNamespace:
                            stop_at=stop_at, keep=keep)
 
 
+def _unlink_online_meta(meta: dict | None) -> None:
+    if not meta:
+        return
+    bp = meta.get("bin")
+    if bp:
+        try:
+            Path(bp).unlink(missing_ok=True)
+        except OSError:
+            pass
+    sdir = meta.get("shm_dir")
+    if sdir:
+        try:
+            p = Path(sdir)
+            if p.name.startswith("fitq-"):
+                from fitq.convert.runtime.ux import unregister_shm_cleanup_path
+
+                unregister_shm_cleanup_path(p)
+                shutil.rmtree(p, ignore_errors=True)
+        except OSError:
+            pass
+
+
+def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
+    """Merge per-slice online FP64 packed-triu Grams according to exact serial-prefix ``keep[j]``.
+
+    Base+long Grams of all slices and full-kept pool slices are summed in exact FP64 in chunked passes.
+    Only an at-most-single mid-slice boundary ``0 < keep[j*] < len(pool_j*)`` leaves its ``keep[j*]``
+    spilled calls in ``tail_calls`` (keeping FP64 precomputed sums). When no boundary tail exists,
+    finalizes directly to packed-triu FP32 ``etap_gram.bin`` (half the size, zero post-capture taps!).
+    """
+    from fitq.convert.capture import SpilledCalls
+    from fitq.convert.expert_tap_fast import (
+        ONLINE_GRAM_FORMAT,
+        PrecomputedExpertGrams,
+        _ETAP_SHM_LOC_NAME,
+        _choose_etap_storage_dir,
+        _mmap_triu_bin,
+        _triu_layout,
+    )
+
+    sample_meta = None
+    first_spill_dir = None
+    for p in parts:
+        c = p["calls"]
+        if isinstance(c, dict) and c.get("dir") and first_spill_dir is None:
+            first_spill_dir = Path(capd) / c["dir"]
+        if isinstance(c, dict) and c.get("format") == ONLINE_GRAM_FORMAT:
+            for k_m in ("base_gram", "pool_gram"):
+                if c.get(k_m) is not None and sample_meta is None:
+                    sample_meta = c[k_m]
+    if sample_meta is None:
+        return SpilledCalls(Path(capd), [])
+
+    E, D, I = int(sample_meta["E"]), int(sample_meta["D"]), int(sample_meta["I"])
+    _, _, tot_elems = _triu_layout(E, D, I)
+    tail_shards: list[dict] = []
+    for p, kj in zip(parts, keep):
+        c = p["calls"]
+        if c.get("format") != ONLINE_GRAM_FORMAT:
+            if "dir" not in c:
+                raise RuntimeError("capture slices: mixed online Gram and in-memory call lists")
+            tail_shards.extend(dict(e, file=f"{c['dir']}/{e['file']}") for e in c["base"])
+            tail_shards.extend(dict(e, file=f"{c['dir']}/{e['file']}") for e in c["pool"][:kj])
+            continue
+        rec_j = len(p["pool_per_call"])
+        if 0 < kj < rec_j:
+            ps = c.get("pool_shards") or []
+            for e in ps[:kj]:
+                if e is None:
+                    raise RuntimeError(f"capture slice {p.get('slice')}: boundary pool call missing spilled shard")
+                tail_shards.append(dict(e, file=f"{c['dir']}/{e['file']}"))
+
+    has_tail = bool(tail_shards)
+    kept_metas: list[dict] = []
+    all_metas: list[dict] = []
+    gsum_tot = torch.zeros(E, dtype=torch.float64)
+    n_tot = torch.zeros(E, dtype=torch.long)
+    N_tot = 0
+    Wsum_tot: float | None = None
+    total_kept_calls = 0
+
+    for p, kj in zip(parts, keep):
+        c = p["calls"]
+        total_kept_calls += len(p["base_per_call"]) + int(kj)
+        if c.get("format") != ONLINE_GRAM_FORMAT:
+            continue
+        rec_j = len(p["pool_per_call"])
+        bg = c.get("base_gram")
+        pg = c.get("pool_gram")
+        if bg is not None:
+            all_metas.append(bg)
+            if c.get("base_includes_pool") and kj != rec_j:
+                raise RuntimeError(
+                    f"capture slice {p.get('slice')}: combined base+pool online Gram expected keep={rec_j}, got {kj}"
+                )
+            kept_metas.append(bg)
+            gsum_tot.add_(bg["gsum"].to(dtype=torch.float64))
+            n_tot.add_(bg["n"].to(dtype=torch.long))
+            N_tot += int(bg["N"])
+            if bg.get("Wsum") is not None:
+                Wsum_tot = (Wsum_tot or 0.0) + float(bg["Wsum"])
+        if pg is not None:
+            all_metas.append(pg)
+            if kj > 0 and kj == rec_j:
+                kept_metas.append(pg)
+                gsum_tot.add_(pg["gsum"].to(dtype=torch.float64))
+                n_tot.add_(pg["n"].to(dtype=torch.long))
+                N_tot += int(pg["N"])
+                if pg.get("Wsum") is not None:
+                    Wsum_tot = (Wsum_tot or 0.0) + float(pg["Wsum"])
+
+    import numpy as np
+    from concurrent.futures import ThreadPoolExecutor
+
+    tag = f"merged_{os.getpid()}_{time.time_ns()}"
+    out_dtype = torch.float64 if has_tail else torch.float32
+    need_bytes = tot_elems * (8 if has_tail else 4)
+    store_dir, in_shm = _choose_etap_storage_dir(first_spill_dir or Path(capd), need_bytes, tag)
+    final_bin = store_dir / "etap_gram.bin"
+    out_t = _mmap_triu_bin(final_bin, tot_elems, out_dtype, shared=True, create_zero=False)
+    out_np = out_t.numpy()
+    srcs = [
+        np.memmap(
+            str(m["bin"]),
+            dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
+            mode="r",
+            shape=(tot_elems,),
+        )
+        for m in kept_metas
+    ]
+    denom = float(max(N_tot, 1)) if Wsum_tot is None else float(Wsum_tot)
+    inv_denom = 1.0 / denom
+    try:
+        if not srcs:
+            out_np.fill(0)
+        else:
+            n_workers = min(8, max(1, (os.cpu_count() or 4) // 2))
+            if tot_elems < (4 << 20):
+                n_workers = 1
+            sub_chunk = 4 << 20   # 4M elems (32 MiB FP64 scratch per thread)
+
+            def _reduce_stripe(s0: int, s1: int) -> None:
+                buf = np.empty(min(sub_chunk, s1 - s0), dtype=np.float64)
+                for off in range(s0, s1, sub_chunk):
+                    n_c = min(sub_chunk, s1 - off)
+                    b = buf[:n_c]
+                    np.copyto(b, srcs[0][off : off + n_c])
+                    for src in srcs[1:]:
+                        np.add(b, src[off : off + n_c], out=b)
+                    if not has_tail:
+                        np.multiply(b, inv_denom, out=b)
+                        out_np[off : off + n_c] = b
+                    else:
+                        np.copyto(out_np[off : off + n_c], b)
+
+            if n_workers == 1:
+                _reduce_stripe(0, tot_elems)
+            else:
+                stripe = (tot_elems + n_workers - 1) // n_workers
+                with ThreadPoolExecutor(max_workers=n_workers) as pool:
+                    futs = [
+                        pool.submit(_reduce_stripe, w * stripe, min(tot_elems, (w + 1) * stripe))
+                        for w in range(n_workers)
+                        if w * stripe < tot_elems
+                    ]
+                    for f in futs:
+                        f.result()
+    finally:
+        del srcs, out_np, out_t
+        for m in all_metas:
+            _unlink_online_meta(m)
+
+    if not has_tail:
+        gvec = (gsum_tot / denom).float()
+        finalized_f32 = True
+        tail_calls = None
+    else:
+        gvec = gsum_tot
+        finalized_f32 = False
+        tail_calls = SpilledCalls(Path(capd), tail_shards)
+
+    if in_shm and first_spill_dir is not None:
+        first_spill_dir.mkdir(parents=True, exist_ok=True)
+        (first_spill_dir / _ETAP_SHM_LOC_NAME).write_text(str(store_dir), encoding="utf-8")
+
+    return PrecomputedExpertGrams(
+        E=E,
+        D=D,
+        I=I,
+        N=N_tot,
+        Wsum=Wsum_tot,
+        gvec=gvec,
+        n=n_tot,
+        n_calls=total_kept_calls,
+        finalized_f32=finalized_f32,
+        bin_path=final_bin,
+        spill_dir=first_spill_dir,
+        shm_dir=(store_dir if in_shm else None),
+        tail_calls=tail_calls,
+    )
+
+
 def merge_calls(parts: list, keep: list, capd: Path):
     """the recorded calls in the serial order: every slice's base calls, then each slice's first keep[j] pool calls.
     In memory (lists): a list. Spilled: a capture.SpilledCalls over the slices' shard directories under capd (its
-    index names each shard as '<spill dir>/<file>'). None: the layer records no calls (forwarded only)."""
+    index names each shard as '<spill dir>/<file>'). Online Gram: a PrecomputedExpertGrams (with optional boundary
+    tail_calls). None: the layer records no calls (forwarded only)."""
     from fitq.convert.capture import SpilledCalls
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT
+
     got = [p["calls"] for p in parts]
     if all(c is None for c in got):
         return None
     if any(c is None for c in got):
         raise RuntimeError("capture slices: some recorded calls, some not")
+    if any(isinstance(c, dict) and c.get("format") == ONLINE_GRAM_FORMAT for c in got):
+        return _merge_online_gram_calls(parts, keep, capd)
     if all("dir" in c for c in got):
         sh = [dict(e, file=f"{c['dir']}/{e['file']}") for c in got for e in c["base"]]
         sh += [dict(e, file=f"{c['dir']}/{e['file']}") for c, kj in zip(got, keep) for e in c["pool"][:kj]]
@@ -746,12 +1096,26 @@ def merge_calls(parts: list, keep: list, capd: Path):
 
 
 def drop_unkept(parts: list, keep: list, capd: Path) -> int:
-    """the shard files of pool calls the serial recorder does not take (slices' surplus past the serial prefix):
-    deleted (no index names them); bytes freed"""
+    """the shard files of pool calls the serial recorder does not take (slices' surplus past the serial prefix,
+    plus already-folded online pool shards): deleted (no index names them); bytes freed"""
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT
+
     freed = 0
     for p, kj in zip(parts, keep):
         c = p["calls"]
-        if c is None or "dir" not in c:
+        if c is None or not isinstance(c, dict) or not c.get("dir"):
+            continue
+        if c.get("format") == ONLINE_GRAM_FORMAT:
+            rec_j = len(p["pool_per_call"])
+            ps = c.get("pool_shards") or []
+            drop_list = ps if (kj == 0 or kj == rec_j) else ps[kj:]
+            for e in drop_list:
+                if e is None:
+                    continue
+                f = Path(capd) / c["dir"] / e["file"]
+                if f.exists():
+                    freed += f.stat().st_size
+                    f.unlink()
             continue
         for e in c["pool"][kj:]:
             f = Path(capd) / c["dir"] / e["file"]

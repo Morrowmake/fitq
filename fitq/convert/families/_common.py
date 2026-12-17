@@ -723,10 +723,15 @@ def dispatch_grouped_experts(
         and ex.down_proj.is_cuda
         and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn)
     ):
-        offs = torch.cumsum(torch.bincount(flat, minlength=ex.num_experts)[: ex.num_experts], 0).to(torch.int32)
+        counts_t = torch.bincount(flat, minlength=ex.num_experts)[: ex.num_experts]
+        offs = torch.cumsum(counts_t, 0).to(torch.int32)
         x = hidden_states.index_select(0, tok)
         gu = F.grouped_mm(x, ex.gate_up_proj.transpose(-2, -1), offs=offs)
         h = apply_expert_gate(ex, gu)
+        del gu
+        tap_hook = getattr(ex, "_fitq_online_tap_hook", None)
+        if tap_hook is not None:
+            tap_hook(hidden_states, x, h, tok, wts, counts_t, offs)
         y = F.grouped_mm(h, ex.down_proj.transpose(-2, -1), offs=offs) * wts[:, None]
         out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
         out.index_add_(0, tok, y.float())

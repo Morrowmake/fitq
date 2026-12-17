@@ -1598,22 +1598,42 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
             if cached_hall is None and hall_path is not None and prior_etap is None:
                 cached_hall = try_load_shared_hall(hall_path, D, torch.device(dev))
             tap_ids = [e for _, fes, _, _, _ in fuse_group for e in fes] if len(fuse_group) > 1 else es_tap
-            tap = ExpertTap(ex, tap_ids, cached_hall=cached_hall, device=dev, route_cache=route_cache)
-            if prior_etap is not None:
-                chunk_st, hall_st = load_loop_etap_chunk(
-                    prior_etap,
-                    c0,
-                    es_tap,
-                    need_hall=(cached_hall is None),
-                    sig=prior_etap_sig,
-                    expect_apps=prior_etap_apps,
-                )
-                tap.load_state(chunk_st, hall_state=hall_st)
-                del chunk_st, hall_st
-            # the calls loaded, pinned and copied to the card one call ahead (fitq.convert.runtime.streamio): the same tensors
-            for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, dev)):   # pw: --position-weights (4-element calls)
-                tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
-            eres = tap.result()
+            from fitq.convert.expert_tap_fast import PrecomputedExpertGrams
+            from fitq.convert.runtime.streamio import DeviceCallCache
+
+            if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None and not rec_calls.has_tail_calls:
+                eres = rec_calls.extract_subset(tap_ids, dev, cached_hall=cached_hall)
+                if qi >= len(queue) and not deferred:
+                    rec_calls.release_device_cache()
+                tap = None
+            else:
+                tap = ExpertTap(ex, tap_ids, cached_hall=cached_hall, device=dev, route_cache=route_cache)
+                if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None:
+                    rec_calls.load_into_tap(tap)
+                    stream_src = rec_calls.tail_calls
+                else:
+                    if prior_etap is not None:
+                        chunk_st, hall_st = load_loop_etap_chunk(
+                            prior_etap,
+                            c0,
+                            es_tap,
+                            need_hall=(cached_hall is None),
+                            sig=prior_etap_sig,
+                            expect_apps=prior_etap_apps,
+                        )
+                        tap.load_state(chunk_st, hall_state=hall_st)
+                        del chunk_st, hall_st
+                    stream_src = rec_calls
+                call_cache = route_cache.get("__call_cache__")
+                if call_cache is None:
+                    call_cache = DeviceCallCache(dev, enabled=(len(tap_plans) > 1))
+                    route_cache["__call_cache__"] = call_cache
+                # VRAM-guarded device layer call cache (0-bit identical to calls_on; falls back seamlessly on tight VRAM)
+                for ci, (x, idx, w, *pw) in enumerate(call_cache.iter_calls(stream_src)):   # pw: --position-weights
+                    tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
+                if qi >= len(queue) and not deferred:
+                    call_cache.clear()
+                eres = tap.result()
             if _GC_EACH_TAP:
                 # card tensors that are only reachable through reference cycles wait for the cyclic collector, which
                 # runs rarely in a long layer: collect once per tap group (frees unreachable objects only)
