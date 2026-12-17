@@ -938,8 +938,6 @@ def build_eval_parser(
     p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
                    help="Which tokens to score: auto (default: assistant response tokens on chat records, all valid tokens on raw text), assistant, or all")
     p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto", help=argparse.SUPPRESS)
-    p.add_argument("--batch-size", type=int, default=None,
-                   help="Rows per layer forward batch (default: auto, VRAM-aware up to 32K tokens/step with OOM backoff)")
     p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
     p.add_argument("--activation", choices=list(activation_routes), default="a8",
                    help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")

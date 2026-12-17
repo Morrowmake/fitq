@@ -113,6 +113,7 @@ class AllocUnit:
     is_col_sharded: bool = False
     scale_bytes_per_row: int = 2
     expert_kind: str | None = None
+    out_signs_bytes: int = 0
 
     @property
     def id(self) -> str:
@@ -123,11 +124,16 @@ class AllocUnit:
     def scale_bytes(self) -> int:
         return self.out_rows * self.scale_bytes_per_row  # fp16 (2B) in 1.0, fp32 (4B) in 2.0-dev
 
+    @property
+    def overhead_bytes(self) -> int:
+        """Constant per-tensor non-payload storage bytes (row scales + output Hadamard sign bits)."""
+        return self.scale_bytes + self.out_signs_bytes
+
     def payload_bytes(self, width: str) -> float:
         return self.numel * (_width_bits(width) / 8.0)
 
     def storage_bytes(self, width: str) -> float:
-        return self.payload_bytes(width) + self.scale_bytes
+        return self.payload_bytes(width) + self.overhead_bytes
 
 
 def nearest_valid_bits(bpw: float, *, fmt: str = "1.0") -> int | float:
@@ -533,10 +539,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             elif role == "mtp":
                 has_mtp = True
                 if st_kind == "packed":
-                    mtp_b = float(mem.tensor_storage_bytes(shape, "packed", bits=4.0))
-                    if scale_bpr != 2 and len(shape) >= 2:
-                        mtp_rows = (int(shape[0]) * int(shape[1])) if len(shape) == 3 else int(shape[0])
-                        mtp_b += float(mtp_rows * (scale_bpr - 2))
+                    mtp_b = float(
+                        mem.tensor_storage_bytes(
+                            shape, "packed", bits=4.0, scale_bytes_per_row=scale_bpr, include_out_signs=True,
+                        )
+                    )
                     mtp_bytes_keep += mtp_b
                 else:
                     mtp_bytes_keep += float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
@@ -684,6 +691,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     row_sharded_dims: list[int] = []
     fused_gate_up_dims: list[int] = []
 
+    in_signs_bytes = 0.0
     grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int]]] = {}
     for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim) in sorted(dense_items.items()):
         grp = group_of_local.get(local_mod, (local_mod,))
@@ -696,6 +704,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         numel = sum(m[2] for m in members)
         out_rows = sum(m[3] for m in members)
         in_dim = max(m[5] for m in members)
+        out_signs_b = sum(mem.sign_vector_bytes(m[3]) for m in members)
+        in_signs_bytes += float(mem.sign_vector_bytes(in_dim))
         tp_spec = st.caps.tp_spec if st is not None else None
         is_col = any(is_tp_col_sharded(f"L{layer}.in.{m[4]}", tp_spec=tp_spec) for m in members)
         if is_col and in_dim > 0:
@@ -717,7 +727,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         units.append(AllocUnit(
             uid=uid, layer=layer, role=role, keys=keys, numel=numel, out_rows=out_rows,
             importance=imp, is_expert=False, passes=p_mult, in_dim=in_dim, is_col_sharded=is_col,
-            scale_bytes_per_row=scale_bpr,
+            scale_bytes_per_row=scale_bpr, out_signs_bytes=out_signs_b,
         ))
 
     experts_gated_cfg = bool((st.arch.get("experts") or {}).get("gated", True)) if (st is not None and isinstance(st.arch, dict)) else True
@@ -728,10 +738,16 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         dm = _depth_multiplier(layer, n_layers)
         p_mult = loop_passes.get(layer, 1)
         is_down = mkey.endswith(".down")
+        n_exp_u = max(1, int(_cnt))
+        per_exp_out = out_rows // n_exp_u
+        out_signs_b = n_exp_u * mem.sign_vector_bytes(per_exp_out)
+        if is_down:
+            in_signs_bytes += float(n_exp_u * mem.sign_vector_bytes(in_dim))
+        else:
+            in_signs_bytes += float(mem.sign_vector_bytes(in_dim))
         if is_down and in_dim > 0:
             col_sharded_dims.append(in_dim)
         elif not is_down and out_rows > 0:
-            per_exp_out = out_rows // max(1, _cnt)
             if per_exp_out > 0:
                 dn_in = down_in_by_layer.get(layer)
                 is_fused_gu = experts_gated_cfg and (dn_in is None or per_exp_out == 2 * dn_in)
@@ -749,6 +765,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             importance=imp, is_expert=True, passes=p_mult, in_dim=in_dim, is_col_sharded=is_down,
             scale_bytes_per_row=scale_bpr,
             expert_kind="down" if is_down else "gate_up",
+            out_signs_bytes=out_signs_b,
         ))
 
     if not units:
@@ -756,6 +773,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
 
     lm_head_unit: AllocUnit | None = None
     if lm_head_shape is not None and len(lm_head_shape) >= 2:
+        if lm_head_default_kind == "plain8":
+            in_signs_bytes += float(mem.sign_vector_bytes(int(lm_head_shape[1])))
         lm_head_unit = AllocUnit(
             uid="head",
             layer=-1,
@@ -769,7 +788,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             in_dim=int(lm_head_shape[1]),
             is_col_sharded=False,
             scale_bytes_per_row=scale_bpr,
+            out_signs_bytes=0,
         )
+
+    fixed_text_non_head_bytes += in_signs_bytes
+    fixed_text_vram_bytes += in_signs_bytes
+    replicated_text_vram_bytes += in_signs_bytes
 
     from fitq.convert.settings import compute_carry_spec
 
@@ -798,6 +822,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "mapped_params": sum(u.numel for u in units),
         "fixed_text_vram_bytes": fixed_text_vram_bytes,
         "fixed_text_non_head_bytes": fixed_text_non_head_bytes,
+        "in_signs_bytes": in_signs_bytes,
+        "out_signs_bytes": float(sum(u.out_signs_bytes for u in units)),
         "replicated_text_vram_bytes": replicated_text_vram_bytes, "embed_shape": embed_shape,
         "embed_bytes_by_mode": (
             {"int8row": embed_bytes_int8, **embed_bytes_packed_20, "exact": embed_bytes_exact}

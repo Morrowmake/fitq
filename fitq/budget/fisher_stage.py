@@ -23,7 +23,9 @@ from fitq.budget.fisher_sens import (
     damp_expert_fisher_weights,
 )
 
-VALID_SENSITIVITY_METHODS: tuple[str, ...] = ("auto", "fisher", "legacy")
+VALID_SENSITIVITY_METHODS: tuple[str, ...] = ("auto", "fisher", "hybrid", "legacy")
+LOOPED_HYBRID_METHOD: str = "looped_qbg_fisher_hybrid"
+DEFAULT_LOOPED_HYBRID_DEPTH_BETA: float = 0.8
 
 # Locked FITQ 2.0-dev 3-preset Fisher matrix (rows, probes):
 #   - fast:     128 rows x P=2 probes + 1-sided H_in (skips H_out) + skips slow codes (fq1p5/2p5/4p5)
@@ -95,11 +97,13 @@ def resolve_sensitivity_method(
     is_looped: bool = False,
     error_cls: type[Exception] = ValueError,
 ) -> str:
-    """Resolve ``--sensitivity-method`` (``auto`` | ``fisher`` | ``legacy``) -> ``'fisher'`` or ``'legacy'``.
+    """Resolve ``--sensitivity-method`` (``auto`` | ``fisher`` | ``hybrid`` | ``legacy``).
 
-    On FITQ ``2.0-dev`` with ``auto``, looped architectures automatically fall back to ``legacy``
-    (``2pt-fp32`` finite-step sensitivity) because fixed-router 1-backward Fisher cannot see
-    multi-pass loop router-flip amplification; explicit ``--sensitivity-method fisher`` still overrides.
+    On FITQ ``2.0-dev`` with ``auto``:
+      - Non-looped architectures use ``fisher`` (1-backward-pass Hutchinson-Fisher).
+      - Looped architectures automatically select ``hybrid`` (QBG-16 direct finite-step forward +
+        1-backward-pass Fisher, capturing multi-pass loop amplification in ~2-3 min on 4 GPUs);
+        explicit ``--sensitivity-method legacy`` or ``--sensitivity-method fisher`` still overrides.
     """
     m = "auto" if raw_method is None else str(raw_method).strip().lower()
     if m not in VALID_SENSITIVITY_METHODS:
@@ -107,14 +111,14 @@ def resolve_sensitivity_method(
             f"--sensitivity-method must be one of {VALID_SENSITIVITY_METHODS}, got {raw_method!r}"
         )
     if fitq_fmt == "1.0":
-        if m == "fisher":
+        if m in ("fisher", "hybrid"):
             raise error_cls(
-                "--sensitivity-method fisher requires --format 2.0-dev (frozen FITQ 1.0 uses legacy 2pt-fp32)"
+                f"--sensitivity-method {m} requires --format 2.0-dev (frozen FITQ 1.0 uses legacy 2pt-fp32)"
             )
         return "legacy"
-    if m == "auto" and is_looped:
-        return "legacy"
-    return "fisher" if m in ("auto", "fisher") else "legacy"
+    if m == "auto":
+        return "hybrid" if is_looped else "fisher"
+    return m
 
 
 def fisher_preset_rows_probes(preset: str) -> tuple[int, int]:
@@ -130,9 +134,14 @@ def detect_sensitivity_method(sensitivity_dir: Path | str | None) -> tuple[str |
     from fitq.budget.automap import _iter_sens_docs
 
     for _fp, doc in _iter_sens_docs(sensitivity_dir):
-        method = doc.get("method")
+        method = str(doc.get("method") or "")
         schema = doc.get("schema") or doc.get("format")
-        if str(method or "").startswith(FISHER_METHOD) or schema == FISHER_SENS_SCHEMA:
+        if method == LOOPED_HYBRID_METHOD or method.startswith("looped_qbg_fisher"):
+            wlm = str(doc.get("within_layer_mode") or DEFAULT_WITHIN_LAYER_MODE).strip().lower()
+            if wlm not in VALID_WITHIN_LAYER_MODES:
+                wlm = DEFAULT_WITHIN_LAYER_MODE
+            return LOOPED_HYBRID_METHOD, wlm
+        if method.startswith(FISHER_METHOD) or schema == FISHER_SENS_SCHEMA:
             wlm = str(doc.get("within_layer_mode") or DEFAULT_WITHIN_LAYER_MODE).strip().lower()
             if wlm not in VALID_WITHIN_LAYER_MODES:
                 wlm = DEFAULT_WITHIN_LAYER_MODE
@@ -140,38 +149,100 @@ def detect_sensitivity_method(sensitivity_dir: Path | str | None) -> tuple[str |
     return None, None
 
 
+def detect_default_depth_beta(sensitivity_dir: Path | str | None, sens_method: str | None = None) -> float:
+    """Return default routed-expert depth-rebalance beta for a sensitivity directory/method."""
+    if sensitivity_dir is not None:
+        from fitq.budget.automap import _iter_sens_docs
+
+        for _fp, doc in _iter_sens_docs(sensitivity_dir):
+            raw_b = doc.get("default_depth_rebalance_beta")
+            if isinstance(raw_b, (int, float)) and not isinstance(raw_b, bool) and math.isfinite(float(raw_b)):
+                return float(raw_b)
+    if sens_method == LOOPED_HYBRID_METHOD:
+        return DEFAULT_LOOPED_HYBRID_DEPTH_BETA
+    if sens_method == FISHER_METHOD:
+        return 0.0
+    return 1.2
+
+
 def load_expert_fisher_weights(
     sensitivity_dir: Path | str | None,
     n_experts: int,
     *,
     beta: float = DEFAULT_EXPERT_BETA,
+    scoring_mode: str = "blended",
 ) -> dict[str, dict[int, list[float]]] | None:
-    """Load Empirical-Bayes-shrunk direct per-expert Fisher weights ``{kind: {layer_int: [float, ...]}}``.
+    """Load direct per-expert Fisher weights ``{kind: {layer_int: [float, ...]}}``.
 
-    Applies power damping ``w_e proportional to s_eb ** beta`` (default ``beta=0.5``, preventing
-    unseen-domain over-specialization vs untempered ``1.0``) and normalizes each layer vector
-    to mean ``1.0`` so it plugs directly into the global per-expert allocator without changing
-    total layer scale.
+    ``scoring_mode`` selects the per-expert scoring rule:
+      - ``'blended'`` (default for ``lowest-error``): floored-frequency x equal-domain per-hit Fisher
+        (``max(hits_norm, 0.75)^0.25 * (Fisher_per_hit_eqdom_eb)^0.5``, inner EB ``k0/D`` + outer EB
+        ``k0=64``). Uses precomputed ``blended_weights`` if stored, else computes directly from
+        ``by_domain`` + ``hits_by_domain``/``route_counts``; falls back to usage-weighted damping on
+        legacy minimal sensitivity files without per-domain tables.
+      - ``'usage_weighted'`` (used by ``personal-calibration``): Empirical-Bayes-shrunk usage-weighted
+        Fisher damped by ``beta`` (default ``0.5``).
+      - ``'uniform'`` (used by ``fastest-serve``): returns ``None`` so experts stay uniform per layer.
     """
-    if sensitivity_dir is None or int(n_experts) <= 1:
+    if sensitivity_dir is None or int(n_experts) <= 1 or scoring_mode == "uniform":
         return None
     from fitq.budget.automap import _iter_sens_docs
+    from fitq.budget.modes import compute_blended_expert_weights
 
+    use_blended = str(scoring_mode).strip().lower() == "blended"
     out: dict[str, dict[int, list[float]]] = {"gate_up": {}, "down": {}}
     found = False
     for _fp, doc in _iter_sens_docs(sensitivity_dir):
         ef = doc.get("expert_fisher")
         if not isinstance(ef, dict):
             continue
+        k0_doc = float(ef.get("eb_k0", DEFAULT_EB_K0))
+        blended_tbl = ef.get("blended_weights") if isinstance(ef.get("blended_weights"), dict) else None
+        by_dom_all = ef.get("by_domain") if isinstance(ef.get("by_domain"), dict) else None
+        hits_src = ef.get("hits_by_domain") if isinstance(ef.get("hits_by_domain"), dict) else doc.get("route_counts")
+        if not isinstance(hits_src, dict):
+            hits_src = None
         for kind in ("gate_up", "down"):
             by_l = ef.get(kind)
             if not isinstance(by_l, dict):
                 continue
+            bl_kind = blended_tbl.get(kind) if (use_blended and isinstance(blended_tbl, dict)) else None
+            bd_kind = by_dom_all.get(kind) if (use_blended and isinstance(by_dom_all, dict)) else None
             for lk, vec in by_l.items():
                 if not isinstance(vec, list) or len(vec) != int(n_experts):
                     continue
                 try:
                     li = int(lk)
+                except (TypeError, ValueError):
+                    continue
+                if use_blended:
+                    if isinstance(bl_kind, dict) and isinstance(bl_kind.get(lk), list) and len(bl_kind[lk]) == int(n_experts):
+                        try:
+                            bvals = [max(0.0, float(x)) for x in bl_kind[lk]]
+                        except (TypeError, ValueError):
+                            bvals = []
+                        if bvals and all(math.isfinite(x) for x in bvals) and sum(bvals) > 1e-18:
+                            mu_b = sum(bvals) / float(len(bvals))
+                            out[kind][li] = [x / mu_b for x in bvals]
+                            found = True
+                            continue
+                    if isinstance(bd_kind, dict) and isinstance(hits_src, dict):
+                        dom_f: dict[str, list[float]] = {}
+                        dom_h: dict[str, list[float]] = {}
+                        for d, d_by_l in hits_src.items():
+                            if isinstance(d_by_l, dict) and isinstance(d_by_l.get(lk), list) and len(d_by_l[lk]) == int(n_experts):
+                                dom_h[str(d)] = d_by_l[lk]
+                        for d, d_by_l in bd_kind.items():
+                            if isinstance(d_by_l, dict) and isinstance(d_by_l.get(lk), list) and len(d_by_l[lk]) == int(n_experts):
+                                dom_f[str(d)] = d_by_l[lk]
+                        if dom_f and dom_h:
+                            w_bl = compute_blended_expert_weights(
+                                dom_f, dom_h, n_experts=int(n_experts), k0=k0_doc, fisher_beta=float(beta),
+                            )
+                            out[kind][li] = w_bl.tolist()
+                            found = True
+                            continue
+                try:
                     vals = [max(0.0, float(x)) for x in vec]
                 except (TypeError, ValueError):
                     continue
@@ -206,6 +277,7 @@ def build_fisher_sensitivity_stages(
     within_layer_mode: str = DEFAULT_WITHIN_LAYER_MODE,
     ref_spec: str = DEFAULT_REF_SPEC,
     eb_k0: float = DEFAULT_EB_K0,
+    personal_sensitivity_dir: Path | str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Build FITQ 2.0-dev ``fisher_1bwd`` sensitivity + ``plan_map`` stages (single-GPU or multi-GPU shard-merge)."""
     from fitq.budget.solver import build_automap_kwargs
@@ -276,6 +348,114 @@ def build_fisher_sensitivity_stages(
         "out_result": str(work_dir / "plan_map_result.json"),
         "per_expert": per_expert_opt,
         "fitq_format": fitq_fmt,
+        **({"personal_sensitivity_dir": str(personal_sensitivity_dir)} if personal_sensitivity_dir is not None else {}),
+    }
+    plan_map_cfg.pop("alloc", None)
+    pm_stage = {
+        "name": "plan_map",
+        "module": "fitq.budget.automap",
+        "argv": ["--json-config", json.dumps(plan_map_cfg, sort_keys=True)],
+        "config": plan_map_cfg,
+    }
+    return [sens_stage, pm_stage], str(plan_map_out)
+
+
+def build_looped_hybrid_sensitivity_stages(
+    *,
+    model_dir: Path,
+    effective_text_dir: Path,
+    work_dir: Path,
+    effective_width_map: str | None,
+    stage_device: str,
+    gpus: list[str],
+    preset: str,
+    opts: dict[str, Any],
+    offload_argv: list[str],
+    eff_seq_len: int,
+    seed_explicit: bool,
+    seed_val: int,
+    max_host_ram_bytes: int | None,
+    per_expert_opt: bool | None,
+    eff_allow_lowbit: bool,
+    fitq_fmt: str,
+    within_layer_mode: str = DEFAULT_WITHIN_LAYER_MODE,
+    ref_spec: str = DEFAULT_REF_SPEC,
+    eb_k0: float = DEFAULT_EB_K0,
+    personal_sensitivity_dir: Path | str | None = None,
+) -> tuple[list[dict[str, Any]], str]:
+    """Build FITQ 2.0-dev looped-architecture QBG-16 direct + 1-Bwd Fisher hybrid sensitivity + ``plan_map`` stages."""
+    from fitq.budget.solver import build_automap_kwargs
+
+    sens_dir = work_dir / "sensitivity"
+    max_rows, n_probes = fisher_preset_rows_probes(preset)
+
+    def _hybrid_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
+        cmd = [
+            "--model", str(model_dir),
+            "--text", str(effective_text_dir),
+            "--out", str(out_p),
+            "--device", dev_s,
+            "--format", fitq_fmt,
+            "--max-rows", str(max_rows),
+            "--max-tokens", str(int(eff_seq_len)),
+            "--probes", str(n_probes),
+            "--ref-spec", str(ref_spec),
+            "--within-layer-mode", str(within_layer_mode),
+            "--eb-k0", f"{float(eb_k0):g}",
+            "--qbg-rows", "16",
+            "--qbg-max-tokens", str(min(1024, int(eff_seq_len))),
+            "--depth-rebalance-beta", f"{DEFAULT_LOOPED_HYBRID_DEPTH_BETA:g}",
+        ]
+        if seed_explicit:
+            cmd += ["--seed", str(seed_val)]
+        if max_host_ram_bytes is not None:
+            cmd += ["--max-host-ram", str(max_host_ram_bytes)]
+        if opts.get("single_node"):
+            cmd.append("--single-node")
+        if opts.get("model_settings"):
+            cmd += ["--model-settings", str(opts["model_settings"])]
+        if extra:
+            cmd += list(extra)
+        return cmd + list(offload_argv)
+
+    sens_stage: dict[str, Any] = {
+        "name": "sensitivity",
+        "module": "fitq.budget.looped_hybrid_sens",
+        "argv": _hybrid_cmd(sens_dir, stage_device),
+    }
+    if len(gpus) > 1:
+        n_g = len(gpus)
+        shard_specs, shard_dirs = [], []
+        for idx_g, gid in enumerate(gpus):
+            sdir = sens_dir / f"shard_{idx_g}"
+            shard_dirs.append(str(sdir))
+            shard_specs.append({
+                "gpu": gid,
+                "out": str(sdir),
+                "shard": f"{idx_g}/{n_g}",
+                "argv": _hybrid_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}"]),
+            })
+        sens_stage["multi_gpu"] = {
+            "mode": "shard_merge",
+            "gpus": list(gpus),
+            "shards": shard_specs,
+            "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
+        }
+
+    plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")
+    pm_bpw = (
+        opts["bpw"]
+        if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None)
+        else 4.0
+    )
+    plan_map_cfg = {
+        **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=eff_allow_lowbit),
+        "model": str(model_dir),
+        "out_map": str(plan_map_out),
+        "out_result": str(work_dir / "plan_map_result.json"),
+        "per_expert": per_expert_opt,
+        "fitq_format": fitq_fmt,
+        **({"personal_sensitivity_dir": str(personal_sensitivity_dir)} if personal_sensitivity_dir is not None else {}),
     }
     plan_map_cfg.pop("alloc", None)
     pm_stage = {
@@ -309,6 +489,7 @@ def build_legacy_sensitivity_stages(
     clean_shard: str,
     per_expert_opt: bool | None,
     eff_allow_lowbit: bool,
+    personal_sensitivity_dir: Path | str | None = None,
 ) -> tuple[list[dict[str, Any]], str]:
     """Build legacy 2pt-fp32 ``auto_sensitivity`` + ``plan_map`` stages (frozen FITQ 1.0 & opt-in legacy)."""
     from fitq.budget.solver import build_automap_kwargs
@@ -380,6 +561,7 @@ def build_legacy_sensitivity_stages(
         "model": str(model_dir), "out_map": str(plan_map_out),
         "out_result": str(work_dir / "plan_map_result.json"), "per_expert": per_expert_opt,
         **({"fitq_format": fitq_fmt} if fitq_fmt != "1.0" else {}),
+        **({"personal_sensitivity_dir": str(personal_sensitivity_dir)} if personal_sensitivity_dir is not None else {}),
     }
     plan_map_cfg.pop("alloc", None)
     pm_stage = {

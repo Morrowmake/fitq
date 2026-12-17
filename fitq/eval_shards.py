@@ -1048,15 +1048,17 @@ def run_sharded_eval(
 
     n1 = int(ids_1.shape[0])
     s1 = int(ids_1.shape[1])
-    eff_bs_1 = batch_size_from_free_bytes(batch_size, s1, min_free_b, eager_or_history=eager_or_hist)
+    if batch_size is not None:
+        if int(batch_size) < 1:
+            raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+        eff_bs_1 = int(batch_size)
+    else:
+        eff_bs_1 = 1
     row_lens_1 = extract_row_lens_fn(ids_1, text_info_1)
 
     n2 = int(ids_2.shape[0]) if (dual_pass and ids_2 is not None) else 0
     s2 = int(ids_2.shape[1]) if (dual_pass and ids_2 is not None) else 0
-    eff_bs_2 = (
-        batch_size_from_free_bytes(batch_size, s2, min_free_b, eager_or_history=eager_or_hist)
-        if (dual_pass and ids_2 is not None) else 0
-    )
+    eff_bs_2 = eff_bs_1 if (dual_pass and ids_2 is not None) else 0
     row_lens_2 = extract_row_lens_fn(ids_2, text_info_2) if (dual_pass and ids_2 is not None and text_info_2 is not None) else []
 
     raw_ranges_1 = compute_batch_aligned_ranges(n1, len(gpu_ids), eff_bs_1, row_lens=row_lens_1)

@@ -527,7 +527,7 @@ def _unit_expert_curves(
     """Build exact per-expert ``(obj, dmg, cost_bytes, r1, r8)`` arrays of shape ``[E, M]``."""
     M = len(cands)
     per_exp_numel = u.numel // n_experts
-    per_exp_scale = float(u.scale_bytes) / float(n_experts)
+    per_exp_scale = float(getattr(u, "overhead_bytes", u.scale_bytes)) / float(n_experts)
     w_sum = max(1e-30, float(weights_e.sum()))
     w_share = weights_e / w_sum
 
@@ -671,6 +671,16 @@ def _best_subset_for_layer(
         best_c = int(np.nonzero(col_sums <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
         return (best_c,), np.full(n_rows, best_c, dtype=np.int64), float(col_sums[best_c])
 
+    # Restricted adjacent-pair subset table (used by expert_safe_floor): evaluate ONLY allowed pairs.
+    if k_cap == 2 and isinstance(table, tuple) and len(table) == 3 and table[2] is True:
+        i_arr, j_arr, _ = table
+        vals = np.minimum(lag_l[:, i_arr], lag_l[:, j_arr]).sum(axis=0)
+        v_min = float(vals.min())
+        best_pos = int(np.nonzero(vals <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
+        best_sub2 = (int(i_arr[best_pos]), int(j_arr[best_pos]))
+        sa = np.asarray(best_sub2, dtype=np.int64)
+        return best_sub2, sa[lag_l[:, sa].argmin(axis=1)], float(vals[best_pos])
+
     # Exact fast shortcut when the unconstrained optimum already uses <= k_cap distinct codes.
     uncap = lag_l.argmin(axis=1)
     used = np.unique(uncap)
@@ -788,8 +798,12 @@ def _solve_lagrangian_layer_capped(
             hi *= 4.0
         else:
             d_min = [int(np.argmin(c)) for c in dense_costs]
-            l_subs_min = [(0,) for _ in layer_objs]
-            l_picks_min = [np.zeros(lo_m.shape[0], dtype=np.int64) for lo_m in layer_objs]
+            l_subs_min: list[tuple[int, ...]] = []
+            l_picks_min: list[np.ndarray] = []
+            for lo_m, tbl in zip(layer_objs, layer_tables):
+                c0 = int(tbl[0][0]) if (isinstance(tbl, tuple) and len(tbl) == 3 and tbl[2] is True) else 0
+                l_subs_min.append((c0,))
+                l_picks_min.append(np.full(lo_m.shape[0], c0, dtype=np.int64))
             return hi, d_min, l_subs_min, l_picks_min
 
     for _ in range(60):
@@ -956,6 +970,7 @@ def solve_global_per_expert(
     allow_lowbit: bool = True,
     max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
+    expert_safe_floor: bool = False,
     allowed_expert_widths: tuple[str, ...] | None = None,
     cand_widths: tuple[str, ...] | None = None,
     fmt: str = "1.0",
@@ -983,6 +998,8 @@ def solve_global_per_expert(
             unit_cap = int(max_codes) if max_codes is not None else 4
     if layer_cap > 0 and unit_cap is not None and unit_cap < layer_cap:
         layer_cap = unit_cap
+    if expert_safe_floor:
+        layer_cap = 2
     w_bits, w_mse, _ = _width_tables_for_fmt(fmt, width_bits=width_bits, width_mse=width_mse)
     if cand_widths is None:
         if is_20:
@@ -1106,6 +1123,7 @@ def solve_global_per_expert(
     layer_costs: list[np.ndarray] = []
     layer_caps: list[int] = []
     layer_tables: list[Any] = []
+    safe_floor_by_layer: dict[int, int] = {}
     if layer_cap > 0:
         tbl_cache: dict[tuple[int, int], Any] = {}
         for l in layer_order:
@@ -1129,6 +1147,8 @@ def solve_global_per_expert(
         e_picks = [np.zeros(n_experts, dtype=np.int64) for _ in expert_units]
         lam_star = math.inf
         active_subs = [(0,) if layer_cap > 0 else tuple(range(len(c))) for c in exp_cands_list]
+        if expert_safe_floor:
+            safe_floor_by_layer = {l: 0 for l in layer_order}
     else:
         full_subs = [tuple(range(len(c))) for c in exp_cands_list]
         lam_star, d_picks, e_picks = _solve_lagrangian_fixed_subsets(
@@ -1138,6 +1158,21 @@ def solve_global_per_expert(
         skip_expert_polish = False
 
         if layer_cap > 0:
+            if expert_safe_floor:
+                k1_caps = [1 for _ in layer_order]
+                k1_tables = [None for _ in layer_order]
+                _, _, _, k1_picks_raw = _solve_lagrangian_layer_capped(
+                    dense_objs, dense_costs, layer_objs, layer_costs, k1_caps, k1_tables,
+                    target_solve_bytes, lam_star,
+                )
+                layer_tables = []
+                for li, l in enumerate(layer_order):
+                    m_l = int(layer_objs[li].shape[1])
+                    k1_step = int(k1_picks_raw[li][0])
+                    floor_idx = max(0, min(m_l - 2, k1_step - 1))
+                    safe_floor_by_layer[l] = floor_idx
+                    pair_starts = np.arange(floor_idx, m_l - 1, dtype=np.int64)
+                    layer_tables.append((pair_starts, pair_starts + 1, True))
             lam_star, d_picks, layer_subs, layer_picks = _solve_lagrangian_layer_capped(
                 dense_objs, dense_costs, layer_objs, layer_costs, layer_caps, layer_tables,
                 target_solve_bytes, lam_star,
@@ -1504,6 +1539,19 @@ def solve_global_per_expert(
         l: sorted(cs, key=lambda w: float(w_bits[w]))
         for l, cs in sorted(expert_codes_by_layer.items())
     }
+    if expert_safe_floor:
+        for l, cs in expert_codes_by_layer.items():
+            cands_l = exp_cands_list[layer_to_u_idxs[l][0]]
+            idxs = [cands_l.index(w) for w in cs]
+            if len(idxs) > 2 or (len(idxs) == 2 and idxs[1] != idxs[0] + 1):
+                raise ValueError(
+                    f"expert_safe_floor violated on layer {l}: codes {cs} are not an adjacent [step, step+1] pair"
+                )
+            f_idx = safe_floor_by_layer.get(l, 0)
+            if idxs and idxs[0] < f_idx:
+                raise ValueError(
+                    f"expert_safe_floor violated on layer {l}: lowest code {cs[0]!r} below safe floor {cands_l[f_idx]!r}"
+                )
     expert_codes_per_layer_max = max((len(cs) for cs in expert_codes_by_layer.values()), default=0)
 
     denom_obj = max(abs(float(total_obj)), 1e-18)
@@ -1523,6 +1571,7 @@ def solve_global_per_expert(
         "solver_regret_pct": solver_regret_pct,
         "cap_regret_pct": cap_regret_pct,
         "max_expert_codes_per_layer": layer_cap,
+        "expert_safe_floor": bool(expert_safe_floor),
         "expert_codes_per_layer_max": expert_codes_per_layer_max,
         "expert_codes_by_layer": expert_codes_by_layer,
     }

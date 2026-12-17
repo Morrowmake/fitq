@@ -202,15 +202,11 @@ def _effective_batch_size(
     device: torch.device | None = None,
     arch=None,
 ) -> int:
-    """Resolve layer forward batch size: explicit positive int, or VRAM-aware auto cap."""
+    """Resolve layer forward batch size: explicit positive int, or deterministic single-document (1)."""
+    _ = (seq_len, device, arch)
     if batch_size is not None and int(batch_size) > 0:
         return int(batch_size)
-    return _batch_size_from_free_bytes(
-        batch_size,
-        seq_len,
-        _free_vram_bytes(device),
-        eager_or_history=_arch_uses_eager_or_history(arch),
-    )
+    return 1
 
 
 def _run_final(arch, h_slice: torch.Tensor, *, chunk_tokens: int = 4096) -> torch.Tensor:
@@ -1977,7 +1973,7 @@ def main(argv: list[str] | None = None) -> int:
         report = evaluate_checkpoint(
             a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
             no_long=bool(a.no_long),
-            batch_size=a.batch_size, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
+            batch_size=1, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
             score_tokens=a.score_tokens, kl_mask=a.kl_mask, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=a.gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,

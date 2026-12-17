@@ -213,10 +213,10 @@ def test_eval_by_domain_row_spread_and_position_buckets(tmp_path: Path):
     """Per-domain breakdown, row KL spread, auto batch capping, and long-context position buckets."""
     from fitq.eval import _effective_batch_size, _position_buckets, evaluate_checkpoint, format_eval_report
 
-    # 1. Auto batch size caps tokens/step safely for long contexts while honoring explicit overrides
-    assert _effective_batch_size(None, 512) == 4
-    assert _effective_batch_size(None, 2048) == 4
-    assert _effective_batch_size(None, 4096) == 2
+    # 1. Default batch size is 1 (deterministic single-document, zero padding noise) while honoring explicit overrides
+    assert _effective_batch_size(None, 512) == 1
+    assert _effective_batch_size(None, 2048) == 1
+    assert _effective_batch_size(None, 4096) == 1
     assert _effective_batch_size(None, 8192) == 1
     assert _effective_batch_size(None, 65536) == 1
     assert _effective_batch_size(3, 65536) == 3
@@ -252,7 +252,7 @@ def test_eval_by_domain_row_spread_and_position_buckets(tmp_path: Path):
     rep = evaluate_checkpoint(
         orig_dir, q_p8, [str(packed_dir)], rows=6, seq_len=32, device="cpu", dtype="fp32", quiet=True
     )
-    assert rep["batch_size"] == 4
+    assert rep["batch_size"] == 1
     assert "by_domain" in rep
     assert sorted(rep["by_domain"].keys()) == ["chat", "code", "math"]
     assert sum(d["tokens_evaluated"] for d in rep["by_domain"].values()) == rep["tokens_evaluated"]
@@ -316,7 +316,7 @@ def test_eval_by_domain_row_spread_and_position_buckets(tmp_path: Path):
     rep_l = evaluate_checkpoint(
         orig_long, q_long, [str(long_pt)], rows=2, seq_len=2100, device="cpu", dtype="fp32", quiet=True
     )
-    assert rep_l["batch_size"] == 3  # auto: 8192 // 2100 = 3
+    assert rep_l["batch_size"] == 1
     assert "by_position" in rep_l
     assert list(rep_l["by_position"].keys()) == ["0-2K", "2K-8K"]
     b0, b1 = rep_l["by_position"]["0-2K"], rep_l["by_position"]["2K-8K"]
@@ -2673,6 +2673,63 @@ def test_eval_persists_oom_halved_batch_size_across_layers(tmp_path: Path, monke
         device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
     )
     assert rep_oom["metrics"] == rep_ref["metrics"]
+
+
+def test_eval_default_batch_size_1_deterministic_zero_padding_noise(tmp_path: Path, monkeypatch):
+    """Default batch_size=None resolves to 1 regardless of free VRAM, yielding bit-identical single-doc vs multi-doc results."""
+    from fitq import eval as fq_eval
+    from fitq.eval import _effective_batch_size, evaluate_checkpoint
+
+    # 0. CLI has no --batch-size flag and rejects it loudly (prevents non-repeatable cross-GPU KL drift)
+    p_eval = fq_eval.build_parser()
+    assert "--batch-size" not in p_eval.format_help()
+    with pytest.raises(SystemExit) as exc_bs:
+        p_eval.parse_args(["orig", "quant", "--batch-size", "2"])
+    assert exc_bs.value.code != 0
+
+    # 1. _effective_batch_size(None, ...) ALWAYS resolves to 1 regardless of free VRAM or sequence length
+    for free_b in (0, 1 << 30, 24 << 30, 64 << 30, 128 << 30):
+        monkeypatch.setattr(fq_eval, "_free_vram_bytes", lambda _dev, fb=free_b: fb)
+        for sl in (128, 512, 2048, 4096, 8192, 16384, 65536):
+            assert _effective_batch_size(None, sl, device=torch.device("cpu")) == 1
+    assert _effective_batch_size(4, 2048, device=torch.device("cpu")) == 4
+
+    # 2. Single-document eval (batch_size=None) produces BIT-IDENTICAL metrics for doc A whether alone or with
+    #    variable-length sibling documents (zero variable padding / batching rounding noise)
+    orig_dir = tmp_path / "tiny_qwen3_det"
+    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=71)
+    q_dir = tmp_path / "fitq_det"
+    _write_fitq_from_sd(q_dir, orig_dir, sd, quantize_linears=True)
+
+    tok = _ByteChatTok()
+    doc_a = {"category": "code", "text": "def alpha(x): return x * 2 + 1\n" * 2}
+    doc_b = {"category": "chat", "text": "Longer sibling document with many extra characters. " * 4}
+    doc_c = {"category": "stem", "text": "Short doc."}
+
+    f_solo = tmp_path / "solo.jsonl"
+    f_solo.write_text(json.dumps(doc_a) + "\n", encoding="utf-8")
+    f_multi = tmp_path / "multi.jsonl"
+    f_multi.write_text("\n".join(json.dumps(r) for r in (doc_a, doc_b, doc_c)) + "\n", encoding="utf-8")
+
+    rep_solo = evaluate_checkpoint(
+        orig_dir, q_dir, [str(f_solo)], rows=1, seq_len=128, batch_size=None,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
+    )
+    rep_multi = evaluate_checkpoint(
+        orig_dir, q_dir, [str(f_multi)], rows=3, seq_len=128, batch_size=None,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
+    )
+    assert rep_solo["batch_size"] == 1
+    assert rep_multi["batch_size"] == 1
+    row_solo = rep_solo["per_row"][0]
+    row_multi = next(r for r in rep_multi["per_row"] if r["domain"] == "code")
+    for k in ("tokens", "seq_len", "kl_mean", "rev_kl"):
+        assert row_solo[k] == row_multi[k], f"doc A mismatch on per_row[{k!r}]: solo={row_solo[k]} vs multi={row_multi[k]}"
+    dom_code = rep_multi["by_domain"]["code"]
+    assert rep_solo["tokens_evaluated"] == dom_code["tokens_evaluated"]
+    for k in ("kl_mean", "rev_kl_mean", "ppl_orig", "ppl_quant", "top1_match", "top5_match"):
+        assert rep_solo["metrics"][k] == dom_code[k], f"doc A mismatch on {k}: solo={rep_solo['metrics'][k]} vs multi={dom_code[k]}"
+
 
 
 

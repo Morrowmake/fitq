@@ -184,13 +184,73 @@ def test_install_fast_gdn_idempotent_and_env_disable(monkeypatch):
     monkeypatch.setenv("FITQ_FAST_GDN", "0")
     m0 = DummyMod()
     res0 = gdn_fast.install_fast_gdn(m0)
-    assert res0 == {"causal_conv1d_fn": False, "torch_chunk_gated_delta_rule": False}
+    assert res0 == {
+        "causal_conv1d_fn": False,
+        "torch_chunk_gated_delta_rule": False,
+        "chunk_gated_delta_rule": False,
+    }
 
     if gdn_fast._HAS_TRITON:
         monkeypatch.setenv("FITQ_FAST_GDN", "1")
         m1 = DummyMod()
         res1 = gdn_fast.install_fast_gdn(m1)
-        assert res1 == {"causal_conv1d_fn": True, "torch_chunk_gated_delta_rule": True}
+        assert res1 == {
+            "causal_conv1d_fn": True,
+            "torch_chunk_gated_delta_rule": True,
+            "chunk_gated_delta_rule": False,
+        }
         # Second call is a no-op (idempotent)
         res2 = gdn_fast.install_fast_gdn(m1)
-        assert res2 == {"causal_conv1d_fn": False, "torch_chunk_gated_delta_rule": False}
+        assert res2 == {
+            "causal_conv1d_fn": False,
+            "torch_chunk_gated_delta_rule": False,
+            "chunk_gated_delta_rule": False,
+        }
+
+
+def test_install_fast_gdn_redirects_chunk_gated_delta_rule_away_from_external_kernel(monkeypatch):
+    """When modeling_module.chunk_gated_delta_rule is bound (e.g. external BF16 kernel), redirect to exact-FP32 path + torch CPU fallback."""
+    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
+    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+
+    calls: list[str] = []
+
+    class DummyExternalMod:
+        def causal_conv1d_fn(self, *a, **kw):
+            return "orig_cc"
+
+        def torch_chunk_gated_delta_rule(self, q, k, v, g, beta, **kw):
+            calls.append("torch_fp32_fallback")
+            return q, None
+
+        def chunk_gated_delta_rule(self, q, k, v, g, beta, **kw):
+            calls.append("external_bf16_should_not_run")
+            raise AssertionError("external chunk_gated_delta_rule must not be invoked after install_fast_gdn")
+
+    mod = DummyExternalMod()
+    res = gdn_fast.install_fast_gdn(mod)
+    assert res == {
+        "causal_conv1d_fn": True,
+        "torch_chunk_gated_delta_rule": True,
+        "chunk_gated_delta_rule": True,
+    }
+    assert getattr(mod.chunk_gated_delta_rule, "_fitq_fast_gdn", False) is True
+    assert getattr(mod.chunk_gated_delta_rule, "_fitq_fallback") == DummyExternalMod.torch_chunk_gated_delta_rule.__get__(mod, DummyExternalMod)
+
+    # Calling chunk_gated_delta_rule on CPU tensors MUST route to torch_chunk_gated_delta_rule (never external BF16!)
+    q = torch.zeros(1, 4, 2, 16)
+    k = torch.zeros(1, 4, 2, 16)
+    v = torch.zeros(1, 4, 2, 16)
+    g = torch.zeros(1, 4, 2)
+    b = torch.zeros(1, 4, 2)
+    out, _ = mod.chunk_gated_delta_rule(q, k, v, g, b)
+    assert out.shape == q.shape
+    assert calls == ["torch_fp32_fallback"]
+
+    # Idempotent on repeat call
+    res2 = gdn_fast.install_fast_gdn(mod)
+    assert res2 == {
+        "causal_conv1d_fn": False,
+        "torch_chunk_gated_delta_rule": False,
+        "chunk_gated_delta_rule": False,
+    }

@@ -987,7 +987,7 @@ def _evaluate_per_expert_option(
 
     # True routing-weighted serving reads: sum_e (1 - (1 - f_e)^N) * b_e / N
     per_exp_numel = u.numel // n_experts
-    per_exp_scale = float(u.scale_bytes) / float(n_experts)
+    per_exp_scale = float(u.overhead_bytes) / float(n_experts)
     r1 = 0.0
     r8 = 0.0
     eff_topk = float(max(1, topk)) if topk > 0 else 1.0
@@ -1259,6 +1259,9 @@ def generate(
     max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
     smart_moe: bool = False,
+    alloc_mode: str | None = None,
+    personal_sensitivity_dir: Path | str | None = None,
+    expert_safe_floor: bool = False,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     if fmt not in ("1.0", "2.0-dev"):
@@ -1327,10 +1330,10 @@ def generate(
         bpw = implied_pinned_bpw(info, eff_role_widths, width_bits=w_bits)
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
-    eff_max_expert_codes: int | None = (
-        int(max_expert_codes_per_layer)
-        if max_expert_codes_per_layer is not None
-        else (3 if (is_20 and is_moe) else None)
+    from fitq.budget.modes import resolve_automap_mode_state
+    eff_alloc_mode, eff_max_expert_codes, eff_safe_floor, eff_scoring_mode = resolve_automap_mode_state(
+        alloc_mode, is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
+        expert_safe_floor=expert_safe_floor, error_cls=AutoMapError,
     )
     eff_solver_max_codes: int | None = (
         int(max_codes) if max_codes is not None else (None if eff_max_expert_codes is not None else eff_max_codes)
@@ -1339,11 +1342,14 @@ def generate(
 
     enforce_prefer_speed_moe(prefer_speed, is_moe, error_cls=AutoMapError)
 
-    from fitq.budget.fisher_stage import detect_sensitivity_method, load_expert_fisher_weights
+    from fitq.budget.fisher_stage import (
+        detect_default_depth_beta, detect_sensitivity_method, load_expert_fisher_weights,
+    )
 
     sens_method, sens_wlm = detect_sensitivity_method(sensitivity_dir)
+    is_fisher_sens = sens_method in ("fisher_1bwd", "looped_qbg_fisher_hybrid")
     eff_depth_beta = (
-        (0.0 if sens_method == "fisher_1bwd" else 1.2)
+        detect_default_depth_beta(sensitivity_dir, sens_method)
         if depth_rebalance_beta is None
         else float(depth_rebalance_beta)
     )
@@ -1380,12 +1386,20 @@ def generate(
             lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
-    route_counts = _load_route_counts(sensitivity_dir) if sensitivity_dir is not None else None
+    pers_dir = personal_sensitivity_dir if personal_sensitivity_dir is not None else sensitivity_dir
+    route_counts = _load_route_counts(pers_dir if eff_alloc_mode == "personal-calibration" else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
+    if route_counts is None and eff_alloc_mode == "personal-calibration" and sensitivity_dir is not None:
+        route_counts = _load_route_counts(sensitivity_dir)
     routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
     expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
+    use_ef_dir = (
+        pers_dir
+        if (eff_alloc_mode == "personal-calibration" and pers_dir is not None and is_moe and n_experts > 1)
+        else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1) else None)
+    )
     expert_fisher_w = (
-        load_expert_fisher_weights(sensitivity_dir, n_experts, beta=per_expert_beta)
-        if (sens_method == "fisher_1bwd" and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1)
+        load_expert_fisher_weights(use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=eff_scoring_mode)
+        if use_ef_dir is not None
         else None
     )
 
@@ -1403,7 +1417,7 @@ def generate(
         and (route_counts or expert_fisher_w)
         and (
             per_expert is True
-            or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe))
+            or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe or eff_alloc_mode == "personal-calibration"))
         )
     )
 
@@ -1483,7 +1497,7 @@ def generate(
 
     min_solve_storage = sum(u.storage_bytes(_hard_min_w(u)) for u in solve_units)
     max_solve_storage = sum(u.storage_bytes(_hard_max_w(u)) for u in solve_units)
-    trunk_scale_total = sum(u.scale_bytes for u in trunk_units)
+    trunk_scale_total = sum(u.overhead_bytes for u in trunk_units)
 
     end_floor_relax = 0
     floor_relax = 0
@@ -1687,6 +1701,7 @@ def generate(
                 allow_lowbit=eff_pe_allow_lowbit,
                 max_codes=eff_solver_max_codes,
                 max_expert_codes_per_layer=eff_max_expert_codes,
+                expert_safe_floor=eff_safe_floor,
                 allowed_expert_widths=eff_expert_role_widths,
                 cand_widths=(
                     (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else _PEREXPERT_CAND_WIDTHS_20)
@@ -1841,7 +1856,7 @@ def generate(
                 if w_bits[w_e] < 3.0:
                     lowbit_params += per_exp_numel
             mapped_payload += unit_payload
-            unit_storage = unit_payload + u.scale_bytes
+            unit_storage = unit_payload + u.overhead_bytes
             actual_solve_bytes += unit_storage
             if 0 <= u.layer < len(layer_w_bytes):
                 layer_w_bytes[u.layer] += unit_storage
@@ -1989,8 +2004,8 @@ def generate(
         "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4), "has_mtp": info["has_mtp"],
         "embedding_mode": embedding, "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
         "host_table_gb": round(host_table_bytes / float(mem.GB), 4),
-        "active_read_gb_1u": round(read_1u / float(mem.GB), 6),
-        "active_read_gb_8u": round(read_8u / float(mem.GB), 6),
+        "active_read_gb_1u": round(read_1u / float(mem.GB), 9),
+        "active_read_gb_8u": round(read_8u / float(mem.GB), 9),
         "predicted_damage_proxy": round(total_damage, 6),
         "code_shares": code_shares, "role_widths": role_summary,
         **({"role_width_constraints": {k: list(v) for k, v in sorted(eff_role_widths.items())}} if eff_role_widths else {}),
@@ -2006,8 +2021,10 @@ def generate(
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
         **({"dense_chaos_debias": True} if debias_dense else {}),
         **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
-        **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if sens_method == "fisher_1bwd" else {})),
-        **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if sens_method == "fisher_1bwd" else {}),
+        **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
+        **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),
+        **({"alloc_mode": eff_alloc_mode} if eff_alloc_mode is not None else {}),
+        **({"expert_safe_floor": True} if eff_safe_floor else {}),
         **({
             "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),
             "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),

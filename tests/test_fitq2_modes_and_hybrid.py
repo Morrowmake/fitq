@@ -1,0 +1,795 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Unit tests for FITQ 2.0 allocation modes, blended per-expert Fisher, looped-MoE fast hybrid sensitivity, and out_signs byte accounting."""
+from __future__ import annotations
+
+import json
+import math
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+
+from fitq import plan as fq_plan
+from fitq import quantize as fq_quantize
+from fitq.budget import automap, fisher_sens, fisher_stage, global_alloc, looped_hybrid_sens, memory as mem, modes
+from fitq.budget.inspect_model import AllocUnit, inspect_model
+from fitq.format import header as fq_header
+from fitq.format.codes import CODES_20
+
+
+# ---------------------------------------------------------------------------------------------------- Stub model helpers
+def _write_safetensors_headers(path: Path, shapes: dict[str, tuple[int, ...]], dtype: str = "BF16") -> None:
+    """Write a minimal valid safetensors header-only file (matching inspect_model's header reader)."""
+    hdr: dict = {}
+    off = 0
+    for name, shp in shapes.items():
+        nbytes = math.prod(shp) * 2
+        hdr[name] = {"dtype": dtype, "shape": list(shp), "data_offsets": [off, off + nbytes]}
+        off += nbytes
+    hb = json.dumps(hdr).encode("utf-8")
+    with open(path, "wb") as f:
+        f.write(len(hb).to_bytes(8, "little"))
+        f.write(hb)
+
+
+def _make_stub_moe(
+    root: Path,
+    *,
+    n_layers: int = 8,
+    n_experts: int = 16,
+    hidden: int = 512,
+    inter: int = 256,
+    vocab: int = 1024,
+    loop: bool = False,
+) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    cfg: dict = {
+        "model_type": "qwen3_moe",
+        "hidden_size": hidden,
+        "intermediate_size": inter * 2,
+        "moe_intermediate_size": inter,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": hidden // 8,
+        "vocab_size": vocab,
+        "num_experts": n_experts,
+        "num_experts_per_tok": 2,
+        "tie_word_embeddings": False,
+    }
+    if loop:
+        cfg["num_loop_passes"] = 3
+        cfg["loop_start_layer"] = max(1, n_layers // 4)
+        cfg["loop_end_layer"] = max(2, n_layers - 1)
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens.weight": (vocab, hidden),
+        "model.norm.weight": (hidden,),
+        "lm_head.weight": (vocab, hidden),
+    }
+    for l in range(n_layers):
+        pfx = f"model.layers.{l}"
+        shapes[f"{pfx}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{pfx}.post_attention_layernorm.weight"] = (hidden,)
+        shapes[f"{pfx}.self_attn.q_proj.weight"] = (hidden, hidden)
+        shapes[f"{pfx}.self_attn.k_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{pfx}.self_attn.v_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{pfx}.self_attn.o_proj.weight"] = (hidden, hidden)
+        shapes[f"{pfx}.mlp.gate.weight"] = (n_experts, hidden)
+        for e in range(n_experts):
+            shapes[f"{pfx}.mlp.experts.{e}.gate_proj.weight"] = (inter, hidden)
+            shapes[f"{pfx}.mlp.experts.{e}.up_proj.weight"] = (inter, hidden)
+            shapes[f"{pfx}.mlp.experts.{e}.down_proj.weight"] = (hidden, inter)
+    _write_safetensors_headers(root / "model.safetensors", shapes)
+    return root
+
+
+def _make_prebuilt_calib(root: Path, n_rows: int = 8, seq_len: int = 64) -> Path:
+    root.mkdir(parents=True, exist_ok=True)
+    toks = torch.randint(0, 128, (n_rows, seq_len), dtype=torch.int64)
+    torch.save(toks, root / "tokens.pt")
+    doms = ["code", "chat", "stem", "agentic"]
+    man = {
+        "schema": "fitq-calib/1",
+        "rows": n_rows,
+        "base_rows": n_rows,
+        "seq_len": seq_len,
+        "row_domains": [doms[i % len(doms)] for i in range(n_rows)],
+    }
+    (root / "manifest.json").write_text(json.dumps(man, indent=2), encoding="utf-8")
+    return root
+
+
+def _make_fisher_sens_dir(
+    root: Path,
+    model_dir: Path,
+    *,
+    expert_weights_fn=None,
+    method: str = "fisher_1bwd",
+    default_depth_beta: float | None = None,
+) -> Path:
+    """Create a realistic fitq-sensitivity/2 directory with per-domain Fisher & hit counts."""
+    root.mkdir(parents=True, exist_ok=True)
+    info = inspect_model(model_dir, fmt="2.0-dev")
+    n_experts = int(info["n_experts"])
+    units_out: dict[str, dict[str, float]] = {}
+    mse_by_w = automap.WIDTH_MSE_20
+
+    for u in info["units"]:
+        depth_factor = 1.0 + 0.25 * (float(u.layer) / max(1.0, float(info["n_layers"] - 1)))
+        base_f = float(u.importance) * depth_factor * 1e-2
+        units_out[u.uid] = {w: base_f * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+    if info["lm_head_unit"] is not None:
+        hu = info["lm_head_unit"]
+        units_out["head"] = {w: 0.05 * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+
+    domains = ["agentic", "code", "chat", "multilingual", "stem", "long_context", "structured"]
+    ef_by_kind: dict[str, dict[str, list[float]]] = {"gate_up": {}, "down": {}}
+    ef_by_domain: dict[str, dict[str, dict[str, list[float]]]] = {
+        "gate_up": {d: {} for d in domains},
+        "down": {d: {} for d in domains},
+    }
+    hits_by_domain: dict[str, dict[str, list[int]]] = {d: {} for d in domains}
+    rc_by_domain: dict[str, dict[str, list[int]]] = {d: {} for d in domains}
+    blended_out: dict[str, dict[str, list[float]]] = {"gate_up": {}, "down": {}}
+
+    for l in range(info["n_layers"]):
+        ls = str(l)
+        if expert_weights_fn is not None:
+            raw_f, raw_h = expert_weights_fn(l, n_experts, domains)
+        else:
+            raw_f = {}
+            raw_h = {}
+            for d_i, dom in enumerate(domains):
+                h_vec = [120 + 20 * ((e + d_i + l) % 5) for e in range(n_experts)]
+                f_vec = [float(h_vec[e]) * (1.0 + 0.5 * ((e + l) % 4)) for e in range(n_experts)]
+                raw_f[dom] = f_vec
+                raw_h[dom] = h_vec
+
+        tot_h = np.zeros(n_experts, dtype=np.float64)
+        tot_f = np.zeros(n_experts, dtype=np.float64)
+        for dom in domains:
+            h_v = [int(x) for x in raw_h[dom]]
+            f_v = [float(x) for x in raw_f[dom]]
+            hits_by_domain[dom][ls] = h_v
+            rc_by_domain[dom][ls] = h_v
+            ef_by_domain["gate_up"][dom][ls] = f_v
+            ef_by_domain["down"][dom][ls] = [v * 1.1 for v in f_v]
+            tot_h += np.asarray(h_v, dtype=np.float64)
+            tot_f += np.asarray(f_v, dtype=np.float64)
+
+        eb_gu, _ = fisher_sens.shrink_expert_fisher_eb(tot_f, tot_h, k0=64.0)
+        eb_dn, _ = fisher_sens.shrink_expert_fisher_eb(tot_f * 1.1, tot_h, k0=64.0)
+        ef_by_kind["gate_up"][ls] = eb_gu.tolist()
+        ef_by_kind["down"][ls] = eb_dn.tolist()
+        blended_out["gate_up"][ls] = modes.compute_blended_expert_weights(
+            {d: ef_by_domain["gate_up"][d][ls] for d in domains},
+            {d: hits_by_domain[d][ls] for d in domains},
+            n_experts=n_experts,
+        ).tolist()
+        blended_out["down"][ls] = modes.compute_blended_expert_weights(
+            {d: ef_by_domain["down"][d][ls] for d in domains},
+            {d: hits_by_domain[d][ls] for d in domains},
+            n_experts=n_experts,
+        ).tolist()
+
+    doc = {
+        "schema": "fitq-sensitivity/2",
+        "method": method,
+        "fitq_format": "2.0-dev",
+        "within_layer_mode": "direct_fisher",
+        "units": units_out,
+        "route_counts": rc_by_domain,
+        "expert_fisher": {
+            "eb_k0": 64.0,
+            "gate_up": ef_by_kind["gate_up"],
+            "down": ef_by_kind["down"],
+            "by_domain": ef_by_domain,
+            "hits_by_domain": hits_by_domain,
+            "blended_weights": blended_out,
+        },
+    }
+    if default_depth_beta is not None:
+        doc["default_depth_rebalance_beta"] = float(default_depth_beta)
+    (root / "sensitivity.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+    return root
+
+
+# ---------------------------------------------------------------------------------------------------- 1. CLI Modes & Validation
+def test_cli_modes_help_and_strict_validation(tmp_path: Path):
+    m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
+    cdir = _make_prebuilt_calib(tmp_path / "calib")
+    pdata = tmp_path / "user_sessions.jsonl"
+    pdata.write_text('{"text": "hello world"}\n', encoding="utf-8")
+    out = tmp_path / "out"
+
+    # --help exposes --mode and --personal-data in plain English with zero internal jargon
+    for help_text in (fq_quantize.parser().format_help(), fq_plan.parser().format_help()):
+        low = help_text.lower()
+        assert "--mode" in help_text
+        assert "--personal-data" in help_text
+        for forbidden in ("arm 5", "arm5", "lodo", "run 1"):
+            assert forbidden not in low, f"internal jargon {forbidden!r} leaked into --help"
+
+    # Default mode on 2.0-dev is lowest-error
+    p_def = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_def["alloc_mode"] == "lowest-error"
+    assert p_def.get("max_expert_codes_per_layer") in (None, 3)
+
+    # --personal-data without --mode auto-selects personal-calibration
+    p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_auto["alloc_mode"] == "personal-calibration"
+    assert p_auto["max_expert_codes_per_layer"] == 2
+    assert p_auto["personal_data_sha256"] and len(p_auto["personal_data_sha256"]) == 64
+
+    # Same auto-selection works on fitq plan
+    plan_auto = fq_plan.compute_plan(m, fq_plan.parse_targeting_options(
+        fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--personal-data", str(pdata)])
+    ))
+    assert plan_auto["summary"]["alloc_mode"] == "personal-calibration"
+    assert plan_auto["summary"]["expert_safe_floor"] is True
+
+    # Fail-fast: --mode personal-calibration without --personal-data
+    with pytest.raises(fq_quantize.QuantizeError, match="--personal-data"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bpw", "3.2", "--mode", "personal-calibration",
+            "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        ]))
+    with pytest.raises(fq_plan.PlanError, match="--personal-data"):
+        fq_plan.parse_targeting_options(
+            fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", "personal-calibration"])
+        )
+
+    # Fail-fast: --personal-data with --mode lowest-error or fastest-serve
+    for bad_mode in ("lowest-error", "fastest-serve"):
+        with pytest.raises(fq_quantize.QuantizeError, match="cannot be combined"):
+            fq_quantize.build_plan(fq_quantize.parser().parse_args([
+                str(m), str(out), "--bpw", "3.2", "--mode", bad_mode, "--personal-data", str(pdata),
+                "--calib", str(cdir), "--device", "cpu", "--dry-run",
+            ]))
+        with pytest.raises(fq_plan.PlanError, match="cannot be combined"):
+            fq_plan.parse_targeting_options(
+                fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", bad_mode, "--personal-data", str(pdata)])
+            )
+
+    # Fail-fast: --mode fastest-serve conflicts with --max-expert-codes != 1
+    for bad_mec in ("0", "2", "3"):
+        with pytest.raises(fq_quantize.QuantizeError, match="conflicts with --max-expert-codes"):
+            fq_quantize.build_plan(fq_quantize.parser().parse_args([
+                str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--max-expert-codes", bad_mec,
+                "--calib", str(cdir), "--device", "cpu", "--dry-run",
+            ]))
+    p_fs = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--max-expert-codes", "1",
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_fs["alloc_mode"] == "fastest-serve"
+    assert p_fs["max_expert_codes_per_layer"] == 1
+
+    # Fail-fast: --mode personal-calibration conflicts with --max-expert-codes != 2
+    for bad_mec in ("0", "1", "3"):
+        with pytest.raises(fq_quantize.QuantizeError, match="conflicts with --max-expert-codes"):
+            fq_quantize.build_plan(fq_quantize.parser().parse_args([
+                str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata), "--max-expert-codes", bad_mec,
+                "--calib", str(cdir), "--device", "cpu", "--dry-run",
+            ]))
+
+    # Fail-fast: FITQ 1.0 refuses --mode and --personal-data
+    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--mode", "fastest-serve",
+            "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        ]))
+    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--personal-data", str(pdata),
+            "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        ]))
+
+    # Fail-fast: nonexistent --personal-data and fixed --bits conflict
+    with pytest.raises(fq_quantize.QuantizeError, match="not found"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bpw", "3.2", "--personal-data", str(tmp_path / "missing.jsonl"),
+            "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        ]))
+    with pytest.raises(fq_quantize.QuantizeError, match="fixed --bits"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bits", "4", "--personal-data", str(pdata),
+            "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        ]))
+
+
+def test_plan_signature_tracks_mode_personal_data_hash_and_multigpu_shards(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
+    cdir = _make_prebuilt_calib(tmp_path / "calib")
+    pdata = tmp_path / "personal.jsonl"
+    pdata.write_text('{"text": "alpha session"}\n', encoding="utf-8")
+    out = tmp_path / "out"
+
+    p_low = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--mode", "lowest-error",
+        "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
+    ]))
+    p_fast = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve",
+        "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
+    ]))
+    p_pers1 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
+    ]))
+
+    # Modify 1 byte of personal-data -> signature MUST change!
+    pdata.write_text('{"text": "alpha session!"}\n', encoding="utf-8")
+    p_pers2 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
+    ]))
+
+    sigs = {
+        fq_quantize.plan_signature(p_low),
+        fq_quantize.plan_signature(p_fast),
+        fq_quantize.plan_signature(p_pers1),
+        fq_quantize.plan_signature(p_pers2),
+    }
+    assert len(sigs) == 4, "every mode and personal-data content change must produce a distinct plan_signature"
+
+    # Personal stages sit right before plan_map, and sensitivity_personal shards across GPUs 0,1
+    snames = [s["name"] for s in p_pers1["stages"]]
+    assert snames.index("sensitivity") < snames.index("ingest_personal") < snames.index("sensitivity_personal") < snames.index("plan_map")
+    st_map = {s["name"]: s for s in p_pers1["stages"]}
+    mg_ps = st_map["sensitivity_personal"]["multi_gpu"]
+    assert mg_ps["mode"] == "shard_merge"
+    assert mg_ps["gpus"] == ["0", "1"]
+    assert [sh["shard"] for sh in mg_ps["shards"]] == ["0/2", "1/2"]
+    assert st_map["plan_map"]["config"]["personal_sensitivity_dir"].endswith("sensitivity_personal")
+    assert st_map["plan_map"]["config"]["alloc_mode"] == "personal-calibration"
+    assert st_map["plan_map"]["config"]["expert_safe_floor"] is True
+
+    # Prebuilt personal-data dir skips ingest_personal while keeping sensitivity_personal
+    p_pre = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personal-data", str(cdir),
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    snames_pre = [s["name"] for s in p_pre["stages"]]
+    assert "ingest_personal" not in snames_pre
+    assert snames_pre.index("sensitivity") < snames_pre.index("sensitivity_personal") < snames_pre.index("plan_map")
+
+
+# ---------------------------------------------------------------------------------------------------- 2. Blended Per-Expert Fisher Exact Parity
+def test_blended_expert_fisher_exact_formula_and_cold_expert_protection():
+    n_e = 6
+    k0 = 64.0
+    domains = ["d0", "d1", "d2", "d3", "d4", "d5", "d6"]
+    # Expert 0: specialist in d0 only (high per-hit Fisher, moderate hits)
+    # Expert 1: high-frequency generalist in all domains
+    # Expert 5: zero hits across all domains (cold expert must be protected by floor 0.75^0.25 and EB prior!)
+    hits = {
+        "d0": [200, 100, 50, 30, 10, 0],
+        "d1": [0, 300, 100, 50, 20, 0],
+        "d2": [0, 250, 80, 60, 15, 0],
+        "d3": [0, 220, 70, 40, 25, 0],
+        "d4": [0, 180, 90, 30, 30, 0],
+        "d5": [0, 210, 60, 50, 10, 0],
+        "d6": [0, 190, 80, 40, 20, 0],
+    }
+    fisher = {
+        "d0": [2000.0, 200.0, 100.0, 60.0, 20.0, 0.0],
+        "d1": [0.0, 600.0, 200.0, 100.0, 40.0, 0.0],
+        "d2": [0.0, 500.0, 160.0, 120.0, 30.0, 0.0],
+        "d3": [0.0, 440.0, 140.0, 80.0, 50.0, 0.0],
+        "d4": [0.0, 360.0, 180.0, 60.0, 60.0, 0.0],
+        "d5": [0.0, 420.0, 120.0, 100.0, 20.0, 0.0],
+        "d6": [0.0, 380.0, 160.0, 80.0, 40.0, 0.0],
+    }
+
+    got = modes.compute_blended_expert_weights(fisher, hits, n_experts=n_e)
+
+    # Independent reference implementation matching the exact mathematical specification
+    k_in = k0 / float(len(domains))
+    dom_vecs = []
+    tot_h = np.zeros(n_e, dtype=np.float64)
+    for d in domains:
+        h = np.asarray(hits[d], dtype=np.float64)
+        f = np.asarray(fisher[d], dtype=np.float64)
+        tot_h += h
+        act = h > 0.0
+        r = np.where(act, f / np.maximum(h, 1e-12), 0.0)
+        mu_act = float(r[act].mean())
+        r_eb = (h * r + k_in * mu_act) / (h + k_in)
+        dom_vecs.append(r_eb / float(r_eb.mean()))
+    f_eq = np.mean(dom_vecs, axis=0)
+    mu_outer = float(f_eq[tot_h > 0.0].mean())
+    f_eb = (tot_h * f_eq + k0 * mu_outer) / (tot_h + k0)
+    h_norm = tot_h / float(tot_h.mean())
+    w_raw = (np.maximum(h_norm, 0.75) ** 0.25) * (f_eb ** 0.5)
+    expected = w_raw / float(w_raw.mean())
+
+    assert np.allclose(got, expected, rtol=1e-12, atol=1e-12)
+    assert abs(float(got.mean()) - 1.0) < 1e-12
+    # Specialist expert 0 gets strictly higher weight than generic low-hit expert 4
+    assert got[0] > got[4]
+    # Zero-hit cold expert 5 is protected (strictly positive, > 0.5x mean) rather than zeroed out
+    assert got[5] > 0.5
+
+    # Planted-fault control: wrong vector length or non-finite value must fail loudly
+    with pytest.raises(fisher_sens.FisherSensitivityError):
+        modes.compute_blended_expert_weights({"d0": [1.0, 2.0]}, {"d0": [1, 2, 3]}, n_experts=3)
+    with pytest.raises(fisher_sens.FisherSensitivityError):
+        modes.compute_blended_expert_weights({"d0": [1.0, float("nan"), 1.0]}, {"d0": [10, 10, 10]}, n_experts=3)
+
+
+def test_load_expert_fisher_weights_scoring_modes(tmp_path: Path):
+    m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
+    sdir = _make_fisher_sens_dir(tmp_path / "sens", m)
+
+    w_blend = fisher_stage.load_expert_fisher_weights(sdir, 8, beta=0.5, scoring_mode="blended")
+    w_usage = fisher_stage.load_expert_fisher_weights(sdir, 8, beta=0.5, scoring_mode="usage_weighted")
+    w_unif = fisher_stage.load_expert_fisher_weights(sdir, 8, beta=0.5, scoring_mode="uniform")
+
+    assert w_blend is not None and w_usage is not None
+    assert w_unif is None
+    # Blended weights match the stored blended_weights exactly
+    doc = json.loads((sdir / "sensitivity.json").read_text(encoding="utf-8"))
+    assert np.allclose(w_blend["gate_up"][0], doc["expert_fisher"]["blended_weights"]["gate_up"]["0"], rtol=1e-12)
+    # Usage-weighted differs from blended when hits vary across domains
+    assert not np.allclose(w_blend["gate_up"][0], w_usage["gate_up"][0])
+
+
+# ---------------------------------------------------------------------------------------------------- 3. fastest-serve Mode
+def test_fastest_serve_enforces_uniform_experts_per_layer_while_varying_across_layers(tmp_path: Path):
+    m = _make_stub_moe(tmp_path / "m", n_layers=8, n_experts=16)
+    sdir = _make_fisher_sens_dir(tmp_path / "sens", m)
+
+    res_fs = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, alloc_mode="fastest-serve",
+    )
+    s_fs = res_fs["summary"]
+    assert s_fs["alloc_mode"] == "fastest-serve"
+    assert s_fs["max_expert_codes_per_layer"] == 1
+    assert s_fs["expert_codes_per_layer_max"] == 1
+
+    # Verify every single MoE layer uses exactly 1 routed-expert code across BOTH gate_up and down
+    by_layer = global_alloc.count_expert_codes_per_layer(res_fs["width_map"])
+    assert len(by_layer) == 8
+    for l, codes in by_layer.items():
+        assert len(codes) == 1, f"fastest-serve layer {l} used {len(codes)} codes: {codes}"
+
+    # Still varies codes across layers / dense trunk (not a flat uniform map)
+    all_codes = set(res_fs["width_map"]["groups"].values())
+    assert len(all_codes) >= 2
+
+
+# ---------------------------------------------------------------------------------------------------- 4. personal-calibration Safe Floor & Personal Routing
+def test_personal_calibration_safe_floor_and_personal_hot_expert_allocation(tmp_path: Path):
+    m = _make_stub_moe(tmp_path / "m", n_layers=8, n_experts=16)
+
+    # General sensitivity favors experts 12..15
+    def _gen_fn(l, n_e, doms):
+        rf, rh = {}, {}
+        for d in doms:
+            rh[d] = [500 if e >= 12 else 20 for e in range(n_e)]
+            rf[d] = [5000.0 if e >= 12 else 10.0 for e in range(n_e)]
+        return rf, rh
+
+    # Personal sensitivity strongly favors ONLY experts 0..1 (1000x Fisher skew to stress-test safe floor!)
+    def _pers_fn(l, n_e, doms):
+        rf, rh = {}, {}
+        for d in doms:
+            rh[d] = [1000 if e < 2 else 1 for e in range(n_e)]
+            rf[d] = [1e6 if e < 2 else 1e-2 for e in range(n_e)]
+        return rf, rh
+
+    s_gen = _make_fisher_sens_dir(tmp_path / "sens_gen", m, expert_weights_fn=_gen_fn)
+    s_pers = _make_fisher_sens_dir(tmp_path / "sens_pers", m, expert_weights_fn=_pers_fn)
+
+    res_pers = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
+        alloc_mode="personal-calibration",
+    )
+    s_p = res_pers["summary"]
+    assert s_p["alloc_mode"] == "personal-calibration"
+    assert s_p["max_expert_codes_per_layer"] == 2
+    assert s_p["expert_safe_floor"] is True
+    assert s_p["expert_codes_per_layer_max"] <= 2
+
+    # Check EVERY MoE layer strictly obeys adjacent ladder pair [base_step, base_step + 1] and never crushes cold experts!
+    ladder = list(automap._PEREXPERT_CAND_WIDTHS_20)
+    by_layer = global_alloc.count_expert_codes_per_layer(res_pers["width_map"])
+    for l, cs in by_layer.items():
+        idxs = sorted(ladder.index(c) for c in cs)
+        assert len(idxs) <= 2, f"layer {l} exceeded 2 codes: {cs}"
+        if len(idxs) == 2:
+            assert idxs[1] == idxs[0] + 1, f"layer {l} codes {cs} are NOT adjacent [step, step+1]"
+        # Cold experts must never collapse to extreme ultra-low widths like fq0p5/fq1 at 3.2 bpw!
+        assert automap.WIDTH_BITS_20[ladder[idxs[0]]] >= 2.0, f"layer {l} dropped below safe floor: {cs}"
+
+    # Verify personal hot experts (0, 1) get strictly higher average bits than personal cold experts (12..15)
+    # even though general sensitivity favored 12..15!
+    groups = res_pers["width_map"]["groups"]
+    hot_bits, cold_bits = [], []
+    for k, w in groups.items():
+        if ".experts." not in k:
+            continue
+        parts = k.split(".")
+        tok = parts[parts.index("experts") + 1]
+        b = automap.WIDTH_BITS_20[w]
+        if tok.isdigit():
+            e_idx = int(tok)
+            if e_idx in (0, 1):
+                hot_bits.append(b)
+            elif e_idx >= 12:
+                cold_bits.append(b)
+        else:
+            # Uniform layer group applies to all experts
+            hot_bits.extend([b] * 2)
+            cold_bits.extend([b] * 4)
+    assert hot_bits and cold_bits
+    assert float(np.mean(hot_bits)) > float(np.mean(cold_bits)), (
+        f"personal hot experts ({np.mean(hot_bits):.3f}) must beat cold experts ({np.mean(cold_bits):.3f})"
+    )
+
+
+# ---------------------------------------------------------------------------------------------------- 5. Looped-MoE Fast Hybrid Sensitivity
+def test_looped_hybrid_stratified_order_fusion_shard_merge_and_automap(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
+    # Stratified round-robin row ordering across domains
+    doms = ["a", "a", "a", "b", "b", "c", "c", "c", "d"]
+    order = looped_hybrid_sens.select_stratified_rr_order(doms, max_rows=6)
+    assert len(order) == 6
+    assert [doms[i] for i in order[:4]] == ["a", "b", "c", "d"]
+    assert len(set(order)) == 6
+
+    # Build a synthetic 1-bwd Fisher doc + synthetic QBG-16 direct shard payloads on a stub looped MoE
+    m_loop = _make_stub_moe(tmp_path / "m_loop", n_layers=8, n_experts=8, loop=True)
+    fisher_dir = _make_fisher_sens_dir(tmp_path / "f1bwd", m_loop)
+    fisher_doc = json.loads((fisher_dir / "sensitivity.json").read_text(encoding="utf-8"))
+    info = inspect_model(m_loop, fmt="2.0-dev")
+    n_layers = info["n_layers"]
+    units = list(info["units"])
+
+    rng = np.random.default_rng(42)
+    qbg_exp_dkl = {l: float(rng.uniform(0.05, 0.40)) for l in range(n_layers)}
+    qbg_dense_dkl = {l: float(rng.uniform(0.02, 0.20)) for l in range(n_layers)}
+
+    fused_1gpu = looped_hybrid_sens.fuse_qbg_direct_and_fisher(
+        qbg_exp_dkl, qbg_dense_dkl, fisher_doc, units, n_layers=n_layers, depth_rebalance_beta=0.8,
+    )
+    assert fused_1gpu["schema"] == "fitq-sensitivity/2"
+    assert fused_1gpu["method"] == "looped_qbg_fisher_hybrid"
+    assert fused_1gpu["default_depth_rebalance_beta"] == pytest.approx(0.8)
+    assert "head" in fused_1gpu["units"]
+    assert "expert_fisher" in fused_1gpu and "route_counts" in fused_1gpu
+
+    # Verify exact dmse_2m3 = mse(fq2) - mse(fq3) math and layer total conservation
+    dmse_2m3 = float(automap.WIDTH_MSE_20["fq2"]) - float(automap.WIDTH_MSE_20["fq3"])
+    for l in range(n_layers):
+        gu_u = fused_1gpu["units"][f"L{l}.experts.gate_up"]
+        dn_u = fused_1gpu["units"][f"L{l}.experts.down"]
+        kl_diff = (gu_u["fq2"] - gu_u["fq3"]) + (dn_u["fq2"] - dn_u["fq3"])
+        assert kl_diff == pytest.approx(qbg_exp_dkl[l], rel=1e-9)
+        assert (gu_u["fq2"] + dn_u["fq2"]) == pytest.approx(
+            (qbg_exp_dkl[l] / dmse_2m3) * float(automap.WIDTH_MSE_20["fq2"]), rel=1e-9
+        )
+
+    # Verify multi-GPU 2-shard merge matches 1-GPU run to < 1e-12
+    s0 = tmp_path / "shard_0"
+    s1 = tmp_path / "shard_1"
+    row_toks = [100] * 16
+    tot_tok = sum(row_toks)
+    full_streams: dict[str, list[float]] = {}
+    for l in range(n_layers):
+        full_streams[f"qbg_exp_L{l:02d}"] = [qbg_exp_dkl[l] * tot_tok / 16.0] * 16
+        full_streams[f"qbg_dense_L{l:02d}"] = [qbg_dense_dkl[l] * tot_tok / 16.0] * 16
+
+    unit_uids = [u.uid for u in units]
+    domains_f = sorted(fisher_doc["route_counts"].keys())
+    for si, sdir in enumerate((s0, s1)):
+        sdir.mkdir(parents=True)
+        f_dir = sdir / "fisher"
+        f_dir.mkdir(parents=True)
+        my_ids = list(range(si, 16, 2))
+        f_shard_path = f_dir / f"shard_{si}_of_2.json"
+        f_shard_doc = {
+            "format": fisher_sens.FISHER_SHARD_SCHEMA,
+            "schema": fisher_sens.FISHER_SHARD_SCHEMA,
+            "fitq_format": "2.0-dev",
+            "method": fisher_sens.FISHER_METHOD,
+            "model": str(m_loop),
+            "shard": si,
+            "num_shards": 2,
+            "rows": len(my_ids),
+            "seq_len": 100,
+            "probes": 2,
+            "seed": 0,
+            "ref_spec": "fq3_eq",
+            "specs": ["fq3_eq"],
+            "within_layer_mode": "direct_fisher",
+            "expert_accum_mode": "incoherent",
+            "eb_k0": 64.0,
+            "n_layers": n_layers,
+            "n_experts": 8,
+            "domains": domains_f,
+            "row_domains": [domains_f[r % len(domains_f)] for r in my_ids],
+            "row_global_ids": my_ids,
+            "row_scored_tokens": [100] * len(my_ids),
+            "kl_mask": {"mode": "all"},
+            "unit_uids": unit_uids,
+            "has_head": True,
+            "a_unit_by_spec": {
+                "fq3_eq": {
+                    uid: [[math.sqrt(float(fisher_doc["units"][uid]["fq3"]) / float(automap.WIDTH_MSE_20["fq3"]))] * len(my_ids)] * 2
+                    for uid in unit_uids
+                }
+            },
+            "a_head_by_spec": {
+                fisher_sens.DEFAULT_HEAD_SPEC: [
+                    [math.sqrt(float(fisher_doc["units"]["head"]["fq4"]) / float(automap.WIDTH_MSE_20["fq4"]))] * len(my_ids)
+                ] * 2
+            },
+            "route_counts": {
+                d: {ls: [x // 2 for x in v] for ls, v in lmap.items()}
+                for d, lmap in fisher_doc["route_counts"].items()
+            },
+            "routed_energy": None,
+            "exp_fisher_dom": {
+                k: {d: {ls: [x * 0.5 for x in v] for ls, v in lmap.items()} for d, lmap in dmap.items()}
+                for k, dmap in fisher_doc["expert_fisher"]["by_domain"].items()
+            },
+            "exp_hits_dom": {
+                d: {ls: [x // 2 for x in v] for ls, v in lmap.items()}
+                for d, lmap in fisher_doc["expert_fisher"]["hits_by_domain"].items()
+            },
+        }
+        f_shard_path.write_text(json.dumps(f_shard_doc), encoding="utf-8")
+        hyb_shard_doc = {
+            "format": looped_hybrid_sens.LOOPED_HYBRID_SHARD_SCHEMA,
+            "schema": looped_hybrid_sens.LOOPED_HYBRID_SHARD_SCHEMA,
+            "fitq_format": "2.0-dev",
+            "method": looped_hybrid_sens.LOOPED_HYBRID_METHOD,
+            "model": str(m_loop),
+            "model_settings": None,
+            "shard": si,
+            "num_shards": 2,
+            "depth_rebalance_beta": 0.8,
+            "qbg": {
+                "n_layers": n_layers,
+                "qbg_rows": 16,
+                "qbg_max_tokens": 1024,
+                "bg_spec": "fq3_eq",
+                "pert_spec": "fq2_eq",
+                "row_global_ids": my_ids,
+                "n_scored_by_row": [row_toks[r] for r in my_ids],
+                "stream_kl_sums": {sn: [vals[r] for r in my_ids] for sn, vals in full_streams.items()},
+            },
+            "fisher_shard_path": str(f_shard_path),
+        }
+        (sdir / f"hybrid_shard_{si}_of_2.json").write_text(json.dumps(hyb_shard_doc), encoding="utf-8")
+
+    merged_dir = tmp_path / "merged_hybrid"
+    merged = looped_hybrid_sens.merge_looped_hybrid_shards([s0, s1], merged_dir)["document"]
+    assert merged["method"] == "looped_qbg_fisher_hybrid"
+    assert fisher_stage.detect_sensitivity_method(merged_dir) == ("looped_qbg_fisher_hybrid", "direct_fisher")
+    assert fisher_stage.detect_default_depth_beta(merged_dir, "looped_qbg_fisher_hybrid") == pytest.approx(0.8)
+
+    # Layer experts KL after 2-shard merge matches 1-GPU fusion identically (exact parity)!
+    for l in range(n_layers):
+        m_gu = merged["units"][f"L{l}.experts.gate_up"]
+        m_dn = merged["units"][f"L{l}.experts.down"]
+        assert (m_gu["fq2"] - m_gu["fq3"]) + (m_dn["fq2"] - m_dn["fq3"]) == pytest.approx(qbg_exp_dkl[l], rel=1e-8)
+        assert m_gu["fq2"] == pytest.approx(fused_1gpu["units"][f"L{l}.experts.gate_up"]["fq2"], rel=1e-6)
+        assert m_dn["fq2"] == pytest.approx(fused_1gpu["units"][f"L{l}.experts.down"]["fq2"], rel=1e-6)
+
+    # End-to-end automap consumes merged looped_qbg_fisher_hybrid dir with default depth_rebalance_beta=0.8
+    am_res = automap.generate(m_loop, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=merged_dir)
+    assert am_res["summary"]["sensitivity_method"] == "looped_qbg_fisher_hybrid"
+    assert am_res["summary"]["depth_rebalance_beta"] == pytest.approx(0.8)
+    assert am_res["summary"]["depth_rebalance_layers"] == n_layers
+
+    # Multi-GPU build_plan on looped MoE wires looped_hybrid_sens shard_merge cleanly
+    cdir = _make_prebuilt_calib(tmp_path / "calib_loop")
+    p_mg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m_loop), str(tmp_path / "out_loop"), "--bpw", "3.2",
+        "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
+    ]))
+    st_mg = {s["name"]: s for s in p_mg["stages"]}
+    assert st_mg["sensitivity"]["module"] == "fitq.budget.looped_hybrid_sens"
+    assert st_mg["sensitivity"]["multi_gpu"]["mode"] == "shard_merge"
+    assert [sh["shard"] for sh in st_mg["sensitivity"]["multi_gpu"]["shards"]] == ["0/2", "1/2"]
+
+    # Planted-fault control: missing shard fails loudly
+    with pytest.raises(fisher_sens.FisherSensitivityError):
+        looped_hybrid_sens.merge_looped_hybrid_shards([s0], tmp_path / "bad_merge")
+
+
+# ---------------------------------------------------------------------------------------------------- 6. out_signs & in_signs Byte Accounting Accuracy
+def test_automap_storage_bytes_includes_exact_out_signs_and_in_signs(tmp_path: Path):
+    m = _make_stub_moe(tmp_path / "m_bytes", n_layers=4, n_experts=8, hidden=512, inter=256, vocab=1024)
+    info20 = inspect_model(m, fmt="2.0-dev")
+    info10 = inspect_model(m, fmt="1.0")
+
+    # Exact byte match against fitq.format.header.part_sizes for every single trunk unit & lm_head
+    for u in info20["units"]:
+        assert u.out_signs_bytes > 0, f"trunk unit {u.uid} must include non-zero out_signs_bytes"
+        if u.is_expert:
+            n_e = info20["n_experts"]
+            per_n = u.out_rows // n_e
+            per_k = u.in_dim
+            for w_key, kind in (("fq3", "packed"), ("8", "plain8")):
+                rec = {
+                    "kind": kind,
+                    "shape": [per_n, per_k],
+                    "rot_out": 128,
+                    "scale_dtype": "fp32",
+                    **({"code": w_key} if kind == "packed" else {}),
+                }
+                exact_bytes = n_e * sum(fq_header.part_sizes(rec, snapshot="2.0-dev", version=2).values())
+                assert u.storage_bytes(w_key) == pytest.approx(float(exact_bytes), abs=1e-6), (
+                    f"{u.uid}@{w_key}: storage_bytes={u.storage_bytes(w_key)} != exact part_sizes={exact_bytes}"
+                )
+        else:
+            if len(u.keys) == 1:
+                for w_key, kind in (("fq4", "packed"), ("8", "plain8")):
+                    rec = {
+                        "kind": kind,
+                        "shape": [u.out_rows, u.in_dim],
+                        "rot_out": 128,
+                        "scale_dtype": "fp32",
+                        **({"code": w_key} if kind == "packed" else {}),
+                    }
+                    exact_bytes = sum(fq_header.part_sizes(rec, snapshot="2.0-dev", version=2).values())
+                    assert u.storage_bytes(w_key) == pytest.approx(float(exact_bytes), abs=1e-6)
+
+    # lm_head has rot_out=1 -> ZERO out_signs bytes!
+    hu20 = info20["lm_head_unit"]
+    assert hu20 is not None and hu20.out_signs_bytes == 0
+    rec_head = {"kind": "plain8", "shape": [hu20.out_rows, hu20.in_dim], "rot_out": 1, "scale_dtype": "fp32"}
+    assert hu20.storage_bytes("8") == pytest.approx(
+        float(sum(fq_header.part_sizes(rec_head, snapshot="2.0-dev", version=2).values())), abs=1e-6
+    )
+
+    # Verify out_signs_bytes and in_signs_bytes are exposed and non-zero
+    assert info20["out_signs_bytes"] > 0.0
+    assert info20["in_signs_bytes"] > 0.0
+    # 2.0-dev vs 1.0 scale delta remains EXACTLY +2 B per output row (out_signs identical across 1.0 & 2.0-dev)
+    for u2, u1 in zip(info20["units"], info10["units"]):
+        assert u2.out_signs_bytes == u1.out_signs_bytes
+        assert u2.storage_bytes("fq4") - u1.storage_bytes("4") == pytest.approx(float(u1.out_rows * 2), abs=1e-6)
+
+    # Verify global_alloc per-expert byte accounting includes out_signs cleanly (matches automap predicted bytes!)
+    sdir = _make_fisher_sens_dir(tmp_path / "sens_b", m)
+    res_pe = automap.generate(m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir)
+    wm_groups = res_pe["width_map"]["groups"]
+    recomputed_trunk = 0.0
+    for u in info20["units"]:
+        if u.is_expert:
+            n_e = info20["n_experts"]
+            per_n = u.out_rows // n_e
+            per_k = u.in_dim
+            base_k, suf = u.keys[0].rsplit(".", 1)
+            for e in range(n_e):
+                wk = wm_groups.get(f"{base_k}.{e}.{suf}", wm_groups.get(u.keys[0]))
+                kind = "plain8" if wk == "8" else "packed"
+                rec = {
+                    "kind": kind, "shape": [per_n, per_k], "rot_out": 128, "scale_dtype": "fp32",
+                    **({"code": wk} if kind == "packed" else {}),
+                }
+                recomputed_trunk += float(sum(fq_header.part_sizes(rec, snapshot="2.0-dev", version=2).values()))
+        else:
+            wk = wm_groups[u.keys[0]]
+            recomputed_trunk += float(u.storage_bytes(wk))
+
+    head_w = res_pe["summary"]["head_width"]
+    head_wk = next(k for k, v in automap.WIDTH_CODE_20.items() if v == head_w)
+    recomputed_text_bytes = info20["fixed_text_non_head_bytes"] + hu20.storage_bytes(head_wk) + recomputed_trunk
+    assert res_pe["summary"]["text_gpu_vram_gib"] == pytest.approx(recomputed_text_bytes / float(mem.GIB), abs=1e-4)

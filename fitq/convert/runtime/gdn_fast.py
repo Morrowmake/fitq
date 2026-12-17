@@ -788,11 +788,17 @@ def make_fast_causal_conv1d(fallback_fn):
 
 
 def install_fast_gdn(modeling_module: Any) -> dict[str, bool]:
-    """Patch ``causal_conv1d_fn`` and ``torch_chunk_gated_delta_rule`` on ``modeling_module`` in-place.
+    """Patch ``causal_conv1d_fn``, ``torch_chunk_gated_delta_rule``, and ``chunk_gated_delta_rule`` in-place.
 
-    Safe to call repeatedly (idempotent). No-op when Triton is unavailable or ``FITQ_FAST_GDN=0``.
+    Safe to call repeatedly (idempotent). Redirects ``chunk_gated_delta_rule`` (when bound to an external
+    BF16 kernel) through the exact-FP32 Triton wrapper using ``torch_chunk_gated_delta_rule`` as CPU fallback.
+    No-op when Triton is unavailable or ``FITQ_FAST_GDN=0``.
     """
-    applied = {"causal_conv1d_fn": False, "torch_chunk_gated_delta_rule": False}
+    applied = {
+        "causal_conv1d_fn": False,
+        "torch_chunk_gated_delta_rule": False,
+        "chunk_gated_delta_rule": False,
+    }
     if not fast_gdn_enabled() or modeling_module is None:
         return applied
 
@@ -802,8 +808,15 @@ def install_fast_gdn(modeling_module: Any) -> dict[str, bool]:
         applied["causal_conv1d_fn"] = True
 
     gdn = getattr(modeling_module, "torch_chunk_gated_delta_rule", None)
+    raw_torch_gdn = getattr(gdn, "_fitq_fallback", gdn) if callable(gdn) else None
     if callable(gdn) and not getattr(gdn, "_fitq_fast_gdn", False):
         setattr(modeling_module, "torch_chunk_gated_delta_rule", make_fast_chunk_gdn(gdn))
         applied["torch_chunk_gated_delta_rule"] = True
+
+    ext_gdn = getattr(modeling_module, "chunk_gated_delta_rule", None)
+    if callable(ext_gdn) and not getattr(ext_gdn, "_fitq_fast_gdn", False):
+        fallback = raw_torch_gdn if callable(raw_torch_gdn) else ext_gdn
+        setattr(modeling_module, "chunk_gated_delta_rule", make_fast_chunk_gdn(fallback))
+        applied["chunk_gated_delta_rule"] = True
 
     return applied

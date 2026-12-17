@@ -210,6 +210,12 @@ def kv_bytes_per_value(kv_dtype: str, overrides: dict[str, float] | None = None)
 
 
 # ---------------------------------------------------------------------------------------------------- tensor sizing
+def sign_vector_bytes(n: int) -> int:
+    """Exact little-endian uint32-word packed sign bitvector size (matches ``fitq.format.header._sign_bytes``)."""
+    ni = int(n)
+    return 4 * (-(-ni // 32)) if ni > 0 else 0
+
+
 def tensor_storage_bytes(
     shape: list[int] | tuple[int, ...],
     kind: str,
@@ -217,8 +223,10 @@ def tensor_storage_bytes(
     bits: float | None = None,
     dtype: str = "BF16",
     include_signs: bool = False,
+    scale_bytes_per_row: int = 2,
+    include_out_signs: bool = False,
 ) -> int:
-    """Exact FITQ 1.0 storage bytes computed strictly from tensor ``shape`` and target ``kind`` / ``bits``.
+    """Exact FITQ storage bytes computed strictly from tensor ``shape`` and target ``kind`` / ``bits``.
 
     Never assumes the source checkpoint is BF16 (so FP8 / NVFP4 / MXFP8 checkpoints size identically to BF16).
     """
@@ -228,22 +236,29 @@ def tensor_storage_bytes(
     if numel <= 0:
         return 0
     out_rows = (int(shape[0]) * int(shape[1])) if len(shape) == 3 else (int(shape[0]) if len(shape) >= 2 else 0)
+    per_tensor_out_rows = int(shape[1]) if len(shape) == 3 else (int(shape[0]) if len(shape) >= 2 else 0)
+    n_tensors = int(shape[0]) if len(shape) == 3 else (1 if len(shape) >= 2 else 0)
     in_cols = int(shape[-1]) if len(shape) >= 2 else 0
+    s_bpr = int(scale_bytes_per_row)
 
     if kind == "int8row":
         # 1 byte/weight + fp16 per-row scale (both on-disk and in GPU VRAM)
         return numel + out_rows * 2
     if kind == "plain8":
-        base = numel + out_rows * 2
+        base = numel + out_rows * s_bpr
+        if include_out_signs and n_tensors > 0 and per_tensor_out_rows > 0:
+            base += n_tensors * sign_vector_bytes(per_tensor_out_rows)
         if include_signs and in_cols > 0:
-            base += (in_cols + 7) // 8
+            base += sign_vector_bytes(in_cols)
         return base
     if kind == "packed":
         if bits is None or not math.isfinite(float(bits)) or float(bits) <= 0:
             raise ValueError(f"packed tensor requires positive bits, got {bits!r}")
-        base = int(math.ceil(numel * (float(bits) / 8.0))) + out_rows * 2
+        base = int(math.ceil(numel * (float(bits) / 8.0))) + out_rows * s_bpr
+        if include_out_signs and n_tensors > 0 and per_tensor_out_rows > 0:
+            base += n_tensors * sign_vector_bytes(per_tensor_out_rows)
         if include_signs and in_cols > 0:
-            base += (in_cols + 7) // 8
+            base += sign_vector_bytes(in_cols)
         return base
     if kind == "exact":
         return int(math.ceil(numel * SOURCE_DTYPE_BYTES.get(str(dtype).upper(), 2.0)))

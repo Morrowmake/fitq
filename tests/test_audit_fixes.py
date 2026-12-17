@@ -1014,18 +1014,18 @@ def test_unpack_fine_words_torch_parity_and_bad_pad_refusal():
 
 
 def test_eval_effective_batch_size_scaling(monkeypatch):
-    """_effective_batch_size respects explicit overrides and scales cleanly by free VRAM."""
+    """_effective_batch_size defaults to deterministic single-doc (1) regardless of free VRAM, honoring explicit overrides."""
     import fitq.eval as fe
 
     assert fe._effective_batch_size(6, 2048) == 6
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cpu")) == 4
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cpu")) == 1
 
     monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 52 << 30)
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 16
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 1
     monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 30 << 30)
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 8
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 1
     monkeypatch.setattr(fe, "_free_vram_bytes", lambda _d: 16 << 30)
-    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 4
+    assert fe._effective_batch_size(None, 2048, device=torch.device("cuda")) == 1
 
 
 def test_qwen4_moe_settings_and_automap_source_files(tmp_path):

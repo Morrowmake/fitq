@@ -101,6 +101,13 @@ def add_targeting_arguments(
     g_hw.add_argument("--bpw", type=float, default=None,
                       help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
+    g_opt.add_argument("--mode", choices=["lowest-error", "fastest-serve", "personal-calibration"], default=None,
+                       help="Allocation mode on FITQ 2.0: lowest-error (default — blended per-expert sensitivity, up to 3 codes/layer), "
+                            "fastest-serve (uniform experts per layer for peak serving throughput), "
+                            "or personal-calibration (prioritize experts used by --personal-data with a safe 2-step floor)")
+    g_opt.add_argument("--personal-data", default=None, metavar="PATH",
+                       help="File or directory of representative logs, sessions, or text for personal-calibration mode "
+                            "(auto-selects --mode personal-calibration when --mode is omitted)")
     g_opt.add_argument("--preset", choices=list(VALID_PRESETS), default=None,
                        help="Speed/quality preset: balanced (default — 1-bwd Fisher 128x4, 2-sided H_out, all codes), "
                             "max (flagship — 1-bwd Fisher 256x4, 16x8K long-ctx, 2-sided H_out, all codes), "
@@ -135,8 +142,9 @@ def add_targeting_arguments(
                             "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
                        help="Measured sensitivity KL damage table file or directory (auto-enables sensitivity allocation)")
-    g_adv.add_argument("--sensitivity-method", choices=["auto", "fisher", "legacy"], default="auto",
-                       help="Sensitivity engine: auto (default: fisher on 2.0-dev, legacy on 1.0), fisher (1-bwd Hutchinson-Fisher), or legacy (2pt-fp32)")
+    g_adv.add_argument("--sensitivity-method", choices=["auto", "fisher", "hybrid", "legacy"], default="auto",
+                       help="Sensitivity engine: auto (default: 1-bwd Fisher on 2.0, fast finite+Fisher hybrid on looped MoE, legacy on 1.0), "
+                            "fisher (1-bwd Hutchinson-Fisher), hybrid (looped MoE finite+Fisher), or legacy (2pt-fp32)")
     g_adv.add_argument("--probe-pair", choices=list(dict.fromkeys((*PROBE_PAIRS, *PROBE_PAIRS_20))),
                        default=DEFAULT_PROBE_PAIR, action=_ExplicitProbePairAction,
                        help=f"2-point low+high probe pair for 2pt-fp32 sensitivity (default: {DEFAULT_PROBE_PAIR} on 1.0, budget-matched on 2.0-dev)")
@@ -222,6 +230,16 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     else:
         eff_alloc = "fast"
 
+    from fitq.budget.modes import resolve_alloc_mode
+
+    mode_res = resolve_alloc_mode(
+        getattr(a, "mode", None),
+        getattr(a, "personal_data", None),
+        fitq_fmt=fitq_fmt,
+        max_expert_codes_per_layer=getattr(a, "max_expert_codes_per_layer", None),
+        error_cls=PlanError,
+    )
+
     return {
         "vram_gib": vram_gib,
         "vram_per_card": vram_per_card,
@@ -239,7 +257,11 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "bits": a.bits,
         "prefer_speed": bool(a.prefer_speed),
         "max_codes": getattr(a, "max_codes", None),
-        "max_expert_codes_per_layer": getattr(a, "max_expert_codes_per_layer", None),
+        "max_expert_codes_per_layer": mode_res["max_expert_codes_per_layer"],
+        "alloc_mode": mode_res["alloc_mode"],
+        "alloc_mode_explicit": mode_res["alloc_mode_explicit"],
+        "personal_data": mode_res["personal_data"],
+        "expert_safe_floor": mode_res["expert_safe_floor"],
         "vision": a.vision,
         "mtp": a.mtp,
         "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
@@ -273,6 +295,9 @@ def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
     if not model_path.is_dir() or not (model_path / "config.json").is_file():
         raise PlanError(f"--model {model_path}: directory with config.json not found")
     validate_targeting_opts(opts, check_sensitivity_exists=True, error_cls=PlanError)
+    if opts.get("personal_data"):
+        from fitq.budget.modes import hash_personal_data_source
+        hash_personal_data_source(opts["personal_data"], error_cls=PlanError)
 
 
 def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int, ...] = DEFAULT_CONTEXT_MENU) -> dict:
@@ -461,6 +486,7 @@ def format_plan_table(plan: dict) -> str:
             else []
         ),
         f"  {'Allocator / quality:':30s} {s['alloc']} ({s['allocation_source']}) / {plan['quality']}"
+        + (f" / mode={s['alloc_mode']}" if s.get("alloc_mode") else "")
         + (" / prefer-speed" if s["prefer_speed"] else ""),
         "-" * 74,
         f"  Serving GPU VRAM estimate (per card, {sv['cards']} card(s), prompt_rows={sv['prompt_rows']}):",

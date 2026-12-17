@@ -759,35 +759,62 @@ def _finalize_fisher_document(
             h_d = max(0.0, float(agg_h["per_domain"].get(d, 0.0))) * HEAD_STANDIN_CALIB_20
             domain_units[d]["head"] = project_single_width_curve(h_d, "fq6", fmt="2.0-dev", allowed_widths=HEAD_ALLOWED_20)
 
-    # Empirical-Bayes per-expert Fisher aggregation (equalized Linear Macro-KL across domains)
+    # Empirical-Bayes per-expert Fisher aggregation (usage-weighted & blended floored-freq x per-hit)
     expert_fisher_out: dict[str, Any] | None = None
     if exp_fisher_dom is not None and exp_hits_dom is not None and n_experts > 1:
+        from fitq.budget.modes import (
+            BLENDED_FISHER_BETA,
+            BLENDED_FREQ_ALPHA,
+            BLENDED_FREQ_FLOOR,
+            compute_blended_expert_weights,
+        )
+
         ef_doc: dict[str, Any] = {
             "mode": expert_accum_mode,
             "eb_k0": float(eb_k0),
             "per_expert_beta": float(DEFAULT_EXPERT_BETA),
+            "blended_params": {
+                "freq_floor": float(BLENDED_FREQ_FLOOR),
+                "freq_alpha": float(BLENDED_FREQ_ALPHA),
+                "fisher_beta": float(BLENDED_FISHER_BETA),
+                "eb_k0": float(eb_k0),
+            },
             "gate_up": {},
             "down": {},
+            "blended_weights": {"gate_up": {}, "down": {}},
             "by_domain": {"gate_up": {d: {} for d in domains}, "down": {d: {} for d in domains}},
+            "hits_by_domain": {d: {} for d in domains},
         }
         has_any_ef = False
+        for l_i in range(n_layers):
+            ls = str(l_i)
+            for d in domains:
+                h_d = exp_hits_dom.get(d, {}).get(ls)
+                if h_d is not None:
+                    ef_doc["hits_by_domain"][d][ls] = [int(round(float(x))) for x in np.asarray(h_d, dtype=np.float64).tolist()]
         for kind in ("gate_up", "down"):
             by_l_dom = exp_fisher_dom.get(kind) or {}
             for l_i in range(n_layers):
                 ls = str(l_i)
                 dom_scores_e: list[np.ndarray] = []
+                dom_raw_map: dict[str, np.ndarray] = {}
+                dom_hits_map: dict[str, np.ndarray] = {}
                 tot_hits_e = np.zeros(n_experts, dtype=np.float64)
                 for d in domains:
                     d_tok = float(dom_toks_map.get(d, 0))
                     h_d = exp_hits_dom.get(d, {}).get(ls)
                     if h_d is not None:
-                        tot_hits_e += np.asarray(h_d, dtype=np.float64)
+                        h_arr = np.asarray(h_d, dtype=np.float64)
+                        tot_hits_e += h_arr
+                        dom_hits_map[d] = h_arr
                     raw_d = by_l_dom.get(d, {}).get(ls)
                     if raw_d is None or d_tok <= 0.0:
                         continue
                     # raw_d is sum_{r in d} mean_p (dots^2 or a^2); multiply by 0.5 / d_tok
-                    s_d = np.maximum(0.0, 0.5 * np.asarray(raw_d, dtype=np.float64) / d_tok)
+                    f_raw_d = np.maximum(0.0, 0.5 * np.asarray(raw_d, dtype=np.float64))
+                    s_d = f_raw_d / d_tok
                     ef_doc["by_domain"][kind][d][ls] = [round(float(x), 10) for x in s_d.tolist()]
+                    dom_raw_map[d] = f_raw_d
                     dom_scores_e.append(s_d)
                 if not dom_scores_e:
                     continue
@@ -795,6 +822,11 @@ def _finalize_fisher_document(
                 s_macro_e = np.mean(dom_scores_e, axis=0)
                 s_eb_e, _ = shrink_expert_fisher_eb(s_macro_e, tot_hits_e, k0=eb_k0)
                 ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
+                if dom_hits_map:
+                    w_bl = compute_blended_expert_weights(
+                        dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0,
+                    )
+                    ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
         if has_any_ef:
             expert_fisher_out = ef_doc
 

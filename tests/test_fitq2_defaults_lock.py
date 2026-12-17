@@ -310,12 +310,14 @@ def test_fitq2_default_all_128x128_rotation_and_fitq10_unchanged():
     assert r10_glm["rot_in_max"] == 1024 and "rot_in_max" not in r10_glm["deviations"]
 
 
-# ---------------------------------------------------------------------------------------------------- 2. Looped-MoE auto-guard
-def test_looped_moe_auto_guard_selects_legacy_and_allows_explicit_fisher(tmp_path: Path, capsys):
+# ---------------------------------------------------------------------------------------------------- 2. Looped-MoE fast hybrid auto-dispatch
+def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_path: Path, capsys):
     # Pure resolver + detector checks
-    assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="2.0-dev", is_looped=True) == "legacy"
+    assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="2.0-dev", is_looped=True) == "hybrid"
     assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="2.0-dev", is_looped=False) == "fisher"
+    assert fisher_stage.resolve_sensitivity_method("hybrid", fitq_fmt="2.0-dev", is_looped=True) == "hybrid"
     assert fisher_stage.resolve_sensitivity_method("fisher", fitq_fmt="2.0-dev", is_looped=True) == "fisher"
+    assert fisher_stage.resolve_sensitivity_method("legacy", fitq_fmt="2.0-dev", is_looped=True) == "legacy"
     assert fisher_stage.resolve_sensitivity_method("legacy", fitq_fmt="2.0-dev", is_looped=False) == "legacy"
     assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="1.0", is_looped=True) == "legacy"
     assert fisher_stage.is_looped_architecture({"loop_passes": {6: 3, 7: 3}}) is True
@@ -335,7 +337,7 @@ def test_looped_moe_auto_guard_selects_legacy_and_allows_explicit_fisher(tmp_pat
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Looped MoE with --sensitivity-method auto -> selects legacy 2pt-fp32 across fast/balanced/max + logs 1-line reason
+    # Looped MoE with --sensitivity-method auto -> selects fast finite-probe + 1-bwd Fisher hybrid across fast/balanced/max
     for preset in ("fast", "balanced", "max"):
         capsys.readouterr()
         p = fq_quantize.build_plan(fq_quantize.parser().parse_args([
@@ -345,11 +347,23 @@ def test_looped_moe_auto_guard_selects_legacy_and_allows_explicit_fisher(tmp_pat
         err = capsys.readouterr().err
         st = {s["name"]: s for s in p["stages"]}
         assert p["looped"] is True
-        assert p["sensitivity_method"] == "legacy"
-        assert st["sensitivity"]["module"] == "fitq.budget.auto_sensitivity", f"preset={preset} got {st['sensitivity']['module']}"
-        assert "looped architecture detected" in err and "legacy 2pt-fp32" in err
+        assert p["sensitivity_method"] == "hybrid"
+        assert st["sensitivity"]["module"] == "fitq.budget.looped_hybrid_sens", f"preset={preset} got {st['sensitivity']['module']}"
+        assert "looped architecture detected" in err and "hybrid" in err
 
-    # Looped MoE with EXPLICIT --sensitivity-method fisher -> honors user override!
+    # Looped MoE with EXPLICIT --sensitivity-method legacy -> honors manual legacy override!
+    capsys.readouterr()
+    p_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m_loop), str(out), "--bpw", "3.2", "--preset", "balanced",
+        "--sensitivity-method", "legacy", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    st_leg = {s["name"]: s for s in p_leg["stages"]}
+    assert p_leg["looped"] is True
+    assert p_leg["sensitivity_method"] == "legacy"
+    assert st_leg["sensitivity"]["module"] == "fitq.budget.auto_sensitivity"
+    assert "looped architecture detected" not in capsys.readouterr().err
+
+    # Looped MoE with EXPLICIT --sensitivity-method fisher -> honors manual fisher override!
     capsys.readouterr()
     p_ovr = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m_loop), str(out), "--bpw", "3.2", "--preset", "balanced",
