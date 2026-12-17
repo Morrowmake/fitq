@@ -337,8 +337,8 @@ def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Looped MoE with --sensitivity-method auto -> selects fast finite-probe + 1-bwd Fisher hybrid across modes & --fast-conversion
-    for extra in ((), ("--fast-conversion",), ("--mode", "fastest-serve")):
+    # Looped MoE with --sensitivity-method auto -> selects fast finite-probe + 1-bwd Fisher hybrid across options & --fast-conversion
+    for extra in ((), ("--fast-conversion",), ("--max-expert-codes", "1")):
         capsys.readouterr()
         p = fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(m_loop), str(out), "--bpw", "3.2", *extra,
@@ -487,7 +487,7 @@ def test_estimate_convert_eta_high_expert_moe_calibration_and_gpu_scaling():
     # Preflight card wires info["n_experts"] automatically into ETA
     plan_stub = {
         "model": "/models/Qwen4-35B-A3B", "out": "/tmp/out", "moe": True, "looped": False,
-        "fitq_format": "2.0-dev", "alloc_mode": "lowest-error", "fast_conversion": True, "gpus": ["0", "1", "2", "3"],
+        "fitq_format": "2.0-dev", "fast_conversion": True, "gpus": ["0", "1", "2", "3"],
         "total_params": q4_params, "sizing": {"predicted_bpw": 3.2, "gpu_weights_gb": 14.0},
         "auto_width_map": {"kept_gpu_params": q4_params}, "shard_gb": 4.0,
     }

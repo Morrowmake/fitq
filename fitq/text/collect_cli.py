@@ -83,7 +83,7 @@ def parser() -> argparse.ArgumentParser:
         prog="fitq collect",
         description=(
             "Collect and normalize local coding-agent sessions into clean OpenAI-format JSONL "
-            "for FITQ personal calibration (fitq convert MODEL OUT --personal-data FILE).\n\n"
+            "for FITQ personalized quantization (fitq convert MODEL OUT --bpw 3.2 --personalize FILE).\n\n"
             "Supports Claude (CLI + Desktop), Codex (CLI + Desktop), Antigravity (CLI + Desktop), "
             "Pi, OhMyPi (omp), and OpenCode out of the box, preserving all custom MCP tools, "
             "skills, and parallel tool calls while automatically redacting secrets."
@@ -95,7 +95,7 @@ def parser() -> argparse.ArgumentParser:
             "  fitq collect --from claude,codex,antigravity --days 30 --out my_sessions.jsonl\n"
             "  fitq collect --project my-rust-app --project . --max-tokens 2M --out app.jsonl\n"
             "  fitq collect --sampling recent --max-tokens 500K --max-session-tokens 16K --out coding.jsonl\n"
-            "  fitq convert MODEL OUT --bpw 3.2 --personal-data my_sessions.jsonl"
+            "  fitq convert MODEL OUT --bpw 3.2 --personalize my_sessions.jsonl"
         ),
     )
     p.add_argument(
@@ -327,7 +327,7 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
 
     if not dry_run and out_path is not None:
         lines.append(f"  Output written:         {out_path}")
-        lines.append(f"  Next step:              fitq convert MODEL OUT --bpw 3.2 --personal-data {out_path}")
+        lines.append(f"  Next step:              fitq convert MODEL OUT --bpw 3.2 --personalize {out_path}")
     return "\n".join(lines)
 
 

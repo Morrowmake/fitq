@@ -428,18 +428,17 @@ def validate_targeting_opts(
     eff_fmt = str(opts.get("fmt") or "1.0")
     if opts.get("fast_conversion") and eff_fmt == "1.0":
         raise error_cls("--fast-conversion requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
-    raw_mode = opts.get("alloc_mode") if (opts.get("alloc_mode_explicit") or eff_fmt == "1.0") else None
-    raw_pdata = opts.get("personal_data")
-    if raw_mode is not None or raw_pdata is not None:
+    raw_pdata = opts.get("personalize")
+    if raw_pdata is not None:
         from fitq.budget.modes import resolve_alloc_mode
-        mode_res = resolve_alloc_mode(
-            raw_mode, raw_pdata, fitq_fmt=eff_fmt,
+        resolve_alloc_mode(
+            raw_pdata, fitq_fmt=eff_fmt,
             max_expert_codes_per_layer=mec, error_cls=error_cls,
         )
-        if (raw_pdata is not None or mode_res["alloc_mode"] == "personal-calibration") and (opts.get("bits") is not None or width_map is not None):
+        if opts.get("bits") is not None or width_map is not None:
             raise error_cls(
-                "--mode personal-calibration / --personal-data runs mixed-width allocation and cannot be combined "
-                "with fixed --bits or --width-map (target --vram / --target-gb / --bpw instead)"
+                "--personalize runs mixed-width allocation and cannot be combined "
+                "with fixed --bits or --width-map (target --vram / --size / --bpw instead)"
             )
     raw_smeth = opts.get("sensitivity_method")
     if raw_smeth is not None:
@@ -524,8 +523,6 @@ def build_automap_kwargs(
         kw["max_codes"] = int(opts["max_codes"])
     if opts.get("max_expert_codes_per_layer") is not None:
         kw["max_expert_codes_per_layer"] = int(opts["max_expert_codes_per_layer"])
-    if opts.get("alloc_mode") is not None:
-        kw["alloc_mode"] = str(opts["alloc_mode"])
     if opts.get("expert_safe_floor"):
         kw["expert_safe_floor"] = True
     if opts.get("personal_sensitivity_dir") is not None:

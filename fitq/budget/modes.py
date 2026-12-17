@@ -1,15 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ 2.0 allocation mode resolution, blended per-expert Fisher scoring, and personal-calibration helpers.
+"""FITQ 2.0 allocation resolution, blended per-expert Fisher scoring, and personalization helpers.
 
-Modes (FITQ 2.0-dev only; frozen FITQ 1.0 behavior stays untouched):
-  - ``lowest-error`` (default): floored-frequency x equal-domain per-hit Fisher scoring with up to
-    3 distinct routed-expert codes per MoE layer.
-  - ``fastest-serve``: uniform routed experts inside each MoE layer (``max_expert_codes=1``) while
-    preserving full cross-layer and dense-trunk sensitivity allocation.
-  - ``personal-calibration``: scores within-layer routed-expert importance via usage-weighted Fisher
-    on user-supplied representative data (``--personal-data``) while restricting every MoE layer to
-    adjacent ladder steps ``[base_step, base_step + 1]`` (``max_expert_codes=2``, safe floor).
+Behavior on FITQ 2.0-dev (frozen FITQ 1.0 behavior stays untouched):
+  - Default: floored-frequency x equal-domain per-hit Fisher scoring with up to 3 distinct
+    routed-expert codes per MoE layer (override via ``--max-expert-codes {0,1,2,3}``; passing ``1``
+    enforces uniform routed experts per MoE layer while keeping cross-layer sensitivity allocation).
+  - ``--personalize FILE``: boosts precision toward experts used by user-supplied logs/sessions/text
+    on top of general calibration, bounded by a safe 2-step floor (default ``max_expert_codes=2``;
+    override with ``--max-expert-codes 1|2|3|0``).
 """
 from __future__ import annotations
 
@@ -29,10 +28,7 @@ from fitq.budget.fisher_sens import (
     shrink_expert_fisher_eb,
 )
 
-VALID_ALLOC_MODES: tuple[str, ...] = ("lowest-error", "fastest-serve", "personal-calibration")
-DEFAULT_ALLOC_MODE: str = "lowest-error"
-
-# Verified blended per-expert Fisher defaults for lowest-error mode
+# Verified blended per-expert Fisher defaults for standard FITQ 2.0 allocation
 BLENDED_FREQ_FLOOR: float = 0.75
 BLENDED_FREQ_ALPHA: float = 0.25
 BLENDED_FISHER_BETA: float = 0.5
@@ -40,88 +36,57 @@ BLENDED_EB_K0: float = DEFAULT_EB_K0
 
 
 def resolve_alloc_mode(
-    raw_mode: str | None,
-    personal_data: str | Path | None,
+    personalize: str | Path | None = None,
     *,
     fitq_fmt: str = "2.0-dev",
     max_expert_codes_per_layer: int | None = None,
     error_cls: type[Exception] = ValueError,
 ) -> dict[str, Any]:
-    """Validate and resolve ``--mode``, ``--personal-data``, and ``--max-expert-codes`` without silent fallbacks."""
-    m_raw = None if (raw_mode is None or str(raw_mode).strip() == "") else str(raw_mode).strip().lower()
-    if m_raw is not None and m_raw not in VALID_ALLOC_MODES:
-        raise error_cls(f"--mode must be one of {VALID_ALLOC_MODES}, got {raw_mode!r}")
-
-    p_raw = None if (personal_data is None or str(personal_data).strip() == "") else str(personal_data).strip()
+    """Validate and resolve ``--personalize`` and ``--max-expert-codes`` without silent fallbacks."""
+    p_raw = None if (personalize is None or str(personalize).strip() == "") else str(personalize).strip()
 
     if fitq_fmt == "1.0":
-        if m_raw is not None:
-            raise error_cls("--mode requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
         if p_raw is not None:
-            raise error_cls("--personal-data requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
+            raise error_cls("--personalize requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
         return {
-            "alloc_mode": None,
-            "alloc_mode_explicit": False,
-            "personal_data": None,
+            "personalize": None,
             "max_expert_codes_per_layer": max_expert_codes_per_layer,
             "expert_safe_floor": False,
             "expert_fisher_scoring": "usage_weighted",
         }
 
-    if p_raw is not None and m_raw is None:
-        eff_mode = "personal-calibration"
-        mode_explicit = True
-    elif m_raw is not None:
-        eff_mode = m_raw
-        mode_explicit = True
-    else:
-        eff_mode = DEFAULT_ALLOC_MODE
-        mode_explicit = False
-
-    if eff_mode == "personal-calibration" and p_raw is None:
-        raise error_cls(
-            "--mode personal-calibration requires --personal-data <path> "
-            "(a file or directory of representative logs, sessions, or text)"
-        )
-
     eff_mec = max_expert_codes_per_layer
     if eff_mec is not None and (isinstance(eff_mec, bool) or int(eff_mec) not in (0, 1, 2, 3)):
         raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {max_expert_codes_per_layer!r}")
+    eff_mec_i = int(eff_mec) if eff_mec is not None else None
 
-    if eff_mode == "fastest-serve":
-        if eff_mec is not None and int(eff_mec) != 1:
-            raise error_cls(
-                f"--mode fastest-serve enforces uniform experts per layer (--max-expert-codes 1) "
-                f"and conflicts with --max-expert-codes {eff_mec}"
-            )
-        eff_mec = 1
-        safe_floor = False
-        scoring = "uniform"
-    elif eff_mode == "personal-calibration":
-        if eff_mec is not None and int(eff_mec) != 2:
-            raise error_cls(
-                f"--mode personal-calibration uses a safe 2-step floor (--max-expert-codes 2) "
-                f"and conflicts with --max-expert-codes {eff_mec}"
-            )
-        eff_mec = 2
-        safe_floor = True
-        scoring = "usage_weighted"
+    if p_raw is not None:
+        if eff_mec_i is None:
+            eff_mec_i = 2
+            safe_floor = True
+            scoring = "usage_weighted"
+        elif eff_mec_i in (2, 3):
+            safe_floor = True
+            scoring = "usage_weighted"
+        elif eff_mec_i == 1:
+            safe_floor = False
+            scoring = "uniform"
+        else:
+            safe_floor = False
+            scoring = "usage_weighted"
     else:
         safe_floor = False
-        scoring = "usage_weighted" if p_raw is not None else "blended"
+        scoring = "uniform" if eff_mec_i == 1 else "blended"
 
     return {
-        "alloc_mode": eff_mode,
-        "alloc_mode_explicit": mode_explicit,
-        "personal_data": p_raw,
-        "max_expert_codes_per_layer": eff_mec,
+        "personalize": p_raw,
+        "max_expert_codes_per_layer": eff_mec_i,
         "expert_safe_floor": safe_floor,
         "expert_fisher_scoring": scoring,
     }
 
 
 def resolve_automap_mode_state(
-    alloc_mode: str | None,
     *,
     is_20: bool,
     is_moe: bool,
@@ -129,41 +94,30 @@ def resolve_automap_mode_state(
     expert_safe_floor: bool,
     has_personal_data: bool = False,
     error_cls: type[Exception] = ValueError,
-) -> tuple[str | None, int | None, bool, str]:
-    """Resolve ``(eff_alloc_mode, eff_max_expert_codes, eff_safe_floor, scoring_mode)`` for ``automap.generate``."""
+) -> tuple[int | None, bool, str]:
+    """Resolve ``(eff_max_expert_codes, eff_safe_floor, scoring_mode)`` for ``automap.generate``."""
+    if max_expert_codes_per_layer is not None and (
+        isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) not in (0, 1, 2, 3)
+    ):
+        raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {max_expert_codes_per_layer!r}")
+    mec_in = int(max_expert_codes_per_layer) if max_expert_codes_per_layer is not None else None
+
     if not is_20:
-        if alloc_mode is not None:
-            raise error_cls("--mode requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
-        eff_mec = int(max_expert_codes_per_layer) if max_expert_codes_per_layer is not None else None
-        return None, eff_mec, bool(expert_safe_floor), "usage_weighted"
+        return mec_in, bool(expert_safe_floor), "usage_weighted"
 
-    eff_mode = DEFAULT_ALLOC_MODE if alloc_mode is None else str(alloc_mode).strip().lower()
-    if eff_mode not in VALID_ALLOC_MODES:
-        raise error_cls(f"--mode must be one of {VALID_ALLOC_MODES}, got {alloc_mode!r}")
+    if has_personal_data:
+        if mec_in is None:
+            return (2 if is_moe else None), bool(is_moe), "usage_weighted"
+        if mec_in == 1:
+            return (1 if is_moe else None), False, "uniform"
+        if mec_in in (2, 3):
+            return (mec_in if is_moe else None), bool(is_moe), "usage_weighted"
+        return (mec_in if is_moe else None), False, "usage_weighted"
 
-    if eff_mode == "fastest-serve":
-        if max_expert_codes_per_layer is not None and int(max_expert_codes_per_layer) != 1:
-            raise error_cls(
-                f"--mode fastest-serve enforces uniform experts per layer (--max-expert-codes 1) "
-                f"and conflicts with --max-expert-codes {max_expert_codes_per_layer}"
-            )
-        return eff_mode, (1 if is_moe else None), False, "uniform"
-
-    if eff_mode == "personal-calibration":
-        if max_expert_codes_per_layer is not None and int(max_expert_codes_per_layer) != 2:
-            raise error_cls(
-                f"--mode personal-calibration uses a safe 2-step floor (--max-expert-codes 2) "
-                f"and conflicts with --max-expert-codes {max_expert_codes_per_layer}"
-            )
-        return eff_mode, (2 if is_moe else None), True, "usage_weighted"
-
-    eff_mec = (
-        int(max_expert_codes_per_layer)
-        if max_expert_codes_per_layer is not None
-        else (3 if is_moe else None)
-    )
-    scoring = "usage_weighted" if has_personal_data else "blended"
-    return eff_mode, eff_mec, bool(expert_safe_floor), scoring
+    eff_mec = (mec_in if mec_in is not None else 3) if is_moe else None
+    if eff_mec == 1:
+        return eff_mec, False, "uniform"
+    return eff_mec, bool(expert_safe_floor and eff_mec in (2, 3)), "blended"
 
 
 def blend_personal_sens_curves(
@@ -291,7 +245,7 @@ def hash_personal_data_source(
     *,
     error_cls: type[Exception] = ValueError,
 ) -> tuple[str, bool]:
-    """Validate ``--personal-data`` path and return ``(content_sha256, is_prebuilt_calib_dir)``.
+    """Validate ``--personalize`` path and return ``(content_sha256, is_prebuilt_calib_dir)``.
 
     Supports prebuilt ``tokens.pt`` + ``manifest.json`` directories, standard ``.jsonl``/``.txt``
     files or directories, and native coding-agent session files/directories (Claude, Codex,
@@ -302,7 +256,7 @@ def hash_personal_data_source(
 
     p = Path(path).expanduser()
     if not p.exists():
-        raise error_cls(f"--personal-data {path}: file or directory not found")
+        raise error_cls(f"--personalize {path}: file or directory not found")
 
     h = hashlib.sha256()
     if text_ingest.is_prebuilt_calib_dir(p):
@@ -316,7 +270,7 @@ def hash_personal_data_source(
     if text_sessions.is_native_session_path(p):
         native_files = text_sessions.iter_hashable_files_for_native_path(p)
         if not native_files:
-            raise error_cls(f"--personal-data {p}: native session path contains no readable session files")
+            raise error_cls(f"--personalize {p}: native session path contains no readable session files")
         h.update(b"native_sessions\0")
         base = p if p.is_dir() else p.parent
         for fp in native_files:
@@ -331,7 +285,7 @@ def hash_personal_data_source(
     if p.is_file():
         if text_ingest._text_file_kind(p) is None:
             raise error_cls(
-                f"--personal-data {p}: unsupported file extension {p.suffix!r} "
+                f"--personalize {p}: unsupported file extension {p.suffix!r} "
                 "(expected .jsonl, .jsonl.gz, .txt, .txt.gz, or a native coding-agent session file)"
             )
         h.update(b"file\0" + p.name.encode("utf-8") + b"\0")
@@ -342,7 +296,7 @@ def hash_personal_data_source(
         files = sorted(f for f in p.rglob("*") if f.is_file() and text_ingest._text_file_kind(f) is not None)
         if not files:
             raise error_cls(
-                f"--personal-data {p}: directory contains no .jsonl/.jsonl.gz, .txt/.txt.gz, "
+                f"--personalize {p}: directory contains no .jsonl/.jsonl.gz, .txt/.txt.gz, "
                 "native coding-agent session files, or prebuilt tokens.pt + manifest.json calibration directory"
             )
         h.update(b"dir\0")
@@ -352,7 +306,7 @@ def hash_personal_data_source(
             _hash_file_into(h, fp)
         return h.hexdigest(), False
 
-    raise error_cls(f"--personal-data {path}: expected a file or directory")
+    raise error_cls(f"--personalize {path}: expected a file or directory")
 
 
 validate_personal_data_path = hash_personal_data_source

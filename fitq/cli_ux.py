@@ -214,10 +214,16 @@ def format_convert_preflight_card(
 
     bpw_val = sizing.get("predicted_bpw") or sizing.get("target_bpw") or sizing.get("bits")
     bpw_s = f"{float(bpw_val):.2f} bpw" if bpw_val is not None else "custom map"
-    mode_lbl = str(plan.get("alloc_mode") or "lowest-error")
     fast_conv = bool(plan.get("fast_conversion", False))
-    fc_tag = " · fast-conversion" if fast_conv else ""
-    target_line = f"{bpw_s} · mode={mode_lbl}{fc_tag} · format={fitq_fmt}"
+    tags: list[str] = [bpw_s]
+    if plan.get("personalize_sha256"):
+        tags.append("personalized")
+    if plan.get("max_expert_codes_per_layer") == 1:
+        tags.append("uniform-experts")
+    if fast_conv:
+        tags.append("fast-conversion")
+    tags.append(f"format={fitq_fmt}")
+    target_line = " · ".join(tags)
 
     gpu_gb = sizing.get("gpu_weights_gb") or am.get("gpu_weights_gb")
     tbl_gb = float(sizing.get("host_table_gb") or am.get("host_table_gb") or 0.0)
@@ -426,6 +432,6 @@ def format_bitrate_menu(menu: dict[str, Any]) -> str:
             )
     lines.extend([
         "=" * 84,
-        f"Convert with: fitq convert {menu['model']} ./out --bpw 3.5   (or --size 14G, --mode lowest-error|fastest-serve, --fast-conversion)",
+        f"Convert with: fitq convert {menu['model']} ./out --bpw 3.5   (or --size 14G, --personalize sessions.jsonl, --fast-conversion)",
     ])
     return "\n".join(lines)

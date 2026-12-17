@@ -1,6 +1,15 @@
 # FITQ Converter — End-to-End User Guide
 
-This guide explains how the **FITQ** converter works from start to finish in plain English, and walks through every common conversion scenario — from a quick 5-minute test on a small dense model to a multi-GPU, sensitivity-guided conversion of a large Mixture-of-Experts (MoE) model or a brand-new architecture.
+This guide explains how the **FITQ** converter works from start to finish in plain English, and walks through every common conversion scenario — from personalized quantization in two lines to a multi-GPU, sensitivity-guided conversion of a large Mixture-of-Experts (MoE) model or a brand-new architecture.
+
+### Personalized Quantization in Two Lines
+
+```bash
+fitq collect -o sessions.jsonl
+fitq convert MODEL OUT --bpw 3.2 --personalize sessions.jsonl
+```
+
+The everyday `fitq convert` CLI centers on four knobs: `--bpw` *(or `--size`)*, `--fast-conversion`, `--personalize FILE`, and `--calib FILE` (plus opt-in `--heal` and advanced `--max-expert-codes 1|2|3` in `--help-all`).
 
 ---
 
@@ -20,7 +29,7 @@ Instead of rounding each weight independently on a coarse grid, the converter co
 2. **Unified 15-code trellis ladder (`fq0p5`–`fq6`):** Weights are packed in `16×16` tiles using 15 lookup-table-free trellis codes (`0.50` to `6.00` bits per weight, plus `plain8` at `8.00 bpw` and unconditional FP32 linear row scales) that decode directly to `INT8` for fast inference. (Frozen FITQ 1.0 `t2`–`t6` remains available via `--format 1.0`.)
 3. **Calibration-guided error feedback (block LDLQ with `H_in` and `H_out`):** Real text is run through the unquantized model to measure which directions in every weight matrix matter most:
    - **`H_in` (input activations):** measures which *input* channels to a layer are most active during real text. Using only `H_in` is called **one-sided** rounding (used on routed MoE experts).
-   - **`H_out` (output sensitivity, computed via a backward pass):** measures which *output* channels of a layer have the biggest impact on the model's final next-token predictions. Using both `H_in` and `H_out` is called **two-sided** rounding — enabled by default across all modes (including `--fast-conversion`) for sharper quality.
+   - **`H_out` (output sensitivity, computed via a backward pass):** measures which *output* channels of a layer have the biggest impact on the model's final next-token predictions. Using both `H_in` and `H_out` is called **two-sided** rounding — enabled by default (including under `--fast-conversion`) for sharper quality.
    - **LDLQ (block error feedback):** like GPTQ, after quantizing each 16-column block of weights, FITQ adjusts the remaining unquantized columns to cancel out the rounding error along those high-importance directions.
 4. **Mixed precision:** Sensitive layers (first/last layers, attention projections, shared experts, `lm_head`, embeddings) automatically receive more bits (`fq5`, `fq6`, `plain8`, `int8row`, or `exact`), while bulk MLP or less-sensitive routed experts use tighter codes (`fq2`, `fq2p5`, `fq3`, `fq3p5`, `fq4`, or sub-2-bit `fq0p5`–`fq1p75` at aggressive bitrates).
 
@@ -112,19 +121,21 @@ fitq eval Qwen/Qwen3-8B ./Qwen3-8B-FITQ-4.0bpw --rows 32 --seq-len 2048 --out ./
 
 ---
 
-### Scenario 2 — Choosing Allocation Modes & Personal Calibration (Dense or MoE)
+### Scenario 2 — Personalized Quantization & Custom General Calibration (Dense or MoE)
 **When to use:**
-- **`--mode lowest-error` *(default, `starts=1`)*** — 1-Bwd Fisher sensitivity + 2-sided `H_out` + up to 3 routed-expert widths per MoE layer (`--max-expert-codes 3`).
-- **`--mode fastest-serve` *(`starts=1`)*** — uniform routed experts per MoE layer (`<= 1` code/layer) for peak serving throughput while keeping full cross-layer sensitivity allocation.
-- **`--personal-data FILE` *(or `--mode personal-calibration --personal-data FILE`)*** — prioritizes experts and layers exercised by your own sessions (`fitq collect -o my_sessions.jsonl`) with a safe 2-step floor; also combines cleanly with `--mode lowest-error` or `--mode fastest-serve`.
+- **Default (`starts=1`)** — 1-Bwd Fisher sensitivity + 2-sided `H_out` + up to 3 routed-expert widths per MoE layer (`--max-expert-codes 3`).
+- **`--personalize FILE`** — boosts precision toward experts used by your own sessions (`fitq collect -o sessions.jsonl`) on top of general calibration, bounded by a safe 2-step floor (`--max-expert-codes 2` by default; override with `--max-expert-codes 1|2|3`). Combines freely with `--calib FILE`, `--fast-conversion`, and `--heal`.
+- **`--calib FILE`** — replaces the built-in balanced 7-domain general calibration corpus with your own data (repeatable, supports weighted categories).
 - **`--fast-conversion`** — keeps 1-Bwd Fisher + 2-sided `H_out`, uses half-width search beams (`< 0.5%` quality cost).
+- **`--max-expert-codes 1|2|3`** *(advanced, `--help-all`)* — set `1` for uniform routed experts inside each MoE layer while keeping full cross-layer sensitivity allocation.
 - **Manual role shortcut (`--role-widths core=6,experts=4` or `core=6,mlp=4`):** pins every role directly (`core` = `attn`, `linear_attn`, `shared`, `mlp`; explicit roles override `core`), requires no `--bpw`/`--size`, auto-skips sensitivity (`0 min`), and keeps full LDLQ rounding.
 
 ```bash
-# 1. Preview size & calibrated ETA
-fitq plan /models/Llama-3.3-70B-Instruct --bpw 4.0
+# 1. Collect & redact local coding sessions, then personalize on top of general calibration
+fitq collect -o sessions.jsonl
+fitq convert /models/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --personalize sessions.jsonl --eval -y
 
-# 2. Convert with custom weighted calibration domains across all visible GPUs (--gpus auto is default)
+# 2. Or supply custom weighted general calibration domains across all visible GPUs (--gpus auto is default)
 fitq convert /models/Llama-3.3-70B-Instruct ./Llama-3.3-70B-FITQ-4.0bpw \
   --calib code=./calib/code.jsonl \
   --calib chat=./calib/chat.jsonl \
@@ -149,7 +160,7 @@ fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --users 1 --kv-dtype q
 # 2. Lock a context length (e.g. 64K) and inspect the exact mixed-width breakdown
 fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
 
-# 3. Convert directly to that VRAM + context target (uses --mode lowest-error by default; add --fast-conversion or --mode fastest-serve as needed)
+# 3. Convert directly to that VRAM + context target (add --fast-conversion or --personalize FILE as needed)
 fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G-64K \
   --calib ./calib.jsonl \
   --vram 24G --cards 1 --context 64k --kv-dtype q8
@@ -163,7 +174,7 @@ fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G-64K \
 ---
 
 ### Scenario 4 — Flagship Quality on a Mixture-of-Experts (MoE) or Hybrid Model
-**When to use:** Default **`--mode lowest-error`** runs 1-Backward-Pass Fisher sensitivity + 2-sided `H_out` automatically — placing every bit where it reduces output distortion most across layers, sublayers, and individual routed experts (up to 3 expert codes/layer by default via `--max-expert-codes 3`).
+**When to use:** Default `fitq convert` runs 1-Backward-Pass Fisher sensitivity + 2-sided `H_out` automatically — placing every bit where it reduces output distortion most across layers, sublayers, and individual routed experts (up to 3 expert codes/layer by default via `--max-expert-codes 3`).
 
 ```bash
 # 1. Plan for 2x 64 GB GPUs (multi-node TP compatible out of the box)
@@ -179,8 +190,8 @@ fitq convert /models/My-Large-MoE ./My-Large-MoE-FITQ-114GB \
   --eval -y
 ```
 
-- **Peak serving speed:** Pass `--mode fastest-serve` for uniform routed experts per MoE layer (`<= 1` code/layer), or `--prefer-speed` / `--max-expert-codes 2`.
-- **Disable per-expert splits if an engine requires uniform expert widths per layer:** Pass `--mode fastest-serve` or `--no-per-expert`.
+- **Uniform experts per layer (`--max-expert-codes 1`):** Pass `--max-expert-codes 1` for uniform routed experts per MoE layer (or `--max-expert-codes 2` / `--prefer-speed`).
+- **Disable per-expert splits entirely:** Pass `--max-expert-codes 1` or `--no-per-expert`.
 
 ---
 
@@ -262,9 +273,9 @@ What happens if a model launched yesterday and FITQ has never seen it before? **
 
 When you run `fitq convert`, it executes up to 7 resumable stages inside `<out>.work`:
 
-1. **`ingest`** — Tokenizes your `--calib` (`--text`) sources using the model's own tokenizer (and chat template for `messages` JSONL), packs fixed-length rows (`--calib-rows` × `--seq-len`, plus optional `--long-calib-rows`), and saves `calib/tokens.pt` + `manifest.json`.
+1. **`ingest`** — Tokenizes your `--calib` sources using the model's own tokenizer (and chat template for `messages` JSONL), packs fixed-length rows (`--calib-rows` × `--seq-len`, plus optional `--long-calib-rows`), and saves `calib/tokens.pt` + `manifest.json`.
 2. **`plan`** — Reads headers and builds the mixed-width map (`widthmap.json`).
-3. **`sensitivity`** *(1-Bwd Fisher by default, or finite+Fisher hybrid on looped MoE; skipped with pinned `--role-widths`, precomputed `--sensitivity DIR`, or fixed `--bits`/`--width-map`)* — Measures per-layer, per-sublayer, and per-expert sensitivity (plus optional `sensitivity_personal` when `--personal-data` is supplied), then solves the mixed-width map.
+3. **`sensitivity`** *(1-Bwd Fisher by default, or finite+Fisher hybrid on looped MoE; skipped with pinned `--role-widths`, precomputed `--sensitivity DIR`, or fixed `--bits`/`--width-map`)* — Measures per-layer, per-sublayer, and per-expert sensitivity (plus optional `sensitivity_personal` when `--personalize` is supplied), then solves the mixed-width map.
 4. **`hout`** — Runs chunked backward passes on the unquantized model to compute output-sensitivity matrices (`H_out` — kept in both default and `--fast-conversion`). Automatically scales across `--gpus` if multiple cards are provided.
 5. **`convert`** — Streams each decoder layer onto GPU one at a time, collects input-activation matrices (`H_in`) and MoE coverage activations, runs fused trellis search + error-feedback LDLQ rounding, quantizes `lm_head` and `embed_tokens`, copies exact tensors (norms, routers, biases), and assembles `<out>/model.fitq` (and `*.fitq.shard` files when sharded).
 6. **`verify`** — Runs full `fitq verify` on `<out>`. Only after **every** hash, scale, shard, and format check passes does `fitq convert` write `model.fitq.sha256` and delete `<out>.work`.
@@ -283,11 +294,11 @@ Every layer and stage saves atomically into `<out>.work`. If you stop a run manu
 ## 5. Calibration Text — Formats & Best Practices
 
 ### Built-in Offline Defaults (Zero Flags Needed)
-If you omit `--calib` (`--text`):
+If you omit `--calib`:
 - **`fitq convert`** uses the **bundled offline v4 7-domain calibration corpus** (`fitq/text/default_calib.jsonl.gz`, `6,947` permissive-license records across `7` domains and `21` sub-domains: `agentic` `20%` [SWE + single/parallel/multi-step/no-call native OpenAI tool schemas], `code` `16%`, `chat` `15%`, `multilingual` `14%`, `stem` `13%`, `long_context` `12%`, and `structured` `10%`, with `sub_lang`-stratified packing and zero-stitch MoE coverage out of the box).
 - **`fitq eval`** uses the **bundled strictly disjoint v4 7-domain held-out eval set** (`fitq/text/default_eval.jsonl.gz`, `1,131` records across `7` domains and `21` sub-domains, audited for zero overlap with `default_calib.jsonl.gz`, `self_calib_seeds.jsonl.gz`, legacy `default_eval_v2`, and 7 public benchmarks: HumanEval, MBPP, LiveCodeBench, SWE-bench Verified, Multi-SWE-bench, BFCL, and GSM8K-test).
 
-### Accepted `--calib` / `--text` Inputs (Repeatable)
+### Accepted `--calib` Inputs (Repeatable)
 
 | Format | Example | Notes |
 |---|---|---|
@@ -295,7 +306,7 @@ If you omit `--calib` (`--text`):
 | **JSONL (plain text / code)** | `--calib ./docs.jsonl` or `./docs.jsonl.gz` | Auto-detects `"text"`, `"content"`, `"code"`, or `"prompt"` + `"completion"` from each JSON line (`.gz` supported transparently). |
 | **JSONL (chat / tools / reasoning / ShareGPT)** | `--calib ./chats.jsonl` | Auto-detects `"messages"` (taking precedence over preview `"text"` fields), `"conversations"` (ShareGPT `from`/`value`), `"instruction"` (+ `"input"`) + `"output"`, `"question"` + `"answer"`, `"problem"` + `"solution"`, or `"prompt"` + `"response"`/`"code"`. Preserves `tool_calls` (normalizing OpenAI stringified JSON arguments to dicts), `name`, `tool_call_id`, and reasoning fields (`reasoning_content`, `thinking`, `reasoning`, `<think>`, `<|begin_of_thought|>`), aligning `enable_thinking` with the tokenizer's `chat_template`. |
 | **Plain `.txt` / `.txt.gz` or directory** | `--calib ./my_corpus/` | Recursively reads `.jsonl`, `.jsonl.gz`, `.txt`, and `.txt.gz` files. Continuous `.txt` files are kept intact (never shattered on `\n\n` or shuffled) so long-document context stays coherent. |
-| **Weighted categories** | `--calib code=./code.jsonl --calib chat=./chat.jsonl --domain-weights code=0.6,chat=0.4` | Controls exact row mix across domains (works in all allocation modes). |
+| **Weighted categories** | `--calib code=./code.jsonl --calib chat=./chat.jsonl --domain-weights code=0.6,chat=0.4` | Controls exact row mix across domains (combines freely with `--personalize` and `--fast-conversion`). |
 | **Hugging Face dataset** | `--calib hf:Salesforce/wikitext:wikitext-2-raw-v1` or `hf:org/ds:subset:split` | Streams from HF Hub using the same column auto-detection above (`split` defaults to `train`; use `hf:org/ds::split` when there is no subset, and `:test` or `:validation` for held-out eval). |
 | **Pre-packed directory** | `--calib ./packed_calib/` | Reuses an existing `tokens.pt` + `manifest.json` directly without re-tokenizing (warns if `manifest.json` records stitched rows). |
 
@@ -416,12 +427,12 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | Flag | Default | Meaning |
 |---|---|---|
 | `MODEL` / `OUT` *(positional; or `--model`/`--out`)* | *(required)* | Local HF model dir or Hub repo ID, and output FITQ model folder |
-| `--bpw` / `--size` *(or `--vram`, `--bits`)* | *(pick one; omit if all roles pinned via `--role-widths`)* | Average trunk bpw (`0.5..8.0` on 2.0-dev), GPU weight size (`14G`, `14GB`), or `--vram` + `--context` |
-| `--mode` | `lowest-error` | `lowest-error` *(default: blended per-expert sensitivity, up to 3 codes/layer)* \| `fastest-serve` *(uniform experts/layer, `<= 1` code/layer)* \| `personal-calibration` *(usage-weighted on `--personal-data` with safe 2-step floor)* |
-| `--personal-data` | *(none)* | File/dir of logs or coding sessions (`fitq collect`) for personal weighting (works standalone or with any `--mode`) |
+| `--bpw` / `--size` *(or `--vram`, `--bits`)* | *(pick one; omit if all roles pinned via `--role-widths`)* | Average trunk bpw (`0.5..8.0` on `2.0-dev`), GPU weight size (`14G`, `14GB`), or `--vram` + `--context` |
 | `--fast-conversion` | off | Faster conversion (`< 0.5%` quality cost): keeps 1-Bwd Fisher + 2-sided `H_out`, uses half-width search beams (`starts=1`) |
-| `--calib` *(alias `--text`)* | Bundled v4 7-domain corpus (offline) | Calibration source (repeatable, works in ALL modes; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
+| `--personalize FILE` | *(none)* | Boost precision toward experts used by your logs/sessions (`fitq collect -o sessions.jsonl`) on top of general calibration, bounded by a safe 2-step floor (`--max-expert-codes 2` default; combines freely with `--calib`, `--fast-conversion`, `--heal`) |
+| `--calib FILE` | Bundled v4 7-domain corpus (offline) | General calibration source replacing the built-in corpus (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
 | `--heal` | off | Opt-in `+0 B` FP32 row-scale KL healing after verify (recommended when base KL `>= 0.06`, i.e. Dense `<= 3.5 bpw` / MoE `<= 2.75 bpw`) |
+| `--max-expert-codes` | `3` (`2` w/ `--personalize`) | Advanced MoE cap on distinct routed-expert codes per layer: `1` (uniform experts/layer), `2`, `3`, or `0` (unconstrained) |
 | `--gpus` | `auto` | All visible GPUs (`auto`, auto-detects CUDA / ROCm / Apple MPS) or comma-separated IDs (e.g. `0,1`) |
 | `--shard-gb` | `auto` | Output sharding in GiB: `auto` (`4 GiB` storage-group shards when `> 8 GiB` on 2.0-dev), `0` (single `model.fitq`), or explicit `GIB > 0` |
 | `--eval` | off | Auto-run `fitq verify` + held-out `fitq eval` → `<out>/eval_report.json` |

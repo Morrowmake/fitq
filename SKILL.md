@@ -1,11 +1,20 @@
 ---
 name: fitq
-description: Plan, collect personal sessions, convert, heal, monitor, verify, and evaluate FITQ quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM/VLM/MoE model to FITQ, choose bitrates or allocation modes for their hardware, personalize an MoE quant to their coding sessions, or verify and compare checkpoints.
+description: Plan, collect personal sessions, convert, heal, monitor, verify, and evaluate FITQ quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM/VLM/MoE model to FITQ, choose bitrates for their hardware, personalize an MoE quant to their coding sessions, or verify and compare checkpoints.
 ---
 
 # FITQ Collaborator Skill
 
 Help the user turn a Hugging Face model into a verified **FITQ** checkpoint with zero guesswork, plain-English explanations, and honest runtime expectations.
+
+### Personalized Quantization in Two Lines
+
+```bash
+fitq collect -o sessions.jsonl
+fitq convert MODEL OUT --bpw 3.2 --personalize sessions.jsonl
+```
+
+The everyday CLI has just four knobs: `--bpw` *(or `--size`)*, `--fast-conversion`, `--personalize FILE`, and `--calib FILE` — plus opt-in `--heal` and advanced `--max-expert-codes 1|2|3` under `--help-all`.
 
 ---
 
@@ -38,19 +47,19 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 
 ### Options Reference (Translate to Plain English & Share ONLY When Relevant)
 
-- **Allocation modes (`--mode lowest-error | fastest-serve | personal-calibration`, `starts=1` default everywhere):**
-  - `lowest-error` *(default)*: best overall accuracy across all domains — 1-Bwd Fisher sensitivity + 2-sided rounding + up to 3 routed-expert widths per MoE layer (`--max-expert-codes 3`, override with `0|1|2|3`).
-  - `fastest-serve`: keeps all routed experts uniform inside each MoE layer (`<= 1` code/layer) for peak serving throughput while preserving full cross-layer sensitivity allocation.
-  - `personal-calibration`: prioritizes experts and layers exercised by `--personal-data FILE` with a safe 2-step floor so general knowledge stays intact.
+- **Default quality-first allocation (`--bpw` / `--size`, `starts=1` default everywhere):**
+  - Automatically runs 1-Bwd Fisher sensitivity + 2-sided rounding with up to 3 routed-expert widths per MoE layer (`--max-expert-codes 3` default on MoE).
+  - Advanced MoE control (`--help-all`): pass `--max-expert-codes 1` for uniform routed experts inside each MoE layer (peak serving throughput while preserving full cross-layer sensitivity allocation), or `2`, `3`, or `0` (unconstrained).
 - **Faster conversion (`--fast-conversion`):** Keeps full 1-Bwd Fisher sensitivity and 2-sided output rounding, using half-width search beams for faster turnaround at `< 0.5%` quality cost (`starts=1`).
-- **Personal workload weighting (`--personal-data FILE`):**
-  - Works **standalone** (auto-enables personal-calibration weighting even without `--mode personal-calibration`) AND works cleanly with `--mode lowest-error` or `--mode fastest-serve` (preserving `fastest-serve`'s `<= 1` expert code/layer constraint).
+- **Personalized quantization (`--personalize FILE`):**
+  - Boosts precision toward experts exercised by your own logs, sessions, or text (`FILE`) on top of general calibration, bounded by a safe 2-step floor (`--max-expert-codes 2` by default; override with `--max-expert-codes 1|2|3` if needed) so general knowledge stays intact.
+  - Freely combines with `--calib FILE`, `--fast-conversion`, and `--heal`.
   - Gather local coding-agent sessions effortlessly first with **`fitq collect`**:
     - Auto-discovers local sessions across Claude, Codex, Antigravity, Pi, OhMyPi, and OpenCode, redacting secrets automatically.
     - Supports `-o FILE` (or `--out`), `--project NAME_OR_PATH` (repeatable), stratified `--sampling balanced|recent|all`, and automatic early+late window slicing (`--max-session-tokens`, `--max-tokens`).
-- **Bring-your-own calibration data (`--text FILE` / `--calib FILE`, repeatable):**
-  - Defaults offline to the bundled 7-domain corpus.
-  - Custom `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>` work seamlessly in **all** modes (`lowest-error`, `fastest-serve`, `personal-calibration`), or generate on-policy text via `fitq self-calib`.
+- **Bring-your-own general calibration (`--calib FILE`, repeatable):**
+  - Replaces the built-in offline 7-domain calibration corpus with your own `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>` (or generate on-policy text via `fitq self-calib`).
+  - Works seamlessly alongside `--personalize FILE`, `--fast-conversion`, and `--heal`.
 - **Optional zero-byte post-quantization healing (`--heal` / `fitq heal`):**
   - Opt-in (`+0 B` file size — tunes FP32 row scales against the original model).
   - **When to recommend it:** Big quality gains when base KL `>= 0.06` — typically **Dense `<= 3.5 bpw`** or **MoE `<= 2.75 bpw`**. At higher bitrates (base KL `< 0.06`), standard conversion is already near-lossless and healing is usually unnecessary.
@@ -81,24 +90,23 @@ fitq probe
 fitq plan <MODEL>
 fitq plan <MODEL> --bpw 3.2   # exact widths are solved per-layer by 1-Bwd Fisher during convert
 
-# 2. (Optional) Collect & redact personal coding sessions for workload-tailored quantization
-fitq collect --dry-run
-fitq collect --project my-app -o my_sessions.jsonl
+# 2. Personalized quantization (collect & redact local coding sessions, then personalize)
+fitq collect -o sessions.jsonl
+fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl
 
-# 3. Convert end-to-end (`fitq convert` and `fitq quantize` are aliases; --help-all shows advanced flags)
+# 3. Everyday conversions (`fitq convert` and `fitq quantize` are aliases; --help-all shows advanced flags)
 fitq convert <MODEL> <OUT> --bpw 3.5 --eval
 fitq convert <MODEL> <OUT> --size 14G --fast-conversion --eval -y
-fitq convert <MODEL> <OUT> --bpw 3.2 --mode fastest-serve --eval -y
-fitq convert <MODEL> <OUT> --bpw 3.2 --personal-data my_sessions.jsonl --eval -y
+fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --eval
+fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --personalize sessions.jsonl --fast-conversion
 
-# Bring your own calibration data in ANY mode (lowest-error, fastest-serve, personal-calibration)
-fitq convert <MODEL> <OUT> --bpw 3.2 --mode lowest-error --text ./my_calib.jsonl --eval
-fitq convert <MODEL> <OUT> --bpw 3.2 --mode fastest-serve --text ./my_calib.jsonl --personal-data my_sessions.jsonl
+# Advanced: uniform routed experts per MoE layer (--max-expert-codes 1|2|3)
+fitq convert <MODEL> <OUT> --bpw 3.2 --max-expert-codes 1 --eval -y
 
 # Low-bitrate conversion with opt-in +0 B healing (recommended for Dense <= 3.5 bpw / MoE <= 2.75 bpw)
 fitq convert <MODEL> <OUT> --bpw 2.5 --heal --eval -y
 
-# Standalone healing on an existing FITQ 2.0 checkpoint
+# Standalone healing on an existing FITQ checkpoint
 fitq heal <ORIG> <OUT> --in-place
 
 # 4. Verify integrity, measure held-out quality & compare checkpoints

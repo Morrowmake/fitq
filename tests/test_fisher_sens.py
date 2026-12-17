@@ -621,7 +621,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
         p_bal = _plan(mdir, "--calib", str(cdir))
         st_b = {s["name"]: s for s in p_bal["stages"]}
         assert p_bal["fast_conversion"] is False
-        assert p_bal["alloc_mode"] == "lowest-error"
+        assert "alloc_mode" not in p_bal
         assert p_bal["sensitivity_method"] == "fisher"
         assert st_b["sensitivity"]["module"] == "fitq.budget.fisher_sens"
         av_b = st_b["sensitivity"]["argv"]

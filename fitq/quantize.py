@@ -248,8 +248,8 @@ def plan_signature(plan: dict) -> str:
         "prefer_speed": plan.get("prefer_speed"),
         **({"max_codes": plan.get("max_codes")} if plan.get("max_codes") is not None else {}),
         **({"max_expert_codes_per_layer": plan.get("max_expert_codes_per_layer")} if plan.get("max_expert_codes_per_layer") is not None else {}),
-        **({"alloc_mode": plan.get("alloc_mode")} if plan.get("alloc_mode") is not None else {}),
-        **({"personal_data_sha256": plan.get("personal_data_sha256")} if plan.get("personal_data_sha256") else {}),
+        **({"expert_safe_floor": True} if plan.get("expert_safe_floor") else {}),
+        **({"personalize_sha256": plan.get("personalize_sha256")} if plan.get("personalize_sha256") else {}),
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
         **({"mtp_code": plan.get("mtp_code")} if plan.get("mtp_code") is not None else {}),
@@ -334,7 +334,7 @@ def _validate_text_inputs(text_specs: list[str] | None, domain_weights: str | No
     for _cat, src in parsed:
         p = Path(src)
         if not p.exists() and not text_ingest.is_hf_dataset_spec(src):
-            raise QuantizeError(f"--text {src}: file or directory not found")
+            raise QuantizeError(f"--calib {src}: file or directory not found")
     return parsed, False, used_default, used_bundled
 
 
@@ -686,11 +686,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         require_context_for_vram=True,
         error_cls=QuantizeError,
     )
-    personal_data_sha256: str | None = None
+    personalize_sha256: str | None = None
     personal_is_prebuilt: bool = False
-    if opts.get("personal_data"):
-        personal_data_sha256, personal_is_prebuilt = _hash_personal_data_source(
-            opts["personal_data"], error_cls=QuantizeError,
+    if opts.get("personalize"):
+        personalize_sha256, personal_is_prebuilt = _hash_personal_data_source(
+            opts["personalize"], error_cls=QuantizeError,
         )
     if a.calib_rows is not None:
         _parse_int_opt("--calib-rows", a.calib_rows, lo=1)
@@ -754,15 +754,15 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if used_default_text:
         if used_bundled_default:
             print(
-                "[fitq quantize] no --text supplied; using bundled 7-domain default calibration corpus "
-                "(agentic/code/chat/multilingual/stem/long_context/structured; pass --text for custom data)",
+                "[fitq quantize] no --calib supplied; using bundled 7-domain default calibration corpus "
+                "(agentic/code/chat/multilingual/stem/long_context/structured; pass --calib for custom data)",
                 file=sys.stderr,
                 flush=True,
             )
         else:
             print(
-                f"[fitq quantize] no --text supplied; using default public calibration dataset "
-                f"{DEFAULT_CALIB_TEXT} (pass --text with domain-matched data for best quality)",
+                f"[fitq quantize] no --calib supplied; using default public calibration dataset "
+                f"{DEFAULT_CALIB_TEXT} (pass --calib with domain-matched data for best quality)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -806,7 +806,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     effective_width_map: str | None = a.width_map
     has_sizing_target = any(opts[k] is not None for k in ("vram_gib", "target_gb", "bpw"))
     needs_automap = (a.width_map is None) and (
-        has_sizing_target or opts["sensitivity"] is not None or opts.get("personal_data") is not None
+        has_sizing_target or opts["sensitivity"] is not None or opts.get("personalize") is not None
         or (all_roles_pinned and opts["bits"] is None)
     )
     eff_allow_lowbit = True if fitq_fmt == "2.0-dev" else bool(a.allow_lowbit)
@@ -1082,7 +1082,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     sens_stages, effective_width_map = _build_all_sensitivity_stages(
         uses_fisher_sens=uses_fisher_sens, uses_looped_hybrid=uses_looped_hybrid,
         uses_smart_moe=uses_smart_moe, runs_auto_sensitivity=runs_auto_sensitivity,
-        personal_data=opts.get("personal_data"), personal_is_prebuilt=personal_is_prebuilt,
+        personal_data=opts.get("personalize"), personal_is_prebuilt=personal_is_prebuilt,
         model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
         effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus,
         quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
@@ -1321,8 +1321,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
         **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
         **({"max_expert_codes_per_layer": int(opts["max_expert_codes_per_layer"])} if opts.get("max_expert_codes_per_layer") is not None else {}),
-        **({"alloc_mode": opts["alloc_mode"]} if opts.get("alloc_mode") is not None else {}),
-        **({"personal_data_sha256": personal_data_sha256} if personal_data_sha256 else {}),
+        **({"expert_safe_floor": True} if opts.get("expert_safe_floor") else {}),
+        **({"personalize_sha256": personalize_sha256} if personalize_sha256 else {}),
         "vision": opts["vision"],
         "mtp": opts["mtp"],
         **({"mtp_code": mtp_code_val} if mtp_code_val is not None else {}),
@@ -1350,10 +1350,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
             )
             beam_desc = "fast 1/2 beams" if fast_conversion else "1x beams"
-            mode_s = str(opts.get("alloc_mode") or "lowest-error")
+            pers_tag = ", personalized" if opts.get("personalize") else ""
             fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround (< 0.5% quality cost)"
             print(
-                f"[fitq convert] mode={mode_s} (2-sided H_out, {alloc_desc}, {beam_desc}, starts={starts}{fc_hint})",
+                f"[fitq convert] FITQ 2.0 (2-sided H_out, {alloc_desc}, {beam_desc}{pers_tag}, starts={starts}{fc_hint})",
                 file=sys.stderr, flush=True,
             )
         else:
@@ -1409,14 +1409,16 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         description="End-to-end FITQ quantization (single or multi-GPU; alias: fitq quantize).",
         epilog=(None if show_all else "Run 'fitq convert --help-all' for advanced flags."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     g_core = p.add_argument_group("Everyday Options")
     g_core.add_argument("model_pos", nargs="?", default=None, metavar="MODEL",
                         help="Local Hugging Face model directory or Hub repo ID (e.g. Qwen/Qwen3-8B)")
     g_core.add_argument("out_pos", nargs="?", default=None, metavar="OUT",
                         help="Output FITQ model folder (model.fitq + tokenizer/configs)")
-    g_core.add_argument("--calib", "--text", dest="text", action="append", default=None, metavar="FILE",
-                        help="Custom calibration data (.jsonl/.txt/dir/packed/hf:dataset; repeatable; default: bundled 7-domain pack)")
+    g_core.add_argument("--calib", dest="text", action="append", default=None, metavar="FILE",
+                        help="General calibration data replacing the built-in 7-domain pack (.jsonl/.txt/dir/packed/hf:dataset; repeatable)")
+    p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitFlagAction,
                         help="GPUs to use: auto (default — all visible GPUs, auto-detects CUDA/ROCm/MPS) or IDs (e.g. 0,1)")
     g_core.add_argument("--shard-gb", default="auto", metavar="auto|0|GIB",
@@ -1436,7 +1438,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         except ValueError as e:
             raise argparse.ArgumentTypeError(str(e)) from None
 
-    _tier1_flags = frozenset({"--bpw", "--size", "--mode", "--personal-data", "--fast-conversion"})
+    _tier1_flags = frozenset({"--bpw", "--size", "--personalize", "--fast-conversion"})
     _tier2_adv_flags = frozenset({
         "--bits", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--embedding",
         "--vision", "--mtp", "--role-widths", "--single-node", "--sensitivity", "--sensitivity-method", "--model-settings",
@@ -1865,7 +1867,10 @@ def main(argv: list[str] | None = None) -> int:
         probe_info=probe_info,
         fitq_fmt=str(plan.get("fitq_format") or DEFAULT_FORMAT),
     )
-    calib_desc = ", ".join(a.text) if a.text else "Built-in 7-domain pack (offline)"
+    calib_parts = [", ".join(a.text) if a.text else "Built-in 7-domain pack (offline)"]
+    if getattr(a, "personalize", None):
+        calib_parts.append(f"personalized: {a.personalize}")
+    calib_desc = " + ".join(calib_parts)
     print(
         format_convert_preflight_card(plan, info=pf_info, probe_info=probe_info, eta_info=eta_info, calib_desc=calib_desc),
         flush=True,
@@ -2015,7 +2020,7 @@ def main(argv: list[str] | None = None) -> int:
             for _cat, src in text_ingest.parse_text_specs(raw_t):
                 if not text_ingest.is_hf_dataset_spec(src):
                     protected_inputs.append(src)
-        protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map, getattr(a, "personal_data", None)) if p)
+        protected_inputs.extend(p for p in (a.hout, a.sensitivity, a.width_map, getattr(a, "personalize", None)) if p)
         if a.coverage and a.coverage not in ("none", "auto") and Path(a.coverage).exists():
             protected_inputs.append(a.coverage)
         if a.model_settings and Path(a.model_settings).exists():

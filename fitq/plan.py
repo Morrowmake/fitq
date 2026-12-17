@@ -100,13 +100,9 @@ def add_targeting_arguments(
     g_hw.add_argument("--bpw", type=float, default=None,
                       help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
-    g_opt.add_argument("--mode", choices=["lowest-error", "fastest-serve", "personal-calibration"], default=None,
-                       help="Allocation mode: lowest-error (default — blended per-expert sensitivity, up to 3 codes/layer), "
-                            "fastest-serve (uniform experts per layer for peak serving throughput), "
-                            "or personal-calibration (prioritize experts used by --personal-data with a safe 2-step floor)")
-    g_opt.add_argument("--personal-data", default=None, metavar="PATH",
-                       help="File or directory of representative logs, sessions, or text for personal expert weighting "
-                            "(works standalone or with any --mode; auto-selects personal-calibration when --mode is omitted)")
+    g_opt.add_argument("--personalize", default=None, metavar="FILE",
+                       help="Boost precision toward experts used by your logs, sessions, or text "
+                            "(on top of general calibration, bounded by a safe 2-step floor; use 'fitq collect -o sessions.jsonl')")
     g_opt.add_argument("--fast-conversion", action="store_true",
                        help="Faster conversion with < 0.5%% quality cost (keeps 1-Bwd Fisher + 2-sided H_out, uses half-width search beams)")
     g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None, help=argparse.SUPPRESS)
@@ -115,7 +111,8 @@ def add_targeting_arguments(
     g_adv.add_argument("--max-codes", type=int, default=None, metavar="N",
                        help="MoE per-expert allocator: max distinct codes per expert unit (default: 4, or 3 with --prefer-speed)")
     g_adv.add_argument("--max-expert-codes", dest="max_expert_codes_per_layer", type=int, default=None, metavar="{0,1,2,3}",
-                       help="MoE allocator: max distinct routed-expert codes per layer (default: 3 on 2.0-dev, 0=unconstrained)")
+                       help="MoE allocator: max distinct routed-expert codes per layer "
+                            "(default: 3, or 2 with --personalize; 1=uniform experts/layer, 0=unconstrained)")
 
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="{2,2.5,3,3.5,4,5,6}",
                        help="Uniform FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")
@@ -227,8 +224,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
     from fitq.budget.modes import resolve_alloc_mode
 
     mode_res = resolve_alloc_mode(
-        getattr(a, "mode", None),
-        getattr(a, "personal_data", None),
+        getattr(a, "personalize", None),
         fitq_fmt=fitq_fmt,
         max_expert_codes_per_layer=getattr(a, "max_expert_codes_per_layer", None),
         error_cls=PlanError,
@@ -252,9 +248,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "prefer_speed": bool(a.prefer_speed),
         "max_codes": getattr(a, "max_codes", None),
         "max_expert_codes_per_layer": mode_res["max_expert_codes_per_layer"],
-        "alloc_mode": mode_res["alloc_mode"],
-        "alloc_mode_explicit": mode_res["alloc_mode_explicit"],
-        "personal_data": mode_res["personal_data"],
+        "personalize": mode_res["personalize"],
         "expert_safe_floor": mode_res["expert_safe_floor"],
         "vision": a.vision,
         "mtp": a.mtp,
@@ -289,9 +283,9 @@ def _validate_plan_inputs(model_path: Path, opts: dict) -> None:
     if not model_path.is_dir() or not (model_path / "config.json").is_file():
         raise PlanError(f"--model {model_path}: directory with config.json not found")
     validate_targeting_opts(opts, check_sensitivity_exists=True, error_cls=PlanError)
-    if opts.get("personal_data"):
+    if opts.get("personalize"):
         from fitq.budget.modes import hash_personal_data_source
-        hash_personal_data_source(opts["personal_data"], error_cls=PlanError)
+        hash_personal_data_source(opts["personalize"], error_cls=PlanError)
 
 
 def compute_context_menu(model_dir: Path | str, opts: dict, contexts: tuple[int, ...] = DEFAULT_CONTEXT_MENU) -> dict:
@@ -422,6 +416,7 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
         "model": str(model_path),
         "uniform_bits": opts["bits"],
         "fast_conversion": bool(opts.get("fast_conversion", False)),
+        **({"personalize": opts["personalize"]} if opts.get("personalize") else {}),
         "quality": opts["quality"],
         "sensitivity_mode": opts["sensitivity_mode"],
         "probe_pair": opts["probe_pair"],
@@ -498,8 +493,8 @@ def format_plan_table(plan: dict) -> str:
             if s.get("is_moe") and s.get("expert_codes_per_layer_max") is not None
             else []
         ),
-        f"  {'Allocator / mode:':30s} {s['alloc']} ({s['allocation_source']})"
-        + (f" / mode={s['alloc_mode']}" if s.get("alloc_mode") else f" / {plan['quality']}")
+        f"  {'Allocator:':30s} {s['alloc']} ({s['allocation_source']})"
+        + (" / personalized" if plan.get("personalize") else "")
         + (" / fast-conversion" if plan.get("fast_conversion") else "")
         + (" / prefer-speed" if s["prefer_speed"] else ""),
         "-" * 74,
@@ -574,6 +569,7 @@ def parser() -> argparse.ArgumentParser:
         prog="fitq plan",
         description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        allow_abbrev=False,
     )
     g_model = p.add_argument_group("Model")
     g_model.add_argument("model_pos", nargs="?", default=None, metavar="MODEL",

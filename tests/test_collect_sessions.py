@@ -1058,14 +1058,15 @@ def test_personal_data_direct_autodetect_hash_and_ingest(tmp_path: Path):
             str(model_stub),
             str(tmp_path / "q_out"),
             "--bpw", "3.2",
-            "--personal-data", str(home / ".claude" / "projects"),
+            "--personalize", str(home / ".claude" / "projects"),
             "--calib", str(out_ing),
             "--device", "cpu",
             "--dry-run",
         ])
     )
-    assert plan["alloc_mode"] == "personal-calibration"
-    assert plan["personal_data_sha256"] and len(plan["personal_data_sha256"]) == 64
+    assert plan["max_expert_codes_per_layer"] == 2
+    assert plan["expert_safe_floor"] is True
+    assert plan["personalize_sha256"] and len(plan["personalize_sha256"]) == 64
 
     with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
         fq_quantize.build_plan(
@@ -1074,7 +1075,7 @@ def test_personal_data_direct_autodetect_hash_and_ingest(tmp_path: Path):
                 str(tmp_path / "q_out_v1"),
                 "--bpw", "4.0",
                 "--format", "1.0",
-                "--personal-data", str(home / ".claude" / "projects"),
+                "--personalize", str(home / ".claude" / "projects"),
                 "--calib", str(out_ing),
                 "--device", "cpu",
                 "--dry-run",

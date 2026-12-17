@@ -198,128 +198,92 @@ def _make_fisher_sens_dir(
     return root
 
 
-# ---------------------------------------------------------------------------------------------------- 1. CLI Modes & Validation
-def test_cli_modes_help_and_strict_validation(tmp_path: Path):
+# ---------------------------------------------------------------------------------------------------- 1. CLI --personalize & --max-expert-codes Validation
+def test_cli_personalize_help_and_strict_validation(tmp_path: Path):
     m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     pdata = tmp_path / "user_sessions.jsonl"
     pdata.write_text('{"text": "hello world"}\n', encoding="utf-8")
     out = tmp_path / "out"
 
-    # --help exposes --mode and --personal-data in plain English with zero internal jargon
+    # --help exposes --personalize in plain English with zero --mode / --personal-data / internal jargon
+    import re
     for help_text in (fq_quantize.parser().format_help(), fq_plan.parser().format_help()):
         low = help_text.lower()
-        assert "--mode" in help_text
-        assert "--personal-data" in help_text
+        assert "--personalize" in help_text
+        assert not re.search(r"--mode\b", help_text)
+        assert not re.search(r"--personal-data\b", help_text)
         for forbidden in ("arm 5", "arm5", "lodo", "run 1"):
             assert forbidden not in low, f"internal jargon {forbidden!r} leaked into --help"
 
-    # Default mode on 2.0-dev is lowest-error
+    # Default on 2.0-dev: <= 3 codes/layer, no alloc_mode
     p_def = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
-    assert p_def["alloc_mode"] == "lowest-error"
+    assert "alloc_mode" not in p_def
     assert p_def.get("max_expert_codes_per_layer") in (None, 3)
 
-    # --personal-data without --mode auto-selects personal-calibration
+    # --personalize defaults to safe 2-step floor (max_expert_codes=2, expert_safe_floor=True)
     p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
-    assert p_auto["alloc_mode"] == "personal-calibration"
     assert p_auto["max_expert_codes_per_layer"] == 2
-    assert p_auto["personal_data_sha256"] and len(p_auto["personal_data_sha256"]) == 64
+    assert p_auto["expert_safe_floor"] is True
+    assert p_auto["personalize_sha256"] and len(p_auto["personalize_sha256"]) == 64
 
-    # Same auto-selection works on fitq plan
+    # Same default works on fitq plan
     plan_auto = fq_plan.compute_plan(m, fq_plan.parse_targeting_options(
-        fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--personal-data", str(pdata)])
+        fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--personalize", str(pdata)])
     ))
-    assert plan_auto["summary"]["alloc_mode"] == "personal-calibration"
+    assert plan_auto["summary"]["max_expert_codes_per_layer"] == 2
     assert plan_auto["summary"]["expert_safe_floor"] is True
 
-    # Fail-fast: --mode personal-calibration without --personal-data
-    with pytest.raises(fq_quantize.QuantizeError, match="--personal-data"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bpw", "3.2", "--mode", "personal-calibration",
+    # --personalize works cleanly with explicit --max-expert-codes 1, 2, 3, and 0
+    for mec_s, want_floor in (("1", False), ("2", True), ("3", True), ("0", False)):
+        p_ov = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", mec_s,
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
-    with pytest.raises(fq_plan.PlanError, match="--personal-data"):
-        fq_plan.parse_targeting_options(
-            fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", "personal-calibration"])
-        )
+        assert p_ov["max_expert_codes_per_layer"] == int(mec_s)
+        assert bool(p_ov.get("expert_safe_floor", False)) is want_floor
+        assert p_ov["personalize_sha256"] and len(p_ov["personalize_sha256"]) == 64
+        assert any(s["name"] == "sensitivity_personal" for s in p_ov["stages"])
 
-    # --personal-data works cleanly with --mode lowest-error AND --mode fastest-serve (never errors!)
-    p_low_pd = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--mode", "lowest-error", "--personal-data", str(pdata),
-        "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    assert p_low_pd["alloc_mode"] == "lowest-error"
-    assert p_low_pd["personal_data_sha256"] and len(p_low_pd["personal_data_sha256"]) == 64
-    assert any(s["name"] == "sensitivity_personal" for s in p_low_pd["stages"])
-
-    p_fs_pd = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--personal-data", str(pdata),
-        "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    assert p_fs_pd["alloc_mode"] == "fastest-serve"
-    assert p_fs_pd["max_expert_codes_per_layer"] == 1
-    assert p_fs_pd["personal_data_sha256"] and len(p_fs_pd["personal_data_sha256"]) == 64
-    assert any(s["name"] == "sensitivity_personal" for s in p_fs_pd["stages"])
-
-    plan_fs_pd = fq_plan.compute_plan(m, fq_plan.parse_targeting_options(
-        fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", "fastest-serve", "--personal-data", str(pdata)])
+    plan_m1_p = fq_plan.compute_plan(m, fq_plan.parse_targeting_options(
+        fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "1"])
     ))
-    assert plan_fs_pd["summary"]["alloc_mode"] == "fastest-serve"
-    assert plan_fs_pd["summary"]["max_expert_codes_per_layer"] == 1
+    assert plan_m1_p["summary"]["max_expert_codes_per_layer"] == 1
+    assert not plan_m1_p["summary"].get("expert_safe_floor")
 
-    # Fail-fast: --mode fastest-serve conflicts with --max-expert-codes != 1
-    for bad_mec in ("0", "2", "3"):
-        with pytest.raises(fq_quantize.QuantizeError, match="conflicts with --max-expert-codes"):
-            fq_quantize.build_plan(fq_quantize.parser().parse_args([
-                str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--max-expert-codes", bad_mec,
-                "--calib", str(cdir), "--device", "cpu", "--dry-run",
-            ]))
-    p_fs = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--max-expert-codes", "1",
+    # --max-expert-codes 1 standalone (uniform experts/layer)
+    p_m1 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--max-expert-codes", "1",
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
-    assert p_fs["alloc_mode"] == "fastest-serve"
-    assert p_fs["max_expert_codes_per_layer"] == 1
+    assert p_m1["max_expert_codes_per_layer"] == 1
 
-    # Fail-fast: --mode personal-calibration conflicts with --max-expert-codes != 2
-    for bad_mec in ("0", "1", "3"):
-        with pytest.raises(fq_quantize.QuantizeError, match="conflicts with --max-expert-codes"):
-            fq_quantize.build_plan(fq_quantize.parser().parse_args([
-                str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata), "--max-expert-codes", bad_mec,
-                "--calib", str(cdir), "--device", "cpu", "--dry-run",
-            ]))
-
-    # Fail-fast: FITQ 1.0 refuses --mode and --personal-data
+    # Fail-fast: FITQ 1.0 refuses --personalize
     with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
         fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--mode", "fastest-serve",
-            "--calib", str(cdir), "--device", "cpu", "--dry-run",
-        ]))
-    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--personal-data", str(pdata),
+            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--personalize", str(pdata),
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
 
-    # Fail-fast: nonexistent --personal-data and fixed --bits conflict
+    # Fail-fast: nonexistent --personalize and fixed --bits conflict
     with pytest.raises(fq_quantize.QuantizeError, match="not found"):
         fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bpw", "3.2", "--personal-data", str(tmp_path / "missing.jsonl"),
+            str(m), str(out), "--bpw", "3.2", "--personalize", str(tmp_path / "missing.jsonl"),
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
     with pytest.raises(fq_quantize.QuantizeError, match="fixed --bits"):
         fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bits", "4", "--personal-data", str(pdata),
+            str(m), str(out), "--bits", "4", "--personalize", str(pdata),
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
 
 
-def test_plan_signature_tracks_mode_personal_data_hash_and_multigpu_shards(tmp_path: Path, monkeypatch):
+def test_plan_signature_tracks_max_expert_codes_personalize_hash_and_multigpu_shards(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
     cdir = _make_prebuilt_calib(tmp_path / "calib")
@@ -327,33 +291,38 @@ def test_plan_signature_tracks_mode_personal_data_hash_and_multigpu_shards(tmp_p
     pdata.write_text('{"text": "alpha session"}\n', encoding="utf-8")
     out = tmp_path / "out"
 
-    p_low = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--mode", "lowest-error",
+    p_def = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2",
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
-    p_fast = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve",
+    p_m1 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--max-expert-codes", "1",
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
     p_pers1 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
+        "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
+    ]))
+    p_pers_m3 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "3",
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
 
-    # Modify 1 byte of personal-data -> signature MUST change!
+    # Modify 1 byte of personalize file -> signature MUST change!
     pdata.write_text('{"text": "alpha session!"}\n', encoding="utf-8")
     p_pers2 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
 
     sigs = {
-        fq_quantize.plan_signature(p_low),
-        fq_quantize.plan_signature(p_fast),
+        fq_quantize.plan_signature(p_def),
+        fq_quantize.plan_signature(p_m1),
         fq_quantize.plan_signature(p_pers1),
+        fq_quantize.plan_signature(p_pers_m3),
         fq_quantize.plan_signature(p_pers2),
     }
-    assert len(sigs) == 4, "every mode and personal-data content change must produce a distinct plan_signature"
+    assert len(sigs) == 5, "every max-expert-codes and personalize content change must produce a distinct plan_signature"
 
     # Personal stages sit right before plan_map, and sensitivity_personal shards across GPUs 0,1
     snames = [s["name"] for s in p_pers1["stages"]]
@@ -364,12 +333,12 @@ def test_plan_signature_tracks_mode_personal_data_hash_and_multigpu_shards(tmp_p
     assert mg_ps["gpus"] == ["0", "1"]
     assert [sh["shard"] for sh in mg_ps["shards"]] == ["0/2", "1/2"]
     assert st_map["plan_map"]["config"]["personal_sensitivity_dir"].endswith("sensitivity_personal")
-    assert st_map["plan_map"]["config"]["alloc_mode"] == "personal-calibration"
+    assert st_map["plan_map"]["config"]["max_expert_codes_per_layer"] == 2
     assert st_map["plan_map"]["config"]["expert_safe_floor"] is True
 
-    # Prebuilt personal-data dir skips ingest_personal while keeping sensitivity_personal
+    # Prebuilt personalize dir skips ingest_personal while keeping sensitivity_personal
     p_pre = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--personal-data", str(cdir),
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(cdir),
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     snames_pre = [s["name"] for s in p_pre["stages"]]
@@ -457,32 +426,32 @@ def test_load_expert_fisher_weights_scoring_modes(tmp_path: Path):
     assert not np.allclose(w_blend["gate_up"][0], w_usage["gate_up"][0])
 
 
-# ---------------------------------------------------------------------------------------------------- 3. fastest-serve Mode
-def test_fastest_serve_enforces_uniform_experts_per_layer_while_varying_across_layers(tmp_path: Path):
+# ---------------------------------------------------------------------------------------------------- 3. Uniform Experts per Layer (--max-expert-codes 1)
+def test_max_expert_codes_1_enforces_uniform_experts_per_layer_while_varying_across_layers(tmp_path: Path):
     m = _make_stub_moe(tmp_path / "m", n_layers=8, n_experts=16)
     sdir = _make_fisher_sens_dir(tmp_path / "sens", m)
 
-    res_fs = automap.generate(
-        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, alloc_mode="fastest-serve",
+    res_u = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, max_expert_codes_per_layer=1,
     )
-    s_fs = res_fs["summary"]
-    assert s_fs["alloc_mode"] == "fastest-serve"
-    assert s_fs["max_expert_codes_per_layer"] == 1
-    assert s_fs["expert_codes_per_layer_max"] == 1
+    s_u = res_u["summary"]
+    assert "alloc_mode" not in s_u
+    assert s_u["max_expert_codes_per_layer"] == 1
+    assert s_u["expert_codes_per_layer_max"] == 1
 
     # Verify every single MoE layer uses exactly 1 routed-expert code across BOTH gate_up and down
-    by_layer = global_alloc.count_expert_codes_per_layer(res_fs["width_map"])
+    by_layer = global_alloc.count_expert_codes_per_layer(res_u["width_map"])
     assert len(by_layer) == 8
     for l, codes in by_layer.items():
-        assert len(codes) == 1, f"fastest-serve layer {l} used {len(codes)} codes: {codes}"
+        assert len(codes) == 1, f"max_expert_codes=1 layer {l} used {len(codes)} codes: {codes}"
 
     # Still varies codes across layers / dense trunk (not a flat uniform map)
-    all_codes = set(res_fs["width_map"]["groups"].values())
+    all_codes = set(res_u["width_map"]["groups"].values())
     assert len(all_codes) >= 2
 
 
-# ---------------------------------------------------------------------------------------------------- 4. personal-calibration Safe Floor & Personal Routing
-def test_personal_calibration_safe_floor_and_personal_hot_expert_allocation(tmp_path: Path):
+# ---------------------------------------------------------------------------------------------------- 4. --personalize Safe Floor & Personal Routing
+def test_personalize_safe_floor_and_personal_hot_expert_allocation(tmp_path: Path):
     m = _make_stub_moe(tmp_path / "m", n_layers=8, n_experts=16)
 
     # General sensitivity favors experts 12..15
@@ -507,13 +476,29 @@ def test_personal_calibration_safe_floor_and_personal_hot_expert_allocation(tmp_
     res_pers = automap.generate(
         m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
         sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
-        alloc_mode="personal-calibration",
     )
     s_p = res_pers["summary"]
-    assert s_p["alloc_mode"] == "personal-calibration"
+    assert "alloc_mode" not in s_p
     assert s_p["max_expert_codes_per_layer"] == 2
     assert s_p["expert_safe_floor"] is True
     assert s_p["expert_codes_per_layer_max"] <= 2
+
+    # Explicit max_expert_codes_per_layer=3 with personal_sensitivity_dir uses consecutive 3-step safe floor [step, step+1, step+2]
+    res_pers3 = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
+        max_expert_codes_per_layer=3,
+    )
+    assert res_pers3["summary"]["max_expert_codes_per_layer"] == 3
+    assert res_pers3["summary"]["expert_safe_floor"] is True
+    assert res_pers3["summary"]["expert_codes_per_layer_max"] <= 3
+    ladder_check = list(automap._PEREXPERT_CAND_WIDTHS_20)
+    by_layer_3 = global_alloc.count_expert_codes_per_layer(res_pers3["width_map"])
+    for l3, cs3 in by_layer_3.items():
+        idxs3 = sorted(ladder_check.index(c) for c in cs3)
+        assert len(idxs3) <= 3, f"K=3 layer {l3} exceeded 3 codes: {cs3}"
+        assert (idxs3[-1] - idxs3[0]) <= 2, f"K=3 layer {l3} codes {cs3} span outside [step, step+1, step+2]"
+        assert automap.WIDTH_BITS_20[ladder_check[idxs3[0]]] >= 2.0, f"K=3 layer {l3} dropped below safe floor: {cs3}"
 
     # Check EVERY MoE layer strictly obeys adjacent ladder pair [base_step, base_step + 1] and never crushes cold experts!
     ladder = list(automap._PEREXPERT_CAND_WIDTHS_20)
@@ -549,6 +534,80 @@ def test_personal_calibration_safe_floor_and_personal_hot_expert_allocation(tmp_
     assert hot_bits and cold_bits
     assert float(np.mean(hot_bits)) > float(np.mean(cold_bits)), (
         f"personal hot experts ({np.mean(hot_bits):.3f}) must beat cold experts ({np.mean(cold_bits):.3f})"
+    )
+
+
+def test_personalize_changes_layer_widths_on_pure_dense_model(tmp_path: Path):
+    """On a pure-dense model, personal_sensitivity_dir blends 50/50 cross-layer curves instead of being a no-op."""
+    root = tmp_path / "m_dense"
+    root.mkdir(parents=True, exist_ok=True)
+    n_layers, hidden, inter, vocab = 8, 512, 1024, 1024
+    cfg = {
+        "model_type": "llama",
+        "architectures": ["LlamaForCausalLM"],
+        "hidden_size": hidden,
+        "intermediate_size": inter,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": 8,
+        "num_key_value_heads": 4,
+        "head_dim": hidden // 8,
+        "vocab_size": vocab,
+        "tie_word_embeddings": False,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens.weight": (vocab, hidden),
+        "model.norm.weight": (hidden,),
+        "lm_head.weight": (vocab, hidden),
+    }
+    for l in range(n_layers):
+        p = f"model.layers.{l}"
+        shapes[f"{p}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.post_attention_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.self_attn.q_proj.weight"] = (hidden, hidden)
+        shapes[f"{p}.self_attn.k_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{p}.self_attn.v_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{p}.self_attn.o_proj.weight"] = (hidden, hidden)
+        shapes[f"{p}.mlp.gate_proj.weight"] = (inter, hidden)
+        shapes[f"{p}.mlp.up_proj.weight"] = (inter, hidden)
+        shapes[f"{p}.mlp.down_proj.weight"] = (hidden, inter)
+    _write_safetensors_headers(root / "model.safetensors", shapes)
+
+    info = inspect_model(root, fmt="2.0-dev")
+    mse_by_w = automap.WIDTH_MSE_20
+
+    def _write_dense_sens(sdir: Path, late_heavy: bool) -> Path:
+        sdir.mkdir(parents=True, exist_ok=True)
+        units_out: dict[str, dict[str, float]] = {}
+        for u in info["units"]:
+            # Strongly oppose sensitivity between layers 1..3 vs layers 4..6 so 50/50 blend shifts widths clearly
+            if late_heavy:
+                sc = 50.0 if u.layer >= 4 else 1.0
+            else:
+                sc = 50.0 if u.layer <= 3 else 1.0
+            units_out[u.uid] = {w: sc * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+        if info["lm_head_unit"] is not None:
+            units_out["head"] = {w: 0.05 * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+        doc = {"schema": "fitq-sensitivity/2", "method": "fisher_1bwd", "fitq_format": "2.0-dev", "units": units_out}
+        (sdir / "sensitivity.json").write_text(json.dumps(doc, indent=2), encoding="utf-8")
+        return sdir
+
+    s_gen = _write_dense_sens(tmp_path / "sens_gen_dense", late_heavy=False)
+    s_pers = _write_dense_sens(tmp_path / "sens_pers_dense", late_heavy=True)
+
+    res_base = automap.generate(root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen)
+    res_pers = automap.generate(
+        root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
+    )
+    g_base = res_base["width_map"]["groups"]
+    g_pers = res_pers["width_map"]["groups"]
+    assert g_base != g_pers, "--personalize on pure-dense model must shift layer/projection widths"
+
+    late_base = [automap.WIDTH_BITS_20[w] for k, w in g_base.items() if any(f"layers.{l}." in k for l in (4, 5, 6))]
+    late_pers = [automap.WIDTH_BITS_20[w] for k, w in g_pers.items() if any(f"layers.{l}." in k for l in (4, 5, 6))]
+    assert float(np.mean(late_pers)) > float(np.mean(late_base)), (
+        f"personalized dense late layers ({np.mean(late_pers):.3f}) must gain bits over baseline ({np.mean(late_base):.3f})"
     )
 
 

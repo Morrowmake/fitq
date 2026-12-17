@@ -181,7 +181,7 @@ Standalone speculative drafters (e.g. DFlash2) are written as standard v2 `.fitq
 
 These converter options affect quantization speed/quality only — container layout, stream format, and decoder math are identical for every option:
 
-- **Cyclic multi-start (`--starts 1|2|4`):** Runs `starts` phase-aligned cyclic roll starts (`roll0 % 4 == 0`) per tile and stores the minimum-MSE valid tail-biting ring. FITQ `2.0-dev` defaults to **`--starts 1`** across all modes; `--starts 2` and `--starts 4` are available as explicit opt-ins.
+- **Cyclic multi-start (`--starts 1|2|4`):** Runs `starts` phase-aligned cyclic roll starts (`roll0 % 4 == 0`) per tile and stores the minimum-MSE valid tail-biting ring. FITQ `2.0-dev` defaults to **`--starts 1`**; `--starts 2` and `--starts 4` are available as explicit opt-ins.
 - **Mixed-length long-context calibration (`--long-calib-rows N --long-seq-len 8192`):** Opt-in (`0` by default; pass e.g. `--long-calib-rows 16`). Feeds unpacked `8,192`-token `long_context` rows (`batch_size=1`, capped at model `max_position_embeddings`, `0` cross-document stitching) into input Hessian (`H_in`) capture alongside the standard `2,048`-token calibration rows.
 
 ---

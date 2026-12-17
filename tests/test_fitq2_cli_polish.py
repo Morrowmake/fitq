@@ -368,8 +368,9 @@ def test_eval_mixed_length_split_flips_dual_pass_true(tmp_path: Path, monkeypatc
     assert rep["r2"] is not None
 
 
-def test_preset_removed_and_rejected_across_plan_convert_quantize() -> None:
-    """--preset is completely removed from fitq plan, fitq convert, and fitq quantize."""
+def test_mode_preset_and_personal_data_removed_and_rejected() -> None:
+    """--mode, --preset, and --personal-data are completely removed from fitq plan, fitq convert, and fitq quantize."""
+    import re
     import subprocess
     import sys
     from fitq import plan as fq_plan, quantize as fq_quantize
@@ -379,19 +380,34 @@ def test_preset_removed_and_rejected_across_plan_convert_quantize() -> None:
         fq_quantize.parser(show_all=False).format_help(),
         fq_quantize.parser(show_all=True).format_help(),
     ):
-        assert "--preset" not in help_txt
-        assert "--mode" in help_txt
+        assert not re.search(r"--preset\b", help_txt)
+        assert not re.search(r"--mode\b", help_txt)
+        assert not re.search(r"--personal-data\b", help_txt)
+        assert "--personalize" in help_txt
         assert "--fast-conversion" in help_txt
-        assert "--personal-data" in help_txt
 
-    for cmd in (
-        [sys.executable, "-m", "fitq", "plan", "m", "--preset", "balanced"],
-        [sys.executable, "-m", "fitq", "convert", "m", "o", "--bpw", "3.5", "--preset", "balanced"],
-        [sys.executable, "-m", "fitq", "quantize", "m", "o", "--bpw", "3.5", "--preset", "fast"],
+    # --calib is primary in fitq convert --help / --help-all; --text is a hidden backward-compat alias
+    for q_help in (
+        fq_quantize.parser(show_all=False).format_help(),
+        fq_quantize.parser(show_all=True).format_help(),
+    ):
+        assert "--calib" in q_help
+        assert not re.search(r"--text\b", q_help)
+    assert "--max-expert-codes" in fq_quantize.parser(show_all=True).format_help()
+    assert "--max-expert-codes" in fq_plan.parser().format_help()
+
+    for cmd, bad_flag in (
+        ([sys.executable, "-m", "fitq", "plan", "m", "--preset", "balanced"], "--preset"),
+        ([sys.executable, "-m", "fitq", "convert", "m", "o", "--bpw", "3.5", "--preset", "balanced"], "--preset"),
+        ([sys.executable, "-m", "fitq", "quantize", "m", "o", "--bpw", "3.5", "--preset", "fast"], "--preset"),
+        ([sys.executable, "-m", "fitq", "plan", "m", "--mode", "fastest-serve"], "--mode"),
+        ([sys.executable, "-m", "fitq", "convert", "m", "o", "--bpw", "3.5", "--mode", "lowest-error"], "--mode"),
+        ([sys.executable, "-m", "fitq", "quantize", "m", "o", "--bpw", "3.5", "--mode", "fastest-serve"], "--mode"),
+        ([sys.executable, "-m", "fitq", "convert", "m", "o", "--bpw", "3.5", "--personal-data", "s.jsonl"], "--personal-data"),
     ):
         r = subprocess.run(cmd, capture_output=True, text=True)
         assert r.returncode == 2, f"expected argparse refusal for {cmd}, got rc={r.returncode}"
-        assert "unrecognized arguments: --preset" in r.stderr
+        assert f"unrecognized arguments: {bad_flag}" in r.stderr
 
 
 def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path) -> None:
@@ -433,9 +449,8 @@ def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path)
         ]))
 
 
-def test_personal_data_standalone_and_all_modes_plus_custom_text(tmp_path: Path) -> None:
-    """--personal-data works standalone AND with lowest-error / fastest-serve / personal-calibration;
-    custom --text FILE works seamlessly in ALL modes (with and without --fast-conversion)."""
+def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_path: Path) -> None:
+    """--personalize works standalone, with --max-expert-codes {1,2,3}, with --calib/--text, --fast-conversion, and --heal."""
     from fitq import quantize as fq_quantize
     from fitq.budget import automap
     from tests.test_fitq2_modes_and_hybrid import _make_fisher_sens_dir, _make_prebuilt_calib, _make_stub_moe
@@ -451,46 +466,59 @@ def test_personal_data_standalone_and_all_modes_plus_custom_text(tmp_path: Path)
     pdata = tmp_path / "personal.jsonl"
     pdata.write_text('{"text": "user coding session logs"}\n', encoding="utf-8")
 
-    # 1. --personal-data standalone (no --mode) auto-enables personal-calibration
+    # 1. --personalize standalone defaults to safe 2-step floor (max_expert_codes=2, expert_safe_floor=True)
     p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
-        "--text", str(raw_jsonl), "--device", "cpu", "--dry-run",
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
+        "--calib", str(raw_jsonl), "--device", "cpu", "--dry-run",
     ]))
-    assert p_auto["alloc_mode"] == "personal-calibration"
     assert p_auto["max_expert_codes_per_layer"] == 2
+    assert p_auto["expert_safe_floor"] is True
+    assert p_auto["personalize_sha256"] and len(p_auto["personalize_sha256"]) == 64
     assert any(s["name"] == "sensitivity_personal" for s in p_auto["stages"])
 
-    # 2. --personal-data with --mode fastest-serve succeeds cleanly & enforces <= 1 expert code/layer
-    p_fs = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--personal-data", str(pdata),
+    # 2. --personalize + --max-expert-codes 1 enforces <= 1 expert code/layer cleanly (and blends cross-layer sensitivity)
+    p_mec1 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "1",
         "--text", str(raw_txt), "--device", "cpu", "--dry-run",
     ]))
-    assert p_fs["alloc_mode"] == "fastest-serve"
-    assert p_fs["max_expert_codes_per_layer"] == 1
-    assert any(s["name"] == "sensitivity_personal" for s in p_fs["stages"])
+    assert p_mec1["max_expert_codes_per_layer"] == 1
+    assert not p_mec1.get("expert_safe_floor")
+    assert any(s["name"] == "sensitivity_personal" for s in p_mec1["stages"])
 
-    # Verify automap with fastest-serve + personal_sensitivity_dir keeps strictly <= 1 code/layer
+    # 3. --personalize + --max-expert-codes 3 enables safe 3-step consecutive floor cleanly
+    p_mec3 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "3",
+        "--calib", str(cdir), "--fast-conversion", "--heal", "--device", "cpu", "--dry-run",
+    ]))
+    assert p_mec3["max_expert_codes_per_layer"] == 3
+    assert p_mec3["expert_safe_floor"] is True
+    assert p_mec3["fast_conversion"] is True
+    snames_3 = [s["name"] for s in p_mec3["stages"]]
+    assert "sensitivity_personal" in snames_3 and "heal" in snames_3
+
+    # Verify automap with personal_sensitivity_dir + max_expert_codes_per_layer=1 keeps strictly <= 1 code/layer
     s_gen = _make_fisher_sens_dir(tmp_path / "s_gen", m)
     s_pers = _make_fisher_sens_dir(tmp_path / "s_pers", m)
-    g_fs_p = automap.generate(
+    g_m1_p = automap.generate(
         m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen,
-        personal_sensitivity_dir=s_pers, alloc_mode="fastest-serve",
+        personal_sensitivity_dir=s_pers, max_expert_codes_per_layer=1,
     )
-    assert g_fs_p["summary"]["alloc_mode"] == "fastest-serve"
-    assert g_fs_p["summary"]["expert_codes_per_layer_max"] <= 1
+    assert g_m1_p["summary"]["max_expert_codes_per_layer"] == 1
+    assert g_m1_p["summary"]["expert_codes_per_layer_max"] <= 1
+    assert not g_m1_p["summary"].get("expert_safe_floor")
 
-    # 3. Custom --text works in ALL 3 modes (lowest-error, fastest-serve, personal-calibration) + --fast-conversion
-    for mode_argv in (
-        ["--mode", "lowest-error"],
-        ["--mode", "fastest-serve"],
-        ["--mode", "personal-calibration", "--personal-data", str(pdata)],
-        ["--mode", "lowest-error", "--personal-data", str(pdata)],
+    # 4. Both --calib and legacy --text alias work across default, --max-expert-codes 1, --personalize, and --fast-conversion
+    for extra_argv in (
+        [],
+        ["--max-expert-codes", "1"],
+        ["--personalize", str(pdata)],
+        ["--personalize", str(pdata), "--max-expert-codes", "3"],
     ):
-        for txt_src in (raw_jsonl, raw_txt, cdir):
+        for flag, txt_src in (("--calib", raw_jsonl), ("--text", raw_txt), ("--calib", cdir)):
             for fc_argv in ([], ["--fast-conversion"]):
                 pl = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-                    str(m), str(out), "--bpw", "3.2", *mode_argv, *fc_argv,
-                    "--text", str(txt_src), "--device", "cpu", "--dry-run",
+                    str(m), str(out), "--bpw", "3.2", *extra_argv, *fc_argv,
+                    flag, str(txt_src), "--device", "cpu", "--dry-run",
                 ]))
                 assert pl["starts"] == 1
                 st = {s["name"]: s for s in pl["stages"]}

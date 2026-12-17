@@ -128,8 +128,8 @@ def test_starts_1_default_everywhere_and_overrideable(tmp_path: Path):
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # 1. fitq convert: default, --fast-conversion, and --mode fastest-serve ALL default to starts=1
-    for extra in ((), ("--fast-conversion",), ("--mode", "fastest-serve")):
+    # 1. fitq convert: default, --fast-conversion, and --max-expert-codes 1 ALL default to starts=1
+    for extra in ((), ("--fast-conversion",), ("--max-expert-codes", "1")):
         p = fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(mdir), str(out), "--bpw", "3.5", *extra, "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
@@ -238,7 +238,7 @@ def test_knee_safe_beam_tier_fast_only_and_1x_untouched(tmp_path: Path):
     assert conv_fast[conv_fast.index("--effort") + 1] == "fast"
     assert conv_fast[conv_fast.index("--rounding") + 1] == "twosided"
 
-    for extra in ((), ("--mode", "fastest-serve")):
+    for extra in ((), ("--max-expert-codes", "1")):
         p_o = fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(mdir), str(out), "--bpw", "3.5", *extra, "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
@@ -576,10 +576,9 @@ def test_skill_md_collaborator_blueprint_and_hygiene():
         "fitq collect",
         "fitq plan",
         "fitq heal",
-        "--mode",
         "--fast-conversion",
-        "--personal-data",
-        "--text",
+        "--personalize",
+        "--calib",
         "--heal",
         "--max-expert-codes",
         "--single-node",
@@ -599,6 +598,9 @@ def test_skill_md_collaborator_blueprint_and_hygiene():
 
     forbidden = (
         r"--preset\b",
+        r"--mode\b",
+        r"--personal-data\b",
+        r"fastest-serve",
         r"starts\s*=\s*2",
         r"/[Uu]sers/[a-zA-Z0-9_.-]+/",
         r"/home/[a-zA-Z0-9_.-]+/",

@@ -143,7 +143,7 @@ def test_top_level_cli_commands_and_aliases(tmp_path: Path):
         assert rc.returncode == 0, f"alias={alias} failed: {rc.stderr}"
         plan = json.loads(rc.stdout)
         assert plan["fitq_format"] == "2.0-dev"
-        assert plan["alloc_mode"] == "lowest-error"
+        assert "alloc_mode" not in plan
         assert plan["fast_conversion"] is False
 
 
@@ -180,19 +180,22 @@ def test_fitq_probe_json_and_table_and_mps_mock(monkeypatch):
 
 
 def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path, capsys):
-    # Tiered --help vs --help-all (zero --preset anywhere!)
+    # Tiered --help vs --help-all (zero --preset, --mode, --personal-data anywhere; --calib primary, --text hidden)
+    import re
     r_def = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help"], capture_output=True, text=True)
     assert r_def.returncode == 0
-    for f in ("--bpw", "--size", "--mode", "--personal-data", "--fast-conversion", "--calib", "--gpus", "--shard-gb", "--eval", "--yes", "--help-all"):
+    for f in ("--bpw", "--size", "--personalize", "--fast-conversion", "--calib", "--gpus", "--shard-gb", "--eval", "--yes", "--help-all"):
         assert f in r_def.stdout, f"Tier 1 flag {f} missing from default --help"
-    assert "--preset" not in r_def.stdout
-    for adv_only in ("--max-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
+    for removed in ("--preset", "--mode", "--personal-data", "--text"):
+        assert not re.search(rf"{re.escape(removed)}\b", r_def.stdout), f"Removed/hidden flag {removed} appeared in default --help"
+    for adv_only in ("--max-codes", "--max-expert-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
         assert adv_only not in r_def.stdout, f"Advanced flag {adv_only} leaked into default --help"
 
     r_all = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help-all"], capture_output=True, text=True)
     assert r_all.returncode == 0
-    assert "--preset" not in r_all.stdout
-    for adv_f in ("--format", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run"):
+    for removed in ("--preset", "--mode", "--personal-data", "--text"):
+        assert not re.search(rf"{re.escape(removed)}\b", r_all.stdout), f"Removed/hidden flag {removed} appeared in --help-all"
+    for adv_f in ("--format", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--heal", "--dry-run"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
 
     mdir_small = _make_stub_dense(tmp_path / "small")
@@ -200,12 +203,12 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Default on 2.0-dev: lowest-error, 1-bwd Fisher (128x4), 2-sided H_out, starts=1, 1x beams
+    # Default on 2.0-dev: 1-bwd Fisher (128x4), 2-sided H_out, starts=1, 1x beams
     p_bal = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_bal["fitq_format"] == "2.0-dev"
-    assert p_bal["alloc_mode"] == "lowest-error"
+    assert "alloc_mode" not in p_bal
     assert p_bal["fast_conversion"] is False
     assert "preset" not in p_bal
     assert p_bal["starts"] == 1

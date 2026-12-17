@@ -1259,7 +1259,6 @@ def generate(
     max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
     smart_moe: bool = False,
-    alloc_mode: str | None = None,
     personal_sensitivity_dir: Path | str | None = None,
     expert_safe_floor: bool = False,
 ) -> dict:
@@ -1331,8 +1330,8 @@ def generate(
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
     from fitq.budget.modes import blend_personal_sens_curves, resolve_automap_mode_state
-    eff_alloc_mode, eff_max_expert_codes, eff_safe_floor, eff_scoring_mode = resolve_automap_mode_state(
-        alloc_mode, is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
+    eff_max_expert_codes, eff_safe_floor, eff_scoring_mode = resolve_automap_mode_state(
+        is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
         expert_safe_floor=expert_safe_floor, has_personal_data=(personal_sensitivity_dir is not None), error_cls=AutoMapError,
     )
     eff_solver_max_codes: int | None = (
@@ -1371,7 +1370,7 @@ def generate(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
             fmt=fmt, debias_dense=debias_dense,
         )
-        if eff_alloc_mode == "fastest-serve" and personal_sensitivity_dir is not None and Path(personal_sensitivity_dir) != Path(sensitivity_dir):
+        if (not is_moe or eff_max_expert_codes == 1) and personal_sensitivity_dir is not None and Path(personal_sensitivity_dir) != Path(sensitivity_dir):
             sens_curves = blend_personal_sens_curves(sens_curves, _load_sensitivity_costs(Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"), fmt=fmt, debias_dense=debias_dense))
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and abs(eff_depth_beta) > 1e-12:
@@ -1388,7 +1387,7 @@ def generate(
             lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
-    has_pers = (eff_alloc_mode == "personal-calibration") or (personal_sensitivity_dir is not None)
+    has_pers = personal_sensitivity_dir is not None
     pers_dir = personal_sensitivity_dir if personal_sensitivity_dir is not None else sensitivity_dir
     route_counts = _load_route_counts(pers_dir if has_pers else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
     if route_counts is None and has_pers and sensitivity_dir is not None:
@@ -1417,7 +1416,7 @@ def generate(
         and (route_counts or expert_fisher_w)
         and (
             per_expert is True
-            or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe or eff_alloc_mode == "personal-calibration"))
+            or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe or has_pers))
         )
     )
 
@@ -2023,7 +2022,6 @@ def generate(
         **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
         **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
         **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),
-        **({"alloc_mode": eff_alloc_mode} if eff_alloc_mode is not None else {}),
         **({"expert_safe_floor": True} if eff_safe_floor else {}),
         **({
             "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),

@@ -174,14 +174,14 @@ def load_expert_fisher_weights(
     """Load direct per-expert Fisher weights ``{kind: {layer_int: [float, ...]}}``.
 
     ``scoring_mode`` selects the per-expert scoring rule:
-      - ``'blended'`` (default for ``lowest-error``): floored-frequency x equal-domain per-hit Fisher
+      - ``'blended'`` (default): floored-frequency x equal-domain per-hit Fisher
         (``max(hits_norm, 0.75)^0.25 * (Fisher_per_hit_eqdom_eb)^0.5``, inner EB ``k0/D`` + outer EB
         ``k0=64``). Uses precomputed ``blended_weights`` if stored, else computes directly from
         ``by_domain`` + ``hits_by_domain``/``route_counts``; falls back to usage-weighted damping on
         legacy minimal sensitivity files without per-domain tables.
-      - ``'usage_weighted'`` (used by ``personal-calibration``): Empirical-Bayes-shrunk usage-weighted
+      - ``'usage_weighted'`` (used by ``--personalize``): Empirical-Bayes-shrunk usage-weighted
         Fisher damped by ``beta`` (default ``0.5``).
-      - ``'uniform'`` (used by ``fastest-serve``): returns ``None`` so experts stay uniform per layer.
+      - ``'uniform'`` (used by ``--max-expert-codes 1``): returns ``None`` so experts stay uniform per layer.
     """
     if sensitivity_dir is None or int(n_experts) <= 1 or scoring_mode == "uniform":
         return None

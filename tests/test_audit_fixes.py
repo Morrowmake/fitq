@@ -1397,9 +1397,11 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
 
     # --effort is accepted as a backward-compatible flag on fitq convert/quantize
     assert fq_quantize.parser().parse_args(["--model", "m", "--out", "o", "--bpw", "4.0", "--effort", "2x"]).effort == "2x"
-    assert "--mode" in fq_plan.parser().format_help()
+    import re
+    assert "--personalize" in fq_plan.parser().format_help()
     assert "--fast-conversion" in fq_plan.parser().format_help()
-    assert "--preset" not in fq_plan.parser().format_help()
+    assert not re.search(r"--mode\b", fq_plan.parser().format_help())
+    assert not re.search(r"--preset\b", fq_plan.parser().format_help())
 
     mdir = tmp_path / "tiny_q3"
     mdir.mkdir()

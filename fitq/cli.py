@@ -6,7 +6,7 @@ Usage:
     fitq convert MODEL OUT [args...]  End-to-end FITQ quantization (single or multi-GPU; alias: fitq quantize)
     fitq plan MODEL [args...]         Preview FITQ 2.0 bitrates, sizes, and estimated time (no GPU)
     fitq probe [--json]               Detect GPUs, FP64 tier, RAM, /dev/shm, disk, and fast kernels
-    fitq collect [PATHS...] [args...] Collect & clean local coding-agent sessions for personal calibration
+    fitq collect [PATHS...] [args...] Collect & clean local coding-agent sessions for --personalize
     fitq self-calib [args...]         Generate on-policy calibration text via an OpenAI-compatible API
     fitq verify DIR [args...]         Verify integrity, SHA-256, format compliance, and TP safety
     fitq heal ORIG QUANT [args...]    Zero-byte (+0 B) FP32 row-scale KL healing for FITQ 2.0 checkpoints
