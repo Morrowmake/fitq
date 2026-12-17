@@ -200,3 +200,9 @@ def iter_plan_structured_documents(
             yield from iter_hf_structured(
                 str(target), cat, explicit_cat=explicit, max_chars=eff_per_src, error_cls=error_cls,
             )
+        elif kind == "native_session":
+            from fitq.text.sessions import iter_native_session_structured_docs
+
+            yield from iter_native_session_structured_docs(
+                Path(target), cat, explicit_cat=explicit, max_chars=eff_per_src,
+            )

@@ -502,12 +502,21 @@ def _fingerprint_sources(specs: list[tuple[str | None, str]]) -> tuple[list[dict
 
     Returns ``(src_meta, plan_items)`` where each plan item is ``(kind, category, path_or_hf_spec, explicit_cat)``.
     """
+    from fitq.text import sessions as text_sessions
+
     src_meta: list[dict] = []
     plan_items: list[tuple[str, str, Path | str, bool]] = []
     for cat_override, src in specs:
         explicit = cat_override is not None
-        p = Path(src)
-        if p.is_file():
+        p = Path(src).expanduser()
+        if p.exists() and text_sessions.is_native_session_path(p):
+            cat = cat_override or "agentic"
+            base = p if p.is_dir() else p.parent
+            for nf in text_sessions.iter_hashable_files_for_native_path(p):
+                rel = str(nf.relative_to(base)) if nf.is_relative_to(base) else nf.name
+                src_meta.append({"kind": "native_session", "name": rel, "category": cat, "sha256": _sha256_file(nf)})
+            plan_items.append(("native_session", cat, p, explicit))
+        elif p.is_file():
             kind = _text_file_kind(p)
             if kind is None:
                 raise IngestError(f"{p}: unsupported text file extension {p.suffix!r} (expected .jsonl, .jsonl.gz, .txt, or .txt.gz)")
@@ -626,6 +635,13 @@ def _load_plan_documents_meta(
                 docs.append((c, txt, None, None))
         elif kind == "hf_dataset":
             docs.extend(_load_hf_dataset_meta(str(target), cat, tok, explicit_cat=explicit, max_chars=max_chars_per_source))
+        elif kind == "native_session":
+            from fitq.text.sessions import iter_native_session_structured_docs
+
+            for d in iter_native_session_structured_docs(Path(target), cat, explicit_cat=explicit, max_chars=max_chars_per_source):
+                txt = _render_structured_doc(d, tok)
+                if txt.strip():
+                    docs.append((d.category, txt, d.sub_domain, d.sub_lang))
     if not docs:
         raise IngestError("calibration text sources contained 0 non-empty documents")
     return docs

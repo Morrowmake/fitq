@@ -263,10 +263,16 @@ def hash_personal_data_source(
     *,
     error_cls: type[Exception] = ValueError,
 ) -> tuple[str, bool]:
-    """Validate ``--personal-data`` path and return ``(content_sha256, is_prebuilt_calib_dir)``."""
-    from fitq.text import ingest as text_ingest
+    """Validate ``--personal-data`` path and return ``(content_sha256, is_prebuilt_calib_dir)``.
 
-    p = Path(path)
+    Supports prebuilt ``tokens.pt`` + ``manifest.json`` directories, standard ``.jsonl``/``.txt``
+    files or directories, and native coding-agent session files/directories (Claude, Codex,
+    Antigravity, Pi, OhMyPi, OpenCode).
+    """
+    from fitq.text import ingest as text_ingest
+    from fitq.text import sessions as text_sessions
+
+    p = Path(path).expanduser()
     if not p.exists():
         raise error_cls(f"--personal-data {path}: file or directory not found")
 
@@ -279,11 +285,26 @@ def hash_personal_data_source(
             _hash_file_into(h, fp)
         return h.hexdigest(), True
 
+    if text_sessions.is_native_session_path(p):
+        native_files = text_sessions.iter_hashable_files_for_native_path(p)
+        if not native_files:
+            raise error_cls(f"--personal-data {p}: native session path contains no readable session files")
+        h.update(b"native_sessions\0")
+        base = p if p.is_dir() else p.parent
+        for fp in native_files:
+            try:
+                rel = str(fp.relative_to(base))
+            except ValueError:
+                rel = fp.name
+            h.update(rel.encode("utf-8") + b"\0")
+            _hash_file_into(h, fp)
+        return h.hexdigest(), False
+
     if p.is_file():
         if text_ingest._text_file_kind(p) is None:
             raise error_cls(
                 f"--personal-data {p}: unsupported file extension {p.suffix!r} "
-                "(expected .jsonl, .jsonl.gz, .txt, or .txt.gz)"
+                "(expected .jsonl, .jsonl.gz, .txt, .txt.gz, or a native coding-agent session file)"
             )
         h.update(b"file\0" + p.name.encode("utf-8") + b"\0")
         _hash_file_into(h, p)
@@ -293,8 +314,8 @@ def hash_personal_data_source(
         files = sorted(f for f in p.rglob("*") if f.is_file() and text_ingest._text_file_kind(f) is not None)
         if not files:
             raise error_cls(
-                f"--personal-data {p}: directory contains no .jsonl/.jsonl.gz or .txt/.txt.gz files "
-                "(or a prebuilt tokens.pt + manifest.json calibration directory)"
+                f"--personal-data {p}: directory contains no .jsonl/.jsonl.gz, .txt/.txt.gz, "
+                "native coding-agent session files, or prebuilt tokens.pt + manifest.json calibration directory"
             )
         h.update(b"dir\0")
         for fp in files:
@@ -304,6 +325,9 @@ def hash_personal_data_source(
         return h.hexdigest(), False
 
     raise error_cls(f"--personal-data {path}: expected a file or directory")
+
+
+validate_personal_data_path = hash_personal_data_source
 
 
 def build_personal_calibration_stages(

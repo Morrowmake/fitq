@@ -1,0 +1,1204 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Torture-test suite for ``fitq collect``, 6 native coding-agent parsers, hygiene/redaction, and ``--personal-data`` auto-detect."""
+from __future__ import annotations
+
+import gzip
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import time
+from typing import Any
+
+import pytest
+
+from fitq import cli as fq_cli
+from fitq import quantize as fq_quantize
+from fitq.budget import modes as fq_modes
+from fitq.text import collect_cli, ingest as fq_ingest, sessions as fq_sessions
+from fitq.text.session_hygiene import (
+    IMAGE_OMITTED_TOKEN,
+    REDACTED_TOKEN,
+    canonicalize_tool_arguments,
+    dedup_and_cap_system_prompt,
+    redact_secrets,
+    repair_tool_turn_sequence,
+    trim_tool_result,
+)
+
+# Synthetic planted secrets (obviously fake, matching real credential shapes)
+PLANTED_SECRETS = {
+    "openai_sk": "sk-proj-TestKey9876543210abcdefghijklmnop",
+    "anthropic_sk": "sk-ant-api03-FakeSecretValue1234567890abcd",
+    "gh_pat": "ghp_1234567890abcdefghijklmnopqrstuvwxyz",
+    "gh_oauth": "gho_ZYXWVUTSRQPONMLKJIHGFEDCBA0987654321",
+    "aws_key": "AKIAIOSFODNN7EXAMPLE",
+    "google_key": "AIzaSyD-FakeTestKey1234567890abcdefghij",
+    "slack_bot": "xoxb-123456789012-1234567890123-FakeSlackTokenXYZ",
+    "bearer_val": "eyFakeBearerSecretToken9876543210abcdef",
+    "jwt": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkRldiJ9.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+    "pem_body": "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtestFakeKey",
+    "env_pw": "SuperSecretProdPass9911!",
+    "env_api": "my_live_vendor_secret_key_778899",
+}
+
+FAKE_B64_PNG = "data:image/png;base64," + ("iVBORw0KGgoAAAANSUhEUgAA" * 8)
+
+
+def _write_jsonl(path: Path, rows: list[dict[str, Any]], *, trailing_corrupt: str | None = None) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [json.dumps(r, ensure_ascii=False) for r in rows]
+    if trailing_corrupt is not None:
+        lines.append(trailing_corrupt)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+# ---------------------------------------------------------------------------
+# Fixture Builders for All 6 Harnesses
+# ---------------------------------------------------------------------------
+def build_claude_fixture(home: Path) -> tuple[Path, Path, Path]:
+    """Create Claude Code main session (with branches, compaction, MCP, Skill, Ctrl-C, secrets, corrupt tail),
+    a subagent session, and a Claude Desktop conversations.json export."""
+    proj = home / ".claude" / "projects" / "-workspace-demo"
+    main_file = proj / "session_main.jsonl"
+    rows: list[dict[str, Any]] = [
+        {
+            "type": "api-request-shape",
+            "shape": {
+                "system": [{"type": "text", "text": "You are a coding assistant in /workspace/demo."}],
+                "tools": [
+                    {
+                        "name": "mcp__db__query",
+                        "description": f"Run SQL query (do not leak {PLANTED_SECRETS['openai_sk']})",
+                        "input_schema": {"type": "object", "properties": {"sql": {"type": "string"}}, "required": ["sql"]},
+                    },
+                    {
+                        "name": "mcp__browser__click",
+                        "description": "Click DOM selector",
+                        "input_schema": {"type": "object", "properties": {"selector": {"type": "string"}}},
+                    },
+                    {
+                        "name": "Skill",
+                        "description": "Invoke custom skill",
+                        "input_schema": {"type": "object", "properties": {"skill": {"type": "string"}, "args": {"type": "string"}}},
+                    },
+                ],
+            },
+        },
+        # Root user turn with Claude Code slash command & SKILL.md injection + base64 image
+        {
+            "type": "user",
+            "uuid": "u1",
+            "parentUuid": None,
+            "sessionId": "ses_claude_1",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": (
+                            "<command-name>/deploy-check</command-name>\n"
+                            "<command-args>--env staging</command-args>\n"
+                            "SKILL.md: Always inspect DB rows and UI button before deploy. "
+                            f"Token note: {PLANTED_SECRETS['gh_pat']}"
+                        ),
+                    },
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA" * 32}},
+                ],
+            },
+        },
+        # Dead abandoned branch off u1 (MUST be excluded by parentUuid resolution!)
+        {
+            "type": "assistant",
+            "uuid": "a_dead",
+            "parentUuid": "u1",
+            "message": {
+                "id": "msg_dead",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "DEAD_BRANCH_MARKER_SHOULD_NOT_APPEAR"}],
+            },
+        },
+        # Sidechain row inside main file (MUST be excluded from main file!)
+        {
+            "type": "assistant",
+            "uuid": "a_side",
+            "parentUuid": "u1",
+            "isSidechain": True,
+            "message": {
+                "id": "msg_side",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "SIDECHAIN_IN_MAIN_SHOULD_NOT_APPEAR"}],
+            },
+        },
+        # Active branch streaming chunks sharing msg_1: thinking + text + 2 parallel MCP tool_use calls
+        {
+            "type": "assistant",
+            "uuid": "a1_chunk1",
+            "parentUuid": "u1",
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "SECRET_HIDDEN_THOUGHT_CLAUDE"},
+                    {"type": "text", "text": "Checking staging database and UI button in parallel."},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "a1_chunk2",
+            "parentUuid": "a1_chunk1",
+            "message": {
+                "id": "msg_1",
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_db_1",
+                        "name": "mcp__db__query",
+                        "input": {
+                            "sql": "SELECT count(*) FROM deployments WHERE env='staging'",
+                            "api_key": PLANTED_SECRETS["anthropic_sk"],
+                        },
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "toolu_ui_2",
+                        "name": "mcp__browser__click",
+                        "input": {"selector": "#deploy-status-btn"},
+                    },
+                ],
+            },
+        },
+        # Parallel tool_results + oversized 200 KB stdout on first tool
+        {
+            "type": "user",
+            "uuid": "u2",
+            "parentUuid": "a1_chunk2",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_db_1",
+                        "content": "HEADER_START\n" + ("row_ok_padding_0123456789\n" * 8000) + "\nTAIL_SUMMARY_COUNT=42",
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_ui_2",
+                        "content": [
+                            {"type": "text", "text": f"Clicked OK. Header: Bearer {PLANTED_SECRETS['bearer_val']}"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "BBBB" * 32}},
+                        ],
+                    },
+                ],
+            },
+        },
+        # Assistant invokes Skill tool + Ctrl-C interrupted dangling tool call!
+        {
+            "type": "assistant",
+            "uuid": "a2",
+            "parentUuid": "u2",
+            "message": {
+                "id": "msg_2",
+                "role": "assistant",
+                "content": [
+                    {"type": "text", "text": "Invoking custom skill and health check."},
+                    {"type": "tool_use", "id": "toolu_skill_3", "name": "Skill", "input": {"skill": "deploy-check", "args": "staging"}},
+                    {"type": "tool_use", "id": "toolu_ctrlc_orphan", "name": "mcp__db__query", "input": {"sql": "SELECT 1"}},
+                ],
+            },
+        },
+        # Only toolu_skill_3 answered; toolu_ctrlc_orphan was Ctrl-C interrupted + stray unknown tool_result!
+        {
+            "type": "user",
+            "uuid": "u3",
+            "parentUuid": "a2",
+            "message": {
+                "role": "user",
+                "content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_skill_3", "content": "Skill deploy-check passed all checks."},
+                    {"type": "tool_result", "tool_use_id": "toolu_stray_unknown", "content": "Stray orphaned tool result"},
+                ],
+            },
+        },
+        {
+            "type": "assistant",
+            "uuid": "a3",
+            "parentUuid": "u3",
+            "message": {
+                "id": "msg_3",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Staging check succeeded with 42 deployments."}],
+            },
+        },
+        # Compact boundary splitting into segment 2
+        {
+            "type": "system",
+            "subtype": "compact_boundary",
+            "uuid": "cb1",
+            "parentUuid": "a3",
+            "content": "Conversation compacted",
+        },
+        {
+            "type": "user",
+            "uuid": "u4",
+            "parentUuid": "cb1",
+            "message": {"role": "user", "content": "Continue with post-compaction smoke test."},
+        },
+        {
+            "type": "assistant",
+            "uuid": "a4",
+            "parentUuid": "u4",
+            "message": {
+                "id": "msg_4",
+                "role": "assistant",
+                "content": [{"type": "text", "text": "Post-compaction smoke test is green."}],
+            },
+        },
+    ]
+    _write_jsonl(main_file, rows, trailing_corrupt='{"type":"assistant","uuid":"trunc_line')
+
+    # Subagent file inside subagents/
+    sub_file = proj / "subagents" / "agent_sub1.jsonl"
+    _write_jsonl(
+        sub_file,
+        [
+            {
+                "type": "user",
+                "uuid": "su1",
+                "parentUuid": None,
+                "isSidechain": True,
+                "message": {"role": "user", "content": "Subagent: verify schema migration."},
+            },
+            {
+                "type": "assistant",
+                "uuid": "sa1",
+                "parentUuid": "su1",
+                "isSidechain": True,
+                "message": {
+                    "id": "smsg_1",
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "Subagent verified schema migration cleanly."}],
+                },
+            },
+        ],
+    )
+
+    # Claude Desktop / Claude.ai conversations.json export
+    export_file = home / "claude_exports" / "conversations.json"
+    export_file.parent.mkdir(parents=True, exist_ok=True)
+    export_file.write_text(
+        json.dumps(
+            [
+                {
+                    "uuid": "conv-desktop-1",
+                    "name": "Desktop MCP Debug",
+                    "chat_messages": [
+                        {
+                            "sender": "human",
+                            "text": f"Check cluster status. AWS={PLANTED_SECRETS['aws_key']}",
+                        },
+                        {
+                            "sender": "assistant",
+                            "content": [
+                                {"type": "thinking", "thinking": "HIDDEN_DESKTOP_THINK"},
+                                {"type": "text", "text": "Querying cluster via MCP."},
+                                {
+                                    "type": "tool_use",
+                                    "id": "dt_1",
+                                    "name": "mcp__cluster__status",
+                                    "input": {"namespace": "prod"},
+                                },
+                                {
+                                    "type": "tool_result",
+                                    "tool_use_id": "dt_1",
+                                    "content": "All 6 pods healthy.",
+                                },
+                            ],
+                        },
+                        {
+                            "sender": "assistant",
+                            "text": "Cluster is healthy with 6 pods running.",
+                        },
+                    ],
+                }
+            ],
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    return main_file, sub_file, export_file
+
+
+def build_codex_fixture(home: Path) -> tuple[Path, Path]:
+    """Create Codex CLI rollout JSONL (with freeform apply_patch, MCP call, reasoning, secrets)
+    plus Codex Desktop app session JSONL."""
+    cli_file = home / ".codex" / "sessions" / "2026" / "12" / "rollout-001.jsonl"
+    patch_diff = (
+        "*** Begin Patch\n"
+        "*** Update File: app.py\n"
+        "@@ -1,2 +1,3 @@\n"
+        " def greet():\n"
+        "-    return 'hi'\n"
+        f"+    # key={PLANTED_SECRETS['google_key']}\n"
+        "+    return 'hello'\n"
+        "*** End Patch\n"
+    )
+    rows = [
+        {"type": "session_meta", "payload": {"base_instructions": {"text": "Codex base system instructions."}}},
+        {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Use apply_patch for edits."}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Patch app.py and inspect DB. {FAKE_B64_PNG}"}]}},
+        {"type": "event_msg", "payload": {"type": "user_message", "message": "DUPLICATE_EVENT_MSG_SHOULD_NOT_REPEAT"}},
+        {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "HIDDEN_CODEX_REASONING"}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Applying patch and running MCP lookup."}]}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "cx_patch_1", "name": "apply_patch", "input": patch_diff}},
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "cx_mcp_2", "name": "mcp__db__query", "arguments": json.dumps({"sql": "SELECT version()", "jwt": PLANTED_SECRETS["jwt"]})}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "cx_patch_1", "output": "Success. Updated app.py"}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "cx_mcp_2", "output": "PostgreSQL 16.4"}},
+        # Ctrl-C dangling call at EOF
+        {"type": "response_item", "payload": {"type": "function_call", "call_id": "cx_orphan_eof", "name": "shell", "arguments": '{"cmd": "sleep 999"}'}},
+    ]
+    _write_jsonl(cli_file, rows)
+
+    desktop_file = home / "Library" / "Application Support" / "Codex" / "sessions" / "desktop-rollout.jsonl"
+    _write_jsonl(
+        desktop_file,
+        [
+            {"type": "session_meta", "payload": {"base_instructions": "Codex desktop instructions."}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "Summarize test failures."}},
+            {"type": "event_msg", "payload": {"type": "agent_reasoning", "text": "HIDDEN_EVENT_REASONING"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "All 12 unit tests pass after retry."}},
+        ],
+    )
+    return cli_file, desktop_file
+
+
+def build_antigravity_fixture(home: Path) -> tuple[Path, Path]:
+    """Create Antigravity transcript_full.jsonl + sibling transcript.jsonl to test deduplication,
+    SYSTEM/CHECKPOINT/thinking skipping, parallel tool_calls matching, and orphan repair."""
+    logs_dir = home / ".gemini" / "antigravity" / "brain" / "conv-sample-001" / ".system_generated" / "logs"
+    full_file = logs_dir / "transcript_full.jsonl"
+    compact_file = logs_dir / "transcript.jsonl"
+
+    pem_key = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        f"{PLANTED_SECRETS['pem_body']}\n"
+        "-----END PRIVATE KEY-----"
+    )
+    rows = [
+        {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": "INTERNAL_SYSTEM_BOOT_SKIP"},
+        {"step_index": 1, "source": "SYSTEM_SDK", "type": "SYSTEM_MESSAGE", "content": "INTERNAL_SDK_SKIP"},
+        {"step_index": 2, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"Check service metrics and run tests. Key:\n{pem_key}"},
+        {
+            "step_index": 3,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "HIDDEN_ANTIGRAVITY_THINKING",
+            "content": "Fetching metrics via custom MCP tool and running pytest.",
+            "tool_calls": [
+                {"name": "mcp__metrics__fetch", "args": {"service": "api", "window": "5m"}},
+                {"name": "run_command", "args": {"CommandLine": "pytest -q", "WaitMsBeforeAsync": 5000}},
+            ],
+        },
+        {"step_index": 4, "source": "MODEL", "type": "GENERIC", "status": "DONE", "content": '{"p99_ms": 14.2, "errors": 0}'},
+        {"step_index": 5, "source": "MODEL", "type": "GENERIC", "status": "DONE", "exit_code": 0, "content": "18 passed in 0.42s"},
+        {"step_index": 6, "source": "SYSTEM", "type": "CHECKPOINT", "content": "CHECKPOINT_SHOULD_SKIP"},
+        {"step_index": 7, "source": "SYSTEM", "type": "ERROR_MESSAGE", "content": "TRANSIENT_ERROR_SKIP"},
+        # Interrupted tool call with no following GENERIC output
+        {
+            "step_index": 8,
+            "source": "MODEL",
+            "type": "PLANNER_RESPONSE",
+            "thinking": "HIDDEN_SECOND_THINKING",
+            "content": "Metrics p99=14.2ms and all 18 tests passed.",
+            "tool_calls": [
+                {"name": "mcp__metrics__export", "args": {"format": "csv"}},
+            ],
+        },
+    ]
+    _write_jsonl(full_file, rows)
+    # Companion compact transcript in the same directory MUST NOT be double-counted
+    _write_jsonl(
+        compact_file,
+        [
+            {"step_index": 0, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": "COMPACT_DUPLICATE_MARKER"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": "COMPACT_DUPLICATE_REPLY"},
+        ],
+    )
+    return full_file, compact_file
+
+
+def build_pi_and_omp_fixtures(home: Path) -> tuple[Path, Path]:
+    """Create tree-structured Pi and OhMyPi sessions with branches, compaction, MCP tools, and skills."""
+    pi_file = home / ".pi" / "agent" / "sessions" / "proj" / "pi_tree.jsonl"
+    pi_rows = [
+        {"type": "session", "version": 3, "id": "pi_ses_1", "cwd": "/workspace/demo"},
+        {"type": "message", "id": "p1", "parentId": None, "message": {"role": "user", "content": [{"type": "text", "text": "Inspect git history via custom MCP tool."}]}},
+        # Dead abandoned branch off p1
+        {"type": "message", "id": "p_dead", "parentId": "p1", "message": {"role": "assistant", "content": [{"type": "text", "text": "PI_DEAD_BRANCH_IGNORE"}]}},
+        # Active branch
+        {
+            "type": "message",
+            "id": "p2",
+            "parentId": "p1",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "thinking", "thinking": "PI_HIDDEN_THINK"},
+                    {"type": "text", "text": "Running mcp__git__blame on core.py."},
+                    {"type": "toolCall", "id": "pi_tc_1", "name": "mcp__git__blame", "arguments": {"path": "core.py", "token": PLANTED_SECRETS["slack_bot"]}},
+                ],
+            },
+        },
+        {
+            "type": "message",
+            "id": "p3",
+            "parentId": "p2",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "pi_tc_1",
+                "toolName": "mcp__git__blame",
+                "content": [
+                    {"type": "text", "text": f"line 12: commit abc123 DATABASE_PASSWORD={PLANTED_SECRETS['env_pw']}"},
+                    {"type": "image", "data": "CCCC" * 24, "mimeType": "image/png"},
+                ],
+            },
+        },
+        {"type": "message", "id": "p4", "parentId": "p3", "message": {"role": "assistant", "content": [{"type": "text", "text": "Found regression in commit abc123."}]}},
+        # Compaction boundary splitting into segment 2
+        {"type": "compaction", "id": "pc1", "parentId": "p4", "summary": "Compacted git blame investigation"},
+        {"type": "message", "id": "p5", "parentId": "pc1", "message": {"role": "user", "content": "Write the minimal fix."}},
+        {"type": "message", "id": "p6", "parentId": "p5", "message": {"role": "assistant", "content": [{"type": "text", "text": "Applied guard check in core.py."}]}},
+    ]
+    _write_jsonl(pi_file, pi_rows)
+
+    omp_file = home / ".omp" / "agent" / "sessions" / "proj" / "omp_session.jsonl"
+    omp_rows = [
+        {"type": "session", "version": 3, "id": "omp_ses_1", "cwd": "/workspace/demo"},
+        {"type": "custom", "customType": "committed-head", "id": "h0", "parentId": None, "data": {"systemPrompt": ["OMP system prompt.", "Custom skill guidelines."]}},
+        {"type": "message", "id": "o1", "parentId": "h0", "message": {"role": "user", "content": "Run custom lint skill."}},
+        {
+            "type": "message",
+            "id": "o2",
+            "parentId": "o1",
+            "message": {
+                "role": "assistant",
+                "content": [
+                    {"type": "toolCall", "id": "omp_tc_1", "name": "Skill", "arguments": {"name": "strict-lint"}},
+                ],
+            },
+        },
+        {"type": "message", "id": "o3", "parentId": "o2", "message": {"role": "toolResult", "toolCallId": "omp_tc_1", "toolName": "Skill", "content": [{"type": "text", "text": "0 lint warnings."}]}},
+        {"type": "message", "id": "o4", "parentId": "o3", "message": {"role": "assistant", "content": [{"type": "text", "text": "<think>INTERNAL_INLINE_THINK</think>Strict lint passed with 0 warnings."}]}},
+    ]
+    _write_jsonl(omp_file, omp_rows)
+    return pi_file, omp_file
+
+
+def build_opencode_fixtures(home: Path) -> tuple[Path, Path, Path]:
+    """Create OpenCode storage/ dir, read-only opencode.db SQLite, and exported JSON."""
+    storage = home / ".local" / "share" / "opencode" / "storage"
+    (storage / "session" / "proj1").mkdir(parents=True, exist_ok=True)
+    (storage / "session" / "proj1" / "ses_oc1.json").write_text(json.dumps({"id": "ses_oc1", "title": "K8s check"}), encoding="utf-8")
+
+    m_dir = storage / "message" / "ses_oc1"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    (m_dir / "msg_01.json").write_text(json.dumps({"id": "msg_01", "sessionID": "ses_oc1", "role": "user", "time": {"created": 1000}}), encoding="utf-8")
+    (m_dir / "msg_02.json").write_text(json.dumps({"id": "msg_02", "sessionID": "ses_oc1", "role": "assistant", "time": {"created": 1001}}), encoding="utf-8")
+
+    p1_dir = storage / "part" / "msg_01"
+    p1_dir.mkdir(parents=True, exist_ok=True)
+    (p1_dir / "prt_01.json").write_text(json.dumps({"id": "prt_01", "type": "text", "text": f"Check pods. STRIPE_API_KEY=\"{PLANTED_SECRETS['env_api']}\""}), encoding="utf-8")
+    (p1_dir / "prt_02.json").write_text(json.dumps({"id": "prt_02", "type": "file", "mime": "image/png", "url": FAKE_B64_PNG}), encoding="utf-8")
+
+    p2_dir = storage / "part" / "msg_02"
+    p2_dir.mkdir(parents=True, exist_ok=True)
+    (p2_dir / "prt_01.json").write_text(json.dumps({"id": "prt_01", "type": "reasoning", "text": "OPENCODE_HIDDEN_REASONING"}), encoding="utf-8")
+    (p2_dir / "prt_02.json").write_text(json.dumps({"id": "prt_02", "type": "text", "text": "Listing pods via MCP."}), encoding="utf-8")
+    (p2_dir / "prt_03.json").write_text(
+        json.dumps({
+            "id": "prt_03",
+            "type": "tool",
+            "tool": "mcp__k8s__pods",
+            "callID": "oc_call_1",
+            "state": {"status": "completed", "input": {"ns": "default"}, "output": "api-0 Running\nworker-0 Running"},
+        }),
+        encoding="utf-8",
+    )
+    # Interrupted running tool call (MUST be repaired!)
+    (p2_dir / "prt_04.json").write_text(
+        json.dumps({
+            "id": "prt_04",
+            "type": "tool",
+            "tool": "mcp__k8s__logs",
+            "callID": "oc_call_interrupted",
+            "state": {"status": "running", "input": {"pod": "api-0"}},
+        }),
+        encoding="utf-8",
+    )
+
+    # SQLite DB fixture
+    db_path = home / ".local" / "share" / "opencode" / "opencode.db"
+    conn = sqlite3.connect(str(db_path))
+    try:
+        conn.execute("CREATE TABLE session (id TEXT PRIMARY KEY, time_created INTEGER, data TEXT)")
+        conn.execute("CREATE TABLE message (id TEXT PRIMARY KEY, session_id TEXT, time_created INTEGER, data TEXT)")
+        conn.execute("CREATE TABLE part (id TEXT PRIMARY KEY, message_id TEXT, time_created INTEGER, data TEXT)")
+        conn.execute("INSERT INTO session VALUES (?, ?, ?)", ("ses_db1", 2000, json.dumps({"id": "ses_db1"})))
+        conn.execute("INSERT INTO message VALUES (?, ?, ?, ?)", ("m_db1", "ses_db1", 2001, json.dumps({"id": "m_db1", "role": "user"})))
+        conn.execute("INSERT INTO message VALUES (?, ?, ?, ?)", ("m_db2", "ses_db1", 2002, json.dumps({"id": "m_db2", "role": "assistant"})))
+        conn.execute("INSERT INTO part VALUES (?, ?, ?, ?)", ("p_db1", "m_db1", 2001, json.dumps({"type": "text", "text": "Query Redis cache."})))
+        conn.execute(
+            "INSERT INTO part VALUES (?, ?, ?, ?)",
+            (
+                "p_db2",
+                "m_db2",
+                2002,
+                json.dumps({
+                    "type": "tool",
+                    "tool": "mcp__redis__info",
+                    "callID": "db_call_1",
+                    "state": {"status": "completed", "input": {"section": "memory"}, "output": "used_memory_human:12M"},
+                }),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    # Exported JSON fixture
+    exp_path = home / "opencode_export.json"
+    exp_path.write_text(
+        json.dumps({
+            "info": {"id": "ses_exp1"},
+            "messages": [
+                {"info": {"id": "me1", "role": "user"}, "parts": [{"type": "text", "text": "Check disk usage."}]},
+                {
+                    "info": {"id": "me2", "role": "assistant"},
+                    "parts": [
+                        {"type": "text", "text": "Disk usage is 41%."},
+                    ],
+                },
+            ],
+        }),
+        encoding="utf-8",
+    )
+    return storage, db_path, exp_path
+
+
+# ---------------------------------------------------------------------------
+# 1. Hygiene & Secret Redaction Unit Torture Tests
+# ---------------------------------------------------------------------------
+def test_secret_redaction_and_json_validity():
+    sample = "\n".join([
+        f"openai={PLANTED_SECRETS['openai_sk']}",
+        f"anthropic={PLANTED_SECRETS['anthropic_sk']}",
+        f"ghp={PLANTED_SECRETS['gh_pat']} gho={PLANTED_SECRETS['gh_oauth']}",
+        f"aws={PLANTED_SECRETS['aws_key']} google={PLANTED_SECRETS['google_key']}",
+        f"slack={PLANTED_SECRETS['slack_bot']}",
+        f"Authorization: Bearer {PLANTED_SECRETS['bearer_val']}",
+        f"jwt={PLANTED_SECRETS['jwt']}",
+        f"-----BEGIN RSA PRIVATE KEY-----\n{PLANTED_SECRETS['pem_body']}\n-----END RSA PRIVATE KEY-----",
+        f"DATABASE_PASSWORD={PLANTED_SECRETS['env_pw']}",
+        f'STRIPE_API_KEY="{PLANTED_SECRETS["env_api"]}"',
+    ])
+    redacted, count = redact_secrets(sample)
+    assert count >= 11
+    for name, secret in PLANTED_SECRETS.items():
+        assert secret not in redacted, f"secret {name} leaked after redaction!"
+    assert redacted.count(REDACTED_TOKEN) >= 11
+
+    # Freeform Codex apply_patch & nested JSON tool args MUST stay 100% valid JSON dicts after redaction!
+    freeform_args = f"*** Begin Patch\n+TOKEN={PLANTED_SECRETS['gh_pat']}\n+Bearer {PLANTED_SECRETS['bearer_val']}\n*** End Patch"
+    args_json, c_red, _ = canonicalize_tool_arguments(freeform_args, redact=True)
+    parsed = json.loads(args_json)
+    assert isinstance(parsed, dict) and "input" in parsed
+    assert c_red >= 2
+    assert PLANTED_SECRETS["gh_pat"] not in args_json
+    assert PLANTED_SECRETS["bearer_val"] not in args_json
+
+    nested = {"query": "SELECT 1", "headers": {"Authorization": f"Bearer {PLANTED_SECRETS['bearer_val']}"}, "password": "plain_password_value"}
+    args_json2, c_red2, _ = canonicalize_tool_arguments(json.dumps(nested), redact=True)
+    parsed2 = json.loads(args_json2)
+    assert isinstance(parsed2, dict)
+    assert c_red2 >= 2
+    assert parsed2["password"] == REDACTED_TOKEN
+    assert PLANTED_SECRETS["bearer_val"] not in args_json2
+
+
+def test_tool_trim_orphan_repair_and_system_dedup():
+    # Oversized 200 KB tool stdout -> head+tail trim
+    huge = "HEAD_MARKER\n" + ("x" * 200_000) + "\nTAIL_ERROR_SUMMARY"
+    trimmed, was_trunc = trim_tool_result(huge, max_chars=4096)
+    assert was_trunc is True
+    assert len(trimmed) <= 4096
+    assert "HEAD_MARKER" in trimmed
+    assert "TAIL_ERROR_SUMMARY" in trimmed
+    assert "truncated" in trimmed
+
+    # Interrupted parallel calls + stray tool result + fully unanswered empty assistant turn
+    dirty = [
+        {"role": "user", "content": "Run two tools"},
+        {
+            "role": "assistant",
+            "content": "Calling two tools",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "mcp__a__ok", "arguments": "{}"}},
+                {"id": "c2", "type": "function", "function": {"name": "mcp__a__ctrlc", "arguments": "{}"}},
+            ],
+        },
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"},
+        {"role": "tool", "tool_call_id": "stray_99", "content": "orphan"},
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {"id": "c3", "type": "function", "function": {"name": "mcp__a__eof", "arguments": "{}"}},
+            ],
+        },
+    ]
+    repaired, n_rep = repair_tool_turn_sequence(dirty)
+    assert n_rep == 3  # c2 dropped, stray_99 dropped, c3 empty assistant removed
+    assts = [m for m in repaired if m["role"] == "assistant"]
+    tools = [m for m in repaired if m["role"] == "tool"]
+    assert len(assts) == 1
+    assert [tc["id"] for tc in assts[0]["tool_calls"]] == ["c1"]
+    assert [t["tool_call_id"] for t in tools] == ["c1"]
+
+    # Smart system prompt deduplication across sessions preserves unique skill/repo instructions
+    boilerplate = ("Standard global assistant boilerplate guidelines. " * 20).strip()
+    seen: dict[str, int] = {}
+    s1 = dedup_and_cap_system_prompt(f"{boilerplate}\n\nRepo Alpha SKILL.md: run cargo test.", seen, max_chars=4096)
+    s2 = dedup_and_cap_system_prompt(f"{boilerplate}\n\nRepo Beta SKILL.md: run zig build test.", seen, max_chars=4096)
+    assert "Standard global assistant boilerplate" in s1
+    assert "Repo Alpha SKILL.md" in s1
+    assert "Standard global assistant boilerplate" not in s2
+    assert "Repo Beta SKILL.md" in s2
+
+
+# ---------------------------------------------------------------------------
+# 2. All 6 Native Harness Parsers + Generic Fallback End-to-End Torture
+# ---------------------------------------------------------------------------
+def test_all_six_harnesses_and_generic_fallback(tmp_path: Path):
+    home = tmp_path / "home"
+    claude_main, claude_sub, claude_export = build_claude_fixture(home)
+    codex_cli, codex_desktop = build_codex_fixture(home)
+    ag_full, _ag_compact = build_antigravity_fixture(home)
+    pi_file, omp_file = build_pi_and_omp_fixtures(home)
+    oc_storage, oc_db, oc_export = build_opencode_fixtures(home)
+
+    # Generic OpenAI + ShareGPT JSONL fallback
+    generic_file = tmp_path / "generic_chats.jsonl"
+    _write_jsonl(
+        generic_file,
+        [
+            {
+                "messages": [
+                    {"role": "user", "content": "Hello"},
+                    {"role": "assistant", "content": "<think>SECRET_GENERIC_THINK</think>World"},
+                ]
+            },
+            {
+                "conversations": [
+                    {"from": "human", "value": "Check health"},
+                    {"from": "gpt", "value": "Healthy"},
+                ]
+            },
+        ],
+    )
+
+    # Auto-discovery across all 6 harnesses + explicit export & generic files
+    res = fq_sessions.collect_sessions(
+        sources=list(fq_sessions.HARNESS_NAMES),
+        paths=[claude_export, oc_export, generic_file],
+        home_dir=home,
+        redact=True,
+        max_tool_chars=4096,
+    )
+    st = res.stats
+
+    # Every one of the 6 harnesses + generic must be represented
+    assert {"claude", "codex", "antigravity", "pi", "omp", "opencode", "generic"}.issubset(set(st.files_by_harness.keys()))
+    assert st.corrupt_lines == 1
+    assert st.repaired_turns >= 4
+    assert st.secrets_redacted >= 8
+    assert st.truncated_tool_results >= 1
+    assert st.omitted_images >= 4
+
+    # Custom MCP tools, Skill tool, apply_patch, Antigravity tools MUST all survive with zero whitelisting!
+    for expected_tool in (
+        "mcp__db__query",
+        "mcp__browser__click",
+        "mcp__cluster__status",
+        "mcp__metrics__fetch",
+        "mcp__git__blame",
+        "mcp__k8s__pods",
+        "mcp__redis__info",
+        "Skill",
+        "apply_patch",
+        "run_command",
+    ):
+        assert expected_tool in st.tool_counts, f"expected tool {expected_tool!r} missing from {st.tool_counts}"
+
+    # Verify global invariants across EVERY emitted session
+    all_text = json.dumps([s.to_jsonl_record() for s in res.sessions], ensure_ascii=False)
+    # 1. Zero leaked planted secrets
+    for name, secret in PLANTED_SECRETS.items():
+        assert secret not in all_text, f"secret {name} leaked into collected output!"
+    # 2. Zero foreign hidden thinking, dead branches, sidechain leaks, or duplicate compact transcript
+    for forbidden in (
+        "SECRET_HIDDEN_THOUGHT_CLAUDE",
+        "HIDDEN_DESKTOP_THINK",
+        "HIDDEN_CODEX_REASONING",
+        "HIDDEN_EVENT_REASONING",
+        "HIDDEN_ANTIGRAVITY_THINKING",
+        "HIDDEN_SECOND_THINKING",
+        "PI_HIDDEN_THINK",
+        "INTERNAL_INLINE_THINK",
+        "OPENCODE_HIDDEN_REASONING",
+        "SECRET_GENERIC_THINK",
+        "DEAD_BRANCH_MARKER_SHOULD_NOT_APPEAR",
+        "SIDECHAIN_IN_MAIN_SHOULD_NOT_APPEAR",
+        "PI_DEAD_BRANCH_IGNORE",
+        "DUPLICATE_EVENT_MSG_SHOULD_NOT_REPEAT",
+        "INTERNAL_SYSTEM_BOOT_SKIP",
+        "CHECKPOINT_SHOULD_SKIP",
+        "COMPACT_DUPLICATE_MARKER",
+        "data:image/png;base64,",
+    ):
+        assert forbidden not in all_text, f"forbidden artifact {forbidden!r} leaked!"
+
+    # 3. Slash command + SKILL.md + subagent + compaction segments preserved!
+    assert "<command-name>/deploy-check</command-name>" in all_text
+    assert "SKILL.md:" in all_text
+    assert "Subagent verified schema migration cleanly." in all_text
+    assert "Post-compaction smoke test is green." in all_text
+    assert "Applied guard check in core.py." in all_text
+    assert IMAGE_OMITTED_TOKEN in all_text
+
+    # 4. Every tool_call has valid JSON dict arguments AND exact matching tool responses!
+    for seg in res.sessions:
+        msgs = seg.messages
+        idx = 0
+        while idx < len(msgs):
+            m = msgs[idx]
+            if m["role"] == "assistant" and m.get("tool_calls"):
+                expected_ids = []
+                for tc in m["tool_calls"]:
+                    args_obj = json.loads(tc["function"]["arguments"])
+                    assert isinstance(args_obj, dict), f"non-dict tool args in {seg.source}: {tc}"
+                    expected_ids.append(tc["id"])
+                got_ids = []
+                j = idx + 1
+                while j < len(msgs) and msgs[j]["role"] == "tool":
+                    got_ids.append(msgs[j]["tool_call_id"])
+                    j += 1
+                assert got_ids == expected_ids, f"mismatched tool_call_ids in {seg.source}: {got_ids} != {expected_ids}"
+                idx = j
+            else:
+                assert m["role"] != "tool", f"stray tool message in {seg.source}: {m}"
+                idx += 1
+
+    # Verify Claude compaction produced 2 segments and Pi compaction produced 2 segments
+    claude_main_segs = [s for s in res.sessions if Path(s.origin_path) == claude_main]
+    pi_segs = [s for s in res.sessions if Path(s.origin_path) == pi_file]
+    assert len(claude_main_segs) == 2
+    assert len(pi_segs) == 2
+
+    # Sanity check Codex Desktop + Claude subagent + OpenCode SQLite all contributed
+    assert any(Path(s.origin_path) == codex_desktop for s in res.sessions)
+    assert any(Path(s.origin_path) == claude_sub for s in res.sessions)
+    assert any(str(oc_db) in s.origin_path for s in res.sessions)
+    assert any(Path(s.origin_path) == ag_full for s in res.sessions)
+    assert any(Path(s.origin_path) == omp_file for s in res.sessions)
+    assert any(str(oc_storage) in s.origin_path for s in res.sessions)
+
+
+# ---------------------------------------------------------------------------
+# 3. Standalone CLI ``fitq collect`` Tests (--dry-run, filters, --no-redact, gzip)
+# ---------------------------------------------------------------------------
+def test_collect_cli_dry_run_filters_and_write(tmp_path: Path, capsys):
+    home = tmp_path / "home"
+    claude_main, _sub, _exp = build_claude_fixture(home)
+    build_codex_fixture(home)
+    build_antigravity_fixture(home)
+
+    # Help check: plain English, zero internal jargon, lists all 6 harnesses
+    help_txt = collect_cli.parser().format_help()
+    for h in fq_sessions.HARNESS_NAMES:
+        assert h in help_txt
+    assert "--dry-run" in help_txt
+    assert "--no-redact" in help_txt
+
+    # Top-level fitq --help exposes fitq collect
+    r_top = subprocess.run([sys.executable, "-m", "fitq", "--help"], capture_output=True, text=True)
+    assert r_top.returncode == 0
+    assert "fitq collect" in r_top.stdout
+
+    # --dry-run MUST be strictly read-only (does not create --out or its parent dir!)
+    out_dry = tmp_path / "should_not_exist" / "collected.jsonl"
+    rc = collect_cli.main(["--dry-run", "--out", str(out_dry)], home_dir=home)
+    assert rc == 0
+    assert not out_dry.exists()
+    assert not out_dry.parent.exists()
+    dry_out = capsys.readouterr().out
+    assert "DRY RUN" in dry_out
+    assert "mcp__db__query" in dry_out
+    assert "Skill" in dry_out
+    assert "WARNING: tolerated 1 corrupted/truncated JSON line" in dry_out
+    assert "Secrets would be redacted:" in dry_out
+
+    # Write real .jsonl.gz with --from + --max-sessions
+    out_gz = tmp_path / "out" / "my_sessions.jsonl.gz"
+    rc2 = collect_cli.main(
+        ["--from", "claude,codex", "--max-sessions", "2", "--max-tool-chars", "2048", "--out", str(out_gz)],
+        home_dir=home,
+    )
+    assert rc2 == 0
+    assert out_gz.is_file()
+    with gzip.open(out_gz, "rt", encoding="utf-8") as f:
+        written = [json.loads(line) for line in f if line.strip()]
+    assert len(written) == 2
+
+    # --days filter excludes old files
+    old_ts = time.time() - 40 * 86400
+    os.utime(claude_main, (old_ts, old_ts))
+    res_recent = fq_sessions.collect_sessions(paths=[claude_main], days=7)
+    assert len(res_recent.sessions) == 0
+
+    # --no-redact opt-out leaves secrets intact
+    out_raw = tmp_path / "out" / "raw.jsonl"
+    rc3 = collect_cli.main([str(claude_main), "--no-redact", "--out", str(out_raw)], home_dir=home)
+    assert rc3 == 0
+    raw_txt = out_raw.read_text(encoding="utf-8")
+    assert PLANTED_SECRETS["gh_pat"] in raw_txt
+
+
+# ---------------------------------------------------------------------------
+# 4. Direct --personal-data Auto-Detection, Deterministic Hashing & Ingest
+# ---------------------------------------------------------------------------
+class _StubChatTokenizer:
+    """Minimal deterministic tokenizer + chat template for fast unit ingest verification."""
+
+    eos_token_id = 2
+    bos_token_id = 1
+    vocab_size = 4096
+
+    def apply_chat_template(self, msgs, tokenize=False, add_generation_prompt=False, tools=None, **_kw):
+        parts = []
+        if tools:
+            parts.append("<|im_start|>tools\n" + json.dumps(tools, sort_keys=True) + "<|im_end|>\n")
+        for m in msgs:
+            role = m["role"]
+            body = str(m.get("content") or "")
+            if m.get("tool_calls"):
+                for tc in m["tool_calls"]:
+                    fn = tc["function"]
+                    assert isinstance(fn["arguments"], dict), "template requires dict tool arguments"
+                    body += f"\n<tool_call>{fn['name']}({json.dumps(fn['arguments'], sort_keys=True)})</tool_call>"
+            parts.append(f"<|im_start|>{role}\n{body}<|im_end|>\n")
+        if add_generation_prompt:
+            parts.append("<|im_start|>assistant\n")
+        return "".join(parts)
+
+    def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+        return [10 + (b % 2000) for b in text.encode("utf-8")]
+
+
+def test_personal_data_direct_autodetect_hash_and_ingest(tmp_path: Path):
+    home = tmp_path / "home"
+    build_claude_fixture(home)
+    build_codex_fixture(home)
+    build_antigravity_fixture(home)
+    build_pi_and_omp_fixtures(home)
+    oc_storage, oc_db, _oc_exp = build_opencode_fixtures(home)
+
+    # All 6 native session roots are detected & deterministically hashed by validate_personal_data_path
+    native_paths = [
+        home / ".claude" / "projects",
+        home / ".codex" / "sessions",
+        home / ".gemini" / "antigravity" / "brain",
+        home / ".pi" / "agent" / "sessions",
+        home / ".omp" / "agent" / "sessions",
+        oc_storage,
+        oc_db,
+        home / "claude_exports" / "conversations.json",
+    ]
+    for np_path in native_paths:
+        assert fq_sessions.is_native_session_path(np_path), f"failed to detect native session path: {np_path}"
+        h1, is_pre1 = fq_modes.validate_personal_data_path(np_path)
+        h2, is_pre2 = fq_modes.hash_personal_data_source(np_path)
+        assert is_pre1 is False and is_pre2 is False
+        assert len(h1) == 64 and h1 == h2
+
+    # Hash changes when an underlying session file changes
+    h_before, _ = fq_modes.validate_personal_data_path(home / ".codex" / "sessions")
+    extra_cx = home / ".codex" / "sessions" / "extra.jsonl"
+    _write_jsonl(
+        extra_cx,
+        [
+            {"type": "session_meta", "payload": {"base_instructions": "x"}},
+            {"type": "event_msg", "payload": {"type": "user_message", "message": "hi"}},
+            {"type": "event_msg", "payload": {"type": "agent_message", "message": "hello"}},
+        ],
+    )
+    h_after, _ = fq_modes.validate_personal_data_path(home / ".codex" / "sessions")
+    assert h_after != h_before
+
+    # Plain non-session JSONL is NOT hijacked as a native session path
+    plain_jsonl = tmp_path / "plain.jsonl"
+    plain_jsonl.write_text('{"text": "hello plain calibration text"}\n', encoding="utf-8")
+    assert fq_sessions.is_native_session_path(plain_jsonl) is False
+
+    # Direct ingest of a native session directory produces tokens.pt + kl_mask.pt with >0 scored assistant tokens & cache-hit resume!
+    tok = _StubChatTokenizer()
+    model_stub = tmp_path / "stub_model"
+    model_stub.mkdir()
+    out_ing = tmp_path / "ingested_claude"
+    res1 = fq_ingest.ingest_calibration_text(
+        str(home / ".claude" / "projects"),
+        model_stub,
+        out_ing,
+        rows=2,
+        seq_len=128,
+        pack_mode="single-doc",
+        tokenizer=tok,
+        pad_coverage_from_default=False,
+    )
+    assert res1["resumed"] is False
+    assert res1["manifest"]["rows"] >= 1
+    assert res1["manifest"]["kl_scored_tokens"] > 0
+
+    # Cache hit on exact same native dir
+    res2 = fq_ingest.ingest_calibration_text(
+        str(home / ".claude" / "projects"),
+        model_stub,
+        out_ing,
+        rows=2,
+        seq_len=128,
+        pack_mode="single-doc",
+        tokenizer=tok,
+        pad_coverage_from_default=False,
+    )
+    assert res2["resumed"] is True
+
+    # Also verify direct ingest on OpenCode SQLite DB + Antigravity brain dir
+    for label, src_p in [("opencode_db", oc_db), ("antigravity", home / ".gemini" / "antigravity" / "brain")]:
+        res_x = fq_ingest.ingest_calibration_text(
+            str(src_p),
+            model_stub,
+            tmp_path / f"ing_{label}",
+            rows=1,
+            seq_len=128,
+            pack_mode="single-doc",
+            tokenizer=tok,
+            pad_coverage_from_default=False,
+        )
+        assert res_x["manifest"]["kl_scored_tokens"] > 0
+
+    # Verify fitq quantize --dry-run accepts native session directory directly for --personal-data (and FITQ 1.0 still refuses!)
+    import math
+    (model_stub / "config.json").write_text(
+        json.dumps({
+            "model_type": "qwen3_moe",
+            "hidden_size": 256,
+            "intermediate_size": 512,
+            "moe_intermediate_size": 128,
+            "num_hidden_layers": 2,
+            "num_attention_heads": 4,
+            "num_key_value_heads": 2,
+            "head_dim": 64,
+            "vocab_size": 1024,
+            "num_experts": 4,
+            "num_experts_per_tok": 2,
+        }),
+        encoding="utf-8",
+    )
+    shapes = {
+        "model.embed_tokens.weight": (1024, 256),
+        "model.norm.weight": (256,),
+        "lm_head.weight": (1024, 256),
+    }
+    for l in range(2):
+        pfx = f"model.layers.{l}"
+        shapes[f"{pfx}.input_layernorm.weight"] = (256,)
+        shapes[f"{pfx}.post_attention_layernorm.weight"] = (256,)
+        shapes[f"{pfx}.self_attn.q_proj.weight"] = (256, 256)
+        shapes[f"{pfx}.self_attn.k_proj.weight"] = (128, 256)
+        shapes[f"{pfx}.self_attn.v_proj.weight"] = (128, 256)
+        shapes[f"{pfx}.self_attn.o_proj.weight"] = (256, 256)
+        shapes[f"{pfx}.mlp.gate.weight"] = (4, 256)
+        for e in range(4):
+            shapes[f"{pfx}.mlp.experts.{e}.gate_proj.weight"] = (128, 256)
+            shapes[f"{pfx}.mlp.experts.{e}.up_proj.weight"] = (128, 256)
+            shapes[f"{pfx}.mlp.experts.{e}.down_proj.weight"] = (256, 128)
+    hdr = {}
+    off = 0
+    for nm, shp in shapes.items():
+        nb = math.prod(shp) * 2
+        hdr[nm] = {"dtype": "BF16", "shape": list(shp), "data_offsets": [off, off + nb]}
+        off += nb
+    hb = json.dumps(hdr).encode("utf-8")
+    with open(model_stub / "model.safetensors", "wb") as f:
+        f.write(len(hb).to_bytes(8, "little"))
+        f.write(hb)
+
+    plan = fq_quantize.build_plan(
+        fq_quantize.parser().parse_args([
+            str(model_stub),
+            str(tmp_path / "q_out"),
+            "--bpw", "3.2",
+            "--personal-data", str(home / ".claude" / "projects"),
+            "--calib", str(out_ing),
+            "--device", "cpu",
+            "--dry-run",
+        ])
+    )
+    assert plan["alloc_mode"] == "personal-calibration"
+    assert plan["personal_data_sha256"] and len(plan["personal_data_sha256"]) == 64
+
+    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
+        fq_quantize.build_plan(
+            fq_quantize.parser().parse_args([
+                str(model_stub),
+                str(tmp_path / "q_out_v1"),
+                "--bpw", "4.0",
+                "--format", "1.0",
+                "--personal-data", str(home / ".claude" / "projects"),
+                "--calib", str(out_ing),
+                "--device", "cpu",
+                "--dry-run",
+            ])
+        )
+
+
+def test_real_multi_tokenizer_roundtrip_and_mcp_kl_mask(tmp_path: Path):
+    """End-to-end round-trip through real HF chat templates + ``kl_mask`` when ``FITQ_REAL_TOKENIZER_DIRS`` is set.
+
+    Verifies 0 chat-template crashes across every parsed session from all 6 harnesses and confirms
+    custom MCP tool names, custom arguments (including Codex ``apply_patch``), and ``Skill`` calls
+    are genuinely scored (``kl_mask == True`` with ``> 0`` scored tokens on those tool-call spans).
+    """
+    raw_dirs = os.environ.get("FITQ_REAL_TOKENIZER_DIRS", "").strip()
+    if not raw_dirs:
+        pytest.skip("set FITQ_REAL_TOKENIZER_DIRS=dir1:dir2:... to run real HF tokenizer round-trip checks")
+
+    from transformers import AutoTokenizer
+    from fitq.text.chat import _normalize_tool_calls
+    from fitq.text.stream import StructuredDoc
+
+    tok_dirs = [Path(p.strip()) for p in raw_dirs.split(os.pathsep) if p.strip()]
+    assert tok_dirs
+
+    home = tmp_path / "home"
+    _c1, _c2, claude_export = build_claude_fixture(home)
+    build_codex_fixture(home)
+    build_antigravity_fixture(home)
+    build_pi_and_omp_fixtures(home)
+    _oc_s, _oc_db, oc_export = build_opencode_fixtures(home)
+
+    res = fq_sessions.collect_sessions(
+        sources=list(fq_sessions.HARNESS_NAMES),
+        paths=[claude_export, oc_export],
+        home_dir=home,
+        redact=True,
+        max_tool_chars=4096,
+    )
+    assert len(res.sessions) >= 10
+
+    # Write collected JSONL so we also prove ingest_calibration_text end-to-end on real tokenizers
+    collected_jsonl = tmp_path / "all_6_harnesses.jsonl"
+    collected_jsonl.write_text(
+        "\n".join(json.dumps(s.to_jsonl_record(), ensure_ascii=False) for s in res.sessions) + "\n",
+        encoding="utf-8",
+    )
+
+    must_score_tools = {
+        "mcp__db__query",
+        "mcp__browser__click",
+        "mcp__cluster__status",
+        "mcp__metrics__fetch",
+        "mcp__git__blame",
+        "mcp__k8s__pods",
+        "mcp__redis__info",
+        "Skill",
+        "apply_patch",
+    }
+
+    for tdir in tok_dirs:
+        assert tdir.is_dir(), f"tokenizer directory not found: {tdir}"
+        tok = AutoTokenizer.from_pretrained(str(tdir), local_files_only=True, trust_remote_code=False)
+
+        scored_tools_seen: set[str] = set()
+        scored_arg_snips_seen: set[str] = set()
+        arg_snips_to_check = ("SELECT count(*)", "#deploy-status-btn", "deploy-check", "*** Begin Patch", "core.py")
+
+        for idx, seg in enumerate(res.sessions):
+            norm_msgs = []
+            for m in seg.messages:
+                mc = dict(m)
+                if isinstance(mc.get("tool_calls"), list):
+                    mc["tool_calls"] = _normalize_tool_calls(mc["tool_calls"])
+                norm_msgs.append(mc)
+            doc = StructuredDoc(category=seg.category, messages=norm_msgs, text="", tools=seg.tools or None)
+
+            # 1. Direct apply_chat_template MUST NOT crash (no silent fallback to plain text!)
+            rendered = fq_ingest._apply_chat_template_safe(
+                tok,
+                norm_msgs,
+                add_generation_prompt=False,
+                enable_thinking=False,
+                tools=doc.tools,
+            )
+            assert isinstance(rendered, str) and rendered.strip(), (
+                f"{tdir.name}: chat template crashed/returned None on session #{idx} (source={seg.source})"
+            )
+
+            # 2. Tokenize + compute kl_mask
+            ids = fq_ingest._encode_tokens(tok, rendered)
+            assert len(ids) > 0
+            mask = fq_ingest._doc_kl_mask(doc, rendered, ids, tok)
+            assert len(mask) == len(ids)
+            scored_count = sum(1 for v in mask if v)
+            assert scored_count > 0, f"{tdir.name}: 0 scored tokens for session #{idx} (source={seg.source})"
+
+            # 3. Decode ONLY the kl_mask==True tokens and confirm custom MCP tool names, Skill, and args are genuinely scored!
+            scored_ids = [tid for tid, keep in zip(ids, mask) if keep]
+            scored_text = tok.decode(scored_ids, skip_special_tokens=False)
+            for tname in seg.tool_counts:
+                if tname in must_score_tools:
+                    assert tname in scored_text, (
+                        f"{tdir.name}: tool {tname!r} NOT scored in kl_mask==True tokens for source={seg.source}!"
+                    )
+                    scored_tools_seen.add(tname)
+            for snip in arg_snips_to_check:
+                if snip in rendered and snip in scored_text:
+                    scored_arg_snips_seen.add(snip)
+
+        assert must_score_tools.issubset(scored_tools_seen), (
+            f"{tdir.name}: missing scored tools: {must_score_tools - scored_tools_seen}"
+        )
+        assert set(arg_snips_to_check).issubset(scored_arg_snips_seen), (
+            f"{tdir.name}: missing scored custom args: {set(arg_snips_to_check) - scored_arg_snips_seen}"
+        )
+
+        # 4. Full ingest_calibration_text round-trip on the collected JSONL + direct native Claude dir
+        ing_out = tmp_path / f"ing_{tdir.parent.name}_{tdir.name}"
+        ing_res = fq_ingest.ingest_calibration_text(
+            str(collected_jsonl),
+            tdir,
+            ing_out,
+            rows=4,
+            seq_len=512,
+            pack_mode="single-doc",
+            tokenizer=tok,
+            pad_coverage_from_default=False,
+        )
+        assert ing_res["manifest"]["rows"] >= 4
+        assert ing_res["manifest"]["kl_scored_tokens"] > 0
+

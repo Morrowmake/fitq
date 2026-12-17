@@ -885,6 +885,7 @@ _TOOL_CALL_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<tool_call>", "</tool_call>"),
     ("<|content_invoke_tool_json|>", "<|end_message|>"),
     ("<｜tool▁calls▁begin｜>", "<｜tool▁calls▁end｜>"),
+    ("<｜DSML｜ calls>", "</｜DSML｜ calls>"),
     ("<|python_tag|>", "<|eom_id|>"),
     ("<atem:function_calls>", "</atem:function_calls>"),
     ("[TOOL_CALLS]", "</s>"),
