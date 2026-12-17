@@ -52,16 +52,22 @@ from fitq.convert.driver_workers import (
 from fitq.convert.dense_io import AsyncLayerCommitter, BoundedLayerPrefetcher, estimate_layer_raw_bytes
 from fitq.convert.moe_pipe import (
     AsyncPartSaver,
-    commit_saved_moe_layer,
     drop_loop_state,
     estimate_moe_layer_calls_bytes,
     merge_loop_applications,
-    moe_layer_parts_ready,
-    moe_pipe_effective_window,
-    publish_moe_layer_tasks,
-    resolve_moe_pipeline_plan,
     save_loop_application,
     write_and_cleanup_layer_commit,
+)
+from fitq.convert.pipe_accel import (
+    AsyncCaptureMerger,
+    commit_moe_layer_parts,
+    effective_moe_window,
+    finish_pure_dense_layer,
+    moe_dense_parts_ready,
+    moe_layer_ready_with_dshards,
+    publish_moe_tasks_maybe_dshards,
+    resolve_moe_window_plan,
+    run_bg_sharded_capture_and_publish,
 )
 from fitq.convert.runner import arch_schedule_info, free_cuda_mem
 from fitq.convert.runtime import capshard
@@ -1067,9 +1073,9 @@ def main(argv=None):
         return nw
 
     def _commit_moe_saved(l: int, parts: Path, E: int, I: int, I2: int, D: int, gu_sign_rec, *,
-                          use_prepacked: bool, async_ok: bool) -> None:
-        commit_saved_moe_layer(
-            l=l, parts=parts, E=E, I=I, I2=I2, D=D, gu_sign_rec=gu_sign_rec,
+                          dense_man: dict | None = None, use_prepacked: bool, async_ok: bool) -> None:
+        commit_moe_layer_parts(
+            l=l, parts=parts, dense_man=dense_man, E=E, I=I, I2=I2, D=D, gu_sign_rec=gu_sign_rec,
             tap_chunk=a.tap_chunk, expert_chunk=a.expert_chunk, ctx=ctx, layer_prefix=arch.layer_prefix(l),
             experts_module=st.experts_module, stored_types=stored, use_prepacked=use_prepacked,
             async_ok=async_ok, committer=_committer, write_commit_fn=_write_commit, state=state, work=work,
@@ -1105,8 +1111,11 @@ def main(argv=None):
         try:
             got = store.load("dense")
             if got is None:
-                if a.expert_workers and dense_only_l:
+                if a.expert_workers:
                     got = dense_part(layer, l, hres, hl["dense"], ctx, store=store)
+                    if not dense_only_l:
+                        store.before()
+                        store.save("dense", got)
                 else:
                     store.before()
                     got = dense_part(layer, l, hres, hl["dense"], ctx)
@@ -1133,7 +1142,8 @@ def main(argv=None):
                                                prior_etap=prior_etap,
                                                prior_etap_sig=(sig if prior_etap is not None else None),
                                                prior_etap_apps=prior_etap_apps,
-                                               hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None))
+                                               hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None),
+                                               n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1))
                 except Pending:
                     if not had:
                         ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
@@ -1158,75 +1168,31 @@ def main(argv=None):
         if (work / "layers" / f"L{l:03d}.pt").exists():
             pending.remove(l)
             return
+        if block:
+            worker_coord.flush_parts()
         parts = work / "layers" / f"L{l:03d}.parts"
         dcap = capd / f"L{l:03d}.dshards"
         mp = dcap / "manifest_00.json"
-        if (not arch.moe) or mp.is_file() or (
-            (capd / f"L{l:03d}.dense.pt").is_file() and not (capd / f"L{l:03d}.calls.pt").is_file()
-        ):
-            def _fin_dense(_nw, _l=l):
-                state["hout"] = hout_state()
-                save_state()
-                _prune_internal_hout(f"layer{_l:03d}.pt", str(_l), work / "layers" / f"L{_l:03d}.pt", last_of_layer=True)
-            if not mp.is_file():
-                dp_p = parts / "dense.pt"
-                if not dp_p.exists() and (capd / f"L{l:03d}.dense.pt").is_file():
-                    if not block:
-                        return
-                    if not worker_coord.work_layer(f"L{l:03d}", who="lead"):
-                        st_wait = SharedChunkStore(f"L{l:03d}", lead=True, defer=False)
-                        while not dp_p.exists():
-                            if worker_coord.work_layer(f"L{l:03d}", who="lead"):
-                                break
-                            st_wait.poll(1)
-                if dp_p.exists():
-                    dp = torch.load(dp_p, map_location="cpu", weights_only=False)
-                    recs, st_d, orig_d = dp["records"], dp["stats"], dp["orig"]
-                    ctx.signs_done.update(r.key for r in recs if isinstance(r, SignVector))
-                    if hsrc is not None:
-                        hsrc.note(l, prior_files_read=(state.get("hout") or {}).get("files_read"),
-                                  allow_pruned=bool(hout_internal))
-                    nw = _commit_layer(
-                        f"L{l:03d}", recs, st_d, orig_d, None,
-                        use_prepacked=not (up_on or layer_diag_on),
-                        layer_key=str(l), async_ok=not block, on_committed=_fin_dense,
-                    )
-                    pending.remove(l)
-                    clock.progress(layers_done(), nw)
-                    task = parts / "dense.task.json"
-                    log(f"layer {l}: dense task assembled" + (" ({sec:.0f}s by {by} {host}:{pid})".format(
-                        **json.loads(task.read_text())) if task.exists() else ""))
-                    return
-                if block:
-                    raise SystemExit(f"layer {l}: no dense task or shard manifest: cannot assemble pipelined dense layer")
-                return
-            man = json.loads(mp.read_text())
-            tags = [t["tag"] for t in man.get("tasks", [])]
-            if not block and not all((parts / f"{tg}.pt").exists() for tg in tags):
-                return
-            records, stats, orig, n_tags = _drain_dense_shards_block(
-                l=l, arch=arch, ctx=ctx, dcap=dcap, parts=parts, man=man,
-                store=SharedChunkStore(f"L{l:03d}", lead=True, defer=False),
-                clock=clock, dev=dev, log=log, hsrc=hsrc,
-            )
-            if hsrc is not None:
-                hsrc.note(l, prior_files_read=(state.get("hout") or {}).get("files_read"),
-                          allow_pruned=bool(hout_internal))
-            nw = _commit_layer(
-                f"L{l:03d}", records, stats, orig, None,
+        is_pure_dense_l = (not arch.moe) or (
+            not (capd / f"L{l:03d}.calls.pt").is_file()
+            and (mp.is_file() or (capd / f"L{l:03d}.dense.pt").is_file())
+        )
+        if is_pure_dense_l:
+            finish_pure_dense_layer(
+                l=l, block=block, arch=arch, ctx=ctx, work=work, capd=capd, parts=parts, dcap=dcap, mp=mp,
+                worker_coord=worker_coord, shared_store_cls=SharedChunkStore,
+                drain_dense_shards_fn=_drain_dense_shards_block, commit_layer_fn=_commit_layer,
+                pending=pending, clock=clock, layers_done_fn=layers_done, dev=dev, log=log, hsrc=hsrc,
+                hout_internal=bool(hout_internal), state=state, hout_state_fn=hout_state,
+                save_state_fn=save_state, prune_internal_hout_fn=_prune_internal_hout,
                 use_prepacked=not (up_on or layer_diag_on),
-                layer_key=str(l),
-                async_ok=not block,
-                on_committed=_fin_dense,
             )
-            pending.remove(l)
-            clock.progress(layers_done(), nw)
-            log(f"layer {l}: dense shards assembled ({n_tags} shards)")
             return
         E = st.value(arch.tc, "num_experts")
         tp_f = plan_expert_tap_chunks(E, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(l), st.experts_module)
         keys = [k for _, _, ks in tp_f for k in ks]
-        if all((parts / f"{k}.pt").exists() for k in keys + ["dense"]):
+        dense_ok, dense_man = moe_dense_parts_ready(work, capd, l)
+        if dense_ok and all((parts / f"{k}.pt").exists() for k in keys):
             I = st.value(arch.tc, "expert_width")
             D = st.value(arch.tc, "expert_hidden_size") or st.value(arch.tc, "hidden_size")
             I2 = I * (2 if st.caps.experts_gated else 1)
@@ -1234,7 +1200,7 @@ def main(argv=None):
             U_gu = ctx.rots.get(k_gu, D)
             gu_sign_rec = SignVector(key=k_gu, neg=(U_gu.signs < 0).cpu(), block=U_gu.b) if U_gu.b > 1 else None
             _commit_moe_saved(
-                l, parts, E, I, I2, D, gu_sign_rec,
+                l, parts, E, I, I2, D, gu_sign_rec, dense_man=dense_man,
                 use_prepacked=not (up_on or layer_diag_on),
                 async_ok=bool(not block and not a.record_to),
             )
@@ -1243,13 +1209,23 @@ def main(argv=None):
         elif block:
             cp = capd / f"L{l:03d}.calls.pt"
             hres = None
-            if not (parts / "dense.pt").exists():   # --pipeline / --round-from: dense task
-                hres = load_dense_task(capd / f"L{l:03d}.dense.pt")
-                if hres is None:
-                    raise SystemExit(f"layer {l}: no dense part and no dense task ({capd}/L{l:03d}.dense.pt): "
-                                     f"its input statistics are lost and cannot be recaptured from this work "
-                                     f"directory (the layer's input stream is overwritten); convert again in a new "
-                                     f"work directory")
+            if not (parts / "dense.pt").exists():
+                if dense_man is not None:
+                    d_recs, d_stats, d_orig, _ = _drain_dense_shards_block(
+                        l=l, arch=arch, ctx=ctx, dcap=dcap, parts=parts, man=dense_man,
+                        store=SharedChunkStore(f"L{l:03d}", lead=True, defer=False),
+                        clock=clock, dev=dev, log=log, hsrc=hsrc,
+                    )
+                    st_dp = SharedChunkStore(f"L{l:03d}", lead=True, defer=False)
+                    st_dp.before()
+                    st_dp.save("dense", {"records": d_recs, "stats": d_stats, "orig": d_orig})
+                else:   # --pipeline / --round-from: dense task
+                    hres = load_dense_task(capd / f"L{l:03d}.dense.pt")
+                    if hres is None:
+                        raise SystemExit(f"layer {l}: no dense part and no dense task ({capd}/L{l:03d}.dense.pt): "
+                                         f"its input statistics are lost and cannot be recaptured from this work "
+                                         f"directory (the layer's input stream is overwritten); convert again in a new "
+                                         f"work directory")
             layer = arch.build_layer(l)
             ex_l = arch.experts(layer)
             calls_l = load_calls(cp) if ex_l is not None else None
@@ -1333,11 +1309,12 @@ def main(argv=None):
     )
     _est_layer_raw_b = estimate_layer_raw_bytes(arch, min(todo)) if todo else 0
     _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0
-    moe_pipe_plan = resolve_moe_pipeline_plan(
+    moe_pipe_plan = resolve_moe_window_plan(
         is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode=a.mode, up_on=up_on,
         layer_diag_on=layer_diag_on, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
         n_todo=len(todo), explicit_pipeline=int(a.pipeline), est_calls_bytes=_est_moe_calls_b,
         est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
+        n_gpus=_dense_shard_n_gpus(), auto_shm_active=(auto_shm_dir is not None),
     )
     moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker)
     cross_pipe = bool(a.pipeline or dense_cross_pipe or moe_cross_pipe)
@@ -1381,13 +1358,16 @@ def main(argv=None):
     _lead_idle_sec = [0.02]
     _moe_num_experts = int(st.value(arch.tc, "num_experts") or 0) if arch.moe else 0
 
-    def lead_work(j: int) -> bool:
+    def lead_work(j: int, *, extra_yield=None) -> bool:
         name = f"L{j:03d}"
         is_dshard = (capd / f"{name}.dshards" / "manifest_00.json").is_file()
-        ready = (((capd / f"{name}.dshards" / "manifest_00.json").is_file() or (work / "layers" / f"{name}.pt").exists())
-                 if is_dshard else
-                 ((work / "layers" / f"{name}.parts" / "dense.pt").exists()
-                  or (capd / f"{name}.dense.pt").exists() or (work / "layers" / f"{name}.pt").exists()))
+        is_moe_l = (capd / f"{name}.calls.pt").is_file()
+        ready = (
+            is_dshard
+            or (work / "layers" / f"{name}.parts" / "dense.pt").exists()
+            or (capd / f"{name}.dense.pt").exists()
+            or (work / "layers" / f"{name}.pt").exists()
+        )
         if not ready:
             finish_layer(j, block=True)
             _lead_idle_sec[0] = 0.02
@@ -1400,14 +1380,21 @@ def main(argv=None):
                     f"{a.lead_claim_idle_min:g} min)" + ("" if n else
                     f"; grace: no worker registered since this start, {a.lead_claim_grace_min:g} min"))
             return False
-        yield_fn = None
-        if arch.moe and _moe_num_experts > 0 and cross_pipe and pending and j > min(pending):
+        yield_fn = extra_yield
+        if (arch.moe and _moe_num_experts > 0 and cross_pipe and pending
+                and len(pending) >= max(2, moe_pipe_plan.window) and j > min(pending)):
             oldest = min(pending)
-            yield_fn = lambda _old=oldest: moe_layer_parts_ready(  # noqa: E731
-                work, _old, _moe_num_experts, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(_old), st.experts_module,
+            _old_ready = lambda _old=oldest: moe_layer_ready_with_dshards(  # noqa: E731
+                work, capd, _old, _moe_num_experts, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(_old), st.experts_module,
             )
-        did = (worker_coord.work_dense_shards(who="lead", only_layer=j, gate=lead_gate) if is_dshard
-               else worker_coord.work_layer(name, who="lead", should_yield=yield_fn))
+            yield_fn = (lambda _a=_old_ready, _b=extra_yield: _a() or _b()) if extra_yield is not None else _old_ready
+        did = False
+        if is_dshard:
+            did = worker_coord.work_dense_shards(who="lead", only_layer=j, gate=lead_gate, should_yield=yield_fn)
+            if not did and is_moe_l:
+                did = worker_coord.work_layer(name, who="lead", should_yield=yield_fn)
+        else:
+            did = worker_coord.work_layer(name, who="lead", should_yield=yield_fn)
         if did:
             _lead_idle_sec[0] = 0.02
         return did
@@ -1417,14 +1404,18 @@ def main(argv=None):
             _committer.flush()
             log("budget: stopping while waiting for card workers (parts saved, rerun to resume)")
             sys.exit(3)
+        worker_coord.poll_part_errors()
         _committer.poll_completed()
         time.sleep(_lead_idle_sec[0])
         _lead_idle_sec[0] = min(0.25, _lead_idle_sec[0] * 2.0)
 
     def lead_assemble(j: int):
+        worker_coord.poll_part_errors()
         _committer.poll_completed()
         if arch.moe and cross_pipe and pending and j != min(pending):
             return   # deterministic 0, 1, 2, ... layer commit order on cross-layer MoE pipeline
+        if _committer.has_inflight:
+            return   # keep lead GPU busy while prior layer's async disk commit finishes
         finish_layer(j, block=False)
         if j not in pending:
             _lead_idle_sec[0] = 0.02
@@ -1460,6 +1451,10 @@ def main(argv=None):
     )
     if _prefetcher is not None:
         atexit.register(_prefetcher.close)
+    _cap_merger = AsyncCaptureMerger(
+        enabled=bool(moe_cross_pipe and shards and not up_on and not qual.on and not looped and not a.record_to)
+    )
+    atexit.register(_cap_merger.close)
     if role != RunRole.WORKER:
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
@@ -1486,15 +1481,16 @@ def main(argv=None):
         t1 = time.time()
         if cross_pipe:   # K captured layers open: work on any open layer until one is assembled
             if arch.moe:
-                _pw, _pw_why = moe_pipe_effective_window(
-                    moe_pipe_plan, measured_calls_bytes=calls_max[0], est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
+                _pw, _pw_why = effective_moe_window(
+                    moe_pipe_plan, measured_calls_bytes=calls_max[0], est_layer_raw_bytes=_est_layer_raw_b,
+                    capd=capd, auto_shm_active=(auto_shm_dir is not None),
                 )
                 if _pw == 1 and moe_pipe_plan.window > 1:
                     log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
-            worker_coord.clear_layer()
+            worker_coord.evict_committed_layer()
             if a.budget_min and t_layer and (time.time() - T0) / 60 + max(t_layer) / 60 > a.budget_min:
                 _committer.flush()
                 log(f"budget: stopping before the capture of layer {l} (state saved, rerun to resume)")
@@ -1605,17 +1601,40 @@ def main(argv=None):
                                         recd.on = True
                         out.put(i, y)
 
+            _bg_published = False
             with clock.phase("capture"):
                 if shards:
-                    hres, recd = cap_coord.sharded_capture(l, layer, ex, par, app=(ai if looped else None))
-                    if recd is not None:
-                        coverage_file(l, recd.per_call, ai if looped else None)
-                        if "pool" in streams:
-                            key_cov = f"{l}.a{ai}" if looped else str(l)
-                            state["coverage"][key_cov] = cover_summary(recd.n_base, recd.counts, recd.stop_at,
-                                                                       recd.ntok_base, recd.ntok)
-                    if qual.on:   # the check rows through the ORIGINAL layer (statistics hooks and recorder off)
-                        qual.capture(arch, layer, l, l in todo and not qual_held(l), dev)
+                    _use_bg_merge = bool(
+                        _cap_merger.enabled and ex is not None and l in todo and pending
+                        and not (work / "layers" / f"L{l:03d}.pt").exists()
+                        and not ctx.keep_orig and ctx.protect is None
+                    )
+                    if _use_bg_merge:
+                        hres, recd, _pub_b = run_bg_sharded_capture_and_publish(
+                            l=l, layer=layer, ex=ex, par=par, cap_coord=cap_coord, cap_merger=_cap_merger,
+                            pending=pending, lead_work_fn=lead_work, coverage_file_fn=coverage_file,
+                            capd=capd, pfx=arch.layer_prefix(l), hsrc=hsrc, ctx=ctx,
+                            store=SharedChunkStore(f"L{l:03d}", lead=False, part_saver=None),
+                            sig=sig, n_gpus=_dense_shard_n_gpus(), allow_dshards=bool(a.expert_workers and not up_on),
+                            capture_spill=bool(a.capture_spill), save_dense_fn=save_dense_task,
+                            save_calls_fn=_save_calls_file, log=log,
+                        )
+                        calls_max[0] = max(calls_max[0], _pub_b)
+                        _bg_published = True
+                        if recd is not None and "pool" in streams:
+                            state["coverage"][str(l)] = cover_summary(
+                                recd.n_base, recd.counts, recd.stop_at, recd.ntok_base, recd.ntok
+                            )
+                    else:
+                        hres, recd = cap_coord.sharded_capture(l, layer, ex, par, app=(ai if looped else None))
+                        if recd is not None:
+                            coverage_file(l, recd.per_call, ai if looped else None)
+                            if "pool" in streams:
+                                key_cov = f"{l}.a{ai}" if looped else str(l)
+                                state["coverage"][key_cov] = cover_summary(recd.n_base, recd.counts, recd.stop_at,
+                                                                           recd.ntok_base, recd.ntok)
+                        if qual.on:   # the check rows through the ORIGINAL layer (statistics hooks and recorder off)
+                            qual.capture(arch, layer, l, l in todo and not qual_held(l), dev)
                 else:
                     cap_ids = [streams["base"].ids]
                     if "long" in streams:
@@ -1678,12 +1697,15 @@ def main(argv=None):
                     capd.mkdir(parents=True, exist_ok=True)
                     save_dense_task(capd / f"L{l:03d}.dense.pt", hres)
                 if ((a.expert_workers or a.record_to) and recd is not None and l in todo and not looped
-                        and not (work / "layers" / f"L{l:03d}.pt").exists()):
-                    calls_max[0] = max(calls_max[0], publish_moe_layer_tasks(
-                        capd, l, hres=hres, calls=recd.calls,
+                        and not _bg_published and not (work / "layers" / f"L{l:03d}.pt").exists()):
+                    _d_store_s = SharedChunkStore(f"L{l:03d}", lead=False, part_saver=None) if (a.pipeline or moe_cross_pipe) else None
+                    calls_max[0] = max(calls_max[0], publish_moe_tasks_maybe_dshards(
+                        capd=capd, l=l, layer=layer, pfx=arch.layer_prefix(l), hres=hres, calls=recd.calls,
+                        hsrc=hsrc, ctx=ctx, store=_d_store_s, sig=sig, n_gpus=_dense_shard_n_gpus(),
                         save_dense=bool((a.pipeline or moe_cross_pipe) and not a.record_to),
+                        allow_dshards=bool(a.expert_workers and not up_on and not a.record_to),
                         capture_spill=bool(a.capture_spill),
-                        save_dense_fn=save_dense_task, save_calls_fn=_save_calls_file,
+                        save_dense_fn=save_dense_task, save_calls_fn=_save_calls_file, log=log,
                     ))
             if l in todo and a.record_to:   # recorded, nothing rounded: the manifest names the layer last
                 record_layer(capd, rec_inputs, converter_version(), f"L{l:03d}", dict(
@@ -1696,6 +1718,8 @@ def main(argv=None):
                     shared_expert_store.unlink_layer(f"L{l:03d}")
                 log(f"layer {l}: recorded in {time.time() - tc:.0f}s ({capd})")
             elif l in todo and (a.pipeline or moe_cross_pipe) and recd is not None and not (work / "layers" / f"L{l:03d}.pt").exists():
+                if not up_on and not qual.on:
+                    worker_coord.put_layer(l, layer)
                 pending.append(l)   # rounded by card workers and by this process's window (pipeline_wait)
                 state.setdefault("layers", {})[str(l)] = LayerStatus.CAPTURED_PENDING.value
                 clock.progress(layers_done(), 0)
@@ -1892,7 +1916,8 @@ def main(argv=None):
                 r2, s2, mo2 = round_experts(exm, ml, st.drafting["prefix"] + kp, "MTP", kp,
                                             recd.calls, hm["experts"],
                                             ctx_m, log, tap_chunk=a.tap_chunk, chunks=store_m,
-                                            shared_down_hout=shared_dn_mtp)
+                                            shared_down_hout=shared_dn_mtp,
+                                            n_workers_hint=(_dense_shard_n_gpus() if a.expert_workers else 1))
                 del shared_dn_mtp
                 records += r2
                 stats.update(s2)

@@ -3,6 +3,7 @@
 """Multi-GPU chunk store, dense/capture shard coordinators, and worker loop for ``fitq.convert.driver``."""
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import dataclasses
@@ -20,7 +21,7 @@ import torch
 
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
 from fitq.convert.cli_args import _mtp_ctx
-from fitq.convert.dense_io import BoundedLayerPrefetcher
+from fitq.convert.dense_io import BoundedLayerPrefetcher, estimate_layer_raw_bytes
 from fitq.convert.dense_row_shard import validate_loaded_dense_part
 from fitq.convert.moe_pipe import AsyncPartSaver
 from fitq.convert.enc import pmvit
@@ -32,9 +33,10 @@ from fitq.convert.layer import (
     round_experts,
     shared_down_hout_from_dense,
 )
-from fitq.convert.runner import free_cuda_mem
+from fitq.convert.runner import available_host_ram_bytes, free_cuda_mem
 from fitq.convert.runtime import capshard, prof
 from fitq.convert.runtime.atomic import atomic_torch_save, atomic_write_json
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 from fitq.convert.runtime.streamio import stream_reader, stream_writer
 from fitq.convert.runtime.workers import (
     WORKER_EXIT_PHASES,
@@ -42,12 +44,32 @@ from fitq.convert.runtime.workers import (
     claim_file,
     claim_owner,
     is_claimable,
+    live_workers,
     load_dense_task,
     pid_alive,
     save_part,
     task_status,
 )
 from fitq.convert.sources import InputError
+
+
+def _part_saver_is_inflight(saver: AsyncPartSaver | None, part_dir: Path, key: str) -> bool:
+    """True when ``(part_dir, key)`` is currently queued in ``saver`` (avoids redundant re-claims)."""
+    if saver is None:
+        return False
+    inf = getattr(saver, "_inflight", None)
+    if inf is None:
+        return False
+    return (part_dir, key) in inf[1]
+
+
+def _part_saver_poll_error(saver: AsyncPartSaver | None) -> None:
+    """Non-blocking error propagation when an async part save future has completed."""
+    if saver is None:
+        return
+    inf = getattr(saver, "_inflight", None)
+    if inf is not None and inf[0].done():
+        saver.flush()
 
 
 class Pending(Exception):
@@ -84,6 +106,16 @@ class ChunkStore:
     def flush(self) -> None:
         if self._part_saver is not None:
             self._part_saver.flush()
+
+    def is_open(self, tag: str, keys: list[str]) -> bool:
+        """Fast check whether ``tag`` still has unsaved parts and a claimable lock."""
+        if all(
+            (self.dir / f"{k}.pt").exists()
+            or _part_saver_is_inflight(self._part_saver, self.dir, k)
+            for k in keys
+        ):
+            return False
+        return is_claimable(self.dir / f"{tag}.claim", [self.dir / f"{k}.pt" for k in keys])
 
     def load(self, key: str):
         if self._part_saver is not None:
@@ -170,6 +202,16 @@ class SharedChunkStore(ChunkStore):
         self.gate = None
         self._poll_backoff = 0.02
 
+    def is_open(self, tag: str, keys: list[str]) -> bool:
+        """Fast check whether ``tag`` still has unsaved parts and a claimable lock."""
+        if all(
+            (self.dir / f"{k}.pt").exists()
+            or _part_saver_is_inflight(self._part_saver, self.dir, k)
+            for k in keys
+        ):
+            return False
+        return is_claimable(self.dir / f"{tag}.claim", [self.dir / f"{k}.pt" for k in keys])
+
     def load(self, key: str):
         if self._part_saver is not None:
             self._part_saver.flush_key(self.dir, key)
@@ -187,6 +229,24 @@ class SharedChunkStore(ChunkStore):
         if got and self._on_active is not None:
             self._on_active()
         return got
+
+    def release_claim(self, tag: str) -> bool:
+        """Atomically release a claim held by this process so sibling GPUs can pick up unfinished sub-chunks."""
+        import fcntl
+
+        p = self.dir / f"{tag}.claim"
+        try:
+            with open(self.dir / ".claims.lock", "a") as lk:
+                fcntl.flock(lk, fcntl.LOCK_EX)
+                try:
+                    if p.exists() and claim_owner(p) == "me":
+                        p.unlink(missing_ok=True)
+                        return True
+                    return False
+                finally:
+                    fcntl.flock(lk, fcntl.LOCK_UN)
+        except FileNotFoundError:
+            return False
 
     def poll(self, tag: str, keys: list) -> tuple[str, list | None]:
         if not self.lead:
@@ -872,16 +932,22 @@ class CaptureShardCoordinator:
                  f"{plan['pool'][j]} ({len(clog.ntok['pool'])} of {clog.batches['pool']} pool calls recorded) in "
                  f"{time.time() - t0:.0f}s")
 
-    def sharded_capture(self, l: int, layer, ex, par: int, app: int | None = None):
+    def sharded_capture_slices_only(self, l: int, layer, ex, par: int, app: int | None = None, *, attempt: int = 0):
+        """Run sharded forward capture slices for layer ``l`` until all ``k`` partials exist on disk.
+
+        Returns ``(d, plan, stop_at, t0, t1, corrupt_err)`` so the caller can run ``merge_captured_slices``
+        synchronously or offload the pure-CPU merge + task publishing to a background host thread.
+        """
         t0, ai_cur = time.time(), (int(app) if app is not None else l)
-        for p in self.shard_root.glob("L[0-9]*") if self.shard_root.exists() else ():
-            try:
-                p_ord = int(p.name.split(".a", 1)[1].split(".", 1)[0]) if ".a" in p.name else int(p.name[1:].split(".", 1)[0])
-            except ValueError:
-                continue
-            if p_ord < ai_cur:
-                capshard.cleanup_accum(p)
-                shutil.rmtree(p, ignore_errors=True)
+        if attempt == 0:
+            for p in self.shard_root.glob("L[0-9]*") if self.shard_root.exists() else ():
+                try:
+                    p_ord = int(p.name.split(".a", 1)[1].split(".", 1)[0]) if ".a" in p.name else int(p.name[1:].split(".", 1)[0])
+                except ValueError:
+                    continue
+                if p_ord < ai_cur:
+                    capshard.cleanup_accum(p)
+                    shutil.rmtree(p, ignore_errors=True)
         stop_at = (self.resolve_cover_stop_at(self.a.moe_cover_n, self.a.coverage, ex.gate_up_proj.shape[2])
                    if ex is not None and "pool" in self.streams else None)
         want_up = bool(self.up_on and l in self.todo
@@ -894,40 +960,108 @@ class CaptureShardCoordinator:
             1 if int(long_st.ids.shape[1]) >= 8192 else max(1, min(self.a.calib_bs, 8192 // max(1, int(long_st.ids.shape[1]))))
         ) if long_st is not None else 1
         last_pool_l = bool(app is None and self.todo and l == max(self.todo) and not self.need_mtp_stream)
-        for attempt in range(2):
-            plan = capshard.make_plan(l, par, self.a.capture_shards, self.a.calib_bs, self.streams["base"].N,
-                                      self.streams["pool"].N if "pool" in self.streams else 0, l in self.todo,
-                                      l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
-                                      self.sig, up=want_up, app=app, epoch=attempt,
-                                      n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l)
-            kept = capshard.open_plan(d, plan)
-            if self.a.record_to and l in self.todo:
-                self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
-            done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]
-            if done0:
-                self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
-            corrupt_err = None
-            wait_sleep = 0.02
-            while not all(capshard.part_path(d, j).exists() for j in range(plan["k"])):
-                if capshard.read_accum_state(d) == capshard.AccumState.CORRUPT:
-                    corrupt_err = "lock-verified dirty matrix accumulator"
-                    break
-                try:
-                    if self._take_shard_slice(d, plan["k"], capshard.part_path,
-                                              lambda j: self.capture_slice(l, layer, ex, plan, j, "lead"), plan=plan):
-                        wait_sleep = 0.02
-                        continue
-                except capshard.AccumCorruptError as e:
-                    corrupt_err = str(e)
-                    break
-                if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min:
+        plan = capshard.make_plan(l, par, self.a.capture_shards, self.a.calib_bs, self.streams["base"].N,
+                                  self.streams["pool"].N if "pool" in self.streams else 0, l in self.todo,
+                                  l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
+                                  self.sig, up=want_up, app=app, epoch=attempt,
+                                  n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l)
+        kept = capshard.open_plan(d, plan)
+        if self.a.record_to and l in self.todo:
+            self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
+        done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]
+        if done0:
+            self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
+        corrupt_err = None
+        wait_sleep = 0.02
+        while not all(capshard.part_path(d, j).exists() for j in range(plan["k"])):
+            if capshard.read_accum_state(d) == capshard.AccumState.CORRUPT:
+                corrupt_err = "lock-verified dirty matrix accumulator"
+                break
+            try:
+                if self._take_shard_slice(d, plan["k"], capshard.part_path,
+                                          lambda j: self.capture_slice(l, layer, ex, plan, j, "lead"), plan=plan):
+                    wait_sleep = 0.02
+                    continue
+            except capshard.AccumCorruptError as e:
+                corrupt_err = str(e)
+                break
+            if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min:
+                capshard.cleanup_accum(d)
+                shutil.rmtree(d, ignore_errors=True)
+                self._active_accum_dirs.discard(d)
+                self.log("budget: stopping while waiting for capture slices (rerun to resume)")
+                sys.exit(3)
+            time.sleep(wait_sleep)
+            wait_sleep = min(0.10, wait_sleep * 1.5)
+        return d, plan, stop_at, t0, time.time(), corrupt_err
+
+    def merge_captured_slices(
+        self,
+        d: Path,
+        plan: dict,
+        l: int,
+        ex_num_experts: int | None,
+        stop_at: int | None,
+        t0: float,
+        t1: float,
+        *,
+        merge_dev: str | torch.device | None = None,
+    ):
+        """Merge completed capture partials (safe on a pure-CPU background thread when ``merge_dev='cpu'``)."""
+        dev_m = self.dev if merge_dev is None else merge_dev
+        _ps = prof.start("capture.merge")
+        try:
+            parts = capshard.load_partials(d, plan, None)
+            if plan["stats"]:
+                need_reduced = [
+                    p for p in parts
+                    if plan["base"][int(p["slice"])][1] > plan["base"][int(p["slice"])][0]
+                    or (plan.get("long") and plan["long"][int(p["slice"])][1] > plan["long"][int(p["slice"])][0])
+                ]
+                if need_reduced and all(p.get("reduced") for p in need_reduced):
+                    hres = capshard.finalize_accum(d, plan, dev_m)
+                elif any(p.get("reduced") for p in parts):
+                    raise capshard.AccumCorruptError(f"layer {l}: mixed reduced and unreduced non-empty capture partials")
+                else:
+                    hsum = capshard.HessianSum()
+                    for p in parts:
+                        hsum.add(p)
+                        p["H"] = None
+                    hres = hsum.result(dev_m)
+                    del hsum
                     capshard.cleanup_accum(d)
-                    shutil.rmtree(d, ignore_errors=True)
-                    self._active_accum_dirs.discard(d)
-                    self.log("budget: stopping while waiting for capture slices (rerun to resume)")
-                    sys.exit(3)
-                time.sleep(wait_sleep)
-                wait_sleep = min(0.10, wait_sleep * 1.5)
+            else:
+                hres = None
+                capshard.cleanup_accum(d)
+            self._active_accum_dirs.discard(d)
+            if hres is not None and "up" in hres:
+                self.upstream_report(l, hres["up"], hres)
+            recd = None
+            if ex_num_experts is not None:
+                recd = capshard.merge_routing(parts, int(ex_num_experts), stop_at)
+                calls = capshard.merge_calls(parts, recd.keep, self.capd)
+                recd.calls = calls if calls is not None else []
+                freed = capshard.drop_unkept(parts, recd.keep, self.capd)
+                if self.a.record_to and l in self.todo:
+                    self.prune_spill(l, {p["calls"]["dir"] for p in parts if p["calls"] is not None and "dir" in p["calls"]})
+                rec_pool = sum(len(p["pool_per_call"]) for p in parts)
+                self.log(f"  layer {l}: pool calls taken {sum(recd.keep)} (serial rule) of {rec_pool} recorded by the slices "
+                         f"of {sum(p['pool_calls'] for p in parts)}"
+                         + (f"; {freed / 1e9:.2f} GB of surplus shards deleted" if freed else ""))
+            by: dict[str, list[str]] = {}
+            for p in parts:
+                by.setdefault(f"{p['by']}:{p['pid']}", []).append(f"{p['slice']}:{p['sec']:.0f}s")
+            self.log(f"layer {l}: captured in {self.a.capture_shards} slices in {t1 - t0:.0f}s, merged in {time.time() - t1:.1f}s "
+                     f"({'; '.join(f'{k} {v}' for k, v in by.items())})")
+            del parts
+            return hres, recd
+        finally:
+            prof.stop(_ps)
+
+    def sharded_capture(self, l: int, layer, ex, par: int, app: int | None = None):
+        ex_e = int(ex.gate_up_proj.shape[0]) if ex is not None else None
+        for attempt in range(2):
+            d, plan, stop_at, t0, t1, corrupt_err = self.sharded_capture_slices_only(l, layer, ex, par, app=app, attempt=attempt)
             if corrupt_err is not None:
                 if attempt == 0:
                     self.log(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); resetting layer capture cleanly")
@@ -935,63 +1069,15 @@ class CaptureShardCoordinator:
                     shutil.rmtree(d, ignore_errors=True)
                     continue
                 raise RuntimeError(f"layer {l}: shared Gram accumulator corrupted twice ({corrupt_err}); aborting")
-            t1 = time.time()
-            _ps = prof.start("capture.merge")
             try:
-                parts = capshard.load_partials(d, plan, None)
-                if plan["stats"]:
-                    need_reduced = [
-                        p for p in parts
-                        if plan["base"][int(p["slice"])][1] > plan["base"][int(p["slice"])][0]
-                        or (plan.get("long") and plan["long"][int(p["slice"])][1] > plan["long"][int(p["slice"])][0])
-                    ]
-                    if need_reduced and all(p.get("reduced") for p in need_reduced):
-                        hres = capshard.finalize_accum(d, plan, self.dev)
-                    elif any(p.get("reduced") for p in parts):
-                        raise capshard.AccumCorruptError(f"layer {l}: mixed reduced and unreduced non-empty capture partials")
-                    else:
-                        hsum = capshard.HessianSum()
-                        for p in parts:
-                            hsum.add(p)
-                            p["H"] = None
-                        hres = hsum.result(self.dev)
-                        del hsum
-                        capshard.cleanup_accum(d)
-                else:
-                    hres = None
-                    capshard.cleanup_accum(d)
-                self._active_accum_dirs.discard(d)
-                break
+                return self.merge_captured_slices(d, plan, l, ex_e, stop_at, t0, t1)
             except capshard.AccumCorruptError as e:
-                prof.stop(_ps)
                 if attempt == 0:
                     self.log(f"layer {l}: shared Gram accumulator error ({e}); resetting layer capture cleanly")
                     capshard.cleanup_accum(d)
                     shutil.rmtree(d, ignore_errors=True)
                     continue
                 raise
-        if hres is not None and "up" in hres:
-            self.upstream_report(l, hres["up"], hres)
-        recd = None
-        if ex is not None:
-            recd = capshard.merge_routing(parts, ex.gate_up_proj.shape[0], stop_at)
-            calls = capshard.merge_calls(parts, recd.keep, self.capd)
-            recd.calls = calls if calls is not None else []
-            freed = capshard.drop_unkept(parts, recd.keep, self.capd)
-            if self.a.record_to and l in self.todo:
-                self.prune_spill(l, {p["calls"]["dir"] for p in parts if p["calls"] is not None and "dir" in p["calls"]})
-            rec_pool = sum(len(p["pool_per_call"]) for p in parts)
-            self.log(f"  layer {l}: pool calls taken {sum(recd.keep)} (serial rule) of {rec_pool} recorded by the slices "
-                     f"of {sum(p['pool_calls'] for p in parts)}"
-                     + (f"; {freed / 1e9:.2f} GB of surplus shards deleted" if freed else ""))
-        prof.stop(_ps)
-        by: dict[str, list[str]] = {}
-        for p in parts:
-            by.setdefault(f"{p['by']}:{p['pid']}", []).append(f"{p['slice']}:{p['sec']:.0f}s")
-        self.log(f"layer {l}: captured in {self.a.capture_shards} slices in {t1 - t0:.0f}s, merged in {time.time() - t1:.1f}s "
-                 f"({'; '.join(f'{k} {v}' for k, v in by.items())})")
-        del parts
-        return hres, recd
 
     @torch.no_grad()
     def comp_advance_slice(self, l: int, layer, cplan: dict, j: int, who: str) -> None:
@@ -1105,7 +1191,8 @@ class WorkerCoordinator:
         self.t0, self.log, self.worker_active = t0, log, worker_active
         self.shared_store_cls, self.dense_part_fn = shared_store_cls, dense_part_fn
         self.cap_coord, self.lead_gate_fn = cap_coord, lead_gate_fn
-        self._cache: dict = {"layer_idx": None, "layer": None}
+        self._cache_lru: OrderedDict[int, object] = OrderedDict()
+        self._layer_est_cache: dict[int, int] = {}
         self._prefetcher = (
             BoundedLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-w-prefetch")
             if (getattr(a, "worker", False) and getattr(a, "mode", "streamed") == "streamed")
@@ -1113,8 +1200,56 @@ class WorkerCoordinator:
         )
         self._part_saver = AsyncPartSaver(thread_prefix="fitq-w-partsave")
 
+    def _est_layer_bytes(self, layer_idx: int) -> int:
+        est = self._layer_est_cache.get(layer_idx)
+        if est is None:
+            est = estimate_layer_raw_bytes(self.arch, layer_idx)
+            self._layer_est_cache[layer_idx] = est
+        return est if est > 0 else (2 << 30)
+
+    def _max_cache_slots(self, layer_idx: int) -> int:
+        """Return ``3`` (matching ``window=3``) or ``2`` when RAM and VRAM comfortably fit, else ``1``."""
+        raw_env = os.environ.get("FITQ_WORKER_LAYER_CACHE_SLOTS", "").strip()
+        if raw_env:
+            try:
+                return max(1, min(3, int(raw_env)))
+            except ValueError:
+                pass
+        est_b = self._est_layer_bytes(layer_idx)
+        avail_ram = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+        if avail_ram is not None and int(avail_ram) < (2 * est_b + (4 << 30)):
+            return 1
+        want = 3 if (avail_ram is None or int(avail_ram) >= (3 * est_b + (8 << 30))) else 2
+        dev_t = torch.device(self.dev)
+        if dev_t.type == "cuda" and torch.cuda.is_available():
+            try:
+                free_vram, _ = _cap_mem_get_info(dev_t)
+                if int(free_vram) < max(8 << 30, 3 * est_b):
+                    return 1
+                if int(free_vram) < max(12 << 30, 4 * est_b):
+                    want = min(want, 2)
+            except Exception:
+                return 1
+        return want
+
+    def is_cached(self, blk: object) -> bool:
+        return any(v is blk for v in self._cache_lru.values())
+
+    def flush_parts(self) -> None:
+        self._part_saver.flush()
+
+    def poll_part_errors(self) -> None:
+        _part_saver_poll_error(self._part_saver)
+
+    def _active_n_workers_hint(self) -> int:
+        if not (getattr(self.a, "worker", False) or getattr(self.a, "expert_workers", False)):
+            return 1
+        cap_k = int(getattr(self.a, "capture_shards", 1) or 1)
+        idle_min = max(1.0, float(getattr(self.a, "lead_claim_idle_min", 5.0) or 5.0))
+        return max(1, cap_k, len(live_workers(self.work, idle_min)) + 1)
+
     def _acquire_layer(self, layer_idx: int):
-        return self.get_layer(layer_idx) if self.a.worker else self.arch.build_layer(layer_idx)
+        return self.get_layer(layer_idx)
 
     def _next_prefetch_layer(self, cur_l: int) -> int | None:
         nxt = int(cur_l) + 1
@@ -1128,30 +1263,65 @@ class WorkerCoordinator:
         return None
 
     def evict_committed_layer(self) -> None:
-        """Drop cached layer (and any read-only shared expert mmap) once its ``L###.pt`` is committed."""
-        cl = self._cache.get("layer_idx")
-        if cl is not None and (self.work / "layers" / f"L{int(cl):03d}.pt").exists():
-            self.clear_layer()
+        """Drop any cached layer(s) whose ``L###.pt`` is already committed on disk."""
+        evicted = False
+        for cl in list(self._cache_lru.keys()):
+            if (self.work / "layers" / f"L{int(cl):03d}.pt").exists():
+                self._cache_lru.pop(cl, None)
+                evicted = True
+        if evicted:
+            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
             gc.collect()
 
     def clear_layer(self) -> None:
-        if self._cache["layer"] is not None:
-            self._cache["layer"] = None
-            self._cache["layer_idx"] = None
+        if self._cache_lru:
+            self._cache_lru.clear()
             free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         if self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
             self.hsrc.clear_cache()
 
+    def put_layer(self, layer_idx: int, blk: object) -> bool:
+        """Store an already-built layer in the 2-slot LRU cache when RAM/VRAM headroom permits."""
+        li = int(layer_idx)
+        if li in self._cache_lru:
+            self._cache_lru[li] = blk
+            self._cache_lru.move_to_end(li)
+            return True
+        self.evict_committed_layer()
+        max_slots = self._max_cache_slots(li)
+        if max_slots < 2 and self._cache_lru:
+            self.clear_layer()
+        while len(self._cache_lru) >= max_slots:
+            self._cache_lru.popitem(last=False)
+            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
+        self._cache_lru[li] = blk
+        return True
+
     def get_layer(self, layer_idx: int):
-        if self._cache["layer_idx"] == layer_idx and self._cache["layer"] is not None:
-            return self._cache["layer"]
-        self.clear_layer()
-        nxt = self._next_prefetch_layer(layer_idx)
-        blk_new = (self._prefetcher.build(layer_idx, nxt) if self._prefetcher is not None
-                   else self.arch.build_layer(layer_idx))
+        li = int(layer_idx)
+        cached = self._cache_lru.get(li)
+        if cached is not None:
+            self._cache_lru.move_to_end(li)
+            nxt_hit = self._next_prefetch_layer(li)
+            if nxt_hit is not None and self.hsrc is not None and not getattr(self.hsrc, "legacy", True):
+                self.hsrc.prefetch(nxt_hit, unpack_dense=False)
+            return cached
+        self.evict_committed_layer()
+        max_slots = self._max_cache_slots(li)
+        evicted = False
+        while len(self._cache_lru) >= max_slots:
+            self._cache_lru.popitem(last=False)
+            evicted = True
+        if evicted:
+            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
+            if max_slots <= 1 and self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
+                self.hsrc.clear_cache()
+        nxt = self._next_prefetch_layer(li)
+        blk_new = (self._prefetcher.build(li, nxt) if self._prefetcher is not None
+                   else self.arch.build_layer(li))
         if nxt is not None and self.hsrc is not None and not getattr(self.hsrc, "legacy", True):
             self.hsrc.prefetch(nxt, unpack_dense=False)
-        self._cache["layer_idx"], self._cache["layer"] = layer_idx, blk_new
+        self._cache_lru[li] = blk_new
         return blk_new
 
     def close(self) -> None:
@@ -1163,6 +1333,7 @@ class WorkerCoordinator:
                 self._prefetcher.close()
 
     def work_layer(self, name: str, who: str = "worker", *, should_yield=None) -> bool:
+        self.poll_part_errors()
         l = -1 if name == "MTP" else int(name[1:])
         if (self.work / "layers" / f"{name}.pt").exists():
             return False
@@ -1171,7 +1342,9 @@ class WorkerCoordinator:
             store.gate = self.lead_gate_fn
         blk, hl, did = None, None, False
         try:
-            if (l >= 0 and (self.capd / f"{name}.dense.pt").exists() and not (store.dir / "dense.pt").exists()
+            if (l >= 0 and (self.capd / f"{name}.dense.pt").exists()
+                    and not (store.dir / "dense.pt").exists()
+                    and not _part_saver_is_inflight(self._part_saver, store.dir, "dense")
                     and store.claim("dense") and not (store.dir / "dense.pt").exists()):
                 hres = load_dense_task(self.capd / f"{name}.dense.pt")
                 if hres is not None:
@@ -1213,7 +1386,14 @@ class WorkerCoordinator:
                 tp_w = plan_expert_tap_chunks(E, self.a.tap_chunk, self.a.expert_chunk, ctx_t, pfx_t, self.st.experts_module)
                 taps = [f"t{c0:04d}" for c0, _, _ in tp_w]
                 keys_of = {f"t{c0:04d}": ks for c0, _, ks in tp_w}
-                open_ = [t for t in taps if is_claimable(store.dir / f"{t}.claim", [store.dir / f"{k}.pt" for k in keys_of[t]])]
+                open_ = [
+                    t for t in taps
+                    if not all(
+                        (store.dir / f"{k}.pt").exists() or _part_saver_is_inflight(self._part_saver, store.dir, k)
+                        for k in keys_of[t]
+                    )
+                    and is_claimable(store.dir / f"{t}.claim", [store.dir / f"{k}.pt" for k in keys_of[t]])
+                ]
                 calls = None
                 if open_:
                     try:
@@ -1264,17 +1444,19 @@ class WorkerCoordinator:
                                       chunks=store, shared_down_hout=shared_dn_hout,
                                       prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
                                       prior_etap_apps=prior_etap_apps, should_yield=should_yield,
-                                      hall_path=hall_p, n_workers_hint=max(1, int(self.a.capture_shards)))
+                                      hall_path=hall_p, n_workers_hint=self._active_n_workers_hint())
                     del exb, calls, shared_dn_hout
                     did = True
         finally:
-            store.flush()
-            if blk is not None and not (l >= 0 and blk is self._cache["layer"]):
+            # Keep AsyncPartSaver writes in flight across work_layer calls (errors propagate on poll/close/flush)
+            self.poll_part_errors()
+            if blk is not None and not (l >= 0 and self.is_cached(blk)):
                 del blk, hl
                 free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         return did
 
-    def work_dense_shards(self, who: str = "worker", *, only_layer: int | None = None, gate=None) -> bool:
+    def work_dense_shards(self, who: str = "worker", *, only_layer: int | None = None, gate=None, should_yield=None) -> bool:
+        self.poll_part_errors()
         if not self.capd.exists() or self.a.record_to:
             return False
         did = False
@@ -1292,8 +1474,11 @@ class WorkerCoordinator:
             store = self.shared_store_cls(f"L{l:03d}", lead=False, part_saver=self._part_saver)
             if gate is not None:
                 store.gate = gate
-            open_tasks = [mt for mt in man.get("tasks", [])
-                          if is_claimable(store.dir / f"{mt['tag']}.claim", store.dir / f"{mt['tag']}.pt")]
+            open_tasks = [
+                mt for mt in man.get("tasks", [])
+                if not _part_saver_is_inflight(self._part_saver, store.dir, mt["tag"])
+                and is_claimable(store.dir / f"{mt['tag']}.claim", store.dir / f"{mt['tag']}.pt")
+            ]
             if not open_tasks:
                 continue
             blk, pfx = None, self.arch.layer_prefix(l)
@@ -1302,7 +1487,10 @@ class WorkerCoordinator:
                     if not mp.is_file() or (self.work / "layers" / f"L{l:03d}.pt").exists():
                         break
                     tag = mt["tag"]
-                    if (store.dir / f"{tag}.pt").exists() or not store.claim(tag) or (store.dir / f"{tag}.pt").exists():
+                    if ((store.dir / f"{tag}.pt").exists()
+                            or _part_saver_is_inflight(self._part_saver, store.dir, tag)
+                            or not store.claim(tag)
+                            or (store.dir / f"{tag}.pt").exists()):
                         continue
                     try:
                         hres_sub, hout_sub = load_dense_shard_inputs(dcap, man, mt, hsrc=self.hsrc)
@@ -1311,7 +1499,7 @@ class WorkerCoordinator:
                             break
                         raise
                     if blk is None:
-                        blk = self.get_layer(l) if self.a.worker else self.arch.build_layer(l)
+                        blk = self.get_layer(l)
                     t0 = time.time()
                     with self.clock.phase("rounding"):
                         store.before()
@@ -1325,9 +1513,11 @@ class WorkerCoordinator:
                     did = True
                     if who == "worker" and self.cap_coord.has_open_capture():
                         return True
+                    if should_yield is not None and should_yield():
+                        return True
             finally:
-                store.flush()
-                if blk is not None and not (self.a.worker and blk is self._cache["layer"]):
+                self.poll_part_errors()
+                if blk is not None and not self.is_cached(blk):
                     del blk
                     free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
         return did
@@ -1338,6 +1528,7 @@ class WorkerCoordinator:
         idle0, beat_t, idle_sleep = None, time.time(), 0.02
         try:
             while True:
+                self.poll_part_errors()
                 if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
                     idle0 = None
                     idle_sleep = 0.02
@@ -1391,6 +1582,7 @@ class WorkerCoordinator:
                     can_exit = (cur_state["next"] > self.last_app and not pend and not dshards_left
                                 and not mtp_left and not head_left)
                 if can_exit:
+                    self.flush_parts()
                     self.log(f"worker: no work left (phase={cur_phase})")
                     return
                 if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min - 1:
