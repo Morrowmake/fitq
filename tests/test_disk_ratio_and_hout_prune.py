@@ -239,7 +239,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
         assert est_fast["estimated_scratch_ratio_orig"] < 0.7
 
     # 4. fitq plan --json & table expose estimated_scratch_disk_gb and estimated_scratch_ratio_orig cleanly
-    p_args_bal = fq_plan.parser().parse_args([str(dense_dir), "--bpw", "4.0", "--preset", "balanced", "--json"])
+    p_args_bal = fq_plan.parser().parse_args([str(dense_dir), "--bpw", "4.0", "--json"])
     plan_bal = fq_plan.compute_plan(dense_dir, fq_plan.parse_targeting_options(p_args_bal))
     ce_bal = plan_bal["summary"]["conversion_resources"]
     assert ce_bal["estimated_scratch_ratio_orig"] >= 2.0
@@ -247,7 +247,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     tbl_bal = fq_plan.format_plan_table(plan_bal)
     assert "x orig)" in tbl_bal
 
-    p_args_fast = fq_plan.parser().parse_args([str(dense_dir), "--bpw", "4.0", "--preset", "fast", "--json"])
+    p_args_fast = fq_plan.parser().parse_args([str(dense_dir), "--bpw", "4.0", "--quality", "fast", "--json"])
     plan_fast = fq_plan.compute_plan(dense_dir, fq_plan.parse_targeting_options(p_args_fast))
     ce_fast = plan_fast["summary"]["conversion_resources"]
     assert ce_fast["estimated_hout_matrix_gb"] == 0.0

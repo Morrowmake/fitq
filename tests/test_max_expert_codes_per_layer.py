@@ -447,13 +447,13 @@ def test_defaults_fitq20_vs_fitq10_and_cli_wiring(tmp_path: Path):
 
     p_k2 = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--bpw", "3.2", "--preset", "max",
+            str(mdir), str(out), "--bpw", "3.2",
             "--max-expert-codes", "2", "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ])
     )
     p_k3 = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--bpw", "3.2", "--preset", "max",
+            str(mdir), str(out), "--bpw", "3.2",
             "--max-expert-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ])
     )
@@ -462,10 +462,10 @@ def test_defaults_fitq20_vs_fitq10_and_cli_wiring(tmp_path: Path):
     assert pm_cfg["max_expert_codes_per_layer"] == 2
     assert fq_quantize.plan_signature(p_k2) != fq_quantize.plan_signature(p_k3)
 
-    # Smart MoE balanced path forwards --max-expert-codes into plan_map
+    # --fast-conversion forwards --max-expert-codes into plan_map
     p_sm = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--bpw", "3.2", "--preset", "balanced",
+            str(mdir), str(out), "--bpw", "3.2", "--fast-conversion",
             "--max-expert-codes", "1", "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ])
     )
@@ -557,9 +557,9 @@ def test_preset_fast_excludes_slow_expert_trellis_codes_and_keeps_cap_3(tmp_path
     g_uni = automap.generate(mdir, uniform_bits=2.5, quality="fast", fmt="2.0-dev")
     assert _expert_codes(g_uni["width_map"]) == {"fq2p5"}
 
-    # 4. fitq plan CLI with --preset fast excludes slow codes and keeps max_expert_codes_per_layer == 3
+    # 4. fitq plan CLI with legacy --quality fast excludes slow codes and keeps max_expert_codes_per_layer == 3
     r_pf = subprocess.run(
-        [sys.executable, "-m", "fitq", "plan", str(mdir), "--bpw", "2.5", "--preset", "fast", "--json"],
+        [sys.executable, "-m", "fitq", "plan", str(mdir), "--bpw", "2.5", "--quality", "fast", "--json"],
         capture_output=True, text=True,
     )
     assert r_pf.returncode == 0, r_pf.stderr

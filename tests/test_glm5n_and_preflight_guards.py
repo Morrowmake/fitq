@@ -249,7 +249,7 @@ def test_out_overwrite_guard_preflight_dry_run_resume_and_writers(tmp_path: Path
 
     def _make_args(out_p: Path, work_p: Path, *, dry_run: bool = False):
         argv = [
-            str(mdir), str(out_p), "--bpw", "4.0", "--preset", "fast",
+            str(mdir), str(out_p), "--bpw", "4.0", "--fast-conversion",
             "--calib", str(cdir), "--work", str(work_p), "--device", "cpu", "--yes",
         ]
         if dry_run:
@@ -391,7 +391,7 @@ def test_cuda_dev_header_preflight_probe_and_toolchain_metadata(tmp_path: Path, 
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out_cuda = tmp_path / "out_cuda"
     a_cuda = fq_quantize.parser().parse_args([
-        str(mdir), str(out_cuda), "--bpw", "4.0", "--preset", "fast",
+        str(mdir), str(out_cuda), "--bpw", "4.0", "--fast-conversion",
         "--calib", str(cdir), "--device", "cuda", "--gpus", "0", "--dry-run",
     ])
     monkeypatch.setattr(fq_quantize, "parse_gpus", lambda _spec: ["0"])

@@ -143,7 +143,8 @@ def test_top_level_cli_commands_and_aliases(tmp_path: Path):
         assert rc.returncode == 0, f"alias={alias} failed: {rc.stderr}"
         plan = json.loads(rc.stdout)
         assert plan["fitq_format"] == "2.0-dev"
-        assert plan["preset"] == "balanced"
+        assert plan["alloc_mode"] == "lowest-error"
+        assert plan["fast_conversion"] is False
 
 
 def test_fitq_probe_json_and_table_and_mps_mock(monkeypatch):
@@ -179,16 +180,18 @@ def test_fitq_probe_json_and_table_and_mps_mock(monkeypatch):
 
 
 def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path, capsys):
-    # Tiered --help vs --help-all
+    # Tiered --help vs --help-all (zero --preset anywhere!)
     r_def = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help"], capture_output=True, text=True)
     assert r_def.returncode == 0
-    for f in ("--bpw", "--size", "--preset", "--calib", "--gpus", "--shard-gb", "--eval", "--yes", "--help-all"):
+    for f in ("--bpw", "--size", "--mode", "--personal-data", "--fast-conversion", "--calib", "--gpus", "--shard-gb", "--eval", "--yes", "--help-all"):
         assert f in r_def.stdout, f"Tier 1 flag {f} missing from default --help"
+    assert "--preset" not in r_def.stdout
     for adv_only in ("--max-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
         assert adv_only not in r_def.stdout, f"Advanced flag {adv_only} leaked into default --help"
 
     r_all = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help-all"], capture_output=True, text=True)
     assert r_all.returncode == 0
+    assert "--preset" not in r_all.stdout
     for adv_f in ("--format", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
 
@@ -197,12 +200,14 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Default preset = balanced on 2.0-dev: 1-bwd Fisher (128x4), 2-sided H_out, starts=1, no 16x8K, no --effort 2x
+    # Default on 2.0-dev: lowest-error, 1-bwd Fisher (128x4), 2-sided H_out, starts=1, 1x beams
     p_bal = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_bal["fitq_format"] == "2.0-dev"
-    assert p_bal["preset"] == "balanced"
+    assert p_bal["alloc_mode"] == "lowest-error"
+    assert p_bal["fast_conversion"] is False
+    assert "preset" not in p_bal
     assert p_bal["starts"] == 1
     assert p_bal["effort"] is None
     st_bal = {s["name"]: s for s in p_bal["stages"]}
@@ -213,31 +218,21 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert "--effort" not in st_bal["convert"]["argv"]
     assert "--shard-gb" not in st_bal["convert"]["argv"]  # small model <= 8 GiB -> single file
 
-    # --preset max: 1-bwd Fisher (256x4), starts=1, 16x8K long-ctx on raw text, NO --effort 2x on 2.0-dev!
-    p_max = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--preset", "max", "--eval", "--device", "cpu", "--dry-run"])
-    )
-    assert p_max["preset"] == "max"
-    assert p_max["starts"] == 1
-    assert p_max["effort"] is None
-    st_max = {s["name"]: s for s in p_max["stages"]}
-    assert st_max["ingest"]["config"]["long_rows"] == 16
-    assert st_max["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-    assert st_max["sensitivity"]["argv"][st_max["sensitivity"]["argv"].index("--max-rows") + 1] == "256"
-    assert st_max["sensitivity"]["argv"][st_max["sensitivity"]["argv"].index("--probes") + 1] == "4"
-    assert "--effort" not in st_max["convert"]["argv"]
-    assert "eval" in st_max and str(out / "eval_report.json") in st_max["eval"]["argv"]
-
-    # --preset fast: 1-bwd Fisher (128x2), 1-sided H_in only, skips H_out, starts=1
+    # --fast-conversion (Option A): keeps 1-bwd Fisher (128x4) + 2-sided H_out, enables --effort fast (KNEE_SAFE_KEEP), starts=1!
     p_fast = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--preset", "fast", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--fast-conversion", "--eval", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
+    assert p_fast["fast_conversion"] is True
+    assert p_fast["starts"] == 1
+    assert p_fast["effort"] == "fast"
     st_fast = {s["name"]: s for s in p_fast["stages"]}
     assert st_fast["sensitivity"]["module"] == "fitq.budget.fisher_sens"
     assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--max-rows") + 1] == "128"
-    assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--probes") + 1] == "2"
-    assert "hout" not in st_fast
-    assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--rounding") + 1] == "onesided"
+    assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--probes") + 1] == "4"
+    assert "plan_map" in st_fast and "hout" in st_fast
+    assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--rounding") + 1] == "twosided"
+    assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--effort") + 1] == "fast"
+    assert "eval" in st_fast and str(out / "eval_report.json") in st_fast["eval"]["argv"]
 
     # Bug 1 & Bug 5 fix: --size 14G + --shard-gb auto triggers 4 GiB shards on > 8 GiB Qwen4-like MoE, and 2.5 bpw needs NO --allow-lowbit on 2.0!
     p_big = fq_quantize.build_plan(
@@ -275,9 +270,9 @@ def test_max_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # --max-codes wired cleanly into plan, quantize, plan_map (--preset max), and automap.generate
+    # --max-codes wired cleanly into plan, quantize, plan_map, and automap.generate
     p_mc = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--preset", "max", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_mc["max_codes"] == 3
     pm_cfg = next(s for s in p_mc["stages"] if s["name"] == "plan_map")["config"]
@@ -312,7 +307,7 @@ def test_fitq_plan_positional_fitq2_bitrate_menu_and_preflight_card(tmp_path: Pa
     assert menu["fitq_format"] == "2.0-dev"
     assert [row["bpw"] for row in menu["rows"]] == [2.0, 2.5, 3.0, 3.5, 4.0, 5.0]
     assert all(row["host_table_gb"] > 20.0 for row in menu["rows"])
-    assert all(row["gpu_weights_gib"] > 0.0 and row["eta_balanced"].startswith("~") for row in menu["rows"])
+    assert all(row["gpu_weights_gib"] > 0.0 and row["eta_default"].startswith("~") and row["eta_fast_conversion"].startswith("~") for row in menu["rows"])
 
     r_txt = subprocess.run([sys.executable, "-m", "fitq", "plan", str(mdir)], capture_output=True, text=True)
     assert r_txt.returncode == 0, r_txt.stderr
@@ -333,7 +328,7 @@ def test_fitq_plan_positional_fitq2_bitrate_menu_and_preflight_card(tmp_path: Pa
     assert "FITQ 2.0 · Preflight Check" in card
     assert "host tables" in card
     assert "4 GiB shards" in card
-    assert "--preset max" in card and "--preset fast" in card
+    assert "--fast-conversion" in card and "--preset" not in card
 
     assert cli_ux.confirm_long_run(7200.0, yes=True) is True
     assert cli_ux.confirm_long_run(1200.0, yes=False) is True
@@ -461,9 +456,9 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # 1. --head, --mtp-code (with --mtp keep), and --seed forward cleanly to sensitivity (--preset max) + convert
+    # 1. --head, --mtp-code (with --mtp keep), and --seed forward cleanly to sensitivity + convert
     a = fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "4.0", "--preset", "max", "--calib", str(cdir),
+        str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
         "--head", "fq6", "--mtp", "keep", "--mtp-code", "fq5", "--seed", "42",
         "--device", "cpu", "--dry-run",
     ])

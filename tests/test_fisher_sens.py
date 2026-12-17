@@ -603,22 +603,25 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
         ]))
 
     for mdir in (moe_dir, dense_dir):
-        # fast: 128 x P=2, 1-sided H_in (skips H_out), --effort fast
-        p_fast = _plan(mdir, "--preset", "fast", "--calib", str(cdir))
+        # --fast-conversion (Option A): keeps 1-bwd Fisher (128x4) + 2-sided H_out, enables --effort fast, starts=1
+        p_fast = _plan(mdir, "--fast-conversion", "--calib", str(cdir))
         st_f = {s["name"]: s for s in p_fast["stages"]}
+        assert p_fast["fast_conversion"] is True
+        assert p_fast["starts"] == 1
         assert p_fast["sensitivity_method"] == "fisher"
         assert st_f["sensitivity"]["module"] == "fitq.budget.fisher_sens"
         av_f = st_f["sensitivity"]["argv"]
         assert av_f[av_f.index("--max-rows") + 1] == "128"
-        assert av_f[av_f.index("--probes") + 1] == "2"
-        assert "plan_map" in st_f and "hout" not in st_f
-        assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "onesided"
+        assert av_f[av_f.index("--probes") + 1] == "4"
+        assert "plan_map" in st_f and "hout" in st_f
+        assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "twosided"
         assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
 
-        # balanced (default): 128 x P=4, 2-sided H_out, all codes
+        # default: 128 x P=4, 2-sided H_out, all codes, 1x beams, starts=1
         p_bal = _plan(mdir, "--calib", str(cdir))
         st_b = {s["name"]: s for s in p_bal["stages"]}
-        assert p_bal["preset"] == "balanced"
+        assert p_bal["fast_conversion"] is False
+        assert p_bal["alloc_mode"] == "lowest-error"
         assert p_bal["sensitivity_method"] == "fisher"
         assert st_b["sensitivity"]["module"] == "fitq.budget.fisher_sens"
         av_b = st_b["sensitivity"]["argv"]
@@ -628,8 +631,8 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
         assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
         assert "--effort" not in st_b["convert"]["argv"]
 
-        # max: 256 x P=4, 2-sided H_out, 16x8K long rows (when ingesting raw text), all codes
-        p_max = _plan(mdir, "--preset", "max")
+        # legacy --quality max: 256 x P=4, 2-sided H_out, 16x8K long rows (when ingesting raw text)
+        p_max = _plan(mdir, "--quality", "max")
         st_m = {s["name"]: s for s in p_max["stages"]}
         assert p_max["sensitivity_method"] == "fisher"
         assert st_m["sensitivity"]["module"] == "fitq.budget.fisher_sens"
@@ -641,9 +644,9 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
         assert st_m["ingest"]["config"]["long_seq_len"] == 8192
         assert "plan_map" in st_m and "hout" in st_m
 
-    # --max-expert-codes stays orthogonal to --preset across fast/balanced/max
-    for pr in ("fast", "balanced", "max"):
-        p_k2 = _plan(moe_dir, "--preset", pr, "--max-expert-codes", "2", "--calib", str(cdir))
+    # --max-expert-codes stays orthogonal to --fast-conversion
+    for extra_fc in ((), ("--fast-conversion",)):
+        p_k2 = _plan(moe_dir, *extra_fc, "--max-expert-codes", "2", "--calib", str(cdir))
         pm_cfg = next(s for s in p_k2["stages"] if s["name"] == "plan_map")["config"]
         assert p_k2["max_expert_codes_per_layer"] == 2
         assert pm_cfg["max_expert_codes_per_layer"] == 2
@@ -651,7 +654,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     # Multi-GPU row sharding plan emits shard_merge on fitq.budget.fisher_sens (no clean_cache needed)
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     p_mg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(moe_dir), str(out), "--bpw", "3.2", "--preset", "balanced",
+        str(moe_dir), str(out), "--bpw", "3.2",
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
     s_mg = next(s for s in p_mg["stages"] if s["name"] == "sensitivity")
@@ -662,7 +665,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     assert "--merge" in s_mg["multi_gpu"]["merge_argv"]
 
     # Opt-in --sensitivity-method legacy preserves legacy Smart MoE / auto_sensitivity path
-    p_leg = _plan(moe_dir, "--preset", "max", "--sensitivity-method", "legacy", "--calib", str(cdir))
+    p_leg = _plan(moe_dir, "--quality", "max", "--sensitivity-method", "legacy", "--calib", str(cdir))
     st_l = {s["name"]: s for s in p_leg["stages"]}
     assert p_leg["sensitivity_method"] == "legacy"
     assert st_l["sensitivity"]["module"] == "fitq.budget.auto_sensitivity"

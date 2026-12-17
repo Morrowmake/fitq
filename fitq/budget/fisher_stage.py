@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Preset wiring, stage builders, and allocator integration helpers for 1-Backward-Pass Fisher sensitivity.
+"""Stage builders and allocator integration helpers for 1-Backward-Pass Fisher sensitivity.
 
 Keeps ``fitq/quantize.py`` and ``fitq/budget/automap.py`` cohesive and well below the 2,050-line cap
 while preserving frozen FITQ 1.0 behavior 100% untouched.
@@ -27,14 +27,13 @@ VALID_SENSITIVITY_METHODS: tuple[str, ...] = ("auto", "fisher", "hybrid", "legac
 LOOPED_HYBRID_METHOD: str = "looped_qbg_fisher_hybrid"
 DEFAULT_LOOPED_HYBRID_DEPTH_BETA: float = 0.8
 
-# Locked FITQ 2.0-dev 3-preset Fisher matrix (rows, probes):
-#   - fast:     128 rows x P=2 probes + 1-sided H_in (skips H_out) + skips slow codes (fq1p5/2p5/4p5)
-#   - balanced: 128 rows x P=4 probes + 2-sided H_out + all codes (default)
-#   - max:      256 rows x P=4 probes + 2-sided H_out + 16x8K long rows + all codes
-FISHER_PRESET_CONFIG: dict[str, tuple[int, int]] = {
-    "fast": (128, 2),
+# FITQ 2.0-dev 1-Bwd Fisher rows x probes configuration (default: 128 rows x P=4 probes,
+# kept identically under --fast-conversion; legacy --quality max/fast overrides preserved for compat).
+FISHER_QUALITY_CONFIG: dict[str, tuple[int, int]] = {
+    "standard": (128, 4),
     "balanced": (128, 4),
     "max": (256, 4),
+    "fast": (128, 2),
 }
 
 
@@ -121,10 +120,10 @@ def resolve_sensitivity_method(
     return m
 
 
-def fisher_preset_rows_probes(preset: str) -> tuple[int, int]:
-    """Return ``(max_rows, n_probes)`` for a FITQ 2.0-dev preset (``fast`` | ``balanced`` | ``max``)."""
-    p = str(preset).strip().lower()
-    return FISHER_PRESET_CONFIG.get(p, FISHER_PRESET_CONFIG["balanced"])
+def fisher_rows_probes(quality: str = "standard") -> tuple[int, int]:
+    """Return ``(max_rows, n_probes)`` for FITQ 2.0-dev 1-Bwd Fisher (default ``128 x 4``)."""
+    q = str(quality).strip().lower()
+    return FISHER_QUALITY_CONFIG.get(q, FISHER_QUALITY_CONFIG["standard"])
 
 
 def detect_sensitivity_method(sensitivity_dir: Path | str | None) -> tuple[str | None, str | None]:
@@ -264,7 +263,7 @@ def build_fisher_sensitivity_stages(
     effective_width_map: str | None,
     stage_device: str,
     gpus: list[str],
-    preset: str,
+    quality: str = "standard",
     opts: dict[str, Any],
     offload_argv: list[str],
     eff_seq_len: int,
@@ -283,7 +282,7 @@ def build_fisher_sensitivity_stages(
     from fitq.budget.solver import build_automap_kwargs
 
     sens_dir = work_dir / "sensitivity"
-    max_rows, n_probes = fisher_preset_rows_probes(preset)
+    max_rows, n_probes = fisher_rows_probes(quality)
 
     def _fisher_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
         cmd = [
@@ -368,7 +367,7 @@ def build_looped_hybrid_sensitivity_stages(
     effective_width_map: str | None,
     stage_device: str,
     gpus: list[str],
-    preset: str,
+    quality: str = "standard",
     opts: dict[str, Any],
     offload_argv: list[str],
     eff_seq_len: int,
@@ -387,7 +386,7 @@ def build_looped_hybrid_sensitivity_stages(
     from fitq.budget.solver import build_automap_kwargs
 
     sens_dir = work_dir / "sensitivity"
-    max_rows, n_probes = fisher_preset_rows_probes(preset)
+    max_rows, n_probes = fisher_rows_probes(quality)
 
     def _hybrid_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
         cmd = [
@@ -475,7 +474,7 @@ def build_legacy_sensitivity_stages(
     effective_width_map: str | None,
     stage_device: str,
     gpus: list[str],
-    preset: str,
+    quality: str = "standard",
     opts: dict[str, Any],
     offload_argv: list[str],
     eff_probe_pair: str,
@@ -501,7 +500,7 @@ def build_legacy_sensitivity_stages(
             "--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
             "--device", dev_s, "--probe-pair", eff_probe_pair,
         ]
-        if preset in ("balanced", "fast"):
+        if quality in ("standard", "balanced", "fast"):
             cmd += ["--max-rows", "16"]
         if seed_explicit:
             cmd += ["--seed", str(seed_val)]

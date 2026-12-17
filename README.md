@@ -65,13 +65,13 @@ FITQ's primary performance comparator is **EXL3 and other `FP16`-output trellis 
 
 ## Conversion Speed Highlights (FITQ `2.0-dev` Converter)
 
-FITQ 2.0 ships fused CUDA trellis encoders (`V16`/`V8`/`V4`) with `0` register spills, auto-routed CPU-BLAS FP64 Cholesky prefetching for `1/64`-FP64 consumer and workstation GPUs, Triton lower-triangle SYRK, cross-layer multi-GPU pipelining, and Smart MoE (`--preset balanced`) + `Knee_Safe` (`--preset fast`) presets (`--starts 1` default):
+FITQ 2.0 ships fused CUDA trellis encoders (`V16`/`V8`/`V4`) with `0` register spills, auto-routed CPU-BLAS FP64 Cholesky prefetching for `1/64`-FP64 consumer and workstation GPUs, Triton lower-triangle SYRK, cross-layer multi-GPU pipelining, 1-Backward-Pass Fisher sensitivity, and `--fast-conversion` half-width beams (`--starts 1` default):
 
 | Hardware | Conversion Speed Highlight | Status |
 |---|---|---|
-| **`1× NVIDIA RTX PRO 6000` (`96 GB`, `sm_120`, `1/64` FP64)** | Fused CUDA encoders hit **`114K` tiles/s** (`3.20 bpw` MoE mix, `1.99×` speedup) and **`98.5K` tiles/s** (`2.00 bpw` mix); `256`-expert MoE LDLQ **`33.5–36.6 ms/expert`** (`1.93–2.04×` faster); `100%` of `17,408×17,408` FP64 Cholesky latency hidden behind GPU LDLQ. Full-model E2E (`starts=1`): `35B-A3B` MoE `3.20 bpw` **`~28 min`** (`fast`) / **`~52 min`** (`balanced`) / **`~65 min`** (`max`); `27B` Dense `3.50 bpw` **`~40 min`** (`fast`) / **`~58 min`** (`balanced`) / **`~69 min`** (`max`). | Kernel & layer timings `[measured]`; full-model E2E `[calculated]` |
+| **`1× NVIDIA RTX PRO 6000` (`96 GB`, `sm_120`, `1/64` FP64)** | Fused CUDA encoders hit **`114K` tiles/s** (`3.20 bpw` MoE mix, `1.99×` speedup) and **`98.5K` tiles/s** (`2.00 bpw` mix); `256`-expert MoE LDLQ **`33.5–36.6 ms/expert`** (`1.93–2.04×` faster); `100%` of `17,408×17,408` FP64 Cholesky latency hidden behind GPU LDLQ. | Kernel & layer timings `[measured]` |
 | **`1× NVIDIA GeForce RTX 3090` (`24 GB`, `sm_86`, `1/64` FP64)** | All 15 fused encoders run at **`14.9K–62.2K` tiles/s** (`+4–17%` from `99 KiB` SMEM occupancy tuning, `0` register spills, `0` `compute-sanitizer` errors); Triton SYRK **`3.77–4.82×`** faster than cuBLAS on BF16 Gram matrices; overlapped CPU-BLAS FP64 Cholesky prefetcher hides **`97.2%`** of `17,408×17,408` Cholesky latency (`1.40×` faster wide dense triad: `47.9 s → 34.3 s`, `12.54 GiB` peak reserved VRAM inside `24 GB`); `32`-expert MoE chunk `gate_up` **`9.22 s`** / `down` 2-sided **`5.30 s`** (`<= 4.21 GiB` reserved VRAM). | `[measured]` |
-| **`4× Datacenter sm_80` (`64 GB` HBM2e, `180 W`, `1/2` FP64)** | Full 40-layer `35B-A3B` MoE `3.20 bpw` (`starts=1`): **`52.9 min`** convert + **`5.6 min`** `H_out` + **`43.8 min`** full sensitivity (`verify` **`33 s`**, `84`-doc `eval` **`4.9 min`**). Preset scaling at `starts=1`: `--preset balanced` (Smart MoE, skipping full sensitivity) runs **`~1.21–1.35×`** faster E2E on MoE; `--preset fast` (1-sided `H_in` + `Knee_Safe` beams) runs **`~1.69–1.79×`** faster E2E on MoE and **`~2.95–4.51×`** faster E2E on `27B` Dense vs. full-sensitivity `max`. | 40L E2E `[measured]`; preset scaling `[calculated]` |
+| **`4× Datacenter sm_80` (`64 GB` HBM2e, `180 W`, `1/2` FP64)** | Full 40-layer `35B-A3B` MoE `3.20 bpw` (`starts=1`, 1-Bwd Fisher + 2-sided `H_out`): **`58.8 min`** E2E (`41.7 min` convert + `5.0 min` `H_out`, `verify` **`33 s`**, `84`-doc `eval` **`4.9 min`**). Passing `--fast-conversion` keeps 1-Bwd Fisher + 2-sided `H_out` while using half-width beams at `< 0.5%` quality cost. | 40L E2E `[measured]` |
 
 ---
 
@@ -96,7 +96,7 @@ Full benchmark receipts, model cards, and serving recipes (launching first on Te
 
 | Target / Component | Status | Notes |
 |---|---|---|
-| **FITQ Converter (`fitq probe \| plan \| convert \| self-calib \| verify \| eval \| eval-compare \| drafter`)** | **Active (`2.0-dev`) & tested** | Open-source Apache-2.0 Python package with fused NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders; 6-flag everyday `fitq convert` CLI + official [`SKILL.md`](SKILL.md); container v2 with optional storage-group sharding (`--shard-gb auto`), FP32 linear scales, block-128 `A8`, Smart MoE & `Knee_Safe` presets, multi-GPU sharding, auto CPU-BLAS FP64 Cholesky prefetch, and automatic generic Hugging Face dense & MoE support. |
+| **FITQ Converter (`fitq probe \| plan \| collect \| convert \| self-calib \| heal \| verify \| eval \| eval-compare \| drafter`)** | **Active (`2.0-dev`) & tested** | Open-source Apache-2.0 Python package with fused NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders; everyday `fitq convert` CLI (`--mode`, `--fast-conversion`, `--personal-data`, `--text`/`--calib`) + official [`SKILL.md`](SKILL.md); container v2 with optional storage-group sharding (`--shard-gb auto`), FP32 linear scales, block-128 `A8`, 1-Bwd Fisher sensitivity, opt-in `+0 B` `fitq heal`, multi-GPU sharding, auto CPU-BLAS FP64 Cholesky prefetch, and automatic generic Hugging Face dense & MoE support. |
 | **Normative C99 decoders (`check_spec.py` & `check_spec_20.py`) & Python reader (`reader2/`)** | **Tested** | Frozen `1.0`: `19 / 19` vectors + `3 / 3` golden files pass (`check_spec.py --plant-fault` RED). Draft `2.0-dev`: `19 / 19` vectors (all 15 `fq` codes + 4 short rings), signed-`i8` factored-`centre`, block-128 `A8` ties, and sharded container v2 pass (`check_spec_20.py --plant-fault` RED). (`reader2/` covers frozen `1.0`; v2 reader support follows format freeze.) |
 | **NVIDIA CUDA Serving — Ampere (`sm_80` / `sm_86`)** | **Hardware-tested & tuned (FITQ 1.0)** | First-generation FITQ 1.0 kernels live in TensorFold; verified by contract tests, sanitizers, and live serving benchmarks. FITQ 2.0 serving kernels follow format freeze. |
 | **NVIDIA CUDA Serving — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Converter hardware-tested · Serving early** | FITQ 2.0 **converter** is hardware-tested and tuned on Blackwell (`sm_120`, RTX PRO 6000) and Ampere (`sm_80`/`sm_86`). Serving kernels are not yet tuned for Ada, Hopper, or Blackwell. |
@@ -127,7 +127,7 @@ Full benchmark receipts, model cards, and serving recipes (launching first on Te
 | [`fitq/`](fitq/) | Open-source FITQ Python package (`fitq probe`, `fitq plan`, `fitq convert`, `fitq self-calib`, `fitq verify`, `fitq eval`, `fitq eval-compare`, `fitq drafter`), fused CUDA / ROCm HIP / Apple Metal trellis encoders, two-sided `H_in`/`H_out` LDLQ, sensitivity & Smart MoE allocation, and model plugins |
 | [`SKILL.md`](SKILL.md) | Official AI coding-agent skill for planning, converting, monitoring, verifying, and evaluating FITQ 2.0 checkpoints across CUDA, ROCm, and Apple Silicon |
 | [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md) | Living working draft specification for **FITQ 2.0** (container v2, 15-code `fq0p5..fq6` ladder, FP32 linear scales, block-128 `A8`, drafter pairing, sharded storage) |
-| [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: presets, `--role-widths`, calibration text, held-out `fitq eval`, hardware sizing, and adding new model architectures |
+| [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: allocation modes, `--fast-conversion`, `--personal-data`, `--role-widths`, calibration text, held-out `fitq eval`, hardware sizing, and adding new model architectures |
 | [`FORMAT.md`](FORMAT.md) | Frozen **FITQ 1.0** binary specification, seven `t2`–`t6` code types, normative C99 reference decoder, and 19 test vectors |
 | [`check_spec_20.py`](check_spec_20.py) | Standalone C99 reference decoder & container v2 conformance checker (`19` vectors + signed-`i8` + block-128 `A8` + sharded `weights_sha256` + `--plant-fault` RED control) |
 | [`check_spec.py`](check_spec.py) | Extracts and compiles the frozen FITQ 1.0 C99 decoder from `FORMAT.md` (`19` vectors + `--plant-fault` RED control) |
@@ -169,7 +169,7 @@ pip install -e ".[cuda]"   # NVIDIA CUDA or AMD ROCm/HIP (with ROCm PyTorch)
 
 ### Using FITQ with AI Coding Agents (`SKILL.md`)
 
-This repository ships an official agent skill at [`SKILL.md`](SKILL.md) (standard YAML frontmatter + workflow). Point your coding agent at `SKILL.md` (or install it into your agent's skills folder) to get automatic `< 2 s` hardware discovery via `fitq probe --json`, zero-weight-load sizing menus via `fitq plan <MODEL> --json`, plain-English preset & vision/table/TP guidance, live GPU/RAM/disk monitoring, and full `fitq verify` + `fitq eval` ship gates.
+This repository ships an official agent skill at [`SKILL.md`](SKILL.md) (standard YAML frontmatter + workflow). Point your coding agent at `SKILL.md` (or install it into your agent's skills folder) to get automatic `< 2 s` hardware discovery via `fitq probe --json`, zero-weight-load sizing menus via `fitq plan <MODEL> --json`, plain-English mode/personal-calibration/vision/table/TP guidance, live GPU/RAM/disk monitoring, and full `fitq verify` + `fitq eval` ship gates.
 
 ### 1. Probe hardware & preview a bitrate menu (no GPU load)
 
@@ -188,20 +188,21 @@ fitq plan Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
 
 ### 2. Convert a model end-to-end (`fitq convert`)
 
-`fitq convert MODEL OUT` keeps **6 everyday flags** in `--help` (`--bpw`/`--size`, `--preset`, `--calib`, `--gpus`, `--shard-gb`, `--eval`, plus `-y`; run `fitq convert --help-all` for advanced flags; `fitq quantize` stays available as a backward-compatible alias):
+`fitq convert MODEL OUT` keeps everyday flags front-and-center in `--help` (`--bpw`/`--size`, `--mode`, `--personal-data`, `--fast-conversion`, `--calib`/`--text`, `--gpus`, `--shard-gb`, `--eval`, plus `-y`; run `fitq convert --help-all` for advanced flags; `fitq quantize` is a full alias):
 
 ```bash
-# Default balanced preset (2-sided H_out, Smart MoE on MoE >= 1.75 bpw, auto 4 GiB sharding > 8 GiB, all visible GPUs)
+# Default lowest-error mode (1-Bwd Fisher sensitivity, 2-sided H_out, auto 4 GiB sharding > 8 GiB, all visible GPUs)
 fitq convert Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --bpw 3.5
 
-# Target a GPU weight size with automatic post-conversion verify + held-out eval
-fitq convert /path/to/My-MoE ./My-MoE-FITQ-14G --size 14G --preset balanced --eval
+# Target a GPU weight size with faster half-width beams (< 0.5% quality cost) + automatic verify & eval
+fitq convert /path/to/My-MoE ./My-MoE-FITQ-14G --size 14G --fast-conversion --eval
 
-# Flagship quality (full 32-row sensitivity + 16x8K long-context calibration + 2-sided H_out)
-fitq convert /path/to/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --preset max --eval -y
+# Peak serving throughput (uniform routed experts per MoE layer)
+fitq convert /path/to/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --mode fastest-serve --eval -y
 
-# Quick turnaround (1-sided H_in, Knee_Safe fast beams, Smart MoE on MoE)
-fitq convert /path/to/My-Model ./My-Model-FITQ-4.0bpw --bpw 4.0 --preset fast -y
+# Personalize to your own coding sessions (auto-enables personal-calibration weighting)
+fitq collect --project my-app -o my_sessions.jsonl
+fitq convert /path/to/My-MoE ./My-MoE-FITQ-3.2bpw --bpw 3.2 --personal-data my_sessions.jsonl --eval -y
 
 # Manual per-role width shortcut (auto-skips sensitivity, no --bpw needed, keeps full LDLQ rounding)
 fitq convert /path/to/My-MoE ./My-MoE-FITQ-6core-4exp --role-widths core=6,experts=4
@@ -209,11 +210,13 @@ fitq convert /path/to/My-MoE ./My-MoE-FITQ-6core-4exp --role-widths core=6,exper
 
 Everyday & key advanced options:
 - **Targets (`--bpw` / `--size` / `--role-widths`):** `--bpw B` (`0.5..8.0` on 2.0-dev, `2.0..8.0` on 1.0), `--size 14G` (target GPU weight size; host tables shown separately), or `--role-widths core=6,experts=4` (MoE) / `core=6,mlp=4` (Dense) to pin every role directly (`core` expands to `attn`, `linear_attn`, `shared`, `mlp`; omits `--bpw` and skips sensitivity automatically). Advanced `--vram SIZE --context TOK [--cards N] [--parallel tp|pp]` planning (including asymmetric comma-separated `--vram 32G,24G`) is also supported.
-- **Presets (`--preset balanced|max|fast`, all `--starts 1` by default):**
-  - `balanced` *(default)* — two-sided `H_in` + `H_out` LDLQ; on MoE `>= 1.75 bpw`, runs **Smart MoE** (a single fast routing+energy pass skipping full 2-point sensitivity); on Dense or MoE `< 1.75 bpw`, runs lighter 16-row sensitivity.
-  - `max` — flagship quality: full 32-row sensitivity + low-bit verification + `16×8K` long-context calibration + two-sided `H_out`.
-  - `fast` — quickest turnaround: one-sided `H_in` only (skips `H_out`), `Knee_Safe` fast beams, and Smart MoE on MoE models.
-- **Calibration (`--calib` / `--text`, repeatable):** defaults offline to the bundled **v4 7-domain corpus** (`6,947` permissive-license records across `agentic`, `code`, `chat`, `multilingual`, `stem`, `long_context`, `structured`) with `--pack-mode single-doc` (zero cross-document seam contamination) and automatic MoE expert coverage sizing. Accepts `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>[:<subset>[:<split>]]`.
+- **Allocation modes (`--mode lowest-error|fastest-serve|personal-calibration`, `--starts 1` default everywhere):**
+  - `lowest-error` *(default)* — 1-Bwd Fisher sensitivity + 2-sided `H_out` + up to 3 routed-expert widths per MoE layer (`--max-expert-codes 3`).
+  - `fastest-serve` — uniform routed experts per MoE layer (`<= 1` code/layer) for peak serving throughput while keeping full cross-layer sensitivity allocation.
+  - `personal-calibration` — prioritizes experts exercised by `--personal-data FILE` with a safe 2-step floor. Passing `--personal-data FILE` works standalone (auto-enabling personal-calibration) or combined cleanly with `--mode lowest-error` or `--mode fastest-serve`.
+- **Faster conversion (`--fast-conversion`):** keeps 1-Bwd Fisher sensitivity and 2-sided `H_out` while using half-width search beams (`< 0.5%` quality cost).
+- **Bring-your-own calibration (`--calib` / `--text`, repeatable — works in ANY mode):** defaults offline to the bundled **v4 7-domain corpus** (`6,947` permissive-license records across `agentic`, `code`, `chat`, `multilingual`, `stem`, `long_context`, `structured`) with `--pack-mode single-doc` (zero cross-document seam contamination) and automatic MoE expert coverage sizing. Accepts `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>[:<subset>[:<split>]]`.
+- **Optional `+0 B` healing (`--heal` / `fitq heal`):** opt-in FP32 row-scale KL healing (recommended when base KL `>= 0.06`, i.e. Dense `<= 3.5 bpw` or MoE `<= 2.75 bpw`).
 - **Multi-GPU & sharding (`--gpus auto`, `--shard-gb auto`):** `--gpus auto` shards sensitivity, Smart MoE routing, `H_out`, and conversion across all visible GPUs (auto-detecting CUDA / ROCm / Apple MPS); `--shard-gb auto` writes dedup-friendly `4 GiB` storage-group shards on `> 8 GiB` FITQ 2.0 models (pass `--shard-gb 0` for a single `model.fitq` file).
 - **Special blocks & TP safety (`--help-all`):** `--vision int8|exact|omit` (`int8` default), `--mtp keep|omit` (`keep` default; override with `--mtp-code fq5|asshipped`), `--table int8row|fq2..fq6|exact` (`int8row` default; `--table fq6` or `fq4` saves `25–30 GB` of host RAM/disk on large PLE/n-gram models), `--embedding int8row|fq2..fq6|exact`, `--head plain8|fq6|exact`, `--prefer-speed` / `--max-codes N`, and universal multi-node TP compatibility by default (`--single-node` opt-in strictly for 1-GPU non-TP deployments).
 - **Cryptographic crash-resume & memory bounds:** every stage checkpoints atomically into `<out>.work` keyed by a SHA-256 plan signature; if interrupted (Ctrl-C, reboot, or stop), re-running the exact same command resumes cleanly from the last completed stage or layer and deletes `<out>.work` once `fitq verify` passes. `--offload-experts auto` streams `mmap` expert chunks for giant MoE layers automatically, and `--low-disk` / `--max-ram` bound storage and host RAM.
@@ -253,7 +256,7 @@ fitq eval-compare ./eval_a.json ./eval_b.json --out ./compare.json
 fitq drafter /path/to/DFlash2 ./Qwen3-8B-FITQ-3.5bpw ./DFlash2-FITQ
 ```
 
-For complete walkthroughs, presets, calibration details, and adding new model architectures, see [`docs/CONVERTING.md`](docs/CONVERTING.md).
+For complete walkthroughs, allocation modes, calibration details, and adding new model architectures, see [`docs/CONVERTING.md`](docs/CONVERTING.md).
 
 ---
 

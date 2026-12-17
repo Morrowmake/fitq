@@ -83,11 +83,6 @@ def resolve_alloc_mode(
             "--mode personal-calibration requires --personal-data <path> "
             "(a file or directory of representative logs, sessions, or text)"
         )
-    if p_raw is not None and m_raw in ("lowest-error", "fastest-serve"):
-        raise error_cls(
-            f"--personal-data cannot be combined with --mode {m_raw!r}; "
-            "omit --mode or pass --mode personal-calibration"
-        )
 
     eff_mec = max_expert_codes_per_layer
     if eff_mec is not None and (isinstance(eff_mec, bool) or int(eff_mec) not in (0, 1, 2, 3)):
@@ -113,7 +108,7 @@ def resolve_alloc_mode(
         scoring = "usage_weighted"
     else:
         safe_floor = False
-        scoring = "blended"
+        scoring = "usage_weighted" if p_raw is not None else "blended"
 
     return {
         "alloc_mode": eff_mode,
@@ -132,6 +127,7 @@ def resolve_automap_mode_state(
     is_moe: bool,
     max_expert_codes_per_layer: int | None,
     expert_safe_floor: bool,
+    has_personal_data: bool = False,
     error_cls: type[Exception] = ValueError,
 ) -> tuple[str | None, int | None, bool, str]:
     """Resolve ``(eff_alloc_mode, eff_max_expert_codes, eff_safe_floor, scoring_mode)`` for ``automap.generate``."""
@@ -166,7 +162,39 @@ def resolve_automap_mode_state(
         if max_expert_codes_per_layer is not None
         else (3 if is_moe else None)
     )
-    return eff_mode, eff_mec, bool(expert_safe_floor), "blended"
+    scoring = "usage_weighted" if has_personal_data else "blended"
+    return eff_mode, eff_mec, bool(expert_safe_floor), scoring
+
+
+def blend_personal_sens_curves(
+    base_curves: dict[str, dict[str, float]],
+    pers_curves: dict[str, dict[str, float]] | None,
+    *,
+    weight: float = 0.5,
+) -> dict[str, dict[str, float]]:
+    """Scale-normalized blend of general and personal cross-layer unit sensitivity curves."""
+    if not pers_curves:
+        return base_curves
+    w = max(0.0, min(1.0, float(weight)))
+    common = [uid for uid in base_curves if uid in pers_curves]
+    if not common:
+        return base_curves
+    base_tot = sum(sum(max(0.0, float(v)) for v in base_curves[uid].values()) for uid in common)
+    pers_tot = sum(sum(max(0.0, float(v)) for v in pers_curves[uid].values()) for uid in common)
+    if base_tot <= 1e-18 or pers_tot <= 1e-18:
+        return base_curves
+    scale = base_tot / pers_tot
+    out: dict[str, dict[str, float]] = {}
+    for uid, row in base_curves.items():
+        p_row = pers_curves.get(uid)
+        if not p_row:
+            out[uid] = dict(row)
+            continue
+        out[uid] = {
+            k: ((1.0 - w) * float(v) + w * float(p_row[k]) * scale) if k in p_row else float(v)
+            for k, v in row.items()
+        }
+    return out
 
 
 def compute_blended_expert_weights(
@@ -338,7 +366,7 @@ def build_personal_calibration_stages(
     work_dir: Path,
     stage_device: str,
     gpus: list[str],
-    preset: str,
+    quality: str = "standard",
     opts: dict[str, Any],
     offload_argv: list[str],
     eff_seq_len: int,
@@ -356,7 +384,7 @@ def build_personal_calibration_stages(
 ) -> tuple[list[dict[str, Any]], Path]:
     """Build ``ingest_personal`` (when raw text) + ``sensitivity_personal`` (1-GPU or multi-GPU shard-merge) stages."""
     import json
-    from fitq.budget.fisher_stage import fisher_preset_rows_probes
+    from fitq.budget.fisher_stage import fisher_rows_probes
 
     stages: list[dict[str, Any]] = []
     if is_prebuilt:
@@ -384,7 +412,7 @@ def build_personal_calibration_stages(
         })
 
     pers_sens_dir = work_dir / "sensitivity_personal"
-    max_rows, n_probes = fisher_preset_rows_probes(preset)
+    max_rows, n_probes = fisher_rows_probes(quality)
 
     def _pfisher_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
         cmd = [
@@ -453,7 +481,7 @@ def build_all_sensitivity_stages(
     effective_width_map: str | None,
     stage_device: str,
     gpus: list[str],
-    preset: str,
+    quality: str = "standard",
     opts: dict[str, Any],
     offload_argv: list[str],
     eff_seq_len: int,
@@ -485,11 +513,11 @@ def build_all_sensitivity_stages(
 
     personal_stages: list[dict[str, Any]] = []
     pers_sens_dir: Path | None = None
-    if opts.get("alloc_mode") == "personal-calibration" and personal_data is not None:
+    if personal_data is not None:
         personal_stages, pers_sens_dir = build_personal_calibration_stages(
             personal_data=personal_data, is_prebuilt=personal_is_prebuilt,
             model_dir=model_dir, work_dir=work_dir, stage_device=stage_device, gpus=gpus,
-            preset=preset, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
             eff_calib_rows=eff_calib_rows, pack_mode=pack_mode, no_stitch=no_stitch,
             trust_remote_code=trust_remote_code, seed_explicit=seed_explicit, seed_val=seed_val,
             max_host_ram_bytes=max_host_ram_bytes, fitq_fmt=fitq_fmt,
@@ -501,7 +529,7 @@ def build_all_sensitivity_stages(
         base_stages, eff_wm = build_looped_hybrid_sensitivity_stages(
             model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
             effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus,
-            preset=preset, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
             seed_explicit=seed_explicit, seed_val=seed_val, max_host_ram_bytes=max_host_ram_bytes,
             per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
             personal_sensitivity_dir=pers_sens_dir,
@@ -510,7 +538,7 @@ def build_all_sensitivity_stages(
         base_stages, eff_wm = build_fisher_sensitivity_stages(
             model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
             effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus,
-            preset=preset, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
             seed_explicit=seed_explicit, seed_val=seed_val, max_host_ram_bytes=max_host_ram_bytes,
             per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
             personal_sensitivity_dir=pers_sens_dir,
@@ -529,7 +557,7 @@ def build_all_sensitivity_stages(
         base_stages, eff_wm = build_legacy_sensitivity_stages(
             model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
             effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus,
-            preset=preset, opts=opts, offload_argv=offload_argv, eff_probe_pair=eff_probe_pair,
+            quality=quality, opts=opts, offload_argv=offload_argv, eff_probe_pair=eff_probe_pair,
             seed_explicit=seed_explicit, seed_val=seed_val, fitq_fmt=fitq_fmt, starts=starts,
             sens_max_tokens_arg=sens_max_tokens_arg, stream_wave_size=stream_wave_size,
             max_host_ram_bytes=max_host_ram_bytes, clean_shard=clean_shard,

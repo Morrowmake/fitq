@@ -1397,7 +1397,9 @@ def test_quality_max_defaults_to_effort_2x_and_respects_override(tmp_path, capsy
 
     # --effort is accepted as a backward-compatible flag on fitq convert/quantize
     assert fq_quantize.parser().parse_args(["--model", "m", "--out", "o", "--bpw", "4.0", "--effort", "2x"]).effort == "2x"
-    assert "--preset" in fq_plan.parser().format_help()
+    assert "--mode" in fq_plan.parser().format_help()
+    assert "--fast-conversion" in fq_plan.parser().format_help()
+    assert "--preset" not in fq_plan.parser().format_help()
 
     mdir = tmp_path / "tiny_q3"
     mdir.mkdir()
@@ -1854,7 +1856,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
         assert doc["quality"] == "standard"
         assert doc["effort"] is None
         snames = [s["name"] for s in doc["stages"]]
-        assert snames == ["ingest", "hout", "convert", "verify"]
+        assert snames == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
         conv = next(s["argv"] for s in doc["stages"] if s["name"] == "convert")
         assert conv[conv.index("--rounding") + 1] == "twosided"
 
@@ -1959,12 +1961,12 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert "--effort" not in conv_std and conv_std[conv_std.index("--rounding") + 1] == "twosided"
     assert "quality=max (default" not in err_std
 
-    rc_fst, doc_fst, err_fst = _run_q("--bpw", "4.0", "--quality", "fast", use_raw=True)
+    rc_fst, doc_fst, err_fst = _run_q("--bpw", "4.0", "--format", "1.0", "--quality", "fast", use_raw=True)
     assert rc_fst == 0 and doc_fst is not None
     assert doc_fst["quality"] == "fast"
-    assert doc_fst["effort"] == "fast"
+    assert doc_fst["effort"] is None
     assert [s["name"] for s in doc_fst["stages"]] == ["ingest", "convert", "verify"]
     assert next(s["config"] for s in doc_fst["stages"] if s["name"] == "ingest")["rows"] == 128
     conv_fst = next(s["argv"] for s in doc_fst["stages"] if s["name"] == "convert")
-    assert conv_fst[conv_fst.index("--effort") + 1] == "fast" and conv_fst[conv_fst.index("--rounding") + 1] == "onesided"
+    assert "--effort" not in conv_fst and conv_fst[conv_fst.index("--rounding") + 1] == "onesided"
     assert "quality=max (default" not in err_fst

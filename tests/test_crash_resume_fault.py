@@ -178,7 +178,7 @@ def _quantize_cmd(
         "--text", str(calib_dir),
         "--bpw", str(bpw),
         "--format", "2.0-dev",
-        "--preset", "fast",
+        "--fast-conversion",
         "--seed", str(seed),
         "--device", device,
         "--threads", "2",

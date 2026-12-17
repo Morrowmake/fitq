@@ -33,12 +33,11 @@ from fitq.budget.solver import (
 )
 from fitq.cli_ux import (
     DEFAULT_FORMAT,
-    VALID_PRESETS,
     VALID_QUALITY_LEGACY,
     compute_bitrate_menu,
     format_bitrate_menu,
     normalize_format_arg,
-    normalize_preset_and_quality,
+    normalize_quality_arg,
     parse_size_gb,
 )
 from fitq.format.codes import parse_bits
@@ -102,18 +101,15 @@ def add_targeting_arguments(
                       help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
     g_opt.add_argument("--mode", choices=["lowest-error", "fastest-serve", "personal-calibration"], default=None,
-                       help="Allocation mode on FITQ 2.0: lowest-error (default — blended per-expert sensitivity, up to 3 codes/layer), "
+                       help="Allocation mode: lowest-error (default — blended per-expert sensitivity, up to 3 codes/layer), "
                             "fastest-serve (uniform experts per layer for peak serving throughput), "
                             "or personal-calibration (prioritize experts used by --personal-data with a safe 2-step floor)")
     g_opt.add_argument("--personal-data", default=None, metavar="PATH",
-                       help="File or directory of representative logs, sessions, or text for personal-calibration mode "
-                            "(auto-selects --mode personal-calibration when --mode is omitted)")
-    g_opt.add_argument("--preset", choices=list(VALID_PRESETS), default=None,
-                       help="Speed/quality preset: balanced (default — 1-bwd Fisher 128x4, 2-sided H_out, all codes), "
-                            "max (flagship — 1-bwd Fisher 256x4, 16x8K long-ctx, 2-sided H_out, all codes), "
-                            "fast (1-bwd Fisher 128x2, 1-sided H_in, skips H_out and slow trellis codes)")
-    g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None,
-                       help="Backward-compatible alias for --preset (fast | standard | balanced | max)")
+                       help="File or directory of representative logs, sessions, or text for personal expert weighting "
+                            "(works standalone or with any --mode; auto-selects personal-calibration when --mode is omitted)")
+    g_opt.add_argument("--fast-conversion", action="store_true",
+                       help="Faster conversion with < 0.5%% quality cost (keeps 1-Bwd Fisher + 2-sided H_out, uses half-width search beams)")
+    g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None, help=argparse.SUPPRESS)
     g_opt.add_argument("--prefer-speed", action="store_true",
                        help="MoE only: cap always-read non-expert layers and bias toward faster active reads (refused on dense)")
     g_adv.add_argument("--max-codes", type=int, default=None, metavar="N",
@@ -182,9 +178,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         mem.drafter_footprint_gib(a.drafter)
         fitq_fmt = normalize_format_arg(getattr(a, "format", None), default=DEFAULT_FORMAT)
         target_gb_val = parse_size_gb(a.target_gb) if a.target_gb is not None else None
-        preset_lbl, eff_quality, quality_explicit = normalize_preset_and_quality(
-            getattr(a, "preset", None), getattr(a, "quality", None)
-        )
+        eff_quality, quality_explicit = normalize_quality_arg(getattr(a, "quality", None))
         role_widths = (
             automap._parse_role_widths_20(getattr(a, "role_widths", None))
             if fitq_fmt == "2.0-dev"
@@ -276,7 +270,7 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "probe_pair": str(getattr(a, "probe_pair", DEFAULT_PROBE_PAIR) or DEFAULT_PROBE_PAIR),
         "probe_pair_explicit": bool(getattr(a, "_probe_pair_explicit", False)),
         "fmt": fitq_fmt,
-        "preset": preset_lbl,
+        "fast_conversion": bool(getattr(a, "fast_conversion", False)),
         "quality": eff_quality,
         "quality_explicit": quality_explicit,
         "model_settings": a.model_settings,
@@ -427,6 +421,7 @@ def compute_plan(model_dir: Path | str, opts: dict) -> dict:
         "format": "fitq-plan/1",
         "model": str(model_path),
         "uniform_bits": opts["bits"],
+        "fast_conversion": bool(opts.get("fast_conversion", False)),
         "quality": opts["quality"],
         "sensitivity_mode": opts["sensitivity_mode"],
         "probe_pair": opts["probe_pair"],
@@ -503,8 +498,9 @@ def format_plan_table(plan: dict) -> str:
             if s.get("is_moe") and s.get("expert_codes_per_layer_max") is not None
             else []
         ),
-        f"  {'Allocator / quality:':30s} {s['alloc']} ({s['allocation_source']}) / {plan['quality']}"
-        + (f" / mode={s['alloc_mode']}" if s.get("alloc_mode") else "")
+        f"  {'Allocator / mode:':30s} {s['alloc']} ({s['allocation_source']})"
+        + (f" / mode={s['alloc_mode']}" if s.get("alloc_mode") else f" / {plan['quality']}")
+        + (" / fast-conversion" if plan.get("fast_conversion") else "")
         + (" / prefer-speed" if s["prefer_speed"] else ""),
         "-" * 74,
         f"  Serving GPU VRAM estimate (per card, {sv['cards']} card(s), prompt_rows={sv['prompt_rows']}):",

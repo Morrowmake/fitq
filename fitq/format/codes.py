@@ -100,8 +100,8 @@ ASYM_MAX_EFFORT: dict[str, str] = {
     "fq6": "1x",     # keep=1024 dense; routed experts capped by --moe-keep (512)
 }
 
-# Knee_Safe beam widths used strictly under --preset fast / --effort fast on FITQ 2.0-dev
-# (all 1x beam widths remain untouched for --preset balanced and --preset max).
+# Knee_Safe beam widths used strictly under --fast-conversion / --effort fast on FITQ 2.0-dev
+# (all 1x beam widths remain untouched by default).
 KNEE_SAFE_KEEP: dict[str, int] = {
     "fq0p5": 512,
     "fq0p75": 256,

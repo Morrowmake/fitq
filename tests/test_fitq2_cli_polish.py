@@ -304,3 +304,196 @@ def test_ckpt_files_sha256_lock_reuses_cache(tmp_path: Path) -> None:
     assert not errs, f"Concurrent files_sha256 failed: {errs}"
     assert len(out) == 3 and out[0] == out[1] == out[2]
     assert cache.is_file() and (cache.with_name(f"{cache.name}.lock")).exists()
+
+
+def test_eval_mixed_length_split_flips_dual_pass_true(tmp_path: Path, monkeypatch) -> None:
+    """When split_mixed_length_eval_tensors produces ids_2 on custom mixed-length text,
+    evaluate_model MUST flip dual_pass=True so Pass 2 (>4K docs) actually executes."""
+    import contextlib
+    from types import SimpleNamespace
+    import fitq.eval as fq_eval
+
+    orig_dir = tmp_path / "orig"
+    orig_dir.mkdir()
+    (orig_dir / "config.json").write_text(json.dumps({"max_position_embeddings": 16384}), encoding="utf-8")
+    quant_p = tmp_path / "model.fitq"
+    quant_p.write_bytes(b"stub")
+    custom_txt = tmp_path / "mixed.jsonl"
+    custom_txt.write_text('{"text": "a"}\n', encoding="utf-8")
+
+    ids = torch.zeros((4, 6000), dtype=torch.long)
+    vm = torch.ones((4, 6000), dtype=torch.bool)
+    sm = torch.zeros((4, 5999), dtype=torch.bool)
+    lens = [1000, 5500, 2000, 6000]
+    for i, l in enumerate(lens):
+        sm[i, : l - 1] = True
+    ti = {
+        "source": str(custom_txt), "rows": 4, "seq_len": 6000, "unpacked_single_doc": True,
+        "scored_tokens": int(sm.sum().item()), "total_valid_tokens": sum(l - 1 for l in lens),
+        "row_lengths": lens, "row_categories": ["a", "b", "c", "d"],
+        "row_sub_domains": ["a", "b", "c", "d"], "row_sub_langs": ["en"] * 4,
+        "row_doc_hashes": ["h0", "h1", "h2", "h3"], "sha256": "deadbeef",
+        "score_tokens_mode": "all", "kl_mask_mode": "off",
+    }
+    monkeypatch.setattr(fq_eval, "_load_eval_tokens", lambda *a, **k: (ids, vm, sm, ti))
+
+    class _FakeHx:
+        header = {"meta": {}}
+        def __enter__(self): return self
+        def __exit__(self, *a): return False
+        def linear_names(self): return []
+
+    monkeypatch.setattr(fq_eval, "HxFile", lambda *a, **k: _FakeHx())
+    monkeypatch.setattr("fitq.convert.arch.load_arch", lambda *a, **k: SimpleNamespace(n_layers=1, run_layer=lambda x: x))
+
+    seen_passes: list[tuple[str | None, tuple[int, ...]]] = []
+
+    def _fake_run_eval_pass(*_a, ids, pass_name=None, **_k):
+        seen_passes.append((pass_name, tuple(ids.shape)))
+        return {
+            "kl_sum": 0.0, "rev_kl_sum": 0.0, "top1_match": 10, "top5_match": 10,
+            "hc_count": 0, "hc_flips": 0, "nll_orig": 0.0, "nll_quant": 0.0,
+            "tokens": 10, "per_row": [], "teacher_noise": None,
+        }
+
+    monkeypatch.setattr(fq_eval, "_run_eval_pass", _fake_run_eval_pass)
+    monkeypatch.setattr(fq_eval, "_build_eval_report", lambda **kw: {"r1": kw["r1"], "r2": kw["r2"], "ids_2": kw["ids_2"]})
+    rep = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_p, [str(custom_txt)], device="cpu", quiet=True,
+        teacher_noise=False,
+    )
+    assert len(seen_passes) == 2, f"Expected both short and >4K passes to execute, got {seen_passes}"
+    assert seen_passes[0] == ("standard_4k", (2, 2000))
+    assert seen_passes[1] == ("long_16k", (2, 6000))
+    assert rep["r2"] is not None
+
+
+def test_preset_removed_and_rejected_across_plan_convert_quantize() -> None:
+    """--preset is completely removed from fitq plan, fitq convert, and fitq quantize."""
+    import subprocess
+    import sys
+    from fitq import plan as fq_plan, quantize as fq_quantize
+
+    for help_txt in (
+        fq_plan.parser().format_help(),
+        fq_quantize.parser(show_all=False).format_help(),
+        fq_quantize.parser(show_all=True).format_help(),
+    ):
+        assert "--preset" not in help_txt
+        assert "--mode" in help_txt
+        assert "--fast-conversion" in help_txt
+        assert "--personal-data" in help_txt
+
+    for cmd in (
+        [sys.executable, "-m", "fitq", "plan", "m", "--preset", "balanced"],
+        [sys.executable, "-m", "fitq", "convert", "m", "o", "--bpw", "3.5", "--preset", "balanced"],
+        [sys.executable, "-m", "fitq", "quantize", "m", "o", "--bpw", "3.5", "--preset", "fast"],
+    ):
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        assert r.returncode == 2, f"expected argparse refusal for {cmd}, got rc={r.returncode}"
+        assert "unrecognized arguments: --preset" in r.stderr
+
+
+def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path) -> None:
+    """--fast-conversion (Option A) keeps 1-Bwd Fisher (128x4) + 2-sided H_out, enables --effort fast
+    (KNEE_SAFE_KEEP), keeps starts=1 everywhere, changes plan_signature, and refuses on --format 1.0."""
+    import pytest
+    from fitq import quantize as fq_quantize
+    from tests.test_fitq2_modes_and_hybrid import _make_prebuilt_calib, _make_stub_moe
+
+    m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
+    cdir = _make_prebuilt_calib(tmp_path / "calib")
+    out = tmp_path / "out"
+
+    p_def = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    p_fc = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_def["fast_conversion"] is False and p_fc["fast_conversion"] is True
+    assert p_def["starts"] == 1 and p_fc["starts"] == 1
+    assert fq_quantize.plan_signature(p_def) != fq_quantize.plan_signature(p_fc)
+
+    st_fc = {s["name"]: s for s in p_fc["stages"]}
+    assert st_fc["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    sav = st_fc["sensitivity"]["argv"]
+    assert sav[sav.index("--max-rows") + 1] == "128"
+    assert sav[sav.index("--probes") + 1] == "4"
+    assert "hout" in st_fc
+    cav = st_fc["convert"]["argv"]
+    assert cav[cav.index("--rounding") + 1] == "twosided"
+    assert cav[cav.index("--effort") + 1] == "fast"
+    assert cav[cav.index("--starts") + 1] == "1"
+
+    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
+        fq_quantize.build_plan(fq_quantize.parser().parse_args([
+            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--fast-conversion",
+            "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        ]))
+
+
+def test_personal_data_standalone_and_all_modes_plus_custom_text(tmp_path: Path) -> None:
+    """--personal-data works standalone AND with lowest-error / fastest-serve / personal-calibration;
+    custom --text FILE works seamlessly in ALL modes (with and without --fast-conversion)."""
+    from fitq import quantize as fq_quantize
+    from fitq.budget import automap
+    from tests.test_fitq2_modes_and_hybrid import _make_fisher_sens_dir, _make_prebuilt_calib, _make_stub_moe
+
+    m = _make_stub_moe(tmp_path / "m", n_layers=4, n_experts=8)
+    cdir = _make_prebuilt_calib(tmp_path / "calib")
+    out = tmp_path / "out"
+
+    raw_jsonl = tmp_path / "custom_calib.jsonl"
+    raw_jsonl.write_text('{"text": "custom calibration document one"}\n', encoding="utf-8")
+    raw_txt = tmp_path / "custom_calib.txt"
+    raw_txt.write_text("custom calibration plain text document\n", encoding="utf-8")
+    pdata = tmp_path / "personal.jsonl"
+    pdata.write_text('{"text": "user coding session logs"}\n', encoding="utf-8")
+
+    # 1. --personal-data standalone (no --mode) auto-enables personal-calibration
+    p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personal-data", str(pdata),
+        "--text", str(raw_jsonl), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_auto["alloc_mode"] == "personal-calibration"
+    assert p_auto["max_expert_codes_per_layer"] == 2
+    assert any(s["name"] == "sensitivity_personal" for s in p_auto["stages"])
+
+    # 2. --personal-data with --mode fastest-serve succeeds cleanly & enforces <= 1 expert code/layer
+    p_fs = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--personal-data", str(pdata),
+        "--text", str(raw_txt), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_fs["alloc_mode"] == "fastest-serve"
+    assert p_fs["max_expert_codes_per_layer"] == 1
+    assert any(s["name"] == "sensitivity_personal" for s in p_fs["stages"])
+
+    # Verify automap with fastest-serve + personal_sensitivity_dir keeps strictly <= 1 code/layer
+    s_gen = _make_fisher_sens_dir(tmp_path / "s_gen", m)
+    s_pers = _make_fisher_sens_dir(tmp_path / "s_pers", m)
+    g_fs_p = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen,
+        personal_sensitivity_dir=s_pers, alloc_mode="fastest-serve",
+    )
+    assert g_fs_p["summary"]["alloc_mode"] == "fastest-serve"
+    assert g_fs_p["summary"]["expert_codes_per_layer_max"] <= 1
+
+    # 3. Custom --text works in ALL 3 modes (lowest-error, fastest-serve, personal-calibration) + --fast-conversion
+    for mode_argv in (
+        ["--mode", "lowest-error"],
+        ["--mode", "fastest-serve"],
+        ["--mode", "personal-calibration", "--personal-data", str(pdata)],
+        ["--mode", "lowest-error", "--personal-data", str(pdata)],
+    ):
+        for txt_src in (raw_jsonl, raw_txt, cdir):
+            for fc_argv in ([], ["--fast-conversion"]):
+                pl = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+                    str(m), str(out), "--bpw", "3.2", *mode_argv, *fc_argv,
+                    "--text", str(txt_src), "--device", "cpu", "--dry-run",
+                ]))
+                assert pl["starts"] == 1
+                st = {s["name"]: s for s in pl["stages"]}
+                assert "hout" in st and "sensitivity" in st
+                if txt_src != cdir:
+                    assert "ingest" in st and str(txt_src) in st["ingest"]["config"]["specs"]

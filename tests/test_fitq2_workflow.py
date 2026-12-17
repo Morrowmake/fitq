@@ -200,12 +200,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert "--format" not in sens10
     assert "--starts" not in sens10
 
-    # 2. FITQ 2.0-dev --preset max defaults to --starts 1 and threads through all stages
+    # 2. FITQ 2.0-dev default defaults to --starts 1 and threads through all stages (1-Bwd Fisher 128x4)
     r20 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
             "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
-            "--format", "2.0-dev", "--preset", "max",
+            "--format", "2.0-dev",
             "--out", str(out_20), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -224,7 +224,7 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert sens20_st["module"] == "fitq.budget.fisher_sens"
     sens20 = sens20_st["argv"]
     assert sens20[sens20.index("--format") + 1] == "2.0-dev"
-    assert sens20[sens20.index("--max-rows") + 1] == "256"
+    assert sens20[sens20.index("--max-rows") + 1] == "128"
     assert sens20[sens20.index("--probes") + 1] == "4"
 
     # 2b. FITQ 2.0-dev --quality fast defaults to --starts 1 when --starts is omitted

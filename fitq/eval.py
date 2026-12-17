@@ -1681,6 +1681,8 @@ def evaluate_checkpoint(
         ids_1, score_mask_1, text_info_1, ids_2, score_mask_2, text_info_2 = split_mixed_length_eval_tensors(
             ids_1, score_mask_1, text_info_1, short_cap=DEFAULT_EVAL_SEQ_LEN,
         )
+        if ids_2 is not None:
+            dual_pass = True
 
     preloaded = None
     tok_cached = None

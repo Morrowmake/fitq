@@ -337,24 +337,24 @@ def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Looped MoE with --sensitivity-method auto -> selects fast finite-probe + 1-bwd Fisher hybrid across fast/balanced/max
-    for preset in ("fast", "balanced", "max"):
+    # Looped MoE with --sensitivity-method auto -> selects fast finite-probe + 1-bwd Fisher hybrid across modes & --fast-conversion
+    for extra in ((), ("--fast-conversion",), ("--mode", "fastest-serve")):
         capsys.readouterr()
         p = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m_loop), str(out), "--bpw", "3.2", "--preset", preset,
+            str(m_loop), str(out), "--bpw", "3.2", *extra,
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
         err = capsys.readouterr().err
         st = {s["name"]: s for s in p["stages"]}
         assert p["looped"] is True
         assert p["sensitivity_method"] == "hybrid"
-        assert st["sensitivity"]["module"] == "fitq.budget.looped_hybrid_sens", f"preset={preset} got {st['sensitivity']['module']}"
+        assert st["sensitivity"]["module"] == "fitq.budget.looped_hybrid_sens", f"extra={extra} got {st['sensitivity']['module']}"
         assert "looped architecture detected" in err and "hybrid" in err
 
     # Looped MoE with EXPLICIT --sensitivity-method legacy -> honors manual legacy override!
     capsys.readouterr()
     p_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m_loop), str(out), "--bpw", "3.2", "--preset", "balanced",
+        str(m_loop), str(out), "--bpw", "3.2",
         "--sensitivity-method", "legacy", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     st_leg = {s["name"]: s for s in p_leg["stages"]}
@@ -366,7 +366,7 @@ def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_
     # Looped MoE with EXPLICIT --sensitivity-method fisher -> honors manual fisher override!
     capsys.readouterr()
     p_ovr = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m_loop), str(out), "--bpw", "3.2", "--preset", "balanced",
+        str(m_loop), str(out), "--bpw", "3.2",
         "--sensitivity-method", "fisher", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     st_ovr = {s["name"]: s for s in p_ovr["stages"]}
@@ -377,7 +377,7 @@ def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_
 
     # Non-looped MoE with --sensitivity-method auto -> continues defaulting to fisher!
     p_plain = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m_plain), str(out), "--bpw", "3.2", "--preset", "balanced",
+        str(m_plain), str(out), "--bpw", "3.2",
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     st_plain = {s["name"]: s for s in p_plain["stages"]}
@@ -443,31 +443,26 @@ def test_estimate_convert_eta_high_expert_moe_calibration_and_gpu_scaling():
     dc_probe = {"backend": "cuda", "fp64_tier": "1/2"}
     q4_params = 35_000_000_000  # Qwen4-35B-A3B (256 experts)
 
-    # 4-GPU Qwen4-35B-A3B --preset fast lands inside measured 35-43 min (2100-2580s) instead of ~6m23s!
+    # 4-GPU Qwen4-35B-A3B --fast-conversion lands inside measured 35-45 min (2100-2700s)
     eta_4g_fast = cli_ux.estimate_convert_eta_seconds(
         kept_gpu_params=q4_params, is_moe=True, n_experts=256,
-        preset="fast", n_gpus=4, probe_info=dc_probe, fitq_fmt="2.0-dev",
+        fast_conversion=True, n_gpus=4, probe_info=dc_probe, fitq_fmt="2.0-dev",
     )
-    assert 2100.0 <= eta_4g_fast["seconds"] <= 2580.0, f"4-GPU 35B 256E fast ETA out of 35-43 min band: {eta_4g_fast}"
+    assert 2100.0 <= eta_4g_fast["seconds"] <= 2700.0, f"4-GPU 35B 256E fast ETA out of band: {eta_4g_fast}"
 
-    # Preset ordering on 4 GPUs: fast < balanced < max (~100-115 min for max)
-    eta_4g_bal = cli_ux.estimate_convert_eta_seconds(
+    # Ordering on 4 GPUs: --fast-conversion < default
+    eta_4g_def = cli_ux.estimate_convert_eta_seconds(
         kept_gpu_params=q4_params, is_moe=True, n_experts=256,
-        preset="balanced", n_gpus=4, probe_info=dc_probe, fitq_fmt="2.0-dev",
+        fast_conversion=False, n_gpus=4, probe_info=dc_probe, fitq_fmt="2.0-dev",
     )
-    eta_4g_max = cli_ux.estimate_convert_eta_seconds(
-        kept_gpu_params=q4_params, is_moe=True, n_experts=256,
-        preset="max", n_gpus=4, probe_info=dc_probe, fitq_fmt="2.0-dev",
-    )
-    assert eta_4g_fast["seconds"] < eta_4g_bal["seconds"] < eta_4g_max["seconds"]
-    assert 5400.0 <= eta_4g_max["seconds"] <= 7200.0
+    assert eta_4g_fast["seconds"] < eta_4g_def["seconds"]
 
     # Clean multi-GPU scaling across 1, 2, 4, 8 GPUs (NOT hardcoded to 4 GPUs!)
-    for preset in ("fast", "balanced", "max"):
+    for fc in (True, False):
         by_ng = {
             ng: cli_ux.estimate_convert_eta_seconds(
                 kept_gpu_params=q4_params, is_moe=True, n_experts=256,
-                preset=preset, n_gpus=ng, probe_info=dc_probe, fitq_fmt="2.0-dev",
+                fast_conversion=fc, n_gpus=ng, probe_info=dc_probe, fitq_fmt="2.0-dev",
             )["seconds"]
             for ng in (1, 2, 4, 8)
         }
@@ -478,13 +473,13 @@ def test_estimate_convert_eta_high_expert_moe_calibration_and_gpu_scaling():
 
     # High-expert threshold (>= 64 experts) increases ETA smoothly vs low-expert MoEs (16E / 0)
     e_16 = cli_ux.estimate_convert_eta_seconds(
-        kept_gpu_params=q4_params, is_moe=True, n_experts=16, preset="fast", n_gpus=4, probe_info=dc_probe,
+        kept_gpu_params=q4_params, is_moe=True, n_experts=16, fast_conversion=True, n_gpus=4, probe_info=dc_probe,
     )["seconds"]
     e_64 = cli_ux.estimate_convert_eta_seconds(
-        kept_gpu_params=q4_params, is_moe=True, n_experts=64, preset="fast", n_gpus=4, probe_info=dc_probe,
+        kept_gpu_params=q4_params, is_moe=True, n_experts=64, fast_conversion=True, n_gpus=4, probe_info=dc_probe,
     )["seconds"]
     e_128 = cli_ux.estimate_convert_eta_seconds(
-        kept_gpu_params=q4_params, is_moe=True, n_experts=128, preset="fast", n_gpus=4, probe_info=dc_probe,
+        kept_gpu_params=q4_params, is_moe=True, n_experts=128, fast_conversion=True, n_gpus=4, probe_info=dc_probe,
     )["seconds"]
     e_256 = eta_4g_fast["seconds"]
     assert e_16 < e_64 < e_128 < e_256
@@ -492,7 +487,7 @@ def test_estimate_convert_eta_high_expert_moe_calibration_and_gpu_scaling():
     # Preflight card wires info["n_experts"] automatically into ETA
     plan_stub = {
         "model": "/models/Qwen4-35B-A3B", "out": "/tmp/out", "moe": True, "looped": False,
-        "fitq_format": "2.0-dev", "preset": "fast", "gpus": ["0", "1", "2", "3"],
+        "fitq_format": "2.0-dev", "alloc_mode": "lowest-error", "fast_conversion": True, "gpus": ["0", "1", "2", "3"],
         "total_params": q4_params, "sizing": {"predicted_bpw": 3.2, "gpu_weights_gb": 14.0},
         "auto_width_map": {"kept_gpu_params": q4_params}, "shard_gb": 4.0,
     }

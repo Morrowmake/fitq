@@ -426,6 +426,8 @@ def validate_targeting_opts(
     if sens_mode is not None and sens_mode not in SENSITIVITY_MODES:
         raise error_cls(f"--sensitivity-mode must be one of {SENSITIVITY_MODES}, got {sens_mode!r}")
     eff_fmt = str(opts.get("fmt") or "1.0")
+    if opts.get("fast_conversion") and eff_fmt == "1.0":
+        raise error_cls("--fast-conversion requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
     raw_mode = opts.get("alloc_mode") if (opts.get("alloc_mode_explicit") or eff_fmt == "1.0") else None
     raw_pdata = opts.get("personal_data")
     if raw_mode is not None or raw_pdata is not None:
@@ -434,7 +436,7 @@ def validate_targeting_opts(
             raw_mode, raw_pdata, fitq_fmt=eff_fmt,
             max_expert_codes_per_layer=mec, error_cls=error_cls,
         )
-        if mode_res["alloc_mode"] == "personal-calibration" and (opts.get("bits") is not None or width_map is not None):
+        if (raw_pdata is not None or mode_res["alloc_mode"] == "personal-calibration") and (opts.get("bits") is not None or width_map is not None):
             raise error_cls(
                 "--mode personal-calibration / --personal-data runs mixed-width allocation and cannot be combined "
                 "with fixed --bits or --width-map (target --vram / --target-gb / --bpw instead)"

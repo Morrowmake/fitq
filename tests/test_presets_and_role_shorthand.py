@@ -128,19 +128,19 @@ def test_starts_1_default_everywhere_and_overrideable(tmp_path: Path):
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # 1. fitq convert: fast, balanced, max ALL default to starts=1
-    for preset in ("fast", "balanced", "max"):
+    # 1. fitq convert: default, --fast-conversion, and --mode fastest-serve ALL default to starts=1
+    for extra in ((), ("--fast-conversion",), ("--mode", "fastest-serve")):
         p = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--bpw", "3.5", "--preset", preset, "--calib", str(cdir), "--device", "cpu", "--dry-run",
+            str(mdir), str(out), "--bpw", "3.5", *extra, "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
-        assert p["starts"] == 1, f"preset={preset} got starts={p['starts']}"
+        assert p["starts"] == 1, f"extra={extra} got starts={p['starts']}"
         conv_av = next(s for s in p["stages"] if s["name"] == "convert")["argv"]
         assert conv_av[conv_av.index("--starts") + 1] == "1"
 
     # Explicit --starts 2 and --starts 4 still work on 2.0-dev
     for st_v in (2, 4):
         p_ov = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--bpw", "3.5", "--preset", "max", "--starts", str(st_v),
+            str(mdir), str(out), "--bpw", "3.5", "--starts", str(st_v),
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
         assert p_ov["starts"] == st_v
@@ -226,20 +226,21 @@ def test_knee_safe_beam_tier_fast_only_and_1x_untouched(tmp_path: Path):
     finally:
         fq_codes.set_snapshot(prev_snap)
 
-    # Plan wiring: --preset fast passes --effort fast; balanced & max keep effort=None (1x)
+    # Plan wiring: --fast-conversion passes --effort fast (keeping 2-sided H_out); default keeps effort=None (1x)
     mdir = _make_stub_dense(tmp_path / "m")
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
     p_fast = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "3.5", "--preset", "fast", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        str(mdir), str(out), "--bpw", "3.5", "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     assert p_fast["effort"] == "fast"
     conv_fast = next(s for s in p_fast["stages"] if s["name"] == "convert")["argv"]
     assert conv_fast[conv_fast.index("--effort") + 1] == "fast"
+    assert conv_fast[conv_fast.index("--rounding") + 1] == "twosided"
 
-    for pr in ("balanced", "max"):
+    for extra in ((), ("--mode", "fastest-serve")):
         p_o = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--bpw", "3.5", "--preset", pr, "--calib", str(cdir), "--device", "cpu", "--dry-run",
+            str(mdir), str(out), "--bpw", "3.5", *extra, "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
         assert p_o["effort"] is None
         conv_o = next(s for s in p_o["stages"] if s["name"] == "convert")["argv"]
@@ -258,9 +259,9 @@ def test_smart_moe_activation_matrix_and_end_to_end_capture(tmp_path: Path):
             str(m), str(out), "--calib", str(cdir), "--sensitivity-method", "legacy", "--device", "cpu", "--dry-run", *extra,
         ]))
 
-    # 1. MoE + --preset fast (always Smart MoE, 1-sided, no hout, --effort fast)
+    # 1. MoE + legacy --quality fast (always Smart MoE, 1-sided, no hout, --effort fast)
     for bpw_s in ("1.25", "2.0", "3.2"):
-        pf = _plan(moe_dir, "--bpw", bpw_s, "--preset", "fast")
+        pf = _plan(moe_dir, "--bpw", bpw_s, "--quality", "fast")
         st_f = {s["name"]: s for s in pf["stages"]}
         assert pf.get("smart_moe") is True
         assert "route_stats" in st_f and "plan_map" in st_f
@@ -269,9 +270,9 @@ def test_smart_moe_activation_matrix_and_end_to_end_capture(tmp_path: Path):
         assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "onesided"
         assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
 
-    # 2. MoE + --preset balanced at >= 1.75 bpw -> Smart MoE + 2-sided H_out + 1x effort
+    # 2. MoE + default legacy at >= 1.75 bpw -> Smart MoE + 2-sided H_out + 1x effort
     for bpw_s in ("1.75", "2.0", "3.2"):
-        pb = _plan(moe_dir, "--bpw", bpw_s, "--preset", "balanced")
+        pb = _plan(moe_dir, "--bpw", bpw_s)
         st_b = {s["name"]: s for s in pb["stages"]}
         assert pb.get("smart_moe") is True
         assert "route_stats" in st_b and "plan_map" in st_b and "hout" in st_b
@@ -279,20 +280,20 @@ def test_smart_moe_activation_matrix_and_end_to_end_capture(tmp_path: Path):
         assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
         assert "--effort" not in st_b["convert"]["argv"]
 
-    # 3. MoE + --preset balanced at < 1.75 bpw -> FULL 2-point sensitivity (NOT Smart MoE!)
-    pb_low = _plan(moe_dir, "--bpw", "1.50", "--preset", "balanced")
+    # 3. MoE + default legacy at < 1.75 bpw -> FULL 2-point sensitivity (NOT Smart MoE!)
+    pb_low = _plan(moe_dir, "--bpw", "1.50")
     st_bl = {s["name"]: s for s in pb_low["stages"]}
     assert not pb_low.get("smart_moe")
     assert "sensitivity" in st_bl and "route_stats" not in st_bl
 
-    # 4. Dense + --preset balanced -> floorless 0-sens + 2-sided H_out (NOT Smart MoE, NO sensitivity)
-    pd_bal = _plan(dense_dir, "--bpw", "3.2", "--preset", "balanced")
+    # 4. Dense + default legacy -> floorless 0-sens + 2-sided H_out (NOT Smart MoE, NO sensitivity)
+    pd_bal = _plan(dense_dir, "--bpw", "3.2")
     st_db = {s["name"]: s for s in pd_bal["stages"]}
     assert not pd_bal.get("smart_moe")
     assert "sensitivity" not in st_db and "route_stats" not in st_db and "hout" in st_db
 
-    # 5. MoE + --preset max -> FULL 2-point sensitivity (NOT Smart MoE!)
-    pm_max = _plan(moe_dir, "--bpw", "3.2", "--preset", "max")
+    # 5. MoE + legacy --quality max -> FULL 2-point sensitivity (NOT Smart MoE!)
+    pm_max = _plan(moe_dir, "--bpw", "3.2", "--quality", "max")
     st_mm = {s["name"]: s for s in pm_max["stages"]}
     assert not pm_max.get("smart_moe")
     assert "sensitivity" in st_mm and "route_stats" not in st_mm
@@ -365,10 +366,10 @@ def test_role_widths_core_shorthand_overrides_and_auto_skip_sens(tmp_path: Path)
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # MoE balanced: no --bpw, 0 sens, 0 route_stats, keeps 2-sided H_out!
+    # MoE default: no --bpw, 0 sens, 0 route_stats, keeps 2-sided H_out!
     p_moe_pin = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(moe_dir), str(out), "--role-widths", "core=6,experts=4",
-        "--preset", "balanced", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     st_mp = {s["name"]: s for s in p_moe_pin["stages"]}
     assert p_moe_pin["sizing"]["mode"] == "role_widths"
@@ -379,14 +380,14 @@ def test_role_widths_core_shorthand_overrides_and_auto_skip_sens(tmp_path: Path)
     assert p_moe_pin["auto_width_map"]["role_widths"]["attn"] == {"fq6": 4}
     assert p_moe_pin["auto_width_map"]["role_widths"]["linear_attn"] == {"fq6": 4}
 
-    # Dense fast: no --bpw, 0 sens, 0 hout (1-sided + --effort fast)
+    # Dense --fast-conversion: no --bpw, 0 sens, keeps 2-sided H_out + --effort fast
     p_dense_fast = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(dense_dir), str(out), "--role-widths", "core=6,mlp=4",
-        "--preset", "fast", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     st_df = {s["name"]: s for s in p_dense_fast["stages"]}
-    assert "sensitivity" not in st_df and "hout" not in st_df
-    assert st_df["convert"]["argv"][st_df["convert"]["argv"].index("--rounding") + 1] == "onesided"
+    assert "sensitivity" not in st_df and "hout" in st_df
+    assert st_df["convert"]["argv"][st_df["convert"]["argv"].index("--rounding") + 1] == "twosided"
     assert st_df["convert"]["argv"][st_df["convert"]["argv"].index("--effort") + 1] == "fast"
     assert p_dense_fast["auto_width_map"]["role_widths"]["attn"] == {"fq6": 8}
     assert p_dense_fast["auto_width_map"]["role_widths"]["mlp"] == {"fq4": 8}
@@ -569,26 +570,35 @@ def test_blockfp_tiny_protect_plain8_vs_native_bf16_exact():
 
 
 def test_skill_md_collaborator_blueprint_and_hygiene():
-    """Rewritten SKILL.md follows the Collaborator Blueprint with zero internal/stale leaks."""
+    """Rewritten SKILL.md follows the locked FITQ 2.0 CLI surface with zero internal/stale leaks."""
     text = (ROOT / "SKILL.md").read_text(encoding="utf-8")
     for req in (
-        "Bitter Lesson",
+        "fitq collect",
+        "fitq plan",
+        "fitq heal",
+        "--mode",
+        "--fast-conversion",
+        "--personal-data",
+        "--text",
+        "--heal",
+        "--max-expert-codes",
         "--single-node",
         "1-GPU",
         "--role-widths core=6,experts=4",
         "core=6,mlp=4",
         "1-layer timing test",
         "Under the Hood",
-        "fitq.budget.auto_sensitivity",
+        "fitq.budget.fisher_sens",
         "fitq.budget.automap",
         "fitq.convert.driver",
         "fitq eval-compare",
         "fitq self-calib",
         "starts=1",
     ):
-        assert req in text, f"SKILL.md missing required Collaborator Blueprint content: {req!r}"
+        assert req in text, f"SKILL.md missing required content: {req!r}"
 
     forbidden = (
+        r"--preset\b",
         r"starts\s*=\s*2",
         r"/[Uu]sers/[a-zA-Z0-9_.-]+/",
         r"/home/[a-zA-Z0-9_.-]+/",
@@ -676,10 +686,10 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
     assert mlp_bits[-1] >= mlp_bits[0], f"expected monotonic deeper >= L0 MLP, got {mlp_bits}"
     assert max(attn_bits) <= 3.5 and min(attn_bits) >= 2.0
 
-    # Dense --preset balanced on 2.0-dev defaults to 1-bwd Fisher (128x4) + 2-sided H_out;
-    # --sensitivity-method legacy preserves 0-sens floorless balanced; --preset max runs 256x4 Fisher.
+    # Dense default on 2.0-dev uses 1-bwd Fisher (128x4) + 2-sided H_out;
+    # --sensitivity-method legacy preserves 0-sens floorless balanced; --fast-conversion keeps Fisher + H_out + fast beams.
     p_bal = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "2.0", "--preset", "balanced", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+        str(mdir), str(out), "--bpw", "2.0", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     s_bal = [s["name"] for s in p_bal["stages"]]
     assert s_bal == ["sensitivity", "plan_map", "hout", "convert", "verify"]
@@ -688,13 +698,13 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
     assert "--effort" not in conv_bal
 
     p_bal_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "2.0", "--preset", "balanced", "--sensitivity-method", "legacy",
+        str(mdir), str(out), "--bpw", "2.0", "--sensitivity-method", "legacy",
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     assert [s["name"] for s in p_bal_leg["stages"]] == ["hout", "convert", "verify"]
 
-    p_max = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "2.0", "--preset", "max", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    p_fc = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "2.0", "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
-    s_max = [s["name"] for s in p_max["stages"]]
-    assert s_max == ["sensitivity", "plan_map", "hout", "convert", "verify"]
+    s_fc = [s["name"] for s in p_fc["stages"]]
+    assert s_fc == ["sensitivity", "plan_map", "hout", "convert", "verify"]

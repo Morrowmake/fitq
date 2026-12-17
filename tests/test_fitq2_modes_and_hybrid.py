@@ -248,17 +248,29 @@ def test_cli_modes_help_and_strict_validation(tmp_path: Path):
             fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", "personal-calibration"])
         )
 
-    # Fail-fast: --personal-data with --mode lowest-error or fastest-serve
-    for bad_mode in ("lowest-error", "fastest-serve"):
-        with pytest.raises(fq_quantize.QuantizeError, match="cannot be combined"):
-            fq_quantize.build_plan(fq_quantize.parser().parse_args([
-                str(m), str(out), "--bpw", "3.2", "--mode", bad_mode, "--personal-data", str(pdata),
-                "--calib", str(cdir), "--device", "cpu", "--dry-run",
-            ]))
-        with pytest.raises(fq_plan.PlanError, match="cannot be combined"):
-            fq_plan.parse_targeting_options(
-                fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", bad_mode, "--personal-data", str(pdata)])
-            )
+    # --personal-data works cleanly with --mode lowest-error AND --mode fastest-serve (never errors!)
+    p_low_pd = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--mode", "lowest-error", "--personal-data", str(pdata),
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_low_pd["alloc_mode"] == "lowest-error"
+    assert p_low_pd["personal_data_sha256"] and len(p_low_pd["personal_data_sha256"]) == 64
+    assert any(s["name"] == "sensitivity_personal" for s in p_low_pd["stages"])
+
+    p_fs_pd = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--mode", "fastest-serve", "--personal-data", str(pdata),
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert p_fs_pd["alloc_mode"] == "fastest-serve"
+    assert p_fs_pd["max_expert_codes_per_layer"] == 1
+    assert p_fs_pd["personal_data_sha256"] and len(p_fs_pd["personal_data_sha256"]) == 64
+    assert any(s["name"] == "sensitivity_personal" for s in p_fs_pd["stages"])
+
+    plan_fs_pd = fq_plan.compute_plan(m, fq_plan.parse_targeting_options(
+        fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--mode", "fastest-serve", "--personal-data", str(pdata)])
+    ))
+    assert plan_fs_pd["summary"]["alloc_mode"] == "fastest-serve"
+    assert plan_fs_pd["summary"]["max_expert_codes_per_layer"] == 1
 
     # Fail-fast: --mode fastest-serve conflicts with --max-expert-codes != 1
     for bad_mec in ("0", "2", "3"):

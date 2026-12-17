@@ -4,7 +4,7 @@
 
 Provides:
   - Human-friendly ``--size`` parsing (``14G``, ``14GB``, ``14GiB``, ``14``)
-  - Format and preset normalization (``balanced`` | ``max`` | ``fast``, plus legacy ``--quality``)
+  - Format and legacy ``--quality`` normalization
   - Hardware-calibrated conversion ETA estimation (1/2 vs 1/64 FP64, ROCm, Apple MPS, multi-GPU)
   - Upfront Preflight Card and non-TTY-safe interactive confirmation for > 1 hr runs
   - FITQ 2.0 bitrate menu computation and rendering for ``fitq plan MODEL``
@@ -21,8 +21,6 @@ from fitq.convert.runtime.ux import _probe_free_disk_bytes, format_duration
 from fitq.probe import probe_hardware
 
 DEFAULT_FORMAT = "2.0-dev"
-DEFAULT_PRESET = "balanced"
-VALID_PRESETS: tuple[str, ...] = ("balanced", "max", "fast")
 VALID_QUALITY_LEGACY: tuple[str, ...] = ("fast", "standard", "balanced", "max")
 DEFAULT_PLAN_BITRATES: tuple[float, ...] = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
 LOWBIT_WARN_BPW_20 = 1.5
@@ -74,50 +72,26 @@ def normalize_format_arg(raw: str | None, *, default: str = DEFAULT_FORMAT) -> s
     raise ValueError(f"--format must be '2.0-dev' (or '2.0') or '1.0', got {raw!r}")
 
 
-def normalize_preset_and_quality(
-    preset: str | None,
-    quality: str | None,
-    *,
-    default_preset: str = DEFAULT_PRESET,
-) -> tuple[str, str, bool]:
-    """Resolve ``(--preset, --quality)`` -> ``(preset_label, automap_quality, is_explicit)``.
+def normalize_quality_arg(quality: str | None) -> tuple[str, bool]:
+    """Resolve hidden legacy ``--quality`` -> ``(automap_quality, is_explicit)``.
 
-    - ``balanced`` (default): 2-sided H_out, Smart MoE on MoE >= 1.75 bpw, floorless depth-curved allocation on Dense (0-sens), or lighter 16-row sensitivity on MoE < 1.75 bpw; starts=1.
-    - ``max``: full sensitivity (32 rows), 2-sided H_out, 16x8K long-context pass, starts=1.
-    - ``fast``: 1-sided H_in only, Knee_Safe beams on 2.0-dev, Smart MoE on MoE, skips H_out and full sensitivity, starts=1.
-    - Legacy ``--quality standard``: 2-sided H_out, skips sensitivity, starts=1 (exact backward compat).
+    Omitted ``--quality`` returns ``("standard", False)`` (standard FITQ 2.0: 1-Bwd Fisher +
+    2-sided H_out + 1x beams, ``starts=1``). Legacy ``--quality fast|standard|max`` remains
+    accepted silently for frozen FITQ 1.0 backward compatibility.
     """
-    p_raw = str(preset).strip().lower() if preset is not None else None
     q_raw = str(quality).strip().lower() if quality is not None else None
-
-    if p_raw is not None and p_raw not in VALID_PRESETS:
-        raise ValueError(f"--preset must be one of {VALID_PRESETS}, got {preset!r}")
-    if q_raw is not None and q_raw not in VALID_QUALITY_LEGACY:
+    if q_raw is None:
+        return "standard", False
+    if q_raw not in VALID_QUALITY_LEGACY:
         raise ValueError(f"--quality must be one of {VALID_QUALITY_LEGACY}, got {quality!r}")
-
-    if p_raw is not None and q_raw is not None:
-        q_as_preset = "balanced" if q_raw == "standard" else q_raw
-        if p_raw != q_as_preset:
-            raise ValueError(
-                f"conflicting --preset {p_raw!r} and --quality {q_raw!r}; pass only --preset"
-            )
-        return p_raw, ("standard" if p_raw == "balanced" else p_raw), True
-
-    if p_raw is not None:
-        return p_raw, ("standard" if p_raw == "balanced" else p_raw), True
-    if q_raw is not None:
-        if q_raw == "standard":
-            return "standard", "standard", True
-        return q_raw, ("standard" if q_raw == "balanced" else q_raw), True
-
-    return default_preset, ("standard" if default_preset == "balanced" else default_preset), False
+    return ("standard" if q_raw == "balanced" else q_raw), True
 
 
 def estimate_convert_eta_seconds(
     *,
     kept_gpu_params: int,
     is_moe: bool,
-    preset: str = DEFAULT_PRESET,
+    fast_conversion: bool = False,
     starts: int | None = None,
     n_gpus: int = 1,
     probe_info: dict[str, Any] | None = None,
@@ -126,8 +100,9 @@ def estimate_convert_eta_seconds(
 ) -> dict[str, Any]:
     """Estimate conversion wall-clock time calibrated to hardware backend, FP64 tier, expert count, and GPU count.
 
-    Calibrated from 1/2-FP64 datacenter GPU baselines (e.g. 4-GPU 35B 256-expert MoE: ~38-40 min fast,
-    ~65-70 min balanced, ~105-110 min max; 27B dense ~45 min max) and 1/64-FP64 consumer/workstation ratios
+    Calibrated from 1/2-FP64 datacenter GPU baselines (e.g. 4-GPU 35B 256-expert MoE: ~38-42 min
+    with ``--fast-conversion`` [1-Bwd Fisher + 2-sided H_out + 1/2 beam], ~60-68 min default
+    [1-Bwd Fisher + 2-sided H_out + 1x beam]) and 1/64-FP64 consumer/workstation ratios
     (with auto CPU-BLAS Cholesky active).
     """
     params_b = max(0.05, float(kept_gpu_params) / 1e9)
@@ -136,10 +111,10 @@ def estimate_convert_eta_seconds(
     # High-expert-count MoEs (>= 64 experts/layer) carry substantial per-expert Cholesky, LDLQ beam,
     # and capture/IPC overhead relative to low-expert MoEs or dense models.
     exp_mult = (1.0 + 0.70 * math.log2(float(n_exp) / 16.0)) if high_expert_moe else 1.0
-    # Base single-card 1/2-FP64 datacenter GPU seconds for preset='max' (starts=1 on 2.0)
-    base_max_1gpu_s = (params_b * 160.0 * exp_mult) if is_moe else (params_b * 85.0)
+    # Base single-card 1/2-FP64 datacenter GPU seconds for full sensitivity reference (starts=1 on 2.0)
+    base_1gpu_s = (params_b * 160.0 * exp_mult) if is_moe else (params_b * 85.0)
     if fitq_fmt == "1.0":
-        base_max_1gpu_s *= 1.10
+        base_1gpu_s *= 1.10
 
     p_info = probe_info or {}
     backend = str(p_info.get("backend") or "cuda")
@@ -158,29 +133,21 @@ def estimate_convert_eta_seconds(
     ng = max(1, int(n_gpus))
     gpu_scale = 1.0 / (1.0 + 0.78 * float(ng - 1)) if backend in ("cuda", "rocm") else 1.0
 
-    def _for_preset(p_name: str, st_override: int | None = None) -> float:
+    def _for_fast(is_fast: bool, st_override: int | None = None) -> float:
         eff_st = st_override if st_override is not None else 1
-        if p_name == "max":
-            p_mult = 1.0
-        elif p_name in ("balanced", "standard"):
-            if high_expert_moe:
-                p_mult = 0.62
-            else:
-                p_mult = 0.45 if (p_name == "balanced" and is_moe) else (0.55 if p_name == "balanced" else 0.48)
-        else:  # fast (routed experts are already 1-sided on balanced/max, so high-expert MoE fast saves less than dense)
-            p_mult = 0.36 if high_expert_moe else 0.22
+        if is_fast:
+            p_mult = 0.38 if high_expert_moe else (0.28 if is_moe else 0.33)
+        else:
+            p_mult = 0.62 if high_expert_moe else (0.45 if is_moe else 0.55)
         st_mult = 1.0 if eff_st <= 1 else (1.20 if eff_st == 2 else 1.60)
-        return max(15.0, base_max_1gpu_s * hw_mult * gpu_scale * p_mult * st_mult)
+        return max(15.0, base_1gpu_s * hw_mult * gpu_scale * p_mult * st_mult)
 
-    cur_s = _for_preset(preset, st_override=starts)
+    cur_s = _for_fast(bool(fast_conversion), st_override=starts)
     return {
         "seconds": round(cur_s, 1),
         "formatted": f"~{format_duration(cur_s)}",
-        "preset_etas": {
-            "max": f"~{format_duration(_for_preset('max'))}",
-            "balanced": f"~{format_duration(_for_preset('balanced'))}",
-            "fast": f"~{format_duration(_for_preset('fast'))}",
-        },
+        "eta_default": f"~{format_duration(_for_fast(False))}",
+        "eta_fast_conversion": f"~{format_duration(_for_fast(True))}",
         "hw_multiplier": hw_mult,
         "fp64_tier": fp64_tier,
         "backend": backend,
@@ -247,8 +214,10 @@ def format_convert_preflight_card(
 
     bpw_val = sizing.get("predicted_bpw") or sizing.get("target_bpw") or sizing.get("bits")
     bpw_s = f"{float(bpw_val):.2f} bpw" if bpw_val is not None else "custom map"
-    preset_lbl = str(plan.get("preset") or plan.get("quality") or DEFAULT_PRESET)
-    target_line = f"{bpw_s} · preset={preset_lbl} · format={fitq_fmt}"
+    mode_lbl = str(plan.get("alloc_mode") or "lowest-error")
+    fast_conv = bool(plan.get("fast_conversion", False))
+    fc_tag = " · fast-conversion" if fast_conv else ""
+    target_line = f"{bpw_s} · mode={mode_lbl}{fc_tag} · format={fitq_fmt}"
 
     gpu_gb = sizing.get("gpu_weights_gb") or am.get("gpu_weights_gb")
     tbl_gb = float(sizing.get("host_table_gb") or am.get("host_table_gb") or 0.0)
@@ -283,20 +252,17 @@ def format_convert_preflight_card(
             kept_gpu_params=kept_gpu_p,
             is_moe=bool(plan.get("moe")),
             n_experts=n_exp,
-            preset=preset_lbl,
+            fast_conversion=fast_conv,
             starts=plan.get("starts"),
             n_gpus=max(1, len(gpus)),
             probe_info=p_info,
             fitq_fmt=fitq_fmt,
         )
-    petas = eta_info["preset_etas"]
     tip_parts = []
-    if preset_lbl != "max":
-        tip_parts.append(f"--preset max ({petas['max']}, flagship)")
-    if preset_lbl != "balanced":
-        tip_parts.append(f"--preset balanced ({petas['balanced']})")
-    if preset_lbl != "fast":
-        tip_parts.append(f"--preset fast ({petas['fast']})")
+    if not fast_conv:
+        tip_parts.append(f"--fast-conversion ({eta_info['eta_fast_conversion']}, < 0.5% quality cost)")
+    else:
+        tip_parts.append(f"default full beams ({eta_info['eta_default']})")
 
     sep = "-" * 64
     lines = [
@@ -384,7 +350,7 @@ def compute_bitrate_menu(
             kept_gpu_params=int(s.get("kept_gpu_params") or s.get("total_params") or 0),
             is_moe=bool(s.get("is_moe")),
             n_experts=int(s.get("n_experts") or 0),
-            preset="balanced",
+            fast_conversion=bool(opts.get("fast_conversion", False)),
             n_gpus=n_gpus,
             probe_info=p_info,
             fitq_fmt=fitq_fmt,
@@ -398,10 +364,9 @@ def compute_bitrate_menu(
             "host_table_gb": round(float(s.get("host_table_gb", 0.0)), 2),
             "disk_gb": round(float(s["disk_gb"]), 2),
             "code_shares": s["code_shares"],
-            "eta_balanced": eta["preset_etas"]["balanced"],
-            "eta_max": eta["preset_etas"]["max"],
-            "eta_fast": eta["preset_etas"]["fast"],
-            "eta_balanced_s": eta["seconds"],
+            "eta_default": eta["eta_default"],
+            "eta_fast_conversion": eta["eta_fast_conversion"],
+            "eta_default_s": eta["seconds"],
         })
 
     return {
@@ -440,16 +405,16 @@ def format_bitrate_menu(menu: dict[str, Any]) -> str:
     ]
     if has_tbl:
         lines.append(
-            f"  {'Target':>8s} | {'GPU Weights':>14s} | {'Host Tables':>11s} | {'Total Disk':>10s} | {'ETA (bal / max)':>18s}"
+            f"  {'Target':>8s} | {'GPU Weights':>14s} | {'Host Tables':>11s} | {'Total Disk':>10s} | {'ETA (std / fast)':>18s}"
         )
     else:
         lines.append(
-            f"  {'Target':>8s} | {'GPU Weights':>14s} | {'Total Disk':>10s} | {'ETA (bal / max)':>18s}"
+            f"  {'Target':>8s} | {'GPU Weights':>14s} | {'Total Disk':>10s} | {'ETA (std / fast)':>18s}"
         )
     lines.append("-" * 84)
     for r in menu.get("rows") or ():
         gpu_s = f"{r['gpu_weights_gib']:5.2f} GiB"
-        eta_s = f"{r['eta_balanced']} / {r['eta_max']}"
+        eta_s = f"{r['eta_default']} / {r['eta_fast_conversion']}"
         if has_tbl:
             lines.append(
                 f"  {r['bpw']:4.1f} bpw | {gpu_s:>14s} | {r['host_table_gb']:8.2f} GB | "
@@ -461,6 +426,6 @@ def format_bitrate_menu(menu: dict[str, Any]) -> str:
             )
     lines.extend([
         "=" * 84,
-        f"Convert with: fitq convert {menu['model']} ./out --bpw 3.5   (or --size 14G, --preset balanced|max|fast)",
+        f"Convert with: fitq convert {menu['model']} ./out --bpw 3.5   (or --size 14G, --mode lowest-error|fastest-serve, --fast-conversion)",
     ])
     return "\n".join(lines)

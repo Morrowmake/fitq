@@ -494,10 +494,12 @@ def test_bug4_hadamard_tp_suffixes_and_all_model_jsons_classified():
         # MLA / latent down-projections & single-head KV/indexer keys
         "attn.wq_a",
         "attn.wkv",
+        "attn.indexer.wk",
         "attn.compressor.wkv",
         "attn.compressor.wgate",
         "self_attn.q_a_proj",
         "self_attn.kv_a_proj_with_mqa",
+        "self_attn.indexer.wk",
         "self_attn.indexer.index_qk_proj",
         # Small linear_gate / router / sink / conv-weight projections (exact or replicated)
         "attn.indexer.weights_proj",
@@ -838,16 +840,16 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
     wm = tmp_path / "wm.json"
     wm.write_text(json.dumps({"format": "qf-widthmap/1", "groups": {"model.layers.0.mlp.down_proj": "3"}}), encoding="utf-8")
 
-    # fitq plan: omitted --preset == explicit --preset balanced
+    # fitq plan: omitted --mode == explicit --mode lowest-error
     rc1 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     p_omit = json.loads(capsys.readouterr().out)
-    rc2 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--preset", "balanced", "--json"])
+    rc2 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--mode", "lowest-error", "--json"])
     p_exp = json.loads(capsys.readouterr().out)
     assert rc1 == 0 and rc2 == 0
     assert p_omit["quality"] == "standard" and p_exp["quality"] == "standard"
     assert p_omit["summary"] == p_exp["summary"]
 
-    # fitq quantize: omitted --preset == explicit --preset balanced for both --bits and --width-map
+    # fitq quantize: omitted --mode == explicit --mode lowest-error for both --bits and --width-map
     for base in (("--bits", "4"), ("--width-map", str(wm))):
         rqa = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", str(calib),
@@ -856,7 +858,7 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
         qa = json.loads(capsys.readouterr().out)
         rqb = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--text", str(calib),
-            "--device", "cpu", "--dry-run", *base, "--preset", "balanced",
+            "--device", "cpu", "--dry-run", *base, "--mode", "lowest-error",
         ])
         qb = json.loads(capsys.readouterr().out)
         assert rqa == 0 and rqb == 0

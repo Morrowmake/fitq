@@ -243,7 +243,7 @@ def plan_signature(plan: dict) -> str:
         "model": str(Path(plan["model"]).resolve()),
         "model_settings": plan.get("model_settings"),
         "quality": plan.get("quality"),
-        **({"preset": plan.get("preset")} if plan.get("preset") not in (None, plan.get("quality")) else {}),
+        **({"fast_conversion": True} if plan.get("fast_conversion") else {}),
         **({"sensitivity_method": plan.get("sensitivity_method")} if plan.get("sensitivity_method") not in (None, "legacy") else {}),
         "prefer_speed": plan.get("prefer_speed"),
         **({"max_codes": plan.get("max_codes")} if plan.get("max_codes") is not None else {}),
@@ -648,7 +648,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     except PlanError as e:
         raise QuantizeError(str(e)) from None
 
-    preset = str(opts.get("preset") or opts["quality"])
+    fast_conversion = bool(opts.get("fast_conversion", False))
     starts = 1 if raw_starts is None else int(raw_starts)
     if starts not in (1, 2, 4):
         raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
@@ -868,8 +868,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     sens_method = _resolve_sensitivity_method(
         raw_sens_method, fitq_fmt=fitq_fmt, is_looped=is_looped, error_cls=QuantizeError,
     )
+    legacy_tier = "fast" if quality == "fast" else ("max" if quality == "max" else ("standard" if opts["quality_explicit"] else "balanced"))
     can_auto_sens = (
-        preset in ("fast", "balanced", "max")
+        ((not opts["quality_explicit"]) or quality in ("fast", "max"))
         and opts["sensitivity"] is None and a.width_map is None
         and opts["bits"] is None and not all_roles_pinned
     )
@@ -882,25 +883,25 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         )
     uses_fisher_sens = (fitq_fmt == "2.0-dev" and sens_method == "fisher" and can_auto_sens)
     uses_smart_moe = (not uses_fisher_sens) and (not uses_looped_hybrid) and (not is_looped) and _should_use_smart_moe(
-        fitq_fmt=fitq_fmt, is_moe=is_moe, preset=preset, target_bpw=sizing.get("target_bpw"),
+        fitq_fmt=fitq_fmt, is_moe=is_moe, preset=legacy_tier, target_bpw=sizing.get("target_bpw"),
         has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
         has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
     )
     uses_floorless_dense_balanced = (
         (not uses_fisher_sens) and (not uses_looped_hybrid)
-        and (fitq_fmt == "2.0-dev" and (not is_moe) and preset == "balanced")
+        and (fitq_fmt == "2.0-dev" and (not is_moe) and legacy_tier == "balanced")
     )
     runs_auto_sensitivity = (
         (not uses_fisher_sens) and (not uses_looped_hybrid)
-        and (preset in ("max", "balanced"))
+        and (legacy_tier in ("max", "balanced"))
         and opts["sensitivity"] is None and a.width_map is None
         and opts["bits"] is None and not all_roles_pinned and not uses_smart_moe
         and not uses_floorless_dense_balanced
     )
     if per_expert_opt is True and opts["sensitivity"] is None and not (uses_fisher_sens or uses_looped_hybrid or runs_auto_sensitivity or uses_smart_moe):
         raise QuantizeError(
-            "--per-expert requires per-domain routing counts from sensitivity or Smart MoE "
-            "(use --preset balanced|max|fast, or pass --sensitivity DIR containing route_counts)"
+            "--per-expert requires per-domain routing counts from sensitivity "
+            "(omit fixed --bits/--width-map or pass --sensitivity DIR containing route_counts)"
         )
 
     # Lowbit safety gate: enforced on frozen FITQ 1.0 (< 3.0 bpw); retired on FITQ 2.0-dev (warn < 1.5 bpw)
@@ -933,19 +934,19 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # Preset mapping: fast=onesided, balanced/standard/max=twosided; effort=2x ONLY on FITQ 1.0 max (no-op on 2.0)
+    # Rounding & effort: --fast-conversion keeps 1-Bwd Fisher + 2-sided H_out and enables 1/2 beams (KNEE_SAFE_KEEP)
     is_fixed_width = (opts["bits"] is not None or a.width_map is not None)
-    rounding_mode = "onesided" if preset == "fast" else "twosided"
+    rounding_mode = "onesided" if (quality == "fast" and not fast_conversion) else "twosided"
     raw_effort = getattr(a, "effort", None)
     if raw_effort is not None:
         eff_effort: str | None = str(raw_effort).strip()
         if not eff_effort:
             raise QuantizeError("--effort must be a non-empty effort label (e.g. 1x, 2x, keep<N>)")
         effort_auto = False
-    elif fitq_fmt == "1.0" and preset == "max":
+    elif fitq_fmt == "1.0" and quality == "max":
         eff_effort = "2x"
         effort_auto = True
-    elif fitq_fmt == "2.0-dev" and preset == "fast":
+    elif fitq_fmt == "2.0-dev" and (fast_conversion or quality == "fast"):
         eff_effort = "fast"
         effort_auto = True
     else:
@@ -957,12 +958,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Stage 0 (D1): Calibration text ingestion when --text is raw .jsonl / .txt / dir / cat=path / hf:dataset
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
-    elif fitq_fmt == "2.0-dev" and preset == "max":
+    elif quality == "max":
         eff_calib_rows = DEFAULT_DENSE_MAX_CALIB_ROWS
     elif is_moe:
         eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
-    elif quality == "max":
-        eff_calib_rows = DEFAULT_DENSE_MAX_CALIB_ROWS
     else:
         eff_calib_rows = DEFAULT_DENSE_CALIB_ROWS
 
@@ -978,7 +977,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     eff_long_rows = (
         int(raw_long_rows)
         if raw_long_rows is not None
-        else (text_ingest.DEFAULT_LONG_CALIB_ROWS if (fitq_fmt == "2.0-dev" and preset == "max") else 0)
+        else (text_ingest.DEFAULT_LONG_CALIB_ROWS if (fitq_fmt == "2.0-dev" and quality == "max") else 0)
     )
     if eff_long_seq_len <= eff_seq_len:
         eff_long_rows = 0
@@ -1086,7 +1085,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         personal_data=opts.get("personal_data"), personal_is_prebuilt=personal_is_prebuilt,
         model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
         effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus,
-        preset=preset, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+        quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
         eff_calib_rows=eff_calib_rows, eff_base_rows=eff_base_rows, pack_mode=pack_mode,
         no_stitch=bool(getattr(a, "no_stitch", False)), trust_remote_code=bool(getattr(a, "trust_remote_code", False)),
         eff_probe_pair=eff_probe_pair, seed_explicit=seed_explicit, seed_val=seed_val,
@@ -1316,7 +1315,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     plan = {
         "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
         "moe": is_moe, "looped": is_looped, "total_params": total_params,
-        "preset": preset, "quality": quality, "device": stage_device, "shard_gb": eff_shard_gb,
+        "fast_conversion": fast_conversion, "quality": quality, "device": stage_device, "shard_gb": eff_shard_gb,
         "sensitivity_method": sens_method,
         "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": eff_probe_pair,
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
@@ -1348,18 +1347,18 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if fitq_fmt == "2.0-dev":
             alloc_desc = (
                 "fast finite+Fisher hybrid" if uses_looped_hybrid
-                else ("1-bwd Fisher" if uses_fisher_sens else "floorless/smart allocation")
+                else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
             )
+            beam_desc = "fast 1/2 beams" if fast_conversion else "1x beams"
+            mode_s = str(opts.get("alloc_mode") or "lowest-error")
+            fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround (< 0.5% quality cost)"
             print(
-                f"[fitq convert] preset={preset} (default — 2-sided H_out, {alloc_desc}, starts={starts}; "
-                "pass --preset max for flagship quality or --preset fast for quickest turnaround)",
-                file=sys.stderr,
-                flush=True,
+                f"[fitq convert] mode={mode_s} (2-sided H_out, {alloc_desc}, {beam_desc}, starts={starts}{fc_hint})",
+                file=sys.stderr, flush=True,
             )
         else:
             eff_str = f"{applied_effort} effort" if applied_effort else "1x effort"
-            q_hdr = f"preset={preset} (two-sided Hessians + {eff_str})"
-            print(f"[fitq convert] {q_hdr}; pass --preset max or --preset fast to adjust", file=sys.stderr, flush=True)
+            print(f"[fitq convert] FITQ 1.0 (two-sided Hessians + {eff_str})", file=sys.stderr, flush=True)
     if (la_warn := _linear_attention_dependency_warning(st, info.get("config"))):
         print(f"[fitq quantize] {la_warn}", file=sys.stderr, flush=True)
     return plan, auto_map_doc
@@ -1437,7 +1436,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         except ValueError as e:
             raise argparse.ArgumentTypeError(str(e)) from None
 
-    _tier1_flags = frozenset({"--bpw", "--size", "--preset", "--mode", "--personal-data"})
+    _tier1_flags = frozenset({"--bpw", "--size", "--mode", "--personal-data", "--fast-conversion"})
     _tier2_adv_flags = frozenset({
         "--bits", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--embedding",
         "--vision", "--mtp", "--role-widths", "--single-node", "--sensitivity", "--sensitivity-method", "--model-settings",
@@ -1485,7 +1484,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--coverage-rows", type=int, default=None, help=H("Extra MoE coverage rows (default: auto)"))
     g_adv.add_argument("--seq-len", default="2048", metavar="auto|N", help=H("Calibration sequence length (default: 2048)"))
     g_adv.add_argument("--long-calib-rows", type=int, default=None, metavar="N",
-                       help=H(f"Long-context calibration rows (default: {text_ingest.DEFAULT_LONG_CALIB_ROWS} on 2.0-dev max, 0 otherwise)"))
+                       help=H("Optional extra long-context calibration rows (default: 0; e.g. 16)"))
     g_adv.add_argument("--long-seq-len", type=int, default=text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN, metavar="N",
                        help=H(f"Long-context sequence length (default: {text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN})"))
     g_adv.add_argument("--domain-weights", default=None, metavar="CAT=W,...", help=H("Custom calibration domain weights"))
@@ -1860,7 +1859,7 @@ def main(argv: list[str] | None = None) -> int:
         kept_gpu_params=int(am_sum.get("kept_gpu_params") or plan.get("total_params") or 0),
         is_moe=bool(plan.get("moe")),
         n_experts=int(pf_info.get("n_experts") or am_sum.get("n_experts") or 0),
-        preset=str(plan.get("preset") or plan.get("quality") or "balanced"),
+        fast_conversion=bool(plan.get("fast_conversion", False)),
         starts=plan.get("starts"),
         n_gpus=max(1, len(plan.get("gpus") or ())),
         probe_info=probe_info,

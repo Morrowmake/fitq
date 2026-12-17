@@ -567,7 +567,7 @@ WIDTH_MSE_20: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
 WIDTH_ORDER_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
 _BITS_TO_WIDTH_STR_20: dict[float, str] = {b: w for w, b, _, _ in FITQ20_LADDER if w != "8"}
 _PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
-# Slowest FITQ 2.0-dev trellis codes excluded under --preset fast unless overridden.
+# Slowest FITQ 2.0-dev trellis codes excluded under legacy --quality fast unless overridden.
 FAST_PRESET_EXCLUDED_EXPERT_CODES_20: frozenset[str] = frozenset({"fq1p5", "fq2p5", "fq4p5"})
 FAST_PRESET_EXCLUDED_DENSE_CODES_20: frozenset[str] = frozenset({"fq4p5"})
 _PEREXPERT_CAND_WIDTHS_20_FAST: tuple[str, ...] = tuple(
@@ -1330,10 +1330,10 @@ def generate(
         bpw = implied_pinned_bpw(info, eff_role_widths, width_bits=w_bits)
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
-    from fitq.budget.modes import resolve_automap_mode_state
+    from fitq.budget.modes import blend_personal_sens_curves, resolve_automap_mode_state
     eff_alloc_mode, eff_max_expert_codes, eff_safe_floor, eff_scoring_mode = resolve_automap_mode_state(
         alloc_mode, is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
-        expert_safe_floor=expert_safe_floor, error_cls=AutoMapError,
+        expert_safe_floor=expert_safe_floor, has_personal_data=(personal_sensitivity_dir is not None), error_cls=AutoMapError,
     )
     eff_solver_max_codes: int | None = (
         int(max_codes) if max_codes is not None else (None if eff_max_expert_codes is not None else eff_max_codes)
@@ -1371,6 +1371,8 @@ def generate(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
             fmt=fmt, debias_dense=debias_dense,
         )
+        if eff_alloc_mode == "fastest-serve" and personal_sensitivity_dir is not None and Path(personal_sensitivity_dir) != Path(sensitivity_dir):
+            sens_curves = blend_personal_sens_curves(sens_curves, _load_sensitivity_costs(Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"), fmt=fmt, debias_dense=debias_dense))
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and abs(eff_depth_beta) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
@@ -1386,17 +1388,15 @@ def generate(
             lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
+    has_pers = (eff_alloc_mode == "personal-calibration") or (personal_sensitivity_dir is not None)
     pers_dir = personal_sensitivity_dir if personal_sensitivity_dir is not None else sensitivity_dir
-    route_counts = _load_route_counts(pers_dir if eff_alloc_mode == "personal-calibration" else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
-    if route_counts is None and eff_alloc_mode == "personal-calibration" and sensitivity_dir is not None:
+    route_counts = _load_route_counts(pers_dir if has_pers else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
+    if route_counts is None and has_pers and sensitivity_dir is not None:
         route_counts = _load_route_counts(sensitivity_dir)
     routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
     expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
-    use_ef_dir = (
-        pers_dir
-        if (eff_alloc_mode == "personal-calibration" and pers_dir is not None and is_moe and n_experts > 1)
-        else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1) else None)
-    )
+    use_ef_dir = (pers_dir if (has_pers and pers_dir is not None and is_moe and n_experts > 1)
+                  else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1) else None))
     expert_fisher_w = (
         load_expert_fisher_weights(use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=eff_scoring_mode)
         if use_ef_dir is not None
