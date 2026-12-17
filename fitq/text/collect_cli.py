@@ -116,6 +116,7 @@ def parser() -> argparse.ArgumentParser:
         help="Optional session files or directories to scan directly (auto-detected by format).",
     )
     p.add_argument(
+        "-o",
         "--out",
         default=None,
         metavar="FILE",

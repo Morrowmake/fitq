@@ -457,10 +457,29 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     max_layer = -1
 
     for name, meta in sorted(tensors.items()):
-        if _is_quant_scale_sidecar(name, tensors):
-            continue
         raw_shape = meta["shape"]
         dtype = meta["dtype"]
+        if _is_quant_scale_sidecar(name, tensors):
+            sidecar_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+            orig_model_bytes += sidecar_b
+            # Scale sidecars belonging to exact-as-shipped roles (e.g. MXFP4/FP8 DSpark MTP)
+            # are copied verbatim alongside their parent tensors in the FITQ container.
+            if st is not None:
+                try:
+                    sc_role, sc_kind = st.classify(name)
+                except UnknownRole:
+                    sc_role, sc_kind = None, None
+                if sc_role is not None:
+                    m_sc_role = _map_settings_role(sc_role)
+                    if m_sc_role == "mtp" and sc_kind != "packed":
+                        has_mtp = True
+                        mtp_bytes_keep += sidecar_b
+                    elif m_sc_role == "vision" and sc_kind == "exact":
+                        has_vision = True
+                        vision_bytes_exact += sidecar_b
+                        vision_bytes_int8 += sidecar_b
+                        vision_vram_bytes_int8 += sidecar_b
+            continue
         shape = _effective_weight_shape(name, raw_shape, dtype, tensors)
         numel = math.prod(shape) if shape else 0
         if numel <= 0:
@@ -528,7 +547,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 lm_head_key = name[:-len(".weight")] if name.endswith(".weight") else name
             elif role == "vision":
                 has_vision = True
-                b_ex = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                b_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 vision_bytes_exact += b_ex
                 if name.endswith(".weight") and len(shape) == 2:
                     vision_bytes_int8 += float(mem.tensor_storage_bytes(shape, "int8row"))
@@ -546,14 +565,14 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                     )
                     mtp_bytes_keep += mtp_b
                 else:
-                    mtp_bytes_keep += float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                    mtp_bytes_keep += float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
             elif role == "table":
                 # Host-side PLE n-gram lookup table: defaults to int8row (0 GPU VRAM)
                 has_table = True
                 tb_int8 = float(mem.tensor_storage_bytes(shape, "int8row"))
                 tb_t4 = float(mem.tensor_storage_bytes(shape, "packed", bits=4.0))
                 tb_t6 = float(mem.tensor_storage_bytes(shape, "packed", bits=6.0))
-                tb_ex = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                tb_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 table_bytes_int8 += tb_int8
                 table_bytes_t4 += tb_t4
                 table_bytes_t6 += tb_t6
@@ -567,12 +586,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 host_table_bytes += tb_int8
                 host_table_params += numel
             elif st is not None and st.host_side(name):
-                hc_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                hc_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 host_table_const_bytes += hc_b
                 host_table_bytes += hc_b
                 host_table_params += numel
             else:
-                ex_b = float(mem.tensor_storage_bytes(shape, "exact", dtype=dtype))
+                ex_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 fixed_text_non_head_bytes += ex_b
                 replicated_text_vram_bytes += ex_b
             continue

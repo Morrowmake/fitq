@@ -1122,3 +1122,84 @@ def format_eval_report(r: dict) -> str:
     for w in r.get("warnings") or ():
         lines.append(f"  WARNING: {w}")
     return "\n".join(lines)
+
+
+def split_mixed_length_eval_tensors(
+    ids: torch.Tensor,
+    score_mask: torch.Tensor,
+    text_info: dict[str, Any],
+    *,
+    short_cap: int = 4096,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor,
+    dict[str, Any],
+    torch.Tensor | None,
+    torch.Tensor | None,
+    dict[str, Any] | None,
+]:
+    """Auto-split a mixed-length single-doc eval tensor into short (``<= short_cap``) and long (``> short_cap``) passes.
+
+    Prevents padding hundreds of short documents up to a few 16K/32K documents (which otherwise inflates
+    streaming hidden-state host RAM by 4-8x on large MoE/mHC models) while remaining bit-identical.
+    """
+    if not text_info.get("unpacked_single_doc", False):
+        return ids, score_mask, text_info, None, None, None
+    n_rows, seq_w = int(ids.shape[0]), int(ids.shape[1])
+    if n_rows < 2 or seq_w <= int(short_cap):
+        return ids, score_mask, text_info, None, None, None
+    raw_lens = text_info.get("row_lengths")
+    if not isinstance(raw_lens, list) or len(raw_lens) != n_rows:
+        return ids, score_mask, text_info, None, None, None
+
+    lens = [int(x) for x in raw_lens]
+    short_idx = [i for i, l in enumerate(lens) if l <= int(short_cap)]
+    long_idx = [i for i, l in enumerate(lens) if l > int(short_cap)]
+    if not short_idx or not long_idx:
+        return ids, score_mask, text_info, None, None, None
+
+    def _slice_pass(idxs: list[int], pass_idx: int) -> tuple[torch.Tensor, torch.Tensor, dict[str, Any]]:
+        sub_lens = [lens[i] for i in idxs]
+        w = max(2, min(seq_w, max(sub_lens)))
+        idx_t = torch.tensor(idxs, dtype=torch.long)
+        sub_ids = ids.index_select(0, idx_t)[:, :w].contiguous()
+        sub_sm = score_mask.index_select(0, idx_t)[:, : w - 1].contiguous()
+        sub_ti: dict[str, Any] = dict(text_info)
+        sc_tok = int(sub_sm.sum().item())
+        val_tok = sum(max(0, min(l, w) - 1) for l in sub_lens)
+        fb_rows = int(text_info.get("fallback_unmasked_rows", 0)) if pass_idx == 0 else 0
+        emp_rows = int(text_info.get("empty_masked_rows", 0)) if pass_idx == 0 else 0
+        sha = _combined_trimmed_sha256([(sub_ids, sub_lens)])
+        sub_ti.update({
+            "rows": len(idxs),
+            "seq_len": int(w),
+            "tokens_evaluated": sc_tok,
+            "scored_tokens": sc_tok,
+            "total_valid_tokens": val_tok,
+            "fallback_unmasked_rows": fb_rows,
+            "empty_masked_rows": emp_rows,
+            "kl_mask_summary": build_kl_mask_summary(sc_tok, val_tok, fb_rows, empty_masked_rows=emp_rows),
+            "row_lengths": sub_lens,
+            "ids_sha256": sha,
+            "trimmed_ids_sha256": sha,
+            # Keep aggregate counters on pass 0 only so _build_eval_report sums stay exact
+            "chat_rows": int(text_info.get("chat_rows", 0)) if pass_idx == 0 else 0,
+            "assistant_masked_rows": int(text_info.get("assistant_masked_rows", 0)) if pass_idx == 0 else 0,
+            "skipped_no_asst_docs": int(text_info.get("skipped_no_asst_docs", 0)) if pass_idx == 0 else 0,
+            "truncated_long_context_docs": int(text_info.get("truncated_long_context_docs", 0)) if pass_idx == 0 else 0,
+        })
+        for key in ("row_categories", "row_sub_domains", "row_sub_langs", "row_doc_hashes"):
+            vals = text_info.get(key)
+            if isinstance(vals, list) and len(vals) == n_rows:
+                sub_ti[key] = [vals[i] for i in idxs]
+        _attach_tag_summaries(
+            sub_ti,
+            row_categories=sub_ti.get("row_categories"),
+            row_sub_domains=sub_ti.get("row_sub_domains"),
+            row_sub_langs=sub_ti.get("row_sub_langs"),
+        )
+        return sub_ids, sub_sm, sub_ti
+
+    ids_1, sm_1, ti_1 = _slice_pass(short_idx, 0)
+    ids_2, sm_2, ti_2 = _slice_pass(long_idx, 1)
+    return ids_1, sm_1, ti_1, ids_2, sm_2, ti_2

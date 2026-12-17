@@ -83,6 +83,7 @@ from fitq.eval_text import (
     compute_ext11_diagnostics,
     format_eval_report,
     resolve_eval_mask_modes,
+    split_mixed_length_eval_tensors,
 )
 from fitq.eval_weights import (
     _apply_hx_layer,
@@ -1675,6 +1676,10 @@ def evaluate_checkpoint(
             per_sub_domain=p2_per_sd,
             override_category="long_context",
             _preloaded=preloaded,
+        )
+    elif ids_2 is None:
+        ids_1, score_mask_1, text_info_1, ids_2, score_mask_2, text_info_2 = split_mixed_length_eval_tensors(
+            ids_1, score_mask_1, text_info_1, short_cap=DEFAULT_EVAL_SEQ_LEN,
         )
 
     preloaded = None

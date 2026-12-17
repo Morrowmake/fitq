@@ -442,16 +442,34 @@ def format_plan_table(plan: dict) -> str:
     ce = s["conversion_resources"]
 
     arch_kind = "MoE" if s["is_moe"] else "Dense"
-    vis_note = (
-        f"includes {s['vision_disk_gb']:.2f} GB vision ({s['vision_mode']})"
-        if s["has_vision"] and s["vision_mode"] != "omit"
-        else ("vision omitted" if s["has_vision"] else "text-only model")
-    )
+    vis_parts: list[str] = []
+    if s["has_vision"]:
+        vis_parts.append(
+            f"{s['vision_disk_gb']:.2f} GB vision ({s['vision_mode']})"
+            if s["vision_mode"] != "omit"
+            else "vision omitted"
+        )
+    if s.get("has_mtp"):
+        mtp_gb = float(s.get("mtp_disk_gb", 0.0))
+        vis_parts.append(
+            f"{mtp_gb:.2f} GB MTP/drafting"
+            if s.get("mtp_mode") != "omit" and mtp_gb > 0.0
+            else "MTP omitted"
+        )
+    vis_note = ("includes " + ", ".join(vis_parts)) if vis_parts else "text-only model"
     kv_layout = "replicated per card (MLA)" if sv["kv_replicated"] else (
         f"sharded across {sv['cards']} cards" if sv["cards"] > 1 else "single card"
     )
     tp_str = ", ".join(f"TP={n}" for n in s["native_tp"])
-    codes_str = ", ".join(f"{k} {v * 100:.1f}%" for k, v in s["code_shares"].items())
+    is_heuristic_preview = (
+        s.get("allocation_source") == "heuristic_no_sensitivity"
+        and plan.get("uniform_bits") is None
+    )
+    codes_str = (
+        "solved per-layer by 1-Bwd Fisher during fitq convert (pass --sensitivity DIR to preview exact codes)"
+        if is_heuristic_preview
+        else ", ".join(f"{k} {v * 100:.1f}%" for k, v in s["code_shares"].items())
+    )
 
     fmt_tag = "FITQ 2.0" if s.get("fitq_format") == "2.0-dev" else "FITQ 1.0"
     gpu_gb = float(s.get("gpu_weights_gb", s["disk_gb"]))

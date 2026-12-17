@@ -45,8 +45,10 @@ SOURCE_DTYPE_BYTES: dict[str, float] = {
     "U8": 1.0,
     "F8_E4M3": 1.0,
     "F8_E5M2": 1.0,
+    "F8_E8M0": 1.0,
     "E4M3": 1.0,
     "E5M2": 1.0,
+    "E8M0": 1.0,
     "FP8": 1.0,
     "NVFP4": 0.5625,  # 4-bit payload + E4M3 scale per 16 elements
     "FP4": 0.5,
