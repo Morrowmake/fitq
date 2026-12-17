@@ -433,18 +433,97 @@ class ExpertRecorder:
     per_call: every recorded call's routed tokens per expert (the coverage file's counts without reading the calls
     back: a spilled layer's base calls were re-read from the disk for them)."""
 
-    def __init__(self, ex, inputs: bool = True, spill: Path | None = None):
+    def __init__(self, ex, inputs: bool = True, spill: Path | None = None, *, online: bool | None = None):
+        from fitq.convert.expert_tap_fast import OnlineExpertTap, should_enable_online_etap
+
         self.ex, self.calls = ex, ([] if spill is None else SpilledCalls(spill))
         self.w: torch.Tensor | None = None
         self.valid_mask: torch.Tensor | None = None
         E = ex.gate_up_proj.shape[0]
-        self.counts, self.ntok, self.stop_at = torch.zeros(E, dtype=torch.long), 0, None
+        self.counts, self.ntok, self._stop_at = torch.zeros(E, dtype=torch.long), 0, None
         self.per_call: list[torch.Tensor] = []
         self.on = True   # False: a forward call that is not recorded (the fused correction pass on x~)
+        self._online_spill = spill
+        self._in_capshard = False
+        self._spill_this_call = False
+        self._on_stop_at_cb = None
+        self._online = (
+            OnlineExpertTap(ex)
+            if should_enable_online_etap(ex, inputs=inputs, spill=spill, online=online)
+            else None
+        )
         fwd = ex.forward
 
+        def _append_raw_call(hs_use, idx_use, wt_use, w_use) -> torch.Tensor:
+            idx = idx_use.detach().to(torch.int32).cpu()
+            if not inputs:
+                call, src = (None, idx, None), (None, idx_use, None)
+            elif w_use is None:
+                call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu())
+                src = (hs_use, idx_use, wt_use)
+            else:
+                if w_use.numel() != hs_use.shape[0]:
+                    raise RuntimeError(f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
+                                       f"{w_use.numel()} position weights")
+                call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu(),
+                        w_use.detach().to(torch.float32).cpu())
+                src = (hs_use, idx_use, wt_use, w_use)
+            if isinstance(self.calls, SpilledCalls):
+                # a host copy of its own (a card's tensors): the shard is written behind the forward; an element
+                # that IS the caller's tensor (a CPU run) is written at once, before the caller can change it
+                self.calls.append(call, behind=not any(c is not None and c.data_ptr() == s.data_ptr()
+                                                       for c, s in zip(call, src)))
+            else:
+                self.calls.append(call)
+            return torch.bincount(idx.reshape(-1).long(), minlength=E)[:E]
+
         def f(hidden_states, top_k_index, top_k_weights, *args, **kw):
-            if self.on and (self.stop_at is None or int(self.counts.min()) < self.stop_at):
+            if self.on and (self._stop_at is None or int(self.counts.min()) < self._stop_at):
+                if self._online is not None:
+                    hook_res: dict = {"called": False, "n_e": None}
+
+                    def _tap_hook(hs_in, x_r, h_r, tok, wts, counts_t, offs):
+                        hook_res["called"] = True
+                        hook_res["n_e"] = self._online.feed_from_dispatch(
+                            hs_in, x_r, h_r, tok, wts, counts_t, offs, pw=self.w, valid_mask=self.valid_mask
+                        )
+
+                    ex._fitq_online_tap_hook = _tap_hook
+                    try:
+                        out = fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
+                    finally:
+                        ex._fitq_online_tap_hook = None
+
+                    hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
+                    if self.valid_mask is not None:
+                        vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
+                        if vm.numel() != hidden_states.shape[0]:
+                            raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
+                                               f"{vm.numel()} valid_mask entries")
+                        vm_dev = vm.to(hidden_states.device)
+                        hs_use = hidden_states[vm_dev]
+                        if hs_use.shape[0] == 0:
+                            return out
+                        idx_use = top_k_index[vm_dev]
+                        wt_use = top_k_weights[vm_dev]
+                        if w_use is not None:
+                            if w_use.numel() != hidden_states.shape[0]:
+                                raise RuntimeError(f"ExpertRecorder: {hidden_states.shape[0]} expert-input tokens, "
+                                                   f"{w_use.numel()} position weights")
+                            w_use = w_use[vm.to(w_use.device)]
+
+                    if hook_res["called"]:
+                        n_e = hook_res["n_e"]
+                    else:
+                        self._online.feed_fallback(hs_use, idx_use.long(), wt_use, pw=w_use)
+                        n_e = torch.bincount(idx_use.reshape(-1).long(), minlength=E)[:E].cpu()
+                    if self._spill_this_call:
+                        _append_raw_call(hs_use, idx_use, wt_use, w_use)
+                    self.per_call.append(n_e)
+                    self.counts += n_e
+                    self.ntok += int(hs_use.shape[0])
+                    return out
+
                 hs_use, idx_use, wt_use, w_use = hidden_states, top_k_index, top_k_weights, self.w
                 if self.valid_mask is not None:
                     vm = self.valid_mask.reshape(-1).to(dtype=torch.bool)
@@ -462,27 +541,7 @@ class ExpertRecorder:
                         w_use = w_use[vm.to(w_use.device)]
                     if hs_use.shape[0] == 0:
                         return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
-                idx = idx_use.detach().to(torch.int32).cpu()
-                if not inputs:
-                    call, src = (None, idx, None), (None, idx_use, None)
-                elif w_use is None:
-                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu())
-                    src = (hs_use, idx_use, wt_use)
-                else:
-                    if w_use.numel() != hs_use.shape[0]:
-                        raise RuntimeError(f"ExpertRecorder: {hs_use.shape[0]} expert-input tokens, "
-                                           f"{w_use.numel()} position weights")
-                    call = (hs_use.detach().cpu(), idx, wt_use.detach().cpu(),
-                            w_use.detach().to(torch.float32).cpu())
-                    src = (hs_use, idx_use, wt_use, w_use)
-                if isinstance(self.calls, SpilledCalls):
-                    # a host copy of its own (a card's tensors): the shard is written behind the forward; an element
-                    # that IS the caller's tensor (a CPU run) is written at once, before the caller can change it
-                    self.calls.append(call, behind=not any(c is not None and c.data_ptr() == s.data_ptr()
-                                                           for c, s in zip(call, src)))
-                else:
-                    self.calls.append(call)
-                n_e = torch.bincount(idx.reshape(-1).long(), minlength=E)[:E]
+                n_e = _append_raw_call(hs_use, idx_use, wt_use, w_use)
                 self.per_call.append(n_e)
                 self.counts += n_e
                 self.ntok += hs_use.shape[0]
@@ -491,8 +550,24 @@ class ExpertRecorder:
         self._fwd = fwd
         ex.forward = f
 
+    @property
+    def stop_at(self):
+        return self._stop_at
+
+    @stop_at.setter
+    def stop_at(self, val):
+        self._stop_at = val
+        cb = self._on_stop_at_cb
+        if cb is not None and val is not None:
+            cb(val)
+
     def remove(self):
         self.ex.forward = self._fwd
+        if hasattr(self.ex, "_fitq_online_tap_hook"):
+            self.ex._fitq_online_tap_hook = None
+        if self._online is not None and not self._in_capshard:
+            self.calls = self._online.to_precomputed(n_calls=len(self.per_call), spill_dir=self._online_spill)
+            self._online = None
 
 
 SPILL_FORMAT = "fitq.calls-spill/2"   # the calls file (<transient>/capture/L###.calls.pt) as a shard index
@@ -676,12 +751,16 @@ def _parts(call: tuple) -> list:
 
 
 def load_calls(p: Path):
-    """A calls file (<transient>/capture/L###.calls.pt): the list of recorded calls, or (--capture-spill) its shard
-    index as a SpilledCalls over the same calls in the same order. A shard missing or of another size:
+    """A calls file (<transient>/capture/L###.calls.pt): the list of recorded calls, (--capture-spill) its shard
+    index as a SpilledCalls, or (online ExpertTap) PrecomputedExpertGrams. A shard/binary missing or of another size:
     FileNotFoundError (the layer was finished and its shards deleted after the index was read)."""
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT, PrecomputedExpertGrams
+
     obj = torch.load(p, weights_only=False)
     if not isinstance(obj, dict):
         return obj
+    if obj.get("format") == ONLINE_GRAM_FORMAT:
+        return PrecomputedExpertGrams.from_index(obj, Path(p).parent)
     if obj.get("format") != SPILL_FORMAT:   # reject legacy or incompatible shard index formats
         raise RuntimeError(f"{p}: shard index format {obj.get('format')!r}, this converter reads {SPILL_FORMAT!r}")
     d = Path(p).parent / obj["dir"]
@@ -701,7 +780,10 @@ def spill_dir(cap: Path, name: str) -> Path:
 
 def drop_spill(cap: Path, name: str) -> None:
     """every shard directory of step `name` (the step is assembled; its calls file is deleted first)"""
+    from fitq.convert.expert_tap_fast import cleanup_etap_shm_loc
+
     for d in Path(cap).glob(f"{name}.spill.*"):
+        cleanup_etap_shm_loc(d)
         shutil.rmtree(d, ignore_errors=True)
 
 
@@ -810,7 +892,7 @@ class ExpertTap:
         tok_all, w_all, counts, offs = self._route_groups(top_k_index, top_k_weights)
         # Keep routing indices on device while cache stays small (<= 128 MiB), else stage on CPU (still 0 GPU->CPU syncs on reuse).
         cur_bytes = sum(t[0].numel() * t[0].element_size() + t[1].numel() * t[1].element_size()
-                        for t in self._route_cache.values() if t[0].device == self.dev)
+                        for t in self._route_cache.values() if isinstance(t, tuple) and t[0].device == self.dev)
         item_bytes = tok_all.numel() * tok_all.element_size() + w_all.numel() * w_all.element_size()
         if cur_bytes + item_bytes <= (128 << 20):
             self._route_cache[call_idx] = (tok_all, w_all, counts, offs)

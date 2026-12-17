@@ -8,7 +8,10 @@ routed tokens) and fall back cleanly on CPU, non-standard expert modules, or tig
 """
 from __future__ import annotations
 
+import json
 import os
+import shutil
+import sys
 from pathlib import Path
 from typing import Sequence
 
@@ -19,12 +22,34 @@ from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.syrk import syrk_gram, syrk_mode, triton_syrk, _use_triton_for
 
 _DEFAULT_FLUSH_ROWS = 3200
-_MAX_BUF_BYTES = 384 << 20   # 384 MiB cap across all buffered routed rows per ExpertTap
+_WIDE_FLUSH_ROWS = 2048
+_PER_EXPERT_MAX_BYTES = 32 << 20    # deterministic per-expert cap (depends only on dim, never num_experts)
+_EMERGENCY_MIN_FREE_BYTES = 2 << 30  # emergency OOM guard only when live free VRAM drops below 2 GiB
+_VRAM_CHECK_STEP_BYTES = 256 << 20
 _DOWN_GROUP_MAX = 8
 
 
+def _deterministic_flush_rows(dim: int, flush_rows: int | None) -> int:
+    """Per-expert flush row cap depending ONLY on ``(dim, flush_rows)`` (never on group size ``E``)."""
+    if flush_rows is not None:
+        return max(256, int(flush_rows))
+    base = _WIDE_FLUSH_ROWS if int(dim) >= 1024 else _DEFAULT_FLUSH_ROWS
+    cap_by_dim = max(256, _PER_EXPERT_MAX_BYTES // max(1, int(dim) * 4))
+    return min(base, cap_by_dim)
+
+
+def _cuda_avail_vram_bytes(device: torch.device) -> int:
+    """Available VRAM (driver free + PyTorch caching-allocator headroom) on ``device``."""
+    try:
+        free_b, _total_b = torch.cuda.mem_get_info(device)
+        cached_free = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
+        return int(free_b) + cached_free
+    except Exception:
+        return 1 << 60
+
+
 def _gram_add_fp64_(dst: torch.Tensor, X: torch.Tensor) -> None:
-    """Accumulate ``X^T @ X`` (FP32) into FP64 ``dst`` in place, using direct ``acc_fp64`` Triton SYRK when faster."""
+    """Accumulate ``X^T @ X`` into FP64 ``dst`` in place, using direct ``acc_fp64`` Triton SYRK when faster."""
     if X.shape[0] == 0:
         return
     m = syrk_mode()
@@ -42,12 +67,13 @@ def _gram_add_fp64_(dst: torch.Tensor, X: torch.Tensor) -> None:
 
 
 class BufferedGramAccum:
-    """Per-expert row buffer that batches many small ``[c, D]`` FP32 Gram updates into large ``[N, D]`` SYRKs.
+    """Per-expert row buffer that batches many small ``[c, D]`` Gram updates into large ``[N, D]`` SYRKs.
 
-    For routed MoE experts, each calibration call routes ~200-500 tokens per expert. Computing
-    ``X^T @ X`` on 400 rows 80 times pays ~3-20x launch/small-K overhead compared to buffering
-    up to ``flush_rows`` (~3200) rows and issuing one lower-triangle SYRK directly into FP64.
-    Total buffer VRAM is strictly bounded by ``max_buf_bytes``.
+    Flush boundaries are strictly per-expert deterministic: expert ``j`` flushes solely when its own
+    buffered row count reaches ``flush_rows`` (a function of ``dim`` only, independent of how many
+    sibling experts share the tap group). This guarantees bit-identical per-expert Gram matrices across
+    ``N = 1, 2, 4, 8`` GPU groupings. An emergency OOM guard evicts buffered experts only when explicit
+    ``max_buf_bytes`` is exceeded or live free VRAM drops below ``emergency_min_free_bytes``.
     """
 
     def __init__(
@@ -55,19 +81,37 @@ class BufferedGramAccum:
         num_experts: int,
         dim: int,
         *,
-        flush_rows: int = _DEFAULT_FLUSH_ROWS,
-        max_buf_bytes: int = _MAX_BUF_BYTES,
+        flush_rows: int | None = None,
+        max_buf_bytes: int | None = None,
+        emergency_min_free_bytes: int = _EMERGENCY_MIN_FREE_BYTES,
     ):
         self.num_experts = int(num_experts)
         self.dim = int(dim)
-        self.flush_rows = max(256, int(flush_rows))
-        self.max_buf_bytes = max(16 << 20, int(max_buf_bytes))
+        self.flush_rows = _deterministic_flush_rows(self.dim, flush_rows)
+        self.max_buf_bytes = None if max_buf_bytes is None else max(64 << 10, int(max_buf_bytes))
+        self.emergency_min_free_bytes = max(64 << 20, int(emergency_min_free_bytes))
         self._chunks: list[list[torch.Tensor]] = [[] for _ in range(self.num_experts)]
         self._rows: list[int] = [0] * self.num_experts
+        self._bytes: list[int] = [0] * self.num_experts
         self._total_bytes: int = 0
+        self._next_vram_check: int = _VRAM_CHECK_STEP_BYTES
+        self.emergency_evictions: int = 0
+
+    def _need_emergency_evict(self, dev: torch.device, add_b: int) -> bool:
+        if self.max_buf_bytes is not None:
+            return (self._total_bytes + add_b) > self.max_buf_bytes
+        if dev.type != "cuda":
+            return False
+        if (self._total_bytes + add_b) < self._next_vram_check:
+            return False
+        avail = _cuda_avail_vram_bytes(dev)
+        if avail - add_b >= self.emergency_min_free_bytes:
+            self._next_vram_check = self._total_bytes + add_b + _VRAM_CHECK_STEP_BYTES
+            return False
+        return True
 
     def add(self, j: int, X: torch.Tensor, dst_all: torch.Tensor) -> None:
-        """Append ``X`` (FP32 ``[c, dim]``) for local expert ``j``, flushing into FP64 ``dst_all`` when full."""
+        """Append ``X`` (``[c, dim]``) for local expert ``j``, flushing deterministically when ``_rows[j] >= flush_rows``."""
         c = int(X.shape[0])
         if c == 0:
             return
@@ -76,17 +120,22 @@ class BufferedGramAccum:
                 self.flush_one(j, dst_all[j])
             _gram_add_fp64_(dst_all[j], X)
             return
-        add_b = c * self.dim * 4
-        while self._total_bytes + add_b > self.max_buf_bytes and self._total_bytes > 0:
-            j_max = max(range(self.num_experts), key=self._rows.__getitem__)
-            if self._rows[j_max] <= 0:
-                break
-            self.flush_one(j_max, dst_all[j_max])
-        if self._total_bytes + add_b > self.max_buf_bytes:
-            _gram_add_fp64_(dst_all[j], X)
-            return
+        add_b = c * self.dim * int(X.element_size())
+        if self._need_emergency_evict(X.device, add_b):
+            while self._total_bytes > 0 and self._need_emergency_evict(X.device, add_b):
+                j_max = max(range(self.num_experts), key=self._bytes.__getitem__)
+                if self._rows[j_max] <= 0:
+                    break
+                self.flush_one(j_max, dst_all[j_max])
+                self.emergency_evictions += 1
+            if self.max_buf_bytes is not None and (self._total_bytes + add_b) > self.max_buf_bytes:
+                if self._rows[j] > 0:
+                    self.flush_one(j, dst_all[j])
+                _gram_add_fp64_(dst_all[j], X)
+                return
         self._chunks[j].append(X)
         self._rows[j] += c
+        self._bytes[j] += add_b
         self._total_bytes += add_b
         if self._rows[j] >= self.flush_rows:
             self.flush_one(j, dst_all[j])
@@ -95,10 +144,11 @@ class BufferedGramAccum:
         chunks = self._chunks[j]
         if not chunks:
             return
-        n_rows = self._rows[j]
+        n_bytes = self._bytes[j]
         self._chunks[j] = []
         self._rows[j] = 0
-        self._total_bytes = max(0, self._total_bytes - n_rows * self.dim * 4)
+        self._bytes[j] = 0
+        self._total_bytes = max(0, self._total_bytes - n_bytes)
         X = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
         del chunks
         _gram_add_fp64_(dst, X)
@@ -120,11 +170,11 @@ def can_batch_down_input(ex) -> bool:
     )
 
 
-def down_group_size(n_tok: int, i2: int, n_experts: int, *, max_group: int = _DOWN_GROUP_MAX) -> int:
-    """Choose a VRAM-safe group size ``G`` (<= ~256 MiB for intermediate ``[n_tok, G * i2]`` BF16)."""
+def down_group_size(n_tok: int, i2: int, n_experts: int, *, max_group: int = _DOWN_GROUP_MAX, mem_budget: int = 256 << 20) -> int:
+    """Choose a VRAM-safe group size ``G`` (<= ``mem_budget`` for intermediate ``[n_tok, G * i2]`` BF16)."""
     if n_experts <= 1 or n_tok <= 0 or i2 <= 0:
         return 1
-    max_by_mem = (256 << 20) // max(1, int(n_tok) * int(i2) * 2)
+    max_by_mem = int(mem_budget) // max(1, int(n_tok) * int(i2) * 2)
     return max(1, min(int(n_experts), int(max_group), int(max_by_mem)))
 
 
@@ -188,3 +238,866 @@ def save_shared_hall(path: Path | None, hall: torch.Tensor) -> None:
             tmp.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Capture-Fused Online ExpertTap & Precomputed Packed-Triu Gram Store
+# ----------------------------------------------------------------------------------------------------------------------
+ONLINE_GRAM_FORMAT = "fitq.etap-gram/1"
+_ONLINE_MIN_POST_FREE_BYTES = 16 << 30      # keep >= 16 GiB free VRAM after online FP64 accumulators
+_ONLINE_MAX_EDD_ELEMS = 2_000_000_000       # cap E * D^2 <= 2B elements (~16 GB FP64)
+_TRIU_IDX_CACHE: dict[tuple[int, str, int], tuple[torch.Tensor, torch.Tensor]] = {}
+_ETAP_SHM_LOC_NAME = "etap_gram.shm.loc"
+
+
+def _triu_indices_cached(n: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    dev = torch.device(device)
+    dev_idx = dev.index if dev.index is not None else (torch.cuda.current_device() if dev.type == "cuda" else -1)
+    key = (int(n), dev.type, int(dev_idx))
+    got = _TRIU_IDX_CACHE.get(key)
+    if got is None:
+        r, c = torch.triu_indices(int(n), int(n), device=dev)
+        got = (r, c)
+        _TRIU_IDX_CACHE[key] = got
+    return got
+
+
+def pack_sym_triu(m: torch.Tensor, *, dtype: torch.dtype | None = None) -> torch.Tensor:
+    """Pack symmetric ``[..., n, n]`` tensor into upper-triangle ``[..., n*(n+1)//2]``."""
+    n = int(m.shape[-1])
+    if m.dim() < 2 or int(m.shape[-2]) != n:
+        raise ValueError(f"pack_sym_triu: expected [..., n, n], got {tuple(m.shape)}")
+    r, c = _triu_indices_cached(n, m.device)
+    out = m[..., r, c]
+    if dtype is not None and out.dtype != dtype:
+        out = out.to(dtype=dtype)
+    return out.contiguous()
+
+
+def unpack_sym_triu(
+    triu: torch.Tensor,
+    n: int,
+    *,
+    device=None,
+    dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """Unpack upper-triangle ``[..., n*(n+1)//2]`` into symmetric ``[..., n, n]`` on ``device``."""
+    n = int(n)
+    expected = n * (n + 1) // 2
+    if triu.dim() < 1 or int(triu.shape[-1]) != expected:
+        raise ValueError(f"unpack_sym_triu: expected trailing dim {expected} for n={n}, got {tuple(triu.shape)}")
+    dst_dev = torch.device(device) if device is not None else triu.device
+    dst_dtype = dtype if dtype is not None else triu.dtype
+    src = triu.to(device=dst_dev, dtype=dst_dtype, non_blocking=(dst_dev.type == "cuda"))
+    out = torch.empty((*src.shape[:-1], n, n), dtype=dst_dtype, device=dst_dev)
+    r, c = _triu_indices_cached(n, dst_dev)
+    out[..., r, c] = src
+    out[..., c, r] = src
+    return out
+
+
+def _triu_layout(E: int, D: int, I: int) -> tuple[int, int, int]:
+    """Return ``(nd, ni, total_elems)`` for flat packed-triu storage ``[Hall, R, Rd, Ad]``."""
+    nd = int(D) * (int(D) + 1) // 2
+    ni = int(I) * (int(I) + 1) // 2
+    total = nd + int(E) * nd + 2 * int(E) * ni
+    return nd, ni, total
+
+
+def _mmap_triu_bin(path: Path, total_elems: int, dtype: torch.dtype, *, shared: bool, create_zero: bool = False) -> torch.Tensor:
+    es = 4 if dtype == torch.float32 else 8
+    nbytes = int(total_elems) * es
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if create_zero or (shared and (not path.exists() or path.stat().st_size != nbytes)):
+        with open(path, "wb") as f:
+            f.truncate(nbytes)
+    t = torch.from_file(str(path), shared=shared, size=int(total_elems), dtype=dtype)
+    if create_zero:
+        t.zero_()
+    return t
+
+
+def _slice_triu_views(flat: torch.Tensor, E: int, D: int, I: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    nd, ni, _ = _triu_layout(E, D, I)
+    o0 = 0
+    o1 = o0 + nd
+    o2 = o1 + E * nd
+    o3 = o2 + E * ni
+    o4 = o3 + E * ni
+    return (
+        flat[o0:o1],
+        flat[o1:o2].view(E, nd),
+        flat[o2:o3].view(E, ni),
+        flat[o3:o4].view(E, ni),
+    )
+
+
+def _is_record_to_cli() -> bool:
+    for arg in sys.argv[1:]:
+        if arg == "--record-to" or arg.startswith("--record-to="):
+            return True
+    return False
+
+
+def _choose_etap_storage_dir(spill_dir: Path | None, need_bytes: int, tag: str) -> tuple[Path, bool]:
+    """Prefer ``/dev/shm`` when ``>= need_bytes + 4 GiB`` free; else store inside ``spill_dir``."""
+    shm = Path("/dev/shm")
+    if shm.is_dir():
+        try:
+            free_b = shutil.disk_usage(shm).free
+            if free_b >= int(need_bytes) + (4 << 30):
+                from fitq.convert.runtime.ux import make_fitq_shm_dir, register_shm_cleanup_path, write_shm_owner_meta
+
+                sdir = make_fitq_shm_dir("etap", tag, shm_root=shm)
+                write_shm_owner_meta(sdir, kind="etap")
+                register_shm_cleanup_path(sdir)
+                return sdir, True
+        except OSError:
+            pass
+    if spill_dir is not None:
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        return spill_dir, False
+    raise RuntimeError("No writable storage directory available for PrecomputedExpertGrams")
+
+
+def cleanup_etap_shm_loc(spill_dir: Path) -> None:
+    """Delete any ``/dev/shm`` directories referenced by ``*etap_gram.shm.loc`` inside ``spill_dir``."""
+    d = Path(spill_dir)
+    if not d.is_dir():
+        return
+    for loc in d.glob(f"*{_ETAP_SHM_LOC_NAME}"):
+        if not loc.is_file():
+            continue
+        try:
+            target = Path(loc.read_text(encoding="utf-8").strip())
+            if target.name.startswith("fitq-"):
+                from fitq.convert.runtime.ux import unregister_shm_cleanup_path
+
+                unregister_shm_cleanup_path(target)
+                if target.exists():
+                    shutil.rmtree(target, ignore_errors=True)
+        except OSError:
+            pass
+        loc.unlink(missing_ok=True)
+
+
+def should_enable_online_etap(
+    ex,
+    *,
+    inputs: bool,
+    spill: Path | None,
+    online: bool | None = None,
+    is_looped: bool = False,
+    min_post_free_bytes: int = _ONLINE_MIN_POST_FREE_BYTES,
+) -> bool:
+    """Auto-VRAM & eligibility guard for capture-fused online ``ExpertTap``.
+
+    Auto-disables cleanly (falling back to VRAM-guarded cached ``SpilledCalls``) when:
+    - ``FITQ_ONLINE_ETAP=0|off|false``
+    - ``inputs=False`` (forwarded-only layer outside ``--layers``)
+    - ``--record-to`` is active (raw calls must be persisted on disk)
+    - looped multi-application layers (``is_looped`` / ``_fitq_looped``)
+    - CPU or CPU-offloaded experts
+    - ``E * D^2`` exceeds safe cap or live VRAM headroom after FP64 accumulators is ``< 16 GiB``
+    """
+    if not inputs:
+        return False
+    env_raw = os.environ.get("FITQ_ONLINE_ETAP", "auto").strip().lower()
+    if online is False or env_raw in ("0", "false", "off", "no"):
+        return False
+    if is_looped or getattr(ex, "_fitq_looped", False):
+        return False
+    if online is None:
+        from fitq.convert.runtime.capshard import is_current_slice_looped
+
+        if is_current_slice_looped() or spill is None or _is_record_to_cli():
+            return False
+    if not hasattr(ex, "gate_up_proj") or not ex.gate_up_proj.is_cuda:
+        return False
+    if getattr(ex, "_offload_experts", False):
+        return False
+    E, I2, D = int(ex.gate_up_proj.shape[0]), int(ex.gate_up_proj.shape[1]), int(ex.gate_up_proj.shape[2])
+    gated = getattr(ex, "_experts_gated", True)
+    I = int(ex.down_proj.shape[2]) if hasattr(ex, "down_proj") else (I2 // (2 if gated else 1))
+    if E <= 0 or D <= 0 or I <= 0:
+        return False
+    if E * D * D > _ONLINE_MAX_EDD_ELEMS:
+        return False
+    accum_bytes = (D * D + E * D * D + 2 * E * I * I) * 8
+    avail_vram = _cuda_avail_vram_bytes(ex.gate_up_proj.device)
+    need_vram = accum_bytes + (0 if online is True else int(min_post_free_bytes))
+    if avail_vram < need_vram:
+        return False
+    if spill is not None:
+        _, _, tot_elems = _triu_layout(E, D, I)
+        need_store = tot_elems * 8 + (4 << 30)
+        shm_ok = False
+        shm = Path("/dev/shm")
+        if shm.is_dir():
+            try:
+                shm_ok = shutil.disk_usage(shm).free >= need_store
+            except OSError:
+                shm_ok = False
+        if not shm_ok:
+            try:
+                if shutil.disk_usage(spill.parent).free < need_store:
+                    return False
+            except OSError:
+                return False
+    return True
+
+
+class OnlineExpertTap:
+    """Capture-fused online FP64 Gram accumulator for all ``E`` routed experts of one MoE layer.
+
+    Hooks ``dispatch_grouped_experts`` while ``x_routed`` and ``h_routed`` are already live on GPU to
+    accumulate ``Hall``, ``R``, ``Rd``, ``Ad``, ``gsum``, ``n`` directly without spilling/re-reading calls.
+    Uses deterministic per-expert ``BufferedGramAccum`` so per-expert Gram matrices are independent of
+    multi-GPU partitioning.
+    """
+
+    def __init__(self, ex, *, device=None):
+        self.ex = ex
+        E, I2, D = int(ex.gate_up_proj.shape[0]), int(ex.gate_up_proj.shape[1]), int(ex.gate_up_proj.shape[2])
+        gated = getattr(ex, "_experts_gated", True)
+        I = int(ex.down_proj.shape[2]) if hasattr(ex, "down_proj") else (I2 // (2 if gated else 1))
+        dev = torch.device(device) if device is not None else ex.gate_up_proj.device
+        self.E, self.D, self.I, self.dev = E, D, I, dev
+        self.Hall = torch.zeros(D, D, device=dev, dtype=torch.float64)
+        self.R = torch.zeros(E, D, D, device=dev, dtype=torch.float64)
+        self.Rd = torch.zeros(E, I, I, device=dev, dtype=torch.float64)
+        self.Ad = torch.zeros(E, I, I, device=dev, dtype=torch.float64)
+        self.gsum = torch.zeros(E, device=dev, dtype=torch.float64)
+        self.n = torch.zeros(E, device=dev, dtype=torch.long)
+        self.N = 0
+        self.Wsum: float | None = None
+        self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
+        self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
+        self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
+        self._ad_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
+
+    def _accum_ad(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
+        from fitq.convert.capture import down_input
+        from fitq.convert.runtime.compat import mm_f32
+
+        E = self.E
+        n_tok = int(hs_use.shape[0])
+        if E == 0 or n_tok == 0:
+            return
+        ad_buf = self._ad_buf
+        i2 = int(self.ex.gate_up_proj.shape[1])
+        # Fast zero-copy strided path for large unweighted BF16/FP16 calls: avoids [T, G, I] -> [G, T, I]
+        # permute().contiguous() HBM copy and per-expert syrk_mode() env dispatch.
+        if (
+            self._can_batch_dn
+            and E >= 2
+            and sp is None
+            and hs_use.is_cuda
+            and hs_use.dtype in (torch.bfloat16, torch.float16)
+            and n_tok >= 2048
+        ):
+            g_step = down_group_size(n_tok, i2, E, max_group=32, mem_budget=512 << 20)
+            for b0 in range(0, E, g_step):
+                b1 = min(E, b0 + g_step)
+                g_cur = b1 - b0
+                w_flat = self.ex.gate_up_proj[b0:b1].reshape(g_cur * i2, self.D)
+                gu = F.linear(hs_use, w_flat).view(n_tok, g_cur, 2, self.I)
+                a_tgi = self.ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
+                del gu
+                for k_loc in range(g_cur):
+                    e = b0 + k_loc
+                    if ad_buf is not None and ad_buf._rows[e] > 0:
+                        ad_buf.flush_one(e, self.Ad[e])
+                    ak = a_tgi[:, k_loc, :]
+                    self.Ad[e].add_(mm_f32(ak.T, ak))
+                del a_tgi
+            return
+
+        if self._can_batch_dn and E >= 2:
+            g_step = down_group_size(n_tok, i2, E)
+        else:
+            g_step = 1
+        for b0 in range(0, E, g_step):
+            b1 = min(E, b0 + g_step)
+            if g_step > 1 and (b1 - b0) >= 2:
+                a_grp = batched_down_inputs(self.ex, hs_use, self.ex.gate_up_proj[b0:b1])
+            else:
+                a_grp = None
+            for k_loc, e in enumerate(range(b0, b1)):
+                a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, hs_use, e)
+                a_in = a if sp is None else (a.float() * sp)
+                if ad_buf is not None:
+                    ad_buf.add(e, a_in, self.Ad)
+                else:
+                    _gram_add_fp64_(self.Ad[e], a_in)
+            del a_grp
+
+    @torch.no_grad()
+    def feed_from_dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        x_routed: torch.Tensor,
+        h_routed: torch.Tensor,
+        tok: torch.Tensor,
+        wts: torch.Tensor,
+        counts_t: torch.Tensor,
+        offs: torch.Tensor,
+        *,
+        pw: torch.Tensor | None = None,
+        valid_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Accumulate one call online using already-gathered ``x_routed`` and already-computed ``h_routed``.
+
+        Uses a single GPU mask compaction (1 sync total instead of E per-expert syncs) and vectorized
+        weight/gsum/count updates. Returns per-expert valid routed token counts on CPU (``int64[E]``).
+        """
+        if (pw is None) != (self.Wsum is None) and self.N:
+            raise RuntimeError("OnlineExpertTap: calls with and without position weights mixed")
+        vm_dev = None
+        if valid_mask is not None:
+            vm = valid_mask.reshape(-1).to(dtype=torch.bool)
+            if vm.numel() != hidden_states.shape[0]:
+                raise RuntimeError(f"OnlineExpertTap: {hidden_states.shape[0]} tokens, {vm.numel()} valid_mask entries")
+            vm_dev = vm.to(device=self.dev)
+            hs_use = hidden_states[vm_dev]
+            if hs_use.shape[0] == 0:
+                return torch.zeros(self.E, dtype=torch.long)
+            valid_slot = vm_dev[tok]
+        else:
+            hs_use = hidden_states
+            valid_slot = None
+
+        pw_full = None
+        sp = None
+        if pw is not None:
+            if pw.numel() != hidden_states.shape[0]:
+                raise RuntimeError(f"OnlineExpertTap: {hidden_states.shape[0]} tokens, {pw.numel()} position weights")
+            pw_full = pw.to(device=self.dev, dtype=torch.float32)
+            pw_use = pw_full[vm_dev] if vm_dev is not None else pw_full
+            self.Wsum = (self.Wsum or 0.0) + float(pw_use.double().sum().item())
+            sp = pw_use.sqrt()[:, None]
+
+        self.N += int(hs_use.shape[0])
+        _gram_add_fp64_(self.Hall, hs_use if sp is None else (hs_use.float() * sp))
+
+        exp_ids_all = torch.repeat_interleave(
+            torch.arange(self.E, device=self.dev, dtype=torch.long), counts_t
+        )
+        if valid_slot is not None:
+            x_routed = x_routed[valid_slot]
+            h_routed = h_routed[valid_slot]
+            wts = wts[valid_slot]
+            if pw_full is not None:
+                tok = tok[valid_slot]
+            exp_ids = exp_ids_all[valid_slot]
+            counts_valid_t = torch.bincount(exp_ids, minlength=self.E)[: self.E]
+        else:
+            exp_ids = exp_ids_all
+            counts_valid_t = counts_t
+
+        w_all = wts.float()
+        if pw_full is not None:
+            w_all = w_all * pw_full[tok]
+        sw_all = w_all.sqrt()[:, None]
+        self.gsum.index_add_(0, exp_ids, w_all.double())
+        self.n.add_(counts_valid_t)
+        n_valid_cpu = counts_valid_t.cpu()
+        counts_list = n_valid_cpu.tolist()
+
+        r_buf, rd_buf = self._r_buf, self._rd_buf
+        s0 = 0
+        for e in range(self.E):
+            c_eff = int(counts_list[e])
+            if c_eff == 0:
+                continue
+            s1 = s0 + c_eff
+            sw_e = sw_all[s0:s1]
+            xr = x_routed[s0:s1].float() * sw_e
+            hr = h_routed[s0:s1].float() * sw_e
+            if r_buf is not None:
+                r_buf.add(e, xr, self.R)
+            else:
+                _gram_add_fp64_(self.R[e], xr)
+            if rd_buf is not None:
+                rd_buf.add(e, hr, self.Rd)
+            else:
+                _gram_add_fp64_(self.Rd[e], hr)
+            s0 = s1
+
+        self._accum_ad(hs_use, sp=sp)
+        return n_valid_cpu
+
+    @torch.no_grad()
+    def feed_fallback(
+        self,
+        x: torch.Tensor,
+        top_k_index: torch.Tensor,
+        top_k_weights: torch.Tensor,
+        *,
+        pw: torch.Tensor | None = None,
+    ) -> None:
+        """Fallback online accumulation when ``ex.forward`` bypassed ``dispatch_grouped_experts``."""
+        from fitq.convert.capture import down_input
+
+        if x.shape[0] == 0:
+            return
+        if (pw is None) != (self.Wsum is None) and self.N:
+            raise RuntimeError("OnlineExpertTap: calls with and without position weights mixed")
+        pw_dev = None
+        sp = None
+        if pw is not None:
+            pw_dev = pw.to(device=self.dev, dtype=torch.float32)
+            self.Wsum = (self.Wsum or 0.0) + float(pw_dev.double().sum().item())
+            sp = pw_dev.sqrt()[:, None]
+        self.N += int(x.shape[0])
+        _gram_add_fp64_(self.Hall, x if sp is None else (x.float() * sp))
+        K = int(top_k_index.shape[1])
+        flat = top_k_index.reshape(-1).long()
+        order = torch.argsort(flat, stable=True)
+        counts = torch.bincount(flat, minlength=self.E)[: self.E].tolist()
+        tok_all = torch.div(order, K, rounding_mode="floor")
+        w_all = top_k_weights.reshape(-1)[order].float()
+        offs = [0] * (self.E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs[e + 1] = acc
+        r_buf, rd_buf, ad_buf = self._r_buf, self._rd_buf, self._ad_buf
+        g_step = down_group_size(int(x.shape[0]), int(self.ex.gate_up_proj.shape[1]), self.E) if (self._can_batch_dn and self.E >= 2) else 1
+        for b0 in range(0, self.E, g_step):
+            b1 = min(self.E, b0 + g_step)
+            a_grp = batched_down_inputs(self.ex, x, self.ex.gate_up_proj[b0:b1]) if (g_step > 1 and (b1 - b0) >= 2) else None
+            for k_loc, e in enumerate(range(b0, b1)):
+                c = int(counts[e])
+                tk = sw = None
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0 : s0 + c]
+                    w = w_all[s0 : s0 + c] if pw_dev is None else (w_all[s0 : s0 + c] * pw_dev[tk])
+                    sw = w.sqrt()[:, None]
+                    xr = x[tk].float() * sw
+                    if r_buf is not None:
+                        r_buf.add(e, xr, self.R)
+                    else:
+                        _gram_add_fp64_(self.R[e], xr)
+                    self.gsum[e] += w.sum().double()
+                    self.n[e] += c
+                a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, x, e)
+                a_in = a if sp is None else (a.float() * sp)
+                if ad_buf is not None:
+                    ad_buf.add(e, a_in, self.Ad)
+                else:
+                    _gram_add_fp64_(self.Ad[e], a_in)
+                if c:
+                    ar = a[tk].float() * sw
+                    if rd_buf is not None:
+                        rd_buf.add(e, ar, self.Rd)
+                    else:
+                        _gram_add_fp64_(self.Rd[e], ar)
+            del a_grp
+
+    def flush(self) -> None:
+        if self._r_buf is not None:
+            self._r_buf.flush_all(self.R)
+        if self._rd_buf is not None:
+            self._rd_buf.flush_all(self.Rd)
+        if self._ad_buf is not None:
+            self._ad_buf.flush_all(self.Ad)
+
+    def reset_accum(self) -> None:
+        """Zero FP64 GPU accumulators in place so the same VRAM allocation serves the next capture phase."""
+        self.flush()
+        self.Hall.zero_()
+        self.R.zero_()
+        self.Rd.zero_()
+        self.Ad.zero_()
+        self.gsum.zero_()
+        self.n.zero_()
+        self.N = 0
+        self.Wsum = None
+
+    def release_gpu(self) -> None:
+        """Release all GPU accumulator buffers immediately."""
+        self._r_buf = None
+        self._rd_buf = None
+        self._ad_buf = None
+        self.Hall = None
+        self.R = None
+        self.Rd = None
+        self.Ad = None
+        self.gsum = None
+        self.n = None
+
+    def _pack_to_flat_host(self, dst_flat: torch.Tensor, *, scale_div: float | None = None, add_inplace: bool = False) -> None:
+        """Pack GPU FP64 ``(Hall, R, Rd, Ad)`` into flat host/mmap ``dst_flat`` with double-buffered pinned D2H."""
+        self.flush()
+        dst_dtype = dst_flat.dtype
+        h_v, r_v, rd_v, ad_v = _slice_triu_views(dst_flat, self.E, self.D, self.I)
+        nd, ni, _ = _triu_layout(self.E, self.D, self.I)
+        es = 4 if dst_dtype == torch.float32 else 8
+        # 64 MiB chunks let GPU pack + PCIe D2H overlap cleanly with CPU copy into /dev/shm.
+        chunk_d = max(1, min(self.E, (64 << 20) // max(1, nd * es)))
+        chunk_i = max(1, min(self.E, (64 << 20) // max(1, ni * es)))
+        use_pin = bool(self.dev.type == "cuda" and not getattr(torch.version, "hip", None))
+        pin_elems = max(nd, chunk_d * nd, chunk_i * ni)
+        if not use_pin:
+            def _write_sync(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
+                pk_c = pack_sym_triu((gpu_src / scale_div) if scale_div is not None else gpu_src, dtype=dst_dtype).cpu()
+                if add_inplace:
+                    dst_t.add_(pk_c)
+                else:
+                    dst_t.copy_(pk_c)
+
+            _write_sync(h_v, self.Hall)
+            for e0 in range(0, self.E, chunk_d):
+                e1 = min(self.E, e0 + chunk_d)
+                _write_sync(r_v[e0:e1], self.R[e0:e1])
+            for e0 in range(0, self.E, chunk_i):
+                e1 = min(self.E, e0 + chunk_i)
+                _write_sync(rd_v[e0:e1], self.Rd[e0:e1])
+                _write_sync(ad_v[e0:e1], self.Ad[e0:e1])
+            return
+
+        # Double-buffered async D2H: enqueue next GPU pack+copy while CPU copies the previous buffer to dst_flat.
+        pin_bufs = [
+            torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
+            torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
+        ]
+        evts = [torch.cuda.Event(), torch.cuda.Event()]
+        pending: tuple[int, torch.Tensor, torch.Tensor] | None = None
+        slot = 0
+
+        def _drain_pending() -> None:
+            nonlocal pending
+            if pending is None:
+                return
+            p_slot, p_dst, p_stage = pending
+            evts[p_slot].synchronize()
+            if add_inplace:
+                p_dst.add_(p_stage)
+            else:
+                p_dst.copy_(p_stage)
+            pending = None
+
+        def _enqueue(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
+            nonlocal pending, slot
+            pk = pack_sym_triu((gpu_src / scale_div) if scale_div is not None else gpu_src, dtype=dst_dtype)
+            n_el = pk.numel()
+            cur = slot
+            slot ^= 1
+            stage = pin_bufs[cur][:n_el].view(pk.shape)
+            stage.copy_(pk, non_blocking=True)
+            evts[cur].record()
+            # Drain previous slot while current D2H runs asynchronously over PCIe.
+            _drain_pending()
+            pending = (cur, dst_t, stage)
+
+        _enqueue(h_v, self.Hall)
+        for e0 in range(0, self.E, chunk_d):
+            e1 = min(self.E, e0 + chunk_d)
+            _enqueue(r_v[e0:e1], self.R[e0:e1])
+        for e0 in range(0, self.E, chunk_i):
+            e1 = min(self.E, e0 + chunk_i)
+            _enqueue(rd_v[e0:e1], self.Rd[e0:e1])
+            _enqueue(ad_v[e0:e1], self.Ad[e0:e1])
+        _drain_pending()
+        del pin_bufs
+
+    def _pack_to_flat_gpu(self, scale_div: float) -> torch.Tensor:
+        """Pack GPU FP64 ``(Hall, R, Rd, Ad)`` directly into GPU FP32 packed-triu (~35 ms, zero PCIe)."""
+        self.flush()
+        _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
+        flat_gpu = torch.empty(tot_elems, dtype=torch.float32, device=self.dev)
+        h_v, r_v, rd_v, ad_v = _slice_triu_views(flat_gpu, self.E, self.D, self.I)
+        h_v.copy_(pack_sym_triu(self.Hall / scale_div, dtype=torch.float32))
+        chunk_d = max(1, min(self.E, (256 << 20) // max(1, (self.D * (self.D + 1) // 2) * 8)))
+        for e0 in range(0, self.E, chunk_d):
+            e1 = min(self.E, e0 + chunk_d)
+            r_v[e0:e1].copy_(pack_sym_triu(self.R[e0:e1] / scale_div, dtype=torch.float32))
+        chunk_i = max(1, min(self.E, (256 << 20) // max(1, (self.I * (self.I + 1) // 2) * 8)))
+        for e0 in range(0, self.E, chunk_i):
+            e1 = min(self.E, e0 + chunk_i)
+            rd_v[e0:e1].copy_(pack_sym_triu(self.Rd[e0:e1] / scale_div, dtype=torch.float32))
+            ad_v[e0:e1].copy_(pack_sym_triu(self.Ad[e0:e1] / scale_div, dtype=torch.float32))
+        return flat_gpu
+
+    def write_packed_bin(self, bin_path: Path, *, dtype: torch.dtype = torch.float32) -> dict:
+        """Flush and write raw packed-triu sums (default FP32 for 2x lower I/O & shm) to ``bin_path``."""
+        self.flush()
+        _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
+        mm = _mmap_triu_bin(bin_path, tot_elems, dtype, shared=True, create_zero=False)
+        self._pack_to_flat_host(mm, scale_div=None, add_inplace=False)
+        del mm
+        return {
+            "bin": str(bin_path),
+            "E": self.E,
+            "D": self.D,
+            "I": self.I,
+            "dtype": "float32" if dtype == torch.float32 else "float64",
+            "N": int(self.N),
+            "Wsum": self.Wsum,
+            "gsum": self.gsum.detach().cpu().clone(),
+            "n": self.n.detach().cpu().clone(),
+        }
+
+    def write_packed_f64_bin(self, bin_path: Path) -> dict:
+        """Flush and write raw packed-triu FP64 sums to ``bin_path``; return lightweight CPU metadata."""
+        return self.write_packed_bin(bin_path, dtype=torch.float64)
+
+    def to_precomputed(self, *, n_calls: int, spill_dir: Path | None = None) -> "PrecomputedExpertGrams":
+        """Finalize online FP64 accumulators into packed-triu FP32 ``PrecomputedExpertGrams`` and free GPU FP64."""
+        self.flush()
+        denom = float(max(self.N, 1)) if self.Wsum is None else float(self.Wsum)
+        _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
+        gbar_cpu = (self.gsum / denom).float().cpu()
+        n_cpu = self.n.detach().cpu().clone()
+        N_tot = int(self.N)
+        Wsum_tot = self.Wsum
+        E, D, I = self.E, self.D, self.I
+        # Keep packed-triu FP32 (~2.26 GiB on Qwen4) resident on GPU when ample VRAM headroom exists
+        # so 1-GPU round_experts unpacks GPU->GPU in ~3 ms with zero PCIe roundtrip.
+        flat_gpu = None
+        flat_cpu = None
+        if self.dev.type == "cuda" and _cuda_avail_vram_bytes(self.dev) >= tot_elems * 4 + (18 << 30):
+            flat_gpu = self._pack_to_flat_gpu(denom)
+        else:
+            flat_cpu = torch.empty(tot_elems, dtype=torch.float32)
+            self._pack_to_flat_host(flat_cpu, scale_div=denom, add_inplace=False)
+        self.release_gpu()
+        return PrecomputedExpertGrams(
+            E=E,
+            D=D,
+            I=I,
+            N=N_tot,
+            Wsum=Wsum_tot,
+            gvec=gbar_cpu,
+            n=n_cpu,
+            n_calls=int(n_calls),
+            finalized_f32=True,
+            flat_cpu=flat_cpu,
+            flat_gpu=flat_gpu,
+            spill_dir=spill_dir,
+        )
+
+
+class PrecomputedExpertGrams:
+    """Drop-in ``rec_calls`` replacement carrying precomputed packed-triu expert Grams (plus optional boundary tail).
+
+    Supports two modes:
+    1. ``finalized_f32=True`` (no boundary ``tail_calls``): ``extract_subset(ids, dev)`` slices ONLY the
+       requested experts from GPU/mmap/RAM and unpacks symmetric FP32 tensors directly on GPU (0 tap passes!).
+    2. ``finalized_f32=False`` (N-GPU boundary slice with ``tail_calls``): stores exact FP64 sums so
+       ``load_into_tap(tap)`` initializes ``ExpertTap`` in exact FP64 before feeding only the tiny boundary tail.
+    """
+
+    def __init__(
+        self,
+        *,
+        E: int,
+        D: int,
+        I: int,
+        N: int,
+        Wsum: float | None,
+        gvec: torch.Tensor,
+        n: torch.Tensor,
+        n_calls: int,
+        finalized_f32: bool,
+        flat_cpu: torch.Tensor | None = None,
+        flat_gpu: torch.Tensor | None = None,
+        bin_path: Path | None = None,
+        spill_dir: Path | None = None,
+        shm_dir: Path | None = None,
+        tail_calls=None,
+    ):
+        self.E, self.D, self.I = int(E), int(D), int(I)
+        self.N = int(N)
+        self.Wsum = None if Wsum is None else float(Wsum)
+        self.gvec = gvec.detach().cpu()   # gbar (f32) when finalized_f32 else gsum (f64)
+        self.n = n.detach().cpu().to(dtype=torch.long)
+        self.n_calls = int(n_calls)
+        self.finalized_f32 = bool(finalized_f32)
+        self._flat_cpu = flat_cpu
+        self._flat_gpu = flat_gpu
+        self.bin_path = Path(bin_path) if bin_path is not None else None
+        self.spill_dir = Path(spill_dir) if spill_dir is not None else None
+        self.shm_dir = Path(shm_dir) if shm_dir is not None else None
+        self.tail_calls = tail_calls
+
+    def release_device_cache(self) -> None:
+        """Release any GPU-resident packed-triu buffer (e.g. before the final rounding batch of a layer)."""
+        self._flat_gpu = None
+
+    @property
+    def has_tail_calls(self) -> bool:
+        return self.tail_calls is not None and len(self.tail_calls) > 0
+
+    def __len__(self) -> int:
+        return self.n_calls
+
+    def flush(self, *, raise_on_error: bool = True) -> None:
+        if self.tail_calls is not None and hasattr(self.tail_calls, "flush"):
+            self.tail_calls.flush(raise_on_error=raise_on_error)
+
+    @property
+    def shards(self) -> list:
+        _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
+        es = 4 if self.finalized_f32 else 8
+        out = [{"file": (self.bin_path.name if self.bin_path is not None else "etap_gram.bin"), "bytes": tot_elems * es}]
+        if self.tail_calls is not None and hasattr(self.tail_calls, "shards"):
+            out.extend(self.tail_calls.shards)
+        return out
+
+    def _open_flat(self) -> torch.Tensor:
+        if self._flat_gpu is not None:
+            return self._flat_gpu
+        if self._flat_cpu is not None:
+            return self._flat_cpu
+        if self.bin_path is None or not self.bin_path.is_file():
+            raise FileNotFoundError(f"PrecomputedExpertGrams: missing binary {self.bin_path}")
+        _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
+        dt = torch.float32 if self.finalized_f32 else torch.float64
+        return _mmap_triu_bin(self.bin_path, tot_elems, dt, shared=False, create_zero=False)
+
+    @torch.no_grad()
+    def extract_subset(self, ids: list[int], device, *, cached_hall: torch.Tensor | None = None) -> dict:
+        """Materialize ``ExpertTap.result()`` dict for ``ids`` directly on ``device`` (zero call streaming)."""
+        if self.has_tail_calls:
+            raise RuntimeError("PrecomputedExpertGrams.extract_subset called when boundary tail_calls exist")
+        dev = torch.device(device)
+        flat = self._open_flat()
+        h_v, r_v, rd_v, ad_v = _slice_triu_views(flat, self.E, self.D, self.I)
+        idx_t = torch.tensor(ids, dtype=torch.long, device=flat.device)
+        idx_cpu = torch.tensor(ids, dtype=torch.long)
+        if self.finalized_f32:
+            hall = cached_hall if cached_hall is not None else unpack_sym_triu(h_v, self.D, device=dev, dtype=torch.float32)
+            R = unpack_sym_triu(r_v[idx_t], self.D, device=dev, dtype=torch.float32)
+            Rd = unpack_sym_triu(rd_v[idx_t], self.I, device=dev, dtype=torch.float32)
+            Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float32)
+            gbar = self.gvec[idx_cpu].to(device=dev, dtype=torch.float32)
+        else:
+            denom = float(max(self.N, 1)) if self.Wsum is None else float(self.Wsum)
+            hall = cached_hall if cached_hall is not None else (unpack_sym_triu(h_v, self.D, device=dev, dtype=torch.float64).div_(denom).float())
+            R = unpack_sym_triu(r_v[idx_t], self.D, device=dev, dtype=torch.float64).div_(denom).float()
+            Rd = unpack_sym_triu(rd_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(denom).float()
+            Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(denom).float()
+            gbar = (self.gvec[idx_cpu].to(device=dev, dtype=torch.float64) / denom).float()
+        return {
+            "Hall": hall,
+            "R": R,
+            "Rd": Rd,
+            "Ad": Ad,
+            "gbar": gbar,
+            "n": self.n[idx_cpu].clone(),
+            "ntok": int(self.N),
+            "experts": [int(e) for e in ids],
+        }
+
+    @torch.no_grad()
+    def load_into_tap(self, tap) -> None:
+        """Restore exact FP64 sums for ``tap.ids`` into a fresh ``ExpertTap`` before feeding ``tail_calls``."""
+        if self.finalized_f32:
+            raise RuntimeError("PrecomputedExpertGrams.load_into_tap requires FP64 sums (finalized_f32=False)")
+        flat = self._open_flat()
+        h_v, r_v, rd_v, ad_v = _slice_triu_views(flat, self.E, self.D, self.I)
+        idx_t = torch.tensor(tap.ids, dtype=torch.long, device=flat.device)
+        idx_cpu = torch.tensor(tap.ids, dtype=torch.long)
+        tap.R.copy_(unpack_sym_triu(r_v[idx_t], self.D, device=tap.dev, dtype=torch.float64))
+        tap.Rd.copy_(unpack_sym_triu(rd_v[idx_t], self.I, device=tap.dev, dtype=torch.float64))
+        tap.Ad.copy_(unpack_sym_triu(ad_v[idx_t], self.I, device=tap.dev, dtype=torch.float64))
+        tap.gsum.copy_(self.gvec[idx_cpu].to(device=tap.dev, dtype=torch.float64))
+        tap.n.copy_(self.n[idx_cpu].to(device=tap.dev, dtype=torch.long))
+        tap.N = int(self.N)
+        tap.Wsum = self.Wsum
+        if tap.Hall is not None:
+            tap.Hall.copy_(unpack_sym_triu(h_v, self.D, device=tap.dev, dtype=torch.float64))
+
+    def write_index(self, cp: Path) -> None:
+        """Atomically persist packed-triu binary (preferring ``/dev/shm``) and tiny index ``cp``."""
+        cp = Path(cp)
+        _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
+        dt = torch.float32 if self.finalized_f32 else torch.float64
+        es = 4 if self.finalized_f32 else 8
+        if self.bin_path is None:
+            tag = f"{cp.stem}_{os.getpid()}"
+            store_dir, in_shm = _choose_etap_storage_dir(self.spill_dir or cp.parent, tot_elems * es, tag)
+            bp = store_dir / f"{cp.stem}.etap_gram.bin"
+            mm = _mmap_triu_bin(bp, tot_elems, dt, shared=True, create_zero=False)
+            src_flat = self._flat_gpu if self._flat_gpu is not None else self._flat_cpu
+            if src_flat is not None and src_flat.is_cuda:
+                chunk = 32 * 1024 * 1024
+                use_pin = not getattr(torch.version, "hip", None)
+                stage = torch.empty(min(tot_elems, chunk), dtype=dt, pin_memory=use_pin)
+                for off in range(0, tot_elems, chunk):
+                    n_c = min(chunk, tot_elems - off)
+                    stage[:n_c].copy_(src_flat[off : off + n_c], non_blocking=False)
+                    mm[off : off + n_c].copy_(stage[:n_c])
+                del stage
+            else:
+                mm.copy_(src_flat)
+            del mm
+            self.bin_path = bp
+            self._flat_cpu = None
+            self._flat_gpu = None
+            if in_shm:
+                self.shm_dir = store_dir
+                if self.spill_dir is not None:
+                    self.spill_dir.mkdir(parents=True, exist_ok=True)
+                    (self.spill_dir / _ETAP_SHM_LOC_NAME).write_text(str(store_dir), encoding="utf-8")
+        elif self.shm_dir is not None and self.spill_dir is not None:
+            self.spill_dir.mkdir(parents=True, exist_ok=True)
+            (self.spill_dir / _ETAP_SHM_LOC_NAME).write_text(str(self.shm_dir), encoding="utf-8")
+
+        tail_meta = None
+        if self.has_tail_calls:
+            tail_meta = {
+                "dir": os.path.relpath(self.tail_calls.dir, cp.parent),
+                "shards": list(self.tail_calls.shards),
+            }
+        idx = {
+            "format": ONLINE_GRAM_FORMAT,
+            "E": self.E,
+            "D": self.D,
+            "I": self.I,
+            "N": self.N,
+            "Wsum": self.Wsum,
+            "gvec": self.gvec,
+            "n": self.n,
+            "calls": self.n_calls,
+            "finalized_f32": self.finalized_f32,
+            "bin": str(self.bin_path) if self.bin_path.is_absolute() else os.path.relpath(self.bin_path, cp.parent),
+            "bin_abs": bool(self.bin_path.is_absolute()),
+            "bin_bytes": tot_elems * es,
+            "tail": tail_meta,
+        }
+        tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
+        torch.save(idx, tmp)
+        os.replace(tmp, cp)
+
+    @classmethod
+    def from_index(cls, idx: dict, cap_dir: Path) -> "PrecomputedExpertGrams":
+        from fitq.convert.capture import SpilledCalls
+
+        bp = Path(idx["bin"]) if idx.get("bin_abs") else (Path(cap_dir) / idx["bin"])
+        if not bp.is_file() or bp.stat().st_size != int(idx["bin_bytes"]):
+            raise FileNotFoundError(f"{bp}: missing or resized precomputed expert gram binary")
+        tail_calls = None
+        tail_meta = idx.get("tail")
+        if tail_meta is not None:
+            td = Path(cap_dir) / tail_meta["dir"]
+            for s in tail_meta["shards"]:
+                if (td / s["file"]).stat().st_size != s["bytes"]:
+                    raise FileNotFoundError(f"{td / s['file']}: tail shard missing or resized")
+            tail_calls = SpilledCalls(td, tail_meta["shards"])
+        return cls(
+            E=int(idx["E"]),
+            D=int(idx["D"]),
+            I=int(idx["I"]),
+            N=int(idx["N"]),
+            Wsum=idx.get("Wsum"),
+            gvec=idx["gvec"],
+            n=idx["n"],
+            n_calls=int(idx["calls"]),
+            finalized_f32=bool(idx["finalized_f32"]),
+            bin_path=bp,
+            tail_calls=tail_calls,
+        )

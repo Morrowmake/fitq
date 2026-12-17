@@ -504,3 +504,123 @@ def calls_on(calls, dev):
             except Exception:
                 pass
             th.join(timeout=0.1)
+
+
+def _call_tuple_bytes(call: tuple) -> int:
+    total = 0
+    for t in call:
+        if t is not None:
+            total += int(t.numel()) * int(t.element_size())
+    return total
+
+
+def _cuda_mem_budget(dev: torch.device) -> tuple[int, int]:
+    """Return ``(avail_bytes, total_bytes)`` on ``dev`` (including PyTorch allocator free headroom)."""
+    try:
+        free_b, total_b = torch.cuda.mem_get_info(dev)
+        cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
+        return int(free_b) + cached_free, int(total_b)
+    except Exception:
+        return 0, 0
+
+
+class DeviceCallCache:
+    """Layer-scoped VRAM-guarded device cache for ``calls_on(calls, dev)``.
+
+    On the first pass over a layer's recorded calls, caches the on-device call tuples as ``calls_on``
+    delivers them whenever live VRAM headroom stays safely above ``min_free_bytes`` and total cached
+    bytes stay within ``max_cache_bytes``. If VRAM is tight at any point, drops the partial cache
+    immediately and streams the rest normally. Every yielded tensor is 0-bit identical to ``calls_on``.
+    Call ``clear()`` (or use as a context manager) as soon as the layer's taps finish.
+    """
+
+    def __init__(
+        self,
+        dev,
+        *,
+        min_free_bytes: int | None = None,
+        max_cache_bytes: int | None = None,
+        enabled: bool | None = None,
+    ):
+        self.dev = torch.device(dev)
+        env_on = os.environ.get("FITQ_CALL_CACHE", "1").strip().lower() not in ("0", "false", "off", "no")
+        self.enabled = bool(self.dev.type == "cuda" and (env_on if enabled is None else enabled))
+        self._min_free_bytes = None if min_free_bytes is None else max(0, int(min_free_bytes))
+        self._max_cache_bytes = None if max_cache_bytes is None else max(0, int(max_cache_bytes))
+        self._items: list[tuple] = []
+        self._bytes: int = 0
+        self._ready: bool = False
+        self._source_id: int | None = None
+        self.hits: int = 0
+        self.misses: int = 0
+        self.aborted: bool = False
+
+    @property
+    def cached_bytes(self) -> int:
+        return self._bytes
+
+    @property
+    def ready(self) -> bool:
+        return self._ready
+
+    def clear(self) -> None:
+        self._items.clear()
+        self._bytes = 0
+        self._ready = False
+        self._source_id = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.clear()
+
+    def iter_calls(self, calls):
+        """Yield on-device call tuples for ``calls``, populating or reusing the VRAM-guarded cache."""
+        if not self.enabled or not _cuda(self.dev):
+            yield from calls_on(calls, self.dev)
+            return
+        src_id = id(calls)
+        if self._ready and self._source_id == src_id:
+            self.hits += 1
+            yield from self._items
+            return
+        if self._source_id is not None and self._source_id != src_id:
+            self.clear()
+        self.misses += 1
+        avail_b, total_b = _cuda_mem_budget(self.dev)
+        min_free = self._min_free_bytes if self._min_free_bytes is not None else max(8 << 30, int(0.18 * total_b))
+        max_cap = self._max_cache_bytes if self._max_cache_bytes is not None else int(0.25 * total_b)
+        budget = min(max_cap, max(0, avail_b - min_free))
+        if budget <= 0:
+            self.enabled = False
+            self.aborted = True
+            yield from calls_on(calls, self.dev)
+            return
+        caching = True
+        collected: list[tuple] = []
+        collected_bytes = 0
+        completed = False
+        try:
+            for c in calls_on(calls, self.dev):
+                if caching:
+                    cb = _call_tuple_bytes(c)
+                    if collected_bytes + cb <= budget:
+                        collected.append(c)
+                        collected_bytes += cb
+                    else:
+                        collected.clear()
+                        collected_bytes = 0
+                        caching = False
+                        self.enabled = False
+                        self.aborted = True
+                yield c
+            completed = True
+        finally:
+            if completed and caching:
+                self._items = collected
+                self._bytes = collected_bytes
+                self._source_id = src_id
+                self._ready = True
+            else:
+                collected.clear()
