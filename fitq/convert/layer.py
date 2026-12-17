@@ -1164,6 +1164,11 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                             Hps.append(rotate_blocks(Hp, Vp.signs, v_block=Vp.b))
                         Ws.append(Wp)
                         Vs.append(Vp)
+                    if len({v.b for v in Vs}) != 1:
+                        raise ValueError(
+                            f"{full}: fused expert halves disagree on rot_out block size "
+                            f"({dict(zip(projs, (v.b for v in Vs)))}); FITQ 1.0 stores one rot_out per tensor"
+                        )
                     Wr = torch.cat([rotate_weight(Wp, U, Vp) for Wp, Vp in zip(Ws, Vs)])
                     Hob = torch.cat(Hps) if two else None
                     if two_e:
@@ -1191,6 +1196,11 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     r = res[it.name]
                     i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e = aux[it.name]   # i: the expert's place in the chunk
                     W = torch.cat(Ws)
+                    if len({v.b for v in Vs}) != 1:
+                        raise ValueError(
+                            f"{it.name}: fused expert halves disagree on rot_out block size "
+                            f"({[v.b for v in Vs]}); FITQ 1.0 stores one rot_out per tensor"
+                        )
                     out_neg = torch.cat([_neg(v) for v in Vs]) if Vs[0].b > 1 else None
                     Qparts, r0 = [], 0
                     for Wp, Vp in zip(Ws, Vs):

@@ -48,7 +48,7 @@ UNIVERSAL_TP_ROW_SHARDED_SUFFIXES = (
     ".gate_proj", ".up_proj", ".gate_up_proj",
     ".in_proj_qkv", ".in_proj_z",
     ".wq", ".wk", ".wv",
-    ".gate", ".gate_up",
+    ".gate", ".up", ".gate_up",
     ".lm_head",
 )
 
