@@ -21,11 +21,14 @@ from fitq.budget import modes as fq_modes
 from fitq.text import collect_cli, ingest as fq_ingest, sessions as fq_sessions
 from fitq.text.session_hygiene import (
     IMAGE_OMITTED_TOKEN,
+    LATE_SLICE_USER_BRIDGE,
     REDACTED_TOKEN,
     canonicalize_tool_arguments,
     dedup_and_cap_system_prompt,
+    parse_token_count,
     redact_secrets,
     repair_tool_turn_sequence,
+    slice_marathon_messages,
     trim_tool_result,
 )
 
@@ -350,16 +353,17 @@ def build_codex_fixture(home: Path) -> tuple[Path, Path]:
         "*** End Patch\n"
     )
     rows = [
-        {"type": "session_meta", "payload": {"base_instructions": {"text": "Codex base system instructions."}}},
-        {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Use apply_patch for edits."}]}},
-        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Patch app.py and inspect DB. {FAKE_B64_PNG}"}]}},
+        {"type": "session_meta", "payload": {"cwd": "/workspace/demo", "base_instructions": {"text": "Codex base system instructions for engineering tasks and database verification."}}},
+        {"type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Use apply_patch for source edits and verify database migrations before concluding."}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Patch app.py to return a proper greeting, check database server version, and summarize compatibility with our connection pool settings. {FAKE_B64_PNG}"}]}},
         {"type": "event_msg", "payload": {"type": "user_message", "message": "DUPLICATE_EVENT_MSG_SHOULD_NOT_REPEAT"}},
         {"type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "HIDDEN_CODEX_REASONING"}]}},
-        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Applying patch and running MCP lookup."}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Applying patch to app.py and running MCP database version lookup in parallel so we can confirm server compatibility."}]}},
         {"type": "response_item", "payload": {"type": "custom_tool_call", "call_id": "cx_patch_1", "name": "apply_patch", "input": patch_diff}},
         {"type": "response_item", "payload": {"type": "function_call", "call_id": "cx_mcp_2", "name": "mcp__db__query", "arguments": json.dumps({"sql": "SELECT version()", "jwt": PLANTED_SECRETS["jwt"]})}},
-        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "cx_patch_1", "output": "Success. Updated app.py"}},
-        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "cx_mcp_2", "output": "PostgreSQL 16.4"}},
+        {"type": "response_item", "payload": {"type": "custom_tool_call_output", "call_id": "cx_patch_1", "output": "Success. Updated app.py cleanly with 1 hunk applied and zero merge conflicts."}},
+        {"type": "response_item", "payload": {"type": "function_call_output", "call_id": "cx_mcp_2", "output": "PostgreSQL 16.4 (Ubuntu 16.4-1.pgdg24.04+1) on x86_64-pc-linux-gnu, compiled by gcc 13.2.0, 64-bit"}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Updated app.py cleanly via apply_patch and confirmed the database is running PostgreSQL 16.4, which supports all required connection pool features and prepared statement caching."}]}},
         # Ctrl-C dangling call at EOF
         {"type": "response_item", "payload": {"type": "function_call", "call_id": "cx_orphan_eof", "name": "shell", "arguments": '{"cmd": "sleep 999"}'}},
     ]
@@ -712,13 +716,14 @@ def test_all_six_harnesses_and_generic_fallback(tmp_path: Path):
         ],
     )
 
-    # Auto-discovery across all 6 harnesses + explicit export & generic files
+    # Auto-discovery across all 6 harnesses + explicit export & generic files (min_session_tokens=0 to verify tiny mock fixtures too)
     res = fq_sessions.collect_sessions(
         sources=list(fq_sessions.HARNESS_NAMES),
         paths=[claude_export, oc_export, generic_file],
         home_dir=home,
         redact=True,
         max_tool_chars=4096,
+        min_session_tokens=0,
     )
     st = res.stats
 
@@ -1108,13 +1113,35 @@ def test_real_multi_tokenizer_roundtrip_and_mcp_kl_mask(tmp_path: Path):
         home_dir=home,
         redact=True,
         max_tool_chars=4096,
+        min_session_tokens=0,
     )
     assert len(res.sessions) >= 10
+
+    # Also build BOTH multi-user and pure-autonomous-tail sliced marathons to prove real tokenizers format them cleanly!
+    marathon_multi = _build_marathon_messages(n_turns=24, autonomous_tail=False)
+    marathon_auto = _build_marathon_messages(n_turns=24, autonomous_tail=True)
+    multi_slices, multi_sliced = slice_marathon_messages(marathon_multi, max_session_tokens=2000)
+    auto_slices, auto_sliced = slice_marathon_messages(marathon_auto, max_session_tokens=2000)
+    assert multi_sliced and len(multi_slices) == 2
+    assert auto_sliced and len(auto_slices) == 2
+    assert auto_slices[1][1]["role"] == "user" and auto_slices[1][1]["content"] == LATE_SLICE_USER_BRIDGE
+
+    marathon_sessions = [
+        fq_sessions.ParsedSession(
+            source="claude",
+            origin_path=str(tmp_path / f"marathon_{kind}_{i}.jsonl"),
+            messages=sl,
+            tool_counts={"mcp__db__query": 1},
+        )
+        for kind, sls in (("multi", multi_slices), ("auto", auto_slices))
+        for i, sl in enumerate(sls)
+    ]
+    all_sessions_to_check = list(res.sessions) + marathon_sessions
 
     # Write collected JSONL so we also prove ingest_calibration_text end-to-end on real tokenizers
     collected_jsonl = tmp_path / "all_6_harnesses.jsonl"
     collected_jsonl.write_text(
-        "\n".join(json.dumps(s.to_jsonl_record(), ensure_ascii=False) for s in res.sessions) + "\n",
+        "\n".join(json.dumps(s.to_jsonl_record(), ensure_ascii=False) for s in all_sessions_to_check) + "\n",
         encoding="utf-8",
     )
 
@@ -1130,15 +1157,16 @@ def test_real_multi_tokenizer_roundtrip_and_mcp_kl_mask(tmp_path: Path):
         "apply_patch",
     }
 
+    trc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
     for tdir in tok_dirs:
         assert tdir.is_dir(), f"tokenizer directory not found: {tdir}"
-        tok = AutoTokenizer.from_pretrained(str(tdir), local_files_only=True, trust_remote_code=False)
+        tok = AutoTokenizer.from_pretrained(str(tdir), local_files_only=True, trust_remote_code=trc)
 
         scored_tools_seen: set[str] = set()
         scored_arg_snips_seen: set[str] = set()
         arg_snips_to_check = ("SELECT count(*)", "#deploy-status-btn", "deploy-check", "*** Begin Patch", "core.py")
 
-        for idx, seg in enumerate(res.sessions):
+        for idx, seg in enumerate(all_sessions_to_check):
             norm_msgs = []
             for m in seg.messages:
                 mc = dict(m)
@@ -1201,4 +1229,478 @@ def test_real_multi_tokenizer_roundtrip_and_mcp_kl_mask(tmp_path: Path):
         )
         assert ing_res["manifest"]["rows"] >= 4
         assert ing_res["manifest"]["kl_scored_tokens"] > 0
+
+
+# ---------------------------------------------------------------------------
+# 5. Marathon Slicing, Stratified Sampling, Multi-Project Filtering & Receipt
+# ---------------------------------------------------------------------------
+def _assert_strict_slice_integrity(msgs: list[dict[str, Any]]) -> None:
+    """Assert every slice starts cleanly (optional system -> user), has zero orphaned tools, and valid JSON args."""
+    assert msgs, "slice must not be empty"
+    start_idx = 1 if msgs[0]["role"] == "system" else 0
+    assert start_idx < len(msgs), "slice must contain dialogue turns"
+    assert msgs[start_idx]["role"] == "user", f"slice must start on user turn, got {msgs[start_idx]['role']!r}"
+    assert any(m["role"] == "assistant" for m in msgs), "slice must include at least one assistant turn"
+
+    idx = start_idx
+    while idx < len(msgs):
+        m = msgs[idx]
+        if m["role"] == "assistant" and m.get("tool_calls"):
+            want_ids = []
+            for tc in m["tool_calls"]:
+                args_obj = json.loads(tc["function"]["arguments"])
+                assert isinstance(args_obj, dict)
+                want_ids.append(tc["id"])
+            got_ids = []
+            j = idx + 1
+            while j < len(msgs) and msgs[j]["role"] == "tool":
+                got_ids.append(msgs[j]["tool_call_id"])
+                j += 1
+            assert got_ids == want_ids, f"orphaned/mismatched tool_call_ids: {got_ids} != {want_ids}"
+            idx = j
+        else:
+            assert m["role"] != "tool", f"dangling tool result found: {m}"
+            idx += 1
+
+
+def _build_marathon_messages(*, n_turns: int = 24, autonomous_tail: bool = False) -> list[dict[str, Any]]:
+    msgs: list[dict[str, Any]] = [
+        {"role": "system", "content": "You are a senior systems engineer maintaining production services."}
+    ]
+    pad = "Detailed diagnostic context and module trace details for calibration fidelity. " * 6
+    if autonomous_tail:
+        msgs.append({"role": "user", "content": f"EARLY_AUTO_PROMPT: Refactor the entire storage layer end-to-end. {pad}"})
+        for step in range(1, n_turns + 1):
+            marker = f"AUTO_STEP_{step:02d}"
+            c1 = f"auto_call_{step}_a"
+            c2 = f"auto_call_{step}_b"
+            msgs.append({
+                "role": "assistant",
+                "content": f"Executing {marker} edits and checks. {pad}",
+                "tool_calls": [
+                    {"id": c1, "type": "function", "function": {"name": "mcp__db__query", "arguments": json.dumps({"sql": f"SELECT {step}"})}},
+                    {"id": c2, "type": "function", "function": {"name": "run_tests", "arguments": json.dumps({"suite": marker})}},
+                ],
+            })
+            msgs.append({"role": "tool", "tool_call_id": c1, "name": "mcp__db__query", "content": f"rows_ok={step} {pad}"})
+            msgs.append({"role": "tool", "tool_call_id": c2, "name": "run_tests", "content": f"passed={step} {pad}"})
+        msgs.append({"role": "assistant", "content": f"LATE_AUTO_SUMMARY: All {n_turns} autonomous steps finished green. {pad}"})
+    else:
+        for step in range(1, n_turns + 1):
+            marker = f"TURN_{step:02d}"
+            cid = f"turn_call_{step}"
+            msgs.append({"role": "user", "content": f"USER_{marker}: Inspect module {step} and verify invariants. {pad}"})
+            msgs.append({
+                "role": "assistant",
+                "content": f"Checking {marker} with MCP tool. {pad}",
+                "tool_calls": [
+                    {"id": cid, "type": "function", "function": {"name": "mcp__db__query", "arguments": json.dumps({"step": step})}},
+                ],
+            })
+            msgs.append({"role": "tool", "tool_call_id": cid, "name": "mcp__db__query", "content": f"result_{marker}: ok {pad}"})
+            msgs.append({"role": "assistant", "content": f"Completed {marker} verification cleanly. {pad}"})
+    return msgs
+
+
+def _write_sized_codex(path: Path, *, cwd: str, tag: str, approx_tokens: int = 400, mtime: float | None = None) -> Path:
+    body = (f"Analysis for {tag} in {cwd}: " + ("code_token_segment " * max(10, (approx_tokens * 4) // 38))).strip()
+    rows = [
+        {"type": "session_meta", "payload": {"cwd": cwd, "base_instructions": f"Instructions for {tag}."}},
+        {"type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": f"Fix issue in {tag}: {body}"}]}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": f"Resolved {tag}: {body}"}]}},
+    ]
+    _write_jsonl(path, rows)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def _write_sized_claude(path: Path, *, cwd: str | None = None, tag: str, approx_tokens: int = 400, mtime: float | None = None) -> Path:
+    body = (f"Engineering session for {tag}: " + ("impl_details_token " * max(10, (approx_tokens * 4) // 38))).strip()
+    u_row: dict[str, Any] = {
+        "type": "user",
+        "uuid": "u1",
+        "parentUuid": None,
+        "message": {"role": "user", "content": f"Work on {tag}: {body}"},
+    }
+    a_row: dict[str, Any] = {
+        "type": "assistant",
+        "uuid": "a1",
+        "parentUuid": "u1",
+        "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": f"Finished {tag}: {body}"}]},
+    }
+    if cwd:
+        u_row["cwd"] = cwd
+        a_row["cwd"] = cwd
+    _write_jsonl(path, [u_row, a_row])
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def _write_sized_pi(path: Path, *, cwd: str, tag: str, approx_tokens: int = 400, mtime: float | None = None) -> Path:
+    body = (f"Pi session {tag}: " + ("refactor_unit_token " * max(10, (approx_tokens * 4) // 40))).strip()
+    rows = [
+        {"type": "session", "version": 3, "id": f"pi_{tag}", "cwd": cwd},
+        {"type": "message", "id": "m1", "parentId": None, "message": {"role": "user", "content": f"Audit {tag}: {body}"}},
+        {"type": "message", "id": "m2", "parentId": "m1", "message": {"role": "assistant", "content": [{"type": "text", "text": f"Audited {tag}: {body}"}]}},
+    ]
+    _write_jsonl(path, rows)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def _write_sized_antigravity(path: Path, *, workspace_uri: str, tag: str, approx_tokens: int = 400, mtime: float | None = None) -> Path:
+    body = (f"Antigravity session {tag}: " + ("planner_step_token " * max(10, (approx_tokens * 4) // 38))).strip()
+    rows = [
+        {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "workspace_uri": workspace_uri, "content": f"Active Workspaces:\n- {workspace_uri}"},
+        {"step_index": 1, "source": "USER_EXPLICIT", "type": "USER_INPUT", "content": f"Inspect {tag}: {body}"},
+        {"step_index": 2, "source": "MODEL", "type": "PLANNER_RESPONSE", "content": f"Verified {tag}: {body}"},
+    ]
+    _write_jsonl(path, rows)
+    if mtime is not None:
+        os.utime(path, (mtime, mtime))
+    return path
+
+
+def test_human_size_parsing_and_stub_filtering(tmp_path: Path, capsys):
+    # Human size suffix parsing
+    assert parse_token_count("2M") == 2_000_000
+    assert parse_token_count("2m") == 2_000_000
+    assert parse_token_count("1.5M") == 1_500_000
+    assert parse_token_count("500K") == 500_000
+    assert parse_token_count("16K") == 16_000
+    assert parse_token_count("16_384") == 16_384
+    assert parse_token_count("16,384") == 16_384
+    assert parse_token_count("0") == 0
+    assert parse_token_count(0) == 0
+
+    for bad in ("-5", "abc", "2X", "", "1.2.3M"):
+        with pytest.raises(ValueError):
+            parse_token_count(bad)
+
+    # Micro-stub (< 200 tokens) skipping vs real (>= 200 tokens) keeping
+    home = tmp_path / "home"
+    proj = home / ".claude" / "projects" / "-workspace-stubcheck"
+    # 2 micro-stubs (< 50 tokens each)
+    for idx in range(2):
+        _write_jsonl(
+            proj / f"stub_{idx}.jsonl",
+            [
+                {"type": "user", "uuid": "u1", "parentUuid": None, "message": {"role": "user", "content": "hi"}},
+                {"type": "assistant", "uuid": "a1", "parentUuid": "u1", "message": {"id": "m1", "role": "assistant", "content": [{"type": "text", "text": "hello"}]}},
+            ],
+        )
+    # 2 substantial sessions (~450 tokens each)
+    _write_sized_claude(proj / "real_1.jsonl", tag="real_1", approx_tokens=450)
+    _write_sized_claude(proj / "real_2.jsonl", tag="real_2", approx_tokens=450)
+
+    rc = collect_cli.main(["--dry-run", "--max-tokens", "500K", "--max-session-tokens", "16K"], home_dir=home)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "emitted=2" in out
+    assert "skipped_short=2" in out
+    assert "max_tokens=500,000" in out
+    assert "max_session_tokens=16,000" in out
+
+    # --max-tokens 0 and --max-session-tokens 0 mean unlimited / uncapped
+    rc2 = collect_cli.main(["--dry-run", "--max-tokens", "0", "--max-session-tokens", "0"], home_dir=home)
+    assert rc2 == 0
+    out2 = capsys.readouterr().out
+    assert "max_tokens=unlimited" in out2
+    assert "max_session_tokens=uncapped" in out2
+
+
+def test_early_late_marathon_slicing_and_autonomous_tail(tmp_path: Path):
+    # 1. Multi-user marathon: BOTH early and late turns preserved, middle dropped, zero orphaned tool calls
+    multi_msgs = _build_marathon_messages(n_turns=24, autonomous_tail=False)
+    multi_slices, was_sliced = slice_marathon_messages(multi_msgs, max_session_tokens=2000)
+    assert was_sliced is True
+    assert len(multi_slices) == 2
+
+    early_s, late_s = multi_slices
+    _assert_strict_slice_integrity(early_s)
+    _assert_strict_slice_integrity(late_s)
+
+    early_txt = json.dumps(early_s)
+    late_txt = json.dumps(late_s)
+    assert "USER_TURN_01" in early_txt
+    assert "USER_TURN_24" not in early_txt
+    assert "USER_TURN_24" in late_txt
+    assert "USER_TURN_01" not in late_txt
+    # Real user turn naturally starts the late slice (no bridge needed!)
+    assert late_s[0]["role"] == "system"
+    assert late_s[1]["role"] == "user"
+    assert late_s[1]["content"] != LATE_SLICE_USER_BRIDGE
+
+    # 2. Pure autonomous assistant+tool tail: late slice MUST start on clean user bridge (never assistant/tool!)
+    auto_msgs = _build_marathon_messages(n_turns=24, autonomous_tail=True)
+    auto_slices, was_sliced_a = slice_marathon_messages(auto_msgs, max_session_tokens=2000)
+    assert was_sliced_a is True
+    assert len(auto_slices) == 2
+
+    early_a, late_a = auto_slices
+    _assert_strict_slice_integrity(early_a)
+    _assert_strict_slice_integrity(late_a)
+
+    early_a_txt = json.dumps(early_a)
+    late_a_txt = json.dumps(late_a)
+    assert "EARLY_AUTO_PROMPT" in early_a_txt
+    assert "AUTO_STEP_01" in early_a_txt
+    assert "LATE_AUTO_SUMMARY" in late_a_txt
+    assert "AUTO_STEP_24" in late_a_txt
+    assert late_a[0]["role"] == "system"
+    assert late_a[1]["role"] == "user"
+    assert late_a[1]["content"] == LATE_SLICE_USER_BRIDGE
+
+    # 3. End-to-end via collect_sessions with max_session_tokens="2K" vs "0"
+    marathon_file = tmp_path / "marathon.jsonl"
+    _write_jsonl(marathon_file, [{"messages": auto_msgs, "cwd": "/workspace/marathon-repo"}])
+
+    res_sliced = fq_sessions.collect_sessions(paths=[marathon_file], max_session_tokens="2K")
+    assert res_sliced.stats.sliced_marathons == 1
+    assert res_sliced.stats.sessions_emitted == 2
+    for seg in res_sliced.sessions:
+        _assert_strict_slice_integrity(seg.messages)
+
+    res_uncapped = fq_sessions.collect_sessions(paths=[marathon_file], max_session_tokens=0)
+    assert res_uncapped.stats.sliced_marathons == 0
+    assert res_uncapped.stats.sessions_emitted == 1
+
+
+def test_stratified_sampling_balanced_vs_recent_vs_all_and_early_stop(tmp_path: Path, monkeypatch):
+    home = tmp_path / "home"
+    now = 1_797_500_000.0  # fixed deterministic timestamp (Dec 2026)
+
+    # 1 giant harness: Claude has 80 files across 4 weeks and 4 projects (including the 10 newest files!)
+    claude_projects = ["alpha", "beta", "gamma", "delta"]
+    for i in range(80):
+        wk = i % 4
+        proj_name = claude_projects[i % len(claude_projects)]
+        # Make first 10 files strictly newest (within last 2 hours)
+        ts = (now - i * 300.0) if i < 10 else (now - wk * 7 * 86400.0 - (i + 10) * 600.0)
+        fp = home / ".claude" / "projects" / f"-Users-dev-Projects-{proj_name}" / f"c_{i:03d}.jsonl"
+        _write_sized_claude(fp, cwd=f"/Users/dev/Projects/{proj_name}", tag=f"claude_{i}", approx_tokens=600, mtime=ts)
+
+    # Smaller sibling harnesses across multiple weeks & projects
+    for i in range(10):
+        wk = i % 3
+        proj_name = "codex-api" if i % 2 == 0 else "codex-cli"
+        ts = now - wk * 7 * 86400.0 - (i + 20) * 900.0
+        fp = home / ".codex" / "sessions" / "2026" / "12" / f"rollout_{i:02d}.jsonl"
+        _write_sized_codex(fp, cwd=f"/Users/dev/Projects/{proj_name}", tag=f"codex_{i}", approx_tokens=600, mtime=ts)
+
+    for i in range(10):
+        wk = i % 3
+        proj_name = "pi-core" if i % 2 == 0 else "pi-ui"
+        ts = now - wk * 7 * 86400.0 - (i + 25) * 900.0
+        fp = home / ".pi" / "agent" / "sessions" / f"--Users-dev-Projects-{proj_name}--" / f"pi_{i:02d}.jsonl"
+        _write_sized_pi(fp, cwd=f"/Users/dev/Projects/{proj_name}", tag=f"pi_{i}", approx_tokens=600, mtime=ts)
+
+    for i in range(6):
+        wk = i % 2
+        ts = now - wk * 7 * 86400.0 - (i + 30) * 900.0
+        fp = home / ".gemini" / "antigravity" / "brain" / f"conv-{i:02d}" / ".system_generated" / "logs" / "transcript_full.jsonl"
+        _write_sized_antigravity(fp, workspace_uri="file:///Users/dev/Projects/ag-service", tag=f"ag_{i}", approx_tokens=600, mtime=ts)
+
+    total_files = 80 + 10 + 10 + 6
+
+    # Spy on parse_session_source to prove balanced mode early-stops WITHOUT parsing all 106 files!
+    parse_calls = 0
+    orig_parse = fq_sessions.parse_session_source
+
+    def _spy_parse(*args, **kwargs):
+        nonlocal parse_calls
+        parse_calls += 1
+        return orig_parse(*args, **kwargs)
+
+    monkeypatch.setattr(fq_sessions, "parse_session_source", _spy_parse)
+
+    # 1. balanced mode with max_tokens="12K": fast early stop + balanced across all 4 harnesses/weeks/projects!
+    res_bal = fq_sessions.collect_sessions(home_dir=home, sampling="balanced", max_tokens="12K", now_ts=now)
+    st_bal = res_bal.stats
+    assert st_bal.files_discovered == total_files
+    assert st_bal.stopped_early is True
+    assert st_bal.files_scanned < 35, f"balanced mode should early-stop fast, scanned {st_bal.files_scanned}/{total_files}"
+    assert parse_calls == st_bal.files_scanned
+    # All 4 harnesses represented, and giant Claude (75% of files!) CANNOT monopolize token share!
+    assert set(st_bal.tokens_by_harness.keys()) == {"claude", "codex", "pi", "antigravity"}
+    claude_share = st_bal.tokens_by_harness["claude"] / max(1, st_bal.estimated_tokens)
+    assert claude_share < 0.45, f"giant harness monopolized balanced pack: claude_share={claude_share:.2%}"
+    assert st_bal.weeks_covered >= 2
+    assert len(st_bal.project_counts) >= 4
+
+    # 2. recent mode with max_tokens="6K": strictly newest-first (all from the 10 newest Claude files!) & early stop
+    parse_calls = 0
+    res_rec = fq_sessions.collect_sessions(home_dir=home, sampling="recent", max_tokens="6K", now_ts=now)
+    st_rec = res_rec.stats
+    assert st_rec.stopped_early is True
+    assert st_rec.files_scanned < 20
+    assert set(st_rec.sessions_by_harness.keys()) == {"claude"}
+
+    # 3. all mode (no max_tokens passed): sets unlimited (0) and scans ALL 106 files!
+    parse_calls = 0
+    res_all = fq_sessions.collect_sessions(home_dir=home, sampling="all", now_ts=now)
+    st_all = res_all.stats
+    assert st_all.max_tokens == 0
+    assert st_all.stopped_early is False
+    assert st_all.files_scanned == total_files
+    assert st_all.sessions_emitted == total_files
+
+    # 4. all mode WITH explicit max_tokens="6K" still honors the explicit cap
+    res_all_cap = fq_sessions.collect_sessions(home_dir=home, sampling="all", max_tokens="6K", now_ts=now)
+    assert res_all_cap.stats.max_tokens == 6_000
+    assert res_all_cap.stats.stopped_early is True
+    assert res_all_cap.stats.files_scanned < 20
+
+
+def test_multi_project_filtering_substrings_paths_and_fast_reject(tmp_path: Path, monkeypatch, capsys):
+    home = tmp_path / "home"
+    real_repo = tmp_path / "live-local-repo"
+    real_repo.mkdir()
+    real_sub = real_repo / "packages" / "core"
+    real_sub.mkdir(parents=True)
+    sibling_repo = tmp_path / "live-local-repo-other"
+    sibling_repo.mkdir()
+
+    # Claude projects (unambiguous encoded slugs!)
+    _write_sized_claude(home / ".claude" / "projects" / "-Users-dev-Projects-my-rust-app" / "s1.jsonl", tag="cl_rust")
+    _write_sized_claude(home / ".claude" / "projects" / "-Users-dev-Projects-api" / "s2.jsonl", tag="cl_api")
+    _write_sized_claude(home / ".claude" / "projects" / "-Users-dev-Projects-unrelated-other" / "s3.jsonl", tag="cl_other")
+    # Claude slug matching real_repo resolved path
+    repo_slug = "-" + str(real_repo.resolve()).strip("/").replace("/", "-").replace("_", "-").replace(".", "-")
+    _write_sized_claude(home / ".claude" / "projects" / repo_slug / "s_local.jsonl", tag="cl_local_repo")
+
+    # Codex sessions (cwd inside session_meta)
+    _write_sized_codex(home / ".codex" / "sessions" / "2026" / "12" / "cx_fe.jsonl", cwd="/workspace/frontend", tag="cx_fe")
+    _write_sized_codex(home / ".codex" / "sessions" / "2026" / "12" / "cx_local.jsonl", cwd=str(real_sub), tag="cx_local_sub")
+    _write_sized_codex(home / ".codex" / "sessions" / "2026" / "12" / "cx_sib.jsonl", cwd=str(sibling_repo), tag="cx_sibling")
+
+    # Pi sessions (cwd inside session header)
+    _write_sized_pi(home / ".pi" / "agent" / "sessions" / "proj" / "pi_api.jsonl", cwd="/workspace/api", tag="pi_api")
+    _write_sized_pi(home / ".pi" / "agent" / "sessions" / "proj" / "pi_other.jsonl", cwd="/workspace/unrelated-other", tag="pi_other")
+
+    # Antigravity sessions (workspace_uri)
+    _write_sized_antigravity(
+        home / ".gemini" / "antigravity" / "brain" / "conv-rust" / ".system_generated" / "logs" / "transcript_full.jsonl",
+        workspace_uri="file:///Users/dev/Projects/my-rust-app",
+        tag="ag_rust",
+    )
+    _write_sized_antigravity(
+        home / ".gemini" / "antigravity" / "brain" / "conv-other" / ".system_generated" / "logs" / "transcript_full.jsonl",
+        workspace_uri="file:///Users/dev/Projects/unrelated-other",
+        tag="ag_other",
+    )
+
+    # OpenCode storage dir (session metadata directory)
+    oc_storage = home / ".local" / "share" / "opencode" / "storage"
+    (oc_storage / "session" / "fe_proj").mkdir(parents=True, exist_ok=True)
+    (oc_storage / "session" / "fe_proj" / "ses_fe.json").write_text(
+        json.dumps({"id": "ses_fe", "directory": "/workspace/frontend"}), encoding="utf-8"
+    )
+    (oc_storage / "message" / "ses_fe").mkdir(parents=True, exist_ok=True)
+    (oc_storage / "message" / "ses_fe" / "m1.json").write_text(
+        json.dumps({"id": "m1", "sessionID": "ses_fe", "role": "user", "time": {"created": 100}}), encoding="utf-8"
+    )
+    (oc_storage / "message" / "ses_fe" / "m2.json").write_text(
+        json.dumps({"id": "m2", "sessionID": "ses_fe", "role": "assistant", "time": {"created": 101}}), encoding="utf-8"
+    )
+    (oc_storage / "part" / "m1").mkdir(parents=True, exist_ok=True)
+    (oc_storage / "part" / "m2").mkdir(parents=True, exist_ok=True)
+    (oc_storage / "part" / "m1" / "p1.json").write_text(
+        json.dumps({"id": "p1", "type": "text", "text": "Inspect frontend bundle sizes. " + ("bundle_metrics " * 30)}), encoding="utf-8"
+    )
+    (oc_storage / "part" / "m2" / "p2.json").write_text(
+        json.dumps({"id": "p2", "type": "text", "text": "Reduced frontend bundle by 35%. " + ("bundle_opt " * 30)}), encoding="utf-8"
+    )
+
+    # 1. Case-insensitive substring filter + prove Claude unrelated-other was fast-rejected without parsing!
+    parsed_paths: list[str] = []
+    orig_parse = fq_sessions.parse_session_source
+
+    def _spy_parse(p, *args, **kwargs):
+        parsed_paths.append(str(p))
+        return orig_parse(p, *args, **kwargs)
+
+    monkeypatch.setattr(fq_sessions, "parse_session_source", _spy_parse)
+
+    res_rust = fq_sessions.collect_sessions(home_dir=home, projects=["MY-RUST-APP"])
+    assert {s.source for s in res_rust.sessions} == {"claude", "antigravity"}
+    assert len(res_rust.sessions) == 2
+    assert not any("unrelated-other" in p and ".claude" in p for p in parsed_paths), "Claude non-matching slug should fast-reject!"
+    assert not any("cx_fe" in p for p in parsed_paths), "Codex non-matching line-1 cwd should fast-reject!"
+
+    # 2. Comma-separated AND repeatable CLI --project api,frontend vs --project api --project frontend
+    out1 = tmp_path / "proj_comma.jsonl"
+    rc1 = collect_cli.main(["--project", "api,frontend", "--out", str(out1)], home_dir=home)
+    assert rc1 == 0
+    recs1 = [json.loads(line) for line in out1.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(recs1) == 4  # claude api, pi api, codex frontend, opencode frontend
+    assert {r["source"] for r in recs1} == {"claude", "pi", "codex", "opencode"}
+
+    out2 = tmp_path / "proj_repeat.jsonl"
+    rc2 = collect_cli.main(["--project", "api", "--project", "frontend", "--out", str(out2)], home_dir=home)
+    assert rc2 == 0
+    recs2 = [json.loads(line) for line in out2.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(recs2) == 4
+    assert {r["source"] for r in recs2} == {"claude", "pi", "codex", "opencode"}
+
+    # 3. Folder path resolution with `--project .` (matches real_repo + real_sub, rejects sibling_repo!)
+    monkeypatch.chdir(real_repo)
+    rc3 = collect_cli.main(["--dry-run", "--project", "."], home_dir=home)
+    assert rc3 == 0
+    txt3 = capsys.readouterr().out
+    assert "emitted=2" in txt3
+    res_dot = fq_sessions.collect_sessions(home_dir=home, projects=["."])
+    assert len(res_dot.sessions) == 2
+    assert {s.source for s in res_dot.sessions} == {"claude", "codex"}
+    all_dot_txt = json.dumps([s.to_jsonl_record() for s in res_dot.sessions])
+    assert "cx_sibling" not in all_dot_txt
+
+
+def test_representativeness_receipt_and_thin_sample_warning(tmp_path: Path, capsys):
+    home = tmp_path / "home"
+    base_ts = 1_797_500_000.0
+
+    # Create 10 distinct projects across 4 weeks (10 sessions -> triggers thin-sample warning + top-8 project truncation)
+    for i in range(10):
+        ts = base_ts - (i % 4) * 7 * 86400.0
+        _write_sized_claude(
+            home / ".claude" / "projects" / f"-Users-dev-Projects-proj-{i:02d}" / f"s_{i}.jsonl",
+            cwd=f"/Users/dev/Projects/proj-{i:02d}",
+            tag=f"p{i}",
+            approx_tokens=500,
+            mtime=ts,
+        )
+
+    rc = collect_cli.main(["--dry-run"], home_dir=home)
+    assert rc == 0
+    receipt = capsys.readouterr().out
+    assert "Sampling & caps:" in receipt
+    assert "mode=balanced" in receipt
+    assert "Files inspected:" in receipt and "discovered" in receipt
+    assert "Harness share:" in receipt and "claude=100.0%" in receipt
+    assert "Projects covered:       10 distinct" in receipt
+    assert "(+2 more)" in receipt  # Top 8 shown + 2 more
+    assert "Date span:" in receipt and "weeks)" in receipt
+    assert "WARNING: small sample" in receipt
+    assert "consider widening --days or adding harnesses" in receipt
+
+    # Now add enough sessions/tokens (>= 20 sessions AND >= 100K tokens) -> thin-sample warning MUST clear!
+    for i in range(10, 26):
+        ts = base_ts - (i % 3) * 7 * 86400.0
+        _write_sized_codex(
+            home / ".codex" / "sessions" / "2026" / "12" / f"big_{i}.jsonl",
+            cwd="/Users/dev/Projects/big-service",
+            tag=f"big_{i}",
+            approx_tokens=6500,
+            mtime=ts,
+        )
+
+    rc_big = collect_cli.main(["--dry-run"], home_dir=home)
+    assert rc_big == 0
+    receipt_big = capsys.readouterr().out
+    assert "WARNING: small sample" not in receipt_big
+    assert "Harness share:" in receipt_big and "codex=" in receipt_big and "claude=" in receipt_big
 

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+from datetime import datetime, timezone
 import gzip
 import json
 import os
@@ -12,8 +13,23 @@ import sys
 import tempfile
 from typing import Any
 
-from fitq.text.session_hygiene import DEFAULT_MAX_SYSTEM_CHARS, DEFAULT_MAX_TOOL_CHARS
-from fitq.text.sessions import CollectResult, HARNESS_NAMES, collect_sessions
+from fitq.text.session_hygiene import (
+    DEFAULT_MAX_SESSION_TOKENS,
+    DEFAULT_MAX_SYSTEM_CHARS,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MAX_TOOL_CHARS,
+    DEFAULT_MIN_SESSION_TOKENS,
+    parse_token_count,
+)
+from fitq.text.sessions import (
+    CollectResult,
+    DEFAULT_SAMPLING_MODE,
+    HARNESS_NAMES,
+    SAMPLING_MODES,
+    SMALL_SAMPLE_MIN_SESSIONS,
+    SMALL_SAMPLE_MIN_TOKENS,
+    collect_sessions,
+)
 
 DEFAULT_OUT_FILE = "fitq_personal_sessions.jsonl"
 
@@ -38,6 +54,30 @@ def _parse_from_list(raw_items: list[str] | None) -> list[str] | None:
     return out or None
 
 
+def _parse_project_list(raw_items: list[str] | None) -> list[str] | None:
+    if not raw_items:
+        return None
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw_items:
+        for part in str(item).split(","):
+            s = part.strip()
+            if not s:
+                continue
+            if s not in seen:
+                seen.add(s)
+                out.append(s)
+    return out or None
+
+
+def _fmt_tok_short(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
 def parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="fitq collect",
@@ -53,7 +93,8 @@ def parser() -> argparse.ArgumentParser:
             "Examples:\n"
             "  fitq collect --dry-run\n"
             "  fitq collect --from claude,codex,antigravity --days 30 --out my_sessions.jsonl\n"
-            "  fitq collect ~/.claude/projects ~/.codex/sessions --max-tokens 500000 --out coding.jsonl\n"
+            "  fitq collect --project my-rust-app --project . --max-tokens 2M --out app.jsonl\n"
+            "  fitq collect --sampling recent --max-tokens 500K --max-session-tokens 16K --out coding.jsonl\n"
             "  fitq convert MODEL OUT --bpw 3.2 --personal-data my_sessions.jsonl"
         ),
     )
@@ -81,6 +122,27 @@ def parser() -> argparse.ArgumentParser:
         help=f"Output .jsonl or .jsonl.gz file (default: {DEFAULT_OUT_FILE}; never written under --dry-run).",
     )
     p.add_argument(
+        "--sampling",
+        choices=SAMPLING_MODES,
+        default=DEFAULT_SAMPLING_MODE,
+        help=(
+            f"Session sampling strategy (default: {DEFAULT_SAMPLING_MODE}): "
+            "'balanced' stratifies across harnesses/weeks/projects and stops early at --max-tokens; "
+            "'recent' takes newest files first; 'all' scans all matching files (unlimited tokens unless --max-tokens is set)."
+        ),
+    )
+    p.add_argument(
+        "--project",
+        dest="projects",
+        action="append",
+        default=None,
+        metavar="NAME_OR_PATH",
+        help=(
+            "Filter to specific project(s). Repeatable and comma-separated (e.g. --project api,frontend --project .). "
+            "Accepts case-insensitive substrings or folder paths."
+        ),
+    )
+    p.add_argument(
         "--days",
         type=float,
         default=None,
@@ -89,10 +151,30 @@ def parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--max-tokens",
-        type=int,
+        type=str,
         default=None,
         metavar="N",
-        help="Stop adding sessions once estimated tokens would exceed N.",
+        help=(
+            f"Stop collecting once estimated tokens reach N (default: {DEFAULT_MAX_TOKENS:,} / 2M; "
+            "accepts K/M/G suffixes like 500K or 2M; 0 = unlimited; defaults to 0 under --sampling all)."
+        ),
+    )
+    p.add_argument(
+        "--max-session-tokens",
+        type=str,
+        default=str(DEFAULT_MAX_SESSION_TOKENS),
+        metavar="N",
+        help=(
+            f"Slice oversized marathon sessions into clean early+late windows (~N/2 each; "
+            f"default: {DEFAULT_MAX_SESSION_TOKENS:,}; accepts K/M suffixes like 16K or 64K; 0 = uncapped)."
+        ),
+    )
+    p.add_argument(
+        "--min-session-tokens",
+        type=int,
+        default=DEFAULT_MIN_SESSION_TOKENS,
+        metavar="N",
+        help=f"Skip micro-stub sessions below N estimated tokens (default: {DEFAULT_MIN_SESSION_TOKENS}; 0 disables).",
     )
     p.add_argument(
         "--max-sessions",
@@ -111,7 +193,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--dry-run",
         action="store_true",
-        help="Read-only scan: report sessions, detected tools, repaired turns, tokens, and redactions without writing.",
+        help="Read-only scan: report sampling coverage, projects, tools, tokens, and redactions without writing.",
     )
     p.add_argument(
         "--no-redact",
@@ -150,18 +232,59 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
     mode_tag = "DRY RUN (read-only, no files written)" if dry_run else "COLLECTED"
     lines: list[str] = [f"fitq collect — {mode_tag}"]
 
+    tok_cap_s = f"{st.max_tokens:,}" if st.max_tokens > 0 else "unlimited"
+    ses_cap_s = f"{st.max_session_tokens:,}" if st.max_session_tokens > 0 else "uncapped"
+    lines.append(
+        f"  Sampling & caps:        mode={st.sampling_mode}, max_tokens={tok_cap_s}, "
+        f"max_session_tokens={ses_cap_s}, min_session_tokens={st.min_session_tokens}"
+    )
+
+    if st.project_filters:
+        lines.append(f"  Project filter:         {', '.join(st.project_filters)}")
+
+    early_tag = " (early stop)" if st.stopped_early else ""
+    disc_part = f" / {st.files_discovered:,} discovered{early_tag}" if st.files_discovered > 0 else ""
     if st.files_by_harness:
         by_h = ", ".join(f"{k}={v}" for k, v in sorted(st.files_by_harness.items()))
-        lines.append(f"  Files scanned:          {st.files_scanned} ({by_h})")
+        lines.append(f"  Files inspected:        {st.files_scanned:,}{disc_part} ({by_h})")
     else:
-        lines.append(f"  Files scanned:          {st.files_scanned}")
+        lines.append(f"  Files inspected:        {st.files_scanned:,}{disc_part}")
 
+    extra_ses = f"skipped_short={st.skipped_short}, sliced_marathons={st.sliced_marathons}"
+    if st.skipped_project > 0:
+        extra_ses += f", skipped_project={st.skipped_project}"
     lines.append(
-        f"  Sessions:               found={st.sessions_found}, parsed={st.sessions_parsed}, "
-        f"emitted={st.sessions_emitted}, skipped={st.sessions_skipped}"
+        f"  Sessions:               emitted={st.sessions_emitted}, found={st.sessions_found}, "
+        f"parsed={st.sessions_parsed}, skipped={st.sessions_skipped} ({extra_ses})"
     )
-    lines.append(f"  Repaired turns:         {st.repaired_turns} (orphaned/interrupted tool calls cleaned)")
     lines.append(f"  Estimated tokens:       ~{st.estimated_tokens:,}")
+
+    if st.tokens_by_harness:
+        tot_t = max(1, st.estimated_tokens)
+        parts: list[str] = []
+        for h_name, h_tok in sorted(st.tokens_by_harness.items(), key=lambda kv: (-kv[1], kv[0])):
+            pct = 100.0 * h_tok / tot_t
+            h_ses = st.sessions_by_harness.get(h_name, 0)
+            parts.append(f"{h_name}={pct:.1f}% (~{_fmt_tok_short(h_tok)} tok, {h_ses} ses)")
+        lines.append(f"  Harness share:          {', '.join(parts)}")
+
+    if st.project_counts:
+        top_proj = list(st.project_counts.items())[:8]
+        proj_str = ", ".join(f"{name} ({cnt})" for name, cnt in top_proj)
+        extra_p = f" (+{len(st.project_counts) - len(top_proj)} more)" if len(st.project_counts) > len(top_proj) else ""
+        lines.append(f"  Projects covered:       {len(st.project_counts)} distinct — {proj_str}{extra_p}")
+    else:
+        lines.append("  Projects covered:       0 distinct")
+
+    if st.earliest_timestamp is not None and st.latest_timestamp is not None:
+        d_start = datetime.fromtimestamp(st.earliest_timestamp, tz=timezone.utc).strftime("%Y-%m-%d")
+        d_end = datetime.fromtimestamp(st.latest_timestamp, tz=timezone.utc).strftime("%Y-%m-%d")
+        wk_lbl = "week" if st.weeks_covered == 1 else "weeks"
+        lines.append(f"  Date span:              {d_start} .. {d_end} ({st.weeks_covered} {wk_lbl})")
+    else:
+        lines.append("  Date span:              none")
+
+    lines.append(f"  Repaired turns:         {st.repaired_turns} (orphaned/interrupted tool calls cleaned)")
 
     if st.redaction_enabled:
         verb = "would be redacted" if dry_run else "redacted"
@@ -169,10 +292,11 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
     else:
         lines.append("  Secrets redaction:      DISABLED (--no-redact)")
 
-    if st.truncated_tool_results or st.omitted_images:
+    if st.truncated_tool_results or st.omitted_images or st.sliced_marathons or st.skipped_short:
         lines.append(
             f"  Hygiene cleanup:        truncated_tool_results={st.truncated_tool_results}, "
-            f"omitted_images={st.omitted_images}"
+            f"omitted_images={st.omitted_images}, sliced_marathons={st.sliced_marathons}, "
+            f"skipped_short={st.skipped_short}"
         )
 
     if st.tool_counts:
@@ -182,6 +306,13 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
         lines.append(f"  Top detected tools:     {top_str}{extra}")
     else:
         lines.append("  Top detected tools:     none")
+
+    if st.sessions_emitted < SMALL_SAMPLE_MIN_SESSIONS or st.estimated_tokens < SMALL_SAMPLE_MIN_TOKENS:
+        lines.append(
+            f"  WARNING: small sample ({st.sessions_emitted} sessions, ~{st.estimated_tokens:,} estimated tokens; "
+            f"recommended >= {SMALL_SAMPLE_MIN_SESSIONS} sessions and >= {SMALL_SAMPLE_MIN_TOKENS:,} tokens) "
+            "— consider widening --days or adding harnesses."
+        )
 
     if st.corrupt_lines > 0:
         lines.append(
@@ -203,10 +334,17 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
     a = parser().parse_args(argv)
     try:
         sources = _parse_from_list(a.sources)
-        if a.max_tokens is not None and a.max_tokens <= 0:
-            raise ValueError(f"--max-tokens must be > 0, got {a.max_tokens}")
+        projects = _parse_project_list(a.projects)
+        max_tokens_val = (
+            parse_token_count(a.max_tokens, flag_name="--max-tokens")
+            if a.max_tokens is not None
+            else None
+        )
+        max_session_tokens_val = parse_token_count(a.max_session_tokens, flag_name="--max-session-tokens")
         if a.max_sessions is not None and a.max_sessions <= 0:
             raise ValueError(f"--max-sessions must be > 0, got {a.max_sessions}")
+        if a.min_session_tokens < 0:
+            raise ValueError(f"--min-session-tokens must be >= 0, got {a.min_session_tokens}")
         if a.max_tool_chars < 0:
             raise ValueError(f"--max-tool-chars must be >= 0, got {a.max_tool_chars}")
 
@@ -214,8 +352,12 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
             sources=sources,
             paths=a.paths or None,
             days=a.days,
-            max_tokens=a.max_tokens,
+            max_tokens=max_tokens_val,
+            max_session_tokens=max_session_tokens_val,
+            min_session_tokens=a.min_session_tokens,
             max_sessions=a.max_sessions,
+            sampling=a.sampling,
+            projects=projects,
             max_tool_chars=a.max_tool_chars,
             max_system_chars=DEFAULT_MAX_SYSTEM_CHARS,
             redact=not a.no_redact,

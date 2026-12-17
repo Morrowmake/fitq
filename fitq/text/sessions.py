@@ -14,18 +14,30 @@ Zero tool whitelisting: all custom tools, MCP tools (``mcp__*``), skills, and pa
 """
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, deque
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import time
 from typing import Any, Iterator
 
-from fitq.text.session_hygiene import DEFAULT_MAX_SYSTEM_CHARS, DEFAULT_MAX_TOOL_CHARS
+from fitq.text.session_hygiene import (
+    DEFAULT_MAX_SESSION_TOKENS,
+    DEFAULT_MAX_SYSTEM_CHARS,
+    DEFAULT_MAX_TOKENS,
+    DEFAULT_MIN_SESSION_TOKENS,
+    DEFAULT_MAX_TOOL_CHARS,
+    parse_token_count,
+)
 from fitq.text.session_parsers import (
     ParsedSession,
+    extract_encoded_project_slug,
+    infer_project_hint_from_path,
+    normalize_workspace_uri,
     open_text_ro,
     parse_antigravity_jsonl,
     parse_claude_export_json,
@@ -36,9 +48,16 @@ from fitq.text.session_parsers import (
     parse_opencode_sqlite,
     parse_opencode_storage_dir,
     parse_pi_omp_jsonl,
+    project_name_from_cwd,
+    slice_parsed_session,
 )
 
 HARNESS_NAMES: tuple[str, ...] = ("claude", "codex", "antigravity", "pi", "omp", "opencode")
+SAMPLING_MODES: tuple[str, ...] = ("balanced", "recent", "all")
+DEFAULT_SAMPLING_MODE = "balanced"
+SMALL_SAMPLE_MIN_SESSIONS = 20
+SMALL_SAMPLE_MIN_TOKENS = 100_000
+
 NATIVE_FORMATS: frozenset[str] = frozenset({
     "claude",
     "claude_export",
@@ -52,6 +71,7 @@ NATIVE_FORMATS: frozenset[str] = frozenset({
 })
 
 _SQLITE_MAGIC = b"SQLite format 3\x00"
+_SLUG_SEP_RE = re.compile(r"[/\\._\s]+")
 _ANTIGRAVITY_SOURCES = frozenset({"SYSTEM", "SYSTEM_SDK", "USER", "USER_EXPLICIT", "MODEL"})
 _ANTIGRAVITY_TYPES = frozenset({
     "SYSTEM_MESSAGE",
@@ -69,12 +89,28 @@ _ANTIGRAVITY_TYPES = frozenset({
 class CollectStats:
     """Aggregate summary counters from scanning and normalizing coding-agent sessions."""
 
+    files_discovered: int = 0
     files_scanned: int = 0
     files_by_harness: dict[str, int] = field(default_factory=dict)
     sessions_found: int = 0
     sessions_parsed: int = 0
     sessions_emitted: int = 0
     sessions_skipped: int = 0
+    skipped_short: int = 0
+    skipped_project: int = 0
+    sliced_marathons: int = 0
+    stopped_early: bool = False
+    sampling_mode: str = DEFAULT_SAMPLING_MODE
+    max_tokens: int = DEFAULT_MAX_TOKENS
+    max_session_tokens: int = DEFAULT_MAX_SESSION_TOKENS
+    min_session_tokens: int = DEFAULT_MIN_SESSION_TOKENS
+    project_filters: list[str] = field(default_factory=list)
+    sessions_by_harness: dict[str, int] = field(default_factory=dict)
+    tokens_by_harness: dict[str, int] = field(default_factory=dict)
+    project_counts: dict[str, int] = field(default_factory=dict)
+    earliest_timestamp: float | None = None
+    latest_timestamp: float | None = None
+    weeks_covered: int = 0
     corrupt_lines: int = 0
     corrupt_files: list[str] = field(default_factory=list)
     repaired_turns: int = 0
@@ -411,23 +447,326 @@ def parse_session_source(
     return [], 0, "unknown"
 
 
-def _discover_inputs_for_collect(
+# ---------------------------------------------------------------------------
+# Metadata-First Candidate Discovery, Multi-Project Filtering & Stratification
+# ---------------------------------------------------------------------------
+@dataclass
+class _SessionCandidate:
+    path: Path
+    harness: str
+    fmt_hint: str | None
+    mtime: float
+    size: int
+    week_bucket: str
+    project_hint: str
+    encoded_slug: str | None = None
+    slug_unambiguous: bool = False
+    include_generic: bool = False
+
+
+def _iso_week_bucket(ts: float) -> str:
+    try:
+        dt = datetime.fromtimestamp(ts, tz=timezone.utc)
+        iso = dt.isocalendar()
+        return f"{iso[0]:04d}-W{iso[1]:02d}"
+    except (OSError, OverflowError, ValueError):
+        return "0000-W00"
+
+
+def _slugify_path_text(text: str) -> str:
+    return _SLUG_SEP_RE.sub("-", text.strip().lower()).strip("-")
+
+
+def _norm_posix_lower(raw: str) -> str:
+    s = normalize_workspace_uri(raw) or raw.strip()
+    return s.replace("\\", "/").rstrip("/").lower() or "/"
+
+
+def _is_path_like_project_spec(raw: str) -> bool:
+    s = raw.strip()
+    return s in (".", "..") or s.startswith(("~", "/", "./", "../", ".\\", "..\\")) or "/" in s or "\\" in s
+
+
+@dataclass
+class _ProjectRule:
+    raw: str
+    is_path: bool
+    needle_low: str
+    slug_needle: str
+    path_variants: tuple[str, ...] = ()
+    slug_variants: tuple[str, ...] = ()
+
+
+class _ProjectFilter:
+    """Multi-project matcher supporting repeatable/comma-separated substrings and folder paths."""
+
+    def __init__(self, specs: list[str] | tuple[str, ...] | None) -> None:
+        self.rules: list[_ProjectRule] = []
+        self.raw_specs: list[str] = []
+        if not specs:
+            return
+        seen: set[str] = set()
+        for item in specs:
+            for part in str(item).split(","):
+                s = part.strip()
+                if not s or s in seen:
+                    continue
+                seen.add(s)
+                self.raw_specs.append(s)
+                if _is_path_like_project_spec(s):
+                    expanded = Path(s).expanduser()
+                    p_variants: list[str] = []
+                    for cand_p in (Path(os.path.abspath(str(expanded))), expanded.resolve()):
+                        norm = _norm_posix_lower(str(cand_p))
+                        if norm not in p_variants:
+                            p_variants.append(norm)
+                    s_variants = tuple(dict.fromkeys(_slugify_path_text(v) for v in p_variants if _slugify_path_text(v)))
+                    self.rules.append(
+                        _ProjectRule(
+                            raw=s,
+                            is_path=True,
+                            needle_low=p_variants[0],
+                            slug_needle=s_variants[0] if s_variants else "",
+                            path_variants=tuple(p_variants),
+                            slug_variants=s_variants,
+                        )
+                    )
+                else:
+                    low = s.lower()
+                    self.rules.append(
+                        _ProjectRule(
+                            raw=s,
+                            is_path=False,
+                            needle_low=low,
+                            slug_needle=_slugify_path_text(low),
+                        )
+                    )
+
+    def __bool__(self) -> bool:
+        return bool(self.rules)
+
+    def _matches_rule(
+        self,
+        rule: _ProjectRule,
+        *,
+        cwd: str | None,
+        project: str | None,
+        path_str: str | None,
+        encoded_slug: str | None,
+    ) -> bool:
+        cwd_variants: list[str] = []
+        if cwd:
+            nc = _norm_posix_lower(cwd)
+            cwd_variants.append(nc)
+            try:
+                p_obj = Path(cwd)
+                if p_obj.exists():
+                    rc = _norm_posix_lower(str(p_obj.resolve()))
+                    if rc not in cwd_variants:
+                        cwd_variants.append(rc)
+            except OSError:
+                pass
+
+        path_norm = _norm_posix_lower(path_str) if path_str else ""
+        proj_low = (project or "").strip().lower()
+        slug_norm = _slugify_path_text(encoded_slug) if encoded_slug else ""
+
+        if rule.is_path:
+            for pv in rule.path_variants:
+                for cv in cwd_variants:
+                    if cv == pv or cv.startswith(pv + "/"):
+                        return True
+                if path_norm and (path_norm == pv or path_norm.startswith(pv + "/")):
+                    return True
+            if slug_norm:
+                for sv in rule.slug_variants:
+                    if slug_norm == sv or slug_norm.startswith(sv + "-"):
+                        return True
+            return False
+
+        # Plain case-insensitive name/substring rule
+        needle = rule.needle_low
+        s_needle = rule.slug_needle
+        for cv in cwd_variants:
+            if needle in cv:
+                return True
+        if proj_low and (needle in proj_low or (s_needle and s_needle in _slugify_path_text(proj_low))):
+            return True
+        if path_norm and needle in path_norm:
+            return True
+        if slug_norm and s_needle and s_needle in slug_norm:
+            return True
+        return False
+
+    def matches(
+        self,
+        *,
+        cwd: str | None = None,
+        project: str | None = None,
+        path: Path | str | None = None,
+        encoded_slug: str | None = None,
+    ) -> bool:
+        if not self.rules:
+            return True
+        p_str = str(path) if path is not None else None
+        return any(
+            self._matches_rule(r, cwd=cwd, project=project, path_str=p_str, encoded_slug=encoded_slug)
+            for r in self.rules
+        )
+
+    def can_fast_reject_candidate(self, cand: _SessionCandidate) -> bool:
+        if not self.rules:
+            return False
+        if cand.slug_unambiguous and cand.encoded_slug:
+            return not self.matches(
+                cwd=None,
+                project=cand.project_hint,
+                path=cand.path,
+                encoded_slug=cand.encoded_slug,
+            )
+        return False
+
+    def peek_jsonl_cwd_reject(self, cand: _SessionCandidate) -> bool:
+        """Fast 1-line header check for Codex/Pi/OMP JSONL so non-matching huge files skip full parsing."""
+        if not self.rules or cand.slug_unambiguous:
+            return False
+        if cand.harness not in ("codex", "pi", "omp"):
+            return False
+        low = cand.path.name.lower()
+        if not (low.endswith(".jsonl") or low.endswith(".jsonl.gz")):
+            return False
+        try:
+            with open_text_ro(cand.path) as f:
+                for _ in range(3):
+                    line = f.readline()
+                    if not line:
+                        break
+                    s = line.strip()
+                    if not s:
+                        continue
+                    obj = json.loads(s)
+                    if not isinstance(obj, dict):
+                        continue
+                    otype = obj.get("type")
+                    cwd_val: str | None = None
+                    if otype == "session_meta" and isinstance(obj.get("payload"), dict):
+                        raw_c = obj["payload"].get("cwd")
+                        if isinstance(raw_c, str) and raw_c.strip():
+                            cwd_val = raw_c.strip()
+                    elif otype == "session" and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+                        cwd_val = obj["cwd"].strip()
+                    if cwd_val:
+                        return not self.matches(
+                            cwd=cwd_val,
+                            project=project_name_from_cwd(cwd_val),
+                            path=cand.path,
+                            encoded_slug=cand.encoded_slug,
+                        )
+                    break
+        except Exception:
+            return False
+        return False
+
+
+def _harness_accepts_filename(harness: str, fname: str) -> bool:
+    low = fname.lower()
+    if harness == "claude":
+        return low.endswith((".jsonl", ".jsonl.gz")) or low == "conversations.json"
+    if harness in ("codex", "antigravity", "pi", "omp"):
+        return low.endswith((".jsonl", ".jsonl.gz"))
+    if harness == "opencode":
+        return low.endswith((".db", ".sqlite", ".sqlite3", ".json", ".jsonl", ".jsonl.gz"))
+    return low.endswith((".jsonl", ".jsonl.gz", ".json", ".db", ".sqlite", ".sqlite3"))
+
+
+def _make_candidate(
+    fp: Path,
+    *,
+    harness: str,
+    fmt_hint: str | None,
+    include_generic: bool,
+) -> _SessionCandidate | None:
+    try:
+        st = fp.stat()
+    except OSError:
+        return None
+    if fmt_hint != "opencode_dir" and st.st_size == 0:
+        return None
+    slug, unambiguous = extract_encoded_project_slug(fp, harness)
+    proj_hint = infer_project_hint_from_path(fp, harness)
+    return _SessionCandidate(
+        path=fp,
+        harness=harness,
+        fmt_hint=fmt_hint,
+        mtime=float(st.st_mtime),
+        size=int(st.st_size),
+        week_bucket=_iso_week_bucket(float(st.st_mtime)),
+        project_hint=proj_hint,
+        encoded_slug=slug,
+        slug_unambiguous=unambiguous,
+        include_generic=include_generic,
+    )
+
+
+def _walk_candidates_fast(
+    root_dir: Path,
+    *,
+    default_harness: str | None,
+    include_generic: bool,
+) -> list[_SessionCandidate]:
+    """Metadata-only filesystem walk (``os.walk`` + ``os.stat``) with zero file reads."""
+    out: list[_SessionCandidate] = []
+    if is_opencode_storage_dir(root_dir):
+        cand = _make_candidate(root_dir, harness="opencode", fmt_hint="opencode_dir", include_generic=include_generic)
+        return [cand] if cand is not None else []
+
+    for root, dirs, files in os.walk(root_dir):
+        dirs.sort()
+        rpath = Path(root)
+        if is_opencode_storage_dir(rpath):
+            cand = _make_candidate(rpath, harness="opencode", fmt_hint="opencode_dir", include_generic=include_generic)
+            if cand is not None:
+                out.append(cand)
+            dirs[:] = []
+            continue
+        file_set = set(files)
+        has_full_transcript = "transcript_full.jsonl" in file_set
+        for fname in sorted(files):
+            if has_full_transcript and fname == "transcript.jsonl":
+                continue
+            fp = rpath / fname
+            h_eff = default_harness or _path_harness_hint(fp) or "generic"
+            if default_harness is not None:
+                if not _harness_accepts_filename(default_harness, fname):
+                    continue
+            else:
+                if not fname.lower().endswith((".jsonl", ".jsonl.gz", ".json", ".db", ".sqlite", ".sqlite3")):
+                    continue
+            cand = _make_candidate(fp, harness=h_eff, fmt_hint=None, include_generic=include_generic)
+            if cand is not None:
+                out.append(cand)
+    return out
+
+
+def _discover_candidates_fast(
     *,
     sources: list[str] | tuple[str, ...] | None,
     paths: list[str | Path] | tuple[str | Path, ...] | None,
     home_dir: Path | str | None = None,
-) -> list[tuple[str, Path]]:
-    candidates: list[tuple[str, Path]] = []
+) -> list[_SessionCandidate]:
+    candidates: list[_SessionCandidate] = []
     seen_paths: set[Path] = set()
 
-    def _add(fmt: str, fp: Path) -> None:
+    def _add(cand: _SessionCandidate | None) -> None:
+        if cand is None:
+            return
         try:
-            key = fp.resolve()
+            key = cand.path.resolve()
         except OSError:
-            key = fp
+            key = cand.path
         if key not in seen_paths:
             seen_paths.add(key)
-            candidates.append((fmt, fp))
+            candidates.append(cand)
 
     if paths:
         for raw_p in paths:
@@ -435,12 +774,11 @@ def _discover_inputs_for_collect(
             if not p.exists():
                 raise FileNotFoundError(f"session path not found: {raw_p}")
             if p.is_file():
-                fmt = detect_session_file_format(p)
-                if fmt is not None:
-                    _add(fmt, p)
+                h_eff = _path_harness_hint(p) or "generic"
+                _add(_make_candidate(p, harness=h_eff, fmt_hint=None, include_generic=True))
             elif p.is_dir():
-                for fmt, fp in _walk_session_files(p, include_generic=True):
-                    _add(fmt, fp)
+                for cand in _walk_candidates_fast(p, default_harness=None, include_generic=True):
+                    _add(cand)
 
     want_harnesses = list(sources) if sources is not None else ([] if paths else list(HARNESS_NAMES))
     if want_harnesses:
@@ -452,9 +790,61 @@ def _discover_inputs_for_collect(
             for root_p in roots[h_low]:
                 if not root_p.exists():
                     continue
-                for fmt, fp in discover_native_session_files(root_p):
-                    _add(fmt, fp)
+                if root_p.is_file():
+                    if _harness_accepts_filename(h_low, root_p.name):
+                        _add(_make_candidate(root_p, harness=h_low, fmt_hint=None, include_generic=False))
+                elif root_p.is_dir():
+                    for cand in _walk_candidates_fast(root_p, default_harness=h_low, include_generic=False):
+                        _add(cand)
     return candidates
+
+
+def _is_multi_session_container(cand: _SessionCandidate) -> bool:
+    if cand.fmt_hint in ("opencode_dir", "opencode_sqlite"):
+        return True
+    low = cand.path.name.lower()
+    return low.endswith((".db", ".sqlite", ".sqlite3")) or low == "conversations.json"
+
+
+def _build_harness_stratified_queue(items: list[_SessionCandidate]) -> deque[_SessionCandidate]:
+    """Order one harness's candidates by ``(week_bucket, project_bucket)`` round-robin, favoring fresher weeks slightly."""
+    by_week_proj: dict[str, dict[str, deque[_SessionCandidate]]] = {}
+    for c in items:
+        by_week_proj.setdefault(c.week_bucket, {}).setdefault(c.project_hint, deque()).append(c)
+
+    # Sort each leaf bucket newest-first deterministically
+    weeks_ordered = sorted(by_week_proj.keys(), reverse=True)
+    week_proj_rings: dict[str, deque[deque[_SessionCandidate]]] = {}
+    for wk in weeks_ordered:
+        proj_map = by_week_proj[wk]
+        sorted_buckets: list[tuple[float, str, deque[_SessionCandidate]]] = []
+        for p_name, dq in proj_map.items():
+            ordered = sorted(dq, key=lambda c: (-c.mtime, str(c.path)))
+            sorted_buckets.append((ordered[0].mtime, p_name, deque(ordered)))
+        sorted_buckets.sort(key=lambda t: (-t[0], t[1]))
+        week_proj_rings[wk] = deque(b for _, _, b in sorted_buckets)
+
+    out: deque[_SessionCandidate] = deque()
+    active_weeks = list(weeks_ordered)
+    while active_weeks:
+        next_active: list[str] = []
+        for w_idx, wk in enumerate(active_weeks):
+            ring = week_proj_rings[wk]
+            if not ring:
+                continue
+            # Slight recency preference: newest week gets up to 2 picks per cycle when >= 3 weeks exist
+            picks = 2 if (w_idx == 0 and len(active_weeks) >= 3) else 1
+            for _ in range(picks):
+                if not ring:
+                    break
+                proj_dq = ring.popleft()
+                out.append(proj_dq.popleft())
+                if proj_dq:
+                    ring.append(proj_dq)
+            if ring:
+                next_active.append(wk)
+        active_weeks = next_active
+    return out
 
 
 def collect_sessions(
@@ -462,8 +852,12 @@ def collect_sessions(
     sources: list[str] | tuple[str, ...] | None = None,
     paths: list[str | Path] | tuple[str | Path, ...] | None = None,
     days: float | None = None,
-    max_tokens: int | None = None,
+    max_tokens: int | str | None = None,
+    max_session_tokens: int | str | None = DEFAULT_MAX_SESSION_TOKENS,
+    min_session_tokens: int = DEFAULT_MIN_SESSION_TOKENS,
     max_sessions: int | None = None,
+    sampling: str = DEFAULT_SAMPLING_MODE,
+    projects: list[str] | tuple[str, ...] | None = None,
     max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
     max_system_chars: int = DEFAULT_MAX_SYSTEM_CHARS,
     redact: bool = True,
@@ -471,8 +865,25 @@ def collect_sessions(
     sort_newest_first: bool = True,
     now_ts: float | None = None,
 ) -> CollectResult:
-    """Discover, parse, repair, redact, and filter coding-agent sessions."""
-    candidates = _discover_inputs_for_collect(sources=sources, paths=paths, home_dir=home_dir)
+    """Discover, stratify, filter, slice, repair, redact, and collect coding-agent sessions."""
+    sampling_low = str(sampling or DEFAULT_SAMPLING_MODE).strip().lower()
+    if sampling_low not in SAMPLING_MODES:
+        raise ValueError(f"unknown --sampling mode {sampling!r} (expected one of: {', '.join(SAMPLING_MODES)})")
+
+    if max_tokens is None:
+        eff_max_tokens = 0 if sampling_low == "all" else DEFAULT_MAX_TOKENS
+    else:
+        eff_max_tokens = parse_token_count(max_tokens, flag_name="--max-tokens")
+
+    if max_session_tokens is None:
+        eff_max_session_tokens = 0
+    else:
+        eff_max_session_tokens = parse_token_count(max_session_tokens, flag_name="--max-session-tokens")
+
+    if min_session_tokens < 0:
+        raise ValueError(f"--min-session-tokens must be >= 0, got {min_session_tokens!r}")
+    if max_sessions is not None and max_sessions <= 0:
+        raise ValueError(f"--max-sessions must be > 0, got {max_sessions!r}")
 
     cutoff_ts: float | None = None
     if days is not None:
@@ -481,30 +892,59 @@ def collect_sessions(
         ref_now = time.time() if now_ts is None else float(now_ts)
         cutoff_ts = ref_now - float(days) * 86400.0
 
-    def _mtime_of(p: Path) -> float:
-        try:
-            return p.stat().st_mtime
-        except OSError:
-            return 0.0
+    proj_filter = _ProjectFilter(projects)
 
-    if sort_newest_first:
-        candidates.sort(key=lambda item: (-_mtime_of(item[1]), str(item[1])))
-    else:
-        candidates.sort(key=lambda item: str(item[1]))
+    # 1. Fast metadata-only candidate discovery (os.walk + os.stat; zero file reads!)
+    raw_candidates = _discover_candidates_fast(sources=sources, paths=paths, home_dir=home_dir)
 
-    stats = CollectStats(redaction_enabled=bool(redact))
+    candidates: list[_SessionCandidate] = []
+    for c in raw_candidates:
+        if cutoff_ts is not None and not _is_multi_session_container(c) and c.mtime < cutoff_ts:
+            continue
+        candidates.append(c)
+
+    stats = CollectStats(
+        files_discovered=len(candidates),
+        sampling_mode=sampling_low,
+        max_tokens=eff_max_tokens,
+        max_session_tokens=eff_max_session_tokens,
+        min_session_tokens=int(min_session_tokens),
+        project_filters=list(proj_filter.raw_specs),
+        redaction_enabled=bool(redact),
+    )
+
     seen_system_blocks: dict[str, int] = {}
     emitted: list[ParsedSession] = []
     tool_totals: Counter[str] = Counter()
+    project_totals: Counter[str] = Counter()
+    weeks_seen: set[tuple[int, int]] = set()
+    budget_reached = False
+    consecutive_over_cap = 0
 
-    for fmt, fp in candidates:
-        if cutoff_ts is not None and fmt not in ("opencode_dir", "opencode_sqlite") and _mtime_of(fp) < cutoff_ts:
-            continue
+    def _process_candidate(cand: _SessionCandidate) -> int:
+        """Inspect and parse one candidate; returns estimated tokens added to emitted set."""
+        nonlocal budget_reached, consecutive_over_cap
+
+        # Fast-reject by unambiguous encoded directory slug without opening the file
+        if proj_filter.can_fast_reject_candidate(cand):
+            stats.skipped_project += 1
+            return 0
+
+        # Fast 1-line cwd header reject for Codex/Pi/OMP JSONL
+        if proj_filter.peek_jsonl_cwd_reject(cand):
+            stats.skipped_project += 1
+            return 0
+
+        eff_fmt = cand.fmt_hint or detect_session_file_format(cand.path)
+        if eff_fmt is None:
+            return 0
+        if eff_fmt == "generic_chat" and not cand.include_generic:
+            return 0
 
         stats.files_scanned += 1
         segs, bad_lines, canon_src = parse_session_source(
-            fp,
-            fmt=fmt,
+            cand.path,
+            fmt=eff_fmt,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -513,37 +953,143 @@ def collect_sessions(
         stats.files_by_harness[canon_src] = stats.files_by_harness.get(canon_src, 0) + 1
         if bad_lines > 0:
             stats.corrupt_lines += bad_lines
-            stats.corrupt_files.append(f"{fp} ({bad_lines} line{'s' if bad_lines != 1 else ''})")
+            stats.corrupt_files.append(f"{cand.path} ({bad_lines} line{'s' if bad_lines != 1 else ''})")
 
         if not segs:
             stats.sessions_skipped += 1
-            continue
+            return 0
 
+        added_tokens = 0
         for seg in segs:
             if cutoff_ts is not None and seg.timestamp is not None and seg.timestamp < cutoff_ts:
                 stats.sessions_skipped += 1
                 continue
+            if proj_filter and not proj_filter.matches(
+                cwd=seg.cwd,
+                project=seg.project,
+                path=seg.origin_path,
+                encoded_slug=cand.encoded_slug,
+            ):
+                stats.skipped_project += 1
+                stats.sessions_skipped += 1
+                continue
+
             stats.sessions_found += 1
             stats.sessions_parsed += 1
 
-            est_tok = seg.estimated_tokens()
-            if max_sessions is not None and len(emitted) >= max_sessions:
-                stats.sessions_skipped += 1
-                continue
-            if max_tokens is not None and stats.estimated_tokens > 0 and (stats.estimated_tokens + est_tok) > max_tokens:
+            # Skip micro-stub sessions (< 200 estimated tokens) before marathon slicing
+            raw_tok = seg.estimated_tokens()
+            if min_session_tokens > 0 and raw_tok < min_session_tokens:
+                stats.skipped_short += 1
                 stats.sessions_skipped += 1
                 continue
 
-            emitted.append(seg)
-            stats.sessions_emitted += 1
-            stats.repaired_turns += seg.repaired_turns
-            stats.secrets_redacted += seg.secrets_redacted
-            stats.truncated_tool_results += seg.truncated_tool_results
-            stats.omitted_images += seg.omitted_images
-            stats.estimated_tokens += est_tok
-            tool_totals.update(seg.tool_counts)
+            slices, was_sliced = slice_parsed_session(seg, eff_max_session_tokens)
+            if was_sliced:
+                stats.sliced_marathons += 1
+
+            for sl in slices:
+                if max_sessions is not None and len(emitted) >= max_sessions:
+                    stats.sessions_skipped += 1
+                    budget_reached = True
+                    break
+
+                est_tok = sl.estimated_tokens()
+                if eff_max_tokens > 0 and stats.estimated_tokens > 0 and (stats.estimated_tokens + est_tok) > eff_max_tokens:
+                    stats.sessions_skipped += 1
+                    consecutive_over_cap += 1
+                    remaining = eff_max_tokens - stats.estimated_tokens
+                    if (
+                        remaining < max(min_session_tokens, 512)
+                        or stats.estimated_tokens >= int(eff_max_tokens * 0.95)
+                        or consecutive_over_cap >= 5
+                    ):
+                        budget_reached = True
+                        break
+                    continue
+
+                consecutive_over_cap = 0
+                emitted.append(sl)
+                added_tokens += est_tok
+                stats.sessions_emitted += 1
+                stats.repaired_turns += sl.repaired_turns
+                stats.secrets_redacted += sl.secrets_redacted
+                stats.truncated_tool_results += sl.truncated_tool_results
+                stats.omitted_images += sl.omitted_images
+                stats.estimated_tokens += est_tok
+                stats.sessions_by_harness[sl.source] = stats.sessions_by_harness.get(sl.source, 0) + 1
+                stats.tokens_by_harness[sl.source] = stats.tokens_by_harness.get(sl.source, 0) + est_tok
+                tool_totals.update(sl.tool_counts)
+                if sl.project:
+                    project_totals[sl.project] += 1
+                if sl.timestamp is not None and sl.timestamp > 0:
+                    if stats.earliest_timestamp is None or sl.timestamp < stats.earliest_timestamp:
+                        stats.earliest_timestamp = sl.timestamp
+                    if stats.latest_timestamp is None or sl.timestamp > stats.latest_timestamp:
+                        stats.latest_timestamp = sl.timestamp
+                    try:
+                        iso = datetime.fromtimestamp(sl.timestamp, tz=timezone.utc).isocalendar()
+                        weeks_seen.add((iso[0], iso[1]))
+                    except (OSError, OverflowError, ValueError):
+                        pass
+
+                if max_sessions is not None and len(emitted) >= max_sessions:
+                    budget_reached = True
+                    break
+                if eff_max_tokens > 0 and stats.estimated_tokens >= eff_max_tokens:
+                    budget_reached = True
+                    break
+
+            if budget_reached:
+                break
+        return added_tokens
+
+    # 2. Iterate in chosen sampling order with immediate early stopping
+    if sampling_low == "balanced":
+        by_harness: dict[str, list[_SessionCandidate]] = {}
+        for c in candidates:
+            by_harness.setdefault(c.harness, []).append(c)
+
+        queues: dict[str, deque[_SessionCandidate]] = {
+            h: _build_harness_stratified_queue(items) for h, items in by_harness.items() if items
+        }
+        canonical_rank = {h: i for i, h in enumerate(HARNESS_NAMES)}
+        harness_tokens: dict[str, int] = {h: 0 for h in queues}
+        harness_tries: dict[str, int] = {h: 0 for h in queues}
+
+        while queues and not budget_reached:
+            # Deficit round-robin by emitted tokens prevents 1 giant harness from monopolizing the pack
+            best_h = min(
+                queues.keys(),
+                key=lambda h: (harness_tokens[h], harness_tries[h], canonical_rank.get(h, 100), h),
+            )
+            cand = queues[best_h].popleft()
+            if not queues[best_h]:
+                del queues[best_h]
+            harness_tries[best_h] += 1
+            added = _process_candidate(cand)
+            harness_tokens[best_h] += added
+
+        if budget_reached and queues:
+            stats.stopped_early = True
+    else:
+        if sort_newest_first:
+            candidates.sort(key=lambda c: (-c.mtime, str(c.path)))
+        else:
+            candidates.sort(key=lambda c: str(c.path))
+
+        for idx_c, cand in enumerate(candidates):
+            if budget_reached:
+                stats.stopped_early = True
+                break
+            _process_candidate(cand)
+            if budget_reached and idx_c + 1 < len(candidates):
+                stats.stopped_early = True
+                break
 
     stats.tool_counts = dict(tool_totals.most_common())
+    stats.project_counts = dict(project_totals.most_common())
+    stats.weeks_covered = len(weeks_seen)
     return CollectResult(sessions=emitted, stats=stats)
 
 

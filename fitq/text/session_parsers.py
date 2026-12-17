@@ -8,8 +8,10 @@ from dataclasses import dataclass, field
 import gzip
 import json
 from pathlib import Path
+import re
 import sqlite3
 from typing import Any
+from urllib.parse import unquote
 
 from fitq.text.session_hygiene import (
     BINARY_OMITTED_TOKEN,
@@ -18,14 +20,115 @@ from fitq.text.session_hygiene import (
     IMAGE_OMITTED_TOKEN,
     canonicalize_tool_arguments,
     dedup_and_cap_system_prompt,
+    estimate_messages_tokens,
     flatten_content_blocks,
+    message_char_count,
     normalize_openai_tool_schema,
     redact_secrets,
     repair_tool_turn_sequence,
     scrub_base64_and_images,
+    slice_marathon_messages,
     strip_foreign_thinking,
     trim_tool_result,
 )
+
+_WORKSPACE_URI_RE = re.compile(r"file://(/[^\s\"'<>}\]]+)")
+_ACTIVE_WORKSPACES_RE = re.compile(
+    r"(?:Active Workspaces|Command Working Directory)\s*:\s*(?:\n\s*-\s*)?(/[^\s\"'<>}\]]+)",
+    re.IGNORECASE,
+)
+_SLUG_HOME_PREFIX_RE = re.compile(
+    r"^-+(?:Users|home)-[^-]+-(?:Projects|projects|Code|code|Repos|repos|Work|work|src|dev)-",
+)
+_SLUG_SIMPLE_PREFIX_RE = re.compile(r"^-+(?:Users|home)-[^-]+-|^-+workspace-")
+
+
+def normalize_workspace_uri(raw: str | None) -> str | None:
+    """Normalize a workspace path or ``file://`` URI into a clean path string."""
+    if not isinstance(raw, str):
+        return None
+    s = raw.strip()
+    if not s:
+        return None
+    if s.startswith("file://"):
+        s = unquote(s[len("file://"):])
+        # Windows-style file:///C:/...
+        if len(s) >= 3 and s[0] == "/" and s[2] == ":":
+            s = s[1:]
+    s = s.rstrip("/\\")
+    return s or "/"
+
+
+def project_name_from_slug(slug: str | None) -> str | None:
+    """Extract a clean human-readable project name from an encoded directory slug."""
+    if not isinstance(slug, str):
+        return None
+    s = slug.strip()
+    if not s:
+        return None
+    cleaned = _SLUG_HOME_PREFIX_RE.sub("", s)
+    if cleaned == s:
+        cleaned = _SLUG_SIMPLE_PREFIX_RE.sub("", s)
+    cleaned = cleaned.strip("-").strip()
+    if not cleaned:
+        cleaned = s.strip("-")
+    return cleaned or None
+
+
+def project_name_from_cwd(cwd: str | None) -> str | None:
+    """Extract a concise display project name from a workspace/cwd path."""
+    norm = normalize_workspace_uri(cwd)
+    if not norm:
+        return None
+    parts = [p for p in norm.replace("\\", "/").split("/") if p]
+    if not parts:
+        return norm
+    return parts[-1]
+
+
+def extract_encoded_project_slug(path: Path, harness: str) -> tuple[str | None, bool]:
+    """Extract ``(raw_slug, is_unambiguous_encoded_cwd_dir)`` from a session file's path.
+
+    Returns ``is_unambiguous_encoded_cwd_dir=True`` only when the harness guarantees the
+    directory name encodes the session's ``cwd`` (Claude ``projects/-...`` or Pi/OMP
+    ``sessions/--...--``).
+    """
+    parts = path.parts
+    low_parts = [p.lower() for p in parts]
+    if harness == "claude":
+        for i in range(len(low_parts) - 2, -1, -1):
+            if low_parts[i] == "projects" and i + 1 < len(parts) - 1:
+                slug = parts[i + 1]
+                return slug, slug.startswith("-")
+    if harness in ("pi", "omp"):
+        for i in range(len(low_parts) - 2, -1, -1):
+            if low_parts[i] == "sessions" and i + 1 < len(parts) - 1:
+                slug = parts[i + 1]
+                return slug, (slug.startswith("--") and slug.endswith("--") and len(slug) > 4)
+    return None, False
+
+
+def infer_project_hint_from_path(path: Path, harness: str) -> str:
+    """Fast metadata-only project bucket name inferred solely from path structure."""
+    slug, _ = extract_encoded_project_slug(path, harness)
+    if slug:
+        return project_name_from_slug(slug) or slug
+    if harness in ("codex", "antigravity", "opencode"):
+        return f"_{harness}"
+    parent_name = path.parent.name.strip()
+    return parent_name or f"_{harness}"
+
+
+def recompute_tool_counts(messages: list[dict[str, Any]]) -> dict[str, int]:
+    """Count tool calls across normalized messages."""
+    tcounts: Counter[str] = Counter()
+    for m in messages:
+        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
+            for tc in m["tool_calls"]:
+                fn = tc.get("function") if isinstance(tc, dict) else None
+                if isinstance(fn, dict) and fn.get("name"):
+                    tcounts[str(fn["name"])] += 1
+    return dict(tcounts)
 
 
 @dataclass
@@ -38,6 +141,8 @@ class ParsedSession:
     tools: list[dict[str, Any]] = field(default_factory=list)
     category: str = "agentic"
     timestamp: float | None = None
+    cwd: str | None = None
+    project: str | None = None
     repaired_turns: int = 0
     secrets_redacted: int = 0
     truncated_tool_results: int = 0
@@ -45,19 +150,10 @@ class ParsedSession:
     tool_counts: dict[str, int] = field(default_factory=dict)
 
     def char_count(self) -> int:
-        tot = 0
-        for m in self.messages:
-            tot += len(str(m.get("content") or ""))
-            tcs = m.get("tool_calls")
-            if isinstance(tcs, list):
-                for tc in tcs:
-                    fn = tc.get("function") if isinstance(tc, dict) else None
-                    if isinstance(fn, dict):
-                        tot += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
-        return tot
+        return sum(message_char_count(m) for m in self.messages)
 
     def estimated_tokens(self) -> int:
-        return max(1, self.char_count() // 4)
+        return estimate_messages_tokens(self.messages)
 
     def to_jsonl_record(self) -> dict[str, Any]:
         rec: dict[str, Any] = {
@@ -68,6 +164,33 @@ class ParsedSession:
         if self.tools:
             rec["tools"] = self.tools
         return rec
+
+
+def slice_parsed_session(seg: ParsedSession, max_session_tokens: int) -> tuple[list[ParsedSession], bool]:
+    """Apply early+late marathon slicing to a ``ParsedSession`` if it exceeds ``max_session_tokens``."""
+    sliced_msgs, was_sliced = slice_marathon_messages(seg.messages, max_session_tokens)
+    if not was_sliced:
+        return [seg], False
+    out: list[ParsedSession] = []
+    for idx, msgs in enumerate(sliced_msgs):
+        out.append(
+            ParsedSession(
+                source=seg.source,
+                origin_path=seg.origin_path,
+                messages=msgs,
+                tools=list(seg.tools),
+                category=seg.category,
+                timestamp=seg.timestamp,
+                cwd=seg.cwd,
+                project=seg.project,
+                repaired_turns=seg.repaired_turns if idx == 0 else 0,
+                secrets_redacted=seg.secrets_redacted if idx == 0 else 0,
+                truncated_tool_results=seg.truncated_tool_results if idx == 0 else 0,
+                omitted_images=seg.omitted_images if idx == 0 else 0,
+                tool_counts=recompute_tool_counts(msgs),
+            )
+        )
+    return out, True
 
 
 def open_text_ro(path: Path):
@@ -104,6 +227,8 @@ def finalize_segment(
     source: str,
     origin_path: str,
     timestamp: float | None,
+    cwd: str | None = None,
+    project: str | None = None,
     max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
     max_system_chars: int = DEFAULT_MAX_SYSTEM_CHARS,
     redact: bool = True,
@@ -193,13 +318,7 @@ def finalize_segment(
     if not has_asst:
         return None
 
-    tcounts: Counter[str] = Counter()
-    for m in repaired_msgs:
-        if m.get("role") == "assistant" and isinstance(m.get("tool_calls"), list):
-            for tc in m["tool_calls"]:
-                fn = tc.get("function") if isinstance(tc, dict) else None
-                if isinstance(fn, dict) and fn.get("name"):
-                    tcounts[str(fn["name"])] += 1
+    tcounts = recompute_tool_counts(repaired_msgs)
 
     norm_tools = normalize_openai_tool_schema(raw_tools)
     if redact and norm_tools:
@@ -209,6 +328,9 @@ def finalize_segment(
                 fn["description"], c_red = redact_secrets(fn["description"])
                 n_redacted += c_red
 
+    norm_cwd = normalize_workspace_uri(cwd)
+    eff_project = (project.strip() if isinstance(project, str) and project.strip() else None) or project_name_from_cwd(norm_cwd)
+
     return ParsedSession(
         source=source,
         origin_path=origin_path,
@@ -216,11 +338,13 @@ def finalize_segment(
         tools=norm_tools,
         category=category,
         timestamp=timestamp,
+        cwd=norm_cwd,
+        project=eff_project,
         repaired_turns=repaired_turns,
         secrets_redacted=n_redacted,
         truncated_tool_results=n_truncated,
         omitted_images=n_omitted_img,
-        tool_counts=dict(tcounts),
+        tool_counts=tcounts,
     )
 
 
@@ -319,7 +443,10 @@ def parse_claude_jsonl(
 
     global_system = ""
     global_tools: list[dict[str, Any]] = []
+    session_cwd: str | None = None
     for obj in rows:
+        if not session_cwd and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+            session_cwd = obj["cwd"].strip()
         if obj.get("type") == "api-request-shape":
             sh = obj.get("shape") or {}
             if isinstance(sh, dict):
@@ -327,8 +454,11 @@ def parse_claude_jsonl(
                     global_system, _ = flatten_content_blocks(sh.get("system"))
                 if not global_tools and isinstance(sh.get("tools"), list):
                     global_tools = list(sh["tools"])
-                if global_system and global_tools:
-                    break
+        if global_system and global_tools and session_cwd:
+            break
+
+    claude_slug, _ = extract_encoded_project_slug(path, "claude")
+    claude_project = project_name_from_cwd(session_cwd) or project_name_from_slug(claude_slug)
 
     segments_raw: list[list[dict[str, Any]]] = [[]]
     for obj in active:
@@ -448,6 +578,8 @@ def parse_claude_jsonl(
             source="claude",
             origin_path=str(path),
             timestamp=mtime,
+            cwd=session_cwd,
+            project=claude_project,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -537,12 +669,20 @@ def parse_claude_export_json(
                 if txt:
                     msgs.append({"role": role, "content": txt})
 
+        conv_cwd = conv.get("cwd") if isinstance(conv.get("cwd"), str) else None
+        conv_proj = (
+            conv.get("project_name")
+            if isinstance(conv.get("project_name"), str)
+            else (conv.get("project") if isinstance(conv.get("project"), str) else None)
+        )
         ps = finalize_segment(
             msgs,
             [],
             source="claude",
             origin_path=str(path),
             timestamp=mtime,
+            cwd=conv_cwd,
+            project=conv_proj,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -576,6 +716,7 @@ def parse_codex_jsonl(
     )
 
     system_parts: list[str] = []
+    session_cwd: str | None = None
     segments_msgs: list[list[dict[str, Any]]] = [[]]
     cur_asst_texts: list[str] = []
     cur_asst_calls: list[dict[str, Any]] = []
@@ -595,11 +736,18 @@ def parse_codex_jsonl(
         payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
 
         if otype == "session_meta":
+            if not session_cwd and isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+                session_cwd = payload["cwd"].strip()
             bi = payload.get("base_instructions")
             if isinstance(bi, dict) and isinstance(bi.get("text"), str) and bi["text"].strip():
                 system_parts.append(bi["text"].strip())
             elif isinstance(bi, str) and bi.strip():
                 system_parts.append(bi.strip())
+            continue
+
+        if otype == "turn_context":
+            if not session_cwd and isinstance(payload.get("cwd"), str) and payload["cwd"].strip():
+                session_cwd = payload["cwd"].strip()
             continue
 
         if otype == "compacted" or (otype == "event_msg" and payload.get("type") in ("context_compacted", "compacted")):
@@ -702,6 +850,7 @@ def parse_codex_jsonl(
             source="codex",
             origin_path=str(path),
             timestamp=mtime,
+            cwd=session_cwd,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -731,8 +880,35 @@ def parse_antigravity_jsonl(
     msgs: list[dict[str, Any]] = []
     # Queue of (call_id, tool_name) awaiting matching tool output steps
     pending_calls: list[tuple[str, str]] = []
+    session_cwd: str | None = None
+
+    def _extract_ag_workspace(obj: dict[str, Any]) -> str | None:
+        for k in ("cwd", "workspace_uri", "workspaceUri", "workspace", "workspace_path"):
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return normalize_workspace_uri(v)
+        meta = obj.get("metadata")
+        if isinstance(meta, dict):
+            for k in ("cwd", "workspace_uri", "workspaceUri", "workspace", "workspace_path"):
+                v = meta.get(k)
+                if isinstance(v, str) and v.strip():
+                    return normalize_workspace_uri(v)
+            wlist = meta.get("workspace_uris") or meta.get("workspaces")
+            if isinstance(wlist, list) and wlist and isinstance(wlist[0], str):
+                return normalize_workspace_uri(wlist[0])
+        raw_c = obj.get("content")
+        if isinstance(raw_c, str) and raw_c:
+            m_ws = _ACTIVE_WORKSPACES_RE.search(raw_c)
+            if m_ws:
+                return normalize_workspace_uri(m_ws.group(1))
+            m_uri = _WORKSPACE_URI_RE.search(raw_c)
+            if m_uri:
+                return normalize_workspace_uri("file://" + m_uri.group(1))
+        return None
 
     for row_idx, obj in enumerate(rows):
+        if session_cwd is None:
+            session_cwd = _extract_ag_workspace(obj)
         src = str(obj.get("source") or "").strip().upper()
         otype = str(obj.get("type") or "").strip().upper()
 
@@ -807,6 +983,7 @@ def parse_antigravity_jsonl(
         source="antigravity",
         origin_path=str(path),
         timestamp=mtime,
+        cwd=session_cwd,
         max_tool_chars=max_tool_chars,
         max_system_chars=max_system_chars,
         redact=redact,
@@ -867,6 +1044,14 @@ def parse_pi_omp_jsonl(
         return [], corrupt
 
     active = _resolve_pi_omp_active_branch(rows)
+
+    session_cwd: str | None = None
+    for obj in rows:
+        if obj.get("type") == "session" and isinstance(obj.get("cwd"), str) and obj["cwd"].strip():
+            session_cwd = obj["cwd"].strip()
+            break
+    pi_slug, _ = extract_encoded_project_slug(path, harness)
+    pi_project = project_name_from_cwd(session_cwd) or project_name_from_slug(pi_slug)
 
     system_text = ""
     segments_rows: list[list[dict[str, Any]]] = [[]]
@@ -980,6 +1165,8 @@ def parse_pi_omp_jsonl(
             source=harness,
             origin_path=str(path),
             timestamp=mtime,
+            cwd=session_cwd,
+            project=pi_project,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -1083,6 +1270,20 @@ def _opencode_sort_key(info: dict[str, Any], fallback_id: str) -> tuple[float, s
     return (created, str(info.get("id") or fallback_id))
 
 
+def _opencode_cwd_from_dict(obj: dict[str, Any]) -> str | None:
+    for k in ("directory", "cwd", "worktree", "projectDir", "project_dir"):
+        v = obj.get(k)
+        if isinstance(v, str) and v.strip():
+            return normalize_workspace_uri(v)
+    p = obj.get("path")
+    if isinstance(p, dict):
+        for k in ("cwd", "root", "directory"):
+            v = p.get(k)
+            if isinstance(v, str) and v.strip():
+                return normalize_workspace_uri(v)
+    return None
+
+
 def parse_opencode_storage_dir(
     storage_dir: Path,
     *,
@@ -1096,6 +1297,28 @@ def parse_opencode_storage_dir(
     if not msg_root.is_dir():
         return [], 0
 
+    # Index session metadata JSONs (storage/session/<project>/<ses_id>.json) for cwd/project
+    ses_meta_cwd: dict[str, str] = {}
+    ses_meta_proj: dict[str, str] = {}
+    ses_meta_root = storage_dir / "session"
+    if ses_meta_root.is_dir():
+        for sfile in sorted(ses_meta_root.rglob("*.json")):
+            try:
+                sobj = json.loads(sfile.read_text(encoding="utf-8", errors="replace"))
+            except Exception:
+                continue
+            if not isinstance(sobj, dict):
+                continue
+            sid = str(sobj.get("id") or sfile.stem)
+            scwd = _opencode_cwd_from_dict(sobj)
+            if scwd:
+                ses_meta_cwd[sid] = scwd
+            sproj = sobj.get("project") or sobj.get("projectID")
+            if isinstance(sproj, str) and sproj.strip():
+                ses_meta_proj[sid] = sproj.strip()
+            elif sfile.parent != ses_meta_root:
+                ses_meta_proj.setdefault(sid, sfile.parent.name)
+
     corrupt = 0
     sessions: list[ParsedSession] = []
     ses_dirs = sorted(d for d in msg_root.iterdir() if d.is_dir()) or [msg_root]
@@ -1103,6 +1326,8 @@ def parse_opencode_storage_dir(
     for sdir in ses_dirs:
         entries: list[tuple[tuple[float, str], dict[str, Any], list[dict[str, Any]]]] = []
         latest_mtime: float | None = None
+        ses_id_key = sdir.name
+        msg_cwd: str | None = None
         for mfile in sorted(sdir.glob("*.json")):
             try:
                 latest_mtime = max(latest_mtime or 0.0, mfile.stat().st_mtime)
@@ -1113,6 +1338,10 @@ def parse_opencode_storage_dir(
             if not isinstance(info, dict):
                 corrupt += 1
                 continue
+            if msg_cwd is None:
+                msg_cwd = _opencode_cwd_from_dict(info)
+            if info.get("sessionID") and ses_id_key == msg_root.name:
+                ses_id_key = str(info["sessionID"])
             mid = str(info.get("id") or mfile.stem)
             parts: list[dict[str, Any]] = []
             pdir = part_root / mid
@@ -1129,12 +1358,16 @@ def parse_opencode_storage_dir(
 
         entries.sort(key=lambda x: x[0])
         msgs = _opencode_messages_to_openai([(info, parts) for _, info, parts in entries])
+        eff_cwd = ses_meta_cwd.get(ses_id_key) or msg_cwd
+        eff_proj = project_name_from_cwd(eff_cwd) or ses_meta_proj.get(ses_id_key)
         ps = finalize_segment(
             msgs,
             [],
             source="opencode",
             origin_path=str(sdir),
             timestamp=latest_mtime,
+            cwd=eff_cwd,
+            project=eff_proj,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -1163,6 +1396,33 @@ def parse_opencode_sqlite(
         return [], 1
 
     try:
+        ses_cwd_by_id: dict[str, str] = {}
+        ses_proj_by_id: dict[str, str] = {}
+        try:
+            for srow in conn.execute("SELECT * FROM session"):
+                srd = dict(srow)
+                sid_k = str(srd.get("id") or "")
+                if not sid_k:
+                    continue
+                scwd = _opencode_cwd_from_dict(srd)
+                sdata: dict[str, Any] = {}
+                if isinstance(srd.get("data"), str):
+                    try:
+                        parsed_sd = json.loads(srd["data"])
+                        if isinstance(parsed_sd, dict):
+                            sdata = parsed_sd
+                    except json.JSONDecodeError:
+                        pass
+                if not scwd and sdata:
+                    scwd = _opencode_cwd_from_dict(sdata)
+                if scwd:
+                    ses_cwd_by_id[sid_k] = scwd
+                sproj = sdata.get("project") or sdata.get("projectID") or srd.get("project_id")
+                if isinstance(sproj, str) and sproj.strip():
+                    ses_proj_by_id[sid_k] = sproj.strip()
+        except Exception:
+            pass
+
         msg_cols = {str(r["name"]).lower() for r in conn.execute("PRAGMA table_info(message)").fetchall()}
         part_cols = {str(r["name"]).lower() for r in conn.execute("PRAGMA table_info(part)").fetchall()}
 
@@ -1206,12 +1466,21 @@ def parse_opencode_sqlite(
         for sid in sorted(msgs_by_ses.keys()):
             entries = sorted(msgs_by_ses[sid], key=lambda x: x[0])
             msgs = _opencode_messages_to_openai([(info, parts) for _, info, parts in entries])
+            eff_cwd = ses_cwd_by_id.get(sid)
+            if not eff_cwd:
+                for _, info, _ in entries:
+                    eff_cwd = _opencode_cwd_from_dict(info)
+                    if eff_cwd:
+                        break
+            eff_proj = project_name_from_cwd(eff_cwd) or ses_proj_by_id.get(sid)
             ps = finalize_segment(
                 msgs,
                 [],
                 source="opencode",
                 origin_path=f"{db_path}#{sid}",
                 timestamp=mtime,
+                cwd=eff_cwd,
+                project=eff_proj,
                 max_tool_chars=max_tool_chars,
                 max_system_chars=max_system_chars,
                 redact=redact,
@@ -1260,12 +1529,19 @@ def parse_opencode_json_or_jsonl(
             parts = item.get("parts") if isinstance(item.get("parts"), list) else []
             entries.append((info, parts))
         msgs = _opencode_messages_to_openai(entries)
+        rec_info = rec.get("info") if isinstance(rec.get("info"), dict) else {}
+        eff_cwd = _opencode_cwd_from_dict(rec_info) or _opencode_cwd_from_dict(rec)
+        eff_proj = project_name_from_cwd(eff_cwd) or (
+            str(rec_info.get("project") or rec_info.get("projectID") or "").strip() or None
+        )
         ps = finalize_segment(
             msgs,
             [],
             source="opencode",
             origin_path=str(path),
             timestamp=mtime,
+            cwd=eff_cwd,
+            project=eff_proj,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,
@@ -1326,12 +1602,18 @@ def parse_generic_chat_jsonl(
             continue
         raw_tools = obj.get("tools") if isinstance(obj.get("tools"), list) else []
         cat = str(obj.get("category") or "agentic").strip() or "agentic"
+        obj_cwd = obj.get("cwd") if isinstance(obj.get("cwd"), str) else (
+            obj.get("workspace") if isinstance(obj.get("workspace"), str) else None
+        )
+        obj_proj = obj.get("project") if isinstance(obj.get("project"), str) else None
         ps = finalize_segment(
             raw_msgs,
             raw_tools,
             source="generic",
             origin_path=str(path),
             timestamp=mtime,
+            cwd=obj_cwd,
+            project=obj_proj,
             max_tool_chars=max_tool_chars,
             max_system_chars=max_system_chars,
             redact=redact,

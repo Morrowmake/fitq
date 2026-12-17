@@ -11,9 +11,46 @@ from typing import Any
 REDACTED_TOKEN = "[REDACTED_SECRET]"
 IMAGE_OMITTED_TOKEN = "[image omitted]"
 BINARY_OMITTED_TOKEN = "[binary omitted]"
+LATE_SLICE_USER_BRIDGE = "[Earlier conversation context omitted]"
 
 DEFAULT_MAX_TOOL_CHARS = 8192
 DEFAULT_MAX_SYSTEM_CHARS = 4096
+DEFAULT_MAX_TOKENS = 2_000_000
+DEFAULT_MAX_SESSION_TOKENS = 16_384
+DEFAULT_MIN_SESSION_TOKENS = 200
+
+_TOKEN_COUNT_RE = re.compile(r"^\s*([0-9][0-9_,]*(?:\.[0-9]+)?)\s*([kmgb]|ki|mi|gi)?\s*$", re.IGNORECASE)
+_TOKEN_SUFFIX_MULT: dict[str, int] = {
+    "": 1,
+    "k": 1_000,
+    "m": 1_000_000,
+    "g": 1_000_000_000,
+    "b": 1_000_000_000,
+    "ki": 1024,
+    "mi": 1024 * 1024,
+    "gi": 1024 * 1024 * 1024,
+}
+
+
+def parse_token_count(raw: str | int, *, flag_name: str = "token count") -> int:
+    """Parse integer or human-suffixed token counts (e.g. ``2M``, ``500K``, ``16K``, ``16_384``, ``0``)."""
+    if isinstance(raw, bool):
+        raise ValueError(f"{flag_name} must be a non-negative integer or size string (e.g. 2M, 500K, 0)")
+    if isinstance(raw, int):
+        if raw < 0:
+            raise ValueError(f"{flag_name} must be >= 0, got {raw}")
+        return raw
+    s = str(raw).strip()
+    m = _TOKEN_COUNT_RE.match(s)
+    if not m:
+        raise ValueError(f"invalid {flag_name} {raw!r} (expected non-negative number with optional K/M/G suffix, or 0)")
+    num_s = m.group(1).replace("_", "").replace(",", "")
+    suffix = (m.group(2) or "").lower()
+    mult = _TOKEN_SUFFIX_MULT[suffix]
+    val_f = float(num_s) * mult
+    if val_f < 0:
+        raise ValueError(f"{flag_name} must be >= 0, got {raw!r}")
+    return int(round(val_f))
 
 # ---------------------------------------------------------------------------
 # Secret Redaction Patterns (preserving valid JSON when run over parsed values)
@@ -484,9 +521,15 @@ def repair_tool_turn_sequence(messages: list[dict[str, Any]]) -> tuple[list[dict
                     })
             if not ac and not tcs_clean:
                 continue
-            # Merge consecutive plain assistant messages without tool calls
-            if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls") and not tcs_clean:
-                out[-1]["content"] = f"{out[-1]['content']}\n\n{ac}".strip()
+            # Merge consecutive assistant messages when previous assistant has no tool_calls
+            if out and out[-1].get("role") == "assistant" and not out[-1].get("tool_calls"):
+                merged_txt = "\n\n".join(p for p in (str(out[-1].get("content") or "").strip(), ac) if p)
+                out[-1]["content"] = merged_txt
+                if tcs_clean:
+                    out[-1]["tool_calls"] = tcs_clean
+                    pending_asst_idx = len(out) - 1
+                    pending_ids = [tc["id"] for tc in tcs_clean]
+                    pending_tools_by_id = {}
                 continue
             entry: dict[str, Any] = {"role": "assistant", "content": ac}
             if tcs_clean:
@@ -503,3 +546,195 @@ def repair_tool_turn_sequence(messages: list[dict[str, Any]]) -> tuple[list[dict
         out.insert(0, {"role": "system", "content": "\n\n".join(sys_parts)})
 
     return out, repaired
+
+
+# ---------------------------------------------------------------------------
+# Token Estimation & Early+Late Marathon Slicing
+# ---------------------------------------------------------------------------
+def message_char_count(msg: dict[str, Any]) -> int:
+    """Estimate character length of a single normalized chat message (including tool calls)."""
+    tot = len(str(msg.get("content") or ""))
+    tcs = msg.get("tool_calls")
+    if isinstance(tcs, list):
+        for tc in tcs:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if isinstance(fn, dict):
+                tot += len(str(fn.get("name") or "")) + len(str(fn.get("arguments") or ""))
+    return tot
+
+
+def estimate_messages_tokens(messages: list[dict[str, Any]]) -> int:
+    """Fast character-based token estimate (~4 chars/token) for normalized chat messages."""
+    if not messages:
+        return 0
+    return max(1, sum(message_char_count(m) for m in messages) // 4)
+
+
+def partition_atomic_turn_groups(
+    messages: list[dict[str, Any]],
+) -> tuple[dict[str, Any] | None, list[list[dict[str, Any]]]]:
+    """Split a repaired conversation into ``(optional_system_msg, atomic_turn_groups)``.
+
+    An atomic turn group never separates an assistant ``tool_calls`` message from its
+    matching immediately-following ``role: "tool"`` result messages.
+    """
+    sys_msg: dict[str, Any] | None = None
+    idx = 0
+    if messages and messages[0].get("role") == "system":
+        sys_msg = dict(messages[0])
+        idx = 1
+
+    groups: list[list[dict[str, Any]]] = []
+    n = len(messages)
+    while idx < n:
+        m = messages[idx]
+        role = str(m.get("role") or "").strip().lower()
+        if role == "tool":
+            # Defensive skip: repaired messages have no stray leading tool rows
+            idx += 1
+            continue
+        if role == "assistant" and m.get("tool_calls"):
+            grp = [dict(m)]
+            j = idx + 1
+            while j < n and str(messages[j].get("role") or "").strip().lower() == "tool":
+                grp.append(dict(messages[j]))
+                j += 1
+            groups.append(grp)
+            idx = j
+            continue
+        groups.append([dict(m)])
+        idx += 1
+    return sys_msg, groups
+
+
+def _group_has_assistant(group: list[dict[str, Any]]) -> bool:
+    return any(str(m.get("role") or "") == "assistant" for m in group)
+
+
+def _flatten_groups(
+    sys_msg: dict[str, Any] | None,
+    groups: list[list[dict[str, Any]]],
+    *,
+    ensure_user_start: bool = True,
+) -> list[dict[str, Any]]:
+    body: list[dict[str, Any]] = []
+    for g in groups:
+        for m in g:
+            body.append(dict(m))
+    if not body:
+        return []
+    if ensure_user_start and body[0].get("role") != "user":
+        body.insert(0, {"role": "user", "content": LATE_SLICE_USER_BRIDGE})
+    if sys_msg is not None:
+        body.insert(0, dict(sys_msg))
+    repaired, _ = repair_tool_turn_sequence(body)
+    return repaired
+
+
+def slice_marathon_messages(
+    messages: list[dict[str, Any]],
+    max_session_tokens: int,
+) -> tuple[list[list[dict[str, Any]]], bool]:
+    """Slice an oversized marathon session into clean early+late windows without breaking tool pairs.
+
+    When ``max_session_tokens <= 0`` or the session already fits within ``max_session_tokens``,
+    returns ``([messages], False)``. Otherwise emits up to two self-contained windows
+    (each targeting ``~max_session_tokens // 2`` tokens):
+      - **Early slice:** optional ``system`` + earliest complete atomic turn groups.
+      - **Late slice:** optional ``system`` + latest complete atomic turn groups starting cleanly
+        on a ``user`` turn (or with a clean ``[Earlier conversation context omitted]`` user bridge
+        when the tail consists solely of autonomous assistant+tool loops).
+    """
+    if max_session_tokens <= 0 or estimate_messages_tokens(messages) <= max_session_tokens:
+        return [messages], False
+
+    sys_msg, groups = partition_atomic_turn_groups(messages)
+    if not groups:
+        return [messages], False
+
+    group_toks = [max(1, sum(message_char_count(m) for m in g) // 4) for g in groups]
+    half_cap = max(1, max_session_tokens // 2)
+    sys_tok = estimate_messages_tokens([sys_msg]) if sys_msg is not None else 0
+    eff_sys = sys_msg if (sys_msg is not None and sys_tok < half_cap) else None
+    avail = max(1, half_cap - (sys_tok if eff_sys is not None else 0))
+
+    # --- 1. Early slice: greedy forward on atomic turn groups up to ~half_cap ---
+    early_end = 0
+    used = 0
+    has_asst = False
+    while early_end < len(groups):
+        gt = group_toks[early_end]
+        if early_end > 0 and has_asst and (used + gt) > avail:
+            break
+        used += gt
+        if _group_has_assistant(groups[early_end]):
+            has_asst = True
+        early_end += 1
+        # Stop right after capturing the first assistant group if it already exceeded avail
+        if has_asst and used >= avail:
+            break
+
+    # Drop any trailing bare user turn from the early slice if we already have an assistant turn
+    while early_end > 1 and groups[early_end - 1][0].get("role") == "user":
+        if any(_group_has_assistant(g) for g in groups[: early_end - 1]):
+            early_end -= 1
+        else:
+            break
+
+    early_groups = groups[:early_end]
+
+    # --- 2. Late slice: greedy backward from the tail, disjoint from early slice ---
+    tail_end = len(groups)
+    while tail_end > early_end and groups[tail_end - 1][0].get("role") == "user":
+        tail_end -= 1
+
+    late_groups: list[list[dict[str, Any]]] = []
+    if tail_end > early_end and any(_group_has_assistant(g) for g in groups[early_end:tail_end]):
+        late_start = tail_end
+        used_late = 0
+        has_late_asst = False
+        while late_start > early_end:
+            gt = group_toks[late_start - 1]
+            if late_start < tail_end and has_late_asst and (used_late + gt) > avail:
+                break
+            late_start -= 1
+            used_late += gt
+            if _group_has_assistant(groups[late_start]):
+                has_late_asst = True
+            if has_late_asst and used_late >= avail:
+                break
+
+        # Prefer starting cleanly on a real user turn without discarding most of the late window
+        if groups[late_start][0].get("role") != "user":
+            if (
+                late_start > early_end
+                and groups[late_start - 1][0].get("role") == "user"
+                and (used_late + group_toks[late_start - 1]) <= int(avail * 1.25)
+            ):
+                late_start -= 1
+                used_late += group_toks[late_start]
+            else:
+                first_user_rel: int | None = None
+                for rel_i in range(late_start, tail_end):
+                    if groups[rel_i][0].get("role") == "user":
+                        first_user_rel = rel_i
+                        break
+                if first_user_rel is not None and any(_group_has_assistant(g) for g in groups[first_user_rel:tail_end]):
+                    kept_toks = sum(group_toks[first_user_rel:tail_end])
+                    if kept_toks >= int(used_late * 0.45):
+                        late_start = first_user_rel
+
+        late_groups = groups[late_start:tail_end]
+
+    slices: list[list[dict[str, Any]]] = []
+    early_msgs = _flatten_groups(eff_sys, early_groups, ensure_user_start=True)
+    if any(m.get("role") == "assistant" for m in early_msgs):
+        slices.append(early_msgs)
+    if late_groups:
+        late_msgs = _flatten_groups(eff_sys, late_groups, ensure_user_start=True)
+        if any(m.get("role") == "assistant" for m in late_msgs):
+            slices.append(late_msgs)
+
+    if not slices:
+        return [messages], False
+    return slices, True
