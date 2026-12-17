@@ -1132,7 +1132,8 @@ def main(argv=None):
                                                shared_down_hout=shared_dn_hout,
                                                prior_etap=prior_etap,
                                                prior_etap_sig=(sig if prior_etap is not None else None),
-                                               prior_etap_apps=prior_etap_apps)
+                                               prior_etap_apps=prior_etap_apps,
+                                               hall_path=((capd / f"L{l:03d}.hall.pt") if a.expert_workers else None))
                 except Pending:
                     if not had:
                         ctx.signs_done.discard(k_gu)   # its sign record goes with the layer when it is assembled
@@ -1357,7 +1358,7 @@ def main(argv=None):
         streams=streams, emb_q=emb_q, up_on=up_on, t0=T0, log=log, worker_active=worker_active,
         comp_input=comp_input, comp_advance_rows=comp_advance_rows,
         apply_layer_dense_records=_apply_layer_dense_records, upstream_report=upstream_report,
-        resolve_cover_stop_at=resolve_moe_cover_stop_at,
+        resolve_cover_stop_at=resolve_moe_cover_stop_at, need_mtp_stream=need_mtp_stream,
     )
     shards = cap_coord.enabled
     shard_root = cap_coord.shard_root
@@ -1553,7 +1554,7 @@ def main(argv=None):
             fuse_up = bool(up_on and hooks is not None and not (work / "layers" / f"L{l:03d}.pt").exists())
             utap = {}
 
-            def run(st: Stream, bs: int, with_up: bool = False):
+            def run(st: Stream, bs: int, with_up: bool = False, stop_on_recd_done: bool = False):
                 # host I/O beside the card's work (fitq.convert.runtime.streamio): the input rows read and copied to the card one
                 # batch ahead, the output rows copied back and written by a thread; the same rows in the same order
                 with stream_writer(st, 1 - par, bs, dev) as out, contextlib.ExitStack() as rd:
@@ -1568,6 +1569,8 @@ def main(argv=None):
                         else None
                     )
                     for i in range(0, st.N, bs):
+                        if stop_on_recd_done and recd is not None and recd.stop_at is not None and int(recd.counts.min()) >= recd.stop_at:
+                            break
                         rows = slice(i, min(st.N, i + bs))
                         vm_b = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
                         x, hx = (next(it)[2:] if it is not None else (arch.embed(st.ids[rows]), None))
@@ -1640,7 +1643,7 @@ def main(argv=None):
                                 n_base, ntok_base = recd.counts.clone(), recd.ntok
                                 recd.stop_at = resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, ex.gate_up_proj.shape[2])
                             _ps = prof.start("capture.pool")
-                            run(streams["pool"], a.calib_bs)
+                            run(streams["pool"], a.calib_bs, stop_on_recd_done=(not looped and l == last and not need_mtp_stream))
                             prof.stop(_ps)
                             if recd is not None:
                                 key_cov = f"{l}.a{ai}" if looped else str(l)

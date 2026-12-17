@@ -514,6 +514,7 @@ def write_and_cleanup_layer_commit(
     if not round_from:
         (capd / f"{name}.calls.pt").unlink(missing_ok=True)
         (capd / f"{name}.etap.json").unlink(missing_ok=True)
+        (capd / f"{name}.hall.pt").unlink(missing_ok=True)
         drop_spill_fn(capd, name)
         (capd / f"{name}.dense.pt").unlink(missing_ok=True)
         shutil.rmtree(capd / f"{name}.dshards", ignore_errors=True)

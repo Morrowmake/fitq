@@ -96,7 +96,7 @@ def slices(n: int, bs: int, k: int) -> list:
 
 def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, stats: bool, inputs: bool,
               spill: bool, stop_at: int | None, sig: str, *, up: bool = False, app: int | None = None,
-              epoch: int = 0, n_long: int = 0, long_bs: int = 1) -> dict:
+              epoch: int = 0, n_long: int = 0, long_bs: int = 1, last_pool_layer: bool = False) -> dict:
     plan = {"format": FORMAT, "layer": l, "parity": parity, "k": k, "calib_bs": bs, "base": slices(n_base, bs, k),
             "pool": slices(n_pool, bs, k), "stats": stats, "inputs": inputs, "spill": spill, "stop_at": stop_at,
             "sig": sig, "epoch": int(epoch)}
@@ -108,6 +108,8 @@ def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, st
         plan["up"] = True
     if app is not None:
         plan["app"] = int(app)
+    if last_pool_layer:
+        plan["last_pool_layer"] = True
     return plan
 
 
@@ -428,6 +430,83 @@ def part_path(d: Path, j: int) -> Path:
     return Path(d) / f"s{j:03d}.pt"
 
 
+def base_counts_path(d: Path, j: int) -> Path:
+    return Path(d) / f"s{j:03d}.base_counts.pt"
+
+
+def pool_counts_path(d: Path, j: int) -> Path:
+    return Path(d) / f"s{j:03d}.pool_counts.pt"
+
+
+def save_slice_counts(path: Path, counts: torch.Tensor, *, early_stopped: bool = False) -> None:
+    """Atomically publish a slice's per-expert routed token counts (tiny ~2 KiB file) for cross-slice early-stop."""
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+        torch.save({"counts": counts.detach().to(device="cpu", dtype=torch.long), "early_stopped": bool(early_stopped)}, tmp)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def cross_slice_pool_met(
+    d: Path,
+    k: int,
+    j: int,
+    own_base_counts: torch.Tensor,
+    own_pool_counts: torch.Tensor,
+    stop_at: int | None,
+    *,
+    cache: dict,
+) -> bool:
+    """True iff verified cross-slice lower-bound counts guarantee the serial recorder already met ``stop_at``.
+
+    Serial order is all base+long calls (slices ``0..k-1``) followed by pool calls of slice ``0, 1, ..., j``.
+    Therefore ``sum_{p in 0..k-1} base[p] + sum_{p < j} pool_recorded[p] + own_pool_counts`` is a strict
+    mathematical lower bound on the serial counts before slice ``j``'s next pool call, and if any earlier
+    slice ``p < j`` already proved ``early_stopped=True``, the serial rule is guaranteed met for all later calls.
+    """
+    if stop_at is None:
+        return True
+    base_map: dict[int, torch.Tensor] = cache.setdefault("base", {})
+    pool_map: dict[int, tuple[torch.Tensor, bool]] = cache.setdefault("pool", {})
+    base_map[j] = own_base_counts
+    for p in range(k):
+        if p in base_map:
+            continue
+        bp = base_counts_path(d, p)
+        if bp.is_file():
+            try:
+                obj = torch.load(bp, map_location="cpu", weights_only=False)
+                if isinstance(obj, dict) and isinstance(obj.get("counts"), torch.Tensor):
+                    base_map[p] = obj["counts"].to(dtype=torch.long)
+            except Exception:
+                pass
+    for p in range(j):
+        if p in pool_map:
+            if pool_map[p][1]:
+                return True
+            continue
+        pp = pool_counts_path(d, p)
+        if pp.is_file():
+            try:
+                obj = torch.load(pp, map_location="cpu", weights_only=False)
+                if isinstance(obj, dict) and isinstance(obj.get("counts"), torch.Tensor):
+                    es = bool(obj.get("early_stopped", False))
+                    pool_map[p] = (obj["counts"].to(dtype=torch.long), es)
+                    if es:
+                        return True
+            except Exception:
+                pass
+    lb = own_pool_counts.clone()
+    for t in base_map.values():
+        lb += t
+    for p in range(j):
+        if p in pool_map:
+            lb += pool_map[p][0]
+    return int(lb.min()) >= int(stop_at)
+
+
 def read_plan(d: Path) -> dict | None:
     try:
         return json.loads((Path(d) / "plan.json").read_text())
@@ -537,7 +616,7 @@ class CallLog:
     def before(self) -> None:
         r = self.recd
         if r is not None:
-            self.takes = r.stop_at is None or int(r.counts.min()) < r.stop_at
+            self.takes = bool(r.on) and (r.stop_at is None or int(r.counts.min()) < r.stop_at)
             self.c0, self.n0 = len(r.per_call), r.ntok
 
     def after(self, part: str) -> None:

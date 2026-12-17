@@ -465,13 +465,11 @@ def calls_on(calls, dev):
             torch.cuda.current_stream(dev).synchronize()
             return out, None, None
         cur, cs = torch.cuda.current_stream(dev), _copy_stream(dev)
-        out = [None if t is None else torch.empty_like(t, device=dev) for t in c]   # t.to(dev)'s layout
-        cs.wait_stream(cur)
         with torch.cuda.stream(cs):
+            out = [None if t is None else torch.empty_like(t, device=dev) for t in c]   # allocated on cs: no wait on cur
             for o, t in zip(out, c):
                 if o is not None:
                     o.copy_(t, non_blocking=True)
-                    o.record_stream(cs)
         ev = torch.cuda.Event()
         ev.record(cs)
         return tuple(out), ev, slot
@@ -484,7 +482,11 @@ def calls_on(calls, dev):
             nxt = h2d()
             c, ev, slot = cur
             if ev is not None:
-                torch.cuda.current_stream(dev).wait_event(ev)
+                cur_s = torch.cuda.current_stream(dev)
+                cur_s.wait_event(ev)
+                for t in c:
+                    if t is not None:
+                        t.record_stream(cur_s)
                 if slot is not None:
                     ev.synchronize()
                     free_slots.put(slot)

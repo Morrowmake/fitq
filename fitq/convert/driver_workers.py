@@ -658,6 +658,7 @@ class CaptureShardCoordinator:
         streams: dict, emb_q: dict, up_on: bool, t0: float, log: Callable[[str], None],
         worker_active: Callable[[], None], comp_input: Callable, comp_advance_rows: Callable,
         apply_layer_dense_records: Callable, upstream_report: Callable, resolve_cover_stop_at: Callable,
+        need_mtp_stream: bool = True,
     ):
         self.a, self.arch, self.dev = a, arch, dev
         self.work, self.capd, self.sig, self.todo = work, capd, sig, todo
@@ -666,6 +667,7 @@ class CaptureShardCoordinator:
         self.comp_input, self.comp_advance_rows = comp_input, comp_advance_rows
         self.apply_layer_dense_records, self.upstream_report = apply_layer_dense_records, upstream_report
         self.resolve_cover_stop_at = resolve_cover_stop_at
+        self.need_mtp_stream = bool(need_mtp_stream)
         self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
 
@@ -735,6 +737,9 @@ class CaptureShardCoordinator:
         slice_ids = [self.streams[nm].ids[plan[nm][j][0]:plan[nm][j][1]]
                      for nm in stream_order if nm in self.streams and plan[nm][j][0] < plan[nm][j][1]]
         try:
+            base_counts_j: torch.Tensor | None = None
+            xslice_cache: dict = {}
+            pool_early_stopped = False
             with self.arch.ple_cache([l], *slice_ids):
                 for name in stream_order:
                     r0, r1 = plan[name][j]
@@ -747,8 +752,16 @@ class CaptureShardCoordinator:
                         if hooks is not None:
                             hooks.remove()
                         if recd is not None:
+                            base_counts_j = recd.counts.clone()
+                            capshard.save_slice_counts(capshard.base_counts_path(d, j), base_counts_j)
                             recd.stop_at = plan["stop_at"]
                     if r0 == r1:
+                        if name == "pool" and recd is not None and base_counts_j is not None:
+                            capshard.save_slice_counts(
+                                capshard.pool_counts_path(d, j),
+                                torch.zeros_like(base_counts_j),
+                                early_stopped=False,
+                            )
                         continue
                     st_s = self.streams[name]
                     bs_s = int(plan["long_bs"]) if name == "long" else bs
@@ -762,6 +775,17 @@ class CaptureShardCoordinator:
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
                         for i in range(r0, r1, bs_s):
+                            if name == "pool" and recd is not None and recd.on and base_counts_j is not None:
+                                own_pool = recd.counts - base_counts_j
+                                if capshard.cross_slice_pool_met(
+                                    d, int(plan["k"]), j, base_counts_j, own_pool, plan["stop_at"], cache=xslice_cache
+                                ):
+                                    recd.on = False
+                                    pool_early_stopped = True
+                                    if plan.get("last_pool_layer"):
+                                        break
+                            elif name == "pool" and pool_early_stopped and plan.get("last_pool_layer"):
+                                break
                             rows = slice(i, min(r1, i + bs_s))
                             vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
                             x, hx = (next(it)[2:] if it is not None else (self.arch.embed(st_s.ids[rows]), None))
@@ -796,6 +820,12 @@ class CaptureShardCoordinator:
                                         recd.on = True
                             clog.after(clog_part)
                             out.put(i, y)
+                    if name == "pool" and recd is not None and base_counts_j is not None:
+                        capshard.save_slice_counts(
+                            capshard.pool_counts_path(d, j),
+                            recd.counts - base_counts_j,
+                            early_stopped=pool_early_stopped,
+                        )
         finally:
             if "t" in utap:
                 utap["t"].remove()
@@ -863,12 +893,13 @@ class CaptureShardCoordinator:
         long_bs = (
             1 if int(long_st.ids.shape[1]) >= 8192 else max(1, min(self.a.calib_bs, 8192 // max(1, int(long_st.ids.shape[1]))))
         ) if long_st is not None else 1
+        last_pool_l = bool(app is None and self.todo and l == max(self.todo) and not self.need_mtp_stream)
         for attempt in range(2):
             plan = capshard.make_plan(l, par, self.a.capture_shards, self.a.calib_bs, self.streams["base"].N,
                                       self.streams["pool"].N if "pool" in self.streams else 0, l in self.todo,
                                       l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
                                       self.sig, up=want_up, app=app, epoch=attempt,
-                                      n_long=n_long, long_bs=long_bs)
+                                      n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l)
             kept = capshard.open_plan(d, plan)
             if self.a.record_to and l in self.todo:
                 self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
@@ -876,6 +907,7 @@ class CaptureShardCoordinator:
             if done0:
                 self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
             corrupt_err = None
+            wait_sleep = 0.02
             while not all(capshard.part_path(d, j).exists() for j in range(plan["k"])):
                 if capshard.read_accum_state(d) == capshard.AccumState.CORRUPT:
                     corrupt_err = "lock-verified dirty matrix accumulator"
@@ -883,6 +915,7 @@ class CaptureShardCoordinator:
                 try:
                     if self._take_shard_slice(d, plan["k"], capshard.part_path,
                                               lambda j: self.capture_slice(l, layer, ex, plan, j, "lead"), plan=plan):
+                        wait_sleep = 0.02
                         continue
                 except capshard.AccumCorruptError as e:
                     corrupt_err = str(e)
@@ -893,7 +926,8 @@ class CaptureShardCoordinator:
                     self._active_accum_dirs.discard(d)
                     self.log("budget: stopping while waiting for capture slices (rerun to resume)")
                     sys.exit(3)
-                time.sleep(0.5)
+                time.sleep(wait_sleep)
+                wait_sleep = min(0.10, wait_sleep * 1.5)
             if corrupt_err is not None:
                 if attempt == 0:
                     self.log(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); resetting layer capture cleanly")
@@ -987,14 +1021,17 @@ class CaptureShardCoordinator:
                                         self.streams["comp"].N, l in self.todo, self.sig)
         cd = capshard.comp_dir(self.shard_root, l)
         capshard.open_plan(cd, cplan)
+        wait_sleep = 0.02
         while not all(capshard.comp_done_path(cd, j).exists() for j in range(cplan["k"])):
             if self._take_shard_slice(cd, cplan["k"], capshard.comp_done_path,
                                       lambda j: self.comp_advance_slice(l, layer, cplan, j, "lead"), plan=cplan):
+                wait_sleep = 0.02
                 continue
             if self.a.budget_min and (time.time() - self.t0) / 60 > self.a.budget_min:
                 self.log("budget: stopping while waiting for comp_advance slices (rerun to resume)")
                 sys.exit(3)
-            time.sleep(0.5)
+            time.sleep(wait_sleep)
+            wait_sleep = min(0.10, wait_sleep * 1.5)
         self.log(f"layer {l}: comp_advance in {self.a.capture_shards} slices in {time.time() - t0:.1f}s")
 
     def has_open_capture(self) -> bool:
@@ -1221,11 +1258,13 @@ class WorkerCoordinator:
                         prior_etap = Path(em["etap_dir"])
                         prior_etap_apps = list(em["apps"])
                     self.log(f"{who}: {name}, {len(open_)} open expert chunks")
+                    hall_p = (self.capd / f"{name}.hall.pt") if (l >= 0 and not self.a.record_to) else None
                     with self.clock.phase("rounding"):
                         round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
                                       chunks=store, shared_down_hout=shared_dn_hout,
                                       prior_etap=prior_etap, prior_etap_sig=(self.sig if prior_etap is not None else None),
-                                      prior_etap_apps=prior_etap_apps, should_yield=should_yield)
+                                      prior_etap_apps=prior_etap_apps, should_yield=should_yield,
+                                      hall_path=hall_p, n_workers_hint=max(1, int(self.a.capture_shards)))
                     del exb, calls, shared_dn_hout
                     did = True
         finally:
@@ -1321,9 +1360,15 @@ class WorkerCoordinator:
                 pend = [n for n in pend if (n == "MTP" or int(n[1:]) in self.todo)
                         and not (self.work / "layers" / f"{n}.pt").exists()]
                 did = False
+                cap_yield = self.cap_coord.has_open_capture if self.cap_coord.enabled else None
                 for name in pend:
-                    did = self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer) or did
-                    did = self.work_layer(name) or did
+                    if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
+                        did = True
+                        break
+                    if self.work_layer(name, should_yield=cap_yield):
+                        did = True
+                        if cap_yield is not None and cap_yield():
+                            break
                 if did:
                     idle0 = None
                     idle_sleep = 0.02

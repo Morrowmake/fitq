@@ -90,6 +90,11 @@ class HessianHooks:
         self._call_tok_2d: int = 0
         self._seen: list[tuple[torch.Tensor, str]] = []   # this call's inputs (held alive) and their leaders
         self._call: dict[str, str] = {}
+        self._psd_checked: set[str] = set()
+        self._force_fp64: set[str] = set()
+        self._vm_cache_id: int | None = None
+        self._vm_act_n: int = 0
+        self._vm_dev_cache: dict[tuple, torch.Tensor] = {}
         # --position-weights (fitq.convert.posw): sqrt of the per-token weights of the current call, flattened in the input's
         # row order [batch * seq]; None = unweighted (the decided recipe, unchanged arithmetic)
         self.w: torch.Tensor | None = None
@@ -100,6 +105,17 @@ class HessianHooks:
 
     def _resolve_valid_mask(self, x: torch.Tensor, X: torch.Tensor, name: str) -> torch.Tensor | None:
         return _resolve_projection_valid_mask(self.valid_mask, x, X, caller="HessianHooks", name=name)
+
+    def _valid_mask_active_count(self) -> int:
+        vm = self.valid_mask
+        if vm is None:
+            return 0
+        vid = id(vm)
+        if self._vm_cache_id != vid:
+            self._vm_cache_id = vid
+            self._vm_act_n = int(vm.reshape(-1).bool().sum().item())
+            self._vm_dev_cache.clear()
+        return self._vm_act_n
 
     def _set(self, name: str, lead: str):
         if name in self._call or (name in self.leader and self.leader[name] != lead):
@@ -114,7 +130,7 @@ class HessianHooks:
                 return
             x = inp[0]
             if self.valid_mask is not None:
-                n_act = int(self.valid_mask.reshape(-1).bool().sum().item())
+                n_act = self._valid_mask_active_count()
                 if x.dim() >= 3:
                     self._call_tok_3d = max(self._call_tok_3d, n_act)
                 elif x.dim() == 2:
@@ -140,7 +156,11 @@ class HessianHooks:
                                        f"weights (a linear whose input is not rows of tokens)")
                 w = w.repeat_interleave(k)
             if vm is not None:
-                vm_dev = vm.to(X.device)
+                vm_key = (id(self.valid_mask), int(X.shape[0]), X.device)
+                vm_dev = self._vm_dev_cache.get(vm_key)
+                if vm_dev is None:
+                    vm_dev = vm.to(X.device)
+                    self._vm_dev_cache[vm_key] = vm_dev
                 X = X[vm_dev]
                 if w is not None:
                     w = w[vm.to(w.device)]
@@ -153,7 +173,15 @@ class HessianHooks:
                 X = X.float() * w.to(X.device, torch.float32)[:, None]
             from fitq.convert.syrk import syrk_gram
 
-            h = syrk_gram(X)
+            if name in self._force_fp64:
+                h = syrk_gram(X, psd_tol=None, out_dtype=torch.float64)
+            elif name in self._psd_checked:
+                h = syrk_gram(X, psd_tol=None)
+            else:
+                h = syrk_gram(X)
+                self._psd_checked.add(name)
+                if h.dtype == torch.float64 and X.dtype != torch.float64:
+                    self._force_fp64.add(name)
             if name not in self.H:
                 acc_dev = (
                     torch.device("cpu")
@@ -179,6 +207,8 @@ class HessianHooks:
         self._call_tok_2d = 0
         self._seen = []
         self._call = {}
+        self._vm_cache_id = None
+        self._vm_dev_cache.clear()
 
     def total_tokens(self) -> int:
         return self.n_tok + (self._call_tok_3d if self._call_tok_3d > 0 else self._call_tok_2d)
@@ -187,6 +217,8 @@ class HessianHooks:
         for h in self.handles:
             h.remove()
         self._seen = []          # the last call's held inputs
+        self._vm_cache_id = None
+        self._vm_dev_cache.clear()
 
     def result(self) -> dict:
         from fitq.convert.syrk import is_gram_psd
@@ -729,6 +761,11 @@ class ExpertTap:
         self._offloaded = (ex.gate_up_proj.device != dev)
         self._gu_sub: torch.Tensor | None = None
         self._gu_chunk = max(1, E)
+        from fitq.convert.expert_tap_fast import BufferedGramAccum, can_batch_down_input
+
+        self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
+        self._r_buf = BufferedGramAccum(E, D) if (dev.type == "cuda" and E > 0 and D >= 512) else None
+        self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
         if self._offloaded and E > 0:
             single_gu_b = int(ex.gate_up_proj[0].numel()) * int(ex.gate_up_proj.element_size())
             chunk_budget = min(2 << 30, int(getattr(ex, "_offload_chunk_budget_bytes", 4 << 30)))
@@ -781,6 +818,61 @@ class ExpertTap:
             self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
         return tok_all, w_all, counts, offs
 
+    def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None):
+        """Process experts ``j0..j1`` using batched ``down_input`` and buffered FP32 Gram updates when on CUDA."""
+        from fitq.convert.expert_tap_fast import batched_down_inputs, down_group_size
+
+        n_grp = j1 - j0
+        if self._can_batch_dn and n_grp >= 2:
+            i2 = int(self.ex.gate_up_proj.shape[1])
+            g_step = down_group_size(int(x.shape[0]), i2, n_grp)
+        else:
+            g_step = 1
+        r_buf, rd_buf = self._r_buf, self._rd_buf
+
+        def _accum_r(j: int, xr: torch.Tensor) -> None:
+            if r_buf is not None:
+                r_buf.add(j, xr, self.R)
+            else:
+                self.R[j].add_(_gram(xr))
+
+        def _accum_rd(j: int, ar: torch.Tensor) -> None:
+            if rd_buf is not None:
+                rd_buf.add(j, ar, self.Rd)
+            else:
+                self.Rd[j].add_(_gram(ar))
+
+        for b0 in range(0, n_grp, g_step):
+            b1 = min(n_grp, b0 + g_step)
+            jb0, jb1 = j0 + b0, j0 + b1
+            if g_step > 1 and (b1 - b0) >= 2:
+                if gu_src is not None:
+                    w_grp = gu_src[b0:b1]
+                else:
+                    w_grp = _slice_experts(self.ex.gate_up_proj, self.ids[jb0:jb1])
+                a_grp = batched_down_inputs(self.ex, x, w_grp)
+            else:
+                a_grp = None
+            for k_loc, j in enumerate(range(jb0, jb1)):
+                e = self.ids[j]
+                c = counts[e]
+                tk = sw = None
+                if c:
+                    s0 = offs[e]
+                    tk = tok_all[s0:s0 + c]
+                    w = w_all[s0:s0 + c] if pw is None else (w_all[s0:s0 + c] * pw[tk])
+                    sw = w.sqrt()[:, None]
+                    _accum_r(j, x[tk].float() * sw)
+                    self.gsum[j] += w.sum().double()
+                    self.n[j] += c
+                a = a_grp[k_loc] if a_grp is not None else down_input(
+                    self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                )
+                self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
+                if c:
+                    _accum_rd(j, a[tk].float() * sw)
+            del a_grp
+
     @torch.no_grad()
     def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None):
         if valid_mask is not None:
@@ -804,40 +896,12 @@ class ExpertTap:
             self.Hall.add_(_gram(x))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            gu_sub = self._gu_sub
-            for j, e in enumerate(self.ids):
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
-                self.Ad[j].add_(_gram(a))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
             gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
-            for k, j in enumerate(range(j0, j1)):
-                e = self.ids[j]
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=gu_c[k])
-                self.Ad[j].add_(_gram(a))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c)
             del gu_c
 
     def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None):
@@ -851,45 +915,26 @@ class ExpertTap:
             self.Hall.add_(_gram(x.float() * sp))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            gu_sub = self._gu_sub
-            for j, e in enumerate(self.ids):
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c] * pw[tk]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=(gu_sub[j] if gu_sub is not None else None))
-                self.Ad[j].add_(_gram(a.float() * sp))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, pw=pw, sp=sp)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
             gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
-            for k, j in enumerate(range(j0, j1)):
-                e = self.ids[j]
-                c = counts[e]
-                if c:
-                    s0 = offs[e]
-                    tk = tok_all[s0:s0 + c]
-                    w = w_all[s0:s0 + c] * pw[tk]
-                    sw = w.sqrt()[:, None]
-                    self.R[j].add_(_gram(x[tk].float() * sw))
-                    self.gsum[j] += w.sum().double()
-                    self.n[j] += c
-                a = down_input(self.ex, x, e, w_gu=gu_c[k])
-                self.Ad[j].add_(_gram(a.float() * sp))
-                if c:
-                    self.Rd[j].add_(_gram(a[tk].float() * sw))
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, pw=pw, sp=sp)
             del gu_c
+
+    def _flush_gram_buffers(self) -> None:
+        if self._r_buf is not None:
+            self._r_buf.flush_all(self.R)
+        if self._rd_buf is not None:
+            self._rd_buf.flush_all(self.Rd)
 
     def result(self) -> dict:
         if self.R is None:
             raise RuntimeError("ExpertTap.result() already consumed")
+        self._flush_gram_buffers()
+        self._r_buf = None
+        self._rd_buf = None
         self._gu_sub = None
         N = max(self.N, 1) if self.Wsum is None else self.Wsum
         if self._cached_hall is not None:
@@ -942,6 +987,7 @@ class ExpertTap:
 
     def save_state(self, *, packed_triu: bool = True, include_hall: bool = True, meta: dict | None = None) -> dict:
         """Snapshot exact FP64 accumulators to CPU (upper-triangle packed by default for 2x smaller storage)."""
+        self._flush_gram_buffers()
         out = {
             "format": ETAP_ACCUM_FORMAT,
             "experts": list(self.ids),

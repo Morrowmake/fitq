@@ -347,11 +347,13 @@ def _use_triton_for(X: torch.Tensor, mode: str) -> bool:
     # mode == "auto": only dispatch where lower-triangle Triton SYRK measurably beats cuBLAS
     if not _TRITON_OK or X.shape[0] < 64:
         return False
-    D = X.shape[1]
+    N, D = X.shape
     if X.dtype == torch.float32:
-        return D >= 512
+        # Empirically on sm_80, cuBLAS beats Triton for small-N FP32 (especially D=512, N<2048);
+        # Triton lower-triangle SYRK wins for D>=1024 with N>=512, or D>=512 with N>=2048.
+        return (D >= 1024 and N >= 512) or (D >= 512 and N >= 2048)
     if X.dtype == torch.bfloat16:
-        return D >= 4096 and X.shape[0] >= 2048
+        return D >= 4096 and N >= 2048
     return False
 
 

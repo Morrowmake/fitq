@@ -1264,10 +1264,10 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
             res = ldlq2_multi(specs, damp=damp)
             dt = time.time() - t0
             ntot = sum(it.W.numel() for it in part)
-            for it, (Q, states, s) in zip(part, res):
-                refit_fn = getattr(it.q, "refit_row_scales", None)
-                if callable(refit_fn):
-                    Q, s = refit_fn(it.W, it.H, Q, s_init=s, H_out=it.Hop)
+            from fitq.convert.expert_batch import batch_refit_twosided_scales
+
+            refit_out = batch_refit_twosided_scales(part, res)
+            for it, (_Q0, states, _s0), (Q, s) in zip(part, res, refit_out):
                 it.Hop = None
                 out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
     finally:
