@@ -24,6 +24,7 @@ import dataclasses
 import gc
 import json
 import math
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -199,6 +200,56 @@ def fuse_qbg_direct_and_fisher(
     return out
 
 
+def _standin_cache_budget_bytes(num_shards: int) -> int:
+    """Compute safe per-shard CPU cache budget for rotated QBG stand-ins (bytes).
+
+    Caps CPU caching strictly under available host/cgroup memory divided across
+    concurrent GPU shards so multi-GPU runs on large looped MoEs never OOM host RAM.
+    """
+    env_raw = os.environ.get("FITQ_QBG_CACHE_GIB")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            return max(0, int(float(env_raw.strip()) * (1 << 30)))
+        except ValueError:
+            pass
+
+    avail_candidates: list[int] = []
+    # Linux cgroup v2 memory headroom (honors container/job RAM limits like fitq --host-gib)
+    try:
+        cg_max_s = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
+        cg_cur_s = Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip()
+        if cg_max_s.isdigit() and cg_cur_s.isdigit():
+            avail_candidates.append(max(0, int(cg_max_s) - int(cg_cur_s)))
+    except OSError:
+        pass
+    try:
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemAvailable:"):
+                parts = ln.split()
+                if len(parts) >= 2 and parts[1].isdigit():
+                    avail_candidates.append(int(parts[1]) * 1024)
+                break
+    except OSError:
+        pass
+    if not avail_candidates:
+        return 4 << 30
+    headroom = min(avail_candidates)
+    if headroom < (8 << 30):
+        return 0
+    # Use at most 20% of available headroom across all shards, capped at 12 GiB/shard
+    per_shard = int((headroom * 0.20) // max(1, int(num_shards)))
+    return min(per_shard, 12 << 30)
+
+
+def _standin_cache_bytes(standin_cache_cpu: dict[int, dict[str, Any]]) -> int:
+    total = 0
+    for entry in standin_cache_cpu.values():
+        for tmap in entry.values():
+            for t in tmap.values():
+                total += int(t.numel()) * int(t.element_size())
+    return total
+
+
 @torch.no_grad()
 def _build_or_get_qbg_layer_standins(
     layer_mod: torch.nn.Module,
@@ -212,6 +263,8 @@ def _build_or_get_qbg_layer_standins(
     base_seed: int = 0,
     bg_spec: str = DEFAULT_QBG_BG_SPEC,
     pert_spec: str = DEFAULT_QBG_PERT_SPEC,
+    remaining_visits_after: int = 1,
+    max_cache_bytes: int | None = None,
 ) -> tuple[dict[str, dict[int, torch.Tensor]], list[torch.nn.Parameter], list[int], list[int]]:
     """Build or fetch CPU-cached rotated stand-ins (``bg_spec``, ``pert_spec``) for physical layer ``layer_idx``."""
     from fitq.budget.sens_clean import _unit_seed
@@ -243,7 +296,7 @@ def _build_or_get_qbg_layer_standins(
         unit_param_list.append((u, pidxs))
 
     if layer_idx in standin_cache_cpu:
-        cached = standin_cache_cpu[layer_idx]
+        cached = standin_cache_cpu.pop(layer_idx) if int(remaining_visits_after) <= 0 else standin_cache_cpu[layer_idx]
         pert_map = {i: t.to(dev, dtype=torch.float32, non_blocking=True) for i, t in cached[pert_spec].items()}
         bg_map = {i: t.to(dev, dtype=torch.float32, non_blocking=True) for i, t in cached[bg_spec].items()}
         if dev.type == "cuda":
@@ -253,9 +306,15 @@ def _build_or_get_qbg_layer_standins(
     pair_specs = [PROBE_SPECS_20[pert_spec], PROBE_SPECS_20[bg_spec]]
     pert_map: dict[int, torch.Tensor] = {}
     bg_map: dict[int, torch.Tensor] = {}
+    cache_dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
+    elem_b = 2 if cache_dt == torch.bfloat16 else 4
+    layer_cache_need = 2 * sum(int(p.numel()) * elem_b for p in managed_params)
+    should_cache = int(remaining_visits_after) > 0 and (
+        max_cache_bytes is None
+        or (_standin_cache_bytes(standin_cache_cpu) + layer_cache_need <= int(max_cache_bytes))
+    )
     pert_cpu: dict[int, torch.Tensor] = {}
     bg_cpu: dict[int, torch.Tensor] = {}
-    cache_dt = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
     for u, pidxs in unit_param_list:
         seed = _unit_seed(u.uid, base_seed)
@@ -268,17 +327,20 @@ def _build_or_get_qbg_layer_standins(
                 chunk_rows=8192, expert_batch=32, compute_dev=dev,
             )
             q_pert, q_bg = res[0][0], res[1][0]
-            pert_f = q_pert.to(dev, dtype=torch.float32)
-            bg_f = q_bg.to(dev, dtype=torch.float32)
-            pert_map[pidx] = pert_f
-            bg_map[pidx] = bg_f
-            pert_cpu[pidx] = pert_f.to("cpu", dtype=cache_dt)
-            bg_cpu[pidx] = bg_f.to("cpu", dtype=cache_dt)
-            del q_pert, q_bg
+            # Round-trip through cache_dt identically on cached and uncached paths for 0-bit parity.
+            pert_c = q_pert.to(dev, dtype=cache_dt)
+            bg_c = q_bg.to(dev, dtype=cache_dt)
+            pert_map[pidx] = pert_c.to(torch.float32)
+            bg_map[pidx] = bg_c.to(torch.float32)
+            if should_cache:
+                pert_cpu[pidx] = pert_c.to("cpu")
+                bg_cpu[pidx] = bg_c.to("cpu")
+            del q_pert, q_bg, pert_c, bg_c
 
     if dev.type == "cuda":
         torch.cuda.synchronize(dev)
-    standin_cache_cpu[layer_idx] = {pert_spec: pert_cpu, bg_spec: bg_cpu}
+    if should_cache:
+        standin_cache_cpu[layer_idx] = {pert_spec: pert_cpu, bg_spec: bg_cpu}
     return {pert_spec: pert_map, bg_spec: bg_map}, managed_params, exp_pidxs, dense_pidxs
 
 
@@ -435,7 +497,12 @@ def run_looped_qbg_direct(
             W_head_dev = arch.head_weight().detach().to(dev, dtype=torch.float32)
 
             standin_cache_cpu: dict[int, dict[str, Any]] = {}
+            max_standin_cache_bytes = _standin_cache_budget_bytes(sh_num)
             chunk_rows = min(B, 8)
+            n_chunks = (B + chunk_rows - 1) // chunk_rows
+            remaining_visits: dict[int, int] = defaultdict(int)
+            for l_s, _ in sched:
+                remaining_visits[l_s] += n_chunks
             for c0 in range(0, B, chunk_rows):
                 c1 = min(B, c0 + chunk_rows)
                 c_ids = ids[c0:c1].contiguous()
@@ -447,6 +514,7 @@ def run_looped_qbg_direct(
                 fut_next = pref_pool.submit(arch.read_layer, sched[0][0], getattr(arch, "read_pool", None))
                 try:
                     for app_idx, (l_i, pass_i) in enumerate(sched):
+                        remaining_visits[l_i] -= 1
                         raw = fut_next.result()
                         if app_idx + 1 < len(sched):
                             fut_next = pref_pool.submit(
@@ -460,6 +528,8 @@ def run_looped_qbg_direct(
                             w_maps, managed_params, exp_pidxs, dense_pidxs = _build_or_get_qbg_layer_standins(
                                 layer_mod, l_i, arch.layer_prefix(l_i), units_by_layer.get(l_i, []),
                                 st, standin_cache_cpu, dev, base_seed=seed,
+                                remaining_visits_after=remaining_visits[l_i],
+                                max_cache_bytes=max_standin_cache_bytes,
                             )
 
                             forking_here = [jb for jb in jobs if jb.target_layer == l_i and pass_i == 0]

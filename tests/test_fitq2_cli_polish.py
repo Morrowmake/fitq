@@ -171,3 +171,47 @@ def test_collect_cli_short_o_alias() -> None:
     args = collect_parser().parse_args(["-o", "my_sessions.jsonl", "--dry-run"])
     assert args.out == "my_sessions.jsonl"
     assert args.dry_run is True
+
+
+def test_looped_hybrid_standin_cache_budget_and_eviction(monkeypatch) -> None:
+    from fitq.budget.looped_hybrid_sens import (
+        _build_or_get_qbg_layer_standins,
+        _standin_cache_budget_bytes,
+    )
+    from fitq.budget.inspect_model import AllocUnit
+
+    monkeypatch.setenv("FITQ_QBG_CACHE_GIB", "0")
+    assert _standin_cache_budget_bytes(4) == 0
+    monkeypatch.setenv("FITQ_QBG_CACHE_GIB", "2.5")
+    assert _standin_cache_budget_bytes(4) == int(2.5 * (1 << 30))
+
+    # Build tiny synthetic layer and verify 0-bit parity between cached and uncached paths + final-visit eviction.
+    torch.manual_seed(0)
+    mod = torch.nn.Module()
+    mod.proj = torch.nn.Linear(64, 64, bias=False)
+    unit = AllocUnit(
+        uid="L0:proj", layer=0, role="attn",
+        keys=("model.layers.0.proj.weight",), numel=64 * 64,
+        out_rows=64, importance=1.0, is_expert=False, in_dim=64,
+    )
+    cache_on: dict = {}
+    w_cached_1, _, _, _ = _build_or_get_qbg_layer_standins(
+        mod, 0, "model.layers.0.", [unit], None, cache_on, torch.device("cpu"),
+        base_seed=42, remaining_visits_after=1, max_cache_bytes=1 << 24,
+    )
+    assert 0 in cache_on, "Expected layer 0 cached while remaining_visits_after=1"
+    w_cached_2, _, _, _ = _build_or_get_qbg_layer_standins(
+        mod, 0, "model.layers.0.", [unit], None, cache_on, torch.device("cpu"),
+        base_seed=42, remaining_visits_after=0, max_cache_bytes=1 << 24,
+    )
+    assert 0 not in cache_on, "Expected layer 0 evicted on final visit (remaining_visits_after=0)"
+
+    cache_off: dict = {}
+    w_uncached, _, _, _ = _build_or_get_qbg_layer_standins(
+        mod, 0, "model.layers.0.", [unit], None, cache_off, torch.device("cpu"),
+        base_seed=42, remaining_visits_after=2, max_cache_bytes=0,
+    )
+    assert len(cache_off) == 0, "Expected zero CPU cache entries when max_cache_bytes=0"
+    for spec in w_cached_1:
+        assert torch.equal(w_cached_1[spec][0], w_cached_2[spec][0])
+        assert torch.equal(w_cached_1[spec][0], w_uncached[spec][0])
