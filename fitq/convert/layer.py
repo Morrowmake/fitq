@@ -1675,7 +1675,11 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 if off_c is not None and int(off_c) > 0:
                     max_batch_exps = min(max_batch_exps, max(ctx.expert_chunk, int(off_c)))
                     max_dn_batch = min(max_dn_batch, max(ctx.expert_chunk, int(off_c)))
-            has_precomputed_gram = bool(prior_etap is not None or not rec_calls)
+            has_precomputed_gram = bool(
+                prior_etap is not None
+                or not rec_calls
+                or (isinstance(rec_calls, PrecomputedExpertGrams) and not rec_calls.has_tail_calls)
+            )
             if can_yield and has_precomputed_gram:
                 # When precomputed Grams avoid super-tap re-taps, cap dynamic packing chunks to 16 for
                 # near-instant yield responsiveness; when live ExpertTap ran, preserve full super-tap
