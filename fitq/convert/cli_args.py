@@ -15,7 +15,11 @@ import torch
 from fitq import __version__ as fitq_version
 from fitq.convert.runtime.compat import set_ieee_fp32
 from fitq.format.codes import canonical_value
-from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max
+from fitq.format.hadamard import (
+    DEFAULT_SHARDED_ROT_IN_MAX,
+    resolve_rot_in_max,
+    validate_rot_in_sharded_max,
+)
 
 
 # ----------------------------------------------------------------------------------------------------------------------
@@ -38,6 +42,28 @@ FIXED = ("head_chunk", "expert_chunk")
 CHUNKING = FIXED + ("tap_chunk",)
 MAX_BATCH_TOKENS = 32768   # max --calib-bs x row length per batch
 MOE_KEEP_10 = 512   # default routed-expert beam keep for t3p5/t4/t5/t6 in FITQ 1.0
+
+
+class _ExplicitRotInMaxAction(argparse.Action):
+    """Store ``--rot-in-max`` while recording that the caller passed it explicitly."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, "_rot_in_max_explicit", True)
+
+
+def effective_rot_in_max(a) -> int | None:
+    """Resolved --rot-in-max: 128 default on FITQ 2.0-dev (all-128x128), uncapped/model-recipe on 1.0,
+    or explicit --rot-in-max (0 = uncapped) / --single-node opt-in."""
+    try:
+        return resolve_rot_in_max(
+            getattr(a, "rot_in_max", DEFAULTS["rot_in_max"]),
+            fitq_fmt=str(getattr(a, "format", "1.0")),
+            single_node=bool(getattr(a, "single_node", False)),
+            explicit=bool(getattr(a, "_rot_in_max_explicit", False)),
+        )
+    except ValueError as e:
+        raise SystemExit(f"--rot-in-max: {e}") from None
 
 
 def effective_moe_keep(a) -> int:
@@ -176,8 +202,9 @@ def parser():
                    help="MoE coverage minimum N: coverage pool rows are read while an expert has fewer tokens; also the "
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
-    p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"],
-                   help="cap of the input Hadamard block size for all inputs (default: largest power-of-2 divisor of K)")
+    p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"], action=_ExplicitRotInMaxAction,
+                   help="cap of the input Hadamard block size for all inputs (default: 128 on 2.0-dev for all-128x128, "
+                        "largest power-of-2 divisor of K on 1.0; pass 0 for uncapped)")
     p.add_argument("--single-node", action="store_true",
                    help="opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
                         "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
@@ -475,9 +502,12 @@ def effective_starts(a) -> int:
 
 
 def recipe_of(a, choice, st=None) -> dict:
-    defaults = model_defaults(st)
+    defaults = dict(model_defaults(st))
+    if getattr(a, "format", "1.0") == "2.0-dev":
+        defaults["rot_in_max"] = resolve_rot_in_max(defaults.get("rot_in_max"), fitq_fmt="2.0-dev")
     if a.onesided is None:
         a.onesided = defaults["onesided"]
+    a.rot_in_max = effective_rot_in_max(a)
     if getattr(a, "single_node", False):
         a.rot_in_sharded_max = None
     else:

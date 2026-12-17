@@ -487,7 +487,9 @@ def main(argv=None):
         l_act = int(long_vm.sum().item()) if long_vm is not None else int(long_ids.numel())
         log(f"long_context calibration pass: {int(long_ids.shape[0])}x{int(long_ids.shape[1])} rows "
             f"(active={l_act:,} tokens, batch_size={long_bs})")
+    from fitq.convert.cli_args import effective_rot_in_max
     from fitq.format.hadamard import DEFAULT_SHARDED_ROT_IN_MAX, validate_rot_in_sharded_max
+    a.rot_in_max = effective_rot_in_max(a)
     if getattr(a, "single_node", False):
         a.rot_in_sharded_max = None
     else:

@@ -184,9 +184,9 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> 
     hc_raw = _first(cs.get("hc_mult_keys") or ("hc_count", "hc_mult"))
     hc_mult = max(1, int(hc_raw)) if (hc_raw is not None and not isinstance(hc_raw, bool) and int(hc_raw) >= 1) else 1
 
-    ls = _first(cs.get("loop_start_keys") or ("loop_layer_index_start", "core_start"))
-    le = _first(cs.get("loop_end_keys") or ("loop_layer_index_end", "core_end"))
-    passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes"))
+    ls = _first(cs.get("loop_start_keys") or ("loop_layer_index_start", "core_start", "loop_start_layer"))
+    le = _first(cs.get("loop_end_keys") or ("loop_layer_index_end", "core_end", "loop_end_layer"))
+    passes = _first(cs.get("loop_passes_keys") or ("loop_num_passes", "num_passes", "num_loop_passes"))
     block = _first(cs.get("attn_res_block_keys") or ("n_layers_per_attn_res_block",))
 
     loop_passes: dict[int, int] = {}

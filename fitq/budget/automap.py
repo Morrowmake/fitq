@@ -57,6 +57,7 @@ from fitq.format.hadamard import (
     is_tp_col_sharded,
     is_tp_row_sharded,
     native_tp_compatibility,
+    resolve_rot_in_max,
     sharded_rot_in_cap,
     tp_safe_block,
     validate_rot_in_sharded_max,
@@ -566,8 +567,9 @@ WIDTH_MSE_20: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
 WIDTH_ORDER_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
 _BITS_TO_WIDTH_STR_20: dict[float, str] = {b: w for w, b, _, _ in FITQ20_LADDER if w != "8"}
 _PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
-# Slowest FITQ 2.0-dev trellis codes excluded from routed experts under --preset fast unless overridden.
+# Slowest FITQ 2.0-dev trellis codes excluded under --preset fast unless overridden.
 FAST_PRESET_EXCLUDED_EXPERT_CODES_20: frozenset[str] = frozenset({"fq1p5", "fq2p5", "fq4p5"})
+FAST_PRESET_EXCLUDED_DENSE_CODES_20: frozenset[str] = frozenset({"fq4p5"})
 _PEREXPERT_CAND_WIDTHS_20_FAST: tuple[str, ...] = tuple(
     w for w in _PEREXPERT_CAND_WIDTHS_20 if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20
 )
@@ -1517,9 +1519,8 @@ def generate(
 
         solver_name = "uniform_bits"
     else:
-        fast_exclude_slow_experts = bool(
-            is_20 and is_moe and str(quality).strip().lower() == "fast" and "experts" not in eff_role_widths
-        )
+        is_fast_20 = bool(is_20 and str(quality).strip().lower() == "fast")
+        fast_exclude_slow_experts = bool(is_fast_20 and is_moe and "experts" not in eff_role_widths)
         eff_expert_role_widths = (
             eff_role_widths.get("experts")
             if eff_role_widths.get("experts")
@@ -1538,6 +1539,10 @@ def generate(
             )
             if fast_exclude_slow_experts and u.is_expert:
                 ws_f = tuple(w for w in ws_u if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20)
+                if ws_f:
+                    return ws_f
+            elif is_fast_20 and (not u.is_expert) and u.role not in eff_role_widths:
+                ws_f = tuple(w for w in ws_u if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
                 if ws_f:
                     return ws_f
             return ws_u
@@ -1874,7 +1879,11 @@ def generate(
         elif is_20 and head_in_solver and lm_head_unit is not None and norm_uniform_bits is None:
             from fitq.budget.preset_helpers import price_lm_head_from_trunk
 
-            head_al = eff_role_widths.get("lm_head") or _HEAD_SENSITIVITY_ALLOWED_20
+            head_al = eff_role_widths.get("lm_head") or (
+                tuple(w for w in _HEAD_SENSITIVITY_ALLOWED_20 if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
+                if (is_20 and str(quality).strip().lower() == "fast")
+                else _HEAD_SENSITIVITY_ALLOWED_20
+            )
             w_h, _ = price_lm_head_from_trunk(
                 lm_head_unit=lm_head_unit,
                 head_allowed=head_al,
@@ -1926,7 +1935,8 @@ def generate(
 
     st_obj = info.get("settings")
     rec_cfg = st_obj.recipe if (st_obj is not None and hasattr(st_obj, "recipe") and isinstance(st_obj.recipe, dict)) else {}
-    rot_in_max_cfg, rot_out_max_cfg = rec_cfg.get("rot_in_max"), rec_cfg.get("rot_out_max", 128)
+    rot_in_max_cfg = resolve_rot_in_max(rec_cfg.get("rot_in_max"), fitq_fmt=fmt, single_node=(eff_rot_in_sharded_max is None))
+    rot_out_max_cfg = rec_cfg.get("rot_out_max", 128)
     col_in_cap = sharded_rot_in_cap(rot_in_max_cfg, eff_rot_in_sharded_max)
     native_tp = native_tp_compatibility(
         [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=col_in_cap)) for k in info["col_sharded_dims"]],
@@ -1957,7 +1967,7 @@ def generate(
     summary = {
         "allocation_source": alloc_source, "solver": solver_name, "alloc": alloc,
         "prefer_speed": bool(prefer_speed), "speed_weight": speed_weight, "per_expert": per_expert_applied,
-        "is_moe": is_moe, "n_layers": info["n_layers"],
+        "is_moe": is_moe, "n_layers": info["n_layers"], "n_experts": int(n_experts),
         "loop_passes": {str(k): v for k, v in sorted(loop_passes.items())},
         "group_count": len(groups), "unit_count": len(trunk_units),
         "mapped_params": mapped_params, "total_params": total_params,

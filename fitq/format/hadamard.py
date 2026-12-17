@@ -90,6 +90,7 @@ def _load_registered_tp_sharding() -> tuple[tuple[str, ...], tuple[str, ...], tu
 TP_COL_SHARDED_SUFFIXES, TP_ROW_SHARDED_SUFFIXES, _REGISTERED_STRIP_SUFFIXES = _load_registered_tp_sharding()
 DEFAULT_TP_CANDIDATES = (1, 2, 3, 4, 6, 8, 12, 16)
 DEFAULT_SHARDED_ROT_IN_MAX = 128
+DEFAULT_ROT_IN_MAX_20 = 128
 
 
 def validate_tp_safe(tp_div: int) -> int:
@@ -97,6 +98,39 @@ def validate_tp_safe(tp_div: int) -> int:
     if isinstance(tp_div, bool) or not isinstance(tp_div, int) or tp_div < 1:
         raise ValueError(f"tp_div must be a positive integer >= 1, got {tp_div!r}")
     return int(tp_div)
+
+
+def validate_rot_in_max(max_block: int | None) -> int | None:
+    """Validate --rot-in-max: ``None`` or ``0`` = uncapped; otherwise a positive power of two."""
+    if max_block is None:
+        return None
+    if isinstance(max_block, bool) or not isinstance(max_block, int):
+        raise ValueError(f"rot_in_max must be None, 0, or a positive power of two, got {max_block!r}")
+    if max_block == 0:
+        return None
+    if max_block < 1 or (max_block & (max_block - 1)) != 0:
+        raise ValueError(f"rot_in_max must be 0 or a positive power of two, got {max_block!r}")
+    return int(max_block)
+
+
+def resolve_rot_in_max(
+    rot_in_max: int | None,
+    *,
+    fitq_fmt: str = "1.0",
+    single_node: bool = False,
+    explicit: bool = False,
+) -> int | None:
+    """Resolve effective ``rot_in_max`` for a conversion run.
+
+    - FITQ ``1.0`` (and legacy formats): unchanged (``0`` -> ``None`` uncapped, else ``rot_in_max``).
+    - FITQ ``2.0-dev``: defaults to ``all-128x128`` (``rot_in_max <= 128``) for all rotated matrices,
+      preserving smaller power-of-2 divisors/1 for edge shapes; explicit ``--rot-in-max`` (``0`` = uncapped,
+      or an explicit power-of-2 cap) and ``--single-node`` opt-in restore wide rotation.
+    """
+    val = validate_rot_in_max(rot_in_max)
+    if fitq_fmt != "2.0-dev" or explicit or single_node:
+        return val
+    return DEFAULT_ROT_IN_MAX_20 if val is None else min(val, DEFAULT_ROT_IN_MAX_20)
 
 
 def validate_rot_in_sharded_max(max_block: int | None) -> int | None:

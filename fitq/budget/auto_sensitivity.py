@@ -230,7 +230,7 @@ def run_auto_sensitivity(
     fitq_fmt: str = "1.0", starts: int | None = None,
 ) -> dict:
     """Run deterministic FP32+TF32 multi-domain sensitivity sweep and write ``sensitivity.json`` (or shard)."""
-    from fitq.format.hadamard import tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
+    from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
     eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
     eff_tp_safe = validate_tp_safe(int(tp_safe))
     cache_path = Path(clean_cache_dir) if clean_cache_dir is not None else None
@@ -637,8 +637,10 @@ def run_auto_sensitivity(
             return (pid << 1) | (1 if pt == "hi" else 0)
 
         def _unit_rot_in_max(W: torch.Tensor, u: automap.AllocUnit) -> int | None:
-            if not getattr(u, "is_col_sharded", False) or W.ndim < 2:
+            if W.ndim < 2:
                 return None
+            if not getattr(u, "is_col_sharded", False):
+                return DEFAULT_ROT_IN_MAX_20 if (fitq_fmt == "2.0-dev" and eff_rot_in_sharded_max is not None) else None
             if eff_tp_safe <= 1 and eff_rot_in_sharded_max is None:
                 return None
             return tp_safe_block(int(W.shape[-1]), tp_div=eff_tp_safe, max_block=eff_rot_in_sharded_max)
@@ -1582,7 +1584,7 @@ def verify_lowbit_dense_units(
     """
     from fitq.convert.arch import load_arch
     from fitq.convert.runtime.compat import restore_fp32_state, set_tf32_fp32
-    from fitq.format.hadamard import tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
+    from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, tp_safe_block, validate_rot_in_sharded_max, validate_tp_safe
 
     sp = Path(sens_dir)
     sens_path = sp if sp.is_file() else (sp / "sensitivity.json")
@@ -1676,8 +1678,10 @@ def verify_lowbit_dense_units(
             return _runner_ple_ctx(arch, layers_seq, ids, max_bytes=None)
 
         def _unit_rot_in_max_v(W: torch.Tensor, u: automap.AllocUnit) -> int | None:
-            if not getattr(u, "is_col_sharded", False) or W.ndim < 2:
+            if W.ndim < 2:
                 return None
+            if not getattr(u, "is_col_sharded", False):
+                return DEFAULT_ROT_IN_MAX_20 if (eff_fmt == "2.0-dev" and eff_rot_in_sharded_max is not None) else None
             if eff_tp_safe <= 1 and eff_rot_in_sharded_max is None:
                 return None
             return tp_safe_block(int(W.shape[-1]), tp_div=eff_tp_safe, max_block=eff_rot_in_sharded_max)

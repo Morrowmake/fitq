@@ -527,7 +527,11 @@ def convert(
                 else "lm_head.weight"
             )
         file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
-        eff_rot_in_max = 1 if (rot_in_max is None and linear == "plain8") else rot_in_max
+        from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, validate_rot_in_max
+        if rot_in_max is None:
+            eff_rot_in_max = 1 if linear == "plain8" else (DEFAULT_ROT_IN_MAX_20 if fmt == "2.0-dev" else None)
+        else:
+            eff_rot_in_max = validate_rot_in_max(rot_in_max)
         rots = Rotations(seed, dev, eff_rot_in_max, None)
         choice = CodeChoice(linear, effort=effort, snapshot=fmt, starts=starts) if linear in PACKED_KINDS else None
         recs, nlin = [], 0

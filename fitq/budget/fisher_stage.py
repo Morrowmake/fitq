@@ -36,13 +36,71 @@ FISHER_PRESET_CONFIG: dict[str, tuple[int, int]] = {
 }
 
 
+def is_looped_architecture(
+    info: dict[str, Any] | None,
+    *,
+    st: Any = None,
+    model_dir: Path | str | None = None,
+) -> bool:
+    """Detect looped transformer architectures from inspected model metadata, adapter spec, or ``config.json``."""
+    if isinstance(info, dict):
+        lp = info.get("loop_passes")
+        if isinstance(lp, dict):
+            if any(int(v) > 1 for v in lp.values()):
+                return True
+        elif lp:
+            return True
+        n_apps = int(info.get("n_apps") or 0)
+        n_layers = int(info.get("n_layers") or 0)
+        if n_apps > n_layers > 0:
+            return True
+    arch_cfg = getattr(st, "arch", None) if st is not None else None
+    if isinstance(arch_cfg, dict) and bool(arch_cfg.get("looped")):
+        return True
+    if model_dir is not None:
+        cfg_p = Path(model_dir) / "config.json"
+        if cfg_p.is_file():
+            try:
+                cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                cfg = {}
+            if isinstance(cfg, dict):
+                tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+                lc = tc.get("loop_config") if isinstance(tc.get("loop_config"), dict) else (
+                    cfg.get("loop_config") if isinstance(cfg.get("loop_config"), dict) else {}
+                )
+                scopes = (tc, lc, cfg)
+                pass_vals = [
+                    int(d[k])
+                    for d in scopes
+                    for k in ("num_loop_passes", "loop_num_passes", "num_passes", "loop_count", "loop_repeat")
+                    if k in d and d[k] is not None and not isinstance(d[k], bool)
+                ]
+                if any(v > 1 for v in pass_vals):
+                    return True
+                has_start = any(
+                    d.get(k) is not None
+                    for d in scopes
+                    for k in ("loop_start_layer", "loop_layer_index_start")
+                )
+                if has_start and not any(v <= 1 for v in pass_vals):
+                    return True
+    return False
+
+
 def resolve_sensitivity_method(
     raw_method: str | None,
     *,
     fitq_fmt: str = "2.0-dev",
+    is_looped: bool = False,
     error_cls: type[Exception] = ValueError,
 ) -> str:
-    """Resolve ``--sensitivity-method`` (``auto`` | ``fisher`` | ``legacy``) -> ``'fisher'`` or ``'legacy'``."""
+    """Resolve ``--sensitivity-method`` (``auto`` | ``fisher`` | ``legacy``) -> ``'fisher'`` or ``'legacy'``.
+
+    On FITQ ``2.0-dev`` with ``auto``, looped architectures automatically fall back to ``legacy``
+    (``2pt-fp32`` finite-step sensitivity) because fixed-router 1-backward Fisher cannot see
+    multi-pass loop router-flip amplification; explicit ``--sensitivity-method fisher`` still overrides.
+    """
     m = "auto" if raw_method is None else str(raw_method).strip().lower()
     if m not in VALID_SENSITIVITY_METHODS:
         raise error_cls(
@@ -53,6 +111,8 @@ def resolve_sensitivity_method(
             raise error_cls(
                 "--sensitivity-method fisher requires --format 2.0-dev (frozen FITQ 1.0 uses legacy 2pt-fp32)"
             )
+        return "legacy"
+    if m == "auto" and is_looped:
         return "legacy"
     return "fisher" if m in ("auto", "fisher") else "legacy"
 
@@ -260,7 +320,7 @@ def build_legacy_sensitivity_stages(
             "--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
             "--device", dev_s, "--probe-pair", eff_probe_pair,
         ]
-        if preset == "balanced":
+        if preset in ("balanced", "fast"):
             cmd += ["--max-rows", "16"]
         if seed_explicit:
             cmd += ["--seed", str(seed_val)]

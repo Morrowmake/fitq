@@ -122,15 +122,22 @@ def estimate_convert_eta_seconds(
     n_gpus: int = 1,
     probe_info: dict[str, Any] | None = None,
     fitq_fmt: str = DEFAULT_FORMAT,
+    n_experts: int = 0,
 ) -> dict[str, Any]:
-    """Estimate conversion wall-clock time calibrated to hardware backend, FP64 tier, and GPU count.
+    """Estimate conversion wall-clock time calibrated to hardware backend, FP64 tier, expert count, and GPU count.
 
-    Calibrated from 1/2-FP64 datacenter GPU baselines (~110 min max on 35B MoE, ~45 min max on 27B dense)
-    and 1/64-FP64 consumer/workstation ratios (with auto CPU-BLAS Cholesky active).
+    Calibrated from 1/2-FP64 datacenter GPU baselines (e.g. 4-GPU 35B 256-expert MoE: ~38-40 min fast,
+    ~65-70 min balanced, ~105-110 min max; 27B dense ~45 min max) and 1/64-FP64 consumer/workstation ratios
+    (with auto CPU-BLAS Cholesky active).
     """
     params_b = max(0.05, float(kept_gpu_params) / 1e9)
+    n_exp = max(0, int(n_experts or 0))
+    high_expert_moe = bool(is_moe and n_exp >= 64)
+    # High-expert-count MoEs (>= 64 experts/layer) carry substantial per-expert Cholesky, LDLQ beam,
+    # and capture/IPC overhead relative to low-expert MoEs or dense models.
+    exp_mult = (1.0 + 0.70 * math.log2(float(n_exp) / 16.0)) if high_expert_moe else 1.0
     # Base single-card 1/2-FP64 datacenter GPU seconds for preset='max' (starts=1 on 2.0)
-    base_max_1gpu_s = (params_b * 160.0) if is_moe else (params_b * 85.0)
+    base_max_1gpu_s = (params_b * 160.0 * exp_mult) if is_moe else (params_b * 85.0)
     if fitq_fmt == "1.0":
         base_max_1gpu_s *= 1.10
 
@@ -156,9 +163,12 @@ def estimate_convert_eta_seconds(
         if p_name == "max":
             p_mult = 1.0
         elif p_name in ("balanced", "standard"):
-            p_mult = 0.45 if (p_name == "balanced" and is_moe) else (0.55 if p_name == "balanced" else 0.48)
-        else:  # fast
-            p_mult = 0.22
+            if high_expert_moe:
+                p_mult = 0.62
+            else:
+                p_mult = 0.45 if (p_name == "balanced" and is_moe) else (0.55 if p_name == "balanced" else 0.48)
+        else:  # fast (routed experts are already 1-sided on balanced/max, so high-expert MoE fast saves less than dense)
+            p_mult = 0.36 if high_expert_moe else 0.22
         st_mult = 1.0 if eff_st <= 1 else (1.20 if eff_st == 2 else 1.60)
         return max(15.0, base_max_1gpu_s * hw_mult * gpu_scale * p_mult * st_mult)
 
@@ -272,6 +282,7 @@ def format_convert_preflight_card(
         eta_info = estimate_convert_eta_seconds(
             kept_gpu_params=kept_gpu_p,
             is_moe=bool(plan.get("moe")),
+            n_experts=n_exp,
             preset=preset_lbl,
             starts=plan.get("starts"),
             n_gpus=max(1, len(gpus)),
@@ -372,6 +383,7 @@ def compute_bitrate_menu(
         eta = estimate_convert_eta_seconds(
             kept_gpu_params=int(s.get("kept_gpu_params") or s.get("total_params") or 0),
             is_moe=bool(s.get("is_moe")),
+            n_experts=int(s.get("n_experts") or 0),
             preset="balanced",
             n_gpus=n_gpus,
             probe_info=p_info,

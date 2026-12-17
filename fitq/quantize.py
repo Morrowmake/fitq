@@ -37,6 +37,7 @@ from fitq.budget import automap, rules
 from fitq.budget.fisher_stage import (
     build_fisher_sensitivity_stages as _build_fisher_sensitivity_stages,
     build_legacy_sensitivity_stages as _build_legacy_sensitivity_stages,
+    is_looped_architecture as _is_looped_architecture,
     resolve_sensitivity_method as _resolve_sensitivity_method,
 )
 from fitq.budget.preset_helpers import (
@@ -780,11 +781,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     total_params = info["total_params"]
     is_moe = bool(info["is_moe"] or st.moe)
     lp_info = info.get("loop_passes")
-    is_looped = (
-        any(int(v) > 1 for v in lp_info.values())
-        if isinstance(lp_info, dict)
-        else bool(lp_info)
-    )
+    is_looped = _is_looped_architecture(info, st=st, model_dir=model_dir)
 
     enforce_prefer_speed_moe(opts["prefer_speed"], is_moe, error_cls=QuantizeError)
 
@@ -857,9 +854,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         est_gib = round(float(total_params or 0) * (4.0 / 8.0) * 1.04 / float(1 << 30), 4)
         sizing = {"mode": "width_map" if a.width_map else "default", "bits": 4, "target_bpw": 4.0, "est_disk_gib": est_gib}
 
+    raw_sens_method = str(opts.get("sensitivity_method") or "auto").strip().lower()
     sens_method = _resolve_sensitivity_method(
-        opts.get("sensitivity_method"), fitq_fmt=fitq_fmt, error_cls=QuantizeError,
+        raw_sens_method, fitq_fmt=fitq_fmt, is_looped=is_looped, error_cls=QuantizeError,
     )
+    looped_auto_legacy = (
+        fitq_fmt == "2.0-dev" and raw_sens_method == "auto" and is_looped and sens_method == "legacy"
+    )
+    if looped_auto_legacy:
+        print(
+            "[fitq quantize] looped architecture detected: selecting legacy 2pt-fp32 sensitivity "
+            "(fixed-router 1-bwd Fisher misses multi-pass loop router-flip amplification; "
+            "pass --sensitivity-method fisher to override)",
+            file=sys.stderr, flush=True,
+        )
     uses_fisher_sens = (
         fitq_fmt == "2.0-dev"
         and sens_method == "fisher"
@@ -869,15 +877,19 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         and opts["bits"] is None
         and not all_roles_pinned
     )
-    uses_smart_moe = (not uses_fisher_sens) and _should_use_smart_moe(
+    uses_smart_moe = (not uses_fisher_sens) and (not looped_auto_legacy) and _should_use_smart_moe(
         fitq_fmt=fitq_fmt, is_moe=is_moe, preset=preset, target_bpw=sizing.get("target_bpw"),
         has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
         has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
     )
-    uses_floorless_dense_balanced = (not uses_fisher_sens) and (fitq_fmt == "2.0-dev" and (not is_moe) and preset == "balanced")
+    uses_floorless_dense_balanced = (
+        (not uses_fisher_sens) and (not looped_auto_legacy)
+        and (fitq_fmt == "2.0-dev" and (not is_moe) and preset == "balanced")
+    )
     runs_auto_sensitivity = (
         (not uses_fisher_sens)
-        and preset in ("max", "balanced") and opts["sensitivity"] is None and a.width_map is None
+        and (preset in ("max", "balanced") or (looped_auto_legacy and preset == "fast"))
+        and opts["sensitivity"] is None and a.width_map is None
         and opts["bits"] is None and not all_roles_pinned and not uses_smart_moe
         and not uses_floorless_dense_balanced
     )
@@ -1851,6 +1863,7 @@ def main(argv: list[str] | None = None) -> int:
     eta_info = estimate_convert_eta_seconds(
         kept_gpu_params=int(am_sum.get("kept_gpu_params") or plan.get("total_params") or 0),
         is_moe=bool(plan.get("moe")),
+        n_experts=int(pf_info.get("n_experts") or am_sum.get("n_experts") or 0),
         preset=str(plan.get("preset") or plan.get("quality") or "balanced"),
         starts=plan.get("starts"),
         n_gpus=max(1, len(plan.get("gpus") or ())),
