@@ -1032,7 +1032,7 @@ def _batch_precompute_ldlq2_multi(
     return batched_in, batched_out
 
 
-def ldlq2_multi(specs, damp: float, tr: int = 16):
+def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = False):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
     one quantiser (same code; per-row scale state passed along); with PIPE_GROUPS > 1 the matrices are dealt into
     that many lockstep groups run concurrently (_pipelined; identical result). specs: list of (W, H_in, H_out prepared
@@ -1071,12 +1071,12 @@ def ldlq2_multi(specs, damp: float, tr: int = 16):
     for j in jobs[1:]:
         assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d
     peak_tiles = sum(min(j.R, j.C) for j in jobs)
-    if jobs[0].W.is_cuda and peak_tiles >= 1024:
+    if (not _in_multistream) and jobs[0].W.is_cuda and peak_tiles >= 1024:
         ng = min(PIPE_GROUPS, len(jobs))
     else:
         ng = 1
     if ng <= 1:
-        _lockstep(jobs, tr)
+        _lockstep(jobs, tr, in_pipelined=_in_multistream)
     else:
         groups = _partition_pipe_groups(jobs, ng, shared_in_keys)
         if len(groups) <= 1:
@@ -1206,6 +1206,200 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
     for it in two:
         by_code.setdefault(_quantizer_group_key(it.q), []).append(it)
     parts = list(by_code.values())
+
+    units: list[list[Item]] = []
+    for it in one:
+        it_key = _quantizer_group_key(it.q)
+        grp = next((u for u in units if it.group is not None and u[0].group == it.group
+                    and getattr(it.q, "row_separable", False) and getattr(u[0].q, "row_separable", False)
+                    and _quantizer_group_key(u[0].q) == it_key),
+                   None)
+        if grp is None:
+            units.append([it])
+        else:
+            grp.append(it)
+    # rows are independent given H for a row-separable quantiser: a unit of several items = one stacked matrix,
+    # identical result. Units sharing the same canonical encoder value key run in lockstep: one encoder call per
+    # column block over all of them to maximise GPU utilisation; the others one by one
+    batches: list[list[list[Item]]] = []
+    batch_by_key: dict = {}
+    for u in units:
+        q0 = u[0].q
+        if hasattr(type(q0), "quantize_many"):
+            gkey = _quantizer_group_key(q0)
+            b = batch_by_key.get(gkey)
+            if b is None:
+                b = [u]
+                batch_by_key[gkey] = b
+                batches.append(b)
+            else:
+                b.append(u)
+        else:
+            batches.append([u])
+
+    # Multi-stream concurrent dispatch for independent under-saturated by_code groups and two/one overlap
+    # (0-bit identical: every group runs the exact same arithmetic on its own persistent CUDA stream).
+    from fitq.convert.pipe_accel import (
+        estimate_one_batch_metrics,
+        estimate_two_part_metrics,
+        multistream_pack_enabled,
+        plan_multistream_waves,
+        run_multistream_wave,
+    )
+
+    n_groups_total = len(parts) + len(batches)
+    use_ms = False
+    ms_waves: list[list[dict]] = []
+    ms_dev: torch.device | None = None
+    if n_groups_total >= 2 and multistream_pack_enabled() and items and items[0].W.is_cuda:
+        dev0 = items[0].W.device
+        if all(it.W.device == dev0 for it in items):
+            sm_cnt = max(1, int(torch.cuda.get_device_properties(dev0).multi_processor_count))
+            max_grid = 2 * sm_cnt
+            ms_tasks: list[dict] = []
+            for pi, part in enumerate(parts):
+                pt, ev = estimate_two_part_metrics(part)
+                ms_tasks.append({"kind": "two", "idx": pi, "part": part, "peak_tiles": pt, "est_vram": ev})
+            for bi, b in enumerate(batches):
+                pt, ev = estimate_one_batch_metrics(b)
+                ms_tasks.append({"kind": "one", "idx": bi, "batch": b, "peak_tiles": pt, "est_vram": ev})
+            ms_waves = plan_multistream_waves(
+                ms_tasks,
+                max_grid=max_grid,
+                avail_vram_bytes=_cuda_avail_bytes(dev0),
+            )
+            if any(len(w) >= 2 for w in ms_waves):
+                use_ms = True
+                ms_dev = dev0
+
+    if use_ms and ms_dev is not None:
+        # Precompute shared two-sided input Cholesky factors on the main stream so side streams read them safely.
+        for it in two:
+            if it.precomputed_in is None:
+                hid = id(it.H)
+                if h_counts.get(hid, 0) >= 2 and hid not in pre_in_cache:
+                    d_it = getattr(it.q, "block_cols", 16)
+                    if d_it == 16 and it.H.dim() == 2 and it.H.shape[0] % d_it == 0:
+                        pre_in_cache[hid] = precompute_twosided_in(it.H, damp, d=d_it, what=it.name)
+        global_w_ptrs: dict[int, int] = {}
+        for it in items:
+            p = it.W.data_ptr()
+            global_w_ptrs[p] = global_w_ptrs.get(p, 0) + 1
+
+        def _exec_ms_task(task: dict, *, in_ms: bool) -> dict[str, Result]:
+            t0 = time.time()
+            local_out: dict[str, Result] = {}
+            if task["kind"] == "two":
+                part = task["part"]
+                specs = []
+                for it in part:
+                    pin = it.precomputed_in if it.precomputed_in is not None else pre_in_cache.get(id(it.H))
+                    specs.append((it.W, it.H, it.Hop, it.q, it.name, pin))
+                res_t = ldlq2_multi(specs, damp=damp, _in_multistream=in_ms)
+                dt = time.time() - t0
+                ntot = sum(it.W.numel() for it in part)
+                from fitq.convert.expert_batch import batch_refit_twosided_scales
+
+                refit_out = batch_refit_twosided_scales(part, res_t)
+                for it, (_Q0, states, _s0), (Q, s) in zip(part, res_t, refit_out):
+                    it.Hop = None
+                    local_out[it.name] = Result(Q=Q, s=s, states=states, twosided=True, sec=dt * it.W.numel() / ntot)
+                return local_out
+
+            b = task["batch"]
+            jobs, caps, job_inplace = [], [], []
+            for u in b:
+                if len(u) == 1:
+                    W = u[0].W
+                    can_inplace = bool(u[0].consume_w) and global_w_ptrs.get(W.data_ptr(), 0) == 1
+                else:
+                    W = torch.cat([it.W for it in u])
+                    can_inplace = True
+                caps.append(_Capture(u[0].q, *W.shape))
+                jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+                job_inplace.append(can_inplace)
+            if len(jobs) == 1:
+                W, H, q, what = jobs[0]
+                Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=None, inplace=job_inplace[0])]
+            else:
+                cls = type(jobs[0][2])
+                cap_of = {id(c.q): c for c in caps}
+
+                def quantize_many(qs, wbs, cols):
+                    outs = cls.quantize_many(qs, wbs, cols)
+                    for q, wb, col in zip(qs, wbs, cols):
+                        cap_of[id(q)].record(wb, col)
+                    return outs
+
+                quantize_many._fitq_default_capture = cap_of
+                Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+            dt = time.time() - t0
+            ntot = sum(j[0].numel() for j in jobs)
+            for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
+                m, n = W.shape
+                s_all = _row_scales(q, m)
+                r0 = 0
+                for it in u:
+                    mi = it.W.shape[0]
+                    local_out[it.name] = Result(
+                        Q=Q[r0:r0 + mi],
+                        s=s_all[r0:r0 + mi],
+                        states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                        u8=None if cap.u8 is None else cap.u8[r0:r0 + mi],
+                        sec=dt * mi * n / ntot,
+                    )
+                    r0 += mi
+            return local_out
+
+        def _ms_inputs(task: dict) -> list[torch.Tensor]:
+            ts: list[torch.Tensor] = []
+            if task["kind"] == "two":
+                for it in task["part"]:
+                    ts.extend([it.W, it.H])
+                    if it.Hop is not None:
+                        ts.append(it.Hop)
+                    pin = it.precomputed_in if it.precomputed_in is not None else pre_in_cache.get(id(it.H))
+                    if pin is not None:
+                        ts.extend(pin)
+            else:
+                for u in task["batch"]:
+                    for it in u:
+                        ts.extend([it.W, it.H])
+            return ts
+
+        def _ms_outputs(res_d: dict[str, Result]) -> list[torch.Tensor]:
+            ts: list[torch.Tensor] = []
+            for r in res_d.values():
+                for t in (r.Q, r.s, r.states, r.u8):
+                    if t is not None:
+                        ts.append(t)
+            return ts
+
+        all_res: dict[str, Result] = {}
+        try:
+            for wave in ms_waves:
+                if len(wave) == 1:
+                    all_res.update(_exec_ms_task(wave[0], in_ms=False))
+                else:
+                    all_res.update(
+                        run_multistream_wave(
+                            wave,
+                            ms_dev,
+                            lambda t: _exec_ms_task(t, in_ms=True),
+                            _ms_inputs,
+                            _ms_outputs,
+                        )
+                    )
+        finally:
+            pre_in_cache.clear()
+        for part in parts:
+            for it in part:
+                out[it.name] = all_res[it.name]
+        for u in units:
+            for it in u:
+                out[it.name] = all_res[it.name]
+        return out
+
     prefetcher: CholeskyPrefetcher | None = None
     prefetched_hids: set[int] = set()
 
@@ -1274,35 +1468,6 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
         if prefetcher is not None:
             prefetcher.close()
         pre_in_cache.clear()
-    units: list[list[Item]] = []
-    for it in one:
-        it_key = _quantizer_group_key(it.q)
-        grp = next((u for u in units if it.group is not None and u[0].group == it.group
-                    and getattr(it.q, "row_separable", False) and getattr(u[0].q, "row_separable", False)
-                    and _quantizer_group_key(u[0].q) == it_key),
-                   None)
-        if grp is None:
-            units.append([it])
-        else:
-            grp.append(it)
-    # rows are independent given H for a row-separable quantiser: a unit of several items = one stacked matrix,
-    # identical result. Units sharing the same canonical encoder value key run in lockstep: one encoder call per
-    # column block over all of them to maximise GPU utilisation; the others one by one
-    batches: list[list[list[Item]]] = []
-    batch_by_key: dict = {}
-    for u in units:
-        q0 = u[0].q
-        if hasattr(type(q0), "quantize_many"):
-            gkey = _quantizer_group_key(q0)
-            b = batch_by_key.get(gkey)
-            if b is None:
-                b = [u]
-                batch_by_key[gkey] = b
-                batches.append(b)
-            else:
-                b.append(u)
-        else:
-            batches.append([u])
     res: dict[str, Result] = {}
     one_prefetcher: CholeskyPrefetcher | None = None
     one_prefetched: set[int] = set()

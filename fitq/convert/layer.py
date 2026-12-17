@@ -1499,9 +1499,12 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     )
     can_yield = bool(should_yield is not None and chunks is not None and not getattr(chunks, "lead", True))
     did_round_any = False
+    yielded_early = False
+    release_claim = getattr(chunks, "release_claim", None)
     try:
         while qi < len(queue) or deferred:
             if can_yield and did_round_any and should_yield():
+                yielded_early = True
                 break
             if qi == len(queue):   # only chunks claimed by other processes are left: poll all deferred without HOL blocking
                 poll_fn = getattr(chunks, "poll", None)
@@ -1565,7 +1568,18 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 # (major CUDA trellis throughput win). In multi-GPU mode, stop fusing once remaining unclaimed
                 # chunks drop below n_workers_hint so tail chunks stay spread across idle sibling GPUs.
                 nw_hint = 1 if claim is None else max(1, int(n_workers_hint))
-                rem_unclaimed = sum(1 for k in range(qi, len(queue)) if queue[k] not in _claimed_done)
+                live_open_fn = (
+                    getattr(chunks, "is_open", None)
+                    if (chunks is not None and claim is not None and nw_hint > 1)
+                    else None
+                )
+                if live_open_fn is not None:
+                    rem_unclaimed = sum(
+                        1 for k in range(qi, len(queue))
+                        if queue[k] not in _claimed_done and live_open_fn(f"t{queue[k]:04d}", tap_by_c0[queue[k]][1])
+                    )
+                else:
+                    rem_unclaimed = sum(1 for k in range(qi, len(queue)) if queue[k] not in _claimed_done)
                 for qj in range(qi, len(queue)):
                     nc0 = queue[qj]
                     if nc0 in _claimed_done:
@@ -1641,6 +1655,12 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 if off_c is not None and int(off_c) > 0:
                     max_batch_exps = min(max_batch_exps, max(ctx.expert_chunk, int(off_c)))
                     max_dn_batch = min(max_dn_batch, max(ctx.expert_chunk, int(off_c)))
+            has_precomputed_gram = bool(prior_etap is not None or not rec_calls)
+            if can_yield and has_precomputed_gram:
+                # When precomputed Grams avoid super-tap re-taps, cap dynamic packing chunks to 16 for
+                # near-instant yield responsiveness; when live ExpertTap ran, preserve full super-tap
+                # batches so ExpertTap passes never double or drift across batch sizes.
+                max_batch_exps = min(max_batch_exps, max(ctx.expert_chunk, 16))
             got_by_chunk: dict[int, dict[int, dict]] = {}
             unsaved_tasks: list[tuple[int, int, str, list[int], list[int]]] = []
             off_f = 0
@@ -1685,7 +1705,11 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     run_batches.append(cur_batch)
             else:
                 run_batches = []
-            for run_batch in run_batches:
+            yielded_mid_group = False
+            for rbi, run_batch in enumerate(run_batches):
+                if can_yield and rbi > 0 and should_yield():
+                    yielded_mid_group = True
+                    break
                 did_round_any = True
                 if chunks is not None:
                     chunks.before()
@@ -1853,26 +1877,49 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     use_shared_down
                     and sum(len(pos_sub) for pos_sub, _, _ in sub_entries) > max_dn_batch
                 )
-                if ROUND_KINDS_TOGETHER and not use_shared_down:   # gate_up and down of same rounding mode in one call
-                    prepped = [
-                        (pos_sub, es_sub, got_sub, [prep_sub(False, pos_sub, es_sub, got_sub), prep_sub(True, pos_sub, es_sub, got_sub)])
+                from fitq.convert.pipe_accel import multistream_pack_enabled
+                n_batch_e = sum(len(pos_sub) for pos_sub, _, _ in sub_entries)
+                avail_vram_b = _cuda_avail_vram_bytes(torch.device(dev)) if torch.device(dev).type == "cuda" else 0
+                est_both_b = n_batch_e * ((2 * I * D * 12 + D * D * 4) + (D * I * 12 + D * D * 12 + I * I * 8)) + (512 << 20)
+                overlap_shared_down = bool(
+                    ROUND_KINDS_TOGETHER
+                    and use_shared_down
+                    and not slim_shared_down
+                    and multistream_pack_enabled()
+                    and torch.device(dev).type == "cuda"
+                    and avail_vram_b >= (6 << 30)
+                    and est_both_b <= int(0.45 * avail_vram_b)
+                )
+                if ROUND_KINDS_TOGETHER and (not use_shared_down or overlap_shared_down):
+                    gu_prepped = [
+                        (pos_sub, es_sub, got_sub, prep_sub(False, pos_sub, es_sub, got_sub))
                         for pos_sub, es_sub, got_sub in sub_entries
                     ]
-                    _ps = prof.start("experts.round_items")
-                    its = [it for _, _, _, kinds in prepped for k in kinds for it in k[3]]
-                    res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
-                    for it in its:
-                        it.Hop = None
-                    prof.stop(_ps)
-                    for pos_sub, _es_sub, got_sub, kinds in prepped:
-                        for k in kinds:
-                            post_sub(*k, res, pos_sub, got_sub)
-                    # the loop targets still reference the last sub-chunk's Hessians, items and weights: drop them so
-                    # they are not carried into the next tap group
-                    del prepped, res, its
-                    kinds = k = it = None
+                    if can_yield and has_precomputed_gram and should_yield():
+                        del gu_prepped
+                        yielded_mid_group = True
+                    else:
+                        prepped = [
+                            (pos_sub, es_sub, got_sub, [gu_k, prep_sub(True, pos_sub, es_sub, got_sub)])
+                            for pos_sub, es_sub, got_sub, gu_k in gu_prepped
+                        ]
+                        del gu_prepped
+                        _ps = prof.start("experts.round_items")
+                        its = [it for _, _, _, kinds in prepped for k in kinds for it in k[3]]
+                        res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
+                        for it in its:
+                            it.Hop = None
+                        prof.stop(_ps)
+                        for pos_sub, _es_sub, got_sub, kinds in prepped:
+                            for k in kinds:
+                                post_sub(*k, res, pos_sub, got_sub)
+                        del prepped, res, its
+                        kinds = k = it = None
                 else:
                     for down in (False, True):
+                        if down and can_yield and has_precomputed_gram and should_yield():
+                            yielded_mid_group = True
+                            break
                         defer_hop = bool(down and slim_shared_down)
                         prepped = [
                             (pos_sub, got_sub, prep_sub(down, pos_sub, es_sub, got_sub, defer_shared_hop=defer_hop))
@@ -1897,6 +1944,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         del prepped, res, its
                         k = it = merged_aux = None   # as above: nothing of this kind's batch outlives it
                 prof.stop(_pc)
+                if yielded_mid_group:
+                    break
                 if chunks is not None:
                     batch_items = [(fk, got_sub) for (_fc0, _e0, fk, _ps, _es), (_p, _e, got_sub) in zip(run_batch, sub_entries)]
                     if len(batch_items) > 1 and hasattr(chunks, "save_batch"):
@@ -1906,14 +1955,28 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                             chunks.save(key, got_sub)
                 for (fc0, e0, _fk, _ps, _es), (_p, _e, got_sub) in zip(run_batch, sub_entries):
                     got_by_chunk[fc0][e0] = got_sub
+            if yielded_mid_group:
+                # Flush finished sub-chunks cleanly before releasing claims on unfinished chunks
+                if chunks is not None and hasattr(chunks, "flush"):
+                    chunks.flush()
+                for fc0, _fes, _fkeys, fstarts, _fsaved in fuse_group:
+                    if all(e0 in got_by_chunk[fc0] for e0 in fstarts):
+                        outs[fc0] = [got_by_chunk[fc0][e0] for e0 in fstarts]
+                    elif release_claim is not None:
+                        release_claim(f"t{fc0:04d}")
+                del eres
+                yielded_early = True
+                break
             for fc0, _fes, _fkeys, fstarts, _fsaved in fuse_group:
                 outs[fc0] = [got_by_chunk[fc0][e0] for e0 in fstarts]
             del eres
     finally:
-        if chunks is not None and hasattr(chunks, "flush"):
+        if chunks is not None and hasattr(chunks, "flush") and getattr(chunks, "lead", True):
             chunks.flush()
         route_cache.clear()
         del Ho_shared_dev, Ho_shared_prep, Ho_shared_norm
+    if yielded_early and chunks is not None and not getattr(chunks, "lead", True):
+        return [], {}, None
     records, stats, orig = assemble_expert_chunk_outputs(
         outs,
         E=E,
