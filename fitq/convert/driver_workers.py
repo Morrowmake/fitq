@@ -1174,6 +1174,30 @@ class CaptureShardCoordinator:
         return False
 
 
+_LIBC_MALLOC_TRIM = None
+
+
+def _malloc_trim() -> None:
+    """Ask glibc to return freed multi-GB CPU arenas to the OS (no-op off Linux)."""
+    global _LIBC_MALLOC_TRIM
+    if _LIBC_MALLOC_TRIM is False:
+        return
+    if _LIBC_MALLOC_TRIM is None:
+        try:
+            import ctypes
+            libc = ctypes.CDLL("libc.so.6")
+            fn = getattr(libc, "malloc_trim", None)
+            _LIBC_MALLOC_TRIM = fn if fn is not None else False
+        except Exception:
+            _LIBC_MALLOC_TRIM = False
+            return
+    if _LIBC_MALLOC_TRIM:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
 class WorkerCoordinator:
     """Owns worker layer caching, ``work_layer``, ``work_dense_shards``, and the ``--worker`` main loop."""
 
@@ -1217,9 +1241,11 @@ class WorkerCoordinator:
                 pass
         est_b = self._est_layer_bytes(layer_idx)
         avail_ram = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
-        if avail_ram is not None and int(avail_ram) < (2 * est_b + (4 << 30)):
+        n_workers = max(1, int(self._active_n_workers_hint()))
+        per_worker_ram = None if avail_ram is None else (int(avail_ram) // n_workers)
+        if per_worker_ram is not None and per_worker_ram < (2 * est_b + (4 << 30)):
             return 1
-        want = 3 if (avail_ram is None or int(avail_ram) >= (3 * est_b + (8 << 30))) else 2
+        want = 3 if (per_worker_ram is None or per_worker_ram >= (3 * est_b + (8 << 30))) else 2
         dev_t = torch.device(self.dev)
         if dev_t.type == "cuda" and torch.cuda.is_available():
             try:
@@ -1272,11 +1298,14 @@ class WorkerCoordinator:
         if evicted:
             free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
             gc.collect()
+            _malloc_trim()
 
     def clear_layer(self) -> None:
         if self._cache_lru:
             self._cache_lru.clear()
             free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
+            gc.collect()
+            _malloc_trim()
         if self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
             self.hsrc.clear_cache()
 
@@ -1316,7 +1345,9 @@ class WorkerCoordinator:
             free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
             if max_slots <= 1 and self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
                 self.hsrc.clear_cache()
-        nxt = self._next_prefetch_layer(li)
+            gc.collect()
+            _malloc_trim()
+        nxt = self._next_prefetch_layer(li) if max_slots > 1 else None
         blk_new = (self._prefetcher.build(li, nxt) if self._prefetcher is not None
                    else self.arch.build_layer(li))
         if nxt is not None and self.hsrc is not None and not getattr(self.hsrc, "legacy", True):

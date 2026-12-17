@@ -215,3 +215,92 @@ def test_looped_hybrid_standin_cache_budget_and_eviction(monkeypatch) -> None:
     for spec in w_cached_1:
         assert torch.equal(w_cached_1[spec][0], w_cached_2[spec][0])
         assert torch.equal(w_cached_1[spec][0], w_uncached[spec][0])
+
+
+def test_deepseek_v41_indexer_wk_tp_and_grouped_linear_delta() -> None:
+    from types import SimpleNamespace
+    from fitq.format.hadamard import is_tp_row_sharded
+    from fitq.budget.fisher_sens import _apply_linear_delta
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41GroupedLinear
+
+    # Indexer wk is single-head replicated, not TP row-sharded; standard attention wk remains row-sharded.
+    assert not is_tp_row_sharded("L0.out.attn.indexer.wk")
+    tp_spec = SimpleNamespace(row_sharded=(".wk",), replicated=("indexer.wk",))
+    assert not is_tp_row_sharded("L0.out.attn.indexer.wk", tp_spec=tp_spec)
+    assert is_tp_row_sharded("L0.out.attn.wk", tp_spec=tp_spec)
+
+    # DeepSeekV41GroupedLinear (wo_a) takes 4D [B, S, n_groups, group_in] -> [B, S, n_groups * o_lora_rank].
+    torch.manual_seed(0)
+    mod = DeepSeekV41GroupedLinear(n_groups=4, group_in=16, o_lora_rank=8)
+    x4 = torch.randn(2, 5, 4, 16)
+    dW = torch.randn_like(mod.weight)
+    dy = _apply_linear_delta(mod, x4, dW)
+    with torch.no_grad():
+        mod.weight.copy_(dW)
+        ref = mod(x4)
+    assert dy.shape == (2, 5, 32)
+    assert torch.allclose(dy, ref, atol=1e-6)
+
+
+def test_worker_cache_slots_and_shm_streams_respect_cgroup_ram(tmp_path: Path, monkeypatch) -> None:
+    from fitq.convert.assembly import resolve_auto_stream_roots
+    from fitq.convert.driver_workers import WorkerCoordinator
+
+    # 32 GiB 2-parity streams inside a 100 GiB container exceeds 25% host RAM cap -> fall back to disk.
+    fake_shm = tmp_path / "shm"
+    tdir = tmp_path / "tdir"
+    work = tmp_path / "work"
+    for d in (fake_shm, tdir, work):
+        d.mkdir()
+    roots, shm_dir = resolve_auto_stream_roots(
+        stream_dirs=None, tdir=tdir, work=work, sig="ds", est_stream_bytes=16 << 30,
+        shm_root=fake_shm, shm_free_override=200 << 30, avail_ram_override=96 << 30,
+    )
+    assert shm_dir is None and roots == {0: tdir / "streams", 1: tdir / "streams"}
+
+    # WorkerCoordinator divides available host RAM by active worker count when sizing layer LRU cache.
+    wc = object.__new__(WorkerCoordinator)
+    wc.dev = "cpu"
+    wc._layer_est_cache = {0: 10 << 30}
+    wc._active_n_workers_hint = lambda: 4
+    monkeypatch.delenv("FITQ_WORKER_LAYER_CACHE_SLOTS", raising=False)
+    monkeypatch.setattr(
+        "fitq.convert.driver_workers.available_host_ram_bytes",
+        lambda **_kw: 60 << 30,  # 15 GiB/worker < 2*10+4 GiB -> must cap to 1 slot!
+    )
+    assert wc._max_cache_slots(0) == 1
+    monkeypatch.setattr(
+        "fitq.convert.driver_workers.available_host_ram_bytes",
+        lambda **_kw: 200 << 30,  # 50 GiB/worker >= 3*10+8 GiB -> allows 3 slots
+    )
+    assert wc._max_cache_slots(0) == 3
+
+
+def test_ckpt_files_sha256_lock_reuses_cache(tmp_path: Path) -> None:
+    import threading
+    from fitq.convert.ckpt import Checkpoint
+
+    # Build a minimal safetensors shard on disk and hash concurrently from 2 threads into one cache file.
+    from safetensors.torch import save_file
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    save_file({"w": torch.zeros(4, 4)}, str(model_dir / "model.safetensors"))
+    ckpt = Checkpoint(model_dir)
+    cache = tmp_path / "model_files.json"
+    out = []
+    errs = []
+
+    def _run():
+        try:
+            out.append(ckpt.files_sha256(cache, threads=1))
+        except Exception as exc:
+            errs.append(exc)
+
+    threads = [threading.Thread(target=_run) for _ in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errs, f"Concurrent files_sha256 failed: {errs}"
+    assert len(out) == 3 and out[0] == out[1] == out[2]
+    assert cache.is_file() and (cache.with_name(f"{cache.name}.lock")).exists()

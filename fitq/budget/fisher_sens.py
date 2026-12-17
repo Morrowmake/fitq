@@ -406,6 +406,14 @@ def aggregate_linear_macro_kl(
     }
 
 
+def _apply_linear_delta(mod: nn.Module, x_in: torch.Tensor, dW: torch.Tensor) -> torch.Tensor:
+    """Apply linear weight delta ``dW`` matching standard ``nn.Linear`` or grouped ``wo_a`` (4D input)."""
+    if hasattr(mod, "n_groups") and hasattr(mod, "o_lora_rank") and x_in.ndim == 4:
+        w_g = dW.view(int(mod.n_groups), int(mod.o_lora_rank), int(mod.in_features))
+        return torch.einsum("bsgd,grd->bsgr", x_in, w_g).flatten(2)
+    return F.linear(x_in, dW)
+
+
 # ---------------------------------------------------------------------------------------------------- general module-level 1-bwd engine (dense + looped!)
 def score_module_fisher_1bwd(
     forward_fn: Callable[[torch.Tensor], torch.Tensor],
@@ -475,7 +483,7 @@ def score_module_fisher_1bwd(
                 with torch.no_grad():
                     for uid_k, dW_t in loc_entries:
                         visit_counts[uid_k] += 1
-                        dy = F.linear(x_in.float(), dW_t.to(device=dev_x, dtype=torch.float32))
+                        dy = _apply_linear_delta(_m, x_in.float(), dW_t.to(device=dev_x, dtype=torch.float32))
                         if dy.ndim == 3 and dy.shape[0] == B and dy.shape[1] == S:
                             dy = dy * vf.unsqueeze(-1)
                         dy_list.append((uid_k, dy))
@@ -984,9 +992,19 @@ def run_fisher_sensitivity(
     if B > 0:
         arch = prefetcher = own_pool = None
         try:
+            # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
+            # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
+            max_layer_bf16_b = max(
+                (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
+                default=0,
+            )
+            huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
+            eff_offload_experts = (
+                "always" if (huge_layer_vram and str(offload_experts) == "auto") else offload_experts
+            )
             arch = load_arch(
                 str(model_path), str(dev), dtype, settings=model_settings,
-                offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
+                offload_experts=eff_offload_experts, offload_expert_chunk=offload_expert_chunk,
                 expert_source=expert_source,
             )
             arch.expert_taps_alloc = False
@@ -1022,6 +1040,13 @@ def run_fisher_sensitivity(
             # Process rows in memory-bounded chunks (keeping host RAM & VRAM low!)
             chunk_rows = max(1, min(B, 16 if (dev.type == "cuda" and S >= 1024) else 8))
             bwd_bs = max(1, min(chunk_rows, 4 if (dev.type == "cuda" and S >= 1024) else 2))
+            # Wide multi-stream carry tensors (e.g. 4-stream mHC W=22,148) inflate app_in_cpu by 4x: cap chunk_rows<=4.
+            probe_h = arch.embed(ids[:1, : min(S, 8)]).to(dev, dtype=dtype)
+            carry_w = int(probe_h.shape[-1])
+            del probe_h
+            if carry_w > 16384 or huge_layer_vram:
+                chunk_rows = max(1, min(chunk_rows, 4))
+                bwd_bs = max(1, min(bwd_bs, 2))
 
             for c0 in range(0, B, chunk_rows):
                 c1 = min(B, c0 + chunk_rows)
@@ -1043,7 +1068,7 @@ def run_fisher_sensitivity(
                     h_cur = h_emb
 
                     for app_idx, (l_i, _pass_i) in enumerate(sched):
-                        nxt_l = sched[app_idx + 1][0] if app_idx + 1 < A else None
+                        nxt_l = None if huge_layer_vram else (sched[app_idx + 1][0] if app_idx + 1 < A else None)
                         if not compact_history:
                             app_in_cpu[app_idx] = h_cur.detach().cpu()
                         with ple_ctx(arch, [l_i], c_ids, max_bytes=None):
@@ -1164,7 +1189,7 @@ def run_fisher_sensitivity(
                                             for uid_k, pid_k in loc_e:
                                                 for sp in specs:
                                                     dW = spec_w_by_pid[pid_k][sp].to(device=x_in.device, dtype=x_in.dtype)
-                                                    dy = F.linear(x_in, dW).float()
+                                                    dy = _apply_linear_delta(_m, x_in, dW).float()
                                                     if dy.ndim == 3 and dy.shape[0] == bs_cur and dy.shape[1] == Sc:
                                                         dy = dy * vm_mb.unsqueeze(-1)
                                                     dy_by_sp.append((sp, uid_k, dy))

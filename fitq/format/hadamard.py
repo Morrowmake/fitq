@@ -187,7 +187,13 @@ def is_tp_row_sharded(key: str, tp_spec=None) -> bool:
     if ".out." not in key:
         return False
     stripped = _strip_wrapper_suffix(key, tp_spec=tp_spec)
+    # Single-head indexer key projection is replicated across TP ranks, not a multi-head K projection.
+    if stripped.endswith(".indexer.wk"):
+        return False
     if tp_spec is not None:
+        repl = getattr(tp_spec, "replicated", ()) if not isinstance(tp_spec, dict) else (tp_spec.get("replicated") or ())
+        if repl and stripped.endswith(tuple(f".{r.lstrip('.')}" for r in repl if isinstance(r, str) and r)):
+            return False
         extra = getattr(tp_spec, "row_sharded", ()) if not isinstance(tp_spec, dict) else (tp_spec.get("row_sharded") or ())
         return stripped.endswith(UNIVERSAL_TP_ROW_SHARDED_SUFFIXES + tuple(extra))
     return stripped.endswith(TP_ROW_SHARDED_SUFFIXES)

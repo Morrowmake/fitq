@@ -101,7 +101,7 @@ def resolve_auto_stream_roots(
     if shm_free < two_par + SHM_STREAMS_HEADROOM_BYTES:
         return stream_roots(None, tdir), None
     avail_ram = int(avail_ram_override) if avail_ram_override is not None else available_host_ram_bytes()
-    if avail_ram is not None and avail_ram < two_par + SHM_STREAMS_RAM_HEADROOM_BYTES:
+    if avail_ram is not None and (avail_ram < two_par + SHM_STREAMS_RAM_HEADROOM_BYTES or two_par > (avail_ram // 4)):
         return stream_roots(None, tdir), None
     from fitq.convert.runtime.ux import make_fitq_shm_dir, write_shm_owner_meta
 
