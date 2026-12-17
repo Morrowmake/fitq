@@ -377,6 +377,14 @@ __device__ __forceinline__ uint4 sf_ld_smem_u4(uint32_t off) {
 #endif
 }
 
+__device__ __forceinline__ void sf_st_global_cs_u32(uint32_t* p, uint32_t val) {
+#ifdef __HIP_PLATFORM_AMD__
+  *p = val;
+#else
+  __stcs(p, val);
+#endif
+}
+
 __device__ __forceinline__ void sf_st_smem_u32(uint32_t off, uint32_t val) {
 #ifdef __HIP_PLATFORM_AMD__
   *reinterpret_cast<uint32_t*>(g_v4_smem + off) = val;
@@ -692,7 +700,9 @@ struct alignas(16) FixedV4 {
   const float* x_tile;
   uint32_t* bt_tile;
   uint2* buf_raw_ptr;
-  uint2* buf_uniq_ptr;
+  uint32_t* buf_uniq_c_ptr;
+  uint32_t* buf_uniq_u_ptr;
+  uint16_t* buf_uniq_jb_ptr;
   unsigned long long* tie_tmp_ptr;
   uint32_t* tie_out_ptr;
   uint32_t* sel_dst_ptr;
@@ -756,6 +766,8 @@ struct LayV4 {
   static constexpr int NP = 16;
   static constexpr int P_CAP = 1024;            // shift = 10
   static constexpr int P_SHIFT = 10;
+  static constexpr bool PACK_UJB = ((KS_C == 6 || KS_C == 10) && KM_V <= 1024);
+  static constexpr int U_BITS = (KS_C == 6) ? 18 : 22;
   static constexpr int K_DEDUP = (NT == 512) ? ((HT_N_V >= 2048) ? 2 : 1) : ((HT_N_V >= 2048) ? 4 : 2);
   static constexpr int M_MAX = K_DEDUP * NT;    // 512 (HT_N=1024) or 1024 (HT_N=2048), LF <= 0.50
   static constexpr int BUF_RAW = NP * P_CAP;    // 16384
@@ -777,9 +789,9 @@ struct LayV4 {
   static_assert(HT_N > M_MAX, "HT_N must strictly exceed M_MAX");
 
   // Global pool words (u32) per CTA:
-  //   bt[62*K] + buf_raw[2*BUF_RAW] + buf_uniq[2*BUF_UNIQ] + tie_tmp[2*HT_N] + tie_out[HT_N]
+  //   bt[62*K] + buf_raw[2*BUF_RAW] + buf_uniq[(2 or 3)*BUF_UNIQ] + tie_tmp[2*HT_N] + tie_out[HT_N]
   static constexpr int64_t pool_words_per_blk(int K) {
-    return (int64_t)62 * (int64_t)K + (int64_t)(2 * BUF_RAW + 2 * BUF_UNIQ + 3 * HT_N + 64);
+    return (int64_t)62 * (int64_t)K + (int64_t)(2 * BUF_RAW + (PACK_UJB ? 2 : 3) * BUF_UNIQ + 3 * HT_N + 64);
   }
 
   static constexpr int up(int o) { return (o + 15) & ~15; }
@@ -810,13 +822,11 @@ struct LayV4 {
   // Cold mate-ring fallback size: ring[2048] (4096) + rhead[512] (2048) + nxt[2048] (4096) = 10240 B
   static constexpr int sz_ring    = up(o_after_ro + 10240) - o_scratch;
 
-  // Overlay B (select_beam)
-  static constexpr int o_new_bG   = o_scratch;                                    // 8192 B
-  static constexpr int o_sel_jb   = o_new_bG + KM * 4;                            // 4096 B
-  static constexpr int o_sel_off  = o_sel_jb + KM * 2;                            // 2048 B
+  // Overlay B (direct-scatter select_beam: eliminates new_bG and sel_jb)
   static constexpr int o_hist     = o_scratch;                                    // 2048 B
   static constexpr int o_edge     = o_hist + NBIN_SEL * 4;                        //  512 B
   static constexpr int o_wsum     = o_edge + 64 * 8;                              //   64 B
+  static constexpr int o_sel_off  = up(o_wsum + 16 * 4);                          // 2048 B
   static constexpr int sz_b       = up(o_sel_off + NBIN_SEL * 4) - o_scratch;
 
   static constexpr int sz_ovl_1   = (sz_ad > sz_b) ? sz_ad : sz_b;
@@ -837,8 +847,6 @@ struct LayV4 {
   static __device__ __forceinline__ float* conv_buf() { return reinterpret_cast<float*>(g_v4_smem + o_conv_buf); }
   static __device__ __forceinline__ uint32_t* ht_u() { return reinterpret_cast<uint32_t*>(g_v4_smem + o_ht_u); }
   static __device__ __forceinline__ uint32_t* ht_uc() { return reinterpret_cast<uint32_t*>(g_v4_smem + o_ht_uc); }
-  static __device__ __forceinline__ uint32_t* new_bG() { return reinterpret_cast<uint32_t*>(g_v4_smem + o_new_bG); }
-  static __device__ __forceinline__ uint16_t* sel_jb() { return reinterpret_cast<uint16_t*>(g_v4_smem + o_sel_jb); }
   static __device__ __forceinline__ int* sel_off() { return reinterpret_cast<int*>(g_v4_smem + o_sel_off); }
   static __device__ __forceinline__ int* hist() { return reinterpret_cast<int*>(g_v4_smem + o_hist); }
   static __device__ __forceinline__ unsigned long long* edge_buf() { return reinterpret_cast<unsigned long long*>(g_v4_smem + o_edge); }
@@ -1287,7 +1295,9 @@ __device__ __noinline__ void prepare_v4(int t) {
             ap |= ((uint32_t)av << (8 * v));
           }
         }
-        const float A = ((float)(S * S) / (eff_u * eff_u)) * 1.0005f;
+        // Slight slope margin (1.06x) absorbs linear DP4A quantization slack across smaller (T - M_j),
+        // reducing screen false positives with exact discrete per-lane slack guaranteeing 0 false negatives.
+        const float A = ((float)(S * S) / (eff_u * eff_u)) * 1.06f;
         F->dp_a_pack = ap;
         F->dp_b_pack = bp;
         F->dp_c_pack = 0u;
@@ -1844,7 +1854,9 @@ __device__ __noinline__ void eval_hits_v4() {
     const uint2 gm0 = bGM[0];
     const float M0 = __uint_as_float(gm0.y);
     uint32_t l_min = 0x7F800000u, l_max = 0u;
-    uint2* const buf_uniq = F->buf_uniq_ptr;
+    uint32_t* const buf_uniq_c = F->buf_uniq_c_ptr;
+    uint32_t* const buf_uniq_u = F->buf_uniq_u_ptr;
+    uint16_t* const buf_uniq_jb = F->buf_uniq_jb_ptr;
     const int ns_bkt = F->cur_ns_bkt;
     const int bkt = (NBKT > 1) ? (int)(gm0.x & (uint32_t)(NBKT - 1)) : 0;
     const int bkt_base = bkt * BKT_SZ;
@@ -1870,7 +1882,10 @@ __device__ __noinline__ void eval_hits_v4() {
         const int idx = sf_smem_atomic_add_s32(&F->cnt, 1);
         if (idx < BUF_UNIQ_V) {
           const uint32_t uc = __float_as_uint(cost);
-          buf_uniq[idx] = make_uint2(uc, sym);
+          const uint32_t uv = ((gm0.x << KS_C) | sym) & L::MASK_G;
+          buf_uniq_c[idx] = uc;
+          buf_uniq_u[idx] = uv;
+          if constexpr (!L::PACK_UJB) buf_uniq_jb[idx] = 0u;
           l_min = min(l_min, uc);
           l_max = max(l_max, uc);
         }
@@ -2692,7 +2707,9 @@ __device__ __noinline__ void dedup_smem_v4() {
   const unsigned lt = sf_lanemask_lt();
   const uint2* const bGM = L::bGM();
   const uint2* const buf_raw = F->buf_raw_ptr;
-  uint2* const buf_uniq = F->buf_uniq_ptr;
+  uint32_t* const buf_uniq_c = F->buf_uniq_c_ptr;
+  uint32_t* const buf_uniq_u = F->buf_uniq_u_ptr;
+  uint16_t* const buf_uniq_jb = F->buf_uniq_jb_ptr;
   uint32_t* const ht_u = L::ht_u();
   uint32_t* const ht_uc = L::ht_uc();
   const uint16_t* const p_pref = F->p_pref;
@@ -2830,7 +2847,14 @@ __device__ __noinline__ void dedup_smem_v4() {
         if (emit[k]) {
           const int out_i = off_b + __popc(bm[k] & lt);
           if (out_i < BUF_UNIQ_V) {
-            buf_uniq[out_i] = cl[k];
+            const uint32_t jb = cl[k].y >> KS_C;
+            buf_uniq_c[out_i] = cl[k].x;
+            if constexpr (L::PACK_UJB) {
+              buf_uniq_u[out_i] = (jb << L::U_BITS) | u[k];
+            } else {
+              buf_uniq_u[out_i] = u[k];
+              buf_uniq_jb[out_i] = (uint16_t)jb;
+            }
             l_min = min(l_min, cl[k].x);
             l_max = max(l_max, cl[k].x);
           }
@@ -2859,7 +2883,14 @@ __device__ __noinline__ void dedup_smem_v4() {
         const unsigned long long tk = tie_tmp[s];
         if (tk != ~0ull) {
           const int out_i = (int)(ht_u[s] & 0x7FFFFFFFu);
-          if (out_i < BUF_UNIQ_V) buf_uniq[out_i].y = (uint32_t)tk;
+          if (out_i < BUF_UNIQ_V) {
+            const uint32_t jb = (uint32_t)tk >> KS_C;
+            if constexpr (L::PACK_UJB) {
+              buf_uniq_u[out_i] = (jb << L::U_BITS) | (buf_uniq_u[out_i] & MASK_G);
+            } else {
+              buf_uniq_jb[out_i] = (uint16_t)jb;
+            }
+          }
         }
       }
       if (tid == 0) F->has_tie = 0;
@@ -2899,7 +2930,9 @@ __device__ __noinline__ void dedup_large_step_v4() {
   const unsigned lt = sf_lanemask_lt();
   const uint2* const bGM = L::bGM();
   const uint2* const buf_raw = F->buf_raw_ptr;
-  uint2* const buf_uniq = F->buf_uniq_ptr;
+  uint32_t* const buf_uniq_c = F->buf_uniq_c_ptr;
+  uint32_t* const buf_uniq_u = F->buf_uniq_u_ptr;
+  uint16_t* const buf_uniq_jb = F->buf_uniq_jb_ptr;
   uint32_t* const ht_u = L::ht_u();
   uint32_t* const ht_uc = L::ht_uc();
   uint32_t* const tie_out = F->tie_out_ptr;
@@ -2955,7 +2988,7 @@ __device__ __noinline__ void dedup_large_step_v4() {
       int local_tie = 0;
       for (int i = tid; i < c_u; i += NT) {
         bool emit = false;
-        uint32_t e_uc = 0u, e_low = 0u, e_slot = 0u;
+        uint32_t e_uc = 0u, e_low = 0u, e_u = 0u, e_slot = 0u;
         if (i < c) {
           const uint2 cl = src[i];
           const uint32_t low = cl.y;
@@ -2971,7 +3004,7 @@ __device__ __noinline__ void dedup_large_step_v4() {
               }
               if (cl.x == ht_uc[slot]) {
                 const uint32_t prev = sf_smem_atomic_cas_u32(&ht_u[slot], u, 0x80000000u | u);
-                if (prev == u) { emit = true; e_uc = cl.x; e_low = low; e_slot = slot; }
+                if (prev == u) { emit = true; e_uc = cl.x; e_low = low; e_u = u; e_slot = slot; }
                 else local_tie = 1;
               }
             }
@@ -2985,7 +3018,14 @@ __device__ __noinline__ void dedup_large_step_v4() {
           if (emit) {
             const int out_i = base + __popc(bm & lt);
             if (out_i < BUF_UNIQ_V) {
-              buf_uniq[out_i] = make_uint2(e_uc, e_low);
+              const uint32_t jb = e_low >> KS_C;
+              buf_uniq_c[out_i] = e_uc;
+              if constexpr (L::PACK_UJB) {
+                buf_uniq_u[out_i] = (jb << L::U_BITS) | e_u;
+              } else {
+                buf_uniq_u[out_i] = e_u;
+                buf_uniq_jb[out_i] = (uint16_t)jb;
+              }
               l_min = min(l_min, e_uc);
               l_max = max(l_max, e_uc);
             }
@@ -3023,7 +3063,14 @@ __device__ __noinline__ void dedup_large_step_v4() {
           const unsigned long long tk = tie_tmp[s];
           if (tk != ~0ull) {
             const int out_i = (int)tie_out[s];
-            if (out_i < BUF_UNIQ_V) buf_uniq[out_i].y = (uint32_t)tk;
+            if (out_i < BUF_UNIQ_V) {
+              const uint32_t jb = (uint32_t)tk >> KS_C;
+              if constexpr (L::PACK_UJB) {
+                buf_uniq_u[out_i] = (jb << L::U_BITS) | (buf_uniq_u[out_i] & MASK_G);
+              } else {
+                buf_uniq_jb[out_i] = (uint16_t)jb;
+              }
+            }
           }
         }
         if (tid == 0) F->has_tie = 0;
@@ -3059,11 +3106,18 @@ __device__ __noinline__ void select_beam_v4() {
   uint32_t* const bt_or_anc_nxt = F->sel_dst_ptr;
   const uint32_t* const anc_cur = F->sel_src_anc;
   const bool all = (cnt <= K);
-  const uint2* const buf_uniq = F->buf_uniq_ptr;
+  const uint32_t* const buf_uniq_c = F->buf_uniq_c_ptr;
+  const uint32_t* const buf_uniq_u = F->buf_uniq_u_ptr;
+  const uint16_t* const buf_uniq_jb = F->buf_uniq_jb_ptr;
   uint2* const bGM = L::bGM();
 
-  auto get_u = [&](uint32_t low) __attribute__((always_inline)) -> uint32_t {
-    return ((bGM[low >> KS_C].x << KS_C) | (low & MASK_SYM)) & MASK_G;
+  auto unpack_u = [&](uint32_t raw_u) __attribute__((always_inline)) -> uint32_t {
+    if constexpr (L::PACK_UJB) return raw_u & MASK_G;
+    else return raw_u;
+  };
+  auto unpack_jb = [&](uint32_t raw_u, int i) __attribute__((always_inline)) -> uint32_t {
+    if constexpr (L::PACK_UJB) return raw_u >> L::U_BITS;
+    else return (uint32_t)buf_uniq_jb[i];
   };
 
   constexpr int R_CACHE = (NT == 512) ? 4 : 8;  // 2048 items cached in registers (zero local spill!)
@@ -3071,11 +3125,14 @@ __device__ __noinline__ void select_beam_v4() {
   #pragma unroll
   for (int r = 0; r < R_CACHE; r++) {
     const int i = r * NT + tid;
-    uc_reg[r] = (i < cnt) ? buf_uniq[i].x : 0x7F800000u;
+    uc_reg[r] = (i < cnt) ? buf_uniq_c[i] : 0x7F800000u;
   }
   auto get_uc = [&](int r, int i) __attribute__((always_inline)) -> uint32_t {
-    return (r < R_CACHE) ? uc_reg[r] : buf_uniq[i].x;
+    return (r < R_CACHE) ? uc_reg[r] : buf_uniq_c[i];
   };
+
+  // Initialized before the histogram/cut __syncthreads() so direct-scatter reductions are race-free.
+  if (tid == 0) { F->anc_min = 0xFFFFFFFFu; F->anc_max = 0u; }
 
   const uint32_t umin0 = F->umin;
   const uint32_t umax0 = F->umax;
@@ -3135,7 +3192,7 @@ __device__ __noinline__ void select_beam_v4() {
             const uint32_t uc = get_uc(r, i);
             if (uc >= edge_lo && ((uc - edge_lo) >> sh) == 0u) {
               edge[sf_smem_atomic_add_s32(&F->ecur, 1)] =
-                  ((unsigned long long)uc << 32) | (unsigned long long)get_u(buf_uniq[i].y);
+                  ((unsigned long long)uc << 32) | (unsigned long long)unpack_u(buf_uniq_u[i]);
             }
           }
         }
@@ -3169,7 +3226,7 @@ __device__ __noinline__ void select_beam_v4() {
             if (r * NT >= cnt) break;
             const int i = r * NT + tid;
             if (i < cnt && get_uc(r, i) == edge_lo) {
-              const uint32_t uv = get_u(buf_uniq[i].y);
+              const uint32_t uv = unpack_u(buf_uniq_u[i]);
               if (uv >= u_lo && ((uv - u_lo) >> u_sh) < 256u) {
                 sf_smem_red_add_s32(&L::hist()[(int)((uv - u_lo) >> u_sh)], 1);
               }
@@ -3198,7 +3255,7 @@ __device__ __noinline__ void select_beam_v4() {
             if (r * NT >= cnt) break;
             const int i = r * NT + tid;
             if (i < cnt && get_uc(r, i) == edge_lo) {
-              const uint32_t uv = get_u(buf_uniq[i].y);
+              const uint32_t uv = unpack_u(buf_uniq_u[i]);
               if (uv >= u_lo && ((uv - u_lo) >> u_sh) == 0u) {
                 edge[sf_smem_atomic_add_s32(&F->ecur, 1)] =
                     ((unsigned long long)edge_lo << 32) | (unsigned long long)uv;
@@ -3228,12 +3285,27 @@ __device__ __noinline__ void select_beam_v4() {
     __syncthreads();
   }
 
-  uint32_t* const new_bG = L::new_bG();
-  uint16_t* const sel_jb = L::sel_jb();
   int* const sel_off = L::sel_off();
   uint32_t l_max = 0u;
+  uint32_t l_amin = 0xFFFFFFFFu, l_amax = 0u;
   const unsigned lt = sf_lanemask_lt();
-  const bool need_jb = (anc_mode == 0 || anc_mode == 3);
+
+  auto emit_direct = [&](int k, int i, uint32_t raw_u, uint32_t uv, uint32_t uc) __attribute__((always_inline)) {
+    bGM[k] = make_uint2(uv, uc);
+    if (anc_mode == 0) {
+      const uint32_t jb = unpack_jb(raw_u, i);
+      sf_st_global_cs_u32(&bt_or_anc_nxt[k], (jb << KS_C) | (uv & MASK_SYM));
+    } else if (anc_mode == 2) {
+      bt_or_anc_nxt[k] = uv;
+      l_amin = min(l_amin, uv);
+      l_amax = max(l_amax, uv);
+    } else if (anc_mode == 3) {
+      const uint32_t a = anc_cur[unpack_jb(raw_u, i)];
+      bt_or_anc_nxt[k] = a;
+      l_amin = min(l_amin, a);
+      l_amax = max(l_amax, a);
+    }
+  };
 
   if constexpr (NBKT > 1) {
     // Fast 64-bin 1-warp-scanned bucket + cost-bin sorting (16 cost bins/bkt for fq3p5, 32 for fq1p75)
@@ -3253,19 +3325,18 @@ __device__ __noinline__ void select_beam_v4() {
       if (i < cnt) {
         const uint32_t uc = get_uc(r, i);
         bool sel = false;
-        uint32_t bkt = 0u;
+        uint32_t uv = 0u;
         if (all || uc < edge_lo) {
           sel = true;
-          bkt = buf_uniq[i].y & (uint32_t)(NBKT - 1);
+          uv = unpack_u(buf_uniq_u[i]);
         } else if (((uc - edge_lo) >> sh) == 0u) {
-          const uint32_t low = buf_uniq[i].y;
-          const uint32_t uv = get_u(low);
+          uv = unpack_u(buf_uniq_u[i]);
           sel = ((((unsigned long long)uc << 32) | (unsigned long long)uv) <= cut);
-          bkt = low & (uint32_t)(NBKT - 1);
         }
         if (sel) {
           sel_mask |= (1u << r);
           l_ecur++;
+          const uint32_t bkt = uv & (uint32_t)(NBKT - 1);
           const uint32_t cb = (umax0 > umin0) ? ((uc - umin0) >> sh_cb) : 0u;
           sf_smem_red_add_s32(&L::hist()[(int)(bkt * CBIN + cb)], 1);
           if (need_max_reduce) l_max = max(l_max, uc);
@@ -3306,23 +3377,19 @@ __device__ __noinline__ void select_beam_v4() {
     }
     __syncthreads();
 
-    // Step 3: scatter selected items directly into bucketed, cost-sorted positions!
+    // Step 3: direct-scatter selected items into bucketed, cost-sorted bGM + backtrack/anc!
     #pragma unroll
     for (int r = 0; r < RMAX; r++) {
       if (r * NT >= cnt) break;
       if ((sel_mask >> r) & 1u) {
         const int i = r * NT + tid;
         const uint32_t uc = get_uc(r, i);
-        const uint32_t low = buf_uniq[i].y;
-        const uint32_t uv = get_u(low);
+        const uint32_t raw_u = buf_uniq_u[i];
+        const uint32_t uv = unpack_u(raw_u);
         const uint32_t bkt = uv & (uint32_t)(NBKT - 1);
         const uint32_t cb = (umax0 > umin0) ? ((uc - umin0) >> sh_cb) : 0u;
         const int k = sf_smem_atomic_add_s32(&sel_off[(int)(bkt * CBIN + cb)], 1);
-        if (k < K) {
-          new_bG[k] = uv;
-          bGM[k].y = uc;
-          if (need_jb) sel_jb[k] = (uint16_t)(low >> KS_C);
-        }
+        if (k < K) emit_direct(k, i, raw_u, uv, uc);
       }
     }
   } else if (sel_sorted) {
@@ -3330,7 +3397,7 @@ __device__ __noinline__ void select_beam_v4() {
     #pragma unroll
     for (int r0 = 0; r0 < RMAX; r0 += 4) {
       if (r0 * NT >= cnt) break;
-      uint32_t lows[4];
+      uint32_t raw_us[4];
       uint32_t ucs[4];
       bool cand[4];
       #pragma unroll
@@ -3341,9 +3408,9 @@ __device__ __noinline__ void select_beam_v4() {
           const uint32_t uc = get_uc(r, i);
           ucs[q] = uc;
           cand[q] = (uc < edge_lo || ((uc - edge_lo) >> sh) == 0u);
-          lows[q] = cand[q] ? buf_uniq[i].y : 0u;
+          raw_us[q] = cand[q] ? buf_uniq_u[i] : 0u;
         } else {
-          ucs[q] = 0u; cand[q] = false; lows[q] = 0u;
+          ucs[q] = 0u; cand[q] = false; raw_us[q] = 0u;
         }
       }
       #pragma unroll
@@ -3351,17 +3418,15 @@ __device__ __noinline__ void select_beam_v4() {
         const int r = r0 + q;
         if (r < RMAX && cand[q]) {
           const uint32_t uc = ucs[q];
-          const uint32_t low = lows[q];
-          const uint32_t uv = get_u(low);
+          const uint32_t raw_u = raw_us[q];
+          const uint32_t uv = unpack_u(raw_u);
           if (uc < edge_lo || ((((unsigned long long)uc << 32) | (unsigned long long)uv) <= cut)) {
             l_ecur++;
             const uint32_t b0 = (uc - umin0) >> sh0;
             const int k = sf_smem_atomic_add_s32(&sel_off[b0], 1);
             if (k < K) {
-              new_bG[k] = uv;
-              bGM[k].y = uc;
               if (need_max_reduce) l_max = max(l_max, uc);
-              if (need_jb) sel_jb[k] = (uint16_t)(low >> KS_C);
+              emit_direct(k, r * NT + tid, raw_u, uv, uc);
             }
           }
         }
@@ -3375,11 +3440,11 @@ __device__ __noinline__ void select_beam_v4() {
       if (r * NT >= cnt) break;
       const int i = r * NT + tid;
       bool sel = false;
-      uint32_t uc = (i < cnt) ? get_uc(r, i) : 0x7F800000u, low = 0u, uv = 0u;
+      uint32_t uc = (i < cnt) ? get_uc(r, i) : 0x7F800000u, raw_u = 0u, uv = 0u;
       if (i < cnt) {
-        if (all || uc < edge_lo) { sel = true; low = buf_uniq[i].y; uv = get_u(low); }
+        if (all || uc < edge_lo) { sel = true; raw_u = buf_uniq_u[i]; uv = unpack_u(raw_u); }
         else if (((uc - edge_lo) >> sh) == 0u) {
-          low = buf_uniq[i].y; uv = get_u(low);
+          raw_u = buf_uniq_u[i]; uv = unpack_u(raw_u);
           sel = ((((unsigned long long)uc << 32) | (unsigned long long)uv) <= cut);
         }
       }
@@ -3391,10 +3456,8 @@ __device__ __noinline__ void select_beam_v4() {
         if (sel) {
           const int k = bw + __popc(bb & lt);
           if (k < K) {
-            new_bG[k] = uv;
-            bGM[k].y = uc;
             if (need_max_reduce) l_max = max(l_max, uc);
-            if (need_jb) sel_jb[k] = (uint16_t)(low >> KS_C);
+            emit_direct(k, i, raw_u, uv, uc);
           }
         }
       }
@@ -3404,7 +3467,14 @@ __device__ __noinline__ void select_beam_v4() {
     const uint32_t r_max = __reduce_max_sync(FULL, l_max);
     if (sf_elect_one()) sf_smem_red_max_u32(&F->umax_sel, r_max);
   }
-  if (tid == 0) { F->anc_min = 0xFFFFFFFFu; F->anc_max = 0u; }
+  if (anc_mode == 2 || anc_mode == 3) {
+    const uint32_t wmin = __reduce_min_sync(FULL, l_amin);
+    const uint32_t wmax = __reduce_max_sync(FULL, l_amax);
+    if (sf_elect_one() && wmax >= wmin) {
+      sf_smem_red_min_u32(&F->anc_min, wmin);
+      sf_smem_red_max_u32(&F->anc_max, wmax);
+    }
+  }
   __syncthreads();
 
   const int n_out = all ? cnt : K;
@@ -3414,57 +3484,6 @@ __device__ __noinline__ void select_beam_v4() {
     return;
   }
 
-  if (anc_mode == 0) {
-    for (int k = tid; k < n_out; k += NT) {
-      const uint32_t uv = new_bG[k];
-      bt_or_anc_nxt[k] = ((uint32_t)sel_jb[k] << KS_C) | (uv & MASK_SYM);
-      bGM[k].x = uv;
-    }
-  } else if (anc_mode == 2) {
-    uint32_t l_amin = 0xFFFFFFFFu, l_amax = 0u;
-    for (int k = tid; k < n_out; k += NT) {
-      const uint32_t uv = new_bG[k];
-      bt_or_anc_nxt[k] = uv;
-      bGM[k].x = uv;
-      l_amin = min(l_amin, uv);
-      l_amax = max(l_amax, uv);
-    }
-    const uint32_t wmin = __reduce_min_sync(FULL, l_amin);
-    const uint32_t wmax = __reduce_max_sync(FULL, l_amax);
-    if (sf_elect_one() && wmax >= wmin) {
-      sf_smem_red_min_u32(&F->anc_min, wmin);
-      sf_smem_red_max_u32(&F->anc_max, wmax);
-    }
-  } else if (anc_mode == 3) {
-    uint32_t l_amin = 0xFFFFFFFFu, l_amax = 0u;
-    for (int k = tid; k < n_out; k += NT * 2) {
-      const int k1 = k + NT;
-      const uint32_t a0 = anc_cur[sel_jb[k]];
-      const uint32_t a1 = (k1 < n_out) ? anc_cur[sel_jb[k1]] : a0;
-      const uint32_t g0 = new_bG[k];
-      const uint32_t g1 = (k1 < n_out) ? new_bG[k1] : 0u;
-      bt_or_anc_nxt[k] = a0;
-      bGM[k].x = g0;
-      l_amin = min(l_amin, a0);
-      l_amax = max(l_amax, a0);
-      if (k1 < n_out) {
-        bt_or_anc_nxt[k1] = a1;
-        bGM[k1].x = g1;
-        l_amin = min(l_amin, a1);
-        l_amax = max(l_amax, a1);
-      }
-    }
-    const uint32_t wmin = __reduce_min_sync(FULL, l_amin);
-    const uint32_t wmax = __reduce_max_sync(FULL, l_amax);
-    if (sf_elect_one() && wmax >= wmin) {
-      sf_smem_red_min_u32(&F->anc_min, wmin);
-      sf_smem_red_max_u32(&F->anc_max, wmax);
-    }
-  } else {
-    for (int k = tid; k < n_out; k += NT) bGM[k].x = new_bG[k];
-  }
-
-  if (anc_mode == 2 || anc_mode == 3) __syncthreads();
   if (tid == 0) {
     F->Kcur = n_out;
     const float mmin = __uint_as_float(umin0), mmax = __uint_as_float(F->umax_sel);
@@ -3852,18 +3871,20 @@ __device__ __noinline__ void run_pass_v4() {
         if (nu <= 0) { __syncthreads(); if (tid == 0) F->tile_ok = 0; __syncthreads(); return; }
         if (is_p1_last) {
           // Pass-1 final step: exact min (cost, g) directly from buf_uniq (skips select_beam + pass0_pick_best!)
-          const uint2* const bGM = L::bGM();
-          const uint2* const buf_uniq = F->buf_uniq_ptr;
+          const uint32_t* const buf_uniq_c = F->buf_uniq_c_ptr;
+          const uint32_t* const buf_uniq_u = F->buf_uniq_u_ptr;
+          const uint16_t* const buf_uniq_jb = F->buf_uniq_jb_ptr;
           const int lane = tid & 31, wid = tid >> 5;
           unsigned long long best_k = ~0ull;
           int best_jb = -1;
           for (int i = tid; i < nu; i += NT) {
-            const uint2 cl = buf_uniq[i];
-            const uint32_t low = cl.y;
-            const uint32_t jb = low >> KS_C;
-            const uint32_t uv = ((bGM[jb].x << KS_C) | (low & L::MASK_SYM)) & L::MASK_G;
-            const unsigned long long key = ((unsigned long long)cl.x << 32) | (unsigned long long)uv;
-            if (key < best_k) { best_k = key; best_jb = (int)jb; }
+            const uint32_t raw_u = buf_uniq_u[i];
+            const uint32_t uv = L::PACK_UJB ? (raw_u & L::MASK_G) : raw_u;
+            const unsigned long long key = ((unsigned long long)buf_uniq_c[i] << 32) | (unsigned long long)uv;
+            if (key < best_k) {
+              best_k = key;
+              best_jb = (int)(L::PACK_UJB ? (raw_u >> L::U_BITS) : (uint32_t)buf_uniq_jb[i]);
+            }
           }
           #pragma unroll
           for (int off = 16; off > 0; off >>= 1) {
@@ -3975,7 +3996,13 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v4_fast_kern(
     uint32_t* p = io.pool + (size_t)blockIdx.x * per_blk;
     F->bt_tile = p; p += (size_t)62u * (size_t)io.K;
     F->buf_raw_ptr = reinterpret_cast<uint2*>(p); p += (size_t)(2 * L::BUF_RAW);
-    F->buf_uniq_ptr = reinterpret_cast<uint2*>(p); p += (size_t)(2 * BUF_UNIQ_V);
+    F->buf_uniq_c_ptr = p; p += (size_t)BUF_UNIQ_V;
+    F->buf_uniq_u_ptr = p; p += (size_t)BUF_UNIQ_V;
+    if constexpr (L::PACK_UJB) {
+      F->buf_uniq_jb_ptr = nullptr;
+    } else {
+      F->buf_uniq_jb_ptr = reinterpret_cast<uint16_t*>(p); p += (size_t)BUF_UNIQ_V;
+    }
     F->tie_tmp_ptr = reinterpret_cast<unsigned long long*>(p); p += (size_t)(2 * HT_N_V);
     F->tie_out_ptr = p;
   }

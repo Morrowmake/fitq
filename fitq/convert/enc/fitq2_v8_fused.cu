@@ -1270,7 +1270,9 @@ __device__ __noinline__ void prepare_v8(const V8FastIO& io) {
                 sum_q2 += qv * qv;
                 bmq1 |= ((uint32_t)(uint8_t)(int8_t)(-qv) << (8 * v));
             }
-            const float A = ((float)(S * S) / (eff_u * eff_u)) * 1.0005f;
+            // Slight slope margin on Q2 (S=2) absorbs linear DP4A quantization slack across smaller (T - M_j),
+            // reducing false positives with exact discrete per-lane slack guaranteeing 0 false negatives.
+            const float A = ((float)(S * S) / (eff_u * eff_u)) * ((MODE == MODE_Q2) ? 1.06f : 1.0005f);
             F->dp_bmq0 = bmq0;
             F->dp_bmq1 = bmq1;
             F->dp_bmq2367 = (bmq0 >> 16) | (bmq1 & 0xFFFF0000u);
