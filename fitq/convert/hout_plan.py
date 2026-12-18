@@ -344,8 +344,9 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
                             f"{mans[0].get('width_map_sha256')!r} (--width-map must match across blocks)")
         if (m.get("kl_mask_sha256") is not None) != (mans[0].get("kl_mask_sha256") is not None):
             raise HoutError(f"{p}: kl_mask_sha256 presence differs from the first block (--kl-mask must match across blocks)")
-        if kl_mask is not None and m.get("kl_mask_sha256") is not None:
-            if m["kl_mask_sha256"] != _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]]):
+        if kl_mask is not None:
+            want_km_sha = _kl_mask_sha256(kl_mask[r0:r0 + m["rows"]])
+            if m.get("kl_mask_sha256") != want_km_sha:
                 raise HoutError(f"{p}: kl_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of kl_mask")
         if valid_mask is not None:
             sub_vm = valid_mask[r0:r0 + m["rows"]]
@@ -354,8 +355,9 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
                 raise HoutError(f"{p}: valid_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of valid_mask")
         if (m.get("domain_weight_sha256") is not None) != (mans[0].get("domain_weight_sha256") is not None):
             raise HoutError(f"{p}: domain_weight_sha256 presence differs from the first block (--domain-weighting must match across blocks)")
-        if domain_scales is not None and m.get("domain_weight_sha256") is not None:
-            if m["domain_weight_sha256"] != _hout_domain_scales_sha256(domain_scales[r0:r0 + m["rows"]]):
+        if domain_scales is not None:
+            want_dw_sha = _hout_domain_scales_sha256(domain_scales[r0:r0 + m["rows"]])
+            if m.get("domain_weight_sha256") != want_dw_sha:
                 raise HoutError(f"{p}: domain_weight_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of domain_scales")
         r0 += m["rows"]
     if r0 != N:

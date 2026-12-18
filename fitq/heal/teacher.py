@@ -57,6 +57,9 @@ def _path_content_fingerprint(p: Path) -> str:
             "manifest.json",
             "meta.json",
             "config.json",
+            "tokenizer.json",
+            "tokenizer_config.json",
+            "chat_template.jinja",
             "model.safetensors.index.json",
             "tokens.pt",
             "kl_mask.pt",
@@ -72,11 +75,17 @@ def _path_content_fingerprint(p: Path) -> str:
                         if not buf:
                             break
                         h.update(buf)
-        # For model dirs without index.json, include sorted safetensors names + sizes
+        # Include sorted safetensors names + sizes + head/tail 64 KiB content samples to catch same-size weight swaps
         st_files = sorted(rp.glob("*.safetensors"))
         if st_files:
             for sf in st_files:
-                h.update(f"st:{sf.name}:{sf.stat().st_size}\0".encode("utf-8"))
+                sz = sf.stat().st_size
+                h.update(f"st:{sf.name}:{sz}\0".encode("utf-8"))
+                with open(sf, "rb") as f:
+                    h.update(f.read(65536))
+                    if sz > 65536:
+                        f.seek(max(0, sz - 65536))
+                        h.update(f.read(65536))
         return h.hexdigest()
     h.update(f"missing:{rp}".encode("utf-8"))
     return h.hexdigest()
@@ -161,6 +170,12 @@ def prepare_train_val_splits(
     if not src_p.exists():
         raise FileNotFoundError(f"calibration text not found: {src_p}")
 
+    if val_path is not None:
+        vp = Path(val_path)
+        if not vp.exists():
+            raise FileNotFoundError(f"val text not found: {vp}")
+        return src_p, vp
+
     # Prebuilt calibration dir (tokens.pt): handled directly by build_teacher_cache
     if src_p.is_dir() and (src_p / "tokens.pt").is_file():
         return src_p, src_p
@@ -168,8 +183,8 @@ def prepare_train_val_splits(
     split_dir = work_dir / "heal_splits"
     split_dir.mkdir(parents=True, exist_ok=True)
     src_tag = _path_content_fingerprint(src_p)[:12]
-    tr_out = split_dir / f"train_{src_tag}_{train_rows}_s{seed}.jsonl.gz"
-    va_out = split_dir / f"val_{src_tag}_{val_rows}_s{seed}.jsonl.gz"
+    tr_out = split_dir / f"train_{src_tag}_tr{train_rows}_va{val_rows}_s{seed}.jsonl.gz"
+    va_out = split_dir / f"val_{src_tag}_tr{train_rows}_va{val_rows}_s{seed}.jsonl.gz"
     if tr_out.is_file() and va_out.is_file():
         return tr_out, va_out
 
@@ -241,11 +256,36 @@ def prepare_train_val_splits(
         if not moved:
             break
     if not train_lines or not val_lines:
-        # Tiny corpus fallback: deterministic non-overlapping split
+        # Strict disjoint fallback on tiny corpora: NEVER reuse validation lines in training!
+        if len(all_lines) < 2:
+            raise RuntimeError(
+                f"calibration source {src_p} has only {len(all_lines)} document(s); "
+                "need >= 2 distinct documents for leak-free train/val healing splits"
+            )
         rng.shuffle(all_lines)
         n_v = max(1, min(val_rows, len(all_lines) // 5))
+        if n_v >= len(all_lines):
+            n_v = 1
         val_lines = all_lines[:n_v]
-        train_lines = all_lines[n_v : n_v + train_rows] or all_lines[:n_v]
+        v_sh2: set[bytes] = set()
+        v_ids2: set[str] = set()
+        for ln in val_lines:
+            obj = json.loads(ln)
+            did = _doc_id(obj)
+            if did:
+                v_ids2.add(did)
+            v_sh2.update(_shingles13(_doc_text(obj)))
+        train_lines = [
+            ln for ln in all_lines[n_v:]
+            if not (
+                (_doc_id(json.loads(ln)) in v_ids2 and _doc_id(json.loads(ln)) is not None)
+                or (v_sh2 and any(h in v_sh2 for h in _shingles13(_doc_text(json.loads(ln)))))
+            )
+        ][:train_rows]
+        if not train_lines:
+            raise RuntimeError(
+                f"calibration source {src_p} could not produce any disjoint training rows after removing validation overlap"
+            )
     rng.shuffle(train_lines)
 
     with gzip.open(tr_out, "wt", encoding="utf-8") as ft:
@@ -464,6 +504,7 @@ def load_train_val_tokens(
             raise RuntimeError("Prebuilt calibration split has zero scored tokens after causal masking.")
         return tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats
 
+    tr_dids_sel: list[str] = []
     if train_is_prebuilt:
         tr_all_ids, tr_all_sm, tr_doms, _tr_dids = _load_prebuilt_dir_tensors(
             train_src, seq_len=seq_len, base_rows_only=True,
@@ -475,6 +516,7 @@ def load_train_val_tokens(
         tr_ids = tr_all_ids.index_select(0, tr_t).contiguous()
         tr_sm = tr_all_sm.index_select(0, tr_t).contiguous()
         tr_cats = [tr_doms[i] for i in keep_tr]
+        tr_dids_sel = [_tr_dids[i] for i in keep_tr]
     else:
         tr_ids, _tr_vm, tr_sm, tr_info = _load_eval_tokens(
             [str(train_src)], orig_dir, max_rows=train_rows, seq_len=seq_len,
@@ -482,6 +524,7 @@ def load_train_val_tokens(
         )
         tr_cats = list(tr_info["row_categories"])
 
+    va_dids_sel: list[str] = []
     if val_is_prebuilt:
         va_all_ids, va_all_sm, va_doms, _va_dids = _load_prebuilt_dir_tensors(
             val_src, seq_len=seq_len, base_rows_only=True,
@@ -493,12 +536,42 @@ def load_train_val_tokens(
         va_ids = va_all_ids.index_select(0, va_t).contiguous()
         va_sm = va_all_sm.index_select(0, va_t).contiguous()
         va_cats = [va_doms[i] for i in keep_va]
+        va_dids_sel = [_va_dids[i] for i in keep_va]
     else:
         va_ids, _va_vm, va_sm, va_info = _load_eval_tokens(
             [str(val_src)], orig_dir, max_rows=val_rows, seq_len=seq_len,
             score_tokens="auto", trust_remote_code=trust_remote_code,
         )
         va_cats = list(va_info["row_categories"])
+
+    # Cross-source leakage guard: refuse overlapping root doc_ids or identical token rows!
+    if tr_dids_sel and va_dids_sel:
+        real_tr_dids = {d for d in tr_dids_sel if not d.startswith("row_")}
+        real_va_dids = {d for d in va_dids_sel if not d.startswith("row_")}
+        shared_dids = real_tr_dids & real_va_dids
+        if shared_dids:
+            raise RuntimeError(
+                f"train/val leakage detected: {len(shared_dids)} shared root doc_id(s) across {train_src} and {val_src}"
+            )
+    tr_row_hashes = {hashlib.sha256(tr_ids[i].numpy().tobytes()).hexdigest() for i in range(int(tr_ids.shape[0]))}
+    va_row_hashes = {hashlib.sha256(va_ids[i].numpy().tobytes()).hexdigest() for i in range(int(va_ids.shape[0]))}
+    if tr_row_hashes & va_row_hashes:
+        raise RuntimeError(
+            f"train/val leakage detected: {len(tr_row_hashes & va_row_hashes)} identical token row(s) shared across "
+            f"{train_src} and {val_src}"
+        )
+
+    # Align sequence widths if separate train/val sources had different natural seq_len
+    if int(tr_ids.shape[1]) != int(va_ids.shape[1]):
+        max_s = max(int(tr_ids.shape[1]), int(va_ids.shape[1]))
+        if int(tr_ids.shape[1]) < max_s:
+            pad_n = max_s - int(tr_ids.shape[1])
+            tr_ids = F.pad(tr_ids, (0, pad_n), value=0).contiguous()
+            tr_sm = F.pad(tr_sm, (0, pad_n), value=False).contiguous()
+        if int(va_ids.shape[1]) < max_s:
+            pad_n = max_s - int(va_ids.shape[1])
+            va_ids = F.pad(va_ids, (0, pad_n), value=0).contiguous()
+            va_sm = F.pad(va_sm, (0, pad_n), value=False).contiguous()
 
     if int(tr_sm.sum().item()) <= 0 or int(va_sm.sum().item()) <= 0:
         raise RuntimeError("Train/val split has zero scored tokens after causal masking.")

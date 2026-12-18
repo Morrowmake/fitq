@@ -450,8 +450,21 @@ def compute_blended_expert_weights(
         f_eq += float(norm_w[dom]) * vec
     f_eb, _ = shrink_expert_fisher_eb(f_eq, tot_hits, k0=k0_f)
 
-    h_mean = float(tot_hits.mean())
-    h_norm = (tot_hits / h_mean) if h_mean > 1e-12 else np.ones(n_e, dtype=np.float64)
+    if domain_weights is not None:
+        # Workload-weighted routing frequency prior (immune to duplicating a domain's row count),
+        # while retaining raw tot_hits above for statistical EB confidence.
+        freq_w = np.zeros(n_e, dtype=np.float64)
+        for dom, _f_arr, h_arr in active_triples:
+            if dom not in norm_w:
+                continue
+            hs = float(h_arr.sum())
+            if hs > 1e-12:
+                freq_w += float(norm_w[dom]) * (h_arr / hs)
+        fm = float(freq_w.mean())
+        h_norm = (freq_w / fm) if fm > 1e-12 else np.ones(n_e, dtype=np.float64)
+    else:
+        h_mean = float(tot_hits.mean())
+        h_norm = (tot_hits / h_mean) if h_mean > 1e-12 else np.ones(n_e, dtype=np.float64)
     w_raw = (np.maximum(h_norm, float(freq_floor)) ** float(freq_alpha)) * (
         np.maximum(f_eb, 0.0) ** float(fisher_beta)
     )
@@ -584,6 +597,7 @@ def build_personal_calibration_stages(
             "extra_coverage_rows": 0,
             "seq_len": int(eff_seq_len),
             "domain_weights": None,
+            "seed": int(seed_val),
             "pack_mode": str(pack_mode),
             "no_stitch": bool(no_stitch),
             "pad_coverage_from_default": False,
@@ -597,7 +611,7 @@ def build_personal_calibration_stages(
         })
 
     pers_sens_dir = work_dir / "sensitivity_personal"
-    max_rows, n_probes = fisher_rows_probes(quality)
+    max_rows, n_probes = fisher_rows_probes(quality, fast_conversion=bool(opts.get("fast_conversion", False)))
 
     def _pfisher_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
         cmd = [

@@ -684,6 +684,12 @@ class SharedHoutReducer:
         self._stop_ev.set()
 
     def _base_sig(self) -> dict[str, Any]:
+        from fitq.convert.sources import _mask_sha256
+        from fitq.text.kl_mask import (
+            hout_domain_scales_sha256 as _hout_domain_scales_sha256,
+            kl_mask_sha256 as _kl_mask_sha256,
+        )
+
         return {
             "builder": BUILDER,
             "version": VERSION,
@@ -694,6 +700,15 @@ class SharedHoutReducer:
             "n_ranks": self.n_ranks,
             "n_chunks": self.n_chunks,
             "reduce_dtype": self.reduce_dtype,
+            "kl_mask_sha256": (_kl_mask_sha256(self.kl_mask) if self.kl_mask is not None else None),
+            "valid_mask_sha256": (
+                _mask_sha256(self.valid_mask)
+                if (self.valid_mask is not None and not bool(self.valid_mask.all().item()))
+                else None
+            ),
+            "domain_weight_sha256": (
+                _hout_domain_scales_sha256(self.domain_scales) if self.domain_scales is not None else None
+            ),
         }
 
     def _check_abort_or_stop(self) -> None:
@@ -1004,6 +1019,29 @@ class SharedHoutReducer:
             for opt in ("arith", "position_weights", "width_map_sha256"):
                 if m.get(opt) != ref.get(opt):
                     raise HoutError(f"rank {r}: {opt} differs from rank 0")
+            from fitq.convert.sources import _mask_sha256
+            from fitq.text.kl_mask import (
+                hout_domain_scales_sha256 as _hout_domain_scales_sha256,
+                kl_mask_sha256 as _kl_mask_sha256,
+            )
+
+            want_km = _kl_mask_sha256(self.kl_mask[r0 : r0 + rows_r]) if self.kl_mask is not None else None
+            if m.get("kl_mask_sha256") != want_km:
+                raise HoutError(f"rank {r}: kl_mask_sha256 {m.get('kl_mask_sha256')!r} != expected {want_km!r}")
+            if self.valid_mask is not None:
+                sub_vm = self.valid_mask[r0 : r0 + rows_r]
+                want_vm = None if bool(sub_vm.all().item()) else _mask_sha256(sub_vm)
+            else:
+                want_vm = None
+            if m.get("valid_mask_sha256") != want_vm:
+                raise HoutError(f"rank {r}: valid_mask_sha256 {m.get('valid_mask_sha256')!r} != expected {want_vm!r}")
+            want_dw = (
+                _hout_domain_scales_sha256(self.domain_scales[r0 : r0 + rows_r])
+                if self.domain_scales is not None
+                else None
+            )
+            if m.get("domain_weight_sha256") != want_dw:
+                raise HoutError(f"rank {r}: domain_weight_sha256 {m.get('domain_weight_sha256')!r} != expected {want_dw!r}")
             r0 += rows_r
         if r0 != N:
             raise HoutError(f"shared reduce ranks cover rows 0..{r0 - 1}, expected {N}")

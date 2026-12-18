@@ -181,6 +181,7 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
         out_unb,
         rows=4,
         seq_len=32,
+        pack_mode="pack",
         tokenizer=tok,
         prefer_unbroken=True,
         no_stitch=False,
@@ -207,6 +208,7 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
             tmp_path / "out_nostitch_fail",
             rows=2,
             seq_len=32,
+            pack_mode="pack",
             tokenizer=tok,
             no_stitch=True,
         )
@@ -218,6 +220,7 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
         tmp_path / "out_fallback",
         rows=2,
         seq_len=32,
+        pack_mode="pack",
         tokenizer=tok,
         prefer_unbroken=True,
         no_stitch=False,

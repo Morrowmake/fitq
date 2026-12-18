@@ -217,11 +217,12 @@ def validate_or_resolve_calib_domain_weights(
         | set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
         | set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     )
-    overlap = cats & canonical_union
-    if len(cats) >= 5 and len(overlap) >= 4:
+    # Refuse strict canonical subsets with >= 4 canonical domains (e.g., 1 or 2 dropped canonical domains),
+    # while allowing legitimate user supersets that add custom domains alongside canonical names.
+    if len(cats) >= 4 and cats.issubset(canonical_union):
         raise ValueError(
-            f"unrecognized multi-domain calibration schema {sorted(cats)} overlaps canonical domains {sorted(overlap)} "
-            "but matches none of v5/v4/v3 exactly; pass explicit --domain-weights or fix domain names "
+            f"unrecognized multi-domain calibration schema {sorted(cats)} is an incomplete canonical subset "
+            "matching none of v5/v4/v3 exactly; pass explicit --domain-weights or restore missing canonical domains "
             "(refusing silent char-proportional fallback)"
         )
     return None

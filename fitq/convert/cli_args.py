@@ -227,6 +227,8 @@ def parser():
                         "Recipe key hout_sums when not ieee")
     p.add_argument("--hout-domain-weighting", default="auto", choices=["auto", "off"],
                    help="scored-token domain weighting for H_out: auto (default) | off")
+    p.add_argument("--hout-kl-mask", default="auto", choices=["auto", "off"],
+                   help="assistant-only KL mask policy for H_out: auto (default) | off")
     p.add_argument("--role-code", action="append", default=[],
                    metavar="ROLE=CODE[:EFFORT]|ROLE=plain8|ROLE=plain6|ROLE=exact|experts=asis",
                    help="per-role code of the trunk (policy, per-tensor widths; repeatable): ROLE one of the "

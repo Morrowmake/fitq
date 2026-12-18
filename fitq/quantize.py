@@ -252,6 +252,7 @@ def plan_signature(plan: dict) -> str:
         **({"expert_safe_floor": True} if plan.get("expert_safe_floor") else {}),
         **({"personal_layer_weight": float(plan["personal_layer_weight"])} if plan.get("personal_layer_weight") is not None else {}),
         **({"personalize_sha256": plan.get("personalize_sha256")} if plan.get("personalize_sha256") else {}),
+        **({"calib_sources_sha256": plan.get("calib_sources_sha256")} if plan.get("calib_sources_sha256") else {}),
         "vision": plan.get("vision"),
         "mtp": plan.get("mtp"),
         **({"mtp_code": plan.get("mtp_code")} if plan.get("mtp_code") is not None else {}),
@@ -308,7 +309,10 @@ def _validate_text_inputs(text_specs: list[str] | None, domain_weights: str | No
     used_default = not text_specs
     used_bundled = False
     if used_default:
-        def_spec, used_bundled = _resolve_default_calib()
+        try:
+            def_spec, used_bundled = _resolve_default_calib()
+        except text_ingest.IngestError as e:
+            raise QuantizeError(str(e)) from None
         eff_specs = [def_spec]
     else:
         eff_specs = text_specs
@@ -1011,7 +1015,22 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             hout_rows = pre_total
             eff_base_rows = pre_total
         # Validate prebuilt calibration manifest/masks and refuse stitched rows on hybrid/SSM models unless --pack-mode pack.
-        _pm = text_ingest._verify_prebuilt_calib_dir(effective_text_dir)
+        try:
+            _pm = text_ingest._verify_prebuilt_calib_dir(effective_text_dir)
+        except text_ingest.IngestError as e:
+            raise QuantizeError(str(e)) from None
+        calib_sources_sha256 = hashlib.sha256(
+            json.dumps(
+                {
+                    "prebuilt": True,
+                    "files": _pm.get("files"),
+                    "domain_weights": _pm.get("domain_weights"),
+                    "ingest_signature": _pm.get("ingest_signature"),
+                },
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        ).hexdigest()
         _b_st = int(_pm.get("base_stitched_rows") or 0)
         if _b_st > 0:
             from fitq.text.schema import detect_conv_seam_width
@@ -1055,6 +1074,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             else (dict(text_ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS) if used_bundled_default else None)
         )
         eff_text_specs = list(a.text) if a.text else [parsed_text[0][1]]
+        try:
+            _raw_src_meta, _ = text_ingest._fingerprint_sources(parsed_text)
+        except text_ingest.IngestError as e:
+            raise QuantizeError(str(e)) from None
+        calib_sources_sha256 = hashlib.sha256(
+            json.dumps(_raw_src_meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()
         ingest_meta = {
             "specs": eff_text_specs,
             "model": str(model_dir),
@@ -1348,6 +1374,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
         "toolchain": _collect_toolchain_metadata(),
+        "calib_sources_sha256": calib_sources_sha256,
         "stages": stages,
     }
     if auto_map_summary is not None:

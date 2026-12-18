@@ -435,3 +435,280 @@ def test_heal_preserves_raw_anchor_enforces_doc_disjoint_honors_val_and_invalida
     assert int(e_full_m.sum().item()) == 6 * 9
     assert int(e_score_m.sum().item()) == 6 * 9
     assert not bool(e_full_m[:, 9:].any().item())
+
+
+# ---------------------------------------------------------------------------
+# 6. Astra P0/P1 adversarial tests (coverage pad, mid-slice crossing, reload,
+#    looped app_n, reducer rank verify, eval mask corrupt, heal leakage, shards)
+# ---------------------------------------------------------------------------
+def test_p0_1_coverage_padding_and_extra_hin_in_place_cache_invalidation(tmp_path):
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({"model_type": "qwen2", "vocab_size": 1000}))
+
+    src = tmp_path / "short_user.jsonl"
+    src.write_text(
+        "\n".join(json.dumps({"category": "chat", "text": f"user_doc_{i} " * 40}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    pad_src = tmp_path / "pad_default.jsonl"
+    pad_src.write_text(
+        "\n".join(json.dumps({"category": "code", "text": f"pad_doc_{i} " * 40}) for i in range(12)) + "\n",
+        encoding="utf-8",
+    )
+    hin_src = tmp_path / "hin.jsonl"
+    hin_src.write_text(
+        "\n".join(json.dumps({"category": "raw_anchor", "text": f"hin_v1_{i} " * 40}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    out_dir = tmp_path / "out_pad"
+    res1 = text_ingest.ingest_calibration_text(
+        [str(src)], model_dir, out_dir,
+        rows=2, extra_coverage_rows=6, seq_len=32,
+        extra_hin_specs=[str(hin_src)], extra_hin_rows=2,
+        default_coverage_path=pad_src, tokenizer=_DummyTok(), seed=0,
+    )
+    assert res1["manifest"]["coverage_padded_rows"] > 0
+
+    # In-place edit of extra_hin file must invalidate ingest cache!
+    hin_src.write_text(
+        "\n".join(json.dumps({"category": "raw_anchor", "text": f"hin_v2_CHANGED_{i} " * 40}) for i in range(4)) + "\n",
+        encoding="utf-8",
+    )
+    res2 = text_ingest.ingest_calibration_text(
+        [str(src)], model_dir, out_dir,
+        rows=2, extra_coverage_rows=6, seq_len=32,
+        extra_hin_specs=[str(hin_src)], extra_hin_rows=2,
+        default_coverage_path=pad_src, tokenizer=_DummyTok(), seed=0,
+    )
+    assert not res2.get("resumed")
+    assert res2["manifest"]["ingest_signature"] != res1["manifest"]["ingest_signature"]
+
+
+def test_p0_2_3_4_capshard_mid_slice_crossing_reload_and_looped_app_n(tmp_path):
+    from fitq.convert.capture import SpilledCalls, load_calls
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT
+    from fitq.convert.runtime import capshard
+
+    ex = _MiniExperts(E=2, D=8, I=6)
+    torch.manual_seed(19)
+    # Astra exact counterexample: Quota=5, Base=[4,1], CallA=[+1,+1], CallB=[+10,+3] -> serial MUST be [5,5] NOT [15,5]!
+    x_base = torch.randn(5, 8)
+    idx_base = torch.tensor([[0], [0], [0], [0], [1]], dtype=torch.long)
+    wt_base = torch.ones(5, 1)
+
+    x_a = torch.randn(2, 8) * 10.0
+    idx_a = torch.tensor([[0], [1]], dtype=torch.long)
+    wt_a = torch.ones(2, 1)
+
+    x_b = torch.randn(13, 8) * 200.0
+    idx_b = torch.tensor([[0]] * 10 + [[1]] * 3, dtype=torch.long)
+    wt_b = torch.ones(13, 1)
+
+    # Serial ground truth
+    tap_ser = ExpertTap(ex, [0, 1])
+    tap_ser.feed(x_base, idx_base, wt_base)
+    tap_ser.feed(x_a, idx_a, wt_a, topup_quota=5)
+    tap_ser.feed(x_b, idx_b, wt_b, topup_quota=5)
+    res_ser = tap_ser.result()
+    assert int(res_ser["n"][0]) == 5 and int(res_ser["n"][1]) == 5
+
+    # Capshard online + mid-slice crossing -> must route slice to tail_calls and match serial!
+    capd = tmp_path / "cap"
+    sdir = capd / "s0"
+    sdir.mkdir(parents=True)
+    on_base = OnlineExpertTap(ex)
+    on_base.feed_fallback(x_base, idx_base, wt_base)
+    bg_meta = on_base.write_packed_bin(sdir / "base_gram.bin", dtype=torch.float32)
+
+    on_pool = OnlineExpertTap(ex)
+    on_pool.feed_fallback(x_a, idx_a, wt_a, topup_only=True)
+    on_pool.feed_fallback(x_b, idx_b, wt_b, topup_only=True)
+    pg_meta = on_pool.write_packed_bin(sdir / "pool_gram.bin", dtype=torch.float32)
+
+    sp = SpilledCalls(sdir)
+    sp.append((x_a, idx_a, wt_a))
+    sp.append((x_b, idx_b, wt_b))
+    sp.flush()
+
+    part = {
+        "slice": 0,
+        "base_per_call": [torch.tensor([4, 1], dtype=torch.long)],
+        "base_ntok": [5],
+        "pool_per_call": [torch.tensor([1, 1], dtype=torch.long), torch.tensor([10, 3], dtype=torch.long)],
+        "pool_ntok": [2, 13],
+        "pool_calls": 2,
+        "calls": {
+            "format": ONLINE_GRAM_FORMAT,
+            "dir": "s0",
+            "base_gram": bg_meta,
+            "pool_gram": pg_meta,
+            "base_includes_pool": False,
+            "pool_shards": list(sp.shards),
+        },
+    }
+    recd_m = capshard.merge_routing([part], 2, stop_at=5)
+    assert recd_m.keep == [2]
+    assert int(recd_m.counts[0]) == 5 and int(recd_m.counts[1]) == 5
+
+    merged = capshard.merge_calls([part], recd_m.keep, capd, stop_at=5)
+    assert merged.has_tail_calls and merged.topup_quota == 5
+
+    # P0-3: serialize & reload PrecomputedExpertGrams + SpilledCalls preserves topup_quota/topup_start
+    idx_p = capd / "L000.calls.pt"
+    merged.write_index(idx_p)
+    reloaded = load_calls(idx_p)
+    assert reloaded.topup_quota == 5 and reloaded.has_tail_calls
+
+    tap_re = ExpertTap(ex, [0, 1])
+    reloaded.load_into_tap(tap_re)
+    for ci, (x, idx, w, *pw) in enumerate(reloaded.tail_calls):
+        tap_re.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=reloaded.topup_quota)
+    res_re = tap_re.result()
+    assert int(res_re["n"][0]) == 5 and int(res_re["n"][1]) == 5
+    assert torch.allclose(res_re["Hall"], res_ser["Hall"], atol=1e-5)
+    assert torch.allclose(res_re["Ad"], res_ser["Ad"], atol=1e-5)
+    assert torch.allclose(res_re["R"][0], res_ser["R"][0], atol=1e-3)
+    assert torch.allclose(res_re["R"][1], res_ser["R"][1], atol=1e-3)
+
+    # SpilledCalls write_index / load_calls preserves topup_start & topup_quota
+    sp_idx = capd / "L001.calls.pt"
+    sp.topup_start = 1
+    sp.topup_quota = 5
+    sp.write_index(sp_idx)
+    sp_re = load_calls(sp_idx)
+    assert sp_re.topup_start == 1 and sp_re.topup_quota == 5
+
+    # P0-4: Looped MoE app 2 uses app_n (starts at 0 after load_state) instead of cumulative n=10!
+    tap_app1 = ExpertTap(ex, [0, 1])
+    tap_app1.feed(x_base, idx_base, wt_base)
+    tap_app1.feed(x_base, idx_base, wt_base)
+    st1 = tap_app1.save_state(include_hall=True)
+
+    tap_app2 = ExpertTap(ex, [0, 1])
+    tap_app2.load_state(st1)
+    assert int(tap_app2.n[0]) == 8 and int(tap_app2.app_n[0]) == 0
+    tap_app2.feed(x_base, idx_base, wt_base)              # app2 base: app_n=[4, 1], total n=[12, 3]
+    tap_app2.feed(x_a, idx_a, wt_a, topup_quota=5)        # app2 topup: both < 5 -> app_n=[5, 2], total n=[13, 4]
+    tap_app2.feed(x_b, idx_b, wt_b, topup_quota=5)        # expert 0 app_n==5 frozen; expert 1 gets +3 -> total n=[13, 7]
+    res_app2 = tap_app2.result()
+    assert int(res_app2["n"][0]) == 13 and int(res_app2["n"][1]) == 7
+
+
+def test_p0_5_6_7_reducer_validation_eval_mask_corrupt_heal_leakage_and_fisher_merge(tmp_path):
+    from fitq.budget.fisher_sens import FISHER_SHARD_SCHEMA, merge_fisher_shards
+    from fitq.convert.hout_plan import HoutError
+    from fitq.convert.hout_reduce import SharedHoutReducer
+    from fitq.eval_text import EvalError
+
+    # P0-5: SharedHoutReducer._validate_rank_metas rejects mismatched domain_weight_sha256
+    ids = torch.ones((4, 8), dtype=torch.int64)
+    km = torch.ones((4, 8), dtype=torch.bool)
+    ds = torch.tensor([1.2, 1.2, 0.8, 0.8], dtype=torch.float32)
+    red = SharedHoutReducer(
+        out_dir=tmp_path / "hout_out", work_dir=tmp_path / "hout_w", stage_dir=tmp_path / "hout_s",
+        n_ranks=2, n_chunks=1, ids=ids, text={"text_id": "t", "ids_sha256": "x", "rows": 4},
+        seed=0, kl_mask=km, domain_scales=ds,
+    )
+    sig_w = red._base_sig()
+    red_unw = SharedHoutReducer(
+        out_dir=tmp_path / "hout_out2", work_dir=tmp_path / "hout_w2", stage_dir=tmp_path / "hout_s2",
+        n_ranks=2, n_chunks=1, ids=ids, text={"text_id": "t", "ids_sha256": "x", "rows": 4},
+        seed=0, kl_mask=km, domain_scales=None,
+    )
+    assert sig_w["domain_weight_sha256"] != red_unw._base_sig()["domain_weight_sha256"]
+
+    from fitq.convert.sources import ids_sha256
+    metas_bad = [
+        {
+            "row0": 0, "rows": 2, "seq_len": 8, "seed": 0, "builder": "fitq.convert.hout", "version": 2,
+            "model": {"m": 1}, "rows_sha256": ids_sha256(ids[:2]),
+            "kl_mask_sha256": kl_mask_sha256(km[:2]),
+            "domain_weight_sha256": hout_domain_scales_sha256(ds[:2]),
+        },
+        {
+            "row0": 2, "rows": 2, "seq_len": 8, "seed": 0, "builder": "fitq.convert.hout", "version": 2,
+            "model": {"m": 1}, "rows_sha256": ids_sha256(ids[2:]),
+            "kl_mask_sha256": kl_mask_sha256(km[2:]),
+            "domain_weight_sha256": None,  # planted fault: unweighted rank 1!
+        },
+    ]
+    with pytest.raises(HoutError, match="domain_weight_sha256"):
+        red._validate_rank_metas(metas_bad)
+
+    # P0-6: eval_text refuses corrupted valid_mask.pt outside selected max_rows prefix!
+    d_corrupt = tmp_path / "eval_corrupt"
+    d_corrupt.mkdir()
+    toks = torch.full((4, 16), 5, dtype=torch.int64)
+    vm = torch.ones((4, 16), dtype=torch.bool)
+    km2 = torch.ones((4, 16), dtype=torch.bool)
+    import hashlib
+    torch.save(toks, d_corrupt / "tokens.pt")
+    torch.save(vm, d_corrupt / "valid_mask.pt")
+    torch.save(km2, d_corrupt / "kl_mask.pt")
+    (d_corrupt / "manifest.json").write_text(json.dumps({
+        "format": "fitq-calib-ingest/1", "rows": 4, "seq_len": 16,
+        "files": {
+            "tokens.pt": {"rows": 4, "seq_len": 16, "ids_sha256": hashlib.sha256(toks.numpy().tobytes()).hexdigest()},
+            "valid_mask.pt": {"rows": 4, "seq_len": 16, "mask_sha256": hashlib.sha256(vm.numpy().tobytes()).hexdigest()},
+            "kl_mask.pt": {"rows": 4, "seq_len": 16, "mask_sha256": hashlib.sha256(km2.numpy().tobytes()).hexdigest()},
+        },
+    }))
+    bad_vm = vm.clone()
+    bad_vm[3, 15] = False  # row 3 is outside max_rows=2 prefix!
+    torch.save(bad_vm, d_corrupt / "valid_mask.pt")
+    with pytest.raises(EvalError, match="valid_mask.pt SHA-256 mismatch"):
+        _load_eval_tokens([str(d_corrupt)], tmp_path, max_rows=2, seq_len=8, kl_mask="off", score_tokens="all")
+
+    # P0-7: One-document JSONL corpus refuses loudly (never reuses val in train!), and cross-dir shared doc_id refuses!
+    one_doc = tmp_path / "one.jsonl"
+    one_doc.write_text(json.dumps({"category": "chat", "doc_id": "only", "text": "hello world " * 20}) + "\n")
+    with pytest.raises(RuntimeError, match=">= 2 distinct documents"):
+        prepare_train_val_splits(one_doc, None, tmp_path / "w_one", train_rows=4, val_rows=2, seed=0)
+
+    def _mk_pb(d: Path, doc_ids: list[str], seq_l: int, tok_v: int):
+        d.mkdir(parents=True, exist_ok=True)
+        t = torch.full((len(doc_ids), seq_l), tok_v, dtype=torch.int64)
+        m = torch.ones((len(doc_ids), seq_l), dtype=torch.bool)
+        torch.save(t, d / "tokens.pt")
+        torch.save(m, d / "kl_mask.pt")
+        (d / "manifest.json").write_text(json.dumps({
+            "format": "fitq-calib-ingest/1", "rows": len(doc_ids), "base_rows": len(doc_ids), "seq_len": seq_l,
+            "row_categories": ["chat"] * len(doc_ids), "row_doc_ids": doc_ids,
+            "files": {
+                "tokens.pt": {"rows": len(doc_ids), "seq_len": seq_l, "ids_sha256": hashlib.sha256(t.numpy().tobytes()).hexdigest()},
+                "kl_mask.pt": {"rows": len(doc_ids), "seq_len": seq_l, "mask_sha256": hashlib.sha256(m.numpy().tobytes()).hexdigest()},
+            },
+        }))
+
+    pb_tr = tmp_path / "pb_tr"
+    pb_va_leak = tmp_path / "pb_va_leak"
+    pb_va_ok = tmp_path / "pb_va_ok"
+    _mk_pb(pb_tr, ["doc_1", "doc_2"], seq_l=16, tok_v=3)
+    _mk_pb(pb_va_leak, ["doc_2", "doc_3"], seq_l=16, tok_v=4)
+    _mk_pb(pb_va_ok, ["doc_4", "doc_5"], seq_l=12, tok_v=5)  # narrower seq_len=12!
+    with pytest.raises(RuntimeError, match="train/val leakage"):
+        load_train_val_tokens(tmp_path, pb_tr, pb_va_leak, train_rows=2, val_rows=2, seq_len=16)
+    tr_i, tr_m, _, va_i, va_m, _ = load_train_val_tokens(tmp_path, pb_tr, pb_va_ok, train_rows=2, val_rows=2, seq_len=16)
+    assert tr_i.shape[1] == va_i.shape[1] == 16  # right-padded cleanly!
+    assert not bool(va_m[:, 11:].any().item())   # padded tail masked False!
+
+    # P1 Fisher shard merge: refuses incomplete global rows and preserves explicit eb_k0=0.0
+    base_sh = {
+        "schema": FISHER_SHARD_SCHEMA, "model": "m", "num_shards": 2, "ref_spec": "fq3_eq",
+        "specs": ["fq3_eq"], "probes": 1, "seed": 0, "seq_len": 16, "n_layers": 1, "n_experts": 0,
+        "unit_uids": ["u0"], "has_head": False, "within_layer_mode": "linear",
+        "expert_accum_mode": "incoherent", "eb_k0": 0.0, "domains": ["chat"], "kl_mask": None,
+        "row_domains": ["chat"], "row_scored_tokens": [10],
+        "a_unit_by_spec": {"fq3_eq": {"u0": [[1.0]]}},
+    }
+    sh0 = tmp_path / "sh0.json"
+    sh1 = tmp_path / "sh1.json"
+    sh0.write_text(json.dumps({**base_sh, "shard": 0, "row_global_ids": [0]}))
+    sh1.write_text(json.dumps({**base_sh, "shard": 1, "row_global_ids": [2]}))  # missing row 1!
+    with pytest.raises(FisherSensitivityError, match="incomplete global row coverage"):
+        merge_fisher_shards([sh0, sh1], tmp_path / "merged_bad")
+    sh1.write_text(json.dumps({**base_sh, "shard": 1, "row_global_ids": [1]}))
+    res_m = merge_fisher_shards([sh0, sh1], tmp_path / "merged_ok")
+    assert res_m["document"]["eb_k0"] == 0.0
+

@@ -713,14 +713,14 @@ class CallLog:
             if getattr(r, "_online", None) is not None:
                 if self._pending_base_freeze:
                     self._pending_base_freeze = False
-                    # Always freeze base_gram before pool so merge_online_grams isolates MoE coverage top-up
-                    # strictly to unresolved experts (n_base < stop_at) without contaminating Hall/Ad.
+                    # Always freeze base_gram before pool and spill pool calls so merge_online_grams can isolate
+                    # MoE coverage top-up per call whenever any expert crosses stop_at mid-slice!
                     self._base_frozen = True
                     self._online_base_meta = self._write_online_gram("base")
                     r._online.reset_accum()
-                    r._spill_this_call = not bool(getattr(_XSLICE_EXACT_LOCAL, "value", False))
+                    r._spill_this_call = True
                 elif self._base_frozen:
-                    r._spill_this_call = not bool(getattr(_XSLICE_EXACT_LOCAL, "value", False))
+                    r._spill_this_call = True
                 else:
                     r._spill_this_call = False
             self.takes = bool(r.on) and (r.stop_at is None or int(r.counts.min()) < r.stop_at)
@@ -859,7 +859,11 @@ def merge_routing(parts: list, E: int, stop_at: int | None) -> SimpleNamespace:
                                        f"{p['pool_calls']}, the serial recorder takes it (counts min "
                                        f"{int(counts.min())} < {stop_at})")
                 break
-            counts += pc[kj]
+            if stop_at is not None:
+                eligible = (counts < stop_at).to(dtype=pc[kj].dtype)
+                counts += pc[kj] * eligible
+            else:
+                counts += pc[kj]
             ntok += pt[kj]
             kj += 1
         keep.append(kj)
@@ -920,24 +924,11 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
 
     E, D, I = int(sample_meta["E"]), int(sample_meta["D"]), int(sample_meta["I"])
     nd, ni, tot_elems = _triu_layout(E, D, I)
-    tail_shards: list[dict] = []
-    for p, kj in zip(parts, keep):
+    for p in parts:
         c = p["calls"]
-        if c.get("format") != ONLINE_GRAM_FORMAT:
-            if "dir" not in c:
-                raise RuntimeError("capture slices: mixed online Gram and in-memory call lists")
-            tail_shards.extend(dict(e, file=f"{c['dir']}/{e['file']}") for e in c["base"])
-            tail_shards.extend(dict(e, file=f"{c['dir']}/{e['file']}") for e in c["pool"][:kj])
-            continue
-        rec_j = len(p["pool_per_call"])
-        if 0 < kj < rec_j:
-            ps = c.get("pool_shards") or []
-            for e in ps[:kj]:
-                if e is None:
-                    raise RuntimeError(f"capture slice {p.get('slice')}: boundary pool call missing spilled shard")
-                tail_shards.append(dict(e, file=f"{c['dir']}/{e['file']}"))
+        if not isinstance(c, dict) or c.get("format") != ONLINE_GRAM_FORMAT:
+            raise RuntimeError("capture slices: mixed online Gram and offline/spilled capture formats are unsupported")
 
-    has_tail = bool(tail_shards)
     base_metas: list[dict] = []
     pool_metas_with_mask: list[tuple[dict, list[bool] | None]] = []
     all_metas: list[dict] = []
@@ -950,8 +941,6 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
     for p, kj in zip(parts, keep):
         c = p["calls"]
         total_kept_calls += len(p["base_per_call"]) + int(kj)
-        if c.get("format") != ONLINE_GRAM_FORMAT:
-            continue
         rec_j = len(p["pool_per_call"])
         bg = c.get("base_gram")
         if bg is not None:
@@ -967,30 +956,69 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
             if bg.get("Wsum") is not None:
                 Wsum_tot = (Wsum_tot or 0.0) + float(bg["Wsum"])
 
+    # Walk pool slices in serial order. Fold full-slice pool_gram ONLY when no expert crosses stop_at
+    # before the final kept call of that slice (guaranteeing exact per-call isolation parity with serial);
+    # otherwise replay that slice's spilled pool_shards per call via tail_calls!
+    tail_shards: list[dict] = []
+    n_sim = n_tot.clone()
+    replaying_tail = False
     for p, kj in zip(parts, keep):
         c = p["calls"]
-        if c.get("format") != ONLINE_GRAM_FORMAT:
-            continue
         rec_j = len(p["pool_per_call"])
         pg = c.get("pool_gram")
         if pg is not None:
             all_metas.append(pg)
-            if kj > 0 and kj == rec_j:
+        if kj <= 0:
+            continue
+        pc = p["pool_per_call"]
+        ps = c.get("pool_shards") or []
+
+        can_fold_pg = (not replaying_tail) and (pg is not None) and (kj == rec_j)
+        if can_fold_pg and stop_at is not None:
+            init_elig = (n_sim < int(stop_at))
+            if not bool(init_elig.any().item()):
+                continue
+            tmp_n = n_sim.clone()
+            for ci_p in range(kj - 1):
+                cur_elig = (tmp_n < int(stop_at))
+                tmp_n = tmp_n + pc[ci_p] * cur_elig.to(dtype=pc[ci_p].dtype)
+                if not bool(torch.equal(tmp_n < int(stop_at), init_elig)):
+                    can_fold_pg = False
+                    break
+
+        if can_fold_pg and pg is not None:
+            if stop_at is not None:
+                need_mask = (n_sim < int(stop_at))
+                if bool(need_mask.any().item()):
+                    pool_metas_with_mask.append((pg, need_mask.tolist()))
+                    pg_g = pg["gsum"].to(dtype=torch.float64)
+                    pg_n = pg["n"].to(dtype=torch.long)
+                    gsum_tot = torch.where(need_mask, gsum_tot + pg_g, gsum_tot)
+                    n_tot = torch.where(need_mask, n_tot + pg_n, n_tot)
+                    n_sim = torch.where(need_mask, n_sim + pg_n, n_sim)
+            else:
+                pool_metas_with_mask.append((pg, None))
+                gsum_tot.add_(pg["gsum"].to(dtype=torch.float64))
+                n_tot.add_(pg["n"].to(dtype=torch.long))
+                n_sim.add_(pg["n"].to(dtype=torch.long))
+                N_tot += int(pg["N"])
+                if pg.get("Wsum") is not None:
+                    Wsum_tot = (Wsum_tot or 0.0) + float(pg["Wsum"])
+        else:
+            # Once any slice enters tail_shards, keep subsequent kept pool slices in serial order in tail_shards!
+            replaying_tail = True
+            for ci_p in range(kj):
+                e = ps[ci_p] if ci_p < len(ps) else None
+                if e is None:
+                    raise RuntimeError(f"capture slice {p.get('slice')}: pool call {ci_p} missing spilled shard for per-call isolation")
+                tail_shards.append(dict(e, file=f"{c['dir']}/{e['file']}"))
                 if stop_at is not None:
-                    need_mask = (n_tot < int(stop_at))
-                    if bool(need_mask.any().item()):
-                        pool_metas_with_mask.append((pg, need_mask.tolist()))
-                        pg_g = pg["gsum"].to(dtype=torch.float64)
-                        pg_n = pg["n"].to(dtype=torch.long)
-                        gsum_tot = torch.where(need_mask, gsum_tot + pg_g, gsum_tot)
-                        n_tot = torch.where(need_mask, n_tot + pg_n, n_tot)
+                    cur_elig = (n_sim < int(stop_at))
+                    n_sim = n_sim + pc[ci_p] * cur_elig.to(dtype=pc[ci_p].dtype)
                 else:
-                    pool_metas_with_mask.append((pg, None))
-                    gsum_tot.add_(pg["gsum"].to(dtype=torch.float64))
-                    n_tot.add_(pg["n"].to(dtype=torch.long))
-                    N_tot += int(pg["N"])
-                    if pg.get("Wsum") is not None:
-                        Wsum_tot = (Wsum_tot or 0.0) + float(pg["Wsum"])
+                    n_sim = n_sim + pc[ci_p]
+
+    has_tail = bool(tail_shards)
 
     import numpy as np
     from concurrent.futures import ThreadPoolExecutor
@@ -1174,7 +1202,8 @@ def drop_unkept(parts: list, keep: list, capd: Path) -> int:
         if c.get("format") == ONLINE_GRAM_FORMAT:
             rec_j = len(p["pool_per_call"])
             ps = c.get("pool_shards") or []
-            drop_list = ps if (kj == 0 or kj == rec_j) else ps[kj:]
+            # Keep shards that might be referenced by tail_calls; drop only unkept suffix beyond kj.
+            drop_list = ps[kj:]
             for e in drop_list:
                 if e is None:
                     continue

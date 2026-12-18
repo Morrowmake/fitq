@@ -254,28 +254,33 @@ def load_valid_mask(
     n_rows, seq_len = int(ids.shape[0]), int(ids.shape[1])
     if text_dir is not None:
         d = Path(text_dir)
+        mp = d / "manifest.json"
+        man: dict | None = None
+        if mp.is_file():
+            try:
+                loaded_man = json.loads(mp.read_text(encoding="utf-8"))
+                if isinstance(loaded_man, dict):
+                    man = loaded_man
+            except (OSError, json.JSONDecodeError) as e:
+                raise InputError(f"{d}: failed reading manifest.json: {e}") from None
+        vm_rec = ((man.get("files") or {}).get("valid_mask.pt") if isinstance(man, dict) else None)
+        declared_sha = vm_rec.get("mask_sha256") if isinstance(vm_rec, dict) else None
         vm_path = d / "valid_mask.pt"
+        if declared_sha and not vm_path.is_file():
+            raise InputError(f"{d}: manifest declares valid_mask.pt (sha256={declared_sha[:12]}...) but file is missing")
         if vm_path.is_file():
-            vm = torch.load(vm_path, map_location="cpu", weights_only=True)
-            if not (isinstance(vm, torch.Tensor) and vm.ndim == 2 and int(vm.shape[0]) >= n_rows and int(vm.shape[1]) >= seq_len):
+            vm_full = torch.load(vm_path, map_location="cpu", weights_only=True)
+            if not (isinstance(vm_full, torch.Tensor) and vm_full.ndim == 2 and int(vm_full.shape[0]) >= n_rows and int(vm_full.shape[1]) >= seq_len):
                 raise InputError(f"{d}: valid_mask.pt shape mismatch for ids {(n_rows, seq_len)}")
-            vm = vm[:n_rows, :seq_len].to(torch.bool).contiguous()
-            want_sha = (text_rec or {}).get("valid_mask_sha256")
-            if want_sha and int(vm.shape[0]) == int((text_rec or {}).get("rows", n_rows)):
-                if _mask_sha256(vm) != want_sha:
-                    raise InputError(f"{d}: valid_mask.pt SHA-256 mismatch")
-            return vm
-        if text_rec is None:
-            mp = d / "manifest.json"
-            if mp.is_file():
-                try:
-                    man = json.loads(mp.read_text(encoding="utf-8"))
-                    if isinstance(man, dict) and man.get("row_lengths") is not None:
-                        rl = _validate_row_lengths(man["row_lengths"][:n_rows], n_rows, seq_len, d)
-                        rl_t = torch.tensor(rl, dtype=torch.int64).unsqueeze(1)
-                        return (torch.arange(seq_len, dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
-                except (OSError, json.JSONDecodeError):
-                    pass
+            vm_full = vm_full.to(torch.bool).contiguous()
+            want_sha = declared_sha or (text_rec or {}).get("valid_mask_sha256")
+            if want_sha and _mask_sha256(vm_full) != want_sha:
+                raise InputError(f"{d}: valid_mask.pt SHA-256 mismatch")
+            return vm_full[:n_rows, :seq_len].contiguous()
+        if text_rec is None and isinstance(man, dict) and man.get("row_lengths") is not None:
+            rl = _validate_row_lengths(man["row_lengths"][:n_rows], n_rows, seq_len, d)
+            rl_t = torch.tensor(rl, dtype=torch.int64).unsqueeze(1)
+            return (torch.arange(seq_len, dtype=torch.int64).unsqueeze(0) < rl_t).contiguous()
     if isinstance(text_rec, dict) and text_rec.get("row_lengths") is not None:
         raw_rl = text_rec["row_lengths"]
         if not isinstance(raw_rl, list) or len(raw_rl) < n_rows:

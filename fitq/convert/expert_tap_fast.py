@@ -1058,6 +1058,8 @@ class PrecomputedExpertGrams:
         tap.Ad.copy_(unpack_sym_triu(ad_v[idx_t], self.I, device=tap.dev, dtype=torch.float64))
         tap.gsum.copy_(self.gvec[idx_cpu].to(device=tap.dev, dtype=torch.float64))
         tap.n.copy_(self.n[idx_cpu].to(device=tap.dev, dtype=torch.long))
+        if hasattr(tap, "app_n"):
+            tap.app_n.copy_(tap.n)
         tap.N = int(self.N)
         tap.Wsum = self.Wsum
         if tap.Hall is not None:
@@ -1120,6 +1122,7 @@ class PrecomputedExpertGrams:
             "bin_abs": bool(self.bin_path.is_absolute()),
             "bin_bytes": tot_elems * es,
             "tail": tail_meta,
+            **({"topup_quota": int(self.topup_quota)} if self.topup_quota is not None else {}),
         }
         tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
         torch.save(idx, tmp)
@@ -1152,4 +1155,5 @@ class PrecomputedExpertGrams:
             finalized_f32=bool(idx["finalized_f32"]),
             bin_path=bp,
             tail_calls=tail_calls,
+            topup_quota=idx.get("topup_quota"),
         )

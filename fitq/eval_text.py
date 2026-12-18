@@ -236,30 +236,39 @@ def _load_eval_tokens(
                 row_categories=row_cats, row_sub_domains=row_sub_doms, row_sub_langs=row_sub_langs,
                 score_tokens_mode=score_mode, kl_mask_mode=kl_mask_mode,
             )
+            if is_dir and (p / "manifest.json").is_file():
+                from fitq.text.ingest import _verify_prebuilt_calib_dir
+                try:
+                    _verify_prebuilt_calib_dir(p)
+                except IngestError as e:
+                    raise EvalError(str(e)) from None
             full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
-            if is_dir and (p / "valid_mask.pt").is_file():
-                loaded_vm = torch.load(p / "valid_mask.pt", map_location="cpu", weights_only=True)
-                if not (isinstance(loaded_vm, torch.Tensor) and loaded_vm.ndim == 2):
-                    raise EvalError(f"{p / 'valid_mask.pt'}: expected 2D bool tensor")
-                if picked_idx is not None:
-                    loaded_vm = loaded_vm[picked_idx]
-                if int(loaded_vm.shape[0]) < int(trimmed.shape[0]) or int(loaded_vm.shape[1]) < int(trimmed.shape[1]):
-                    raise EvalError(
-                        f"{p / 'valid_mask.pt'}: shape {tuple(loaded_vm.shape)} smaller than tokens {tuple(trimmed.shape)}"
-                    )
-                vm_sub = loaded_vm[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
-                full_mask = (vm_sub[:, :-1] & vm_sub[:, 1:]).contiguous()
+            if is_dir:
+                from fitq.convert.sources import InputError as _SrcInputError, load_valid_mask as _load_valid_mask
+                try:
+                    loaded_vm = _load_valid_mask(p, ids)
+                except _SrcInputError as e:
+                    raise EvalError(str(e)) from None
+                if loaded_vm is not None:
+                    if picked_idx is not None:
+                        loaded_vm = loaded_vm[picked_idx]
+                    vm_sub = loaded_vm[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
+                    full_mask = (vm_sub[:, :-1] & vm_sub[:, 1:]).contiguous()
             score_mask = full_mask.clone()
             empty_rows = 0
             if kl_mask_mode == "auto":
                 raw_km: torch.Tensor | None = None
                 if is_dir and (p / "kl_mask.pt").is_file():
                     loaded_km = torch.load(p / "kl_mask.pt", map_location="cpu", weights_only=True)
-                    if isinstance(loaded_km, torch.Tensor) and loaded_km.ndim == 2:
-                        if picked_idx is not None:
-                            loaded_km = loaded_km[picked_idx]
-                        if int(loaded_km.shape[0]) >= int(trimmed.shape[0]) and int(loaded_km.shape[1]) >= int(trimmed.shape[1]):
-                            raw_km = loaded_km[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
+                    if not (isinstance(loaded_km, torch.Tensor) and loaded_km.ndim == 2):
+                        raise EvalError(f"{p / 'kl_mask.pt'}: expected 2D bool tensor")
+                    if picked_idx is not None:
+                        loaded_km = loaded_km[picked_idx]
+                    if int(loaded_km.shape[0]) < int(trimmed.shape[0]) or int(loaded_km.shape[1]) < int(trimmed.shape[1]):
+                        raise EvalError(
+                            f"{p / 'kl_mask.pt'}: shape {tuple(loaded_km.shape)} smaller than tokens {tuple(trimmed.shape)}"
+                        )
+                    raw_km = loaded_km[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
                 if raw_km is None:
                     raw_km, _ = _load_or_infer_kl_mask(
                         None, trimmed, model_dir=model_dir, tokenizer=tokenizer, raw_burn_in=raw_burn_in,

@@ -767,8 +767,16 @@ class SpilledCalls:
 
     def write_index(self, p: Path) -> None:
         """the calls file p as this shard list's index (atomic; the shard directory named relative to p's)"""
-        idx = {"format": SPILL_FORMAT, "dir": os.path.relpath(self.dir, p.parent), "calls": len(self.shards),
-               "shards": self.shards}
+        idx = {
+            "format": SPILL_FORMAT,
+            "dir": os.path.relpath(self.dir, p.parent),
+            "calls": len(self.shards),
+            "shards": self.shards,
+        }
+        if self.topup_start is not None:
+            idx["topup_start"] = int(self.topup_start)
+        if self.topup_quota is not None:
+            idx["topup_quota"] = int(self.topup_quota)
         torch.save(idx, p.with_name(p.name + ".tmp"))
         os.replace(p.with_name(p.name + ".tmp"), p)
 
@@ -794,7 +802,11 @@ def load_calls(p: Path):
     for s in obj["shards"]:
         if (d / s["file"]).stat().st_size != s["bytes"]:
             raise FileNotFoundError(f"{d / s['file']}: {s['bytes']} bytes indexed, another size on disk")
-    return SpilledCalls(d, obj["shards"])
+    return SpilledCalls(
+        d, obj["shards"],
+        topup_start=obj.get("topup_start"),
+        topup_quota=obj.get("topup_quota"),
+    )
 
 
 def spill_dir(cap: Path, name: str) -> Path:
@@ -865,6 +877,7 @@ class ExpertTap:
         self.Hall = None if cached_hall is not None else torch.zeros(D, D, device=dev, dtype=torch.float64)
         self.gsum = torch.zeros(E, device=dev, dtype=torch.float64)
         self.n = torch.zeros(E, device=dev, dtype=torch.long)
+        self.app_n = torch.zeros(E, device=dev, dtype=torch.long)   # application-local counts (independent of load_state for looped models)
         self.N = 0
         self.Wsum = None      # sum of the position weights fed (None: unweighted calls)
         self._offloaded = (ex.gate_up_proj.device != dev)
@@ -965,7 +978,7 @@ class ExpertTap:
                 a_grp = None
             for k_loc, j in enumerate(range(jb0, jb1)):
                 e = self.ids[j]
-                if is_topup and int(self.n[j].item()) >= int(topup_quota):
+                if is_topup and int(self.app_n[j].item()) >= int(topup_quota):
                     continue
                 c = counts[e]
                 tk = sw = None
@@ -977,6 +990,7 @@ class ExpertTap:
                     _accum_r(j, x[tk].float() * sw)
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
+                    self.app_n[j] += c
                 if not is_topup:
                     a = a_grp[k_loc] if a_grp is not None else down_input(
                         self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
@@ -1248,8 +1262,11 @@ def accumulate_loop_etap(
         )
         if prev_chunk is not None:
             tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
+        _t_quota = getattr(rec_calls, "topup_quota", None)
+        _t_start = getattr(rec_calls, "topup_start", None)
         for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, device)):
-            tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
+            _q_eff = _t_quota if (_t_quota is not None and _t_start is not None and ci >= _t_start) else None
+            tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=_q_eff)
         meta = {"sig": sig, "apps": want_apps}
         # Save hall.pt before t{c0}.pt so a crash between the two still replays only this chunk without duplicating Hall.
         if need_hall:

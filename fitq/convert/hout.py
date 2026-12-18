@@ -1623,6 +1623,20 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         else:
             m = cap = None
             g0, fin = G(0, create=True), _FiniteRows("head row {i}: non-finite gradient at the head's input")
+        def _mtp_row_scale(row_idx: int, t_len: int) -> torch.Tensor | None:
+            sc = None
+            if kl_scale is not None:
+                # MTP logits[t] predicts ids[t + 2], matching kl_scale[r, 1 : 1 + t_len]
+                k_row = kl_scale[row_idx]
+                if k_row.numel() >= t_len + 1:
+                    sc = k_row[1 : 1 + t_len].clone()
+                else:
+                    sc = k_row[:t_len].clone()
+            if domain_scales is not None:
+                d_sc = float(domain_scales[row_idx].item())
+                sc = torch.full((t_len,), d_sc, dtype=torch.float32) if sc is None else (sc * d_sc)
+            return sc
+
         for i, h in enumerate(state_rows(A) if compact_history else src.rows(dev)):
             row_guard("MTP statistics" if is_mtp else "head gradient")
             if is_mtp:
@@ -1633,8 +1647,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 with torch.enable_grad():
                     logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
                 row_vm = mtp_masks[i] if mtp_masks is not None else None
+                mtp_sc = _mtp_row_scale(r0 + i, int(logits.shape[0]))
                 grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD,
-                                           valid_mask=row_vm)
+                                           mtp_sc, valid_mask=row_vm)
             else:
                 x = h.detach().requires_grad_(True)
                 with torch.enable_grad():
@@ -1677,8 +1692,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     with torch.enable_grad():
                         logits = arch.logits(arch.run_mtp(m, x, ids[r0 + i:r0 + i + 1]), W)[0]
                     row_vm = mtp_masks[i] if mtp_masks is not None else None
+                    mtp_sc = _mtp_row_scale(r0 + i, int(logits.shape[0]))
                     grad, _ = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i + MTP_SEED_ADD,
-                                           valid_mask=row_vm)
+                                           mtp_sc, valid_mask=row_vm)
                     logits.backward(grad)
                     del h, x, logits, grad
                 fb_cap._detach()

@@ -1044,6 +1044,9 @@ def run_fisher_sensitivity(
     has_routed_energy = False
 
     eff_exp_accum = expert_accum_mode
+    if eff_exp_accum == "auto":
+        from fitq.budget.fisher_stage import is_looped_architecture
+        eff_exp_accum = "coherent" if is_looped_architecture(info, st=st, model_dir=model_path) else "incoherent"
     exp_fisher_dom: dict[str, dict[str, dict[str, np.ndarray]]] | None = None
     exp_hits_dom: dict[str, dict[str, np.ndarray]] | None = None
     # For coherent per-expert accumulation across loop visits: [kind][layer_str] -> [P, E, B]
@@ -1582,7 +1585,11 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
     domains = sorted({d for doc in docs for d in (doc.get("domains") or [])})
 
     for doc in docs[1:]:
-        for k in ("model", "ref_spec", "specs", "probes", "seed", "n_layers", "n_experts", "unit_uids", "within_layer_mode", "expert_accum_mode", "domain_weights"):
+        for k in (
+            "model", "ref_spec", "specs", "probes", "seed", "seq_len", "n_layers", "n_experts",
+            "unit_uids", "has_head", "within_layer_mode", "expert_accum_mode", "eb_k0",
+            "domain_weights", "kl_mask",
+        ):
             if doc.get(k) != ref.get(k):
                 raise FisherSensitivityError(f"merge_fisher_shards: shard {doc.get('shard')} mismatch on {k!r}")
 
@@ -1593,8 +1600,13 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
             row_records.append((int(gid), di, loc_r))
     row_records.sort(key=lambda t: t[0])
     total_rows = len(row_records)
-    if len({t[0] for t in row_records}) != total_rows:
+    gids_sorted = [t[0] for t in row_records]
+    if len(set(gids_sorted)) != total_rows:
         raise FisherSensitivityError("merge_fisher_shards: duplicate row_global_ids across shards")
+    if total_rows > 0 and gids_sorted != list(range(total_rows)):
+        raise FisherSensitivityError(
+            f"merge_fisher_shards: incomplete global row coverage (expected 0..{total_rows - 1}, got min={gids_sorted[0]}, max={gids_sorted[-1]})"
+        )
 
     row_domains: list[str] = []
     row_scored_tokens = np.zeros(total_rows, dtype=np.float64)
@@ -1683,7 +1695,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         seed=int(ref.get("seed") or 0),
         within_layer_mode=str(ref.get("within_layer_mode") or DEFAULT_WITHIN_LAYER_MODE),
         expert_accum_mode=str(ref.get("expert_accum_mode") or "incoherent"),
-        eb_k0=float(ref.get("eb_k0") or DEFAULT_EB_K0),
+        eb_k0=float(ref["eb_k0"] if ref.get("eb_k0") is not None else DEFAULT_EB_K0),
         kl_mask_summary=ref.get("kl_mask"),
         domain_weights=ref.get("domain_weights"),
     )

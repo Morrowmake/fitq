@@ -1299,7 +1299,13 @@ def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
     files_rec = man.get("files") if isinstance(man, dict) else None
     if isinstance(files_rec, dict):
         import torch
-        for fname, key in (("tokens.pt", "ids_sha256"), ("kl_mask.pt", "mask_sha256"), ("valid_mask.pt", "mask_sha256")):
+        for fname, key in (
+            ("tokens.pt", "ids_sha256"),
+            ("kl_mask.pt", "mask_sha256"),
+            ("valid_mask.pt", "mask_sha256"),
+            ("tokens_long.pt", "ids_sha256"),
+            ("valid_mask_long.pt", "mask_sha256"),
+        ):
             rec = files_rec.get(fname)
             if not isinstance(rec, dict) or not rec.get(key):
                 continue
@@ -1310,7 +1316,7 @@ def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
             if not isinstance(t, torch.Tensor):
                 raise IngestError(f"prebuilt calibration file {fp} is not a Tensor")
             arr = t.detach().cpu().contiguous()
-            if fname == "tokens.pt":
+            if fname in ("tokens.pt", "tokens_long.pt"):
                 actual = hashlib.sha256(arr.numpy().tobytes()).hexdigest()
             else:
                 actual = hashlib.sha256(arr.to(torch.bool).numpy().tobytes()).hexdigest()
@@ -1429,8 +1435,10 @@ def ingest_calibration_text(
     if want_long_rows > 0:
         sig_payload["long_rows"] = want_long_rows
         sig_payload["long_seq_len"] = eff_long_seq_len
+    extra_hin_plan = None
     if extra_hin_specs and int(extra_hin_rows) > 0:
-        sig_payload["extra_hin_specs"] = [f"{c or ''}:{s}" for c, s in parse_text_specs(extra_hin_specs)]
+        hin_src_meta, extra_hin_plan = _fingerprint_sources(parse_text_specs(extra_hin_specs))
+        sig_payload["extra_hin_sources"] = hin_src_meta
         sig_payload["extra_hin_rows"] = int(extra_hin_rows)
     ingest_sig = hashlib.sha256(json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -1659,8 +1667,8 @@ def ingest_calibration_text(
                     if nt:
                         user_norms.add(nt)
                         user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
-            existing_row_keys = {tuple(r) for _, r, _, _, _, _, _ in selected_base}
-            existing_row_keys.update(tuple(r) for _, r, _, _, _, _, _ in selected_extra_user)
+            existing_row_keys = {tuple(row[1]) for row in selected_base}
+            existing_row_keys.update(tuple(row[1]) for row in selected_extra_user)
 
             pad_row_cap = (eff_max_extra_rows - len(selected_extra_user)) if is_single_doc else extra_shortfall
             pad_max_chars = max(64 << 20, max(extra_shortfall, pad_row_cap) * int(seq_len) * 20)
@@ -1791,10 +1799,9 @@ def ingest_calibration_text(
         if want_long_rows > 0
         else ([], [], [], [])
     )
-    if extra_hin_specs and int(extra_hin_rows) > 0:
-        hin_parsed = parse_text_specs(extra_hin_specs)
-        _, hin_plan = _fingerprint_sources(hin_parsed)
-        hin_seq_len = eff_long_seq_len if (want_long_rows > 0 and long_rows_ids) else int(seq_len)
+    if extra_hin_plan is not None and int(extra_hin_rows) > 0:
+        hin_plan = extra_hin_plan
+        hin_seq_len = len(long_rows_ids[0]) if long_rows_ids else int(seq_len)
         hin_pad_id = resolve_pad_token_id(tok)
         hin_by_cat: dict[str, list[str]] = {}
         hin_by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
@@ -1846,8 +1853,8 @@ def ingest_calibration_text(
             long_row_lens.append(hrl)
             long_row_cats.append(hcat)
             long_row_sds.append(hsd)
-        if long_rows_ids and want_long_rows == 0:
-            eff_long_seq_len = hin_seq_len
+        if long_rows_ids:
+            eff_long_seq_len = len(long_rows_ids[0])
 
     out_path.mkdir(parents=True, exist_ok=True)
     atomic_torch_save(tensor, tok_path)

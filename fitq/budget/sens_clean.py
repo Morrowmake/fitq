@@ -120,6 +120,12 @@ def _load_calib_tokens_stratified_plan(
     else:
         raise AutoSensitivityError(f"--text {text_dir}: tokens.pt or manifest.json not found")
 
+    if p.is_dir() and (p / "manifest.json").is_file():
+        from fitq.text.ingest import IngestError as _IngestError, _verify_prebuilt_calib_dir
+        try:
+            _verify_prebuilt_calib_dir(p)
+        except _IngestError as e:
+            raise AutoSensitivityError(str(e)) from None
     ids = torch.load(tok_path, map_location="cpu", weights_only=True)
     if isinstance(ids, dict):
         ids = next((ids[k] for k in ("ids", "input_ids") if ids.get(k) is not None), next(iter(ids.values()), None))
