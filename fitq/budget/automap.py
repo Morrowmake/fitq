@@ -1329,6 +1329,13 @@ def generate(
         is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
         expert_safe_floor=expert_safe_floor, has_personal_data=(personal_sensitivity_dir is not None), error_cls=AutoMapError,
     )
+    if (
+        is_20
+        and is_moe
+        and not eff_safe_floor
+        and os.environ.get("FITQ_EXPERT_SAFE_FLOOR", "").strip().lower() in ("1", "true", "yes")
+    ):
+        eff_safe_floor = True
     eff_solver_max_codes: int | None = (
         int(max_codes) if max_codes is not None else (None if eff_max_expert_codes is not None else eff_max_codes)
     )

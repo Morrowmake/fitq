@@ -466,12 +466,77 @@ def patch_sensitivity_dir_with_trd(
     return dst
 
 
+def patch_sensitivity_dir_minimax(
+    base_sens_dir: Path | str,
+    out_sens_dir: Path | str,
+    *,
+    max_weight: float = 0.7,
+) -> Path:
+    """Clone ``base_sens_dir`` into ``out_sens_dir`` replacing Step-2 ``units`` curves with minimax
+    ``max_weight * max_d(v_d) + (1 - max_weight) * mean_d(v_d)`` across active domains in ``domain_units``.
+
+    Zero conjured domain percentages: any unit/layer that is fragile in ANY domain gets protected.
+    """
+    mw = float(max_weight)
+    if not (0.0 <= mw <= 1.0):
+        raise ValueError(f"max_weight must be in [0, 1], got {max_weight!r}")
+    src = Path(base_sens_dir)
+    dst = Path(out_sens_dir)
+    if dst.exists():
+        shutil.rmtree(dst)
+    dst.mkdir(parents=True, exist_ok=True)
+    patched = False
+    for fp in sorted(src.glob("*.json")):
+        doc = json.loads(fp.read_text(encoding="utf-8"))
+        dom_units = doc.get("domain_units")
+        units = doc.get("units")
+        if isinstance(dom_units, dict) and isinstance(units, dict) and dom_units:
+            doms = sorted(d for d, umap in dom_units.items() if isinstance(umap, dict) and umap)
+            if doms:
+                new_units: dict[str, dict[str, float]] = {}
+                for uid, orig_curve in units.items():
+                    if not isinstance(orig_curve, dict):
+                        new_units[uid] = orig_curve
+                        continue
+                    per_d_curves = [
+                        dom_units[d][uid]
+                        for d in doms
+                        if isinstance(dom_units[d].get(uid), dict)
+                    ]
+                    if not per_d_curves:
+                        new_units[uid] = orig_curve
+                        continue
+                    combined: dict[str, float] = {}
+                    for w_key, orig_val in orig_curve.items():
+                        vals = [
+                            float(dc[w_key])
+                            for dc in per_d_curves
+                            if w_key in dc and math.isfinite(float(dc[w_key]))
+                        ]
+                        if vals:
+                            v_max = max(vals)
+                            v_mean = sum(vals) / float(len(vals))
+                            combined[w_key] = round(mw * v_max + (1.0 - mw) * v_mean, 12)
+                        else:
+                            combined[w_key] = float(orig_val)
+                    new_units[uid] = combined
+                doc["units"] = new_units
+                doc["step2_aggregation"] = f"minimax_{mw:.2f}_max_{1.0 - mw:.2f}_mean"
+                patched = True
+        (dst / fp.name).write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    if not patched:
+        raise RuntimeError(f"patch_sensitivity_dir_minimax: no sensitivity JSON with domain_units found in {src}")
+    return dst
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Compute codec-matched LDLQ tr(D) * output_energy per-use MoE expert weights.")
-    p.add_argument("--model", required=True)
-    p.add_argument("--text", required=True)
-    p.add_argument("--out", required=True, help="Output JSON path (or patched sensitivity dir when --patch-sens is set)")
+    p.add_argument("--model", default=None)
+    p.add_argument("--text", default=None)
+    p.add_argument("--out", required=True, help="Output JSON path (or patched sensitivity dir when --patch-sens / --minimax-from is set)")
     p.add_argument("--patch-sens", default=None, help="Existing sensitivity dir to clone & patch with direct_weights")
+    p.add_argument("--minimax-from", default=None, help="Existing sensitivity dir to clone & rewrite Step-2 units via minimax (0.7*max + 0.3*mean)")
+    p.add_argument("--minimax-weight", type=float, default=0.7)
     p.add_argument("--device", default="cuda:0")
     p.add_argument("--max-rows", type=int, default=256)
     p.add_argument("--max-tokens", type=int, default=2048)
@@ -483,6 +548,13 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--model-settings", default=None)
     p.add_argument("--offload-experts", default="auto", choices=("auto", "always", "never"))
     a = p.parse_args(argv)
+
+    if a.minimax_from:
+        patch_sensitivity_dir_minimax(a.minimax_from, a.out, max_weight=a.minimax_weight)
+        print(f"[trd_expert_sens] patched minimax ({a.minimax_weight:.2f}*max + {1.0 - a.minimax_weight:.2f}*mean) -> {a.out}", flush=True)
+        return 0
+    if not a.model or not a.text:
+        p.error("--model and --text are required unless --minimax-from is used")
 
     trd_doc = compute_trd_expert_sensitivity(
         a.model, a.text,

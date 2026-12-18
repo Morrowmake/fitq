@@ -11,6 +11,7 @@ import torch
 from fitq.budget.fisher_stage import load_expert_fisher_weights
 from fitq.budget.modes import compute_pure_per_hit_expert_weights
 from fitq.budget.trd_expert_sens import (
+    patch_sensitivity_dir_minimax,
     patch_sensitivity_dir_with_trd,
     score_layer_trd_per_use,
     tr_d_from_hessian,
@@ -153,3 +154,27 @@ def test_load_expert_fisher_weights_pure_per_hit_and_direct_override(tmp_path: P
     assert w_trd is not None
     assert np.allclose(w_trd["gate_up"][0], [0.5, 1.5, 1.0, 1.0], atol=1e-12)
     assert np.allclose(w_trd["down"][0], [2.0, 0.5, 0.75, 0.75], atol=1e-12)
+
+
+def test_patch_sensitivity_dir_minimax(tmp_path: Path) -> None:
+    """Verify minimax Step-2 combines domain_units as 0.7*max + 0.3*mean with zero domain weights."""
+    sens_dir = tmp_path / "sens_eq"
+    sens_dir.mkdir()
+    doc = {
+        "units": {"L0.moe": {"fq3": 2.0, "fq2": 8.0}},
+        "domain_units": {
+            "agentic": {"L0.moe": {"fq3": 10.0, "fq2": 40.0}},
+            "code":    {"L0.moe": {"fq3": 1.0, "fq2": 4.0}},
+            "chat":    {"L0.moe": {"fq3": 1.0, "fq2": 4.0}},
+            "stem":    {"L0.moe": {"fq3": 1.0, "fq2": 4.0}},
+            "raw":     {"L0.moe": {"fq3": 1.0, "fq2": 4.0}},
+        },
+    }
+    (sens_dir / "sensitivity.json").write_text(json.dumps(doc), encoding="utf-8")
+    out_dir = tmp_path / "sens_mm"
+    patch_sensitivity_dir_minimax(sens_dir, out_dir, max_weight=0.7)
+    out_doc = json.loads((out_dir / "sensitivity.json").read_text(encoding="utf-8"))
+    # mean([10,1,1,1,1]) = 2.8, max = 10.0 -> 0.7*10.0 + 0.3*2.8 = 7.84
+    assert np.isclose(out_doc["units"]["L0.moe"]["fq3"], 7.84, rtol=1e-12)
+    assert np.isclose(out_doc["units"]["L0.moe"]["fq2"], 7.84 * 4.0, rtol=1e-12)
+    assert out_doc["step2_aggregation"] == "minimax_0.70_max_0.30_mean"
