@@ -237,6 +237,18 @@ def _load_eval_tokens(
                 score_tokens_mode=score_mode, kl_mask_mode=kl_mask_mode,
             )
             full_mask = torch.ones((trimmed.shape[0], trimmed.shape[1] - 1), dtype=torch.bool)
+            if is_dir and (p / "valid_mask.pt").is_file():
+                loaded_vm = torch.load(p / "valid_mask.pt", map_location="cpu", weights_only=True)
+                if not (isinstance(loaded_vm, torch.Tensor) and loaded_vm.ndim == 2):
+                    raise EvalError(f"{p / 'valid_mask.pt'}: expected 2D bool tensor")
+                if picked_idx is not None:
+                    loaded_vm = loaded_vm[picked_idx]
+                if int(loaded_vm.shape[0]) < int(trimmed.shape[0]) or int(loaded_vm.shape[1]) < int(trimmed.shape[1]):
+                    raise EvalError(
+                        f"{p / 'valid_mask.pt'}: shape {tuple(loaded_vm.shape)} smaller than tokens {tuple(trimmed.shape)}"
+                    )
+                vm_sub = loaded_vm[: int(trimmed.shape[0]), : int(trimmed.shape[1])].to(torch.bool).contiguous()
+                full_mask = (vm_sub[:, :-1] & vm_sub[:, 1:]).contiguous()
             score_mask = full_mask.clone()
             empty_rows = 0
             if kl_mask_mode == "auto":
@@ -253,7 +265,7 @@ def _load_eval_tokens(
                         None, trimmed, model_dir=model_dir, tokenizer=tokenizer, raw_burn_in=raw_burn_in,
                     )
                 if raw_km is not None:
-                    pred_m = raw_km[:, 1:].to(torch.bool).clone()
+                    pred_m = (raw_km[:, 1:].to(torch.bool) & full_mask).clone()
                     for r_i in range(int(pred_m.shape[0])):
                         if not bool(pred_m[r_i].any()):
                             empty_rows += 1

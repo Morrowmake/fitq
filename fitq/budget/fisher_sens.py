@@ -378,13 +378,16 @@ def aggregate_linear_macro_kl(
     row_domains: list[str],
     *,
     already_squared: bool = False,
+    domain_weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
-    """Per-workload equalized Linear Macro-KL aggregation across calibration domains.
+    """Per-workload Linear Macro-KL aggregation across calibration domains.
 
     ``values_pr`` has shape ``[P, R]`` (either signed coherent projections ``a_{p, r}`` when
     ``already_squared=False``, or already-squared per-row incoherent sums when ``True``).
     Rows with ``0`` scored tokens contribute exact ``0.0``; domains with ``0`` total scored
-    tokens are excluded cleanly rather than dividing by zero.
+    tokens are excluded cleanly rather than dividing by zero. When ``domain_weights`` is
+    provided, per-domain token-normalized scores are combined using those normalized target
+    weights (otherwise equal ``1 / |active_domains|``).
     """
     arr = np.asarray(values_pr, dtype=np.float64)
     if arr.ndim != 2:
@@ -409,7 +412,7 @@ def aggregate_linear_macro_kl(
     per_domain: dict[str, float] = {}
     per_domain_signed: dict[str, float] = {}
     domain_tokens: dict[str, int] = {}
-    active_kls: list[float] = []
+    active_doms: list[str] = []
     for dom in sorted(by_dom_idx.keys()):
         idxs = by_dom_idx[dom]
         d_toks = float(toks[idxs].sum())
@@ -418,12 +421,18 @@ def aggregate_linear_macro_kl(
             kl_d = float(sq_r[idxs].sum() / d_toks)
             per_domain[dom] = kl_d
             per_domain_signed[dom] = float(signed_r[idxs].sum() / d_toks)
-            active_kls.append(kl_d)
+            active_doms.append(dom)
         else:
             per_domain[dom] = 0.0
             per_domain_signed[dom] = 0.0
 
-    macro_kl = float(sum(active_kls) / float(len(active_kls))) if active_kls else 0.0
+    if active_doms:
+        from fitq.text.kl_mask import resolve_active_domain_weights
+
+        eff_w = resolve_active_domain_weights(active_doms, domain_weights, error_cls=FisherSensitivityError)
+        macro_kl = float(sum(float(eff_w[d]) * per_domain[d] for d in active_doms))
+    else:
+        macro_kl = 0.0
     tot_toks = float(toks.sum())
     pooled_kl = float(sq_r.sum() / tot_toks) if tot_toks > 0.0 else 0.0
     return {
@@ -733,6 +742,7 @@ def _finalize_fisher_document(
     expert_accum_mode: str,
     eb_k0: float,
     kl_mask_summary: dict[str, Any] | None,
+    domain_weights: dict[str, float] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
     ref_w = ref_width_for_spec(ref_spec)
@@ -744,7 +754,9 @@ def _finalize_fisher_document(
 
     for uid in all_uids:
         if len(specs) == 1:
-            agg = aggregate_linear_macro_kl(a_unit_by_spec[ref_spec][uid], row_scored_tokens, row_domains)
+            agg = aggregate_linear_macro_kl(
+                a_unit_by_spec[ref_spec][uid], row_scored_tokens, row_domains, domain_weights=domain_weights,
+            )
             if not dom_toks_map:
                 dom_toks_map = dict(agg["domain_tokens"])
             units_out[uid] = project_single_width_curve(agg["macro_kl"], ref_w, fmt="2.0-dev")
@@ -759,7 +771,9 @@ def _finalize_fisher_document(
             dom_raw: dict[str, dict[str, float]] = {d: {} for d in domains}
             for sp in specs:
                 wk = ref_width_for_spec(sp)
-                agg = aggregate_linear_macro_kl(a_unit_by_spec[sp][uid], row_scored_tokens, row_domains)
+                agg = aggregate_linear_macro_kl(
+                    a_unit_by_spec[sp][uid], row_scored_tokens, row_domains, domain_weights=domain_weights,
+                )
                 if not dom_toks_map:
                     dom_toks_map = dict(agg["domain_tokens"])
                 raw_curve[wk] = agg["macro_kl"]
@@ -792,7 +806,9 @@ def _finalize_fisher_document(
                 domain_units[d][uid] = clamp_monotone_curve(dc, fmt="2.0-dev")
 
     if head_unit is not None and a_head_by_spec is not None and DEFAULT_HEAD_SPEC in a_head_by_spec:
-        agg_h = aggregate_linear_macro_kl(a_head_by_spec[DEFAULT_HEAD_SPEC], row_scored_tokens, row_domains)
+        agg_h = aggregate_linear_macro_kl(
+            a_head_by_spec[DEFAULT_HEAD_SPEC], row_scored_tokens, row_domains, domain_weights=domain_weights,
+        )
         head_kl6 = max(0.0, float(agg_h["macro_kl"])) * HEAD_STANDIN_CALIB_20
         units_out["head"] = project_single_width_curve(head_kl6, "fq6", fmt="2.0-dev", allowed_widths=HEAD_ALLOWED_20)
         for d in domains:
@@ -836,7 +852,7 @@ def _finalize_fisher_document(
             by_l_dom = exp_fisher_dom.get(kind) or {}
             for l_i in range(n_layers):
                 ls = str(l_i)
-                dom_scores_e: list[np.ndarray] = []
+                dom_scores_e: list[tuple[str, np.ndarray]] = []
                 dom_raw_map: dict[str, np.ndarray] = {}
                 dom_hits_map: dict[str, np.ndarray] = {}
                 tot_hits_e = np.zeros(n_experts, dtype=np.float64)
@@ -855,16 +871,23 @@ def _finalize_fisher_document(
                     s_d = f_raw_d / d_tok
                     ef_doc["by_domain"][kind][d][ls] = [round(float(x), 10) for x in s_d.tolist()]
                     dom_raw_map[d] = f_raw_d
-                    dom_scores_e.append(s_d)
+                    dom_scores_e.append((d, s_d))
                 if not dom_scores_e:
                     continue
                 has_any_ef = True
-                s_macro_e = np.mean(dom_scores_e, axis=0)
+                from fitq.text.kl_mask import resolve_active_domain_weights
+
+                eff_w_e = resolve_active_domain_weights(
+                    [d for d, _ in dom_scores_e], domain_weights, error_cls=FisherSensitivityError,
+                )
+                s_macro_e = np.zeros(n_experts, dtype=np.float64)
+                for d_k, s_vec in dom_scores_e:
+                    s_macro_e += float(eff_w_e[d_k]) * s_vec
                 s_eb_e, _ = shrink_expert_fisher_eb(s_macro_e, tot_hits_e, k0=eb_k0)
                 ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
                 if dom_hits_map:
                     w_bl = compute_blended_expert_weights(
-                        dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0,
+                        dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0, domain_weights=domain_weights,
                     )
                     ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
         if has_any_ef:
@@ -891,6 +914,7 @@ def _finalize_fisher_document(
         "n_experts": int(n_experts),
         "domains": list(domains),
         "domain_scored_tokens": dom_toks_map,
+        **({"domain_weights": dict(domain_weights)} if domain_weights is not None else {}),
         **({"kl_mask": kl_mask_summary} if kl_mask_summary is not None else {}),
         "units": units_out,
         "domain_units": domain_units,
@@ -923,6 +947,7 @@ def run_fisher_sensitivity(
     expert_source: str = "auto",
     max_host_ram_bytes: int | None = None,
     single_node: bool = False,
+    domain_weighting: str = "auto",
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -980,6 +1005,13 @@ def run_fisher_sensitivity(
     domains = sorted(set(domains_all))
     dom_to_idx = {d: i for i, d in enumerate(domains)}
     kl_summary = summarize_kl_mask(km_all, domains_all, S, source=str(km_src))
+    manifest_domain_weights: dict[str, float] | None = None
+    if str(domain_weighting).strip().lower() == "auto":
+        from fitq.text.kl_mask import load_manifest_domain_weights
+
+        dw_loaded, _ = load_manifest_domain_weights(text_path)
+        if dw_loaded is not None and len(domains) >= 2:
+            manifest_domain_weights = dw_loaded
 
     # Round-robin shard over stratified order -> domain & length balanced across GPUs!
     my_pos = list(range(sh_idx, B_all, sh_num))
@@ -1449,6 +1481,7 @@ def run_fisher_sensitivity(
             "n_layers": int(n_layers),
             "n_experts": int(n_experts),
             "domains": domains,
+            **({"domain_weights": manifest_domain_weights} if manifest_domain_weights is not None else {}),
             "row_domains": row_domains,
             "row_global_ids": my_pos,
             "row_scored_tokens": [int(round(x)) for x in row_scored_tokens.tolist()],
@@ -1505,6 +1538,7 @@ def run_fisher_sensitivity(
         expert_accum_mode=eff_exp_accum,
         eb_k0=eb_k0,
         kl_mask_summary=kl_summary,
+        domain_weights=manifest_domain_weights,
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -1548,7 +1582,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
     domains = sorted({d for doc in docs for d in (doc.get("domains") or [])})
 
     for doc in docs[1:]:
-        for k in ("model", "ref_spec", "specs", "probes", "seed", "n_layers", "n_experts", "unit_uids", "within_layer_mode", "expert_accum_mode"):
+        for k in ("model", "ref_spec", "specs", "probes", "seed", "n_layers", "n_experts", "unit_uids", "within_layer_mode", "expert_accum_mode", "domain_weights"):
             if doc.get(k) != ref.get(k):
                 raise FisherSensitivityError(f"merge_fisher_shards: shard {doc.get('shard')} mismatch on {k!r}")
 
@@ -1651,6 +1685,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         expert_accum_mode=str(ref.get("expert_accum_mode") or "incoherent"),
         eb_k0=float(ref.get("eb_k0") or DEFAULT_EB_K0),
         kl_mask_summary=ref.get("kl_mask"),
+        domain_weights=ref.get("domain_weights"),
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1685,6 +1720,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
+    p.add_argument("--domain-weighting", default="auto", choices=["auto", "off"])
     return p
 
 
@@ -1702,6 +1738,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             eb_k0=a.eb_k0, seed=a.seed,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, single_node=a.single_node,
+            domain_weighting=a.domain_weighting,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1727,6 +1764,8 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--expert-source", str(a.expert_source)]
     if a.single_node:
         base_av.append("--single-node")
+    if a.domain_weighting != "auto":
+        base_av += ["--domain-weighting", str(a.domain_weighting)]
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -1772,6 +1811,7 @@ def main(argv: list[str] | None = None) -> int:
             eb_k0=a.eb_k0, seed=a.seed, shard=a.shard,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, single_node=a.single_node,
+            domain_weighting=a.domain_weighting,
         )
         doc = res["document"]
         print(

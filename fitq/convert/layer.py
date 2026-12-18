@@ -1643,8 +1643,11 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     call_cache = DeviceCallCache(dev, enabled=(len(tap_plans) > 1))
                     route_cache["__call_cache__"] = call_cache
                 # VRAM-guarded device layer call cache (0-bit identical to calls_on; falls back seamlessly on tight VRAM)
+                _t_quota = getattr(rec_calls, "topup_quota", None)
+                _t_start = 0 if isinstance(rec_calls, PrecomputedExpertGrams) else getattr(rec_calls, "topup_start", None)
                 for ci, (x, idx, w, *pw) in enumerate(call_cache.iter_calls(stream_src)):   # pw: --position-weights
-                    tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci)
+                    _q_eff = _t_quota if (_t_quota is not None and _t_start is not None and ci >= _t_start) else None
+                    tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=_q_eff)
                 if qi >= len(queue) and not deferred:
                     call_cache.clear()
                 eres = tap.result()

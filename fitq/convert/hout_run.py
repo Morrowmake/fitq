@@ -47,6 +47,8 @@ def main():
     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
+    p.add_argument("--domain-weighting", default="auto", choices=["auto", "off"],
+                   help="scored-token domain weighting from manifest domain_weights: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE",
                    help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
@@ -84,6 +86,11 @@ def main():
     valid_mask = load_valid_mask(a.text_dir, ids, text) if a.text_dir is not None else None
     if valid_mask is not None and bool(valid_mask.all().item()):
         valid_mask = None
+    domain_scales = None
+    if a.domain_weighting == "auto":
+        domain_scales, _ = hout._compute_hout_domain_row_scales(
+            a.text_dir, int(ids.shape[0]), int(ids.shape[1]), kl_mask=kl_mask, valid_mask=valid_mask,
+        )
     log = lambda m: print(m, flush=True)
     from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
 
@@ -96,7 +103,7 @@ def main():
             hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                        log=log, experts=a.experts, sums=a.sums,
                        row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
-                       valid_mask=valid_mask, shared_reduce=sr_emitter)
+                       valid_mask=valid_mask, domain_scales=domain_scales, shared_reduce=sr_emitter)
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

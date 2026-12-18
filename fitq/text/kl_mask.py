@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import math
 import os
 from pathlib import Path
 from typing import Any
@@ -801,19 +803,43 @@ def load_or_infer_kl_mask(
     tokenizer: Any = None,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
 ) -> tuple[torch.Tensor | None, str]:
-    """Load ``kl_mask.pt`` alongside ``tokens.pt`` when present, else infer from chat template markers."""
+    """Load ``kl_mask.pt`` alongside ``tokens.pt`` when present (verifying manifest SHA-256), else infer."""
     if text_dir is not None:
         p = Path(text_dir)
         mp = (p / "kl_mask.pt") if p.is_dir() else None
+        expected_sha: str | None = None
+        man_p = (p / "manifest.json") if p.is_dir() else None
+        if man_p is not None and man_p.is_file():
+            try:
+                man = json.loads(man_p.read_text(encoding="utf-8"))
+                rec = (man.get("files") or {}).get("kl_mask.pt")
+                if isinstance(rec, dict) and rec.get("mask_sha256"):
+                    expected_sha = str(rec["mask_sha256"])
+            except (OSError, json.JSONDecodeError) as e:
+                raise RuntimeError(f"failed reading calibration manifest {man_p}: {e}") from e
+        if expected_sha is not None and (mp is None or not mp.is_file()):
+            raise RuntimeError(
+                f"calibration manifest {man_p} declares kl_mask.pt (sha256={expected_sha[:12]}...) but file is missing"
+            )
         if mp is not None and mp.is_file():
             raw = torch.load(mp, map_location="cpu", weights_only=True)
             if (
-                isinstance(raw, torch.Tensor)
-                and raw.ndim == 2
-                and int(raw.shape[0]) >= int(ids.shape[0])
-                and int(raw.shape[1]) >= int(ids.shape[1])
+                not isinstance(raw, torch.Tensor)
+                or raw.ndim != 2
+                or int(raw.shape[0]) < int(ids.shape[0])
+                or int(raw.shape[1]) < int(ids.shape[1])
             ):
-                return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
+                raise RuntimeError(
+                    f"kl_mask.pt at {mp} has incompatible shape {getattr(raw, 'shape', type(raw))} "
+                    f"for ids {tuple(ids.shape)}"
+                )
+            if expected_sha is not None:
+                actual_sha = kl_mask_sha256(raw)
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"kl_mask.pt SHA-256 mismatch at {mp}: expected {expected_sha[:12]}..., got {actual_sha[:12]}..."
+                    )
+            return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
     tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir)
     if tok is not None:
         inferred = infer_kl_mask_from_tokens(ids, tok, raw_burn_in=raw_burn_in)
@@ -1180,5 +1206,143 @@ def allocate_single_doc_rows_by_tokens(
         tot_rows += 1
         tot_toks += rlen
     return take
+
+
+def resolve_active_domain_weights(
+    active_domains: list[str] | tuple[str, ...],
+    domain_weights: dict[str, float] | None,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, float]:
+    """Resolve normalized target weights summing to ``1.0`` across ``active_domains``.
+
+    When ``domain_weights`` is ``None``, returns uniform weights ``1 / len(active_domains)``.
+    When ``domain_weights`` is explicit, refuses missing active domains or non-positive totals
+    rather than silently reweighting.
+    """
+    doms = sorted(dict.fromkeys(str(d) for d in active_domains))
+    if not doms:
+        return {}
+    if domain_weights is None:
+        u = 1.0 / float(len(doms))
+        return {d: u for d in doms}
+    if not isinstance(domain_weights, dict):
+        raise error_cls(f"domain_weights must be a dict[str, float] or None, got {type(domain_weights).__name__}")
+    missing = [d for d in doms if d not in domain_weights]
+    if missing:
+        raise error_cls(
+            f"declared domain_weights missing active calibration domain(s): {missing} "
+            f"(declared={sorted(domain_weights.keys())})"
+        )
+    raw: dict[str, float] = {}
+    for d in doms:
+        val = float(domain_weights[d])
+        if not math.isfinite(val) or val < 0.0:
+            raise error_cls(f"domain_weights[{d!r}] must be finite and >= 0, got {domain_weights[d]!r}")
+        raw[d] = val
+    tot = sum(raw.values())
+    if tot <= 0.0:
+        raise error_cls("declared domain_weights assign 0 total weight to active calibration domains")
+    return {d: raw[d] / tot for d in doms}
+
+
+def hout_domain_scales_sha256(scales: torch.Tensor) -> str:
+    """Deterministic SHA-256 digest of a float32 ``[N]`` per-row ``H_out`` domain gradient scale tensor."""
+    t = scales.detach().cpu().to(torch.float32).contiguous()
+    return hashlib.sha256(t.numpy().tobytes()).hexdigest()
+
+
+def load_manifest_domain_weights(text_dir: str | Path | None) -> tuple[dict[str, float] | None, list[str] | None]:
+    """Load ``(domain_weights, row_categories)`` from ``text_dir/manifest.json`` when present."""
+    if text_dir is None:
+        return None, None
+    mp = Path(text_dir) / "manifest.json"
+    if not mp.is_file():
+        return None, None
+    try:
+        man = json.loads(mp.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None, None
+    if not isinstance(man, dict):
+        return None, None
+    dw_raw = man.get("domain_weights")
+    cats_raw = man.get("row_categories")
+    dw = (
+        {str(k): float(v) for k, v in dw_raw.items()}
+        if isinstance(dw_raw, dict) and dw_raw
+        else None
+    )
+    cats = (
+        [str(c) for c in cats_raw]
+        if isinstance(cats_raw, list) and cats_raw
+        else None
+    )
+    return dw, cats
+
+
+def compute_hout_domain_row_scales(
+    text_dir: str | Path | None,
+    n_rows: int,
+    seq_len: int,
+    *,
+    kl_mask: torch.Tensor | None = None,
+    valid_mask: torch.Tensor | None = None,
+    domain_weights: dict[str, float] | None = None,
+    row_categories: list[str] | None = None,
+) -> tuple[torch.Tensor | None, dict[str, Any] | None]:
+    """Compute per-row gradient multipliers ``sqrt(w_d * S_tot / S_d)`` for scored-token domain-weighted ``H_out``.
+
+    Because ``H_out = sum g g^T`` is quadratic in the sampled-label gradient ``g``, scaling row ``r``
+    in domain ``d`` by ``sqrt(w_d * S_tot / S_d)`` gives domain ``d`` exact mass share ``w_d``
+    independent of domain assistant-token density while preserving total effective token mass ``S_tot``.
+    Returns ``(None, None)`` when no multi-domain ``domain_weights`` metadata applies.
+    """
+    if domain_weights is None or row_categories is None:
+        m_dw, m_cats = load_manifest_domain_weights(text_dir)
+        if domain_weights is None:
+            domain_weights = m_dw
+        if row_categories is None:
+            row_categories = m_cats
+    if not domain_weights or not row_categories or len(row_categories) < int(n_rows):
+        return None, None
+
+    cats = [str(c) for c in row_categories[: int(n_rows)]]
+    eff_kl: torch.Tensor | None = None
+    if kl_mask is not None:
+        km_cpu = kl_mask.detach().cpu().to(torch.bool)
+        eff_kl = (km_cpu & valid_mask.detach().cpu().to(torch.bool)) if valid_mask is not None else km_cpu
+        tok_active = kl_mask_to_hout_scale(eff_kl)
+        if valid_mask is not None:
+            tok_active = tok_active * valid_mask.detach().cpu().float()
+    elif valid_mask is not None:
+        tok_active = valid_mask.detach().cpu().float()
+    else:
+        tok_active = torch.ones((int(n_rows), int(seq_len)), dtype=torch.float32)
+
+    row_toks = tok_active.sum(dim=1).double()
+    dom_toks: dict[str, float] = {}
+    for r, d in enumerate(cats):
+        dom_toks[d] = dom_toks.get(d, 0.0) + float(row_toks[r].item())
+    active_doms = sorted(d for d, s in dom_toks.items() if s > 0.0)
+    if len(active_doms) < 2:
+        return None, None
+
+    norm_w = resolve_active_domain_weights(active_doms, domain_weights)
+    s_tot = sum(dom_toks[d] for d in active_doms)
+    alpha_by_dom: dict[str, float] = {}
+    for d in active_doms:
+        alpha_by_dom[d] = math.sqrt((norm_w[d] * s_tot) / dom_toks[d])
+
+    # If already uniform within float tolerance (all scales == 1.0), still return exact scales when weights are declared
+    # so manifest signature matches deterministic weighting behavior.
+    scales = torch.tensor([alpha_by_dom.get(c, 0.0) for c in cats], dtype=torch.float32)
+    summary = {
+        "domain_weights": {d: round(norm_w[d], 8) for d in active_doms},
+        "domain_scored_tokens": {d: int(round(dom_toks[d])) for d in active_doms},
+        "domain_grad_scales": {d: round(alpha_by_dom[d], 8) for d in active_doms},
+        "sha256": hout_domain_scales_sha256(scales),
+    }
+    return scales, summary
+
 
 

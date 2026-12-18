@@ -89,6 +89,8 @@ from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, load_val
 from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
 from fitq.convert.runtime.version import version
 from fitq.text.kl_mask import (
+    compute_hout_domain_row_scales as _compute_hout_domain_row_scales,
+    hout_domain_scales_sha256 as _hout_domain_scales_sha256,
     kl_mask_sha256 as _kl_mask_sha256,
     kl_mask_to_hout_scale as _kl_mask_to_hout_scale,
     load_or_infer_kl_mask as _load_or_infer_kl_mask,
@@ -100,11 +102,12 @@ SEED_MUL = 1000003              # label generator of row r: seed * SEED_MUL + r 
 GRAD_BLOCK = 4096               # tokens per softmax / multinomial block of the sampled-label gradient (see sampled_grad)
 PKG = Path(__file__).resolve().parent
 DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "rows_sha256",
-             "position_weights",   # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
-             "kl_mask_sha256",     # assistant-only Fisher mask (--kl-mask auto): recorded only when active; absent = unmasked
-             "valid_mask_sha256",  # right-padded single-doc valid-token mask: recorded only when active; absent = all valid
-             "width_map_sha256",   # --width-map: recorded only when given; absent = no width-map dense linear skipping
-             "arith")              # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
+             "position_weights",     # --position-weights (fitq.convert.posw): recorded only when given; absent = unweighted
+             "kl_mask_sha256",       # assistant-only Fisher mask (--kl-mask auto): recorded only when active; absent = unmasked
+             "valid_mask_sha256",    # right-padded single-doc valid-token mask: recorded only when active; absent = all valid
+             "domain_weight_sha256", # scored-token domain gradient scales (--domain-weighting auto): absent = unweighted
+             "width_map_sha256",     # --width-map: recorded only when given; absent = no width-map dense linear skipping
+             "arith")                # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
 CODE_FILES = ("hout.py", "arch.py", "ckpt.py")   # + the model's code-path file (code_sha256)
 _clock = time.time              # one clock for budgets and step times (tests replace it)
 _ACTIVE_HOUT_SHM_DIRS: set[Path] = set()
@@ -896,6 +899,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
           sums: str = "ieee", segment: int = 1, grad_dir=None,
           keep_work: bool = False, kl_mask: torch.Tensor | None = None,
           width_map=None, valid_mask: torch.Tensor | None = None,
+          domain_scales: torch.Tensor | None = None,
           shared_reduce=None) -> Path:
     """Build layer-streamed 1-draw Fisher output statistics for ``arch`` on ``ids`` into ``out_dir``."""
     t0 = _clock()
@@ -951,6 +955,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         if valid_mask is not None:
             kl_scale = kl_scale * valid_mask.float()
         sig["kl_mask_sha256"] = _kl_mask_sha256(kl_mask)
+    if domain_scales is not None:
+        if not (torch.is_tensor(domain_scales) and domain_scales.ndim == 1 and int(domain_scales.shape[0]) == N):
+            raise HoutError(f"domain_scales {tuple(getattr(domain_scales, 'shape', ()))} for {N} token rows")
+        domain_scales = domain_scales.detach().cpu().to(torch.float32).contiguous()
+        if not bool(torch.isfinite(domain_scales).all().item()) or bool((domain_scales < 0.0).any().item()):
+            raise HoutError("domain_scales must be finite and >= 0")
+        sig["domain_weight_sha256"] = _hout_domain_scales_sha256(domain_scales)
     if wm_sha is not None:
         sig["width_map_sha256"] = wm_sha
     arith = arith_record(experts, sums)
@@ -1631,6 +1642,12 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 row_sc = None if posw is None else posw["sqrt"][r0 + i]
                 if kl_scale is not None:
                     row_sc = kl_scale[r0 + i] if row_sc is None else (row_sc * kl_scale[r0 + i])
+                if domain_scales is not None:
+                    d_sc = float(domain_scales[r0 + i].item())
+                    if row_sc is None:
+                        row_sc = torch.full((S,), d_sc, dtype=torch.float32)
+                    else:
+                        row_sc = row_sc * d_sc
                 row_vm = valid_mask[r0 + i] if valid_mask is not None else None
                 grad, c_val = sampled_grad(logits, seed * SEED_MUL + row0 + r0 + i, row_sc,
                                            valid_mask=row_vm)
@@ -1756,6 +1773,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                 man["kl_mask_sha256"] = sig["kl_mask_sha256"]
             if valid_mask is not None:
                 man["valid_mask_sha256"] = sig["valid_mask_sha256"]
+            if domain_scales is not None:
+                man["domain_weight_sha256"] = sig["domain_weight_sha256"]
             if wm_sha is not None:
                 man["width_map_sha256"] = wm_sha
             if arith:
@@ -1891,6 +1910,8 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"],
                    help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
+    p.add_argument("--domain-weighting", choices=("auto", "off"), default="auto",
+                   help="scored-token domain weighting from manifest domain_weights: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
@@ -1912,6 +1933,13 @@ def _main_impl(argv=None) -> int:
     valid_mask = load_valid_mask(a.text, ids, text) if a.text is not None else None
     if valid_mask is not None and bool(valid_mask.all().item()):
         valid_mask = None
+    domain_scales, dom_w_meta = (
+        _compute_hout_domain_row_scales(
+            a.text, int(ids.shape[0]), int(ids.shape[1]), kl_mask=kl_mask, valid_mask=valid_mask,
+        )
+        if a.domain_weighting == "auto"
+        else (None, None)
+    )
 
     max_min = None if (a.max_minutes is None or a.max_minutes <= 0) else a.max_minutes
     if a.merge and a.follow:
@@ -1919,7 +1947,8 @@ def _main_impl(argv=None) -> int:
         try:
             merge_follow([Path(x) for x in a.merge], a.out, ids, text, a.seed, log,
                          works=a.block_work, consume=consume, poll_sec=a.poll_sec, budget_min=max_min,
-                         stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask, valid_mask=valid_mask)
+                         stop_file=a.stop_file, procs=a.merge_procs, kl_mask=kl_mask, valid_mask=valid_mask,
+                         domain_scales=domain_scales)
         except Budget as e:
             log(str(e))
             return 3
@@ -1928,7 +1957,7 @@ def _main_impl(argv=None) -> int:
         p.error("--follow / --consume / --block-work / --prune-shards need --merge")
     if a.merge:
         merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, procs=a.merge_procs,
-              kl_mask=kl_mask, valid_mask=valid_mask, prune_shards=bool(a.prune_shards))
+              kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales, prune_shards=bool(a.prune_shards))
         return 0
     row0 = 0
     if a.block and a.row_range:
@@ -1952,6 +1981,7 @@ def _main_impl(argv=None) -> int:
         ids = ids[row0:r1].contiguous()
         kl_mask = kl_mask[row0:r1].contiguous() if kl_mask is not None else None
         valid_mask = valid_mask[row0:r1].contiguous() if valid_mask is not None else None
+        domain_scales = domain_scales[row0:r1].contiguous() if domain_scales is not None else None
         text = dict(text, rows=int(ids.shape[0]), base_ids_sha256=ids_sha256(ids))
     arch = load_arch(a.model, a.device, settings=a.model_settings,
                      offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
@@ -1959,10 +1989,12 @@ def _main_impl(argv=None) -> int:
     arch.offload_log = log
     # --experts off: no expert H_out capture in this run, so no expert tap/stats buffers to reserve in _plan_layer_offload.
     arch.expert_taps_alloc = (a.experts != "off")
+    dw_tag = f", domain_weights={len(dom_w_meta['domain_weights'])}d" if dom_w_meta is not None else ""
     log(f"hout: {arch.model_type} {arch.n_layers} layers, text {text['text_id']} rows {text['rows']}x{ids.shape[1]}, "
         f"seed {a.seed}{f', rows from {row0}' if row0 else ''}"
         f"{f', kl_mask={kl_src}' if kl_mask is not None else ''}"
-        f"{f', valid_mask={100.0 * float(valid_mask.float().mean().item()):.1f}%' if valid_mask is not None else ''} -> {a.out}")
+        f"{f', valid_mask={100.0 * float(valid_mask.float().mean().item()):.1f}%' if valid_mask is not None else ''}"
+        f"{dw_tag} -> {a.out}")
     budget = None if max_min is None else max_min - (_clock() - t0) / 60.0
     from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
 
@@ -1975,7 +2007,8 @@ def _main_impl(argv=None) -> int:
             build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0,
                   row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
                   segment=seg, grad_dir=a.grad_dir, keep_work=a.keep_work, kl_mask=kl_mask,
-                  width_map=a.width_map, valid_mask=valid_mask, shared_reduce=sr_emitter)
+                  width_map=a.width_map, valid_mask=valid_mask, domain_scales=domain_scales,
+                  shared_reduce=sr_emitter)
     except Budget as e:
         log(str(e))
         return 3

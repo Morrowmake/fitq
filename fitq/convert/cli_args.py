@@ -225,6 +225,8 @@ def parser():
                    help="the statistics' product / sum arithmetic the output statistics must have (fitq.convert.hout --sums; "
                         "the manifest's `arith`): statistics of another arithmetic are refused; built here with it. "
                         "Recipe key hout_sums when not ieee")
+    p.add_argument("--hout-domain-weighting", default="auto", choices=["auto", "off"],
+                   help="scored-token domain weighting for H_out: auto (default) | off")
     p.add_argument("--role-code", action="append", default=[],
                    metavar="ROLE=CODE[:EFFORT]|ROLE=plain8|ROLE=plain6|ROLE=exact|experts=asis",
                    help="per-role code of the trunk (policy, per-tensor widths; repeatable): ROLE one of the "
@@ -706,13 +708,19 @@ def exact_stored(stats: dict, width_choice: dict) -> set:
 
 
 def hout_expect(model_id: dict, rows_text: dict, seed: int, posw: dict | None = None,
-                experts: str = "loop", sums: str = "ieee") -> dict:
+                experts: str = "loop", sums: str = "ieee", *,
+                kl_mask_sha256: str | None = None,
+                valid_mask_sha256: str | None = None,
+                domain_weight_sha256: str | None = None) -> dict:
     """What the output statistics must have been built for (fitq.convert.sources.HoutSource checks the manifest): model,
-    text rows, label seed, optional position weights, and statistics arithmetic."""
+    text rows, label seed, optional position weights, KL/valid masks, domain weights, and statistics arithmetic."""
     from fitq.convert.hout import arith_record
     arith = arith_record(experts, sums)
     return {"model": json.loads(json.dumps(model_id)), "text": rows_text, "seed": seed,
             "position_weights": json.loads(json.dumps(posw)) if posw is not None else None,
+            "kl_mask_sha256": kl_mask_sha256,
+            "valid_mask_sha256": valid_mask_sha256,
+            "domain_weight_sha256": domain_weight_sha256,
             "arith": arith or None}
 
 

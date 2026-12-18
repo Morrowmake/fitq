@@ -67,6 +67,7 @@ from fitq.text.schema import (
     extract_record_tags,
     extract_sub_domain,
     extract_sub_lang,
+    validate_or_resolve_calib_domain_weights,
 )
 
 
@@ -90,10 +91,19 @@ DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_EVAL_DOMAIN_WEIG
 
 
 def default_calib_source() -> tuple[str, bool]:
-    """Return ``(source_spec, is_bundled)`` for default calibration text."""
+    """Return ``(source_spec, is_bundled)`` for default calibration text.
+
+    Refuses loudly when the bundled calibration pack is missing instead of silently falling back
+    to WikiText (set ``FITQ_ALLOW_HF_FALLBACK=1`` only for explicit dev/fallback use).
+    """
     if DEFAULT_CALIB_PATH.is_file():
         return str(DEFAULT_CALIB_PATH), True
-    return FALLBACK_HF_CALIB, False
+    if os.environ.get("FITQ_ALLOW_HF_FALLBACK", "").strip().lower() in ("1", "true", "yes"):
+        return FALLBACK_HF_CALIB, False
+    raise IngestError(
+        f"bundled default calibration corpus not found at {DEFAULT_CALIB_PATH}; "
+        "pass --calib <path> explicitly (refusing silent WikiText fallback)"
+    )
 
 
 def default_eval_source() -> str | None:
@@ -782,10 +792,11 @@ def _pack_single_bucket(
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
+    doc_ids: list[str] | None = None,
     bucket_sd: str | None = None,
     conv_seam_width: int = 1,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
-) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
+) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[Any, ...]], list[int]]:
     """Pack one homogeneous bucket (category or sub-domain) into ``seq_len`` rows with aligned ``kl_mask``."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
     step = max(1, int(batch_size))
@@ -865,7 +876,8 @@ def _pack_single_bucket(
             dmask = _doc_kl_mask(cdoc, txt, ids, tok, raw_burn_in=raw_burn_in)
             doc_sd = sub_domains[doc_idx] if (sub_domains is not None and doc_idx < len(sub_domains)) else bucket_sd
             doc_sl = sub_langs[doc_idx] if (sub_langs is not None and doc_idx < len(sub_langs)) else None
-            meta = (doc_sd if doc_sd is not None else bucket_sd, doc_sl)
+            doc_rid = doc_ids[doc_idx] if (doc_ids is not None and doc_idx < len(doc_ids)) else None
+            meta = (doc_sd if doc_sd is not None else bucket_sd, doc_sl, doc_rid)
             sl_key = (doc_sl if (isinstance(doc_sl, str) and doc_sl) else "") if strat_keys is not None else ""
             if n_tok >= seq_len:
                 w0 = select_chat_window_start(dmask, seq_len, doc_ids=ids, tok=tok) if is_chat_doc else 0
@@ -1053,9 +1065,10 @@ def _pack_category_rows_with_masks(
     sub_langs: list[str | None] | None = None,
     sub_domains: list[str | None] | None = None,
     chat_docs: list[StructuredDoc | None] | None = None,
+    doc_ids: list[str] | None = None,
     conv_seam_width: int = 1,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
-) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[str | None, str | None]], list[int]]:
+) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[Any, ...]], list[int]]:
     """Pack documents of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
     has_multi_sd = (
@@ -1068,7 +1081,7 @@ def _pack_category_rows_with_masks(
         return _pack_single_bucket(
             texts, tok, seq_len, eos_id, rng, max_rows=max_rows, batch_size=batch_size,
             prefer_unbroken=prefer_unbroken, no_stitch=no_stitch, pack_mode=pack_mode,
-            sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, bucket_sd=single_sd,
+            sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, doc_ids=doc_ids, bucket_sd=single_sd,
             conv_seam_width=conv_seam_width, raw_burn_in=raw_burn_in,
         )
 
@@ -1102,6 +1115,7 @@ def _pack_category_rows_with_masks(
             sub_langs=([sub_langs[i] for i in idxs] if sub_langs is not None else None),
             sub_domains=[sub_domains[i] for i in idxs],
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
+            doc_ids=([doc_ids[i] for i in idxs] if doc_ids is not None else None),
             bucket_sd=(k if k else None),
             conv_seam_width=conv_seam_width,
             raw_burn_in=raw_burn_in,
@@ -1273,6 +1287,40 @@ def _is_same_local_file(plan_items: list[tuple[str, str, Path | str, bool]], tar
         return False
 
 
+def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
+    """Validate prebuilt calibration directory manifest and recorded token/mask SHA-256 digests."""
+    man_p = calib_dir / "manifest.json"
+    if not man_p.is_file():
+        raise IngestError(f"prebuilt calibration dir {calib_dir} missing manifest.json")
+    try:
+        man = json.loads(man_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as e:
+        raise IngestError(f"failed reading {man_p}: {e}") from e
+    files_rec = man.get("files") if isinstance(man, dict) else None
+    if isinstance(files_rec, dict):
+        import torch
+        for fname, key in (("tokens.pt", "ids_sha256"), ("kl_mask.pt", "mask_sha256"), ("valid_mask.pt", "mask_sha256")):
+            rec = files_rec.get(fname)
+            if not isinstance(rec, dict) or not rec.get(key):
+                continue
+            fp = calib_dir / fname
+            if not fp.is_file():
+                raise IngestError(f"prebuilt calibration dir {calib_dir} manifest declares {fname} but file is missing")
+            t = torch.load(fp, map_location="cpu", weights_only=True)
+            if not isinstance(t, torch.Tensor):
+                raise IngestError(f"prebuilt calibration file {fp} is not a Tensor")
+            arr = t.detach().cpu().contiguous()
+            if fname == "tokens.pt":
+                actual = hashlib.sha256(arr.numpy().tobytes()).hexdigest()
+            else:
+                actual = hashlib.sha256(arr.to(torch.bool).numpy().tobytes()).hexdigest()
+            if actual != str(rec[key]):
+                raise IngestError(
+                    f"prebuilt calibration {fp} SHA-256 mismatch: expected {str(rec[key])[:12]}..., got {actual[:12]}..."
+                )
+    return man
+
+
 def ingest_calibration_text(
     specs: str | list[str] | tuple[str, ...],
     model_dir: Path | str,
@@ -1283,13 +1331,15 @@ def ingest_calibration_text(
     seq_len: int = 2048,
     long_rows: int = 0,
     long_seq_len: int = DEFAULT_LONG_CALIB_SEQ_LEN,
+    extra_hin_specs: str | list[str] | tuple[str, ...] | None = None,
+    extra_hin_rows: int = 0,
     domain_weights: str | dict[str, float] | None = None,
     seed: int = 0,
     tokenizer: Any = None,
     trust_remote_code: bool = False,
     prefer_unbroken: bool = True,
     no_stitch: bool = False,
-    pack_mode: str = "pack",
+    pack_mode: str = "single-doc",
     target_tokens: int | None = None,
     max_rows: int | None = None,
     pad_coverage_from_default: bool = True,
@@ -1299,24 +1349,24 @@ def ingest_calibration_text(
     """Ingest calibration text into ``out_dir/tokens.pt`` + ``out_dir/manifest.json`` (deterministic & resumable).
 
     If ``specs`` is already a single pre-built calibration directory (``tokens.pt`` + ``manifest.json``),
-    returns its path and manifest directly without re-tokenizing.
+    validates its recorded token/mask SHA-256 digests and returns its path and manifest directly.
 
     ``pack_mode``:
-      - ``"pack"`` (default): fixed-length packed rows (unbroken-first, guarded EOS stitching fallback).
-      - ``"single-doc"``: causal right-padded variable-length single-document rows (0 cross-EOS stitching,
+      - ``"single-doc"`` (default): causal right-padded variable-length single-document rows (0 cross-EOS stitching,
         ``row_lengths`` persisted in ``manifest.json``, ``valid_mask.pt`` written, ``kl_mask[r, row_len:] == False``,
         and automatic active-token budget parity via ``target_tokens`` / ``max_rows``).
+      - ``"pack"``: legacy fixed-length packed rows (unbroken-first, guarded EOS stitching fallback).
     """
     parsed = parse_text_specs(specs)
     if len(parsed) == 1 and parsed[0][0] is None and is_prebuilt_calib_dir(parsed[0][1]):
         existing = Path(parsed[0][1])
-        man = json.loads((existing / "manifest.json").read_text(encoding="utf-8"))
+        man = _verify_prebuilt_calib_dir(existing)
         return {"dir": str(existing), "prebuilt": True, "manifest": man}
 
     if rows < 1 or seq_len < 16:
         raise IngestError(f"rows ({rows}) must be >= 1 and seq_len ({seq_len}) must be >= 16")
     want_long_rows, eff_long_seq_len = _validate_long_calib_args(long_rows, long_seq_len, seq_len, IngestError)
-    pack_mode_s = str(pack_mode or "pack").strip().lower()
+    pack_mode_s = str(pack_mode or "single-doc").strip().lower()
     if pack_mode_s not in ("pack", "single-doc"):
         raise IngestError(f"unsupported pack_mode {pack_mode!r} (expected 'pack' or 'single-doc')")
     is_single_doc = pack_mode_s == "single-doc"
@@ -1356,7 +1406,7 @@ def ingest_calibration_text(
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload: dict[str, Any] = {
         "format": INGEST_FORMAT,
-        "packing_v": 6,
+        "packing_v": 7,
         "pack_mode": pack_mode_s,
         "sources": src_meta,
         "tokenizer": tok_identity,
@@ -1379,6 +1429,9 @@ def ingest_calibration_text(
     if want_long_rows > 0:
         sig_payload["long_rows"] = want_long_rows
         sig_payload["long_seq_len"] = eff_long_seq_len
+    if extra_hin_specs and int(extra_hin_rows) > 0:
+        sig_payload["extra_hin_specs"] = [f"{c or ''}:{s}" for c, s in parse_text_specs(extra_hin_specs)]
+        sig_payload["extra_hin_rows"] = int(extra_hin_rows)
     ingest_sig = hashlib.sha256(json.dumps(sig_payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
     man_path = out_path / "manifest.json"
@@ -1391,9 +1444,17 @@ def ingest_calibration_text(
         try:
             prev = json.loads(man_path.read_text(encoding="utf-8"))
             long_ok = int(prev.get("long_rows") or 0) == 0 or (long_tok_path.is_file() and long_vm_path.is_file())
-            if prev.get("format") == INGEST_FORMAT and prev.get("ingest_signature") == ingest_sig and long_ok:
+            prev_cats = prev.get("categories") or {}
+            # Invalidate cache if canonical domain weights changed since pack was written (even when caller passed None!)
+            weights_ok = True
+            if weights is None and isinstance(prev_cats, dict) and prev_cats:
+                expected_auto_w = default_calib_domain_weights_for(prev_cats, exact=True)
+                if prev.get("domain_weights") != expected_auto_w:
+                    weights_ok = False
+            if prev.get("format") == INGEST_FORMAT and prev.get("ingest_signature") == ingest_sig and long_ok and weights_ok:
+                _verify_prebuilt_calib_dir(out_path)
                 return {"dir": str(out_path), "prebuilt": False, "resumed": True, "manifest": prev}
-        except (OSError, json.JSONDecodeError):
+        except (OSError, json.JSONDecodeError, IngestError):
             pass
 
     want_total = int(rows) + want_extra
@@ -1414,36 +1475,38 @@ def ingest_calibration_text(
     by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
     by_cat_sub_domains: dict[str, list[str | None]] = {}
     by_cat_sub_langs: dict[str, list[str | None]] = {}
+    by_cat_doc_ids: dict[str, list[str]] = {}
     calib_doc_hashes_set: set[str] = set()
     for d in _iter_plan_structured_documents(
         plan_items, max_chars_per_source=max_chars_src, max_total_chars=max_total_chars,
     ):
-        if h := structured_doc_hash(d):
-            calib_doc_hashes_set.add(h)
+        dh = structured_doc_hash(d)
+        if dh:
+            calib_doc_hashes_set.add(dh)
         txt = _render_structured_doc(d, tok)
         if not txt.strip():
             continue
+        row_dh = dh or hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
         by_cat.setdefault(d.category, []).append(txt)
         by_cat_docs.setdefault(d.category, []).append(d if d.messages is not None else None)
         by_cat_sub_domains.setdefault(d.category, []).append(d.sub_domain)
         by_cat_sub_langs.setdefault(d.category, []).append(d.sub_lang)
+        by_cat_doc_ids.setdefault(d.category, []).append(row_dh)
     if not by_cat:
         raise IngestError("calibration text sources contained 0 non-empty documents")
 
-    # Auto-apply locked canonical calibration domain weights when --domain-weights is omitted
-    # and the input matches the exact v4 7-domain or legacy v3 6-domain schema (prevents
-    # passing --text <v4_file> from underweighting sparse-doc domains like long_context).
-    if weights is None:
-        auto_w = default_calib_domain_weights_for(by_cat, exact=True)
-        if auto_w is not None:
-            weights = auto_w
+    # Resolve locked canonical calibration domain weights or refuse malformed canonical schemas loudly.
+    try:
+        weights = validate_or_resolve_calib_domain_weights(by_cat, weights)
+    except ValueError as e:
+        raise IngestError(str(e)) from None
 
     # Cap tokenization per category: exact cap_pack_total when single-cat or weighted, or proportional char-budget cap
     # when unweighted multi-cat so huge multi-GB corpora don't tokenize 100% of unused rows.
     cat_chars = {c: sum(len(t) for t in ts) for c, ts in by_cat.items()}
     tot_chars = max(1, sum(cat_chars.values()))
     rng = random.Random(seed)
-    PackedRow = tuple[list[int], list[bool], bool, str | None, str | None, int]
+    PackedRow = tuple[list[int], list[bool], bool, str | None, str | None, int, str | None]
     packed_by_cat: dict[str, list[PackedRow]] = {}
     any_capped_unweighted = False
     for cat in sorted(by_cat):
@@ -1465,6 +1528,7 @@ def ingest_calibration_text(
             sub_langs=by_cat_sub_langs[cat],
             sub_domains=by_cat_sub_domains[cat],
             chat_docs=by_cat_docs[cat],
+            doc_ids=by_cat_doc_ids[cat],
             conv_seam_width=seam_w,
             raw_burn_in=eff_raw_burn_in,
         )
@@ -1472,7 +1536,10 @@ def ingest_calibration_text(
             any_capped_unweighted = True
         if cat_rows:
             packed_by_cat[cat] = [
-                (r, cat_masks[idx], bool(cat_unb[idx]), cat_metas[idx][0], cat_metas[idx][1], int(cat_rlens[idx]))
+                (
+                    r, cat_masks[idx], bool(cat_unb[idx]), cat_metas[idx][0], cat_metas[idx][1], int(cat_rlens[idx]),
+                    (cat_metas[idx][2] if len(cat_metas[idx]) > 2 else None),
+                )
                 for idx, r in enumerate(cat_rows)
             ]
 
@@ -1495,7 +1562,7 @@ def ingest_calibration_text(
         c_sum = float(sum(cat_chars[c] for c in avail))
         eff_alloc_weights = {c: float(cat_chars[c]) / max(1.0, c_sum) for c in avail}
 
-    TaggedRow = tuple[str, list[int], list[bool], bool, str | None, str | None, int]
+    TaggedRow = tuple[str, list[int], list[bool], bool, str | None, str | None, int, str | None]
     selected_base: list[TaggedRow] = []
     selected_extra_user: list[TaggedRow] = []
     cat_counts: dict[str, int] = {}
@@ -1638,7 +1705,10 @@ def ingest_calibration_text(
                     if rk not in existing_row_keys:
                         existing_row_keys.add(rk)
                         deduped_rows.append(
-                            (r, p_masks[idx_r], bool(p_unb[idx_r]), p_metas[idx_r][0], p_metas[idx_r][1], int(p_rlens[idx_r]))
+                            (
+                                r, p_masks[idx_r], bool(p_unb[idx_r]), p_metas[idx_r][0], p_metas[idx_r][1], int(p_rlens[idx_r]),
+                                (p_metas[idx_r][2] if len(p_metas[idx_r]) > 2 else None),
+                            )
                         )
                 if deduped_rows:
                     pad_packed_by_cat[p_cat] = deduped_rows
@@ -1680,14 +1750,18 @@ def ingest_calibration_text(
     # Keep user --text extra coverage rows ahead of padded rows so MoE early-stop consumes on-policy rows first!
     selected_extra = selected_extra_user + selected_extra_padded
     all_tagged = selected_base + selected_extra
-    all_rows = [r for _, r, _, _, _, _, _ in all_tagged]
-    all_masks = [m for _, _, m, _, _, _, _ in all_tagged]
-    row_categories = [c for c, _, _, _, _, _, _ in all_tagged]
-    row_is_unbroken = [bool(u) for _, _, _, u, _, _, _ in all_tagged]
-    row_sub_domains = [sd for _, _, _, _, sd, _, _ in all_tagged]
-    row_sub_langs = [sl for _, _, _, _, _, sl, _ in all_tagged]
-    row_lengths = [int(rl) for _, _, _, _, _, _, rl in all_tagged]
-    base_unbroken_rows = sum(1 for _, _, _, u, _, _, _ in selected_base if u)
+    all_rows = [r for _, r, _, _, _, _, _, _ in all_tagged]
+    all_masks = [m for _, _, m, _, _, _, _, _ in all_tagged]
+    row_categories = [c for c, _, _, _, _, _, _, _ in all_tagged]
+    row_is_unbroken = [bool(u) for _, _, _, u, _, _, _, _ in all_tagged]
+    row_sub_domains = [sd for _, _, _, _, sd, _, _, _ in all_tagged]
+    row_sub_langs = [sl for _, _, _, _, _, sl, _, _ in all_tagged]
+    row_lengths = [int(rl) for _, _, _, _, _, _, rl, _ in all_tagged]
+    row_doc_ids = [
+        (did if did else hashlib.sha256(bytes(str(r[: min(len(r), 256)]).encode("ascii"))).hexdigest()[:16])
+        for _, r, _, _, _, _, _, did in all_tagged
+    ]
+    base_unbroken_rows = sum(1 for _, _, _, u, _, _, _, _ in selected_base if u)
     base_stitched_rows = len(selected_base) - base_unbroken_rows
     total_unbroken_rows = sum(1 for u in row_is_unbroken if u)
     total_stitched_rows = len(row_is_unbroken) - total_unbroken_rows
@@ -1717,6 +1791,63 @@ def ingest_calibration_text(
         if want_long_rows > 0
         else ([], [], [], [])
     )
+    if extra_hin_specs and int(extra_hin_rows) > 0:
+        hin_parsed = parse_text_specs(extra_hin_specs)
+        _, hin_plan = _fingerprint_sources(hin_parsed)
+        hin_seq_len = eff_long_seq_len if (want_long_rows > 0 and long_rows_ids) else int(seq_len)
+        hin_pad_id = resolve_pad_token_id(tok)
+        hin_by_cat: dict[str, list[str]] = {}
+        hin_by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
+        hin_by_cat_sd: dict[str, list[str | None]] = {}
+        hin_by_cat_sl: dict[str, list[str | None]] = {}
+        hin_max_chars = max(64 << 20, int(extra_hin_rows) * hin_seq_len * 20)
+        for hd in _iter_plan_structured_documents(
+            hin_plan, max_chars_per_source=hin_max_chars, max_total_chars=hin_max_chars * 2,
+        ):
+            htxt = _render_structured_doc(hd, tok)
+            if not htxt.strip():
+                continue
+            hin_by_cat.setdefault(hd.category, []).append(htxt)
+            hin_by_cat_docs.setdefault(hd.category, []).append(hd if hd.messages is not None else None)
+            hin_by_cat_sd.setdefault(hd.category, []).append(hd.sub_domain)
+            hin_by_cat_sl.setdefault(hd.category, []).append(hd.sub_lang)
+        hin_rng = random.Random(int(seed) + 4242)
+        hin_selected: list[tuple[list[int], int, str, str | None]] = []
+        seen_hin = {tuple(r[: min(64, len(r))]) for r in all_rows}
+        seen_hin.update(tuple(r[: min(64, len(r))]) for r in long_rows_ids)
+        for h_cat in sorted(hin_by_cat):
+            h_rows, _hm, _hu, h_metas, h_rlens = _pack_category_rows_with_masks(
+                hin_by_cat[h_cat],
+                tok,
+                hin_seq_len,
+                eos_id,
+                hin_rng,
+                max_rows=int(extra_hin_rows),
+                prefer_unbroken=True,
+                no_stitch=True,
+                pack_mode="single-doc",
+                sub_langs=hin_by_cat_sl[h_cat],
+                sub_domains=hin_by_cat_sd[h_cat],
+                chat_docs=hin_by_cat_docs[h_cat],
+                conv_seam_width=seam_w,
+                raw_burn_in=eff_raw_burn_in,
+            )
+            for idx_h, hr in enumerate(h_rows):
+                pref = tuple(hr[: min(64, len(hr))])
+                if pref in seen_hin:
+                    continue
+                seen_hin.add(pref)
+                if len(hr) < hin_seq_len:
+                    hr = list(hr) + [hin_pad_id] * (hin_seq_len - len(hr))
+                hin_selected.append((hr[:hin_seq_len], int(h_rlens[idx_h]), f"hin_{h_cat}", h_metas[idx_h][0]))
+        hin_rng.shuffle(hin_selected)
+        for hr, hrl, hcat, hsd in hin_selected[: int(extra_hin_rows)]:
+            long_rows_ids.append(hr)
+            long_row_lens.append(hrl)
+            long_row_cats.append(hcat)
+            long_row_sds.append(hsd)
+        if long_rows_ids and want_long_rows == 0:
+            eff_long_seq_len = hin_seq_len
 
     out_path.mkdir(parents=True, exist_ok=True)
     atomic_torch_save(tensor, tok_path)
@@ -1794,6 +1925,8 @@ def ingest_calibration_text(
         manifest["row_sub_domains"] = row_sub_domains
     if any(sl is not None for sl in row_sub_langs):
         manifest["row_sub_langs"] = row_sub_langs
+    # Persist true root document IDs per emitted row (shared across multi-window chunks of the same doc)
+    manifest["row_doc_ids"] = row_doc_ids
     _write_long_calib_files(
         out_path, long_rows_ids=long_rows_ids, long_row_lens=long_row_lens, long_row_cats=long_row_cats,
         long_row_sds=long_row_sds, long_seq_len=eff_long_seq_len, files_rec=files_rec, manifest=manifest,
@@ -1944,6 +2077,10 @@ def main(argv: list[str] | None = None) -> int:
                    help="Optional unpacked long-context calibration rows (default: 0; e.g. 16)")
     p.add_argument("--long-seq-len", type=int, default=DEFAULT_LONG_CALIB_SEQ_LEN,
                    help=f"Tokens per long-context calibration row (default: {DEFAULT_LONG_CALIB_SEQ_LEN})")
+    p.add_argument("--extra-hin-specs", nargs="+", default=None,
+                   help="Optional input-only extra H_in prose/long text specs appended to tokens_long.pt (never scored in H_out/Fisher)")
+    p.add_argument("--extra-hin-rows", type=int, default=0,
+                   help="Number of input-only extra H_in rows from --extra-hin-specs (default: 0)")
     p.add_argument("--pack-mode", choices=("pack", "single-doc"), default="single-doc",
                    help="Row packing mode: 'single-doc' (default right-padded variable-length, 0 stitching) or 'pack' (legacy fixed-length)")
     p.add_argument("--target-tokens", type=int, default=None,
@@ -1973,6 +2110,8 @@ def main(argv: list[str] | None = None) -> int:
             seq_len=int(cfg.get("seq_len", 2048)),
             long_rows=int(cfg.get("long_rows", 0)),
             long_seq_len=int(cfg.get("long_seq_len", DEFAULT_LONG_CALIB_SEQ_LEN)),
+            extra_hin_specs=cfg.get("extra_hin_specs"),
+            extra_hin_rows=int(cfg.get("extra_hin_rows", 0)),
             domain_weights=cfg.get("domain_weights"),
             seed=int(cfg.get("seed", 0)),
             no_stitch=bool(cfg.get("no_stitch", False)),
@@ -1994,6 +2133,8 @@ def main(argv: list[str] | None = None) -> int:
             seq_len=a.seq_len,
             long_rows=a.long_calib_rows,
             long_seq_len=a.long_seq_len,
+            extra_hin_specs=a.extra_hin_specs,
+            extra_hin_rows=a.extra_hin_rows,
             domain_weights=a.domain_weights,
             seed=a.seed,
             no_stitch=a.no_stitch,

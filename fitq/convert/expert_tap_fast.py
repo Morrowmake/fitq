@@ -545,13 +545,19 @@ class OnlineExpertTap:
         *,
         pw: torch.Tensor | None = None,
         valid_mask: torch.Tensor | None = None,
+        topup_mask: torch.Tensor | None = None,
+        topup_only: bool = False,
     ) -> torch.Tensor:
         """Accumulate one call online using already-gathered ``x_routed`` and already-computed ``h_routed``.
 
         Uses a single GPU mask compaction (1 sync total instead of E per-expert syncs) and vectorized
-        weight/gsum/count updates. Returns per-expert valid routed token counts on CPU (``int64[E]``).
+        weight/gsum/count updates. When ``topup_mask`` or ``topup_only`` is active (MoE coverage top-up),
+        shared priors (``Hall``, ``Ad``, ``N``, ``Wsum``) are left untouched and only unresolved experts
+        (where ``topup_mask[e]`` is True, or all experts if ``topup_only`` without a mask) are updated.
+        Returns per-expert valid routed token counts on CPU (``int64[E]``).
         """
-        if (pw is None) != (self.Wsum is None) and self.N:
+        is_topup = bool(topup_only) or (topup_mask is not None)
+        if not is_topup and (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("OnlineExpertTap: calls with and without position weights mixed")
         vm_dev = None
         if valid_mask is not None:
@@ -574,11 +580,13 @@ class OnlineExpertTap:
                 raise RuntimeError(f"OnlineExpertTap: {hidden_states.shape[0]} tokens, {pw.numel()} position weights")
             pw_full = pw.to(device=self.dev, dtype=torch.float32)
             pw_use = pw_full[vm_dev] if vm_dev is not None else pw_full
-            self.Wsum = (self.Wsum or 0.0) + float(pw_use.double().sum().item())
+            if not is_topup:
+                self.Wsum = (self.Wsum or 0.0) + float(pw_use.double().sum().item())
             sp = pw_use.sqrt()[:, None]
 
-        self.N += int(hs_use.shape[0])
-        _gram_add_fp64_(self.Hall, hs_use if sp is None else (hs_use.float() * sp))
+        if not is_topup:
+            self.N += int(hs_use.shape[0])
+            _gram_add_fp64_(self.Hall, hs_use if sp is None else (hs_use.float() * sp))
 
         exp_ids_all = torch.repeat_interleave(
             torch.arange(self.E, device=self.dev, dtype=torch.long), counts_t
@@ -599,10 +607,25 @@ class OnlineExpertTap:
         if pw_full is not None:
             w_all = w_all * pw_full[tok]
         sw_all = w_all.sqrt()[:, None]
-        self.gsum.index_add_(0, exp_ids, w_all.double())
-        self.n.add_(counts_valid_t)
         n_valid_cpu = counts_valid_t.cpu()
         counts_list = n_valid_cpu.tolist()
+
+        if topup_mask is not None:
+            tm_cpu = topup_mask.detach().cpu().to(dtype=torch.bool).reshape(-1)
+            if tm_cpu.numel() != self.E:
+                raise RuntimeError(f"OnlineExpertTap: topup_mask len {tm_cpu.numel()} != E {self.E}")
+            tm_list = tm_cpu.tolist()
+            n_eff_cpu = n_valid_cpu * tm_cpu.to(dtype=torch.long)
+            tm_dev = tm_cpu.to(device=self.dev)
+            slot_keep = tm_dev[exp_ids]
+            if bool(slot_keep.any().item()):
+                self.gsum.index_add_(0, exp_ids[slot_keep], w_all[slot_keep].double())
+                self.n.add_(counts_valid_t * tm_dev.to(dtype=counts_valid_t.dtype))
+        else:
+            tm_list = None
+            n_eff_cpu = n_valid_cpu
+            self.gsum.index_add_(0, exp_ids, w_all.double())
+            self.n.add_(counts_valid_t)
 
         r_buf, rd_buf = self._r_buf, self._rd_buf
         s0 = 0
@@ -611,21 +634,23 @@ class OnlineExpertTap:
             if c_eff == 0:
                 continue
             s1 = s0 + c_eff
-            sw_e = sw_all[s0:s1]
-            xr = x_routed[s0:s1].float() * sw_e
-            hr = h_routed[s0:s1].float() * sw_e
-            if r_buf is not None:
-                r_buf.add(e, xr, self.R)
-            else:
-                _gram_add_fp64_(self.R[e], xr)
-            if rd_buf is not None:
-                rd_buf.add(e, hr, self.Rd)
-            else:
-                _gram_add_fp64_(self.Rd[e], hr)
+            if tm_list is None or tm_list[e]:
+                sw_e = sw_all[s0:s1]
+                xr = x_routed[s0:s1].float() * sw_e
+                hr = h_routed[s0:s1].float() * sw_e
+                if r_buf is not None:
+                    r_buf.add(e, xr, self.R)
+                else:
+                    _gram_add_fp64_(self.R[e], xr)
+                if rd_buf is not None:
+                    rd_buf.add(e, hr, self.Rd)
+                else:
+                    _gram_add_fp64_(self.Rd[e], hr)
             s0 = s1
 
-        self._accum_ad(hs_use, sp=sp)
-        return n_valid_cpu
+        if not is_topup:
+            self._accum_ad(hs_use, sp=sp)
+        return n_eff_cpu
 
     @torch.no_grad()
     def feed_fallback(
@@ -635,26 +660,41 @@ class OnlineExpertTap:
         top_k_weights: torch.Tensor,
         *,
         pw: torch.Tensor | None = None,
-    ) -> None:
+        topup_mask: torch.Tensor | None = None,
+        topup_only: bool = False,
+    ) -> torch.Tensor:
         """Fallback online accumulation when ``ex.forward`` bypassed ``dispatch_grouped_experts``."""
         from fitq.convert.capture import down_input
 
+        is_topup = bool(topup_only) or (topup_mask is not None)
         if x.shape[0] == 0:
-            return
-        if (pw is None) != (self.Wsum is None) and self.N:
+            return torch.zeros(self.E, dtype=torch.long)
+        if not is_topup and (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("OnlineExpertTap: calls with and without position weights mixed")
         pw_dev = None
         sp = None
         if pw is not None:
             pw_dev = pw.to(device=self.dev, dtype=torch.float32)
-            self.Wsum = (self.Wsum or 0.0) + float(pw_dev.double().sum().item())
+            if not is_topup:
+                self.Wsum = (self.Wsum or 0.0) + float(pw_dev.double().sum().item())
             sp = pw_dev.sqrt()[:, None]
-        self.N += int(x.shape[0])
-        _gram_add_fp64_(self.Hall, x if sp is None else (x.float() * sp))
+        if not is_topup:
+            self.N += int(x.shape[0])
+            _gram_add_fp64_(self.Hall, x if sp is None else (x.float() * sp))
         K = int(top_k_index.shape[1])
         flat = top_k_index.reshape(-1).long()
         order = torch.argsort(flat, stable=True)
-        counts = torch.bincount(flat, minlength=self.E)[: self.E].tolist()
+        counts_t = torch.bincount(flat, minlength=self.E)[: self.E].cpu()
+        counts = counts_t.tolist()
+        tm_list = None
+        if topup_mask is not None:
+            tm_cpu = topup_mask.detach().cpu().to(dtype=torch.bool).reshape(-1)
+            if tm_cpu.numel() != self.E:
+                raise RuntimeError(f"OnlineExpertTap: topup_mask len {tm_cpu.numel()} != E {self.E}")
+            tm_list = tm_cpu.tolist()
+            n_eff_cpu = counts_t * tm_cpu.to(dtype=torch.long)
+        else:
+            n_eff_cpu = counts_t
         tok_all = torch.div(order, K, rounding_mode="floor")
         w_all = top_k_weights.reshape(-1)[order].float()
         offs = [0] * (self.E + 1)
@@ -663,14 +703,15 @@ class OnlineExpertTap:
             acc += c
             offs[e + 1] = acc
         r_buf, rd_buf, ad_buf = self._r_buf, self._rd_buf, self._ad_buf
-        g_step = down_group_size(int(x.shape[0]), int(self.ex.gate_up_proj.shape[1]), self.E) if (self._can_batch_dn and self.E >= 2) else 1
+        g_step = down_group_size(int(x.shape[0]), int(self.ex.gate_up_proj.shape[1]), self.E) if (self._can_batch_dn and self.E >= 2 and not is_topup) else 1
         for b0 in range(0, self.E, g_step):
             b1 = min(self.E, b0 + g_step)
             a_grp = batched_down_inputs(self.ex, x, self.ex.gate_up_proj[b0:b1]) if (g_step > 1 and (b1 - b0) >= 2) else None
             for k_loc, e in enumerate(range(b0, b1)):
                 c = int(counts[e])
+                want_e = (tm_list is None) or bool(tm_list[e])
                 tk = sw = None
-                if c:
+                if c and want_e:
                     s0 = offs[e]
                     tk = tok_all[s0 : s0 + c]
                     w = w_all[s0 : s0 + c] if pw_dev is None else (w_all[s0 : s0 + c] * pw_dev[tk])
@@ -682,19 +723,28 @@ class OnlineExpertTap:
                         _gram_add_fp64_(self.R[e], xr)
                     self.gsum[e] += w.sum().double()
                     self.n[e] += c
-                a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, x, e)
-                a_in = a if sp is None else (a.float() * sp)
-                if ad_buf is not None:
-                    ad_buf.add(e, a_in, self.Ad)
-                else:
-                    _gram_add_fp64_(self.Ad[e], a_in)
-                if c:
-                    ar = a[tk].float() * sw
+                if not is_topup:
+                    a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, x, e)
+                    a_in = a if sp is None else (a.float() * sp)
+                    if ad_buf is not None:
+                        ad_buf.add(e, a_in, self.Ad)
+                    else:
+                        _gram_add_fp64_(self.Ad[e], a_in)
+                    if c:
+                        ar = a[tk].float() * sw
+                        if rd_buf is not None:
+                            rd_buf.add(e, ar, self.Rd)
+                        else:
+                            _gram_add_fp64_(self.Rd[e], ar)
+                elif c and want_e:
+                    a_routed = down_input(self.ex, x[tk], e)
+                    ar = a_routed.float() * sw
                     if rd_buf is not None:
                         rd_buf.add(e, ar, self.Rd)
                     else:
                         _gram_add_fp64_(self.Rd[e], ar)
             del a_grp
+        return n_eff_cpu
 
     def flush(self) -> None:
         if self._r_buf is not None:
@@ -908,6 +958,7 @@ class PrecomputedExpertGrams:
         spill_dir: Path | None = None,
         shm_dir: Path | None = None,
         tail_calls=None,
+        topup_quota: int | None = None,
     ):
         self.E, self.D, self.I = int(E), int(D), int(I)
         self.N = int(N)
@@ -922,6 +973,7 @@ class PrecomputedExpertGrams:
         self.spill_dir = Path(spill_dir) if spill_dir is not None else None
         self.shm_dir = Path(shm_dir) if shm_dir is not None else None
         self.tail_calls = tail_calls
+        self.topup_quota = int(topup_quota) if topup_quota is not None else None
 
     def release_device_cache(self) -> None:
         """Release any GPU-resident packed-triu buffer (e.g. before the final rounding batch of a layer)."""

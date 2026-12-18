@@ -421,6 +421,13 @@ class UpstreamTap:
                 for k in self.C}
 
 
+class _RecordedCallList(list):
+    """In-memory recorded expert call list carrying optional MoE coverage top-up metadata."""
+
+    topup_start: int | None = None
+    topup_quota: int | None = None
+
+
 class ExpertRecorder:
     """Records the routed experts' input and routing of every forward call on the host. `counts` = routed tokens per
     expert so far; `stop_at` = N (coverage top-up): a call is recorded only while some expert has fewer than N.
@@ -436,11 +443,12 @@ class ExpertRecorder:
     def __init__(self, ex, inputs: bool = True, spill: Path | None = None, *, online: bool | None = None):
         from fitq.convert.expert_tap_fast import OnlineExpertTap, should_enable_online_etap
 
-        self.ex, self.calls = ex, ([] if spill is None else SpilledCalls(spill))
+        self.ex, self.calls = ex, (_RecordedCallList() if spill is None else SpilledCalls(spill))
         self.w: torch.Tensor | None = None
         self.valid_mask: torch.Tensor | None = None
         E = ex.gate_up_proj.shape[0]
         self.counts, self.ntok, self._stop_at = torch.zeros(E, dtype=torch.long), 0, None
+        self.topup_start: int | None = None
         self.per_call: list[torch.Tensor] = []
         self.on = True   # False: a forward call that is not recorded (the fused correction pass on x~)
         self._online_spill = spill
@@ -479,13 +487,21 @@ class ExpertRecorder:
 
         def f(hidden_states, top_k_index, top_k_weights, *args, **kw):
             if self.on and (self._stop_at is None or int(self.counts.min()) < self._stop_at):
+                is_topup = self._stop_at is not None
+                topup_mask = (
+                    (self.counts < int(self._stop_at))
+                    if (is_topup and not self._in_capshard)
+                    else None
+                )
                 if self._online is not None:
                     hook_res: dict = {"called": False, "n_e": None}
 
                     def _tap_hook(hs_in, x_r, h_r, tok, wts, counts_t, offs):
                         hook_res["called"] = True
                         hook_res["n_e"] = self._online.feed_from_dispatch(
-                            hs_in, x_r, h_r, tok, wts, counts_t, offs, pw=self.w, valid_mask=self.valid_mask
+                            hs_in, x_r, h_r, tok, wts, counts_t, offs,
+                            pw=self.w, valid_mask=self.valid_mask,
+                            topup_mask=topup_mask, topup_only=is_topup,
                         )
 
                     ex._fitq_online_tap_hook = _tap_hook
@@ -515,8 +531,10 @@ class ExpertRecorder:
                     if hook_res["called"]:
                         n_e = hook_res["n_e"]
                     else:
-                        self._online.feed_fallback(hs_use, idx_use.long(), wt_use, pw=w_use)
-                        n_e = torch.bincount(idx_use.reshape(-1).long(), minlength=E)[:E].cpu()
+                        n_e = self._online.feed_fallback(
+                            hs_use, idx_use.long(), wt_use, pw=w_use,
+                            topup_mask=topup_mask, topup_only=is_topup,
+                        )
                     if self._spill_this_call:
                         _append_raw_call(hs_use, idx_use, wt_use, w_use)
                     self.per_call.append(n_e)
@@ -542,6 +560,8 @@ class ExpertRecorder:
                     if hs_use.shape[0] == 0:
                         return fwd(hidden_states, top_k_index, top_k_weights, *args, **kw)
                 n_e = _append_raw_call(hs_use, idx_use, wt_use, w_use)
+                if topup_mask is not None:
+                    n_e = n_e * topup_mask.to(dtype=n_e.dtype)
                 self.per_call.append(n_e)
                 self.counts += n_e
                 self.ntok += hs_use.shape[0]
@@ -556,7 +576,12 @@ class ExpertRecorder:
 
     @stop_at.setter
     def stop_at(self, val):
+        if val is not None and self.topup_start is None:
+            self.topup_start = len(self.per_call)
         self._stop_at = val
+        if val is not None and hasattr(self.calls, "topup_quota"):
+            self.calls.topup_start = self.topup_start
+            self.calls.topup_quota = int(val)
         cb = self._on_stop_at_cb
         if cb is not None and val is not None:
             cb(val)
@@ -623,7 +648,7 @@ class SpilledCalls:
 
     WRITE_AHEAD = 2
 
-    def __init__(self, dir: Path, shards: list | None = None):
+    def __init__(self, dir: Path, shards: list | None = None, *, topup_start: int | None = None, topup_quota: int | None = None):
         self.dir = Path(dir)
         self._shards = [] if shards is None else shards
         self._n = len(self._shards)    # calls appended (queued ones included): the next shard's number
@@ -632,6 +657,8 @@ class SpilledCalls:
         self._err: BaseException | None = None
         self._state = _SpillState.OPEN
         self._verified: set[str] = set()
+        self.topup_start: int | None = topup_start
+        self.topup_quota: int | None = topup_quota
 
     def __enter__(self):
         return self
@@ -900,12 +927,13 @@ class ExpertTap:
             self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
         return tok_all, w_all, counts, offs
 
-    def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None):
+    def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None, topup_quota: int | None = None):
         """Process experts ``j0..j1`` using batched ``down_input`` and buffered FP32 Gram updates when on CUDA."""
         from fitq.convert.expert_tap_fast import batched_down_inputs, down_group_size
 
+        is_topup = topup_quota is not None
         n_grp = j1 - j0
-        if self._can_batch_dn and n_grp >= 2:
+        if self._can_batch_dn and n_grp >= 2 and not is_topup:
             i2 = int(self.ex.gate_up_proj.shape[1])
             g_step = down_group_size(int(x.shape[0]), i2, n_grp)
         else:
@@ -937,6 +965,8 @@ class ExpertTap:
                 a_grp = None
             for k_loc, j in enumerate(range(jb0, jb1)):
                 e = self.ids[j]
+                if is_topup and int(self.n[j].item()) >= int(topup_quota):
+                    continue
                 c = counts[e]
                 tk = sw = None
                 if c:
@@ -947,16 +977,22 @@ class ExpertTap:
                     _accum_r(j, x[tk].float() * sw)
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
-                a = a_grp[k_loc] if a_grp is not None else down_input(
-                    self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
-                )
-                self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
-                if c:
-                    _accum_rd(j, a[tk].float() * sw)
+                if not is_topup:
+                    a = a_grp[k_loc] if a_grp is not None else down_input(
+                        self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                    )
+                    self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
+                    if c:
+                        _accum_rd(j, a[tk].float() * sw)
+                elif c:
+                    a_routed = down_input(
+                        self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                    )
+                    _accum_rd(j, a_routed.float() * sw)
             del a_grp
 
     @torch.no_grad()
-    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None):
+    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None, topup_quota: int | None = None):
         if valid_mask is not None:
             vm = valid_mask.reshape(-1).to(dtype=torch.bool)
             if vm.numel() != x.shape[0]:
@@ -969,40 +1005,44 @@ class ExpertTap:
                 pw = pw[vm.to(pw.device)]
             if x.shape[0] == 0:
                 return
-        if (pw is None) != (self.Wsum is None) and self.N:
+        is_topup = topup_quota is not None
+        if not is_topup and (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("ExpertTap: calls with and without position weights mixed")
         if pw is not None:
-            return self._feed_w(x, top_k_index, top_k_weights, pw, call_idx=call_idx)
-        self.N += x.shape[0]
-        if self.Hall is not None:
-            self.Hall.add_(_gram(x))
+            return self._feed_w(x, top_k_index, top_k_weights, pw, call_idx=call_idx, topup_quota=topup_quota)
+        if not is_topup:
+            self.N += x.shape[0]
+            if self.Hall is not None:
+                self.Hall.add_(_gram(x))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub)
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, topup_quota=topup_quota)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
             gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
-            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c)
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, topup_quota=topup_quota)
             del gu_c
 
-    def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None):
+    def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None, topup_quota: int | None = None):
         if pw.numel() != x.shape[0]:
             raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {pw.numel()} position weights")
+        is_topup = topup_quota is not None
         pw = pw.float()
-        self.N += x.shape[0]
-        self.Wsum = (self.Wsum or 0.0) + float(pw.double().sum())
         sp = pw.sqrt()[:, None]
-        if self.Hall is not None:
-            self.Hall.add_(_gram(x.float() * sp))
+        if not is_topup:
+            self.N += x.shape[0]
+            self.Wsum = (self.Wsum or 0.0) + float(pw.double().sum())
+            if self.Hall is not None:
+                self.Hall.add_(_gram(x.float() * sp))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, pw=pw, sp=sp)
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, pw=pw, sp=sp, topup_quota=topup_quota)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
             gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
-            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, pw=pw, sp=sp)
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, pw=pw, sp=sp, topup_quota=topup_quota)
             del gu_c
 
     def _flush_gram_buffers(self) -> None:

@@ -32,7 +32,10 @@ from fitq.convert.runtime.streamio import (
 )
 from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
 from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, pathfree
-from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256
+from fitq.text.kl_mask import (
+    hout_domain_scales_sha256 as _hout_domain_scales_sha256,
+    kl_mask_sha256 as _kl_mask_sha256,
+)
 
 BUILDER = "fitq.convert.hout"
 VERSION = 2                     # 2: no TF32 anywhere (1 summed the dense statistics in TF32)
@@ -314,7 +317,8 @@ def _layer_needs_dense_hout(arch, layer_idx: int, wm_groups: dict[str, str] | No
 
 
 def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: int,
-                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
+                  kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                  domain_scales: torch.Tensor | None = None) -> None:
     """the finished blocks tile the rows 0..N-1 of `ids` in order, with one model / seed / 1-draw rule / file list"""
     N, S = ids.shape
     r0 = 0
@@ -348,6 +352,11 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
             want_vm_sha = None if bool(sub_vm.all().item()) else _mask_sha256(sub_vm)
             if m.get("valid_mask_sha256") != want_vm_sha:
                 raise HoutError(f"{p}: valid_mask_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of valid_mask")
+        if (m.get("domain_weight_sha256") is not None) != (mans[0].get("domain_weight_sha256") is not None):
+            raise HoutError(f"{p}: domain_weight_sha256 presence differs from the first block (--domain-weighting must match across blocks)")
+        if domain_scales is not None and m.get("domain_weight_sha256") is not None:
+            if m["domain_weight_sha256"] != _hout_domain_scales_sha256(domain_scales[r0:r0 + m["rows"]]):
+                raise HoutError(f"{p}: domain_weight_sha256 does not match rows {r0}..{r0 + m['rows'] - 1} of domain_scales")
         r0 += m["rows"]
     if r0 != N:
         raise HoutError(f"blocks cover rows 0..{r0 - 1}, the text has {N}")
@@ -432,7 +441,8 @@ def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards
 
 
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int,
-                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> None:
+                     kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                     domain_scales: torch.Tensor | None = None) -> None:
     N, S = ids.shape
     sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
@@ -458,12 +468,18 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
         sig["valid_mask_sha256"] = man["valid_mask_sha256"] = hashlib.sha256(
             ":".join(str(m.get("valid_mask_sha256") or "") for m in mans).encode()
         ).hexdigest()
+    if mans[0].get("domain_weight_sha256") is not None:
+        sig["domain_weight_sha256"] = man["domain_weight_sha256"] = (
+            _hout_domain_scales_sha256(domain_scales)
+            if domain_scales is not None
+            else hashlib.sha256(":".join(str(m.get("domain_weight_sha256") or "") for m in mans).encode()).hexdigest()
+        )
     _atomic_json(out / "manifest.json", man)
 
 
 def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print,
           procs: int | None = None, kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
-          prune_shards: bool = False) -> Path:
+          domain_scales: torch.Tensor | None = None, prune_shards: bool = False) -> Path:
     """Sum K finished row-block builds into ``out_dir`` in block order.
 
     When ``prune_shards=True``, each merged layer file is fsynced and atomically replaced before
@@ -478,7 +494,7 @@ def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, lo
         if not mp.exists():
             raise HoutError(f"{p}: not a finished statistics build (no manifest.json)")
         mans.append(json.loads(mp.read_text()))
-    _check_blocks(parts, mans, ids, text, seed, kl_mask=kl_mask, valid_mask=valid_mask)
+    _check_blocks(parts, mans, ids, text, seed, kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
     out.mkdir(parents=True, exist_ok=True)
 
     state_p = out / ".merge_state.json"
@@ -522,7 +538,7 @@ def merge(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, lo
     if todo:
         _merge_files(out, todo, procs, _on_merged, prune_shards=prune_shards)
     _merged_manifest(out, mans, {n: files[n] for n in sorted(files)}, ids, text, seed,
-                     kl_mask=kl_mask, valid_mask=valid_mask)
+                     kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
     state_p.unlink(missing_ok=True)
     reuse_note = f", reused {reused} verified layer(s)" if reused else ""
     prune_note = ", shards pruned per layer" if prune_shards else ""
@@ -551,7 +567,8 @@ def _is_stub(fp: Path) -> bool:
 def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int = 0, log=print,
                  works: list | None = None, consume: bool = False, poll_sec: float = 60.0,
                  budget_min: float | None = None, stop_file=None, procs: int = 1,
-                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None) -> Path:
+                 kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
+                 domain_scales: torch.Tensor | None = None) -> Path:
     """Streaming merge while row blocks are still building (optionally stubbing consumed block files)."""
     out = Path(out_dir)
     parts = [Path(p) for p in parts]
@@ -596,14 +613,14 @@ def merge_follow(parts: list, out_dir, ids: torch.Tensor, text: dict, seed: int 
         mans = [json.loads((p / "manifest.json").read_text()) if (p / "manifest.json").exists() else None
                 for p in parts]
         if all(m is not None for m in mans):
-            _check_blocks(parts, mans, ids, text, seed, kl_mask=kl_mask, valid_mask=valid_mask)
+            _check_blocks(parts, mans, ids, text, seed, kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
             if set(mans[0]["files"]) - set(fol["merged"]):
                 continue
             for n in mans[0]["files"]:
                 if fol["used"][n] != [m["files"][n] for m in mans]:
                     raise HoutError(f"{n}: merged from block files whose sha256 differ from the blocks' manifests")
             _merged_manifest(out, mans, {n: fol["merged"][n] for n in sorted(mans[0]["files"])}, ids, text, seed,
-                             kl_mask=kl_mask, valid_mask=valid_mask)
+                             kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales)
             log(f"hout follow: merged {len(parts)} row blocks ({ids.shape[0]} rows) -> {out}")
             return out
         if stop_file is not None and Path(stop_file).exists():

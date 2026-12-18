@@ -681,7 +681,7 @@ class CallLog:
         from fitq.convert.expert_tap_fast import _ETAP_SHM_LOC_NAME, _choose_etap_storage_dir, _triu_layout
 
         r = self.recd
-        if r is None or r._online is None or r._online.N == 0:
+        if r is None or r._online is None or (r._online.N == 0 and int(r._online.n.sum().item()) == 0):
             return None
         on = r._online
         _, _, tot_elems = _triu_layout(on.E, on.D, on.I)
@@ -713,14 +713,12 @@ class CallLog:
             if getattr(r, "_online", None) is not None:
                 if self._pending_base_freeze:
                     self._pending_base_freeze = False
-                    if bool(getattr(_XSLICE_EXACT_LOCAL, "value", False)):
-                        self._exact_combined = True
-                        r._spill_this_call = False
-                    else:
-                        self._base_frozen = True
-                        self._online_base_meta = self._write_online_gram("base")
-                        r._online.reset_accum()
-                        r._spill_this_call = True
+                    # Always freeze base_gram before pool so merge_online_grams isolates MoE coverage top-up
+                    # strictly to unresolved experts (n_base < stop_at) without contaminating Hall/Ad.
+                    self._base_frozen = True
+                    self._online_base_meta = self._write_online_gram("base")
+                    r._online.reset_accum()
+                    r._spill_this_call = not bool(getattr(_XSLICE_EXACT_LOCAL, "value", False))
                 elif self._base_frozen:
                     r._spill_this_call = not bool(getattr(_XSLICE_EXACT_LOCAL, "value", False))
                 else:
@@ -761,7 +759,7 @@ def partial(plan: dict, j: int, hooks, recd, log: CallLog, spill: Path | None, *
                 pool_meta = None
             else:
                 base_meta = log._online_base_meta
-                pool_meta = log._write_online_gram("pool") if recd._online.N > 0 else None
+                pool_meta = log._write_online_gram("pool") if (recd._online.N > 0 or int(recd._online.n.sum().item()) > 0) else None
             recd._online.release_gpu()
             recd._online = None
             spilled_list = recd.calls.shards if spill is not None else list(recd.calls)
@@ -891,13 +889,11 @@ def _unlink_online_meta(meta: dict | None) -> None:
             pass
 
 
-def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
+def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: int | None = None):
     """Merge per-slice online FP64 packed-triu Grams according to exact serial-prefix ``keep[j]``.
 
-    Base+long Grams of all slices and full-kept pool slices are summed in exact FP64 in chunked passes.
-    Only an at-most-single mid-slice boundary ``0 < keep[j*] < len(pool_j*)`` leaves its ``keep[j*]``
-    spilled calls in ``tail_calls`` (keeping FP64 precomputed sums). When no boundary tail exists,
-    finalizes directly to packed-triu FP32 ``etap_gram.bin`` (half the size, zero post-capture taps!).
+    Isolates MoE coverage top-up (``pool_gram``) strictly to unresolved experts (``n_tot < stop_at``):
+    shared priors (``Hall``, ``Ad``, ``N``, ``Wsum``) and already-covered experts come 100% from ``base_gram``.
     """
     from fitq.convert.capture import SpilledCalls
     from fitq.convert.expert_tap_fast import (
@@ -923,7 +919,7 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
         return SpilledCalls(Path(capd), [])
 
     E, D, I = int(sample_meta["E"]), int(sample_meta["D"]), int(sample_meta["I"])
-    _, _, tot_elems = _triu_layout(E, D, I)
+    nd, ni, tot_elems = _triu_layout(E, D, I)
     tail_shards: list[dict] = []
     for p, kj in zip(parts, keep):
         c = p["calls"]
@@ -942,7 +938,8 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
                 tail_shards.append(dict(e, file=f"{c['dir']}/{e['file']}"))
 
     has_tail = bool(tail_shards)
-    kept_metas: list[dict] = []
+    base_metas: list[dict] = []
+    pool_metas_with_mask: list[tuple[dict, list[bool] | None]] = []
     all_metas: list[dict] = []
     gsum_tot = torch.zeros(E, dtype=torch.float64)
     n_tot = torch.zeros(E, dtype=torch.long)
@@ -957,28 +954,43 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
             continue
         rec_j = len(p["pool_per_call"])
         bg = c.get("base_gram")
-        pg = c.get("pool_gram")
         if bg is not None:
             all_metas.append(bg)
             if c.get("base_includes_pool") and kj != rec_j:
                 raise RuntimeError(
                     f"capture slice {p.get('slice')}: combined base+pool online Gram expected keep={rec_j}, got {kj}"
                 )
-            kept_metas.append(bg)
+            base_metas.append(bg)
             gsum_tot.add_(bg["gsum"].to(dtype=torch.float64))
             n_tot.add_(bg["n"].to(dtype=torch.long))
             N_tot += int(bg["N"])
             if bg.get("Wsum") is not None:
                 Wsum_tot = (Wsum_tot or 0.0) + float(bg["Wsum"])
+
+    for p, kj in zip(parts, keep):
+        c = p["calls"]
+        if c.get("format") != ONLINE_GRAM_FORMAT:
+            continue
+        rec_j = len(p["pool_per_call"])
+        pg = c.get("pool_gram")
         if pg is not None:
             all_metas.append(pg)
             if kj > 0 and kj == rec_j:
-                kept_metas.append(pg)
-                gsum_tot.add_(pg["gsum"].to(dtype=torch.float64))
-                n_tot.add_(pg["n"].to(dtype=torch.long))
-                N_tot += int(pg["N"])
-                if pg.get("Wsum") is not None:
-                    Wsum_tot = (Wsum_tot or 0.0) + float(pg["Wsum"])
+                if stop_at is not None:
+                    need_mask = (n_tot < int(stop_at))
+                    if bool(need_mask.any().item()):
+                        pool_metas_with_mask.append((pg, need_mask.tolist()))
+                        pg_g = pg["gsum"].to(dtype=torch.float64)
+                        pg_n = pg["n"].to(dtype=torch.long)
+                        gsum_tot = torch.where(need_mask, gsum_tot + pg_g, gsum_tot)
+                        n_tot = torch.where(need_mask, n_tot + pg_n, n_tot)
+                else:
+                    pool_metas_with_mask.append((pg, None))
+                    gsum_tot.add_(pg["gsum"].to(dtype=torch.float64))
+                    n_tot.add_(pg["n"].to(dtype=torch.long))
+                    N_tot += int(pg["N"])
+                    if pg.get("Wsum") is not None:
+                        Wsum_tot = (Wsum_tot or 0.0) + float(pg["Wsum"])
 
     import numpy as np
     from concurrent.futures import ThreadPoolExecutor
@@ -990,34 +1002,77 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
     final_bin = store_dir / "etap_gram.bin"
     out_t = _mmap_triu_bin(final_bin, tot_elems, out_dtype, shared=True, create_zero=False)
     out_np = out_t.numpy()
-    srcs = [
+    base_srcs = [
         np.memmap(
             str(m["bin"]),
             dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
             mode="r",
             shape=(tot_elems,),
         )
-        for m in kept_metas
+        for m in base_metas
+    ]
+    pool_srcs = [
+        (
+            np.memmap(
+                str(m["bin"]),
+                dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
+                mode="r",
+                shape=(tot_elems,),
+            ),
+            mask_l,
+        )
+        for m, mask_l in pool_metas_with_mask
     ]
     denom = float(max(N_tot, 1)) if Wsum_tot is None else float(Wsum_tot)
     inv_denom = 1.0 / denom
     try:
-        if not srcs:
+        if not base_srcs and not pool_srcs:
             out_np.fill(0)
         else:
+            full_pool_srcs = [s for s, m in pool_srcs if m is None]
+            masked_pool_srcs = [(s, m) for s, m in pool_srcs if m is not None]
+            all_full_srcs = base_srcs + full_pool_srcs
             n_workers = min(8, max(1, (os.cpu_count() or 4) // 2))
             if tot_elems < (4 << 20):
                 n_workers = 1
             sub_chunk = 4 << 20   # 4M elems (32 MiB FP64 scratch per thread)
+            r_off0 = nd
+            rd_off0 = nd + E * nd
 
             def _reduce_stripe(s0: int, s1: int) -> None:
                 buf = np.empty(min(sub_chunk, s1 - s0), dtype=np.float64)
                 for off in range(s0, s1, sub_chunk):
                     n_c = min(sub_chunk, s1 - off)
                     b = buf[:n_c]
-                    np.copyto(b, srcs[0][off : off + n_c])
-                    for src in srcs[1:]:
-                        np.add(b, src[off : off + n_c], out=b)
+                    if all_full_srcs:
+                        np.copyto(b, all_full_srcs[0][off : off + n_c])
+                        for src in all_full_srcs[1:]:
+                            np.add(b, src[off : off + n_c], out=b)
+                    else:
+                        b.fill(0.0)
+                    for psrc, m_list in masked_pool_srcs:
+                        end = off + n_c
+                        if off < rd_off0 and end > r_off0:
+                            e_lo = max(0, (off - r_off0) // nd)
+                            e_hi = min(E, (end - r_off0 + nd - 1) // nd)
+                            for e_i in range(e_lo, e_hi):
+                                if not m_list[e_i]:
+                                    continue
+                                seg_a = max(off, r_off0 + e_i * nd)
+                                seg_b = min(end, r_off0 + (e_i + 1) * nd)
+                                if seg_b > seg_a:
+                                    b[seg_a - off : seg_b - off] += psrc[seg_a:seg_b]
+                        rd_end = rd_off0 + E * ni
+                        if off < rd_end and end > rd_off0:
+                            e_lo = max(0, (off - rd_off0) // ni)
+                            e_hi = min(E, (end - rd_off0 + ni - 1) // ni)
+                            for e_i in range(e_lo, e_hi):
+                                if not m_list[e_i]:
+                                    continue
+                                seg_a = max(off, rd_off0 + e_i * ni)
+                                seg_b = min(end, rd_off0 + (e_i + 1) * ni)
+                                if seg_b > seg_a:
+                                    b[seg_a - off : seg_b - off] += psrc[seg_a:seg_b]
                     if not has_tail:
                         np.multiply(b, inv_denom, out=b)
                         out_np[off : off + n_c] = b
@@ -1037,7 +1092,7 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
                     for f in futs:
                         f.result()
     finally:
-        del srcs, out_np, out_t
+        del base_srcs, pool_srcs, out_np, out_t
         for m in all_metas:
             _unlink_online_meta(m)
 
@@ -1068,15 +1123,16 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path):
         spill_dir=first_spill_dir,
         shm_dir=(store_dir if in_shm else None),
         tail_calls=tail_calls,
+        topup_quota=stop_at,
     )
 
 
-def merge_calls(parts: list, keep: list, capd: Path):
+def merge_calls(parts: list, keep: list, capd: Path, *, stop_at: int | None = None):
     """the recorded calls in the serial order: every slice's base calls, then each slice's first keep[j] pool calls.
     In memory (lists): a list. Spilled: a capture.SpilledCalls over the slices' shard directories under capd (its
     index names each shard as '<spill dir>/<file>'). Online Gram: a PrecomputedExpertGrams (with optional boundary
     tail_calls). None: the layer records no calls (forwarded only)."""
-    from fitq.convert.capture import SpilledCalls
+    from fitq.convert.capture import SpilledCalls, _RecordedCallList
     from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT
 
     got = [p["calls"] for p in parts]
@@ -1085,14 +1141,24 @@ def merge_calls(parts: list, keep: list, capd: Path):
     if any(c is None for c in got):
         raise RuntimeError("capture slices: some recorded calls, some not")
     if any(isinstance(c, dict) and c.get("format") == ONLINE_GRAM_FORMAT for c in got):
-        return _merge_online_gram_calls(parts, keep, capd)
+        return _merge_online_gram_calls(parts, keep, capd, stop_at=stop_at)
     if all("dir" in c for c in got):
-        sh = [dict(e, file=f"{c['dir']}/{e['file']}") for c in got for e in c["base"]]
-        sh += [dict(e, file=f"{c['dir']}/{e['file']}") for c, kj in zip(got, keep) for e in c["pool"][:kj]]
-        return SpilledCalls(Path(capd), sh)
+        sh_base = [dict(e, file=f"{c['dir']}/{e['file']}") for c in got for e in c["base"]]
+        sh_pool = [dict(e, file=f"{c['dir']}/{e['file']}") for c, kj in zip(got, keep) for e in c["pool"][:kj]]
+        return SpilledCalls(
+            Path(capd), sh_base + sh_pool,
+            topup_start=(len(sh_base) if stop_at is not None else None),
+            topup_quota=stop_at,
+        )
     if any("dir" in c for c in got):
         raise RuntimeError("capture slices: spilled and in-memory calls mixed")
-    return [x for c in got for x in c["base"]] + [x for c, kj in zip(got, keep) for x in c["pool"][:kj]]
+    base_l = [x for c in got for x in c["base"]]
+    pool_l = [x for c, kj in zip(got, keep) for x in c["pool"][:kj]]
+    out_l = _RecordedCallList(base_l + pool_l)
+    if stop_at is not None:
+        out_l.topup_start = len(base_l)
+        out_l.topup_quota = int(stop_at)
+    return out_l
 
 
 def drop_unkept(parts: list, keep: list, capd: Path) -> int:

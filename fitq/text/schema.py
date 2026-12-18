@@ -189,13 +189,52 @@ def extract_sub_domain(obj: dict[str, Any]) -> str | None:
     return None
 
 
+def validate_or_resolve_calib_domain_weights(
+    categories: Any,
+    explicit_weights: dict[str, float] | None,
+) -> dict[str, float] | None:
+    """Resolve canonical calibration domain weights or refuse malformed canonical schemas loudly.
+
+    - If ``explicit_weights`` is given, validates every weighted domain exists in ``categories``.
+    - If ``explicit_weights`` is None, applies exact canonical v5/v4/v3 weights when matched.
+    - If ``categories`` has >= 5 domains that heavily overlap a canonical bank (>= 4 canonical domains)
+      without matching any canonical schema (e.g., a dropped or misspelled domain), raises ValueError
+      instead of silently falling back to character-proportional sampling.
+    """
+    cats = set(categories)
+    if explicit_weights is not None:
+        missing = sorted(k for k in explicit_weights if k not in cats)
+        if missing:
+            raise ValueError(
+                f"domain_weights references domain(s) absent from calibration text: {missing} (present: {sorted(cats)})"
+            )
+        return dict(explicit_weights)
+    auto_w = default_calib_domain_weights_for(cats, exact=True)
+    if auto_w is not None:
+        return auto_w
+    canonical_union = (
+        set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+        | set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+        | set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
+    )
+    overlap = cats & canonical_union
+    if len(cats) >= 5 and len(overlap) >= 4:
+        raise ValueError(
+            f"unrecognized multi-domain calibration schema {sorted(cats)} overlaps canonical domains {sorted(overlap)} "
+            "but matches none of v5/v4/v3 exactly; pass explicit --domain-weights or fix domain names "
+            "(refusing silent char-proportional fallback)"
+        )
+    return None
+
+
 def extract_sub_lang(obj: dict[str, Any]) -> str | None:
-    """Extract optional normalized ``sub_lang`` tag from a JSONL / HF record, else ``None``."""
-    raw = obj.get("sub_lang")
-    if isinstance(raw, str):
-        s = raw.strip()
-        if s:
-            return s
+    """Extract optional normalized ``sub_lang`` (or ``language``) tag from a JSONL / HF record, else ``None``."""
+    for key in ("sub_lang", "language"):
+        raw = obj.get(key)
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s:
+                return s
     return None
 
 

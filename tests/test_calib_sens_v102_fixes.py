@@ -168,7 +168,7 @@ def test_ingest_kl_mask_generation_chat_windowing_eos_and_inference(tmp_path: Pa
     )
 
     out = tmp_path / "calib_out"
-    res = ingest.ingest_calibration_text([str(p)], tmp_path, out, rows=4, seq_len=80, tokenizer=tok, seed=0)
+    res = ingest.ingest_calibration_text([str(p)], tmp_path, out, rows=4, seq_len=80, pack_mode="pack", tokenizer=tok, seed=0)
     man = res["manifest"]
     assert (out / "kl_mask.pt").is_file()
     assert "kl_mask.pt" in man["files"]
@@ -778,7 +778,7 @@ def test_think_truncation_demotion_and_planted_control(tmp_path: Path, monkeypat
 
     # Fixed ingest: demotes overflow <think> docs and picks intact complete docs!
     out_fixed = tmp_path / "ing_fixed"
-    ingest.ingest_calibration_text([str(p)], tmp_path, out_fixed, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    ingest.ingest_calibration_text([str(p)], tmp_path, out_fixed, rows=1, seq_len=512, pack_mode="pack", tokenizer=tok, seed=0)
     row_fixed = torch.load(out_fixed / "tokens.pt", weights_only=True)[0].tolist()
     c_tok = 10 + (ord("C") % 200)
     u_tok = 10 + (ord("U") % 200)
@@ -789,7 +789,7 @@ def test_think_truncation_demotion_and_planted_control(tmp_path: Path, monkeypat
     # Planted-fault RED control: disabling window_truncates_inside_think causes ingest to pick the cut-off <think> doc!
     monkeypatch.setattr(ingest, "window_truncates_inside_think", lambda *a, **kw: False)
     out_fault = tmp_path / "ing_planted_fault"
-    ingest.ingest_calibration_text([str(p)], tmp_path, out_fault, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    ingest.ingest_calibration_text([str(p)], tmp_path, out_fault, rows=1, seq_len=512, pack_mode="pack", tokenizer=tok, seed=0)
     row_fault = torch.load(out_fault / "tokens.pt", weights_only=True)[0].tolist()
     assert tok.THINK_OPEN in row_fault and tok.THINK_CLOSE not in row_fault, (
         "planted fault control: without demotion, overflow <think> doc must dominate first_unbroken and truncate!"
@@ -800,7 +800,7 @@ def test_think_truncation_demotion_and_planted_control(tmp_path: Path, monkeypat
     p_only = tmp_path / "only_overflow.jsonl"
     p_only.write_text("\n".join(json.dumps(r) for r in recs[:2]) + "\n", encoding="utf-8")
     out_fb = tmp_path / "ing_overflow_fallback"
-    ingest.ingest_calibration_text([str(p_only)], tmp_path, out_fb, rows=1, seq_len=512, tokenizer=tok, seed=0)
+    ingest.ingest_calibration_text([str(p_only)], tmp_path, out_fb, rows=1, seq_len=512, pack_mode="pack", tokenizer=tok, seed=0)
     ids_fb = torch.load(out_fb / "tokens.pt", weights_only=True)
     assert ids_fb.shape == (1, 512)
 

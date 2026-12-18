@@ -908,6 +908,7 @@ def test_default_corpora_gzip_ingest_and_auto_moe_coverage_sizing(tmp_path):
         rows=20,
         extra_coverage_rows=20,
         seq_len=32,
+        pack_mode="pack",
         domain_weights=dict(ti.DEFAULT_CALIB_DOMAIN_WEIGHTS),
         tokenizer=_StubTok(),
     )
@@ -1134,17 +1135,15 @@ def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
         assert flag in argv, f"missing {flag} in {argv}"
         return argv[argv.index(flag) + 1]
 
-    # Case 1: Auto-sized coverage pool (128 base + 256 extra)
+    # Case 1: Auto-sized coverage pool (FITQ 2.0-dev default 256 base + 256 extra)
     a1 = fq.parser().parse_args(["--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out1"), "--device", "cpu", "--dry-run"])
     plan1 = fq.build_plan(a1)
     ing1 = next(s for s in plan1["stages"] if s["name"] == "ingest")["config"]
     conv1 = next(s for s in plan1["stages"] if s["name"] == "convert")["argv"]
-    assert ing1["rows"] == 128 and ing1["extra_coverage_rows"] == 256
+    assert ing1["rows"] == 256 and ing1["extra_coverage_rows"] == 256
     cap1 = float(_arg_val(conv1, "--moe-cover-cap"))
     # Driver slicing formula: extra = int(round((cap - 1.0) * calib_n))
-    assert int(round((cap1 - 1.0) * 128)) == 256
-    # Planted control: default cap=2.0 would have truncated 256 -> 128!
-    assert int(round((2.0 - 1.0) * 128)) == 128 < 256
+    assert int(round((cap1 - 1.0) * 256)) == 256
     assert int(_arg_val(conv1, "--moe-cover-n")) == 4096
 
     # Case 2: Explicit --coverage-rows 300 with --calib-rows 128
@@ -1966,7 +1965,7 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     assert "--sensitivity DIR" in err_pbad and "cannot be combined with fixed" in err_pbad
 
     # 5. Explicit --quality standard (legacy 1.0 standard) skips sensitivity; --quality fast skips hout & sens
-    rc_std, doc_std, err_std = _run_q("--bpw", "4.0", "--quality", "standard", use_raw=True)
+    rc_std, doc_std, err_std = _run_q("--bpw", "4.0", "--format", "1.0", "--quality", "standard", use_raw=True)
     assert rc_std == 0 and doc_std is not None
     assert doc_std["quality"] == "standard"
     assert doc_std["effort"] is None

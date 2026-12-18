@@ -27,11 +27,12 @@ VALID_SENSITIVITY_METHODS: tuple[str, ...] = ("auto", "fisher", "hybrid", "legac
 LOOPED_HYBRID_METHOD: str = "looped_qbg_fisher_hybrid"
 DEFAULT_LOOPED_HYBRID_DEPTH_BETA: float = 0.8
 
-# FITQ 2.0-dev 1-Bwd Fisher rows x probes configuration (default: 128 rows x P=4 probes,
-# kept identically under --fast-conversion; legacy --quality max/fast overrides preserved for compat).
+# FITQ 2.0-dev 1-Bwd Fisher rows x probes configuration (default: 256 rows x P=4 probes
+# so modern multi-turn/tool calibration corpora with ~40% assistant-scored tokens still deliver
+# >= 140K scored tokens and >= 18 rows per low-weight domain; --fast-conversion / fast uses 128 x 2).
 FISHER_QUALITY_CONFIG: dict[str, tuple[int, int]] = {
-    "standard": (128, 4),
-    "balanced": (128, 4),
+    "standard": (256, 4),
+    "balanced": (256, 4),
     "max": (256, 4),
     "fast": (128, 2),
 }
@@ -120,9 +121,11 @@ def resolve_sensitivity_method(
     return m
 
 
-def fisher_rows_probes(quality: str = "standard") -> tuple[int, int]:
-    """Return ``(max_rows, n_probes)`` for FITQ 2.0-dev 1-Bwd Fisher (default ``128 x 4``)."""
+def fisher_rows_probes(quality: str = "standard", *, fast_conversion: bool = False) -> tuple[int, int]:
+    """Return ``(max_rows, n_probes)`` for FITQ 2.0-dev 1-Bwd Fisher (default ``256 x 4``, ``--fast-conversion`` ``128 x 4``)."""
     q = str(quality).strip().lower()
+    if fast_conversion and q in ("standard", "balanced"):
+        return (128, 4)
     return FISHER_QUALITY_CONFIG.get(q, FISHER_QUALITY_CONFIG["standard"])
 
 
@@ -394,7 +397,7 @@ def build_fisher_sensitivity_stages(
     from fitq.budget.solver import build_automap_kwargs
 
     sens_dir = work_dir / "sensitivity"
-    max_rows, n_probes = fisher_rows_probes(quality)
+    max_rows, n_probes = fisher_rows_probes(quality, fast_conversion=bool(opts.get("fast_conversion", False)))
 
     def _fisher_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
         cmd = [
@@ -498,7 +501,7 @@ def build_looped_hybrid_sensitivity_stages(
     from fitq.budget.solver import build_automap_kwargs
 
     sens_dir = work_dir / "sensitivity"
-    max_rows, n_probes = fisher_rows_probes(quality)
+    max_rows, n_probes = fisher_rows_probes(quality, fast_conversion=bool(opts.get("fast_conversion", False)))
 
     def _hybrid_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
         cmd = [

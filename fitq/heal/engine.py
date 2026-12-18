@@ -1231,8 +1231,15 @@ def heal_checkpoint(
     else:
         dev = torch.device(device)
 
+    from fitq.heal.teacher import teacher_cache_is_current
+
     tcache_p = Path(teacher_cache_path) if teacher_cache_path is not None else (work_p / f"teacher_cache_{orig_p.name}.pt")
-    if tcache_p.is_file():
+    if (
+        teacher_cache_path is not None
+        and text_path is None
+        and val_path is None
+        and teacher_cache_is_current(tcache_p, expected_orig_dir=orig_p)
+    ):
         tcache = torch.load(tcache_p, weights_only=False)
     else:
         tr_src, va_src = prepare_train_val_splits(

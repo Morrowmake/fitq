@@ -381,8 +381,9 @@ def compute_blended_expert_weights(
     freq_floor: float = BLENDED_FREQ_FLOOR,
     freq_alpha: float = BLENDED_FREQ_ALPHA,
     fisher_beta: float = BLENDED_FISHER_BETA,
+    domain_weights: dict[str, float] | None = None,
 ) -> np.ndarray:
-    """Compute floored-frequency x equal-domain per-hit Fisher per-expert importance weights (mean 1.0).
+    """Compute floored-frequency x domain-weighted per-hit Fisher per-expert importance weights (mean 1.0).
 
     Formula:
       1. For each active domain ``d`` (``sum(H_{d,e}) > 0``):
@@ -390,7 +391,8 @@ def compute_blended_expert_weights(
          - Inner Empirical-Bayes shrinkage with ``k_in = k0 / D`` toward the domain's active-expert mean:
            ``r_eb_{d,e} = (H_{d,e} * r_{d,e} + k_in * mean(r_{d, active})) / (H_{d,e} + k_in)``.
          - Normalize ``r_eb_d`` to mean ``1.0`` inside ``(domain, layer)``.
-      2. Equal-domain mean across active domains: ``f_eq_e = mean_d(r_norm_{d,e})``.
+      2. Weighted mean across active domains using declared ``domain_weights`` (or uniform ``1/D`` when ``None``):
+         ``f_eq_e = sum_d w_d * r_norm_{d,e}``.
       3. Outer Empirical-Bayes shrinkage with ``k0 = 64`` using total hits ``H_tot_e = sum_d H_{d,e}``:
          ``f_eb_e = (H_tot_e * f_eq_e + k0 * mean(f_eq[H_tot > 0])) / (H_tot_e + k0)``.
       4. Floored frequency factor:
@@ -401,7 +403,7 @@ def compute_blended_expert_weights(
     if n_e <= 0:
         raise FisherSensitivityError(f"n_experts must be > 0, got {n_experts!r}")
 
-    active_pairs: list[tuple[np.ndarray, np.ndarray]] = []
+    active_triples: list[tuple[str, np.ndarray, np.ndarray]] = []
     tot_hits = np.zeros(n_e, dtype=np.float64)
 
     for dom in sorted(hits_by_domain.keys()):
@@ -418,27 +420,34 @@ def compute_blended_expert_weights(
         f_arr = np.maximum(0.0, np.asarray(f_raw, dtype=np.float64))
         if f_arr.shape != (n_e,) or not np.all(np.isfinite(f_arr)):
             raise FisherSensitivityError(f"invalid fisher vector for domain {dom!r}: shape {f_arr.shape}")
-        active_pairs.append((f_arr, h_arr))
+        active_triples.append((dom, f_arr, h_arr))
 
-    if not active_pairs:
+    if not active_triples:
         return np.ones(n_e, dtype=np.float64)
 
     k0_f = max(0.0, float(k0))
-    k_in = k0_f / float(len(active_pairs))
-    per_dom_norm: list[np.ndarray] = []
+    k_in = k0_f / float(len(active_triples))
+    per_dom_norm: list[tuple[str, np.ndarray]] = []
 
-    for f_arr, h_arr in active_pairs:
+    for dom, f_arr, h_arr in active_triples:
         act = h_arr > 0.0
         r_e = np.where(act, f_arr / np.maximum(h_arr, 1e-12), 0.0)
         eb_d, _ = shrink_expert_fisher_eb(r_e, h_arr, k0=k_in)
         mu_d = float(eb_d.mean())
         if mu_d > 1e-18:
-            per_dom_norm.append(eb_d / mu_d)
+            per_dom_norm.append((dom, eb_d / mu_d))
 
     if not per_dom_norm:
         return np.ones(n_e, dtype=np.float64)
 
-    f_eq = np.mean(per_dom_norm, axis=0)
+    from fitq.text.kl_mask import resolve_active_domain_weights
+
+    norm_w = resolve_active_domain_weights(
+        [d for d, _ in per_dom_norm], domain_weights, error_cls=FisherSensitivityError,
+    )
+    f_eq = np.zeros(n_e, dtype=np.float64)
+    for dom, vec in per_dom_norm:
+        f_eq += float(norm_w[dom]) * vec
     f_eb, _ = shrink_expert_fisher_eb(f_eq, tot_hits, k0=k0_f)
 
     h_mean = float(tot_hits.mean())

@@ -1039,7 +1039,7 @@ class CaptureShardCoordinator:
             recd = None
             if ex_num_experts is not None:
                 recd = capshard.merge_routing(parts, int(ex_num_experts), stop_at)
-                calls = capshard.merge_calls(parts, recd.keep, self.capd)
+                calls = capshard.merge_calls(parts, recd.keep, self.capd, stop_at=stop_at)
                 recd.calls = calls if calls is not None else []
                 freed = capshard.drop_unkept(parts, recd.keep, self.capd)
                 if self.a.record_to and l in self.todo:

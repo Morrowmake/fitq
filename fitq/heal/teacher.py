@@ -36,15 +36,74 @@ from fitq.heal.kernels import quantize_activation_a8_ste
 from fitq.text import ingest as text_ingest
 
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
-_V4_DOMAINS: tuple[str, ...] = (
-    "agentic",
-    "code",
-    "chat",
-    "multilingual",
-    "stem",
-    "long_context",
-    "structured",
-)
+
+
+def _path_content_fingerprint(p: Path) -> str:
+    """Fast content-bound SHA-256 fingerprint for a file or prebuilt/model directory."""
+    h = hashlib.sha256()
+    rp = Path(p)
+    if rp.is_file():
+        h.update(b"file:")
+        with open(rp, "rb") as f:
+            while True:
+                buf = f.read(1 << 20)
+                if not buf:
+                    break
+                h.update(buf)
+        return h.hexdigest()
+    if rp.is_dir():
+        h.update(b"dir:")
+        for fname in (
+            "manifest.json",
+            "meta.json",
+            "config.json",
+            "model.safetensors.index.json",
+            "tokens.pt",
+            "kl_mask.pt",
+            "score_mask.pt",
+            "valid_mask.pt",
+        ):
+            fp = rp / fname
+            if fp.is_file():
+                h.update(fname.encode("utf-8") + b"\0")
+                with open(fp, "rb") as f:
+                    while True:
+                        buf = f.read(1 << 20)
+                        if not buf:
+                            break
+                        h.update(buf)
+        # For model dirs without index.json, include sorted safetensors names + sizes
+        st_files = sorted(rp.glob("*.safetensors"))
+        if st_files:
+            for sf in st_files:
+                h.update(f"st:{sf.name}:{sf.stat().st_size}\0".encode("utf-8"))
+        return h.hexdigest()
+    h.update(f"missing:{rp}".encode("utf-8"))
+    return h.hexdigest()
+
+
+def teacher_cache_fingerprint(
+    orig_dir: Path,
+    train_src: Path,
+    val_src: Path,
+    *,
+    train_rows: int,
+    val_rows: int,
+    seq_len: int,
+    seed: int = 42,
+) -> str:
+    """Content-bound fingerprint invalidating TeacherCache on any model, text, mask, or sizing change."""
+    payload = {
+        "mask_semantics": _TEACHER_CACHE_MASK_SEMANTICS,
+        "orig_fp": _path_content_fingerprint(orig_dir),
+        "train_fp": _path_content_fingerprint(train_src),
+        "val_fp": _path_content_fingerprint(val_src),
+        "train_rows": int(train_rows),
+        "val_rows": int(val_rows),
+        "seq_len": int(seq_len),
+        "seed": int(seed),
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 def _doc_text(obj: dict[str, Any]) -> str:
     if isinstance(obj.get("text"), str):
@@ -108,8 +167,9 @@ def prepare_train_val_splits(
 
     split_dir = work_dir / "heal_splits"
     split_dir.mkdir(parents=True, exist_ok=True)
-    tr_out = split_dir / f"train_{train_rows}_s{seed}.jsonl.gz"
-    va_out = split_dir / f"val_{val_rows}_s{seed}.jsonl.gz"
+    src_tag = _path_content_fingerprint(src_p)[:12]
+    tr_out = split_dir / f"train_{src_tag}_{train_rows}_s{seed}.jsonl.gz"
+    va_out = split_dir / f"val_{src_tag}_{val_rows}_s{seed}.jsonl.gz"
     if tr_out.is_file() and va_out.is_file():
         return tr_out, va_out
 
@@ -132,7 +192,7 @@ def prepare_train_val_splits(
             all_lines.append(raw)
 
     rng = random.Random(seed)
-    doms = [d for d in _V4_DOMAINS if d in by_dom] or sorted(by_dom.keys())
+    doms = sorted(by_dom.keys())
     val_lines: list[str] = []
     val_ids: set[str] = set()
     val_sh: set[bytes] = set()
@@ -283,13 +343,25 @@ def _stratified_doc_train_val_indices(
         train_by_dom[d] = t_d
 
     if not val_idxs:
-        # Fallback when every domain had only 1 doc group: deterministic shuffle split
-        shuf = list(valid_idxs)
-        rng.shuffle(shuf)
-        val_idxs = shuf[:target_val]
-        val_set = set(val_idxs)
-        train_idxs = [i for i in shuf[target_val:] if i not in val_set][: int(train_rows)]
-        return train_idxs, val_idxs
+        # Fallback when every individual domain had only 1 doc group: split WHOLE doc groups across domains
+        # without ever breaking a doc_id across train and val!
+        all_groups = [list(g) for d in doms for g in groups_by_dom[d]]
+        if len(all_groups) < 2:
+            raise RuntimeError(
+                "Prebuilt calibration directory has < 2 distinct doc_ids with scored tokens; "
+                "cannot construct a doc-disjoint train/val split."
+            )
+        rng.shuffle(all_groups)
+        v_g: list[int] = []
+        t_g: list[int] = []
+        for idx_g, g in enumerate(all_groups):
+            if idx_g == 0 or (len(v_g) < target_val and idx_g < len(all_groups) - 1):
+                v_g.extend(g)
+            else:
+                t_g.extend(g)
+        if not v_g or not t_g:
+            raise RuntimeError("Prebuilt calibration directory could not form non-empty doc-disjoint train/val splits.")
+        return t_g[: int(train_rows)], v_g[:target_val]
 
     val_idxs = val_idxs[:target_val]
     val_set = set(val_idxs)
@@ -315,6 +387,47 @@ def _stratified_doc_train_val_indices(
     return train_idxs, val_idxs
 
 
+def _load_prebuilt_dir_tensors(
+    calib_dir: Path,
+    *,
+    seq_len: int,
+    base_rows_only: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, list[str], list[str]]:
+    """Load verified tokens, causal next-token score mask, domains, and doc_ids from a prebuilt calib dir."""
+    from fitq.budget.fisher_sens import compute_next_token_masks
+
+    man: dict[str, Any] = {}
+    mp = calib_dir / "manifest.json"
+    if mp.is_file():
+        man = text_ingest._verify_prebuilt_calib_dir(calib_dir)
+    all_ids = torch.load(calib_dir / "tokens.pt", weights_only=True).to(torch.long)
+    if all_ids.ndim != 2:
+        raise RuntimeError(f"Expected 2D tokens.pt, got shape {tuple(all_ids.shape)}")
+    n_limit = int(all_ids.shape[0])
+    if base_rows_only and isinstance(man.get("base_rows"), int) and 0 < int(man["base_rows"]) < n_limit:
+        n_limit = int(man["base_rows"])
+    all_ids = all_ids[:n_limit, :seq_len].contiguous()
+    n_tot, s_len = int(all_ids.shape[0]), int(all_ids.shape[1])
+    if s_len < 2:
+        raise RuntimeError(f"Expected tokens.pt seq_len >= 2, got {s_len}")
+
+    vm_p = calib_dir / "valid_mask.pt"
+    sm_p = (calib_dir / "kl_mask.pt") if (calib_dir / "kl_mask.pt").is_file() else (calib_dir / "score_mask.pt")
+    raw_vm = torch.load(vm_p, weights_only=True)[:n_tot, :s_len] if vm_p.is_file() else None
+    raw_sm = torch.load(sm_p, weights_only=True)[:n_tot, :s_len] if sm_p.is_file() else None
+    if raw_vm is not None and raw_vm.shape != all_ids.shape:
+        raise RuntimeError(f"valid_mask.pt shape {tuple(raw_vm.shape)} != tokens.pt {tuple(all_ids.shape)}")
+    if raw_sm is not None and raw_sm.shape != all_ids.shape:
+        raise RuntimeError(f"score_mask.pt shape {tuple(raw_sm.shape)} != tokens.pt {tuple(all_ids.shape)}")
+
+    all_scored, _vm_full = compute_next_token_masks(
+        n_tot, s_len, kl_mask=raw_sm, valid_mask=raw_vm,
+    )
+    all_scored = all_scored.to(torch.bool).contiguous()
+    doms, doc_ids = _load_prebuilt_dir_domains_and_docs(calib_dir, n_tot)
+    return all_ids, all_scored, doms, doc_ids
+
+
 def load_train_val_tokens(
     orig_dir: Path,
     train_src: Path,
@@ -327,31 +440,14 @@ def load_train_val_tokens(
     seed: int = 42,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str], torch.Tensor, torch.Tensor, list[str]]:
     """Tokenize and mask train + val splits (supports jsonl/txt or prebuilt tokens.pt dirs)."""
-    if train_src.is_dir() and (train_src / "tokens.pt").is_file():
-        from fitq.budget.fisher_sens import compute_next_token_masks
+    train_is_prebuilt = train_src.is_dir() and (train_src / "tokens.pt").is_file()
+    val_is_prebuilt = val_src.is_dir() and (val_src / "tokens.pt").is_file()
+    same_src = train_src.resolve() == val_src.resolve()
 
-        all_ids = torch.load(train_src / "tokens.pt", weights_only=True).to(torch.long)
-        if all_ids.ndim != 2:
-            raise RuntimeError(f"Expected 2D tokens.pt, got shape {tuple(all_ids.shape)}")
-        all_ids = all_ids[:, :seq_len].contiguous()
-        n_tot, s_len = int(all_ids.shape[0]), int(all_ids.shape[1])
-        if s_len < 2:
-            raise RuntimeError(f"Expected tokens.pt seq_len >= 2, got {s_len}")
-
-        vm_p = train_src / "valid_mask.pt"
-        sm_p = (train_src / "kl_mask.pt") if (train_src / "kl_mask.pt").is_file() else (train_src / "score_mask.pt")
-        raw_vm = torch.load(vm_p, weights_only=True)[:, :s_len] if vm_p.is_file() else None
-        raw_sm = torch.load(sm_p, weights_only=True)[:, :s_len] if sm_p.is_file() else None
-        if raw_vm is not None and raw_vm.shape != all_ids.shape:
-            raise RuntimeError(f"valid_mask.pt shape {tuple(raw_vm.shape)} != tokens.pt {tuple(all_ids.shape)}")
-        if raw_sm is not None and raw_sm.shape != all_ids.shape:
-            raise RuntimeError(f"score_mask.pt shape {tuple(raw_sm.shape)} != tokens.pt {tuple(all_ids.shape)}")
-
-        all_scored, _vm_full = compute_next_token_masks(
-            n_tot, s_len, kl_mask=raw_sm, valid_mask=raw_vm,
+    if train_is_prebuilt and same_src:
+        all_ids, all_scored, doms, doc_ids = _load_prebuilt_dir_tensors(
+            train_src, seq_len=seq_len, base_rows_only=True,
         )
-        all_scored = all_scored.to(torch.bool).contiguous()
-        doms, doc_ids = _load_prebuilt_dir_domains_and_docs(train_src, n_tot)
         scored_counts = [int(x) for x in all_scored.sum(dim=1).tolist()]
         tr_idx, va_idx = _stratified_doc_train_val_indices(
             doms, doc_ids, scored_counts, train_rows=train_rows, val_rows=val_rows, seed=seed,
@@ -368,15 +464,45 @@ def load_train_val_tokens(
             raise RuntimeError("Prebuilt calibration split has zero scored tokens after causal masking.")
         return tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats
 
-    tr_ids, _tr_vm, tr_sm, tr_info = _load_eval_tokens(
-        [str(train_src)], orig_dir, max_rows=train_rows, seq_len=seq_len,
-        score_tokens="auto", trust_remote_code=trust_remote_code,
-    )
-    va_ids, _va_vm, va_sm, va_info = _load_eval_tokens(
-        [str(val_src)], orig_dir, max_rows=val_rows, seq_len=seq_len,
-        score_tokens="auto", trust_remote_code=trust_remote_code,
-    )
-    return tr_ids, tr_sm, list(tr_info["row_categories"]), va_ids, va_sm, list(va_info["row_categories"])
+    if train_is_prebuilt:
+        tr_all_ids, tr_all_sm, tr_doms, _tr_dids = _load_prebuilt_dir_tensors(
+            train_src, seq_len=seq_len, base_rows_only=True,
+        )
+        keep_tr = [i for i, c in enumerate(tr_all_sm.sum(dim=1).tolist()) if int(c) > 0][: int(train_rows)]
+        if not keep_tr:
+            raise RuntimeError(f"Prebuilt train calibration dir {train_src} has 0 rows with scored tokens.")
+        tr_t = torch.tensor(keep_tr, dtype=torch.long)
+        tr_ids = tr_all_ids.index_select(0, tr_t).contiguous()
+        tr_sm = tr_all_sm.index_select(0, tr_t).contiguous()
+        tr_cats = [tr_doms[i] for i in keep_tr]
+    else:
+        tr_ids, _tr_vm, tr_sm, tr_info = _load_eval_tokens(
+            [str(train_src)], orig_dir, max_rows=train_rows, seq_len=seq_len,
+            score_tokens="auto", trust_remote_code=trust_remote_code,
+        )
+        tr_cats = list(tr_info["row_categories"])
+
+    if val_is_prebuilt:
+        va_all_ids, va_all_sm, va_doms, _va_dids = _load_prebuilt_dir_tensors(
+            val_src, seq_len=seq_len, base_rows_only=True,
+        )
+        keep_va = [i for i, c in enumerate(va_all_sm.sum(dim=1).tolist()) if int(c) > 0][: int(val_rows)]
+        if not keep_va:
+            raise RuntimeError(f"Prebuilt val calibration dir {val_src} has 0 rows with scored tokens.")
+        va_t = torch.tensor(keep_va, dtype=torch.long)
+        va_ids = va_all_ids.index_select(0, va_t).contiguous()
+        va_sm = va_all_sm.index_select(0, va_t).contiguous()
+        va_cats = [va_doms[i] for i in keep_va]
+    else:
+        va_ids, _va_vm, va_sm, va_info = _load_eval_tokens(
+            [str(val_src)], orig_dir, max_rows=val_rows, seq_len=seq_len,
+            score_tokens="auto", trust_remote_code=trust_remote_code,
+        )
+        va_cats = list(va_info["row_categories"])
+
+    if int(tr_sm.sum().item()) <= 0 or int(va_sm.sum().item()) <= 0:
+        raise RuntimeError("Train/val split has zero scored tokens after causal masking.")
+    return tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats
 
 
 @torch.no_grad()
@@ -527,6 +653,7 @@ def assemble_teacher_cache(
         },
         "meta": {
             "orig_dir": str(orig_dir),
+            "orig_fp": _path_content_fingerprint(orig_dir),
             "train_rows": n_tr,
             "val_rows": n_va,
             "train_scored_tokens": tr_tok_n,
@@ -537,8 +664,13 @@ def assemble_teacher_cache(
     }
 
 
-def teacher_cache_is_current(cache_path: Path) -> bool:
-    """Return True iff ``cache_path`` exists and carries current causal mask semantics."""
+def teacher_cache_is_current(
+    cache_path: Path,
+    *,
+    expected_fingerprint: str | None = None,
+    expected_orig_dir: Path | None = None,
+) -> bool:
+    """Return True iff ``cache_path`` exists, carries current causal mask semantics, and matches model/fingerprint."""
     if not cache_path.is_file():
         return False
     try:
@@ -548,7 +680,13 @@ def teacher_cache_is_current(cache_path: Path) -> bool:
     if not isinstance(obj, dict):
         return False
     meta = obj.get("meta")
-    return isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS
+    if not (isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS):
+        return False
+    if expected_orig_dir is not None and meta.get("orig_fp") != _path_content_fingerprint(expected_orig_dir):
+        return False
+    if expected_fingerprint is not None and meta.get("fingerprint") != expected_fingerprint:
+        return False
+    return True
 
 
 def build_teacher_cache(
@@ -563,31 +701,36 @@ def build_teacher_cache(
     seq_len: int = 2048,
     eval_bs: int = 4,
     trust_remote_code: bool = False,
+    seed: int = 42,
 ) -> dict[str, Any]:
-    """Build or reuse a streaming BF16 TeacherCache on 1 GPU."""
+    """Build or reuse a streaming BF16 TeacherCache on 1 GPU (invalidating on any model/text/mask/size drift)."""
+    want_fp = teacher_cache_fingerprint(
+        orig_dir, train_src, val_src,
+        train_rows=train_rows, val_rows=val_rows, seq_len=seq_len, seed=seed,
+    )
     if cache_path is not None and cache_path.is_file():
-        cached = torch.load(cache_path, weights_only=False)
-        meta = cached.get("meta") if isinstance(cached, dict) else None
-        if isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS:
-            print(f"[TeacherCache] Reusing existing cache: {cache_path}", flush=True)
-            return cached
+        if teacher_cache_is_current(cache_path, expected_fingerprint=want_fp):
+            print(f"[TeacherCache] Reusing verified cache: {cache_path}", flush=True)
+            return torch.load(cache_path, weights_only=False)
         print(
-            f"[TeacherCache] Rebuilding stale cache without {_TEACHER_CACHE_MASK_SEMANTICS}: {cache_path}",
+            f"[TeacherCache] Rebuilding stale/mismatched cache ({cache_path.name}): fingerprint or mask semantics changed",
             flush=True,
         )
 
     tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats = load_train_val_tokens(
         orig_dir, train_src, val_src,
         train_rows=train_rows, val_rows=val_rows, seq_len=seq_len,
-        trust_remote_code=trust_remote_code,
+        trust_remote_code=trust_remote_code, seed=seed,
     )
     all_ids = torch.cat([tr_ids, va_ids], dim=0).contiguous()
     all_sm = torch.cat([tr_sm, va_sm], dim=0).contiguous()
     ref_all, ple_emb, st = compute_teacher_ref_activations_shard(
         orig_dir, all_ids, all_sm, device=device, eval_bs=eval_bs, rank_label="1-gpu",
     )
+    st_meta = dict(st)
+    st_meta["fingerprint"] = want_fp
     cache_obj = assemble_teacher_cache(
-        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb, meta_extra=st,
+        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb, meta_extra=st_meta,
     )
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)

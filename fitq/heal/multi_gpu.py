@@ -129,6 +129,8 @@ def _dp_worker_main(
                 ref_all = torch.cat(ref_parts, dim=0).contiguous()
                 ple_all = {pl: torch.cat(ts, dim=0).contiguous() for pl, ts in ple_parts.items()}
                 meta_st["n_gpus_teacher"] = world_size
+                if inp.get("fingerprint") is not None:
+                    meta_st["fingerprint"] = inp["fingerprint"]
                 tcache_obj = assemble_teacher_cache(
                     orig_p,
                     inp["tr_ids"],
@@ -367,7 +369,7 @@ def heal_checkpoint_multi_gpu(
 
     from fitq.heal.engine import HealResult, load_train_val_tokens, prepare_train_val_splits
     from fitq.heal.patcher import patch_fitq2_srow
-    from fitq.heal.teacher import teacher_cache_is_current
+    from fitq.heal.teacher import teacher_cache_fingerprint, teacher_cache_is_current
 
     t_total0 = time.time()
     world_size = len(gpus)
@@ -379,37 +381,49 @@ def heal_checkpoint_multi_gpu(
     tcache_p = Path(teacher_cache_path) if teacher_cache_path is not None else (work_dir / f"teacher_cache_{orig_dir.name}.pt")
     tcache_inputs_p: Path | None = None
 
-    if not teacher_cache_is_current(tcache_p):
-        if tcache_p.is_file():
-            print(f"[TeacherCache] Invalidating stale cache (missing causal_next_token_v2): {tcache_p}", flush=True)
-            tcache_p.unlink()
+    explicit_reuse = (
+        teacher_cache_path is not None
+        and text_path is None
+        and val_path is None
+        and teacher_cache_is_current(tcache_p, expected_orig_dir=orig_dir)
+    )
+    if not explicit_reuse:
         tr_src, va_src = prepare_train_val_splits(
             text_path, val_path, work_dir,
             train_rows=cfg.train_rows, val_rows=cfg.val_rows, seed=42,
         )
-        tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats = load_train_val_tokens(
-            orig_dir,
-            tr_src,
-            va_src,
-            train_rows=cfg.train_rows,
-            val_rows=cfg.val_rows,
-            seq_len=cfg.seq_len,
-            trust_remote_code=cfg.trust_remote_code,
+        want_fp = teacher_cache_fingerprint(
+            orig_dir, tr_src, va_src,
+            train_rows=cfg.train_rows, val_rows=cfg.val_rows, seq_len=cfg.seq_len, seed=42,
         )
-        tcache_inputs_p = work_dir / f"tcache_inputs_{run_id}.pt"
-        torch.save(
-            {
-                "tr_ids": tr_ids,
-                "tr_sm": tr_sm,
-                "tr_cats": tr_cats,
-                "va_ids": va_ids,
-                "va_sm": va_sm,
-                "va_cats": va_cats,
-                "all_ids": torch.cat([tr_ids, va_ids], dim=0).contiguous(),
-                "all_sm": torch.cat([tr_sm, va_sm], dim=0).contiguous(),
-            },
-            tcache_inputs_p,
-        )
+        if not teacher_cache_is_current(tcache_p, expected_fingerprint=want_fp, expected_orig_dir=orig_dir):
+            if tcache_p.is_file():
+                print(f"[TeacherCache] Invalidating stale/mismatched cache: {tcache_p}", flush=True)
+                tcache_p.unlink()
+            tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats = load_train_val_tokens(
+                orig_dir,
+                tr_src,
+                va_src,
+                train_rows=cfg.train_rows,
+                val_rows=cfg.val_rows,
+                seq_len=cfg.seq_len,
+                trust_remote_code=cfg.trust_remote_code,
+            )
+            tcache_inputs_p = work_dir / f"tcache_inputs_{run_id}.pt"
+            torch.save(
+                {
+                    "fingerprint": want_fp,
+                    "tr_ids": tr_ids,
+                    "tr_sm": tr_sm,
+                    "tr_cats": tr_cats,
+                    "va_ids": va_ids,
+                    "va_sm": va_sm,
+                    "va_cats": va_cats,
+                    "all_ids": torch.cat([tr_ids, va_ids], dim=0).contiguous(),
+                    "all_sm": torch.cat([tr_sm, va_sm], dim=0).contiguous(),
+                },
+                tcache_inputs_p,
+            )
 
     ctx = mp.get_context("spawn")
     barrier = ctx.Barrier(world_size)

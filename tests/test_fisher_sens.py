@@ -617,7 +617,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
         assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "twosided"
         assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
 
-        # default: 128 x P=4, 2-sided H_out, all codes, 1x beams, starts=1
+        # default: 256 x P=4, 2-sided H_out, all codes, 1x beams, starts=1
         p_bal = _plan(mdir, "--calib", str(cdir))
         st_b = {s["name"]: s for s in p_bal["stages"]}
         assert p_bal["fast_conversion"] is False
@@ -625,7 +625,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
         assert p_bal["sensitivity_method"] == "fisher"
         assert st_b["sensitivity"]["module"] == "fitq.budget.fisher_sens"
         av_b = st_b["sensitivity"]["argv"]
-        assert av_b[av_b.index("--max-rows") + 1] == "128"
+        assert av_b[av_b.index("--max-rows") + 1] == "256"
         assert av_b[av_b.index("--probes") + 1] == "4"
         assert "plan_map" in st_b and "hout" in st_b
         assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"

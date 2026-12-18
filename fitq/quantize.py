@@ -101,6 +101,7 @@ DEFAULT_CALIB_TEXT = text_ingest.FALLBACK_HF_CALIB
 DEFAULT_DENSE_CALIB_ROWS = 128
 DEFAULT_DENSE_MAX_CALIB_ROWS = 256
 DEFAULT_MOE_BASE_CALIB_ROWS = 128
+DEFAULT_FITQ2_BASE_CALIB_ROWS = 256
 MAX_AUTO_MOE_COVERAGE_ROWS = 2048
 
 
@@ -959,8 +960,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Stage 0 (D1): Calibration text ingestion when --text is raw .jsonl / .txt / dir / cat=path / hf:dataset
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
-    elif quality == "max":
-        eff_calib_rows = DEFAULT_DENSE_MAX_CALIB_ROWS
+    elif quality == "max" or (fitq_fmt == "2.0-dev" and quality != "fast" and not fast_conversion):
+        eff_calib_rows = DEFAULT_FITQ2_BASE_CALIB_ROWS
     elif is_moe:
         eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
     else:
@@ -1009,20 +1010,26 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         elif pre_total is not None:
             hout_rows = pre_total
             eff_base_rows = pre_total
-        # Surface any recorded cross-document stitching in a prebuilt calibration manifest.
-        try:
-            _pm = json.loads((effective_text_dir / "manifest.json").read_text(encoding="utf-8"))
-            _b_st = int(_pm.get("base_stitched_rows") or 0)
-            if _b_st > 0:
-                print(
-                    f"[fitq quantize] WARNING: prebuilt calibration dir {effective_text_dir} contains "
-                    f"{_b_st}/{_pm.get('base_rows', _pm.get('rows', '?'))} stitched base row(s) across document "
-                    f"boundaries; on hybrid linear-attention/SSM models, prefer unbroken single-document rows >= {eff_seq_len} tokens.",
-                    file=sys.stderr,
-                    flush=True,
+        # Validate prebuilt calibration manifest/masks and refuse stitched rows on hybrid/SSM models unless --pack-mode pack.
+        _pm = text_ingest._verify_prebuilt_calib_dir(effective_text_dir)
+        _b_st = int(_pm.get("base_stitched_rows") or 0)
+        if _b_st > 0:
+            from fitq.text.schema import detect_conv_seam_width
+            _is_hybrid_or_ssm = (detect_conv_seam_width(model_dir, default=1) > 1) or bool(info.get("loop_passes"))
+            if _is_hybrid_or_ssm and pack_mode != "pack":
+                raise QuantizeError(
+                    f"prebuilt calibration dir {effective_text_dir} contains "
+                    f"{_b_st}/{_pm.get('base_rows', _pm.get('rows', '?'))} stitched base row(s) across document boundaries, "
+                    "which corrupts recurrent/linear-attention state; re-ingest with --pack-mode single-doc "
+                    "(or pass --pack-mode pack explicitly to override)"
                 )
-        except Exception:
-            pass
+            print(
+                f"[fitq quantize] WARNING: prebuilt calibration dir {effective_text_dir} contains "
+                f"{_b_st}/{_pm.get('base_rows', _pm.get('rows', '?'))} stitched base row(s) across document "
+                f"boundaries; prefer unbroken single-document rows >= {eff_seq_len} tokens.",
+                file=sys.stderr,
+                flush=True,
+            )
     else:
         if s_sparse is not None and max(eff_seq_len, eff_long_seq_len if eff_long_rows > 0 else 0) <= s_sparse:
             print(
@@ -1056,6 +1063,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "extra_coverage_rows": eff_extra_cov,
             "seq_len": eff_seq_len,
             "domain_weights": eff_domain_weights,
+            "seed": int(seed_val),
             "pack_mode": pack_mode,
             "no_stitch": bool(getattr(a, "no_stitch", False)),
             "pad_coverage_from_default": not bool(getattr(a, "no_coverage_pad", False)),
@@ -1529,6 +1537,7 @@ def _run_ingest_stage(stage: dict) -> int:
             long_rows=int(cfg.get("long_rows", 0)),
             long_seq_len=int(cfg.get("long_seq_len", text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN)),
             domain_weights=cfg["domain_weights"],
+            seed=int(cfg.get("seed", 0)),
             pack_mode=str(cfg.get("pack_mode", DEFAULT_PACK_MODE)),
             no_stitch=bool(cfg.get("no_stitch", False)),
             pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),

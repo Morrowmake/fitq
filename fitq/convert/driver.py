@@ -703,7 +703,8 @@ def main(argv=None):
                        str(tdir / "hout_work"), "--seed", str(a.hout_seed),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
                        "--device", dev, "--offload-experts", a.offload_experts,
-                       "--expert-source", a.expert_source, "--kl-mask", "auto"] + (
+                       "--expert-source", a.expert_source, "--kl-mask", "auto",
+                       "--domain-weighting", getattr(a, "hout_domain_weighting", "auto")] + (
                        ["--text-dir", str(a.text)] if a.text else []) + (
                        ["--offload-expert-chunk", str(a.offload_expert_chunk)] if a.offload_expert_chunk is not None else []) + (
                        ["--model-settings", a.model_settings] if a.model_settings else []) + (
@@ -725,9 +726,30 @@ def main(argv=None):
                     shutil.rmtree(tdir / "hout_work", ignore_errors=True)
                     shutil.rmtree(work / "hout_in", ignore_errors=True)
             exp_opt = effective_moe_experts(a) == "onesided" and a.hout_experts is None
+            from fitq.convert.sources import _mask_sha256
+            from fitq.text.kl_mask import (
+                compute_hout_domain_row_scales as _compute_hout_domain_row_scales,
+                hout_domain_scales_sha256 as _hout_domain_scales_sha256,
+                kl_mask_sha256 as _kl_mask_sha256,
+                load_or_infer_kl_mask as _load_or_infer_kl_mask,
+            )
+            _exp_km, _ = _load_or_infer_kl_mask(a.text, base, model_dir=a.model)
+            _exp_vm = load_valid_mask(a.text, base, text) if a.text is not None else None
+            if _exp_vm is not None and bool(_exp_vm.all().item()):
+                _exp_vm = None
+            _exp_ds = None
+            if getattr(a, "hout_domain_weighting", "auto") == "auto":
+                _exp_ds, _ = _compute_hout_domain_row_scales(
+                    a.text, int(base.shape[0]), int(base.shape[1]), kl_mask=_exp_km, valid_mask=_exp_vm,
+                )
             hsrc = HoutSource(hdir, legacy=False,
-                              expect=hout_expect(model_id, rows_text, a.hout_seed,
-                                                 None, effective_hout_experts(a), a.hout_sums),
+                              expect=hout_expect(
+                                  model_id, rows_text, a.hout_seed,
+                                  None, effective_hout_experts(a), a.hout_sums,
+                                  kl_mask_sha256=(_kl_mask_sha256(_exp_km) if _exp_km is not None else None),
+                                  valid_mask_sha256=(_mask_sha256(_exp_vm) if _exp_vm is not None else None),
+                                  domain_weight_sha256=(_hout_domain_scales_sha256(_exp_ds) if _exp_ds is not None else None),
+                              ),
                               experts_optional=exp_opt)
             atexit.register(hsrc.close)
             if role not in (RunRole.LEAD_RECORD, RunRole.WORKER):
