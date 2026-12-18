@@ -246,9 +246,10 @@ def format_convert_preflight_card(
     shard_gb = float(plan.get("shard_gb") or 0.0)
     if shard_gb > 0.0:
         n_est = max(1, int(math.ceil((float(disk_gb or 0.0) * 1e9 / float(1 << 30)) / shard_gb)))
-        shard_line = f"{shard_gb:g} GiB shards (~{n_est} files, HF/Xet ready)"
+        shard_line = f"{shard_gb:g} GiB shards (~{n_est} safetensors files, HF/Xet ready)"
     else:
-        shard_line = "Single file (model.fitq)"
+        fmt_s = str(plan.get("fitq_format") or "1.0")
+        shard_line = "Single shard (model.safetensors)" if fmt_s.startswith("2.") else "Single file (model.fitq)"
 
     calib_line = calib_desc or "Built-in 7-domain pack (offline)"
 

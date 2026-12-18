@@ -166,16 +166,20 @@ def patch_header(
         raise PatchError(f"{src_fitq}: FITQ file not found")
 
     src_size = src_fitq.stat().st_size
+    is_v2_manifest = hx.is_v2_manifest_path(src_fitq)
     try:
-        with open(src_fitq, "rb") as f:
-            src_H, hdr, src_text = hx._read_prefix_header_text(f, src_size, str(src_fitq))
+        src_H, hdr, src_text = hx.read_header_text(src_fitq)
     except (hx.HxFormatError, ValueError, OSError) as e:
         raise PatchError(f"{src_fitq}: unreadable FITQ header: {e}") from None
 
     meta = hdr["meta"]
     tensors = hdr["tensors"]
-    if meta.get("snapshot") != "1.0":
-        raise PatchError(f"{src_fitq}: expected FITQ 1.0 snapshot '1.0', got {meta.get('snapshot')!r}")
+    snap = meta.get("snapshot")
+    if is_v2_manifest:
+        if snap != "2.0-dev":
+            raise PatchError(f"{src_fitq}: expected FITQ 2.0-dev snapshot, got {snap!r}")
+    elif snap != "1.0":
+        raise PatchError(f"{src_fitq}: expected FITQ 1.0 snapshot '1.0', got {snap!r}")
 
     # Verify source integrity metadata before patching
     try:
@@ -231,6 +235,77 @@ def patch_header(
             f"internal error: weights_sha256 changed during header patch "
             f"({src_weights_sha[:16]} -> {out_weights_sha[:16]})"
         )
+    if is_v2_manifest:
+        src_folder = src_fitq.parent
+        dst_p.mkdir(parents=True)
+        out_manifest = dst_p / hx.MANIFEST_NAME
+        tmp_manifest = dst_p / (hx.MANIFEST_NAME + ".partial")
+        shards_meta = meta.get("shards") or []
+        shard_hash = hashlib.sha256()
+        total_payload_bytes = 0
+        try:
+            for child in sorted(src_folder.iterdir()):
+                if (
+                    child.name == hx.MANIFEST_NAME
+                    or child.name == hx.MANIFEST_NAME + ".sha256"
+                    or child.name.endswith(".partial")
+                ):
+                    continue
+                if child.is_file():
+                    shutil.copyfile(child, dst_p / child.name)
+            for si, sm in enumerate(shards_meta):
+                sp_dst = dst_p / sm["file"]
+                if corrupt_payload_byte is not None and si == 0:
+                    with open(sp_dst, "r+b") as fp:
+                        c_pos = int(sm.get("data_offset", 0)) + int(corrupt_payload_byte)
+                        fp.seek(c_pos)
+                        b0 = fp.read(1)
+                        if not b0:
+                            raise PatchError(f"corrupt_payload_byte {corrupt_payload_byte} out of range")
+                        fp.seek(c_pos)
+                        fp.write(bytes([b0[0] ^ 0xFF]))
+                        fp.flush()
+                s_sha, s_nb = _sha256_region(sp_dst, 0)
+                shard_hash.update(s_sha.encode("ascii"))
+                total_payload_bytes += s_nb
+            with open(tmp_manifest, "wb") as fo:
+                fo.write(new_text)
+                fo.flush()
+                os.fsync(fo.fileno())
+            os.replace(tmp_manifest, out_manifest)
+            try:
+                receipt = fitq_verify.verify_target(
+                    dst_p if is_folder else out_manifest,
+                    write_sha256=write_sha256,
+                    check_payloads=True,
+                    require_folder_files=is_folder,
+                )
+            except fitq_verify.VerifyError as e:
+                raise PatchError(f"post-patch verification failed: {e}") from None
+            if receipt["weights_sha256"] != src_weights_sha:
+                raise PatchError(
+                    f"post-patch weights_sha256 mismatch: {receipt['weights_sha256']} != {src_weights_sha}"
+                )
+            return {
+                "ok": True,
+                "src": str(src_fitq),
+                "dst": str(out_manifest),
+                "weights_sha256": out_weights_sha,
+                "weights_sha256_unchanged": out_weights_sha == src_weights_sha,
+                "payload_sha256": shard_hash.hexdigest(),
+                "payload_bytes": total_payload_bytes,
+                "header_bytes_before": src_H,
+                "header_bytes_after": len(new_text),
+                "names": resolved_names.as_dict(),
+                "scrubbed_keys": scrubbed,
+                "unpinned_drafter": unpinned_drafter,
+                "tensors_verified": receipt["tensors_total"],
+            }
+        except BaseException:
+            if dst_p.exists():
+                shutil.rmtree(dst_p, ignore_errors=True)
+            raise
+
     new_H = hx._padded_header_len(len(new_text))
 
     if is_folder:

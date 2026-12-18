@@ -395,7 +395,7 @@ def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
     out_1g, work_1g = tmp_path / "out_1g_cpu", tmp_path / "work_1g_cpu"
     driver.main(_argv(out_1g, work_1g))
     assert verify_target(out_1g)["ok"] is True
-    dig_1g, blobs_1g = _logical_fitq_digest(out_1g / WEIGHTS_NAME)
+    dig_1g, blobs_1g = _logical_fitq_digest(out_1g)
 
     out_c, work_c = tmp_path / "out_c_cpu", tmp_path / "work_c_cpu"
     lead_log, _ = _spawn_lead_and_worker(
@@ -413,7 +413,7 @@ def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
     assembled = [int(m) for m in re.findall(r"layer (\d+): expert parts assembled", lead_log)]
     assert assembled == [0, 1, 2, 3], f"non-deterministic commit order: {assembled}"
     assert verify_target(out_c)["ok"] is True
-    dig_c, blobs_c = _logical_fitq_digest(out_c / WEIGHTS_NAME)
+    dig_c, blobs_c = _logical_fitq_digest(out_c)
     assert dig_c == dig_1g
     assert blobs_c == blobs_1g
 
@@ -443,7 +443,7 @@ def test_moe_dshards_and_window3_end_to_end_zero_bit_parity(tmp_path: Path):
     assert verify_target(out_1g)["ok"] is True
     hout_shared = tmp_path / "hout_shared"
     shutil.copytree(work_1g / "hout", hout_shared)
-    dig_1g, blobs_1g = _logical_fitq_digest(out_1g / WEIGHTS_NAME)
+    dig_1g, blobs_1g = _logical_fitq_digest(out_1g)
 
     out_c, work_c = tmp_path / "out_track_c", tmp_path / "work_track_c"
     lead_log, _work_log = _spawn_lead_and_worker(
@@ -463,7 +463,7 @@ def test_moe_dshards_and_window3_end_to_end_zero_bit_parity(tmp_path: Path):
     assembled = [int(m) for m in re.findall(r"layer (\d+): expert parts assembled", lead_log)]
     assert assembled == [0, 1, 2, 3], f"non-deterministic commit order: {assembled}"
     assert verify_target(out_c)["ok"] is True
-    dig_c, blobs_c = _logical_fitq_digest(out_c / WEIGHTS_NAME)
+    dig_c, blobs_c = _logical_fitq_digest(out_c)
     assert dig_c == dig_1g, "Track C MoE dshards + window=3 weights_sha256 differed from 1-GPU reference!"
     assert blobs_c == blobs_1g
 

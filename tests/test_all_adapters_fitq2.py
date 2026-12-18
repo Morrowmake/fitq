@@ -502,7 +502,7 @@ def test_fitq2_adapter_planted_faults_all_red(tmp_path: Path):
         s_row=torch.ones(32, dtype=torch.float16),
         sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
     )
-    w = Writer(bad_dir / "model.fitq", tmp_path / "sp_bad", names=NAMES_01)
+    w = Writer(bad_dir, tmp_path / "sp_bad", names=NAMES_01)
     w.add(rec_fp16)
     with pytest.raises(HxFormatError, match="FP32 linear s_row"):
         w.close({"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None})

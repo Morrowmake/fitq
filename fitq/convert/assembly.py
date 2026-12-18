@@ -21,14 +21,17 @@ from fitq.convert.runtime.version import deploy_record, version as converter_ver
 from fitq.convert.sources import pathfree
 from fitq.format.codes import CodeChoice
 from fitq.format.container import (
+    MANIFEST_NAME,
     STATS_NAME,
     WEIGHTS_NAME,
     DirectWriter,
     Names,
     WritePool,
     _unlink_source_with_sidecars,
+    check_source_files,
     copy_source_files,
     read as fitq_read,
+    render_config_with_quantization_config,
     source_files_meta,
     write_stats_sidecar,
 )
@@ -850,6 +853,28 @@ def assemble_and_write(
     with clock.phase("writing"):
         folder.mkdir(parents=True, exist_ok=True)
         src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
+        v2_config_bytes: bytes | None = None
+        if a.format == "2.0-dev" and "config.json" in src_files:
+            v2_config_bytes = render_config_with_quantization_config(
+                (Path(a.model) / "config.json").read_bytes(),
+                snapshot=a.format,
+                manifest=MANIFEST_NAME,
+            )
+            src_files["config.json"] = {
+                "bytes": len(v2_config_bytes),
+                "sha256": hashlib.sha256(v2_config_bytes).hexdigest(),
+            }
+            meta["source_files"] = dict(src_files)
+
+        def _publish_source_files() -> None:
+            if v2_config_bytes is None:
+                copy_source_files(a.model, folder, src_files)
+            else:
+                non_cfg = {k: v for k, v in src_files.items() if k != "config.json"}
+                copy_source_files(a.model, folder, non_cfg)
+                (folder / "config.json").write_bytes(v2_config_bytes)
+                check_source_files({"source_files": src_files}, str(folder), folder)
+
         if a.format in ("1.0", "2.0-dev"):   # SPEC §4.2.1: stats leave the header for the sidecar, listed in meta.source_files
             stats_extra = None
             if getattr(a, "text", None):
@@ -1002,7 +1027,7 @@ def assemble_and_write(
                     for stmp in w.shard_tmps:
                         stmp.unlink(missing_ok=True)
                     raise
-                copy_source_files(a.model, folder, src_files)
+                _publish_source_files()
                 names_done = set()
                 for f in files:
                     d = torch.load(f, weights_only=False)
@@ -1011,7 +1036,8 @@ def assemble_and_write(
                         w.put(r)
                     del d
                     if f in deletable:
-                        w._f.flush()
+                        if w._f is not None:
+                            w._f.flush()
                         for sf in w._shard_fs:
                             sf.flush()
                         _unlink_source_with_sidecars(f)
@@ -1023,7 +1049,8 @@ def assemble_and_write(
                         names_done.add(k)
                         w.put(torch.load(tp, weights_only=False))
                         if tp in deletable:
-                            w._f.flush()
+                            if w._f is not None:
+                                w._f.flush()
                             for sf in w._shard_fs:
                                 sf.flush()
                             _unlink_source_with_sidecars(tp)
@@ -1053,7 +1080,7 @@ def assemble_and_write(
                         for stmp in w.shard_tmps:
                             stmp.unlink(missing_ok=True)
                         raise
-                    copy_source_files(a.model, folder, src_files)
+                    _publish_source_files()
                     pool.put(main_records, delete_sources=(deletable if deletable else False))
                     log(f"write pool {pool.summary('put')}")
                     wstats = pool.stats
@@ -1069,10 +1096,11 @@ def assemble_and_write(
             f"process; {pooled} in the pool processes")
     if w.shards_meta:
         tot_out_b = out.stat().st_size + sum(int(s["bytes"]) for s in w.shards_meta)
-        log(f"wrote {folder}: {WEIGHTS_NAME} + {len(w.shards_meta)} shard(s) ({tot_out_b / 1e9:.3f} GB total) "
+        out_label = out.name
+        log(f"wrote {folder}: {out_label} + {len(w.shards_meta)} shard(s) ({tot_out_b / 1e9:.3f} GB total) "
             f"+ {len(meta['source_files'])} model files")
     else:
-        log(f"wrote {folder}: {WEIGHTS_NAME} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
+        log(f"wrote {folder}: {out.name} ({out.stat().st_size / 1e9:.3f} GB) + {len(meta['source_files'])} model files")
     log(clock.summary())
     from fitq.convert.runtime.preflight import collect_toolchain_metadata
     atomic_write_json(work / "run.json", dict(

@@ -2,8 +2,9 @@
 
 A minimal, standalone reader for the FITQ weight file format written directly from [`FORMAT.md`](../FORMAT.md)
 and [`docs/FORMAT_2_DEV.md`](../docs/FORMAT_2_DEV.md) using only Python 3 and NumPy. It independently verifies
-container version `1` (frozen FITQ 1.0) and container version `2` (FITQ `2.0-dev` compact records, FP32 linear
-`s_row`, all 15 `fq0p5`–`fq6` codes, sharded `*.fitq.shard` storage, and float-free `v2 weights_sha256`).
+container version `1` (frozen FITQ 1.0 `.fitq`) and container version `2` (FITQ `2.0-dev` standard sharded
+`safetensors` + `fitq_manifest.json`, `input_major` `[K/16, N/16]` tile order, 256 B / 16 KiB zero-copy
+alignment, FP32 linear `s_row`, all 15 `fq0p5`–`fq6` codes, and float-free `v2 weights_sha256`).
 
 ## Files
 

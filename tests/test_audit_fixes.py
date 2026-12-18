@@ -115,12 +115,25 @@ def test_drafter_folder_output_and_verify(tmp_path: Path):
         "--linear", "plain8", "--device", "cpu",
     ])
     assert rc == 0
-    assert (out_folder / "drafter.fitq").is_file()
-    assert (out_folder / "drafter.fitq.sha256").is_file()
+    assert (out_folder / "fitq_manifest.json").is_file()
+    assert (out_folder / "model.safetensors").is_file()
+    assert (out_folder / "fitq_manifest.json.sha256").is_file()
     rec = verify_target(out_folder)
     assert rec["ok"] is True
     assert rec["is_drafter"] is True
     assert rec["sha256_sidecar"] == "verified"
+
+    # Frozen FITQ 1.0 drafter folder still writes drafter.fitq + drafter.fitq.sha256
+    out_folder_v1 = tmp_path / "DFlash2-FITQ-v1"
+    rc1 = fitq_drafter.main([
+        "--model", str(dsrc), "--target", str(tgt), "--out", str(out_folder_v1),
+        "--linear", "plain8", "--format", "1.0", "--device", "cpu",
+    ])
+    assert rc1 == 0
+    assert (out_folder_v1 / "drafter.fitq").is_file()
+    assert (out_folder_v1 / "drafter.fitq.sha256").is_file()
+    rec1 = verify_target(out_folder_v1)
+    assert rec1["ok"] is True and rec1["is_drafter"] is True and rec1["sha256_sidecar"] == "verified"
 
 
 def test_h4_explicit_cat_not_overridden_and_multimodal_messages(tmp_path: Path):
@@ -1240,7 +1253,7 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
     (dsrc / "config.json").write_text(json.dumps({"architectures": ["DFlash2DraftModel"], "num_hidden_layers": 1}))
 
     # 1) Default CLI (no --linear, no --rot-in-max) -> unrotated plain8 (rot_in=1, zero SignVectors)
-    out_def = tmp_path / "drafter_default.fitq"
+    out_def = tmp_path / "drafter_default"
     assert fitq_drafter.main(["--model", str(dsrc), "--target", str(tgt), "--out", str(out_def), "--device", "cpu"]) == 0
     with hx.read(out_def) as f:
         assert f.meta["drafter"]["linear"] == "plain8"
@@ -1252,7 +1265,7 @@ def test_drafter_default_unrotated_plain8_memory_preset_and_clear_workspaces(tmp
     assert verify_target(out_def)["ok"] is True
 
     # 2) Explicit --rot-in-max 16 with plain8 -> rotated plain8 with SignVector
-    out_rot = tmp_path / "drafter_rot16.fitq"
+    out_rot = tmp_path / "drafter_rot16"
     assert fitq_drafter.main([
         "--model", str(dsrc), "--target", str(tgt), "--out", str(out_rot),
         "--rot-in-max", "16", "--device", "cpu",

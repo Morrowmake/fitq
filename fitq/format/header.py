@@ -65,13 +65,40 @@ FORMAT_VERSION = 1
 FORMAT_VERSION_20 = 2
 
 
-READ_VERSIONS = (FORMAT_VERSION, FORMAT_VERSION_20)
+READ_VERSIONS = (FORMAT_VERSION,)
 
 
 FILE_EXT = ".fitq"
 
 
 SHARD_EXT = ".fitq.shard"
+
+
+from fitq.format.safetensors_v2 import (  # noqa: E402
+    ALIGN_V2,
+    MANIFEST_NAME,
+    PAD_TENSOR_PREFIX,
+    QUANT_METHOD,
+    SAFETENSORS_EXT,
+    SAFETENSORS_INDEX_NAME,
+    SAFETENSORS_SINGLE_NAME,
+    SHARD_ALIGN_V2,
+    SHARD_PAD_TENSOR,
+    TILE_ORDER_V2,
+    build_safetensors_index,
+    build_safetensors_shard_layout,
+    check_safetensors_index,
+    index_name_for_shards,
+    inject_quantization_config,
+    is_pad_tensor_name,
+    plan_safetensors_shards,
+    quantization_config_dict,
+    read_manifest_text,
+    read_safetensors_header,
+    render_config_with_quantization_config,
+    safetensors_part_map_for_entry,
+    safetensors_part_spec,
+)
 
 
 SHARD_GROUP_ORDER = ("native", "core", "experts", "mtp", "vision", "tables")
@@ -118,7 +145,7 @@ WRITE_SNAPSHOTS = ("0.2", "1.0", "2.0-dev")     # meta.snapshot values a writer 
 KNOWN_REQUIRED_FEATURES = frozenset({"fp32_scales", "sharded"})
 
 
-KNOWN_REQUIRED_FEATURES_V2 = frozenset({"sharded"})
+KNOWN_REQUIRED_FEATURES_V2 = frozenset()
 
 
 OPTIONAL_MATRIX_KEYS = ("s_row_dtype",)
@@ -159,20 +186,36 @@ SOURCE_REQUIRED = ("config.json",)
 SOURCE_TOKENIZER_ANY = ("tokenizer.json", "tokenizer.model", "spiece.model", "tekken.json", "tiktoken.model", "vocab.json")
 
 
-def resolve_weights_path(path) -> Path:
-    """Resolve a standalone ``.fitq`` file or a FITQ model folder holding a single ``*.fitq`` file.
+def is_v2_manifest_path(path: Path | str) -> bool:
+    """True when ``path`` names a FITQ 2.0 ``fitq_manifest.json`` file."""
+    p = Path(path)
+    return p.name == MANIFEST_NAME or p.suffix == ".json"
 
-    - Non-directory paths are returned as ``Path(path)`` unchanged.
-    - Directories are scanned non-recursively for ``*.fitq`` files:
-      - exactly 1 file -> returns that file (supports ``model.fitq`` and branded names such as
-        ``<Model>-FITQ-<bpw>bpw-<Publisher>.fitq``);
-      - 2 or more files -> raises ``HxFormatError`` (``ValueError``): ambiguous FITQ folder;
+
+def resolve_weights_path(path) -> Path:
+    """Resolve a FITQ 2.0 folder/manifest/shard or a FITQ 1.0 ``.fitq`` file/folder.
+
+    - Directories:
+      - ``fitq_manifest.json`` present (and no ``*.fitq``) -> returns ``p / "fitq_manifest.json"``;
+      - both ``fitq_manifest.json`` and ``*.fitq`` present -> raises ``HxFormatError`` (ambiguous folder);
+      - exactly 1 ``*.fitq`` file -> returns that file (supports ``model.fitq`` and branded names);
+      - 2 or more ``*.fitq`` files -> raises ``HxFormatError`` (ambiguous FITQ folder);
       - 0 files -> returns ``Path(path) / WEIGHTS_NAME`` so callers raise their standard missing-file error.
+    - ``*.safetensors`` files beside ``fitq_manifest.json`` -> returns the sibling ``fitq_manifest.json``.
+    - Other file paths (``.fitq``, ``fitq_manifest.json``) -> returned unchanged.
     """
     p = Path(path)
     if not p.is_dir():
+        if p.suffix == SAFETENSORS_EXT and (p.parent / MANIFEST_NAME).is_file():
+            return p.parent / MANIFEST_NAME
         return p
+    manifest = p / MANIFEST_NAME
     found = sorted(c for c in p.iterdir() if c.is_file() and c.name.endswith(FILE_EXT))
+    if manifest.is_file() and found:
+        names = [MANIFEST_NAME] + [c.name for c in found]
+        raise HxFormatError(f"{p}: ambiguous FITQ folder: mixed v1 and v2 files ({names})")
+    if manifest.is_file():
+        return manifest
     if len(found) == 1:
         return found[0]
     if len(found) >= 2:
@@ -234,10 +277,12 @@ def check_source_files(meta: dict, what: str, folder: Path | None = None) -> Non
         return
     if not isinstance(sf, dict) or not all(
             isinstance(n, str) and re.fullmatch(r"[A-Za-z0-9_.\-]+", n)
-            and n not in (".", "..") and not n.endswith(FILE_EXT) and not n.endswith(SHARD_EXT)
+            and n not in (".", "..", MANIFEST_NAME)
+            and not n.endswith(FILE_EXT) and not n.endswith(SHARD_EXT)
+            and not n.endswith(SAFETENSORS_EXT) and not n.endswith(SAFETENSORS_EXT + ".index.json")
             and isinstance(e, dict) and set(e) == {"bytes", "sha256"} and _int(e["bytes"])
             and isinstance(e["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", e["sha256"]) for n, e in sf.items()):
-        raise HxFormatError(f"{what}: meta.source_files must map plain non-.fitq file names to {{bytes (integer), "
+        raise HxFormatError(f"{what}: meta.source_files must map plain non-weights file names to {{bytes (integer), "
                             f"sha256 (lowercase hex)}}")
     if folder is None:
         return
@@ -305,7 +350,7 @@ KIND_KEYS = {
 
 
 KIND_KEYS_V2 = {
-    "packed": ("code", "effort", "rot_in", "rot_out", "sign_in", "unit"),
+    "packed": ("code", "effort", "rot_in", "rot_out", "sign_in", "tile_order", "unit"),
     "plain8": ("rot_in", "rot_out", "sign_in"),
     "int8row": (),
     "packedrow": ("code", "effort", "unit"),
@@ -945,6 +990,16 @@ def split_rows_to_states(words: np.ndarray, cc, R: int, d: int, name: str) -> to
     return torch.cat(out, 1)
 
 
+def transpose_tile_words_to_input_major(words: np.ndarray, N: int, K: int, W: int) -> np.ndarray:
+    """Transpose packed 16x16 tile words from row-major ``[N/16, K/16, W]`` to FITQ 2.0 input-major ``[K/16, N/16, W]``."""
+    return np.ascontiguousarray(np.asarray(words, dtype=np.uint32).reshape(N // TILE, K // TILE, W).transpose(1, 0, 2))
+
+
+def transpose_tile_words_from_input_major(words: np.ndarray, N: int, K: int, W: int) -> np.ndarray:
+    """Transpose packed 16x16 tile words from FITQ 2.0 input-major ``[K/16, N/16, W]`` back to row-major ``[N/16, K/16, W]``."""
+    return np.ascontiguousarray(np.asarray(words, dtype=np.uint32).reshape(K // TILE, N // TILE, W).transpose(1, 0, 2))
+
+
 def untile(vals: torch.Tensor) -> torch.Tensor:
     """[N/16, K/16, nsteps, V] (step t, slot v = tile position 16 * row + col with t V + v) -> [N, K]."""
     R, C = vals.shape[:2]
@@ -1121,36 +1176,50 @@ def calc_size(records: list, header_len: int) -> int:
 
 
 def expected_size(path_or_header) -> int:
-    """File size of the entry ``.fitq`` file from the format rules. A path: its stored header (and stored H);
-    a header dict: H of its canonical JSON text. Uses the tensors' kinds and shapes only, never the stored offsets.
-    For sharded 2.0-dev files (``meta.shards`` present), the entry ``.fitq`` file holds only ``16 + H`` bytes."""
+    """File size of the entry file from the format rules.
+
+    - FITQ 1.0 (``.fitq``): ``16 + H + payload_end`` computed from kinds/shapes only.
+    - FITQ 2.0 (``fitq_manifest.json``): exact canonical ASCII JSON byte length of the manifest.
+    """
     if isinstance(path_or_header, dict):
         hdr = path_or_header
+        ver = int(hdr.get("version", FORMAT_VERSION))
+        if ver >= FORMAT_VERSION_20:
+            return len(canonical_json(hdr).encode("ascii"))
         H = _padded_header_len(len(canonical_json(hdr).encode()))
     else:
         H, hdr = header(path_or_header)
-    if isinstance((hdr.get("meta") or {}).get("shards"), list):
-        return PREFIX_BYTES + H
-    ver = int(hdr.get("version", FORMAT_VERSION))
+        ver = int(hdr.get("version", FORMAT_VERSION))
+        if ver >= FORMAT_VERSION_20:
+            return len(canonical_json(hdr).encode("ascii"))
     snap = str((hdr.get("meta") or {}).get("snapshot", "0.1"))
     return PREFIX_BYTES + H + _payload_end({n: part_sizes(e, version=ver, snapshot=snap) for n, e in hdr["tensors"].items()})
 
 
 def expected_shard_sizes(path_or_header) -> list[int]:
-    """Per-shard payload byte sizes from the format rules (kinds/shapes + ``shard`` assignments, never stored offsets)."""
+    """Per-shard safetensors file byte sizes from the format rules (kinds/shapes + ``shard`` assignments)."""
     hdr = path_or_header if isinstance(path_or_header, dict) else header(path_or_header)[1]
     shards = (hdr.get("meta") or {}).get("shards")
     if not isinstance(shards, list) or not shards:
         return []
     ver = int(hdr.get("version", FORMAT_VERSION))
-    snap = str((hdr.get("meta") or {}).get("snapshot", "0.1"))
-    per_shard: list[dict[str, dict[str, int]]] = [{} for _ in range(len(shards))]
-    for n, e in hdr["tensors"].items():
+    snap = str((hdr.get("meta") or {}).get("snapshot", "2.0-dev"))
+    if ver < FORMAT_VERSION_20:
+        return []
+    per_shard_items: list[list[tuple[str, str, str, str, list[int], int, bool]]] = [[] for _ in range(len(shards))]
+    for n in sorted(hdr["tensors"]):
+        e = hdr["tensors"][n]
         si = e.get("shard")
         if not _int(si) or si < 0 or si >= len(shards):
             raise HxFormatError(f"tensor {n!r}: invalid shard index {si!r} for {len(shards)} shard(s)")
-        per_shard[si][n] = part_sizes(e, version=ver, snapshot=snap)
-    return [_payload_end(s) for s in per_shard]
+        ps = part_sizes(e, version=ver, snapshot=snap)
+        for pn in sorted(ps):
+            st_name, st_dt, st_sh, st_nb, force_a = safetensors_part_spec(n, e, pn, snapshot=snap)
+            per_shard_items[si].append((n, pn, st_name, st_dt, st_sh, st_nb, force_a))
+    return [
+        int(build_safetensors_shard_layout(items, snapshot=snap, manifest_name=MANIFEST_NAME)["total_bytes"])
+        for items in per_shard_items
+    ]
 
 
 def classify_shard_group(name: str, entry: dict) -> str:
@@ -1184,28 +1253,19 @@ def check_shards_meta(
     required_features: list[str] | None = None,
     version: int | None = None,
 ) -> list[dict]:
-    """Validate sharded container metadata (``meta.shards`` + per-tensor ``shard`` indices) and enforce strict signaling."""
+    """Validate FITQ 2.0 safetensors shard metadata (``meta.shards`` + per-tensor ``shard`` indices)."""
     snap = meta.get("snapshot", "0.1")
     ver = int(version) if version is not None else container_version_for_snapshot(snap)
-    is_v2_or_dev = (ver >= FORMAT_VERSION_20) or (snap == "2.0-dev")
-    rf = (
-        list(required_features)
-        if required_features is not None
-        else (check_required_features(meta, what, version=ver) if is_v2_or_dev else [])
-    )
-    has_feat = "sharded" in rf
-    has_shards = "shards" in meta
-    if not has_feat and not has_shards:
+    if ver < FORMAT_VERSION_20:
+        has_shards = "shards" in meta
         bad_t = sorted(n for n, e in tensors.items() if isinstance(e, dict) and "shard" in e)
-        if bad_t:
-            raise HxFormatError(f"{what}: tensor(s) {bad_t[:3]} declare 'shard' without 'sharded' in meta.required_features")
+        if has_shards or bad_t:
+            raise HxFormatError(f"{what}: sharded storage requires container version >= 2 (got version {ver}, snapshot {snap!r})")
         return []
-    if not is_v2_or_dev:
-        raise HxFormatError(f"{what}: sharded storage requires container version >= 2 (got version {ver}, snapshot {snap!r})")
-    if not has_feat:
-        raise HxFormatError(f"{what}: meta.shards requires 'sharded' in meta.required_features")
-    if not has_shards:
-        raise HxFormatError(f"{what}: 'sharded' in meta.required_features requires meta.shards")
+    if required_features is None:
+        check_required_features(meta, what, version=ver)
+    if "shards" not in meta:
+        raise HxFormatError(f"{what}: FITQ 2.0 manifest requires non-empty meta.shards")
     shards = meta["shards"]
     if not isinstance(shards, list) or not shards:
         raise HxFormatError(f"{what}: meta.shards must be a non-empty list")
@@ -1214,27 +1274,38 @@ def check_shards_meta(
     for idx, s in enumerate(shards):
         if not isinstance(s, dict):
             raise HxFormatError(f"{what}: meta.shards[{idx}] must be an object")
-        extra_k = set(s) - {"file", "bytes", "group"}
+        extra_k = set(s) - {"file", "bytes", "data_offset", "sha256", "group"}
         if extra_k:
             raise HxFormatError(f"{what}: meta.shards[{idx}] has unknown key(s) {sorted(extra_k)}")
         fn = s.get("file")
         nb = s.get("bytes")
+        doff = s.get("data_offset")
+        sha = s.get("sha256")
         grp = s.get("group")
         if (
             not isinstance(fn, str)
             or not re.fullmatch(r"[A-Za-z0-9_.\-]+", fn)
             or fn in (".", "..")
-            or not fn.endswith(SHARD_EXT)
-            or fn.endswith(FILE_EXT)
+            or not fn.endswith(SAFETENSORS_EXT)
         ):
             raise HxFormatError(
-                f"{what}: meta.shards[{idx}].file {fn!r} must be a plain filename ending in {SHARD_EXT!r}"
+                f"{what}: meta.shards[{idx}].file {fn!r} must be a plain filename ending in {SAFETENSORS_EXT!r}"
             )
         if fn in seen_files:
             raise HxFormatError(f"{what}: duplicate shard filename {fn!r} in meta.shards")
         seen_files.add(fn)
-        if not _int(nb) or nb <= 0:
-            raise HxFormatError(f"{what}: meta.shards[{idx}].bytes must be a positive int (> 0), got {nb!r}")
+        if not _int(nb) or nb <= 0 or (nb % SHARD_ALIGN_V2) != 0:
+            raise HxFormatError(
+                f"{what}: meta.shards[{idx}].bytes must be a positive multiple of {SHARD_ALIGN_V2}, got {nb!r}"
+            )
+        if not _int(doff) or doff <= 0 or (doff % ALIGN_V2) != 0 or doff >= nb:
+            raise HxFormatError(
+                f"{what}: meta.shards[{idx}].data_offset must be a {ALIGN_V2}-aligned int in (0, bytes), got {doff!r}"
+            )
+        if not isinstance(sha, str) or not _HEX64_RE.match(sha):
+            raise HxFormatError(
+                f"{what}: meta.shards[{idx}].sha256 must be 64 lowercase hex digits, got {sha!r}"
+            )
         if grp is not None and not (isinstance(grp, str) and grp):
             raise HxFormatError(f"{what}: meta.shards[{idx}].group must be a non-empty string when present")
         out.append(s)
@@ -1325,11 +1396,19 @@ def plan_shards(
     return shards_meta, tensor_shard
 
 
-def header(path) -> tuple[int, dict]:
-    """(H, header dict) of a file or FITQ model folder: prefix and header checks only (no payload read)."""
+def read_header_text(path) -> tuple[int, dict, bytes]:
+    """Read header/manifest for either FITQ 1.0 (``.fitq``) or FITQ 2.0 (``fitq_manifest.json``)."""
     p = resolve_weights_path(path)
+    if is_v2_manifest_path(p):
+        return read_manifest_text(p)
     with open(p, "rb") as f:
-        return _read_prefix_header(f, os.fstat(f.fileno()).st_size, str(p))
+        return _read_prefix_header_text(f, os.fstat(f.fileno()).st_size, str(p))
+
+
+def header(path) -> tuple[int, dict]:
+    """(H, header dict) of a file or FITQ model folder: prefix/manifest checks only (no payload read)."""
+    H, hdr, _ = read_header_text(path)
+    return H, hdr
 
 
 # ------------------------------------------------------------------------------------------------ writer
@@ -1650,8 +1729,10 @@ def header10_text(meta: dict, tensors: dict, *, version: int = FORMAT_VERSION) -
         m["weights_sha256"] = hashlib.sha256(canonical_json({"tensor_sha256": m["tensor_sha256"],
                                                              "tensors": tensors}).encode()).hexdigest()
     m["signature"] = "0" * 64
-    text = canonical_json({"format": FORMAT_NAME, "version": ver, "meta": m,
-                           "tensors": tensors}).encode("ascii")
+    top_obj: dict[str, Any] = {"format": FORMAT_NAME, "version": ver, "meta": m, "tensors": tensors}
+    if ver >= FORMAT_VERSION_20:
+        top_obj["tile_order"] = TILE_ORDER_V2
+    text = canonical_json(top_obj).encode("ascii")
     if text.count(SIG_PATTERN) != 1:
         raise HxFormatError(f"v{ver} header: the bytes {SIG_PATTERN.decode()} occur {text.count(SIG_PATTERN)} times in the "
                             f"header text (a meta / record value holds them); the writer refuses (SPEC §4.2.1)")
@@ -1764,9 +1845,7 @@ def stored_signature10(text: bytes) -> tuple[str, str]:
 
 def weights_sha256_of(path) -> str:
     """weights_sha256 of a FITQ file or model folder (v1: stored-byte SPEC §4.2.1; v2+: layout-invariant)."""
-    p = resolve_weights_path(path)
-    with open(p, "rb") as f:
-        _, hdr, text = _read_prefix_header_text(f, os.fstat(f.fileno()).st_size, str(p))
+    _, hdr, text = read_header_text(path)
     return header_weights_sha256(hdr, text)
 
 

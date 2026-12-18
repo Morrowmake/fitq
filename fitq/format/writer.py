@@ -19,6 +19,7 @@ import numpy as np
 from fitq.format import blockfp
 from fitq.format.header import (
     ALIGN,
+    ALIGN_V2,
     BLOCK_KINDS,
     COMMON_KEYS,
     FILE_EXT,
@@ -26,6 +27,10 @@ from fitq.format.header import (
     FORMAT_NAME,
     FORMAT_VERSION,
     FORMAT_VERSION_20,
+    MANIFEST_NAME,
+    SAFETENSORS_EXT,
+    SHARD_ALIGN_V2,
+    TILE_ORDER_V2,
     container_version_for_snapshot,
     KIND_KEYS,
     KINDS_02,
@@ -64,6 +69,7 @@ from fitq.format.header import (
     _pow2,
     _sign_bytes,
     _states_int64,
+    _strip_v2_entry,
     _u32_bytes,
     canonical_json,
     check_and_pack_rings,
@@ -75,15 +81,19 @@ from fitq.format.header import (
     check_partial,
     code_choice,
     header10_text,
+    inject_quantization_config,
     pack_signs,
     part_sizes,
+    plan_safetensors_shards,
     record_choice,
     record_fields,
+    safetensors_part_map_for_entry,
     split_ring_words,
     stored_signature10,
     stored_unit,
     stored_weights_sha256,
     torch,
+    transpose_tile_words_to_input_major,
     words_per_stream,
 )
 from fitq.format.records import (
@@ -269,7 +279,8 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
     if isinstance(rec, PrepackedRecord):
         _check_prepacked_meta(rec, names)
         return rec.name, dict(rec.entry), {p: _part_u8(v) for p, v in rec.parts.items()}
-    if isinstance(rec, PackedTensor):
+    elif isinstance(rec, PackedTensor):
+        from fitq.format.codes import is_code_20
         name = rec.name
         N, K = _check_shape16(name, rec.shape)
         cc, ce = _code_fields(name, rec.code)
@@ -280,6 +291,9 @@ def encode_record(rec, names: Names = NAMES_01) -> tuple[str, dict, dict]:
             e["s_row_dtype"] = "fp32"
         packed_w = (check_and_pack_split_streams(name, rec.states, cc, N, K) if cc.pm.is_split
                     else check_and_pack_streams(name, rec.states, cc.L, cc.kS, cc.V, N, K))
+        if is_code_20(cc.name):
+            packed_w = transpose_tile_words_to_input_major(packed_w, N, K, words_per_stream(cc.V, cc.kS))
+            e["tile_order"] = TILE_ORDER_V2
         parts = {"streams": _u32_bytes(packed_w)}
     elif isinstance(rec, Plain8Tensor):
         name = rec.name
@@ -387,9 +401,11 @@ def pack_packed_matrix_u32(
     names: Names = NAMES_01,
     *,
     tensor_sha256: str | None = None,
+    tile_order: str | None = None,
 ) -> PrepackedRecord:
     """Build a ``PrepackedRecord`` directly from already bit-packed little-endian ``uint32`` ``streams_u32``,
     bypassing intermediate ``int64`` states and CPU ring bit-packing completely (T1.3a)."""
+    from fitq.format.codes import is_code_20
     _check_little_endian()
     N, K = _check_shape16(name, shape)
     cc, ce = _code_fields(name, code)
@@ -410,7 +426,8 @@ def pack_packed_matrix_u32(
     if s_row.dtype == torch.float32:
         e["s_row_dtype"] = "fp32"
     e.update(layer=layer, role=role, rot_in=int(rot_in), rot_out=int(rot_out), sign_in=sign_in)
-    want_stream_bytes = (N // TILE) * (K // TILE) * 4 * words_per_stream(cc.V, cc.kS)
+    W_tile = words_per_stream(cc.V, cc.kS)
+    want_stream_bytes = (N // TILE) * (K // TILE) * 4 * W_tile
     streams_owned = False
     if isinstance(streams_u32, np.ndarray):
         if streams_u32.dtype == np.uint32:
@@ -422,6 +439,13 @@ def pack_packed_matrix_u32(
         s_bytes = _part_u8(streams_u32)
     if s_bytes.nbytes != want_stream_bytes:
         raise HxFormatError(f"{name}: prepacked streams has {s_bytes.nbytes} bytes, expected {want_stream_bytes}")
+    if is_code_20(cc.name):
+        if tile_order is None:
+            s_bytes = _u32_bytes(transpose_tile_words_to_input_major(s_bytes.view("<u4"), N, K, W_tile))
+            streams_owned = True
+        elif tile_order != TILE_ORDER_V2:
+            raise HxFormatError(f"{name}: unsupported FITQ 2.0 tile_order {tile_order!r} (expected {TILE_ORDER_V2!r})")
+        e["tile_order"] = TILE_ORDER_V2
     parts: dict[str, np.ndarray] = {"streams": s_bytes, "s_row": _as_bytes(s_row)}
     if rot_out > 1:
         parts["out_signs"] = pack_signs(out_neg)
@@ -527,20 +551,64 @@ class _WriterPhase(str, Enum):
     ABORTED = "aborted"
 
 
+def _validate_writer_path(path: Path) -> Path:
+    """Accept a ``.fitq`` file (FITQ 1.0) or a model folder / ``fitq_manifest.json`` (FITQ 2.0)."""
+    p = Path(path)
+    if p.suffix == FILE_EXT or p.name == MANIFEST_NAME or p.suffix == "" or p.is_dir():
+        return p
+    raise HxFormatError(
+        f"output {p}: expected a {FILE_EXT} file (FITQ 1.0) or a model directory / {MANIFEST_NAME} (FITQ 2.0)"
+    )
+
+
+def _v2_target_paths(path: Path) -> tuple[Path, Path, str]:
+    """Resolve ``(folder, manifest_path, shard_stem)`` for a FITQ 2.0 safetensors output."""
+    if path.suffix == FILE_EXT:
+        raise HxFormatError(
+            f"output {path}: FITQ 2.0 writes standard safetensors folders "
+            f"(pass a directory or {MANIFEST_NAME}, not {FILE_EXT})"
+        )
+    if path.name == MANIFEST_NAME:
+        return path.parent, path, "model"
+    return path, path / MANIFEST_NAME, "model"
+
+
+def _maybe_inject_v2_config(folder: Path, meta: dict, snap: str) -> None:
+    """Inject tiny ``quantization_config`` into ``folder/config.json`` when present and not hash-locked by caller."""
+    cfg_p = folder / "config.json"
+    if not cfg_p.is_file():
+        return
+    sf = meta.get("source_files")
+    if isinstance(sf, dict) and "config.json" in sf:
+        return
+    try:
+        doc = json.loads(cfg_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    if isinstance(doc, dict) and "quantization_config" not in doc:
+        inject_quantization_config(cfg_p, snapshot=snap, manifest=MANIFEST_NAME)
+
+
+def _file_sha256_streaming(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 class Writer:
     """Incremental writer: add() packs one record and appends its parts to a spool file in `spool_dir` (host memory
-    O(one record)); close(meta) writes the final file (header + parts in the format's order, copied from the spool)
-    and removes the spool. The final file appears under `path` only when complete (written as <path>.partial, then
-    renamed). names: the file's record names (meta.names, SPEC §4.2.3; the 0.1 names by default)."""
+    O(one record)); close(meta) writes the final FITQ 1.0 ``.fitq`` file or FITQ 2.0 safetensors folder
+    (``model*.safetensors`` + ``model.safetensors.index.json`` + ``fitq_manifest.json``) and removes the spool."""
 
     def __init__(self, path, spool_dir, names: Names = NAMES_01, *, shard_bytes: int = 0, split_shard_groups: bool = True):
         _check_little_endian()
-        self.path = Path(path)
-        if self.path.suffix != FILE_EXT:
-            raise HxFormatError(f"output {self.path}: the file extension must be {FILE_EXT}")
+        self.path = _validate_writer_path(Path(path))
         sd = Path(spool_dir)
         sd.mkdir(parents=True, exist_ok=True)
-        self.spool_path = sd / f"{self.path.name}.{os.getpid()}.spool"
+        spool_tag = self.path.name if self.path.name else "fitq"
+        self.spool_path = sd / f"{spool_tag}.{os.getpid()}.spool"
         self._spool = open(self.spool_path, "w+b")
         self._pos = 0
         self._phase = _WriterPhase.ADDING
@@ -584,34 +652,58 @@ class Writer:
         _check_refs(self.entries)
 
     def close(self, meta: dict) -> dict:
-        """Writes the file (or sharded entry + ``*.fitq.shard`` files); returns {'path', 'file_bytes', 'signature'}."""
+        """Writes the FITQ 1.0 ``.fitq`` file or FITQ 2.0 safetensors folder; returns output summary dict."""
         self._require(_WriterPhase.ADDING, "close")
         _close_checks(self.entries, meta, str(self.path), self.names)
         sizes = {n: {p: nb for p, (_, nb) in loc.items()} for n, loc in self.spool.items()}
         self._spool.flush()
-        tmp = self.path.with_name(self.path.name + ".partial")
-        if self.shard_bytes > 0:
-            text, H, total, offs, shard_map, shards_meta, sig = _layout_sharded(
-                self.entries, sizes, self.hashes, meta,
-                shard_bytes=self.shard_bytes, shard_stem=self.path.stem, split_groups=self.split_shard_groups,
+        ver = container_version_for_snapshot(meta.get("snapshot"))
+        if ver >= FORMAT_VERSION_20:
+            folder, manifest_path, stem = _v2_target_paths(self.path)
+            snap = str(meta.get("snapshot", "2.0-dev"))
+            plan = plan_safetensors_shards(
+                self.entries,
+                sizes,
+                shard_bytes=self.shard_bytes,
+                stem=stem,
+                split_groups=self.split_shard_groups,
+                snapshot=snap,
+                manifest_name=MANIFEST_NAME,
             )
+            shards_meta = plan["shards_meta"]
+            shard_layouts = plan["shard_layouts"]
+            shard_map = plan["shard_map"]
+            offs = plan["offs"]
+            check_no_checkpoint_overwrite(folder, shards_meta)
+            folder.mkdir(parents=True, exist_ok=True)
             per_shard: list[list[tuple[int, int, int]]] = [[] for _ in range(len(shards_meta))]
             for n, loc in self.spool.items():
                 si = shard_map[n]
                 for p, (so, nb) in loc.items():
                     per_shard[si].append((offs[n][p], so, nb))
-            check_no_checkpoint_overwrite(self.path, shards_meta)
             shard_tmps: list[tuple[Path, Path]] = []
+            idx_path = folder / plan["index_name"]
+            idx_tmp = folder / (plan["index_name"] + ".partial")
+            man_tmp = folder / (MANIFEST_NAME + ".partial")
             try:
-                for si, sm in enumerate(shards_meta):
-                    sp = self.path.with_name(sm["file"])
-                    stmp = self.path.with_name(sm["file"] + ".partial")
+                for si, (sm, lay) in enumerate(zip(shards_meta, shard_layouts)):
+                    sp = folder / sm["file"]
+                    stmp = folder / (sm["file"] + ".partial")
                     shard_tmps.append((stmp, sp))
+                    sh = hashlib.sha256()
                     with open(stmp, "wb") as sf:
-                        pos = 0
-                        for off, so, nb in sorted(per_shard[si]):
-                            if off > pos:
-                                sf.write(b"\0" * (off - pos))
+                        hdr_pre = lay["header_prefix"]
+                        sf.write(hdr_pre)
+                        sh.update(hdr_pre)
+                        pos = len(hdr_pre)
+                        for abs_off, so, nb in sorted(per_shard[si]):
+                            if abs_off < pos:
+                                raise HxFormatError(f"internal: overlapping part offset {abs_off} < {pos} in {sm['file']}")
+                            if abs_off > pos:
+                                z = b"\0" * (abs_off - pos)
+                                sf.write(z)
+                                sh.update(z)
+                                pos = abs_off
                             self._spool.seek(so)
                             left = nb
                             while left:
@@ -619,41 +711,81 @@ class Writer:
                                 if not chunk:
                                     raise HxFormatError(f"spool {self.spool_path} ended early")
                                 sf.write(chunk)
+                                sh.update(chunk)
                                 left -= len(chunk)
-                            pos = off + nb
+                            pos += nb
+                        if pos < sm["bytes"]:
+                            z = b"\0" * (sm["bytes"] - pos)
+                            sf.write(z)
+                            sh.update(z)
+                            pos = sm["bytes"]
                         sf.flush()
                         os.fsync(sf.fileno())
                     if stmp.stat().st_size != sm["bytes"]:
                         raise HxFormatError(f"{stmp}: wrote {stmp.stat().st_size} bytes, expected {sm['bytes']}")
-                ver = container_version_for_snapshot(meta.get("snapshot"))
-                with open(tmp, "wb") as f:
-                    f.write(FORMAT_MAGIC + ver.to_bytes(4, "little") + H.to_bytes(8, "little"))
-                    f.write(text + b" " * (H - len(text)))
-                    f.flush()
-                    os.fsync(f.fileno())
-                if tmp.stat().st_size != total:
-                    raise HxFormatError(f"{tmp}: wrote {tmp.stat().st_size} bytes, expected {total}")
+                    sm["sha256"] = sh.hexdigest()
+
+                tensors_v2: dict[str, dict] = {}
+                for n in sorted(self.entries):
+                    e = _strip_v2_entry(self.entries[n])
+                    e["shard"] = shard_map[n]
+                    e["parts"] = safetensors_part_map_for_entry(n, e, snapshot=snap)
+                    tensors_v2[n] = e
+                m = dict(meta)
+                m["shards"] = shards_meta
+                m["tensor_sha256"] = {n: self.hashes[n] for n in sorted(self.hashes)}
+                man_bytes = header10_text(m, tensors_v2, version=FORMAT_VERSION_20)
+                sig = json.loads(man_bytes)["meta"]["signature"]
+
+                with open(idx_tmp, "wb") as f_idx:
+                    f_idx.write(plan["index_bytes"])
+                    f_idx.flush()
+                    os.fsync(f_idx.fileno())
+                with open(man_tmp, "wb") as f_man:
+                    f_man.write(man_bytes)
+                    f_man.flush()
+                    os.fsync(f_man.fileno())
             except BaseException:
-                tmp.unlink(missing_ok=True)
+                man_tmp.unlink(missing_ok=True)
+                idx_tmp.unlink(missing_ok=True)
                 for stmp, _ in shard_tmps:
                     stmp.unlink(missing_ok=True)
                 raise
-            check_no_checkpoint_overwrite(self.path, shards_meta)
+
+            check_no_checkpoint_overwrite(folder, shards_meta)
             for stmp, sp in shard_tmps:
                 os.replace(stmp, sp)
-            _fsync_dir(self.path.parent)
-            os.replace(tmp, self.path)
-            _fsync_dir(self.path.parent)
+            os.replace(idx_tmp, idx_path)
+            _fsync_dir(folder)
+            os.replace(man_tmp, manifest_path)
+            _fsync_dir(folder)
+            _maybe_inject_v2_config(folder, meta, snap)
             if not self._spool.closed:
                 self._spool.close()
             if self.spool_path.exists():
                 self.spool_path.unlink()
             self._phase = _WriterPhase.CLOSED
-            total_all = total + sum(s["bytes"] for s in shards_meta)
-            return dict(path=str(self.path), file_bytes=total, total_bytes=total_all, shards=shards_meta, signature=sig)
+            man_len = len(man_bytes)
+            total_all = man_len + sum(int(s["bytes"]) for s in shards_meta)
+            return dict(
+                path=str(manifest_path),
+                file_bytes=man_len,
+                total_bytes=total_all,
+                shards=shards_meta,
+                signature=sig,
+                index_path=str(idx_path),
+            )
+
+        # Frozen FITQ 1.0 / legacy single-file .fitq path (100% byte-identical)
+        if self.path.suffix != FILE_EXT:
+            raise HxFormatError(f"output {self.path}: FITQ 1.0 file extension must be {FILE_EXT}")
+        if self.shard_bytes > 0:
+            raise HxFormatError(
+                f"sharded output requires FITQ 2.x (container version 2; got snapshot {meta.get('snapshot', '0.1')!r})"
+            )
+        tmp = self.path.with_name(self.path.name + ".partial")
         text, H, total, offs, sig = _layout(self.entries, sizes, self.hashes, meta)
         check_no_checkpoint_overwrite(self.path)
-        ver = container_version_for_snapshot(meta.get("snapshot"))
         order = sorted((offs[n][p], so, nb) for n, loc in self.spool.items() for p, (so, nb) in loc.items())
         try:
             with open(tmp, "wb") as f:
@@ -716,9 +848,10 @@ def _fsync_dir(d: Path) -> None:
 
 
 def find_existing_checkpoint_files(out_path: Path | str) -> list[Path]:
-    """Return any existing finished FITQ checkpoint files (entry ``.fitq`` or ``*.fitq.shard``) under ``out_path``.
+    """Return any existing finished FITQ 1.0 or 2.0 checkpoint files under ``out_path``.
 
-    Ignores unfinished ``.partial`` artifacts so legitimate crash-resume into an incomplete output folder succeeds.
+    Detects FITQ 1.0 (``.fitq``, ``*.fitq.shard``) and FITQ 2.0 (``fitq_manifest.json``, ``*.safetensors``,
+    ``*.safetensors.index.json``), while ignoring unfinished ``.partial`` artifacts for legitimate crash-resume.
     """
     p = Path(out_path)
     clashes: list[Path] = []
@@ -729,6 +862,16 @@ def find_existing_checkpoint_files(out_path: Path | str) -> list[Path]:
             seen.add(cand)
             clashes.append(cand)
 
+    def _scan_dir(d: Path) -> None:
+        if not d.is_dir():
+            return
+        for fixed in (d / WEIGHTS_NAME, d / MANIFEST_NAME):
+            if fixed.exists():
+                _add(fixed)
+        for pat in ("*.fitq.shard", "*.safetensors", "*.safetensors.index.json"):
+            for sp in sorted(d.glob(pat)):
+                _add(sp)
+
     if p.suffix == FILE_EXT:
         if p.exists():
             _add(p)
@@ -736,17 +879,19 @@ def find_existing_checkpoint_files(out_path: Path | str) -> list[Path]:
             pat = "*.fitq.shard" if p.name == WEIGHTS_NAME else f"{p.stem}.*.fitq.shard"
             for sp in sorted(p.parent.glob(pat)):
                 _add(sp)
+            if p.name == WEIGHTS_NAME:
+                if (p.parent / MANIFEST_NAME).exists():
+                    _add(p.parent / MANIFEST_NAME)
+                for sp in sorted(p.parent.glob("*.safetensors")):
+                    _add(sp)
+        return clashes
+    if p.name == MANIFEST_NAME:
+        _scan_dir(p.parent)
         return clashes
     if p.exists() and not p.is_dir():
         _add(p)
         return clashes
-    if not p.is_dir():
-        return clashes
-    entry = p / WEIGHTS_NAME
-    if entry.exists():
-        _add(entry)
-    for sp in sorted(p.glob("*.fitq.shard")):
-        _add(sp)
+    _scan_dir(p)
     return clashes
 
 
@@ -754,7 +899,7 @@ def format_checkpoint_overwrite_error(target: Path, clashes: list[Path]) -> str:
     """Actionable error message naming clashing checkpoint files and remedies."""
     names = [c.name for c in clashes]
     shown = ", ".join(names[:6]) + (f", ... (+{len(names) - 6} more)" if len(names) > 6 else "")
-    where = target.parent if target.suffix == FILE_EXT else target
+    where = target.parent if target.suffix in (FILE_EXT, ".json") else target
     return (
         f"{where}: refusing to overwrite existing checkpoint file(s): {shown}. "
         f"Pick a new --out path, or remove/move the existing file(s) before running."
@@ -762,12 +907,13 @@ def format_checkpoint_overwrite_error(target: Path, clashes: list[Path]) -> str:
 
 
 def check_no_checkpoint_overwrite(entry_path: Path, shards_meta: list[dict] | None = None) -> None:
-    """Refuse overwriting any existing checkpoint entry or shard file (including orphan ``*.fitq.shard`` files)."""
+    """Refuse overwriting any existing checkpoint entry, manifest, or shard file."""
     clashes = find_existing_checkpoint_files(entry_path)
     if shards_meta:
         seen = set(clashes)
+        base_dir = entry_path.parent if entry_path.suffix in (FILE_EXT, ".json") else entry_path
         for sm in shards_meta:
-            cand = entry_path.with_name(sm["file"])
+            cand = base_dir / sm["file"]
             if cand.exists() and cand not in seen:
                 seen.add(cand)
                 clashes.append(cand)
@@ -817,10 +963,8 @@ class DirectWriter:
     def __init__(self, path, names: Names = NAMES_01, *, reuse=None, verify_prepacked: bool = True,
                  shard_bytes: int = 0, split_shard_groups: bool = True):
         _check_little_endian()
-        self.path = Path(path)
-        if self.path.suffix != FILE_EXT:
-            raise HxFormatError(f"output {self.path}: the file extension must be {FILE_EXT}")
-        self.tmp = self.path.with_name(self.path.name + ".partial")
+        self.path = _validate_writer_path(Path(path))
+        self.tmp = self.path.with_name(self.path.name + ".partial") if self.path.suffix in (FILE_EXT, ".json") else (self.path / (MANIFEST_NAME + ".partial"))
         self.entries: dict = {}
         self.sizes: dict = {}
         self.hashes: dict = {}
@@ -831,6 +975,12 @@ class DirectWriter:
         self.shard_map: dict[str, int] = {}
         self.shard_tmps: list[Path] = []
         self._shard_fs: list = []
+        self._v2_mode: bool = False
+        self._v2_folder: Path | None = None
+        self._v2_manifest_path: Path | None = None
+        self._v2_plan: dict | None = None
+        self._v2_meta: dict | None = None
+        self._v2_snap: str = "2.0-dev"
         self._phase = _DirectPhase.PLANNING
         self._put: set = set()
         self.names = names
@@ -871,43 +1021,78 @@ class DirectWriter:
             raise HxFormatError(f"tensor {name!r} {'not planned' if name not in self.entries else 'put twice'}")
 
     def begin(self, meta: dict) -> dict:
-        """Lays out the file (or sharded files) and writes prefix + header into <path>.partial."""
+        """Lays out the FITQ 1.0 ``.fitq`` file or FITQ 2.0 safetensors shards and writes header prefixes."""
         self._require(_DirectPhase.PLANNING, "begin")
         _close_checks(self.entries, meta, str(self.path), self.names)
-        if self.shard_bytes > 0:
-            text, H, self.total, self.offs, self.shard_map, self.shards_meta, self.signature = _layout_sharded(
-                self.entries, self.sizes, self.hashes, meta,
-                shard_bytes=self.shard_bytes, shard_stem=self.path.stem, split_groups=self.split_shard_groups,
-            )
-            self.base = 0
-            self.shard_tmps = [self.path.with_name(s["file"] + ".partial") for s in self.shards_meta]
-        else:
-            text, H, self.total, self.offs, self.signature = _layout(self.entries, self.sizes, self.hashes, meta)
-            self.base = PREFIX_BYTES + H
-            self.shards_meta, self.shard_map, self.shard_tmps = [], {}, []
-        check_no_checkpoint_overwrite(self.path, self.shards_meta)
         ver = container_version_for_snapshot(meta.get("snapshot"))
+        if ver >= FORMAT_VERSION_20:
+            folder, manifest_path, stem = _v2_target_paths(self.path)
+            snap = str(meta.get("snapshot", "2.0-dev"))
+            plan = plan_safetensors_shards(
+                self.entries,
+                self.sizes,
+                shard_bytes=self.shard_bytes,
+                stem=stem,
+                split_groups=self.split_shard_groups,
+                snapshot=snap,
+                manifest_name=MANIFEST_NAME,
+            )
+            check_no_checkpoint_overwrite(folder, plan["shards_meta"])
+            folder.mkdir(parents=True, exist_ok=True)
+            self._v2_mode = True
+            self._v2_folder = folder
+            self._v2_manifest_path = manifest_path
+            self._v2_plan = plan
+            self._v2_meta = dict(meta)
+            self._v2_snap = snap
+            self.tmp = folder / (MANIFEST_NAME + ".partial")
+            self.shards_meta = plan["shards_meta"]
+            self.shard_map = plan["shard_map"]
+            self.offs = plan["offs"]
+            self.base = 0
+            self.total = 0
+            self.signature = ""
+            self.shard_tmps = [folder / (s["file"] + ".partial") for s in self.shards_meta]
+            try:
+                self._shard_fs = []
+                for tp, sm, lay in zip(self.shard_tmps, self.shards_meta, plan["shard_layouts"]):
+                    sf = open(tp, "wb")
+                    self._shard_fs.append(sf)
+                    sf.write(lay["header_prefix"])
+                    sf.truncate(sm["bytes"])
+                    sf.flush()
+            except BaseException:
+                for sf in self._shard_fs:
+                    if not sf.closed:
+                        sf.close()
+                self._shard_fs = []
+                raise
+            self._phase = _DirectPhase.WRITING
+            tot_b = sum(int(s["bytes"]) for s in self.shards_meta)
+            return dict(file_bytes=0, total_bytes=tot_b, shards=self.shards_meta, signature=None)
+
+        # Frozen FITQ 1.0 / legacy single-file .fitq path
+        if self.path.suffix != FILE_EXT:
+            raise HxFormatError(f"output {self.path}: FITQ 1.0 file extension must be {FILE_EXT}")
+        if self.shard_bytes > 0:
+            raise HxFormatError(
+                f"sharded output requires FITQ 2.x (container version 2; got snapshot {meta.get('snapshot', '0.1')!r})"
+            )
+        text, H, self.total, self.offs, self.signature = _layout(self.entries, self.sizes, self.hashes, meta)
+        self.base = PREFIX_BYTES + H
+        self.shards_meta, self.shard_map, self.shard_tmps = [], {}, []
+        check_no_checkpoint_overwrite(self.path, self.shards_meta)
         self.header = FORMAT_MAGIC + ver.to_bytes(4, "little") + H.to_bytes(8, "little") + text \
             + b" " * (H - len(text))
         self._f = open(self.tmp, "wb")   # truncates a killed run's .partial
         try:
             self._f.write(self.header)
-            if self.shard_tmps:
-                self._shard_fs = [open(tp, "wb") for tp in self.shard_tmps]
         except BaseException:
             self._f.close()
             self._f = None
-            for sf in self._shard_fs:
-                if not sf.closed:
-                    sf.close()
-            self._shard_fs = []
             raise
         self._phase = _DirectPhase.WRITING
-        res = dict(file_bytes=self.total, signature=self.signature)
-        if self.shards_meta:
-            res["total_bytes"] = self.total + sum(s["bytes"] for s in self.shards_meta)
-            res["shards"] = self.shards_meta
-        return res
+        return dict(file_bytes=self.total, signature=self.signature)
 
     def _dst_for(self, name: str):
         if self.shards_meta:
@@ -968,20 +1153,88 @@ class DirectWriter:
         return name
 
     def finish(self) -> dict:
-        """Every planned record put -> files sized, synced, header re-read and checked, renamed atomically."""
+        """Every planned record put -> files sized, synced, verified, renamed atomically."""
         self._require(_DirectPhase.WRITING, "finish")
         missing = sorted(set(self.entries) - self._put)
         if missing:
             raise HxFormatError(f"{len(missing)} planned tensor(s) never put, e.g. {missing[:3]}")
-        for sf, sm, stmp in zip(self._shard_fs, self.shards_meta, self.shard_tmps):
-            sf.truncate(sm["bytes"])
-            sf.flush()
-            os.fsync(sf.fileno())
-            sf.close()
-            if stmp.stat().st_size != sm["bytes"]:
-                self._phase = _DirectPhase.ABORTED
-                raise HxFormatError(f"{stmp}: {stmp.stat().st_size} bytes, expected {sm['bytes']}")
-        self._shard_fs = []
+        if self._v2_mode:
+            assert self._v2_folder is not None and self._v2_manifest_path is not None
+            assert self._v2_plan is not None and self._v2_meta is not None
+            folder = self._v2_folder
+            manifest_path = self._v2_manifest_path
+            plan = self._v2_plan
+            snap = self._v2_snap
+            for sf, sm, stmp in zip(self._shard_fs, self.shards_meta, self.shard_tmps):
+                sf.truncate(sm["bytes"])
+                sf.flush()
+                os.fsync(sf.fileno())
+                sf.close()
+                if stmp.stat().st_size != sm["bytes"]:
+                    self._phase = _DirectPhase.ABORTED
+                    raise HxFormatError(f"{stmp}: {stmp.stat().st_size} bytes, expected {sm['bytes']}")
+            self._shard_fs = []
+            # Compute whole-shard SHA-256s in parallel across shards
+            if len(self.shard_tmps) > 1:
+                from concurrent.futures import ThreadPoolExecutor
+                nw = min(8, os.cpu_count() or 1, len(self.shard_tmps))
+                with ThreadPoolExecutor(max_workers=nw) as ex:
+                    shard_shas = list(ex.map(_file_sha256_streaming, self.shard_tmps))
+            else:
+                shard_shas = [_file_sha256_streaming(p) for p in self.shard_tmps]
+            for sm, digest in zip(self.shards_meta, shard_shas):
+                sm["sha256"] = digest
+
+            tensors_v2: dict[str, dict] = {}
+            for n in sorted(self.entries):
+                e = _strip_v2_entry(self.entries[n])
+                e["shard"] = self.shard_map[n]
+                e["parts"] = safetensors_part_map_for_entry(n, e, snapshot=snap)
+                tensors_v2[n] = e
+            m = dict(self._v2_meta)
+            m["shards"] = self.shards_meta
+            m["tensor_sha256"] = {n: self.hashes[n] for n in sorted(self.hashes)}
+            man_bytes = header10_text(m, tensors_v2, version=FORMAT_VERSION_20)
+            self.signature = json.loads(man_bytes)["meta"]["signature"]
+            self.total = len(man_bytes)
+
+            idx_path = folder / plan["index_name"]
+            idx_tmp = folder / (plan["index_name"] + ".partial")
+            man_tmp = self.tmp
+            try:
+                with open(idx_tmp, "wb") as f_idx:
+                    f_idx.write(plan["index_bytes"])
+                    f_idx.flush()
+                    os.fsync(f_idx.fileno())
+                with open(man_tmp, "wb") as f_man:
+                    f_man.write(man_bytes)
+                    f_man.flush()
+                    os.fsync(f_man.fileno())
+            except BaseException:
+                idx_tmp.unlink(missing_ok=True)
+                man_tmp.unlink(missing_ok=True)
+                raise
+
+            check_no_checkpoint_overwrite(folder, self.shards_meta)
+            for stmp, sm in zip(self.shard_tmps, self.shards_meta):
+                os.replace(stmp, folder / sm["file"])
+            os.replace(idx_tmp, idx_path)
+            _fsync_dir(folder)
+            os.replace(man_tmp, manifest_path)
+            _fsync_dir(folder)
+            _maybe_inject_v2_config(folder, self._v2_meta, snap)
+            self._phase = _DirectPhase.FINISHED
+            tot_all = self.total + sum(int(s["bytes"]) for s in self.shards_meta)
+            return dict(
+                path=str(manifest_path),
+                file_bytes=self.total,
+                total_bytes=tot_all,
+                shards=self.shards_meta,
+                signature=self.signature,
+                index_path=str(idx_path),
+            )
+
+        # Frozen FITQ 1.0 finish
         self._f.truncate(self.total)   # the alignment gaps and the tail read as zero bytes
         self._f.flush()
         os.fsync(self._f.fileno())
@@ -995,18 +1248,10 @@ class DirectWriter:
                 self._phase = _DirectPhase.ABORTED
                 raise HxFormatError(f"{self.tmp}: header bytes differ from the laid-out header")
         check_no_checkpoint_overwrite(self.path, self.shards_meta)
-        for stmp, sm in zip(self.shard_tmps, self.shards_meta):
-            os.replace(stmp, self.path.with_name(sm["file"]))
-        if self.shards_meta:
-            _fsync_dir(self.path.parent)
         os.replace(self.tmp, self.path)
         _fsync_dir(self.path.parent)
         self._phase = _DirectPhase.FINISHED
-        res = dict(path=str(self.path), file_bytes=self.total, signature=self.signature)
-        if self.shards_meta:
-            res["total_bytes"] = self.total + sum(s["bytes"] for s in self.shards_meta)
-            res["shards"] = self.shards_meta
-        return res
+        return dict(path=str(self.path), file_bytes=self.total, signature=self.signature)
 
     def abort(self):
         """Closes all open handles (idempotent); .partial files stay (never mistaken for the model)."""
@@ -1549,7 +1794,8 @@ class WritePool:
         w = self.w
         if self.names is None or w._phase != _DirectPhase.WRITING:
             raise HxFormatError("WritePool.put() before plan() and the DirectWriter's begin()")
-        w._f.flush()
+        if w._f is not None:
+            w._f.flush()
         for sf in w._shard_fs:
             sf.flush()
         if w.shards_meta:

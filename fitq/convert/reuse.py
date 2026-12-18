@@ -33,7 +33,7 @@ import torch
 
 FORMAT = "fitq-reuse/1"
 PKG = Path(__file__).resolve().parents[1] / "format"
-WRITER_FILES = ("container.py", "header.py", "writer.py", "reader.py", "records.py", "tables.py", "codes.py")   # what encode_record's bytes depend on
+WRITER_FILES = ("container.py", "header.py", "safetensors_v2.py", "writer.py", "reader.py", "records.py", "tables.py", "codes.py")   # what encode_record's bytes depend on
 COPY_CHUNK = 1 << 26
 
 
@@ -97,6 +97,8 @@ class ReuseIndex:
             raise ValueError(f"{self.ref}: signature {hdr['meta']['signature'][:12]}, the index was built on "
                              f"{d['signature'][:12]}")
         from fitq.format.codes import snapshot_of
+        from fitq.format.header import FORMAT_VERSION_20, read_safetensors_header, resolve_weights_path
+        self.ref_path = resolve_weights_path(self.ref)
         self.base = PREFIX_BYTES + H
         self.version = int(hdr.get("version", 1))
         self.snapshot = snapshot_of(hdr["meta"])
@@ -106,31 +108,52 @@ class ReuseIndex:
         self.keys = d["records"]
         self._fd = None
         self._shard_fds: dict[int, int] = {}
+        self._v2_part_locs: dict[str, dict[str, tuple[int, int]]] = {}
+        if self.version >= FORMAT_VERSION_20 and self.shards:
+            st_hdrs, doffs = [], []
+            for sm in self.shards:
+                sp = self.ref_path.parent / sm["file"]
+                with open(sp, "rb") as sf:
+                    doff, shdr, _ = read_safetensors_header(sf, sp.stat().st_size, str(sp))
+                st_hdrs.append(shdr)
+                doffs.append(doff)
+            for tn, ent in self.tensors.items():
+                si = int(ent["shard"])
+                shdr, doff = st_hdrs[si], doffs[si]
+                self._v2_part_locs[tn] = {
+                    pn: (doff + int(shdr[st_nm]["data_offsets"][0]),
+                         int(shdr[st_nm]["data_offsets"][1]) - int(shdr[st_nm]["data_offsets"][0]))
+                    for pn, st_nm in ent["parts"].items()
+                }
         self.hits = self.bytes = 0
 
     def hit(self, name: str, key: str):
         if self.keys.get(name) != key or name not in self.tensors:
             return None
-        from fitq.format.container import hydrate_entry
+        from fitq.format.container import FORMAT_VERSION_20, hydrate_entry
         raw = self.tensors[name]
-        parts = raw["parts"]
         e = hydrate_entry(raw, version=self.version, snapshot=self.snapshot)
+        if self.version >= FORMAT_VERSION_20:
+            locs = self._v2_part_locs[name]
+            return e, {p: nb for p, (_, nb) in locs.items()}, self.sha[name], {p: off for p, (off, _) in locs.items()}
+        parts = raw["parts"]
         return e, {p: nb for p, (_, nb) in parts.items()}, self.sha[name], {p: off for p, (off, _) in parts.items()}
 
     def copy(self, name: str, fd: int, base: int, offs: dict, sha: str) -> None:
+        from fitq.format.container import FORMAT_VERSION_20
         if self.shards is not None:
             si = int(self.tensors[name]["shard"])
             src_fd = self._shard_fds.get(si)
             if src_fd is None:
-                src_fd = os.open(self.ref.with_name(self.shards[si]["file"]), os.O_RDONLY)
+                src_fd = os.open(self.ref_path.parent / self.shards[si]["file"], os.O_RDONLY)
                 self._shard_fds[si] = src_fd
             src_base = 0
         else:
             if self._fd is None:
-                self._fd = os.open(self.ref, os.O_RDONLY)
+                self._fd = os.open(self.ref_path, os.O_RDONLY)
             src_fd = self._fd
             src_base = self.base
-        parts = self.tensors[name]["parts"]
+        parts = self._v2_part_locs[name] if self.version >= FORMAT_VERSION_20 else self.tensors[name]["parts"]
         h = hashlib.sha256()
         for p in sorted(parts):
             src, nb = parts[p]
@@ -186,10 +209,18 @@ def _index_source(args) -> tuple[dict, list]:
         name, e, parts = encode_record(rec, names)
         raw_st = tens.get(name)
         sp = raw_st.get("parts", {}) if isinstance(raw_st, dict) else {}
-        st = hydrate_entry(raw_st, version=hdr_ver, snapshot=snap) if isinstance(raw_st, dict) else {}
-        if name in tens and st == e and {p: nb for p, (_, nb) in sp.items()} == {p: parts[p].nbytes for p in parts} \
-                and sha.get(name) == _parts_sha256(parts):
-            keys[name] = record_key(rec, wv)
+        if name in tens:
+            from fitq.format.container import FORMAT_VERSION_20, part_sizes as _part_sizes
+            st = hydrate_entry(raw_st, version=hdr_ver, snapshot=snap)
+            want_sz = (
+                _part_sizes(raw_st, version=hdr_ver, snapshot=snap)
+                if hdr_ver >= FORMAT_VERSION_20
+                else {p: nb for p, (_, nb) in sp.items()}
+            )
+            if st == e and want_sz == {p: parts[p].nbytes for p in parts} and sha.get(name) == _parts_sha256(parts):
+                keys[name] = record_key(rec, wv)
+            else:
+                missed.append(name)
         else:
             missed.append(name)
     return keys, missed

@@ -330,18 +330,18 @@ def test_out_overwrite_guard_preflight_dry_run_resume_and_writers(tmp_path: Path
     with pytest.raises(fq_quantize.QuantizeError, match="refusing to overwrite"):
         fq_quantize._preflight_checks(p4, a4)
 
-    # Case 6: DirectWriter.begin() refuses BEFORE opening/creating any .partial files (both existing model.fitq & orphan shard)
+    # Case 6: DirectWriter.begin() refuses BEFORE opening/creating any .partial files (both existing manifest & orphan shard)
     rec = ExactTensor(name="model.norm.weight", tensor=torch.ones(16, dtype=torch.bfloat16), role="norms")
     meta_v2 = {"snapshot": "2.0-dev", "partial": None, "names": NAMES_01.as_dict()}
 
     dw_dir = tmp_path / "dw_clash"
     dw_dir.mkdir()
-    (dw_dir / "model.0003-of-0005.fitq.shard").write_bytes(b"old-orphan")
-    dw = DirectWriter(dw_dir / "model.fitq", NAMES_01, shard_bytes=4096)
+    (dw_dir / "model-00003-of-00005.safetensors").write_bytes(b"old-orphan")
+    dw = DirectWriter(dw_dir, NAMES_01, shard_bytes=4096)
     dw.plan(rec)
-    with pytest.raises(HxFormatError, match=r"refusing to overwrite.*model\.0003-of-0005\.fitq\.shard"):
+    with pytest.raises(HxFormatError, match=r"refusing to overwrite.*model-00003-of-00005\.safetensors"):
         dw.begin(meta_v2)
-    assert not (dw_dir / "model.fitq.partial").exists(), "DirectWriter.begin() must refuse before creating .partial"
+    assert not (dw_dir / "fitq_manifest.json.partial").exists(), "DirectWriter.begin() must refuse before creating .partial"
     assert not list(dw_dir.glob("*.partial"))
     dw.abort()
 
@@ -349,13 +349,13 @@ def test_out_overwrite_guard_preflight_dry_run_resume_and_writers(tmp_path: Path
     wr_dir = tmp_path / "wr_clash"
     wr_dir.mkdir()
     orig_bytes = b"do-not-touch"
-    (wr_dir / "model.fitq").write_bytes(orig_bytes)
-    wr = Writer(wr_dir / "model.fitq", tmp_path / "sp_wr", names=NAMES_01)
+    (wr_dir / "fitq_manifest.json").write_bytes(orig_bytes)
+    wr = Writer(wr_dir, tmp_path / "sp_wr", names=NAMES_01)
     wr.add(rec)
-    with pytest.raises(HxFormatError, match=r"refusing to overwrite.*model\.fitq"):
+    with pytest.raises(HxFormatError, match=r"refusing to overwrite.*fitq_manifest\.json"):
         wr.close(meta_v2)
-    assert (wr_dir / "model.fitq").read_bytes() == orig_bytes
-    assert not (wr_dir / "model.fitq.partial").exists()
+    assert (wr_dir / "fitq_manifest.json").read_bytes() == orig_bytes
+    assert not (wr_dir / "fitq_manifest.json.partial").exists()
     wr.abort()
 
 

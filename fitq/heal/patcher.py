@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Zero-byte (+0 B) binary patcher for native FITQ 2.0 FP32 ``s_row`` row scales.
+"""Zero-byte (+0 B) binary patcher for native FITQ 2.0 FP32 ``s_row`` row scales on safetensors shards.
 
-Supports BOTH single-file (``model.fitq``) AND sharded (``model.fitq`` + ``*.fitq.shard``)
-FITQ 2.0-dev (container version 2) checkpoints:
-  - Patches ONLY ``FP32 s_row`` bytes of updated ``packed`` tensors.
-  - Preserves 100% of packed ``streams`` bytes (verified by SHA-256).
-  - Recomputes ``meta.tensor_sha256``, layout-invariant ``meta.weights_sha256``, and ``meta.signature``.
-  - Enforces exact ``+0 B`` total disk delta across the entry file and every shard.
+Supports BOTH single-shard (``model.safetensors``) AND multi-shard (``model-0000k-of-0000n.safetensors``)
+FITQ 2.0-dev checkpoints (``fitq_manifest.json`` + ``model.safetensors.index.json`` + ``*.safetensors``):
+  - Patches ONLY ``FP32 s_row`` bytes of updated ``packed`` tensors directly in-place inside safetensors shards.
+  - Preserves 100% of safetensors headers, 256 B / 16 KiB alignment, and packed ``streams`` bytes (verified by SHA-256).
+  - Recomputes shard ``sha256``, ``meta.tensor_sha256``, layout-invariant ``meta.weights_sha256``, and ``meta.signature``.
+  - Enforces exact ``+0 B`` total disk delta across ``fitq_manifest.json`` and every safetensors shard.
   - Runs full ``fitq.verify.verify_target(..., check_payloads=True)`` BEFORE atomic publish.
   - Supports writing to a new destination directory OR safe atomic in-place patching.
 """
@@ -19,7 +19,6 @@ import mmap
 import os
 from pathlib import Path
 import shutil
-import struct
 import time
 from typing import Any
 
@@ -28,14 +27,16 @@ import torch
 
 from fitq.format.container import resolve_weights_path
 from fitq.format.header import (
-    FORMAT_MAGIC,
     FORMAT_VERSION_20,
     FP32_NORMAL_MIN,
-    PREFIX_BYTES,
-    _padded_header_len,
-    _read_prefix_header_text,
+    MANIFEST_NAME,
+    SAFETENSORS_EXT,
     check_shards_meta,
     header10_text,
+    index_name_for_shards,
+    is_v2_manifest_path,
+    read_manifest_text,
+    read_safetensors_header,
 )
 from fitq.verify import VerifyError, verify_target
 
@@ -84,14 +85,21 @@ def _copy_file_stream(src: Path, dst: Path) -> None:
         fo.flush()
 
 
-def _hash_tensors_for_file(
+def _file_sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 22), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _hash_tensors_for_shard(
     file_path: Path,
-    base_off: int,
-    jobs: list[tuple[str, dict[str, Any], bytes | None]],
+    jobs: list[tuple[str, dict[str, tuple[int, int]], bool, bytes | None]],
     *,
     workers: int = 8,
 ) -> tuple[dict[str, str], dict[str, str]]:
-    """Compute updated ``tensor_sha256`` (for patched tensors) and original ``streams`` SHA-256 (for all packed tensors)."""
+    """Compute updated ``tensor_sha256`` (for patched tensors) and baseline ``streams`` SHA-256 (for all packed)."""
     if not jobs:
         return {}, {}
     updated_tsha: dict[str, str] = {}
@@ -102,30 +110,29 @@ def _hash_tensors_for_file(
 
     with open(file_path, "rb") as f:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
-            def _do_one(job: tuple[str, dict[str, Any], bytes | None]) -> tuple[str, str | None, str | None]:
-                tname, ent, new_srow = job
-                parts = ent["parts"]
+            def _do_one(
+                job: tuple[str, dict[str, tuple[int, int]], bool, bytes | None],
+            ) -> tuple[str, str | None, str | None]:
+                tname, part_locs, is_packed, new_srow = job
                 t_hex: str | None = None
                 s_hex: str | None = None
                 with memoryview(mm) as mv:
                     if new_srow is not None:
                         ht = hashlib.sha256()
-                        for pname in sorted(parts):
+                        for pname in sorted(part_locs):
                             if pname == "s_row":
                                 ht.update(new_srow)
                             else:
-                                p_off, p_nb = int(parts[pname][0]), int(parts[pname][1])
-                                start = base_off + p_off
-                                with mv[start : start + p_nb] as sl:
+                                start, nb = part_locs[pname]
+                                with mv[start : start + nb] as sl:
                                     ht.update(sl)
                         t_hex = ht.hexdigest()
-                    if ent.get("kind") == "packed" and "streams" in parts:
-                        p_off, p_nb = int(parts["streams"][0]), int(parts["streams"][1])
-                        start = base_off + p_off
+                    if is_packed and "streams" in part_locs:
+                        start, nb = part_locs["streams"]
                         hs = hashlib.sha256()
                         step = 1 << 24
-                        for o in range(0, p_nb, step):
-                            with mv[start + o : start + min(p_nb, o + step)] as sl:
+                        for o in range(0, nb, step):
+                            with mv[start + o : start + min(nb, o + step)] as sl:
                                 hs.update(sl)
                         s_hex = hs.hexdigest()
                 return tname, t_hex, s_hex
@@ -147,7 +154,6 @@ def _hash_tensors_for_file(
 
 def _verify_streams_unchanged(
     file_path: Path,
-    base_off: int,
     expected: dict[str, tuple[int, int, str]],
     *,
     workers: int = 8,
@@ -158,13 +164,12 @@ def _verify_streams_unchanged(
     with open(file_path, "rb") as f:
         with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
             def _chk(item: tuple[str, tuple[int, int, str]]) -> str | None:
-                tname, (p_off, p_nb, want_sha) = item
-                start = base_off + p_off
+                tname, (start, nb, want_sha) = item
                 hs = hashlib.sha256()
                 with memoryview(mm) as mv:
                     step = 1 << 24
-                    for o in range(0, p_nb, step):
-                        with mv[start + o : start + min(p_nb, o + step)] as sl:
+                    for o in range(0, nb, step):
+                        with mv[start + o : start + min(nb, o + step)] as sl:
                             hs.update(sl)
                 got = hs.hexdigest()
                 if got != want_sha:
@@ -191,16 +196,16 @@ def patch_fitq2_srow(
     workers: int | None = None,
     corrupt_byte_offset: int | None = None,
 ) -> dict[str, Any]:
-    """Patch ONLY ``FP32 s_row`` bytes in a FITQ 2.0-dev checkpoint (single-file OR sharded) with exact ``+0 B`` delta.
+    """Patch ONLY ``FP32 s_row`` bytes in a FITQ 2.0-dev safetensors checkpoint with exact ``+0 B`` delta.
 
     Args:
-        src_dir: Source FITQ 2.0-dev model folder (or standalone ``.fitq`` file).
+        src_dir: Source FITQ 2.0-dev model folder (or ``fitq_manifest.json``).
         dst_dir: Destination folder (required when ``in_place=False``).
         healed_scales_fp32: Mapping ``{tensor_name: 1D float32 s_row}`` for ``packed`` tensors.
-        in_place: If True, stage patched files into ``.partial`` siblings, verify 100%, then atomically replace.
-        write_sha256: Update ``<model.fitq>.sha256`` sidecar after verified completion.
+        in_place: If True, stage patched files into a ``.partial`` sibling dir, verify 100%, then atomically replace.
+        write_sha256: Update ``fitq_manifest.json.sha256`` sidecar after verified completion.
         workers: Parallel SHA-256 worker threads (default: ``min(8, cpu_count)``).
-        corrupt_byte_offset: TEST HOOK — flip 1 byte at payload offset N (MUST fail verification with ``PatchFitq2Error``).
+        corrupt_byte_offset: TEST HOOK — flip 1 byte at shard 0 data offset N (MUST fail with ``PatchFitq2Error``).
     """
     t0 = time.time()
     src_p = Path(src_dir)
@@ -215,30 +220,64 @@ def patch_fitq2_srow(
         if target_p.resolve() == src_p.resolve():
             raise PatchFitq2Error("dst_dir equals src_dir; pass in_place=True for safe atomic in-place patching")
 
+    src_manifest = resolve_weights_path(src_p)
+    if not src_manifest.is_file():
+        raise PatchFitq2Error(f"{src_manifest}: FITQ manifest not found")
+    if not is_v2_manifest_path(src_manifest):
+        raise PatchFitq2Error(
+            f"{src_manifest}: FITQ 2.0 FP32 s_row patching requires FITQ 2.0 safetensors manifest ({MANIFEST_NAME})"
+        )
+    src_folder = src_manifest.parent
     is_folder = src_p.is_dir()
-    src_fitq = resolve_weights_path(src_p)
-    if not src_fitq.is_file():
-        raise PatchFitq2Error(f"{src_fitq}: FITQ file not found")
 
-    src_entry_size = src_fitq.stat().st_size
-    with open(src_fitq, "rb") as f:
-        src_H, hdr, _hdr_raw = _read_prefix_header_text(f, src_entry_size, str(src_fitq))
+    src_manifest_size = src_manifest.stat().st_size
+    try:
+        src_H, hdr, _hdr_raw = read_manifest_text(src_manifest)
+    except Exception as e:
+        raise PatchFitq2Error(f"{src_manifest}: unreadable FITQ 2.0 manifest: {e}") from None
 
     ver = int(hdr.get("version", 1))
     if ver != FORMAT_VERSION_20:
         raise PatchFitq2Error(
-            f"{src_fitq}: FITQ 2.0 FP32 s_row patching requires container version {FORMAT_VERSION_20}, got v{ver}"
+            f"{src_manifest}: FITQ 2.0 FP32 s_row patching requires container version {FORMAT_VERSION_20}, got v{ver}"
         )
 
     meta = hdr["meta"]
     tensors = hdr["tensors"]
     rf = list(meta.get("required_features") or ())
-    shards_meta = check_shards_meta(meta, tensors, str(src_fitq), required_features=rf, version=ver)
-    is_sharded = bool(shards_meta)
-    src_base = PREFIX_BYTES + src_H
+    shards_meta = check_shards_meta(meta, tensors, str(src_manifest), required_features=rf, version=ver)
+    n_shards = len(shards_meta)
+    is_multi_shard = n_shards > 1
+    idx_name = index_name_for_shards(shards_meta)
     n_workers = max(1, min(8, os.cpu_count() or 4)) if workers is None else max(1, int(workers))
 
-    # Validate every supplied scale tensor before touching disk
+    # Read safetensors headers of all shards to resolve exact absolute file byte offsets of every part
+    shard_st_headers: list[dict[str, Any]] = []
+    shard_data_offsets: list[int] = []
+    for sm in shards_meta:
+        sp = src_folder / sm["file"]
+        if not sp.is_file():
+            raise PatchFitq2Error(f"missing source safetensors shard {sp}")
+        with open(sp, "rb") as sf:
+            doff, st_hdr, _ = read_safetensors_header(sf, sp.stat().st_size, str(sp))
+        shard_st_headers.append(st_hdr)
+        shard_data_offsets.append(doff)
+
+    part_locs_by_tensor: dict[str, dict[str, tuple[int, int]]] = {}
+    for tn, ent in tensors.items():
+        si = int(ent["shard"])
+        st_hdr = shard_st_headers[si]
+        doff = shard_data_offsets[si]
+        locs: dict[str, tuple[int, int]] = {}
+        for pn, st_name in ent["parts"].items():
+            st_ent = st_hdr.get(st_name)
+            if not isinstance(st_ent, dict):
+                raise PatchFitq2Error(f"{tn}.{pn}: safetensors tensor {st_name!r} missing from shard {shards_meta[si]['file']!r}")
+            s0, s1 = int(st_ent["data_offsets"][0]), int(st_ent["data_offsets"][1])
+            locs[pn] = (doff + s0, s1 - s0)
+        part_locs_by_tensor[tn] = locs
+
+    # Validate every supplied FP32 scale tensor before touching disk
     replaced_bytes: dict[str, bytes] = {}
     patches_by_shard: dict[int, list[tuple[str, int, bytes]]] = {}
     for tname, s_f32 in sorted(healed_scales_fp32.items()):
@@ -248,248 +287,170 @@ def patch_fitq2_srow(
         if ent.get("kind") != "packed":
             raise PatchFitq2Error(f"{tname!r}: only 'packed' tensors can be s_row-patched (got {ent.get('kind')!r})")
         raw = export_fp32_scale_bytes(tname, s_f32)
-        s_part = ent.get("parts", {}).get("s_row")
-        if not s_part or len(s_part) != 2:
+        s_loc = part_locs_by_tensor[tname].get("s_row")
+        if s_loc is None:
             raise PatchFitq2Error(f"{tname!r}: missing s_row part metadata")
-        off, nbytes = int(s_part[0]), int(s_part[1])
+        abs_off, nbytes = s_loc
         expected_nb = 4 * int(ent["shape"][0])
         if len(raw) != nbytes or nbytes != expected_nb:
             raise PatchFitq2Error(
-                f"{tname!r}.s_row byte mismatch: got {len(raw)} B, container has {nbytes} B (expected FP32 {expected_nb} B)"
+                f"{tname!r}.s_row byte mismatch: got {len(raw)} B, shard has {nbytes} B (expected FP32 {expected_nb} B)"
             )
-        s_idx = int(ent["shard"]) if is_sharded else -1
+        si = int(ent["shard"])
         replaced_bytes[tname] = raw
-        patches_by_shard.setdefault(s_idx, []).append((tname, off, raw))
+        patches_by_shard.setdefault(si, []).append((tname, abs_off, raw))
 
-    # Build updated meta with fresh tensor_sha256, weights_sha256, signature
-    new_meta = {k: v for k, v in meta.items() if k not in ("signature", "weights_sha256", "sizes", "stats")}
+    # Compute updated tensor_sha256 and baseline packed streams SHA-256 per shard
     new_tsha = dict(meta["tensor_sha256"])
-
-    # Compute updated tensor_sha256 and baseline packed streams SHA-256 grouped by physical file
     src_streams_by_shard: dict[int, dict[str, tuple[int, int, str]]] = {}
-    if is_sharded:
-        for si, sm in enumerate(shards_meta):
-            sp = src_fitq.parent / sm["file"]
-            if not sp.is_file():
-                raise PatchFitq2Error(f"missing source shard file {sp}")
-            jobs = [
-                (tn, ent, replaced_bytes.get(tn))
-                for tn, ent in sorted(tensors.items())
-                if int(ent["shard"]) == si and (tn in replaced_bytes or ent.get("kind") == "packed")
-            ]
-            upd_t, s_sha = _hash_tensors_for_file(sp, 0, jobs, workers=n_workers)
-            new_tsha.update(upd_t)
-            src_streams_by_shard[si] = {
-                tn: (int(tensors[tn]["parts"]["streams"][0]), int(tensors[tn]["parts"]["streams"][1]), digest)
-                for tn, digest in s_sha.items()
-            }
-    else:
+    for si, sm in enumerate(shards_meta):
+        sp = src_folder / sm["file"]
         jobs = [
-            (tn, ent, replaced_bytes.get(tn))
+            (tn, part_locs_by_tensor[tn], ent.get("kind") == "packed", replaced_bytes.get(tn))
             for tn, ent in sorted(tensors.items())
-            if tn in replaced_bytes or ent.get("kind") == "packed"
+            if int(ent["shard"]) == si and (tn in replaced_bytes or ent.get("kind") == "packed")
         ]
-        upd_t, s_sha = _hash_tensors_for_file(src_fitq, src_base, jobs, workers=n_workers)
+        upd_t, s_sha = _hash_tensors_for_shard(sp, jobs, workers=n_workers)
         new_tsha.update(upd_t)
-        src_streams_by_shard[-1] = {
-            tn: (int(tensors[tn]["parts"]["streams"][0]), int(tensors[tn]["parts"]["streams"][1]), digest)
+        src_streams_by_shard[si] = {
+            tn: (part_locs_by_tensor[tn]["streams"][0], part_locs_by_tensor[tn]["streams"][1], digest)
             for tn, digest in s_sha.items()
         }
 
-    new_meta["tensor_sha256"] = new_tsha
-    new_hdr_text = header10_text(new_meta, tensors, version=FORMAT_VERSION_20)
-    new_H = _padded_header_len(len(new_hdr_text))
-    if new_H != src_H:
-        # Canonical hex SHA-256 digests are fixed 64-byte strings, so header length MUST remain identical (+0 B!)
-        raise PatchFitq2Error(f"header length changed during s_row patch ({src_H} -> {new_H} B); expected +0 B")
-    new_hdr_padded = new_hdr_text + b" " * (new_H - len(new_hdr_text))
-    dst_base = PREFIX_BYTES + new_H
-
     # Prepare destination staging area
     if in_place:
-        stage_dir = target_p / f".fitq_heal_patch_{os.getpid()}.partial" if is_folder else target_p.parent / f".{target_p.name}.patch_{os.getpid()}.partial"
+        stage_dir = src_folder / f".fitq_heal_patch_{os.getpid()}.partial"
         if stage_dir.exists():
             shutil.rmtree(stage_dir)
         stage_dir.mkdir(parents=True, exist_ok=True)
-        out_fitq = stage_dir / src_fitq.name
+        out_root = src_folder
     else:
-        if is_folder:
-            if target_p.exists():
-                shutil.rmtree(target_p)
-            target_p.mkdir(parents=True, exist_ok=True)
-            for child in sorted(src_p.iterdir()):
-                if (
-                    child.name.endswith(".fitq")
-                    or child.name.endswith(".fitq.sha256")
-                    or child.name.endswith(".fitq.shard")
-                    or child.name.endswith(".partial")
-                ):
-                    continue
-                if child.is_file():
-                    shutil.copy2(child, target_p / child.name)
-            out_fitq = target_p / src_fitq.name
-        else:
-            target_p.parent.mkdir(parents=True, exist_ok=True)
-            out_fitq = target_p
-        stage_dir = out_fitq.parent
+        if target_p.exists():
+            shutil.rmtree(target_p)
+        target_p.mkdir(parents=True, exist_ok=True)
+        for child in sorted(src_folder.iterdir()):
+            if (
+                child.name == MANIFEST_NAME
+                or child.name == MANIFEST_NAME + ".sha256"
+                or child.name.endswith(SAFETENSORS_EXT)
+                or child.name.endswith(".partial")
+            ):
+                continue
+            if child.is_file():
+                shutil.copy2(child, target_p / child.name)
+        stage_dir = target_p
+        out_root = target_p
+
+    # In in_place mode, link index.json into stage_dir so verify_target validates the staged folder completely
+    src_idx = src_folder / idx_name
+    if in_place and src_idx.is_file():
+        os.link(src_idx, stage_dir / idx_name)
 
     created_temps: list[Path] = []
     try:
-        src_total_bytes = src_entry_size
+        src_total_bytes = src_manifest_size
         dst_total_bytes = 0
-        staged_shards: list[tuple[Path, Path, int]] = []  # (tmp_path, final_path, shard_idx)
+        staged_shards: list[tuple[Path, Path, int]] = []
+        new_shards_meta = [dict(sm) for sm in shards_meta]
 
-        if is_sharded:
-            # Entry file holds ONLY prefix + header (16 + H bytes)
-            tmp_entry = out_fitq.with_name(out_fitq.name + ".partial")
-            created_temps.append(tmp_entry)
-            with open(tmp_entry, "wb") as fo:
-                fo.write(FORMAT_MAGIC + struct.pack("<IQ", FORMAT_VERSION_20, new_H))
-                fo.write(new_hdr_padded)
-                fo.flush()
-                os.fsync(fo.fileno())
-            dst_total_bytes += tmp_entry.stat().st_size
-
-            # Copy & patch each shard into stage_dir (for in-place, unchanged shards can be hardlinked/symlinked for verify)
-            for si, sm in enumerate(shards_meta):
-                src_sp = src_fitq.parent / sm["file"]
-                src_sz = src_sp.stat().st_size
-                src_total_bytes += src_sz
-                dst_sp = stage_dir / sm["file"]
-                shard_patches = patches_by_shard.get(si, [])
-                need_write_shard = bool(shard_patches) or (not in_place) or (corrupt_byte_offset is not None and si == 0)
-                if need_write_shard:
-                    _copy_file_stream(src_sp, dst_sp)
-                    if in_place:
-                        created_temps.append(dst_sp)
-                    if shard_patches or (corrupt_byte_offset is not None and si == 0):
-                        with open(dst_sp, "r+b") as fp:
-                            for _tn, off, raw in shard_patches:
-                                fp.seek(off)
-                                fp.write(raw)
-                            if corrupt_byte_offset is not None and si == 0:
-                                fp.seek(int(corrupt_byte_offset))
-                                b0 = fp.read(1)
-                                if not b0:
-                                    raise PatchFitq2Error(f"corrupt_byte_offset {corrupt_byte_offset} out of range")
-                                fp.seek(int(corrupt_byte_offset))
-                                fp.write(bytes([b0[0] ^ 0xFF]))
-                            fp.flush()
-                            os.fsync(fp.fileno())
-                    got_sz = dst_sp.stat().st_size
-                    if got_sz != src_sz:
-                        raise PatchFitq2Error(f"shard {sm['file']!r} size changed ({src_sz} -> {got_sz} B)")
-                    dst_total_bytes += got_sz
-                    staged_shards.append((dst_sp, (src_fitq.parent if in_place else target_p) / sm["file"], si))
-                else:
-                    # Unmodified shard during in-place patch: link into stage_dir for verify_target
-                    os.link(src_sp, dst_sp)
+        for si, sm in enumerate(shards_meta):
+            src_sp = src_folder / sm["file"]
+            src_sz = src_sp.stat().st_size
+            src_total_bytes += src_sz
+            dst_sp = stage_dir / sm["file"]
+            shard_patches = patches_by_shard.get(si, [])
+            need_write_shard = bool(shard_patches) or (not in_place) or (corrupt_byte_offset is not None and si == 0)
+            if need_write_shard:
+                _copy_file_stream(src_sp, dst_sp)
+                if in_place:
                     created_temps.append(dst_sp)
-                    dst_total_bytes += src_sz
-
-            # Verify staged sharded checkpoint (every tensor SHA-256, header sig, weights_sha256, finite FP32 scales)
-            prev_v = os.environ.get("HXFILE_VERIFIED")
-            os.environ["HXFILE_VERIFIED"] = ""
-            try:
-                receipt = verify_target(
-                    tmp_entry, write_sha256=False, check_payloads=True, require_folder_files=False, workers=n_workers
-                )
-            except VerifyError as e:
-                raise PatchFitq2Error(f"post-patch fitq verify failed: {e}") from e
-            finally:
-                if prev_v is None:
-                    os.environ.pop("HXFILE_VERIFIED", None)
-                else:
-                    os.environ["HXFILE_VERIFIED"] = prev_v
-
-            # Verify 100% of packed streams bytes are bit-identical across every shard
-            for si, sm in enumerate(shards_meta):
-                _verify_streams_unchanged(
-                    stage_dir / sm["file"], 0, src_streams_by_shard.get(si, {}), workers=n_workers
-                )
-
-            disk_delta_bytes = int(dst_total_bytes - src_total_bytes)
-            if disk_delta_bytes != 0:
-                raise PatchFitq2Error(f"expected +0 B disk delta, got {disk_delta_bytes:+d} B")
-
-            # Atomic publish
-            if in_place:
-                for tmp_sp, final_sp, _si in staged_shards:
-                    os.replace(tmp_sp, final_sp)
-                os.replace(tmp_entry, src_fitq)
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                final_fitq = src_fitq
-                final_root = src_p
+                if shard_patches or (corrupt_byte_offset is not None and si == 0):
+                    with open(dst_sp, "r+b") as fp:
+                        for _tn, abs_off, raw in shard_patches:
+                            fp.seek(abs_off)
+                            fp.write(raw)
+                        if corrupt_byte_offset is not None and si == 0:
+                            c_pos = shard_data_offsets[0] + int(corrupt_byte_offset)
+                            fp.seek(c_pos)
+                            b0 = fp.read(1)
+                            if not b0:
+                                raise PatchFitq2Error(f"corrupt_byte_offset {corrupt_byte_offset} out of range")
+                            fp.seek(c_pos)
+                            fp.write(bytes([b0[0] ^ 0xFF]))
+                        fp.flush()
+                        os.fsync(fp.fileno())
+                got_sz = dst_sp.stat().st_size
+                if got_sz != src_sz:
+                    raise PatchFitq2Error(f"shard {sm['file']!r} size changed ({src_sz} -> {got_sz} B)")
+                # Recompute whole-shard SHA-256 only for modified shards (NOT when corrupt hook is planted,
+                # so verify catches the planted byte flip against the expected shard/tensor hash!)
+                if shard_patches and corrupt_byte_offset is None:
+                    new_shards_meta[si]["sha256"] = _file_sha256(dst_sp)
+                dst_total_bytes += got_sz
+                staged_shards.append((dst_sp, out_root / sm["file"], si))
             else:
-                os.replace(tmp_entry, out_fitq)
-                final_fitq = out_fitq
-                final_root = target_p
-        else:
-            # Single-file FITQ 2.0-dev
-            tmp_fitq = out_fitq.with_name(out_fitq.name + ".partial")
-            created_temps.append(tmp_fitq)
-            with open(src_fitq, "rb") as fin, open(tmp_fitq, "wb") as fout:
-                fout.write(FORMAT_MAGIC + struct.pack("<IQ", FORMAT_VERSION_20, new_H))
-                fout.write(new_hdr_padded)
-                fin.seek(src_base)
-                while True:
-                    buf = fin.read(_COPY_CHUNK)
-                    if not buf:
-                        break
-                    fout.write(buf)
-                fout.flush()
+                os.link(src_sp, dst_sp)
+                created_temps.append(dst_sp)
+                dst_total_bytes += src_sz
 
-            with open(tmp_fitq, "r+b") as fpatch:
-                for _tn, off, raw in patches_by_shard.get(-1, []):
-                    fpatch.seek(dst_base + off)
-                    fpatch.write(raw)
-                if corrupt_byte_offset is not None:
-                    abs_c = dst_base + int(corrupt_byte_offset)
-                    fpatch.seek(abs_c)
-                    b0 = fpatch.read(1)
-                    if not b0:
-                        raise PatchFitq2Error(f"corrupt_byte_offset {corrupt_byte_offset} out of range")
-                    fpatch.seek(abs_c)
-                    fpatch.write(bytes([b0[0] ^ 0xFF]))
-                fpatch.flush()
-                os.fsync(fpatch.fileno())
+        # Build updated fitq_manifest.json with fresh shard sha256s, tensor_sha256, weights_sha256, signature
+        new_meta = {k: v for k, v in meta.items() if k not in ("signature", "weights_sha256", "sizes", "stats")}
+        new_meta["shards"] = new_shards_meta
+        new_meta["tensor_sha256"] = new_tsha
+        new_man_bytes = header10_text(new_meta, tensors, version=FORMAT_VERSION_20)
+        if len(new_man_bytes) != src_H:
+            raise PatchFitq2Error(
+                f"manifest length changed during s_row patch ({src_H} -> {len(new_man_bytes)} B); expected +0 B"
+            )
 
-            dst_total_bytes = tmp_fitq.stat().st_size
-            disk_delta_bytes = int(dst_total_bytes - src_total_bytes)
-            if disk_delta_bytes != 0:
-                raise PatchFitq2Error(
-                    f"expected +0 B disk delta, got {disk_delta_bytes:+d} B (src={src_total_bytes}, dst={dst_total_bytes})"
-                )
+        staged_manifest = stage_dir / MANIFEST_NAME
+        tmp_manifest = stage_dir / (MANIFEST_NAME + ".partial")
+        created_temps.append(tmp_manifest)
+        with open(tmp_manifest, "wb") as fo:
+            fo.write(new_man_bytes)
+            fo.flush()
+            os.fsync(fo.fileno())
+        os.replace(tmp_manifest, staged_manifest)
+        created_temps.append(staged_manifest)
+        dst_total_bytes += staged_manifest.stat().st_size
 
-            prev_v = os.environ.get("HXFILE_VERIFIED")
-            os.environ["HXFILE_VERIFIED"] = ""
-            try:
-                receipt = verify_target(
-                    tmp_fitq, write_sha256=False, check_payloads=True, require_folder_files=False, workers=n_workers
-                )
-            except VerifyError as e:
-                raise PatchFitq2Error(f"post-patch fitq verify failed: {e}") from e
-            finally:
-                if prev_v is None:
-                    os.environ.pop("HXFILE_VERIFIED", None)
-                else:
-                    os.environ["HXFILE_VERIFIED"] = prev_v
-
-            _verify_streams_unchanged(tmp_fitq, dst_base, src_streams_by_shard.get(-1, {}), workers=n_workers)
-
-            if in_place:
-                os.replace(tmp_fitq, src_fitq)
-                shutil.rmtree(stage_dir, ignore_errors=True)
-                final_fitq = src_fitq
-                final_root = src_p
+        # Full end-to-end verification BEFORE atomic publish!
+        prev_v = os.environ.get("HXFILE_VERIFIED")
+        os.environ["HXFILE_VERIFIED"] = ""
+        try:
+            receipt = verify_target(
+                staged_manifest, write_sha256=False, check_payloads=True, require_folder_files=False, workers=n_workers
+            )
+        except VerifyError as e:
+            raise PatchFitq2Error(f"post-patch fitq verify failed: {e}") from e
+        finally:
+            if prev_v is None:
+                os.environ.pop("HXFILE_VERIFIED", None)
             else:
-                os.replace(tmp_fitq, out_fitq)
-                final_fitq = out_fitq
-                final_root = target_p
+                os.environ["HXFILE_VERIFIED"] = prev_v
 
-        # Final folder verification & sha256 sidecar update
+        # Verify 100% of packed streams bytes are bit-identical across every shard
+        for si, sm in enumerate(shards_meta):
+            _verify_streams_unchanged(stage_dir / sm["file"], src_streams_by_shard.get(si, {}), workers=n_workers)
+
+        disk_delta_bytes = int(dst_total_bytes - src_total_bytes)
+        if disk_delta_bytes != 0:
+            raise PatchFitq2Error(f"expected +0 B disk delta, got {disk_delta_bytes:+d} B")
+
+        # Atomic publish
         if in_place:
-            stale_sidecar = final_fitq.with_name(final_fitq.name + ".sha256")
+            for tmp_sp, final_sp, _si in staged_shards:
+                os.replace(tmp_sp, final_sp)
+            os.replace(staged_manifest, src_manifest)
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            final_manifest = src_manifest
+            final_root = src_p
+        else:
+            final_manifest = staged_manifest
+            final_root = target_p
+
+        if in_place:
+            stale_sidecar = final_manifest.with_name(final_manifest.name + ".sha256")
             if stale_sidecar.is_file():
                 stale_sidecar.unlink()
         if is_folder:
@@ -498,15 +459,15 @@ def patch_fitq2_srow(
             )
         elif write_sha256:
             verify_target(
-                final_fitq, write_sha256=True, check_payloads=False, require_folder_files=False, workers=n_workers
+                final_manifest, write_sha256=True, check_payloads=False, require_folder_files=False, workers=n_workers
             )
 
         n_streams_ok = sum(len(d) for d in src_streams_by_shard.values())
         return {
             "ok": True,
             "container_version": FORMAT_VERSION_20,
-            "sharded": is_sharded,
-            "n_shards": len(shards_meta) if is_sharded else 0,
+            "sharded": is_multi_shard,
+            "n_shards": n_shards,
             "src_bytes": src_total_bytes,
             "dst_bytes": dst_total_bytes,
             "disk_delta_bytes": disk_delta_bytes,
@@ -518,12 +479,14 @@ def patch_fitq2_srow(
             "elapsed_s": round(time.time() - t0, 2),
         }
     except BaseException:
-        for tp in created_temps:
-            try:
-                if tp.exists():
-                    tp.unlink()
-            except OSError:
-                pass
-        if in_place and stage_dir.exists():
-            shutil.rmtree(stage_dir, ignore_errors=True)
+        if in_place:
+            if stage_dir.exists():
+                shutil.rmtree(stage_dir, ignore_errors=True)
+        else:
+            for tp in created_temps:
+                try:
+                    if tp.exists():
+                        tp.unlink()
+                except OSError:
+                    pass
         raise

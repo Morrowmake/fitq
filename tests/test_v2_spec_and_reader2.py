@@ -87,19 +87,20 @@ def _det_states(code_name: str, ring_vals: int, tag: str = "t") -> torch.Tensor:
     return rings_to_states(torch.from_numpy(arr.astype(np.int64)), cc.L, cc.kS, ns)
 
 
-def _rewrite_v2_file(
-    src_path: Path,
-    dst_path: Path,
+def _rewrite_v2_manifest(
+    src_dir: Path,
+    dst_dir: Path,
     mutate_hdr,
     *,
     recompute_wsha: bool = True,
     recompute_sig: bool = True,
-) -> None:
-    """Copy a single-file v2 .fitq while mutating header dict and optionally recomputing v2 weights_sha256 / signature."""
-    raw = src_path.read_bytes()
-    H = int.from_bytes(raw[8:16], "little")
-    payload = raw[PREFIX_BYTES + H :]
-    hdr = json.loads(raw[PREFIX_BYTES : PREFIX_BYTES + H].rstrip(b" ").decode("utf-8"))
+) -> Path:
+    """Clone a FITQ 2.0 safetensors directory while mutating fitq_manifest.json and optionally recomputing v2 weights_sha256 / signature."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    for child in src_dir.iterdir():
+        if child.is_file():
+            (dst_dir / child.name).write_bytes(child.read_bytes())
+    hdr = json.loads((dst_dir / "fitq_manifest.json").read_text(encoding="utf-8"))
     mutate_hdr(hdr)
     meta = dict(hdr["meta"])
     tensors = hdr["tensors"]
@@ -110,24 +111,23 @@ def _rewrite_v2_file(
     else:
         if recompute_sig:
             meta["signature"] = "0" * 64
-        text = hx.canonical_json({"format": "FITQ", "version": FORMAT_VERSION_20, "meta": meta, "tensors": tensors}).encode("ascii")
+        text = hx.canonical_json({
+            "format": "FITQ",
+            "version": FORMAT_VERSION_20,
+            "tile_order": hdr.get("tile_order", "input_major"),
+            "meta": meta,
+            "tensors": tensors,
+        }).encode("ascii")
         if recompute_sig:
             sig_pat = b'"signature":"'
             idx = text.index(sig_pat) + len(sig_pat)
             sig = hashlib.sha256(text).hexdigest().encode("ascii")
             text = text[:idx] + sig + text[idx + 64 :]
-    nH = ((PREFIX_BYTES + len(text) + ALIGN - 1) // ALIGN) * ALIGN - PREFIX_BYTES
-    dst_path.write_bytes(
-        FORMAT_MAGIC
-        + FORMAT_VERSION_20.to_bytes(4, "little")
-        + nH.to_bytes(8, "little")
-        + text
-        + b" " * (nH - len(text))
-        + payload
-    )
+    (dst_dir / "fitq_manifest.json").write_bytes(text)
+    return dst_dir
 
 
-def _write_minimal_v2_packed(path: Path, tmp_path: Path, code_name: str = "fq4", *, extra_meta: dict | None = None) -> None:
+def _write_minimal_v2_packed(out_dir: Path, tmp_path: Path, code_name: str = "fq4", *, extra_meta: dict | None = None) -> Path:
     cc = CodeChoice(code_name, snapshot="2.0-dev")
     st = _det_states(code_name, 256, tag="min").reshape(1, 1, 256 // cc.V)
     rec_sig = SignVector(key="L0.in.self_attn.q_proj", neg=torch.tensor([i % 3 == 0 for i in range(16)], dtype=torch.bool), block=16)
@@ -147,10 +147,11 @@ def _write_minimal_v2_packed(path: Path, tmp_path: Path, code_name: str = "fq4",
     meta = {"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128}
     if extra_meta:
         meta.update(extra_meta)
-    w = Writer(path, tmp_path / f"sp_{path.stem}", names=NAMES_01)
+    w = Writer(out_dir, tmp_path / f"sp_{out_dir.name}", names=NAMES_01)
     w.add(rec_sig)
     w.add(rec_pk)
     w.close(meta)
+    return out_dir
 
 
 # ---------------------------------------------------------------------------------------------------- #2.1
@@ -172,17 +173,21 @@ def test_v2_weights_sha256_float_free_normative_vector_and_invariance(tmp_path: 
     }
     tens_single = {
         "L0.in.q": {
-            "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": [0, 4]},
-            "role": "signs", "shape": [16],
+            "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"},
+            "role": "signs", "shape": [16], "shard": 0,
         },
         "model.layers.0.self_attn.q_proj.weight": {
             "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
-            "parts": {"s_row": [64, 64], "streams": [128, 16]}, "role": "attn",
-            "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q", "unit": u_f32,
+            "parts": {
+                "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
+                "streams": "model.layers.0.self_attn.q_proj.weight.streams",
+            },
+            "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+            "tile_order": "input_major", "unit": u_f32, "shard": 0,
         },
     }
     tens_sharded = {
-        k: dict(v, shard=idx, parts={pk: [0, pv[1]] for pk, pv in v["parts"].items()})
+        k: dict(v, shard=idx)
         for idx, (k, v) in enumerate(sorted(tens_single.items()))
     }
     assert logical_weights_sha256(tsha, tens_single) == vec["weights_sha256"]
@@ -212,11 +217,11 @@ def test_v2_weights_sha256_float_free_normative_vector_and_invariance(tmp_path: 
     meta = {"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128}
     d_one, d_sh = tmp_path / "one", tmp_path / "sh"
     d_one.mkdir(); d_sh.mkdir()
-    w1 = Writer(d_one / "model.fitq", tmp_path / "sp1", names=NAMES_01)
+    w1 = Writer(d_one, tmp_path / "sp1", names=NAMES_01)
     for r in (rec_s, rec_p, rec_e):
         w1.add(r)
     w1.close(meta)
-    w2 = Writer(d_sh / "model.fitq", tmp_path / "sp2", names=NAMES_01, shard_bytes=256)
+    w2 = Writer(d_sh, tmp_path / "sp2", names=NAMES_01, shard_bytes=256)
     for r in (rec_s, rec_p, rec_e):
         w2.add(r)
     w2.close(meta)
@@ -227,11 +232,10 @@ def test_v2_weights_sha256_float_free_normative_vector_and_invariance(tmp_path: 
     assert r2_read.FitqFile(str(d_one)).weights_sha256 == wsha_1
     assert r2_read.FitqFile(str(d_sh)).weights_sha256 == wsha_1
 
-    # Planted-fault RED: bad meta.weights_sha256 in header refused by reader, verify, and reader2
-    p_bad_wsha = tmp_path / "bad_wsha.fitq"
-    _rewrite_v2_file(
-        d_one / "model.fitq",
-        p_bad_wsha,
+    # Planted-fault RED: bad meta.weights_sha256 in manifest refused by reader, verify, and reader2
+    p_bad_wsha = _rewrite_v2_manifest(
+        d_one,
+        tmp_path / "bad_wsha",
         lambda h: h["meta"].__setitem__("weights_sha256", "0" * 64),
         recompute_wsha=False,
         recompute_sig=True,
@@ -246,16 +250,13 @@ def test_v2_weights_sha256_float_free_normative_vector_and_invariance(tmp_path: 
 
 # ---------------------------------------------------------------------------------------------------- #2.2 & #2.4
 def test_v2_refuses_fitq10_t_codes_unconditionally_in_reader_verify_and_reader2(tmp_path: Path):
-    """Planted-fault RED: a container v2 file declaring FITQ 1.0 code 't4' MUST be rejected loudly by
+    """Planted-fault RED: a container v2 manifest declaring FITQ 1.0 code 't4' MUST be rejected loudly by
     fitq.format.reader (even with need=set()!), fitq.verify, and independent reader2."""
-    p_good = tmp_path / "good_fq4.fitq"
-    _write_minimal_v2_packed(p_good, tmp_path, code_name="fq4")
+    p_good = _write_minimal_v2_packed(tmp_path / "good_fq4", tmp_path, code_name="fq4")
 
-    p_t4 = tmp_path / "planted_t4_in_v2.fitq"
-    # fq4 and t4 have identical 32-word tile size, so payload bytes & tensor_sha256 remain valid!
-    _rewrite_v2_file(
+    p_t4 = _rewrite_v2_manifest(
         p_good,
-        p_t4,
+        tmp_path / "planted_t4_in_v2",
         lambda h: h["tensors"]["model.language_model.layers.0.self_attn.q_proj.weight"].__setitem__("code", "t4"),
     )
 
@@ -281,9 +282,8 @@ def test_v2_refuses_fitq10_t_codes_unconditionally_in_reader_verify_and_reader2(
 def test_v2_meta_trim_partial_and_a8_block_size_rules(tmp_path: Path):
     """Normative v2 meta rules: meta.trim refused by load/drafter/verify/reader2; missing meta.partial
     and invalid meta.a8_block_size refused across reader, verify, and reader2."""
-    p_trim = tmp_path / "trimmed_v2.fitq"
-    _write_minimal_v2_packed(
-        p_trim,
+    p_trim = _write_minimal_v2_packed(
+        tmp_path / "trimmed_v2",
         tmp_path,
         code_name="fq4",
         extra_meta={
@@ -306,10 +306,8 @@ def test_v2_meta_trim_partial_and_a8_block_size_rules(tmp_path: Path):
     assert r2_read.FitqFile(str(p_trim), allow_trim=True).version == 2
 
     # Missing meta.partial in v2 refused everywhere
-    p_base = tmp_path / "base_v2.fitq"
-    _write_minimal_v2_packed(p_base, tmp_path, code_name="fq4")
-    p_no_partial = tmp_path / "no_partial_v2.fitq"
-    _rewrite_v2_file(p_base, p_no_partial, lambda h: h["meta"].pop("partial", None))
+    p_base = _write_minimal_v2_packed(tmp_path / "base_v2", tmp_path, code_name="fq4")
+    p_no_partial = _rewrite_v2_manifest(p_base, tmp_path / "no_partial_v2", lambda h: h["meta"].pop("partial", None))
     with pytest.raises(HxFormatError, match="partial"):
         fitq_read(p_no_partial)
     with pytest.raises(VerifyError, match="partial"):
@@ -318,8 +316,7 @@ def test_v2_meta_trim_partial_and_a8_block_size_rules(tmp_path: Path):
         r2_read.FitqFile(str(p_no_partial))
 
     # Malformed meta.a8_block_size in v2 refused everywhere
-    p_bad_a8 = tmp_path / "bad_a8_v2.fitq"
-    _rewrite_v2_file(p_base, p_bad_a8, lambda h: h["meta"].__setitem__("a8_block_size", 96))
+    p_bad_a8 = _rewrite_v2_manifest(p_base, tmp_path / "bad_a8_v2", lambda h: h["meta"].__setitem__("a8_block_size", 96))
     with pytest.raises(HxFormatError, match="a8_block_size"):
         fitq_read(p_bad_a8)
     with pytest.raises(VerifyError, match="a8_block_size"):
@@ -330,13 +327,13 @@ def test_v2_meta_trim_partial_and_a8_block_size_rules(tmp_path: Path):
 
 # ---------------------------------------------------------------------------------------------------- #2.3
 def test_vectors_v2_zero_diff_parity_between_fitq_and_independent_reader2():
-    """Verify frozen vectors_v2/ (single.fitq & sharded/) pass reader2 --vectors-v2, fitq verify,
+    """Verify frozen vectors_v2/ (single/ & sharded/) pass reader2 --vectors-v2, fitq verify,
     and decode with 0 differences between fitq.format.reader and independent reader2."""
     v2_dir = REPO_ROOT / "vectors_v2"
-    p_single = v2_dir / "single.fitq"
+    p_single = v2_dir / "single"
     p_sharded = v2_dir / "sharded"
     p_expected = v2_dir / "EXPECTED.json"
-    assert p_single.is_file() and p_sharded.is_dir() and p_expected.is_file()
+    assert p_single.is_dir() and p_sharded.is_dir() and p_expected.is_file()
 
     # 1. Independent reader2 CLI vector verifiers (both 1.0 untouched AND 2.0-dev!)
     assert r2_read.main(["--vectors"]) == 0
@@ -410,37 +407,37 @@ def test_reader2_v2_planted_faults_all_red(tmp_path: Path):
     assert r2_codec.check_ring_pad_bits(np.zeros((1, 1), dtype=np.uint32), 32, ct_0p5) is False
 
     # 2. Unknown required_features (including obsolete 'fp32_scales') refused by reader2
-    p_base = tmp_path / "base.fitq"
-    _write_minimal_v2_packed(p_base, tmp_path, code_name="fq4")
+    p_base = _write_minimal_v2_packed(tmp_path / "base", tmp_path, code_name="fq4")
     for feat in ("fp32_scales", "experimental_xyz"):
-        p_rf = tmp_path / f"rf_{feat}.fitq"
-        _rewrite_v2_file(p_base, p_rf, lambda h, f=feat: h["meta"].__setitem__("required_features", [f]))
+        p_rf = _rewrite_v2_manifest(p_base, tmp_path / f"rf_{feat}", lambda h, f=feat: h["meta"].__setitem__("required_features", [f]))
         with pytest.raises(r2_read.Refused, match="required_features"):
             r2_read.FitqFile(str(p_rf))
 
     # 3. Subnormal & NaN FP32 s_row refused by reader2
     for label, bad_u32 in (("subnormal", 0x00000001), ("zero", 0x00000000), ("nan", 0x7FC00000)):
-        p_s = tmp_path / f"srow_{label}.fitq"
-        raw = bytearray(p_base.read_bytes())
-        H = int.from_bytes(raw[8:16], "little")
-        hdr = json.loads(raw[PREFIX_BYTES : PREFIX_BYTES + H].rstrip(b" ").decode("utf-8"))
+        p_s = tmp_path / f"srow_{label}"
+        p_s.mkdir()
+        for ch in p_base.iterdir():
+            (p_s / ch.name).write_bytes(ch.read_bytes())
+        hdr = json.loads((p_s / "fitq_manifest.json").read_text(encoding="utf-8"))
         tname = "model.language_model.layers.0.self_attn.q_proj.weight"
-        off, _ = hdr["tensors"][tname]["parts"]["s_row"]
-        raw[PREFIX_BYTES + H + off : PREFIX_BYTES + H + off + 4] = struct.pack("<I", bad_u32)
-        # Recompute tensor_sha256, weights_sha256, signature so ONLY the scale value check trips!
-        payload = bytes(raw[PREFIX_BYTES + H :])
+        shard_p = p_s / hdr["meta"]["shards"][0]["file"]
+        with open(shard_p, "rb") as sf:
+            doff, st_hdr, _ = hx.read_safetensors_header(sf, shard_p.stat().st_size, str(shard_p))
+        raw = bytearray(shard_p.read_bytes())
+        s0, _ = st_hdr[hdr["tensors"][tname]["parts"]["s_row"]]["data_offsets"]
+        raw[doff + s0 : doff + s0 + 4] = struct.pack("<I", bad_u32)
+        shard_p.write_bytes(bytes(raw))
+        # Recompute shard sha256, tensor_sha256, weights_sha256, signature so ONLY the scale value check trips!
+        hdr["meta"]["shards"][0]["sha256"] = hashlib.sha256(bytes(raw)).hexdigest()
         th = hashlib.sha256()
         for pn in sorted(hdr["tensors"][tname]["parts"]):
-            po, pnb = hdr["tensors"][tname]["parts"][pn]
-            th.update(payload[po : po + pnb])
+            st_nm = hdr["tensors"][tname]["parts"][pn]
+            p0, p1 = st_hdr[st_nm]["data_offsets"]
+            th.update(raw[doff + p0 : doff + p1])
         hdr["meta"]["tensor_sha256"][tname] = th.hexdigest()
         meta = {k: v for k, v in hdr["meta"].items() if k not in ("signature", "weights_sha256")}
-        text = header10_text(meta, hdr["tensors"], version=FORMAT_VERSION_20)
-        nH = ((PREFIX_BYTES + len(text) + ALIGN - 1) // ALIGN) * ALIGN - PREFIX_BYTES
-        p_s.write_bytes(
-            FORMAT_MAGIC + FORMAT_VERSION_20.to_bytes(4, "little") + nH.to_bytes(8, "little")
-            + text + b" " * (nH - len(text)) + payload
-        )
+        (p_s / "fitq_manifest.json").write_bytes(header10_text(meta, hdr["tensors"], version=FORMAT_VERSION_20))
         with pytest.raises(r2_read.Refused, match="fp32 row scale"):
             r2_read.FitqFile(str(p_s))
 
@@ -456,34 +453,35 @@ def test_reader2_v2_planted_faults_all_red(tmp_path: Path):
         code=cc_1p75.describe(),
         role="table",
     )
-    p_pr = tmp_path / "pr_good.fitq"
+    p_pr = tmp_path / "pr_good"
     w = Writer(p_pr, tmp_path / "sp_pr", names=NAMES_01)
     w.add(rec_pr)
     w.close({"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None})
     assert r2_read.FitqFile(str(p_pr)).version == 2
 
-    raw_pr = bytearray(p_pr.read_bytes())
-    H_pr = int.from_bytes(raw_pr[8:16], "little")
-    hdr_pr = json.loads(raw_pr[PREFIX_BYTES : PREFIX_BYTES + H_pr].rstrip(b" ").decode("utf-8"))
-    off_st, nb_st = hdr_pr["tensors"][rec_pr.name]["parts"]["streams"]
-    # Flip bit 0 of word 5 (row 0 tail coarse pad bit!)
-    word5_pos = PREFIX_BYTES + H_pr + off_st + 5 * 4
+    p_pr_bad = tmp_path / "pr_bad_pad"
+    p_pr_bad.mkdir()
+    for ch in p_pr.iterdir():
+        (p_pr_bad / ch.name).write_bytes(ch.read_bytes())
+    hdr_pr = json.loads((p_pr_bad / "fitq_manifest.json").read_text(encoding="utf-8"))
+    shard_pr = p_pr_bad / hdr_pr["meta"]["shards"][0]["file"]
+    with open(shard_pr, "rb") as sf:
+        doff_pr, st_hdr_pr, _ = hx.read_safetensors_header(sf, shard_pr.stat().st_size, str(shard_pr))
+    raw_pr = bytearray(shard_pr.read_bytes())
+    s0_st, _ = st_hdr_pr[hdr_pr["tensors"][rec_pr.name]["parts"]["streams"]]["data_offsets"]
+    word5_pos = doff_pr + s0_st + 5 * 4
     w5 = struct.unpack("<I", raw_pr[word5_pos : word5_pos + 4])[0] ^ 1
     raw_pr[word5_pos : word5_pos + 4] = struct.pack("<I", w5)
-    payload_pr = bytes(raw_pr[PREFIX_BYTES + H_pr :])
+    shard_pr.write_bytes(bytes(raw_pr))
+    hdr_pr["meta"]["shards"][0]["sha256"] = hashlib.sha256(bytes(raw_pr)).hexdigest()
     th = hashlib.sha256()
     for pn in sorted(hdr_pr["tensors"][rec_pr.name]["parts"]):
-        po, pnb = hdr_pr["tensors"][rec_pr.name]["parts"][pn]
-        th.update(payload_pr[po : po + pnb])
+        st_nm = hdr_pr["tensors"][rec_pr.name]["parts"][pn]
+        p0, p1 = st_hdr_pr[st_nm]["data_offsets"]
+        th.update(raw_pr[doff_pr + p0 : doff_pr + p1])
     hdr_pr["meta"]["tensor_sha256"][rec_pr.name] = th.hexdigest()
     meta_pr = {k: v for k, v in hdr_pr["meta"].items() if k not in ("signature", "weights_sha256")}
-    text_pr = header10_text(meta_pr, hdr_pr["tensors"], version=FORMAT_VERSION_20)
-    nH_pr = ((PREFIX_BYTES + len(text_pr) + ALIGN - 1) // ALIGN) * ALIGN - PREFIX_BYTES
-    p_pr_bad = tmp_path / "pr_bad_pad.fitq"
-    p_pr_bad.write_bytes(
-        FORMAT_MAGIC + FORMAT_VERSION_20.to_bytes(4, "little") + nH_pr.to_bytes(8, "little")
-        + text_pr + b" " * (nH_pr - len(text_pr)) + payload_pr
-    )
+    (p_pr_bad / "fitq_manifest.json").write_bytes(header10_text(meta_pr, hdr_pr["tensors"], version=FORMAT_VERSION_20))
     with pytest.raises(r2_read.Refused, match="pad bits"):
         r2_read.FitqFile(str(p_pr_bad))
     with pytest.raises(HxFormatError, match="pad bits"):
@@ -491,7 +489,7 @@ def test_reader2_v2_planted_faults_all_red(tmp_path: Path):
 
     # 5. Sharded faults in reader2: missing shard, truncated shard, 1-bit flip in shard
     v2_sh = REPO_ROOT / "vectors_v2" / "sharded"
-    shard_files = sorted(p.name for p in v2_sh.iterdir() if p.name.endswith(".fitq.shard"))
+    shard_files = sorted(p.name for p in v2_sh.iterdir() if p.name.endswith(".safetensors"))
     assert shard_files
 
     def _clone_sh(tag: str) -> Path:
@@ -508,12 +506,14 @@ def test_reader2_v2_planted_faults_all_red(tmp_path: Path):
 
     d_trunc = _clone_sh("r2_trunc")
     (d_trunc / shard_files[0]).write_bytes((d_trunc / shard_files[0]).read_bytes()[:-1])
-    with pytest.raises(r2_read.Refused, match="header declares"):
+    with pytest.raises(r2_read.Refused, match="manifest declares"):
         r2_read.FitqFile(str(d_trunc))
 
     d_flip = _clone_sh("r2_flip")
+    hdr_sh = json.loads((d_flip / "fitq_manifest.json").read_text(encoding="utf-8"))
+    doff0 = hdr_sh["meta"]["shards"][0]["data_offset"]
     ba = bytearray((d_flip / shard_files[0]).read_bytes())
-    ba[0] ^= 0x01
+    ba[doff0] ^= 0x01
     (d_flip / shard_files[0]).write_bytes(bytes(ba))
-    with pytest.raises(r2_read.Refused, match="tensor_sha256"):
+    with pytest.raises(r2_read.Refused, match="sha256"):
         r2_read.FitqFile(str(d_flip))

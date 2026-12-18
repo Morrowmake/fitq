@@ -519,17 +519,21 @@ def run_vectors_v2(spec_path: str, golden_path: str | None = None) -> int:
     }
     single_tensors = {
         "L0.in.q": {
-            "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": [0, 4]},
-            "role": "signs", "shape": [16],
+            "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"},
+            "role": "signs", "shape": [16], "shard": 0,
         },
         "model.layers.0.self_attn.q_proj.weight": {
             "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
-            "parts": {"s_row": [64, 64], "streams": [128, 16]}, "role": "attn",
-            "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q", "unit": unit_f32,
+            "parts": {
+                "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
+                "streams": "model.layers.0.self_attn.q_proj.weight.streams",
+            },
+            "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+            "tile_order": "input_major", "unit": unit_f32, "shard": 0,
         },
     }
     sharded_tensors = {
-        k: dict(v, shard=idx, parts={pk: [0, pv[1]] for pk, pv in v["parts"].items()})
+        k: dict(v, shard=idx)
         for idx, (k, v) in enumerate(sorted(single_tensors.items()))
     }
     got_single = logical_weights_sha256_v2(tsha, single_tensors)
@@ -551,9 +555,9 @@ def run_vectors_v2(spec_path: str, golden_path: str | None = None) -> int:
         if rc != 0:
             fails += 1
         base = os.path.dirname(os.path.abspath(golden_path))
-        p_single = os.path.join(base, "single.fitq")
+        p_single = os.path.join(base, "single")
         p_sharded = os.path.join(base, "sharded")
-        if os.path.isfile(p_single) and os.path.isdir(p_sharded):
+        if os.path.isdir(p_single) and os.path.isdir(p_sharded):
             f_s = FitqFile(p_single)
             f_sh = FitqFile(p_sharded)
             if f_s.weights_sha256 != f_sh.weights_sha256:
