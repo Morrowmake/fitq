@@ -115,12 +115,12 @@ CANONICAL_V5_DOMAINS: tuple[str, ...] = (
 )
 
 DEFAULT_V5_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
-    "agentic": 0.21,
-    "code": 0.21,
-    "chat": 0.19,
+    "agentic": 0.22,
+    "code": 0.22,
+    "chat": 0.20,
+    "stem": 0.15,
     "structured": 0.14,
-    "stem": 0.13,
-    "raw_anchor": 0.12,
+    "raw_anchor": 0.07,
 }
 
 DEFAULT_V5_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {

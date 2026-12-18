@@ -539,12 +539,12 @@ def test_default_calib_domain_weights_for_v5_v4_v3() -> None:
 
     v5_cats = {"agentic", "code", "stem", "structured", "chat", "raw_anchor"}
     expected_v5 = {
-        "agentic": 0.21,
-        "code": 0.21,
-        "chat": 0.19,
+        "agentic": 0.22,
+        "code": 0.22,
+        "chat": 0.20,
+        "stem": 0.15,
         "structured": 0.14,
-        "stem": 0.13,
-        "raw_anchor": 0.12,
+        "raw_anchor": 0.07,
     }
     assert DEFAULT_V5_CALIB_DOMAIN_WEIGHTS == expected_v5
     assert math.isclose(sum(expected_v5.values()), 1.0, rel_tol=0.0, abs_tol=1e-12)
