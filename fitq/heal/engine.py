@@ -183,12 +183,13 @@ def plan_vram_config(
     else:
         offload_q = (device.type == "cuda") and (free_b < need_resident_b)
 
-    # Estimate per-layer saved activation bytes per row (only z_bf16 + attn/silu; NO saved BF16 weights!)
+    # Estimate per-layer saved activation bytes per row (attention/GDN states, shared+routed MLP, FP32 norms/softmax)
     if is_moe:
-        act_elems_per_tok = (4 * D) + top_k * (2 * I_moe + I_moe + D) + (4 * D)
+        act_elems_per_tok = (10 * D) + top_k * (2 * I_moe + I_moe + D) + (3 * I_dense)
+        act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 3.0)
     else:
-        act_elems_per_tok = (4 * D) + (2 * I_dense + I_dense + D) + (4 * D)
-    act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 1.25)  # BF16 + 25% overhead
+        act_elems_per_tok = (8 * D) + (2 * I_dense + I_dense + D)
+        act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 1.8)
 
     if offload_q:
         micro_bs = int(cfg.micro_bs) if cfg.micro_bs is not None else 1
@@ -216,8 +217,8 @@ def plan_vram_config(
         else:
             # Compute how many layers fit uncheckpointed with generous safety margin
             per_layer_b = max(1, act_per_layer_per_row * micro_bs)
-            # Reserve 6 GiB for peak backward workspace, vocab chunk, and fragmentation
-            act_budget = max(0, headroom_b - (6 << 30))
+            # Reserve 14 GiB for peak expert BF16 dequant buffer (~1-2 GiB), backward workspace, vocab chunk & fragmentation
+            act_budget = max(0, headroom_b - (14 << 30))
             n_unckpt = min(n_layers, int(act_budget // per_layer_b))
             if n_unckpt >= n_layers:
                 ckpt_every = 0
