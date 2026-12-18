@@ -600,3 +600,47 @@ def test_parallel_fitq_verify_exact_receipt_parity_and_planted_corruption_red(tm
             fq_verify.verify_target(fp, require_folder_files=False, workers=4)
         assert "payload SHA-256 mismatch" in str(exc4.value)
         assert str(exc1.value) == str(exc4.value)
+
+
+def test_raw_v1_staging_exact_parity_and_planted_truncation_red(tmp_path: Path):
+    """Zero-copy raw_v1 staging preserves exact bits across fp32/fp64/bf16/experts and catches truncation RED."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    payload = {
+        "dense": {
+            "mlp.gate_proj": torch.randn(37, dtype=torch.float32),
+            "mlp.up_proj": torch.randn(19, dtype=torch.float64),
+            "self_attn.q_proj": torch.randn(16, 16, dtype=torch.bfloat16),
+        },
+        "dense_triu": {"mlp.gate_proj": 8},
+        "experts": {
+            "Rg": torch.randn(4, 8, dtype=torch.float32),
+            "Ru": torch.randn(4, 8, dtype=torch.float32),
+            "Rd": torch.randn(4, 8, dtype=torch.float32),
+            "Ad": torch.randn(4, 8, dtype=torch.float32),
+            "gsum": torch.randn(4, dtype=torch.float32),
+            "n": torch.tensor([1, 2, 3, 4], dtype=torch.int64),
+            "ntok": 42,
+        },
+    }
+    pt_p = stage / "c0_L000_r0.pt"
+    doc = fq_reduce._write_raw_stage_payload(payload, pt_p)
+    assert doc is not None and doc["format"] == fq_reduce.RAW_STAGE_FORMAT
+    rec, buf = fq_reduce._open_raw_stage_mmap(pt_p, doc)
+    try:
+        for k, v in payload["dense"].items():
+            assert torch.equal(rec["dense"][k], v)
+        for k, v in payload["experts"].items():
+            if torch.is_tensor(v):
+                assert torch.equal(rec["experts"][k], v)
+            else:
+                assert rec["experts"][k] == v
+        assert rec["dense_triu"] == {"mlp.gate_proj": 8}
+    finally:
+        del rec, buf
+
+    # Planted-fault control (RED): 1-byte truncation MUST fail loudly with HoutError!
+    raw = pt_p.read_bytes()
+    pt_p.write_bytes(raw[:-1])
+    with pytest.raises(fq_hout.HoutError, match="size mismatch"):
+        fq_reduce._open_raw_stage_mmap(pt_p, doc)

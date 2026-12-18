@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+from concurrent.futures import Future, ThreadPoolExecutor
 import hashlib
 import json
 import math
@@ -34,6 +35,7 @@ import threading
 import time
 from typing import Any
 
+import numpy as np
 import torch
 
 from fitq.convert.hout_plan import (
@@ -65,6 +67,186 @@ REDUCER_PID_FILE = "reducer.pid"
 RANK0_INIT_FILE = "rank_0_init.json"
 DEFAULT_MAX_INFLIGHT = 2
 VALID_REDUCE_DTYPES = ("fp32", "fp64")
+RAW_STAGE_FORMAT = "raw_v1"
+_RAW_ALIGN_BYTES = 64
+
+_DTYPE_TO_NAME: dict[torch.dtype, str] = {
+    torch.float32: "float32",
+    torch.float64: "float64",
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+    torch.int64: "int64",
+    torch.int32: "int32",
+    torch.uint8: "uint8",
+    torch.bool: "bool",
+}
+_NAME_TO_DTYPE: dict[str, torch.dtype] = {v: k for k, v in _DTYPE_TO_NAME.items()}
+
+
+def _is_json_primitive(val: Any) -> bool:
+    if val is None or isinstance(val, (bool, int, float, str)):
+        return True
+    if isinstance(val, (list, tuple)):
+        return all(_is_json_primitive(x) for x in val)
+    if isinstance(val, dict):
+        return all(isinstance(k, str) and _is_json_primitive(v) for k, v in val.items())
+    return False
+
+
+def _write_raw_stage_payload(payload: dict, dst_path: Path) -> dict | None:
+    """Write ``payload`` tensors into one 64B-aligned raw binary file (zero zipfile/pickle overhead).
+
+    Returns the JSON-serializable ``.ready`` manifest dict, or ``None`` if ``payload`` contains
+    unsupported non-tensor/non-JSON objects (caller falls back to legacy ``atomic_hash_torch_save``).
+    """
+    if not isinstance(payload, dict) or not isinstance(payload.get("dense"), dict):
+        return None
+    tensor_specs: list[tuple[str, str, torch.Tensor]] = []
+    meta_extra: dict[str, Any] = {}
+    experts_meta: dict[str, Any] = {}
+
+    for k, v in payload.items():
+        if k == "dense":
+            for dk, dv in sorted(v.items()):
+                if not isinstance(dk, str) or not torch.is_tensor(dv) or dv.dtype not in _DTYPE_TO_NAME:
+                    return None
+                tensor_specs.append(("dense", dk, dv))
+        elif k == "experts":
+            if not isinstance(v, dict):
+                return None
+            for ek, ev in sorted(v.items()):
+                if not isinstance(ek, str):
+                    return None
+                if torch.is_tensor(ev):
+                    if ev.dtype not in _DTYPE_TO_NAME:
+                        return None
+                    tensor_specs.append(("experts", ek, ev))
+                elif _is_json_primitive(ev):
+                    experts_meta[ek] = ev
+                else:
+                    return None
+        elif _is_json_primitive(v):
+            meta_extra[k] = v
+        else:
+            return None
+
+    dst = Path(dst_path)
+    tmp = dst.with_name(f".{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    entries: list[dict[str, Any]] = []
+    off = 0
+    zero_pad = b"\x00" * _RAW_ALIGN_BYTES
+    try:
+        with open(tmp, "wb") as fh:
+            for section, name, ten in tensor_specs:
+                tc = ten.detach().cpu().contiguous()
+                nbytes = int(tc.numel()) * int(tc.element_size())
+                pad = (-off) & (_RAW_ALIGN_BYTES - 1)
+                if pad:
+                    fh.write(zero_pad[:pad])
+                    off += pad
+                if nbytes > 0:
+                    raw_u8 = tc.reshape(-1).view(torch.uint8)
+                    fh.write(memoryview(raw_u8.numpy()))
+                entries.append({
+                    "section": section,
+                    "name": name,
+                    "dtype": _DTYPE_TO_NAME[tc.dtype],
+                    "shape": list(tc.shape),
+                    "offset": off,
+                    "nbytes": nbytes,
+                })
+                off += nbytes
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+    return {
+        "format": RAW_STAGE_FORMAT,
+        "total_bytes": off,
+        "tensors": entries,
+        "meta": meta_extra,
+        **({"experts_meta": experts_meta, "has_experts": True} if "experts" in payload else {}),
+    }
+
+
+def _open_raw_stage_mmap(pt_path: Path, doc: dict) -> tuple[dict[str, Any], torch.Tensor | None]:
+    """Zero-copy mmap view of a ``raw_v1`` staging file with strict size & bounds verification."""
+    if not pt_path.is_file():
+        raise HoutError(f"{pt_path}: raw staging file missing")
+    want_bytes = doc.get("total_bytes")
+    if not isinstance(want_bytes, int) or want_bytes < 0:
+        raise HoutError(f"{pt_path}: malformed raw staging total_bytes={want_bytes!r}")
+    got_bytes = pt_path.stat().st_size
+    if got_bytes != want_bytes:
+        raise HoutError(f"{pt_path}: raw staging size mismatch ({got_bytes} != expected {want_bytes})")
+    file_u8: torch.Tensor | None = (
+        torch.from_file(str(pt_path), shared=False, size=want_bytes, dtype=torch.uint8)
+        if want_bytes > 0
+        else None
+    )
+    rec: dict[str, Any] = dict(doc.get("meta") or {})
+    rec["dense"] = {}
+    if doc.get("has_experts"):
+        rec["experts"] = dict(doc.get("experts_meta") or {})
+    for ent in doc.get("tensors") or ():
+        sec = ent.get("section")
+        name = ent.get("name")
+        dt = _NAME_TO_DTYPE.get(str(ent.get("dtype")))
+        shape = ent.get("shape")
+        off = ent.get("offset")
+        nb = ent.get("nbytes")
+        if (
+            sec not in ("dense", "experts")
+            or not isinstance(name, str)
+            or dt is None
+            or not isinstance(shape, list)
+            or not isinstance(off, int)
+            or not isinstance(nb, int)
+            or off < 0
+            or nb < 0
+            or off + nb > want_bytes
+        ):
+            raise HoutError(f"{pt_path}: invalid raw staging tensor entry {ent!r}")
+        numel = 1
+        for dim in shape:
+            numel *= int(dim)
+        if numel * int(torch.empty((), dtype=dt).element_size()) != nb:
+            raise HoutError(f"{pt_path}: raw staging tensor {name!r} byte count mismatch")
+        if nb == 0:
+            ten = torch.empty(shape, dtype=dt)
+        else:
+            assert file_u8 is not None
+            ten = file_u8[off : off + nb].view(dt).reshape(shape)
+        if sec == "dense":
+            rec["dense"][name] = ten
+        else:
+            rec.setdefault("experts", {})[name] = ten
+    return rec, file_u8
+
+
+def _clone_record_from_views(rec: dict, *, reduce_dtype: str = "fp32") -> tuple[dict, set[str]]:
+    """Materialize owned accumulator tensors from rank-0 mmap views (promoting to fp64 if requested)."""
+    fp64_orig: set[str] = set()
+    out: dict[str, Any] = {k: v for k, v in rec.items() if k not in ("dense", "experts")}
+    out_dense: dict[str, Any] = {}
+    for k, v in sorted(rec["dense"].items()):
+        if torch.is_tensor(v):
+            if v.dtype == torch.float64:
+                fp64_orig.add(k)
+            if reduce_dtype == "fp64" and v.is_floating_point():
+                out_dense[k] = v.to(dtype=torch.float64, copy=True)
+            else:
+                out_dense[k] = v.clone()
+        else:
+            out_dense[k] = v
+    out["dense"] = out_dense
+    if "experts" in rec:
+        out_exp: dict[str, Any] = {}
+        for k, v in rec["experts"].items():
+            out_exp[k] = v.clone() if torch.is_tensor(v) else v
+        out["experts"] = out_exp
+    return out, fp64_orig
 
 _ACTIVE_REDUCE_SHM_DIRS: set[Path] = set()
 
@@ -369,11 +551,18 @@ class SharedHoutEmitter:
         self.stage_dir.mkdir(parents=True, exist_ok=True)
         pt_path = self.stage_dir / _stage_pt_name(chunk, item, self.rank)
         ready_path = self.stage_dir / _stage_ready_name(chunk, item, self.rank)
-        sha = atomic_hash_torch_save(payload, pt_path, fsync=False)
-        atomic_write_json(
-            ready_path,
-            {"sha256": sha, "chunk": int(chunk), "item": str(item), "rank": int(self.rank)},
-        )
+        raw_doc = _write_raw_stage_payload(payload, pt_path)
+        if raw_doc is not None:
+            raw_doc["chunk"] = int(chunk)
+            raw_doc["item"] = str(item)
+            raw_doc["rank"] = int(self.rank)
+            atomic_write_json(ready_path, raw_doc)
+        else:
+            sha = atomic_hash_torch_save(payload, pt_path, fsync=False)
+            atomic_write_json(
+                ready_path,
+                {"sha256": sha, "chunk": int(chunk), "item": str(item), "rank": int(self.rank)},
+            )
         return pt_path
 
 
@@ -396,18 +585,27 @@ def _sum_dense_inplace(
         raise HoutError(f"shared reduce dense_triu mismatch: {acc_triu!r} vs {rec_triu!r}")
     for k in sorted(acc_dense.keys()):
         v = rec_dense[k]
+        a = acc_dense[k]
         if fp64_orig_keys is not None and torch.is_tensor(v) and v.dtype == torch.float64:
             fp64_orig_keys.add(k)
         if reduce_dtype == "fp64" and torch.is_tensor(v) and v.is_floating_point():
-            acc_dense[k] = acc_dense[k].to(torch.float64) + v.to(torch.float64)
+            if a.dtype != torch.float64:
+                a = a.to(torch.float64)
+                acc_dense[k] = a
+            a.add_(v.to(torch.float64) if v.dtype != torch.float64 else v)
+        elif torch.is_tensor(a) and torch.is_tensor(v) and a.dtype == v.dtype:
+            a.add_(v)
         else:
-            acc_dense[k] = acc_dense[k] + v
+            acc_dense[k] = a + v
     if "experts" in rec:
         if "experts" not in acc:
             raise HoutError("shared reduce: rank has 'experts' stats but accumulator does not")
         ea, eb = acc["experts"], rec["experts"]
         for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
-            ea[k] = ea[k] + eb[k]
+            if torch.is_tensor(ea[k]) and torch.is_tensor(eb[k]) and ea[k].dtype == eb[k].dtype:
+                ea[k].add_(eb[k])
+            else:
+                ea[k] = ea[k] + eb[k]
         ea["ntok"] += eb["ntok"]
 
 
@@ -477,6 +675,8 @@ class SharedHoutReducer:
         self.on_commit = on_commit
         self._stop_ev = threading.Event()
         self.state: dict[str, Any] = {}
+        self._write_pool: ThreadPoolExecutor | None = None
+        self._pending_write: Future[str] | None = None
 
     def stop(self) -> None:
         self._stop_ev.set()
@@ -620,8 +820,8 @@ class SharedHoutReducer:
         _fsync_atomic_json(self.state_path, self.state)
         return self.state
 
-    def _wait_ready_markers(self, chunk: int, item: str) -> list[tuple[Path, Path, str]]:
-        markers: list[tuple[Path, Path, str]] = []
+    def _wait_ready_markers(self, chunk: int, item: str) -> list[tuple[Path, Path, dict]]:
+        markers: list[tuple[Path, Path, dict]] = []
         ready_paths = [self.stage_dir / _stage_ready_name(chunk, item, r) for r in range(self.n_ranks)]
         pt_paths = [self.stage_dir / _stage_pt_name(chunk, item, r) for r in range(self.n_ranks)]
         while True:
@@ -631,53 +831,35 @@ class SharedHoutReducer:
                 all_ok = True
                 for r in range(self.n_ranks):
                     doc = _read_json_safe(ready_paths[r])
-                    if doc is None or not isinstance(doc.get("sha256"), str):
+                    if doc is None or (
+                        doc.get("format") != RAW_STAGE_FORMAT and not isinstance(doc.get("sha256"), str)
+                    ):
                         all_ok = False
                         break
-                    markers.append((pt_paths[r], ready_paths[r], doc["sha256"]))
+                    markers.append((pt_paths[r], ready_paths[r], doc))
                 if all_ok:
                     return markers
             time.sleep(self.poll_sec)
 
-    def reduce_item(self, chunk: int, item: str, out_name: str) -> str:
-        """Reduce all ``N`` rank staging files for ``(chunk, item)`` in strict rank order ``0..N-1``."""
+    def _flush_pending_write(self) -> None:
+        if self._pending_write is not None:
+            fut = self._pending_write
+            self._pending_write = None
+            fut.result()
+
+    def _commit_reduced_item(
+        self,
+        *,
+        acc: dict,
+        chunk: int,
+        item: str,
+        out_name: str,
+        is_last: bool,
+        fp64_orig: set[str],
+        prev_carry_path: Path | None,
+        markers: list[tuple[Path, Path, dict]],
+    ) -> str:
         ck = _commit_key(chunk, item)
-        if ck in self.state["committed"]:
-            return self.state["committed"][ck]
-
-        markers = self._wait_ready_markers(chunk, item)
-        prev_carry_path = (self.carry_dir / _carry_name(chunk - 1, item)) if chunk > 0 else None
-        prev_ck = _commit_key(chunk - 1, item) if chunk > 0 else None
-
-        acc: dict | None = None
-        fp64_orig: set[str] = set(self.state.get("fp64_orig", {}).get(item) or ())
-        if prev_carry_path is not None:
-            assert prev_ck is not None
-            prev_sha = self.state["committed"].get(prev_ck)
-            if not prev_sha:
-                raise HoutError(f"missing committed SHA-256 for prior carry {prev_ck}")
-            acc = _load_verified_torch(prev_carry_path, prev_sha)
-
-        # Strict rank order 0 -> N-1 (O(1) host RAM: load 1 rank at a time, add, free)
-        for pt_p, _rp, sha_r in markers:
-            rec = _load_verified_torch(pt_p, sha_r)
-            if acc is None:
-                if self.reduce_dtype == "fp64":
-                    acc, orig_k = _promote_record_fp64(rec)
-                    fp64_orig.update(orig_k)
-                else:
-                    acc = rec
-            else:
-                _sum_dense_inplace(acc, rec, reduce_dtype=self.reduce_dtype, fp64_orig_keys=fp64_orig)
-            del rec
-
-        assert acc is not None
-        is_last = (chunk == self.n_chunks - 1)
-        if is_last and self.reduce_dtype == "fp64":
-            for k, v in list(acc["dense"].items()):
-                if torch.is_tensor(v) and v.dtype == torch.float64 and k not in fp64_orig:
-                    acc["dense"][k] = v.to(torch.float32)
-
         dst = (self.out_dir / out_name) if is_last else (self.carry_dir / _carry_name(chunk, item))
         sha = atomic_hash_torch_save(acc, dst, fsync=True)
         del acc
@@ -704,6 +886,87 @@ class SharedHoutReducer:
         if self.on_commit is not None:
             self.on_commit(chunk, item, dst, sha)
         return sha
+
+    def reduce_item(self, chunk: int, item: str, out_name: str) -> str:
+        """Reduce all ``N`` rank staging files for ``(chunk, item)`` in strict rank order ``0..N-1``."""
+        ck = _commit_key(chunk, item)
+        if ck in self.state["committed"]:
+            return self.state["committed"][ck]
+
+        markers = self._wait_ready_markers(chunk, item)
+        prev_carry_path = (self.carry_dir / _carry_name(chunk - 1, item)) if chunk > 0 else None
+        prev_ck = _commit_key(chunk - 1, item) if chunk > 0 else None
+
+        if prev_carry_path is not None:
+            # Ensure any in-flight write from prior chunk is committed before reading its carry
+            self._flush_pending_write()
+
+        acc: dict | None = None
+        fp64_orig: set[str] = set(self.state.get("fp64_orig", {}).get(item) or ())
+        if prev_carry_path is not None:
+            assert prev_ck is not None
+            prev_sha = self.state["committed"].get(prev_ck)
+            if not prev_sha:
+                raise HoutError(f"missing committed SHA-256 for prior carry {prev_ck}")
+            acc = _load_verified_torch(prev_carry_path, prev_sha)
+
+        # Strict rank order 0 -> N-1 (O(1) host RAM: zero-copy mmap for raw_v1, verified torch for legacy)
+        for pt_p, _rp, doc_r in markers:
+            if doc_r.get("format") == RAW_STAGE_FORMAT:
+                rec, mmap_buf = _open_raw_stage_mmap(pt_p, doc_r)
+                try:
+                    if acc is None:
+                        acc, orig_k = _clone_record_from_views(rec, reduce_dtype=self.reduce_dtype)
+                        fp64_orig.update(orig_k)
+                    else:
+                        _sum_dense_inplace(acc, rec, reduce_dtype=self.reduce_dtype, fp64_orig_keys=fp64_orig)
+                finally:
+                    del rec
+                    del mmap_buf
+            else:
+                rec = _load_verified_torch(pt_p, str(doc_r["sha256"]))
+                if acc is None:
+                    if self.reduce_dtype == "fp64":
+                        acc, orig_k = _promote_record_fp64(rec)
+                        fp64_orig.update(orig_k)
+                    else:
+                        acc = rec
+                else:
+                    _sum_dense_inplace(acc, rec, reduce_dtype=self.reduce_dtype, fp64_orig_keys=fp64_orig)
+                del rec
+
+        assert acc is not None
+        is_last = (chunk == self.n_chunks - 1)
+        if is_last and self.reduce_dtype == "fp64":
+            for k, v in list(acc["dense"].items()):
+                if torch.is_tensor(v) and v.dtype == torch.float64 and k not in fp64_orig:
+                    acc["dense"][k] = v.to(torch.float32)
+
+        # Overlap final save + SHA-256 + fsync on a bounded 1-slot writer thread when running async
+        if self._write_pool is not None and self.on_commit is None:
+            self._flush_pending_write()
+            self._pending_write = self._write_pool.submit(
+                self._commit_reduced_item,
+                acc=acc,
+                chunk=chunk,
+                item=item,
+                out_name=out_name,
+                is_last=is_last,
+                fp64_orig=set(fp64_orig),
+                prev_carry_path=prev_carry_path,
+                markers=markers,
+            )
+            return ""
+        return self._commit_reduced_item(
+            acc=acc,
+            chunk=chunk,
+            item=item,
+            out_name=out_name,
+            is_last=is_last,
+            fp64_orig=fp64_orig,
+            prev_carry_path=prev_carry_path,
+            markers=markers,
+        )
 
     def _wait_rank_metas(self, timeout_s: float = 3600.0) -> list[dict]:
         paths = [self.work_dir / f"rank_{r}_meta.json" for r in range(self.n_ranks)]
@@ -803,8 +1066,16 @@ class SharedHoutReducer:
 
             sched = self._item_schedule(n_layers, has_mtp)
             all_files = [f"layer{l:03d}.pt" for l in range(n_layers)] + (["mtp.pt"] if has_mtp else [])
-            for chunk, item, out_name in sched:
-                self.reduce_item(chunk, item, out_name)
+            if self.on_commit is None:
+                self._write_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hout-save")
+            try:
+                for chunk, item, out_name in sched:
+                    self.reduce_item(chunk, item, out_name)
+                self._flush_pending_write()
+            finally:
+                if self._write_pool is not None:
+                    self._write_pool.shutdown(wait=True)
+                    self._write_pool = None
 
             man_p = self.finalize_manifest(all_files)
             if not self.keep_work:
