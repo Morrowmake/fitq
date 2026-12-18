@@ -248,7 +248,7 @@ def test_native_tp_a8_block_and_fused_gate_up_halves(tmp_path: Path):
         )
 
     names_dense = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
-    p_v2 = tmp_path / "fused_v2.fitq"
+    p_v2 = tmp_path / "fused_v2"
     recs = [
         SignVector("L0.in.self_attn.o_proj", torch.zeros(512, dtype=torch.bool), 64),
         SignVector("L0.in.mlp.gate_up_proj", torch.zeros(256, dtype=torch.bool), 128),
@@ -265,7 +265,7 @@ def test_native_tp_a8_block_and_fused_gate_up_halves(tmp_path: Path):
     assert rep["native_tp"] == [1, 2, 4]
 
     # 4. Ungated Ergo-like expert pair (.gate_up [512, 256] paired with .down [256, 512]): NOT halved -> TP=4 valid!
-    p_ergo = tmp_path / "ergo_tp_v2.fitq"
+    p_ergo = tmp_path / "ergo_tp_v2"
     names_ergo = Names("layers.", "feed_forward.experts", "tok_embeddings.weight", "output.weight")
     recs_ergo = [
         SignVector("L0.in.feed_forward.experts.gate_up", torch.zeros(256, dtype=torch.bool), 128),
@@ -289,10 +289,10 @@ def test_drafter_and_reader_refuse_partial_and_trim_checkpoints(tmp_path: Path):
     cfg_sha = "a" * 64
     base_recs = [ExactTensor(name="model.layers.0.input_layernorm.weight", tensor=torch.ones(16, dtype=torch.bfloat16), role="norms")]
 
-    p_complete = tmp_path / "complete.fitq"
-    p_partial = tmp_path / "partial.fitq"
-    p_trim = tmp_path / "trimmed.fitq"
-    p_drafter = tmp_path / "drafter.fitq"
+    p_complete = tmp_path / "complete"
+    p_partial = tmp_path / "partial"
+    p_trim = tmp_path / "trimmed"
+    p_drafter = tmp_path / "drafter"
 
     hx.write(
         p_complete, base_recs,
@@ -416,7 +416,7 @@ def test_ergo_ungated_experts_gate_up_and_v2_up_reader_consistency(tmp_path: Pat
 
     # Both canonical .gate_up + .down and Container v2 .up + .down read cleanly
     for up_suf in ("gate_up", "up"):
-        p_out = tmp_path / f"ergo_{up_suf}.fitq"
+        p_out = tmp_path / f"ergo_{up_suf}"
         recs = [
             SignVector("L0.in.feed_forward.experts.gate_up", torch.zeros(16, dtype=torch.bool), 16),
             SignVector("L0.in.feed_forward.experts.0.down", torch.zeros(32, dtype=torch.bool), 16),
@@ -437,7 +437,7 @@ def test_ergo_ungated_experts_gate_up_and_v2_up_reader_consistency(tmp_path: Pat
             assert f.input_rotation(0, "feed_forward.experts.0.down") is not None
 
     # Planted-fault RED control: mixing .gate_up and .up on the same layer must be refused
-    p_bad = tmp_path / "ergo_mixed.fitq"
+    p_bad = tmp_path / "ergo_mixed"
     recs_bad = [
         SignVector("L0.in.feed_forward.experts.gate_up", torch.zeros(16, dtype=torch.bool), 16),
         SignVector("L0.in.feed_forward.experts.0.down", torch.zeros(32, dtype=torch.bool), 16),

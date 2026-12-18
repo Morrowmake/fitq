@@ -1,1 +1,11 @@
-{"model_type": "fitq2_synthetic", "num_hidden_layers": 1}
+{
+  "hidden_size": 16,
+  "model_type": "fitq_synthetic_v2",
+  "num_hidden_layers": 1,
+  "quantization_config": {
+    "quant_method": "fitq",
+    "version": "2.0-dev",
+    "tile_order": "input_major",
+    "manifest": "fitq_manifest.json"
+  }
+}

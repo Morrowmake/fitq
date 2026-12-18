@@ -232,7 +232,8 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
         text=True,
     )
     assert r_clean.returncode == 0, f"clean baseline failed:\nSTDOUT:\n{r_clean.stdout}\nSTDERR:\n{r_clean.stderr}"
-    assert (out_clean / "model.fitq").is_file()
+    assert (out_clean / "fitq_manifest.json").is_file()
+    assert (out_clean / "model.safetensors").is_file()
     v_clean = verify_target(out_clean)
     assert v_clean["ok"] is True
 
@@ -263,7 +264,8 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
     st_partial = json.loads((work_resumed / "state.json").read_text(encoding="utf-8"))
     assert int(st_partial["next"]) == 1, f"expected state.next == 1 after layer 0 commit, got {st_partial}"
     assert (work_resumed / "layers" / "L000.pt").is_file()
-    assert not (out_resumed / "model.fitq").exists(), "interrupted run must never publish a partial/corrupt model.fitq"
+    assert not (out_resumed / "fitq_manifest.json").exists(), "interrupted run must never publish a partial/corrupt checkpoint"
+    assert not list(out_resumed.glob("*.safetensors")) if out_resumed.exists() else True
     if Path("/dev/shm").is_dir():
         shm_after = set(Path("/dev/shm").glob("fitq-streams-*"))
         assert shm_after.issubset(shm_before), f"SIGINT leaked /dev/shm stream dirs: {shm_after - shm_before}"
@@ -277,7 +279,7 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
     )
     assert r_bad_bpw.returncode != 0, "mutated --bpw on resume MUST fail non-zero!"
     assert "signature mismatch" in (r_bad_bpw.stderr + r_bad_bpw.stdout).lower()
-    assert not (out_resumed / "model.fitq").exists()
+    assert not (out_resumed / "fitq_manifest.json").exists()
 
     r_bad_seed = subprocess.run(
         _quantize_cmd(model_dir, calib_dir, out_resumed, work_resumed, device=device, bpw=bpw, seed=99),
@@ -287,7 +289,7 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
     )
     assert r_bad_seed.returncode != 0, "mutated --seed on resume MUST fail non-zero!"
     assert "signature mismatch" in (r_bad_seed.stderr + r_bad_seed.stdout).lower()
-    assert not (out_resumed / "model.fitq").exists()
+    assert not (out_resumed / "fitq_manifest.json").exists()
 
     # 4. Re-run the EXACT same command to completion -> must resume from layer 1 & match baseline bit-for-bit!
     r_resume = subprocess.run(
@@ -298,7 +300,8 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
     )
     assert r_resume.returncode == 0, f"resumed run failed:\nSTDOUT:\n{r_resume.stdout}\nSTDERR:\n{r_resume.stderr}"
     assert "resuming at layer 1" in r_resume.stdout, f"expected driver resume log:\n{r_resume.stdout}"
-    assert (out_resumed / "model.fitq").is_file()
+    assert (out_resumed / "fitq_manifest.json").is_file()
+    assert (out_resumed / "model.safetensors").is_file()
 
     v_resumed = verify_target(out_resumed)
     assert v_resumed["ok"] is True
@@ -306,11 +309,12 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
         f"verify_target weights_sha256 mismatch: clean={v_clean['weights_sha256']} vs resumed={v_resumed['weights_sha256']}"
     )
 
-    with fitq_read(out_clean / "model.fitq") as fc, fitq_read(out_resumed / "model.fitq") as fr:
+    with fitq_read(out_clean) as fc, fitq_read(out_resumed) as fr:
         wsha_clean = fc.header["meta"]["weights_sha256"]
         wsha_resumed = fr.header["meta"]["weights_sha256"]
         assert wsha_clean == wsha_resumed == v_clean["weights_sha256"]
         assert fc.version == fr.version
         assert set(fc.tensors.keys()) == set(fr.tensors.keys())
         assert fc.header["meta"]["tensor_sha256"] == fr.header["meta"]["tensor_sha256"]
-    assert _file_sha256(out_clean / "model.fitq") == _file_sha256(out_resumed / "model.fitq")
+    assert _file_sha256(out_clean / "fitq_manifest.json") == _file_sha256(out_resumed / "fitq_manifest.json")
+    assert _file_sha256(out_clean / "model.safetensors") == _file_sha256(out_resumed / "model.safetensors")

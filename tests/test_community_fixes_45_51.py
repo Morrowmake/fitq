@@ -602,36 +602,34 @@ def test_pr45_sharded_v2_stale_name_warn_refresh_and_mismatch(tmp_path):
 
     folder = tmp_path / "sharded_v2"
     _add_folder_files(folder)
-    w = hx.Writer(folder / "model.fitq", tmp_path / "sp", names=hx.NAMES_01, shard_bytes=4096)
+    w = hx.Writer(folder, tmp_path / "sp", names=hx.NAMES_01, shard_bytes=4096)
     for r in _make_sample_records(seed=19):
         w.add(r)
     res = w.close(_meta_v2())
     assert len(res["shards"]) >= 2
 
-    # Rename entry file to a branded name while keeping shards in the same folder
-    branded_path = folder / "Branded-v2.fitq"
-    (folder / "model.fitq").rename(branded_path)
-    sha = verify._file_sha256(branded_path)
-    sc = folder / "Branded-v2.fitq.sha256"
-    sc.write_text(f"{sha}  model.fitq\n", encoding="utf-8")
+    man_path = folder / "fitq_manifest.json"
+    sha = verify._file_sha256(man_path)
+    sc = folder / "fitq_manifest.json.sha256"
+    sc.write_text(f"{sha}  old_manifest.json\n", encoding="utf-8")
 
-    rec = verify.verify_target(branded_path, check_payloads=True, require_folder_files=True)
+    rec = verify.verify_target(man_path, check_payloads=True, require_folder_files=True)
     assert rec["ok"] is True
     assert rec["version"] == 2
     assert rec["shards"] == len(res["shards"])
     assert rec["sha256_sidecar"] == "verified (stale name)"
     assert any("sha256sum -c would fail" in w for w in rec["warnings"])
 
-    rec_rw = verify.verify_target(branded_path, write_sha256=True, check_payloads=True, require_folder_files=True)
+    rec_rw = verify.verify_target(man_path, write_sha256=True, check_payloads=True, require_folder_files=True)
     assert rec_rw["sha256_sidecar"] == "rewritten"
-    assert sc.read_text(encoding="utf-8") == f"{sha}  Branded-v2.fitq\n"
+    assert sc.read_text(encoding="utf-8") == f"{sha}  fitq_manifest.json\n"
 
-    rec_ok = verify.verify_target(branded_path, check_payloads=True, require_folder_files=True)
+    rec_ok = verify.verify_target(man_path, check_payloads=True, require_folder_files=True)
     assert rec_ok["sha256_sidecar"] == "verified"
     assert rec_ok["warnings"] == []
 
     # Planted-fault control: bad digest in sharded v2 sidecar fails loudly.
     bad = ("f" * 64) if sha[0] != "f" else ("e" * 64)
-    sc.write_text(f"{bad}  Branded-v2.fitq\n", encoding="utf-8")
+    sc.write_text(f"{bad}  fitq_manifest.json\n", encoding="utf-8")
     with pytest.raises(verify.VerifyError, match="mismatch"):
-        verify.verify_target(branded_path, check_payloads=True, require_folder_files=True)
+        verify.verify_target(man_path, check_payloads=True, require_folder_files=True)

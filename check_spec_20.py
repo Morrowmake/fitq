@@ -473,14 +473,17 @@ def check(plant_fault: bool = False) -> int:
             }
             tens_vec = {
                 "L0.in.q": {
-                    "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": [0, 4]},
+                    "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"},
                     "role": "signs", "shape": [16], "shard": 0,
                 },
                 "model.layers.0.self_attn.q_proj.weight": {
                     "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
-                    "parts": {"s_row": [64, 64], "streams": [128, 16]}, "role": "attn",
-                    "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
-                    "unit": u_f32, "shard": 1,
+                    "parts": {
+                        "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
+                        "streams": "model.layers.0.self_attn.q_proj.weight.streams",
+                    },
+                    "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+                    "tile_order": "input_major", "unit": u_f32, "shard": 1,
                 },
             }
             got_vec = logical_weights_sha256(tsha_vec, tens_vec)
@@ -492,7 +495,8 @@ def check(plant_fault: bool = False) -> int:
                 )
                 return 1
 
-        # 5. Container v2 + sharded layout-invariant weights_sha256 (incl. packed unit) + crash-safe overwrite check
+        # 5. Container v2 safetensors + input-major [K/16, N/16] non-square round-trip + alignment + overwrite check
+        from safetensors import safe_open
         s32 = torch.linspace(0.02, 0.2, 32, dtype=torch.float32) + 1e-6
         rec_p8 = Plain8Tensor(
             name="model.language_model.layers.0.self_attn.q_proj.weight",
@@ -500,13 +504,16 @@ def check(plant_fault: bool = False) -> int:
             s_row=s32, sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
         )
         cc_fq0p5 = CodeChoice("fq0p5", snapshot="2.0-dev")
-        w_fq0p5 = np.asarray(_deterministic_words("fq0p5", 256), dtype=np.uint32).reshape(1, -1)
-        st_fq0p5 = rings_to_states(torch.from_numpy(w_fq0p5.astype(np.int64)), cc_fq0p5.L, cc_fq0p5.kS, 16).reshape(1, 1, 16)
+        # Non-square 32x16 matrix (2x1 tiles row-major -> 1x2 tiles input-major on disk!)
+        w_t0 = np.asarray(_deterministic_words("fq0p5", 256), dtype=np.uint32)
+        w_t1 = np.asarray([x ^ 0xA5A55A5A for x in _deterministic_words("fq0p5", 256)], dtype=np.uint32)
+        w_grid = np.stack([w_t0, w_t1], axis=0)  # [2, 4]
+        st_fq0p5 = rings_to_states(torch.from_numpy(w_grid.astype(np.int64)), cc_fq0p5.L, cc_fq0p5.kS, 16).reshape(2, 1, 16)
         rec_sig = SignVector(key="L0.in.self_attn.k_proj", neg=torch.zeros(16, dtype=torch.bool), block=16)
         rec_pk = PackedTensor(
             name="model.language_model.layers.0.self_attn.k_proj.weight",
-            layer=0, shape=(16, 16), states=st_fq0p5,
-            s_row=torch.linspace(0.05, 0.25, 16, dtype=torch.float32),
+            layer=0, shape=(32, 16), states=st_fq0p5,
+            s_row=torch.linspace(0.05, 0.25, 32, dtype=torch.float32),
             code=cc_fq0p5.describe(), sign_in="L0.in.self_attn.k_proj", rot_in=16,
             out_neg=None, rot_out=1, role="attn",
         )
@@ -517,23 +524,36 @@ def check(plant_fault: bool = False) -> int:
         meta_v2 = {"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128}
         d_single, d_sh = td_p / "c_single", td_p / "c_sh"
         d_single.mkdir(); d_sh.mkdir()
-        w1 = Writer(d_single / "model.fitq", td_p / "sp1", names=NAMES_01)
+        w1 = Writer(d_single, td_p / "sp1", names=NAMES_01)
         for rec in (rec_p8, rec_sig, rec_pk, rec_ex):
             w1.add(rec)
-        w1.close(meta_v2)
-        w2 = Writer(d_sh / "model.fitq", td_p / "sp2", names=NAMES_01, shard_bytes=512)
+        res1 = w1.close(meta_v2)
+        w2 = Writer(d_sh, td_p / "sp2", names=NAMES_01, shard_bytes=512)
         for rec in (rec_p8, rec_sig, rec_pk, rec_ex):
             w2.add(rec)
-        w2.close(meta_v2)
+        res2 = w2.close(meta_v2)
         if weights_sha256_of(d_single) != weights_sha256_of(d_sh):
             print("S2-v2 FAIL: layout-invariant weights_sha256 diverged between single and sharded!", file=sys.stderr)
             return 1
+        # Verify stock safetensors.safe_open opens every shard and sees [K/16, N/16, W] = [1, 2, 4] input-major shape
+        with safe_open(str(d_single / "model.safetensors"), framework="numpy") as sf:
+            arr_st = sf.get_tensor(f"{rec_pk.name}.streams")
+            if tuple(arr_st.shape) != (1, 2, 4):
+                print(f"S2-v2 FAIL: expected input-major shape (1, 2, 4), got {arr_st.shape}", file=sys.stderr)
+                return 1
+        for sm in res1["shards"] + res2["shards"]:
+            if (sm["data_offset"] % 256) != 0 or (sm["bytes"] % 16384) != 0:
+                print(f"S2-v2 FAIL: alignment violation in {sm}", file=sys.stderr)
+                return 1
         with fitq_read(d_sh) as f:
-            if f.version != FORMAT_VERSION_20:
-                print(f"S2-v2 FAIL: expected container version 2, got {f.version}", file=sys.stderr)
+            if f.version != FORMAT_VERSION_20 or f.tile_order != "input_major":
+                print(f"S2-v2 FAIL: expected v2 input_major, got v{f.version} {f.tile_order}", file=sys.stderr)
+                return 1
+            if not torch.equal(f.states(rec_pk.name), st_fq0p5):
+                print("S2-v2 FAIL: non-square input-major round-trip states mismatch!", file=sys.stderr)
                 return 1
         # Crash-safe overwrite refusal
-        w3 = Writer(d_sh / "model.fitq", td_p / "sp3", names=NAMES_01, shard_bytes=512)
+        w3 = Writer(d_sh, td_p / "sp3", names=NAMES_01, shard_bytes=512)
         for rec in (rec_p8, rec_sig, rec_pk, rec_ex):
             w3.add(rec)
         try:
@@ -542,7 +562,7 @@ def check(plant_fault: bool = False) -> int:
             return 1
         except HxFormatError:
             w3.abort()
-        print("S2-v2 Container PASS (v2 + float-free weights_sha256 + sharded invariance + overwrite guard)")
+        print("S2-v2 Container PASS (v2 safetensors + input-major + 256B/16KiB alignment + sharded invariance + overwrite guard)")
     return 0
 
 

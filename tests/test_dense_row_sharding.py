@@ -679,7 +679,7 @@ def test_end_to_end_model_fitq_1gpu_vs_2gpu_row_sharded_0bit_exact(tmp_path: Pat
     monkeypatch.delenv("FITQ_UPSTREAM", raising=False)
     driver.main(_argv(out_1g, work_1g))
     assert verify_target(out_1g)["ok"] is True
-    dig_1g, blobs_1g = _logical_fitq_digest(out_1g / WEIGHTS_NAME)
+    dig_1g, blobs_1g = _logical_fitq_digest(out_1g)
 
     # Arm 2: Real 2-process (--expert-workers + --worker) with automatic row-block sharding active on I=512!
     out_2g = tmp_path / f"out_2g_{code_spec}"
@@ -690,7 +690,7 @@ def test_end_to_end_model_fitq_1gpu_vs_2gpu_row_sharded_0bit_exact(tmp_path: Pat
         extra_env={"FITQ_DENSE_ROW_SHARD_MIN_ROWS": "256"},
     )
     assert verify_target(out_2g)["ok"] is True
-    dig_2g, blobs_2g = _logical_fitq_digest(out_2g / WEIGHTS_NAME)
+    dig_2g, blobs_2g = _logical_fitq_digest(out_2g)
 
     assert set(blobs_2g.keys()) == set(blobs_1g.keys()) and len(blobs_1g) > 0
     diffs = [

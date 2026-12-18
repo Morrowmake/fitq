@@ -243,7 +243,7 @@ def _build_synthetic_fitq2_checkpoint(
 
     orig_scales: dict[str, torch.Tensor] = {}
     shard_bytes = 4096 if sharded else 0
-    w = Writer(out_dir / "model.fitq", out_dir.parent / f"spool_{out_dir.name}", names=names, shard_bytes=shard_bytes)
+    w = Writer(out_dir, out_dir.parent / f"spool_{out_dir.name}", names=names, shard_bytes=shard_bytes)
     for l in range(2):
         w.add(SignVector(key=f"L{l}.in.self_attn.q_proj", neg=sign_in_neg, block=64))
         for proj in ("self_attn.q_proj", "mlp.down_proj"):

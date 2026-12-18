@@ -52,11 +52,10 @@ def _target_header(target):
     from fitq.format import container as hx
     from fitq.format.codes import is_legacy
     p = hx.resolve_weights_path(target)
-    if p.suffix != hx.FILE_EXT or not p.is_file():
-        raise SystemExit(f"--target {target}: not a FITQ file ({hx.FILE_EXT}) or model folder")
+    if not (p.suffix == hx.FILE_EXT or hx.is_v2_manifest_path(p)) or not p.is_file():
+        raise SystemExit(f"--target {target}: not a FITQ file ({hx.FILE_EXT} / {hx.MANIFEST_NAME}) or model folder")
     try:
-        with open(p, "rb") as f:
-            _, hdr, text = hx._read_prefix_header_text(f, p.stat().st_size, str(p))
+        _, hdr, text = hx.read_header_text(p)
         size = hx.expected_size(hdr)
         m = hdr["meta"]
         if is_legacy(m):
@@ -463,7 +462,22 @@ def convert(
             except PlanError as e:
                 raise SystemExit(str(e)) from None
         out_raw = Path(out)
-        if out_raw.name.endswith(FILE_EXT):
+        if fmt == "2.0-dev":
+            if out_raw.name.endswith(FILE_EXT):
+                raise SystemExit(
+                    f"--out {out_raw}: FITQ 2.0 drafters write standard safetensors folders "
+                    f"(pass a directory, not {FILE_EXT})"
+                )
+            out_is_folder = True
+            if out_raw.name == hx.MANIFEST_NAME:
+                if out_raw.exists():
+                    raise SystemExit(f"{out_raw} exists; never overwritten")
+                out = out_raw
+            else:
+                if out_raw.exists():
+                    raise SystemExit(f"{out_raw} exists; never overwritten")
+                out = out_raw / hx.MANIFEST_NAME
+        elif out_raw.name.endswith(FILE_EXT):
             out = out_raw
             out_is_folder = False
             if out.exists():

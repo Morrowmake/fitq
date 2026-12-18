@@ -6,21 +6,32 @@
 
 ---
 
-## 1. Container Version 2, Prefix & Header Schema
+## 1. Standard Sharded `safetensors` Container & `fitq_manifest.json` Schema
 
-Container version `2` bumps the 4-byte little-endian prefix version (`bytes[4:8] = 2`) and top-level JSON `"version": 2` so frozen FITQ 1.0 readers immediately refuse v2 files at byte 4 without attempting to parse v2 records or shards.
+FITQ `2.0-dev` replaces the custom `.fitq` / `.fitq.shard` binary container with **standard Hugging Face sharded `safetensors`** plus a compact canonical JSON manifest (`fitq_manifest.json`) and a tiny `quantization_config` pointer in `config.json`. Frozen FITQ 1.0 (`.fitq`, container version `1`) is untouched and cleanly refuses FITQ 2.0 folders/files.
 
-### 1.1 Binary Prefix & Top-Level JSON
+### 1.1 Folder Layout & Alignment Invariants
 
-- **16-byte little-endian prefix:**
-  - `bytes[0:4]`: ASCII `"FITQ"` (`0x46 0x49 0x54 0x51`)
-  - `bytes[4:8]`: `uint32` container version = `2`
-  - `bytes[8:16]`: `uint64` header length `H` in bytes (`(16 + H) % 64 == 0`, minimal padding with ASCII space `0x20`)
-- **Header JSON (`bytes[16 : 16 + H]`):** UTF-8 canonical JSON (`sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=True`, `allow_nan=False`) with exact top-level keys:
+- **Safetensors shards:** `model.safetensors` (single-shard) or `model-0000k-of-0000n.safetensors` (multi-shard) + standard `model.safetensors.index.json` (`metadata` + `weight_map`). Readable by stock `safetensors.safe_open`, `huggingface_hub`, and HF Hub viewers.
+- **Standard per-part tensor names:** `<w>.streams` (`U32`, `[K/16, N/16, W]` input-major for `packed`; `[R, row_words]` for `packedrow`), `<w>.s_row` (`F32`, `[N]`), `<w>.out_signs` (`U32`, `[ceil(N/32)]`), `<w>.q` (`U8`, `[N, K]` or `[R, d]`), `<w>.scales` (`F16`, `[R]`), `<s>.signs` (`U32`, `[ceil(n/32)]`), and native `<w>` for `exact` tensors.
+- **Cross-platform zero-copy alignment (Apple Silicon Metal `newBufferWithBytesNoCopy`, unified-memory GPUs, CPU SIMD, discrete GPUs):**
+  - Each shard's safetensors JSON header is minimally space-padded so the binary data buffer starts on a **`256`-byte boundary** (`(8 + header_len) % 256 == 0`).
+  - Every quantized weight/scale tensor (`streams`, `q`, `s_row`, `scales`) and every tensor `>= 256` bytes starts on a **`256`-byte boundary** (exact 256-byte multiples are placed first with zero pad tensors; non-multiple large/quantized tensors receive zero-filled `__fitq_pad_<i>` `U8` tensors; tiny `< 256` B odd tensors are grouped at shard end).
+  - Each shard's total file size is padded to a **`16 KiB` (`16,384`-byte) multiple** via a final zero-filled `__fitq_shard_pad` `U8` tensor when needed.
+- **Compact `fitq_manifest.json`:** Canonical ASCII JSON (`sort_keys=True`, `separators=(",", ":")`, `ensure_ascii=True`, `allow_nan=False`) with exact top-level keys:
   ```json
-  {"format":"FITQ","meta":{...},"tensors":{...},"version":2}
+  {"format":"FITQ","meta":{...},"tensors":{...},"tile_order":"input_major","version":2}
   ```
-  Note: `"format": "FITQ"` and `"version": 2` live at the **top level** (there is no `meta.format` key); the specification snapshot identifier lives at `meta.snapshot` (`"2.0-dev"` in pre-freeze snapshots; `"2.0"` upon freeze).
+- **Tiny `quantization_config` in `config.json`:**
+  ```json
+  "quantization_config": {
+    "quant_method": "fitq",
+    "version": "2.0-dev",
+    "tile_order": "input_major",
+    "manifest": "fitq_manifest.json"
+  }
+  ```
+  Per-tensor metadata lives exclusively in `fitq_manifest.json` — never bloated into `config.json`.
 
 ### 1.2 Container v2 Rules & Required `meta` Keys
 
@@ -29,7 +40,7 @@ Container version `2` bumps the 4-byte little-endian prefix version (`bytes[4:8]
 3. **`meta.partial` (REQUIRED):** Must be `null` for a complete model, or `{"layers": [l, ...]}` (sorted distinct non-negative integers, optionally with `"ends": true`) for a layer-set file. Readers MUST validate `meta.partial` on open; `load()` refuses non-`null` `meta.partial` by default (unless `allow_partial=True`), and drafter pairing refuses partial checkpoints.
 4. **`meta.trim` (optional, non-complete marker):** Optional object marking a cut/trimmed engine-check checkpoint (e.g., `{"layers": k, "of": L, ...}`). A checkpoint carrying non-`null` `meta.trim` is NOT a complete model and MUST be refused by `load()` (unless explicitly opted in via `allow_trim=True` / `allow_partial=True`), drafter pairing, `fitq verify` (default), and independent reference readers (`reader2`).
 5. **`meta.a8_block_size` (optional, default `128` on `2.x`):** Valid values when present are `null` (whole-token `A8`) or a power-of-2 integer `>= 16`. When absent, engines MUST default to `128` for container `version >= 2` / `"2.*"` checkpoints (and whole-token `A8` for FITQ `1.0`). Readers MUST refuse malformed values.
-6. **`meta.required_features` (hard-fail if unknown):** Bound to `version >= 2` regardless of `meta.snapshot`. A sorted list of distinct non-empty feature strings required to decode this file. On container version `2`, the only defined required feature is `"sharded"` (present iff sharded; absent or `[]` when single-file). Because FP32 linear `s_row` is unconditional in container version `2`, `"fp32_scales"` is NOT a v2 required feature. Every reader MUST refuse the file with a clear error if `meta.required_features` contains any feature it does not implement.
+6. **`meta.required_features` (hard-fail if unknown):** Bound to `version >= 2` regardless of `meta.snapshot`. A sorted list of distinct non-empty feature strings required to decode this checkpoint. On container version `2`, safetensors sharding and FP32 linear `s_row` are native (`KNOWN_REQUIRED_FEATURES_V2 = {}`), so `meta.required_features` is omitted by default. Every reader MUST refuse the checkpoint with a clear error if `meta.required_features` contains any feature it does not implement.
 7. **`meta.optional_extensions` (safe to ignore):** Optional JSON object holding strictly non-semantic metadata (provenance, hints, stats pointers) that readers may safely ignore without altering decoded weights.
 8. **Forbidden `meta` keys & `meta.source_files`:** `meta.sizes` and `meta.stats` are forbidden in v2 headers; per-tensor stats live in the `fitq_stats.json` sidecar listed in `meta.source_files`. Every entry in `meta.source_files` maps a plain filename (`[A-Za-z0-9_.-]+`, never `.`, `..`, `*.fitq`, or `*.fitq.shard`) to `{"bytes": int, "sha256": hex64}` and is verified byte-exact beside the `.fitq` file.
 9. **Unconditional FP32 linear scales:** In container version `2`, every `packed` and `plain8` linear weight matrix stores `s_row` as IEEE-754 little-endian **FP32** (`4 * N` bytes, finite normal values `|s| >= 2^-126`). Lookup tables (`int8row`, `packedrow`) store `scale` as IEEE-754 little-endian **FP16** (`2 * R` bytes, finite non-zero) to avoid multi-hundred-MB overhead on large n-gram / PLE tables.
@@ -47,12 +58,12 @@ Container version `2` bumps the 4-byte little-endian prefix version (`bytes[4:8]
 
 Given a v2 header with two tensors (whether single-file or sharded, ignoring their `"parts"` and `"shard"` fields):
 - `"L0.in.q"`: `kind="signs"`, `layer=0`, `role="signs"`, `shape=[16]`, `n=16`, `block=16`, `tensor_sha256 = "11" * 32`
-- `"model.layers.0.self_attn.q_proj.weight"`: `kind="packed"`, `layer=0`, `role="attn"`, `shape=[16, 16]`, `code="fq0p5"`, `effort="1x"`, `rot_in=16`, `rot_out=1`, `sign_in="L0.in.q"`, `unit=0.7529288530349731` (IEEE-754 binary32 `0x3F40BFF2` -> `"3f40bff2"`), `tensor_sha256 = "22" * 32`
+- `"model.layers.0.self_attn.q_proj.weight"`: `kind="packed"`, `layer=0`, `role="attn"`, `shape=[16, 16]`, `code="fq0p5"`, `effort="1x"`, `rot_in=16`, `rot_out=1`, `sign_in="L0.in.q"`, `tile_order="input_major"`, `unit=0.7529288530349731` (IEEE-754 binary32 `0x3F40BFF2` -> `"3f40bff2"`), `tensor_sha256 = "22" * 32`
 
 <!-- weights-sha256-v2:begin -->
 ```text
-preimage {"tensor_sha256":{"L0.in.q":"1111111111111111111111111111111111111111111111111111111111111111","model.layers.0.self_attn.q_proj.weight":"2222222222222222222222222222222222222222222222222222222222222222"},"tensors":{"L0.in.q":{"block":16,"kind":"signs","layer":0,"n":16,"role":"signs","shape":[16]},"model.layers.0.self_attn.q_proj.weight":{"code":"fq0p5","effort":"1x","kind":"packed","layer":0,"role":"attn","rot_in":16,"rot_out":1,"shape":[16,16],"sign_in":"L0.in.q","unit":"3f40bff2"}}}
-weights_sha256 5360ad7ef9e52b4287eab8ac42b2ce4081c2863abc7ebfc5cd30a924aedfeb27
+preimage {"tensor_sha256":{"L0.in.q":"1111111111111111111111111111111111111111111111111111111111111111","model.layers.0.self_attn.q_proj.weight":"2222222222222222222222222222222222222222222222222222222222222222"},"tensors":{"L0.in.q":{"block":16,"kind":"signs","layer":0,"n":16,"role":"signs","shape":[16]},"model.layers.0.self_attn.q_proj.weight":{"code":"fq0p5","effort":"1x","kind":"packed","layer":0,"role":"attn","rot_in":16,"rot_out":1,"shape":[16,16],"sign_in":"L0.in.q","tile_order":"input_major","unit":"3f40bff2"}}}
+weights_sha256 a8b63ca070f293f2b25ca6b06b44407eb517d11efd519e218ae1449a9db55f57
 ```
 <!-- weights-sha256-v2:end -->
 
@@ -137,7 +148,7 @@ For each quad `q in 0 .. (V / 4) - 1`, compute the 4-byte packed word `cw` and e
 
 ## 3. Tile, Planar Fine & `packedrow` Stream Layout
 
-- **Tile geometry:** Unchanged `16 × 16` row-major tiles, flattened row-major into `n_steps = 256 / V` steps (`16` for `V=16`, `32` for `V=8`, `64` for `V=4`), step phase `ph = t & 3`. Total effective bits per step is `kS = kS_c + V * f_bits`.
+- **Tile geometry (`input-major` `[K/16, N/16]` on disk):** Each `16 × 16` tile has the exact same internal row-major bitstream (`n_steps = 256 / V` steps, phase `ph = t & 3`, `W` `uint32` words per tile). Across the matrix `[N, K]`, FITQ 2.0 stores tiles in canonical **input-major** outer order `[K/16, N/16, W]` (`<w>.streams` shape `[K/16, N/16, W]`, `tile_order = "input_major"`). Total effective bits per step is `kS = kS_c + V * f_bits`.
 - **Separate `[coarse][fine]` ring layout:** For any ring of `n_steps` steps (`n_steps % 4 == 0`), each ring stores `W_c = ceil(n_steps * kS_c / 32)` MSB-first coarse `uint32` words followed by `W_f` planar fine `uint32` words (`W_f = 0` when `f_bits == 0`). When `32 * W_c > n_steps * kS_c`, the low `32 * W_c - n_steps * kS_c` pad bits of word `W_c - 1` MUST be zero.
 - **Planar fine word packing (`V = 4`, 4 byte lanes per `uint32` word, byte `e` holds lane `e`):**
   - `f_bits == 1` (`fq3`, `W_f = ceil(n_steps / 8)`): `8` steps per word (`f[t] = (wf[t >> 3] >> (t & 7)) & 0x01010101`). For a half-group tail (`n_steps % 8 == 4`), the upper 4 bits of every byte (`0xF0F0F0F0`) in the final fine word MUST be zero.
@@ -186,25 +197,15 @@ These converter options affect quantization speed/quality only — container lay
 
 ---
 
-## 7. Optional Sharded Storage (`"sharded"` Feature)
+## 7. Standard Sharded `safetensors` Storage
 
-Single-file `model.fitq` remains the default for small checkpoints (`<= 8 GiB` under `fitq convert --shard-gb auto`). For large models, multi-host storage, or Hugging Face / Xet storage deduplication across bit-width variants, container version `2` supports **one-indirection sharded storage** signaled by `"sharded"` in `meta.required_features` (`--shard-gb GIB`, default `4 GiB` auto on `> 8 GiB` v2 models):
+FITQ `2.0-dev` ALWAYS writes standard Hugging Face `safetensors` files + `model.safetensors.index.json` + compact `fitq_manifest.json` (`--shard-gb GIB`, default `4 GiB` auto on `> 8 GiB` v2 models; `--shard-gb 0` emits a single `model.safetensors` shard):
 
-- **Single `.fitq` entry point preserved:** The model folder still holds **exactly one `*.fitq` file** (e.g. `model.fitq`), containing only the 16-byte prefix + canonical padded JSON header (`16 + H` bytes, `0` inline payload bytes).
-- **Shard payload files (`*.fitq.shard`):** Pure raw payload files stored beside `model.fitq` (no duplicate headers, plain filenames matching `[A-Za-z0-9_.-]+`, ending in `.fitq.shard`, never ending in `.fitq`, excluded from `meta.source_files`). `meta.shards` is a non-empty list of non-empty shard descriptors (`bytes > 0`, at least one tensor assigned to every shard, allowed keys `file`, `bytes`, optional non-empty `group`):
-  ```json
-  "shards": [
-    {"file": "model-native-00001.fitq.shard", "bytes": 1812442112, "group": "native"},
-    {"file": "model-core-00001.fitq.shard", "bytes": 3812442112, "group": "core"},
-    {"file": "model-experts-00001.fitq.shard", "bytes": 4219011072, "group": "experts"},
-    {"file": "model-tables-00001.fitq.shard", "bytes": 4194304000, "group": "tables"}
-  ]
-  ```
-- **One integer per tensor (never split mid-tensor):** Every tensor record in `tensors` carries `"shard": i` (`0 <= i < len(meta.shards)`). All parts of a tensor live contiguously in `meta.shards[i].file` at `[offset, nbytes]` relative to byte `0` of that shard.
-- **Canonical per-shard layout:** Within each shard `i`, assigned tensors are laid out in sorted code-point order of tensor name, and parts in sorted part-name order, 64-byte aligned, with zero-byte alignment gaps, ending at exact byte `meta.shards[i].bytes`. Every payload byte is verified by `meta.tensor_sha256` and bound into `meta.weights_sha256` (layout-invariant) and `meta.signature` (physical header).
-- **Storage-group separation *(informative writer recommendation)* vs. shard layout *(normative)*:** Separating `"native"` (unquantized `exact` tensors, embeddings, norms, router gates), `"core"` (quantized dense trunk & `lm_head`), `"experts"` (routed experts & their input sign vectors), `"mtp"`, `"vision"`, and `"tables"` (n-gram / PLE host lookup tables) into dedicated shard streams (`2–5 GiB` target) and tagging `meta.shards[i].group` is **informative** — a recommended writer layout so variants that only change routed-expert bit-widths share byte-identical `native`/`core`/`tables`/`vision`/`mtp` shards on Hugging Face / Xet and local caches. **Readers are strictly offset-driven (normative):** readers MUST follow only `meta.shards[i].file`, `meta.shards[i].bytes`, `tensors[name].shard`, and `tensors[name].parts[part] = [offset, nbytes]`, and MUST NOT infer tensor placement or semantics from `meta.shards[i].group` or shard filenames.
-- **Lazy per-shard `tensor_sha256` verification *(multi-GPU loaders)*:** Multi-GPU / distributed serving loaders MAY verify `meta.tensor_sha256` lazily per shard (or per tensor loaded onto each rank) after verifying `meta.signature` and `meta.weights_sha256` on open; full offline verification (`fitq verify` and independent reference readers) MUST verify every tensor across all shards.
-- **Crash-safe write guard:** Writers refuse to overwrite an existing live sharded checkpoint in place (preventing mixed old/new shard files on crash).
+- **Single-shard (`model.safetensors`) & multi-shard (`model-0000k-of-0000n.safetensors`):** Every shard is a standard `.safetensors` file readable by stock `safetensors.safe_open`, `huggingface_hub`, and HF Hub viewers, with `__metadata__ = {"format": "fitq", "version": "2.0-dev", "tile_order": "input_major", "manifest": "fitq_manifest.json"}`.
+- **256-byte & 16 KiB zero-copy alignment:** Each shard header is space-padded so the binary data buffer starts on a 256-byte boundary; every quantized weight/scale tensor (`streams`, `q`, `s_row`, `scales`) and every tensor `>= 256` bytes starts on a 256-byte boundary (zero-filled `__fitq_pad_<i>` `U8` tensors where needed; tiny `< 256` B odd tensors grouped at shard end); total shard file size is a 16 KiB (`16,384`-byte) multiple via a final zero-filled `__fitq_shard_pad` `U8` tensor when needed.
+- **Manifest & index:** `fitq_manifest.json` holds `meta.shards` (`file`, `bytes`, `data_offset`, `sha256`, optional `group`), per-tensor records (`shard`, `parts: {part: st_name}`, `tile_order: "input_major"` on `packed`), `meta.tensor_sha256`, layout-invariant `meta.weights_sha256`, and `meta.signature`. `model.safetensors.index.json` maps every non-padding safetensors tensor name to its shard filename.
+- **Storage-group separation *(informative writer recommendation)* vs. manifest layout *(normative)*:** Separating `"native"`, `"core"`, `"experts"`, `"mtp"`, `"vision"`, and `"tables"` into dedicated shard streams lets variants that only change routed-expert bit-widths share byte-identical non-expert shards on Hugging Face / Xet. **Readers are strictly offset/manifest-driven (normative).**
+- **Crash-safe write guard:** Writers refuse to overwrite an existing live checkpoint in place (preventing mixed old/new shard files on crash).
 
 ---
 

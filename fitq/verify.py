@@ -157,8 +157,7 @@ def verify_target(
 
     file_size = fitq_path.stat().st_size
     try:
-        with open(fitq_path, "rb") as f:
-            hdr_len, hdr, raw_text = hx._read_prefix_header_text(f, file_size, str(fitq_path))
+        hdr_len, hdr, raw_text = hx.read_header_text(fitq_path)
     except (hx.HxFormatError, ValueError, OSError) as e:
         raise VerifyError(f"{fitq_path}: unreadable FITQ header: {e}") from None
 
@@ -168,6 +167,8 @@ def verify_target(
     is_v2 = hdr_ver >= hx.FORMAT_VERSION_20
     if not isinstance(tensors, dict) or not tensors:
         raise VerifyError(f"{fitq_path}: header contains no tensors")
+    if is_v2 and hdr.get("tile_order") != hx.TILE_ORDER_V2:
+        errors.append(f"tile_order {hdr.get('tile_order')!r} != expected {hx.TILE_ORDER_V2!r}")
 
     # 1. Strict FITQ 1.0 / 2.0-dev header, explicit meta.names, forbidden keys & signature checks
     snap = meta.get("snapshot")
@@ -207,6 +208,9 @@ def verify_target(
     is_sharded = bool(shards_meta)
     shard_sizes_actual: list[int] = []
     shard_paths: list[Path] = []
+    shard_st_headers: list[dict | None] = []
+    shard_data_offsets: list[int] = []
+    shard_pad_spans: list[list[tuple[int, int, str]]] = []
     if is_sharded:
         try:
             exp_shard_sizes = hx.expected_shard_sizes(hdr)
@@ -219,6 +223,9 @@ def verify_target(
             if not sp.is_file():
                 errors.append(f"missing shard file {sm['file']!r}")
                 shard_sizes_actual.append(0)
+                shard_st_headers.append(None)
+                shard_data_offsets.append(0)
+                shard_pad_spans.append([])
             else:
                 sz_s = sp.stat().st_size
                 shard_sizes_actual.append(sz_s)
@@ -226,6 +233,26 @@ def verify_target(
                     errors.append(f"shard {sm['file']!r}: file size {sz_s} B != header declared {sm['bytes']} B")
                 if si < len(exp_shard_sizes) and sz_s != exp_shard_sizes[si]:
                     errors.append(f"shard {sm['file']!r}: file size {sz_s} B != format-rule size {exp_shard_sizes[si]} B")
+                if is_v2:
+                    try:
+                        with open(sp, "rb") as sf_hdr:
+                            doff, st_hdr, pspans = hx.read_safetensors_header(sf_hdr, sz_s, sm["file"])
+                        if doff != sm.get("data_offset"):
+                            errors.append(
+                                f"shard {sm['file']!r}: data_offset {doff} != manifest {sm.get('data_offset')}"
+                            )
+                        shard_st_headers.append(st_hdr)
+                        shard_data_offsets.append(doff)
+                        shard_pad_spans.append(pspans)
+                    except hx.HxFormatError as e:
+                        errors.append(str(e))
+                        shard_st_headers.append(None)
+                        shard_data_offsets.append(0)
+                        shard_pad_spans.append([])
+                else:
+                    shard_st_headers.append(None)
+                    shard_data_offsets.append(0)
+                    shard_pad_spans.append([])
 
     try:
         exp_size = hx.expected_size(hdr)
@@ -272,11 +299,20 @@ def verify_target(
     else:
         tsha_map = tsha_map if isinstance(tsha_map, dict) else {}
 
-    # Pre-validate metadata, entry schemas, and strict SPEC §4.3/§11.1 layout order/alignment
+    # Pre-validate metadata, entry schemas, and strict layout order/alignment
     tensor_jobs_by_shard: dict[int, list[tuple[str, str, list[tuple[str, int, int, bool]], str | None]]] = {}
     gap_spans_by_shard: dict[int, list[tuple[int, int, str]]] = {}
     pos_rel_by_shard: dict[int, int] = {}
     layout_ok_by_shard: dict[int, bool] = {}
+    per_shard_expected_st_keys: dict[int, set[str]] = {}
+    expected_weight_map: dict[str, str] = {}
+    if is_v2 and is_sharded:
+        for si in range(len(shards_meta)):
+            gap_spans_by_shard[si] = list(shard_pad_spans[si])
+            tensor_jobs_by_shard[si] = []
+            per_shard_expected_st_keys[si] = set()
+            layout_ok_by_shard[si] = True
+            pos_rel_by_shard[si] = 0
     for name, e in sorted(tensors.items()):
         kind = e.get("kind")
         kind_s = str(kind or "")
@@ -322,42 +358,78 @@ def verify_target(
         role = str(e.get("role") or "other")
         part_bytes_sum = 0
         part_list: list[tuple[str, int, int, bool]] = []
-        buf_base = 0 if is_sharded else data_base
-        buf_limit = shard_sizes_actual[s_key] if (is_sharded and s_key >= 0) else file_size
-        if isinstance(parts, dict):
-            for pname, pv in sorted(parts.items()):
-                if not isinstance(pv, list) or len(pv) != 2 or not (hx._int(pv[0]) and hx._int(pv[1])):
-                    errors.append(f"tensor {name!r} part {pname!r}: invalid [offset, nbytes] {pv!r}")
-                    layout_ok_by_shard[s_key] = False
-                    continue
-                off, nbytes = int(pv[0]), int(pv[1])
-                abs_start = buf_base + off
-                abs_end = abs_start + nbytes
-                if off < 0 or nbytes < 0 or abs_end > buf_limit:
-                    errors.append(f"tensor {name!r} part {pname!r}: out-of-bounds [{abs_start}, {abs_end}) > {buf_limit}")
-                    layout_ok_by_shard[s_key] = False
-                    continue
-                if layout_ok_by_shard[s_key]:
-                    pos_rel = pos_rel_by_shard[s_key]
-                    if off % hx.ALIGN != 0:
-                        errors.append(f"tensor {name!r} part {pname!r}: offset {off} is not {hx.ALIGN}-byte aligned (SPEC §4.3)")
+        if is_v2:
+            st_hdr = shard_st_headers[s_key] if (0 <= s_key < len(shard_st_headers)) else None
+            doff = shard_data_offsets[s_key] if (0 <= s_key < len(shard_data_offsets)) else 0
+            fname_s = shards_meta[s_key]["file"] if (0 <= s_key < len(shards_meta)) else ""
+            if isinstance(parts, dict) and st_hdr is not None:
+                for pname, st_name in sorted(parts.items()):
+                    if not isinstance(st_name, str) or not st_name or hx.is_pad_tensor_name(st_name):
+                        errors.append(f"tensor {name!r} part {pname!r}: invalid safetensors name {st_name!r}")
+                        continue
+                    st_ent = st_hdr.get(st_name)
+                    if not isinstance(st_ent, dict):
+                        errors.append(f"tensor {name!r} part {pname!r}: safetensors tensor {st_name!r} missing in {fname_s!r}")
+                        continue
+                    s0, s1 = int(st_ent["data_offsets"][0]), int(st_ent["data_offsets"][1])
+                    nbytes = s1 - s0
+                    abs_start = doff + s0
+                    try:
+                        want_nm, want_dt, want_sh, want_nb, _ = hx.safetensors_part_spec(
+                            name, e, pname, snapshot=snap if snap in VALID_VERIFY_SNAPSHOTS else "2.0-dev"
+                        )
+                        if st_name != want_nm or st_ent["dtype"] != want_dt or st_ent["shape"] != want_sh or nbytes != want_nb:
+                            errors.append(
+                                f"tensor {name!r} part {pname!r} ({st_name!r}): shard has dtype={st_ent['dtype']} "
+                                f"shape={st_ent['shape']} bytes={nbytes}, expected dtype={want_dt} shape={want_sh} bytes={want_nb}"
+                            )
+                    except Exception:
+                        pass
+                    per_shard_expected_st_keys[s_key].add(st_name)
+                    expected_weight_map[st_name] = fname_s
+                    part_bytes_sum += nbytes
+                    is_scale = (
+                        (kind in ("packed", "plain8") and pname == "s_row")
+                        or (kind in ("int8row", "packedrow") and pname == "scale")
+                    )
+                    part_list.append((pname, abs_start, nbytes, is_scale))
+        else:
+            buf_base = 0 if is_sharded else data_base
+            buf_limit = shard_sizes_actual[s_key] if (is_sharded and s_key >= 0) else file_size
+            if isinstance(parts, dict):
+                for pname, pv in sorted(parts.items()):
+                    if not isinstance(pv, list) or len(pv) != 2 or not (hx._int(pv[0]) and hx._int(pv[1])):
+                        errors.append(f"tensor {name!r} part {pname!r}: invalid [offset, nbytes] {pv!r}")
                         layout_ok_by_shard[s_key] = False
-                    elif off < pos_rel:
-                        errors.append(f"tensor {name!r} part {pname!r}: offset {off} overlaps previous part (ends at {pos_rel})")
+                        continue
+                    off, nbytes = int(pv[0]), int(pv[1])
+                    abs_start = buf_base + off
+                    abs_end = abs_start + nbytes
+                    if off < 0 or nbytes < 0 or abs_end > buf_limit:
+                        errors.append(f"tensor {name!r} part {pname!r}: out-of-bounds [{abs_start}, {abs_end}) > {buf_limit}")
                         layout_ok_by_shard[s_key] = False
-                    elif off != hx._align(pos_rel):
-                        errors.append(f"tensor {name!r} part {pname!r}: offset {off} != expected aligned offset {hx._align(pos_rel)} (SPEC §4.3)")
-                        layout_ok_by_shard[s_key] = False
-                    else:
-                        if off > pos_rel:
-                            gap_spans_by_shard[s_key].append((buf_base + pos_rel, buf_base + off, f"{name}.{pname}"))
-                        pos_rel_by_shard[s_key] = off + nbytes
-                part_bytes_sum += nbytes
-                is_scale = (
-                    (kind in ("packed", "plain8") and pname == "s_row")
-                    or (kind in ("int8row", "packedrow") and pname == "scale")
-                )
-                part_list.append((pname, abs_start, nbytes, is_scale))
+                        continue
+                    if layout_ok_by_shard[s_key]:
+                        pos_rel = pos_rel_by_shard[s_key]
+                        if off % hx.ALIGN != 0:
+                            errors.append(f"tensor {name!r} part {pname!r}: offset {off} is not {hx.ALIGN}-byte aligned (SPEC §4.3)")
+                            layout_ok_by_shard[s_key] = False
+                        elif off < pos_rel:
+                            errors.append(f"tensor {name!r} part {pname!r}: offset {off} overlaps previous part (ends at {pos_rel})")
+                            layout_ok_by_shard[s_key] = False
+                        elif off != hx._align(pos_rel):
+                            errors.append(f"tensor {name!r} part {pname!r}: offset {off} != expected aligned offset {hx._align(pos_rel)} (SPEC §4.3)")
+                            layout_ok_by_shard[s_key] = False
+                        else:
+                            if off > pos_rel:
+                                gap_spans_by_shard[s_key].append((buf_base + pos_rel, buf_base + off, f"{name}.{pname}"))
+                            pos_rel_by_shard[s_key] = off + nbytes
+                    part_bytes_sum += nbytes
+                    is_scale = (
+                        (kind in ("packed", "plain8") and pname == "s_row")
+                        or (kind in ("int8row", "packedrow") and pname == "scale")
+                    )
+                    part_list.append((pname, abs_start, nbytes, is_scale))
 
         role_bytes[role] += part_bytes_sum
         want_tsha = tsha_map.get(name) if check_payloads else None
@@ -365,7 +437,21 @@ def verify_target(
             errors.append(f"tensor {name!r}: missing from meta.tensor_sha256")
         tensor_jobs_by_shard[s_key].append((name, kind_s, part_list, want_tsha))
 
-    if is_sharded:
+    if is_v2 and is_sharded:
+        for si, sm in enumerate(shards_meta):
+            st_hdr = shard_st_headers[si]
+            if st_hdr is not None:
+                actual_keys = {k for k in st_hdr if k != "__metadata__" and not hx.is_pad_tensor_name(k)}
+                extra_st = sorted(actual_keys - per_shard_expected_st_keys.get(si, set()))
+                if extra_st:
+                    errors.append(f"shard {sm['file']!r}: unlisted safetensors tensor(s): {extra_st[:5]}")
+        if shards_meta and not errors:
+            try:
+                idx_p = fitq_path.parent / hx.index_name_for_shards(shards_meta)
+                hx.check_safetensors_index(idx_p, expected_weight_map, str(fitq_path))
+            except hx.HxFormatError as e:
+                errors.append(str(e))
+    elif is_sharded:
         for si, sm in enumerate(shards_meta):
             if layout_ok_by_shard.get(si, True) and shard_paths[si].is_file():
                 if pos_rel_by_shard.get(si, 0) != shard_sizes_actual[si]:
@@ -576,10 +662,11 @@ def verify_target(
     if is_sharded:
         file_sha = _file_sha256(fitq_path)
         active_shards = [
-            (si, shard_paths[si], shard_sizes_actual[si])
+            (si, shard_paths[si], shard_sizes_actual[si], shard_data_offsets[si] if is_v2 else 0)
             for si in range(len(shards_meta))
             if shard_paths[si].is_file() and shard_sizes_actual[si] > 0
         ]
+        want_shard_sha = is_v2 and check_payloads
         if len(active_shards) > 1 and n_workers > 1:
             shard_workers = min(n_workers, len(active_shards))
             inner_workers = max(1, n_workers // shard_workers)
@@ -589,28 +676,38 @@ def verify_target(
                         si,
                         spool.submit(
                             _verify_mmap_file,
-                            sp, sz_s, 0,
+                            sp, sz_s, doff_s,
                             tensor_jobs_by_shard.get(si, []),
                             gap_spans_by_shard.get(si, []),
-                            need_whole_sha=False,
+                            need_whole_sha=want_shard_sha,
                             pool_workers=inner_workers,
                         ),
                     )
-                    for si, sp, sz_s in active_shards
+                    for si, sp, sz_s, doff_s in active_shards
                 ]
-                for _si, sfut in sfuts:
-                    _, s_res, s_gaps = sfut.result()
+                for si, sfut in sfuts:
+                    got_ssha, s_res, s_gaps = sfut.result()
+                    if want_shard_sha and got_ssha != shards_meta[si].get("sha256"):
+                        errors.append(
+                            f"shard {shards_meta[si]['file']!r}: whole-shard SHA-256 mismatch "
+                            f"(computed {got_ssha[:16]} != manifest {str(shards_meta[si].get('sha256'))[:16]})"
+                        )
                     errors.extend(s_gaps)
                     results.extend(s_res)
         else:
-            for si, sp, sz_s in active_shards:
-                _, s_res, s_gaps = _verify_mmap_file(
-                    sp, sz_s, 0,
+            for si, sp, sz_s, doff_s in active_shards:
+                got_ssha, s_res, s_gaps = _verify_mmap_file(
+                    sp, sz_s, doff_s,
                     tensor_jobs_by_shard.get(si, []),
                     gap_spans_by_shard.get(si, []),
-                    need_whole_sha=False,
+                    need_whole_sha=want_shard_sha,
                     pool_workers=n_workers,
                 )
+                if want_shard_sha and got_ssha != shards_meta[si].get("sha256"):
+                    errors.append(
+                        f"shard {shards_meta[si]['file']!r}: whole-shard SHA-256 mismatch "
+                        f"(computed {got_ssha[:16]} != manifest {str(shards_meta[si].get('sha256'))[:16]})"
+                    )
                 errors.extend(s_gaps)
                 results.extend(s_res)
     elif file_size > 0:
@@ -662,8 +759,18 @@ def verify_target(
                 if not isinstance(wsha, str) or not hx._HEX64_RE.match(wsha):
                     errors.append("meta.drafter.target.weights_sha256: not 64 lowercase hex digits (SPEC §4.2.4)")
     folder_checks: dict[str, str] = {}
+    cfg_file = folder / "config.json"
+    if is_v2 and not is_drafter and cfg_file.is_file():
+        try:
+            cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
+            if isinstance(cfg_doc, dict) and "quantization_config" in cfg_doc:
+                qc = cfg_doc["quantization_config"]
+                want_qc = hx.quantization_config_dict(snapshot=str(snap), manifest=fitq_path.name)
+                if qc != want_qc:
+                    errors.append(f"{cfg_file}: quantization_config {qc!r} != expected {want_qc!r}")
+        except Exception as e:
+            errors.append(f"{cfg_file}: invalid JSON ({e})")
     if require_folder_files and not is_drafter:
-        cfg_file = folder / "config.json"
         if not cfg_file.is_file():
             errors.append(f"{folder}: missing config.json")
             folder_checks["config.json"] = "missing"
@@ -672,7 +779,8 @@ def verify_target(
                 json.loads(cfg_file.read_text(encoding="utf-8"))
                 folder_checks["config.json"] = "ok"
             except Exception as e:
-                errors.append(f"{cfg_file}: invalid JSON ({e})")
+                if not is_v2:
+                    errors.append(f"{cfg_file}: invalid JSON ({e})")
                 folder_checks["config.json"] = "invalid"
 
         tok_present = [f for f in TOKENIZER_CANDIDATES if (folder / f).is_file()]
@@ -747,6 +855,7 @@ def verify_target(
         "folder": str(folder),
         "version": hdr_ver,
         "snapshot": snap,
+        "tile_order": (str(hdr.get("tile_order")) if is_v2 else "row_major"),
         "is_drafter": is_drafter,
         "file_bytes": file_size,
         "total_bytes": total_disk_bytes,

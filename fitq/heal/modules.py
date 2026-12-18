@@ -226,7 +226,7 @@ class GroupedFitq2PackedExperts(nn.Module):
                 for start in range(0, len(items), 32):
                     sub = items[start : start + 32]
                     M = len(sub)
-                    raw_all = np.concatenate([hx._raw(tn, "streams").view("<u4") for _, tn in sub])
+                    raw_all = np.concatenate([hx._streams_u32_rowmajor(tn) for _, tn in sub])
                     if cc.pm.is_split:
                         st = split_streams_to_states(raw_all, cc, M * N_e, K_e, sub[0][1], device=device)
                     else:

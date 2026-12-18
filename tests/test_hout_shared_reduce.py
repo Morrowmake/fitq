@@ -557,7 +557,7 @@ def _write_test_fitq(out_path: Path, *, sharded: bool) -> Path:
             "a8_block_size": 128,
             "model": {"model_type": "qwen3", "config_sha256": "a" * 64},
         }
-        dw = hx.DirectWriter(out_path, hx.NAMES_01, shard_bytes=4096)
+        dw = hx.DirectWriter(out_path.parent if out_path.suffix == ".fitq" else out_path, hx.NAMES_01, shard_bytes=4096)
     else:
         meta = {"snapshot": "1.0", "partial": None, "names": hx.NAMES_01.as_dict()}
         dw = hx.DirectWriter(out_path, hx.NAMES_01)
@@ -566,8 +566,8 @@ def _write_test_fitq(out_path: Path, *, sharded: bool) -> Path:
     dw.begin(meta)
     for r in recs:
         dw.put(r)
-    dw.finish()
-    return out_path
+    res = dw.finish()
+    return Path(res["path"])
 
 
 def test_parallel_fitq_verify_exact_receipt_parity_and_planted_corruption_red(tmp_path: Path):
@@ -585,9 +585,11 @@ def test_parallel_fitq_verify_exact_receipt_parity_and_planted_corruption_red(tm
 
         # Plant 1-byte payload corruption -> BOTH workers=1 and workers=4 MUST fail RED with identical error output!
         if sharded:
-            corrupt_target = sorted(sub.glob("*.fitq.shard"))[-1]
+            corrupt_target = sorted(sub.glob("*.safetensors"))[-1]
+            with open(corrupt_target, "rb") as sf:
+                doff, _, _ = hx.read_safetensors_header(sf, corrupt_target.stat().st_size, corrupt_target.name)
             raw = bytearray(corrupt_target.read_bytes())
-            raw[len(raw) // 2] ^= 0x01
+            raw[doff] ^= 0x01
             corrupt_target.write_bytes(bytes(raw))
         else:
             raw = bytearray(fp.read_bytes())

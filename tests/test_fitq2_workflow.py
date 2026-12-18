@@ -352,17 +352,19 @@ def _make_tiny_drafter_ckpt(root: Path) -> Path:
 
 
 def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path: Path):
-    target_20 = _make_tiny_target_fitq(tmp_path / "target20.fitq", fmt="2.0-dev")
+    target_20 = _make_tiny_target_fitq(tmp_path / "target20", fmt="2.0-dev")
     target_10 = _make_tiny_target_fitq(tmp_path / "target10.fitq", fmt="1.0")
     ddir = _make_tiny_drafter_ckpt(tmp_path)
 
-    # 1. FITQ 2.0-dev plain8 drafter (FP32 scales + required_features + verify PASS + pairs PASS)
-    out_p8 = tmp_path / "drafter20_plain8.fitq"
+    # 1. FITQ 2.0-dev plain8 drafter (safetensors folder + FP32 scales + verify PASS + pairs PASS)
+    out_p8 = tmp_path / "drafter20_plain8"
     rc = fq_drafter.main([
         "--model", str(ddir), "--target", str(target_20), "--out", str(out_p8),
         "--format", "2.0-dev", "--linear", "plain8", "--device", "cpu",
     ])
     assert rc == 0
+    assert (out_p8 / "fitq_manifest.json").is_file()
+    assert (out_p8 / "model.safetensors").is_file()
     rep_p8 = verify_target(out_p8, check_payloads=True)
     assert rep_p8["ok"], f"verify_target failed: {rep_p8['errors']}"
     assert rep_p8["snapshot"] == "2.0-dev"
@@ -383,7 +385,7 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
     # 2. FITQ 2.0-dev packed drafters (fq4 + fq6) with FP32 scales + verify PASS
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     for code_name in ("fq4", "fq6"):
-        out_pk = tmp_path / f"drafter20_{code_name}.fitq"
+        out_pk = tmp_path / f"drafter20_{code_name}"
         rc_pk = fq_drafter.main([
             "--model", str(ddir), "--target", str(target_20), "--out", str(out_pk),
             "--format", "2.0-dev", "--linear", code_name, "--effort", "keep64", "--device", dev,
@@ -397,6 +399,7 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
             assert "required_features" not in f.meta
             qname = "model.layers.0.self_attn.q_proj.weight"
             assert f.entry(qname)["code"] == code_name
+            assert f.entry(qname)["tile_order"] == "input_major"
             assert "s_row_dtype" not in f.entry(qname)
             assert f.packed(qname)["s_row"].dtype == torch.float32
 

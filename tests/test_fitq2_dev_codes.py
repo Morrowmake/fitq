@@ -102,7 +102,7 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
     w.abort()
 
     # 2. Writing FP16 linear s_row into container v2 (2.0-dev) must fail
-    p_bad_fp16 = tmp_path / "bad_fp16.fitq"
+    p_bad_fp16 = tmp_path / "bad_fp16"
     w = Writer(p_bad_fp16, tmp_path / "spool_badfp16", names=NAMES_01)
     w.add(rec_lin_fp16)
     with pytest.raises(HxFormatError, match="FP32 linear s_row"):
@@ -110,7 +110,7 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
     w.abort()
 
     # 2b. Obsolete 'fp32_scales' required_feature is refused on container v2
-    p_bad_rf = tmp_path / "bad_rf.fitq"
+    p_bad_rf = tmp_path / "bad_rf"
     w = Writer(p_bad_rf, tmp_path / "spool_badrf", names=NAMES_01)
     w.add(rec_lin)
     with pytest.raises(HxFormatError, match="fp32_scales"):
@@ -118,17 +118,19 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
     w.abort()
 
     # 3. Valid container v2 write with mandatory FP32 linear scales + FP16 table scales + optional_extensions
-    p_ok = tmp_path / "ok20.fitq"
+    p_ok = tmp_path / "ok20"
     w = Writer(p_ok, tmp_path / "spool_ok", names=NAMES_01)
     w.add(rec_lin)
     w.add(tbl_rec)
     w.close(_base_meta_20(optional_extensions={"draft_note": "m1"}))
 
-    raw_bytes = p_ok.read_bytes()
-    assert int.from_bytes(raw_bytes[4:8], "little") == FORMAT_VERSION_20
+    assert (p_ok / "fitq_manifest.json").is_file()
+    assert (p_ok / "model.safetensors").is_file()
+    assert (p_ok / "model.safetensors.index.json").is_file()
     with fitq_read(p_ok) as f:
         assert f.version == FORMAT_VERSION_20
         assert f.snapshot == "2.0-dev"
+        assert f.tile_order == "input_major"
         assert "required_features" not in f.meta
         assert f.meta["optional_extensions"] == {"draft_note": "m1"}
         assert "s_row_dtype" not in f.entry(rec_lin.name)
@@ -144,22 +146,18 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
 
     # 4. Planted-fault RED: inject an unknown feature into meta.required_features -> reader MUST hard-refuse
     #    even if meta.snapshot is an unknown future string (bound to container version >= 2, not snapshot!)
-    raw = bytearray(raw_bytes)
-    H = int.from_bytes(raw[8:16], "little")
-    hdr = json.loads(raw[PREFIX_BYTES:PREFIX_BYTES + H].rstrip(b" ").decode("utf-8"))
+    p_unknown = tmp_path / "unknown_feat"
+    p_unknown.mkdir()
+    for ch in p_ok.iterdir():
+        (p_unknown / ch.name).write_bytes(ch.read_bytes())
+    hdr = json.loads((p_unknown / "fitq_manifest.json").read_text(encoding="utf-8"))
     meta_mut = dict(hdr["meta"])
     for k in ("signature", "weights_sha256"):
         meta_mut.pop(k, None)
     meta_mut["snapshot"] = "2.9-future"
     meta_mut["required_features"] = ["future_lora_v99"]
     new_text = header10_text(meta_mut, hdr["tensors"], version=FORMAT_VERSION_20)
-    new_H = ((PREFIX_BYTES + len(new_text) + 63) // 64) * 64 - PREFIX_BYTES
-    p_unknown = tmp_path / "unknown_feat.fitq"
-    p_unknown.write_bytes(
-        FORMAT_MAGIC + FORMAT_VERSION_20.to_bytes(4, "little") + new_H.to_bytes(8, "little")
-        + new_text + b" " * (new_H - len(new_text))
-        + bytes(raw[PREFIX_BYTES + H:])
-    )
+    (p_unknown / "fitq_manifest.json").write_bytes(new_text)
     with pytest.raises(HxFormatError, match="future_lora_v99"):
         fitq_read(p_unknown)
 
@@ -209,7 +207,7 @@ def test_all_15_fq_codes_gpu_encode_decode_container_roundtrip(code_name: str, t
         rot_out=1,
         role="mlp",
     )
-    out_path = tmp_path / f"{code_name}.fitq"
+    out_path = tmp_path / f"dir_{code_name}"
     w = Writer(out_path, tmp_path / f"spool_{code_name}", names=NAMES_01)
     w.add(rec)
     w.close(_base_meta_20())
@@ -235,11 +233,14 @@ def test_all_15_fq_codes_gpu_encode_decode_container_roundtrip(code_name: str, t
         rel_err = float((W.cpu() - w_read).pow(2).sum() / W.cpu().pow(2).sum())
         assert rel_err < 0.85, f"{code_name}: unexpectedly high rel_err={rel_err}"
 
-    # Planted-fault RED: flip 1 byte in payload -> reader MUST refuse
-    corrupt = bytearray(out_path.read_bytes())
+    # Planted-fault RED: flip 1 byte in shard -> reader MUST refuse
+    p_bad = tmp_path / f"{code_name}_corrupt"
+    p_bad.mkdir()
+    for ch in out_path.iterdir():
+        (p_bad / ch.name).write_bytes(ch.read_bytes())
+    corrupt = bytearray((p_bad / "model.safetensors").read_bytes())
     corrupt[-1] ^= 0x01
-    p_bad = tmp_path / f"{code_name}_corrupt.fitq"
-    p_bad.write_bytes(corrupt)
+    (p_bad / "model.safetensors").write_bytes(corrupt)
     with pytest.raises(HxFormatError):
         fitq_read(p_bad)
 
@@ -342,7 +343,7 @@ def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
     out_dir.mkdir()
     (out_dir / "config.json").write_text("{}\n")
     (out_dir / "tokenizer.json").write_text("{}\n")
-    out_path = out_dir / "model.fitq"
+    out_path = out_dir
     refs = []
     w = Writer(out_path, tmp_path / "spool_draft", names=NAMES_01)
     for eidx in range(2):

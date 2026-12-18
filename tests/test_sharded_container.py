@@ -106,20 +106,21 @@ def test_sharded_vs_single_file_roundtrip_dedup_and_weights_sha256(tmp_path: Pat
     for d in (dir_single, dir_shard_a, dir_shard_b, dir_direct):
         _add_folder_files(d)
 
-    # 1. Single-file v2 write
-    w1 = Writer(dir_single / "model.fitq", tmp_path / "sp1", names=NAMES_01)
+    # 1. Single-shard v2 safetensors write
+    w1 = Writer(dir_single, tmp_path / "sp1", names=NAMES_01)
     for r in recs_a:
         w1.add(r)
-    w1.close(_meta_v2())
+    res_s = w1.close(_meta_v2())
+    assert len(res_s["shards"]) == 1 and res_s["shards"][0]["file"] == "model.safetensors"
 
-    # 2. Sharded v2 write (small target shard size so each storage group emits distinct shards)
-    w2 = Writer(dir_shard_a / "model.fitq", tmp_path / "sp2", names=NAMES_01, shard_bytes=4096)
+    # 2. Multi-shard v2 safetensors write (small target shard size so each storage group emits distinct shards)
+    w2 = Writer(dir_shard_a, tmp_path / "sp2", names=NAMES_01, shard_bytes=4096)
     for r in recs_a:
         w2.add(r)
     res_a = w2.close(_meta_v2())
 
-    # 3. DirectWriter sharded write (must produce byte-identical entry + shard files to Writer)
-    dw = DirectWriter(dir_direct / "model.fitq", NAMES_01, shard_bytes=4096)
+    # 3. DirectWriter sharded write (must produce byte-identical manifest, index, and shard files to Writer)
+    dw = DirectWriter(dir_direct, NAMES_01, shard_bytes=4096)
     for r in recs_a:
         dw.plan(r)
     dw.begin(_meta_v2())
@@ -127,7 +128,8 @@ def test_sharded_vs_single_file_roundtrip_dedup_and_weights_sha256(tmp_path: Pat
         dw.put(r)
     dw.finish()
 
-    assert (dir_direct / "model.fitq").read_bytes() == (dir_shard_a / "model.fitq").read_bytes()
+    assert (dir_direct / "fitq_manifest.json").read_bytes() == (dir_shard_a / "fitq_manifest.json").read_bytes()
+    assert (dir_direct / "model.safetensors.index.json").read_bytes() == (dir_shard_a / "model.safetensors.index.json").read_bytes()
     for sm in res_a["shards"]:
         assert (dir_direct / sm["file"]).read_bytes() == (dir_shard_a / sm["file"]).read_bytes()
 
@@ -150,7 +152,7 @@ def test_sharded_vs_single_file_roundtrip_dedup_and_weights_sha256(tmp_path: Pat
     assert rep_shard["total_bytes"] > rep_shard["file_bytes"]
 
     H_s, hdr_s = header(dir_shard_a)
-    assert expected_size(hdr_s) == PREFIX_BYTES + H_s
+    assert expected_size(hdr_s) == H_s
     assert expected_shard_sizes(hdr_s) == [s["bytes"] for s in res_a["shards"]]
 
     with fitq_read(dir_single) as f1, fitq_read(dir_shard_a) as f2:
@@ -165,7 +167,7 @@ def test_sharded_vs_single_file_roundtrip_dedup_and_weights_sha256(tmp_path: Pat
                 assert torch.equal(f1.table_rows(name, idx), f2.table_rows(name, idx))
 
     # 6. HF/Xet dedup proof: modifying only experts keeps native/core/tables shards byte-identical!
-    w3 = Writer(dir_shard_b / "model.fitq", tmp_path / "sp3", names=NAMES_01, shard_bytes=4096)
+    w3 = Writer(dir_shard_b, tmp_path / "sp3", names=NAMES_01, shard_bytes=4096)
     for r in recs_b:
         w3.add(r)
     res_b = w3.close(_meta_v2())
@@ -186,11 +188,12 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
     recs = _make_sample_records(seed=21)
     base_dir = tmp_path / "good"
     _add_folder_files(base_dir)
-    w = Writer(base_dir / "model.fitq", tmp_path / "sp_good", names=NAMES_01, shard_bytes=4096)
+    w = Writer(base_dir, tmp_path / "sp_good", names=NAMES_01, shard_bytes=4096)
     for r in recs:
         w.add(r)
     res = w.close(_meta_v2())
     first_shard = res["shards"][0]["file"]
+    first_doff = res["shards"][0]["data_offset"]
 
     def _clone(tag: str) -> Path:
         dst = tmp_path / tag
@@ -211,7 +214,7 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
     d_trunc = _clone("trunc_shard")
     raw_sh = (d_trunc / first_shard).read_bytes()
     (d_trunc / first_shard).write_bytes(raw_sh[:-1])
-    with pytest.raises(HxFormatError, match="header declares"):
+    with pytest.raises(HxFormatError, match="manifest declares"):
         fitq_read(d_trunc)
     with pytest.raises(VerifyError, match="header declared"):
         verify_target(d_trunc, check_payloads=True)
@@ -219,55 +222,31 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
     # Fault 3: 1-bit flip inside shard payload (exact size preserved)
     d_flip = _clone("flip_shard")
     ba = bytearray((d_flip / first_shard).read_bytes())
-    ba[0] ^= 0x01
+    ba[first_doff] ^= 0x01
     (d_flip / first_shard).write_bytes(bytes(ba))
     with pytest.raises(HxFormatError, match="sha256 mismatch"):
         fitq_read(d_flip)
     with pytest.raises(VerifyError, match="SHA-256 mismatch"):
         verify_target(d_flip, check_payloads=True)
 
-    # Fault 4: non-zero byte inside 64B alignment gap of a shard
+    # Fault 4: non-zero byte inside 16 KiB shard padding tensor (__fitq_shard_pad)
     d_gap = _clone("gap_shard")
-    _, hdr = header(d_gap)
-    # Find a shard with > 1 part where an alignment gap exists
-    gap_target = None
-    for si, sm in enumerate(hdr["meta"]["shards"]):
-        pos = 0
-        for tn in sorted(n for n, e in hdr["tensors"].items() if e["shard"] == si):
-            for pn in sorted(hdr["tensors"][tn]["parts"]):
-                off, nb = hdr["tensors"][tn]["parts"][pn]
-                if off > pos:
-                    gap_target = (sm["file"], pos)
-                    break
-                pos = off + nb
-            if gap_target is not None:
-                break
-        if gap_target is not None:
-            break
-    if gap_target is not None:
-        gfile, gpos = gap_target
-        gba = bytearray((d_gap / gfile).read_bytes())
-        gba[gpos] = 0x5A
-        (d_gap / gfile).write_bytes(bytes(gba))
-        with pytest.raises(HxFormatError, match="gap"):
-            fitq_read(d_gap)
-        with pytest.raises(VerifyError, match="gap"):
-            verify_target(d_gap, check_payloads=True)
+    gba = bytearray((d_gap / first_shard).read_bytes())
+    gba[-1] = 0x5A
+    (d_gap / first_shard).write_bytes(bytes(gba))
+    with pytest.raises(HxFormatError, match="padding"):
+        fitq_read(d_gap)
+    with pytest.raises(VerifyError, match="padding"):
+        verify_target(d_gap, check_payloads=True)
 
     # Fault 5: path traversal in meta.shards[].file
     d_trav = _clone("trav_shard")
-    raw_e = bytearray((d_trav / "model.fitq").read_bytes())
-    H = int.from_bytes(raw_e[8:16], "little")
-    hdr_t = json.loads(raw_e[PREFIX_BYTES:PREFIX_BYTES + H].rstrip(b" ").decode("utf-8"))
+    hdr_t = json.loads((d_trav / "fitq_manifest.json").read_text(encoding="utf-8"))
     meta_t = {k: v for k, v in hdr_t["meta"].items() if k not in ("signature", "weights_sha256")}
     meta_t["shards"] = [dict(s) for s in meta_t["shards"]]
-    meta_t["shards"][0]["file"] = "../escape.fitq.shard"
+    meta_t["shards"][0]["file"] = "../escape.safetensors"
     nt = header10_text(meta_t, hdr_t["tensors"], version=FORMAT_VERSION_20)
-    nH = ((PREFIX_BYTES + len(nt) + 63) // 64) * 64 - PREFIX_BYTES
-    (d_trav / "model.fitq").write_bytes(
-        FORMAT_MAGIC + FORMAT_VERSION_20.to_bytes(4, "little") + nH.to_bytes(8, "little")
-        + nt + b" " * (nH - len(nt))
-    )
+    (d_trav / "fitq_manifest.json").write_bytes(nt)
     with pytest.raises(HxFormatError, match="plain filename"):
         fitq_read(d_trav)
 
@@ -278,7 +257,7 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
         layer=0, shape=(32, 32), u8=torch.ones((32, 32), dtype=torch.uint8), s_row=sub_s,
         sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
     )
-    w_sub = Writer(tmp_path / "sub.fitq", tmp_path / "sp_sub", names=NAMES_01)
+    w_sub = Writer(tmp_path / "sub_v2", tmp_path / "sp_sub", names=NAMES_01)
     with pytest.raises(HxFormatError, match="normal"):
         w_sub.add(rec_sub)
     w_sub.abort()
@@ -294,7 +273,7 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
 
     # Fault 8: crash-safe refusal of in-place overwrite onto an existing sharded checkpoint
     d_ow = _clone("overwrite_sharded")
-    w_ow = Writer(d_ow / "model.fitq", tmp_path / "sp_ow", names=NAMES_01, shard_bytes=4096)
+    w_ow = Writer(d_ow, tmp_path / "sp_ow", names=NAMES_01, shard_bytes=4096)
     for r in recs:
         w_ow.add(r)
     with pytest.raises(HxFormatError, match="refusing to overwrite"):
