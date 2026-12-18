@@ -1262,10 +1262,19 @@ def _load_tokenizer(model_dir: Path, *, trust_remote_code: bool = False) -> Any:
     except ImportError as e:
         raise IngestError(f"transformers is required to tokenize plain calibration text: {e}") from e
     trc = bool(trust_remote_code) or os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
+    compat_dir = Path(model_dir) / "tokenizer-compat"
     try:
         return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc, local_files_only=True)
-    except Exception:
-        return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc)
+    except Exception as first_err:
+        if compat_dir.is_dir():
+            try:
+                return AutoTokenizer.from_pretrained(str(compat_dir), trust_remote_code=False, local_files_only=True)
+            except Exception:
+                pass
+        try:
+            return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc)
+        except Exception:
+            raise first_err
 
 
 def _norm_dedup_text(text: str) -> str:

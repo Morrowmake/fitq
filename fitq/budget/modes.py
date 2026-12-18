@@ -474,6 +474,55 @@ def compute_blended_expert_weights(
     return w_raw / w_mean
 
 
+def compute_pure_per_hit_expert_weights(
+    fisher_by_domain: dict[str, np.ndarray | list[float]],
+    hits_by_domain: dict[str, np.ndarray | list[int] | list[float]],
+    *,
+    n_experts: int,
+    k0: float = BLENDED_EB_K0,
+    fisher_beta: float = BLENDED_FISHER_BETA,
+) -> np.ndarray:
+    """Compute pure per-hit Fisher per-expert importance weights (zero frequency penalty, zero domain dilution).
+
+    Formula:
+      1. Sum raw Fisher damage and routed hits across all active domains:
+         ``F_tot_e = sum_d F_{d,e}``, ``H_tot_e = sum_d H_{d,e}``.
+      2. Pure per-hit sensitivity: ``r_e = F_tot_e / H_tot_e`` on active experts (``H_tot_e > 0``), else ``0``.
+      3. Empirical-Bayes shrinkage toward the layer active-expert mean with prior ``k0`` (default ``64``):
+         ``r_eb_e = (H_tot_e * r_e + k0 * mean(r[H_tot > 0])) / (H_tot_e + k0)``.
+      4. Power damping ``w_e = r_eb_e ** fisher_beta``, normalized to mean ``1.0``.
+    """
+    n_e = int(n_experts)
+    if n_e <= 0:
+        raise FisherSensitivityError(f"n_experts must be > 0, got {n_experts!r}")
+
+    tot_f = np.zeros(n_e, dtype=np.float64)
+    tot_h = np.zeros(n_e, dtype=np.float64)
+    for dom in sorted(hits_by_domain.keys()):
+        h_raw = hits_by_domain.get(dom)
+        f_raw = fisher_by_domain.get(dom)
+        if h_raw is None or f_raw is None:
+            continue
+        h_arr = np.maximum(0.0, np.asarray(h_raw, dtype=np.float64))
+        f_arr = np.maximum(0.0, np.asarray(f_raw, dtype=np.float64))
+        if h_arr.shape != (n_e,) or f_arr.shape != (n_e,) or not (np.all(np.isfinite(h_arr)) and np.all(np.isfinite(f_arr))):
+            raise FisherSensitivityError(f"invalid fisher/hits vectors for domain {dom!r}")
+        tot_h += h_arr
+        tot_f += f_arr
+
+    if float(tot_h.sum()) <= 0.0:
+        return np.ones(n_e, dtype=np.float64)
+
+    act = tot_h > 0.0
+    r_e = np.where(act, tot_f / np.maximum(tot_h, 1e-12), 0.0)
+    r_eb, _ = shrink_expert_fisher_eb(r_e, tot_h, k0=max(0.0, float(k0)))
+    w_raw = np.power(np.maximum(r_eb, 0.0), float(fisher_beta))
+    w_mean = float(w_raw.mean())
+    if not math.isfinite(w_mean) or w_mean <= 1e-18:
+        return np.ones(n_e, dtype=np.float64)
+    return w_raw / w_mean
+
+
 def _hash_file_into(h: "hashlib._Hash", fp: Path) -> None:
     with open(fp, "rb") as f:
         while True:

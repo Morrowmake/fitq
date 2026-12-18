@@ -790,7 +790,13 @@ def try_load_model_tokenizer(model_dir: Path | str | None) -> Any:
     try:
         from transformers import AutoTokenizer
         trc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
-        return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc, local_files_only=True)
+        try:
+            return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc, local_files_only=True)
+        except Exception:
+            compat = mp / "tokenizer-compat"
+            if compat.is_dir():
+                return AutoTokenizer.from_pretrained(str(compat), trust_remote_code=False, local_files_only=True)
+            return None
     except Exception:
         return None
 

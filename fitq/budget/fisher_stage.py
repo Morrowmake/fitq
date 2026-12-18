@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 from typing import Any
 
@@ -301,17 +302,22 @@ def load_expert_fisher_weights(
     if sensitivity_dir is None or int(n_experts) <= 1 or scoring_mode == "uniform":
         return None
     from fitq.budget.automap import _iter_sens_docs
-    from fitq.budget.modes import compute_blended_expert_weights
+    from fitq.budget.modes import compute_blended_expert_weights, compute_pure_per_hit_expert_weights
 
-    use_blended = str(scoring_mode).strip().lower() == "blended"
+    env_mode = os.environ.get("FITQ_EXPERT_SCORING_MODE", "").strip().lower()
+    eff_mode = env_mode if (env_mode and str(scoring_mode).strip().lower() == "blended") else str(scoring_mode).strip().lower()
+    use_blended = eff_mode == "blended"
+    use_pure_per_hit = eff_mode == "pure_per_hit"
     out: dict[str, dict[int, list[float]]] = {"gate_up": {}, "down": {}}
     found = False
     for _fp, doc in _iter_sens_docs(sensitivity_dir):
         ef = doc.get("expert_fisher")
         if not isinstance(ef, dict):
             continue
+        doc_override = str(ef.get("scoring_mode") or "").strip().lower()
         k0_doc = float(ef.get("eb_k0", DEFAULT_EB_K0))
         blended_tbl = ef.get("blended_weights") if isinstance(ef.get("blended_weights"), dict) else None
+        direct_tbl = ef.get("direct_weights") if isinstance(ef.get("direct_weights"), dict) else None
         by_dom_all = ef.get("by_domain") if isinstance(ef.get("by_domain"), dict) else None
         hits_src = ef.get("hits_by_domain") if isinstance(ef.get("hits_by_domain"), dict) else doc.get("route_counts")
         if not isinstance(hits_src, dict):
@@ -321,7 +327,8 @@ def load_expert_fisher_weights(
             if not isinstance(by_l, dict):
                 continue
             bl_kind = blended_tbl.get(kind) if (use_blended and isinstance(blended_tbl, dict)) else None
-            bd_kind = by_dom_all.get(kind) if (use_blended and isinstance(by_dom_all, dict)) else None
+            dir_kind = direct_tbl.get(kind) if (doc_override == "direct_override" and isinstance(direct_tbl, dict)) else None
+            bd_kind = by_dom_all.get(kind) if ((use_blended or use_pure_per_hit) and isinstance(by_dom_all, dict)) else None
             for lk, vec in by_l.items():
                 if not isinstance(vec, list) or len(vec) != int(n_experts):
                     continue
@@ -329,6 +336,29 @@ def load_expert_fisher_weights(
                     li = int(lk)
                 except (TypeError, ValueError):
                     continue
+                if isinstance(dir_kind, dict) and isinstance(dir_kind.get(lk), list) and len(dir_kind[lk]) == int(n_experts):
+                    dvals = [max(0.0, float(x)) for x in dir_kind[lk]]
+                    if dvals and all(math.isfinite(x) for x in dvals) and sum(dvals) > 1e-18:
+                        mu_d = sum(dvals) / float(len(dvals))
+                        out[kind][li] = [x / mu_d for x in dvals]
+                        found = True
+                        continue
+                if use_pure_per_hit and isinstance(bd_kind, dict) and isinstance(hits_src, dict):
+                    dom_f_p: dict[str, list[float]] = {}
+                    dom_h_p: dict[str, list[float]] = {}
+                    for d, d_by_l in hits_src.items():
+                        if isinstance(d_by_l, dict) and isinstance(d_by_l.get(lk), list) and len(d_by_l[lk]) == int(n_experts):
+                            dom_h_p[str(d)] = d_by_l[lk]
+                    for d, d_by_l in bd_kind.items():
+                        if isinstance(d_by_l, dict) and isinstance(d_by_l.get(lk), list) and len(d_by_l[lk]) == int(n_experts):
+                            dom_f_p[str(d)] = d_by_l[lk]
+                    if dom_f_p and dom_h_p:
+                        w_pph = compute_pure_per_hit_expert_weights(
+                            dom_f_p, dom_h_p, n_experts=int(n_experts), k0=k0_doc, fisher_beta=float(beta),
+                        )
+                        out[kind][li] = w_pph.tolist()
+                        found = True
+                        continue
                 if use_blended:
                     if isinstance(bl_kind, dict) and isinstance(bl_kind.get(lk), list) and len(bl_kind[lk]) == int(n_experts):
                         try:

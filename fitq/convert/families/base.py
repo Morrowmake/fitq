@@ -414,7 +414,13 @@ class FamilyAdapter(ABC):
         from transformers import AutoTokenizer
 
         trust_rc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
-        return AutoTokenizer.from_pretrained(self.path, trust_remote_code=trust_rc)
+        try:
+            return AutoTokenizer.from_pretrained(self.path, trust_remote_code=trust_rc)
+        except Exception:
+            compat = Path(self.path) / "tokenizer-compat"
+            if compat.is_dir():
+                return AutoTokenizer.from_pretrained(str(compat), trust_remote_code=False, local_files_only=True)
+            raise
 
     def config_json(self) -> dict:
         return json.loads((self.path / "config.json").read_text())
