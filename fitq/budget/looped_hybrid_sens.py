@@ -213,27 +213,11 @@ def _standin_cache_budget_bytes(num_shards: int) -> int:
         except ValueError:
             pass
 
-    avail_candidates: list[int] = []
-    # Linux cgroup v2 memory headroom (honors container/job RAM limits like fitq --host-gib)
-    try:
-        cg_max_s = Path("/sys/fs/cgroup/memory.max").read_text(encoding="utf-8").strip()
-        cg_cur_s = Path("/sys/fs/cgroup/memory.current").read_text(encoding="utf-8").strip()
-        if cg_max_s.isdigit() and cg_cur_s.isdigit():
-            avail_candidates.append(max(0, int(cg_max_s) - int(cg_cur_s)))
-    except OSError:
-        pass
-    try:
-        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
-            if ln.startswith("MemAvailable:"):
-                parts = ln.split()
-                if len(parts) >= 2 and parts[1].isdigit():
-                    avail_candidates.append(int(parts[1]) * 1024)
-                break
-    except OSError:
-        pass
-    if not avail_candidates:
+    from fitq.convert.runner import available_host_ram_bytes
+
+    headroom = available_host_ram_bytes(fallback=None)
+    if headroom is None:
         return 4 << 30
-    headroom = min(avail_candidates)
     if headroom < (8 << 30):
         return 0
     # Use at most 20% of available headroom across all shards, capped at 12 GiB/shard
