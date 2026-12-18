@@ -245,7 +245,7 @@ def compute_trd_expert_sensitivity(
                 nxt_l = sched[app_idx + 1][0] if app_idx + 1 < len(sched) else None
                 with ple_ctx(arch, [l_i], ids, max_bytes=None):
                     lmod = prefetcher.build(l_i, nxt_l)
-                    ex = arch.experts_module(lmod) if hasattr(arch, "experts_module") else None
+                    ex = arch.experts(lmod) if hasattr(arch, "experts") else None
                     if ex is not None:
                         _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                         W_gu = ex.gate_up_proj  # [E, 2*I or I, D]
@@ -420,6 +420,12 @@ def compute_trd_expert_sensitivity(
         if own_pool is not None:
             own_pool.shutdown(wait=False)
 
+    if not weights_out["gate_up"] or not weights_out["down"]:
+        raise RuntimeError(
+            f"compute_trd_expert_sensitivity: captured 0 MoE expert layers on {model_path} "
+            f"(refusing empty direct_weights)"
+        )
+
     return {
         "schema": "fitq-trd-expert-sens/1",
         "model": str(model_path),
@@ -452,6 +458,17 @@ def patch_sensitivity_dir_with_trd(
         doc = json.loads(fp.read_text(encoding="utf-8"))
         if isinstance(doc.get("expert_fisher"), dict):
             ef = dict(doc["expert_fisher"])
+            base_gu = ef.get("gate_up") if isinstance(ef.get("gate_up"), dict) else {}
+            base_dn = ef.get("down") if isinstance(ef.get("down"), dict) else {}
+            trd_gu = (trd_doc.get("direct_weights") or {}).get("gate_up") or {}
+            trd_dn = (trd_doc.get("direct_weights") or {}).get("down") or {}
+            miss_gu = sorted(set(base_gu.keys()) - set(trd_gu.keys()))
+            miss_dn = sorted(set(base_dn.keys()) - set(trd_dn.keys()))
+            if not trd_gu or not trd_dn or miss_gu or miss_dn:
+                raise RuntimeError(
+                    f"patch_sensitivity_dir_with_trd: incomplete tr(D) coverage "
+                    f"(missing gate_up={miss_gu[:5]}, down={miss_dn[:5]})"
+                )
             ef["scoring_mode"] = "direct_override"
             ef["direct_source"] = "trd_per_use_output_energy"
             ef["direct_prior_uses"] = float(trd_doc["prior_uses"])

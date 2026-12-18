@@ -336,13 +336,20 @@ def load_expert_fisher_weights(
                     li = int(lk)
                 except (TypeError, ValueError):
                     continue
-                if isinstance(dir_kind, dict) and isinstance(dir_kind.get(lk), list) and len(dir_kind[lk]) == int(n_experts):
+                if doc_override == "direct_override":
+                    if not (isinstance(dir_kind, dict) and isinstance(dir_kind.get(lk), list) and len(dir_kind[lk]) == int(n_experts)):
+                        raise FisherSensitivityError(
+                            f"expert_fisher.scoring_mode='direct_override' missing valid direct_weights[{kind!r}][{lk!r}]"
+                        )
                     dvals = [max(0.0, float(x)) for x in dir_kind[lk]]
-                    if dvals and all(math.isfinite(x) for x in dvals) and sum(dvals) > 1e-18:
-                        mu_d = sum(dvals) / float(len(dvals))
-                        out[kind][li] = [x / mu_d for x in dvals]
-                        found = True
-                        continue
+                    if not (dvals and all(math.isfinite(x) for x in dvals) and sum(dvals) > 1e-18):
+                        raise FisherSensitivityError(
+                            f"expert_fisher.scoring_mode='direct_override' has invalid/zero direct_weights[{kind!r}][{lk!r}]"
+                        )
+                    mu_d = sum(dvals) / float(len(dvals))
+                    out[kind][li] = [x / mu_d for x in dvals]
+                    found = True
+                    continue
                 if use_pure_per_hit and isinstance(bd_kind, dict) and isinstance(hits_src, dict):
                     dom_f_p: dict[str, list[float]] = {}
                     dom_h_p: dict[str, list[float]] = {}
