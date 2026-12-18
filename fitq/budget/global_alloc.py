@@ -666,13 +666,6 @@ def _best_subset_for_layer(
         return tuple(range(n_cands)), picks, val
 
     if k_cap == 1:
-        if isinstance(table, tuple) and len(table) == 2 and table[1] is True:
-            c_arr = table[0]
-            col_sums = lag_l[:, c_arr].sum(axis=0)
-            v_min = float(col_sums.min())
-            best_pos = int(np.nonzero(col_sums <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
-            best_c = int(c_arr[best_pos])
-            return (best_c,), np.full(n_rows, best_c, dtype=np.int64), float(col_sums[best_pos])
         col_sums = lag_l.sum(axis=0)
         v_min = float(col_sums.min())
         best_c = int(np.nonzero(col_sums <= v_min + 1e-15 * max(1.0, abs(v_min)))[0][0])
@@ -817,7 +810,7 @@ def _solve_lagrangian_layer_capped(
             l_subs_min: list[tuple[int, ...]] = []
             l_picks_min: list[np.ndarray] = []
             for lo_m, tbl in zip(layer_objs, layer_tables):
-                c0 = int(tbl[0][0]) if (isinstance(tbl, tuple) and len(tbl) in (2, 3, 4) and tbl[-1] is True) else 0
+                c0 = int(tbl[0][0]) if (isinstance(tbl, tuple) and len(tbl) in (3, 4) and tbl[-1] is True) else 0
                 l_subs_min.append((c0,))
                 l_picks_min.append(np.full(lo_m.shape[0], c0, dtype=np.int64))
             return hi, d_min, l_subs_min, l_picks_min
@@ -987,7 +980,6 @@ def solve_global_per_expert(
     max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
     expert_safe_floor: bool = False,
-    layer_safe_floor_widths: dict[int, str] | None = None,
     allowed_expert_widths: tuple[str, ...] | None = None,
     cand_widths: tuple[str, ...] | None = None,
     fmt: str = "1.0",
@@ -1043,11 +1035,9 @@ def solve_global_per_expert(
             and u.layer in p_true_by_layer
             and len(p_true_by_layer[u.layer]) == n_experts
         ):
-            lf_w = layer_safe_floor_widths.get(int(u.layer)) if layer_safe_floor_widths else None
-            eff_floor_bits = max(floor_bits, float(w_bits[lf_w])) if (lf_w is not None and lf_w in w_bits) else floor_bits
             cands = tuple(
                 w for w in cand_widths
-                if eff_floor_bits - 1e-9 <= float(w_bits[w]) <= max_bits + 1e-9
+                if floor_bits - 1e-9 <= float(w_bits[w]) <= max_bits + 1e-9
                 and (allowed_expert_widths is None or w in allowed_expert_widths)
             )
             if len(cands) >= 2:
@@ -1178,39 +1168,30 @@ def solve_global_per_expert(
 
         if layer_cap > 0:
             if expert_safe_floor:
-                from fitq.budget.modes import safe_floor_index
-
-                need_k1 = any((layer_safe_floor_widths is None or l not in layer_safe_floor_widths) for l in layer_order)
-                k1_picks_raw = None
-                if need_k1:
-                    k1_caps = [1 for _ in layer_order]
-                    k1_tables = [None for _ in layer_order]
-                    _, _, _, k1_picks_raw = _solve_lagrangian_layer_capped(
-                        dense_objs, dense_costs, layer_objs, layer_costs, k1_caps, k1_tables,
-                        target_solve_bytes, lam_star,
-                    )
+                k1_caps = [1 for _ in layer_order]
+                k1_tables = [None for _ in layer_order]
+                _, _, _, k1_picks_raw = _solve_lagrangian_layer_capped(
+                    dense_objs, dense_costs, layer_objs, layer_costs, k1_caps, k1_tables,
+                    target_solve_bytes, lam_star,
+                )
                 layer_tables = []
                 for li, l in enumerate(layer_order):
-                    cands_l = exp_cands_list[layer_to_u_idxs[l][0]]
                     m_l = int(layer_objs[li].shape[1])
                     k_l = layer_caps[li]
-                    if layer_safe_floor_widths is not None and l in layer_safe_floor_widths:
-                        floor_idx = 0
-                    else:
-                        assert k1_picks_raw is not None
-                        k1_step = int(k1_picks_raw[li][0])
-                        floor_idx = safe_floor_index(cands_l, k1_step, w_bits)
-                    safe_floor_by_layer[l] = floor_idx
-                    if k_l >= 3 and m_l - floor_idx >= 3:
+                    k1_step = int(k1_picks_raw[li][0])
+                    if k_l >= 3 and m_l >= 3:
+                        floor_idx = max(0, min(m_l - 3, k1_step - 1))
+                        safe_floor_by_layer[l] = floor_idx
                         starts_arr = np.arange(floor_idx, m_l - 2, dtype=np.int64)
                         layer_tables.append((starts_arr, starts_arr + 1, starts_arr + 2, True))
-                    elif k_l >= 2 and m_l - floor_idx >= 2:
-                        layer_caps[li] = 2
+                    elif k_l >= 2 and m_l >= 2:
+                        floor_idx = max(0, min(m_l - 2, k1_step - 1))
+                        safe_floor_by_layer[l] = floor_idx
                         starts_arr = np.arange(floor_idx, m_l - 1, dtype=np.int64)
                         layer_tables.append((starts_arr, starts_arr + 1, True))
                     else:
-                        layer_caps[li] = 1
-                        layer_tables.append((np.arange(floor_idx, m_l, dtype=np.int64), True))
+                        safe_floor_by_layer[l] = 0
+                        layer_tables.append(None)
             lam_star, d_picks, layer_subs, layer_picks = _solve_lagrangian_layer_capped(
                 dense_objs, dense_costs, layer_objs, layer_costs, layer_caps, layer_tables,
                 target_solve_bytes, lam_star,
@@ -1577,13 +1558,6 @@ def solve_global_per_expert(
         l: sorted(cs, key=lambda w: float(w_bits[w]))
         for l, cs in sorted(expert_codes_by_layer.items())
     }
-    if layer_safe_floor_widths:
-        for l, cs in expert_codes_by_layer.items():
-            fw = layer_safe_floor_widths.get(l)
-            if fw is not None and fw in w_bits and cs and float(w_bits[cs[0]]) < float(w_bits[fw]) - 1e-9:
-                raise ValueError(
-                    f"cross-layer safe floor violated on layer {l}: lowest code {cs[0]!r} below safe floor {fw!r}"
-                )
     if expert_safe_floor:
         for l, cs in expert_codes_by_layer.items():
             cands_l = exp_cands_list[layer_to_u_idxs[l][0]]

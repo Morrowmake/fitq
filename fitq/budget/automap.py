@@ -1320,7 +1320,7 @@ def generate(
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
     from fitq.budget.modes import (
-        apply_depth_multipliers, blend_personal_sens_curves, compute_cross_layer_safe_floors,
+        apply_depth_multipliers, blend_personal_sens_curves, compute_convex_personal_expert_weights,
         resolve_automap_mode_state, validate_personal_layer_weight,
     )
     eff_pers_lw = validate_personal_layer_weight(personal_layer_weight, error_cls=AutoMapError)
@@ -1353,7 +1353,7 @@ def generate(
     )
     sens_curves: dict[str, dict[str, float]] | None = None
     gen_sens_curves: dict[str, dict[str, float]] | None = None
-    cross_layer_pers = False
+    pers_sens_curves: dict[str, dict[str, float]] | None = None
     alloc_source = "uniform_bits" if norm_uniform_bits is not None else ALLOCATION_SOURCE_FAST
     head_in_solver = False
     depth_rebal_mults: dict[int, float] = {}
@@ -1381,28 +1381,46 @@ def generate(
                 Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
                 fmt=fmt, debias_dense=debias_dense,
             )
-            pers_adj = apply_depth_multipliers(pers_raw, trunk_units, depth_rebal_mults)
-            sens_curves = blend_personal_sens_curves(gen_sens_curves, pers_adj, weight=eff_pers_lw)
-            cross_layer_pers = True
+            pers_sens_curves = apply_depth_multipliers(pers_raw, trunk_units, depth_rebal_mults)
+            sens_curves = blend_personal_sens_curves(gen_sens_curves, pers_sens_curves, weight=eff_pers_lw)
         alloc_source = ALLOCATION_SOURCE_SENS
         head_in_solver = bool(
             lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
-    has_pers = personal_sensitivity_dir is not None
-    pers_dir = personal_sensitivity_dir if personal_sensitivity_dir is not None else sensitivity_dir
+    has_pers = personal_sensitivity_dir is not None and eff_pers_lw > 0.0
+    pers_dir = personal_sensitivity_dir if has_pers else sensitivity_dir
     route_counts = _load_route_counts(pers_dir if has_pers else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
     if route_counts is None and has_pers and sensitivity_dir is not None:
         route_counts = _load_route_counts(sensitivity_dir)
     routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
     expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
-    use_ef_dir = (pers_dir if (has_pers and pers_dir is not None and is_moe and n_experts > 1)
-                  else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1) else None))
-    expert_fisher_w = (
-        load_expert_fisher_weights(use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=eff_scoring_mode)
-        if use_ef_dir is not None
-        else None
-    )
+    expert_fisher_w: dict[str, dict[int, list[float]]] | None = None
+    if is_moe and n_experts > 1 and eff_scoring_mode != "uniform":
+        if has_pers and eff_scoring_mode == "convex" and personal_sensitivity_dir is not None:
+            expert_fisher_w = compute_convex_personal_expert_weights(
+                gen_sensitivity_dir=sensitivity_dir,
+                pers_sensitivity_dir=personal_sensitivity_dir,
+                gen_sens_curves=gen_sens_curves,
+                pers_sens_curves=pers_sens_curves,
+                units=trunk_units,
+                n_experts=n_experts,
+                gamma=eff_pers_lw,
+                beta=per_expert_beta,
+            )
+        if expert_fisher_w is None:
+            use_ef_dir = (
+                pers_dir
+                if (has_pers and pers_dir is not None)
+                else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher") else None)
+            )
+            if use_ef_dir is not None:
+                fb_mode = "blended" if (not has_pers and eff_scoring_mode == "convex") else (
+                    "usage_weighted" if eff_scoring_mode == "convex" else eff_scoring_mode
+                )
+                expert_fisher_w = load_expert_fisher_weights(
+                    use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=fb_mode,
+                )
 
     if per_expert is True and not is_moe:
         raise AutoMapError("--per-expert is only supported on MoE models")
@@ -1508,8 +1526,6 @@ def generate(
     unmatched_units: list[str] = []
     pe_cache: dict[tuple[str, str], dict | None] = {}
     global_pe_res: dict | None = None
-    layer_safe_floor_widths: dict[int, str] | None = None
-    head_floor_w: str | None = None
 
     usage_by_layer: dict[int, tuple[list[float], list[float]]] = {}
     p_true_by_layer: dict[int, list[float]] = {}
@@ -1665,24 +1681,6 @@ def generate(
             tuple(w for w in _HEAD_SENSITIVITY_ALLOWED_20 if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
             if is_fast_20 else _HEAD_SENSITIVITY_ALLOWED_20
         )
-        if cross_layer_pers and gen_sens_curves is not None and sensitivity_dir is not None:
-            allowed, l_floors, head_floor_w = compute_cross_layer_safe_floors(
-                solve_units=solve_units, allowed=allowed, gen_sens_curves=gen_sens_curves, proxy_q=proxy_q, sens_calib_scale=sens_calib_scale,
-                target_solve_bytes=target_solve_bytes, target_bpw=target_bpw, strict_cap=strict_cap, speed_weight=speed_weight,
-                w_bits=w_bits, w_mse=w_mse, is_moe=is_moe, is_20=is_20, n_experts=n_experts, topk=topk,
-                eff_pe_allow_lowbit=eff_pe_allow_lowbit, eff_solver_max_codes=eff_solver_max_codes,
-                eff_max_expert_codes=eff_max_expert_codes, eff_expert_role_widths=eff_expert_role_widths, cand_widths=eff_pe_cands,
-                use_per_expert=use_per_expert, per_expert_global=per_expert_global, sensitivity_dir=Path(sensitivity_dir),
-                routed_energy=routed_energy, expert_errors=expert_errors, is_fisher_sens=is_fisher_sens,
-                eff_within_layer_mode=eff_within_layer_mode, per_expert_beta=per_expert_beta,
-                per_expert_combine=per_expert_combine, per_expert_max_weight=per_expert_max_weight,
-                role_mse_by_kind=_load_expert_role_mses(fmt=fmt), lm_head_unit=lm_head_unit, head_in_dp=head_in_dp,
-                head_in_solver=head_in_solver, head_al=(head_al_20 if is_20 else None), fmt=fmt,
-                active_read_fn=_active_read_bytes, load_route_counts_fn=_load_route_counts,
-                compute_usage_fn=_compute_per_expert_usage_and_shares, compute_pe_weights_fn=_compute_per_expert_weights,
-                solve_dp_fn=_solve_exact_dp_with_polish,
-            )
-            layer_safe_floor_widths = l_floors or None
         if use_per_expert and per_expert_global and (route_counts is not None or expert_fisher_w is not None) and n_experts > 1:
             from fitq.budget.global_alloc import expert_kind_of_unit, solve_global_per_expert
 
@@ -1715,7 +1713,7 @@ def generate(
                 role_mse_by_kind=_load_expert_role_mses(fmt=fmt), target_solve_bytes=target_solve_bytes,
                 target_bpw=target_bpw, strict_cap=strict_cap, speed_weight=speed_weight, allow_lowbit=eff_pe_allow_lowbit,
                 max_codes=eff_solver_max_codes, max_expert_codes_per_layer=eff_max_expert_codes,
-                expert_safe_floor=eff_safe_floor, layer_safe_floor_widths=layer_safe_floor_widths,
+                expert_safe_floor=eff_safe_floor,
                 allowed_expert_widths=eff_expert_role_widths, cand_widths=eff_pe_cands,
                 fmt=fmt, width_bits=w_bits, width_mse=w_mse,
             )
@@ -1903,8 +1901,6 @@ def generate(
             from fitq.budget.preset_helpers import price_lm_head_from_trunk
 
             head_al = head_al_20
-            if head_floor_w is not None and head_floor_w in w_bits:
-                head_al = tuple(w for w in head_al if float(w_bits[w]) >= float(w_bits[head_floor_w]) - 1e-9) or (head_al[-1],)
             w_h, _ = price_lm_head_from_trunk(
                 lm_head_unit=lm_head_unit, head_allowed=head_al, solve_units=solve_units,
                 allowed=allowed, pos=pos, raw_q=raw_q, base_q=base_q,
@@ -2024,7 +2020,7 @@ def generate(
         **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
         **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),
         **({"expert_safe_floor": True} if eff_safe_floor else {}),
-        **({"cross_layer_safe_floor": True, "personal_layer_weight": eff_pers_lw} if cross_layer_pers else {}),
+        **({"personal_weight": eff_pers_lw, "personal_layer_weight": eff_pers_lw} if has_pers else {}),
         **({
             "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),
             "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),

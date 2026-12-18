@@ -164,6 +164,40 @@ def detect_default_depth_beta(sensitivity_dir: Path | str | None, sens_method: s
     return 1.2
 
 
+def load_raw_expert_fisher(
+    sensitivity_dir: Path | str | None,
+    n_experts: int,
+) -> dict[str, dict[int, list[float]]] | None:
+    """Load raw non-negative per-expert Fisher vectors ``{kind: {layer_int: [float, ...]}}``."""
+    if sensitivity_dir is None or int(n_experts) <= 1:
+        return None
+    from fitq.budget.automap import _iter_sens_docs
+
+    out: dict[str, dict[int, list[float]]] = {"gate_up": {}, "down": {}}
+    found = False
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
+        ef = doc.get("expert_fisher")
+        if not isinstance(ef, dict):
+            continue
+        for kind in ("gate_up", "down"):
+            by_l = ef.get(kind)
+            if not isinstance(by_l, dict):
+                continue
+            for lk, vec in by_l.items():
+                if not isinstance(vec, list) or len(vec) != int(n_experts):
+                    continue
+                try:
+                    li = int(lk)
+                    vals = [max(0.0, float(x)) for x in vec]
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(x) for x in vals) or sum(vals) <= 1e-18:
+                    continue
+                out[kind][li] = vals
+                found = True
+    return out if found else None
+
+
 def load_expert_fisher_weights(
     sensitivity_dir: Path | str | None,
     n_experts: int,
