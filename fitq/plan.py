@@ -101,8 +101,8 @@ def add_targeting_arguments(
                       help="Target average bits per weight (0.5..8.0 on 2.0-dev, 2.0..8.0 on 1.0)")
 
     g_opt.add_argument("--personalize", default=None, metavar="FILE",
-                       help="Boost precision toward experts used by your logs, sessions, or text "
-                            "(on top of general calibration, bounded by a safe 2-step floor; use 'fitq collect -o sessions.jsonl')")
+                       help="Boost precision toward experts and layers used by your logs, sessions, or text "
+                            "(Unified Convex blend with general calibration; use 'fitq collect -o sessions.jsonl')")
     g_opt.add_argument("--fast-conversion", action="store_true",
                        help="Faster conversion with < 0.5%% quality cost (keeps 1-Bwd Fisher + 2-sided H_out, uses half-width search beams)")
     g_opt.add_argument("--quality", choices=list(VALID_QUALITY_LEGACY), default=None, help=argparse.SUPPRESS)
@@ -112,7 +112,7 @@ def add_targeting_arguments(
                        help="MoE per-expert allocator: max distinct codes per expert unit (default: 4, or 3 with --prefer-speed)")
     g_adv.add_argument("--max-expert-codes", dest="max_expert_codes_per_layer", type=int, default=None, metavar="{0,1,2,3}",
                        help="MoE allocator: max distinct routed-expert codes per layer "
-                            "(default: 3, or 2 with --personalize; 1=uniform experts/layer, 0=unconstrained)")
+                            "(default: 3; 1=uniform experts/layer, 0=unconstrained)")
 
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="{2,2.5,3,3.5,4,5,6}",
                        help="Uniform FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")

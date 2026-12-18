@@ -367,6 +367,7 @@ def heal_checkpoint_multi_gpu(
 
     from fitq.heal.engine import HealResult, load_train_val_tokens, prepare_train_val_splits
     from fitq.heal.patcher import patch_fitq2_srow
+    from fitq.heal.teacher import teacher_cache_is_current
 
     t_total0 = time.time()
     world_size = len(gpus)
@@ -378,7 +379,10 @@ def heal_checkpoint_multi_gpu(
     tcache_p = Path(teacher_cache_path) if teacher_cache_path is not None else (work_dir / f"teacher_cache_{orig_dir.name}.pt")
     tcache_inputs_p: Path | None = None
 
-    if not tcache_p.is_file():
+    if not teacher_cache_is_current(tcache_p):
+        if tcache_p.is_file():
+            print(f"[TeacherCache] Invalidating stale cache (missing causal_next_token_v2): {tcache_p}", flush=True)
+            tcache_p.unlink()
         tr_src, va_src = prepare_train_val_splits(
             text_path, val_path, work_dir,
             train_rows=cfg.train_rows, val_rows=cfg.val_rows, seed=42,

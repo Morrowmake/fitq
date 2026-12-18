@@ -1321,7 +1321,8 @@ def generate(
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
     from fitq.budget.modes import (
         DEFAULT_PERSONAL_EXPERT_BETA, apply_depth_multipliers, blend_personal_sens_curves,
-        compute_convex_personal_expert_weights, resolve_automap_mode_state, validate_personal_layer_weight,
+        compute_convex_personal_expert_weights, effective_personal_gamma, resolve_automap_mode_state,
+        validate_personal_layer_weight,
     )
     eff_pers_lw = validate_personal_layer_weight(personal_layer_weight, error_cls=AutoMapError)
     eff_max_expert_codes, eff_safe_floor, eff_scoring_mode = resolve_automap_mode_state(
@@ -1377,10 +1378,16 @@ def generate(
                 print(f"[fitq automap] WARNING: {w_msg}", file=sys.stderr)
         gen_sens_curves = sens_curves
         if personal_sensitivity_dir is not None and Path(personal_sensitivity_dir) != Path(sensitivity_dir) and eff_pers_lw > 0.0:
+            eff_pers_lw, pers_rel_meta = effective_personal_gamma(eff_pers_lw, personal_sensitivity_dir)
+            if pers_rel_meta["reliability"] < 1.0:
+                msg = (f"personal small-sample shrinkage: rows={pers_rel_meta['rows']} toks={pers_rel_meta['scored_tokens']} "
+                       f"-> gamma {pers_rel_meta['gamma_requested']:.3f} -> {eff_pers_lw:.3f}")
+                warnings.append(msg); print(f"[fitq automap] WARNING: {msg}", file=sys.stderr)
             pers_raw = _load_sensitivity_costs(
                 Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
                 fmt=fmt, debias_dense=debias_dense,
             )
+            apply_dense_dip_shrinkage(pers_raw, trunk_units, fmt=fmt)
             pers_sens_curves = apply_depth_multipliers(pers_raw, trunk_units, depth_rebal_mults)
             sens_curves = blend_personal_sens_curves(gen_sens_curves, pers_sens_curves, weight=eff_pers_lw)
         alloc_source = ALLOCATION_SOURCE_SENS
@@ -1400,14 +1407,9 @@ def generate(
         if has_pers and eff_scoring_mode == "convex" and personal_sensitivity_dir is not None:
             eff_pers_beta = DEFAULT_PERSONAL_EXPERT_BETA if abs(float(per_expert_beta) - 0.5) < 1e-12 else float(per_expert_beta)
             expert_fisher_w = compute_convex_personal_expert_weights(
-                gen_sensitivity_dir=sensitivity_dir,
-                pers_sensitivity_dir=personal_sensitivity_dir,
-                gen_sens_curves=gen_sens_curves,
-                pers_sens_curves=pers_sens_curves,
-                units=trunk_units,
-                n_experts=n_experts,
-                gamma=eff_pers_lw,
-                beta=eff_pers_beta,
+                gen_sensitivity_dir=sensitivity_dir, pers_sensitivity_dir=personal_sensitivity_dir,
+                gen_sens_curves=gen_sens_curves, pers_sens_curves=pers_sens_curves,
+                units=trunk_units, n_experts=n_experts, gamma=eff_pers_lw, beta=eff_pers_beta, gen_beta=per_expert_beta,
             )
         if expert_fisher_w is None:
             use_ef_dir = (
