@@ -178,6 +178,30 @@ def test_personalize_gamma_zero_continuity_and_scale_invariance(tmp_path: Path) 
     assert np.allclose(w_85, w_85_10k, atol=1e-12)
     # Cold experts 1..3 retain strictly positive general ranking (1 > 2 > 3)
     assert w_85[0] > w_85[1] > w_85[2] > w_85[3] > 0.0
+    # Must NOT collapse cold experts to near-zero (prevents fq1p5 cliff) and must NOT apply 1/beta power blowup
+    assert min(w_85) >= 0.50
+
+
+def test_personalize_no_fourth_power_blowup_or_cold_cliff(tmp_path: Path) -> None:
+    # General weights spanning 4x; personal hits expert 0 heavily, expert 3 lightly (EB shrunk)
+    gen_d = _write_sens(tmp_path / "gen2", hits=[100, 100, 100, 100], blended_vals=[2.0, 1.0, 0.5, 0.5])
+    pers_d = _write_sens(
+        tmp_path / "pers2",
+        hits=[400, 50, 20, 1],
+        by_dom_vals=[100.0, 5.0, 1.0, 0.01],
+        eb_vals=[100.0, 10.0, 4.0, 1.0],
+    )
+    units = [SimpleNamespace(uid="L0.exp_gu", layer=0, is_expert=True, role="moe_gate_up")]
+    g_curves = {"L0.exp_gu": {"fq3": 1.0}}
+    p_curves = {"L0.exp_gu": {"fq3": 1.0}}
+    w = compute_convex_personal_expert_weights(
+        gen_sensitivity_dir=gen_d, pers_sensitivity_dir=pers_d,
+        gen_sens_curves=g_curves, pers_sens_curves=p_curves,
+        units=units, n_experts=4, gamma=0.85, beta=0.25,
+    )["gate_up"][0]
+    # Expert 0 gets boosted, but cold expert 3 stays well above 0.45x mean (no fq1p5 starvation cliff)
+    assert w[0] > w[1] > w[2] > w[3] > 0.45
+    assert max(w) / min(w) < 4.5
 
 
 def test_small_sample_shrinkage_and_legacy_bypass_refusal(tmp_path: Path) -> None:

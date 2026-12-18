@@ -186,11 +186,11 @@ def compute_convex_personal_expert_weights(
 ) -> dict[str, dict[int, list[float]]] | None:
     """Compute additive Unified Convex per-expert weights with exact continuity as ``gamma -> 0``.
 
-    Constructs normalized workload shares separately:
+    Constructs normalized, already-damped workload shares separately (avoiding ``1/beta``
+    power amplification and zero-mass ``fq1p5`` starvation cliffs on unseen experts):
       - ``q^G_e`` from the exact default general blended estimator (so ``gamma -> 0`` recovers the
         ordinary non-personalized allocation bit-for-bit),
-      - ``q^P_e`` from unshrunk personal usage-weighted Fisher raised to ``beta`` (exact 0 on
-        experts unseen in the personal corpus, preventing fake active-mean inflation).
+      - ``q^P_e`` from empirical-Bayes-shrunk personal Fisher raised to ``beta`` and normalized.
     Blends joint masses additively:
       ``D_{u,e} proportional to (1 - gamma) * G_u * q^G_e + gamma * P_u * q^P_e``
     normalized to mean ``1.0`` inside each expert unit ``u``.
@@ -198,7 +198,6 @@ def compute_convex_personal_expert_weights(
     from fitq.budget.fisher_stage import (
         load_expert_fisher_weights,
         load_raw_expert_fisher,
-        load_unshrunk_expert_fisher,
     )
     from fitq.budget.global_alloc import expert_kind_of_unit
 
@@ -211,8 +210,8 @@ def compute_convex_personal_expert_weights(
     )
     if gen_blended is None:
         gen_blended = load_raw_expert_fisher(gen_sensitivity_dir, int(n_experts))
-    pers_raw = load_unshrunk_expert_fisher(pers_sensitivity_dir, int(n_experts))
-    if not gen_blended and not pers_raw:
+    pers_eb = load_raw_expert_fisher(pers_sensitivity_dir, int(n_experts))
+    if not gen_blended and not pers_eb:
         return None
 
     # Compute total-mass normalization scale matching blend_personal_sens_curves
@@ -234,37 +233,35 @@ def compute_convex_personal_expert_weights(
     found = False
     for kind in ("gate_up", "down"):
         g_k = (gen_blended or {}).get(kind, {})
-        p_k = (pers_raw or {}).get(kind, {})
+        p_k = (pers_eb or {}).get(kind, {})
         layers = sorted(set(g_k.keys()) | set(p_k.keys()))
         for lay in layers:
             g_vec = g_k.get(lay)
             p_vec = p_k.get(lay)
             if g_vec is not None:
                 ga_w = np.maximum(np.asarray(g_vec, dtype=np.float64), 0.0)
-                # Invert beta on general default weights so ((1-gamma)*G_u*u_G)^beta == w_G bit-for-bit at gamma -> 0!
-                ug = np.power(ga_w, 1.0 / b_val) if b_val > 0.0 else np.ones_like(ga_w)
-                ug_sum = float(ug.sum())
-                ug = (ug / ug_sum) if ug_sum > 1e-18 else None
+                ga_sum = float(ga_w.sum())
+                qg = (ga_w / ga_sum) if ga_sum > 1e-18 else None
             else:
-                ug = None
+                qg = None
             if p_vec is not None:
                 pa_raw = np.maximum(np.asarray(p_vec, dtype=np.float64), 0.0)
-                pa_sum = float(pa_raw.sum())
-                up = (pa_raw / pa_sum) if pa_sum > 1e-18 else None
+                pa_damped = np.power(pa_raw, b_val) if b_val > 0.0 else np.ones_like(pa_raw)
+                pa_sum = float(pa_damped.sum())
+                qp = (pa_damped / pa_sum) if pa_sum > 1e-18 else None
             else:
-                up = None
-            if ug is None and up is None:
+                qp = None
+            if qg is None and qp is None:
                 continue
-            if ug is None:
-                ug = up
-            if up is None:
-                up = ug
+            if qg is None:
+                qg = qp
+            if qp is None:
+                qp = qg
 
             uid = unit_by_kl.get((kind, lay))
             g_u = _unit_ref_mass(gen_sens_curves[uid]) if (uid and gen_sens_curves and uid in gen_sens_curves) else 1.0
             p_u = (_unit_ref_mass(pers_sens_curves[uid]) * pscale) if (uid and pers_sens_curves and uid in pers_sens_curves) else g_u
-            comb = (1.0 - g_val) * g_u * ug + g_val * p_u * up
-            w = np.power(np.maximum(comb, 0.0), b_val) if b_val > 0.0 else np.ones(int(n_experts), dtype=np.float64)
+            w = (1.0 - g_val) * g_u * qg + g_val * p_u * qp
             w_mean = float(w.mean())
             if not math.isfinite(w_mean) or w_mean <= 1e-18:
                 w = np.ones(int(n_experts), dtype=np.float64)

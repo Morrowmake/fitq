@@ -1944,8 +1944,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="Optional unpacked long-context calibration rows (default: 0; e.g. 16)")
     p.add_argument("--long-seq-len", type=int, default=DEFAULT_LONG_CALIB_SEQ_LEN,
                    help=f"Tokens per long-context calibration row (default: {DEFAULT_LONG_CALIB_SEQ_LEN})")
-    p.add_argument("--pack-mode", choices=("pack", "single-doc"), default="pack",
-                   help="Row packing mode: 'pack' (default fixed-length) or 'single-doc' (right-padded variable-length, 0 stitching)")
+    p.add_argument("--pack-mode", choices=("pack", "single-doc"), default="single-doc",
+                   help="Row packing mode: 'single-doc' (default right-padded variable-length, 0 stitching) or 'pack' (legacy fixed-length)")
     p.add_argument("--target-tokens", type=int, default=None,
                    help="Target base active tokens in single-doc mode (default: rows*seq_len; 0 disables auto-scaling)")
     p.add_argument("--max-rows", type=int, default=None,
@@ -1976,7 +1976,7 @@ def main(argv: list[str] | None = None) -> int:
             domain_weights=cfg.get("domain_weights"),
             seed=int(cfg.get("seed", 0)),
             no_stitch=bool(cfg.get("no_stitch", False)),
-            pack_mode=str(cfg.get("pack_mode", "pack")),
+            pack_mode=str(cfg.get("pack_mode", "single-doc")),
             target_tokens=(int(cfg["target_tokens"]) if cfg.get("target_tokens") is not None else None),
             max_rows=(int(cfg["max_rows"]) if cfg.get("max_rows") is not None else None),
             pad_coverage_from_default=bool(cfg.get("pad_coverage_from_default", True)),

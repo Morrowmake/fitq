@@ -887,16 +887,17 @@ def test_unified_convex_weight_validation_and_formula(tmp_path: Path):
         units=info["units"], n_experts=4, gamma=0.85,
     )
     assert out is not None
-    # pscale = (2+2)/(4+4) = 0.5 -> p_u = 4*0.5 = 2.0 == g_u; default beta = 0.25 (fourth-root damping)
-    ga = np.array(g_ef) / sum(g_ef)
-    pa = np.array(p_ef) / sum(p_ef)
-    comb = 0.15 * 2.0 * ga + 0.85 * 2.0 * pa
-    want = np.power(comb, 0.25)
+    # pscale = (2+2)/(4+4) = 0.5 -> p_u = 4*0.5 = 2.0 == g_u; additive blend of damped shares (beta = 0.25)
+    qg = np.array(g_ef, dtype=np.float64)
+    qg = qg / qg.sum()
+    qp = np.power(np.array(p_ef, dtype=np.float64), 0.25)
+    qp = qp / qp.sum()
+    want = 0.15 * 2.0 * qg + 0.85 * 2.0 * qp
     want = (want / want.mean()).tolist()
     assert out["gate_up"][0] == pytest.approx(want, rel=1e-9)
     assert out["down"][0] == pytest.approx(want, rel=1e-9)
-    # Zero-hit personal experts (2, 3) still keep strictly positive weight from (1-gamma)=0.15 general Fisher!
-    assert out["gate_up"][0][2] > 0.5 and out["gate_up"][0][0] > out["gate_up"][0][2] * 1.5
+    # Synthetic zero personal experts (2, 3) retain exact (1-gamma)=0.15 general anchor; boosted expert 0 >> cold experts
+    assert out["gate_up"][0][2] == pytest.approx(0.15, rel=1e-9) and out["gate_up"][0][0] > out["gate_up"][0][2] * 5.0
 
 
 def _layer_expert_mean_bits(groups: dict[str, str], n_layers: int, n_experts: int) -> dict[int, float]:
