@@ -466,13 +466,13 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
     pdata = tmp_path / "personal.jsonl"
     pdata.write_text('{"text": "user coding session logs"}\n', encoding="utf-8")
 
-    # 1. --personalize standalone defaults to safe 2-step floor (max_expert_codes=2, expert_safe_floor=True)
+    # 1. --personalize standalone uses Unified Convex blend (max_expert_codes=3, no artificial floor)
     p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(raw_jsonl), "--device", "cpu", "--dry-run",
     ]))
-    assert p_auto["max_expert_codes_per_layer"] == 2
-    assert p_auto["expert_safe_floor"] is True
+    assert p_auto["max_expert_codes_per_layer"] == 3
+    assert not p_auto.get("expert_safe_floor")
     assert p_auto["personalize_sha256"] and len(p_auto["personalize_sha256"]) == 64
     assert any(s["name"] == "sensitivity_personal" for s in p_auto["stages"])
 
@@ -485,13 +485,13 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
     assert not p_mec1.get("expert_safe_floor")
     assert any(s["name"] == "sensitivity_personal" for s in p_mec1["stages"])
 
-    # 3. --personalize + --max-expert-codes 3 enables safe 3-step consecutive floor cleanly
+    # 3. --personalize + --max-expert-codes 3 keeps Unified Convex blend with --fast-conversion and --heal
     p_mec3 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "3",
         "--calib", str(cdir), "--fast-conversion", "--heal", "--device", "cpu", "--dry-run",
     ]))
     assert p_mec3["max_expert_codes_per_layer"] == 3
-    assert p_mec3["expert_safe_floor"] is True
+    assert not p_mec3.get("expert_safe_floor")
     assert p_mec3["fast_conversion"] is True
     snames_3 = [s["name"] for s in p_mec3["stages"]]
     assert "sensitivity_personal" in snames_3 and "heal" in snames_3

@@ -574,20 +574,13 @@ _PEREXPERT_CAND_WIDTHS_20_FAST: tuple[str, ...] = tuple(
     w for w in _PEREXPERT_CAND_WIDTHS_20 if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20
 )
 _SENS_WIDTH_ALIAS_20: dict[str, str] = {
-    "0.5": "fq0p5", "fq0p5": "fq0p5",
-    "0.75": "fq0p75", "fq0p75": "fq0p75",
-    "1": "fq1", "1.0": "fq1", "fq1": "fq1",
-    "1.25": "fq1p25", "fq1p25": "fq1p25",
-    "1.5": "fq1p5", "fq1p5": "fq1p5",
-    "1.75": "fq1p75", "fq1p75": "fq1p75",
-    "2": "fq2", "2.0": "fq2", "t2": "fq2", "fq2": "fq2",
-    "2.5": "fq2p5", "t2p5": "fq2p5", "fq2p5": "fq2p5",
-    "3": "fq3", "3.0": "fq3", "t3": "fq3", "fq3": "fq3",
-    "3.5": "fq3p5", "t3p5": "fq3p5", "fq3p5": "fq3p5",
-    "4": "fq4", "4.0": "fq4", "t4": "fq4", "fq4": "fq4",
-    "4.5": "fq4p5", "fq4p5": "fq4p5",
-    "5": "fq5", "5.0": "fq5", "t5": "fq5", "fq5": "fq5",
-    "5.5": "fq5p5", "fq5p5": "fq5p5",
+    "0.5": "fq0p5", "fq0p5": "fq0p5", "0.75": "fq0p75", "fq0p75": "fq0p75",
+    "1": "fq1", "1.0": "fq1", "fq1": "fq1", "1.25": "fq1p25", "fq1p25": "fq1p25",
+    "1.5": "fq1p5", "fq1p5": "fq1p5", "1.75": "fq1p75", "fq1p75": "fq1p75",
+    "2": "fq2", "2.0": "fq2", "t2": "fq2", "fq2": "fq2", "2.5": "fq2p5", "t2p5": "fq2p5", "fq2p5": "fq2p5",
+    "3": "fq3", "3.0": "fq3", "t3": "fq3", "fq3": "fq3", "3.5": "fq3p5", "t3p5": "fq3p5", "fq3p5": "fq3p5",
+    "4": "fq4", "4.0": "fq4", "t4": "fq4", "fq4": "fq4", "4.5": "fq4p5", "fq4p5": "fq4p5",
+    "5": "fq5", "5.0": "fq5", "t5": "fq5", "fq5": "fq5", "5.5": "fq5p5", "fq5p5": "fq5p5",
     "6": "fq6", "6.0": "fq6", "6p": "fq6", "t6": "fq6", "pdf6": "fq6", "fq6": "fq6",
     "8": "8", "8.0": "8", "plain8": "8",
 }
@@ -664,13 +657,9 @@ def _load_expert_role_mses(fmt: str = "1.0") -> dict[str, dict[str, float]]:
             r25 = float(codes["2.5"]["vs_plain6_role"][rkey])
             r2 = r25 * (WIDTH_MSE["2"] / WIDTH_MSE["2.5"])
             raw = {
-                "2": r2,
-                "2.5": r25,
-                "3": float(codes["3"]["vs_plain6_role"][rkey]),
-                "3.5": float(codes["3.5"]["vs_plain6_role"][rkey]),
-                "4": float(codes["4"]["vs_plain6_role"][rkey]),
-                "t5": float(codes["5"]["vs_plain6_role"][rkey]),
-                "t6": float(codes["6"]["vs_plain6_role"][rkey]),
+                "2": r2, "2.5": r25, "3": float(codes["3"]["vs_plain6_role"][rkey]),
+                "3.5": float(codes["3.5"]["vs_plain6_role"][rkey]), "4": float(codes["4"]["vs_plain6_role"][rkey]),
+                "t5": float(codes["5"]["vs_plain6_role"][rkey]), "t6": float(codes["6"]["vs_plain6_role"][rkey]),
             }
             scale = WIDTH_MSE["3"] / raw["3"]
             out[kind] = {w: v * scale for w, v in raw.items()}
@@ -1261,6 +1250,7 @@ def generate(
     smart_moe: bool = False,
     personal_sensitivity_dir: Path | str | None = None,
     expert_safe_floor: bool = False,
+    personal_layer_weight: float | None = None,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     if fmt not in ("1.0", "2.0-dev"):
@@ -1329,7 +1319,12 @@ def generate(
         bpw = implied_pinned_bpw(info, eff_role_widths, width_bits=w_bits)
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
-    from fitq.budget.modes import blend_personal_sens_curves, resolve_automap_mode_state
+    from fitq.budget.modes import (
+        DEFAULT_PERSONAL_EXPERT_BETA, apply_depth_multipliers, blend_personal_sens_curves,
+        compute_convex_personal_expert_weights, effective_personal_gamma, resolve_automap_mode_state,
+        validate_personal_layer_weight,
+    )
+    eff_pers_lw = validate_personal_layer_weight(personal_layer_weight, error_cls=AutoMapError)
     eff_max_expert_codes, eff_safe_floor, eff_scoring_mode = resolve_automap_mode_state(
         is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
         expert_safe_floor=expert_safe_floor, has_personal_data=(personal_sensitivity_dir is not None), error_cls=AutoMapError,
@@ -1358,6 +1353,8 @@ def generate(
         else (sens_wlm or "route_energy")
     )
     sens_curves: dict[str, dict[str, float]] | None = None
+    gen_sens_curves: dict[str, dict[str, float]] | None = None
+    pers_sens_curves: dict[str, dict[str, float]] | None = None
     alloc_source = "uniform_bits" if norm_uniform_bits is not None else ALLOCATION_SOURCE_FAST
     head_in_solver = False
     depth_rebal_mults: dict[int, float] = {}
@@ -1370,37 +1367,63 @@ def generate(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
             fmt=fmt, debias_dense=debias_dense,
         )
-        if (not is_moe or eff_max_expert_codes == 1) and personal_sensitivity_dir is not None and Path(personal_sensitivity_dir) != Path(sensitivity_dir):
-            sens_curves = blend_personal_sens_curves(sens_curves, _load_sensitivity_costs(Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"), fmt=fmt, debias_dense=debias_dense))
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and abs(eff_depth_beta) > 1e-12:
             from fitq.budget.global_alloc import apply_depth_rebalance
             n_warn_before = len(warnings)
             depth_rebal_mults = apply_depth_rebalance(
-                sens_curves, trunk_units, fmt=fmt, beta=eff_depth_beta,
-                warnings_out=warnings,
+                sens_curves, trunk_units, fmt=fmt, beta=eff_depth_beta, warnings_out=warnings,
             )
             for w_msg in warnings[n_warn_before:]:
                 print(f"[fitq automap] WARNING: {w_msg}", file=sys.stderr)
+        gen_sens_curves = sens_curves
+        if personal_sensitivity_dir is not None and Path(personal_sensitivity_dir) != Path(sensitivity_dir) and eff_pers_lw > 0.0:
+            eff_pers_lw, pers_rel_meta = effective_personal_gamma(eff_pers_lw, personal_sensitivity_dir)
+            if pers_rel_meta["reliability"] < 1.0:
+                msg = (f"personal small-sample shrinkage: rows={pers_rel_meta['rows']} toks={pers_rel_meta['scored_tokens']} "
+                       f"-> gamma {pers_rel_meta['gamma_requested']:.3f} -> {eff_pers_lw:.3f}")
+                warnings.append(msg); print(f"[fitq automap] WARNING: {msg}", file=sys.stderr)
+            pers_raw = _load_sensitivity_costs(
+                Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
+                fmt=fmt, debias_dense=debias_dense,
+            )
+            apply_dense_dip_shrinkage(pers_raw, trunk_units, fmt=fmt)
+            pers_sens_curves = apply_depth_multipliers(pers_raw, trunk_units, depth_rebal_mults)
+            sens_curves = blend_personal_sens_curves(gen_sens_curves, pers_sens_curves, weight=eff_pers_lw)
         alloc_source = ALLOCATION_SOURCE_SENS
         head_in_solver = bool(
             lm_head_unit is not None and lm_head_unit.uid in sens_curves and (is_20 or bpw is None)
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
-    has_pers = personal_sensitivity_dir is not None
-    pers_dir = personal_sensitivity_dir if personal_sensitivity_dir is not None else sensitivity_dir
+    has_pers = personal_sensitivity_dir is not None and eff_pers_lw > 0.0
+    pers_dir = personal_sensitivity_dir if has_pers else sensitivity_dir
     route_counts = _load_route_counts(pers_dir if has_pers else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
     if route_counts is None and has_pers and sensitivity_dir is not None:
         route_counts = _load_route_counts(sensitivity_dir)
     routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
     expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
-    use_ef_dir = (pers_dir if (has_pers and pers_dir is not None and is_moe and n_experts > 1)
-                  else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher" and is_moe and n_experts > 1) else None))
-    expert_fisher_w = (
-        load_expert_fisher_weights(use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=eff_scoring_mode)
-        if use_ef_dir is not None
-        else None
-    )
+    expert_fisher_w: dict[str, dict[int, list[float]]] | None = None
+    if is_moe and n_experts > 1 and eff_scoring_mode != "uniform":
+        if has_pers and eff_scoring_mode == "convex" and personal_sensitivity_dir is not None:
+            eff_pers_beta = DEFAULT_PERSONAL_EXPERT_BETA if abs(float(per_expert_beta) - 0.5) < 1e-12 else float(per_expert_beta)
+            expert_fisher_w = compute_convex_personal_expert_weights(
+                gen_sensitivity_dir=sensitivity_dir, pers_sensitivity_dir=personal_sensitivity_dir,
+                gen_sens_curves=gen_sens_curves, pers_sens_curves=pers_sens_curves,
+                units=trunk_units, n_experts=n_experts, gamma=eff_pers_lw, beta=eff_pers_beta, gen_beta=per_expert_beta,
+            )
+        if expert_fisher_w is None:
+            use_ef_dir = (
+                pers_dir
+                if (has_pers and pers_dir is not None)
+                else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher") else None)
+            )
+            if use_ef_dir is not None:
+                fb_mode = "blended" if (not has_pers and eff_scoring_mode == "convex") else (
+                    "usage_weighted" if eff_scoring_mode == "convex" else eff_scoring_mode
+                )
+                expert_fisher_w = load_expert_fisher_weights(
+                    use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=fb_mode,
+                )
 
     if per_expert is True and not is_moe:
         raise AutoMapError("--per-expert is only supported on MoE models")
@@ -1653,6 +1676,14 @@ def generate(
             or allow_lowbit
             or any(_width_bits(w) < 3.0 - 1e-9 for u in solve_units if u.is_expert for w in allowed[u.uid])
         )
+        eff_pe_cands = (
+            (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else _PEREXPERT_CAND_WIDTHS_20)
+            if is_20 else _PEREXPERT_CAND_WIDTHS
+        )
+        head_al_20 = eff_role_widths.get("lm_head") or (
+            tuple(w for w in _HEAD_SENSITIVITY_ALLOWED_20 if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
+            if is_fast_20 else _HEAD_SENSITIVITY_ALLOWED_20
+        )
         if use_per_expert and per_expert_global and (route_counts is not None or expert_fisher_w is not None) and n_experts > 1:
             from fitq.budget.global_alloc import expert_kind_of_unit, solve_global_per_expert
 
@@ -1669,13 +1700,9 @@ def generate(
                     continue
                 if route_counts is None:
                     continue
-                err_vec = expert_errors.get(u.uid)
-                u_res = usage_by_layer.get(u.layer)
                 w_res = _compute_per_expert_weights(
-                    u, n_experts, route_counts,
-                    expert_err_vec=err_vec, routed_energy=routed_energy,
-                    combine=per_expert_combine, max_weight=per_expert_max_weight,
-                    beta=per_expert_beta, usage_res=u_res,
+                    u, n_experts, route_counts, expert_err_vec=expert_errors.get(u.uid), routed_energy=routed_energy,
+                    combine=per_expert_combine, max_weight=per_expert_max_weight, beta=per_expert_beta, usage_res=usage_by_layer.get(u.layer),
                 )
                 if w_res is not None:
                     exp_weights_by_uid[u.uid] = w_res[0]
@@ -1684,31 +1711,14 @@ def generate(
                 return _active_read_bytes(u, w, n_u, topk, n_experts, p_true=p_true_by_layer.get(u.layer))
 
             global_pe_res = solve_global_per_expert(
-                solve_units=solve_units,
-                allowed=allowed,
-                base_q=base_q,
-                active_read_fn=_base_read,
-                n_experts=n_experts,
-                topk=topk,
-                expert_weights_by_uid=exp_weights_by_uid,
-                p_true_by_layer=p_true_by_layer,
-                role_mse_by_kind=_load_expert_role_mses(fmt=fmt),
-                target_solve_bytes=target_solve_bytes,
-                target_bpw=target_bpw,
-                strict_cap=strict_cap,
-                speed_weight=speed_weight,
-                allow_lowbit=eff_pe_allow_lowbit,
-                max_codes=eff_solver_max_codes,
-                max_expert_codes_per_layer=eff_max_expert_codes,
+                solve_units=solve_units, allowed=allowed, base_q=base_q, active_read_fn=_base_read,
+                n_experts=n_experts, topk=topk, expert_weights_by_uid=exp_weights_by_uid, p_true_by_layer=p_true_by_layer,
+                role_mse_by_kind=_load_expert_role_mses(fmt=fmt), target_solve_bytes=target_solve_bytes,
+                target_bpw=target_bpw, strict_cap=strict_cap, speed_weight=speed_weight, allow_lowbit=eff_pe_allow_lowbit,
+                max_codes=eff_solver_max_codes, max_expert_codes_per_layer=eff_max_expert_codes,
                 expert_safe_floor=eff_safe_floor,
-                allowed_expert_widths=eff_expert_role_widths,
-                cand_widths=(
-                    (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else _PEREXPERT_CAND_WIDTHS_20)
-                    if is_20 else _PEREXPERT_CAND_WIDTHS
-                ),
-                fmt=fmt,
-                width_bits=w_bits,
-                width_mse=w_mse,
+                allowed_expert_widths=eff_expert_role_widths, cand_widths=eff_pe_cands,
+                fmt=fmt, width_bits=w_bits, width_mse=w_mse,
             )
 
         if global_pe_res is not None:
@@ -1893,21 +1903,11 @@ def generate(
         elif is_20 and head_in_solver and lm_head_unit is not None and norm_uniform_bits is None:
             from fitq.budget.preset_helpers import price_lm_head_from_trunk
 
-            head_al = eff_role_widths.get("lm_head") or (
-                tuple(w for w in _HEAD_SENSITIVITY_ALLOWED_20 if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
-                if (is_20 and str(quality).strip().lower() == "fast")
-                else _HEAD_SENSITIVITY_ALLOWED_20
-            )
+            head_al = head_al_20
             w_h, _ = price_lm_head_from_trunk(
-                lm_head_unit=lm_head_unit,
-                head_allowed=head_al,
-                solve_units=solve_units,
-                allowed=allowed,
-                pos=pos,
-                raw_q=raw_q,
-                base_q=base_q,
-                global_pe_res=global_pe_res,
-                speed_weight=speed_weight,
+                lm_head_unit=lm_head_unit, head_allowed=head_al, solve_units=solve_units,
+                allowed=allowed, pos=pos, raw_q=raw_q, base_q=base_q,
+                global_pe_res=global_pe_res, speed_weight=speed_weight,
             )
             cname_h = w_code[w_h]
             head_width = cname_h
@@ -2023,6 +2023,7 @@ def generate(
         **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
         **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),
         **({"expert_safe_floor": True} if eff_safe_floor else {}),
+        **({"personal_weight": eff_pers_lw, "personal_layer_weight": eff_pers_lw} if has_pers else {}),
         **({
             "solver_regret_pct": round(float(global_pe_res["solver_regret_pct"]), 4),
             "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),

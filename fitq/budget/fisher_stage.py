@@ -164,6 +164,118 @@ def detect_default_depth_beta(sensitivity_dir: Path | str | None, sens_method: s
     return 1.2
 
 
+def load_unshrunk_expert_fisher(
+    sensitivity_dir: Path | str | None,
+    n_experts: int,
+) -> dict[str, dict[int, list[float]]] | None:
+    """Load true unshrunk per-expert Fisher vectors (exact 0.0 on experts with 0 hits).
+
+    Prefers ``expert_fisher.by_domain`` (pre-EB-shrinkage per-domain Fisher) masked by
+    ``hits_by_domain``/``route_counts`` when present so unseen experts are NOT inflated to the
+    active-expert mean. Falls back to ``expert_fisher[kind][layer]`` only for minimal fixtures
+    that omit per-domain tables.
+    """
+    if sensitivity_dir is None or int(n_experts) <= 1:
+        return None
+    from fitq.budget.automap import _iter_sens_docs
+
+    out: dict[str, dict[int, list[float]]] = {"gate_up": {}, "down": {}}
+    found = False
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
+        ef = doc.get("expert_fisher")
+        if not isinstance(ef, dict):
+            continue
+        by_dom_all = ef.get("by_domain") if isinstance(ef.get("by_domain"), dict) else None
+        hits_src = ef.get("hits_by_domain") if isinstance(ef.get("hits_by_domain"), dict) else doc.get("route_counts")
+        if not isinstance(hits_src, dict):
+            hits_src = None
+        for kind in ("gate_up", "down"):
+            by_l = ef.get(kind)
+            if not isinstance(by_l, dict):
+                continue
+            bd_kind = by_dom_all.get(kind) if isinstance(by_dom_all, dict) else None
+            for lk, vec in by_l.items():
+                if not isinstance(vec, list) or len(vec) != int(n_experts):
+                    continue
+                try:
+                    li = int(lk)
+                except (TypeError, ValueError):
+                    continue
+                vals: list[float] | None = None
+                if isinstance(bd_kind, dict):
+                    dom_vecs: list[list[float]] = []
+                    for _d, d_by_l in sorted(bd_kind.items()):
+                        if isinstance(d_by_l, dict) and isinstance(d_by_l.get(lk), list) and len(d_by_l[lk]) == int(n_experts):
+                            try:
+                                dv = [max(0.0, float(x)) for x in d_by_l[lk]]
+                            except (TypeError, ValueError):
+                                continue
+                            if all(math.isfinite(x) for x in dv):
+                                dom_vecs.append(dv)
+                    if dom_vecs:
+                        n_d = float(len(dom_vecs))
+                        vals = [sum(dv[e] for dv in dom_vecs) / n_d for e in range(int(n_experts))]
+                if vals is None:
+                    try:
+                        vals = [max(0.0, float(x)) for x in vec]
+                    except (TypeError, ValueError):
+                        continue
+                # Explicitly zero experts with 0 recorded hits in this workload
+                if isinstance(hits_src, dict):
+                    tot_h = [0.0] * int(n_experts)
+                    has_h = False
+                    for _d, d_by_l in hits_src.items():
+                        if isinstance(d_by_l, dict) and isinstance(d_by_l.get(lk), list) and len(d_by_l[lk]) == int(n_experts):
+                            try:
+                                hv = [max(0.0, float(x)) for x in d_by_l[lk]]
+                            except (TypeError, ValueError):
+                                continue
+                            for e in range(int(n_experts)):
+                                tot_h[e] += hv[e]
+                            has_h = True
+                    if has_h:
+                        vals = [vals[e] if tot_h[e] > 0.0 else 0.0 for e in range(int(n_experts))]
+                if not all(math.isfinite(x) for x in vals) or sum(vals) <= 1e-18:
+                    continue
+                out[kind][li] = vals
+                found = True
+    return out if found else None
+
+
+def load_raw_expert_fisher(
+    sensitivity_dir: Path | str | None,
+    n_experts: int,
+) -> dict[str, dict[int, list[float]]] | None:
+    """Load raw non-negative per-expert Fisher vectors ``{kind: {layer_int: [float, ...]}}``."""
+    if sensitivity_dir is None or int(n_experts) <= 1:
+        return None
+    from fitq.budget.automap import _iter_sens_docs
+
+    out: dict[str, dict[int, list[float]]] = {"gate_up": {}, "down": {}}
+    found = False
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
+        ef = doc.get("expert_fisher")
+        if not isinstance(ef, dict):
+            continue
+        for kind in ("gate_up", "down"):
+            by_l = ef.get(kind)
+            if not isinstance(by_l, dict):
+                continue
+            for lk, vec in by_l.items():
+                if not isinstance(vec, list) or len(vec) != int(n_experts):
+                    continue
+                try:
+                    li = int(lk)
+                    vals = [max(0.0, float(x)) for x in vec]
+                except (TypeError, ValueError):
+                    continue
+                if not all(math.isfinite(x) for x in vals) or sum(vals) <= 1e-18:
+                    continue
+                out[kind][li] = vals
+                found = True
+    return out if found else None
+
+
 def load_expert_fisher_weights(
     sensitivity_dir: Path | str | None,
     n_experts: int,

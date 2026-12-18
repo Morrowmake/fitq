@@ -1064,8 +1064,8 @@ def test_personal_data_direct_autodetect_hash_and_ingest(tmp_path: Path):
             "--dry-run",
         ])
     )
-    assert plan["max_expert_codes_per_layer"] == 2
-    assert plan["expert_safe_floor"] is True
+    assert plan["max_expert_codes_per_layer"] == 3
+    assert not plan.get("expert_safe_floor", False)
     assert plan["personalize_sha256"] and len(plan["personalize_sha256"]) == 64
 
     with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):

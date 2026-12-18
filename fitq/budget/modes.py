@@ -1,14 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ 2.0 allocation resolution, blended per-expert Fisher scoring, and personalization helpers.
+"""FITQ 2.0 allocation resolution, blended per-expert Fisher scoring, and Unified Convex personalization.
 
 Behavior on FITQ 2.0-dev (frozen FITQ 1.0 behavior stays untouched):
   - Default: floored-frequency x equal-domain per-hit Fisher scoring with up to 3 distinct
     routed-expert codes per MoE layer (override via ``--max-expert-codes {0,1,2,3}``; passing ``1``
     enforces uniform routed experts per MoE layer while keeping cross-layer sensitivity allocation).
-  - ``--personalize FILE``: boosts precision toward experts used by user-supplied logs/sessions/text
-    on top of general calibration, bounded by a safe 2-step floor (default ``max_expert_codes=2``;
-    override with ``--max-expert-codes 1|2|3|0``).
+  - ``--personalize FILE``: Unified Convex objective ``(1 - gamma) * F_gen + gamma * F_pers``
+    (default ``gamma = 0.85``, per-expert ``beta = 0.25``, ``max_expert_codes = 3`` on MoE;
+    override with ``--max-expert-codes 1|2|3|0`` or ``--personal-layer-weight``). Works identically
+    across Dense, MoE, and Looped MoE architectures with zero artificial safe-floor hacks.
 """
 from __future__ import annotations
 
@@ -33,6 +34,245 @@ BLENDED_FREQ_FLOOR: float = 0.75
 BLENDED_FREQ_ALPHA: float = 0.25
 BLENDED_FISHER_BETA: float = 0.5
 BLENDED_EB_K0: float = DEFAULT_EB_K0
+DEFAULT_PERSONAL_LAYER_WEIGHT: float = 0.85
+DEFAULT_PERSONAL_WEIGHT: float = DEFAULT_PERSONAL_LAYER_WEIGHT
+DEFAULT_PERSONAL_EXPERT_BETA: float = 0.25
+DEFAULT_PERSONAL_MIN_FULL_ROWS: int = 32
+DEFAULT_PERSONAL_PRIOR_ROWS: float = 8.0
+DEFAULT_PERSONAL_MIN_FULL_TOKENS: int = 32768
+DEFAULT_PERSONAL_PRIOR_TOKENS: float = 8192.0
+
+
+def effective_personal_gamma(
+    requested_gamma: float,
+    pers_sensitivity_dir: Path | str | None,
+    *,
+    min_full_rows: int = DEFAULT_PERSONAL_MIN_FULL_ROWS,
+    prior_rows: float = DEFAULT_PERSONAL_PRIOR_ROWS,
+    min_full_tokens: int = DEFAULT_PERSONAL_MIN_FULL_TOKENS,
+    prior_tokens: float = DEFAULT_PERSONAL_PRIOR_TOKENS,
+) -> tuple[float, dict[str, Any]]:
+    """Apply evidence-dependent reliability shrinkage to ``gamma`` on tiny personal corpora.
+
+    Full requested ``gamma`` is preserved whenever the personal calibration has ``>= 32`` rows and
+    ``>= 32,768`` scored tokens (or when synthetic test fixtures omit sample-size metadata).
+    Explicitly refuses personal sensitivity tables with ``0`` scored tokens.
+    """
+    g_req = max(0.0, min(1.0, float(requested_gamma)))
+    meta: dict[str, Any] = {
+        "gamma_requested": g_req,
+        "gamma_effective": g_req,
+        "reliability": 1.0,
+        "rows": None,
+        "scored_tokens": None,
+    }
+    if g_req <= 0.0 or pers_sensitivity_dir is None:
+        return g_req, meta
+    from fitq.budget.automap import _iter_sens_docs
+
+    n_rows: int | None = None
+    tot_toks: int | None = None
+    for _fp, doc in _iter_sens_docs(pers_sensitivity_dir):
+        if isinstance(doc.get("rows"), (int, float)) and not isinstance(doc.get("rows"), bool):
+            n_rows = int(doc["rows"])
+        dst = doc.get("domain_scored_tokens")
+        if isinstance(dst, dict) and dst:
+            tok_sum = 0
+            for v in dst.values():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    tok_sum += int(v)
+            tot_toks = tok_sum
+        if n_rows is not None or tot_toks is not None:
+            break
+
+    meta["rows"] = n_rows
+    meta["scored_tokens"] = tot_toks
+    if tot_toks is not None and tot_toks <= 0:
+        raise FisherSensitivityError(
+            f"personal sensitivity directory {pers_sensitivity_dir} has 0 scored tokens; "
+            "cannot personalize on empty or fully masked personal calibration data"
+        )
+
+    rel = 1.0
+    if n_rows is not None and n_rows < int(min_full_rows):
+        if n_rows <= 0:
+            raise FisherSensitivityError(
+                f"personal sensitivity directory {pers_sensitivity_dir} has {n_rows} rows"
+            )
+        norm_r = float(min_full_rows) / (float(min_full_rows) + float(prior_rows))
+        rel = min(rel, (float(n_rows) / (float(n_rows) + float(prior_rows))) / norm_r)
+    if tot_toks is not None and tot_toks < int(min_full_tokens):
+        norm_t = float(min_full_tokens) / (float(min_full_tokens) + float(prior_tokens))
+        rel = min(rel, (float(tot_toks) / (float(tot_toks) + float(prior_tokens))) / norm_t)
+
+    rel = max(0.0, min(1.0, float(rel)))
+    g_eff = g_req * rel
+    meta["reliability"] = round(rel, 6)
+    meta["gamma_effective"] = round(g_eff, 6)
+    return g_eff, meta
+
+
+def validate_personal_layer_weight(
+    weight: float | None,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> float:
+    """Validate Unified Convex personalization weight ``gamma`` in ``[0.0, 1.0]`` (default ``0.85``)."""
+    if weight is None:
+        return DEFAULT_PERSONAL_LAYER_WEIGHT
+    if isinstance(weight, bool):
+        raise error_cls(f"--personal-layer-weight must be a finite number in [0.0, 1.0], got {weight!r}")
+    try:
+        val = float(weight)
+    except (TypeError, ValueError):
+        raise error_cls(f"--personal-layer-weight must be a finite number in [0.0, 1.0], got {weight!r}") from None
+    if not math.isfinite(val) or not (0.0 <= val <= 1.0):
+        raise error_cls(f"--personal-layer-weight must be in [0.0, 1.0], got {weight!r}")
+    return val
+
+
+def apply_depth_multipliers(
+    sens_curves: dict[str, dict[str, float]],
+    units: list[Any],
+    depth_mults: dict[int, float],
+) -> dict[str, dict[str, float]]:
+    """Apply precomputed general MoE depth-rebalance multipliers to expert units (preserving dense/expert mass ratio)."""
+    if not depth_mults:
+        return {uid: dict(row) for uid, row in sens_curves.items()}
+    exp_layer_by_uid = {u.uid: int(u.layer) for u in units if getattr(u, "is_expert", False)}
+    raw_exp_tot = 0.0
+    adj_exp_tot = 0.0
+    for uid, row in sens_curves.items():
+        lay = exp_layer_by_uid.get(uid)
+        if lay is None:
+            continue
+        m = float(depth_mults.get(lay, 1.0))
+        u_sum = sum(max(0.0, float(wv)) for wv in row.values())
+        raw_exp_tot += u_sum
+        adj_exp_tot += u_sum * m
+    renorm = (raw_exp_tot / adj_exp_tot) if (raw_exp_tot > 1e-18 and adj_exp_tot > 1e-18) else 1.0
+    out: dict[str, dict[str, float]] = {}
+    for uid, row in sens_curves.items():
+        lay = exp_layer_by_uid.get(uid)
+        if lay is not None:
+            eff_m = float(depth_mults.get(lay, 1.0)) * renorm
+            out[uid] = {wk: float(wv) * eff_m for wk, wv in row.items()}
+        else:
+            out[uid] = dict(row)
+    return out
+
+
+def _unit_ref_mass(curve: dict[str, float] | None) -> float:
+    if not curve:
+        return 1.0
+    for key in ("fq3", "3", "fq4", "4"):
+        if key in curve:
+            return max(0.0, float(curve[key]))
+    vals = [max(0.0, float(v)) for v in curve.values()]
+    return (sum(vals) / float(len(vals))) if vals else 1.0
+
+
+def compute_convex_personal_expert_weights(
+    *,
+    gen_sensitivity_dir: Path | str | None,
+    pers_sensitivity_dir: Path | str | None,
+    gen_sens_curves: dict[str, dict[str, float]] | None,
+    pers_sens_curves: dict[str, dict[str, float]] | None,
+    units: list[Any],
+    n_experts: int,
+    gamma: float = DEFAULT_PERSONAL_LAYER_WEIGHT,
+    beta: float = DEFAULT_PERSONAL_EXPERT_BETA,
+    gen_beta: float = DEFAULT_EXPERT_BETA,
+) -> dict[str, dict[int, list[float]]] | None:
+    """Compute additive Unified Convex per-expert weights with exact continuity as ``gamma -> 0``.
+
+    Constructs normalized workload shares separately:
+      - ``q^G_e`` from the exact default general blended estimator (so ``gamma -> 0`` recovers the
+        ordinary non-personalized allocation bit-for-bit),
+      - ``q^P_e`` from unshrunk personal usage-weighted Fisher raised to ``beta`` (exact 0 on
+        experts unseen in the personal corpus, preventing fake active-mean inflation).
+    Blends joint masses additively:
+      ``D_{u,e} proportional to (1 - gamma) * G_u * q^G_e + gamma * P_u * q^P_e``
+    normalized to mean ``1.0`` inside each expert unit ``u``.
+    """
+    from fitq.budget.fisher_stage import (
+        load_expert_fisher_weights,
+        load_raw_expert_fisher,
+        load_unshrunk_expert_fisher,
+    )
+    from fitq.budget.global_alloc import expert_kind_of_unit
+
+    if int(n_experts) <= 1:
+        return None
+    g_val = max(0.0, min(1.0, float(gamma)))
+    b_val = max(0.0, float(beta))
+    gen_blended = load_expert_fisher_weights(
+        gen_sensitivity_dir, int(n_experts), beta=float(gen_beta), scoring_mode="blended",
+    )
+    if gen_blended is None:
+        gen_blended = load_raw_expert_fisher(gen_sensitivity_dir, int(n_experts))
+    pers_raw = load_unshrunk_expert_fisher(pers_sensitivity_dir, int(n_experts))
+    if not gen_blended and not pers_raw:
+        return None
+
+    # Compute total-mass normalization scale matching blend_personal_sens_curves
+    pscale = 1.0
+    if gen_sens_curves and pers_sens_curves:
+        common = [uid for uid in gen_sens_curves if uid in pers_sens_curves]
+        if common:
+            gtot = sum(sum(max(0.0, float(v)) for v in gen_sens_curves[uid].values()) for uid in common)
+            ptot = sum(sum(max(0.0, float(v)) for v in pers_sens_curves[uid].values()) for uid in common)
+            if gtot > 1e-18 and ptot > 1e-18:
+                pscale = gtot / ptot
+
+    unit_by_kl: dict[tuple[str, int], str] = {}
+    for u in units:
+        if getattr(u, "is_expert", False):
+            unit_by_kl[(expert_kind_of_unit(u), int(u.layer))] = u.uid
+
+    out: dict[str, dict[int, list[float]]] = {"gate_up": {}, "down": {}}
+    found = False
+    for kind in ("gate_up", "down"):
+        g_k = (gen_blended or {}).get(kind, {})
+        p_k = (pers_raw or {}).get(kind, {})
+        layers = sorted(set(g_k.keys()) | set(p_k.keys()))
+        for lay in layers:
+            g_vec = g_k.get(lay)
+            p_vec = p_k.get(lay)
+            if g_vec is not None:
+                ga_w = np.maximum(np.asarray(g_vec, dtype=np.float64), 0.0)
+                # Invert beta on general default weights so ((1-gamma)*G_u*u_G)^beta == w_G bit-for-bit at gamma -> 0!
+                ug = np.power(ga_w, 1.0 / b_val) if b_val > 0.0 else np.ones_like(ga_w)
+                ug_sum = float(ug.sum())
+                ug = (ug / ug_sum) if ug_sum > 1e-18 else None
+            else:
+                ug = None
+            if p_vec is not None:
+                pa_raw = np.maximum(np.asarray(p_vec, dtype=np.float64), 0.0)
+                pa_sum = float(pa_raw.sum())
+                up = (pa_raw / pa_sum) if pa_sum > 1e-18 else None
+            else:
+                up = None
+            if ug is None and up is None:
+                continue
+            if ug is None:
+                ug = up
+            if up is None:
+                up = ug
+
+            uid = unit_by_kl.get((kind, lay))
+            g_u = _unit_ref_mass(gen_sens_curves[uid]) if (uid and gen_sens_curves and uid in gen_sens_curves) else 1.0
+            p_u = (_unit_ref_mass(pers_sens_curves[uid]) * pscale) if (uid and pers_sens_curves and uid in pers_sens_curves) else g_u
+            comb = (1.0 - g_val) * g_u * ug + g_val * p_u * up
+            w = np.power(np.maximum(comb, 0.0), b_val) if b_val > 0.0 else np.ones(int(n_experts), dtype=np.float64)
+            w_mean = float(w.mean())
+            if not math.isfinite(w_mean) or w_mean <= 1e-18:
+                w = np.ones(int(n_experts), dtype=np.float64)
+            else:
+                w = w / w_mean
+            out[kind][lay] = w.tolist()
+            found = True
+    return out if found else None
 
 
 def resolve_alloc_mode(
@@ -62,18 +302,9 @@ def resolve_alloc_mode(
 
     if p_raw is not None:
         if eff_mec_i is None:
-            eff_mec_i = 2
-            safe_floor = True
-            scoring = "usage_weighted"
-        elif eff_mec_i in (2, 3):
-            safe_floor = True
-            scoring = "usage_weighted"
-        elif eff_mec_i == 1:
-            safe_floor = False
-            scoring = "uniform"
-        else:
-            safe_floor = False
-            scoring = "usage_weighted"
+            eff_mec_i = 3
+        safe_floor = False
+        scoring = "uniform" if eff_mec_i == 1 else "convex"
     else:
         safe_floor = False
         scoring = "uniform" if eff_mec_i == 1 else "blended"
@@ -105,18 +336,11 @@ def resolve_automap_mode_state(
     if not is_20:
         return mec_in, bool(expert_safe_floor), "usage_weighted"
 
-    if has_personal_data:
-        if mec_in is None:
-            return (2 if is_moe else None), bool(is_moe), "usage_weighted"
-        if mec_in == 1:
-            return (1 if is_moe else None), False, "uniform"
-        if mec_in in (2, 3):
-            return (mec_in if is_moe else None), bool(is_moe), "usage_weighted"
-        return (mec_in if is_moe else None), False, "usage_weighted"
-
     eff_mec = (mec_in if mec_in is not None else 3) if is_moe else None
     if eff_mec == 1:
         return eff_mec, False, "uniform"
+    if has_personal_data:
+        return eff_mec, bool(expert_safe_floor and eff_mec in (2, 3)), "convex"
     return eff_mec, bool(expert_safe_floor and eff_mec in (2, 3)), "blended"
 
 
@@ -335,10 +559,11 @@ def build_personal_calibration_stages(
     ref_spec: str = DEFAULT_REF_SPEC,
     within_layer_mode: str = DEFAULT_WITHIN_LAYER_MODE,
     eb_k0: float = DEFAULT_EB_K0,
+    uses_looped_hybrid: bool = False,
 ) -> tuple[list[dict[str, Any]], Path]:
     """Build ``ingest_personal`` (when raw text) + ``sensitivity_personal`` (1-GPU or multi-GPU shard-merge) stages."""
     import json
-    from fitq.budget.fisher_stage import fisher_rows_probes
+    from fitq.budget.fisher_stage import DEFAULT_LOOPED_HYBRID_DEPTH_BETA, fisher_rows_probes
 
     stages: list[dict[str, Any]] = []
     if is_prebuilt:
@@ -382,6 +607,12 @@ def build_personal_calibration_stages(
             "--within-layer-mode", str(within_layer_mode),
             "--eb-k0", f"{float(eb_k0):g}",
         ]
+        if uses_looped_hybrid:
+            cmd += [
+                "--qbg-rows", "16",
+                "--qbg-max-tokens", str(min(1024, int(eff_seq_len))),
+                "--depth-rebalance-beta", f"{DEFAULT_LOOPED_HYBRID_DEPTH_BETA:g}",
+            ]
         if seed_explicit:
             cmd += ["--seed", str(seed_val)]
         if max_host_ram_bytes is not None:
@@ -396,7 +627,7 @@ def build_personal_calibration_stages(
 
     psens_stage: dict[str, Any] = {
         "name": "sensitivity_personal",
-        "module": "fitq.budget.fisher_sens",
+        "module": "fitq.budget.looped_hybrid_sens" if uses_looped_hybrid else "fitq.budget.fisher_sens",
         "argv": _pfisher_cmd(pers_sens_dir, stage_device),
     }
     if len(gpus) > 1:
@@ -475,6 +706,7 @@ def build_all_sensitivity_stages(
             eff_calib_rows=eff_calib_rows, pack_mode=pack_mode, no_stitch=no_stitch,
             trust_remote_code=trust_remote_code, seed_explicit=seed_explicit, seed_val=seed_val,
             max_host_ram_bytes=max_host_ram_bytes, fitq_fmt=fitq_fmt,
+            uses_looped_hybrid=uses_looped_hybrid,
         )
 
     base_stages: list[dict[str, Any]] = []
@@ -526,6 +758,11 @@ def build_all_sensitivity_stages(
 
     plan_map_out = Path(eff_wm) if eff_wm else (work_dir / "auto_width_map.json")
     has_sens = opts.get("sensitivity") is not None
+    if not has_sens:
+        raise ValueError(
+            "--personalize requires a general sensitivity baseline (cannot combine with legacy "
+            "--quality standard, fixed --bits, or fixed --width-map without --sensitivity DIR)"
+        )
     pm_opts = dict(opts)
     if not any(pm_opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits")) and not pm_opts.get("role_widths"):
         pm_opts["bpw"] = 4.0
@@ -534,14 +771,12 @@ def build_all_sensitivity_stages(
         "model": str(model_dir),
         "out_map": str(plan_map_out),
         "out_result": str(work_dir / "plan_map_result.json"),
-        "sensitivity_dir": str(opts["sensitivity"]) if has_sens else str(pers_sens_dir),
+        "sensitivity_dir": str(opts["sensitivity"]),
         "personal_sensitivity_dir": str(pers_sens_dir),
         "per_expert": per_expert_opt,
         "allow_lowbit": bool(eff_allow_lowbit),
         "fitq_format": fitq_fmt,
     }
-    if not has_sens:
-        pm_cfg["smart_moe"] = True
     pm_cfg.pop("alloc", None)
     pm_stage = {
         "name": "plan_map",

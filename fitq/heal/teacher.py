@@ -198,6 +198,123 @@ def prepare_train_val_splits(
 # =============================================================================
 # 2. Streaming BF16 TeacherCache (Supports Single-GPU & Multi-GPU Row Sharding)
 # =============================================================================
+_TEACHER_CACHE_MASK_SEMANTICS = "causal_next_token_v2"
+
+
+def _load_prebuilt_dir_domains_and_docs(
+    calib_dir: Path, n_tot: int
+) -> tuple[list[str], list[str]]:
+    """Read per-row domain labels and optional doc IDs from a prebuilt calibration directory."""
+    doms: list[str] = ["default"] * n_tot
+    doc_ids: list[str] = [f"row_{i}" for i in range(n_tot)]
+    for name in ("meta.json", "manifest.json"):
+        mp = calib_dir / name
+        if not mp.is_file():
+            continue
+        try:
+            meta = json.loads(mp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        for k in ("row_domains", "domains", "row_categories"):
+            raw = meta.get(k)
+            if isinstance(raw, list) and len(raw) >= n_tot:
+                doms = [str(x).strip() or "default" for x in raw[:n_tot]]
+                break
+        for k in ("row_doc_ids", "doc_ids", "row_source_ids"):
+            raw_d = meta.get(k)
+            if isinstance(raw_d, list) and len(raw_d) >= n_tot:
+                doc_ids = [str(x).strip() or f"row_{i}" for i, x in enumerate(raw_d[:n_tot])]
+                break
+        break
+    return doms, doc_ids
+
+
+def _stratified_doc_train_val_indices(
+    row_domains: list[str],
+    row_doc_ids: list[str],
+    row_scored_counts: list[int],
+    *,
+    train_rows: int,
+    val_rows: int,
+    seed: int = 42,
+) -> tuple[list[int], list[int]]:
+    """Deterministically split rows into disjoint train/val sets stratified by domain & doc group."""
+    # Exclude rows with 0 scored tokens so padding-only or prompt-only rows never enter train/val
+    valid_idxs = [i for i, c in enumerate(row_scored_counts) if int(c) > 0]
+    if len(valid_idxs) < 2:
+        raise RuntimeError(
+            f"Prebuilt calibration directory has only {len(valid_idxs)} row(s) with > 0 scored tokens "
+            "(need >= 2 rows for disjoint train/val healing splits)."
+        )
+
+    # Group rows strictly by doc_id so slices of the same document NEVER split across train & val
+    groups_by_dom: dict[str, list[list[int]]] = {}
+    doc_map: dict[str, list[int]] = {}
+    for i in valid_idxs:
+        did = row_doc_ids[i]
+        if did not in doc_map:
+            doc_map[did] = []
+            groups_by_dom.setdefault(row_domains[i], []).append(doc_map[did])
+        doc_map[did].append(i)
+
+    rng = random.Random(int(seed))
+    doms = sorted(groups_by_dom.keys())
+    n_tot_valid = len(valid_idxs)
+    target_val = min(int(val_rows), max(1, n_tot_valid // 5))
+    per_dom_v = max(1, target_val // max(1, len(doms)))
+
+    val_idxs: list[int] = []
+    train_by_dom: dict[str, list[int]] = {}
+    for d in doms:
+        d_groups = [list(g) for g in groups_by_dom[d]]
+        rng.shuffle(d_groups)
+        dom_rows = sum(len(g) for g in d_groups)
+        dom_v_cap = min(per_dom_v, max(1, dom_rows // 5)) if len(d_groups) > 1 else 0
+        v_d: list[int] = []
+        t_d: list[int] = []
+        for g in d_groups:
+            if dom_v_cap > 0 and len(v_d) < dom_v_cap and len(v_d) + len(g) < dom_rows:
+                v_d.extend(g)
+            else:
+                t_d.extend(g)
+        val_idxs.extend(v_d)
+        train_by_dom[d] = t_d
+
+    if not val_idxs:
+        # Fallback when every domain had only 1 doc group: deterministic shuffle split
+        shuf = list(valid_idxs)
+        rng.shuffle(shuf)
+        val_idxs = shuf[:target_val]
+        val_set = set(val_idxs)
+        train_idxs = [i for i in shuf[target_val:] if i not in val_set][: int(train_rows)]
+        return train_idxs, val_idxs
+
+    val_idxs = val_idxs[:target_val]
+    val_set = set(val_idxs)
+    # Round-robin across domains for balanced train selection
+    train_idxs: list[int] = []
+    ptrs = {d: 0 for d in doms}
+    for d in doms:
+        train_by_dom[d] = [i for i in train_by_dom[d] if i not in val_set]
+    while len(train_idxs) < int(train_rows):
+        moved = False
+        for d in doms:
+            if len(train_idxs) >= int(train_rows):
+                break
+            if ptrs[d] < len(train_by_dom[d]):
+                train_idxs.append(train_by_dom[d][ptrs[d]])
+                ptrs[d] += 1
+                moved = True
+        if not moved:
+            break
+    if not train_idxs:
+        raise RuntimeError("Prebuilt calibration directory produced 0 training rows after val split.")
+    rng.shuffle(train_idxs)
+    return train_idxs, val_idxs
+
+
 def load_train_val_tokens(
     orig_dir: Path,
     train_src: Path,
@@ -207,21 +324,49 @@ def load_train_val_tokens(
     val_rows: int = 42,
     seq_len: int = 2048,
     trust_remote_code: bool = False,
+    seed: int = 42,
 ) -> tuple[torch.Tensor, torch.Tensor, list[str], torch.Tensor, torch.Tensor, list[str]]:
     """Tokenize and mask train + val splits (supports jsonl/txt or prebuilt tokens.pt dirs)."""
     if train_src.is_dir() and (train_src / "tokens.pt").is_file():
+        from fitq.budget.fisher_sens import compute_next_token_masks
+
         all_ids = torch.load(train_src / "tokens.pt", weights_only=True).to(torch.long)
         if all_ids.ndim != 2:
             raise RuntimeError(f"Expected 2D tokens.pt, got shape {tuple(all_ids.shape)}")
         all_ids = all_ids[:, :seq_len].contiguous()
-        n_tot = int(all_ids.shape[0])
-        n_va = min(val_rows, max(1, n_tot // 5))
-        n_tr = min(train_rows, max(1, n_tot - n_va))
-        tr_ids = all_ids[:n_tr].contiguous()
-        va_ids = all_ids[n_tr : n_tr + n_va].contiguous()
-        tr_sm = torch.ones((tr_ids.shape[0], tr_ids.shape[1] - 1), dtype=torch.bool)
-        va_sm = torch.ones((va_ids.shape[0], va_ids.shape[1] - 1), dtype=torch.bool)
-        return tr_ids, tr_sm, ["default"] * n_tr, va_ids, va_sm, ["default"] * n_va
+        n_tot, s_len = int(all_ids.shape[0]), int(all_ids.shape[1])
+        if s_len < 2:
+            raise RuntimeError(f"Expected tokens.pt seq_len >= 2, got {s_len}")
+
+        vm_p = train_src / "valid_mask.pt"
+        sm_p = (train_src / "kl_mask.pt") if (train_src / "kl_mask.pt").is_file() else (train_src / "score_mask.pt")
+        raw_vm = torch.load(vm_p, weights_only=True)[:, :s_len] if vm_p.is_file() else None
+        raw_sm = torch.load(sm_p, weights_only=True)[:, :s_len] if sm_p.is_file() else None
+        if raw_vm is not None and raw_vm.shape != all_ids.shape:
+            raise RuntimeError(f"valid_mask.pt shape {tuple(raw_vm.shape)} != tokens.pt {tuple(all_ids.shape)}")
+        if raw_sm is not None and raw_sm.shape != all_ids.shape:
+            raise RuntimeError(f"score_mask.pt shape {tuple(raw_sm.shape)} != tokens.pt {tuple(all_ids.shape)}")
+
+        all_scored, _vm_full = compute_next_token_masks(
+            n_tot, s_len, kl_mask=raw_sm, valid_mask=raw_vm,
+        )
+        all_scored = all_scored.to(torch.bool).contiguous()
+        doms, doc_ids = _load_prebuilt_dir_domains_and_docs(train_src, n_tot)
+        scored_counts = [int(x) for x in all_scored.sum(dim=1).tolist()]
+        tr_idx, va_idx = _stratified_doc_train_val_indices(
+            doms, doc_ids, scored_counts, train_rows=train_rows, val_rows=val_rows, seed=seed,
+        )
+        tr_t = torch.tensor(tr_idx, dtype=torch.long)
+        va_t = torch.tensor(va_idx, dtype=torch.long)
+        tr_ids = all_ids.index_select(0, tr_t).contiguous()
+        tr_sm = all_scored.index_select(0, tr_t).contiguous()
+        va_ids = all_ids.index_select(0, va_t).contiguous()
+        va_sm = all_scored.index_select(0, va_t).contiguous()
+        tr_cats = [doms[i] for i in tr_idx]
+        va_cats = [doms[i] for i in va_idx]
+        if int(tr_sm.sum().item()) <= 0 or int(va_sm.sum().item()) <= 0:
+            raise RuntimeError("Prebuilt calibration split has zero scored tokens after causal masking.")
+        return tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats
 
     tr_ids, _tr_vm, tr_sm, tr_info = _load_eval_tokens(
         [str(train_src)], orig_dir, max_rows=train_rows, seq_len=seq_len,
@@ -386,9 +531,24 @@ def assemble_teacher_cache(
             "val_rows": n_va,
             "train_scored_tokens": tr_tok_n,
             "val_scored_tokens": va_tok_n,
+            "mask_semantics": _TEACHER_CACHE_MASK_SEMANTICS,
             **meta_extra,
         },
     }
+
+
+def teacher_cache_is_current(cache_path: Path) -> bool:
+    """Return True iff ``cache_path`` exists and carries current causal mask semantics."""
+    if not cache_path.is_file():
+        return False
+    try:
+        obj = torch.load(cache_path, weights_only=False)
+    except Exception:
+        return False
+    if not isinstance(obj, dict):
+        return False
+    meta = obj.get("meta")
+    return isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS
 
 
 def build_teacher_cache(
@@ -406,8 +566,15 @@ def build_teacher_cache(
 ) -> dict[str, Any]:
     """Build or reuse a streaming BF16 TeacherCache on 1 GPU."""
     if cache_path is not None and cache_path.is_file():
-        print(f"[TeacherCache] Reusing existing cache: {cache_path}", flush=True)
-        return torch.load(cache_path, weights_only=False)
+        cached = torch.load(cache_path, weights_only=False)
+        meta = cached.get("meta") if isinstance(cached, dict) else None
+        if isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS:
+            print(f"[TeacherCache] Reusing existing cache: {cache_path}", flush=True)
+            return cached
+        print(
+            f"[TeacherCache] Rebuilding stale cache without {_TEACHER_CACHE_MASK_SEMANTICS}: {cache_path}",
+            flush=True,
+        )
 
     tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats = load_train_val_tokens(
         orig_dir, train_src, val_src,

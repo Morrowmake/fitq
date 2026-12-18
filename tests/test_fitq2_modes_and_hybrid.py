@@ -223,30 +223,30 @@ def test_cli_personalize_help_and_strict_validation(tmp_path: Path):
     assert "alloc_mode" not in p_def
     assert p_def.get("max_expert_codes_per_layer") in (None, 3)
 
-    # --personalize defaults to safe 2-step floor (max_expert_codes=2, expert_safe_floor=True)
+    # --personalize defaults to 1-knob Unified Convex (gamma=0.85, K=3 on MoE, zero safe-floor hacks)
     p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
-    assert p_auto["max_expert_codes_per_layer"] == 2
-    assert p_auto["expert_safe_floor"] is True
+    assert p_auto["max_expert_codes_per_layer"] == 3
+    assert not p_auto.get("expert_safe_floor", False)
     assert p_auto["personalize_sha256"] and len(p_auto["personalize_sha256"]) == 64
 
     # Same default works on fitq plan
     plan_auto = fq_plan.compute_plan(m, fq_plan.parse_targeting_options(
         fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--personalize", str(pdata)])
     ))
-    assert plan_auto["summary"]["max_expert_codes_per_layer"] == 2
-    assert plan_auto["summary"]["expert_safe_floor"] is True
+    assert plan_auto["summary"]["max_expert_codes_per_layer"] == 3
+    assert not plan_auto["summary"].get("expert_safe_floor", False)
 
     # --personalize works cleanly with explicit --max-expert-codes 1, 2, 3, and 0
-    for mec_s, want_floor in (("1", False), ("2", True), ("3", True), ("0", False)):
+    for mec_s in ("1", "2", "3", "0"):
         p_ov = fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", mec_s,
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
         assert p_ov["max_expert_codes_per_layer"] == int(mec_s)
-        assert bool(p_ov.get("expert_safe_floor", False)) is want_floor
+        assert not bool(p_ov.get("expert_safe_floor", False))
         assert p_ov["personalize_sha256"] and len(p_ov["personalize_sha256"]) == 64
         assert any(s["name"] == "sensitivity_personal" for s in p_ov["stages"])
 
@@ -303,8 +303,8 @@ def test_plan_signature_tracks_max_expert_codes_personalize_hash_and_multigpu_sh
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
-    p_pers_m3 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "3",
+    p_pers_m2 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "2",
         "--calib", str(cdir), "--gpus", "0,1", "--dry-run",
     ]))
 
@@ -319,7 +319,7 @@ def test_plan_signature_tracks_max_expert_codes_personalize_hash_and_multigpu_sh
         fq_quantize.plan_signature(p_def),
         fq_quantize.plan_signature(p_m1),
         fq_quantize.plan_signature(p_pers1),
-        fq_quantize.plan_signature(p_pers_m3),
+        fq_quantize.plan_signature(p_pers_m2),
         fq_quantize.plan_signature(p_pers2),
     }
     assert len(sigs) == 5, "every max-expert-codes and personalize content change must produce a distinct plan_signature"
@@ -333,8 +333,8 @@ def test_plan_signature_tracks_max_expert_codes_personalize_hash_and_multigpu_sh
     assert mg_ps["gpus"] == ["0", "1"]
     assert [sh["shard"] for sh in mg_ps["shards"]] == ["0/2", "1/2"]
     assert st_map["plan_map"]["config"]["personal_sensitivity_dir"].endswith("sensitivity_personal")
-    assert st_map["plan_map"]["config"]["max_expert_codes_per_layer"] == 2
-    assert st_map["plan_map"]["config"]["expert_safe_floor"] is True
+    assert st_map["plan_map"]["config"]["max_expert_codes_per_layer"] == 3
+    assert not st_map["plan_map"]["config"].get("expert_safe_floor", False)
 
     # Prebuilt personalize dir skips ingest_personal while keeping sensitivity_personal
     p_pre = fq_quantize.build_plan(fq_quantize.parser().parse_args([
@@ -479,37 +479,26 @@ def test_personalize_safe_floor_and_personal_hot_expert_allocation(tmp_path: Pat
     )
     s_p = res_pers["summary"]
     assert "alloc_mode" not in s_p
-    assert s_p["max_expert_codes_per_layer"] == 2
-    assert s_p["expert_safe_floor"] is True
-    assert s_p["expert_codes_per_layer_max"] <= 2
+    assert s_p["max_expert_codes_per_layer"] == 3
+    assert not s_p.get("expert_safe_floor", False)
+    assert s_p["expert_codes_per_layer_max"] <= 3
+    assert s_p["personal_weight"] == pytest.approx(0.85)
 
-    # Explicit max_expert_codes_per_layer=3 with personal_sensitivity_dir uses consecutive 3-step safe floor [step, step+1, step+2]
-    res_pers3 = automap.generate(
+    # Explicit max_expert_codes_per_layer=2 with personal_sensitivity_dir caps to <= 2 codes/layer
+    res_pers2 = automap.generate(
         m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
         sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
-        max_expert_codes_per_layer=3,
+        max_expert_codes_per_layer=2,
     )
-    assert res_pers3["summary"]["max_expert_codes_per_layer"] == 3
-    assert res_pers3["summary"]["expert_safe_floor"] is True
-    assert res_pers3["summary"]["expert_codes_per_layer_max"] <= 3
-    ladder_check = list(automap._PEREXPERT_CAND_WIDTHS_20)
-    by_layer_3 = global_alloc.count_expert_codes_per_layer(res_pers3["width_map"])
-    for l3, cs3 in by_layer_3.items():
-        idxs3 = sorted(ladder_check.index(c) for c in cs3)
-        assert len(idxs3) <= 3, f"K=3 layer {l3} exceeded 3 codes: {cs3}"
-        assert (idxs3[-1] - idxs3[0]) <= 2, f"K=3 layer {l3} codes {cs3} span outside [step, step+1, step+2]"
-        assert automap.WIDTH_BITS_20[ladder_check[idxs3[0]]] >= 2.0, f"K=3 layer {l3} dropped below safe floor: {cs3}"
+    assert res_pers2["summary"]["max_expert_codes_per_layer"] == 2
+    assert not res_pers2["summary"].get("expert_safe_floor", False)
+    assert res_pers2["summary"]["expert_codes_per_layer_max"] <= 2
 
-    # Check EVERY MoE layer strictly obeys adjacent ladder pair [base_step, base_step + 1] and never crushes cold experts!
-    ladder = list(automap._PEREXPERT_CAND_WIDTHS_20)
+    # Check EVERY MoE layer respects K=3 and the (1-gamma)=0.15 general term prevents collapse of cold experts!
     by_layer = global_alloc.count_expert_codes_per_layer(res_pers["width_map"])
     for l, cs in by_layer.items():
-        idxs = sorted(ladder.index(c) for c in cs)
-        assert len(idxs) <= 2, f"layer {l} exceeded 2 codes: {cs}"
-        if len(idxs) == 2:
-            assert idxs[1] == idxs[0] + 1, f"layer {l} codes {cs} are NOT adjacent [step, step+1]"
-        # Cold experts must never collapse to extreme ultra-low widths like fq0p5/fq1 at 3.2 bpw!
-        assert automap.WIDTH_BITS_20[ladder[idxs[0]]] >= 2.0, f"layer {l} dropped below safe floor: {cs}"
+        assert len(cs) <= 3, f"layer {l} exceeded 3 codes: {cs}"
+        assert min(automap.WIDTH_BITS_20[c] for c in cs) >= 1.5, f"layer {l} collapsed below 1.5 bpw: {cs}"
 
     # Verify personal hot experts (0, 1) get strictly higher average bits than personal cold experts (12..15)
     # even though general sensitivity favored 12..15!
@@ -860,3 +849,260 @@ def test_automap_storage_bytes_includes_exact_out_signs_and_in_signs(tmp_path: P
     head_wk = next(k for k, v in automap.WIDTH_CODE_20.items() if v == head_w)
     recomputed_text_bytes = info20["fixed_text_non_head_bytes"] + hu20.storage_bytes(head_wk) + recomputed_trunk
     assert res_pe["summary"]["text_gpu_vram_gib"] == pytest.approx(recomputed_text_bytes / float(mem.GIB), abs=1e-4)
+
+
+# ---------------------------------------------------------------------------------------------------- 7. Unified Convex Personalization (gamma=0.85, beta=0.50, K=3)
+def test_unified_convex_weight_validation_and_formula(tmp_path: Path):
+    assert modes.validate_personal_layer_weight(None) == pytest.approx(0.85)
+    assert modes.validate_personal_layer_weight(0.0) == 0.0
+    assert modes.validate_personal_layer_weight(1.0) == 1.0
+    # Planted-fault control: invalid personal_layer_weight rejected loudly
+    for bad in (-0.01, 1.01, float("nan"), float("inf"), True):
+        with pytest.raises(ValueError):
+            modes.validate_personal_layer_weight(bad)
+
+    # Exact numerical parity check for ((1-gamma)*G_u*g_hat + gamma*P_u*p_hat)^beta normalized to mean 1.0
+    m = _make_stub_moe(tmp_path / "m_cf", n_layers=2, n_experts=4)
+    info = inspect_model(m, fmt="2.0-dev")
+    s_gen = tmp_path / "sg_cf"
+    s_pers = tmp_path / "sp_cf"
+    s_gen.mkdir()
+    s_pers.mkdir()
+    g_ef = [1.0, 1.0, 1.0, 1.0]
+    p_ef = [9.0, 1.0, 0.0, 0.0]
+    (s_gen / "sensitivity.json").write_text(json.dumps({
+        "schema": "fitq-sensitivity/2", "method": "fisher_1bwd", "fitq_format": "2.0-dev",
+        "expert_fisher": {"gate_up": {"0": g_ef}, "down": {"0": g_ef}},
+    }))
+    (s_pers / "sensitivity.json").write_text(json.dumps({
+        "schema": "fitq-sensitivity/2", "method": "fisher_1bwd", "fitq_format": "2.0-dev",
+        "expert_fisher": {"gate_up": {"0": p_ef}, "down": {"0": p_ef}},
+    }))
+    exp_uids = [u.uid for u in info["units"] if u.is_expert and u.layer == 0]
+    g_curves = {uid: {"fq3": 2.0} for uid in exp_uids}
+    p_curves = {uid: {"fq3": 4.0} for uid in exp_uids}
+    out = modes.compute_convex_personal_expert_weights(
+        gen_sensitivity_dir=s_gen, pers_sensitivity_dir=s_pers,
+        gen_sens_curves=g_curves, pers_sens_curves=p_curves,
+        units=info["units"], n_experts=4, gamma=0.85,
+    )
+    assert out is not None
+    # pscale = (2+2)/(4+4) = 0.5 -> p_u = 4*0.5 = 2.0 == g_u; default beta = 0.25 (fourth-root damping)
+    ga = np.array(g_ef) / sum(g_ef)
+    pa = np.array(p_ef) / sum(p_ef)
+    comb = 0.15 * 2.0 * ga + 0.85 * 2.0 * pa
+    want = np.power(comb, 0.25)
+    want = (want / want.mean()).tolist()
+    assert out["gate_up"][0] == pytest.approx(want, rel=1e-9)
+    assert out["down"][0] == pytest.approx(want, rel=1e-9)
+    # Zero-hit personal experts (2, 3) still keep strictly positive weight from (1-gamma)=0.15 general Fisher!
+    assert out["gate_up"][0][2] > 0.5 and out["gate_up"][0][0] > out["gate_up"][0][2] * 1.5
+
+
+def _layer_expert_mean_bits(groups: dict[str, str], n_layers: int, n_experts: int) -> dict[int, float]:
+    w_bits = automap.WIDTH_BITS_20
+    by_l: dict[int, list[float]] = {l: [] for l in range(n_layers)}
+    for k, w in groups.items():
+        if ".experts." not in k:
+            continue
+        parts = k.split(".")
+        l_idx = int(parts[parts.index("layers") + 1])
+        tok = parts[parts.index("experts") + 1]
+        if tok.isdigit():
+            by_l[l_idx].append(float(w_bits[w]))
+        else:
+            by_l[l_idx].extend([float(w_bits[w])] * n_experts)
+    return {l: float(np.mean(vs)) for l, vs in by_l.items() if vs}
+
+
+def test_personalize_unified_convex_moe_and_gamma0_parity(tmp_path: Path):
+    n_layers, n_experts = 10, 16
+    m = _make_stub_moe(tmp_path / "m_xl", n_layers=n_layers, n_experts=n_experts)
+
+    def _gen_fn(l, n_e, doms):
+        rf, rh = {}, {}
+        for d in doms:
+            rh[d] = [500 if e >= 12 else 20 for e in range(n_e)]
+            rf[d] = [5000.0 if e >= 12 else 10.0 for e in range(n_e)]
+        return rf, rh
+
+    def _pers_fn(l, n_e, doms):
+        rf, rh = {}, {}
+        for d in doms:
+            rh[d] = [1000 if e < 2 else 1 for e in range(n_e)]
+            rf[d] = [1e6 if e < 2 else 1e-2 for e in range(n_e)]
+        return rf, rh
+
+    s_gen = _make_fisher_sens_dir(tmp_path / "sens_gen_xl", m, expert_weights_fn=_gen_fn)
+    s_pers = _make_fisher_sens_dir(tmp_path / "sens_pers_xl", m, expert_weights_fn=_pers_fn)
+
+    # Opposing cross-layer curves: general favors early layers 0..4, personal strongly favors late layers 5..9
+    for sdir, late_heavy in ((s_gen, False), (s_pers, True)):
+        sp = sdir / "sensitivity.json"
+        doc = json.loads(sp.read_text(encoding="utf-8"))
+        for uid, curve in doc["units"].items():
+            if uid == "head":
+                continue
+            l_idx = int(uid.split(".")[0][1:])
+            if late_heavy:
+                mult = 50.0 if l_idx >= 5 else 0.1
+            else:
+                mult = 10.0 if l_idx < 5 else (0.2 if "attn" in uid else 1.0)
+            doc["units"][uid] = {w: float(v) * mult for w, v in curve.items()}
+        sp.write_text(json.dumps(doc, indent=2), encoding="utf-8")
+
+    res_gen = automap.generate(m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen)
+    g_gen = res_gen["width_map"]["groups"]
+    gen_layer_means = _layer_expert_mean_bits(g_gen, n_layers, n_experts)
+    w_bits = automap.WIDTH_BITS_20
+
+    # 1. gamma=0.0 matches pure general allocation identically
+    res_g0 = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers, personal_layer_weight=0.0,
+    )
+    assert res_g0["width_map"]["groups"] == g_gen
+
+    # 2. Default gamma=0.85 boosts personal late layers (both experts + attention) AND personal hot experts
+    res_p = automap.generate(
+        m, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
+    )
+    sp_sum = res_p["summary"]
+    assert "cross_layer_safe_floor" not in sp_sum
+    assert sp_sum["personal_weight"] == pytest.approx(0.85)
+    assert not sp_sum.get("expert_safe_floor", False)
+    assert sp_sum["max_expert_codes_per_layer"] == 3
+    assert sp_sum["expert_codes_per_layer_max"] <= 3
+
+    g_p = res_p["width_map"]["groups"]
+    p_layer_means = _layer_expert_mean_bits(g_p, n_layers, n_experts)
+    late_exp_gen = float(np.mean([gen_layer_means[l] for l in range(5, n_layers)]))
+    late_exp_p = float(np.mean([p_layer_means[l] for l in range(5, n_layers)]))
+    assert late_exp_p > late_exp_gen + 0.05
+
+    late_attn_gen = float(np.mean([w_bits[w] for k, w in g_gen.items() if ".self_attn." in k and any(f"layers.{l}." in k for l in range(5, n_layers))]))
+    late_attn_p = float(np.mean([w_bits[w] for k, w in g_p.items() if ".self_attn." in k and any(f"layers.{l}." in k for l in range(5, n_layers))]))
+    assert late_attn_p >= late_attn_gen
+
+    # On personal-active layers (5..9), personal hot experts (0, 1) get strictly higher bits than cold (12..15);
+    # on general-dominated layers (0..4, where G_u >> P_u), general experts (12..15) stay naturally protected!
+    late_hot, late_cold, early_gen_hot, early_gen_cold = [], [], [], []
+    for k, w in g_p.items():
+        if ".experts." not in k:
+            continue
+        parts = k.split(".")
+        l_idx = int(parts[parts.index("layers") + 1])
+        tok = parts[parts.index("experts") + 1]
+        if tok.isdigit():
+            ei = int(tok)
+            if l_idx >= 5:
+                if ei in (0, 1):
+                    late_hot.append(w_bits[w])
+                elif ei >= 12:
+                    late_cold.append(w_bits[w])
+            else:
+                if ei >= 12:
+                    early_gen_hot.append(w_bits[w])
+                elif ei in (0, 1):
+                    early_gen_cold.append(w_bits[w])
+    assert late_hot and late_cold and float(np.mean(late_hot)) > float(np.mean(late_cold))
+    assert early_gen_hot and early_gen_cold and float(np.mean(early_gen_hot)) > float(np.mean(early_gen_cold))
+
+    # 3. CLI plan_signature tracks --personal-layer-weight distinctly
+    cdir = _make_prebuilt_calib(tmp_path / "calib_xl")
+    pdata = tmp_path / "pers_xl.jsonl"
+    pdata.write_text('{"text": "coding session"}\n', encoding="utf-8")
+    p70 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(tmp_path / "out_p70"), "--bpw", "3.2", "--personalize", str(pdata),
+        "--personal-layer-weight", "0.7", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    p95 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(m), str(tmp_path / "out_p95"), "--bpw", "3.2", "--personalize", str(pdata),
+        "--personal-layer-weight", "0.95", "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert fq_quantize.plan_signature(p70) != fq_quantize.plan_signature(p95)
+
+
+def test_personalize_unified_convex_dense(tmp_path: Path):
+    """On a pure-dense model, Unified Convex (gamma=0.85) boosts personal layers while (1-gamma)=0.15 protects early general layers."""
+    root = tmp_path / "m_dense_xl"
+    root.mkdir(parents=True, exist_ok=True)
+    n_layers, hidden, inter, vocab = 8, 512, 1024, 1024
+    cfg = {
+        "model_type": "llama", "architectures": ["LlamaForCausalLM"], "hidden_size": hidden,
+        "intermediate_size": inter, "num_hidden_layers": n_layers, "num_attention_heads": 8,
+        "num_key_value_heads": 4, "head_dim": hidden // 8, "vocab_size": vocab, "tie_word_embeddings": False,
+    }
+    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+    shapes: dict[str, tuple[int, ...]] = {
+        "model.embed_tokens.weight": (vocab, hidden), "model.norm.weight": (hidden,), "lm_head.weight": (vocab, hidden),
+    }
+    for l in range(n_layers):
+        p = f"model.layers.{l}"
+        shapes[f"{p}.input_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.post_attention_layernorm.weight"] = (hidden,)
+        shapes[f"{p}.self_attn.q_proj.weight"] = (hidden, hidden)
+        shapes[f"{p}.self_attn.k_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{p}.self_attn.v_proj.weight"] = (hidden // 2, hidden)
+        shapes[f"{p}.self_attn.o_proj.weight"] = (hidden, hidden)
+        shapes[f"{p}.mlp.gate_proj.weight"] = (inter, hidden)
+        shapes[f"{p}.mlp.up_proj.weight"] = (inter, hidden)
+        shapes[f"{p}.mlp.down_proj.weight"] = (hidden, inter)
+    _write_safetensors_headers(root / "model.safetensors", shapes)
+
+    info = inspect_model(root, fmt="2.0-dev")
+    mse_by_w = automap.WIDTH_MSE_20
+
+    def _write_s(sdir: Path, late_heavy: bool) -> Path:
+        sdir.mkdir(parents=True, exist_ok=True)
+        units_out = {}
+        for u in info["units"]:
+            sc = (100.0 if u.layer >= 4 else 1e-3) if late_heavy else (50.0 if u.layer < 4 else 1.0)
+            units_out[u.uid] = {w: sc * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+        units_out["head"] = {w: 0.05 * float(mse_by_w[w]) for w in automap.WIDTH_ORDER_20}
+        (sdir / "sensitivity.json").write_text(json.dumps({"schema": "fitq-sensitivity/2", "method": "fisher_1bwd", "fitq_format": "2.0-dev", "units": units_out}, indent=2), encoding="utf-8")
+        return sdir
+
+    s_gen = _write_s(tmp_path / "sg_d", late_heavy=False)
+    s_pers = _write_s(tmp_path / "sp_d", late_heavy=True)
+    res_gen = automap.generate(root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=s_gen)
+    res_p85 = automap.generate(
+        root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers,
+    )
+    res_p100 = automap.generate(
+        root, bpw=3.2, fmt="2.0-dev", alloc="sensitivity",
+        sensitivity_dir=s_gen, personal_sensitivity_dir=s_pers, personal_layer_weight=1.0,
+    )
+    g_gen, g_p85, g_p100 = res_gen["width_map"]["groups"], res_p85["width_map"]["groups"], res_p100["width_map"]["groups"]
+    w_bits = automap.WIDTH_BITS_20
+    late_gen = float(np.mean([w_bits[w] for k, w in g_gen.items() if any(f"layers.{l}." in k for l in range(4, 8))]))
+    late_p85 = float(np.mean([w_bits[w] for k, w in g_p85.items() if any(f"layers.{l}." in k for l in range(4, 8))]))
+    early_p85 = float(np.mean([w_bits[w] for k, w in g_p85.items() if any(f"layers.{l}." in k for l in range(0, 4))]))
+    early_p100 = float(np.mean([w_bits[w] for k, w in g_p100.items() if any(f"layers.{l}." in k for l in range(0, 4))]))
+    assert late_p85 > late_gen + 0.1, f"late dense layers ({late_p85:.3f}) must boost over general ({late_gen:.3f})"
+    assert early_p85 > early_p100 + 0.1, f"gamma=0.85 must protect early general layers ({early_p85:.3f}) better than gamma=1.0 ({early_p100:.3f})"
+
+
+def test_personalize_looped_model_uses_looped_hybrid_sens(tmp_path: Path):
+    """Looped models must run looped_hybrid_sens (not plain fisher_sens) for sensitivity_personal."""
+    pers_dir = tmp_path / "pers_pre"
+    pers_dir.mkdir()
+    common = dict(
+        personal_data=pers_dir, is_prebuilt=True, model_dir=tmp_path / "m",
+        work_dir=tmp_path / "w", stage_device="cuda:0", gpus=["0", "1"],
+        opts={}, offload_argv=[], eff_seq_len=2048, eff_calib_rows=128,
+        pack_mode="single", no_stitch=True, trust_remote_code=False,
+        seed_explicit=False, seed_val=0, max_host_ram_bytes=None, fitq_fmt="2.0-dev",
+    )
+    st_looped, _ = modes.build_personal_calibration_stages(**common, uses_looped_hybrid=True)
+    assert len(st_looped) == 1 and st_looped[0]["name"] == "sensitivity_personal"
+    assert st_looped[0]["module"] == "fitq.budget.looped_hybrid_sens"
+    assert "--qbg-rows" in st_looped[0]["argv"] and "--depth-rebalance-beta" in st_looped[0]["argv"]
+    assert all("--qbg-rows" in sh["argv"] for sh in st_looped[0]["multi_gpu"]["shards"])
+
+    st_std, _ = modes.build_personal_calibration_stages(**common, uses_looped_hybrid=False)
+    assert st_std[0]["module"] == "fitq.budget.fisher_sens"
+    assert "--qbg-rows" not in st_std[0]["argv"]
+
