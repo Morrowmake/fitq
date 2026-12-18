@@ -630,10 +630,11 @@ def build_personal_calibration_stages(
     ref_spec: str = DEFAULT_REF_SPEC,
     within_layer_mode: str = DEFAULT_WITHIN_LAYER_MODE,
     eb_k0: float = DEFAULT_EB_K0,
+    uses_looped_hybrid: bool = False,
 ) -> tuple[list[dict[str, Any]], Path]:
     """Build ``ingest_personal`` (when raw text) + ``sensitivity_personal`` (1-GPU or multi-GPU shard-merge) stages."""
     import json
-    from fitq.budget.fisher_stage import fisher_rows_probes
+    from fitq.budget.fisher_stage import DEFAULT_LOOPED_HYBRID_DEPTH_BETA, fisher_rows_probes
 
     stages: list[dict[str, Any]] = []
     if is_prebuilt:
@@ -677,6 +678,12 @@ def build_personal_calibration_stages(
             "--within-layer-mode", str(within_layer_mode),
             "--eb-k0", f"{float(eb_k0):g}",
         ]
+        if uses_looped_hybrid:
+            cmd += [
+                "--qbg-rows", "16",
+                "--qbg-max-tokens", str(min(1024, int(eff_seq_len))),
+                "--depth-rebalance-beta", f"{DEFAULT_LOOPED_HYBRID_DEPTH_BETA:g}",
+            ]
         if seed_explicit:
             cmd += ["--seed", str(seed_val)]
         if max_host_ram_bytes is not None:
@@ -691,7 +698,7 @@ def build_personal_calibration_stages(
 
     psens_stage: dict[str, Any] = {
         "name": "sensitivity_personal",
-        "module": "fitq.budget.fisher_sens",
+        "module": "fitq.budget.looped_hybrid_sens" if uses_looped_hybrid else "fitq.budget.fisher_sens",
         "argv": _pfisher_cmd(pers_sens_dir, stage_device),
     }
     if len(gpus) > 1:
@@ -770,6 +777,7 @@ def build_all_sensitivity_stages(
             eff_calib_rows=eff_calib_rows, pack_mode=pack_mode, no_stitch=no_stitch,
             trust_remote_code=trust_remote_code, seed_explicit=seed_explicit, seed_val=seed_val,
             max_host_ram_bytes=max_host_ram_bytes, fitq_fmt=fitq_fmt,
+            uses_looped_hybrid=uses_looped_hybrid,
         )
 
     base_stages: list[dict[str, Any]] = []

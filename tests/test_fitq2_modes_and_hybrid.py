@@ -1085,3 +1085,26 @@ def test_personalize_cross_layer_safe_floor_dense_100pct(tmp_path: Path):
     late_gen = float(np.mean([w_bits[w] for k, w in g_gen.items() if any(f"layers.{l}." in k for l in range(4, 8))]))
     late_p = float(np.mean([w_bits[w] for k, w in g_p.items() if any(f"layers.{l}." in k for l in range(4, 8))]))
     assert late_p > late_gen + 0.1, f"late dense layers ({late_p:.3f}) must boost over general ({late_gen:.3f})"
+
+
+def test_personalize_looped_model_uses_looped_hybrid_sens(tmp_path: Path):
+    """Looped models must run looped_hybrid_sens (not plain fisher_sens) for sensitivity_personal."""
+    pers_dir = tmp_path / "pers_pre"
+    pers_dir.mkdir()
+    common = dict(
+        personal_data=pers_dir, is_prebuilt=True, model_dir=tmp_path / "m",
+        work_dir=tmp_path / "w", stage_device="cuda:0", gpus=["0", "1"],
+        opts={}, offload_argv=[], eff_seq_len=2048, eff_calib_rows=128,
+        pack_mode="single", no_stitch=True, trust_remote_code=False,
+        seed_explicit=False, seed_val=0, max_host_ram_bytes=None, fitq_fmt="2.0-dev",
+    )
+    st_looped, _ = modes.build_personal_calibration_stages(**common, uses_looped_hybrid=True)
+    assert len(st_looped) == 1 and st_looped[0]["name"] == "sensitivity_personal"
+    assert st_looped[0]["module"] == "fitq.budget.looped_hybrid_sens"
+    assert "--qbg-rows" in st_looped[0]["argv"] and "--depth-rebalance-beta" in st_looped[0]["argv"]
+    assert all("--qbg-rows" in sh["argv"] for sh in st_looped[0]["multi_gpu"]["shards"])
+
+    st_std, _ = modes.build_personal_calibration_stages(**common, uses_looped_hybrid=False)
+    assert st_std[0]["module"] == "fitq.budget.fisher_sens"
+    assert "--qbg-rows" not in st_std[0]["argv"]
+
