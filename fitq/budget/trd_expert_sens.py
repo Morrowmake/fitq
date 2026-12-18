@@ -176,17 +176,17 @@ def compute_trd_expert_sensitivity(
     offload_experts: str = "auto",
 ) -> dict[str, Any]:
     """Run a single clean forward pass layer-by-layer and compute exact per-expert ``tr(D) * E_out`` scores."""
-    from fitq.budget.sens_clean import (
+    from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan
+    from fitq.budget.sens_fast import release_layer_mod
+    from fitq.convert.arch import load_arch
+    from fitq.convert.hout import _set_experts
+    from fitq.convert.runner import (
         LayerPrefetcher,
-        _load_calib_tokens_stratified_plan,
-        _set_experts,
         arch_schedule_info,
         ple_ctx,
         proportional_vram_reserve_gib,
-        release_layer_mod,
         run_app,
     )
-    from fitq.convert.arch import load_arch
 
     t0 = time.monotonic()
     dev = torch.device(device)
