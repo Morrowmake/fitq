@@ -642,16 +642,12 @@ def test_looped_hybrid_stratified_order_fusion_shard_merge_and_automap(tmp_path:
     assert "head" in fused_1gpu["units"]
     assert "expert_fisher" in fused_1gpu and "route_counts" in fused_1gpu
 
-    # Verify exact dmse_2m3 = mse(fq2) - mse(fq3) math and layer total conservation
-    dmse_2m3 = float(automap.WIDTH_MSE_20["fq2"]) - float(automap.WIDTH_MSE_20["fq3"])
+    # Verify exact paired stand-in displacement calibration (fixing the ~2.007x naive diff error) and conservation
+    fq2_scale = looped_hybrid_sens.paired_standin_mse_scale("fq2_eq", "fq3_eq")
     for l in range(n_layers):
         gu_u = fused_1gpu["units"][f"L{l}.experts.gate_up"]
         dn_u = fused_1gpu["units"][f"L{l}.experts.down"]
-        kl_diff = (gu_u["fq2"] - gu_u["fq3"]) + (dn_u["fq2"] - dn_u["fq3"])
-        assert kl_diff == pytest.approx(qbg_exp_dkl[l], rel=1e-9)
-        assert (gu_u["fq2"] + dn_u["fq2"]) == pytest.approx(
-            (qbg_exp_dkl[l] / dmse_2m3) * float(automap.WIDTH_MSE_20["fq2"]), rel=1e-9
-        )
+        assert (gu_u["fq2"] + dn_u["fq2"]) == pytest.approx(qbg_exp_dkl[l] * fq2_scale, rel=1e-9)
 
     # Verify multi-GPU 2-shard merge matches 1-GPU run to < 1e-12
     s0 = tmp_path / "shard_0"
@@ -757,7 +753,7 @@ def test_looped_hybrid_stratified_order_fusion_shard_merge_and_automap(tmp_path:
     for l in range(n_layers):
         m_gu = merged["units"][f"L{l}.experts.gate_up"]
         m_dn = merged["units"][f"L{l}.experts.down"]
-        assert (m_gu["fq2"] - m_gu["fq3"]) + (m_dn["fq2"] - m_dn["fq3"]) == pytest.approx(qbg_exp_dkl[l], rel=1e-8)
+        assert (m_gu["fq2"] + m_dn["fq2"]) == pytest.approx(qbg_exp_dkl[l] * fq2_scale, rel=1e-8)
         assert m_gu["fq2"] == pytest.approx(fused_1gpu["units"][f"L{l}.experts.gate_up"]["fq2"], rel=1e-6)
         assert m_dn["fq2"] == pytest.approx(fused_1gpu["units"][f"L{l}.experts.down"]["fq2"], rel=1e-6)
 

@@ -119,6 +119,44 @@ def _aggregate_qbg_layer_scores(
     return exp_dkl, dense_dkl
 
 
+_PAIRED_SCALE_CACHE: dict[tuple[str, str], float] = {}
+
+
+def paired_standin_mse_scale(
+    pert_spec: str = DEFAULT_QBG_PERT_SPEC,
+    bg_spec: str = DEFAULT_QBG_BG_SPEC,
+) -> float:
+    """Return exact calibration ratio ``E[e_pert^2] / E[(e_pert - e_bg)^2]`` for shared-rotation stand-ins.
+
+    Under local curvature ``F``, ``KL(P_bg || P_pert) ≈ 0.5 (e_pert - e_bg)^T F (e_pert - e_bg)``.
+    Using naive ``MSE(pert) - MSE(bg)`` ignores the cross term ``-2 E[e_pert e_bg]`` (which is
+    negative for ``fq2_eq`` vs ``fq3_eq``, causing a ~2.007x trunk-vs-head calibration error).
+    Measuring the actual paired displacement on the exact shared-rotation stand-ins fixes it.
+    """
+    key = (str(pert_spec), str(bg_spec))
+    if key in _PAIRED_SCALE_CACHE:
+        return _PAIRED_SCALE_CACHE[key]
+    g = torch.Generator(device="cpu").manual_seed(20261218)
+    w_ref = torch.randn((256, 512), generator=g, dtype=torch.float32)
+    [(q_bg, _, _, _), (q_pert, _, _, _)] = _rotated_standin_multi_detail(
+        w_ref,
+        [PROBE_SPECS_20[bg_spec], PROBE_SPECS_20[pert_spec]],
+        seed=0, rot_out=False, rot_in_max=128, compute_dev=torch.device("cpu"),
+    )
+    e_bg = (q_bg - w_ref).double()
+    e_pert = (q_pert - w_ref).double()
+    mse_pert = float((e_pert * e_pert).mean().item())
+    mse_diff = float(((e_pert - e_bg) ** 2).mean().item())
+    if not (math.isfinite(mse_pert) and math.isfinite(mse_diff)) or mse_diff <= 1e-18:
+        raise FisherSensitivityError(
+            f"invalid paired stand-in calibration for ({pert_spec!r}, {bg_spec!r}): "
+            f"mse_pert={mse_pert}, mse_diff={mse_diff}"
+        )
+    scale = mse_pert / mse_diff
+    _PAIRED_SCALE_CACHE[key] = scale
+    return scale
+
+
 def fuse_qbg_direct_and_fisher(
     qbg_exp_dkl: dict[int, float],
     qbg_dense_dkl: dict[int, float],
@@ -128,28 +166,43 @@ def fuse_qbg_direct_and_fisher(
     n_layers: int,
     depth_rebalance_beta: float = DEFAULT_LOOPED_HYBRID_DEPTH_BETA,
     qbg_meta: dict[str, Any] | None = None,
+    pert_spec: str = DEFAULT_QBG_PERT_SPEC,
+    bg_spec: str = DEFAULT_QBG_BG_SPEC,
 ) -> dict[str, Any]:
     """Fuse QBG-16 direct layer sensitivities with 1-Bwd Fisher within-layer & per-expert signals.
 
     For each physical layer ``l``:
-      - Routed-expert layer KL ``qbg_exp_dkl[l]`` is split between ``gate_up`` and ``down`` using
-        the 1-Bwd Fisher ``gate_up``/``down`` share at ``fq3`` (falling back to 0.5/0.5).
-      - Dense-block layer KL ``qbg_dense_dkl[l]`` is split across the layer's non-expert units
-        proportionally to ``u.numel``.
-      - Each unit's ``fq2 - fq3`` delta is scaled by ``MSE(fq2) / (MSE(fq2) - MSE(fq3))`` and
-        projected across all FITQ 2.0-dev codes via ``project_single_width_curve``.
+      - Routed-expert layer KL ``qbg_exp_dkl[l]`` and dense-block layer KL ``qbg_dense_dkl[l]``
+        must be present (missing measurements refuse with ``FisherSensitivityError``).
+      - Both routed-expert units and dense-block units are split within their group using 1-Bwd
+        Fisher shares at ``fq3`` (falling back to equal share for experts or ``u.numel`` for dense
+        only if Fisher sum is zero).
+      - Paired ``KL(P_bg || P_pert)`` is calibrated by exact paired stand-in displacement ratio
+        ``E[e_pert^2] / E[(e_pert - e_bg)^2]`` before projecting across FITQ 2.0-dev codes.
       - ``lm_head``, ``expert_fisher`` (including blended weights), ``route_counts``, and
         ``routed_energy`` are preserved directly from the 1-Bwd Fisher document.
     """
-    w_mse = width_mse_map("2.0-dev")
-    dmse_2m3 = max(1e-18, float(w_mse["fq2"]) - float(w_mse["fq3"]))
-    fq2_scale = float(w_mse["fq2"]) / dmse_2m3
+    fq2_scale = paired_standin_mse_scale(pert_spec=pert_spec, bg_spec=bg_spec)
 
     fisher_units = fisher_doc.get("units") if isinstance(fisher_doc.get("units"), dict) else {}
     units_by_l: dict[int, list[AllocUnit]] = defaultdict(list)
     for u in units:
         if u.layer is not None and int(u.layer) >= 0:
             units_by_l[int(u.layer)].append(u)
+
+    def _within_group_fisher_shares(group_units: list[AllocUnit], *, fallback_by_numel: bool) -> dict[str, float]:
+        f_scores: dict[str, float] = {}
+        for u in group_units:
+            uc = fisher_units.get(u.uid)
+            val = float(uc.get("fq3", 0.0)) if isinstance(uc, dict) else 0.0
+            f_scores[u.uid] = max(0.0, val) if math.isfinite(val) else 0.0
+        f_tot = sum(f_scores.values())
+        if f_tot > 1e-18:
+            return {u.uid: f_scores[u.uid] / f_tot for u in group_units}
+        if fallback_by_numel:
+            tot_n = max(1.0, float(sum(int(u.numel) for u in group_units)))
+            return {u.uid: float(u.numel) / tot_n for u in group_units}
+        return {u.uid: 1.0 / float(len(group_units)) for u in group_units}
 
     fused_units: dict[str, dict[str, float]] = {}
     for l in range(int(n_layers)):
@@ -160,27 +213,31 @@ def fuse_qbg_direct_and_fisher(
         dense_units = [u for u in l_units if not u.is_expert]
 
         if exp_units:
-            l_exp = max(1e-9, float(qbg_exp_dkl.get(l, 0.0)))
-            f_scores: dict[str, float] = {}
+            if l not in qbg_exp_dkl:
+                raise FisherSensitivityError(
+                    f"missing QBG direct routed-expert measurement for layer {l} (refusing silent zero fill)"
+                )
+            raw_exp = float(qbg_exp_dkl[l])
+            if not math.isfinite(raw_exp) or raw_exp < 0.0:
+                raise FisherSensitivityError(f"invalid QBG direct routed-expert KL at layer {l}: {raw_exp!r}")
+            l_exp = max(1e-9, raw_exp)
+            shares = _within_group_fisher_shares(exp_units, fallback_by_numel=False)
             for u in exp_units:
-                uc = fisher_units.get(u.uid)
-                val = float(uc.get("fq3", 0.0)) if isinstance(uc, dict) else 0.0
-                f_scores[u.uid] = max(0.0, val) if math.isfinite(val) else 0.0
-            f_tot = sum(f_scores.values())
-            for u in exp_units:
-                if f_tot > 1e-18:
-                    frac = f_scores[u.uid] / f_tot
-                else:
-                    frac = 1.0 / float(len(exp_units))
-                u_fq2 = max(1e-12, l_exp * frac) * fq2_scale
+                u_fq2 = max(1e-12, l_exp * shares[u.uid]) * fq2_scale
                 fused_units[u.uid] = project_single_width_curve(u_fq2, ref_width="fq2", fmt="2.0-dev")
 
         if dense_units:
-            l_dense = max(1e-9, float(qbg_dense_dkl.get(l, 0.0)))
-            dense_numel = max(1.0, float(sum(int(u.numel) for u in dense_units)))
+            if l not in qbg_dense_dkl:
+                raise FisherSensitivityError(
+                    f"missing QBG direct dense-block measurement for layer {l} (refusing silent zero fill)"
+                )
+            raw_dense = float(qbg_dense_dkl[l])
+            if not math.isfinite(raw_dense) or raw_dense < 0.0:
+                raise FisherSensitivityError(f"invalid QBG direct dense-block KL at layer {l}: {raw_dense!r}")
+            l_dense = max(1e-9, raw_dense)
+            shares = _within_group_fisher_shares(dense_units, fallback_by_numel=True)
             for u in dense_units:
-                frac = float(u.numel) / dense_numel
-                u_fq2 = max(1e-12, l_dense * frac) * fq2_scale
+                u_fq2 = max(1e-12, l_dense * shares[u.uid]) * fq2_scale
                 fused_units[u.uid] = project_single_width_curve(u_fq2, ref_width="fq2", fmt="2.0-dev")
 
     if "head" in fisher_units and isinstance(fisher_units["head"], dict):
@@ -567,7 +624,11 @@ def run_looped_qbg_direct(
 
                 c_sums, c_nsc = _compute_direct_vs_base_kl(arch, W_head_dev, finals, c_scored, dev)
                 for jb in jobs:
-                    stream_kl_sums[jb.name].extend(c_sums.get(jb.name, [0.0] * (c1 - c0)))
+                    if jb.name not in c_sums:
+                        raise FisherSensitivityError(
+                            f"QBG stream {jb.name!r} missing from chunk KL output (refusing silent zero fill)"
+                        )
+                    stream_kl_sums[jb.name].extend(c_sums[jb.name])
                 n_scored_by_row.extend(c_nsc)
                 del finals
                 if dev.type == "cuda":

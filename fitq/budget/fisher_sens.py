@@ -176,11 +176,15 @@ def compute_head_fisher_probes(
     chunk_tokens: int = 256,
     head_dW: torch.Tensor | None = None,
     out_dtype: torch.dtype | None = None,
+    logits_fn: Any | None = None,
 ) -> tuple[torch.Tensor, np.ndarray | None]:
-    """Generate prompt-masked ``[P, B, S, D]`` head gradients ``g_h = v_t @ W_head`` (exact 0 on unscored tokens).
+    """Generate prompt-masked ``[P, B, S, D]`` head gradients ``g_h = J_h^T v_t`` (exact 0 on unscored tokens).
 
-    Optionally scores ``lm_head`` perturbation ``head_dW`` (``[V, D]``) in the exact same chunked pass,
-    returning ``a_head`` of shape ``[P, B]`` float64 (signed per-row Fisher inner products).
+    When ``logits_fn`` is provided (e.g. architectures with ``final_logit_softcapping``,
+    ``unpadded_vocab_size``, or logit scaling such as Inkling/Gemma), differentiates the
+    architecture's exact ``logits_fn(h, W)`` via chunked autograd VJP + forward-mode JVP for
+    ``head_dW``. When ``logits_fn is None``, uses the fast direct linear matmul path.
+
     Deterministic per global row ID (``base_seed + 1009 * global_row_id``) for exact shard invariance.
     """
     B, S, D = int(h_final.shape[0]), int(h_final.shape[1]), int(h_final.shape[2])
@@ -207,23 +211,51 @@ def compute_head_fisher_probes(
             c1 = min(n_act, c0 + max(1, int(chunk_tokens)))
             sl_pos = idx_pos[c0:c1].to(dev)
             hc = h_final[r].index_select(0, sl_pos).float()
-            logits = torch.matmul(hc, W_f32.t())
-            p_t = F.softmax(logits, dim=-1)
-            sqrt_p = p_t.sqrt()
-            del logits
-            dz_head = torch.matmul(hc, dW_f32.t()) if dW_f32 is not None else None
             c_sz = int(sl_pos.numel())
-            for p_idx in range(n_probes):
-                xi = torch.randint(0, 2, (c_sz, V), device=dev, generator=gen, dtype=torch.int8).float() * 2.0 - 1.0
-                sp_xi = sqrt_p * xi
-                v_t = sp_xi - sp_xi.sum(dim=-1, keepdim=True) * p_t
-                del xi, sp_xi
-                g_h = torch.matmul(v_t, W_f32).to(dt_out)
-                g_fin[p_idx, r].index_copy_(0, sl_pos, g_h)
-                if dz_head is not None and a_head is not None:
-                    a_head[p_idx, r] += float((v_t.double() * dz_head.double()).sum().item())
-                del v_t, g_h
-            del hc, p_t, sqrt_p, dz_head
+            if logits_fn is None:
+                logits = torch.matmul(hc, W_f32.t())
+                p_t = F.softmax(logits, dim=-1)
+                sqrt_p = p_t.sqrt()
+                del logits
+                dz_head = torch.matmul(hc, dW_f32.t()) if dW_f32 is not None else None
+                for p_idx in range(n_probes):
+                    xi = torch.randint(0, 2, (c_sz, V), device=dev, generator=gen, dtype=torch.int8).float() * 2.0 - 1.0
+                    sp_xi = sqrt_p * xi
+                    v_t = sp_xi - sp_xi.sum(dim=-1, keepdim=True) * p_t
+                    del xi, sp_xi
+                    g_h = torch.matmul(v_t, W_f32).to(dt_out)
+                    g_fin[p_idx, r].index_copy_(0, sl_pos, g_h)
+                    if dz_head is not None and a_head is not None:
+                        a_head[p_idx, r] += float((v_t.double() * dz_head.double()).sum().item())
+                    del v_t, g_h
+                del hc, p_t, sqrt_p, dz_head
+            else:
+                with torch.enable_grad():
+                    hc_req = hc.detach().requires_grad_(True)
+                    logits_req = logits_fn(hc_req, W_f32).float()
+                V_eff = int(logits_req.shape[-1])
+                p_t = F.softmax(logits_req.detach(), dim=-1)
+                sqrt_p = p_t.sqrt()
+                dz_head = None
+                if dW_f32 is not None:
+                    _, dz_head = torch.func.jvp(
+                        lambda W_: logits_fn(hc.detach(), W_).float(), (W_f32,), (dW_f32,),
+                    )
+                    dz_head = dz_head.detach()
+                for p_idx in range(n_probes):
+                    xi = torch.randint(0, 2, (c_sz, V_eff), device=dev, generator=gen, dtype=torch.int8).float() * 2.0 - 1.0
+                    sp_xi = sqrt_p * xi
+                    v_t = sp_xi - sp_xi.sum(dim=-1, keepdim=True) * p_t
+                    del xi, sp_xi
+                    with torch.enable_grad():
+                        (g_h_f32,) = torch.autograd.grad(
+                            logits_req, (hc_req,), grad_outputs=v_t, retain_graph=(p_idx < n_probes - 1),
+                        )
+                    g_fin[p_idx, r].index_copy_(0, sl_pos, g_h_f32.detach().to(dt_out))
+                    if dz_head is not None and a_head is not None:
+                        a_head[p_idx, r] += float((v_t.double() * dz_head.double()).sum().item())
+                    del v_t, g_h_f32
+                del hc, hc_req, logits_req, p_t, sqrt_p, dz_head
     return g_fin, a_head
 
 
@@ -1093,13 +1125,17 @@ def run_fisher_sensitivity(
                     h_last = h_cur.detach()
                     del h_cur
 
-                # 2. Head Fisher probes (exact 0 on prompt/unscored positions & empty-masked rows)
+                # 2. Head Fisher probes (exact 0 on prompt/unscored positions & empty-masked rows;
+                # use architecture's exact logits_fn whenever overridden for softcap/vocab-truncation/scaling!)
+                from fitq.convert.families.base import FamilyAdapter as _BaseArch
+                head_logits_fn = arch.logits if (type(arch).logits is not _BaseArch.logits) else None
                 h_last_req = h_last.detach().requires_grad_(True)
                 with torch.enable_grad():
                     h_fin = arch.final(h_last_req)
                 g_fin, a_h_c = compute_head_fisher_probes(
                     h_fin.detach(), W_head, c_scored, n_probes=n_probes,
                     row_global_ids=c_gids, base_seed=seed, head_dW=head_dW, out_dtype=dtype,
+                    logits_fn=head_logits_fn,
                 )
                 if a_head_by_spec is not None and a_h_c is not None:
                     a_head_by_spec[DEFAULT_HEAD_SPEC][:, c0:c1] = a_h_c

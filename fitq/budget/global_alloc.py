@@ -411,22 +411,18 @@ def apply_depth_rebalance(
     fmt: str = "1.0",
     beta: float = DEPTH_REBALANCE_BETA_DEFAULT,
     min_layers: int = DEPTH_REBALANCE_MIN_LAYERS,
+    detrend: bool | None = None,
     warnings_out: list[str] | None = None,
 ) -> dict[int, float]:
     """Apply depth rebalancing in-place to routed MoE expert units ONLY (dense units untouched).
 
-    Formula (unit geometric-mean normalized across positive MoE layers):
-      ``log_mult[l] = -poly3(d_l; log(deb_avg)) + beta * (d_l - 0.5)``
-      ``mult[l] = exp(log_mult[l] - mean(log_mult[pos]))``
-    where ``d_l = (l - l_min) / (l_max - l_min)`` in ``[0, 1]`` and ``deb_avg[l]`` is the mean
-    debiased expert sensitivity at layer ``l``.
-
-    Zero-valued layers are excluded from the polynomial fit with an explicit warning rather than
-    silently disabling rebalancing across the entire model. Non-finite sensitivities raise
-    ``ValueError``.
-
-    Returns ``{layer_idx: mult}`` actually applied (empty dict if disabled or ``< min_layers``
-    positive MoE layers).
+    Supports clean factorial control via ``detrend`` (defaults to ``True`` when ``beta != 0`` and
+    ``False`` when ``beta == 0``):
+      - ``detrend=True, beta=0.0``: remove cubic depth trend only;
+      - ``detrend=False, beta!=0.0``: apply linear tilt ``beta * (d_l - 0.5)`` only;
+      - ``detrend=True, beta!=0.0``: detrend + tilt.
+    Linearly renormalizes multipliers so aggregate routed-expert sensitivity mass is preserved
+    exactly against dense/head units. Non-finite sensitivities raise ``ValueError``.
     """
     import warnings as _warnings
 
@@ -436,7 +432,10 @@ def apply_depth_rebalance(
         _warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
     b_val = float(beta)
-    if not math.isfinite(b_val) or abs(b_val) <= 1e-12:
+    if not math.isfinite(b_val):
+        raise ValueError(f"depth rebalance: non-finite beta {beta!r}")
+    do_detrend = (abs(b_val) > 1e-12) if detrend is None else bool(detrend)
+    if (not do_detrend) and abs(b_val) <= 1e-12:
         return {}
     by_layer: dict[int, list[Any]] = {}
     for u in units:
@@ -488,19 +487,36 @@ def apply_depth_rebalance(
     span = max(1.0, l_max - l_min)
     d = np.array([(float(l) - l_min) / span for l in layers], dtype=np.float64)
     d_pos = d[pos_mask]
-    log_deb_pos = np.log(np.maximum(deb_avg[pos_mask], 1e-30))
-    coef = np.polyfit(d_pos, log_deb_pos, 3)
-    trend_pos = np.polyval(coef, d_pos)
-    log_mult_pos = -trend_pos + b_val * (d_pos - 0.5)
+    log_mult_pos = b_val * (d_pos - 0.5)
+    if do_detrend:
+        log_deb_pos = np.log(np.maximum(deb_avg[pos_mask], 1e-30))
+        coef = np.polyfit(d_pos, log_deb_pos, 3)
+        trend_pos = np.polyval(coef, d_pos)
+        log_mult_pos = log_mult_pos - trend_pos
     log_mult_pos -= float(np.mean(log_mult_pos))
-    mults_pos = np.exp(log_mult_pos)
+    raw_mults_pos = np.exp(log_mult_pos)
+
+    # Preserve aggregate routed-expert sensitivity mass exactly against dense/head units
+    raw_exp_tot = 0.0
+    adj_exp_tot = 0.0
+    pos_i = 0
+    for idx, l in enumerate(layers):
+        if not pos_mask[idx]:
+            continue
+        rm = float(raw_mults_pos[pos_i])
+        pos_i += 1
+        for u in by_layer[l]:
+            u_sum = sum(max(0.0, float(wv)) for wv in sens_curves[u.uid].values())
+            raw_exp_tot += u_sum
+            adj_exp_tot += u_sum * rm
+    mass_renorm = (raw_exp_tot / adj_exp_tot) if (raw_exp_tot > 1e-18 and adj_exp_tot > 1e-18) else 1.0
 
     out_mults: dict[int, float] = {}
     pos_i = 0
     for idx, l in enumerate(layers):
         if not pos_mask[idx]:
             continue
-        m = float(mults_pos[pos_i])
+        m = float(raw_mults_pos[pos_i]) * mass_renorm
         pos_i += 1
         out_mults[l] = m
         for u in by_layer[l]:
