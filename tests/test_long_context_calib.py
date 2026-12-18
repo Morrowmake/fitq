@@ -231,7 +231,13 @@ def test_quantize_plan_long_calib_defaults_and_caps(tmp_path: Path):
         args = p.parse_args(["--model", str(mdir), "--bpw", "3.2", "--out", str(out), "--dry-run", *extra_argv])
         return build_plan(args)
 
-    # 2.0-dev legacy --quality max defaults to 16 x 8192 (and explicit --long-calib-rows works in default mode)
+    # 2.0-dev defaults to 16 x 8192 ON in standard mode (no --quality max needed)
+    pl_v2_def = _plan_for(["--format", "2.0-dev"], tag="v2_def")
+    ing_v2_def = next(s for s in pl_v2_def["stages"] if s["name"] == "ingest")["config"]
+    assert ing_v2_def["long_rows"] == DEFAULT_LONG_CALIB_ROWS
+    assert ing_v2_def["long_seq_len"] == DEFAULT_LONG_CALIB_SEQ_LEN
+
+    # 2.0-dev legacy --quality max also defaults to 16 x 8192
     pl_v2 = _plan_for(["--format", "2.0-dev", "--quality", "max"], tag="v2")
     ing_v2 = next(s for s in pl_v2["stages"] if s["name"] == "ingest")["config"]
     assert ing_v2["long_rows"] == DEFAULT_LONG_CALIB_ROWS
@@ -295,3 +301,34 @@ def test_capshard_plan_and_accum_with_long_stream(tmp_path: Path):
     assert res["n"] == {"lin": 24}
     assert res["n_tok"] == 24
     assert torch.allclose(res["H"]["lin"], want, atol=1e-6, rtol=1e-6)
+
+
+def test_long_context_v5_scattered_domains_round_robin(tmp_path: Path):
+    """When no dedicated long_context domain exists (v5 schema), long rows stratify round-robin across all domains."""
+    model_dir = _make_fake_model_dir(tmp_path / "model_v5")
+    recs = []
+    domains = ["agentic", "chat", "code", "raw_anchor", "stem", "structured"]
+    for dom in domains:
+        # Short docs
+        for i in range(6):
+            recs.append({"category": dom, "domain": dom, "sub_domain": f"{dom}_s", "text": " ".join(f"{dom}_sh_{i}_{k}" for k in range(24))})
+        # Plenty of full long docs in EVERY domain (previously agentic alone drained 100% of quota!)
+        for j in range(10):
+            recs.append({"category": dom, "domain": dom, "sub_domain": f"{dom}_l{j % 2}", "text": " ".join(f"{dom}_lg_{j}_{k}" for k in range(112))})
+    jsonl = tmp_path / "v5_scattered.jsonl"
+    jsonl.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    out_dir = tmp_path / "calib_v5_long"
+    res = ingest_calibration_text(
+        str(jsonl), model_dir, out_dir,
+        rows=18, seq_len=32, long_rows=12, long_seq_len=96,
+        pack_mode="single-doc", tokenizer=_WordTokenizer(), seed=0,
+    )
+    man = res["manifest"]
+    assert man["long_rows"] == 12
+    assert man["long_row_lengths"] == [96] * 12
+    cat_counts: dict[str, int] = {}
+    for c in man["long_row_categories"]:
+        cat_counts[c] = cat_counts.get(c, 0) + 1
+    assert cat_counts == {dom: 2 for dom in domains}, f"Expected balanced 2/domain, got {cat_counts}"
+

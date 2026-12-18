@@ -47,10 +47,13 @@ def select_long_context_rows(
 ) -> tuple[list[list[int]], list[int], list[str], list[str | None]]:
     """Select up to ``long_rows`` unbroken single-document rows longer than ``min_seq_len`` up to ``long_seq_len``.
 
-    Prefers ``long_context`` documents stratified round-robin across ``sub_domains`` with fair water-filling
-    redistribution when some subdomains run dry. Avoids duplicating prefixes already sampled in ``exclude_rows``
-    (base ``2K`` rows) by prioritizing unseen documents and disjoint offset windows (``w0 >= min_seq_len``),
-    falling back to tail-shifted windows and right-padded shorter rows only if needed.
+    When a dedicated ``long_context`` category exists (v4 schema), prefers it first stratified round-robin
+    across ``sub_domains`` with fair water-filling redistribution. When ``long_context`` is absent (v5 schema,
+    where long documents are scattered across all domains), stratifies round-robin across ALL domains and their
+    sub-domains simultaneously rather than greedily draining the first alphabetical domain. Avoids duplicating
+    prefixes already sampled in ``exclude_rows`` (base ``2K`` rows) by prioritizing unseen documents and
+    disjoint offset windows (``w0 >= min_seq_len``), falling back to tail-shifted windows and right-padded
+    shorter rows only if needed.
     """
     want = int(long_rows)
     l_seq = int(long_seq_len)
@@ -58,9 +61,13 @@ def select_long_context_rows(
     if want <= 0 or l_seq <= m_seq:
         return [], [], [], []
     rng = random.Random(int(seed) + 1009)
-    cat_order = (["long_context"] if "long_context" in by_cat else []) + [
-        c for c in sorted(by_cat) if c != "long_context"
-    ]
+    has_dedicated_long = "long_context" in by_cat
+    # Phase 1 (if dedicated long_context exists): sample from ["long_context"]; then fallback pool of all other domains.
+    # When no dedicated long_context exists (v5 scattered long docs): sample all domains jointly in one round-robin pass.
+    other_cats = [c for c in sorted(by_cat) if c != "long_context"]
+    cat_phases: list[list[str]] = (
+        [["long_context"], other_cats] if has_dedicated_long else [other_cats]
+    )
     dedup_len = max(1, min(64, m_seq))
     base_prefixes: set[tuple[int, ...]] = set()
     if exclude_rows is not None:
@@ -72,33 +79,44 @@ def select_long_context_rows(
     selected: list[LongRec] = []
     seen_prefix: set[tuple[int, ...]] = set()
 
-    for cat in cat_order:
-        if len(selected) >= want:
+    for phase_cats in cat_phases:
+        if len(selected) >= want or not phase_cats:
             break
         remaining = want - len(selected)
-        texts = by_cat[cat]
-        docs = by_cat_docs[cat]
-        sds = by_cat_sub_domains[cat]
-        sd_groups: dict[str, list[int]] = {}
-        for idx, sd in enumerate(sds):
-            key = sd if (isinstance(sd, str) and sd) else ""
-            sd_groups.setdefault(key, []).append(idx)
-        sd_keys = sorted(sd_groups)
-        for k in sd_keys:
-            rng.shuffle(sd_groups[k])
+        # Group indices by (cat, sub_domain) so multi-domain phases round-robin fairly across domains first,
+        # and across sub-domains within each domain.
+        cat_sd_groups: dict[str, dict[str, list[int]]] = {}
+        for cat in phase_cats:
+            sds = by_cat_sub_domains[cat]
+            sd_map: dict[str, list[int]] = {}
+            for idx, sd in enumerate(sds):
+                key = sd if (isinstance(sd, str) and sd) else ""
+                sd_map.setdefault(key, []).append(idx)
+            for k in sorted(sd_map):
+                rng.shuffle(sd_map[k])
+            if sd_map:
+                cat_sd_groups[cat] = sd_map
+        active_cats = sorted(cat_sd_groups)
+        if not active_cats:
+            continue
 
-        full_disjoint_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
-        full_offset_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
-        short_disjoint_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
-        short_overlap_by_sd: dict[str, list[LongRec]] = {k: [] for k in sd_keys}
-        sd_pos: dict[str, int] = {k: 0 for k in sd_keys}
-        sd_buf: dict[str, list[tuple[int, str, list[int]]]] = {k: [] for k in sd_keys}
+        # Flat keys (cat, sd_key) for batched scanning, while preserving per-domain fairness
+        pair_keys = [(c, k) for c in active_cats for k in sorted(cat_sd_groups[c])]
+        full_disjoint_by_pk: dict[tuple[str, str], list[LongRec]] = {pk: [] for pk in pair_keys}
+        full_offset_by_pk: dict[tuple[str, str], list[LongRec]] = {pk: [] for pk in pair_keys}
+        short_disjoint_by_pk: dict[tuple[str, str], list[LongRec]] = {pk: [] for pk in pair_keys}
+        short_overlap_by_pk: dict[tuple[str, str], list[LongRec]] = {pk: [] for pk in pair_keys}
+        pk_pos: dict[tuple[str, str], int] = {pk: 0 for pk in pair_keys}
+        pk_buf: dict[tuple[str, str], list[tuple[int, str, list[int]]]] = {pk: [] for pk in pair_keys}
         step = max(1, int(batch_size))
 
-        def _classify_doc(k: str, doc_idx: int, txt: str, ids: list[int]) -> None:
+        def _classify_doc(pk: tuple[str, str], doc_idx: int, txt: str, ids: list[int]) -> None:
+            cat, k = pk
             n_tok = len(ids)
             if n_tok <= m_seq:
                 return
+            docs = by_cat_docs[cat]
+            sds = by_cat_sub_domains[cat]
             cdoc = docs[doc_idx] if doc_idx < len(docs) else None
             is_chat = cdoc is not None and cdoc.messages is not None
             sd_val = sds[doc_idx] if doc_idx < len(sds) else (k or None)
@@ -111,31 +129,28 @@ def select_long_context_rows(
                 pref0 = tuple(ids[w0 : w0 + dedup_len])
                 if pref0 not in seen_prefix and pref0 not in base_prefixes:
                     seen_prefix.add(pref0)
-                    full_disjoint_by_sd[k].append((ids[w0 : w0 + l_seq], l_seq, cat, sd_val))
+                    full_disjoint_by_pk[pk].append((ids[w0 : w0 + l_seq], l_seq, cat, sd_val))
                     return
                 if pref0 in base_prefixes:
-                    # Prefer a completely disjoint full window starting at/after min_seq_len
                     w_off = max(m_seq, w0 + m_seq)
                     while w_off + l_seq <= n_tok:
                         pref_off = tuple(ids[w_off : w_off + dedup_len])
                         if pref_off not in seen_prefix and pref_off not in base_prefixes:
                             seen_prefix.add(pref_off)
-                            full_disjoint_by_sd[k].append((ids[w_off : w_off + l_seq], l_seq, cat, sd_val))
+                            full_disjoint_by_pk[pk].append((ids[w_off : w_off + l_seq], l_seq, cat, sd_val))
                             return
                         w_off += m_seq
-                    # Otherwise shift to tail offset (distinct prefix, lower priority than fully disjoint docs)
                     w_tail = n_tok - l_seq
                     if w_tail > 0:
                         pref_tail = tuple(ids[w_tail : w_tail + dedup_len])
                         if pref_tail not in seen_prefix and pref_tail not in base_prefixes:
                             seen_prefix.add(pref_tail)
-                            full_offset_by_sd[k].append((ids[w_tail : w_tail + l_seq], l_seq, cat, sd_val))
+                            full_offset_by_pk[pk].append((ids[w_tail : w_tail + l_seq], l_seq, cat, sd_val))
                 return
-            # Right-padded medium document (min_seq_len < n_tok < long_seq_len)
             pref_s = tuple(ids[:dedup_len])
             if pref_s not in seen_prefix and pref_s not in base_prefixes:
                 seen_prefix.add(pref_s)
-                short_disjoint_by_sd[k].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
+                short_disjoint_by_pk[pk].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
                 return
             if pref_s in base_prefixes:
                 if n_tok - m_seq > m_seq:
@@ -143,49 +158,89 @@ def select_long_context_rows(
                     pref_suf = tuple(suf[:dedup_len])
                     if pref_suf not in seen_prefix and pref_suf not in base_prefixes:
                         seen_prefix.add(pref_suf)
-                        short_disjoint_by_sd[k].append((suf + [pad_id] * (l_seq - len(suf)), len(suf), cat, sd_val))
+                        short_disjoint_by_pk[pk].append((suf + [pad_id] * (l_seq - len(suf)), len(suf), cat, sd_val))
                         return
                 if pref_s not in seen_prefix:
                     seen_prefix.add(pref_s)
-                    short_overlap_by_sd[k].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
+                    short_overlap_by_pk[pk].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
 
-        def _sd_full_count(k: str) -> int:
-            return len(full_disjoint_by_sd[k]) + len(full_offset_by_sd[k])
+        def _pk_full_count(pk: tuple[str, str]) -> int:
+            return len(full_disjoint_by_pk[pk]) + len(full_offset_by_pk[pk])
 
-        # Water-filling scan across subdomains so unfilled quotas redistribute fairly without re-encoding
-        while sum(_sd_full_count(k) for k in sd_keys) < remaining:
-            active = [k for k in sd_keys if sd_buf[k] or sd_pos[k] < len(sd_groups[k])]
-            if not active:
+        def _pk_has_more(pk: tuple[str, str]) -> bool:
+            c, k = pk
+            return bool(pk_buf[pk]) or pk_pos[pk] < len(cat_sd_groups[c][k])
+
+        def _scan_pk_until(pk: tuple[str, str], target_full: int) -> None:
+            c, k = pk
+            texts = by_cat[c]
+            idxs = cat_sd_groups[c][k]
+            while _pk_full_count(pk) < target_full:
+                if not pk_buf[pk]:
+                    if pk_pos[pk] >= len(idxs):
+                        break
+                    b_idxs = idxs[pk_pos[pk] : pk_pos[pk] + step]
+                    pk_pos[pk] += len(b_idxs)
+                    b_texts = [texts[i] for i in b_idxs]
+                    pk_buf[pk] = list(zip(b_idxs, b_texts, encode_batch(tok, b_texts)))
+                while pk_buf[pk] and _pk_full_count(pk) < target_full:
+                    doc_idx, txt, ids = pk_buf[pk].pop(0)
+                    _classify_doc(pk, doc_idx, txt, ids)
+
+        # Fair domain-first water-filling scan: give every active domain equal opportunity before spilling over
+        cat_rr = list(active_cats)
+        rng.shuffle(cat_rr)
+        sd_rr_by_cat = {}
+        for c in cat_rr:
+            sk = sorted(cat_sd_groups[c])
+            rng.shuffle(sk)
+            sd_rr_by_cat[c] = sk
+
+        while sum(_pk_full_count(pk) for pk in pair_keys) < remaining:
+            live_cats = [c for c in cat_rr if any(_pk_has_more((c, k)) for k in sd_rr_by_cat[c])]
+            if not live_cats:
                 break
-            deficit = remaining - sum(_sd_full_count(k) for k in sd_keys)
-            bump = max(1, int(math.ceil(deficit / float(len(active)))))
-            for k in active:
-                target_k = _sd_full_count(k) + bump
-                idxs = sd_groups[k]
-                while _sd_full_count(k) < target_k:
-                    if not sd_buf[k]:
-                        if sd_pos[k] >= len(idxs):
-                            break
-                        b_idxs = idxs[sd_pos[k] : sd_pos[k] + step]
-                        sd_pos[k] += len(b_idxs)
-                        b_texts = [texts[i] for i in b_idxs]
-                        sd_buf[k] = list(zip(b_idxs, b_texts, encode_batch(tok, b_texts)))
-                    while sd_buf[k] and _sd_full_count(k) < target_k:
-                        doc_idx, txt, ids = sd_buf[k].pop(0)
-                        _classify_doc(k, doc_idx, txt, ids)
+            deficit = remaining - sum(_pk_full_count(pk) for pk in pair_keys)
+            per_cat_bump = max(1, int(math.ceil(deficit / float(len(live_cats)))))
+            for c in live_cats:
+                live_sds = [k for k in sd_rr_by_cat[c] if _pk_has_more((c, k))]
+                if not live_sds:
+                    continue
+                per_sd_bump = max(1, int(math.ceil(per_cat_bump / float(len(live_sds)))))
+                for k in live_sds:
+                    pk = (c, k)
+                    _scan_pk_until(pk, _pk_full_count(pk) + per_sd_bump)
 
-        # Within each subdomain, prioritize completely disjoint windows before tail-offset windows
-        full_by_sd = {k: full_disjoint_by_sd[k] + full_offset_by_sd[k] for k in sd_keys}
-        short_by_sd = {k: short_disjoint_by_sd[k] + short_overlap_by_sd[k] for k in sd_keys}
-        sd_rr = list(sd_keys)
-        rng.shuffle(sd_rr)
-        for bucket in (full_by_sd, short_by_sd):
+        # Build per-domain interleaved queues (sub-domain round-robin inside each domain),
+        # then round-robin across domains so every domain gets balanced representation!
+        def _interleave_cat(bucket_map: dict[tuple[str, str], list[LongRec]]) -> dict[str, list[LongRec]]:
+            by_c: dict[str, list[LongRec]] = {}
+            for c in cat_rr:
+                q: list[LongRec] = []
+                sds_c = sd_rr_by_cat[c]
+                pos = 0
+                while True:
+                    prog = False
+                    for k in sds_c:
+                        recs = bucket_map[(c, k)]
+                        if pos < len(recs):
+                            q.append(recs[pos])
+                            prog = True
+                    if not prog:
+                        break
+                    pos += 1
+                by_c[c] = q
+            return by_c
+
+        full_by_cat = _interleave_cat({pk: full_disjoint_by_pk[pk] + full_offset_by_pk[pk] for pk in pair_keys})
+        short_by_cat = _interleave_cat({pk: short_disjoint_by_pk[pk] + short_overlap_by_pk[pk] for pk in pair_keys})
+        for by_c in (full_by_cat, short_by_cat):
             pos = 0
             while len(selected) < want:
                 progressed = False
-                for k in sd_rr:
-                    if pos < len(bucket[k]):
-                        selected.append(bucket[k][pos])
+                for c in cat_rr:
+                    if pos < len(by_c[c]):
+                        selected.append(by_c[c][pos])
                         progressed = True
                         if len(selected) >= want:
                             break

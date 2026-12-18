@@ -977,7 +977,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     eff_long_rows = (
         int(raw_long_rows)
         if raw_long_rows is not None
-        else (text_ingest.DEFAULT_LONG_CALIB_ROWS if (fitq_fmt == "2.0-dev" and quality == "max") else 0)
+        else (text_ingest.DEFAULT_LONG_CALIB_ROWS if fitq_fmt == "2.0-dev" else 0)
     )
     if eff_long_seq_len <= eff_seq_len:
         eff_long_rows = 0
