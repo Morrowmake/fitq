@@ -724,6 +724,49 @@ def _tokenizer_identity(model_path: Path, tok: Any) -> dict:
     }
 
 
+def _proportional_interleave_groups(
+    groups: dict[str, list[Any]],
+    keys: list[str],
+    weights: dict[str, float] | None = None,
+) -> list[Any]:
+    """Interleave items across ``keys`` proportionally to ``weights`` (default: group lengths).
+
+    For equal weights/lengths this reduces to exact 1-for-1 round-robin in ``keys`` order.
+    For unequal weights it uses largest-deficit scheduling so any prefix preserves exact pool
+    proportions instead of flattening rare minority tags to equal 1:1 shares.
+    """
+    active = [k for k in keys if groups.get(k)]
+    if not active:
+        return []
+    pos = {k: 0 for k in active}
+    rem = {k: len(groups[k]) for k in active}
+    raw_w = {
+        k: max(1e-12, float(weights[k]) if (weights is not None and k in weights) else float(rem[k]))
+        for k in active
+    }
+    w_sum = sum(raw_w.values())
+    norm_w = {k: raw_w[k] / w_sum for k in active}
+    total = sum(rem.values())
+    out: list[Any] = []
+    emitted = {k: 0 for k in active}
+    for step in range(1, total + 1):
+        best_k: str | None = None
+        best_def = -1e30
+        for k in active:
+            if pos[k] >= rem[k]:
+                continue
+            deficit = step * norm_w[k] - emitted[k]
+            if deficit > best_def + 1e-12:
+                best_def = deficit
+                best_k = k
+        if best_k is None:
+            break
+        out.append(groups[best_k][pos[best_k]])
+        pos[best_k] += 1
+        emitted[best_k] += 1
+    return out
+
+
 def _stratified_doc_order(
     n: int,
     sub_langs: list[str | None] | None,
@@ -732,9 +775,10 @@ def _stratified_doc_order(
     """Return ``(doc_order, active_group_keys_or_None)``.
 
     When ``sub_langs`` provides at least 2 distinct non-empty groups, shuffles deterministically
-    within each ``sub_lang`` group and interleaves indices round-robin across groups so small
-    calibration draws hit every language evenly. When ``sub_langs`` is absent or has < 2 groups,
-    falls back to a single uniform ``rng.shuffle`` (byte-identical to unstratified behavior).
+    within each ``sub_lang`` group and interleaves indices proportionally to each group's pool
+    share (reducing to exact 1:1 round-robin when groups are equal-sized, while preserving
+    intentional non-uniform language proportions such as CJK-primary pools). When ``sub_langs``
+    is absent or has < 2 groups, falls back to a single uniform ``rng.shuffle``.
     """
     if sub_langs is None or len(sub_langs) != n:
         order = list(range(n))
@@ -755,17 +799,7 @@ def _stratified_doc_order(
         rng.shuffle(groups[k])
     rng.shuffle(keys)
 
-    order = []
-    pos = 0
-    while True:
-        progressed = False
-        for k in keys:
-            if pos < len(groups[k]):
-                order.append(groups[k][pos])
-                progressed = True
-        if not progressed:
-            break
-        pos += 1
+    order = _proportional_interleave_groups(groups, keys)
     return order, keys
 
 
@@ -866,8 +900,28 @@ def _pack_single_bucket(
     fb_tok_by_sl: dict[str, int] = {k: 0 for k in strat_keys} if strat_keys else {}
     fallback_docs: list[DocStreamItem] = []
     fb_tok_tot = 0
-    per_sl_cap = int(math.ceil(cap / len(strat_keys))) + 1 if (strat_keys and cap is not None) else None
-    per_sl_tok_need = ((per_sl_cap * int(seq_len)) + int(seq_len)) if per_sl_cap is not None else None
+    sl_pool_counts: dict[str, int] = {}
+    if strat_keys is not None and sub_langs is not None:
+        for sl in sub_langs:
+            k_sl = sl if (isinstance(sl, str) and sl) else ""
+            sl_pool_counts[k_sl] = sl_pool_counts.get(k_sl, 0) + 1
+    n_pool_sl = max(1, sum(sl_pool_counts.values()))
+    sl_weights: dict[str, float] | None = (
+        {k: float(max(1, sl_pool_counts.get(k, 1))) for k in strat_keys} if strat_keys else None
+    )
+    per_sl_caps: dict[str, int] | None = (
+        {
+            k: max(1, int(math.ceil(cap * (sl_pool_counts.get(k, 1) / float(n_pool_sl))))) + 1
+            for k in strat_keys
+        }
+        if (strat_keys and cap is not None)
+        else None
+    )
+    per_sl_tok_needs: dict[str, int] | None = (
+        {k: ((c_k * int(seq_len)) + int(seq_len)) for k, c_k in per_sl_caps.items()}
+        if per_sl_caps is not None
+        else None
+    )
     fb_tok_limit = (need_tokens + int(seq_len)) if need_tokens is not None else None
 
     for off in range(0, len(order), step):
@@ -910,7 +964,7 @@ def _pack_single_bucket(
                     rem_tok, rem_m = ids[end_cov:], dmask[end_cov:]
                     if rem_tok:
                         if strat_keys is not None:
-                            if per_sl_tok_need is None or fb_tok_by_sl[sl_key] < per_sl_tok_need:
+                            if per_sl_tok_needs is None or fb_tok_by_sl[sl_key] < per_sl_tok_needs[sl_key]:
                                 fb_docs_by_sl[sl_key].append((rem_tok, rem_m, is_chat_doc))
                                 fb_tok_by_sl[sl_key] += len(rem_tok) + 1
                         elif fb_tok_limit is None or fb_tok_tot < fb_tok_limit:
@@ -927,7 +981,7 @@ def _pack_single_bucket(
                     break
             elif not no_stitch:
                 if strat_keys is not None:
-                    if per_sl_tok_need is None or fb_tok_by_sl[sl_key] < per_sl_tok_need:
+                    if per_sl_tok_needs is None or fb_tok_by_sl[sl_key] < per_sl_tok_needs[sl_key]:
                         fb_docs_by_sl[sl_key].append((ids, dmask, is_chat_doc))
                         fb_tok_by_sl[sl_key] += n_tok + 1
                 elif fb_tok_limit is None or fb_tok_tot < fb_tok_limit:
@@ -936,87 +990,102 @@ def _pack_single_bucket(
         if strat_keys is None:
             if cap is not None and len(first_unbroken) >= cap:
                 break
-        elif per_sl_cap is not None and all(len(first_unbroken_by_sl[k]) >= per_sl_cap for k in strat_keys):
+        elif per_sl_caps is not None and all(
+            len(first_unbroken_by_sl[k]) >= min(per_sl_caps[k], sl_pool_counts.get(k, 0)) for k in strat_keys
+        ) and sum(len(first_unbroken_by_sl[k]) for k in strat_keys) >= cap:
             break
 
-    if strat_keys is not None:
-        pos = 0
-        while True:
-            progressed = False
-            for k in strat_keys:
-                bucket_k = first_unbroken_by_sl[k]
-                if pos < len(bucket_k):
-                    first_unbroken.append(bucket_k[pos])
-                    progressed = True
-            if not progressed:
-                break
-            pos += 1
-
-    unbroken_items = list(first_unbroken[:cap] if cap is not None else first_unbroken)
-    if (cap is None or len(unbroken_items) < cap) and extra_doc_chunks:
-        round_idx = 0
-        while cap is None or len(unbroken_items) < cap:
-            progressed = False
-            for chunks in extra_doc_chunks:
-                if round_idx < len(chunks):
-                    unbroken_items.append(chunks[round_idx])
-                    progressed = True
-                    if cap is not None and len(unbroken_items) >= cap:
-                        break
-            if not progressed:
-                break
-            round_idx += 1
-
-    if is_single_doc or no_stitch or (cap is not None and len(unbroken_items) >= cap):
-        if (is_single_doc or no_stitch) and deferred_think_overflow and (cap is None or len(unbroken_items) < cap):
-            need_ov = None if cap is None else (cap - len(unbroken_items))
-            unbroken_items.extend(deferred_think_overflow[:need_ov])
-        kept = unbroken_items[:cap] if cap is not None else unbroken_items
-        return (
-            [r for r, _, _, _ in kept],
-            [m for _, m, _, _ in kept],
-            [True] * len(kept),
-            [mt for _, _, mt, _ in kept],
-            [rl for _, _, _, rl in kept],
-        )
-
-    rows = [r for r, _, _, _ in unbroken_items]
-    masks = [m for _, m, _, _ in unbroken_items]
-    unb_flags = [True] * len(unbroken_items)
-    metas = [mt for _, _, mt, _ in unbroken_items]
-    row_lens = [rl for _, _, _, rl in unbroken_items]
-
-    if strat_keys is not None:
-        sl_stitched: dict[str, list[RowRec]] = {}
+    if strat_keys is not None and not is_single_doc and not no_stitch:
+        # Combine unbroken + stitched per sub_lang BEFORE cross-language interleaving so a
+        # language whose docs happen to be >= seq_len cannot crowd out shorter-doc languages
+        # (e.g. 2K Korean docs starving 800-token Japanese/Chinese docs in multilingual_chat).
+        combined_by_sl: dict[str, list[tuple[list[int], list[bool], bool, tuple[str | None, str | None], int]]] = {}
         for k in strat_keys:
-            sl_rows, sl_masks, sl_left = pack_stream_docs_guarded(
-                fb_docs_by_sl[k], seq_len, eos_id, tok, max_rows=per_sl_cap, think_guard_fn=window_truncates_inside_think,
-                conv_seam_width=conv_seam_width,
+            unb_k = [(r, m, True, mt, rl) for r, m, mt, rl in first_unbroken_by_sl[k]]
+            need_st_k = (
+                max(0, per_sl_caps[k] - len(unb_k))
+                if per_sl_caps is not None
+                else None
             )
-            sl_val = k if k else None
-            sl_stitched[k] = [
-                (sl_rows[j], sl_masks[j], (bucket_sd, sl_val), seq_len)
-                for j in range(len(sl_rows))
-            ]
-            fallback_docs.extend(sl_left)
-        pos = 0
-        while cap is None or len(rows) < cap:
-            progressed = False
-            for k in strat_keys:
-                bk = sl_stitched[k]
-                if pos < len(bk):
-                    r_i, m_i, mt_i, rl_i = bk[pos]
-                    rows.append(r_i)
-                    masks.append(m_i)
-                    unb_flags.append(False)
-                    metas.append(mt_i)
-                    row_lens.append(rl_i)
-                    progressed = True
-                    if cap is not None and len(rows) >= cap:
-                        break
-            if not progressed:
-                break
-            pos += 1
+            st_k: list[tuple[list[int], list[bool], bool, tuple[str | None, str | None], int]] = []
+            if need_st_k is None or need_st_k > 0:
+                sl_rows, sl_masks, sl_left = pack_stream_docs_guarded(
+                    fb_docs_by_sl[k], seq_len, eos_id, tok,
+                    max_rows=need_st_k,
+                    think_guard_fn=window_truncates_inside_think,
+                    conv_seam_width=conv_seam_width,
+                )
+                sl_val = k if k else None
+                st_k = [
+                    (sl_rows[j], sl_masks[j], False, (bucket_sd, sl_val), seq_len)
+                    for j in range(len(sl_rows))
+                ]
+                fallback_docs.extend(sl_left)
+            combined_by_sl[k] = unb_k + st_k
+
+        interleaved_sl = _proportional_interleave_groups(combined_by_sl, strat_keys, weights=sl_weights)
+        kept_sl = interleaved_sl[:cap] if cap is not None else interleaved_sl
+        rows = [x[0] for x in kept_sl]
+        masks = [x[1] for x in kept_sl]
+        unb_flags = [x[2] for x in kept_sl]
+        metas = [x[3] for x in kept_sl]
+        row_lens = [x[4] for x in kept_sl]
+
+        if (cap is None or len(rows) < cap) and extra_doc_chunks:
+            round_idx = 0
+            while cap is None or len(rows) < cap:
+                progressed = False
+                for chunks in extra_doc_chunks:
+                    if round_idx < len(chunks):
+                        r_c, m_c, mt_c, rl_c = chunks[round_idx]
+                        rows.append(r_c)
+                        masks.append(m_c)
+                        unb_flags.append(True)
+                        metas.append(mt_c)
+                        row_lens.append(rl_c)
+                        progressed = True
+                        if cap is not None and len(rows) >= cap:
+                            break
+                if not progressed:
+                    break
+                round_idx += 1
+    else:
+        if strat_keys is not None:
+            first_unbroken = _proportional_interleave_groups(first_unbroken_by_sl, strat_keys, weights=sl_weights)
+
+        unbroken_items = list(first_unbroken[:cap] if cap is not None else first_unbroken)
+        if (cap is None or len(unbroken_items) < cap) and extra_doc_chunks:
+            round_idx = 0
+            while cap is None or len(unbroken_items) < cap:
+                progressed = False
+                for chunks in extra_doc_chunks:
+                    if round_idx < len(chunks):
+                        unbroken_items.append(chunks[round_idx])
+                        progressed = True
+                        if cap is not None and len(unbroken_items) >= cap:
+                            break
+                if not progressed:
+                    break
+                round_idx += 1
+
+        if is_single_doc or no_stitch or (cap is not None and len(unbroken_items) >= cap):
+            if (is_single_doc or no_stitch) and deferred_think_overflow and (cap is None or len(unbroken_items) < cap):
+                need_ov = None if cap is None else (cap - len(unbroken_items))
+                unbroken_items.extend(deferred_think_overflow[:need_ov])
+            kept = unbroken_items[:cap] if cap is not None else unbroken_items
+            return (
+                [r for r, _, _, _ in kept],
+                [m for _, m, _, _ in kept],
+                [True] * len(kept),
+                [mt for _, _, mt, _ in kept],
+                [rl for _, _, _, rl in kept],
+            )
+
+        rows = [r for r, _, _, _ in unbroken_items]
+        masks = [m for _, m, _, _ in unbroken_items]
+        unb_flags = [True] * len(unbroken_items)
+        metas = [mt for _, _, mt, _ in unbroken_items]
+        row_lens = [rl for _, _, _, rl in unbroken_items]
 
     if (cap is None or len(rows) < cap) and fallback_docs:
         need_fb = None if cap is None else (cap - len(rows))
@@ -1083,7 +1152,11 @@ def _pack_category_rows_with_masks(
         key = sd if (isinstance(sd, str) and sd) else ""
         sd_groups.setdefault(key, []).append(idx)
     sd_keys = sorted(sd_groups.keys())
-    init_cap = int(math.ceil(cap / float(len(sd_keys)))) if cap is not None else None
+    sd_pool_weights = {k: float(len(sd_groups[k])) for k in sd_keys}
+    sd_init_caps: dict[str, int | None] = {
+        k: (max(1, int(math.ceil(cap * (len(sd_groups[k]) / float(n)))) + 1) if cap is not None else None)
+        for k in sd_keys
+    }
     sd_seeds = {k: rng.randrange(0, 1 << 63) for k in sd_keys}
 
     def _pack_sd(k: str, sd_cap: int | None):
@@ -1107,43 +1180,41 @@ def _pack_category_rows_with_masks(
             raw_burn_in=raw_burn_in,
         )
 
-    packed_sd = {k: _pack_sd(k, init_cap) for k in sd_keys}
-    if cap is not None and init_cap is not None and sum(len(packed_sd[k][0]) for k in sd_keys) < cap:
+    packed_sd = {k: _pack_sd(k, sd_init_caps[k]) for k in sd_keys}
+    if cap is not None and sum(len(packed_sd[k][0]) for k in sd_keys) < cap:
         for k in sd_keys:
-            if len(packed_sd[k][0]) >= init_cap:
+            init_k = sd_init_caps[k]
+            if init_k is not None and len(packed_sd[k][0]) >= init_k:
                 packed_sd[k] = _pack_sd(k, cap)
 
     avail_sd = {k: len(packed_sd[k][0]) for k in sd_keys if len(packed_sd[k][0]) > 0}
     if not avail_sd:
         return [], [], [], [], []
+    # Allocate sub-domain rows proportionally to each sub-domain's pool share (not equal 1.0 per
+    # arbitrary label name) so curated corpus ratios are faithfully preserved into the packed rows.
     sd_take = (
-        _schema_allocate_counts(avail_sd, cap, {k: 1.0 for k in avail_sd}, strict_missing=False)
+        _schema_allocate_counts(
+            avail_sd, cap, {k: sd_pool_weights[k] for k in avail_sd}, strict_missing=False
+        )
         if cap is not None
         else avail_sd
     )
     sd_order = [k for k in sd_keys if sd_take.get(k, 0) > 0]
     rng.shuffle(sd_order)
 
-    rows: list[list[int]] = []
-    masks: list[list[bool]] = []
-    unb_flags: list[bool] = []
-    metas: list[tuple[str | None, str | None]] = []
-    row_lens: list[int] = []
-    pos = 0
-    while True:
-        progressed = False
-        for k in sd_order:
-            if pos < sd_take[k]:
-                r_k, m_k, u_k, mt_k, rl_k = packed_sd[k]
-                rows.append(r_k[pos])
-                masks.append(m_k[pos])
-                unb_flags.append(u_k[pos])
-                metas.append(mt_k[pos])
-                row_lens.append(rl_k[pos])
-                progressed = True
-        if not progressed:
-            break
-        pos += 1
+    sd_items: dict[str, list[tuple[list[int], list[bool], bool, tuple[str | None, str | None], int]]] = {}
+    for k in sd_order:
+        r_k, m_k, u_k, mt_k, rl_k = packed_sd[k]
+        take_k = sd_take[k]
+        sd_items[k] = [(r_k[i], m_k[i], u_k[i], mt_k[i], rl_k[i]) for i in range(take_k)]
+    interleaved = _proportional_interleave_groups(
+        sd_items, sd_order, weights={k: float(sd_take[k]) for k in sd_order}
+    )
+    rows = [x[0] for x in interleaved]
+    masks = [x[1] for x in interleaved]
+    unb_flags = [x[2] for x in interleaved]
+    metas = [x[3] for x in interleaved]
+    row_lens = [x[4] for x in interleaved]
     return rows, masks, unb_flags, metas, row_lens
 
 

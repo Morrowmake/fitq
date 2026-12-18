@@ -105,6 +105,28 @@ DEFAULT_V4_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V4_DOMAINS)) for d in CANONICAL_V4_DOMAINS
 }
 
+CANONICAL_V5_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
+    "raw_anchor",
+)
+
+DEFAULT_V5_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
+    "agentic": 0.21,
+    "code": 0.21,
+    "chat": 0.19,
+    "structured": 0.14,
+    "stem": 0.13,
+    "raw_anchor": 0.12,
+}
+
+DEFAULT_V5_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_DOMAINS)) for d in CANONICAL_V5_DOMAINS
+}
+
 CALIB_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
 EVAL_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_EVAL_DOMAIN_WEIGHTS
 NON_THINK_FLOOR_DOMAINS: tuple[str, ...] = ("agentic", "code", "tools", "multilingual", "structured")
@@ -114,20 +136,25 @@ CODE_SUB_DOMAIN_HC_THRESHOLD: float = 0.70
 
 
 def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) -> dict[str, float] | None:
-    """Return canonical default calibration weights matching ``categories`` (v4 7-domain or v3 6-domain), else None.
+    """Return canonical default calibration weights matching ``categories`` (v5 6-domain, v4 7-domain, or v3 6-domain), else None.
 
     When ``exact=True``, requires ``set(categories)`` to match the canonical domain set exactly so extra custom
     user categories are never assigned zero weight.
     """
     cats = set(categories)
+    v5_keys = set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
     v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     if exact:
+        if cats == v5_keys:
+            return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
         if cats == v4_keys:
             return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
         if cats == v3_keys:
             return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
         return None
+    if v5_keys.issubset(cats):
+        return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
     if v4_keys.issubset(cats):
         return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     if v3_keys.issubset(cats):

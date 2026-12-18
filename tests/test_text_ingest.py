@@ -645,6 +645,65 @@ def test_sub_lang_stratified_packing_and_unstratified_identity(tmp_path: Path):
     assert len(rows_stitched) == 7 and all(len(r) == 32 for r in rows_stitched)
 
 
+def test_proportional_sub_domain_and_sub_lang_preserves_pool_ratios(tmp_path: Path):
+    """Unequal sub_domain and sub_lang pools must preserve their pool shares instead of
+    inflating tiny minority tags to equal 1:1 quotas."""
+    from collections import Counter
+
+    tok = _AsciiTok()
+    jsonl_p = tmp_path / "unequal_pool.jsonl"
+    recs: list[dict[str, str]] = []
+    # Dominant English sub-domain (80 docs) + secondary (40 docs) + 4 tiny minority tags (2 docs each = 6.25% total)
+    for j in range(80):
+        recs.append({"category": "chat", "sub_domain": "chat_en_main", "text": "A" * (40 + (j % 5))})
+    for j in range(40):
+        recs.append({"category": "chat", "sub_domain": "chat_en_extra", "text": "B" * (40 + (j % 5))})
+    for tag, ch in (("rare_1", "C"), ("rare_2", "D"), ("rare_3", "E"), ("rare_4", "F")):
+        for j in range(2):
+            recs.append({"category": "chat", "sub_domain": tag, "text": ch * (40 + j)})
+    jsonl_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+
+    res = ingest.ingest_calibration_text(
+        [str(jsonl_p)],
+        tmp_path,
+        tmp_path / "out_prop_sd",
+        rows=20,
+        seq_len=32,
+        tokenizer=tok,
+        seed=42,
+        no_stitch=True,
+    )
+    man = json.loads((Path(res["dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    sd_counts = Counter(man["row_sub_domains"])
+    assert sd_counts["chat_en_main"] >= 11, f"dominant sub_domain starved: {sd_counts}"
+    assert sd_counts["chat_en_extra"] >= 5, f"secondary sub_domain starved: {sd_counts}"
+    rare_total = sum(sd_counts[t] for t in ("rare_1", "rare_2", "rare_3", "rare_4"))
+    assert rare_total <= 3, f"tiny 2-doc sub_domains were inflated: {sd_counts}"
+
+    # Unequal sub_lang inside one sub_domain (e.g. CJK-primary 40 zh + 40 ja vs 4 es + 4 fr + 4 ru)
+    jsonl_ml = tmp_path / "unequal_lang.jsonl"
+    ml_recs: list[dict[str, str]] = []
+    for lang, n_docs, ch in (("zh", 40, "Z"), ("ja", 40, "J"), ("es", 4, "S"), ("fr", 4, "F"), ("ru", 4, "R")):
+        for j in range(n_docs):
+            ml_recs.append({"category": "chat", "sub_domain": "multilingual_chat", "sub_lang": lang, "text": ch * (40 + (j % 5))})
+    jsonl_ml.write_text("\n".join(json.dumps(r) for r in ml_recs) + "\n", encoding="utf-8")
+    res_ml = ingest.ingest_calibration_text(
+        [str(jsonl_ml)],
+        tmp_path,
+        tmp_path / "out_prop_sl",
+        rows=20,
+        seq_len=32,
+        tokenizer=tok,
+        seed=42,
+        no_stitch=True,
+    )
+    man_ml = json.loads((Path(res_ml["dir"]) / "manifest.json").read_text(encoding="utf-8"))
+    sl_counts = Counter(man_ml["row_sub_langs"])
+    cjk_rows = sl_counts["zh"] + sl_counts["ja"]
+    other_rows = sl_counts["es"] + sl_counts["fr"] + sl_counts["ru"]
+    assert cjk_rows >= 15 and other_rows <= 5, f"CJK-primary sub_lang ratio distorted: {sl_counts}"
+
+
 def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
     """Bundled default_calib.jsonl.gz (v4) matches default_corpora_manifest.json exactly,
     has 7 canonical domains / 21 sub-domains, balanced code/multilingual sub_langs + native
