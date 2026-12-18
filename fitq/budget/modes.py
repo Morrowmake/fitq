@@ -36,6 +36,7 @@ BLENDED_FISHER_BETA: float = 0.5
 BLENDED_EB_K0: float = DEFAULT_EB_K0
 DEFAULT_PERSONAL_LAYER_WEIGHT: float = 0.85
 DEFAULT_PERSONAL_WEIGHT: float = DEFAULT_PERSONAL_LAYER_WEIGHT
+DEFAULT_PERSONAL_EXPERT_BETA: float = 0.25
 
 
 def validate_personal_layer_weight(
@@ -107,7 +108,7 @@ def compute_convex_personal_expert_weights(
     units: list[Any],
     n_experts: int,
     gamma: float = DEFAULT_PERSONAL_LAYER_WEIGHT,
-    beta: float = DEFAULT_EXPERT_BETA,
+    beta: float = DEFAULT_PERSONAL_EXPERT_BETA,
 ) -> dict[str, dict[int, list[float]]] | None:
     """Compute Unified Convex per-expert weights ``((1-gamma)*G_u*g_hat + gamma*P_u*p_hat)^beta`` (mean 1.0)."""
     from fitq.budget.fisher_stage import load_raw_expert_fisher

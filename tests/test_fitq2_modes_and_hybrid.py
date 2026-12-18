@@ -888,19 +888,19 @@ def test_unified_convex_weight_validation_and_formula(tmp_path: Path):
     out = modes.compute_convex_personal_expert_weights(
         gen_sensitivity_dir=s_gen, pers_sensitivity_dir=s_pers,
         gen_sens_curves=g_curves, pers_sens_curves=p_curves,
-        units=info["units"], n_experts=4, gamma=0.85, beta=0.50,
+        units=info["units"], n_experts=4, gamma=0.85,
     )
     assert out is not None
-    # pscale = (2+2)/(4+4) = 0.5 -> p_u = 4*0.5 = 2.0 == g_u
+    # pscale = (2+2)/(4+4) = 0.5 -> p_u = 4*0.5 = 2.0 == g_u; default beta = 0.25 (fourth-root damping)
     ga = np.array(g_ef) / sum(g_ef)
     pa = np.array(p_ef) / sum(p_ef)
     comb = 0.15 * 2.0 * ga + 0.85 * 2.0 * pa
-    want = np.sqrt(comb)
+    want = np.power(comb, 0.25)
     want = (want / want.mean()).tolist()
     assert out["gate_up"][0] == pytest.approx(want, rel=1e-9)
     assert out["down"][0] == pytest.approx(want, rel=1e-9)
     # Zero-hit personal experts (2, 3) still keep strictly positive weight from (1-gamma)=0.15 general Fisher!
-    assert out["gate_up"][0][2] > 0.25 and out["gate_up"][0][0] > out["gate_up"][0][2] * 2.0
+    assert out["gate_up"][0][2] > 0.5 and out["gate_up"][0][0] > out["gate_up"][0][2] * 1.5
 
 
 def _layer_expert_mean_bits(groups: dict[str, str], n_layers: int, n_experts: int) -> dict[int, float]:
