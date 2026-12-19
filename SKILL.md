@@ -52,11 +52,12 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
   - Advanced MoE control (`--help-all`): pass `--max-expert-codes 1` for uniform routed experts inside each MoE layer (peak serving throughput while preserving full cross-layer sensitivity allocation), or `2`, `3`, or `0` (unconstrained).
 - **Faster conversion (`--fast-conversion`):** Keeps full 1-Bwd Fisher sensitivity (on MoE) and 2-sided output rounding, using half-width search beams for faster turnaround at `< 0.5%` quality cost (`starts=1`).
 - **Personalized quantization (`--personalize FILE`):**
-  - Boosts precision toward experts exercised by your own logs, sessions, or text (`FILE`) on top of general calibration via the 1-knob Unified Convex objective bounded by the 3-step neighbouring-width window (`--max-expert-codes 3` default; override with `--max-expert-codes 1|2|3|0` if needed) so general knowledge and unseen text stay protected.
-  - Freely combines with `--calib FILE`, `--fast-conversion`, and `--heal`.
-  - Gather local coding-agent sessions effortlessly first with **`fitq collect`**:
-    - Auto-discovers local sessions across Claude, Codex, Antigravity, Pi, OhMyPi, and OpenCode, redacting secrets automatically.
-    - Supports `-o FILE` (or `--out`), `--project NAME_OR_PATH` (repeatable), stratified `--sampling balanced|recent|all`, and automatic early+late window slicing (`--max-session-tokens`, `--max-tokens`).
+  - Tailors precision to the user's real workload without sacrificing general capability: uses a bitrate-agnostic **Reserve Floor** (locking every layer & expert at or above a general quality floor and spending only the reserve on personal sessions, shrinking smoothly toward 0% on small packs), blends **25% project-balanced personal sessions** into shared input/output calibration (benefiting **both MoE and Dense** models), and pairs with optional `--heal` (guarded by a general safety check + byte-exact reversible rollback sidecar; standalone `fitq heal MODEL CKPT --personalize FILE` / `--revert SIDECAR` also works on any existing FITQ 2.0 checkpoint).
+  - **Collaborate actively on personal data selection (DO NOT treat `fitq collect` as a blind one-liner):**
+    - Selecting the right sessions is the highest-leverage step in personalization. As an agent, you are **not** limited to rigid CLI flags — inspect the user's actual workspace, active git repos, recent commit activity, and local coding-agent logs (you can use `fitq collect --list-projects --json` for a fast overview with project names, recency, byte shares, and sample file paths, and read a few real session files or project READMEs directly to understand what each project actually is).
+    - **Decide interactively with the user** what the model should be tailored for: ask which active repos/workflows matter most, whether to drop stale/throwaway/ops projects, whether to include active source files (`--include-code`), or whether they want to point at specific folders/files directly.
+    - **What makes a strong pack:** `>= 32` distinct sessions (`~150K–1M` tokens) across the projects the user genuinely cares about, recent work prioritized over stale archives, balanced across projects so one marathon debugging spree doesn't drown out the rest, and secrets redacted. Use `--eval-out personal_eval.jsonl` when the user wants a clean chronological holdout of their newest sessions to measure personal improvement honestly.
+    - `fitq collect` supports Claude, Codex, Antigravity, Pi, OhMyPi, and OpenCode out of the box (plus explicit files/directories), auto-redacts secrets, strips terminal noise, synthesizes missing tool schemas, collapses near-duplicates (`--dedup-threshold`), caps single-project dominance (`--max-project-share`), filters dead retry loops, and prints sample redacted task titles so the user can sanity-check the pack before converting.
 - **Bring-your-own general calibration (`--calib FILE`, repeatable):**
   - Replaces the built-in offline 7-domain calibration corpus with your own `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>` (or generate on-policy text via `fitq self-calib`).
   - Works seamlessly alongside `--personalize FILE`, `--fast-conversion`, and `--heal`.
@@ -90,9 +91,12 @@ fitq probe
 fitq plan <MODEL>
 fitq plan <MODEL> --bpw 3.2   # exact widths are solved per-layer by 1-Bwd Fisher during convert
 
-# 2. Personalized quantization (collect & redact local coding sessions, then personalize)
-fitq collect -o sessions.jsonl
-fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl
+# 2. Personalized quantization (curate real sessions collaboratively, then personalize + reversible heal)
+fitq collect --list-projects --json                       # fast inventory w/ recency, shares & sample paths
+fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl # interactive picker on TTY (or pass --project / -y)
+fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal
+fitq heal <ORIG> <OUT> --personalize sessions.jsonl       # reversible +0 B tune-up on any existing checkpoint
+fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors
 
 # 3. Everyday conversions (`fitq convert` and `fitq quantize` are aliases; --help-all shows advanced flags)
 fitq convert <MODEL> <OUT> --bpw 3.5 --eval

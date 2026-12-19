@@ -60,6 +60,12 @@ SAMPLING_MODES: tuple[str, ...] = ("balanced", "recent", "all")
 DEFAULT_SAMPLING_MODE = "balanced"
 SMALL_SAMPLE_MIN_SESSIONS = 20
 SMALL_SAMPLE_MIN_TOKENS = 100_000
+DEFAULT_AUTO_RECENCY_DAYS: float = 90.0
+DEFAULT_MAX_PROJECT_SHARE: float = 0.50
+_TOOL_ERROR_RE = re.compile(
+    r"(?i)(?:\btraceback\b|\bexception\b|\berror:\s|\bfatal:\s|command exited with code [1-9]|"
+    r"exit (?:code|status) [1-9]|\bpermission denied\b|\bnot found\b|\bfailed\b)"
+)
 
 NATIVE_FORMATS: frozenset[str] = frozenset({
     "claude",
@@ -101,8 +107,13 @@ class CollectStats:
     sessions_skipped: int = 0
     skipped_short: int = 0
     skipped_project: int = 0
+    skipped_dead_loops: int = 0
+    capped_project_sessions: int = 0
     deduped_sessions: int = 0
     code_chunks_added: int = 0
+    recency_days_applied: float | None = None
+    recency_widened: bool = False
+    sample_tasks: list[tuple[str, str]] = field(default_factory=list)
     sliced_marathons: int = 0
     stopped_early: bool = False
     sampling_mode: str = DEFAULT_SAMPLING_MODE
@@ -859,6 +870,121 @@ def _build_harness_stratified_queue(items: list[_SessionCandidate]) -> deque[_Se
     return out
 
 
+def _is_dead_loop_session(seg: ParsedSession) -> bool:
+    """True for degenerate retry spin-loops (0 real assistant text, or >=6 tool errors with >=75% failure & tiny prose)."""
+    asst_chars = 0
+    tool_total = 0
+    tool_errors = 0
+    for m in seg.messages:
+        role = str(m.get("role") or "")
+        content = m.get("content")
+        txt = content if isinstance(content, str) else ""
+        if role == "assistant":
+            asst_chars += len(txt.strip())
+        elif role == "tool":
+            tool_total += 1
+            if txt and _TOOL_ERROR_RE.search(txt[:800]):
+                tool_errors += 1
+    if asst_chars == 0 and tool_total == 0:
+        return True
+    if tool_total >= 6 and (tool_errors / float(tool_total)) >= 0.75 and asst_chars < 160:
+        return True
+    return False
+
+
+def _extract_sample_task_title(seg: ParsedSession, *, max_chars: int = 88) -> str | None:
+    """Extract a clean single-line redacted opening user prompt snippet for human sanity-checking."""
+    for m in seg.messages:
+        if m.get("role") != "user":
+            continue
+        raw = m.get("content")
+        if not isinstance(raw, str):
+            continue
+        s = " ".join(raw.strip().split())
+        if len(s) < 8:
+            continue
+        if len(s) > max_chars:
+            s = s[: max_chars - 1].rstrip() + "…"
+        return s
+    return None
+
+
+def _apply_project_dominance_cap(
+    sessions: list[ParsedSession],
+    *,
+    max_share: float = DEFAULT_MAX_PROJECT_SHARE,
+) -> tuple[list[ParsedSession], int]:
+    """Cap any single project to <= ``max_share`` of total tokens when >= 3 distinct projects exist."""
+    if not sessions or max_share <= 0.0 or max_share >= 1.0:
+        return sessions, 0
+    by_proj_tok: dict[str, int] = {}
+    for s in sessions:
+        p = str(s.project or "").strip()
+        if p:
+            by_proj_tok[p] = by_proj_tok.get(p, 0) + s.estimated_tokens()
+    if len(by_proj_tok) < 3:
+        return sessions, 0
+
+    tot_tok = sum(s.estimated_tokens() for s in sessions)
+    if tot_tok <= 0:
+        return sessions, 0
+    # Compute token budget per project from the non-dominant remainder so no project exceeds max_share
+    over_projs = {p for p, t in by_proj_tok.items() if t > max_share * tot_tok}
+    if not over_projs:
+        return sessions, 0
+
+    other_tok = sum(s.estimated_tokens() for s in sessions if str(s.project or "").strip() not in over_projs)
+    # Never choke a main repo down to match tiny stub projects; only cap when other projects have real substance
+    if other_tok < max(25_000, SMALL_SAMPLE_MIN_TOKENS // 4):
+        return sessions, 0
+    # If one project has budget B and rest has O, B / (B + O) <= s => B <= O * s / (1 - s)
+    per_proj_cap = max(1, int(other_tok * (max_share / max(1e-6, 1.0 - max_share)) / max(1, len(over_projs))))
+
+    kept: list[ParsedSession] = []
+    acc_tok: dict[str, int] = {}
+    acc_cnt: dict[str, int] = {}
+    dropped = 0
+    for s in sessions:
+        p = str(s.project or "").strip()
+        if p in over_projs:
+            et = s.estimated_tokens()
+            if acc_cnt.get(p, 0) >= 1 and (acc_tok.get(p, 0) + et) > per_proj_cap:
+                dropped += 1
+                continue
+            acc_tok[p] = acc_tok.get(p, 0) + et
+            acc_cnt[p] = acc_cnt.get(p, 0) + 1
+        kept.append(s)
+    return kept, dropped
+
+
+def split_sessions_chronological(
+    sessions: list[ParsedSession],
+    *,
+    eval_frac: float = 0.15,
+    min_eval_sessions: int = 2,
+) -> tuple[list[ParsedSession], list[ParsedSession]]:
+    """Split sessions by whole ``session_id`` holding out the newest ``eval_frac`` chronologically."""
+    if not sessions or eval_frac <= 0.0:
+        return list(sessions), []
+    by_sid: dict[str, list[ParsedSession]] = {}
+    for s in sessions:
+        sid = s.session_id or s.origin_path or f"idx_{id(s)}"
+        by_sid.setdefault(sid, []).append(s)
+    if len(by_sid) < max(2, min_eval_sessions + 1):
+        return list(sessions), []
+    # Sort distinct sessions oldest -> newest by max timestamp
+    ordered_sids = sorted(
+        by_sid.keys(),
+        key=lambda sid: (max(float(x.timestamp or 0.0) for x in by_sid[sid]), sid),
+    )
+    n_eval = max(int(min_eval_sessions), int(round(len(ordered_sids) * float(eval_frac))))
+    n_eval = min(n_eval, len(ordered_sids) - 1)
+    eval_sid_set = set(ordered_sids[-n_eval:])
+    train_out = [s for s in sessions if (s.session_id or s.origin_path or f"idx_{id(s)}") not in eval_sid_set]
+    eval_out = [s for s in sessions if (s.session_id or s.origin_path or f"idx_{id(s)}") in eval_sid_set]
+    return train_out, eval_out
+
+
 def list_discovered_projects(
     *,
     sources: list[str] | tuple[str, ...] | None = None,
@@ -868,15 +994,16 @@ def list_discovered_projects(
     now_ts: float | None = None,
 ) -> list[dict[str, Any]]:
     """Fast metadata-only inventory of discovered projects across harnesses (zero full session parses)."""
+    ref_now = time.time() if now_ts is None else float(now_ts)
     cutoff_ts: float | None = None
     if days is not None:
         if days <= 0:
             raise ValueError(f"--days must be > 0, got {days!r}")
-        ref_now = time.time() if now_ts is None else float(now_ts)
         cutoff_ts = ref_now - float(days) * 86400.0
 
     raw_candidates = _discover_candidates_fast(sources=sources, paths=paths, home_dir=home_dir)
     agg: dict[str, dict[str, Any]] = {}
+    total_bytes = 0
     for c in raw_candidates:
         if cutoff_ts is not None and not _is_multi_session_container(c) and c.mtime < cutoff_ts:
             continue
@@ -889,17 +1016,24 @@ def list_discovered_projects(
                 "bytes": 0,
                 "harnesses": Counter(),
                 "latest_mtime": c.mtime,
+                "_recent_paths": [],
             }
             agg[pname] = entry
         entry["files"] += 1
         entry["bytes"] += int(c.size)
+        total_bytes += int(c.size)
         entry["harnesses"][c.harness] += 1
+        entry["_recent_paths"].append((c.mtime, str(c.path)))
         if c.mtime > entry["latest_mtime"]:
             entry["latest_mtime"] = c.mtime
 
     out: list[dict[str, Any]] = []
     for entry in agg.values():
         entry["harnesses"] = dict(entry["harnesses"].most_common())
+        entry["age_days"] = round(max(0.0, (ref_now - float(entry["latest_mtime"])) / 86400.0), 1)
+        entry["share_bytes_pct"] = round(100.0 * float(entry["bytes"]) / float(max(1, total_bytes)), 1)
+        rec = sorted(entry.pop("_recent_paths"), key=lambda x: -x[0])[:3]
+        entry["sample_paths"] = [p for _, p in rec]
         out.append(entry)
     out.sort(key=lambda e: (-e["files"], -e["latest_mtime"], e["project"]))
     return out
@@ -920,6 +1054,9 @@ def collect_sessions(
     dedup_cosine: float = DEFAULT_DEDUP_COSINE,
     include_code: bool = False,
     code_share: float = 0.20,
+    auto_recency_days: float | None = None,
+    max_project_share: float = DEFAULT_MAX_PROJECT_SHARE,
+    filter_dead_loops: bool = True,
     max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
     max_system_chars: int = DEFAULT_MAX_SYSTEM_CHARS,
     redact: bool = True,
@@ -949,12 +1086,16 @@ def collect_sessions(
     if not (0.0 <= float(dedup_cosine) <= 1.0):
         raise ValueError(f"--dedup-threshold must be in [0.0, 1.0], got {dedup_cosine!r}")
 
+    ref_now = time.time() if now_ts is None else float(now_ts)
     cutoff_ts: float | None = None
+    recency_days_applied: float | None = None
+    recency_widened = False
     if days is not None:
-        if days <= 0:
-            raise ValueError(f"--days must be > 0, got {days!r}")
-        ref_now = time.time() if now_ts is None else float(now_ts)
-        cutoff_ts = ref_now - float(days) * 86400.0
+        if days < 0:
+            raise ValueError(f"--days must be >= 0, got {days!r}")
+        if days > 0:
+            cutoff_ts = ref_now - float(days) * 86400.0
+            recency_days_applied = float(days)
 
     proj_filter = _ProjectFilter(projects)
     excl_filter = _ProjectFilter(exclude_projects)
@@ -967,6 +1108,15 @@ def collect_sessions(
 
     # 1. Fast metadata-only candidate discovery (os.walk + os.stat; zero file reads!)
     raw_candidates = _discover_candidates_fast(sources=sources, paths=paths, home_dir=home_dir)
+
+    if cutoff_ts is None and auto_recency_days is not None and auto_recency_days > 0 and not paths:
+        auto_cut = ref_now - float(auto_recency_days) * 86400.0
+        recent_cands = [c for c in raw_candidates if _is_multi_session_container(c) or c.mtime >= auto_cut]
+        if len(recent_cands) >= SMALL_SAMPLE_MIN_SESSIONS:
+            cutoff_ts = auto_cut
+            recency_days_applied = float(auto_recency_days)
+        elif len(raw_candidates) > len(recent_cands):
+            recency_widened = True
 
     candidates: list[_SessionCandidate] = []
     for c in raw_candidates:
@@ -983,6 +1133,8 @@ def collect_sessions(
         project_filters=list(proj_filter.raw_specs),
         exclude_project_filters=list(excl_filter.raw_specs),
         redaction_enabled=bool(redact),
+        recency_days_applied=recency_days_applied,
+        recency_widened=recency_widened,
     )
 
     seen_system_blocks: dict[str, int] = {}
@@ -1063,10 +1215,14 @@ def collect_sessions(
             stats.sessions_found += 1
             stats.sessions_parsed += 1
 
-            # Skip micro-stub sessions (< 200 estimated tokens) before marathon slicing
+            # Skip micro-stub sessions (< 200 estimated tokens) and dead retry spin-loops
             raw_tok = seg.estimated_tokens()
             if min_session_tokens > 0 and raw_tok < min_session_tokens:
                 stats.skipped_short += 1
+                stats.sessions_skipped += 1
+                continue
+            if filter_dead_loops and _is_dead_loop_session(seg):
+                stats.skipped_dead_loops += 1
                 stats.sessions_skipped += 1
                 continue
 
@@ -1174,23 +1330,34 @@ def collect_sessions(
                 break
 
     # 3. CPU near-duplicate session collapse (preserves sibling marathon slices & priority order)
+    recount_needed = False
     if dedup_cosine > 0.0 and len(emitted) > 1:
         emitted, n_dedup = dedup_near_duplicate_sessions(emitted, max_cosine=float(dedup_cosine))
         if n_dedup > 0:
             stats.deduped_sessions = n_dedup
-            stats.sessions_emitted = len(emitted)
-            stats.estimated_tokens = sum(s.estimated_tokens() for s in emitted)
-            stats.sessions_by_harness = {}
-            stats.tokens_by_harness = {}
-            tool_totals = Counter()
-            project_totals = Counter()
-            for s in emitted:
-                et = s.estimated_tokens()
-                stats.sessions_by_harness[s.source] = stats.sessions_by_harness.get(s.source, 0) + 1
-                stats.tokens_by_harness[s.source] = stats.tokens_by_harness.get(s.source, 0) + et
-                tool_totals.update(s.tool_counts)
-                if s.project:
-                    project_totals[s.project] += 1
+            recount_needed = True
+
+    # 3b. Per-project dominance cap (disabled when user passed explicit --project filter)
+    if not proj_filter and max_project_share > 0.0 and len(emitted) > 2:
+        emitted, n_capped = _apply_project_dominance_cap(emitted, max_share=float(max_project_share))
+        if n_capped > 0:
+            stats.capped_project_sessions = n_capped
+            recount_needed = True
+
+    if recount_needed:
+        stats.sessions_emitted = len(emitted)
+        stats.estimated_tokens = sum(s.estimated_tokens() for s in emitted)
+        stats.sessions_by_harness = {}
+        stats.tokens_by_harness = {}
+        tool_totals = Counter()
+        project_totals = Counter()
+        for s in emitted:
+            et = s.estimated_tokens()
+            stats.sessions_by_harness[s.source] = stats.sessions_by_harness.get(s.source, 0) + 1
+            stats.tokens_by_harness[s.source] = stats.tokens_by_harness.get(s.source, 0) + et
+            tool_totals.update(s.tool_counts)
+            if s.project:
+                project_totals[s.project] += 1
 
     # 4. Optional worktree-collapsed active-repo code slice with shortfall waterfall
     if include_code and emitted:
@@ -1231,6 +1398,16 @@ def collect_sessions(
     stats.tool_counts = dict(tool_totals.most_common())
     stats.project_counts = dict(project_totals.most_common())
     stats.weeks_covered = len(weeks_seen)
+    seen_samp: set[str] = set()
+    for s in emitted:
+        if len(stats.sample_tasks) >= 5:
+            break
+        if s.source == "local_repo":
+            continue
+        title = _extract_sample_task_title(s)
+        if title and title not in seen_samp:
+            seen_samp.add(title)
+            stats.sample_tasks.append((str(s.project or s.source), title))
     return CollectResult(sessions=emitted, stats=stats)
 
 

@@ -1921,4 +1921,96 @@ def test_lineage_exclude_list_projects_dedup_and_worktree_code_slice(tmp_path: P
     assert REDACTED_TOKEN in code_txt
 
 
+def test_collect_smart_curation_picker_caps_dead_loops_and_chrono_eval(tmp_path: Path, capsys):
+    """Verify --list-projects --json, interactive picker, project cap, dead-loop filter, and --eval-out."""
+    # 1. Dead-loop filter drops pure error spin-loops while keeping normal coding sessions
+    spin_msgs = [{"role": "user", "content": "Run cargo test please"}]
+    for i in range(7):
+        spin_msgs.append({"role": "assistant", "content": "", "tool_calls": [{"id": f"c{i}", "type": "function", "function": {"name": "bash", "arguments": {"cmd": "cargo test"}}}]})
+        spin_msgs.append({"role": "tool", "tool_call_id": f"c{i}", "name": "bash", "content": "Error: command exited with code 1\nTraceback: failed"})
+    spin_seg = fq_sessions.ParsedSession(source="claude", origin_path="spin.jsonl", session_id="spin", messages=spin_msgs)
+    good_seg = fq_sessions.ParsedSession(
+        source="claude", origin_path="good.jsonl", session_id="good",
+        messages=[
+            {"role": "user", "content": "Refactor the async worker pool to eliminate shutdown races"},
+            {"role": "assistant", "content": "I fixed the shutdown race by closing the channel before joining worker threads and verified all tests pass."},
+        ],
+    )
+    assert fq_sessions._is_dead_loop_session(spin_seg) is True
+    assert fq_sessions._is_dead_loop_session(good_seg) is False
+
+    # 2. Per-project dominance cap limits a 90%-dominant project when >= 3 substantial projects exist
+    mk_msg = lambda txt: [{"role": "user", "content": txt * 15}, {"role": "assistant", "content": txt * 15}]
+    big_msg = lambda txt: [{"role": "user", "content": txt * 4000}, {"role": "assistant", "content": txt * 4000}]
+    many_dom = [
+        fq_sessions.ParsedSession(source="claude", origin_path=f"a{i}", session_id=f"a{i}", project="giant_repo", timestamp=1000.0 + i, messages=big_msg(f"giant work {i} "))
+        for i in range(18)
+    ]
+    few_b = [
+        fq_sessions.ParsedSession(source="claude", origin_path="b0", session_id="b0", project="repo_b", timestamp=1020.0, messages=big_msg("beta work ")),
+        fq_sessions.ParsedSession(source="claude", origin_path="b1", session_id="b1", project="repo_b", timestamp=1021.0, messages=big_msg("beta work 2 ")),
+    ]
+    few_c = [
+        fq_sessions.ParsedSession(source="claude", origin_path="c0", session_id="c0", project="repo_c", timestamp=1022.0, messages=big_msg("gamma work ")),
+        fq_sessions.ParsedSession(source="claude", origin_path="c1", session_id="c1", project="repo_c", timestamp=1023.0, messages=big_msg("gamma work 2 ")),
+    ]
+    capped, n_drop = fq_sessions._apply_project_dominance_cap(many_dom + few_b + few_c, max_share=0.50)
+    assert n_drop >= 10
+    g_tok = sum(s.estimated_tokens() for s in capped if s.project == "giant_repo")
+    tot_tok = sum(s.estimated_tokens() for s in capped)
+    assert g_tok / float(tot_tok) <= 0.55
+
+    # 3. Chronological split holds out newest distinct sessions with zero session_id overlap
+    all_chrono = [
+        fq_sessions.ParsedSession(source="claude", origin_path=f"s{i}", session_id=f"sid_{i}", slice_index=sl, project="app", timestamp=1000.0 + i * 100.0, messages=mk_msg(f"task {i} "))
+        for i in range(10)
+        for sl in (0, 1)
+    ]
+    tr_s, ev_s = fq_sessions.split_sessions_chronological(all_chrono, eval_frac=0.20)
+    tr_ids = {s.session_id for s in tr_s}
+    ev_ids = {s.session_id for s in ev_s}
+    assert tr_ids.isdisjoint(ev_ids)
+    assert ev_ids == {"sid_8", "sid_9"}
+    assert len(ev_s) == 4  # both slices of sid_8 and sid_9 kept together in eval
+
+    # 4. Interactive project picker parsing
+    inv_stub = [
+        {"project": "alpha", "files": 10, "bytes": 100000, "harnesses": {"claude": 10}, "latest_mtime": time.time(), "age_days": 1.0, "share_bytes_pct": 60.0},
+        {"project": "beta", "files": 5, "bytes": 50000, "harnesses": {"codex": 5}, "latest_mtime": time.time() - 100 * 86400, "age_days": 100.0, "share_bytes_pct": 40.0},
+    ]
+    assert collect_cli._prompt_interactive_projects(inv_stub, input_fn=lambda _: "1") == (["alpha"], None, False, False)
+    assert collect_cli._prompt_interactive_projects(inv_stub, input_fn=lambda _: "-2") == (None, ["beta"], False, False)
+    assert collect_cli._prompt_interactive_projects(inv_stub, input_fn=lambda _: "all") == (None, None, True, False)
+    assert collect_cli._prompt_interactive_projects(inv_stub, input_fn=lambda _: "q") == (None, None, False, True)
+    capsys.readouterr()
+
+    # 5. --list-projects --json and --eval-out CLI end-to-end
+    home = tmp_path / "home_smart"
+    ts_base = time.time() - 5 * 86400
+    for i in range(6):
+        p = home / ".claude" / "projects" / f"-Users-dev-proj{i % 3}" / f"s{i}.jsonl"
+        _write_sized_claude(p, cwd=f"/Users/dev/proj{i % 3}", tag=f"smart_task_{i}", approx_tokens=300, mtime=ts_base + i * 3600)
+    rc_j = collect_cli.main(["--list-projects", "--json"], home_dir=home)
+    assert rc_j == 0
+    inv_json = json.loads(capsys.readouterr().out)
+    assert len(inv_json["projects"]) == 3
+    assert all("age_days" in r and "share_bytes_pct" in r and r["sample_paths"] for r in inv_json["projects"])
+
+    out_tr = tmp_path / "train.jsonl"
+    out_ev = tmp_path / "eval.jsonl"
+    rc_w = collect_cli.main(
+        ["-y", "--out", str(out_tr), "--eval-out", str(out_ev), "--eval-frac", "0.33", "--dedup-threshold", "0"],
+        home_dir=home,
+    )
+    assert rc_w == 0
+    out_summary = capsys.readouterr().out
+    assert "Sample tasks (sanity check):" in out_summary
+    assert "Held-out eval written:" in out_summary
+    tr_recs = [json.loads(l) for l in out_tr.read_text(encoding="utf-8").splitlines() if l.strip()]
+    ev_recs = [json.loads(l) for l in out_ev.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert tr_recs and ev_recs
+    assert {r["session_id"] for r in tr_recs}.isdisjoint({r["session_id"] for r in ev_recs})
+
+
+
 

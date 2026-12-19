@@ -24,6 +24,8 @@ from fitq.text.session_hygiene import (
 )
 from fitq.text.sessions import (
     CollectResult,
+    DEFAULT_AUTO_RECENCY_DAYS,
+    DEFAULT_MAX_PROJECT_SHARE,
     DEFAULT_SAMPLING_MODE,
     HARNESS_NAMES,
     SAMPLING_MODES,
@@ -31,6 +33,7 @@ from fitq.text.sessions import (
     SMALL_SAMPLE_MIN_TOKENS,
     collect_sessions,
     list_discovered_projects,
+    split_sessions_chronological,
 )
 
 DEFAULT_OUT_FILE = "fitq_personal_sessions.jsonl"
@@ -161,6 +164,46 @@ def parser() -> argparse.ArgumentParser:
         help="Read-only metadata inventory of discovered projects/harnesses without parsing or writing.",
     )
     p.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help="Emit machine-readable JSON (with --list-projects).",
+    )
+    p.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Non-interactive mode: skip the interactive project picker on TTY.",
+    )
+    p.add_argument(
+        "--max-project-share",
+        type=float,
+        default=DEFAULT_MAX_PROJECT_SHARE,
+        metavar="FRAC",
+        help=(
+            f"Cap any single project to <= FRAC of emitted tokens when >= 3 projects exist "
+            f"(default: {DEFAULT_MAX_PROJECT_SHARE}; 0 disables; auto-disabled with explicit --project)."
+        ),
+    )
+    p.add_argument(
+        "--keep-dead-loops",
+        action="store_true",
+        help="Keep degenerate 0-text aborts and high-error retry spin-loops (filtered by default).",
+    )
+    p.add_argument(
+        "--eval-out",
+        default=None,
+        metavar="FILE",
+        help="Hold out the newest sessions chronologically (by whole session_id) into FILE for personal eval.",
+    )
+    p.add_argument(
+        "--eval-frac",
+        type=float,
+        default=0.15,
+        metavar="FRAC",
+        help="Fraction of newest distinct sessions held out for --eval-out (default: 0.15).",
+    )
+    p.add_argument(
         "--dedup-threshold",
         type=float,
         default=DEFAULT_DEDUP_COSINE,
@@ -183,7 +226,15 @@ def parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         metavar="N",
-        help="Only include sessions modified within the last N days.",
+        help=(
+            f"Only include sessions modified within the last N days "
+            f"(default: auto last {int(DEFAULT_AUTO_RECENCY_DAYS)}d, widening if < {SMALL_SAMPLE_MIN_SESSIONS} files; 0 = all time)."
+        ),
+    )
+    p.add_argument(
+        "--all-time",
+        action="store_true",
+        help="Include all historical sessions regardless of age (same as --days 0).",
     )
     p.add_argument(
         "--max-tokens",
@@ -330,8 +381,12 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
     else:
         lines.append("  Secrets redaction:      DISABLED (--no-redact)")
 
-    if st.truncated_tool_results or st.omitted_images or st.sliced_marathons or st.skipped_short or st.deduped_sessions or st.code_chunks_added:
+    if st.truncated_tool_results or st.omitted_images or st.sliced_marathons or st.skipped_short or st.skipped_dead_loops or st.capped_project_sessions or st.deduped_sessions or st.code_chunks_added:
         extra_hc = ""
+        if st.skipped_dead_loops:
+            extra_hc += f", skipped_dead_loops={st.skipped_dead_loops}"
+        if st.capped_project_sessions:
+            extra_hc += f", capped_project_sessions={st.capped_project_sessions}"
         if st.deduped_sessions:
             extra_hc += f", deduped_sessions={st.deduped_sessions}"
         if st.code_chunks_added:
@@ -341,6 +396,16 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
             f"omitted_images={st.omitted_images}, sliced_marathons={st.sliced_marathons}, "
             f"skipped_short={st.skipped_short}{extra_hc}"
         )
+
+    if st.recency_days_applied is not None:
+        lines.append(f"  Recency window:         last {st.recency_days_applied:g} days")
+    elif st.recency_widened:
+        lines.append(f"  Recency window:         auto-widened to all history (< {SMALL_SAMPLE_MIN_SESSIONS} recent files)")
+
+    if st.sample_tasks:
+        lines.append("  Sample tasks (sanity check):")
+        for proj_lbl, title in st.sample_tasks[:5]:
+            lines.append(f"    - [{proj_lbl}] {title}")
 
     if st.tool_counts:
         top_items = list(st.tool_counts.items())[:15]
@@ -373,28 +438,95 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
     return "\n".join(lines)
 
 
+def _format_project_inventory_table(inv: list[dict[str, Any]], *, numbered: bool = False) -> str:
+    lines = [f"fitq collect — PROJECT INVENTORY ({len(inv)} project bucket(s))"]
+    for idx, row in enumerate(inv[:40], start=1):
+        h_str = ", ".join(f"{k}={v}" for k, v in row["harnesses"].items())
+        dt_s = datetime.fromtimestamp(row["latest_mtime"], tz=timezone.utc).strftime("%Y-%m-%d")
+        mb = row["bytes"] / (1024.0 * 1024.0)
+        flags: list[str] = []
+        if float(row.get("share_bytes_pct") or 0.0) >= 50.0 and len(inv) >= 3:
+            flags.append(f"{row['share_bytes_pct']:.0f}% share")
+        if float(row.get("age_days") or 0.0) > DEFAULT_AUTO_RECENCY_DAYS:
+            flags.append(f">{int(DEFAULT_AUTO_RECENCY_DAYS)}d old")
+        flag_s = f"  [{', '.join(flags)}]" if flags else ""
+        pfx = f"  [{idx:2d}] " if numbered else "  "
+        lines.append(
+            f"{pfx}{row['project']:30s} files={row['files']:4d} size={mb:6.1f} MB  latest={dt_s}  ({h_str}){flag_s}"
+        )
+    if len(inv) > 40:
+        lines.append(f"  ... (+{len(inv) - 40} more)")
+    return "\n".join(lines)
+
+
+def _prompt_interactive_projects(
+    inv: list[dict[str, Any]],
+    *,
+    input_fn: Any = input,
+) -> tuple[list[str] | None, list[str] | None, bool, bool]:
+    """Prompt on TTY to confirm/select discovered projects. Returns (include, exclude, all_time, cancelled)."""
+    print(_format_project_inventory_table(inv, numbered=True))
+    print(
+        f"Select projects [Enter = active last {int(DEFAULT_AUTO_RECENCY_DAYS)}d, "
+        "'all' = all history, numbers e.g. 1,2, '-3,-4' to exclude, 'q' to cancel]: ",
+        end="",
+        flush=True,
+    )
+    try:
+        raw = str(input_fn("")).strip()
+    except (EOFError, KeyboardInterrupt):
+        print("")
+        return None, None, False, True
+    if not raw:
+        return None, None, False, False
+    low = raw.lower()
+    if low in ("q", "quit", "cancel"):
+        return None, None, False, True
+    if low in ("all", "*"):
+        return None, None, True, False
+
+    inc: list[str] = []
+    exc: list[str] = []
+    shown = inv[:40]
+    for tok in raw.replace(" ", ",").split(","):
+        t = tok.strip()
+        if not t:
+            continue
+        is_neg = t.startswith("-")
+        body = t[1:] if is_neg else t
+        if body.isdigit():
+            i = int(body)
+            if 1 <= i <= len(shown):
+                pname = str(shown[i - 1]["project"])
+                (exc if is_neg else inc).append(pname)
+        else:
+            (exc if is_neg else inc).append(body)
+    return (inc or None), (exc or None), False, False
+
+
 def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -> int:
     a = parser().parse_args(argv)
     try:
         sources = _parse_from_list(a.sources)
         projects = _parse_project_list(a.projects)
         exclude_projects = _parse_project_list(a.exclude_projects)
+        eff_days = 0.0 if a.all_time else a.days
         if a.list_projects:
             inv = list_discovered_projects(
                 sources=sources,
                 paths=a.paths or None,
-                days=a.days,
+                days=(eff_days if (eff_days is not None and eff_days > 0) else None),
                 home_dir=home_dir,
             )
-            print(f"fitq collect — PROJECT INVENTORY ({len(inv)} project bucket(s))")
-            for row in inv[:40]:
-                h_str = ", ".join(f"{k}={v}" for k, v in row["harnesses"].items())
-                dt_s = datetime.fromtimestamp(row["latest_mtime"], tz=timezone.utc).strftime("%Y-%m-%d")
-                mb = row["bytes"] / (1024.0 * 1024.0)
-                print(f"  {row['project']:32s} files={row['files']:4d} size={mb:6.1f} MB  latest={dt_s}  ({h_str})")
-            if len(inv) > 40:
-                print(f"  ... (+{len(inv) - 40} more)")
+            if a.json_output:
+                print(json.dumps({"projects": inv}, indent=2))
+            else:
+                print(_format_project_inventory_table(inv, numbered=False))
             return 0
+        if not (0.0 <= float(a.max_project_share) < 1.0):
+            raise ValueError(f"--max-project-share must be in [0.0, 1.0), got {a.max_project_share}")
+        if not (0.0 < float(a.eval_frac) < 0.5):
+            raise ValueError(f"--eval-frac must be in (0.0, 0.5), got {a.eval_frac}")
         max_tokens_val = (
             parse_token_count(a.max_tokens, flag_name="--max-tokens")
             if a.max_tokens is not None
@@ -408,10 +540,38 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
         if a.max_tool_chars < 0:
             raise ValueError(f"--max-tool-chars must be >= 0, got {a.max_tool_chars}")
 
+        # Interactive TTY project picker when user didn't pass explicit filters, paths, --yes, or --dry-run
+        if (
+            not a.yes
+            and not a.dry_run
+            and not projects
+            and not exclude_projects
+            and not a.paths
+            and sys.stdin.isatty()
+            and sys.stdout.isatty()
+        ):
+            inv = list_discovered_projects(
+                sources=sources,
+                days=(eff_days if (eff_days is not None and eff_days > 0) else None),
+                home_dir=home_dir,
+            )
+            if len(inv) >= 2:
+                inc_p, exc_p, pick_all, cancelled = _prompt_interactive_projects(inv)
+                if cancelled:
+                    print("fitq collect: cancelled.", file=sys.stderr)
+                    return 0
+                if inc_p:
+                    projects = inc_p
+                if exc_p:
+                    exclude_projects = exc_p
+                if pick_all:
+                    eff_days = 0.0
+
+        auto_rec = DEFAULT_AUTO_RECENCY_DAYS if (eff_days is None and not a.paths) else None
         res = collect_sessions(
             sources=sources,
             paths=a.paths or None,
-            days=a.days,
+            days=eff_days,
             max_tokens=max_tokens_val,
             max_session_tokens=max_session_tokens_val,
             min_session_tokens=a.min_session_tokens,
@@ -421,6 +581,9 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
             exclude_projects=exclude_projects,
             dedup_cosine=a.dedup_threshold,
             include_code=bool(a.include_code),
+            auto_recency_days=auto_rec,
+            max_project_share=float(a.max_project_share),
+            filter_dead_loops=not bool(a.keep_dead_loops),
             max_tool_chars=a.max_tool_chars,
             max_system_chars=DEFAULT_MAX_SYSTEM_CHARS,
             redact=not a.no_redact,
@@ -431,16 +594,28 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
         return 2
 
     out_path: Path | None = None
+    eval_out_path: Path | None = None
+    eval_count = 0
     if not a.dry_run:
         out_path = Path(a.out or DEFAULT_OUT_FILE).expanduser()
         if res.sessions:
-            _write_jsonl_atomic(res.sessions, out_path)
+            if a.eval_out:
+                train_s, eval_s = split_sessions_chronological(res.sessions, eval_frac=float(a.eval_frac))
+                _write_jsonl_atomic(train_s, out_path)
+                if eval_s:
+                    eval_out_path = Path(a.eval_out).expanduser()
+                    _write_jsonl_atomic(eval_s, eval_out_path)
+                    eval_count = len(eval_s)
+            else:
+                _write_jsonl_atomic(res.sessions, out_path)
         else:
             print(format_summary(res, dry_run=False, out_path=None))
             print("fitq collect: no usable sessions found; output file was not written.", file=sys.stderr)
             return 1
 
     print(format_summary(res, dry_run=bool(a.dry_run), out_path=out_path))
+    if eval_out_path is not None:
+        print(f"  Held-out eval written:  {eval_out_path} ({eval_count} newest session slice(s), zero session overlap)")
     return 0
 
 
