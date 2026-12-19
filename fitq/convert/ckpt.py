@@ -171,8 +171,8 @@ class Checkpoint:
         return parsed
 
     def _close_handle(self, h: _ShardHandle) -> None:
-        if h.closed:
-            return
+        if h.fd < 0:  # already closed (fd sentinel). `closed` alone cannot mean "fd is closed":
+            return    # close() marks in-flight (borrowed) handles closed without closing them.
         h.closed = True
         if bool(getattr(self, "drop_read_cache", False)):
             _fadvise_dontneed_fd(h.fd)
@@ -180,6 +180,7 @@ class Checkpoint:
             os.close(h.fd)
         except OSError:
             pass
+        h.fd = -1
 
     def _pop_evictable_locked(self, target_len: int) -> list[_ShardHandle]:
         evicted: list[_ShardHandle] = []
