@@ -1223,8 +1223,9 @@ def generate(
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
     if (
         personal_reserve_tol_pct is not None and personal_sensitivity_dir is not None
-        and sensitivity_dir is not None and bpw is not None and alloc == "sensitivity"
-        and uniform_bits is None and _floor_dense_widths is None and _floor_expert_widths is None
+        and sensitivity_dir is not None and (bpw is not None or target_gb is not None or vram_gib is not None)
+        and alloc == "sensitivity" and uniform_bits is None
+        and _floor_dense_widths is None and _floor_expert_widths is None
     ):
         from fitq.budget.modes import generate_with_reserve_floor
         _kw = {k: v for k, v in locals().items() if k not in (
@@ -1233,7 +1234,7 @@ def generate(
             "_return_floor_widths", "generate_with_reserve_floor",
         )}
         return generate_with_reserve_floor(
-            generate_fn=generate, model_dir=model_dir, bpw=float(bpw),
+            generate_fn=generate, model_dir=model_dir, bpw=(float(bpw) if bpw is not None else None),
             sensitivity_dir=sensitivity_dir, personal_sensitivity_dir=personal_sensitivity_dir,
             personal_reserve_tol_pct=float(personal_reserve_tol_pct),
             personal_layer_weight=personal_layer_weight, error_cls=AutoMapError, base_kw=_kw,
@@ -1781,6 +1782,13 @@ def generate(
                 rn = 0.5 * (_unit_read(u, w, 1) / s_r1) + 0.5 * (_unit_read(u, w, 8) / s_r8)
                 return (1.0 - speed_weight) * qn + speed_weight * rn
 
+            if _floor_dense_widths:
+                for u in solve_units:
+                    fw = _floor_dense_widths.get(u.uid)
+                    if fw is not None and fw in w_bits:
+                        filt = tuple(w for w in allowed[u.uid] if float(w_bits[w]) >= float(w_bits[fw]) - 1e-9)
+                        if filt:
+                            allowed[u.uid] = filt
             pos, cur_bytes = _solve_exact_dp_with_polish(
                 solve_units, allowed, cost, target_solve_bytes, strict_cap=strict_cap
             )
@@ -2021,13 +2029,12 @@ def generate(
         **({"fitq_format": fmt} if is_20 else {}),
     }
     ret: dict[str, Any] = {"width_map": width_map, "summary": summary}
-    if _return_floor_widths and global_pe_res is not None:
-        ret["_floor_dense_widths"] = {
-            uid: allowed[uid][int(p_idx)] for uid, p_idx in global_pe_res["dense_pos"].items()
-        }
-        ret["_floor_expert_widths"] = {
-            uid: list(ws) for uid, ws in global_pe_res["expert_widths"].items()
-        }
+    if _return_floor_widths:
+        if global_pe_res is not None:
+            ret["_floor_dense_widths"] = {uid: allowed[uid][int(p_idx)] for uid, p_idx in global_pe_res["dense_pos"].items()}
+            ret["_floor_expert_widths"] = {uid: list(ws) for uid, ws in global_pe_res["expert_widths"].items()}
+        else:
+            ret["_floor_dense_widths"] = {u.uid: allowed[u.uid][int(pos[u.uid])] for u in solve_units if u.role != "lm_head" and u.uid in pos}
     return ret
 
 

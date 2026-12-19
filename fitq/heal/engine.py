@@ -87,6 +87,8 @@ class HealConfig:
     eval_bs: int | None = None
     run_controls: bool = False
     trust_remote_code: bool = False
+    guard_rows: int = 28
+    guard_max_regress_pct: float = 0.5
 
 
 @dataclass
@@ -110,6 +112,9 @@ class HealResult:
     trace: list[dict[str, Any]]
     patch_receipt: dict[str, Any] | None = None
     controls: dict[str, Any] | None = None
+    guard_b0_kl: float | None = None
+    guard_best_kl: float | None = None
+    guard_rejected: bool | None = None
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -1250,6 +1255,7 @@ def heal_checkpoint(
     in_place: bool = False,
     text_path: Path | str | None = None,
     val_path: Path | str | None = None,
+    guard_text_path: Path | str | None = None,
     teacher_cache_path: Path | str | None = None,
     work_dir: Path | str | None = None,
     gpus: list[str] | None = None,
@@ -1275,6 +1281,7 @@ def heal_checkpoint(
             in_place=in_place,
             text_path=text_path,
             val_path=val_path,
+            guard_text_path=guard_text_path,
             teacher_cache_path=teacher_cache_path,
             work_dir=work_p,
             gpus=list(gpus),
@@ -1306,6 +1313,8 @@ def heal_checkpoint(
             orig_p, tr_src, va_src, tcache_p,
             device=dev, train_rows=eff_cfg.train_rows, val_rows=eff_cfg.val_rows,
             seq_len=eff_cfg.seq_len, trust_remote_code=eff_cfg.trust_remote_code,
+            guard_src=Path(guard_text_path) if guard_text_path is not None else None,
+            guard_rows=eff_cfg.guard_rows,
         )
 
     vplan = plan_vram_config(
@@ -1351,6 +1360,8 @@ def heal_checkpoint(
         micro_bs=vplan["micro_bs"],
         eval_bs=vplan["eval_bs"],
         logit_chunk=vplan["logit_chunk"],
+        guard_val_cache=tcache.get("guard_val"),
+        guard_max_regress_pct=eff_cfg.guard_max_regress_pct,
     )
     healer.load_snapshot(best_snap, alpha=1.0)
     healed_scales = healer.export_all_scales_fp32()
@@ -1392,4 +1403,7 @@ def heal_checkpoint(
         trace=summary["trace"],
         patch_receipt=patch_rcpt,
         controls=controls,
+        guard_b0_kl=summary.get("guard_b0_kl"),
+        guard_best_kl=summary.get("guard_best_kl"),
+        guard_rejected=summary.get("guard_rejected"),
     )

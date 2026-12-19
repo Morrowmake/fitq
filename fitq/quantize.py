@@ -39,7 +39,9 @@ from fitq.budget.fisher_stage import (
     resolve_sensitivity_method as _resolve_sensitivity_method,
 )
 from fitq.budget.modes import (
+    DEFAULT_PERSONAL_RESERVE_TOL_PCT as _DEFAULT_PERSONAL_RESERVE_TOL_PCT,
     build_all_sensitivity_stages as _build_all_sensitivity_stages,
+    build_personal_blend_stage as _build_personal_blend_stage,
     hash_personal_data_source as _hash_personal_data_source,
 )
 from fitq.budget.preset_helpers import (
@@ -1060,6 +1062,19 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     )
     stages.extend(sens_stages)
 
+    # Joint 75/25 general+personal calibration blend for H_out and H_in (exact shared rows; MoE + Dense)
+    personal_text_dir = (
+        (Path(opts["personalize"]) if personal_is_prebuilt else (work_dir / "personal_calib"))
+        if opts.get("personalize") else None
+    )
+    hessian_text_dir = effective_text_dir
+    if personal_text_dir is not None and fitq_fmt == "2.0-dev":
+        hessian_text_dir = work_dir / "calib_personal_blend"
+        stages.append(_build_personal_blend_stage(
+            general_dir=effective_text_dir, personal_dir=personal_text_dir,
+            out_dir=hessian_text_dir, seed=seed_val,
+        ))
+
     # Stage 1: H_out statistics (skipped on --quality fast or when precomputed --hout is provided)
     hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
     hout_built_here = rounding_mode == "twosided" and a.hout is None
@@ -1084,13 +1099,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             n_apps=n_apps_i, segment=est_hout_seg,
         )
         hout_argv = _hout_cmd(
-            model_dir, effective_text_dir, hout_dir, stage_device, int(a.threads),
+            model_dir, hessian_text_dir, hout_dir, stage_device, int(a.threads),
             hout_row_chunk, hout_rows, opts["model_settings"], offload_argv,
             width_map=effective_width_map, segment=a.hout_segment,
         )
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         mg_hout = _build_hout_waves_plan(
-            work_dir=work_dir, hout_dir=hout_dir, model_dir=model_dir, effective_text_dir=effective_text_dir,
+            work_dir=work_dir, hout_dir=hout_dir, model_dir=model_dir, effective_text_dir=hessian_text_dir,
             gpus=gpus, stage_device=stage_device, threads=int(a.threads), hout_row_chunk=hout_row_chunk,
             hout_rows=hout_rows, n_est_rows=n_est_rows, n_apps=n_apps_i, seq_len=eff_seq_len,
             hidden_size=h_dim_i, hc_mult=hc_mult, is_looped=is_looped, model_settings=opts["model_settings"],
@@ -1118,7 +1133,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if calib_bs is not None:
         eff_calib_bs = min(eff_calib_bs, int(calib_bs))
     conv_argv = [
-        "--model", str(model_dir), "--text", str(effective_text_dir), "--bits", str(sizing["bits"]),
+        "--model", str(model_dir), "--text", str(hessian_text_dir), "--bits", str(sizing["bits"]),
         "--format", fitq_fmt, "--out", str(conv_out), "--work", str(conv_work),
         "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(eff_calib_bs),
         "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
@@ -1272,8 +1287,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if fitq_fmt != "2.0-dev":
             raise QuantizeError("--heal requires FITQ 2.0-dev format (container version 2 with FP32 s_row)")
         from fitq.heal.cli import build_heal_stage_argv
-        heal_text_dir = (Path(opts["personalize"]) if personal_is_prebuilt else (work_dir / "personal_calib")) if opts.get("personalize") else effective_text_dir
-        stages.append({"name": "heal", "module": "fitq.heal.cli", "argv": build_heal_stage_argv(model_dir, out_dir, gpus=gpus, device=stage_device, text_dir=heal_text_dir, work_dir=work_dir, trust_remote_code=bool(getattr(a, "trust_remote_code", False))), **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
+        heal_text_dir = personal_text_dir if personal_text_dir is not None else effective_text_dir
+        stages.append({"name": "heal", "module": "fitq.heal.cli", "argv": build_heal_stage_argv(model_dir, out_dir, gpus=gpus, device=stage_device, text_dir=heal_text_dir, guard_text_dir=(effective_text_dir if personal_text_dir is not None else None), rollback_out=(out_dir / "pre_personal_heal_rollback.safetensors" if personal_text_dir is not None else None), work_dir=work_dir, trust_remote_code=bool(getattr(a, "trust_remote_code", False))), **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
     if getattr(a, "eval", False):
         eval_argv = [str(model_dir), str(out_dir), "--out", str(out_dir / "eval_report.json"), *(["--gpus", "auto"] if len(gpus) > 1 else (["--device", stage_device] if stage_device != "auto" else [])), *(["--model-settings", opts["model_settings"]] if opts["model_settings"] else []), *(["--trust-remote-code"] if getattr(a, "trust_remote_code", False) else [])]
         stages.append({"name": "eval", "module": "fitq.eval", "argv": eval_argv, **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
@@ -1557,6 +1572,8 @@ def _run_plan_map_stage(
         )
         if pm_fmt != "1.0":
             am_kw["fmt"] = pm_fmt
+        if pm_fmt == "2.0-dev" and cfg.get("personal_sensitivity_dir") and cfg.get("personal_layer_weight") is None:
+            am_kw["personal_reserve_tol_pct"] = float(cfg.get("personal_reserve_tol_pct", _DEFAULT_PERSONAL_RESERVE_TOL_PCT))
         if is_sm:
             am_kw["smart_moe"] = True
         model_p = Path(cfg["model"])

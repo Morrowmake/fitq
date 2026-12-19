@@ -686,6 +686,67 @@ def compute_teacher_ref_activations_shard(
     }
 
 
+def load_guard_val_tokens(
+    orig_dir: Path,
+    guard_src: Path,
+    *,
+    guard_rows: int = 28,
+    seq_len: int = 2048,
+    trust_remote_code: bool = False,
+    seed: int = 42,
+) -> tuple[torch.Tensor, torch.Tensor, list[str]]:
+    """Load stratified general guard validation tokens from a prebuilt dir or raw JSONL/TXT."""
+    guard_p = Path(guard_src)
+    if text_ingest.is_prebuilt_calib_dir(guard_p):
+        all_ids, all_sm, doms, _dids = _load_prebuilt_dir_tensors(guard_p, seq_len=seq_len, base_rows_only=True)
+        valid_i = [i for i, c in enumerate(all_sm.sum(dim=1).tolist()) if int(c) > 0]
+        if not valid_i:
+            raise RuntimeError(f"Guard calibration dir {guard_p} has 0 rows with scored tokens.")
+        by_d: dict[str, list[int]] = {}
+        for i in valid_i:
+            by_d.setdefault(doms[i], []).append(i)
+        rng = random.Random(int(seed) + 109)
+        for d in by_d:
+            rng.shuffle(by_d[d])
+        sel: list[int] = []
+        ptrs = {d: 0 for d in sorted(by_d)}
+        keys = sorted(by_d)
+        while len(sel) < min(int(guard_rows), len(valid_i)):
+            prog = False
+            for d in keys:
+                if len(sel) >= int(guard_rows):
+                    break
+                if ptrs[d] < len(by_d[d]):
+                    sel.append(by_d[d][ptrs[d]])
+                    ptrs[d] += 1
+                    prog = True
+            if not prog:
+                break
+        idx_t = torch.tensor(sel, dtype=torch.long)
+        return all_ids.index_select(0, idx_t).contiguous(), all_sm.index_select(0, idx_t).contiguous(), [doms[i] for i in sel]
+
+    g_ids, _g_vm, g_sm, g_info = _load_eval_tokens(
+        [str(guard_p)], orig_dir, max_rows=int(guard_rows), seq_len=seq_len,
+        score_tokens="auto", trust_remote_code=trust_remote_code,
+    )
+    if int(g_sm.sum().item()) <= 0:
+        raise RuntimeError(f"Guard calibration source {guard_p} has 0 scored tokens.")
+    return g_ids, g_sm, list(g_info["row_categories"])
+
+
+def _align_seq_width(t_ids: torch.Tensor, t_sm: torch.Tensor, target_s: int) -> tuple[torch.Tensor, torch.Tensor]:
+    cur_s = int(t_ids.shape[1])
+    if cur_s == target_s:
+        return t_ids, t_sm
+    if cur_s > target_s:
+        return t_ids[:, :target_s].contiguous(), t_sm[:, : max(1, target_s - 1)].contiguous()
+    pad_n = target_s - cur_s
+    return (
+        F.pad(t_ids, (0, pad_n), value=0).contiguous(),
+        F.pad(t_sm, (0, pad_n), value=False).contiguous(),
+    )
+
+
 def assemble_teacher_cache(
     orig_dir: Path,
     tr_ids: torch.Tensor,
@@ -698,14 +759,19 @@ def assemble_teacher_cache(
     ple_emb: dict[int, torch.Tensor],
     *,
     meta_extra: dict[str, Any],
+    guard_ids: torch.Tensor | None = None,
+    guard_sm: torch.Tensor | None = None,
+    guard_cats: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Assemble standard train/val TeacherCache dictionary."""
+    """Assemble standard train/val (+ optional general guard_val) TeacherCache dictionary."""
     n_tr = int(tr_ids.shape[0])
     n_va = int(va_ids.shape[0])
+    n_gu = int(guard_ids.shape[0]) if guard_ids is not None else 0
     tr_tok_n = int(tr_sm.sum().item())
     va_tok_n = int(va_sm.sum().item())
-    if int(ref_all.shape[0]) != tr_tok_n + va_tok_n:
-        raise RuntimeError(f"TeacherCache token count mismatch: {ref_all.shape[0]} != {tr_tok_n + va_tok_n}")
+    gu_tok_n = int(guard_sm.sum().item()) if guard_sm is not None else 0
+    if int(ref_all.shape[0]) != tr_tok_n + va_tok_n + gu_tok_n:
+        raise RuntimeError(f"TeacherCache token count mismatch: {ref_all.shape[0]} != {tr_tok_n + va_tok_n + gu_tok_n}")
 
     def _row_offs(sm: torch.Tensor) -> list[int]:
         offs = [0]
@@ -713,7 +779,7 @@ def assemble_teacher_cache(
             offs.append(offs[-1] + int(c))
         return offs
 
-    return {
+    out_cache: dict[str, Any] = {
         "train": {
             "ids": tr_ids,
             "score_mask": tr_sm,
@@ -727,20 +793,32 @@ def assemble_teacher_cache(
             "score_mask": va_sm,
             "row_cats": list(va_cats),
             "row_tok_offs": _row_offs(va_sm),
-            "ref_final_act": ref_all[tr_tok_n:].contiguous(),
-            "ple_emb": {pl: t[n_tr:].contiguous() for pl, t in ple_emb.items()},
+            "ref_final_act": ref_all[tr_tok_n : tr_tok_n + va_tok_n].contiguous(),
+            "ple_emb": {pl: t[n_tr : n_tr + n_va].contiguous() for pl, t in ple_emb.items()},
         },
         "meta": {
             "orig_dir": str(orig_dir),
             "orig_fp": _path_content_fingerprint(orig_dir),
             "train_rows": n_tr,
             "val_rows": n_va,
+            "guard_val_rows": n_gu,
             "train_scored_tokens": tr_tok_n,
             "val_scored_tokens": va_tok_n,
+            "guard_val_scored_tokens": gu_tok_n,
             "mask_semantics": _TEACHER_CACHE_MASK_SEMANTICS,
             **meta_extra,
         },
     }
+    if guard_ids is not None and guard_sm is not None and n_gu > 0:
+        out_cache["guard_val"] = {
+            "ids": guard_ids,
+            "score_mask": guard_sm,
+            "row_cats": list(guard_cats or ["general"] * n_gu),
+            "row_tok_offs": _row_offs(guard_sm),
+            "ref_final_act": ref_all[tr_tok_n + va_tok_n :].contiguous(),
+            "ple_emb": {pl: t[n_tr + n_va :].contiguous() for pl, t in ple_emb.items()},
+        }
+    return out_cache
 
 
 def teacher_cache_is_current(
@@ -781,12 +859,18 @@ def build_teacher_cache(
     eval_bs: int = 4,
     trust_remote_code: bool = False,
     seed: int = 42,
+    guard_src: Path | None = None,
+    guard_rows: int = 28,
 ) -> dict[str, Any]:
     """Build or reuse a streaming BF16 TeacherCache on 1 GPU (invalidating on any model/text/mask/size drift)."""
     want_fp = teacher_cache_fingerprint(
         orig_dir, train_src, val_src,
         train_rows=train_rows, val_rows=val_rows, seq_len=seq_len, seed=seed,
     )
+    if guard_src is not None:
+        want_fp = hashlib.sha256(
+            f"{want_fp}|guard={_path_content_fingerprint(Path(guard_src))}|gr={int(guard_rows)}".encode("utf-8")
+        ).hexdigest()
     if cache_path is not None and cache_path.is_file():
         if teacher_cache_is_current(cache_path, expected_fingerprint=want_fp):
             print(f"[TeacherCache] Reusing verified cache: {cache_path}", flush=True)
@@ -801,15 +885,29 @@ def build_teacher_cache(
         train_rows=train_rows, val_rows=val_rows, seq_len=seq_len,
         trust_remote_code=trust_remote_code, seed=seed,
     )
-    all_ids = torch.cat([tr_ids, va_ids], dim=0).contiguous()
-    all_sm = torch.cat([tr_sm, va_sm], dim=0).contiguous()
+    gu_ids = gu_sm = gu_cats = None
+    if guard_src is not None:
+        gu_ids, gu_sm, gu_cats = load_guard_val_tokens(
+            orig_dir, Path(guard_src), guard_rows=guard_rows, seq_len=seq_len,
+            trust_remote_code=trust_remote_code, seed=seed,
+        )
+        max_s = max(int(tr_ids.shape[1]), int(va_ids.shape[1]), int(gu_ids.shape[1]))
+        tr_ids, tr_sm = _align_seq_width(tr_ids, tr_sm, max_s)
+        va_ids, va_sm = _align_seq_width(va_ids, va_sm, max_s)
+        gu_ids, gu_sm = _align_seq_width(gu_ids, gu_sm, max_s)
+        all_ids = torch.cat([tr_ids, va_ids, gu_ids], dim=0).contiguous()
+        all_sm = torch.cat([tr_sm, va_sm, gu_sm], dim=0).contiguous()
+    else:
+        all_ids = torch.cat([tr_ids, va_ids], dim=0).contiguous()
+        all_sm = torch.cat([tr_sm, va_sm], dim=0).contiguous()
     ref_all, ple_emb, st = compute_teacher_ref_activations_shard(
         orig_dir, all_ids, all_sm, device=device, eval_bs=eval_bs, rank_label="1-gpu",
     )
     st_meta = dict(st)
     st_meta["fingerprint"] = want_fp
     cache_obj = assemble_teacher_cache(
-        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb, meta_extra=st_meta,
+        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb,
+        meta_extra=st_meta, guard_ids=gu_ids, guard_sm=gu_sm, guard_cats=gu_cats,
     )
     if cache_path is not None:
         cache_path.parent.mkdir(parents=True, exist_ok=True)

@@ -142,6 +142,9 @@ def _dp_worker_main(
                     ref_all,
                     ple_all,
                     meta_extra=meta_st,
+                    guard_ids=inp.get("gu_ids"),
+                    guard_sm=inp.get("gu_sm"),
+                    guard_cats=inp.get("gu_cats"),
                 )
                 tmp_tc = tcache_p.with_name(f"{tcache_p.name}.{os.getpid()}.tmp")
                 torch.save(tcache_obj, tmp_tc)
@@ -279,6 +282,38 @@ def _dp_worker_main(
                 )
             barrier.wait()
 
+        guard_val_cache = tcache.get("guard_val")
+        guard_val_eval_fn = None
+        if guard_val_cache is not None:
+            n_gval = int(guard_val_cache["ids"].shape[0])
+            gr0, gr1 = _row_ranges(n_gval, world_size)[rank]
+            my_gval_rows = list(range(gr0, gr1))
+
+            def _sharded_guard_val_eval() -> dict[str, Any]:
+                tag = val_counter[0]
+                val_counter[0] += 1
+                local_ev = healer.eval_val(
+                    guard_val_cache,
+                    row_indices=my_gval_rows,
+                    eval_bs=vplan["eval_bs"],
+                    logit_chunk=vplan["logit_chunk"],
+                )
+                vp = work_p / f"gval_{run_id}_{tag}_r{rank}.json"
+                vp.write_text(json.dumps(local_ev), encoding="utf-8")
+                barrier.wait()
+                shards = [
+                    json.loads((work_p / f"gval_{run_id}_{tag}_r{k}.json").read_text(encoding="utf-8"))
+                    for k in range(world_size)
+                ]
+                barrier.wait()
+                try:
+                    vp.unlink()
+                except OSError:
+                    pass
+                return aggregate_val_shards(shards)
+
+            guard_val_eval_fn = _sharded_guard_val_eval
+
         summary, best_snap = train_srow_healing(
             healer,
             tcache["train"],
@@ -292,6 +327,9 @@ def _dp_worker_main(
             world_size=world_size,
             grad_sync_fn=_cpu_staged_grad_sync,
             val_eval_fn=_sharded_val_eval,
+            guard_val_cache=guard_val_cache,
+            guard_val_eval_fn=guard_val_eval_fn,
+            guard_max_regress_pct=cfg.guard_max_regress_pct,
         )
 
         # Verify bit-exact parameter sync across all ranks!
@@ -358,6 +396,7 @@ def heal_checkpoint_multi_gpu(
     in_place: bool,
     text_path: Path | str | None,
     val_path: Path | str | None,
+    guard_text_path: Path | str | None = None,
     teacher_cache_path: Path | str | None,
     work_dir: Path,
     gpus: list[str],
@@ -369,7 +408,14 @@ def heal_checkpoint_multi_gpu(
 
     from fitq.heal.engine import HealResult, load_train_val_tokens, prepare_train_val_splits
     from fitq.heal.patcher import patch_fitq2_srow
-    from fitq.heal.teacher import teacher_cache_fingerprint, teacher_cache_is_current
+    from fitq.heal.teacher import (
+        _align_seq_width,
+        _path_content_fingerprint,
+        load_guard_val_tokens,
+        teacher_cache_fingerprint,
+        teacher_cache_is_current,
+    )
+    import hashlib
 
     t_total0 = time.time()
     world_size = len(gpus)
@@ -396,6 +442,10 @@ def heal_checkpoint_multi_gpu(
             orig_dir, tr_src, va_src,
             train_rows=cfg.train_rows, val_rows=cfg.val_rows, seq_len=cfg.seq_len, seed=42,
         )
+        if guard_text_path is not None:
+            want_fp = hashlib.sha256(
+                f"{want_fp}|guard={_path_content_fingerprint(Path(guard_text_path))}|gr={int(cfg.guard_rows)}".encode("utf-8")
+            ).hexdigest()
         if not teacher_cache_is_current(tcache_p, expected_fingerprint=want_fp, expected_orig_dir=orig_dir):
             if tcache_p.is_file():
                 print(f"[TeacherCache] Invalidating stale/mismatched cache: {tcache_p}", flush=True)
@@ -409,6 +459,24 @@ def heal_checkpoint_multi_gpu(
                 seq_len=cfg.seq_len,
                 trust_remote_code=cfg.trust_remote_code,
             )
+            gu_ids = gu_sm = gu_cats = None
+            if guard_text_path is not None:
+                gu_ids, gu_sm, gu_cats = load_guard_val_tokens(
+                    orig_dir,
+                    Path(guard_text_path),
+                    guard_rows=cfg.guard_rows,
+                    seq_len=cfg.seq_len,
+                    trust_remote_code=cfg.trust_remote_code,
+                )
+                max_s = max(int(tr_ids.shape[1]), int(va_ids.shape[1]), int(gu_ids.shape[1]))
+                tr_ids, tr_sm = _align_seq_width(tr_ids, tr_sm, max_s)
+                va_ids, va_sm = _align_seq_width(va_ids, va_sm, max_s)
+                gu_ids, gu_sm = _align_seq_width(gu_ids, gu_sm, max_s)
+                all_ids = torch.cat([tr_ids, va_ids, gu_ids], dim=0).contiguous()
+                all_sm = torch.cat([tr_sm, va_sm, gu_sm], dim=0).contiguous()
+            else:
+                all_ids = torch.cat([tr_ids, va_ids], dim=0).contiguous()
+                all_sm = torch.cat([tr_sm, va_sm], dim=0).contiguous()
             tcache_inputs_p = work_dir / f"tcache_inputs_{run_id}.pt"
             torch.save(
                 {
@@ -419,8 +487,11 @@ def heal_checkpoint_multi_gpu(
                     "va_ids": va_ids,
                     "va_sm": va_sm,
                     "va_cats": va_cats,
-                    "all_ids": torch.cat([tr_ids, va_ids], dim=0).contiguous(),
-                    "all_sm": torch.cat([tr_sm, va_sm], dim=0).contiguous(),
+                    "gu_ids": gu_ids,
+                    "gu_sm": gu_sm,
+                    "gu_cats": gu_cats,
+                    "all_ids": all_ids,
+                    "all_sm": all_sm,
                 },
                 tcache_inputs_p,
             )
@@ -518,4 +589,7 @@ def heal_checkpoint_multi_gpu(
         trace=summary["trace"],
         patch_receipt=patch_rcpt,
         controls=controls,
+        guard_b0_kl=summary.get("guard_b0_kl"),
+        guard_best_kl=summary.get("guard_best_kl"),
+        guard_rejected=summary.get("guard_rejected"),
     )

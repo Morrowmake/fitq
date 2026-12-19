@@ -37,6 +37,8 @@ BLENDED_EB_K0: float = DEFAULT_EB_K0
 DEFAULT_PERSONAL_LAYER_WEIGHT: float = 0.85
 DEFAULT_PERSONAL_WEIGHT: float = DEFAULT_PERSONAL_LAYER_WEIGHT
 DEFAULT_PERSONAL_EXPERT_BETA: float = 0.25
+DEFAULT_PERSONAL_RESERVE_TOL_PCT: float = 15.0
+DEFAULT_PERSONAL_HESSIAN_BLEND_FRAC: float = 0.25
 DEFAULT_PERSONAL_MIN_FULL_ROWS: int = 32
 DEFAULT_PERSONAL_PRIOR_ROWS: float = 8.0
 DEFAULT_PERSONAL_MIN_FULL_TOKENS: int = 32768
@@ -289,11 +291,11 @@ def generate_with_reserve_floor(
     *,
     generate_fn: Any,
     model_dir: Path,
-    bpw: float,
+    bpw: float | None,
     sensitivity_dir: Path | str,
     personal_sensitivity_dir: Path | str,
-    personal_reserve_tol_pct: float,
-    personal_layer_weight: float | None,
+    personal_reserve_tol_pct: float = DEFAULT_PERSONAL_RESERVE_TOL_PCT,
+    personal_layer_weight: float | None = None,
     base_kw: dict[str, Any],
     error_cls: type[Exception] = ValueError,
 ) -> dict[str, Any]:
@@ -305,22 +307,25 @@ def generate_with_reserve_floor(
     rel = float(rel_meta["reliability"])
     eff_tol = tol_req * rel
 
-    gen_full = generate_fn(model_dir, bpw=float(bpw), **base_kw)
-    if eff_tol <= 1e-6 or not gen_full["summary"].get("is_moe", False):
-        gen_full["summary"]["reserve_floor_bpw"] = round(float(bpw), 4)
+    clean_kw = {k: v for k, v in base_kw.items() if k not in ("personal_sensitivity_dir", "personal_layer_weight", "bpw")}
+    gen_full = generate_fn(model_dir, **({**clean_kw, "bpw": float(bpw)} if bpw is not None else clean_kw))
+    eff_bpw = float(bpw) if bpw is not None else float(gen_full["summary"]["target_bpw"])
+    if eff_tol <= 1e-6:
+        gen_full["summary"]["reserve_floor_bpw"] = round(eff_bpw, 4)
         gen_full["summary"]["reserve_bpw"] = 0.0
         gen_full["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
         gen_full["summary"]["reserve_reliability"] = round(rel, 6)
         return gen_full
 
+    bisect_kw = {k: v for k, v in clean_kw.items() if k not in ("vram_gib", "vram_per_card", "target_gb", "bits")}
     d0 = float(gen_full["summary"]["predicted_damage_proxy"])
     d_lim = d0 * (1.0 + eff_tol / 100.0)
-    lo_b = max(1.0, float(bpw) - 0.50)
-    hi_b = float(bpw)
+    lo_b = max(1.0, eff_bpw - 0.50)
+    hi_b = eff_bpw
     best_floor_res: dict[str, Any] | None = None
     for _ in range(7):
         mid_b = 0.5 * (lo_b + hi_b)
-        cand = generate_fn(model_dir, bpw=mid_b, _return_floor_widths=True, **base_kw)
+        cand = generate_fn(model_dir, bpw=mid_b, _return_floor_widths=True, **bisect_kw)
         dm = float(cand["summary"]["predicted_damage_proxy"])
         if dm <= d_lim:
             hi_b = mid_b
@@ -328,24 +333,24 @@ def generate_with_reserve_floor(
         else:
             lo_b = mid_b
 
-    if best_floor_res is None or hi_b >= float(bpw) - 1e-4:
-        gen_full["summary"]["reserve_floor_bpw"] = round(float(bpw), 4)
+    if best_floor_res is None or hi_b >= eff_bpw - 1e-4:
+        gen_full["summary"]["reserve_floor_bpw"] = round(eff_bpw, 4)
         gen_full["summary"]["reserve_bpw"] = 0.0
         gen_full["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
         gen_full["summary"]["reserve_reliability"] = round(rel, 6)
         return gen_full
 
+    final_kw = {**clean_kw, **({"bpw": float(bpw)} if bpw is not None else {})}
     pers_res = generate_fn(
         model_dir,
-        bpw=float(bpw),
         personal_sensitivity_dir=personal_sensitivity_dir,
         personal_layer_weight=1.0 if personal_layer_weight is None else float(personal_layer_weight),
         _floor_dense_widths=best_floor_res.get("_floor_dense_widths"),
         _floor_expert_widths=best_floor_res.get("_floor_expert_widths"),
-        **base_kw,
+        **final_kw,
     )
     pers_res["summary"]["reserve_floor_bpw"] = round(float(hi_b), 4)
-    pers_res["summary"]["reserve_bpw"] = round(float(bpw) - float(hi_b), 4)
+    pers_res["summary"]["reserve_bpw"] = round(eff_bpw - float(hi_b), 4)
     pers_res["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
     pers_res["summary"]["reserve_reliability"] = round(rel, 6)
     return pers_res
@@ -672,6 +677,28 @@ def hash_personal_data_source(
 
 
 validate_personal_data_path = hash_personal_data_source
+
+
+def build_personal_blend_stage(
+    *,
+    general_dir: Path,
+    personal_dir: Path,
+    out_dir: Path,
+    blend_frac: float = DEFAULT_PERSONAL_HESSIAN_BLEND_FRAC,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Build the fast CPU joint calibration blend stage for personalised H_in / H_out."""
+    return {
+        "name": "blend_personal_calib",
+        "module": "fitq.text.personal_blend",
+        "argv": [
+            "--general", str(general_dir),
+            "--personal", str(personal_dir),
+            "--out", str(out_dir),
+            "--blend-frac", f"{float(blend_frac):g}",
+            "--seed", str(int(seed)),
+        ],
+    }
 
 
 def build_personal_calibration_stages(

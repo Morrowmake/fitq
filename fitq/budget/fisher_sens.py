@@ -743,6 +743,7 @@ def _finalize_fisher_document(
     eb_k0: float,
     kl_mask_summary: dict[str, Any] | None,
     domain_weights: dict[str, float] | None = None,
+    distinct_sessions: int | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
     ref_w = ref_width_for_spec(ref_spec)
@@ -914,6 +915,7 @@ def _finalize_fisher_document(
         "n_experts": int(n_experts),
         "domains": list(domains),
         "domain_scored_tokens": dom_toks_map,
+        **({"distinct_sessions": int(distinct_sessions)} if distinct_sessions is not None and int(distinct_sessions) > 0 else {}),
         **({"domain_weights": dict(domain_weights)} if domain_weights is not None else {}),
         **({"kl_mask": kl_mask_summary} if kl_mask_summary is not None else {}),
         "units": units_out,
@@ -1006,6 +1008,18 @@ def run_fisher_sensitivity(
     dom_to_idx = {d: i for i, d in enumerate(domains)}
     kl_summary = summarize_kl_mask(km_all, domains_all, S, source=str(km_src))
     manifest_domain_weights: dict[str, float] | None = None
+    manifest_distinct_sessions: int | None = None
+    man_p = text_path / "manifest.json"
+    if man_p.is_file():
+        try:
+            _m_doc = json.loads(man_p.read_text(encoding="utf-8"))
+            for _sk in ("distinct_sessions", "base_distinct_sessions"):
+                _sv = _m_doc.get(_sk)
+                if isinstance(_sv, (int, float)) and not isinstance(_sv, bool) and int(_sv) > 0:
+                    manifest_distinct_sessions = int(_sv)
+                    break
+        except (OSError, json.JSONDecodeError):
+            pass
     if str(domain_weighting).strip().lower() == "auto":
         from fitq.text.kl_mask import load_manifest_domain_weights
 
@@ -1484,6 +1498,7 @@ def run_fisher_sensitivity(
             "n_layers": int(n_layers),
             "n_experts": int(n_experts),
             "domains": domains,
+            **({"distinct_sessions": int(manifest_distinct_sessions)} if manifest_distinct_sessions else {}),
             **({"domain_weights": manifest_domain_weights} if manifest_domain_weights is not None else {}),
             "row_domains": row_domains,
             "row_global_ids": my_pos,
@@ -1542,6 +1557,7 @@ def run_fisher_sensitivity(
         eb_k0=eb_k0,
         kl_mask_summary=kl_summary,
         domain_weights=manifest_domain_weights,
+        distinct_sessions=manifest_distinct_sessions,
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -1698,6 +1714,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         eb_k0=float(ref["eb_k0"] if ref.get("eb_k0") is not None else DEFAULT_EB_K0),
         kl_mask_summary=ref.get("kl_mask"),
         domain_weights=ref.get("domain_weights"),
+        distinct_sessions=(int(ref["distinct_sessions"]) if ref.get("distinct_sessions") else None),
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)

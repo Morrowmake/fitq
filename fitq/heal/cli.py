@@ -21,6 +21,8 @@ def build_heal_stage_argv(
     gpus: list[str] | None = None,
     device: str = "auto",
     text_dir: Path | str | None = None,
+    guard_text_dir: Path | str | None = None,
+    rollback_out: Path | str | None = None,
     work_dir: Path | str | None = None,
     trust_remote_code: bool = False,
 ) -> list[str]:
@@ -32,6 +34,10 @@ def build_heal_stage_argv(
         argv += ["--device", str(device)]
     if text_dir is not None:
         argv += ["--text", str(text_dir)]
+    if guard_text_dir is not None:
+        argv += ["--guard-text", str(guard_text_dir)]
+    if rollback_out is not None:
+        argv += ["--rollback-out", str(rollback_out)]
     if work_dir is not None:
         argv += ["--work", str(Path(work_dir) / "heal_work")]
     if trust_remote_code:
@@ -62,7 +68,11 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--loss", default="fwd_kl", choices=("fwd_kl", "mix70"), help="Distillation loss (default: fwd_kl)")
     p.add_argument("--calib", dest="text", default=None, help="Calibration text (.jsonl/.jsonl.gz/.txt or packed dir; default: bundled 7-domain pack)")
     p.add_argument("--text", dest="text", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    p.add_argument("--personalize", default=None, metavar="PATH", help="Personal sessions (.jsonl/.jsonl.gz or packed dir); automatically enables general guard validation and reversible rollback sidecar")
     p.add_argument("--val-text", default=None, help="Optional explicit held-out validation text (.jsonl/.jsonl.gz)")
+    p.add_argument("--guard-calib", "--guard-text", dest="guard_text", default=None, help="Optional general safety-gate validation set (.jsonl/.jsonl.gz or packed dir)")
+    p.add_argument("--guard-rows", type=int, default=28, help="Validation rows sampled from --guard-calib (default: 28)")
+    p.add_argument("--guard-max-regress-pct", type=float, default=0.5, help="Max allowed general guard KL regression %% before rejecting a heal step (default: 0.5)")
     p.add_argument("--train-rows", type=int, default=256, help="Training rows sampled from --calib (default: 256)")
     p.add_argument("--val-rows", type=int, default=42, help="Validation rows held out for best-step & alpha selection (default: 42)")
     p.add_argument("--seq-len", type=int, default=2048, help="Sequence length for teacher cache & healing (default: 2048)")
@@ -134,6 +144,19 @@ def main(argv: list[str] | None = None) -> int:
     if a.out is None and not a.in_place and not a.dry_run:
         a.out = str(Path(a.quant).with_name(Path(a.quant).name + "-healed"))
 
+    if a.personalize:
+        if a.text is not None:
+            print("fitq heal: pass either --personalize or --calib/--text, not both", file=sys.stderr)
+            return 2
+        a.text = a.personalize
+        if a.guard_text is None:
+            from fitq.text import ingest as text_ingest
+            if text_ingest.DEFAULT_CALIB_PATH.is_file():
+                a.guard_text = str(text_ingest.DEFAULT_CALIB_PATH)
+        if a.rollback_out is None and not a.dry_run:
+            target_base = Path(a.out) if a.out is not None else Path(a.quant)
+            a.rollback_out = str(target_base / "pre_personal_heal_rollback.safetensors")
+
     if a.trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
 
@@ -160,6 +183,8 @@ def main(argv: list[str] | None = None) -> int:
         eval_bs=a.eval_bs,
         run_controls=bool(a.controls),
         trust_remote_code=bool(a.trust_remote_code),
+        guard_rows=int(a.guard_rows),
+        guard_max_regress_pct=float(a.guard_max_regress_pct),
     )
 
     if a.dry_run:
@@ -197,6 +222,7 @@ def main(argv: list[str] | None = None) -> int:
             in_place=bool(a.in_place),
             text_path=a.text,
             val_path=a.val_text,
+            guard_text_path=a.guard_text,
             teacher_cache_path=a.teacher_cache,
             work_dir=a.work,
             gpus=gpus if len(gpus) > 1 else None,
