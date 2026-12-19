@@ -223,13 +223,13 @@ def test_cli_personalize_help_and_strict_validation(tmp_path: Path):
     assert "alloc_mode" not in p_def
     assert p_def.get("max_expert_codes_per_layer") in (None, 3)
 
-    # --personalize defaults to 1-knob Unified Convex (gamma=0.85, K=3 on MoE, zero safe-floor hacks)
+    # --personalize defaults to 1-knob Unified Convex + neighbouring-width safe floor (gamma=0.85, K=3 on MoE)
     p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     assert p_auto["max_expert_codes_per_layer"] == 3
-    assert not p_auto.get("expert_safe_floor", False)
+    assert p_auto.get("expert_safe_floor", False) is True
     assert p_auto["personalize_sha256"] and len(p_auto["personalize_sha256"]) == 64
 
     # Same default works on fitq plan
@@ -237,7 +237,7 @@ def test_cli_personalize_help_and_strict_validation(tmp_path: Path):
         fq_plan.parser().parse_args([str(m), "--bpw", "3.2", "--personalize", str(pdata)])
     ))
     assert plan_auto["summary"]["max_expert_codes_per_layer"] == 3
-    assert not plan_auto["summary"].get("expert_safe_floor", False)
+    assert plan_auto["summary"].get("expert_safe_floor", False) is True
 
     # --personalize works cleanly with explicit --max-expert-codes 1, 2, 3, and 0
     for mec_s in ("1", "2", "3", "0"):
@@ -246,7 +246,7 @@ def test_cli_personalize_help_and_strict_validation(tmp_path: Path):
             "--calib", str(cdir), "--device", "cpu", "--dry-run",
         ]))
         assert p_ov["max_expert_codes_per_layer"] == int(mec_s)
-        assert not bool(p_ov.get("expert_safe_floor", False))
+        assert bool(p_ov.get("expert_safe_floor", False)) is (int(mec_s) in (2, 3))
         assert p_ov["personalize_sha256"] and len(p_ov["personalize_sha256"]) == 64
         assert any(s["name"] == "sensitivity_personal" for s in p_ov["stages"])
 
@@ -334,7 +334,7 @@ def test_plan_signature_tracks_max_expert_codes_personalize_hash_and_multigpu_sh
     assert [sh["shard"] for sh in mg_ps["shards"]] == ["0/2", "1/2"]
     assert st_map["plan_map"]["config"]["personal_sensitivity_dir"].endswith("sensitivity_personal")
     assert st_map["plan_map"]["config"]["max_expert_codes_per_layer"] == 3
-    assert not st_map["plan_map"]["config"].get("expert_safe_floor", False)
+    assert st_map["plan_map"]["config"].get("expert_safe_floor", False) is True
 
     # Prebuilt personalize dir skips ingest_personal while keeping sensitivity_personal
     p_pre = fq_quantize.build_plan(fq_quantize.parser().parse_args([
@@ -480,7 +480,7 @@ def test_personalize_safe_floor_and_personal_hot_expert_allocation(tmp_path: Pat
     s_p = res_pers["summary"]
     assert "alloc_mode" not in s_p
     assert s_p["max_expert_codes_per_layer"] == 3
-    assert not s_p.get("expert_safe_floor", False)
+    assert s_p.get("expert_safe_floor", False) is True
     assert s_p["expert_codes_per_layer_max"] <= 3
     assert s_p["personal_weight"] == pytest.approx(0.85)
 
@@ -491,7 +491,7 @@ def test_personalize_safe_floor_and_personal_hot_expert_allocation(tmp_path: Pat
         max_expert_codes_per_layer=2,
     )
     assert res_pers2["summary"]["max_expert_codes_per_layer"] == 2
-    assert not res_pers2["summary"].get("expert_safe_floor", False)
+    assert res_pers2["summary"].get("expert_safe_floor", False) is True
     assert res_pers2["summary"]["expert_codes_per_layer_max"] <= 2
 
     # Check EVERY MoE layer respects K=3 and the (1-gamma)=0.15 general term prevents collapse of cold experts!
@@ -972,7 +972,7 @@ def test_personalize_unified_convex_moe_and_gamma0_parity(tmp_path: Path):
     sp_sum = res_p["summary"]
     assert "cross_layer_safe_floor" not in sp_sum
     assert sp_sum["personal_weight"] == pytest.approx(0.85)
-    assert not sp_sum.get("expert_safe_floor", False)
+    assert sp_sum.get("expert_safe_floor", False) is True
     assert sp_sum["max_expert_codes_per_layer"] == 3
     assert sp_sum["expert_codes_per_layer_max"] <= 3
 

@@ -203,7 +203,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
 
-    # Default on 2.0-dev: 1-bwd Fisher (128x4), 2-sided H_out, starts=1, 1x beams
+    # Default on 2.0-dev pure dense: structural fast allocation (0 s sens), 2-sided H_out, starts=1, 1x beams
     p_bal = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
@@ -213,17 +213,15 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert "preset" not in p_bal
     assert p_bal["starts"] == 1
     assert p_bal["effort"] is None
+    assert p_bal["sensitivity_method"] == "fast"
     st_bal = {s["name"]: s for s in p_bal["stages"]}
-    assert st_bal["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-    assert st_bal["sensitivity"]["argv"][st_bal["sensitivity"]["argv"].index("--max-rows") + 1] == "128"
-    assert st_bal["sensitivity"]["argv"][st_bal["sensitivity"]["argv"].index("--probes") + 1] == "4"
-    assert "plan_map" in st_bal and "hout" in st_bal and "convert" in st_bal and "verify" in st_bal
+    assert "sensitivity" not in st_bal and "plan_map" not in st_bal and "hout" in st_bal and "convert" in st_bal and "verify" in st_bal
     assert "--effort" not in st_bal["convert"]["argv"]
     assert "--shard-gb" not in st_bal["convert"]["argv"]  # small model <= 8 GiB -> single file
 
-    # --fast-conversion (Option A): keeps 1-bwd Fisher (128x4) + 2-sided H_out, enables --effort fast (KNEE_SAFE_KEEP), starts=1!
+    # Explicit --sensitivity-method fisher on dense + --fast-conversion keeps 1-bwd Fisher (128x4) + 2-sided H_out, enables --effort fast, starts=1!
     p_fast = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--fast-conversion", "--eval", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--fast-conversion", "--eval", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_fast["fast_conversion"] is True
     assert p_fast["starts"] == 1
@@ -275,7 +273,7 @@ def test_max_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
 
     # --max-codes wired cleanly into plan, quantize, plan_map, and automap.generate
     p_mc = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_mc["max_codes"] == 3
     pm_cfg = next(s for s in p_mc["stages"] if s["name"] == "plan_map")["config"]
@@ -461,7 +459,7 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
 
     # 1. --head, --mtp-code (with --mtp keep), and --seed forward cleanly to sensitivity + convert
     a = fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
+        str(mdir), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--calib", str(cdir),
         "--head", "fq6", "--mtp", "keep", "--mtp-code", "fq5", "--seed", "42",
         "--device", "cpu", "--dry-run",
     ])

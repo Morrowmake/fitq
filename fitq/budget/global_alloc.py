@@ -1024,7 +1024,7 @@ def solve_global_per_expert(
     if layer_cap > 0 and unit_cap is not None and unit_cap < layer_cap:
         layer_cap = unit_cap
     if expert_safe_floor:
-        layer_cap = 3 if (max_expert_codes_per_layer is not None and int(max_expert_codes_per_layer) == 3) else 2
+        layer_cap = 3 if layer_cap == 3 else 2
     w_bits, w_mse, _ = _width_tables_for_fmt(fmt, width_bits=width_bits, width_mse=width_mse)
     if cand_widths is None:
         if is_20:

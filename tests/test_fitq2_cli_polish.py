@@ -466,13 +466,13 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
     pdata = tmp_path / "personal.jsonl"
     pdata.write_text('{"text": "user coding session logs"}\n', encoding="utf-8")
 
-    # 1. --personalize standalone uses Unified Convex blend (max_expert_codes=3, no artificial floor)
+    # 1. --personalize standalone uses Unified Convex blend + neighbouring-width safe floor (max_expert_codes=3)
     p_auto = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata),
         "--calib", str(raw_jsonl), "--device", "cpu", "--dry-run",
     ]))
     assert p_auto["max_expert_codes_per_layer"] == 3
-    assert not p_auto.get("expert_safe_floor")
+    assert p_auto.get("expert_safe_floor") is True
     assert p_auto["personalize_sha256"] and len(p_auto["personalize_sha256"]) == 64
     assert any(s["name"] == "sensitivity_personal" for s in p_auto["stages"])
 
@@ -485,13 +485,13 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
     assert not p_mec1.get("expert_safe_floor")
     assert any(s["name"] == "sensitivity_personal" for s in p_mec1["stages"])
 
-    # 3. --personalize + --max-expert-codes 3 keeps Unified Convex blend with --fast-conversion and --heal
+    # 3. --personalize + --max-expert-codes 3 keeps Unified Convex + neighbouring-width cap with --fast-conversion and --heal
     p_mec3 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(m), str(out), "--bpw", "3.2", "--personalize", str(pdata), "--max-expert-codes", "3",
         "--calib", str(cdir), "--fast-conversion", "--heal", "--device", "cpu", "--dry-run",
     ]))
     assert p_mec3["max_expert_codes_per_layer"] == 3
-    assert not p_mec3.get("expert_safe_floor")
+    assert p_mec3.get("expert_safe_floor") is True
     assert p_mec3["fast_conversion"] is True
     snames_3 = [s["name"] for s in p_mec3["stages"]]
     assert "sensitivity_personal" in snames_3 and "heal" in snames_3
@@ -538,14 +538,7 @@ def test_default_calib_domain_weights_for_v5_v4_v3() -> None:
     )
 
     v5_cats = {"agentic", "code", "stem", "structured", "chat", "raw_anchor"}
-    expected_v5 = {
-        "agentic": 0.22,
-        "code": 0.22,
-        "chat": 0.20,
-        "stem": 0.15,
-        "structured": 0.14,
-        "raw_anchor": 0.07,
-    }
+    expected_v5 = {k: 1.0 / 6.0 for k in ("agentic", "code", "chat", "stem", "structured", "raw_anchor")}
     assert DEFAULT_V5_CALIB_DOMAIN_WEIGHTS == expected_v5
     assert math.isclose(sum(expected_v5.values()), 1.0, rel_tol=0.0, abs_tol=1e-12)
     assert default_calib_domain_weights_for(v5_cats, exact=True) == expected_v5

@@ -887,15 +887,28 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "sensitivity (pass --sensitivity-method legacy or fisher to override)",
             file=sys.stderr, flush=True,
         )
+    uses_dense_structural = (
+        fitq_fmt == "2.0-dev"
+        and (not is_moe)
+        and (not is_looped)
+        and raw_sens_method == "auto"
+        and can_auto_sens
+        and (opts.get("personalize") is None)
+    )
+    if uses_dense_structural:
+        sens_method = "fast"
     uses_fisher_sens = (fitq_fmt == "2.0-dev" and sens_method == "fisher" and can_auto_sens)
-    uses_smart_moe = (not uses_fisher_sens) and (not uses_looped_hybrid) and (not is_looped) and _should_use_smart_moe(
+    uses_smart_moe = (not uses_fisher_sens) and (not uses_looped_hybrid) and (not uses_dense_structural) and (not is_looped) and _should_use_smart_moe(
         fitq_fmt=fitq_fmt, is_moe=is_moe, preset=legacy_tier, target_bpw=sizing.get("target_bpw"),
         has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
         has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
     )
     uses_floorless_dense_balanced = (
-        (not uses_fisher_sens) and (not uses_looped_hybrid)
-        and (fitq_fmt == "2.0-dev" and (not is_moe) and legacy_tier == "balanced")
+        uses_dense_structural
+        or (
+            (not uses_fisher_sens) and (not uses_looped_hybrid)
+            and (fitq_fmt == "2.0-dev" and (not is_moe) and legacy_tier == "balanced")
+        )
     )
     runs_auto_sensitivity = (
         (not uses_fisher_sens) and (not uses_looped_hybrid)
@@ -1356,7 +1369,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
         **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
         **({"max_expert_codes_per_layer": int(opts["max_expert_codes_per_layer"])} if opts.get("max_expert_codes_per_layer") is not None else {}),
-        **({"expert_safe_floor": True} if opts.get("expert_safe_floor") else {}),
+        **({"expert_safe_floor": True} if (is_moe and opts.get("expert_safe_floor")) else {}),
         **({"personal_layer_weight": float(opts["personal_layer_weight"])} if opts.get("personal_layer_weight") is not None else {}),
         **({"personalize_sha256": personalize_sha256} if personalize_sha256 else {}),
         "vision": opts["vision"],
@@ -1384,7 +1397,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if fitq_fmt == "2.0-dev":
             alloc_desc = (
                 "fast finite+Fisher hybrid" if uses_looped_hybrid
-                else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
+                else (
+                    "structural fast allocation" if uses_dense_structural
+                    else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
+                )
             )
             beam_desc = "fast 1/2 beams" if fast_conversion else "1x beams"
             pers_tag = ", personalized" if opts.get("personalize") else ""

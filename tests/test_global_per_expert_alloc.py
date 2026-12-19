@@ -607,15 +607,27 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
     exp_bits_200 = [automap.WIDTH_BITS_20[w] for k, w in res_200["width_map"]["groups"].items() if ".experts." in k]
     assert min(exp_bits_200) < 2.0, f"expected sub-2-bit fq* codes at 2.00 bpw, got min={min(exp_bits_200)}"
 
-    # Cross-layer competition at 3.20 bpw: L3 super-hot expert 0 beats L0 dead expert 15
+    # Cross-layer competition at 3.20 bpw (unconstrained vs neighbouring-width safe floor):
+    # unconstrained L3 super-hot expert 0 strictly beats L0 dead expert 15; default safe floor prevents cliff collapse.
+    res_320_unc = automap.generate(
+        mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
+        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        expert_safe_floor=False,
+    )
+    g320_unc = res_320_unc["width_map"]["groups"]
+    w_l3_hot = g320_unc.get("model.layers.3.mlp.experts.0.down", g320_unc.get("model.layers.3.mlp.experts.down"))
+    w_l0_dead = g320_unc.get("model.layers.0.mlp.experts.15.down", g320_unc.get("model.layers.0.mlp.experts.down"))
+    assert automap.WIDTH_BITS_20[w_l3_hot] > automap.WIDTH_BITS_20[w_l0_dead]
+
     res_320 = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
         per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
+    assert res_320["summary"].get("expert_safe_floor") is True
     g320 = res_320["width_map"]["groups"]
-    w_l3_hot = g320.get("model.layers.3.mlp.experts.0.down", g320.get("model.layers.3.mlp.experts.down"))
-    w_l0_dead = g320.get("model.layers.0.mlp.experts.15.down", g320.get("model.layers.0.mlp.experts.down"))
-    assert automap.WIDTH_BITS_20[w_l3_hot] > automap.WIDTH_BITS_20[w_l0_dead]
+    w_l3_hot_sf = g320.get("model.layers.3.mlp.experts.0.down", g320.get("model.layers.3.mlp.experts.down"))
+    w_l0_dead_sf = g320.get("model.layers.0.mlp.experts.15.down", g320.get("model.layers.0.mlp.experts.down"))
+    assert automap.WIDTH_BITS_20[w_l3_hot_sf] >= automap.WIDTH_BITS_20[w_l0_dead_sf]
 
     # On FITQ 2.0-dev, allow_lowbit=False is ignored (full fq0p5..plain8 ladder always unlocked; identical to True)
     res_nolb = automap.generate(
@@ -643,14 +655,15 @@ def test_depth_rebalance_inverts_early_bias_and_keeps_dense_untouched(tmp_path: 
         layer_scales=early_biased_scales, chaos_by_layer=chaos_early,
     )
 
-    # Check unit geometric-mean normalization directly
+    # Check linearly mass-preserving normalization directly (preserves dense/expert mass ratio)
     info12 = automap.inspect_model(mdir, fmt="2.0-dev")
     curves = automap._load_sensitivity_costs(sdir, info12["units"], head_unit=info12["lm_head_unit"], fmt="2.0-dev")
     dense_before = {u.uid: dict(curves[u.uid]) for u in info12["units"] if not u.is_expert}
+    exp_mass_before = sum(sum(curves[u.uid].values()) for u in info12["units"] if u.is_expert)
     mults = global_alloc.apply_depth_rebalance(curves, info12["units"], fmt="2.0-dev", beta=1.2)
     assert len(mults) == n_layers
-    geom_mean = math.exp(sum(math.log(m) for m in mults.values()) / float(n_layers))
-    assert geom_mean == pytest.approx(1.0, rel=1e-9)
+    exp_mass_after = sum(sum(curves[u.uid].values()) for u in info12["units"] if u.is_expert)
+    assert exp_mass_after == pytest.approx(exp_mass_before, rel=1e-9)
     assert mults[n_layers - 1] > mults[0] * 2.0
     # Dense units MUST be 100% untouched by depth rebalancing
     for uid, orig_c in dense_before.items():

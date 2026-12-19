@@ -596,53 +596,64 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     assert w_loaded_lin is not None
     assert (w_loaded_lin["gate_up"][0][3] / w_loaded_lin["gate_up"][0][0]) == pytest.approx(4.0, rel=1e-9)
 
-    # 2. Locked 3-Preset Matrix on FITQ 2.0-dev (BOTH Dense and MoE!)
+    # 2. Locked 3-Preset Matrix on FITQ 2.0-dev: MoE defaults to 1-bwd Fisher; pure Dense defaults to structural fast alloc
     def _plan(mdir: Path, *extra: str) -> dict:
         return fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(mdir), str(out), "--bpw", "3.2", "--device", "cpu", "--dry-run", *extra,
         ]))
 
-    for mdir in (moe_dir, dense_dir):
-        # --fast-conversion (Option A): keeps 1-bwd Fisher (128x4) + 2-sided H_out, enables --effort fast, starts=1
-        p_fast = _plan(mdir, "--fast-conversion", "--calib", str(cdir))
-        st_f = {s["name"]: s for s in p_fast["stages"]}
-        assert p_fast["fast_conversion"] is True
-        assert p_fast["starts"] == 1
-        assert p_fast["sensitivity_method"] == "fisher"
-        assert st_f["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-        av_f = st_f["sensitivity"]["argv"]
-        assert av_f[av_f.index("--max-rows") + 1] == "128"
-        assert av_f[av_f.index("--probes") + 1] == "4"
-        assert "plan_map" in st_f and "hout" in st_f
-        assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "twosided"
-        assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
+    # Standard MoE: 1-bwd Fisher across default, --fast-conversion, and --quality max
+    p_fast = _plan(moe_dir, "--fast-conversion", "--calib", str(cdir))
+    st_f = {s["name"]: s for s in p_fast["stages"]}
+    assert p_fast["fast_conversion"] is True
+    assert p_fast["starts"] == 1
+    assert p_fast["sensitivity_method"] == "fisher"
+    assert st_f["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    av_f = st_f["sensitivity"]["argv"]
+    assert av_f[av_f.index("--max-rows") + 1] == "128"
+    assert av_f[av_f.index("--probes") + 1] == "4"
+    assert "plan_map" in st_f and "hout" in st_f
+    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "twosided"
+    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
 
-        # default: 256 x P=4, 2-sided H_out, all codes, 1x beams, starts=1
-        p_bal = _plan(mdir, "--calib", str(cdir))
-        st_b = {s["name"]: s for s in p_bal["stages"]}
-        assert p_bal["fast_conversion"] is False
-        assert "alloc_mode" not in p_bal
-        assert p_bal["sensitivity_method"] == "fisher"
-        assert st_b["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-        av_b = st_b["sensitivity"]["argv"]
-        assert av_b[av_b.index("--max-rows") + 1] == "256"
-        assert av_b[av_b.index("--probes") + 1] == "4"
-        assert "plan_map" in st_b and "hout" in st_b
-        assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
-        assert "--effort" not in st_b["convert"]["argv"]
+    p_bal = _plan(moe_dir, "--calib", str(cdir))
+    st_b = {s["name"]: s for s in p_bal["stages"]}
+    assert p_bal["fast_conversion"] is False
+    assert "alloc_mode" not in p_bal
+    assert p_bal["sensitivity_method"] == "fisher"
+    assert p_bal.get("expert_safe_floor") is True
+    assert st_b["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    av_b = st_b["sensitivity"]["argv"]
+    assert av_b[av_b.index("--max-rows") + 1] == "256"
+    assert av_b[av_b.index("--probes") + 1] == "4"
+    assert "plan_map" in st_b and "hout" in st_b
+    assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
+    assert "--effort" not in st_b["convert"]["argv"]
 
-        # legacy --quality max: 256 x P=4, 2-sided H_out, 16x8K long rows (when ingesting raw text)
-        p_max = _plan(mdir, "--quality", "max")
-        st_m = {s["name"]: s for s in p_max["stages"]}
-        assert p_max["sensitivity_method"] == "fisher"
-        assert st_m["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-        av_m = st_m["sensitivity"]["argv"]
-        assert av_m[av_m.index("--max-rows") + 1] == "256"
-        assert av_m[av_m.index("--probes") + 1] == "4"
-        assert st_m["ingest"]["config"]["rows"] == 256
-        assert st_m["ingest"]["config"]["long_rows"] == 16
-        assert st_m["ingest"]["config"]["long_seq_len"] == 8192
-        assert "plan_map" in st_m and "hout" in st_m
+    p_max = _plan(moe_dir, "--quality", "max")
+    st_m = {s["name"]: s for s in p_max["stages"]}
+    assert p_max["sensitivity_method"] == "fisher"
+    assert st_m["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    av_m = st_m["sensitivity"]["argv"]
+    assert av_m[av_m.index("--max-rows") + 1] == "256"
+    assert av_m[av_m.index("--probes") + 1] == "4"
+    assert st_m["ingest"]["config"]["rows"] == 256
+    assert st_m["ingest"]["config"]["long_rows"] == 16
+    assert st_m["ingest"]["config"]["long_seq_len"] == 8192
+    assert "plan_map" in st_m and "hout" in st_m
+
+    # Pure Dense: default auto uses fast structural allocation (0 s sensitivity), while explicit --sensitivity-method fisher still works
+    p_d_auto = _plan(dense_dir, "--calib", str(cdir))
+    st_da = {s["name"]: s for s in p_d_auto["stages"]}
+    assert p_d_auto["sensitivity_method"] == "fast"
+    assert "sensitivity" not in st_da and "plan_map" not in st_da and "hout" in st_da
+    assert not p_d_auto.get("expert_safe_floor")
+
+    p_d_fish = _plan(dense_dir, "--sensitivity-method", "fisher", "--calib", str(cdir))
+    st_df = {s["name"]: s for s in p_d_fish["stages"]}
+    assert p_d_fish["sensitivity_method"] == "fisher"
+    assert st_df["sensitivity"]["module"] == "fitq.budget.fisher_sens"
+    assert "plan_map" in st_df and "hout" in st_df
 
     # --max-expert-codes stays orthogonal to --fast-conversion
     for extra_fc in ((), ("--fast-conversion",)):

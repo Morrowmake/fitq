@@ -181,8 +181,12 @@ def _make_heavy_sens_dir(sdir: Path, *, n_layers: int = 4, n_experts: int = 16, 
 
 
 def _make_prebuilt_calib(cdir: Path) -> Path:
+    import torch
+
     cdir.mkdir(parents=True, exist_ok=True)
-    (cdir / "pack.json").write_text(json.dumps({"format": "fitq-pack/1", "rows": 4, "seq_len": 32}), encoding="utf-8")
+    torch.zeros((4, 32), dtype=torch.long)
+    torch.save(torch.zeros((4, 32), dtype=torch.long), cdir / "tokens.pt")
+    (cdir / "manifest.json").write_text(json.dumps({"format": "fitq-calib/1", "rows": 4, "seq_len": 32}), encoding="utf-8")
     return cdir
 
 

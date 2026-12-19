@@ -571,10 +571,17 @@ def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, 
     raw_txt = tmp_path / "raw.txt"
     raw_txt.write_text("hello world test calibration text " * 20, encoding="utf-8")
 
-    # 1. Dry-run with prebuilt calib (2.0-dev defaults to fisher_sens; --sensitivity-method legacy uses auto_sensitivity)
+    # 1. Dry-run with prebuilt calib (2.0-dev dense defaults to structural fast; explicit --sensitivity-method fisher uses fisher_sens; legacy uses auto_sensitivity)
+    assert quantize.main([
+        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_def"), "--text", str(calib),
+        "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
+    ]) == 0
+    qm_def = json.loads(capsys.readouterr().out)
+    assert [s["name"] for s in qm_def["stages"]] == ["hout", "convert", "verify"]
+
     assert quantize.main([
         "--model", str(mdir), "--out", str(tmp_path / "out_qmax"), "--text", str(calib),
-        "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
+        "--bpw", "4.0", "--quality", "max", "--sensitivity-method", "fisher", "--device", "cpu", "--dry-run",
     ]) == 0
     qm = json.loads(capsys.readouterr().out)
     assert [s["name"] for s in qm["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
@@ -594,7 +601,7 @@ def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, 
         "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
     ]) == 0
     qm_raw = json.loads(capsys.readouterr().out)
-    assert [s["name"] for s in qm_raw["stages"]] == ["ingest", "sensitivity", "plan_map", "hout", "convert", "verify"]
+    assert [s["name"] for s in qm_raw["stages"]] == ["ingest", "hout", "convert", "verify"]
 
     # 3. Real CPU execution of auto_sensitivity on tiny Llama checkpoint
     sens_dir = tmp_path / "sens_out"

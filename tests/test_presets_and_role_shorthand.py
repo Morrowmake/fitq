@@ -688,16 +688,23 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
     assert mlp_bits[-1] >= mlp_bits[0], f"expected monotonic deeper >= L0 MLP, got {mlp_bits}"
     assert max(attn_bits) <= 3.5 and min(attn_bits) >= 2.0
 
-    # Dense default on 2.0-dev uses 1-bwd Fisher (128x4) + 2-sided H_out;
-    # --sensitivity-method legacy preserves 0-sens floorless balanced; --fast-conversion keeps Fisher + H_out + fast beams.
+    # Dense default on 2.0-dev uses fast structural allocation (0 s sensitivity) + 2-sided H_out;
+    # explicit --sensitivity-method fisher opts into 1-bwd Fisher; --fast-conversion keeps H_out + fast beams.
     p_bal = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "2.0", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     s_bal = [s["name"] for s in p_bal["stages"]]
-    assert s_bal == ["sensitivity", "plan_map", "hout", "convert", "verify"]
+    assert s_bal == ["hout", "convert", "verify"]
+    assert p_bal["sensitivity_method"] == "fast"
     conv_bal = next(s["argv"] for s in p_bal["stages"] if s["name"] == "convert")
     assert conv_bal[conv_bal.index("--rounding") + 1] == "twosided"
     assert "--effort" not in conv_bal
+
+    p_bal_fish = fq_quantize.build_plan(fq_quantize.parser().parse_args([
+        str(mdir), str(out), "--bpw", "2.0", "--sensitivity-method", "fisher",
+        "--calib", str(cdir), "--device", "cpu", "--dry-run",
+    ]))
+    assert [s["name"] for s in p_bal_fish["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
 
     p_bal_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "2.0", "--sensitivity-method", "legacy",
@@ -709,4 +716,5 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
         str(mdir), str(out), "--bpw", "2.0", "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     s_fc = [s["name"] for s in p_fc["stages"]]
-    assert s_fc == ["sensitivity", "plan_map", "hout", "convert", "verify"]
+    assert s_fc == ["hout", "convert", "verify"]
+    assert p_fc["effort"] == "fast"
