@@ -38,20 +38,55 @@ _CGROUP_V1_LIM_PATH = _CGROUP_V1_MEM_ROOT / "memory.limit_in_bytes"
 _CGROUP_V1_USE_PATH = _CGROUP_V1_MEM_ROOT / "memory.usage_in_bytes"
 
 
-def _cgroup_headroom(lim_p: Path, cur_p: Path) -> int | None:
+def _reclaimable_file_cache_bytes(stat_p: Path) -> int | None:
+    """Reclaimable (clean) file page cache charged to the cgroup, from ``memory.stat``.
+
+    Prefers ``inactive_file`` (present in cgroup v1 and v2 memory.stat); falls back to
+    the v2 arithmetic ``file - file_dirty - file_writeback``. Returns ``None`` when the
+    file is unreadable or none of the known field sets parse — callers then keep the
+    raw headroom. The kernel reclaims clean file cache before anonymous allocations
+    fail, so ``lim - (cur - clean)`` is the honest "can allocate" headroom under a
+    cache-heavy cgroup (``memory.current`` includes page cache).
+    """
+    try:
+        if not stat_p.is_file():
+            return None
+        fields: dict[str, int] = {}
+        for ln in stat_p.read_text(encoding="utf-8", errors="ignore").splitlines():
+            parts = ln.split()
+            if len(parts) >= 2 and parts[1].isdigit():
+                fields.setdefault(parts[0], int(parts[1]))
+        if "inactive_file" in fields:
+            return max(0, fields["inactive_file"])
+        if all(k in fields for k in ("file", "file_dirty", "file_writeback")):
+            return max(0, fields["file"] - fields["file_dirty"] - fields["file_writeback"])
+    except OSError:
+        pass
+    return None
+
+
+def _cgroup_headroom(lim_p: Path, cur_p: Path, stat_p: Path | None = None) -> int | None:
+    """Headroom under a cgroup memory limit; with ``stat_p``, discount reclaimable file cache.
+
+    Default (``stat_p=None``) is the historical raw ``max(0, lim - cur)`` byte-for-byte.
+    """
     try:
         if lim_p.is_file() and cur_p.is_file():
             raw_lim, raw_cur = lim_p.read_text(encoding="utf-8").strip(), cur_p.read_text(encoding="utf-8").strip()
             if raw_lim.isdigit() and raw_cur.isdigit():
                 lim, cur = int(raw_lim), int(raw_cur)
                 if 0 < lim < (1 << 60):
+                    if stat_p is not None:
+                        clean = _reclaimable_file_cache_bytes(stat_p)
+                        if clean is not None:
+                            return max(0, lim - max(0, cur - clean))
                     return max(0, lim - cur)
     except OSError:
         pass
     return None
 
 
-def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_name: str) -> list[int]:
+def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_name: str, stat_name: str | None = None) -> list[int]:
     """Collect headroom from ``leaf_dir`` up to ``root_dir`` (catches systemd scopes, Slurm jobs, and parent slices)."""
     out: list[int] = []
     try:
@@ -62,7 +97,8 @@ def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_na
     seen: set[Path] = set()
     while cur_dir not in seen:
         seen.add(cur_dir)
-        if (hr := _cgroup_headroom(cur_dir / lim_name, cur_dir / cur_name)) is not None:
+        stat_p = (cur_dir / stat_name) if stat_name else None
+        if (hr := _cgroup_headroom(cur_dir / lim_name, cur_dir / cur_name, stat_p)) is not None:
             out.append(hr)
         if cur_dir == root_res or cur_dir.parent == cur_dir:
             break
@@ -75,7 +111,7 @@ def _walk_cgroup_headrooms(leaf_dir: Path, root_dir: Path, lim_name: str, cur_na
 
 
 def _proc_self_cgroup_headrooms(
-    proc_cgroup_path: Path, v2_root: Path, v1_mem_root: Path,
+    proc_cgroup_path: Path, v2_root: Path, v1_mem_root: Path, stat_name: str | None = None,
 ) -> list[int]:
     """Parse ``/proc/self/cgroup`` and collect memory headroom along the process's actual v2/v1 cgroup ancestry."""
     out: list[int] = []
@@ -93,10 +129,10 @@ def _proc_self_cgroup_headrooms(
         rel = rel_raw.strip().lstrip("/")
         if controllers == "":
             leaf = (v2_root / rel) if rel else v2_root
-            out.extend(_walk_cgroup_headrooms(leaf, v2_root, "memory.max", "memory.current"))
+            out.extend(_walk_cgroup_headrooms(leaf, v2_root, "memory.max", "memory.current", stat_name))
         elif "memory" in controllers.split(","):
             leaf = (v1_mem_root / rel) if rel else v1_mem_root
-            out.extend(_walk_cgroup_headrooms(leaf, v1_mem_root, "memory.limit_in_bytes", "memory.usage_in_bytes"))
+            out.extend(_walk_cgroup_headrooms(leaf, v1_mem_root, "memory.limit_in_bytes", "memory.usage_in_bytes", stat_name))
     return out
 
 
@@ -149,8 +185,17 @@ def available_host_ram_bytes(
     fallback: int | None = 8 * (1 << 30),
     use_sysconf_fallback: bool = False,
     max_host_ram_bytes: int | None = None,
+    count_reclaimable_cache: bool = False,
 ) -> int | None:
-    """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap)."""
+    """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap).
+
+    With ``count_reclaimable_cache=True`` the cgroup terms discount reclaimable (clean)
+    file page cache from ``memory.current`` (via each cgroup's ``memory.stat``), so a
+    cache-heavy cgroup no longer reads ~0 headroom while MemAvailable is healthy.
+    Default ``False`` keeps the historical raw-charge semantics byte-for-byte. Note the
+    corrected value is honest about "can allocate" but optimistic about allocation
+    cost: consuming it forces reclaim of that cache.
+    """
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     candidates: list[int] = []
     try:
@@ -170,13 +215,15 @@ def available_host_ram_bytes(
         (_CGROUP_V1_LIM_PATH if cgroup_v1_lim is None else Path(cgroup_v1_lim),
          _CGROUP_V1_USE_PATH if cgroup_v1_use is None else Path(cgroup_v1_use)),
     ):
-        if (hr := _cgroup_headroom(lp, cp)) is not None:
+        stat_p = (lp.parent / "memory.stat") if count_reclaimable_cache else None
+        if (hr := _cgroup_headroom(lp, cp, stat_p)) is not None:
             candidates.append(hr)
     if (not explicit_cg_paths) or proc_cgroup_path is not None:
         candidates.extend(_proc_self_cgroup_headrooms(
             _PROC_CGROUP_PATH if proc_cgroup_path is None else Path(proc_cgroup_path),
             _CGROUP_V2_ROOT if cgroup_v2_root is None else Path(cgroup_v2_root),
             _CGROUP_V1_MEM_ROOT if cgroup_v1_mem_root is None else Path(cgroup_v1_mem_root),
+            "memory.stat" if count_reclaimable_cache else None,
         ))
     if not candidates and use_sysconf_fallback:
         try:
