@@ -29,8 +29,51 @@ from fitq.text.session_hygiene import (
     scrub_base64_and_images,
     slice_marathon_messages,
     strip_foreign_thinking,
+    strip_terminal_noise,
+    synthesize_tool_schemas_from_messages,
     trim_tool_result,
 )
+
+_T3_INSTRUCTIONS_RE = re.compile(r"<t3_code_instructions>[\s\S]*?</t3_code_instructions>", re.IGNORECASE)
+_T3_RUNTIME_INFO_RE = re.compile(r"<runtime_info>[\s\S]*?</runtime_info>", re.IGNORECASE)
+_T3_ADDITIONAL_META_RE = re.compile(r"<ADDITIONAL_METADATA>[\s\S]*?</ADDITIONAL_METADATA>", re.IGNORECASE)
+_USER_REQ_TAG_RE = re.compile(r"</?USER_REQUEST>", re.IGNORECASE)
+_AG_SYS_MSG_CONTENT_RE = re.compile(
+    r"\[Message\][^\n]*?\bcontent=(.+)",
+    re.DOTALL,
+)
+_AG_SYS_NOISE_PREFIXES = (
+    "Task id ",
+    "Tool execution was canceled",
+    "Background task ",
+)
+
+
+def _clean_antigravity_user_text(txt: str) -> str:
+    """Strip repeated harness wrapper blocks (e.g. T3 instructions/runtime metadata) from Antigravity user turns."""
+    if not txt:
+        return txt
+    out = _T3_INSTRUCTIONS_RE.sub("", txt)
+    out = _T3_RUNTIME_INFO_RE.sub("", out)
+    out = _T3_ADDITIONAL_META_RE.sub("", out)
+    out = _USER_REQ_TAG_RE.sub("", out)
+    return out.strip()
+
+
+def _extract_antigravity_system_task(txt: str) -> str | None:
+    """Extract an opening subagent task brief from an Antigravity ``SYSTEM_MESSAGE`` ``[Message] ... content=...`` block."""
+    if not txt or "[Message]" not in txt or "content=" not in txt:
+        return None
+    m = _AG_SYS_MSG_CONTENT_RE.search(txt)
+    if not m:
+        return None
+    body = m.group(1)
+    body = re.sub(r"</SYSTEM_MESSAGE>\s*$", "", body, flags=re.IGNORECASE).strip()
+    if len(body) < 20:
+        return None
+    if any(body.startswith(pfx) for pfx in _AG_SYS_NOISE_PREFIXES):
+        return None
+    return body
 
 _WORKSPACE_URI_RE = re.compile(r"file://(/[^\s\"'<>}\]]+)")
 _ACTIVE_WORKSPACES_RE = re.compile(
@@ -263,6 +306,7 @@ def finalize_segment(
             txt = strip_foreign_thinking(txt)
 
         if role == "tool":
+            txt = strip_terminal_noise(txt)
             txt, was_trunc = trim_tool_result(txt, max_chars=max_tool_chars)
             if was_trunc:
                 n_truncated += 1
@@ -321,6 +365,8 @@ def finalize_segment(
     tcounts = recompute_tool_counts(repaired_msgs)
 
     norm_tools = normalize_openai_tool_schema(raw_tools)
+    if not norm_tools and tcounts:
+        norm_tools = synthesize_tool_schemas_from_messages(repaired_msgs)
     if redact and norm_tools:
         for t in norm_tools:
             fn = t.get("function")
@@ -912,13 +958,21 @@ def parse_antigravity_jsonl(
         src = str(obj.get("source") or "").strip().upper()
         otype = str(obj.get("type") or "").strip().upper()
 
-        # Skip internal system messages, checkpoints, error markers
-        if src in ("SYSTEM", "SYSTEM_SDK") or otype in ("SYSTEM_MESSAGE", "CHECKPOINT", "ERROR_MESSAGE"):
+        # Skip internal checkpoints/error markers; recover opening subagent task brief if present
+        if otype in ("CHECKPOINT", "ERROR_MESSAGE"):
+            continue
+        if src in ("SYSTEM", "SYSTEM_SDK") or otype == "SYSTEM_MESSAGE":
+            if not msgs:
+                raw_sys_txt, _ = flatten_content_blocks(obj.get("content"))
+                task_brief = _extract_antigravity_system_task(raw_sys_txt)
+                if task_brief:
+                    msgs.append({"role": "user", "content": task_brief})
             continue
 
         if src in ("USER", "USER_EXPLICIT") or otype == "USER_INPUT":
             pending_calls.clear()
             txt, _ = flatten_content_blocks(obj.get("content"))
+            txt = _clean_antigravity_user_text(txt)
             if txt:
                 msgs.append({"role": "user", "content": txt})
             continue

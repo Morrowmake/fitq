@@ -1125,7 +1125,9 @@ def test_real_multi_tokenizer_roundtrip_and_mcp_kl_mask(tmp_path: Path):
     auto_slices, auto_sliced = slice_marathon_messages(marathon_auto, max_session_tokens=2000)
     assert multi_sliced and len(multi_slices) == 2
     assert auto_sliced and len(auto_slices) == 2
-    assert auto_slices[1][1]["role"] == "user" and auto_slices[1][1]["content"] == LATE_SLICE_USER_BRIDGE
+    assert auto_slices[1][1]["role"] == "user"
+    assert LATE_SLICE_USER_BRIDGE in auto_slices[1][1]["content"]
+    assert "EARLY_AUTO_PROMPT" in auto_slices[1][1]["content"]
 
     marathon_sessions = [
         fq_sessions.ParsedSession(
@@ -1453,7 +1455,8 @@ def test_early_late_marathon_slicing_and_autonomous_tail(tmp_path: Path):
     assert "AUTO_STEP_24" in late_a_txt
     assert late_a[0]["role"] == "system"
     assert late_a[1]["role"] == "user"
-    assert late_a[1]["content"] == LATE_SLICE_USER_BRIDGE
+    assert LATE_SLICE_USER_BRIDGE in late_a[1]["content"]
+    assert "EARLY_AUTO_PROMPT" in late_a[1]["content"]
 
     # 3. End-to-end via collect_sessions with max_session_tokens="2K" vs "0"
     marathon_file = tmp_path / "marathon.jsonl"
@@ -1704,4 +1707,135 @@ def test_representativeness_receipt_and_thin_sample_warning(tmp_path: Path, caps
     receipt_big = capsys.readouterr().out
     assert "WARNING: small sample" not in receipt_big
     assert "Harness share:" in receipt_big and "codex=" in receipt_big and "claude=" in receipt_big
+
+
+def test_tool_schema_synthesis_terminal_noise_and_antigravity_subagent_recovery(tmp_path: Path):
+    from fitq.text.session_hygiene import strip_terminal_noise, synthesize_tool_schemas_from_messages
+
+    # 1. Terminal noise stripping cleans ANSI escapes & braille spinner \r redraws
+    noisy = "\x1b[32mOK\x1b[0m\n\r\r⣾\r\r⣽\r\r⣻\rPreflight: ready\n\n\n\n\nDone"
+    cleaned = strip_terminal_noise(noisy)
+    assert "\x1b" not in cleaned
+    assert "⣾" not in cleaned and "⣽" not in cleaned
+    assert "OK" in cleaned and "Preflight: ready" in cleaned and "Done" in cleaned
+
+    # 2. Synthesized OpenAI tool schemas from observed tool_calls preserve custom params/types
+    synth = synthesize_tool_schemas_from_messages([
+        {
+            "role": "assistant",
+            "content": "",
+            "tool_calls": [
+                {
+                    "id": "c1",
+                    "type": "function",
+                    "function": {
+                        "name": "run_command",
+                        "arguments": json.dumps({"CommandLine": "pytest -q", "WaitMsBeforeAsync": 5000, "IsDaemon": False}),
+                    },
+                },
+                {
+                    "id": "c2",
+                    "type": "function",
+                    "function": {
+                        "name": "mcp__custom__inspect",
+                        "arguments": json.dumps({"path": "a/b.py", "tags": ["v2"]}),
+                    },
+                },
+            ],
+        }
+    ])
+    by_name = {t["function"]["name"]: t["function"]["parameters"]["properties"] for t in synth}
+    assert set(by_name) == {"run_command", "mcp__custom__inspect"}
+    assert by_name["run_command"] == {
+        "CommandLine": {"type": "string"},
+        "IsDaemon": {"type": "boolean"},
+        "WaitMsBeforeAsync": {"type": "integer"},
+    }
+    assert by_name["mcp__custom__inspect"] == {
+        "path": {"type": "string"},
+        "tags": {"type": "array"},
+    }
+
+    # 3. T3 Code Antigravity auto-discovery + subagent SYSTEM_MESSAGE task recovery + T3 wrapper stripping
+    home = tmp_path / "home"
+    t3_brain = (
+        home / ".t3" / "userdata" / "providers" / "antigravity"
+        / "provhash01" / "antigravity-acp" / "brain"
+    )
+    sub_log = t3_brain / "sub-001" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    _write_jsonl(
+        sub_log,
+        [
+            {
+                "step_index": 0,
+                "source": "SYSTEM",
+                "type": "SYSTEM_MESSAGE",
+                "content": (
+                    "The following is a <SYSTEM_MESSAGE> not actually sent by the user.\n\n"
+                    "<SYSTEM_MESSAGE>\n"
+                    "[Message] timestamp=2026-12-18T05:27:23Z sender=parent-1 priority=MESSAGE_PRIORITY_HIGH "
+                    "content=Implement sharded safetensors support in fitq/format/safetensors_v2.py and verify.\n"
+                    "</SYSTEM_MESSAGE>"
+                ),
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "",
+                "tool_calls": [{"name": "read_file", "args": {"Path": "/repo/safetensors_v2.py", "EndLine": 120}}],
+            },
+            {
+                "step_index": 2,
+                "source": "MODEL",
+                "type": "GENERIC",
+                "content": "\r\r⣾\r\r⣽\rShowing lines 1-120",
+            },
+        ],
+    )
+    main_log = t3_brain / "main-001" / ".system_generated" / "logs" / "transcript_full.jsonl"
+    _write_jsonl(
+        main_log,
+        [
+            {
+                "step_index": 0,
+                "source": "USER_EXPLICIT",
+                "type": "USER_INPUT",
+                "content": (
+                    "<USER_REQUEST>\n<t3_code_instructions>\nGIANT_T3_BOILERPLATE\n</t3_code_instructions>\n"
+                    "Fix the parser bug in sessions.py\n</USER_REQUEST>"
+                    "<runtime_info>harness meta</runtime_info>"
+                ),
+            },
+            {
+                "step_index": 1,
+                "source": "MODEL",
+                "type": "PLANNER_RESPONSE",
+                "content": "Checking sessions.py now.",
+                "tool_calls": [{"name": "run_command", "args": {"CommandLine": "git status"}}],
+            },
+            {"step_index": 2, "source": "MODEL", "type": "GENERIC", "content": "On branch main"},
+        ],
+    )
+
+    res = fq_sessions.collect_sessions(
+        sources=["antigravity"],
+        home_dir=home,
+        min_session_tokens=0,
+    )
+    assert len(res.sessions) == 2
+    by_origin = {Path(s.origin_path).parent.parent.parent.name: s for s in res.sessions}
+    sub_s = by_origin["sub-001"]
+    assert sub_s.messages[0]["role"] == "user"
+    assert "Implement sharded safetensors support" in sub_s.messages[0]["content"]
+    assert LATE_SLICE_USER_BRIDGE not in sub_s.messages[0]["content"]
+    assert "⣾" not in sub_s.messages[2]["content"]
+    assert sub_s.tools and sub_s.tools[0]["function"]["name"] == "read_file"
+
+    main_s = by_origin["main-001"]
+    assert main_s.messages[0]["role"] == "user"
+    assert main_s.messages[0]["content"] == "Fix the parser bug in sessions.py"
+    assert "GIANT_T3_BOILERPLATE" not in main_s.messages[0]["content"]
+    assert main_s.tools and main_s.tools[0]["function"]["name"] == "run_command"
+
 

@@ -13,7 +13,7 @@ IMAGE_OMITTED_TOKEN = "[image omitted]"
 BINARY_OMITTED_TOKEN = "[binary omitted]"
 LATE_SLICE_USER_BRIDGE = "[Earlier conversation context omitted]"
 
-DEFAULT_MAX_TOOL_CHARS = 8192
+DEFAULT_MAX_TOOL_CHARS = 2048
 DEFAULT_MAX_SYSTEM_CHARS = 4096
 DEFAULT_MAX_TOKENS = 2_000_000
 DEFAULT_MAX_SESSION_TOKENS = 16_384
@@ -325,6 +325,109 @@ def canonicalize_tool_arguments(
     return json.dumps(obj, ensure_ascii=False), n_redacted, omitted_images
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)")
+_BRAILLE_SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷]+")
+_EXCESS_BLANKS_RE = re.compile(r"\n{4,}")
+
+
+def strip_terminal_noise(text: str) -> str:
+    """Strip ANSI color/control codes and carriage-return spinner/progress redraw noise from tool output."""
+    if not text:
+        return text
+    out = _ANSI_ESCAPE_RE.sub("", text)
+    if "\r" in out:
+        cleaned_lines: list[str] = []
+        for raw_line in out.split("\n"):
+            if "\r" in raw_line:
+                # Keep the final non-spinner segment after carriage-return overwrites
+                segs = [
+                    _BRAILLE_SPINNER_RE.sub("", seg).strip()
+                    for seg in raw_line.split("\r")
+                ]
+                non_empty = [seg for seg in segs if seg]
+                if non_empty:
+                    cleaned_lines.append(non_empty[-1])
+            else:
+                cleaned_lines.append(raw_line)
+        out = "\n".join(cleaned_lines)
+    out = _EXCESS_BLANKS_RE.sub("\n\n\n", out)
+    return out
+
+
+def _infer_json_schema_type(val: Any) -> str:
+    if isinstance(val, bool):
+        return "boolean"
+    if isinstance(val, int):
+        return "integer"
+    if isinstance(val, float):
+        return "number"
+    if isinstance(val, list):
+        return "array"
+    if isinstance(val, dict):
+        return "object"
+    return "string"
+
+
+def synthesize_tool_schemas_from_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Synthesize minimal OpenAI tool schemas from observed ``tool_calls`` when a harness omits declarations.
+
+    Zero tool whitelisting: every tool name and parameter key observed in the session is preserved
+    so model chat templates render valid ``<tools>`` headers instead of scoring undeclared schemas.
+    """
+    props_by_tool: dict[str, dict[str, str]] = {}
+    tool_order: list[str] = []
+    for m in messages:
+        if m.get("role") != "assistant":
+            continue
+        tcs = m.get("tool_calls")
+        if not isinstance(tcs, list):
+            continue
+        for tc in tcs:
+            if not isinstance(tc, dict):
+                continue
+            fn = tc.get("function")
+            if not isinstance(fn, dict):
+                continue
+            name = str(fn.get("name") or "").strip()
+            if not name:
+                continue
+            if name not in props_by_tool:
+                props_by_tool[name] = {}
+                tool_order.append(name)
+            raw_args = fn.get("arguments")
+            parsed: Any = None
+            if isinstance(raw_args, dict):
+                parsed = raw_args
+            elif isinstance(raw_args, str) and raw_args.strip():
+                try:
+                    parsed = json.loads(raw_args)
+                except json.JSONDecodeError:
+                    parsed = None
+            if isinstance(parsed, dict):
+                pdict = props_by_tool[name]
+                for k, v in parsed.items():
+                    ks = str(k)
+                    if ks not in pdict and v is not None:
+                        pdict[ks] = _infer_json_schema_type(v)
+                    elif ks not in pdict:
+                        pdict[ks] = "string"
+
+    out: list[dict[str, Any]] = []
+    for name in tool_order:
+        props = {k: {"type": t} for k, t in sorted(props_by_tool[name].items())}
+        out.append({
+            "type": "function",
+            "function": {
+                "name": name,
+                "parameters": {
+                    "type": "object",
+                    "properties": props,
+                },
+            },
+        })
+    return out
+
+
 def trim_tool_result(text: str, max_chars: int = DEFAULT_MAX_TOOL_CHARS) -> tuple[str, bool]:
     """Head+tail trim oversized tool results so giant build logs do not drown out tool calls."""
     if max_chars <= 0 or len(text) <= max_chars:
@@ -611,11 +714,24 @@ def _group_has_assistant(group: list[dict[str, Any]]) -> bool:
     return any(str(m.get("role") or "") == "assistant" for m in group)
 
 
+def _build_late_bridge_content(first_user_content: str | None, *, max_task_chars: int = 600) -> str:
+    """Build a context-preserving late-slice user bridge so autonomous tool tails retain the task goal."""
+    raw = str(first_user_content or "").strip()
+    if not raw or raw == LATE_SLICE_USER_BRIDGE:
+        return LATE_SLICE_USER_BRIDGE
+    if len(raw) > max_task_chars:
+        excerpt = raw[: max_task_chars - 3].rstrip() + "..."
+    else:
+        excerpt = raw
+    return f"{excerpt}\n\n{LATE_SLICE_USER_BRIDGE}"
+
+
 def _flatten_groups(
     sys_msg: dict[str, Any] | None,
     groups: list[list[dict[str, Any]]],
     *,
     ensure_user_start: bool = True,
+    bridge_user_content: str | None = None,
 ) -> list[dict[str, Any]]:
     body: list[dict[str, Any]] = []
     for g in groups:
@@ -624,7 +740,7 @@ def _flatten_groups(
     if not body:
         return []
     if ensure_user_start and body[0].get("role") != "user":
-        body.insert(0, {"role": "user", "content": LATE_SLICE_USER_BRIDGE})
+        body.insert(0, {"role": "user", "content": bridge_user_content or LATE_SLICE_USER_BRIDGE})
     if sys_msg is not None:
         body.insert(0, dict(sys_msg))
     repaired, _ = repair_tool_turn_sequence(body)
@@ -726,12 +842,26 @@ def slice_marathon_messages(
 
         late_groups = groups[late_start:tail_end]
 
+    first_user_content: str | None = None
+    for g in groups:
+        if g and g[0].get("role") == "user":
+            uc = str(g[0].get("content") or "").strip()
+            if uc and uc != LATE_SLICE_USER_BRIDGE:
+                first_user_content = uc
+                break
+    late_bridge = _build_late_bridge_content(first_user_content)
+
     slices: list[list[dict[str, Any]]] = []
     early_msgs = _flatten_groups(eff_sys, early_groups, ensure_user_start=True)
     if any(m.get("role") == "assistant" for m in early_msgs):
         slices.append(early_msgs)
     if late_groups:
-        late_msgs = _flatten_groups(eff_sys, late_groups, ensure_user_start=True)
+        late_msgs = _flatten_groups(
+            eff_sys,
+            late_groups,
+            ensure_user_start=True,
+            bridge_user_content=late_bridge,
+        )
         if any(m.get("role") == "assistant" for m in late_msgs):
             slices.append(late_msgs)
 

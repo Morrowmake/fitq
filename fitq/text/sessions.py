@@ -136,6 +136,15 @@ class CollectResult:
 def default_harness_roots(home_dir: Path | str | None = None) -> dict[str, list[Path]]:
     """Return standard local session root directories/files per coding harness (CLI + Desktop)."""
     home = Path(home_dir) if home_dir is not None else Path.home()
+    ag_roots: list[Path] = [
+        home / ".gemini" / "antigravity" / "brain",
+        home / ".antigravity" / "brain",
+    ]
+    t3_ag_base = home / ".t3" / "userdata" / "providers" / "antigravity"
+    if t3_ag_base.is_dir():
+        for brain_dir in sorted(t3_ag_base.glob("*/antigravity-acp/brain")):
+            if brain_dir.is_dir():
+                ag_roots.append(brain_dir)
     return {
         "claude": [home / ".claude" / "projects"],
         "codex": [
@@ -143,10 +152,7 @@ def default_harness_roots(home_dir: Path | str | None = None) -> dict[str, list[
             home / "Library" / "Application Support" / "Codex",
             home / ".config" / "Codex",
         ],
-        "antigravity": [
-            home / ".gemini" / "antigravity" / "brain",
-            home / ".antigravity" / "brain",
-        ],
+        "antigravity": ag_roots,
         "pi": [home / ".pi" / "agent" / "sessions"],
         "omp": [home / ".omp" / "agent" / "sessions"],
         "opencode": [
