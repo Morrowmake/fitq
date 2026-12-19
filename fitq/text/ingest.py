@@ -61,6 +61,8 @@ from fitq.text.long_calib import (
 from fitq.text.schema import (
     DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_V4_EVAL_DOMAIN_WEIGHTS,
+    DEFAULT_V5_CALIB_DOMAIN_WEIGHTS,
+    DEFAULT_V5_EVAL_DOMAIN_WEIGHTS,
     structured_doc_hash,
     allocate_counts as _schema_allocate_counts,
     default_calib_domain_weights_for,
@@ -86,8 +88,8 @@ TEXT_EXTS = (".jsonl", ".txt", ".jsonl.gz", ".txt.gz")
 DEFAULT_CALIB_PATH = Path(__file__).resolve().parent / "default_calib.jsonl.gz"
 DEFAULT_EVAL_PATH = Path(__file__).resolve().parent / "default_eval.jsonl.gz"
 FALLBACK_HF_CALIB = "hf:Salesforce/wikitext:wikitext-2-raw-v1"
-DEFAULT_CALIB_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
-DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_EVAL_DOMAIN_WEIGHTS)
+DEFAULT_CALIB_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+DEFAULT_EVAL_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V5_EVAL_DOMAIN_WEIGHTS)
 
 
 def default_calib_source() -> tuple[str, bool]:

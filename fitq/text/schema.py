@@ -147,10 +147,13 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
     """
     cats = set(categories)
     v5_keys = set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+    v5_plus_long = v5_keys | {"long_context"}
     v5_core_keys = set(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     if exact:
+        if cats == v5_plus_long:
+            return {d: 1.0 / float(len(v5_plus_long)) for d in sorted(v5_plus_long)}
         if cats == v5_keys:
             return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
         if cats == v5_core_keys:
@@ -160,6 +163,8 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
         if cats == v3_keys:
             return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
         return None
+    if v5_plus_long.issubset(cats):
+        return {d: 1.0 / float(len(v5_plus_long)) for d in sorted(v5_plus_long)}
     if v5_keys.issubset(cats):
         return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
     if v5_core_keys.issubset(cats):

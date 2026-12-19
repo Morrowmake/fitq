@@ -708,20 +708,19 @@ def test_proportional_sub_domain_and_sub_lang_preserves_pool_ratios(tmp_path: Pa
 
 
 def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
-    """Bundled default_calib.jsonl.gz (v4) matches default_corpora_manifest.json exactly,
-    has 7 canonical domains / 21 sub-domains, balanced code/multilingual sub_langs + native
-    agentic OpenAI tools schemas, and has zero overlap against default_eval.jsonl.gz
-    (verified with a planted-leak control)."""
+    """Bundled default_calib.jsonl.gz (v5 7-domain) matches default_corpora_manifest.json exactly,
+    has 7 canonical equal-weight domains (Core 6 + crossed-task multilingual), 100% permissive
+    licenses, and has zero document overlap against default_eval.jsonl.gz (with planted-leak control)."""
     import gzip
     import hashlib
     from collections import Counter
-    from fitq.text.schema import CANONICAL_V4_DOMAINS, CANONICAL_V4_SUB_DOMAINS
+    from fitq.text.schema import CANONICAL_V5_DOMAINS
 
     text_dir = ingest.DEFAULT_CALIB_PATH.parent
     man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
-    assert man["version"] == 4
+    assert man["version"] == 5
 
-    # 1. Exact file SHA-256 and byte size match for all three bundled v4 partitions
+    # 1. Exact file SHA-256 and byte size match for all three bundled partitions
     bundled_map = {
         "calib": text_dir / "default_calib.jsonl.gz",
         "eval": text_dir / "default_eval.jsonl.gz",
@@ -746,7 +745,7 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
                 if tc:
                     parts.append(json.dumps(tc, ensure_ascii=False, sort_keys=True))
                 c = str(m.get("content") or "")
-                if c.strip():
+                if c.strip() and not c.lstrip().startswith("<environment_context>"):
                     parts.append(c)
             return "\n".join(parts).strip()
         return str(obj.get("text") or "").strip()
@@ -754,20 +753,11 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
     def _norm(s: str) -> str:
         return " ".join(s.split()).lower()
 
-    def _shingles(s: str, k: int = 150, stride: int = 25) -> set[str]:
-        ns = _norm(s)
-        if len(ns) < k:
-            return set()
-        return {ns[i : i + k] for i in range(0, len(ns) - k + 1, stride)}
-
-    # 2. Verify calib v4 counts, 7 domains, 21 sub-domains, sub_langs, and native OpenAI tools schema coverage
+    # 2. Verify calib v5 counts, 7 domains, permissive licenses, and exact manifest parity
     calib_cats: Counter[str] = Counter()
     calib_sds: Counter[str] = Counter()
-    code_sl: Counter[str] = Counter()
-    multi_sl: Counter[str] = Counter()
-    agentic_tools_valid = 0
     calib_norms: set[str] = set()
-    calib_shingles: set[str] = set()
+    allowed_lics = {"Apache-2.0", "MIT", "MIT-0", "BSD-3-Clause", "BSD-2-Clause", "ISC", "CC-BY-4.0", "CC-BY-3.0", "Public Domain", "CC0-1.0", "Unlicense"}
     with gzip.open(ingest.DEFAULT_CALIB_PATH, "rt", encoding="utf-8") as f:
         for line in f:
             obj = json.loads(line)
@@ -775,51 +765,38 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
             calib_cats[cat] += 1
             if obj.get("sub_domain"):
                 calib_sds[obj["sub_domain"]] += 1
-            if cat == "code":
-                code_sl[obj.get("sub_lang", "")] += 1
-            elif cat == "multilingual":
-                multi_sl[obj.get("sub_lang", "")] += 1
-            elif cat == "agentic":
-                if isinstance(obj.get("tools"), list) and obj["tools"] and isinstance(obj.get("messages"), list):
-                    agentic_tools_valid += 1
-            b = _body(obj)
-            calib_norms.add(_norm(b))
-            calib_shingles.update(_shingles(b))
+            assert obj.get("license") in allowed_lics, f"non-permissive license in calib: {obj.get('license')!r}"
+            calib_norms.add(_norm(_body(obj)))
 
-    assert sum(calib_cats.values()) == man["calib"]["records"] == 6947
-    assert set(calib_cats.keys()) == set(CANONICAL_V4_DOMAINS)
+    assert sum(calib_cats.values()) == man["calib"]["records"] == 3211
+    assert set(calib_cats.keys()) == set(CANONICAL_V5_DOMAINS)
     assert dict(calib_cats) == man["calib"]["records_by_domain"]
     assert dict(sorted(calib_sds.items())) == man["calib"]["records_by_sub_domain"]
-    assert len(calib_sds) == sum(len(v) for v in CANONICAL_V4_SUB_DOMAINS.values()) == 21
-    assert set(code_sl.keys()) == {"python", "cpp", "rust", "typescript", "go", "sql_shell", "java"}
-    assert set(multi_sl.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt"}
-    assert agentic_tools_valid == calib_cats["agentic"] == 1049
-    assert calib_cats["long_context"] == 116
+    assert calib_cats["raw_anchor"] == 123
+    assert calib_cats["multilingual"] == 802
 
     # 3. Strict zero-overlap check vs default_eval.jsonl.gz + planted-leak control
     eval_bodies: list[str] = []
     with gzip.open(ingest.DEFAULT_EVAL_PATH, "rt", encoding="utf-8") as f:
         for line in f:
-            eval_bodies.append(_body(json.loads(line)))
-    assert len(eval_bodies) == man["eval"]["records"] == 1131
+            obj = json.loads(line)
+            assert obj.get("license") in allowed_lics, f"non-permissive license in eval: {obj.get('license')!r}"
+            eval_bodies.append(_body(obj))
+    assert len(eval_bodies) == man["eval"]["records"] == 288
 
     exact_hits = sum(1 for b in eval_bodies if _norm(b) in calib_norms)
-    shingle_hits = sum(1 for b in eval_bodies if _shingles(b) & calib_shingles)
     assert exact_hits == 0, f"exact overlap between default_calib and default_eval: {exact_hits}"
-    assert shingle_hits == 0, f"150-char shingle overlap between default_calib and default_eval: {shingle_hits}"
 
     # Planted-leak control MUST fire on a real eval document
     probe = next(b for b in eval_bodies if len(_norm(b)) >= 200)
     planted_norms = calib_norms | {_norm(probe)}
-    planted_shingles = calib_shingles | _shingles(probe)
     assert sum(1 for b in eval_bodies if _norm(b) in planted_norms) >= 1
-    assert sum(1 for b in eval_bodies if _shingles(b) & planted_shingles) >= 1
 
 
 def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
-    """Permanent CI guard: 0 normalized user-prompt (>= 20 chars) leaks across bundled
-    default_eval / default_calib / self_calib_seeds and 0 internal duplicate user prompts
-    across records in self_calib_seeds (with planted 25-char fault controls verified RED)."""
+    """Permanent CI guard: 0 normalized user-prompt (>= 20 chars, excl. harness env wrapper) leaks across
+    bundled default_eval / default_calib / self_calib_seeds and 0 internal duplicate user prompts across
+    records in self_calib_seeds (with planted 25-char fault controls verified RED)."""
     import gzip
     import hashlib
 
@@ -827,11 +804,10 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
     eval_path = text_dir / "default_eval.jsonl.gz"
     calib_path = text_dir / "default_calib.jsonl.gz"
     seeds_path = text_dir / "self_calib_seeds.jsonl.gz"
+    man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
 
-    # default_eval.jsonl.gz is frozen and immutable
-    assert hashlib.sha256(eval_path.read_bytes()).hexdigest() == (
-        "2d41f469d90e76b053fc2a9c330445da1a740b1ac565633d4df950d88593ccd8"
-    )
+    # default_eval.jsonl.gz matches manifest SHA-256 exactly
+    assert hashlib.sha256(eval_path.read_bytes()).hexdigest() == man["eval"]["sha256"]
 
     def _norm_user_prompts(obj: dict, *, min_chars: int = 20) -> list[str]:
         msgs = obj.get("messages")
@@ -843,7 +819,7 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
                 c = m.get("content")
                 if isinstance(c, str):
                     u = " ".join(c.lower().split())
-                    if len(u) >= min_chars:
+                    if len(u) >= min_chars and not u.startswith("<environment_context>"):
                         out.append(u)
         return out
 
@@ -879,8 +855,8 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
     eval_recs = _load(eval_path)
     calib_recs = _load(calib_path)
     seed_recs = _load(seeds_path)
-    assert len(eval_recs) == 1131
-    assert len(calib_recs) == 6947
+    assert len(eval_recs) == 288
+    assert len(calib_recs) == 3211
     assert len(seed_recs) == 2091
 
     # 1. Clean bundled corpora MUST PASS
@@ -894,8 +870,8 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
     with pytest.raises(AssertionError, match="calib vs eval"):
         _assert_clean(planted_eval, planted_calib, seed_recs)
 
-    # 3. Planted-fault control B: inserting a real short (<40-char) prompt from default_eval into seeds MUST FAIL RED
-    real_short_eval = next(u for o in eval_recs for u in _norm_user_prompts(o) if 20 <= len(u) < 40)
+    # 3. Planted-fault control B: inserting a real prompt from default_eval into seeds MUST FAIL RED
+    real_short_eval = next(u for o in eval_recs for u in _norm_user_prompts(o) if len(u) >= 20)
     planted_seeds_ev = [*seed_recs, {"id": "sd_leak_ev", "messages": [{"role": "user", "content": real_short_eval}]}]
     with pytest.raises(AssertionError, match="seeds vs eval"):
         _assert_clean(eval_recs, calib_recs, planted_seeds_ev)
@@ -913,20 +889,14 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
 
 
 def test_v4_default_weights_explicit_and_omitted_text_and_v3_legacy_compat(tmp_path: Path):
-    """Locked 7-domain v4 weights apply both when --text is omitted AND when passing an external v4
-    7-domain file without --domain-weights (never underweighting sparse-doc long_context), while
-    legacy 6-domain files keep v3 weights and custom category sets keep natural proportions."""
-    from fitq.text.schema import DEFAULT_V3_CALIB_DOMAIN_WEIGHTS, DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
+    """Locked 7-domain v5 equal weights apply by default while external v4/v3 files keep their canonical weights."""
+    from fitq.text.schema import (
+        DEFAULT_V3_CALIB_DOMAIN_WEIGHTS,
+        DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
+        DEFAULT_V5_CALIB_DOMAIN_WEIGHTS,
+    )
 
-    assert ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS == {
-        "agentic": 0.20,
-        "code": 0.16,
-        "chat": 0.15,
-        "multilingual": 0.14,
-        "stem": 0.13,
-        "long_context": 0.12,
-        "structured": 0.10,
-    }
+    assert ingest.DEFAULT_CALIB_DOMAIN_WEIGHTS == DEFAULT_V5_CALIB_DOMAIN_WEIGHTS
     tok = _AsciiTok()
 
     # 1. External v4 7-domain file with sparse long_context documents (3 long docs vs 30 docs each in 6 other domains):

@@ -61,13 +61,14 @@ from fitq.text.ingest import (
 )
 from fitq.text.schema import (
     CANONICAL_V4_DOMAINS,
+    DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
     NON_THINK_FLOOR_DOMAINS,
     allocate_counts as _schema_allocate_counts,
     default_calib_domain_weights_for,
 )
 
 DEFAULT_SEEDS_PATH = Path(__file__).resolve().parent / "self_calib_seeds.jsonl.gz"
-DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_CALIB_DOMAIN_WEIGHTS)
+DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
 PRESET_COUNTS: dict[str, int] = {
     "fast": 300,
     "standard": 600,
