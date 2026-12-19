@@ -78,6 +78,8 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--teacher-cache", default=None, help="Path to reuse/save BF16 teacher activation cache (.pt)")
     p.add_argument("--work", default=None, help="Scratch directory for splits and teacher cache")
     p.add_argument("--report", default=None, help="Optional JSON receipt output path")
+    p.add_argument("--rollback-out", default=None, help="Save original FP32 s_row scales to a reversible safetensors sidecar before patching")
+    p.add_argument("--revert", default=None, metavar="SIDECAR", help="Revert a healed checkpoint back to its exact original FP32 s_row scales using SIDECAR")
     p.add_argument("--controls", action="store_true", help="Run planted Controls A/B before training")
     p.add_argument("--seed", type=int, default=123, help="Random seed (default: 123)")
     p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
@@ -112,6 +114,20 @@ def _single_gpu_device(gpus: list[str], device_arg: str) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
+    if a.revert:
+        from fitq.heal.patcher import revert_srow_rollback_sidecar
+
+        try:
+            rec = revert_srow_rollback_sidecar(a.quant, a.revert)
+        except Exception as exc:
+            print(f"fitq heal --revert: FAILED: {exc}", file=sys.stderr)
+            return 1
+        print(
+            f"[fitq heal REVERTED] {a.quant} restored from {a.revert} "
+            f"(exact_sha256={rec.get('restored_exact_sha256')}, weights_sha256={str(rec.get('weights_sha256') or '')[:16]}...)",
+            flush=True,
+        )
+        return 0
     if a.out is not None and a.in_place:
         print("fitq heal: pass either --out DIR or --in-place, not both", file=sys.stderr)
         return 2
@@ -165,6 +181,15 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     try:
+        if a.rollback_out:
+            from fitq.heal.patcher import save_srow_rollback_sidecar
+
+            rb = save_srow_rollback_sidecar(a.quant, a.rollback_out)
+            print(
+                f"[fitq heal] Saved reversible rollback sidecar: {rb['sidecar_path']} "
+                f"({rb['tensor_count']} tensors, {rb['sidecar_bytes'] / (1024 * 1024):.1f} MiB)",
+                flush=True,
+            )
         res = heal_checkpoint(
             a.orig,
             a.quant,

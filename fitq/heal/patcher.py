@@ -490,3 +490,126 @@ def patch_fitq2_srow(
                 except OSError:
                     pass
         raise
+
+
+def save_srow_rollback_sidecar(
+    ckpt_dir: Path | str,
+    sidecar_path: Path | str,
+) -> dict[str, Any]:
+    """Snapshot all original ``FP32 s_row`` tensors + ``weights_sha256`` into a reversible safetensors sidecar."""
+    from safetensors.torch import save_file
+
+    src_p = Path(ckpt_dir)
+    src_manifest = resolve_weights_path(src_p)
+    if not src_manifest.is_file() or not is_v2_manifest_path(src_manifest):
+        raise PatchFitq2Error(f"{src_manifest}: FITQ 2.0 manifest not found for rollback sidecar")
+    src_folder = src_manifest.parent
+    _h, hdr, _raw = read_manifest_text(src_manifest)
+    meta = hdr["meta"]
+    tensors_meta = hdr.get("tensors") or {}
+    shards_meta = meta.get("shards") or [{"file": meta.get("weights_file", f"model{SAFETENSORS_EXT}")}]
+    base_wsha = str(meta.get("weights_sha256") or "")
+
+    shard_st_headers: list[dict[str, Any]] = []
+    shard_data_offsets: list[int] = []
+    for sm in shards_meta:
+        sp = src_folder / sm["file"]
+        with open(sp, "rb") as sf:
+            doff, st_hdr, _ = read_safetensors_header(sf, sp.stat().st_size, str(sp))
+        shard_st_headers.append(st_hdr)
+        shard_data_offsets.append(doff)
+
+    # Snapshot ONLY 'packed' tensors' FP32 s_row bytes (matching patch_fitq2_srow's exact scope)
+    srows: dict[str, torch.Tensor] = {}
+    by_shard: dict[int, list[tuple[str, int, int]]] = {}
+    for tname, ent in tensors_meta.items():
+        if ent.get("kind") != "packed":
+            continue
+        si = int(ent["shard"])
+        st_name = (ent.get("parts") or {}).get("s_row")
+        if not st_name:
+            continue
+        st_ent = shard_st_headers[si].get(st_name)
+        if not isinstance(st_ent, dict):
+            continue
+        s0, s1 = int(st_ent["data_offsets"][0]), int(st_ent["data_offsets"][1])
+        doff = shard_data_offsets[si]
+        by_shard.setdefault(si, []).append((tname, doff + s0, s1 - s0))
+
+    for si, items in by_shard.items():
+        sp = src_folder / shards_meta[si]["file"]
+        with open(sp, "rb") as f:
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                for tname, abs_off, nbytes in items:
+                    raw_b = bytes(mm[abs_off : abs_off + nbytes])
+                    arr = np.frombuffer(raw_b, dtype="<f4").copy()
+                    srows[tname] = torch.from_numpy(arr)
+
+    if not srows:
+        raise PatchFitq2Error(f"{src_p}: no packed FP32 s_row tensors found to snapshot")
+
+    out_p = Path(sidecar_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    tmp_p = out_p.with_name(out_p.name + ".tmp")
+    save_file(
+        srows,
+        str(tmp_p),
+        metadata={
+            "format": "fitq2-srow-rollback/1",
+            "base_weights_sha256": base_wsha,
+            "tensor_count": str(len(srows)),
+        },
+    )
+    os.replace(tmp_p, out_p)
+    return {
+        "ok": True,
+        "sidecar_path": str(out_p),
+        "tensor_count": len(srows),
+        "base_weights_sha256": base_wsha,
+        "sidecar_bytes": int(out_p.stat().st_size),
+    }
+
+
+def revert_srow_rollback_sidecar(
+    ckpt_dir: Path | str,
+    sidecar_path: Path | str,
+    *,
+    write_sha256: bool = True,
+    workers: int | None = None,
+) -> dict[str, Any]:
+    """Restore original ``FP32 s_row`` tensors from a rollback sidecar and verify exact ``weights_sha256``."""
+    from safetensors import safe_open
+
+    sc_p = Path(sidecar_path)
+    if not sc_p.is_file():
+        raise PatchFitq2Error(f"{sc_p}: rollback sidecar not found")
+
+    srows: dict[str, torch.Tensor] = {}
+    with safe_open(str(sc_p), framework="pt", device="cpu") as sf:
+        md = sf.metadata() or {}
+        if md.get("format") != "fitq2-srow-rollback/1":
+            raise PatchFitq2Error(f"{sc_p}: unexpected rollback sidecar format {md.get('format')!r}")
+        want_wsha = str(md.get("base_weights_sha256") or "")
+        for k in sf.keys():
+            srows[k] = sf.get_tensor(k).float().contiguous()
+
+    if not srows:
+        raise PatchFitq2Error(f"{sc_p}: rollback sidecar contains 0 tensors")
+
+    receipt = patch_fitq2_srow(
+        ckpt_dir,
+        None,
+        srows,
+        in_place=True,
+        write_sha256=write_sha256,
+        workers=workers,
+    )
+    got_wsha = str(receipt.get("weights_sha256") or "")
+    if want_wsha and got_wsha != want_wsha:
+        raise PatchFitq2Error(
+            f"rollback weights_sha256 mismatch: restored {got_wsha[:16]} != original {want_wsha[:16]}"
+        )
+    receipt["reverted_from"] = str(sc_p)
+    receipt["restored_exact_sha256"] = bool(want_wsha and got_wsha == want_wsha)
+    return receipt
+

@@ -18,6 +18,7 @@ DEFAULT_MAX_SYSTEM_CHARS = 4096
 DEFAULT_MAX_TOKENS = 2_000_000
 DEFAULT_MAX_SESSION_TOKENS = 16_384
 DEFAULT_MIN_SESSION_TOKENS = 200
+DEFAULT_DEDUP_COSINE = 0.92
 
 _TOKEN_COUNT_RE = re.compile(r"^\s*([0-9][0-9_,]*(?:\.[0-9]+)?)\s*([kmgb]|ki|mi|gi)?\s*$", re.IGNORECASE)
 _TOKEN_SUFFIX_MULT: dict[str, int] = {
@@ -868,3 +869,269 @@ def slice_marathon_messages(
     if not slices:
         return [messages], False
     return slices, True
+
+
+# ---------------------------------------------------------------------------
+# Fast CPU Near-Duplicate Collapse & Active-Repo Worktree-Collapsed Discovery
+# ---------------------------------------------------------------------------
+_WORD_TOK_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{1,31}")
+
+
+def _session_visible_text(messages: list[dict[str, Any]], *, max_chars: int = 16_000) -> str:
+    """Extract user + assistant text (plus tool names/args, skipping bulky tool stdout) for near-dup fingerprinting."""
+    parts: list[str] = []
+    tot = 0
+    for m in messages:
+        role = m.get("role")
+        if role not in ("user", "assistant"):
+            continue
+        c = str(m.get("content") or "").strip()
+        if c and c != LATE_SLICE_USER_BRIDGE:
+            parts.append(c)
+            tot += len(c)
+        if role == "assistant":
+            for tc in (m.get("tool_calls") or []):
+                if isinstance(tc, dict):
+                    fn = tc.get("function") or {}
+                    nm = str(fn.get("name") or "")
+                    ar = str(fn.get("arguments") or "")[:300]
+                    if nm or ar:
+                        parts.append(f"{nm} {ar}")
+                        tot += len(nm) + len(ar)
+        if tot >= max_chars:
+            break
+    return "\n".join(parts)[:max_chars]
+
+
+def _hashed_tfidf_vec(text: str, *, dim: int = 2048) -> tuple["Any", int]:
+    """Zero-dependency L2-normalized hashed word+bigram feature vector (numpy float32) + unique word count."""
+    import numpy as np
+
+    vec = np.zeros(dim, dtype=np.float32)
+    toks = _WORD_TOK_RE.findall(text.lower())
+    if not toks:
+        return vec, 0
+    if len(toks) > 2500:
+        toks = toks[:2500]
+    n_uniq = len(set(toks))
+    prev = ""
+    for w in toks:
+        h1 = int.from_bytes(hashlib.blake2b(w.encode("utf-8"), digest_size=4).digest(), "little") % dim
+        vec[h1] += 1.0
+        if prev:
+            bg = f"{prev}_{w}"
+            h2 = int.from_bytes(hashlib.blake2b(bg.encode("utf-8"), digest_size=4).digest(), "little") % dim
+            vec[h2] += 0.7
+        prev = w
+    np.log1p(vec, out=vec)
+    norm = float(np.linalg.norm(vec))
+    if norm > 1e-9:
+        vec /= norm
+    return vec, n_uniq
+
+
+def dedup_near_duplicate_sessions(
+    sessions: list[Any],
+    *,
+    max_cosine: float = DEFAULT_DEDUP_COSINE,
+    min_unique_words: int = 25,
+) -> tuple[list[Any], int]:
+    """Collapse exact and near-duplicate sessions on CPU while preserving priority order and marathon siblings.
+
+    Drops exact text clones unconditionally and drops fuzzy near-duplicates (cosine >= ``max_cosine``)
+    for rich sessions (>= ``min_unique_words`` unique tokens) from different ``session_id``s.
+    Returns ``(kept_sessions, dropped_count)``.
+    """
+    if max_cosine <= 0.0 or max_cosine >= 1.0 or len(sessions) <= 1:
+        return list(sessions), 0
+
+    import numpy as np
+
+    kept: list[Any] = []
+    kept_vecs: list[np.ndarray] = []
+    kept_sids: set[str] = set()
+    kept_hashes: set[str] = set()
+    dropped = 0
+    thresh = float(max_cosine)
+
+    for seg in sessions:
+        sid = getattr(seg, "session_id", None)
+        if sid is not None and sid in kept_sids:
+            kept.append(seg)
+            continue
+        txt = _session_visible_text(getattr(seg, "messages", []))
+        thash = hashlib.sha256(txt.encode("utf-8")).hexdigest() if txt else ""
+        if thash and thash in kept_hashes:
+            dropped += 1
+            continue
+        vec, n_uniq = _hashed_tfidf_vec(txt)
+        is_dup = False
+        if n_uniq >= min_unique_words and kept_vecs and float(np.dot(vec, vec)) > 0.5:
+            mat = np.stack(kept_vecs, axis=0)
+            sims = mat @ vec
+            if float(sims.max()) >= thresh:
+                is_dup = True
+        if is_dup:
+            dropped += 1
+            continue
+        kept.append(seg)
+        if thash:
+            kept_hashes.add(thash)
+        if n_uniq >= min_unique_words:
+            kept_vecs.append(vec)
+        if sid is not None:
+            kept_sids.add(sid)
+
+    return kept, dropped
+
+
+_CODE_EXTS: frozenset[str] = frozenset({
+    ".py", ".rs", ".zig", ".c", ".h", ".cc", ".cpp", ".hpp", ".cu", ".cuh", ".metal",
+    ".ts", ".tsx", ".js", ".jsx", ".go", ".java", ".kt", ".swift", ".rb", ".sh", ".sql",
+    ".toml", ".yaml", ".yml", ".cmake", ".mk",
+})
+_IGNORE_DIRS: frozenset[str] = frozenset({
+    ".git", ".hg", ".svn", "node_modules", "target", "build", "dist", "out",
+    "__pycache__", ".venv", "venv", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    "vendor", "third_party", "zig-cache", "zig-out", ".next", ".turbo",
+})
+
+
+def resolve_canonical_git_root(cwd: str | "Any") -> "Any":
+    """Walk up from ``cwd`` to find its canonical git repository root, collapsing git worktrees."""
+    from pathlib import Path
+
+    try:
+        cur = Path(str(cwd)).expanduser().resolve()
+    except OSError:
+        return None
+    if cur.is_file():
+        cur = cur.parent
+    if not cur.is_dir():
+        return None
+    for parent in (cur, *cur.parents):
+        dot_git = parent / ".git"
+        if dot_git.is_dir():
+            return parent
+        if dot_git.is_file():
+            try:
+                raw = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if raw.lower().startswith("gitdir:"):
+                    gpath = Path(raw.split(":", 1)[1].strip())
+                    if not gpath.is_absolute():
+                        gpath = (parent / gpath).resolve()
+                    else:
+                        gpath = gpath.resolve()
+                    # Linked worktree: <main_repo>/.git/worktrees/<name>
+                    parts = list(gpath.parts)
+                    for i in range(len(parts) - 2, 0, -1):
+                        if parts[i] == ".git" and i + 1 < len(parts) and parts[i + 1] == "worktrees":
+                            return Path(*parts[:i])
+                    return parent
+            except OSError:
+                return parent
+    return None
+
+
+def collect_active_repo_code_chunks(
+    cwds: list[str],
+    *,
+    max_tokens: int,
+    redact: bool = True,
+    chunk_chars: int = 8000,
+    max_line_len: int = 400,
+    max_file_bytes: int = 256_000,
+) -> list[dict[str, Any]]:
+    """Collect clean, worktree-collapsed source code chunks from active repos discovered in session ``cwd``s."""
+    import os
+    from pathlib import Path
+
+    if max_tokens <= 0 or not cwds:
+        return []
+
+    roots: list[Path] = []
+    seen_roots: set[Path] = set()
+    for raw_c in cwds:
+        if not raw_c:
+            continue
+        r = resolve_canonical_git_root(raw_c)
+        if r is not None and r not in seen_roots:
+            seen_roots.add(r)
+            roots.append(r)
+    if not roots:
+        return []
+
+    # Round-robin across canonical repos (newest-modified code files first)
+    repo_files: list[list[tuple[float, Path, Path]]] = []
+    for r in roots:
+        files_r: list[tuple[float, Path, Path]] = []
+        for dirpath, dirnames, filenames in os.walk(r):
+            dirnames[:] = sorted(d for d in dirnames if d not in _IGNORE_DIRS and not d.startswith("."))
+            for fn in sorted(filenames):
+                fp = Path(dirpath) / fn
+                if fp.suffix.lower() not in _CODE_EXTS:
+                    continue
+                try:
+                    st = fp.stat()
+                except OSError:
+                    continue
+                if st.st_size < 200 or st.st_size > max_file_bytes:
+                    continue
+                files_r.append((float(st.st_mtime), r, fp))
+        files_r.sort(key=lambda t: (-t[0], str(t[2])))
+        if files_r:
+            repo_files.append(files_r)
+
+    out: list[dict[str, Any]] = []
+    used_toks = 0
+    idxs = [0] * len(repo_files)
+    active = list(range(len(repo_files)))
+
+    while active and used_toks < max_tokens:
+        next_active: list[int] = []
+        for ri in active:
+            if used_toks >= max_tokens:
+                break
+            flist = repo_files[ri]
+            while idxs[ri] < len(flist) and used_toks < max_tokens:
+                mtime, root_p, fp = flist[idxs[ri]]
+                idxs[ri] += 1
+                try:
+                    raw = fp.read_text(encoding="utf-8", errors="strict")
+                except (OSError, UnicodeDecodeError):
+                    continue
+                if "\x00" in raw:
+                    continue
+                lines = raw.splitlines()
+                if not lines or any(len(ln) > max_line_len for ln in lines[:200]):
+                    continue
+                text = raw[:chunk_chars].strip()
+                if len(text) < 200:
+                    continue
+                n_red = 0
+                if redact:
+                    text, n_red = redact_secrets(text)
+                rel = str(fp.relative_to(root_p))
+                proj = root_p.name
+                est_tok = max(1, len(text) // 4)
+                sid = f"repo_{hashlib.sha256(f'{proj}\0{rel}'.encode('utf-8')).hexdigest()[:16]}"
+                out.append({
+                    "category": "code",
+                    "source": "local_repo",
+                    "project": proj,
+                    "session_id": sid,
+                    "timestamp": int(round(mtime)),
+                    "secrets_redacted": n_red,
+                    "estimated_tokens": est_tok,
+                    "messages": [
+                        {"role": "user", "content": f"Show the source file `{rel}` from project `{proj}`."},
+                        {"role": "assistant", "content": f"```{fp.suffix.lstrip('.')}\n{text}\n```"},
+                    ],
+                })
+                used_toks += est_tok
+                break
+            if idxs[ri] < len(flist):
+                next_active.append(ri)
+        active = next_active
+
+    return out

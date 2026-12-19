@@ -322,6 +322,12 @@ def _load_prebuilt_dir_domains_and_docs(
             if isinstance(raw, list) and len(raw) >= n_tot:
                 doms = [str(x).strip() or "default" for x in raw[:n_tot]]
                 break
+        if len(set(doms)) <= 1:
+            raw_sd = meta.get("row_sub_domains")
+            if isinstance(raw_sd, list) and len(raw_sd) >= n_tot:
+                sd_vals = [str(x or "").strip() or doms[i] for i, x in enumerate(raw_sd[:n_tot])]
+                if len(set(sd_vals)) >= 2:
+                    doms = sd_vals
         for k in ("row_doc_ids", "doc_ids", "row_source_ids"):
             raw_d = meta.get(k)
             if isinstance(raw_d, list) and len(raw_d) >= n_tot:

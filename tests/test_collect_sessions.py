@@ -1839,3 +1839,86 @@ def test_tool_schema_synthesis_terminal_noise_and_antigravity_subagent_recovery(
     assert main_s.tools and main_s.tools[0]["function"]["name"] == "run_command"
 
 
+def test_lineage_exclude_list_projects_dedup_and_worktree_code_slice(tmp_path: Path, capsys):
+    from fitq.text.session_hygiene import dedup_near_duplicate_sessions, resolve_canonical_git_root
+
+    # 1. Lineage preserved across marathon slices (same session_id, slice_index 0 vs 1)
+    m_file = tmp_path / "marathon_lineage.jsonl"
+    _write_jsonl(m_file, [{"messages": _build_marathon_messages(n_turns=24, autonomous_tail=False), "cwd": "/workspace/alpha"}])
+    res_m = fq_sessions.collect_sessions(paths=[m_file], max_session_tokens="2K", dedup_cosine=0.0)
+    assert len(res_m.sessions) == 2
+    r0, r1 = res_m.sessions[0].to_jsonl_record(), res_m.sessions[1].to_jsonl_record()
+    assert r0["session_id"] == r1["session_id"]
+    assert "slice_index" not in r0 and r1["slice_index"] == 1
+    assert r0["project"] == "alpha" and r1["project"] == "alpha"
+
+    # 2. --list-projects and --exclude-project
+    home = tmp_path / "home"
+    ts = 1_797_500_000.0
+    _write_sized_claude(
+        home / ".claude" / "projects" / "-Users-dev-Projects-keep-engine" / "k1.jsonl",
+        cwd="/Users/dev/Projects/keep-engine", tag="keep_eng", approx_tokens=500, mtime=ts,
+    )
+    _write_sized_claude(
+        home / ".claude" / "projects" / "-Users-dev-Projects-personal-notes" / "p1.jsonl",
+        cwd="/Users/dev/Projects/personal-notes", tag="p_notes", approx_tokens=500, mtime=ts,
+    )
+    assert collect_cli.main(["--list-projects"], home_dir=home) == 0
+    inv_out = capsys.readouterr().out
+    assert "keep-engine" in inv_out and "personal-notes" in inv_out
+
+    res_ex = fq_sessions.collect_sessions(
+        sources=["claude"], exclude_projects=["personal-notes"], home_dir=home, min_session_tokens=0,
+    )
+    assert len(res_ex.sessions) == 1
+    assert res_ex.sessions[0].project == "keep-engine"
+
+    # 3. CPU near-duplicate collapse drops rich clones while keeping distinct sessions and sibling slices
+    rich_a = (
+        "Refactor the CUDA Ampere warp shuffle kernel for two-sided LDLQ block quantization across "
+        "grouped MoE experts, aligning shared memory bank stride padding and verifying bit-exact "
+        "dequantization against the Python reference harness on sm_80 with compute-sanitizer memcheck."
+    )
+    rich_a_near = rich_a + " Also check racecheck zero errors."
+    rich_b = (
+        "Configure PostgreSQL logical replication slots with wal2json streaming into Apache Kafka "
+        "partitions, tuning consumer group rebalance timeouts, schema registry Avro compatibility, "
+        "and Prometheus alerting thresholds for dead-letter queue lag."
+    )
+    s1 = fq_sessions.ParsedSession(source="omp", origin_path="a1", session_id="sid_a1", messages=[{"role": "user", "content": rich_a}, {"role": "assistant", "content": rich_a}])
+    s1_sib = fq_sessions.ParsedSession(source="omp", origin_path="a1", session_id="sid_a1", slice_index=1, messages=[{"role": "user", "content": rich_a}, {"role": "assistant", "content": rich_a}])
+    s2_dup = fq_sessions.ParsedSession(source="omp", origin_path="a2", session_id="sid_a2", messages=[{"role": "user", "content": rich_a_near}, {"role": "assistant", "content": rich_a_near}])
+    s3_diff = fq_sessions.ParsedSession(source="omp", origin_path="b1", session_id="sid_b1", messages=[{"role": "user", "content": rich_b}, {"role": "assistant", "content": rich_b}])
+    kept, n_drop = dedup_near_duplicate_sessions([s1, s1_sib, s2_dup, s3_diff], max_cosine=0.92)
+    assert n_drop == 1
+    assert [x.session_id for x in kept] == ["sid_a1", "sid_a1", "sid_b1"]
+
+    # 4. Worktree-collapsed active-repo code slice (--include-code) + secret redaction
+    main_repo = tmp_path / "my-engine"
+    (main_repo / ".git" / "worktrees" / "wt1").mkdir(parents=True)
+    (main_repo / "src").mkdir(parents=True)
+    (main_repo / "src" / "kernel.zig").write_text(
+        'const std = @import("std");\n'
+        f'// API_KEY={PLANTED_SECRETS["openai_sk"]}\n'
+        + ("pub fn gemv_tile(x: f32) f32 { return x * 2.0; }\n" * 20),
+        encoding="utf-8",
+    )
+    wt_repo = tmp_path / "my-engine-wt1"
+    wt_repo.mkdir()
+    (wt_repo / ".git").write_text(f"gitdir: {main_repo / '.git' / 'worktrees' / 'wt1'}\n", encoding="utf-8")
+    assert resolve_canonical_git_root(wt_repo) == main_repo.resolve()
+
+    wt_ses = tmp_path / "wt_ses.jsonl"
+    _write_sized_claude(wt_ses, cwd=str(wt_repo), tag="wt_zig", approx_tokens=400, mtime=ts)
+    res_code = fq_sessions.collect_sessions(
+        paths=[wt_ses], include_code=True, max_tokens="2K", min_session_tokens=0, dedup_cosine=0.0,
+    )
+    assert res_code.stats.code_chunks_added >= 1
+    code_segs = [s for s in res_code.sessions if s.source == "local_repo"]
+    assert code_segs and code_segs[0].category == "code" and code_segs[0].project == "my-engine"
+    code_txt = json.dumps(code_segs[0].to_jsonl_record())
+    assert PLANTED_SECRETS["openai_sk"] not in code_txt
+    assert REDACTED_TOKEN in code_txt
+
+
+

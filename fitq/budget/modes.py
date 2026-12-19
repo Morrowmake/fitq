@@ -64,6 +64,7 @@ def effective_personal_gamma(
         "gamma_effective": g_req,
         "reliability": 1.0,
         "rows": None,
+        "distinct_sessions": None,
         "scored_tokens": None,
     }
     if g_req <= 0.0 or pers_sensitivity_dir is None:
@@ -71,10 +72,15 @@ def effective_personal_gamma(
     from fitq.budget.automap import _iter_sens_docs
 
     n_rows: int | None = None
+    n_sessions: int | None = None
     tot_toks: int | None = None
     for _fp, doc in _iter_sens_docs(pers_sensitivity_dir):
         if isinstance(doc.get("rows"), (int, float)) and not isinstance(doc.get("rows"), bool):
             n_rows = int(doc["rows"])
+        for sk in ("distinct_sessions", "base_distinct_sessions"):
+            if isinstance(doc.get(sk), (int, float)) and not isinstance(doc.get(sk), bool):
+                n_sessions = int(doc[sk])
+                break
         dst = doc.get("domain_scored_tokens")
         if isinstance(dst, dict) and dst:
             tok_sum = 0
@@ -82,10 +88,11 @@ def effective_personal_gamma(
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
                     tok_sum += int(v)
             tot_toks = tok_sum
-        if n_rows is not None or tot_toks is not None:
+        if n_rows is not None or tot_toks is not None or n_sessions is not None:
             break
 
     meta["rows"] = n_rows
+    meta["distinct_sessions"] = n_sessions
     meta["scored_tokens"] = tot_toks
     if tot_toks is not None and tot_toks <= 0:
         raise FisherSensitivityError(
@@ -94,13 +101,14 @@ def effective_personal_gamma(
         )
 
     rel = 1.0
-    if n_rows is not None and n_rows < int(min_full_rows):
-        if n_rows <= 0:
+    eff_units = n_sessions if n_sessions is not None else n_rows
+    if eff_units is not None and eff_units < int(min_full_rows):
+        if eff_units <= 0:
             raise FisherSensitivityError(
-                f"personal sensitivity directory {pers_sensitivity_dir} has {n_rows} rows"
+                f"personal sensitivity directory {pers_sensitivity_dir} has {eff_units} independent sessions/rows"
             )
         norm_r = float(min_full_rows) / (float(min_full_rows) + float(prior_rows))
-        rel = min(rel, (float(n_rows) / (float(n_rows) + float(prior_rows))) / norm_r)
+        rel = min(rel, (float(eff_units) / (float(eff_units) + float(prior_rows))) / norm_r)
     if tot_toks is not None and tot_toks < int(min_full_tokens):
         norm_t = float(min_full_tokens) / (float(min_full_tokens) + float(prior_tokens))
         rel = min(rel, (float(tot_toks) / (float(tot_toks) + float(prior_tokens))) / norm_t)
@@ -210,7 +218,12 @@ def compute_convex_personal_expert_weights(
     )
     if gen_blended is None:
         gen_blended = load_raw_expert_fisher(gen_sensitivity_dir, int(n_experts))
-    pers_eb = load_raw_expert_fisher(pers_sensitivity_dir, int(n_experts))
+    # Use the identical blended estimator on the personal path so identical data reproduces the exact general map!
+    pers_blended = load_expert_fisher_weights(
+        pers_sensitivity_dir, int(n_experts), beta=float(gen_beta), scoring_mode="blended",
+    )
+    pers_is_blended = pers_blended is not None
+    pers_eb = pers_blended if pers_is_blended else load_raw_expert_fisher(pers_sensitivity_dir, int(n_experts))
     if not gen_blended and not pers_eb:
         return None
 
@@ -246,7 +259,7 @@ def compute_convex_personal_expert_weights(
                 qg = None
             if p_vec is not None:
                 pa_raw = np.maximum(np.asarray(p_vec, dtype=np.float64), 0.0)
-                pa_damped = np.power(pa_raw, b_val) if b_val > 0.0 else np.ones_like(pa_raw)
+                pa_damped = pa_raw if pers_is_blended else (np.power(pa_raw, b_val) if b_val > 0.0 else np.ones_like(pa_raw))
                 pa_sum = float(pa_damped.sum())
                 qp = (pa_damped / pa_sum) if pa_sum > 1e-18 else None
             else:
@@ -270,6 +283,111 @@ def compute_convex_personal_expert_weights(
             out[kind][lay] = w.tolist()
             found = True
     return out if found else None
+
+
+def generate_with_reserve_floor(
+    *,
+    generate_fn: Any,
+    model_dir: Path,
+    bpw: float,
+    sensitivity_dir: Path | str,
+    personal_sensitivity_dir: Path | str,
+    personal_reserve_tol_pct: float,
+    personal_layer_weight: float | None,
+    base_kw: dict[str, Any],
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, Any]:
+    """Bitrate-agnostic Reserve-Floor personalisation: guarantee every unit >= general B_floor."""
+    tol_req = float(personal_reserve_tol_pct)
+    if not math.isfinite(tol_req) or tol_req < 0.0:
+        raise error_cls(f"personal_reserve_tol_pct must be finite >= 0, got {personal_reserve_tol_pct!r}")
+    _, rel_meta = effective_personal_gamma(1.0, personal_sensitivity_dir)
+    rel = float(rel_meta["reliability"])
+    eff_tol = tol_req * rel
+
+    gen_full = generate_fn(model_dir, bpw=float(bpw), **base_kw)
+    if eff_tol <= 1e-6 or not gen_full["summary"].get("is_moe", False):
+        gen_full["summary"]["reserve_floor_bpw"] = round(float(bpw), 4)
+        gen_full["summary"]["reserve_bpw"] = 0.0
+        gen_full["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
+        gen_full["summary"]["reserve_reliability"] = round(rel, 6)
+        return gen_full
+
+    d0 = float(gen_full["summary"]["predicted_damage_proxy"])
+    d_lim = d0 * (1.0 + eff_tol / 100.0)
+    lo_b = max(1.0, float(bpw) - 0.50)
+    hi_b = float(bpw)
+    best_floor_res: dict[str, Any] | None = None
+    for _ in range(7):
+        mid_b = 0.5 * (lo_b + hi_b)
+        cand = generate_fn(model_dir, bpw=mid_b, _return_floor_widths=True, **base_kw)
+        dm = float(cand["summary"]["predicted_damage_proxy"])
+        if dm <= d_lim:
+            hi_b = mid_b
+            best_floor_res = cand
+        else:
+            lo_b = mid_b
+
+    if best_floor_res is None or hi_b >= float(bpw) - 1e-4:
+        gen_full["summary"]["reserve_floor_bpw"] = round(float(bpw), 4)
+        gen_full["summary"]["reserve_bpw"] = 0.0
+        gen_full["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
+        gen_full["summary"]["reserve_reliability"] = round(rel, 6)
+        return gen_full
+
+    pers_res = generate_fn(
+        model_dir,
+        bpw=float(bpw),
+        personal_sensitivity_dir=personal_sensitivity_dir,
+        personal_layer_weight=1.0 if personal_layer_weight is None else float(personal_layer_weight),
+        _floor_dense_widths=best_floor_res.get("_floor_dense_widths"),
+        _floor_expert_widths=best_floor_res.get("_floor_expert_widths"),
+        **base_kw,
+    )
+    pers_res["summary"]["reserve_floor_bpw"] = round(float(hi_b), 4)
+    pers_res["summary"]["reserve_bpw"] = round(float(bpw) - float(hi_b), 4)
+    pers_res["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
+    pers_res["summary"]["reserve_reliability"] = round(rel, 6)
+    return pers_res
+
+
+def _load_routed_energy(
+    sensitivity_dir: Path | str | None,
+) -> dict[str, dict[str, dict[int, list[float]]]] | None:
+    """Load optional per-domain, per-layer MoE routed output-perturbation energy from ``sensitivity_dir``."""
+    from fitq.budget.automap import _accum_domain_layer_vecs, _iter_sens_docs
+
+    merged: dict[str, dict[str, dict[int, list[float]]]] = {"gate_up": {}, "down": {}, "counts": {}}
+    key_map = (("gate_up", ("gate_up", "gate_up_out")), ("down", ("down", "down_out")), ("counts", ("counts",)))
+    for _fp, doc in _iter_sens_docs(sensitivity_dir):
+        re_doc = doc.get("routed_energy")
+        if not isinstance(re_doc, dict) or not re_doc:
+            continue
+        for dst_sec, src_keys in key_map:
+            sec_obj = next((re_doc[sk] for sk in src_keys if isinstance(re_doc.get(sk), dict) and re_doc[sk]), None)
+            if sec_obj is not None:
+                _accum_domain_layer_vecs(merged[dst_sec], sec_obj, clamp_nonneg=True)
+    return merged if (merged["gate_up"] or merged["down"]) else None
+
+
+def _combine_domain_vectors(
+    dom_vecs: list,
+    *,
+    combine: str = "max",
+    max_weight: float = 0.7,
+):
+    um = np.maximum.reduce(dom_vecs)
+    uw = np.mean(dom_vecs, axis=0)
+    if combine == "max":
+        v = um
+    elif combine == "blend":
+        a = float(max_weight)
+        v = a * (um / max(1e-12, float(um.mean()))) + (1.0 - a) * (uw / max(1e-12, float(uw.mean())))
+    elif combine == "pnorm":
+        v = (np.mean([vk ** 4.0 for vk in dom_vecs], axis=0)) ** 0.25
+    else:
+        v = uw
+    return v / max(1e-12, float(v.mean()))
 
 
 def resolve_alloc_mode(

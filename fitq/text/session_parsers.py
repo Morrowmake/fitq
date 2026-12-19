@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 import gzip
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -186,6 +187,8 @@ class ParsedSession:
     timestamp: float | None = None
     cwd: str | None = None
     project: str | None = None
+    session_id: str | None = None
+    slice_index: int = 0
     repaired_turns: int = 0
     secrets_redacted: int = 0
     truncated_tool_results: int = 0
@@ -204,6 +207,14 @@ class ParsedSession:
             "source": self.source,
             "messages": self.messages,
         }
+        if self.session_id:
+            rec["session_id"] = self.session_id
+        if self.slice_index > 0:
+            rec["slice_index"] = int(self.slice_index)
+        if self.project:
+            rec["project"] = self.project
+        if self.timestamp is not None and self.timestamp > 0:
+            rec["timestamp"] = int(round(float(self.timestamp)))
         if self.tools:
             rec["tools"] = self.tools
         return rec
@@ -226,6 +237,8 @@ def slice_parsed_session(seg: ParsedSession, max_session_tokens: int) -> tuple[l
                 timestamp=seg.timestamp,
                 cwd=seg.cwd,
                 project=seg.project,
+                session_id=seg.session_id,
+                slice_index=idx,
                 repaired_turns=seg.repaired_turns if idx == 0 else 0,
                 secrets_redacted=seg.secrets_redacted if idx == 0 else 0,
                 truncated_tool_results=seg.truncated_tool_results if idx == 0 else 0,
@@ -277,6 +290,7 @@ def finalize_segment(
     redact: bool = True,
     seen_system_blocks: dict[str, int] | None = None,
     category: str = "agentic",
+    session_id: str | None = None,
 ) -> ParsedSession | None:
     """Apply full hygiene pipeline to one raw message list and return a ``ParsedSession`` or ``None``."""
     cleaned: list[dict[str, Any]] = []
@@ -376,6 +390,11 @@ def finalize_segment(
 
     norm_cwd = normalize_workspace_uri(cwd)
     eff_project = (project.strip() if isinstance(project, str) and project.strip() else None) or project_name_from_cwd(norm_cwd)
+    eff_sid = (
+        session_id.strip()
+        if isinstance(session_id, str) and session_id.strip()
+        else f"{source}_{hashlib.sha256(f'{source}\0{origin_path}'.encode('utf-8')).hexdigest()[:16]}"
+    )
 
     return ParsedSession(
         source=source,
@@ -386,6 +405,8 @@ def finalize_segment(
         timestamp=timestamp,
         cwd=norm_cwd,
         project=eff_project,
+        session_id=eff_sid,
+        slice_index=0,
         repaired_turns=repaired_turns,
         secrets_redacted=n_redacted,
         truncated_tool_results=n_truncated,

@@ -31,6 +31,8 @@ class StructuredDoc:
     preserve_thinking: bool | None = None
     enable_thinking: bool | None = None
     unscored_prefix_turns: int = 0
+    session_id: str | None = None
+    project: str | None = None
 
 
 def open_text_auto(path: Path, *, errors: str | None = None):
@@ -63,16 +65,23 @@ def _record_to_structured_doc(
     else:
         cat = str(obj.get("category") or obj.get("kind") or default_cat).strip() or default_cat
     sub_dom, sub_lang = extract_record_tags(obj)
+    raw_sid = obj.get("session_id")
+    sid_val = str(raw_sid).strip() if isinstance(raw_sid, str) and raw_sid.strip() else None
+    raw_proj = obj.get("project")
+    proj_val = str(raw_proj).strip() if isinstance(raw_proj, str) and raw_proj.strip() else None
     msgs, plain = _extract_record_chat_or_text(obj)
     if msgs is not None:
         tools = _extract_record_tools(obj)
         re_val, pt_val, et_val = extract_thinking_controls(obj)
         raw_up = obj.get("unscored_prefix_turns")
         up_val = max(0, int(raw_up)) if isinstance(raw_up, int) and not isinstance(raw_up, bool) else 0
-        doc = StructuredDoc(cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val, up_val)
+        doc = StructuredDoc(
+            cat, msgs, "", tools, sub_dom, sub_lang, re_val, pt_val, et_val, up_val,
+            session_id=sid_val, project=proj_val,
+        )
         return doc, sum(_message_char_len(m) for m in msgs)
     if plain.strip():
-        return StructuredDoc(cat, None, plain, None, sub_dom, sub_lang), len(plain)
+        return StructuredDoc(cat, None, plain, None, sub_dom, sub_lang, session_id=sid_val, project=proj_val), len(plain)
     return None, 0
 
 

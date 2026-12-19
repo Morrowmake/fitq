@@ -1445,10 +1445,10 @@ def ingest_calibration_text(
         txt = _render_structured_doc(d, tok)
         if not txt.strip():
             continue
-        row_dh = dh or hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
+        row_dh = d.session_id or dh or hashlib.sha256(txt.encode("utf-8", errors="ignore")).hexdigest()[:16]
         by_cat.setdefault(d.category, []).append(txt)
         by_cat_docs.setdefault(d.category, []).append(d if d.messages is not None else None)
-        by_cat_sub_domains.setdefault(d.category, []).append(d.sub_domain)
+        by_cat_sub_domains.setdefault(d.category, []).append(d.sub_domain or d.project)
         by_cat_sub_langs.setdefault(d.category, []).append(d.sub_lang)
         by_cat_doc_ids.setdefault(d.category, []).append(row_dh)
     if not by_cat:
@@ -1720,6 +1720,8 @@ def ingest_calibration_text(
         (did if did else hashlib.sha256(bytes(str(r[: min(len(r), 256)]).encode("ascii"))).hexdigest()[:16])
         for _, r, _, _, _, _, _, did in all_tagged
     ]
+    base_distinct_sessions = len(set(row_doc_ids[: len(selected_base)])) if selected_base else 0
+    total_distinct_sessions = len(set(row_doc_ids)) if row_doc_ids else 0
     base_unbroken_rows = sum(1 for _, _, _, u, _, _, _, _ in selected_base if u)
     base_stitched_rows = len(selected_base) - base_unbroken_rows
     total_unbroken_rows = sum(1 for u in row_is_unbroken if u)
@@ -1883,8 +1885,10 @@ def ingest_calibration_text(
         manifest["row_sub_domains"] = row_sub_domains
     if any(sl is not None for sl in row_sub_langs):
         manifest["row_sub_langs"] = row_sub_langs
-    # Persist true root document IDs per emitted row (shared across multi-window chunks of the same doc)
+    # Persist true root document/session IDs per emitted row (shared across multi-window chunks & marathon slices)
     manifest["row_doc_ids"] = row_doc_ids
+    manifest["distinct_sessions"] = int(total_distinct_sessions)
+    manifest["base_distinct_sessions"] = int(base_distinct_sessions)
     _write_long_calib_files(
         out_path, long_rows_ids=long_rows_ids, long_row_lens=long_row_lens, long_row_cats=long_row_cats,
         long_row_sds=long_row_sds, long_seq_len=eff_long_seq_len, files_rec=files_rec, manifest=manifest,

@@ -997,6 +997,9 @@ def train_srow_healing(
     world_size: int = 1,
     grad_sync_fn: Callable[[list[nn.Parameter]], None] | None = None,
     val_eval_fn: Callable[[], dict[str, Any]] | None = None,
+    guard_val_cache: dict[str, Any] | None = None,
+    guard_val_eval_fn: Callable[[], dict[str, Any]] | None = None,
+    guard_max_regress_pct: float = 0.5,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Unified 1-GPU / Multi-GPU FP32 ``s_row`` training loop with smart early-stop and fast alpha sweep."""
     t0 = time.time()
@@ -1015,6 +1018,26 @@ def train_srow_healing(
         if val_eval_fn is not None:
             return val_eval_fn()
         return healer.eval_val(val_cache, eval_bs=eval_bs, logit_chunk=logit_chunk)
+
+    has_guard = (guard_val_eval_fn is not None) or (guard_val_cache is not None)
+
+    def _do_guard_val() -> dict[str, Any] | None:
+        if not has_guard:
+            return None
+        if guard_val_eval_fn is not None:
+            return guard_val_eval_fn()
+        assert guard_val_cache is not None
+        return healer.eval_val(guard_val_cache, eval_bs=eval_bs, logit_chunk=logit_chunk)
+
+    b0_guard = _do_guard_val()
+    b0_guard_kl = float(b0_guard["overall_kl"]) if b0_guard is not None else None
+    guard_limit = (
+        b0_guard_kl * (1.0 + max(0.0, float(guard_max_regress_pct)) / 100.0)
+        if b0_guard_kl is not None
+        else None
+    )
+    best_guard_kl = b0_guard_kl
+    guard_rejected_steps = 0
 
     b0_kl = float(b0_val["overall_kl"])
     best_kl = b0_kl
@@ -1091,6 +1114,9 @@ def train_srow_healing(
             v_kl = float(ev["overall_kl"])
             d_pct = 100.0 * (v_kl - b0_kl) / max(1e-12, b0_kl)
             dm_pct = 100.0 * (float(ev["domain_macro_kl"]) - float(b0_val["domain_macro_kl"])) / max(1e-12, float(b0_val["domain_macro_kl"]))
+            g_ev = _do_guard_val()
+            g_kl = float(g_ev["overall_kl"]) if g_ev is not None else None
+            g_ok = True if (g_kl is None or guard_limit is None) else (g_kl <= guard_limit + 1e-12)
             drift = healer.audit_delta()
             rec = {
                 "step": step,
@@ -1104,21 +1130,32 @@ def train_srow_healing(
                 "elapsed_s": round(time.time() - t0, 1),
                 "avg_step_s": round(train_only_s / max(1, steps_run), 3),
             }
+            if g_kl is not None and b0_guard_kl is not None:
+                rec["guard_val_kl"] = round(g_kl, 6)
+                rec["guard_val_delta_pct"] = round(100.0 * (g_kl - b0_guard_kl) / max(1e-12, b0_guard_kl), 3)
+                rec["guard_ok"] = bool(g_ok)
             trace.append(rec)
             if rank == 0:
+                g_msg = ""
+                if g_kl is not None and b0_guard_kl is not None:
+                    gd = 100.0 * (g_kl - b0_guard_kl) / max(1e-12, b0_guard_kl)
+                    g_msg = f" guard={g_kl:.5f} ({gd:+.2f}%, {'OK' if g_ok else 'REJECT'})"
                 print(
                     f"  [fitq heal s={step:03d}/{cfg.steps}] lr={cur_lr:.2e} val_kl={v_kl:.5f} "
-                    f"({d_pct:+.2f}%, macro {dm_pct:+.2f}%) rms_d={drift['rms_rel_delta']:.5f} "
+                    f"({d_pct:+.2f}%, macro {dm_pct:+.2f}%){g_msg} rms_d={drift['rms_rel_delta']:.5f} "
                     f"avg_step={rec['avg_step_s']:.2f}s t={rec['elapsed_s']:.1f}s",
                     flush=True,
                 )
-            if v_kl < best_kl - 1e-6:
+            if v_kl < best_kl - 1e-6 and g_ok:
                 best_kl = v_kl
                 best_step = step
                 best_snap = healer.snapshot_state()
                 best_val = ev
+                best_guard_kl = g_kl
                 no_improve_evals = 0
             else:
+                if v_kl < best_kl - 1e-6 and not g_ok:
+                    guard_rejected_steps += 1
                 no_improve_evals += 1
                 if cfg.early_stop_patience > 0 and no_improve_evals >= cfg.early_stop_patience:
                     if rank == 0:
@@ -1129,26 +1166,39 @@ def train_srow_healing(
                     break
 
     # Fast alpha damping sweep: skip re-evaluating alpha=1.0 (already measured at best_step!)
-    best_alpha = 1.0
+    best_alpha = 1.0 if best_step > 0 else 0.0
     alpha_sweep: dict[str, dict[str, Any]] = {}
-    for alpha in cfg.alpha_candidates:
-        if abs(float(alpha) - 1.0) < 1e-9:
-            d_pct = 100.0 * (float(best_val["overall_kl"]) - b0_kl) / max(1e-12, b0_kl)
-            alpha_sweep["1.0"] = {
-                "val_kl": round(float(best_val["overall_kl"]), 6),
-                "val_kl_delta_pct": round(d_pct, 3),
-                "reused_best_eval": True,
-            }
-            continue
-        healer.load_snapshot(best_snap, alpha=float(alpha))
-        ev_a = _do_val()
-        a_kl = float(ev_a["overall_kl"])
-        d_pct = 100.0 * (a_kl - b0_kl) / max(1e-12, b0_kl)
-        alpha_sweep[str(alpha)] = {"val_kl": round(a_kl, 6), "val_kl_delta_pct": round(d_pct, 3)}
-        if a_kl < best_kl:
-            best_kl = a_kl
-            best_alpha = float(alpha)
-            best_val = ev_a
+    if best_step > 0:
+        for alpha in cfg.alpha_candidates:
+            if abs(float(alpha) - 1.0) < 1e-9:
+                d_pct = 100.0 * (float(best_val["overall_kl"]) - b0_kl) / max(1e-12, b0_kl)
+                a_entry: dict[str, Any] = {
+                    "val_kl": round(float(best_val["overall_kl"]), 6),
+                    "val_kl_delta_pct": round(d_pct, 3),
+                    "reused_best_eval": True,
+                }
+                if best_guard_kl is not None and b0_guard_kl is not None:
+                    a_entry["guard_val_kl"] = round(best_guard_kl, 6)
+                    a_entry["guard_ok"] = True
+                alpha_sweep["1.0"] = a_entry
+                continue
+            healer.load_snapshot(best_snap, alpha=float(alpha))
+            ev_a = _do_val()
+            a_kl = float(ev_a["overall_kl"])
+            d_pct = 100.0 * (a_kl - b0_kl) / max(1e-12, b0_kl)
+            g_a_ev = _do_guard_val()
+            g_a_kl = float(g_a_ev["overall_kl"]) if g_a_ev is not None else None
+            g_a_ok = True if (g_a_kl is None or guard_limit is None) else (g_a_kl <= guard_limit + 1e-12)
+            a_entry = {"val_kl": round(a_kl, 6), "val_kl_delta_pct": round(d_pct, 3)}
+            if g_a_kl is not None:
+                a_entry["guard_val_kl"] = round(g_a_kl, 6)
+                a_entry["guard_ok"] = bool(g_a_ok)
+            alpha_sweep[str(alpha)] = a_entry
+            if a_kl < best_kl and g_a_ok:
+                best_kl = a_kl
+                best_alpha = float(alpha)
+                best_val = ev_a
+                best_guard_kl = g_a_kl
 
     healer.load_snapshot(best_snap, alpha=best_alpha)
     final_snap = healer.snapshot_state()
@@ -1183,6 +1233,12 @@ def train_srow_healing(
         "peak_host_ram_gib": _read_vm_hwm_gib(),
         "trace": trace,
     }
+    if has_guard and b0_guard_kl is not None:
+        summary["guard_b0_kl"] = round(b0_guard_kl, 6)
+        summary["guard_best_kl"] = round(float(best_guard_kl if best_guard_kl is not None else b0_guard_kl), 6)
+        summary["guard_max_regress_pct"] = float(guard_max_regress_pct)
+        summary["guard_rejected_steps"] = int(guard_rejected_steps)
+        summary["guard_rejected"] = bool(best_step == 0 and guard_rejected_steps > 0)
     return summary, final_snap
 
 

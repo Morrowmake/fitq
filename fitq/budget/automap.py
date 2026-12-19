@@ -672,43 +672,7 @@ def _load_expert_role_mses(fmt: str = "1.0") -> dict[str, dict[str, float]]:
     return out
 
 
-def _load_routed_energy(
-    sensitivity_dir: Path | str | None,
-) -> dict[str, dict[str, dict[int, list[float]]]] | None:
-    """Load optional per-domain, per-layer MoE routed output-perturbation energy from ``sensitivity_dir``."""
-    merged: dict[str, dict[str, dict[int, list[float]]]] = {"gate_up": {}, "down": {}, "counts": {}}
-    key_map = (("gate_up", ("gate_up", "gate_up_out")), ("down", ("down", "down_out")), ("counts", ("counts",)))
-    for _fp, doc in _iter_sens_docs(sensitivity_dir):
-        re_doc = doc.get("routed_energy")
-        if not isinstance(re_doc, dict) or not re_doc:
-            continue
-        for dst_sec, src_keys in key_map:
-            sec_obj = next((re_doc[sk] for sk in src_keys if isinstance(re_doc.get(sk), dict) and re_doc[sk]), None)
-            if sec_obj is not None:
-                _accum_domain_layer_vecs(merged[dst_sec], sec_obj, clamp_nonneg=True)
-    return merged if (merged["gate_up"] or merged["down"]) else None
-
-
-def _combine_domain_vectors(
-    dom_vecs: list,
-    *,
-    combine: str = "max",
-    max_weight: float = 0.7,
-):
-    import numpy as np
-
-    um = np.maximum.reduce(dom_vecs)
-    uw = np.mean(dom_vecs, axis=0)
-    if combine == "max":
-        v = um
-    elif combine == "blend":
-        a = float(max_weight)
-        v = a * (um / max(1e-12, float(um.mean()))) + (1.0 - a) * (uw / max(1e-12, float(uw.mean())))
-    elif combine == "pnorm":
-        v = (np.mean([vk ** 4.0 for vk in dom_vecs], axis=0)) ** 0.25
-    else:
-        v = uw
-    return v / max(1e-12, float(v.mean()))
+from fitq.budget.modes import _combine_domain_vectors, _load_routed_energy
 
 
 def _compute_per_expert_usage_and_shares(
@@ -1251,8 +1215,29 @@ def generate(
     personal_sensitivity_dir: Path | str | None = None,
     expert_safe_floor: bool | None = None,
     personal_layer_weight: float | None = None,
+    personal_reserve_tol_pct: float | None = None,
+    _floor_dense_widths: dict[str, str] | None = None,
+    _floor_expert_widths: dict[str, list[str]] | None = None,
+    _return_floor_widths: bool = False,
 ) -> dict:
     """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
+    if (
+        personal_reserve_tol_pct is not None and personal_sensitivity_dir is not None
+        and sensitivity_dir is not None and bpw is not None and alloc == "sensitivity"
+        and uniform_bits is None and _floor_dense_widths is None and _floor_expert_widths is None
+    ):
+        from fitq.budget.modes import generate_with_reserve_floor
+        _kw = {k: v for k, v in locals().items() if k not in (
+            "model_dir", "bpw", "personal_sensitivity_dir", "personal_reserve_tol_pct",
+            "personal_layer_weight", "_floor_dense_widths", "_floor_expert_widths",
+            "_return_floor_widths", "generate_with_reserve_floor",
+        )}
+        return generate_with_reserve_floor(
+            generate_fn=generate, model_dir=model_dir, bpw=float(bpw),
+            sensitivity_dir=sensitivity_dir, personal_sensitivity_dir=personal_sensitivity_dir,
+            personal_reserve_tol_pct=float(personal_reserve_tol_pct),
+            personal_layer_weight=personal_layer_weight, error_cls=AutoMapError, base_kw=_kw,
+        )
     if fmt not in ("1.0", "2.0-dev"):
         raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
     if max_codes is not None and (isinstance(max_codes, bool) or int(max_codes) < 1):
@@ -1396,10 +1381,10 @@ def generate(
             and lm_head_unit.out_rows % 16 == 0 and lm_head_unit.in_dim % 16 == 0
         )
     has_pers = personal_sensitivity_dir is not None and eff_pers_lw > 0.0
-    pers_dir = personal_sensitivity_dir if has_pers else sensitivity_dir
-    route_counts = _load_route_counts(pers_dir if has_pers else sensitivity_dir) if (pers_dir is not None or sensitivity_dir is not None) else None
-    if route_counts is None and has_pers and sensitivity_dir is not None:
-        route_counts = _load_route_counts(sensitivity_dir)
+    # Fix: keep general route_counts (never silently swap to 100% personal) and never fall back to 100% personal Fisher!
+    route_counts = _load_route_counts(sensitivity_dir) if sensitivity_dir is not None else None
+    if route_counts is None and has_pers and personal_sensitivity_dir is not None:
+        route_counts = _load_route_counts(personal_sensitivity_dir)
     routed_energy = _load_routed_energy(sensitivity_dir) if sensitivity_dir is not None else None
     expert_errors = _load_expert_errors(sensitivity_dir, trunk_units, st=info.get("settings")) if sensitivity_dir is not None else {}
     expert_fisher_w: dict[str, dict[int, list[float]]] | None = None
@@ -1413,14 +1398,12 @@ def generate(
             )
         if expert_fisher_w is None:
             use_ef_dir = (
-                pers_dir
-                if (has_pers and pers_dir is not None)
-                else (sensitivity_dir if (is_fisher_sens and eff_within_layer_mode == "direct_fisher") else None)
+                sensitivity_dir
+                if (sensitivity_dir is not None and (is_fisher_sens and eff_within_layer_mode == "direct_fisher"))
+                else None
             )
             if use_ef_dir is not None:
-                fb_mode = "blended" if (not has_pers and eff_scoring_mode == "convex") else (
-                    "usage_weighted" if eff_scoring_mode == "convex" else eff_scoring_mode
-                )
+                fb_mode = "blended" if eff_scoring_mode == "convex" else eff_scoring_mode
                 expert_fisher_w = load_expert_fisher_weights(
                     use_ef_dir, n_experts, beta=per_expert_beta, scoring_mode=fb_mode,
                 )
@@ -1719,6 +1702,7 @@ def generate(
                 expert_safe_floor=eff_safe_floor,
                 allowed_expert_widths=eff_expert_role_widths, cand_widths=eff_pe_cands,
                 fmt=fmt, width_bits=w_bits, width_mse=w_mse,
+                floor_dense_widths=_floor_dense_widths, floor_expert_widths=_floor_expert_widths,
             )
 
         if global_pe_res is not None:
@@ -2036,7 +2020,15 @@ def generate(
         } if expert_codes_by_layer else {}),
         **({"fitq_format": fmt} if is_20 else {}),
     }
-    return {"width_map": width_map, "summary": summary}
+    ret: dict[str, Any] = {"width_map": width_map, "summary": summary}
+    if _return_floor_widths and global_pe_res is not None:
+        ret["_floor_dense_widths"] = {
+            uid: allowed[uid][int(p_idx)] for uid, p_idx in global_pe_res["dense_pos"].items()
+        }
+        ret["_floor_expert_widths"] = {
+            uid: list(ws) for uid, ws in global_pe_res["expert_widths"].items()
+        }
+    return ret
 
 
 def write_width_map(width_map: dict, path: Path) -> Path:

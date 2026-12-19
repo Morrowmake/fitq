@@ -822,13 +822,14 @@ def _solve_lagrangian_layer_capped(
             lo = hi
             hi *= 4.0
         else:
-            d_min = [int(np.argmin(c)) for c in dense_costs]
+            d_min = [int(np.argmin(np.where(np.isfinite(o), c, np.inf))) for o, c in zip(dense_objs, dense_costs)]
             l_subs_min: list[tuple[int, ...]] = []
             l_picks_min: list[np.ndarray] = []
-            for lo_m, tbl in zip(layer_objs, layer_tables):
+            for lo_m, lc_m, tbl in zip(layer_objs, layer_costs, layer_tables):
                 c0 = int(tbl[0][0]) if (isinstance(tbl, tuple) and len(tbl) in (3, 4) and tbl[-1] is True) else 0
-                l_subs_min.append((c0,))
-                l_picks_min.append(np.full(lo_m.shape[0], c0, dtype=np.int64))
+                feas_picks = np.argmin(np.where(np.isfinite(lo_m), lc_m, np.inf), axis=1).astype(np.int64)
+                l_subs_min.append(tuple(sorted(set(int(x) for x in feas_picks.tolist()))) or (c0,))
+                l_picks_min.append(feas_picks)
             return hi, d_min, l_subs_min, l_picks_min
 
     for _ in range(60):
@@ -959,8 +960,11 @@ def _solve_lagrangian_fixed_subsets(
     else:
         bh, dph, eph = _eval(hi)
         if bh > budget_bytes + 1e-6:
-            d_min = [int(np.argmin(c)) for c in dense_costs]
-            e_min = [np.full(o.shape[0], int(sa[0]), dtype=np.int64) for o, sa in zip(exp_objs, sub_arrs)]
+            d_min = [int(np.argmin(np.where(np.isfinite(o), c, np.inf))) for o, c in zip(dense_objs, dense_costs)]
+            e_min = [
+                sa[np.argmin(np.where(np.isfinite(o_s), c_s, np.inf), axis=1)].astype(np.int64)
+                for o_s, c_s, sa in zip(sub_objs, sub_costs, sub_arrs)
+            ]
             return hi, d_min, e_min
 
     for _ in range(120):
@@ -1001,6 +1005,8 @@ def solve_global_per_expert(
     fmt: str = "1.0",
     width_bits: dict[str, float] | None = None,
     width_mse: dict[str, float] | None = None,
+    floor_dense_widths: dict[str, str] | None = None,
+    floor_expert_widths: dict[str, list[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Jointly optimize ALL dense units and ALL individual MoE experts across all layers in one global budget."""
     if n_experts <= 1:
@@ -1089,14 +1095,25 @@ def solve_global_per_expert(
     s_r1 = s_r1 or 1.0
     s_r8 = s_r8 or 1.0
 
+    _FLOOR_PENALTY = np.inf
+    dense_floor_idx: list[int] = []
     dense_objs: list[np.ndarray] = []
     dense_costs: list[np.ndarray] = []
     for u in dense_units:
         al = allowed[u.uid]
         objs = np.empty(len(al), dtype=np.float64)
         costs = np.empty(len(al), dtype=np.float64)
+        f_idx = 0
+        if floor_dense_widths and u.uid in floor_dense_widths:
+            fw = floor_dense_widths[u.uid]
+            fb = float(w_bits[fw])
+            f_idx = next((jj for jj, ww in enumerate(al) if float(w_bits[ww]) >= fb - 1e-9), len(al) - 1)
+        dense_floor_idx.append(f_idx)
         for j, w in enumerate(al):
             costs[j] = float(u.storage_bytes(w))
+            if j < f_idx:
+                objs[j] = _FLOOR_PENALTY
+                continue
             qn = max(0.0, float(base_q(u, w))) / s_q
             if speed_weight > 0.0:
                 rn = 0.5 * (float(active_read_fn(u, w, 1)) / s_r1) + 0.5 * (float(active_read_fn(u, w, 8)) / s_r8)
@@ -1106,6 +1123,7 @@ def solve_global_per_expert(
         dense_objs.append(objs)
         dense_costs.append(costs)
 
+    exp_floor_idx_list: list[np.ndarray] = []
     exp_objs: list[np.ndarray] = []
     exp_dmgs: list[np.ndarray] = []
     exp_costs: list[np.ndarray] = []
@@ -1121,6 +1139,19 @@ def solve_global_per_expert(
         obj, dmg, cost_b, r1, r8 = _unit_expert_curves(
             u, cands, n_experts, topk, w_e, pt, base_q, role_mse, w_bits, w_mse, s_q, s_r1, s_r8, speed_weight,
         )
+        f_arr = np.zeros(n_experts, dtype=np.int64)
+        if floor_expert_widths and u.uid in floor_expert_widths:
+            fw_list = floor_expert_widths[u.uid]
+            if len(fw_list) != n_experts:
+                raise ValueError(f"floor_expert_widths[{u.uid!r}] len {len(fw_list)} != {n_experts}")
+            c_bits = [float(w_bits[cw]) for cw in cands]
+            for e_i, fw in enumerate(fw_list):
+                fb = float(w_bits[fw])
+                fi = next((jj for jj, cb in enumerate(c_bits) if cb >= fb - 1e-9), len(cands) - 1)
+                f_arr[e_i] = fi
+                if fi > 0:
+                    obj[e_i, :fi] = _FLOOR_PENALTY
+        exp_floor_idx_list.append(f_arr)
         exp_objs.append(obj)
         exp_dmgs.append(dmg)
         exp_costs.append(cost_b)
@@ -1166,10 +1197,13 @@ def solve_global_per_expert(
                 tbl_cache[tk] = _layer_subset_table(m_l, k_l)
             layer_tables.append(tbl_cache[tk])
 
-    min_total_b = sum(float(c.min()) for c in dense_costs) + sum(float(c[:, 0].sum()) for c in exp_costs)
+    min_total_b = (
+        sum(float(c[f_i:].min()) for c, f_i in zip(dense_costs, dense_floor_idx))
+        + sum(float(c[np.arange(n_experts), f_arr].sum()) for c, f_arr in zip(exp_costs, exp_floor_idx_list))
+    )
     if target_solve_bytes <= min_total_b + 1e-6:
-        d_picks = [int(np.argmin(c)) for c in dense_costs]
-        e_picks = [np.zeros(n_experts, dtype=np.int64) for _ in expert_units]
+        d_picks = list(dense_floor_idx)
+        e_picks = [f_arr.copy() for f_arr in exp_floor_idx_list]
         lam_star = math.inf
         active_subs = [(0,) if layer_cap > 0 else tuple(range(len(c))) for c in exp_cands_list]
         if expert_safe_floor:
@@ -1184,30 +1218,51 @@ def solve_global_per_expert(
 
         if layer_cap > 0:
             if expert_safe_floor:
-                k1_caps = [1 for _ in layer_order]
-                k1_tables = [None for _ in layer_order]
-                _, _, _, k1_picks_raw = _solve_lagrangian_layer_capped(
-                    dense_objs, dense_costs, layer_objs, layer_costs, k1_caps, k1_tables,
-                    target_solve_bytes, lam_star,
-                )
-                layer_tables = []
-                for li, l in enumerate(layer_order):
-                    m_l = int(layer_objs[li].shape[1])
-                    k_l = layer_caps[li]
-                    k1_step = int(k1_picks_raw[li][0])
-                    if k_l >= 3 and m_l >= 3:
-                        floor_idx = max(0, min(m_l - 3, k1_step - 1))
-                        safe_floor_by_layer[l] = floor_idx
-                        starts_arr = np.arange(floor_idx, m_l - 2, dtype=np.int64)
-                        layer_tables.append((starts_arr, starts_arr + 1, starts_arr + 2, True))
-                    elif k_l >= 2 and m_l >= 2:
-                        floor_idx = max(0, min(m_l - 2, k1_step - 1))
-                        safe_floor_by_layer[l] = floor_idx
-                        starts_arr = np.arange(floor_idx, m_l - 1, dtype=np.int64)
-                        layer_tables.append((starts_arr, starts_arr + 1, True))
-                    else:
-                        safe_floor_by_layer[l] = 0
-                        layer_tables.append(None)
+                if floor_expert_widths:
+                    # Reserve-Floor mode: general floor map already defines a valid safe window per layer!
+                    layer_tables = []
+                    for li, l in enumerate(layer_order):
+                        m_l = int(layer_objs[li].shape[1])
+                        k_l = layer_caps[li]
+                        max_f_l = max(int(exp_floor_idx_list[ui].max()) for ui in layer_to_u_idxs[l])
+                        if k_l >= 3 and m_l >= 3:
+                            floor_idx = max(0, min(m_l - 3, max_f_l - 2))
+                            safe_floor_by_layer[l] = floor_idx
+                            starts_arr = np.arange(floor_idx, m_l - 2, dtype=np.int64)
+                            layer_tables.append((starts_arr, starts_arr + 1, starts_arr + 2, True))
+                        elif k_l >= 2 and m_l >= 2:
+                            floor_idx = max(0, min(m_l - 2, max_f_l - 1))
+                            safe_floor_by_layer[l] = floor_idx
+                            starts_arr = np.arange(floor_idx, m_l - 1, dtype=np.int64)
+                            layer_tables.append((starts_arr, starts_arr + 1, True))
+                        else:
+                            safe_floor_by_layer[l] = 0
+                            layer_tables.append(None)
+                else:
+                    k1_caps = [1 for _ in layer_order]
+                    k1_tables = [None for _ in layer_order]
+                    _, _, _, k1_picks_raw = _solve_lagrangian_layer_capped(
+                        dense_objs, dense_costs, layer_objs, layer_costs, k1_caps, k1_tables,
+                        target_solve_bytes, lam_star,
+                    )
+                    layer_tables = []
+                    for li, l in enumerate(layer_order):
+                        m_l = int(layer_objs[li].shape[1])
+                        k_l = layer_caps[li]
+                        k1_step = int(k1_picks_raw[li][0])
+                        if k_l >= 3 and m_l >= 3:
+                            floor_idx = max(0, min(m_l - 3, k1_step - 1))
+                            safe_floor_by_layer[l] = floor_idx
+                            starts_arr = np.arange(floor_idx, m_l - 2, dtype=np.int64)
+                            layer_tables.append((starts_arr, starts_arr + 1, starts_arr + 2, True))
+                        elif k_l >= 2 and m_l >= 2:
+                            floor_idx = max(0, min(m_l - 2, k1_step - 1))
+                            safe_floor_by_layer[l] = floor_idx
+                            starts_arr = np.arange(floor_idx, m_l - 1, dtype=np.int64)
+                            layer_tables.append((starts_arr, starts_arr + 1, True))
+                        else:
+                            safe_floor_by_layer[l] = 0
+                            layer_tables.append(None)
             lam_star, d_picks, layer_subs, layer_picks = _solve_lagrangian_layer_capped(
                 dense_objs, dense_costs, layer_objs, layer_costs, layer_caps, layer_tables,
                 target_solve_bytes, lam_star,
@@ -1588,6 +1643,27 @@ def solve_global_per_expert(
                     f"expert_safe_floor violated on layer {l}: lowest code {cs[0]!r} below safe floor {cands_l[f_idx]!r}"
                 )
     expert_codes_per_layer_max = max((len(cs) for cs in expert_codes_by_layer.values()), default=0)
+
+    # Mandatory post-check: verify Reserve Floor dominance across every dense unit and every routed expert!
+    if floor_dense_widths:
+        for d_i, u in enumerate(dense_units):
+            if u.uid in floor_dense_widths:
+                chosen_w = allowed[u.uid][int(dense_pos[u.uid])]
+                fw = floor_dense_widths[u.uid]
+                if float(w_bits[chosen_w]) < float(w_bits[fw]) - 1e-9:
+                    raise ValueError(
+                        f"reserve_floor violated on dense unit {u.uid}: chosen {chosen_w!r} < floor {fw!r}"
+                    )
+    if floor_expert_widths:
+        for u in expert_units:
+            if u.uid in floor_expert_widths:
+                chosen_ws = expert_widths[u.uid]
+                floor_ws = floor_expert_widths[u.uid]
+                for e_i, (cw, fw) in enumerate(zip(chosen_ws, floor_ws)):
+                    if float(w_bits[cw]) < float(w_bits[fw]) - 1e-9:
+                        raise ValueError(
+                            f"reserve_floor violated on {u.uid} expert {e_i}: chosen {cw!r} < floor {fw!r}"
+                        )
 
     denom_obj = max(abs(float(total_obj)), 1e-18)
     solver_regret_pct = 100.0 * max(0.0, float(total_obj) - lagrange_capped_lb) / denom_obj

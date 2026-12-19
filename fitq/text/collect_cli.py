@@ -14,6 +14,7 @@ import tempfile
 from typing import Any
 
 from fitq.text.session_hygiene import (
+    DEFAULT_DEDUP_COSINE,
     DEFAULT_MAX_SESSION_TOKENS,
     DEFAULT_MAX_SYSTEM_CHARS,
     DEFAULT_MAX_TOKENS,
@@ -29,6 +30,7 @@ from fitq.text.sessions import (
     SMALL_SAMPLE_MIN_SESSIONS,
     SMALL_SAMPLE_MIN_TOKENS,
     collect_sessions,
+    list_discovered_projects,
 )
 
 DEFAULT_OUT_FILE = "fitq_personal_sessions.jsonl"
@@ -144,6 +146,39 @@ def parser() -> argparse.ArgumentParser:
         ),
     )
     p.add_argument(
+        "--exclude-project",
+        dest="exclude_projects",
+        action="append",
+        default=None,
+        metavar="NAME_OR_PATH",
+        help=(
+            "Exclude specific project(s). Repeatable and comma-separated (e.g. --exclude-project tmp,personal-notes)."
+        ),
+    )
+    p.add_argument(
+        "--list-projects",
+        action="store_true",
+        help="Read-only metadata inventory of discovered projects/harnesses without parsing or writing.",
+    )
+    p.add_argument(
+        "--dedup-threshold",
+        type=float,
+        default=DEFAULT_DEDUP_COSINE,
+        metavar="COS",
+        help=(
+            f"Collapse near-duplicate sessions above cosine similarity COS on CPU "
+            f"(default: {DEFAULT_DEDUP_COSINE}; 0 disables)."
+        ),
+    )
+    p.add_argument(
+        "--include-code",
+        action="store_true",
+        help=(
+            "Also include ~20%% clean source files from active git repos discovered in session cwds "
+            "(worktrees collapsed to canonical roots, shortfall waterfall fills remaining budget)."
+        ),
+    )
+    p.add_argument(
         "--days",
         type=float,
         default=None,
@@ -242,6 +277,8 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
 
     if st.project_filters:
         lines.append(f"  Project filter:         {', '.join(st.project_filters)}")
+    if st.exclude_project_filters:
+        lines.append(f"  Excluded projects:      {', '.join(st.exclude_project_filters)}")
 
     early_tag = " (early stop)" if st.stopped_early else ""
     disc_part = f" / {st.files_discovered:,} discovered{early_tag}" if st.files_discovered > 0 else ""
@@ -293,11 +330,16 @@ def format_summary(res: CollectResult, *, dry_run: bool, out_path: Path | None) 
     else:
         lines.append("  Secrets redaction:      DISABLED (--no-redact)")
 
-    if st.truncated_tool_results or st.omitted_images or st.sliced_marathons or st.skipped_short:
+    if st.truncated_tool_results or st.omitted_images or st.sliced_marathons or st.skipped_short or st.deduped_sessions or st.code_chunks_added:
+        extra_hc = ""
+        if st.deduped_sessions:
+            extra_hc += f", deduped_sessions={st.deduped_sessions}"
+        if st.code_chunks_added:
+            extra_hc += f", code_chunks_added={st.code_chunks_added}"
         lines.append(
             f"  Hygiene cleanup:        truncated_tool_results={st.truncated_tool_results}, "
             f"omitted_images={st.omitted_images}, sliced_marathons={st.sliced_marathons}, "
-            f"skipped_short={st.skipped_short}"
+            f"skipped_short={st.skipped_short}{extra_hc}"
         )
 
     if st.tool_counts:
@@ -336,6 +378,23 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
     try:
         sources = _parse_from_list(a.sources)
         projects = _parse_project_list(a.projects)
+        exclude_projects = _parse_project_list(a.exclude_projects)
+        if a.list_projects:
+            inv = list_discovered_projects(
+                sources=sources,
+                paths=a.paths or None,
+                days=a.days,
+                home_dir=home_dir,
+            )
+            print(f"fitq collect — PROJECT INVENTORY ({len(inv)} project bucket(s))")
+            for row in inv[:40]:
+                h_str = ", ".join(f"{k}={v}" for k, v in row["harnesses"].items())
+                dt_s = datetime.fromtimestamp(row["latest_mtime"], tz=timezone.utc).strftime("%Y-%m-%d")
+                mb = row["bytes"] / (1024.0 * 1024.0)
+                print(f"  {row['project']:32s} files={row['files']:4d} size={mb:6.1f} MB  latest={dt_s}  ({h_str})")
+            if len(inv) > 40:
+                print(f"  ... (+{len(inv) - 40} more)")
+            return 0
         max_tokens_val = (
             parse_token_count(a.max_tokens, flag_name="--max-tokens")
             if a.max_tokens is not None
@@ -359,6 +418,9 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
             max_sessions=a.max_sessions,
             sampling=a.sampling,
             projects=projects,
+            exclude_projects=exclude_projects,
+            dedup_cosine=a.dedup_threshold,
+            include_code=bool(a.include_code),
             max_tool_chars=a.max_tool_chars,
             max_system_chars=DEFAULT_MAX_SYSTEM_CHARS,
             redact=not a.no_redact,

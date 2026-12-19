@@ -128,6 +128,7 @@ def test_personalize_gamma_zero_continuity_and_scale_invariance(tmp_path: Path) 
         hits=[500, 0, 0, 0],
         by_dom_vals=[10.0, 0.0, 0.0, 0.0],
         eb_vals=[10.0, 10.0, 10.0, 10.0],
+        blended_vals=[1.75, 0.75, 0.75, 0.75],
     )
     pers_10k = _write_sens(
         tmp_path / "pers_10k",
@@ -135,6 +136,7 @@ def test_personalize_gamma_zero_continuity_and_scale_invariance(tmp_path: Path) 
         hits=[500, 0, 0, 0],
         by_dom_vals=[10.0, 0.0, 0.0, 0.0],
         eb_vals=[10.0, 10.0, 10.0, 10.0],
+        blended_vals=[1.75, 0.75, 0.75, 0.75],
     )
     units = [SimpleNamespace(uid="L0.exp_gu", layer=0, is_expert=True, role="moe_gate_up")]
     g_curves = {"L0.exp_gu": {"fq3": 1.0}}

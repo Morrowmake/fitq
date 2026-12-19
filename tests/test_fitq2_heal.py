@@ -44,7 +44,12 @@ from fitq.heal.kernels import (
     u8_to_bf16_dequant_batched,
     u8_to_bf16_dequant_hilo,
 )
-from fitq.heal.patcher import PatchFitq2Error, patch_fitq2_srow
+from fitq.heal.patcher import (
+    PatchFitq2Error,
+    patch_fitq2_srow,
+    revert_srow_rollback_sidecar,
+    save_srow_rollback_sidecar,
+)
 from fitq.verify import verify_target
 
 
@@ -318,6 +323,26 @@ def test_zero_byte_patcher_single_and_sharded_and_planted_corrupt_red(tmp_path: 
     new_scales2 = {tn: (s * 0.93).contiguous() for tn, s in orig_scales.items()}
     rcpt_ip = patch_fitq2_srow(dst_dir, None, new_scales2, in_place=True, write_sha256=True)
     assert rcpt_ip["ok"] is True
+
+    # 4. Reversible rollback sidecar restores exact original s_row bytes & weights_sha256!
+    sidecar = tmp_path / f"rollback_sh{int(sharded)}.safetensors"
+    rb_info = save_srow_rollback_sidecar(src_dir, sidecar)
+    assert rb_info["ok"] is True
+    assert rb_info["tensor_count"] >= len(orig_scales)
+    base_wsha = rb_info["base_weights_sha256"]
+
+    # Mutate src_dir in-place -> weights_sha256 MUST change
+    rcpt_mut = patch_fitq2_srow(src_dir, None, new_scales, in_place=True, write_sha256=True)
+    assert rcpt_mut["weights_sha256"] != base_wsha
+
+    # Revert from sidecar -> exact original weights_sha256 & bit-identical s_row tensors restored!
+    rcpt_rev = revert_srow_rollback_sidecar(src_dir, sidecar, write_sha256=True)
+    assert rcpt_rev["ok"] is True
+    assert rcpt_rev["restored_exact_sha256"] is True
+    assert rcpt_rev["weights_sha256"] == base_wsha
+    with hx.HxFile(src_dir, device="cpu") as f_rev:
+        for tn, want in orig_scales.items():
+            assert torch.equal(f_rev._s_row(tn), want), f"reverted s_row mismatch for {tn}"
     assert rcpt_ip["disk_delta_bytes"] == 0
     verify_target(dst_dir, write_sha256=False, check_payloads=True, require_folder_files=True)
     with hx.HxFile(dst_dir, device="cpu") as f_ip:

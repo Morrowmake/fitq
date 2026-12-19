@@ -26,11 +26,14 @@ import time
 from typing import Any, Iterator
 
 from fitq.text.session_hygiene import (
+    DEFAULT_DEDUP_COSINE,
     DEFAULT_MAX_SESSION_TOKENS,
     DEFAULT_MAX_SYSTEM_CHARS,
     DEFAULT_MAX_TOKENS,
     DEFAULT_MIN_SESSION_TOKENS,
     DEFAULT_MAX_TOOL_CHARS,
+    collect_active_repo_code_chunks,
+    dedup_near_duplicate_sessions,
     parse_token_count,
 )
 from fitq.text.session_parsers import (
@@ -98,6 +101,8 @@ class CollectStats:
     sessions_skipped: int = 0
     skipped_short: int = 0
     skipped_project: int = 0
+    deduped_sessions: int = 0
+    code_chunks_added: int = 0
     sliced_marathons: int = 0
     stopped_early: bool = False
     sampling_mode: str = DEFAULT_SAMPLING_MODE
@@ -105,6 +110,7 @@ class CollectStats:
     max_session_tokens: int = DEFAULT_MAX_SESSION_TOKENS
     min_session_tokens: int = DEFAULT_MIN_SESSION_TOKENS
     project_filters: list[str] = field(default_factory=list)
+    exclude_project_filters: list[str] = field(default_factory=list)
     sessions_by_harness: dict[str, int] = field(default_factory=dict)
     tokens_by_harness: dict[str, int] = field(default_factory=dict)
     project_counts: dict[str, int] = field(default_factory=dict)
@@ -853,6 +859,52 @@ def _build_harness_stratified_queue(items: list[_SessionCandidate]) -> deque[_Se
     return out
 
 
+def list_discovered_projects(
+    *,
+    sources: list[str] | tuple[str, ...] | None = None,
+    paths: list[str | Path] | tuple[str | Path, ...] | None = None,
+    days: float | None = None,
+    home_dir: Path | str | None = None,
+    now_ts: float | None = None,
+) -> list[dict[str, Any]]:
+    """Fast metadata-only inventory of discovered projects across harnesses (zero full session parses)."""
+    cutoff_ts: float | None = None
+    if days is not None:
+        if days <= 0:
+            raise ValueError(f"--days must be > 0, got {days!r}")
+        ref_now = time.time() if now_ts is None else float(now_ts)
+        cutoff_ts = ref_now - float(days) * 86400.0
+
+    raw_candidates = _discover_candidates_fast(sources=sources, paths=paths, home_dir=home_dir)
+    agg: dict[str, dict[str, Any]] = {}
+    for c in raw_candidates:
+        if cutoff_ts is not None and not _is_multi_session_container(c) and c.mtime < cutoff_ts:
+            continue
+        pname = c.project_hint or f"_{c.harness}"
+        entry = agg.get(pname)
+        if entry is None:
+            entry = {
+                "project": pname,
+                "files": 0,
+                "bytes": 0,
+                "harnesses": Counter(),
+                "latest_mtime": c.mtime,
+            }
+            agg[pname] = entry
+        entry["files"] += 1
+        entry["bytes"] += int(c.size)
+        entry["harnesses"][c.harness] += 1
+        if c.mtime > entry["latest_mtime"]:
+            entry["latest_mtime"] = c.mtime
+
+    out: list[dict[str, Any]] = []
+    for entry in agg.values():
+        entry["harnesses"] = dict(entry["harnesses"].most_common())
+        out.append(entry)
+    out.sort(key=lambda e: (-e["files"], -e["latest_mtime"], e["project"]))
+    return out
+
+
 def collect_sessions(
     *,
     sources: list[str] | tuple[str, ...] | None = None,
@@ -864,6 +916,10 @@ def collect_sessions(
     max_sessions: int | None = None,
     sampling: str = DEFAULT_SAMPLING_MODE,
     projects: list[str] | tuple[str, ...] | None = None,
+    exclude_projects: list[str] | tuple[str, ...] | None = None,
+    dedup_cosine: float = DEFAULT_DEDUP_COSINE,
+    include_code: bool = False,
+    code_share: float = 0.20,
     max_tool_chars: int = DEFAULT_MAX_TOOL_CHARS,
     max_system_chars: int = DEFAULT_MAX_SYSTEM_CHARS,
     redact: bool = True,
@@ -890,6 +946,8 @@ def collect_sessions(
         raise ValueError(f"--min-session-tokens must be >= 0, got {min_session_tokens!r}")
     if max_sessions is not None and max_sessions <= 0:
         raise ValueError(f"--max-sessions must be > 0, got {max_sessions!r}")
+    if not (0.0 <= float(dedup_cosine) <= 1.0):
+        raise ValueError(f"--dedup-threshold must be in [0.0, 1.0], got {dedup_cosine!r}")
 
     cutoff_ts: float | None = None
     if days is not None:
@@ -899,6 +957,13 @@ def collect_sessions(
         cutoff_ts = ref_now - float(days) * 86400.0
 
     proj_filter = _ProjectFilter(projects)
+    excl_filter = _ProjectFilter(exclude_projects)
+    # Reserve optional code share from conversation cap when --include-code is enabled (shortfall waterfall fills remainder)
+    eff_convo_max_tokens = (
+        int(round(eff_max_tokens * max(0.0, 1.0 - float(code_share))))
+        if (include_code and eff_max_tokens > 0 and 0.0 < float(code_share) < 1.0)
+        else eff_max_tokens
+    )
 
     # 1. Fast metadata-only candidate discovery (os.walk + os.stat; zero file reads!)
     raw_candidates = _discover_candidates_fast(sources=sources, paths=paths, home_dir=home_dir)
@@ -916,6 +981,7 @@ def collect_sessions(
         max_session_tokens=eff_max_session_tokens,
         min_session_tokens=int(min_session_tokens),
         project_filters=list(proj_filter.raw_specs),
+        exclude_project_filters=list(excl_filter.raw_specs),
         redaction_enabled=bool(redact),
     )
 
@@ -933,6 +999,11 @@ def collect_sessions(
 
         # Fast-reject by unambiguous encoded directory slug without opening the file
         if proj_filter.can_fast_reject_candidate(cand):
+            stats.skipped_project += 1
+            return 0
+        if excl_filter and cand.slug_unambiguous and cand.encoded_slug and excl_filter.matches(
+            cwd=None, project=cand.project_hint, path=cand.path, encoded_slug=cand.encoded_slug,
+        ):
             stats.skipped_project += 1
             return 0
 
@@ -979,6 +1050,15 @@ def collect_sessions(
                 stats.skipped_project += 1
                 stats.sessions_skipped += 1
                 continue
+            if excl_filter and excl_filter.matches(
+                cwd=seg.cwd,
+                project=seg.project,
+                path=seg.origin_path,
+                encoded_slug=cand.encoded_slug,
+            ):
+                stats.skipped_project += 1
+                stats.sessions_skipped += 1
+                continue
 
             stats.sessions_found += 1
             stats.sessions_parsed += 1
@@ -1001,13 +1081,13 @@ def collect_sessions(
                     break
 
                 est_tok = sl.estimated_tokens()
-                if eff_max_tokens > 0 and stats.estimated_tokens > 0 and (stats.estimated_tokens + est_tok) > eff_max_tokens:
+                if eff_convo_max_tokens > 0 and stats.estimated_tokens > 0 and (stats.estimated_tokens + est_tok) > eff_convo_max_tokens:
                     stats.sessions_skipped += 1
                     consecutive_over_cap += 1
-                    remaining = eff_max_tokens - stats.estimated_tokens
+                    remaining = eff_convo_max_tokens - stats.estimated_tokens
                     if (
                         remaining < max(min_session_tokens, 512)
-                        or stats.estimated_tokens >= int(eff_max_tokens * 0.95)
+                        or stats.estimated_tokens >= int(eff_convo_max_tokens * 0.95)
                         or consecutive_over_cap >= 5
                     ):
                         budget_reached = True
@@ -1042,7 +1122,7 @@ def collect_sessions(
                 if max_sessions is not None and len(emitted) >= max_sessions:
                     budget_reached = True
                     break
-                if eff_max_tokens > 0 and stats.estimated_tokens >= eff_max_tokens:
+                if eff_convo_max_tokens > 0 and stats.estimated_tokens >= eff_convo_max_tokens:
                     budget_reached = True
                     break
 
@@ -1093,6 +1173,61 @@ def collect_sessions(
                 stats.stopped_early = True
                 break
 
+    # 3. CPU near-duplicate session collapse (preserves sibling marathon slices & priority order)
+    if dedup_cosine > 0.0 and len(emitted) > 1:
+        emitted, n_dedup = dedup_near_duplicate_sessions(emitted, max_cosine=float(dedup_cosine))
+        if n_dedup > 0:
+            stats.deduped_sessions = n_dedup
+            stats.sessions_emitted = len(emitted)
+            stats.estimated_tokens = sum(s.estimated_tokens() for s in emitted)
+            stats.sessions_by_harness = {}
+            stats.tokens_by_harness = {}
+            tool_totals = Counter()
+            project_totals = Counter()
+            for s in emitted:
+                et = s.estimated_tokens()
+                stats.sessions_by_harness[s.source] = stats.sessions_by_harness.get(s.source, 0) + 1
+                stats.tokens_by_harness[s.source] = stats.tokens_by_harness.get(s.source, 0) + et
+                tool_totals.update(s.tool_counts)
+                if s.project:
+                    project_totals[s.project] += 1
+
+    # 4. Optional worktree-collapsed active-repo code slice with shortfall waterfall
+    if include_code and emitted:
+        cwds = [s.cwd for s in emitted if s.cwd]
+        if eff_max_tokens > 0:
+            code_budget = max(0, eff_max_tokens - stats.estimated_tokens)
+        else:
+            code_budget = int(round(stats.estimated_tokens * (float(code_share) / max(0.05, 1.0 - float(code_share)))))
+        if code_budget > 0 and cwds:
+            code_recs = collect_active_repo_code_chunks(cwds, max_tokens=code_budget, redact=redact)
+            for cr in code_recs:
+                if max_sessions is not None and len(emitted) >= max_sessions:
+                    break
+                ps_code = ParsedSession(
+                    source=cr["source"],
+                    origin_path=cr["session_id"],
+                    messages=cr["messages"],
+                    tools=[],
+                    category=cr["category"],
+                    timestamp=float(cr["timestamp"]),
+                    cwd=None,
+                    project=cr["project"],
+                    session_id=cr["session_id"],
+                    slice_index=0,
+                    secrets_redacted=int(cr["secrets_redacted"]),
+                )
+                emitted.append(ps_code)
+                et = int(cr["estimated_tokens"])
+                stats.code_chunks_added += 1
+                stats.sessions_emitted += 1
+                stats.estimated_tokens += et
+                stats.secrets_redacted += int(cr["secrets_redacted"])
+                stats.sessions_by_harness["local_repo"] = stats.sessions_by_harness.get("local_repo", 0) + 1
+                stats.tokens_by_harness["local_repo"] = stats.tokens_by_harness.get("local_repo", 0) + et
+                if cr["project"]:
+                    project_totals[cr["project"]] += 1
+
     stats.tool_counts = dict(tool_totals.most_common())
     stats.project_counts = dict(project_totals.most_common())
     stats.weeks_covered = len(weeks_seen)
@@ -1141,6 +1276,8 @@ def iter_native_session_structured_docs(
                 tools=seg.tools if seg.tools else None,
                 sub_domain=None,
                 sub_lang=None,
+                session_id=seg.session_id,
+                project=seg.project,
             )
             yield doc
             seen_chars += sum(_message_char_len(m) for m in norm_msgs)
