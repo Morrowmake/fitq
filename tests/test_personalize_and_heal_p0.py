@@ -231,3 +231,72 @@ def test_small_sample_shrinkage_and_legacy_bypass_refusal(tmp_path: Path) -> Non
             max_host_ram_bytes=None, starts=1, sens_max_tokens_arg="2048", stream_wave_size="1",
             clean_shard="off", per_expert_opt=None, eff_allow_lowbit=True, fitq_fmt="2.0-dev",
         )
+
+
+def test_personalize_heal_stage_uses_personal_calib_dir(tmp_path: Path) -> None:
+    import math
+    import fitq.quantize as qmod
+
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    (model_dir / "config.json").write_text(json.dumps({
+        "architectures": ["Qwen2MoeForCausalLM"],
+        "model_type": "qwen2_moe",
+        "num_hidden_layers": 2,
+        "hidden_size": 256,
+        "intermediate_size": 256,
+        "moe_intermediate_size": 128,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "num_experts": 4,
+        "num_experts_per_tok": 2,
+        "vocab_size": 1024,
+        "max_position_embeddings": 4096,
+    }))
+    shapes = {"model.embed_tokens.weight": (1024, 256), "lm_head.weight": (1024, 256), "model.norm.weight": (256,)}
+    for li in range(2):
+        pfx = f"model.layers.{li}"
+        shapes[f"{pfx}.input_layernorm.weight"] = (256,)
+        shapes[f"{pfx}.post_attention_layernorm.weight"] = (256,)
+        shapes[f"{pfx}.self_attn.q_proj.weight"] = (256, 256)
+        shapes[f"{pfx}.self_attn.k_proj.weight"] = (128, 256)
+        shapes[f"{pfx}.self_attn.v_proj.weight"] = (128, 256)
+        shapes[f"{pfx}.self_attn.o_proj.weight"] = (256, 256)
+        shapes[f"{pfx}.mlp.gate.weight"] = (4, 256)
+        for e in range(4):
+            shapes[f"{pfx}.mlp.experts.{e}.gate_proj.weight"] = (128, 256)
+            shapes[f"{pfx}.mlp.experts.{e}.up_proj.weight"] = (128, 256)
+            shapes[f"{pfx}.mlp.experts.{e}.down_proj.weight"] = (256, 128)
+    hdr, off = {}, 0
+    for nm, shp in shapes.items():
+        nb = math.prod(shp) * 2
+        hdr[nm] = {"dtype": "BF16", "shape": list(shp), "data_offsets": [off, off + nb]}
+        off += nb
+    hb = json.dumps(hdr).encode("utf-8")
+    with open(model_dir / "model.safetensors", "wb") as f:
+        f.write(len(hb).to_bytes(8, "little"))
+        f.write(hb)
+
+    raw_pers = tmp_path / "my_sessions.jsonl"
+    raw_pers.write_text('{"text": "def solve(): return 42"}\n{"text": "def helper(): return 7"}\n')
+    pre_pers = tmp_path / "prebuilt_pers"
+    pre_pers.mkdir()
+    (pre_pers / "tokens.pt").write_bytes(b"stub")
+    (pre_pers / "manifest.json").write_text(json.dumps({"rows": 64, "seq_len": 2048}))
+
+    def _heal_text(extra: list[str], tag: str) -> str:
+        work = tmp_path / f"work_{tag}"
+        out = tmp_path / f"out_{tag}"
+        plan = qmod.build_plan(qmod.parser().parse_args([
+            str(model_dir), str(out), "--bpw", "3.20", "--work", str(work),
+            "--device", "cpu", "--heal", "--dry-run", *extra,
+        ]))
+        heal_stages = [s for s in plan["stages"] if s["name"] == "heal"]
+        assert len(heal_stages) == 1
+        argv = heal_stages[0]["argv"]
+        return argv[argv.index("--text") + 1]
+
+    assert _heal_text(["--personalize", str(raw_pers)], "raw") == str(tmp_path / "work_raw" / "personal_calib")
+    assert _heal_text(["--personalize", str(pre_pers)], "pre") == str(pre_pers)
+    assert _heal_text([], "gen") == str(tmp_path / "work_gen" / "calib")
+

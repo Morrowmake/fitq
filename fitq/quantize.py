@@ -678,7 +678,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if used_bundled_default:
             print(
                 "[fitq quantize] no --calib supplied; using bundled 7-domain default calibration corpus "
-                "(agentic/code/chat/multilingual/stem/long_context/structured; pass --calib for custom data)",
+                "(agentic/code/chat/multilingual/raw_anchor/stem/structured; pass --calib for custom data)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -1272,7 +1272,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if fitq_fmt != "2.0-dev":
             raise QuantizeError("--heal requires FITQ 2.0-dev format (container version 2 with FP32 s_row)")
         from fitq.heal.cli import build_heal_stage_argv
-        stages.append({"name": "heal", "module": "fitq.heal.cli", "argv": build_heal_stage_argv(model_dir, out_dir, gpus=gpus, device=stage_device, text_dir=effective_text_dir, work_dir=work_dir, trust_remote_code=bool(getattr(a, "trust_remote_code", False))), **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
+        heal_text_dir = (Path(opts["personalize"]) if personal_is_prebuilt else (work_dir / "personal_calib")) if opts.get("personalize") else effective_text_dir
+        stages.append({"name": "heal", "module": "fitq.heal.cli", "argv": build_heal_stage_argv(model_dir, out_dir, gpus=gpus, device=stage_device, text_dir=heal_text_dir, work_dir=work_dir, trust_remote_code=bool(getattr(a, "trust_remote_code", False))), **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
     if getattr(a, "eval", False):
         eval_argv = [str(model_dir), str(out_dir), "--out", str(out_dir / "eval_report.json"), *(["--gpus", "auto"] if len(gpus) > 1 else (["--device", stage_device] if stage_device != "auto" else [])), *(["--model-settings", opts["model_settings"]] if opts["model_settings"] else []), *(["--trust-remote-code"] if getattr(a, "trust_remote_code", False) else [])]
         stages.append({"name": "eval", "module": "fitq.eval", "argv": eval_argv, **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
