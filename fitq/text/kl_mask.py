@@ -1351,4 +1351,126 @@ def compute_hout_domain_row_scales(
     return scales, summary
 
 
+def find_assistant_token_spans(
+    msgs: list[dict[str, Any]],
+    tok: Any,
+    full_str: str,
+    full_ids: list[int],
+    *,
+    enable_thinking: bool | None = None,
+    tools: list[dict[str, Any]] | None = None,
+    min_turn_index: int = 0,
+) -> list[tuple[int, int]]:
+    """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``."""
+    from fitq.text.ingest import (
+        _apply_chat_template_safe,
+        _encode_tokens,
+        _has_reasoning_trace,
+        _merge_leading_system_messages,
+        _render_chat_messages,
+    )
+
+    orig_n = len(msgs)
+    norm_msgs = _merge_leading_system_messages(msgs)
+    eff_min_turn = max(0, int(min_turn_index) - (orig_n - len(norm_msgs)))
+    want_thinking = _has_reasoning_trace(norm_msgs) if enable_thinking is None else bool(enable_thinking)
+    char_spans: list[tuple[int, int]] = []
+    n_full = len(full_str)
+    cursor = 0
+
+    for i, msg in enumerate(norm_msgs):
+        role = str(msg.get("role", "")).strip().lower()
+        if role != "assistant" or i < eff_min_turn:
+            non_asst = str(msg.get("content", "")).strip()
+            if non_asst:
+                pos_na = full_str.find(non_asst, cursor)
+                if pos_na >= 0:
+                    cursor = pos_na + len(non_asst)
+            continue
+        content = str(msg.get("content", ""))
+        content_s = content.strip()
+        rc = str(msg.get("reasoning_content", ""))
+        rc_s = rc.strip()
+        tc_anchor = tool_call_anchor(msg)
+        has_tc = bool(msg.get("tool_calls") or msg.get("function_call"))
+        if not content_s and not rc_s and not has_tc:
+            continue
+
+        anchor = rc if rc_s else (content if content_s else tc_anchor)
+        anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
+        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools) if i > 0 else ""
+        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools)
+
+        c_start: int | None = None
+        c_end: int | None = None
+        if after_str and full_str.startswith(after_str) and after_str.startswith(before_str):
+            c_end = len(after_str)
+            gen_str = (
+                _apply_chat_template_safe(
+                    tok, norm_msgs[:i], add_generation_prompt=True, enable_thinking=want_thinking, tools=tools
+                )
+                if i > 0
+                else None
+            )
+            if gen_str is not None and after_str.startswith(gen_str) and len(gen_str) < c_end:
+                c_start = len(gen_str)
+            else:
+                if has_tc and not content_s and not rc_s:
+                    tc_open = after_str.find("<tool_call>", len(before_str))
+                    if tc_open >= len(before_str):
+                        c_start = tc_open
+                    elif gen_str is not None:
+                        lcp = common_prefix_len(gen_str, after_str)
+                        if len(before_str) < lcp < c_end:
+                            c_start = lcp
+                if c_start is None:
+                    idx = after_str.find(anchor, len(before_str)) if anchor else -1
+                    if idx < 0 and anchor_s and anchor_s != anchor:
+                        idx = after_str.find(anchor_s, len(before_str))
+                    if idx < 0 and content_s and content_s != anchor_s:
+                        idx = after_str.find(content_s, len(before_str))
+                    if idx >= len(before_str):
+                        c_start = idx
+                    elif gen_str is not None:
+                        lcp = common_prefix_len(gen_str, after_str)
+                        if len(before_str) < lcp < c_end:
+                            c_start = lcp
+                if c_start is None:
+                    c_start = len(before_str)
+        else:
+            c_start, c_end = locate_fallback_assistant_span(
+                full_str,
+                norm_msgs,
+                i,
+                cursor,
+                rc=rc,
+                rc_s=rc_s,
+                content=content,
+                content_s=content_s,
+                has_tc=has_tc,
+                tc_anchor=tc_anchor,
+            )
+
+        if c_start is not None and c_end is not None and c_end > c_start:
+            char_spans.append((c_start, c_end))
+            cursor = max(cursor, c_end)
+
+    tok_spans: list[tuple[int, int]] = []
+    n_ids = len(full_ids)
+    for c_start, c_end in char_spans:
+        p_start = _encode_tokens(tok, full_str[:c_start]) if c_start > 0 else []
+        t_start = common_prefix_len(full_ids, p_start)
+        if c_end >= n_full:
+            t_end = n_ids
+        else:
+            p_end = _encode_tokens(tok, full_str[:c_end])
+            t_end = common_prefix_len(full_ids, p_end)
+            if t_end <= t_start:
+                t_end = min(n_ids, len(p_end))
+        if t_end > t_start:
+            tok_spans.append((t_start, t_end))
+    return tok_spans
+
+
+
 

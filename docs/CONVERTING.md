@@ -17,11 +17,11 @@ The everyday `fitq convert` CLI centers on four knobs: `--bpw` *(or `--size`)*, 
 
 ### What goes in, what comes out
 - **Input:** A standard Hugging Face model (either a local folder with `config.json` + `.safetensors` weights, or a Hugging Face Hub repo ID like `Qwen/Qwen3-8B`), plus calibration text.
-- **Output:** A self-contained FITQ model folder containing:
-  - `model.fitq` — the single `.fitq` entry point (container v2, with built-in SHA-256 integrity hashes for every tensor; models `> 8 GiB` automatically pair `model.fitq` with dedup-friendly `4 GiB` `*.fitq.shard` payload files via `--shard-gb auto`, or pass `--shard-gb 0` for a single file)
-  - `model.fitq.sha256` — whole-file checksum sidecar
+- **Output:** A self-contained FITQ 2.0 model folder containing:
+  - `model-0000k-of-0000n.safetensors` + `model.safetensors.index.json` — standard Hugging Face sharded `safetensors` (`4 GiB` auto via `--shard-gb auto`, or a single `model.safetensors` with `--shard-gb 0`, `256`-byte tensor alignment & `16 KiB` shard padding for zero-copy `mmap`)
+  - `fitq_manifest.json` + `fitq_manifest.json.sha256` — canonical FITQ metadata manifest with per-tensor SHA-256 digests and layout-invariant `weights_sha256` (frozen `--format 1.0` still writes `model.fitq` + `model.fitq.sha256`)
   - `fitq_stats.json` — per-tensor compression summary and provenance metadata
-  - Byte-exact copies of `config.json`, tokenizer files, chat template, and `LICENSE` (integrity-checked against the `.fitq` header on load)
+  - Byte-exact copies of `config.json` (with a compact `quantization_config` pointer), tokenizer files, chat template, and `LICENSE` (integrity-checked against the manifest on load)
 
 ### Why FITQ preserves quality at low bit-widths
 Instead of rounding each weight independently on a coarse grid, the converter combines four techniques automatically:

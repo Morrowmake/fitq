@@ -48,11 +48,11 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 ### Options Reference (Translate to Plain English & Share ONLY When Relevant)
 
 - **Default quality-first allocation (`--bpw` / `--size`, `starts=1` default everywhere):**
-  - Automatically runs 1-Bwd Fisher sensitivity + 2-sided rounding with up to 3 routed-expert widths per MoE layer (`--max-expert-codes 3` default on MoE).
+  - On **standard MoE**, automatically runs equal-domain 1-Bwd Fisher sensitivity + 2-sided rounding with a 3-step neighbouring-width window (`--max-expert-codes 3` default, eliminating low-bit expert starvation cliffs and cross-family `V16+Q3` mixing). On **looped MoE**, automatically uses the fast finite-probe + Fisher hybrid. On **pure dense models**, automatically uses zero-sensitivity structural allocation (override with `--sensitivity-method fisher` if desired).
   - Advanced MoE control (`--help-all`): pass `--max-expert-codes 1` for uniform routed experts inside each MoE layer (peak serving throughput while preserving full cross-layer sensitivity allocation), or `2`, `3`, or `0` (unconstrained).
-- **Faster conversion (`--fast-conversion`):** Keeps full 1-Bwd Fisher sensitivity and 2-sided output rounding, using half-width search beams for faster turnaround at `< 0.5%` quality cost (`starts=1`).
+- **Faster conversion (`--fast-conversion`):** Keeps full 1-Bwd Fisher sensitivity (on MoE) and 2-sided output rounding, using half-width search beams for faster turnaround at `< 0.5%` quality cost (`starts=1`).
 - **Personalized quantization (`--personalize FILE`):**
-  - Boosts precision toward experts exercised by your own logs, sessions, or text (`FILE`) on top of general calibration, bounded by a safe 2-step floor (`--max-expert-codes 2` by default; override with `--max-expert-codes 1|2|3` if needed) so general knowledge stays intact.
+  - Boosts precision toward experts exercised by your own logs, sessions, or text (`FILE`) on top of general calibration via the 1-knob Unified Convex objective bounded by the 3-step neighbouring-width window (`--max-expert-codes 3` default; override with `--max-expert-codes 1|2|3|0` if needed) so general knowledge and unseen text stay protected.
   - Freely combines with `--calib FILE`, `--fast-conversion`, and `--heal`.
   - Gather local coding-agent sessions effortlessly first with **`fitq collect`**:
     - Auto-discovers local sessions across Claude, Codex, Antigravity, Pi, OhMyPi, and OpenCode, redacting secrets automatically.

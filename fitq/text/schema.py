@@ -105,7 +105,7 @@ DEFAULT_V4_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V4_DOMAINS)) for d in CANONICAL_V4_DOMAINS
 }
 
-CANONICAL_V5_DOMAINS: tuple[str, ...] = (
+CANONICAL_V5_CORE_DOMAINS: tuple[str, ...] = (
     "agentic",
     "code",
     "chat",
@@ -113,6 +113,15 @@ CANONICAL_V5_DOMAINS: tuple[str, ...] = (
     "structured",
     "raw_anchor",
 )
+
+CANONICAL_V5_DOMAINS: tuple[str, ...] = (
+    *CANONICAL_V5_CORE_DOMAINS,
+    "multilingual",
+)
+
+DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_CORE_DOMAINS)) for d in CANONICAL_V5_CORE_DOMAINS
+}
 
 DEFAULT_V5_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V5_DOMAINS)) for d in CANONICAL_V5_DOMAINS
@@ -138,11 +147,14 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
     """
     cats = set(categories)
     v5_keys = set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+    v5_core_keys = set(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     if exact:
         if cats == v5_keys:
             return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+        if cats == v5_core_keys:
+            return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
         if cats == v4_keys:
             return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
         if cats == v3_keys:
@@ -150,6 +162,8 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
         return None
     if v5_keys.issubset(cats):
         return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+    if v5_core_keys.issubset(cats):
+        return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     if v4_keys.issubset(cats):
         return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     if v3_keys.issubset(cats):

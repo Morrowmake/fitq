@@ -533,14 +533,17 @@ def _safe_kl_ratio(kl_quant: float, kl_floor: float) -> float | None:
 
 
 def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
-    """Equal-weight macro average across domains in ``dom_map``."""
+    """Equal-weight arithmetic and geometric macro average across domains in ``dom_map``."""
     keys = sorted(dom_map.keys())
     vals = [dom_map[k] for k in keys]
     n = float(len(vals))
+    kl_vals = [float(v["kl_mean"]) for v in vals]
+    kl_geom = float(math.exp(sum(math.log(max(x, 1e-12)) for x in kl_vals) / n)) if all(x > 0.0 for x in kl_vals) else 0.0
     out: dict[str, Any] = {
         "domains": keys,
         "domain_count": len(keys),
-        "kl_mean": float(sum(float(v["kl_mean"]) for v in vals) / n),
+        "kl_mean": float(sum(kl_vals) / n),
+        "kl_geom_mean": kl_geom,
         "kl_macro_mean": float(sum(float(v["kl_macro_mean"]) for v in vals) / n),
         "top1_match": float(sum(float(v["top1_match"]) for v in vals) / n),
     }
@@ -1364,13 +1367,22 @@ def _build_eval_report(
                 all_dm = _summarize_domain_macro(by_domain)
                 domain_macro = {"all_domains": all_dm}
                 overall["domain_macro_kl_mean"] = all_dm["kl_mean"]
+                overall["domain_geom_kl_mean"] = all_dm["kl_geom_mean"]
                 overall["domain_macro_count"] = all_dm["domain_count"]
+                if "multilingual" in by_domain:
+                    core_doms = {k: v for k, v in by_domain.items() if k not in ("multilingual", "long_context")}
+                    if len(core_doms) >= 2:
+                        core_dm = _summarize_domain_macro(core_doms)
+                        domain_macro["core_domains"] = core_dm
+                        overall["core_geom_kl_mean"] = core_dm["kl_geom_mean"]
+                        overall["multilingual_kl_mean"] = float(by_domain["multilingual"]["kl_mean"])
                 if "long_context" in by_domain:
                     doms_2k = {k: v for k, v in by_domain.items() if k != "long_context"}
                     if doms_2k:
                         dm_2k = _summarize_domain_macro(doms_2k)
                         domain_macro["domains_2k"] = dm_2k
                         overall["domain_macro_2k_kl_mean"] = dm_2k["kl_mean"]
+                        overall["domain_geom_2k_kl_mean"] = dm_2k["kl_geom_mean"]
                         overall["domain_macro_2k_count"] = dm_2k["domain_count"]
 
     if has_row_sub_doms:

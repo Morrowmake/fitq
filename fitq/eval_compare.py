@@ -677,6 +677,32 @@ def compare_eval_reports(
         report["rev_kl"] = rev_kl_report
     if by_domain is not None:
         report["by_domain"] = by_domain
+        if len(by_domain) >= 2:
+            def _geom_pair(dom_keys: list[str]) -> dict[str, Any] | None:
+                bvs = [float(by_domain[k]["pooled"]["base_mean"]) for k in dom_keys]
+                cvs = [float(by_domain[k]["pooled"]["cand_mean"]) for k in dom_keys]
+                if not (all(x > 0.0 for x in bvs) and all(x > 0.0 for x in cvs)):
+                    return None
+                n_k = float(len(dom_keys))
+                bg = float(math.exp(sum(math.log(x) for x in bvs) / n_k))
+                cg = float(math.exp(sum(math.log(x) for x in cvs) / n_k))
+                return {
+                    "domains": dom_keys,
+                    "base_geom": bg,
+                    "cand_geom": cg,
+                    "delta": cg - bg,
+                    "delta_pct": _safe_delta_pct(bg, cg),
+                    "ratio": _safe_ratio(bg, cg),
+                }
+            dg = _geom_pair(sorted(by_domain.keys()))
+            if dg is not None:
+                report["domain_geom"] = dg
+            if "multilingual" in by_domain:
+                core_keys = sorted(k for k in by_domain if k not in ("multilingual", "long_context"))
+                if len(core_keys) >= 2:
+                    cg_core = _geom_pair(core_keys)
+                    if cg_core is not None:
+                        report["core_geom"] = cg_core
     if by_sub_domain is not None:
         report["by_sub_domain"] = by_sub_domain
     return report
@@ -716,6 +742,20 @@ def format_compare_report(r: dict[str, Any]) -> str:
         f"dKL={_fmt_pct(m['delta_pct'])} ({_fmt_ratio(m['ratio'])})  "
         f"95% CI {_fmt_ci_pct(m.get('delta_pct_ci95'))}",
     ]
+    dg = r.get("domain_geom")
+    if isinstance(dg, dict):
+        lines.append(
+            f"  Domain Geom:  {dg['base_geom']:.6f} -> {dg['cand_geom']:.6f}  "
+            f"dKL={_fmt_pct(dg['delta_pct'])} ({_fmt_ratio(dg['ratio'])})  "
+            f"({len(dg['domains'])} domains)"
+        )
+    cg = r.get("core_geom")
+    if isinstance(cg, dict):
+        lines.append(
+            f"  Core Geom:    {cg['base_geom']:.6f} -> {cg['cand_geom']:.6f}  "
+            f"dKL={_fmt_pct(cg['delta_pct'])} ({_fmt_ratio(cg['ratio'])})  "
+            f"({len(cg['domains'])} core domains, excl. multilingual)"
+        )
     rkl = r.get("rev_kl")
     if isinstance(rkl, dict) and isinstance(rkl.get("pooled"), dict):
         rp = rkl["pooled"]

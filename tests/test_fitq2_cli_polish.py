@@ -528,21 +528,24 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
 
 
 def test_default_calib_domain_weights_for_v5_v4_v3() -> None:
-    """v5 6-domain schema resolves balanced active-token weights while leaving v3/v4/custom untouched."""
+    """v5 7-domain (and legacy 6-domain) schema resolves equal 1/D weights while leaving v3/v4/custom untouched."""
     import math
     from fitq.text.schema import (
         DEFAULT_V3_CALIB_DOMAIN_WEIGHTS,
         DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
         DEFAULT_V5_CALIB_DOMAIN_WEIGHTS,
+        DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS,
         default_calib_domain_weights_for,
     )
 
-    v5_cats = {"agentic", "code", "stem", "structured", "chat", "raw_anchor"}
-    expected_v5 = {k: 1.0 / 6.0 for k in ("agentic", "code", "chat", "stem", "structured", "raw_anchor")}
+    v5_cats = {"agentic", "code", "stem", "structured", "chat", "raw_anchor", "multilingual"}
+    expected_v5 = {k: 1.0 / 7.0 for k in v5_cats}
     assert DEFAULT_V5_CALIB_DOMAIN_WEIGHTS == expected_v5
     assert math.isclose(sum(expected_v5.values()), 1.0, rel_tol=0.0, abs_tol=1e-12)
     assert default_calib_domain_weights_for(v5_cats, exact=True) == expected_v5
     assert default_calib_domain_weights_for(v5_cats, exact=False) == expected_v5
+    v5_core_cats = v5_cats - {"multilingual"}
+    assert default_calib_domain_weights_for(v5_core_cats, exact=True) == DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS
     # Extra custom domain returns None with exact=True and matches v5 with exact=False
     assert default_calib_domain_weights_for(v5_cats | {"custom"}, exact=True) is None
     assert default_calib_domain_weights_for(v5_cats | {"custom"}, exact=False) == expected_v5

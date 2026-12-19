@@ -84,3 +84,82 @@ def stratified_doc_order(
 
     order = proportional_interleave_groups(groups, keys)
     return order, keys
+
+
+def parse_domain_weights_impl(
+    raw: str | dict[str, float] | None,
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> dict[str, float] | None:
+    """Parse ``code=0.6,chat=0.4`` into normalized positive weights."""
+    import math
+
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        items = {}
+        for k, v in raw.items():
+            ks = str(k).strip()
+            try:
+                fv = float(v)
+            except (TypeError, ValueError):
+                raise error_cls(f"--domain-weights {k!r}={v!r}: weight must be a number") from None
+            if not ks or not math.isfinite(fv) or fv <= 0.0:
+                raise error_cls(f"--domain-weights {k!r}={v!r}: weight must be finite and > 0")
+            items[ks] = fv
+    else:
+        s = str(raw).strip()
+        if not s:
+            return None
+        items = {}
+        for part in s.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            if "=" not in part:
+                raise error_cls(f"--domain-weights {part!r}: expected category=weight (e.g. code=0.6,chat=0.4)")
+            k, v = part.split("=", 1)
+            k = k.strip()
+            try:
+                fv = float(v.strip())
+            except ValueError:
+                raise error_cls(f"--domain-weights {part!r}: weight must be a number") from None
+            if not k or not math.isfinite(fv) or fv <= 0.0:
+                raise error_cls(f"--domain-weights {part!r}: weight must be finite and > 0")
+            items[k] = fv
+    if not items:
+        return None
+    tot = sum(items.values())
+    return {k: v / tot for k, v in sorted(items.items())}
+
+
+def parse_text_specs_impl(
+    specs: str | list[str] | tuple[str, ...],
+    *,
+    error_cls: type[Exception] = ValueError,
+) -> list[tuple[str | None, str]]:
+    """Parse ``--text`` specs into ``[(category_or_None, source_str), ...]``."""
+    from pathlib import Path
+
+    raw_list = [specs] if isinstance(specs, (str, Path)) else list(specs)
+    out: list[tuple[str | None, str]] = []
+    for item in raw_list:
+        s = str(item).strip()
+        if not s:
+            continue
+        parts = [p.strip() for p in s.split(",")] if ("," in s and ("=" in s or not Path(s).exists())) else [s]
+        for p in parts:
+            if not p:
+                continue
+            if "=" in p and not Path(p).exists():
+                cat, src = p.split("=", 1)
+                cat, src = cat.strip(), src.strip()
+                if not cat or not src:
+                    raise error_cls(f"invalid category=path text spec: {p!r}")
+                out.append((cat, src))
+            else:
+                out.append((None, p))
+    if not out:
+        raise error_cls("no calibration text sources provided")
+    return out
+

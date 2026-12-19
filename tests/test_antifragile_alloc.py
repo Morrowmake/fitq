@@ -66,3 +66,17 @@ def test_neighboring_3_step_window_prevents_v16_q3_cross_family_mixing() -> None
         has_v16 = any(b <= 1.0 + 1e-9 for b in bits)
         has_q3 = any(b >= 4.0 - 1e-9 for b in bits)
         assert not (has_v16 and has_q3), f"window {win} mixes V16 and Q3 families"
+
+
+def test_eval_domain_geometric_mean_and_core_split() -> None:
+    """_summarize_domain_macro computes exact scale-invariant geometric mean KL across domains."""
+    from fitq.eval import _summarize_domain_macro
+
+    dom_map = {
+        "code": {"kl_mean": 0.02, "kl_macro_mean": 0.02, "top1_match": 0.95},
+        "chat": {"kl_mean": 0.08, "kl_macro_mean": 0.08, "top1_match": 0.90},
+    }
+    res = _summarize_domain_macro(dom_map)
+    assert math.isclose(res["kl_mean"], 0.05, rel_tol=0.0, abs_tol=1e-12)
+    assert math.isclose(res["kl_geom_mean"], 0.04, rel_tol=0.0, abs_tol=1e-12)
+

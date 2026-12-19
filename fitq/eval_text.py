@@ -1022,7 +1022,18 @@ def format_eval_report(r: dict) -> str:
     dom_mac_top = r.get("domain_macro")
     if isinstance(dom_mac_top, dict) and isinstance(dom_mac_top.get("all_domains"), dict):
         dm_all = dom_mac_top["all_domains"]
+        dm_core = dom_mac_top.get("core_domains") if isinstance(dom_mac_top.get("core_domains"), dict) else None
         dm_2k = dom_mac_top.get("domains_2k") if isinstance(dom_mac_top.get("domains_2k"), dict) else None
+        if isinstance(dm_all.get("kl_geom_mean"), (int, float)) and float(dm_all["kl_geom_mean"]) > 0.0:
+            core_s = ""
+            if dm_core and isinstance(dm_core.get("kl_geom_mean"), (int, float)):
+                ml_kl = m.get("multilingual_kl_mean")
+                ml_s = f", multilingual={float(ml_kl):.6f}" if isinstance(ml_kl, (int, float)) else ""
+                core_s = f"; core-{dm_core['domain_count']}={float(dm_core['kl_geom_mean']):.6f}{ml_s}"
+            lines.append(
+                f"  Domain Geom Mean:   {float(dm_all['kl_geom_mean']):.6f} nats/tok  "
+                f"({dm_all['domain_count']} domains{core_s})"
+            )
         extra_2k = f"; 2K domains={dm_2k['kl_mean']:.6f}" if dm_2k else ""
         lines.append(
             f"  Equal-Domain Macro: {dm_all['kl_mean']:.6f} nats/tok  "
