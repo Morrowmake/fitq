@@ -14,7 +14,7 @@ fitq.format.tables.TableRowsTensor records.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields, is_dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -118,3 +118,26 @@ class MXFP8Tensor:
     scale: torch.Tensor
     role: str = ""
     stats: dict = field(default_factory=dict)
+
+
+def stored_record_bytes(r) -> int:
+    """Resident size of a stored record in bytes: numel x element_size summed over its tensor fields.
+
+    This is what a RAM budget for held records should count. `math.prod(r.shape)` counts ELEMENTS and
+    under-estimates by the element size (1 B plain8 / mxfp8, 0.5 B nvfp4, 2-4 B bf16/fp32 sources, int64
+    packed states); the async-commit gates in the converter multiply a resident estimate by ~2x for the
+    write path, so an elements-only estimate can admit async commits a byte-true estimate would decline.
+
+    Duck-typed on the fields (anything with .numel() and .element_size() counts; names, codes, dicts,
+    floats and None are skipped) so this module stays importable without torch.
+    """
+    if not is_dataclass(r):
+        return 0
+    total = 0
+    for f in fields(r):
+        v = getattr(r, f.name, None)
+        numel = getattr(v, "numel", None)
+        esz = getattr(v, "element_size", None)
+        if callable(numel) and callable(esz):
+            total += int(numel()) * int(esz())
+    return total

@@ -274,7 +274,7 @@ def main(argv=None):
     from fitq.convert.runtime.build import sources as kernel_sources
     from fitq.format.hadamard import Rotations
     from fitq.convert.layer import LayerCtx, plan_expert_tap_chunks, round_dense, round_experts, shared_down_hout_from_dense
-    from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
+    from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector, stored_record_bytes
     from fitq.convert.sources import HoutSource, InputError, load_coverage, load_long_text, load_text, load_valid_mask, ids_sha256
     # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
     stored = (PackedTensor, Plain8Tensor, Plain6Tensor, NVFP4Tensor, MXFP8Tensor)
@@ -1093,6 +1093,8 @@ def main(argv=None):
                       async_ok: bool = False, on_committed=None) -> int:
         """Unified commit tail for decoder layers, dense shards, and MTP (supports 1-slot async disk overlap)."""
         nw = sum(math.prod(r.shape) for r in records if isinstance(r, stored))
+        # RAM estimate for the async gate must be BYTES, not elements (see records.stored_record_bytes).
+        est_bytes = sum(stored_record_bytes(r) for r in records if isinstance(r, stored))
 
         def _do_write() -> int:
             _write_commit(name, records, stats, orig, orig_experts, use_prepacked)
@@ -1104,7 +1106,7 @@ def main(argv=None):
 
         _committer.submit(
             _do_write, _on_done, on_async_complete=on_committed,
-            est_bytes=int(nw), sync=not (async_ok and use_prepacked),
+            est_bytes=int(est_bytes), sync=not (async_ok and use_prepacked),
         )
         return nw
 
