@@ -9,7 +9,7 @@ optional multi-GPU orchestration (``--gpus 0,1,...`` / ``--gpus auto``):
   3. ``plan_map``    — unified DP + per-expert MoE width-map synthesis (when ``sensitivity`` runs)
   4. ``hout``        — compute output-side Fisher statistics in a clean subprocess with ``CUBLAS_WORKSPACE_CONFIG=:4096:8`` (``--experts off``; sharded via ``--row-range`` across ``--gpus``)
   5. ``convert``     — quantize the checkpoint into a FITQ model folder (``model.fitq`` + tokenizer/configs; MoE lead+workers across ``--gpus``)
-  6. ``verify``      — verify header, payload SHA-256s, ``model.fitq.sha256``, FITQ codes, finite non-zero scales, TP compatibility, and folder files; cleans up ``work_dir`` ONLY after verified PASS
+  6. ``verify``      — verify header, payload SHA-256s, ``<file>.fitq.sha256``, FITQ codes, finite non-zero scales, TP compatibility, and folder files; cleans up ``work_dir`` ONLY after verified PASS
 
 Sizing modes (give at most one):
   - ``--vram SIZE [--cards N] [--context TOK] [--users U] [--kv-dtype bf16|q8] [--reserve SIZE] [--drafter ...]``

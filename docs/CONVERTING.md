@@ -10,7 +10,7 @@ This guide explains how the **FITQ** converter works from start to finish in pla
 - **Input:** A standard Hugging Face model (either a local folder with `config.json` + `.safetensors` weights, or a Hugging Face Hub repo ID like `Qwen/Qwen3-8B`), plus calibration text.
 - **Output:** A self-contained FITQ model folder containing:
   - `model.fitq` — the single compressed weight file (with built-in SHA-256 integrity hashes for every tensor)
-  - `model.fitq.sha256` — whole-file checksum sidecar
+  - `<file>.fitq.sha256` — whole-file checksum sidecar (its file-name field is checked against the model file)
   - `fitq_stats.json` — per-tensor compression summary and provenance metadata
   - Byte-exact copies of `config.json`, tokenizer files, chat template, and `LICENSE` (integrity-checked against the `.fitq` header on load)
 
