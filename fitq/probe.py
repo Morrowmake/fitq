@@ -126,7 +126,7 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
         r = subprocess.run(
             [
                 "nvidia-smi",
-                "--query-gpu=index,name,memory.total,memory.free,compute_cap",
+                "--query-gpu=index,name,memory.total,memory.free,compute_cap,uuid",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -149,6 +149,7 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
         except ValueError:
             continue
         cc_raw = parts[4]
+        uuid_s = parts[5] if len(parts) > 5 else None
         maj: int | None = None
         minr: int | None = None
         if "." in cc_raw:
@@ -159,6 +160,7 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
         raw_gpus.append({
             "id": idx_s,
             "name": name,
+            "uuid": uuid_s,
             "vram_total_gib": round(tot_mib / 1024.0, 2),
             "vram_free_gib": round(free_mib / 1024.0, 2),
             "compute_capability": f"{maj}.{minr}" if (maj is not None and minr is not None) else None,
@@ -171,7 +173,19 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
         if not allowed:
             return []
         by_id = {g["id"]: g for g in raw_gpus}
-        filtered = [by_id[gid] for gid in allowed if gid in by_id]
+        by_uuid: dict[str, dict[str, Any]] = {}
+        for g in raw_gpus:
+            u = str(g.get("uuid") or "").lower()
+            if u:
+                by_uuid[u[4:] if u.startswith("gpu-") else u] = g
+        filtered = []
+        for tok in allowed:
+            g = by_id.get(tok)
+            if g is None:  # CUDA_VISIBLE_DEVICES pins may be GPU-<uuid>, not an index
+                u = tok.lower()
+                g = by_uuid.get(u[4:] if u.startswith("gpu-") else u)
+            if g is not None:
+                filtered.append(g)
         return filtered
     return raw_gpus
 
