@@ -5,7 +5,8 @@
 Verifies:
   1. ``model.fitq`` header syntax, signature, ``weights_sha256``, exact file size, and non-overlapping payload offsets.
   2. Per-tensor payload SHA-256 hashes (every tensor byte checked against ``meta.tensor_sha256``).
-  3. Whole-file SHA-256 sidecar (``model.fitq.sha256``): checked if present, written if ``--write-sha256``.
+  3. Whole-file SHA-256 sidecar (``<file>.fitq.sha256``): checked if present, written if ``--write-sha256``;
+     a sidecar that names a different file passes with a warning when the digest matches.
   4. Strict FITQ format & code allow-list (6 kinds: ``packed, plain8, int8row, packedrow, exact, signs``;
      7 codes: ``t2, t2p5, t3, t3p5, t4, t5, t6``; explicit ``meta.names`` required; ``packedrow`` ``d % 32 == 0`` &
      zero tail pad bits; unified ``int8row`` ``u in [0..255]``; refuses retired kinds and legacy snapshots).
@@ -43,7 +44,6 @@ from fitq.format.hadamard import (
 VALID_FITQ10_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
 VALID_FITQ10_CODES = frozenset(fitq_codes.CODES_10.keys())
 RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
-SHA256_SIDECAR = "model.fitq.sha256"
 TOKENIZER_CANDIDATES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -67,14 +67,58 @@ def _file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def _parse_sha256_sidecar(path: Path) -> str:
+def _parse_sha256_sidecar(path: Path) -> tuple[str, str | None]:
+    """The digest and the optional file name a ``sha256sum`` sidecar names, as ``(digest, name)``.
+
+    The name field is what ``sha256sum -c`` compares against, so a stale one fails there even when the
+    digest is right. ``*`` marks binary mode in ``sha256sum`` output and is not part of the name.
+    """
     txt = path.read_text(encoding="utf-8").strip()
     if not txt:
         raise VerifyError(f"{path}: empty sha256 sidecar")
-    first = txt.splitlines()[0].strip().split()[0].lower()
+    fields = txt.splitlines()[0].strip().split()
+    first = fields[0].lower()
     if len(first) != 64 or any(c not in "0123456789abcdef" for c in first):
         raise VerifyError(f"{path}: malformed SHA-256 digest {first!r}")
-    return first
+    name = fields[1].lstrip("*") if len(fields) > 1 else None
+    return first, name or None
+
+
+def _check_sha256_sidecar(
+    fitq_path: Path,
+    file_sha: str,
+    sidecar_path: Path,
+    write_sha256: bool,
+    errors: list[str],
+    warnings: list[str],
+) -> str:
+    """Check the whole-file sidecar, or write it; returns the receipt status.
+
+    A digest mismatch is a hard failure. A digest that matches while the embedded name does not is a
+    warning, because the file itself is intact; ``--write-sha256`` rewrites the name instead.
+    """
+    if sidecar_path.is_file():
+        try:
+            want_sha, want_name = _parse_sha256_sidecar(sidecar_path)
+        except VerifyError as e:
+            errors.append(str(e))
+            return "invalid"
+        if want_sha != file_sha:
+            errors.append(f"{sidecar_path.name} mismatch: file {file_sha[:16]} != sidecar {want_sha[:16]}")
+            return "mismatch"
+        if want_name and want_name != fitq_path.name:
+            if write_sha256 and not errors:
+                atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
+                return "refreshed"
+            warnings.append(
+                f"{sidecar_path.name} names {want_name}, not {fitq_path.name}: the digest matches, the file name does not"
+            )
+            return "verified (filename differs)"
+        return "verified"
+    if write_sha256 and not errors:
+        atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
+        return "written"
+    return "absent"
 
 
 def _is_col_sharded_tensor(name: str) -> bool:
@@ -496,23 +540,7 @@ def verify_target(
 
     # 4. Whole-file SHA-256 sidecar check / write (file_sha already computed in parallel over mmap; written only if 0 errors!)
     sidecar_path = fitq_path.with_name(fitq_path.name + ".sha256")
-    sidecar_status = "absent"
-    if sidecar_path.is_file():
-        try:
-            want_sha = _parse_sha256_sidecar(sidecar_path)
-            if want_sha != file_sha:
-                errors.append(
-                    f"{sidecar_path.name} mismatch: file {file_sha[:16]} != sidecar {want_sha[:16]}"
-                )
-                sidecar_status = "mismatch"
-            else:
-                sidecar_status = "verified"
-        except VerifyError as e:
-            errors.append(str(e))
-            sidecar_status = "invalid"
-    elif write_sha256 and not errors:
-        atomic_write_text(sidecar_path, f"{file_sha}  {fitq_path.name}\n")
-        sidecar_status = "written"
+    sidecar_status = _check_sha256_sidecar(fitq_path, file_sha, sidecar_path, write_sha256, errors, warnings)
 
     native_tp = native_tp_compatibility(col_sharded, row_sharded=row_sharded)
 
@@ -568,6 +596,8 @@ def format_receipt(r: dict) -> str:
         f"  Trellis codes:     {codes_str}",
         f"  Native TP compat:  {tp_str}",
     ]
+    for warning in r.get("warnings") or []:
+        lines.append(f"  Warning:           {warning}")
     if r["folder_checks"]:
         fc = ", ".join(f"{k}={v}" for k, v in sorted(r["folder_checks"].items()))
         lines.append(f"  Folder files:      {fc}")
@@ -577,7 +607,11 @@ def format_receipt(r: dict) -> str:
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="fitq verify", description=__doc__.split("\n")[0])
     ap.add_argument("target", help="FITQ model folder (containing model.fitq) or standalone .fitq file")
-    ap.add_argument("--write-sha256", action="store_true", help="Write model.fitq.sha256 if absent and verification passes")
+    ap.add_argument(
+        "--write-sha256",
+        action="store_true",
+        help="Write <file>.fitq.sha256 if absent, or refresh a stale file name in it, when verification passes",
+    )
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print verification receipt as JSON")
     return ap
 
