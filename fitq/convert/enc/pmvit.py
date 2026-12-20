@@ -738,6 +738,15 @@ class PMCode:
         return out
 
     def decode(self, st, par0=0):
+        if (self.is_fitq2 and self.V == 4 and st.is_cuda and st.ndim and st.shape[-1] == 64
+                and st.numel() <= 2**31 - 257 and self.kernel == "auto"):
+            from fitq.convert.runtime.build import sm12x_encoder
+
+            ext = sm12x_encoder(st.device)
+            if ext is not None:
+                return ext.decode_v4(st.contiguous(), int(par0) & 3, int(self.fitq2["mode_id"]),
+                                     int(self.sc), int(self.delta) if self.f_bits else 0,
+                                     float(self.centre), float(self.unit))
         return (self.qbytes(st, par0).float() - self.centre) * self.unit
 
     def bp_bytes_per_seq(self, n):

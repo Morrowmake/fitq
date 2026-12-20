@@ -67,10 +67,16 @@ EXTRA_DEPS: dict[str, tuple[str, ...]] = {
     "fitq2_v8_fused": ("enc/fitq2_common.cuh",),
     "fitq2_v4_fused": ("enc/fitq2_common.cuh",),
 }
-# All FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean (no CUDA-only kernels).
-CUDA_ONLY_KERNELS: frozenset[str] = frozenset()
-# Kernels scoped by compute capability (currently none; kept empty for API compatibility).
-ARCH_KERNELS: dict = {}
+# NVIDIA-only kernels (not ported to AMD ROCm / HIP).
+# All 4 core FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean.
+CUDA_ONLY_KERNELS: frozenset[str] = frozenset({
+    "fitq2_sm12x",
+})
+_SM12X = ((12, 0), (12, 1))
+# Kernels scoped by compute capability: name -> (source, extra flags, tuple of (major, minor) archs).
+ARCH_KERNELS: dict = {
+    "fitq2_sm12x": ("enc/fitq2_sm12x.cu", [], _SM12X),
+}
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
 STAMP = "BUILT.json"
@@ -369,6 +375,14 @@ def stamp() -> dict:
     if is_hip():
         out["hip"] = torch.version.hip
     return out
+
+
+def sm12x_encoder(device: torch.device):
+    """Load the optional FITQ 2.0 fast path on the tensor's own CUDA device."""
+    if device.type != "cuda" or is_hip() or torch.cuda.get_device_capability(device) not in _SM12X:
+        return None
+    with torch.cuda.device(device):
+        return load("fitq2_sm12x")
 
 
 def load(name: str, arch: tuple | None = None):

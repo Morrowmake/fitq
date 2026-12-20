@@ -190,6 +190,14 @@ def ldlq_plain_triton(
         u8_dst = torch.empty(W_work.shape, dtype=torch.uint8, device=dev)
         q._u8 = u8_dst
 
+    from fitq.convert.quantizers import Plain8Quantizer
+    from fitq.convert.runtime.build import sm12x_encoder
+
+    # Preserve the per-matrix factorization above and the row-invariant updates below.
+    ext = None
+    if (type(q) is Plain8Quantizer and q.fp32_scales and (z_val, minq, maxq) == (128, 1, 255)
+            and q.s.is_contiguous() and W_work.is_contiguous() and U.dtype == torch.float32 and u8_dst.is_contiguous()):
+        ext = sm12x_encoder(dev)
     W1_buf = torch.empty((n_out, B), dtype=torch.float32, device=dev)
     E1_buf = torch.empty((n_out, B), dtype=torch.float32, device=dev) if B < n_in else None
     status = torch.zeros(1, dtype=torch.int32, device=dev)
@@ -200,33 +208,38 @@ def ldlq_plain_triton(
         for i1 in range(0, n_in, B):
             i2 = min(i1 + B, n_in)
             bw = i2 - i1
-            W1_v = W1_buf[:, :bw]
-            W1_v.copy_(W_work[:, i1:i2])
-            U1_c = U[i1:i2, i1:i2].contiguous()
-            e1_ptr = E1_buf if (E1_buf is not None and i2 < n_in) else W1_buf
-            e1_stride = e1_ptr.stride(0)
-            _plain_ldlq_block_kernel[grid](
-                W1_v,
-                U1_c,
-                s_1d,
-                Q[:, i1:i2],
-                u8_dst[:, i1:i2],
-                e1_ptr,
-                status,
-                n_out,
-                bw,
-                W1_v.stride(0),
-                U1_c.stride(0),
-                Q.stride(0),
-                u8_dst.stride(0),
-                e1_stride,
-                z_val,
-                minq,
-                maxq,
-                i2 < n_in,
-                BLOCK_M=block_m,
-                BLOCK_K=block_k,
-            )
+            if ext is not None:
+                # Only non-final blocks need scratch errors for the cross-block update.
+                errors = E1_buf if i2 < n_in else W1_buf.view(-1)[:n_out * bw].view(n_out, bw)
+                ext.plain8_block(W_work, q.s, U, u8_dst, Q, errors, i1, i2, status)
+            else:
+                W1_v = W1_buf[:, :bw]
+                W1_v.copy_(W_work[:, i1:i2])
+                U1_c = U[i1:i2, i1:i2].contiguous()
+                e1_ptr = E1_buf if (E1_buf is not None and i2 < n_in) else W1_buf
+                e1_stride = e1_ptr.stride(0)
+                _plain_ldlq_block_kernel[grid](
+                    W1_v,
+                    U1_c,
+                    s_1d,
+                    Q[:, i1:i2],
+                    u8_dst[:, i1:i2],
+                    e1_ptr,
+                    status,
+                    n_out,
+                    bw,
+                    W1_v.stride(0),
+                    U1_c.stride(0),
+                    Q.stride(0),
+                    u8_dst.stride(0),
+                    e1_stride,
+                    z_val,
+                    minq,
+                    maxq,
+                    i2 < n_in,
+                    BLOCK_M=block_m,
+                    BLOCK_K=block_k,
+                )
             if i2 < n_in:
                 from fitq.convert.dense_row_shard import sub_mm_row_invariant
                 sub_mm_row_invariant(W_work[:, i2:], E1_buf[:, :bw], U[i1:i2, i2:])

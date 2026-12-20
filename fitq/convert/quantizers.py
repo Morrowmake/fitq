@@ -128,6 +128,20 @@ class Plain8Quantizer(Quantizer):
         q = self._u8.to(device=W.device, dtype=torch.float32) - self.z
         from fitq.convert.dense_row_shard import mm_row_invariant
         qH = mm_row_invariant(q, Hf)
+        if (type(self) is Plain8Quantizer and self.fp32_scales and s_init is None and H_out is None
+                and Wf.is_contiguous() and Wf.size(1) and qH.dtype == torch.float32 and qH.is_contiguous()
+                and self._u8.device == W.device and self._u8.is_contiguous()
+                and self.s.device == W.device and self.s.is_contiguous()):
+            from fitq.convert.runtime.build import sm12x_encoder
+
+            ext = sm12x_encoder(W.device)
+            if ext is not None:
+                scales, ambiguous = ext.plain8_refit(qH, Wf, self._u8, self.s)
+                if not ambiguous.item():
+                    self.s = scales
+                    return scales * q
+                # Replay the full reference chunks below. Gathering only uncertain
+                # rows can change the reduction tree and hence the rounded scale.
         M_h = int(W.shape[0])
         sub = 1024
         if M_h <= sub:
