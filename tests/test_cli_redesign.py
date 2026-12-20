@@ -184,19 +184,46 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     import re
     r_def = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help"], capture_output=True, text=True)
     assert r_def.returncode == 0
-    for f in ("--bpw", "--size", "--personalize", "--fast-conversion", "--heal", "--eval", "--calib", "--gpus", "--yes", "--help-all"):
+    for f in ("--bpw", "--size", "--personalize", "--fast-conversion", "--vision", "--heal", "--eval", "--calib", "--gpus", "--yes", "--help-all"):
         assert f in r_def.stdout, f"Tier 1 flag {f} missing from default --help"
-    for removed in ("--preset", "--mode", "--personal-data", "--text", "--vram", "--cards", "--context", "--format", "--quality", "--allow-lowbit"):
+    for removed in (
+        "--preset", "--mode", "--personal-data", "--text", "--vram", "--cards", "--context", "--format",
+        "--quality", "--allow-lowbit", "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
+    ):
         assert not re.search(rf"{re.escape(removed)}\b", r_def.stdout), f"Removed/hidden flag {removed} appeared in default --help"
-    for adv_only in ("--shard-gb", "--max-codes", "--max-expert-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
+    for adv_only in ("--shard-gb", "--max-expert-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
         assert adv_only not in r_def.stdout, f"Advanced flag {adv_only} leaked into default --help"
 
     r_all = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help-all"], capture_output=True, text=True)
     assert r_all.returncode == 0
-    for removed in ("--preset", "--mode", "--personal-data", "--text", "--vram", "--cards", "--context", "--format", "--quality", "--allow-lowbit"):
+    for removed in (
+        "--preset", "--mode", "--personal-data", "--text", "--vram", "--cards", "--context", "--format",
+        "--quality", "--allow-lowbit", "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
+    ):
         assert not re.search(rf"{re.escape(removed)}\b", r_all.stdout), f"Removed/hidden flag {removed} appeared in --help-all"
-    for adv_f in ("--shard-gb", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run"):
+    for adv_f in ("--shard-gb", "--starts", "--head", "--mtp-code", "--seed", "--max-expert-codes", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run", "--trust-remote-code"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
+
+    # Spot-check newly cleaned Everyday Options on eval and collect
+    r_ev = subprocess.run([sys.executable, "-m", "fitq", "eval", "--help"], capture_output=True, text=True)
+    assert r_ev.returncode == 0
+    for f in ("--eval-set", "--full", "--rows", "--no-long", "--gpus", "--out", "--json"):
+        assert f in r_ev.stdout
+    for removed in ("--calib", "--preset", "--no-teacher-noise", "--teacher-noise-rows"):
+        assert not re.search(rf"{re.escape(removed)}\b", r_ev.stdout)
+    r_col = subprocess.run([sys.executable, "-m", "fitq", "collect", "--help"], capture_output=True, text=True)
+    assert r_col.returncode == 0
+    assert "--include-code" in r_col.stdout
+    assert "--all-time" not in r_col.stdout and "--max-tokens" not in r_col.stdout
+    r_hl = subprocess.run([sys.executable, "-m", "fitq", "heal", "--help-all"], capture_output=True, text=True)
+    assert r_hl.returncode == 0
+    assert "--val-data" in r_hl.stdout
+    for removed in ("--val-text", "--loss", "--exact-hilo", "--offload-q", "--no-offload-q"):
+        assert not re.search(rf"{re.escape(removed)}\b", r_hl.stdout)
+    r_dr = subprocess.run([sys.executable, "-m", "fitq", "drafter", "--help"], capture_output=True, text=True)
+    assert r_dr.returncode == 0
+    assert "--format" not in r_dr.stdout and "--starts" in r_dr.stdout
+    assert "t4" not in r_dr.stdout and "fq4" in r_dr.stdout
 
     # All 5 main subcommands support --help and --help-all cleanly
     for sub in ("plan", "convert", "collect", "heal", "eval"):
@@ -277,25 +304,25 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
         fq_quantize.parser().parse_args([str(mdir_big), str(out), "--format", "1.0", "--bpw", "2.5"])
 
 
-def test_max_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
+def test_max_expert_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
     mdir = _make_stub_dense(tmp_path / "m")
+    mdir_moe = _make_large_moe_with_tables(tmp_path / "moe")
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
 
-    # --max-codes wired cleanly into plan, quantize, plan_map, and automap.generate
+    # --max-expert-codes wired cleanly into plan, quantize, plan_map, and automap.generate (MoE)
     p_mc = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--max-codes", "3", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_moe), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--max-expert-codes", "2", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
-    assert p_mc["max_codes"] == 3
+    assert p_mc["max_expert_codes_per_layer"] == 2
     pm_cfg = next(s for s in p_mc["stages"] if s["name"] == "plan_map")["config"]
-    assert pm_cfg["max_codes"] == 3
-    am_mc = automap.generate(mdir, bpw=4.0, fmt="2.0-dev", max_codes=3)
-    assert am_mc["summary"]["max_codes"] == 3
+    assert pm_cfg["max_expert_codes_per_layer"] == 2
+    am_mc = automap.generate(mdir_moe, bpw=4.0, fmt="2.0-dev", max_expert_codes_per_layer=2)
+    assert am_mc["summary"]["max_expert_codes_per_layer"] == 2
 
-    with pytest.raises(fq_quantize.QuantizeError, match="--max-codes"):
-        fq_quantize.build_plan(
-            fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--max-codes", "0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
-        )
+    # Removed --max-codes flag MUST be rejected at CLI parse time
+    with pytest.raises(SystemExit):
+        fq_quantize.parser().parse_args([str(mdir), str(out), "--bpw", "4.0", "--max-codes", "3"])
 
     # Apple Silicon MPS zero-flag run: --gpus auto gracefully falls back to mps and _preflight_checks does NOT require nvcc!
     monkeypatch.setattr(fq_quantize, "parse_gpus", lambda _spec: (_ for _ in ()).throw(fq_quantize.QuantizeError("no CUDA")))
@@ -371,9 +398,9 @@ def test_eval_eval_compare_self_calib_and_drafter_polish(tmp_path: Path):
 
     dp = fq_drafter.parser()
     da_pos = dp.parse_args(["src_d", "tgt_d", "out_d"])
-    assert (da_pos.model, da_pos.target, da_pos.out, da_pos.format, da_pos.linear) == ("src_d", "tgt_d", "out_d", "2.0-dev", "plain8")
-    da_old = dp.parse_args(["--model", "src_d", "--target", "tgt_d", "--out", "out_d", "--format", "1.0"])
-    assert (da_old.model, da_old.target, da_old.out, da_old.format) == ("src_d", "tgt_d", "out_d", "1.0")
+    assert (da_pos.model, da_pos.target, da_pos.out, da_pos.linear) == ("src_d", "tgt_d", "out_d", "plain8")
+    da_old = dp.parse_args(["--model", "src_d", "--target", "tgt_d", "--out", "out_d", "--linear", "fq4"])
+    assert (da_old.model, da_old.target, da_old.out, da_old.linear) == ("src_d", "tgt_d", "out_d", "fq4")
 
     # EXT-11 diagnostics + Macro/Median headline in format_eval_report
     scored = {
@@ -525,5 +552,6 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
             "--kv-dtype", "--reserve", "--drafter", "--include-vision-vram",
             "--format", "--quality", "--alloc", "--allow-lowbit", "--probe-pair",
             "--dense-chaos-debias", "--personal-layer-weight",
+            "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
         ):
             assert dead not in opts, f"dead flag {dead} still present on {name}"

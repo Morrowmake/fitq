@@ -155,7 +155,6 @@ def allowed_widths_for_unit(
     n_layers: int,
     *,
     is_moe: bool,
-    prefer_speed: bool,
     alloc: str,
     cap_level: int = 0,
     floor_relax: int = 0,
@@ -169,11 +168,11 @@ def allowed_widths_for_unit(
       - Explicit ``role_widths`` constraints (when supplied for ``role``): strictly enforced.
       - ``lm_head``: ``("t6", "8")`` in sensitivity mode; ``("8",)`` in fast mode.
       - Dense ``attn`` / ``linear_attn``: unlocked ``3.5..8`` (relaxes only when ``floor_relax > 0``).
-      - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``4..8``, or ``4..t6`` under ``prefer_speed``
-        (upper cap relaxes to ``8`` when ``cap_level > 0``; floor relaxes only when ``floor_relax > 0``).
+      - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``4..8`` (floor relaxes only when ``floor_relax > 0``).
       - ``L0`` / ``L_last`` soft collapse guard (``alloc == "fast"``, ``n_layers >= 2``):
         ``>= 3.5``-bit when budget allows, relaxing step-by-step via ``end_floor_relax`` only if infeasible.
     """
+    _ = cap_level
     if role in PLAIN8_PINNED_ROLES:
         return ("8",)
     if role_widths and role in role_widths:
@@ -181,12 +180,7 @@ def allowed_widths_for_unit(
     if role == "lm_head":
         return HEAD_SENSITIVITY_ALLOWED if alloc == "sensitivity" else ("8",)
 
-    # Upper cap (MoE --prefer-speed caps always-read non-expert layers at t6 unless budget forces relaxation)
-    if is_moe and prefer_speed and role in ("attn", "linear_attn", "shared"):
-        max_w = "t6" if cap_level == 0 else "8"
-    else:
-        max_w = "8"
-    hi_idx = WIDTH_ORDER.index(max_w)
+    hi_idx = WIDTH_ORDER.index("8")
 
     # Role-specific floor
     if is_moe and role in ("attn", "linear_attn", "shared"):

@@ -188,7 +188,7 @@ def test_fitq20_full_ladder_always_unlocked_ignores_allow_lowbit_false(tmp_path:
 
     # fitq plan (default FITQ 2.0) must unlock < fq3 cold experts identically
     p_args = fitq_plan.parser().parse_args([
-        "--model", str(mdir), "--bpw", "3.20", "--sensitivity", str(sdir), "--depth-rebalance-beta", "0.0",
+        "--model", str(mdir), "--bpw", "3.20", "--sensitivity", str(sdir),
     ])
     p_res = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(p_args))
     assert p_res["width_map"] == r_true["width_map"]

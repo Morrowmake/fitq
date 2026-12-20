@@ -102,7 +102,7 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     mdir = _make_header_llama(tmp_path / "m")
     out = tmp_path / "out"
 
-    # Default --pack-mode is single-doc on fitq quantize; pack is opt-in for fast runs
+    # Default packing is always single-doc on fitq quantize; removed --pack-mode is rejected
     a_def = fq_quantize.parser().parse_args([
         "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--dry-run",
     ])
@@ -110,12 +110,10 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     ing_def = next(s for s in plan_def["stages"] if s["name"] == "ingest")
     assert ing_def["config"]["pack_mode"] == "single-doc"
 
-    a_pk = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--pack-mode", "pack", "--dry-run",
-    ])
-    plan_pk = fq_quantize.build_plan(a_pk)
-    ing_pk = next(s for s in plan_pk["stages"] if s["name"] == "ingest")
-    assert ing_pk["config"]["pack_mode"] == "pack"
+    with pytest.raises(SystemExit):
+        fq_quantize.parser().parse_args([
+            "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--pack-mode", "pack", "--dry-run",
+        ])
 
     # Ephemeral execution knob (--expert-source) wires cleanly and preserves identical plan_signature!
     a_alt = fq_quantize.parser().parse_args([

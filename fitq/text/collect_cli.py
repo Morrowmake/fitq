@@ -158,16 +158,9 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         help=f"Only include sessions from the last N days (default: auto {int(DEFAULT_AUTO_RECENCY_DAYS)}d; 0 = all time)",
     )
     g_core.add_argument(
-        "--all-time",
+        "--include-code",
         action="store_true",
-        help="Include all historical sessions regardless of age (same as --days 0)",
-    )
-    g_core.add_argument(
-        "--max-tokens",
-        type=str,
-        default=None,
-        metavar="N",
-        help=f"Stop collecting at N estimated tokens (default: {DEFAULT_MAX_TOKENS:,} / 2M; accepts K/M suffixes; 0 = unlimited)",
+        help="Also include ~20%% clean source files from active git repos discovered in session cwds",
     )
     g_core.add_argument(
         "--list-projects",
@@ -239,9 +232,11 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         help=H(f"Collapse near-duplicate sessions above cosine similarity COS (default: {DEFAULT_DEDUP_COSINE}; 0 disables)"),
     )
     g_adv.add_argument(
-        "--include-code",
-        action="store_true",
-        help=H("Also include ~20%% clean source files from active git repos discovered in session cwds"),
+        "--max-tokens",
+        type=str,
+        default=None,
+        metavar="N",
+        help=H(f"Stop collecting at N estimated tokens (default: {DEFAULT_MAX_TOKENS:,} / 2M; accepts K/M suffixes; 0 = unlimited)"),
     )
     g_adv.add_argument(
         "--max-session-tokens",
@@ -499,7 +494,7 @@ def main(argv: list[str] | None = None, *, home_dir: Path | str | None = None) -
         sources = _parse_from_list(a.sources)
         projects = _parse_project_list(a.projects)
         exclude_projects = _parse_project_list(a.exclude_projects)
-        eff_days = 0.0 if a.all_time else a.days
+        eff_days = a.days
         if a.list_projects:
             inv = list_discovered_projects(
                 sources=sources,

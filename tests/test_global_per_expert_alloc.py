@@ -222,18 +222,18 @@ def test_global_per_expert_allow_lowbit_floor_role_widths_and_max_codes(tmp_path
     mdir = _make_moe_model(tmp_path / "moe_guards", n_layers=4, n_experts=16)
     sdir = _make_moe_sens_20(tmp_path / "sens_guards", n_layers=4, n_experts=16)
 
-    # 1. max_codes <= 4 per (layer, kind) unit (<= 3 when prefer_speed=True)
-    for pref, cap_c in ((False, 4), (True, 3)):
+    # 1. max_expert_codes_per_layer cap enforced cleanly per layer (3 default, 2 tighter)
+    for cap_c in (3, 2):
         r_c = automap.generate(
-            mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, prefer_speed=pref, depth_rebalance_beta=0.0,
+            mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True,
+            max_expert_codes_per_layer=cap_c, depth_rebalance_beta=0.0,
         )
         for l in range(4):
-            for kind in ("down", "gate_up"):
-                codes = {
-                    w for k, w in r_c["width_map"]["groups"].items()
-                    if f"layers.{l}." in k and ".experts." in k and k.endswith(f".{kind}")
-                }
-                assert len(codes) <= cap_c, f"L{l}.{kind} used {len(codes)} codes > {cap_c}: {codes}"
+            codes = {
+                w for k, w in r_c["width_map"]["groups"].items()
+                if f"layers.{l}." in k and ".experts." in k
+            }
+            assert len(codes) <= cap_c, f"L{l} used {len(codes)} codes > {cap_c}: {codes}"
 
     # 2. Deterministic tie-breaking: identical inputs produce bit-identical width_map
     r1 = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)

@@ -174,7 +174,7 @@ def _dp_worker_main(
                 f"[fitq heal {world_size}-GPU DP] VRAM plan/GPU: free={vplan['free_vram_gib']:.1f}/{vplan['total_vram_gib']:.1f} GiB "
                 f"q={vplan['q_bytes_gib']:.1f} GiB -> offload_q={vplan['offload_q']}, micro_bs={vplan['micro_bs']}, "
                 f"ckpt={vplan['n_checkpointed_layers']}/{vplan['n_layers']}L, eval_bs={vplan['eval_bs']}, "
-                f"logit_chunk={vplan['logit_chunk']}, exact_hilo={vplan['exact_hilo']}",
+                f"logit_chunk={vplan['logit_chunk']}",
                 flush=True,
             )
 
@@ -183,7 +183,6 @@ def _dp_worker_main(
             quant_p,
             device=dev,
             offload_q=vplan["offload_q"],
-            exact_hilo=cfg.exact_hilo,
             ckpt_mask=vplan["ckpt_mask"],
             teacher_cache=tcache,
             quiet=(rank != 0),

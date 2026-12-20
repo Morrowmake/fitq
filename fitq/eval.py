@@ -116,8 +116,6 @@ from fitq.text.schema import (
 )
 
 ACTIVATION_ROUTES = ("a8", "a16")
-DEFAULT_TEACHER_NOISE_ROWS = 12
-DEFAULT_LONG_TEACHER_NOISE_ROWS = 4
 DEFAULT_EVAL_SEQ_LEN = 4096
 DEFAULT_LONG_EVAL_SEQ_LEN = 16384
 DEFAULT_EVAL_ROWS = 72
@@ -167,16 +165,16 @@ def _is_bundled_default_eval(text_specs: list[str]) -> bool:
 
 
 def resolve_eval_rows(rows: int | None, preset: str | None) -> int:
-    """Resolve evaluation row count from explicit ``--rows`` or ``--preset`` (mutually exclusive)."""
+    """Resolve evaluation row count from explicit ``--rows`` or ``--full`` / preset (mutually exclusive)."""
     if preset is not None:
         p_key = str(preset).strip().lower()
         if p_key not in EVAL_PRESETS:
             raise EvalError(
-                f"Unsupported --preset {preset!r}: expected one of {tuple(EVAL_PRESETS.keys())}"
+                f"Unsupported eval preset {preset!r}: expected one of {tuple(EVAL_PRESETS.keys())}"
             )
         if rows is not None:
             raise EvalError(
-                f"Cannot combine --preset {p_key!r} with explicit --rows {rows}; specify one or the other."
+                f"Cannot combine --full with explicit --rows {rows}; specify one or the other."
             )
         return int(EVAL_PRESETS[p_key])
     eff_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
@@ -512,26 +510,6 @@ def _position_buckets(pred_len: int) -> list[tuple[str, int, int]]:
     return out
 
 
-def _select_teacher_noise_indices(
-    n_rows: int,
-    row_categories: list[str] | None,
-    max_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
-) -> list[int]:
-    """Deterministically pick up to ``max_rows`` row indices balanced round-robin across domains."""
-    cap = min(max(0, int(max_rows)), int(n_rows))
-    if cap <= 0:
-        return []
-    if not isinstance(row_categories, list) or len(row_categories) < n_rows:
-        return list(range(cap))
-    return sorted(stratified_row_indices([str(row_categories[i]) for i in range(n_rows)], cap))
-
-
-def _safe_kl_ratio(kl_quant: float, kl_floor: float) -> float | None:
-    if not (math.isfinite(kl_quant) and math.isfinite(kl_floor)) or kl_floor < 1e-6:
-        return None
-    return round(float(kl_quant) / float(kl_floor), 3)
-
-
 def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any]:
     """Equal-weight arithmetic and geometric macro average across domains in ``dom_map``."""
     keys = sorted(dom_map.keys())
@@ -750,16 +728,12 @@ def _run_eval_passes(
             "oom": False,
             "orig_h": None,
             "quant_h": None,
-            "noise_h": None,
-            "noise_idx": [],
-            "noise_ids": None,
-            "noise_row_lens": None,
         })
 
     def _drop_pass_oom(ps: dict[str, Any]) -> None:
         ps["active"] = False
         ps["oom"] = True
-        ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
+        ps["orig_h"] = ps["quant_h"] = None
         if dev.type == "cuda":
             free_cuda_mem(dev)
 
@@ -883,34 +857,6 @@ def _run_eval_passes(
                     ps["quant_h"] = ps["quant_h"].to(dev)
                     pin_used += 2 * h_bytes
 
-        for ps in states:
-            if not ps["active"]:
-                continue
-            spec = ps["spec"]
-            ids_p = ps["ids"]
-            row_lens_p = ps["row_lens"]
-            ti_p = ps["text_info"]
-            eff_bs_p = ps["eff_bs"]
-            noise_idx_override = spec.get("noise_idx_override")
-            teacher_noise = bool(spec.get("teacher_noise", True))
-            teacher_noise_rows = int(spec.get("teacher_noise_rows", 0))
-            tn_group_key = str(spec.get("teacher_noise_group_key", "row_categories"))
-            noise_idx_p: list[int] = []
-            if noise_idx_override is not None:
-                noise_idx_p = [int(i) for i in noise_idx_override]
-            elif teacher_noise and dtype == "bf16" and int(ids_p.shape[0]) >= 2 and eff_bs_p >= 2 and teacher_noise_rows > 0:
-                tn_groups = ti_p.get(tn_group_key)
-                if not isinstance(tn_groups, list) or len(tn_groups) < int(ids_p.shape[0]) or not any(tn_groups):
-                    tn_groups = ti_p.get("row_categories")
-                noise_idx_p = _select_teacher_noise_indices(int(ids_p.shape[0]), tn_groups, max_rows=teacher_noise_rows)
-            ps["noise_idx"] = noise_idx_p
-            if noise_idx_p:
-                ps["noise_h"] = ps["orig_h"].index_select(
-                    0, torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device),
-                ).clone()
-                ps["noise_ids"] = ids_p[noise_idx_p].contiguous()
-                ps["noise_row_lens"] = [row_lens_p[i] for i in noise_idx_p]
-
         # 2. Fused decoder trunk (layer-by-layer; reads BF16 layer & applies FITQ weights ONCE for all active passes)
         seen_phys: set[int] = set()
         rem_uses = Counter(phys_l for phys_l, _ in schedule)
@@ -936,11 +882,6 @@ def _run_eval_passes(
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
-                    if ps["noise_h"] is not None and ps["noise_ids"] is not None:
-                        ps["noise_h"] = _run_batched_layer(
-                            arch, mod_l, phys_l, ps["noise_h"], ps["noise_ids"], 1,
-                            app=step_idx, takes_app=takes_app, row_lens=ps["noise_row_lens"],
-                        )
                 except torch.cuda.OutOfMemoryError:
                     if not ps["allow_oom"]:
                         raise
@@ -1071,26 +1012,9 @@ def _run_eval_passes(
                     cmp_head_u=head_u, cmp_head_a8_block=a8_block_size, cmp_final_overrides=final_overrides,
                     return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
                 )
-                tn_scored: dict[str, np.ndarray] | None = None
-                tn_mask_np: np.ndarray | None = None
-                noise_idx_p = ps["noise_idx"]
-                if ps["noise_h"] is not None and noise_idx_p:
-                    tn_mask = ps["score_mask"][noise_idx_p]
-                    tn_mask_np = tn_mask.cpu().numpy().astype(np.bool_)
-                    if bool(tn_mask_np.any()):
-                        orig_idx_t = torch.tensor(noise_idx_p, dtype=torch.long, device=ps["orig_h"].device)
-                        tn_scored = _score_logit_pair(
-                            arch, ps["noise_h"], ps["orig_h"].index_select(0, orig_idx_t), ps["ids"][noise_idx_p],
-                            tn_mask, tn_mask_np, orig_head, orig_head,
-                            eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["noise_row_lens"],
-                            err_label="teacher noise-floor evaluation",
-                        )
                 pass_out: dict[str, Any] = {
                     "scored": scored,
                     "score_mask_np": score_mask_np,
-                    "tn_scored": tn_scored,
-                    "tn_mask_np": tn_mask_np,
-                    "noise_idx": noise_idx_p,
                     "eff_bs": ps["eff_bs"],
                     "tensors_applied": tensors_applied,
                     "a8_matrices": a8_matrices,
@@ -1107,7 +1031,7 @@ def _run_eval_passes(
                 _drop_pass_oom(ps)
                 results.append(None)
             finally:
-                ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
+                ps["orig_h"] = ps["quant_h"] = None
         return results
     finally:
         _clear_a8_memo()
@@ -1115,7 +1039,7 @@ def _run_eval_passes(
             prefetcher.close()
         quant_cache.clear()
         for ps in states:
-            ps["orig_h"] = ps["quant_h"] = ps["noise_h"] = None
+            ps["orig_h"] = ps["quant_h"] = None
         del orig_head, quant_head, q_embed_w, embed_norm_overrides, final_overrides
         if dev.type == "cuda":
             free_cuda_mem(dev)
@@ -1138,15 +1062,11 @@ def _run_eval_pass(
     dev: torch.device,
     dt: torch.dtype,
     dtype: str,
-    teacher_noise: bool,
-    teacher_noise_rows: int,
-    teacher_noise_group_key: str = "row_categories",
     pass_name: str | None = None,
     orig_name: str = "",
     quant_name: str = "",
     dev_str: str = "",
     quiet: bool = False,
-    noise_idx_override: list[int] | None = None,
     release_untied_embed: bool = False,
     num_shards: int = 1,
     collect_flips: bool = False,
@@ -1162,11 +1082,7 @@ def _run_eval_pass(
             "score_mask": score_mask,
             "text_info": text_info,
             "batch_size": batch_size,
-            "teacher_noise": teacher_noise,
-            "teacher_noise_rows": teacher_noise_rows,
-            "teacher_noise_group_key": teacher_noise_group_key,
             "pass_name": pass_name,
-            "noise_idx_override": noise_idx_override,
             "allow_oom": False,
         }],
         takes_app=takes_app, schedule=schedule, logit_chunk=logit_chunk,
@@ -1274,33 +1190,9 @@ def _build_eval_report(
             row_sub_domains=row_sds_c if len(row_sds_c) == text_info["rows"] else None,
             row_sub_langs=row_sls_c if len(row_sls_c) == text_info["rows"] else None,
         )
-        tn_cmp_bs_list: list[int] | None = None
-        if r1["tn_scored"] is not None and r2["tn_scored"] is not None and r1["tn_mask_np"] is not None and r2["tn_mask_np"] is not None:
-            tn_scored = {k: _concat_pass_arrays(r1["tn_scored"][k], r2["tn_scored"][k]) for k in r1["tn_scored"]}
-            tn_mask_np = _concat_pass_arrays(r1["tn_mask_np"], r2["tn_mask_np"])
-            noise_idx = [*r1["noise_idx"], *(n1 + i for i in r2["noise_idx"])]
-            if int(r1["eff_bs"]) != int(r2["eff_bs"]):
-                tn_cmp_bs_list = [int(r1["eff_bs"]), int(r2["eff_bs"])]
-            tn_cmp_bs = int(r1["eff_bs"])
-        elif r1["tn_scored"] is not None:
-            tn_scored, tn_mask_np, noise_idx = r1["tn_scored"], r1["tn_mask_np"], list(r1["noise_idx"])
-            tn_cmp_bs = int(r1["eff_bs"])
-        elif r2["tn_scored"] is not None:
-            tn_scored, tn_mask_np = r2["tn_scored"], r2["tn_mask_np"]
-            noise_idx = [n1 + i for i in r2["noise_idx"]]
-            tn_cmp_bs = int(r2["eff_bs"])
-        else:
-            tn_scored = tn_mask_np = None
-            noise_idx = []
-            tn_cmp_bs = int(r1["eff_bs"])
     else:
         scored = r1["scored"]
         score_mask_np = r1["score_mask_np"]
-        tn_scored = r1["tn_scored"]
-        tn_mask_np = r1["tn_mask_np"]
-        noise_idx = list(r1["noise_idx"])
-        tn_cmp_bs = int(r1["eff_bs"])
-        tn_cmp_bs_list = None
         row_lens = list(r1["row_lens"])
         text_info = text_info_1
 
@@ -1413,33 +1305,6 @@ def _build_eval_report(
             rev_kl=_g("rev_kl"), mask=mask_a,
         )
 
-    teacher_noise_report: dict | None = None
-    if tn_scored is not None and tn_mask_np is not None and bool(tn_mask_np.any()):
-        tn_sum = _sum_dict(tn_scored, tn_mask_np)
-        q_sub_mask = score_mask_np[noise_idx]
-        q_sub_kl = float((kl_2d[noise_idx] * q_sub_mask).sum() / max(1, int(q_sub_mask.sum())))
-        teacher_noise_report = {
-            "method": "orig_bf16_bs1_vs_batch", "ref_batch_size": 1, "cmp_batch_size": int(tn_cmp_bs),
-            "rows": len(noise_idx), **tn_sum, "quant_kl_on_subset": q_sub_kl,
-            "quant_to_floor_kl_ratio": _safe_kl_ratio(overall["kl_mean"], tn_sum["kl_mean"]),
-            "subset_quant_to_floor_kl_ratio": _safe_kl_ratio(q_sub_kl, tn_sum["kl_mean"]),
-        }
-        if tn_cmp_bs_list is not None:
-            teacher_noise_report["cmp_batch_sizes"] = tn_cmp_bs_list
-        if by_domain is not None and isinstance(row_cats, list):
-            tn_cats = [row_cats[i] for i in noise_idx]
-            tn_by_dom: dict[str, dict] = {}
-            for cat in sorted(by_domain):
-                sub_i = np.array([j for j, c in enumerate(tn_cats) if c == cat], dtype=np.int64)
-                if sub_i.size == 0 or not bool(tn_mask_np[sub_i].any()):
-                    continue
-                tdm = _sum_dict(tn_scored, tn_mask_np[sub_i], sel=sub_i)
-                tdm["rows"] = int(sub_i.size)
-                tdm["quant_to_floor_kl_ratio"] = _safe_kl_ratio(by_domain[cat]["kl_mean"], tdm["kl_mean"])
-                tn_by_dom[cat] = tdm
-            if tn_by_dom:
-                teacher_noise_report["by_domain"] = tn_by_dom
-
     by_position: dict[str, dict] | None = None
     buckets = _position_buckets(pred_len)
     if buckets:
@@ -1486,7 +1351,6 @@ def _build_eval_report(
     for rk, rv in (
         ("gpus", gpus if gpus and len(gpus) > 1 else None),
         ("preset", preset_key),
-        ("teacher_noise_floor", teacher_noise_report),
         ("warnings", eval_warnings or None),
         ("calib_doc_overlap_count", int(doc_overlap_count) if doc_overlap_count > 0 else None),
         ("calib_doc_overlap_domains", doc_overlap_domains if (doc_overlap_count > 0 and doc_overlap_domains) else None),
@@ -1523,8 +1387,6 @@ def evaluate_checkpoint(
     model_settings: str | Path | None = None,
     trust_remote_code: bool = False,
     tokenizer: Any = None,
-    teacher_noise: bool = True,
-    teacher_noise_rows: int = DEFAULT_TEACHER_NOISE_ROWS,
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
     dump_flips: str | Path | None = None,
@@ -1739,10 +1601,6 @@ def evaluate_checkpoint(
             dtype=dtype,
             model_settings=model_settings,
             trust_remote_code=trust_remote_code,
-            teacher_noise=teacher_noise,
-            teacher_noise_rows=int(teacher_noise_rows),
-            long_teacher_noise_rows=DEFAULT_LONG_TEACHER_NOISE_ROWS,
-            select_noise_fn=_select_teacher_noise_indices,
             extract_row_lens_fn=_extract_row_lens,
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
@@ -1815,16 +1673,12 @@ def evaluate_checkpoint(
         lin_names = hx.linear_names()
 
         has_p2 = bool(dual_pass and ids_2 is not None and score_mask_2 is not None and text_info_2 is not None)
-        p2_tn_rows = min(int(teacher_noise_rows), DEFAULT_LONG_TEACHER_NOISE_ROWS) if int(teacher_noise_rows) > 0 else 0
         if _run_eval_pass is _DEFAULT_RUN_EVAL_PASS:
             pass_specs: list[dict[str, Any]] = [{
                 "ids": ids_1,
                 "score_mask": score_mask_1,
                 "text_info": text_info_1,
                 "batch_size": batch_size,
-                "teacher_noise": teacher_noise,
-                "teacher_noise_rows": int(teacher_noise_rows),
-                "teacher_noise_group_key": "row_categories",
                 "pass_name": ("standard_4k" if dual_pass else None),
                 "allow_oom": False,
             }]
@@ -1834,9 +1688,6 @@ def evaluate_checkpoint(
                     "score_mask": score_mask_2,
                     "text_info": text_info_2,
                     "batch_size": batch_size,
-                    "teacher_noise": teacher_noise,
-                    "teacher_noise_rows": p2_tn_rows,
-                    "teacher_noise_group_key": "row_sub_domains",
                     "pass_name": "long_16k",
                     "allow_oom": True,
                 })
@@ -1866,8 +1717,6 @@ def evaluate_checkpoint(
                 ids=ids_1, score_mask=score_mask_1, text_info=text_info_1,
                 batch_size=batch_size, logit_chunk=logit_chunk, activation=activation, sim_tp=sim_tp,
                 dev=dev, dt=dt, dtype=dtype,
-                teacher_noise=teacher_noise, teacher_noise_rows=int(teacher_noise_rows),
-                teacher_noise_group_key="row_categories",
                 pass_name=("standard_4k" if dual_pass else None),
                 orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                 **_rp_extra,
@@ -1881,8 +1730,6 @@ def evaluate_checkpoint(
                         ids=ids_2, score_mask=score_mask_2, text_info=text_info_2,
                         batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
                         dev=dev, dt=dt, dtype=dtype,
-                        teacher_noise=teacher_noise, teacher_noise_rows=p2_tn_rows,
-                        teacher_noise_group_key="row_sub_domains",
                         pass_name="long_16k",
                         orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,
                         **_rp_extra,
@@ -1917,13 +1764,11 @@ def evaluate_checkpoint(
 
 def build_parser() -> argparse.ArgumentParser:
     return build_eval_parser(
-        eval_presets=EVAL_PRESETS,
         default_eval_rows=DEFAULT_EVAL_ROWS,
         default_long_eval_rows=DEFAULT_LONG_EVAL_ROWS,
         default_eval_seq_len=DEFAULT_EVAL_SEQ_LEN,
         default_long_eval_seq_len=DEFAULT_LONG_EVAL_SEQ_LEN,
         activation_routes=ACTIVATION_ROUTES,
-        default_teacher_noise_rows=DEFAULT_TEACHER_NOISE_ROWS,
     )
 
 
@@ -1981,8 +1826,8 @@ def main(argv: list[str] | None = None) -> int:
             text_specs = [def_ev]
             if not a.json:
                 print(
-                    "[fitq eval] no --calib supplied; using bundled held-out default eval set "
-                    "(pass --calib for your own benchmark)",
+                    "[fitq eval] no --eval-set supplied; using bundled held-out default eval set "
+                    "(pass --eval-set for your own benchmark)",
                     file=sys.stderr,
                     flush=True,
                 )
@@ -2001,12 +1846,11 @@ def main(argv: list[str] | None = None) -> int:
                 eff_gpus = None
     try:
         report = evaluate_checkpoint(
-            a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
+            a.orig, a.quant, text_specs, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
             no_long=bool(a.no_long),
             batch_size=1, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
             score_tokens=a.score_tokens, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
-            teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
             dump_flips=a.dump_flips,
         )

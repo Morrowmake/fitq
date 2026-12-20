@@ -518,13 +518,13 @@ def test_eval_fused_dual_pass_exact_and_single_layer_load():
         arch_seq, hx, lin_names, takes_app=False, schedule=[(0, 0), (1, 0)],
         ids=ids_1, score_mask=mask_1, text_info=ti_1, batch_size=2, logit_chunk=32,
         activation="a16", dev=dev, dt=torch.float32, dtype="fp32",
-        teacher_noise=False, teacher_noise_rows=0, quiet=True,
+        quiet=True,
     )
     r2_seq = fq_eval._run_eval_pass(
         arch_seq, hx, lin_names, takes_app=False, schedule=[(0, 0), (1, 0)],
         ids=ids_2, score_mask=mask_2, text_info=ti_2, batch_size=1, logit_chunk=32,
         activation="a16", dev=dev, dt=torch.float32, dtype="fp32",
-        teacher_noise=False, teacher_noise_rows=0, quiet=True,
+        quiet=True,
     )
     assert build_count[0] == 4
 
@@ -534,8 +534,8 @@ def test_eval_fused_dual_pass_exact_and_single_layer_load():
     r1_f, r2_f = fq_eval._run_eval_passes(
         arch_fused, hx, lin_names,
         pass_specs=[
-            {"ids": ids_1, "score_mask": mask_1, "text_info": ti_1, "batch_size": 2, "teacher_noise": False, "teacher_noise_rows": 0, "allow_oom": False},
-            {"ids": ids_2, "score_mask": mask_2, "text_info": ti_2, "batch_size": 1, "teacher_noise": False, "teacher_noise_rows": 0, "allow_oom": True},
+            {"ids": ids_1, "score_mask": mask_1, "text_info": ti_1, "batch_size": 2, "allow_oom": False},
+            {"ids": ids_2, "score_mask": mask_2, "text_info": ti_2, "batch_size": 1, "allow_oom": True},
         ],
         takes_app=False, schedule=[(0, 0), (1, 0)], logit_chunk=32,
         activation="a16", dev=dev, dt=torch.float32, dtype="fp32", quiet=True,

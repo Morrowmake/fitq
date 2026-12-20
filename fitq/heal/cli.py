@@ -68,7 +68,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     )
     g_core = p.add_argument_group("Everyday Options")
     g_core.add_argument("orig", help="Original unquantized Hugging Face model directory")
-    g_core.add_argument("quant", help="Input FITQ 2.0 model directory (or .fitq file)")
+    g_core.add_argument("quant", help="Input FITQ 2.0 model directory")
     g_core.add_argument("-o", "--out", default=None, help="Output directory for healed checkpoint (default: <quant>-healed)")
     g_core.add_argument("--in-place", action="store_true", help="Patch the input checkpoint in place after full verification")
     g_core.add_argument("--personalize", default=None, metavar="PATH", help="Personal sessions (.jsonl/.jsonl.gz or packed dir); auto-enables general guard and reversible rollback sidecar")
@@ -88,8 +88,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--lr-min", type=float, default=6e-5, help=H("Cosine floor learning rate (default: 6e-5)"))
     g_adv.add_argument("--warmup-steps", type=int, default=6, help=H("Linear warmup steps (default: 6)"))
     g_adv.add_argument("--weight-decay", type=float, default=2e-2, help=H("AdamW weight decay on scale deltas (default: 2e-2)"))
-    g_adv.add_argument("--loss", default="fwd_kl", choices=("fwd_kl", "mix70"), help=H("Distillation loss (default: fwd_kl)"))
-    g_adv.add_argument("--val-text", default=None, help=H("Optional explicit held-out validation text (.jsonl/.jsonl.gz)"))
+    g_adv.add_argument("--val-data", default=None, help=H("Optional explicit held-out validation data (.jsonl/.jsonl.gz)"))
     g_adv.add_argument("--guard-calib", "--guard-text", dest="guard_text", default=None, help=H("Optional general safety-gate validation set (.jsonl/.jsonl.gz or packed dir)"))
     g_adv.add_argument("--guard-rows", type=int, default=28, help=H("Validation rows sampled from --guard-calib (default: 28)"))
     g_adv.add_argument("--guard-max-regress-pct", type=float, default=0.5, help=H("Max allowed general guard KL regression %% before rejecting a step (default: 0.5)"))
@@ -102,9 +101,6 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--ckpt-every", type=int, default=None, help=H("Override layer checkpointing cadence: 0=none, 1=every layer, k=every k-th (default: auto)"))
     g_adv.add_argument("--logit-chunk", type=int, default=None, help=H("Override vocabulary KL token chunk size (default: auto)"))
     g_adv.add_argument("--eval-bs", type=int, default=None, help=H("Override validation batch rows (default: auto)"))
-    g_adv.add_argument("--offload-q", action="store_true", default=None, help=H("Force pinned-CPU weight offload (auto-enabled on 24 GB GPUs)"))
-    g_adv.add_argument("--no-offload-q", dest="offload_q", action="store_false", help=H("Force GPU-resident weights"))
-    g_adv.add_argument("--exact-hilo", action="store_true", help=H("Use 3-GEMM BF16 hi/lo forward instead of fast 1-GEMM default"))
     g_adv.add_argument("--teacher-cache", default=None, help=H("Path to reuse/save BF16 teacher activation cache (.pt)"))
     g_adv.add_argument("--work", default=None, help=H("Scratch directory for splits and teacher cache"))
     g_adv.add_argument("--rollback-out", default=None, help=H("Save original scales to a reversible safetensors sidecar before patching"))
@@ -185,15 +181,12 @@ def main(argv: list[str] | None = None) -> int:
         lr_min=float(a.lr_min),
         warmup_steps=int(a.warmup_steps),
         weight_decay=float(a.weight_decay),
-        loss_type=str(a.loss),
         seq_len=int(a.seq_len),
         train_rows=int(a.train_rows),
         val_rows=int(a.val_rows),
         eval_every=int(a.eval_every),
         early_stop_patience=int(a.early_stop_patience),
         seed=int(a.seed),
-        exact_hilo=bool(a.exact_hilo),
-        offload_q=a.offload_q,
         micro_bs=a.micro_bs,
         ckpt_every=a.ckpt_every,
         logit_chunk=a.logit_chunk,
@@ -216,8 +209,6 @@ def main(argv: list[str] | None = None) -> int:
             "steps": cfg.steps,
             "batch_rows": cfg.batch_rows,
             "lr_max": cfg.lr_max,
-            "loss_type": cfg.loss_type,
-            "exact_hilo": cfg.exact_hilo,
         }
         print(json.dumps(plan, indent=2))
         return 0
@@ -238,7 +229,7 @@ def main(argv: list[str] | None = None) -> int:
             out_dir=a.out,
             in_place=bool(a.in_place),
             text_path=a.text,
-            val_path=a.val_text,
+            val_path=a.val_data,
             guard_text_path=a.guard_text,
             teacher_cache_path=a.teacher_cache,
             work_dir=a.work,

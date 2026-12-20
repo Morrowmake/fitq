@@ -275,7 +275,7 @@ def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
             arch, hx, hx.linear_names(), takes_app=False, schedule=[(0, 0), (1, 0)],
             ids=ids, score_mask=score_mask, text_info=text_info, batch_size=2, logit_chunk=16,
             activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
-            teacher_noise=False, teacher_noise_rows=0, quiet=True,
+            quiet=True,
         )
     assert called == []
     assert r_ex["skipped_tables"] == []
@@ -294,14 +294,14 @@ def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
             arch, hx, hx.linear_names(), takes_app=False, schedule=[(0, 0), (1, 0)],
             ids=ids, score_mask=score_mask, text_info=text_info, batch_size=2, logit_chunk=16,
             activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
-            teacher_noise=False, teacher_noise_rows=0, quiet=True,
+            quiet=True,
         )
         # Planted fault RED control: permute decoded row indices -> massive KL spike!
         r_fault = _run_eval_pass(
             arch, hx, hx.linear_names(), takes_app=False, schedule=[(0, 0), (1, 0)],
             ids=ids, score_mask=score_mask, text_info=text_info, batch_size=2, logit_chunk=16,
             activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
-            teacher_noise=False, teacher_noise_rows=0, quiet=True,
+            quiet=True,
             table_row_permute=True,
         )
         # Manual reference: materialize full dequantized tables and run forward directly
@@ -528,13 +528,13 @@ def test_streamed_prepack_packedrow_gpu_0bit_parity_and_eval(tmp_path: Path):
             arch, hx, hx.linear_names(), takes_app=False, schedule=[(0, 0), (1, 0)],
             ids=ids, score_mask=score_mask, text_info=text_info, batch_size=2, logit_chunk=16,
             activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
-            teacher_noise=False, teacher_noise_rows=0, quiet=True,
+            quiet=True,
         )
         r_fq4_fault = _run_eval_pass(
             arch, hx, hx.linear_names(), takes_app=False, schedule=[(0, 0), (1, 0)],
             ids=ids, score_mask=score_mask, text_info=text_info, batch_size=2, logit_chunk=16,
             activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
-            teacher_noise=False, teacher_noise_rows=0, quiet=True,
+            quiet=True,
             table_row_permute=True,
         )
     assert r_fq4["skipped_tables"] == []

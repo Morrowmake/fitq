@@ -69,17 +69,13 @@ def add_targeting_arguments(
                             "(run 'fitq collect' first)")
     g_opt.add_argument("--fast-conversion", action="store_true",
                        help="Faster conversion (~40%% shorter) with minimal quality impact")
+    g_opt.add_argument("--vision", choices=list(automap.VALID_VISION), default="int8",
+                       help="Vision-tower weights on VLMs: omit | int8 (default) | exact")
 
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="BITS",
                        help=H("Uniform bit-width across all layers (e.g. 2, 2.5, 3, 3.5, 4, 5, 6)"))
-    g_adv.add_argument("--prefer-speed", action="store_true",
-                       help=H("MoE only: bias bit allocation toward faster token generation"))
-    g_adv.add_argument("--max-codes", type=int, default=None, metavar="N",
-                       help=H("MoE per-expert allocator: max distinct codes per expert group (default: 4)"))
     g_adv.add_argument("--max-expert-codes", dest="max_expert_codes_per_layer", type=int, default=None, metavar="{0,1,2,3}",
                        help=H("MoE allocator: max distinct routed-expert widths per layer (default: 3; 1=uniform, 0=unconstrained)"))
-    g_adv.add_argument("--vision", choices=list(automap.VALID_VISION), default="int8",
-                       help=H("Vision-tower weights on VLMs: omit | int8 (default) | exact"))
     g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="keep",
                        help=H("Built-in MTP drafting block: keep (default) | omit"))
     g_adv.add_argument("--embedding", choices=list(automap.VALID_EMBEDDING_20), default="int8row",
@@ -96,8 +92,6 @@ def add_targeting_arguments(
                        help=H("Explicit model settings JSON path"))
     g_adv.add_argument("--role-widths", action="append", default=None, metavar="ROLE=W1,W2",
                        help=H("Restrict or pin widths per role (e.g. core=6,experts=4 or experts=fq3,fq4)"))
-    g_adv.add_argument("--depth-rebalance-beta", type=float, default=None, metavar="BETA",
-                       help=H("Routed-expert depth rebalancing exponent (default: 1.2; 0.0 disables)"))
 
 
 def parse_targeting_options(a: argparse.Namespace) -> dict:
@@ -124,8 +118,6 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "target_gb": target_gb_val,
         "bpw": a.bpw,
         "bits": a.bits,
-        "prefer_speed": bool(a.prefer_speed),
-        "max_codes": getattr(a, "max_codes", None),
         "max_expert_codes_per_layer": mode_res["max_expert_codes_per_layer"],
         "personalize": mode_res["personalize"],
         "expert_safe_floor": mode_res["expert_safe_floor"],
@@ -142,7 +134,6 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "fmt": DEFAULT_FORMAT,
         "fast_conversion": bool(getattr(a, "fast_conversion", False)),
         "model_settings": a.model_settings,
-        "depth_rebalance_beta": getattr(a, "depth_rebalance_beta", None),
         "role_widths": {k: list(v) for k, v in sorted(role_widths.items())} if role_widths else None,
     }
 
@@ -252,8 +243,7 @@ def format_plan_table(plan: dict) -> str:
         ),
         f"  {'Allocator:':30s} {s['alloc']} ({s['allocation_source']})"
         + (" / personalized" if plan.get("personalize") else "")
-        + (" / fast-conversion" if plan.get("fast_conversion") else "")
-        + (" / prefer-speed" if s["prefer_speed"] else ""),
+        + (" / fast-conversion" if plan.get("fast_conversion") else ""),
     ]
     tp_mode = "--single-node (uncapped)" if s.get("rot_in_sharded_max") is None else f"default multi-node (cut rot_in<={s['rot_in_sharded_max']})"
     ratio_s = (

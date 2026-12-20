@@ -292,7 +292,7 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
     out_p8 = tmp_path / "drafter20_plain8"
     rc = fq_drafter.main([
         "--model", str(ddir), "--target", str(target_20), "--out", str(out_p8),
-        "--format", "2.0-dev", "--linear", "plain8", "--device", "cpu",
+        "--linear", "plain8", "--device", "cpu",
     ])
     assert rc == 0
     assert (out_p8 / "fitq_manifest.json").is_file()
@@ -320,7 +320,7 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
         out_pk = tmp_path / f"drafter20_{code_name}"
         rc_pk = fq_drafter.main([
             "--model", str(ddir), "--target", str(target_20), "--out", str(out_pk),
-            "--format", "2.0-dev", "--linear", code_name, "--effort", "keep64", "--device", dev,
+            "--linear", code_name, "--effort", "keep64", "--device", dev,
         ])
         assert rc_pk == 0, f"drafter failed for {code_name}"
         rep_pk = verify_target(out_pk, check_payloads=True)
@@ -335,40 +335,11 @@ def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path
             assert "s_row_dtype" not in f.entry(qname)
             assert f.packed(qname)["s_row"].dtype == torch.float32
 
-    # 3. FITQ 1.0 plain8 drafter stays strict (FP16 scales, no required_features)
-    out_10 = tmp_path / "drafter10_plain8.fitq"
-    rc_10 = fq_drafter.main([
-        "--model", str(ddir), "--target", str(target_10), "--out", str(out_10),
-        "--format", "1.0", "--linear", "plain8", "--device", "cpu",
-    ])
-    assert rc_10 == 0
-    rep_10 = verify_target(out_10, check_payloads=True)
-    assert rep_10["ok"], f"verify_target failed for 1.0 drafter: {rep_10['errors']}"
-    with fitq_read(out_10) as f:
-        assert f.snapshot == "1.0"
-        assert "required_features" not in f.meta
-        qname = "model.layers.0.self_attn.q_proj.weight"
-        assert "s_row_dtype" not in f.entry(qname)
-        assert f.packed(qname)["s_row"].dtype == torch.float16
-
-    # 4. Planted-fault RED: cross-snapshot codes & 1.0 multi-start MUST be refused!
-    rc_bad1 = fq_drafter.main([
-        "--model", str(ddir), "--target", str(target_10), "--out", str(tmp_path / "bad_10_fq4.fitq"),
-        "--format", "1.0", "--linear", "fq4", "--device", "cpu",
-    ])
-    assert rc_bad1 == 2
-
-    rc_bad2 = fq_drafter.main([
-        "--model", str(ddir), "--target", str(target_20), "--out", str(tmp_path / "bad_20_t4.fitq"),
-        "--format", "2.0-dev", "--linear", "t4", "--device", "cpu",
-    ])
-    assert rc_bad2 == 2
-
-    rc_bad3 = fq_drafter.main([
-        "--model", str(ddir), "--target", str(target_10), "--out", str(tmp_path / "bad_10_s2.fitq"),
-        "--format", "1.0", "--linear", "t4", "--starts", "2", "--device", "cpu",
-    ])
-    assert rc_bad3 == 2
+    # 3. Planted-fault RED: removed --format and legacy FITQ 1.0 --linear t4 MUST be rejected!
+    with pytest.raises(SystemExit):
+        fq_drafter.parser().parse_args([str(ddir), str(target_20), str(tmp_path / "bad_fmt"), "--format", "1.0"])
+    with pytest.raises(SystemExit):
+        fq_drafter.parser().parse_args([str(ddir), str(target_20), str(tmp_path / "bad_t4"), "--linear", "t4"])
 
 
 def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
@@ -519,16 +490,16 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     torch.save(torch.zeros((4, 32), dtype=torch.long), txt_dir / "tokens.pt")
     (txt_dir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 32}), encoding="utf-8")
 
-    # 1. inspect_model sizes packed fq2..fq6 / packed4row accurately in FITQ 2.0
+    # 1. inspect_model sizes packed fq2..fq6 accurately in FITQ 2.0 (packed4row retired)
     info_20 = inspect_model(mdir, fmt="2.0-dev")
     t20 = info_20["table_bytes_by_mode"]
-    assert t20["fq4"] == t20["packed4row"]
+    assert "packed4row" not in t20
     assert t20["fq2"] < t20["fq4"] < t20["fq6"] < t20["int8row"] < t20["exact"]
     assert "t4" not in t20 and "t6" not in t20
     e20 = info_20["embed_bytes_by_mode"]
     assert e20["fq2"] < e20["fq4"] < e20["fq6"] < e20["int8row"] < e20["exact"]
 
-    # 2. quantize --table fq4 / packed4row / --embedding fq4 --dry-run succeeds & prices accurately
+    # 2. quantize --table fq4 / --embedding fq4 --dry-run succeeds & prices accurately
     def _run_q(*extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
@@ -547,9 +518,7 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     assert conv_fq4[conv_fq4.index("--table") + 1] == "fq4"
 
     r_p4 = _run_q("--table", "packed4row")
-    assert r_p4.returncode == 0, r_p4.stderr
-    p_p4 = json.loads(r_p4.stdout)
-    assert p_p4["auto_width_map"]["host_table_gb"] == p_fq4["auto_width_map"]["host_table_gb"]
+    assert r_p4.returncode != 0
 
     r_i8 = _run_q("--table", "int8row")
     assert r_i8.returncode == 0, r_i8.stderr

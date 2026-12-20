@@ -10,9 +10,7 @@ conversion-resource calculations to ``fitq.budget.memory``:
     ``kv_dtype``, ``reserve_gib``, ``drafter``), OR ``target_gb`` (on-disk GB), OR ``bpw`` (bits/weight).
   - Supports both ``alloc="fast"`` (header-only heuristic with ``L0``/``L_last`` soft floor and
     ``lm_head`` pinned to ``plain8``) and ``alloc="sensitivity"`` (real measured KL damage tables,
-    unlocking ``lm_head`` across ``{t6, plain8}`` when a ``head`` curve is present).
-  - Supports MoE-only ``prefer_speed=True`` (caps always-read non-expert layers at ``t6`` with mild
-    active-read weight; refuses on dense models where read bytes are fixed at a given size).
+    unlocking ``lm_head`` across ``{fq6, plain8}`` when a ``head`` curve is present).
   - Clean ``vision="omit"|"int8"|"exact"`` and ``mtp="omit"|"keep"`` sizing, keeping 1x on-disk
     ``int8row`` vision distinct from 2x BF16 expanded GPU VRAM under ``--include-vision-vram``,
     and accounting for multi-GPU replicated weights (``embed_tokens``, ``norms``, ``routers``, ``vision``).
@@ -40,7 +38,6 @@ from fitq.budget.rules import (
 )
 from fitq.budget.solver import (
     _TO_SOLVE_W,
-    enforce_prefer_speed_moe,
     from_solve_w as _from_solve_w,
     polish_assignment as _polish_assignment,
     resolve_targeting_budget,
@@ -852,7 +849,6 @@ def _evaluate_per_expert_option(
     expert_err_vec: list[float] | None = None,
     routed_energy: dict[str, dict[str, dict[int, list[float]]]] | None = None,
     unit_damage_curve: dict[str, float] | None = None,
-    prefer_speed: bool = False,
     allow_lowbit: bool = True,
     combine: str = "max",
     max_weight: float = 0.7,
@@ -908,7 +904,7 @@ def _evaluate_per_expert_option(
     mses = np.array([role_mse_map.get(w, w_mse[w]) for w in cands], dtype=float)
     errs = weights_e[:, None] * mses[None, :]
     budget = target_mean * float(n_experts) + 1e-9
-    eff_max_codes = int(max_codes) if max_codes is not None else (3 if prefer_speed else 4)
+    eff_max_codes = int(max_codes) if max_codes is not None else 3
     idx = pe.solve_capped(errs, ws, budget, max_codes=eff_max_codes)
     pe_widths = [cands[int(i)] for i in idx]
 
@@ -992,7 +988,6 @@ def _median(vals: list[float]) -> float:
 def _allowed_for_unit(
     u: AllocUnit,
     is_moe: bool,
-    prefer_speed: bool,
     cap_level: int,
     *,
     n_layers: int = 1,
@@ -1007,7 +1002,6 @@ def _allowed_for_unit(
         u.layer,
         n_layers,
         is_moe=is_moe,
-        prefer_speed=prefer_speed,
         alloc=alloc,
         cap_level=cap_level,
         floor_relax=floor_relax,
@@ -1019,7 +1013,6 @@ def _allowed_for_unit(
 def _allowed_for_unit_20(
     u: AllocUnit,
     is_moe: bool,
-    prefer_speed: bool,
     cap_level: int,
     *,
     n_layers: int = 1,
@@ -1029,14 +1022,14 @@ def _allowed_for_unit_20(
     role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Return allowed FITQ 2.0-dev widthmap spellings (``fq0p5..fq6``, ``8``) for one allocation unit."""
+    _ = cap_level
     if u.role in rules.PLAIN8_PINNED_ROLES:
         return ("8",)
     if role_widths and u.role in role_widths:
         return tuple(role_widths[u.role])
     if u.role == "lm_head":
         return _HEAD_SENSITIVITY_ALLOWED_20 if alloc == "sensitivity" else ("8",)
-    max_w = "fq6" if (is_moe and prefer_speed and u.role in ("attn", "linear_attn", "shared") and cap_level == 0) else "8"
-    hi_idx = WIDTH_ORDER_20.index(max_w)
+    hi_idx = WIDTH_ORDER_20.index("8")
     if alloc == "fast" and is_moe:
         if u.role in ("attn", "linear_attn", "shared"):
             role_floor = _MOE_ATTN_SHARED_FLOOR_LADDER_20[min(max(0, floor_relax), len(_MOE_ATTN_SHARED_FLOOR_LADDER_20) - 1)]
@@ -1055,7 +1048,7 @@ def _allowed_for_unit_20(
 
 def _resolve_targeting_budget_20(
     *, info: dict, solve_units: list[AllocUnit], bpw: float | None, target_gb: float | None,
-    is_moe: bool, n_layers: int, prefer_speed: bool, alloc: str,
+    is_moe: bool, n_layers: int, alloc: str,
     mapped_params: int, kept_total_params: int, trunk_scale_total: float,
     fixed_disk_bytes: float, min_solve_storage: float, max_solve_storage: float,
     lm_head_plain8_bytes: float, head_in_dp: bool, allowed_fn,
@@ -1106,7 +1099,7 @@ def _resolve_targeting_budget_20(
 
     def _allowed_map(cap: int, fr: int, efr: int) -> dict[str, tuple[str, ...]]:
         return {
-            u.uid: allowed_fn(u, is_moe, prefer_speed, cap, n_layers=n_layers, alloc=alloc, floor_relax=fr, end_floor_relax=efr)
+            u.uid: allowed_fn(u, is_moe, cap, n_layers=n_layers, alloc=alloc, floor_relax=fr, end_floor_relax=efr)
             for u in solve_units
         }
 
@@ -1138,7 +1131,6 @@ def generate(
     uniform_bits: int | float | None = None,
     vision: str = "int8",
     mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str = rules.TABLE_DEFAULT,
-    prefer_speed: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, per_expert: bool | None = None,
     per_expert_global: bool = True,
@@ -1149,7 +1141,6 @@ def generate(
     role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
     fmt: str = "2.0-dev",
-    max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
     personal_sensitivity_dir: Path | str | None = None,
     expert_safe_floor: bool | None = None,
@@ -1181,13 +1172,10 @@ def generate(
     if fmt not in ("2.0", "2.0-dev"):
         raise AutoMapError(f"unsupported format {fmt!r}: FITQ 2.0 converter emits FITQ 2.0 only")
     fmt = "2.0-dev"
-    if max_codes is not None and (isinstance(max_codes, bool) or int(max_codes) < 1):
-        raise AutoMapError(f"--max-codes must be an integer >= 1, got {max_codes!r}")
     if max_expert_codes_per_layer is not None and (
         isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) not in (0, 1, 2, 3)
     ):
         raise AutoMapError(f"--max-expert-codes must be one of 0, 1, 2, 3, got {max_expert_codes_per_layer!r}")
-    eff_max_codes = int(max_codes) if max_codes is not None else (3 if prefer_speed else 4)
     is_20 = True
     w_bits = WIDTH_BITS_20
     w_code = WIDTH_CODE_20
@@ -1236,12 +1224,7 @@ def generate(
         is_20=is_20, is_moe=is_moe, max_expert_codes_per_layer=max_expert_codes_per_layer,
         expert_safe_floor=expert_safe_floor, has_personal_data=(personal_sensitivity_dir is not None), error_cls=AutoMapError,
     )
-    eff_solver_max_codes: int | None = (
-        int(max_codes) if max_codes is not None else (None if eff_max_expert_codes is not None else eff_max_codes)
-    )
     total_params, mapped_params, role_params = info["total_params"], info["mapped_params"], info.get("role_params") or {}
-
-    enforce_prefer_speed_moe(prefer_speed, is_moe, error_cls=AutoMapError)
 
     from fitq.budget.fisher_stage import (
         detect_default_depth_beta, detect_sensitivity_method, load_expert_fisher_weights,
@@ -1424,8 +1407,6 @@ def generate(
 
     end_floor_relax = 0
     floor_relax = 0
-    # H5: Removed redundant always_read_scale=0.78 hack; normalized speed_weight at target_bpw operating point!
-    speed_weight = 0.15 if (is_moe and prefer_speed) else 0.0
     matched_units_count = 0
     unmatched_units: list[str] = []
     pe_cache: dict[tuple[str, str], dict | None] = {}
@@ -1459,11 +1440,11 @@ def generate(
         eff_expert_role_widths = eff_role_widths.get("experts") or None
 
         def _allowed_for_unit_bound(
-            u: AllocUnit, is_moe_b: bool, prefer_speed_b: bool, cap_level_b: int = 0, *,
+            u: AllocUnit, is_moe_b: bool, cap_level_b: int = 0, *,
             n_layers: int = 1, alloc: str = "fast", floor_relax: int = 0, end_floor_relax: int = 0,
         ) -> tuple[str, ...]:
             return _allowed_for_unit_20(
-                u, is_moe_b, prefer_speed_b, cap_level_b,
+                u, is_moe_b, cap_level_b,
                 n_layers=n_layers, alloc=alloc, floor_relax=floor_relax,
                 end_floor_relax=end_floor_relax, role_widths=eff_role_widths,
             )
@@ -1471,7 +1452,7 @@ def generate(
         solver_name = "dp_knapsack"
         budget_res = _resolve_targeting_budget_20(
             info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb,
-            is_moe=is_moe, n_layers=n_layers, prefer_speed=prefer_speed, alloc=alloc,
+            is_moe=is_moe, n_layers=n_layers, alloc=alloc,
             mapped_params=mapped_params, kept_total_params=kept_total_params,
             trunk_scale_total=trunk_scale_total, fixed_disk_bytes=fixed_disk_bytes,
             min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
@@ -1496,7 +1477,7 @@ def generate(
             ratios: list[float] = []
             for u in all_priced_units:
                 u_al = allowed.get(u.uid) or _allowed_for_unit_bound(
-                    u, is_moe, prefer_speed, cap_level,
+                    u, is_moe, cap_level,
                     n_layers=n_layers, alloc=alloc, floor_relax=floor_relax, end_floor_relax=end_floor_relax,
                 )
                 if u.uid in sens_curves:
@@ -1555,8 +1536,8 @@ def generate(
                 solve_units=solve_units, allowed=allowed, base_q=base_q, active_read_fn=_base_read,
                 n_experts=n_experts, topk=topk, expert_weights_by_uid=exp_weights_by_uid, p_true_by_layer=p_true_by_layer,
                 role_mse_by_kind=_load_expert_role_mses(fmt=fmt), target_solve_bytes=target_solve_bytes,
-                target_bpw=target_bpw, strict_cap=strict_cap, speed_weight=speed_weight, allow_lowbit=eff_pe_allow_lowbit,
-                max_codes=eff_solver_max_codes, max_expert_codes_per_layer=eff_max_expert_codes,
+                target_bpw=target_bpw, strict_cap=strict_cap, allow_lowbit=eff_pe_allow_lowbit,
+                max_expert_codes_per_layer=eff_max_expert_codes,
                 expert_safe_floor=eff_safe_floor,
                 allowed_expert_widths=eff_expert_role_widths, cand_widths=eff_pe_cands,
                 fmt=fmt, width_bits=w_bits, width_mse=w_mse,
@@ -1586,15 +1567,12 @@ def generate(
                         return _evaluate_per_expert_option(
                             u, w_arg, n_experts, topk, route_counts,
                             expert_err_vec=err_vec, routed_energy=routed_energy, unit_damage_curve=u_curve,
-                            prefer_speed=prefer_speed, allow_lowbit=eff_pe_allow_lowbit,
+                            allow_lowbit=eff_pe_allow_lowbit,
                             combine=per_expert_combine, max_weight=per_expert_max_weight,
                             beta=per_expert_beta, usage_res=u_res,
                             allowed_widths=eff_expert_role_widths,
                             fmt=fmt,
-                            max_codes=(
-                                0 if eff_max_expert_codes == 0
-                                else (eff_max_expert_codes if eff_max_expert_codes is not None else eff_max_codes)
-                            ),
+                            max_codes=(0 if eff_max_expert_codes == 0 else eff_max_expert_codes),
                         )
 
                     for w in base_al:
@@ -1629,15 +1607,9 @@ def generate(
 
             op_w = {u.uid: min(allowed[u.uid], key=lambda w: abs(_width_bits(w) - target_bpw)) for u in solve_units}
             s_q = sum(raw_q(u, op_w[u.uid]) for u in solve_units) or 1.0
-            s_r1 = sum(_unit_read(u, op_w[u.uid], 1) for u in solve_units) or 1.0
-            s_r8 = sum(_unit_read(u, op_w[u.uid], 8) for u in solve_units) or 1.0
 
             def cost(u: AllocUnit, w: str) -> float:
-                qn = raw_q(u, w) / s_q
-                if speed_weight <= 0.0:
-                    return qn
-                rn = 0.5 * (_unit_read(u, w, 1) / s_r1) + 0.5 * (_unit_read(u, w, 8) / s_r8)
-                return (1.0 - speed_weight) * qn + speed_weight * rn
+                return raw_q(u, w) / s_q
 
             if _floor_dense_widths:
                 for u in solve_units:
@@ -1756,7 +1728,7 @@ def generate(
             w_h, _ = price_lm_head_from_trunk(
                 lm_head_unit=lm_head_unit, head_allowed=head_al, solve_units=solve_units,
                 allowed=allowed, pos=pos, raw_q=raw_q, base_q=base_q,
-                global_pe_res=global_pe_res, speed_weight=speed_weight,
+                global_pe_res=global_pe_res,
             )
             cname_h = w_code[w_h]
             head_width = cname_h
@@ -1812,7 +1784,7 @@ def generate(
     width_map = {"format": WIDTHMAP_FORMAT, "allocation_source": alloc_source, "groups": dict(sorted(groups.items()))}
     summary = {
         "allocation_source": alloc_source, "solver": solver_name, "alloc": alloc,
-        "prefer_speed": bool(prefer_speed), "speed_weight": speed_weight, "per_expert": per_expert_applied,
+        "per_expert": per_expert_applied,
         "is_moe": is_moe, "n_layers": info["n_layers"], "n_experts": int(n_experts),
         "loop_passes": {str(k): v for k, v in sorted(loop_passes.items())},
         "group_count": len(groups), "unit_count": len(trunk_units),
@@ -1852,7 +1824,6 @@ def generate(
             "cap_regret_pct": round(float(global_pe_res["cap_regret_pct"]), 4),
         } if global_pe_res is not None and "solver_regret_pct" in global_pe_res else {}),
         "warnings": warnings,
-        **({"max_codes": eff_max_codes} if max_codes is not None else {}),
         **({"max_expert_codes_per_layer": eff_max_expert_codes} if eff_max_expert_codes is not None else {}),
         **({
             "expert_codes_per_layer_max": max(len(cs) for cs in expert_codes_by_layer.values()),

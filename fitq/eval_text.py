@@ -929,47 +929,44 @@ class _ExplicitEvalFlagAction(argparse.Action):
 
 def build_eval_parser(
     *,
-    eval_presets: dict[str, int],
     default_eval_rows: int,
     default_long_eval_rows: int,
     default_eval_seq_len: int,
     default_long_eval_seq_len: int,
     activation_routes: tuple[str, ...],
-    default_teacher_noise_rows: int,
     show_all: bool = False,
 ) -> argparse.ArgumentParser:
     H = (lambda text: text) if show_all else (lambda _text: argparse.SUPPRESS)
     p = EvalArgumentParser(
         prog="fitq eval",
-        description="Measure held-out accuracy (KL divergence, top-1 match, and perplexity) of a FITQ model vs. its original checkpoint.",
+        description="Measure held-out accuracy (KL divergence, top-1 match, and perplexity) of a FITQ 2.0 model vs. its original checkpoint.",
         epilog=(None if show_all else "Run 'fitq eval --help-all' for advanced evaluation flags."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     p._eval_help_all_kwargs = {
-        "eval_presets": eval_presets,
         "default_eval_rows": default_eval_rows,
         "default_long_eval_rows": default_long_eval_rows,
         "default_eval_seq_len": default_eval_seq_len,
         "default_long_eval_seq_len": default_long_eval_seq_len,
         "activation_routes": activation_routes,
-        "default_teacher_noise_rows": default_teacher_noise_rows,
     }
     g_core = p.add_argument_group("Everyday Options")
     g_core.add_argument("orig_pos", nargs="?", default=None, metavar="ORIG", help="Original Hugging Face model directory or Hub repo ID")
-    g_core.add_argument("quant_pos", nargs="?", default=None, metavar="QUANT", help="Quantized FITQ model folder or standalone .fitq file")
+    g_core.add_argument("quant_pos", nargs="?", default=None, metavar="QUANT", help="Quantized FITQ 2.0 model folder")
     p.add_argument("--orig", default=None, help=argparse.SUPPRESS)
     p.add_argument("--quant", default=None, help=argparse.SUPPRESS)
-    g_core.add_argument("--calib", dest="text", action="append", required=False, default=None, metavar="SRC",
-                        help="Custom held-out evaluation text (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 7-domain held-out set)")
+    g_core.add_argument("--eval-set", dest="text", action="append", required=False, default=None, metavar="SRC",
+                        help="Custom held-out evaluation set (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 7-domain held-out set)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    g_core.add_argument("--preset", choices=list(eval_presets.keys()), default=None,
+    g_core.add_argument("--full", action="store_true",
                         help=(
-                            f"Evaluation preset (mutually exclusive with --rows): full "
-                            f"(all bundled rows; default without --preset is {default_eval_rows} @ {default_eval_seq_len} + "
-                            f"{default_long_eval_rows} @ {default_long_eval_seq_len})"
+                            f"Evaluate all bundled rows (mutually exclusive with --rows; default is "
+                            f"{default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len})"
                         ))
     g_core.add_argument("--rows", type=int, default=None,
                         help=f"Number of evaluation documents (default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len} on bundled eval)")
+    g_core.add_argument("--no-long", action="store_true",
+                        help=f"Skip the {default_long_eval_seq_len}-token long-context pass")
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitEvalFlagAction,
                         help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
     g_core.add_argument("-o", "--out", default=None, metavar="REPORT.json", help="Write JSON evaluation report to FILE")
@@ -978,9 +975,7 @@ def build_eval_parser(
 
     g_adv = p.add_argument_group("Advanced")
     g_adv.add_argument("--seq-len", type=int, default=None,
-                       help=H(f"Maximum sequence length per row (default: {default_eval_seq_len} + {default_long_eval_seq_len} on bundled eval; {default_eval_seq_len} for custom --calib)"))
-    g_adv.add_argument("--no-long", action="store_true",
-                       help=H(f"Skip the {default_long_eval_seq_len}-token long-context pass"))
+                       help=H(f"Maximum sequence length per row (default: {default_eval_seq_len} + {default_long_eval_seq_len} on bundled eval; {default_eval_seq_len} for custom --eval-set)"))
     g_adv.add_argument("--domain-weights", default=None, metavar="SPEC",
                        help=H("Optional per-domain row weights (e.g. code=0.5,chat=0.5)"))
     g_adv.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
@@ -990,10 +985,6 @@ def build_eval_parser(
     g_adv.add_argument("--sim-tp", type=int, default=1, metavar="N",
                        help=H("Simulate TP=N per-rank A8 activation quantization & reduction (default: 1)"))
     g_adv.add_argument("--logit-chunk", type=int, default=256, help=H("Tokens per fp32 logit scoring chunk (default: 256)"))
-    g_adv.add_argument("--no-teacher-noise", action="store_true",
-                       help=H("Skip measuring the unquantized teacher BF16 noise floor"))
-    g_adv.add_argument("--teacher-noise-rows", type=int, default=default_teacher_noise_rows,
-                       help=H(f"Stratified rows used for teacher BF16 noise-floor reference (default: {default_teacher_noise_rows})"))
     g_adv.add_argument("--device", default="auto", help=H("Single-device override: auto (default), cuda, mps, cuda:0, or cpu"))
     g_adv.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help=H("Layer execution dtype (default: bf16)"))
     g_adv.add_argument("--model-settings", default=None, metavar="FILE", help=H("Explicit model settings JSON path"))
@@ -1085,15 +1076,6 @@ def format_eval_report(r: dict) -> str:
             if isinstance(m.get(k), (int, float))
         ]
         lines.append(f"  Reverse KL (mean):  {m['rev_kl_mean']:.6f} nats/tok" + (f"  ({', '.join(parts)})" if parts else ""))
-    tn = r.get("teacher_noise_floor")
-    if isinstance(tn, dict):
-        rv = tn.get("quant_to_floor_kl_ratio")
-        ratio_s = f", quant/floor={rv:.2f}x" if isinstance(rv, (int, float)) else ""
-        lines.append(
-            f"  Teacher BF16 floor: {tn['kl_mean']:.6f} nats/tok  "
-            f"(orig bs={tn.get('ref_batch_size', 1)} vs bs={tn.get('cmp_batch_size', '?')} on {tn.get('rows', '?')} rows"
-            f"{ratio_s}, top-1={tn['top1_match'] * 100:.2f}%, dPPL={tn['rel_delta_ppl_pct']:+.2f}%)"
-        )
     if "row_kl_median" in m and "row_kl_max" in m:
         lines.append(f"  Row KL spread:      median={m['row_kl_median']:.6f}  worst_row={m['row_kl_max']:.6f} nats/tok")
     if isinstance(diag := r.get("diagnostics"), dict) and diag:
@@ -1115,29 +1097,18 @@ def format_eval_report(r: dict) -> str:
         f"  Perplexity:         {m['ppl_quant']:.3f} vs. {m['ppl_orig']:.3f} orig  ({m['delta_ppl']:+.3f} / {m['rel_delta_ppl_pct']:+.2f}%)",
     ])
     if by_domain := r.get("by_domain"):
-        tn_dom = tn.get("by_domain") if isinstance(tn, dict) else None
-        has_tn_dom = isinstance(tn_dom, dict) and bool(tn_dom)
-        fl_hdr = f" {'BF16 floor':>14s}" if has_tn_dom else ""
         lines.extend([
             "-" * 72, "  By Domain:",
-            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s}{fl_hdr} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
+            f"  {'Domain':<13s} {'Docs':>4s} {'Tokens':>8s} {'KL mean':>9s} {'KL macro':>9s} {'RevKL':>9s} {'Top-1':>7s} {'HC flips':>13s} {'dPPL':>7s}",
         ])
         low_domains: list[str] = []
         for cat, dm in by_domain.items():
             hc_s = f"{dm['hc_flip_rate'] * 100:.3f}% ({dm['hc_flips']})"
             kmac_s = f"{dm['kl_macro_mean']:.5f}" if isinstance(dm.get("kl_macro_mean"), (int, float)) else "-"
             rkl_s = f"{dm['rev_kl_mean']:.5f}" if isinstance(dm.get("rev_kl_mean"), (int, float)) else "-"
-            fl_col = ""
-            if has_tn_dom:
-                td = tn_dom.get(cat)  # type: ignore[union-attr]
-                fl_s = (
-                    (f"{td['kl_mean']:.4f} ({td['quant_to_floor_kl_ratio']:.1f}x)" if isinstance(td.get("quant_to_floor_kl_ratio"), (int, float)) else f"{td['kl_mean']:.4f}")
-                    if isinstance(td, dict) else "-"
-                )
-                fl_col = f" {fl_s:>14s}"
             lines.append(
                 f"  {cat:<13s} {int(dm.get('doc_count', dm.get('rows', 0))):>4d} {dm['tokens_evaluated']:>8,d} {dm['kl_mean']:>9.5f} {kmac_s:>9s} {rkl_s:>9s}"
-                f"{fl_col} {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
+                f" {dm['top1_match'] * 100:>6.2f}% {hc_s:>13s} {dm['rel_delta_ppl_pct']:>+6.2f}%"
             )
             if dm.get("low_sample_warning"):
                 low_domains.append(cat)

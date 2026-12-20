@@ -58,7 +58,6 @@ class Fitq2PackedLinear(nn.Module):
         bias: torch.Tensor | None = None,
         device: torch.device,
         offload_q: bool = False,
-        exact_hilo: bool = False,
     ):
         super().__init__()
         ent = hx.entry(tensor_name)
@@ -67,7 +66,6 @@ class Fitq2PackedLinear(nn.Module):
         self.tensor_name = tensor_name
         self.a8_block_size = a8_block_size
         self.offload_q = bool(offload_q)
-        self.exact_hilo = bool(exact_hilo)
 
         N = int(ent["shape"][0])
         rot_in = int(ent.get("rot_in", 1))
@@ -110,17 +108,16 @@ class Fitq2PackedLinear(nn.Module):
         return clamp_fp32_scale(s_raw)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        out_dt = torch.float32 if self.exact_hilo else torch.bfloat16
         if self.u_in is not None:
-            a_sc = quantize_activation_a8_ste(x, self.u_in, self.a8_block_size, out_dtype=out_dt)
+            a_sc = quantize_activation_a8_ste(x, self.u_in, self.a8_block_size, out_dtype=torch.bfloat16)
         else:
-            a_sc = x.to(out_dt)
+            a_sc = x.to(torch.bfloat16)
 
         q_ref = self._q_u8_cpu if self.offload_q else self.q_u8
         assert q_ref is not None
         s_eff = self.effective_s_row()
         z = _PackedLinearScaleMatmulFn.apply(
-            a_sc, s_eff, q_ref, self.centre, self.unit, self.exact_hilo, self.offload_q
+            a_sc, s_eff, q_ref, self.centre, self.unit, self.offload_q
         )
         if self.v_out is not None:
             z = fast_rht_inv(z, self.v_out)
@@ -152,7 +149,6 @@ class GroupedFitq2PackedExperts(nn.Module):
         a8_block_size: int | None,
         device: torch.device,
         offload_q: bool = False,
-        exact_hilo: bool = False,
     ):
         super().__init__()
         ex_map = hx._experts[layer_idx]
@@ -161,7 +157,6 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.num_experts = E
         self.a8_block_size = a8_block_size
         self.offload_q = bool(offload_q)
-        self.exact_hilo = bool(exact_hilo)
         self.act_fn = getattr(orig_ex_mod, "act_fn", F.silu)
         self._apply_gate_unbound = getattr(type(orig_ex_mod), "_apply_gate", None)
 

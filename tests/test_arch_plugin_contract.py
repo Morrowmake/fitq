@@ -649,7 +649,7 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
             mdir, out_dir, [str(calib_dir)],
             rows=2, seq_len=12, batch_size=2,
             activation="a16", device="cpu", dtype="fp32",
-            model_settings=json_path, teacher_noise=False, quiet=True,
+            model_settings=json_path, quiet=True,
         )
         kl = float(ev["metrics"]["kl_mean"])
         assert math.isfinite(kl) and kl >= 0.0

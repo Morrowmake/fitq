@@ -186,8 +186,7 @@ fitq convert /models/My-Large-MoE ./My-Large-MoE-FITQ-114GB \
   --eval -y
 ```
 
-- **Uniform experts per layer (`--max-expert-codes 1`):** Pass `--max-expert-codes 1` for uniform routed experts per MoE layer (or `--max-expert-codes 2` / `--prefer-speed`).
-- **Disable per-expert splits entirely:** Pass `--max-expert-codes 1` or `--no-per-expert`.
+- **Uniform experts per layer (`--max-expert-codes 1`):** Pass `--max-expert-codes 1` for uniform routed experts per MoE layer (or `--max-expert-codes 2` for a tighter 2-code cap).
 
 ---
 
@@ -305,8 +304,8 @@ If you omit `--calib`:
 | **Hugging Face dataset** | `--calib hf:Salesforce/wikitext:wikitext-2-raw-v1` or `hf:org/ds:subset:split` | Streams from HF Hub using the same column auto-detection above (`split` defaults to `train`; use `hf:org/ds::split` when there is no subset, and `:test` or `:validation` for held-out eval). |
 | **Pre-packed directory** | `--calib ./packed_calib/` | Reuses an existing `tokens.pt` + `manifest.json` directly without re-tokenizing (warns if `manifest.json` records stitched rows). |
 
-### Single-Document Calibration Packing (`--pack-mode single-doc` Default) & `--pack-mode pack`
-By default (`--pack-mode single-doc`), FITQ places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially helpful for recurrent/DeltaNet/SSM layers and own-model `self-calib` corpora, automatically scaling sensitivity rows when active token density is below `90%`). Pass **`--pack-mode pack`** to opt into faster two-pass document-diverse packing (which selects unbroken `seq_len` windows first, falls back to EOS-stitched rows with `conv1d` seam masking when needed, and accepts **`--no-stitch`** to refuse stitched rows outright).
+### Single-Document Calibration Packing
+FITQ places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially helpful for recurrent/DeltaNet/SSM layers and own-model `self-calib` corpora, automatically scaling sensitivity rows when active token density is below `90%`).
 
 ### Public Multi-Domain Example (Custom Hugging Face Datasets)
 If you want to customize beyond the bundled offline defaults, you can also stream standard public Hugging Face datasets directly — using `train` splits for calibration and separate `test` splits for held-out evaluation:
@@ -387,17 +386,16 @@ FITQ Held-Out Evaluation Report
 
 | Goal | Recommended Volume | Notes |
 |---|---|---|
-| **Default zero-flag bundled eval** | **`72` rows @ `4,096` + `12` rows @ `16,384` (`84` rows total)** | Runs automatically when `--text` is omitted: `12`/domain across the `6` pure-4K standard domains (`17` sub-domains) at `4K` plus `3`/sub-domain across the `4` `long_context` sub-domains (`long_agentic_swe`, `long_code_trees`, `long_papers`, `long_qa_synthesis`) at `16K` (so all `6` standard domains stay identical with or without `--no-long`). Pass `--no-long` to skip the `16K` pass (or let CUDA OOM fall back cleanly to `4K`), and `--gpus auto` to shard across multiple GPUs bit-exactly. |
-| **Tight A/B comparison / publishing receipts (`--preset full`)** | **`340` rows @ `4,096` + `80` rows @ `16,384` (`420` rows total)** | Exact `20` docs in every single one of all `21` bundled sub-domains (`sub_lang`-stratified). High-confidence flips are rare on strong quants (`< 1` in `10,000` confident tokens), so `--preset full` gives tight per-sub-domain confidence intervals. |
-| **Custom `--text` single-pass** | **`16–64+` rows × `4,096` tok** (explicit `--rows` / `--seq-len`) | Named domains (`code=`, `math=`, etc.) are balanced evenly by default (override with `--domain-weights`). `fitq eval` flags any domain with `< 8,192` tokens. |
+| **Default zero-flag bundled eval** | **`72` rows @ `4,096` + `12` rows @ `16,384` (`84` rows total)** | Runs automatically when `--eval-set` is omitted: `12`/domain across the `6` pure-4K standard domains (`17` sub-domains) at `4K` plus `3`/sub-domain across the `4` `long_context` sub-domains (`long_agentic_swe`, `long_code_trees`, `long_papers`, `long_qa_synthesis`) at `16K` (so all `6` standard domains stay identical with or without `--no-long`). Pass `--no-long` to skip the `16K` pass (or let CUDA OOM fall back cleanly to `4K`), and `--gpus auto` to shard across multiple GPUs bit-exactly. |
+| **Tight A/B comparison / publishing receipts (`--full`)** | **`340` rows @ `4,096` + `80` rows @ `16,384` (`420` rows total)** | Exact `20` docs in every single one of all `21` bundled sub-domains (`sub_lang`-stratified). High-confidence flips are rare on strong quants (`< 1` in `10,000` confident tokens), so `--full` gives tight per-sub-domain confidence intervals. |
+| **Custom `--eval-set` single-pass** | **`16–64+` rows × `4,096` tok** (explicit `--rows` / `--seq-len`) | Named domains (`code=`, `math=`, etc.) are balanced evenly by default (override with `--domain-weights`). `fitq eval` flags any domain with `< 8,192` tokens. |
 
-### Unpacked Single-Doc Scoring, Token Masking, and Teacher BF16 Noise Floor
+### Unpacked Single-Doc Scoring and Token Masking
 - **Unpacked single-document rows (no cross-document stitching):** `fitq eval` never stitches unrelated documents into one sequence. Each row holds a single document or conversation, right-padded and attention-masked cleanly so recurrent/DeltaNet/SSM and attention states never bleed across unrelated prompts.
 - **Assistant-only token masking (`--score-tokens {auto,assistant,all}`, default `auto`):** On chat, tool-use, and reasoning rows (`messages` / `conversations` / Q&A), `auto` masks user/system prompts and scores **assistant reply tokens only** (including thinking traces, with `enable_thinking` aligned to whether the record contains reasoning); on plain prose/code rows, it scores all valid tokens. Pass `--score-tokens all` to score every token.
-- **8-bit rotated activations by default (`--activation a8`):** `fitq eval` defaults to FITQ's reference **`a8`** route (`FORMAT.md` §9.2) — applying each tensor's stored input Hadamard rotation and per-token symmetric `INT8` activation quantization across dense layers, MoE experts, and `lm_head`. Pass `--activation a16` to evaluate weights alone with 16-bit activations and isolate activation vs. weight error.
-- **Opt-out Teacher BF16 noise floor (on by default; `--no-teacher-noise` to skip):** While each original BF16 layer is already loaded in GPU memory (zero extra disk reads), `fitq eval` compares the **unquantized BF16 model against itself** at `bs=1` vs. the evaluation batch size on a domain-stratified subset (`--teacher-noise-rows 12` on the `4K` pass plus `4` long rows when the `16K` pass runs with `bs >= 2`, configurable). This measures each architecture's intrinsic BF16 batch-ordering drift floor and prints both the raw KL and the **`quant / floor` ratio** overall and per domain. Dense transformers typically have a tiny BF16 floor (`~0.001–0.002` KL), whereas deep recurrent / Gated-DeltaNet + multi-stream hyper-connection models can exhibit `4×–10×` higher unquantized BF16 floor (`~0.006–0.023` KL) — so comparing against the BF16 floor prevents misreading architectural BF16 chaos as quantization error.
+- **8-bit rotated activations by default (`--activation a8`):** `fitq eval` defaults to FITQ's reference **`a8`** route — applying each tensor's stored input Hadamard rotation and per-token symmetric `INT8` activation quantization across dense layers, MoE experts, and `lm_head`. Pass `--activation a16` to evaluate weights alone with 16-bit activations and isolate activation vs. weight error.
 - **Use genuinely long documents for `--seq-len > 2048`:** Supply full source repositories, books, or long transcripts when testing at `8K–64K`.
-- **GPU-accelerated decode & VRAM-aware batch scaling:** `fitq eval` unpacks trellis weights and MoE expert batches directly on GPU, prefetches the next layer in the background, caches repeated physical layers on looped architectures within a host-RAM budget, keeps hidden states on GPU when VRAM allows, and automatically scales `--batch-size` by free VRAM (up to `32K` tokens/step on `>= 48 GiB`, `16K` on `>= 24 GiB`, `8K` below, with automatic OOM halve-and-retry) while printing position-bucketed KL (`0-2K`, `2K-8K`, `8K-16K`, etc.). For tight A/B comparisons across different GPU sizes, pass an explicit `--batch-size` (e.g. `--batch-size 4`) so BF16 GEMM tiling matches exactly.
+- **GPU-accelerated decode & bit-exact `batch_size=1`:** `fitq eval` unpacks trellis weights and MoE expert batches directly on GPU, prefetches the next layer in the background, caches repeated physical layers on looped architectures within a host-RAM budget, keeps hidden states on GPU when VRAM allows, and runs at `batch_size=1` for bit-exact cross-GPU reproducibility while printing position-bucketed KL (`0-2K`, `2K-8K`, `8K-16K`, etc.).
 - **Practical ceiling (`2K–64K` vs. `128K–1M`):** Because `fitq eval` runs stateless PyTorch layers without a KV cache so it works without an inference engine, standard attention models typically reach `32K–64K` on a single GPU (models with explicit `S × S` masks or eager attention cap lower). For **true `128K–1M` long-context evaluation** (needle-in-a-haystack, long-document recall) and **live serving checks** (quantized KV caches, engine kernel correctness, multi-turn generation, or coding benchmarks), run evaluations through your serving engine (such as TensorFold).
 
 ### How to Read the Metrics (Plain English)
@@ -437,7 +435,6 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | `--single-node` | off | Opt-in uncapped wide input Hadamard blocks **strictly for 1-GPU non-TP serving** (default caps cut inputs at `128` for universal multi-node TP) |
 | `--vision` / `--mtp` / `--mtp-code` | `int8` / `keep` / `fq4` | VLM vision (`int8` \| `exact` \| `omit`) and built-in MTP head (`keep` \| `omit`, code override e.g. `fq5`, `asshipped`) |
 | `--table` / `--embedding` / `--head` | `int8row` / `int8row` / `auto` | Host lookup tables (`int8row` \| `fq2..fq6` \| `exact`), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
-| `--prefer-speed` / `--max-codes` | off / `4` (`3` w/ `--prefer-speed`) | MoE decode-speed bias and max distinct codes per expert unit |
 | `--work` / `--keep-work` / `--low-disk` / `--max-ram` | `<out>.work` / off / off / auto | Scratch path, work retention, tight-disk streaming cleanup, and optional host RAM cap (`64G`) |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
@@ -445,18 +442,15 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--orig` / `--quant` | *(required)* | Original BF16 HF model and quantized FITQ model folder |
-| `--calib` | Bundled 7-domain eval set | Held-out eval text (repeatable; unpacked single-doc rows; `--text` accepted as alias) |
-| `--preset` | *(none)* | Evaluation preset (mutually exclusive with `--rows`): `full` (`20`/sub-domain across all bundled sub-domains) |
+| `ORIG` / `QUANT` *(positional; or `--orig`/`--quant`)* | *(required)* | Original BF16 HF model and quantized FITQ 2.0 model folder |
+| `--eval-set` | Bundled 7-domain eval set | Held-out eval data (repeatable; unpacked single-doc rows; `--text` accepted as hidden alias) |
+| `--full` | off | Evaluate all bundled rows (`420` rows: `20`/sub-domain across all bundled sub-domains; mutually exclusive with `--rows`) |
 | `--rows` / `--seq-len` | dual-pass bundled / `72@4096` custom | Explicit `--rows` or `--seq-len` runs a single pass with the specified row count / max token length |
 | `--no-long` | off | Skip the `16K` `long_context` pass |
 | `--gpus` | `auto` | Shard rows bit-exactly across visible GPUs (`auto`) or comma-separated IDs (e.g. `0,1,2,3`) |
 | `--score-tokens` | `auto` | `auto` (assistant tokens on chats, all tokens on raw text) \| `assistant` \| `all` |
 | `--activation` | `a8` | `a8` (FITQ rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
 | `--sim-tp` | `1` | Simulate serving-faithful `TP=N` per-rank `a8` activation quantization across row-parallel projections (`1` = standard single-rank) |
-| `--no-teacher-noise` | off (floor ON) | Skip the unquantized BF16 `bs=1` vs. batch noise-floor reference pass |
-| `--teacher-noise-rows` | `12` | Domain-stratified row count used for the Teacher BF16 noise-floor check (`+4` long rows when the `16K` pass runs with `bs >= 2`) |
-| `--batch-size` | auto | Explicit batch size for exact cross-GPU A/B reproducibility |
 | `--domain-weights` | equal | Domain sampling weights (e.g. `chat=1,code=1,math=1,...`) |
 | `--dump-flips` | *(optional)* | Write per-flip JSONL diagnostics (`doc_id`, `domain`, `sub_domain`, `pos`, margins, KL, top-1 IDs) for every high-confidence flip |
 | `--out` | *(optional)* | Save full machine-readable `fitq-eval/1` JSON report to a file |

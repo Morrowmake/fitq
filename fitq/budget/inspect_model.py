@@ -27,7 +27,7 @@ VALID_EMBEDDING = ("int8row", "exact")
 VALID_TABLE = ("int8row", "t4", "t6", "exact")
 _PACKED_TABLE_CODES_20: tuple[str, ...] = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
 VALID_EMBEDDING_20: tuple[str, ...] = ("int8row", *_PACKED_TABLE_CODES_20, "exact")
-VALID_TABLE_20: tuple[str, ...] = ("int8row", "packed4row", *_PACKED_TABLE_CODES_20, "exact")
+VALID_TABLE_20: tuple[str, ...] = ("int8row", *_PACKED_TABLE_CODES_20, "exact")
 VALID_ALLOC = ("fast", "sensitivity")
 
 
@@ -428,7 +428,6 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     table_bytes_t4 = 0.0
     table_bytes_t6 = 0.0
     table_bytes_exact = 0.0
-    table_bytes_packed4row = 0.0
     table_bytes_packed_20: dict[str, float] = {c: 0.0 for c in _PACKED_TABLE_CODES_20} if fmt == "2.0-dev" else {}
     vision_bytes_exact = 0.0
     vision_bytes_int8 = 0.0
@@ -578,7 +577,6 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 table_bytes_t6 += tb_t6
                 table_bytes_exact += tb_ex
                 if fmt == "2.0-dev":
-                    table_bytes_packed4row += tb_t4
                     for c_tbl in _PACKED_TABLE_CODES_20:
                         table_bytes_packed_20[c_tbl] += float(
                             mem.tensor_storage_bytes(shape, "packed", bits=float(CODES_20[c_tbl]["bits"]))
@@ -854,7 +852,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
         "host_table_const_bytes": host_table_const_bytes, "host_table_params": host_table_params,
         "table_bytes_by_mode": (
-            {"int8row": table_bytes_int8, "packed4row": table_bytes_packed4row, **table_bytes_packed_20, "exact": table_bytes_exact}
+            {"int8row": table_bytes_int8, **table_bytes_packed_20, "exact": table_bytes_exact}
             if fmt == "2.0-dev"
             else {
                 "int8row": table_bytes_int8,

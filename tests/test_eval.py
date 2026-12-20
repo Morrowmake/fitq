@@ -812,69 +812,13 @@ def test_eval_user_defined_txt_multiturn_strip_and_prepacked_warning(tmp_path: P
 
 def test_eval_teacher_noise_floor_default_opt_out_and_stratification(tmp_path: Path):
     """Opt-out teacher BF16 noise floor runs by default in bf16 (bs>=2), stratifies across domains, and skips on opt-out/fp32."""
-    from fitq.eval import _select_teacher_noise_indices, build_parser, evaluate_checkpoint, format_eval_report
+    from fitq.eval import build_parser
 
-    # 1. Stratified index selection balances domains evenly
-    cats = ["code", "code", "code", "chat", "chat", "chat", "math", "math"]
-    picked = _select_teacher_noise_indices(len(cats), cats, max_rows=6)
-    assert len(picked) == 6
-    picked_cats = [cats[i] for i in picked]
-    assert picked_cats.count("code") == 2 and picked_cats.count("chat") == 2 and picked_cats.count("math") == 2
-
-    # 2. CLI parser defaults to opt-out (no_teacher_noise=False) and exposes --no-teacher-noise
+    # Removed teacher-noise CLI flags MUST be rejected cleanly
     p = build_parser()
-    a_def = p.parse_args(["--orig", "m", "--quant", "q"])
-    assert a_def.no_teacher_noise is False
-    a_off = p.parse_args(["--orig", "m", "--quant", "q", "--no-teacher-noise"])
-    assert a_off.no_teacher_noise is True
-
-    # 3. End-to-end bf16 run on tiny Qwen3 with 2 domains: teacher_noise_floor populated by default, omitted on opt-out or fp32
-    orig_dir = tmp_path / "tiny_qwen3_tn"
-    sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=53)
-    q_p8 = tmp_path / "fitq_tn_p8"
-    _write_fitq_from_sd(q_p8, orig_dir, sd, quantize_linears=True)
-
-    tok = _ByteChatTok()
-    j_p = tmp_path / "two_dom.jsonl"
-    recs = [
-        {"category": "code", "text": f"def fn_{i}(x): return x + {i} " * 4} for i in range(4)
-    ] + [
-        {"category": "chat", "messages": [{"role": "user", "content": f"Hi {i}"}, {"role": "assistant", "content": f"Reply number {i} here."}]}
-        for i in range(4)
-    ]
-    j_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
-
-    rep_on = evaluate_checkpoint(
-        orig_dir, q_p8, [str(j_p)], rows=8, seq_len=128, batch_size=4,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=4, quiet=True,
-    )
-    assert "teacher_noise_floor" in rep_on
-    tn = rep_on["teacher_noise_floor"]
-    assert tn["method"] == "orig_bf16_bs1_vs_batch"
-    assert tn["ref_batch_size"] == 1
-    assert tn["cmp_batch_size"] == 4
-    assert tn["rows"] == 4
-    assert tn["tokens_evaluated"] > 0
-    assert math.isfinite(tn["kl_mean"]) and tn["kl_mean"] >= 0.0
-    assert "by_domain" in tn and sorted(tn["by_domain"].keys()) == ["chat", "code"]
-    txt_on = format_eval_report(rep_on)
-    assert "Teacher BF16 floor:" in txt_on
-    assert "BF16 floor" in txt_on
-
-    # Opt-out cleanly omits teacher_noise_floor
-    rep_off = evaluate_checkpoint(
-        orig_dir, q_p8, [str(j_p)], rows=8, seq_len=128, batch_size=4,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=False, quiet=True,
-    )
-    assert "teacher_noise_floor" not in rep_off
-    assert "Teacher BF16 floor:" not in format_eval_report(rep_off)
-
-    # fp32 skips BF16 teacher noise floor cleanly
-    rep_fp32 = evaluate_checkpoint(
-        orig_dir, q_p8, [str(j_p)], rows=8, seq_len=128, batch_size=4,
-        device="cpu", dtype="fp32", tokenizer=tok, teacher_noise=True, quiet=True,
-    )
-    assert "teacher_noise_floor" not in rep_fp32
+    for removed in ("--no-teacher-noise", "--teacher-noise-rows"):
+        with pytest.raises(SystemExit):
+            p.parse_args(["--orig", "m", "--quant", "q", removed] + (["4"] if removed.endswith("rows") else []))
 
 
 def test_eval_single_file_multi_category_balances_equally_by_default(tmp_path: Path):
@@ -1007,15 +951,14 @@ def test_eval_reverse_kl_hallucination_vs_mode_drop_and_e2e(tmp_path: Path):
 
 
 def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
-    """Unified 2-pass defaults (72@4K + 12@16K = 84), --preset full (340@4K + 80@16K = 420,
-    exact 20/sub-domain across all 21 bundled sub-domains), --preset fast removed, and
-    combining --preset with --rows refuses loudly."""
+    """Unified 2-pass defaults (72@4K + 12@16K = 84), --full (340@4K + 80@16K = 420,
+    exact 20/sub-domain across all 21 bundled sub-domains), --preset removed, and
+    combining --full with --rows refuses loudly."""
     from fitq.eval import (
         DEFAULT_EVAL_ROWS,
         DEFAULT_EVAL_SEQ_LEN,
         DEFAULT_LONG_EVAL_ROWS,
         DEFAULT_LONG_EVAL_SEQ_LEN,
-        DEFAULT_TEACHER_NOISE_ROWS,
         EVAL_PRESETS,
         FULL_EVAL_PER_SUB_DOMAIN,
         LONG_EVAL_SUB_DOMAINS,
@@ -1034,7 +977,6 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert DEFAULT_EVAL_ROWS == 72
     assert DEFAULT_LONG_EVAL_ROWS == 12
     assert FULL_EVAL_PER_SUB_DOMAIN == 20
-    assert DEFAULT_TEACHER_NOISE_ROWS == 12
     assert EVAL_PRESETS == {"full": 420}
     assert "fast" not in EVAL_PRESETS
     assert set(LONG_EVAL_SUB_DOMAINS) == {"long_agentic_swe", "long_code_trees", "long_papers", "long_qa_synthesis"}
@@ -1045,28 +987,29 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert resolve_eval_rows(None, "full") == 420
     assert resolve_eval_rows(12, None) == 12
 
-    # Planted faults: removed --preset fast, unknown preset, and combining --preset with --rows MUST fail loudly
-    with pytest.raises(EvalError, match="Unsupported --preset"):
+    # Planted faults: unknown preset, and combining --full with --rows MUST fail loudly
+    with pytest.raises(EvalError, match="Unsupported eval preset"):
         resolve_eval_rows(None, "fast")
-    with pytest.raises(EvalError, match="Unsupported --preset"):
+    with pytest.raises(EvalError, match="Unsupported eval preset"):
         resolve_eval_rows(None, "bogus")
-    with pytest.raises(EvalError, match="Cannot combine --preset"):
+    with pytest.raises(EvalError, match="Cannot combine --full"):
         resolve_eval_rows(420, "full")
 
     p = build_parser()
     a_def = p.parse_args(["--orig", "m", "--quant", "q"])
-    assert a_def.rows is None and a_def.preset is None and a_def.seq_len is None and a_def.no_long is False
-    assert resolve_eval_rows(a_def.rows, a_def.preset) == 72
-    a_full = p.parse_args(["--orig", "m", "--quant", "q", "--preset", "full"])
-    assert resolve_eval_rows(a_full.rows, a_full.preset) == 420
+    assert a_def.rows is None and a_def.full is False and a_def.seq_len is None and a_def.no_long is False
+    assert resolve_eval_rows(a_def.rows, "full" if a_def.full else None) == 72
+    a_full = p.parse_args(["--orig", "m", "--quant", "q", "--full"])
+    assert a_full.full is True
+    assert resolve_eval_rows(a_full.rows, "full" if a_full.full else None) == 420
     a_nolong = p.parse_args(["--orig", "m", "--quant", "q", "--no-long"])
     assert a_nolong.no_long is True
 
-    # CLI must reject removed --preset fast and conflicting --preset full + --rows
+    # CLI must reject removed --preset and conflicting --full + --rows
     with pytest.raises(SystemExit) as exc_fast:
-        p.parse_args(["--orig", "m", "--quant", "q", "--preset", "fast"])
+        p.parse_args(["--orig", "m", "--quant", "q", "--preset", "full"])
     assert exc_fast.value.code != 0
-    rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--preset", "full", "--rows", "16"])
+    rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--full", "--rows", "16"])
     assert rc_conflict != 0
 
     # Verify REAL bundled default_eval.jsonl.gz draws exact expected counts for BOTH default (72+12=84)
@@ -1884,10 +1827,10 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
 
     tok = _ByteChatTok()
 
-    # 1. End-to-end 2-pass default run (bf16 + teacher noise + full merge across Pass 1 and Pass 2)
+    # 1. End-to-end 2-pass default run (bf16 + full merge across Pass 1 and Pass 2)
     rep_p8 = evaluate_checkpoint(
         orig_dir, q_p8, [str(synth_v4)], batch_size=2,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=6, quiet=True,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
     )
     assert rep_p8["text"]["rows"] == 16
     assert "passes" in rep_p8["text"] and len(rep_p8["text"]["passes"]) == 2
@@ -1908,7 +1851,6 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     assert len(rep_p8["per_row"]) == 16
     assert all("seq_len" in r and int(r["seq_len"]) >= 2 for r in rep_p8["per_row"])
     assert sum(1 for r in rep_p8["per_row"] if r["seq_len"] > 2048) == 4
-    assert "teacher_noise_floor" in rep_p8 and rep_p8["teacher_noise_floor"]["rows"] == 10  # 6 std + 4 long
     assert not any("Truncated" in w for w in rep_p8.get("warnings", []))
 
     txt_p8 = format_eval_report(rep_p8)
@@ -1922,7 +1864,7 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     # 2. Second 2-pass report (corrupted quant) + fitq eval-compare between two 2-pass reports!
     rep_bad = evaluate_checkpoint(
         orig_dir, q_bad, [str(synth_v4)], batch_size=2,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=False, quiet=True,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
     )
     assert rep_bad["text"]["trimmed_ids_sha256"] == rep_p8["text"]["trimmed_ids_sha256"]
     cmp = compare_eval_reports(rep_p8, rep_bad, base_label="p8", cand_label="bad", n_boot=200, seed=0)
@@ -1935,7 +1877,7 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     # 3. --no-long skips Pass 2, keeps only the 6 standard domains, and emits 0 long-context truncation warnings
     rep_nolong_bf16 = evaluate_checkpoint(
         orig_dir, q_p8, [str(synth_v4)], no_long=True, batch_size=2,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=False, quiet=True,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
     )
     # Clean 6x4K + 1x16K separation: all 6 standard domains (incl. agentic) are bit-identical with or without --no-long!
     for std_dom in STANDARD_EVAL_DOMAINS:
@@ -1999,8 +1941,8 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
         for w in rep_oom.get("warnings", [])
     )
 
-    # 6. Planted invalid preset (--preset fast) fails loudly with EvalError
-    with pytest.raises(EvalError, match="Unsupported --preset"):
+    # 6. Planted invalid preset fails loudly with EvalError
+    with pytest.raises(EvalError, match="Unsupported eval preset"):
         evaluate_checkpoint(
             orig_dir, q_p8, [str(synth_v4)], preset="fast",
             device="cpu", dtype="fp32", tokenizer=tok, quiet=True,
@@ -2102,14 +2044,13 @@ def test_eval_multi_gpu_sharding_bit_exact_parity_single_and_dual_pass(tmp_path:
 
     rep_1p_1s = evaluate_checkpoint(
         orig_dir, q_p8, [str(single_jsonl)], rows=8, seq_len=64, batch_size=2,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=4, quiet=True,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
     )
     rep_1p_2s = evaluate_checkpoint(
         orig_dir, q_p8, [str(single_jsonl)], rows=8, seq_len=64, batch_size=2,
-        device="auto", gpus="0,1", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=4,
+        device="auto", gpus="0,1", dtype="bf16", tokenizer=tok,
         quiet=True, shard_tmp_dir=shard_tmp,
     )
-    assert "teacher_noise_floor" in rep_1p_1s and rep_1p_1s["teacher_noise_floor"]["rows"] == 4
     _assert_bit_exact_reports(rep_1p_1s, rep_1p_2s)
     assert list(shard_tmp.glob("fitq_eval_shards_*")) == []
 
@@ -2149,18 +2090,17 @@ def test_eval_multi_gpu_sharding_bit_exact_parity_single_and_dual_pass(tmp_path:
 
     rep_2p_1s = evaluate_checkpoint(
         orig_dir, q_p8, [str(synth_v4)], batch_size=2,
-        device="cpu", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=6, quiet=True,
+        device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
     )
     rep_2p_2s = evaluate_checkpoint(
         orig_dir, q_p8, [str(synth_v4)], batch_size=2,
-        device="auto", gpus="0,1", dtype="bf16", tokenizer=tok, teacher_noise=True, teacher_noise_rows=6,
+        device="auto", gpus="0,1", dtype="bf16", tokenizer=tok,
         quiet=True, shard_tmp_dir=shard_tmp,
     )
     assert rep_2p_2s["text"]["rows"] == 16
     assert rep_2p_2s["by_domain"]["long_context"]["doc_count"] == 4
     assert rep_2p_2s["by_domain"]["agentic"]["doc_count"] == 2
     assert rep_2p_2s["by_sub_domain"]["long_agentic_swe"]["domain"] == "long_context"
-    assert rep_2p_2s["teacher_noise_floor"]["rows"] == 10
     _assert_bit_exact_reports(rep_2p_1s, rep_2p_2s, check_pos=True)
     assert list(shard_tmp.glob("fitq_eval_shards_*")) == []
 
@@ -2374,8 +2314,7 @@ def test_eval_multi_gpu_sharding_planted_faults_oom_and_zero_leak(tmp_path: Path
             ids_2=None, score_mask_2=None, text_info_2=None,
             dual_pass=False, batch_size=2, logit_chunk=64, activation="a8", dtype="fp32",
             model_settings=None, trust_remote_code=False,
-            teacher_noise=False, teacher_noise_rows=0, long_teacher_noise_rows=0,
-            select_noise_fn=lambda n, g, m: [], extract_row_lens_fn=lambda x, ti: [8] * int(x.shape[0]),
+            extract_row_lens_fn=lambda x, ti: [8] * int(x.shape[0]),
             quiet=True, shard_tmp_dir=fail_tmp,
             worker_device_env_fn=lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}),
             query_free_vram_fn=lambda gids: 0,

@@ -1,21 +1,21 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Drafter files: a speculative-decoding drafter stored as its own FITQ file, paired to one target (FORMAT.md §4.2.4).
+"""Drafter checkpoints: a speculative-decoding drafter stored as a FITQ 2.0 folder, paired to one target.
 
-    fitq drafter --model DRAFTER_DIR --target TARGET.fitq --out DRAFTER.fitq [--linear plain8|t4|t5|t6]
-    fitq drafter --model MODEL_DIR --prefix PREFIX --target TARGET.fitq --out DRAFTER.fitq ...
+    fitq drafter DRAFTER_DIR TARGET_DIR OUT_DIR [--linear plain8|fq4|fq5|fq6]
+    fitq drafter MODEL_DIR TARGET_DIR OUT_DIR --prefix PREFIX ...
 
-Two sources, one file layout:
+Two sources, one folder layout:
 - a standalone drafter checkpoint (e.g. DFlash2): every tensor of the directory;
 - a drafter built into a model's own checkpoint: ``--prefix`` selects its tensors.
 
 Rounding (H = I, no input statistics):
 - ``plain8`` (default): unrotated by default (``rot_in = 1``, ``rot_out = 1``, zero sign vectors;
   pass ``--rot-in-max`` to enable rotated basis W U^T with input sign key ``DRAFT.in.<module>``),
-  rounded to nearest per row with ``Plain8Quantizer`` (fp16 row scale).
-- ``t4`` / ``t5`` / ``t6`` (split-trellis V=4 packed codes): rotated basis W U^T
-  (``rot_out = 1``, Hadamard block = largest power of two dividing K capped by ``--rot-in-max``),
-  fp16 RMS row scale, tail-biting beam Viterbi with H = I (no tap capture needed, zero target KL impact).
+  rounded to nearest per row with ``Plain8Quantizer``.
+- ``fq4`` / ``fq5`` / ``fq6`` (FITQ 2.0 packed codes): rotated basis W U^T
+  (``rot_out = 1``, Hadamard block capped by ``--rot-in-max``), FP32 RMS row scale,
+  tail-biting beam Viterbi with H = I (no tap capture needed, zero target KL impact).
 - Optional ``--hot-vocab FILE.bin`` (``uint32[K]``, K > 0 and K % 128 == 0, unique token ids):
   embeds the hot vocabulary table as an exact U32 record ``hot_vocab`` (role ``drafter``) and
   records ``meta.drafter.hot_vocab``.
@@ -35,13 +35,9 @@ if TYPE_CHECKING:
     import torch
 
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
-PACKED_KINDS_10 = ("t4", "t5", "t6")
-PACKED_KINDS_20 = ("fq4", "fq5", "fq6")
-PACKED_KINDS = PACKED_KINDS_10 + PACKED_KINDS_20
-KINDS_10 = ("plain8",) + PACKED_KINDS_10
-KINDS_20 = ("plain8",) + PACKED_KINDS_20
+PACKED_KINDS = ("fq4", "fq5", "fq6")
 KINDS = ("plain8",) + PACKED_KINDS
-FORMATS = ("1.0", "2.0-dev")
+FORMATS = ("2.0-dev",)
 ROLE = "drafter"
 HOT_VOCAB_RECORD = "hot_vocab"
 FILE_EXT = ".fitq"
@@ -399,7 +395,7 @@ def convert(
     linear_re: str = LINEAR_RE,
     seed: int = 0,
     rot_in_max: int | None = None,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     log=print,
     converter: dict | None = None,
     effort: str | None = None,
@@ -408,7 +404,7 @@ def convert(
     pin_target_weights: bool = False,
     starts: int | None = None,
 ) -> dict:
-    """Write a FITQ 1.0 or 2.0-dev drafter file ``out``; returns ``hxfile`` result dict."""
+    """Write a FITQ 2.0 drafter folder ``out``; returns ``hxfile`` result dict."""
     import torch
     from fitq.convert.ckpt import Checkpoint
     from fitq.convert.runtime.version import version as converter_version
@@ -418,22 +414,16 @@ def convert(
     from fitq.format.hadamard import Rotations
     from fitq.format.records import ExactTensor
 
-    if fmt not in FORMATS:
-        raise SystemExit(f"--format {fmt}: expected one of {' / '.join(FORMATS)}")
-    if linear == "plain6":
-        raise SystemExit("--linear plain6 is retired in FITQ; use plain8, t4/t5/t6 (1.0), or fq4/fq5/fq6 (2.0-dev)")
-    allowed_kinds = KINDS_20 if fmt == "2.0-dev" else KINDS_10
-    if linear not in allowed_kinds:
-        if linear in KINDS:
-            raise SystemExit(
-                f"--linear {linear} is not valid for --format {fmt} "
-                f"(allowed for {fmt}: {' / '.join(allowed_kinds)})"
-            )
+    if fmt == "2.0":
+        fmt = "2.0-dev"
+    if fmt != "2.0-dev":
+        raise SystemExit(f"unsupported format {fmt!r}: FITQ 2.0 drafter emits FITQ 2.0 folders only")
+    if linear not in KINDS:
         raise SystemExit(
-            f"--linear {linear}: expected one of {' / '.join(allowed_kinds)} "
+            f"--linear {linear}: expected one of {' / '.join(KINDS)} "
             f"(other packed codes need input statistics from target taps)"
         )
-    fp32_scales = fmt == "2.0-dev"
+    fp32_scales = True
     if device == "auto":
         dev = "cuda" if (linear in PACKED_KINDS and torch.cuda.is_available()) else "cpu"
     elif device in ("cpu", "cuda"):
@@ -446,8 +436,6 @@ def convert(
         starts = 1
     if starts not in (1, 2, 4):
         raise SystemExit(f"--starts {starts}: expected 1, 2, or 4")
-    if starts != 1 and fmt != "2.0-dev":
-        raise SystemExit(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
 
     old_snap = _codes.SNAPSHOT
     set_snapshot(code_set(fmt))
@@ -462,31 +450,20 @@ def convert(
             except PlanError as e:
                 raise SystemExit(str(e)) from None
         out_raw = Path(out)
-        if fmt == "2.0-dev":
-            if out_raw.name.endswith(FILE_EXT):
-                raise SystemExit(
-                    f"--out {out_raw}: FITQ 2.0 drafters write standard safetensors folders "
-                    f"(pass a directory, not {FILE_EXT})"
-                )
-            out_is_folder = True
-            if out_raw.name == hx.MANIFEST_NAME:
-                if out_raw.exists():
-                    raise SystemExit(f"{out_raw} exists; never overwritten")
-                out = out_raw
-            else:
-                if out_raw.exists():
-                    raise SystemExit(f"{out_raw} exists; never overwritten")
-                out = out_raw / hx.MANIFEST_NAME
-        elif out_raw.name.endswith(FILE_EXT):
-            out = out_raw
-            out_is_folder = False
-            if out.exists():
-                raise SystemExit(f"{out} exists; never overwritten")
-        else:
-            out_is_folder = True
+        if out_raw.name.endswith(FILE_EXT):
+            raise SystemExit(
+                f"--out {out_raw}: FITQ 2.0 drafters write standard safetensors folders "
+                f"(pass a directory, not {FILE_EXT})"
+            )
+        out_is_folder = True
+        if out_raw.name == hx.MANIFEST_NAME:
             if out_raw.exists():
                 raise SystemExit(f"{out_raw} exists; never overwritten")
-            out = out_raw / f"drafter{FILE_EXT}"
+            out = out_raw
+        else:
+            if out_raw.exists():
+                raise SystemExit(f"{out_raw} exists; never overwritten")
+            out = out_raw / hx.MANIFEST_NAME
         ident = target_identity(target, pin_target_weights=pin_target_weights)
         ck = Checkpoint(model)
         src_rec = source_record(model, ck, prefix)
@@ -543,7 +520,7 @@ def convert(
         file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
         from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, validate_rot_in_max
         if rot_in_max is None:
-            eff_rot_in_max = 1 if linear == "plain8" else (DEFAULT_ROT_IN_MAX_20 if fmt == "2.0-dev" else None)
+            eff_rot_in_max = 1 if linear == "plain8" else DEFAULT_ROT_IN_MAX_20
         else:
             eff_rot_in_max = validate_rot_in_max(rot_in_max)
         rots = Rotations(seed, dev, eff_rot_in_max, None)
@@ -622,8 +599,6 @@ class _DrafterArgumentParser(argparse.ArgumentParser):
             if not val:
                 self.error(f"{lbl} is required")
             setattr(ns, opt_k, val)
-        if getattr(ns, "format", None) == "2.0":
-            ns.format = "2.0-dev"
         return ns
 
 
@@ -631,11 +606,11 @@ def parser() -> argparse.ArgumentParser:
     ap = _DrafterArgumentParser(prog="fitq drafter", description=__doc__.split("\n")[0])
     g_core = ap.add_argument_group("Core")
     g_core.add_argument("model_pos", nargs="?", default=None, metavar="SRC",
-                        help="drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
+                        help="Drafter checkpoint dir, standalone .safetensors file, or target dir with --prefix")
     g_core.add_argument("target_pos", nargs="?", default=None, metavar="TARGET",
-                        help="target FITQ file (or model folder) this drafter pairs with")
+                        help="Target FITQ 2.0 model folder this drafter pairs with")
     g_core.add_argument("out_pos", nargs="?", default=None, metavar="OUT",
-                        help=f"output drafter folder or {FILE_EXT} file")
+                        help="Output FITQ 2.0 drafter folder")
     g_core.add_argument("--model", default=None, help=argparse.SUPPRESS)
     g_core.add_argument("--target", default=None, help=argparse.SUPPRESS)
     g_core.add_argument("--out", default=None, help=argparse.SUPPRESS)
@@ -643,23 +618,21 @@ def parser() -> argparse.ArgumentParser:
         "--linear",
         default="plain8",
         choices=KINDS,
-        help="linear weight code: plain8 (default, unrotated) | fq6/fq5/fq4 (2.0-dev) | t6/t5/t4 (1.0)",
+        help="Linear weight code: plain8 (default, unrotated) | fq6 | fq5 | fq4",
     )
-    g_core.add_argument("--hot-vocab", default=None, help="optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
+    g_core.add_argument("--hot-vocab", default=None, help="Optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
 
     g_adv = ap.add_argument_group("Advanced")
-    g_adv.add_argument("--effort", default=None, help="code effort for packed drafters (e.g. 1x, 2x, keep1024)")
-    g_adv.add_argument("--prefix", default="", help="built-in drafter: only tensors whose name starts with PREFIX")
-    g_adv.add_argument("--linear-re", default=LINEAR_RE, help="regex for 2D matrices (after PREFIX) stored in --linear")
-    g_adv.add_argument("--format", default="2.0-dev", choices=("2.0-dev", "2.0", "1.0"),
-                       help="FITQ container format (default: 2.0-dev; or 1.0)")
-    g_adv.add_argument("--starts", type=int, default=None, choices=(1, 2, 4), help="cyclic multi-start count for 2.0-dev packed drafters (default: 1; 2 or 4 opt-in)")
+    g_adv.add_argument("--effort", default=None, help="Code effort for packed drafters (e.g. 1x, 2x, keep1024)")
+    g_adv.add_argument("--prefix", default="", help="Built-in drafter: only tensors whose name starts with PREFIX")
+    g_adv.add_argument("--linear-re", default=LINEAR_RE, help="Regex for 2D matrices (after PREFIX) stored in --linear")
+    g_adv.add_argument("--starts", type=int, default=None, choices=(1, 2, 4), help="Cyclic multi-start count for packed drafters (default: 1; 2 or 4 opt-in)")
     g_adv.add_argument("--seed", type=int, default=0)
     g_adv.add_argument(
         "--rot-in-max",
         type=int,
         default=None,
-        help="cap input Hadamard block size (default: 1 unrotated for plain8; largest power-of-2 divisor of K for t4/t5/t6)",
+        help="Cap input Hadamard block size (default: 1 unrotated for plain8; 128 for fq4/fq5/fq6)",
     )
     g_adv.add_argument("--device", default="auto", choices=("auto", "cpu", "cuda"))
     g_adv.add_argument(
@@ -676,7 +649,7 @@ def main(argv=None) -> int:
     from fitq.format.container import HxFormatError
     try:
         convert(
-            a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, a.format,
+            a.model, a.target, a.out, a.linear, a.prefix, a.linear_re, a.seed, a.rot_in_max, "2.0-dev",
             effort=a.effort, device=a.device, hot_vocab=a.hot_vocab, pin_target_weights=a.pin_target_weights,
             starts=a.starts,
         )

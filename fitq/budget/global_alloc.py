@@ -536,9 +536,6 @@ def _unit_expert_curves(
     width_bits: dict[str, float],
     width_mse: dict[str, float],
     s_q: float,
-    s_r1: float,
-    s_r8: float,
-    speed_weight: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Build exact per-expert ``(obj, dmg, cost_bytes, r1, r8)`` arrays of shape ``[E, M]``."""
     M = len(cands)
@@ -572,12 +569,7 @@ def _unit_expert_curves(
     r1 = p1[:, None] * b_pass
     r8 = p8[:, None] * b_pass
 
-    qn = dmg / max(s_q, 1e-30)
-    if speed_weight > 0.0:
-        rn = 0.5 * (r1 / max(s_r1, 1e-30)) + 0.5 * (r8 / max(s_r8, 1e-30))
-        obj = (1.0 - speed_weight) * qn + speed_weight * rn
-    else:
-        obj = qn
+    obj = dmg / max(s_q, 1e-30)
     return obj, dmg, cost_b, r1, r8
 
 
@@ -995,9 +987,7 @@ def solve_global_per_expert(
     target_solve_bytes: float,
     target_bpw: float,
     strict_cap: bool,
-    speed_weight: float = 0.0,
     allow_lowbit: bool = True,
-    max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
     expert_safe_floor: bool = False,
     allowed_expert_widths: tuple[str, ...] | None = None,
@@ -1019,16 +1009,10 @@ def solve_global_per_expert(
                 f"max_expert_codes_per_layer must be an integer >= 0, got {max_expert_codes_per_layer!r}"
             )
         layer_cap = int(max_expert_codes_per_layer)
-        unit_cap: int | None = int(max_codes) if max_codes is not None else None
+        unit_cap: int | None = None
     else:
-        if is_20:
-            layer_cap = DEFAULT_MAX_EXPERT_CODES_PER_LAYER_20
-            unit_cap = int(max_codes) if max_codes is not None else None
-        else:
-            layer_cap = 0
-            unit_cap = int(max_codes) if max_codes is not None else 4
-    if layer_cap > 0 and unit_cap is not None and unit_cap < layer_cap:
-        layer_cap = unit_cap
+        layer_cap = DEFAULT_MAX_EXPERT_CODES_PER_LAYER_20 if is_20 else 0
+        unit_cap = None if is_20 else 4
     if expert_safe_floor:
         layer_cap = 3 if layer_cap == 3 else 2
     w_bits, w_mse, _ = _width_tables_for_fmt(fmt, width_bits=width_bits, width_mse=width_mse)
@@ -1079,21 +1063,13 @@ def solve_global_per_expert(
         return min(al_w, key=lambda w: abs(float(w_bits[w]) - float(target_bpw)))
 
     s_q = 0.0
-    s_r1 = 0.0
-    s_r8 = 0.0
     for u in dense_units:
         ow = _op_w(u, allowed[u.uid])
         s_q += max(0.0, float(base_q(u, ow)))
-        s_r1 += max(0.0, float(active_read_fn(u, ow, 1)))
-        s_r8 += max(0.0, float(active_read_fn(u, ow, 8)))
     for u, cands in zip(expert_units, exp_cands_list):
         ow = _op_w(u, cands)
         s_q += max(0.0, float(base_q(u, ow)))
-        s_r1 += max(0.0, float(active_read_fn(u, ow, 1)))
-        s_r8 += max(0.0, float(active_read_fn(u, ow, 8)))
     s_q = s_q or 1.0
-    s_r1 = s_r1 or 1.0
-    s_r8 = s_r8 or 1.0
 
     _FLOOR_PENALTY = np.inf
     dense_floor_idx: list[int] = []
@@ -1114,12 +1090,7 @@ def solve_global_per_expert(
             if j < f_idx:
                 objs[j] = _FLOOR_PENALTY
                 continue
-            qn = max(0.0, float(base_q(u, w))) / s_q
-            if speed_weight > 0.0:
-                rn = 0.5 * (float(active_read_fn(u, w, 1)) / s_r1) + 0.5 * (float(active_read_fn(u, w, 8)) / s_r8)
-                objs[j] = (1.0 - speed_weight) * qn + speed_weight * rn
-            else:
-                objs[j] = qn
+            objs[j] = max(0.0, float(base_q(u, w))) / s_q
         dense_objs.append(objs)
         dense_costs.append(costs)
 
@@ -1137,7 +1108,7 @@ def solve_global_per_expert(
         kind = expert_kind_of_unit(u)
         role_mse = role_mse_by_kind.get(kind, w_mse)
         obj, dmg, cost_b, r1, r8 = _unit_expert_curves(
-            u, cands, n_experts, topk, w_e, pt, base_q, role_mse, w_bits, w_mse, s_q, s_r1, s_r8, speed_weight,
+            u, cands, n_experts, topk, w_e, pt, base_q, role_mse, w_bits, w_mse, s_q,
         )
         f_arr = np.zeros(n_experts, dtype=np.int64)
         if floor_expert_widths and u.uid in floor_expert_widths:

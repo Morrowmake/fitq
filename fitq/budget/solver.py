@@ -384,9 +384,6 @@ def validate_targeting_opts(
     for key, flag in (("target_gb", "--size"), ("bpw", "--bpw")):
         if opts.get(key) is not None and opts[key] <= 0:
             raise error_cls(f"{flag} must be > 0, got {opts[key]}")
-    mc = opts.get("max_codes")
-    if mc is not None and (isinstance(mc, bool) or int(mc) < 1):
-        raise error_cls(f"--max-codes must be >= 1, got {mc}")
     mec = opts.get("max_expert_codes_per_layer")
     if mec is not None and (isinstance(mec, bool) or int(mec) not in (0, 1, 2, 3)):
         raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {mec}")
@@ -420,14 +417,6 @@ def validate_targeting_opts(
             raise error_cls(f"--embedding {emb_mode!r} is not supported in FITQ 2.0; expected one of {v_emb}")
 
 
-def enforce_prefer_speed_moe(prefer_speed: bool, is_moe: bool, *, error_cls: type[Exception] = ValueError) -> None:
-    if prefer_speed and not is_moe:
-        raise error_cls(
-            "--prefer-speed is only supported on MoE models (on dense models every weight is read on every token, "
-            "so active bytes read per token are fixed by the target size)"
-        )
-
-
 def build_automap_kwargs(
     opts: dict[str, Any], *, bpw: float | None = None, uniform_bits: int | float | None = None,
     alloc: str | None = None, sensitivity_dir: str | Path | None = None,
@@ -439,7 +428,6 @@ def build_automap_kwargs(
         "target_gb": opts["target_gb"],
         "vision": opts["vision"], "mtp": opts["mtp"],
         "embedding": opts.get("embedding", "int8row"), "table": opts.get("table", rules.TABLE_DEFAULT),
-        "prefer_speed": opts["prefer_speed"],
         "tp_safe": opts["tp_safe"], "alloc": opts.get("alloc", "fast") if alloc is None else alloc,
         "rot_in_sharded_max": opts.get("rot_in_sharded_max", 128),
         "sensitivity_dir": opts["sensitivity"] if sensitivity_dir is None else sensitivity_dir,
@@ -454,8 +442,6 @@ def build_automap_kwargs(
         kw["role_widths"] = opts["role_widths"]
     if opts.get("depth_rebalance_beta") is not None:
         kw["depth_rebalance_beta"] = float(opts["depth_rebalance_beta"])
-    if opts.get("max_codes") is not None:
-        kw["max_codes"] = int(opts["max_codes"])
     if opts.get("max_expert_codes_per_layer") is not None:
         kw["max_expert_codes_per_layer"] = int(opts["max_expert_codes_per_layer"])
     if opts.get("expert_safe_floor"):
@@ -467,7 +453,7 @@ def build_automap_kwargs(
 
 def resolve_targeting_budget(
     *, info: dict[str, Any], solve_units: list, bpw: float | None, target_gb: float | None,
-    is_moe: bool, n_layers: int, prefer_speed: bool, alloc: str,
+    is_moe: bool, n_layers: int, alloc: str,
     mapped_params: int, kept_total_params: int, trunk_scale_total: float,
     fixed_disk_bytes: float, min_solve_storage: float, max_solve_storage: float,
     lm_head_plain8_bytes: float, head_in_dp: bool, allowed_fn, error_cls: type[Exception] = ValueError,
@@ -518,7 +504,7 @@ def resolve_targeting_budget(
 
     def _allowed_map(cap: int, fr: int, efr: int) -> dict[str, tuple[str, ...]]:
         return {
-            u.uid: allowed_fn(u, is_moe, prefer_speed, cap, n_layers=n_layers, alloc=alloc, floor_relax=fr, end_floor_relax=efr)
+            u.uid: allowed_fn(u, is_moe, cap, n_layers=n_layers, alloc=alloc, floor_relax=fr, end_floor_relax=efr)
             for u in solve_units
         }
 

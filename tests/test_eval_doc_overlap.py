@@ -119,7 +119,7 @@ def test_ingest_propagates_calib_doc_hashes_and_eval_warns_end_to_end(tmp_path: 
     rep_ov = evaluate_checkpoint(
         orig_dir, q_dir, [str(eval_overlap_jsonl)],
         rows=2, seq_len=16, activation="a16", device="cpu", dtype="fp32",
-        teacher_noise=False, tokenizer=tok, quiet=False,
+        tokenizer=tok, quiet=False,
     )
     stderr_ov = capsys.readouterr().err
     assert rep_ov["in_sample_warning"] is True
@@ -133,7 +133,7 @@ def test_ingest_propagates_calib_doc_hashes_and_eval_warns_end_to_end(tmp_path: 
     rep_ok = evaluate_checkpoint(
         orig_dir, q_dir, [str(eval_clean_jsonl)],
         rows=2, seq_len=16, activation="a16", device="cpu", dtype="fp32",
-        teacher_noise=False, tokenizer=tok, quiet=False,
+        tokenizer=tok, quiet=False,
     )
     stderr_ok = capsys.readouterr().err
     assert rep_ok["in_sample_warning"] is False

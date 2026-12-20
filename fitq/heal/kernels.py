@@ -9,7 +9,7 @@ Key speedups over eager PyTorch:
      across sibling projections (``q/k/v``, ``gate/up``).
   3. Kronecker-factorized Fast Hadamard transform (``H_{a*b} = H_a (x) H_b`` for ``b > 128``), avoiding
      ``O(b^2)`` dense FP32 GEMMs on ``rot_in = 2048..8192``.
-  4. Fast 1-GEMM BF16 Tensor Core forward/backward (``exact_hilo=False`` default, optional 3-GEMM hi/lo)
+  4. Fast 1-GEMM BF16 Tensor Core forward/backward
      that never retains dequantized BF16 weights in ``ctx``, enabling selective layer checkpointing.
   5. Analytic chunked vocabulary KL gradient (zero ``[C, V]`` autograd graph).
 """
@@ -74,26 +74,6 @@ if HAS_TRITON:
         tl.store(out_ptr + offs, w.to(tl.bfloat16), mask=mask)
 
     @triton.jit
-    def _u8_to_bf16_hilo_kernel(
-        q_ptr,
-        hi_ptr,
-        lo_ptr,
-        n_elements,
-        centre,
-        unit,
-        BLOCK_SIZE: tl.constexpr,
-    ):
-        pid = tl.program_id(0)
-        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
-        mask = offs < n_elements
-        q = tl.load(q_ptr + offs, mask=mask, other=0).to(tl.float32)
-        w = (q - centre) * unit
-        w_hi = w.to(tl.bfloat16)
-        w_lo = (w - w_hi.to(tl.float32)).to(tl.bfloat16)
-        tl.store(hi_ptr + offs, w_hi, mask=mask)
-        tl.store(lo_ptr + offs, w_lo, mask=mask)
-
-    @triton.jit
     def _u8_to_bf16_batched_kernel(
         q_ptr,
         centre_ptr,
@@ -156,28 +136,6 @@ def u8_to_bf16_dequant(q_u8: torch.Tensor, centre: float, unit: float) -> torch.
                 _u8_to_bf16_kernel[grid](q_u8, out, n, float(centre), float(unit), BLOCK_SIZE=BLOCK, num_warps=8)
         return out
     return ((q_u8.to(torch.float32) - float(centre)) * float(unit)).to(torch.bfloat16)
-
-
-def u8_to_bf16_dequant_hilo(
-    q_u8: torch.Tensor, centre: float, unit: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Single-pass ``uint8 -> (w_hi_bf16, w_lo_bf16)`` for exact hi/lo mode."""
-    if HAS_TRITON and q_u8.is_cuda and q_u8.is_contiguous():
-        w_hi = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
-        w_lo = torch.empty(q_u8.shape, dtype=torch.bfloat16, device=q_u8.device)
-        n = int(q_u8.numel())
-        if n > 0:
-            BLOCK = 4096
-            grid = ((n + BLOCK - 1) // BLOCK,)
-            with torch.cuda.device(q_u8.device):
-                _u8_to_bf16_hilo_kernel[grid](
-                    q_u8, w_hi, w_lo, n, float(centre), float(unit), BLOCK_SIZE=BLOCK, num_warps=8
-                )
-        return w_hi, w_lo
-    w_f32 = (q_u8.to(torch.float32) - float(centre)) * float(unit)
-    w_hi = w_f32.to(torch.bfloat16)
-    w_lo = (w_f32 - w_hi.float()).to(torch.bfloat16)
-    return w_hi, w_lo
 
 
 def u8_to_bf16_dequant_batched(
@@ -496,22 +454,13 @@ class _PackedLinearScaleMatmulFn(torch.autograd.Function):
         q_u8_ref: torch.Tensor,
         centre: float,
         unit: float,
-        exact_hilo: bool,
         offload_q: bool,
     ) -> torch.Tensor:
         dev = a_sc.device
         q_dev = q_u8_ref.to(dev, non_blocking=True) if offload_q else q_u8_ref
         k_dim = int(a_sc.shape[-1])
         a2 = a_sc.reshape(-1, k_dim)
-        if exact_hilo and a2.is_cuda:
-            w_hi, w_lo = u8_to_bf16_dequant_hilo(q_dev, centre, unit)
-            a2_f = a2.float()
-            a_hi = a2_f.to(torch.bfloat16)
-            a_lo = (a2_f - a_hi.float()).to(torch.bfloat16)
-            z2 = mm_f32(a_hi, w_hi.T) + mm_f32(a_lo, w_hi.T) + mm_f32(a_hi, w_lo.T)
-            z = z2.reshape(*a_sc.shape[:-1], w_hi.shape[0])
-            del w_hi, w_lo
-        elif a2.is_cuda:
+        if a2.is_cuda:
             w_hi = u8_to_bf16_dequant(q_dev, centre, unit)
             a_bf16 = a2 if a2.dtype == torch.bfloat16 else a2.to(torch.bfloat16)
             # 1-GEMM BF16 Tensor Core linear (returns BF16, 2x less memory traffic than fp32 out)
@@ -560,7 +509,7 @@ class _PackedLinearScaleMatmulFn(torch.autograd.Function):
             del w_f32
         if ctx.offload_q:
             del q_dev
-        return grad_a, grad_s_eff, None, None, None, None, None
+        return grad_a, grad_s_eff, None, None, None, None
 
 
 class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
@@ -651,26 +600,15 @@ class _Plain8MatmulSTEFn(torch.autograd.Function):
         ctx,
         a_sc: torch.Tensor,
         w_hi: torch.Tensor,
-        w_lo: torch.Tensor | None,
-        exact_hilo: bool,
     ) -> torch.Tensor:
         ctx.save_for_backward(w_hi)
         ctx.a_dtype = a_sc.dtype
         k_dim = int(a_sc.shape[-1])
         a2 = a_sc.reshape(-1, k_dim)
         if a2.is_cuda and w_hi.dtype == torch.bfloat16:
-            if exact_hilo and w_lo is not None:
-                a2_f = a2.float()
-                a_hi = a2_f.to(torch.bfloat16)
-                a_lo = (a2_f - a_hi.float()).to(torch.bfloat16)
-                y2 = mm_f32(a_hi, w_hi.T) + mm_f32(a_lo, w_hi.T) + mm_f32(a_hi, w_lo.T)
-                return y2.reshape(*a_sc.shape[:-1], w_hi.shape[0])
             a_bf16 = a2 if a2.dtype == torch.bfloat16 else a2.to(torch.bfloat16)
             return F.linear(a_bf16, w_hi).float().reshape(*a_sc.shape[:-1], w_hi.shape[0])
-        out = F.linear(a_sc.float(), w_hi.float())
-        if exact_hilo and w_lo is not None:
-            out = out + F.linear(a_sc.float(), w_lo.float())
-        return out
+        return F.linear(a_sc.float(), w_hi.float())
 
     @staticmethod
     def backward(ctx, grad_y: torch.Tensor):
@@ -680,7 +618,7 @@ class _Plain8MatmulSTEFn(torch.autograd.Function):
             ga2 = torch.mm(gy2.to(torch.bfloat16), w_hi)
         else:
             ga2 = torch.mm(gy2.float(), w_hi.float())
-        return ga2.reshape(*grad_y.shape[:-1], w_hi.shape[1]).to(ctx.a_dtype), None, None, None
+        return ga2.reshape(*grad_y.shape[:-1], w_hi.shape[1]).to(ctx.a_dtype), None
 
 
 # =============================================================================
@@ -694,19 +632,15 @@ def chunked_vocab_kl_grad(
     arch: Any,
     orig_head: torch.Tensor,
     q_head_hi: torch.Tensor,
-    q_head_lo: torch.Tensor | None,
     head_u: RHT | None,
     a8_block_size: int | None,
     total_step_tokens: int,
-    loss_type: str = "fwd_kl",
     sign: float = 1.0,
     logit_chunk: int = 512,
-    exact_hilo: bool = False,
 ) -> tuple[torch.Tensor, float, float]:
-    """Compute exact analytic ``dL/d(act)`` and ``(fwd_kl_sum, rev_kl_sum)`` with zero ``[C, V]`` autograd graph.
+    """Compute exact analytic ``dL/d(act)`` and ``(fwd_kl_sum, 0.0)`` with zero ``[C, V]`` autograd graph.
 
     For ``fwd_kl(p_o || p_q)``, ``d(fwd_kl)/d(ql) = p_q - p_o``.
-    For ``mix70 = 0.7 * fwd_kl + 0.3 * rev_kl``, ``d(rev_kl)/d(ql) = p_q * ((lp_q - lp_o) - rev_kl)``.
     """
     dev = act.device
     n_tok = int(act.shape[0])
@@ -724,15 +658,9 @@ def chunked_vocab_kl_grad(
         softcap = getattr(getattr(arch, "tc", None), "final_logit_softcapping", None)
     unpadded = getattr(arch, "unpadded", None)
     q_h_hi = q_head_hi[:unpadded] if (unpadded is not None and q_head_hi.shape[0] > int(unpadded)) else q_head_hi
-    q_h_lo = (
-        q_head_lo[:unpadded]
-        if (q_head_lo is not None and unpadded is not None and q_head_lo.shape[0] > int(unpadded))
-        else q_head_lo
-    )
 
     # Stage offloaded orig_head ONCE per microbatch instead of once per logit_chunk
     oh_dev = orig_head.to(dev, non_blocking=True) if orig_head.device != dev else orig_head
-    head_out_dt = torch.float32 if exact_hilo else torch.bfloat16
 
     try:
         for c0 in range(0, n_tok, logit_chunk):
@@ -746,13 +674,8 @@ def chunked_vocab_kl_grad(
             del ol
 
             if head_u is not None:
-                a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=head_out_dt)
-                if exact_hilo and q_h_lo is not None and a_sc.is_cuda:
-                    a2 = a_sc.float()
-                    a_hi = a2.to(torch.bfloat16)
-                    a_lo = (a2 - a_hi.float()).to(torch.bfloat16)
-                    ql_raw = mm_f32(a_hi, q_h_hi.T) + mm_f32(a_lo, q_h_hi.T) + mm_f32(a_hi, q_h_lo.T)
-                elif a_sc.is_cuda and q_h_hi.dtype == torch.bfloat16:
+                a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=torch.bfloat16)
+                if a_sc.is_cuda and q_h_hi.dtype == torch.bfloat16:
                     ql_raw = F.linear(a_sc.to(torch.bfloat16), q_h_hi).float()
                 else:
                     ql_raw = F.linear(a_sc.float(), q_h_hi.float())
@@ -776,16 +699,7 @@ def chunked_vocab_kl_grad(
                 raise RuntimeError("Non-finite fwd_kl in chunked_vocab_kl_grad")
             fwd_sum += float(fwd_kl.clamp_min(0.0).sum().item())
 
-            if loss_type == "mix70":
-                diff = lp_q - lp_o
-                rev_kl = (p_q * diff).sum(dim=-1)
-                if not bool(torch.isfinite(rev_kl).all().item()):
-                    raise RuntimeError("Non-finite rev_kl in chunked_vocab_kl_grad")
-                rev_sum += float(rev_kl.clamp_min(0.0).sum().item())
-                grad_ql = (0.7 * (p_q - p_o) + 0.3 * p_q * (diff - rev_kl.unsqueeze(-1))) * inv_tok
-                del diff, rev_kl
-            else:
-                grad_ql = (p_q - p_o) * inv_tok
+            grad_ql = (p_q - p_o) * inv_tok
 
             if t_cap is not None:
                 grad_ql = grad_ql * (1.0 - t_cap * t_cap)

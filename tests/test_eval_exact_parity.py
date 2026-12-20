@@ -264,7 +264,7 @@ def test_eval_exact_tensor_parity_and_planted_faults(tmp_path: Path):
             orig_dir, clean_dir, [str(tok_path)],
             rows=3, seq_len=16, batch_size=3, activation="a16",
             device="cpu", dtype="fp32", model_settings=json_path,
-            teacher_noise=False, quiet=True,
+            quiet=True,
         )
         assert rep_clean["metrics"]["kl_mean"] == pytest.approx(0.0, abs=1e-6)
         assert rep_clean["metrics"]["top1_match"] == pytest.approx(1.0)
@@ -295,7 +295,7 @@ def test_eval_exact_tensor_parity_and_planted_faults(tmp_path: Path):
                 orig_dir, bad_dir, [str(tok_path)],
                 rows=3, seq_len=16, batch_size=3, activation="a16",
                 device="cpu", dtype="fp32", model_settings=json_path,
-                teacher_noise=False, quiet=True,
+                quiet=True,
             )
             assert rep_bad["metrics"]["kl_mean"] > 0.01, f"planted exact fault {label!r} produced KL={rep_bad['metrics']['kl_mean']}"
             # Reference logits (ref_f / orig_h) MUST remain strictly untouched at original HF weights!
@@ -313,7 +313,7 @@ def test_eval_exact_tensor_parity_and_planted_faults(tmp_path: Path):
                 orig_dir, bad_shape_dir, [str(tok_path)],
                 rows=3, seq_len=16, batch_size=3, activation="a16",
                 device="cpu", dtype="fp32", model_settings=json_path,
-                teacher_noise=False, quiet=True,
+                quiet=True,
             )
     finally:
         CODE_PATHS.pop(cp_name, None)

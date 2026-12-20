@@ -321,13 +321,11 @@ def test_cross_command_shared_refusal_gates(tmp_path: Path):
     cdir = _make_prebuilt_calib(tmp_path / "calib_refuse")
     out_dir = tmp_path / "out_refuse"
 
-    p_speed = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed"])
-    with pytest.raises(plan_mod.PlanError, match="--prefer-speed"):
-        plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_speed))
-    with pytest.raises(quant_mod.QuantizeError, match="--prefer-speed"):
-        quant_mod.build_plan(quant_mod.parser().parse_args([
-            "--model", str(mdir), "--bpw", "4.0", "--prefer-speed", "--out", str(out_dir), "--text", str(cdir), "--dry-run",
-        ]))
+    # Removed --prefer-speed rejected by both plan and quantize parsers
+    with pytest.raises(SystemExit):
+        plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed"])
+    with pytest.raises(SystemExit):
+        quant_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--prefer-speed", "--out", str(out_dir)])
 
     p_multi = plan_mod.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--target-gb", "1.0"])
     with pytest.raises(plan_mod.PlanError, match="at most one"):

@@ -124,41 +124,34 @@ def test_floorless_sensitivity_vs_fast_vs_frozen_10():
     # 1. FITQ 2.0-dev alloc="sensitivity": floorless fq0p5..8 for attn/linear_attn/shared/L0/L_last
     for u in (u_attn_mid, u_la_mid, u_sh_mid, u_mlp_l0, u_mlp_last):
         for is_moe in (True, False):
-            al = automap._allowed_for_unit_20(u, is_moe=is_moe, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity")
+            al = automap._allowed_for_unit_20(u, is_moe=is_moe, cap_level=0, n_layers=8, alloc="sensitivity")
             assert al[0] == "fq0p5" and al[-1] == "8"
 
-    # --prefer-speed still caps MoE attn/linear_attn/shared at fq6 when cap_level == 0 (and opens to 8 at cap_level == 1)
-    for u in (u_attn_mid, u_la_mid, u_sh_mid):
-        al_sp0 = automap._allowed_for_unit_20(u, is_moe=True, prefer_speed=True, cap_level=0, n_layers=8, alloc="sensitivity")
-        al_sp1 = automap._allowed_for_unit_20(u, is_moe=True, prefer_speed=True, cap_level=1, n_layers=8, alloc="sensitivity")
-        assert al_sp0[0] == "fq0p5" and al_sp0[-1] == "fq6"
-        assert al_sp1[0] == "fq0p5" and al_sp1[-1] == "8"
-
     # Pinned roles and explicit --role-widths remain strictly respected
-    assert automap._allowed_for_unit_20(u_pinned, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity") == ("8",)
+    assert automap._allowed_for_unit_20(u_pinned, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity") == ("8",)
     assert automap._allowed_for_unit_20(
-        u_attn_mid, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity", role_widths={"attn": ("fq4", "fq6")},
+        u_attn_mid, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity", role_widths={"attn": ("fq4", "fq6")},
     ) == ("fq4", "fq6")
-    assert automap._allowed_for_unit_20(u_head, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity") == (
+    assert automap._allowed_for_unit_20(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity") == (
         "fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8",
     )
 
     # 2. FITQ 2.0-dev alloc="fast": retains fq4 (MoE attn/la/shared), but drops legacy fq3p5 floors on Dense!
     for u in (u_attn_mid, u_la_mid, u_sh_mid):
-        al_fast_moe = automap._allowed_for_unit_20(u, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast")
+        al_fast_moe = automap._allowed_for_unit_20(u, is_moe=True, cap_level=0, n_layers=8, alloc="fast")
         assert al_fast_moe[0] == "fq4"
     for u in (u_attn_mid, u_la_mid):
-        al_fast_dense = automap._allowed_for_unit_20(u, is_moe=False, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast")
+        al_fast_dense = automap._allowed_for_unit_20(u, is_moe=False, cap_level=0, n_layers=8, alloc="fast")
         assert al_fast_dense[0] == "fq0p5"
     for u in (u_mlp_l0, u_mlp_last):
-        al_fast_end = automap._allowed_for_unit_20(u, is_moe=False, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast")
+        al_fast_end = automap._allowed_for_unit_20(u, is_moe=False, cap_level=0, n_layers=8, alloc="fast")
         assert al_fast_end[0] == "fq0p5"
-    assert automap._allowed_for_unit_20(u_head, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="fast") == ("8",)
+    assert automap._allowed_for_unit_20(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="fast") == ("8",)
 
     # 3. FITQ 1.0 stays 100% frozen (still enforces t4 MoE floor, 3.5 dense attn floor, and ("t6", "8") head)
-    assert automap._allowed_for_unit(u_attn_mid, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity")[0] == "4"
-    assert automap._allowed_for_unit(u_attn_mid, is_moe=False, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity")[0] == "3.5"
-    assert automap._allowed_for_unit(u_head, is_moe=True, prefer_speed=False, cap_level=0, n_layers=8, alloc="sensitivity") == ("t6", "8")
+    assert automap._allowed_for_unit(u_attn_mid, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity")[0] == "4"
+    assert automap._allowed_for_unit(u_attn_mid, is_moe=False, cap_level=0, n_layers=8, alloc="sensitivity")[0] == "3.5"
+    assert automap._allowed_for_unit(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity") == ("t6", "8")
 
 
 def test_lm_head_multipoint_calibration_and_solver_selection(tmp_path: Path):

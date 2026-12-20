@@ -187,7 +187,6 @@ def _eval_ckpt_ids(
         activation=activation,
         model_settings=model_settings,
         batch_size=2,
-        teacher_noise=False,
         quiet=True,
         table_row_permute=table_row_permute,
     )
@@ -372,12 +371,12 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         assert info_20["lm_head_unit"].scale_bytes_per_row == 4
         assert info_20["lm_head_bytes_plain8"] > info_10["lm_head_bytes_plain8"]
 
-        # Table-bearing adapters expose fq2..fq6 + packed4row in 2.0-dev (never t4/t6)
+        # Table-bearing adapters expose fq2..fq6 in 2.0-dev (never t4/t6/packed4row)
         if cp in ("qwen4x", "hy_v4_flash", "deepseek_v41"):
             assert info_20["has_table"] is True, f"{st.name}: expected has_table=True"
             t20 = info_20["table_bytes_by_mode"]
-            assert {"int8row", "packed4row", "fq2", "fq4", "fq6", "exact"}.issubset(t20.keys())
-            assert "t4" not in t20 and "t6" not in t20
+            assert {"int8row", "fq2", "fq4", "fq6", "exact"}.issubset(t20.keys())
+            assert "t4" not in t20 and "t6" not in t20 and "packed4row" not in t20
 
         # automap.generate(..., fmt="2.0-dev") emits strictly fq* / "8" widths (zero t2..t6 leakage)
         gen = automap.generate(

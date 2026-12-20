@@ -158,7 +158,6 @@ def price_lm_head_from_trunk(
     raw_q,
     base_q,
     global_pe_res: dict | None,
-    speed_weight: float = 0.0,
 ) -> tuple[str, float]:
     """Price ``lm_head`` consistently under ``--bpw`` using the trunk's marginal KL-per-byte cutoff."""
     import statistics
@@ -172,7 +171,7 @@ def price_lm_head_from_trunk(
     if global_pe_res is not None and "lagrange_lambda" in global_pe_res:
         lam_star = max(0.0, float(global_pe_res.get("lagrange_lambda", 0.0)))
         s_q = max(1e-18, float(global_pe_res.get("s_q", 1.0)))
-        lam_trunk = lam_star * s_q / max(1e-12, 1.0 - float(speed_weight))
+        lam_trunk = lam_star * s_q
     else:
         taken_slopes: list[float] = []
         skipped_slopes: list[float] = []

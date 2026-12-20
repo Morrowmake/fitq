@@ -42,7 +42,6 @@ from fitq.heal.kernels import (
     quantize_activation_a8_ste,
     u8_to_bf16_dequant,
     u8_to_bf16_dequant_batched,
-    u8_to_bf16_dequant_hilo,
 )
 from fitq.heal.patcher import (
     PatchFitq2Error,
@@ -78,14 +77,9 @@ def test_u8_to_bf16_dequant_kernels_match_eager():
     c, u = 15.5, 0.1375
     ref_f32 = (q.float() - c) * u
     ref_hi = ref_f32.to(torch.bfloat16)
-    ref_lo = (ref_f32 - ref_hi.float()).to(torch.bfloat16)
 
     got_hi = u8_to_bf16_dequant(q, c, u)
     assert torch.equal(got_hi, ref_hi)
-
-    got_hi2, got_lo2 = u8_to_bf16_dequant_hilo(q, c, u)
-    assert torch.equal(got_hi2, ref_hi)
-    assert float((got_lo2.float() - ref_lo.float()).abs().max().item()) < 1e-6
 
     # Batched 3D experts
     E = 8
@@ -145,7 +139,7 @@ def test_packed_linear_scale_matmul_grad_matches_eager():
 
     a_fast = a.clone().detach().requires_grad_(True)
     s_fast = s_init.clone().detach().requires_grad_(True)
-    y_fast = _PackedLinearScaleMatmulFn.apply(a_fast, s_fast, q, c, u, False, False)
+    y_fast = _PackedLinearScaleMatmulFn.apply(a_fast, s_fast, q, c, u, False)
     (y_fast.pow(2).mean()).backward()
 
     a_ref = a.clone().detach().requires_grad_(True)
@@ -160,9 +154,8 @@ def test_packed_linear_scale_matmul_grad_matches_eager():
     assert float((a_fast.grad.float() - a_ref.grad.float()).abs().max().item()) < 5e-3
 
 
-@pytest.mark.parametrize("loss_type", ["fwd_kl", "mix70"])
 @pytest.mark.parametrize("softcap", [None, 20.0])
-def test_analytic_chunked_vocab_kl_grad_matches_autograd(loss_type: str, softcap: float | None):
+def test_analytic_chunked_vocab_kl_grad_matches_autograd(softcap: float | None):
     dev = _device()
     gen = torch.Generator(device="cpu").manual_seed(91)
     T, D, V = 16, 64, 128
@@ -185,9 +178,9 @@ def test_analytic_chunked_vocab_kl_grad_matches_autograd(loss_type: str, softcap
     q_head = (orig_head + 0.05 * torch.randn((V, D), dtype=torch.bfloat16, generator=gen).to(dev)).contiguous()
     head_u = RHT(D, seed=11, max_block=64, device=dev)
 
-    g_fast, fwd_s, rev_s = chunked_vocab_kl_grad(
-        act, ref_act, arch=arch, orig_head=orig_head, q_head_hi=q_head, q_head_lo=None,
-        head_u=head_u, a8_block_size=64, total_step_tokens=T, loss_type=loss_type, sign=1.0, logit_chunk=8,
+    g_fast, fwd_s, _rev_s = chunked_vocab_kl_grad(
+        act, ref_act, arch=arch, orig_head=orig_head, q_head_hi=q_head,
+        head_u=head_u, a8_block_size=64, total_step_tokens=T, sign=1.0, logit_chunk=8,
     )
 
     # Exact autograd reference
@@ -201,15 +194,10 @@ def test_analytic_chunked_vocab_kl_grad_matches_autograd(loss_type: str, softcap
     if softcap:
         ql = torch.tanh(ql / softcap) * softcap
     lp_q = F.log_softmax(ql, dim=-1)
-    p_q = lp_q.exp()
     fkl = (p_o * (lp_o - lp_q)).sum(dim=-1)
-    rkl = (p_q * (lp_q - lp_o)).sum(dim=-1)
-    tok_l = (0.7 * fkl + 0.3 * rkl) if loss_type == "mix70" else fkl
-    (tok_l.sum() / float(T)).backward()
+    (fkl.sum() / float(T)).backward()
 
     assert fwd_s > 0.0
-    if loss_type == "mix70":
-        assert rev_s > 0.0
     assert float((g_fast.float() - a_ref.grad.float()).abs().max().item()) < 5e-3
 
 
@@ -453,7 +441,7 @@ def test_tiny_llama_controls_abc_and_healing_improves_kl(tmp_path: Path):
     orig_dir, quant_dir, tcache = _build_tiny_llama_and_fitq2(tmp_path)
 
     b0_exact = compute_exact_streaming_val_b0(orig_dir, quant_dir, tcache["val"], device=dev, eval_bs=4, logit_chunk=64)
-    healer = Fitq2SRowHealer(orig_dir, quant_dir, device=dev, offload_q=False, exact_hilo=False, ckpt_mask=[False, False])
+    healer = Fitq2SRowHealer(orig_dir, quant_dir, device=dev, offload_q=False, ckpt_mask=[False, False])
     b0_val = healer.eval_val(tcache["val"], eval_bs=4, logit_chunk=64)
 
     # Controls A (lr=0 zero drift), B (ascent RED), C (forward match < 2%)
@@ -486,7 +474,7 @@ def test_2rank_cpu_staged_dp_gradient_and_param_parity(tmp_path: Path):
     orig_dir, quant_dir, tcache = _build_tiny_llama_and_fitq2(tmp_path)
 
     # 1. Exact gradient reduction parity check (single-rank 4 rows vs 2-rank split [0,2] + [1,3])
-    healer = Fitq2SRowHealer(orig_dir, quant_dir, device=dev, offload_q=False, exact_hilo=False, ckpt_mask=[False, False])
+    healer = Fitq2SRowHealer(orig_dir, quant_dir, device=dev, offload_q=False, ckpt_mask=[False, False])
     ps = healer.srow_parameters()
     step_rows = [0, 1, 2, 3]
     total_toks = int(tcache["train"]["score_mask"][step_rows].sum().item())

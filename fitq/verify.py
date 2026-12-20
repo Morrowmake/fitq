@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ model folder / file verifier (``fitq verify DIR``).
+"""FITQ 2.0 model folder verifier (``fitq verify DIR``).
 
 Verifies:
   1. ``model.fitq`` header syntax, signature, ``weights_sha256``, exact file size, and non-overlapping payload offsets.
@@ -913,7 +913,7 @@ def format_receipt(r: dict) -> str:
 
 def parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="fitq verify", description=__doc__.split("\n")[0])
-    ap.add_argument("target", help="FITQ model folder (containing model.fitq) or standalone .fitq file")
+    ap.add_argument("target", help="FITQ 2.0 model folder (containing fitq_manifest.json)")
     ap.add_argument(
         "--write-sha256",
         action="store_true",

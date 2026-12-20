@@ -55,7 +55,6 @@ from fitq.budget.memory import (
 )
 from fitq.budget.solver import (
     build_automap_kwargs,
-    enforce_prefer_speed_moe,
     validate_targeting_opts,
 )
 from fitq.cli_ux import (
@@ -243,8 +242,6 @@ def plan_signature(plan: dict) -> str:
         "quality": plan.get("quality"),
         **({"fast_conversion": True} if plan.get("fast_conversion") else {}),
         **({"sensitivity_method": plan.get("sensitivity_method")} if plan.get("sensitivity_method") not in (None, "legacy") else {}),
-        "prefer_speed": plan.get("prefer_speed"),
-        **({"max_codes": plan.get("max_codes")} if plan.get("max_codes") is not None else {}),
         **({"max_expert_codes_per_layer": plan.get("max_expert_codes_per_layer")} if plan.get("max_expert_codes_per_layer") is not None else {}),
         **({"expert_safe_floor": True} if plan.get("expert_safe_floor") else {}),
         **({"personal_layer_weight": float(plan["personal_layer_weight"])} if plan.get("personal_layer_weight") is not None else {}),
@@ -628,9 +625,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     expert_source = str(getattr(a, "expert_source", "auto") or "auto").strip().lower()
     if expert_source not in ("auto", "mmap", "copy"):
         raise QuantizeError(f"--expert-source must be one of ('auto', 'mmap', 'copy'), got {expert_source!r}")
-    pack_mode = str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE).strip().lower()
-    if pack_mode not in ("pack", "single-doc"):
-        raise QuantizeError(f"--pack-mode must be 'pack' or 'single-doc', got {pack_mode!r}")
+    pack_mode = DEFAULT_PACK_MODE
     raw_max_host_ram = getattr(a, "max_host_ram", None)
     max_host_ram_bytes: int | None = None
     if raw_max_host_ram is not None and str(raw_max_host_ram).strip() != "":
@@ -685,10 +680,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     lp_info = info.get("loop_passes")
     is_looped = _is_looped_architecture(info, st=st, model_dir=model_dir)
 
-    enforce_prefer_speed_moe(opts["prefer_speed"], is_moe, error_cls=QuantizeError)
-
     all_roles_pinned = _is_all_model_roles_pinned(info, opts.get("role_widths"))
-    per_expert_opt = getattr(a, "per_expert", None)
+    per_expert_opt = None
 
     # Require explicit target size (--bpw or --size) unless fixed --bits / --width-map / all-roles --role-widths is given
     has_sizing_target = any(opts[k] is not None for k in ("target_gb", "bpw"))
@@ -886,12 +879,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if _b_st > 0:
             from fitq.text.schema import detect_conv_seam_width
             _is_hybrid_or_ssm = (detect_conv_seam_width(model_dir, default=1) > 1) or bool(info.get("loop_passes"))
-            if _is_hybrid_or_ssm and pack_mode != "pack":
+            if _is_hybrid_or_ssm:
                 raise QuantizeError(
                     f"prebuilt calibration dir {effective_text_dir} contains "
                     f"{_b_st}/{_pm.get('base_rows', _pm.get('rows', '?'))} stitched base row(s) across document boundaries, "
-                    "which corrupts recurrent/linear-attention state; re-ingest with --pack-mode single-doc "
-                    "(or pass --pack-mode pack explicitly to override)"
+                    "which corrupts recurrent/linear-attention state; re-ingest unbroken single-document rows"
                 )
             print(
                 f"[fitq quantize] WARNING: prebuilt calibration dir {effective_text_dir} contains "
@@ -1204,8 +1196,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "moe": is_moe, "looped": is_looped, "total_params": total_params,
         "fast_conversion": fast_conversion, "device": stage_device, "shard_gb": eff_shard_gb,
         "sensitivity_method": sens_method,
-        "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
-        **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
+        "effort": applied_effort,
         **({"max_expert_codes_per_layer": int(opts["max_expert_codes_per_layer"])} if opts.get("max_expert_codes_per_layer") is not None else {}),
         **({"expert_safe_floor": True} if (is_moe and opts.get("expert_safe_floor")) else {}),
         **({"personalize_sha256": personalize_sha256} if personalize_sha256 else {}),
@@ -1331,8 +1322,6 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
                        help=H("Random seed for sensitivity probes and rotation signs (default: 0)"))
     g_adv.add_argument("--width-map", default=None, help=H("Explicit mixed-width map JSON (from 'fitq plan --write-map')"))
     g_adv.add_argument("--hout", default=None, help=H("Precomputed H_out statistics dir (skips hout stage)"))
-    g_adv.add_argument("--no-per-expert", action="store_false", dest="per_expert", default=None,
-                       help=H("MoE only: disable per-expert mixed widths"))
     g_adv.add_argument("--work", default=None, help=H("Work directory (default: <out>.work)"))
     g_adv.add_argument("--keep-work", action="store_true", help=H("Keep work directory after verified completion"))
     g_adv.add_argument("--low-disk", action="store_true", help=H("Delete layer checkpoints during assembly to save disk"))
@@ -1349,8 +1338,6 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--long-seq-len", type=int, default=text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN, metavar="N",
                        help=H(f"Long-context sequence length (default: {text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN})"))
     g_adv.add_argument("--domain-weights", default=None, metavar="CAT=W,...", help=H("Custom calibration domain weights"))
-    g_adv.add_argument("--pack-mode", default=DEFAULT_PACK_MODE, choices=("pack", "single-doc"),
-                       help=H("Calibration row packing mode: single-doc (default) or pack"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     g_adv.add_argument("--dry-run", action="store_true", help=H("Validate inputs and print stage plan JSON without running"))
 

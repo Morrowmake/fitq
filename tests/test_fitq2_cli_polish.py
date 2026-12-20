@@ -360,7 +360,6 @@ def test_eval_mixed_length_split_flips_dual_pass_true(tmp_path: Path, monkeypatc
     monkeypatch.setattr(fq_eval, "_build_eval_report", lambda **kw: {"r1": kw["r1"], "r2": kw["r2"], "ids_2": kw["ids_2"]})
     rep = fq_eval.evaluate_checkpoint(
         orig_dir, quant_p, [str(custom_txt)], device="cpu", quiet=True,
-        teacher_noise=False,
     )
     assert len(seen_passes) == 2, f"Expected both short and >4K passes to execute, got {seen_passes}"
     assert seen_passes[0] == ("standard_4k", (2, 2000))

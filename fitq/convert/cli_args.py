@@ -656,7 +656,7 @@ def role_choices(a, choice, st=None) -> dict:
 
 # the storage names --mtp / --head / --table / --embedding take besides CODE[:EFFORT]
 END_NAMED = {"mtp": ("packed4", "asshipped", "omit"), "head": ("plain8", "plain6", "packed4", "int8row", "exact"),
-             "table": ("exact", "int8row", "int6row", "packed4row"), "embedding": ("int8row", "int6row", "exact")}
+             "table": ("exact", "int8row", "int6row"), "embedding": ("int8row", "int6row", "exact")}
 
 
 def ends_value(opt: str):
@@ -672,8 +672,8 @@ def ends_value(opt: str):
 
 
 def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
-    """--mtp / --head / --table / --embedding value -> one of END_NAMED[opt], or the CodeChoice of packed4 /
-    packed4row (the run's 4-bit code, codes.default_code(4)) or of CODE[:EFFORT]; an unknown name, code or effort: SystemExit."""
+    """--mtp / --head / --table / --embedding value -> one of END_NAMED[opt], or the CodeChoice of packed4
+    (the run's 4-bit code, codes.default_code(4)) or of CODE[:EFFORT]; an unknown name, code or effort: SystemExit."""
     from fitq.format import codes as _codes
     from fitq.format.codes import CodeChoice, default_code
     if value not in END_NAMED[opt]:
@@ -682,7 +682,7 @@ def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
             return CodeChoice(code, effort or None, None, kernel, snapshot=_codes.SNAPSHOT, starts=starts)
         except ValueError as e:
             raise SystemExit(f"--{opt} {value!r}: {e} (or one of {list(END_NAMED[opt])})") from None
-    if value in ("packed4", "packed4row"):
+    if value == "packed4":
         return CodeChoice(default_code(4), None, None, "auto" if opt == "table" else kernel,
                           snapshot=_codes.SNAPSHOT, starts=starts)
     return value

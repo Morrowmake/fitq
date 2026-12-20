@@ -71,7 +71,6 @@ class HealConfig:
     lr_min: float = 6e-5
     warmup_steps: int = 6
     weight_decay: float = 2e-2
-    loss_type: str = "fwd_kl"
     seq_len: int = 2048
     train_rows: int = 256
     val_rows: int = 42
@@ -79,7 +78,6 @@ class HealConfig:
     early_stop_patience: int = 0
     alpha_candidates: tuple[float, ...] = (1.0, 0.75, 0.5)
     seed: int = 123
-    exact_hilo: bool = False
     offload_q: bool | None = None
     micro_bs: int | None = None
     ckpt_every: int | None = None
@@ -264,7 +262,6 @@ def plan_vram_config(
         "n_checkpointed_layers": sum(1 for c in ckpt_mask if c),
         "n_uncheckpointed_layers": sum(1 for c in ckpt_mask if not c),
         "ckpt_mask": ckpt_mask,
-        "exact_hilo": bool(cfg.exact_hilo),
     }
 
 
@@ -291,7 +288,6 @@ class Fitq2SRowHealer:
         *,
         device: torch.device,
         offload_q: bool = False,
-        exact_hilo: bool = False,
         ckpt_mask: list[bool] | None = None,
         teacher_cache: dict[str, Any] | None = None,
         quiet: bool = False,
@@ -300,7 +296,6 @@ class Fitq2SRowHealer:
         self.device = device
         self.dtype = torch.bfloat16
         self.offload_q = bool(offload_q)
-        self.exact_hilo = bool(exact_hilo)
         if device.type == "cuda":
             torch.cuda.set_device(device)
             torch.cuda.reset_peak_memory_stats(device)
@@ -394,7 +389,6 @@ class Fitq2SRowHealer:
                                 bias=mod.bias,
                                 device=device,
                                 offload_q=self.offload_q,
-                                exact_hilo=self.exact_hilo,
                             )
                             _replace_submodule(layer, mod_path, rep)
                             self.dense_packed[tname] = rep
@@ -403,32 +397,20 @@ class Fitq2SRowHealer:
                             if u_in is not None and type(mod) is nn.Linear:
                                 w = _weight_in_rotated(hx, tname)
                                 w_hi = w.to(device=device, dtype=p.dtype)
-                                w_lo = (
-                                    (w.to(device=device, dtype=torch.float32) - w_hi.float()).to(torch.bfloat16)
-                                    if (self.exact_hilo and p.dtype == torch.bfloat16)
-                                    else None
-                                )
                                 p.data.copy_(w_hi)
-                                if w_lo is not None:
-                                    mod.register_buffer("_fitq_w_lo", w_lo, persistent=False)
                                 blk_sz = self.a8_block_size
-                                ex_hl = self.exact_hilo
 
-                                def _make_p8_fwd(u_obj: RHT, bsz: int | None, eh: bool):
-                                    dt_out = torch.float32 if eh else torch.bfloat16
-
+                                def _make_p8_fwd(u_obj: RHT, bsz: int | None):
                                     def _fwd(self_m, x_in: torch.Tensor) -> torch.Tensor:
-                                        a_sc = quantize_activation_a8_ste(x_in, u_obj, bsz, out_dtype=dt_out)
-                                        y = _Plain8MatmulSTEFn.apply(
-                                            a_sc, self_m.weight, getattr(self_m, "_fitq_w_lo", None), eh
-                                        )
+                                        a_sc = quantize_activation_a8_ste(x_in, u_obj, bsz, out_dtype=torch.bfloat16)
+                                        y = _Plain8MatmulSTEFn.apply(a_sc, self_m.weight)
                                         if self_m.bias is not None:
                                             y = y + self_m.bias.float()
                                         return y.to(x_in.dtype)
 
                                     return _fwd
 
-                                mod.forward = types.MethodType(_make_p8_fwd(u_in, blk_sz, ex_hl), mod)
+                                mod.forward = types.MethodType(_make_p8_fwd(u_in, blk_sz), mod)
                             else:
                                 w = hx.weight(tname)
                                 p.data.copy_(w.to(device=device, dtype=p.dtype))
@@ -445,7 +427,6 @@ class Fitq2SRowHealer:
                             a8_block_size=self.a8_block_size,
                             device=device,
                             offload_q=self.offload_q,
-                            exact_hilo=self.exact_hilo,
                         )
                         _replace_submodule(layer, ex_path, rep_ex)
                         self.expert_mods.append(rep_ex)
@@ -490,34 +471,17 @@ class Fitq2SRowHealer:
                     # Decode large lm_head on CPU to avoid a multi-GiB FP32/FP64 unrotate spike on 24 GB GPUs.
                     with HxFile(quant_path, device="cpu") as hx_head:
                         if self.head_u is not None:
-                            q_fp32 = _weight_in_rotated(hx_head, head_tn).to(dtype=torch.float32)
-                            q_hi_cpu = q_fp32.to(torch.bfloat16).contiguous()
-                            q_lo_cpu = (
-                                (q_fp32 - q_hi_cpu.float()).to(torch.bfloat16).contiguous()
-                                if self.exact_hilo
-                                else None
-                            )
-                            del q_fp32
+                            q_hi_cpu = _weight_in_rotated(hx_head, head_tn).to(dtype=torch.bfloat16).contiguous()
                             self.q_head_hi = q_hi_cpu.to(device=device, non_blocking=False)
-                            self.q_head_lo = q_lo_cpu.to(device=device, non_blocking=False) if q_lo_cpu is not None else None
-                            del q_hi_cpu, q_lo_cpu
+                            del q_hi_cpu
                         else:
                             self.q_head_hi = (
                                 hx_head.weight(head_tn).to(dtype=self.dtype).contiguous().to(device=device)
                             )
-                            self.q_head_lo = None
                 elif self.head_u is not None:
-                    q_fp32 = _weight_in_rotated(hx, head_tn).to(device=device, dtype=torch.float32)
-                    self.q_head_hi = q_fp32.to(torch.bfloat16).contiguous()
-                    self.q_head_lo = (
-                        (q_fp32 - self.q_head_hi.float()).to(torch.bfloat16).contiguous()
-                        if self.exact_hilo
-                        else None
-                    )
-                    del q_fp32
+                    self.q_head_hi = _weight_in_rotated(hx, head_tn).to(device=device, dtype=torch.bfloat16).contiguous()
                 else:
                     self.q_head_hi = hx.weight(head_tn).to(device=device, dtype=self.dtype).contiguous()
-                    self.q_head_lo = None
         finally:
             read_pool.shutdown(wait=True)
             self.arch.read_pool = None
@@ -538,7 +502,7 @@ class Fitq2SRowHealer:
             n_ckpt = sum(1 for c in self.ckpt_mask if c)
             print(
                 f"[Healer Ready] {orig_dir.name} (v{self.container_version}, a8_blk={self.a8_block_size}, "
-                f"offload_q={self.offload_q}, exact_hilo={self.exact_hilo}, ckpt={n_ckpt}/{self.n_layers}L): "
+                f"offload_q={self.offload_q}, ckpt={n_ckpt}/{self.n_layers}L): "
                 f"dense={len(self.dense_packed)} moe_L={len(self.expert_mods)} s_row={self.n_srow_params:,} | "
                 f"load={self.load_elapsed_s:.1f}s vram={vram_now:.2f} GiB",
                 flush=True,
@@ -738,7 +702,6 @@ class Fitq2SRowHealer:
         hc_all = torch.empty(n_tot, dtype=torch.float32)
 
         oh_dev = self.orig_head.to(self.device, non_blocking=True) if self.orig_head.device != self.device else self.orig_head
-        head_dt = torch.float32 if self.exact_hilo else torch.bfloat16
         try:
             for c0 in range(0, n_tot, logit_chunk):
                 c1 = min(n_tot, c0 + logit_chunk)
@@ -746,13 +709,8 @@ class Fitq2SRowHealer:
                 qa = q_act[c0:c1].to(self.device, self.dtype)
                 ol = self.arch.logits(ra, oh_dev).float()
                 if self.head_u is not None:
-                    a_sc = quantize_activation_a8_ste(qa, self.head_u, self.a8_block_size, out_dtype=head_dt)
-                    if self.exact_hilo and self.q_head_lo is not None and a_sc.is_cuda:
-                        a2 = a_sc.float()
-                        a_hi = a2.to(torch.bfloat16)
-                        a_lo = (a2 - a_hi.float()).to(torch.bfloat16)
-                        ql = mm_f32(a_hi, self.q_head_hi.T) + mm_f32(a_lo, self.q_head_hi.T) + mm_f32(a_hi, self.q_head_lo.T)
-                    elif a_sc.is_cuda and self.q_head_hi.dtype == torch.bfloat16:
+                    a_sc = quantize_activation_a8_ste(qa, self.head_u, self.a8_block_size, out_dtype=torch.bfloat16)
+                    if a_sc.is_cuda and self.q_head_hi.dtype == torch.bfloat16:
                         ql = F.linear(a_sc.to(torch.bfloat16), self.q_head_hi).float()
                     else:
                         ql = F.linear(a_sc.float(), self.q_head_hi.float())
@@ -803,7 +761,6 @@ class Fitq2SRowHealer:
         train_cache: dict[str, Any],
         *,
         total_step_tokens: int,
-        loss_type: str = "fwd_kl",
         sign: float = 1.0,
         logit_chunk: int = 512,
     ) -> tuple[float, float, int]:
@@ -845,14 +802,11 @@ class Fitq2SRowHealer:
             arch=self.arch,
             orig_head=self.orig_head,
             q_head_hi=self.q_head_hi,
-            q_head_lo=self.q_head_lo,
             head_u=self.head_u,
             a8_block_size=self.a8_block_size,
             total_step_tokens=total_step_tokens,
-            loss_type=loss_type,
             sign=sign,
             logit_chunk=logit_chunk,
-            exact_hilo=self.exact_hilo,
         )
         act.backward(act_grad)
         return fwd_sum, rev_sum, n_tok
@@ -969,7 +923,6 @@ def run_controls_abc(
             b_rows,
             train_cache,
             total_step_tokens=int(sm[b_rows].sum().item()),
-            loss_type="fwd_kl",
             sign=-1.0,
             logit_chunk=logit_chunk,
         )
@@ -1088,7 +1041,6 @@ def train_srow_healing(
                 mb_rows,
                 train_cache,
                 total_step_tokens=step_toks,
-                loss_type=cfg.loss_type,
                 sign=1.0,
                 logit_chunk=logit_chunk,
             )
@@ -1324,7 +1276,7 @@ def heal_checkpoint(
         f"[fitq heal] VRAM plan: free={vplan['free_vram_gib']:.1f}/{vplan['total_vram_gib']:.1f} GiB "
         f"q={vplan['q_bytes_gib']:.1f} GiB -> offload_q={vplan['offload_q']}, micro_bs={vplan['micro_bs']}, "
         f"ckpt={vplan['n_checkpointed_layers']}/{vplan['n_layers']}L, eval_bs={vplan['eval_bs']}, "
-        f"logit_chunk={vplan['logit_chunk']}, exact_hilo={vplan['exact_hilo']}",
+        f"logit_chunk={vplan['logit_chunk']}",
         flush=True,
     )
 
@@ -1333,7 +1285,6 @@ def heal_checkpoint(
         quant_p,
         device=dev,
         offload_q=vplan["offload_q"],
-        exact_hilo=eff_cfg.exact_hilo,
         ckpt_mask=vplan["ckpt_mask"],
         teacher_cache=tcache,
     )

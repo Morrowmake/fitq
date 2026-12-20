@@ -6,7 +6,7 @@ Partitions each evaluation pass along batch-size-aligned contiguous row boundari
 worker executes identical GEMM batch shapes and sequence lengths to a single-GPU run, saves
 only masked active-token metric vectors per shard (compact ``.npz``), and reconstructs the
 exact global 2D metric arrays for bit-exact quantiles, domain/sub-domain/position breakdowns,
-per-row summaries, and Teacher BF16 noise floor.
+and per-row summaries.
 """
 from __future__ import annotations
 
@@ -50,17 +50,6 @@ SCORED_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
     ("nll_o", np.float64),
     ("nll_q", np.float64),
     ("top1_prob", np.float32),
-)
-
-TN_ARRAY_SPECS: tuple[tuple[str, Any], ...] = (
-    ("kl", np.float64),
-    ("rev_kl", np.float64),
-    ("top1", np.bool_),
-    ("top5", np.bool_),
-    ("hc_mask", np.bool_),
-    ("hc_flip", np.bool_),
-    ("nll_o", np.float64),
-    ("nll_q", np.float64),
 )
 
 _FLOAT_ARRAY_KEYS = frozenset({"kl", "rev_kl", "nll_o", "nll_q", "top1_prob"})
@@ -465,7 +454,6 @@ def compute_plan_signature(
             "total_rows": int(pass1_meta["total_rows"]),
             "seq_len": int(pass1_meta["seq_len"]),
             "eff_bs": int(pass1_meta["eff_bs"]),
-            "global_noise_idx": [int(x) for x in pass1_meta["global_noise_idx"]],
         },
         "pass2": (
             {
@@ -473,7 +461,6 @@ def compute_plan_signature(
                 "total_rows": int(pass2_meta["total_rows"]),
                 "seq_len": int(pass2_meta["seq_len"]),
                 "eff_bs": int(pass2_meta["eff_bs"]),
-                "global_noise_idx": [int(x) for x in pass2_meta["global_noise_idx"]],
             }
             if pass2_meta is not None
             else None
@@ -523,8 +510,6 @@ def pack_pass_result(
         "row_sub_domains": row_sub_domains,
         "row_sub_langs": row_sub_langs,
         "scored_tokens": 0,
-        "noise_orig_indices": [],
-        "noise_scored_tokens": 0,
     }
     arrays: dict[str, np.ndarray] = {}
     if status != "ok" or pass_res is None:
@@ -542,22 +527,6 @@ def pack_pass_result(
         arrays[f"{prefix}_{key}"] = np.asarray(scored[key][loc_r, loc_p], dtype=dt)
     if pass_res.get("flips") is not None:
         meta["flips"] = [{**rec, "row": int(rec["row"]) + int(r0)} for rec in pass_res["flips"]]
-
-    tn_scored = pass_res.get("tn_scored")
-    tn_mask_np = pass_res.get("tn_mask_np")
-    local_noise_idx = [int(i) for i in (pass_res.get("noise_idx") or ())]
-    if tn_scored is not None and tn_mask_np is not None and bool(np.asarray(tn_mask_np).any()):
-        tn_mask_b = np.asarray(tn_mask_np, dtype=np.bool_)
-        tn_loc_r, tn_loc_p = np.nonzero(tn_mask_b)
-        glob_noise_rows = [int(r0) + li for li in local_noise_idx]
-        tn_glob_r = np.asarray([glob_noise_rows[int(i)] for i in tn_loc_r.tolist()], dtype=np.int32)
-        tn_pos_i = tn_loc_p.astype(np.int32)
-        meta["noise_orig_indices"] = glob_noise_rows
-        meta["noise_scored_tokens"] = int(tn_glob_r.size)
-        arrays[f"{prefix}_tn_row_idx"] = tn_glob_r
-        arrays[f"{prefix}_tn_pos_idx"] = tn_pos_i
-        for key, dt in TN_ARRAY_SPECS:
-            arrays[f"{prefix}_tn_{key}"] = np.asarray(tn_scored[key][tn_loc_r, tn_loc_p], dtype=dt)
     return meta, arrays
 
 
@@ -696,33 +665,6 @@ def _reconstruct_pass_from_shards(
         key: np.zeros((total_rows, pred_len), dtype=dt) for key, dt in SCORED_ARRAY_SPECS
     }
 
-    # Collect teacher noise metadata first so global noise indices map cleanly in sorted order
-    all_noise_rows: list[int] = []
-    noise_seen: set[int] = set()
-    for s_idx, pm in enumerate(p_metas):
-        for g_r in pm.get("noise_orig_indices") or ():
-            g_ri = int(g_r)
-            if g_ri in noise_seen or g_ri < 0 or g_ri >= total_rows:
-                raise EvalError(f"Invalid or duplicate teacher noise row {g_ri} in shard {s_idx} {pass_key}")
-            noise_seen.add(g_ri)
-            all_noise_rows.append(g_ri)
-    noise_idx_sorted = sorted(all_noise_rows)
-    if expected_pass is not None and "global_noise_idx" in expected_pass:
-        want_noise = sorted(int(x) for x in expected_pass["global_noise_idx"])
-        # Note: rows with zero active scored tokens can produce empty tn_mask_np; guard against unexpected extras
-        if not set(noise_idx_sorted).issubset(set(want_noise)):
-            raise EvalError(
-                f"Eval shard {pass_key} reported unexpected teacher noise rows outside planned subset"
-            )
-    noise_row_pos = {g_r: pos for pos, g_r in enumerate(noise_idx_sorted)}
-    has_tn = len(noise_idx_sorted) > 0
-    tn_mask_np: np.ndarray | None = np.zeros((len(noise_idx_sorted), pred_len), dtype=np.bool_) if has_tn else None
-    tn_scored: dict[str, np.ndarray] | None = (
-        {key: np.zeros((len(noise_idx_sorted), pred_len), dtype=dt) for key, dt in TN_ARRAY_SPECS}
-        if has_tn
-        else None
-    )
-
     for s_idx, ((meta, arrs), pm) in enumerate(zip(shards, p_metas)):
         if str(pm["status"]) != "ok":
             continue
@@ -763,39 +705,6 @@ def _reconstruct_pass_from_shards(
             if n_tok > 0:
                 scored[key][r_vec, p_vec] = vec
 
-        n_tn_tok = int(pm.get("noise_scored_tokens", 0))
-        if n_tn_tok > 0:
-            assert tn_mask_np is not None and tn_scored is not None
-            trk, tpk = f"{prefix}_tn_row_idx", f"{prefix}_tn_pos_idx"
-            if trk not in arrs or tpk not in arrs:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} missing teacher noise coordinate arrays")
-            tr_vec = np.asarray(arrs[trk], dtype=np.int64).reshape(-1)
-            tp_vec = np.asarray(arrs[tpk], dtype=np.int64).reshape(-1)
-            if tr_vec.size != n_tn_tok or tp_vec.size != n_tn_tok:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} teacher noise coordinate length mismatch")
-            tn_owned = set(int(r) for r in pm.get("noise_orig_indices") or ())
-            if not set(tr_vec.tolist()).issubset(tn_owned):
-                raise EvalError(f"Eval shard {s_idx} {pass_key} teacher noise row outside assigned noise slice")
-            if int(tp_vec.min()) < 0 or int(tp_vec.max()) >= pred_len:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} teacher noise position out of range")
-            mapped_r = np.asarray([noise_row_pos[int(g)] for g in tr_vec.tolist()], dtype=np.int64)
-            if bool(tn_mask_np[mapped_r, tp_vec].any()):
-                raise EvalError(f"Eval shard {s_idx} {pass_key} overlapping teacher noise coordinates")
-            tn_flat = mapped_r * pred_len + tp_vec
-            if np.unique(tn_flat).size != tn_flat.size:
-                raise EvalError(f"Eval shard {s_idx} {pass_key} duplicate teacher noise coordinates")
-            tn_mask_np[mapped_r, tp_vec] = True
-            for key, dt in TN_ARRAY_SPECS:
-                akey = f"{prefix}_tn_{key}"
-                if akey not in arrs:
-                    raise EvalError(f"Eval shard {s_idx} {pass_key} missing teacher noise array {akey!r}")
-                vec = np.asarray(arrs[akey], dtype=dt).reshape(-1)
-                if vec.size != n_tn_tok:
-                    raise EvalError(f"Eval shard {s_idx} {pass_key} array {akey!r} length {vec.size} != {n_tn_tok}")
-                if key in _FLOAT_ARRAY_KEYS and not bool(np.isfinite(vec).all()):
-                    raise EvalError(f"Eval shard {s_idx} {pass_key} non-finite values in {akey!r}")
-                tn_scored[key][mapped_r, tp_vec] = vec
-
     if not bool(score_mask_np.any()):
         raise EvalError(f"Zero scored tokens evaluated after merging shards for {pass_key}")
 
@@ -822,9 +731,6 @@ def _reconstruct_pass_from_shards(
     out_pass: dict[str, Any] = {
         "scored": scored,
         "score_mask_np": score_mask_np,
-        "tn_scored": tn_scored,
-        "tn_mask_np": tn_mask_np,
-        "noise_idx": noise_idx_sorted,
         "eff_bs": eff_bs,
         "tensors_applied": tensors_applied,
         "a8_matrices": a8_matrices,
@@ -1025,10 +931,6 @@ def run_sharded_eval(
     dtype: str,
     model_settings: str | Path | None,
     trust_remote_code: bool,
-    teacher_noise: bool,
-    teacher_noise_rows: int,
-    long_teacher_noise_rows: int,
-    select_noise_fn: Callable[[int, list[str] | None, int], list[int]],
     extract_row_lens_fn: Callable[[torch.Tensor, dict], list[int]],
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
@@ -1073,18 +975,6 @@ def run_sharded_eval(
     ranges_1 = compute_batch_aligned_ranges(n1, m_spawn, eff_bs_1, row_lens=row_lens_1)
     ranges_2 = compute_batch_aligned_ranges(n2, m_spawn, eff_bs_2, row_lens=row_lens_2) if (dual_pass and ids_2 is not None) else None
 
-    noise_idx_1: list[int] = []
-    if bool(teacher_noise) and dtype == "bf16" and n1 >= 2 and eff_bs_1 >= 2 and int(teacher_noise_rows) > 0:
-        noise_idx_1 = select_noise_fn(n1, text_info_1.get("row_categories"), int(teacher_noise_rows))
-
-    noise_idx_2: list[int] = []
-    p2_tn_rows = min(int(teacher_noise_rows), int(long_teacher_noise_rows)) if int(teacher_noise_rows) > 0 else 0
-    if dual_pass and ids_2 is not None and text_info_2 is not None and bool(teacher_noise) and dtype == "bf16" and n2 >= 2 and eff_bs_2 >= 2 and p2_tn_rows > 0:
-        tn_groups_2 = text_info_2.get("row_sub_domains")
-        if not isinstance(tn_groups_2, list) or len(tn_groups_2) < n2 or not any(tn_groups_2):
-            tn_groups_2 = text_info_2.get("row_categories")
-        noise_idx_2 = select_noise_fn(n2, tn_groups_2, p2_tn_rows)
-
     pass1_plan: dict[str, Any] = {
         "pass_name": "standard_4k" if dual_pass else None,
         "total_rows": n1,
@@ -1099,7 +989,6 @@ def run_sharded_eval(
         "row_categories": text_info_1.get("row_categories"),
         "row_sub_domains": text_info_1.get("row_sub_domains"),
         "row_sub_langs": text_info_1.get("row_sub_langs"),
-        "global_noise_idx": noise_idx_1,
         "score_tokens_mode": str(text_info_1["score_tokens_mode"]),
         "unpacked_single_doc": bool(text_info_1.get("unpacked_single_doc", False)),
     }
@@ -1119,7 +1008,6 @@ def run_sharded_eval(
             "row_categories": text_info_2.get("row_categories"),
             "row_sub_domains": text_info_2.get("row_sub_domains"),
             "row_sub_langs": text_info_2.get("row_sub_langs"),
-            "global_noise_idx": noise_idx_2,
             "score_tokens_mode": str(text_info_2["score_tokens_mode"]),
             "unpacked_single_doc": bool(text_info_2.get("unpacked_single_doc", False)),
         }
@@ -1334,7 +1222,6 @@ def run_eval_shard_worker(
             "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
             "row_lengths": row_lens_s,
         }
-        loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
         base_pname = p_plan.get("pass_name")
         pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
         try:
@@ -1360,14 +1247,11 @@ def run_eval_shard_worker(
                 dev=dev,
                 dt=dt,
                 dtype=dtype,
-                teacher_noise=bool(loc_noise),
-                teacher_noise_rows=len(loc_noise),
                 pass_name=pname_tag,
                 orig_name=orig_dir.name,
                 quant_name=quant_path.name,
                 dev_str=dev_str,
                 quiet=quiet,
-                noise_idx_override=loc_noise,
                 **pass_extra,
             )
             return res, "ok", r0, r1
@@ -1407,7 +1291,6 @@ def run_eval_shard_worker(
                     "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
                     "row_lengths": row_lens_s,
                 }
-                loc_noise = [int(g) - r0 for g in p_plan["global_noise_idx"] if r0 <= int(g) < r1]
                 base_pname = p_plan.get("pass_name")
                 pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
                 return {
@@ -1415,10 +1298,7 @@ def run_eval_shard_worker(
                     "score_mask": mask_s,
                     "text_info": ti_s,
                     "batch_size": int(p_plan["eff_bs"]),
-                    "teacher_noise": bool(loc_noise),
-                    "teacher_noise_rows": len(loc_noise),
                     "pass_name": pname_tag,
-                    "noise_idx_override": loc_noise,
                     "allow_oom": allow_oom,
                 }
 

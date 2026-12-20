@@ -297,7 +297,6 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
         device="cpu",
         dtype="fp32",
         batch_size=1,
-        teacher_noise=False,
         quiet=True,
     )
     assert res["metrics"]["kl_mean"] < 1e-6

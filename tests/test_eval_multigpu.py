@@ -210,8 +210,7 @@ def test_eval_shards_sim_tp_a8_block_red_and_sigterm_cleanup(tmp_path: Path):
         "                 'row_lengths': [8, 8, 8, 8]},\n"
         "    ids_2=None, score_mask_2=None, text_info_2=None, dual_pass=False, batch_size=2,\n"
         "    logit_chunk=64, activation='a8', dtype='fp32', model_settings=None, trust_remote_code=False,\n"
-        "    teacher_noise=False, teacher_noise_rows=0, long_teacher_noise_rows=0,\n"
-        "    select_noise_fn=lambda n, g, m: [], extract_row_lens_fn=lambda x, ti: [8]*4,\n"
+        "    extract_row_lens_fn=lambda x, ti: [8]*4,\n"
         "    quiet=True, shard_tmp_dir=Path(sys.argv[1]),\n"
         "    worker_device_env_fn=lambda gid: ('cpu', {'CUDA_VISIBLE_DEVICES': ''}),\n"
         "    query_free_vram_fn=lambda gids: 0,\n"
@@ -424,7 +423,6 @@ def test_eval_multigpu_cuda_fitq2_exact_parity_and_planted_fault(tmp_path: Path)
         "--seq-len", "512",
         "--activation", "a8",
         "--dtype", "bf16",
-        "--teacher-noise-rows", "4",
         "--json",
     ]
 
