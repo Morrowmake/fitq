@@ -663,3 +663,42 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     assert "--shard" in s_mg["multi_gpu"]["shards"][0]["argv"]
     assert "--merge" in s_mg["multi_gpu"]["merge_argv"]
 
+
+def test_aggregate_linear_macro_kl_outlier_winsorization():
+    """Per-domain median outlier cap stops 1-3 extreme coherent-sum rows from hijacking a layer
+    while leaving clean normal distributions and sparse units intact."""
+    # 1. Clean domain (16 rows, max/median = 4x < 10x cap) -> 0 clipped, exact uncapped parity
+    toks_clean = np.full(16, 100.0, dtype=np.float64)
+    kl_clean = np.linspace(0.0005, 0.0020, 16, dtype=np.float64)
+    vals_clean = np.sqrt(2.0 * kl_clean * toks_clean)[None, :]
+    doms_clean = ["chat"] * 16
+    agg_clean = fisher_sens.aggregate_linear_macro_kl(vals_clean, toks_clean, doms_clean)
+    agg_clean_raw = fisher_sens.aggregate_linear_macro_kl(
+        vals_clean, toks_clean, doms_clean, row_outlier_median_cap=None,
+    )
+    assert agg_clean["n_clipped_rows"] == 0
+    assert agg_clean["macro_kl"] == pytest.approx(agg_clean_raw["macro_kl"], rel=1e-12)
+
+    # 2. Planted 1000x rogue row (15 normal rows @ 0.001, 1 rogue row @ 1.0)
+    kl_rogue = np.full(16, 0.001, dtype=np.float64)
+    kl_rogue[7] = 1.0  # 1000x median
+    vals_rogue = np.sqrt(2.0 * kl_rogue * toks_clean)[None, :]
+    agg_cap = fisher_sens.aggregate_linear_macro_kl(vals_rogue, toks_clean, doms_clean)
+    agg_uncap = fisher_sens.aggregate_linear_macro_kl(
+        vals_rogue, toks_clean, doms_clean, row_outlier_median_cap=None,
+    )
+    assert agg_cap["n_clipped_rows"] == 1
+    assert agg_uncap["macro_kl"] > 0.06  # uncapped explodes ~63x
+    # Capped at 10x median (0.010): (15*0.001 + 0.010)/16 = 0.0015625
+    assert agg_cap["macro_kl"] == pytest.approx((15.0 * 0.001 + 0.010) / 16.0, rel=1e-9)
+    assert agg_cap["pooled_kl"] == pytest.approx(agg_cap["macro_kl"], rel=1e-9)
+
+    # 3. Sparse unit (>50% zero rows): falls back to non-zero median, never zeroes out valid rows
+    kl_sparse = np.array([0.0] * 10 + [0.002, 0.002, 0.002, 0.002, 0.002, 2.0], dtype=np.float64)
+    vals_sparse = np.sqrt(2.0 * kl_sparse * toks_clean)[None, :]
+    agg_sp = fisher_sens.aggregate_linear_macro_kl(vals_sparse, toks_clean, doms_clean)
+    assert agg_sp["n_clipped_rows"] == 1
+    # Non-zero median is 0.002 -> cap is 0.020 -> (5*0.002 + 0.020)/16 = 0.001875
+    assert agg_sp["macro_kl"] == pytest.approx((5.0 * 0.002 + 0.020) / 16.0, rel=1e-9)
+
+

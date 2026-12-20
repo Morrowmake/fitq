@@ -100,7 +100,7 @@ DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
 DEFAULT_THINKING_MIX = "0,0,50,50"
 DEFAULT_EXTERNAL_ANCHOR = 0.35
-_NO_THINK_DOMAINS = frozenset({"multilingual", "raw_anchor"})
+_NO_THINK_DOMAINS = frozenset({"multilingual", "prose", "raw_anchor"})
 _CANONICAL_INTERLEAVE_DOMAINS: tuple[str, ...] = tuple(
     dict.fromkeys((*CANONICAL_V4_DOMAINS, *CANONICAL_V5_DOMAINS, "tools", "math"))
 )

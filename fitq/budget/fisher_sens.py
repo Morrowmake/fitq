@@ -63,6 +63,8 @@ DEFAULT_ROWS = 128
 DEFAULT_MAX_TOKENS = 2048
 DEFAULT_EB_K0 = 64.0
 DEFAULT_EXPERT_BETA = 0.5
+DEFAULT_ROW_OUTLIER_MEDIAN_CAP = 10.0
+MIN_ROWS_FOR_OUTLIER_CAP = 4
 DEFAULT_WITHIN_LAYER_MODE = "direct_fisher"
 VALID_WITHIN_LAYER_MODES: tuple[str, ...] = ("direct_fisher", "route_energy")
 DEFAULT_EXPERT_ACCUM_MODE = "auto"
@@ -379,6 +381,7 @@ def aggregate_linear_macro_kl(
     *,
     already_squared: bool = False,
     domain_weights: dict[str, float] | None = None,
+    row_outlier_median_cap: float | None = DEFAULT_ROW_OUTLIER_MEDIAN_CAP,
 ) -> dict[str, Any]:
     """Per-workload Linear Macro-KL aggregation across calibration domains.
 
@@ -388,6 +391,13 @@ def aggregate_linear_macro_kl(
     tokens are excluded cleanly rather than dividing by zero. When ``domain_weights`` is
     provided, per-domain token-normalized scores are combined using those normalized target
     weights (otherwise equal ``1 / |active_domains|``).
+
+    When ``row_outlier_median_cap`` is positive and a domain has at least
+    ``MIN_ROWS_FOR_OUTLIER_CAP`` positive-token rows, each row's per-token squared score is
+    winsorized at ``row_outlier_median_cap * median`` within that domain (falling back to the
+    non-zero median for sparse units where more than half of rows are zero). This prevents
+    1–3 extreme coherent-sum outlier rows (e.g., 500x–2,500x spikes on mid-document chunks)
+    from hijacking whole-layer bit allocation while leaving normal distributions untouched.
     """
     arr = np.asarray(values_pr, dtype=np.float64)
     if arr.ndim != 2:
@@ -409,6 +419,10 @@ def aggregate_linear_macro_kl(
     for r, d in enumerate(row_domains):
         by_dom_idx[str(d)].append(r)
 
+    cap_mult = float(row_outlier_median_cap) if (row_outlier_median_cap is not None and row_outlier_median_cap > 0.0) else 0.0
+    sq_r_eff = sq_r.copy()
+    n_clipped_rows = 0
+
     per_domain: dict[str, float] = {}
     per_domain_signed: dict[str, float] = {}
     domain_tokens: dict[str, int] = {}
@@ -418,7 +432,21 @@ def aggregate_linear_macro_kl(
         d_toks = float(toks[idxs].sum())
         domain_tokens[dom] = int(round(d_toks))
         if d_toks > 0.0:
-            kl_d = float(sq_r[idxs].sum() / d_toks)
+            pos_idxs = [r for r in idxs if toks[r] > 0.0]
+            if cap_mult > 0.0 and len(pos_idxs) >= MIN_ROWS_FOR_OUTLIER_CAP:
+                pos_arr = np.asarray(pos_idxs, dtype=np.int64)
+                pt = sq_r[pos_arr] / toks[pos_arr]
+                med = float(np.median(pt))
+                if med <= 0.0:
+                    nz = pt[pt > 0.0]
+                    med = float(np.median(nz)) if len(nz) >= MIN_ROWS_FOR_OUTLIER_CAP else 0.0
+                if med > 0.0:
+                    cap = med * cap_mult
+                    clipped_mask = pt > cap
+                    if np.any(clipped_mask):
+                        n_clipped_rows += int(clipped_mask.sum())
+                        sq_r_eff[pos_arr] = np.minimum(pt, cap) * toks[pos_arr]
+            kl_d = float(sq_r_eff[idxs].sum() / d_toks)
             per_domain[dom] = kl_d
             per_domain_signed[dom] = float(signed_r[idxs].sum() / d_toks)
             active_doms.append(dom)
@@ -434,7 +462,7 @@ def aggregate_linear_macro_kl(
     else:
         macro_kl = 0.0
     tot_toks = float(toks.sum())
-    pooled_kl = float(sq_r.sum() / tot_toks) if tot_toks > 0.0 else 0.0
+    pooled_kl = float(sq_r_eff.sum() / tot_toks) if tot_toks > 0.0 else 0.0
     return {
         "macro_kl": macro_kl,
         "pooled_kl": pooled_kl,
@@ -444,6 +472,7 @@ def aggregate_linear_macro_kl(
         "total_scored_tokens": int(round(tot_toks)),
         "n_probes": n_p,
         "n_rows": n_r,
+        "n_clipped_rows": n_clipped_rows,
     }
 
 
@@ -912,6 +941,7 @@ def _finalize_fisher_document(
         "expert_accum_mode": expert_accum_mode,
         "eb_k0": float(eb_k0),
         "aggregation": "linear_macro_kl",
+        "row_outlier_median_cap": float(DEFAULT_ROW_OUTLIER_MEDIAN_CAP),
         "n_layers": int(n_layers),
         "n_experts": int(n_experts),
         "domains": list(domains),

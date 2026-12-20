@@ -78,6 +78,7 @@ CANONICAL_V4_SUB_DOMAINS: dict[str, tuple[str, ...]] = {
 LEGACY_DOMAIN_ALIASES: dict[str, str] = {
     "tools": "agentic",
     "math": "stem",
+    "raw_anchor": "prose",
 }
 
 DEFAULT_V3_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
@@ -114,7 +115,7 @@ CANONICAL_V5_CORE_DOMAINS: tuple[str, ...] = (
     "chat",
     "stem",
     "structured",
-    "raw_anchor",
+    "prose",
 )
 
 CANONICAL_V5_CHAT_DOMAINS: tuple[str, ...] = (
@@ -123,11 +124,33 @@ CANONICAL_V5_CHAT_DOMAINS: tuple[str, ...] = (
     "chat",
     "stem",
     "structured",
-    "multilingual",
 )
 
-CANONICAL_V5_DOMAINS: tuple[str, ...] = (
-    *CANONICAL_V5_CORE_DOMAINS,
+CANONICAL_V5_DOMAINS: tuple[str, ...] = CANONICAL_V5_CORE_DOMAINS
+
+_LEGACY_V5_7D_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
+    "raw_anchor",
+    "multilingual",
+)
+_LEGACY_V5_6D_RAW_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
+    "raw_anchor",
+)
+_LEGACY_V5_6D_CHAT_MULTI_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
     "multilingual",
 )
 
@@ -221,6 +244,9 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
     v5_plus_long = v5_keys | {"long_context"}
     v5_core_keys = set(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     v5_chat_keys = set(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
+    leg_v5_7d = set(_LEGACY_V5_7D_DOMAINS)
+    leg_v5_6d_raw = set(_LEGACY_V5_6D_RAW_DOMAINS)
+    leg_v5_6d_cm = set(_LEGACY_V5_6D_CHAT_MULTI_DOMAINS)
     v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     if exact:
@@ -232,6 +258,12 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
             return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
         if cats == v5_chat_keys:
             return dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
+        if cats == leg_v5_7d:
+            return {d: 1.0 / float(len(leg_v5_7d)) for d in sorted(leg_v5_7d)}
+        if cats == leg_v5_6d_raw:
+            return {d: 1.0 / float(len(leg_v5_6d_raw)) for d in sorted(leg_v5_6d_raw)}
+        if cats == leg_v5_6d_cm:
+            return {d: 1.0 / float(len(leg_v5_6d_cm)) for d in sorted(leg_v5_6d_cm)}
         if cats == v4_keys:
             return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
         if cats == v3_keys:
@@ -241,10 +273,16 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
         return {d: 1.0 / float(len(v5_plus_long)) for d in sorted(v5_plus_long)}
     if v5_keys.issubset(cats):
         return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
+    if leg_v5_7d.issubset(cats):
+        return {d: 1.0 / float(len(leg_v5_7d)) for d in sorted(leg_v5_7d)}
+    if leg_v5_6d_raw.issubset(cats):
+        return {d: 1.0 / float(len(leg_v5_6d_raw)) for d in sorted(leg_v5_6d_raw)}
     if v5_core_keys.issubset(cats):
         return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     if v4_keys.issubset(cats):
         return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+    if leg_v5_6d_cm.issubset(cats):
+        return {d: 1.0 / float(len(leg_v5_6d_cm)) for d in sorted(leg_v5_6d_cm)}
     if v5_chat_keys.issubset(cats):
         return dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
     if v3_keys.issubset(cats):

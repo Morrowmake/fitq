@@ -84,7 +84,7 @@ def test_schema_refuses_malformed_canonical_weights_and_extracts_language():
     assert got == DEFAULT_V5_CALIB_DOMAIN_WEIGHTS
 
     # Planted fault: canonical corpus missing one required domain -> REFUSED loudly!
-    broken_v5 = {k: ["doc"] for k in DEFAULT_V5_CALIB_DOMAIN_WEIGHTS if k != "raw_anchor"}
+    broken_v5 = {k: ["doc"] for k in DEFAULT_V5_CALIB_DOMAIN_WEIGHTS if k != "agentic"}
     with pytest.raises(ValueError, match="unrecognized multi-domain"):
         validate_or_resolve_calib_domain_weights(broken_v5, None)
 

@@ -645,8 +645,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if used_default_text:
         if used_bundled_default:
             print(
-                "[fitq quantize] no --calib supplied; using bundled 7-domain default calibration corpus "
-                "(agentic/code/chat/multilingual/raw_anchor/stem/structured; pass --calib for custom data)",
+                "[fitq quantize] no --calib supplied; using bundled 6-domain default calibration corpus "
+                "(agentic/code/chat/prose/stem/structured; pass --calib for custom data)",
                 file=sys.stderr,
                 flush=True,
             )

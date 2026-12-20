@@ -54,9 +54,10 @@ PROBE_SPECS_20: dict[str, tuple[float, float]] = {
     "fq6_eq": (66.0, 3.87),    # realized Gaussian rel_mse ~ 0.00030 (matches fq6   = 0.00030)
 }
 
-# Calibrated LDLQ + FP32 row-scale refit scaling for lm_head stand-in probes (0 extra runtime):
-# un-LDLQ rotated RTN overpredicts real FITQ 2.0 fq6-vs-plain8 lm_head delta KL by ~2x.
-HEAD_STANDIN_CALIB_20 = 0.5
+# lm_head uses the same 1.0x rotated-stand-in scale as trunk projections (measured on Qwen4-35B-A3B
+# 3.5 bpw: the old 0.5x factor starved lm_head to fq5, whereas fq5->BF16 saved -1.11% KL (p=2.7e-15)
+# and fq5->fq6 (~-0.83% KL for +63 MB) beats spending those bytes on experts).
+HEAD_STANDIN_CALIB_20 = 1.0
 HEAD_ALLOWED_20: tuple[str, ...] = HEAD_SENSITIVITY_ALLOWED
 
 _WIDTH_SORT_ORDER: dict[str, float] = {
