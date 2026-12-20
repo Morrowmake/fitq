@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 import torch
 
-from fitq.budget import auto_sensitivity
+from fitq.budget import probe_math
 from fitq.eval_text import _load_eval_tokens
 from fitq.text import ingest, self_calib as sc
 from fitq.text.kl_mask import (
@@ -194,21 +194,7 @@ def test_empty_chat_row_never_falls_back_to_all_tokens(tmp_path: Path, monkeypat
     assert inferred is not None
     assert int(inferred[0].sum().item()) == 0
     assert int(inferred[1].sum().item()) > 0
-
-    # 4. auto_sensitivity._stream_kl_batched + _row_scored_token_counts: empty row contributes exact 0.0 KL
-    torch.manual_seed(0)
-    W = torch.randn(16, 8)
-    h_ref = torch.randn(2, 12, 8)
-    h_pert = h_ref.clone()
-    h_pert[1] += 100.0  # massive perturbation on empty row 1
-    class _MinArch:
-        def logits(self, h, w):
-            return h @ w.T
-    kls = auto_sensitivity._stream_kl_batched(
-        _MinArch(), h_ref, W, [h_pert], torch.device("cpu"), torch.float32, mode="hidden", kl_mask=km,
-    )[0]
-    assert kls[1] == 0.0
-    assert auto_sensitivity._row_scored_token_counts(2, 12, kl_mask=km) == [4, 0]
+    assert probe_math._row_scored_token_counts(2, 12, kl_mask=km) == [4, 0]
 
     # 5. eval_text._load_eval_tokens: both prompt-only and unmatched chat docs produce all-False mask (0 scored tokens)
     ev_p = tmp_path / "empty_eval.jsonl"
@@ -263,26 +249,6 @@ def test_first_emitted_decision_edge_is_scored_and_prior_prompt_is_not():
     sc_h = kl_mask_to_hout_scale(km_t)
     assert float(sc_h[0, p - 1].item()) == 1.0
     assert float(sc_h[0, : p - 1].abs().sum().item()) == 0.0
-
-    # Sensitivity KL reacts to perturbation at t = p - 1 and is exact 0.0 for perturbation at t < p - 1
-    torch.manual_seed(3)
-    S = len(full_ids)
-    W = torch.randn(24, 8)
-    h_ref = torch.randn(1, S, 8)
-    h_before = h_ref.clone()
-    h_before[0, : p - 1] += 50.0
-    h_edge = h_ref.clone()
-    h_edge[0, p - 1] += 2.0
-
-    class _MinArch:
-        def logits(self, h, w):
-            return h @ w.T
-
-    kl_before, kl_edge = auto_sensitivity._stream_kl_batched(
-        _MinArch(), h_ref, W, [h_before, h_edge], torch.device("cpu"), torch.float32, mode="hidden", kl_mask=km_t,
-    )
-    assert kl_before[0] == 0.0
-    assert kl_edge[0] > 0.0
 
 
 def test_raw_text_64_token_burn_in_default_and_zero_parity(tmp_path: Path):

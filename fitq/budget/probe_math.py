@@ -18,7 +18,7 @@ import warnings
 import torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
-from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER
+from fitq.budget.rules import WIDTH_MSE, WIDTH_ORDER, preset_role_ratio
 from fitq.budget.sens_io import (
     AutoSensitivityError,
     CLEAN_CACHE_FORMAT,
@@ -147,6 +147,8 @@ GAMMA_MAX = 1.35
 # un-LDLQ rotated RTN overpredicts real FITQ 2.0 fq6-vs-plain8 lm_head delta KL by ~2x; frozen 1.0 stays 1.0x.
 HEAD_STANDIN_CALIB_10 = 1.0
 HEAD_STANDIN_CALIB_20 = 0.5
+HEAD_T6_VS_PLAIN6_RATIO: float = preset_role_ratio("6", "head")
+HEAD_FQ6_VS_PLAIN6_RATIO: float = preset_role_ratio("6", "head", preset="codes_fitq20.json")
 
 
 HEAD_ALLOWED_20: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")

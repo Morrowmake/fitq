@@ -23,7 +23,6 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from fitq import quantize as quant_mod
-from fitq.budget import auto_sensitivity as sens
 from fitq.budget import probe_math
 from fitq.convert import capture, driver, layer as conv_layer, runner
 from fitq.format.hadamard import Rotations
@@ -116,55 +115,6 @@ def test_standin_expert_batch_auto_clamps_on_tight_vram(monkeypatch):
     assert seen_batches and max(seen_batches) == 2
 
 
-# ---------------------------------------------------------------------------------------------------- 2. q-cache reserve
-def test_qcache_reserve_gib_env_and_proportional_default(monkeypatch, tmp_path: Path):
-    """FITQ_SENS_VRAM_RESERVE_GIB overrides reserve with loud validation; unset uses proportional_vram_reserve_gib."""
-    monkeypatch.delenv("FITQ_SENS_VRAM_RESERVE_GIB", raising=False)
-    assert sens._qcache_reserve_gib() == 6.0
-    assert sens._qcache_reserve_gib(torch.device("cpu")) == 6.0
-
-    dev = torch.device("cuda:0")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    for total_gib, want in ((16, 2.4), (24, 3.6), (48, 6.0), (64, 6.0), (80, 6.0)):
-        monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None, t=total_gib: ((t - 2) * GIB, t * GIB))
-        assert sens._qcache_reserve_gib(dev) == pytest.approx(want, abs=1e-9)
-
-    for raw, want in (("13", 13.0), ("0", 0.0), ("4.5", 4.5)):
-        monkeypatch.setenv("FITQ_SENS_VRAM_RESERVE_GIB", raw)
-        assert sens._qcache_reserve_gib(dev) == pytest.approx(want, abs=1e-9)
-
-    for bad in ("nan", "inf", "-inf", "-0.1", "-5", "abc", ""):
-        monkeypatch.setenv("FITQ_SENS_VRAM_RESERVE_GIB", bad)
-        with pytest.raises(ValueError, match="finite, non-negative"):
-            sens._qcache_reserve_gib(dev)
-
-    # _TensorSpillStore honors explicit vram_reserve_gib when provided (e.g., from _qcache_reserve_gib)
-    monkeypatch.delenv("FITQ_SENS_VRAM_RESERVE_GIB", raising=False)
-    monkeypatch.setattr(torch.cuda, "memory_reserved", lambda _d=None: 0)
-    monkeypatch.setattr(torch.cuda, "memory_allocated", lambda _d=None: 0)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 16 * GIB))
-    monkeypatch.setattr(sens, "_same_device", lambda _a, _b: True)
-    monkeypatch.setattr(runner, "same_device", lambda _a, _b: True)
-
-    seen_reserves: list[float] = []
-    orig_budget = runner.vram_budget_bytes
-
-    def spy_budget(d: torch.device, reserve_gib: float = 6.0) -> int:
-        seen_reserves.append(float(reserve_gib))
-        return orig_budget(d, reserve_gib=reserve_gib)
-
-    monkeypatch.setattr(sens, "_vram_budget_bytes", spy_budget)
-    monkeypatch.setattr(runner, "vram_budget_bytes", spy_budget)
-    store = sens._TensorSpillStore(
-        tmp_path / "qcache", mem_cap_bytes=1 << 20, vram_dev=dev, vram_cap_bytes=1 << 30, vram_reserve_gib=13.0
-    )
-    store.put(1, torch.zeros(4, 4, dtype=torch.float32))
-    assert seen_reserves[-1] == pytest.approx(13.0, abs=1e-9)
-    # 10 GiB free < 13 GiB reserve -> must spill to CPU RAM, NOT store in VRAM
-    assert 1 not in store._vram and 1 in store._mem
-    store.clear()
-
-
 # ---------------------------------------------------------------------------------------------------- 3. --calib-bs CLI
 def _write_minimal_model_and_calib(tmp_path: Path) -> tuple[Path, Path]:
     mdir = tmp_path / "model"
@@ -227,7 +177,7 @@ def test_quantize_calib_bs_cli_cap_and_validation(tmp_path: Path, capsys, monkey
 
     def _plan(*extra: str) -> tuple[int, dict | None, str]:
         rc = quant_mod.main([
-            "--model", str(mdir), "--bits", "4", "--quality", "fast",
+            "--model", str(mdir), "--bits", "4", "--fast-conversion",
             "--text", str(cdir), "--out", str(tmp_path / "out"), "--dry-run", *extra,
         ])
         cap = capsys.readouterr()

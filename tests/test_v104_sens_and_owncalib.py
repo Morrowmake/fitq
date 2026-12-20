@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import torch
 
-from fitq.budget import auto_sensitivity, automap, probe_math
+from fitq.budget import automap, probe_math, sens_clean
 from fitq.budget.rules import WIDTH_BITS
 from fitq.convert.sources import _mask_sha256
 from fitq.text import self_calib as sc
@@ -102,7 +102,7 @@ def test_single_doc_active_token_scaling_and_rich_row_preference(tmp_path: Path)
         },
     }), encoding="utf-8")
 
-    sel_ids, sel_doms, chosen, _ex, _ed, _ei, sel_km, _src, sel_vm, _evm = auto_sensitivity._load_calib_tokens_stratified_plan(
+    sel_ids, sel_doms, chosen, _ex, _ed, _ei, sel_km, _src, sel_vm, _evm = sens_clean._load_calib_tokens_stratified_plan(
         sdoc_dir, max_rows=32, max_tokens=1024, route_rows=120, return_kl_mask=True, return_valid_mask=True,
     )
     # Scaled up from 32 to ~58 rows (<= 64 cap) to match 32*1024 active tokens
@@ -135,7 +135,7 @@ def test_single_doc_active_token_scaling_and_rich_row_preference(tmp_path: Path)
             "kl_mask.pt": {"rows": N, "seq_len": S, "mask_sha256": _mask_sha256(km)},
         },
     }), encoding="utf-8")
-    _pids, _pdoms, p_chosen, *_ = auto_sensitivity._load_calib_tokens_stratified_plan(
+    _pids, _pdoms, p_chosen, *_ = sens_clean._load_calib_tokens_stratified_plan(
         pack_dir, max_rows=32, max_tokens=1024, return_kl_mask=True, return_valid_mask=True,
     )
     assert len(p_chosen) == 32

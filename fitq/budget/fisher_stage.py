@@ -23,7 +23,7 @@ from fitq.budget.fisher_sens import (
     damp_expert_fisher_weights,
 )
 
-VALID_SENSITIVITY_METHODS: tuple[str, ...] = ("auto", "fisher", "hybrid", "legacy")
+VALID_SENSITIVITY_METHODS: tuple[str, ...] = ("auto", "fisher", "hybrid")
 LOOPED_HYBRID_METHOD: str = "looped_qbg_fisher_hybrid"
 DEFAULT_LOOPED_HYBRID_DEPTH_BETA: float = 0.8
 
@@ -93,29 +93,20 @@ def is_looped_architecture(
 def resolve_sensitivity_method(
     raw_method: str | None,
     *,
-    fitq_fmt: str = "2.0-dev",
     is_looped: bool = False,
     error_cls: type[Exception] = ValueError,
 ) -> str:
-    """Resolve ``--sensitivity-method`` (``auto`` | ``fisher`` | ``hybrid`` | ``legacy``).
+    """Resolve ``--sensitivity-method`` (``auto`` | ``fisher`` | ``hybrid``).
 
-    On FITQ ``2.0-dev`` with ``auto``:
+    With ``auto``:
       - Non-looped architectures use ``fisher`` (1-backward-pass Hutchinson-Fisher).
-      - Looped architectures automatically select ``hybrid`` (QBG-16 direct finite-step forward +
-        1-backward-pass Fisher, capturing multi-pass loop amplification in ~2-3 min on 4 GPUs);
-        explicit ``--sensitivity-method legacy`` or ``--sensitivity-method fisher`` still overrides.
+      - Looped architectures automatically select ``hybrid`` (finite-step + Fisher hybrid).
     """
     m = "auto" if raw_method is None else str(raw_method).strip().lower()
     if m not in VALID_SENSITIVITY_METHODS:
         raise error_cls(
             f"--sensitivity-method must be one of {VALID_SENSITIVITY_METHODS}, got {raw_method!r}"
         )
-    if fitq_fmt == "1.0":
-        if m in ("fisher", "hybrid"):
-            raise error_cls(
-                f"--sensitivity-method {m} requires --format 2.0-dev (frozen FITQ 1.0 uses legacy 2pt-fp32)"
-            )
-        return "legacy"
     if m == "auto":
         return "hybrid" if is_looped else "fisher"
     return m
@@ -452,11 +443,11 @@ def build_fisher_sensitivity_stages(
     plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")
     pm_bpw = (
         opts["bpw"]
-        if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None)
+        if (opts["bpw"] is not None or opts["target_gb"] is not None)
         else 4.0
     )
     plan_map_cfg = {
-        **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=eff_allow_lowbit),
+        **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir)),
         "model": str(model_dir),
         "out_map": str(plan_map_out),
         "out_result": str(work_dir / "plan_map_result.json"),
@@ -559,11 +550,11 @@ def build_looped_hybrid_sensitivity_stages(
     plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")
     pm_bpw = (
         opts["bpw"]
-        if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None)
+        if (opts["bpw"] is not None or opts["target_gb"] is not None)
         else 4.0
     )
     plan_map_cfg = {
-        **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=eff_allow_lowbit),
+        **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir)),
         "model": str(model_dir),
         "out_map": str(plan_map_out),
         "out_result": str(work_dir / "plan_map_result.json"),
@@ -577,109 +568,5 @@ def build_looped_hybrid_sensitivity_stages(
         "module": "fitq.budget.automap",
         "argv": ["--json-config", json.dumps(plan_map_cfg, sort_keys=True)],
         "config": plan_map_cfg,
-    }
-    return [sens_stage, pm_stage], str(plan_map_out)
-
-
-def build_legacy_sensitivity_stages(
-    *,
-    model_dir: Path,
-    effective_text_dir: Path,
-    work_dir: Path,
-    effective_width_map: str | None,
-    stage_device: str,
-    gpus: list[str],
-    quality: str = "standard",
-    opts: dict[str, Any],
-    offload_argv: list[str],
-    eff_probe_pair: str,
-    seed_explicit: bool,
-    seed_val: int,
-    fitq_fmt: str,
-    starts: int,
-    sens_max_tokens_arg: str,
-    stream_wave_size: str,
-    max_host_ram_bytes: int | None,
-    clean_shard: str,
-    per_expert_opt: bool | None,
-    eff_allow_lowbit: bool,
-    personal_sensitivity_dir: Path | str | None = None,
-) -> tuple[list[dict[str, Any]], str]:
-    """Build legacy 2pt-fp32 ``auto_sensitivity`` + ``plan_map`` stages (frozen FITQ 1.0 & opt-in legacy)."""
-    from fitq.budget.solver import build_automap_kwargs
-
-    sens_dir = work_dir / "sensitivity"
-
-    def _sens_cmd(out_p: Path, dev_s: str, extra: list[str] | None = None) -> list[str]:
-        cmd = [
-            "--model", str(model_dir), "--text", str(effective_text_dir), "--out", str(out_p),
-            "--device", dev_s, "--probe-pair", eff_probe_pair,
-        ]
-        if quality in ("standard", "balanced", "fast"):
-            cmd += ["--max-rows", "16"]
-        if seed_explicit:
-            cmd += ["--seed", str(seed_val)]
-        if fitq_fmt != "1.0":
-            cmd += ["--format", fitq_fmt]
-        if fitq_fmt == "2.0-dev" or starts != 1:
-            cmd += ["--starts", str(starts)]
-        if sens_max_tokens_arg != "1024":
-            cmd += ["--max-tokens", sens_max_tokens_arg]
-        if stream_wave_size != "auto":
-            cmd += ["--stream-wave-size", stream_wave_size]
-        if max_host_ram_bytes is not None:
-            cmd += ["--max-host-ram", str(max_host_ram_bytes)]
-        if opts.get("single_node"):
-            cmd.append("--single-node")
-        cmd += [*(extra or ()), "--route-rows", "auto"]
-        if opts.get("model_settings"):
-            cmd += ["--model-settings", str(opts["model_settings"])]
-        return cmd + list(offload_argv)
-
-    single_extra = (
-        ["--clean-shard", clean_shard, "--clean-cache", str(sens_dir / "clean_cache")]
-        if clean_shard not in ("auto", "off")
-        else None
-    )
-    sens_stage: dict[str, Any] = {
-        "name": "sensitivity",
-        "module": "fitq.budget.auto_sensitivity",
-        "argv": _sens_cmd(sens_dir, stage_device, single_extra),
-    }
-    if len(gpus) > 1:
-        n_g = len(gpus)
-        clean_cache_dir = sens_dir / "clean_cache"
-        shard_specs, shard_dirs = [], []
-        for idx_g, gid in enumerate(gpus):
-            sdir = sens_dir / f"shard_{idx_g}"
-            shard_dirs.append(str(sdir))
-            shard_specs.append({
-                "gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}",
-                "argv": _sens_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}", "--clean-cache", str(clean_cache_dir)]),
-            })
-        sens_stage["multi_gpu"] = {
-            "mode": "shard_merge", "gpus": list(gpus), "clean_cache_dir": str(clean_cache_dir),
-            **({"clean_shard": "off"} if clean_shard == "off" else {}),
-            "clean_argv": _sens_cmd(sens_dir, "cuda:0", ["--clean-cache", str(clean_cache_dir), "--clean-only"]),
-            "shards": shard_specs, "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
-        }
-
-    plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")
-    pm_bpw = (
-        opts["bpw"]
-        if (opts["bpw"] is not None or opts["target_gb"] is not None or opts["vram_gib"] is not None)
-        else 4.0
-    )
-    plan_map_cfg = {
-        **build_automap_kwargs(opts, bpw=pm_bpw, sensitivity_dir=str(sens_dir), allow_lowbit=eff_allow_lowbit),
-        "model": str(model_dir), "out_map": str(plan_map_out),
-        "out_result": str(work_dir / "plan_map_result.json"), "per_expert": per_expert_opt,
-        **({"fitq_format": fitq_fmt} if fitq_fmt != "1.0" else {}),
-        **({"personal_sensitivity_dir": str(personal_sensitivity_dir)} if personal_sensitivity_dir is not None else {}),
-    }
-    plan_map_cfg.pop("alloc", None)
-    pm_stage = {
-        "name": "plan_map", "module": "fitq.budget.automap",
-        "argv": ["--json-config", json.dumps(plan_map_cfg, sort_keys=True)], "config": plan_map_cfg,
     }
     return [sens_stage, pm_stage], str(plan_map_out)

@@ -263,13 +263,6 @@ def test_cli_personalize_help_and_strict_validation(tmp_path: Path):
     ]))
     assert p_m1["max_expert_codes_per_layer"] == 1
 
-    # Fail-fast: FITQ 1.0 refuses --personalize
-    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--personalize", str(pdata),
-            "--calib", str(cdir), "--device", "cpu", "--dry-run",
-        ]))
-
     # Fail-fast: nonexistent --personalize and fixed --bits conflict
     with pytest.raises(fq_quantize.QuantizeError, match="not found"):
         fq_quantize.build_plan(fq_quantize.parser().parse_args([
@@ -1010,19 +1003,6 @@ def test_personalize_unified_convex_moe_and_gamma0_parity(tmp_path: Path):
     assert late_hot and late_cold and float(np.mean(late_hot)) > float(np.mean(late_cold))
     assert early_gen_hot and early_gen_cold and float(np.mean(early_gen_hot)) > float(np.mean(early_gen_cold))
 
-    # 3. CLI plan_signature tracks --personal-layer-weight distinctly
-    cdir = _make_prebuilt_calib(tmp_path / "calib_xl")
-    pdata = tmp_path / "pers_xl.jsonl"
-    pdata.write_text('{"text": "coding session"}\n', encoding="utf-8")
-    p70 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(tmp_path / "out_p70"), "--bpw", "3.2", "--personalize", str(pdata),
-        "--personal-layer-weight", "0.7", "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    p95 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m), str(tmp_path / "out_p95"), "--bpw", "3.2", "--personalize", str(pdata),
-        "--personal-layer-weight", "0.95", "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    assert fq_quantize.plan_signature(p70) != fq_quantize.plan_signature(p95)
 
 
 def test_personalize_unified_convex_dense(tmp_path: Path):

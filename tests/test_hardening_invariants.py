@@ -30,7 +30,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from fitq import plan as plan_mod
-from fitq.budget import auto_sensitivity, automap, memory as mem, probe_math
+from fitq.budget import automap, memory as mem, probe_math
 from fitq.budget.rules import WIDTH_BITS, WIDTH_ORDER
 from fitq.convert import ckpt as fq_ckpt, hout, runner, settings as fq_settings
 from fitq.convert.arch import load_arch
@@ -302,71 +302,6 @@ def _make_header_arch_for_segment_plan(mdir: Path, st: fq_settings.ModelSettings
     return arch
 
 
-# ---------------------------------------------------------------------------------------------------- Group A: Zero-Leak
-def test_group_a_tensor_spill_store_zero_leak_pop_and_clear(tmp_path: Path):
-    """_TensorSpillStore pop() and clear() drop all RAM tensor refs and unlink all spilled .bin files."""
-    spill_dir = tmp_path / "spill_store"
-    # Each (16, 16) float32 tensor is 1024 bytes; cap at 2048 bytes -> 2 in RAM, 2 spilled to disk
-    store = auto_sensitivity._TensorSpillStore(spill_dir, mem_cap_bytes=2048, prefix="s")
-
-    t_in = [torch.randn(16, 16, dtype=torch.float32) + float(i) for i in range(4)]
-    for i, t in enumerate(t_in):
-        store.put(i, t)
-
-    assert set(store._mem.keys()) == {0, 1}
-    assert set(store._disk.keys()) == {2, 3}
-    assert store.disk_count == 2
-    assert store._mem_bytes == 2048
-
-    # Bit-exact round-trip from both RAM and spilled disk files before popping
-    for i, t in enumerate(t_in):
-        assert torch.equal(store.get_full(i), t)
-
-    ref_ram_0 = weakref.ref(store._mem[0])
-    ref_ram_1 = weakref.ref(store._mem[1])
-    disk_fp_2 = Path(store._disk[2][0])
-    disk_fp_3 = Path(store._disk[3][0])
-    assert disk_fp_2.is_file() and disk_fp_3.is_file()
-    del t_in
-
-    # pop() one RAM tensor and one disk tensor -> immediate release & unlink
-    store.pop(0)
-    store.pop(2)
-    gc.collect()
-    assert ref_ram_0() is None, "popped RAM tensor still alive after store.pop()"
-    assert store._mem_bytes == 1024
-    assert not disk_fp_2.exists(), "popped spilled .bin file still on disk"
-    assert store.disk_count == 1
-    assert ref_ram_1() is not None and disk_fp_3.is_file()
-
-    # clear() releases all remaining RAM tensors, unlinks all .bin files, and removes spill_dir
-    store.clear()
-    gc.collect()
-    assert ref_ram_1() is None, "RAM tensor survived store.clear()"
-    assert store._mem_bytes == 0 and store._vram_bytes == 0 and store.disk_count == 0
-    assert not disk_fp_3.exists(), "spilled .bin file survived store.clear()"
-    assert not spill_dir.exists(), "spill_dir survived store.clear()"
-    assert list(tmp_path.glob("*.bin")) == []
-
-
-def test_group_a_run_auto_sensitivity_cleans_all_temp_dirs(tmp_path: Path, monkeypatch):
-    """run_auto_sensitivity with forced disk spill leaves zero .sens_spill_* or .sens_hist_* dirs on disk."""
-    mdir = _make_real_llama_checkpoint(tmp_path / "tiny_2l", n_layers=2, D=32, I=64, V=64, seed=11)
-    cdir = _make_calib_dir(tmp_path / "calib", rows=2, seq_len=8, vocab=64)
-    out_dir = tmp_path / "sens_out"
-
-    # Force disk spill so .sens_spill_* is actively created during the run and must be cleaned up on exit
-    monkeypatch.setenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", "0")
-    res = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_dir, device="cpu", max_rows=2, max_tokens=8, seed=0, sensitivity_mode="2pt-fp32",
-    )
-    assert Path(res["path"]).is_file()
-    assert len(res["document"]["units"]) > 0
-
-    leftovers = list(out_dir.glob(".sens_spill_*")) + list(out_dir.glob(".sens_hist_*"))
-    assert leftovers == [], f"leftover auto_sensitivity temp dirs: {leftovers}"
-
-
 # ---------------------------------------------------------------------------------------------------- Group B: VRAM Matrix
 def test_group_b_all_profiles_and_extreme_shapes_vram_matrix(tmp_path: Path, monkeypatch):
     """All registered model profiles + extreme shapes respect VRAM budgets across 12/24/48/64/80 GiB."""
@@ -492,15 +427,6 @@ def test_group_b_all_profiles_and_extreme_shapes_vram_matrix(tmp_path: Path, mon
 
         # Real header-only plan.compute_plan check (no GPU needed)
         plan_opts = {
-            "vram_gib": None,
-            "cards": 1,
-            "context_tokens": 4096,
-            "context_explicit": False,
-            "users": 1,
-            "kv_dtype": "bf16",
-            "reserve_gib": 2.0,
-            "drafter": "none",
-            "include_vision_vram": False,
             "target_gb": None,
             "bpw": 4.0,
             "bits": None,
@@ -509,20 +435,14 @@ def test_group_b_all_profiles_and_extreme_shapes_vram_matrix(tmp_path: Path, mon
             "mtp": "keep",
             "embedding": "int8row",
             "tp_safe": 1,
-            "alloc": "fast",
             "sensitivity": None,
-            "sensitivity_mode": "2pt-fp32",
-            "probe_pair": "t2p5_t5",
-            "quality": "max",
-            "quality_explicit": True,
+            "fmt": "2.0-dev",
             "model_settings": str(profile_path) if profile_path is not None else None,
-            "allow_lowbit": False,
         }
         plan_doc = plan_mod.compute_plan(mdir, plan_opts)
         summary = plan_doc["summary"]
         assert math.isfinite(summary["disk_gb"]) and summary["disk_gb"] > 0.0
         assert math.isfinite(summary["predicted_bpw"]) and 2.0 <= summary["predicted_bpw"] <= 8.0
-        assert math.isfinite(summary["serving_vram"]["total_per_card_gib"])
         assert math.isfinite(summary["conversion_resources"]["estimated_gpu_vram_gib"])
 
     assert checked_cells == (len(profile_paths) + 4) * len(VRAM_MATRIX_GIB)
@@ -545,8 +465,8 @@ def test_group_b_proportional_vram_reserve_across_gpu_sizes(monkeypatch):
         total_bytes = int(total_gib * GIB)
         monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None, fb=free_bytes, tb=total_bytes: (fb, tb))
 
-        r_pref = auto_sensitivity._proportional_vram_reserve_gib(dev, max_gib=18.0, frac=0.35)
-        r_save = auto_sensitivity._proportional_vram_reserve_gib(dev, max_gib=8.0, frac=0.15)
+        r_pref = runner.proportional_vram_reserve_gib(dev, max_gib=18.0, frac=0.35)
+        r_save = runner.proportional_vram_reserve_gib(dev, max_gib=8.0, frac=0.15)
         reserves_prefetch[total_gib] = r_pref
         reserves_save[total_gib] = r_save
 
@@ -585,82 +505,6 @@ def test_group_c1_high_bitrate_tail_law_on_curve_from_2pt():
     assert curve["8"] <= 0.10 * curve["t5"], (
         f"high-bitrate tail too flat at plain8: curve['8']={curve['8']:.6f} > 0.10 * curve['t5']={0.10 * curve['t5']:.6f}"
     )
-
-
-def test_group_c2_deep_20layer_stack_no_phase_flip_collapse(tmp_path: Path):
-    """Deep 20-layer SwiGLU stack must neither collapse L0 gamma <= 0.35 nor inflate L0 KL(t5) > 5x over smooth KL."""
-    n_layers, D, I, V = 20, 32, 64, 64
-    mdir = _make_real_llama_checkpoint(
-        tmp_path / "deep_20l",
-        n_layers=n_layers,
-        D=D,
-        I=I,
-        V=V,
-        emb_std=2.0,
-        w_in_std=0.20,
-        w_out_std=0.12,
-        l0_out_mult=0.05,
-        head_std=0.30,
-        seed=2026,
-    )
-    cdir = _make_calib_dir(tmp_path / "calib_20l", rows=2, seq_len=8, vocab=V, seed=77)
-    out_dir = tmp_path / "sens_20l"
-
-    res = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_dir, device="cpu", max_rows=2, max_tokens=8, seed=0, sensitivity_mode="2pt-fp32",
-    )
-    doc = res["document"]
-
-    # Compute exact smooth KL(clean || q_t5) on L0 through the exact same 20-layer DecoderArch (no A8 hooks)
-    ids = torch.load(cdir / "tokens.pt", weights_only=True)
-    arch = load_arch(str(mdir), "cpu", torch.float32)
-    W_head = arch.head_weight().to(torch.float32)
-
-    def _run_stack(l0_override=None) -> torch.Tensor:
-        h = arch.embed(ids)
-        for l in range(n_layers):
-            mod = arch.build_layer(l)
-            if l == 0 and l0_override is not None:
-                l0_override(mod)
-            h = arch.run_layer(mod, l, h, ids)
-        return arch.logits(arch.final(h).to(torch.float32), W_head).float()
-
-    with torch.no_grad():
-        base_lp = F.log_softmax(_run_stack(), dim=-1)
-        base_p = base_lp.exp()
-        qmax, clip_sigma = probe_math.PROBE_SPECS["t5_eq"]
-        info = automap.inspect_model(mdir)
-        l0_units = [u for u in info["units"] if u.layer == 0]
-        assert len(l0_units) >= 4
-
-        bad_gamma: list[str] = []
-        bad_inflation: list[str] = []
-        for u in l0_units:
-            u_seed = auto_sensitivity._unit_seed(u.uid, 0)
-
-            def _ov(mod, u=u, u_seed=u_seed):
-                params = auto_sensitivity._match_unit_params(mod, 0, arch.layer_prefix(0), u, st=info["settings"])
-                for idx_p, p in enumerate(params):
-                    q_w, _, _, _ = probe_math._rotated_standin_detail(
-                        p.data.float(), seed=u_seed + idx_p * 17, rot_out=True, qmax=qmax, clip_sigma=clip_sigma,
-                    )
-                    p.data.copy_(q_w.to(p.dtype))
-
-            q_lp = F.log_softmax(_run_stack(_ov), dim=-1)
-            smooth_kl = float((base_p * (base_lp - q_lp)).sum(dim=-1).mean().item())
-            assert math.isfinite(smooth_kl) and smooth_kl > 0.0
-
-            got_gamma = float(doc["gamma_by_unit"][u.uid])
-            got_t5 = float(doc["units"][u.uid]["t5"])
-            if got_gamma <= 0.35:
-                bad_gamma.append(f"{u.uid}: gamma={got_gamma:.4f} <= 0.35")
-            if got_t5 > 5.0 * smooth_kl:
-                bad_inflation.append(
-                    f"{u.uid}: KL(t5)={got_t5:.3e} > 5x smooth_kl={smooth_kl:.3e} ({got_t5 / smooth_kl:.1f}x)"
-                )
-
-    assert not bad_gamma, f"L0 gamma collapsed on 20-layer stack: {bad_gamma}"
-    assert not bad_inflation, f"L0 KL(t5) inflated > 5x over smooth KL on 20-layer stack: {bad_inflation}"
 
 
 def test_group_c3_curve_strict_convexity_in_bits():
@@ -709,96 +553,14 @@ def test_group_c4_sunk_chaos_floor_exact_cancellation():
             )
 
 
-# ---------------------------------------------------------------------------------------------------- Group D: Shards & Spill
-def test_group_d_multishard_forced_disk_spill_bit_exact_parity(tmp_path: Path, monkeypatch):
-    """2-shard clean-cache + forced disk spill (RAM cap=0) matches single-shard sensitivity bit-exactly."""
-    mdir = _make_real_llama_checkpoint(tmp_path / "m4l", n_layers=4, D=32, I=64, V=64, seed=404)
-    cdir = _make_calib_dir(tmp_path / "calib_4l", rows=4, seq_len=8, vocab=64, seed=99)
-
-    out_single = tmp_path / "out_single"
-    out_s0 = tmp_path / "out_s0"
-    out_s1 = tmp_path / "out_s1"
-    out_merged = tmp_path / "out_merged"
-    clean_cache = tmp_path / "clean_cache"
-
-    # Run 1: single shard, normal RAM
-    monkeypatch.delenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", raising=False)
-    doc_single = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_single, device="cpu", max_rows=4, max_tokens=8, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-
-    # Run 2: 2 shards with shared --clean-cache and FORCED disk spill (RAM cap = 0)
-    monkeypatch.setenv("FITQ_SENS_STREAM_RAM_CAP_BYTES", "0")
-    auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, tmp_path / "out_clean", device="cpu", max_rows=4, max_tokens=8, seed=0,
-        clean_cache_dir=clean_cache, clean_only=True, sensitivity_mode="2pt-fp32",
-    )
-    assert (clean_cache / "clean_meta.json").is_file()
-
-    r0 = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_s0, device="cpu", max_rows=4, max_tokens=8, seed=0,
-        shard="0/2", clean_cache_dir=clean_cache, sensitivity_mode="2pt-fp32",
-    )
-    r1 = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, out_s1, device="cpu", max_rows=4, max_tokens=8, seed=0,
-        shard="1/2", clean_cache_dir=clean_cache, sensitivity_mode="2pt-fp32",
-    )
-    doc_merged = auto_sensitivity.merge_shards([r0["path"], r1["path"]], out_merged)["document"]
-
-    assert doc_merged["units"] == doc_single["units"], "multi-shard + disk-spill units diverged from single-shard"
-    assert doc_merged["gamma_by_unit"] == doc_single["gamma_by_unit"], "gamma_by_unit diverged"
-    assert doc_merged["layer_gains"] == doc_single["layer_gains"], "layer_gains diverged"
-
-    for d in (out_single, out_s0, out_s1, out_merged):
-        leftovers = list(d.glob(".sens_spill_*")) + list(d.glob(".sens_hist_*"))
-        assert leftovers == [], f"leftover temp dirs in {d}: {leftovers}"
-
-
-def test_group_d_merge_shards_planted_fault_controls(tmp_path: Path):
-    """Planted-fault RED controls: corrupting shard sensitivity_mode or seed must fail loudly in merge_shards."""
-    mdir = _make_real_llama_checkpoint(tmp_path / "m2l_fault", n_layers=2, D=32, I=64, V=64, seed=505)
-    cdir = _make_calib_dir(tmp_path / "calib_fault", rows=2, seq_len=8, vocab=64, seed=55)
-
-    r0 = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, tmp_path / "s0", device="cpu", max_rows=2, max_tokens=8, seed=0,
-        shard="0/2", sensitivity_mode="2pt-fp32",
-    )
-    r1 = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir, tmp_path / "s1", device="cpu", max_rows=2, max_tokens=8, seed=0,
-        shard="1/2", sensitivity_mode="2pt-fp32",
-    )
-    p0, p1 = Path(r0["path"]), Path(r1["path"])
-
-    # Baseline clean merge succeeds
-    clean_res = auto_sensitivity.merge_shards([p0, p1], tmp_path / "merged_ok")
-    assert len(clean_res["document"]["units"]) > 0
-
-    orig_s1 = json.loads(p1.read_text(encoding="utf-8"))
-
-    # Planted fault 1: mismatched sensitivity_mode
-    bad_mode = dict(orig_s1, sensitivity_mode="1pt-legacy")
-    p1_bad_mode = tmp_path / "shard_1_bad_mode.json"
-    p1_bad_mode.write_text(json.dumps(bad_mode), encoding="utf-8")
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="sensitivity_mode"):
-        auto_sensitivity.merge_shards([p0, p1_bad_mode], tmp_path / "merged_bad_mode")
-
-    # Planted fault 2: mismatched seed
-    bad_seed = dict(orig_s1, seed=int(orig_s1["seed"]) + 1)
-    p1_bad_seed = tmp_path / "shard_1_bad_seed.json"
-    p1_bad_seed.write_text(json.dumps(bad_seed), encoding="utf-8")
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="seed"):
-        auto_sensitivity.merge_shards([p0, p1_bad_seed], tmp_path / "merged_bad_seed")
-
-
-def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
-    """Nested systemd/Slurm cgroup v2 caps must be enforced via /proc/self/cgroup and stream cache scaled safely."""
+def test_group_a_nested_cgroup_ram_cap(tmp_path: Path):
+    """Nested systemd/Slurm cgroup v2 caps must be enforced via /proc/self/cgroup."""
     from fitq.convert.runner import available_host_ram_bytes
 
     mi = tmp_path / "meminfo"
     mi.write_text("MemTotal:       524288000 kB\nMemAvailable:   471859200 kB\n", encoding="utf-8")  # ~450 GiB free
     v2_root = tmp_path / "cgv2"
     (v2_root / "system.slice" / "job.scope").mkdir(parents=True)
-    # Root cgroup is uncapped ("max"), parent slice is 200 GiB, leaf scope is 40 GiB (10 GiB used -> 30 GiB headroom)
     (v2_root / "memory.max").write_text("max\n", encoding="utf-8")
     (v2_root / "memory.current").write_text("0\n", encoding="utf-8")
     (v2_root / "system.slice" / "memory.max").write_text(f"{200 << 30}\n", encoding="utf-8")
@@ -820,7 +582,6 @@ def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
     )
     assert avail == (30 << 30), f"expected 30 GiB leaf scope headroom, got {avail}"
 
-    # Parent-slice tighter cap (16 GiB max, 4 GiB cur -> 12 GiB headroom) must win when leaf is uncapped
     (v2_root / "system.slice" / "job.scope" / "memory.max").write_text("max\n", encoding="utf-8")
     (v2_root / "system.slice" / "memory.max").write_text(f"{16 << 30}\n", encoding="utf-8")
     (v2_root / "system.slice" / "memory.current").write_text(f"{4 << 30}\n", encoding="utf-8")
@@ -835,23 +596,3 @@ def test_group_a_nested_cgroup_and_aggregate_stream_ram_cap(tmp_path: Path):
         cgroup_v1_mem_root=tmp_path / "missing_v1",
     )
     assert avail_parent == (12 << 30), f"expected 12 GiB parent slice headroom, got {avail_parent}"
-
-    # High-RAM (88 / 128 / 225 / 450 GiB) multi-shard hosts must leave OS + per-shard headroom while NOT choking at 32 GiB
-    for avail_gib in (88, 128, 225, 450):
-        avail_b = avail_gib << 30
-        for n_shards in (1, 2, 4, 8):
-            per_shard = auto_sensitivity._default_stream_ram_cap_bytes(avail_b, n_shards)
-            agg = per_shard * n_shards
-            assert agg <= int(avail_b * 0.60), f"aggregate {agg} exceeded 60% of {avail_gib} GiB for {n_shards} shards"
-            if avail_b > (8 << 30) + (10 << 30) * n_shards:
-                assert avail_b - agg >= (8 << 30) + (10 << 30) * n_shards, (
-                    f"insufficient headroom left on {avail_gib} GiB / {n_shards} shards: agg={agg}"
-                )
-    # 225 GiB host with 4 shards caps cleanly at 16 GiB/shard (64 GiB aggregate)
-    assert auto_sensitivity._default_stream_ram_cap_bytes(225 << 30, 4) == (16 << 30)
-    # 128 GiB host with 4 shards leaves >= 48 GiB headroom (protects looped models)
-    assert auto_sensitivity._default_stream_ram_cap_bytes(128 << 30, 4) * 4 <= (80 << 30)
-    # 88 GiB cgroup-capped host with 4 shards leaves >= 48 GiB headroom (<= 40 GiB aggregate)
-    assert auto_sensitivity._default_stream_ram_cap_bytes(88 << 30, 4) * 4 <= (40 << 30)
-    # Tight 8 GiB box with 4 shards stays bounded (<= 2 GiB aggregate)
-    assert auto_sensitivity._default_stream_ram_cap_bytes(8 << 30, 4) * 4 <= (2 << 30)

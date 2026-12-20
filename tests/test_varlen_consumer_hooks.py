@@ -21,7 +21,6 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
-from fitq.budget import auto_sensitivity
 from fitq.convert import arch as fq_arch, capture as fq_cap, hout as fq_hout, runner as fq_runner
 from fitq.convert.sources import _mask_sha256, ids_sha256, load_text, load_valid_mask
 
@@ -249,28 +248,6 @@ def test_hout_and_auto_sensitivity_valid_mask_invariance_and_red_control(tmp_pat
     db_u = torch.load(hb_u / "layer000.pt", map_location="cpu", weights_only=False)["dense"]
     max_u = max((da_u[k] - db_u[k]).abs().max().item() for k in da_u)
     assert max_u > 1e-6, f"planted-fault RED control failed: hout without valid_mask did not drift (max={max_u})"
-
-    # 2. auto_sensitivity KL & iso_sq invariance
-    sa = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_a, tmp_path / "sens_a", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    sb = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_b, tmp_path / "sens_b", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    assert sa["units"].keys() == sb["units"].keys() and len(sa["units"]) > 0
-    for uid in sa["units"]:
-        assert sa["units"][uid] == sb["units"][uid], f"auto_sensitivity unit {uid} drifted under pad-token change"
-    assert sa.get("head_curve") == sb.get("head_curve")
-
-    # Planted-fault RED control for auto_sensitivity: without valid_mask, unit sensitivity immediately drifts
-    sa_u = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_a_un, tmp_path / "sens_a_u", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    sb_u = auto_sensitivity.run_auto_sensitivity(
-        mdir, cdir_b_un, tmp_path / "sens_b_u", device="cpu", max_rows=B, max_tokens=S, seed=0, sensitivity_mode="2pt-fp32",
-    )["document"]
-    any_kl_diff = any(sa_u["units"][uid] != sb_u["units"][uid] for uid in sa_u["units"])
-    assert any_kl_diff, "planted-fault RED control failed: auto_sensitivity without valid_mask did not drift"
 
 
 def test_routing_tap_valid_mask_invariance_and_red_control():

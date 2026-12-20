@@ -135,7 +135,7 @@ def test_top_level_cli_commands_and_aliases(tmp_path: Path):
     mdir = _make_stub_dense(tmp_path / "m")
     cdir = _make_prebuilt_calib(tmp_path / "c")
     out = tmp_path / "o"
-    for alias in ("convert", "quantize", "encode"):
+    for alias in ("convert", "quantize"):
         rc = subprocess.run(
             [sys.executable, "-m", "fitq", alias, str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir), "--device", "cpu", "--dry-run"],
             capture_output=True, text=True,
@@ -180,28 +180,41 @@ def test_fitq_probe_json_and_table_and_mps_mock(monkeypatch):
 
 
 def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path, capsys):
-    # Tiered --help vs --help-all (zero --preset, --mode, --personal-data anywhere; --calib primary, --text hidden)
+    # Tiered --help vs --help-all across all main commands; required sizing enforced on convert
     import re
     r_def = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help"], capture_output=True, text=True)
     assert r_def.returncode == 0
-    for f in ("--bpw", "--size", "--personalize", "--fast-conversion", "--calib", "--gpus", "--shard-gb", "--eval", "--yes", "--help-all"):
+    for f in ("--bpw", "--size", "--personalize", "--fast-conversion", "--heal", "--eval", "--calib", "--gpus", "--yes", "--help-all"):
         assert f in r_def.stdout, f"Tier 1 flag {f} missing from default --help"
-    for removed in ("--preset", "--mode", "--personal-data", "--text"):
+    for removed in ("--preset", "--mode", "--personal-data", "--text", "--vram", "--cards", "--context", "--format", "--quality", "--allow-lowbit"):
         assert not re.search(rf"{re.escape(removed)}\b", r_def.stdout), f"Removed/hidden flag {removed} appeared in default --help"
-    for adv_only in ("--max-codes", "--max-expert-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
+    for adv_only in ("--shard-gb", "--max-codes", "--max-expert-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
         assert adv_only not in r_def.stdout, f"Advanced flag {adv_only} leaked into default --help"
 
     r_all = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help-all"], capture_output=True, text=True)
     assert r_all.returncode == 0
-    for removed in ("--preset", "--mode", "--personal-data", "--text"):
+    for removed in ("--preset", "--mode", "--personal-data", "--text", "--vram", "--cards", "--context", "--format", "--quality", "--allow-lowbit"):
         assert not re.search(rf"{re.escape(removed)}\b", r_all.stdout), f"Removed/hidden flag {removed} appeared in --help-all"
-    for adv_f in ("--format", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--heal", "--dry-run"):
+    for adv_f in ("--shard-gb", "--starts", "--head", "--mtp-code", "--seed", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
+
+    # All 5 main subcommands support --help and --help-all cleanly
+    for sub in ("plan", "convert", "collect", "heal", "eval"):
+        rh = subprocess.run([sys.executable, "-m", "fitq", sub, "--help"], capture_output=True, text=True)
+        rha = subprocess.run([sys.executable, "-m", "fitq", sub, "--help-all"], capture_output=True, text=True)
+        assert rh.returncode == 0 and "--help-all" in rh.stdout, f"{sub} --help missing --help-all hint"
+        assert rha.returncode == 0 and len(rha.stdout) > len(rh.stdout), f"{sub} --help-all did not expand flags"
 
     mdir_small = _make_stub_dense(tmp_path / "small")
     mdir_big = _make_large_moe_with_tables(tmp_path / "big_moe")
     cdir = _make_prebuilt_calib(tmp_path / "calib")
     out = tmp_path / "out"
+
+    # Bare fitq convert MODEL OUT (no --bpw or --size) MUST refuse loudly!
+    with pytest.raises(fq_quantize.QuantizeError, match="specify a target bitrate"):
+        fq_quantize.build_plan(
+            fq_quantize.parser().parse_args([str(mdir_small), str(out), "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        )
 
     # Default on 2.0-dev pure dense: structural fast allocation (0 s sens), 2-sided H_out, starts=1, 1x beams
     p_bal = fq_quantize.build_plan(
@@ -252,7 +265,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert p_big_single["shard_gb"] == 0.0
     assert "--shard-gb" not in next(s for s in p_big_single["stages"] if s["name"] == "convert")["argv"]
 
-    # Lowbit < 1.5 bpw warns on 2.0-dev without refusing; FITQ 1.0 STILL refuses < 3.0 bpw without --allow-lowbit!
+    # Lowbit < 1.5 bpw warns on FITQ 2.0 without refusing; removed --format flag is rejected!
     capsys.readouterr()
     p_low20 = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_big), str(out), "--bpw", "1.25", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
@@ -260,10 +273,8 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert p_low20["fitq_format"] == "2.0-dev"
     assert "very low bitrate" in capsys.readouterr().err
 
-    with pytest.raises(fq_quantize.QuantizeError, match="--allow-lowbit"):
-        fq_quantize.build_plan(
-            fq_quantize.parser().parse_args([str(mdir_big), str(out), "--format", "1.0", "--bpw", "2.5", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
-        )
+    with pytest.raises(SystemExit):
+        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--format", "1.0", "--bpw", "2.5"])
 
 
 def test_max_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
@@ -347,8 +358,8 @@ def test_eval_eval_compare_self_calib_and_drafter_polish(tmp_path: Path):
     ep = fq_eval.build_parser()
     a_pos = ep.parse_args(["orig_dir", "quant_dir", "--out", "r.json"])
     assert (a_pos.orig, a_pos.quant, a_pos.out) == ("orig_dir", "quant_dir", "r.json")
-    a_old = ep.parse_args(["--orig", "orig_dir", "--quant", "quant_dir", "--kl-mask", "off"])
-    assert (a_old.orig, a_old.quant, a_old.kl_mask) == ("orig_dir", "quant_dir", "off")
+    a_old = ep.parse_args(["--orig", "orig_dir", "--quant", "quant_dir", "--score-tokens", "all"])
+    assert (a_old.orig, a_old.quant, a_old.score_tokens) == ("orig_dir", "quant_dir", "all")
 
     ecp = fq_eval_compare.build_parser()
     assert ecp.parse_args(["a.json", "b.json", "--out", "cmp.json"]).json_out == "cmp.json"
@@ -448,9 +459,7 @@ def test_official_skill_md_structure_and_public_hygiene():
 
 
 def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: Path):
-    """--head, --mtp-code, and --seed forward cleanly in build_plan(), default --help stays at the 6 everyday
-    flags, and deleted legacy R&D flags are genuinely gone across convert/driver/hout/sensitivity/plan."""
-    from fitq.budget import auto_sensitivity
+    """--head, --mtp-code, and --seed forward cleanly in build_plan(), and deleted legacy R&D/1.0/VRAM flags are gone."""
     from fitq.convert import cli_args as drv_cli_args
 
     mdir = _make_stub_dense(tmp_path / "m")
@@ -485,25 +494,20 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     patched_auto = fq_quantize._patch_convert_argv_from_plan_map(c_argv, pm_res, required=True, head_explicit=False)
     assert patched_auto[patched_auto.index("--head") + 1] == "plain8"
 
-    # --head exact & plain8 accepted; format-mismatched fq6 on --format 1.0 refused; --mtp-code with --mtp omit refused
+    # --head exact & plain8 accepted; --mtp-code with --mtp omit refused
     p_ex = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir), "--head", "exact", "--device", "cpu", "--dry-run",
     ]))
     assert p_ex["head"] == "exact"
     assert fq_quantize.plan_signature(p_ex) != fq_quantize.plan_signature(p)
 
-    with pytest.raises(fq_quantize.QuantizeError, match="--head"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(mdir), str(out), "--format", "1.0", "--bpw", "4.0", "--calib", str(cdir),
-            "--head", "fq6", "--device", "cpu", "--dry-run",
-        ]))
     with pytest.raises(fq_quantize.QuantizeError, match="--mtp-code requires --mtp keep"):
         fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
             "--mtp", "omit", "--mtp-code", "fq4", "--device", "cpu", "--dry-run",
         ]))
 
-    # 2. Deleted dead legacy R&D flags are genuinely gone from driver, sensitivity, plan, and quantize parsers
+    # 2. Deleted dead legacy R&D / 1.0 / VRAM flags are genuinely gone from driver, plan, and quantize parsers
     drv_opts = {o for act in drv_cli_args.parser()._actions for o in act.option_strings}
     for dead in (
         "--block-order", "--hout-labels", "--gptq-v2", "--sign-groups", "--text-legacy", "--sampletext-root",
@@ -513,8 +517,13 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     ):
         assert dead not in drv_opts, f"dead flag {dead} still present on fitq.convert.cli_args"
 
-    sens_opts = {o for act in auto_sensitivity.parser()._actions for o in act.option_strings}
     plan_opts = {o for act in fq_plan.parser()._actions for o in act.option_strings}
     quant_opts = {o for act in fq_quantize.parser()._actions for o in act.option_strings}
-    for name, opts in (("auto_sensitivity", sens_opts), ("plan", plan_opts), ("quantize", quant_opts)):
-        assert "--sensitivity-mode" not in opts, f"dead --sensitivity-mode still present on {name}"
+    for name, opts in (("plan", plan_opts), ("quantize", quant_opts)):
+        for dead in (
+            "--sensitivity-mode", "--vram", "--cards", "--parallel", "--context", "--users",
+            "--kv-dtype", "--reserve", "--drafter", "--include-vision-vram",
+            "--format", "--quality", "--alloc", "--allow-lowbit", "--probe-pair",
+            "--dense-chaos-debias", "--personal-layer-weight",
+        ):
+            assert dead not in opts, f"dead flag {dead} still present on {name}"

@@ -137,11 +137,11 @@ def test_global_per_expert_cross_layer_competition_and_budget_conservation(tmp_p
         2: [200] * 8 + [20] * 8,
         3: [2000, 2000] + [5] * 14,
     }
-    sdir = _make_moe_sens(tmp_path / "sens", n_layers=4, n_experts=16, layer_scales=[4.0, 2.0, 1.5, 1.0], route_by_layer=routes)
+    sdir = _make_moe_sens_20(tmp_path / "sens", n_layers=4, n_experts=16, layer_scales=[4.0, 2.0, 1.5, 1.0], route_by_layer=routes)
 
-    res_glob = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
+    res_glob = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, expert_safe_floor=False, depth_rebalance_beta=0.0)
     res_silo = automap.generate(
-        mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, per_expert_global=False, allow_lowbit=True,
+        mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, per_expert_global=False, expert_safe_floor=False, depth_rebalance_beta=0.0,
     )
     assert res_glob["summary"]["solver"] == "global_per_expert_dp"
     assert res_glob["summary"]["per_expert"] is True
@@ -149,17 +149,17 @@ def test_global_per_expert_cross_layer_competition_and_budget_conservation(tmp_p
 
     # Global cross-layer allocation must place L3's super-hot expert 0 strictly wider than L0's dead expert 15!
     g_map = res_glob["width_map"]["groups"]
-    l3_hot = WIDTH_BITS[g_map["model.layers.3.mlp.experts.0.down"]]
-    l0_dead = WIDTH_BITS[g_map["model.layers.0.mlp.experts.15.down"]]
+    l3_hot = automap.WIDTH_BITS_20[g_map["model.layers.3.mlp.experts.0.down"]]
+    l0_dead = automap.WIDTH_BITS_20[g_map["model.layers.0.mlp.experts.15.down"]]
     assert l3_hot > l0_dead, f"expected L3 hot expert ({l3_hot}) > L0 dead expert ({l0_dead}) under global DP"
 
     # Global DP must stay <= siloed DP bytes at bpw=3.20 AND achieve strictly lower exact per-expert
     # damage when evaluated at the exact same byte budget (<= +0 B)!
     assert res_glob["summary"]["predicted_bpw"] <= res_silo["summary"]["predicted_bpw"] + 1e-9
-    info = automap.inspect_model(mdir)
-    sens_c = automap._load_sensitivity_costs(sdir, info["units"], head_unit=info["lm_head_unit"])
+    info = automap.inspect_model(mdir, fmt="2.0-dev")
+    sens_c = automap._load_sensitivity_costs(sdir, info["units"], head_unit=info["lm_head_unit"], fmt="2.0-dev")
     rc = automap._load_route_counts(sdir)
-    role_mses = automap._load_expert_role_mses()
+    role_mses = automap._load_expert_role_mses(fmt="2.0-dev")
 
     def _exact_dmg_and_bytes(wmap: dict[str, str]) -> tuple[float, int]:
         tot = 0.0
@@ -173,7 +173,7 @@ def test_global_per_expert_cross_layer_competition_and_budget_conservation(tmp_p
                 rm = role_mses[kind]
                 for e in range(16):
                     w_e = wmap.get(f"{base_k}.{e}.{suf}", wmap.get(u.keys[0]))
-                    tot += (we[e] / wsum) * sens_c[u.uid][w_e] * (rm[w_e] / WIDTH_MSE[w_e])
+                    tot += (we[e] / wsum) * sens_c[u.uid][w_e] * (rm[w_e] / automap.WIDTH_MSE_20[w_e])
                     tot_b += int(u.storage_bytes(w_e)) // 16
             else:
                 w = wmap[u.keys[0]]
@@ -187,7 +187,7 @@ def test_global_per_expert_cross_layer_competition_and_budget_conservation(tmp_p
     # Evaluate global DP at silo's exact realized bpw so both compete at identical byte budget (<= +0 B)
     res_glob_eq = automap.generate(
         mdir, bpw=res_silo["summary"]["predicted_bpw"], alloc="sensitivity",
-        sensitivity_dir=sdir, per_expert=True, allow_lowbit=True,
+        sensitivity_dir=sdir, per_expert=True, expert_safe_floor=False, depth_rebalance_beta=0.0,
     )
     dmg_glob_eq, bytes_glob_eq = _exact_dmg_and_bytes(res_glob_eq["width_map"]["groups"])
     assert bytes_glob_eq <= bytes_silo
@@ -197,12 +197,12 @@ def test_global_per_expert_cross_layer_competition_and_budget_conservation(tmp_p
 def test_global_per_expert_strict_target_gb_cap_and_monotonicity(tmp_path: Path):
     """Strict --target-gb cap is never exceeded (<= +0 B), and increasing budget monotonically reduces damage."""
     mdir = _make_moe_model(tmp_path / "moe_mono", n_layers=4, n_experts=16)
-    sdir = _make_moe_sens(tmp_path / "sens_mono", n_layers=4, n_experts=16)
+    sdir = _make_moe_sens_20(tmp_path / "sens_mono", n_layers=4, n_experts=16)
 
     prev_dmg = math.inf
     prev_bpw = 0.0
     for bpw in (2.50, 3.00, 3.50, 4.00, 4.50):
-        res = automap.generate(mdir, bpw=bpw, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
+        res = automap.generate(mdir, bpw=bpw, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)
         dmg = res["summary"]["predicted_damage_proxy"]
         pb = res["summary"]["predicted_bpw"]
         assert pb <= bpw + 1e-4
@@ -211,27 +211,21 @@ def test_global_per_expert_strict_target_gb_cap_and_monotonicity(tmp_path: Path)
         prev_dmg, prev_bpw = dmg, pb
 
     # Strict target_gb cap test
-    ref = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
+    ref = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)
     cap_gb = ref["summary"]["predicted_gb"]
-    strict = automap.generate(mdir, target_gb=cap_gb, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
+    strict = automap.generate(mdir, target_gb=cap_gb, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)
     assert strict["summary"]["predicted_gb"] <= cap_gb + 1e-9
 
 
 def test_global_per_expert_allow_lowbit_floor_role_widths_and_max_codes(tmp_path: Path):
-    """Enforces allow_lowbit=False (>= 3.0 bpw), --role-widths experts=..., max_codes<=4, and deterministic ties."""
+    """Enforces --role-widths experts=..., max_codes<=4, and deterministic ties on FITQ 2.0."""
     mdir = _make_moe_model(tmp_path / "moe_guards", n_layers=4, n_experts=16)
-    sdir = _make_moe_sens(tmp_path / "sens_guards", n_layers=4, n_experts=16)
+    sdir = _make_moe_sens_20(tmp_path / "sens_guards", n_layers=4, n_experts=16)
 
-    # 1. allow_lowbit=False forbids any expert < 3.0 bpw
-    r_nolb = automap.generate(mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=False)
-    for k, w in r_nolb["width_map"]["groups"].items():
-        if ".experts." in k:
-            assert WIDTH_BITS[w] >= 3.0 - 1e-9, f"{k} got {w} < 3.0 under allow_lowbit=False"
-
-    # 2. max_codes <= 4 per (layer, kind) unit (<= 3 when prefer_speed=True)
+    # 1. max_codes <= 4 per (layer, kind) unit (<= 3 when prefer_speed=True)
     for pref, cap_c in ((False, 4), (True, 3)):
         r_c = automap.generate(
-            mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True, prefer_speed=pref,
+            mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, prefer_speed=pref, depth_rebalance_beta=0.0,
         )
         for l in range(4):
             for kind in ("down", "gate_up"):
@@ -241,19 +235,19 @@ def test_global_per_expert_allow_lowbit_floor_role_widths_and_max_codes(tmp_path
                 }
                 assert len(codes) <= cap_c, f"L{l}.{kind} used {len(codes)} codes > {cap_c}: {codes}"
 
-    # 3. Deterministic tie-breaking: identical inputs produce bit-identical width_map
-    r1 = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
-    r2 = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
+    # 2. Deterministic tie-breaking: identical inputs produce bit-identical width_map
+    r1 = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)
+    r2 = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)
     assert r1["width_map"] == r2["width_map"]
 
-    # 4. --role-widths experts=3,4 restricts every expert to {3, 4}
+    # 3. --role-widths experts=fq3,fq4 restricts every expert to {fq3, fq4}
     r_rw = automap.generate(
-        mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True,
-        role_widths={"experts": ("3", "4")},
+        mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0,
+        role_widths={"experts": ("fq3", "fq4")},
     )
     for k, w in r_rw["width_map"]["groups"].items():
         if ".experts." in k:
-            assert w in ("3", "4"), f"{k} got {w} outside role_widths={{3, 4}}"
+            assert w in ("fq3", "fq4"), f"{k} got {w} outside role_widths={{fq3, fq4}}"
 
 
 def test_dense_model_passthrough_unchanged(tmp_path: Path):
@@ -268,21 +262,21 @@ def test_dense_model_passthrough_unchanged(tmp_path: Path):
 def test_planted_fault_infeasible_budget_and_non_strict_red_control(tmp_path: Path):
     """Planted-fault RED controls: infeasible target_gb refuses loudly, and inverted weights flip hot/cold."""
     mdir = _make_moe_model(tmp_path / "moe_fault", n_layers=2, n_experts=8)
-    sdir = _make_moe_sens(tmp_path / "sens_fault", n_layers=2, n_experts=8)
+    sdir = _make_moe_sens_20(tmp_path / "sens_fault", n_layers=2, n_experts=8)
 
-    # Planted fault 1: impossible target_gb below 2-bit floor must raise AutoMapError
+    # Planted fault 1: impossible target_gb below minimum floor must raise AutoMapError
     with pytest.raises(automap.AutoMapError):
-        automap.generate(mdir, target_gb=1e-6, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, allow_lowbit=True)
+        automap.generate(mdir, target_gb=1e-6, alloc="sensitivity", sensitivity_dir=sdir, per_expert=True, depth_rebalance_beta=0.0)
 
     # Planted fault 2: inverting hot/cold routing counts must invert expert 0 vs expert 7 widths
     routes_a = {0: [1000, 500, 100, 100, 50, 50, 10, 1], 1: [1000, 500, 100, 100, 50, 50, 10, 1]}
     routes_b = {0: list(reversed(routes_a[0])), 1: list(reversed(routes_a[1]))}
-    sa = _make_moe_sens(tmp_path / "sens_a", n_layers=2, n_experts=8, route_by_layer=routes_a)
-    sb = _make_moe_sens(tmp_path / "sens_b", n_layers=2, n_experts=8, route_by_layer=routes_b)
-    ga = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sa, per_expert=True, allow_lowbit=True)["width_map"]["groups"]
-    gb = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sb, per_expert=True, allow_lowbit=True)["width_map"]["groups"]
-    assert WIDTH_BITS[ga["model.layers.0.mlp.experts.0.down"]] > WIDTH_BITS[ga["model.layers.0.mlp.experts.7.down"]]
-    assert WIDTH_BITS[gb["model.layers.0.mlp.experts.7.down"]] > WIDTH_BITS[gb["model.layers.0.mlp.experts.0.down"]]
+    sa = _make_moe_sens_20(tmp_path / "sens_a", n_layers=2, n_experts=8, route_by_layer=routes_a)
+    sb = _make_moe_sens_20(tmp_path / "sens_b", n_layers=2, n_experts=8, route_by_layer=routes_b)
+    ga = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sa, per_expert=True, depth_rebalance_beta=0.0)["width_map"]["groups"]
+    gb = automap.generate(mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sb, per_expert=True, depth_rebalance_beta=0.0)["width_map"]["groups"]
+    assert automap.WIDTH_BITS_20[ga["model.layers.0.mlp.experts.0.down"]] > automap.WIDTH_BITS_20[ga["model.layers.0.mlp.experts.7.down"]]
+    assert automap.WIDTH_BITS_20[gb["model.layers.0.mlp.experts.7.down"]] > automap.WIDTH_BITS_20[gb["model.layers.0.mlp.experts.0.down"]]
 
 
 def test_combine_domain_curves_winsorizes_single_domain_spike_while_preserving_real_cliffs():
@@ -437,62 +431,6 @@ def test_structured_roles_and_expert_kind_without_fragile_substrings():
     assert global_alloc.expert_kind_of_unit(u_gu) == "gate_up"
 
 
-def test_opt_in_dense_chaos_debias_end_to_end_equal_bytes(tmp_path: Path):
-    """debias_dense=False is an exact dense no-op; debias_dense=True shifts early-chaos GDN bits to late layers at <= +0 B."""
-    mdir = _make_dense_model(tmp_path / "dense_gdn", n_layers=4, D=64, I=128)
-    sdir = tmp_path / "dense_sens"
-    sdir.mkdir(parents=True, exist_ok=True)
-    # Early layers L0, L1 have inflated raw sensitivity + huge chaos_floor; late layers L2, L3 have lower raw sensitivity + 0 chaos_floor.
-    units: dict[str, dict[str, float]] = {}
-    cf: dict[str, float] = {}
-    for l in range(4):
-        raw_sc = 1.4 if l < 2 else 1.0
-        cf_v = 0.025 if l < 2 else 0.0
-        for uid in (f"L{l}.self_attn.q_proj", f"L{l}.self_attn.o_proj", f"L{l}.mlp.gate_proj", f"L{l}.mlp.down_proj"):
-            units[uid] = {w: round(raw_sc * 0.005 * (WIDTH_MSE[w] / WIDTH_MSE["2.5"]), 10) for w in WIDTH_ORDER}
-            cf[uid] = cf_v
-    units["head"] = {"t6": 0.002, "8": 0.0005}
-    doc = {
-        "format": "fitq-sensitivity/1",
-        "probe_pair": "t2p5_t5",
-        "probe_points": {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t5_eq"},
-        "domains": ["chat", "code"],
-        "units": units,
-        "chaos_floor_by_unit": cf,
-    }
-    (sdir / "sensitivity.json").write_text(json.dumps(doc), encoding="utf-8")
-
-    # Control: doc with zero chaos floor vs nonzero chaos floor MUST be 100% bit-exact when debias_dense=False
-    sdir_zero = tmp_path / "dense_sens_zero"
-    sdir_zero.mkdir(parents=True, exist_ok=True)
-    doc_zero = dict(doc, chaos_floor_by_unit={k: 0.0 for k in cf})
-    (sdir_zero / "sensitivity.json").write_text(json.dumps(doc_zero), encoding="utf-8")
-
-    r_zero = automap.generate(mdir, bpw=3.50, alloc="sensitivity", sensitivity_dir=sdir_zero, debias_dense=False)
-    r_def = automap.generate(mdir, bpw=3.50, alloc="sensitivity", sensitivity_dir=sdir, debias_dense=False)
-    assert r_def["width_map"] == r_zero["width_map"]
-    assert "dense_chaos_debias" not in r_def["summary"]
-
-    # Opt-in: debias_dense=True shifts bits from early high-chaos layers (L0/L1) to zero-chaos late layers (L2/L3) at <= +0 B
-    r_opt = automap.generate(mdir, bpw=3.50, alloc="sensitivity", sensitivity_dir=sdir, debias_dense=True)
-    assert r_opt["summary"].get("dense_chaos_debias") is True
-    assert r_opt["summary"]["predicted_bpw"] <= r_def["summary"]["predicted_bpw"] + 1e-4
-
-    def _half_mean_bits(wmap: dict[str, str], layers: tuple[int, ...]) -> float:
-        vals = [WIDTH_BITS[w] for k, w in wmap.items() if any(f"layers.{l}." in k for l in layers)]
-        return sum(vals) / float(len(vals))
-
-    early_def = _half_mean_bits(r_def["width_map"]["groups"], (0, 1))
-    late_def = _half_mean_bits(r_def["width_map"]["groups"], (2, 3))
-    early_opt = _half_mean_bits(r_opt["width_map"]["groups"], (0, 1))
-    late_opt = _half_mean_bits(r_opt["width_map"]["groups"], (2, 3))
-    assert late_opt > late_def and early_opt < early_def, (
-        f"expected dense chaos debias to shift bits early->late: def=({early_def:.3f},{late_def:.3f}) opt=({early_opt:.3f},{late_opt:.3f})"
-    )
-
-
-
-
 # ==============================================================================
 # FITQ 2.0-dev 14-code ladder + depth rebalancing tests
 # ==============================================================================
@@ -575,7 +513,7 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
     for bpw in (3.20, 2.00):
         res_g = automap.generate(
             mdir, bpw=bpw, alloc="sensitivity", sensitivity_dir=sdir,
-            per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+            per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
         )
         assert res_g["summary"]["solver"] == "global_per_expert_dp"
         assert res_g["summary"]["fitq_format"] == "2.0-dev"
@@ -595,14 +533,14 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
         cap_gb = res_g["summary"]["predicted_gb"]
         res_strict = automap.generate(
             mdir, target_gb=cap_gb, alloc="sensitivity", sensitivity_dir=sdir,
-            per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+            per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
         )
         assert res_strict["summary"]["predicted_gb"] <= cap_gb + 1e-9
 
     # At 2.00 bpw, allow_lowbit=True must actually use sub-2-bit fq* codes on cold experts
     res_200 = automap.generate(
         mdir, bpw=2.00, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
     exp_bits_200 = [automap.WIDTH_BITS_20[w] for k, w in res_200["width_map"]["groups"].items() if ".experts." in k]
     assert min(exp_bits_200) < 2.0, f"expected sub-2-bit fq* codes at 2.00 bpw, got min={min(exp_bits_200)}"
@@ -611,7 +549,7 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
     # unconstrained L3 super-hot expert 0 strictly beats L0 dead expert 15; default safe floor prevents cliff collapse.
     res_320_unc = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
         expert_safe_floor=False,
     )
     g320_unc = res_320_unc["width_map"]["groups"]
@@ -621,25 +559,13 @@ def test_global_per_expert_fitq20_14code_ladder_budget_and_max_codes(tmp_path: P
 
     res_320 = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
     assert res_320["summary"].get("expert_safe_floor") is True
     g320 = res_320["width_map"]["groups"]
     w_l3_hot_sf = g320.get("model.layers.3.mlp.experts.0.down", g320.get("model.layers.3.mlp.experts.down"))
     w_l0_dead_sf = g320.get("model.layers.0.mlp.experts.15.down", g320.get("model.layers.0.mlp.experts.down"))
     assert automap.WIDTH_BITS_20[w_l3_hot_sf] >= automap.WIDTH_BITS_20[w_l0_dead_sf]
-
-    # On FITQ 2.0-dev, allow_lowbit=False is ignored (full fq0p5..plain8 ladder always unlocked; identical to True)
-    res_nolb = automap.generate(
-        mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=False, fmt="2.0-dev", depth_rebalance_beta=0.0,
-    )
-    res_lb = automap.generate(
-        mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
-    )
-    assert res_nolb["width_map"] == res_lb["width_map"]
-    assert res_nolb["summary"]["needs_lowbit"] is False
 
 
 def test_depth_rebalance_inverts_early_bias_and_keeps_dense_untouched(tmp_path: Path):
@@ -672,11 +598,11 @@ def test_depth_rebalance_inverts_early_bias_and_keeps_dense_untouched(tmp_path: 
     # Compare full allocation with depth rebalancing (beta=1.2) vs planted-fault control (beta=0.0)
     res_rebal = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=1.2,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=1.2,
     )
     res_ctrl = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
     assert res_rebal["summary"]["depth_rebalance_beta"] == pytest.approx(1.2)
     assert res_rebal["summary"]["depth_rebalance_layers"] == n_layers
@@ -764,7 +690,7 @@ def test_automap_generate_e2e_reaches_within_domain_usage_energy(tmp_path: Path)
 
     res = automap.generate(
         mdir, bpw=3.00, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
     groups = res["width_map"]["groups"]
     e0_bits = [automap.WIDTH_BITS_20[groups[f"model.layers.{l}.mlp.experts.0.down"]] for l in range(n_layers)]

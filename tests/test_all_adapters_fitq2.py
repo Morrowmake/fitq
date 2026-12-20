@@ -381,7 +381,7 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
 
         # automap.generate(..., fmt="2.0-dev") emits strictly fq* / "8" widths (zero t2..t6 leakage)
         gen = automap.generate(
-            mdir, bpw=3.25, fmt="2.0-dev", model_settings=str(st.path), allow_lowbit=True,
+            mdir, bpw=3.25, fmt="2.0-dev", model_settings=str(st.path),
         )
         groups = gen["width_map"]["groups"]
         assert groups, f"{st.name}: empty width_map groups"
@@ -389,10 +389,10 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         assert not bad_w, f"{st.name}: non-2.0-dev widths emitted: {list(bad_w.items())[:5]}"
         assert gen["summary"]["fitq_format"] == "2.0-dev"
 
-        # fitq plan --format 2.0-dev parity with automap.generate
+        # fitq plan parity with automap.generate
         p_args = plan_mod.parser().parse_args([
-            "--model", str(mdir), "--bpw", "3.25", "--format", "2.0-dev",
-            "--model-settings", str(st.path), "--allow-lowbit",
+            "--model", str(mdir), "--bpw", "3.25",
+            "--model-settings", str(st.path),
         ])
         p_res = plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_args))
         assert p_res["width_map"] == gen["width_map"], f"{st.name}: fitq plan --format 2.0-dev drifted from automap!"
@@ -484,14 +484,13 @@ def test_fitq2_adapter_planted_faults_all_red(tmp_path: Path):
     finally:
         fitq_codes.set_snapshot(prev_snap)
 
-    # Fault C: fitq plan --format 2.0-dev --table t4 (cross-snapshot table) MUST refuse
+    # Fault C: fitq plan --table t4 (FITQ 1.0 table code) MUST refuse loudly
     st_hy = fitq_settings.load(fitq_settings.DIR / "hy_v4_flash.json")
     mdir = _build_header_stub_for_settings(st_hy, tmp_path / "hy_fault")
-    p_bad = plan_mod.parser().parse_args([
-        "--model", str(mdir), "--bpw", "3.5", "--format", "2.0-dev", "--table", "t4",
-    ])
-    with pytest.raises(plan_mod.PlanError, match="--table"):
-        plan_mod.compute_plan(mdir, plan_mod.parse_targeting_options(p_bad))
+    with pytest.raises(SystemExit):
+        plan_mod.parser().parse_args([
+            "--model", str(mdir), "--bpw", "3.5", "--table", "t4",
+        ])
 
     # Fault D: FP16 linear s_row in a Container v2 file MUST refuse at write time
     bad_dir = tmp_path / "bad_v2_fp16"

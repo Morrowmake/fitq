@@ -46,10 +46,7 @@ from fitq.budget.modes import (
 )
 from fitq.budget.preset_helpers import (
     is_all_model_roles_pinned as _is_all_model_roles_pinned,
-    run_verify_lowbit_for_plan_map as _run_verify_lowbit_for_plan_map,
-    should_use_smart_moe as _should_use_smart_moe,
 )
-from fitq.budget.probe_math import select_probe_pair_for_budget
 from fitq.budget.memory import (
     estimate_hout_segment as _estimate_hout_segment,
     hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes,
@@ -58,7 +55,6 @@ from fitq.budget.memory import (
 )
 from fitq.budget.solver import (
     build_automap_kwargs,
-    enforce_lowbit_gate,
     enforce_prefer_speed_moe,
     validate_targeting_opts,
 )
@@ -68,7 +64,6 @@ from fitq.cli_ux import (
     confirm_long_run,
     estimate_convert_eta_seconds,
     format_convert_preflight_card,
-    normalize_format_arg,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.preflight import (
@@ -94,7 +89,7 @@ from fitq.convert.runtime.subprocess_orch import (
     terminate_procs as _terminate_procs,
     visible_devices_var as _visible_devices_var,
 )
-from fitq.format.codes import ASYM_MAX_EFFORT, LOWBIT_GATE_WEIGHTS, default_code, effort_ok, parse_bits
+from fitq.format.codes import ASYM_MAX_EFFORT, default_code, effort_ok, parse_bits
 from fitq.plan import PlanError, add_targeting_arguments, parse_targeting_options, resolve_model_dir
 from fitq.text import ingest as text_ingest
 from fitq.text.schema import peek_calib_meta as _peek_prebuilt_calib_meta
@@ -562,10 +557,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else:
             stage_device = raw_device
 
-    try:
-        fitq_fmt = normalize_format_arg(getattr(a, "format", None), default=DEFAULT_FORMAT)
-    except ValueError as e:
-        raise QuantizeError(str(e)) from None
+    fitq_fmt = DEFAULT_FORMAT
     raw_starts = getattr(a, "starts", None)
 
     try:
@@ -577,18 +569,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     starts = 1 if raw_starts is None else int(raw_starts)
     if starts not in (1, 2, 4):
         raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
-    if starts != 1 and fitq_fmt != "2.0-dev":
-        raise QuantizeError(f"--starts {starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
 
     valid_tbl = automap.valid_table_modes(fitq_fmt)
     if opts["table"] not in valid_tbl:
         raise QuantizeError(
-            f"--table {opts['table']!r} is not supported for --format {fitq_fmt!r}; expected one of {valid_tbl}"
+            f"--table {opts['table']!r} is not supported in FITQ 2.0; expected one of {valid_tbl}"
         )
     valid_emb = automap.valid_embedding_modes(fitq_fmt)
     if opts["embedding"] not in valid_emb:
         raise QuantizeError(
-            f"--embedding {opts['embedding']!r} is not supported for --format {fitq_fmt!r}; expected one of {valid_emb}"
+            f"--embedding {opts['embedding']!r} is not supported in FITQ 2.0; expected one of {valid_emb}"
         )
     raw_head = getattr(a, "head", None)
     head_override = _validate_end_opt("head", raw_head, fitq_fmt, ("plain8", "int8row", "exact", "packed4")) if raw_head is not None else None
@@ -608,7 +598,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     validate_targeting_opts(
         opts,
         width_map=a.width_map,
-        require_context_for_vram=True,
         error_cls=QuantizeError,
     )
     personalize_sha256: str | None = None
@@ -629,8 +618,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     )
     assert req_long_seq_len is not None
     req_seq_len = _parse_int_opt("--seq-len", getattr(a, "seq_len", 2048), lo=16, allow_auto=True)
-    smt_parsed = _parse_int_opt("--sensitivity-max-tokens", getattr(a, "sensitivity_max_tokens", "1024"), lo=2, default=1024, allow_auto=True)
-    sens_max_tokens_arg = "auto" if smt_parsed is None else str(smt_parsed)
     _parse_int_opt("--threads", a.threads, lo=1)
     if getattr(a, "low_disk", False) and a.keep_work:
         raise QuantizeError(
@@ -644,21 +631,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     pack_mode = str(getattr(a, "pack_mode", DEFAULT_PACK_MODE) or DEFAULT_PACK_MODE).strip().lower()
     if pack_mode not in ("pack", "single-doc"):
         raise QuantizeError(f"--pack-mode must be 'pack' or 'single-doc', got {pack_mode!r}")
-    sw_parsed = _parse_int_opt("--stream-wave-size", str(getattr(a, "stream_wave_size", "auto") or "auto").strip(), lo=1, allow_auto=True)
-    stream_wave_size = "auto" if sw_parsed is None else str(sw_parsed)
-    clean_shard = str(getattr(a, "clean_shard", "auto") or "auto").strip()
-    if clean_shard.lower() in ("auto", "off"):
-        clean_shard = clean_shard.lower()
-    else:
-        cs_parts = clean_shard.split("/")
-        if len(cs_parts) != 2 or not all(p.strip().isdigit() for p in cs_parts):
-            raise QuantizeError(f"--clean-shard must be 'auto', 'off', or 'I/N', got {clean_shard!r}")
-        cs_i, cs_n = int(cs_parts[0]), int(cs_parts[1])
-        if not (0 <= cs_i < cs_n):
-            raise QuantizeError(f"--clean-shard {clean_shard!r}: expected 0 <= I < N")
-        if len(gpus) > 1:
-            raise QuantizeError("--clean-shard I/N cannot be combined with multi-GPU --gpus (use --clean-shard auto|off)")
-        clean_shard = f"{cs_i}/{cs_n}"
     raw_max_host_ram = getattr(a, "max_host_ram", None)
     max_host_ram_bytes: int | None = None
     if raw_max_host_ram is not None and str(raw_max_host_ram).strip() != "":
@@ -704,11 +676,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     # Inspect model headers via automap/memory (zero weights loaded)
     try:
-        info = (
-            automap.inspect_model(model_dir, model_settings=opts["model_settings"])
-            if fitq_fmt == "1.0"
-            else automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
-        )
+        info = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
     except automap.AutoMapError as e:
         raise QuantizeError(str(e)) from None
 
@@ -719,33 +687,33 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     enforce_prefer_speed_moe(opts["prefer_speed"], is_moe, error_cls=QuantizeError)
 
-    quality = opts["quality"]
     all_roles_pinned = _is_all_model_roles_pinned(info, opts.get("role_widths"))
     per_expert_opt = getattr(a, "per_expert", None)
-    if per_expert_opt is True and not is_moe:
-        raise QuantizeError("--per-expert is only supported on MoE models")
 
-    # Auto mixed-width allocation when --vram, --size/--target-gb, --bpw, --sensitivity DIR, or all-pinned --role-widths is used
+    # Require explicit target size (--bpw or --size) unless fixed --bits / --width-map / all-roles --role-widths is given
+    has_sizing_target = any(opts[k] is not None for k in ("target_gb", "bpw"))
+    if not has_sizing_target and opts["bits"] is None and a.width_map is None and not all_roles_pinned:
+        raise QuantizeError(
+            "specify a target bitrate (--bpw, e.g. --bpw 3.5) or output size (--size, e.g. --size 14G); "
+            f"run 'fitq plan {a.model}' to preview sizes across bitrates"
+        )
+
+    # Auto mixed-width allocation when --size, --bpw, --sensitivity DIR, or all-pinned --role-widths is used
     auto_map_doc: dict | None = None
     auto_map_summary: dict | None = None
     effective_width_map: str | None = a.width_map
-    has_sizing_target = any(opts[k] is not None for k in ("vram_gib", "target_gb", "bpw"))
     needs_automap = (a.width_map is None) and (
         has_sizing_target or opts["sensitivity"] is not None or opts.get("personalize") is not None
         or (all_roles_pinned and opts["bits"] is None)
     )
-    eff_allow_lowbit = True if fitq_fmt == "2.0-dev" else bool(a.allow_lowbit)
 
     if needs_automap:
-        eff_bpw = None if (all_roles_pinned and not has_sizing_target) else (4.0 if not has_sizing_target else opts["bpw"])
+        eff_bpw = None if (all_roles_pinned and not has_sizing_target) else opts["bpw"]
         am_kw = build_automap_kwargs(
             opts,
             bpw=eff_bpw,
             per_expert=per_expert_opt if (opts["sensitivity"] is not None or per_expert_opt is False) else None,
-            allow_lowbit=eff_allow_lowbit,
         )
-        if fitq_fmt != "1.0":
-            am_kw["fmt"] = fitq_fmt
         try:
             gen = automap.generate(model_dir, **am_kw)
         except (automap.AutoMapError, ValueError) as e:
@@ -754,16 +722,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         auto_map_path = work_dir / "auto_width_map.json"
         auto_map_summary = {**gen["summary"], "path": str(auto_map_path)}
         effective_width_map = str(auto_map_path)
-        resolved_bits = (
-            automap.nearest_valid_bits(auto_map_summary["target_bpw"])
-            if fitq_fmt == "1.0"
-            else automap.nearest_valid_bits(auto_map_summary["target_bpw"], fmt=fitq_fmt)
-        )
+        resolved_bits = automap.nearest_valid_bits(auto_map_summary["target_bpw"], fmt=fitq_fmt)
         am_disk_gb = float(auto_map_summary.get("disk_gb", auto_map_summary["predicted_gb"]))
         sz_mode = (
-            "auto_vram" if opts["vram_gib"] is not None
-            else ("auto_target_gb" if opts["target_gb"] is not None
-                  else ("role_widths" if (all_roles_pinned and not has_sizing_target) else "auto_bpw"))
+            "auto_target_gb" if opts["target_gb"] is not None
+            else ("role_widths" if (all_roles_pinned and not has_sizing_target) else "auto_bpw")
         )
         sizing = {
             "mode": sz_mode,
@@ -787,28 +750,25 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         sizing = {"mode": "uniform_bits", "bits": norm, "target_bpw": float(norm), "est_disk_gib": est_gib}
     else:
         est_gib = round(float(total_params or 0) * (4.0 / 8.0) * 1.04 / float(1 << 30), 4)
-        sizing = {"mode": "width_map" if a.width_map else "default", "bits": 4, "target_bpw": 4.0, "est_disk_gib": est_gib}
+        sizing = {"mode": "width_map", "bits": 4, "target_bpw": 4.0, "est_disk_gib": est_gib}
 
     raw_sens_method = str(opts.get("sensitivity_method") or "auto").strip().lower()
     sens_method = _resolve_sensitivity_method(
-        raw_sens_method, fitq_fmt=fitq_fmt, is_looped=is_looped, error_cls=QuantizeError,
+        raw_sens_method, is_looped=is_looped, error_cls=QuantizeError,
     )
-    legacy_tier = "fast" if quality == "fast" else ("max" if quality == "max" else ("standard" if opts["quality_explicit"] else "balanced"))
     can_auto_sens = (
-        ((not opts["quality_explicit"]) or quality in ("fast", "max"))
-        and opts["sensitivity"] is None and a.width_map is None
+        opts["sensitivity"] is None and a.width_map is None
         and opts["bits"] is None and not all_roles_pinned
     )
-    uses_looped_hybrid = (fitq_fmt == "2.0-dev" and sens_method == "hybrid" and can_auto_sens)
+    uses_looped_hybrid = (sens_method == "hybrid" and can_auto_sens)
     if uses_looped_hybrid and raw_sens_method == "auto":
         print(
             "[fitq quantize] looped architecture detected: selecting fast finite-probe + 1-bwd Fisher hybrid "
-            "sensitivity (pass --sensitivity-method legacy or fisher to override)",
+            "sensitivity (pass --sensitivity-method fisher to override)",
             file=sys.stderr, flush=True,
         )
     uses_dense_structural = (
-        fitq_fmt == "2.0-dev"
-        and (not is_moe)
+        (not is_moe)
         and (not is_looped)
         and raw_sens_method == "auto"
         and can_auto_sens
@@ -816,55 +776,18 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     )
     if uses_dense_structural:
         sens_method = "fast"
-    uses_fisher_sens = (fitq_fmt == "2.0-dev" and sens_method == "fisher" and can_auto_sens)
-    uses_smart_moe = (not uses_fisher_sens) and (not uses_looped_hybrid) and (not uses_dense_structural) and (not is_looped) and _should_use_smart_moe(
-        fitq_fmt=fitq_fmt, is_moe=is_moe, preset=legacy_tier, target_bpw=sizing.get("target_bpw"),
-        has_explicit_sens=(opts["sensitivity"] is not None), has_width_map=(a.width_map is not None),
-        has_bits=(opts["bits"] is not None), all_roles_pinned=all_roles_pinned,
-    )
-    uses_floorless_dense_balanced = (
-        uses_dense_structural
-        or (
-            (not uses_fisher_sens) and (not uses_looped_hybrid)
-            and (fitq_fmt == "2.0-dev" and (not is_moe) and legacy_tier == "balanced")
-        )
-    )
-    runs_auto_sensitivity = (
-        (not uses_fisher_sens) and (not uses_looped_hybrid)
-        and (legacy_tier in ("max", "balanced"))
-        and opts["sensitivity"] is None and a.width_map is None
-        and opts["bits"] is None and not all_roles_pinned and not uses_smart_moe
-        and not uses_floorless_dense_balanced
-    )
-    if per_expert_opt is True and opts["sensitivity"] is None and not (uses_fisher_sens or uses_looped_hybrid or runs_auto_sensitivity or uses_smart_moe):
-        raise QuantizeError(
-            "--per-expert requires per-domain routing counts from sensitivity "
-            "(omit fixed --bits/--width-map or pass --sensitivity DIR containing route_counts)"
+    uses_fisher_sens = (sens_method == "fisher" and can_auto_sens)
+
+    tgt_b = float(sizing.get("target_bpw") or sizing.get("bits") or 4.0)
+    if tgt_b < LOWBIT_WARN_BPW_20:
+        print(
+            f"[fitq convert] WARNING: very low bitrate ({tgt_b:.2f} bpw < {LOWBIT_WARN_BPW_20:.1f} bpw); "
+            "verify output quality with --eval",
+            file=sys.stderr,
+            flush=True,
         )
 
-    # Lowbit safety gate: enforced on frozen FITQ 1.0 (< 3.0 bpw); retired on FITQ 2.0-dev (warn < 1.5 bpw)
-    needs_lowbit = False
-    lowbit_params = 0
-    if auto_map_summary is not None:
-        needs_lowbit = bool(auto_map_summary.get("needs_lowbit", False))
-        lowbit_params = int(auto_map_summary.get("lowbit_params", 0))
-    elif a.width_map is None and float(sizing["bits"]) < 3.0 and (total_params or 0) > LOWBIT_GATE_WEIGHTS:
-        needs_lowbit = True
-        lowbit_params = int(total_params or 0)
-
-    if fitq_fmt == "1.0":
-        enforce_lowbit_gate(needs_lowbit, lowbit_params, bool(a.allow_lowbit), error_cls=QuantizeError)
-    else:
-        tgt_b = float(sizing.get("target_bpw") or sizing.get("bits") or 4.0)
-        if tgt_b < LOWBIT_WARN_BPW_20:
-            print(
-                f"[fitq convert] WARNING: very low bitrate ({tgt_b:.2f} bpw < {LOWBIT_WARN_BPW_20:.1f} bpw); "
-                "verify output quality with --eval",
-                file=sys.stderr,
-                flush=True,
-            )
-
-    # D2: Automatic MoE expert coverage sampling when --coverage is omitted
+    # Automatic MoE expert coverage sampling when --coverage is omitted
     if is_moe:
         eff_coverage = a.coverage if a.coverage is not None else "auto"
     else:
@@ -872,19 +795,15 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # Rounding & effort: --fast-conversion keeps 1-Bwd Fisher + 2-sided H_out and enables 1/2 beams (KNEE_SAFE_KEEP)
-    is_fixed_width = (opts["bits"] is not None or a.width_map is not None)
-    rounding_mode = "onesided" if (quality == "fast" and not fast_conversion) else "twosided"
+    # Rounding & effort: --fast-conversion keeps 1-Bwd Fisher + 2-sided H_out and enables 1/2 beams
+    rounding_mode = "twosided"
     raw_effort = getattr(a, "effort", None)
     if raw_effort is not None:
         eff_effort: str | None = str(raw_effort).strip()
         if not eff_effort:
             raise QuantizeError("--effort must be a non-empty effort label (e.g. 1x, 2x, keep<N>)")
         effort_auto = False
-    elif fitq_fmt == "1.0" and quality == "max":
-        eff_effort = "2x"
-        effort_auto = True
-    elif fitq_fmt == "2.0-dev" and (fast_conversion or quality == "fast"):
+    elif fast_conversion:
         eff_effort = "fast"
         effort_auto = True
     else:
@@ -893,10 +812,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
 
     stages: list[dict] = []
 
-    # Stage 0 (D1): Calibration text ingestion when --text is raw .jsonl / .txt / dir / cat=path / hf:dataset
+    # Stage 0: Calibration text ingestion when --calib is raw .jsonl / .txt / dir / cat=path / hf:dataset
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
-    elif quality == "max" or (fitq_fmt == "2.0-dev" and quality != "fast" and not fast_conversion):
+    elif not fast_conversion:
         eff_calib_rows = DEFAULT_FITQ2_BASE_CALIB_ROWS
     elif is_moe:
         eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
@@ -1037,28 +956,18 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "config": ingest_meta,
         })
 
-    # Budget-matched probe pair auto-selection on FITQ 2.0-dev when --probe-pair was not explicitly given
-    # (preserves FITQ 1.0 default t2p5_t5 unchanged).
-    eff_probe_pair = (
-        select_probe_pair_for_budget(sizing.get("target_bpw"), fmt=fitq_fmt)
-        if (fitq_fmt == "2.0-dev" and not opts.get("probe_pair_explicit", False))
-        else str(opts["probe_pair"])
-    )
-
-    # Sensitivity (1-bwd Fisher, looped fast hybrid, Smart MoE, or legacy 2-point) + optional personal-calibration
+    # Sensitivity (1-bwd Fisher or looped fast hybrid) + optional personal-calibration
     sens_stages, effective_width_map = _build_all_sensitivity_stages(
         uses_fisher_sens=uses_fisher_sens, uses_looped_hybrid=uses_looped_hybrid,
-        uses_smart_moe=uses_smart_moe, runs_auto_sensitivity=runs_auto_sensitivity,
         personal_data=opts.get("personalize"), personal_is_prebuilt=personal_is_prebuilt,
         model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
         effective_width_map=effective_width_map, stage_device=stage_device, gpus=gpus,
-        quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
-        eff_calib_rows=eff_calib_rows, eff_base_rows=eff_base_rows, pack_mode=pack_mode,
+        opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+        eff_calib_rows=eff_calib_rows, pack_mode=pack_mode,
         no_stitch=bool(getattr(a, "no_stitch", False)), trust_remote_code=bool(getattr(a, "trust_remote_code", False)),
-        eff_probe_pair=eff_probe_pair, seed_explicit=seed_explicit, seed_val=seed_val,
-        max_host_ram_bytes=max_host_ram_bytes, starts=starts, sens_max_tokens_arg=sens_max_tokens_arg,
-        stream_wave_size=stream_wave_size, clean_shard=clean_shard,
-        per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
+        seed_explicit=seed_explicit, seed_val=seed_val,
+        max_host_ram_bytes=max_host_ram_bytes,
+        per_expert_opt=per_expert_opt, fitq_fmt=fitq_fmt,
     )
     stages.extend(sens_stages)
 
@@ -1211,8 +1120,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             pass
     if has_split_groups:
         conv_argv.append("--allow-split-groups")
-    if a.allow_lowbit or needs_lowbit or fitq_fmt == "2.0-dev":
-        conv_argv.append("--allow-lowbit")
+    conv_argv.append("--allow-lowbit")
     if opts.get("single_node"):
         conv_argv.append("--single-node")
     applied_effort: str | None = None
@@ -1284,8 +1192,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     stages.append(conv_stage)
     stages.append({"name": "verify", "module": "fitq.verify", "argv": [str(out_dir), "--write-sha256"]})
     if getattr(a, "heal", False):
-        if fitq_fmt != "2.0-dev":
-            raise QuantizeError("--heal requires FITQ 2.0-dev format (container version 2 with FP32 s_row)")
         from fitq.heal.cli import build_heal_stage_argv
         heal_text_dir = personal_text_dir if personal_text_dir is not None else effective_text_dir
         stages.append({"name": "heal", "module": "fitq.heal.cli", "argv": build_heal_stage_argv(model_dir, out_dir, gpus=gpus, device=stage_device, text_dir=heal_text_dir, guard_text_dir=(effective_text_dir if personal_text_dir is not None else None), rollback_out=(out_dir / "pre_personal_heal_rollback.safetensors" if personal_text_dir is not None else None), work_dir=work_dir, trust_remote_code=bool(getattr(a, "trust_remote_code", False))), **({"gpus": list(gpus)} if len(gpus) > 1 else {})})
@@ -1296,14 +1202,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     plan = {
         "format": "fitq-quantize-plan/2", "model": str(model_dir), "model_settings": st.name,
         "moe": is_moe, "looped": is_looped, "total_params": total_params,
-        "fast_conversion": fast_conversion, "quality": quality, "device": stage_device, "shard_gb": eff_shard_gb,
+        "fast_conversion": fast_conversion, "device": stage_device, "shard_gb": eff_shard_gb,
         "sensitivity_method": sens_method,
-        "sensitivity_mode": opts["sensitivity_mode"], "probe_pair": eff_probe_pair,
         "effort": applied_effort, "prefer_speed": opts["prefer_speed"],
         **({"max_codes": int(opts["max_codes"])} if opts.get("max_codes") is not None else {}),
         **({"max_expert_codes_per_layer": int(opts["max_expert_codes_per_layer"])} if opts.get("max_expert_codes_per_layer") is not None else {}),
         **({"expert_safe_floor": True} if (is_moe and opts.get("expert_safe_floor")) else {}),
-        **({"personal_layer_weight": float(opts["personal_layer_weight"])} if opts.get("personal_layer_weight") is not None else {}),
         **({"personalize_sha256": personalize_sha256} if personalize_sha256 else {}),
         "vision": opts["vision"],
         "mtp": opts["mtp"],
@@ -1314,8 +1218,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         **({"role_widths": opts["role_widths"]} if opts.get("role_widths") else {}),
         "tp_safe": opts["tp_safe"], "gpus": gpus,
         "coverage": eff_coverage, "sizing": sizing, "fitq_format": fitq_fmt,
-        **({"smart_moe": True} if uses_smart_moe else {}),
-        **({"starts": starts} if (fitq_fmt == "2.0-dev" or starts != 1) else {}),
+        "starts": starts,
         "out": str(out_dir),
         "work": str(work_dir), "keep_work": bool(a.keep_work), "low_disk": bool(getattr(a, "low_disk", False)),
         **({"max_host_ram_bytes": max_host_ram_bytes} if max_host_ram_bytes is not None else {}),
@@ -1326,25 +1229,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if auto_map_summary is not None:
         plan["auto_width_map"] = auto_map_summary
 
-    if not opts["quality_explicit"]:
-        if fitq_fmt == "2.0-dev":
-            alloc_desc = (
-                "fast finite+Fisher hybrid" if uses_looped_hybrid
-                else (
-                    "structural fast allocation" if uses_dense_structural
-                    else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
-                )
-            )
-            beam_desc = "fast 1/2 beams" if fast_conversion else "1x beams"
-            pers_tag = ", personalized" if opts.get("personalize") else ""
-            fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround (< 0.5% quality cost)"
-            print(
-                f"[fitq convert] FITQ 2.0 (2-sided H_out, {alloc_desc}, {beam_desc}{pers_tag}, starts={starts}{fc_hint})",
-                file=sys.stderr, flush=True,
-            )
-        else:
-            eff_str = f"{applied_effort} effort" if applied_effort else "1x effort"
-            print(f"[fitq convert] FITQ 1.0 (two-sided Hessians + {eff_str})", file=sys.stderr, flush=True)
+    alloc_desc = (
+        "fast finite+Fisher hybrid" if uses_looped_hybrid
+        else (
+            "structural fast allocation" if uses_dense_structural
+            else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
+        )
+    )
+    beam_desc = "fast 1/2 beams" if fast_conversion else "1x beams"
+    pers_tag = ", personalized" if opts.get("personalize") else ""
+    fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround (< 0.5% quality cost)"
+    print(
+        f"[fitq convert] FITQ 2.0 (2-sided H_out, {alloc_desc}, {beam_desc}{pers_tag}, starts={starts}{fc_hint})",
+        file=sys.stderr, flush=True,
+    )
     if (la_warn := _linear_attention_dependency_warning(st, info.get("config"))):
         print(f"[fitq quantize] {la_warn}", file=sys.stderr, flush=True)
     return plan, auto_map_doc
@@ -1392,7 +1290,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     H = (lambda text: text) if show_all else (lambda _text: argparse.SUPPRESS)
     p = _ConvertArgumentParser(
         prog="fitq convert",
-        description="End-to-end FITQ quantization (single or multi-GPU; alias: fitq quantize).",
+        description="Quantize a Hugging Face model to FITQ 2.0 (single or multi-GPU; alias: fitq quantize).",
         epilog=(None if show_all else "Run 'fitq convert --help-all' for advanced flags."),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
@@ -1401,55 +1299,30 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_core.add_argument("model_pos", nargs="?", default=None, metavar="MODEL",
                         help="Local Hugging Face model directory or Hub repo ID (e.g. Qwen/Qwen3-8B)")
     g_core.add_argument("out_pos", nargs="?", default=None, metavar="OUT",
-                        help="Output FITQ model folder (model.fitq + tokenizer/configs)")
+                        help="Output FITQ 2.0 model folder (weights + tokenizer/configs)")
+    g_adv = p.add_argument_group("Advanced")
+    add_targeting_arguments(p, hw_group=g_core, opt_group=g_core, adv_group=g_adv, show_all=show_all)
+
+    g_core.add_argument("--heal", action="store_true",
+                        help="Run optional +0 B accuracy healing after conversion (off by default)")
+    g_core.add_argument("--eval", action="store_true",
+                        help="Auto-run held-out accuracy evaluation after conversion -> <out>/eval_report.json")
     g_core.add_argument("--calib", dest="text", action="append", default=None, metavar="FILE",
-                        help="General calibration data replacing the built-in 7-domain pack (.jsonl/.txt/dir/packed/hf:dataset; repeatable)")
+                        help="Custom general calibration data replacing the built-in 7-domain pack (repeatable)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitFlagAction,
-                        help="GPUs to use: auto (default — all visible GPUs, auto-detects CUDA/ROCm/MPS) or IDs (e.g. 0,1)")
-    g_core.add_argument("--shard-gb", default="auto", metavar="auto|0|GIB",
-                        help="Output sharding in GiB: auto (default: 4 GiB shards when > 8 GiB on 2.0), 0 (single file), or GIB > 0")
-    g_core.add_argument("--eval", action="store_true",
-                        help="Auto-run fitq verify + held-out fitq eval -> <out>/eval_report.json")
+                        help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
     g_core.add_argument("-y", "--yes", action="store_true",
                         help="Skip confirmation prompt on > 1 hr runs (auto-skipped on non-TTY)")
     g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
 
-    g_adv = p.add_argument_group("Advanced")
-    add_targeting_arguments(p, hw_group=g_core, opt_group=g_core, adv_group=g_adv)
-
-    def _quantize_bits_arg(raw: str) -> int | float:
-        try:
-            return parse_bits(raw, snapshot="2.0-dev")
-        except ValueError as e:
-            raise argparse.ArgumentTypeError(str(e)) from None
-
-    _tier1_flags = frozenset({"--bpw", "--size", "--personalize", "--fast-conversion"})
-    _tier2_adv_flags = frozenset({
-        "--bits", "--max-codes", "--max-expert-codes", "--prefer-speed", "--table", "--embedding",
-        "--vision", "--mtp", "--role-widths", "--single-node", "--sensitivity", "--sensitivity-method", "--model-settings",
-    })
-    for act in p._actions:
-        if "--bits" in act.option_strings:
-            act.type = _quantize_bits_arg
-        elif "--table" in act.option_strings:
-            act.choices = list(dict.fromkeys((*automap.VALID_TABLE, *automap.VALID_TABLE_20)))
-        elif "--embedding" in act.option_strings:
-            act.choices = list(dict.fromkeys((*automap.VALID_EMBEDDING, *automap.VALID_EMBEDDING_20)))
-        if not show_all and act.option_strings:
-            if not any(o in _tier1_flags for o in act.option_strings) and act.dest not in ("text", "gpus", "shard_gb", "eval", "yes", "help"):
-                act.help = argparse.SUPPRESS
-        elif show_all and act.option_strings:
-            if not any(o in (_tier1_flags | _tier2_adv_flags) for o in act.option_strings) and act.dest not in ("text", "gpus", "shard_gb", "eval", "yes", "help"):
-                act.help = argparse.SUPPRESS
-
-    # Backward-compatible aliases + Tier 2 Advanced flags
+    # Hidden positional aliases + Tier 2 Advanced flags
     p.add_argument("--model", default=None, help=argparse.SUPPRESS)
     p.add_argument("--out", default=None, help=argparse.SUPPRESS)
-    g_adv.add_argument("--format", default=DEFAULT_FORMAT, choices=["2.0-dev", "2.0", "1.0"],
-                       help=H("FITQ container format (default: 2.0-dev; '1.0' selects frozen FITQ 1.0)"))
+    g_adv.add_argument("--shard-gb", default="auto", metavar="auto|0|GIB",
+                       help=H("Output sharding in GiB: auto (default: 4 GiB shards when > 8 GiB), 0 (single file), or GIB > 0"))
     g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
-                       help=H("Cyclic multi-start count on 2.0-dev (default: 1; 2 or 4 opt-in)"))
+                       help=H("Cyclic multi-start count (default: 1; 2 or 4 opt-in)"))
     g_adv.add_argument("--head", default=None, metavar="plain8|fq6|exact",
                        help=H("Output layer (lm_head) storage: plain8, fq6, exact, int8row, or CODE[:EFFORT] (default: auto)"))
     g_adv.add_argument("--mtp-code", default=None, metavar="CODE[:EFFORT]",
@@ -1472,31 +1345,25 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--coverage-rows", type=int, default=None, help=H("Extra MoE coverage rows (default: auto)"))
     g_adv.add_argument("--seq-len", default="2048", metavar="auto|N", help=H("Calibration sequence length (default: 2048)"))
     g_adv.add_argument("--long-calib-rows", type=int, default=None, metavar="N",
-                       help=H("Optional extra long-context calibration rows (default: 0; e.g. 16)"))
+                       help=H("Extra long-context calibration rows (default: 16)"))
     g_adv.add_argument("--long-seq-len", type=int, default=text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN, metavar="N",
                        help=H(f"Long-context sequence length (default: {text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN})"))
     g_adv.add_argument("--domain-weights", default=None, metavar="CAT=W,...", help=H("Custom calibration domain weights"))
     g_adv.add_argument("--pack-mode", default=DEFAULT_PACK_MODE, choices=("pack", "single-doc"),
                        help=H("Calibration row packing mode: single-doc (default) or pack"))
-    g_adv.add_argument("--heal", action="store_true", help=H("Run zero-byte (+0 B) FP32 s_row KL healing on FITQ 2.0 output after verify"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     g_adv.add_argument("--dry-run", action="store_true", help=H("Validate inputs and print stage plan JSON without running"))
 
-    # Quietly accepted backward-compatible / auto-tuned flags (kept working, omitted from --help)
+    # Quietly accepted internal / auto-tuned flags (kept working, omitted from --help)
     p.add_argument("--calib-bs", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--no-stitch", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--no-coverage-pad", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--sensitivity-max-tokens", default="1024", help=argparse.SUPPRESS)
     p.add_argument("--effort", default=None, help=argparse.SUPPRESS)
     p.add_argument("--hout-segment", default=None, help=argparse.SUPPRESS)
     p.add_argument("--coverage", default=None, help=argparse.SUPPRESS)
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help=argparse.SUPPRESS)
     p.add_argument("--offload-expert-chunk", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--expert-source", default="auto", choices=("auto", "mmap", "copy"), help=argparse.SUPPRESS)
-    p.add_argument("--stream-wave-size", default="auto", help=argparse.SUPPRESS)
-    p.add_argument("--clean-shard", default="auto", help=argparse.SUPPRESS)
-    p.add_argument("--allow-lowbit", action="store_true", help=argparse.SUPPRESS)
-    p.add_argument("--per-expert", action="store_true", dest="per_expert", default=None, help=argparse.SUPPRESS)
     return p
 
 
@@ -1551,57 +1418,29 @@ def _run_ingest_stage(stage: dict) -> int:
 def _run_plan_map_stage(
     stage: dict,
     *,
-    verify_lowbit_ctx: dict | None = None,
     single_gpu_env: dict[str, str] | None = None,
 ) -> int:
-    """Re-run unified ``automap.generate(..., alloc='sensitivity')`` after ``auto_sensitivity`` completes.
-
-    If any every-token dense unit is assigned a width strictly below its lowest probed width,
-    directly measures that unit's real KL at the proposed low width in a clean subprocess and re-solves.
-    """
+    """Re-run unified ``automap.generate(..., alloc='sensitivity')`` after sensitivity completes."""
+    _ = single_gpu_env
     cfg = stage["config"]
-    pm_fmt = str(cfg.get("fitq_format") or "1.0")
-    is_sm = bool(cfg.get("smart_moe", False))
+    pm_fmt = DEFAULT_FORMAT
     try:
         am_kw = build_automap_kwargs(
             cfg,
-            alloc=("fast" if is_sm else "sensitivity"),
+            alloc="sensitivity",
             sensitivity_dir=Path(cfg["sensitivity_dir"]),
             per_expert=cfg.get("per_expert"),
-            allow_lowbit=(True if pm_fmt == "2.0-dev" else bool(cfg.get("allow_lowbit", False))),
         )
-        if pm_fmt != "1.0":
-            am_kw["fmt"] = pm_fmt
-        if pm_fmt == "2.0-dev" and cfg.get("personal_sensitivity_dir") and cfg.get("personal_layer_weight") is None:
+        if cfg.get("personal_sensitivity_dir") and cfg.get("personal_layer_weight") is None:
             am_kw["personal_reserve_tol_pct"] = float(cfg.get("personal_reserve_tol_pct", _DEFAULT_PERSONAL_RESERVE_TOL_PCT))
-        if is_sm:
-            am_kw["smart_moe"] = True
         model_p = Path(cfg["model"])
         gen = automap.generate(model_p, **am_kw)
-        if not is_sm and verify_lowbit_ctx is not None:
-            gen = _run_verify_lowbit_for_plan_map(
-                model_p=model_p, cfg=cfg, gen=gen, am_kw=am_kw, pm_fmt=pm_fmt,
-                verify_lowbit_ctx=verify_lowbit_ctx, single_gpu_env=single_gpu_env,
-                run_stage_fn=_run_stage_subprocess, spawn_stage_fn=_spawn_stage_subprocess,
-                terminate_procs_fn=_terminate_procs, gpu_env_fn=_gpu_env,
-            )
         s = gen["summary"]
-        if pm_fmt == "1.0":
-            enforce_lowbit_gate(
-                bool(s.get("needs_lowbit")),
-                int(s.get("lowbit_params", 0)),
-                bool(cfg.get("allow_lowbit", False)),
-                error_cls=automap.AutoMapError,
-            )
         automap.write_width_map(gen["width_map"], Path(cfg["out_map"]))
         result_rec = {
             "head_width": str(s.get("head_width") or rules.HEAD_FAST_DEFAULT),
-            "bits": (
-                automap.nearest_valid_bits(s["target_bpw"])
-                if pm_fmt == "1.0"
-                else automap.nearest_valid_bits(s["target_bpw"], fmt=pm_fmt)
-            ),
-            "needs_lowbit": bool(s.get("needs_lowbit", False)),
+            "bits": automap.nearest_valid_bits(s["target_bpw"], fmt=pm_fmt),
+            "needs_lowbit": False,
             "per_expert": bool(s.get("per_expert", False)),
             "predicted_bpw": s["predicted_bpw"],
             "predicted_gb": s["predicted_gb"],
@@ -1836,11 +1675,8 @@ def main(argv: list[str] | None = None) -> int:
     from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
     reap_stale_fitq_shm()
     try:
-        pf_fmt = str(plan.get("fitq_format") or DEFAULT_FORMAT)
-        pf_info = (
-            automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None))
-            if pf_fmt == "1.0"
-            else automap.inspect_model(Path(plan["model"]), model_settings=getattr(a, "model_settings", None), fmt=pf_fmt)
+        pf_info = automap.inspect_model(
+            Path(plan["model"]), model_settings=getattr(a, "model_settings", None), fmt=DEFAULT_FORMAT,
         )
     except Exception:
         pf_info = {}
@@ -1896,26 +1732,8 @@ def main(argv: list[str] | None = None) -> int:
             if sname in ("ingest", "ingest_personal"):
                 rc = _run_ingest_stage(stage)
             elif sname == "plan_map":
-                sens_st = next((st_s for st_s in stages if st_s["name"] == "sensitivity"), None)
-                vl_ctx = None
-                if sens_st is not None and sens_st.get("module") == "fitq.budget.auto_sensitivity":
-                    s_argv = sens_st.get("argv") or []
-                    t_dir = s_argv[s_argv.index("--text") + 1] if "--text" in s_argv else str(work_dir / "calib")
-                    s_dev = s_argv[s_argv.index("--device") + 1] if "--device" in s_argv else ("cuda:0" if gpus else a.device)
-                    vl_ctx = {
-                        "text_dir": t_dir,
-                        "device": s_dev,
-                        "gpus": list(gpus),
-                        "ram_env": dict(ram_env),
-                        "single_node": "--single-node" in s_argv,
-                        "seed": (s_argv[s_argv.index("--seed") + 1] if "--seed" in s_argv else None),
-                        "offload_argv": [
-                            tok for flag in ("--offload-experts", "--offload-expert-chunk", "--expert-source")
-                            if flag in s_argv for tok in (flag, s_argv[s_argv.index(flag) + 1])
-                        ],
-                    }
-                rc = _run_plan_map_stage(stage, verify_lowbit_ctx=vl_ctx, single_gpu_env=single_gpu_env or None)
-            elif sname in ("sensitivity", "sensitivity_personal", "route_stats") and "multi_gpu" in stage:
+                rc = _run_plan_map_stage(stage, single_gpu_env=single_gpu_env or None)
+            elif sname in ("sensitivity", "sensitivity_personal") and "multi_gpu" in stage:
                 rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
             elif sname == "hout":
                 saved_hout = state.get("hout_exec_plan")

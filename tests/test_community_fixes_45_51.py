@@ -22,14 +22,7 @@ import torch
 import torch.nn as nn
 
 from fitq import verify
-from fitq.budget.auto_sensitivity import _sens_expert_source_mode
 from fitq.budget.probe_math import _rotated_standin_3d_multi
-from fitq.budget.sens_expert_src import (
-    _EXPERT_PENDING,
-    _EXPERT_SRC,
-    _expert_mode,
-    start_expert_source_session,
-)
 from fitq.convert.capture import HessianHooks, UpstreamTap
 from fitq.convert.families import base as fbase
 from fitq.convert.families._common import DEFAULT_OFFLOAD_TAP_CHUNK
@@ -339,20 +332,8 @@ def test_pr49_hout_wires_flag_and_driver_keeps_input_hessian_tap_budget():
 
 
 # ====================================================================================================
-# 5. PR #46: File-backed packed expert sources in sensitivity + S7 AsyncLayerBuildPrefetcher parity
+# 5. PR #46: In-place rotated stand-in 3D parity
 # ====================================================================================================
-def test_pr46_parse_sens_expert_source_mode_refuses_unknown(monkeypatch):
-    monkeypatch.delenv("FITQ_SENS_EXPERT_SOURCE", raising=False)
-    assert _sens_expert_source_mode() == "off"
-    for mode, want in (("off", "off"), ("force", "force"), ("auto", "auto"), ("Force", "force")):
-        monkeypatch.setenv("FITQ_SENS_EXPERT_SOURCE", mode)
-        assert _sens_expert_source_mode() == want
-    for bad in ("on", "yes", ""):
-        monkeypatch.setenv("FITQ_SENS_EXPERT_SOURCE", bad)
-        with pytest.raises(Exception, match="FITQ_SENS_EXPERT_SOURCE"):
-            _sens_expert_source_mode()
-
-
 def test_pr46_rotated_standin_3d_inplace_exact_and_refuses_multispec():
     """_rotated_standin_3d_multi(..., inplace=True) matches out-of-place bit-for-bit and refuses multi-spec."""
     torch.manual_seed(7)
@@ -374,152 +355,6 @@ def test_pr46_rotated_standin_3d_inplace_exact_and_refuses_multispec():
 
     with pytest.raises(ValueError, match="exactly one spec"):
         _rotated_standin_3d_multi(W_orig.clone(), [(7.0, 3.0), (15.0, None)], seed=13, inplace=True)
-
-
-def test_pr46_session_cleanup_restores_global_state(monkeypatch):
-    """start_expert_source_session cleanup restores blockfp_gpu toggle, build_layer, and clears registries."""
-
-    class _MockArch:
-        def read_layer(self, l, pool=None):
-            return {}
-
-        def build_layer(self, l, raw=None):
-            return nn.Linear(4, 4)
-
-    arch = _MockArch()
-    orig_build = arch.build_layer
-    monkeypatch.setenv("FITQ_SENS_EXPERT_SOURCE", "force")
-    mode, on_build, cleanup = start_expert_source_session(arch, torch.device("cpu"))
-    assert mode == "force"
-    assert on_build is not None
-    assert blockfp_gpu._FILEBACKED_BLOCK_SOURCE is True
-    assert arch.build_layer is not orig_build
-    cleanup()
-    assert blockfp_gpu._FILEBACKED_BLOCK_SOURCE is False
-    assert arch.build_layer == orig_build
-    assert "build_layer" not in arch.__dict__
-    assert _expert_mode() == "off"
-    assert len(_EXPERT_SRC) == 0
-    assert len(_EXPERT_PENDING) == 0
-
-
-def _sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 22), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def _build_wordlevel_tokenizer(model_dir: Path, text_files: list[Path]) -> None:
-    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
-    from transformers import PreTrainedTokenizerFast
-
-    cfg = json.loads((model_dir / "config.json").read_text(encoding="utf-8"))
-    vocab_size = int(cfg.get("vocab_size") or cfg["text_config"]["vocab_size"])
-    text = "".join(p.read_text(errors="ignore") for p in text_files)
-    specials = ["<unk>", "<s>", "</s>", "<pad>"]
-    chars = [c for c, _ in Counter(text).most_common(vocab_size - len(specials))]
-    vocab = {t: i for i, t in enumerate(specials + chars)}
-    tok = Tokenizer(models.WordLevel(vocab=vocab, unk_token="<unk>"))
-    tok.pre_tokenizer = pre_tokenizers.Split(pattern="", behavior="isolated")
-    tok.decoder = decoders.Fuse()
-    fast = PreTrainedTokenizerFast(
-        tokenizer_object=tok, unk_token="<unk>", bos_token="<s>", eos_token="</s>", pad_token="<pad>"
-    )
-    fast.save_pretrained(str(model_dir))
-
-
-def _assert_json_close(a, b, *, rtol: float = 1e-12, atol: float = 1e-12, path: str = "$") -> None:
-    if isinstance(a, dict) and isinstance(b, dict):
-        assert set(a.keys()) == set(b.keys()), f"key mismatch at {path}: {set(a) ^ set(b)}"
-        for k in a:
-            _assert_json_close(a[k], b[k], rtol=rtol, atol=atol, path=f"{path}.{k}")
-    elif isinstance(a, list) and isinstance(b, list):
-        assert len(a) == len(b), f"len mismatch at {path}: {len(a)} != {len(b)}"
-        for i, (va, vb) in enumerate(zip(a, b)):
-            _assert_json_close(va, vb, rtol=rtol, atol=atol, path=f"{path}[{i}]")
-    elif isinstance(a, float) or isinstance(b, float):
-        assert isinstance(a, (int, float)) and isinstance(b, (int, float)), f"type mismatch at {path}"
-        assert abs(float(a) - float(b)) <= atol + rtol * max(abs(float(a)), abs(float(b))), (
-            f"value mismatch at {path}: {a!r} vs {b!r}"
-        )
-    else:
-        assert a == b, f"mismatch at {path}: {a!r} != {b!r}"
-
-
-def test_pr46_filebacked_experts_bit_transparent_and_s7_async(tmp_path):
-    """4-arm sweep (unset/auto/force/off) on mxfp4 fixture:
-      - CPU: 100% byte-identical sensitivity.json across all 4 arms + src_anon_bytes == 0.
-      - CUDA (when available): exercises S7 AsyncLayerBuildPrefetcher + fast_build_layer with <= 1e-12
-        parity (1-ULP FP64 reduction) and src_anon_bytes == 0 on every source-carrying layer."""
-    from tests.test_ergo_family import _make_synthetic_ergo_dir
-
-    model = tmp_path / "ergo-mxfp4"
-    _make_synthetic_ergo_dir(model, mxfp4=True, n_layers=2)
-    calib = tmp_path / "calib.txt"
-    calib.write_text(("the quick brown fox jumps over the lazy dog. " * 64 + "\n") * 4, encoding="utf-8")
-    _build_wordlevel_tokenizer(model, [calib])
-
-    def _mk_env(mode: str | None, *, cuda: bool) -> dict[str, str]:
-        env = {**os.environ, "PYTHONPATH": str(REPO_ROOT)}
-        if not cuda:
-            env["CUDA_VISIBLE_DEVICES"] = ""
-        if mode is None:
-            env.pop("FITQ_SENS_EXPERT_SOURCE", None)
-        else:
-            env["FITQ_SENS_EXPERT_SOURCE"] = mode
-        return env
-
-    packed = tmp_path / "packed"
-    r_ing = subprocess.run(
-        [sys.executable, "-m", "fitq.text.ingest", "--model", str(model),
-         "--specs", str(calib), "--out", str(packed), "--rows", "16", "--seq-len", "64"],
-        env=_mk_env(None, cuda=False), capture_output=True, text=True, timeout=300,
-    )
-    assert r_ing.returncode == 0, f"ingest failed: {r_ing.stderr[-800:]}"
-
-    arms = {"A0": None, "A1": "auto", "A2": "force", "A3": "off"}
-    devices_to_test = [("cpu", False)] + ([("cuda", True)] if torch.cuda.is_available() else [])
-    for dev_arg, is_cuda in devices_to_test:
-        shas: dict[str, str] = {}
-        objs: dict[str, dict] = {}
-        blobs: dict[str, str] = {}
-        for tag, mode in arms.items():
-            out = tmp_path / f"{dev_arg}_{tag}"
-            r = subprocess.run(
-                [sys.executable, "-m", "fitq.budget.auto_sensitivity", "--model", str(model),
-                 "--text", str(packed), "--out", str(out), "--device", dev_arg, "--seed", "0"],
-                env=_mk_env(mode, cuda=is_cuda), capture_output=True, text=True, timeout=600,
-            )
-            blob = r.stdout + r.stderr
-            assert r.returncode == 0, f"{dev_arg}/{tag} failed rc={r.returncode}: {blob[-1000:]}"
-            sj = out / "sensitivity.json"
-            assert sj.is_file(), f"{dev_arg}/{tag}: missing sensitivity.json"
-            shas[tag] = _sha256_file(sj)
-            objs[tag] = json.loads(sj.read_text(encoding="utf-8"))
-            blobs[tag] = blob
-
-        if not is_cuda:
-            assert len(set(shas.values())) == 1, f"CPU sensitivity.json differs across arms: {shas}"
-        else:
-            for tag in ("A1", "A2", "A3"):
-                _assert_json_close(objs["A0"], objs[tag], rtol=1e-12, atol=1e-12)
-
-        for tag in ("A0", "A3"):
-            assert "sens-expert-src" not in blobs[tag], f"{dev_arg}/{tag}: unexpected sens-expert-src output"
-        n_source_layers = 0
-        for tag in ("A1", "A2"):
-            lines = [ln for ln in blobs[tag].splitlines() if "sens-expert-src: layer=" in ln]
-            assert lines, f"{dev_arg}/{tag}: expected per-layer sens-expert-src inventory lines"
-            assert "sens-expert-src: mode " in blobs[tag]
-            for ln in lines:
-                fields = dict(kv.split("=", 1) for kv in ln.split() if "=" in kv)
-                if int(fields["src_tensors"]) > 0:
-                    n_source_layers += 1
-                    assert int(fields["src_anon_bytes"]) == 0, f"{dev_arg}/{tag}: anon copy retained: {ln}"
-                    assert int(fields["src_file_bytes"]) > 0, f"{dev_arg}/{tag}: missing file-backed bytes: {ln}"
-        assert n_source_layers > 0, f"{dev_arg}: expected at least one layer with file-backed packed expert sources"
 
 
 # ====================================================================================================

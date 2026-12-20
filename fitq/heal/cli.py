@@ -45,55 +45,72 @@ def build_heal_stage_argv(
     return argv
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+class _HealArgumentParser(argparse.ArgumentParser):
+    """Support ``--help-all`` for advanced healing flags."""
+
+    def parse_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        if "--help-all" in raw:
+            parser(show_all=True).print_help()
+            raise SystemExit(0)
+        return super().parse_args(raw, namespace)
+
+
+def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
+    H = (lambda text: text) if show_all else (lambda _text: argparse.SUPPRESS)
+    p = _HealArgumentParser(
         prog="fitq heal",
         description=(
-            "Zero-byte (+0 B) FP32 row-scale (s_row) KL healing for FITQ 2.0 checkpoints (single or multi-GPU). "
-            "Recommended when base KL >= 0.06 (Dense <= 3.5 bpw, MoE <= 2.75 bpw)."
+            "Zero-byte (+0 B) post-quantization accuracy healing for FITQ 2.0 checkpoints (single or multi-GPU)."
         ),
+        epilog=(None if show_all else "Run 'fitq heal --help-all' for optimizer and memory tuning flags."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("orig", help="Original unquantized Hugging Face model directory")
-    p.add_argument("quant", help="Input FITQ 2.0-dev model directory (or .fitq file)")
-    p.add_argument("--out", default=None, help="Output directory for healed FITQ 2.0 checkpoint (mutually exclusive with --in-place)")
-    p.add_argument("--in-place", action="store_true", help="Atomically patch the input checkpoint in place after full verification")
-    p.add_argument("--gpus", default="auto", metavar="auto|IDS", help="GPUs to use: auto (all visible GPUs) or comma-separated IDs (e.g. 0,1)")
-    p.add_argument("--device", default="auto", help="Single-device override when --gpus is not multi-GPU (auto, cuda:0, cpu)")
-    p.add_argument("--steps", type=int, default=60, help="Optimization steps (default: 60)")
-    p.add_argument("--batch-rows", type=int, default=4, help="Global batch rows per step across all GPUs (default: 4)")
-    p.add_argument("--lr", "--lr-max", dest="lr_max", type=float, default=6e-4, help="Peak AdamW learning rate (default: 6e-4)")
-    p.add_argument("--lr-min", type=float, default=6e-5, help="Cosine floor learning rate (default: 6e-5)")
-    p.add_argument("--warmup-steps", type=int, default=6, help="Linear warmup steps (default: 6)")
-    p.add_argument("--weight-decay", type=float, default=2e-2, help="AdamW weight decay on s_row deltas (default: 2e-2)")
-    p.add_argument("--loss", default="fwd_kl", choices=("fwd_kl", "mix70"), help="Distillation loss (default: fwd_kl)")
-    p.add_argument("--calib", dest="text", default=None, help="Calibration text (.jsonl/.jsonl.gz/.txt or packed dir; default: bundled 7-domain pack)")
+    g_core = p.add_argument_group("Everyday Options")
+    g_core.add_argument("orig", help="Original unquantized Hugging Face model directory")
+    g_core.add_argument("quant", help="Input FITQ 2.0 model directory (or .fitq file)")
+    g_core.add_argument("-o", "--out", default=None, help="Output directory for healed checkpoint (default: <quant>-healed)")
+    g_core.add_argument("--in-place", action="store_true", help="Patch the input checkpoint in place after full verification")
+    g_core.add_argument("--personalize", default=None, metavar="PATH", help="Personal sessions (.jsonl/.jsonl.gz or packed dir); auto-enables general guard and reversible rollback sidecar")
+    g_core.add_argument("--calib", dest="text", default=None, metavar="FILE", help="Calibration text (.jsonl/.jsonl.gz/.txt or packed dir; default: bundled 7-domain pack)")
     p.add_argument("--text", dest="text", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    p.add_argument("--personalize", default=None, metavar="PATH", help="Personal sessions (.jsonl/.jsonl.gz or packed dir); automatically enables general guard validation and reversible rollback sidecar")
-    p.add_argument("--val-text", default=None, help="Optional explicit held-out validation text (.jsonl/.jsonl.gz)")
-    p.add_argument("--guard-calib", "--guard-text", dest="guard_text", default=None, help="Optional general safety-gate validation set (.jsonl/.jsonl.gz or packed dir)")
-    p.add_argument("--guard-rows", type=int, default=28, help="Validation rows sampled from --guard-calib (default: 28)")
-    p.add_argument("--guard-max-regress-pct", type=float, default=0.5, help="Max allowed general guard KL regression %% before rejecting a heal step (default: 0.5)")
-    p.add_argument("--train-rows", type=int, default=256, help="Training rows sampled from --calib (default: 256)")
-    p.add_argument("--val-rows", type=int, default=42, help="Validation rows held out for best-step & alpha selection (default: 42)")
-    p.add_argument("--seq-len", type=int, default=2048, help="Sequence length for teacher cache & healing (default: 2048)")
-    p.add_argument("--eval-every", type=int, default=20, help="Validation cadence in steps (default: 20)")
-    p.add_argument("--early-stop-patience", type=int, default=0, help="Stop after N non-improving validations (0 = disabled)")
-    p.add_argument("--micro-bs", type=int, default=None, help="Override per-GPU micro-batch rows (default: auto from free VRAM)")
-    p.add_argument("--ckpt-every", type=int, default=None, help="Override layer checkpointing cadence: 0=none, 1=every layer, k=every k-th (default: auto)")
-    p.add_argument("--logit-chunk", type=int, default=None, help="Override vocabulary KL token chunk size (default: auto)")
-    p.add_argument("--eval-bs", type=int, default=None, help="Override validation batch rows (default: auto)")
-    p.add_argument("--offload-q", action="store_true", default=None, help="Force pinned-CPU uint8 weight offload (auto-enabled on 24 GB GPUs)")
-    p.add_argument("--no-offload-q", dest="offload_q", action="store_false", help="Force GPU-resident uint8 weights")
-    p.add_argument("--exact-hilo", action="store_true", help="Use 3-GEMM BF16 hi/lo forward instead of fast 1-GEMM BF16 Tensor Core default")
-    p.add_argument("--teacher-cache", default=None, help="Path to reuse/save BF16 teacher activation cache (.pt)")
-    p.add_argument("--work", default=None, help="Scratch directory for splits and teacher cache")
-    p.add_argument("--report", default=None, help="Optional JSON receipt output path")
-    p.add_argument("--rollback-out", default=None, help="Save original FP32 s_row scales to a reversible safetensors sidecar before patching")
-    p.add_argument("--revert", default=None, metavar="SIDECAR", help="Revert a healed checkpoint back to its exact original FP32 s_row scales using SIDECAR")
-    p.add_argument("--controls", action="store_true", help="Run planted Controls A/B before training")
-    p.add_argument("--seed", type=int, default=123, help="Random seed (default: 123)")
-    p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
-    p.add_argument("--dry-run", action="store_true", help="Validate arguments and print JSON plan without running")
+    g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
+    g_core.add_argument("--revert", default=None, metavar="SIDECAR", help="Revert a healed checkpoint back to its original scales using its rollback sidecar")
+    g_core.add_argument("--report", default=None, metavar="FILE", help="Optional JSON summary report path")
+    g_core.add_argument("--dry-run", action="store_true", help="Validate arguments and print plan JSON without running")
+    g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
+
+    g_adv = p.add_argument_group("Advanced")
+    g_adv.add_argument("--device", default="auto", help=H("Single-device override when not multi-GPU (auto, cuda:0, cpu)"))
+    g_adv.add_argument("--steps", type=int, default=60, help=H("Optimization steps (default: 60)"))
+    g_adv.add_argument("--batch-rows", type=int, default=4, help=H("Global batch rows per step across all GPUs (default: 4)"))
+    g_adv.add_argument("--lr", "--lr-max", dest="lr_max", type=float, default=6e-4, help=H("Peak AdamW learning rate (default: 6e-4)"))
+    g_adv.add_argument("--lr-min", type=float, default=6e-5, help=H("Cosine floor learning rate (default: 6e-5)"))
+    g_adv.add_argument("--warmup-steps", type=int, default=6, help=H("Linear warmup steps (default: 6)"))
+    g_adv.add_argument("--weight-decay", type=float, default=2e-2, help=H("AdamW weight decay on scale deltas (default: 2e-2)"))
+    g_adv.add_argument("--loss", default="fwd_kl", choices=("fwd_kl", "mix70"), help=H("Distillation loss (default: fwd_kl)"))
+    g_adv.add_argument("--val-text", default=None, help=H("Optional explicit held-out validation text (.jsonl/.jsonl.gz)"))
+    g_adv.add_argument("--guard-calib", "--guard-text", dest="guard_text", default=None, help=H("Optional general safety-gate validation set (.jsonl/.jsonl.gz or packed dir)"))
+    g_adv.add_argument("--guard-rows", type=int, default=28, help=H("Validation rows sampled from --guard-calib (default: 28)"))
+    g_adv.add_argument("--guard-max-regress-pct", type=float, default=0.5, help=H("Max allowed general guard KL regression %% before rejecting a step (default: 0.5)"))
+    g_adv.add_argument("--train-rows", type=int, default=256, help=H("Training rows sampled from --calib (default: 256)"))
+    g_adv.add_argument("--val-rows", type=int, default=42, help=H("Validation rows held out for best-step selection (default: 42)"))
+    g_adv.add_argument("--seq-len", type=int, default=2048, help=H("Sequence length for healing (default: 2048)"))
+    g_adv.add_argument("--eval-every", type=int, default=20, help=H("Validation cadence in steps (default: 20)"))
+    g_adv.add_argument("--early-stop-patience", type=int, default=0, help=H("Stop after N non-improving validations (0 = disabled)"))
+    g_adv.add_argument("--micro-bs", type=int, default=None, help=H("Override per-GPU micro-batch rows (default: auto from free VRAM)"))
+    g_adv.add_argument("--ckpt-every", type=int, default=None, help=H("Override layer checkpointing cadence: 0=none, 1=every layer, k=every k-th (default: auto)"))
+    g_adv.add_argument("--logit-chunk", type=int, default=None, help=H("Override vocabulary KL token chunk size (default: auto)"))
+    g_adv.add_argument("--eval-bs", type=int, default=None, help=H("Override validation batch rows (default: auto)"))
+    g_adv.add_argument("--offload-q", action="store_true", default=None, help=H("Force pinned-CPU weight offload (auto-enabled on 24 GB GPUs)"))
+    g_adv.add_argument("--no-offload-q", dest="offload_q", action="store_false", help=H("Force GPU-resident weights"))
+    g_adv.add_argument("--exact-hilo", action="store_true", help=H("Use 3-GEMM BF16 hi/lo forward instead of fast 1-GEMM default"))
+    g_adv.add_argument("--teacher-cache", default=None, help=H("Path to reuse/save BF16 teacher activation cache (.pt)"))
+    g_adv.add_argument("--work", default=None, help=H("Scratch directory for splits and teacher cache"))
+    g_adv.add_argument("--rollback-out", default=None, help=H("Save original scales to a reversible safetensors sidecar before patching"))
+    g_adv.add_argument("--seed", type=int, default=123, help=H("Random seed (default: 123)"))
+    g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
+    p.add_argument("--controls", action="store_true", help=argparse.SUPPRESS)
     return p
 
 

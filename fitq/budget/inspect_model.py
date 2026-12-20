@@ -394,7 +394,7 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
     ))
 
 
-def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "1.0") -> dict:
+def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: str = "2.0-dev") -> dict:
     """Inspect ``config.json`` + safetensors headers only and build allocation units & memory metadata."""
     if fmt not in ("1.0", "2.0-dev"):
         raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
@@ -816,7 +816,6 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
 
     from fitq.convert.settings import compute_carry_spec
 
-    kv_spec = mem.extract_kv_spec(cfg, st)
     max_layer_p = max(layer_params.values(), default=0)
     carry = compute_carry_spec(cfg, st, n_layers)
     hc_mult = carry.hc_mult
@@ -833,7 +832,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
 
     return {
         "model_dir": str(model_dir), "model_settings": st.name if st is not None else None,
-        "settings": st, "config": cfg, "kv_spec": kv_spec, "n_layers": n_layers, "n_apps": n_apps,
+        "settings": st, "config": cfg, "n_layers": n_layers, "n_apps": n_apps,
         "hc_mult": hc_mult, "has_history": has_history, "carry_mult": carry_mult,
         "hidden_size": hidden_size, "is_moe": is_moe, "topk": topk, "n_experts": n_experts,
         "loop_passes": loop_passes, "total_params": total_params,

@@ -330,7 +330,7 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
     """User-supplied .txt, tool-call JSONL, mixed-length docs, and quantize --no-stitch all avoid stitching & drop bugs."""
     import torch
     from fitq import quantize
-    from fitq.budget import auto_sensitivity
+    from fitq.text.schema import stratified_row_indices
 
     tok = _AsciiTok()
 
@@ -412,8 +412,8 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
     assert "get_weather" in rendered_fb
     assert "Need to call get_weather." in rendered_fb
 
-    # 4. auto_sensitivity prioritizes unbroken rows ahead of stitched rows within each domain
-    chosen = auto_sensitivity._stratified_row_indices(
+    # 4. stratified_row_indices prioritizes unbroken rows ahead of stitched rows within each domain
+    chosen = stratified_row_indices(
         ["chat", "chat", "code", "code"],
         max_rows=2,
         is_unbroken=[False, True, False, True],

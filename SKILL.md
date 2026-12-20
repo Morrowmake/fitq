@@ -122,7 +122,7 @@ fitq drafter <DRAFTER_SRC> <OUT> <OUT_DRAFTER>
 
 ### Under the Hood (Composable Stages)
 Power users who want custom per-layer width maps or multi-bitrate sweeps can run individual stages directly:
-- **Measure sensitivity once:** `python -m fitq.budget.fisher_sens --model <MODEL> --text <CALIB> --out <SENS_DIR> --format 2.0-dev` (or legacy `python -m fitq.budget.auto_sensitivity`)
+- **Measure sensitivity once:** `python -m fitq.budget.fisher_sens --model <MODEL> --text <CALIB> --out <SENS_DIR>`
 - **Synthesize or hand-edit a per-layer width map (`qf-widthmap/1`):** `python -m fitq.budget.automap` (or `fitq plan <MODEL> --bpw 3.2 --sensitivity <SENS_DIR> --write-map my_map.json`), then pass `--width-map my_map.json` to `fitq convert`.
 - **Direct low-level converter driver:** `python -m fitq.convert.driver --model <MODEL> --text <CALIB> --bits 4 --format 2.0-dev --width-map my_map.json --out <OUT>`
 

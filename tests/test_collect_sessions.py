@@ -833,12 +833,13 @@ def test_collect_cli_dry_run_filters_and_write(tmp_path: Path, capsys):
     build_codex_fixture(home)
     build_antigravity_fixture(home)
 
-    # Help check: plain English, zero internal jargon, lists all 6 harnesses
+    # Help check: plain English, zero internal jargon, lists all 6 harnesses; advanced flags in --help-all
     help_txt = collect_cli.parser().format_help()
+    help_all_txt = collect_cli.parser(show_all=True).format_help()
     for h in fq_sessions.HARNESS_NAMES:
         assert h in help_txt
     assert "--dry-run" in help_txt
-    assert "--no-redact" in help_txt
+    assert "--no-redact" in help_all_txt
 
     # Top-level fitq --help exposes fitq collect
     r_top = subprocess.run([sys.executable, "-m", "fitq", "--help"], capture_output=True, text=True)
@@ -1068,19 +1069,6 @@ def test_personal_data_direct_autodetect_hash_and_ingest(tmp_path: Path):
     assert plan.get("expert_safe_floor", False) is True
     assert plan["personalize_sha256"] and len(plan["personalize_sha256"]) == 64
 
-    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
-        fq_quantize.build_plan(
-            fq_quantize.parser().parse_args([
-                str(model_stub),
-                str(tmp_path / "q_out_v1"),
-                "--bpw", "4.0",
-                "--format", "1.0",
-                "--personalize", str(home / ".claude" / "projects"),
-                "--calib", str(out_ing),
-                "--device", "cpu",
-                "--dry-run",
-            ])
-        )
 
 
 def test_real_multi_tokenizer_roundtrip_and_mcp_kl_mask(tmp_path: Path):

@@ -167,65 +167,31 @@ def test_fitq20_plain8_unlocked_for_routed_experts_high_bpw(tmp_path: Path):
 
 
 def test_fitq20_full_ladder_always_unlocked_ignores_allow_lowbit_false(tmp_path: Path):
-    """FITQ 2.0-dev never silently clamps cold experts at >= fq3 even when allow_lowbit=False is passed."""
+    """FITQ 2.0 unlocks the full fq0p5..plain8 ladder natively without clamping cold experts at >= fq3."""
     mdir = _make_moe_model(tmp_path / "moe20_lb")
     sdir = _make_moe_sens_20(tmp_path / "sens20_lb")
 
     r_true = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
     )
-    r_false = automap.generate(
-        mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=False, fmt="2.0-dev", depth_rebalance_beta=0.0,
-    )
-    assert r_false["width_map"] == r_true["width_map"]
-    assert r_false["summary"]["predicted_bpw"] == r_true["summary"]["predicted_bpw"]
-    assert r_false["summary"]["needs_lowbit"] is False
-    exp_bits = [automap.WIDTH_BITS_20[w] for k, w in r_false["width_map"]["groups"].items() if ".experts." in k]
+    exp_bits = [automap.WIDTH_BITS_20[w] for k, w in r_true["width_map"]["groups"].items() if ".experts." in k]
     assert min(exp_bits) < 3.0, f"expected cold experts < fq3 at 3.20 bpw on 2.0-dev, got min={min(exp_bits)}"
 
     # Unlocking plain8 in candidate pool at 3.20 bpw must not regress proxy damage vs capping experts at <= fq6
     r_cap6 = automap.generate(
         mdir, bpw=3.20, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
+        per_expert=True, fmt="2.0-dev", depth_rebalance_beta=0.0,
         role_widths={"experts": tuple(w for w in automap._PEREXPERT_CAND_WIDTHS_20 if w != "8")},
     )
     assert r_true["summary"]["predicted_damage_proxy"] <= r_cap6["summary"]["predicted_damage_proxy"] + 1e-6
 
-    # fitq plan (default 2.0-dev, no --allow-lowbit) must also unlock < fq3 cold experts identically
+    # fitq plan (default FITQ 2.0) must unlock < fq3 cold experts identically
     p_args = fitq_plan.parser().parse_args([
         "--model", str(mdir), "--bpw", "3.20", "--sensitivity", str(sdir), "--depth-rebalance-beta", "0.0",
     ])
     p_res = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(p_args))
     assert p_res["width_map"] == r_true["width_map"]
-    assert p_res["summary"]["needs_lowbit"] is False
-
-
-def test_fitq10_frozen_enforces_allow_lowbit_and_max_bits_6(tmp_path: Path):
-    """Frozen FITQ 1.0 keeps max_bits=6.0 for per-expert maps and strictly enforces allow_lowbit=False (>= 3.0)."""
-    assert "8" not in automap._PEREXPERT_CAND_WIDTHS
-
-    mdir = _make_moe_model(tmp_path / "moe10")
-    sdir = _make_moe_sens_10(tmp_path / "sens10")
-
-    # 1. allow_lowbit=False strictly clamps >= 3.0 bpw on FITQ 1.0
-    r10_nolb = automap.generate(
-        mdir, bpw=3.40, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=False, fmt="1.0", depth_rebalance_beta=0.0,
-    )
-    for k, w in r10_nolb["width_map"]["groups"].items():
-        if ".experts." in k:
-            assert WIDTH_BITS[w] >= 3.0 - 1e-9, f"FITQ 1.0 leaked {w} < 3.0 under allow_lowbit=False"
-
-    # 2. FITQ 1.0 per-expert allocator still respects max_bits=6.0 (never assigns plain8 to routed experts)
-    r10_hi = automap.generate(
-        mdir, bpw=6.50, alloc="sensitivity", sensitivity_dir=sdir,
-        per_expert=True, allow_lowbit=True, fmt="1.0", depth_rebalance_beta=0.0,
-    )
-    for k, w in r10_hi["width_map"]["groups"].items():
-        if ".experts." in k:
-            assert WIDTH_BITS[w] <= 6.0 + 1e-9, f"FITQ 1.0 unexpectedly unlocked {w} > 6.0 on {k}"
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for mixed fq6+plain8 GPU round_experts test")

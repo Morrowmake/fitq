@@ -559,53 +559,7 @@ def run_parallel_shard_merge(
 
     eff_clean_cache_dir: Path | None = Path(mg["clean_cache_dir"]) if mg.get("clean_cache_dir") else None
     shm_clean_dir: Path | None = None
-    if (
-        is_sens
-        and mg.get("clean_argv")
-        and eff_clean_cache_dir is not None
-        and not (eff_clean_cache_dir / "clean_meta.json").is_file()
-    ):
-        clean_argv_eff = list(mg["clean_argv"])
-        model_arg = _extract_flag_value(clean_argv_eff, "--model")
-        is_auto_clean = False
-        if merge_out_dir is not None:
-            try:
-                is_auto_clean = eff_clean_cache_dir.resolve().parent == merge_out_dir.resolve()
-            except OSError:
-                is_auto_clean = False
-        if is_auto_clean and model_arg:
-            from fitq.budget.memory import estimate_sens_clean_cache_bytes
-
-            mr_raw = _extract_flag_value(clean_argv_eff, "--max-rows")
-            mt_raw = _extract_flag_value(clean_argv_eff, "--max-tokens")
-            text_arg = _extract_flag_value(clean_argv_eff, "--text")
-            try:
-                mr_i = int(mr_raw) if mr_raw is not None else 32
-                mt_i = int(mt_raw) if mt_raw is not None else 1024
-            except ValueError:
-                mr_i, mt_i = 32, 1024
-            est_mr_i = mr_i
-            if text_arg and (Path(text_arg) / "valid_mask.pt").is_file():
-                # single-doc mode may scale sensitivity rows up to 2x (cap 64) to match packed active tokens
-                est_mr_i = max(mr_i, min(64, mr_i * 2))
-            est_cc_b = estimate_sens_clean_cache_bytes(model_arg, max_rows=est_mr_i, max_tokens=mt_i)
-            cand_shm = select_shm_clean_cache_dir(eff_clean_cache_dir, est_cc_b, shm_root=shm_root)
-            if cand_shm is not None:
-                shm_clean_dir = cand_shm
-                eff_clean_cache_dir = cand_shm
-                _ACTIVE_SHM_DIRS.add(shm_clean_dir)
-                clean_argv_eff = _rewrite_flag_value(clean_argv_eff, "--clean-cache", str(shm_clean_dir))
-                for ws in waves:
-                    for sh in ws:
-                        if "--clean-cache" in sh["argv"] or any(t.startswith("--clean-cache=") for t in sh["argv"]):
-                            sh["argv"] = _rewrite_flag_value(sh["argv"], "--clean-cache", str(shm_clean_dir))
-                print(
-                    f"[fitq quantize] stage=sensitivity using /dev/shm fast path for clean_cache "
-                    f"(est {(est_cc_b or 0) / 1e9:.2f} GB) -> {shm_clean_dir}",
-                    flush=True,
-                )
-    else:
-        clean_argv_eff = list(mg.get("clean_argv") or [])
+    clean_argv_eff = list(mg.get("clean_argv") or [])
 
     from fitq.convert.runtime.ux import shm_signal_guard, write_shm_owner_meta
     if shm_clean_dir is not None:

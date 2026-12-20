@@ -224,14 +224,13 @@ def test_small_sample_shrinkage_and_legacy_bypass_refusal(tmp_path: Path) -> Non
     with pytest.raises(ValueError, match="requires a general sensitivity baseline"):
         build_all_sensitivity_stages(
             personal_data=str(tmp_path / "p.jsonl"), personal_is_prebuilt=False,
-            uses_looped_hybrid=False, uses_fisher_sens=False, uses_smart_moe=False,
-            runs_auto_sensitivity=False, model_dir=tmp_path, effective_text_dir=tmp_path,
-            work_dir=tmp_path, effective_width_map=None, stage_device="cpu", gpus="0",
-            quality="standard", opts={"sensitivity": None}, offload_argv=[], eff_seq_len=2048,
-            eff_calib_rows=64, eff_base_rows=64, pack_mode="single-doc", no_stitch=False,
-            trust_remote_code=False, eff_probe_pair="fq3_eq", seed_explicit=False, seed_val=0,
-            max_host_ram_bytes=None, starts=1, sens_max_tokens_arg="2048", stream_wave_size="1",
-            clean_shard="off", per_expert_opt=None, eff_allow_lowbit=True, fitq_fmt="2.0-dev",
+            uses_looped_hybrid=False, uses_fisher_sens=False,
+            model_dir=tmp_path, effective_text_dir=tmp_path,
+            work_dir=tmp_path, effective_width_map=None, stage_device="cpu", gpus=["0"],
+            opts={"sensitivity": None}, offload_argv=[], eff_seq_len=2048,
+            eff_calib_rows=64, pack_mode="single-doc", no_stitch=False,
+            trust_remote_code=False, seed_explicit=False, seed_val=0,
+            max_host_ram_bytes=None, per_expert_opt=None, fitq_fmt="2.0-dev",
         )
 
 

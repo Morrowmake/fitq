@@ -15,7 +15,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from fitq.budget import auto_sensitivity, probe_math
+from fitq.budget import probe_math, sens_clean
 from fitq.budget.rules import WIDTH_ORDER
 from fitq.convert import hout
 from fitq.text import ingest
@@ -226,66 +226,15 @@ def test_ingest_kl_mask_generation_chat_windowing_eos_and_inference(tmp_path: Pa
             assert bool(inferred_noburn[r].all())
 
 
-def test_stream_kl_batched_masked_planted_control_and_window_selection(tmp_path: Path):
-    """Planted-failure control: huge hidden perturbation on masked-out prompt positions yields exact 0.0 KL,
-    while perturbation on assistant prediction position yields exact next-token KL matching fitq/eval.py."""
-    torch.manual_seed(7)
-    B, S, D, V = 2, 16, 8, 32
-    W = torch.randn(V, D)
-    h_ref = torch.randn(B, S, D)
-
-    class _MinArch:
-        def logits(self, h, w):
-            return h @ w.T
-
-    arch = _MinArch()
-    # Row 0: assistant tokens at indices [8, 12) -> predicted by hidden states t in [7, 11)!
-    # Row 1: all-False mask (tests safe fallback to all S-1 positions, no NaN/div0!)
-    kl_mask = torch.zeros((B, S), dtype=torch.bool)
-    kl_mask[0, 8:12] = True
-
-    # Planted control A: massive +50 perturbation ONLY on masked-out positions (t not in 7..10, incl. t=11..15 and t=0..6!)
-    h_prompt_noise = h_ref.clone()
-    h_prompt_noise[0, :7] += 50.0
-    h_prompt_noise[0, 11:] += 50.0
-    kl_prompt = auto_sensitivity._stream_kl_batched(
-        arch, h_ref, W, [h_prompt_noise], torch.device("cpu"), torch.float32, mode="hidden", kl_mask=kl_mask,
-    )[0]
-    assert kl_prompt[0] == 0.0, f"masked-out prompt perturbation leaked into KL: {kl_prompt[0]}"
-    assert kl_prompt[1] == 0.0  # row 1 unperturbed
-
-    # Planted control B: perturbation at t=7 (predicts first assistant token j=8!) MUST produce exact manual KL!
-    h_asst_noise = h_ref.clone()
-    h_asst_noise[0, 7] += 2.0
-    kl_asst = auto_sensitivity._stream_kl_batched(
-        arch, h_ref, W, [h_asst_noise], torch.device("cpu"), torch.float32, mode="hidden", kl_mask=kl_mask,
-    )[0]
-    lp0 = F.log_softmax((h_ref[0, 7:11] @ W.T).float(), dim=-1)
-    lpq = F.log_softmax((h_asst_noise[0, 7:11] @ W.T).float(), dim=-1)
-    want_kl0 = float((lp0.exp() * (lp0 - lpq)).sum().item()) / 4.0
-    assert kl_asst[0] == pytest.approx(want_kl0, rel=1e-6, abs=1e-9)
-    assert kl_asst[0] > 0.05
-
-    # Row 1 (all-False mask) contributes exact 0.0 KL even when perturbed (no silent prompt fallback!)
-    h_r1 = h_ref.clone()
-    h_r1[1, 3] += 2.0
-    kl_fb = auto_sensitivity._stream_kl_batched(
-        arch, h_ref, W, [h_r1], torch.device("cpu"), torch.float32, mode="hidden", kl_mask=kl_mask,
-    )[0]
-    assert kl_fb[1] == 0.0 and torch.isfinite(torch.tensor(kl_fb[1]))
-    assert auto_sensitivity._row_scored_token_counts(B, S, kl_mask=kl_mask) == [4, 0]
-
+def test_window_selection_with_kl_mask(tmp_path: Path):
+    """Smart sensitivity row & window selection prefers assistant-scored rows and shifts windows around them."""
     # Smart sensitivity row & window selection (2048 -> 1024 style: 64 -> 32)
     cdir = tmp_path / "prebuilt_sens"
     cdir.mkdir()
     ids_p = torch.arange(4 * 64, dtype=torch.int64).reshape(4, 64)
     km_p = torch.zeros((4, 64), dtype=torch.bool)
-    # Row 0 (agentic): 0 assistant tokens (prompt-only trap!)
-    # Row 1 (agentic): assistant tokens at [40..60) (beyond first 32!) -> should be preferred AND window-shifted!
     km_p[1, 40:60] = True
-    # Row 2 (code): all-True
     km_p[2, :] = True
-    # Row 3 (code): 0 tokens
     torch.save(ids_p, cdir / "tokens.pt")
     torch.save(km_p, cdir / "kl_mask.pt")
     (cdir / "manifest.json").write_text(json.dumps({
@@ -294,25 +243,14 @@ def test_stream_kl_batched_masked_planted_control_and_window_selection(tmp_path:
         "row_categories": ["agentic", "agentic", "code", "code"],
     }), encoding="utf-8")
 
-    sel_ids, sel_doms, chosen, _, _, _, sel_km, km_src = auto_sensitivity._load_calib_tokens_stratified_plan(
+    sel_ids, sel_doms, chosen, _, _, _, sel_km, km_src = sens_clean._load_calib_tokens_stratified_plan(
         cdir, max_rows=2, max_tokens=32, return_kl_mask=True,
     )
     assert km_src == "file"
     assert chosen == [1, 2], f"expected valid kl_mask rows [1, 2], got {chosen}"
     assert sel_km is not None and sel_km.shape == (2, 32)
-    # Row 0 of sel (original row 1): shifted start = min(40 - 16, 64 - 32) = 24 -> [24..56), capturing 16 assistant tokens!
     assert int(sel_km[0].sum().item()) == 16
     assert int(sel_ids[0, 0].item()) == 64 + 24
-
-    # Clean cache signature binds kl_mask_sha256 (masked != unmasked!)
-    sig_m = auto_sensitivity._clean_cache_sig(
-        tmp_path, sel_ids, sel_doms, 2, [(0, 0), (1, 0)], torch.float32, False, 0, kl_mask=sel_km,
-    )
-    sig_u = auto_sensitivity._clean_cache_sig(
-        tmp_path, sel_ids, sel_doms, 2, [(0, 0), (1, 0)], torch.float32, False, 0, kl_mask=None,
-    )
-    assert "kl_mask_sha256" in sig_m and "kl_mask_sha256" not in sig_u
-    assert sig_m != sig_u
 
 
 # ---------------------------------------------------------------------------------------------------- Fix 4
@@ -640,22 +578,7 @@ def test_deepseek_v41_16k_unoffset_topk_carry_and_p0_guards(tmp_path: Path):
         ingest.main(["--help"])
     assert exc.value.code == 0
 
-    # 3) auto_sensitivity.merge_shards rejects mismatched kl_mask_sha256
-    base_shard = {
-        "format": auto_sensitivity.SHARD_FORMAT,
-        "model": "m", "num_shards": 2, "sensitivity_mode": "2pt-fp32",
-        "probe_pair": "t2p5_t5", "rows": 4, "seq_len": 16, "seed": 0, "n_layers": 2,
-        "domains": ["code"], "units_meta": [], "kl_mask_summary": {"source": "file"},
-        "probes": {"lo": {}, "hi": {}},
-    }
-    s0 = tmp_path / "shard_0_of_2.json"
-    s1 = tmp_path / "shard_1_of_2.json"
-    s0.write_text(json.dumps({**base_shard, "shard": 0, "kl_mask_sha256": "aaa"}))
-    s1.write_text(json.dumps({**base_shard, "shard": 1, "kl_mask_sha256": "bbb"}))
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="kl_mask_sha256"):
-        auto_sensitivity.merge_shards([s0, s1], tmp_path / "out")
-
-    # 4) hinv_chol supports out_dtype=torch.float32 cleanly
+    # 3) hinv_chol supports out_dtype=torch.float32 cleanly
     A = torch.eye(8, dtype=torch.float64) * 4.0
     U32 = hinv_chol(A, "test", out_dtype=torch.float32)
     assert U32.dtype == torch.float32

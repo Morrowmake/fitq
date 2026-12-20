@@ -538,8 +538,8 @@ def test_hy_v4_flash_forward_capture_hout_and_planted_faults(tmp_path):
 
 
 def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
-    """Verify Hy4-flash runs cleanly through auto_sensitivity and hout.build on CPU."""
-    from fitq.budget import auto_sensitivity
+    """Verify Hy4-flash runs cleanly through fisher_sens and hout.build on CPU."""
+    from fitq.budget import fisher_sens
     from fitq.convert import hout as fq_hout
     from fitq.convert.arch import load_arch
 
@@ -559,10 +559,10 @@ def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
     }), encoding="utf-8")
 
     sens_dir = tmp_path / "sens_hy4"
-    res = auto_sensitivity.run_auto_sensitivity(
+    res = fisher_sens.run_fisher_sensitivity(
         d, cdir, sens_dir,
         device="cpu",
-        max_rows=2, max_tokens=12, route_rows=2,
+        max_rows=2, max_tokens=12, n_probes=2,
     )
     assert (sens_dir / "sensitivity.json").is_file()
     units_map = res["document"]["units"]

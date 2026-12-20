@@ -250,14 +250,12 @@ def test_exact_dp_knapsack_beats_greedy_and_obeys_strict_cap(tmp_path):
     assert (pos_dp["A"], pos_dp["B"], pos_dp["C"]) == (0, 1, 1), pos_dp
     assert dp_cost == pytest.approx(100.0 + 61.0 + 61.0)  # 222 vs greedy's 240!
 
-    # End-to-end strict cap check on --target-gb and --vram
+    # End-to-end strict cap check on --target-gb
     mdir = tmp_path / "dense_cap"
     _make_dense_headers(mdir)
     g_gb = automap.generate(mdir, target_gb=0.11)
     assert g_gb["summary"]["solver"] == "dp_knapsack"
     assert g_gb["summary"]["predicted_gb"] <= 0.11 + 1e-6
-    g_vram = automap.generate(mdir, vram_gib=4.0, cards=1, context_tokens=2048, reserve_gib=1.0)
-    assert g_vram["summary"]["serving_vram"]["fits"] is True
 
 
 # ---------------------------------------------------------------------------------------------------- 2. lm_head policy
@@ -284,48 +282,41 @@ def test_lm_head_fast_vs_sensitivity_and_quantize_flag(tmp_path, capsys):
     g_no_head = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sens_no_head)
     assert g_no_head["summary"]["head_width"] == "plain8"
 
-    # 3. --alloc sensitivity WITH cheap-t6 head row -> selects t6 and quantize passes --head t6!
+    # 3. --alloc sensitivity WITH cheap-fq6 head row -> selects fq6 and quantize passes --head!
     sens_t6 = tmp_path / "sens_t6"
     sens_t6.mkdir()
     rows_t6 = {}
     for L in range(4):
-        rows_t6[f"L{L}.mlp_in"] = {"3": 0.05, "4": 0.012, "t6": 0.001, "8": 0.0002}
-        rows_t6[f"L{L}.mlp_out"] = {"3": 0.05, "4": 0.012, "t6": 0.001, "8": 0.0002}
-        rows_t6[f"L{L}.attn_in"] = {"3.5": 0.04, "4": 0.02, "t6": 0.002, "8": 0.0004}
-        rows_t6[f"L{L}.attn_out"] = {"3.5": 0.04, "4": 0.02, "t6": 0.002, "8": 0.0004}
-    rows_t6["head"] = {"t6": 0.00002, "8": 0.00001}  # tiny t6 penalty -> DP prefers t6 to upgrade trunk!
-    (sens_t6 / "s.json").write_text(json.dumps({"units": rows_t6}))
+        rows_t6[f"L{L}.mlp_in"] = {"fq3": 0.05, "fq4": 0.012, "fq6": 0.001, "8": 0.0002}
+        rows_t6[f"L{L}.mlp_out"] = {"fq3": 0.05, "fq4": 0.012, "fq6": 0.001, "8": 0.0002}
+        rows_t6[f"L{L}.attn_in"] = {"fq3p5": 0.04, "fq4": 0.02, "fq6": 0.002, "8": 0.0004}
+        rows_t6[f"L{L}.attn_out"] = {"fq3p5": 0.04, "fq4": 0.02, "fq6": 0.002, "8": 0.0004}
+    rows_t6["head"] = {"fq6": 0.00002, "8": 0.00001}
+    (sens_t6 / "s.json").write_text(json.dumps({"fitq_format": "2.0-dev", "units": rows_t6}))
 
-    # 3a. Under --bpw, trunk bits are fixed so lm_head stays plain8 (saved head bytes aren't reinvested into trunk)
-    g_bpw = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sens_t6)
-    assert g_bpw["summary"]["head_width"] == "plain8"
-
-    # 3b. Under --target-gb (or --vram), DP sensitivity-prices lm_head in {t6, plain8} to reinvest bytes into trunk!
-    tgb = round(g_bpw["summary"]["disk_gb"], 4)
+    tgb = round(g_fast["summary"]["disk_gb"], 4)
     g_t6 = automap.generate(mdir, target_gb=tgb, alloc="sensitivity", sensitivity_dir=sens_t6)
-    assert g_t6["summary"]["head_width"] == "t6"
+    assert g_t6["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     assert "lm_head" not in g_t6["width_map"]["groups"]
 
     assert quantize.main([
-        "--format", "1.0",
-        "--model", str(mdir), "--out", str(tmp_path / "out_t6"), "--text", str(calib),
-        "--target-gb", str(tgb), "--alloc", "sensitivity", "--sensitivity", str(sens_t6), "--dry-run",
+        "--model", str(mdir), "--out", str(tmp_path / "out_t6"), "--calib", str(calib),
+        "--target-gb", str(tgb), "--sensitivity", str(sens_t6), "--dry-run",
     ]) == 0
     qp_t6 = json.loads(capsys.readouterr().out)
     conv_argv = next(s["argv"] for s in qp_t6["stages"] if s["name"] == "convert")
-    assert conv_argv[conv_argv.index("--head") + 1] == "t6"
+    assert conv_argv[conv_argv.index("--head") + 1] == g_t6["summary"]["head_width"]
 
-    # 4. Planted control: expensive-t6 head row -> DP keeps head at plain8 and quantize passes --head plain8!
+    # 4. Planted control: expensive-head row -> DP keeps head at plain8 and quantize passes --head plain8!
     sens_p8 = tmp_path / "sens_p8"
     sens_p8.mkdir()
-    rows_p8 = dict(rows_t6, head={"t6": 5.0, "8": 0.00001})
-    (sens_p8 / "s.json").write_text(json.dumps({"units": rows_p8}))
+    rows_p8 = dict(rows_t6, head={"fq4": 5.0, "fq4p5": 5.0, "fq5": 5.0, "fq5p5": 5.0, "fq6": 5.0, "8": 0.00001})
+    (sens_p8 / "s.json").write_text(json.dumps({"fitq_format": "2.0-dev", "units": rows_p8}))
     g_p8 = automap.generate(mdir, target_gb=tgb, alloc="sensitivity", sensitivity_dir=sens_p8)
     assert g_p8["summary"]["head_width"] == "plain8"
     assert quantize.main([
-        "--format", "1.0",
-        "--model", str(mdir), "--out", str(tmp_path / "out_p8"), "--text", str(calib),
-        "--target-gb", str(tgb), "--alloc", "sensitivity", "--sensitivity", str(sens_p8), "--dry-run",
+        "--model", str(mdir), "--out", str(tmp_path / "out_p8"), "--calib", str(calib),
+        "--target-gb", str(tgb), "--sensitivity", str(sens_p8), "--dry-run",
     ]) == 0
     qp_p8 = json.loads(capsys.readouterr().out)
     conv_argv_p8 = next(s["argv"] for s in qp_p8["stages"] if s["name"] == "convert")
@@ -353,32 +344,6 @@ def test_tied_word_embeddings_adds_untied_lm_head_to_disk_and_vram(tmp_path):
     g_u = automap.generate(d_untied, bpw=4.0)
     assert g_t["summary"]["disk_gb"] == pytest.approx(g_u["summary"]["disk_gb"], abs=1e-4)
     assert g_t["summary"]["text_gpu_vram_gib"] == pytest.approx(g_u["summary"]["text_gpu_vram_gib"], abs=1e-4)
-
-
-# ---------------------------------------------------------------------------------------------------- 4. Vision 2x VRAM
-def test_include_vision_vram_1x_disk_vs_2x_bf16_vram(tmp_path):
-    """--vision int8 sizes vision 1x int8row on disk, and 2x BF16 in GPU VRAM under --include-vision-vram."""
-    from fitq.budget import automap, memory as mem
-
-    fn_dir = tmp_path / "fn_vis"
-    _make_flash_next_like_headers(fn_dir, n_layers=2)
-
-    g_no_vis = automap.generate(fn_dir, bpw=4.0, vision="int8", include_vision_vram=False)
-    g_vis = automap.generate(fn_dir, bpw=4.0, vision="int8", include_vision_vram=True)
-
-    # 1024x1024 weight + 1024 norm:
-    want_disk = (1024 * 1024 + 1024 * 2) + (1024 * 2)
-    want_vram_bf16 = (1024 * 1024 * 2) + (1024 * 2)
-    assert g_vis["summary"]["vision_disk_gb"] == pytest.approx(want_disk / 1e9, abs=1e-4)
-    assert g_no_vis["summary"]["serving_vram"]["vision_vram_gib"] == 0.0
-    assert g_vis["summary"]["serving_vram"]["vision_vram_gib"] == pytest.approx(want_vram_bf16 / float(mem.GIB), rel=1e-3)
-    # Planted control: GPU vision VRAM MUST be ~2x larger than 1x int8row disk size!
-    assert g_vis["summary"]["serving_vram"]["vision_vram_gib"] * mem.GIB > 1.9 * want_disk
-
-    # card_tensor_bytes also expands int8row vision weights to 2x BF16 when include_vision_vram=True
-    e_vis = {"role": "vision", "kind": "int8row", "shape": [1024, 1024]}
-    assert mem.card_tensor_bytes("model.visual.blocks.0.proj.weight", e_vis, 1024 * 1024 + 2048, None, include_vision_vram=False) == 0
-    assert mem.card_tensor_bytes("model.visual.blocks.0.proj.weight", e_vis, 1024 * 1024 + 2048, None, include_vision_vram=True) == 2 * 1024 * 1024
 
 
 # ---------------------------------------------------------------------------------------------------- 5. PLE table & mixers
@@ -532,38 +497,12 @@ def test_generic_fallback_pins_non16_tiny_and_mamba_mla_patterns(tmp_path):
     assert "model.layers.0.mlp.odd_up_proj.weight" in info["pinned_non16_exact"]
 
 
-# ---------------------------------------------------------------------------------------------------- 8. L0/L_last floor
-def test_end_layer_soft_floor_holds_3p5_and_relaxes_only_when_infeasible(tmp_path):
-    """L0 and L_last hold >= 3.5-bit in --alloc fast when budget allows, relaxing ONLY when literally infeasible."""
-    from fitq.budget import automap
-    from fitq.budget.rules import WIDTH_BITS
-
-    mdir = tmp_path / "dense_ends"
-    _make_dense_headers(mdir, n_layers=8, D=512, I=1536, V=4096)
-
-    # Tight budget (2.6 bpw) where middle layers can absorb 2-bit while L0/L7 hold >= 3.5-bit!
-    g_tight = automap.generate(mdir, bpw=2.6, alloc="fast")
-    assert g_tight["summary"]["end_floor_relax"] == 0
-    groups = g_tight["width_map"]["groups"]
-    for k, w in groups.items():
-        if ".layers.0." in k or ".layers.7." in k:
-            assert WIDTH_BITS[w] >= 3.5, f"end-layer collapsed below 3.5b: {k}={w}"
-    # Middle layers absorb lower bits
-    mid_bits = [WIDTH_BITS[w] for k, w in groups.items() if ".layers.4.mlp." in k]
-    assert min(mid_bits) < 3.5, f"middle layers should absorb low bits: {mid_bits}"
-
-    # Extreme budget (2.1 bpw) literally impossible with L0/L7 >= 3.5 -> relaxes gracefully without error!
-    g_extreme = automap.generate(mdir, bpw=2.1, alloc="fast")
-    assert g_extreme["summary"]["end_floor_relax"] > 0
-    assert g_extreme["summary"]["predicted_bpw"] <= 2.25
-
-
-# ---------------------------------------------------------------------------------------------------- 9. --quality max & auto_sensitivity
+# ---------------------------------------------------------------------------------------------------- 9. fisher_sens end-to-end
 def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, capsys):
-    """fitq quantize --quality max wires ingest -> sensitivity -> plan_map -> hout -> convert -> verify,
-    and auto_sensitivity runs cleanly on CPU on a real tiny Llama checkpoint."""
+    """fitq quantize --sensitivity-method fisher wires sensitivity -> plan_map -> hout -> convert -> verify,
+    and fisher_sens runs cleanly on CPU on a real tiny Llama checkpoint."""
     from fitq import quantize
-    from fitq.budget import auto_sensitivity, automap
+    from fitq.budget import automap, fisher_sens
 
     mdir = tmp_path / "tiny_llama"
     _make_real_tiny_llama_ckpt(mdir, n_layers=2, D=32, I=64, V=64)
@@ -571,51 +510,42 @@ def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, 
     raw_txt = tmp_path / "raw.txt"
     raw_txt.write_text("hello world test calibration text " * 20, encoding="utf-8")
 
-    # 1. Dry-run with prebuilt calib (2.0-dev dense defaults to structural fast; explicit --sensitivity-method fisher uses fisher_sens; legacy uses auto_sensitivity)
+    # 1. Dry-run with prebuilt calib (dense defaults to structural fast; explicit --sensitivity-method fisher uses fisher_sens)
     assert quantize.main([
-        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_def"), "--text", str(calib),
-        "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
+        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_def"), "--calib", str(calib),
+        "--bpw", "4.0", "--device", "cpu", "--dry-run",
     ]) == 0
     qm_def = json.loads(capsys.readouterr().out)
     assert [s["name"] for s in qm_def["stages"]] == ["hout", "convert", "verify"]
 
     assert quantize.main([
-        "--model", str(mdir), "--out", str(tmp_path / "out_qmax"), "--text", str(calib),
-        "--bpw", "4.0", "--quality", "max", "--sensitivity-method", "fisher", "--device", "cpu", "--dry-run",
+        "--model", str(mdir), "--out", str(tmp_path / "out_qmax"), "--calib", str(calib),
+        "--bpw", "4.0", "--sensitivity-method", "fisher", "--device", "cpu", "--dry-run",
     ]) == 0
     qm = json.loads(capsys.readouterr().out)
     assert [s["name"] for s in qm["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
     assert qm["stages"][0]["module"] == "fitq.budget.fisher_sens"
     assert qm["stages"][1]["module"] == "fitq.budget.automap"
 
-    assert quantize.main([
-        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_leg"), "--text", str(calib),
-        "--bpw", "4.0", "--quality", "max", "--sensitivity-method", "legacy", "--device", "cpu", "--dry-run",
-    ]) == 0
-    qm_leg = json.loads(capsys.readouterr().out)
-    assert qm_leg["stages"][0]["module"] == "fitq.budget.auto_sensitivity"
-
     # 2. Dry-run with raw text includes ingest first
     assert quantize.main([
-        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_raw"), "--text", str(raw_txt),
-        "--bpw", "4.0", "--quality", "max", "--device", "cpu", "--dry-run",
+        "--model", str(mdir), "--out", str(tmp_path / "out_qmax_raw"), "--calib", str(raw_txt),
+        "--bpw", "4.0", "--device", "cpu", "--dry-run",
     ]) == 0
     qm_raw = json.loads(capsys.readouterr().out)
     assert [s["name"] for s in qm_raw["stages"]] == ["ingest", "hout", "convert", "verify"]
 
-    # 3. Real CPU execution of auto_sensitivity on tiny Llama checkpoint
+    # 3. Real CPU execution of fisher_sens on tiny Llama checkpoint
     sens_dir = tmp_path / "sens_out"
-    rc = auto_sensitivity.main([
+    rc = fisher_sens.main([
         "--model", str(mdir), "--text", str(calib), "--out", str(sens_dir),
-        "--device", "cpu", "--max-rows", "2", "--max-tokens", "8", "--seed", "0",
+        "--device", "cpu", "--max-rows", "2", "--max-tokens", "8", "--probes", "2", "--seed", "0",
     ])
     assert rc == 0
     sens_file = sens_dir / "sensitivity.json"
     assert sens_file.is_file()
     sdoc = json.loads(sens_file.read_text())
-    assert sdoc["format"] == "fitq-sensitivity/1"
-    assert "head" in sdoc["units"] and "t6" in sdoc["units"]["head"] and "8" in sdoc["units"]["head"]
-    assert sdoc["units"]["head"]["t6"] >= sdoc["units"]["head"]["8"] >= 0.0
+    assert sdoc["format"] in ("fitq-sensitivity/1", "fitq-sensitivity/2")
     for uid, curve in sdoc["units"].items():
         for w, v in curve.items():
             assert math.isfinite(v) and v >= 0.0, (uid, w, v)
@@ -624,7 +554,6 @@ def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, 
     gen = automap.generate(mdir, bpw=4.0, alloc="sensitivity", sensitivity_dir=sens_dir)
     assert gen["summary"]["allocation_source"] == "sensitivity_measured"
     assert gen["summary"]["sensitivity_unmatched_units"] == 0
-    assert gen["summary"]["head_width"] in ("t6", "plain8")
 
     # 5. quantize plan_map stage + convert argv patching work end-to-end
     plan_stage = qm["stages"][1]
@@ -678,8 +607,8 @@ def test_audit_fix_2_sensitivity_aliases_and_no_1e8_unit_mismatch(tmp_path):
     # Planted control: without scale calibration, unmatched L1.ex_down (~1e5 proxy) would steal budget from
     # L1.ex_gate_up (KL 0.50 -> 100x sensitivity)! With calibration, L1.ex_gate_up MUST beat L1.ex_down!
     g = gen["width_map"]["groups"]
-    w_hot = automap.WIDTH_BITS[g["model.language_model.layers.1.mlp.experts.gate_up"]]
-    w_unm = automap.WIDTH_BITS[g["model.language_model.layers.1.mlp.experts.down"]]
+    w_hot = automap.WIDTH_BITS_20[g["model.language_model.layers.1.mlp.experts.gate_up"]]
+    w_unm = automap.WIDTH_BITS_20[g["model.language_model.layers.1.mlp.experts.down"]]
     assert w_hot >= w_unm, f"unmatched unit hijacked budget: L1.ex_gate_up={w_hot} vs unmatched L1.ex_down={w_unm}"
 
 
@@ -708,87 +637,25 @@ def test_audit_fix_3_active_read_bytes_includes_lm_head(tmp_path):
     assert gen_fast["summary"]["active_read_gb_8u"] == pytest.approx((trunk_8u + lm_p8 / 8.0) / 1e9, rel=1e-4)
 
 
-# ---------------------------------------------------------------------------------------------------- 13. Audit Fix #4
-def test_audit_fix_4_multi_gpu_replicated_weights_mla_state_and_generic_deltanet_mamba(tmp_path):
-    """Multi-GPU counts replicated weights (embed/norms/routers/vision) 1x per card; MLA replicates state;
-    generic HF DeltaNet/Mamba models get non-zero recurrent+conv state estimates."""
-    from fitq.budget import automap, memory as mem
-
-    # 1. Replicated text weights + vision under --cards 2 / 4
-    mdir = tmp_path / "rep_vlm"
-    _make_flash_next_like_headers(mdir, n_layers=2)
-    info_rep = automap.inspect_model(mdir)
-    g1 = automap.generate(mdir, bpw=4.0, cards=1, vision="int8", include_vision_vram=True)
-    g4 = automap.generate(mdir, bpw=4.0, cards=4, vision="int8", include_vision_vram=True)
-    sv1 = g1["summary"]["serving_vram"]
-    sv4 = g4["summary"]["serving_vram"]
-    rep_gib = info_rep["replicated_text_vram_bytes"] / float(mem.GIB)
-    vis_vram_gib = sv4["vision_vram_gib"]
-    assert rep_gib > 0.0 and vis_vram_gib > 0.0
-    # Replicated text + vision stay 1x per card on 4 cards (NOT divided by 4!)
-    assert sv4["replicated_weights_per_card_gib"] == pytest.approx(rep_gib + vis_vram_gib, rel=1e-6)
-    assert sv4["weights_per_card_gib"] == pytest.approx(
-        sv1["sharded_weights_per_card_gib"] / 4.0 + rep_gib + vis_vram_gib, rel=1e-3
-    )
-    # Planted control: strictly higher than naive total/4!
-    assert sv4["weights_per_card_gib"] > (sv1["weights_per_card_gib"] / 4.0) + 0.7 * (rep_gib + vis_vram_gib)
-
-    # 2. MLA kv_replicated=True -> state_gib_per_card stays replicated across cards
-    kv_mla = {"kv_caches": None, "kv_bytes_per_token": {"bf16": 13056}, "kv_replicated": True, "state_gib_per_seq": 0.27}
-    r_mla = mem.compute_kv_and_state(kv_mla, context_tokens=4096, users=4, kv_dtype="bf16", cards=4)
-    assert r_mla["state_replicated"] is True
-    assert r_mla["state_gib_per_card"] == pytest.approx(0.27 * 4)
-
-    # 3. Generic HF DeltaNet & Mamba configs without explicit state_gib_per_seq get non-zero estimate
-    dn_cfg = {
-        "model_type": "custom_hybrid_deltanet",
-        "num_hidden_layers": 48,
-        "hidden_size": 2560,
-        "num_attention_heads": 16,
-        "num_key_value_heads": 2,
-        "head_dim": 256,
-        "linear_num_key_heads": 16,
-        "linear_num_value_heads": 48,
-        "linear_key_head_dim": 128,
-        "linear_value_head_dim": 128,
-        "linear_conv_kernel_dim": 4,
-        "layer_types": ["linear_attention"] * 36 + ["full_attention"] * 12,
-    }
-    dn_spec = mem.extract_kv_spec(dn_cfg, None)
-    assert 0.08 <= dn_spec["state_gib_per_seq"] <= 0.14, dn_spec
-
-    mamba_cfg = {
-        "model_type": "mamba2",
-        "num_hidden_layers": 24,
-        "hidden_size": 2048,
-        "state_size": 64,
-        "conv_kernel": 4,
-        "expand": 2,
-    }
-    mamba_spec = mem.extract_kv_spec(mamba_cfg, None)
-    assert mamba_spec["state_gib_per_seq"] > 0.01, mamba_spec
-
-
 # ---------------------------------------------------------------------------------------------------- 15. Canonical rules
 def test_unified_rules_single_source_of_truth():
-    """automap and auto_sensitivity import canonical definitions from fitq.budget.rules."""
-    from fitq.budget import auto_sensitivity, automap, rules
+    """automap and probe_math import canonical definitions from fitq.budget.rules."""
+    from fitq.budget import automap, probe_math, rules
 
     assert automap.OPTION2_LADDER is rules.OPTION2_LADDER
     assert automap.WIDTH_BITS is rules.WIDTH_BITS
-    assert auto_sensitivity.WIDTH_ORDER is rules.WIDTH_ORDER
+    assert probe_math.WIDTH_ORDER is rules.WIDTH_ORDER
     assert rules.PROTECT_DEFAULTS["tensor_frac"] == 1e-4
     assert rules.PROTECT_DEFAULTS["role_frac"] == 1e-3
 
 
 def test_plan_allow_lowbit_matches_quantize_default(tmp_path: Path):
-    """fitq plan defaults allow_lowbit=False (matching fitq quantize) and exposes --allow-lowbit explicitly."""
+    """FITQ 2.0 fitq plan unlocks the full fq0p5..plain8 ladder natively without legacy --allow-lowbit."""
     from fitq import plan as fitq_plan
 
     mdir = tmp_path / "model"
     _make_dense_headers(mdir, n_layers=6, D=1024, I=3072, V=32768)
 
-    # Skew sensitivity 1000x between L0/L1 and L3/L4 so allow_lowbit=True would drop cold layers to 2/2.5-bit.
     sdir = tmp_path / "sens"
     sdir.mkdir()
     units = {}
@@ -796,37 +663,19 @@ def test_plan_allow_lowbit_matches_quantize_default(tmp_path: Path):
         scale = 1.0 if L <= 1 else (0.0005 if L in (3, 4) else 0.05)
         for grp in ("attn_qkv", "attn_o", "mlp_in", "mlp_out"):
             units[f"L{L}.{grp}"] = {
-                "2": scale * 1.0,
-                "2.5": scale * 0.5,
-                "3": scale * 0.25,
-                "3.5": scale * 0.12,
-                "4": scale * 0.06,
-                "t5": scale * 0.015,
-                "t6": scale * 0.004,
+                "fq2": scale * 1.0,
+                "fq2p5": scale * 0.5,
+                "fq3": scale * 0.25,
+                "fq3p5": scale * 0.12,
+                "fq4": scale * 0.06,
+                "fq5": scale * 0.015,
+                "fq6": scale * 0.004,
                 "8": scale * 0.0005,
             }
-    (sdir / "sensitivity.json").write_text(json.dumps({"units": units}), encoding="utf-8")
+    (sdir / "sensitivity.json").write_text(json.dumps({"fitq_format": "2.0-dev", "units": units}), encoding="utf-8")
 
-    # Default FITQ 1.0 fitq plan (no --allow-lowbit): zero 2/2.5-bit weights at 4.5 bpw
-    a_def = fitq_plan.parser().parse_args([
-        "--format", "1.0", "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
-    ])
-    p_def = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_def))
-    assert p_def["summary"]["lowbit_params"] == 0
-    assert "t2" not in p_def["summary"]["code_shares"]
-    assert "t2p5" not in p_def["summary"]["code_shares"]
-
-    # Explicit --allow-lowbit on FITQ 1.0: unlocks 2/2.5-bit on ultra-cold layers
-    a_lb = fitq_plan.parser().parse_args([
-        "--format", "1.0", "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir), "--allow-lowbit",
-    ])
-    p_lb = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_lb))
-    assert p_lb["summary"]["lowbit_params"] > 0
-
-    # FITQ 2.0-dev fitq plan (default): always unlocks full ladder without --allow-lowbit
     a_20 = fitq_plan.parser().parse_args([
-        "--format", "2.0-dev", "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
+        "--model", str(mdir), "--bpw", "4.5", "--sensitivity", str(sdir),
     ])
     p_20 = fitq_plan.compute_plan(mdir, fitq_plan.parse_targeting_options(a_20))
     assert p_20["summary"]["lowbit_params"] > 0
-    assert p_20["summary"]["needs_lowbit"] is False

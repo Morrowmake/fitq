@@ -18,7 +18,7 @@ import torch
 
 from fitq import plan as fq_plan
 from fitq import quantize as fq_quantize
-from fitq.budget import auto_sensitivity, automap, preset_helpers, probe_math, rules, smart_moe
+from fitq.budget import automap, preset_helpers, probe_math, rules
 from fitq.convert import cli_args as conv_cli_args
 from fitq.convert import drafter as fq_drafter
 from fitq.convert.protect import Protect, plan as protect_plan
@@ -159,14 +159,7 @@ def test_starts_1_default_everywhere_and_overrideable(tmp_path: Path):
     cc = fq_codes.CodeChoice("fq4", snapshot="2.0-dev")
     assert cc.starts == 1
 
-    # 4. auto_sensitivity CLI defaults --probe-pair to fq2_fq4 on --format 2.0-dev and t2p5_t5 on 1.0
-    a_s20 = auto_sensitivity.parser().parse_args(["--out", str(tmp_path / "s20"), "--format", "2.0-dev"])
-    assert a_s20.probe_pair == "fq2_fq4"
-    assert a_s20.starts is None
-    a_s10 = auto_sensitivity.parser().parse_args(["--out", str(tmp_path / "s10"), "--format", "1.0"])
-    assert a_s10.probe_pair == "t2p5_t5"
-
-    # 5. drafter parser still exposes --starts override
+    # 4. drafter parser still exposes --starts override
     a_dr = fq_drafter.parser().parse_args(["src", "tgt", "out"])
     assert a_dr.starts is None
 
@@ -247,93 +240,6 @@ def test_knee_safe_beam_tier_fast_only_and_1x_untouched(tmp_path: Path):
         assert "--effort" not in conv_o
 
 
-def test_smart_moe_activation_matrix_and_end_to_end_capture(tmp_path: Path):
-    """Smart MoE activates on 2.0-dev MoE for fast (always) & balanced (>=1.75 bpw), NOT <1.75 bpw, dense, or max."""
-    moe_dir = _make_stub_moe(tmp_path / "moe")
-    dense_dir = _make_stub_dense(tmp_path / "dense")
-    cdir = _make_prebuilt_calib(tmp_path / "c")
-    out = tmp_path / "o"
-
-    def _plan(m: Path, *extra: str) -> dict:
-        return fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--calib", str(cdir), "--sensitivity-method", "legacy", "--device", "cpu", "--dry-run", *extra,
-        ]))
-
-    # 1. MoE + legacy --quality fast (always Smart MoE, 1-sided, no hout, --effort fast)
-    for bpw_s in ("1.25", "2.0", "3.2"):
-        pf = _plan(moe_dir, "--bpw", bpw_s, "--quality", "fast")
-        st_f = {s["name"]: s for s in pf["stages"]}
-        assert pf.get("smart_moe") is True
-        assert "route_stats" in st_f and "plan_map" in st_f
-        assert "sensitivity" not in st_f and "hout" not in st_f
-        assert st_f["plan_map"]["config"]["smart_moe"] is True
-        assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "onesided"
-        assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
-
-    # 2. MoE + default legacy at >= 1.75 bpw -> Smart MoE + 2-sided H_out + 1x effort
-    for bpw_s in ("1.75", "2.0", "3.2"):
-        pb = _plan(moe_dir, "--bpw", bpw_s)
-        st_b = {s["name"]: s for s in pb["stages"]}
-        assert pb.get("smart_moe") is True
-        assert "route_stats" in st_b and "plan_map" in st_b and "hout" in st_b
-        assert "sensitivity" not in st_b
-        assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
-        assert "--effort" not in st_b["convert"]["argv"]
-
-    # 3. MoE + default legacy at < 1.75 bpw -> FULL 2-point sensitivity (NOT Smart MoE!)
-    pb_low = _plan(moe_dir, "--bpw", "1.50")
-    st_bl = {s["name"]: s for s in pb_low["stages"]}
-    assert not pb_low.get("smart_moe")
-    assert "sensitivity" in st_bl and "route_stats" not in st_bl
-
-    # 4. Dense + default legacy -> floorless 0-sens + 2-sided H_out (NOT Smart MoE, NO sensitivity)
-    pd_bal = _plan(dense_dir, "--bpw", "3.2")
-    st_db = {s["name"]: s for s in pd_bal["stages"]}
-    assert not pd_bal.get("smart_moe")
-    assert "sensitivity" not in st_db and "route_stats" not in st_db and "hout" in st_db
-
-    # 5. MoE + legacy --quality max -> FULL 2-point sensitivity (NOT Smart MoE!)
-    pm_max = _plan(moe_dir, "--bpw", "3.2", "--quality", "max")
-    st_mm = {s["name"]: s for s in pm_max["stages"]}
-    assert not pm_max.get("smart_moe")
-    assert "sensitivity" in st_mm and "route_stats" not in st_mm
-
-    # 6. End-to-end 1-pass capture_route_energy (single + 2-shard merge parity) + Smart MoE automap.generate
-    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
-
-    real_moe = _make_tiny_qwen35_moe_dir(tmp_path / "real_q35_moe", D=64, V=128, E=16)
-    real_cal = _make_calib_dir(tmp_path / "real_calib", n_rows=4, seq_len=16, vocab=128)
-
-    r_single = smart_moe.capture_route_energy(real_moe, real_cal, tmp_path / "rs_single", device="cpu", max_rows=4, max_tokens=16)
-    d_single = r_single["document"]
-    assert d_single["format"] == smart_moe.ROUTE_STATS_FORMAT
-    assert d_single["routed_energy"] is not None
-    assert d_single["rows"] == 4
-
-    smart_moe.capture_route_energy(real_moe, real_cal, tmp_path / "rs_sh0", device="cpu", max_rows=4, max_tokens=16, shard="0/2")
-    smart_moe.capture_route_energy(real_moe, real_cal, tmp_path / "rs_sh1", device="cpu", max_rows=4, max_tokens=16, shard="1/2")
-    r_merged = smart_moe.merge_route_stats([tmp_path / "rs_sh0", tmp_path / "rs_sh1"], tmp_path / "rs_merged")
-    d_merged = r_merged["document"]
-    assert d_merged["route_counts"] == d_single["route_counts"]
-    for sec in ("gate_up", "down"):
-        for dom, by_l in d_single["routed_energy"][sec].items():
-            for ls, vec in by_l.items():
-                assert d_merged["routed_energy"][sec][dom][ls] == pytest.approx(vec, rel=1e-5, abs=1e-6)
-
-    # Smart MoE automap.generate uses route_counts x routed_energy + depth prior + clean dense priors
-    gen_sm = automap.generate(
-        real_moe, bpw=3.20, alloc="fast", sensitivity_dir=tmp_path / "rs_single",
-        per_expert=True, fmt="2.0-dev", smart_moe=True,
-    )
-    assert gen_sm["summary"]["allocation_source"] == smart_moe.SMART_MOE_ALLOCATION_SOURCE
-    assert gen_sm["summary"]["solver"] == "global_per_expert_dp"
-    assert gen_sm["summary"]["depth_rebalance_layers"] == 2
-    # Clean dense prior at 3.20 bpw pins attn/shared to fq6 and linear_attn to fq5/fq6
-    for k, w in gen_sm["width_map"]["groups"].items():
-        if ".self_attn." in k or ".shared_expert." in k:
-            assert w == "fq6", f"expected fq6 dense prior on {k}, got {w}"
-
-
 def test_role_widths_core_shorthand_overrides_and_auto_skip_sens(tmp_path: Path):
     """--role-widths core=6,experts=4 / core=6,mlp=4 parses unambiguously, allows omitting --bpw, and auto-skips sens."""
     # 1. Parsing shorthand & overrides (both 2.0-dev and 1.0)
@@ -408,107 +314,12 @@ def test_role_widths_core_shorthand_overrides_and_auto_skip_sens(tmp_path: Path)
         automap.generate(moe_dir, fmt="2.0-dev", role_widths=["experts=4"])
 
 
-def test_fq1_fq2p5_bracket_and_verify_lowbit_partition():
-    """fq1_fq2p5 lowers low_mlp->fq0p75_eq and low_attn->fq2_eq; partition balances by (n_layers - layer)."""
+def test_fq1_fq2p5_bracket_points():
+    """fq1_fq2p5 lowers low_mlp->fq0p75_eq and low_attn->fq2_eq."""
     pts = probe_math.probe_points_for("fq1_fq2p5", fmt="2.0-dev")
     assert pts["low_mlp"] == "fq0p75_eq"
     assert pts["low_attn"] == "fq2_eq"
     assert pts["low_experts"] == "fq1_eq"
-
-    flagged = [
-        {"uid": "L0.mlp.down_proj", "layer": 0, "width": "fq0p5"},   # weight 40
-        {"uid": "L1.mlp.down_proj", "layer": 1, "width": "fq0p5"},   # weight 39
-        {"uid": "L20.mlp.down_proj", "layer": 20, "width": "fq0p5"}, # weight 20
-        {"uid": "L21.mlp.down_proj", "layer": 21, "width": "fq0p5"}, # weight 19
-    ]
-    bins = preset_helpers.partition_verify_targets(flagged, n_gpus=2, n_layers=40)
-    assert len(bins) == 2
-    loads = [sum(40 - int(x["layer"]) for x in b) for b in bins]
-    # L0 (40) + L21 (19) = 59 vs L1 (39) + L20 (20) = 59 -> exact 0 imbalance!
-    assert loads == [59, 59]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.device_count() < 2, reason="Requires >= 2 CUDA GPUs")
-def test_multigpu_verify_lowbit_live_2gpu_parity(tmp_path: Path):
-    """Live 2-GPU sharded verify_lowbit matches single-GPU verify_lowbit and atomically merges into sensitivity.json."""
-    from tests.test_budget_probes import _make_calib, _make_real_tiny_dense_model
-
-    mdir = _make_real_tiny_dense_model(tmp_path, n_layers=4)
-    cdir = _make_calib(tmp_path, rows=4, seq_len=32, vocab=128)
-    info = automap.inspect_model(mdir, fmt="2.0-dev")
-    w_mse = probe_math.width_mse_map("2.0-dev")
-
-    units_doc = {}
-    for u in info["units"]:
-        # Give L1 & L2 mlp.down_proj artificially tiny extrapolated KL so BOTH get flagged < fq2 under fq2_fq4
-        mult = 0.0005 if u.uid in ("L1.mlp.down_proj", "L2.mlp.down_proj") else 1.0
-        units_doc[u.uid] = {w: round(mult * w_mse[w], 10) for w in automap.WIDTH_ORDER_20}
-
-    base_sens = {
-        "format": "fitq-sensitivity/1",
-        "fitq_format": "2.0-dev",
-        "sensitivity_mode": "2pt-fp32",
-        "probe_pair": "fq2_fq4",
-        "probe_points": probe_math.probe_points_for("fq2_fq4", fmt="2.0-dev"),
-        "rows": 4, "seq_len": 32, "seed": 0,
-        "domains": ["code", "stem", "chat"],
-        "units": units_doc,
-    }
-
-    sdir_1gpu = tmp_path / "sens_1gpu"
-    sdir_2gpu = tmp_path / "sens_2gpu"
-    sdir_1gpu.mkdir()
-    sdir_2gpu.mkdir()
-    (sdir_1gpu / "sensitivity.json").write_text(json.dumps(base_sens), encoding="utf-8")
-    (sdir_2gpu / "sensitivity.json").write_text(json.dumps(base_sens), encoding="utf-8")
-
-    am_kw_1 = {"bpw": 2.5, "alloc": "sensitivity", "sensitivity_dir": sdir_1gpu, "allow_lowbit": True, "fmt": "2.0-dev"}
-    am_kw_2 = {"bpw": 2.5, "alloc": "sensitivity", "sensitivity_dir": sdir_2gpu, "allow_lowbit": True, "fmt": "2.0-dev"}
-    gen0_1 = automap.generate(mdir, **am_kw_1)
-    gen0_2 = automap.generate(mdir, **am_kw_2)
-
-    flagged = automap.find_dense_units_below_probe(gen0_2["width_map"], info["units"], sdir_2gpu, fmt="2.0-dev")
-    assert len(flagged) >= 2, f"expected >=2 flagged dense units for 2-GPU test, got {flagged}"
-
-    # 1. Single-GPU reference
-    targets = [(str(fl["uid"]), str(fl["width"])) for fl in flagged]
-    ref_1 = auto_sensitivity.verify_lowbit_dense_units(
-        mdir, cdir, sdir_1gpu, targets, device="cuda:0", fitq_fmt="2.0-dev",
-    )
-
-    # 2. Live 2-GPU sharded path via preset_helpers.run_verify_lowbit_for_plan_map (uses visible GPUs 0, 1!)
-    gen_after_2 = preset_helpers.run_verify_lowbit_for_plan_map(
-        model_p=mdir,
-        cfg={"sensitivity_dir": str(sdir_2gpu), "model_settings": None},
-        gen=gen0_2,
-        am_kw=am_kw_2,
-        pm_fmt="2.0-dev",
-        verify_lowbit_ctx={
-            "text_dir": str(cdir),
-            "device": "cuda:0",
-            "gpus": ["0", "1"],
-            "ram_env": {},
-            "single_node": False,
-            "seed": "0",
-            "offload_argv": [],
-        },
-        single_gpu_env=gpu_env("0"),
-        run_stage_fn=run_stage,
-        spawn_stage_fn=spawn_stage,
-        terminate_procs_fn=terminate_procs,
-        gpu_env_fn=gpu_env,
-    )
-
-    doc_1 = json.loads((sdir_1gpu / "sensitivity.json").read_text(encoding="utf-8"))
-    doc_2 = json.loads((sdir_2gpu / "sensitivity.json").read_text(encoding="utf-8"))
-    for uid, w_t in targets:
-        assert uid in doc_2["lowbit_verified_units"] and w_t in doc_2["lowbit_verified_units"][uid]
-        m1 = doc_1["lowbit_verified_units"][uid][w_t]["measured_kl"]
-        m2 = doc_2["lowbit_verified_units"][uid][w_t]["measured_kl"]
-        assert m2 == pytest.approx(m1, rel=1e-4, abs=1e-6), f"2-GPU vs 1-GPU mismatch on {uid}@{w_t}: {m2} != {m1}"
-    # Confirm temporary clean_cache and shard dirs were cleaned up
-    assert not list(sdir_2gpu.glob(".verify_lowbit_*"))
-    assert gen_after_2["width_map"]["groups"]
 
 
 def test_blockfp_tiny_protect_plain8_vs_native_bf16_exact():
@@ -633,52 +444,38 @@ def test_lm_head_consistent_pricing_bpw_vs_size_20_dev(tmp_path: Path):
     )
 
     # Low bitrate (--bpw 1.5) drops lm_head below plain8 consistently with matching --target-gb
-    g_bpw_low = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True)
+    g_bpw_low = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir)
     assert g_bpw_low["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     assert abs(g_bpw_low["summary"]["predicted_bpw"] - 1.5) < 0.08
 
     match_gb = g_bpw_low["summary"]["gpu_weights_gb"]
-    g_size_low = automap.generate(mdir, target_gb=match_gb, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True)
+    g_size_low = automap.generate(mdir, target_gb=match_gb, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir)
     assert g_size_low["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     assert g_bpw_low["summary"]["head_width"] == g_size_low["summary"]["head_width"]
 
     # High bitrate (--bpw 5.0) keeps lm_head at plain8 consistently with matching --target-gb
-    g_bpw_hi = automap.generate(mdir, bpw=5.0, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True)
+    g_bpw_hi = automap.generate(mdir, bpw=5.0, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir)
     assert g_bpw_hi["summary"]["head_width"] == "plain8"
     g_size_hi = automap.generate(
-        mdir, target_gb=g_bpw_hi["summary"]["gpu_weights_gb"], fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True,
+        mdir, target_gb=g_bpw_hi["summary"]["gpu_weights_gb"], fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir,
     )
     assert g_size_hi["summary"]["head_width"] == "plain8"
 
     # alloc="fast" keeps lm_head at plain8; explicit --role-widths lm_head=fq6 overrides
-    g_fast = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="fast", allow_lowbit=True)
+    g_fast = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="fast")
     assert g_fast["summary"]["head_width"] == "plain8"
-    g_pin = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, role_widths=["lm_head=fq6"], allow_lowbit=True)
+    g_pin = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, role_widths=["lm_head=fq6"])
     assert g_pin["summary"]["head_width"] == "fq6"
-
-    # Frozen FITQ 1.0 under --bpw stays 100% untouched (plain8)
-    sdir10 = tmp_path / "sens_h10"
-    sdir10.mkdir()
-    wm10 = probe_math.width_mse_map("1.0")
-    info10 = automap.inspect_model(mdir, fmt="1.0")
-    units10 = {u.uid: {w: float(wm10[w]) * 10.0 for w in automap.WIDTH_ORDER} for u in info10["units"]}
-    units10["head"] = {"t6": 1.0e-4, "8": 0.0}
-    (sdir10 / "sensitivity.json").write_text(
-        json.dumps({"format": "fitq-sensitivity/1", "fitq_format": "1.0", "units": units10}),
-        encoding="utf-8",
-    )
-    g10 = automap.generate(mdir, bpw=2.5, fmt="1.0", alloc="sensitivity", sensitivity_dir=sdir10, allow_lowbit=True)
-    assert g10["summary"]["head_width"] == "plain8"
 
 
 def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: Path):
-    """FITQ 2.0-dev Dense alloc='fast' (used by fast & balanced) drops legacy fq3p5 floors and uses
+    """FITQ 2.0-dev Dense alloc='fast' drops legacy fq3p5 floors and uses
     monotonic exp(0.6*(d-0.5)) depth weighting so 2.00 bpw never starves middle MLPs to fq0p5."""
     mdir = _make_stub_dense(tmp_path / "dense_8l", n_layers=8, D=512, I=2048)
     cdir = _make_prebuilt_calib(tmp_path / "calib_d8")
     out = tmp_path / "out_d8"
 
-    g20 = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast", allow_lowbit=True)
+    g20 = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast")
     wmap = g20["width_map"]["groups"]
     wbits = automap.WIDTH_BITS_20
     mlp_bits = [wbits[wmap[f"model.layers.{l}.mlp.gate_proj"]] for l in range(8)]
@@ -705,12 +502,6 @@ def test_dense_floorless_fast_and_balanced_2p00_no_middle_starvation(tmp_path: P
         "--calib", str(cdir), "--device", "cpu", "--dry-run",
     ]))
     assert [s["name"] for s in p_bal_fish["stages"]] == ["sensitivity", "plan_map", "hout", "convert", "verify"]
-
-    p_bal_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(mdir), str(out), "--bpw", "2.0", "--sensitivity-method", "legacy",
-        "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    assert [s["name"] for s in p_bal_leg["stages"]] == ["hout", "convert", "verify"]
 
     p_fc = fq_quantize.build_plan(fq_quantize.parser().parse_args([
         str(mdir), str(out), "--bpw", "2.0", "--fast-conversion", "--calib", str(cdir), "--device", "cpu", "--dry-run",

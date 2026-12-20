@@ -17,7 +17,6 @@ import torch.nn as nn
 
 from fitq import plan as plan_mod
 from fitq import quantize as quant_mod
-from fitq.budget import auto_sensitivity
 from fitq.budget import memory as mem
 from fitq.convert import runner, settings as fq_settings
 
@@ -147,44 +146,6 @@ def test_proportional_vram_reserve_cpu_and_oom_guard_integrity(monkeypatch, tmp_
     assert pref_res_24 == pytest.approx(8.4, abs=1e-9)
     assert runner.vram_budget_bytes(dev, reserve_gib=pref_res_24) == pytest.approx(int(7.6 * GIB), abs=4096)
 
-    # Verify _save_params passes proportional reserve (~3.6 GiB on 24 GiB vs 8.0 GiB on 64/80 GiB)
-    seen_reserves: list[float] = []
-    orig_budget = runner.vram_budget_bytes
-
-    def _spy_budget(d: torch.device, reserve_gib: float = 6.0) -> int:
-        seen_reserves.append(float(reserve_gib))
-        return orig_budget(d, reserve_gib=reserve_gib)
-
-    monkeypatch.setattr(auto_sensitivity, "_vram_budget_bytes", _spy_budget)
-    monkeypatch.setattr(runner, "vram_budget_bytes", _spy_budget)
-    p = nn.Parameter(torch.zeros(4, 4, dtype=torch.float32))
-
-    # On 24 GiB card with 16 GiB free -> reserve 3.6 GiB
-    auto_sensitivity._save_params([p], dev)
-    assert seen_reserves[-1] == pytest.approx(3.6, abs=1e-9)
-
-    # On 64 GiB card with 11 GiB free (tight 180B / 512-expert headroom) -> reserve capped at 8.0 GiB
-    # and vram_budget_bytes enforces >= 10 GiB headroom (leaving 1 GiB -> 4 GiB expert tensor falls back to CPU!)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (11 * GIB, 64 * GIB))
-    auto_sensitivity._save_params([p], dev)
-    assert seen_reserves[-1] == pytest.approx(8.0, abs=1e-9)
-    assert orig_budget(dev, reserve_gib=seen_reserves[-1]) == 1 * GIB
-
-    # On 80 GiB card with 12 GiB free -> reserve stays capped at 8.0 GiB (OOM guard intact!)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (12 * GIB, 80 * GIB))
-    auto_sensitivity._save_params([p], dev)
-    assert seen_reserves[-1] == pytest.approx(8.0, abs=1e-9)
-    assert orig_budget(dev, reserve_gib=seen_reserves[-1]) == 2 * GIB
-
-    # Verify _TensorSpillStore.put uses proportional reserve too (when tensor device matches vram_dev)
-    store = auto_sensitivity._TensorSpillStore(tmp_path / "spill", mem_cap_bytes=1 << 20, vram_dev=dev, vram_cap_bytes=1 << 30)
-    monkeypatch.setattr(auto_sensitivity, "_same_device", lambda _a, _b: True)
-    monkeypatch.setattr(runner, "same_device", lambda _a, _b: True)
-    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda _d=None: (10 * GIB, 16 * GIB))
-    store.put(1, torch.zeros(4, 4, dtype=torch.float32))
-    assert seen_reserves[-1] == pytest.approx(2.4, abs=1e-9)
-    store.clear()
-
 
 # ---------------------------------------------------------------------------------------------------- 2. Linear-attention advisory
 def test_linear_attention_dependency_warning_fires_and_stays_silent(monkeypatch):
@@ -282,9 +243,9 @@ def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_
     assert json.loads(cap.out)["format"] == "fitq-plan/1"
     assert "pip install flash-linear-attention causal-conv1d" in cap.err
 
-    assert plan_mod.main(["--model", str(la_dir), "--vram", "24GB"]) == 0
+    assert plan_mod.main(["--model", str(la_dir)]) == 0
     cap = capsys.readouterr()
-    assert "FITQ Context Tradeoff Menu" in cap.out
+    assert "FITQ 2.0 Bitrate Plan" in cap.out
     assert "pip install flash-linear-attention causal-conv1d" in cap.err
 
     assert quant_mod.main([

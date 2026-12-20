@@ -186,7 +186,6 @@ def _make_synthetic_dsv41_128(out_dir: Path, *, E: int = 8, K: int = 2, n_layers
 # ---------------------------------------------------------------------------------------------------- 1. CLI & signature
 def test_cli_options_and_plan_signature_invariance(tmp_path: Path):
     from fitq import quantize
-    from fitq.budget import auto_sensitivity
     from fitq.convert import cli_args
 
     # Driver CLI accepts --offload-experts and --offload-expert-chunk
@@ -202,11 +201,6 @@ def test_cli_options_and_plan_signature_invariance(tmp_path: Path):
     with pytest.raises(SystemExit):
         cli_args.parser().parse_args(["--model", "M", "--bits", "4", "--out", "O", "--offload-expert-chunk", "0"])
 
-    # auto_sensitivity CLI
-    sa = auto_sensitivity.parser().parse_args(["--out", "O", "--offload-experts", "never", "--offload-expert-chunk", "4"])
-    assert sa.offload_experts == "never"
-    assert sa.offload_expert_chunk == 4
-
     # quantize CLI & plan_signature invariance across offload modes
     m_dir = _make_synthetic_dsv41_128(tmp_path / "m_sig", E=4, n_layers=1)
     out_dir = tmp_path / "out_sig"
@@ -216,15 +210,15 @@ def test_cli_options_and_plan_signature_invariance(tmp_path: Path):
     (text_dir / "manifest.json").write_text(json.dumps({"rows": 4, "base_rows": 4, "seq_len": 32}), encoding="utf-8")
 
     p_auto = quantize.build_plan(quantize.parser().parse_args([
-        "--model", str(m_dir), "--text", str(text_dir), "--bits", "4", "--quality", "standard",
+        "--model", str(m_dir), "--calib", str(text_dir), "--bits", "4",
         "--out", str(out_dir), "--offload-experts", "auto",
     ]))
     p_always = quantize.build_plan(quantize.parser().parse_args([
-        "--model", str(m_dir), "--text", str(text_dir), "--bits", "4", "--quality", "standard",
+        "--model", str(m_dir), "--calib", str(text_dir), "--bits", "4",
         "--out", str(out_dir), "--offload-experts", "always", "--offload-expert-chunk", "4",
     ]))
     p_never = quantize.build_plan(quantize.parser().parse_args([
-        "--model", str(m_dir), "--text", str(text_dir), "--bits", "4", "--quality", "standard",
+        "--model", str(m_dir), "--calib", str(text_dir), "--bits", "4",
         "--out", str(out_dir), "--offload-experts", "never",
     ]))
     assert quantize.plan_signature(p_auto) == quantize.plan_signature(p_always) == quantize.plan_signature(p_never)
@@ -610,7 +604,7 @@ def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
 
 # ---------------------------------------------------------------------------------------------------- 6. Giant-expert bounded VRAM proof
 def test_giant_expert_bounded_vram_on_cuda():
-    from fitq.budget.auto_sensitivity import _rotated_standin_3d
+    from fitq.budget.probe_math import _rotated_standin_3d
     from fitq.convert.arch import grouped_experts_forward
     from fitq.convert.capture import ExpertTap
     from fitq.convert.hout import experts_grouped_forward

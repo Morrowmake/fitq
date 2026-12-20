@@ -1981,19 +1981,30 @@ def main(argv: list[str] | None = None) -> int:
             text_specs = [def_ev]
             if not a.json:
                 print(
-                    "[fitq eval] no --text supplied; using bundled held-out default eval set "
-                    "(pass --text for your own benchmark)",
+                    "[fitq eval] no --calib supplied; using bundled held-out default eval set "
+                    "(pass --calib for your own benchmark)",
                     file=sys.stderr,
                     flush=True,
                 )
         else:
             text_specs = []
+    gpus_explicit = bool(getattr(a, "_gpus_explicit", False))
+    eff_gpus = a.gpus
+    if not gpus_explicit:
+        if str(a.device).strip().lower() not in ("auto", "cuda"):
+            eff_gpus = None
+        else:
+            try:
+                detected = parse_eval_gpus("auto", device=a.device)
+                eff_gpus = "auto" if len(detected) > 1 else None
+            except EvalError:
+                eff_gpus = None
     try:
         report = evaluate_checkpoint(
             a.orig, a.quant, text_specs, rows=a.rows, preset=a.preset, seq_len=a.seq_len,
             no_long=bool(a.no_long),
             batch_size=1, logit_chunk=a.logit_chunk, domain_weights=eff_domain_weights,
-            score_tokens=a.score_tokens, kl_mask=a.kl_mask, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=a.gpus, dtype=a.dtype,
+            score_tokens=a.score_tokens, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             teacher_noise=not bool(a.no_teacher_noise), teacher_noise_rows=a.teacher_noise_rows,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),

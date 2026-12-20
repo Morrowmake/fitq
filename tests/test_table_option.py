@@ -69,20 +69,20 @@ def _make_fake_ple_model(tmp_path: Path) -> Path:
 def test_automap_table_modes_resize_host_table_and_disk_only(tmp_path):
     mdir = _make_fake_ple_model(tmp_path)
     r_int8 = automap.generate(mdir, bpw=4.0, table="int8row")["summary"]
-    r_t4 = automap.generate(mdir, bpw=4.0, table="t4")["summary"]
-    r_t6 = automap.generate(mdir, bpw=4.0, table="t6")["summary"]
+    r_fq4 = automap.generate(mdir, bpw=4.0, table="fq4")["summary"]
+    r_fq6 = automap.generate(mdir, bpw=4.0, table="fq6")["summary"]
     r_exact = automap.generate(mdir, bpw=4.0, table="exact")["summary"]
 
     assert r_int8["has_table"] is True
     assert r_int8["table_mode"] == "int8row"
-    assert r_t4["table_mode"] == "t4"
-    assert r_t6["table_mode"] == "t6"
+    assert r_fq4["table_mode"] == "fq4"
+    assert r_fq6["table_mode"] == "fq6"
     assert r_exact["table_mode"] == "exact"
 
-    # Host table bytes strictly ordered: t4 < t6 < int8row < exact, while GPU text VRAM stays identical
-    assert r_t4["host_table_gb"] < r_t6["host_table_gb"] < r_int8["host_table_gb"] < r_exact["host_table_gb"]
-    assert r_t4["disk_gb"] < r_int8["disk_gb"] < r_exact["disk_gb"]
-    assert r_t4["text_gpu_vram_gib"] == r_int8["text_gpu_vram_gib"] == r_exact["text_gpu_vram_gib"]
+    # Host table bytes strictly ordered: fq4 < fq6 < int8row < exact, while GPU text VRAM stays identical
+    assert r_fq4["host_table_gb"] < r_fq6["host_table_gb"] < r_int8["host_table_gb"] < r_exact["host_table_gb"]
+    assert r_fq4["disk_gb"] < r_int8["disk_gb"] < r_exact["disk_gb"]
+    assert r_fq4["text_gpu_vram_gib"] == r_int8["text_gpu_vram_gib"] == r_exact["text_gpu_vram_gib"]
 
     # Planted fault: invalid --table mode must fail loudly
     with pytest.raises(automap.AutoMapError, match="--table"):
@@ -91,24 +91,24 @@ def test_automap_table_modes_resize_host_table_and_disk_only(tmp_path):
 
 def test_plan_and_quantize_forward_table_option_and_signature(tmp_path, capsys):
     mdir = _make_fake_ple_model(tmp_path)
-    rc = fitq_plan.main(["--model", str(mdir), "--bpw", "4.0", "--format", "1.0", "--table", "t4", "--json"])
+    rc = fitq_plan.main(["--model", str(mdir), "--bpw", "4.0", "--table", "fq4", "--json"])
     assert rc == 0
     s = json.loads(capsys.readouterr().out)["summary"]
-    assert s["table_mode"] == "t4"
+    assert s["table_mode"] == "fq4"
 
     p_default = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
-            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0", "--format", "1.0", "--quality", "standard",
+            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0",
         ])
     )
-    p_t4 = fitq_quantize.build_plan(
+    p_fq4 = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
-            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0", "--format", "1.0", "--quality", "standard",
-            "--table", "t4",
+            "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0",
+            "--table", "fq4",
         ])
     )
     conv_def = [st for st in p_default["stages"] if st["name"] == "convert"][0]["argv"]
-    conv_t4 = [st for st in p_t4["stages"] if st["name"] == "convert"][0]["argv"]
+    conv_fq4 = [st for st in p_fq4["stages"] if st["name"] == "convert"][0]["argv"]
     assert conv_def[conv_def.index("--table") + 1] == "int8row"
-    assert conv_t4[conv_t4.index("--table") + 1] == "t4"
-    assert fitq_quantize.plan_signature(p_default) != fitq_quantize.plan_signature(p_t4)
+    assert conv_fq4[conv_fq4.index("--table") + 1] == "fq4"
+    assert fitq_quantize.plan_signature(p_default) != fitq_quantize.plan_signature(p_fq4)

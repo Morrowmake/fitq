@@ -21,7 +21,6 @@ from fitq.convert.runtime.ux import _probe_free_disk_bytes, format_duration
 from fitq.probe import probe_hardware
 
 DEFAULT_FORMAT = "2.0-dev"
-VALID_QUALITY_LEGACY: tuple[str, ...] = ("fast", "standard", "balanced", "max")
 DEFAULT_PLAN_BITRATES: tuple[float, ...] = (2.0, 2.5, 3.0, 3.5, 4.0, 5.0)
 LOWBIT_WARN_BPW_20 = 1.5
 
@@ -61,30 +60,13 @@ def parse_size_gb(raw: str | float | int) -> float:
 
 
 def normalize_format_arg(raw: str | None, *, default: str = DEFAULT_FORMAT) -> str:
-    """Normalize ``--format`` (``2.0`` -> ``2.0-dev``, ``2.0-dev``, ``1.0``)."""
+    """Normalize FITQ 2.0 format identifier (``2.0`` / ``2.0-dev`` -> ``2.0-dev``)."""
     if raw is None or str(raw).strip() == "":
         return default
     s = str(raw).strip().lower()
     if s in ("2.0", "2.0-dev", "2"):
         return "2.0-dev"
-    if s in ("1.0", "1"):
-        return "1.0"
-    raise ValueError(f"--format must be '2.0-dev' (or '2.0') or '1.0', got {raw!r}")
-
-
-def normalize_quality_arg(quality: str | None) -> tuple[str, bool]:
-    """Resolve hidden legacy ``--quality`` -> ``(automap_quality, is_explicit)``.
-
-    Omitted ``--quality`` returns ``("standard", False)`` (standard FITQ 2.0: 1-Bwd Fisher +
-    2-sided H_out + 1x beams, ``starts=1``). Legacy ``--quality fast|standard|max`` remains
-    accepted silently for frozen FITQ 1.0 backward compatibility.
-    """
-    q_raw = str(quality).strip().lower() if quality is not None else None
-    if q_raw is None:
-        return "standard", False
-    if q_raw not in VALID_QUALITY_LEGACY:
-        raise ValueError(f"--quality must be one of {VALID_QUALITY_LEGACY}, got {quality!r}")
-    return ("standard" if q_raw == "balanced" else q_raw), True
+    raise ValueError(f"unsupported format {raw!r}: FITQ 2.0 converter emits FITQ 2.0 only")
 
 
 def estimate_convert_eta_seconds(
@@ -222,7 +204,7 @@ def format_convert_preflight_card(
         tags.append("uniform-experts")
     if fast_conv:
         tags.append("fast-conversion")
-    tags.append(f"format={fitq_fmt}")
+    tags.append("FITQ 2.0")
     target_line = " · ".join(tags)
 
     gpu_gb = sizing.get("gpu_weights_gb") or am.get("gpu_weights_gb")
@@ -345,10 +327,8 @@ def compute_bitrate_menu(
     meta_summary: dict[str, Any] | None = None
 
     for bpw in bitrates:
-        sub_opts = {**opts, "bpw": float(bpw), "allow_lowbit": True}
-        kw = build_automap_kwargs(sub_opts, bpw=float(bpw), allow_lowbit=True)
-        if fitq_fmt != "1.0":
-            kw["fmt"] = fitq_fmt
+        sub_opts = {**opts, "bpw": float(bpw)}
+        kw = build_automap_kwargs(sub_opts, bpw=float(bpw))
         gen = automap.generate(model_path, **kw)
         s = gen["summary"]
         if meta_summary is None:

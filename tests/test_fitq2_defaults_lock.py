@@ -313,13 +313,10 @@ def test_fitq2_default_all_128x128_rotation_and_fitq10_unchanged():
 # ---------------------------------------------------------------------------------------------------- 2. Looped-MoE fast hybrid auto-dispatch
 def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_path: Path, capsys):
     # Pure resolver + detector checks
-    assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="2.0-dev", is_looped=True) == "hybrid"
-    assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="2.0-dev", is_looped=False) == "fisher"
-    assert fisher_stage.resolve_sensitivity_method("hybrid", fitq_fmt="2.0-dev", is_looped=True) == "hybrid"
-    assert fisher_stage.resolve_sensitivity_method("fisher", fitq_fmt="2.0-dev", is_looped=True) == "fisher"
-    assert fisher_stage.resolve_sensitivity_method("legacy", fitq_fmt="2.0-dev", is_looped=True) == "legacy"
-    assert fisher_stage.resolve_sensitivity_method("legacy", fitq_fmt="2.0-dev", is_looped=False) == "legacy"
-    assert fisher_stage.resolve_sensitivity_method("auto", fitq_fmt="1.0", is_looped=True) == "legacy"
+    assert fisher_stage.resolve_sensitivity_method("auto", is_looped=True) == "hybrid"
+    assert fisher_stage.resolve_sensitivity_method("auto", is_looped=False) == "fisher"
+    assert fisher_stage.resolve_sensitivity_method("hybrid", is_looped=True) == "hybrid"
+    assert fisher_stage.resolve_sensitivity_method("fisher", is_looped=True) == "fisher"
     assert fisher_stage.is_looped_architecture({"loop_passes": {6: 3, 7: 3}}) is True
     assert fisher_stage.is_looped_architecture({"loop_passes": {}, "n_layers": 24, "n_apps": 48}) is True
     assert fisher_stage.is_looped_architecture({"loop_passes": {}, "n_layers": 24, "n_apps": 24}) is False
@@ -351,18 +348,6 @@ def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_
         assert st["sensitivity"]["module"] == "fitq.budget.looped_hybrid_sens", f"extra={extra} got {st['sensitivity']['module']}"
         assert "looped architecture detected" in err and "hybrid" in err
 
-    # Looped MoE with EXPLICIT --sensitivity-method legacy -> honors manual legacy override!
-    capsys.readouterr()
-    p_leg = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(m_loop), str(out), "--bpw", "3.2",
-        "--sensitivity-method", "legacy", "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    st_leg = {s["name"]: s for s in p_leg["stages"]}
-    assert p_leg["looped"] is True
-    assert p_leg["sensitivity_method"] == "legacy"
-    assert st_leg["sensitivity"]["module"] == "fitq.budget.auto_sensitivity"
-    assert "looped architecture detected" not in capsys.readouterr().err
-
     # Looped MoE with EXPLICIT --sensitivity-method fisher -> honors manual fisher override!
     capsys.readouterr()
     p_ovr = fq_quantize.build_plan(fq_quantize.parser().parse_args([
@@ -384,58 +369,6 @@ def test_looped_moe_auto_guard_selects_hybrid_and_allows_explicit_overrides(tmp_
     assert p_plain["looped"] is False
     assert p_plain["sensitivity_method"] == "fisher"
     assert st_plain["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-
-
-# ---------------------------------------------------------------------------------------------------- 3A. --preset fast dense fq4p5 exclusion
-def test_preset_fast_excludes_fq4p5_on_dense_trunk_and_head_while_balanced_max_allow(tmp_path: Path):
-    m_dense = _make_stub_dense(tmp_path / "m_dense", n_layers=4)
-    s_dense = _make_sens_for_model(m_dense, tmp_path / "s_dense", fmt="2.0-dev")
-    m_moe = _make_stub_moe(tmp_path / "m_moe", n_layers=4, n_experts=16, loop=False)
-    s_moe = _make_sens_for_model(m_moe, tmp_path / "s_moe", fmt="2.0-dev")
-
-    def _dense_codes(wmap: dict) -> set[str]:
-        return {w for k, w in wmap["groups"].items() if ".experts." not in k}
-
-    # 1. Dense model at 4.5 bpw: --preset fast excludes fq4p5 across both alloc="fast" and alloc="sensitivity" (+ lm_head!)
-    for alloc_mode in ("fast", "sensitivity"):
-        g_fast = automap.generate(
-            m_dense, bpw=4.5, alloc=alloc_mode,
-            sensitivity_dir=(s_dense if alloc_mode == "sensitivity" else None),
-            quality="fast", fmt="2.0-dev",
-        )
-        assert "fq4p5" not in _dense_codes(g_fast["width_map"]), (
-            f"dense --preset fast ({alloc_mode}) selected fq4p5: {_dense_codes(g_fast['width_map'])}"
-        )
-        assert g_fast["summary"]["head_width"] != "fq4p5"
-
-    # 2. MoE model at 4.5 bpw: --preset fast excludes fq4p5 on BOTH dense trunk AND routed experts
-    for alloc_mode in ("fast", "sensitivity"):
-        g_m_fast = automap.generate(
-            m_moe, bpw=4.5, alloc=alloc_mode,
-            sensitivity_dir=(s_moe if alloc_mode == "sensitivity" else None),
-            quality="fast", fmt="2.0-dev", depth_rebalance_beta=0.0,
-        )
-        assert "fq4p5" not in _dense_codes(g_m_fast["width_map"])
-        assert g_m_fast["summary"]["head_width"] != "fq4p5"
-        exp_codes = {w for k, w in g_m_fast["width_map"]["groups"].items() if ".experts." in k}
-        assert not (exp_codes & {"fq1p5", "fq2p5", "fq4p5"})
-
-    # 3. --preset balanced (quality="standard") and --preset max STILL allow fq4p5 on dense trunk at 4.5 bpw!
-    for q_mode in ("standard", "max"):
-        g_ok = automap.generate(
-            m_dense, bpw=4.5, alloc="sensitivity", sensitivity_dir=s_dense,
-            quality=q_mode, fmt="2.0-dev",
-        )
-        assert "fq4p5" in _dense_codes(g_ok["width_map"]), f"expected fq4p5 allowed for quality={q_mode}"
-
-    # 4. Explicit overrides (--role-widths / --bits 4.5) are still honored under --preset fast
-    g_rw = automap.generate(
-        m_dense, bpw=4.5, alloc="sensitivity", sensitivity_dir=s_dense,
-        quality="fast", fmt="2.0-dev", role_widths={"mlp": ("fq4p5", "fq5")},
-    )
-    assert "fq4p5" in _dense_codes(g_rw["width_map"])
-    g_uni = automap.generate(m_dense, uniform_bits=4.5, quality="fast", fmt="2.0-dev")
-    assert _dense_codes(g_uni["width_map"]) == {"fq4p5"}
 
 
 # ---------------------------------------------------------------------------------------------------- 3B. High-expert MoE ETA calibration across 1/2/4/8 GPUs

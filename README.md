@@ -18,7 +18,7 @@
 
 This repository contains the **FITQ** format specifications (frozen `1.0` in [`FORMAT.md`](FORMAT.md) and the pre-freeze `2.0-dev` working draft in [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md)), normative C99 reference decoders and test-vector checkers (`check_spec.py` & `check_spec_20.py`), independent Python + NumPy reader (`reader2/`), binary conformance vectors, official AI agent skill ([`SKILL.md`](SKILL.md)), **and the open-source FITQ converter (`fitq` Python package + fused CUDA / ROCm HIP / Apple Metal trellis encoders)** for quantizing dense and MoE Hugging Face models into verified checkpoints.
 
-> **FITQ `2.0-dev` Working Draft Status:** This branch targets the upcoming **FITQ 2.0** specification ([`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md), standard sharded Hugging Face `safetensors` + `fitq_manifest.json`, `meta.snapshot = "2.0-dev"` until freeze): unified **15-code** `fq0p5`..`fq6` ladder (`0.50–6.00 bpw` + `plain8`), unconditional FP32 linear row scales, block-128 dynamic `A8` activations, `input-major` tile order, `256 B` tensor / `16 KiB` shard zero-copy alignment, anti-fragile equal-domain + 3-step neighbouring-width MoE allocation, zero-sensitivity structural allocation on pure dense models, fused `V16`/`V8`/`V4` CUDA/HIP/Metal encoders (`--starts 1` default), and the redesigned `fitq convert` CLI + [`SKILL.md`](SKILL.md). Frozen FITQ 1.0 ([`FORMAT.md`](FORMAT.md), `.fitq` container version `1`) remains unchanged and fully supported via `--format 1.0`.
+> **FITQ 2.0 Status:** This repository targets **FITQ 2.0** ([`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md), standard sharded Hugging Face `safetensors` + `fitq_manifest.json`): unified **15-code** `fq0p5`..`fq6` ladder (`0.50–6.00 bpw` + `plain8`), unconditional FP32 linear row scales, block-128 dynamic `A8` activations, `input-major` tile order, `256 B` tensor / `16 KiB` shard zero-copy alignment, anti-fragile equal-domain + 3-step neighbouring-width MoE allocation, zero-sensitivity structural allocation on pure dense models, fused `V16`/`V8`/`V4` CUDA/HIP/Metal encoders (`--starts 1` default), and the unified `fitq convert` CLI + [`SKILL.md`](SKILL.md). Frozen FITQ 1.0 ([`FORMAT.md`](FORMAT.md)) is archived separately.
 
 > **Early-format note:** FITQ is brand new. First-generation inference kernels (launching first in TensorFold) have been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** inference backends are early/experimental, and **AMD, Intel, Vulkan, and fast CPU** inference backends do not exist yet. The **converter** runs on NVIDIA CUDA (`sm_80+`), AMD ROCm/HIP (`RDNA3`/`RDNA4` Wave32), and Apple Silicon (`MPS`). See [Current Implementation Status](#current-implementation-status) below.
 
@@ -107,7 +107,7 @@ Full benchmark receipts, model cards, and serving recipes (launching first on Te
 
 ## Format at a Glance (FITQ `2.0-dev` vs. Frozen `1.0`)
 
-- **Standard sharded `safetensors` container (`version = 2`, [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md)):** Standard Hugging Face `model-0000k-of-0000n.safetensors` + `model.safetensors.index.json` + canonical `fitq_manifest.json` (plus a tiny `quantization_config` pointer in `config.json`), `input-major` (`[K/16, N/16]`) tile order, `256`-byte tensor alignment & `16 KiB` shard padding for zero-copy `mmap`, `meta.a8_block_size = 128`, `meta.required_features` (hard-fail if unknown), and layout-invariant `meta.weights_sha256`. Frozen FITQ 1.0 (`version = 1`, `.fitq` binary container, [`FORMAT.md`](FORMAT.md)) remains unchanged and supported via `--format 1.0`.
+- **Standard sharded `safetensors` container (`version = 2`, [`docs/FORMAT_2_DEV.md`](docs/FORMAT_2_DEV.md)):** Standard Hugging Face `model-0000k-of-0000n.safetensors` + `model.safetensors.index.json` + canonical `fitq_manifest.json` (plus a tiny `quantization_config` pointer in `config.json`), `input-major` (`[K/16, N/16]`) tile order, `256`-byte tensor alignment & `16 KiB` shard padding for zero-copy `mmap`, `meta.a8_block_size = 128`, `meta.required_features` (hard-fail if unknown), and layout-invariant `meta.weights_sha256`.
 - **Six orthogonal storage kinds:**
   - `packed` — Hadamard-rotated trellis-coded linear matrices (`fq0p5`–`fq6` on v2 with unconditional **FP32** `s_row`; `t2`–`t6` on v1 with FP16 `s_row`)
   - `packedrow` — row-wise trellis-coded lookup tables (`d % 32 == 0`; `d % 64 == 0` for `V=16`; FP16 per-row `scale`)
@@ -180,10 +180,9 @@ fitq probe
 # Print a full FITQ 2.0 bitrate menu (2.0..5.0 bpw: GPU weights, host tables, disk size & hardware-calibrated ETAs)
 fitq plan Qwen/Qwen3-8B
 
-# Or target an exact bitrate, GPU size, or serving VRAM + context window
+# Or target an exact bitrate or GPU weight size
 fitq plan Qwen/Qwen3-30B-A3B --bpw 3.5
 fitq plan Qwen/Qwen3-30B-A3B --size 14G
-fitq plan Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
 ```
 
 ### 2. Convert a model end-to-end (`fitq convert`)
@@ -195,7 +194,7 @@ fitq collect -o sessions.jsonl
 fitq convert MODEL OUT --bpw 3.2 --personalize sessions.jsonl
 ```
 
-`fitq convert MODEL OUT` keeps the 4 everyday knobs front-and-center in `--help` (`--bpw`/`--size`, `--fast-conversion`, `--personalize FILE`, `--calib FILE`, plus `--gpus`, `--shard-gb`, `--eval`, `-y`; run `fitq convert --help-all` for opt-in `--heal`, `--max-expert-codes 1|2|3`, and advanced flags; `fitq quantize` is a full alias):
+`fitq convert MODEL OUT` requires an explicit size (`--bpw` or `--size`, or all-roles `--role-widths`) and keeps everyday knobs front-and-center in `--help` (`--bpw`/`--size`, `--fast-conversion`, `--personalize FILE`, `--calib FILE`, `--heal`, `--gpus`, `--eval`, `-y`; run `fitq convert --help-all` for `--shard-gb`, `--max-expert-codes 1|2|3`, and advanced flags; `fitq quantize` is a full alias):
 
 ```bash
 # Default quality-first conversion (1-Bwd Fisher sensitivity, 2-sided H_out, auto 4 GiB sharding > 8 GiB, all visible GPUs)
@@ -215,7 +214,7 @@ fitq convert /path/to/My-MoE ./My-MoE-FITQ-6core-4exp --role-widths core=6,exper
 ```
 
 Everyday & key advanced options:
-- **Targets (`--bpw` / `--size` / `--role-widths`):** `--bpw B` (`0.5..8.0` on `2.0-dev`, `2.0..8.0` on `1.0`), `--size 14G` (target GPU weight size; host tables shown separately), or `--role-widths core=6,experts=4` (MoE) / `core=6,mlp=4` (Dense) to pin every role directly (`core` expands to `attn`, `linear_attn`, `shared`, `mlp`; omits `--bpw` and skips sensitivity automatically). Advanced `--vram SIZE --context TOK [--cards N] [--parallel tp|pp]` planning (including asymmetric comma-separated `--vram 32G,24G`) is also supported.
+- **Targets (`--bpw` / `--size` / `--role-widths`):** `--bpw B` (`0.5..8.0`), `--size 14G` (target GPU weight size; host tables shown separately), or `--role-widths core=6,experts=4` (MoE) / `core=6,mlp=4` (Dense) to pin every role directly (`core` expands to `attn`, `linear_attn`, `shared`, `mlp`; omits `--bpw` and skips sensitivity automatically).
 - **Quality-first default & MoE expert cap (`--max-expert-codes 1|2|3`, `--starts 1` default):** 1-Bwd Fisher sensitivity + 2-sided `H_out` + up to 3 routed-expert widths per MoE layer by default (`--max-expert-codes 3`). Pass `--max-expert-codes 1` in `--help-all` for uniform routed experts per MoE layer while keeping full cross-layer sensitivity allocation.
 - **Personalized quantization (`--personalize FILE`):** boosts precision toward experts exercised by your own sessions/logs/text (`fitq collect -o sessions.jsonl`) on top of general calibration, bounded by a safe 2-step floor (`--max-expert-codes 2` by default; override with `--max-expert-codes 1|2|3`). Combines freely with `--calib FILE`, `--fast-conversion`, and `--heal`.
 - **Faster conversion (`--fast-conversion`):** keeps 1-Bwd Fisher sensitivity and 2-sided `H_out` while using half-width search beams (`< 0.5%` quality cost).

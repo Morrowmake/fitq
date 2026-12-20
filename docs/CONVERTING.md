@@ -19,14 +19,14 @@ The everyday `fitq convert` CLI centers on four knobs: `--bpw` *(or `--size`)*, 
 - **Input:** A standard Hugging Face model (either a local folder with `config.json` + `.safetensors` weights, or a Hugging Face Hub repo ID like `Qwen/Qwen3-8B`), plus calibration text.
 - **Output:** A self-contained FITQ 2.0 model folder containing:
   - `model-0000k-of-0000n.safetensors` + `model.safetensors.index.json` — standard Hugging Face sharded `safetensors` (`4 GiB` auto via `--shard-gb auto`, or a single `model.safetensors` with `--shard-gb 0`, `256`-byte tensor alignment & `16 KiB` shard padding for zero-copy `mmap`)
-  - `fitq_manifest.json` + `fitq_manifest.json.sha256` — canonical FITQ metadata manifest with per-tensor SHA-256 digests and layout-invariant `weights_sha256` (frozen `--format 1.0` still writes `model.fitq` + `model.fitq.sha256`)
+  - `fitq_manifest.json` + `fitq_manifest.json.sha256` — canonical FITQ metadata manifest with per-tensor SHA-256 digests and layout-invariant `weights_sha256`
   - `fitq_stats.json` — per-tensor compression summary and provenance metadata
   - Byte-exact copies of `config.json` (with a compact `quantization_config` pointer), tokenizer files, chat template, and `LICENSE` (integrity-checked against the manifest on load)
 
 ### Why FITQ preserves quality at low bit-widths
 Instead of rounding each weight independently on a coarse grid, the converter combines four techniques automatically:
 1. **Hadamard rotations:** Before quantizing a weight matrix, FITQ rotates its rows and columns with randomized Hadamard transforms. This spreads outlier channels evenly across the matrix so extreme weights don't destroy precision for the rest of the row.
-2. **Unified 15-code trellis ladder (`fq0p5`–`fq6`):** Weights are packed in `16×16` tiles using 15 lookup-table-free trellis codes (`0.50` to `6.00` bits per weight, plus `plain8` at `8.00 bpw` and unconditional FP32 linear row scales) that decode directly to `INT8` for fast inference. (Frozen FITQ 1.0 `t2`–`t6` remains available via `--format 1.0`.)
+2. **Unified 15-code trellis ladder (`fq0p5`–`fq6`):** Weights are packed in `16×16` tiles using 15 lookup-table-free trellis codes (`0.50` to `6.00` bits per weight, plus `plain8` at `8.00 bpw` and unconditional FP32 linear row scales) that decode directly to `INT8` for fast inference.
 3. **Calibration-guided error feedback (block LDLQ with `H_in` and `H_out`):** Real text is run through the unquantized model to measure which directions in every weight matrix matter most:
    - **`H_in` (input activations):** measures which *input* channels to a layer are most active during real text. Using only `H_in` is called **one-sided** rounding (used on routed MoE experts).
    - **`H_out` (output sensitivity, computed via a backward pass):** measures which *output* channels of a layer have the biggest impact on the model's final next-token predictions. Using both `H_in` and `H_out` is called **two-sided** rounding — enabled by default (including under `--fast-conversion`) for sharper quality.
@@ -150,26 +150,23 @@ fitq convert /models/My-MoE ./My-MoE-FITQ-6core-4exp --role-widths core=6,expert
 
 ---
 
-### Scenario 3 — Fitting a Specific GPU VRAM & Context Window
-**When to use:** You don't care about an abstract "bpw" number — you want the highest-quality checkpoint that fits on your exact GPU(s) at your desired context length and user concurrency.
+### Scenario 3 — Fitting a Target GPU Weight Size
+**When to use:** You want the highest-quality checkpoint that fits a specific weight budget (for example `14 GiB` on a `24 GB` GPU, leaving plenty of room for KV cache and runtime scratch).
 
 ```bash
-# 1. Omit --context first to print a Context Tradeoff Menu (32K..256K) for your hardware
-fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --users 1 --kv-dtype q8
+# 1. Inspect the full bitrate menu (weights on GPU vs host RAM tables)
+fitq plan Qwen/Qwen3-30B-A3B
 
-# 2. Lock a context length (e.g. 64K) and inspect the exact mixed-width breakdown
-fitq plan --model Qwen/Qwen3-30B-A3B --vram 24G --cards 1 --context 64k --kv-dtype q8
+# 2. Target an exact GPU weight budget and inspect the breakdown
+fitq plan Qwen/Qwen3-30B-A3B --size 14G
 
-# 3. Convert directly to that VRAM + context target (add --fast-conversion or --personalize FILE as needed)
-fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G-64K \
+# 3. Convert directly to that size target (add --fast-conversion or --personalize FILE as needed)
+fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-14G \
   --calib ./calib.jsonl \
-  --vram 24G --cards 1 --context 64k --kv-dtype q8
+  --size 14G
 ```
 
-- **Multi-card & multi-node serving (default out of the box):** Cut/row-parallel input Hadamard blocks (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap at `128` by default while replicated inputs stay wide (`2048`/`4096`), so every checkpoint supports multi-node tensor parallelism (`TP=1, 2, 3, 4, 8` and `384`-wide slices) with zero flags. Pass `--single-node` if you only deploy on `1–2` nodes and want uncapped wide blocks on cut inputs.
-- **Mixed-GPU & Pipeline-Parallel planning (`--vram 32G,24G` / `--parallel pp`):** Pass comma-separated per-card capacities (e.g. `--vram 32G,24G` or `--vram 96G,64G,64G,64G,64G`) to automatically plan an exact Pipeline-Parallel (`--parallel pp`) stage split accounting for Stage 0 embeddings/vision, final-stage `lm_head`/drafter, and per-card KV/scratch/reserve headroom, outputting the exact `VLLM_PP_LAYER_PARTITION` split. You can also pass `--parallel pp` explicitly with symmetric cards (`--vram 24G --cards 2 --parallel pp`).
-- **Optional drafter reservation:** Pass `--drafter t6` (or `--drafter 1.2GiB`) to reserve VRAM for a speculative drafter when computing your budget.
-- **Prompt / prefix caches (`--reserve`):** `--vram` budgets the active KV cache (`--context` × `--users`), runtime scratch, and a default `2.0 GiB` safety reserve per card (assuming any secondary prompt/prefix cache lives in host RAM or spills there cleanly). If you want extra GPU VRAM kept open for an on-GPU prompt or prefix cache, raise `--reserve` (for example, `--reserve 6GiB`).
+- **Multi-card & multi-node serving (default out of the box):** Cut/row-parallel input Hadamard blocks (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap at `128` by default while replicated inputs stay wide (`2048`/`4096`), so every checkpoint supports multi-node tensor parallelism (`TP=1, 2, 3, 4, 8` and `384`-wide slices) with zero flags. Pass `--single-node` if you only deploy on `1` GPU with no TP split.
 
 ---
 
@@ -177,16 +174,15 @@ fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G-64K \
 **When to use:** Default `fitq convert` runs 1-Backward-Pass Fisher sensitivity + 2-sided `H_out` automatically — placing every bit where it reduces output distortion most across layers, sublayers, and individual routed experts (up to 3 expert codes/layer by default via `--max-expert-codes 3`).
 
 ```bash
-# 1. Plan for 2x 64 GB GPUs (multi-node TP compatible out of the box)
-fitq plan /models/My-Large-MoE --size 114G --cards 2
+# 1. Plan for a 114 GiB weight budget (multi-node TP compatible out of the box)
+fitq plan /models/My-Large-MoE --size 114G
 
-# 2. Convert across all visible GPUs (auto-shards into 4 GiB HF/Xet shards on > 8 GiB 2.0-dev models)
+# 2. Convert across all visible GPUs (auto-shards into 4 GiB HF/Xet shards on > 8 GiB models)
 fitq convert /models/My-Large-MoE ./My-Large-MoE-FITQ-114GB \
   --calib code=./calib/code.jsonl \
   --calib chat=./calib/chat.jsonl \
   --calib tools=./calib/tools.jsonl \
   --size 114G \
-  --cards 2 \
   --eval -y
 ```
 
@@ -198,7 +194,7 @@ fitq convert /models/My-Large-MoE ./My-Large-MoE-FITQ-114GB \
 ### Scenario 5 — Aggressive Low-Bit Compression (`0.50–2.50 bpw`)
 **When to use:** Squeezing a 35B–600B+ MoE onto a single `24 GB` card or exploring sub-2-bit compression (`fq0p5`–`fq1p75`).
 
-FITQ 2.0 unlocks the full `fq0p5`–`fq6` ladder natively (issuing an advisory warning below `1.5 bpw`; the legacy FITQ 1.0 `> 1B` `< 3.0 bpw` `--allow-lowbit` hard refusal only applies under `--format 1.0`):
+FITQ 2.0 unlocks the full `fq0p5`–`fq6` ladder natively (issuing an advisory warning below `1.5 bpw`):
 
 ```bash
 fitq convert /models/My-35B-MoE ./My-35B-MoE-FITQ-2.0bpw \
@@ -223,12 +219,11 @@ FITQ detects vision towers automatically and gives you three modes via `--vision
 - `--vision omit` — Drops all vision-tower tensors for a smaller text-only checkpoint.
 
 ```bash
-# Keep vision tower in compact int8row and include its size in the GPU VRAM budget
+# Keep vision tower in compact int8row
 fitq convert /models/My-VLM ./My-VLM-FITQ \
   --calib ./calib.jsonl \
-  --vram 24G --cards 1 --context 64k \
-  --vision int8 \
-  --include-vision-vram
+  --size 14G \
+  --vision int8
 ```
 
 ---
@@ -249,7 +244,7 @@ fitq drafter /models/My-Model-DFlash2 ./My-Model-FITQ-3.5bpw ./My-Model-DFlash2-
 fitq verify ./My-Model-DFlash2-FITQ-8.00bpw
 ```
 
-- `--linear` supports `plain8` *(default, unrotated — best acceptance rate)*, `fq6`, `fq5`, or `fq4` on FITQ `2.0-dev` (or `t6`, `t5`, `t4` with `--format 1.0`).
+- `--linear` supports `plain8` *(default, unrotated — best acceptance rate)*, `fq6`, `fq5`, or `fq4`.
 - Pass `--pin-target-weights` only if you want to lock the drafter to one specific target `.fitq` file's layout-invariant `weights_sha256`.
 
 ---
@@ -323,14 +318,14 @@ fitq convert Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G \
   --calib chat=hf:HuggingFaceH4/ultrachat_200k::train_sft \
   --calib math=hf:openai/gsm8k:main:train \
   --calib code=hf:google-research-datasets/mbpp:sanitized:train \
-  --vram 24G --cards 1 --context 64k --kv-dtype q8
+  --size 14G
 
 # 2. Evaluate on the matching held-out test splits (prints Overall + By Domain)
 fitq eval Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G \
-  --text prose=hf:Salesforce/wikitext:wikitext-2-raw-v1:test \
-  --text chat=hf:HuggingFaceH4/ultrachat_200k::test_sft \
-  --text math=hf:openai/gsm8k:main:test \
-  --text code=hf:google-research-datasets/mbpp:sanitized:test \
+  --calib prose=hf:Salesforce/wikitext:wikitext-2-raw-v1:test \
+  --calib chat=hf:HuggingFaceH4/ultrachat_200k::test_sft \
+  --calib math=hf:openai/gsm8k:main:test \
+  --calib code=hf:google-research-datasets/mbpp:sanitized:test \
   --rows 64 --seq-len 2048 \
   --out ./eval_public_multidomain.json
 ```
@@ -346,7 +341,7 @@ fitq eval Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-24G \
 
 ## 6. Measuring Quality with `fitq eval`
 
-`fitq verify` proves your `.fitq` file is mathematically intact and uncorrupted. **`fitq eval`** measures how close its actual next-token predictions stay to the original BF16 model, defaulting to **`--kl-mask auto`** (scoring assistant tokens only on chat rows and all tokens on raw prose/code; pass `--kl-mask off` for full-sequence comparison against older receipts).
+`fitq verify` proves your checkpoint is mathematically intact and uncorrupted. **`fitq eval`** measures how close its actual next-token predictions stay to the original model, defaulting to **`--score-tokens auto`** (scoring assistant tokens only on chat rows and all tokens on raw prose/code; pass `--score-tokens all` for full-sequence scoring).
 
 ```bash
 # Zero-flag default: evaluates on the bundled strictly disjoint 7-domain held-out set (Overall + By Domain;
@@ -398,7 +393,7 @@ FITQ Held-Out Evaluation Report
 
 ### Unpacked Single-Doc Scoring, Token Masking, and Teacher BF16 Noise Floor
 - **Unpacked single-document rows (no cross-document stitching):** `fitq eval` never stitches unrelated documents into one sequence. Each row holds a single document or conversation, right-padded and attention-masked cleanly so recurrent/DeltaNet/SSM and attention states never bleed across unrelated prompts.
-- **Assistant-only token masking (`--kl-mask {auto,off}` & `--score-tokens {auto,assistant,all}`, both default `auto`):** On chat, tool-use, and reasoning rows (`messages` / `conversations` / Q&A), `auto` masks user/system prompts and scores **assistant reply tokens only** (including thinking traces, with `enable_thinking` aligned to whether the record contains reasoning); on plain prose/code rows, it scores all valid tokens. Pass `--kl-mask off` (or `--score-tokens all`) to score every token for apples-to-apples comparison against older receipts.
+- **Assistant-only token masking (`--score-tokens {auto,assistant,all}`, default `auto`):** On chat, tool-use, and reasoning rows (`messages` / `conversations` / Q&A), `auto` masks user/system prompts and scores **assistant reply tokens only** (including thinking traces, with `enable_thinking` aligned to whether the record contains reasoning); on plain prose/code rows, it scores all valid tokens. Pass `--score-tokens all` to score every token.
 - **8-bit rotated activations by default (`--activation a8`):** `fitq eval` defaults to FITQ's reference **`a8`** route (`FORMAT.md` §9.2) — applying each tensor's stored input Hadamard rotation and per-token symmetric `INT8` activation quantization across dense layers, MoE experts, and `lm_head`. Pass `--activation a16` to evaluate weights alone with 16-bit activations and isolate activation vs. weight error.
 - **Opt-out Teacher BF16 noise floor (on by default; `--no-teacher-noise` to skip):** While each original BF16 layer is already loaded in GPU memory (zero extra disk reads), `fitq eval` compares the **unquantized BF16 model against itself** at `bs=1` vs. the evaluation batch size on a domain-stratified subset (`--teacher-noise-rows 12` on the `4K` pass plus `4` long rows when the `16K` pass runs with `bs >= 2`, configurable). This measures each architecture's intrinsic BF16 batch-ordering drift floor and prints both the raw KL and the **`quant / floor` ratio** overall and per domain. Dense transformers typically have a tiny BF16 floor (`~0.001–0.002` KL), whereas deep recurrent / Gated-DeltaNet + multi-stream hyper-connection models can exhibit `4×–10×` higher unquantized BF16 floor (`~0.006–0.023` KL) — so comparing against the BF16 floor prevents misreading architectural BF16 chaos as quantization error.
 - **Use genuinely long documents for `--seq-len > 2048`:** Supply full source repositories, books, or long transcripts when testing at `8K–64K`.
@@ -427,7 +422,7 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | Flag | Default | Meaning |
 |---|---|---|
 | `MODEL` / `OUT` *(positional; or `--model`/`--out`)* | *(required)* | Local HF model dir or Hub repo ID, and output FITQ model folder |
-| `--bpw` / `--size` *(or `--vram`, `--bits`)* | *(pick one; omit if all roles pinned via `--role-widths`)* | Average trunk bpw (`0.5..8.0` on `2.0-dev`), GPU weight size (`14G`, `14GB`), or `--vram` + `--context` |
+| `--bpw` / `--size` *(or `--bits`)* | *(required unless all roles pinned via `--role-widths`)* | Average trunk bpw (`0.5..8.0`) or GPU weight size (`14G`, `14GB`) |
 | `--fast-conversion` | off | Faster conversion (`< 0.5%` quality cost): keeps 1-Bwd Fisher + 2-sided `H_out`, uses half-width search beams (`starts=1`) |
 | `--personalize FILE` | *(none)* | Boost precision toward experts used by your logs/sessions (`fitq collect -o sessions.jsonl`) on top of general calibration, bounded by a safe 2-step floor (`--max-expert-codes 2` default; combines freely with `--calib`, `--fast-conversion`, `--heal`) |
 | `--calib FILE` | Bundled v4 7-domain corpus (offline) | General calibration source replacing the built-in corpus (repeatable; `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, dir, `cat=path`, `hf:...`) |
@@ -438,8 +433,7 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | `--eval` | off | Auto-run `fitq verify` + held-out `fitq eval` → `<out>/eval_report.json` |
 | `-y` / `--yes` | off | Skip interactive confirmation prompt on `> 1 hr` runs (auto-skipped on non-TTY) |
 | `--role-widths` | *(none)* | Restrict or pin widths per role (e.g. `--role-widths core=6,experts=4` or `core=6,mlp=4`; auto-skips sensitivity when all roles pinned) |
-| `--format` | `2.0-dev` | Container format: `2.0-dev` *(default)* \| `1.0` *(frozen FITQ 1.0)* |
-| `--starts` | `1` | Cyclic tail-biting multi-start count on 2.0-dev: `1` *(default)* \| `2` \| `4` |
+| `--starts` | `1` | Cyclic tail-biting multi-start count: `1` *(default)* \| `2` \| `4` |
 | `--single-node` | off | Opt-in uncapped wide input Hadamard blocks **strictly for 1-GPU non-TP serving** (default caps cut inputs at `128` for universal multi-node TP) |
 | `--vision` / `--mtp` / `--mtp-code` | `int8` / `keep` / `fq4` | VLM vision (`int8` \| `exact` \| `omit`) and built-in MTP head (`keep` \| `omit`, code override e.g. `fq5`, `asshipped`) |
 | `--table` / `--embedding` / `--head` | `int8row` / `int8row` / `auto` | Host lookup tables (`int8row` \| `fq2..fq6` \| `exact`), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
@@ -452,12 +446,11 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | Flag | Default | Meaning |
 |---|---|---|
 | `--orig` / `--quant` | *(required)* | Original BF16 HF model and quantized FITQ model folder |
-| `--text` | Bundled v4 7-domain eval set | Held-out eval text (repeatable; unpacked single-doc rows) |
-| `--preset` | *(none)* | Evaluation preset (mutually exclusive with `--rows`): `full` (`340` rows @ `4K` + `80` rows @ `16K` = `420` rows, `20`/sub-domain across all `21` sub-domains; default without `--preset` is `72` @ `4K` + `12` @ `16K` = `84` rows) |
-| `--rows` / `--seq-len` | dual-pass `72@4K + 12@16K` (bundled) / `72@4096` (custom) | Explicit `--rows` or `--seq-len` runs a single pass with the specified row count / max token length |
-| `--no-long` | off | Skip the `16K` `long_context` pass (runs only the `6` pure-4K standard domains / `17` sub-domains at `4K`: `72` rows default, `340` rows with `--preset full`) |
-| `--gpus` | single device | Shard rows bit-exactly across multiple GPUs: `auto` (all visible GPUs) or comma-separated IDs (e.g. `0,1,2,3`); single-GPU specs run in-process with zero subprocess overhead |
-| `--kl-mask` | `auto` | `auto` (assistant-only KL on chat rows, all tokens on raw prose/code) \| `off` (score all tokens) |
+| `--calib` | Bundled 7-domain eval set | Held-out eval text (repeatable; unpacked single-doc rows; `--text` accepted as alias) |
+| `--preset` | *(none)* | Evaluation preset (mutually exclusive with `--rows`): `full` (`20`/sub-domain across all bundled sub-domains) |
+| `--rows` / `--seq-len` | dual-pass bundled / `72@4096` custom | Explicit `--rows` or `--seq-len` runs a single pass with the specified row count / max token length |
+| `--no-long` | off | Skip the `16K` `long_context` pass |
+| `--gpus` | `auto` | Shard rows bit-exactly across visible GPUs (`auto`) or comma-separated IDs (e.g. `0,1,2,3`) |
 | `--score-tokens` | `auto` | `auto` (assistant tokens on chats, all tokens on raw text) \| `assistant` \| `all` |
 | `--activation` | `a8` | `a8` (FITQ rotated INT8 activations, default) \| `a16` (weights only, 16-bit activations) |
 | `--sim-tp` | `1` | Simulate serving-faithful `TP=N` per-rank `a8` activation quantization across row-parallel projections (`1` = standard single-rank) |
@@ -473,7 +466,6 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 
 | Symptom | Cause | Fix |
 |---|---|---|
-| `refused: >1B weights at 2/2.5 bits` | Legacy FITQ 1.0 (`--format 1.0`) low-bit safety guard | Use default FITQ 2.0 (`--format 2.0-dev`), or add `--allow-lowbit` on `--format 1.0`. |
 | `router class ... is not known` | Brand-new MoE router not yet in `ROUTER_FUNCTIONS` | See [Scenario 8 (Tier 4)](#scenario-8--brand-new-or-unfamiliar-models-the-4-support-tiers) and [`CONTRIBUTING.md`](../CONTRIBUTING.md); register a pinned router function via `@register_router` in a family plugin under `fitq/convert/families/`. |
 | `ninja is required to load C++ extensions` | `ninja` binary not on `PATH` | Reinstall with `pip install -e ".[cuda]"` (FITQ auto-discovers `ninja.BIN_DIR` when installed). |
 | Resume refused (`signature mismatch`) | Changed flags, bit budget, or `--calib` with an existing `<out>.work` | Re-run with the exact original arguments to resume, or point `--out` / `--work` to a new directory. |

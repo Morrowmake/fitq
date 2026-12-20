@@ -1,18 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unified ``fitq`` command-line interface.
+"""FITQ 2.0 quantization toolkit.
 
-Usage:
-    fitq convert MODEL OUT [args...]  End-to-end FITQ quantization (single or multi-GPU; alias: fitq quantize)
-    fitq plan MODEL [args...]         Preview FITQ 2.0 bitrates, sizes, and estimated time (no GPU)
-    fitq probe [--json]               Detect GPUs, FP64 tier, RAM, /dev/shm, disk, and fast kernels
-    fitq collect [PATHS...] [args...] Collect & clean local coding-agent sessions for --personalize
-    fitq self-calib [args...]         Generate on-policy calibration text via an OpenAI-compatible API
-    fitq verify DIR [args...]         Verify integrity, SHA-256, format compliance, and TP safety
-    fitq heal ORIG QUANT [args...]    Zero-byte (+0 B) FP32 row-scale KL healing for FITQ 2.0 checkpoints
-    fitq eval ORIG QUANT [args...]    Measure KL divergence, top-1 match, and perplexity vs. original
-    fitq eval-compare A B [args...]   Paired statistical comparison of two fitq eval JSON reports
-    fitq drafter SRC TARGET OUT       Convert a speculative drafter to FITQ
+Core commands:
+    fitq plan MODEL [args...]          Preview sizes and conversion times across bitrates (no GPU)
+    fitq convert MODEL OUT [args...]   Quantize a Hugging Face model to FITQ 2.0 (alias: fitq quantize)
+    fitq collect [PATHS...] [args...]  Collect & redact local coding-agent sessions for --personalize
+    fitq heal ORIG QUANT [args...]     Optional +0 B post-quantization accuracy healing
+    fitq verify DIR [args...]          Verify checksums, format integrity, and multi-GPU safety
+    fitq eval ORIG QUANT [args...]     Measure accuracy (KL, top-1 match, perplexity) vs. original
+
+Utilities:
+    fitq probe [--json]                Inspect local GPUs, RAM, disk, and fast kernels
+    fitq self-calib [args...]          Generate calibration text from an OpenAI-compatible API
+    fitq eval-compare A B [args...]    Paired statistical comparison of two fitq eval JSON reports
+    fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ
 """
 from __future__ import annotations
 
@@ -55,7 +57,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"fitq {__version__}")
         return 0
     cmd, rest = args[0], args[1:]
-    if cmd in ("convert", "quantize", "encode"):
+    if cmd in ("convert", "quantize"):
         return _dispatch_module("fitq.quantize", rest)
     if cmd == "plan":
         return _dispatch_module("fitq.plan", rest)

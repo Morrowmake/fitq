@@ -10,7 +10,7 @@ from pathlib import Path
 import pytest
 
 from fitq.budget import automap, probe_math, rules
-from fitq.budget.auto_sensitivity import HEAD_FQ6_VS_PLAIN6_RATIO, HEAD_T6_VS_PLAIN6_RATIO
+from fitq.budget.probe_math import HEAD_FQ6_VS_PLAIN6_RATIO, HEAD_T6_VS_PLAIN6_RATIO
 from fitq.convert import cli_args
 from fitq.convert.protect import Protect
 from fitq.format import codes
@@ -216,24 +216,24 @@ def test_lm_head_multipoint_calibration_and_solver_selection(tmp_path: Path):
 
     # Under --bpw with sensitivity on 2.0-dev, lm_head prices consistently with --target-gb while trunk bpw stays exact;
     # alloc='fast' keeps lm_head at plain8.
-    g_fast = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast", allow_lowbit=True)
+    g_fast = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast")
     assert g_fast["summary"]["head_width"] == "plain8"
-    g_bpw = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True)
+    g_bpw = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir)
     assert g_bpw["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     assert abs(g_bpw["summary"]["predicted_bpw"] - 2.0) < 0.08
 
     # Under tight --target-gb, lm_head trades into fq4..fq6 consistently
     ref_2b_gb = g_fast["summary"]["gpu_weights_gb"]
     g_tight = automap.generate(
-        mdir, target_gb=ref_2b_gb * 0.90, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True,
+        mdir, target_gb=ref_2b_gb * 0.90, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir,
     )
     assert g_tight["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
 
     # Explicit --role-widths lm_head=fq4 pins head_width='fq4' even under --bpw; lm_head=fq3 is refused
-    g_pin4 = automap.generate(mdir, bpw=2.5, fmt="2.0-dev", role_widths=["lm_head=fq4"], allow_lowbit=True)
+    g_pin4 = automap.generate(mdir, bpw=2.5, fmt="2.0-dev", role_widths=["lm_head=fq4"])
     assert g_pin4["summary"]["head_width"] == "fq4"
     with pytest.raises(automap.AutoMapError, match="lm_head only supports"):
-        automap.generate(mdir, bpw=2.5, fmt="2.0-dev", role_widths=["lm_head=fq3"], allow_lowbit=True)
+        automap.generate(mdir, bpw=2.5, fmt="2.0-dev", role_widths=["lm_head=fq3"])
 
 
 def test_dense_every_token_roles_coverage_dip_shrinkage_and_below_probe(tmp_path: Path):

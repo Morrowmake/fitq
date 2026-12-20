@@ -2400,12 +2400,12 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
     from fitq.eval_compare import EvalCompareError, compare_eval_reports
     from fitq.eval_shards import merge_shard_payloads, save_shard_payload
 
-    # 1. CLI parser exposes --kl-mask {auto,off} defaulting to auto, refuses invalid / conflicting combos
+    # 1. CLI parser exposes --score-tokens {auto,assistant,all} defaulting to auto and rejects removed --kl-mask
     p = build_parser()
-    assert p.parse_args(["--orig", "m", "--quant", "q"]).kl_mask == "auto"
-    assert p.parse_args(["--orig", "m", "--quant", "q", "--kl-mask", "off"]).kl_mask == "off"
+    assert p.parse_args(["--orig", "m", "--quant", "q"]).score_tokens == "auto"
+    assert p.parse_args(["--orig", "m", "--quant", "q", "--score-tokens", "all"]).score_tokens == "all"
     with pytest.raises(SystemExit):
-        p.parse_args(["--orig", "m", "--quant", "q", "--kl-mask", "bogus"])
+        p.parse_args(["--orig", "m", "--quant", "q", "--kl-mask", "off"])
 
     orig_dir = tmp_path / "tiny_qwen3_km"
     sd, _ = _write_tiny_qwen3_ckpt(orig_dir, seed=107)

@@ -840,13 +840,13 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
     wm = tmp_path / "wm.json"
     wm.write_text(json.dumps({"format": "qf-widthmap/1", "groups": {"model.layers.0.mlp.down_proj": "3"}}), encoding="utf-8")
 
-    # fitq plan: fixed --bits runs deterministically with default quality="standard"
+    # fitq plan: fixed --bits runs deterministically
     rc1 = fq_plan.main(["--model", str(mdir), "--bits", "4", "--json"])
     p_omit = json.loads(capsys.readouterr().out)
     assert rc1 == 0
-    assert p_omit["quality"] == "standard"
+    assert p_omit["summary"]["fitq_format"] == "2.0-dev"
 
-    # fitq quantize: fixed --bits and --width-map use standard quality, 2-sided hout, and identical signature on --calib vs --text
+    # fitq quantize: fixed --bits and --width-map use 2-sided hout and identical signature on --calib vs --text
     for base in (("--bits", "4"), ("--width-map", str(wm))):
         rqa = fq_quantize.main([
             "--model", str(mdir), "--out", str(tmp_path / "out_q"), "--calib", str(calib),
@@ -859,7 +859,6 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
         ])
         qb = json.loads(capsys.readouterr().out)
         assert rqa == 0 and rqb == 0
-        assert qa["quality"] == qb["quality"] == "standard"
         assert qa["effort"] == qb["effort"] is None
         assert [s["name"] for s in qa["stages"]] == [s["name"] for s in qb["stages"]] == ["hout", "convert", "verify"]
         assert fq_quantize.plan_signature(qa) == fq_quantize.plan_signature(qb)

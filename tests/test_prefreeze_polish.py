@@ -11,8 +11,7 @@ import pytest
 import torch
 
 from fitq.budget import automap
-from fitq.budget.auto_sensitivity import HEAD_FQ6_VS_PLAIN6_RATIO, HEAD_T6_VS_PLAIN6_RATIO
-from fitq.budget.probe_math import HEAD_STANDIN_CALIB_20, calibrate_head_curve_point
+from fitq.budget.probe_math import HEAD_FQ6_VS_PLAIN6_RATIO, HEAD_STANDIN_CALIB_20, HEAD_T6_VS_PLAIN6_RATIO, calibrate_head_curve_point
 from fitq.convert import drafter as fq_drafter
 from fitq.format import container as hx
 from fitq.format.hadamard import native_tp_compatibility
@@ -137,7 +136,7 @@ def test_automap_target_gb_distinguishes_gpu_weights_from_host_tables(tmp_path: 
 
     # Tight GPU budgets (10..24 GB) previously failed with "below the 0.5-bit floor for 55.96B kept params (need >= 24.80 GB)"
     for gb in (10.0, 14.0, 18.0, 24.0):
-        res = automap.generate(mdir_tbl, target_gb=gb, fmt="2.0-dev", mtp="omit", allow_lowbit=True)
+        res = automap.generate(mdir_tbl, target_gb=gb, fmt="2.0-dev", mtp="omit")
         s = res["summary"]
         assert s["has_table"] is True
         assert s["host_table_gb"] > 20.0
@@ -146,25 +145,20 @@ def test_automap_target_gb_distinguishes_gpu_weights_from_host_tables(tmp_path: 
         assert s["kept_gpu_params"] < 36_000_000_000
         assert s["host_table_params"] > 20_000_000_000
         # GPU allocation matches identical model without host tables
-        s_no = automap.generate(mdir_no, target_gb=gb, fmt="2.0-dev", mtp="omit", allow_lowbit=True)["summary"]
+        s_no = automap.generate(mdir_no, target_gb=gb, fmt="2.0-dev", mtp="omit")["summary"]
         assert s["gpu_weights_gb"] == pytest.approx(s_no["gpu_weights_gb"], abs=1e-4)
         assert s["predicted_bpw"] == pytest.approx(s_no["predicted_bpw"], abs=1e-4)
         assert s_no["host_table_gb"] == 0.0
         assert s_no["gpu_weights_gb"] == pytest.approx(s_no["disk_gb"], abs=1e-4)
 
-    # FITQ 1.0 --target-gb also respects GPU floor cleanly (e.g. 14 GB GPU + 21 GB host table)
-    s10 = automap.generate(mdir_tbl, target_gb=14.0, fmt="1.0", mtp="omit", allow_lowbit=True)["summary"]
-    assert s10["gpu_weights_gb"] <= 14.0 + 1e-3
-    assert s10["disk_gb"] > 34.0
-
     # Planted-fault RED controls: impossible GPU floor / ceiling still refused loudly with clear GPU vs host-table msg
     with pytest.raises(automap.AutoMapError, match=r"kept GPU params.*host tables \+"):
-        automap.generate(mdir_tbl, target_gb=1.0, fmt="2.0-dev", mtp="omit", allow_lowbit=True)
+        automap.generate(mdir_tbl, target_gb=1.0, fmt="2.0-dev", mtp="omit")
     with pytest.raises(automap.AutoMapError, match=r"exceeds the 8-bit ceiling.*kept GPU params.*host tables \+"):
-        automap.generate(mdir_tbl, target_gb=50.0, fmt="2.0-dev", mtp="omit", allow_lowbit=True)
+        automap.generate(mdir_tbl, target_gb=50.0, fmt="2.0-dev", mtp="omit")
     # Without host tables, original message wording stays intact
     with pytest.raises(automap.AutoMapError, match=r"below the 0\.5-bit floor for \d+\.\d+B kept params \(need >="):
-        automap.generate(mdir_no, target_gb=1.0, fmt="2.0-dev", mtp="omit", allow_lowbit=True)
+        automap.generate(mdir_no, target_gb=1.0, fmt="2.0-dev", mtp="omit")
 
 
 # ---------------------------------------------------------------------------------------------------- Fix 2
@@ -210,12 +204,12 @@ def test_lm_head_fq6_standin_calibration_and_tight_vram_trade(tmp_path: Path):
     )
     ref_4b = automap.generate(mdir, bpw=4.0, fmt="2.0-dev")["summary"]["gpu_weights_gb"]
     tight = automap.generate(
-        mdir, target_gb=ref_4b * 0.96, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True,
+        mdir, target_gb=ref_4b * 0.96, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir,
     )
     assert tight["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     tight_fq6 = automap.generate(
         mdir, target_gb=ref_4b * 0.96, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir,
-        allow_lowbit=True, role_widths=["lm_head=fq6,8"],
+        role_widths=["lm_head=fq6,8"],
     )
     assert tight_fq6["summary"]["head_width"] == "fq6"
 

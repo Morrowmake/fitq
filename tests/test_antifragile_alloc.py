@@ -23,26 +23,22 @@ def test_v5_calib_domain_weights_are_equal_domain() -> None:
 
 
 def test_neighboring_width_cap_defaults_on_fitq2_moe() -> None:
-    """FITQ 2.0 MoE enables neighbouring-width cap (expert_safe_floor) by default for K=2,3 and disables for K=0,1 & 1.0."""
+    """FITQ 2.0 MoE enables neighbouring-width cap (expert_safe_floor) by default for K=2,3 and disables for K=0,1."""
     # General default (no --max-expert-codes) -> enabled
-    r_def = resolve_alloc_mode(None, fitq_fmt="2.0-dev")
+    r_def = resolve_alloc_mode(None)
     assert r_def["expert_safe_floor"] is True
     assert r_def["expert_fisher_scoring"] == "blended"
 
     # --personalize default -> K=3 + enabled
-    r_pers = resolve_alloc_mode("/tmp/pers.jsonl", fitq_fmt="2.0-dev")
+    r_pers = resolve_alloc_mode("/tmp/pers.jsonl")
     assert r_pers["max_expert_codes_per_layer"] == 3
     assert r_pers["expert_safe_floor"] is True
     assert r_pers["expert_fisher_scoring"] == "convex"
 
     # Explicit overrides: K=2,3 enabled; K=0,1 disabled
     for mec, want_sf in ((0, False), (1, False), (2, True), (3, True)):
-        r = resolve_alloc_mode(None, fitq_fmt="2.0-dev", max_expert_codes_per_layer=mec)
+        r = resolve_alloc_mode(None, max_expert_codes_per_layer=mec)
         assert r["expert_safe_floor"] is want_sf
-
-    # Frozen FITQ 1.0 stays untouched (expert_safe_floor=False)
-    r_10 = resolve_alloc_mode(None, fitq_fmt="1.0")
-    assert r_10["expert_safe_floor"] is False
 
     # resolve_automap_mode_state defaults None -> True on FITQ 2.0 MoE, False on Dense
     mec_m, sf_m, sc_m = resolve_automap_mode_state(is_20=True, is_moe=True, max_expert_codes_per_layer=None)

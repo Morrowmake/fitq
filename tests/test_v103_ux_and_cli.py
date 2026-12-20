@@ -117,35 +117,15 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     ing_pk = next(s for s in plan_pk["stages"] if s["name"] == "ingest")
     assert ing_pk["config"]["pack_mode"] == "pack"
 
-    # Ephemeral execution knobs (--expert-source, --stream-wave-size, --clean-shard off) wire cleanly
-    # and preserve identical plan_signature for safe crash-resume!
+    # Ephemeral execution knob (--expert-source) wires cleanly and preserves identical plan_signature!
     a_alt = fq_quantize.parser().parse_args([
         "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1",
-        "--expert-source", "copy", "--stream-wave-size", "4", "--clean-shard", "off", "--dry-run",
+        "--expert-source", "copy", "--dry-run",
     ])
     plan_alt = fq_quantize.build_plan(a_alt)
-    sens_alt = next(s for s in plan_alt["stages"] if s["name"] == "sensitivity")
     conv_alt = next(s for s in plan_alt["stages"] if s["name"] == "convert")
-    assert "--stream-wave-size" in sens_alt["argv"] and "4" in sens_alt["argv"]
     assert "--expert-source" in conv_alt["argv"] and "copy" in conv_alt["argv"]
     assert fq_quantize.plan_signature(plan_def) == fq_quantize.plan_signature(plan_alt)
-
-    # Explicit --clean-shard I/N wires into single-process sensitivity; invalid syntax refused
-    a_cs = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--gpus", "1", "--clean-shard", "0/2", "--dry-run",
-    ])
-    plan_cs = fq_quantize.build_plan(a_cs)
-    sens_cs = next(s for s in plan_cs["stages"] if s["name"] == "sensitivity")
-    assert "--clean-shard" in sens_cs["argv"] and "0/2" in sens_cs["argv"]
-
-    with pytest.raises(fq_quantize.QuantizeError, match="--clean-shard"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--clean-shard", "3/2", "--dry-run",
-        ]))
-    with pytest.raises(fq_quantize.QuantizeError, match="--stream-wave-size"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            "--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--stream-wave-size", "0", "--dry-run",
-        ]))
 
 
 def test_preflight_summary_card_is_five_lines_with_disk_advisory(tmp_path: Path, monkeypatch):

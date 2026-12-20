@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from fitq import quantize as fitq_quantize
-from fitq.budget import auto_sensitivity
 from fitq.text import ingest as text_ingest
 from fitq.text import kl_mask as text_kl_mask
 from fitq.text import schema as text_schema
@@ -61,20 +60,16 @@ def test_sparse_attention_threshold_opt_in_auto_and_explicit_defaults(tmp_path: 
     assert text_schema.resolve_sensitivity_max_tokens("auto", sparse_cfg, available_seq_len=4096) == 2560
     assert text_schema.resolve_sensitivity_max_tokens("1024", sparse_cfg, available_seq_len=4096) == 1024
 
-    # CLI defaults strictly remain 2048 and 1024 (no silent default change!)
+    # CLI defaults strictly remain 2048 (no silent default change!)
     qa = fitq_quantize.parser().parse_args(["--model", str(tmp_path), "--out", str(tmp_path / "out"), "--bpw", "4"])
     assert str(qa.seq_len) == "2048"
-    assert str(qa.sensitivity_max_tokens) == "1024"
-    sa = auto_sensitivity.parser().parse_args(["--out", str(tmp_path / "sens")])
-    assert str(sa.max_tokens) == "1024"
 
-    # Opt-in --seq-len auto and --sensitivity-max-tokens auto parse cleanly
+    # Opt-in --seq-len auto parses cleanly
     qa_auto = fitq_quantize.parser().parse_args([
         "--model", str(tmp_path), "--out", str(tmp_path / "out"), "--bpw", "4",
-        "--seq-len", "auto", "--sensitivity-max-tokens", "auto",
+        "--seq-len", "auto",
     ])
     assert qa_auto.seq_len == "auto"
-    assert qa_auto.sensitivity_max_tokens == "auto"
 
 
 def test_preserve_thinking_and_reasoning_effort_roundtrip():

@@ -125,8 +125,8 @@ def test_quantize_cli_max_host_ram_threads_into_plan_and_sensitivity_argv(tmp_pa
     }), encoding="utf-8")
 
     args = fq_quantize.parser().parse_args([
-        "--model", str(m), "--bpw", "4.0", "--quality", "max",
-        "--out", str(tmp_path / "out"), "--text", str(cdir),
+        "--model", str(m), "--bpw", "4.0", "--sensitivity-method", "fisher",
+        "--out", str(tmp_path / "out"), "--calib", str(cdir),
         "--max-host-ram", "64G", "--dry-run",
     ])
     plan = fq_quantize.build_plan(args)

@@ -630,18 +630,6 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     assert st_b["convert"]["argv"][st_b["convert"]["argv"].index("--rounding") + 1] == "twosided"
     assert "--effort" not in st_b["convert"]["argv"]
 
-    p_max = _plan(moe_dir, "--quality", "max")
-    st_m = {s["name"]: s for s in p_max["stages"]}
-    assert p_max["sensitivity_method"] == "fisher"
-    assert st_m["sensitivity"]["module"] == "fitq.budget.fisher_sens"
-    av_m = st_m["sensitivity"]["argv"]
-    assert av_m[av_m.index("--max-rows") + 1] == "256"
-    assert av_m[av_m.index("--probes") + 1] == "4"
-    assert st_m["ingest"]["config"]["rows"] == 256
-    assert st_m["ingest"]["config"]["long_rows"] == 16
-    assert st_m["ingest"]["config"]["long_seq_len"] == 8192
-    assert "plan_map" in st_m and "hout" in st_m
-
     # Pure Dense: default auto uses fast structural allocation (0 s sensitivity), while explicit --sensitivity-method fisher still works
     p_d_auto = _plan(dense_dir, "--calib", str(cdir))
     st_da = {s["name"]: s for s in p_d_auto["stages"]}
@@ -675,22 +663,3 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     assert "--shard" in s_mg["multi_gpu"]["shards"][0]["argv"]
     assert "--merge" in s_mg["multi_gpu"]["merge_argv"]
 
-    # Opt-in --sensitivity-method legacy preserves legacy Smart MoE / auto_sensitivity path
-    p_leg = _plan(moe_dir, "--quality", "max", "--sensitivity-method", "legacy", "--calib", str(cdir))
-    st_l = {s["name"]: s for s in p_leg["stages"]}
-    assert p_leg["sensitivity_method"] == "legacy"
-    assert st_l["sensitivity"]["module"] == "fitq.budget.auto_sensitivity"
-
-    # Frozen FITQ 1.0 stays 100% untouched & refuses --sensitivity-method fisher!
-    p_10 = fq_quantize.build_plan(fq_quantize.parser().parse_args([
-        str(dense_dir), str(out), "--bpw", "4.0", "--format", "1.0",
-        "--calib", str(cdir), "--device", "cpu", "--dry-run",
-    ]))
-    st_10 = {s["name"]: s for s in p_10["stages"]}
-    assert p_10["sensitivity_method"] == "legacy"
-    assert st_10["sensitivity"]["module"] == "fitq.budget.auto_sensitivity"
-    with pytest.raises(fq_quantize.QuantizeError, match="--sensitivity-method fisher requires --format 2.0-dev"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(dense_dir), str(out), "--bpw", "4.0", "--format", "1.0",
-            "--sensitivity-method", "fisher", "--calib", str(cdir), "--device", "cpu", "--dry-run",
-        ]))

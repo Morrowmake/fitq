@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import random
+import sys
 from pathlib import Path
 from typing import Any
 import warnings
@@ -893,10 +894,16 @@ def compute_ext11_diagnostics(
 
 
 class EvalArgumentParser(argparse.ArgumentParser):
-    """Support positional ``fitq eval ORIG QUANT`` alongside backward-compatible ``--orig`` / ``--quant``."""
+    """Support positional ``fitq eval ORIG QUANT`` alongside ``--orig`` / ``--quant`` and ``--help-all``."""
 
     def parse_args(self, args=None, namespace=None):
-        ns = super().parse_args(args, namespace)
+        raw = list(sys.argv[1:] if args is None else args)
+        if "--help-all" in raw:
+            kw = getattr(self, "_eval_help_all_kwargs", None)
+            if kw is not None:
+                build_eval_parser(**kw, show_all=True).print_help()
+                raise SystemExit(0)
+        ns = super().parse_args(raw, namespace)
         po, oo = getattr(ns, "orig_pos", None), getattr(ns, "orig", None)
         pq, oq = getattr(ns, "quant_pos", None), getattr(ns, "quant", None)
         if po and oo and po != oo:
@@ -912,6 +919,14 @@ class EvalArgumentParser(argparse.ArgumentParser):
         return ns
 
 
+class _ExplicitEvalFlagAction(argparse.Action):
+    """Store an option value while recording ``_<dest>_explicit = True``."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        setattr(namespace, self.dest, values)
+        setattr(namespace, f"_{self.dest}_explicit", True)
+
+
 def build_eval_parser(
     *,
     eval_presets: dict[str, int],
@@ -921,62 +936,69 @@ def build_eval_parser(
     default_long_eval_seq_len: int,
     activation_routes: tuple[str, ...],
     default_teacher_noise_rows: int,
+    show_all: bool = False,
 ) -> argparse.ArgumentParser:
+    H = (lambda text: text) if show_all else (lambda _text: argparse.SUPPRESS)
     p = EvalArgumentParser(
         prog="fitq eval",
-        description="Measure held-out forward KL divergence, top-1 agreement, and perplexity of a FITQ model vs. its original checkpoint.",
+        description="Measure held-out accuracy (KL divergence, top-1 match, and perplexity) of a FITQ model vs. its original checkpoint.",
+        epilog=(None if show_all else "Run 'fitq eval --help-all' for advanced evaluation flags."),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
-    p.add_argument("orig_pos", nargs="?", default=None, metavar="ORIG", help="Original Hugging Face model directory or Hub repo ID")
-    p.add_argument("quant_pos", nargs="?", default=None, metavar="QUANT", help="Quantized FITQ model folder or standalone .fitq file")
+    p._eval_help_all_kwargs = {
+        "eval_presets": eval_presets,
+        "default_eval_rows": default_eval_rows,
+        "default_long_eval_rows": default_long_eval_rows,
+        "default_eval_seq_len": default_eval_seq_len,
+        "default_long_eval_seq_len": default_long_eval_seq_len,
+        "activation_routes": activation_routes,
+        "default_teacher_noise_rows": default_teacher_noise_rows,
+    }
+    g_core = p.add_argument_group("Everyday Options")
+    g_core.add_argument("orig_pos", nargs="?", default=None, metavar="ORIG", help="Original Hugging Face model directory or Hub repo ID")
+    g_core.add_argument("quant_pos", nargs="?", default=None, metavar="QUANT", help="Quantized FITQ model folder or standalone .fitq file")
     p.add_argument("--orig", default=None, help=argparse.SUPPRESS)
     p.add_argument("--quant", default=None, help=argparse.SUPPRESS)
-    p.add_argument("--text", action="append", required=False, default=None, metavar="SRC",
-                   help="Held-out evaluation text: .jsonl/.jsonl.gz, .txt, dir, domain=file.jsonl, packed dir, .pt tensor, or hf:dataset[:config[:split]] (default: bundled 7-domain held-out set)")
-    p.add_argument("--domain-weights", default=None, metavar="SPEC",
-                   help="Optional per-domain row weights (e.g. code=0.5,chat=0.5); named domains default to equal balance")
-    p.add_argument("--preset", choices=list(eval_presets.keys()), default=None,
-                   help=(
-                       "Evaluation preset (mutually exclusive with --rows): full "
-                       "(340 rows @ 4K + 80 rows @ 16K = 20/sub-domain across all 21 bundled sub-domains; "
-                       "default without --preset is 72 @ 4K + 12 @ 16K = 84 rows)"
-                   ))
-    p.add_argument("--rows", type=int, default=None,
-                   help=(
-                       f"Number of evaluation rows / documents (overrides dual-pass on bundled eval; "
-                       f"default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len} "
-                       f"on bundled v4 eval, or {default_eval_rows} on custom --text)"
-                   ))
-    p.add_argument("--seq-len", type=int, default=None,
-                   help=(
-                       f"Maximum sequence length per row (default: dual-pass {default_eval_seq_len} + "
-                       f"{default_long_eval_seq_len} on bundled v4 eval; {default_eval_seq_len} for custom --text)"
-                   ))
-    p.add_argument("--no-long", action="store_true",
-                   help=(
-                       f"Skip the {default_long_eval_seq_len}-token long_context pass "
-                       f"(evaluates the 6 standard 4K domains / 17 sub-domains at {default_eval_seq_len} only)"
-                   ))
-    p.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
-                   help="Which tokens to score: auto (default: assistant response tokens on chat records, all valid tokens on raw text), assistant, or all")
-    p.add_argument("--kl-mask", choices=list(KL_MASK_MODES), default="auto", help=argparse.SUPPRESS)
-    p.add_argument("--logit-chunk", type=int, default=256, help="Tokens per fp32 logit scoring chunk (default: 256)")
-    p.add_argument("--activation", choices=list(activation_routes), default="a8",
-                   help="Activation route: a8 (default, FORMAT.md §9.2 rotated INT8 activations) or a16 (16-bit activations)")
-    p.add_argument("--sim-tp", type=int, default=1, metavar="N",
-                   help="Simulate TP=N row-parallel per-rank A8 activation quantization & partial-sum reduction (default: 1; requires --activation a8)")
-    p.add_argument("--no-teacher-noise", action="store_true",
-                   help="Skip measuring the unquantized teacher BF16 noise floor (orig bs=1 vs batched orig on a stratified subset).")
-    p.add_argument("--teacher-noise-rows", type=int, default=default_teacher_noise_rows,
-                   help=f"Stratified rows used for the teacher BF16 noise-floor reference (default: {default_teacher_noise_rows})")
-    p.add_argument("--device", default="auto", help="Execution device: auto (default), cuda, mps, cuda:0, or cpu")
-    p.add_argument("--gpus", default=None, metavar="SPEC",
-                   help="GPUs to shard evaluation across: comma-separated IDs (e.g. 0,1,2,3) or 'auto'")
-    p.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help="Layer execution dtype (default: bf16)")
-    p.add_argument("--model-settings", default=None, metavar="FILE", help="Optional explicit model settings JSON path")
-    p.add_argument("--trust-remote-code", action="store_true", help="Allow custom HF model/tokenizer code")
-    p.add_argument("--out", default=None, metavar="REPORT.json", help="Optional path to write fitq-eval/1 JSON report")
-    p.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help="Optional path to dump per-token high-confidence flip records as JSONL")
-    p.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
+    g_core.add_argument("--calib", dest="text", action="append", required=False, default=None, metavar="SRC",
+                        help="Custom held-out evaluation text (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 7-domain held-out set)")
+    p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    g_core.add_argument("--preset", choices=list(eval_presets.keys()), default=None,
+                        help=(
+                            f"Evaluation preset (mutually exclusive with --rows): full "
+                            f"(all bundled rows; default without --preset is {default_eval_rows} @ {default_eval_seq_len} + "
+                            f"{default_long_eval_rows} @ {default_long_eval_seq_len})"
+                        ))
+    g_core.add_argument("--rows", type=int, default=None,
+                        help=f"Number of evaluation documents (default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len} on bundled eval)")
+    g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitEvalFlagAction,
+                        help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
+    g_core.add_argument("-o", "--out", default=None, metavar="REPORT.json", help="Write JSON evaluation report to FILE")
+    g_core.add_argument("--json", action="store_true", help="Print JSON report to stdout instead of formatted table")
+    g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
+
+    g_adv = p.add_argument_group("Advanced")
+    g_adv.add_argument("--seq-len", type=int, default=None,
+                       help=H(f"Maximum sequence length per row (default: {default_eval_seq_len} + {default_long_eval_seq_len} on bundled eval; {default_eval_seq_len} for custom --calib)"))
+    g_adv.add_argument("--no-long", action="store_true",
+                       help=H(f"Skip the {default_long_eval_seq_len}-token long-context pass"))
+    g_adv.add_argument("--domain-weights", default=None, metavar="SPEC",
+                       help=H("Optional per-domain row weights (e.g. code=0.5,chat=0.5)"))
+    g_adv.add_argument("--score-tokens", choices=list(SCORE_TOKEN_MODES), default="auto",
+                       help=H("Which tokens to score: auto (default: assistant replies on chat, all tokens on raw text), assistant, or all"))
+    g_adv.add_argument("--activation", choices=list(activation_routes), default="a8",
+                       help=H("Activation quantization simulation: a8 (default, rotated INT8) or a16 (16-bit)"))
+    g_adv.add_argument("--sim-tp", type=int, default=1, metavar="N",
+                       help=H("Simulate TP=N per-rank A8 activation quantization & reduction (default: 1)"))
+    g_adv.add_argument("--logit-chunk", type=int, default=256, help=H("Tokens per fp32 logit scoring chunk (default: 256)"))
+    g_adv.add_argument("--no-teacher-noise", action="store_true",
+                       help=H("Skip measuring the unquantized teacher BF16 noise floor"))
+    g_adv.add_argument("--teacher-noise-rows", type=int, default=default_teacher_noise_rows,
+                       help=H(f"Stratified rows used for teacher BF16 noise-floor reference (default: {default_teacher_noise_rows})"))
+    g_adv.add_argument("--device", default="auto", help=H("Single-device override: auto (default), cuda, mps, cuda:0, or cpu"))
+    g_adv.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help=H("Layer execution dtype (default: bf16)"))
+    g_adv.add_argument("--model-settings", default=None, metavar="FILE", help=H("Explicit model settings JSON path"))
+    g_adv.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help=H("Dump per-token high-confidence flip records as JSONL"))
+    g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)
     p.add_argument("--_shard-plan", default=None, help=argparse.SUPPRESS)
     p.add_argument("--_shard-out", default=None, help=argparse.SUPPRESS)

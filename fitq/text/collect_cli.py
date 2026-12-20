@@ -83,209 +83,198 @@ def _fmt_tok_short(n: int) -> str:
     return str(n)
 
 
-def parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(
+class _CollectArgumentParser(argparse.ArgumentParser):
+    """Support ``--help-all`` for advanced tuning flags."""
+
+    def parse_args(self, args=None, namespace=None):
+        raw = list(sys.argv[1:] if args is None else args)
+        if "--help-all" in raw:
+            parser(show_all=True).print_help()
+            raise SystemExit(0)
+        return super().parse_args(raw, namespace)
+
+
+def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
+    H = (lambda text: text) if show_all else (lambda _text: argparse.SUPPRESS)
+    p = _CollectArgumentParser(
         prog="fitq collect",
         description=(
-            "Collect and normalize local coding-agent sessions into clean OpenAI-format JSONL "
-            "for FITQ personalized quantization (fitq convert MODEL OUT --bpw 3.2 --personalize FILE).\n\n"
-            "Supports Claude (CLI + Desktop), Codex (CLI + Desktop), Antigravity (CLI + Desktop), "
-            "Pi, OhMyPi (omp), and OpenCode out of the box, preserving all custom MCP tools, "
-            "skills, and parallel tool calls while automatically redacting secrets."
+            "Collect, clean, and redact local coding-agent sessions for 'fitq convert --personalize'.\n"
+            "Auto-discovers Claude, Codex, Antigravity, Pi, OhMyPi (omp), and OpenCode."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=(
+            None if show_all else
             "Examples:\n"
-            "  fitq collect --dry-run\n"
-            "  fitq collect --from claude,codex,antigravity --days 30 --out my_sessions.jsonl\n"
-            "  fitq collect --project my-rust-app --project . --max-tokens 2M --out app.jsonl\n"
-            "  fitq collect --sampling recent --max-tokens 500K --max-session-tokens 16K --out coding.jsonl\n"
-            "  fitq convert MODEL OUT --bpw 3.2 --personalize my_sessions.jsonl"
+            "  fitq collect -o my_sessions.jsonl\n"
+            "  fitq collect --project api,frontend --days 30 -o app.jsonl\n"
+            "  fitq collect --list-projects\n\n"
+            "Run 'fitq collect --help-all' for advanced filtering and sampling flags."
         ),
     )
-    p.add_argument(
+    g_core = p.add_argument_group("Everyday Options")
+    g_core.add_argument(
+        "paths",
+        nargs="*",
+        metavar="PATHS",
+        help="Optional session files or directories to scan directly (auto-detected by format)",
+    )
+    g_core.add_argument(
+        "-o",
+        "--out",
+        default=None,
+        metavar="FILE",
+        help=f"Output .jsonl or .jsonl.gz file (default: {DEFAULT_OUT_FILE})",
+    )
+    g_core.add_argument(
         "--from",
         dest="sources",
         action="append",
         default=None,
         metavar="HARNESSES",
-        help=(
-            f"Comma-separated harnesses to auto-discover from standard local folders "
-            f"({', '.join(HARNESS_NAMES)}). Defaults to all 6 when no PATHS are given."
-        ),
+        help=f"Harnesses to scan ({', '.join(HARNESS_NAMES)}; default: all)",
     )
-    p.add_argument(
-        "paths",
-        nargs="*",
-        metavar="PATHS",
-        help="Optional session files or directories to scan directly (auto-detected by format).",
-    )
-    p.add_argument(
-        "-o",
-        "--out",
-        default=None,
-        metavar="FILE",
-        help=f"Output .jsonl or .jsonl.gz file (default: {DEFAULT_OUT_FILE}; never written under --dry-run).",
-    )
-    p.add_argument(
-        "--sampling",
-        choices=SAMPLING_MODES,
-        default=DEFAULT_SAMPLING_MODE,
-        help=(
-            f"Session sampling strategy (default: {DEFAULT_SAMPLING_MODE}): "
-            "'balanced' stratifies across harnesses/weeks/projects and stops early at --max-tokens; "
-            "'recent' takes newest files first; 'all' scans all matching files (unlimited tokens unless --max-tokens is set)."
-        ),
-    )
-    p.add_argument(
+    g_core.add_argument(
         "--project",
         dest="projects",
         action="append",
         default=None,
         metavar="NAME_OR_PATH",
-        help=(
-            "Filter to specific project(s). Repeatable and comma-separated (e.g. --project api,frontend --project .). "
-            "Accepts case-insensitive substrings or folder paths."
-        ),
+        help="Include only matching project(s) (repeatable or comma-separated, e.g. --project api,frontend)",
     )
-    p.add_argument(
+    g_core.add_argument(
         "--exclude-project",
         dest="exclude_projects",
         action="append",
         default=None,
         metavar="NAME_OR_PATH",
-        help=(
-            "Exclude specific project(s). Repeatable and comma-separated (e.g. --exclude-project tmp,personal-notes)."
-        ),
+        help="Exclude matching project(s) (repeatable or comma-separated)",
     )
-    p.add_argument(
-        "--list-projects",
-        action="store_true",
-        help="Read-only metadata inventory of discovered projects/harnesses without parsing or writing.",
-    )
-    p.add_argument(
-        "--json",
-        dest="json_output",
-        action="store_true",
-        help="Emit machine-readable JSON (with --list-projects).",
-    )
-    p.add_argument(
-        "-y",
-        "--yes",
-        action="store_true",
-        help="Non-interactive mode: skip the interactive project picker on TTY.",
-    )
-    p.add_argument(
-        "--max-project-share",
-        type=float,
-        default=DEFAULT_MAX_PROJECT_SHARE,
-        metavar="FRAC",
-        help=(
-            f"Cap any single project to <= FRAC of emitted tokens when >= 3 projects exist "
-            f"(default: {DEFAULT_MAX_PROJECT_SHARE}; 0 disables; auto-disabled with explicit --project)."
-        ),
-    )
-    p.add_argument(
-        "--keep-dead-loops",
-        action="store_true",
-        help="Keep degenerate 0-text aborts and high-error retry spin-loops (filtered by default).",
-    )
-    p.add_argument(
-        "--eval-out",
-        default=None,
-        metavar="FILE",
-        help="Hold out the newest sessions chronologically (by whole session_id) into FILE for personal eval.",
-    )
-    p.add_argument(
-        "--eval-frac",
-        type=float,
-        default=0.15,
-        metavar="FRAC",
-        help="Fraction of newest distinct sessions held out for --eval-out (default: 0.15).",
-    )
-    p.add_argument(
-        "--dedup-threshold",
-        type=float,
-        default=DEFAULT_DEDUP_COSINE,
-        metavar="COS",
-        help=(
-            f"Collapse near-duplicate sessions above cosine similarity COS on CPU "
-            f"(default: {DEFAULT_DEDUP_COSINE}; 0 disables)."
-        ),
-    )
-    p.add_argument(
-        "--include-code",
-        action="store_true",
-        help=(
-            "Also include ~20%% clean source files from active git repos discovered in session cwds "
-            "(worktrees collapsed to canonical roots, shortfall waterfall fills remaining budget)."
-        ),
-    )
-    p.add_argument(
+    g_core.add_argument(
         "--days",
         type=float,
         default=None,
         metavar="N",
-        help=(
-            f"Only include sessions modified within the last N days "
-            f"(default: auto last {int(DEFAULT_AUTO_RECENCY_DAYS)}d, widening if < {SMALL_SAMPLE_MIN_SESSIONS} files; 0 = all time)."
-        ),
+        help=f"Only include sessions from the last N days (default: auto {int(DEFAULT_AUTO_RECENCY_DAYS)}d; 0 = all time)",
     )
-    p.add_argument(
+    g_core.add_argument(
         "--all-time",
         action="store_true",
-        help="Include all historical sessions regardless of age (same as --days 0).",
+        help="Include all historical sessions regardless of age (same as --days 0)",
     )
-    p.add_argument(
+    g_core.add_argument(
         "--max-tokens",
         type=str,
         default=None,
         metavar="N",
-        help=(
-            f"Stop collecting once estimated tokens reach N (default: {DEFAULT_MAX_TOKENS:,} / 2M; "
-            "accepts K/M/G suffixes like 500K or 2M; 0 = unlimited; defaults to 0 under --sampling all)."
+        help=f"Stop collecting at N estimated tokens (default: {DEFAULT_MAX_TOKENS:,} / 2M; accepts K/M suffixes; 0 = unlimited)",
+    )
+    g_core.add_argument(
+        "--list-projects",
+        action="store_true",
+        help="List discovered projects and session counts without writing anything",
+    )
+    g_core.add_argument(
+        "--eval-out",
+        default=None,
+        metavar="FILE",
+        help="Hold out the newest sessions chronologically into FILE for personal accuracy evaluation",
+    )
+    g_core.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Preview session counts, projects, tokens, and redactions without writing",
+    )
+    g_core.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Non-interactive mode: skip the interactive project picker on TTY",
+    )
+    g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
+
+    g_adv = p.add_argument_group("Advanced")
+    g_adv.add_argument(
+        "--sampling",
+        choices=SAMPLING_MODES,
+        default=DEFAULT_SAMPLING_MODE,
+        help=H(
+            f"Session sampling strategy (default: {DEFAULT_SAMPLING_MODE}): "
+            "'balanced' stratifies across harnesses/weeks/projects; 'recent' takes newest first; 'all' scans everything."
         ),
     )
-    p.add_argument(
+    g_adv.add_argument(
+        "--json",
+        dest="json_output",
+        action="store_true",
+        help=H("Emit machine-readable JSON (with --list-projects)"),
+    )
+    g_adv.add_argument(
+        "--max-project-share",
+        type=float,
+        default=DEFAULT_MAX_PROJECT_SHARE,
+        metavar="FRAC",
+        help=H(
+            f"Cap any single project to <= FRAC of emitted tokens when >= 3 projects exist "
+            f"(default: {DEFAULT_MAX_PROJECT_SHARE}; 0 disables; auto-disabled with explicit --project)"
+        ),
+    )
+    g_adv.add_argument(
+        "--keep-dead-loops",
+        action="store_true",
+        help=H("Keep degenerate 0-text aborts and high-error retry loops (filtered by default)"),
+    )
+    g_adv.add_argument(
+        "--eval-frac",
+        type=float,
+        default=0.15,
+        metavar="FRAC",
+        help=H("Fraction of newest distinct sessions held out for --eval-out (default: 0.15)"),
+    )
+    g_adv.add_argument(
+        "--dedup-threshold",
+        type=float,
+        default=DEFAULT_DEDUP_COSINE,
+        metavar="COS",
+        help=H(f"Collapse near-duplicate sessions above cosine similarity COS (default: {DEFAULT_DEDUP_COSINE}; 0 disables)"),
+    )
+    g_adv.add_argument(
+        "--include-code",
+        action="store_true",
+        help=H("Also include ~20%% clean source files from active git repos discovered in session cwds"),
+    )
+    g_adv.add_argument(
         "--max-session-tokens",
         type=str,
         default=str(DEFAULT_MAX_SESSION_TOKENS),
         metavar="N",
-        help=(
-            f"Slice oversized marathon sessions into clean early+late windows (~N/2 each; "
-            f"default: {DEFAULT_MAX_SESSION_TOKENS:,}; accepts K/M suffixes like 16K or 64K; 0 = uncapped)."
-        ),
+        help=H(f"Slice marathon sessions into early+late windows (default: {DEFAULT_MAX_SESSION_TOKENS:,}; 0 = uncapped)"),
     )
-    p.add_argument(
+    g_adv.add_argument(
         "--min-session-tokens",
         type=int,
         default=DEFAULT_MIN_SESSION_TOKENS,
         metavar="N",
-        help=f"Skip micro-stub sessions below N estimated tokens (default: {DEFAULT_MIN_SESSION_TOKENS}; 0 disables).",
+        help=H(f"Skip stub sessions below N estimated tokens (default: {DEFAULT_MIN_SESSION_TOKENS}; 0 disables)"),
     )
-    p.add_argument(
+    g_adv.add_argument(
         "--max-sessions",
         type=int,
         default=None,
         metavar="N",
-        help="Maximum number of normalized sessions to emit.",
+        help=H("Maximum number of sessions to emit"),
     )
-    p.add_argument(
+    g_adv.add_argument(
         "--max-tool-chars",
         type=int,
         default=DEFAULT_MAX_TOOL_CHARS,
         metavar="N",
-        help=f"Head+tail trim oversized tool results to N characters (default: {DEFAULT_MAX_TOOL_CHARS}; 0 disables).",
+        help=H(f"Trim oversized tool outputs to N characters (default: {DEFAULT_MAX_TOOL_CHARS}; 0 disables)"),
     )
-    p.add_argument(
-        "--dry-run",
-        action="store_true",
-        help="Read-only scan: report sampling coverage, projects, tools, tokens, and redactions without writing.",
-    )
-    p.add_argument(
+    g_adv.add_argument(
         "--no-redact",
         action="store_true",
-        help="Disable built-in secret redaction (NOT recommended; secrets are redacted by default).",
+        help=H("Disable built-in secret redaction (not recommended)"),
     )
     return p
 

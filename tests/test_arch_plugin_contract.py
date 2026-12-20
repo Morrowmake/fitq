@@ -44,7 +44,7 @@ CORE_FILES = (
     "fitq/convert/drafter.py",
     "fitq/budget/automap.py",
     "fitq/budget/memory.py",
-    "fitq/budget/auto_sensitivity.py",
+    "fitq/budget/fisher_sens.py",
     "fitq/format/patch_header.py",
     "fitq/format/hadamard.py",
     "fitq/verify.py",
@@ -237,9 +237,6 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
         carry = settings.compute_carry_spec(cfg, matched, 4)
         assert carry.carry_mult >= 1 and carry.n_apps >= 4
 
-        kv = memory.extract_kv_spec(cfg, matched)
-        assert kv["state_gib_per_seq"] >= 0.0
-
         # Reasoning tags preserve model's primary think_start/think_end when declared
         pairs = reasoning_tag_pairs(matched)
         assert len(pairs) >= 4
@@ -273,7 +270,7 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
 def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
     """Brand-new _synth_plugin_arch (1 JSON + 1 FamilyAdapter, 0 core edits) passes all 9 pipeline stages on CPU."""
     from fitq import eval as fq_eval, verify as fq_verify
-    from fitq.budget import auto_sensitivity, automap, memory
+    from fitq.budget import automap, fisher_sens, memory
     from fitq.convert import hout as fq_hout, settings as fq_settings
     from fitq.convert.families import (
         CODE_PATHS,
@@ -558,8 +555,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         assert isinstance(arch, _SynthPluginArch)
 
         # Stage 3: memory
-        kv = memory.extract_kv_spec(cfg, st)
-        assert kv["runtime_base_gib"] == pytest.approx(1.75)
         res_est = memory.estimate_conversion_resources(
             n_layers=L, hidden_size=D, max_layer_params=100_000, max_linear_dim=D, is_moe=True,
         )
@@ -568,10 +563,10 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         # Stage 4: automap (verifies checkpoint_transposes works with ZERO hardcoded family checks!)
         info = automap.inspect_model(mdir, model_settings=json_path)
         assert info["n_layers"] == L and info["is_moe"] is True
-        am = automap.generate(mdir, bpw=4.0, allow_lowbit=True, model_settings=json_path)
+        am = automap.generate(mdir, bpw=4.0, model_settings=json_path)
         assert len(am["width_map"]) > 0
 
-        # Stage 5: auto_sensitivity (with post_expert_norm active!)
+        # Stage 5: fisher_sens (with post_expert_norm active!)
         import hashlib
         ids = torch.randint(0, V, (2, 12), generator=torch.Generator().manual_seed(7), dtype=torch.int64)
         calib_dir = tmp_path / "calib_synth"
@@ -587,10 +582,10 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
             "files": {"tokens.pt": {"rows": 2, "seq_len": 12, "ids_sha256": sha}},
         }), encoding="utf-8")
         sens_dir = tmp_path / "sens_out"
-        sens_res = auto_sensitivity.run_auto_sensitivity(
+        sens_res = fisher_sens.run_fisher_sensitivity(
             mdir, calib_dir, sens_dir,
             device="cpu", model_settings=str(json_path),
-            max_rows=2, max_tokens=12, route_rows=2,
+            max_rows=2, max_tokens=12, n_probes=2,
         )
         assert (sens_dir / "sensitivity.json").is_file()
         sens_doc = sens_res["document"]

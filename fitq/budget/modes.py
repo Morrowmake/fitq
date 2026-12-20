@@ -398,22 +398,11 @@ def _combine_domain_vectors(
 def resolve_alloc_mode(
     personalize: str | Path | None = None,
     *,
-    fitq_fmt: str = "2.0-dev",
     max_expert_codes_per_layer: int | None = None,
     error_cls: type[Exception] = ValueError,
 ) -> dict[str, Any]:
     """Validate and resolve ``--personalize`` and ``--max-expert-codes`` without silent fallbacks."""
     p_raw = None if (personalize is None or str(personalize).strip() == "") else str(personalize).strip()
-
-    if fitq_fmt == "1.0":
-        if p_raw is not None:
-            raise error_cls("--personalize requires --format 2.0-dev (frozen FITQ 1.0 behavior is unchanged)")
-        return {
-            "personalize": None,
-            "max_expert_codes_per_layer": max_expert_codes_per_layer,
-            "expert_safe_floor": False,
-            "expert_fisher_scoring": "usage_weighted",
-        }
 
     eff_mec = max_expert_codes_per_layer
     if eff_mec is not None and (isinstance(eff_mec, bool) or int(eff_mec) not in (0, 1, 2, 3)):
@@ -822,8 +811,6 @@ def build_all_sensitivity_stages(
     *,
     uses_fisher_sens: bool,
     uses_looped_hybrid: bool,
-    uses_smart_moe: bool,
-    runs_auto_sensitivity: bool,
     personal_data: str | Path | None,
     personal_is_prebuilt: bool,
     model_dir: Path,
@@ -832,35 +819,25 @@ def build_all_sensitivity_stages(
     effective_width_map: str | None,
     stage_device: str,
     gpus: list[str],
-    quality: str = "standard",
     opts: dict[str, Any],
     offload_argv: list[str],
     eff_seq_len: int,
     eff_calib_rows: int,
-    eff_base_rows: int,
     pack_mode: str,
     no_stitch: bool,
     trust_remote_code: bool,
-    eff_probe_pair: str,
     seed_explicit: bool,
     seed_val: int,
     max_host_ram_bytes: int | None,
-    starts: int,
-    sens_max_tokens_arg: str,
-    stream_wave_size: str,
-    clean_shard: str,
     per_expert_opt: bool | None,
-    eff_allow_lowbit: bool,
-    fitq_fmt: str,
+    fitq_fmt: str = "2.0-dev",
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Assemble general sensitivity + optional personal-calibration + ``plan_map`` stages."""
     import json
     from fitq.budget.fisher_stage import (
         build_fisher_sensitivity_stages,
-        build_legacy_sensitivity_stages,
         build_looped_hybrid_sensitivity_stages,
     )
-    from fitq.budget.preset_helpers import build_smart_moe_stages
 
     personal_stages: list[dict[str, Any]] = []
     pers_sens_dir: Path | None = None
@@ -868,7 +845,7 @@ def build_all_sensitivity_stages(
         personal_stages, pers_sens_dir = build_personal_calibration_stages(
             personal_data=personal_data, is_prebuilt=personal_is_prebuilt,
             model_dir=model_dir, work_dir=work_dir, stage_device=stage_device, gpus=gpus,
-            quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            quality="standard", opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
             eff_calib_rows=eff_calib_rows, pack_mode=pack_mode, no_stitch=no_stitch,
             trust_remote_code=trust_remote_code, seed_explicit=seed_explicit, seed_val=seed_val,
             max_host_ram_bytes=max_host_ram_bytes, fitq_fmt=fitq_fmt,
@@ -881,39 +858,18 @@ def build_all_sensitivity_stages(
         base_stages, eff_wm = build_looped_hybrid_sensitivity_stages(
             model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
             effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus,
-            quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            quality="standard", opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
             seed_explicit=seed_explicit, seed_val=seed_val, max_host_ram_bytes=max_host_ram_bytes,
-            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
+            per_expert_opt=per_expert_opt, eff_allow_lowbit=True, fitq_fmt=fitq_fmt,
             personal_sensitivity_dir=pers_sens_dir,
         )
     elif uses_fisher_sens:
         base_stages, eff_wm = build_fisher_sensitivity_stages(
             model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
             effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus,
-            quality=quality, opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
+            quality="standard", opts=opts, offload_argv=offload_argv, eff_seq_len=eff_seq_len,
             seed_explicit=seed_explicit, seed_val=seed_val, max_host_ram_bytes=max_host_ram_bytes,
-            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
-            personal_sensitivity_dir=pers_sens_dir,
-        )
-    elif uses_smart_moe:
-        base_stages, eff_wm = build_smart_moe_stages(
-            model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
-            effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus, opts=opts,
-            offload_argv=offload_argv, eff_base_rows=eff_base_rows, eff_seq_len=eff_seq_len,
-            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit, fitq_fmt=fitq_fmt,
-        )
-        if pers_sens_dir is not None and base_stages and base_stages[-1].get("name") == "plan_map":
-            base_stages[-1]["config"]["personal_sensitivity_dir"] = str(pers_sens_dir)
-            base_stages[-1]["argv"] = ["--json-config", json.dumps(base_stages[-1]["config"], sort_keys=True)]
-    elif runs_auto_sensitivity:
-        base_stages, eff_wm = build_legacy_sensitivity_stages(
-            model_dir=model_dir, effective_text_dir=effective_text_dir, work_dir=work_dir,
-            effective_width_map=eff_wm, stage_device=stage_device, gpus=gpus,
-            quality=quality, opts=opts, offload_argv=offload_argv, eff_probe_pair=eff_probe_pair,
-            seed_explicit=seed_explicit, seed_val=seed_val, fitq_fmt=fitq_fmt, starts=starts,
-            sens_max_tokens_arg=sens_max_tokens_arg, stream_wave_size=stream_wave_size,
-            max_host_ram_bytes=max_host_ram_bytes, clean_shard=clean_shard,
-            per_expert_opt=per_expert_opt, eff_allow_lowbit=eff_allow_lowbit,
+            per_expert_opt=per_expert_opt, eff_allow_lowbit=True, fitq_fmt=fitq_fmt,
             personal_sensitivity_dir=pers_sens_dir,
         )
 
@@ -926,11 +882,11 @@ def build_all_sensitivity_stages(
     has_sens = opts.get("sensitivity") is not None
     if not has_sens:
         raise ValueError(
-            "--personalize requires a general sensitivity baseline (cannot combine with legacy "
-            "--quality standard, fixed --bits, or fixed --width-map without --sensitivity DIR)"
+            "--personalize requires a general sensitivity baseline (cannot combine with "
+            "fixed --bits or --width-map without --sensitivity DIR)"
         )
     pm_opts = dict(opts)
-    if not any(pm_opts.get(k) is not None for k in ("vram_gib", "target_gb", "bpw", "bits")) and not pm_opts.get("role_widths"):
+    if not any(pm_opts.get(k) is not None for k in ("target_gb", "bpw", "bits")) and not pm_opts.get("role_widths"):
         pm_opts["bpw"] = 4.0
     pm_cfg = {
         **pm_opts,
@@ -940,7 +896,6 @@ def build_all_sensitivity_stages(
         "sensitivity_dir": str(opts["sensitivity"]),
         "personal_sensitivity_dir": str(pers_sens_dir),
         "per_expert": per_expert_opt,
-        "allow_lowbit": bool(eff_allow_lowbit),
         "fitq_format": fitq_fmt,
     }
     pm_cfg.pop("alloc", None)

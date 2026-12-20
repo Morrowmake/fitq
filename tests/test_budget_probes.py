@@ -13,7 +13,7 @@ import pytest
 import torch
 
 from fitq import plan as plan_mod, quantize as quant_mod
-from fitq.budget import auto_sensitivity, automap, probe_math
+from fitq.budget import automap, probe_math
 
 
 def _make_stub_dense_headers(root: Path, *, n_layers: int = 6, hidden: int = 256, inter: int = 512, vocab: int = 1024) -> Path:
@@ -190,37 +190,6 @@ def test_budget_matched_probe_brackets_and_role_resolution():
         probe_math._probe_spec_for_unit("mlp", "lo", "fq1_fq2p5", fmt="1.0")
 
 
-def test_quantize_auto_selects_budget_probe_pair_on_20_dev_and_preserves_10(tmp_path: Path):
-    mdir = _make_stub_dense_headers(tmp_path, n_layers=4)
-    cdir = _make_calib(tmp_path)
-
-    def _plan_for(*extra: str) -> dict:
-        args = quant_mod.parser().parse_args([
-            "--model", str(mdir), "--text", str(cdir),
-            "--out", str(tmp_path / "out"), "--device", "cpu", "--allow-lowbit", "--dry-run", *extra,
-        ])
-        return quant_mod.build_plan(args)
-
-    # 2.0-dev auto-selection by bpw (under --sensitivity-method legacy, threads --probe-pair to auto_sensitivity)
-    for bpw_s, want_pair in (("1.0", "fq0p5_fq1p75"), ("2.0", "fq1_fq2p5"), ("3.2", "fq2_fq4"), ("4.5", "fq3_fq5")):
-        p = _plan_for("--format", "2.0-dev", "--quality", "max", "--sensitivity-method", "legacy", "--bpw", bpw_s)
-        assert p["probe_pair"] == want_pair
-        sens_argv = next(s for s in p["stages"] if s["name"] == "sensitivity")["argv"]
-        assert sens_argv[sens_argv.index("--probe-pair") + 1] == want_pair
-
-    # Explicit --probe-pair overrides auto-selection on 2.0-dev (even explicit t2p5_t5)
-    p_ovr = _plan_for("--format", "2.0-dev", "--quality", "max", "--sensitivity-method", "legacy", "--bpw", "2.0", "--probe-pair", "t2p5_t5")
-    assert p_ovr["probe_pair"] == "t2p5_t5"
-    sens_ovr = next(s for s in p_ovr["stages"] if s["name"] == "sensitivity")["argv"]
-    assert sens_ovr[sens_ovr.index("--probe-pair") + 1] == "t2p5_t5"
-
-    # 1.0 stays on t2p5_t5 across all budgets and refuses 2.0-dev pairs
-    p_10 = _plan_for("--format", "1.0", "--bpw", "3.2")
-    assert p_10["probe_pair"] == "t2p5_t5"
-    with pytest.raises(quant_mod.QuantizeError, match="--probe-pair"):
-        _plan_for("--format", "1.0", "--bpw", "3.2", "--probe-pair", "fq1_fq2p5")
-
-
 def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     mdir = _make_stub_dense_headers(tmp_path, n_layers=6)
     info = automap.inspect_model(mdir, fmt="2.0-dev")
@@ -258,14 +227,14 @@ def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     assert curves["L3.mlp.down_proj"]["fq3"] == l3_before
 
     # Verify automap.generate applies it automatically and raises L2's width strictly above an un-shrunk control
-    gen_shrunk = automap.generate(mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
+    gen_shrunk = automap.generate(mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
     assert "L2.mlp.down_proj" in gen_shrunk["summary"]["dense_dip_shrunk_units"]
     l2_w_shrunk = gen_shrunk["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
     # Compare against un-shrunk control (blend=0)
     orig_apply = automap.apply_dense_dip_shrinkage
     automap.apply_dense_dip_shrinkage = lambda *a, **k: {}  # type: ignore[assignment]
     try:
-        gen_raw = automap.generate(mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
+        gen_raw = automap.generate(mdir, bpw=3.0, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
     finally:
         automap.apply_dense_dip_shrinkage = orig_apply  # type: ignore[assignment]
     l2_w_raw = gen_raw["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
@@ -273,14 +242,14 @@ def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     assert automap.WIDTH_BITS_20[l2_w_shrunk] >= 1.5
 
     # At ultra-low 1.0 bpw (floorless 2.0-dev), L2.mlp.down_proj (< 0.75) and attn (< 2.0) are flagged below fq1_fq2p5
-    gen_low = automap.generate(mdir, bpw=1.0, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
+    gen_low = automap.generate(mdir, bpw=1.0, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
     flagged_low = automap.find_dense_units_below_probe(gen_low["width_map"], info["units"], sdir, fmt="2.0-dev")
     assert any(fl["uid"] == "L2.mlp.down_proj" for fl in flagged_low)
     assert any(fl["role"] == "attn" for fl in flagged_low)
 
 
-def test_patch_curve_and_real_verify_lowbit_dense_cliff(tmp_path: Path):
-    # 1. Pure-math curve patching catches nonlinear cliff cleanly and keeps monotonicity
+def test_patch_curve_monotone_20():
+    # Pure-math curve patching catches nonlinear cliff cleanly and keeps monotonicity
     w_mse = probe_math.width_mse_map("2.0-dev")
     base_curve = {w: round(1.0 * w_mse[w], 10) for w in automap.WIDTH_ORDER_20}
     patched = probe_math.patch_curve_with_measured_lowbit(base_curve, "fq1", measured_kl=5.0, low_probe_width="fq2", fmt="2.0-dev")
@@ -288,57 +257,3 @@ def test_patch_curve_and_real_verify_lowbit_dense_cliff(tmp_path: Path):
     assert patched["fq2"] == base_curve["fq2"]
     assert patched["fq4"] == base_curve["fq4"]
     assert patched["fq0p5"] > patched["fq0p75"] > patched["fq1"] > patched["fq1p5"] > patched["fq2"] > patched["fq4"]
-
-    # 2. End-to-end real dense model: plant a low-sensitivity curve on L2.mlp.down_proj with probe_pair=fq2_fq4
-    # so automap assigns L2.mlp.down_proj < 2.0 bpw; find_dense_units_below_probe flags it;
-    # verify_lowbit_dense_units measures its real KL on CPU and patches sensitivity.json!
-    mdir = _make_real_tiny_dense_model(tmp_path, n_layers=4)
-    cdir = _make_calib(tmp_path, rows=4, seq_len=32, vocab=128)
-    info = automap.inspect_model(mdir, fmt="2.0-dev")
-
-    units_doc = {}
-    for u in info["units"]:
-        # Give L2.mlp.down_proj artificially tiny extrapolated KL (simulating a missed SwiGLU cliff)
-        mult = 0.0005 if u.uid == "L2.mlp.down_proj" else 1.0
-        units_doc[u.uid] = {w: round(mult * w_mse[w], 10) for w in automap.WIDTH_ORDER_20}
-    sdir = tmp_path / "sens_cliff"
-    sdir.mkdir()
-    (sdir / "sensitivity.json").write_text(json.dumps({
-        "format": "fitq-sensitivity/1",
-        "fitq_format": "2.0-dev",
-        "sensitivity_mode": "2pt-fp32",
-        "probe_pair": "fq2_fq4",
-        "probe_points": probe_math.probe_points_for("fq2_fq4", fmt="2.0-dev"),
-        "rows": 4,
-        "seq_len": 32,
-        "seed": 0,
-        "domains": ["code", "stem", "chat"],
-        "units": units_doc,
-    }), encoding="utf-8")
-
-    gen0 = automap.generate(mdir, bpw=2.5, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
-    flagged = automap.find_dense_units_below_probe(gen0["width_map"], info["units"], sdir, fmt="2.0-dev")
-    assert any(fl["uid"] == "L2.mlp.down_proj" for fl in flagged), f"expected L2.mlp.down_proj flagged, got {flagged}"
-
-    targets = [(str(fl["uid"]), str(fl["width"])) for fl in flagged]
-    res_v = auto_sensitivity.verify_lowbit_dense_units(
-        mdir, cdir, sdir, targets, device="cpu", fitq_fmt="2.0-dev",
-    )
-    assert "L2.mlp.down_proj" in res_v["verified"]
-    rec_l2 = next(iter(res_v["verified"]["L2.mlp.down_proj"].values()))
-    assert rec_l2["measured_kl"] > 0.0
-    assert rec_l2["measured_kl"] > rec_l2["predicted_kl"]
-
-    # Re-solve after verification: flagged pair is now verified and no longer triggers re-measurement
-    gen1 = automap.generate(mdir, bpw=2.5, alloc="sensitivity", sensitivity_dir=sdir, allow_lowbit=True, fmt="2.0-dev")
-    w0 = gen0["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
-    w1 = gen1["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
-    assert automap.WIDTH_BITS_20[w1] >= automap.WIDTH_BITS_20[w0]
-    flagged_after = automap.find_dense_units_below_probe(gen0["width_map"], info["units"], sdir, fmt="2.0-dev")
-    assert not any(fl["uid"] == "L2.mlp.down_proj" and fl["width"] == w0 for fl in flagged_after)
-
-    # Planted-fault RED: unknown unit or invalid width refused loudly
-    with pytest.raises(auto_sensitivity.AutoSensitivityError, match="unknown unit"):
-        auto_sensitivity.verify_lowbit_dense_units(mdir, cdir, sdir, [("L99.mlp.down_proj", "fq1")], device="cpu", fitq_fmt="2.0-dev")
-    with pytest.raises(ValueError, match="no 2.0-dev stand-in"):
-        auto_sensitivity.verify_lowbit_dense_units(mdir, cdir, sdir, [("L2.mlp.down_proj", "fq99")], device="cpu", fitq_fmt="2.0-dev")

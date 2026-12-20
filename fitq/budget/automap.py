@@ -40,7 +40,6 @@ from fitq.budget.rules import (
 )
 from fitq.budget.solver import (
     _TO_SOLVE_W,
-    build_pp_serving_vram,
     enforce_prefer_speed_moe,
     from_solve_w as _from_solve_w,
     polish_assignment as _polish_assignment,
@@ -1056,18 +1055,13 @@ def _allowed_for_unit_20(
 
 def _resolve_targeting_budget_20(
     *, info: dict, solve_units: list[AllocUnit], bpw: float | None, target_gb: float | None,
-    vram_gib: float | None, cards: int, context_tokens: int, users: int, kv_dtype: str,
-    reserve_gib: float, drafter: str | float | None, include_vision_vram: bool,
-    is_moe: bool, n_layers: int, prefer_speed: bool, alloc: str, allow_lowbit: bool,
+    is_moe: bool, n_layers: int, prefer_speed: bool, alloc: str,
     mapped_params: int, kept_total_params: int, trunk_scale_total: float,
-    fixed_disk_bytes: float, fixed_text_bytes: float, replicated_text_bytes: float,
-    vis_disk_bytes: float, vis_vram_bytes: float, min_solve_storage: float, max_solve_storage: float,
+    fixed_disk_bytes: float, min_solve_storage: float, max_solve_storage: float,
     lm_head_plain8_bytes: float, head_in_dp: bool, allowed_fn,
-    vram_per_card: list[float] | None = None, parallel: str = "tp", embed_bytes: float = 0.0,
     fixed_target_bytes: float | None = None, host_table_bytes: float = 0.0, kept_gpu_params: int | None = None,
 ) -> dict:
-    """Resolve FITQ 2.0-dev byte budget (0.5..8.0 bpw) and progressive floor relaxation."""
-    vram_budget_info: dict | None = None
+    """Resolve FITQ 2.0 byte budget (0.5..8.0 bpw) and progressive floor relaxation."""
     target_gb_val: float | None = None
     head_nom = lm_head_plain8_bytes if head_in_dp else 0.0
     target_base = fixed_disk_bytes if fixed_target_bytes is None else float(fixed_target_bytes)
@@ -1088,76 +1082,27 @@ def _resolve_targeting_budget_20(
         if target_total_bytes < min_total_storage - 1e-6:
             if has_host_tables:
                 raise AutoMapError(
-                    f"--target-gb {target_gb_val:g} is below the 0.5-bit floor for {gpu_params / 1e9:.2f}B kept GPU params "
+                    f"--size {target_gb_val:g}G is below the 0.5-bit floor for {gpu_params / 1e9:.2f}B kept GPU params "
                     f"(need >= {min_total_storage / float(mem.GB):.2f} GB GPU weights; host tables +{host_table_bytes / float(mem.GB):.2f} GB)"
                 )
             raise AutoMapError(
-                f"--target-gb {target_gb_val:g} is below the 0.5-bit floor for {kept_total_params / 1e9:.2f}B kept params "
+                f"--size {target_gb_val:g}G is below the 0.5-bit floor for {kept_total_params / 1e9:.2f}B kept params "
                 f"(need >= {min_total_storage / float(mem.GB):.2f} GB)"
             )
         if target_total_bytes > max_total_storage + 1e-6:
             if has_host_tables:
                 raise AutoMapError(
-                    f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {gpu_params / 1e9:.2f}B kept GPU params "
+                    f"--size {target_gb_val:g}G exceeds the 8-bit ceiling for {gpu_params / 1e9:.2f}B kept GPU params "
                     f"(max <= {max_total_storage / float(mem.GB):.2f} GB GPU weights; host tables +{host_table_bytes / float(mem.GB):.2f} GB)"
                 )
             raise AutoMapError(
-                f"--target-gb {target_gb_val:g} exceeds the 8-bit ceiling for {kept_total_params / 1e9:.2f}B kept params "
+                f"--size {target_gb_val:g}G exceeds the 8-bit ceiling for {kept_total_params / 1e9:.2f}B kept params "
                 f"(max <= {max_total_storage / float(mem.GB):.2f} GB)"
             )
         target_solve_bytes = min(max_solve_storage, target_total_bytes - target_base)
         target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
     else:
-        eff_par = str(parallel or "tp").lower()
-        if eff_par == "pp":
-            pp_cards = list(vram_per_card) if vram_per_card is not None else [float(vram_gib)] * int(cards)
-            head_b = 0.0 if info.get("tied_embeddings") else float(lm_head_plain8_bytes)
-            vram_budget_info = mem.weight_budget_bytes_for_pp_vram(
-                vram_per_card=pp_cards, n_layers=n_layers, kv_spec=info["kv_spec"],
-                context_tokens=context_tokens, users=users, kv_dtype=kv_dtype, reserve_gib=reserve_gib,
-                drafter=drafter, hidden_size=info["hidden_size"],
-                embed_bytes=float(embed_bytes), lm_head_bytes=head_b,
-                vision_bytes=vis_disk_bytes, vision_vram_bytes=vis_vram_bytes,
-                include_vision_vram=include_vision_vram,
-            )
-            avail_text_bytes = vram_budget_info["text_weights_budget_bytes"]
-            min_text_vram = fixed_text_bytes + min_solve_storage
-            if avail_text_bytes < min_text_vram - 1e-6:
-                v_spec = ",".join(f"{v:g}" for v in pp_cards)
-                raise AutoMapError(
-                    f"--vram {v_spec} GiB (PP) cannot fit {gpu_params / 1e9:.2f}B model + "
-                    f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_total']:.2f} GiB total); "
-                    f"minimum 0.5-bit text weights need {min_text_vram / float(mem.GIB):.2f} GiB across stages "
-                    f"(only {max(0.0, avail_text_bytes) / float(mem.GIB):.2f} GiB available after per-stage overhead)"
-                )
-            target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
-            target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
-        else:
-            assert vram_gib is not None
-            vram_budget_info = mem.weight_budget_bytes_for_vram(
-                vram_per_card_gib=float(vram_gib), cards=cards, kv_spec=info["kv_spec"],
-                context_tokens=context_tokens, users=users, kv_dtype=kv_dtype, reserve_gib=reserve_gib,
-                drafter=drafter, hidden_size=info["hidden_size"],
-                replicated_text_weights_bytes=replicated_text_bytes, vision_bytes=vis_disk_bytes,
-                vision_vram_bytes=vis_vram_bytes, include_vision_vram=include_vision_vram,
-            )
-            avail_text_bytes = vram_budget_info["text_weights_budget_bytes"]
-            min_text_vram = fixed_text_bytes + min_solve_storage
-            if avail_text_bytes < min_text_vram - 1e-6:
-                sharded_min = max(0.0, min_text_vram - replicated_text_bytes)
-                need_gib = (
-                    (sharded_min / float(mem.GIB)) / cards + (replicated_text_bytes / float(mem.GIB))
-                    + (vis_vram_bytes / float(mem.GIB) if include_vision_vram else 0.0)
-                    + vram_budget_info["kv_gib_per_card"] + vram_budget_info["state_gib_per_card"]
-                    + vram_budget_info["drafter_gib_per_card"] + vram_budget_info["overhead_per_card_gib"]
-                )
-                raise AutoMapError(
-                    f"--vram {vram_gib:g} GiB x {cards} cannot fit {gpu_params / 1e9:.2f}B model + "
-                    f"{context_tokens} ctx x {users} users ({kv_dtype} KV = {vram_budget_info['kv_gib_per_card']:.2f} GiB/card); "
-                    f"even 0.5-bit needs >= {need_gib:.2f} GiB/card"
-                )
-            target_solve_bytes = min(max_solve_storage, avail_text_bytes - fixed_text_bytes)
-            target_bpw, strict_cap = _bpw_from_bytes(target_solve_bytes), True
+        raise AutoMapError("specify either --bpw or --size")
 
     def _allowed_map(cap: int, fr: int, efr: int) -> dict[str, tuple[str, ...]]:
         return {
@@ -1179,39 +1124,33 @@ def _resolve_targeting_budget_20(
             break
     while cap_level < 1 and sum(u.storage_bytes(_allowed_map(cap_level, floor_relax, end_floor_relax)[u.uid][-1]) for u in solve_units) < target_solve_bytes - 1e-6:
         cap_level += 1
-    # FITQ 2.0-dev always unlocks the full fq0p5..plain8 ladder (allow_lowbit clamp is frozen FITQ 1.0 only).
-    _ = allow_lowbit
     allowed = _allowed_map(cap_level, floor_relax, end_floor_relax)
 
     return {
         "target_bpw": target_bpw, "target_solve_bytes": target_solve_bytes, "strict_cap": strict_cap,
-        "target_gb_val": target_gb_val, "vram_budget_info": vram_budget_info, "allowed": allowed,
+        "target_gb_val": target_gb_val, "allowed": allowed,
         "cap_level": cap_level, "floor_relax": floor_relax, "end_floor_relax": end_floor_relax,
     }
 
 
 def generate(
     model_dir: Path, *, bpw: float | None = None, target_gb: float | None = None,
-    vram_gib: float | None = None, uniform_bits: int | float | None = None, cards: int = 1,
-    context_tokens: int = 4096, users: int = 1, kv_dtype: str = "bf16", reserve_gib: float = 2.0,
-    drafter: str | float | None = "none", include_vision_vram: bool = False, vision: str = "int8",
+    uniform_bits: int | float | None = None,
+    vision: str = "int8",
     mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str = rules.TABLE_DEFAULT,
     prefer_speed: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
-    model_settings: str | None = None, quality: str = "max", per_expert: bool | None = None,
+    model_settings: str | None = None, per_expert: bool | None = None,
     per_expert_global: bool = True,
     per_expert_beta: float = 0.5, per_expert_max_weight: float = 0.7,
-    per_expert_combine: str = "max", allow_lowbit: bool = True,
-    debias_dense: bool = False,
+    per_expert_combine: str = "max",
     depth_rebalance_beta: float | None = None,
     within_layer_mode: str | None = None,
     role_widths: dict[str, tuple[str, ...]] | list[str] | None = None,
-    vram_per_card: list[float] | tuple[float, ...] | None = None, parallel: str = "tp",
     rot_in_sharded_max: int | None = DEFAULT_SHARDED_ROT_IN_MAX,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     max_codes: int | None = None,
     max_expert_codes_per_layer: int | None = None,
-    smart_moe: bool = False,
     personal_sensitivity_dir: Path | str | None = None,
     expert_safe_floor: bool | None = None,
     personal_layer_weight: float | None = None,
@@ -1220,10 +1159,10 @@ def generate(
     _floor_expert_widths: dict[str, list[str]] | None = None,
     _return_floor_widths: bool = False,
 ) -> dict:
-    """Generate a deterministic FITQ 1.0 or 2.0-dev mixed-width (or uniform-bits) map + full memory/VRAM plan from headers only."""
+    """Generate a deterministic FITQ 2.0 mixed-width (or uniform-bits) map + size plan from headers only."""
     if (
         personal_reserve_tol_pct is not None and personal_sensitivity_dir is not None
-        and sensitivity_dir is not None and (bpw is not None or target_gb is not None or vram_gib is not None)
+        and sensitivity_dir is not None and (bpw is not None or target_gb is not None)
         and alloc == "sensitivity" and uniform_bits is None
         and _floor_dense_widths is None and _floor_expert_widths is None
     ):
@@ -1239,8 +1178,9 @@ def generate(
             personal_reserve_tol_pct=float(personal_reserve_tol_pct),
             personal_layer_weight=personal_layer_weight, error_cls=AutoMapError, base_kw=_kw,
         )
-    if fmt not in ("1.0", "2.0-dev"):
-        raise AutoMapError(f"--format {fmt!r}: expected '1.0' or '2.0-dev'")
+    if fmt not in ("2.0", "2.0-dev"):
+        raise AutoMapError(f"unsupported format {fmt!r}: FITQ 2.0 converter emits FITQ 2.0 only")
+    fmt = "2.0-dev"
     if max_codes is not None and (isinstance(max_codes, bool) or int(max_codes) < 1):
         raise AutoMapError(f"--max-codes must be an integer >= 1, got {max_codes!r}")
     if max_expert_codes_per_layer is not None and (
@@ -1248,60 +1188,41 @@ def generate(
     ):
         raise AutoMapError(f"--max-expert-codes must be one of 0, 1, 2, 3, got {max_expert_codes_per_layer!r}")
     eff_max_codes = int(max_codes) if max_codes is not None else (3 if prefer_speed else 4)
-    is_20 = fmt == "2.0-dev"
-    w_bits = WIDTH_BITS_20 if is_20 else WIDTH_BITS
-    w_code = WIDTH_CODE_20 if is_20 else WIDTH_CODE
-    w_mse = WIDTH_MSE_20 if is_20 else WIDTH_MSE
-    w_order = WIDTH_ORDER_20 if is_20 else WIDTH_ORDER
+    is_20 = True
+    w_bits = WIDTH_BITS_20
+    w_code = WIDTH_CODE_20
+    w_mse = WIDTH_MSE_20
+    w_order = WIDTH_ORDER_20
     try:
-        eff_role_widths = _parse_role_widths_20(role_widths) if is_20 else rules.parse_role_widths(role_widths)
+        eff_role_widths = _parse_role_widths_20(role_widths)
     except ValueError as e:
         raise AutoMapError(str(e)) from None
-    n_target_specs = sum(x is not None for x in (bpw, target_gb, vram_gib, uniform_bits))
+    n_target_specs = sum(x is not None for x in (bpw, target_gb, uniform_bits))
     if n_target_specs > 1 or (n_target_specs == 0 and not eff_role_widths):
-        raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
+        raise AutoMapError("give exactly one of --bpw, --size, or --bits")
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
                              ("--embedding", embedding, valid_embedding_modes(fmt)),
                              ("--table", table, valid_table_modes(fmt)),
                              ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
-    if cards < 1:
-        raise AutoMapError(f"--cards {cards}: must be >= 1")
-    eff_parallel = str(parallel or "tp").lower()
-    if eff_parallel not in ("tp", "pp"):
-        raise AutoMapError(f"--parallel must be 'tp' or 'pp', got {parallel!r}")
-    eff_vram_cards: list[float] | None = [float(v) for v in vram_per_card] if vram_per_card is not None else None
-    if eff_vram_cards is not None:
-        if len(eff_vram_cards) != cards:
-            raise AutoMapError(f"--cards {cards} does not match {len(eff_vram_cards)} entries in --vram")
-        if eff_parallel == "tp" and mem.is_asymmetric_vram(eff_vram_cards):
-            raise AutoMapError("asymmetric --vram requires --parallel pp")
-    elif eff_parallel == "pp" and vram_gib is not None:
-        eff_vram_cards = [float(vram_gib)] * cards
 
-    eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else (1 if eff_parallel == "pp" else cards))
+    eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else 1)
     eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
     norm_uniform_bits: int | float | None = (
         parse_bits(uniform_bits, snapshot=fmt) if uniform_bits is not None else None
     )
-    min_bpw = 0.5 if is_20 else 2.0
-    if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (min_bpw <= float(bpw) <= 8.0)):
-        raise AutoMapError(f"--bpw {bpw}: must be a finite number in [{min_bpw:.1f}, 8.0]")
-    for flag, val in (("--target-gb", target_gb), ("--vram", vram_gib)):
-        if val is not None and (isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0):
-            raise AutoMapError(f"{flag} {val}: must be a finite positive number")
+    if bpw is not None and (isinstance(bpw, bool) or not math.isfinite(float(bpw)) or not (0.5 <= float(bpw) <= 8.0)):
+        raise AutoMapError(f"--bpw {bpw}: must be a finite number in [0.5, 8.0]")
+    if target_gb is not None and (isinstance(target_gb, bool) or not math.isfinite(float(target_gb)) or float(target_gb) <= 0.0):
+        raise AutoMapError(f"--size {target_gb}: must be a finite positive number")
 
-    info = (
-        inspect_model(Path(model_dir), model_settings=model_settings)
-        if not is_20
-        else inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
-    )
+    info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
     if n_target_specs == 0:
         from fitq.budget.preset_helpers import implied_pinned_bpw, is_all_model_roles_pinned
 
         if not is_all_model_roles_pinned(info, eff_role_widths):
-            raise AutoMapError("give exactly one of bpw, target_gb, vram_gib, or uniform_bits")
+            raise AutoMapError("give exactly one of --bpw, --size, or --bits")
         bpw = implied_pinned_bpw(info, eff_role_widths, width_bits=w_bits)
     trunk_units, lm_head_unit = list(info["units"]), info["lm_head_unit"]
     is_moe, n_layers, topk, n_experts = info["is_moe"], info["n_layers"], info["topk"], info["n_experts"]
@@ -1351,7 +1272,7 @@ def generate(
             raise AutoMapError("--alloc sensitivity requires --sensitivity DIR (path to measured KL damage tables)")
         sens_curves = _load_sensitivity_costs(
             Path(sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
-            fmt=fmt, debias_dense=debias_dense,
+            fmt=fmt,
         )
         dense_dip_shrunk = apply_dense_dip_shrinkage(sens_curves, trunk_units, fmt=fmt)
         if is_moe and abs(eff_depth_beta) > 1e-12:
@@ -1371,7 +1292,7 @@ def generate(
                 warnings.append(msg); print(f"[fitq automap] WARNING: {msg}", file=sys.stderr)
             pers_raw = _load_sensitivity_costs(
                 Path(personal_sensitivity_dir), trunk_units, head_unit=lm_head_unit, st=info.get("settings"),
-                fmt=fmt, debias_dense=debias_dense,
+                fmt=fmt,
             )
             apply_dense_dip_shrinkage(pers_raw, trunk_units, fmt=fmt)
             pers_sens_curves = apply_depth_multipliers(pers_raw, trunk_units, depth_rebal_mults)
@@ -1413,22 +1334,18 @@ def generate(
         raise AutoMapError("--per-expert is only supported on MoE models")
     if per_expert is True and not route_counts and not expert_fisher_w:
         raise AutoMapError("--per-expert requires per-domain expert route_counts in --sensitivity DIR")
-    is_smart_moe = bool(smart_moe and is_20 and is_moe and norm_uniform_bits is None and alloc != "sensitivity")
-    if is_smart_moe:
-        from fitq.budget.smart_moe import SMART_MOE_ALLOCATION_SOURCE
-        alloc_source = SMART_MOE_ALLOCATION_SOURCE
     use_per_expert = bool(
         is_moe
         and norm_uniform_bits is None
         and (route_counts or expert_fisher_w)
         and (
             per_expert is True
-            or (per_expert is None and (alloc == "sensitivity" or quality == "max" or is_smart_moe or has_pers))
+            or (per_expert is None and (alloc == "sensitivity" or has_pers))
         )
     )
 
     # M4: Under --bpw mode, keep lm_head outside the trunk byte budget so head savings never distort trunk bpw!
-    # Under --target-gb / --vram, lm_head competes directly inside the DP so head savings spill into trunk.
+    # Under --size, lm_head competes directly inside the DP so head savings spill into trunk.
     head_in_dp = bool(head_in_solver and lm_head_unit is not None and bpw is None)
     pinned_head_w: str | None = None
     if "lm_head" in eff_role_widths and not head_in_dp:
@@ -1437,8 +1354,8 @@ def generate(
         lm_ws = eff_role_widths["lm_head"]
         if len(lm_ws) != 1:
             raise AutoMapError(
-                "--role-widths lm_head with multiple choices requires --target-gb or --vram with --quality max/--sensitivity; "
-                f"pass a single width (e.g. lm_head=t6 or lm_head=8) to pin lm_head explicitly (got {','.join(lm_ws)})"
+                "--role-widths lm_head with multiple choices requires --size with sensitivity; "
+                f"pass a single width (e.g. lm_head=fq6 or lm_head=8) to pin lm_head explicitly (got {','.join(lm_ws)})"
             )
         pinned_head_w = lm_ws[0]
         if pinned_head_w != "8" and (lm_head_unit.out_rows % 16 != 0 or lm_head_unit.in_dim % 16 != 0):
@@ -1539,86 +1456,36 @@ def generate(
 
         solver_name = "uniform_bits"
     else:
-        is_fast_20 = bool(is_20 and str(quality).strip().lower() == "fast")
-        fast_exclude_slow_experts = bool(is_fast_20 and is_moe and "experts" not in eff_role_widths)
-        eff_expert_role_widths = (
-            eff_role_widths.get("experts")
-            if eff_role_widths.get("experts")
-            else (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else None)
-        )
+        eff_expert_role_widths = eff_role_widths.get("experts") or None
 
         def _allowed_for_unit_bound(
             u: AllocUnit, is_moe_b: bool, prefer_speed_b: bool, cap_level_b: int = 0, *,
             n_layers: int = 1, alloc: str = "fast", floor_relax: int = 0, end_floor_relax: int = 0,
         ) -> tuple[str, ...]:
-            fn = _allowed_for_unit_20 if is_20 else _allowed_for_unit
-            ws_u = fn(
+            return _allowed_for_unit_20(
                 u, is_moe_b, prefer_speed_b, cap_level_b,
                 n_layers=n_layers, alloc=alloc, floor_relax=floor_relax,
                 end_floor_relax=end_floor_relax, role_widths=eff_role_widths,
             )
-            if fast_exclude_slow_experts and u.is_expert:
-                ws_f = tuple(w for w in ws_u if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20)
-                if ws_f:
-                    return ws_f
-            elif is_fast_20 and (not u.is_expert) and u.role not in eff_role_widths:
-                ws_f = tuple(w for w in ws_u if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
-                if ws_f:
-                    return ws_f
-            return ws_u
 
         solver_name = "dp_knapsack"
-        if is_20:
-            budget_res = _resolve_targeting_budget_20(
-                info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb, vram_gib=vram_gib,
-                cards=cards, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
-                reserve_gib=reserve_gib, drafter=drafter, include_vision_vram=include_vision_vram,
-                is_moe=is_moe, n_layers=n_layers, prefer_speed=prefer_speed, alloc=alloc,
-                allow_lowbit=allow_lowbit, mapped_params=mapped_params, kept_total_params=kept_total_params,
-                trunk_scale_total=trunk_scale_total, fixed_disk_bytes=fixed_disk_bytes,
-                fixed_text_bytes=fixed_text_bytes, replicated_text_bytes=replicated_text_bytes,
-                vis_disk_bytes=vis_disk_bytes, vis_vram_bytes=vis_vram_bytes,
-                min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
-                lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
-                allowed_fn=_allowed_for_unit_bound,
-                vram_per_card=eff_vram_cards, parallel=eff_parallel, embed_bytes=emb_selected_bytes,
-                fixed_target_bytes=fixed_gpu_target_bytes, host_table_bytes=host_table_bytes, kept_gpu_params=kept_gpu_params,
-            )
-        else:
-            budget_res = resolve_targeting_budget(
-                info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb, vram_gib=vram_gib,
-                cards=cards, context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
-                reserve_gib=reserve_gib, drafter=drafter, include_vision_vram=include_vision_vram,
-                is_moe=is_moe, n_layers=n_layers, prefer_speed=prefer_speed, alloc=alloc,
-                allow_lowbit=allow_lowbit, mapped_params=mapped_params, kept_total_params=kept_total_params,
-                trunk_scale_total=trunk_scale_total, fixed_disk_bytes=fixed_disk_bytes,
-                fixed_text_bytes=fixed_text_bytes, replicated_text_bytes=replicated_text_bytes,
-                vis_disk_bytes=vis_disk_bytes, vis_vram_bytes=vis_vram_bytes,
-                min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
-                lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
-                allowed_fn=_allowed_for_unit_bound, error_cls=AutoMapError,
-                vram_per_card=eff_vram_cards, parallel=eff_parallel, embed_bytes=emb_selected_bytes,
-                fixed_target_bytes=fixed_gpu_target_bytes, host_table_bytes=host_table_bytes, kept_gpu_params=kept_gpu_params,
-            )
+        budget_res = _resolve_targeting_budget_20(
+            info=info, solve_units=solve_units, bpw=bpw, target_gb=target_gb,
+            is_moe=is_moe, n_layers=n_layers, prefer_speed=prefer_speed, alloc=alloc,
+            mapped_params=mapped_params, kept_total_params=kept_total_params,
+            trunk_scale_total=trunk_scale_total, fixed_disk_bytes=fixed_disk_bytes,
+            min_solve_storage=min_solve_storage, max_solve_storage=max_solve_storage,
+            lm_head_plain8_bytes=lm_head_fixed_bytes, head_in_dp=head_in_dp,
+            allowed_fn=_allowed_for_unit_bound,
+            fixed_target_bytes=fixed_gpu_target_bytes, host_table_bytes=host_table_bytes, kept_gpu_params=kept_gpu_params,
+        )
         target_bpw, target_solve_bytes = budget_res["target_bpw"], budget_res["target_solve_bytes"]
         strict_cap, target_gb_val = budget_res["strict_cap"], budget_res["target_gb_val"]
         allowed, cap_level = budget_res["allowed"], budget_res["cap_level"]
         floor_relax, end_floor_relax = budget_res["floor_relax"], budget_res["end_floor_relax"]
-        smart_depth_prior: dict[int, float] | None = None
-        if is_smart_moe:
-            from fitq.budget.smart_moe import apply_smart_moe_dense_priors, depth_prior_by_layer
-
-            allowed = apply_smart_moe_dense_priors(
-                solve_units, allowed, target_bpw=target_bpw, target_solve_bytes=target_solve_bytes,
-                eff_role_widths=eff_role_widths, prefer_speed=prefer_speed,
-            )
-            smart_depth_prior = depth_prior_by_layer(n_layers, beta=eff_depth_beta)
-            depth_rebal_mults = dict(smart_depth_prior)
 
         def proxy_q(u: AllocUnit, w: str) -> float:
-            if smart_depth_prior is not None and u.is_expert:
-                return smart_depth_prior[int(u.layer)] * (float(u.numel) ** 0.35) * w_mse[w]
-            if is_20 and (not is_moe) and u.layer >= 0 and n_layers > 1:
+            if (not is_moe) and u.layer >= 0 and n_layers > 1:
                 dm_dense = math.exp(0.6 * (float(u.layer) / float(n_layers - 1) - 0.5))
                 imp = ROLE_IMPORTANCE_DENSE.get(u.role, 1.0) * dm_dense * float(u.passes)
                 return imp * (float(u.numel) ** 0.35) * w_mse[w]
@@ -1655,19 +1522,9 @@ def generate(
                 return sens_curves[u.uid][w] if u.uid in sens_curves else sens_calib_scale * proxy_q(u, w)
             return proxy_q(u, w)
 
-        eff_pe_allow_lowbit = bool(
-            is_20
-            or allow_lowbit
-            or any(_width_bits(w) < 3.0 - 1e-9 for u in solve_units if u.is_expert for w in allowed[u.uid])
-        )
-        eff_pe_cands = (
-            (_PEREXPERT_CAND_WIDTHS_20_FAST if fast_exclude_slow_experts else _PEREXPERT_CAND_WIDTHS_20)
-            if is_20 else _PEREXPERT_CAND_WIDTHS
-        )
-        head_al_20 = eff_role_widths.get("lm_head") or (
-            tuple(w for w in _HEAD_SENSITIVITY_ALLOWED_20 if w not in FAST_PRESET_EXCLUDED_DENSE_CODES_20)
-            if is_fast_20 else _HEAD_SENSITIVITY_ALLOWED_20
-        )
+        eff_pe_allow_lowbit = True
+        eff_pe_cands = _PEREXPERT_CAND_WIDTHS_20
+        head_al_20 = eff_role_widths.get("lm_head") or _HEAD_SENSITIVITY_ALLOWED_20
         if use_per_expert and per_expert_global and (route_counts is not None or expert_fisher_w is not None) and n_experts > 1:
             from fitq.budget.global_alloc import expert_kind_of_unit, solve_global_per_expert
 
@@ -1923,22 +1780,6 @@ def generate(
     predicted_trunk_bpw = (mapped_payload * 8.0) / float(mapped_params)
     predicted_total_bpw = (predicted_disk_bytes * 8.0) / float(kept_total_params)
 
-    serving_vram = mem.estimate_serving_vram(
-        text_weights_bytes=text_weights_bytes, replicated_text_weights_bytes=replicated_text_bytes,
-        vision_bytes=vis_disk_bytes, vision_vram_bytes=vis_vram_bytes, include_vision_vram=include_vision_vram,
-        kv_spec=info["kv_spec"], context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
-        cards=cards, vram_per_card_gib=vram_gib, reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
-    )
-    if eff_parallel == "pp" and eff_vram_cards is not None:
-        serving_vram = build_pp_serving_vram(
-            serving_vram=serving_vram, vram_per_card=eff_vram_cards, n_layers=n_layers,
-            layer_weights_bytes=layer_w_bytes, embed_bytes=emb_selected_bytes,
-            lm_head_bytes=lm_head_actual_bytes, vision_vram_bytes=vis_vram_bytes,
-            include_vision_vram=include_vision_vram, kv_spec=info["kv_spec"],
-            context_tokens=context_tokens, users=users, kv_dtype=kv_dtype,
-            reserve_gib=reserve_gib, drafter=drafter, hidden_size=info["hidden_size"],
-        )
-
     st_obj = info.get("settings")
     rec_cfg = st_obj.recipe if (st_obj is not None and hasattr(st_obj, "recipe") and isinstance(st_obj.recipe, dict)) else {}
     rot_in_max_cfg = resolve_rot_in_max(rec_cfg.get("rot_in_max"), fitq_fmt=fmt, single_node=(eff_rot_in_sharded_max is None))
@@ -1948,12 +1789,12 @@ def generate(
         [(k, tp_safe_block(k, tp_div=eff_tp_safe, max_block=col_in_cap)) for k in info["col_sharded_dims"]],
         row_sharded=[(n_out, tp_safe_block(n_out, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n_out in info.get("row_sharded_dims", [])],
         fused_gate_up=[(n2i, tp_safe_block(n2i // 2, tp_div=eff_tp_safe, max_block=rot_out_max_cfg)) for n2i in info.get("fused_gate_up_dims", [])],
-        a8_block_size=(128 if is_20 else None),
+        a8_block_size=128,
     )
 
     conv_est = mem.estimate_conversion_resources(
         n_layers=info["n_layers"], hidden_size=info["hidden_size"], max_layer_params=info["max_layer_params"],
-        max_linear_dim=info["max_linear_dim"], is_moe=is_moe, quality=quality, total_params=total_params,
+        max_linear_dim=info["max_linear_dim"], is_moe=is_moe, total_params=total_params,
         n_apps=info.get("n_apps"), hc_mult=int(info.get("hc_mult") or 1), carry_mult=info.get("carry_mult"),
         has_history=bool(info.get("has_history", False)),
         hout_dense_matrix_bytes=info.get("hout_dense_matrix_bytes"),
@@ -1966,7 +1807,6 @@ def generate(
     }
     role_summary = {r: dict(sorted(cnt.items())) for r, cnt in sorted(role_widths.items())}
 
-    needs_lowbit = False if is_20 else bool(lowbit_params > LOWBIT_GATE_WEIGHTS)
     loop_passes = info.get("loop_passes") or {}
 
     width_map = {"format": WIDTHMAP_FORMAT, "allocation_source": alloc_source, "groups": dict(sorted(groups.items()))}
@@ -1978,11 +1818,11 @@ def generate(
         "group_count": len(groups), "unit_count": len(trunk_units),
         "mapped_params": mapped_params, "total_params": total_params,
         "kept_gpu_params": kept_gpu_params, "host_table_params": host_table_params,
-        "lowbit_params": lowbit_params, "needs_lowbit": needs_lowbit, "head_width": head_width,
+        "lowbit_params": lowbit_params, "needs_lowbit": False, "head_width": head_width,
         "tied_embeddings": info["tied_embeddings"], "has_table": info["has_table"],
         "table_mode": table if info["has_table"] else None,
         "end_floor_relax": end_floor_relax, "floor_relax": floor_relax,
-        "target_bpw": round(target_bpw, 4), "target_gb": target_gb_val, "target_vram_gib": vram_gib,
+        "target_bpw": round(target_bpw, 4), "target_gb": target_gb_val,
         "predicted_bpw": round(predicted_trunk_bpw, 4), "predicted_total_bpw": round(predicted_total_bpw, 4),
         "predicted_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "disk_gb": round(predicted_disk_bytes / float(mem.GB), 4),
@@ -1990,7 +1830,6 @@ def generate(
         "text_gpu_vram_gib": round(text_weights_bytes / float(mem.GIB), 4),
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
         "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),
-        "vision_vram_gib": round(vis_vram_bytes / float(mem.GIB), 4) if include_vision_vram else 0.0,
         "has_vision": info["has_vision"], "mtp_mode": mtp,
         "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4), "has_mtp": info["has_mtp"],
         "embedding_mode": embedding, "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
@@ -2000,17 +1839,9 @@ def generate(
         "predicted_damage_proxy": round(total_damage, 6),
         "code_shares": code_shares, "role_widths": role_summary,
         **({"role_width_constraints": {k: list(v) for k, v in sorted(eff_role_widths.items())}} if eff_role_widths else {}),
-        **({
-            "parallel": "pp",
-            "vram_per_card_gib": serving_vram["vram_per_card_gib"],
-            "pp_stages": serving_vram["pp_stages"],
-            "pp_layer_partition": serving_vram["pp_layer_partition"],
-            "vllm_pp_layer_partition": serving_vram["vllm_pp_layer_partition"],
-        } if eff_parallel == "pp" and "pp_stages" in serving_vram else {}),
         "tp_safe": eff_tp_safe, "rot_in_sharded_max": eff_rot_in_sharded_max, "native_tp": native_tp,
-        "serving_vram": serving_vram, "conversion_resources": conv_est,
+        "conversion_resources": conv_est,
         "sensitivity_matched_units": matched_units_count, "sensitivity_unmatched_units": len(unmatched_units),
-        **({"dense_chaos_debias": True} if debias_dense else {}),
         **({"dense_dip_shrunk_units": dense_dip_shrunk} if dense_dip_shrunk else {}),
         **({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": len(depth_rebal_mults)} if depth_rebal_mults else ({"depth_rebalance_beta": float(eff_depth_beta), "depth_rebalance_layers": 0} if is_fisher_sens else {})),
         **({"sensitivity_method": sens_method, "within_layer_mode": eff_within_layer_mode} if is_fisher_sens else {}),
@@ -2026,7 +1857,7 @@ def generate(
         **({
             "expert_codes_per_layer_max": max(len(cs) for cs in expert_codes_by_layer.values()),
         } if expert_codes_by_layer else {}),
-        **({"fitq_format": fmt} if is_20 else {}),
+        "fitq_format": fmt,
     }
     ret: dict[str, Any] = {"width_map": width_map, "summary": summary}
     if _return_floor_widths:

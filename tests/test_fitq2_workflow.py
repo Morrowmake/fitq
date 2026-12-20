@@ -78,9 +78,9 @@ def test_inspect_model_fp32_vs_fp16_scale_accounting_and_nearest_bits(tmp_path: 
     info_10 = inspect_model(mdir, fmt="1.0")
     info_20 = inspect_model(mdir, fmt="2.0-dev")
 
-    # 1.0 default and explicit fmt="1.0" are identical
-    assert info_def["units"] == info_10["units"]
-    assert info_def["lm_head_bytes_plain8"] == info_10["lm_head_bytes_plain8"]
+    # Default and explicit fmt="2.0-dev" are identical
+    assert info_def["units"] == info_20["units"]
+    assert info_def["lm_head_bytes_plain8"] == info_20["lm_head_bytes_plain8"]
 
     # Every trunk AllocUnit uses 2 B/row in 1.0 and 4 B/row in 2.0-dev
     assert len(info_10["units"]) == len(info_20["units"]) and len(info_20["units"]) > 0
@@ -129,26 +129,14 @@ def test_automap_generate_20_dev_codes_and_fp32_scale_accounting(tmp_path: Path)
     vocab, hidden, inter, n_layers = 131072, 4096, 12288, 8
     mdir = _make_stub_hf_model(tmp_path, vocab=vocab, hidden=hidden, inter=inter, n_layers=n_layers, tied=False)
 
-    # 1. Uniform 4-bit: exact byte delta between 2.0-dev and 1.0 is strictly +2 B/row for every linear row
-    g10_u4 = automap.generate(mdir, uniform_bits=4, fmt="1.0")
+    # 1. Uniform 4-bit emits fq4 with FP32 scale accounting
     g20_u4 = automap.generate(mdir, uniform_bits=4, fmt="2.0-dev")
-    assert "fitq_format" not in g10_u4["summary"]
     assert g20_u4["summary"]["fitq_format"] == "2.0-dev"
-    assert set(g10_u4["width_map"]["groups"].values()) == {"4"}
     assert set(g20_u4["width_map"]["groups"].values()) == {"fq4"}
     assert set(g20_u4["summary"]["code_shares"].keys()) == {"fq4"}
 
-    info10 = inspect_model(mdir, fmt="1.0")
-    total_lin_rows = sum(u.out_rows for u in info10["units"]) + vocab
-    expected_delta_bytes = float(total_lin_rows * 2)
-    assert expected_delta_bytes > 5e5
-    got_disk_delta = (g20_u4["summary"]["disk_gb"] - g10_u4["summary"]["disk_gb"]) * 1e9
-    got_vram_delta = (g20_u4["summary"]["text_gpu_vram_gib"] - g10_u4["summary"]["text_gpu_vram_gib"]) * (1 << 30)
-    assert abs(got_disk_delta - expected_delta_bytes) <= 1.1e5
-    assert abs(got_vram_delta - expected_delta_bytes) <= 1.2e5
-
-    # 2. Sub-2-bit 2.0-dev allocation works cleanly and emits fq* codes, while 1.0 refuses
-    g20_low = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", allow_lowbit=True)
+    # 2. Sub-2-bit 2.0-dev allocation works cleanly and emits fq* codes
+    g20_low = automap.generate(mdir, bpw=1.5, fmt="2.0-dev")
     vals_low = set(g20_low["width_map"]["groups"].values())
     assert vals_low.issubset(set(automap.WIDTH_ORDER_20))
     assert any(v.startswith("fq") and automap.WIDTH_BITS_20[v] < 2.0 for v in vals_low)
@@ -156,15 +144,9 @@ def test_automap_generate_20_dev_codes_and_fp32_scale_accounting(tmp_path: Path)
     g20_u125 = automap.generate(mdir, uniform_bits=1.25, fmt="2.0-dev")
     assert set(g20_u125["width_map"]["groups"].values()) == {"fq1p25"}
 
-    with pytest.raises(AutoMapError, match="--bpw"):
-        automap.generate(mdir, bpw=1.5, fmt="1.0")
-    with pytest.raises(ValueError):
-        automap.generate(mdir, uniform_bits=1.25, fmt="1.0")
-
-    # 3. target_gb with allow_lowbit=False exercises _resolve_targeting_budget_20 cleanly (no KeyError)
-    g20_cap = automap.generate(mdir, target_gb=g20_u4["summary"]["disk_gb"], fmt="2.0-dev", allow_lowbit=False)
+    # 3. target_gb resolves cleanly on 2.0-dev
+    g20_cap = automap.generate(mdir, target_gb=g20_u4["summary"]["disk_gb"], fmt="2.0-dev")
     assert g20_cap["summary"]["fitq_format"] == "2.0-dev"
-    assert all(automap.WIDTH_BITS_20[w] >= 3.0 for w in g20_cap["width_map"]["groups"].values())
 
 
 def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
@@ -174,38 +156,14 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     torch.save(torch.zeros((4, 32), dtype=torch.long), txt_dir / "tokens.pt")
     (txt_dir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 32}), encoding="utf-8")
 
-    out_10 = tmp_path / "out_10"
     out_20 = tmp_path / "out_20"
 
-    # 1. Explicit FITQ 1.0 stays backward-compatible
-    r10 = subprocess.run(
-        [
-            sys.executable, "-m", "fitq", "quantize",
-            "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0",
-            "--format", "1.0",
-            "--out", str(out_10), "--device", "cpu", "--dry-run",
-        ],
-        capture_output=True, text=True,
-    )
-    assert r10.returncode == 0, f"stdout={r10.stdout}\nstderr={r10.stderr}"
-    p10 = json.loads(r10.stdout)
-    assert p10["fitq_format"] == "1.0"
-    assert "starts" not in p10
-    conv10 = next(s for s in p10["stages"] if s["name"] == "convert")["argv"]
-    assert conv10[conv10.index("--format") + 1] == "1.0"
-    assert "--starts" not in conv10
-    pm10 = next(s for s in p10["stages"] if s["name"] == "plan_map")["config"]
-    assert "fitq_format" not in pm10
-    sens10 = next(s for s in p10["stages"] if s["name"] == "sensitivity")["argv"]
-    assert "--format" not in sens10
-    assert "--starts" not in sens10
-
-    # 2. FITQ 2.0-dev default defaults to --starts 1 and threads through all stages (1-Bwd Fisher 128x4)
+    # 1. FITQ 2.0 default uses --starts 1 and threads through all stages (pure dense skips sens; explicit fisher runs 1-bwd Fisher)
     r20 = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
-            "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
-            "--format", "2.0-dev",
+            "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "3.5",
+            "--sensitivity-method", "fisher",
             "--out", str(out_20), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -227,12 +185,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert sens20[sens20.index("--max-rows") + 1] == "256"
     assert sens20[sens20.index("--probes") + 1] == "4"
 
-    # 2b. FITQ 2.0-dev --quality fast defaults to --starts 1 when --starts is omitted
+    # 2. --fast-conversion defaults to --starts 1
     r20_fast = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
-            "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
-            "--format", "2.0-dev", "--quality", "fast",
+            "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "3.5",
+            "--fast-conversion",
             "--out", str(tmp_path / "out_20_fast"), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -243,12 +201,12 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     conv20_fast = next(s for s in p20_fast["stages"] if s["name"] == "convert")["argv"]
     assert conv20_fast[conv20_fast.index("--starts") + 1] == "1"
 
-    # 3. FITQ 2.0-dev supports sub-2-bit uniform --bits 1.5 --starts 4
+    # 3. FITQ 2.0 supports sub-2-bit uniform --bits 1.5 --starts 4
     r20_b = subprocess.run(
         [
             sys.executable, "-m", "fitq", "quantize",
-            "--model", str(mdir), "--text", str(txt_dir), "--bits", "1.5",
-            "--format", "2.0-dev", "--starts", "4",
+            "--model", str(mdir), "--calib", str(txt_dir), "--bits", "1.5",
+            "--starts", "4",
             "--out", str(tmp_path / "out_20_b15"), "--device", "cpu", "--dry-run",
         ],
         capture_output=True, text=True,
@@ -261,51 +219,25 @@ def test_quantize_dry_run_format_20_dev_and_starts(tmp_path: Path):
     assert conv20_b[conv20_b.index("--format") + 1] == "2.0-dev"
     assert conv20_b[conv20_b.index("--starts") + 1] == "4"
 
-    # Signatures distinguish format and starts even with identical --out (default balanced -> starts=1, --preset max -> starts=2)
-    a10 = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "1.0", "--out", str(out_10), "--device", "cpu",
-    ])
+    # Signatures distinguish starts even with identical --out
     a20_def = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--out", str(out_10), "--device", "cpu",
+        "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "4.0", "--out", str(out_20), "--device", "cpu",
     ])
     a20_s1 = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--starts", "1", "--out", str(out_10), "--device", "cpu",
+        "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "4.0", "--starts", "1", "--out", str(out_20), "--device", "cpu",
     ])
     a20_s2 = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--starts", "2", "--out", str(out_10), "--device", "cpu",
+        "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "4.0", "--starts", "2", "--out", str(out_20), "--device", "cpu",
     ])
     a20_s4 = fq_quantize.parser().parse_args([
-        "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0", "--format", "2.0-dev", "--starts", "4", "--out", str(out_10), "--device", "cpu",
+        "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "4.0", "--starts", "4", "--out", str(out_20), "--device", "cpu",
     ])
-    sig_10 = fq_quantize.plan_signature(fq_quantize.build_plan(a10))
     sig_20_def = fq_quantize.plan_signature(fq_quantize.build_plan(a20_def))
     sig_20_s1 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s1))
     sig_20_s2 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s2))
     sig_20_s4 = fq_quantize.plan_signature(fq_quantize.build_plan(a20_s4))
     assert sig_20_def == sig_20_s1
-    assert len({sig_10, sig_20_s1, sig_20_s2, sig_20_s4}) == 4
-
-    # 4. Planted-fault RED: --starts 2 or --bits 1.5 refused under --format 1.0
-    r_bad_starts = subprocess.run(
-        [
-            sys.executable, "-m", "fitq", "quantize",
-            "--model", str(mdir), "--text", str(txt_dir), "--bpw", "4.0",
-            "--format", "1.0", "--starts", "2", "--out", str(tmp_path / "bad_s"), "--device", "cpu", "--dry-run",
-        ],
-        capture_output=True, text=True,
-    )
-    assert r_bad_starts.returncode == 2
-    assert "2.0-dev" in r_bad_starts.stderr
-
-    r_bad_bits = subprocess.run(
-        [
-            sys.executable, "-m", "fitq", "quantize",
-            "--model", str(mdir), "--text", str(txt_dir), "--bits", "1.5",
-            "--format", "1.0", "--out", str(tmp_path / "bad_b"), "--device", "cpu", "--dry-run",
-        ],
-        capture_output=True, text=True,
-    )
-    assert r_bad_bits.returncode == 2
+    assert len({sig_20_s1, sig_20_s2, sig_20_s4}) == 3
 
 
 def _make_tiny_target_fitq(path: Path, *, fmt: str = "2.0-dev") -> Path:
@@ -487,37 +419,19 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
 
 
 def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
-    from fitq.budget import auto_sensitivity, probe_math, rules
+    from fitq.budget import probe_math, rules
 
-    # 1. CLI parsing for --format 2.0-dev, --starts, and 2.0-dev probe pairs
-    p = auto_sensitivity.parser()
-    a_def = p.parse_args(["--out", str(tmp_path / "s10")])
-    assert a_def.format == "1.0"
-    assert a_def.starts is None
-
-    a_20 = p.parse_args([
-        "--out", str(tmp_path / "s20"), "--format", "2.0-dev", "--starts", "2", "--probe-pair", "fq2_fq4",
-    ])
-    assert a_20.format == "2.0-dev"
-    assert a_20.starts == 2
-    assert a_20.probe_pair == "fq2_fq4"
-
-    # 2. Probe selection: 2.0-dev selects fq* specs; 1.0 stays on t* specs and refuses fq* pairs
+    # 1. Probe selection: 2.0-dev selects fq* specs
     assert probe_math._probe_spec_for_unit("mlp", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq2_eq"
     assert probe_math._probe_spec_for_unit("mlp", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq4_eq"
     assert probe_math._probe_spec_for_unit("attn", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq3_eq"
     assert probe_math._probe_spec_for_unit("attn", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq5_eq"
     assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="2.0-dev")[0] == "fq2p5_eq"
     assert probe_math._probe_spec_for_unit("attn", "hi", "t2p5_t5", fmt="2.0-dev")[0] == "fq5_eq"
-    assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="1.0")[0] == "t2p5_eq"
-    with pytest.raises(ValueError, match="unknown probe_pair"):
-        probe_math._probe_spec_for_unit("mlp", "lo", "fq2_fq4", fmt="1.0")
 
-    # 3. 2-point curve & document assembly for 2.0-dev vs 1.0 backward compatibility
+    # 2. 2-point curve & document assembly for 2.0-dev
     c20, _ = probe_math._curve_from_2pt(0.08, 0.070, 0.01, 0.0045, fmt="2.0-dev")
-    c10, _ = probe_math._curve_from_2pt(0.08, 0.070, 0.01, 0.0045, fmt="1.0")
     assert tuple(c20.keys()) == automap.WIDTH_ORDER_20
-    assert tuple(c10.keys()) == rules.WIDTH_ORDER
     assert c20["fq0p5"] > c20["fq2"] > c20["fq4"] > c20["fq6"] > c20["8"] > 0.0
 
     mdir = _make_stub_hf_model(tmp_path)
@@ -548,10 +462,6 @@ def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
     assert doc_20["format"] == "fitq-sensitivity/1"
     assert doc_20["fitq_format"] == "2.0-dev"
     assert doc_20["starts"] == 2
-    assert doc_20["probe_points"] == {
-        "low_mlp": "fq2_eq", "high_mlp": "fq4_eq",
-        "low_attn": "fq3_eq", "high_attn": "fq5_eq",
-    }
     assert set(doc_20["units"][units_meta[0]["uid"]].keys()) == set(automap.WIDTH_ORDER_20)
     assert set(doc_20["units"]["head"].keys()) == {"fq6", "8"}
 
@@ -561,36 +471,6 @@ def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
     gen_20 = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
     assert gen_20["summary"]["fitq_format"] == "2.0-dev"
     assert gen_20["summary"]["sensitivity_matched_units"] >= len(units_meta)
-
-    # 1.0 sensitivity doc stays 100% backward-compatible (no fitq_format / starts keys)
-    doc_10 = probe_math._assemble_sensitivity_doc_2pt(
-        model_path=str(mdir), rows=4, seq_len=32, seed=0, n_layers=2, domains=["code"],
-        units_meta=units_meta, probes=probes_stub, probe_pair="t2p5_t5", layer_regimes=None,
-        head_curve_by_domain={"code": {"t6": 0.002, "8": 0.0005}},
-        route_counts=None, expert_errors=None, fitq_fmt="1.0", starts=1,
-    )
-    assert doc_10["format"] == "fitq-sensitivity/1"
-    assert "fitq_format" not in doc_10
-    assert "starts" not in doc_10
-    assert doc_10["probe_points"] == {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t5_eq"}
-
-    # 4. Planted-fault RED: auto_sensitivity CLI refuses --format 1.0 --starts 2 and --format 1.0 --probe-pair fq2_fq4
-    txt_dir = tmp_path / "calib_sens"
-    txt_dir.mkdir()
-    torch.save(torch.zeros((4, 32), dtype=torch.long), txt_dir / "tokens.pt")
-    (txt_dir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 32}), encoding="utf-8")
-
-    rc_bad_s = auto_sensitivity.main([
-        "--model", str(mdir), "--text", str(txt_dir), "--out", str(tmp_path / "bad_s"),
-        "--format", "1.0", "--starts", "2", "--device", "cpu",
-    ])
-    assert rc_bad_s == 2
-
-    rc_bad_p = auto_sensitivity.main([
-        "--model", str(mdir), "--text", str(txt_dir), "--out", str(tmp_path / "bad_p"),
-        "--format", "1.0", "--probe-pair", "fq2_fq4", "--device", "cpu",
-    ])
-    assert rc_bad_p == 2
 
 
 def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Path):
@@ -639,11 +519,8 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     torch.save(torch.zeros((4, 32), dtype=torch.long), txt_dir / "tokens.pt")
     (txt_dir / "manifest.json").write_text(json.dumps({"rows": 4, "seq_len": 32}), encoding="utf-8")
 
-    # 1. inspect_model sizes packed fq2..fq6 / packed4row accurately in 2.0-dev while keeping 1.0 strict
-    info_10 = inspect_model(mdir, fmt="1.0")
+    # 1. inspect_model sizes packed fq2..fq6 / packed4row accurately in FITQ 2.0
     info_20 = inspect_model(mdir, fmt="2.0-dev")
-    assert set(info_10["table_bytes_by_mode"].keys()) == {"int8row", "t4", "t6", "exact"}
-    assert set(info_10["embed_bytes_by_mode"].keys()) == {"int8row", "exact"}
     t20 = info_20["table_bytes_by_mode"]
     assert t20["fq4"] == t20["packed4row"]
     assert t20["fq2"] < t20["fq4"] < t20["fq6"] < t20["int8row"] < t20["exact"]
@@ -651,35 +528,35 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     e20 = info_20["embed_bytes_by_mode"]
     assert e20["fq2"] < e20["fq4"] < e20["fq6"] < e20["int8row"] < e20["exact"]
 
-    # 2. quantize --format 2.0-dev --table fq4 / packed4row / --embedding fq4 --dry-run succeeds & prices accurately
+    # 2. quantize --table fq4 / packed4row / --embedding fq4 --dry-run succeeds & prices accurately
     def _run_q(*extra: str) -> subprocess.CompletedProcess:
         return subprocess.run(
             [
                 sys.executable, "-m", "fitq", "quantize",
-                "--model", str(mdir), "--text", str(txt_dir), "--bpw", "3.5",
+                "--model", str(mdir), "--calib", str(txt_dir), "--bpw", "3.5",
                 "--out", str(tmp_path / "out_q"), "--device", "cpu", "--dry-run", *extra,
             ],
             capture_output=True, text=True,
         )
 
-    r_fq4 = _run_q("--format", "2.0-dev", "--table", "fq4")
+    r_fq4 = _run_q("--table", "fq4")
     assert r_fq4.returncode == 0, f"stdout={r_fq4.stdout}\nstderr={r_fq4.stderr}"
     p_fq4 = json.loads(r_fq4.stdout)
     assert p_fq4["table"] == "fq4"
     conv_fq4 = next(s for s in p_fq4["stages"] if s["name"] == "convert")["argv"]
     assert conv_fq4[conv_fq4.index("--table") + 1] == "fq4"
 
-    r_p4 = _run_q("--format", "2.0-dev", "--table", "packed4row")
+    r_p4 = _run_q("--table", "packed4row")
     assert r_p4.returncode == 0, r_p4.stderr
     p_p4 = json.loads(r_p4.stdout)
     assert p_p4["auto_width_map"]["host_table_gb"] == p_fq4["auto_width_map"]["host_table_gb"]
 
-    r_i8 = _run_q("--format", "2.0-dev", "--table", "int8row")
+    r_i8 = _run_q("--table", "int8row")
     assert r_i8.returncode == 0, r_i8.stderr
     p_i8 = json.loads(r_i8.stdout)
     assert p_fq4["auto_width_map"]["host_table_gb"] < p_i8["auto_width_map"]["host_table_gb"]
 
-    r_emb = _run_q("--format", "2.0-dev", "--embedding", "fq4")
+    r_emb = _run_q("--embedding", "fq4")
     assert r_emb.returncode == 0, r_emb.stderr
     p_emb = json.loads(r_emb.stdout)
     assert p_emb["embedding"] == "fq4"
@@ -687,20 +564,13 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     assert conv_emb[conv_emb.index("--embedding") + 1] == "fq4"
     assert p_emb["auto_width_map"]["embedding_disk_gb"] < p_i8["auto_width_map"]["embedding_disk_gb"]
 
-    # 3. Planted-fault RED: cross-snapshot --table and --embedding names MUST be refused!
+    # 3. Planted-fault RED: legacy FITQ 1.0 --table names MUST be refused!
     for bad_args in (
-        ("--format", "1.0", "--table", "fq4"),
-        ("--format", "1.0", "--table", "packed4row"),
-        ("--format", "1.0", "--embedding", "fq4"),
-        ("--format", "2.0-dev", "--table", "t4"),
-        ("--format", "2.0-dev", "--table", "t6"),
+        ("--table", "t4"),
+        ("--table", "t6"),
     ):
         r_bad = _run_q(*bad_args)
         assert r_bad.returncode == 2, f"expected refusal for {bad_args}, got rc={r_bad.returncode}\n{r_bad.stdout}\n{r_bad.stderr}"
 
     with pytest.raises(AutoMapError, match="--table"):
         automap.generate(mdir, bpw=4.0, table="t4", fmt="2.0-dev")
-    with pytest.raises(AutoMapError, match="--table"):
-        automap.generate(mdir, bpw=4.0, table="fq4", fmt="1.0")
-    with pytest.raises(AutoMapError, match="--embedding"):
-        automap.generate(mdir, bpw=4.0, embedding="fq4", fmt="1.0")

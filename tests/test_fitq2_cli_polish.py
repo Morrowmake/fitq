@@ -118,7 +118,7 @@ def test_format_plan_hides_heuristic_width_breakdown() -> None:
     }
     txt = format_plan_table(base_plan)
     assert "7.93 GB MTP/drafting" in txt
-    assert "solved per-layer by 1-Bwd Fisher" in txt
+    assert "solved per-layer during fitq convert" in txt
     assert "plain8 10.0%" not in txt
 
     # When sensitivity IS supplied, exact code breakdown must be shown.
@@ -394,7 +394,7 @@ def test_mode_preset_and_personal_data_removed_and_rejected() -> None:
         assert "--calib" in q_help
         assert not re.search(r"--text\b", q_help)
     assert "--max-expert-codes" in fq_quantize.parser(show_all=True).format_help()
-    assert "--max-expert-codes" in fq_plan.parser().format_help()
+    assert "--max-expert-codes" in fq_plan.parser(show_all=True).format_help()
 
     for cmd, bad_flag in (
         ([sys.executable, "-m", "fitq", "plan", "m", "--preset", "balanced"], "--preset"),
@@ -442,11 +442,6 @@ def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path)
     assert cav[cav.index("--effort") + 1] == "fast"
     assert cav[cav.index("--starts") + 1] == "1"
 
-    with pytest.raises(fq_quantize.QuantizeError, match="2.0-dev"):
-        fq_quantize.build_plan(fq_quantize.parser().parse_args([
-            str(m), str(out), "--bpw", "4.0", "--format", "1.0", "--fast-conversion",
-            "--calib", str(cdir), "--device", "cpu", "--dry-run",
-        ]))
 
 
 def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_path: Path) -> None:
