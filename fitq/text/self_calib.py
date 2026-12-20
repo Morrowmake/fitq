@@ -5,9 +5,14 @@
 Generates model-matched calibration corpora against any OpenAI-compatible
 ``/v1/chat/completions`` server, enforcing quality and diversity gates:
 
-  - Balanced 7-domain prompt mix (20% agentic, 16% code, 15% chat,
-    14% multilingual, 13% stem, 12% long_context, 10% structured) from
-    bundled leak-disjoint prompt seeds or a custom JSONL/JSONL.GZ prompt file.
+  - Balanced v5 6-domain interactive prompt mix (equal weight across agentic,
+    code, chat, multilingual, stem, structured — with long-context prompts
+    folded into their natural domains and raw_anchor supplied by external
+    anchor blending) from bundled leak-disjoint v5 prompt seeds or a custom
+    JSONL/JSONL.GZ prompt file.
+  - Optional held-out on-policy evaluation generation (``--eval-out``) drawn
+    from the disjoint ``self_eval_v5`` split (0 overlap with calib seeds and
+    0 external anchors) for scoring the model's own reasoning + answers.
   - Native OpenAI ``tools`` schema forwarding and full preservation of
     ``reasoning_content``, ``tool_calls``, ``tools``, ``category``,
     ``sub_domain``, ``sub_lang``, ``thinking_mode``, and ``finish_reason``.
@@ -62,7 +67,7 @@ from fitq.text.schema import (
     CANONICAL_V5_DOMAINS,
     DEFAULT_THINK_BLOCK_RE as _THINK_BLOCK_RE,
     DEFAULT_UNCLOSED_THINK_RE as _UNCLOSED_THINK_RE,
-    DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
+    DEFAULT_V5_CHAT_DOMAIN_WEIGHTS,
     NON_THINK_FLOOR_DOMAINS,
     allocate_counts as _schema_allocate_counts,
     compile_think_patterns as _compile_think_patterns,
@@ -72,7 +77,7 @@ from fitq.text.schema import (
 )
 
 DEFAULT_SEEDS_PATH = Path(__file__).resolve().parent / "self_calib_seeds.jsonl.gz"
-DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+DEFAULT_DOMAIN_WEIGHTS: dict[str, float] = dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
 PRESET_COUNTS: dict[str, int] = {
     "fast": 300,
     "standard": 600,
@@ -84,6 +89,7 @@ _PRESET_ALIASES: dict[str, str] = {
 }
 DEFAULT_PRESET = "standard"
 DEFAULT_COUNT = PRESET_COUNTS[DEFAULT_PRESET]
+DEFAULT_EVAL_COUNT = 180
 DEFAULT_CONCURRENCY = 8
 DEFAULT_MAX_TOKENS = 16384
 DEFAULT_MAX_THINK_CHARS = 4800
@@ -230,6 +236,12 @@ _MULTILINGUAL_FOLLOWUP_BY_LANG: dict[str, tuple[str, ...]] = {
         "इस दृष्टिकोण पर उठने वाली प्रमुख आपत्तियों और आम गलतियों का उत्तर दीजिए तथा चरण-दर-चरण व्यावहारिक मार्गदर्शन प्रस्तुत कीजिए।",
         "इस विषय से जुड़ी सबसे आम गलतफहमियों को सरल भाषा और रोज़मर्रा के उदाहरणों के साथ स्पष्ट कीजिए।",
         "इस मुद्दे पर दो भिन्न दृष्टिकोणों की तुलना कीजिए और संतुलित, व्यावहारिक निष्कर्ष प्रस्तुत कीजिए।",
+    ),
+    "vi": (
+        "Hãy phân tích sâu hơn các đánh đổi thực tế và trường hợp biên, nêu hai ví dụ cụ thể rồi tóm tắt các điểm chính thành danh sách ngắn gọn.",
+        "Hãy phản hồi những ý kiến phản biện và lỗi thường gặp nhất đối với cách tiếp cận này, kèm hướng dẫn thực hiện từng bước.",
+        "Hãy giải thích những hiểu lầm phổ biến nhất về chủ đề này bằng ngôn ngữ dễ hiểu và ví dụ đời thực.",
+        "Hãy so sánh hai góc nhìn trái chiều về vấn đề này và rút ra kết luận thực tế, cân bằng.",
     ),
 }
 
@@ -418,14 +430,29 @@ def _serialize_openai_tool_calls(tc: list[Any]) -> list[Any]:
     return out
 
 
+_SEED_SPLIT_ALIASES: dict[str, frozenset[str]] = {
+    "calib": frozenset({"self_calib_v5", "calib", "train"}),
+    "eval": frozenset({"self_eval_v5", "eval", "test", "holdout"}),
+}
+
+
 def load_prompt_seeds(
-    path: Path | str | None = None, *, allow_assistant_turns: bool = False
+    path: Path | str | None = None,
+    *,
+    allow_assistant_turns: bool = False,
+    split: str = "calib",
 ) -> list[dict[str, Any]]:
     """Load prompt seed records from a ``.jsonl`` or ``.jsonl.gz`` file.
 
+    When the file contains ``split`` tags (such as the bundled v5 bank's ``self_calib_v5``
+    and ``self_eval_v5`` splits), ``split`` selects ``"calib"`` (default), ``"eval"``, or ``"all"``.
+    Custom untagged prompt files ignore ``split="calib"``/``"all"`` and load all records.
     Refuses records containing off-policy ``assistant`` turns unless ``allow_assistant_turns=True``
     (in which case a warning is emitted and imported prefix turns are tagged ``unscored_prefix_turns``).
     """
+    split_mode = str(split).strip().lower()
+    if split_mode not in ("calib", "eval", "all"):
+        raise SelfCalibError(f"unsupported seed split {split!r} (expected 'calib', 'eval', or 'all')")
     src = Path(path) if path is not None else DEFAULT_SEEDS_PATH
     if not src.is_file():
         raise SelfCalibError(f"prompt seed file not found: {src}")
@@ -497,7 +524,7 @@ def load_prompt_seeds(
             "category": cat,
             "messages": messages,
         }
-        for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
+        for meta_k in ("split", "sub_domain", "sub_lang", "sub_type", "turn_pattern"):
             mv = obj.get(meta_k)
             if isinstance(mv, str) and mv.strip():
                 rec[meta_k] = mv.strip()
@@ -510,6 +537,18 @@ def load_prompt_seeds(
 
     if not seeds:
         raise SelfCalibError(f"{src}: prompt seed file contains 0 records")
+    if split_mode != "all":
+        has_split_tags = any("split" in r for r in seeds)
+        if has_split_tags:
+            allowed_tags = _SEED_SPLIT_ALIASES[split_mode]
+            seeds = [r for r in seeds if str(r.get("split", "")).strip().lower() in allowed_tags]
+            if not seeds:
+                raise SelfCalibError(f"{src}: prompt seed file contains 0 records for split={split_mode!r}")
+        elif split_mode == "eval":
+            raise SelfCalibError(
+                f"{src}: requested split='eval' but prompt file has no split tags; "
+                "use the bundled v5 seed bank or tag eval rows with split='eval'"
+            )
     if imported_asst_records > 0:
         warnings.warn(
             f"{src}: {imported_asst_records} prompt seed(s) contain imported assistant turns; "
@@ -1344,6 +1383,9 @@ def run_self_calib(
     retries: int = 2,
     report_json: str | Path | None = None,
     allow_assistant_turns: bool = False,
+    seed_split: str = "calib",
+    eval_out_path: str | Path | None = None,
+    eval_count: int = DEFAULT_EVAL_COUNT,
 ) -> dict[str, Any]:
     """Execute on-policy self-calibration generation with full quality & hygiene gates."""
     url = _normalize_completions_url(base_url)
@@ -1351,6 +1393,11 @@ def run_self_calib(
     if not model_id:
         raise SelfCalibError("--model must not be empty")
     eff_count, eff_preset = resolve_prompt_count(preset=preset, count=count)
+    if eval_out_path is not None:
+        if Path(eval_out_path).resolve() == Path(out_path).resolve():
+            raise SelfCalibError("--eval-out must be a different path from --out")
+        if int(eval_count) < 1:
+            raise SelfCalibError(f"--eval-count must be >= 1, got {eval_count}")
     if concurrency < 1:
         raise SelfCalibError(f"--concurrency must be >= 1, got {concurrency}")
     if max_tokens < 16:
@@ -1367,7 +1414,7 @@ def run_self_calib(
         raise SelfCalibError(f"--external-anchor must be in [0.0, 1.0), got {external_anchor}")
 
     parsed_mix = None if no_thinking_toggle else parse_thinking_mix(thinking_mix)
-    seeds = load_prompt_seeds(prompts_path, allow_assistant_turns=allow_assistant_turns)
+    seeds = load_prompt_seeds(prompts_path, allow_assistant_turns=allow_assistant_turns, split=seed_split)
     if eff_count > len(seeds):
         print(
             f"[fitq self-calib] WARNING: requested count {eff_count} exceeds available prompts ({len(seeds)}); "
@@ -1762,6 +1809,43 @@ def run_self_calib(
             f"api_errors: {rejections.get('api_error', 0)})"
         )
 
+    if eval_out_path is not None and wrote_output:
+        eval_summary = run_self_calib(
+            base_url=base_url,
+            model=model,
+            out_path=eval_out_path,
+            prompts_path=prompts_path,
+            count=int(eval_count),
+            preset=None,
+            concurrency=concurrency,
+            temperature=temperature,
+            top_p=top_p,
+            top_k=top_k,
+            presence_penalty=presence_penalty,
+            max_tokens=max_tokens,
+            max_think_chars=max_think_chars,
+            min_answer_tokens=min_answer_tokens,
+            turns=turns,
+            min_doc_tokens=min_doc_tokens,
+            api_key=api_key,
+            thinking_mix=thinking_mix,
+            no_thinking_toggle=no_thinking_toggle,
+            no_reasoning_effort=no_reasoning_effort,
+            preserve_thinking=preserve_thinking,
+            effort_map=effort_map,
+            external_anchor=0.0,
+            resume=resume,
+            allow_partial=allow_partial,
+            seed=seed,
+            timeout=timeout,
+            retries=retries,
+            report_json=None,
+            allow_assistant_turns=allow_assistant_turns,
+            seed_split="eval",
+            eval_out_path=None,
+        )
+        summary["eval_summary"] = eval_summary
+
     if report_json is not None:
         atomic_write_json(report_json, summary, indent=2, sort_keys=True, trailing_newline=True)
 
@@ -1813,6 +1897,14 @@ def format_summary(summary: dict[str, Any]) -> str:
         lines.append(f"  WARNING: {w}")
     if summary.get("wrote_output"):
         lines.append(f"  Ready for conversion: fitq convert MODEL OUT --bpw 3.5 --calib {summary['out']}")
+    ev = summary.get("eval_summary")
+    if isinstance(ev, dict):
+        lines.append(
+            f"  Held-out on-policy eval: out={ev['out']} accepted={ev['accepted']} "
+            f"natural_eos={ev['natural_eos_rate'] * 100.0:.2f}%"
+        )
+        if ev.get("wrote_output"):
+            lines.append(f"  Ready for evaluation: fitq eval MODEL QUANT_OUT --text {ev['out']}")
     return "\n".join(lines)
 
 
@@ -1838,9 +1930,20 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument("--model", required=True, help="Unquantized original model ID served by the endpoint")
     p.add_argument("--out", required=True, help="Output .jsonl.gz (or .jsonl) calibration file path")
     p.add_argument(
+        "--eval-out",
+        default=None,
+        help="Optional output .jsonl.gz path for a disjoint held-out on-policy evaluation split (0 external anchors)",
+    )
+    p.add_argument(
+        "--eval-count",
+        type=int,
+        default=DEFAULT_EVAL_COUNT,
+        help=f"Number of held-out on-policy eval prompts when --eval-out is set (default: {DEFAULT_EVAL_COUNT})",
+    )
+    p.add_argument(
         "--prompts",
         default=None,
-        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint 7-domain seed bank)",
+        help="Optional custom prompt .jsonl/.jsonl.gz (default: bundled leak-disjoint v5 seed bank)",
     )
     p.add_argument(
         "--preset",
@@ -1859,7 +1962,7 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help=(
-            f"Explicit number of on-policy prompts to generate across the 7 domains "
+            f"Explicit number of on-policy prompts to generate across the v5 domains "
             f"(cannot be combined with --preset; default: --preset {DEFAULT_PRESET} = {DEFAULT_COUNT})"
         ),
     )
@@ -1930,6 +2033,7 @@ def main(argv: list[str] | None = None) -> int:
             no_reasoning_effort=args.no_reasoning_effort, preserve_thinking=args.preserve_thinking,
             external_anchor=args.external_anchor, resume=args.resume, allow_partial=args.allow_partial,
             seed=args.seed, timeout=args.timeout, retries=args.retries, report_json=args.report_json,
+            eval_out_path=args.eval_out, eval_count=args.eval_count,
         )
     except SelfCalibError as exc:
         print(f"[fitq self-calib] ERROR: {exc}", file=sys.stderr)
@@ -1946,6 +2050,18 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 2
+    ev = summary.get("eval_summary")
+    if isinstance(ev, dict):
+        if ev["accepted"] == 0:
+            print("[fitq self-calib] ERROR: 0 accepted replies in --eval-out split.", file=sys.stderr)
+            return 2
+        if not ev["eos_gate_passed"] and not args.allow_partial:
+            print(
+                "[fitq self-calib] ERROR: --eval-out natural-EOS rate fell below 95%; raise --max-tokens "
+                "and re-run with --resume, or pass --allow-partial.",
+                file=sys.stderr,
+            )
+            return 2
     return 0
 
 

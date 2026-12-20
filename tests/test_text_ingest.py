@@ -793,7 +793,7 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
     seed_recs = _load(seeds_path)
     assert len(eval_recs) == 288
     assert len(calib_recs) == 3211
-    assert len(seed_recs) == 2091
+    assert len(seed_recs) == 2340
 
     # 1. Clean bundled corpora MUST PASS
     _assert_clean(eval_recs, calib_recs, seed_recs)

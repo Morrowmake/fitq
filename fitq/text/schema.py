@@ -117,13 +117,81 @@ CANONICAL_V5_CORE_DOMAINS: tuple[str, ...] = (
     "raw_anchor",
 )
 
+CANONICAL_V5_CHAT_DOMAINS: tuple[str, ...] = (
+    "agentic",
+    "code",
+    "chat",
+    "stem",
+    "structured",
+    "multilingual",
+)
+
 CANONICAL_V5_DOMAINS: tuple[str, ...] = (
     *CANONICAL_V5_CORE_DOMAINS,
     "multilingual",
 )
 
+CANONICAL_V5_SEED_SUB_DOMAINS: dict[str, tuple[str, ...]] = {
+    "agentic": (
+        "agentic_swe",
+        "long_agentic_swe",
+        "tools_multistep",
+        "tools_nocall",
+        "tools_parallel",
+        "tools_single",
+    ),
+    "code": (
+        "code_debug_recovery",
+        "code_edit",
+        "code_gen",
+        "code_patch",
+        "long_code_trees",
+    ),
+    "chat": (
+        "chat_general",
+        "constraints",
+        "creative_prose",
+        "ethical_reasoning",
+        "factual_knowledge",
+        "factual_qa",
+        "grounded_qa",
+        "long_qa_synthesis",
+        "technical_discussion",
+    ),
+    "multilingual": (
+        "multilingual_ar",
+        "multilingual_chat",
+        "multilingual_hi",
+        "multilingual_ko",
+        "multilingual_ru",
+        "multilingual_table_analysis",
+        "multilingual_vi",
+        "multilingual_zh_hans",
+        "multilingual_zh_hant",
+    ),
+    "stem": (
+        "long_papers_qa",
+        "stem_formal",
+        "stem_science",
+        "stem_worked_solution",
+    ),
+    "structured": (
+        "extraction_conversion",
+        "extraction_logs",
+        "html_tables",
+        "json_schema",
+        "sql_debug_recovery",
+        "sql_tables",
+        "yaml_config",
+    ),
+}
+
 DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V5_CORE_DOMAINS)) for d in CANONICAL_V5_CORE_DOMAINS
+}
+
+DEFAULT_V5_CHAT_DOMAIN_WEIGHTS: dict[str, float] = {
+    d: 1.0 / float(len(CANONICAL_V5_CHAT_DOMAINS)) for d in CANONICAL_V5_CHAT_DOMAINS
 }
 
 DEFAULT_V5_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
@@ -152,6 +220,7 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
     v5_keys = set(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
     v5_plus_long = v5_keys | {"long_context"}
     v5_core_keys = set(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
+    v5_chat_keys = set(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
     v4_keys = set(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
     v3_keys = set(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     if exact:
@@ -161,6 +230,8 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
             return dict(DEFAULT_V5_CALIB_DOMAIN_WEIGHTS)
         if cats == v5_core_keys:
             return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
+        if cats == v5_chat_keys:
+            return dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
         if cats == v4_keys:
             return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
         if cats == v3_keys:
@@ -174,6 +245,8 @@ def default_calib_domain_weights_for(categories: Any, *, exact: bool = False) ->
         return dict(DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS)
     if v4_keys.issubset(cats):
         return dict(DEFAULT_V4_CALIB_DOMAIN_WEIGHTS)
+    if v5_chat_keys.issubset(cats):
+        return dict(DEFAULT_V5_CHAT_DOMAIN_WEIGHTS)
     if v3_keys.issubset(cats):
         return dict(DEFAULT_V3_CALIB_DOMAIN_WEIGHTS)
     return None
