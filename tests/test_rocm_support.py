@@ -58,7 +58,7 @@ def test_build_cuda_path_unchanged_when_not_hip(monkeypatch):
     assert cuda_build.is_hip() is False
     assert cuda_build.arch_suffix((8, 0)) == ""
     assert cuda_build.arch_suffix((9, 0)) == "sm90"
-    assert cuda_build.arch_kernels((12, 0)) == ["fitq2_sm12x"]
+    assert cuda_build.arch_kernels((12, 0)) == []
     assert cuda_build.arch_kernels((8, 0)) == []
 
     _host, dev = cuda_build.flags("fitq2_v4_fused", (9, 0), [("/tmp/x", "/home")])
@@ -143,7 +143,7 @@ def test_build_rocm_builds_all_fitq2_hip_clean_kernels(monkeypatch):
     expected = ["fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"]
     rk = cuda_build.runtime_kernels()
     assert rk == expected
-    assert cuda_build.CUDA_ONLY_KERNELS == frozenset({"fitq2_sm12x"})
+    assert cuda_build.CUDA_ONLY_KERNELS == frozenset({"fitq2_fast_cuda"})
 
     built: list[str] = []
     monkeypatch.setattr(cuda_build, "load", lambda n, _arch=None: built.append(n))
@@ -154,7 +154,7 @@ def test_build_rocm_builds_all_fitq2_hip_clean_kernels(monkeypatch):
 def test_build_cuda_keeps_all_kernels_when_not_hip(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
     rk = cuda_build.runtime_kernels()
-    assert set(rk) == {"fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"}
+    assert set(rk) == {"fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused", "fitq2_fast_cuda"}
     assert set(rk) == set(cuda_build.KERNELS)
 
 

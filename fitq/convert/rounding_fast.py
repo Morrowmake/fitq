@@ -191,13 +191,13 @@ def ldlq_plain_triton(
         q._u8 = u8_dst
 
     from fitq.convert.quantizers import Plain8Quantizer
-    from fitq.convert.runtime.build import sm12x_encoder
+    from fitq.convert.runtime.build import cuda_fast_ops
 
     # Preserve the per-matrix factorization above and the row-invariant updates below.
     ext = None
     if (type(q) is Plain8Quantizer and q.fp32_scales and (z_val, minq, maxq) == (128, 1, 255)
             and q.s.is_contiguous() and W_work.is_contiguous() and U.dtype == torch.float32 and u8_dst.is_contiguous()):
-        ext = sm12x_encoder(dev)
+        ext = cuda_fast_ops(dev)
     W1_buf = torch.empty((n_out, B), dtype=torch.float32, device=dev)
     E1_buf = torch.empty((n_out, B), dtype=torch.float32, device=dev) if B < n_in else None
     status = torch.zeros(1, dtype=torch.int32, device=dev)

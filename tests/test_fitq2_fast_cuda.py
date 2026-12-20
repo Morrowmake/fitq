@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""FITQ 2.0 SM120/121 dispatch and bitwise parity with existing encoders."""
+"""FITQ 2.0 NVIDIA CUDA sm_80+ fast-path dispatch and bitwise parity with reference encoders."""
 from contextlib import nullcontext
 from unittest.mock import Mock
 
@@ -10,27 +10,27 @@ from fitq.convert.runtime import build
 from fitq.format.codes import CODES_20, CodeChoice
 
 
-@pytest.mark.parametrize("arch", [(8, 0), (9, 0), (12, 0), (12, 1), (12, 2)])
-def test_only_sm120_and_sm121_load(monkeypatch, arch):
+@pytest.mark.parametrize("arch", [(7, 5), (8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)])
+def test_cuda_fast_ops_dispatch_sm80_plus(monkeypatch, arch):
     device = torch.device("cuda:1")
     monkeypatch.setattr(build, "is_hip", lambda: False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda dev: arch if dev == device else (8, 0))
     monkeypatch.setattr(torch.cuda, "device", lambda dev: nullcontext())
     monkeypatch.setattr(build, "load", lambda name: name)
-    expected = "fitq2_sm12x" if arch in ((12, 0), (12, 1)) else None
-    assert build.sm12x_encoder(device) == expected
-    assert build.sm12x_encoder(torch.device("cpu")) is None
+    expected = "fitq2_fast_cuda" if arch[0] >= 8 else None
+    assert build.cuda_fast_ops(device) == expected
+    assert build.cuda_fast_ops(torch.device("cpu")) is None
     monkeypatch.setattr(build, "is_hip", lambda: True)
-    assert build.sm12x_encoder(device) is None
+    assert build.cuda_fast_ops(device) is None
 
 
-requires_sm12x = pytest.mark.skipif(
-    not torch.cuda.is_available() or build.is_hip() or torch.cuda.get_device_capability() not in ((12, 0), (12, 1)),
-    reason="SM120 or SM121 required",
+requires_nvidia_sm80 = pytest.mark.skipif(
+    not torch.cuda.is_available() or build.is_hip() or not build.is_supported_arch(torch.cuda.get_device_capability()),
+    reason="NVIDIA CUDA sm_80+ required",
 )
 
 
-@requires_sm12x
+@requires_nvidia_sm80
 @pytest.mark.parametrize("name", CODES_20)
 def test_decode_matches_qbytes(monkeypatch, name):
     code = CodeChoice(name, effort="keep256", snapshot="2.0-dev").pm
@@ -38,7 +38,7 @@ def test_decode_matches_qbytes(monkeypatch, name):
         pytest.skip("V=4 only")
     torch.manual_seed(42)
     states = code.encode(torch.randn(6, 64, 4, device="cuda"), tailbite=True)
-    ext = build.load("fitq2_sm12x")
+    ext = build.load("fitq2_fast_cuda")
     decode = Mock(wraps=ext.decode_v4)
     monkeypatch.setattr(ext, "decode_v4", decode)
     for phase in range(4):
@@ -48,7 +48,7 @@ def test_decode_matches_qbytes(monkeypatch, name):
         assert decode.call_count == phase + 1
 
 
-@requires_sm12x
+@requires_nvidia_sm80
 @pytest.mark.parametrize(("lazy", "n"), [(1, 17), (33, 99), (128, 256)])
 def test_plain8_matches_triton(monkeypatch, lazy, n):
     from fitq.convert.quantizers import Plain8Quantizer
@@ -61,15 +61,15 @@ def test_plain8_matches_triton(monkeypatch, lazy, n):
     q = Plain8Quantizer(fp32_scales=True)
     if not can_use_plain_triton(W, q, lazy):
         pytest.skip("Triton unavailable")
-    ext = build.load("fitq2_sm12x")
+    ext = build.load("fitq2_fast_cuda")
     block = Mock(wraps=ext.plain8_block)
     refit = Mock(wraps=ext.plain8_refit)
     monkeypatch.setattr(ext, "plain8_block", block)
     monkeypatch.setattr(ext, "plain8_refit", refit)
     actual = ldlq_plain_triton(W, H, q, 0.01, lazy, "plain8")
-    assert block.call_count == n // lazy
+    assert block.call_count == (n + lazy - 1) // lazy
     refit.assert_called_once()
-    monkeypatch.setattr(build, "sm12x_encoder", lambda device: None)
+    monkeypatch.setattr(build, "cuda_fast_ops", lambda device: None)
     baseline = Plain8Quantizer(fp32_scales=True)
     expected = ldlq_plain_triton(W, H, baseline, 0.01, lazy, "plain8")
     assert torch.equal(q._u8, baseline._u8)
@@ -100,14 +100,14 @@ def test_plain8_uncertain_reduction_replays_full_reference(monkeypatch):
             calls.append(qH.shape)
             return torch.full_like(scales, float("nan")), torch.tensor([1])
 
-    monkeypatch.setattr(build, "sm12x_encoder", lambda device: Uncertain)
+    monkeypatch.setattr(build, "cuda_fast_ops", lambda device: Uncertain)
     actual = q.refit_row_scales(W, H, Q)
     assert calls == [W.shape]
     assert torch.equal(q.s.view(torch.int32), expected_scales.view(torch.int32))
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
 
 
-@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_sm12x)])
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=requires_nvidia_sm80)])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 def test_plain8_autocast_refit_uses_reference(monkeypatch, device, dtype):
     from fitq.convert.dense_row_shard import mm_row_invariant
@@ -125,12 +125,12 @@ def test_plain8_autocast_refit_uses_reference(monkeypatch, device, dtype):
     with torch.autocast(device, dtype=dtype):
         qH = mm_row_invariant(q._u8.float() - q.z, (H + H.T).mul_(0.5))
         assert qH.dtype == dtype and qH.is_contiguous()
-        monkeypatch.setattr(build, "sm12x_encoder", lambda device: None)
+        monkeypatch.setattr(build, "cuda_fast_ops", lambda device: None)
         expected = q.refit_row_scales(W, H, Q)
         expected_scales = q.s
         q.s = old
         load = Mock(side_effect=AssertionError("autocast qH cannot enter the FP32 refit kernel"))
-        monkeypatch.setattr(build, "sm12x_encoder", load)
+        monkeypatch.setattr(build, "cuda_fast_ops", load)
         actual = q.refit_row_scales(W, H, Q)
         load.assert_not_called()
     assert torch.equal(q.s.view(torch.int32), expected_scales.view(torch.int32))

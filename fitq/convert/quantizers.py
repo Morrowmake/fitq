@@ -132,9 +132,9 @@ class Plain8Quantizer(Quantizer):
                 and Wf.is_contiguous() and Wf.size(1) and qH.dtype == torch.float32 and qH.is_contiguous()
                 and self._u8.device == W.device and self._u8.is_contiguous()
                 and self.s.device == W.device and self.s.is_contiguous()):
-            from fitq.convert.runtime.build import sm12x_encoder
+            from fitq.convert.runtime.build import cuda_fast_ops
 
-            ext = sm12x_encoder(W.device)
+            ext = cuda_fast_ops(W.device)
             if ext is not None:
                 scales, ambiguous = ext.plain8_refit(qH, Wf, self._u8, self.s)
                 if not ambiguous.item():

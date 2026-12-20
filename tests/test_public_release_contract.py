@@ -34,8 +34,9 @@ def test_public_scope_excludes_bench_preflight_and_pmprune():
         "fitq2_v16_fused",
         "fitq2_v8_fused",
         "fitq2_v4_fused",
+        "fitq2_fast_cuda",
     }
-    assert set(ARCH_KERNELS.keys()) == {"fitq2_sm12x"}
+    assert ARCH_KERNELS == {}
 
 
 def test_cli_help_and_version():
