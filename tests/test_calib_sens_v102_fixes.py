@@ -263,7 +263,7 @@ def test_bundled_corpora_canonical_category_sub_domain_consistency():
     assert man["self_calib_seeds"]["records_by_split"] == {"self_calib_v5": 2100, "self_eval_v5": 240}
     assert man["self_calib_seeds"]["records_by_sub_domain"]["code_debug_recovery"] == 88
     assert man["self_calib_seeds"]["records_by_sub_domain"]["sql_debug_recovery"] == 60
-    assert man["self_calib_seeds"]["records_by_sub_domain"]["yaml_config"] == 60
+    assert man["self_calib_seeds"]["records_by_sub_domain"]["yaml_config"] == 66
     assert "ODC-BY-1.0" not in man["self_calib_seeds"]["licenses"]
 
 

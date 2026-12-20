@@ -138,7 +138,7 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
         assert "assistant" not in roles, f"seed {s['id']} contains off-policy assistant turn"
         assert all(r in ("system", "user") for r in roles), f"seed {s['id']} has unexpected roles {roles}"
         assert roles[-1] == "user", f"seed {s['id']} ends on non-user turn {roles[-1]!r}"
-    assert sum(1 for s in all_seeds if s.get("sub_domain") == "tools_multistep") == 89
+    assert sum(1 for s in all_seeds if s.get("sub_domain") == "tools_multistep") == 87
     assert sum(1 for s in all_seeds if s.get("sub_domain") == "code_debug_recovery") == 88
 
     from fitq.text.schema import CANONICAL_V5_CHAT_DOMAINS
@@ -163,6 +163,15 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     multi_langs = Counter(s.get("sub_lang") for s in all_seeds if s["category"] == "multilingual")
     assert set(multi_langs.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt", "vi"}
     assert all(v >= 14 for v in multi_langs.values()), f"sparse multilingual counts: {multi_langs}"
+
+    # Zero cloned "(Scenario #...)" prompts and zero unfilled template placeholders across all 2,340 seeds
+    import re
+    clone_re = re.compile(r"\(Scenario\s*#\d+", re.I)
+    ph_re = re.compile(r"\[(?:city_name|forbidden_words|address|venue|budget|partners|destination|customer name)\]", re.I)
+    for s in all_seeds:
+        flat_s = _flatten_text(s)
+        assert clone_re.search(flat_s) is None, f"cloned scenario suffix in {s['id']}"
+        assert ph_re.search(flat_s) is None, f"unfilled placeholder in {s['id']}"
 
     # Every agentic prompt carries genuine OpenAI function schemas (>=1 tool) and zero legacy <tools> XML
     agentic_seeds = [s for s in all_seeds if s["category"] == "agentic"]
@@ -494,7 +503,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
 
         # Verify server received native tools= on tool prompts and thinking kwargs on all prompts
         reqs_with_tools = [r for r in srv.requests if r.get("tools")]
-        assert len(reqs_with_tools) == 4  # 20% of 20 = 4
+        assert len(reqs_with_tools) >= 4  # 4 agentic (+ any multilingual tool-calling seeds)
         ctk_flags = [r["chat_template_kwargs"]["enable_thinking"] for r in srv.requests]
         assert any(ctk_flags) and not all(ctk_flags)
         efforts = {r.get("reasoning_effort") for r in srv.requests if r["chat_template_kwargs"]["enable_thinking"]}
