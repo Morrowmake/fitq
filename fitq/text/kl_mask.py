@@ -1360,6 +1360,8 @@ def find_assistant_token_spans(
     enable_thinking: bool | None = None,
     tools: list[dict[str, Any]] | None = None,
     min_turn_index: int = 0,
+    reasoning_effort: str | None = None,
+    preserve_thinking: bool | None = None,
 ) -> list[tuple[int, int]]:
     """Locate ``[tok_start, tok_end)`` token spans of assistant turns inside ``full_ids``."""
     from fitq.text.ingest import (
@@ -1398,8 +1400,18 @@ def find_assistant_token_spans(
 
         anchor = rc if rc_s else (content if content_s else tc_anchor)
         anchor_s = rc_s if rc_s else (content_s if content_s else tc_anchor)
-        before_str = _render_chat_messages(norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools) if i > 0 else ""
-        after_str = _render_chat_messages(norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools)
+        before_str = (
+            _render_chat_messages(
+                norm_msgs[:i], tok, enable_thinking=want_thinking, tools=tools,
+                reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+            )
+            if i > 0
+            else ""
+        )
+        after_str = _render_chat_messages(
+            norm_msgs[: i + 1], tok, enable_thinking=want_thinking, tools=tools,
+            reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
+        )
 
         c_start: int | None = None
         c_end: int | None = None
@@ -1407,7 +1419,8 @@ def find_assistant_token_spans(
             c_end = len(after_str)
             gen_str = (
                 _apply_chat_template_safe(
-                    tok, norm_msgs[:i], add_generation_prompt=True, enable_thinking=want_thinking, tools=tools
+                    tok, norm_msgs[:i], add_generation_prompt=True, enable_thinking=want_thinking, tools=tools,
+                    reasoning_effort=reasoning_effort, preserve_thinking=preserve_thinking,
                 )
                 if i > 0
                 else None

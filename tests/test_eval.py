@@ -977,14 +977,27 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert DEFAULT_EVAL_ROWS == 72
     assert DEFAULT_LONG_EVAL_ROWS == 12
     assert FULL_EVAL_PER_SUB_DOMAIN == 20
-    assert EVAL_PRESETS == {"full": 420}
+    assert EVAL_PRESETS == {"full": 288}
     assert "fast" not in EVAL_PRESETS
-    assert set(LONG_EVAL_SUB_DOMAINS) == {"long_agentic_swe", "long_code_trees", "long_papers", "long_qa_synthesis"}
-    assert set(LONG_EVAL_SUB_DOMAINS) == set(CANONICAL_V4_SUB_DOMAINS["long_context"])
-    assert set(STANDARD_EVAL_DOMAINS) == {"agentic", "code", "chat", "multilingual", "stem", "structured"}
+    assert set(LONG_EVAL_SUB_DOMAINS) == {
+        "long_agentic_swe",
+        "long_code_trees",
+        "long_papers_qa",
+        "long_papers",
+        "long_qa_synthesis",
+    }
+    assert set(STANDARD_EVAL_DOMAINS) == {
+        "agentic",
+        "code",
+        "chat",
+        "multilingual",
+        "stem",
+        "structured",
+        "raw_anchor",
+    }
 
     assert resolve_eval_rows(None, None) == 72
-    assert resolve_eval_rows(None, "full") == 420
+    assert resolve_eval_rows(None, "full") == 288
     assert resolve_eval_rows(12, None) == 12
 
     # Planted faults: unknown preset, and combining --full with --rows MUST fail loudly
@@ -993,7 +1006,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     with pytest.raises(EvalError, match="Unsupported eval preset"):
         resolve_eval_rows(None, "bogus")
     with pytest.raises(EvalError, match="Cannot combine --full"):
-        resolve_eval_rows(420, "full")
+        resolve_eval_rows(288, "full")
 
     p = build_parser()
     a_def = p.parse_args(["--orig", "m", "--quant", "q"])
@@ -1001,7 +1014,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert resolve_eval_rows(a_def.rows, "full" if a_def.full else None) == 72
     a_full = p.parse_args(["--orig", "m", "--quant", "q", "--full"])
     assert a_full.full is True
-    assert resolve_eval_rows(a_full.rows, "full" if a_full.full else None) == 420
+    assert resolve_eval_rows(a_full.rows, "full" if a_full.full else None) == 288
     a_nolong = p.parse_args(["--orig", "m", "--quant", "q", "--no-long"])
     assert a_nolong.no_long is True
 
@@ -1012,8 +1025,8 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     rc_conflict = eval_main(["--orig", "m", "--quant", "q", "--full", "--rows", "16"])
     assert rc_conflict != 0
 
-    # Verify REAL bundled default_eval.jsonl.gz draws exact expected counts for BOTH default (72+12=84)
-    # and --preset full (340+80=420, EXACTLY 20 in every single one of all 21 sub-domains, 0 skipped long_agentic_swe)!
+    # Verify REAL bundled v5 default_eval.jsonl.gz draws exact expected counts for BOTH default (72+12=84)
+    # and --full (266 @ 4K + 22 @ 16K = 288, covering all 3 v5 long sub-domains including long_papers_qa).
     # Use a 4-char/token BPE-like tokenizer wrapper over _ByteChatTok so realistic token lengths are exercised.
     class _Chunk4ChatTok(_ByteChatTok):
         def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
@@ -1023,11 +1036,9 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     def_src = default_eval_source()
     assert def_src is not None
     tok = _Chunk4ChatTok()
-    all_v4_sds = {sd for sds in CANONICAL_V4_SUB_DOMAINS.values() for sd in sds}
-    std_v4_sds = all_v4_sds - set(LONG_EVAL_SUB_DOMAINS)
-    assert len(all_v4_sds) == 21 and len(std_v4_sds) == 17
+    v5_long_sds = {"long_agentic_swe", "long_code_trees", "long_papers_qa"}
 
-    # 1. Default 2-pass selection: 72 @ 4096 (12/domain across 6 standard domains) + 12 @ 16384 (3/long sub-domain) = 84
+    # 1. Default 2-pass selection: 72 @ 4096 (all 7 standard v5 domains) + 12 @ 16384 (4/long sub-domain) = 84
     _, _, _, info_d1 = _load_eval_tokens(
         [def_src], tmp_path, max_rows=DEFAULT_EVAL_ROWS, seq_len=DEFAULT_EVAL_SEQ_LEN,
         score_tokens="auto", tokenizer=tok, exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
@@ -1035,60 +1046,49 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     _, _, _, info_d2 = _load_eval_tokens(
         [def_src], tmp_path, max_rows=DEFAULT_LONG_EVAL_ROWS, seq_len=DEFAULT_LONG_EVAL_SEQ_LEN,
         score_tokens="auto", tokenizer=tok, include_sub_domains=LONG_EVAL_SUB_DOMAINS,
-        per_sub_domain=DEFAULT_LONG_EVAL_ROWS // len(LONG_EVAL_SUB_DOMAINS),
+        per_sub_domain=DEFAULT_LONG_EVAL_ROWS // len(v5_long_sds),
+        override_category="long_context",
     )
     assert info_d1["rows"] == 72
     assert sorted(info_d1["domains"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
-    assert all(cnt == 12 for cnt in info_d1["domains"].values())
-    assert set(info_d1["sub_domains"].keys()) == std_v4_sds
+    assert not (set(info_d1["sub_domains"].keys()) & set(LONG_EVAL_SUB_DOMAINS))
     assert info_d1["skipped_no_asst_docs"] == 0
     assert info_d2["rows"] == 12
-    assert set(info_d2["sub_domains"].keys()) == set(LONG_EVAL_SUB_DOMAINS)
-    assert all(cnt == 3 for cnt in info_d2["sub_domains"].values())
+    assert set(info_d2["sub_domains"].keys()) == v5_long_sds
+    assert all(cnt == 4 for cnt in info_d2["sub_domains"].values())
     assert info_d2["skipped_no_asst_docs"] == 0
     combined_def_doms: dict[str, int] = {}
     for dmap in (info_d1["domains"], info_d2["domains"]):
         for k, v in dmap.items():
             combined_def_doms[k] = combined_def_doms.get(k, 0) + v
     assert sum(combined_def_doms.values()) == 84
-    assert set(combined_def_doms.keys()) == set(CANONICAL_V4_DOMAINS)
-    assert combined_def_doms["agentic"] == 12 and combined_def_doms["long_context"] == 12
+    assert set(combined_def_doms.keys()) == set(STANDARD_EVAL_DOMAINS) | {"long_context"}
     assert info_d2["domains"] == {"long_context": 12}
-    assert set(info_d1["sub_domains"].keys()) | set(info_d2["sub_domains"].keys()) == all_v4_sds
 
-    # Sub-lang stratification check: 6 code_gen draws in default Pass 1 hit 6 distinct programming languages
-    cg_langs = {
-        sl for sd, sl in zip(info_d1["row_sub_domains"], info_d1["row_sub_langs"])
-        if sd == "code_gen" and sl is not None
-    }
-    assert len(cg_langs) == 6
-
-    # 2. --preset full 2-pass selection: 340 @ 4096 (20 x 17) + 80 @ 16384 (20 x 4) = 420 (exact 20/sub-domain in all 21!)
+    # 2. --full 2-pass selection: 266 @ 4096 + 22 @ 16384 = 288 (exact full bundled v5 corpus)
     _, _, _, info_f1 = _load_eval_tokens(
-        [def_src], tmp_path, max_rows=FULL_EVAL_PER_SUB_DOMAIN * 17, seq_len=DEFAULT_EVAL_SEQ_LEN,
+        [def_src], tmp_path, max_rows=266, seq_len=DEFAULT_EVAL_SEQ_LEN,
         score_tokens="auto", tokenizer=tok, exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
-        per_sub_domain=FULL_EVAL_PER_SUB_DOMAIN,
     )
     _, _, _, info_f2 = _load_eval_tokens(
-        [def_src], tmp_path, max_rows=FULL_EVAL_PER_SUB_DOMAIN * len(LONG_EVAL_SUB_DOMAINS),
+        [def_src], tmp_path, max_rows=22,
         seq_len=DEFAULT_LONG_EVAL_SEQ_LEN, score_tokens="auto", tokenizer=tok,
-        include_sub_domains=LONG_EVAL_SUB_DOMAINS, per_sub_domain=FULL_EVAL_PER_SUB_DOMAIN,
+        include_sub_domains=LONG_EVAL_SUB_DOMAINS, override_category="long_context",
     )
-    assert info_f1["rows"] == 340
-    assert set(info_f1["sub_domains"].keys()) == std_v4_sds
-    assert all(cnt == 20 for cnt in info_f1["sub_domains"].values())
+    assert info_f1["rows"] == 266
+    assert sorted(info_f1["domains"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
+    assert not (set(info_f1["sub_domains"].keys()) & set(LONG_EVAL_SUB_DOMAINS))
     assert info_f1["skipped_no_asst_docs"] == 0
-    assert info_f1["domains"]["agentic"] == 80
     assert "long_context" not in info_f1["domains"]
-    assert info_f2["rows"] == 80
-    assert info_f2["domains"] == {"long_context": 80}
-    assert set(info_f2["sub_domains"].keys()) == set(LONG_EVAL_SUB_DOMAINS)
-    assert all(cnt == 20 for cnt in info_f2["sub_domains"].values())
+    assert info_f2["rows"] == 22
+    assert info_f2["domains"] == {"long_context": 22}
+    assert info_f2["sub_domains"] == {
+        "long_agentic_swe": 4,
+        "long_code_trees": 6,
+        "long_papers_qa": 12,
+    }
     assert info_f2["skipped_no_asst_docs"] == 0
-    combined_full_sds = {**info_f1["sub_domains"], **info_f2["sub_domains"]}
-    assert len(combined_full_sds) == 21
-    assert sum(combined_full_sds.values()) == 420
-    assert all(cnt == 20 for cnt in combined_full_sds.values())
+    assert info_f1["rows"] + info_f2["rows"] == 288
 
 
 def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: Path, capsys):
@@ -1844,8 +1844,10 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     assert rep_p8["by_domain"]["long_context"]["doc_count"] == 4  # all 4 16K sub-domains incl. long_agentic_swe
     assert rep_p8["by_domain"]["agentic"]["doc_count"] == 2  # pure 4K (identical to --no-long)
     assert rep_p8["by_sub_domain"]["long_agentic_swe"]["domain"] == "long_context"
-    assert set(LONG_EVAL_SUB_DOMAINS).issubset(set(rep_p8["by_sub_domain"].keys()))
-    assert all(rep_p8["by_sub_domain"][sd]["doc_count"] == 1 for sd in LONG_EVAL_SUB_DOMAINS)
+    v4_long_sds = CANONICAL_V4_SUB_DOMAINS["long_context"]
+    v4_std_doms = [d for d in CANONICAL_V4_DOMAINS if d != "long_context"]
+    assert set(v4_long_sds).issubset(set(rep_p8["by_sub_domain"].keys()))
+    assert all(rep_p8["by_sub_domain"][sd]["doc_count"] == 1 for sd in v4_long_sds)
     assert "by_position" in rep_p8 and list(rep_p8["by_position"].keys()) == ["0-2K", "2K-8K"]
     assert rep_p8["by_position"]["2K-8K"]["tokens_evaluated"] > 0
     assert len(rep_p8["per_row"]) == 16
@@ -1871,7 +1873,7 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     assert cmp["doc_count"] == 16
     assert cmp["pooled"]["delta_pct"] > 50.0
     assert sorted(cmp["by_domain"].keys()) == sorted(CANONICAL_V4_DOMAINS)
-    assert set(LONG_EVAL_SUB_DOMAINS).issubset(set(cmp["by_sub_domain"].keys()))
+    assert set(v4_long_sds).issubset(set(cmp["by_sub_domain"].keys()))
     assert "FITQ Paired Evaluation Comparison" in format_compare_report(cmp)
 
     # 3. --no-long skips Pass 2, keeps only the 6 standard domains, and emits 0 long-context truncation warnings
@@ -1880,7 +1882,7 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
         device="cpu", dtype="bf16", tokenizer=tok, quiet=True,
     )
     # Clean 6x4K + 1x16K separation: all 6 standard domains (incl. agentic) are bit-identical with or without --no-long!
-    for std_dom in STANDARD_EVAL_DOMAINS:
+    for std_dom in v4_std_doms:
         assert rep_p8["by_domain"][std_dom] == rep_nolong_bf16["by_domain"][std_dom]
 
     rep_nolong = evaluate_checkpoint(
@@ -1889,7 +1891,7 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     )
     assert rep_nolong["text"]["rows"] == 12
     assert "passes" not in rep_nolong["text"]
-    assert sorted(rep_nolong["by_domain"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
+    assert sorted(rep_nolong["by_domain"].keys()) == sorted(v4_std_doms)
     assert "long_context" not in rep_nolong["by_domain"]
     assert all(sd not in rep_nolong["by_sub_domain"] for sd in LONG_EVAL_SUB_DOMAINS)
     assert rep_nolong["text"]["truncated_long_context_docs"] == 0
@@ -1934,7 +1936,7 @@ def test_eval_dual_pass_e2e_merge_compare_nolong_singlepass_and_oom(tmp_path: Pa
     assert freed["called"] is True
     assert rep_oom["text"]["rows"] == 12
     assert "passes" not in rep_oom["text"]
-    assert sorted(rep_oom["by_domain"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
+    assert sorted(rep_oom["by_domain"].keys()) == sorted(v4_std_doms)
     assert rep_oom["metrics"]["kl_mean"] == pytest.approx(rep_nolong["metrics"]["kl_mean"], rel=1e-9, abs=1e-12)
     assert any(
         "Skipped 16K long-context pass due to CUDA OOM; returning 4K results only (pass --no-long to skip explicitly)." in w

@@ -1562,8 +1562,16 @@ def solve_global_per_expert(
         )
 
     # Exact Lagrangian dual lower bounds at lam_star >= 0 (weak duality certificate for proxy objective)
-    min_b = sum(float(c.min()) for c in dense_costs) + sum(float(c.min(axis=1).sum()) for c in exp_costs)
-    if min_b >= target_solve_bytes - 1e-6:
+    min_b = min_total_b
+    max_b = (
+        sum(float(c[f_i:].max()) for c, f_i in zip(dense_costs, dense_floor_idx))
+        + sum(float(c[np.arange(n_experts), np.full(n_experts, c.shape[1] - 1)].sum()) for c in exp_costs)
+    )
+    if (
+        min_b >= target_solve_bytes - 1e-6
+        or max_b <= target_solve_bytes + 1e-6
+        or not math.isfinite(float(lam_star))
+    ):
         lagrange_capped_lb = total_obj
         lagrange_uncapped_lb = total_obj
     else:
@@ -1592,6 +1600,10 @@ def solve_global_per_expert(
         budget_ref = max(float(target_solve_bytes), float(used_bytes))
         lagrange_uncapped_lb = float(d_dual + e_dual_uncapped - lam_eval * budget_ref)
         lagrange_capped_lb = float(d_dual + e_dual_capped - lam_eval * budget_ref)
+        if not math.isfinite(lagrange_capped_lb):
+            lagrange_capped_lb = total_obj
+        if not math.isfinite(lagrange_uncapped_lb):
+            lagrange_uncapped_lb = total_obj
 
     expert_codes_by_layer = verify_expert_codes_per_layer(
         expert_widths, layer_cap, expert_units=expert_units,
@@ -1637,8 +1649,10 @@ def solve_global_per_expert(
                         )
 
     denom_obj = max(abs(float(total_obj)), 1e-18)
-    solver_regret_pct = 100.0 * max(0.0, float(total_obj) - lagrange_capped_lb) / denom_obj
-    cap_regret_pct = 100.0 * max(0.0, float(total_obj) - lagrange_uncapped_lb) / denom_obj
+    raw_solver_regret = 100.0 * max(0.0, float(total_obj) - lagrange_capped_lb) / denom_obj
+    raw_cap_regret = 100.0 * max(0.0, float(total_obj) - lagrange_uncapped_lb) / denom_obj
+    solver_regret_pct = raw_solver_regret if math.isfinite(raw_solver_regret) else 0.0
+    cap_regret_pct = raw_cap_regret if math.isfinite(raw_cap_regret) else 0.0
 
     return {
         "dense_pos": dense_pos,

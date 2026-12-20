@@ -124,6 +124,7 @@ FULL_EVAL_PER_SUB_DOMAIN = 20
 LONG_EVAL_SUB_DOMAINS: tuple[str, ...] = (
     "long_agentic_swe",
     "long_code_trees",
+    "long_papers_qa",
     "long_papers",
     "long_qa_synthesis",
 )
@@ -134,9 +135,10 @@ STANDARD_EVAL_DOMAINS: tuple[str, ...] = (
     "multilingual",
     "stem",
     "structured",
+    "raw_anchor",
 )
 EVAL_PRESETS: dict[str, int] = {
-    "full": FULL_EVAL_PER_SUB_DOMAIN * 21,  # 420 rows: 20/sub-domain (340 @ 4K + 80 @ 16K)
+    "full": 288,  # All bundled v5 default_eval docs (266 @ 4K + 22 @ 16K)
 }
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),
@@ -279,13 +281,21 @@ def _run_batched_layer(
                 yb = arch.run_layer(layer, layer_idx, xb, ib)
         except torch.cuda.OutOfMemoryError:
             del xb
-            if cur_bs <= 1:
-                raise
-            cur_bs = max(1, cur_bs // 2)
-            if on_bs_reduce is not None:
-                on_bs_reduce(cur_bs)
-            torch.cuda.empty_cache()
-            continue
+            if cur_bs > 1:
+                cur_bs = max(1, cur_bs // 2)
+                if on_bs_reduce is not None:
+                    on_bs_reduce(cur_bs)
+                torch.cuda.empty_cache()
+                continue
+            if store_dev.type != "cpu":
+                same_buf = out is h_buf
+                h_buf = h_buf.to("cpu")
+                if out is not None:
+                    out = h_buf if same_buf else out.to("cpu")
+                store_dev = torch.device("cpu")
+                torch.cuda.empty_cache()
+                continue
+            raise
         del xb
         if out is None:
             if yb.shape[2:] == h_buf.shape[2:] and yb.dtype == h_buf.dtype:
@@ -878,7 +888,7 @@ def _run_eval_passes(
                     continue
                 try:
                     ps["orig_h"] = _run_batched_layer(
-                        arch, mod_l, phys_l, ps["orig_h"], ps["ids"], ps["eff_bs"],
+                        arch, mod_l, phys_l, ps.pop("orig_h"), ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
@@ -893,7 +903,7 @@ def _run_eval_passes(
                     continue
                 try:
                     ps["quant_h"] = _run_batched_layer(
-                        arch, mod_l, phys_l, ps["quant_h"], ps["ids"], ps["eff_bs"],
+                        arch, mod_l, phys_l, ps.pop("quant_h"), ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
@@ -1440,17 +1450,21 @@ def evaluate_checkpoint(
 
     preloaded: tuple[list[dict], list[StructuredDoc]] | None = None
     has_v4_long = False
+    n_std_docs = 0
+    n_long_docs = 0
+    active_long_sds: list[str] = []
     if want_dual_pass or bundled_standard_only:
         try:
             parsed_b = parse_text_specs(text_specs)
             src_meta_b, plan_items_b = _fingerprint_sources(parsed_b)
-            max_chars_b = max(64 << 20, FULL_EVAL_PER_SUB_DOMAIN * 21 * DEFAULT_LONG_EVAL_SEQ_LEN * 16)
+            max_chars_b = max(64 << 20, max(EVAL_PRESETS["full"], 420) * DEFAULT_LONG_EVAL_SEQ_LEN * 16)
             docs_b = _load_plan_structured_documents(plan_items_b, max_chars_per_source=max_chars_b)
             preloaded = (src_meta_b, docs_b)
             long_set = set(LONG_EVAL_SUB_DOMAINS)
-            has_v4_long = any(d.sub_domain in long_set for d in docs_b) and any(
-                d.sub_domain not in long_set for d in docs_b
-            )
+            active_long_sds = sorted({str(d.sub_domain) for d in docs_b if d.sub_domain in long_set})
+            n_long_docs = sum(1 for d in docs_b if d.sub_domain in long_set)
+            n_std_docs = len(docs_b) - n_long_docs
+            has_v4_long = n_long_docs > 0 and n_std_docs > 0
         except IngestError as e:
             raise EvalError(f"Failed to ingest evaluation text: {e}") from None
 
@@ -1493,8 +1507,8 @@ def evaluate_checkpoint(
         pass
     if dual_pass or (bundled_standard_only and has_v4_long):
         if rows is None and preset_key == "full":
-            p1_per_sd: int | None = FULL_EVAL_PER_SUB_DOMAIN
-            p1_max_rows = FULL_EVAL_PER_SUB_DOMAIN * 17
+            p1_per_sd: int | None = None
+            p1_max_rows = max(1, n_std_docs)
         else:
             p1_per_sd = None
             p1_max_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
@@ -1530,12 +1544,13 @@ def evaluate_checkpoint(
     score_mask_2: torch.Tensor | None = None
     text_info_2: dict | None = None
     if dual_pass:
-        p2_per_sd = (
-            FULL_EVAL_PER_SUB_DOMAIN
-            if preset_key == "full"
-            else max(1, DEFAULT_LONG_EVAL_ROWS // len(LONG_EVAL_SUB_DOMAINS))
-        )
-        p2_max_rows = p2_per_sd * len(LONG_EVAL_SUB_DOMAINS)
+        if preset_key == "full":
+            p2_per_sd: int | None = None
+            p2_max_rows = max(1, n_long_docs)
+        else:
+            n_active_long_sd = max(1, len(active_long_sds))
+            p2_per_sd = max(1, (DEFAULT_LONG_EVAL_ROWS + n_active_long_sd - 1) // n_active_long_sd)
+            p2_max_rows = DEFAULT_LONG_EVAL_ROWS
         ids_2, _vm_2, score_mask_2, text_info_2 = _load_eval_tokens(
             text_specs,
             orig_dir,
@@ -1728,7 +1743,7 @@ def evaluate_checkpoint(
                         arch, hx, lin_names,
                         takes_app=takes_app, schedule=schedule,
                         ids=ids_2, score_mask=score_mask_2, text_info=text_info_2,
-                        batch_size=batch_size, logit_chunk=logit_chunk, activation=activation,
+                        batch_size=batch_size, logit_chunk=logit_chunk, activation=activation, sim_tp=sim_tp,
                         dev=dev, dt=dt, dtype=dtype,
                         pass_name="long_16k",
                         orig_name=orig_dir.name, quant_name=quant_path.name, dev_str=dev_str, quiet=quiet,

@@ -24,6 +24,22 @@ constexpr int32_t FITQ2_MAX_K = 2048;
 constexpr int32_t FITQ2_MAX_NSTEPS = 64;
 constexpr size_t CAND_BYTES_PER_TILE = 8192u * sizeof(uint64_t); // 65,536 B
 
+enum Fitq2CoarseMode : int32_t {
+    MODE_Q2       = 1,
+    MODE_Q3       = 2,
+    MODE_Q4       = 3,
+    MODE_U4_V8    = 16,
+    MODE_V16_TERN = 17,
+    MODE_V16_LIN  = 19,
+};
+
+static inline bool is_valid_mode_v(int64_t mode, int64_t V) {
+    if (V == 4)  return mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4;
+    if (V == 8)  return mode == MODE_U4_V8 || mode == MODE_Q2;
+    if (V == 16) return mode == MODE_V16_TERN || mode == MODE_V16_LIN;
+    return false;
+}
+
 struct Fitq2Cfg {
     int32_t mode;
     int32_t V;
@@ -51,9 +67,10 @@ struct Fitq2PassParams {
     int32_t has_overlap_out;
     int32_t has_mse_out;
     int32_t unroll_output;
+    int32_t check_prev_status;
     Fitq2Cfg cfg;
 };
-static_assert(sizeof(Fitq2PassParams) == 88, "Fitq2PassParams size mismatch");
+static_assert(sizeof(Fitq2PassParams) == 92, "Fitq2PassParams size mismatch");
 
 struct Fitq2MergeParams {
     int32_t B;
@@ -189,12 +206,15 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     const int64_t nsteps = X.size(1);
     TORCH_CHECK(X.size(2) == V, "fitq2_enc_mps.encode_tiles: X.size(2) != V");
     TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_enc_mps.encode_tiles: V must be 4, 8, or 16");
+    TORCH_CHECK(is_valid_mode_v(mode, V), "fitq2_enc_mps.encode_tiles: invalid (mode, V) combination");
     TORCH_CHECK(nsteps >= 4 && nsteps <= FITQ2_MAX_NSTEPS && (nsteps % 4 == 0),
                 "fitq2_enc_mps.encode_tiles: nsteps must be in 4..64 and a multiple of 4");
     TORCH_CHECK(K >= 1 && K <= FITQ2_MAX_K, "fitq2_enc_mps.encode_tiles: K must be in 1..2048");
     TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_enc_mps.encode_tiles: kS_c must be in 1..12");
     TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_enc_mps.encode_tiles: L must be in kS_c..32");
     TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_enc_mps.encode_tiles: f_bits must be in 0..4");
+    TORCH_CHECK(max_c >= 0 && max_c <= 255 && !(V == 16 && max_c > 15),
+                "fitq2_enc_mps.encode_tiles: max_c out of range for V");
     TORCH_CHECK(starts == 1 || starts == 2 || starts == 4,
                 "fitq2_enc_mps.encode_tiles: starts must be 1, 2, or 4");
 
@@ -290,6 +310,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 p1.has_start = 0; p1.has_end = 0;
                 p1.has_states_out = 0; p1.has_fine_out = 0;
                 p1.has_overlap_out = 1; p1.has_mse_out = 0; p1.unroll_output = 0;
+                p1.check_prev_status = 0;
                 p1.cfg = cfg;
 
                 [enc setComputePipelineState:g_pass_pipe];
@@ -318,6 +339,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
                 p2.has_start = 1; p2.has_end = 1;
                 p2.has_states_out = 1; p2.has_fine_out = has_fine;
                 p2.has_overlap_out = 0; p2.has_mse_out = 1; p2.unroll_output = 1;
+                p2.check_prev_status = 1;
                 p2.cfg = cfg;
 
                 [enc setComputePipelineState:g_pass_pipe];
@@ -374,6 +396,9 @@ at::Tensor decode(
     TORCH_CHECK(states.is_mps(), "fitq2_enc_mps.decode: states must be an MPS tensor");
     TORCH_CHECK(states.dtype() == torch::kInt64, "fitq2_enc_mps.decode: states must be int64");
     TORCH_CHECK(states.dim() >= 1, "fitq2_enc_mps.decode: states must have dim >= 1");
+    TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_enc_mps.decode: V must be 4, 8, or 16");
+    TORCH_CHECK(is_valid_mode_v(mode, V), "fitq2_enc_mps.decode: invalid (mode, V) combination");
+    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_enc_mps.decode: f_bits must be in 0..4");
     states = states.contiguous();
     const int64_t nsteps = states.size(-1);
     const int64_t N_seq = states.numel() / std::max<int64_t>(1, nsteps);

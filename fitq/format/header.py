@@ -139,7 +139,7 @@ WRITER_META_KEYS_10 = ("signature", "tensor_sha256", "weights_sha256")   # 1.0 f
 READER_META_KEYS = ("file_bytes",)   # added by the reader to HxFile.meta, never stored
 
 
-WRITE_SNAPSHOTS = ("0.2", "1.0", "2.0-dev")     # meta.snapshot values a writer records (absent = 0.1)
+WRITE_SNAPSHOTS = ("0.2", "1.0", "2.0-dev", "2.0")     # meta.snapshot values a writer records (absent = 0.1)
 
 
 KNOWN_REQUIRED_FEATURES = frozenset({"fp32_scales", "sharded"})
@@ -1197,7 +1197,13 @@ def expected_size(path_or_header) -> int:
 
 
 def expected_shard_sizes(path_or_header) -> list[int]:
-    """Per-shard safetensors file byte sizes from the format rules (kinds/shapes + ``shard`` assignments)."""
+    """Minimum valid 16 KiB-aligned per-shard safetensors byte sizes from the format rules.
+
+    Computes ``ceil_16k(shard['data_offset'] + sum(part_sizes))`` per shard rather than enforcing
+    our writer's 3-bucket tensor ordering, so spec-compliant external FITQ 2.0 shards with a
+    different tensor order (and small alignment pad tensors) are accepted while truncated shards
+    are refused.
+    """
     hdr = path_or_header if isinstance(path_or_header, dict) else header(path_or_header)[1]
     shards = (hdr.get("meta") or {}).get("shards")
     if not isinstance(shards, list) or not shards:
@@ -1206,7 +1212,7 @@ def expected_shard_sizes(path_or_header) -> list[int]:
     snap = str((hdr.get("meta") or {}).get("snapshot", "2.0-dev"))
     if ver < FORMAT_VERSION_20:
         return []
-    per_shard_items: list[list[tuple[str, str, str, str, list[int], int, bool]]] = [[] for _ in range(len(shards))]
+    per_shard_payload = [0] * len(shards)
     for n in sorted(hdr["tensors"]):
         e = hdr["tensors"][n]
         si = e.get("shard")
@@ -1214,12 +1220,14 @@ def expected_shard_sizes(path_or_header) -> list[int]:
             raise HxFormatError(f"tensor {n!r}: invalid shard index {si!r} for {len(shards)} shard(s)")
         ps = part_sizes(e, version=ver, snapshot=snap)
         for pn in sorted(ps):
-            st_name, st_dt, st_sh, st_nb, force_a = safetensors_part_spec(n, e, pn, snapshot=snap)
-            per_shard_items[si].append((n, pn, st_name, st_dt, st_sh, st_nb, force_a))
-    return [
-        int(build_safetensors_shard_layout(items, snapshot=snap, manifest_name=MANIFEST_NAME)["total_bytes"])
-        for items in per_shard_items
-    ]
+            _, _, _, st_nb, _ = safetensors_part_spec(n, e, pn, snapshot=snap)
+            per_shard_payload[si] += int(st_nb)
+    out: list[int] = []
+    for si, sm in enumerate(shards):
+        doff = int(sm["data_offset"]) if isinstance(sm, dict) and _int(sm.get("data_offset")) else ALIGN_V2
+        min_end = doff + per_shard_payload[si]
+        out.append(((min_end + SHARD_ALIGN_V2 - 1) // SHARD_ALIGN_V2) * SHARD_ALIGN_V2)
+    return out
 
 
 def classify_shard_group(name: str, entry: dict) -> str:
@@ -1535,10 +1543,10 @@ def _check_snapshot(entries: dict, meta: dict, what: str) -> None:
     ver = container_version_for_snapshot(snap)
     if ver >= FORMAT_VERSION_20:
         check_required_features(meta, what, version=ver)
-    if snap in ("1.0", "2.0-dev") and "stats" in meta:
+    if snap in ("1.0", "2.0-dev", "2.0") and "stats" in meta:
         raise HxFormatError(f"{what}: meta.stats is not in a {snap} header: write it to the {STATS_NAME} sidecar "
                             f"(write_stats_sidecar) and list it in meta.source_files")
-    if snap in ("1.0", "2.0-dev"):
+    if snap in ("1.0", "2.0-dev", "2.0"):
         retired = sorted({e["kind"] for e in entries.values() if e["kind"] in RETIRED_10})
         if retired:
             raise HxFormatError(f"{what}: kinds {retired} are retired in FITQ {snap} (use packed/plain8/int8row/packedrow/exact/signs)")
@@ -1556,12 +1564,12 @@ def _check_snapshot(entries: dict, meta: dict, what: str) -> None:
     codes10 = sorted({e["code"] for e in entries.values() if is_code_02(e.get("code"))})
     if ver < FORMAT_VERSION_20:
         if codes20:
-            raise HxFormatError(f"{what}: codes {codes20} are FITQ 2.0-dev codes: the file must record meta.snapshot '2.0-dev'")
+            raise HxFormatError(f"{what}: codes {codes20} are FITQ 2.0 codes: the file must record meta.snapshot '2.0-dev' or '2.0'")
         if fp32_recs:
-            raise HxFormatError(f"{what}: fp32 linear row scales ({fp32_recs[:3]}) require meta.snapshot '2.0-dev'")
+            raise HxFormatError(f"{what}: fp32 linear row scales ({fp32_recs[:3]}) require meta.snapshot '2.0-dev' or '2.0'")
     else:
         if codes10:
-            raise HxFormatError(f"{what}: FITQ 1.0 codes {codes10} cannot be written in a '2.0-dev' file (use fq0p5..fq6)")
+            raise HxFormatError(f"{what}: FITQ 1.0 codes {codes10} cannot be written in a {snap!r} file (use fq0p5..fq6)")
         fp16_lin = sorted(
             n for n, e in entries.items()
             if e["kind"] in MATRIX_KINDS and e.get("s_row_dtype") != "fp32"
@@ -1637,7 +1645,7 @@ def _layout(entries: dict, sizes: dict, hashes: dict, meta: dict):
         tensors[name] = e
     m = dict(meta)
     m["tensor_sha256"] = {n: hashes[n] for n in sorted(hashes)}
-    if snap in ("1.0", "2.0-dev") or ver >= FORMAT_VERSION_20:
+    if snap in ("1.0", "2.0-dev", "2.0") or ver >= FORMAT_VERSION_20:
         text = header10_text(m, tensors, version=ver)
         sig = json.loads(text)["meta"]["signature"]
     else:

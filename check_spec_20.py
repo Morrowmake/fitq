@@ -454,46 +454,53 @@ def check(plant_fault: bool = False) -> int:
             return 1
         print(run_res.stdout.strip())
 
-        # 4. Normative float-free v2 weights_sha256 vector from docs/FORMAT_2_DEV.md
-        spec_md = Path(__file__).resolve().parent / "docs" / "FORMAT_2_DEV.md"
-        if spec_md.is_file():
-            m_vec = re.search(
-                r"<!-- weights-sha256-v2:begin -->\s*```[a-z]*\n(.*?)```\s*<!-- weights-sha256-v2:end -->",
-                spec_md.read_text(encoding="utf-8"),
-                re.S,
+        # 4. Normative float-free v2 weights_sha256 vector from docs/FORMAT_2_DEV.md (or FORMAT.md)
+        repo_root = Path(__file__).resolve().parent
+        spec_candidates = (repo_root / "docs" / "FORMAT_2_DEV.md", repo_root / "FORMAT.md")
+        spec_md = next((p for p in spec_candidates if p.is_file()), None)
+        if spec_md is None:
+            print(
+                f"S2-v2 FAIL: FITQ 2.0 spec file not found (checked {', '.join(str(p) for p in spec_candidates)})",
+                file=sys.stderr,
             )
-            if not m_vec:
-                print("S2-v2 FAIL: weights-sha256-v2 vector block missing in docs/FORMAT_2_DEV.md", file=sys.stderr)
-                return 1
-            v_lines = dict(line.split(" ", 1) for line in m_vec.group(1).splitlines() if line.strip())
-            u_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
-            tsha_vec = {
-                "L0.in.q": "11" * 32,
-                "model.layers.0.self_attn.q_proj.weight": "22" * 32,
-            }
-            tens_vec = {
-                "L0.in.q": {
-                    "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"},
-                    "role": "signs", "shape": [16], "shard": 0,
+            return 1
+        m_vec = re.search(
+            r"<!-- weights-sha256-v2:begin -->\s*```[a-z]*\n(.*?)```\s*<!-- weights-sha256-v2:end -->",
+            spec_md.read_text(encoding="utf-8"),
+            re.S,
+        )
+        if not m_vec:
+            print(f"S2-v2 FAIL: weights-sha256-v2 vector block missing in {spec_md}", file=sys.stderr)
+            return 1
+        v_lines = dict(line.split(" ", 1) for line in m_vec.group(1).splitlines() if line.strip())
+        u_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
+        tsha_vec = {
+            "L0.in.q": "11" * 32,
+            "model.layers.0.self_attn.q_proj.weight": "22" * 32,
+        }
+        tens_vec = {
+            "L0.in.q": {
+                "block": 16, "kind": "signs", "layer": 0, "n": 16, "parts": {"bits": "L0.in.q.signs"},
+                "role": "signs", "shape": [16], "shard": 0,
+            },
+            "model.layers.0.self_attn.q_proj.weight": {
+                "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
+                "parts": {
+                    "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
+                    "streams": "model.layers.0.self_attn.q_proj.weight.streams",
                 },
-                "model.layers.0.self_attn.q_proj.weight": {
-                    "code": "fq0p5", "effort": "1x", "kind": "packed", "layer": 0,
-                    "parts": {
-                        "s_row": "model.layers.0.self_attn.q_proj.weight.s_row",
-                        "streams": "model.layers.0.self_attn.q_proj.weight.streams",
-                    },
-                    "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
-                    "tile_order": "input_major", "unit": u_f32, "shard": 1,
-                },
-            }
-            got_vec = logical_weights_sha256(tsha_vec, tens_vec)
-            pre_sha = hashlib.sha256(v_lines["preimage"].encode("ascii")).hexdigest()
-            if got_vec != v_lines["weights_sha256"] or pre_sha != v_lines["weights_sha256"]:
-                print(
-                    f"S2-v2 FAIL: weights_sha256 vector mismatch: got={got_vec} pre={pre_sha} want={v_lines['weights_sha256']}",
-                    file=sys.stderr,
-                )
-                return 1
+                "role": "attn", "rot_in": 16, "rot_out": 1, "shape": [16, 16], "sign_in": "L0.in.q",
+                "tile_order": "input_major", "unit": u_f32, "shard": 1,
+            },
+        }
+        got_vec = logical_weights_sha256(tsha_vec, tens_vec)
+        pre_sha = hashlib.sha256(v_lines["preimage"].encode("ascii")).hexdigest()
+        if got_vec != v_lines["weights_sha256"] or pre_sha != v_lines["weights_sha256"]:
+            print(
+                f"S2-v2 FAIL: weights_sha256 vector mismatch: got={got_vec} pre={pre_sha} want={v_lines['weights_sha256']}",
+                file=sys.stderr,
+            )
+            return 1
 
         # 5. Container v2 safetensors + input-major [K/16, N/16] non-square round-trip + alignment + overwrite check
         from safetensors import safe_open

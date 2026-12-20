@@ -18,6 +18,7 @@ import multiprocessing as mp
 from multiprocessing import shared_memory
 import os
 from pathlib import Path
+import queue
 import time
 import traceback
 from typing import Any
@@ -99,7 +100,7 @@ def _dp_worker_main(
                     all_ids[r0:r1],
                     all_sm[r0:r1],
                     device=dev,
-                    eval_bs=4,
+                    eval_bs=max(1, int(cfg.eval_bs)) if cfg.eval_bs is not None else 4,
                     rank_label=f"r{rank}/gpu{gpu_id}",
                 )
             else:
@@ -131,6 +132,15 @@ def _dp_worker_main(
                 meta_st["n_gpus_teacher"] = world_size
                 if inp.get("fingerprint") is not None:
                     meta_st["fingerprint"] = inp["fingerprint"]
+                for k_meta in (
+                    "requested_train_rows",
+                    "requested_val_rows",
+                    "requested_seq_len",
+                    "requested_guard_rows",
+                    "guard_fp",
+                ):
+                    if k_meta in inp and inp[k_meta] is not None:
+                        meta_st[k_meta] = inp[k_meta]
                 tcache_obj = assemble_teacher_cache(
                     orig_p,
                     inp["tr_ids"],
@@ -199,10 +209,12 @@ def _dp_worker_main(
             n_bytes_s = max(4, n_params * 4)
             shm_grads = shared_memory.SharedMemory(create=True, size=n_bytes_g)
             shm_sum = shared_memory.SharedMemory(create=True, size=n_bytes_s)
-            shm_meta_p.write_text(
+            shm_tmp = shm_meta_p.with_name(f"{shm_meta_p.name}.tmp")
+            shm_tmp.write_text(
                 json.dumps({"grads": shm_grads.name, "sum": shm_sum.name, "n_params": n_params}),
                 encoding="utf-8",
             )
+            os.replace(shm_tmp, shm_meta_p)
         barrier.wait()
         shm_meta = json.loads(shm_meta_p.read_text(encoding="utf-8"))
         if rank != 0:
@@ -414,7 +426,6 @@ def heal_checkpoint_multi_gpu(
         teacher_cache_fingerprint,
         teacher_cache_is_current,
     )
-    import hashlib
 
     t_total0 = time.time()
     world_size = len(gpus)
@@ -430,7 +441,14 @@ def heal_checkpoint_multi_gpu(
         teacher_cache_path is not None
         and text_path is None
         and val_path is None
-        and teacher_cache_is_current(tcache_p, expected_orig_dir=orig_dir)
+        and guard_text_path is None
+        and teacher_cache_is_current(
+            tcache_p,
+            expected_orig_dir=orig_dir,
+            expected_seq_len=cfg.seq_len,
+            expected_train_rows=cfg.train_rows,
+            expected_val_rows=cfg.val_rows,
+        )
     )
     if not explicit_reuse:
         tr_src, va_src = prepare_train_val_splits(
@@ -440,11 +458,8 @@ def heal_checkpoint_multi_gpu(
         want_fp = teacher_cache_fingerprint(
             orig_dir, tr_src, va_src,
             train_rows=cfg.train_rows, val_rows=cfg.val_rows, seq_len=cfg.seq_len, seed=42,
+            guard_src=guard_text_path, guard_rows=cfg.guard_rows,
         )
-        if guard_text_path is not None:
-            want_fp = hashlib.sha256(
-                f"{want_fp}|guard={_path_content_fingerprint(Path(guard_text_path))}|gr={int(cfg.guard_rows)}".encode("utf-8")
-            ).hexdigest()
         if not teacher_cache_is_current(tcache_p, expected_fingerprint=want_fp, expected_orig_dir=orig_dir):
             if tcache_p.is_file():
                 print(f"[TeacherCache] Invalidating stale/mismatched cache: {tcache_p}", flush=True)
@@ -480,6 +495,11 @@ def heal_checkpoint_multi_gpu(
             torch.save(
                 {
                     "fingerprint": want_fp,
+                    "requested_train_rows": int(cfg.train_rows),
+                    "requested_val_rows": int(cfg.val_rows),
+                    "requested_seq_len": int(cfg.seq_len),
+                    "requested_guard_rows": int(cfg.guard_rows) if guard_text_path is not None else 0,
+                    "guard_fp": _path_content_fingerprint(Path(guard_text_path)) if guard_text_path is not None else None,
                     "tr_ids": tr_ids,
                     "tr_sm": tr_sm,
                     "tr_cats": tr_cats,
@@ -524,15 +544,88 @@ def heal_checkpoint_multi_gpu(
         procs.append(p)
 
     results: list[dict[str, Any]] = []
+    received_ranks: set[int] = set()
+    shm_meta_p = work_dir / f"dp_shm_{run_id}.json"
     try:
-        for _ in range(world_size):
-            results.append(result_q.get())
+        while len(results) < world_size:
+            try:
+                item = result_q.get(timeout=5.0)
+                results.append(item)
+                if isinstance(item, dict) and "rank" in item:
+                    received_ranks.add(int(item["rank"]))
+                if isinstance(item, dict) and not item.get("ok"):
+                    try:
+                        barrier.abort()
+                    except Exception:
+                        pass
+                continue
+            except queue.Empty:
+                pass
+
+            dead_unreported: list[str] = []
+            for r, p in enumerate(procs):
+                if r not in received_ranks and not p.is_alive():
+                    # Drain queue in case the worker enqueued its result just before exiting
+                    try:
+                        while True:
+                            item = result_q.get_nowait()
+                            results.append(item)
+                            if isinstance(item, dict) and "rank" in item:
+                                received_ranks.add(int(item["rank"]))
+                    except queue.Empty:
+                        pass
+                    if r not in received_ranks:
+                        dead_unreported.append(
+                            f"Rank {r} (GPU {gpus[r]}, pid={p.pid}) exited unexpectedly with exitcode={p.exitcode}"
+                        )
+            if dead_unreported:
+                try:
+                    barrier.abort()
+                except Exception:
+                    pass
+                for p in procs:
+                    if p.is_alive():
+                        p.terminate()
+                raise RuntimeError(
+                    "Multi-GPU fitq heal worker died unexpectedly (SIGKILL/OOM/segfault):\n"
+                    + "\n".join(dead_unreported)
+                )
     finally:
+        try:
+            barrier.abort()
+        except Exception:
+            pass
         for p in procs:
-            p.join(timeout=60)
+            p.join(timeout=30)
             if p.is_alive():
                 p.terminate()
                 p.join(timeout=10)
+            if p.is_alive():
+                p.kill()
+                p.join(timeout=5)
+        # Always clean up POSIX SharedMemory segments tracked in dp_shm_<run_id>.json
+        # even if rank 0 was SIGKILL/OOM-killed before running its finally block.
+        if shm_meta_p.is_file():
+            try:
+                shm_meta = json.loads(shm_meta_p.read_text(encoding="utf-8"))
+                for key in ("grads", "sum"):
+                    seg_name = shm_meta.get(key)
+                    if seg_name:
+                        try:
+                            seg = shared_memory.SharedMemory(name=str(seg_name), create=False)
+                            try:
+                                seg.unlink()
+                            finally:
+                                seg.close()
+                        except FileNotFoundError:
+                            pass
+                        except Exception:
+                            pass
+            except Exception:
+                pass
+            finally:
+                shm_meta_p.unlink(missing_ok=True)
+        shm_meta_p.with_name(f"{shm_meta_p.name}.tmp").unlink(missing_ok=True)
         if tcache_inputs_p is not None:
             tcache_inputs_p.unlink(missing_ok=True)
 

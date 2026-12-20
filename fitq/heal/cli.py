@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 from pathlib import Path
+import shutil
 import sys
 from typing import Any
 
@@ -67,14 +68,14 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     g_core = p.add_argument_group("Everyday Options")
-    g_core.add_argument("orig", help="Original unquantized Hugging Face model directory")
-    g_core.add_argument("quant", help="Input FITQ 2.0 model directory")
+    g_core.add_argument("orig", help="Original unquantized Hugging Face model directory (or FITQ checkpoint directory with --revert)")
+    g_core.add_argument("quant", nargs="?", default=None, help="Input FITQ 2.0 model directory (optional with --revert)")
     g_core.add_argument("-o", "--out", default=None, help="Output directory for healed checkpoint (default: <quant>-healed)")
     g_core.add_argument("--in-place", action="store_true", help="Patch the input checkpoint in place after full verification")
     g_core.add_argument("--personalize", default=None, metavar="PATH", help="Personal sessions (.jsonl/.jsonl.gz or packed dir); auto-enables general guard and reversible rollback sidecar")
     g_core.add_argument("--calib", dest="text", default=None, metavar="FILE", help="Calibration text (.jsonl/.jsonl.gz/.txt or packed dir; default: bundled 7-domain pack)")
     p.add_argument("--text", dest="text", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
-    g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
+    g_core.add_argument("--gpus", default=None, metavar="auto|IDS", help="GPUs to use: auto (default: all visible GPUs unless --device is set) or comma-separated IDs (e.g. 0,1)")
     g_core.add_argument("--revert", default=None, metavar="SIDECAR", help="Revert a healed checkpoint back to its original scales using its rollback sidecar")
     g_core.add_argument("--report", default=None, metavar="FILE", help="Optional JSON summary report path")
     g_core.add_argument("--dry-run", action="store_true", help="Validate arguments and print plan JSON without running")
@@ -111,14 +112,26 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
 
 
 def _resolve_gpus(gpus_arg: str | None, device_arg: str) -> list[str]:
+    if gpus_arg is None:
+        if device_arg != "auto":
+            return []
+        try:
+            return _orch_parse_gpus("auto", error_cls=ValueError)
+        except ValueError:
+            return []
+    s = str(gpus_arg).strip()
+    if not s:
+        raise ValueError("--gpus cannot be empty; pass 'auto' or comma-separated GPU IDs (e.g. 0,1)")
     if device_arg == "cpu":
-        return []
-    if gpus_arg is None or not str(gpus_arg).strip():
-        return []
-    try:
-        return _orch_parse_gpus(str(gpus_arg), error_cls=ValueError)
-    except ValueError:
-        return []
+        if s.lower() == "auto":
+            return []
+        raise ValueError(f"cannot combine --device cpu with --gpus {gpus_arg!r}")
+    if s.lower() == "auto":
+        try:
+            return _orch_parse_gpus("auto", error_cls=ValueError)
+        except ValueError:
+            return []
+    return _orch_parse_gpus(s, error_cls=ValueError)
 
 
 def _single_gpu_device(gpus: list[str], device_arg: str) -> str:
@@ -140,17 +153,21 @@ def main(argv: list[str] | None = None) -> int:
     if a.revert:
         from fitq.heal.patcher import revert_srow_rollback_sidecar
 
+        target_quant = a.quant if a.quant is not None else a.orig
         try:
-            rec = revert_srow_rollback_sidecar(a.quant, a.revert)
+            rec = revert_srow_rollback_sidecar(target_quant, a.revert)
         except Exception as exc:
             print(f"fitq heal --revert: FAILED: {exc}", file=sys.stderr)
             return 1
         print(
-            f"[fitq heal REVERTED] {a.quant} restored from {a.revert} "
+            f"[fitq heal REVERTED] {target_quant} restored from {a.revert} "
             f"(exact_sha256={rec.get('restored_exact_sha256')}, weights_sha256={str(rec.get('weights_sha256') or '')[:16]}...)",
             flush=True,
         )
         return 0
+    if a.quant is None:
+        print("fitq heal: the following argument is required: quant (usage: fitq heal ORIG QUANT [options])", file=sys.stderr)
+        return 2
     if a.out is not None and a.in_place:
         print("fitq heal: pass either --out DIR or --in-place, not both", file=sys.stderr)
         return 2
@@ -173,7 +190,11 @@ def main(argv: list[str] | None = None) -> int:
     if a.trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
 
-    gpus = _resolve_gpus(a.gpus, a.device)
+    try:
+        gpus = _resolve_gpus(a.gpus, a.device)
+    except ValueError as exc:
+        print(f"fitq heal: {exc}", file=sys.stderr)
+        return 2
     cfg = HealConfig(
         steps=int(a.steps),
         batch_rows=int(a.batch_rows),
@@ -213,16 +234,32 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(plan, indent=2))
         return 0
 
+    rb_stage: Path | None = None
+    rb_final: Path | None = None
+    rb_info: dict[str, Any] | None = None
     try:
         if a.rollback_out:
             from fitq.heal.patcher import save_srow_rollback_sidecar
 
-            rb = save_srow_rollback_sidecar(a.quant, a.rollback_out)
-            print(
-                f"[fitq heal] Saved reversible rollback sidecar: {rb['sidecar_path']} "
-                f"({rb['tensor_count']} tensors, {rb['sidecar_bytes'] / (1024 * 1024):.1f} MiB)",
-                flush=True,
-            )
+            rb_final = Path(a.rollback_out)
+            stage_outside_out = False
+            if not a.in_place and a.out is not None:
+                out_res = Path(a.out).resolve()
+                rb_res = rb_final.resolve()
+                stage_outside_out = (rb_res == out_res) or (out_res in rb_res.parents)
+            if stage_outside_out:
+                if a.work is not None:
+                    rb_stage = Path(a.work) / f".pre_heal_rollback_{os.getpid()}.safetensors.tmp"
+                else:
+                    rb_stage = Path(a.out).resolve().parent / f".{Path(a.out).name}.rollback_{os.getpid()}.safetensors.tmp"
+                rb_info = save_srow_rollback_sidecar(a.quant, rb_stage)
+            else:
+                rb_info = save_srow_rollback_sidecar(a.quant, rb_final)
+                print(
+                    f"[fitq heal] Saved reversible rollback sidecar: {rb_info['sidecar_path']} "
+                    f"({rb_info['tensor_count']} tensors, {rb_info['sidecar_bytes'] / (1024 * 1024):.1f} MiB)",
+                    flush=True,
+                )
         res = heal_checkpoint(
             a.orig,
             a.quant,
@@ -237,7 +274,21 @@ def main(argv: list[str] | None = None) -> int:
             device=_single_gpu_device(gpus, a.device),
             cfg=cfg,
         )
+        if rb_stage is not None and rb_final is not None and rb_info is not None:
+            rb_final.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                os.replace(rb_stage, rb_final)
+            except OSError:
+                shutil.move(str(rb_stage), str(rb_final))
+            rb_stage = None
+            print(
+                f"[fitq heal] Saved reversible rollback sidecar: {rb_final} "
+                f"({rb_info['tensor_count']} tensors, {rb_info['sidecar_bytes'] / (1024 * 1024):.1f} MiB)",
+                flush=True,
+            )
     except Exception as exc:
+        if rb_stage is not None:
+            rb_stage.unlink(missing_ok=True)
         print(f"fitq heal: FAILED: {exc}", file=sys.stderr)
         return 1
 

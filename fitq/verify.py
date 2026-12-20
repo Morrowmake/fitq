@@ -47,7 +47,8 @@ from fitq.format.hadamard import (
 VALID_FITQ10_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
 VALID_FITQ10_CODES = frozenset(fitq_codes.CODES_10.keys())
 VALID_FITQ20_CODES = frozenset(fitq_codes.CODES_20.keys())
-VALID_VERIFY_SNAPSHOTS = frozenset({"1.0", "2.0-dev"})
+V2_SNAPSHOTS = frozenset({"2.0-dev", "2.0"})
+VALID_VERIFY_SNAPSHOTS = frozenset({"1.0", "2.0-dev", "2.0"})
 RETIRED_KINDS = frozenset({"plain6", "int6row", "packed4row", "nvfp4", "mxfp8"})
 TOKENIZER_CANDIDATES = (
     "tokenizer.json",
@@ -174,9 +175,9 @@ def verify_target(
     snap = meta.get("snapshot")
     if fitq_codes.is_legacy(meta) or snap not in VALID_VERIFY_SNAPSHOTS:
         errors.append(f"unsupported FITQ snapshot {snap!r} (expected one of {sorted(VALID_VERIFY_SNAPSHOTS)})")
-    valid_codes = VALID_FITQ20_CODES if (is_v2 or snap == "2.0-dev") else VALID_FITQ10_CODES
+    valid_codes = VALID_FITQ20_CODES if (is_v2 or snap in V2_SNAPSHOTS) else VALID_FITQ10_CODES
     rf: list[str] = []
-    if is_v2 or snap == "2.0-dev":
+    if is_v2 or snap in V2_SNAPSHOTS:
         try:
             rf = hx.check_required_features(meta, str(fitq_path), version=hdr_ver)
         except hx.HxFormatError as e:
@@ -231,8 +232,10 @@ def verify_target(
                 shard_sizes_actual.append(sz_s)
                 if sz_s != sm["bytes"]:
                     errors.append(f"shard {sm['file']!r}: file size {sz_s} B != header declared {sm['bytes']} B")
-                if si < len(exp_shard_sizes) and sz_s != exp_shard_sizes[si]:
-                    errors.append(f"shard {sm['file']!r}: file size {sz_s} B != format-rule size {exp_shard_sizes[si]} B")
+                if si < len(exp_shard_sizes) and sz_s < exp_shard_sizes[si]:
+                    errors.append(
+                        f"shard {sm['file']!r}: file size {sz_s} B < format-rule minimum {exp_shard_sizes[si]} B"
+                    )
                 if is_v2:
                     try:
                         with open(sp, "rb") as sf_hdr:
@@ -306,6 +309,7 @@ def verify_target(
     layout_ok_by_shard: dict[int, bool] = {}
     per_shard_expected_st_keys: dict[int, set[str]] = {}
     expected_weight_map: dict[str, str] = {}
+    st_name_owner: dict[str, str] = {}
     if is_v2 and is_sharded:
         for si in range(len(shards_meta)):
             gap_spans_by_shard[si] = list(shard_pad_spans[si])
@@ -334,8 +338,8 @@ def verify_target(
                 else:
                     code_counts[code_raw] += 1
             if not is_v2 and e.get("s_row_dtype") == "fp32":
-                if snap != "2.0-dev":
-                    errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires snapshot '2.0-dev' (got {snap!r})")
+                if snap not in V2_SNAPSHOTS:
+                    errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires snapshot '2.0-dev' or '2.0' (got {snap!r})")
                 elif "fp32_scales" not in rf:
                     errors.append(f"tensor {name!r}: s_row_dtype='fp32' requires 'fp32_scales' in meta.required_features")
             try:
@@ -383,10 +387,19 @@ def verify_target(
                                 f"tensor {name!r} part {pname!r} ({st_name!r}): shard has dtype={st_ent['dtype']} "
                                 f"shape={st_ent['shape']} bytes={nbytes}, expected dtype={want_dt} shape={want_sh} bytes={want_nb}"
                             )
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        errors.append(
+                            f"tensor {name!r} part {pname!r} ({st_name!r}): part spec validation failed: {exc}"
+                        )
                     per_shard_expected_st_keys[s_key].add(st_name)
-                    expected_weight_map[st_name] = fname_s
+                    if st_name in expected_weight_map:
+                        errors.append(
+                            f"tensor {name!r} part {pname!r}: duplicate safetensors tensor name {st_name!r} "
+                            f"(already claimed by {st_name_owner[st_name]})"
+                        )
+                    else:
+                        st_name_owner[st_name] = f"{name}.{pname}"
+                        expected_weight_map[st_name] = fname_s
                     part_bytes_sum += nbytes
                     is_scale = (
                         (kind in ("packed", "plain8") and pname == "s_row")
@@ -445,7 +458,7 @@ def verify_target(
                 extra_st = sorted(actual_keys - per_shard_expected_st_keys.get(si, set()))
                 if extra_st:
                     errors.append(f"shard {sm['file']!r}: unlisted safetensors tensor(s): {extra_st[:5]}")
-        if shards_meta and not errors:
+        if shards_meta:
             try:
                 idx_p = fitq_path.parent / hx.index_name_for_shards(shards_meta)
                 hx.check_safetensors_index(idx_p, expected_weight_map, str(fitq_path))
@@ -763,7 +776,9 @@ def verify_target(
     if is_v2 and not is_drafter and cfg_file.is_file():
         try:
             cfg_doc = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if isinstance(cfg_doc, dict) and "quantization_config" in cfg_doc:
+            if not isinstance(cfg_doc, dict):
+                errors.append(f"{cfg_file}: root must be a JSON object")
+            elif "quantization_config" in cfg_doc:
                 qc = cfg_doc["quantization_config"]
                 want_qc = hx.quantization_config_dict(snapshot=str(snap), manifest=fitq_path.name)
                 if qc != want_qc:
@@ -790,9 +805,9 @@ def verify_target(
         else:
             folder_checks["tokenizer"] = f"ok ({', '.join(tok_present)})"
 
-    # Always validate meta.source_files schema (SPEC §4.2.5); verify sibling file hashes in folder mode
+    # Always validate meta.source_files schema (SPEC §4.2.5); verify sibling file hashes in folder mode (including drafters)
     if "source_files" in meta:
-        check_folder = folder if (require_folder_files and not is_drafter) else None
+        check_folder = folder if require_folder_files else None
         try:
             hx.check_source_files(meta, str(fitq_path), check_folder)
             if check_folder is not None and isinstance(meta.get("source_files"), dict) and meta["source_files"]:

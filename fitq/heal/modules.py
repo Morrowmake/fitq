@@ -159,8 +159,20 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.offload_q = bool(offload_q)
         self.act_fn = getattr(orig_ex_mod, "act_fn", F.silu)
         self._apply_gate_unbound = getattr(type(orig_ex_mod), "_apply_gate", None)
+        self.post_expert_norm = getattr(orig_ex_mod, "post_expert_norm", None)
 
-        ent_gu0 = hx.entry(ex_map[0]["gate_up"])
+        if "gate_up" in ex_map[0]:
+            gu_key = "gate_up"
+        elif "up" in ex_map[0]:
+            gu_key = "up"
+        else:
+            raise RuntimeError(
+                f"L{layer_idx}: expert 0 missing 'gate_up' or 'up' entry (got {sorted(ex_map[0])})"
+            )
+        self.gu_key = gu_key
+        self.is_gated = (gu_key == "gate_up") and bool(getattr(orig_ex_mod, "_experts_gated", True))
+
+        ent_gu0 = hx.entry(ex_map[0][gu_key])
         ent_dn0 = hx.entry(ex_map[0]["down"])
         N_gu, K_gu = int(ent_gu0["shape"][0]), int(ent_gu0["shape"][1])
         N_dn, K_dn = int(ent_dn0["shape"][0]), int(ent_dn0["shape"][1])
@@ -169,11 +181,11 @@ class GroupedFitq2PackedExperts(nn.Module):
         rot_out_gu = int(ent_gu0.get("rot_out", 1))
         rot_out_dn = int(ent_dn0.get("rot_out", 1))
         if rot_in_gu <= 1 or rot_in_dn <= 1:
-            raise RuntimeError(f"L{layer_idx}: expected rot_in > 1 on experts, got gu={rot_in_gu} dn={rot_in_dn}")
+            raise RuntimeError(f"L{layer_idx}: expected rot_in > 1 on experts, got {gu_key}={rot_in_gu} dn={rot_in_dn}")
 
         self.has_rot_out_gu = rot_out_gu > 1
         self.has_rot_out_dn = rot_out_dn > 1
-        self.gu_tnames: list[str] = [ex_map[e]["gate_up"] for e in range(E)]
+        self.gu_tnames: list[str] = [ex_map[e][gu_key] for e in range(E)]
         self.dn_tnames: list[str] = [ex_map[e]["down"] for e in range(E)]
 
         q_dev_store = torch.device("cpu") if self.offload_q else device
@@ -197,17 +209,32 @@ class GroupedFitq2PackedExperts(nn.Module):
         v_out_dn_ref: RHT | None = None
 
         for kind, q_buf, c_buf, u_buf, s_buf, m_buf, os_buf, is_gu in (
-            ("gate_up", q_u8_gu, centre_gu, unit_gu, s_orig_gu, train_mask_gu, out_signs_gu, True),
+            (gu_key, q_u8_gu, centre_gu, unit_gu, s_orig_gu, train_mask_gu, out_signs_gu, True),
             ("down", q_u8_dn, centre_dn, unit_dn, s_orig_dn, train_mask_dn, out_signs_dn, False),
         ):
+            want_shape = (N_gu, K_gu) if is_gu else (N_dn, K_dn)
+            want_rot_in = rot_in_gu if is_gu else rot_in_dn
+            want_rot_out = rot_out_gu if is_gu else rot_out_dn
             packed_groups: dict[tuple, list[tuple[int, str]]] = {}
             plain_items: list[tuple[int, str]] = []
             for e in range(E):
                 tn = ex_map[e][kind]
                 ent = hx.entry(tn)
+                N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
+                rot_in_e = int(ent.get("rot_in", 1))
+                rot_out_e = int(ent.get("rot_out", 1))
+                if (N_e, K_e) != want_shape:
+                    raise RuntimeError(
+                        f"L{layer_idx} e={e} {kind}: inconsistent expert shape {(N_e, K_e)} != {want_shape}"
+                    )
+                if rot_in_e != want_rot_in or rot_out_e != want_rot_out:
+                    raise RuntimeError(
+                        f"L{layer_idx} e={e} {kind}: inconsistent expert rotation "
+                        f"(rot_in={rot_in_e}, rot_out={rot_out_e}) != expected "
+                        f"(rot_in={want_rot_in}, rot_out={want_rot_out})"
+                    )
                 if ent["kind"] == "packed":
                     _, _, _, V_e, c_e = hx.code_params(ent)
-                    N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
                     gkey = (str(ent["code"]), N_e, K_e, int(V_e), float(c_e), float(ent["unit"]))
                     packed_groups.setdefault(gkey, []).append((e, tn))
                 elif ent["kind"] == "plain8":
@@ -350,6 +377,8 @@ class GroupedFitq2PackedExperts(nn.Module):
 
         if self._apply_gate_unbound is not None:
             h = self._apply_gate_unbound(self, gu)
+        elif not self.is_gated:
+            h = self.act_fn(gu)
         else:
             g, u = gu.chunk(2, dim=-1)
             h = self.act_fn(g) * u
@@ -367,6 +396,19 @@ class GroupedFitq2PackedExperts(nn.Module):
             y = fast_hadamard(z_dn, self.v_out_dn_b) * self.out_signs_dn[flat_sorted].float()
         else:
             y = z_dn
+
+        if self.post_expert_norm is not None:
+            y_in = y.to(hidden_states.dtype)
+            offs_l = offs.cpu().tolist()
+            y_parts: list[torch.Tensor] = []
+            prev = 0
+            for e in range(self.num_experts):
+                cur = int(offs_l[e])
+                if cur > prev:
+                    y_parts.append(self.post_expert_norm(y_in[prev:cur], e).float())
+                prev = cur
+            if y_parts:
+                y = torch.cat(y_parts, dim=0)
 
         inv_order = torch.empty_like(order)
         inv_order[order] = torch.arange(order.numel(), device=order.device, dtype=order.dtype)

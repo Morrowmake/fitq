@@ -26,7 +26,7 @@ Generates model-matched calibration corpora against any OpenAI-compatible
     external-text drift.
   - Durable fsync checkpointing and idempotent ``--resume`` by prompt ID.
 
-Output ``.jsonl.gz`` plugs directly into ``fitq quantize --text <out>``.
+Output ``.jsonl.gz`` plugs directly into ``fitq convert MODEL OUT --bpw 3.5 --calib <out>``.
 """
 from __future__ import annotations
 
@@ -48,6 +48,7 @@ import time
 from typing import Any
 import urllib.error
 import urllib.request
+import zlib
 
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.ingest import (
@@ -61,6 +62,7 @@ from fitq.text.ingest import (
 )
 from fitq.text.schema import (
     CANONICAL_V4_DOMAINS,
+    CANONICAL_V5_DOMAINS,
     DEFAULT_V4_CALIB_DOMAIN_WEIGHTS,
     NON_THINK_FLOOR_DOMAINS,
     allocate_counts as _schema_allocate_counts,
@@ -90,7 +92,10 @@ DEFAULT_TEMPERATURE = 0.7
 DEFAULT_TOP_P = 0.95
 DEFAULT_THINKING_MIX = "0,0,50,50"
 DEFAULT_EXTERNAL_ANCHOR = 0.35
-_NO_THINK_DOMAINS = frozenset({"multilingual"})
+_NO_THINK_DOMAINS = frozenset({"multilingual", "raw_anchor"})
+_CANONICAL_INTERLEAVE_DOMAINS: tuple[str, ...] = tuple(
+    dict.fromkeys((*CANONICAL_V4_DOMAINS, *CANONICAL_V5_DOMAINS, "tools", "math"))
+)
 _CHAT_GENERAL_MAX_THINK_SHARE = 0.15
 
 NATURAL_EOS_FLOOR = 0.95
@@ -430,89 +435,92 @@ def load_prompt_seeds(
     seeds: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     imported_asst_records = 0
-    with _open_text_auto(src) as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise SelfCalibError(f"{src}:{lineno}: invalid JSON ({exc})") from None
-            if not isinstance(obj, dict):
-                raise SelfCalibError(f"{src}:{lineno}: expected JSON object")
+    try:
+        with _open_text_auto(src) as f:
+            for lineno, line in enumerate(f, 1):
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    raise SelfCalibError(f"{src}:{lineno}: invalid JSON ({exc})") from None
+                if not isinstance(obj, dict):
+                    raise SelfCalibError(f"{src}:{lineno}: expected JSON object")
 
-            msgs_raw = obj.get("messages")
-            messages: list[dict[str, Any]] = []
-            if isinstance(msgs_raw, list) and msgs_raw:
-                for m in msgs_raw:
-                    if not isinstance(m, dict):
-                        continue
-                    role = str(m.get("role") or "user").strip() or "user"
-                    content = _extract_message_content(m.get("content"))
-                    rc_s = _extract_reasoning_text(m)
-                    tc = m.get("tool_calls")
-                    has_tc = isinstance(tc, list) and len(tc) > 0
-                    fc = m.get("function_call")
-                    has_fc = isinstance(fc, dict) and len(fc) > 0
-                    if content.strip() or rc_s is not None or has_tc or has_fc:
-                        entry: dict[str, Any] = {"role": role, "content": content}
-                        if rc_s is not None:
-                            entry["reasoning_content"] = rc_s
-                        if has_tc:
-                            entry["tool_calls"] = _serialize_openai_tool_calls(tc)
-                        if has_fc:
-                            entry["function_call"] = fc
-                        for meta_k in ("tool_call_id", "name"):
-                            mv = m.get(meta_k)
-                            if isinstance(mv, str) and mv.strip():
-                                entry[meta_k] = mv.strip()
-                        messages.append(entry)
-            else:
-                for key in ("prompt", "question", "instruction", "problem", "text"):
-                    val = obj.get(key)
-                    if isinstance(val, str) and val.strip():
-                        inp = obj.get("input")
-                        if key == "instruction" and isinstance(inp, str) and inp.strip():
-                            val = f"{val.strip()}\n\n{inp.strip()}"
-                        messages = [{"role": "user", "content": val.strip()}]
-                        break
-            if not messages:
-                raise SelfCalibError(f"{src}:{lineno}: record has no usable 'messages' or prompt text")
-            has_asst_turn = any(str(m.get("role", "")).strip().lower() == "assistant" for m in messages)
-            if has_asst_turn:
-                if not allow_assistant_turns:
-                    raise SelfCalibError(
-                        f"{src}:{lineno}: prompt seed contains off-policy 'assistant' turn "
-                        "(strip assistant turns from seeds or pass allow_assistant_turns=True)"
-                    )
-                imported_asst_records += 1
+                msgs_raw = obj.get("messages")
+                messages: list[dict[str, Any]] = []
+                if isinstance(msgs_raw, list) and msgs_raw:
+                    for m in msgs_raw:
+                        if not isinstance(m, dict):
+                            continue
+                        role = str(m.get("role") or "user").strip() or "user"
+                        content = _extract_message_content(m.get("content"))
+                        rc_s = _extract_reasoning_text(m)
+                        tc = m.get("tool_calls")
+                        has_tc = isinstance(tc, list) and len(tc) > 0
+                        fc = m.get("function_call")
+                        has_fc = isinstance(fc, dict) and len(fc) > 0
+                        if content.strip() or rc_s is not None or has_tc or has_fc:
+                            entry: dict[str, Any] = {"role": role, "content": content}
+                            if rc_s is not None:
+                                entry["reasoning_content"] = rc_s
+                            if has_tc:
+                                entry["tool_calls"] = _serialize_openai_tool_calls(tc)
+                            if has_fc:
+                                entry["function_call"] = fc
+                            for meta_k in ("tool_call_id", "name"):
+                                mv = m.get(meta_k)
+                                if isinstance(mv, str) and mv.strip():
+                                    entry[meta_k] = mv.strip()
+                            messages.append(entry)
+                else:
+                    for key in ("prompt", "question", "instruction", "problem", "text"):
+                        val = obj.get(key)
+                        if isinstance(val, str) and val.strip():
+                            inp = obj.get("input")
+                            if key == "instruction" and isinstance(inp, str) and inp.strip():
+                                val = f"{val.strip()}\n\n{inp.strip()}"
+                            messages = [{"role": "user", "content": val.strip()}]
+                            break
+                if not messages:
+                    raise SelfCalibError(f"{src}:{lineno}: record has no usable 'messages' or prompt text")
+                has_asst_turn = any(str(m.get("role", "")).strip().lower() == "assistant" for m in messages)
+                if has_asst_turn:
+                    if not allow_assistant_turns:
+                        raise SelfCalibError(
+                            f"{src}:{lineno}: prompt seed contains off-policy 'assistant' turn "
+                            "(strip assistant turns from seeds or pass allow_assistant_turns=True)"
+                        )
+                    imported_asst_records += 1
 
-            raw_id = obj.get("id")
-            if isinstance(raw_id, str) and raw_id.strip():
-                pid = raw_id.strip()
-            else:
-                pid = f"prompt_{lineno:05d}"
-            if pid in seen_ids:
-                raise SelfCalibError(f"{src}:{lineno}: duplicate prompt id {pid!r}")
-            seen_ids.add(pid)
+                raw_id = obj.get("id")
+                if isinstance(raw_id, str) and raw_id.strip():
+                    pid = raw_id.strip()
+                else:
+                    pid = f"prompt_{lineno:05d}"
+                if pid in seen_ids:
+                    raise SelfCalibError(f"{src}:{lineno}: duplicate prompt id {pid!r}")
+                seen_ids.add(pid)
 
-            cat = str(obj.get("category") or obj.get("kind") or "general").strip() or "general"
-            rec: dict[str, Any] = {
-                "id": pid,
-                "category": cat,
-                "messages": messages,
-            }
-            for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
-                mv = obj.get(meta_k)
-                if isinstance(mv, str) and mv.strip():
-                    rec[meta_k] = mv.strip()
-            tools = _extract_record_tools(obj)
-            if tools:
-                rec["tools"] = tools
-            if has_asst_turn:
-                rec["unscored_prefix_turns"] = len(messages)
-            seeds.append(rec)
+                cat = str(obj.get("category") or obj.get("kind") or "general").strip() or "general"
+                rec: dict[str, Any] = {
+                    "id": pid,
+                    "category": cat,
+                    "messages": messages,
+                }
+                for meta_k in ("sub_domain", "sub_lang", "sub_type", "turn_pattern"):
+                    mv = obj.get(meta_k)
+                    if isinstance(mv, str) and mv.strip():
+                        rec[meta_k] = mv.strip()
+                tools = _extract_record_tools(obj)
+                if tools:
+                    rec["tools"] = tools
+                if has_asst_turn:
+                    rec["unscored_prefix_turns"] = len(messages)
+                seeds.append(rec)
+    except (OSError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise SelfCalibError(f"failed to read prompt seed file {src}: {exc}") from None
 
     if not seeds:
         raise SelfCalibError(f"{src}: prompt seed file contains 0 records")
@@ -697,7 +705,7 @@ def select_balanced_prompts_with_spares(
         spares_by_cat[cat] = spares
 
     # Interleave domains round-robin so partial/interrupted runs stay balanced across domains
-    cat_order = [c for c in (*CANONICAL_V4_DOMAINS, "tools", "math") if c in selected_by_cat]
+    cat_order = [c for c in _CANONICAL_INTERLEAVE_DOMAINS if c in selected_by_cat]
     cat_order.extend(c for c in sorted(selected_by_cat) if c not in cat_order)
     interleaved: list[dict[str, Any]] = []
     pos = 0
@@ -1136,27 +1144,30 @@ def sample_external_anchor(
 
     text_by_cat_sd: dict[str, dict[str, list[dict[str, Any]]]] = {}
     msg_by_cat_sd: dict[str, dict[str, list[dict[str, Any]]]] = {}
-    with _open_text_auto(src) as f:
-        for line in f:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if not isinstance(obj, dict):
-                continue
-            cat = str(obj.get("category") or obj.get("kind") or "general").strip() or "general"
-            sd = str(obj.get("sub_domain") or "_other").strip() or "_other"
-            msgs = obj.get("messages")
-            if isinstance(msgs, list) and msgs:
-                # Never inject off-policy foreign <think> traces from external anchor records
-                if _has_reasoning_trace(msgs):
+    try:
+        with _open_text_auto(src) as f:
+            for line in f:
+                line = line.strip()
+                if not line:
                     continue
-                msg_by_cat_sd.setdefault(cat, {}).setdefault(sd, []).append(obj)
-            elif isinstance(obj.get("text"), str) and obj["text"].strip():
-                text_by_cat_sd.setdefault(cat, {}).setdefault(sd, []).append(obj)
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                cat = str(obj.get("category") or obj.get("kind") or "general").strip() or "general"
+                sd = str(obj.get("sub_domain") or "_other").strip() or "_other"
+                msgs = obj.get("messages")
+                if isinstance(msgs, list) and msgs:
+                    # Never inject off-policy foreign <think> traces from external anchor records
+                    if _has_reasoning_trace(msgs):
+                        continue
+                    msg_by_cat_sd.setdefault(cat, {}).setdefault(sd, []).append(obj)
+                elif isinstance(obj.get("text"), str) and obj["text"].strip():
+                    text_by_cat_sd.setdefault(cat, {}).setdefault(sd, []).append(obj)
+    except (OSError, EOFError, zlib.error, gzip.BadGzipFile) as exc:
+        raise SelfCalibError(f"failed to read external anchor corpus {src}: {exc}") from None
 
     rng = random.Random(seed + 7919)
     pool_by_cat_sd: dict[str, dict[str, list[dict[str, Any]]]] = {}
@@ -1242,7 +1253,7 @@ def _load_resumed_records(out_path: Path, ckpt_path: Path) -> dict[str, dict[str
                     pid = obj.get("id")
                     if isinstance(pid, str) and pid.strip():
                         resumed[pid.strip()] = obj
-        except (OSError, gzip.BadGzipFile):
+        except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
             continue
     return resumed
 
@@ -1688,7 +1699,7 @@ def run_self_calib(
         if acc_spares:
             spare_buckets[cat] = acc_spares
     if spare_buckets:
-        cat_order = [c for c in (*CANONICAL_V4_DOMAINS, "tools", "math") if c in spare_buckets]
+        cat_order = [c for c in _CANONICAL_INTERLEAVE_DOMAINS if c in spare_buckets]
         cat_order.extend(c for c in sorted(spare_buckets) if c not in cat_order)
         pos = 0
         spare_total = sum(len(v) for v in spare_buckets.values())
@@ -1844,7 +1855,7 @@ def format_summary(summary: dict[str, Any]) -> str:
     for w in summary.get("warnings") or []:
         lines.append(f"  WARNING: {w}")
     if summary.get("wrote_output"):
-        lines.append(f"  Ready for conversion: fitq convert MODEL OUT --calib {summary['out']}")
+        lines.append(f"  Ready for conversion: fitq convert MODEL OUT --bpw 3.5 --calib {summary['out']}")
     return "\n".join(lines)
 
 

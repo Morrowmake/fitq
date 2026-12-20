@@ -74,8 +74,25 @@ _SECRET_TOKEN_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?<![A-Za-z0-9_])AIza[0-9A-Za-z\-_]{35}(?![A-Za-z0-9_\-])"),
     # Slack tokens (xoxb-, xoxp-, xoxa-, xoxr-, xoxs-)
     re.compile(r"(?<![A-Za-z0-9_])xox[baprs]-[0-9A-Za-z\-]{10,}(?![A-Za-z0-9_\-])"),
+    # Hugging Face access tokens
+    re.compile(r"(?<![A-Za-z0-9_])hf_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"),
+    # GitLab personal / project / group access tokens
+    re.compile(r"(?<![A-Za-z0-9_])glpat-[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_\-])"),
+    # npm access tokens
+    re.compile(r"(?<![A-Za-z0-9_])npm_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"),
+    # PyPI API tokens
+    re.compile(r"(?<![A-Za-z0-9_])pypi-[A-Za-z0-9_\-]{30,}(?![A-Za-z0-9_\-])"),
+    # xAI API keys
+    re.compile(r"(?<![A-Za-z0-9_])xai-[A-Za-z0-9_\-]{20,}(?![A-Za-z0-9_\-])"),
+    # Groq API keys
+    re.compile(r"(?<![A-Za-z0-9_])gsk_[A-Za-z0-9]{20,}(?![A-Za-z0-9_])"),
     # JWTs (three base64url segments starting with eyJ)
     re.compile(r"(?<![A-Za-z0-9_\-])eyJ[A-Za-z0-9_\-]{8,}\.eyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}(?![A-Za-z0-9_\-])"),
+)
+
+# URL basic-auth credentials: scheme://user:password@host -> scheme://[REDACTED_SECRET]@host
+_URL_BASIC_AUTH_RE = re.compile(
+    r"(://)(?!\[REDACTED_SECRET\]@)[^:@/\s\"']+:[^@/\s\"']+(@)",
 )
 
 # Bearer authorization headers
@@ -90,7 +107,7 @@ _ENV_ASSIGN_RE = re.compile(
 )
 
 _SENSITIVE_JSON_KEY_RE = re.compile(
-    r"(?i)(?:^|_|-)(?:secret|token|password|passwd|api_?key|private_?key|access_?key|auth_?token|authorization)(?:$|_|-)",
+    r"(?i)(?:^|_|-)(?:secrets?|tokens?|passwords?|passwd|api_?keys?|private_?keys?|access_?keys?|auth_?tokens?|authorization)(?:$|_|-)",
 )
 
 # ---------------------------------------------------------------------------
@@ -140,6 +157,9 @@ def redact_secrets(text: str) -> tuple[str, int]:
     out, n = _BEARER_RE.subn(rf"\1{REDACTED_TOKEN}", out)
     total += n
 
+    out, n = _URL_BASIC_AUTH_RE.subn(rf"\1{REDACTED_TOKEN}\2", out)
+    total += n
+
     for pat in _SECRET_TOKEN_PATTERNS:
         out, n = pat.subn(REDACTED_TOKEN, out)
         total += n
@@ -184,7 +204,7 @@ def redact_json_value(val: Any, *, key_hint: str | None = None) -> tuple[Any, in
         out_l: list[Any] = []
         tot = 0
         for item in val:
-            ni, c = redact_json_value(item)
+            ni, c = redact_json_value(item, key_hint=key_hint)
             out_l.append(ni)
             tot += c
         return out_l, tot

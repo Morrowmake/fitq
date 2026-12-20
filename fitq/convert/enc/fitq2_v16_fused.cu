@@ -331,7 +331,7 @@ struct V16FastIO {
     uint32_t* pool;          // per-CTA workspace pool
     int64_t* states_out;     // [B, nsteps] (used directly when n_starts == 1)
     int* status_out;         // [B] (used directly when n_starts == 1)
-    uint32_t* cand_st;       // [B * n_starts, nsteps] (used when n_starts > 1)
+    int64_t* cand_st;        // [B * n_starts, nsteps] (used when n_starts > 1)
     float* cand_mse;         // [B * n_starts] (used when n_starts > 1)
     int* cand_stat;          // [B * n_starts] (used when n_starts > 1)
     int* task_ctr;           // [1]
@@ -2591,7 +2591,7 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
         __syncthreads();
     } else {
         const int task_idx = b * io.n_starts + F->start_idx;
-        uint32_t* const dst = io.cand_st + (size_t)task_idx * (size_t)nsteps;
+        int64_t* const dst = io.cand_st + (size_t)task_idx * (size_t)nsteps;
         const int n_vals = nsteps * 16;
         for (int idx = tid; idx < n_vals; idx += NT) {
             const int t = idx >> 4;
@@ -2600,7 +2600,7 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
             if (tx >= nsteps) tx -= nsteps;
             const int ph = tx & 3;
             const uint32_t stv = st_rev_s[t];
-            if (v == 0) dst[tx] = stv;
+            if (v == 0) dst[tx] = (int64_t)(uint64_t)stv;
             const uint32_t A = stv * D_K0[ph];
             const uint32_t S = IS_TERN ? (A - ((A >> 1) & 0x55555555u)) : A;
             const int q = v >> 2;
@@ -3232,7 +3232,7 @@ __device__ void fb_run_one_pass(
                 const uint32_t diff = hi - lo;
                 const int hb = 31 - __clz(diff);
                 const int sh = (hb > 7) ? (hb - 7) : 0;
-                hist[tid] = 0; hist[tid + 256] = 0;
+                hist[tid] = 0;
                 __syncthreads();
                 for (int i = tid; i < N_trans; i += NT_FB) {
                     const uint32_t u = g_cost[i];
@@ -3297,7 +3297,7 @@ __device__ void fb_run_one_pass(
                     const uint32_t diff = hi - lo;
                     const int hb = 31 - __clz(diff);
                     const int sh = (hb > 7) ? (hb - 7) : 0;
-                    hist[tid] = 0; hist[tid + 256] = 0;
+                    hist[tid] = 0;
                     __syncthreads();
                     for (int i = tid; i < N_trans; i += NT_FB) {
                         if (g_cost[i] == u_th) {
@@ -3573,7 +3573,8 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
                         io.states_out[(size_t)b * io.nsteps + tx] =
                             (int64_t)((uint64_t)sh_st_rev[t] | ((uint64_t)fpack << 32));
                     } else {
-                        io.cand_st[(size_t)tk * io.nsteps + tx] = sh_st_rev[t];
+                        io.cand_st[(size_t)tk * io.nsteps + tx] =
+                            (int64_t)((uint64_t)sh_st_rev[t] | ((uint64_t)fpack << 32));
                     }
                 }
                 if (io.n_starts == 1) {
@@ -3591,7 +3592,7 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
 // --- Multi-start merge kernel (exact match to fitq2_viterbi.cu fitq2_merge_best_kernel) ---
 
 __global__ void fitq2_v16_merge_starts_kernel(
-    const uint32_t* __restrict__ cand_st,   // [B * n_starts, nsteps]
+    const int64_t* __restrict__ cand_st,    // [B * n_starts, nsteps]
     const float* __restrict__ cand_mse,     // [B * n_starts]
     const int* __restrict__ cand_stat,      // [B * n_starts]
     int B, int nsteps, int n_starts,
@@ -3605,27 +3606,30 @@ __global__ void fitq2_v16_merge_starts_kernel(
     float b_mse = (b_stat == 0) ? cand_mse[b * n_starts + 0] : V16_INF;
     int b_win = (b_stat == 0) ? 0 : -1;
 
-    for (int s = 1; s < n_starts; ++s) {
-        const int st = cand_stat[b * n_starts + s];
-        const float mse = cand_mse[b * n_starts + s];
-        if (st == -999999) {
-            b_stat = -999999;
-            continue;
-        }
-        const bool cand_ok = (st == 0);
-        const bool best_ok = (b_stat == 0);
-        if (cand_ok && (!best_ok || mse < b_mse)) {
-            b_mse = mse;
-            b_stat = 0;
-            b_win = s;
+    if (b_stat != -999999) {
+        for (int s = 1; s < n_starts; ++s) {
+            const int st = cand_stat[b * n_starts + s];
+            const float mse = cand_mse[b * n_starts + s];
+            if (st == -999999) {
+                b_stat = -999999;
+                b_win = -1;
+                break;
+            }
+            const bool cand_ok = (st == 0);
+            const bool best_ok = (b_stat == 0);
+            if (cand_ok && (!best_ok || mse < b_mse)) {
+                b_mse = mse;
+                b_stat = 0;
+                b_win = s;
+            }
         }
     }
 
     best_stat[b] = b_stat;
     int64_t* const dst = best_states + (size_t)b * (size_t)nsteps;
     if (b_win >= 0 && b_stat == 0) {
-        const uint32_t* const src = cand_st + (size_t)(b * n_starts + b_win) * (size_t)nsteps;
-        for (int t = 0; t < nsteps; ++t) dst[t] = (int64_t)(uint64_t)src[t];
+        const int64_t* const src = cand_st + (size_t)(b * n_starts + b_win) * (size_t)nsteps;
+        for (int t = 0; t < nsteps; ++t) dst[t] = src[t];
     } else {
         for (int t = 0; t < nsteps; ++t) dst[t] = 0;
     }
@@ -3824,6 +3828,7 @@ void encode_tiles_core(
     int64_t* states_out_ptr,
     int* stat_out_ptr
 ) {
+    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
     auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
 
@@ -3904,7 +3909,7 @@ void encode_tiles_core(
         ensure_1d(ws.meta, 4, opts_i32);
         ensure_1d(ws.retry_tasks, n_tasks, opts_i32);
         if (n_starts > 1) {
-            ensure_1d(ws.cand_st, n_tasks * nsteps, opts_i32);
+            ensure_1d(ws.cand_st, n_tasks * nsteps, opts_i64);
             ensure_1d(ws.cand_mse, n_tasks, opts_f32);
             ensure_1d(ws.cand_stat, n_tasks, opts_i32);
         }
@@ -3918,7 +3923,7 @@ void encode_tiles_core(
     io.pool = reinterpret_cast<uint32_t*>(ws_local.pool.data_ptr<int32_t>());
     io.states_out = states_out_ptr;
     io.status_out = stat_out_ptr;
-    io.cand_st = (n_starts > 1) ? reinterpret_cast<uint32_t*>(ws_local.cand_st.data_ptr<int32_t>()) : nullptr;
+    io.cand_st = (n_starts > 1) ? ws_local.cand_st.data_ptr<int64_t>() : nullptr;
     io.cand_mse = (n_starts > 1) ? ws_local.cand_mse.data_ptr<float>() : nullptr;
     io.cand_stat = (n_starts > 1) ? ws_local.cand_stat.data_ptr<int32_t>() : nullptr;
     io.task_ctr = ws_local.meta.data_ptr<int32_t>();
@@ -3996,6 +4001,7 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v16_fused.encode_tiles: kS_c must be in 1..12");
     TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_v16_fused.encode_tiles: L must be in kS_c..32");
     TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v16_fused.encode_tiles: f_bits must be in 0..4");
+    TORCH_CHECK(max_c >= 0 && max_c <= 15, "fitq2_v16_fused.encode_tiles: max_c must be in 0..15");
     TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_v16_fused.encode_tiles: starts must be 1, 2, or 4");
     TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
                 "fitq2_v16_fused.encode_tiles: B * starts exceeds int32 persistent work counter limit");
@@ -4042,11 +4048,15 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
     TORCH_CHECK(mode == MODE_V16_LIN || mode == MODE_V16_TERN,
                 "fitq2_v16_fused.encode_tiles_ldlq: mode must be MODE_V16_LIN (19) or MODE_V16_TERN (17)");
     TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_v16_fused.encode_tiles_ldlq: K must be in 1..2048");
+    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v16_fused.encode_tiles_ldlq: kS_c must be in 1..12");
+    TORCH_CHECK(max_c >= 0 && max_c <= 15, "fitq2_v16_fused.encode_tiles_ldlq: max_c must be in 0..15");
     TORCH_CHECK(starts == 1 || starts == 2 || starts == 4,
                 "fitq2_v16_fused.encode_tiles_ldlq: starts must be 1, 2, or 4");
 
     const int64_t M = X_raw.size(0);
     const int64_t B = M >> 4;
+    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
+                "fitq2_v16_fused.encode_tiles_ldlq: B * starts exceeds int32 persistent work counter limit");
     at::Tensor X_use = (X_raw.stride(1) == 1) ? X_raw : X_raw.contiguous();
     const int64_t x_row_stride = X_use.stride(0);
 

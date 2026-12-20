@@ -13,6 +13,7 @@ import re
 import sqlite3
 from typing import Any
 from urllib.parse import unquote
+import zlib
 
 from fitq.text.session_hygiene import (
     BINARY_OMITTED_TOKEN,
@@ -25,6 +26,7 @@ from fitq.text.session_hygiene import (
     flatten_content_blocks,
     message_char_count,
     normalize_openai_tool_schema,
+    redact_json_value,
     redact_secrets,
     repair_tool_turn_sequence,
     scrub_base64_and_images,
@@ -259,20 +261,23 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict[str, Any]], int]:
     """Read JSONL tolerating truncated or corrupted lines; returns ``(rows, corrupt_line_count)``."""
     rows: list[dict[str, Any]] = []
     corrupt = 0
-    with open_text_ro(path) as f:
-        for raw_line in f:
-            s = raw_line.strip()
-            if not s:
-                continue
-            try:
-                obj = json.loads(s)
-            except json.JSONDecodeError:
-                corrupt += 1
-                continue
-            if isinstance(obj, dict):
-                rows.append(obj)
-            else:
-                corrupt += 1
+    try:
+        with open_text_ro(path) as f:
+            for raw_line in f:
+                s = raw_line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                except json.JSONDecodeError:
+                    corrupt += 1
+                    continue
+                if isinstance(obj, dict):
+                    rows.append(obj)
+                else:
+                    corrupt += 1
+    except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
+        corrupt += 1
     return rows, corrupt
 
 
@@ -291,12 +296,13 @@ def finalize_segment(
     seen_system_blocks: dict[str, int] | None = None,
     category: str = "agentic",
     session_id: str | None = None,
+    prior_omitted_images: int = 0,
 ) -> ParsedSession | None:
     """Apply full hygiene pipeline to one raw message list and return a ``ParsedSession`` or ``None``."""
     cleaned: list[dict[str, Any]] = []
     n_redacted = 0
     n_truncated = 0
-    n_omitted_img = 0
+    n_omitted_img = max(0, int(prior_omitted_images))
 
     for m in raw_messages:
         if not isinstance(m, dict):
@@ -311,10 +317,10 @@ def finalize_segment(
         elif isinstance(content_raw, str):
             txt, _n_img = scrub_base64_and_images(content_raw)
         elif content_raw is None:
-            txt = ""
+            txt, _n_img = "", 0
         else:
             txt, _n_img = scrub_base64_and_images(str(content_raw))
-        n_omitted_img += txt.count(IMAGE_OMITTED_TOKEN) + txt.count(BINARY_OMITTED_TOKEN)
+        n_omitted_img += _n_img
 
         if role == "assistant":
             txt = strip_foreign_thinking(txt)
@@ -384,9 +390,13 @@ def finalize_segment(
     if redact and norm_tools:
         for t in norm_tools:
             fn = t.get("function")
-            if isinstance(fn, dict) and isinstance(fn.get("description"), str):
-                fn["description"], c_red = redact_secrets(fn["description"])
-                n_redacted += c_red
+            if isinstance(fn, dict):
+                if isinstance(fn.get("description"), str):
+                    fn["description"], c_red = redact_secrets(fn["description"])
+                    n_redacted += c_red
+                if "parameters" in fn and fn["parameters"] is not None:
+                    fn["parameters"], c_red = redact_json_value(fn["parameters"])
+                    n_redacted += c_red
 
     norm_cwd = normalize_workspace_uri(cwd)
     eff_project = (project.strip() if isinstance(project, str) and project.strip() else None) or project_name_from_cwd(norm_cwd)
@@ -509,6 +519,7 @@ def parse_claude_jsonl(
     active = _resolve_claude_active_rows(rows, is_subagent=is_subagent)
 
     global_system = ""
+    global_sys_omitted = 0
     global_tools: list[dict[str, Any]] = []
     session_cwd: str | None = None
     for obj in rows:
@@ -518,7 +529,7 @@ def parse_claude_jsonl(
             sh = obj.get("shape") or {}
             if isinstance(sh, dict):
                 if not global_system and sh.get("system"):
-                    global_system, _ = flatten_content_blocks(sh.get("system"))
+                    global_system, global_sys_omitted = flatten_content_blocks(sh.get("system"))
                 if not global_tools and isinstance(sh.get("tools"), list):
                     global_tools = list(sh["tools"])
         if global_system and global_tools and session_cwd:
@@ -542,6 +553,7 @@ def parse_claude_jsonl(
         if not seg:
             continue
         msgs: list[dict[str, Any]] = []
+        seg_omitted_img = global_sys_omitted
         if global_system.strip():
             msgs.append({"role": "system", "content": global_system.strip()})
 
@@ -566,7 +578,8 @@ def parse_claude_jsonl(
                 raw_sys = obj.get("content")
                 if raw_sys is None and isinstance(obj.get("message"), dict):
                     raw_sys = obj["message"].get("content")
-                stxt, _ = flatten_content_blocks(raw_sys)
+                stxt, _n_i = flatten_content_blocks(raw_sys)
+                seg_omitted_img += _n_i
                 if stxt.strip():
                     msgs.append({"role": "system", "content": stxt.strip()})
                 continue
@@ -594,6 +607,7 @@ def parse_claude_jsonl(
                                 cur_asst_texts.append(t.strip())
                         elif btype in ("image", "image_url"):
                             cur_asst_texts.append(IMAGE_OMITTED_TOKEN)
+                            seg_omitted_img += 1
                         elif btype in ("tool_use", "server_tool_use"):
                             tid = str(blk.get("id") or f"call_{len(cur_asst_calls) + 1:04d}")
                             tname = str(blk.get("name") or "").strip()
@@ -622,7 +636,8 @@ def parse_claude_jsonl(
                             btype = str(blk.get("type") or "").strip().lower()
                             if btype == "tool_result":
                                 tid = str(blk.get("tool_use_id") or "")
-                                rc, _ = flatten_content_blocks(blk.get("content"))
+                                rc, _n_i = flatten_content_blocks(blk.get("content"))
+                                seg_omitted_img += _n_i
                                 msgs.append({
                                     "role": "tool",
                                     "tool_call_id": tid,
@@ -630,6 +645,7 @@ def parse_claude_jsonl(
                                 })
                             elif btype in ("image", "image_url", "document"):
                                 user_texts.append(IMAGE_OMITTED_TOKEN)
+                                seg_omitted_img += 1
                             elif btype == "text":
                                 t = blk.get("text")
                                 if isinstance(t, str) and t.strip():
@@ -651,6 +667,7 @@ def parse_claude_jsonl(
             max_system_chars=max_system_chars,
             redact=redact,
             seen_system_blocks=seen_system_blocks,
+            prior_omitted_images=seg_omitted_img,
         )
         if ps is not None:
             sessions.append(ps)
@@ -683,6 +700,7 @@ def parse_claude_export_json(
         if not isinstance(chat_msgs, list) or not chat_msgs:
             continue
         msgs: list[dict[str, Any]] = []
+        conv_omitted_img = 0
         for cm in chat_msgs:
             if not isinstance(cm, dict):
                 continue
@@ -708,6 +726,7 @@ def parse_claude_export_json(
                                 tparts.append(t.strip())
                         elif bt in ("image", "image_url"):
                             tparts.append(IMAGE_OMITTED_TOKEN)
+                            conv_omitted_img += 1
                         elif bt in ("tool_use", "server_tool_use"):
                             tid = str(blk.get("id") or f"call_{len(tcalls) + 1:04d}")
                             tname = str(blk.get("name") or "").strip()
@@ -719,7 +738,8 @@ def parse_claude_export_json(
                                 })
                         elif bt == "tool_result":
                             tid = str(blk.get("tool_use_id") or "")
-                            rc, _ = flatten_content_blocks(blk.get("content"))
+                            rc, _n_i = flatten_content_blocks(blk.get("content"))
+                            conv_omitted_img += _n_i
                             tresults.append({"role": "tool", "tool_call_id": tid, "content": rc})
                     am: dict[str, Any] = {"role": "assistant", "content": "\n".join(tparts).strip()}
                     if tcalls:
@@ -728,7 +748,8 @@ def parse_claude_export_json(
                         msgs.append(am)
                     msgs.extend(tresults)
                 else:
-                    utxt, _ = flatten_content_blocks(cblocks)
+                    utxt, _n_i = flatten_content_blocks(cblocks)
+                    conv_omitted_img += _n_i
                     if utxt:
                         msgs.append({"role": "user", "content": utxt})
             else:
@@ -754,6 +775,7 @@ def parse_claude_export_json(
             max_system_chars=max_system_chars,
             redact=redact,
             seen_system_blocks=seen_system_blocks,
+            prior_omitted_images=conv_omitted_img,
         )
         if ps is not None:
             sessions.append(ps)
@@ -783,8 +805,10 @@ def parse_codex_jsonl(
     )
 
     system_parts: list[str] = []
+    sys_omitted_img = 0
     session_cwd: str | None = None
     segments_msgs: list[list[dict[str, Any]]] = [[]]
+    segments_omitted: list[int] = [0]
     cur_asst_texts: list[str] = []
     cur_asst_calls: list[dict[str, Any]] = []
 
@@ -821,6 +845,7 @@ def parse_codex_jsonl(
             _flush_asst()
             if segments_msgs[-1]:
                 segments_msgs.append([])
+                segments_omitted.append(0)
             continue
 
         if otype == "event_msg":
@@ -848,15 +873,18 @@ def parse_codex_jsonl(
 
         if ptype == "message":
             role = str(payload.get("role") or "").strip().lower()
-            txt, _ = flatten_content_blocks(payload.get("content"))
+            txt, _n_i = flatten_content_blocks(payload.get("content"))
             if role in ("developer", "system"):
+                sys_omitted_img += _n_i
                 if txt:
                     system_parts.append(txt)
             elif role == "user":
                 _flush_asst()
+                segments_omitted[-1] += _n_i
                 if txt:
                     segments_msgs[-1].append({"role": "user", "content": txt})
             elif role == "assistant":
+                segments_omitted[-1] += _n_i
                 if txt:
                     cur_asst_texts.append(txt)
             continue
@@ -890,7 +918,8 @@ def parse_codex_jsonl(
             cid = str(payload.get("call_id") or payload.get("id") or "")
             out_val = payload.get("output", "")
             if isinstance(out_val, list):
-                out_str, _ = flatten_content_blocks(out_val)
+                out_str, _n_i = flatten_content_blocks(out_val)
+                segments_omitted[-1] += _n_i
             elif isinstance(out_val, str):
                 out_str = out_val
             else:
@@ -907,7 +936,7 @@ def parse_codex_jsonl(
     mtime = path.stat().st_mtime if path.exists() else None
     sys_joined = "\n\n".join(system_parts).strip()
     sessions: list[ParsedSession] = []
-    for seg_msgs in segments_msgs:
+    for seg_msgs, seg_om in zip(segments_msgs, segments_omitted):
         if not seg_msgs:
             continue
         full_msgs = ([{"role": "system", "content": sys_joined}] if sys_joined else []) + seg_msgs
@@ -922,6 +951,7 @@ def parse_codex_jsonl(
             max_system_chars=max_system_chars,
             redact=redact,
             seen_system_blocks=seen_system_blocks,
+            prior_omitted_images=sys_omitted_img + seg_om,
         )
         if ps is not None:
             sessions.append(ps)
@@ -945,6 +975,7 @@ def parse_antigravity_jsonl(
         return [], corrupt
 
     msgs: list[dict[str, Any]] = []
+    ag_omitted_img = 0
     # Queue of (call_id, tool_name) awaiting matching tool output steps
     pending_calls: list[tuple[str, str]] = []
     session_cwd: str | None = None
@@ -984,15 +1015,17 @@ def parse_antigravity_jsonl(
             continue
         if src in ("SYSTEM", "SYSTEM_SDK") or otype == "SYSTEM_MESSAGE":
             if not msgs:
-                raw_sys_txt, _ = flatten_content_blocks(obj.get("content"))
+                raw_sys_txt, _n_i = flatten_content_blocks(obj.get("content"))
                 task_brief = _extract_antigravity_system_task(raw_sys_txt)
                 if task_brief:
+                    ag_omitted_img += _n_i
                     msgs.append({"role": "user", "content": task_brief})
             continue
 
         if src in ("USER", "USER_EXPLICIT") or otype == "USER_INPUT":
             pending_calls.clear()
-            txt, _ = flatten_content_blocks(obj.get("content"))
+            txt, _n_i = flatten_content_blocks(obj.get("content"))
+            ag_omitted_img += _n_i
             txt = _clean_antigravity_user_text(txt)
             if txt:
                 msgs.append({"role": "user", "content": txt})
@@ -1001,7 +1034,8 @@ def parse_antigravity_jsonl(
         if otype == "PLANNER_RESPONSE":
             pending_calls.clear()
             # Explicitly ignore hidden `thinking` field; keep visible `content` + `tool_calls`
-            txt, _ = flatten_content_blocks(obj.get("content"))
+            txt, _n_i = flatten_content_blocks(obj.get("content"))
+            ag_omitted_img += _n_i
             step_id = obj.get("step_index", row_idx)
             raw_tcs = obj.get("tool_calls")
             tcs_out: list[dict[str, Any]] = []
@@ -1040,7 +1074,8 @@ def parse_antigravity_jsonl(
                 raw_out = obj.get("content")
                 if raw_out is None:
                     raw_out = obj.get("output", "")
-                out_s, _ = flatten_content_blocks(raw_out)
+                out_s, _n_i = flatten_content_blocks(raw_out)
+                ag_omitted_img += _n_i
                 if not out_s and obj.get("exit_code") is not None:
                     out_s = f"exit_code={obj['exit_code']}"
                 msgs.append({
@@ -1063,6 +1098,7 @@ def parse_antigravity_jsonl(
         max_system_chars=max_system_chars,
         redact=redact,
         seen_system_blocks=seen_system_blocks,
+        prior_omitted_images=ag_omitted_img,
     )
     return ([ps] if ps is not None else []), corrupt
 
@@ -1153,6 +1189,7 @@ def parse_pi_omp_jsonl(
             continue
         msgs: list[dict[str, Any]] = []
         seg_sys_captured = False
+        pi_omitted_img = 0
         if system_text:
             msgs.append({"role": "system", "content": system_text})
             seg_sys_captured = True
@@ -1172,14 +1209,16 @@ def parse_pi_omp_jsonl(
                 if isinstance(secs, dict) and secs:
                     sp_text = "\n\n".join(str(v).strip() for v in secs.values() if v and str(v).strip())
                 else:
-                    sp_text, _ = flatten_content_blocks(m.get("content"))
+                    sp_text, _n_i = flatten_content_blocks(m.get("content"))
+                    pi_omitted_img += _n_i
                 if sp_text.strip():
                     msgs.append({"role": "system", "content": sp_text.strip()})
                     seg_sys_captured = True
                 continue
 
             if role == "user":
-                txt, _ = flatten_content_blocks(m.get("content"))
+                txt, _n_i = flatten_content_blocks(m.get("content"))
+                pi_omitted_img += _n_i
                 if txt:
                     msgs.append({"role": "user", "content": txt})
                 continue
@@ -1205,6 +1244,7 @@ def parse_pi_omp_jsonl(
                                 text_parts.append(t.strip())
                         elif btype_low in ("image", "image_url"):
                             text_parts.append(IMAGE_OMITTED_TOKEN)
+                            pi_omitted_img += 1
                         elif btype in ("toolCall", "tool_use", "tool_call"):
                             tid = str(blk.get("id") or f"call_{len(tool_calls) + 1:04d}")
                             tname = str(blk.get("name") or "").strip()
@@ -1226,7 +1266,8 @@ def parse_pi_omp_jsonl(
 
             if role in ("toolResult", "tool"):
                 tid = str(m.get("toolCallId") or m.get("tool_call_id") or "")
-                txt, _ = flatten_content_blocks(m.get("content"))
+                txt, _n_i = flatten_content_blocks(m.get("content"))
+                pi_omitted_img += _n_i
                 tm: dict[str, Any] = {"role": "tool", "tool_call_id": tid, "content": txt}
                 tname = m.get("toolName") or m.get("name")
                 if isinstance(tname, str) and tname.strip():
@@ -1246,6 +1287,7 @@ def parse_pi_omp_jsonl(
             max_system_chars=max_system_chars,
             redact=redact,
             seen_system_blocks=seen_system_blocks,
+            prior_omitted_images=pi_omitted_img,
         )
         if ps is not None:
             sessions.append(ps)
@@ -1255,8 +1297,11 @@ def parse_pi_omp_jsonl(
 # ---------------------------------------------------------------------------
 # 5. OpenCode (storage/ JSON, SQLite DB, and exported JSON/JSONL)
 # ---------------------------------------------------------------------------
-def _opencode_messages_to_openai(msg_entries: list[tuple[dict[str, Any], list[dict[str, Any]]]]) -> list[dict[str, Any]]:
+def _opencode_messages_to_openai(
+    msg_entries: list[tuple[dict[str, Any], list[dict[str, Any]]]]
+) -> tuple[list[dict[str, Any]], int]:
     msgs: list[dict[str, Any]] = []
+    n_omitted = 0
     for info, parts in msg_entries:
         role = str(info.get("role") or "").strip().lower()
         if role not in ("system", "user", "assistant"):
@@ -1270,7 +1315,8 @@ def _opencode_messages_to_openai(msg_entries: list[tuple[dict[str, Any], list[di
         tool_results: list[dict[str, Any]] = []
 
         if not parts and info.get("content"):
-            c_txt, _ = flatten_content_blocks(info.get("content"))
+            c_txt, _n_i = flatten_content_blocks(info.get("content"))
+            n_omitted += _n_i
             if c_txt:
                 text_parts.append(c_txt)
 
@@ -1289,6 +1335,7 @@ def _opencode_messages_to_openai(msg_entries: list[tuple[dict[str, Any], list[di
                 url = str(part.get("url") or "")
                 if mime.startswith("image/") or url.startswith("data:image/") or ptype in ("image", "image_url"):
                     text_parts.append(IMAGE_OMITTED_TOKEN)
+                    n_omitted += 1
                 elif isinstance(part.get("filename"), str) and part["filename"].strip():
                     text_parts.append(f"[file: {part['filename'].strip()}]")
             elif ptype in ("tool", "tool-invocation", "tool_use"):
@@ -1309,7 +1356,8 @@ def _opencode_messages_to_openai(msg_entries: list[tuple[dict[str, Any], list[di
                         if raw_out is None:
                             raw_out = state.get("error") if state.get("error") is not None else part.get("result", "")
                         if isinstance(raw_out, list):
-                            out_s, _ = flatten_content_blocks(raw_out)
+                            out_s, _n_i = flatten_content_blocks(raw_out)
+                            n_omitted += _n_i
                         elif isinstance(raw_out, str):
                             out_s = raw_out
                         else:
@@ -1332,7 +1380,7 @@ def _opencode_messages_to_openai(msg_entries: list[tuple[dict[str, Any], list[di
             joined = "\n".join(text_parts).strip()
             if joined:
                 msgs.append({"role": role, "content": joined})
-    return msgs
+    return msgs, n_omitted
 
 
 def _opencode_sort_key(info: dict[str, Any], fallback_id: str) -> tuple[float, str]:
@@ -1432,7 +1480,7 @@ def parse_opencode_storage_dir(
             entries.append((_opencode_sort_key(info, mid), info, parts))
 
         entries.sort(key=lambda x: x[0])
-        msgs = _opencode_messages_to_openai([(info, parts) for _, info, parts in entries])
+        msgs, oc_omitted = _opencode_messages_to_openai([(info, parts) for _, info, parts in entries])
         eff_cwd = ses_meta_cwd.get(ses_id_key) or msg_cwd
         eff_proj = project_name_from_cwd(eff_cwd) or ses_meta_proj.get(ses_id_key)
         ps = finalize_segment(
@@ -1447,6 +1495,7 @@ def parse_opencode_storage_dir(
             max_system_chars=max_system_chars,
             redact=redact,
             seen_system_blocks=seen_system_blocks,
+            prior_omitted_images=oc_omitted,
         )
         if ps is not None:
             sessions.append(ps)
@@ -1540,7 +1589,7 @@ def parse_opencode_sqlite(
 
         for sid in sorted(msgs_by_ses.keys()):
             entries = sorted(msgs_by_ses[sid], key=lambda x: x[0])
-            msgs = _opencode_messages_to_openai([(info, parts) for _, info, parts in entries])
+            msgs, oc_omitted = _opencode_messages_to_openai([(info, parts) for _, info, parts in entries])
             eff_cwd = ses_cwd_by_id.get(sid)
             if not eff_cwd:
                 for _, info, _ in entries:
@@ -1560,6 +1609,7 @@ def parse_opencode_sqlite(
                 max_system_chars=max_system_chars,
                 redact=redact,
                 seen_system_blocks=seen_system_blocks,
+                prior_omitted_images=oc_omitted,
             )
             if ps is not None:
                 sessions.append(ps)
@@ -1603,7 +1653,7 @@ def parse_opencode_json_or_jsonl(
             info = item.get("info") if isinstance(item.get("info"), dict) else item
             parts = item.get("parts") if isinstance(item.get("parts"), list) else []
             entries.append((info, parts))
-        msgs = _opencode_messages_to_openai(entries)
+        msgs, oc_omitted = _opencode_messages_to_openai(entries)
         rec_info = rec.get("info") if isinstance(rec.get("info"), dict) else {}
         eff_cwd = _opencode_cwd_from_dict(rec_info) or _opencode_cwd_from_dict(rec)
         eff_proj = project_name_from_cwd(eff_cwd) or (
@@ -1621,6 +1671,7 @@ def parse_opencode_json_or_jsonl(
             max_system_chars=max_system_chars,
             redact=redact,
             seen_system_blocks=seen_system_blocks,
+            prior_omitted_images=oc_omitted,
         )
         if ps is not None:
             sessions.append(ps)

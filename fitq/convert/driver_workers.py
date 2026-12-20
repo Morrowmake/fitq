@@ -592,6 +592,7 @@ def dense_stage_sharded(
 
     parts_by_tag: dict[str, dict] = {}
     deferred: dict[str, dict] = {}
+    completed = False
     try:
         for mt in man["tasks"]:
             tag = mt["tag"]
@@ -632,8 +633,9 @@ def dense_stage_sharded(
                 else:
                     validate_loaded_dense_part(mt, got_list[0])
                     parts_by_tag[tag] = got_list[0]
+        completed = True
     finally:
-        if todo_tasks:
+        if completed and todo_tasks:
             (dcap / f"manifest_{stage:02d}.json").unlink(missing_ok=True)
             for lf in leader_files.values():
                 (dcap / lf).unlink(missing_ok=True)
@@ -1601,7 +1603,12 @@ class WorkerCoordinator:
                     and not (self.work / "layers" / f"{mp.parent.name.split('.')[0]}.pt").exists()
                     for mp in self.capd.glob("L[0-9]*.dshards/manifest_*.json")
                 ) if self.capd.exists() and not self.a.record_to else False
-                cur_state = json.loads(state_p.read_text())
+                try:
+                    cur_state = json.loads(state_p.read_text())
+                except (OSError, json.JSONDecodeError):
+                    time.sleep(idle_sleep)
+                    idle_sleep = min(0.5, idle_sleep * 2.0)
+                    continue
                 cur_phase = cur_state.get("phase")
                 if cur_phase is not None:
                     can_exit = (cur_phase in WORKER_EXIT_PHASES) and not pend and not dshards_left

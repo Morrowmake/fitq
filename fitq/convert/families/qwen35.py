@@ -110,7 +110,8 @@ class Qwen35Arch(DecoderArch):
             ex.forward = grouped_experts_forward.__get__(ex)
             if offload_names:
                 self._mark_offloaded_experts(ex, chunk_size)
-            pin_router(self.router(m.layers[0]), self.st.arch["routers"])
+            if self.st.arch.get("routers"):
+                pin_router(self.router(m.layers[0]), self.st.arch["routers"])
         return m
 
     def run_mtp(self, m, h_final: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:

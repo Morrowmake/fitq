@@ -17,6 +17,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import gzip
 import json
 import os
 from pathlib import Path
@@ -24,6 +25,7 @@ import re
 import sqlite3
 import time
 from typing import Any, Iterator
+import zlib
 
 from fitq.text.session_hygiene import (
     DEFAULT_DEDUP_COSINE,
@@ -346,7 +348,7 @@ def detect_session_file_format(path: Path) -> str | None:
                     objs.append(val)
                     if len(objs) >= 12:
                         break
-    except OSError:
+    except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
         return None
     return _classify_jsonl_objects(objs, path)
 
@@ -1349,15 +1351,36 @@ def collect_sessions(
         stats.estimated_tokens = sum(s.estimated_tokens() for s in emitted)
         stats.sessions_by_harness = {}
         stats.tokens_by_harness = {}
+        stats.repaired_turns = 0
+        stats.secrets_redacted = 0
+        stats.truncated_tool_results = 0
+        stats.omitted_images = 0
+        stats.earliest_timestamp = None
+        stats.latest_timestamp = None
+        weeks_seen = set()
         tool_totals = Counter()
         project_totals = Counter()
         for s in emitted:
             et = s.estimated_tokens()
             stats.sessions_by_harness[s.source] = stats.sessions_by_harness.get(s.source, 0) + 1
             stats.tokens_by_harness[s.source] = stats.tokens_by_harness.get(s.source, 0) + et
+            stats.repaired_turns += s.repaired_turns
+            stats.secrets_redacted += s.secrets_redacted
+            stats.truncated_tool_results += s.truncated_tool_results
+            stats.omitted_images += s.omitted_images
             tool_totals.update(s.tool_counts)
             if s.project:
                 project_totals[s.project] += 1
+            if s.timestamp is not None and s.timestamp > 0:
+                if stats.earliest_timestamp is None or s.timestamp < stats.earliest_timestamp:
+                    stats.earliest_timestamp = s.timestamp
+                if stats.latest_timestamp is None or s.timestamp > stats.latest_timestamp:
+                    stats.latest_timestamp = s.timestamp
+                try:
+                    iso = datetime.fromtimestamp(s.timestamp, tz=timezone.utc).isocalendar()
+                    weeks_seen.add((iso[0], iso[1]))
+                except (OSError, OverflowError, ValueError):
+                    pass
 
     # 4. Optional worktree-collapsed active-repo code slice with shortfall waterfall
     if include_code and emitted:

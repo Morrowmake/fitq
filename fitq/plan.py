@@ -200,9 +200,20 @@ def format_plan_table(plan: dict) -> str:
         )
     vis_note = ("includes " + ", ".join(vis_parts)) if vis_parts else "text-only model"
     tp_str = ", ".join(f"TP={n}" for n in s["native_tp"])
+    rwc = s.get("role_width_constraints") or {}
+    rw_summary = s.get("role_widths") or {}
+    trunk_roles_present = [r for r in rw_summary if r not in ("lm_head", "mixer", "ple_proj")]
+    is_pinned_roles = bool(
+        rwc
+        and trunk_roles_present
+        and all(r in rwc and len(rwc[r]) == 1 for r in trunk_roles_present)
+    )
+    will_solve_with_sens = bool(s.get("is_moe") or plan.get("personalize"))
     is_heuristic_preview = (
         s.get("allocation_source") == "heuristic_no_sensitivity"
         and plan.get("uniform_bits") is None
+        and will_solve_with_sens
+        and not is_pinned_roles
     )
     codes_str = (
         "solved per-layer during fitq convert (pass --sensitivity DIR to preview exact codes)"
@@ -337,15 +348,25 @@ def _fetch_hf_headers_only(repo_id: str) -> Path:
     safe_name = repo_id.replace("/", "__")
     out_dir = cache_root / safe_name
     out_dir.mkdir(parents=True, exist_ok=True)
+    def _atomic_write_bytes(target: Path, data: bytes) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp = target.with_name(f".{target.name}.{os.getpid()}.tmp")
+        try:
+            tmp.write_bytes(data)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+
     try:
         api = HfApi()
         cfg_local = hf_hub_download(repo_id=repo_id, filename="config.json")
-        (out_dir / "config.json").write_bytes(Path(cfg_local).read_bytes())
+        _atomic_write_bytes(out_dir / "config.json", Path(cfg_local).read_bytes())
         files = set(api.list_repo_files(repo_id=repo_id))
         if "model.safetensors.index.json" in files:
             idx_local = hf_hub_download(repo_id=repo_id, filename="model.safetensors.index.json")
             idx_bytes = Path(idx_local).read_bytes()
-            (out_dir / "model.safetensors.index.json").write_bytes(idx_bytes)
+            _atomic_write_bytes(out_dir / "model.safetensors.index.json", idx_bytes)
             wmap = json.loads(idx_bytes.decode("utf-8")).get("weight_map") or {}
             shard_names = sorted(set(wmap.values()))
         else:
@@ -361,8 +382,16 @@ def _fetch_hf_headers_only(repo_id: str) -> Path:
         headers_base = build_hf_headers()
         for sname in shard_names:
             dst = out_dir / sname
-            if dst.is_file() and dst.stat().st_size >= 16:
-                continue
+            if dst.is_file():
+                sz = dst.stat().st_size
+                if sz >= 16:
+                    try:
+                        with open(dst, "rb") as fh:
+                            cached_len = struct.unpack("<Q", fh.read(8))[0]
+                        if cached_len > 0 and sz == 8 + cached_len:
+                            continue
+                    except (OSError, struct.error):
+                        pass
             dst.parent.mkdir(parents=True, exist_ok=True)
             url = hf_hub_url(repo_id=repo_id, filename=sname)
             req_len = urllib.request.Request(url, headers={**headers_base, "Range": "bytes=0-7"})
@@ -378,7 +407,7 @@ def _fetch_hf_headers_only(repo_id: str) -> Path:
                 hdr_bytes = r1.read(hdr_len)
             if len(hdr_bytes) != hdr_len:
                 raise PlanError(f"--model {repo_id!r}: short read on header for {sname} ({len(hdr_bytes)} != {hdr_len})")
-            dst.write_bytes(raw8 + hdr_bytes)
+            _atomic_write_bytes(dst, raw8 + hdr_bytes)
         return out_dir
     except PlanError:
         raise

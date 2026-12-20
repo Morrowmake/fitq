@@ -46,6 +46,7 @@ from fitq.budget.fisher_sens import (
     merge_fisher_shards,
     parse_shard_spec,
     project_single_width_curve,
+    ref_width_for_spec,
     run_fisher_sensitivity,
 )
 from fitq.budget.inspect_model import AllocUnit, inspect_model
@@ -119,12 +120,14 @@ def _aggregate_qbg_layer_scores(
     return exp_dkl, dense_dkl
 
 
-_PAIRED_SCALE_CACHE: dict[tuple[str, str], float] = {}
+_PAIRED_SCALE_CACHE: dict[tuple[str, str, int | None], float] = {}
 
 
 def paired_standin_mse_scale(
     pert_spec: str = DEFAULT_QBG_PERT_SPEC,
     bg_spec: str = DEFAULT_QBG_BG_SPEC,
+    *,
+    rot_in_max: int | None = 128,
 ) -> float:
     """Return exact calibration ratio ``E[e_pert^2] / E[(e_pert - e_bg)^2]`` for shared-rotation stand-ins.
 
@@ -133,7 +136,7 @@ def paired_standin_mse_scale(
     negative for ``fq2_eq`` vs ``fq3_eq``, causing a ~2.007x trunk-vs-head calibration error).
     Measuring the actual paired displacement on the exact shared-rotation stand-ins fixes it.
     """
-    key = (str(pert_spec), str(bg_spec))
+    key = (str(pert_spec), str(bg_spec), rot_in_max)
     if key in _PAIRED_SCALE_CACHE:
         return _PAIRED_SCALE_CACHE[key]
     g = torch.Generator(device="cpu").manual_seed(20261218)
@@ -141,7 +144,7 @@ def paired_standin_mse_scale(
     [(q_bg, _, _, _), (q_pert, _, _, _)] = _rotated_standin_multi_detail(
         w_ref,
         [PROBE_SPECS_20[bg_spec], PROBE_SPECS_20[pert_spec]],
-        seed=0, rot_out=False, rot_in_max=128, compute_dev=torch.device("cpu"),
+        seed=0, rot_out=False, rot_in_max=rot_in_max, compute_dev=torch.device("cpu"),
     )
     e_bg = (q_bg - w_ref).double()
     e_pert = (q_pert - w_ref).double()
@@ -182,7 +185,8 @@ def fuse_qbg_direct_and_fisher(
       - ``lm_head``, ``expert_fisher`` (including blended weights), ``route_counts``, and
         ``routed_energy`` are preserved directly from the 1-Bwd Fisher document.
     """
-    fq2_scale = paired_standin_mse_scale(pert_spec=pert_spec, bg_spec=bg_spec)
+    pert_ref_w = ref_width_for_spec(pert_spec)
+    pert_scale = paired_standin_mse_scale(pert_spec=pert_spec, bg_spec=bg_spec)
 
     fisher_units = fisher_doc.get("units") if isinstance(fisher_doc.get("units"), dict) else {}
     units_by_l: dict[int, list[AllocUnit]] = defaultdict(list)
@@ -223,8 +227,8 @@ def fuse_qbg_direct_and_fisher(
             l_exp = max(1e-9, raw_exp)
             shares = _within_group_fisher_shares(exp_units, fallback_by_numel=False)
             for u in exp_units:
-                u_fq2 = max(1e-12, l_exp * shares[u.uid]) * fq2_scale
-                fused_units[u.uid] = project_single_width_curve(u_fq2, ref_width="fq2", fmt="2.0-dev")
+                u_pert = max(1e-12, l_exp * shares[u.uid]) * pert_scale
+                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0-dev")
 
         if dense_units:
             if l not in qbg_dense_dkl:
@@ -237,8 +241,8 @@ def fuse_qbg_direct_and_fisher(
             l_dense = max(1e-9, raw_dense)
             shares = _within_group_fisher_shares(dense_units, fallback_by_numel=True)
             for u in dense_units:
-                u_fq2 = max(1e-12, l_dense * shares[u.uid]) * fq2_scale
-                fused_units[u.uid] = project_single_width_curve(u_fq2, ref_width="fq2", fmt="2.0-dev")
+                u_pert = max(1e-12, l_dense * shares[u.uid]) * pert_scale
+                fused_units[u.uid] = project_single_width_curve(u_pert, ref_width=pert_ref_w, fmt="2.0-dev")
 
     if "head" in fisher_units and isinstance(fisher_units["head"], dict):
         fused_units["head"] = dict(fisher_units["head"])
@@ -257,7 +261,7 @@ def fuse_qbg_direct_and_fisher(
     return out
 
 
-def _standin_cache_budget_bytes(num_shards: int) -> int:
+def _standin_cache_budget_bytes(num_shards: int, *, max_host_ram_bytes: int | None = None) -> int:
     """Compute safe per-shard CPU cache budget for rotated QBG stand-ins (bytes).
 
     Caps CPU caching strictly under available host/cgroup memory divided across
@@ -273,6 +277,9 @@ def _standin_cache_budget_bytes(num_shards: int) -> int:
     from fitq.convert.runner import available_host_ram_bytes
 
     headroom = available_host_ram_bytes(fallback=None)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        cap_b = int(max_host_ram_bytes)
+        headroom = cap_b if headroom is None else min(headroom, cap_b)
     if headroom is None:
         return 4 << 30
     if headroom < (8 << 30):
@@ -306,6 +313,7 @@ def _build_or_get_qbg_layer_standins(
     pert_spec: str = DEFAULT_QBG_PERT_SPEC,
     remaining_visits_after: int = 1,
     max_cache_bytes: int | None = None,
+    rot_in_max: int | None = 128,
 ) -> tuple[dict[str, dict[int, torch.Tensor]], list[torch.nn.Parameter], list[int], list[int]]:
     """Build or fetch CPU-cached rotated stand-ins (``bg_spec``, ``pert_spec``) for physical layer ``layer_idx``."""
     from fitq.budget.sens_clean import _unit_seed
@@ -364,7 +372,7 @@ def _build_or_get_qbg_layer_standins(
                 continue
             W = managed_params[pidx].data.to(cache_dt)
             res = _rotated_standin_multi_detail(
-                W, pair_specs, seed=seed + p_ord * 17, rot_out=True, rot_in_max=128,
+                W, pair_specs, seed=seed + p_ord * 17, rot_out=True, rot_in_max=rot_in_max,
                 chunk_rows=8192, expert_batch=32, compute_dev=dev,
             )
             q_pert, q_bg = res[0][0], res[1][0]
@@ -464,6 +472,8 @@ def run_looped_qbg_direct(
     offload_experts: str = "auto",
     offload_expert_chunk: int | None = None,
     expert_source: str = "auto",
+    max_host_ram_bytes: int | None = None,
+    single_node: bool = False,
 ) -> dict[str, Any]:
     """Run quantized-background (``fq3_eq``) direct finite-step (``fq2_eq``) forward sweep for looped models."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan
@@ -534,11 +544,15 @@ def run_looped_qbg_direct(
                 own_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="qbg-rd")
                 arch.read_pool = own_pool
             sched_info = arch_schedule_info(arch, n_layers=n_layers)
-            sched, is_looped = sched_info.sched, sched_info.is_looped
+            sched, is_looped, has_history = sched_info.sched, sched_info.is_looped, sched_info.has_history
+            rot_in_max: int | None = None if single_node else 128
+            eff_max_host_ram = (
+                int(max_host_ram_bytes) if (max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0) else None
+            )
             W_head_dev = arch.head_weight().detach().to(dev, dtype=torch.float32)
 
             standin_cache_cpu: dict[int, dict[str, Any]] = {}
-            max_standin_cache_bytes = _standin_cache_budget_bytes(sh_num)
+            max_standin_cache_bytes = _standin_cache_budget_bytes(sh_num, max_host_ram_bytes=eff_max_host_ram)
             chunk_rows = min(B, 8)
             n_chunks = (B + chunk_rows - 1) // chunk_rows
             remaining_visits: dict[int, int] = defaultdict(int)
@@ -550,6 +564,10 @@ def run_looped_qbg_direct(
                 c_scored = scored_next[c0:c1].contiguous()
                 h_bg: torch.Tensor | None = arch.embed(c_ids).to(dev, dtype=torch.float32)
                 active_h: dict[str, torch.Tensor] = {}
+                hist_bg: dict[int, torch.Tensor] = (
+                    {0: arch.history_out(h_bg).detach().cpu()} if has_history else {}
+                )
+                active_hist: dict[str, dict[int, torch.Tensor]] = {}
 
                 pref_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="qbg-pref")
                 fut_next = pref_pool.submit(arch.read_layer, sched[0][0], getattr(arch, "read_pool", None))
@@ -561,7 +579,7 @@ def run_looped_qbg_direct(
                             fut_next = pref_pool.submit(
                                 arch.read_layer, sched[app_idx + 1][0], getattr(arch, "read_pool", None),
                             )
-                        with ple_ctx(arch, [l_i], c_ids, max_bytes=None):
+                        with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
                             layer_mod = arch.build_layer(l_i, dict(raw))
                             del raw
                             if is_moe:
@@ -571,11 +589,21 @@ def run_looped_qbg_direct(
                                 st, standin_cache_cpu, dev, base_seed=seed,
                                 remaining_visits_after=remaining_visits[l_i],
                                 max_cache_bytes=max_standin_cache_bytes,
+                                rot_in_max=rot_in_max,
                             )
 
                             forking_here = [jb for jb in jobs if jb.target_layer == l_i and pass_i == 0]
                             already_active = [jb for jb in jobs if jb.name in active_h]
-                            h_fork_src = h_bg if forking_here else None
+                            if has_history:
+                                need_hist = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
+                                bg_packed = arch.history_pack(
+                                    app_idx, {j: hist_bg[j].to(dev, torch.float32) for j in need_hist},
+                                )
+                                h_fork_src = bg_packed if forking_here else None
+                            else:
+                                need_hist = []
+                                bg_packed = None
+                                h_fork_src = h_bg if forking_here else None
 
                             groups: dict[tuple[str, str], list[tuple[str, bool]]] = defaultdict(list)
                             bg_sp = DEFAULT_QBG_BG_SPEC
@@ -596,24 +624,51 @@ def run_looped_qbg_direct(
                                 _apply_qbg_weight_config(managed_params, w_maps, exp_pidxs, dense_pidxs, exp_sp, dense_sp)
                                 for sname, is_fork in groups[(exp_sp, dense_sp)]:
                                     if sname == "__bg__":
-                                        assert h_bg is not None
-                                        hin = h_bg
-                                        h_bg = None
-                                        h_bg = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
-                                        del hin
+                                        if has_history:
+                                            assert bg_packed is not None
+                                            h_bg = run_app(arch, layer_mod, l_i, bg_packed, c_ids, app_idx, is_looped)
+                                            hist_bg[app_idx + 1] = arch.history_out(h_bg).detach().cpu()
+                                        else:
+                                            assert h_bg is not None
+                                            hin = h_bg
+                                            h_bg = None
+                                            h_bg = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
+                                            del hin
                                     elif is_fork:
                                         assert h_fork_src is not None
-                                        active_h[sname] = run_app(arch, layer_mod, l_i, h_fork_src, c_ids, app_idx, is_looped)
+                                        y_out = run_app(arch, layer_mod, l_i, h_fork_src, c_ids, app_idx, is_looped)
+                                        active_h[sname] = y_out
+                                        if has_history:
+                                            active_hist[sname] = {app_idx + 1: arch.history_out(y_out).detach().cpu()}
                                     else:
-                                        hin = active_h.pop(sname)
-                                        active_h[sname] = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
-                                        del hin
+                                        if has_history:
+                                            s_hist = active_hist[sname]
+                                            s_packed = arch.history_pack(
+                                                app_idx,
+                                                {j: (s_hist[j] if j in s_hist else hist_bg[j]).to(dev, torch.float32) for j in need_hist},
+                                            )
+                                            y_out = run_app(arch, layer_mod, l_i, s_packed, c_ids, app_idx, is_looped)
+                                            del s_packed
+                                            active_h[sname] = y_out
+                                            s_hist[app_idx + 1] = arch.history_out(y_out).detach().cpu()
+                                        else:
+                                            hin = active_h.pop(sname)
+                                            active_h[sname] = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
+                                            del hin
 
-                            del h_fork_src, w_maps
+                            if has_history:
+                                expired = [j for j in list(hist_bg.keys()) if sched_info.last_use.get(j, -1) <= app_idx]
+                                for j in expired:
+                                    hist_bg.pop(j, None)
+                                    for s_hist in active_hist.values():
+                                        s_hist.pop(j, None)
+                            del h_fork_src, bg_packed, w_maps
                             release_layer_mod(arch, layer_mod)
                             del layer_mod
                 finally:
                     pref_pool.shutdown(wait=True)
+                hist_bg.clear()
+                active_hist.clear()
 
                 finals: dict[str, torch.Tensor] = {}
                 assert h_bg is not None
@@ -697,7 +752,7 @@ def run_looped_hybrid_sensitivity(
         model_dir, text_dir, device=device, model_settings=model_settings,
         qbg_rows=qbg_rows, qbg_max_tokens=qbg_max_tokens, seed=seed, shard=shard,
         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
-        expert_source=expert_source,
+        expert_source=expert_source, max_host_ram_bytes=max_host_ram_bytes, single_node=single_node,
     )
 
     fisher_out = out_path / "fisher"
@@ -743,6 +798,7 @@ def run_looped_hybrid_sensitivity(
     doc = fuse_qbg_direct_and_fisher(
         exp_dkl, dense_dkl, fisher_res["document"], list(info["units"]),
         n_layers=int(info["n_layers"]), depth_rebalance_beta=depth_rebalance_beta, qbg_meta=qbg_meta,
+        pert_spec=qbg_res["pert_spec"], bg_spec=qbg_res["bg_spec"],
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -816,6 +872,7 @@ def merge_looped_hybrid_shards(shard_inputs: list[str | Path], out_dir: Path | s
     doc = fuse_qbg_direct_and_fisher(
         exp_dkl, dense_dkl, fisher_merged["document"], list(info["units"]),
         n_layers=n_layers, depth_rebalance_beta=depth_beta, qbg_meta=qbg_meta,
+        pert_spec=ref["qbg"]["pert_spec"], bg_spec=ref["qbg"]["bg_spec"],
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)

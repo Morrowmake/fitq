@@ -4372,7 +4372,9 @@ DevInfo ensure_dev_info(int dev) {
         info.occ_fq1p5_2k      = query_hip_occ(fitq2_v8_fast_kernel<MODE_Q2, 12, 2048, 128, 4>,   128, LayV8<MODE_Q2, 12, 2048, 128>::total);
 #else
         cudaDeviceProp prop{};
-        cudaGetDeviceProperties(&prop, dev);
+        cudaError_t perr = cudaGetDeviceProperties(&prop, dev);
+        TORCH_CHECK(perr == cudaSuccess, "fitq2_v8_fused: cudaGetDeviceProperties failed on device ",
+                    dev, ": ", cudaGetErrorString(perr));
         info.sm_count = prop.multiProcessorCount;
         info.max_smem = (int)prop.sharedMemPerBlockOptin;
         const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688); // 99 KiB GPUs (sm_86/sm_89/sm_120)
@@ -4718,12 +4720,20 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     const int64_t nsteps = X.size(1);
     TORCH_CHECK(X.size(2) == V, "fitq2_v8_fused.encode_tiles: X.size(2) != V");
     TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_v8_fused.encode_tiles: V must be 4, 8, or 16");
+    TORCH_CHECK(
+        (V == 4 && (mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4)) ||
+        (V == 8 && (mode == MODE_U4_V8 || mode == MODE_Q2)) ||
+        (V == 16 && (mode == MODE_V16_TERN || mode == MODE_V16_LIN)),
+        "fitq2_v8_fused.encode_tiles: invalid (mode, V) combination"
+    );
     TORCH_CHECK(nsteps >= 4 && nsteps <= V8_MAX_NSTEPS && (nsteps % 4 == 0),
                 "fitq2_v8_fused.encode_tiles: nsteps must be in 4..64 and a multiple of 4");
     TORCH_CHECK(K >= 1 && K <= V8_MAX_K, "fitq2_v8_fused.encode_tiles: K must be in 1..2048");
     TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v8_fused.encode_tiles: kS_c must be in 1..12");
     TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_v8_fused.encode_tiles: L must be in kS_c..32");
     TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v8_fused.encode_tiles: f_bits must be in 0..4");
+    TORCH_CHECK(max_c >= 0 && max_c <= 255 && !(V == 16 && max_c > 15),
+                "fitq2_v8_fused.encode_tiles: max_c out of range for V");
     TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_v8_fused.encode_tiles: starts must be 1, 2, or 4");
     TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
                 "fitq2_v8_fused.encode_tiles: B * starts exceeds int32 persistent work counter limit");
@@ -4767,12 +4777,18 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
                 "fitq2_v8_fused.encode_tiles_ldlq: X_raw must be [M, 16] with M % 16 == 0");
     TORCH_CHECK(V == 8 && L == 32 && f_bits == 0,
                 "fitq2_v8_fused.encode_tiles_ldlq: requires V=8, L=32, f_bits=0");
+    TORCH_CHECK(mode == MODE_U4_V8 || mode == MODE_Q2,
+                "fitq2_v8_fused.encode_tiles_ldlq: mode must be MODE_U4_V8 (16) or MODE_Q2 (1)");
     TORCH_CHECK(K >= 1 && K <= V8_MAX_K, "fitq2_v8_fused.encode_tiles_ldlq: K must be in 1..2048");
+    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v8_fused.encode_tiles_ldlq: kS_c must be in 1..12");
+    TORCH_CHECK(max_c >= 0 && max_c <= 255, "fitq2_v8_fused.encode_tiles_ldlq: max_c must be in 0..255");
     TORCH_CHECK(starts == 1 || starts == 2 || starts == 4,
                 "fitq2_v8_fused.encode_tiles_ldlq: starts must be 1, 2, or 4");
 
     const int64_t M = X_raw.size(0);
     const int64_t B = M >> 4;
+    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
+                "fitq2_v8_fused.encode_tiles_ldlq: B * starts exceeds int32 persistent work counter limit");
     at::Tensor X_use = (X_raw.stride(1) == 1) ? X_raw : X_raw.contiguous();
     const int64_t x_row_stride = X_use.stride(0);
 
@@ -4879,6 +4895,14 @@ at::Tensor decode(
     TORCH_CHECK(states.is_cuda(), "fitq2_v8_fused.decode: states must be a CUDA tensor");
     TORCH_CHECK(states.dtype() == torch::kInt64, "fitq2_v8_fused.decode: states must be int64");
     TORCH_CHECK(states.dim() >= 1, "fitq2_v8_fused.decode: states must have dim >= 1");
+    TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_v8_fused.decode: V must be 4, 8, or 16");
+    TORCH_CHECK(
+        (V == 4 && (mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4)) ||
+        (V == 8 && (mode == MODE_U4_V8 || mode == MODE_Q2)) ||
+        (V == 16 && (mode == MODE_V16_TERN || mode == MODE_V16_LIN)),
+        "fitq2_v8_fused.decode: invalid (mode, V) combination"
+    );
+    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v8_fused.decode: f_bits must be in 0..4");
     states = states.contiguous();
     const int64_t nsteps = states.size(-1);
     const int64_t N_seq = states.numel() / std::max<int64_t>(1, nsteps);

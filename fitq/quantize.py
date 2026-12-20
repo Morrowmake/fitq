@@ -239,12 +239,12 @@ def plan_signature(plan: dict) -> str:
     payload = {
         "model": str(Path(plan["model"]).resolve()),
         "model_settings": plan.get("model_settings"),
-        "quality": plan.get("quality"),
         **({"fast_conversion": True} if plan.get("fast_conversion") else {}),
+        **({"shard_gb": float(plan["shard_gb"])} if plan.get("shard_gb") else {}),
+        **({"effort": plan.get("effort")} if plan.get("effort") is not None else {}),
         **({"sensitivity_method": plan.get("sensitivity_method")} if plan.get("sensitivity_method") not in (None, "legacy") else {}),
         **({"max_expert_codes_per_layer": plan.get("max_expert_codes_per_layer")} if plan.get("max_expert_codes_per_layer") is not None else {}),
         **({"expert_safe_floor": True} if plan.get("expert_safe_floor") else {}),
-        **({"personal_layer_weight": float(plan["personal_layer_weight"])} if plan.get("personal_layer_weight") is not None else {}),
         **({"personalize_sha256": plan.get("personalize_sha256")} if plan.get("personalize_sha256") else {}),
         **({"calib_sources_sha256": plan.get("calib_sources_sha256")} if plan.get("calib_sources_sha256") else {}),
         "vision": plan.get("vision"),
@@ -1475,19 +1475,15 @@ def _patch_convert_argv_from_plan_map(
             fmt_in_out = (
                 out[out.index("--format") + 1]
                 if ("--format" in out and out.index("--format") + 1 < len(out))
-                else "1.0"
+                else "2.0-dev"
             )
             new_code = default_code(rec["bits"], snapshot=fmt_in_out)
             if "--effort" in out:
                 e_idx = out.index("--effort")
                 cur_eff = out[e_idx + 1]
-                cur_ok = (cur_eff == "2x" and new_code in ASYM_MAX_EFFORT) or (
-                    new_code is not None and effort_ok(new_code, cur_eff, snapshot=fmt_in_out)
-                )
+                cur_ok = new_code is not None and effort_ok(new_code, cur_eff, snapshot=fmt_in_out)
                 if not cur_ok:
                     del out[e_idx : e_idx + 2]
-            elif new_code is not None and (new_code in ASYM_MAX_EFFORT or effort_ok(new_code, "2x", snapshot=fmt_in_out)):
-                out += ["--effort", "2x"]
     if rec.get("needs_lowbit") and "--allow-lowbit" not in out:
         out.append("--allow-lowbit")
     if rec.get("per_expert") and "--allow-split-groups" not in out:
@@ -1693,6 +1689,7 @@ def main(argv: list[str] | None = None) -> int:
     work_dir, out_dir, gpus = Path(plan["work"]), Path(plan["out"]), list(plan.get("gpus") or [])
     has_plan_map = any(s["name"] == "plan_map" for s in plan["stages"])
     has_ingest = any(s["name"] == "ingest" for s in plan["stages"])
+    has_personal_blend = any(s["name"] == "blend_personal_calib" for s in plan["stages"])
     if auto_map_doc is not None and "auto_width_map" in plan and not has_plan_map:
         automap.write_width_map(auto_map_doc, Path(plan["auto_width_map"]["path"]))
 
@@ -1730,7 +1727,12 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         if stage.get("disk_error"):
                             raise QuantizeError(str(stage["disk_error"]))
-                        eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib") if has_ingest else stage
+                        if has_personal_blend:
+                            eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib_personal_blend")
+                        elif has_ingest:
+                            eff_stage = _patch_hout_rows_from_ingest(stage, work_dir / "calib")
+                        else:
+                            eff_stage = stage
                         state["hout_exec_plan"] = eff_stage
                         _write_pipeline_state(state_path, state)
                     if a.hout_segment is not None:

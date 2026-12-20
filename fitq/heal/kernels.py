@@ -622,8 +622,69 @@ class _Plain8MatmulSTEFn(torch.autograd.Function):
 
 
 # =============================================================================
-# 5. Analytic Chunked Vocabulary KL Gradient (Zero [C, V] Autograd Graph)
+# 5. Shared Head Logits & Analytic Chunked Vocabulary KL Gradient
 # =============================================================================
+def _arch_head_logit_params(arch: Any) -> tuple[float | None, float | None, int | None]:
+    """Extract optional ``(logit_scale, softcap, unpadded_vocab)`` from ``arch``."""
+    sc_key = getattr(getattr(getattr(arch, "st", None), "caps", None), "logit_scale_key", None)
+    logit_scale = getattr(getattr(arch, "tc", None), sc_key, None) if sc_key else None
+    cap_key = getattr(getattr(getattr(arch, "st", None), "caps", None), "logit_softcap_key", None)
+    softcap = getattr(getattr(arch, "tc", None), cap_key, None) if cap_key else None
+    if softcap is None:
+        softcap = getattr(getattr(arch, "tc", None), "final_logit_softcapping", None)
+    unpadded = getattr(arch, "unpadded", None)
+    return (
+        float(logit_scale) if logit_scale is not None else None,
+        float(softcap) if softcap else None,
+        int(unpadded) if unpadded is not None else None,
+    )
+
+
+def compute_head_logits(
+    qa: torch.Tensor,
+    *,
+    arch: Any,
+    q_head_hi: torch.Tensor,
+    head_u: RHT | None,
+    a8_block_size: int | None,
+    q_head_lo: torch.Tensor | None = None,
+    return_cap_tanh: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor | None]:
+    """Compute quantized head logits with optional A8 STE, ``unpadded`` slicing, ``logit_scale``, and ``softcap``."""
+    logit_scale, softcap, unpadded = _arch_head_logit_params(arch)
+    q_h_hi = q_head_hi[:unpadded] if (unpadded is not None and q_head_hi.shape[0] > unpadded) else q_head_hi
+    q_h_lo = (
+        (q_head_lo[:unpadded] if (unpadded is not None and q_head_lo.shape[0] > unpadded) else q_head_lo)
+        if q_head_lo is not None
+        else None
+    )
+
+    if head_u is not None:
+        if q_h_lo is not None and qa.is_cuda:
+            a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=torch.float32)
+            a_hi = a_sc.to(torch.bfloat16)
+            a_lo = (a_sc - a_hi.float()).to(torch.bfloat16)
+            ql_raw = mm_f32(a_hi, q_h_hi.T) + mm_f32(a_lo, q_h_hi.T) + mm_f32(a_hi, q_h_lo.T)
+        else:
+            a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=torch.bfloat16)
+            if a_sc.is_cuda and q_h_hi.dtype == torch.bfloat16:
+                ql_raw = F.linear(a_sc.to(torch.bfloat16), q_h_hi).float()
+            else:
+                ql_raw = F.linear(a_sc.float(), q_h_hi.float())
+    else:
+        ql_raw = F.linear(qa.to(q_h_hi.dtype), q_h_hi).float()
+
+    ql = ql_raw * logit_scale if logit_scale is not None else ql_raw
+    t_cap: torch.Tensor | None = None
+    if softcap is not None:
+        t_cap = torch.tanh(ql / softcap)
+        ql = t_cap * softcap
+
+    if return_cap_tanh:
+        return ql, t_cap
+    return ql
+
+
 @torch.no_grad()
 def chunked_vocab_kl_grad(
     act: torch.Tensor,
@@ -646,18 +707,10 @@ def chunked_vocab_kl_grad(
     n_tok = int(act.shape[0])
     act_grad = torch.empty_like(act)
     fwd_sum = 0.0
-    rev_sum = 0.0
     inv_tok = float(sign) / float(max(1, int(total_step_tokens)))
 
-    # Detect optional logit scale / softcap / unpadded slicing from arch
-    sc_key = getattr(getattr(getattr(arch, "st", None), "caps", None), "logit_scale_key", None)
-    logit_scale = getattr(getattr(arch, "tc", None), sc_key, None) if sc_key else None
-    cap_key = getattr(getattr(getattr(arch, "st", None), "caps", None), "logit_softcap_key", None)
-    softcap = getattr(getattr(arch, "tc", None), cap_key, None) if cap_key else None
-    if softcap is None:
-        softcap = getattr(getattr(arch, "tc", None), "final_logit_softcapping", None)
-    unpadded = getattr(arch, "unpadded", None)
-    q_h_hi = q_head_hi[:unpadded] if (unpadded is not None and q_head_hi.shape[0] > int(unpadded)) else q_head_hi
+    logit_scale, _softcap, unpadded = _arch_head_logit_params(arch)
+    q_h_hi = q_head_hi[:unpadded] if (unpadded is not None and q_head_hi.shape[0] > unpadded) else q_head_hi
 
     # Stage offloaded orig_head ONCE per microbatch instead of once per logit_chunk
     oh_dev = orig_head.to(dev, non_blocking=True) if orig_head.device != dev else orig_head
@@ -673,22 +726,14 @@ def chunked_vocab_kl_grad(
             p_o = lp_o.exp()
             del ol
 
-            if head_u is not None:
-                a_sc = quantize_activation_a8_ste(qa, head_u, a8_block_size, out_dtype=torch.bfloat16)
-                if a_sc.is_cuda and q_h_hi.dtype == torch.bfloat16:
-                    ql_raw = F.linear(a_sc.to(torch.bfloat16), q_h_hi).float()
-                else:
-                    ql_raw = F.linear(a_sc.float(), q_h_hi.float())
-            else:
-                ql_raw = F.linear(qa.to(q_h_hi.dtype), q_h_hi).float()
-
-            ql = ql_raw * float(logit_scale) if logit_scale is not None else ql_raw
-            if softcap:
-                cap_f = float(softcap)
-                t_cap = torch.tanh(ql / cap_f)
-                ql = t_cap * cap_f
-            else:
-                t_cap = None
+            ql, t_cap = compute_head_logits(
+                qa,
+                arch=arch,
+                q_head_hi=q_h_hi,
+                head_u=head_u,
+                a8_block_size=a8_block_size,
+                return_cap_tanh=True,
+            )
 
             lp_q = F.log_softmax(ql, dim=-1)
             p_q = lp_q.exp()
@@ -705,7 +750,7 @@ def chunked_vocab_kl_grad(
                 grad_ql = grad_ql * (1.0 - t_cap * t_cap)
                 del t_cap
             if logit_scale is not None:
-                grad_ql = grad_ql * float(logit_scale)
+                grad_ql = grad_ql * logit_scale
 
             del lp_o, p_o, lp_q, p_q, fwd_kl
 
@@ -724,4 +769,4 @@ def chunked_vocab_kl_grad(
         if orig_head.device != dev:
             del oh_dev
 
-    return act_grad, fwd_sum, rev_sum
+    return act_grad, fwd_sum, 0.0

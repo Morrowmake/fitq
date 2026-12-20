@@ -45,6 +45,11 @@ _ALIGNED_PART_SUFFIXES = (".streams", ".q", ".s_row", ".scales")
 _SAFETENSORS_SHARD_RE = re.compile(r"^[A-Za-z0-9_.\-]+\.safetensors$")
 
 
+def _needs_align_256(st_name: str, nbytes: int, force_align_256: bool = False) -> bool:
+    """True when a safetensors entry must start on a 256-byte boundary (shared writer/reader rule)."""
+    return bool(force_align_256) or nbytes >= ALIGN_V2 or st_name.endswith(_ALIGNED_PART_SUFFIXES)
+
+
 def is_pad_tensor_name(st_name: str) -> bool:
     """True for internal zero-filled alignment padding tensors inside FITQ 2.0 safetensors shards."""
     return st_name == SHARD_PAD_TENSOR or st_name.startswith(PAD_TENSOR_PREFIX)
@@ -124,7 +129,7 @@ def safetensors_part_spec(
             raise HxFormatError(f"{name}: unknown exact dtype {dt!r}")
         sh = [int(x) for x in shape]
         nb = math.prod(sh) * DTYPE_ITEMSIZE[dt]
-        return name, dt, sh, nb, nb >= ALIGN_V2
+        return name, dt, sh, nb, _needs_align_256(name, nb)
 
     if kind == "signs":
         if part_name != "bits":
@@ -237,11 +242,11 @@ def build_safetensors_shard_layout(
 
     # 3-bucket deterministic layout:
     #   Bucket 1: exact 256-byte multiples (0 pad tensors needed!)
-    #   Bucket 2: non-multiples that require 256-byte alignment (quantized weights/scales or >= 256 B)
+    #   Bucket 2: non-multiples that require 256-byte alignment (quantized weights/scales, aligned suffixes, or >= 256 B)
     #   Bucket 3: tiny odd tensors (< 256 B, grouped contiguously at shard end)
     b1 = sorted((it for it in items if it[5] % ALIGN_V2 == 0), key=lambda it: it[2])
-    b2 = sorted((it for it in items if it[5] % ALIGN_V2 != 0 and it[6]), key=lambda it: it[2])
-    b3 = sorted((it for it in items if it[5] % ALIGN_V2 != 0 and not it[6]), key=lambda it: it[2])
+    b2 = sorted((it for it in items if it[5] % ALIGN_V2 != 0 and _needs_align_256(it[2], it[5], it[6])), key=lambda it: it[2])
+    b3 = sorted((it for it in items if it[5] % ALIGN_V2 != 0 and not _needs_align_256(it[2], it[5], it[6])), key=lambda it: it[2])
 
     st_hdr_base: dict[str, Any] = {
         "__metadata__": {

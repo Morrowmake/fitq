@@ -20,7 +20,7 @@ import torch.nn.functional as F
 
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.arch import load_arch
-from fitq.convert.runtime.compat import mm_f32
+from fitq.convert.runner import arch_schedule_info, run_app
 from fitq.eval import _load_eval_tokens
 from fitq.eval_weights import (
     _apply_hx_layer,
@@ -32,7 +32,7 @@ from fitq.eval_weights import (
     _with_module_overrides,
 )
 from fitq.format.container import HxFile
-from fitq.heal.kernels import quantize_activation_a8_ste
+from fitq.heal.kernels import compute_head_logits
 from fitq.text import ingest as text_ingest
 
 _WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -53,21 +53,29 @@ def _path_content_fingerprint(p: Path) -> str:
         return h.hexdigest()
     if rp.is_dir():
         h.update(b"dir:")
-        for fname in (
+        known_files = (
             "manifest.json",
             "meta.json",
             "config.json",
             "tokenizer.json",
             "tokenizer_config.json",
+            "tokenizer.model",
+            "vocab.json",
+            "spiece.model",
+            "merges.txt",
+            "special_tokens_map.json",
             "chat_template.jinja",
             "model.safetensors.index.json",
             "tokens.pt",
             "kl_mask.pt",
             "score_mask.pt",
             "valid_mask.pt",
-        ):
+        )
+        hashed_known = False
+        for fname in known_files:
             fp = rp / fname
             if fp.is_file():
+                hashed_known = True
                 h.update(fname.encode("utf-8") + b"\0")
                 with open(fp, "rb") as f:
                     while True:
@@ -86,6 +94,26 @@ def _path_content_fingerprint(p: Path) -> str:
                     if sz > 65536:
                         f.seek(max(0, sz - 65536))
                         h.update(f.read(65536))
+        # For non-prebuilt text/jsonl directories (no tokens.pt, no safetensors), hash actual file entries
+        if not (rp / "tokens.pt").is_file() and not st_files:
+            known_set = set(known_files)
+            data_exts = (".jsonl", ".gz", ".txt", ".json", ".parquet")
+            extra_files = sorted(
+                f for f in rp.rglob("*")
+                if f.is_file()
+                and f.name not in known_set
+                and (not hashed_known or any(f.name.endswith(ext) for ext in data_exts))
+            )
+            for ef in extra_files:
+                rel = ef.relative_to(rp).as_posix()
+                sz = ef.stat().st_size
+                h.update(f"f:{rel}:{sz}\0".encode("utf-8"))
+                with open(ef, "rb") as f:
+                    while True:
+                        buf = f.read(1 << 20)
+                        if not buf:
+                            break
+                        h.update(buf)
         return h.hexdigest()
     h.update(f"missing:{rp}".encode("utf-8"))
     return h.hexdigest()
@@ -100,9 +128,11 @@ def teacher_cache_fingerprint(
     val_rows: int,
     seq_len: int,
     seed: int = 42,
+    guard_src: Path | str | None = None,
+    guard_rows: int = 28,
 ) -> str:
-    """Content-bound fingerprint invalidating TeacherCache on any model, text, mask, or sizing change."""
-    payload = {
+    """Content-bound fingerprint invalidating TeacherCache on any model, text, guard, mask, or sizing change."""
+    payload: dict[str, Any] = {
         "mask_semantics": _TEACHER_CACHE_MASK_SEMANTICS,
         "orig_fp": _path_content_fingerprint(orig_dir),
         "train_fp": _path_content_fingerprint(train_src),
@@ -112,6 +142,9 @@ def teacher_cache_fingerprint(
         "seq_len": int(seq_len),
         "seed": int(seed),
     }
+    if guard_src is not None:
+        payload["guard_fp"] = _path_content_fingerprint(Path(guard_src))
+        payload["guard_rows"] = int(guard_rows)
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
 def _doc_text(obj: dict[str, Any]) -> str:
@@ -620,10 +653,12 @@ def compute_teacher_ref_activations_shard(
     if device.type == "cuda":
         torch.cuda.empty_cache()
 
+    sched_info = arch_schedule_info(arch)
+    n_apps = len(sched_info.sched)
     read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tcache")
     arch.read_pool = read_pool
     try:
-        for l in range(n_layers):
+        for app_idx, (l, _pass_idx) in enumerate(sched_info.sched):
             raw = arch.read_layer(l, read_pool)
             layer = arch.build_layer(l, raw=raw)
             del raw
@@ -645,13 +680,13 @@ def compute_teacher_ref_activations_shard(
                     finally:
                         layer.ple.ple_embedding.cur = None
                 else:
-                    yb = arch.run_layer(layer, l, xb, ids=ids_shard[r0:r1])
+                    yb = run_app(arch, layer, l, xb, ids_shard[r0:r1], app_idx, sched_info.is_looped)
                 h_buf[r0:r1].copy_(yb.cpu())
                 del xb, yb
             del layer
-            if (l + 1) % 16 == 0 or l == n_layers - 1:
+            if (app_idx + 1) % 16 == 0 or app_idx == n_apps - 1:
                 print(
-                    f"  [TeacherCache {rank_label}] L{l:02d}/{n_layers - 1} ({N_all} rows) elapsed={time.time() - t0:.1f}s",
+                    f"  [TeacherCache {rank_label}] L{l:02d} ({app_idx + 1}/{n_apps}) ({N_all} rows) elapsed={time.time() - t0:.1f}s",
                     flush=True,
                 )
     finally:
@@ -799,6 +834,7 @@ def assemble_teacher_cache(
         "meta": {
             "orig_dir": str(orig_dir),
             "orig_fp": _path_content_fingerprint(orig_dir),
+            "seq_len": int(tr_ids.shape[1]),
             "train_rows": n_tr,
             "val_rows": n_va,
             "guard_val_rows": n_gu,
@@ -826,6 +862,11 @@ def teacher_cache_is_current(
     *,
     expected_fingerprint: str | None = None,
     expected_orig_dir: Path | None = None,
+    expected_seq_len: int | None = None,
+    expected_train_rows: int | None = None,
+    expected_val_rows: int | None = None,
+    expected_guard_path: Path | str | None = None,
+    expected_guard_rows: int | None = None,
 ) -> bool:
     """Return True iff ``cache_path`` exists, carries current causal mask semantics, and matches model/fingerprint."""
     if not cache_path.is_file():
@@ -843,6 +884,29 @@ def teacher_cache_is_current(
         return False
     if expected_fingerprint is not None and meta.get("fingerprint") != expected_fingerprint:
         return False
+    if expected_seq_len is not None:
+        req_sl = meta.get("requested_seq_len")
+        if req_sl is not None:
+            if int(req_sl) != int(expected_seq_len):
+                return False
+        else:
+            tr_obj = obj.get("train")
+            if isinstance(tr_obj, dict) and "ids" in tr_obj and int(tr_obj["ids"].shape[1]) != int(expected_seq_len):
+                return False
+    if expected_train_rows is not None and meta.get("requested_train_rows") is not None:
+        if int(meta["requested_train_rows"]) != int(expected_train_rows):
+            return False
+    if expected_val_rows is not None and meta.get("requested_val_rows") is not None:
+        if int(meta["requested_val_rows"]) != int(expected_val_rows):
+            return False
+    if expected_guard_path is not None:
+        if "guard_val" not in obj:
+            return False
+        if meta.get("guard_fp") != _path_content_fingerprint(Path(expected_guard_path)):
+            return False
+        if expected_guard_rows is not None and meta.get("requested_guard_rows") is not None:
+            if int(meta["requested_guard_rows"]) != int(expected_guard_rows):
+                return False
     return True
 
 
@@ -866,11 +930,8 @@ def build_teacher_cache(
     want_fp = teacher_cache_fingerprint(
         orig_dir, train_src, val_src,
         train_rows=train_rows, val_rows=val_rows, seq_len=seq_len, seed=seed,
+        guard_src=guard_src, guard_rows=guard_rows,
     )
-    if guard_src is not None:
-        want_fp = hashlib.sha256(
-            f"{want_fp}|guard={_path_content_fingerprint(Path(guard_src))}|gr={int(guard_rows)}".encode("utf-8")
-        ).hexdigest()
     if cache_path is not None and cache_path.is_file():
         if teacher_cache_is_current(cache_path, expected_fingerprint=want_fp):
             print(f"[TeacherCache] Reusing verified cache: {cache_path}", flush=True)
@@ -905,6 +966,12 @@ def build_teacher_cache(
     )
     st_meta = dict(st)
     st_meta["fingerprint"] = want_fp
+    st_meta["requested_train_rows"] = int(train_rows)
+    st_meta["requested_val_rows"] = int(val_rows)
+    st_meta["requested_seq_len"] = int(seq_len)
+    st_meta["requested_guard_rows"] = int(guard_rows) if guard_src is not None else 0
+    if guard_src is not None:
+        st_meta["guard_fp"] = _path_content_fingerprint(Path(guard_src))
     cache_obj = assemble_teacher_cache(
         orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb,
         meta_extra=st_meta, guard_ids=gu_ids, guard_sm=gu_sm, guard_cats=gu_cats,
@@ -940,11 +1007,23 @@ def compute_exact_streaming_val_b0(
     pred_len = S - 1
 
     arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16)
+    sched_info = arch_schedule_info(arch)
     with HxFile(quant_path, device=device) as hx:
         a8_blk = a8_block_size_for(hx.meta.get("snapshot", "2.0-dev"), hx.meta)
         lin_names = hx.linear_names()
-        emb_tn = lin_names.get((-1, "embed_tokens")) or arch.st.embedding_name
-        arch.embed_w = hx.weight(emb_tn).to(device=device, dtype=torch.bfloat16)
+        emb_tn = lin_names.get((-1, "embed_tokens"))
+        if emb_tn is None:
+            for cand_emb in (
+                getattr(getattr(arch, "st", None), "embedding_name", None),
+                getattr(arch, "embed_name", None),
+                getattr(getattr(hx, "names", None), "embedding", None),
+            ):
+                if cand_emb and cand_emb in hx.tensors and cand_emb not in getattr(hx, "skipped", ()):
+                    emb_tn = cand_emb
+                    break
+        if emb_tn is not None and emb_tn in hx.tensors:
+            arch.embed_w = hx.weight(emb_tn).to(device=device, dtype=torch.bfloat16)
+        q_embed_w_cpu = arch.embed_w.cpu()
         en_ov = _collect_hx_embed_norm_overrides(arch, hx)
         h_chunks = []
         with _with_module_overrides(en_ov):
@@ -952,12 +1031,12 @@ def compute_exact_streaming_val_b0(
                 h_chunks.append(arch.embed(ids[r0 : min(N, r0 + eval_bs)]).cpu())
         h_buf = torch.cat(h_chunks, dim=0).contiguous()
         del h_chunks
-        arch.embed_w = arch.embed_w.cpu()
+        arch.embed_w = q_embed_w_cpu
 
         read_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="b0ref")
         arch.read_pool = read_pool
         try:
-            for l in range(arch.n_layers):
+            for app_idx, (l, _pass_idx) in enumerate(sched_info.sched):
                 raw = arch.read_layer(l, read_pool)
                 layer = arch.build_layer(l, raw=raw)
                 del raw
@@ -988,7 +1067,7 @@ def compute_exact_streaming_val_b0(
                         finally:
                             layer.ple.ple_embedding.cur = None
                     else:
-                        yb = arch.run_layer(layer, l, xb, ids=ids[r0:r1])
+                        yb = run_app(arch, layer, l, xb, ids[r0:r1], app_idx, sched_info.is_looped)
                     h_buf[r0:r1].copy_(yb.cpu())
                     del xb, yb
                 ex_tmp = arch.experts(layer)
@@ -1012,15 +1091,32 @@ def compute_exact_streaming_val_b0(
         del h_buf, q_parts
 
         orig_head = arch.head_weight().to(device, torch.bfloat16)
-        head_tn = lin_names.get((-1, "lm_head")) or arch.st.head_name
-        head_u = _input_rht(hx, head_tn, device)
-        if head_u is not None:
-            q_hf32 = _weight_in_rotated(hx, head_tn).to(device, torch.float32)
-            q_hi = q_hf32.to(torch.bfloat16).contiguous()
-            q_lo = (q_hf32 - q_hi.float()).to(torch.bfloat16).contiguous()
-            del q_hf32
+        is_tied = bool(getattr(arch, "tied", False))
+        head_tn = lin_names.get((-1, "lm_head"))
+        if head_tn is None and hasattr(arch, "st") and arch.st.head_name in hx.tensors:
+            head_tn = arch.st.head_name
+        if head_tn is None and getattr(arch, "head_name", None) in hx.tensors:
+            head_tn = arch.head_name
+        if head_tn is not None and head_tn not in hx.tensors:
+            head_tn = None
+
+        if head_tn is not None:
+            head_u = _input_rht(hx, head_tn, device)
+            if head_u is not None:
+                q_hf32 = _weight_in_rotated(hx, head_tn).to(device, torch.float32)
+                q_hi = q_hf32.to(torch.bfloat16).contiguous()
+                q_lo = (q_hf32 - q_hi.float()).to(torch.bfloat16).contiguous()
+                del q_hf32
+            else:
+                q_hi = hx.weight(head_tn).to(device, torch.bfloat16).contiguous()
+                q_lo = None
+        elif is_tied:
+            head_u = None
+            q_hi = q_embed_w_cpu.to(device, torch.bfloat16).contiguous()
+            q_lo = None
         else:
-            q_hi = hx.weight(head_tn).to(device, torch.bfloat16).contiguous()
+            head_u = None
+            q_hi = orig_head
             q_lo = None
 
         n_tok = int(q_act.shape[0])
@@ -1030,19 +1126,20 @@ def compute_exact_streaming_val_b0(
             ra = ref_act[c0:c1].to(device, torch.bfloat16)
             qa = q_act[c0:c1].to(device, torch.bfloat16)
             ol = arch.logits(ra, orig_head).float()
-            if head_u is not None:
-                a_sc = quantize_activation_a8_ste(qa, head_u, a8_blk, out_dtype=torch.float32)
-                if a_sc.is_cuda and q_lo is not None:
-                    a_hi = a_sc.to(torch.bfloat16)
-                    a_lo = (a_sc - a_hi.float()).to(torch.bfloat16)
-                    ql = mm_f32(a_hi, q_hi.T) + mm_f32(a_lo, q_hi.T) + mm_f32(a_hi, q_lo.T)
-                else:
-                    ql = F.linear(a_sc.float(), q_hi.float())
-            else:
-                ql = F.linear(qa, q_hi).float()
+            ql = compute_head_logits(
+                qa,
+                arch=arch,
+                q_head_hi=q_hi,
+                head_u=head_u,
+                a8_block_size=a8_blk,
+                q_head_lo=q_lo,
+            )
             lp_o = F.log_softmax(ol, dim=-1)
             lp_q = F.log_softmax(ql, dim=-1)
-            kl_sum += float((lp_o.exp() * (lp_o - lp_q)).sum(dim=-1).clamp_min(0.0).sum().item())
+            fkl = (lp_o.exp() * (lp_o - lp_q)).sum(dim=-1)
+            if not bool(torch.isfinite(fkl).all().item()):
+                raise RuntimeError("Non-finite fwd_kl in compute_exact_streaming_val_b0")
+            kl_sum += float(fkl.clamp_min(0.0).sum().item())
         del orig_head, q_hi, q_lo
     del arch
     gc.collect()

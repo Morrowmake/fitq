@@ -180,7 +180,10 @@ def blend_personal_calib_dir(
     pers_vm = _align_tensor_seq(
         _load_opt_bool(pers_p, "valid_mask.pt", tuple(pers_ids.shape)), seq_len, False
     ) if (pers_p / "valid_mask.pt").is_file() else _align_tensor_seq(torch.ones(pers_ids.shape, dtype=torch.bool), seq_len, False)
-    pad_id = int((gen_man.get("tokenizer") or {}).get("eos_token_id") or 0)
+    raw_eos = (gen_man.get("tokenizer") or {}).get("eos_token_id")
+    if isinstance(raw_eos, (list, tuple)):
+        raw_eos = next((x for x in raw_eos if isinstance(x, int) and not isinstance(x, bool)), None)
+    pad_id = int(raw_eos) if raw_eos is not None else 0
     pers_ids_a = _align_tensor_seq(pers_ids, seq_len, pad_id)
 
     idx_g_t = torch.tensor(keep_gen_idx, dtype=torch.long)
@@ -245,6 +248,41 @@ def blend_personal_calib_dir(
     man["kl_scored_tokens"] = int(out_km.sum().item())
     man["active_tokens"] = int(sum(out_rlens))
     man["base_active_tokens"] = int(sum(out_rlens[:new_base]))
+
+    cat_counts: dict[str, int] = {}
+    for c in out_cats:
+        cat_counts[c] = cat_counts.get(c, 0) + 1
+    man["categories"] = dict(sorted(cat_counts.items()))
+    if any(sd is not None for sd in out_sds):
+        sd_counts: dict[str, int] = {}
+        for sd in out_sds:
+            if sd is not None:
+                sd_counts[sd] = sd_counts.get(sd, 0) + 1
+        man["sub_domains"] = dict(sorted(sd_counts.items()))
+
+    gen_dw = gen_man.get("domain_weights")
+    if isinstance(gen_dw, dict) and gen_dw:
+        pers_share = float(len(take_pers_idx)) / float(max(1, new_base))
+        gen_only = {str(k): float(v) for k, v in gen_dw.items() if str(k) != "personal"}
+        gen_tot = sum(gen_only.values())
+        if gen_tot > 0.0:
+            blended_dw = {k: (v / gen_tot) * (1.0 - pers_share) for k, v in gen_only.items()}
+        else:
+            gen_doms = sorted({str(c) for c in out_cats if str(c) != "personal"})
+            u = (1.0 - pers_share) / float(max(1, len(gen_doms)))
+            blended_dw = {d: u for d in gen_doms}
+        blended_dw["personal"] = pers_share
+        man["domain_weights"] = blended_dw
+
+    merged_hashes: set[str] = set()
+    for src_m in (gen_man, pers_man):
+        raw_h = src_m.get("calib_doc_hashes")
+        if isinstance(raw_h, list):
+            for h in raw_h:
+                if isinstance(h, str) and h:
+                    merged_hashes.add(h)
+    if merged_hashes:
+        man["calib_doc_hashes"] = sorted(merged_hashes)
 
     files_rec = dict(man.get("files") or {})
     files_rec["tokens.pt"] = {

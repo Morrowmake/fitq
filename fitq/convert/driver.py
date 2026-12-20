@@ -727,9 +727,14 @@ def main(argv=None):
                 (work / "hout_in").mkdir(exist_ok=True)
                 atomic_torch_save(base.clone(), work / "hout_in" / "ids.pt")
                 atomic_write_json(work / "hout_in" / "text.json", rows_text)
+                hout_row_chunk = getattr(a, "hout_row_chunk", None) or getattr(a, "row_chunk", None)
+                hout_segment = getattr(a, "hout_segment", None) or getattr(a, "segment", None)
                 hout_argv = ["--model", a.model, "--ids", str(work / "hout_in" / "ids.pt"),
                        "--text-json", str(work / "hout_in" / "text.json"), "--out", str(hdir), "--work",
                        str(tdir / "hout_work"), "--seed", str(a.hout_seed),
+                       "--threads", str(a.threads),
+                       "--row-chunk", str(hout_row_chunk if hout_row_chunk is not None else "auto"),
+                       "--segment", str(hout_segment if hout_segment is not None else "auto"),
                        "--experts", effective_hout_experts(a), "--sums", a.hout_sums,
                        "--device", dev, "--offload-experts", a.offload_experts,
                        "--expert-source", a.expert_source, "--kl-mask", _hout_kl_mode,

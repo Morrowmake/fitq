@@ -3,3 +3,8 @@ include LICENSE-CC-BY-4.0
 include NOTICE
 include CITATION.cff
 include CHANGELOG.md
+include docs/FORMAT_2_DEV.md
+include check_spec_20.py
+graft reader2
+graft vectors_v2
+global-exclude __pycache__ *.py[cod]

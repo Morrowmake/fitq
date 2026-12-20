@@ -180,8 +180,8 @@ def _check_entry(
         opt: set[str] = set()
     else:
         want = set(COMMON_KEYS) | set(KIND_KEYS[kind])
-        opt = set(OPTIONAL_MATRIX_KEYS) if (kind in MATRIX_KINDS and snapshot == "2.0-dev") else set()
-        if snapshot == "2.0-dev":
+        opt = set(OPTIONAL_MATRIX_KEYS) if (kind in MATRIX_KINDS and snapshot in ("2.0-dev", "2.0")) else set()
+        if snapshot in ("2.0-dev", "2.0"):
             opt |= set(OPTIONAL_COMMON_KEYS)
     if not want <= set(e):
         raise HxFormatError(f"{name}: keys {sorted(e)}, kind {kind} has exactly {sorted(want)}")
@@ -395,6 +395,7 @@ class HxFile:
         shard_stats: list[tuple[str, int, int, int]] = []
         per_shard_expected_keys: list[set[str]] = [set() for _ in range(len(self.shards))]
         expected_weight_map: dict[str, str] = {}
+        st_name_owner: dict[str, str] = {}
 
         for si, sm in enumerate(self.shards):
             sp = self.folder / sm["file"]
@@ -407,9 +408,9 @@ class HxFile:
                 raise HxFormatError(
                     f"{what}: shard {sm['file']!r} is {sst.st_size} bytes, manifest declares {sm['bytes']}"
                 )
-            if exp_shard_sizes and sst.st_size != exp_shard_sizes[si]:
+            if exp_shard_sizes and sst.st_size < exp_shard_sizes[si]:
                 raise HxFormatError(
-                    f"{what}: shard {sm['file']!r} is {sst.st_size} bytes, format rules give {exp_shard_sizes[si]}"
+                    f"{what}: shard {sm['file']!r} is {sst.st_size} bytes, format rules require at least {exp_shard_sizes[si]}"
                 )
             data_offset, st_hdr, pad_spans = read_safetensors_header(sf, sst.st_size, f"{what}:{sm['file']}")
             if data_offset != sm["data_offset"]:
@@ -445,9 +446,15 @@ class HxFile:
                             f"{what}: {name}.{p} ({st_name!r}): shard has dtype={st_ent['dtype']} shape={st_ent['shape']} "
                             f"bytes={nb}, expected dtype={want_dt} shape={want_sh} bytes={want_nb}"
                         )
+                if st_name in expected_weight_map:
+                    raise HxFormatError(
+                        f"{what}: {name}.{p}: duplicate safetensors tensor name {st_name!r} "
+                        f"(already claimed by {st_name_owner[st_name]})"
+                    )
                 part_locs[p] = (data_offset + s0, nb)
                 per_shard_expected_keys[si].add(st_name)
                 expected_weight_map[st_name] = fname
+                st_name_owner[st_name] = f"{name}.{p}"
             self._v2_part_offsets[name] = part_locs
 
         for si, (sm, st_hdr) in enumerate(zip(self.shards, self._shard_st_headers)):
@@ -620,10 +627,10 @@ class HxFile:
         # Enforce feature-signaling strictly for container version >= 2 (and legacy v1 2.0-dev drafts).
         self.required_features: list[str] = (
             check_required_features(hdr["meta"], what, version=self.version)
-            if (is_v2 or self.snapshot == "2.0-dev")
+            if (is_v2 or self.snapshot in ("2.0-dev", "2.0"))
             else []
         )
-        if not is_v2 and self.snapshot == "2.0-dev":
+        if not is_v2 and self.snapshot in ("2.0-dev", "2.0"):
             fp32_recs = [n for n, e in tensors.items() if isinstance(e, dict) and e.get("s_row_dtype") == "fp32"]
             if fp32_recs and "fp32_scales" not in self.required_features:
                 raise HxFormatError(

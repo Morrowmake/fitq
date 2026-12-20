@@ -85,6 +85,7 @@ from fitq.format.header import (
     pack_signs,
     part_sizes,
     plan_safetensors_shards,
+    quantization_config_dict,
     record_choice,
     record_fields,
     safetensors_part_map_for_entry,
@@ -574,7 +575,7 @@ def _v2_target_paths(path: Path) -> tuple[Path, Path, str]:
 
 
 def _maybe_inject_v2_config(folder: Path, meta: dict, snap: str) -> None:
-    """Inject tiny ``quantization_config`` into ``folder/config.json`` when present and not hash-locked by caller."""
+    """Inject or replace compact FITQ 2.0 ``quantization_config`` in ``folder/config.json`` when present and not hash-locked by caller."""
     cfg_p = folder / "config.json"
     if not cfg_p.is_file():
         return
@@ -585,8 +586,10 @@ def _maybe_inject_v2_config(folder: Path, meta: dict, snap: str) -> None:
         doc = json.loads(cfg_p.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return
-    if isinstance(doc, dict) and "quantization_config" not in doc:
-        inject_quantization_config(cfg_p, snapshot=snap, manifest=MANIFEST_NAME)
+    if isinstance(doc, dict):
+        want_qc = quantization_config_dict(snapshot=snap, manifest=MANIFEST_NAME)
+        if doc.get("quantization_config") != want_qc:
+            inject_quantization_config(cfg_p, snapshot=snap, manifest=MANIFEST_NAME)
 
 
 def _file_sha256_streaming(path: Path) -> str:
@@ -1532,7 +1535,7 @@ def _pool_init(
     counter,
     stop,
     threads: int,
-    snapshot: str = "0.1",
+    snapshot: str = "2.0-dev",
     res_cond=None,
     res_bytes=None,
     res_active=None,
@@ -1540,7 +1543,7 @@ def _pool_init(
     max_resident_bytes: int = 0,
 ):
     from fitq.format.codes import set_snapshot
-    set_snapshot(snapshot)   # the parent's FITQ snapshot (a spawned process starts at 0.1): its records' codes
+    set_snapshot(snapshot)   # the parent's FITQ snapshot (spawned worker inherits it explicitly): its records' codes
     torch.set_num_threads(threads)
     try:
         torch.set_num_interop_threads(1)

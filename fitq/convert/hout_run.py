@@ -29,6 +29,7 @@ def main():
     p.add_argument("--out", required=True)
     p.add_argument("--work", required=True)
     p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--threads", type=int, default=6, help="torch/OpenMP CPU thread count (default: 6)")
     p.add_argument("--budget-min", type=float, default=None)
     p.add_argument("--device", default="cuda")
     p.add_argument("--experts", default="off", choices=["off", "on", "loop", "grouped_seq"], help="fitq.convert.hout --experts")
@@ -54,6 +55,8 @@ def main():
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
     a = p.parse_args()
+    if a.threads < 1:
+        sys.exit(f"hout_run: --threads must be >= 1, got {a.threads}")
     if a.offload_expert_chunk is not None and a.offload_expert_chunk < 1:
         sys.exit(f"hout_run: --offload-expert-chunk must be >= 1, got {a.offload_expert_chunk}")
     if a.experts == "on":
@@ -65,7 +68,7 @@ def main():
     from fitq.convert import hout
     from fitq.convert.arch import load_arch
     from fitq.convert.driver import fp32_ieee
-    torch.set_num_threads(6)
+    torch.set_num_threads(a.threads)
     precision = fp32_ieee()
     arch = load_arch(
         a.model,

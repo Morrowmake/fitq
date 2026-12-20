@@ -3,7 +3,7 @@
 """FITQ: weight-compression format, CUDA trellis converter, bit-budget planner, and verifier.
 
 Public entry points:
-- ``fitq.load(path, device="cpu")`` reads a ``.fitq`` model file (``fitq.format.container``).
+- ``fitq.load(path, device="cpu")`` reads a FITQ model folder (``fitq_manifest.json`` / ``.fitq``) via ``fitq.format.container``.
 - ``fitq.format``: container I/O, codes, records, tables, Hadamard transforms, and block-FP helpers.
 - ``fitq.convert``: model-agnostic FITQ converter and CUDA trellis encoders.
 - ``fitq.budget``: VRAM/size planner, sensitivity estimator, and per-expert bit allocator.
@@ -17,7 +17,7 @@ import os
 # Must run before numpy is imported; respects any explicit user setting (e.g. NUMPY_MADVISE_HUGEPAGE=1).
 os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
 
-__version__ = "1.0.5"
+__version__ = "2.0.0"
 
 
 def load(*args, **kwargs):

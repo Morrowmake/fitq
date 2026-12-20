@@ -67,7 +67,7 @@ def _probe_host_ram_gib() -> tuple[float | None, float | None]:
             r = subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True, timeout=2)
             if r.returncode == 0 and r.stdout.strip().isdigit():
                 tot_b = int(r.stdout.strip())
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     if avail_b is None and sys.platform == "darwin" and tot_b is not None:
         try:
@@ -88,7 +88,7 @@ def _probe_host_ram_gib() -> tuple[float | None, float | None]:
                                 free_pages += int(val)
                 if free_pages > 0:
                     avail_b = min(tot_b, free_pages * page_sz)
-        except OSError:
+        except (OSError, subprocess.TimeoutExpired):
             pass
     tot_g = round(tot_b / float(1 << 30), 2) if tot_b is not None else None
     avail_g = round(avail_b / float(1 << 30), 2) if avail_b is not None else None
@@ -133,7 +133,7 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
             text=True,
             timeout=5,
         )
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return []
     if r.returncode != 0:
         return []
@@ -248,7 +248,7 @@ def _detect_apple_mps() -> dict[str, Any] | None:
         r = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True, timeout=2)
         if r.returncode == 0 and r.stdout.strip():
             chip = r.stdout.strip()
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         pass
     tot_g, avail_g = _probe_host_ram_gib()
     return {
@@ -286,7 +286,7 @@ def _has_metal_compiler() -> bool:
     try:
         r = subprocess.run(["xcrun", "-f", "metal"], capture_output=True, text=True, timeout=2)
         return r.returncode == 0 and bool(r.stdout.strip())
-    except OSError:
+    except (OSError, subprocess.TimeoutExpired):
         return False
 
 

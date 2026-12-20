@@ -251,6 +251,7 @@
   "host_table": {
    "has_ple": true,
    "layer_ids_key": "engram_layer_ids",
+   "layer_id_offset": -1,
    "skip_prefixes": [
     "engram_layer.multi_head_embedding.embedding.weight",
     "engram_layer.lookup_table"

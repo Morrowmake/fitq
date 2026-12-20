@@ -121,9 +121,9 @@ def arch_kernels(arch: tuple) -> list:
 
 
 def sources() -> dict:
-    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS, plus the visible
-    card's ARCH_KERNELS (they encode there)."""
-    out = {n: sha(HERE / src) for n, (src, _) in KERNELS.items()}
+    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS and DEV_KERNELS,
+    plus the visible card's ARCH_KERNELS (they encode there)."""
+    out = {n: sha(HERE / src) for n, (src, _) in (*KERNELS.items(), *DEV_KERNELS.items())}
     if torch.cuda.is_available():
         out.update({n: sha(HERE / ARCH_KERNELS[n][0]) for n in arch_kernels(device_arch())})
     return out
@@ -481,7 +481,7 @@ def main(argv=None):
             ap.error(str(e))
     for arch in archs:
         arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
-        for n in [*runtime_kernels(), *arch_kernels(arch)]:
+        for n in [*runtime_kernels(), *DEV_KERNELS, *arch_kernels(arch)]:
             load(n, arch)
             print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
                   flush=True)

@@ -754,7 +754,7 @@ def format_compare_report(r: dict[str, Any]) -> str:
         lines.append(
             f"  Core Geom:    {cg['base_geom']:.6f} -> {cg['cand_geom']:.6f}  "
             f"dKL={_fmt_pct(cg['delta_pct'])} ({_fmt_ratio(cg['ratio'])})  "
-            f"({len(cg['domains'])} core domains, excl. multilingual)"
+            f"({len(cg['domains'])} core domains, excl. multilingual, long_context)"
         )
     rkl = r.get("rev_kl")
     if isinstance(rkl, dict) and isinstance(rkl.get("pooled"), dict):

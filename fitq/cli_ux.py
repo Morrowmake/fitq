@@ -109,6 +109,13 @@ def estimate_convert_eta_seconds(
         hw_mult = 1.30
     elif fp64_tier == "1/64":
         hw_mult = 1.35 if is_moe else 1.60
+    elif fp64_tier == "mixed":
+        gpus_info = p_info.get("gpus") or ()
+        has_low_fp64 = (not gpus_info) or any(
+            bool(g.get("is_low_fp64")) or str(g.get("fp64_tier") or "") == "1/64"
+            for g in gpus_info
+        )
+        hw_mult = (1.35 if is_moe else 1.60) if has_low_fp64 else 1.20
     else:
         hw_mult = 1.0
 
@@ -174,8 +181,14 @@ def format_convert_preflight_card(
         sel = [by_id[g] for g in gpus if g in by_id] or p_gpus[: len(gpus)]
         g0 = sel[0]
         v_str = f"{g0['vram_total_gib']:.0f} GiB" if isinstance(g0.get("vram_total_gib"), (int, float)) else "?"
-        tier_s = "1/2 FP64 datacenter" if fp64_tier == "1/2" else (
-            "1/64 FP64 workstation/consumer" if fp64_tier == "1/64" else fp64_tier
+        tier_s = (
+            "1/2 FP64 datacenter"
+            if fp64_tier == "1/2"
+            else (
+                "1/64 FP64 workstation/consumer"
+                if fp64_tier == "1/64"
+                else ("mixed FP64 tiers" if fp64_tier == "mixed" else fp64_tier)
+            )
         )
         hw_line = f"{len(gpus)}x {g0.get('name', 'GPU')} ({v_str} · {tier_s})"
     elif backend == "mps" and p_gpus:
@@ -333,11 +346,23 @@ def compute_bitrate_menu(
         s = gen["summary"]
         if meta_summary is None:
             meta_summary = s
-        eta = estimate_convert_eta_seconds(
-            kept_gpu_params=int(s.get("kept_gpu_params") or s.get("total_params") or 0),
-            is_moe=bool(s.get("is_moe")),
-            n_experts=int(s.get("n_experts") or 0),
-            fast_conversion=bool(opts.get("fast_conversion", False)),
+        kept_gpu_p = int(s.get("kept_gpu_params") or s.get("total_params") or 0)
+        is_moe_s = bool(s.get("is_moe"))
+        n_exp_s = int(s.get("n_experts") or 0)
+        eta_def = estimate_convert_eta_seconds(
+            kept_gpu_params=kept_gpu_p,
+            is_moe=is_moe_s,
+            n_experts=n_exp_s,
+            fast_conversion=False,
+            n_gpus=n_gpus,
+            probe_info=p_info,
+            fitq_fmt=fitq_fmt,
+        )
+        eta_fast = estimate_convert_eta_seconds(
+            kept_gpu_params=kept_gpu_p,
+            is_moe=is_moe_s,
+            n_experts=n_exp_s,
+            fast_conversion=True,
             n_gpus=n_gpus,
             probe_info=p_info,
             fitq_fmt=fitq_fmt,
@@ -351,9 +376,10 @@ def compute_bitrate_menu(
             "host_table_gb": round(float(s.get("host_table_gb", 0.0)), 2),
             "disk_gb": round(float(s["disk_gb"]), 2),
             "code_shares": s["code_shares"],
-            "eta_default": eta["eta_default"],
-            "eta_fast_conversion": eta["eta_fast_conversion"],
-            "eta_default_s": eta["seconds"],
+            "eta_default": eta_def["eta_default"],
+            "eta_fast_conversion": eta_fast["eta_fast_conversion"],
+            "eta_default_s": eta_def["seconds"],
+            "eta_fast_conversion_s": eta_fast["seconds"],
         })
 
     return {

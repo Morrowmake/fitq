@@ -176,8 +176,8 @@ def patch_header(
     tensors = hdr["tensors"]
     snap = meta.get("snapshot")
     if is_v2_manifest:
-        if snap != "2.0-dev":
-            raise PatchError(f"{src_fitq}: expected FITQ 2.0-dev snapshot, got {snap!r}")
+        if snap not in ("2.0-dev", "2.0"):
+            raise PatchError(f"{src_fitq}: expected FITQ 2.0 snapshot ('2.0-dev' or '2.0'), got {snap!r}")
     elif snap != "1.0":
         raise PatchError(f"{src_fitq}: expected FITQ 1.0 snapshot '1.0', got {snap!r}")
 
@@ -237,12 +237,27 @@ def patch_header(
         )
     if is_v2_manifest:
         src_folder = src_fitq.parent
-        dst_p.mkdir(parents=True)
-        out_manifest = dst_p / hx.MANIFEST_NAME
-        tmp_manifest = dst_p / (hx.MANIFEST_NAME + ".partial")
+        if dst_p.name == hx.MANIFEST_NAME:
+            dst_folder = dst_p.parent
+            if dst_folder.resolve() == src_folder.resolve():
+                raise PatchError(f"{dst_p}: destination folder must differ from source folder")
+            created_folder = not dst_folder.exists()
+            dst_folder.mkdir(parents=True, exist_ok=True)
+            out_manifest = dst_p
+        else:
+            if dst_p.suffix == hx.FILE_EXT:
+                raise PatchError(
+                    f"{dst_p}: FITQ 2.0 destination must be a model folder or {hx.MANIFEST_NAME}, not {hx.FILE_EXT}"
+                )
+            dst_folder = dst_p
+            created_folder = True
+            dst_folder.mkdir(parents=True)
+            out_manifest = dst_folder / hx.MANIFEST_NAME
+        tmp_manifest = dst_folder / (out_manifest.name + ".partial")
         shards_meta = meta.get("shards") or []
         shard_hash = hashlib.sha256()
         total_payload_bytes = 0
+        copied_files: list[Path] = []
         try:
             for child in sorted(src_folder.iterdir()):
                 if (
@@ -252,9 +267,13 @@ def patch_header(
                 ):
                     continue
                 if child.is_file():
-                    shutil.copyfile(child, dst_p / child.name)
+                    dst_child = dst_folder / child.name
+                    if dst_child.exists():
+                        raise PatchError(f"{dst_child}: destination sibling file already exists (refusing to overwrite)")
+                    shutil.copyfile(child, dst_child)
+                    copied_files.append(dst_child)
             for si, sm in enumerate(shards_meta):
-                sp_dst = dst_p / sm["file"]
+                sp_dst = dst_folder / sm["file"]
                 if corrupt_payload_byte is not None and si == 0:
                     with open(sp_dst, "r+b") as fp:
                         c_pos = int(sm.get("data_offset", 0)) + int(corrupt_payload_byte)
@@ -275,7 +294,7 @@ def patch_header(
             os.replace(tmp_manifest, out_manifest)
             try:
                 receipt = fitq_verify.verify_target(
-                    dst_p if is_folder else out_manifest,
+                    dst_folder if is_folder else out_manifest,
                     write_sha256=write_sha256,
                     check_payloads=True,
                     require_folder_files=is_folder,
@@ -302,8 +321,14 @@ def patch_header(
                 "tensors_verified": receipt["tensors_total"],
             }
         except BaseException:
-            if dst_p.exists():
-                shutil.rmtree(dst_p, ignore_errors=True)
+            tmp_manifest.unlink(missing_ok=True)
+            if created_folder:
+                if dst_folder.exists():
+                    shutil.rmtree(dst_folder, ignore_errors=True)
+            else:
+                out_manifest.unlink(missing_ok=True)
+                for cf in copied_files:
+                    cf.unlink(missing_ok=True)
             raise
 
     new_H = hx._padded_header_len(len(new_text))

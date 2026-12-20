@@ -548,7 +548,7 @@ def run_parallel_shard_merge(
     raw_waves: list[list[dict]] = mg["waves"] if "waves" in mg else [mg["shards"]]
     waves: list[list[dict]] = [[dict(sh, argv=list(sh.get("argv") or [])) for sh in ws] for ws in raw_waves]
     is_hout = stage.get("name") == "hout"
-    is_sens = stage.get("name") == "sensitivity"
+    is_sens = stage.get("name") in ("sensitivity", "sensitivity_personal")
 
     merge_argv = list(mg.get("merge_argv") or [])
     merge_out_dir = (

@@ -860,7 +860,7 @@ def merge_shard_payloads(
 
 
 def _default_worker_device_and_env(gpu_id: str) -> tuple[str, dict[str, str]]:
-    return "cuda:0", {"CUDA_VISIBLE_DEVICES": str(gpu_id)}
+    return "cuda:0", {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": str(gpu_id)}
 
 
 def save_shard_plan(
@@ -1195,6 +1195,7 @@ def run_eval_shard_worker(
     score_mask_2 = plan_tensors.get("score_mask_2") if p2_plan is not None else None
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
+    arch.expert_taps_alloc = False
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 

@@ -644,6 +644,7 @@ def _build_layer_standin_deltas(
     *,
     dev: torch.device,
     base_seed: int = 0,
+    rot_in_max: int | None = 128,
 ) -> tuple[dict[int, dict[str, torch.Tensor]], dict[str, list[nn.Parameter]], dict[str, AllocUnit]]:
     """Build rotated stand-in quantized weights (or ``dW = W_q - W``) for all units on ``layer_mod``."""
     from fitq.budget.sens_clean import _unit_seed
@@ -671,7 +672,7 @@ def _build_layer_standin_deltas(
                 pair_specs,
                 seed=seed + p_ord * 17,
                 rot_out=True,
-                rot_in_max=128,
+                rot_in_max=rot_in_max,
                 chunk_rows=8192,
                 expert_batch=32,
                 compute_dev=dev,
@@ -1065,7 +1066,10 @@ def run_fisher_sensitivity(
         run_app,
     )
 
-    _ = (max_host_ram_bytes, single_node)
+    rot_in_max: int | None = None if single_node else 128
+    eff_max_host_ram: int | None = (
+        int(max_host_ram_bytes) if (max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0) else None
+    )
     if within_layer_mode not in VALID_WITHIN_LAYER_MODES:
         raise FisherSensitivityError(
             f"--within-layer-mode must be one of {VALID_WITHIN_LAYER_MODES}, got {within_layer_mode!r}"
@@ -1210,7 +1214,7 @@ def run_fisher_sensitivity(
                 h_seed = _unit_seed(head_unit.uid, seed)
                 [(q_h, _er, _nr, _pe)] = _rotated_standin_multi_detail(
                     W_head, [PROBE_SPECS_20[DEFAULT_HEAD_SPEC]],
-                    seed=h_seed, rot_out=True, rot_in_max=128, chunk_rows=8192, compute_dev=dev,
+                    seed=h_seed, rot_out=True, rot_in_max=rot_in_max, chunk_rows=8192, compute_dev=dev,
                 )
                 head_dW = (q_h.to(dev, dtype=torch.float32) - W_head).detach()
                 del q_h
@@ -1221,10 +1225,19 @@ def run_fisher_sensitivity(
             # Wide multi-stream carry tensors (e.g. 4-stream mHC W=22,148) inflate app_in_cpu by 4x: cap chunk_rows<=4.
             probe_h = arch.embed(ids[:1, : min(S, 8)]).to(dev, dtype=dtype)
             carry_w = int(probe_h.shape[-1])
+            saved_w = int(arch.history_out(probe_h).shape[-1]) if compact_history else carry_w
             del probe_h
             if carry_w > 16384 or huge_layer_vram:
                 chunk_rows = max(1, min(chunk_rows, 4))
                 bwd_bs = max(1, min(bwd_bs, 2))
+            if eff_max_host_ram is not None:
+                elem_b = 2 if dtype == torch.bfloat16 else 4
+                n_saved = (A + 1) if compact_history else A
+                per_row_act_b = max(1, n_saved * S * saved_w * elem_b)
+                shard_ram_b = max(1, eff_max_host_ram // max(1, sh_num))
+                max_rows_ram = max(1, int((shard_ram_b * 0.25) // per_row_act_b))
+                chunk_rows = max(1, min(chunk_rows, max_rows_ram))
+                bwd_bs = max(1, min(bwd_bs, chunk_rows))
 
             for c0 in range(0, B, chunk_rows):
                 c1 = min(B, c0 + chunk_rows)
@@ -1249,7 +1262,7 @@ def run_fisher_sensitivity(
                         nxt_l = None if huge_layer_vram else (sched[app_idx + 1][0] if app_idx + 1 < A else None)
                         if not compact_history:
                             app_in_cpu[app_idx] = h_cur.detach().cpu()
-                        with ple_ctx(arch, [l_i], c_ids, max_bytes=None):
+                        with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
                             lmod = prefetcher.build(l_i, nxt_l)
                             if is_moe:
                                 _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
@@ -1301,16 +1314,17 @@ def run_fisher_sensitivity(
 
                 for app_idx in range(A - 1, -1, -1):
                     l_i, _pass_i = sched[app_idx]
-                    prev_l = sched[app_idx - 1][0] if app_idx - 1 >= 0 else None
+                    prev_l = None if huge_layer_vram else (sched[app_idx - 1][0] if app_idx - 1 >= 0 else None)
                     l_units = units_by_layer.get(l_i, [])
                     ls = str(l_i)
 
-                    with ple_ctx(arch, [l_i], c_ids, max_bytes=None):
+                    with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
                         lmod = prefetcher.build(l_i, prev_l)
                         if is_moe:
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                         spec_w_by_pid, params_by_uid, unit_by_uid = _build_layer_standin_deltas(
-                            lmod, l_i, arch.layer_prefix(l_i), l_units, st, specs, dev=dev, base_seed=seed,
+                            lmod, l_i, arch.layer_prefix(l_i), l_units, st, specs,
+                            dev=dev, base_seed=seed, rot_in_max=rot_in_max,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
                         ex_mod = arch.experts(lmod) if (is_moe and hasattr(arch, "experts")) else None
@@ -1408,8 +1422,9 @@ def run_fisher_sensitivity(
                             try:
                                 with torch.enable_grad():
                                     yb = run_app(arch, lmod, l_i, xb, c_ids[i:j], app_idx, is_looped)
+                                ex_out_dim = int(ex_mod.down_proj.shape[1]) if (has_fused_ex and ex_mod is not None) else int(arch.D)
                                 g_ex_all = (
-                                    torch.zeros((n_probes, bs_cur, Sc, int(arch.D)), dtype=dtype, device=dev)
+                                    torch.zeros((n_probes, bs_cur, Sc, ex_out_dim), dtype=dtype, device=dev)
                                     if (has_fused_ex and ex_cap) else None
                                 )
                                 for p_idx in range(n_probes):
@@ -1850,9 +1865,22 @@ def parser() -> argparse.ArgumentParser:
     return p
 
 
+def _parse_max_host_ram_arg(raw: Any) -> int | None:
+    if raw is None or str(raw).strip() == "":
+        return None
+    try:
+        val = int(str(raw).strip())
+    except ValueError:
+        raise FisherSensitivityError(f"--max-host-ram must be a positive integer byte count, got {raw!r}") from None
+    if val <= 0:
+        raise FisherSensitivityError(f"--max-host-ram must be > 0, got {raw!r}")
+    return val
+
+
 def _run_multigpu_cli(a: argparse.Namespace) -> int:
     from fitq.convert.runtime.subprocess_orch import parse_gpus, run_parallel_shard_merge
 
+    max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
     gpus = parse_gpus(a.gpus, error_cls=FisherSensitivityError)
     if len(gpus) <= 1:
         dev = "cuda:0" if gpus else a.device
@@ -1863,8 +1891,8 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum,
             eb_k0=a.eb_k0, seed=a.seed,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
-            expert_source=a.expert_source, single_node=a.single_node,
-            domain_weighting=a.domain_weighting,
+            expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
+            single_node=a.single_node, domain_weighting=a.domain_weighting,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1888,6 +1916,8 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--offload-expert-chunk", str(a.offload_expert_chunk)]
     if a.expert_source != "auto":
         base_av += ["--expert-source", str(a.expert_source)]
+    if max_host_ram_b is not None:
+        base_av += ["--max-host-ram", str(max_host_ram_b)]
     if a.single_node:
         base_av.append("--single-node")
     if a.domain_weighting != "auto":
@@ -1929,6 +1959,7 @@ def main(argv: list[str] | None = None) -> int:
             raise FisherSensitivityError("--model and --text are required unless --merge is given")
         if a.gpus and not a.shard:
             return _run_multigpu_cli(a)
+        max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
         res = run_fisher_sensitivity(
             a.model, a.text, a.out, device=a.device, model_settings=a.model_settings,
             max_rows=a.max_rows, max_tokens=a.max_tokens, n_probes=a.probes,
@@ -1936,8 +1967,8 @@ def main(argv: list[str] | None = None) -> int:
             within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum,
             eb_k0=a.eb_k0, seed=a.seed, shard=a.shard,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
-            expert_source=a.expert_source, single_node=a.single_node,
-            domain_weighting=a.domain_weighting,
+            expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
+            single_node=a.single_node, domain_weighting=a.domain_weighting,
         )
         doc = res["document"]
         print(

@@ -195,6 +195,7 @@ def patch_fitq2_srow(
     write_sha256: bool = True,
     workers: int | None = None,
     corrupt_byte_offset: int | None = None,
+    expected_weights_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Patch ONLY ``FP32 s_row`` bytes in a FITQ 2.0-dev safetensors checkpoint with exact ``+0 B`` delta.
 
@@ -317,7 +318,8 @@ def patch_fitq2_srow(
             for tn, digest in s_sha.items()
         }
 
-    # Prepare destination staging area
+    # Prepare destination staging area (NEVER destroy target_p before full verification!)
+    backup_dir: Path | None = None
     if in_place:
         stage_dir = src_folder / f".fitq_heal_patch_{os.getpid()}.partial"
         if stage_dir.exists():
@@ -325,9 +327,12 @@ def patch_fitq2_srow(
         stage_dir.mkdir(parents=True, exist_ok=True)
         out_root = src_folder
     else:
-        if target_p.exists():
-            shutil.rmtree(target_p)
-        target_p.mkdir(parents=True, exist_ok=True)
+        target_res = target_p.resolve()
+        target_res.parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = target_res.parent / f".{target_res.name}.fitq_heal_stage_{os.getpid()}.partial"
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir)
+        stage_dir.mkdir(parents=True, exist_ok=True)
         for child in sorted(src_folder.iterdir()):
             if (
                 child.name == MANIFEST_NAME
@@ -337,8 +342,7 @@ def patch_fitq2_srow(
             ):
                 continue
             if child.is_file():
-                shutil.copy2(child, target_p / child.name)
-        stage_dir = target_p
+                shutil.copy2(child, stage_dir / child.name)
         out_root = target_p
 
     # In in_place mode, link index.json into stage_dir so verify_target validates the staged folder completely
@@ -346,7 +350,7 @@ def patch_fitq2_srow(
     if in_place and src_idx.is_file():
         os.link(src_idx, stage_dir / idx_name)
 
-    created_temps: list[Path] = []
+    keep_backup_for_recovery = False
     try:
         src_total_bytes = src_manifest_size
         dst_total_bytes = 0
@@ -362,8 +366,6 @@ def patch_fitq2_srow(
             need_write_shard = bool(shard_patches) or (not in_place) or (corrupt_byte_offset is not None and si == 0)
             if need_write_shard:
                 _copy_file_stream(src_sp, dst_sp)
-                if in_place:
-                    created_temps.append(dst_sp)
                 if shard_patches or (corrupt_byte_offset is not None and si == 0):
                     with open(dst_sp, "r+b") as fp:
                         for _tn, abs_off, raw in shard_patches:
@@ -390,7 +392,6 @@ def patch_fitq2_srow(
                 staged_shards.append((dst_sp, out_root / sm["file"], si))
             else:
                 os.link(src_sp, dst_sp)
-                created_temps.append(dst_sp)
                 dst_total_bytes += src_sz
 
         # Build updated fitq_manifest.json with fresh shard sha256s, tensor_sha256, weights_sha256, signature
@@ -405,13 +406,11 @@ def patch_fitq2_srow(
 
         staged_manifest = stage_dir / MANIFEST_NAME
         tmp_manifest = stage_dir / (MANIFEST_NAME + ".partial")
-        created_temps.append(tmp_manifest)
         with open(tmp_manifest, "wb") as fo:
             fo.write(new_man_bytes)
             fo.flush()
             os.fsync(fo.fileno())
         os.replace(tmp_manifest, staged_manifest)
-        created_temps.append(staged_manifest)
         dst_total_bytes += staged_manifest.stat().st_size
 
         # Full end-to-end verification BEFORE atomic publish!
@@ -437,30 +436,92 @@ def patch_fitq2_srow(
         if disk_delta_bytes != 0:
             raise PatchFitq2Error(f"expected +0 B disk delta, got {disk_delta_bytes:+d} B")
 
-        # Atomic publish
-        if in_place:
-            for tmp_sp, final_sp, _si in staged_shards:
-                os.replace(tmp_sp, final_sp)
-            os.replace(staged_manifest, src_manifest)
-            shutil.rmtree(stage_dir, ignore_errors=True)
-            final_manifest = src_manifest
-            final_root = src_p
-        else:
-            final_manifest = staged_manifest
-            final_root = target_p
+        if expected_weights_sha256:
+            got_wsha = str(receipt.get("weights_sha256") or "")
+            if got_wsha != str(expected_weights_sha256):
+                raise PatchFitq2Error(
+                    f"rollback weights_sha256 mismatch: restored {got_wsha[:16]} != original {str(expected_weights_sha256)[:16]}"
+                )
 
+        # Atomic publish ONLY after full verification passes
         if in_place:
-            stale_sidecar = final_manifest.with_name(final_manifest.name + ".sha256")
+            backup_dir = src_folder / f".fitq_heal_backup_{os.getpid()}.partial"
+            if backup_dir.exists():
+                shutil.rmtree(backup_dir)
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            originals_to_backup = [final_sp for _tmp_sp, final_sp, _si in staged_shards] + [src_manifest]
+            stale_sidecar = src_manifest.with_name(src_manifest.name + ".sha256")
+            if stale_sidecar.is_file():
+                originals_to_backup.append(stale_sidecar)
+            for orig_fp in originals_to_backup:
+                bak_fp = backup_dir / orig_fp.name
+                try:
+                    os.link(orig_fp, bak_fp)
+                except OSError:
+                    _copy_file_stream(orig_fp, bak_fp)
+
+            swapped: list[Path] = []
+            try:
+                for tmp_sp, final_sp, _si in staged_shards:
+                    os.replace(tmp_sp, final_sp)
+                    swapped.append(final_sp)
+                os.replace(staged_manifest, src_manifest)
+                swapped.append(src_manifest)
+            except BaseException:
+                rollback_ok = True
+                for swapped_p in swapped:
+                    bak_p = backup_dir / swapped_p.name
+                    if bak_p.exists():
+                        try:
+                            os.replace(bak_p, swapped_p)
+                        except OSError:
+                            rollback_ok = False
+                if not rollback_ok:
+                    keep_backup_for_recovery = True
+                raise
+
             if stale_sidecar.is_file():
                 stale_sidecar.unlink()
-        if is_folder:
-            verify_target(
-                final_root, write_sha256=write_sha256, check_payloads=False, require_folder_files=True, workers=n_workers
-            )
-        elif write_sha256:
-            verify_target(
-                final_manifest, write_sha256=True, check_payloads=False, require_folder_files=False, workers=n_workers
-            )
+            final_manifest = src_manifest
+            final_root = src_p
+            if is_folder:
+                verify_target(
+                    final_root, write_sha256=write_sha256, check_payloads=False, require_folder_files=True, workers=n_workers
+                )
+            elif write_sha256:
+                verify_target(
+                    final_manifest, write_sha256=True, check_payloads=False, require_folder_files=False, workers=n_workers
+                )
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            shutil.rmtree(backup_dir, ignore_errors=True)
+            backup_dir = None
+        else:
+            # Verify folder completeness and write .sha256 inside stage_dir BEFORE swapping into target_p
+            if is_folder:
+                verify_target(
+                    stage_dir, write_sha256=write_sha256, check_payloads=False, require_folder_files=True, workers=n_workers
+                )
+            elif write_sha256:
+                verify_target(
+                    staged_manifest, write_sha256=True, check_payloads=False, require_folder_files=False, workers=n_workers
+                )
+            if target_res.exists():
+                old_dir = target_res.parent / f".{target_res.name}.fitq_heal_old_{os.getpid()}.partial"
+                if old_dir.exists():
+                    shutil.rmtree(old_dir)
+                os.rename(target_res, old_dir)
+                try:
+                    os.rename(stage_dir, target_res)
+                except BaseException:
+                    try:
+                        os.rename(old_dir, target_res)
+                    except OSError:
+                        pass
+                    raise
+                shutil.rmtree(old_dir, ignore_errors=True)
+            else:
+                os.rename(stage_dir, target_res)
+            final_root = target_p
 
         n_streams_ok = sum(len(d) for d in src_streams_by_shard.values())
         return {
@@ -479,16 +540,10 @@ def patch_fitq2_srow(
             "elapsed_s": round(time.time() - t0, 2),
         }
     except BaseException:
-        if in_place:
-            if stage_dir.exists():
-                shutil.rmtree(stage_dir, ignore_errors=True)
-        else:
-            for tp in created_temps:
-                try:
-                    if tp.exists():
-                        tp.unlink()
-                except OSError:
-                    pass
+        if stage_dir.exists():
+            shutil.rmtree(stage_dir, ignore_errors=True)
+        if backup_dir is not None and backup_dir.exists() and not keep_backup_for_recovery:
+            shutil.rmtree(backup_dir, ignore_errors=True)
         raise
 
 
@@ -603,12 +658,9 @@ def revert_srow_rollback_sidecar(
         in_place=True,
         write_sha256=write_sha256,
         workers=workers,
+        expected_weights_sha256=want_wsha or None,
     )
     got_wsha = str(receipt.get("weights_sha256") or "")
-    if want_wsha and got_wsha != want_wsha:
-        raise PatchFitq2Error(
-            f"rollback weights_sha256 mismatch: restored {got_wsha[:16]} != original {want_wsha[:16]}"
-        )
     receipt["reverted_from"] = str(sc_p)
     receipt["restored_exact_sha256"] = bool(want_wsha and got_wsha == want_wsha)
     return receipt

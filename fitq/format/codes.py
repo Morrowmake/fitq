@@ -64,7 +64,7 @@ DEFAULT_CODE_20 = {
     0.5: "fq0p5", 0.75: "fq0p75", 1: "fq1", 1.25: "fq1p25", 1.5: "fq1p5", 1.75: "fq1p75",
     2: "fq2", 2.5: "fq2p5", 3: "fq3", 3.5: "fq3p5", 4: "fq4", 4.5: "fq4p5", 5: "fq5", 5.5: "fq5p5", 6: "fq6",
 }
-DEFAULT_CODES = {"1.0": DEFAULT_CODE, "2.0-dev": DEFAULT_CODE_20}
+DEFAULT_CODES = {"1.0": DEFAULT_CODE, "2.0-dev": DEFAULT_CODE_20, "2.0": DEFAULT_CODE_20}
 VALID_BITS = (2, 2.5, 3, 3.5, 4, 5, 6)
 VALID_BITS_20 = (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)
 
@@ -122,9 +122,9 @@ KNEE_SAFE_KEEP: dict[str, int] = {
 
 _TILE_CLS_CACHE: dict[tuple, type] = {}
 
-SNAPSHOTS = ("1.0", "2.0-dev")
-FORMATS = ("1.0", "2.0-dev")
-SNAPSHOT = "1.0"
+SNAPSHOTS = ("1.0", "2.0-dev", "2.0")
+FORMATS = ("1.0", "2.0-dev", "2.0")
+SNAPSHOT = "2.0-dev"
 
 NOT_IN_02: tuple[str, ...] = ()
 READ_ONLY_02: tuple[str, ...] = ()
@@ -142,16 +142,16 @@ _KEEP_RX = re.compile(r"keep([1-9]\d*)")
 
 
 def code_set(fmt: str) -> str:
-    """Return the code set ('1.0') of a writer format; refuse retired formats."""
+    """Return the code set of a writer format; refuse retired formats."""
     if fmt not in FORMATS:
-        raise ValueError(f"format {fmt!r} is not supported; FITQ 1.0 supports only {FORMATS}")
+        raise ValueError(f"format {fmt!r} is not supported; FITQ supports only {FORMATS}")
     return fmt
 
 
 def set_snapshot(s: str) -> None:
     global SNAPSHOT
     if s not in SNAPSHOTS:
-        raise ValueError(f"snapshot {s!r} is not supported; FITQ 1.0 supports only {SNAPSHOTS}")
+        raise ValueError(f"snapshot {s!r} is not supported; FITQ supports only {SNAPSHOTS}")
     SNAPSHOT = s
 
 
@@ -161,9 +161,9 @@ def is_legacy(meta: dict | None) -> bool:
 
 
 def snapshot_of(meta: dict | None) -> str:
-    """Return the snapshot tag of a header ('1.0', '2.0-dev', or legacy '0.1'/'0.2')."""
+    """Return the snapshot tag of a header ('1.0', '2.0-dev', '2.0', or legacy '0.1'/'0.2')."""
     s = (meta or {}).get("snapshot")
-    if s in ("0.1", "0.2", "1.0", "2.0-dev"):
+    if s in ("0.1", "0.2", "1.0", "2.0-dev", "2.0"):
         return s
     return "1.0"
 
@@ -194,9 +194,9 @@ def is_code_20(name) -> bool:
 
 
 def read_code_set(code: str, snap: str, V: int | None = None, centre: float | None = None) -> str:
-    """Return the code set owning `code` ('2.0-dev' for fq* codes, else '1.0')."""
+    """Return the code set owning `code` ('2.0-dev' / '2.0' for fq* codes, else '1.0')."""
     if isinstance(code, str) and code in CODES_20:
-        return "2.0-dev"
+        return snap if snap in ("2.0-dev", "2.0") else "2.0-dev"
     return "1.0"
 
 
@@ -212,8 +212,9 @@ def parse_bits(raw, snapshot: str | None = None) -> int | float:
     signatures stay byte-identical for ``--bits 3`` and ``--bits 4``.
     """
     snap = snapshot or SNAPSHOT
-    valid = VALID_BITS_20 if snap == "2.0-dev" else VALID_BITS
-    table = DEFAULT_CODE_20 if snap == "2.0-dev" else DEFAULT_CODE
+    is_v2_snap = snap in ("2.0-dev", "2.0")
+    valid = VALID_BITS_20 if is_v2_snap else VALID_BITS
+    table = DEFAULT_CODE_20 if is_v2_snap else DEFAULT_CODE
     if isinstance(raw, bool):
         raise ValueError(f"unsupported bit-width {raw!r}; FITQ {snap} supports {', '.join(str(b) for b in valid)}")
     try:
@@ -261,10 +262,10 @@ def code_info(name: str, snapshot: str | None = None) -> dict:
     """Return code metadata for a canonical FITQ 1.0 or 2.0-dev trellis code; refuse mismatched/unknown names."""
     if snapshot is not None and snapshot not in SNAPSHOTS:
         raise ValueError(f"snapshot {snapshot!r} is not supported; supported: {SNAPSHOTS}")
-    if snapshot == "2.0-dev":
+    if snapshot in ("2.0-dev", "2.0"):
         if isinstance(name, str) and name in CODES_20:
             return CODES_20[name]
-        raise ValueError(f"unknown code {name!r} for snapshot '2.0-dev'; supported: {sorted(CODES_20)}")
+        raise ValueError(f"unknown code {name!r} for snapshot {snapshot!r}; supported: {sorted(CODES_20)}")
     if snapshot == "1.0":
         if isinstance(name, str) and name in CODES_10:
             return CODES_10[name]

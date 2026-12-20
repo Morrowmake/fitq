@@ -28,8 +28,10 @@ import torch.utils.checkpoint as ckpt_utils
 
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.arch import load_arch
-from fitq.convert.runtime.compat import mem_get_info, mm_f32
+from fitq.convert.runner import arch_schedule_info
+from fitq.convert.runtime.compat import mem_get_info
 from fitq.eval_weights import (
+    _collect_hx_embed_norm_overrides,
     _collect_hx_final_overrides,
     _hx_host_tables_ctx,
     _input_rht,
@@ -42,6 +44,7 @@ from fitq.heal.kernels import (
     _Plain8MatmulSTEFn,
     chunked_vocab_kl_grad,
     clear_a8_ste_memo,
+    compute_head_logits,
     quantize_activation_a8_ste,
 )
 from fitq.heal.modules import (
@@ -134,18 +137,32 @@ def _read_vm_hwm_gib() -> float | None:
 
 # =============================================================================
 def estimate_checkpoint_q_bytes(quant_path: Path) -> tuple[int, int, bool]:
-    """Return ``(packed_u8_bytes, n_layers, is_moe)`` from FITQ 2.0 header (zero GPU alloc)."""
+    """Return ``(resident_weight_bytes, n_layers, is_moe)`` from FITQ 2.0 header (zero GPU alloc)."""
     with HxFile(quant_path, device="cpu") as hx:
         q_bytes = 0
         layers: set[int] = set()
-        for _tn, ent in hx.tensors.items():
+        expert_tnames: set[str] = {
+            tn for ex_map in hx._experts.values() for ex in ex_map.values() for tn in ex.values()
+        }
+        for tn, ent in hx.tensors.items():
             li = int(ent.get("layer", -1))
             if li >= 0:
                 layers.add(li)
-            if ent.get("kind") == "packed":
-                sh = ent.get("shape") or []
+            kind = ent.get("kind")
+            sh = ent.get("shape") or []
+            if kind == "packed":
                 if len(sh) == 2:
                     q_bytes += int(sh[0]) * int(sh[1])
+            elif kind == "plain8" and li >= 0 and str(ent.get("role", "")) != "table":
+                if len(sh) == 2:
+                    elem_b = 1 if tn in expert_tnames else 2
+                    q_bytes += int(sh[0]) * int(sh[1]) * elem_b
+            elif kind == "exact" and li >= 0:
+                n_el = 1
+                for dim in sh:
+                    n_el *= int(dim)
+                elem_b = 4 if str(ent.get("dtype", "")).lower() in ("f32", "fp32", "float32") else 2
+                q_bytes += n_el * elem_b
         is_moe = bool(hx._experts)
         return q_bytes, max(1, len(layers)), is_moe
 
@@ -195,9 +212,9 @@ def plan_vram_config(
         act_per_layer_per_row = int(act_elems_per_tok * seq_len * 2 * 1.8)
 
     if offload_q:
-        micro_bs = int(cfg.micro_bs) if cfg.micro_bs is not None else 1
-        eval_bs = int(cfg.eval_bs) if cfg.eval_bs is not None else 1
-        logit_chunk = int(cfg.logit_chunk) if cfg.logit_chunk is not None else 256
+        micro_bs = max(1, min(int(cfg.micro_bs), int(local_batch_rows))) if cfg.micro_bs is not None else 1
+        eval_bs = max(1, int(cfg.eval_bs)) if cfg.eval_bs is not None else 1
+        logit_chunk = max(1, int(cfg.logit_chunk)) if cfg.logit_chunk is not None else 256
         ckpt_every = int(cfg.ckpt_every) if cfg.ckpt_every is not None else 1
         ckpt_mask = _build_ckpt_mask(n_layers, ckpt_every)
         headroom_b = max(0, free_b - (8 << 30))
@@ -301,6 +318,7 @@ class Fitq2SRowHealer:
             torch.cuda.reset_peak_memory_stats(device)
 
         self.arch = load_arch(orig_dir, device=device, dtype=self.dtype)
+        self._sched_info = arch_schedule_info(self.arch)
         self.n_layers = int(self.arch.n_layers)
         self.D = int(self.arch.D)
         self.is_moe = bool(getattr(self.arch.st, "moe", False))
@@ -332,10 +350,38 @@ class Fitq2SRowHealer:
                 self.a8_block_size = a8_block_size_for(hx.meta.get("snapshot", "2.0-dev"), hx.meta)
                 lin_names = hx.linear_names()
 
-                emb_tn = lin_names.get((-1, "embed_tokens")) or self.arch.st.embedding_name
-                with HxFile(quant_path, device="cpu") as hx_cpu:
-                    self.q_embed_w_cpu = hx_cpu.weight(emb_tn).to(device="cpu", dtype=self.dtype).contiguous()
+                emb_tn = lin_names.get((-1, "embed_tokens"))
+                if emb_tn is None:
+                    for cand_emb in (
+                        getattr(getattr(self.arch, "st", None), "embedding_name", None),
+                        getattr(self.arch, "embed_name", None),
+                        getattr(getattr(hx, "names", None), "embedding", None),
+                    ):
+                        if cand_emb and cand_emb in hx.tensors and cand_emb not in getattr(hx, "skipped", ()):
+                            emb_tn = cand_emb
+                            break
+                if emb_tn is not None and emb_tn in hx.tensors:
+                    with HxFile(quant_path, device="cpu") as hx_cpu:
+                        self.q_embed_w_cpu = hx_cpu.weight(emb_tn).to(device="cpu", dtype=self.dtype).contiguous()
+                else:
+                    self.q_embed_w_cpu = self.arch.embed_w.to(device="cpu", dtype=self.dtype).contiguous()
                 self.arch.embed_w = self.q_embed_w_cpu
+
+                for mod, pname, val in _collect_hx_embed_norm_overrides(self.arch, hx):
+                    sub = mod
+                    parts = pname.split(".")
+                    for pt in parts[:-1]:
+                        sub = getattr(sub, pt)
+                    leaf = parts[-1]
+                    if leaf in sub._parameters:
+                        sub._parameters[leaf].data.copy_(val.to(sub._parameters[leaf].device, sub._parameters[leaf].dtype))
+                    elif leaf in sub._buffers:
+                        sub._buffers[leaf].copy_(val.to(sub._buffers[leaf].device, sub._buffers[leaf].dtype))
+                embed_norm = getattr(self.arch, "embed_norm", None)
+                if isinstance(embed_norm, nn.Module):
+                    for p in embed_norm.parameters():
+                        p.requires_grad_(False)
+                    embed_norm.eval()
 
                 self.q_ple_train: dict[int, torch.Tensor] = {}
                 self.q_ple_val: dict[int, torch.Tensor] = {}
@@ -465,23 +511,38 @@ class Fitq2SRowHealer:
                 self.orig_head = self.arch.head_weight().to(device=head_dev, dtype=self.dtype).contiguous()
                 if self.offload_q and device.type == "cuda":
                     torch.cuda.empty_cache()
-                head_tn = lin_names.get((-1, "lm_head")) or self.arch.st.head_name
-                self.head_u = _input_rht(hx, head_tn, device)
-                if self.offload_q and device.type == "cuda":
-                    # Decode large lm_head on CPU to avoid a multi-GiB FP32/FP64 unrotate spike on 24 GB GPUs.
-                    with HxFile(quant_path, device="cpu") as hx_head:
-                        if self.head_u is not None:
-                            q_hi_cpu = _weight_in_rotated(hx_head, head_tn).to(dtype=torch.bfloat16).contiguous()
-                            self.q_head_hi = q_hi_cpu.to(device=device, non_blocking=False)
-                            del q_hi_cpu
-                        else:
-                            self.q_head_hi = (
-                                hx_head.weight(head_tn).to(dtype=self.dtype).contiguous().to(device=device)
-                            )
-                elif self.head_u is not None:
-                    self.q_head_hi = _weight_in_rotated(hx, head_tn).to(device=device, dtype=torch.bfloat16).contiguous()
+                is_tied = bool(getattr(self.arch, "tied", False))
+                head_tn = lin_names.get((-1, "lm_head"))
+                if head_tn is None and hasattr(self.arch, "st") and self.arch.st.head_name in hx.tensors:
+                    head_tn = self.arch.st.head_name
+                if head_tn is None and getattr(self.arch, "head_name", None) in hx.tensors:
+                    head_tn = self.arch.head_name
+                if head_tn is not None and head_tn not in hx.tensors:
+                    head_tn = None
+
+                if head_tn is not None:
+                    self.head_u = _input_rht(hx, head_tn, device)
+                    if self.offload_q and device.type == "cuda":
+                        # Decode large lm_head on CPU to avoid a multi-GiB FP32/FP64 unrotate spike on 24 GB GPUs.
+                        with HxFile(quant_path, device="cpu") as hx_head:
+                            if self.head_u is not None:
+                                q_hi_cpu = _weight_in_rotated(hx_head, head_tn).to(dtype=torch.bfloat16).contiguous()
+                                self.q_head_hi = q_hi_cpu.to(device=device, non_blocking=False)
+                                del q_hi_cpu
+                            else:
+                                self.q_head_hi = (
+                                    hx_head.weight(head_tn).to(dtype=self.dtype).contiguous().to(device=device)
+                                )
+                    elif self.head_u is not None:
+                        self.q_head_hi = _weight_in_rotated(hx, head_tn).to(device=device, dtype=torch.bfloat16).contiguous()
+                    else:
+                        self.q_head_hi = hx.weight(head_tn).to(device=device, dtype=self.dtype).contiguous()
+                elif is_tied:
+                    self.head_u = None
+                    self.q_head_hi = self.q_embed_w_cpu.to(device=device, dtype=self.dtype).contiguous()
                 else:
-                    self.q_head_hi = hx.weight(head_tn).to(device=device, dtype=self.dtype).contiguous()
+                    self.head_u = None
+                    self.q_head_hi = self.orig_head.to(device=device, dtype=self.dtype).contiguous()
         finally:
             read_pool.shutdown(wait=True)
             self.arch.read_pool = None
@@ -615,12 +676,27 @@ class Fitq2SRowHealer:
 
     @torch.no_grad()
     def _embed_rows(self, ids_cpu: torch.Tensor) -> torch.Tensor:
-        out = F.embedding(ids_cpu, self.q_embed_w_cpu)
-        if self.has_hc:
-            out = out.repeat(1, 1, self.hc)
+        ids_c = ids_cpu.detach().cpu().long()
+        uniq, inv = torch.unique(ids_c.reshape(-1), return_inverse=True)
+        sub_w = self.q_embed_w_cpu.index_select(0, uniq).to(device=self.device, dtype=self.dtype)
+        sub_ids = inv.reshape_as(ids_c)
+        prev_w = self.arch.embed_w
+        self.arch.embed_w = sub_w
+        try:
+            out = self.arch.embed(sub_ids)
+        finally:
+            self.arch.embed_w = prev_w
         return out.to(device=self.device, dtype=self.dtype)
 
-    def _run_layer_forward(self, l: int, x: torch.Tensor, ids_b: torch.Tensor, ple_b: torch.Tensor | None) -> torch.Tensor:
+    def _run_layer_forward(
+        self,
+        l: int,
+        x: torch.Tensor,
+        ids_b: torch.Tensor,
+        ple_b: torch.Tensor | None,
+        *,
+        app_idx: int | None = None,
+    ) -> torch.Tensor:
         layer = self.layers[l]
         B, S = int(x.shape[0]), int(x.shape[1])
         if ple_b is not None:
@@ -637,6 +713,8 @@ class Fitq2SRowHealer:
             finally:
                 layer.ple.ple_embedding.cur = None
             return y[0] if isinstance(y, (tuple, list)) else y
+        if self._sched_info.is_looped and app_idx is not None:
+            return self.arch.run_layer(layer, l, x, ids=ids_b, app=app_idx)
         return self.arch.run_layer(layer, l, x, ids=ids_b)
 
     @torch.no_grad()
@@ -680,10 +758,10 @@ class Fitq2SRowHealer:
         for r0 in range(0, len(rows), eval_bs):
             sub = rows[r0 : r0 + eval_bs]
             x = self._embed_rows(ids[sub])
-            for l in range(self.n_layers):
+            for app_idx, (l, _pass_idx) in enumerate(self._sched_info.sched):
                 ple_src = self.q_ple_val.get(l, val_cache["ple_emb"].get(l))
                 ple_b = ple_src[sub].to(self.device, self.dtype) if ple_src is not None else None
-                x = self._run_layer_forward(l, x, ids[sub], ple_b)
+                x = self._run_layer_forward(l, x, ids[sub], ple_b, app_idx=app_idx)
             hf = self.arch.final(x)[:, :pred_len, :].reshape(-1, self.D)
             mb = sm[sub].reshape(-1).to(self.device)
             q_parts.append(hf[mb].cpu())
@@ -708,20 +786,27 @@ class Fitq2SRowHealer:
                 ra = ref_sub[c0:c1].to(self.device, self.dtype)
                 qa = q_act[c0:c1].to(self.device, self.dtype)
                 ol = self.arch.logits(ra, oh_dev).float()
-                if self.head_u is not None:
-                    a_sc = quantize_activation_a8_ste(qa, self.head_u, self.a8_block_size, out_dtype=torch.bfloat16)
-                    if a_sc.is_cuda and self.q_head_hi.dtype == torch.bfloat16:
-                        ql = F.linear(a_sc.to(torch.bfloat16), self.q_head_hi).float()
-                    else:
-                        ql = F.linear(a_sc.float(), self.q_head_hi.float())
-                else:
-                    ql = F.linear(qa.to(self.q_head_hi.dtype), self.q_head_hi).float()
+                ql = compute_head_logits(
+                    qa,
+                    arch=self.arch,
+                    q_head_hi=self.q_head_hi,
+                    head_u=self.head_u,
+                    a8_block_size=self.a8_block_size,
+                )
                 lp_o = F.log_softmax(ol, dim=-1)
                 lp_q = F.log_softmax(ql, dim=-1)
                 p_o = lp_o.exp()
                 p_q = lp_q.exp()
-                kl_all[c0:c1] = (p_o * (lp_o - lp_q)).sum(dim=-1).clamp_min(0.0).cpu()
-                rkl_all[c0:c1] = (p_q * (lp_q - lp_o)).sum(dim=-1).clamp_min(0.0).cpu()
+                fkl_c = (p_o * (lp_o - lp_q)).sum(dim=-1)
+                rkl_c = (p_q * (lp_q - lp_o)).sum(dim=-1)
+                if not bool(torch.isfinite(fkl_c).all().item()) or not bool(torch.isfinite(rkl_c).all().item()):
+                    raise RuntimeError(
+                        f"Non-finite KL in eval_val (tokens {c0}..{c1}/{n_tot}): "
+                        f"fwd_bad={int((~torch.isfinite(fkl_c)).sum().item())}, "
+                        f"rev_bad={int((~torch.isfinite(rkl_c)).sum().item())}"
+                    )
+                kl_all[c0:c1] = fkl_c.clamp_min(0.0).cpu()
+                rkl_all[c0:c1] = rkl_c.clamp_min(0.0).cpu()
                 o_p, o_i = p_o.max(dim=-1)
                 q_i = ql.argmax(dim=-1)
                 t1_all[c0:c1] = (o_i == q_i).float().cpu()
@@ -763,7 +848,7 @@ class Fitq2SRowHealer:
         total_step_tokens: int,
         sign: float = 1.0,
         logit_chunk: int = 512,
-    ) -> tuple[float, float, int]:
+    ) -> tuple[float, int]:
         """Run one forward + analytic-vocab-KL + selective-checkpoint backward microbatch."""
         clear_a8_ste_memo()
         ids_b = train_cache["ids"][rows]
@@ -775,28 +860,28 @@ class Fitq2SRowHealer:
         active = torch.nonzero(sm_b.reshape(-1), as_tuple=False).squeeze(-1)
         n_tok = int(active.numel())
         if n_tok == 0:
-            return 0.0, 0.0, 0
+            return 0.0, 0
         ref_act_b = torch.cat(
             [train_cache["ref_final_act"][offs[r] : offs[r + 1]] for r in rows], dim=0
         ).to(self.device, self.dtype)
 
         x = self._embed_rows(ids_b).detach().requires_grad_(True)
-        for l in range(self.n_layers):
+        for app_idx, (l, _pass_idx) in enumerate(self._sched_info.sched):
             ple_src = self.q_ple_train.get(l, train_cache["ple_emb"].get(l))
             ple_b = ple_src[rows].to(self.device, self.dtype) if ple_src is not None else None
             if self.ckpt_mask[l]:
-                def _make_fn(layer_idx: int, ids_arg: torch.Tensor, ple_arg: torch.Tensor | None):
+                def _make_fn(layer_idx: int, ids_arg: torch.Tensor, ple_arg: torch.Tensor | None, a_idx: int):
                     def _fn(x_in: torch.Tensor) -> torch.Tensor:
-                        return self._run_layer_forward(layer_idx, x_in, ids_arg, ple_arg)
+                        return self._run_layer_forward(layer_idx, x_in, ids_arg, ple_arg, app_idx=a_idx)
                     return _fn
-                x = ckpt_utils.checkpoint(_make_fn(l, ids_b, ple_b), x, use_reentrant=False)
+                x = ckpt_utils.checkpoint(_make_fn(l, ids_b, ple_b, app_idx), x, use_reentrant=False)
             else:
-                x = self._run_layer_forward(l, x, ids_b, ple_b)
+                x = self._run_layer_forward(l, x, ids_b, ple_b, app_idx=app_idx)
 
         hf = self.arch.final(x)[:, :pred_len, :].reshape(-1, self.D)
         act = hf.index_select(0, active.to(self.device))
 
-        act_grad, fwd_sum, rev_sum = chunked_vocab_kl_grad(
+        act_grad, fwd_sum, _ = chunked_vocab_kl_grad(
             act,
             ref_act_b,
             arch=self.arch,
@@ -809,7 +894,7 @@ class Fitq2SRowHealer:
             logit_chunk=logit_chunk,
         )
         act.backward(act_grad)
-        return fwd_sum, rev_sum, n_tok
+        return fwd_sum, n_tok
 
 
 def aggregate_val_shards(shards: list[dict[str, Any]]) -> dict[str, Any]:
@@ -1034,10 +1119,10 @@ def train_srow_healing(
         local_rows = step_rows[s0:s1]
 
         opt.zero_grad(set_to_none=True)
-        fwd_s, rev_s, tok_s = 0.0, 0.0, 0
+        fwd_s, tok_s = 0.0, 0
         for mb0 in range(0, len(local_rows), micro_bs):
             mb_rows = local_rows[mb0 : mb0 + micro_bs]
-            f_s, r_s, t_n = healer.forward_backward_microbatch(
+            f_s, t_n = healer.forward_backward_microbatch(
                 mb_rows,
                 train_cache,
                 total_step_tokens=step_toks,
@@ -1045,13 +1130,24 @@ def train_srow_healing(
                 logit_chunk=logit_chunk,
             )
             fwd_s += f_s
-            rev_s += r_s
             tok_s += t_n
 
         if grad_sync_fn is not None:
             grad_sync_fn(ps)
 
-        torch.nn.utils.clip_grad_norm_(ps, max_norm=1.0)
+        for idx_p, p in enumerate(ps):
+            if p.grad is not None and not bool(torch.isfinite(p.grad).all().item()):
+                n_bad = int((~torch.isfinite(p.grad)).sum().item())
+                raise RuntimeError(
+                    f"Non-finite s_row gradient at step {step} (param_idx={idx_p}, shape={tuple(p.shape)}, "
+                    f"n_bad={n_bad}); aborting before optimizer step to prevent NaN poisoning"
+                )
+        grad_norm = torch.nn.utils.clip_grad_norm_(ps, max_norm=1.0)
+        if not bool(torch.isfinite(grad_norm).all().item()):
+            raise RuntimeError(
+                f"Non-finite global s_row gradient norm ({grad_norm}) at step {step}; "
+                "aborting before optimizer step to prevent NaN poisoning"
+            )
         opt.step()
         healer.clamp_scales()
         steps_run = step
@@ -1069,10 +1165,14 @@ def train_srow_healing(
         if do_eval:
             ev = _do_val()
             v_kl = float(ev["overall_kl"])
+            if not math.isfinite(v_kl):
+                raise RuntimeError(f"Non-finite validation KL ({v_kl}) at step {step}")
             d_pct = 100.0 * (v_kl - b0_kl) / max(1e-12, b0_kl)
             dm_pct = 100.0 * (float(ev["domain_macro_kl"]) - float(b0_val["domain_macro_kl"])) / max(1e-12, float(b0_val["domain_macro_kl"]))
             g_ev = _do_guard_val()
             g_kl = float(g_ev["overall_kl"]) if g_ev is not None else None
+            if g_kl is not None and not math.isfinite(g_kl):
+                raise RuntimeError(f"Non-finite guard validation KL ({g_kl}) at step {step}")
             g_ok = True if (g_kl is None or guard_limit is None) else (g_kl <= guard_limit + 1e-12)
             drift = healer.audit_delta()
             rec = {
@@ -1253,7 +1353,14 @@ def heal_checkpoint(
         teacher_cache_path is not None
         and text_path is None
         and val_path is None
-        and teacher_cache_is_current(tcache_p, expected_orig_dir=orig_p)
+        and guard_text_path is None
+        and teacher_cache_is_current(
+            tcache_p,
+            expected_orig_dir=orig_p,
+            expected_seq_len=eff_cfg.seq_len,
+            expected_train_rows=eff_cfg.train_rows,
+            expected_val_rows=eff_cfg.val_rows,
+        )
     ):
         tcache = torch.load(tcache_p, weights_only=False)
     else:
@@ -1264,7 +1371,9 @@ def heal_checkpoint(
         tcache = build_teacher_cache(
             orig_p, tr_src, va_src, tcache_p,
             device=dev, train_rows=eff_cfg.train_rows, val_rows=eff_cfg.val_rows,
-            seq_len=eff_cfg.seq_len, trust_remote_code=eff_cfg.trust_remote_code,
+            seq_len=eff_cfg.seq_len,
+            eval_bs=max(1, int(eff_cfg.eval_bs)) if eff_cfg.eval_bs is not None else 4,
+            trust_remote_code=eff_cfg.trust_remote_code,
             guard_src=Path(guard_text_path) if guard_text_path is not None else None,
             guard_rows=eff_cfg.guard_rows,
         )

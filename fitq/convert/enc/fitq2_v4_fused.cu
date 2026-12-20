@@ -4149,6 +4149,7 @@ __device__ void exact_run_single_pass(
     uint64_t* __restrict__ ex_cand64,
 #endif
     uint32_t& overlap_out,
+    int& pass_stat,
     int64_t* states_dst, float* mse_dst, int* stat_dst,
     bool write_final) {
   const int tid = threadIdx.x;
@@ -4184,12 +4185,11 @@ __device__ void exact_run_single_pass(
   }
   __syncthreads();
   if (s_meta[10] != 0u) {
-    if (write_final) {
-      for (int t = tid; t < nsteps; t += NT_EX) states_dst[t] = 0;
-      if (tid == 0) {
-        *stat_dst = -999999;
-        if (mse_dst) *mse_dst = INFINITY;
-      }
+    for (int t = tid; t < nsteps; t += NT_EX) states_dst[t] = 0;
+    if (tid == 0) {
+      pass_stat = -999999;
+      *stat_dst = -999999;
+      if (mse_dst) *mse_dst = INFINITY;
     }
     __syncthreads();
     return;
@@ -4204,7 +4204,8 @@ __device__ void exact_run_single_pass(
 
   if (tid == 0) {
     bG[0] = g0; bM[0] = 0.0f; s_meta[0] = 1;
-    if (write_final) *stat_dst = 0;
+    pass_stat = 0;
+    *stat_dst = 0;
   }
   __syncthreads();
 
@@ -4476,47 +4477,50 @@ __device__ void exact_run_single_pass(
     __syncthreads();
   }
 
-  if (tid == 0) {
-    if (s_meta[0] == 0) {
-      if (write_final) {
-        *stat_dst = -1;
-        if (mse_dst) *mse_dst = INFINITY;
-      }
+  if (s_meta[0] == 0) {
+    for (int t = tid; t < nsteps; t += NT_EX) states_dst[t] = 0;
+    if (tid == 0) {
+      pass_stat = -1;
+      *stat_dst = -1;
+      if (mse_dst) *mse_dst = INFINITY;
+    }
+  } else if (tid == 0) {
+    int cur = 0;
+    uint32_t st_rev[MAX_NSTEPS];
+    for (int t = nsteps - 1; t >= 0; --t) {
+      st_rev[t] = gl[t * K + cur];
+      cur = (int)gp[t * K + cur];
+    }
+    if (!write_final) {
+      overlap_out = st_rev[(nsteps / 2) - 1] & maskG;
     } else {
-      int cur = 0;
-      uint32_t st_rev[MAX_NSTEPS];
-      for (int t = nsteps - 1; t >= 0; --t) {
-        st_rev[t] = gl[t * K + cur];
-        cur = (int)gp[t * K + cur];
+      if (has_end && ((st_rev[nsteps - 1] & maskG) != ge)) {
+        pass_stat = -2;
+        *stat_dst = -2;
       }
-      if (!write_final) {
-        overlap_out = st_rev[(nsteps / 2) - 1] & maskG;
-      } else {
-        if (has_end && ((st_rev[nsteps - 1] & maskG) != ge)) *stat_dst = -2;
-        double se = 0.0;
-        for (int t = 0; t < nsteps; ++t) {
-          const int tx = (t + roll_steps) % nsteps;
-          const int ph = tx & 3;
-          const uint32_t cw = exact_coarse_eval(st_rev[t], ph, cfg.mode);
-          uint64_t fpack = 0ull;
-          for (int v = 0; v < 4; ++v) {
-            const int cv = (int)((cw >> (8 * v)) & 0xFFu);
-            const float xv = xb[4 * tx + v];
-            float best_e = INFINITY;
-            int best_f = 0;
-            for (int f = 0; f < nF; ++f) {
-              const float qv = (float)(cfg.sc * cv + cfg.delta * f);
-              const float d = xv - (qv - cfg.centre) * cfg.unit;
-              const float err2 = d * d;
-              if (err2 < best_e) { best_e = err2; best_f = f; }
-            }
-            if (cfg.f_bits > 0) fpack |= ((uint64_t)best_f << (4 * v));
-            se += (double)best_e;
+      double se = 0.0;
+      for (int t = 0; t < nsteps; ++t) {
+        const int tx = (t + roll_steps) % nsteps;
+        const int ph = tx & 3;
+        const uint32_t cw = exact_coarse_eval(st_rev[t], ph, cfg.mode);
+        uint64_t fpack = 0ull;
+        for (int v = 0; v < 4; ++v) {
+          const int cv = (int)((cw >> (8 * v)) & 0xFFu);
+          const float xv = xb[4 * tx + v];
+          float best_e = INFINITY;
+          int best_f = 0;
+          for (int f = 0; f < nF; ++f) {
+            const float qv = (float)(cfg.sc * cv + cfg.delta * f);
+            const float d = xv - (qv - cfg.centre) * cfg.unit;
+            const float err2 = d * d;
+            if (err2 < best_e) { best_e = err2; best_f = f; }
           }
-          states_dst[tx] = (int64_t)((uint64_t)st_rev[t] | (fpack << 32));
+          if (cfg.f_bits > 0) fpack |= ((uint64_t)best_f << (4 * v));
+          se += (double)best_e;
         }
-        if (mse_dst) *mse_dst = (float)(se / (double)n_vals);
+        states_dst[tx] = (int64_t)((uint64_t)st_rev[t] | (fpack << 32));
       }
+      if (mse_dst) *mse_dst = (float)(se / (double)n_vals);
     }
   }
   __syncthreads();
@@ -4544,6 +4548,7 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
   extern __shared__ uint64_t ex_smem64[];
   __shared__ int s_item;
   __shared__ uint32_t s_ov;
+  __shared__ int s_stat;
 
   uint32_t* g_cost = g_cost_all + (size_t)blockIdx.x * (size_t)max_trans;
   uint32_t* g_tag  = g_tag_all  + (size_t)blockIdx.x * (size_t)max_trans;
@@ -4558,6 +4563,7 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
       const int idx = atomicAdd(retry_ctr, 1);
       s_item = (idx < n_todo) ? (all_items ? idx : retry_items[idx]) : -1;
       s_ov = 0u;
+      s_stat = 0;
     }
     __syncthreads();
     const int item = s_item;
@@ -4577,15 +4583,17 @@ __global__ void __launch_bounds__(256) fitq2_v4_exact_retry_kern(
 #ifdef __HIP_PLATFORM_AMD__
                           ex_cand64,
 #endif
-                          s_ov, st_dst, ms_dst, stat_dst, false);
+                          s_ov, s_stat, st_dst, ms_dst, stat_dst, false);
     __syncthreads();
-    exact_run_single_pass(xb, s_ov, true, s_ov, roll0, max_trans, cfg,
-                          g_cost, g_tag, gl, gp, ex_smem64,
+    if (s_stat == 0) {
+      exact_run_single_pass(xb, s_ov, true, s_ov, roll0, max_trans, cfg,
+                            g_cost, g_tag, gl, gp, ex_smem64,
 #ifdef __HIP_PLATFORM_AMD__
-                          ex_cand64,
+                            ex_cand64,
 #endif
-                          s_ov, st_dst, ms_dst, stat_dst, true);
-    __syncthreads();
+                            s_ov, s_stat, st_dst, ms_dst, stat_dst, true);
+      __syncthreads();
+    }
   }
 }
 
@@ -4602,13 +4610,15 @@ __global__ void fitq2_v4_merge_starts_kern(
   int b_stat = cand_stat[base];
   float b_mse = (b_stat == 0) ? cand_mse[base] : INFINITY;
   int b_s = 0;
-  for (int s = 1; s < n_starts; ++s) {
-    const int st = cand_stat[base + s];
-    if (st == -999999) { b_stat = -999999; break; }
-    if (st == 0) {
-      const float ms = cand_mse[base + s];
-      if (b_stat != 0 || ms < b_mse) {
-        b_stat = 0; b_mse = ms; b_s = s;
+  if (b_stat != -999999) {
+    for (int s = 1; s < n_starts; ++s) {
+      const int st = cand_stat[base + s];
+      if (st == -999999) { b_stat = -999999; break; }
+      if (st == 0) {
+        const float ms = cand_mse[base + s];
+        if (b_stat != 0 || ms < b_mse) {
+          b_stat = 0; b_mse = ms; b_s = s;
+        }
       }
     }
   }
@@ -5093,7 +5103,10 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
   TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v4_fused.encode_tiles: kS_c must be in 1..12");
   TORCH_CHECK(L_bits >= kS_c && L_bits <= 32, "fitq2_v4_fused.encode_tiles: L must be in kS_c..32");
   TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v4_fused.encode_tiles: f_bits must be in 0..4");
+  TORCH_CHECK(max_c >= 0 && max_c <= 63, "fitq2_v4_fused.encode_tiles: max_c must be in 0..63");
   TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_v4_fused.encode_tiles: starts must be 1, 2, or 4");
+  TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
+              "fitq2_v4_fused.encode_tiles: B * starts exceeds int32 work counter limit");
 
   auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
   auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
@@ -5133,11 +5146,17 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
   TORCH_CHECK(V == 4 && (mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4),
               "fitq2_v4_fused.encode_tiles_ldlq: requires V == 4 and mode in {1, 2, 3}");
   TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_v4_fused.encode_tiles_ldlq: K must be in 1..2048");
+  TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v4_fused.encode_tiles_ldlq: kS_c must be in 1..12");
+  TORCH_CHECK(L_bits >= kS_c && L_bits <= 32, "fitq2_v4_fused.encode_tiles_ldlq: L must be in kS_c..32");
+  TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v4_fused.encode_tiles_ldlq: f_bits must be in 0..4");
+  TORCH_CHECK(max_c >= 0 && max_c <= 63, "fitq2_v4_fused.encode_tiles_ldlq: max_c must be in 0..63");
   TORCH_CHECK(starts == 1 || starts == 2 || starts == 4,
               "fitq2_v4_fused.encode_tiles_ldlq: starts must be 1, 2, or 4");
 
   const int64_t M = X_raw.size(0);
   const int64_t B = M >> 4;
+  TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
+              "fitq2_v4_fused.encode_tiles_ldlq: B * starts exceeds int32 work counter limit");
   at::Tensor X_use = (X_raw.stride(1) == 1) ? X_raw : X_raw.contiguous();
   const int64_t x_row_stride = X_use.stride(0);
 

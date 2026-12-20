@@ -256,11 +256,11 @@ class _MockHealer:
         v = float(self.p.detach().abs().item())
         return {"rms_rel_delta": v, "max_rel_delta": v}
 
-    def forward_backward_microbatch(self, mb_rows, cache, *, total_step_tokens, loss_type, sign, logit_chunk):
+    def forward_backward_microbatch(self, mb_rows, cache, *, total_step_tokens, sign, logit_chunk):
         # Drive self.p toward +0.10 (lowering primary val KL)
         loss = (self.p - 0.10).pow(2).sum() * sign
         loss.backward()
-        return float(loss.item()) * len(mb_rows), 0.0, len(mb_rows)
+        return float(loss.item()) * len(mb_rows), len(mb_rows)
 
     def eval_val(self, cache, *, eval_bs, logit_chunk) -> dict[str, Any]:
         x = float(self.p.detach().item())

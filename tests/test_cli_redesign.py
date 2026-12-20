@@ -442,7 +442,7 @@ def test_eval_eval_compare_self_calib_and_drafter_polish(tmp_path: Path):
     assert "Doc Median KL:" in txt
     assert "Forward KL (macro):" in txt
     assert "Forward KL (pooled):" in txt
-    assert "Diagnostics (EXT-11):" in txt
+    assert "Token Diagnostics:" in txt
     # Equal-Domain Macro and Doc Median MUST lead ahead of Pooled KL!
     assert txt.index("Equal-Domain Macro:") < txt.index("Forward KL (pooled):")
     assert txt.index("Doc Median KL:") < txt.index("Forward KL (pooled):")

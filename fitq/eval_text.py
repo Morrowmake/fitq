@@ -188,6 +188,7 @@ def _load_eval_tokens(
             if is_pt and (not isinstance(ids, torch.Tensor) or ids.dim() != 2):
                 raise EvalError(f"--text {p}: expected 2D int64 token tensor [rows, seq_len]")
             ids = ids.to(torch.int64).contiguous()
+            ids_full = ids
             sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
             ids_sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
             row_cats: list[str] | None = None
@@ -247,7 +248,7 @@ def _load_eval_tokens(
             if is_dir:
                 from fitq.convert.sources import InputError as _SrcInputError, load_valid_mask as _load_valid_mask
                 try:
-                    loaded_vm = _load_valid_mask(p, ids)
+                    loaded_vm = _load_valid_mask(p, ids_full)
                 except _SrcInputError as e:
                     raise EvalError(str(e)) from None
                 if loaded_vm is not None:
@@ -346,13 +347,16 @@ def _load_eval_tokens(
         d_hash = structured_doc_hash(d)
         msgs, plain, tools = d.messages, d.text, d.tools
         if msgs is not None:
-            want_thinking = _has_reasoning_trace(msgs)
-            full_str = _render_chat_messages(msgs, tok, enable_thinking=want_thinking, tools=tools)
+            full_str = _render_chat_messages(
+                msgs, tok, enable_thinking=d.enable_thinking, tools=tools,
+                reasoning_effort=d.reasoning_effort, preserve_thinking=d.preserve_thinking,
+            )
             full_ids = _encode_tokens(tok, full_str)
             has_asst_role = any(str(m.get("role", "")).strip().lower() == "assistant" for m in msgs)
             asst_tok_spans = (
                 _find_assistant_token_spans(
-                    msgs, tok, full_str, full_ids, enable_thinking=want_thinking, tools=tools
+                    msgs, tok, full_str, full_ids, enable_thinking=d.enable_thinking, tools=tools,
+                    reasoning_effort=d.reasoning_effort, preserve_thinking=d.preserve_thinking,
                 )
                 if (has_asst_role and kl_mask_mode == "auto")
                 else []
@@ -534,6 +538,12 @@ def _load_eval_tokens(
                 "exhausted": False,
             }
 
+        allow_extra_raw = not (
+            weights is None
+            and len(by_cat) >= 2
+            and int(max_rows) == sum(len(v) for v in by_cat.values())
+        )
+
         def _fill_cat(cat: str, target_n: int) -> None:
             st = cat_state[cat]
             picked_cat: list[PickedItem] = st["picked"]
@@ -566,7 +576,7 @@ def _load_eval_tokens(
                 if not got_one:
                     break
 
-            while len(picked_cat) < target_n and extra_raw:
+            while allow_extra_raw and len(picked_cat) < target_n and extra_raw:
                 progressed = False
                 while st["extra_idx"] < len(extra_raw):
                     wins, w_sd, w_sl, w_dh = extra_raw[st["extra_idx"]]
@@ -833,7 +843,7 @@ def compute_ext11_diagnostics(
     by_domain: dict[str, dict] | None = None,
     by_sub_domain: dict[str, dict] | None = None,
 ) -> dict[str, Any] | None:
-    """Compute lightweight EXT-11 diagnostics (high-entropy pivot-token KL & reasoning domain summary).
+    """Compute lightweight token diagnostics (high-entropy pivot-token KL & reasoning domain summary).
 
     Uses already-computed per-token ``kl``, ``top1``, and ``top1_prob`` arrays with zero extra forward passes.
     """
@@ -1090,7 +1100,7 @@ def format_eval_report(r: dict) -> str:
         if isinstance(rdom, dict):
             d_parts.append(f"reasoning({'/'.join(rdom['domains'])}) KL={rdom['kl_mean']:.5f}")
         if d_parts:
-            lines.append(f"  Diagnostics (EXT-11): {'; '.join(d_parts)}")
+            lines.append(f"  Token Diagnostics:  {'; '.join(d_parts)}")
     lines.extend([
         f"  Top-1 agreement:    {m['top1_match'] * 100:.2f}%  (top-5: {m['top5_match'] * 100:.2f}%)",
         f"  HC flips (p>=0.90): {m['hc_flip_rate'] * 100:.4f}%  ({m['hc_flips']:,} / {m['hc_total']:,})",

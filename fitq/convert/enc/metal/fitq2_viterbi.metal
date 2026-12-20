@@ -91,6 +91,7 @@ struct Fitq2PassParams {
     int has_overlap_out;
     int has_mse_out;
     int unroll_output;
+    int check_prev_status;
     Fitq2Cfg cfg;
 };
 
@@ -188,6 +189,10 @@ kernel void fitq2_viterbi_pass_kernel(
     const int b = int(b_u);
     if (b >= P.B) return;
     const int tid = int(tid_u);
+    if (P.check_prev_status != 0 && status_out[b] != 0) {
+        if (tid == 0 && P.has_mse_out != 0) mse_out[b] = FITQ2_INF;
+        return;
+    }
     const Fitq2Cfg cfg = P.cfg;
     const int nsteps = P.nsteps;
     const int K = P.K;
@@ -723,8 +728,13 @@ kernel void fitq2_merge_best_kernel(
     }
     if (st == -999999) {
         best_stat[b] = -999999;
+        best_mse[b] = FITQ2_INF;
+        for (int t = 0; t < nsteps; ++t) {
+            best_states[ulong(b) * ulong(nsteps) + ulong(t)] = 0;
+        }
         return;
     }
+    if (best_stat[b] == -999999) return;
     const bool cand_ok = (st == 0);
     const bool best_ok = (best_stat[b] == 0);
     if (cand_ok && (!best_ok || mse < best_mse[b])) {

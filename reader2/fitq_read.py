@@ -441,6 +441,7 @@ class FitqFile:
     def _check_v2_safetensors_layout(self):
         per_shard_keys = [set() for _ in range(len(self.shards))]
         expected_wm = {}
+        st_name_owner = {}
         for name in sorted(self.tensors):
             rec = self.tensors[name]
             si = rec["shard"]
@@ -459,9 +460,15 @@ class FitqFile:
                     if st_name != wnm or ent["dtype"] != wdt or ent["shape"] != wsh or nb != wnb:
                         refuse(f"tensors[{name!r}].parts[{pn!r}]",
                                f"shard has ({ent['dtype']}, {ent['shape']}, {nb}B) != ({wdt}, {wsh}, {wnb}B)")
+                if st_name in expected_wm:
+                    refuse(
+                        f"tensors[{name!r}].parts[{pn!r}]",
+                        f"duplicate safetensors tensor name {st_name!r} (already claimed by {st_name_owner[st_name]})",
+                    )
                 locs[pn] = (doff + s0, nb)
                 per_shard_keys[si].add(st_name)
                 expected_wm[st_name] = fname
+                st_name_owner[st_name] = f"{name}.{pn}"
             self._v2_part_locs[name] = locs
         for si, (sm, st_hdr) in enumerate(zip(self.shards, self._shard_st_headers)):
             actual = {k for k in st_hdr if k != "__metadata__" and not _is_pad_st_name(k)}

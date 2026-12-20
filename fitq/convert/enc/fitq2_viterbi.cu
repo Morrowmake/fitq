@@ -119,6 +119,13 @@ __device__ __forceinline__ void bitonic_sort_u64(uint64_t* keys, int m) {
     }
 }
 
+static inline bool is_valid_mode_v(int64_t mode, int64_t V) {
+    if (V == 4)  return mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4;
+    if (V == 8)  return mode == MODE_U4_V8 || mode == MODE_Q2;
+    if (V == 16) return mode == MODE_V16_TERN || mode == MODE_V16_LIN;
+    return false;
+}
+
 __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
     const float* __restrict__ X,          // [B, nsteps, V]
     const uint32_t* __restrict__ start_g, // [B] (nullptr -> 0)
@@ -134,11 +141,16 @@ __global__ void __launch_bounds__(NT) fitq2_viterbi_pass_kernel(
     uint32_t* __restrict__ overlap_out,   // [B] (nullable; midpoint group when pass 1)
     float* __restrict__ mse_out,          // [B] (nullable)
     int* __restrict__ status_out,         // [B]
-    bool unroll_output
+    bool unroll_output,
+    bool check_prev_status
 ) {
     const int b = blockIdx.x;
     if (b >= B) return;
     const int tid = threadIdx.x;
+    if (check_prev_status && status_out[b] != 0) {
+        if (tid == 0 && mse_out != nullptr) mse_out[b] = INFINITY;
+        return;
+    }
     const int tab_stride = (cfg.V == 16) ? 16 : 256;
     const int n_vals = nsteps * cfg.V;
 
@@ -647,8 +659,13 @@ __global__ void fitq2_merge_best_kernel(
     }
     if (st == -999999) {
         best_stat[b] = -999999;
+        best_mse[b] = INFINITY;
+        for (int t = 0; t < nsteps; ++t) {
+            best_states[(size_t)b * nsteps + t] = 0;
+        }
         return;
     }
+    if (best_stat[b] == -999999) return;
     const bool cand_ok = (st == 0);
     const bool best_ok = (best_stat[b] == 0);
     if (cand_ok && (!best_ok || mse < best_mse[b])) {
@@ -791,12 +808,15 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     const int64_t nsteps = X.size(1);
     TORCH_CHECK(X.size(2) == V, "fitq2_enc.encode_tiles: X.size(2) != V");
     TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_enc.encode_tiles: V must be 4, 8, or 16");
+    TORCH_CHECK(is_valid_mode_v(mode, V), "fitq2_enc.encode_tiles: invalid (mode, V) combination");
     TORCH_CHECK(nsteps >= 4 && nsteps <= MAX_NSTEPS && (nsteps % 4 == 0),
                 "fitq2_enc.encode_tiles: nsteps must be in 4..64 and a multiple of 4");
     TORCH_CHECK(K >= 1 && K <= MAX_K, "fitq2_enc.encode_tiles: K must be in 1..2048");
     TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_enc.encode_tiles: kS_c must be in 1..12");
     TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_enc.encode_tiles: L must be in kS_c..32");
     TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_enc.encode_tiles: f_bits must be in 0..4");
+    TORCH_CHECK(max_c >= 0 && max_c <= 255 && !(V == 16 && max_c > 15),
+                "fitq2_enc.encode_tiles: max_c out of range for V");
     TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_enc.encode_tiles: starts must be 1, 2, or 4");
 
     auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
@@ -895,13 +915,13 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
             // Pass 1: rolled by roll0 + nsteps/2, unconstrained; extract midpoint overlap group.
             fitq2_viterbi_pass_kernel<<<bc, NT, shmem, stream>>>(
                 x_chunk, nullptr, nullptr, bc, (int)nsteps, (int)K, roll1, (int)max_trans, cfg,
-                d_gcost, d_gtag, d_gl, d_gp, nullptr, nullptr, d_ov, nullptr, d_stat, false
+                d_gcost, d_gtag, d_gl, d_gp, nullptr, nullptr, d_ov, nullptr, d_stat, false, false
             );
 
             // Pass 2: rolled by roll0, constrained start = end = overlap, unrolled to canonical order.
             fitq2_viterbi_pass_kernel<<<bc, NT, shmem, stream>>>(
                 x_chunk, d_ov, d_ov, bc, (int)nsteps, (int)K, roll0, (int)max_trans, cfg,
-                d_gcost, d_gtag, d_gl, d_gp, d_st, d_fi, nullptr, d_mse, d_stat, true
+                d_gcost, d_gtag, d_gl, d_gp, d_st, d_fi, nullptr, d_mse, d_stat, true, true
             );
 
             // Merge minimum-MSE valid tail-biting tile across starts.
@@ -928,6 +948,9 @@ at::Tensor decode(
     TORCH_CHECK(states.is_cuda(), "fitq2_enc.decode: states must be a CUDA tensor");
     TORCH_CHECK(states.dtype() == torch::kInt64, "fitq2_enc.decode: states must be int64");
     TORCH_CHECK(states.dim() >= 1, "fitq2_enc.decode: states must have dim >= 1");
+    TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_enc.decode: V must be 4, 8, or 16");
+    TORCH_CHECK(is_valid_mode_v(mode, V), "fitq2_enc.decode: invalid (mode, V) combination");
+    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_enc.decode: f_bits must be in 0..4");
     states = states.contiguous();
     const int64_t nsteps = states.size(-1);
     const int64_t N_seq = states.numel() / std::max<int64_t>(1, nsteps);

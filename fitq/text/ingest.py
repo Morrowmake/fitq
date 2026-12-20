@@ -711,10 +711,10 @@ def _doc_kl_mask(
     )
     if not has_asst:
         return [False] * len(ids)
-    want_thinking = _has_reasoning_trace(doc.messages)
     spans = find_assistant_token_spans(
         doc.messages, tok, rendered, ids,
-        enable_thinking=want_thinking, tools=doc.tools, min_turn_index=min_turn,
+        enable_thinking=doc.enable_thinking, tools=doc.tools, min_turn_index=min_turn,
+        reasoning_effort=doc.reasoning_effort, preserve_thinking=doc.preserve_thinking,
     )
     return build_token_kl_mask_from_spans(len(ids), spans)
 

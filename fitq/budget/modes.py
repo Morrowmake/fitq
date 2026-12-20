@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -220,12 +221,25 @@ def compute_convex_personal_expert_weights(
     )
     if gen_blended is None:
         gen_blended = load_raw_expert_fisher(gen_sensitivity_dir, int(n_experts))
-    # Use the identical blended estimator on the personal path so identical data reproduces the exact general map!
-    pers_blended = load_expert_fisher_weights(
-        pers_sensitivity_dir, int(n_experts), beta=float(gen_beta), scoring_mode="blended",
+    same_sens_dir = bool(
+        gen_sensitivity_dir is not None
+        and pers_sensitivity_dir is not None
+        and Path(gen_sensitivity_dir).resolve() == Path(pers_sensitivity_dir).resolve()
     )
-    pers_is_blended = pers_blended is not None
-    pers_eb = pers_blended if pers_is_blended else load_raw_expert_fisher(pers_sensitivity_dir, int(n_experts))
+    if same_sens_dir and gen_blended is not None:
+        # Identical general/personal sensitivity directory reproduces the exact general weights.
+        pers_eb = gen_blended
+        pers_is_damped = True
+    else:
+        # Prefer raw personal Fisher so DEFAULT_PERSONAL_EXPERT_BETA (0.25) is applied cleanly
+        # instead of being bypassed by precomputed beta=0.5 blended_weights.
+        pers_eb = load_raw_expert_fisher(pers_sensitivity_dir, int(n_experts))
+        pers_is_damped = False
+        if pers_eb is None:
+            pers_eb = load_expert_fisher_weights(
+                pers_sensitivity_dir, int(n_experts), beta=b_val, scoring_mode="blended",
+            )
+            pers_is_damped = pers_eb is not None
     if not gen_blended and not pers_eb:
         return None
 
@@ -261,7 +275,7 @@ def compute_convex_personal_expert_weights(
                 qg = None
             if p_vec is not None:
                 pa_raw = np.maximum(np.asarray(p_vec, dtype=np.float64), 0.0)
-                pa_damped = pa_raw if pers_is_blended else (np.power(pa_raw, b_val) if b_val > 0.0 else np.ones_like(pa_raw))
+                pa_damped = pa_raw if pers_is_damped else (np.power(pa_raw, b_val) if b_val > 0.0 else np.ones_like(pa_raw))
                 pa_sum = float(pa_damped.sum())
                 qp = (pa_damped / pa_sum) if pa_sum > 1e-18 else None
             else:
@@ -307,7 +321,10 @@ def generate_with_reserve_floor(
     rel = float(rel_meta["reliability"])
     eff_tol = tol_req * rel
 
-    clean_kw = {k: v for k, v in base_kw.items() if k not in ("personal_sensitivity_dir", "personal_layer_weight", "bpw")}
+    clean_kw = {
+        k: v for k, v in base_kw.items()
+        if k not in ("personal_sensitivity_dir", "personal_layer_weight", "bpw", "vram_gib", "vram_per_card", "bits")
+    }
     gen_full = generate_fn(model_dir, **({**clean_kw, "bpw": float(bpw)} if bpw is not None else clean_kw))
     eff_bpw = float(bpw) if bpw is not None else float(gen_full["summary"]["target_bpw"])
     if eff_tol <= 1e-6:
@@ -317,23 +334,30 @@ def generate_with_reserve_floor(
         gen_full["summary"]["reserve_reliability"] = round(rel, 6)
         return gen_full
 
-    bisect_kw = {k: v for k, v in clean_kw.items() if k not in ("vram_gib", "vram_per_card", "target_gb", "bits")}
+    bisect_kw = {k: v for k, v in clean_kw.items() if k not in ("target_gb", "uniform_bits")}
+    target_gb_lim = float(clean_kw["target_gb"]) if clean_kw.get("target_gb") is not None else None
     d0 = float(gen_full["summary"]["predicted_damage_proxy"])
     d_lim = d0 * (1.0 + eff_tol / 100.0)
-    lo_b = max(1.0, eff_bpw - 0.50)
+    lo_b = max(0.5, eff_bpw - 0.50)
     hi_b = eff_bpw
     best_floor_res: dict[str, Any] | None = None
-    for _ in range(7):
-        mid_b = 0.5 * (lo_b + hi_b)
-        cand = generate_fn(model_dir, bpw=mid_b, _return_floor_widths=True, **bisect_kw)
-        dm = float(cand["summary"]["predicted_damage_proxy"])
-        if dm <= d_lim:
-            hi_b = mid_b
-            best_floor_res = cand
-        else:
-            lo_b = mid_b
+    best_floor_b: float = eff_bpw
+    if lo_b < hi_b - 1e-6:
+        for _ in range(7):
+            mid_b = 0.5 * (lo_b + hi_b)
+            cand = generate_fn(model_dir, bpw=mid_b, _return_floor_widths=True, **bisect_kw)
+            dm = float(cand["summary"]["predicted_damage_proxy"])
+            cand_gb = float(cand["summary"].get("gpu_weights_gb", cand["summary"]["disk_gb"]))
+            if target_gb_lim is not None and cand_gb > target_gb_lim + 1e-6:
+                hi_b = mid_b
+            elif dm <= d_lim:
+                hi_b = mid_b
+                best_floor_res = cand
+                best_floor_b = mid_b
+            else:
+                lo_b = mid_b
 
-    if best_floor_res is None or hi_b >= eff_bpw - 1e-4:
+    if best_floor_res is None or best_floor_b >= eff_bpw - 1e-4:
         gen_full["summary"]["reserve_floor_bpw"] = round(eff_bpw, 4)
         gen_full["summary"]["reserve_bpw"] = 0.0
         gen_full["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
@@ -341,16 +365,28 @@ def generate_with_reserve_floor(
         return gen_full
 
     final_kw = {**clean_kw, **({"bpw": float(bpw)} if bpw is not None else {})}
-    pers_res = generate_fn(
-        model_dir,
-        personal_sensitivity_dir=personal_sensitivity_dir,
-        personal_layer_weight=1.0 if personal_layer_weight is None else float(personal_layer_weight),
-        _floor_dense_widths=best_floor_res.get("_floor_dense_widths"),
-        _floor_expert_widths=best_floor_res.get("_floor_expert_widths"),
-        **final_kw,
-    )
-    pers_res["summary"]["reserve_floor_bpw"] = round(float(hi_b), 4)
-    pers_res["summary"]["reserve_bpw"] = round(eff_bpw - float(hi_b), 4)
+    try:
+        pers_res = generate_fn(
+            model_dir,
+            personal_sensitivity_dir=personal_sensitivity_dir,
+            personal_layer_weight=1.0 if personal_layer_weight is None else float(personal_layer_weight),
+            _floor_dense_widths=best_floor_res.get("_floor_dense_widths"),
+            _floor_expert_widths=best_floor_res.get("_floor_expert_widths"),
+            **final_kw,
+        )
+    except (ValueError, error_cls) as exc:
+        print(
+            f"[fitq personalize] WARNING: reserve floor infeasible under strict budget ({exc}); "
+            "falling back to general allocation",
+            file=sys.stderr,
+        )
+        gen_full["summary"]["reserve_floor_bpw"] = round(eff_bpw, 4)
+        gen_full["summary"]["reserve_bpw"] = 0.0
+        gen_full["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
+        gen_full["summary"]["reserve_reliability"] = round(rel, 6)
+        return gen_full
+    pers_res["summary"]["reserve_floor_bpw"] = round(float(best_floor_b), 4)
+    pers_res["summary"]["reserve_bpw"] = round(eff_bpw - float(best_floor_b), 4)
     pers_res["summary"]["reserve_tol_pct"] = round(eff_tol, 3)
     pers_res["summary"]["reserve_reliability"] = round(rel, 6)
     return pers_res

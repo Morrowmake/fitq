@@ -1188,6 +1188,13 @@ def generate(
     n_target_specs = sum(x is not None for x in (bpw, target_gb, uniform_bits))
     if n_target_specs > 1 or (n_target_specs == 0 and not eff_role_widths):
         raise AutoMapError("give exactly one of --bpw, --size, or --bits")
+    trunk_role_widths = {r: ws for r, ws in eff_role_widths.items() if r != "lm_head"}
+    if uniform_bits is not None and trunk_role_widths:
+        roles_s = ", ".join(sorted(trunk_role_widths))
+        raise AutoMapError(
+            f"--bits cannot be combined with trunk --role-widths ({roles_s}); "
+            "use --bpw/--size with --role-widths or pin all roles with --role-widths alone"
+        )
     for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
                              ("--embedding", embedding, valid_embedding_modes(fmt)),
                              ("--table", table, valid_table_modes(fmt)),

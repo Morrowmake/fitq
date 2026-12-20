@@ -19,13 +19,6 @@ from typing import Any
 import numpy as np
 
 from fitq.budget import memory as mem, rules
-from fitq.budget.probe_math import (
-    DEFAULT_PROBE_PAIR,
-    DEFAULT_SENSITIVITY_MODE,
-    PROBE_PAIRS,
-    PROBE_PAIRS_20,
-    SENSITIVITY_MODES,
-)
 from fitq.budget.rules import WIDTH_BITS
 from fitq.format.codes import CODES_20, LOWBIT_GATE_WEIGHTS
 
@@ -359,7 +352,11 @@ def solve_exact_dp_with_polish(
             continue
         if best_res is None or (tot_obj, used_b) < (best_res[0], best_res[1]):
             best_res = (tot_obj, used_b, p_pol)
-    assert best_res is not None
+    if best_res is None:
+        raise ValueError(
+            f"no feasible assignment within strict budget {budget_bytes:.0f} bytes "
+            f"(minimum allowed storage is {min_total} bytes)"
+        )
     return best_res[2], best_res[1]
 
 
@@ -382,8 +379,9 @@ def validate_targeting_opts(
         if opts.get("sensitivity") and not Path(opts["sensitivity"]).exists():
             raise error_cls(f"--sensitivity {opts['sensitivity']}: path not found")
     for key, flag in (("target_gb", "--size"), ("bpw", "--bpw")):
-        if opts.get(key) is not None and opts[key] <= 0:
-            raise error_cls(f"{flag} must be > 0, got {opts[key]}")
+        val = opts.get(key)
+        if val is not None and (isinstance(val, bool) or not math.isfinite(float(val)) or float(val) <= 0.0):
+            raise error_cls(f"{flag} must be a finite number > 0, got {val}")
     mec = opts.get("max_expert_codes_per_layer")
     if mec is not None and (isinstance(mec, bool) or int(mec) not in (0, 1, 2, 3)):
         raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {mec}")
