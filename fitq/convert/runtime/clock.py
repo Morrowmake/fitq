@@ -122,11 +122,7 @@ class Clock:
         self.lock = Path(work) / "clock.lock"
         self.d = self._read() or dict(format=FORMAT, weights_packed=0, layers_done=0, complete=False, jobs=[])
         self.info = dict(info)
-        from fitq.site import SiteError, value
-        try:
-            site_name = value("name")
-        except SiteError:
-            site_name = "local"
+        site_name = os.environ.get("FITQ_SITE_NAME") or "local"
         self.t0 = t0
         self.job = dict(start=datetime.fromtimestamp(t0, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), end=utc(),
                         host=platform.node(), pid=os.getpid(),

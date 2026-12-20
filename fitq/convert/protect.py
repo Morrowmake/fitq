@@ -36,16 +36,16 @@ from dataclasses import dataclass, field
 
 from fitq.convert.roles import PACKED_ROLES
 
-ROW_BYTES = {"exact": None, "int8row": 1.0, "int6row": 0.75}   # bytes per value of the row kinds (None: as shipped)
+ROW_BYTES = {"exact": None, "int8row": 1.0}   # bytes per value of the row kinds (None: as shipped)
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8, "I32": 4, "U8": 1, "I8": 1, "BOOL": 1}
 
 
 def bits_of(c) -> float:
-    """bits per weight of a role choice: a CodeChoice, 'plain8', 'plain6' or 'exact' (16)"""
+    """bits per weight of a role choice: a CodeChoice, 'plain8', or 'exact' (16)"""
     if c == "exact":
         return 16.0
-    if c in ("plain8", "plain6"):
-        return 8.0 if c == "plain8" else 6.0
+    if c == "plain8":
+        return 8.0
     return float(c.bits_per_weight)
 
 
@@ -170,7 +170,7 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
         const = {
             "share_min": float(PROTECT_DEFAULTS["share_min"]),
             "floor_bits": int(PROTECT_DEFAULTS["floor_bits"]),
-            "source": "universal FITQ 1.0 protect defaults",
+            "source": "universal FITQ 2.0 protect defaults",
         }
         if log is not None:
             log(f"protect {a.protect}: model settings {arch.st.name} define no family protect constants; "
@@ -237,14 +237,10 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
     if bad:
         raise SystemExit(f"--protect-tiny-exempt: {bad} not trunk roles; one or more of "
                          f"{sorted(PACKED_ROLES - {'experts'})}, comma-separated")
-    bfp_units = (
-        frozenset(
-            k[:-len(".weight")] if k.endswith(".weight") else k
-            for k in ck.map
-            if hasattr(ck, "blockfp") and ck.blockfp(k) is not None
-        )
-        if getattr(a, "format", "1.0") == "2.0-dev"
-        else frozenset()
+    bfp_units = frozenset(
+        k[:-len(".weight")] if k.endswith(".weight") else k
+        for k in ck.map
+        if hasattr(ck, "blockfp") and ck.blockfp(k) is not None
     )
     return Protect(mode=a.protect, tensor_frac=1e-4, role_frac=1e-3, small="exact",
                    floor_bits=const["floor_bits"], share_min=const["share_min"], bulk_factor=10.0,

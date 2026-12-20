@@ -1,51 +1,50 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Header-only deterministic FITQ 1.0 mixed-width allocator (``fitq plan`` / ``fitq quantize``).
+"""Header-only deterministic FITQ 2.0 mixed-width allocator (``fitq plan`` / ``fitq quantize``).
 
 Inspects ONLY ``config.json`` and ``*.safetensors`` headers (zero weight bytes loaded, zero GPU needed),
 imports all canonical role rules from ``fitq.budget.rules``, solves via exact DP knapsack
-(``fitq.budget.solve.dp`` + exact single/pair local polish), and delegates ALL VRAM / KV / disk /
+(``fitq.budget.solver`` + exact single/pair local polish), and delegates ALL VRAM / KV / disk /
 conversion-resource calculations to ``fitq.budget.memory``:
   - Target by hardware-neutral VRAM + KV (``vram_gib``, ``cards``, ``context_tokens``, ``users``,
     ``kv_dtype``, ``reserve_gib``, ``drafter``), OR ``target_gb`` (on-disk GB), OR ``bpw`` (bits/weight).
   - Supports both ``alloc="fast"`` (header-only heuristic with ``L0``/``L_last`` soft floor and
     ``lm_head`` pinned to ``plain8``) and ``alloc="sensitivity"`` (real measured KL damage tables,
-    unlocking ``lm_head`` across ``{fq6, plain8}`` when a ``head`` curve is present).
+    unlocking ``lm_head`` across ``{fq4..fq6, plain8}`` when a ``head`` curve is present).
   - Clean ``vision="omit"|"int8"|"exact"`` and ``mtp="omit"|"keep"`` sizing, keeping 1x on-disk
     ``int8row`` vision distinct from 2x BF16 expanded GPU VRAM under ``--include-vision-vram``,
     and accounting for multi-GPU replicated weights (``embed_tokens``, ``norms``, ``routers``, ``vision``).
 """
 from __future__ import annotations
 
-import dataclasses
 import json
 import math
 import re
-import struct
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 from fitq.budget import memory as mem
 from fitq.budget import rules
 from fitq.budget.rules import (
-    OPTION2_LADDER,
-    SENS_WIDTH_ALIAS as _SENS_WIDTH_ALIAS,
+    DENSE_ATTN_FLOOR_LADDER as _DENSE_ATTN_FLOOR_LADDER_20,
+    END_LAYER_SOFT_FLOOR_LADDER as _END_LAYER_SOFT_FLOOR_LADDER_20,
+    FITQ20_LADDER,
+    HEAD_SENSITIVITY_ALLOWED as _HEAD_SENSITIVITY_ALLOWED_20,
+    MOE_ATTN_SHARED_FLOOR_LADDER as _MOE_ATTN_SHARED_FLOOR_LADDER_20,
+    SENS_WIDTH_ALIAS as _SENS_WIDTH_ALIAS_20,
     WIDTH_BITS,
     WIDTH_CODE,
     WIDTH_MSE,
     WIDTH_ORDER,
+    _load_codes_preset,
 )
 from fitq.budget.solver import (
-    _TO_SOLVE_W,
-    from_solve_w as _from_solve_w,
-    polish_assignment as _polish_assignment,
-    resolve_targeting_budget,
     solve_exact_dp_with_polish as _solve_exact_dp_with_polish,
-    to_solve_w as _to_solve_w,
 )
 from fitq.convert.runtime.atomic import atomic_write_json
-from fitq.format.codes import LOWBIT_GATE_WEIGHTS, VALID_BITS, VALID_BITS_20, parse_bits
+from fitq.format.codes import VALID_BITS_20, parse_bits
 from fitq.format.hadamard import (
     DEFAULT_SHARDED_ROT_IN_MAX,
     TP_COL_SHARDED_SUFFIXES,
@@ -70,10 +69,8 @@ from fitq.budget.inspect_model import (
     ROLE_IMPORTANCE_DENSE,
     ROLE_IMPORTANCE_MOE,
     VALID_ALLOC,
-    VALID_EMBEDDING,
     VALID_EMBEDDING_20,
     VALID_MTP,
-    VALID_TABLE,
     VALID_TABLE_20,
     VALID_VISION,
     WIDTHMAP_FORMAT,
@@ -253,7 +250,7 @@ def _load_sensitivity_costs(
     *,
     head_unit: AllocUnit | None = None,
     st=None,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     debias_dense: bool = False,
 ) -> dict[str, dict[str, float]]:
     """Load per-unit sensitivity KL damage curves from ``sensitivity_dir`` (JSON file or directory of JSON tables)."""
@@ -264,11 +261,10 @@ def _load_sensitivity_costs(
     if not files:
         raise AutoMapError(f"--sensitivity {sensitivity_dir}: no JSON sensitivity tables found")
 
-    is_20 = fmt == "2.0-dev"
-    sens_alias = _SENS_WIDTH_ALIAS_20 if is_20 else _SENS_WIDTH_ALIAS
-    w_order = WIDTH_ORDER_20 if is_20 else WIDTH_ORDER
-    w_bits = WIDTH_BITS_20 if is_20 else WIDTH_BITS
-    w_mse = WIDTH_MSE_20 if is_20 else WIDTH_MSE
+    sens_alias = _SENS_WIDTH_ALIAS_20
+    w_order = WIDTH_ORDER_20
+    w_bits = WIDTH_BITS_20
+    w_mse = WIDTH_MSE_20
 
     direct_aliases, group_aliases = _unit_aliases(units, head_unit=head_unit, st=st)
     all_units = list(units) + ([head_unit] if head_unit is not None else [])
@@ -359,7 +355,7 @@ def apply_dense_dip_shrinkage(
     sens_curves: dict[str, dict[str, float]],
     units: list[AllocUnit],
     *,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     dip_ratio: float = DENSE_DIP_SHRINK_RATIO,
     blend_weight: float = DENSE_DIP_SHRINK_BLEND,
     neighbor_radius: int = DENSE_DIP_NEIGHBOR_RADIUS,
@@ -371,11 +367,11 @@ def apply_dense_dip_shrinkage(
     ``(1 - blend_weight) * measured + blend_weight * neighbor_median`` (default ``0.80/0.20``) so noisy
     single-layer probe dips cannot attract catastrophic low-bit cuts. Never lowers any sensitivity value.
     """
+    _ = fmt
     if not sens_curves or dip_ratio <= 0.0 or blend_weight <= 0.0:
         return {}
-    is_20 = fmt == "2.0-dev"
-    w_order = WIDTH_ORDER_20 if is_20 else WIDTH_ORDER
-    ref_w = "fq3" if is_20 else "3"
+    w_order = WIDTH_ORDER_20
+    ref_w = "fq3"
 
     by_subrole: dict[tuple[str, str], list[AllocUnit]] = {}
     for u in units:
@@ -427,68 +423,6 @@ def apply_dense_dip_shrinkage(
     return shrunk
 
 
-def find_dense_units_below_probe(
-    width_map: dict,
-    units: list[AllocUnit],
-    sensitivity_dir: Path | str | None,
-    *,
-    fmt: str = "1.0",
-) -> list[dict[str, float | int | str]]:
-    """Return every-token dense units assigned a width strictly below their lowest probed width."""
-    from fitq.budget.probe_math import low_probe_width_for_unit
-
-    docs = _iter_sens_docs(sensitivity_dir)
-    if not docs:
-        return []
-    groups = width_map.get("groups") if isinstance(width_map, dict) else None
-    if not isinstance(groups, dict) or not groups:
-        return []
-
-    probe_points: dict[str, str] | None = None
-    probe_pair: str | None = None
-    verified_map: dict[str, dict] = {}
-    for _fp, doc in docs:
-        if probe_points is None and isinstance(doc.get("probe_points"), dict):
-            probe_points = doc["probe_points"]
-        if probe_pair is None and isinstance(doc.get("probe_pair"), str):
-            probe_pair = doc["probe_pair"]
-        lv = doc.get("lowbit_verified_units")
-        if isinstance(lv, dict):
-            for uid_k, w_rec in lv.items():
-                if isinstance(w_rec, dict):
-                    verified_map.setdefault(str(uid_k), {}).update(w_rec)
-
-    if probe_points is None and probe_pair is None:
-        return []
-    w_bits = WIDTH_BITS_20 if fmt == "2.0-dev" else WIDTH_BITS
-    flagged: list[dict[str, float | int | str]] = []
-    for u in units:
-        if u.is_expert or u.role not in _DENSE_EVERY_TOKEN_ROLES:
-            continue
-        w_assigned = None
-        for k in u.keys:
-            if k in groups:
-                w_assigned = str(groups[k])
-                break
-        if w_assigned is None or w_assigned not in w_bits:
-            continue
-        lp_w, lp_bits = low_probe_width_for_unit(u.role, probe_points, probe_pair=probe_pair, fmt=fmt)
-        if lp_bits is None or w_bits[w_assigned] >= lp_bits - 1e-9:
-            continue
-        if w_assigned in (verified_map.get(u.uid) or {}):
-            continue
-        flagged.append({
-            "uid": u.uid,
-            "layer": int(u.layer),
-            "role": str(u.role),
-            "width": w_assigned,
-            "bits": float(w_bits[w_assigned]),
-            "low_probe_width": str(lp_w),
-            "low_probe_bits": float(lp_bits),
-        })
-    return flagged
-
-
 def _load_route_counts(sensitivity_dir: Path | str | None) -> dict[str, dict[int, list[float]]] | None:
     """Load optional per-domain, per-layer MoE expert routing counts from ``sensitivity_dir``."""
     merged: dict[str, dict[int, list[float]]] = {}
@@ -528,144 +462,67 @@ def _load_expert_errors(sensitivity_dir: Path | str | None, units: list[AllocUni
     return out
 
 
-_PEREXPERT_CAND_WIDTHS: tuple[str, ...] = ("2", "2.5", "3", "3.5", "4", "t5", "t6")
-_BITS_TO_WIDTH_STR: dict[float, str] = {
-    2.0: "2", 2.5: "2.5", 3.0: "3", 3.5: "3.5", 4.0: "4", 5.0: "t5", 6.0: "t6",
-}
-
-# FITQ 2.0-dev width ladder (fq0p5..fq6 + plain8) loaded from presets/codes_fitq20.json (used strictly when fmt == "2.0-dev").
-def _load_codes_fitq20() -> dict:
-    codes_path = Path(__file__).resolve().parent / "presets" / "codes_fitq20.json"
-    return json.loads(codes_path.read_text(encoding="utf-8"))
-
-
-def _build_fitq20_ladder() -> tuple[tuple[str, float, str, float], ...]:
-    doc = _load_codes_fitq20()
-    codes = doc.get("codes")
-    if not isinstance(codes, dict) or not codes:
-        raise ValueError("presets/codes_fitq20.json: missing non-empty 'codes' table")
-    rows: list[tuple[str, float, str, float]] = []
-    for rk, entry in sorted(codes.items(), key=lambda kv: float(kv[0])):
-        bits = float(entry.get("bits", float(rk)))
-        code = str(entry["code"])
-        w_key = "8" if code == "plain8" else code
-        mse = float(entry["mse_1x_measured"]["gauss"])
-        if not math.isfinite(mse) or mse <= 0.0:
-            raise ValueError(f"presets/codes_fitq20.json: invalid gauss MSE for {code!r}: {mse!r}")
-        rows.append((w_key, bits, code, mse))
-    return tuple(rows)
-
-
-FITQ20_LADDER: tuple[tuple[str, float, str, float], ...] = _build_fitq20_ladder()
-WIDTH_BITS_20: dict[str, float] = {w: b for w, b, _, _ in FITQ20_LADDER}
-WIDTH_CODE_20: dict[str, str] = {w: c for w, _, c, _ in FITQ20_LADDER}
-WIDTH_MSE_20: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
-WIDTH_ORDER_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
+# FITQ 2.0 width ladder aliases (delegated to fitq.budget.rules / presets/codes_fitq20.json).
+WIDTH_BITS_20: dict[str, float] = WIDTH_BITS
+WIDTH_CODE_20: dict[str, str] = WIDTH_CODE
+WIDTH_MSE_20: dict[str, float] = WIDTH_MSE
+WIDTH_ORDER_20: tuple[str, ...] = WIDTH_ORDER
 _BITS_TO_WIDTH_STR_20: dict[float, str] = {b: w for w, b, _, _ in FITQ20_LADDER if w != "8"}
 _PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
-# Slowest FITQ 2.0-dev trellis codes excluded under legacy --quality fast unless overridden.
+# Slowest FITQ 2.0 trellis codes excluded under legacy --quality fast unless overridden.
 FAST_PRESET_EXCLUDED_EXPERT_CODES_20: frozenset[str] = frozenset({"fq1p5", "fq2p5", "fq4p5"})
 FAST_PRESET_EXCLUDED_DENSE_CODES_20: frozenset[str] = frozenset({"fq4p5"})
 _PEREXPERT_CAND_WIDTHS_20_FAST: tuple[str, ...] = tuple(
     w for w in _PEREXPERT_CAND_WIDTHS_20 if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20
 )
-_SENS_WIDTH_ALIAS_20: dict[str, str] = {
-    "0.5": "fq0p5", "fq0p5": "fq0p5", "0.75": "fq0p75", "fq0p75": "fq0p75",
-    "1": "fq1", "1.0": "fq1", "fq1": "fq1", "1.25": "fq1p25", "fq1p25": "fq1p25",
-    "1.5": "fq1p5", "fq1p5": "fq1p5", "1.75": "fq1p75", "fq1p75": "fq1p75",
-    "2": "fq2", "2.0": "fq2", "t2": "fq2", "fq2": "fq2", "2.5": "fq2p5", "t2p5": "fq2p5", "fq2p5": "fq2p5",
-    "3": "fq3", "3.0": "fq3", "t3": "fq3", "fq3": "fq3", "3.5": "fq3p5", "t3p5": "fq3p5", "fq3p5": "fq3p5",
-    "4": "fq4", "4.0": "fq4", "t4": "fq4", "fq4": "fq4", "4.5": "fq4p5", "fq4p5": "fq4p5",
-    "5": "fq5", "5.0": "fq5", "t5": "fq5", "fq5": "fq5", "5.5": "fq5p5", "fq5p5": "fq5p5",
-    "6": "fq6", "6.0": "fq6", "6p": "fq6", "t6": "fq6", "pdf6": "fq6", "fq6": "fq6",
-    "8": "8", "8.0": "8", "plain8": "8",
-}
-_DENSE_ATTN_FLOOR_LADDER_20: tuple[str, ...] = ("fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
-_MOE_ATTN_SHARED_FLOOR_LADDER_20: tuple[str, ...] = ("fq4", "fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
-_END_LAYER_SOFT_FLOOR_LADDER_20: tuple[str, ...] = ("fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
-_HEAD_SENSITIVITY_ALLOWED_20: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
 
 
 def _parse_role_widths_20(
     specs: list[str] | tuple[str, ...] | dict[str, tuple[str, ...] | list[str]] | None,
 ) -> dict[str, tuple[str, ...]]:
-    """Parse per-role allowed-width constraints for FITQ 2.0-dev (``fq0p5..fq6``, ``0.5..6``, ``8``, ``core=``)."""
-    if not specs:
-        return {}
-    from fitq.budget.preset_helpers import parse_role_widths_with_core
+    """Parse per-role allowed-width constraints for FITQ 2.0 (``fq0p5..fq6``, ``0.5..6``, ``8``, ``core=``)."""
+    return rules.parse_role_widths(specs)
 
-    return parse_role_widths_with_core(
-        specs,
-        width_alias=_SENS_WIDTH_ALIAS_20,
-        width_order=WIDTH_ORDER_20,
-        head_allowed=_HEAD_SENSITIVITY_ALLOWED_20,
-        fmt_label="2.0-dev",
-    )
-# M3: Smooth Empirical-Bayes / Dirichlet pseudocount fraction (eliminates 0-vs-1 routing cliff!)
+
+# Smooth Empirical-Bayes / Dirichlet pseudocount fraction (eliminates 0-vs-1 routing cliff).
 _DIRICHLET_PSEUDOCOUNT_FRAC: float = 0.15
 # Empirical-Bayes pseudo-hits for per-hit routed output-perturbation energy shrinkage
 _ROUTED_ENERGY_SHRINK_HITS: float = 16.0
 _ROUTED_ENERGY_MAX_MEDIAN_MULT: float = 20.0
-_EXPERT_ROLE_MSE_CACHE: dict[str, dict[str, float]] | None = None
 _EXPERT_ROLE_MSE_CACHE_20: dict[str, dict[str, float]] | None = None
 
 
-def _load_expert_role_mses(fmt: str = "1.0") -> dict[str, dict[str, float]]:
-    """Load role-specific FITQ MSE curves from ``codes_fitq10.json`` (or ``codes_fitq20.json`` for ``2.0-dev``)
-    for ``gate_up`` and ``down`` experts.
+def _load_expert_role_mses(fmt: str = "2.0-dev") -> dict[str, dict[str, float]]:
+    """Load role-specific FITQ 2.0 MSE curves from ``codes_fitq20.json`` for ``gate_up`` and ``down`` experts.
 
-    Normalized so ``t3`` (1.0) or ``fq3`` (2.0-dev) equals its ladder Gaussian MSE, preserving sensitivity curve scale.
+    Normalized so ``fq3`` equals its ladder Gaussian MSE, preserving sensitivity curve scale.
     """
-    global _EXPERT_ROLE_MSE_CACHE, _EXPERT_ROLE_MSE_CACHE_20
-    if fmt == "2.0-dev":
-        if _EXPERT_ROLE_MSE_CACHE_20 is not None:
-            return _EXPERT_ROLE_MSE_CACHE_20
-        out20: dict[str, dict[str, float]] = {}
-        try:
-            codes20 = _load_codes_fitq20().get("codes") or {}
-            for kind, rkey in (("gate_up", "experts_gate_up"), ("down", "experts_down")):
-                raw20: dict[str, float] = {}
-                for _rk, entry in sorted(codes20.items(), key=lambda kv: float(kv[0])):
-                    cname = str(entry["code"])
-                    if cname == "plain8":
-                        continue
-                    raw20[cname] = float(entry["vs_plain6_role"][rkey])
-                scale20 = WIDTH_MSE_20["fq3"] / raw20["fq3"]
-                scaled20 = {w: v * scale20 for w, v in raw20.items()}
-                # Price plain8 ("8") continuously from fq6's role multiplier (same role/gauss ratio as fq6).
-                scaled20["8"] = scaled20["fq6"] * (float(WIDTH_MSE_20["8"]) / max(float(WIDTH_MSE_20["fq6"]), 1e-12))
-                out20[kind] = scaled20
-        except Exception:
-            out20 = {
-                "gate_up": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
-                "down": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
-            }
-        _EXPERT_ROLE_MSE_CACHE_20 = out20
-        return out20
-
-    if _EXPERT_ROLE_MSE_CACHE is not None:
-        return _EXPERT_ROLE_MSE_CACHE
-    codes_path = Path(__file__).resolve().parent / "presets" / "codes_fitq10.json"
-    out: dict[str, dict[str, float]] = {}
+    _ = fmt
+    global _EXPERT_ROLE_MSE_CACHE_20
+    if _EXPERT_ROLE_MSE_CACHE_20 is not None:
+        return _EXPERT_ROLE_MSE_CACHE_20
+    out20: dict[str, dict[str, float]] = {}
     try:
-        codes = json.loads(codes_path.read_text(encoding="utf-8")).get("codes") or {}
+        codes20 = _load_codes_preset("codes_fitq20.json").get("codes") or {}
         for kind, rkey in (("gate_up", "experts_gate_up"), ("down", "experts_down")):
-            r25 = float(codes["2.5"]["vs_plain6_role"][rkey])
-            r2 = r25 * (WIDTH_MSE["2"] / WIDTH_MSE["2.5"])
-            raw = {
-                "2": r2, "2.5": r25, "3": float(codes["3"]["vs_plain6_role"][rkey]),
-                "3.5": float(codes["3.5"]["vs_plain6_role"][rkey]), "4": float(codes["4"]["vs_plain6_role"][rkey]),
-                "t5": float(codes["5"]["vs_plain6_role"][rkey]), "t6": float(codes["6"]["vs_plain6_role"][rkey]),
-            }
-            scale = WIDTH_MSE["3"] / raw["3"]
-            out[kind] = {w: v * scale for w, v in raw.items()}
+            raw20: dict[str, float] = {}
+            for _rk, entry in sorted(codes20.items(), key=lambda kv: float(kv[0])):
+                cname = str(entry["code"])
+                if cname == "plain8":
+                    continue
+                raw20[cname] = float(entry["vs_plain6_role"][rkey])
+            scale20 = WIDTH_MSE_20["fq3"] / raw20["fq3"]
+            scaled20 = {w: v * scale20 for w, v in raw20.items()}
+            # Price plain8 ("8") continuously from fq6's role multiplier (same role/gauss ratio as fq6).
+            scaled20["8"] = scaled20["fq6"] * (float(WIDTH_MSE_20["8"]) / max(float(WIDTH_MSE_20["fq6"]), 1e-12))
+            out20[kind] = scaled20
     except Exception:
-        out = {
-            "gate_up": {w: float(WIDTH_MSE[w]) for w in _PEREXPERT_CAND_WIDTHS},
-            "down": {w: float(WIDTH_MSE[w]) for w in _PEREXPERT_CAND_WIDTHS},
+        out20 = {
+            "gate_up": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
+            "down": {w: float(WIDTH_MSE_20[w]) for w in _PEREXPERT_CAND_WIDTHS_20},
         }
-    _EXPERT_ROLE_MSE_CACHE = out
-    return out
+    _EXPERT_ROLE_MSE_CACHE_20 = out20
+    return out20
 
 
 from fitq.budget.modes import _combine_domain_vectors, _load_routed_energy
@@ -855,10 +712,11 @@ def _evaluate_per_expert_option(
     beta: float = 0.5,
     usage_res: tuple[list[float], list[float]] | None = None,
     allowed_widths: tuple[str, ...] | None = None,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     max_codes: int | None = None,
 ) -> dict | None:
     """Solve & price a per-expert MoE option at mean width ``layer_width``."""
+    _ = allow_lowbit
     import numpy as np
     from fitq.budget.tools import perexpert as pe
 
@@ -877,19 +735,10 @@ def _evaluate_per_expert_option(
     p_true = np.asarray(w_res[1], dtype=float)
     kind = u.expert_kind if u.expert_kind in ("down", "gate_up") else ("down" if u.uid.endswith(".down") else "gate_up")
 
-    # Unclamped per-expert width window: Dirichlet smoothing + beta=0.5 protect cold experts.
-    # FITQ 2.0-dev always unlocks the full fq0p5..plain8 ladder; FITQ 1.0 keeps max_bits=6.0 and allow_lowbit clamp.
-    is_20 = fmt == "2.0-dev"
-    w_bits = WIDTH_BITS_20 if is_20 else WIDTH_BITS
-    w_mse = WIDTH_MSE_20 if is_20 else WIDTH_MSE
-    pe_cands_all = _PEREXPERT_CAND_WIDTHS_20 if is_20 else _PEREXPERT_CAND_WIDTHS
-    floor_bits = 0.5 if is_20 else (2.0 if allow_lowbit else 3.0)
-    min_bits = floor_bits
-    max_bits = 8.0 if is_20 else 6.0
-    cands = [
-        w for w in pe_cands_all
-        if min_bits - 1e-9 <= w_bits[w] <= max_bits + 1e-9
-    ]
+    # Unclamped FITQ 2.0 per-expert width window: Dirichlet smoothing + beta=0.5 protect cold experts.
+    w_bits = WIDTH_BITS_20
+    w_mse = WIDTH_MSE_20
+    cands = list(_PEREXPERT_CAND_WIDTHS_20)
     if allowed_widths:
         cands = [w for w in cands if w in allowed_widths]
     if (
@@ -922,10 +771,7 @@ def _evaluate_per_expert_option(
 
     eff_damage: float | None = None
     if unit_damage_curve:
-        if is_20:
-            d_row = {str(WIDTH_BITS_20[wk]): float(val) for wk, val in unit_damage_curve.items() if wk in WIDTH_BITS_20 and val > 0.0}
-        else:
-            d_row = {_TO_SOLVE_W[wk]: float(val) for wk, val in unit_damage_curve.items() if wk in _TO_SOLVE_W and val > 0.0}
+        d_row = {str(WIDTH_BITS_20[wk]): float(val) for wk, val in unit_damage_curve.items() if wk in WIDTH_BITS_20 and val > 0.0}
         if d_row:
             d_uni = float(unit_damage_curve.get(layer_width, 0.0))
             if d_uni <= 0.0:
@@ -985,31 +831,6 @@ def _median(vals: list[float]) -> float:
     return s[mid] if n % 2 == 1 else 0.5 * (s[mid - 1] + s[mid])
 
 
-def _allowed_for_unit(
-    u: AllocUnit,
-    is_moe: bool,
-    cap_level: int,
-    *,
-    n_layers: int = 1,
-    alloc: str = "fast",
-    floor_relax: int = 0,
-    end_floor_relax: int = 0,
-    role_widths: dict[str, tuple[str, ...]] | None = None,
-) -> tuple[str, ...]:
-    """Delegate allowed Option-2 widths to canonical ``fitq.budget.rules.allowed_widths_for_unit``."""
-    return rules.allowed_widths_for_unit(
-        u.role,
-        u.layer,
-        n_layers,
-        is_moe=is_moe,
-        alloc=alloc,
-        cap_level=cap_level,
-        floor_relax=floor_relax,
-        end_floor_relax=end_floor_relax,
-        role_widths=role_widths,
-    )
-
-
 def _allowed_for_unit_20(
     u: AllocUnit,
     is_moe: bool,
@@ -1021,7 +842,7 @@ def _allowed_for_unit_20(
     end_floor_relax: int = 0,
     role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
-    """Return allowed FITQ 2.0-dev widthmap spellings (``fq0p5..fq6``, ``8``) for one allocation unit."""
+    """Return allowed FITQ 2.0 widthmap spellings (``fq0p5..fq6``, ``8``) for one allocation unit."""
     _ = cap_level
     if u.role in rules.PLAIN8_PINNED_ROLES:
         return ("8",)
@@ -1398,8 +1219,8 @@ def generate(
         if u.role in eff_role_widths:
             return eff_role_widths[u.role][0]
         if u.role == "lm_head":
-            return ("fq4" if is_20 else "t6") if head_in_solver else "8"
-        return "fq0p5" if is_20 else "2"
+            return "fq4" if head_in_solver else "8"
+        return "fq0p5"
 
     def _hard_max_w(u: AllocUnit) -> str:
         if u.role in rules.PLAIN8_PINNED_ROLES:
@@ -1432,7 +1253,7 @@ def generate(
                     p_true_by_layer[u.layer] = usage_res[1]
 
     if norm_uniform_bits is not None:
-        u_w = (_BITS_TO_WIDTH_STR_20 if is_20 else _BITS_TO_WIDTH_STR)[float(norm_uniform_bits)]
+        u_w = _BITS_TO_WIDTH_STR_20[float(norm_uniform_bits)]
         target_bpw = float(norm_uniform_bits)
         target_gb_val = None
         allowed = {u.uid: (("8",) if u.role in rules.PLAIN8_PINNED_ROLES else (u_w,)) for u in solve_units}
@@ -1728,7 +1549,7 @@ def generate(
             read_1u += _active_read_bytes(lm_head_unit, pinned_head_w, 1, topk, n_experts)
             read_8u += _active_read_bytes(lm_head_unit, pinned_head_w, 8, topk, n_experts)
             role_widths.setdefault("lm_head", Counter())[cname_h] += 1
-        elif is_20 and head_in_solver and lm_head_unit is not None and norm_uniform_bits is None:
+        elif head_in_solver and lm_head_unit is not None and norm_uniform_bits is None:
             from fitq.budget.preset_helpers import price_lm_head_from_trunk
 
             head_al = head_al_20

@@ -107,10 +107,11 @@ def test_long_context_ingest_stratified_and_resumable(tmp_path: Path):
     out_dir = tmp_path / "calib_out"
     tok = _WordTokenizer()
 
+    _dw = {"chat": 0.25, "code": 0.25, "long_context": 0.25, "stem": 0.25}
     res = ingest_calibration_text(
         str(jsonl), model_dir, out_dir,
         rows=12, seq_len=32, long_rows=8, long_seq_len=96,
-        pack_mode="single-doc", tokenizer=tok, seed=0,
+        pack_mode="single-doc", domain_weights=_dw, tokenizer=tok, seed=0,
     )
     man = res["manifest"]
     assert man["long_rows"] == 8
@@ -135,7 +136,7 @@ def test_long_context_ingest_stratified_and_resumable(tmp_path: Path):
     res2 = ingest_calibration_text(
         str(jsonl), model_dir, out_dir,
         rows=12, seq_len=32, long_rows=8, long_seq_len=96,
-        pack_mode="single-doc", tokenizer=tok, seed=0,
+        pack_mode="single-doc", domain_weights=_dw, tokenizer=tok, seed=0,
     )
     assert res2.get("resumed") is True
 
@@ -144,7 +145,7 @@ def test_long_context_ingest_stratified_and_resumable(tmp_path: Path):
     res_pad = ingest_calibration_text(
         str(jsonl), model_dir, out_pad,
         rows=12, seq_len=32, long_rows=14, long_seq_len=96,
-        pack_mode="single-doc", tokenizer=tok, seed=0,
+        pack_mode="single-doc", domain_weights=_dw, tokenizer=tok, seed=0,
     )
     man_pad = res_pad["manifest"]
     assert man_pad["long_rows"] == 14
@@ -162,10 +163,11 @@ def test_long_context_planted_faults_refused(tmp_path: Path):
     out_dir = tmp_path / "calib_out"
     tok = _WordTokenizer()
 
+    _dw = {"chat": 0.25, "code": 0.25, "long_context": 0.25, "stem": 0.25}
     ingest_calibration_text(
         str(jsonl), model_dir, out_dir,
         rows=12, seq_len=32, long_rows=8, long_seq_len=96,
-        pack_mode="single-doc", tokenizer=tok, seed=0,
+        pack_mode="single-doc", domain_weights=_dw, tokenizer=tok, seed=0,
     )
     ids, trec = load_text(str(out_dir), str(model_dir))
     assert trec["long_rows"] == 8 and trec["long_seq_len"] == 96 and trec["long_ids_sha256"]
@@ -206,17 +208,18 @@ def test_long_context_zero_disables_and_cleans_stale(tmp_path: Path):
     out_dir = tmp_path / "calib_out"
     tok = _WordTokenizer()
 
+    _dw = {"chat": 0.25, "code": 0.25, "long_context": 0.25, "stem": 0.25}
     ingest_calibration_text(
         str(jsonl), model_dir, out_dir,
         rows=12, seq_len=32, long_rows=4, long_seq_len=96,
-        pack_mode="single-doc", tokenizer=tok, seed=0,
+        pack_mode="single-doc", domain_weights=_dw, tokenizer=tok, seed=0,
     )
     assert (out_dir / "tokens_long.pt").is_file()
 
     res0 = ingest_calibration_text(
         str(jsonl), model_dir, out_dir,
         rows=12, seq_len=32, long_rows=0, long_seq_len=96,
-        pack_mode="single-doc", tokenizer=tok, seed=0,
+        pack_mode="single-doc", domain_weights=_dw, tokenizer=tok, seed=0,
     )
     assert "long_rows" not in res0["manifest"]
     assert not (out_dir / "tokens_long.pt").exists()

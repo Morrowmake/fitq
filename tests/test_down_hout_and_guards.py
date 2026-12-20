@@ -134,7 +134,7 @@ def test_round_experts_shared_down_hout_activates_rotates_and_zero_extra_bytes(m
     Ho_shared = (A @ A.T) / D
     Ho_shared = 0.5 * (Ho_shared + Ho_shared.T)
 
-    c_t3 = CodeChoice("t3", effort="keep64", kernel="generic")
+    c_t3 = CodeChoice("fq3", effort="keep64", kernel="generic")
     st = _dummy_moe_settings()
     pfx = "model.language_model.layers.0."
 
@@ -270,7 +270,7 @@ def test_round_experts_shared_down_hout_composes_with_offload_and_batching(monke
     A = torch.randn(D, D)
     Ho_shared = 0.5 * ((A @ A.T) / D + ((A @ A.T) / D).T)
 
-    c_t4 = CodeChoice("t4", effort="keep64", kernel="generic")
+    c_t4 = CodeChoice("fq4", effort="keep64", kernel="generic")
     st = _dummy_moe_settings()
     pfx = "model.language_model.layers.0."
 

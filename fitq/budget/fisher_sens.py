@@ -1053,7 +1053,7 @@ def run_fisher_sensitivity(
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
     from fitq.budget.sens_fast import release_layer_mod
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.hout import _set_experts
     from fitq.convert.runner import (
         LayerPrefetcher,

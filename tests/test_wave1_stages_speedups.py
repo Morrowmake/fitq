@@ -15,8 +15,9 @@ import torch.nn as nn
 
 from fitq.budget import automap
 from fitq.budget.probe_math import (
-    _probe_spec_for_unit,
-    _rotated_standin_detail,
+    PROBE_SPECS_20,
+    _rotated_standin_2d,
+    _rotated_standin_3d,
     _rotated_standin_multi_detail,
 )
 from fitq.convert import a8 as fq_a8
@@ -353,13 +354,19 @@ def test_fused_2pt_standin_bit_exact_2d_and_3d():
     """_rotated_standin_multi_detail (fused lo+hi forward RHT + RNG) is bit-identical to separate calls."""
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     torch.manual_seed(42)
-    _, qm_lo, cs_lo = _probe_spec_for_unit("experts", "lo")
-    _, qm_hi, cs_hi = _probe_spec_for_unit("experts", "hi")
+    qm_lo, cs_lo = PROBE_SPECS_20["fq2_eq"]
+    qm_hi, cs_hi = PROBE_SPECS_20["fq4_eq"]
 
     for shape in ((64, 64), (8, 32, 64)):
         W = torch.randn(shape, device=dev, dtype=torch.float32)
-        ref_lo = _rotated_standin_detail(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_lo, clip_sigma=cs_lo)
-        ref_hi = _rotated_standin_detail(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_hi, clip_sigma=cs_hi)
+        if W.ndim == 2:
+            r_lo = _rotated_standin_2d(W, seed=1337, rot_out=True, qmax=qm_lo, clip_sigma=cs_lo)
+            r_hi = _rotated_standin_2d(W, seed=1337, rot_out=True, qmax=qm_hi, clip_sigma=cs_hi)
+            ref_lo = (r_lo[0], r_lo[1], r_lo[2], None)
+            ref_hi = (r_hi[0], r_hi[1], r_hi[2], None)
+        else:
+            ref_lo = _rotated_standin_3d(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_lo, clip_sigma=cs_lo)
+            ref_hi = _rotated_standin_3d(W, seed=1337, rot_out=True, compute_dev=dev, qmax=qm_hi, clip_sigma=cs_hi)
         fused_lo, fused_hi = _rotated_standin_multi_detail(
             W, [(qm_lo, cs_lo), (qm_hi, cs_hi)], seed=1337, rot_out=True, compute_dev=dev,
         )

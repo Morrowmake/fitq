@@ -300,16 +300,16 @@ def test_combine_domain_curves_winsorizes_single_domain_spike_while_preserving_r
 def test_chaos_floor_debiasing_shifts_early_to_late_and_is_noop_on_dense():
     """chaos_floor_by_unit attenuates early router-cascade layers, leaves late/dense layers exact 1.0x."""
     units = {
-        "L0.experts.down": {w: 0.005 * (WIDTH_MSE[w] / WIDTH_MSE["2.5"]) for w in WIDTH_ORDER},
-        "L39.experts.down": {w: 0.002 * (WIDTH_MSE[w] / WIDTH_MSE["2.5"]) for w in WIDTH_ORDER},
-        "L0.mlp.down_proj": {w: 0.005 * (WIDTH_MSE[w] / WIDTH_MSE["2.5"]) for w in WIDTH_ORDER},
-        "head": {"t6": 0.001, "8": 0.0002},
+        "L0.experts.down": {w: 0.005 * (WIDTH_MSE[w] / WIDTH_MSE["fq2p5"]) for w in WIDTH_ORDER},
+        "L39.experts.down": {w: 0.002 * (WIDTH_MSE[w] / WIDTH_MSE["fq2p5"]) for w in WIDTH_ORDER},
+        "L0.mlp.down_proj": {w: 0.005 * (WIDTH_MSE[w] / WIDTH_MSE["fq2p5"]) for w in WIDTH_ORDER},
+        "head": {"fq6": 0.001, "8": 0.0002},
     }
     # Dense-like doc: chaos_floor == 0 everywhere -> exact 1.0x no-op
     dense_doc = {"units": units, "chaos_floor_by_unit": {u: 0.0 for u in units if u != "head"}}
     out_dense = global_alloc.debias_sensitivity_doc(dense_doc)
-    assert out_dense["L0.mlp.down_proj"]["2.5"] == pytest.approx(units["L0.mlp.down_proj"]["2.5"], rel=1e-12)
-    assert out_dense["L39.experts.down"]["2.5"] == pytest.approx(units["L39.experts.down"]["2.5"], rel=1e-12)
+    assert out_dense["L0.mlp.down_proj"]["fq2p5"] == pytest.approx(units["L0.mlp.down_proj"]["fq2p5"], rel=1e-12)
+    assert out_dense["L39.experts.down"]["fq2p5"] == pytest.approx(units["L39.experts.down"]["fq2p5"], rel=1e-12)
 
     # MoE doc: L0 has large chaos floor (0.015 vs d25_5 ~ 0.00484 -> f_chaos ~ 0.756 -> scale ~ 0.509); L39 has 0.0
     moe_doc = {
@@ -317,74 +317,74 @@ def test_chaos_floor_debiasing_shifts_early_to_late_and_is_noop_on_dense():
         "chaos_floor_by_unit": {"L0.experts.down": 0.015, "L39.experts.down": 0.0, "L0.mlp.down_proj": 0.0},
     }
     out_moe = global_alloc.debias_sensitivity_doc(moe_doc)
-    assert out_moe["L39.experts.down"]["2.5"] == pytest.approx(units["L39.experts.down"]["2.5"], rel=1e-12)
-    assert out_moe["L0.experts.down"]["2.5"] < 0.60 * units["L0.experts.down"]["2.5"]
-    assert out_moe["L0.experts.down"]["2.5"] > 0.40 * units["L0.experts.down"]["2.5"]
-    assert out_moe["head"]["t6"] == pytest.approx(0.001, rel=1e-12)
+    assert out_moe["L39.experts.down"]["fq2p5"] == pytest.approx(units["L39.experts.down"]["fq2p5"], rel=1e-12)
+    assert out_moe["L0.experts.down"]["fq2p5"] < 0.60 * units["L0.experts.down"]["fq2p5"]
+    assert out_moe["L0.experts.down"]["fq2p5"] > 0.40 * units["L0.experts.down"]["fq2p5"]
+    assert out_moe["head"]["fq6"] == pytest.approx(0.001, rel=1e-12)
 
 
 def test_dynamic_probe_points_non_default_pairs_and_planted_fault():
-    """Dynamic probe_points works for t3_t5 and t2p5_t4 (fails if hardcoded '2.5'/'t5' were required)."""
+    """Dynamic probe_points works for fq3_fq5 and fq2p5_fq4 (fails if hardcoded 'fq2p5'/'fq5' were required)."""
     # Sparse curves containing ONLY the measured non-default probe keys:
-    #   - t3_t5: keys {"3", "t5"} (NO "2.5" key!)
-    #   - t2p5_t4: keys {"2.5", "4"} (NO "t5" key!)
+    #   - fq3_fq5: keys {"fq3", "fq5"} (NO "fq2p5" key!)
+    #   - fq2p5_fq4: keys {"fq2p5", "fq4"} (NO "fq5" key!)
     doc_t3_t5 = {
-        "probe_pair": "t3_t5",
-        "probe_points": {"low_mlp": "t3_eq", "low_attn": "t3_eq", "high": "t5_eq"},
+        "probe_pair": "fq3_fq5",
+        "probe_points": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
         "units": {
-            "L0.experts.down": {"3": 0.0060, "t5": 0.0010},
-            "L1.experts.down": {"3": 0.0060, "t5": 0.0010},
+            "L0.experts.down": {"fq3": 0.0060, "fq5": 0.0010},
+            "L1.experts.down": {"fq3": 0.0060, "fq5": 0.0010},
         },
         "chaos_floor_by_unit": {"L0.experts.down": 0.015, "L1.experts.down": 0.0},
     }
     out_35 = global_alloc.debias_sensitivity_doc(doc_t3_t5)
     # raw_sig = 0.0060 - 0.0010 = 0.0050 -> f_chaos = 0.015 / 0.020 = 0.75 -> scale = 1 - 0.65 * 0.75 = 0.5125
     expected_scale_35 = 1.0 - global_alloc.CHAOS_FLOOR_DEBIAS_ETA * (0.015 / (0.015 + 0.005))
-    assert out_35["L0.experts.down"]["3"] == pytest.approx(0.0060 * expected_scale_35, rel=1e-9)
-    assert out_35["L1.experts.down"]["3"] == pytest.approx(0.0060, rel=1e-12)
+    assert out_35["L0.experts.down"]["fq3"] == pytest.approx(0.0060 * expected_scale_35, rel=1e-9)
+    assert out_35["L1.experts.down"]["fq3"] == pytest.approx(0.0060, rel=1e-12)
 
     doc_t2p5_t4 = {
-        "probe_pair": "t2p5_t4",
-        "probe_points": {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t4_eq"},
+        "probe_pair": "fq2p5_fq4",
+        "probe_points": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq4_eq"},
         "units": {
-            "L0.experts.down": {"2.5": 0.0100, "4": 0.0020},
-            "L1.experts.down": {"2.5": 0.0100, "4": 0.0020},
+            "L0.experts.down": {"fq2p5": 0.0100, "fq4": 0.0020},
+            "L1.experts.down": {"fq2p5": 0.0100, "fq4": 0.0020},
         },
         "chaos_floor_by_unit": {"L0.experts.down": 0.024, "L1.experts.down": 0.0},
     }
     out_254 = global_alloc.debias_sensitivity_doc(doc_t2p5_t4)
     # raw_sig = 0.0100 - 0.0020 = 0.0080 -> f_chaos = 0.024 / 0.032 = 0.75 -> scale = 0.5125
     expected_scale_254 = 1.0 - global_alloc.CHAOS_FLOOR_DEBIAS_ETA * (0.024 / (0.024 + 0.008))
-    assert out_254["L0.experts.down"]["2.5"] == pytest.approx(0.0100 * expected_scale_254, rel=1e-9)
-    assert out_254["L1.experts.down"]["2.5"] == pytest.approx(0.0100, rel=1e-12)
+    assert out_254["L0.experts.down"]["fq2p5"] == pytest.approx(0.0100 * expected_scale_254, rel=1e-9)
+    assert out_254["L1.experts.down"]["fq2p5"] == pytest.approx(0.0100, rel=1e-12)
 
-    # Planted-fault control: full curve where t3_t5 and t2p5_t5 have DIFFERENT dKL -> probe_points MUST govern!
-    full_curve = {"2.5": 0.0210, "3": 0.0060, "4": 0.0020, "t5": 0.0010}
+    # Planted-fault control: full curve where fq3_fq5 and fq2p5_fq5 have DIFFERENT dKL -> probe_points MUST govern!
+    full_curve = {"fq2p5": 0.0210, "fq3": 0.0060, "fq4": 0.0020, "fq5": 0.0010}
     doc_full_35 = {
-        "probe_points": {"low_mlp": "t3_eq", "low_attn": "t3_eq", "high": "t5_eq"},
+        "probe_points": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
         "units": {"L0.experts.down": dict(full_curve)},
         "chaos_floor_by_unit": {"L0.experts.down": 0.015},
     }
     doc_full_255 = {
-        "probe_points": {"low_mlp": "t2p5_eq", "low_attn": "t3_eq", "high": "t5_eq"},
+        "probe_points": {"low_mlp": "fq2p5_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
         "units": {"L0.experts.down": dict(full_curve)},
         "chaos_floor_by_unit": {"L0.experts.down": 0.015},
     }
-    o35 = global_alloc.debias_sensitivity_doc(doc_full_35)["L0.experts.down"]["t5"]
-    o255 = global_alloc.debias_sensitivity_doc(doc_full_255)["L0.experts.down"]["t5"]
-    # Under t3_t5 raw_sig=0.005 (f_chaos=0.75 -> heavier debias) vs t2p5_t5 raw_sig=0.020 (f_chaos=0.428 -> lighter debias)
-    assert o35 < o255 * 0.85, f"probe_points ignored: t3_t5={o35} vs t2p5_t5={o255}"
+    o35 = global_alloc.debias_sensitivity_doc(doc_full_35)["L0.experts.down"]["fq5"]
+    o255 = global_alloc.debias_sensitivity_doc(doc_full_255)["L0.experts.down"]["fq5"]
+    # Under fq3_fq5 raw_sig=0.005 (f_chaos=0.75 -> heavier debias) vs fq2p5_fq5 raw_sig=0.020 (f_chaos=0.428 -> lighter debias)
+    assert o35 < o255 * 0.85, f"probe_points ignored: fq3_fq5={o35} vs fq2p5_fq5={o255}"
 
 
 def test_structured_roles_and_expert_kind_without_fragile_substrings():
     """Structured unit_roles and expert_kind drive debiasing & MSE curves without '.experts.' or '.down' substrings."""
     # Non-standard UIDs with ZERO '.experts.' / '.mlp.' substrings
     units = {
-        "L0.moe_routed_w2": {"3": 0.0060, "t5": 0.0010},
-        "L0.gdn_recurrence": {"3": 0.0060, "t5": 0.0010},
-        "L0.tiny_gate": {"3": 0.0060, "t5": 0.0010},
-        "L0.hc_mixer": {"3": 0.0060, "t5": 0.0010},
-        "head": {"t6": 0.0020, "8": 0.0005},
+        "L0.moe_routed_w2": {"fq3": 0.0060, "fq5": 0.0010},
+        "L0.gdn_recurrence": {"fq3": 0.0060, "fq5": 0.0010},
+        "L0.tiny_gate": {"fq3": 0.0060, "fq5": 0.0010},
+        "L0.hc_mixer": {"fq3": 0.0060, "fq5": 0.0010},
+        "head": {"fq6": 0.0020, "8": 0.0005},
     }
     roles = {
         "L0.moe_routed_w2": "experts",
@@ -394,7 +394,7 @@ def test_structured_roles_and_expert_kind_without_fragile_substrings():
         "head": "lm_head",
     }
     doc = {
-        "probe_points": {"low_mlp": "t3_eq", "low_attn": "t3_eq", "high": "t5_eq"},
+        "probe_points": {"low_mlp": "fq3_eq", "low_attn": "fq3_eq", "high": "fq5_eq"},
         "units": units,
         "chaos_floor_by_unit": {k: 0.015 for k in units},
     }
@@ -402,21 +402,21 @@ def test_structured_roles_and_expert_kind_without_fragile_substrings():
     out_def = global_alloc.debias_sensitivity_doc(
         doc, unit_roles=roles, tiny_uids=frozenset({"L0.tiny_gate"}), debias_dense=False,
     )
-    assert out_def["L0.moe_routed_w2"]["3"] < 0.60 * units["L0.moe_routed_w2"]["3"]
-    assert out_def["L0.gdn_recurrence"]["3"] == pytest.approx(0.0060, rel=1e-12)
-    assert out_def["L0.tiny_gate"]["3"] == pytest.approx(0.0060, rel=1e-12)
-    assert out_def["L0.hc_mixer"]["3"] == pytest.approx(0.0060, rel=1e-12)
-    assert out_def["head"]["t6"] == pytest.approx(0.0020, rel=1e-12)
+    assert out_def["L0.moe_routed_w2"]["fq3"] < 0.60 * units["L0.moe_routed_w2"]["fq3"]
+    assert out_def["L0.gdn_recurrence"]["fq3"] == pytest.approx(0.0060, rel=1e-12)
+    assert out_def["L0.tiny_gate"]["fq3"] == pytest.approx(0.0060, rel=1e-12)
+    assert out_def["L0.hc_mixer"]["fq3"] == pytest.approx(0.0060, rel=1e-12)
+    assert out_def["head"]["fq6"] == pytest.approx(0.0020, rel=1e-12)
 
     # Opt-in (debias_dense=True): non-tiny dense GDN trunk IS debiased; tiny/mixer/head STILL untouched
     out_opt = global_alloc.debias_sensitivity_doc(
         doc, unit_roles=roles, tiny_uids=frozenset({"L0.tiny_gate"}), debias_dense=True,
     )
-    assert out_opt["L0.moe_routed_w2"]["3"] < 0.60 * units["L0.moe_routed_w2"]["3"]
-    assert out_opt["L0.gdn_recurrence"]["3"] < 0.60 * units["L0.gdn_recurrence"]["3"]
-    assert out_opt["L0.tiny_gate"]["3"] == pytest.approx(0.0060, rel=1e-12)
-    assert out_opt["L0.hc_mixer"]["3"] == pytest.approx(0.0060, rel=1e-12)
-    assert out_opt["head"]["t6"] == pytest.approx(0.0020, rel=1e-12)
+    assert out_opt["L0.moe_routed_w2"]["fq3"] < 0.60 * units["L0.moe_routed_w2"]["fq3"]
+    assert out_opt["L0.gdn_recurrence"]["fq3"] < 0.60 * units["L0.gdn_recurrence"]["fq3"]
+    assert out_opt["L0.tiny_gate"]["fq3"] == pytest.approx(0.0060, rel=1e-12)
+    assert out_opt["L0.hc_mixer"]["fq3"] == pytest.approx(0.0060, rel=1e-12)
+    assert out_opt["head"]["fq6"] == pytest.approx(0.0020, rel=1e-12)
 
     # Structured expert_kind takes precedence over uid suffix
     u_dn = automap.AllocUnit(

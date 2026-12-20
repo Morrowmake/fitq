@@ -27,8 +27,8 @@ from fitq.convert.dense_row_shard import (
     plan_row_sharded_dense_tasks,
     resolve_min_row_shard_rows,
 )
-from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
-from fitq.format.records import PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
+from fitq.convert.quantizers import Plain8Quantizer
+from fitq.format.records import PackedTensor, Plain8Tensor, SignVector
 from fitq.convert.roles import OPTIONAL_ROLES, PACKED_ROLES, UnknownRole
 from fitq.convert.rounding import HessianError, is_oom_error, proxy_error, proxy_errors
 from fitq.convert.runner import wide_fp64_to_host
@@ -79,15 +79,15 @@ class LayerCtx:
     expert_chunk: int = 16          # experts per lockstep rounding call (memory; does not change the result)
     keep_orig: bool = False         # also return the original-basis fp32 weights (regression fingerprints)
     signs_done: set = field(default_factory=set)
-    role_choice: dict = field(default_factory=dict)   # --role-code: trunk role -> CodeChoice, "plain8" / "plain6"
-    width_choice: dict = field(default_factory=dict)  # --width-map: unit (fitq.convert.widthmap) -> CodeChoice / "plain8|6" / "exact"
+    role_choice: dict = field(default_factory=dict)   # --role-code: trunk role -> CodeChoice / "plain8" / "exact"
+    width_choice: dict = field(default_factory=dict)  # --width-map: unit (fitq.convert.widthmap) -> CodeChoice / "plain8" / "exact"
     protect: object = None          # fitq.convert.protect.Protect (--protect; off: decisions only logged); MTP: None
     expert_stats: str = "blend"     # --expert-stats: routed experts' input statistics (capture.expert_hessians)
     up_lambda: float = 0.0          # earlier layers' upstream-error compensation (dense default: 0.5/0.25; 0 = off)
     up_rho: float = 0.0
     up_ridge: float | None = None   # relative ridge of upstream correction (None: damp)
-    moe_keep: int = 0               # --moe-keep: routed-expert t3p5/t4/t5/t6 keep cap for unmapped experts (0 = off)
-    fp32_scales: bool = False       # FITQ 2.0-dev: store linear s_row in fp32 (tables remain fp16)
+    moe_keep: int = 0               # --moe-keep: routed-expert fq3p5..fq6 keep cap for unmapped experts (0 = off)
+    fp32_scales: bool = True        # FITQ 2.0: store linear s_row in fp32 (tables remain fp16)
 
     @property
     def up_on(self) -> bool:
@@ -100,7 +100,7 @@ class LayerCtx:
 
     def choice_of(self, role: str, unit: str | None = None):
         """the CodeChoice of a tensor (unit: its fitq.convert.widthmap name; --width-map, else --role-code, else the file's
-        code); "plain8" / "plain6" / "exact" for those tensors. An OPTIONAL role (fitq.convert.roles.OPTIONAL_ROLES: DeltaNet
+        code); "plain8" / "exact" for those tensors. An OPTIONAL role (fitq.convert.roles.OPTIONAL_ROLES: DeltaNet
         in_proj_a / b) is exact unless the width map names its unit (never the file's code)"""
         if unit is not None and unit in self.width_choice:
             return self.width_choice[unit]
@@ -350,7 +350,7 @@ def _classify_dense_linear(
     n_in = int(hres["H"][leader].shape[0])
     m_out = int(w_param.shape[0])
     key = in_key(ctx, rk, name, leader)
-    plain = c if c in ("plain8", "plain6") else None
+    plain = c if c == "plain8" else None
     two = not plain and ctx.twosided and ctx.dense_twosided and local_name(name) not in ctx.onesided
     if two and (hout is None or name not in hout):
         raise StatsError(f"{pfx}: no output statistics for {name} (two-sided rounding needs them; no "
@@ -550,7 +550,6 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                     Wq_save = None
             else:
                 q = (Plain8Quantizer(full, fp32_scales=ctx.fp32_scales) if plain == "plain8"
-                     else Plain6Quantizer(full) if plain
                      else c.quantizer(full, fp32_scales=ctx.fp32_scales, srow_refit=use_srow_refit))
                 if rr is not None:
                     v_aligned = (V.b <= 1) or ((r0 % V.b) == 0 and (r1 % V.b) == 0)
@@ -650,7 +649,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                     if slim_vram:
                         del W_full
                 else:
-                    if ctx.keep_orig:
+                    if getattr(ctx, "keep_orig", False):
                         raise ValueError(
                             f"{unit}: keep_orig with row_slice {(r0, r1)} requires V.b={V.b} to divide slice boundaries"
                         )
@@ -733,7 +732,7 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                         del Hoq
                 st.update(pstats.pop(unit, {}))   # a floored tensor: its protection record
                 stats_by_name[name] = (unit, st)
-                if ctx.keep_orig:
+                if getattr(ctx, "keep_orig", False):
                     orig[name] = Q.cpu()
                 del Q
                 s_row = (r.s.to(torch.float32) if ctx.fp32_scales else r.s.to(torch.float16)).cpu()
@@ -743,9 +742,6 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
 
             if plain == "plain8":
                 rec = Plain8Tensor(name=full, layer=l, shape=w_rec_shape, u8=r.u8.cpu(), s_row=s_row,
-                                   sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st)
-            elif plain:
-                rec = Plain6Tensor(name=full, layer=l, shape=w_rec_shape, u6=r.u8.cpu(), s_row=r.s.to(torch.float16).cpu(),
                                    sign_in=si_key, rot_in=U.b, out_neg=o_neg, rot_out=V.b, role=role, stats=st)
             else:
                 st_dtype = torch.int64 if getattr(c.pm, "is_split", False) else torch.int32
@@ -834,7 +830,7 @@ def plan_dense_tasks(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | 
             "hout_blk": hout_blk,
         })
     eff_n_gpus = int(n_gpus)
-    if ctx.keep_orig:
+    if getattr(ctx, "keep_orig", False):
         # Never split a linear whose V.b does not divide slice alignment when keep_orig needs slice-local unrotation
         for pe in plan_entries:
             v_b = ctx.rots.get(f"{rk}.out.{pe['name']}", pe["m"]).b
@@ -990,33 +986,6 @@ def expert_out_blocks(hx: dict, es: list[int], p: str, D: int, device=None) -> t
     return blend(R, gsum, n, 2 * D, kind, Ad, hx.get("ntok", 0))
 
 
-def asis_record(ex, kind: str, e: int, name: str, l: int, n, orig, got):
-    """the pass-through record (nvfp4 / mxfp8, SPEC §5.10 / §5.11) of expert e's `kind` (gate_up | down) for width
-    'asis' (keep as released): the shipped bytes of the block-scaled source the arch attached to the experts module
-    (ex.fitq_blocks = {kind: (fitq.format.blockfp.BlockSource, row order | None)}, Qwen35Arch.expert_blocks), rows in the
-    record's order. Checked: the bytes decode to the layer's own weights (the official loader's numbers in the
-    module's dtype), so a wrong row order or source is a hard error. Its stats go to got['stats'], its fp32 values
-    to got['orig'] (keep_orig)."""
-    blocks = getattr(ex, "fitq_blocks", None) or {}
-    if kind not in blocks:
-        raise ValueError(f"{name}: width 'asis' (keep as released) needs the experts shipped block-scaled (NVFP4 / "
-                         f"MXFP8 listed in hf_quant_config.json, fused {kind} tensor); this source has none")
-    src, rows = blocks[kind]
-    st = dict(role="experts", expert=e, kind=kind, stored=src.kind, proxy=0.0, proxy2=None, err=0.0, n=int(n),
-              alpha=None, sec=0.0)
-    rec = src.record(name, l, "experts", e, rows, stats=st)
-    W = torch.from_numpy(src.values(e, rows))
-    p = (ex.gate_up_proj if kind == "gate_up" else ex.down_proj)[e]
-    if tuple(p.shape) != tuple(W.shape) or not torch.equal(p.detach().cpu(), W.to(p.dtype)):
-        raise ValueError(f"{name}: the shipped bytes do not decode to the layer's own weights (row order of the "
-                         f"block-scaled source, settings architecture.experts.gate_up_rows?)")
-    rec.stats["shape"] = list(rec.shape)
-    got["stats"][name] = rec.stats
-    if orig is not None:
-        got["orig"][(kind, e)] = W
-    return rec
-
-
 def _cuda_avail_vram_bytes(dev_obj: torch.device) -> int:
     free_b = int(_cap_mem_get_info(dev_obj)[0])
     cached_free = max(0, int(torch.cuda.memory_reserved(dev_obj)) - int(torch.cuda.memory_allocated(dev_obj)))
@@ -1083,14 +1052,6 @@ _CODE_COST_512_1024: dict[str, tuple[int, int]] = {
     "fq5": (177, 300),
     "fq5p5": (158, 240),
     "fq6": (205, 350),
-    # FITQ 1.0 codes (SyAv low-bit ~2x split-trellis per beam)
-    "t2": (300, 520),
-    "t2p5": (280, 480),
-    "t3": (160, 260),
-    "t3p5": (145, 230),
-    "t4": (160, 260),
-    "t5": (170, 275),
-    "t6": (185, 300),
 }
 
 
@@ -1110,7 +1071,7 @@ def _choice_sort_key(c) -> tuple:
 def _choice_cost_weight(c) -> int:
     """Deterministic integer cost per tile unit from code family, beam ``keep``, and multi-start ``starts``."""
     if isinstance(c, str):
-        return 1 if c == "asis" else 16
+        return 16
     name = str(c.name)
     keep = max(1, int(c.keep))
     starts = max(1, int(getattr(c, "starts", 1)))
@@ -1372,17 +1333,12 @@ def assemble_expert_chunk_outputs(
                             out_records.append(rec)
                         continue
                     rname = rec.name
-                    is_asis = (
-                        type(rec).__name__ in ("NVFP4Tensor", "MXFP8Tensor")
-                        or (hasattr(rec, "entry") and isinstance(rec.entry, dict)
-                            and rec.entry.get("kind") in ("nvfp4", "mxfp8"))
-                    )
                     if rname.startswith(rec_pfx) and rname.endswith(".gate_up"):
                         e_idx = int(rname[len(rec_pfx):-len(".gate_up")])
-                        (gu_asis_by_e if is_asis else gu_rec_by_e)[e_idx] = rec
+                        gu_rec_by_e[e_idx] = rec
                     elif rname.startswith(rec_pfx) and rname.endswith(".down"):
                         e_idx = int(rname[len(rec_pfx):-len(".down")])
-                        (dn_pre_by_e if is_asis else dn_rec_by_e)[e_idx] = rec
+                        dn_rec_by_e[e_idx] = rec
                     else:
                         out_records.append(rec)
         for ec0 in range(0, E, expert_chunk):
@@ -1439,7 +1395,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     # every plain matrix) and "asis" experts are not rounded (kept as released: nvfp4 / mxfp8 records of the shipped
     # bytes, fitq.format.blockfp), so a layer whose experts are all plain / asis needs no expert output statistics
     two = ctx.twosided and ctx.experts_twosided and any(
-        ctx.choice_of("experts", f"{pfx}{xm}.{e}.{k}") not in ("plain8", "plain6", "asis")
+        ctx.choice_of("experts", f"{pfx}{xm}.{e}.{k}") != "plain8"
         for e in range(E) for k in ("gate_up", "down"))
     if hx is None and two:
         raise StatsError(f"{pfx}: no expert output statistics (two-sided experts need them)")
@@ -1452,7 +1408,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
         and not two
         and shared_down_hout is not None
         and any(
-            ctx.choice_of("experts", f"{pfx}{xm}.{e}.down") not in ("plain8", "plain6", "asis")
+            ctx.choice_of("experts", f"{pfx}{xm}.{e}.down") != "plain8"
             for e in range(E)
         )
     )
@@ -1758,16 +1714,12 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         kind = "down" if down else "gate_up"
                         full = f"{pfx}{xm}.{e}.{kind}"
                         c = ctx.choice_of("experts", full)
-                        if c == "asis":   # kept as released: the shipped bytes (rows in the record's order)
-                            srec.append(asis_record(ex, kind, e, full, l, eres["n"][pos_sub[i]], orig, got_sub))
-                            continue
                         k_dn = f"{rk}.in.{kp}{xm}.{e}.down"
                         U = ctx.rots.get(k_dn, I) if down else U_gu
                         if down:
                             _sign_record(ctx, k_dn, U, srec)
-                        plain = c if c in ("plain8", "plain6") else None
-                        two_e = two and not plain   # plain 6 / 8-bit experts: one-sided, as every plain matrix (their
-                        #                             output statistic, when the layer has one, only scores them: proxy2)
+                        plain = c if c == "plain8" else None
+                        two_e = two and not plain   # plain8 experts: one-sided, as every plain matrix
                         shared_dn_e = down and use_shared_down and not plain
                         Ws, Vs, Hps = [], [], []
                         for p in projs:
@@ -1789,7 +1741,6 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         hop_item = Hob if two_e else None
                         use_srow_refit = bool(ctx.fp32_scales and int(eres["n"][pos_sub[i]]) >= 2048)
                         q = (Plain8Quantizer(full, fp32_scales=ctx.fp32_scales) if plain == "plain8"
-                             else Plain6Quantizer(full) if plain
                              else c.quantizer(full, fp32_scales=ctx.fp32_scales, srow_refit=use_srow_refit))
                         need_it_w = bool(hop_item is not None or Hob is not None or shared_dn_e)
                         item_obj = Item(name=full, W=Wr, H=rotate_hessian(Hq[i], U), q=q, Hop=hop_item, consume_w=(not need_it_w))
@@ -1864,14 +1815,12 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         if orig is not None:
                             got_sub["orig"][(kind, e)] = Q.cpu()
                         si_exp = (f"{rk}.in.{kp}{xm}.{e}.down" if down else k_gu) if U.b > 1 else None
-                        s_row_e = (r.s.to(torch.float32) if (ctx.fp32_scales and plain != "plain6") else r.s.to(torch.float16)).cpu()
+                        s_row_e = (r.s.to(torch.float32) if ctx.fp32_scales else r.s.to(torch.float16)).cpu()
                         common = dict(name=it.name, layer=l, shape=tuple(W.shape), s_row=s_row_e,
                                       sign_in=si_exp,   # this expert's own (or None when rot_in == 1)
                                       rot_in=U.b, out_neg=out_neg, rot_out=Vs[0].b, role="experts", stats=st)
                         if plain == "plain8":
                             got_sub["records"].append(Plain8Tensor(u8=r.u8.cpu(), **common))
-                        elif plain:
-                            got_sub["records"].append(Plain6Tensor(u6=r.u8.cpu(), **common))
                         else:
                             st_dtype = torch.int64 if getattr(c.pm, "is_split", False) else torch.int32
                             got_sub["records"].append(PackedTensor(code=c.describe(),

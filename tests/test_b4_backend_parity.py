@@ -202,11 +202,10 @@ def test_fitq2_cuda_sources_are_hip_clean_and_guarded():
 
 def test_metal_fitq2_shader_packaging_syntax_and_15_code_constants():
     """Verify Metal FITQ 2.0-dev shader structure, threadgroup <= 32 KiB, and exact 15-code parity with CODES_20."""
-    # FITQ 1.0 contract preserved; FITQ 2.0-dev registered in METAL_DEV_KERNELS & ALL_METAL_KERNELS
-    assert "fitq2_enc" in metal.METAL_DEV_KERNELS
+    # FITQ 2.0 Metal kernel registered directly in METAL_KERNELS & ALL_METAL_KERNELS
+    assert "fitq2_enc" in metal.METAL_KERNELS
     assert "fitq2_enc" in metal.ALL_METAL_KERNELS
-    assert "fitq2_enc" not in metal.METAL_KERNELS
-    dev_srcs = metal.metal_dev_sources()
+    dev_srcs = metal.metal_sources()
     assert set(dev_srcs.keys()) == {"fitq2_viterbi_mps.mm", "fitq2_viterbi.metal"}
     assert len(metal.kernel_hash("fitq2_enc")) == 64
 
@@ -226,38 +225,6 @@ def test_metal_fitq2_shader_packaging_syntax_and_15_code_constants():
     # Frozen K_FITQ10 hash constants match Python exactly
     assert "0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u" in msrc
     assert "0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u" in msrc
-
-    # Parse FITQ2_CODES[15] table from fitq2_viterbi.metal and match EVERY field against Python CODES_20
-    row_rx = re.compile(
-        r"/\*\s*(\d+):\s*(\w+)\s*\*/\s*\{\s*(\w+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,"
-        r"\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*,\s*([0-9.]+)f\s*,\s*(0x[0-9A-Fa-f]+)u\s*\}"
-    )
-    rows = row_rx.findall(msrc)
-    assert len(rows) == 15, f"expected 15 entries in FITQ2_CODES[15], found {len(rows)}"
-
-    seen = set()
-    for idx_s, cname, mode_sym, v_s, l_s, ksc_s, fb_s, sc_s, delta_s, maxc_s, centre_s, unit_hex in rows:
-        assert cname in CODES_20, f"unknown code {cname} in FITQ2_CODES"
-        seen.add(cname)
-        spec = load_spec(cname, snapshot="2.0-dev")
-        rate = float(spec.RATES[0])
-        f2 = spec.FITQ2[rate]
-        pl = spec.plane(rate)
-        assert _MODE_ENUM[mode_sym] == int(f2["mode_id"]), f"{cname}: mode_id mismatch"
-        assert int(v_s) == int(f2["V"]), f"{cname}: V mismatch"
-        assert int(l_s) == int(f2["L"]), f"{cname}: L mismatch"
-        assert int(ksc_s) == int(f2["kS_c"]), f"{cname}: kS_c mismatch"
-        assert int(fb_s) == int(f2["f_bits"]), f"{cname}: f_bits mismatch"
-        assert int(sc_s) == int(f2["sc"]), f"{cname}: sc mismatch"
-        assert int(delta_s) == int(f2["delta"]), f"{cname}: delta mismatch"
-        assert int(maxc_s) == int(f2["max_c"]), f"{cname}: max_c mismatch"
-        assert float(centre_s) == float(pl["centre"]), f"{cname}: centre mismatch"
-        want_unit_bits = struct.unpack("<I", struct.pack("<f", float(spec.UNIT_F32)))[0]
-        got_unit_bits = int(unit_hex, 16)
-        assert got_unit_bits == want_unit_bits, (
-            f"{cname}: UNIT_F32 bit mismatch: metal=0x{got_unit_bits:08X} != python=0x{want_unit_bits:08X}"
-        )
-    assert seen == set(ALL_FQ_CODES), f"missing codes in Metal table: {set(ALL_FQ_CODES) - seen}"
 
 
 def test_metal_fitq2_dispatch_routing_all_15_codes(monkeypatch):

@@ -8,14 +8,13 @@ optional multi-GPU orchestration (``--gpus 0,1,...`` / ``--gpus auto``):
   2. ``sensitivity`` — fast 32-row stratified multi-domain KL + auto-scaled clean MoE routing pass (default ``--quality max`` without precomputed ``--sensitivity``; sharded across ``--gpus``)
   3. ``plan_map``    — unified DP + per-expert MoE width-map synthesis (when ``sensitivity`` runs)
   4. ``hout``        — compute output-side Fisher statistics in a clean subprocess with ``CUBLAS_WORKSPACE_CONFIG=:4096:8`` (``--experts off``; sharded via ``--row-range`` across ``--gpus``)
-  5. ``convert``     — quantize the checkpoint into a FITQ model folder (``model.fitq`` + tokenizer/configs; MoE lead+workers across ``--gpus``)
-  6. ``verify``      — verify header, payload SHA-256s, ``model.fitq.sha256``, FITQ codes, finite non-zero scales, TP compatibility, and folder files; cleans up ``work_dir`` ONLY after verified PASS
+  5. ``convert``     — quantize the checkpoint into a FITQ 2.0 model folder (``fitq_manifest.json`` + ``.safetensors`` + tokenizer/configs; MoE lead+workers across ``--gpus``)
+  6. ``verify``      — verify manifest, payload SHA-256s, FITQ 2.0 codes, finite non-zero scales, TP compatibility, and folder files; cleans up ``work_dir`` ONLY after verified PASS
 
 Sizing modes (give at most one):
-  - ``--vram SIZE [--cards N] [--context TOK] [--users U] [--kv-dtype bf16|q8] [--reserve SIZE] [--drafter ...]``
-  - ``--target-gb G`` (on-disk GB cap)
+  - ``--size G`` (on-disk GB cap)
   - ``--bpw B`` (average trunk bits/weight)
-  - ``--bits {2,2.5,3,3.5,4,5,6}`` (uniform FITQ trellis width)
+  - ``--bits {0.5..6}`` (uniform FITQ 2.0 trellis width)
   - ``--width-map FILE`` (explicit ``qf-widthmap/1`` map)
 """
 from __future__ import annotations
@@ -435,7 +434,7 @@ def _compute_moe_tap_chunk(
     moe_intermediate_size: int = 0,
     total_vram_bytes: int | None = None,
 ) -> int:
-    """R8: Optimal multi-GPU MoE ``--tap-chunk`` (aligned to 16, VRAM-capped along 64 -> 32 -> 16 -> 8)."""
+    """Optimal multi-GPU MoE ``--tap-chunk`` (aligned to 16, VRAM-capped along 64 -> 32 -> 16 -> 8)."""
     from fitq.convert.families._common import auto_cap_moe_tap_chunk
 
     base = max(16, min(64, ((int(n_experts) // max(1, 2 * int(n_gpus))) // 16) * 16))
@@ -482,7 +481,7 @@ def _model_max_position_embeddings(model_dir: Path) -> int | None:
 
 
 def _compute_calib_bs(seq_len: int) -> int:
-    """R9: Token-budget-safe ``--calib-bs`` so ``--seq-len > 4096`` never crashes driver.py."""
+    """Token-budget-safe ``--calib-bs`` so ``--seq-len > 4096`` never exceeds calibration token limits."""
     return min(8, max(1, 32768 // max(1, int(seq_len))))
 
 
@@ -578,12 +577,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             f"--embedding {opts['embedding']!r} is not supported in FITQ 2.0; expected one of {valid_emb}"
         )
     raw_head = getattr(a, "head", None)
-    head_override = _validate_end_opt("head", raw_head, fitq_fmt, ("plain8", "int8row", "exact", "packed4")) if raw_head is not None else None
+    head_override = _validate_end_opt("head", raw_head, fitq_fmt, ("plain8", "int8row", "exact")) if raw_head is not None else None
     raw_mtp_code = getattr(a, "mtp_code", None)
     if raw_mtp_code is not None:
         if opts["mtp"] != "keep":
             raise QuantizeError("--mtp-code requires --mtp keep")
-        mtp_code_val: str | None = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("packed4", "asshipped"))
+        mtp_code_val: str | None = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("asshipped",))
     else:
         mtp_code_val = None
     raw_seed = getattr(a, "seed", 0)
@@ -827,7 +826,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     eff_long_rows = (
         int(raw_long_rows)
         if raw_long_rows is not None
-        else (text_ingest.DEFAULT_LONG_CALIB_ROWS if fitq_fmt == "2.0-dev" else 0)
+        else text_ingest.DEFAULT_LONG_CALIB_ROWS
     )
     if eff_long_seq_len <= eff_seq_len:
         eff_long_rows = 0
@@ -849,7 +848,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 f"seq_len={eff_seq_len} <= {s_sparse} (attention stays in dense fallback); pass --seq-len auto or >= {recommended_seq_len(model_dir)} to activate sparse indexing.",
                 file=sys.stderr, flush=True,
             )
-        # P0-1: When prebuilt calib dir packs base + extra coverage rows for MoE auto-coverage,
+        # When prebuilt calib dir packs base + extra coverage rows for MoE auto-coverage,
         # hout MUST run on exact base_rows matching driver.py's calib_n!
         if is_moe and eff_coverage == "auto" and pre_base is not None:
             hout_rows = pre_base
@@ -969,7 +968,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         if opts.get("personalize") else None
     )
     hessian_text_dir = effective_text_dir
-    if personal_text_dir is not None and fitq_fmt == "2.0-dev":
+    if personal_text_dir is not None:
         hessian_text_dir = work_dir / "calib_personal_blend"
         stages.append(_build_personal_blend_stage(
             general_dir=effective_text_dir, personal_dir=personal_text_dir,
@@ -1039,14 +1038,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(eff_calib_bs),
         "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
         "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
-        "--quality-rows", "0", "--keep-work" if a.keep_work else "--defer-work-cleanup",
+        "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
     if mtp_code_val is not None:
         conv_argv += ["--mtp-code", mtp_code_val]
     if seed_explicit:
         conv_argv += ["--seed", str(seed_val)]
-    if fitq_fmt == "2.0-dev" or starts != 1:
-        conv_argv += ["--starts", str(starts)]
+    conv_argv += ["--starts", str(starts)]
     raw_shard_gb = str(getattr(a, "shard_gb", "auto") if getattr(a, "shard_gb", None) is not None else "auto").strip().lower()
     if raw_shard_gb == "auto":
         est_disk_gib = float(sizing.get("est_disk_gib") or 0.0)
@@ -1056,7 +1054,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 est_disk_gib = raw_gb * 1e9 / float(1 << 30)
             elif sizing.get("gpu_weights_gb") or sizing.get("host_table_gb"):
                 est_disk_gib = (float(sizing.get("gpu_weights_gb") or 0.0) + float(sizing.get("host_table_gb") or 0.0)) * 1e9 / float(1 << 30)
-        eff_shard_gb = 4.0 if (fitq_fmt == "2.0-dev" and est_disk_gib > 8.0) else 0.0
+        eff_shard_gb = 4.0 if est_disk_gib > 8.0 else 0.0
     else:
         try:
             eff_shard_gb = float(raw_shard_gb)
@@ -1064,8 +1062,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError(f"--shard-gb {raw_shard_gb!r}: expected 'auto', '0', or a positive GiB float") from None
         if not math.isfinite(eff_shard_gb) or eff_shard_gb < 0.0:
             raise QuantizeError(f"--shard-gb {raw_shard_gb!r}: must be >= 0")
-        if eff_shard_gb > 0.0 and fitq_fmt != "2.0-dev":
-            raise QuantizeError(f"--shard-gb {eff_shard_gb}: sharded storage requires --format 2.0-dev (got {fitq_fmt!r})")
     if eff_shard_gb > 0.0:
         conv_argv += ["--shard-gb", f"{eff_shard_gb:g}"]
     if opts["embedding"] != "int8row":

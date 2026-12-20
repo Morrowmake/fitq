@@ -21,7 +21,6 @@ from fitq.format.records import ExactTensor
 from fitq.format.tables import (
     TableRowsTensor,
     encode_table_streamed,
-    int6_rows,
     int8_rows,
     packed_rows,
     row_words,
@@ -39,6 +38,8 @@ def _names_for_tiny() -> Names:
 
 
 def _write_tiny_fitq(path: Path, records: list, *, snapshot: str = "2.0-dev") -> Path:
+    path = Path(path)
+    path.mkdir(parents=True, exist_ok=True)
     names = _names_for_tiny()
     meta = {
         "snapshot": snapshot,
@@ -198,7 +199,7 @@ def test_hx_table_row_cache_bounded_lru_and_ondemand_only(tmp_path: Path):
     torch.manual_seed(11)
     names = [f"model.layers.1.ple.ple_embedding.ngram_embedding.shard_{s}.weight" for s in range(4)]
     recs = [int8_rows(tn, torch.randn(64, 32), role="table")[0] for tn in names]
-    f_path = _write_tiny_fitq(tmp_path / "lru.fitq", recs, snapshot="1.0")
+    f_path = _write_tiny_fitq(tmp_path / "lru_ckpt", recs)
 
     decoded_calls: list[tuple[str, list[int]]] = []
     with HxFile(f_path, device="cpu") as hx:
@@ -266,7 +267,7 @@ def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
     recs_exact = arch.base_exact_records() + [
         ExactTensor(tn, tbl, role="table") for tn, tbl in zip(arch.shard_names, arch.shard_tables)
     ]
-    f_exact = _write_tiny_fitq(tmp_path / "exact.fitq", recs_exact, snapshot="1.0")
+    f_exact = _write_tiny_fitq(tmp_path / "exact_ckpt", recs_exact)
     with HxFile(f_exact, device="cpu") as hx, torch.no_grad():
         called = []
         orig_tr = hx.table_rows
@@ -284,7 +285,7 @@ def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
     # 2. Quantized int8row table checkpoint: decoded on-demand via hx.table_rows, exact match vs full-table ref
     q_recs = [int8_rows(tn, tbl, role="table")[0] for tn, tbl in zip(arch.shard_names, arch.shard_tables)]
     recs_i8 = arch.base_exact_records() + q_recs
-    f_i8 = _write_tiny_fitq(tmp_path / "int8row.fitq", recs_i8, snapshot="1.0")
+    f_i8 = _write_tiny_fitq(tmp_path / "int8row_ckpt", recs_i8)
 
     with HxFile(f_i8, device="cpu") as hx, torch.no_grad():
         tr_calls = []
@@ -343,7 +344,7 @@ def test_unhandled_arch_reports_skipped_tables_honestly(tmp_path: Path):
     """If an architecture lacks host-table binding, quantized tables are reported in skipped_tables (fail-loud)."""
     tname = "model.layers.1.custom_table.weight"
     rec = int8_rows(tname, torch.randn(32, 32), role="table")[0]
-    f_path = _write_tiny_fitq(tmp_path / "unhandled.fitq", [rec], snapshot="1.0")
+    f_path = _write_tiny_fitq(tmp_path / "unhandled_ckpt", [rec])
     dummy_arch = SimpleNamespace(layer_prefix=lambda l: f"model.layers.{l}.", st=None, experts=lambda _: None)
     dummy_layer = nn.Identity()
 
@@ -371,7 +372,7 @@ def test_engram_host_table_binding_hy_and_ds(tmp_path: Path):
         tname = f"model.layers.2.{suffix}"
         raw = torch.randn(48, 32)
         rec = int8_rows(tname, raw, role="table")[0]
-        f_path = _write_tiny_fitq(tmp_path / f"{attr_name}.fitq", [rec], snapshot="1.0")
+        f_path = _write_tiny_fitq(tmp_path / f"{attr_name}_ckpt", [rec])
 
         sentinel_orig = lambda lid, u: np.zeros((len(u), 32), dtype=np.float32)
         arch = SimpleNamespace(
@@ -395,14 +396,14 @@ def test_engram_host_table_binding_hy_and_ds(tmp_path: Path):
 
 
 def test_encode_table_streamed_prepack_cpu_bit_exact(tmp_path: Path):
-    """Streaming prepack for int8row and int6row is 0-bit identical to TableRowsTensor + pack_record."""
+    """Streaming prepack for int8row is 0-bit identical to TableRowsTensor + pack_record."""
     torch.manual_seed(17)
     E = torch.randn(192, 64, dtype=torch.float32)
     E[7].zero_()
     names = _names_for_tiny()
     tname = "model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight"
 
-    for choice in ("int8row", "int6row"):
+    for choice in ("int8row",):
         t_rec = encode_table_streamed(tname, (192, 64), lambda r0, r1: E[r0:r1], choice, device="cpu", chunk_rows=37)
         ref_pre = pack_record(t_rec, names)
         got_pre = encode_table_streamed(
@@ -415,16 +416,16 @@ def test_encode_table_streamed_prepack_cpu_bit_exact(tmp_path: Path):
         for p in ref_pre.parts:
             assert torch.equal(got_pre.parts[p], ref_pre.parts[p])
 
-        out_p = _write_tiny_fitq(tmp_path / f"pre_{choice}.fitq", [got_pre], snapshot="0.2" if choice == "int6row" else "1.0")
+        out_p = _write_tiny_fitq(tmp_path / f"pre_{choice}_ckpt", [got_pre])
         with HxFile(out_p, device="cpu") as hx:
-            ref_vals = int8_rows(tname, E, role="table")[1] if choice == "int8row" else int6_rows(tname, E, role="table")[1]
+            ref_vals = int8_rows(tname, E, role="table")[1]
             assert torch.equal(hx.table_values(tname), ref_vals)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for FITQ 2.0 V=4 kernels")
 def test_short_ring_v4_gpu_0bit_parity_all_10_codes():
     """Short-ring V=4 fast kernel matches fitq2_enc reference with 0-bit diff across ALL 10 codes & nsteps."""
-    from fitq.convert.enc.pmvit import load as load_ext
+    from fitq.convert.runtime.build import load as load_ext
 
     set_snapshot("2.0-dev")
     v4_codes = ("fq1p75", "fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
@@ -500,7 +501,7 @@ def test_streamed_prepack_packedrow_gpu_0bit_parity_and_eval(tmp_path: Path):
             if cname == "fq4":
                 assert raw_bytes == 4 * pre_bytes
 
-            out_p = _write_tiny_fitq(tmp_path / f"{cname}_d{d}.fitq", [got_pre], snapshot="2.0-dev")
+            out_p = _write_tiny_fitq(tmp_path / f"{cname}_d{d}_ckpt", [got_pre])
             with HxFile(out_p, device="cpu") as hx:
                 _, recon_gpu = packed_rows(tname, E, role="table", device="cuda", choice=cc, need_recon=True)
                 idx = [0, 1, 7, 159]
@@ -516,7 +517,7 @@ def test_streamed_prepack_packedrow_gpu_0bit_parity_and_eval(tmp_path: Path):
         )
         for tn, tbl in zip(arch.shard_names, arch.shard_tables)
     ]
-    f_fq4 = _write_tiny_fitq(tmp_path / "tiny_fq4_table.fitq", arch.base_exact_records() + q_recs, snapshot="2.0-dev")
+    f_fq4 = _write_tiny_fitq(tmp_path / "tiny_fq4_table_ckpt", arch.base_exact_records() + q_recs)
     ids = torch.randint(0, 48, (4, 16), generator=g, dtype=torch.long)
     score_mask = torch.ones((4, 15), dtype=torch.bool)
     text_info = {

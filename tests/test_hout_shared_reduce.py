@@ -20,7 +20,7 @@ from fitq import verify as fq_verify
 from fitq.budget import memory as mem
 from fitq.convert import hout as fq_hout
 from fitq.convert import hout_reduce as fq_reduce
-from fitq.convert.arch import load_arch
+from fitq.convert.families import load_arch
 from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
 from fitq.convert.runtime.subprocess_orch import compute_row_ranges, run_parallel_shard_merge
 from fitq.convert.sources import file_sha256, ids_sha256
@@ -352,19 +352,19 @@ def test_shared_reduce_peak_disk_spy_o1_in_n_gpus_and_memory_budget(tmp_path: Pa
     # memory.py reflects O(1) shared reduce for N=2,4,8 GPUs on wide 27B Dense vs N*x when disabled or looped
     est_1g = mem.estimate_conversion_resources(
         n_layers=64, hidden_size=5120, max_layer_params=400_000_000, max_linear_dim=17408,
-        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=False, calib_rows=128, seq_len=2048,
         total_params=27_000_000_000, hout_dense_matrix_bytes=98_000_000_000, orig_model_bytes=54_000_000_000,
         n_gpus=1,
     )
     est_4g_sr = mem.estimate_conversion_resources(
         n_layers=64, hidden_size=5120, max_layer_params=400_000_000, max_linear_dim=17408,
-        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=False, calib_rows=128, seq_len=2048,
         total_params=27_000_000_000, hout_dense_matrix_bytes=98_000_000_000, orig_model_bytes=54_000_000_000,
         n_gpus=4, shared_hout_reduce=True,
     )
     est_4g_legacy = mem.estimate_conversion_resources(
         n_layers=64, hidden_size=5120, max_layer_params=400_000_000, max_linear_dim=17408,
-        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=False, calib_rows=128, seq_len=2048,
         total_params=27_000_000_000, hout_dense_matrix_bytes=98_000_000_000, orig_model_bytes=54_000_000_000,
         n_gpus=4, shared_hout_reduce=False,
     )
@@ -540,7 +540,7 @@ def _write_test_fitq(out_path: Path, *, sharded: bool) -> Path:
             layer=l,
             shape=(32, 64),
             u8=torch.full((32, 64), 128 + (l % 17), dtype=torch.uint8),
-            s_row=torch.full((32,), 0.05, dtype=torch.float32 if sharded else torch.float16),
+            s_row=torch.full((32,), 0.05, dtype=torch.float32),
             sign_in=sv.key,
             rot_in=32,
             out_neg=None,
@@ -549,18 +549,19 @@ def _write_test_fitq(out_path: Path, *, sharded: bool) -> Path:
         )
         recs.extend([sv, p8])
     recs.append(ExactTensor(name="model.language_model.norm.weight", tensor=torch.ones(64, dtype=torch.bfloat16), role="norms"))
+    meta = {
+        "snapshot": "2.0-dev",
+        "partial": None,
+        "names": hx.NAMES_01.as_dict(),
+        "a8_block_size": 128,
+        "model": {"model_type": "qwen3", "config_sha256": "a" * 64},
+    }
+    target_dir = out_path.parent if out_path.suffix == ".fitq" else out_path
+    target_dir.mkdir(parents=True, exist_ok=True)
     if sharded:
-        meta = {
-            "snapshot": "2.0-dev",
-            "partial": None,
-            "names": hx.NAMES_01.as_dict(),
-            "a8_block_size": 128,
-            "model": {"model_type": "qwen3", "config_sha256": "a" * 64},
-        }
-        dw = hx.DirectWriter(out_path.parent if out_path.suffix == ".fitq" else out_path, hx.NAMES_01, shard_bytes=4096)
+        dw = hx.DirectWriter(target_dir, hx.NAMES_01, shard_bytes=4096)
     else:
-        meta = {"snapshot": "1.0", "partial": None, "names": hx.NAMES_01.as_dict()}
-        dw = hx.DirectWriter(out_path, hx.NAMES_01)
+        dw = hx.DirectWriter(target_dir, hx.NAMES_01)
     for r in recs:
         dw.plan(r)
     dw.begin(meta)
@@ -584,17 +585,12 @@ def test_parallel_fitq_verify_exact_receipt_parity_and_planted_corruption_red(tm
             assert rec_4["shards"] >= 2
 
         # Plant 1-byte payload corruption -> BOTH workers=1 and workers=4 MUST fail RED with identical error output!
-        if sharded:
-            corrupt_target = sorted(sub.glob("*.safetensors"))[-1]
-            with open(corrupt_target, "rb") as sf:
-                doff, _, _ = hx.read_safetensors_header(sf, corrupt_target.stat().st_size, corrupt_target.name)
-            raw = bytearray(corrupt_target.read_bytes())
-            raw[doff] ^= 0x01
-            corrupt_target.write_bytes(bytes(raw))
-        else:
-            raw = bytearray(fp.read_bytes())
-            raw[-17] ^= 0x01
-            fp.write_bytes(bytes(raw))
+        corrupt_target = sorted(sub.glob("*.safetensors"))[-1]
+        with open(corrupt_target, "rb") as sf:
+            doff, _, _ = hx.read_safetensors_header(sf, corrupt_target.stat().st_size, corrupt_target.name)
+        raw = bytearray(corrupt_target.read_bytes())
+        raw[doff] ^= 0x01
+        corrupt_target.write_bytes(bytes(raw))
 
         with pytest.raises(fq_verify.VerifyError) as exc1:
             fq_verify.verify_target(fp, require_folder_files=False, workers=1)

@@ -391,7 +391,7 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
                     stride=(n * d, 1, d),
                     storage_offset=c_rev0 * B * n * d + n_lo * d,
                 )
-                upd = torch.bmm(E, ui3_v)
+                upd = _bmm_match_single_batch(E, ui3_v) if T == 1 else torch.bmm(E, ui3_v)
                 Gm_all[a_sl, :, :, n_lo:].add_(upd.view(T, B, tr, n - n_lo))
 
             guard.mark_fits_done()

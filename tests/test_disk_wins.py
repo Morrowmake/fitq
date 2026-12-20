@@ -29,7 +29,7 @@ from fitq.convert.sources import HoutSource, InputError, file_sha256, ids_sha256
 from fitq.format.codes import CodeChoice
 from tests._enc_guard import needs_trellis_encoder
 from fitq.format.container import (
-    WEIGHTS_NAME,
+    MANIFEST_NAME,
     Names,
     plan_sidecar_path,
     read as fitq_read,
@@ -154,7 +154,7 @@ def _run_synthetic_assembly(
     work = tmp_path / "run.work"
     tdir = work
     folder = tmp_path / "out_model"
-    out = folder / WEIGHTS_NAME
+    out = folder / MANIFEST_NAME
     (work / "layers").mkdir(parents=True, exist_ok=True)
 
     # Seed realistic scratch directories to verify Improvement #1 cleanup
@@ -189,7 +189,7 @@ def _run_synthetic_assembly(
             layer=l,
             shape=(16, 16),
             u8=torch.full((16, 16), 128 + l, dtype=torch.uint8),
-            s_row=torch.ones(16, dtype=torch.float16),
+            s_row=torch.ones(16, dtype=torch.float32),
             sign_in=None,
             rot_in=1,
             out_neg=None,
@@ -225,7 +225,7 @@ def _run_synthetic_assembly(
         fingerprint=False,
         stop_before_write=False,
         expert_workers=False,
-        format="1.0",
+        format="2.0-dev",
         seed=0,
         hout_seed=0,
         rot_in_max=None,
@@ -248,7 +248,7 @@ def _run_synthetic_assembly(
         work_dir=str(work),
     )
     ctx = SimpleNamespace(device="cpu", damp=0.01, lazy=128)
-    choice = CodeChoice("t4", "1x", "constrained", "generic")
+    choice = CodeChoice("fq4", "1x", "constrained", "generic")
     state = {"stats": {}, "inputs": {"test": True}, "hout": {"legacy": False, "manifest": None, "files_read": {}}}
     logs: list[str] = []
 
@@ -288,7 +288,6 @@ def _run_synthetic_assembly(
         trim=None,
         precision=prec,
         hsrc=hsrc,
-        qual=_DummyQual(),
         clock=_DummyClock(),
         dev="cpu",
         t0=0.0,
@@ -545,9 +544,9 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
         assert lp.is_file()
         assert plan_sidecar_path(lp).is_file()
         assert Path(str(lp) + ".meta.json").is_file()
-    # No partial or final model.fitq left behind
-    assert not (case_refuse / "out_model" / WEIGHTS_NAME).exists()
-    assert not (case_refuse / "out_model" / (WEIGHTS_NAME + ".partial")).exists()
+    # No partial or final FITQ 2.0 manifest left behind
+    assert not (case_refuse / "out_model" / MANIFEST_NAME).exists()
+    assert not (case_refuse / "out_model" / (MANIFEST_NAME + ".partial")).exists()
 
     # 2. Tight disk WITH --low-disk: explicit warning, L*.pt + sidecars deleted as written, valid model.fitq
     f_tight, w_tight, h_tight, logs_tight = _run_synthetic_assembly(
@@ -597,8 +596,8 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
     rep_ample = verify_target(f_ample)
     assert rep_ample["ok"] is True
 
-    # 4. Byte-for-byte identical model.fitq between --low-disk and ample-disk modes!
-    assert _file_sha256(f_tight / WEIGHTS_NAME) == _file_sha256(f_ample / WEIGHTS_NAME)
+    # 4. Byte-for-byte identical manifest between --low-disk and ample-disk modes!
+    assert _file_sha256(f_tight / MANIFEST_NAME) == _file_sha256(f_ample / MANIFEST_NAME)
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -684,7 +683,7 @@ def _make_hout_stub_inkling2_small(*, n_layers: int = 16, block: int = 2, d: int
     arch.W = d * (1 + arch.final_blocks)
     arch.unpadded = unpadded
     arch.moe = False
-    arch.st = SimpleNamespace(code_file="inkling2.py")
+    arch.st = SimpleNamespace(code_file="inkling2.py", arch={})
     arch.tc = SimpleNamespace(
         num_hidden_layers=n_layers,
         hidden_size=d,
@@ -897,13 +896,13 @@ def test_inkling2_small_automap_memory_and_quantize_scratch_estimates(tmp_path: 
     # memory.estimate_conversion_resources accurately accounts for has_history + carry_mult=9
     est = mem.estimate_conversion_resources(
         n_layers=48, hidden_size=4608, max_layer_params=info["max_layer_params"],
-        max_linear_dim=info["max_linear_dim"], is_moe=True, quality="standard",
+        max_linear_dim=info["max_linear_dim"], is_moe=True,
         calib_rows=128, seq_len=2048, total_params=info["total_params"],
         n_apps=48, hc_mult=1, carry_mult=9, has_history=True,
     )
     est_no_hist_wide = mem.estimate_conversion_resources(
         n_layers=48, hidden_size=4608, max_layer_params=info["max_layer_params"],
-        max_linear_dim=info["max_linear_dim"], is_moe=True, quality="standard",
+        max_linear_dim=info["max_linear_dim"], is_moe=True,
         calib_rows=128, seq_len=2048, total_params=info["total_params"],
         n_apps=48, hc_mult=9, carry_mult=9, has_history=False,
     )
@@ -1132,13 +1131,12 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
             "--model", str(model_dir),
             "--text", str(calib_dir),
             "--bits", "4",
-            "--code", "t4",
+            "--code", "fq4",
             "--effort", "1x",
             "--kernel", "generic",
             "--head", "int8row",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--out", str(out_dir),
             "--work", str(work_dir),
@@ -1158,10 +1156,10 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     hout_ref = tmp_path / "ext_hout_ref"
     shutil.copytree(work_keep / "hout", hout_ref)
 
-    with fitq_read(out_keep / WEIGHTS_NAME) as f_base:
+    with fitq_read(out_keep / MANIFEST_NAME) as f_base:
         base_files_read = dict(f_base.meta["hout"]["files_read"])
     assert sorted(base_files_read) == ["layer000.pt", "layer001.pt", "layer002.pt"]
-    base_sha = _file_sha256(out_keep / WEIGHTS_NAME)
+    base_sha = _file_sha256(out_keep / MANIFEST_NAME)
 
     # 2. External --hout DIR (without --keep-work) MUST retain 100% of external hout files!
     out_ext = tmp_path / "out_ext"
@@ -1170,7 +1168,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     assert verify_target(out_ext)["ok"] is True
     for l in range(3):
         assert (hout_ref / f"layer{l:03d}.pt").is_file()
-    assert _file_sha256(out_ext / WEIGHTS_NAME) == base_sha
+    assert _file_sha256(out_ext / MANIFEST_NAME) == base_sha
 
     # 3. Simulated crash mid-trunk right after layer 0 commits, saves state, and prunes work/hout/layer000.pt
     class _MidTrunkCrash(RuntimeError):
@@ -1242,8 +1240,8 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     assert resume_events[0][2] == ["layer002.pt"]
     assert resume_events[1][2] == []
     assert verify_target(out_res)["ok"] is True
-    assert _file_sha256(out_res / WEIGHTS_NAME) == base_sha
-    with fitq_read(out_res / WEIGHTS_NAME) as f_res:
+    assert _file_sha256(out_res / MANIFEST_NAME) == base_sha
+    with fitq_read(out_res / MANIFEST_NAME) as f_res:
         assert f_res.meta["hout"]["files_read"] == base_files_read
 
 
@@ -1277,14 +1275,13 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
             "--model-settings", str(settings_p),
             "--text", str(calib_dir),
             "--bits", "4",
-            "--code", "t4",
+            "--code", "fq4",
             "--effort", "1x",
             "--kernel", "generic",
             "--head", "plain8",
             "--table", "int8row",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--out", str(out_dir),
             "--work", str(work_dir),
@@ -1298,7 +1295,7 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
     work_base = tmp_path / "work_base"
     driver.main(_tbl_argv(out_base, work_base, ["--keep-work"]))
     assert verify_target(out_base)["ok"] is True
-    base_sha = _file_sha256(out_base / WEIGHTS_NAME)
+    base_sha = _file_sha256(out_base / MANIFEST_NAME)
     hout_ref = tmp_path / "hout_ref_tbl"
     shutil.copytree(work_base / "hout", hout_ref)
 
@@ -1363,4 +1360,4 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
     tparts_done = sorted(p.name for p in (work_crash / "layers" / "TABLE.parts").glob("*.pt"))
     assert tparts_done == ["table_a.pt", "table_b.pt"]
     assert verify_target(out_crash)["ok"] is True
-    assert _file_sha256(out_crash / WEIGHTS_NAME) == base_sha
+    assert _file_sha256(out_crash / MANIFEST_NAME) == base_sha

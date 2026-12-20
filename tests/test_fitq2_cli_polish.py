@@ -316,8 +316,9 @@ def test_eval_mixed_length_split_flips_dual_pass_true(tmp_path: Path, monkeypatc
     orig_dir = tmp_path / "orig"
     orig_dir.mkdir()
     (orig_dir / "config.json").write_text(json.dumps({"max_position_embeddings": 16384}), encoding="utf-8")
-    quant_p = tmp_path / "model.fitq"
-    quant_p.write_bytes(b"stub")
+    quant_p = tmp_path / "quant_v2"
+    quant_p.mkdir()
+    (quant_p / "fitq_manifest.json").write_text("{}", encoding="utf-8")
     custom_txt = tmp_path / "mixed.jsonl"
     custom_txt.write_text('{"text": "a"}\n', encoding="utf-8")
 
@@ -344,7 +345,7 @@ def test_eval_mixed_length_split_flips_dual_pass_true(tmp_path: Path, monkeypatc
         def linear_names(self): return []
 
     monkeypatch.setattr(fq_eval, "HxFile", lambda *a, **k: _FakeHx())
-    monkeypatch.setattr("fitq.convert.arch.load_arch", lambda *a, **k: SimpleNamespace(n_layers=1, run_layer=lambda x: x))
+    monkeypatch.setattr("fitq.convert.families.load_arch", lambda *a, **k: SimpleNamespace(n_layers=1, run_layer=lambda x: x))
 
     seen_passes: list[tuple[str | None, tuple[int, ...]]] = []
 

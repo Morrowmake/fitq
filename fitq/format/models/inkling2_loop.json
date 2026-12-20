@@ -384,7 +384,7 @@
   "protect": {
     "share_min": 0.99,
     "floor_bits": 4,
-    "source": "FITQ 1.0 MoE default (every-token attention >= 4-bit floor; width-map wins over floor)"
+    "source": "FITQ MoE default (every-token attention >= 4-bit floor; width-map wins over floor)"
   },
   "verified": true,
   "tp_sharding": {

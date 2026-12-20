@@ -65,7 +65,10 @@ def test_quantize_eval_multigpu_wiring_and_cvd_safety(tmp_path: Path, monkeypatc
     from tests.test_fitq2_workflow import _make_stub_hf_model
 
     # Default worker env uses explicit cuda:0 so torch.device equality matches tensor.device
-    assert fq_shards._default_worker_device_and_env("3") == ("cuda:0", {"CUDA_VISIBLE_DEVICES": "3"})
+    assert fq_shards._default_worker_device_and_env("3") == (
+        "cuda:0",
+        {"CUDA_DEVICE_ORDER": "PCI_BUS_ID", "CUDA_VISIBLE_DEVICES": "3"},
+    )
 
     mdir = _make_stub_hf_model(tmp_path, vocab=512, hidden=128, inter=256, n_layers=2)
     cdir = tmp_path / "calib"
@@ -213,7 +216,6 @@ def test_eval_shards_sim_tp_a8_block_red_and_sigterm_cleanup(tmp_path: Path):
         "    extract_row_lens_fn=lambda x, ti: [8]*4,\n"
         "    quiet=True, shard_tmp_dir=Path(sys.argv[1]),\n"
         "    worker_device_env_fn=lambda gid: ('cpu', {'CUDA_VISIBLE_DEVICES': ''}),\n"
-        "    query_free_vram_fn=lambda gids: 0,\n"
         ")\n",
         encoding="utf-8",
     )
@@ -269,7 +271,6 @@ def _write_synthetic_fitq2_ckpt(
     out_dir.mkdir(parents=True, exist_ok=True)
     sf = source_files_meta(orig_dir)
     copy_source_files(orig_dir, out_dir, sf)
-    fitq_path = out_dir / "model.fitq"
     spool = out_dir / "_spool"
     qwen3_names = Names(
         layers="model.layers.",
@@ -277,7 +278,7 @@ def _write_synthetic_fitq2_ckpt(
         embedding="model.embed_tokens.weight",
         head="lm_head.weight",
     )
-    writer = Writer(fitq_path, spool, names=qwen3_names)
+    writer = Writer(out_dir, spool, names=qwen3_names)
 
     for idx, (name, w) in enumerate(sorted(sd.items())):
         is_layer_lin = name.startswith("model.layers.") and name.endswith(".weight") and w.dim() == 2
@@ -339,7 +340,7 @@ def _write_synthetic_fitq2_ckpt(
         "source": {"model_type": "qwen3"},
     }
     writer.close(meta)
-    return fitq_path
+    return out_dir / "fitq_manifest.json"
 
 
 @pytest.mark.skipif(
@@ -396,7 +397,8 @@ def test_eval_multigpu_cuda_fitq2_exact_parity_and_planted_fault(tmp_path: Path)
     save_file(sd, str(orig_dir / "model.safetensors"))
 
     quant_dir = tmp_path / "fitq2_qwen3"
-    _write_synthetic_fitq2_ckpt(quant_dir, orig_dir, sd, dev=torch.device("cuda:0"))
+    manifest_path = _write_synthetic_fitq2_ckpt(quant_dir, orig_dir, sd, dev=torch.device("cuda:0"))
+    assert manifest_path.is_file()
     vrep = verify_target(quant_dir, check_payloads=True)
     assert vrep["ok"], f"FITQ 2.0-dev verify failed: {vrep['errors']}"
     assert vrep["version"] == FORMAT_VERSION_20
@@ -476,10 +478,10 @@ def test_eval_multigpu_cuda_fitq2_exact_parity_and_planted_fault(tmp_path: Path)
     assert list(rep_2g_path.parent.glob("fitq_eval_shards_*")) == []
     assert list(rep_auto_path.parent.glob("fitq_eval_shards_*")) == []
 
-    # Planted shard-failure RED control: corrupt FITQ file fails non-zero, writes NO report, leaks NO shard dir
+    # Planted shard-failure RED control: corrupt FITQ manifest fails non-zero, writes NO report, leaks NO shard dir
     corrupt_quant = tmp_path / "corrupt_fitq"
     corrupt_quant.mkdir()
-    (corrupt_quant / "model.fitq").write_bytes(b"NOT_A_VALID_FITQ_CONTAINER")
+    (corrupt_quant / "fitq_manifest.json").write_bytes(b"NOT_A_VALID_FITQ_MANIFEST")
     bad_out_dir = tmp_path / "out_fail"
     bad_out_path = bad_out_dir / "eval_report.json"
     r_fail = subprocess.run(

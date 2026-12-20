@@ -2,8 +2,7 @@
 # Copyright 2026 Morrowmake
 """Tests for B3 bit-exact converter speedups:
   1. Code-aware multi-GPU expert load balancing with deterministic resume-safe chunk identities.
-  2. Sensitivity bounded GPU hidden-state cache in _TensorSpillStore / auto_sensitivity (0-bit exact).
-  3. Triangle-only symmetric dense H_out temp files (~50% disk reduction, backward-compatible, 0-bit exact)
+  2. Triangle-only symmetric dense H_out temp files (~50% disk reduction, backward-compatible, 0-bit exact)
      and resident-byte WritePool throttling (deadlock-free, byte-exact container output).
 """
 from __future__ import annotations
@@ -17,9 +16,7 @@ from pathlib import Path
 import pytest
 import torch
 import torch.nn as nn
-from safetensors.torch import save_file
 
-from fitq.budget.sens_io import AutoSensitivityError, _TensorSpillStore
 from fitq.convert import driver_workers, hout as fq_hout
 from fitq.convert.layer import LayerCtx, _choice_cost_weight, plan_expert_tap_chunks
 from fitq.convert.sources import HoutSource
@@ -75,12 +72,6 @@ def test_b3_code_aware_cost_weights_and_lpt_ordering():
     assert _choice_cost_weight(c_fq1_s2) == 2 * _choice_cost_weight(c_fq1)
     assert _choice_cost_weight(c_fq1_s4) == 4 * _choice_cost_weight(c_fq1)
     assert _choice_cost_weight(c_fq4p5) > _choice_cost_weight(c_fq4p5_k512)
-
-    # FITQ 1.0 ordering preserved
-    c_t2 = CodeChoice("t2", effort=resolve_effort("t2", "2x"), snapshot="1.0")
-    c_t2p5 = CodeChoice("t2p5", effort=resolve_effort("t2p5", "2x"), snapshot="1.0")
-    c_t4 = CodeChoice("t4", effort="keep512", snapshot="1.0")
-    assert _choice_cost_weight(c_t2) > _choice_cost_weight(c_t2p5) > _choice_cost_weight(c_t4)
 
     # Distinct starts are NOT mixed in the same tap chunk
     pfx, xm = "model.layers.0.", "mlp.experts"
@@ -157,169 +148,7 @@ def test_b3_code_aware_cost_weights_and_lpt_ordering():
 
 
 # ----------------------------------------------------------------------------------------------------
-# 2. Sensitivity bounded GPU hidden-state cache
-# ----------------------------------------------------------------------------------------------------
-def test_b3_spill_store_vram_get_full_get_slice_and_eviction(tmp_path: Path, monkeypatch):
-    """_TensorSpillStore serves get_full and get_slice directly from VRAM when resident, respects
-    vram_cap_bytes with seamless CPU/disk fallback, supports overwrite without leaks, and evicts cleanly."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for VRAM spill store test")
-
-    dev = torch.device("cuda:0")
-    t0 = torch.randn((8, 16, 32), device=dev, dtype=torch.float32)
-    t1 = torch.randn((8, 16, 32), device=dev, dtype=torch.float32)
-    t2 = torch.randn((8, 16, 32), device=dev, dtype=torch.float32)
-    tb = int(t0.numel()) * int(t0.element_size())
-
-    # Allow exactly 2 tensors in VRAM, 1 tensor in CPU RAM, overflow to disk
-    store = _TensorSpillStore(
-        tmp_path / "spill",
-        mem_cap_bytes=tb,
-        prefix="s",
-        vram_dev=dev,
-        vram_cap_bytes=2 * tb,
-        vram_reserve_gib=1.0,
-    )
-    try:
-        k0 = store.alloc_slot(t0, copy_vram=True)
-        k1 = store.alloc_slot(t1, copy_vram=False)
-        assert store.vram_count == 2 and store.vram_bytes == 2 * tb and store.disk_count == 0
-        assert store.can_keep_on_vram(tb) is False
-        assert store.can_keep_on_vram(tb, replace_key=k0) is True
-
-        # get_full & get_slice serve directly from GPU VRAM (0-bit exact)
-        g0 = store.get_full(k0)
-        assert g0.is_cuda and torch.equal(g0, t0)
-        sl1 = store.get_slice(k1, 2, 6)
-        assert sl1.is_cuda and torch.equal(sl1, t1[2:6])
-
-        # 3rd tensor spills seamlessly to CPU RAM; 4th spills to disk
-        k2 = store.alloc_slot(t2)
-        assert store.vram_count == 2 and store.disk_count == 0
-        g2 = store.get_full(k2)
-        assert (not g2.is_cuda) and torch.equal(g2, t2.cpu())
-
-        t3 = torch.randn((8, 16, 32), device=dev, dtype=torch.float32)
-        k3 = store.alloc_slot(t3)
-        assert store.disk_count == 1
-        assert torch.equal(store.get_full(k3), t3.cpu())
-        assert torch.equal(store.get_slice(k3, 1, 5), t3[1:5].cpu())
-
-        # Overwrite k0 in place on VRAM
-        t0_new = torch.randn((8, 16, 32), device=dev, dtype=torch.float32)
-        store.put(k0, t0_new, overwrite_file=True, copy_vram=False)
-        assert store.vram_count == 2 and store.vram_bytes == 2 * tb
-        assert torch.equal(store.get_full(k0), t0_new)
-
-        # Dynamic eviction moves VRAM entries to CPU/disk while preserving bit-exact reads
-        freed = store.evict_vram_to_cpu()
-        assert freed == 2 * tb and store.vram_count == 0 and store.vram_bytes == 0
-        assert torch.equal(store.get_full(k0), t0_new.cpu())
-        assert torch.equal(store.get_slice(k1, 3, 7), t1[3:7].cpu())
-    finally:
-        store.clear()
-
-
-def _make_tiny_llama_model(root: Path, *, n_layers: int = 4, D: int = 64, I: int = 128, V: int = 128) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    cfg = {
-        "architectures": ["LlamaForCausalLM"],
-        "model_type": "llama",
-        "num_hidden_layers": n_layers,
-        "hidden_size": D,
-        "intermediate_size": I,
-        "num_attention_heads": 4,
-        "num_key_value_heads": 2,
-        "head_dim": D // 4,
-        "vocab_size": V,
-        "rms_norm_eps": 1e-6,
-        "rope_theta": 10000.0,
-        "tie_word_embeddings": False,
-        "torch_dtype": "bfloat16",
-    }
-    (root / "config.json").write_text(json.dumps(cfg, indent=2), encoding="utf-8")
-    g = torch.Generator().manual_seed(20261215)
-    kv_d = (D // 4) * 2
-    tensors = {
-        "model.embed_tokens.weight": (torch.randn(V, D, generator=g) * 0.05).to(torch.bfloat16),
-        "model.norm.weight": torch.ones(D, dtype=torch.bfloat16),
-        "lm_head.weight": (torch.randn(V, D, generator=g) * 0.05).to(torch.bfloat16),
-    }
-    for l in range(n_layers):
-        p = f"model.layers.{l}."
-        tensors[p + "input_layernorm.weight"] = torch.ones(D, dtype=torch.bfloat16)
-        tensors[p + "post_attention_layernorm.weight"] = torch.ones(D, dtype=torch.bfloat16)
-        tensors[p + "self_attn.q_proj.weight"] = (torch.randn(D, D, generator=g) * 0.05).to(torch.bfloat16)
-        tensors[p + "self_attn.k_proj.weight"] = (torch.randn(kv_d, D, generator=g) * 0.05).to(torch.bfloat16)
-        tensors[p + "self_attn.v_proj.weight"] = (torch.randn(kv_d, D, generator=g) * 0.05).to(torch.bfloat16)
-        tensors[p + "self_attn.o_proj.weight"] = (torch.randn(D, D, generator=g) * 0.05).to(torch.bfloat16)
-        tensors[p + "mlp.gate_proj.weight"] = (torch.randn(I, D, generator=g) * 0.05).to(torch.bfloat16)
-        tensors[p + "mlp.up_proj.weight"] = (torch.randn(I, D, generator=g) * 0.05).to(torch.bfloat16)
-        tensors[p + "mlp.down_proj.weight"] = (torch.randn(D, I, generator=g) * 0.05).to(torch.bfloat16)
-    save_file(tensors, str(root / "model.safetensors"))
-    return root
-
-
-def _make_tiny_calib_dir(root: Path, *, n_rows: int = 4, seq_len: int = 32, vocab: int = 128) -> Path:
-    root.mkdir(parents=True, exist_ok=True)
-    g = torch.Generator().manual_seed(99)
-    ids = torch.randint(0, vocab, (n_rows, seq_len), generator=g, dtype=torch.int64)
-    torch.save(ids, root / "tokens.pt")
-    sha = hashlib.sha256(ids.numpy().tobytes()).hexdigest()
-    domains = ["wiki", "code", "math", "chat"][:n_rows]
-    rows_meta = [{"row": i, "domain": domains[i % len(domains)], "tokens": seq_len} for i in range(n_rows)]
-    (root / "manifest.json").write_text(json.dumps({
-        "format": "fitq-calib-ingest/1",
-        "text_id": f"b3_{sha[:12]}",
-        "rows": n_rows,
-        "base_rows": n_rows,
-        "seq_len": seq_len,
-        "files": {"tokens.pt": {"rows": n_rows, "seq_len": seq_len, "ids_sha256": sha}},
-        "row_meta": rows_meta,
-    }, indent=2), encoding="utf-8")
-    return root
-
-
-def test_b3_auto_sensitivity_gpu_cache_zero_bit_parity_and_fault(tmp_path: Path, monkeypatch):
-    """auto_sensitivity with bounded GPU hidden-state cache produces 0-bit exact sensitivity.json
-    matching CPU-only stream store (FITQ_SENS_STREAM_VRAM_CAP_BYTES=0); invalid env refuses loudly."""
-    if not torch.cuda.is_available():
-        pytest.skip("CUDA required for auto_sensitivity GPU hidden-state cache parity test")
-
-    from fitq.budget.auto_sensitivity import run_auto_sensitivity
-
-    mdir = _make_tiny_llama_model(tmp_path / "model", n_layers=4, D=64, I=128, V=128)
-    cdir = _make_tiny_calib_dir(tmp_path / "calib", n_rows=4, seq_len=32, vocab=128)
-
-    # Planted-fault RED control: negative env cap must refuse loudly
-    monkeypatch.setenv("FITQ_SENS_STREAM_VRAM_CAP_BYTES", "-1")
-    with pytest.raises(AutoSensitivityError, match="FITQ_SENS_STREAM_VRAM_CAP_BYTES"):
-        run_auto_sensitivity(mdir, cdir, tmp_path / "out_bad", device="cuda:0", max_rows=4, seed=0)
-
-    # Arm A: CPU/disk stream store (VRAM cache disabled)
-    monkeypatch.setenv("FITQ_SENS_STREAM_VRAM_CAP_BYTES", "0")
-    out_cpu = tmp_path / "out_cpu"
-    run_auto_sensitivity(mdir, cdir, out_cpu, device="cuda:0", max_rows=4, seed=0)
-
-    # Arm B: Bounded GPU hidden-state cache (auto)
-    monkeypatch.delenv("FITQ_SENS_STREAM_VRAM_CAP_BYTES", raising=False)
-    out_gpu = tmp_path / "out_gpu"
-    run_auto_sensitivity(mdir, cdir, out_gpu, device="cuda:0", max_rows=4, seed=0)
-
-    doc_cpu = json.loads((out_cpu / "sensitivity.json").read_text(encoding="utf-8"))
-    doc_gpu = json.loads((out_gpu / "sensitivity.json").read_text(encoding="utf-8"))
-
-    # Strip only wall-clock timing metadata, then demand 0-bit exact equality across all floats & fields!
-    for d in (doc_cpu, doc_gpu):
-        d.pop("elapsed_sec", None)
-        if isinstance(d.get("timing"), dict):
-            d.pop("timing", None)
-    assert doc_gpu == doc_cpu, "sensitivity.json differed between CPU stream store and GPU hidden-state cache"
-    assert len(doc_gpu.get("units", {})) > 0
-
-
-# ----------------------------------------------------------------------------------------------------
-# 3A. Triangle-only symmetric dense H_out temp files
+# 2A. Triangle-only symmetric dense H_out temp files
 # ----------------------------------------------------------------------------------------------------
 def test_b3_hout_triu_pack_unpack_bit_exact_and_disk_savings(tmp_path: Path):
     """pack_sym_triu / unpack_sym_triu are 0-bit exact (incl. -0.0), cut dense H_out .pt disk bytes
@@ -470,7 +299,7 @@ def _make_prepacked_sources(root: Path, names_hdr: Names, n_files: int = 6, rows
             layer=l,
             shape=(rows, cols),
             u8=torch.full((rows, cols), 64 + l, dtype=torch.uint8),
-            s_row=torch.ones(rows, dtype=torch.float16),
+            s_row=torch.ones(rows, dtype=torch.float32),
             sign_in=None,
             rot_in=1,
             out_neg=None,
@@ -499,7 +328,7 @@ def test_b3_writepool_resident_byte_throttle_and_bit_exact_output(tmp_path: Path
 
     meta = {
         "format": "fitq",
-        "snapshot": "1.0",
+        "snapshot": "2.0-dev",
         "model_type": "qwen3",
         "partial": {"layers": list(range(6))},
         "names": {
@@ -510,8 +339,8 @@ def test_b3_writepool_resident_byte_throttle_and_bit_exact_output(tmp_path: Path
         },
     }
 
-    def _run_write(out_path: Path, procs: int, max_res: int | None) -> tuple[str, dict[str, int]]:
-        w = DirectWriter(out_path, names_hdr)
+    def _run_write(out_dir: Path, procs: int, max_res: int | None) -> tuple[str, dict[str, int]]:
+        w = DirectWriter(out_dir, names_hdr)
         try:
             with WritePool(w, sources, procs=procs, threads=1, max_resident_bytes=max_res) as pool:
                 pool.plan(lambda _names: [])
@@ -521,25 +350,28 @@ def test_b3_writepool_resident_byte_throttle_and_bit_exact_output(tmp_path: Path
             w.finish()
         finally:
             w.abort()
-        return hashlib.sha256(out_path.read_bytes()).hexdigest(), peaks
+        h = hashlib.sha256()
+        for fn in ("fitq_manifest.json", "model.safetensors"):
+            h.update((out_dir / fn).read_bytes())
+        return h.hexdigest(), peaks
 
     # 1. Serial reference
-    sha_ref, _ = _run_write(tmp_path / "ref.fitq", procs=1, max_res=0)
+    sha_ref, _ = _run_write(tmp_path / "ref_v2", procs=1, max_res=0)
 
     # 2. Throttled 4-proc pool: cap = 1.5x one file -> peak resident during put MUST stay <= cap!
     cap = int(one_sz * 1.5)
-    sha_cap, peaks_cap = _run_write(tmp_path / "cap.fitq", procs=4, max_res=cap)
+    sha_cap, peaks_cap = _run_write(tmp_path / "cap_v2", procs=4, max_res=cap)
     assert sha_cap == sha_ref, "throttled WritePool output must be byte-identical to serial reference"
     assert 0 < peaks_cap["put"] <= cap, f"peak resident {peaks_cap['put']} exceeded cap {cap}"
     assert peaks_cap["plan"] < one_sz, f"metadata-only plan should use sidecar sizes, got {peaks_cap['plan']}"
 
     # 3. Deadlock-free solo progress when cap < single source file size
-    sha_solo, peaks_solo = _run_write(tmp_path / "solo.fitq", procs=3, max_res=1)
+    sha_solo, peaks_solo = _run_write(tmp_path / "solo_v2", procs=3, max_res=1)
     assert sha_solo == sha_ref
     assert peaks_solo["put"] == one_sz
 
     # 4. Planted-fault RED controls: negative cap or invalid env var MUST refuse
-    w_bad = DirectWriter(tmp_path / "bad.fitq", names_hdr)
+    w_bad = DirectWriter(tmp_path / "bad_v2", names_hdr)
     try:
         with pytest.raises(HxFormatError, match="max_resident_bytes"):
             WritePool(w_bad, sources, procs=2, threads=1, max_resident_bytes=-1)

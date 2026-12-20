@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
@@ -231,7 +232,7 @@ def test_cli_options_and_plan_signature_invariance(tmp_path: Path):
 
 # ---------------------------------------------------------------------------------------------------- 2. Auto-trigger
 def test_auto_trigger_vram_threshold_and_logging(tmp_path: Path):
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
 
     m_dir = _make_synthetic_dsv41_128(tmp_path / "m_auto", E=16, n_layers=1)
     dev = _test_device()
@@ -302,7 +303,7 @@ def test_auto_trigger_vram_threshold_and_logging(tmp_path: Path):
 # ---------------------------------------------------------------------------------------------------- 3. Forward & backward parity + RED controls
 @pytest.mark.parametrize("swiglu_limit", [None, 10.0])
 def test_forward_and_backward_exact_parity_with_red_control(swiglu_limit):
-    from fitq.convert.arch import grouped_experts_forward
+    from fitq.convert.families import grouped_experts_forward
     from fitq.convert.families.ergo import ErgoExperts
     from fitq.convert.families.inkling2 import experts_forward_f32
     from fitq.convert.hout import experts_grouped_forward
@@ -413,7 +414,7 @@ def test_forward_and_backward_exact_parity_with_red_control(swiglu_limit):
 # ---------------------------------------------------------------------------------------------------- 4. Capture, H_out stats, RoundExperts parity
 @needs_trellis_encoder
 def test_recorder_tap_hout_stats_and_round_experts_bit_exact():
-    from fitq.convert.arch import grouped_experts_forward
+    from fitq.convert.families import grouped_experts_forward
     from fitq.convert.capture import ExpertRecorder, ExpertTap
     from fitq.convert.hout import _ExpertStats
     from fitq.convert.layer import LayerCtx, round_experts
@@ -488,7 +489,7 @@ def test_recorder_tap_hout_stats_and_round_experts_bit_exact():
 
     # 4) round_experts parity (one-sided AND two-sided) -> 0 bit diffs!
     ex_cpu._offload_expert_chunk = 3
-    choice = CodeChoice("t4", kernel="generic")
+    choice = CodeChoice("fq4", kernel="generic")
     for two_sided in (False, True):
         ctx_g = LayerCtx(choice=choice, rots=Rotations(0, str(dev)), device=str(dev), twosided=two_sided,
                          experts_twosided=two_sided, expert_chunk=4)
@@ -565,7 +566,6 @@ def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
         "--moe-experts", "twosided",
         "--hout-experts", "loop",
         "--protect", "off",
-        "--quality-rows", "0",
         "--tap-chunk", "16",
         "--keep-work",
     ]
@@ -586,9 +586,9 @@ def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
             assert torch.equal(dn["experts"][k], da["experts"][k]), f"hout L{l} experts {k} mismatch"
         assert dn["experts"]["ntok"] == da["experts"]["ntok"]
 
-    # 2) Exact model.fitq payload parity (0 bit diffs across all packed/plain/exact records!)
-    fn = HxFile(out_never / "model.fitq")
-    fa = HxFile(out_always / "model.fitq")
+    # 2) Exact FITQ 2.0 checkpoint payload parity (0 bit diffs across all packed/plain/exact records!)
+    fn = HxFile(out_never)
+    fa = HxFile(out_always)
     try:
         assert fn.meta["weights_sha256"] == fa.meta["weights_sha256"], (
             f"model.fitq weights_sha256 mismatch: never={fn.meta['weights_sha256']} always={fa.meta['weights_sha256']}"
@@ -605,7 +605,7 @@ def test_end_to_end_hout_and_driver_conversion_bit_exact(tmp_path: Path):
 # ---------------------------------------------------------------------------------------------------- 6. Giant-expert bounded VRAM proof
 def test_giant_expert_bounded_vram_on_cuda():
     from fitq.budget.probe_math import _rotated_standin_3d
-    from fitq.convert.arch import grouped_experts_forward
+    from fitq.convert.families import grouped_experts_forward
     from fitq.convert.capture import ExpertTap
     from fitq.convert.hout import experts_grouped_forward
 
@@ -630,13 +630,15 @@ def test_giant_expert_bounded_vram_on_cuda():
     x = torch.randn(T, D, device=dev, dtype=torch.bfloat16)
     idx, wts = _make_routing(T, E, K, device=dev, dtype=torch.bfloat16, seed=55)
 
+    gc.collect()
     torch.cuda.empty_cache()
+    base_gib = torch.cuda.memory_allocated(dev) / (1 << 30)
     torch.cuda.reset_peak_memory_stats(dev)
 
     # 1) no_grad forward
     with torch.no_grad():
         y = grouped_experts_forward(ex, x, idx, wts)
-    peak_fwd_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30)
+    peak_fwd_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30) - base_gib
     del y
 
     # 2) hout grouped forward + backward (autograd)
@@ -645,7 +647,7 @@ def test_giant_expert_bounded_vram_on_cuda():
     wg = wts.detach().clone().requires_grad_(True)
     yg = experts_grouped_forward(ex, xg, idx, wg)
     yg.backward(torch.ones_like(yg))
-    peak_bwd_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30)
+    peak_bwd_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30) - base_gib
     del xg, wg, yg
 
     # 3) ExpertTap on 2 experts with sub-chunk=1 (sub-chunked H2D streaming; 2 * (D^2 + 2*I^2) * 8B = 0.53 GiB Hessians)
@@ -653,7 +655,7 @@ def test_giant_expert_bounded_vram_on_cuda():
     tap = ExpertTap(ex, list(range(2)), device=dev)
     tap.feed(x, idx, wts)
     tap_res = tap.result()
-    peak_tap_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30)
+    peak_tap_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30) - base_gib
     del tap_res, tap
     ex._offload_expert_chunk = 4
 
@@ -662,12 +664,12 @@ def test_giant_expert_bounded_vram_on_cuda():
         ex.down_proj[:16], bits=5, seed=0, rot_out=True, expert_batch=4, compute_dev=dev
     )
     assert q_sub.device.type == "cpu" and len(per_exp) == 16 and err_sq == 0.0 and norm_sq == 0.0
-    peak_all_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30)
+    peak_all_gib = torch.cuda.max_memory_allocated(dev) / (1 << 30) - base_gib
     del q_sub, ex
     torch.cuda.empty_cache()
 
     print(
-        f"\n[giant-expert] cpu_experts={total_cpu_gib:.3f} GiB "
+        f"\n[giant-expert] cpu_experts={total_cpu_gib:.3f} GiB base={base_gib:.3f} GiB "
         f"peak_fwd={peak_fwd_gib:.3f} GiB peak_bwd={peak_bwd_gib:.3f} GiB "
         f"peak_tap={peak_tap_gib:.3f} GiB peak_all={peak_all_gib:.3f} GiB",
         flush=True,

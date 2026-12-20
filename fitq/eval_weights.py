@@ -54,7 +54,7 @@ def _input_rht(hx: HxFile, tname: str, device) -> RHT | None:
 
 
 def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
-    """FORMAT.md §9.2 step 1: ``W_c = V^T W~ = W U^T`` (input-rotated basis, fp32 on ``hx.device``)."""
+    """FITQ A8 weight unrotation (FORMAT.md): ``W_c = V^T W~ = W U^T`` (input-rotated basis, fp32 on ``hx.device``)."""
     e = hx.entry(tname)
     N, K = e["shape"]
     U_id = rht_from_signs(K, 1, None, hx.device)
@@ -110,19 +110,6 @@ def _decode_packed_batch_tensors(
         del st, q, s_all
         yield sub, Wr
         del Wr
-
-
-def _decode_packed_batch(
-    hx: HxFile,
-    items: list[tuple[int, str]],
-    *,
-    device: torch.device,
-    chunk: int = 32,
-):
-    """Yield ``(e, tname, Wr)`` for packed experts sharing ``(code, N, K, V, centre, unit)`` decoded in GPU batches."""
-    for sub, Wr in _decode_packed_batch_tensors(hx, items, device=device, chunk=chunk):
-        for idx, (e_idx, tn) in enumerate(sub):
-            yield e_idx, tn, Wr[idx]
 
 
 def _unrotate_weight_batch(
@@ -275,9 +262,9 @@ def _apply_hx_layer(
 ) -> tuple[int, int]:
     """Overwrite quantized AND exact weights in decoder ``layer`` from ``hx``.
 
-    Under ``activation="a8"`` (FORMAT.md §9.2), rotated packed/plain8 matrices (``rot_in > 1``)
+    Under ``activation="a8"`` (FORMAT.md), rotated packed/plain8 matrices (``rot_in > 1``)
     are loaded in their input-rotated basis ``W_c`` (with exact BF16 ``hi/lo`` split when running
-    in BF16) and paired with per-token rotated INT8 activation quantization.
+    in BF16) and paired with per-block rotated INT8 activation quantization.
     All ``kind == "exact"`` layer tensors (norms, MoE routers, biases, SSM parameters, protected
     linears) are also copied from ``hx`` so evaluation matches serving weights bit-for-bit.
     When ``sim_tp > 1``, K-sharded (row-parallel) linears and MoE ``down`` projections simulate
@@ -293,7 +280,7 @@ def _apply_hx_layer(
     tp_spec = getattr(st_obj, "tp_sharding", None)
     eff_sim_tp = max(1, int(sim_tp))
     use_a8 = activation == "a8"
-    a8_block = _a8_block_size_for(getattr(hx, "snapshot", "1.0"), meta=getattr(hx, "meta", None)) if use_a8 else None
+    a8_block = _a8_block_size_for(getattr(hx, "snapshot", "2.0"), meta=getattr(hx, "meta", None)) if use_a8 else None
     applied = 0
     a8_bound = 0
     u_dense_cache: dict[tuple[str, int, str], RHT] = {}
@@ -364,7 +351,7 @@ def _apply_hx_layer(
         applied_tnames.add(tname)
         applied += 1
 
-    # Load ALL kind == "exact" layer tensors from model.fitq (norms, routers, biases, SSM params, protected linears)
+    # Load ALL kind == "exact" layer tensors from the FITQ checkpoint (norms, routers, biases, SSM params, protected linears)
     layer_pfx = (
         arch.layer_prefix(layer_idx)
         if hasattr(arch, "layer_prefix")
@@ -860,7 +847,7 @@ def _warm_table_code_params(hx: HxFile, tnames: list[str]) -> None:
     """Resolve code_params on the main thread before multi-threaded ``hx.table_rows`` fetches."""
     for tn in tnames:
         ent = hx.entry(tn)
-        if ent["kind"] in ("packedrow", "packed4row"):
+        if ent["kind"] == "packedrow":
             hx.code_params(ent)
 
 

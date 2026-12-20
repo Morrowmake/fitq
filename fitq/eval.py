@@ -2,7 +2,7 @@
 # Copyright 2026 Morrowmake
 """Held-out quality evaluation for FITQ checkpoints (``fitq eval``).
 
-Compares a quantized FITQ model folder (or standalone ``.fitq`` file) against its
+Compares a quantized FITQ 2.0 model folder (``fitq_manifest.json`` + ``.safetensors``) against its
 original Hugging Face checkpoint on held-out text, streaming one decoder layer at a
 time so arbitrarily large dense or MoE models can be evaluated on a single GPU.
 
@@ -58,8 +58,6 @@ from fitq.format.hadamard import RHT
 from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     arch_has_history as _arch_has_history,
-    arch_uses_eager_or_history as _arch_uses_eager_or_history,
-    batch_size_from_free_bytes as _batch_size_from_free_bytes,
     extract_flip_records as _extract_flip_records,
     parse_eval_gpus,
     resolve_single_gpu_device as _resolve_single_gpu_device,
@@ -80,7 +78,7 @@ from fitq.eval_text import (
     build_eval_parser,
     build_kl_mask_summary,
     check_calib_doc_overlap as _check_calib_doc_overlap,
-    compute_ext11_diagnostics,
+    compute_token_diagnostics,
     format_eval_report,
     resolve_eval_mask_modes,
     split_mixed_length_eval_tensors,
@@ -89,7 +87,6 @@ from fitq.eval_weights import (
     _apply_hx_layer,
     _collect_hx_embed_norm_overrides,
     _collect_hx_final_overrides,
-    _decode_packed_batch,
     _decode_packed_batch_tensors,
     _hx_host_tables_ctx,
     _input_rht,
@@ -151,7 +148,7 @@ _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
 
 
 def _is_bundled_default_eval(text_specs: list[str]) -> bool:
-    """Return True iff ``text_specs`` resolves to the bundled default v4 evaluation corpus."""
+    """Return True iff ``text_specs`` resolves to the bundled default evaluation corpus."""
     if len(text_specs) != 1:
         return False
     def_ev = default_eval_source()
@@ -982,7 +979,7 @@ def _run_eval_passes(
         if head_tname is None and arch.head_name in hx.tensors:
             head_tname = arch.head_name
         head_u: RHT | None = None
-        a8_block_size = _a8_block_size_for(getattr(hx, "snapshot", "1.0"), meta=getattr(hx, "meta", None)) if activation == "a8" else None
+        a8_block_size = _a8_block_size_for(getattr(hx, "snapshot", "2.0"), meta=getattr(hx, "meta", None)) if activation == "a8" else None
         if head_tname is not None:
             head_u = _input_rht(hx, head_tname, dev) if activation == "a8" else None
             if head_u is not None:
@@ -1366,7 +1363,7 @@ def _build_eval_report(
         ("calib_doc_overlap_domains", doc_overlap_domains if (doc_overlap_count > 0 and doc_overlap_domains) else None),
         ("by_domain", by_domain), ("domain_macro", domain_macro),
         ("by_sub_domain", by_sub_domain), ("by_position", by_position),
-        ("diagnostics", compute_ext11_diagnostics(scored, score_mask_np, by_domain=by_domain, by_sub_domain=by_sub_domain)),
+        ("diagnostics", compute_token_diagnostics(scored, score_mask_np, by_domain=by_domain, by_sub_domain=by_sub_domain)),
         ("per_row", per_row or None),
     ):
         if rv is not None:
@@ -1668,7 +1665,7 @@ def evaluate_checkpoint(
             dev_str = device
     dev = torch.device(dev_str)
 
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
@@ -1823,10 +1820,8 @@ def main(argv: list[str] | None = None) -> int:
                     logit_chunk=a.logit_chunk,
                     model_settings=a.model_settings,
                     quiet=bool(a._quiet or a.json),
-                    run_pass_fn=_run_eval_pass,
                     run_passes_fn=_run_eval_passes,
                     check_overlap_fn=_check_calib_overlap,
-                    free_cuda_fn=free_cuda_mem,
                 )
             return 0
         except (EvalError, FileNotFoundError, KeyError, ValueError) as e:

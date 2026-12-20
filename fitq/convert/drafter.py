@@ -160,22 +160,18 @@ def pairs(drafter, target) -> tuple[bool, str]:
 
 
 def _split_pass_cpu(pm, X: "torch.Tensor", start: "torch.Tensor", end: "torch.Tensor | None", keep: int) -> "torch.Tensor":
-    """Pure-torch CPU tail-biting beam pass for V=4 split-trellis codes (t4/t5/t6 and fq4/fq5/fq6)."""
+    """Pure-torch CPU tail-biting beam pass for FITQ 2.0 V=4 trellis codes (fq4/fq5/fq6)."""
     import torch
     from fitq.convert.enc.pmvit import M32, mul32
-    sp = pm.split if pm.split is not None else pm.fitq2
+    sp = pm.fitq2
     if sp is None:
-        raise RuntimeError(f"{pm.name}: CPU split-trellis encoder requires a V=4 split/fitq2 code")
+        raise RuntimeError(f"{pm.name}: CPU trellis encoder requires a V=4 FITQ 2.0 code")
     L, kS_c, f_bits, sc, delta = sp["L"], sp["kS_c"], sp["f_bits"], sp["sc"], sp["delta"]
     K0, K1 = sp["K0"], sp["K1"]
-    if pm.split is not None:
-        mode_id = 1 if bool(sp.get("is_q2", 0)) else 2
-        c_max = 31 if mode_id == 1 else 46
-    else:
-        mode_id = int(sp["mode_id"])
-        if mode_id not in (1, 2, 3):
-            raise RuntimeError(f"{pm.name}: CPU split-trellis encoder does not support mode_id={mode_id}")
-        c_max = int(sp["max_c"]) + 1
+    mode_id = int(sp["mode_id"])
+    if mode_id not in (1, 2, 3):
+        raise RuntimeError(f"{pm.name}: CPU trellis encoder does not support mode_id={mode_id}")
+    c_max = int(sp["max_c"]) + 1
     LG = L - kS_c
     maskL, maskG = pm.maskL, pm.maskG
     R = 1 << kS_c

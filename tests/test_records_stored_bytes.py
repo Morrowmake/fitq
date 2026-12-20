@@ -2,15 +2,16 @@
 
 The commit path used to pass an elements-only count (math.prod(shape)) as est_bytes, under-estimating
 bf16/fp32-resident payloads by their element size. These tests pin the byte semantics: an fp32 payload
-counts 4 bytes/element, plain8 counts its u8 bytes + fp16 row scales, nvfp4/mxfp8 count their data and
-scale bytes, packed counts its int64 states. Non-tensor fields (names, code dicts, floats) count 0.
+counts 4 bytes/element, plain8 counts its u8 bytes + row scales, exact/signs/table records count their
+tensor fields, packed counts its int64 states + row scales. Non-tensor fields (names, code dicts, floats) count 0.
 """
 import dataclasses
 
 import pytest
 import torch
 
-from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain8Tensor, stored_record_bytes
+from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector, stored_record_bytes
+from fitq.format.tables import TableRowsTensor
 
 
 @dataclasses.dataclass
@@ -41,16 +42,19 @@ def test_plain8_counts_u8_and_fp16_row_scale():
     assert stored_record_bytes(rec) == u8.numel() * 1 + s_row.numel() * 2
 
 
-def test_nvfp4_and_mxfp8_count_data_and_scale_bytes():
-    data = torch.zeros(6, 8, dtype=torch.uint8)      # nvfp4: two E2M1 per byte
-    scale = torch.zeros(6, 1, dtype=torch.uint8)
-    nv = NVFP4Tensor(name="x", layer=0, shape=(6, 16), data=data, scale=scale, tensor_scale=1.0)
-    assert stored_record_bytes(nv) == data.numel() + scale.numel()
+def test_exact_sign_and_table_rows_count_tensor_bytes():
+    ex = ExactTensor(name="norm", tensor=torch.zeros(16, dtype=torch.bfloat16))
+    assert stored_record_bytes(ex) == 16 * 2
 
-    mx_data = torch.zeros(6, 16, dtype=torch.uint8)  # mxfp8: one E4M3/E5M2 byte per element
-    mx_scale = torch.zeros(6, 1, dtype=torch.uint8)
-    mx = MXFP8Tensor(name="x", layer=0, shape=(6, 16), elem="e4m3", data=mx_data, scale=mx_scale)
-    assert stored_record_bytes(mx) == mx_data.numel() + mx_scale.numel()
+    sv = SignVector(key="L0.in.q", neg=torch.zeros(64, dtype=torch.bool), block=16)
+    assert stored_record_bytes(sv) == 64
+
+    tbl = TableRowsTensor(
+        name="embed", kind="int8row", shape=(8, 32),
+        scale=torch.ones(8, dtype=torch.float16),
+        data=torch.zeros((8, 32), dtype=torch.int8),
+    )
+    assert stored_record_bytes(tbl) == 8 * 2 + 8 * 32
 
 
 def test_packed_counts_int64_states_and_fp16_s_row():

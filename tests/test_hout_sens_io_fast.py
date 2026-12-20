@@ -161,7 +161,7 @@ def test_t14b_hout_single_forward_seg_bwd_bit_exact_and_controls(tmp_path, monke
     """T1.4b: Single-forward seg_bwd eliminates redundant no_grad forwards, stays 100% bit-exact (torch.equal)
     across dense & MoE and across grad_win = 1 / 2 / 4, sizes grad_win deterministically under tight VRAM,
     and fails RED on planted NaN."""
-    from fitq.convert.arch import Qwen35Arch
+    from fitq.convert.families import Qwen35Arch
 
     ids = torch.randint(0, 128, (3, 16), generator=torch.Generator().manual_seed(19))
     sha = hout.ids_sha256(ids)
@@ -246,7 +246,10 @@ def _build_mixed_records(seed: int = 31):
         sym = torch.randint(0, 1 << cc.kS, (N // 16, K // 16, ns), generator=g)
         return hx.states_from_symbols(sym, cc.kS, cc.L)
 
-    def _rand_s_row(n: int):
+    def _rand_s_row_f32(n: int):
+        return (0.01 + 0.02 * torch.rand(n, generator=g)).float()
+
+    def _rand_s_row_f16(n: int):
         return (0.01 + 0.02 * torch.rand(n, generator=g)).half()
 
     def _rand_neg(n: int):
@@ -256,14 +259,14 @@ def _build_mixed_records(seed: int = 31):
         cc = _cc(code)
         return PackedTensor(
             name=name, layer=layer, shape=(N, K), code=cc.describe(), states=_rand_states(cc, N, K),
-            s_row=_rand_s_row(N), sign_in=sign_in, rot_in=rot_in,
+            s_row=_rand_s_row_f32(N), sign_in=sign_in, rot_in=rot_in,
             out_neg=_rand_neg(N) if rot_out > 1 else None, rot_out=rot_out, role=role,
         )
 
     def _plain(name, layer, N, K, sign_in=None, rot_in=1, rot_out=1, role="head"):
         return Plain8Tensor(
             name=name, layer=layer, shape=(N, K), u8=torch.randint(0, 256, (N, K), generator=g, dtype=torch.uint8),
-            s_row=_rand_s_row(N), sign_in=sign_in, rot_in=rot_in,
+            s_row=_rand_s_row_f32(N), sign_in=sign_in, rot_in=rot_in,
             out_neg=_rand_neg(N) if rot_out > 1 else None, rot_out=rot_out, role=role,
         )
 
@@ -283,7 +286,7 @@ def _build_mixed_records(seed: int = 31):
         return torch.cat(out, 1)
 
     def _table(name, kind, R, d, code=None):
-        s = _rand_s_row(R)
+        s = _rand_s_row_f16(R)
         if kind == "int8row":
             return TableRowsTensor(name, kind, (R, d), s, torch.randint(1, 256, (R, d), generator=g, dtype=torch.uint8))
         return TableRowsTensor(name, kind, (R, d), s, _rand_rows(code, R, d), code=_cc(code).describe(), role="table")
@@ -297,32 +300,32 @@ def _build_mixed_records(seed: int = 31):
         SignVector("L1.in.mlp.experts.0.down", _rand_neg(I), 16),
         SignVector("L1.in.mlp.experts.1.down", _rand_neg(I), 32),
         SignVector("HEAD.in.lm_head", _rand_neg(D), 64),
-        _packed(P + "0.self_attn.q_proj.weight", 0, "t3", 48, D, "L0.in.self_attn.q_proj", 64, 16, "attn"),
-        _packed(P + "0.self_attn.k_proj.weight", 0, "t3", 32, D, "L0.in.self_attn.q_proj", 64, 32, "attn"),
-        _packed(P + "0.self_attn.v_proj.weight", 0, "t4", 32, D, "L0.in.self_attn.q_proj", 64, 1, "attn"),
-        _packed(P + "0.mlp.gate_proj.weight", 0, "t4", I, D, "L0.in.mlp.gate_proj", 32, 32),
-        _packed(P + "0.mlp.up_proj.weight", 0, "t3", I, D, "L0.in.mlp.gate_proj", 32, 16),
-        _packed(P + "0.mlp.down_proj.weight", 0, "t4", D, I, "L0.in.mlp.down_proj", 32, 64),
-        _packed(P + "0.linear_attn.in_proj_qkv.weight", 0, "t3", 32, D, None, 1, 1, "deltanet"),
-        _packed(P + "1.mlp.experts.0.gate_up", 1, "t3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 64, "expert"),
-        _packed(P + "1.mlp.experts.1.gate_up", 1, "t3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 32, "expert"),
-        _packed(P + "1.mlp.experts.0.down", 1, "t3", D, I, "L1.in.mlp.experts.0.down", 16, 64, "expert"),
-        _packed(P + "1.mlp.experts.1.down", 1, "t3", D, I, "L1.in.mlp.experts.1.down", 32, 16, "expert"),
+        _packed(P + "0.self_attn.q_proj.weight", 0, "fq3", 48, D, "L0.in.self_attn.q_proj", 64, 16, "attn"),
+        _packed(P + "0.self_attn.k_proj.weight", 0, "fq3", 32, D, "L0.in.self_attn.q_proj", 64, 32, "attn"),
+        _packed(P + "0.self_attn.v_proj.weight", 0, "fq4", 32, D, "L0.in.self_attn.q_proj", 64, 1, "attn"),
+        _packed(P + "0.mlp.gate_proj.weight", 0, "fq4", I, D, "L0.in.mlp.gate_proj", 32, 32),
+        _packed(P + "0.mlp.up_proj.weight", 0, "fq3", I, D, "L0.in.mlp.gate_proj", 32, 16),
+        _packed(P + "0.mlp.down_proj.weight", 0, "fq4", D, I, "L0.in.mlp.down_proj", 32, 64),
+        _packed(P + "0.linear_attn.in_proj_qkv.weight", 0, "fq3", 32, D, None, 1, 1, "deltanet"),
+        _packed(P + "1.mlp.experts.0.gate_up", 1, "fq3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 64, "expert"),
+        _packed(P + "1.mlp.experts.1.gate_up", 1, "fq3", 2 * I, D, "L1.in.mlp.experts.gate_up", 64, 32, "expert"),
+        _packed(P + "1.mlp.experts.0.down", 1, "fq3", D, I, "L1.in.mlp.experts.0.down", 16, 64, "expert"),
+        _packed(P + "1.mlp.experts.1.down", 1, "fq3", D, I, "L1.in.mlp.experts.1.down", 32, 16, "expert"),
         _plain("lm_head.weight", -1, 80, D, "HEAD.in.lm_head", 64, 1),
         _plain(P + "1.self_attn.o_proj.weight", 1, 32, D, None, 1, 16, "attn"),
         _table("model.language_model.embed_tokens.weight", "int8row", 40, 24),
         _table(P + "1.ple.ngram.shard_0.weight", "int8row", 24, 48),
-        _table(P + "1.ple.ngram.shard_1.weight", "packedrow", 8, 416, "t4"),
-        _table(P + "1.ple.ngram.shard_2.weight", "packedrow", 8, 160, "t4"),
-        _table(P + "1.ple.ngram.shard_3.weight", "packedrow", 4, 256, "t4"),
-        _table(P + "1.ple.ngram.shard_4.weight", "packedrow", 6, 512, "t4"),
+        _table(P + "1.ple.ngram.shard_1.weight", "packedrow", 8, 416, "fq4"),
+        _table(P + "1.ple.ngram.shard_2.weight", "packedrow", 8, 160, "fq4"),
+        _table(P + "1.ple.ngram.shard_3.weight", "packedrow", 4, 256, "fq4"),
+        _table(P + "1.ple.ngram.shard_4.weight", "packedrow", 6, 512, "fq4"),
         SignVector("MTP.in.mlp.experts.gate_up", _rand_neg(D), 64),
         SignVector("MTP.in.mlp.experts.0.down", _rand_neg(I), 32),
         SignVector("MTP.in.mlp.experts.1.down", _rand_neg(I), 32),
-        _packed("mtp.layers.0.mlp.experts.0.gate_up", -1, "t3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
-        _packed("mtp.layers.0.mlp.experts.1.gate_up", -1, "t3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
-        _packed("mtp.layers.0.mlp.experts.0.down", -1, "t3", D, I, "MTP.in.mlp.experts.0.down", 32, 64, "expert"),
-        _packed("mtp.layers.0.mlp.experts.1.down", -1, "t3", D, I, "MTP.in.mlp.experts.1.down", 32, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.0.gate_up", -1, "fq3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.1.gate_up", -1, "fq3", 2 * I, D, "MTP.in.mlp.experts.gate_up", 64, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.0.down", -1, "fq3", D, I, "MTP.in.mlp.experts.0.down", 32, 64, "expert"),
+        _packed("mtp.layers.0.mlp.experts.1.down", -1, "fq3", D, I, "MTP.in.mlp.experts.1.down", 32, 64, "expert"),
         _plain("mtp.fc.weight", -1, 32, D, None, 1, 1, "mtp"),
         ExactTensor(P + "0.input_layernorm.weight", torch.randn(D, generator=g).bfloat16(), "norm"),
         ExactTensor(P + "1.mlp.gate.weight", torch.randn(2, D, generator=g).bfloat16(), "router"),
@@ -330,9 +333,10 @@ def _build_mixed_records(seed: int = 31):
         ExactTensor("mtp.hash", torch.tensor([3, -5, 1 << 40]), "exact"),
         ExactTensor("flag", torch.tensor(True), "exact"),
     ]
+    c3 = _cc("fq3")
     meta = dict(
-        snapshot="1.0", names=hx.NAMES_01.as_dict(), code="t3", bits=3, keep=128, unit=0.02089974470436573,
-        centre=32347 / 256, end_rule="constrained", kernel="auto", seeds={"rotation": 7}, rotation={"rht": True},
+        snapshot="2.0-dev", names=hx.NAMES_01.as_dict(), code="fq3", bits=3, keep=int(c3.keep), unit=float(c3.unit),
+        centre=float(c3.centre), end_rule="constrained", kernel="auto", seeds={"rotation": 7}, rotation={"rht": True},
         recipe="test", text_id="none", converter_commit="test", model="synthetic", experts_per_token=1,
         num_experts=2, activation_route="a8", partial=None,
     )
@@ -377,15 +381,21 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         torch.save(r, p)
         u_sources.append(p)
 
-    ref_path = tmp_path / "ref.fitq"
+    def _ckpt_sha(d: Path) -> str:
+        h = hashlib.sha256()
+        for fn in ("fitq_manifest.json", "model.safetensors"):
+            h.update((d / fn).read_bytes())
+        return h.hexdigest()
+
+    ref_path = tmp_path / "ref_ckpt"
+    ref_path.mkdir()
     w_ref = hx.DirectWriter(ref_path)
     with hx.WritePool(w_ref, u_sources, procs=2, threads=1) as pool:
         pool.plan(lambda _names: main_recs)
         w_ref.begin(dict(meta))
         pool.put(lambda _names: main_recs)
     info_ref = w_ref.finish()
-    ref_bytes = ref_path.read_bytes()
-    ref_sha = hashlib.sha256(ref_bytes).hexdigest()
+    ref_sha = _ckpt_sha(ref_path)
 
     # 2) Prepacked sources (with plan sidecars!) + pack_packed_matrix_u32 round-trip check
     pre_dir = tmp_path / "prepacked"
@@ -401,6 +411,7 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
                 pr = hx.pack_packed_matrix_u32(
                     r.name, r.layer, r.shape, r.code, u32_words, r.s_row,
                     r.sign_in, r.rot_in, r.out_neg, r.rot_out, role=r.role, stats=r.stats,
+                    tile_order=hx.TILE_ORDER_V2,
                 )
                 assert pr.name == name_e and pr.tensor_sha256 == pr.sha256
                 conv_rs.append(pr)
@@ -430,16 +441,17 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         raise AssertionError("CPU bit-packing MUST NOT run on PrepackedRecord!")
 
     from fitq.format import header as hx_header, writer as hx_writer
-    p1_path = tmp_path / "pre_pool1.fitq"
+    p1_path = tmp_path / "pre_pool1_ckpt"
+    p1_path.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(hx, "load_source", _track_load)
         mp.setattr(hx_writer, "load_source", _track_load)
         mp.setattr(hx, "check_and_pack_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_streams", _forbid_pack)
         mp.setattr(hx, "check_and_pack_split_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_split_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_split_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_split_streams", _forbid_pack)
         w1 = hx.DirectWriter(p1_path)
         with hx.WritePool(w1, p_sources, procs=1, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
@@ -449,12 +461,13 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
             pool.put(lambda _names: pre_main)
             assert load_calls[0] == len(p_sources), f"put() should load each source once, got {load_calls[0]}"
         info1 = w1.finish()
-    assert hashlib.sha256(p1_path.read_bytes()).hexdigest() == ref_sha
+    assert _ckpt_sha(p1_path) == ref_sha
     assert info1["signature"] == info_ref["signature"]
 
     # 4) WritePool with procs=2 (spawned workers), verify_prepacked=True AND verify_prepacked=False, and Writer spool!
     for procs, vpre in ((2, True), (2, False)):
-        pp = tmp_path / f"pre_pool{procs}_v{int(vpre)}.fitq"
+        pp = tmp_path / f"pre_pool{procs}_v{int(vpre)}_ckpt"
+        pp.mkdir()
         wp = hx.DirectWriter(pp, verify_prepacked=vpre)
         with hx.WritePool(wp, p_sources, procs=procs, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
@@ -462,7 +475,7 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
             wp.begin(dict(meta))
             pool.put(lambda _names: pre_main)
         wp.finish()
-        assert hashlib.sha256(pp.read_bytes()).hexdigest() == ref_sha
+        assert _ckpt_sha(pp) == ref_sha
 
     # Also prove PrepackedRecord without sidecar still works with zero bit-packing and byte-identical output!
     noside_dir = tmp_path / "pre_noside"
@@ -477,27 +490,29 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
         p = noside_dir / f"table_{idx}.pt"
         hx.save_prepacked_source(p, r, write_sidecar=False)
         ns_sources.append(p)
-    ns_path = tmp_path / "pre_noside.fitq"
+    ns_path = tmp_path / "pre_noside_ckpt"
+    ns_path.mkdir()
     with monkeypatch.context() as mp:
         mp.setattr(hx, "check_and_pack_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_streams", _forbid_pack)
         mp.setattr(hx, "check_and_pack_split_rings", _forbid_pack)
         mp.setattr(hx_header, "check_and_pack_split_rings", _forbid_pack)
-        mp.setattr(hx_writer, "check_and_pack_split_rings", _forbid_pack)
+        mp.setattr(hx_writer, "check_and_pack_split_streams", _forbid_pack)
         wns = hx.DirectWriter(ns_path)
         with hx.WritePool(wns, ns_sources, procs=1, threads=1) as pool:
             pool.plan(lambda _names: pre_main)
             wns.begin(dict(meta))
             pool.put(lambda _names: pre_main)
         wns.finish()
-    assert hashlib.sha256(ns_path.read_bytes()).hexdigest() == ref_sha
+    assert _ckpt_sha(ns_path) == ref_sha
 
     # Writer (spool) equivalence on PrepackedRecords
-    sp_path = tmp_path / "pre_spool.fitq"
+    sp_path = tmp_path / "pre_spool_ckpt"
+    sp_path.mkdir()
     all_pre = [hx.pack_record(r) for r in recs]
     hx.write(sp_path, all_pre, dict(meta), spool_dir=tmp_path)
-    assert hashlib.sha256(sp_path.read_bytes()).hexdigest() == ref_sha
+    assert _ckpt_sha(sp_path) == ref_sha
 
     # 5) Planted-fault RED controls
     # (a) Flip 1 byte in a PrepackedRecord payload between plan() and put() -> MUST fail with planned sha256!
@@ -505,7 +520,9 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
     import shutil
     shutil.copytree(pre_dir, bad_dir)
     bad_sources = [bad_dir / p.name for p in p_sources]
-    wb = hx.DirectWriter(tmp_path / "bad_flip.fitq")
+    bad_out = tmp_path / "bad_flip_ckpt"
+    bad_out.mkdir()
+    wb = hx.DirectWriter(bad_out)
     with pytest.raises(hx.HxFormatError, match="planned sha256"):
         try:
             with hx.WritePool(wb, bad_sources, procs=1, threads=1) as pool:
@@ -520,7 +537,7 @@ def test_t13a_prepacked_writepool_byte_exact_zero_double_pack_and_controls(tmp_p
                 pool.put(lambda _names: pre_main)
         finally:
             wb.abort()
-    assert not (tmp_path / "bad_flip.fitq").exists()
+    assert not (bad_out / "fitq_manifest.json").exists()
 
     # (b) Corrupt sidecar format -> HxFormatError
     bad_sc = tmp_path / "bad_sc"

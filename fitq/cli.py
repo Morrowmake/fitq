@@ -14,7 +14,7 @@ Utilities:
     fitq probe [--json]                Inspect local GPUs, RAM, disk, and fast kernels
     fitq self-calib [args...]          Generate calibration text from an OpenAI-compatible API
     fitq eval-compare A B [args...]    Paired statistical comparison of two fitq eval JSON reports
-    fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ
+    fitq drafter SRC TARGET OUT        Convert a speculative drafter to FITQ 2.0
 """
 from __future__ import annotations
 

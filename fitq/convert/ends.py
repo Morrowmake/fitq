@@ -21,8 +21,8 @@ from __future__ import annotations
 import torch
 
 from fitq.convert.capture import _mm32
-from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
-from fitq.format.records import ExactTensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector
+from fitq.convert.quantizers import Plain8Quantizer
+from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
 from fitq.convert.rounding import ldlq, precompute_ldlq
 from fitq.format.tables import int8_rows
 from fitq.convert.twosided import Item, _Capture, round_items
@@ -136,11 +136,11 @@ def _round_head_chunk(
     fp32_s = bool(getattr(ctx, "fp32_scales", False))
     use_srow_refit = bool(fp32_s and int(n_tok) >= 2048)
     s_dt = torch.float32 if fp32_s else torch.float16
-    if head_choice is None or head_choice == "plain6":
-        q = Plain8Quantizer("lm_head", fp32_scales=fp32_s) if head_choice is None else Plain6Quantizer("lm_head")
+    if head_choice is None:
+        q = Plain8Quantizer("lm_head", fp32_scales=fp32_s)
         cap = _Capture(q, Wr.shape[0], Din)
         Q = ldlq(Wr, Hq, q, damp=ctx.damp, lazy=ctx.lazy, what="lm_head", precomputed=head_chol, inplace=True)
-        got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(s_dt if head_choice is None else torch.float16).cpu())
+        got = dict(codes=cap.u8.cpu(), s=q.s.view(-1).to(s_dt).cpu())
     elif head_chol is not None:
         q = head_choice.quantizer("lm_head", fp32_scales=fp32_s, srow_refit=use_srow_refit)
         cap = _Capture(q, Wr.shape[0], Din)
@@ -353,7 +353,7 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
             parts.append(got)
     codes, s_row = torch.cat([p["codes"] for p in parts]), torch.cat([p["s"] for p in parts])
     err_num, err_den = sum(p["err_num"] for p in parts), sum(p["err_den"] for p in parts)
-    kind = "plain8" if head_choice is None else "plain6" if head_choice == "plain6" else "packed"
+    kind = "plain8" if head_choice is None else "packed"
     st = dict(role="head", shape=[V, Din], proxy=err_num / max(err_den, 1e-30), head_chunk=a.head_chunk,
               tied=arch.tied, source=arch.head_name, kind=kind)
     stats["lm_head"] = st
@@ -362,11 +362,9 @@ def convert_ends(arch, stream, parity: int, ctx, a, log, head_choice=None, store
                   out_neg=None, rot_out=1, role="head", stats=st)
     if head_choice is None:
         records.append(Plain8Tensor(u8=codes, **common))
-    elif head_choice == "plain6":
-        records.append(Plain6Tensor(u6=codes, **common))
     else:
         records.append(PackedTensor(code=head_choice.describe(), states=codes, **common))
-    what = {"plain8": "plain 8-bit", "plain6": "plain 6-bit"}.get(kind) or head_choice.name + " (packed)"
+    what = "plain 8-bit" if kind == "plain8" else head_choice.name + " (packed)"
     log(f"  output layer: {what}, LDLQ on the head Hessian, proxy {st['proxy']:.4g}")
     if emb_rec is None:   # the default: int8 rows
         emb_rec, _ = int8_rows(arch.st.embedding_name, arch.ck.get(arch.st.embedding_name))

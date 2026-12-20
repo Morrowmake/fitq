@@ -75,44 +75,37 @@ def test_inspect_model_fp32_vs_fp16_scale_accounting_and_nearest_bits(tmp_path: 
     mdir = _make_stub_hf_model(tmp_path, vocab=vocab, hidden=hidden, inter=inter, n_layers=n_layers, tied=False)
 
     info_def = inspect_model(mdir)
-    info_10 = inspect_model(mdir, fmt="1.0")
     info_20 = inspect_model(mdir, fmt="2.0-dev")
 
     # Default and explicit fmt="2.0-dev" are identical
     assert info_def["units"] == info_20["units"]
     assert info_def["lm_head_bytes_plain8"] == info_20["lm_head_bytes_plain8"]
 
-    # Every trunk AllocUnit uses 2 B/row in 1.0 and 4 B/row in 2.0-dev
-    assert len(info_10["units"]) == len(info_20["units"]) and len(info_20["units"]) > 0
+    # Every trunk AllocUnit uses 4 B/row FP32 scales in FITQ 2.0
+    assert len(info_20["units"]) > 0
     total_trunk_rows = 0
-    for u1, u2 in zip(info_10["units"], info_20["units"]):
-        assert u1.uid == u2.uid
-        assert u1.out_rows == u2.out_rows
-        assert u1.scale_bytes_per_row == 2
+    for u2 in info_20["units"]:
         assert u2.scale_bytes_per_row == 4
-        assert u1.scale_bytes == u1.out_rows * 2
         assert u2.scale_bytes == u2.out_rows * 4
-        assert u2.storage_bytes("fq4") - u1.storage_bytes("4") == float(u1.out_rows * 2)
-        total_trunk_rows += u1.out_rows
+        total_trunk_rows += u2.out_rows
 
-    # lm_head linear plain8 uses 4 B/row in 2.0-dev vs 2 B/row in 1.0
-    assert info_10["lm_head_unit"].scale_bytes_per_row == 2
+    # lm_head linear plain8 uses 4 B/row FP32 scales in FITQ 2.0
     assert info_20["lm_head_unit"].scale_bytes_per_row == 4
-    assert info_20["lm_head_unit"].scale_bytes - info_10["lm_head_unit"].scale_bytes == vocab * 2
-    assert info_20["lm_head_bytes_plain8"] - info_10["lm_head_bytes_plain8"] == float(vocab * 2)
+    assert info_20["lm_head_unit"].scale_bytes == vocab * 4
+    assert info_20["lm_head_bytes_plain8"] > float(vocab * 4)
 
-    # Table embeddings remain FP16 (int8row = 2 B/row) in both 1.0 and 2.0-dev
-    assert info_20["embed_bytes_by_mode"]["int8row"] == info_10["embed_bytes_by_mode"]["int8row"]
+    # Table embeddings remain FP16 (int8row = 2 B/row)
+    assert info_20["embed_bytes_by_mode"]["int8row"] > 0
     assert total_trunk_rows > 0
 
-    # AllocUnit default scale_bytes_per_row remains 2 for direct callers
+    # AllocUnit default scale_bytes_per_row is 4 (FP32) in FITQ 2.0
     u_direct = AllocUnit("u", 0, "mlp", ("k",), numel=256 * 256, out_rows=256, importance=1.0)
-    assert u_direct.scale_bytes_per_row == 2
-    assert u_direct.scale_bytes == 512
+    assert u_direct.scale_bytes_per_row == 4
+    assert u_direct.scale_bytes == 1024
 
-    # nearest_valid_bits: 1.0 uses VALID_BITS (2..6), 2.0-dev uses VALID_BITS_20 (0.5..6)
-    assert nearest_valid_bits(1.2) == 2
-    assert nearest_valid_bits(4.5) == 4
+    # nearest_valid_bits uses VALID_BITS_20 (0.5..6) in FITQ 2.0
+    assert nearest_valid_bits(1.2) == 1.25
+    assert nearest_valid_bits(4.5) == 4.5
     assert nearest_valid_bits(0.5, fmt="2.0-dev") == 0.5
     assert nearest_valid_bits(1.2, fmt="2.0-dev") == 1.25
     assert nearest_valid_bits(4.5, fmt="2.0-dev") == 4.5
@@ -285,7 +278,6 @@ def _make_tiny_drafter_ckpt(root: Path) -> Path:
 
 def test_drafter_20_dev_plain8_packed_verify_and_cross_snapshot_refusal(tmp_path: Path):
     target_20 = _make_tiny_target_fitq(tmp_path / "target20", fmt="2.0-dev")
-    target_10 = _make_tiny_target_fitq(tmp_path / "target10.fitq", fmt="1.0")
     ddir = _make_tiny_drafter_ckpt(tmp_path)
 
     # 1. FITQ 2.0-dev plain8 drafter (safetensors folder + FP32 scales + verify PASS + pairs PASS)
@@ -356,11 +348,9 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
     )
     assert automap.WIDTH_ORDER_20 == expected_order
     assert probe_math.width_order_for("2.0-dev") == expected_order
-    assert probe_math.width_order_for("1.0") == rules.WIDTH_ORDER
 
     mse_20 = probe_math.width_mse_map("2.0-dev")
     assert mse_20 == automap.WIDTH_MSE_20
-    assert probe_math.width_mse_map("1.0") == rules.WIDTH_MSE
 
     # Strictly monotonic MSE pricing from fq0p5 down to plain8 ("8")
     vals = [mse_20[w] for w in expected_order]
@@ -371,14 +361,14 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
     assert mse_20["fq2"] < ref10["t2"]
     assert doc["codes"]["2"]["vs_fitq10_gauss"] < 1.0
     assert mse_20["fq2p5"] < ref10["t2p5"]
-    assert mse_20["fq3"] < ref10["t3"] and mse_20["fq3"] < rules.WIDTH_MSE["3"]
-    assert mse_20["fq6"] < ref10["t6"] and mse_20["fq6"] < rules.WIDTH_MSE["t6"]
-    assert rules.preset_role_ratio("6", "head", preset="codes_fitq20.json") < rules.preset_role_ratio("6", "head")
+    assert mse_20["fq3"] < ref10["t3"]
+    assert mse_20["fq6"] < ref10["t6"]
+    assert rules.preset_role_ratio("6", "head", preset="codes_fitq20.json") == pytest.approx(
+        rules.preset_role_ratio("6", "head")
+    )
 
-    # Role-specific expert MSE curves for 1.0 stay unchanged while 2.0-dev covers all 15 fq* codes monotonically
-    role_10 = automap._load_expert_role_mses("1.0")
+    # Role-specific expert MSE curves for FITQ 2.0 cover all 15 fq* codes monotonically
     role_20 = automap._load_expert_role_mses("2.0-dev")
-    assert set(role_10["down"].keys()) == set(automap._PEREXPERT_CAND_WIDTHS)
     assert set(role_20["down"].keys()) == set(automap._PEREXPERT_CAND_WIDTHS_20)
     for kind in ("gate_up", "down"):
         rvals = [role_20[kind][w] for w in automap._PEREXPERT_CAND_WIDTHS_20]
@@ -387,61 +377,6 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
     # Planted-fault RED: unknown format rejected by width_mse_map
     with pytest.raises(ValueError, match="unsupported FITQ format"):
         probe_math.width_mse_map("9.9")
-
-
-def test_auto_sensitivity_format_20_dev_cli_probes_and_assembly(tmp_path: Path):
-    from fitq.budget import probe_math, rules
-
-    # 1. Probe selection: 2.0-dev selects fq* specs
-    assert probe_math._probe_spec_for_unit("mlp", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq2_eq"
-    assert probe_math._probe_spec_for_unit("mlp", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq4_eq"
-    assert probe_math._probe_spec_for_unit("attn", "lo", "fq2_fq4", fmt="2.0-dev")[0] == "fq3_eq"
-    assert probe_math._probe_spec_for_unit("attn", "hi", "fq2_fq4", fmt="2.0-dev")[0] == "fq5_eq"
-    assert probe_math._probe_spec_for_unit("mlp", "lo", "t2p5_t5", fmt="2.0-dev")[0] == "fq2p5_eq"
-    assert probe_math._probe_spec_for_unit("attn", "hi", "t2p5_t5", fmt="2.0-dev")[0] == "fq5_eq"
-
-    # 2. 2-point curve & document assembly for 2.0-dev
-    c20, _ = probe_math._curve_from_2pt(0.08, 0.070, 0.01, 0.0045, fmt="2.0-dev")
-    assert tuple(c20.keys()) == automap.WIDTH_ORDER_20
-    assert c20["fq0p5"] > c20["fq2"] > c20["fq4"] > c20["fq6"] > c20["8"] > 0.0
-
-    mdir = _make_stub_hf_model(tmp_path)
-    info = inspect_model(mdir, fmt="2.0-dev")
-    units_meta = [{"uid": u.uid, "layer": int(u.layer), "role": str(u.role)} for u in info["units"]]
-    probes_stub = {
-        "lo": {
-            "unit_iso_sq_by_domain": {"code": {u["uid"]: [0.1, 0.07] for u in units_meta}},
-            "layer_iso_sq_by_domain": {"code": {0: 0.4, 1: 0.4}},
-            "layer_map_kl_by_domain": {"code": {0: 0.08, 1: 0.08}},
-            "sublayer_map_kl_by_domain": {"code": {g: {0: 0.04, 1: 0.04} for g in probe_math.ROLE_GROUPS_2PT}},
-            "direct_unit_kl_by_domain": {"code": {}},
-        },
-        "hi": {
-            "unit_iso_sq_by_domain": {"code": {u["uid"]: [0.01, 0.0045] for u in units_meta}},
-            "layer_iso_sq_by_domain": {"code": {0: 0.04, 1: 0.04}},
-            "layer_map_kl_by_domain": {"code": {0: 0.01, 1: 0.01}},
-            "sublayer_map_kl_by_domain": {"code": {g: {0: 0.005, 1: 0.005} for g in probe_math.ROLE_GROUPS_2PT}},
-            "direct_unit_kl_by_domain": {"code": {}},
-        },
-    }
-    doc_20 = probe_math._assemble_sensitivity_doc_2pt(
-        model_path=str(mdir), rows=4, seq_len=32, seed=0, n_layers=2, domains=["code"],
-        units_meta=units_meta, probes=probes_stub, probe_pair="fq2_fq4", layer_regimes=None,
-        head_curve_by_domain={"code": {"fq6": 0.002, "8": 0.0005}},
-        route_counts=None, expert_errors=None, fitq_fmt="2.0-dev", starts=2,
-    )
-    assert doc_20["format"] == "fitq-sensitivity/1"
-    assert doc_20["fitq_format"] == "2.0-dev"
-    assert doc_20["starts"] == 2
-    assert set(doc_20["units"][units_meta[0]["uid"]].keys()) == set(automap.WIDTH_ORDER_20)
-    assert set(doc_20["units"]["head"].keys()) == {"fq6", "8"}
-
-    # Sensitivity JSON feeds cleanly into automap.generate(..., alloc="sensitivity", fmt="2.0-dev")
-    sdir = tmp_path / "sens_20"
-    probe_math._write_sensitivity_json(sdir, doc_20)
-    gen_20 = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
-    assert gen_20["summary"]["fitq_format"] == "2.0-dev"
-    assert gen_20["summary"]["sensitivity_matched_units"] >= len(units_meta)
 
 
 def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Path):

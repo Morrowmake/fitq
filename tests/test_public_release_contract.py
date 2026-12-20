@@ -16,31 +16,39 @@ def test_public_scope_excludes_bench_preflight_and_pmprune():
     from fitq.convert.runtime.build import ARCH_KERNELS, KERNELS
 
     pkg_root = Path(fitq.__file__).resolve().parent
+    repo_root = pkg_root.parent
     assert (pkg_root / "heal" / "engine.py").is_file()
     assert not (pkg_root / "bench").exists()
     assert not (pkg_root / "convert" / "preflight").exists()
     assert not (pkg_root / "convert" / "enc" / "pmprune32.cu").exists()
+    # FITQ 1.0 kernels and t2..t6 spec modules are permanently removed in FITQ 2.0
+    for old_cu in ("pm_viterbi.cu", "pmfast32.cu", "pmsplit.cu", "pmsplit_q2_fused.cu", "pmsplit_sm12x.cu", "syav_fused.cu"):
+        assert not (pkg_root / "convert" / "enc" / old_cu).exists(), f"stale 1.0 kernel {old_cu}"
+    for old_code in ("t2", "t2p5", "t3", "t3p5", "t4", "t5", "t6"):
+        assert not (pkg_root / "format" / "specs" / old_code).exists(), f"stale 1.0 spec {old_code}"
+    assert (repo_root / "FORMAT.md").is_file()
+    assert (repo_root / "check_spec_20.py").is_file()
+    assert not (repo_root / "check_spec.py").exists()
     assert set(KERNELS.keys()) == {
-        "hx_pmvit",
-        "hx_pmfast32",
-        "hx_pmsplit",
-        "hx_pmsplit_q2_fused",
-        "hx_syav_fused",
+        "fitq2_enc",
+        "fitq2_v16_fused",
+        "fitq2_v8_fused",
+        "fitq2_v4_fused",
     }
-    assert "hx_pmsplit_sm12x" in ARCH_KERNELS
+    assert ARCH_KERNELS == {}
 
 
 def test_cli_help_and_version():
     r_help = subprocess.run([sys.executable, "-m", "fitq", "--help"], capture_output=True, text=True)
     assert r_help.returncode == 0
     assert "fitq plan" in r_help.stdout
-    assert "fitq quantize" in r_help.stdout
+    assert "fitq convert" in r_help.stdout
     assert "fitq verify" in r_help.stdout
     assert "fitq heal" in r_help.stdout
 
     r_ver = subprocess.run([sys.executable, "-m", "fitq", "--version"], capture_output=True, text=True)
     assert r_ver.returncode == 0
-    assert "fitq 1.0.5" in r_ver.stdout
+    assert "fitq 2.0.0" in r_ver.stdout
 
 
 @pytest.mark.parametrize(
@@ -99,7 +107,7 @@ def test_generic_hf_model_detection_and_roles(model_type: str, extra_cfg: dict, 
 
 
 def test_quantize_dry_run_default_text_when_omitted(tmp_path: Path):
-    """`fitq quantize --model M --bpw 4.0 --out O --dry-run` works with --text omitted (uses default HF dataset)."""
+    """`fitq convert --model M --bpw 4.0 --out O --dry-run` works with --calib omitted (uses default HF dataset)."""
     import numpy as np
     from safetensors.numpy import save_file
 
@@ -161,12 +169,12 @@ def test_quantize_dry_run_default_text_when_omitted(tmp_path: Path):
     assert ingest_stage["config"]["specs"] == [want_spec]
     if is_bundled:
         assert ingest_stage["config"]["domain_weights"] == ti.DEFAULT_CALIB_DOMAIN_WEIGHTS
-        # Explicitly passing the bundled v4 file also keeps the locked 7-domain weights
+        # Explicitly passing the bundled calibration file also keeps the locked 7-domain weights
         r_exp = subprocess.run(
             [
-                sys.executable, "-m", "fitq", "quantize",
+                sys.executable, "-m", "fitq", "convert",
                 "--model", str(m), "--bpw", "4.0", "--out", str(out),
-                "--text", want_spec, "--dry-run",
+                "--calib", want_spec, "--dry-run",
             ],
             capture_output=True,
             text=True,

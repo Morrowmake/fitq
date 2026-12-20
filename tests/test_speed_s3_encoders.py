@@ -61,9 +61,11 @@ def test_s3_source_invariants():
     #    and NT=256 / 4 CTAs/SM + streaming bt stores (V16) with HIP/ROCm guards preserved.
     assert "__vabsdiffu4" in v4, "v4: missing native VABSDIFF4.U8 bimodal screen for fq3"
     assert "__stcs" in v16, "v16: missing streaming L2-evict-first bt_tile stores"
-    assert "constexpr int NT = 256;" in v16, "v16: expected NT=256 (4 CTAs/SM)"
-    assert "fitq2_v16_fused_kernel<2048, false, 4>" in v16, "v16: expected 4 CTAs/SM launch bounds for LIN"
-    assert "fitq2_v16_fused_kernel<512, true, 4>" in v16, "v16: expected 4 CTAs/SM launch bounds for TERN"
+    assert "template <int KM, bool IS_TERN, int NT = 256>" in v16, "v16: expected multi-tier NT=256/512 template"
+    assert "fitq2_v16_fused_kernel<2048, false, 256, 4>" in v16, "v16: expected 4 CTAs/SM (NT=256) launch bounds for LIN"
+    assert "fitq2_v16_fused_kernel<512, true, 256, 4>" in v16, "v16: expected 4 CTAs/SM (NT=256) launch bounds for TERN"
+    assert "fitq2_v16_fused_kernel<2048, false, 512, 2>" in v16, "v16: expected 2 CTAs/SM (NT=512) launch bounds for LIN"
+    assert "fitq2_v16_fused_kernel<512, true, 512, 2>" in v16, "v16: expected 2 CTAs/SM (NT=512) launch bounds for TERN"
     assert "__CUDA_ARCH__ >= 1000" in v4, (
         "v4: must guard named barrier.sync 2 away from Blackwell (sm_100+/sm_120) to keep EIATTR_NUM_BARRIERS=1"
     )

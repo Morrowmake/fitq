@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Block-scaled float sources (NVFP4, MXFP8, MXFP4, FP8) and pass-through records (kinds nvfp4 / mxfp8, SPEC §5.10,
-§5.11: a part shipped compressed can stay as released).
+"""Block-scaled float source checkpoint readers (NVFP4, MXFP8, MXFP4, FP8).
 
 Element and scale formats (exact decodes to fp32; numpy lookup tables, no float8 support of the platform needed):
   E2M1   (NVFP4 element, 4 bits s.ee.m)  0, 0.5, 1, 1.5, 2, 3, 4, 6 and their negatives (nibble 8 = -0.0)
@@ -307,8 +306,8 @@ def values(kind: str, data: np.ndarray, scale: np.ndarray, ts=None, elem=None, b
     raise BlockFPError(f"unknown blockfp source format {kind!r}")
 
 
-register_source_format("nvfp4", decoder=lambda d, s, ts=None, **_: nvfp4_values(d, s, ts), passthrough=True, elem_bits=4.5)
-register_source_format("mxfp8", decoder=lambda d, s, elem="E4M3", **_: mxfp8_values(d, s, elem), passthrough=True, elem_bits=8.25)
+register_source_format("nvfp4", decoder=lambda d, s, ts=None, **_: nvfp4_values(d, s, ts), passthrough=False, elem_bits=4.5)
+register_source_format("mxfp8", decoder=lambda d, s, elem="E4M3", **_: mxfp8_values(d, s, elem), passthrough=False, elem_bits=8.25)
 register_source_format("mxfp4", decoder=lambda d, s, **_: mxfp4_values(d, s), passthrough=False, elem_bits=4.25)
 register_source_format("fp8_f32", decoder=lambda d, s, elem="E4M3", block_size=None, **_: fp8_f32_values(d, s, elem, block_size=block_size), passthrough=False, elem_bits=8.0)
 register_source_format("fp8_e8m0_2d", decoder=lambda d, s, elem="E4M3", block_size=None, **_: fp8_e8m0_2d_values(d, s, elem, block_size=block_size), passthrough=False, elem_bits=8.0)
@@ -550,27 +549,6 @@ class BlockSource:
         for e in range(self.experts):
             out[e] = self.values(e)
         return out
-
-    def record(self, name: str, layer: int, role: str, e: int | None = None, rows=None, stats=None):
-        """the pass-through record (records.NVFP4Tensor / MXFP8Tensor) of expert e's rows `rows` (the shipped bytes,
-        rows re-ordered only), its bytes checked (SPEC §5.10 / §5.11 refusals)"""
-        if self.kind not in KINDS:
-            raise BlockFPError(
-                f"{self.name}: source format {self.kind!r} cannot be stored passthrough as NVFP4/MXFP8; "
-                f"quantize it with a FITQ width instead"
-            )
-        import torch
-        from fitq.format.records import MXFP8Tensor, NVFP4Tensor
-        d, s, ts = self.raw_bytes(e, rows)
-        N = d.shape[0]
-        K = d.shape[1] * (2 if self.kind == "nvfp4" else 1)
-        check_shape(self.kind, N, K, name)
-        check_bytes(self.kind, d, s, ts, self.elem, name)
-        common = dict(name=name, layer=layer, shape=(N, K), data=torch.from_numpy(d), scale=torch.from_numpy(s),
-                      role=role, stats=dict(stats or {}))
-        if self.kind == "nvfp4":
-            return NVFP4Tensor(tensor_scale=ts, **common)
-        return MXFP8Tensor(elem=self.elem, **common)
 
 
 GATE_UP_ROWS = ("stacked", "interleaved")   # settings architecture.experts.gate_up_rows

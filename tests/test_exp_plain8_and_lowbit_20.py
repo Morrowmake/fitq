@@ -234,7 +234,6 @@ def test_mixed_fq6_plain8_experts_gpu_convert_verify_eval(tmp_path: Path):
         "--work", str(work_dir),
         "--device", "cuda",
         "--calib-bs", "2",
-        "--quality-rows", "0",
         "--write-procs", "1",
         "--threads", "2",
         "--protect", "off",
@@ -245,19 +244,19 @@ def test_mixed_fq6_plain8_experts_gpu_convert_verify_eval(tmp_path: Path):
     finally:
         fitq_codes.set_snapshot(prev_snap)
 
-    ckpt_path = out_dir / "model.fitq"
-    assert ckpt_path.is_file()
+    manifest_path = out_dir / "fitq_manifest.json"
+    assert manifest_path.is_file()
 
     # Verify container records have real mix of plain8 + packed fq6/fq4/fq2 with FP32 scales
-    with HxFile(ckpt_path) as hx:
+    with HxFile(out_dir) as hx:
         seen_kinds: set[str] = set()
         seen_codes: set[str] = set()
         for e, w in enumerate(exp_pattern):
             tn_gu = f"model.language_model.layers.0.mlp.experts.{e}.gate_up"
             ent = hx.entry(tn_gu)
             seen_kinds.add(ent["kind"])
-            assert ent["parts"]["s_row"][1] == 4 * int(ent["shape"][0]), f"{tn_gu}: expected 4B/row fp32 s_row, got {ent['parts']['s_row']}"
             assert hx._s_row(tn_gu).dtype == torch.float32, f"{tn_gu}: expected fp32 s_row tensor"
+            assert hx._s_row(tn_gu).numel() * hx._s_row(tn_gu).element_size() == 4 * int(ent["shape"][0])
             if w == "8":
                 assert ent["kind"] == "plain8"
             else:
@@ -283,7 +282,6 @@ def test_mixed_fq6_plain8_experts_gpu_convert_verify_eval(tmp_path: Path):
         device="cuda",
         activation="a8",
         batch_size=2,
-        teacher_noise=False,
         quiet=True,
     )
     kl_a8 = float(ev["metrics"]["kl_mean"])

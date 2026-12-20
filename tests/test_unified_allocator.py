@@ -402,7 +402,7 @@ def test_universal_tiny_exact_protection_when_settings_protect_is_none():
     from fitq.convert import driver, protect, settings
     from fitq.format.codes import CodeChoice
 
-    c3 = CodeChoice("t3")
+    c3 = CodeChoice("fq3")
     no_protect_files = (
         "glm5_next.json", "nanbeige43_33b.json", "llama.json",
         "olmoe.json", "phi3.json", "muse_glimmer.json", "kolibri1.json",
@@ -642,7 +642,8 @@ def test_unified_rules_single_source_of_truth():
     """automap and probe_math import canonical definitions from fitq.budget.rules."""
     from fitq.budget import automap, probe_math, rules
 
-    assert automap.OPTION2_LADDER is rules.OPTION2_LADDER
+    assert automap.FITQ20_LADDER is rules.FITQ20_LADDER
+    assert automap.WIDTH_ORDER is rules.WIDTH_ORDER
     assert automap.WIDTH_BITS is rules.WIDTH_BITS
     assert probe_math.WIDTH_ORDER is rules.WIDTH_ORDER
     assert rules.PROTECT_DEFAULTS["tensor_frac"] == 1e-4

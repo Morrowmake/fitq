@@ -276,7 +276,8 @@ def test_capshard_cross_slice_early_stop_exact_serial_parity_and_red_control(tmp
     ]
     mr = capshard.merge_routing(parts, E, stop_at)
     assert mr.keep == [1, 0, 0]
-    assert torch.equal(mr.counts, b0 + b1 + b2 + p0_call)
+    n_base = b0 + b1 + b2
+    assert torch.equal(mr.counts, n_base + p0_call * (n_base < stop_at).long())
 
     # Planted-fault RED control: if slice 0 stopped prematurely (min=9 < 10), merge_routing MUST fail loudly!
     bad_parts = [

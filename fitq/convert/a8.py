@@ -26,7 +26,7 @@ _A8_MEMO = threading.local()
 
 
 def a8_block_size_for(fmt: str | None, meta: dict[str, Any] | None = None) -> int | None:
-    """Return A8 block size: explicit ``meta['a8_block_size']`` when present, else ``128`` for FITQ 2.x or ``None`` (whole-token) for 1.0."""
+    """Return A8 block size: explicit ``meta['a8_block_size']`` when present, else ``128`` for FITQ 2.0."""
     if isinstance(meta, dict) and "a8_block_size" in meta:
         v = meta["a8_block_size"]
         if v is None:
@@ -34,8 +34,8 @@ def a8_block_size_for(fmt: str | None, meta: dict[str, Any] | None = None) -> in
         if isinstance(v, bool) or not isinstance(v, int) or v < 16 or (v & (v - 1)) != 0:
             raise ValueError(f"meta.a8_block_size must be null or a power of 2 >= 16, got {v!r}")
         return int(v)
-    s = str(fmt or "1.0").strip()
-    return A8_BLOCK_SIZE_20 if s.startswith("2.") else None
+    _ = fmt
+    return A8_BLOCK_SIZE_20
 
 
 def _resolve_a8_block_size(k_dim: int, block_size: int | None) -> int | None:
@@ -76,7 +76,7 @@ def quantize_activation_a8(
 
     - FITQ 1.0 (``block_size=None``, FORMAT.md §9.2): per-token (or per-TP-rank when ``tp_ranks > 1``)
       ``amax / 127`` with ``scale`` shape ``[..., 1]`` or ``[..., tp_ranks, 1]``.
-    - FITQ 2.0 (``block_size=128``, FORMAT_2_DEV.md): per-block symmetric INT8 over each ``b_eff``-channel
+    - FITQ 2.0 (``block_size=128``, FORMAT.md): per-block symmetric INT8 over each ``b_eff``-channel
       group (``b_eff = min(128, largest_pow2_divisor(K))``), with ``scale`` shape ``[..., K // b_eff, 1]``.
       Block-128 quantization is mathematically identical across ``tp_ranks=1, 2, 4, 8`` whenever ``b_eff``
       divides ``K // tp_ranks``.

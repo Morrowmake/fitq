@@ -55,72 +55,8 @@ class _ChatMLCharTok:
 
 
 # ---------------------------------------------------------------------------------------------------- Fix 2
-def test_slope_from_2pt_zero_on_inversion_and_consistent_group_shares_prevent_hyper_inversion():
-    """_slope_from_2pt never falls back to kl_h/mh on dkl<=0, and consistent group shares eliminate
-    sub-linear iso_sq share-drift inversions by construction (with planted split-share control)."""
-    m_lo, m_hi = 0.0355, 0.00116
-
-    # 1) _slope_from_2pt returns exact 0.0 on inversion (kl_lo <= kl_hi), NEVER kl_h / mh!
-    for kl_lo, kl_hi in ((0.005, 0.005), (0.004, 0.006), (0.0, 0.010)):
-        assert probe_math._slope_from_2pt(kl_lo, m_lo, kl_hi, m_hi) == 0.0
-        curve, gamma = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
-        assert all(v == 0.0 for v in curve.values())
-        assert gamma == pytest.approx(probe_math.GAMMA_DEFAULT, abs=1e-12)
-
-    # 2) Synthetic attn group with normal q_proj + sub-linear hyper_connection:
-    #    sub_kl_lo = 0.010 > sub_kl_hi = 0.002 (group delta = +0.008 > 0),
-    #    but hyper_connection's iso_sq grows only 1.1x while q_proj's iso_sq grows 20x from hi -> lo!
-    #    Old split-share math shrank hyper_connection's share from 0.50 -> 0.052, INVERTING kl_lo < kl_hi!
-    units_meta = [
-        {"uid": "L2.attn.qkv", "layer": 2, "role": "attn"},
-        {"uid": "L2.attn.hc", "layer": 2, "role": "attn"},
-    ]
-    d_iso_lo = {"L2.attn.qkv": [2.0, m_lo], "L2.attn.hc": [0.11, m_lo]}
-    d_iso_hi = {"L2.attn.qkv": [0.1, m_hi], "L2.attn.hc": [0.10, m_hi]}
-    d_sub_lo = {"attn": {2: 0.010}}
-    d_sub_hi = {"attn": {2: 0.002}}
-
-    # Planted control: WITHOUT consistent shares (old split-share resolution), L2.attn.hc INVERTS!
-    old_lo, _ = probe_math._resolve_probe_kls_for_domain(
-        units_meta=units_meta, n_layers=3, layer_regimes=None,
-        d_iso=d_iso_lo, d_l_iso={2: 2.11}, d_map_kl={2: 0.010},
-        d_sub_raw=d_sub_lo, d_direct_raw={}, group_names=probe_math.ROLE_GROUPS_2PT,
-        group_fn=probe_math._role_group_of_unit, default_mse=m_lo,
-    )
-    old_hi, _ = probe_math._resolve_probe_kls_for_domain(
-        units_meta=units_meta, n_layers=3, layer_regimes=None,
-        d_iso=d_iso_hi, d_l_iso={2: 0.20}, d_map_kl={2: 0.002},
-        d_sub_raw=d_sub_hi, d_direct_raw={}, group_names=probe_math.ROLE_GROUPS_2PT,
-        group_fn=probe_math._role_group_of_unit, default_mse=m_hi,
-    )
-    assert old_lo["L2.attn.hc"][0] < old_hi["L2.attn.hc"][0], "planted split-share control must invert!"
-
-    # Fixed _assemble_sensitivity_doc_2pt: ZERO inversions; every unit has strictly positive curve!
-    probes = {
-        "lo": {
-            "unit_iso_sq_by_domain": {"d0": d_iso_lo},
-            "layer_iso_sq_by_domain": {"d0": {2: 2.11}},
-            "layer_map_kl_by_domain": {"d0": {2: 0.010}},
-            "sublayer_map_kl_by_domain": {"d0": d_sub_lo},
-            "direct_unit_kl_by_domain": {"d0": {}},
-        },
-        "hi": {
-            "unit_iso_sq_by_domain": {"d0": d_iso_hi},
-            "layer_iso_sq_by_domain": {"d0": {2: 0.20}},
-            "layer_map_kl_by_domain": {"d0": {2: 0.002}},
-            "sublayer_map_kl_by_domain": {"d0": d_sub_hi},
-            "direct_unit_kl_by_domain": {"d0": {}},
-        },
-    }
-    doc = probe_math._assemble_sensitivity_doc_2pt(
-        model_path="m", rows=4, seq_len=16, seed=0, n_layers=3, domains=["d0"],
-        units_meta=units_meta, probes=probes, probe_pair="t2p5_t5",
-        layer_regimes=None, head_curve_by_domain=None, route_counts=None, expert_errors=None,
-    )
-    for uid in ("L2.attn.qkv", "L2.attn.hc"):
-        assert doc["units"][uid]["4"] > 0.0, f"{uid} inverted or collapsed: {doc['units'][uid]}"
-        assert doc["units"][uid]["2"] > doc["units"][uid]["4"] > doc["units"][uid]["8"]
-    # Zero curves in 1 of 2 domains do not distort dom_scales in _combine_domain_curves
+def test_combine_domain_curves_zero_domain_does_not_distort_scales():
+    """Zero curves in 1 of 2 domains do not distort dom_scales in _combine_domain_curves."""
     comb = probe_math._combine_domain_curves(
         {
             "d0": {"u1": {"4": 0.0, "2": 0.0}, "u2": {"4": 1.0, "2": 4.0}},
@@ -168,7 +104,7 @@ def test_ingest_kl_mask_generation_chat_windowing_eos_and_inference(tmp_path: Pa
     )
 
     out = tmp_path / "calib_out"
-    res = ingest.ingest_calibration_text([str(p)], tmp_path, out, rows=4, seq_len=80, pack_mode="pack", tokenizer=tok, seed=0)
+    res = ingest.ingest_calibration_text([str(p)], tmp_path, out, rows=4, seq_len=80, pack_mode="single-doc", target_tokens=0, tokenizer=tok, seed=0)
     man = res["manifest"]
     assert (out / "kl_mask.pt").is_file()
     assert "kl_mask.pt" in man["files"]
@@ -203,10 +139,9 @@ def test_ingest_kl_mask_generation_chat_windowing_eos_and_inference(tmp_path: Pa
             # Prompt-only chat doc (0 assistant turns) MUST be all-False (never silently all-True!)
             assert not any(row_m)
         elif sd == "chat_general":
-            # Stitched short chat rows: EOS separators MUST be False!
-            assert tok.eos_token_id in row_ids
-            assert all(not m for t, m in zip(row_ids, row_m) if t == tok.eos_token_id)
+            # Single-doc short chat rows: padded tail is False, assistant tokens are True!
             assert any(row_m)
+            assert not all(row_m)
 
     # 2) Fallback _infer_kl_mask_from_tokens on prebuilt tokens without kl_mask.pt
     inferred = infer_kl_mask_from_tokens(ids, tok)
@@ -265,22 +200,22 @@ def test_pack_category_sub_domain_stratification_never_starves_short_sub_domains
     for i in range(40):
         recs.append({"category": "code", "sub_domain": "code_edit", "sub_lang": ("python" if i % 2 == 0 else "rust"), "text": "E" * 12})
 
-    # 1) Direct _pack_category_rows_with_meta check (single-doc equalizes active tokens, giving short code_edit >= 5 rows)
-    rows, n_unb, metas = ingest._pack_category_rows_with_meta(
-        [r["text"] for r in recs], tok, seq_len=32, eos_id=tok.eos_token_id, rng=random.Random(0),
+    # 1) Direct _pack_category_rows_with_masks check (single-doc equalizes active tokens, giving short code_edit >= 5 rows)
+    rows, _masks, unb_flags, metas, _rlens = ingest._pack_category_rows_with_masks(
+        [r["text"] for r in recs], tok, seq_len=32, rng=random.Random(0),
         max_rows=10, sub_domains=[r["sub_domain"] for r in recs], sub_langs=[r["sub_lang"] for r in recs],
     )
     assert len(rows) == 10
     sd_counts = Counter(m[0] for m in metas)
     assert sd_counts["code_edit"] >= 5 and sd_counts["code_gen"] >= 3, f"sub_domain starved: {sd_counts}"
-    assert n_unb == sd_counts["code_gen"]
+    assert sum(1 for u in unb_flags if u) == 10
 
     # 2) Full ingest_calibration_text check across base_rows (4) + extra_coverage_rows (6)
     p = tmp_path / "code_mix.jsonl"
     p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
     res = ingest.ingest_calibration_text(
         [str(p)], tmp_path, tmp_path / "out_sd", rows=4, extra_coverage_rows=6, seq_len=32,
-        tokenizer=tok, seed=0, pack_mode="pack",
+        tokenizer=tok, seed=0, pack_mode="single-doc", target_tokens=0,
     )
     man = res["manifest"]
     base_sds = Counter(man["row_sub_domains"][:4])
@@ -374,7 +309,7 @@ def test_hout_kl_mask_sampled_grad_planted_control_and_resume_signature(tmp_path
         dtype = torch.float32
         has_mtp = False
         schedule = [(0, 0)]
-        st = type("_St", (), {"code_file": "arch.py", "arch": {}})()
+        st = type("_St", (), {"code_file": "families/__init__.py", "arch": {}})()
 
         def __init__(self):
             torch.manual_seed(99)
@@ -455,13 +390,13 @@ def test_standalone_sparse_indexer_pinned_plain8_while_grouped_qwen4_stays_attn(
 
     assert "indexer" in rules.PLAIN8_PINNED_ROLES
     assert rules.allowed_widths_for_unit(
-        "indexer", 0, 40, is_moe=True, prefer_speed=True, alloc="sensitivity"
+        "indexer", 0, 40, is_moe=True, alloc="sensitivity"
     ) == ("8",)
     assert rules.allowed_widths_for_unit(
-        "indexer", 5, 40, is_moe=True, prefer_speed=False, alloc="fast"
+        "indexer", 5, 40, is_moe=True, alloc="fast"
     ) == ("8",)
     assert rules.allowed_widths_for_unit(
-        "indexer", 5, 40, is_moe=False, prefer_speed=False, alloc="sensitivity"
+        "indexer", 5, 40, is_moe=False, alloc="sensitivity"
     ) == ("8",)
     assert automap._map_settings_role("indexer") == "indexer"
     assert automap._fallback_classify("model.layers.3.self_attn.indexer.wq_b.weight") == ("indexer", "packed")
@@ -705,23 +640,25 @@ def test_think_truncation_demotion_and_planted_control(tmp_path: Path, monkeypat
     p = tmp_path / "mixed_think_overflow.jsonl"
     p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
 
-    # Fixed ingest: demotes overflow <think> docs and picks intact complete docs!
+    # Fixed ingest: demotes all 3 overflow <think> docs and picks all 3 intact complete docs!
     out_fixed = tmp_path / "ing_fixed"
-    ingest.ingest_calibration_text([str(p)], tmp_path, out_fixed, rows=1, seq_len=512, pack_mode="pack", tokenizer=tok, seed=0)
-    row_fixed = torch.load(out_fixed / "tokens.pt", weights_only=True)[0].tolist()
+    ingest.ingest_calibration_text([str(p)], tmp_path, out_fixed, rows=3, seq_len=512, pack_mode="single-doc", target_tokens=0, tokenizer=tok, seed=0)
+    rows_fixed = torch.load(out_fixed / "tokens.pt", weights_only=True).tolist()
     c_tok = 10 + (ord("C") % 200)
     u_tok = 10 + (ord("U") % 200)
-    assert tok.THINK_CLOSE in row_fixed, "selected row must contain closing </think>"
-    assert row_fixed.count(u_tok) >= 30, "selected row must keep intact user question from token 0"
-    assert row_fixed.count(c_tok) >= 160, "selected row must contain intact final answer"
+    assert len(rows_fixed) == 3
+    for row_fixed in rows_fixed:
+        assert tok.THINK_CLOSE in row_fixed, "selected row must contain closing </think>"
+        assert row_fixed.count(u_tok) >= 30, "selected row must keep intact user question from token 0"
+        assert row_fixed.count(c_tok) >= 160, "selected row must contain intact final answer"
 
-    # Planted-fault RED control: disabling window_truncates_inside_think causes ingest to pick the cut-off <think> doc!
+    # Planted-fault RED control: disabling window_truncates_inside_think causes ingest to admit cut-off <think> docs!
     monkeypatch.setattr(ingest, "window_truncates_inside_think", lambda *a, **kw: False)
     out_fault = tmp_path / "ing_planted_fault"
-    ingest.ingest_calibration_text([str(p)], tmp_path, out_fault, rows=1, seq_len=512, pack_mode="pack", tokenizer=tok, seed=0)
-    row_fault = torch.load(out_fault / "tokens.pt", weights_only=True)[0].tolist()
-    assert tok.THINK_OPEN in row_fault and tok.THINK_CLOSE not in row_fault, (
-        "planted fault control: without demotion, overflow <think> doc must dominate first_unbroken and truncate!"
+    ingest.ingest_calibration_text([str(p)], tmp_path, out_fault, rows=3, seq_len=512, pack_mode="single-doc", target_tokens=0, tokenizer=tok, seed=0)
+    rows_fault = torch.load(out_fault / "tokens.pt", weights_only=True).tolist()
+    assert any(tok.THINK_OPEN in r and tok.THINK_CLOSE not in r for r in rows_fault), (
+        "planted fault control: without demotion, overflow <think> docs must enter first_unbroken and truncate!"
     )
     monkeypatch.undo()
 
@@ -729,7 +666,7 @@ def test_think_truncation_demotion_and_planted_control(tmp_path: Path, monkeypat
     p_only = tmp_path / "only_overflow.jsonl"
     p_only.write_text("\n".join(json.dumps(r) for r in recs[:2]) + "\n", encoding="utf-8")
     out_fb = tmp_path / "ing_overflow_fallback"
-    ingest.ingest_calibration_text([str(p_only)], tmp_path, out_fb, rows=1, seq_len=512, pack_mode="pack", tokenizer=tok, seed=0)
+    ingest.ingest_calibration_text([str(p_only)], tmp_path, out_fb, rows=1, seq_len=512, pack_mode="single-doc", target_tokens=0, tokenizer=tok, seed=0)
     ids_fb = torch.load(out_fb / "tokens.pt", weights_only=True)
     assert ids_fb.shape == (1, 512)
 

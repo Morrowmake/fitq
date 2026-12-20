@@ -360,25 +360,26 @@ def test_pr46_rotated_standin_3d_inplace_exact_and_refuses_multispec():
 # ====================================================================================================
 # 6. PR #45: Verify warns on sha256 sidecars naming a different file (single-file & sharded Container v2)
 # ====================================================================================================
-def _write_tiny_fitq_v1(path: Path, tmp_path: Path) -> str:
+def _write_tiny_fitq_v2(folder: Path, tmp_path: Path) -> str:
+    folder.mkdir(parents=True, exist_ok=True)
     rec = ExactTensor(
         name="model.language_model.norm.weight",
         tensor=torch.ones(64, dtype=torch.bfloat16),
         role="norms",
     )
-    meta = {"snapshot": "1.0", "partial": None, "names": hx.NAMES_01.as_dict()}
-    hx.write(path, [rec], meta, spool_dir=tmp_path)
-    return verify._file_sha256(path)
+    meta = {"snapshot": "2.0-dev", "partial": None, "names": hx.NAMES_01.as_dict()}
+    hx.write(folder, [rec], meta, spool_dir=tmp_path)
+    return verify._file_sha256(folder / "fitq_manifest.json")
 
 
 def test_pr45_parse_sha256_sidecar_cases(tmp_path):
     sc = tmp_path / "x.sha256"
 
-    sc.write_text("A" * 64 + "  model.fitq\n", encoding="utf-8")
-    assert verify._parse_sha256_sidecar(sc) == ("a" * 64, "model.fitq")
+    sc.write_text("A" * 64 + "  fitq_manifest.json\n", encoding="utf-8")
+    assert verify._parse_sha256_sidecar(sc) == ("a" * 64, "fitq_manifest.json")
 
-    sc.write_text("B" * 64 + " *model.fitq\n", encoding="utf-8")
-    assert verify._parse_sha256_sidecar(sc) == ("b" * 64, "model.fitq")
+    sc.write_text("B" * 64 + " *fitq_manifest.json\n", encoding="utf-8")
+    assert verify._parse_sha256_sidecar(sc) == ("b" * 64, "fitq_manifest.json")
 
     sc.write_text("C" * 64 + "\n", encoding="utf-8")
     assert verify._parse_sha256_sidecar(sc) == ("c" * 64, None)
@@ -392,15 +393,15 @@ def test_pr45_parse_sha256_sidecar_cases(tmp_path):
         verify._parse_sha256_sidecar(sc)
 
 
-def test_pr45_single_file_stale_name_warn_refresh_and_mismatch(tmp_path):
-    branded = "Brand-4bpw.fitq"
-    fitq_path = tmp_path / branded
-    sha = _write_tiny_fitq_v1(fitq_path, tmp_path)
-    sc = tmp_path / (branded + ".sha256")
-    sc.write_text(f"{sha}  model.fitq\n", encoding="utf-8")
+def test_pr45_single_shard_stale_name_warn_refresh_and_mismatch(tmp_path):
+    folder = tmp_path / "Brand-4bpw"
+    sha = _write_tiny_fitq_v2(folder, tmp_path)
+    manifest_name = "fitq_manifest.json"
+    sc = folder / (manifest_name + ".sha256")
+    sc.write_text(f"{sha}  stale_old_name.json\n", encoding="utf-8")
 
     # 1. Stale filename warns (does not fail) and shows up in human-readable receipt too.
-    rec = verify.verify_target(fitq_path, require_folder_files=False)
+    rec = verify.verify_target(folder, require_folder_files=False)
     assert rec["ok"] is True
     assert rec["sha256_sidecar"] == "verified (stale name)"
     assert rec["errors"] == []
@@ -408,27 +409,27 @@ def test_pr45_single_file_stale_name_warn_refresh_and_mismatch(tmp_path):
     assert "WARNING:" in verify.format_receipt(rec)
 
     # 2. --write-sha256 refreshes in place; subsequent verify is clean.
-    rec_rw = verify.verify_target(fitq_path, write_sha256=True, require_folder_files=False)
+    rec_rw = verify.verify_target(folder, write_sha256=True, require_folder_files=False)
     assert rec_rw["ok"] is True
     assert rec_rw["sha256_sidecar"] == "rewritten"
-    assert sc.read_text(encoding="utf-8") == f"{sha}  {branded}\n"
+    assert sc.read_text(encoding="utf-8") == f"{sha}  {manifest_name}\n"
 
-    rec_clean = verify.verify_target(fitq_path, require_folder_files=False)
+    rec_clean = verify.verify_target(folder, require_folder_files=False)
     assert rec_clean["ok"] is True
     assert rec_clean["sha256_sidecar"] == "verified"
     assert rec_clean["warnings"] == []
 
     # 3. Binary-mode (*name) and digest-only verify clean.
-    sc.write_text(f"{sha}  *{branded}\n", encoding="utf-8")
-    assert verify.verify_target(fitq_path, require_folder_files=False)["warnings"] == []
+    sc.write_text(f"{sha}  *{manifest_name}\n", encoding="utf-8")
+    assert verify.verify_target(folder, require_folder_files=False)["warnings"] == []
     sc.write_text(f"{sha}\n", encoding="utf-8")
-    assert verify.verify_target(fitq_path, require_folder_files=False)["warnings"] == []
+    assert verify.verify_target(folder, require_folder_files=False)["warnings"] == []
 
     # 4. Planted-fault control: digest mismatch hard-fails regardless of filename.
     bad = ("0" * 64) if sha[0] != "0" else ("1" * 64)
-    sc.write_text(f"{bad}  {branded}\n", encoding="utf-8")
+    sc.write_text(f"{bad}  {manifest_name}\n", encoding="utf-8")
     with pytest.raises(verify.VerifyError, match="mismatch"):
-        verify.verify_target(fitq_path, require_folder_files=False)
+        verify.verify_target(folder, require_folder_files=False)
 
 
 def test_pr45_sharded_v2_stale_name_warn_refresh_and_mismatch(tmp_path):

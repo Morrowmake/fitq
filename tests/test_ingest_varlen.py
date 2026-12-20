@@ -328,53 +328,7 @@ def test_single_doc_active_token_budget_parity_domain_balance_and_max_rows_cap(t
         ingest._load_tokenizer = orig_load  # type: ignore[assignment]
 
 
-# -------------------------------------------------------------------------------------- 3. Packed <think> guard
-def test_packed_mode_think_boundary_guard_and_planted_fault_control(tmp_path: Path, monkeypatch):
-    """Packed-mode guarded stream packing produces 0 mid-<think> boundary slices on short reasoning docs,
-    while disabling the guard (planted fault) reproduces mid-<think> slicing RED."""
-    tok = _ThinkChatMLTok()
-    seq_len = 512
-    # Each short chat doc is ~200 tokens: ~40 prompt + <think> + 110 think + </think> + 45 answer.
-    # Two docs = ~402 tokens, leaving ~110 tokens in Row 0; naively slicing Doc 3 at 110 cuts mid-<think>!
-    recs = [
-        {
-            "category": "stem",
-            "sub_domain": "stem_math",
-            "messages": [
-                {"role": "user", "content": f"Solve problem {i:02d}: " + ("Q" * 20)},
-                {"role": "assistant", "reasoning_content": "R" * 110, "content": "A" * 45},
-            ],
-        }
-        for i in range(8)
-    ]
-    src_p = tmp_path / "short_think.jsonl"
-    src_p.write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
-
-    # Fixed pack mode: 0 rows truncate mid-<think>!
-    out_ok = tmp_path / "pack_guarded"
-    res_ok = ingest.ingest_calibration_text(
-        [str(src_p)], tmp_path, out_ok, rows=2, seq_len=seq_len, pack_mode="pack", tokenizer=tok, seed=0
-    )
-    assert res_ok["manifest"]["rows"] == 2
-    ids_ok = torch.load(out_ok / "tokens.pt", weights_only=True)
-    km_ok = torch.load(out_ok / "kl_mask.pt", weights_only=True)
-    cut_ok = sum(1 for r in range(ids_ok.shape[0]) if km.window_truncates_inside_think(ids_ok[r], km_ok[r], tok))
-    assert cut_ok == 0, f"guarded pack mode leaked {cut_ok} mid-<think> truncated row(s)"
-
-    # Planted-fault RED control: disabling ingest.window_truncates_inside_think reproduces mid-<think> cut!
-    monkeypatch.setattr(ingest, "window_truncates_inside_think", lambda *a, **kw: False)
-    out_bad = tmp_path / "pack_fault"
-    ingest.ingest_calibration_text(
-        [str(src_p)], tmp_path, out_bad, rows=2, seq_len=seq_len, pack_mode="pack", tokenizer=tok, seed=0
-    )
-    monkeypatch.undo()
-    ids_bad = torch.load(out_bad / "tokens.pt", weights_only=True)
-    km_bad = torch.load(out_bad / "kl_mask.pt", weights_only=True)
-    cut_bad = sum(1 for r in range(ids_bad.shape[0]) if km.window_truncates_inside_think(ids_bad[r], km_bad[r], tok))
-    assert cut_bad >= 1, "planted fault control MUST produce at least 1 mid-<think> sliced row!"
-
-
-# -------------------------------------------------------------------------------------- 4. kl_mask guards & shift
+# -------------------------------------------------------------------------------------- 3. kl_mask guards & shift
 def test_kl_mask_empty_think_natural_eos_and_window_shift_past_think():
     """window_truncates_inside_think ignores empty <think></think> and natural-EOS short replies while
     catching genuine cutoffs; select_chat_window_start shifts cleanly past </think> when prompt fits."""
@@ -686,6 +640,7 @@ def test_self_calib_multiturn_turns2_followup_and_tool_observation_to_single_doc
         seq_len=512,
         target_tokens=0,
         pack_mode="single-doc",
+        domain_weights={"agentic": 0.25, "chat": 0.25, "code": 0.25, "long_context": 0.25},
         tokenizer=tok,
     )
     man = ing["manifest"]

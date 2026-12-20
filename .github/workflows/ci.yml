@@ -36,7 +36,7 @@ jobs:
 
       - name: Verify independent Python reader (reader2) — FITQ 2.0
         run: |
-          python reader2/fitq_golden.py --vectors-v2 docs/FORMAT_2_DEV.md
+          python reader2/fitq_golden.py --vectors-v2 FORMAT.md
           python reader2/fitq_golden.py --check vectors_v2/EXPECTED.json
 
       - name: Run CPU unit test suite

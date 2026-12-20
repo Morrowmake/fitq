@@ -228,50 +228,8 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
 
 
 # ----------------------------------------------------------------------------------------------------
-# 2. Eager/history batch-size cap & chunked arch.final()
+# 2. Chunked arch.final()
 # ----------------------------------------------------------------------------------------------------
-def test_batch_size_caps_eager_or_history_at_8k_and_detects_config(tmp_path: Path):
-    # 64 GiB card: standard model gets bs=2 at 16K, eager/history gets bs=1 upfront!
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 16384, 60 << 30, eager_or_history=False) == 2
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 16384, 60 << 30, eager_or_history=True) == 1
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 8192, 60 << 30, eager_or_history=True) == 1
-    # 4K stays unaffected (bs=8 on 64 GiB card)
-    assert fq_eval_shards.batch_size_from_free_bytes(None, 4096, 60 << 30, eager_or_history=True) == 8
-    # Explicit override always wins
-    assert fq_eval_shards.batch_size_from_free_bytes(3, 16384, 60 << 30, eager_or_history=True) == 3
-
-    # Config detection for Inkling2 vs standard Qwen3
-    ink_dir = tmp_path / "ink"
-    ink_dir.mkdir()
-    (ink_dir / "config.json").write_text(json.dumps({
-        "model_type": "inkling2_loop",
-        "text_config": {"model_type": "inkling2_loop_text", "n_layers_per_attn_res_block": 6},
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(ink_dir) is True
-
-    eager_dir = tmp_path / "eager"
-    eager_dir.mkdir()
-    (eager_dir / "config.json").write_text(json.dumps({
-        "model_type": "llama", "_attn_implementation": "eager",
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(eager_dir) is True
-
-    qwen_dir = tmp_path / "qwen"
-    qwen_dir.mkdir()
-    (qwen_dir / "config.json").write_text(json.dumps({
-        "model_type": "qwen3", "hidden_size": 2048,
-    }), encoding="utf-8")
-    assert fq_eval_shards._model_dir_uses_eager_or_history(qwen_dir) is False
-
-    # Arch detection in eval.py
-    arch_hist = types.SimpleNamespace(final_blocks=4, tc=types.SimpleNamespace(_attn_implementation="sdpa"))
-    arch_eager = types.SimpleNamespace(tc=types.SimpleNamespace(_attn_implementation="eager"))
-    arch_std = types.SimpleNamespace(tc=types.SimpleNamespace(_attn_implementation="sdpa"))
-    assert fq_eval._arch_uses_eager_or_history(arch_hist) is True
-    assert fq_eval._arch_uses_eager_or_history(arch_eager) is True
-    assert fq_eval._arch_uses_eager_or_history(arch_std) is False
-
-
 def test_chunked_final_bit_exact_for_long_history_arch():
     torch.manual_seed(7)
     calls: list[int] = []

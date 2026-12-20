@@ -21,7 +21,7 @@ import torch
 import torch.nn as nn
 from safetensors.torch import save_file
 
-from fitq.convert import arch as fq_arch, capture as fq_cap, hout as fq_hout, runner as fq_runner
+from fitq.convert import families as fq_arch, capture as fq_cap, hout as fq_hout, runner as fq_runner
 from fitq.convert.sources import _mask_sha256, ids_sha256, load_text, load_valid_mask
 
 

@@ -256,9 +256,9 @@ def test_role_widths_core_shorthand_overrides_and_auto_skip_sens(tmp_path: Path)
     rw_multi = automap._parse_role_widths_20(["experts=fq3,fq4,attn=fq6,8"])
     assert rw_multi == {"experts": ("fq3", "fq4"), "attn": ("fq6", "8")}
 
-    # FITQ 1.0 shorthand works identically
-    rw_10 = rules.parse_role_widths(["core=6,experts=4"])
-    assert rw_10 == {"attn": ("t6",), "linear_attn": ("t6",), "shared": ("t6",), "mlp": ("t6",), "experts": ("4",)}
+    # rules.parse_role_widths uses the canonical FITQ 2.0 width ladder
+    rw_20 = rules.parse_role_widths(["core=6,experts=4"])
+    assert rw_20 == {"attn": ("fq6",), "linear_attn": ("fq6",), "shared": ("fq6",), "mlp": ("fq6",), "experts": ("fq4",)}
 
     # Planted-fault RED: pinned/unknown roles refused
     with pytest.raises(ValueError, match="pinned"):
@@ -312,14 +312,6 @@ def test_role_widths_core_shorthand_overrides_and_auto_skip_sens(tmp_path: Path)
     # Planted-fault RED: partial pinning (experts only) without --bpw still refuses in automap.generate
     with pytest.raises(automap.AutoMapError, match="give exactly one"):
         automap.generate(moe_dir, fmt="2.0-dev", role_widths=["experts=4"])
-
-
-def test_fq1_fq2p5_bracket_points():
-    """fq1_fq2p5 lowers low_mlp->fq0p75_eq and low_attn->fq2_eq."""
-    pts = probe_math.probe_points_for("fq1_fq2p5", fmt="2.0-dev")
-    assert pts["low_mlp"] == "fq0p75_eq"
-    assert pts["low_attn"] == "fq2_eq"
-    assert pts["low_experts"] == "fq1_eq"
 
 
 def test_blockfp_tiny_protect_plain8_vs_native_bf16_exact():
@@ -403,7 +395,7 @@ def test_skill_md_collaborator_blueprint_and_hygiene():
         "fitq.convert.driver",
         "fitq eval-compare",
         "fitq self-calib",
-        "starts=1",
+        "--starts 1",
     ):
         assert req in text, f"SKILL.md missing required content: {req!r}"
 
@@ -431,9 +423,14 @@ def test_lm_head_consistent_pricing_bpw_vs_size_20_dev(tmp_path: Path):
     mdir = _make_dense_headers(tmp_path / "dense_head")
     info = automap.inspect_model(mdir, fmt="2.0-dev")
     wm = probe_math.width_mse_map("2.0-dev")
-    head_curve = probe_math.calibrate_head_curve_point(
-        kl_plain6=1.2e-3, kl_plain8=0.0, head_ratio=0.72, fmt="2.0-dev", kl_fq4=1.8e-2,
-    )
+    head_curve = {
+        "fq4": 9.0e-3,
+        "fq4p5": 4.8e-3,
+        "fq5": 2.4e-3,
+        "fq5p5": 1.2e-3,
+        "fq6": 4.32e-4,
+        "8": 0.0,
+    }
     sens_units = {u.uid: {w: float(wm[w]) * 0.05 for w in automap.WIDTH_ORDER_20} for u in info["units"]}
     sens_units["head"] = head_curve
     sdir = tmp_path / "sens_h"

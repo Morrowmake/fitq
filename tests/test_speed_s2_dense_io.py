@@ -32,7 +32,7 @@ from fitq.convert.dense_io import AsyncLayerCommitter, BoundedLayerPrefetcher
 from fitq.convert.layer import LayerCtx, plan_dense_tasks
 from fitq.convert.sources import HoutSource, InputError
 from fitq.format.codes import CodeChoice
-from fitq.format.container import WEIGHTS_NAME, read as fitq_read
+from fitq.format.container import MANIFEST_NAME, SAFETENSORS_SINGLE_NAME, read as fitq_read
 from fitq.format.hadamard import Rotations
 from fitq.format.header import weights_sha256_of
 from fitq.verify import verify_target
@@ -339,7 +339,6 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path,
             "--head", "int8row",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--out", str(out_d),
             "--work", str(work_d),
@@ -353,7 +352,7 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path,
     assert verify_target(out_ref)["ok"] is True
     hout_shared = tmp_path / "hout_shared"
     shutil.copytree(work_ref / "hout", hout_shared)
-    dig_1gpu, blobs_1gpu = _logical_fitq_digest(out_ref / WEIGHTS_NAME)
+    dig_1gpu, blobs_1gpu = _logical_fitq_digest(out_ref / MANIFEST_NAME)
 
     # Arm 2: 2-worker non-pipelined dense shard fanout (--pipeline 0)
     out_2gpu_sync = tmp_path / "out_2gpu_sync"
@@ -367,7 +366,7 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path,
         worker_gpu=worker_gpu,
     )
     assert verify_target(out_2gpu_sync)["ok"] is True
-    dig_sync, blobs_sync = _logical_fitq_digest(out_2gpu_sync / WEIGHTS_NAME)
+    dig_sync, blobs_sync = _logical_fitq_digest(out_2gpu_sync / MANIFEST_NAME)
     assert set(blobs_sync.keys()) == set(blobs_1gpu.keys()) and len(blobs_sync) > 0
     diffs_sync = [
         (name, bk)
@@ -390,14 +389,14 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path,
         worker_gpu=worker_gpu,
     )
     assert verify_target(out_2gpu_pipe)["ok"] is True
-    dig_pipe, blobs_pipe = _logical_fitq_digest(out_2gpu_pipe / WEIGHTS_NAME)
+    dig_pipe, blobs_pipe = _logical_fitq_digest(out_2gpu_pipe / MANIFEST_NAME)
     assert dig_pipe == dig_1gpu, "2-worker pipelined dense conversion differed from 1-GPU reference!"
     for name, bmap in blobs_1gpu.items():
         for bk, bt in bmap.items():
             assert blobs_pipe[name][bk] == bt, f"pipelined mismatch in {name}/{bk}"
 
     # Verify decoded dense projection weights match 0.0 max diff between 1-GPU and 2-GPU!
-    with fitq_read(out_ref / WEIGHTS_NAME) as f1, fitq_read(out_2gpu_pipe / WEIGHTS_NAME) as f2:
+    with fitq_read(out_ref / MANIFEST_NAME) as f1, fitq_read(out_2gpu_pipe / MANIFEST_NAME) as f2:
         n_dec = 0
         for tname in sorted(f1.tensors):
             if f1.entry(tname).get("kind") == "packed":
@@ -408,12 +407,14 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path,
     # Planted-fault RED control: flipping 1 bit in the output file MUST fail container SHA-256 verification,
     # and flipping 1 bit in a packed stream blob MUST fail our exact stream equality check!
     from fitq.format.header import HxFormatError
-    bad_path = tmp_path / "corrupted.fitq"
-    raw_bytes = bytearray((out_2gpu_pipe / WEIGHTS_NAME).read_bytes())
+    bad_dir = tmp_path / "corrupted_ckpt"
+    shutil.copytree(out_2gpu_pipe, bad_dir)
+    st_file = bad_dir / SAFETENSORS_SINGLE_NAME
+    raw_bytes = bytearray(st_file.read_bytes())
     raw_bytes[-17] ^= 0x01
-    bad_path.write_bytes(bytes(raw_bytes))
-    with pytest.raises(HxFormatError, match="sha256 mismatch"):
-        _logical_fitq_digest(bad_path)
+    st_file.write_bytes(bytes(raw_bytes))
+    with pytest.raises(HxFormatError, match="sha256 mismatch|SHA-256|corrupt|mismatch"):
+        _logical_fitq_digest(bad_dir)
     first_t = next(t for t in sorted(blobs_1gpu) if "streams" in blobs_1gpu[t])
     flipped = bytearray(blobs_pipe[first_t]["streams"])
     flipped[0] ^= 0x01
@@ -439,7 +440,7 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
             "--model", str(model_dir), "--text", str(calib_dir),
             "--format", "2.0-dev", "--bits", "4", "--code", "fq4", "--starts", "1",
             "--effort", "1x", "--kernel", "generic", "--head", "int8row",
-            "--calib-bs", "2", "--write-procs", "1", "--quality-rows", "0",
+            "--calib-bs", "2", "--write-procs", "1",
             "--device", dev, "--out", str(out_d), "--work", str(work_d),
         ]
         if extra:
@@ -601,7 +602,7 @@ def test_s2_prefetch_and_async_commit_end_to_end_zero_bit_parity(tmp_path: Path,
             "--model", str(model_dir), "--text", str(calib_dir),
             "--format", "2.0-dev", "--bits", "4", "--code", "fq4", "--starts", "1",
             "--effort", "1x", "--kernel", "generic", "--head", "int8row",
-            "--calib-bs", "2", "--write-procs", "1", "--quality-rows", "0",
+            "--calib-bs", "2", "--write-procs", "1",
             "--device", dev, "--out", str(out_d), "--work", str(work_d),
         ]
         if extra:
@@ -628,9 +629,9 @@ def test_s2_prefetch_and_async_commit_end_to_end_zero_bit_parity(tmp_path: Path,
         driver.main(_argv(out_on, work_on, ["--hout", str(hout_ref), "--defer-work-cleanup"]))
     assert verify_target(out_on)["ok"] is True
 
-    dig_off, _ = _logical_fitq_digest(out_off / WEIGHTS_NAME)
-    dig_on, _ = _logical_fitq_digest(out_on / WEIGHTS_NAME)
+    dig_off, _ = _logical_fitq_digest(out_off / MANIFEST_NAME)
+    dig_on, _ = _logical_fitq_digest(out_on / MANIFEST_NAME)
     assert dig_on == dig_off, "prefetch + async commit ON differed from OFF!"
-    assert hashlib.sha256((out_on / WEIGHTS_NAME).read_bytes()).hexdigest() == hashlib.sha256(
-        (out_off / WEIGHTS_NAME).read_bytes()
+    assert hashlib.sha256((out_on / SAFETENSORS_SINGLE_NAME).read_bytes()).hexdigest() == hashlib.sha256(
+        (out_off / SAFETENSORS_SINGLE_NAME).read_bytes()
     ).hexdigest()

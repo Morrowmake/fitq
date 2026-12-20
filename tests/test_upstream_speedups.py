@@ -131,7 +131,7 @@ def test_precomputed_in_exact_and_guards():
 
 
 def test_deepseek_v41_mxfp4_gpu_lut_and_engram_guards(tmp_path: Path):
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.format import blockfp
     from fitq.format.blockfp import BlockFPError
     from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir

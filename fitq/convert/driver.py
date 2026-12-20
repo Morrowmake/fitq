@@ -1,20 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Low-level FITQ converter driver (for high-level end-to-end conversion, prefer ``fitq quantize``).
+"""Low-level FITQ 2.0 converter driver (for high-level end-to-end conversion, prefer ``fitq quantize``).
 
-    python -m fitq.convert.driver --model DIR --text DIR --bits 2|2.5|3|3.5|4|5|6 --out FOLDER [--coverage DIR] [options]
+    python -m fitq.convert.driver --model DIR --text DIR --bits 0.5..6 --out FOLDER [--coverage DIR] [options]
 
-Converts a Hugging Face safetensors checkpoint into a self-contained FITQ model folder
-(``model.fitq`` + byte-exact tokenizer, chat template, and config files), layer by layer
+Converts a Hugging Face safetensors checkpoint into a self-contained FITQ 2.0 model folder
+(``fitq_manifest.json`` + ``.safetensors`` + byte-exact tokenizer, chat template, and config files), layer by layer
 (one decoder layer on GPU at a time, calibration hidden states streamed on host disk).
-``--mode inmemory --chunk-layers K`` keeps K consecutive layers in memory with bit-identical output.
 Resumable: rerun the exact same command; changed inputs or options are refused loudly.
 
 Per layer: (1) run the unquantized layer over calibration rows to collect input Hessians (and
-routed-expert activations + optional coverage pool for MoE); (2) round every packed/plain linear
+routed-expert activations + optional coverage pool for MoE); (2) round every packed/plain8 linear
 and routed expert with two-sided or one-sided block LDLQ; (3) save verified layer records.
 After the decoder trunk: quantize the output head (plain 8-bit by default) and token embedding
-(int8 rows by default), copy remaining exact tensors, and assemble ``model.fitq``.
+(int8 rows by default), copy remaining exact tensors, and assemble the FITQ 2.0 output folder.
 """
 from __future__ import annotations
 
@@ -171,7 +170,6 @@ from fitq.convert.cli_args import (
     layer_set,
     model_defaults,
     parser,
-    read_only_refusals,
     recipe_of,
     role_checks,
     role_choices,
@@ -254,15 +252,13 @@ def main(argv=None):
     set_snapshot(code_set_of(a))
     if getattr(a, "starts", None) is None:
         a.starts = 1
-    if a.starts != 1 and a.format != "2.0-dev":
-        raise SystemExit(f"--starts {a.starts} requires --format 2.0-dev (FITQ 1.0 uses starts=1)")
     try:
         a.bits = parse_bits(a.bits, snapshot=code_set_of(a))
     except ValueError as e:
         raise SystemExit(f"--bits: {e}") from None
     torch.set_num_threads(a.threads)
     precision = fp32_ieee()
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.settings import for_model
     st = for_model(a.model, a.model_settings)
     apply_model_recipe(a, st, argv)
@@ -274,24 +270,23 @@ def main(argv=None):
     from fitq.convert.runtime.build import sources as kernel_sources
     from fitq.format.hadamard import Rotations
     from fitq.convert.layer import LayerCtx, plan_expert_tap_chunks, round_dense, round_experts, shared_down_hout_from_dense
-    from fitq.format.records import MXFP8Tensor, NVFP4Tensor, PackedTensor, Plain6Tensor, Plain8Tensor, SignVector, stored_record_bytes
+    from fitq.format.records import PackedTensor, Plain8Tensor, SignVector, stored_record_bytes
     from fitq.convert.sources import HoutSource, InputError, load_coverage, load_long_text, load_text, load_valid_mask, ids_sha256
-    # the stored matrices (progress counts their weights; nvfp4 / mxfp8: kept as released, not rounded)
-    stored = (PackedTensor, Plain8Tensor, Plain6Tensor, NVFP4Tensor, MXFP8Tensor)
+    # the stored matrices (progress counts their weights)
+    stored = (PackedTensor, Plain8Tensor)
     for k in FIXED:   # constants of the recipe, recorded with the options (no switch)
         setattr(a, k, DEFAULTS[k])
     _resolve_default_tap_chunk(a, st, argv, log_fn=log)
     if a.tap_chunk < 1 or a.tap_chunk % a.expert_chunk:   # part keys (finish_layer, workers): whole parts per tap
         raise SystemExit(f"--tap-chunk {a.tap_chunk}: a positive multiple of the {a.expert_chunk} experts of a part")
 
-    from fitq.format.container import FILE_EXT, HxFormatError, MANIFEST_NAME, SAFETENSORS_EXT, WEIGHTS_NAME
+    from fitq.format.container import FILE_EXT, HxFormatError, MANIFEST_NAME, SAFETENSORS_EXT
     from fitq.format.writer import check_no_checkpoint_overwrite
     folder = Path(a.out)
     if folder.suffix in (FILE_EXT, SAFETENSORS_EXT) or (folder.exists() and not folder.is_dir()):
-        entry_nm = MANIFEST_NAME if a.format == "2.0-dev" else WEIGHTS_NAME
-        raise SystemExit(f"--out is the model folder (it gets {entry_nm} and the tokenizer / config files), "
+        raise SystemExit(f"--out is the model folder (it gets {MANIFEST_NAME} and the tokenizer / config files), "
                          f"got {folder}")
-    out = folder / (MANIFEST_NAME if a.format == "2.0-dev" else WEIGHTS_NAME)
+    out = folder / MANIFEST_NAME
     if not a.worker and not getattr(a, "fingerprint", False):
         try:
             check_no_checkpoint_overwrite(out)
@@ -313,18 +308,14 @@ def main(argv=None):
     capd = Path(a.record_to or a.round_from) if (a.record_to or a.round_from) else tdir / "capture"
     if a.record_to and a.round_from:
         raise SystemExit("--record-to and --round-from are exclusive (record once, then round from the recording)")
-    if (a.record_to or a.round_from) and (a.mode != "streamed" or not a.layers or a.with_ends
+    if (a.record_to or a.round_from) and (not a.layers or a.with_ends
                                           or (a.dense_only and not a.round_from)):
-        raise SystemExit("--record-to / --round-from: --mode streamed with --layers (no --with-ends; --dense-only only "
+        raise SystemExit("--record-to / --round-from requires --layers (no --with-ends; --dense-only only "
                          "with --round-from: a layer's dense parts rounded from its recorded statistics, experts kept)")
     if a.record_to and (not a.capture_spill or (a.worker and a.capture_shards < 2)):
         raise SystemExit("--record-to: needs --capture-spill (the calls go to the recording as shards); one process "
                          "records (no --worker), or with --capture-shards K > 1 the lead and --worker processes that "
                          "take capture slices only")
-    if a.mode == "inmemory" and a.chunk_layers < 1:
-        raise SystemExit("--chunk-layers must be >= 1")
-    if a.capture_spill and a.mode != "streamed":
-        raise SystemExit("--capture-spill: --mode streamed only (the in-memory chunks record their calls in memory)")
     try:
         base_code = a.code or default_code(a.bits)
         choice = CodeChoice(base_code, resolve_effort(base_code, a.effort), None, a.kernel,
@@ -341,13 +332,8 @@ def main(argv=None):
     mtp_choice = None if mtp_choice in ("asshipped", "omit") else mtp_choice   # a CodeChoice: the drafting block packed
     head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice
-    if a.head == "plain6":
-        raise SystemExit("--head plain6: plain6 is retired in FITQ 1.0; use t6")
     a.table_choice = ends_choice("table", a.table, a.kernel, starts=getattr(a, "starts", 1))
     a.embedding_choice = ends_choice("embedding", a.embedding, a.kernel, starts=getattr(a, "starts", 1))
-    for opt, c in (("table", a.table_choice), ("embedding", a.embedding_choice)):
-        if c == "int6row":
-            raise SystemExit(f"--{opt} int6row: int6row is retired in FITQ 1.0; use int8row or t6")
     role_choice = role_choices(a, choice, st)
     rec = recipe_of(a, choice, st)
     banner(rec)
@@ -379,16 +365,12 @@ def main(argv=None):
     sched = sched_info.sched
     looped = sched_info.is_looped
     if looped:
-        bad = [s for s, on in (("--mode inmemory", a.mode != "streamed"),
-                               ("--pipeline", a.pipeline), ("--record-to", a.record_to),
+        bad = [s for s, on in (("--pipeline", a.pipeline), ("--record-to", a.record_to),
                                ("--round-from", a.round_from),
-                               ("upstream error correction", up_on), ("--layers", a.layers),
-                               ("--layer-diag / --quality-rows > 0 (pass --quality-rows 0)",
-                                bool(a.layer_diag or a.dense_only) and a.quality_rows > 0)) if on]
+                               ("upstream error correction", up_on), ("--layers", a.layers)) if on]
         if bad:
             raise SystemExit(f"{st.name}: looped layers ({len(sched)} applications of {arch.n_layers} layers) are "
-                             f"converted by streamed mode (--expert-workers / --worker / --capture-shards / "
-                             f"--capture-spill allowed); not built for them: {', '.join(bad)}")
+                             f"not built for: {', '.join(bad)}")
     from fitq.convert.protect import plan as protect_plan
     prot = protect_plan(a, arch, choice, role_choice, mtp_choice, head_choice, a.table_choice, a.embedding_choice,
                         log=log)
@@ -409,14 +391,6 @@ def main(argv=None):
             rec["protect"] = prot.record()
         log(f"protect: the width map keeps {len(prot.map_below)} every-token tensor(s) below the {prot.floor_bits}-bit "
             f"floor (map wins): {', '.join(prot.map_below[:6])}{' ...' if len(prot.map_below) > 6 else ''}")
-    if code_set_of(a) in ("0.2", "1.0"):   # refuse legacy read-only codes for new files
-        bad = read_only_refusals([("--code", choice), ("--mtp", mtp_choice), ("--head", head_choice),
-                                  ("--table", a.table_choice), ("--embedding", a.embedding_choice)]
-                                 + [(f"--role-code {r}=", c) for r, c in role_choice.items()]
-                                 + [("--width-map", c) for c in width_choice.values()]
-                                 + ([("--protect floor", prot.floor_choice)] if prot is not None else []))
-        if bad:
-            raise SystemExit(f"{', '.join(bad)}: legacy read-only code refused in FITQ 1.0; use t4 for 4 bits")
     from fitq.format.tables import rows_refusal   # row shapes a row kind cannot hold: refused here, not after the decoder layers
     # the embedding record is used by every run (a partial run's layer-0 input too); table rows only when the run
     # writes the ends (a --layers run without --with-ends never encodes them)
@@ -436,18 +410,14 @@ def main(argv=None):
             hlbl = "plain8" if head_choice is None else getattr(head_choice, "name", head_choice)
             raise SystemExit(
                 f"--head {hlbl}: {arch.head_name} shape {tuple(hshape)} is not divisible by 16 "
-                f"(required for plain8/plain6/packed codes); use --head int8row or --head exact"
+                f"(required for plain8/packed codes); use --head int8row or --head exact"
             )
-    from fitq.format.codes import LOWBIT_GATE_WEIGHTS
     from fitq.convert.widthmap import lowbit_weights
     nlow = lowbit_weights(arch.ck, choice, role_choice, width_choice,
                           ends={"mtp": mtp_choice, "mtp_experts": mtp_choice, "mtp_fc": mtp_choice, "head": head_choice,
                                 "table": a.table_choice, "embedding": a.embedding_choice})
-    if a.format != "2.0-dev" and nlow > LOWBIT_GATE_WEIGHTS and not a.allow_lowbit:
-        raise SystemExit(f"{nlow / 1e9:.2f}e9 weights at 2 / 2.5 bits exceeds safety limit {LOWBIT_GATE_WEIGHTS:.0e}; "
-                         f"pass --allow-lowbit to override")
     if nlow:
-        log(f"2 / 2.5-bit weights in this run: {nlow / 1e9:.3f}e9" + (" (--allow-lowbit)" if a.allow_lowbit else ""))
+        log(f"< 3-bit weights in this run: {nlow / 1e9:.3f}e9")
     if a.width_map:   # in the recipe, so in the signature
         rec["width_map"]["choices"] = width_record(width_choice, width_units(arch.ck), st)
     ids, text = load_text(a.text, a.model, row_len=a.row_len)
@@ -520,16 +490,7 @@ def main(argv=None):
     t_sum = time.time()
     model_files = arch.ck.files_sha256(work / "model_files.json", a.threads)
     log(f"weight files: sha256 of {len(model_files)} files ({time.time() - t_sum:.0f}s)")
-    from fitq.site import SiteError, value as site_value
-    try:
-        sums_root = site_value("roots", "model_sums")
-    except SiteError:
-        sums_root = None
-    if sums_root is not None:
-        model_sums = arch.ck.verify_record(Path(sums_root) / f"{Path(a.model).name}.json", model_files)
-        log(f"model directory = checksum record ({model_sums['files']} files, record {model_sums['record_sha256'][:12]})")
-    else:
-        model_sums = None
+    model_sums = None
     from fitq.convert.sources import _mask_sha256
     from fitq.text.kl_mask import (
         compute_hout_domain_row_scales as _compute_hout_domain_row_scales,
@@ -565,7 +526,7 @@ def main(argv=None):
                       **({"embedding_code": a.embedding_choice.describe()}   # --embedding CODE only
                          if isinstance(a.embedding_choice, CodeChoice) else {}),
                       model=model_id, model_files=model_files, text=pathfree(text), coverage=pathfree(cov),
-                      calib_n=calib_n, mode=a.mode, chunk_layers=a.chunk_layers if a.mode == "inmemory" else None,
+                      calib_n=calib_n, mode="streamed", chunk_layers=None,
                       **({"hout_kl_mask_sha256": _exp_km_sha} if _exp_km_sha is not None else {}),
                       **({"hout_valid_mask_sha256": _exp_vm_sha} if _exp_vm_sha is not None else {}),
                       **({"hout_domain_weight_sha256": _exp_dw_sha} if _exp_dw_sha is not None else {}),
@@ -654,7 +615,6 @@ def main(argv=None):
     shared_experts_shm_dir = None
     if (
         arch.moe
-        and a.mode == "streamed"
         and (a.expert_workers or a.worker or a.capture_shards > 1)
         and a.offload_experts != "never"
     ):
@@ -860,7 +820,7 @@ def main(argv=None):
 
             atexit.register(lambda: _teardown_auto_shm(allow_budget_keep=True))
             register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False))
-        if a.mode == "streamed" and state["next"] > 0:
+        if state["next"] > 0:
             if need_trunk:
                 # Resuming inside decoder applications (including looped passes past max(todo))
                 lost = [str(s.path(state["parity"])) for s in streams.values() if s.created[state["parity"]]]
@@ -934,24 +894,9 @@ def main(argv=None):
                    expert_stats=a.expert_stats, experts_twosided=effective_moe_experts(a) == "twosided",
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
                    moe_keep=(0 if explicit_role_exp_effort else mk),
-                   fp32_scales=(a.format == "2.0-dev"), settings=st)
-    from fitq.convert.quality import LayerQuality
-    # the quality line follows the forward: opt-in (--layer-diag or --dense-only); off in a worker / recording
-    layer_diag_on = bool(a.layer_diag or a.dense_only)
-    qual = LayerQuality(a.quality_rows if layer_diag_on and a.mode == "streamed" and not a.worker
-                        and not (a.record_to or a.round_from)
-                        else 0, a.quality_tokens,
-                        a.quality_warn, log, work=work)
-    if qual.on:   # the check rows, verified disjoint from the whole sample text (base + top-up candidates)
-        from fitq.site import SiteError
-        check_text = None
-        try:
-            check_text = site_value("texts", "check")
-        except SiteError:
-            pass
-        qual.set_rows(check_text, ids, vocab=getattr(arch.tc, "vocab_size", None), explicit=False)
-    qual_held = lambda j: (work / "layers" / f"L{j:03d}.pt").exists()   # noqa: E731
-    qual_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
+                   fp32_scales=True, settings=st)
+    layer_diag_on = False
+    _load_layer_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
 
     # ---- --upstream-lambda / --upstream-rho (study option): the compressed model's stream of the base rows
     emb_q = {}
@@ -989,7 +934,7 @@ def main(argv=None):
     def _apply_layer_dense_records(l: int, layer) -> None:
         from fitq.convert.quality import apply_records
         p = work / "layers" / f"L{l:03d}.parts" / "dense.pt"
-        recs = (torch.load(p, weights_only=False)["records"] if p.exists() else qual_recs(l))
+        recs = (torch.load(p, weights_only=False)["records"] if p.exists() else _load_layer_recs(l))
         pfx = arch.layer_prefix(l)
         apply_records(arch, layer, l, [r for r in recs if not getattr(r, "name", "").startswith(
             f"{pfx}{st.experts_module}.")], dev)
@@ -1040,12 +985,12 @@ def main(argv=None):
 
     def embedding_record():
         from fitq.format.records import ExactTensor
-        from fitq.format.tables import int6_rows, int8_rows, packed_rows
+        from fitq.format.tables import int8_rows, packed_rows
         c, name = a.embedding_choice, st.embedding_name
         if c == "exact":
             return ExactTensor(name=name, tensor=arch.ck.get(name), role="embedding")
-        if c in ("int8row", "int6row"):
-            return (int8_rows if c == "int8row" else int6_rows)(name, arch.ck.get(name))[0]
+        if c == "int8row":
+            return int8_rows(name, arch.ck.get(name))[0]
         store = ChunkStore("EMBED")
         got = store.load("rows")
         if got is None:
@@ -1078,9 +1023,9 @@ def main(argv=None):
         return dict(zip(("records", "stats", "orig"),
                         _dense_stage_sharded(layer, l, pfx, hres, hd or None, c, store, stage=0)))
 
-    _committer = AsyncLayerCommitter(enabled=(a.mode == "streamed" and not qual.on and not up_on and not a.worker))
+    _committer = AsyncLayerCommitter(enabled=(not up_on and not a.worker))
     atexit.register(_committer.close)
-    _part_saver = AsyncPartSaver(enabled=(a.mode == "streamed" and not a.worker), thread_prefix="fitq-partsave")
+    _part_saver = AsyncPartSaver(enabled=(not a.worker), thread_prefix="fitq-partsave")
     atexit.register(_part_saver.close)
 
     def _write_commit(name: str, records: list, stats: dict, orig, orig_experts, use_prepacked: bool) -> None:
@@ -1346,15 +1291,15 @@ def main(argv=None):
     claim_asked: list[float] = []
 
     dense_cross_pipe = bool(
-        a.expert_workers and a.mode == "streamed" and not arch.moe
-        and not up_on and not layer_diag_on and not looped and not a.record_to
+        a.expert_workers and not arch.moe
+        and not up_on and not looped and not a.record_to
         and len(todo) >= _dense_shard_n_gpus()
     )
     _est_layer_raw_b = estimate_layer_raw_bytes(arch, min(todo)) if todo else 0
     _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0
     moe_pipe_plan = resolve_moe_window_plan(
-        is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode=a.mode, up_on=up_on,
-        layer_diag_on=layer_diag_on, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
+        is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode="streamed", up_on=up_on,
+        layer_diag_on=False, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
         n_todo=len(todo), explicit_pipeline=int(a.pipeline), est_calls_bytes=_est_moe_calls_b,
         est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
         n_gpus=_dense_shard_n_gpus(), auto_shm_active=(auto_shm_dir is not None),
@@ -1487,15 +1432,10 @@ def main(argv=None):
             lead_idle()
             time.sleep(25)
 
-    _prefetcher = (
-        BoundedLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-prefetch")
-        if a.mode == "streamed"
-        else None
-    )
-    if _prefetcher is not None:
-        atexit.register(_prefetcher.close)
+    _prefetcher = BoundedLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-prefetch")
+    atexit.register(_prefetcher.close)
     _cap_merger = AsyncCaptureMerger(
-        enabled=bool(moe_cross_pipe and shards and not up_on and not qual.on and not looped and not a.record_to)
+        enabled=bool(moe_cross_pipe and shards and not up_on and not looped and not a.record_to)
     )
     atexit.register(_cap_merger.close)
     if role != RunRole.WORKER:
@@ -1510,8 +1450,6 @@ def main(argv=None):
         _shm_cm = shm_signal_guard(())
         _shm_cm.__enter__()
         atexit.register(_shm_cm.__exit__, None, None, None)
-    if qual.on:
-        qual.start(arch, state["next"], dev)
     while state["next"] <= last_app:
         ai, par = state["next"], state["parity"]
         l = sched[ai][0] if looped else ai
@@ -1540,27 +1478,7 @@ def main(argv=None):
                 sys.exit(3)
         floor_wait(l)
         assembled_this_step: list[tuple[int, bool]] = []
-        if a.mode == "inmemory":
-            # a chunk of layers: one transformers text model, calibrated in one pass per batch (fitq.convert.inmemory);
-            # the state advances per chunk (the chunk's inner hidden states are not stored)
-            from fitq.convert.runtime.inmemory import build_chunk, calibrate_chunk
-            b = min(last + 1, l + a.chunk_layers)
-            with clock.phase("capture"):
-                model = build_chunk(arch, l, b)
-                res, out_par = calibrate_chunk(arch, model, l, streams, par, a.calib_bs, moe_cover=True,
-                                               cover_n=a.moe_cover_n)
-            for j in range(l, b):
-                if res[j]["coverage"] is not None:
-                    state["coverage"][str(j)] = res[j]["coverage"]
-                if j in todo:
-                    with clock.phase("rounding"):
-                        nw = quantise_layer(j, model.layers[j - l], res[j]["hres"], res[j]["calls"])
-                    assembled_this_step.append((j, True))
-                    clock.progress(layers_done(), nw)
-            del model, res
-            state.update(next=b, parity=out_par)
-            done = f"layers {l}-{b - 1} (in-memory chunk)"
-        else:
+        if True:
             tc = time.time()
             nxt_l = (
                 (sched[ai + 1][0] if looped else (ai + 1))
@@ -1676,16 +1594,12 @@ def main(argv=None):
                                 key_cov = f"{l}.a{ai}" if looped else str(l)
                                 state["coverage"][key_cov] = cover_summary(recd.n_base, recd.counts, recd.stop_at,
                                                                            recd.ntok_base, recd.ntok)
-                        if qual.on:   # the check rows through the ORIGINAL layer (statistics hooks and recorder off)
-                            qual.capture(arch, layer, l, l in todo and not qual_held(l), dev)
                 else:
                     cap_ids = [streams["base"].ids]
                     if "long" in streams:
                         cap_ids.append(streams["long"].ids)
                     if "pool" in streams:
                         cap_ids.append(streams["pool"].ids)
-                    if qual.on and qual.ids is not None:
-                        cap_ids.append(qual.ids)
                     with arch.ple_cache([l], *cap_ids):
                         _ps = prof.start("capture.base")   # FITQ_CONV_PROF (off: None)
                         run(streams["base"], a.calib_bs, with_up=fuse_up)
@@ -1723,8 +1637,6 @@ def main(argv=None):
                                 log(f"  {warn}")
                         if recd is not None:
                             recd.remove()
-                        if qual.on:   # the check rows through the ORIGINAL layer (statistics hooks and recorder off)
-                            qual.capture(arch, layer, l, l in todo and not qual_held(l), dev)
                     _ps = prof.start("capture.hessians")
                     hres = hooks.result() if hooks is not None else None
                     if hooks is not None:
@@ -1761,7 +1673,7 @@ def main(argv=None):
                     shared_expert_store.unlink_layer(f"L{l:03d}")
                 log(f"layer {l}: recorded in {time.time() - tc:.0f}s ({capd})")
             elif l in todo and (a.pipeline or moe_cross_pipe) and recd is not None and not (work / "layers" / f"L{l:03d}.pt").exists():
-                if not up_on and not qual.on:
+                if not up_on:
                     worker_coord.put_layer(l, layer)
                 pending.append(l)   # rounded by card workers and by this process's window (pipeline_wait)
                 state.setdefault("layers", {})[str(l)] = LayerStatus.CAPTURED_PENDING.value
@@ -1817,25 +1729,17 @@ def main(argv=None):
                     _ps = prof.start("capture.comp_advance")
                     comp_advance(l, layer, par)
                     prof.stop(_ps)
-            if qual.on:
-                for j in list(pending):
+            del hooks, recd, layer, ex
+            state.update(next=ai + 1, parity=1 - par)
+            _ps = prof.start("lead.assemble")
+            for j in list(pending):
+                if cross_pipe:
+                    lead_assemble(j)
+                else:
                     finish_layer(j, block=False)
                     if j not in pending and not _committer.has_inflight:
                         assembled_this_step.append((j, True))
-                with clock.phase("other"):   # the quality line (its time is logged per layer)
-                    qual.advance(arch, qual_held, qual_recs, dev, layer_of=lambda j: layer if j == l else None)
-            del hooks, recd, layer, ex
-            state.update(next=ai + 1, parity=1 - par)
-            if not qual.on:
-                _ps = prof.start("lead.assemble")
-                for j in list(pending):
-                    if cross_pipe:
-                        lead_assemble(j)
-                    else:
-                        finish_layer(j, block=False)
-                        if j not in pending and not _committer.has_inflight:
-                            assembled_this_step.append((j, True))
-                prof.stop(_ps)
+            prof.stop(_ps)
             done = f"layer {l} application {ai}" if looped else f"layer {l}"
         free_cuda_mem(torch.device(dev), min_free_gib=16.0)
         if not _committer.has_inflight or cross_pipe:
@@ -1877,9 +1781,6 @@ def main(argv=None):
         save_state()
         _prune_internal_hout(f"layer{l:03d}.pt", str(l), work / "layers" / f"L{l:03d}.pt", last_of_layer=True)
     worker_coord.clear_layer()
-    if qual.on:
-        with clock.phase("other"):
-            qual.advance(arch, qual_held, qual_recs, dev)
     from fitq.convert.enc.pmvit import clear_workspaces
     clear_workspaces()
     if dev.startswith("cuda"):
@@ -2034,7 +1935,7 @@ def main(argv=None):
         role_choice=role_choice, width_choice=width_choice, mtp_choice=mtp_choice,
         head_choice=head_choice, prot=prot, state=state, sig=sig, model_id=model_id,
         text=text, cov=cov, model_sums=model_sums, trim=trim, precision=precision,
-        hsrc=hsrc, qual=qual, clock=clock, dev=dev, t0=T0,
+        hsrc=hsrc, clock=clock, dev=dev, t0=T0,
         chunk_store_cls=ChunkStore, shared_chunk_store_cls=SharedChunkStore,
         embedding_record=embedding_record, atomic_write_json=atomic_write_json, log=log,
         verify_prepacked=resumed,

@@ -208,11 +208,6 @@ def test_fitq2_default_all_128x128_rotation_and_fitq10_unchanged():
     assert resolve_rot_in_max(None, fitq_fmt="2.0-dev", single_node=True) is None
     assert resolve_rot_in_max(1024, fitq_fmt="2.0-dev", single_node=True) == 1024
 
-    # Frozen FITQ 1.0 stays 100% unchanged!
-    assert resolve_rot_in_max(None, fitq_fmt="1.0") is None
-    assert resolve_rot_in_max(1024, fitq_fmt="1.0") == 1024
-    assert resolve_rot_in_max(256, fitq_fmt="1.0") == 256
-
     # Rotations with 2.0-dev default (max_block_in=128, max_block_out=128) -> all-128x128 on K>=128,
     # preserving smaller power-of-2 divisors and 1 on edge shapes!
     rots_20 = Rotations(
@@ -244,7 +239,6 @@ def test_fitq2_default_all_128x128_rotation_and_fitq10_unchanged():
         record=lambda: {"name": "stub_wide"}, role_code_roles=("attn", "mlp"),
     )
     c4_20 = CodeChoice(default_code(4, snapshot="2.0-dev"), None, None, "auto", snapshot="2.0-dev")
-    c4_10 = CodeChoice(default_code(4, snapshot="1.0"), None, None, "auto", snapshot="1.0")
 
     def _parse(argv: list[str], st=None):
         a = conv_parser().parse_args(argv)
@@ -287,27 +281,9 @@ def test_fitq2_default_all_128x128_rotation_and_fitq10_unchanged():
     assert r20_sn["rot_in_sharded_max"] is None
     assert r20_sn["deviations"]["single_node"] is True
 
-    # FITQ 1.0 stays 100% byte-exact unchanged (None without recipe, 1024 with wide recipe)!
-    a10 = _parse([*base, "--format", "1.0"])
-    r10 = recipe_of(a10, c4_10)
-    assert r10["rot_in_max"] is None
-    assert r10["rot_in_sharded_max"] == 128
-    assert "rot_in_max" not in r10["deviations"]
-    rots_10 = Rotations(seed=0, device="cpu", max_block_in=r10["rot_in_max"], max_block_out=r10["rot_out_max"],
-                        max_block_in_sharded=r10["rot_in_sharded_max"])
-    assert rots_10.get("L0.in.self_attn.q_proj", 2048).b == 2048
-    assert rots_10.get("L0.in.self_attn.o_proj", 4096).b == 128
-
-    a10_w = _parse([*base, "--format", "1.0"], st=st_wide)
-    r10_w = recipe_of(a10_w, c4_10, st=st_wide)
-    assert r10_w["rot_in_max"] == 1024
-    assert "rot_in_max" not in r10_w["deviations"]
-
-    # Real model settings file (glm5_next.json, recipe rot_in_max=1024): 2.0-dev caps to 128, 1.0 preserves 1024
+    # Real model settings file (glm5_next.json, recipe rot_in_max=1024): 2.0-dev caps to 128
     r20_glm = recipe_of(_parse([*base, "--format", "2.0-dev"], st=st_glm), c4_20, st=st_glm)
-    r10_glm = recipe_of(_parse([*base, "--format", "1.0"], st=st_glm), c4_10, st=st_glm)
     assert r20_glm["rot_in_max"] == 128 and "rot_in_max" not in r20_glm["deviations"]
-    assert r10_glm["rot_in_max"] == 1024 and "rot_in_max" not in r10_glm["deviations"]
 
 
 # ---------------------------------------------------------------------------------------------------- 2. Looped-MoE fast hybrid auto-dispatch

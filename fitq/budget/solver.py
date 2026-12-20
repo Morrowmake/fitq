@@ -19,28 +19,20 @@ from typing import Any
 import numpy as np
 
 from fitq.budget import memory as mem, rules
-from fitq.budget.rules import WIDTH_BITS
-from fitq.format.codes import CODES_20, LOWBIT_GATE_WEIGHTS
+from fitq.budget.rules import WIDTH_BITS, WIDTH_ORDER
+from fitq.format.codes import CODES_20
 
-# Width ladder ordering from narrowest to exact (matches fitq.budget.rules.OPTION2_LADDER)
-ORDER: list[str] = ["2", "2.5", "3", "3.5", "4", "5", "6", "6p", "8", "exact"]
-_ORDER_BITS: dict[str, float] = {
-    "2": 2.0, "2.5": 2.5, "3": 3.0, "3.5": 3.5, "4": 4.0, "5": 5.0, "6": 6.0, "6p": 6.0, "8": 8.0, "exact": 16.0,
-}
-
-# Mapping between automap widthmap spellings and knapsack ORDER spellings
-_TO_SOLVE_W: dict[str, str] = {
-    "2": "2", "2.5": "2.5", "3": "3", "3.5": "3.5", "4": "4", "t5": "5", "t6": "6p", "8": "8",
-}
-_FROM_SOLVE_W: dict[str, str] = {v: k for k, v in _TO_SOLVE_W.items()}
+# Width ladder ordering from narrowest to exact (matches fitq.budget.rules.FITQ20_LADDER)
+ORDER: list[str] = [*WIDTH_ORDER, "exact"]
+_ORDER_BITS: dict[str, float] = {**WIDTH_BITS, "exact": 16.0}
 
 
 def to_solve_w(width: str) -> str:
-    return _TO_SOLVE_W.get(width, width)
+    return width
 
 
 def from_solve_w(sw: str) -> str:
-    return _FROM_SOLVE_W.get(sw, sw)
+    return sw
 
 
 def _width_sort_key(w: str) -> tuple[float, int, str]:

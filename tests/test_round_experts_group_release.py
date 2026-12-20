@@ -17,7 +17,7 @@ from tests.test_expert_offload import _SyntheticExperts, _make_routing
 @pytest.mark.parametrize("kinds_together", [True, False])
 def test_round_experts_releases_previous_tap_group(monkeypatch, kinds_together):
     import fitq.convert.layer as layer_mod
-    from fitq.convert.arch import grouped_experts_forward
+    from fitq.convert.families import grouped_experts_forward
     from fitq.convert.capture import ExpertRecorder
     from fitq.convert.layer import LayerCtx, round_experts
     from fitq.convert.twosided import Item

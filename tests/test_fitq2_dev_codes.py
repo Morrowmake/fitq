@@ -12,13 +12,11 @@ import numpy as np
 import pytest
 import torch
 
-from fitq.format.codes import CODES_10, CODES_20, CodeChoice, DEFAULT_CODE_20, VALID_BITS_20, parse_bits
+from fitq.format.codes import CODES_20, CodeChoice, DEFAULT_CODE_20, LEGACY_FITQ10_CODES, VALID_BITS_20, parse_bits
 from fitq.format.container import (
-    FORMAT_MAGIC,
     FORMAT_VERSION,
     FORMAT_VERSION_20,
     NAMES_01,
-    PREFIX_BYTES,
     HxFormatError,
     PackedTensor,
     Plain8Tensor,
@@ -51,7 +49,7 @@ def test_fq_registry_and_snapshot_isolation():
     assert len(CODES_20) == 15
     assert set(DEFAULT_CODE_20.values()) == set(CODES_20.keys())
     assert tuple(DEFAULT_CODE_20.keys()) == VALID_BITS_20
-    # FITQ 1.0 refuses fq* codes and sub-2-bit widths
+    # FITQ 1.0 snapshot and legacy t2..t6 codes are refused loudly
     with pytest.raises(ValueError):
         parse_bits("1.5", snapshot="1.0")
     assert parse_bits("1.5", snapshot="2.0-dev") == 1.5
@@ -59,8 +57,9 @@ def test_fq_registry_and_snapshot_isolation():
     assert parse_bits("1.0", snapshot="2.0-dev") == 1
     with pytest.raises(ValueError):
         CodeChoice("fq4", snapshot="1.0")
-    with pytest.raises(ValueError):
-        CodeChoice("t4", snapshot="2.0-dev")
+    for legacy_code in sorted(LEGACY_FITQ10_CODES):
+        with pytest.raises(ValueError):
+            CodeChoice(legacy_code, snapshot="2.0-dev")
 
 
 def test_v16_short_packedrow_refusal():
@@ -93,20 +92,22 @@ def test_required_features_and_fp32_scales_contract(tmp_path: Path):
     )
     tbl_rec, _ = int8_rows("model.language_model.embed_tokens.weight", torch.randn(16, 64), role="embedding")
 
-    # 1. Writing FP32 s_row into FITQ 1.0 must fail
-    p_bad10 = tmp_path / "bad10.fitq"
+    # 1. Legacy .fitq suffix and legacy snapshot='1.0' must fail
+    p_bad10_file = tmp_path / "bad10.fitq"
+    with pytest.raises(HxFormatError, match="safetensors"):
+        Writer(p_bad10_file, tmp_path / "spool_bad10_file", names=NAMES_01)
+    p_bad10 = tmp_path / "bad10"
     w = Writer(p_bad10, tmp_path / "spool_bad10", names=NAMES_01)
     w.add(rec_lin)
-    with pytest.raises(HxFormatError, match="2.0-dev"):
+    with pytest.raises(HxFormatError, match="2.0"):
         w.close({"snapshot": "1.0", "names": NAMES_01.as_dict(), "partial": None})
     w.abort()
 
     # 2. Writing FP16 linear s_row into container v2 (2.0-dev) must fail
     p_bad_fp16 = tmp_path / "bad_fp16"
     w = Writer(p_bad_fp16, tmp_path / "spool_badfp16", names=NAMES_01)
-    w.add(rec_lin_fp16)
-    with pytest.raises(HxFormatError, match="FP32 linear s_row"):
-        w.close(_base_meta_20())
+    with pytest.raises(HxFormatError, match="fp32"):
+        w.add(rec_lin_fp16)
     w.abort()
 
     # 2b. Obsolete 'fp32_scales' required_feature is refused on container v2
@@ -300,9 +301,8 @@ def test_short_ring_geometry_and_cross_snapshot_cli_refusals():
         W_vis = torch.randn(32, 32, dtype=torch.float32) * 1.234567
         rec = vision_record("vision.proj.weight", W_vis, "plain8")
         assert rec.s_row.dtype == torch.float32
-        _codes.set_snapshot("1.0")
-        with pytest.raises(SystemExit):
-            ends_choice("head", "fq4")
+        with pytest.raises(ValueError):
+            _codes.set_snapshot("1.0")
     finally:
         _codes.set_snapshot(old)
 

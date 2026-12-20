@@ -11,47 +11,10 @@ import numpy as np
 import pytest
 import torch
 
-from fitq.budget import automap, probe_math, sens_clean
+from fitq.budget import automap, sens_clean
 from fitq.budget.rules import WIDTH_BITS
 from fitq.convert.sources import _mask_sha256
 from fitq.text import self_calib as sc
-
-
-# ---------------------------------------------------------------------------------------------------- Part A.1
-def test_scored_token_weighted_domain_kl_kills_short_row_spike():
-    """A 68-token row with a 5.7x KL spike must carry 68/3068 weight, not 1/5 unweighted."""
-    # 1 tiny 68-token row with 5.7x spike (0.285) + 4 long 750-token rows at normal KL (0.050)
-    row_kls = [0.285, 0.050, 0.050, 0.050, 0.050]
-    row_weights = [68, 750, 750, 750, 750]
-    r_idxs = [0, 1, 2, 3, 4]
-
-    # Old unweighted behavior blows up by +94% (0.097 vs 0.050)
-    unweighted = sum(row_kls[r] for r in r_idxs) / float(len(r_idxs))
-    assert unweighted == pytest.approx(0.097, rel=1e-6)
-    assert unweighted > 0.090
-
-    # New scored-token-weighted aggregation keeps the domain KL near true token mean (0.0552)
-    weighted = probe_math._weighted_domain_mean(row_kls, r_idxs, row_weights)
-    expected = (0.285 * 68 + 0.050 * 3000) / 3068.0
-    assert weighted == pytest.approx(expected, rel=1e-9)
-    assert weighted < 0.056
-
-    # On equal-length rows (packed mode without mask), weighted == exact standard unweighted mean
-    eq_weights = [1024, 1024, 1024, 1024, 1024]
-    assert probe_math._weighted_domain_mean(row_kls, r_idxs, eq_weights) == pytest.approx(unweighted, abs=1e-12)
-
-    # _row_scored_token_counts follows exact causal t+1 alignment & valid_mask intersection
-    km = torch.zeros((3, 16), dtype=torch.bool)
-    vm = torch.zeros((3, 16), dtype=torch.bool)
-    vm[0, :10] = True
-    km[0, 3:12] = True  # positions 3..9 are both kl_mask and valid_mask -> 7 causal targets (t=2..8)
-    vm[1, :16] = True
-    km[1, 0] = True  # only pos 0 is True -> 0 causal targets in [1:] (no silent prompt fallback!)
-    vm[2, :8] = True
-    # km[2] all False -> 0 causal targets (no silent prompt fallback!)
-    cnts = probe_math._row_scored_token_counts(3, 16, kl_mask=km, valid_mask=vm)
-    assert cnts == [7, 0, 0]
-    assert probe_math._row_scored_token_counts(3, 16, kl_mask=None, valid_mask=None) == [16, 16, 16]
 
 
 # ---------------------------------------------------------------------------------------------------- Part A.2
@@ -227,24 +190,33 @@ def test_self_calib_v104_anchor_gap_filling_and_thinking_policy():
     # Zero foreign <think> traces injected
     assert not any(sc._has_reasoning_trace(r["messages"]) for r in anchors if isinstance(r.get("messages"), list))
 
+    anc_cat = Counter(r.get("category") for r in anchors)
     anc_sd = Counter((r.get("category"), r.get("sub_domain")) for r in anchors)
-    assert anc_sd[("multilingual", "multilingual_prose")] >= 40, f"multilingual_prose underfilled: {anc_sd}"
-    assert anc_sd[("long_context", "long_agentic_swe")] >= 20, f"long_agentic_swe underfilled: {anc_sd}"
-    assert anc_sd[("chat", "chat_general")] >= 5, f"chat_general anchors missing: {anc_sd}"
-    assert anc_sd[("chat", "constraints")] >= 10, f"constraints anchors missing: {anc_sd}"
+    # v5 7-domain external anchor water-fills missing long_*, raw_anchor, and multilingual sub-domains
+    for dom in ("agentic", "chat", "code", "multilingual", "raw_anchor", "stem", "structured"):
+        assert anc_cat[dom] >= 40, f"v5 anchor domain {dom} underfilled: {anc_cat}"
+    assert anc_sd[("agentic", "long_agentic_swe")] >= 15, f"long_agentic_swe underfilled: {anc_sd}"
+    assert anc_sd[("chat", "long_qa_synthesis")] >= 15, f"long_qa_synthesis underfilled: {anc_sd}"
+    assert anc_sd[("stem", "long_papers_qa")] >= 15, f"long_papers_qa underfilled: {anc_sd}"
+    assert anc_sd[("code", "long_code_trees")] >= 10, f"long_code_trees underfilled: {anc_sd}"
+    for raw_sd in ("raw_arxiv", "raw_legal", "raw_prose_books", "raw_pubmed", "raw_specs", "raw_textbook"):
+        assert anc_sd[("raw_anchor", raw_sd)] >= 5, f"raw_anchor/{raw_sd} underfilled: {anc_sd}"
 
-    # Multilingual prose reaches ~35%+ of rows and >=45% of combined multilingual characters
+    # Combined multilingual corpus receives diverse crossed-task & non-English anchor coverage
     combined = selected + anchors
     ml_all = [r for r in combined if r.get("category") == "multilingual"]
-    ml_prose = [r for r in ml_all if r.get("sub_domain") == "multilingual_prose"]
-    assert len(ml_prose) / float(len(ml_all)) >= 0.34
-    # Without onpolicy_records (standalone call), all 4 gap sub-domains still get > 0 anchor records!
+    ml_anc = [r for r in anchors if r.get("category") == "multilingual"]
+    assert len(ml_anc) / float(len(ml_all)) >= 0.34
+    assert len({r.get("sub_domain") for r in ml_anc}) >= 8
+
+    # Without onpolicy_records (standalone call), all key v5 sub-domains still get > 0 anchor records!
     standalone = sc.sample_external_anchor(600, sc.DEFAULT_EXTERNAL_ANCHOR, seed=0)
     st_sd = Counter((r.get("category"), r.get("sub_domain")) for r in standalone)
     for pair in (
-        ("multilingual", "multilingual_prose"),
-        ("long_context", "long_agentic_swe"),
+        ("multilingual", "multilingual_zh_hans"),
+        ("agentic", "long_agentic_swe"),
         ("chat", "chat_general"),
         ("chat", "constraints"),
+        ("raw_anchor", "raw_prose_books"),
     ):
         assert st_sd[pair] > 0, f"standalone anchor missed {pair}: {st_sd}"

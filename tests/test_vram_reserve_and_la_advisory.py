@@ -55,20 +55,24 @@ def _make_model_headers(mdir: Path, *, linear_attention: bool) -> Path:
     D, I, V, n_layers = 256, 512, 1024, 2
     if linear_attention:
         cfg = {
-            "architectures": ["Qwen3ForCausalLM"],
-            "model_type": "qwen3",
-            "num_hidden_layers": n_layers,
-            "hidden_size": D,
-            "intermediate_size": I,
-            "num_attention_heads": 4,
-            "num_key_value_heads": 2,
-            "head_dim": 64,
-            "vocab_size": V,
-            "layer_types": ["linear_attention", "full_attention"],
-            "linear_num_value_heads": 4,
-            "linear_key_head_dim": 64,
-            "linear_value_head_dim": 64,
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "num_hidden_layers": n_layers,
+                "hidden_size": D,
+                "intermediate_size": I,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 64,
+                "vocab_size": V,
+                "layer_types": ["linear_attention", "full_attention"],
+                "linear_num_value_heads": 4,
+                "linear_key_head_dim": 64,
+                "linear_value_head_dim": 64,
+            },
         }
+        pfx = "model.language_model."
     else:
         cfg = {
             "architectures": ["LlamaForCausalLM"],
@@ -81,13 +85,14 @@ def _make_model_headers(mdir: Path, *, linear_attention: bool) -> Path:
             "head_dim": 64,
             "vocab_size": V,
         }
+        pfx = "model."
     tensors: dict[str, tuple[list[int], str]] = {
-        "model.embed_tokens.weight": ([V, D], "BF16"),
-        "model.norm.weight": ([D], "BF16"),
+        pfx + "embed_tokens.weight": ([V, D], "BF16"),
+        pfx + "norm.weight": ([D], "BF16"),
         "lm_head.weight": ([V, D], "BF16"),
     }
     for l in range(n_layers):
-        p = f"model.layers.{l}."
+        p = f"{pfx}layers.{l}."
         tensors[p + "self_attn.q_proj.weight"] = ([D, D], "BF16")
         tensors[p + "self_attn.k_proj.weight"] = ([D // 2, D], "BF16")
         tensors[p + "self_attn.v_proj.weight"] = ([D // 2, D], "BF16")

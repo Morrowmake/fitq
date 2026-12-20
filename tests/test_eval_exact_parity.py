@@ -122,13 +122,12 @@ def _write_exact_fitq(
         role, _ = st.classify(k)
         recs.append(ExactTensor(k, torch.from_numpy(arr.copy()), role=role))
     names = Names(**st.record_names())
-    fitq_path = out_dir / "model.fitq"
     write_fitq(
-        fitq_path,
+        out_dir,
         recs,
-        {"snapshot": "1.0", "partial": None, "names": names.as_dict(), "source": {"model_type": st.name}},
+        {"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "source": {"model_type": st.name}},
     )
-    return fitq_path
+    return out_dir
 
 
 def test_eval_exact_tensor_parity_and_planted_faults(tmp_path: Path):
@@ -354,8 +353,8 @@ def test_isinstance_nn_linear_preserves_custom_grouped_linear_a8_path(tmp_path: 
 
     def _pack_p8(name: str, W: torch.Tensor, U: RHT, V: RHT, sign_key: str):
         Wr = rotate_weight(W, U, V)
-        s_row = (Wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float16)
-        q = torch.round(Wr / s_row.float().unsqueeze(-1)).clamp(-127, 127)
+        s_row = (Wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float32)
+        q = torch.round(Wr / s_row.unsqueeze(-1)).clamp(-127, 127)
         u8 = (q.to(torch.int32) + 128).to(torch.uint8)
         return [
             SignVector(sign_key, (U.signs < 0).cpu(), int(U.b)),
@@ -366,9 +365,10 @@ def test_isinstance_nn_linear_preserves_custom_grouped_linear_a8_path(tmp_path: 
         *_pack_p8("model.layers.0.plain_sub.weight", w_plain, u_plain, u_id32, "L0.in.plain_sub"),
         *_pack_p8("model.layers.0.grouped.weight", w_grp, u_grp, u_id16, "L0.in.grouped"),
     ]
-    fitq_path = tmp_path / "sub_linear.fitq"
+    fitq_path = tmp_path / "sub_linear_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     test_names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight").as_dict()
-    write_fitq(fitq_path, recs, {"snapshot": "1.0", "partial": None, "names": test_names, "source": {"model_type": "test"}})
+    write_fitq(fitq_path, recs, {"snapshot": "2.0-dev", "partial": None, "names": test_names, "source": {"model_type": "test"}})
 
     arch = types.SimpleNamespace(layer_prefix=lambda l: f"model.layers.{l}.")
     with HxFile(fitq_path, device="cpu") as hx:
@@ -408,30 +408,19 @@ def test_has_history_and_has_ple_not_broken_by_base_class_methods():
     qwen4_ple_arch = _shell(DecoderArch, fq_settings.for_config({"model_type": "qwen4_moe"}))
     inkling_arch = _shell(Inkling2LoopArch, fq_settings.for_config({"model_type": "inkling2_loop"}))
 
-    # Dense Llama & Qwen3.8: has_history == False, eager_or_history == False, has_ple == False
+    # Dense Llama & Qwen3.8: has_history == False, has_ple == False
     for arch in (llama_arch, qwen38_arch):
         assert arch.has_history is False
         assert fq_eval_shards.arch_has_history(arch) is False
-        assert fq_eval_shards.arch_uses_eager_or_history(arch) is False
-        assert fq_eval._arch_uses_eager_or_history(arch) is False
         assert arch_has_ple_cache(arch) is False
-        # 1-GPU 16K eff_bs on 60 GiB free VRAM must NOT be throttled to 1 (matches multi-GPU!)
-        assert fq_eval_shards.batch_size_from_free_bytes(
-            None, 16384, 60 << 30, eager_or_history=fq_eval._arch_uses_eager_or_history(arch)
-        ) == 2
 
-    # Inkling-2: has_history == True, eager_or_history == True, has_ple == False
+    # Inkling-2: has_history == True, has_ple == False
     assert inkling_arch.has_history is True
     assert fq_eval_shards.arch_has_history(inkling_arch) is True
-    assert fq_eval_shards.arch_uses_eager_or_history(inkling_arch) is True
     assert arch_has_ple_cache(inkling_arch) is False
-    assert fq_eval_shards.batch_size_from_free_bytes(
-        None, 16384, 60 << 30, eager_or_history=fq_eval._arch_uses_eager_or_history(inkling_arch)
-    ) == 1
 
     # Qwen4 PLE (qwen4_exp): has_history == False, has_ple == True
     assert qwen4_ple_arch.has_history is False
-    assert fq_eval_shards.arch_uses_eager_or_history(qwen4_ple_arch) is False
     assert arch_has_ple_cache(qwen4_ple_arch) is True
 
 
@@ -444,12 +433,13 @@ def test_apply_hx_layer_exact_detaches_readonly_cpu_mmap(tmp_path: Path):
     blob.write_bytes(arr_orig.tobytes())
 
     arr_new = np.full((32,), 3.5, dtype=np.float32)
-    fitq_path = tmp_path / "ro_exact.fitq"
+    fitq_path = tmp_path / "ro_exact_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     test_names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight").as_dict()
     write_fitq(
         fitq_path,
         [ExactTensor("model.layers.0.input_layernorm.weight", torch.from_numpy(arr_new), role="norms")],
-        {"snapshot": "1.0", "partial": None, "names": test_names, "source": {"model_type": "test"}},
+        {"snapshot": "2.0-dev", "partial": None, "names": test_names, "source": {"model_type": "test"}},
     )
 
     class _NormLayer(nn.Module):

@@ -836,7 +836,7 @@ def check_calib_doc_overlap(
     return overlap_count, dict(sorted(by_dom.items()))
 
 
-def compute_ext11_diagnostics(
+def compute_token_diagnostics(
     scored: dict[str, Any],
     score_mask_np,
     *,
@@ -901,6 +901,9 @@ def compute_ext11_diagnostics(
                 "kl_mean": float(sum(float(by_sub_domain[k]["kl_mean"]) for k in cot_keys) / len(cot_keys)),
             }
     return diag or None
+
+
+compute_ext11_diagnostics = compute_token_diagnostics
 
 
 class EvalArgumentParser(argparse.ArgumentParser):
@@ -1014,9 +1017,9 @@ def format_eval_report(r: dict) -> str:
     a8_blk = r.get("a8_block_size")
     if act == "A8":
         if a8_blk is not None:
-            act_str = f"{act} (block-{int(a8_blk)}, FORMAT_2_DEV.md, {a8_n:,} rotated matrices)"
+            act_str = f"{act} (block-{int(a8_blk)}, FORMAT.md, {a8_n:,} rotated matrices)"
         else:
-            act_str = f"{act} (FORMAT.md §9.2, {a8_n:,} rotated matrices)"
+            act_str = f"{act} (FORMAT.md, {a8_n:,} rotated matrices)"
     else:
         act_str = f"{act} ({r.get('dtype', 'bf16')})"
     score_mode = str(r.get("score_tokens_mode", r.get("text", {}).get("score_tokens_mode", "all")))

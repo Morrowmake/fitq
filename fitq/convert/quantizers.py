@@ -214,35 +214,4 @@ class Plain8Quantizer(Quantizer):
         return BitCount(n_out * n_in * 8, n_out * (32 if self.fp32_scales else 16))
 
     def describe(self) -> dict:
-        return dict(kind="plain8", scale="fp16 refit (q H w)/(q H q) per row", centre=128)
-
-
-class Plain6Quantizer(Plain8Quantizer):
-    """Plain 6-bit (SPEC §5.8): u = round(W / s) + 32 clamped to 0..63 (every code legal, q = u - 32), one
-    fp16 scale per row s = fp16(absmax / 31) (the int6row rule on the rotated matrix). `last_u` holds the u6 values."""
-
-    kind = "plain6"
-    refit_row_scales = None
-
-    def __init__(self, tensor_name: str = "?"):
-        super().__init__(tensor_name)
-        self.k, self.minq, self.maxq = 6, 0, 63
-        self.headroom_q = 31.0
-
-    def fit_group(self, Wg, g0):
-        if not bool(torch.isfinite(Wg).all()):
-            raise HessianError(f"{self.tensor_name}: non-finite values in {self.kind} fit_group input")
-        amax = Wg.abs().amax(1, keepdim=True).clamp_min(1e-12)
-        s = fp16_round(amax / 31)
-        bad = ~torch.isfinite(s) | (s <= 0)
-        if bool(bad.any()):
-            raise ValueError(f"{self.tensor_name}: plain 6-bit row scale not representable in fp16 for "
-                             f"{int(bad.sum())} row(s) (all-zero or huge rows)")
-        self.s = s
-        self.z = torch.full_like(s, 32.0)
-
-    def bits(self, n_out, n_in):
-        return BitCount(n_out * n_in * 6, n_out * 16)
-
-    def describe(self) -> dict:
-        return dict(kind="plain6", scale="fp16 absmax/31 per row", centre=32)
+        return dict(kind="plain8", scale="fp32 refit (q H w)/(q H q) per row" if self.fp32_scales else "fp16 refit (q H w)/(q H q) per row", centre=128)

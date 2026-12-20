@@ -19,15 +19,13 @@ from fitq.format.hadamard import RHT
 
 
 def test_snapshot_a8_block_size_routing():
-    assert a8_block_size_for("1.0") is None
-    assert a8_block_size_for("0.2") is None
-    assert a8_block_size_for(None) is None
     assert a8_block_size_for("2.0-dev") == A8_BLOCK_SIZE_20 == 128
     assert a8_block_size_for("2.0") == 128
-    # Explicit meta.a8_block_size takes precedence over snapshot
+    assert a8_block_size_for(None) == 128
+    # Explicit meta.a8_block_size takes precedence over default
     assert a8_block_size_for("2.0-dev", meta={"a8_block_size": 512}) == 512
     assert a8_block_size_for("2.0-dev", meta={"a8_block_size": None}) is None
-    assert a8_block_size_for("1.0", meta={"a8_block_size": 128}) == 128
+    assert a8_block_size_for(None, meta={"a8_block_size": 128}) == 128
     with pytest.raises(ValueError, match="a8_block_size"):
         a8_block_size_for("2.0-dev", meta={"a8_block_size": 96})
 

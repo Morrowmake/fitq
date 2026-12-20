@@ -21,7 +21,7 @@ from fitq.budget import automap
 from fitq.budget import memory as mem
 from fitq.convert import hout as fq_hout
 from fitq.convert import hout_plan as fq_hout_plan
-from fitq.convert.arch import load_arch
+from fitq.convert.families import load_arch
 from fitq.convert.sources import ids_sha256
 
 
@@ -184,7 +184,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     est_d_1g = mem.estimate_conversion_resources(
         n_layers=info_d["n_layers"], hidden_size=info_d["hidden_size"],
         max_layer_params=info_d["max_layer_params"], max_linear_dim=info_d["max_linear_dim"],
-        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=False, calib_rows=128, seq_len=2048,
         total_params=info_d["total_params"],
         hout_dense_matrix_bytes=info_d["hout_dense_matrix_bytes"],
         orig_model_bytes=info_d["orig_model_bytes"], n_gpus=1,
@@ -192,7 +192,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     est_d_2g_legacy = mem.estimate_conversion_resources(
         n_layers=info_d["n_layers"], hidden_size=info_d["hidden_size"],
         max_layer_params=info_d["max_layer_params"], max_linear_dim=info_d["max_linear_dim"],
-        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=False, calib_rows=128, seq_len=2048,
         total_params=info_d["total_params"],
         hout_dense_matrix_bytes=info_d["hout_dense_matrix_bytes"],
         orig_model_bytes=info_d["orig_model_bytes"], n_gpus=2, shared_hout_reduce=False,
@@ -200,7 +200,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     est_d_2g = mem.estimate_conversion_resources(
         n_layers=info_d["n_layers"], hidden_size=info_d["hidden_size"],
         max_layer_params=info_d["max_layer_params"], max_linear_dim=info_d["max_linear_dim"],
-        is_moe=False, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=False, calib_rows=128, seq_len=2048,
         total_params=info_d["total_params"],
         hout_dense_matrix_bytes=info_d["hout_dense_matrix_bytes"],
         orig_model_bytes=info_d["orig_model_bytes"], n_gpus=2,
@@ -217,7 +217,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     est_m_1g = mem.estimate_conversion_resources(
         n_layers=info_m["n_layers"], hidden_size=info_m["hidden_size"],
         max_layer_params=info_m["max_layer_params"], max_linear_dim=info_m["max_linear_dim"],
-        is_moe=True, quality="standard", calib_rows=128, seq_len=2048,
+        is_moe=True, calib_rows=128, seq_len=2048,
         total_params=info_m["total_params"],
         hout_dense_matrix_bytes=info_m["hout_dense_matrix_bytes"],
         orig_model_bytes=info_m["orig_model_bytes"], n_gpus=1,
@@ -225,20 +225,7 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     assert est_m_1g["estimated_hout_matrix_gb"] < 5.0
     assert est_m_1g["estimated_scratch_ratio_orig"] < est_d_1g["estimated_scratch_ratio_orig"] * 0.5
 
-    # 3. --preset fast (1-sided): 0 dense H_out matrix and < 0.7x orig on BOTH wide Dense and MoE!
-    for info_x, is_m in ((info_d, False), (info_m, True)):
-        est_fast = mem.estimate_conversion_resources(
-            n_layers=info_x["n_layers"], hidden_size=info_x["hidden_size"],
-            max_layer_params=info_x["max_layer_params"], max_linear_dim=info_x["max_linear_dim"],
-            is_moe=is_m, quality="fast", calib_rows=128, seq_len=2048,
-            total_params=info_x["total_params"],
-            hout_dense_matrix_bytes=info_x["hout_dense_matrix_bytes"],
-            orig_model_bytes=info_x["orig_model_bytes"], n_gpus=2,
-        )
-        assert est_fast["estimated_hout_matrix_gb"] == 0.0
-        assert est_fast["estimated_scratch_ratio_orig"] < 0.7
-
-    # 4. fitq plan --json & table expose estimated_scratch_disk_gb and estimated_scratch_ratio_orig cleanly
+    # 3. fitq plan --json & table expose estimated_scratch_disk_gb and estimated_scratch_ratio_orig cleanly
     p_args_bal = fq_plan.parser().parse_args([str(dense_dir), "--bpw", "4.0", "--json"])
     plan_bal = fq_plan.compute_plan(dense_dir, fq_plan.parse_targeting_options(p_args_bal))
     ce_bal = plan_bal["summary"]["conversion_resources"]
@@ -246,12 +233,6 @@ def test_memory_dense_hout_matrix_sizing_and_scratch_ratio_orig(tmp_path: Path):
     assert ce_bal["estimated_scratch_disk_gb"] > 100.0
     tbl_bal = fq_plan.format_plan_table(plan_bal)
     assert "x orig)" in tbl_bal
-
-    p_args_fast = fq_plan.parser().parse_args([str(dense_dir), "--bpw", "4.0", "--quality", "fast", "--json"])
-    plan_fast = fq_plan.compute_plan(dense_dir, fq_plan.parse_targeting_options(p_args_fast))
-    ce_fast = plan_fast["summary"]["conversion_resources"]
-    assert ce_fast["estimated_hout_matrix_gb"] == 0.0
-    assert ce_fast["estimated_scratch_ratio_orig"] < 0.7
 
 
 # ----------------------------------------------------------------------------------------------------

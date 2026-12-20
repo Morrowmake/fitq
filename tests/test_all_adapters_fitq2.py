@@ -33,7 +33,7 @@ from safetensors.torch import save_file
 from fitq import plan as plan_mod
 from fitq.budget import automap
 from fitq.budget.inspect_model import AutoMapError, inspect_model
-from fitq.budget.probe_math import PROBE_SPECS_20, probe_points_for, select_probe_pair_for_budget
+from fitq.budget.probe_math import PROBE_SPECS_20
 from fitq.convert import driver as fitq_driver
 from fitq.convert import settings as fitq_settings
 from fitq.convert import widthmap as fitq_widthmap
@@ -51,32 +51,29 @@ from fitq.format.container import (
     SignVector,
     Writer,
     classify_shard_group,
-    plan_shards,
     read as fitq_read,
 )
 from fitq.format.tables import int8_rows, rows_refusal
 from fitq.verify import VerifyError, verify_target
 
-ALL_9_ADAPTER_FILES = (
+ALL_ADAPTER_FILES = (
     "decoder.py",
     "qwen35.py",
     "qwen4x.py",
     "inkling2.py",
     "glm5n.py",
-    "glimmer.py",
     "ergo.py",
     "hy_v4_flash.py",
     "deepseek_v41.py",
 )
 
-ALL_10_CODE_PATHS = (
+ALL_CODE_PATHS = (
     "decoder",
     "qwen35",
     "qwen4x",
     "inkling2_loop",
     "inkling2_small",
     "glm5n",
-    "glimmer",
     "ergo",
     "hy_v4_flash",
     "deepseek_v41",
@@ -152,7 +149,6 @@ def _run_driver_20_sharded(
         "--work", str(work_dir),
         "--device", device,
         "--calib-bs", "2",
-        "--quality-rows", "0",
         "--write-procs", "1",
         "--threads", "2",
         "--allow-lowbit",
@@ -345,12 +341,12 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
     """Verify ALL 9 family adapters (all 10 code_paths & all 18 model JSONs) under FITQ 2.0-dev:
     discovery, inspect_model FP32 scales, automap.generate + fitq plan parity, widthmap resolution,
     budget-matched probe brackets, and sharded Container v2 storage-group classification."""
-    # 1. Registry auto-discovery covers all 9 family files / 10 code paths
+    # 1. Registry auto-discovery covers all family files / code paths
     discovered = discover_family_code_paths(force=True)
-    for cp in ALL_10_CODE_PATHS:
+    for cp in ALL_CODE_PATHS:
         assert cp in discovered, f"missing code_path {cp!r} in registry: {sorted(discovered)}"
     fam_files = {Path(mod.replace(".", "/") + ".py").name for mod, _ in discovered.values()}
-    for fn in ALL_9_ADAPTER_FILES:
+    for fn in ALL_ADAPTER_FILES:
         assert fn in fam_files, f"adapter file {fn!r} not discovered via @register_family"
 
     # 2. Check all 18 profiles under FITQ 2.0-dev
@@ -363,13 +359,11 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         seen_code_paths.add(cp)
         mdir = _build_header_stub_for_settings(st, tmp_path / f"stub_{st.name}")
 
-        info_10 = inspect_model(mdir, model_settings=str(st.path), fmt="1.0")
         info_20 = inspect_model(mdir, model_settings=str(st.path), fmt="2.0-dev")
         assert info_20["units"], f"{st.name}: inspect_model returned 0 units"
         assert all(u.scale_bytes_per_row == 4 for u in info_20["units"]), f"{st.name}: expected FP32 scale_bytes_per_row=4"
-        assert all(u.scale_bytes_per_row == 2 for u in info_10["units"]), f"{st.name}: expected FP16 scale_bytes_per_row=2"
         assert info_20["lm_head_unit"].scale_bytes_per_row == 4
-        assert info_20["lm_head_bytes_plain8"] > info_10["lm_head_bytes_plain8"]
+        assert info_20["lm_head_bytes_plain8"] > 0
 
         # Table-bearing adapters expose fq2..fq6 in 2.0-dev (never t4/t6/packed4row)
         if cp in ("qwen4x", "hy_v4_flash", "deepseek_v41"):
@@ -421,7 +415,7 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         finally:
             fitq_codes.set_snapshot(prev_snap)
 
-    assert set(ALL_10_CODE_PATHS).issubset(seen_code_paths)
+    assert set(ALL_CODE_PATHS).issubset(seen_code_paths)
 
     # 3. Sharded Container v2 storage-group classification (including MTP dense/experts/signs & glm5n layer-45 MTP)
     shard_cases = [
@@ -450,13 +444,8 @@ def test_all_9_adapters_fitq2_static_discovery_automap_widthmap_and_shards(tmp_p
         got_grp = classify_shard_group(tname, ent)
         assert got_grp == want_grp, f"classify_shard_group({tname!r}) = {got_grp!r}, expected {want_grp!r}"
 
-    # 4. Budget-matched probe brackets across FITQ 2.0-dev operating points
-    for bpw_v, want_pair in ((1.25, "fq0p5_fq1p75"), (2.0, "fq1_fq2p5"), (3.2, "fq2_fq4"), (4.5, "fq3_fq5")):
-        pair_name = select_probe_pair_for_budget(bpw_v, fmt="2.0-dev")
-        assert pair_name == want_pair
-        pts = probe_points_for(pair_name, fmt="2.0-dev")
-        for spec_name in pts.values():
-            assert spec_name in PROBE_SPECS_20
+    # 4. Calibrated FITQ 2.0-dev stand-in probe specs cover all 15 trellis codes
+    assert len(PROBE_SPECS_20) == 15
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -478,7 +467,7 @@ def test_fitq2_adapter_planted_faults_all_red(tmp_path: Path):
     prev_snap = fitq_codes.SNAPSHOT
     try:
         fitq_codes.set_snapshot("2.0-dev")
-        with pytest.raises(SystemExit):
+        with pytest.raises((SystemExit, ValueError)):
             fitq_widthmap.width_choice("t4", c_fq4, None, "auto")
     finally:
         fitq_codes.set_snapshot(prev_snap)
@@ -501,9 +490,11 @@ def test_fitq2_adapter_planted_faults_all_red(tmp_path: Path):
         sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="attn",
     )
     w = Writer(bad_dir, tmp_path / "sp_bad", names=NAMES_01)
-    w.add(rec_fp16)
-    with pytest.raises(HxFormatError, match="FP32 linear s_row"):
-        w.close({"snapshot": "2.0-dev", "names": NAMES_01.as_dict(), "partial": None})
+    try:
+        with pytest.raises(HxFormatError, match="fp32"):
+            w.add(rec_fp16)
+    finally:
+        w.abort()
 
 
 # ----------------------------------------------------------------------------------------------------
@@ -1160,7 +1151,7 @@ def test_gpu_e2e_fitq2_sharded_convert_verify_eval_all_9_adapters(
     assert rec["snapshot"] == "2.0-dev"
     assert rec["shards"] >= 2, f"{adapter_name}: expected sharded v2 output, got {rec['shards']} shards"
     assert "fq4" in rec["codes"], f"{adapter_name}: expected fq4 codes in v2 output, got {rec['codes']}"
-    assert not (set(rec["codes"]) & set(fitq_codes.CODES_10)), f"{adapter_name}: FITQ 1.0 codes leaked: {rec['codes']}"
+    assert not (set(rec["codes"]) & set(fitq_codes.LEGACY_FITQ10_CODES)), f"{adapter_name}: FITQ 1.0 codes leaked: {rec['codes']}"
 
     with fitq_read(out_dir, device="cuda") as hx:
         got_groups = {s.get("group") for s in hx.shards}
@@ -1196,8 +1187,9 @@ def test_gpu_e2e_fitq2_sharded_convert_verify_eval_all_9_adapters(
             f"(good={kl_a8:.6f}, permuted={kl_bad:.6f})"
         )
 
-    # 5. Planted-fault RED: flipping 1 bit in a v2 shard MUST fail verify_target
-    first_shard = next(out_dir.glob("*.fitq.shard"))
+    # 5. Planted-fault RED: flipping 1 bit in a v2 safetensors shard MUST fail verify_target
+    assert (out_dir / "fitq_manifest.json").is_file(), f"{adapter_name}: missing fitq_manifest.json"
+    first_shard = next(out_dir.glob("*.safetensors"))
     orig_bytes = first_shard.read_bytes()
     try:
         corrupted = bytearray(orig_bytes)

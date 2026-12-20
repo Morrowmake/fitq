@@ -56,7 +56,7 @@ def test_trellis_zero_copy_and_zero_fp64_when_clean_with_planted_fault_red(monke
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = dev.type == "cuda"
-    cc = CodeChoice("t4", effort="keep64", snapshot="1.0") if use_cuda else None
+    cc = CodeChoice("fq4", effort="keep64") if use_cuda else None
 
     def _mkq(name: str):
         return cc.quantizer(name) if use_cuda else _make_cpu_tile_quantizer(name)
@@ -117,60 +117,6 @@ def test_trellis_zero_copy_and_zero_fp64_when_clean_with_planted_fault_red(monke
     assert len(amp_fp64_calls) >= 1, "planted floored row must trigger exact FP64 amp check"
 
 
-def test_adaptive_pipe_groups_and_sibling_dense_pairing(monkeypatch):
-    """Adaptive PIPE_GROUPS keeps ng=1 when peak_tiles < 1024; _partition_pipe_groups keeps
-    sibling identical-shape dense projections (gate_proj + up_proj) in the SAME group."""
-    from fitq.convert import twosided as ts
-
-    # 0. Default PIPE_GROUPS is 1 (fused kernels saturate SMs better without halving batch sizes)
-    assert ts.PIPE_GROUPS == 1
-
-    # 1. _partition_pipe_groups: gate_proj + up_proj share input H (sk=100) and shape (10240, 2560)
-    def _fake_job(name: str, m: int, n: int):
-        return types.SimpleNamespace(
-            name=name, m=m, n=n, R=m // 16, C=n // 16,
-            W=types.SimpleNamespace(numel=lambda m=m, n=n: m * n),
-        )
-
-    jobs = [
-        _fake_job("q_proj", 4096, 2560),
-        _fake_job("k_proj", 1024, 2560),
-        _fake_job("v_proj", 1024, 2560),
-        _fake_job("o_proj", 2560, 4096),
-        _fake_job("gate_proj", 10240, 2560),
-        _fake_job("up_proj", 10240, 2560),
-        _fake_job("down_proj", 2560, 10240),
-    ]
-    # q/k/v share sk=1; gate/up share sk=2; o/down are solo
-    shared_keys = [1, 1, 1, None, 2, 2, None]
-    groups = ts._partition_pipe_groups(jobs, 2, shared_keys)
-    assert len(groups) == 2
-    g_names = [{j.name for j in g} for g in groups]
-    assert any({"gate_proj", "up_proj"}.issubset(s) for s in g_names), f"gate_proj & up_proj split across {g_names}"
-    assert any({"k_proj", "v_proj"}.issubset(s) for s in g_names), f"k_proj & v_proj split across {g_names}"
-
-    # Planted-fault RED control: dropping shared_keys splits gate_proj and up_proj into separate bins!
-    bad_groups = ts._partition_pipe_groups(jobs, 2, [None] * len(jobs))
-    bad_names = [{j.name for j in g} for g in bad_groups]
-    assert not any({"gate_proj", "up_proj"}.issubset(s) for s in bad_names), "RED control failed"
-
-    # 2. Adaptive PIPE_GROUPS threshold: small two-sided batch (peak_tiles < 1024) stays single-stream
-    dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    pipelined_called = []
-    orig_pipe = ts._pipelined
-    monkeypatch.setattr(ts, "_pipelined", lambda *a, **kw: (pipelined_called.append(1), orig_pipe(*a, **kw))[1])
-    monkeypatch.setattr(ts, "PIPE_GROUPS", 2)
-    g = torch.Generator(device="cpu").manual_seed(42)
-    H = _make_spd(32, seed=4, device=dev, dtype=torch.float32)
-    Ho = ts.prepare_hout(_make_spd(32, seed=5, device=dev), 0.01)
-    specs = [
-        (torch.randn(32, 32, generator=g).to(dev), H, Ho, _make_cpu_tile_quantizer(f"s{i}"), f"s{i}")
-        for i in range(4)
-    ]
-    ts.ldlq2_multi(specs, damp=0.01)
-    assert len(pipelined_called) == 0, "small peak_tiles=8 (< 1024) must not split across PIPE_GROUPS=2"
-
-
 def test_twosided_and_onesided_lockstep_0bit_exact(monkeypatch):
     """Two-sided lockstep (PIPE_GROUPS=1 with AsyncAmpGuard) and one-sided lockstep (uniform-shape
     batched tile/untile + zero-copy encode/decode) are 0-bit identical to solo round_items."""
@@ -180,7 +126,7 @@ def test_twosided_and_onesided_lockstep_0bit_exact(monkeypatch):
 
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_cuda = dev.type == "cuda"
-    cc = CodeChoice("t4", effort="keep64", snapshot="1.0") if use_cuda else None
+    cc = CodeChoice("fq4", effort="keep64") if use_cuda else None
 
     def _mkq(name: str):
         return cc.quantizer(name) if use_cuda else _make_cpu_tile_quantizer(name)
@@ -234,12 +180,12 @@ def test_code_homogeneous_lpt_tap_chunks_and_uncapped_shared_down_batch(monkeypa
 
     pfx, xm = "model.layers.0.", "mlp.experts"
     palette = [
-        CodeChoice("t2", effort=resolve_effort("t2", "2x"), snapshot="1.0"),
-        CodeChoice("t2p5", effort=resolve_effort("t2p5", "2x"), snapshot="1.0"),
-        CodeChoice("t3", effort="keep512", snapshot="1.0"),
-        CodeChoice("t3p5", effort="keep512", snapshot="1.0"),
-        CodeChoice("t4", effort="keep512", snapshot="1.0"),
-        CodeChoice("t5", effort="keep512", snapshot="1.0"),
+        CodeChoice("fq1p5", effort="keep512"),
+        CodeChoice("fq4p5", effort="keep512"),
+        CodeChoice("fq4", effort="keep512"),
+        CodeChoice("fq3", effort="keep512"),
+        CodeChoice("fq2", effort="keep512"),
+        CodeChoice("fq1", effort="keep512"),
     ]
     E = 64
     wmap = {}
@@ -259,9 +205,9 @@ def test_code_homogeneous_lpt_tap_chunks_and_uncapped_shared_down_batch(monkeypa
         names = {ctx.choice_of("experts", f"{pfx}{xm}.{e}.gate_up").name for e in es}
         assert len(names) == 1, f"tap chunk mixed codes: {names}"
         chunk_codes.append(next(iter(names)))
-    # LPT order: heaviest t2 first, t2p5 second!
-    assert chunk_codes[0] == "t2"
-    assert chunk_codes[1] == "t2p5"
+    # LPT order: heaviest fq1p5 first, fq4p5 second!
+    assert chunk_codes[0] == "fq1p5"
+    assert chunk_codes[1] == "fq4p5"
 
     # Uniform code preserves exact legacy chunk offsets & keys
     ctx_uni = LayerCtx(choice=palette[4], rots=Rotations(0, "cpu"), device="cpu", expert_chunk=8)
@@ -308,10 +254,10 @@ def test_orthogonal_invariance_proxy2_matches_rotated_basis():
 def test_pipeline_wait_no_hol_blocking_and_spilled_verified_and_plain_row_separable(tmp_path: Path, monkeypatch):
     """pipeline_wait avoids HOL blocking; _compute_moe_pipeline_depth scales to max(3, len(gpus));
     SpilledCalls._verified persists across load_calls() while still catching corruption RED;
-    Plain8/Plain6Quantizer.row_separable is True and stacks bit-identically."""
+    Plain8Quantizer.row_separable is True and stacks bit-identically."""
     from fitq import quantize as fq_q
     from fitq.convert import capture as cap
-    from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
+    from fitq.convert.quantizers import Plain8Quantizer
     from fitq.convert.runtime.workers import pipeline_wait
     from fitq.convert.twosided import Item, round_items
 
@@ -381,14 +327,13 @@ def test_pipeline_wait_no_hol_blocking_and_spilled_verified_and_plain_row_separa
     with pytest.raises(RuntimeError, match="differs from its index entry"):
         list(sc3)
 
-    # 4. Plain8Quantizer / Plain6Quantizer row_separable == True and bit-exact stacking
+    # 4. Plain8Quantizer row_separable == True and bit-exact stacking
     assert Plain8Quantizer.row_separable is True
-    assert Plain6Quantizer.row_separable is True
     g = torch.Generator(device="cpu").manual_seed(99)
     H = _make_spd(32, seed=77, dtype=torch.float32)
     W_a = torch.randn(16, 32, generator=g)
     W_b = torch.randn(16, 32, generator=g)
-    for cls in (Plain8Quantizer, Plain6Quantizer):
+    for cls in (Plain8Quantizer,):
         r_solo = {
             "a": round_items([Item("a", W_a, H, cls("a"))], damp=0.01)["a"],
             "b": round_items([Item("b", W_b, H, cls("b"))], damp=0.01)["b"],

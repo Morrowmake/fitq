@@ -41,7 +41,8 @@ FIXED = ("head_chunk", "expert_chunk")
 # and per claim (--tap-chunk)
 CHUNKING = FIXED + ("tap_chunk",)
 MAX_BATCH_TOKENS = 32768   # max --calib-bs x row length per batch
-MOE_KEEP_10 = 512   # default routed-expert beam keep for t3p5/t4/t5/t6 in FITQ 1.0
+MOE_KEEP_DEFAULT = 512   # default routed-expert beam keep for fq3p5..fq6 in FITQ 2.0
+MOE_KEEP_10 = MOE_KEEP_DEFAULT
 
 
 class _ExplicitRotInMaxAction(argparse.Action):
@@ -53,12 +54,11 @@ class _ExplicitRotInMaxAction(argparse.Action):
 
 
 def effective_rot_in_max(a) -> int | None:
-    """Resolved --rot-in-max: 128 default on FITQ 2.0-dev (all-128x128), uncapped/model-recipe on 1.0,
-    or explicit --rot-in-max (0 = uncapped) / --single-node opt-in."""
+    """Resolved --rot-in-max: 128 default on FITQ 2.0 (all-128x128), or explicit --rot-in-max (0 = uncapped) / --single-node opt-in."""
     try:
         return resolve_rot_in_max(
             getattr(a, "rot_in_max", DEFAULTS["rot_in_max"]),
-            fitq_fmt=str(getattr(a, "format", "1.0")),
+            fitq_fmt=str(getattr(a, "format", "2.0-dev")),
             single_node=bool(getattr(a, "single_node", False)),
             explicit=bool(getattr(a, "_rot_in_max_explicit", False)),
         )
@@ -67,21 +67,21 @@ def effective_rot_in_max(a) -> int | None:
 
 
 def effective_moe_keep(a) -> int:
-    """Resolved --moe-keep for this run: explicit CLI value if given (>= 0; 0 = off), else 512 in FITQ 1.0/2.0-dev and 0 in 0.1/0.2."""
+    """Resolved --moe-keep for this run: explicit CLI value if given (>= 0; 0 = off), else 512."""
     v = getattr(a, "moe_keep", None)
     if v is not None:
         if v < 0:
             raise SystemExit(f"--moe-keep {v}: must be >= 0 (0 = off / full spec keep)")
         return int(v)
-    return MOE_KEEP_10 if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else 0
+    return MOE_KEEP_DEFAULT
 
 
 def effective_moe_experts(a) -> str:
-    """Resolved --moe-experts: explicit CLI value if given, else 'onesided' in FITQ 1.0/2.0-dev and 'twosided' in legacy formats."""
+    """Resolved --moe-experts: explicit CLI value if given, else 'onesided'."""
     v = getattr(a, "moe_experts", None)
     if v is not None:
         return v
-    return "onesided" if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else "twosided"
+    return "onesided"
 
 
 def effective_hout_experts(a) -> str:
@@ -107,29 +107,24 @@ def vision_record(name: str, tensor: torch.Tensor, mode: str):
         return vrec
     if mode == "plain8":
         if tensor.shape[0] % 16 == 0 and tensor.shape[1] % 16 == 0:
-            from fitq.format import codes as _codes
-            if _codes.SNAPSHOT == "2.0-dev":
-                from fitq.format.tables import SCALE_FLOOR
-                with torch.no_grad():
-                    Ef = tensor.float()
-                    s = Ef.abs().amax(1, keepdim=True) / 127.0
-                    s = torch.where(s == 0, torch.full_like(s, SCALE_FLOOR), s)
-                    if not bool((torch.isfinite(s) & (s > 0)).all()):
-                        raise ValueError(f"{name}: non-finite or non-positive fp32 row scale")
-                    q = torch.round(Ef / s).clamp(-127, 127) + 0.0
-                    u8 = (q + 128).to(torch.uint8).cpu()
-                    s_row = s.view(-1).to(torch.float32).cpu()
-                return Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=u8, s_row=s_row,
-                                    sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="vision")
-            vrec, _ = int8_rows(name, tensor, role="vision")
-            return Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=vrec.data, s_row=vrec.scale,
+            from fitq.format.tables import SCALE_FLOOR
+            with torch.no_grad():
+                Ef = tensor.float()
+                s = Ef.abs().amax(1, keepdim=True) / 127.0
+                s = torch.where(s == 0, torch.full_like(s, SCALE_FLOOR), s)
+                if not bool((torch.isfinite(s) & (s > 0)).all()):
+                    raise ValueError(f"{name}: non-finite or non-positive fp32 row scale")
+                q = torch.round(Ef / s).clamp(-127, 127) + 0.0
+                u8 = (q + 128).to(torch.uint8).cpu()
+                s_row = s.view(-1).to(torch.float32).cpu()
+            return Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=u8, s_row=s_row,
                                 sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="vision")
         return ExactTensor(name=name, tensor=tensor, role="vision")
     raise SystemExit(f"--vision {mode!r}: expected exact, int8row, or plain8")
 
 
 def _bits_arg(raw: str) -> int | float:
-    """Parse --bits for argparse: accepts FITQ 1.0 (2..6) and 2.0-dev (0.5..6) widths; snapshot is enforced in driver."""
+    """Parse --bits for argparse: accepts FITQ 2.0 (0.5..6) widths."""
     from fitq.format.codes import parse_bits
     try:
         return parse_bits(raw, snapshot="2.0-dev")
@@ -153,20 +148,20 @@ def parser():
     p.add_argument("--model-settings", default=None, metavar="FILE",
                    help="the model's settings file (fitq/format/models/*.json; default: the one whose match.model_type "
                         "holds config.json's model_type); names and choices only, not a recipe key")
-    p.add_argument("--bits", type=_bits_arg, required=True, metavar="{2,2.5,3,3.5,4,5,6}",
-                   help="target FITQ trellis bit-width (2, 2.5, 3, 3.5, 4, 5, 6)")
-    p.add_argument("--out", required=True, help="output model folder: model.fitq + the model's tokenizer / chat template "
-                                                "/ config files (copied byte-exact, hashes in the header)")
+    p.add_argument("--bits", type=_bits_arg, required=True, metavar="{0.5..6}",
+                   help="target FITQ 2.0 trellis bit-width (0.5, 0.75, 1, 1.25, 1.5, 1.75, 2, 2.5, 3, 3.5, 4, 4.5, 5, 5.5, 6)")
+    p.add_argument("--out", required=True, help="output FITQ 2.0 model folder (fitq_manifest.json + .safetensors + "
+                                                "tokenizer / chat template / config files copied byte-exact)")
     p.add_argument("--text", default=None, help="tokenized calibration text directory (tokens.pt + manifest.json)")
     p.add_argument("--coverage", default=None, help="MoE: calibration coverage pool dir | auto | none")
     p.add_argument("--hout", default=None, help="output statistics from fitq.convert.hout (default: built in --work)")
     p.add_argument("--hout-internal", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--work", default=None, help="work directory (default: <out>.work); place on fast local storage")
     p.add_argument("--keep-work", action="store_true",
-                   help="retain the <out>.work directory after final model.fitq write and verification succeed "
+                   help="retain the <out>.work directory after final checkpoint write and verification succeed "
                         "(default: remove <out>.work after verification; never deleted on partial/budget exit 3 or error)")
     p.add_argument("--low-disk", action="store_true",
-                   help="delete each work/layers/*.pt checkpoint immediately after copying its bytes into model.fitq "
+                   help="delete each work/layers/*.pt checkpoint immediately after copying its bytes into the output "
                         "(disables crash-resume during final assembly; cannot be combined with --keep-work)")
     p.add_argument("--defer-work-cleanup", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--transient", default=None,
@@ -175,17 +170,15 @@ def parser():
     p.add_argument("--device", default="cuda")
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--code", default=None,
-                   help="FITQ trellis code for --bits (default: t2 / t2p5 / t3 / t3p5 / t4 / t5 / t6)")
-    p.add_argument("--format", default="1.0", choices=["1.0", "2.0-dev"],
-                   help="FITQ container format snapshot (default: 1.0; '2.0-dev' enables draft FITQ 2.0 fq0p5..fq6 "
-                        "codebooks, FP32 linear row scales, and explicit meta.required_features)")
+                   help="FITQ 2.0 trellis code for --bits (default: fq0p5 .. fq6)")
+    p.add_argument("--format", default="2.0-dev", choices=["2.0-dev", "2.0"],
+                   help="FITQ 2.0 format identifier (default: 2.0-dev; '2.0' accepted as alias)")
     p.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
-                   help="cyclic tail-biting multi-start count for FITQ 2.0-dev codes (default: 1; 2 or 4 opt-in)")
+                   help="cyclic tail-biting multi-start count for FITQ 2.0 codes (default: 1; 2 or 4 opt-in)")
     p.add_argument("--allow-lowbit", action="store_true",
-                   help="allow more than 1e9 weights at 2 / 2.5 bits in a single run")
+                   help="retained as a no-op flag for CLI compatibility")
     p.add_argument("--effort", default=DEFAULTS["effort"],
-                   help="search effort label: 1x (default), 2x (asymmetric per-code max effort: t2=2048, t2p5=1024, "
-                        "t3=512 constrained, t3p5..t6=1024 dense / --moe-keep routed), 4x (where defined), or keep<N> "
+                   help="search effort label: 1x (default), fast (half-width beam), 2x, or keep<N> "
                         "(pins literal beam keep N at the spec's default unit). Recorded in every tensor entry")
     p.add_argument("--kernel", default=DEFAULTS["kernel"], choices=["auto", "generic"])
     p.add_argument("--seed", type=int, default=DEFAULTS["seed"], help="rotation sign seed")
@@ -203,8 +196,7 @@ def parser():
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
     p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"], action=_ExplicitRotInMaxAction,
-                   help="cap of the input Hadamard block size for all inputs (default: 128 on 2.0-dev for all-128x128, "
-                        "largest power-of-2 divisor of K on 1.0; pass 0 for uncapped)")
+                   help="cap of the input Hadamard block size for all inputs (default: 128 on FITQ 2.0; pass 0 for uncapped)")
     p.add_argument("--single-node", action="store_true",
                    help="opt-in wide input Hadamard blocks on row-parallel inputs (o_proj, out_proj, down_proj, down) "
                         "for 1-2 node deployments (default caps cut inputs at 128 for out-of-the-box multi-node TP)")
@@ -230,13 +222,10 @@ def parser():
     p.add_argument("--hout-kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only KL mask policy for H_out: auto (default) | off")
     p.add_argument("--role-code", action="append", default=[],
-                   metavar="ROLE=CODE[:EFFORT]|ROLE=plain8|ROLE=plain6|ROLE=exact|experts=asis",
-                   help="per-role code of the trunk (policy, per-tensor widths; repeatable): ROLE one of the "
-                        "model's packed trunk roles (settings role_code_roles, e.g. attn, linear_attn, mlp, shared, "
-                        "experts); CODE a code "
-                        "(t2..t6) with its effort, plain8 (8-bit, one-sided), or exact (as shipped, from the checkpoint; "
-                        "not for experts; experts take plain8 or trellis codes); other roles keep --bits / --code; "
-                        "MTP layers keep --mtp, the head --head")
+                   metavar="ROLE=CODE[:EFFORT]|ROLE=plain8|ROLE=exact",
+                   help="per-role code of the trunk (repeatable): ROLE one of the model's packed trunk roles "
+                        "(e.g. attn, linear_attn, mlp, shared, experts); CODE a FITQ 2.0 code (fq0p5..fq6) with its "
+                        "effort, plain8 (8-bit, one-sided), or exact (as shipped; not for experts)")
     p.add_argument("--width-map", default=None, metavar="FILE",
                    help="budget mode: per-tensor / per-group widths (qf-widthmap/1 JSON; fitq/convert/widthmap.py); wins "
                         "over --role-code and over the --protect floor (tiny-exact still applies)")
@@ -250,15 +239,6 @@ def parser():
     p.add_argument("--protect-tiny-exempt", default="", metavar="ROLE[,ROLE]",
                    help="--protect: comma-separated trunk roles exempt from the tiny-exact override (keep the "
                         "role table or width map width instead; e.g. `mixer,ple_proj`)")
-    p.add_argument("--layer-diag", action="store_true",
-                   help="enable per-layer quality diagnostic (fitq/convert/quality.py; off by default; also enabled "
-                        "implicitly when --dense-only is given)")
-    p.add_argument("--quality-rows", type=int, default=4,
-                   help="per-layer quality diagnostic (when --layer-diag is on): "
-                        "calibration rows held for it (0 = off); does not alter output weights")
-    p.add_argument("--quality-tokens", type=int, default=256, help="--quality-rows: first positions of each held row")
-    p.add_argument("--quality-warn", type=float, default=2.0,
-                   help="emit a quality warning when a layer's isolated error is > this x the median of its neighbours")
     p.add_argument("--expert-stats", default="blend", choices=["blend", "routed", "all"],
                    help="routed-expert input statistics: blend = routed tokens shrunk toward layer-wide tokens by "
                         "coverage (default) | routed = routed tokens only | all = all tokens of the layer")
@@ -275,15 +255,15 @@ def parser():
                         "or twosided; dense linears follow --moe-dense; --rounding onesided forces one-sided everywhere")
     p.add_argument("--moe-keep", type=int, default=None, metavar="N", help=argparse.SUPPRESS)
     p.add_argument("--mtp", default=DEFAULTS["mtp"], type=ends_value("mtp"), metavar="packed4|asshipped|omit|CODE[:EFFORT]",
-                   help="MTP / drafting block: packed4 (default) = packed with the 4-bit code (t4), two-sided "
-                        "(needs MTP output statistics); CODE[:EFFORT] = any FITQ code; asshipped = stored exact "
-                        "(source dtype); omit = omit all mtp.* tensors (for external drafters such as DFlash2)")
+                   help="MTP / drafting block: packed4 (default) = packed with fq4, two-sided (needs MTP output "
+                        "statistics); CODE[:EFFORT] = any FITQ 2.0 code; asshipped = stored exact (source dtype); "
+                        "omit = omit all mtp.* tensors (for external drafters such as DFlash2)")
     p.add_argument("--mtp-code", default=None, type=ends_value("mtp"), metavar="CODE[:EFFORT]",
-                   help="--mtp packed4: explicit 4-bit code for the drafting block (equivalent to --mtp CODE[:EFFORT])")
+                   help="--mtp packed4: explicit code for the drafting block (equivalent to --mtp CODE[:EFFORT])")
     p.add_argument("--head", default=DEFAULTS["head"], type=ends_value("head"),
                    metavar="plain8|int8row|exact|packed4|CODE[:EFFORT]",
                    help="output layer (lm_head): plain8 (default), int8row (non-rotated per-row int8; required for "
-                        "non-16-aligned shapes), exact (source dtype), packed4 (4-bit trellis), or CODE[:EFFORT]; "
+                        "non-16-aligned shapes), exact (source dtype), packed4 (fq4), or CODE[:EFFORT]; "
                         "uses one-sided LDLQ on the head Hessian for rotated/packed modes")
     p.add_argument("--table", default=DEFAULTS["table"], type=ends_value("table"),
                    metavar="exact|int8row|CODE[:EFFORT]",
@@ -298,8 +278,6 @@ def parser():
     p.add_argument("--with-ends", action="store_true",
                    help="with --layers (last layer included, all layers forwarded): also include MTP, output layer, "
                         "embedding, and all non-decoder tensors")
-    p.add_argument("--mode", default="streamed", choices=["streamed", "inmemory"])
-    p.add_argument("--chunk-layers", type=int, default=2, help="--mode inmemory: layers built and kept per chunk")
     p.add_argument("--fingerprint", action="store_true",
                    help="also write original-basis weight fingerprints per layer")
     p.add_argument("--budget-min", type=float, default=None, help="stop (exit 3, resumable) before exceeding this")
@@ -310,20 +288,16 @@ def parser():
                    help="card worker of a running --expert-workers conversion (same command and work dir): rounds "
                         "the expert chunks it claims, writes nothing else")
     p.add_argument("--stop-before-write", action="store_true",
-                   help="exit 4 once all layers are quantized and saved, before assembling model.fitq (rerun the same "
+                   help="exit 4 once all layers are quantized and saved, before assembling output files (rerun the same "
                         "command with --device cpu to assemble without a GPU)")
     p.add_argument("--write-procs", type=int, default=None,
-                   help="worker processes for model.fitq assembly (byte-identical output for any count; 1 = serial; "
+                   help="worker processes for final checkpoint assembly (byte-identical output for any count; 1 = serial; "
                         "default: up to 12 x 2 threads). Not a signature input")
     p.add_argument("--write-threads", type=int, default=2,
                    help="--write-procs > 1: torch / OpenMP threads per write process (serial write uses --threads)")
-    p.add_argument("--write-reuse", default=None, metavar="INDEX",
-                   help="fitq.convert.reuse index of a finished reference file: reuse byte-identical records instead "
-                        "of re-encoding (verified by sha256; off by default)")
     p.add_argument("--shard-gb", type=float, default=0.0, metavar="GIB",
-                   help="FITQ 2.x only: split payload into <= GIB GiB *.fitq.shard files grouped by storage tier "
-                        "(native/core/experts/mtp/vision/tables) with a header-only model.fitq entry point; "
-                        "0 = single file (default). Not a signature input")
+                   help="split FITQ 2.0 safetensors payload into <= GIB GiB shards (0 = single model.safetensors; "
+                        "not a signature input)")
     p.add_argument("--read-threads", type=int, default=4,
                    help="threads reading each decoder layer's checkpoint tensors in 64 MiB pieces (0 = single-threaded)")
     p.add_argument("--idle-exit-min", type=float, default=None,
@@ -436,22 +410,18 @@ KIND_DEFAULTS = {"dense": {"upstream_lambda": 0.5, "upstream_rho": 0.25}, "moe":
 
 
 def code_set_of(a) -> str:
-    """the code set ("0.1" / "0.2") of the run's --format (1.0 runs take every 0.2 code and kind)"""
+    """Return the FITQ 2.0 code set snapshot of the run's ``--format``."""
     from fitq.format.codes import code_set
-    return code_set(getattr(a, "format", "0.1"))
+    return code_set(getattr(a, "format", "2.0-dev"))
 
 
 def kind_defaults(a, st, argv) -> None:
     a.upstream_lambda = float(getattr(a, "upstream_lambda", 0.0))
     a.upstream_rho = float(getattr(a, "upstream_rho", 0.0))
-    if code_set_of(a) not in ("0.2", "1.0", "2.0-dev"):
-        return
     dests = {x.dest: x.option_strings for x in parser()._actions if x.option_strings}
     given = set(sys.argv[1:] if argv is None else argv)
     kind = "moe" if st.moe else "dense"
     if kind == "dense":
-        if a.mode != "streamed":
-            return
         if os.environ.get("FITQ_UPSTREAM", "1").strip().lower() in ("0", "false", "no", "off"):
             return
     for k, v in KIND_DEFAULTS[kind].items():
@@ -465,21 +435,20 @@ def kind_defaults(a, st, argv) -> None:
 def role_checks(a, moe: bool) -> None:
     """Startup refusals of a process's role switches (lead --expert-workers [--pipeline K], card --worker, --dense-only,
     the correction), from the arguments and the model kind alone; drivers check their emitted lines with it."""
-    if a.pipeline < 0 or (a.pipeline and (not a.expert_workers or a.mode != "streamed")):
-        raise SystemExit(f"--pipeline {a.pipeline}: K >= 1 is for the lead of a streamed conversion with card "
-                         f"workers (--expert-workers, --mode streamed; --worker processes take no --pipeline); "
-                         f"0 = off")
+    if a.pipeline < 0 or (a.pipeline and not a.expert_workers):
+        raise SystemExit(f"--pipeline {a.pipeline}: K >= 1 is for the lead of a conversion with card "
+                         f"workers (--expert-workers; --worker processes take no --pipeline); 0 = off")
     up_l, up_r = getattr(a, "upstream_lambda", 0.0), getattr(a, "upstream_rho", 0.0)
-    if (up_l or up_r) and (up_l < 0 or up_r < 0 or a.mode != "streamed" or a.pipeline):
-        raise SystemExit("upstream error correction requires --mode streamed and --pipeline 0 (the compressed "
+    if (up_l or up_r) and (up_l < 0 or up_r < 0 or a.pipeline):
+        raise SystemExit("upstream error correction requires --pipeline 0 (the compressed "
                          "stream of layer l must exist before layer l+1's capture)")
-    if a.dense_only and (not a.layers or a.expert_workers or a.worker or a.mode != "streamed"):
-        raise SystemExit("--dense-only: a check of some --layers in one streamed process (no workers), no file")
+    if a.dense_only and (not a.layers or a.expert_workers or a.worker):
+        raise SystemExit("--dense-only: a check of some --layers in one process (no workers), no file")
     if a.worker and a.expert_workers:
         raise SystemExit("--worker and --expert-workers are exclusive (one lead, any number of workers)")
     k = getattr(a, "capture_shards", 1)
-    if k < 1 or (k > 1 and (a.mode != "streamed" or a.round_from)):
-        raise SystemExit(f"--capture-shards {k}: K >= 1; K > 1 only for a streamed capture and not with --round-from")
+    if k < 1 or (k > 1 and a.round_from):
+        raise SystemExit(f"--capture-shards {k}: K >= 1; K > 1 not allowed with --round-from")
 
 
 def _mtp_ctx(ctx, mtp_choice, a):
@@ -507,8 +476,7 @@ def effective_starts(a) -> int:
 
 def recipe_of(a, choice, st=None) -> dict:
     defaults = dict(model_defaults(st))
-    if getattr(a, "format", "1.0") == "2.0-dev":
-        defaults["rot_in_max"] = resolve_rot_in_max(defaults.get("rot_in_max"), fitq_fmt="2.0-dev")
+    defaults["rot_in_max"] = resolve_rot_in_max(defaults.get("rot_in_max"), fitq_fmt="2.0-dev")
     if a.onesided is None:
         a.onesided = defaults["onesided"]
     a.rot_in_max = effective_rot_in_max(a)
@@ -516,26 +484,24 @@ def recipe_of(a, choice, st=None) -> dict:
         a.rot_in_sharded_max = None
     else:
         a.rot_in_sharded_max = validate_rot_in_sharded_max(getattr(a, "rot_in_sharded_max", DEFAULTS["rot_in_sharded_max"]))
-    r = {k: canonical_value(getattr(a, k)) if k in CODE_OPTS else getattr(a, k, DEFAULTS[k]) for k in DEFAULTS}   # names: new only
+    r = {k: canonical_value(getattr(a, k)) if k in CODE_OPTS else getattr(a, k, DEFAULTS[k]) for k in DEFAULTS}
     r.update(effort=choice.effort, end=choice.end, code=choice.name, bits=a.bits)
     dev = {}
     if getattr(a, "single_node", False):
         dev["single_node"] = True
     if effective_starts(a) != 1:
         r["starts"] = dev["starts"] = effective_starts(a)
-    if getattr(a, "format", "0.1") != "0.1":   # recorded only for 0.2/1.0/2.0-dev files
-        r["format"] = dev["format"] = a.format
+    r["format"] = dev["format"] = getattr(a, "format", "2.0-dev")
     for k, v in defaults.items():
         if v is not None and getattr(a, k) != v and k not in CHUNKING:   # chunking: recorded, never a deviation
             dev[k] = canonical_value(getattr(a, k)) if k in CODE_OPTS else getattr(a, k)
     if a.code is not None and canonical_value(a.code) != choice.name:
         dev["code"] = choice.name
-    from fitq.format.codes import code_info, default_code, default_effort, load_spec
+    from fitq.format.codes import code_info, default_code, default_effort
     cs = code_set_of(a)
     if choice.name != default_code(a.bits, cs):
         dev["code"] = choice.name
-    want = (default_effort(choice.name, cs) if cs in ("0.2", "1.0", "2.0-dev")
-            else load_spec(choice.name, cs).DEFAULT_EFFORT)
+    want = default_effort(choice.name, cs)
     if choice.effort != want:
         dev["effort"] = choice.effort
     if choice.end != code_info(choice.name)["ends"][0]:
@@ -552,16 +518,12 @@ def recipe_of(a, choice, st=None) -> dict:
     if a.hout_sums != "ieee":      # recorded only when not today's statistics arithmetic
         r["hout_sums"] = dev["hout_sums"] = a.hout_sums
     me = effective_moe_experts(a)
-    me_default = "onesided" if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else "twosided"
-    if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") or me != "twosided":
-        r["moe_experts"] = me
-    if me != me_default:
+    r["moe_experts"] = me
+    if me != "onesided":
         dev["moe_experts"] = me
     mk = effective_moe_keep(a)
-    mk_default = MOE_KEEP_10 if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") else 0
-    if getattr(a, "format", "0.1") in ("1.0", "2.0-dev") or mk != 0:
-        r["moe_keep"] = mk
-    if mk != mk_default:
+    r["moe_keep"] = mk
+    if mk != MOE_KEEP_DEFAULT:
         dev["moe_keep"] = mk
     up_l, up_r = getattr(a, "upstream_lambda", 0.0), getattr(a, "upstream_rho", 0.0)
     if up_l or up_r:
@@ -583,9 +545,7 @@ def recipe_of(a, choice, st=None) -> dict:
 
 
 def role_code_table(specs: list, st=None, default_effort_override: str | None = None) -> dict:
-    """--role-code values -> {role: "code:effort" | "plain8" | "plain6" | "exact" | "asis"}, checked (unknown role /
-    code / effort, duplicate role, exact for routed experts, or retired kinds in FITQ 1.0 raise hard errors).
-    ROLE: a trunk role of the model (settings role_code_roles; no settings: any packed trunk role of fitq.convert.roles)."""
+    """--role-code values -> {role: "code:effort" | "plain8" | "exact"}, checked."""
     from fitq.format import codes
     from fitq.format.codes import code_info, default_effort, effort_ok, efforts_of, resolve_effort
     from fitq.convert.roles import PACKED_ROLES
@@ -598,32 +558,17 @@ def role_code_table(specs: list, st=None, default_effort_override: str | None = 
                              f"layers follow --mtp, the head --head)")
         if role in out:
             raise SystemExit(f"--role-code: role {role} given twice")
-        if val == "asis":
-            if codes.SNAPSHOT in ("1.0", "2.0-dev"):
-                raise SystemExit(f"--role-code {s!r}: asis (nvfp4 / mxfp8) is retired in FITQ {codes.SNAPSHOT} (0.2 only); "
-                                 f"encode to FITQ trellis / plain8")
-            if role != "experts" or codes.SNAPSHOT != "0.2":
-                raise SystemExit(f"--role-code {s!r}: asis (keep as released, nvfp4 / mxfp8) is for the routed experts "
-                                 f"of a block-scaled source, FITQ 0.2 (--format 0.2)")
-            out[role] = val
-            continue
-        if val in ("plain8", "plain6", "exact"):
+        if val in ("plain8", "exact"):
             if role == "experts" and val == "exact":
-                raise SystemExit("--role-code experts=exact: the routed experts are packed / plain 6 / plain 8")
-            if role == "experts" and codes.SNAPSHOT not in ("0.2", "1.0", "2.0-dev"):
-                raise SystemExit(f"--role-code experts={val}: plain routed experts are FITQ 0.2 (--format 0.2)")
-            if val == "plain6" and codes.SNAPSHOT != "0.2":
-                if codes.SNAPSHOT in ("1.0", "2.0-dev"):
-                    raise SystemExit(f"--role-code {s!r}: plain6 is retired in FITQ {codes.SNAPSHOT} (0.2 only)")
-                raise SystemExit(f"--role-code {s!r}: plain6 is FITQ 0.2 (--format 0.2)")
+                raise SystemExit("--role-code experts=exact: routed experts must be FITQ 2.0 packed or plain8")
             out[role] = val
             continue
         code, _, effort = val.partition(":")
-        code = codes.code_name(code)   # an old spelling is an alias: the table carries the new name
+        code = codes.code_name(code)
         try:
             code_info(code)
         except ValueError as e:
-            raise SystemExit(f"--role-code {s!r}: {e} (or plain8, plain6, exact)") from None
+            raise SystemExit(f"--role-code {s!r}: {e} (or plain8, exact)") from None
         if not effort:
             effort = resolve_effort(code, default_effort_override, fallback_default=True) or default_effort(code)
         if not effort_ok(code, effort):
@@ -633,12 +578,11 @@ def role_code_table(specs: list, st=None, default_effort_override: str | None = 
 
 
 def role_choices(a, choice, st=None) -> dict:
-    """{role: CodeChoice | "plain8" | "plain6" | "exact"} of --role-code (a role at the file's own code and effort
-    reuses `choice`, so its tensors are rounded exactly as without the option)."""
+    """{role: CodeChoice | "plain8" | "exact"} of --role-code."""
     from fitq.format.codes import CodeChoice
     out = {}
     for role, v in (role_code_table(a.role_code, st, default_effort_override=a.effort) if a.role_code else {}).items():
-        if v in ("plain8", "plain6", "exact", "asis"):
+        if v in ("plain8", "exact"):
             out[role] = v
             continue
         code, _, effort = v.partition(":")
@@ -655,17 +599,15 @@ def role_choices(a, choice, st=None) -> dict:
 
 
 # the storage names --mtp / --head / --table / --embedding take besides CODE[:EFFORT]
-END_NAMED = {"mtp": ("packed4", "asshipped", "omit"), "head": ("plain8", "plain6", "packed4", "int8row", "exact"),
-             "table": ("exact", "int8row", "int6row"), "embedding": ("int8row", "int6row", "exact")}
+END_NAMED = {"mtp": ("packed4", "asshipped", "omit"), "head": ("plain8", "packed4", "int8row", "exact"),
+             "table": ("exact", "int8row"), "embedding": ("int8row", "exact")}
 
 
 def ends_value(opt: str):
-    """argparse type of --mtp / --head / --table / --embedding: a name of END_NAMED[opt] or CODE[:EFFORT] with CODE a
-    code name of any snapshot (the snapshot and the effort are checked by ends_choice once --format is known); anything
-    else is refused at parse time (e.g. the retired `--mtp exact`)."""
+    """argparse type of --mtp / --head / --table / --embedding: a name of END_NAMED[opt] or CODE[:EFFORT]."""
     def check(value: str) -> str:
-        from fitq.format.codes import ALL_CODES, CODES_02, PUBLIC_NAME, TEST_CODES
-        if value in END_NAMED[opt] or value.partition(":")[0] in {**ALL_CODES, **CODES_02, **PUBLIC_NAME, **TEST_CODES}:
+        from fitq.format.codes import ALL_CODES
+        if value in END_NAMED[opt] or value.partition(":")[0] in ALL_CODES:
             return value
         raise argparse.ArgumentTypeError(f"{value!r}: one of {list(END_NAMED[opt])} or CODE[:EFFORT]")
     return check

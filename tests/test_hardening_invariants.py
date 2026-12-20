@@ -33,7 +33,7 @@ from fitq import plan as plan_mod
 from fitq.budget import automap, memory as mem, probe_math
 from fitq.budget.rules import WIDTH_BITS, WIDTH_ORDER
 from fitq.convert import ckpt as fq_ckpt, hout, runner, settings as fq_settings
-from fitq.convert.arch import load_arch
+from fitq.convert.families import load_arch
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "fitq" / "format" / "models"
@@ -485,72 +485,6 @@ def test_group_b_proportional_vram_reserve_across_gpu_sizes(monkeypatch):
     assert reserves_save[12] < reserves_save[24] < reserves_save[48] < reserves_save[64]
     assert reserves_save[64] == pytest.approx(8.0, abs=1e-9)
     assert reserves_save[80] == pytest.approx(8.0, abs=1e-9)
-
-
-# ---------------------------------------------------------------------------------------------------- Group C: Physics
-def test_group_c1_high_bitrate_tail_law_on_curve_from_2pt():
-    """High-bitrate tail law: saturated low-bit gamma=0.25 must not flatten t6 or plain8 above quadratic MSE scaling."""
-    curve, gamma = probe_math._curve_from_2pt(
-        kl_lo=0.04739,
-        m_lo=0.0352,
-        kl_hi=0.02015,
-        m_hi=0.00115,
-    )
-    assert gamma == pytest.approx(0.25, abs=1e-2)
-    vals = [curve[w] for w in WIDTH_ORDER]
-    assert all(a >= b for a, b in zip(vals, vals[1:])), f"non-monotone curve: {curve}"
-    assert curve["t6"] <= 0.30 * curve["t5"], (
-        f"high-bitrate tail too flat at t6: curve['t6']={curve['t6']:.6f} > 0.30 * curve['t5']={0.30 * curve['t5']:.6f}"
-    )
-    assert curve["8"] <= 0.10 * curve["t5"], (
-        f"high-bitrate tail too flat at plain8: curve['8']={curve['8']:.6f} > 0.10 * curve['t5']={0.10 * curve['t5']:.6f}"
-    )
-
-
-def test_group_c3_curve_strict_convexity_in_bits():
-    """Marginal dKL/dbit must be strictly decreasing across 2 -> 2.5 -> 3 -> 3.5 -> 4 -> t5 -> t6 -> 8."""
-    cases = (
-        ("early_moe_gamma_025", 0.04739, 0.0352, 0.02015, 0.00115),
-        ("dense_linear", 0.035, 0.0352, 0.00115, 0.00115),
-        ("late_cliff", 0.080, 0.0352, 0.0010, 0.00115),
-        ("attn_t3_t5", 0.012, 0.0191, 0.0008, 0.00115),
-        ("flat_fallback", 0.001005, 0.0352, 0.001000, 0.00115),
-    )
-    for label, kl_lo, m_lo, kl_hi, m_hi in cases:
-        curve, _ = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
-        marginals = [
-            (curve[w0] - curve[w1]) / (WIDTH_BITS[w1] - WIDTH_BITS[w0])
-            for w0, w1 in zip(WIDTH_ORDER, WIDTH_ORDER[1:])
-        ]
-        assert all(m > 0.0 for m in marginals), f"{label}: non-positive marginal dKL/dbit: {marginals}"
-        assert all(a > b for a, b in zip(marginals, marginals[1:])), (
-            f"{label}: non-convex marginal dKL/dbit across {WIDTH_ORDER}: {marginals}"
-        )
-
-
-def test_group_c4_sunk_chaos_floor_exact_cancellation():
-    """Adding any positive sunk chaos floor C_chaos to (kl_lo, kl_hi) leaves _curve_from_2pt identically unchanged."""
-    cases = (
-        ("early_moe", 0.02816, 0.0352, 0.00092, 0.00115),
-        ("early_moe_already_floored", 0.04739, 0.0352, 0.02015, 0.00115),
-        ("dense_unit", 0.0352, 0.0352, 0.00115, 0.00115),
-        ("attn_t3_t5", 0.04775, 0.0191, 0.002875, 0.00115),
-    )
-    for label, kl_lo, m_lo, kl_hi, m_hi in cases:
-        base_curve, base_gamma = probe_math._curve_from_2pt(kl_lo, m_lo, kl_hi, m_hi)
-        for c_chaos in (0.015, 0.50):
-            floored_curve, floored_gamma = probe_math._curve_from_2pt(
-                kl_lo + c_chaos, m_lo, kl_hi + c_chaos, m_hi,
-            )
-            max_abs_diff = max(abs(base_curve[w] - floored_curve[w]) for w in WIDTH_ORDER)
-            assert max_abs_diff == 0.0, (
-                f"{label} + C_chaos={c_chaos}: curve shifted by {max_abs_diff:.3e} "
-                f"(base={base_curve}, floored={floored_curve})"
-            )
-            assert floored_gamma <= base_gamma, (
-                f"{label} + C_chaos={c_chaos}: expected diagnostic gamma to drop or clamp, "
-                f"got {floored_gamma} > {base_gamma}"
-            )
 
 
 def test_group_a_nested_cgroup_ram_cap(tmp_path: Path):

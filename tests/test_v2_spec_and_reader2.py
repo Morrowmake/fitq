@@ -20,13 +20,11 @@ import torch
 
 from fitq.convert import drafter as fq_drafter
 from fitq.format import container as hx
-from fitq.format.codes import CODES_10, CODES_20, CodeChoice
+from fitq.format.codes import CODES_20, CodeChoice
 from fitq.format.container import (
     ALIGN,
-    FORMAT_MAGIC,
     FORMAT_VERSION_20,
     NAMES_01,
-    PREFIX_BYTES,
     ExactTensor,
     HxFormatError,
     PackedTensor,
@@ -156,9 +154,9 @@ def _write_minimal_v2_packed(out_dir: Path, tmp_path: Path, code_name: str = "fq
 
 # ---------------------------------------------------------------------------------------------------- #2.1
 def test_v2_weights_sha256_float_free_normative_vector_and_invariance(tmp_path: Path):
-    """v2 weights_sha256 normalizes unit to 8-char lowercase IEEE-754 big-endian hex, matches docs/FORMAT_2_DEV.md,
+    """v2 weights_sha256 normalizes unit to 8-char lowercase IEEE-754 big-endian hex, matches FORMAT.md,
     agrees bit-for-bit between fitq and independent reader2, and stays identical across single vs sharded layouts."""
-    spec_text = (REPO_ROOT / "docs" / "FORMAT_2_DEV.md").read_text(encoding="utf-8")
+    spec_text = (REPO_ROOT / "FORMAT.md").read_text(encoding="utf-8")
     vec = r2_codec.parse_v2_weights_vector(spec_text)
     assert re.fullmatch(r"[0-9a-f]{64}", vec["weights_sha256"])
     assert '"unit":"3f40bff2"' in vec["preimage"]
@@ -335,9 +333,7 @@ def test_vectors_v2_zero_diff_parity_between_fitq_and_independent_reader2():
     p_expected = v2_dir / "EXPECTED.json"
     assert p_single.is_dir() and p_sharded.is_dir() and p_expected.is_file()
 
-    # 1. Independent reader2 CLI vector verifiers (both 1.0 untouched AND 2.0-dev!)
-    assert r2_read.main(["--vectors"]) == 0
-    assert r2_golden.check_golden(str(REPO_ROOT / "vectors" / "EXPECTED.json")) == 0
+    # 1. Independent reader2 CLI vector verifier (FITQ 2.0)
     assert r2_read.main(["--vectors-v2"]) == 0
     assert r2_golden.check_golden(str(p_expected)) == 0
 

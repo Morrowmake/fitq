@@ -51,7 +51,7 @@ def main():
     p.add_argument("--domain-weighting", default="auto", choices=["auto", "off"],
                    help="scored-token domain weighting from manifest domain_weights: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE",
-                   help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
+                   help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
     a = p.parse_args()
@@ -66,7 +66,7 @@ def main():
     import torch
 
     from fitq.convert import hout
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.driver import fp32_ieee
     torch.set_num_threads(a.threads)
     precision = fp32_ieee()

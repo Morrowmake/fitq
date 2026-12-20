@@ -665,7 +665,6 @@ def test_end_to_end_model_fitq_1gpu_vs_2gpu_row_sharded_0bit_exact(tmp_path: Pat
             "--head", "int8row",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--defer-work-cleanup",
             "--out", str(out_d),

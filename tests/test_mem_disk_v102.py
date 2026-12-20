@@ -267,9 +267,8 @@ def test_assembly_reclaim_and_cleanup_remove_capshard_and_hout_work(tmp_path: Pa
     # 3) Post-verify cleanup cleans remaining capshard / hout_work and rmdirs empty separate transient dir
     (tdir / "capshard" / "L001").mkdir(parents=True)
     (tdir / "capshard" / "L001" / "plan.json").write_text("{}")
-    out_file = folder / "model.fitq"
     meta = {
-        "snapshot": "1.0",
+        "snapshot": "2.0-dev",
         "partial": None,
         "names": {
             "layers": "model.layers.",
@@ -279,8 +278,8 @@ def test_assembly_reclaim_and_cleanup_remove_capshard_and_hout_work(tmp_path: Pa
         },
         "model": {"model_type": "qwen3"},
     }
-    fitq_write(out_file, [ExactTensor(name="w", tensor=torch.zeros(4, 4, dtype=torch.bfloat16))], meta=meta)
-    assert _cleanup_work_after_verify(out_file, folder, work, tdir, keep_work=False, log=lambda _m: None) is True
+    fitq_write(folder, [ExactTensor(name="w", tensor=torch.zeros(4, 4, dtype=torch.bfloat16))], meta=meta)
+    assert _cleanup_work_after_verify(folder, folder, work, tdir, keep_work=False, log=lambda _m: None) is True
     assert not work.exists()
     assert not tdir.exists()
 
@@ -331,7 +330,7 @@ def _make_pd_hessian(n: int, seed: int, *, dead_cols: tuple[int, ...] = ()) -> t
 @pytest.mark.parametrize("dead_cols", [(), (3, 19)])
 @pytest.mark.parametrize("use_precomputed", [False, True])
 def test_rounding_inplace_and_wref_trim_bit_exact(dead_cols, use_precomputed):
-    from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
+    from fitq.convert.quantizers import Plain8Quantizer
     from fitq.convert.rounding import ldlq, precompute_ldlq
 
     g = torch.Generator().manual_seed(123)
@@ -339,7 +338,7 @@ def test_rounding_inplace_and_wref_trim_bit_exact(dead_cols, use_precomputed):
     W0 = torch.randn(m, n, generator=g, dtype=torch.float32) * 0.4
     H = _make_pd_hessian(n, seed=456, dead_cols=dead_cols)
 
-    for q_cls in (Plain8Quantizer, Plain6Quantizer, _Block16DummyQuantizer):
+    for q_cls in (Plain8Quantizer, _Block16DummyQuantizer):
         q_ref = q_cls("ref") if q_cls is not _Block16DummyQuantizer else q_cls()
         q_inp = q_cls("inp") if q_cls is not _Block16DummyQuantizer else q_cls()
         pre = precompute_ldlq(H, 0.01, q_ref.block_cols, "test") if use_precomputed else None
@@ -354,7 +353,7 @@ def test_rounding_inplace_and_wref_trim_bit_exact(dead_cols, use_precomputed):
         # 0-bit exact parity
         assert torch.equal(Q_inp, Q_ref)
         assert torch.equal(q_inp.s, q_ref.s)
-        if isinstance(q_ref, (Plain8Quantizer, Plain6Quantizer)):
+        if isinstance(q_ref, Plain8Quantizer):
             assert torch.equal(q_inp._u8, q_ref._u8)
 
         # Planted-fault control: if W_mut was mutated (no refit), re-running ldlq on the mutated W_mut
@@ -367,7 +366,7 @@ def test_rounding_inplace_and_wref_trim_bit_exact(dead_cols, use_precomputed):
 
 
 def test_rounding_clone_count_reduction_and_view_safety(monkeypatch):
-    from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
+    from fitq.convert.quantizers import Plain8Quantizer
     from fitq.convert.rounding import ldlq
 
     g = torch.Generator().manual_seed(99)
@@ -385,18 +384,18 @@ def test_rounding_clone_count_reduction_and_view_safety(monkeypatch):
 
     monkeypatch.setattr(torch.Tensor, "clone", counting_clone)
 
-    # 1) Non-refit quantizer (Plain6): inplace=False does 1 full clone; inplace=True does 0 full clones!
+    # 1) Non-refit quantizer (_Block16DummyQuantizer): inplace=False does 1 full clone; inplace=True does 0 full clones!
     W_a = orig_clone(W0)
     full_clones[0] = 0
-    Q_p6_safe = ldlq(W_a, H, Plain6Quantizer("p6s"), damp=0.01, lazy=32, inplace=False)
+    Q_safe = ldlq(W_a, H, _Block16DummyQuantizer(), damp=0.01, lazy=32, inplace=False)
     assert full_clones[0] == 1
     assert torch.equal(W_a, W0)
 
     W_b = orig_clone(W0)
     full_clones[0] = 0
-    Q_p6_inp = ldlq(W_b, H, Plain6Quantizer("p6i"), damp=0.01, lazy=32, inplace=True)
+    Q_inp = ldlq(W_b, H, _Block16DummyQuantizer(), damp=0.01, lazy=32, inplace=True)
     assert full_clones[0] == 0
-    assert torch.equal(Q_p6_inp, Q_p6_safe)
+    assert torch.equal(Q_inp, Q_safe)
 
     # 2) Plain8Quantizer (with refit_row_scales) on live H: only 1 full clone instead of 2, and W untouched!
     W_c = orig_clone(W0)
@@ -410,8 +409,8 @@ def test_rounding_clone_count_reduction_and_view_safety(monkeypatch):
     monkeypatch.setattr(torch.Tensor, "clone", orig_clone)
     row = torch.randn(1, n, generator=g, dtype=torch.float32) * 0.3
     W_view = row.expand(m, n)
-    Q_view_safe = ldlq(W_view.contiguous(), H, Plain6Quantizer("vs"), damp=0.01, lazy=32, inplace=False)
-    Q_view_inp = ldlq(W_view, H, Plain6Quantizer("vi"), damp=0.01, lazy=32, inplace=True)
+    Q_view_safe = ldlq(W_view.contiguous(), H, _Block16DummyQuantizer(), damp=0.01, lazy=32, inplace=False)
+    Q_view_inp = ldlq(W_view, H, _Block16DummyQuantizer(), damp=0.01, lazy=32, inplace=True)
     assert torch.equal(Q_view_inp, Q_view_safe)
 
 

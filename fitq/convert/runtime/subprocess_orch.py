@@ -414,120 +414,6 @@ def _wait_parallel_procs(
         raise
 
 
-def run_parallel_clean(
-    mod: str,
-    clean_argv: list[str],
-    *,
-    clean_cache_dir: Path | str,
-    gpus: list[str],
-    extra_env: dict[str, str] | None = None,
-    adaptive_batch_rows: int = 64,
-    run_stage_fn=None,
-    spawn_stage_fn=None,
-    terminate_procs_fn=None,
-) -> int:
-    """Orchestrate 3-phase multi-GPU row-sharded ``--clean-only`` (pwrite shards -> adaptive MoE waves -> atomic merge)."""
-    from fitq.budget.probe_math import _AdaptiveRoutingStopper, accumulate_route_counts
-
-    _run = run_stage if run_stage_fn is None else run_stage_fn
-    _spawn = spawn_stage if spawn_stage_fn is None else spawn_stage_fn
-    _term = terminate_procs if terminate_procs_fn is None else terminate_procs_fn
-
-    cdir = Path(clean_cache_dir)
-    gpu_list = [str(g) for g in gpus]
-    n_g = len(gpu_list)
-    if n_g <= 1:
-        lead = gpu_list[0] if gpu_list else "0"
-        return int(_run(mod, _rewrite_flag_value(list(clean_argv), "--clean-cache", str(cdir)),
-                        extra_env={**(extra_env or {}), **gpu_env(lead)}))
-
-    cdir.mkdir(parents=True, exist_ok=True)
-    for stale_pat in (".tmp_h*.bin", "clean_shard_*.json", "clean_route_*.json"):
-        for fp in cdir.glob(stale_pat):
-            fp.unlink(missing_ok=True)
-
-    base_argv = _rewrite_flag_value(list(clean_argv), "--clean-cache", str(cdir))
-    print(f"[fitq quantize] stage=sensitivity building shared clean cache across {n_g} GPUs ({','.join(gpu_list)}) -> {cdir}", flush=True)
-
-    # Phase 1: parallel row-sharded clean pass writing disjoint rows via os.pwrite
-    procs_p1: list[tuple[str, subprocess.Popen]] = []
-    try:
-        for i, gid in enumerate(gpu_list):
-            env_i = {**(extra_env or {}), **gpu_env(gid)}
-            argv_i = [*base_argv, "--clean-shard", f"{i}/{n_g}"]
-            procs_p1.append((gid, _spawn(mod, argv_i, extra_env=env_i)))
-    except BaseException:
-        _term([p for _, p in procs_p1])
-        raise
-    rc_p1 = _wait_parallel_procs(procs_p1, stage_name="sensitivity:clean_shard", terminate_procs_fn=_term)
-    if rc_p1 != 0:
-        return rc_p1
-
-    # Phase 2: adaptive MoE routing waves across N GPUs until _AdaptiveRoutingStopper converges or pool exhausted
-    shard_docs: list[dict[str, Any]] = []
-    for i in range(n_g):
-        sp = cdir / f"clean_shard_{i}.json"
-        if not sp.is_file():
-            print(f"[fitq quantize] stage=sensitivity missing {sp}", file=sys.stderr)
-            return 2
-        try:
-            shard_docs.append(json.loads(sp.read_text(encoding="utf-8")))
-        except (OSError, json.JSONDecodeError) as e:
-            print(f"[fitq quantize] stage=sensitivity unreadable {sp}: {e}", file=sys.stderr)
-            return 2
-
-    ref0 = shard_docs[0]
-    n_experts = int(ref0.get("n_experts") or 0)
-    adapt_pool_rows = int(ref0.get("adapt_pool_rows") or 0)
-    if bool(ref0.get("is_adaptive_route")) and n_experts > 0 and adapt_pool_rows > 0:
-        domains = list(ref0.get("domains") or [])
-        merged_rc: dict[str, dict[str, list[int]]] = {d: {} for d in domains}
-        total_rows_used = 0
-        for sd in shard_docs:
-            accumulate_route_counts(merged_rc, sd.get("route_counts"))
-            total_rows_used += int(sd.get("route_rows_used") or 0)
-        stopper = _AdaptiveRoutingStopper(n_experts=n_experts)
-        should_stop, st_info = stopper.update(merged_rc)
-        cursor, batch_sz = 0, max(1, int(adaptive_batch_rows))
-        while not should_stop and cursor < adapt_pool_rows:
-            c1 = min(adapt_pool_rows, cursor + batch_sz)
-            wave_n = c1 - cursor
-            sub_ranges = [(cursor + sr0, cursor + sr1) for sr0, sr1 in compute_row_ranges(wave_n, min(n_g, wave_n))]
-            procs_p2: list[tuple[str, subprocess.Popen]] = []
-            try:
-                for k, (a0, a1) in enumerate(sub_ranges):
-                    gid = gpu_list[k]
-                    env_k = {**(extra_env or {}), **gpu_env(gid)}
-                    argv_k = [*base_argv, "--route-only-slice", f"{a0}:{a1}"]
-                    procs_p2.append((gid, _spawn(mod, argv_k, extra_env=env_k)))
-            except BaseException:
-                _term([p for _, p in procs_p2])
-                raise
-            rc_p2 = _wait_parallel_procs(procs_p2, stage_name="sensitivity:route_wave", terminate_procs_fn=_term)
-            if rc_p2 != 0:
-                return rc_p2
-            for a0, a1 in sub_ranges:
-                rp = cdir / f"clean_route_{a0}_{a1}.json"
-                if not rp.is_file():
-                    print(f"[fitq quantize] stage=sensitivity missing {rp}", file=sys.stderr)
-                    return 2
-                rdoc = json.loads(rp.read_text(encoding="utf-8"))
-                accumulate_route_counts(merged_rc, rdoc.get("route_counts"))
-                total_rows_used += int(rdoc.get("rows_used") or (a1 - a0))
-            cursor = c1
-            should_stop, st_info = stopper.update(merged_rc)
-        sp_str = f"{st_info['mean_spearman']:.4f}" if st_info["mean_spearman"] is not None else "n/a"
-        print(
-            f"[fitq auto_sensitivity] parallel adaptive routing stopped ({st_info['reason'] or 'ceiling_or_pool_reached'}): "
-            f"{total_rows_used} rows, tail<10={st_info['tail_under_min_frac']:.1%}, spearman={sp_str}",
-            file=sys.stderr, flush=True,
-        )
-
-    # Phase 3: atomic rename .tmp_h*.bin -> h*.bin + cold-expert check + clean_meta.json (CPU-only, instant)
-    merge_clean_argv = ["--clean-cache", str(cdir), "--clean-merge", str(n_g), "--out", str(cdir)]
-    return int(_run(mod, merge_clean_argv, extra_env=extra_env))
-
-
 def run_parallel_shard_merge(
     stage: dict[str, Any], *, extra_env: dict[str, str] | None = None,
     keep_work: bool = False, error_cls: type[Exception] = ValueError,
@@ -569,15 +455,9 @@ def run_parallel_shard_merge(
     try:
         if mg.get("clean_argv") and eff_clean_cache_dir is not None and not (eff_clean_cache_dir / "clean_meta.json").is_file():
             clean_gpus = [str(g) for g in (mg.get("gpus") or ["0"])]
-            if is_sens and len(clean_gpus) > 1 and mg.get("clean_shard") != "off" and _extract_flag_value(clean_argv_eff, "--model") is not None:
-                rc_clean = run_parallel_clean(
-                    mod, clean_argv_eff, clean_cache_dir=eff_clean_cache_dir, gpus=clean_gpus,
-                    extra_env=extra_env, run_stage_fn=_run, spawn_stage_fn=_spawn, terminate_procs_fn=_term,
-                )
-            else:
-                lead_gpu = clean_gpus[0]
-                print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
-                rc_clean = _run(mod, clean_argv_eff, extra_env={**(extra_env or {}), **gpu_env(lead_gpu)})
+            lead_gpu = clean_gpus[0]
+            print(f"[fitq quantize] stage={stage['name']} building shared clean cache on GPU {lead_gpu}", flush=True)
+            rc_clean = _run(mod, clean_argv_eff, extra_env={**(extra_env or {}), **gpu_env(lead_gpu)})
             if rc_clean != 0:
                 return rc_clean
 

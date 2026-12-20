@@ -387,7 +387,7 @@ def test_moe_dshards_and_window3_end_to_end_cpu_zero_bit_parity(tmp_path: Path):
             "--role-code", "attn=plain8", "--role-code", "mlp=plain8",
             "--role-code", "shared=plain8", "--role-code", "experts=plain8",
             "--head", "int8row", "--mtp", "omit", "--tap-chunk", "8",
-            "--calib-bs", "2", "--write-procs", "1", "--quality-rows", "0", "--device", "cpu",
+            "--calib-bs", "2", "--write-procs", "1", "--device", "cpu",
             "--out", str(out_d), "--work", str(work_d),
         ]
         return av + list(extra or [])
@@ -433,7 +433,7 @@ def test_moe_dshards_and_window3_end_to_end_zero_bit_parity(tmp_path: Path):
             "--model", str(model_dir), "--text", str(calib_dir), "--calib-n", "4", "--coverage", "none",
             "--format", "2.0-dev", "--bits", "4", "--code", "fq4", "--starts", "1", "--effort", "1x",
             "--kernel", "auto", "--head", "int8row", "--mtp", "omit", "--tap-chunk", "16",
-            "--calib-bs", "2", "--write-procs", "1", "--quality-rows", "0", "--device", dev,
+            "--calib-bs", "2", "--write-procs", "1", "--device", dev,
             "--out", str(out_d), "--work", str(work_d),
         ]
         return av + list(extra or [])

@@ -65,10 +65,10 @@ def test_blockfp_registry_builtin_formats_and_planted_faults():
 def test_family_and_router_plugin_discovery():
     """@register_family and @register_router auto-discover built-in plugins cleanly."""
     from fitq.convert.settings import CODE_PATHS, discover_family_code_paths
-    from fitq.convert.arch import ROUTER_FUNCTIONS, register_router
+    from fitq.convert.families import ROUTER_FUNCTIONS, register_router
 
     cp = discover_family_code_paths(force=True)
-    for expected in ("qwen35", "decoder", "qwen4x", "glimmer", "glm5n", "inkling2_loop", "inkling2_small", "ergo", "deepseek_v41", "hy_v4_flash"):
+    for expected in ("qwen35", "decoder", "qwen4x", "glm5n", "inkling2_loop", "inkling2_small", "ergo", "deepseek_v41", "hy_v4_flash"):
         assert expected in cp, f"missing registered code_path {expected!r}"
 
     # Verify custom router registration

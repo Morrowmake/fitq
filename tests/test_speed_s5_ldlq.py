@@ -9,7 +9,7 @@ import torch
 from fitq.convert import rounding as fq_rounding
 from fitq.convert import rounding_fast as fq_rfast
 from fitq.convert import twosided as fq_twosided
-from fitq.convert.quantizers import Plain6Quantizer, Plain8Quantizer
+from fitq.convert.quantizers import Plain8Quantizer
 from fitq.convert.rounding import HessianError, ldlq
 from fitq.convert.twosided import Item, _Capture, prepare_hout, prepare_hout_blocks, round_items
 from fitq.format.codes import CodeChoice
@@ -147,8 +147,8 @@ def test_s5_twosided_triangular_finish_0bit_exact(monkeypatch, code_name: str) -
 @needs_sm80
 @pytest.mark.parametrize("fp32_scales", [False, True])
 @pytest.mark.parametrize("shape", [(10240, 256), (256, 512), (128, 192)])
-def test_s5_plain8_and_plain6_triton_0bit_exact(monkeypatch, fp32_scales: bool, shape: tuple[int, int]) -> None:
-    """Triton d=1 lazy-block kernel matches scalar Plain8/Plain6 LDLQ 0-bit exact across large m and tail shapes."""
+def test_s5_plain8_triton_0bit_exact(monkeypatch, fp32_scales: bool, shape: tuple[int, int]) -> None:
+    """Triton d=1 lazy-block kernel matches scalar Plain8 LDLQ 0-bit exact across large m and tail shapes."""
     dev = torch.device("cuda:0")
     m, n = shape
     g = torch.Generator(device="cpu").manual_seed(4000 + m + n)
@@ -173,22 +173,6 @@ def test_s5_plain8_and_plain6_triton_0bit_exact(monkeypatch, fp32_scales: bool, 
     assert torch.equal(r_fast.u8, r_ref.u8), f"plain8 {shape} fp32={fp32_scales}: u8 drift"
     assert torch.equal(r_fast.s, r_ref.s), f"plain8 {shape} fp32={fp32_scales}: s drift"
     assert torch.equal(r_fast.Q, r_ref.Q), f"plain8 {shape} fp32={fp32_scales}: Q drift"
-
-    # Plain6 (fp16 scales only)
-    if not fp32_scales:
-        monkeypatch.setattr(fq_rfast, "_ENABLE_PLAIN_TRITON", False)
-        r6_ref = round_items(
-            [Item(name="p6", W=W.clone(), H=H, q=Plain6Quantizer("p6"), consume_w=True)],
-            damp=0.01,
-        )["p6"]
-        monkeypatch.setattr(fq_rfast, "_ENABLE_PLAIN_TRITON", True)
-        r6_fast = round_items(
-            [Item(name="p6", W=W.clone(), H=H, q=Plain6Quantizer("p6"), consume_w=True)],
-            damp=0.01,
-        )["p6"]
-        assert torch.equal(r6_fast.u8, r6_ref.u8)
-        assert torch.equal(r6_fast.s, r6_ref.s)
-        assert torch.equal(r6_fast.Q, r6_ref.Q)
 
 
 @needs_sm80

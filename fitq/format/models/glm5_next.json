@@ -424,6 +424,7 @@
       "self_attn.g_a_proj",
       "self_attn.g_b_proj",
       "self_attn.indexer.weights_proj",
+      "self_attn.indexer.wk",
       "self_attn.kv_a_proj_with_mqa",
       "self_attn.q_a_proj"
     ]

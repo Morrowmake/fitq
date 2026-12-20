@@ -210,7 +210,7 @@ def test_shared_store_format_roundtrip_and_corrupt_red_controls(tmp_path: Path):
 # -------------------------------------------------------------------------------------- 2. 0-bit parity (BF16 + MXFP4 + FP8)
 @pytest.mark.parametrize("quantized_src", [False, True])
 def test_zero_bit_parity_dsv41_bf16_and_mxfp4(tmp_path: Path, quantized_src: bool):
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.capture import ExpertTap
     from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
 
@@ -293,7 +293,7 @@ def test_zero_bit_parity_dsv41_bf16_and_mxfp4(tmp_path: Path, quantized_src: boo
 def test_zero_bit_parity_ergo_blockfp_and_native_bf16_mmap_bypass(tmp_path: Path, mode: str):
     """Covers PackedBlockFP.dequant_into (MXFP8/MXFP4) in fill_module AND zero-copy safetensors mmap bypass."""
     from safetensors.torch import load_file, save_file
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from tests.test_ergo_family import _make_synthetic_ergo_dir
     from tests.test_shared_blockfp_gpu import _pack_mxfp8
 
@@ -708,7 +708,6 @@ def test_end_to_end_multigpu_driver_lead_and_worker_parity(tmp_path: Path, quant
         "--rounding", "onesided",
         "--coverage", "none",
         "--protect", "off",
-        "--quality-rows", "0",
         "--calib-n", "4",
         "--calib-bs", "2",
         "--tap-chunk", "4",
@@ -779,9 +778,9 @@ def test_end_to_end_multigpu_driver_lead_and_worker_parity(tmp_path: Path, quant
     if shx_dir.is_dir():
         assert list(shx_dir.glob("*.bin")) == [], f"leftover shared expert blobs: {list(shx_dir.glob('*.bin'))}"
 
-    # Verify 0-bit exact model.fitq payload parity
-    f_ref = HxFile(out_ref / "model.fitq")
-    f_shx = HxFile(out_shx / "model.fitq")
+    # Verify 0-bit exact FITQ 2.0 payload parity
+    f_ref = HxFile(out_ref)
+    f_shx = HxFile(out_shx)
     try:
         assert f_shx.meta["weights_sha256"] == f_ref.meta["weights_sha256"], (
             f"model.fitq weights_sha256 mismatch: ref={f_ref.meta['weights_sha256']} shx={f_shx.meta['weights_sha256']}"

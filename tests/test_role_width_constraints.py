@@ -71,20 +71,22 @@ def _make_fake_moe_model(tmp_path: Path, n_layers: int = 2, n_experts: int = 8) 
 
 
 def test_parse_role_widths_canonical_and_planted_faults():
-    parsed = rules.parse_role_widths(["experts=t6,4", "attn=plain8", "lm_head=8"])
-    assert parsed == {"experts": ("4", "t6"), "attn": ("8",), "lm_head": ("8",)}
+    parsed = rules.parse_role_widths(["experts=fq6,4", "attn=plain8", "lm_head=8"])
+    assert parsed == {"experts": ("fq4", "fq6"), "attn": ("8",), "lm_head": ("8",)}
 
-    # Planted faults: malformed spec, unknown role, pinned role, unknown width, invalid lm_head width
+    # Planted faults: malformed spec, unknown role, pinned role, legacy/unknown width, invalid lm_head width
     with pytest.raises(ValueError, match="expected ROLE=W1,W2"):
-        rules.parse_role_widths(["experts:4,t6"])
+        rules.parse_role_widths(["experts:4,fq6"])
     with pytest.raises(ValueError, match="unknown role"):
-        rules.parse_role_widths(["bogus_role=4,t6"])
+        rules.parse_role_widths(["bogus_role=4,fq6"])
     with pytest.raises(ValueError, match="pinned by contract"):
         rules.parse_role_widths(["mixer=4"])
     with pytest.raises(ValueError, match="unknown width"):
+        rules.parse_role_widths(["experts=t6,4"])
+    with pytest.raises(ValueError, match="unknown width"):
         rules.parse_role_widths(["experts=4,t9"])
     with pytest.raises(ValueError, match="lm_head only supports"):
-        rules.parse_role_widths(["lm_head=4"])
+        rules.parse_role_widths(["lm_head=3"])
 
 
 def test_automap_enforces_role_widths_in_dp_and_per_expert(tmp_path):

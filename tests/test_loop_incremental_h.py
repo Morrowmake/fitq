@@ -192,7 +192,7 @@ def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
     passes = _make_pass_calls(n_passes=3, calls_per_pass=3, T=32, D=D, E=E, K=K, weighted=False)
     all_calls = [c for p in passes for c in p]
 
-    choice = CodeChoice("t4", None, None, "auto")
+    choice = CodeChoice("fq4", None, None, "auto")
     ctx_ref = LayerCtx(
         choice=choice, rots=Rotations(0, dev, 64, 64), device=dev,
         twosided=False, dense_twosided=False, experts_twosided=False,
@@ -220,7 +220,7 @@ def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
     )
 
     meta = {
-        "snapshot": "1.0",
+        "snapshot": "2.0-dev",
         "partial": None,
         "names": {
             "layers": "model.layers.",
@@ -230,14 +230,17 @@ def test_loop_incremental_round_experts_zero_bit_exact_fitq(tmp_path: Path):
         },
         "model": {"model_type": "synth_loop_moe"},
     }
-    p_ref = tmp_path / "ref.fitq"
-    p_inc = tmp_path / "inc.fitq"
+    p_ref = tmp_path / "ref_ckpt"
+    p_inc = tmp_path / "inc_ckpt"
+    p_ref.mkdir()
+    p_inc.mkdir()
     fitq_write(p_ref, recs_ref, meta=meta)
     fitq_write(p_inc, recs_inc, meta=meta)
 
-    sha_ref = hashlib.sha256(p_ref.read_bytes()).hexdigest()
-    sha_inc = hashlib.sha256(p_inc.read_bytes()).hexdigest()
-    assert sha_inc == sha_ref, f"0-bit .fitq parity broken: {sha_inc} != {sha_ref}"
+    sha_ref = hashlib.sha256((p_ref / "model.safetensors").read_bytes()).hexdigest()
+    sha_inc = hashlib.sha256((p_inc / "model.safetensors").read_bytes()).hexdigest()
+    assert sha_inc == sha_ref, f"0-bit FITQ 2.0 parity broken: {sha_inc} != {sha_ref}"
+    assert (p_inc / "fitq_manifest.json").read_bytes() == (p_ref / "fitq_manifest.json").read_bytes()
     assert set(stats_inc) == set(stats_ref)
     for k in stats_ref:
         assert stats_inc[k]["proxy"] == pytest.approx(stats_ref[k]["proxy"], abs=1e-7)

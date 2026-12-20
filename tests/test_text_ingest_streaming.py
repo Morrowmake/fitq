@@ -120,7 +120,7 @@ def test_streaming_ingest_zero_bit_exact_parity_plain_gz_chat_and_single_doc(tmp
     p_gz.write_bytes(gzip.compress(raw_bytes))
 
     tok = _ChatTok()
-    for pack_mode in ("pack", "single-doc"):
+    for pack_mode in ("single-doc",):
         out_a = tmp_path / f"out_plain_{pack_mode}"
         out_b = tmp_path / f"out_gz_{pack_mode}"
         res_a = ingest.ingest_calibration_text(

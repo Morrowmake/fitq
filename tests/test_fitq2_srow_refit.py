@@ -33,12 +33,12 @@ def _row_hessian_errors_fp64(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) 
     return ((dW @ H64) * dW).sum(dim=1)
 
 
-def test_fitq10_fp16_scales_never_enables_srow_refit_and_is_bit_identical() -> None:
+def test_fp16_scales_never_enables_srow_refit_and_is_bit_identical() -> None:
     dev = _dev()
     g = torch.Generator(device="cpu").manual_seed(11)
     W = torch.randn(64, 64, generator=g, dtype=torch.float32).to(dev)
     H = _make_spd_hessian(64, seed=12, dev=dev)
-    c = CodeChoice("t3", "1x", snapshot="1.0")
+    c = CodeChoice("fq3", "1x")
 
     q_off = c.quantizer("w", fp32_scales=False, srow_refit=False)
     q_req = c.quantizer("w", fp32_scales=False, srow_refit=True)

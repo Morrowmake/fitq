@@ -3,7 +3,7 @@
 """Stage builders and allocator integration helpers for 1-Backward-Pass Fisher sensitivity.
 
 Keeps ``fitq/quantize.py`` and ``fitq/budget/automap.py`` cohesive and well below the 2,050-line cap
-while preserving frozen FITQ 1.0 behavior 100% untouched.
+for FITQ 2.0 sensitivity measurement.
 """
 from __future__ import annotations
 

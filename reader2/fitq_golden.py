@@ -180,8 +180,8 @@ def main(argv=None) -> int:
     ap.add_argument("file", nargs="?", help="optional single .fitq file or folder to check against --check")
     ap.add_argument("--vectors", nargs="?", const=os.path.join(repo_root, "FORMAT.md"), metavar="FORMAT.md",
                     help="verify the §6.8 test vectors in FORMAT.md")
-    ap.add_argument("--vectors-v2", nargs="?", const=os.path.join(repo_root, "docs", "FORMAT_2_DEV.md"),
-                    metavar="FORMAT_2_DEV.md",
+    ap.add_argument("--vectors-v2", nargs="?", const=os.path.join(repo_root, "FORMAT.md"),
+                    metavar="FORMAT.md",
                     help="verify the FITQ 2.0-dev weights_sha256 vector and vectors_v2/EXPECTED.json")
     ap.add_argument("--check", metavar="EXPECTED.json", help="verify binary golden files against fitq-golden/1 manifest")
     ap.add_argument("--magic", default="FITQ", help=argparse.SUPPRESS)
@@ -194,7 +194,7 @@ def main(argv=None) -> int:
         return run_vectors_v2(a.vectors_v2, a.check or os.path.join(repo_root, "vectors_v2", "EXPECTED.json"))
     if a.check:
         return check_golden(a.check, a.file, a.magic)
-    ap.error("pass --vectors [FORMAT.md], --vectors-v2 [docs/FORMAT_2_DEV.md], or --check vectors/EXPECTED.json")
+    ap.error("pass --vectors-v2 [FORMAT.md] or --check vectors_v2/EXPECTED.json")
     return 2
 
 

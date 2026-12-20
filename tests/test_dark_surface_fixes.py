@@ -207,8 +207,9 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
     model_dir.mkdir()
     (model_dir / "config.json").write_text(json.dumps({"model_type": "fake_ple", "vocab_size": V}), encoding="utf-8")
 
-    # Minimal FITQ file with exact weights
-    fitq_path = tmp_path / "model.fitq"
+    # Minimal FITQ 2.0 checkpoint with exact weights
+    fitq_path = tmp_path / "model_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     names = Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
     w = DirectWriter(fitq_path, names)
     g = torch.Generator().manual_seed(7)
@@ -218,7 +219,7 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
     recs.append(ExactTensor("lm_head.weight", head_w, "head"))
     for r in recs:
         w.plan(r)
-    w.begin({"snapshot": "1.0", "partial": None, "names": names.as_dict(), "model": {"model_type": "fake_ple"}})
+    w.begin({"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "model": {"model_type": "fake_ple"}})
     for r in recs:
         w.put(r)
     w.finish()
@@ -282,7 +283,7 @@ def test_bug1_eval_enters_ple_cache_per_layer(tmp_path, monkeypatch):
         def logits(self, h, W):
             return torch.nn.functional.linear(h, W)
 
-    from fitq.convert import arch as arch_mod
+    from fitq.convert import families as arch_mod
 
     fake_arch = _FakeArch()
     monkeypatch.setattr(arch_mod, "load_arch", lambda *a, **kw: fake_arch)
@@ -573,7 +574,7 @@ def test_bug4_hadamard_tp_suffixes_and_all_model_jsons_classified():
 def test_bug5_decoder_arch_preserves_native_fp32_params():
     """Qwen35Arch / DecoderArch.build_layer preserves native FP32 for A_log, dt_bias, e_score_correction_bias
     while still casting regular linear weights to self.dtype (BF16)."""
-    from fitq.convert.arch import DecoderArch
+    from fitq.convert.families import DecoderArch
 
     class _FakeHybridLayer(nn.Module):
         def __init__(self):
@@ -866,7 +867,7 @@ def test_bug8_quality_max_consistent_with_bits_and_width_map(tmp_path, capsys):
 # ---------------------------------------------------------------------------------------------------- Bug 9
 def test_bug9_hout_run_resolves_auto_segment_and_row_chunk(tmp_path, monkeypatch):
     """hout_run.main resolves segment='auto' and row_chunk='auto' via hout.chunk_plan / hout.segment_plan."""
-    from fitq.convert import hout, hout_run, arch as arch_mod
+    from fitq.convert import hout, hout_run, families as arch_mod
 
     ids_path = tmp_path / "ids.pt"
     torch.save(torch.zeros((4, 16), dtype=torch.int64), ids_path)
@@ -927,8 +928,9 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     from fitq.format.records import ExactTensor
     from fitq.verify import verify_target
 
-    # 1. Verify fitq.verify excludes mtp_fc, mtp_experts, AND mtp from text_gpu_vram_gib (even on legacy files!)
-    fitq_path = tmp_path / "mtp_fc_test.fitq"
+    # 1. Verify fitq.verify excludes mtp_fc, mtp_experts, AND mtp from text_gpu_vram_gib
+    fitq_path = tmp_path / "mtp_fc_test_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     trunk_t = torch.ones(256, 256, dtype=torch.bfloat16)  # 131,072 bytes
     mtp_fc_t = torch.ones(1024, 1024, dtype=torch.bfloat16)  # 2,097,152 bytes (16x trunk — unmistakable!)
     mtp_ex_t = torch.ones(512, 512, dtype=torch.bfloat16)
@@ -944,7 +946,7 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
     ]
     for r in recs:
         w.plan(r)
-    w.begin({"snapshot": "1.0", "partial": None, "names": names.as_dict(), "model": {"model_type": "qwen3_5"}})
+    w.begin({"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "model": {"model_type": "qwen3_5"}})
     for r in recs:
         w.put(r)
     w.finish()

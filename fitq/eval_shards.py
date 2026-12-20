@@ -158,79 +158,6 @@ def arch_has_history(arch) -> bool:
     return bool(getattr(arch, "has_history", False)) or hasattr(arch, "final_blocks")
 
 
-def arch_uses_eager_or_history(arch) -> bool:
-    """Return True if ``arch`` uses eager attention or carried attention-residual history."""
-    if arch is None:
-        return False
-    if arch_has_history(arch):
-        return True
-    tc = getattr(arch, "tc", None)
-    return bool(tc is not None and getattr(tc, "_attn_implementation", None) == "eager")
-
-
-def _model_dir_uses_eager_or_history(
-    orig_dir: Path | None,
-    *,
-    model_settings: str | Path | None = None,
-) -> bool:
-    """Detect models using eager attention or carried attention-residual history via ``ModelSettings``."""
-    if orig_dir is None:
-        return False
-    orig_p = Path(orig_dir)
-    cfg_p = orig_p / "config.json"
-    if not cfg_p.is_file():
-        return False
-    try:
-        cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return False
-    if not isinstance(cfg, dict):
-        return False
-    tc = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else cfg
-    attn_impl = str(tc.get("_attn_implementation") or cfg.get("_attn_implementation") or "").lower()
-    if attn_impl == "eager":
-        return True
-    try:
-        from fitq.convert import settings as fq_settings
-
-        st = fq_settings.for_model(orig_p, file=model_settings)
-        cs_kind = str((st.arch.get("carry_stream") or {}).get("kind") or "standard").lower()
-        if cs_kind in ("attn_res", "attn_res_loop"):
-            return True
-        raw_nl = st.config_int(cfg, "layers") if hasattr(st, "config_int") else None
-        n_layers = int(raw_nl) if raw_nl else int(tc.get("num_hidden_layers") or tc.get("n_layers") or 1)
-        if fq_settings.compute_carry_spec(cfg, st, n_layers).has_history:
-            return True
-    except Exception:
-        if tc.get("n_layers_per_attn_res_block") or tc.get("loop_config"):
-            return True
-    return False
-
-
-def batch_size_from_free_bytes(
-    batch_size: int | None,
-    seq_len: int,
-    free_bytes: int,
-    *,
-    eager_or_history: bool = False,
-) -> int:
-    """Resolve layer forward batch size from an explicit value or free VRAM bytes."""
-    if batch_size is not None:
-        bs = int(batch_size)
-        if bs < 1:
-            raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
-        return bs
-    sl = max(1, int(seq_len))
-    if eager_or_history and sl >= 8192:
-        return 1
-    free_gib = max(0, int(free_bytes)) / float(1 << 30)
-    if free_gib >= 48.0:
-        return max(1, min(16, 32768 // sl))
-    if free_gib >= 24.0:
-        return max(1, min(8, 16384 // sl))
-    return max(1, min(4, 8192 // sl))
-
-
 def resolve_single_gpu_device(gpu_id: str) -> str:
     """Map a parsed GPU identifier to its in-process PyTorch logical ``cuda:<idx>`` device."""
     cvd = os.environ.get("CUDA_VISIBLE_DEVICES")
@@ -308,36 +235,6 @@ def parse_stagger_seconds() -> float:
     if not math.isfinite(val) or val < 0.0:
         raise EvalError(f"Invalid FITQ_SHARD_STAGGER_S={raw!r}: expected finite value >= 0")
     return val
-
-
-def query_min_free_vram_bytes(gpu_ids: list[str]) -> int:
-    """Query minimum free VRAM (bytes) across ``gpu_ids`` via ``nvidia-smi`` without CUDA init."""
-    if not gpu_ids:
-        return 0
-    try:
-        r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,uuid,memory.free", "--format=csv,noheader,nounits"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if r.returncode != 0:
-            return 0
-    except OSError:
-        return 0
-    lookup: dict[str, int] = {}
-    for ln in r.stdout.splitlines():
-        parts = [p.strip() for p in ln.split(",")]
-        if len(parts) < 3:
-            continue
-        try:
-            free_b = int(float(parts[2])) * (1 << 20)
-        except ValueError:
-            continue
-        lookup[parts[0]] = free_b
-        lookup[parts[1]] = free_b
-    found = [lookup[g] for g in gpu_ids if g in lookup]
-    return min(found) if found else 0
 
 
 def compute_batch_aligned_ranges(
@@ -936,7 +833,6 @@ def run_sharded_eval(
     shard_tmp_dir: str | Path | None = None,
     collect_flips: bool = False,
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
-    query_free_vram_fn: Callable[[list[str]], int] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
     """Orchestrate multi-GPU sharded ``fitq eval`` across ``gpu_ids`` in a cleaned temp dir.
 
@@ -944,9 +840,6 @@ def run_sharded_eval(
     or ``None`` if only ``<= 1`` batch exists across all passes (so caller should run in-process).
     """
     stagger_s = parse_stagger_seconds()
-    vram_fn = query_min_free_vram_bytes if query_free_vram_fn is None else query_free_vram_fn
-    min_free_b = 0 if batch_size is not None else int(vram_fn(gpu_ids))
-    eager_or_hist = _model_dir_uses_eager_or_history(orig_dir, model_settings=model_settings)
 
     n1 = int(ids_1.shape[0])
     s1 = int(ids_1.shape[1])
@@ -1153,15 +1046,13 @@ def run_eval_shard_worker(
     logit_chunk: int,
     model_settings: str | Path | None,
     quiet: bool,
-    run_pass_fn: Callable[..., dict[str, Any]],
+    run_passes_fn: Callable[..., list[dict[str, Any] | None]],
     check_overlap_fn: Callable[..., bool],
-    free_cuda_fn: Callable[[torch.device], None],
-    run_passes_fn: Callable[..., list[dict[str, Any] | None]] | None = None,
     standalone_plan: tuple[dict[str, Any], dict[str, torch.Tensor]] | None = None,
 ) -> Path:
     """Execute one shard worker (Pass 1 + optional Pass 2) and save its compact ``.npz`` payload."""
     import inspect
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.format.container import HxFile
 
     k, m = parse_shard_spec(shard_spec)
@@ -1199,69 +1090,6 @@ def run_eval_shard_worker(
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
-    def _run_slice(
-        hx,
-        lin_names,
-        p_plan: dict[str, Any],
-        p_ids: torch.Tensor,
-        p_mask: torch.Tensor,
-        *,
-        allow_oom: bool,
-    ) -> tuple[dict[str, Any] | None, str, int, int]:
-        r0, r1 = int(p_plan["ranges"][k][0]), int(p_plan["ranges"][k][1])
-        if r1 <= r0:
-            return None, "empty", r0, r1
-        ids_s = p_ids[r0:r1].contiguous()
-        mask_s = p_mask[r0:r1].contiguous()
-        row_lens_s = [int(x) for x in p_plan["row_lengths"][r0:r1]]
-        ti_s = {
-            "rows": r1 - r0,
-            "seq_len": int(p_plan["seq_len"]),
-            "scored_tokens": int(mask_s.sum().item()),
-            "total_valid_tokens": int(sum(max(0, ln - 1) for ln in row_lens_s)),
-            "score_tokens_mode": str(p_plan["score_tokens_mode"]),
-            "unpacked_single_doc": bool(p_plan["unpacked_single_doc"]),
-            "row_lengths": row_lens_s,
-        }
-        base_pname = p_plan.get("pass_name")
-        pname_tag = f"{base_pname}:shard{k}/{m}" if base_pname else f"shard{k}/{m}"
-        try:
-            pass_extra = {}
-            if "num_shards" in inspect.signature(run_pass_fn).parameters:
-                pass_extra["num_shards"] = m
-            if "sim_tp" in inspect.signature(run_pass_fn).parameters:
-                pass_extra["sim_tp"] = int(sim_tp)
-            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_pass_fn).parameters:
-                pass_extra["collect_flips"] = True
-            res = run_pass_fn(
-                arch,
-                hx,
-                lin_names,
-                takes_app=takes_app,
-                schedule=schedule,
-                ids=ids_s,
-                score_mask=mask_s,
-                text_info=ti_s,
-                batch_size=int(p_plan["eff_bs"]),
-                logit_chunk=logit_chunk,
-                activation=activation,
-                dev=dev,
-                dt=dt,
-                dtype=dtype,
-                pass_name=pname_tag,
-                orig_name=orig_dir.name,
-                quant_name=quant_path.name,
-                dev_str=dev_str,
-                quiet=quiet,
-                **pass_extra,
-            )
-            return res, "ok", r0, r1
-        except torch.cuda.OutOfMemoryError:
-            if not allow_oom:
-                raise
-            free_cuda_fn(dev)
-            return None, "oom", r0, r1
-
     with HxFile(quant_path, device=dev) as hx:
         in_sample_warning = check_overlap_fn(
             quant_path,
@@ -1278,7 +1106,7 @@ def run_eval_shard_worker(
         has_p1_slice = r1_1 > r0_1
         has_p2_slice = bool(p2_plan is not None and ids_2 is not None and score_mask_2 is not None and r1_2 > r0_2)
 
-        if run_passes_fn is not None and (has_p1_slice or has_p2_slice):
+        if has_p1_slice or has_p2_slice:
             def _make_spec(p_plan: dict[str, Any], p_ids: torch.Tensor, p_mask: torch.Tensor, r0: int, r1: int, allow_oom: bool) -> dict[str, Any]:
                 ids_s = p_ids[r0:r1].contiguous()
                 mask_s = p_mask[r0:r1].contiguous()
@@ -1337,12 +1165,8 @@ def run_eval_shard_worker(
             else:
                 r2_res, p2_status = None, "empty"
         else:
-            r1_res, p1_status, r0_1, r1_1 = _run_slice(hx, lin_names, p1_plan, ids_1, score_mask_1, allow_oom=False)
-            r2_res = None
-            p2_status = "empty"
-            r0_2 = r1_2 = 0
-            if p2_plan is not None and ids_2 is not None and score_mask_2 is not None:
-                r2_res, p2_status, r0_2, r1_2 = _run_slice(hx, lin_names, p2_plan, ids_2, score_mask_2, allow_oom=True)
+            r1_res, p1_status = None, "empty"
+            r2_res, p2_status = None, "empty"
 
     passes_meta: dict[str, Any] = {}
     all_arrays: dict[str, np.ndarray] = {}

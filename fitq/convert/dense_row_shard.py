@@ -22,7 +22,7 @@ import os
 
 import torch
 
-from fitq.format.records import PackedTensor, Plain6Tensor, Plain8Tensor
+from fitq.format.records import PackedTensor, Plain8Tensor
 
 ROW_SHARD_TR = 16
 ROW_SHARD_ALIGN = 128
@@ -323,7 +323,7 @@ def validate_loaded_dense_part(mt: dict, part: dict) -> None:
     r0, r1 = int(rr[0]), int(rr[1])
     full_rows = int(mt["full_rows"])
     expect_rows = r1 - r0
-    tensor_recs = [r for r in part["records"] if isinstance(r, (PackedTensor, Plain8Tensor, Plain6Tensor))]
+    tensor_recs = [r for r in part["records"] if isinstance(r, (PackedTensor, Plain8Tensor))]
     if len(tensor_recs) != 1:
         raise ValueError(
             f"dense row-shard {mt['tag']}: expected exactly 1 tensor record, got {len(tensor_recs)}"
@@ -400,7 +400,7 @@ def assemble_row_sliced_record(
 
     rec0 = annotated[0][3]
     rec_cls = type(rec0)
-    if rec_cls not in (PackedTensor, Plain8Tensor, Plain6Tensor):
+    if rec_cls not in (PackedTensor, Plain8Tensor):
         raise ValueError(f"dense row-shard assembly for {unit}: unsupported record type {rec_cls.__name__}")
     n_in = int(rec0.shape[1])
 
@@ -537,8 +537,6 @@ def assemble_row_sliced_record(
     )
     if rec_cls is PackedTensor:
         rec_full = PackedTensor(code=rec0.code, states=payload_full, **common)
-    elif rec_cls is Plain8Tensor:
-        rec_full = Plain8Tensor(u8=payload_full, **common)
     else:
-        rec_full = Plain6Tensor(u6=payload_full, **common)
+        rec_full = Plain8Tensor(u8=payload_full, **common)
     return rec_full, st_full, orig_full

@@ -53,7 +53,6 @@ CORE_FILES = (
 )
 
 SHARED_FAMILY_INFRA_FILES = (
-    "fitq/convert/arch.py",
     "fitq/convert/families/base.py",
     "fitq/convert/families/decoder.py",
     "fitq/convert/families/_common.py",
@@ -203,7 +202,7 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
     from fitq.format.hadamard import is_tp_col_sharded, is_tp_row_sharded
     from fitq.text.schema import compile_think_patterns, reasoning_tag_pairs
 
-    assert rules.preset_role_ratio("6", "head") == pytest.approx(0.262)
+    assert rules.preset_role_ratio("6", "head") == pytest.approx(0.2517)
 
     code_paths = settings.discover_family_code_paths(force=True)
     json_files = sorted(MODELS_DIR.glob("*.json"))
@@ -601,11 +600,11 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         with pytest.raises(NotImplementedError, match="post_expert_norm"):
             fq_hout.build(arch, ids, tmp_path / "hout_refuse", seed=0, text=text_meta, experts="loop", log=lambda *_: None)
 
-        # Stage 7: convert -> write a real FITQ 1.0 model.fitq folder with meta.names, Plain8 + int8row + Exact
+        # Stage 7: convert -> write a real FITQ 2.0 checkpoint folder with meta.names, Plain8 (fp32 s_row) + int8row + Exact
         def _mk_plain8(name: str, layer_i: int, arr: np.ndarray, role: str) -> Plain8Tensor:
             t = torch.from_numpy(arr).float()
-            s_row = (t.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float16)
-            q = torch.round(t / s_row.float().unsqueeze(-1)).clamp(-127, 127)
+            s_row = (t.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float32)
+            q = torch.round(t / s_row.unsqueeze(-1)).clamp(-127, 127)
             u8 = (q.to(torch.int32) + 128).to(torch.uint8)
             return Plain8Tensor(name, layer_i, tuple(t.shape), u8, s_row, None, 1, None, 1, role=role)
 
@@ -613,7 +612,6 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
         out_dir.mkdir()
         (out_dir / "config.json").write_text((mdir / "config.json").read_text(encoding="utf-8"), encoding="utf-8")
         (out_dir / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
-        fitq_path = out_dir / "model.fitq"
         names = Names(**st.record_names())
         emb_rec, _ = int8_rows(st.embedding_name, torch.from_numpy(tensors[st.embedding_name]), role="embedding")
         recs = [
@@ -635,9 +633,9 @@ def test_synthetic_zero_core_edit_plugin_end_to_end(tmp_path: Path):
                 recs.append(_mk_plain8(f"{p}synth_mlp.experts.{e}.gate_up", l, tensors[p + "synth_mlp.experts.gate_up_proj"][e], "experts"))
                 recs.append(_mk_plain8(f"{p}synth_mlp.experts.{e}.down", l, tensors[p + "synth_mlp.experts.down_proj"][e], "experts"))
         write_fitq(
-            fitq_path,
+            out_dir,
             recs,
-            {"snapshot": "1.0", "partial": None, "names": names.as_dict(), "source": {"model_type": cp_name}},
+            {"snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "source": {"model_type": cp_name}},
         )
 
         # Stage 8: verify

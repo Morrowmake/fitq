@@ -307,8 +307,11 @@ def test_capshard_online_merge_exact_serial_prefix(tmp_path: Path, stop_at_mode:
             _ = ex(x, idx, w)
     rec_ser.remove()
     tap_ser = ExpertTap(ex, list(range(E)), device=dev)
+    _t_start = getattr(rec_ser.calls, "topup_start", None)
+    _t_quota = getattr(rec_ser.calls, "topup_quota", None)
     for ci, (x, idx, w) in enumerate(rec_ser.calls):
-        tap_ser.feed(x.to(dev), idx.long().to(dev), w.to(dev), call_idx=ci)
+        _q_eff = _t_quota if (_t_quota is not None and _t_start is not None and ci >= _t_start) else None
+        tap_ser.feed(x.to(dev), idx.long().to(dev), w.to(dev), call_idx=ci, topup_quota=_q_eff)
     eres_ser = tap_ser.result()
 
     # 2. Simulated K=4 sharded online capture (running slices in reverse order j=3,2,1,0 to stress uncertain pool!)
@@ -349,11 +352,11 @@ def test_capshard_online_merge_exact_serial_prefix(tmp_path: Path, stop_at_mode:
     assert torch.equal(routed.counts, rec_ser.counts)
     assert routed.ntok == rec_ser.ntok
 
-    merged = capshard.merge_calls(parts, routed.keep, capd)
+    merged = capshard.merge_calls(parts, routed.keep, capd, stop_at=stop_at)
     capshard.drop_unkept(parts, routed.keep, capd)
     assert isinstance(merged, PrecomputedExpertGrams)
 
-    if stop_at_mode in ("all_kept", "slice_boundary"):
+    if stop_at_mode == "all_kept":
         assert merged.finalized_f32 and not merged.has_tail_calls
         eres_sh = merged.extract_subset(list(range(E)), dev)
     else:
@@ -362,7 +365,7 @@ def test_capshard_online_merge_exact_serial_prefix(tmp_path: Path, stop_at_mode:
             tap_sh = ExpertTap(ex, list(range(E)), device=dev)
             merged.load_into_tap(tap_sh)
             for ci, (x, idx, w) in enumerate(merged.tail_calls):
-                tap_sh.feed(x.to(dev), idx.long().to(dev), w.to(dev), call_idx=ci)
+                tap_sh.feed(x.to(dev), idx.long().to(dev), w.to(dev), call_idx=ci, topup_quota=merged.topup_quota)
             eres_sh = tap_sh.result()
         else:
             eres_sh = merged.extract_subset(list(range(E)), dev)

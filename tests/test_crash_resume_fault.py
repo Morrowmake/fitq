@@ -177,7 +177,6 @@ def _quantize_cmd(
         "--model", str(model_dir),
         "--text", str(calib_dir),
         "--bpw", str(bpw),
-        "--format", "2.0-dev",
         "--fast-conversion",
         "--seed", str(seed),
         "--device", device,
@@ -316,5 +315,12 @@ def test_mid_layer_sigint_crash_resume_bit_exact_and_signature_refusal(
         assert fc.version == fr.version
         assert set(fc.tensors.keys()) == set(fr.tensors.keys())
         assert fc.header["meta"]["tensor_sha256"] == fr.header["meta"]["tensor_sha256"]
-    assert _file_sha256(out_clean / "fitq_manifest.json") == _file_sha256(out_resumed / "fitq_manifest.json")
+        mc_clean = json.loads((out_clean / "fitq_manifest.json").read_text(encoding="utf-8"))
+        mc_resumed = json.loads((out_resumed / "fitq_manifest.json").read_text(encoding="utf-8"))
+        # fitq_stats.json records wall-clock elapsed seconds, so compare manifests excluding stats sidecar & signature
+        for mc in (mc_clean, mc_resumed):
+            mc["meta"].pop("signature", None)
+            if isinstance(mc["meta"].get("source_files"), dict):
+                mc["meta"]["source_files"].pop("fitq_stats.json", None)
+        assert mc_clean == mc_resumed
     assert _file_sha256(out_clean / "model.safetensors") == _file_sha256(out_resumed / "model.safetensors")

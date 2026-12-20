@@ -1,7 +1,20 @@
 # Changelog
 
-All notable changes to the `fitq` converter and tooling are documented here.
-The **FITQ binary format (`FORMAT.md` v1.0)** remains frozen and 100% backward-compatible across all `1.0.x` releases.
+All notable changes to the `fitq` format, converter, and tooling are documented here.
+
+## [2.0.0] — 2026-12-20
+
+### FITQ 2.0 Format & Conformance (`FORMAT.md`, `check_spec_20.py`, `reader2/`, `vectors_v2/`)
+- **Standard sharded Hugging Face `safetensors` container (`version = 2`):** Replaces the custom binary container with standard `model-0000k-of-0000n.safetensors` + `model.safetensors.index.json` + compact canonical `fitq_manifest.json` (plus a small `quantization_config` pointer in `config.json`), `input_major` (`[K/16, N/16]`) tile order, `256`-byte header/tensor alignment and `16 KiB` shard padding for zero-copy `mmap`, layout-invariant `weights_sha256`, and `--shard-gb auto` (`4 GiB` shards on `> 8 GiB` checkpoints; `--shard-gb 0` for single-file `model.safetensors`).
+- **Unified 15-code `fq0p5`–`fq6` trellis ladder (`0.50–6.00 bpw` + `plain8` / `int8row` / `packedrow` / `exact` / `signs`):** Pure 32-bit integer LUT-free decoders (`V16`/`V8`/`V4`) with unconditional FP32 linear `s_row` row scales, block-128 dynamic `A8` activation quantization (`meta.a8_block_size = 128`), and universal multi-node tensor-parallel compatibility by default (`--single-node` opt-in for 1-GPU non-TP deployments).
+- **Standalone conformance & reference reader:** Normative C99 reference decoder (`check_spec_20.py`, `19` vectors + signed-`i8` + block-128 `A8` + `--plant-fault` RED control) and independent Python + NumPy reader (`reader2/fitq_read.py`, `vectors_v2/EXPECTED.json`). Legacy FITQ 1.0 (`.fitq` container v1) is archived separately.
+
+### Converter Speed, Allocation, Personalization & Healing
+- **Fused FITQ 2.0 CUDA / ROCm HIP / Apple Metal encoders:** Fused `V16`/`V8`/`V4` CUDA trellis kernels (`fitq2_v16_fused.cu`, `fitq2_v8_fused.cu`, `fitq2_v4_fused.cu`, `fitq2_viterbi.cu`, `0` register spills), ROCm/HIP Wave32 support, and Apple Silicon Metal (`MPS`) support, paired with overlapped CPU-BLAS FP64 Cholesky prefetching for `1/64`-FP64 consumer/workstation GPUs, Triton lower-triangle SYRK, and cross-layer multi-GPU pipelining (`--starts 1` default; advanced `--starts 2|4`).
+- **Streamlined 10-command CLI & official `SKILL.md`:** Unified `fitq convert` (`fitq quantize` alias), `fitq plan`, `fitq probe`, `fitq collect`, `fitq heal`, `fitq verify`, `fitq eval`, `fitq eval-compare`, `fitq self-calib`, and `fitq drafter` with tiered `--help` / `--help-all`, 1-Backward-Pass Fisher sensitivity on MoE (`--max-expert-codes 3` default), zero-sensitivity structural allocation on pure dense models, and `--fast-conversion` half-width search beams.
+- **Personalized quantization (`fitq collect` + `--personalize FILE`):** Interactive session collector supporting Claude, Codex, Antigravity, Pi, OhMyPi, and OpenCode with automatic secret redaction, project balancing, and Reserve-Floor allocation + 25% blended calibration.
+- **Opt-in `+0 B` post-quantization healing (`fitq heal` / `fitq convert --heal`):** Tunes native FITQ 2.0 FP32 `s_row` scales via forward KL distillation against the original BF16 model (single-GPU and CPU-staged multi-GPU, auto VRAM offload for 24 GB cards, general safety guard, and byte-exact reversible `--revert` sidecar).
+- **Updated v5 default calibration & held-out evaluation corpora:** Bundled offline 7-domain `default_calib.jsonl.gz` (`3,211` records) and strictly disjoint `default_eval.jsonl.gz` (`288` records, dual-pass `4K + 16K` default and `--full` mode) using unpacked single-document rows across ingest and evaluation.
 
 ## [1.0.5] — 2026-12-13
 

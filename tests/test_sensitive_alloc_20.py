@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 
 from fitq.budget import automap, probe_math, rules
-from fitq.budget.probe_math import HEAD_FQ6_VS_PLAIN6_RATIO, HEAD_T6_VS_PLAIN6_RATIO
 from fitq.convert import cli_args
 from fitq.convert.protect import Protect
 from fitq.format import codes
@@ -148,54 +147,20 @@ def test_floorless_sensitivity_vs_fast_vs_frozen_10():
         assert al_fast_end[0] == "fq0p5"
     assert automap._allowed_for_unit_20(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="fast") == ("8",)
 
-    # 3. FITQ 1.0 stays 100% frozen (still enforces t4 MoE floor, 3.5 dense attn floor, and ("t6", "8") head)
-    assert automap._allowed_for_unit(u_attn_mid, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity")[0] == "4"
-    assert automap._allowed_for_unit(u_attn_mid, is_moe=False, cap_level=0, n_layers=8, alloc="sensitivity")[0] == "3.5"
-    assert automap._allowed_for_unit(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="sensitivity") == ("t6", "8")
 
-
-def test_lm_head_multipoint_calibration_and_solver_selection(tmp_path: Path):
-    """lm_head calibrates across {fq4..8} with/without kl_fq4, trades under --target-gb, stays plain8 under --bpw."""
-    kl_p8_raw = 7.84e-5
-    kl_p6_raw = 3.30e-4 / HEAD_FQ6_VS_PLAIN6_RATIO
-    kl_fq4_raw = 6.00e-3
-
-    # Measured 3-point curve
-    c_meas = probe_math.calibrate_head_curve_point(
-        kl_p6_raw, kl_p8_raw, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev", kl_fq4=kl_fq4_raw,
-    )
-    assert tuple(c_meas.keys()) == ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
-    assert c_meas["8"] == pytest.approx(kl_p8_raw * 0.5, rel=1e-6)
-    assert c_meas["fq6"] == pytest.approx(3.30e-4 * 0.5, rel=1e-6)
-    assert c_meas["fq4"] == pytest.approx(kl_fq4_raw * 0.5, rel=1e-6)
-    assert c_meas["fq4"] > c_meas["fq4p5"] > c_meas["fq5"] > c_meas["fq5p5"] > c_meas["fq6"] > c_meas["8"]
-
-    # Linear-in-WIDTH_MSE_20 interpolation check between fq6 and fq4
+def test_lm_head_multipoint_solver_selection(tmp_path: Path):
+    """lm_head trades across {fq4..8} under sensitivity, stays plain8 under fast, and honors --role-widths."""
     wm = probe_math.width_mse_map("2.0-dev")
-    t5 = (wm["fq5"] - wm["fq6"]) / (wm["fq4"] - wm["fq6"])
-    assert c_meas["fq5"] == pytest.approx(c_meas["fq6"] + t5 * (c_meas["fq4"] - c_meas["fq6"]), rel=1e-5)
+    c_meas = {
+        "fq4": 3.0e-3,
+        "fq4p5": 1.6e-3,
+        "fq5": 8.0e-4,
+        "fq5p5": 4.0e-4,
+        "fq6": 1.65e-4,
+        "8": 3.92e-5,
+    }
 
-    # Absent kl_fq4 fallback extrapolates cleanly from fq6 via WIDTH_MSE_20
-    c_ext = probe_math.calibrate_head_curve_point(
-        kl_p6_raw, kl_p8_raw, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev",
-    )
-    assert c_ext["fq6"] == c_meas["fq6"] and c_ext["8"] == c_meas["8"]
-    assert c_ext["fq4"] == pytest.approx(c_ext["fq6"] * (wm["fq4"] / wm["fq6"]), rel=1e-5)
-    assert c_ext["fq4"] > c_ext["fq4p5"] > c_ext["fq5"] > c_ext["fq5p5"] > c_ext["fq6"] > c_ext["8"]
-
-    # Frozen 1.0 returns only {"t6", "8"}
-    c10 = probe_math.calibrate_head_curve_point(
-        3.30e-4 / HEAD_T6_VS_PLAIN6_RATIO, kl_p8_raw, head_ratio=HEAD_T6_VS_PLAIN6_RATIO, fmt="1.0", kl_fq4=kl_fq4_raw,
-    )
-    assert set(c10) == {"t6", "8"}
-
-    # Planted-fault RED controls
-    with pytest.raises(ValueError, match="kl_fq4"):
-        probe_math.calibrate_head_curve_point(kl_p6_raw, kl_p8_raw, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev", kl_fq4=-0.1)
-    with pytest.raises(ValueError, match="kl_fq4"):
-        probe_math.calibrate_head_curve_point(kl_p6_raw, kl_p8_raw, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev", kl_fq4=float("nan"))
-
-    # Solver selection: --target-gb trades lm_head down to fq4..fq6; --bpw keeps lm_head at plain8; --role-widths lm_head=fq4 works
+    # Solver selection: --target-gb trades lm_head down to fq4..fq6; --bpw keeps lm_head at plain8 under fast; --role-widths lm_head=fq4 works
     mdir = _make_dense_headers(tmp_path)
     info = automap.inspect_model(mdir, fmt="2.0-dev")
     sens_units = {u.uid: {w: float(wm[w]) * 10.0 for w in automap.WIDTH_ORDER_20} for u in info["units"]}
@@ -229,8 +194,8 @@ def test_lm_head_multipoint_calibration_and_solver_selection(tmp_path: Path):
         automap.generate(mdir, bpw=2.5, fmt="2.0-dev", role_widths=["lm_head=fq3"])
 
 
-def test_dense_every_token_roles_coverage_dip_shrinkage_and_below_probe(tmp_path: Path):
-    """apply_dense_dip_shrinkage and find_dense_units_below_probe cover attn, linear_attn, shared, mlp, L0, L_last."""
+def test_dense_every_token_roles_coverage_and_dip_shrinkage(tmp_path: Path):
+    """apply_dense_dip_shrinkage covers attn, linear_attn, shared, mlp, L0, and L_last."""
     assert automap._DENSE_EVERY_TOKEN_ROLES == frozenset({"mlp", "attn", "linear_attn", "shared"})
 
     mdir = _make_hybrid_moe_headers(tmp_path, n_layers=12, n_experts=8)
@@ -254,53 +219,6 @@ def test_dense_every_token_roles_coverage_dip_shrinkage_and_below_probe(tmp_path
         assert uid in shrunk, f"expected {uid} to be shrunk by apply_dense_dip_shrinkage"
         assert shrunk[uid]["ratio_after"] > shrunk[uid]["ratio_before"]
         assert curves[uid]["fq3"] > units_sens[uid]["fq3"]
-
-    # find_dense_units_below_probe flags attn, linear_attn, shared, and mlp (L0/mid/L_last) when assigned < low_probe
-    sdir = tmp_path / "sens_probe"
-    sdir.mkdir()
-    (sdir / "sensitivity.json").write_text(
-        json.dumps({
-            "format": "fitq-sensitivity/1",
-            "fitq_format": "2.0-dev",
-            "probe_pair": "fq1_fq2p5",
-            "probe_points": probe_math.probe_points_for("fq1_fq2p5", fmt="2.0-dev"),
-            "units": units_sens,
-        }),
-        encoding="utf-8",
-    )
-    groups = {}
-    for u in info["units"]:
-        w = "fq1p5" if u.role in ("attn", "linear_attn", "shared") else "fq0p5"
-        for k in u.keys:
-            groups[k] = w
-    flagged = automap.find_dense_units_below_probe({"groups": groups}, info["units"], sdir, fmt="2.0-dev")
-    flagged_roles = {f["role"] for f in flagged}
-    flagged_layers = {f["layer"] for f in flagged}
-    assert {"attn", "linear_attn", "shared"}.issubset(flagged_roles)
-    assert 0 in flagged_layers and 11 in flagged_layers
-
-    # Reusing a 1.0 sensitivity doc (t3_eq / t2p5_eq) under fmt="2.0-dev" still flags below-probe dense units
-    # and patch_curve_with_measured_lowbit preserves upper widths instead of zeroing them out.
-    sdir_10 = tmp_path / "sens_10_compat"
-    sdir_10.mkdir()
-    (sdir_10 / "sensitivity.json").write_text(
-        json.dumps({
-            "format": "fitq-sensitivity/1",
-            "probe_pair": "t2p5_t5",
-            "probe_points": probe_math.probe_points_for("t2p5_t5", fmt="1.0"),
-            "units": {u.uid: {"2": 0.068, "3": 0.019, "4": 0.0045, "t5": 0.00115, "8": 0.0001} for u in info["units"]},
-        }),
-        encoding="utf-8",
-    )
-    flagged_compat = automap.find_dense_units_below_probe({"groups": groups}, info["units"], sdir_10, fmt="2.0-dev")
-    assert len(flagged_compat) == len(flagged)
-    patched_compat = probe_math.patch_curve_with_measured_lowbit(
-        {"2": 0.068, "3": 0.019, "4": 0.0045, "t5": 0.00115, "8": 0.0001},
-        "fq2", 0.25, "fq3", fmt="2.0-dev",
-    )
-    assert patched_compat["fq4"] == pytest.approx(0.0045, rel=1e-6)
-    assert patched_compat["fq2"] == pytest.approx(0.25, rel=1e-6)
-    assert patched_compat["fq1"] > patched_compat["fq2"] > patched_compat["fq3"] > patched_compat["fq4"] > 0.0
 
 
 def test_protect_map_wins_below_4b_vs_tiny_exact():
@@ -377,10 +295,11 @@ def test_driver_head_cli_parsing_fitq20():
             else:
                 assert isinstance(ch, codes.CodeChoice) and ch.name == h_val and ch.starts == 2
 
-        # Planted-fault RED: 2.0-dev head code refused under 1.0 snapshot; invalid head code refused at parse time
-        codes.set_snapshot("1.0")
+        # Planted-fault RED: legacy FITQ 1.0 snapshot & t6 head code refused loudly
+        with pytest.raises(ValueError):
+            codes.set_snapshot("1.0")
         with pytest.raises(SystemExit):
-            cli_args.ends_choice("head", "fq4", "auto", starts=1)
+            cli_args.ends_choice("head", "t6", "auto", starts=1)
     finally:
         codes.set_snapshot(prev_snap)
     with pytest.raises(SystemExit):

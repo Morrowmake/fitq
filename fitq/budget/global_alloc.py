@@ -1,20 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Global cross-layer per-expert mixed-width allocator for FITQ 1.0 and FITQ 2.0-dev MoE models.
+"""Global cross-layer per-expert mixed-width allocator for FITQ 2.0 MoE models.
 
 Replaces per-layer siloed per-expert allocation with a single joint global optimization over ALL dense
 units AND ALL individual routed experts ``(layer, role, expert_idx)`` across every MoE layer simultaneously:
 
-  - Supports BOTH FITQ 1.0 (``2..t6``, FP16 ``2 B/row``) and FITQ 2.0-dev (``fq0p5..plain8`` 15-code ladder,
-    ``codes_fitq20.json`` MSEs, FP32 ``4 B/row`` scales).
+  - Uses the FITQ 2.0 ``fq0p5..plain8`` code ladder (``codes_fitq20.json`` MSEs, FP32 ``4 B/row`` scales).
   - Applies multi-domain median winsorization (``2.5x``), routed-expert ``chaos_floor`` debiasing,
     and routed-expert depth rebalancing (``detrend_poly3(log(deb_avg)) + exp(beta * (d - 0.5))``,
     unit geometric-mean normalized, leaving dense units 100% untouched).
-  - Vectorized exact Lagrangian subset selection (``<= max_codes`` per unit, fast even across all
-    ``C(15, 4) = 1,365`` 2.0-dev subsets) + global bisection + greedy fill + boundary swap polish.
-  - Strictly conserves byte budget (``used_bytes <= target_solve_bytes``), unlocks the full
-    ``fq0p5..plain8`` ladder on ``2.0-dev`` (preserving ``allow_lowbit`` ``>= 3.0`` / ``<= 6.0`` on ``1.0``),
-    honors ``--role-widths`` constraints, and breaks ties deterministically.
+  - Vectorized exact Lagrangian subset selection + global bisection + greedy fill + boundary swap polish.
+  - Strictly conserves byte budget (``used_bytes <= target_solve_bytes``), honors ``--role-widths``
+    constraints, and breaks ties deterministically.
 """
 from __future__ import annotations
 
@@ -34,6 +31,7 @@ from fitq.budget.rules import (
     SENS_WIDTH_ALIAS,
     WIDTH_BITS,
     WIDTH_MSE,
+    WIDTH_ORDER,
 )
 
 CHAOS_FLOOR_DEBIAS_ETA: float = 0.65
@@ -133,19 +131,13 @@ def expert_kind_of_unit(u: Any) -> str:
 
 
 def _width_tables_for_fmt(
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     *,
     width_bits: dict[str, float] | None = None,
     width_mse: dict[str, float] | None = None,
     sens_alias: dict[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, float], dict[str, str]]:
-    if fmt == "2.0-dev":
-        from fitq.budget.automap import WIDTH_BITS_20, WIDTH_MSE_20, _SENS_WIDTH_ALIAS_20
-        return (
-            width_bits if width_bits is not None else WIDTH_BITS_20,
-            width_mse if width_mse is not None else WIDTH_MSE_20,
-            sens_alias if sens_alias is not None else _SENS_WIDTH_ALIAS_20,
-        )
+    _ = fmt
     return (
         width_bits if width_bits is not None else WIDTH_BITS,
         width_mse if width_mse is not None else WIDTH_MSE,
@@ -215,12 +207,8 @@ def _resolve_probe_pair_keys(
         if lo_cand in curve_map and hi_cand in curve_map and width_bits[lo_cand] < width_bits[hi_cand]:
             return lo_cand, hi_cand
     else:
-        if fmt == "2.0-dev":
-            def_lo = "fq2p5" if is_mlp_or_exp else "fq3"
-            def_hi = "fq5"
-        else:
-            def_lo = "2.5" if is_mlp_or_exp else "3"
-            def_hi = "t5"
+        def_lo = "fq2p5" if is_mlp_or_exp else "fq3"
+        def_hi = "fq5"
         if def_lo in curve_map and def_hi in curve_map:
             return def_lo, def_hi
 
@@ -305,13 +293,13 @@ def debias_sensitivity_doc(
     debias_dense: bool = False,
     fmt: str | None = None,
 ) -> dict[str, Any]:
-    """Return outlier-winsorized, chaos-floor-debiased per-unit sensitivity table for allocation (1.0 & 2.0-dev)."""
+    """Return outlier-winsorized, chaos-floor-debiased per-unit sensitivity table for FITQ 2.0 allocation."""
     raw_map = doc.get("units") or doc.get("damage") or doc.get("rows") or doc
     if not isinstance(raw_map, dict):
         return {}
     if str(doc.get("method") or "").startswith("fisher_1bwd") or (doc.get("schema") or doc.get("format")) == "fitq-sensitivity/2":
         return {k: (dict(v) if isinstance(v, dict) else v) for k, v in raw_map.items()}
-    eff_fmt = fmt or ("2.0-dev" if doc.get("fitq_format") == "2.0-dev" else "1.0")
+    eff_fmt = fmt or "2.0-dev"
     width_bits, _, sens_alias = _width_tables_for_fmt(eff_fmt)
 
     dom_units = doc.get("domain_units")
@@ -408,7 +396,7 @@ def apply_depth_rebalance(
     sens_curves: dict[str, dict[str, float]],
     units: list[Any],
     *,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     beta: float = DEPTH_REBALANCE_BETA_DEFAULT,
     min_layers: int = DEPTH_REBALANCE_MIN_LAYERS,
     detrend: bool | None = None,
@@ -446,7 +434,8 @@ def apply_depth_rebalance(
     if len(layers) < min_req:
         return {}
 
-    ref_w = "fq3" if fmt == "2.0-dev" else "3"
+    _ = fmt
+    ref_w = "fq3"
     deb_avg = np.empty(len(layers), dtype=np.float64)
     zero_layers: list[int] = []
     for idx, l in enumerate(layers):
@@ -992,17 +981,17 @@ def solve_global_per_expert(
     expert_safe_floor: bool = False,
     allowed_expert_widths: tuple[str, ...] | None = None,
     cand_widths: tuple[str, ...] | None = None,
-    fmt: str = "1.0",
+    fmt: str = "2.0-dev",
     width_bits: dict[str, float] | None = None,
     width_mse: dict[str, float] | None = None,
     floor_dense_widths: dict[str, str] | None = None,
     floor_expert_widths: dict[str, list[str]] | None = None,
 ) -> dict[str, Any] | None:
     """Jointly optimize ALL dense units and ALL individual MoE experts across all layers in one global budget."""
+    _ = allow_lowbit
     if n_experts <= 1:
         return None
 
-    is_20 = fmt == "2.0-dev"
     if max_expert_codes_per_layer is not None:
         if isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) < 0:
             raise ValueError(
@@ -1011,20 +1000,16 @@ def solve_global_per_expert(
         layer_cap = int(max_expert_codes_per_layer)
         unit_cap: int | None = None
     else:
-        layer_cap = DEFAULT_MAX_EXPERT_CODES_PER_LAYER_20 if is_20 else 0
-        unit_cap = None if is_20 else 4
+        layer_cap = DEFAULT_MAX_EXPERT_CODES_PER_LAYER_20
+        unit_cap = None
     if expert_safe_floor:
         layer_cap = 3 if layer_cap == 3 else 2
     w_bits, w_mse, _ = _width_tables_for_fmt(fmt, width_bits=width_bits, width_mse=width_mse)
     if cand_widths is None:
-        if is_20:
-            from fitq.budget.automap import _PEREXPERT_CAND_WIDTHS_20
-            cand_widths = _PEREXPERT_CAND_WIDTHS_20
-        else:
-            cand_widths = ("2", "2.5", "3", "3.5", "4", "t5", "t6")
+        cand_widths = WIDTH_ORDER
 
-    floor_bits = 0.5 if is_20 else (2.0 if allow_lowbit else 3.0)
-    max_bits = 8.0 if is_20 else 6.0
+    floor_bits = 0.5
+    max_bits = 8.0
 
     dense_units: list[Any] = []
     expert_units: list[Any] = []

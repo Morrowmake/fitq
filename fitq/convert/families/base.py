@@ -631,7 +631,7 @@ class FamilyAdapter(ABC):
 
     @property
     def no_grad_linears(self) -> tuple:
-        return tuple(self.st.arch["no_grad_linears"])
+        return tuple(self.st.arch.get("no_grad_linears", ()))
 
     # ---- Drafting / MTP hooks -----------------------------------------------------------------------------------------
     def mtp_layer(self, m) -> nn.Module:

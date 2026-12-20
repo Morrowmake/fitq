@@ -55,34 +55,15 @@ ARCHS = {
 ARCH_NAMES = {f"sm_{maj}{min_}": (maj, min_) for maj, min_ in ARCHS}
 _SM_RE = re.compile(r"^sm_(\d+)(\d)$")
 KERNELS = {   # name -> source (relative to the package), extra flags
-    "hx_pmvit": ("enc/pm_viterbi.cu", []),
-    "hx_pmfast32": ("enc/pmfast32.cu", []),
-    "hx_pmsplit": ("enc/pmsplit.cu", []),
-    "hx_syav_fused": ("enc/syav_fused.cu", []),
-    "hx_pmsplit_q2_fused": ("enc/pmsplit_q2_fused.cu", []),
-}
-# NVIDIA-only >64 KiB SMEM / persistent fused FITQ 1.0 kernels (not ported to AMD ROCm / HIP; bypassed on HIP in pmvit.py).
-# FITQ 2.0-dev compact fused kernels (fitq2_v16_fused / fitq2_v8_fused / fitq2_v4_fused) use <= 48 KiB SMEM and are HIP-clean.
-CUDA_ONLY_KERNELS = frozenset({
-    "hx_syav_fused",
-    "hx_pmsplit_q2_fused",
-})
-# Kernels scoped by compute capability (name -> source, extra flags, compute capabilities);
-# pre-Ampere architectures never build, load or sign them.
-ARCH_KERNELS = {
-    "hx_pmsplit_sm12x": (
-        "enc/pmsplit_sm12x.cu",
-        [],
-        ((8, 0), (8, 6), (8, 9), (9, 0), (10, 0), (12, 0), (12, 1)),
-    ),
-}
-# Optional / experimental kernels (built lazily on first use; kept out of FITQ 1.0 KERNELS contract).
-DEV_KERNELS = {
     "fitq2_enc": ("enc/fitq2_viterbi.cu", []),
     "fitq2_v16_fused": ("enc/fitq2_v16_fused.cu", []),
     "fitq2_v8_fused": ("enc/fitq2_v8_fused.cu", []),
     "fitq2_v4_fused": ("enc/fitq2_v4_fused.cu", []),
 }
+# All FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean (no CUDA-only kernels).
+CUDA_ONLY_KERNELS: frozenset[str] = frozenset()
+# Kernels scoped by compute capability (currently none; kept empty for API compatibility).
+ARCH_KERNELS: dict = {}
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
 STAMP = "BUILT.json"
@@ -97,16 +78,14 @@ def sha(path: Path) -> str:
 
 
 def kernel_entry(name: str) -> tuple:
-    """(source, extra flags) of kernel `name` (KERNELS, ARCH_KERNELS, or DEV_KERNELS)."""
+    """(source, extra flags) of kernel `name` (KERNELS or ARCH_KERNELS)."""
     if name in KERNELS:
         return KERNELS[name]
-    if name in DEV_KERNELS:
-        return DEV_KERNELS[name]
     return ARCH_KERNELS[name][:2]
 
 
 def runtime_kernels() -> list[str]:
-    """Names of KERNELS supported on the active backend (filters CUDA-only fused kernels on HIP)."""
+    """Names of KERNELS supported on the active backend (filters CUDA-only kernels on HIP)."""
     if is_hip():
         return [n for n in KERNELS if n not in CUDA_ONLY_KERNELS]
     return list(KERNELS)
@@ -117,13 +96,13 @@ def arch_kernels(arch: tuple) -> list:
     if is_hip():
         return []
     t = tuple(arch)
-    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs or (n == "hx_pmsplit_sm12x" and is_supported_arch(t))]
+    return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs]
 
 
 def sources() -> dict:
-    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS and DEV_KERNELS,
-    plus the visible card's ARCH_KERNELS (they encode there)."""
-    out = {n: sha(HERE / src) for n, (src, _) in (*KERNELS.items(), *DEV_KERNELS.items())}
+    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS,
+    plus the visible card's ARCH_KERNELS (if any)."""
+    out = {n: sha(HERE / src) for n, (src, _) in KERNELS.items()}
     if torch.cuda.is_available():
         out.update({n: sha(HERE / ARCH_KERNELS[n][0]) for n in arch_kernels(device_arch())})
     return out
@@ -251,14 +230,6 @@ def cuda_home() -> str:
     if default_cuda.is_dir():
         os.environ["CUDA_HOME"] = str(default_cuda)
         return str(default_cuda)
-    try:
-        from fitq.site import SiteError, value
-        site_home = value("cuda_home")
-        if site_home:
-            os.environ["CUDA_HOME"] = str(site_home)
-            return str(site_home)
-    except (ImportError, SiteError):
-        pass
     raise RuntimeError(
         "CUDA toolkit not found: set CUDA_HOME, ensure nvcc is on PATH, or install CUDA under /usr/local/cuda"
     )
@@ -326,10 +297,13 @@ def cache_root() -> Path:
     """Writable cache root for JIT-compiled CUDA extensions (never attempts to write into read-only site-packages).
 
     Precedence:
-      1. ``$FITQ_CACHE_DIR/torch_ext``
-      2. ``$TORCH_EXTENSIONS_DIR/fitq``
-      3. ``~/.cache/fitq/torch_ext``
+      1. ``$FITQ_BUILD_DIR``
+      2. ``$FITQ_CACHE_DIR/torch_ext``
+      3. ``$TORCH_EXTENSIONS_DIR/fitq``
+      4. ``~/.cache/fitq/torch_ext``
     """
+    if os.environ.get("FITQ_BUILD_DIR"):
+        return Path(os.environ["FITQ_BUILD_DIR"]).expanduser()
     if os.environ.get("FITQ_CACHE_DIR"):
         return Path(os.environ["FITQ_CACHE_DIR"]).expanduser() / "torch_ext"
     if os.environ.get("TORCH_EXTENSIONS_DIR"):
@@ -481,7 +455,7 @@ def main(argv=None):
             ap.error(str(e))
     for arch in archs:
         arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
-        for n in [*runtime_kernels(), *DEV_KERNELS, *arch_kernels(arch)]:
+        for n in [*runtime_kernels(), *arch_kernels(arch)]:
             load(n, arch)
             print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
                   flush=True)

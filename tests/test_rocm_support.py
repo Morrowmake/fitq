@@ -43,7 +43,7 @@ def test_build_rocm_detection_flags_and_stamp(monkeypatch, tmp_path):
     assert cuda_build.arch_kernels((12, 0)) == []
     assert cuda_build.cuda_home() == str(rocm_dir)
 
-    host, dev = cuda_build.flags("hx_pmsplit", (12, 0), [("/tmp/x", "/home")])
+    host, dev = cuda_build.flags("fitq2_v4_fused", (12, 0), [("/tmp/x", "/home")])
     assert "--offload-arch=gfx1201" in dev
     assert not any(f.startswith("-arch=sm_") for f in dev)
     assert not any(f == "-Xcompiler" for f in dev)
@@ -58,9 +58,9 @@ def test_build_cuda_path_unchanged_when_not_hip(monkeypatch):
     assert cuda_build.is_hip() is False
     assert cuda_build.arch_suffix((8, 0)) == ""
     assert cuda_build.arch_suffix((9, 0)) == "sm90"
-    assert "hx_pmsplit_sm12x" in cuda_build.arch_kernels((12, 0))
+    assert cuda_build.arch_kernels((12, 0)) == []
 
-    _host, dev = cuda_build.flags("hx_pmsplit", (9, 0), [("/tmp/x", "/home")])
+    _host, dev = cuda_build.flags("fitq2_v4_fused", (9, 0), [("/tmp/x", "/home")])
     assert "-arch=sm_90" in dev
     assert "-Xcompiler" in dev
     assert "hip" not in cuda_build.stamp()
@@ -92,26 +92,22 @@ def test_compat_hip_smem_cap_and_tf32_noop(monkeypatch):
     compat.restore_fp32_state(saved)
 
 
-def test_pmvit_bypasses_cuda_fused_smem_kernels_on_hip(monkeypatch):
+def test_pmvit_fitq2_ref_smem_guard_and_compact_fused_on_hip(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", "7.1.0", raising=False)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    monkeypatch.setattr(
+        torch.cuda,
+        "get_device_properties",
+        lambda _idx=0: types.SimpleNamespace(shared_memory_per_block=65536),
+    )
 
-    class _FakeCudaTensor:
-        is_cuda = True
-        shape = (4, 64, 4)
-        device = torch.device("cpu")
+    with pytest.raises(RuntimeError, match="dynamic shared memory"):
+        pmvit._check_fitq2_ref_smem(0, "fq4")
 
-    t4 = CodeChoice("t4", effort="keep512").pm
-    t3p5 = CodeChoice("t3p5", effort="1x").pm
-    t3 = CodeChoice("t3", effort="1x").pm
-
-    x = _FakeCudaTensor()
-    assert t4.sm12x_ok(x) is False
-    assert t3p5.q2_fused_ok(x) is False
-    assert t3.syav_fused_ok(x) is False
-    assert t4.uses_bounded_bt(x) is False
-    assert t3p5.uses_bounded_bt(x) is False
-    assert t3.uses_bounded_bt(x) is False
+    for cname in ("fq1", "fq1p5", "fq4"):
+        cc = CodeChoice(cname)
+        assert cc.pm.fitq2 is not None
+        assert pmvit.FITQ2_FUSED_MAX_SMEM_BYTES <= 65536
 
 
 def test_subprocess_env_mirrors_cuda_visible_devices_to_hip(monkeypatch):
@@ -125,7 +121,7 @@ def test_subprocess_env_mirrors_cuda_visible_devices_to_hip(monkeypatch):
 
 def test_hip_kernel_sources_have_warp_mask_and_no_raw_ptx_on_amd():
     enc_dir = Path(__file__).resolve().parents[1] / "fitq" / "convert" / "enc"
-    for fname in ("pmsplit.cu", "pmfast32.cu", "pm_viterbi.cu"):
+    for fname in ("fitq2_viterbi.cu", "fitq2_v16_fused.cu", "fitq2_v8_fused.cu", "fitq2_v4_fused.cu"):
         src = (enc_dir / fname).read_text(encoding="utf-8")
         assert "#ifdef __HIP_PLATFORM_AMD__" in src, f"{fname} missing HIP guard"
         assert "#define WARP_MASK 0xFFFFFFFFull" in src, f"{fname} missing 64-bit HIP WARP_MASK"
@@ -140,27 +136,24 @@ def test_hip_kernel_sources_have_warp_mask_and_no_raw_ptx_on_amd():
             )
 
 
-def test_build_rocm_filters_cuda_only_fused_kernels(monkeypatch):
+def test_build_rocm_builds_all_fitq2_hip_clean_kernels(monkeypatch):
     _fake_hip(monkeypatch, hip_ver="7.1.0", gcn_arch="gfx1201", warp_size=32)
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _dev=None: (12, 0))
+    expected = ["fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"]
     rk = cuda_build.runtime_kernels()
-    assert rk == ["hx_pmvit", "hx_pmfast32", "hx_pmsplit"]
-    assert "hx_syav_fused" not in rk
-    assert "hx_pmsplit_q2_fused" not in rk
-
-    for cuda_only in ("hx_syav_fused", "hx_pmsplit_q2_fused"):
-        with pytest.raises(RuntimeError, match="NVIDIA CUDA-only kernel"):
-            cuda_build.load(cuda_only, (12, 0))
+    assert rk == expected
+    assert cuda_build.CUDA_ONLY_KERNELS == frozenset()
 
     built: list[str] = []
     monkeypatch.setattr(cuda_build, "load", lambda n, _arch=None: built.append(n))
     cuda_build.main([])
-    assert built == ["hx_pmvit", "hx_pmfast32", "hx_pmsplit"]
+    assert built == expected
 
 
 def test_build_cuda_keeps_all_kernels_when_not_hip(monkeypatch):
     monkeypatch.setattr(torch.version, "hip", None, raising=False)
     rk = cuda_build.runtime_kernels()
+    assert set(rk) == {"fitq2_enc", "fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"}
     assert set(rk) == set(cuda_build.KERNELS)
 
 
@@ -171,4 +164,4 @@ def test_build_rocm_refuses_wave64_cdna_gpu(monkeypatch):
     with pytest.raises(RuntimeError, match="Wave32"):
         cuda_build.check_hip_wave32()
     with pytest.raises(RuntimeError, match="Wave32"):
-        cuda_build.load("hx_pmsplit", (9, 4))
+        cuda_build.load("fitq2_v4_fused", (9, 4))

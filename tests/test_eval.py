@@ -103,8 +103,8 @@ def _write_fitq_from_sd(
             if corrupt_noise > 0.0:
                 g = torch.Generator().manual_seed(123)
                 t = t + corrupt_noise * torch.randn(t.shape, generator=g)
-            s_row = (t.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float16)
-            q = torch.round(t / s_row.float().unsqueeze(-1)).clamp(-128, 127)
+            s_row = (t.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float32)
+            q = torch.round(t / s_row.unsqueeze(-1)).clamp(-128, 127)
             u8 = (q.to(torch.int32) + 128).to(torch.uint8)
             layer_idx = int(name.split(".")[2])
             records.append(
@@ -127,7 +127,7 @@ def _write_fitq_from_sd(
     sf = source_files_meta(model_dir)
     copy_source_files(model_dir, out_dir, sf)
     meta = {
-        "snapshot": "1.0",
+        "snapshot": "2.0-dev",
         "partial": None,
         "source_files": sf,
         "names": {
@@ -138,9 +138,8 @@ def _write_fitq_from_sd(
         },
         "source": {"model_type": "qwen3"},
     }
-    fitq_path = out_dir / "model.fitq"
-    write_fitq(fitq_path, records, meta)
-    return fitq_path
+    write_fitq(out_dir, records, meta)
+    return out_dir
 
 
 def test_eval_end_to_end_exact_quantized_fault_and_overlap(tmp_path: Path):
@@ -350,8 +349,8 @@ def test_eval_a8_vs_a16_rotated_weights_and_planted_fault(tmp_path: Path):
                 U = RHT(K, seed=abs(hash(skey)) % 100000, max_block=rot_in)
                 V = RHT(N, seed=abs(hash(name)) % 100000, max_block=rot_out) if rot_out > 1 else None
                 Wr = rotate_weight(w.float(), U, V) if V is not None else U.fwd(w.double()).float()
-                s_row = (Wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float16)
-                q = torch.round(Wr / s_row.float().unsqueeze(-1)).clamp(-127, 127)
+                s_row = (Wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float32)
+                q = torch.round(Wr / s_row.unsqueeze(-1)).clamp(-127, 127)
                 u8 = (q.to(torch.int32) + 128).to(torch.uint8)
                 neg_in = (U.signs < 0).cpu()
                 if corrupt_sign and name != "lm_head.weight":
@@ -380,7 +379,7 @@ def test_eval_a8_vs_a16_rotated_weights_and_planted_fault(tmp_path: Path):
         sf = source_files_meta(orig_dir)
         copy_source_files(orig_dir, out_dir, sf)
         meta = {
-            "snapshot": "1.0",
+            "snapshot": "2.0-dev",
             "partial": None,
             "source_files": sf,
             "names": {
@@ -391,9 +390,8 @@ def test_eval_a8_vs_a16_rotated_weights_and_planted_fault(tmp_path: Path):
             },
             "source": {"model_type": "qwen3"},
         }
-        p = out_dir / "model.fitq"
-        write_fitq(p, records, meta)
-        return p
+        write_fitq(out_dir, records, meta)
+        return out_dir
 
     q_clean = tmp_path / "fitq_rot_clean"
     fitq_clean = _build_rotated_fitq(q_clean, corrupt_sign=False)
@@ -433,7 +431,7 @@ def test_eval_a8_vs_a16_rotated_weights_and_planted_fault(tmp_path: Path):
     assert rep_a8["metrics"]["top1_match"] > 0.80
     # A8 performs genuine INT8 activation rounding, so KL differs slightly from A16
     assert rep_a8["metrics"]["kl_mean"] != pytest.approx(rep_a16["metrics"]["kl_mean"], abs=1e-9)
-    assert "A8 (FORMAT.md §9.2, 15 rotated matrices)" in format_eval_report(rep_a8)
+    assert "A8 (block-128, FORMAT.md, 15 rotated matrices)" in format_eval_report(rep_a8)
 
     # 3. Planted fault control: corrupted sign vector explodes KL under A8
     q_bad = tmp_path / "fitq_rot_badsign"
@@ -1265,8 +1263,8 @@ def test_eval_apply_hx_layer_a8_offloaded_experts_device_parity(tmp_path: Path):
 
     def _to_plain8(name: str, w: torch.Tensor, u_in: RHT, sign_key: str, v_out: RHT) -> Plain8Tensor:
         wr = rotate_weight(w, u_in, v_out).float()
-        s_row = (wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float16)
-        q = torch.round(wr / s_row.float().unsqueeze(-1)).clamp(-128, 127)
+        s_row = (wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float32)
+        q = torch.round(wr / s_row.unsqueeze(-1)).clamp(-128, 127)
         u8 = (q.to(torch.int32) + 128).to(torch.uint8)
         return Plain8Tensor(
             name=name,
@@ -1287,9 +1285,10 @@ def test_eval_apply_hx_layer_a8_offloaded_experts_device_parity(tmp_path: Path):
         records.append(_to_plain8(f"model.layers.0.mlp.experts.{e}.gate_up", gu_w[e], u_gu_shared, "L0.in.mlp.experts.gate_up", v_gu_id))
         records.append(_to_plain8(f"model.layers.0.mlp.experts.{e}.down", dn_w[e], u_dn_list_ref[e], dn_key, v_dn_id))
 
-    fitq_path = tmp_path / "moe_a8.fitq"
+    fitq_path = tmp_path / "moe_a8_ckpt"
+    fitq_path.mkdir(parents=True, exist_ok=True)
     meta = {
-        "snapshot": "1.0",
+        "snapshot": "2.0-dev",
         "partial": None,
         "source_files": {},
         "names": {"layers": "model.layers.", "experts": "mlp.experts", "embedding": "model.embed_tokens.weight", "head": "lm_head.weight"},
@@ -1990,7 +1989,6 @@ def test_eval_multi_gpu_sharding_bit_exact_parity_single_and_dual_pass(tmp_path:
     # Run real worker subprocesses strictly on CPU (CUDA_VISIBLE_DEVICES="") so GPU hosts are never touched
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     monkeypatch.setattr(fq_shards, "_default_worker_device_and_env", lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}))
-    monkeypatch.setattr(fq_shards, "query_min_free_vram_bytes", lambda gpu_ids: 0)
 
     shard_tmp = tmp_path / "shard_scratch"
     shard_tmp.mkdir()
@@ -2319,7 +2317,6 @@ def test_eval_multi_gpu_sharding_planted_faults_oom_and_zero_leak(tmp_path: Path
             extract_row_lens_fn=lambda x, ti: [8] * int(x.shape[0]),
             quiet=True, shard_tmp_dir=fail_tmp,
             worker_device_env_fn=lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": ""}),
-            query_free_vram_fn=lambda gids: 0,
         )
     assert list(fail_tmp.glob("fitq_eval_shards_*")) == []
 
@@ -2518,7 +2515,6 @@ def test_eval_kl_mask_auto_vs_off_think_window_fallback_and_sharding(tmp_path: P
         "_default_worker_device_and_env",
         lambda gid: ("cpu", {"CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"}),
     )
-    monkeypatch.setattr(fq_shards, "query_min_free_vram_bytes", lambda gpu_ids: 0)
     shard_tmp = tmp_path / "km_shards"
     shard_tmp.mkdir()
 

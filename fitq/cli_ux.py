@@ -93,10 +93,9 @@ def estimate_convert_eta_seconds(
     # High-expert-count MoEs (>= 64 experts/layer) carry substantial per-expert Cholesky, LDLQ beam,
     # and capture/IPC overhead relative to low-expert MoEs or dense models.
     exp_mult = (1.0 + 0.70 * math.log2(float(n_exp) / 16.0)) if high_expert_moe else 1.0
-    # Base single-card 1/2-FP64 datacenter GPU seconds for full sensitivity reference (starts=1 on 2.0)
+    # Base single-card 1/2-FP64 datacenter GPU seconds for full sensitivity reference (starts=1 on FITQ 2.0)
+    _ = fitq_fmt
     base_1gpu_s = (params_b * 160.0 * exp_mult) if is_moe else (params_b * 85.0)
-    if fitq_fmt == "1.0":
-        base_1gpu_s *= 1.10
 
     p_info = probe_info or {}
     backend = str(p_info.get("backend") or "cuda")
@@ -243,8 +242,7 @@ def format_convert_preflight_card(
         n_est = max(1, int(math.ceil((float(disk_gb or 0.0) * 1e9 / float(1 << 30)) / shard_gb)))
         shard_line = f"{shard_gb:g} GiB shards (~{n_est} safetensors files, HF/Xet ready)"
     else:
-        fmt_s = str(plan.get("fitq_format") or "1.0")
-        shard_line = "Single shard (model.safetensors)" if fmt_s.startswith("2.") else "Single file (model.fitq)"
+        shard_line = "Single shard (model.safetensors)"
 
     calib_line = calib_desc or "Built-in 7-domain pack (offline)"
 
@@ -403,7 +401,7 @@ def compute_bitrate_menu(
 
 def format_bitrate_menu(menu: dict[str, Any]) -> str:
     """Render a crisp FITQ 2.0 bitrate menu table."""
-    fmt_lbl = "FITQ 2.0" if menu.get("fitq_format") == "2.0-dev" else f"FITQ {menu.get('fitq_format', '1.0')}"
+    fmt_lbl = "FITQ 2.0"
     arch = "MoE" if menu.get("is_moe") else "Dense"
     model_name = Path(str(menu.get("model") or "model")).name
     gpu_b = float(menu.get("kept_gpu_params") or menu.get("total_params") or 0) / 1e9

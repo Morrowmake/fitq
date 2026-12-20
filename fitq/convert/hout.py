@@ -108,7 +108,7 @@ DATA_KEYS = ("builder", "version", "model", "text", "rows", "seq_len", "seed", "
              "domain_weight_sha256", # scored-token domain gradient scales (--domain-weighting auto): absent = unweighted
              "width_map_sha256",     # --width-map: recorded only when given; absent = no width-map dense linear skipping
              "arith")                # arith_record(): --experts grouped / fast DeltaNet kernels; absent = today's arithmetic
-CODE_FILES = ("hout.py", "arch.py", "ckpt.py")   # + the model's code-path file (code_sha256)
+CODE_FILES = ("hout.py", "families/__init__.py", "ckpt.py")   # + the model's code-path file (code_sha256)
 _clock = time.time              # one clock for budgets and step times (tests replace it)
 _ACTIVE_HOUT_SHM_DIRS: set[Path] = set()
 
@@ -133,7 +133,7 @@ def code_sha256(st) -> dict:
             if p_fam.exists():
                 p = p_fam
             else:
-                cp = st.arch.get("code_path")
+                cp = (getattr(st, "arch", None) or {}).get("code_path")
                 mod_name = CODE_PATHS.get(cp, (None, None))[0] if cp else None
                 spec = importlib.util.find_spec(mod_name) if mod_name else None
                 if spec is not None and spec.origin:
@@ -238,7 +238,7 @@ def _scatter_sum_slots(
 
 def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, chunk_size: int, seq: bool):
     """No-grad chunk-streamed grouped forward used by ``_OffloadedGroupedExpertsFn`` and no-grad calls."""
-    from fitq.convert.arch import _apply_expert_gate
+    from fitq.convert.families import _apply_expert_gate
 
     T, K = top_k_index.shape
     if T == 0 or top_k_index.numel() == 0:
@@ -288,7 +288,7 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
 
     @staticmethod
     def backward(ctx, grad_output):
-        from fitq.convert.arch import _apply_expert_gate
+        from fitq.convert.families import _apply_expert_gate
 
         if ctx.empty:
             return (torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None), None, None, None, None, None
@@ -334,7 +334,7 @@ def experts_grouped_forward(self, hidden_states, top_k_index, top_k_weights):
     """Routed experts via grouped GEMM (``F.grouped_mm`` on CUDA BF16, offloaded when on CPU)."""
     if (self.gate_up_proj.device != hidden_states.device or self.down_proj.device != hidden_states.device
             or getattr(self, "_offload_experts", False)):
-        from fitq.convert.arch import _offload_chunk_size
+        from fitq.convert.families import _offload_chunk_size
         seq = getattr(self, "_seq_sum", False)
         chunk_size = _offload_chunk_size(self, int(self.num_experts))
         if torch.is_grad_enabled() and (hidden_states.requires_grad or top_k_weights.requires_grad):
@@ -521,7 +521,7 @@ class _ExpertStats:
                         expert_to_device(ex.down_proj[e], x.device),
                     )
             return
-        from fitq.convert.arch import _offload_chunk_size
+        from fitq.convert.families import _offload_chunk_size
         chunk, dev = _offload_chunk_size(ex, self.E), x.device
         for c0 in range(0, self.E, chunk):
             c1 = min(self.E, c0 + chunk)
@@ -1928,7 +1928,7 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--domain-weighting", choices=("auto", "off"), default="auto",
                    help="scored-token domain weighting from manifest domain_weights: auto (default) | off")
-    p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8/plain6")
+    p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
     a = p.parse_args(argv)
@@ -1943,7 +1943,7 @@ def _main_impl(argv=None) -> int:
     def log(m):
         print(f"[{_clock() - t0:7.1f}s] {m}", flush=True)
 
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     ids, text = text_rows(a.text, a.model, a.rows, a.row_len)
     kl_mask, kl_src = (_load_or_infer_kl_mask(a.text, ids, model_dir=a.model) if a.kl_mask == "auto" else (None, "off"))
     valid_mask = load_valid_mask(a.text, ids, text) if a.text is not None else None

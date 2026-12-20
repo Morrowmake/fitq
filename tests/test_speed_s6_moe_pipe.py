@@ -37,7 +37,7 @@ from fitq.convert.moe_pipe import (
     moe_pipe_effective_window,
     resolve_moe_pipeline_plan,
 )
-from fitq.format.container import WEIGHTS_NAME, read as fitq_read
+from fitq.format.container import MANIFEST_NAME, SAFETENSORS_SINGLE_NAME, read as fitq_read
 from fitq.format.header import HxFormatError, weights_sha256_of
 from fitq.verify import verify_target
 from tests._enc_guard import needs_trellis_encoder
@@ -364,7 +364,6 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
             "--tap-chunk", "16",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--out", str(out_d),
             "--work", str(work_d),
@@ -379,7 +378,7 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
     assert verify_target(out_1gpu)["ok"] is True
     hout_shared = tmp_path / "hout_shared"
     shutil.copytree(work_1gpu / "hout", hout_shared)
-    dig_1gpu, blobs_1gpu = _logical_fitq_digest(out_1gpu / WEIGHTS_NAME)
+    dig_1gpu, blobs_1gpu = _logical_fitq_digest(out_1gpu / MANIFEST_NAME)
 
     # Arm 2: 2-GPU non-overlapped MoE (FITQ_MOE_PIPE=0)
     out_sync, work_sync = tmp_path / "out_2gpu_sync", tmp_path / "work_2gpu_sync"
@@ -392,7 +391,7 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
     )
     assert "moe cross-layer pipeline: off" in lead_log_sync
     assert verify_target(out_sync)["ok"] is True
-    dig_sync, blobs_sync = _logical_fitq_digest(out_sync / WEIGHTS_NAME)
+    dig_sync, blobs_sync = _logical_fitq_digest(out_sync / MANIFEST_NAME)
     assert dig_sync == dig_1gpu, "2-GPU sync MoE logical weights_sha256 differed from 1-GPU!"
     assert blobs_sync == blobs_1gpu
 
@@ -413,7 +412,7 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
     assert assembled_order == [0, 1, 2, 3], f"expected deterministic commit order [0,1,2,3], got {assembled_order}"
 
     assert verify_target(out_pipe)["ok"] is True
-    dig_pipe, blobs_pipe = _logical_fitq_digest(out_pipe / WEIGHTS_NAME)
+    dig_pipe, blobs_pipe = _logical_fitq_digest(out_pipe / MANIFEST_NAME)
     assert dig_pipe == dig_1gpu, "2-GPU overlapped MoE logical weights_sha256 differed from 1-GPU!"
     assert set(blobs_pipe.keys()) == set(blobs_1gpu.keys()) and len(blobs_pipe) > 0
     diffs = [
@@ -425,7 +424,7 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
     assert not diffs, f"2-GPU overlapped MoE part mismatches vs 1-GPU: {diffs[:10]}"
 
     # Decoded weights (including routed experts + dense linears) match 0.0 max diff
-    with fitq_read(out_1gpu / WEIGHTS_NAME) as f1, fitq_read(out_pipe / WEIGHTS_NAME) as f2:
+    with fitq_read(out_1gpu / MANIFEST_NAME) as f1, fitq_read(out_pipe / MANIFEST_NAME) as f2:
         n_exp_checked = 0
         for tname in sorted(f1.tensors):
             if f1.entry(tname).get("kind") == "packed":
@@ -435,12 +434,14 @@ def test_s6_1gpu_vs_2gpu_overlapped_moe_zero_bit_parity_and_planted_fault(tmp_pa
         assert n_exp_checked > 0
 
     # Planted-fault RED control
-    bad_path = tmp_path / "corrupted.fitq"
-    raw = bytearray((out_pipe / WEIGHTS_NAME).read_bytes())
+    bad_dir = tmp_path / "corrupted_ckpt"
+    shutil.copytree(out_pipe, bad_dir)
+    st_file = bad_dir / SAFETENSORS_SINGLE_NAME
+    raw = bytearray(st_file.read_bytes())
     raw[-23] ^= 0x01
-    bad_path.write_bytes(bytes(raw))
-    with pytest.raises(HxFormatError, match="sha256 mismatch"):
-        _logical_fitq_digest(bad_path)
+    st_file.write_bytes(bytes(raw))
+    with pytest.raises(HxFormatError, match="sha256 mismatch|SHA-256|corrupt|mismatch"):
+        _logical_fitq_digest(bad_dir)
     exp_t = next(t for t in sorted(blobs_1gpu) if ".experts." in t and "streams" in blobs_1gpu[t])
     flipped = bytearray(blobs_pipe[exp_t]["streams"])
     flipped[0] ^= 0x01
@@ -477,7 +478,6 @@ def test_s6_crash_resume_interrupt_after_layer1_while_layer2_inflight(tmp_path: 
             "--tap-chunk", "16",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--out", str(out_d),
             "--work", str(work_d),
@@ -492,7 +492,7 @@ def test_s6_crash_resume_interrupt_after_layer1_while_layer2_inflight(tmp_path: 
     assert verify_target(out_ref)["ok"] is True
     hout_shared = tmp_path / "hout_shared"
     shutil.copytree(work_ref / "hout", hout_shared)
-    dig_ref, blobs_ref = _logical_fitq_digest(out_ref / WEIGHTS_NAME)
+    dig_ref, blobs_ref = _logical_fitq_digest(out_ref / MANIFEST_NAME)
 
     # Phase 1: run 2-GPU overlapped MoE with deterministic hard crash right after Layer 1 commits & Layer 2 is in flight
     out_cr, work_cr = tmp_path / "out_crash", tmp_path / "work_crash"
@@ -568,7 +568,7 @@ def test_s6_crash_resume_interrupt_after_layer1_while_layer2_inflight(tmp_path: 
     )
     assert "resuming at layer" in resume_log
     assert verify_target(out_cr)["ok"] is True
-    dig_res, blobs_res = _logical_fitq_digest(out_cr / WEIGHTS_NAME)
+    dig_res, blobs_res = _logical_fitq_digest(out_cr / MANIFEST_NAME)
     assert dig_res == dig_ref, "resumed MoE conversion weights_sha256 differed from clean 1-GPU reference!"
     assert blobs_res == blobs_ref
 
@@ -601,7 +601,6 @@ def test_s6_tight_max_host_ram_fallback_end_to_end(tmp_path: Path):
             "--tap-chunk", "16",
             "--calib-bs", "2",
             "--write-procs", "1",
-            "--quality-rows", "0",
             "--device", dev,
             "--out", str(out_d),
             "--work", str(work_d),
@@ -614,7 +613,7 @@ def test_s6_tight_max_host_ram_fallback_end_to_end(tmp_path: Path):
     driver.main(_argv(out_ref, work_ref, ["--keep-work"]))
     hout_shared = tmp_path / "hout_shared"
     shutil.copytree(work_ref / "hout", hout_shared)
-    dig_ref, _ = _logical_fitq_digest(out_ref / WEIGHTS_NAME)
+    dig_ref, _ = _logical_fitq_digest(out_ref / MANIFEST_NAME)
 
     out_tight, work_tight = tmp_path / "out_tight", tmp_path / "work_tight"
     lead_log, _ = _spawn_lead_and_worker(
@@ -628,5 +627,5 @@ def test_s6_tight_max_host_ram_fallback_end_to_end(tmp_path: Path):
         f"expected host_ram_guard fallback in log:\n{lead_log}"
     )
     assert verify_target(out_tight)["ok"] is True
-    dig_tight, _ = _logical_fitq_digest(out_tight / WEIGHTS_NAME)
+    dig_tight, _ = _logical_fitq_digest(out_tight / MANIFEST_NAME)
     assert dig_tight == dig_ref

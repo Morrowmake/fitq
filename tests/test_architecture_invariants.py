@@ -29,7 +29,6 @@ MAX_FAMILY_CORE_LINES = 1500
 FAMILY_CORE_FILES = (
     FITQ_DIR / "convert" / "settings.py",
     FITQ_DIR / "convert" / "hf_generic.py",
-    FITQ_DIR / "convert" / "arch.py",
 )
 
 
@@ -146,10 +145,9 @@ def test_single_source_of_truth_definitions_and_wiring():
         ]
         assert def_files == ["fitq/budget/memory.py"], f"{sym} must be defined only in fitq/budget/memory.py: {def_files}"
 
-    # 4. solve.py is a thin backward-compatible shim over solver.py
-    solve_lines = len((FITQ_DIR / "budget" / "solve.py").read_text(encoding="utf-8").splitlines())
-    assert solve_lines <= 30, f"fitq/budget/solve.py should stay a thin shim (got {solve_lines} lines)"
-    assert "fitq.budget.solver" in _imported_modules(FITQ_DIR / "budget" / "solve.py")
+    # 4. Legacy solve.py shim removed; solver.py is the single budget solver module
+    assert not (FITQ_DIR / "budget" / "solve.py").exists()
+    assert (FITQ_DIR / "budget" / "solver.py").is_file()
 
     # 5. Required cross-file sharing wiring
     for rel, required_mod in (

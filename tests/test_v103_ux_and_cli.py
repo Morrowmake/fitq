@@ -126,39 +126,6 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
     assert fq_quantize.plan_signature(plan_def) == fq_quantize.plan_signature(plan_alt)
 
 
-def test_preflight_summary_card_is_five_lines_with_disk_advisory(tmp_path: Path, monkeypatch):
-    mdir = _make_header_llama(tmp_path / "m_pf")
-    out = tmp_path / "out_pf"
-    plan = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args(["--model", str(mdir), "--bpw", "4.0", "--out", str(out), "--dry-run"])
-    )
-    plan["sizing"]["predicted_gb"] = 20.0
-
-    # Plenty of disk -> OK
-    monkeypatch.setattr(ux, "_probe_free_disk_bytes", lambda _p: int(100e9))
-    card_ok = ux.format_preflight_summary(
-        plan,
-        info={"n_layers": 32, "n_experts": 0},
-        smi_gpus={g: (64 << 30, (8, 0)) for g in (plan.get("gpus") or ["0"])},
-    )
-    lines_ok = card_ok.splitlines()
-    assert len(lines_ok) == 5
-    assert "32 layers" in lines_ok[0] and "~20.0 GB" in lines_ok[0]
-    assert "64 GiB VRAM" in lines_ok[1]
-    assert "pack=pack" in lines_ok[2]
-    assert "Disk check: OK" in lines_ok[4]
-
-    card_sd = ux.format_preflight_summary(plan, info={"n_layers": 32}, pack_mode="single-doc")
-    assert "pack=single-doc" in card_sd.splitlines()[2]
-
-    # Tight disk -> upfront WARNING advising --low-disk
-    monkeypatch.setattr(ux, "_probe_free_disk_bytes", lambda _p: int(10e9))
-    card_warn = ux.format_preflight_summary(plan, info={"n_layers": 32})
-    lines_warn = card_warn.splitlines()
-    assert len(lines_warn) == 5
-    assert "Disk WARNING" in lines_warn[4] and "--low-disk" in lines_warn[4]
-
-
 def test_linear_attention_one_line_speedup_tip(monkeypatch):
     import importlib.util
     from types import SimpleNamespace

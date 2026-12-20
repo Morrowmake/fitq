@@ -2,7 +2,7 @@
 # Copyright 2026 Morrowmake
 """FITQ 2.0 allocation resolution, blended per-expert Fisher scoring, and Unified Convex personalization.
 
-Behavior on FITQ 2.0-dev (frozen FITQ 1.0 behavior stays untouched):
+Behavior on FITQ 2.0:
   - Default: floored-frequency x equal-domain per-hit Fisher scoring with up to 3 distinct
     routed-expert codes per MoE layer (override via ``--max-expert-codes {0,1,2,3}``; passing ``1``
     enforces uniform routed experts per MoE layer while keeping cross-layer sensitivity allocation).
@@ -464,7 +464,7 @@ def resolve_alloc_mode(
 
 def resolve_automap_mode_state(
     *,
-    is_20: bool,
+    is_20: bool = True,
     is_moe: bool,
     max_expert_codes_per_layer: int | None,
     expert_safe_floor: bool | None = None,
@@ -472,14 +472,12 @@ def resolve_automap_mode_state(
     error_cls: type[Exception] = ValueError,
 ) -> tuple[int | None, bool, str]:
     """Resolve ``(eff_max_expert_codes, eff_safe_floor, scoring_mode)`` for ``automap.generate``."""
+    _ = is_20
     if max_expert_codes_per_layer is not None and (
         isinstance(max_expert_codes_per_layer, bool) or int(max_expert_codes_per_layer) not in (0, 1, 2, 3)
     ):
         raise error_cls(f"--max-expert-codes must be one of 0, 1, 2, 3, got {max_expert_codes_per_layer!r}")
     mec_in = int(max_expert_codes_per_layer) if max_expert_codes_per_layer is not None else None
-
-    if not is_20:
-        return mec_in, (bool(expert_safe_floor) if expert_safe_floor is not None else False), "usage_weighted"
 
     eff_mec = (mec_in if mec_in is not None else 3) if is_moe else None
     if eff_mec == 1:

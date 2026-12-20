@@ -1,50 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unit tests for auto_sensitivity RAM hygiene caps, posix_fadvise cache drop, and /dev/shm reaping."""
+"""Unit tests for posix_fadvise page-cache drop and /dev/shm reaping."""
 from __future__ import annotations
 
 import json
 import os
 from pathlib import Path
 
-from fitq.budget import sens_io
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.runtime import ux as fq_ux
-
-
-def test_default_stream_ram_cap_bounds_500gib_host() -> None:
-    """500 GiB mock host must cap per-shard stream RAM at <= 16 GiB and aggregate at <= 64 GiB."""
-    avail_500g = 500 << 30
-    for n_shards in (1, 2, 4, 8):
-        cap = sens_io._default_stream_ram_cap_bytes(avail_500g, n_shards)
-        assert cap <= (16 << 30), f"n_shards={n_shards}: cap {cap} > 16 GiB"
-        assert cap * n_shards <= (64 << 30), f"n_shards={n_shards}: aggregate {cap * n_shards} > 64 GiB"
-    assert sens_io._default_stream_ram_cap_bytes(avail_500g, 1) == (16 << 30)
-    assert sens_io._default_stream_ram_cap_bytes(avail_500g, 4) == (16 << 30)
-    assert sens_io._default_stream_ram_cap_bytes(avail_500g, 8) == (8 << 30)
-
-
-def test_auto_stream_wave_size_capped_at_12() -> None:
-    """Auto wave size must stay <= 12 on real-sized streams even on huge RAM caps, while explicit int overrides remain allowed."""
-    for slot_bytes in (16 << 20, 64 << 20, 256 << 20):
-        w_auto = sens_io.resolve_stream_wave_size(
-            "auto",
-            stream_ram_cap_bytes=256 << 30,
-            slot_bytes=slot_bytes,
-            est_live_slots_per_stream=1,
-            total_streams=48,
-            has_history=False,
-            num_shards=1,
-        )
-        assert 2 <= w_auto <= 12
-    assert sens_io.resolve_stream_wave_size(
-        28,
-        stream_ram_cap_bytes=256 << 30,
-        slot_bytes=256 << 20,
-        est_live_slots_per_stream=1,
-        total_streams=48,
-        has_history=False,
-    ) == 28
 
 
 def test_checkpoint_fadvise_drop_page_cache(tmp_path: Path, monkeypatch) -> None:

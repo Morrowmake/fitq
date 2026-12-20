@@ -155,7 +155,7 @@ class _AsciiTok:
         return [10 + (ord(c) % 200) for c in s]
 
 
-def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
+def test_ingest_single_doc_no_stitch_and_pack_mode_refused(tmp_path: Path):
     import torch
 
     tok = _AsciiTok()
@@ -173,7 +173,7 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
     ]
     mixed_p.write_text("\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8")
 
-    # 1. prefer_unbroken=True (default): all 4 rows must be pure single-document unbroken rows (zero EOS stitching!)
+    # 1. Default single-doc mode emits pure single-document rows with zero cross-doc EOS stitching
     out_unb = tmp_path / "out_unbroken"
     res = ingest.ingest_calibration_text(
         [str(mixed_p)],
@@ -181,53 +181,36 @@ def test_ingest_prefer_unbroken_and_no_stitch_guard(tmp_path: Path):
         out_unb,
         rows=4,
         seq_len=32,
-        pack_mode="pack",
+        pack_mode="single-doc",
+        target_tokens=0,
         tokenizer=tok,
-        prefer_unbroken=True,
-        no_stitch=False,
     )
     ids = torch.load(Path(res["dir"]) / "tokens.pt", weights_only=True)
+    vm = torch.load(Path(res["dir"]) / "valid_mask.pt", weights_only=True)
     assert ids.shape == (4, 32)
-    assert res["manifest"]["prefer_unbroken"] is True
-    assert res["manifest"]["no_stitch"] is False
+    assert vm.shape == (4, 32)
+    assert res["manifest"]["pack_mode"] == "single-doc"
+    assert res["manifest"]["stitched_rows"] == 0
+    row_lens = res["manifest"]["row_lengths"]
     for r in range(4):
-        uniq = set(ids[r].tolist())
+        rl = int(row_lens[r])
+        assert bool(vm[r, :rl].all()) and not bool(vm[r, rl:].any())
+        active = ids[r, :rl].tolist()
+        uniq = set(active)
         assert tok.eos_token_id not in uniq, f"row {r} stitched across EOS boundary: {uniq}"
         assert len(uniq) == 1, f"row {r} mixed tokens from multiple documents: {uniq}"
 
-    # 2. no_stitch=True on short-only corpus MUST refuse (never silently concatenate unrelated short docs!)
-    short_p = tmp_path / "short_only.jsonl"
-    short_p.write_text(
-        "\n".join(json.dumps({"text": ch * 12}) for ch in "abcdefgh") + "\n",
-        encoding="utf-8",
-    )
-    with pytest.raises(ingest.IngestError, match="no_stitch=True"):
+    # 2. Legacy pack_mode="pack" is refused loudly
+    with pytest.raises(ingest.IngestError, match="unsupported pack_mode"):
         ingest.ingest_calibration_text(
-            [str(short_p)],
+            [str(mixed_p)],
             tmp_path,
-            tmp_path / "out_nostitch_fail",
+            tmp_path / "out_pack_fail",
             rows=2,
             seq_len=32,
             pack_mode="pack",
             tokenizer=tok,
-            no_stitch=True,
         )
-
-    # 3. prefer_unbroken=True with no_stitch=False still falls back to stitching when all docs < seq_len
-    res_fb = ingest.ingest_calibration_text(
-        [str(short_p)],
-        tmp_path,
-        tmp_path / "out_fallback",
-        rows=2,
-        seq_len=32,
-        pack_mode="pack",
-        tokenizer=tok,
-        prefer_unbroken=True,
-        no_stitch=False,
-    )
-    ids_fb = torch.load(Path(res_fb["dir"]) / "tokens.pt", weights_only=True)
-    assert ids_fb.shape == (2, 32)
-    assert tok.eos_token_id in ids_fb.tolist()[0]
 
 
 class _ThinkingAwareTok:
@@ -420,40 +403,6 @@ def test_user_defined_txt_jsonl_tool_calls_diversity_and_sensitivity_priority(tm
     )
     assert chosen == [1, 3]
 
-    # 5. quantize _run_ingest_stage warns on stderr when user text forces stitching, and refuses under --no-stitch
-    short_p = tmp_path / "short_user.jsonl"
-    short_p.write_text("\n".join(json.dumps({"text": ch * 12}) for ch in "abcdefgh") + "\n", encoding="utf-8")
-    stage_warn = {
-        "config": {
-            "specs": [str(short_p)],
-            "model": str(tmp_path),
-            "out": str(tmp_path / "q_warn_out"),
-            "rows": 2,
-            "extra_coverage_rows": 0,
-            "seq_len": 32,
-            "domain_weights": None,
-            "pack_mode": "pack",
-            "no_stitch": False,
-            "trust_remote_code": False,
-        }
-    }
-    # Monkeypatch _load_tokenizer cleanly by passing tokenizer via direct call check + stage check via stub
-    orig_load = ingest._load_tokenizer
-    ingest._load_tokenizer = lambda *a, **kw: tok  # type: ignore[assignment]
-    try:
-        rc_w = quantize._run_ingest_stage(stage_warn)
-        err_w = capsys.readouterr().err
-        assert rc_w == 0
-        assert "WARNING:" in err_w and "stitched" in err_w
-
-        stage_refuse = {"config": {**stage_warn["config"], "out": str(tmp_path / "q_ref_out"), "no_stitch": True}}
-        rc_r = quantize._run_ingest_stage(stage_refuse)
-        err_r = capsys.readouterr().err
-        assert rc_r == 2
-        assert "no_stitch=True" in err_r
-    finally:
-        ingest._load_tokenizer = orig_load  # type: ignore[assignment]
-
 
 class _ToolsAwareTok:
     """Stub tokenizer supporting both enable_thinking= and tools= in apply_chat_template."""
@@ -633,19 +582,6 @@ def test_sub_lang_stratified_packing_and_unstratified_identity(tmp_path: Path):
         rng_b.shuffle(order_b)
         assert keys_a is None
         assert order_a == order_b
-
-    # 3. Legacy stitched path (prefer_unbroken=False) still packs cleanly with sub_lang tags
-    rows_stitched = ingest._pack_category_rows(
-        [r["text"] for r in recs],
-        tok,
-        seq_len=32,
-        rng=random.Random(7),
-        eos_id=tok.eos_token_id,
-        max_rows=7,
-        prefer_unbroken=False,
-        sub_langs=[r["sub_lang"] for r in recs],
-    )
-    assert len(rows_stitched) == 7 and all(len(r) == 32 for r in rows_stitched)
 
 
 def test_proportional_sub_domain_and_sub_lang_preserves_pool_ratios(tmp_path: Path):

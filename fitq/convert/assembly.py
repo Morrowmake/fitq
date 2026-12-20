@@ -45,7 +45,7 @@ SHM_STREAMS_PREFIX = "fitq-streams-"
 
 
 class InsufficientDiskError(RuntimeError):
-    """Raised before writing model.fitq when free disk space is below the safety threshold without --low-disk."""
+    """Raised before writing output checkpoint when free disk space is below the safety threshold without --low-disk."""
 
 
 def resolve_auto_stream_roots(
@@ -199,7 +199,7 @@ def cleanup_auto_shm_streams(shm_dir: Path | None, streams: dict | None = None, 
 
 
 def estimate_planned_fitq_bytes(arch, st, choice, *, prot=None) -> int:
-    """Fast header-only estimate of planned ``model.fitq`` size in bytes (reuses ``prot.file_bytes`` when present)."""
+    """Fast header-only estimate of planned output checkpoint size in bytes (reuses ``prot.file_bytes`` when present)."""
     if prot is not None and getattr(prot, "file_bytes", 0):
         return int(prot.file_bytes)
     bpw = float(getattr(choice, "bits_per_weight", 4.0))
@@ -421,7 +421,7 @@ def _reclaim_pre_assembly_scratch(
     partial: bool = False,
     log=print,
 ) -> int:
-    """Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE final model.fitq assembly.
+    """Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE final checkpoint assembly.
 
     Never deletes anything when ``keep_work`` or ``partial`` is True, never deletes a ``--round-from`` /
     ``--record-to`` recording, never deletes a user-supplied external ``--hout`` directory, and never touches
@@ -673,7 +673,7 @@ def encode_tables(
     unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
     if a.table != "exact" and tables:
         import numpy as np
-        from fitq.format.tables import encode_table_streamed, int6_rows, int8_rows, packed_rows
+        from fitq.format.tables import encode_table_streamed, int8_rows, packed_rows
         from fitq.format.writer import PrepackedRecord, pack_record, write_plan_sidecar
         file_names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
@@ -751,7 +751,6 @@ def assemble_and_write(
     trim,
     precision: dict,
     hsrc,
-    qual,
     clock,
     dev: str,
     t0: float,
@@ -769,7 +768,7 @@ def assemble_and_write(
     on_head_done=None,
     on_done=None,
 ) -> None:
-    """Quantize ends (lm_head + embedding) if not precomputed, assemble metadata/sidecars, write model.fitq, and verify."""
+    """Quantize ends (lm_head + embedding) if not precomputed, assemble metadata/sidecars, write FITQ 2.0 checkpoint, and verify."""
     from fitq.convert.ends import convert_ends
     from fitq.convert.protect import table as protect_table
 
@@ -810,19 +809,15 @@ def assemble_and_write(
                          else None),
                 model_sums=model_sums,                         # checkpoint matched checksum record
                 **({"trim": trim} if trim else {}),            # cut checkpoint marker
-                source_files=source_files_meta(a.model))       # source files copied beside model.fitq
-    if a.format in ("0.2", "1.0", "2.0-dev"):   # 1.0 (v1) / 2.0-dev (v2) = modern FITQ header form
-        meta["snapshot"] = a.format
-    if a.format == "2.0-dev":
-        from fitq.convert.a8 import A8_BLOCK_SIZE_20
-        meta["a8_block_size"] = A8_BLOCK_SIZE_20
+                source_files=source_files_meta(a.model))       # source files copied beside fitq_manifest.json
+    meta["snapshot"] = a.format
+    from fitq.convert.a8 import A8_BLOCK_SIZE_20
+    meta["a8_block_size"] = A8_BLOCK_SIZE_20
     shard_gb = float(getattr(a, "shard_gb", 0.0) or 0.0)
     if shard_gb < 0.0 or not math.isfinite(shard_gb):
         raise SystemExit(f"--shard-gb {shard_gb!r}: must be a finite number >= 0")
-    if shard_gb > 0.0 and a.format != "2.0-dev":
-        raise SystemExit(f"--shard-gb {shard_gb}: sharded output requires --format 2.0-dev (got {a.format!r})")
     shard_bytes = int(round(shard_gb * float(1 << 30))) if shard_gb > 0.0 else 0
-    file_names = Names.of(st.record_names())   # SPEC §4.2.3: meta.names is always explicit in FITQ 1.0
+    file_names = Names.of(st.record_names())
     meta["names"] = file_names.as_dict()
     for line in protect_table(stats):   # --protect: what was protected, at what width, at what cost (estimate)
         log(f"protect: {line}")
@@ -833,7 +828,7 @@ def assemble_and_write(
     if a.stop_before_write and dev != "cpu":   # release the GPU: the rest is disk and CPU (rerun with --device cpu)
         log("rounding complete; stopping before the write (exit 4): rerun the same command with --device cpu")
         sys.exit(4)
-    # Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE DirectWriter writes model.fitq.
+    # Reclaim finished scratch (streams, capture, internal hout) strictly BEFORE DirectWriter writes output shards.
     _reclaim_pre_assembly_scratch(
         work=work,
         tdir=tdir,
@@ -854,7 +849,7 @@ def assemble_and_write(
         folder.mkdir(parents=True, exist_ok=True)
         src_files = dict(meta["source_files"])   # model's own files, copied byte-exact from source directory
         v2_config_bytes: bytes | None = None
-        if a.format == "2.0-dev" and "config.json" in src_files:
+        if "config.json" in src_files:
             v2_config_bytes = render_config_with_quantization_config(
                 (Path(a.model) / "config.json").read_bytes(),
                 snapshot=a.format,
@@ -875,20 +870,19 @@ def assemble_and_write(
                 (folder / "config.json").write_bytes(v2_config_bytes)
                 check_source_files({"source_files": src_files}, str(folder), folder)
 
-        if a.format in ("1.0", "2.0-dev"):   # SPEC §4.2.1: stats leave the header for the sidecar, listed in meta.source_files
-            stats_extra = None
-            if getattr(a, "text", None):
-                tman = Path(a.text) / "manifest.json"
-                if tman.is_file():
-                    try:
-                        dh = json.loads(tman.read_text(encoding="utf-8")).get("calib_doc_hashes")
-                        if isinstance(dh, list) and dh:
-                            stats_extra = {"calib_doc_hashes": sorted({str(x) for x in dh if isinstance(x, str) and x})}
-                    except Exception:
-                        pass
-            meta["source_files"] = dict(
-                src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}
-            )
+        stats_extra = None
+        if getattr(a, "text", None):
+            tman = Path(a.text) / "manifest.json"
+            if tman.is_file():
+                try:
+                    dh = json.loads(tman.read_text(encoding="utf-8")).get("calib_doc_hashes")
+                    if isinstance(dh, list) and dh:
+                        stats_extra = {"calib_doc_hashes": sorted({str(x) for x in dh if isinstance(x, str) and x})}
+                except Exception:
+                    pass
+        meta["source_files"] = dict(
+            src_files, **{STATS_NAME: write_stats_sidecar(folder, meta.pop("stats"), extra=stats_extra)}
+        )
         files = [work / "layers" / f"L{l:03d}.pt" for l in todo]
         if ends_too and arch.has_mtp and mtp_choice is not None:
             files.append(work / "layers" / "MTP.pt")
@@ -915,7 +909,6 @@ def assemble_and_write(
                 return set()
             log(_format_low_disk_warning(free_b, planned_bytes))
             layers_root = (work / "layers").resolve()
-            reuse_res = Path(a.write_reuse).resolve() if a.write_reuse else None
             out_set: set[Path] = set()
             for p in files + tparts:
                 try:
@@ -923,8 +916,6 @@ def assemble_and_write(
                 except OSError:
                     continue
                 if pres == layers_root or not pres.is_relative_to(layers_root):
-                    continue
-                if reuse_res is not None and pres == reuse_res:
                     continue
                 out_set.add(p)
             return out_set
@@ -983,8 +974,7 @@ def assemble_and_write(
                     else:
                         t_exact = arch.ck.get(k)
                         if (
-                            getattr(a, "format", "1.0") == "2.0-dev"
-                            and hasattr(arch.ck, "blockfp")
+                            hasattr(arch.ck, "blockfp")
                             and arch.ck.blockfp(k) is not None
                             and t_exact.dtype == torch.float32
                         ):
@@ -1005,7 +995,7 @@ def assemble_and_write(
 
         # Written once (no spool): prepacked sources skip pass-1 payload read & double pack/hash; verify_prepacked=False
         # trusts records just packed by save_prepacked_source in this process, while resumed runs re-verify disk blobs.
-        w = DirectWriter(out, file_names, reuse=a.write_reuse, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)
+        w = DirectWriter(out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)
         t_w = time.time()
         if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
             ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
@@ -1036,8 +1026,6 @@ def assemble_and_write(
                         w.put(r)
                     del d
                     if f in deletable:
-                        if w._f is not None:
-                            w._f.flush()
                         for sf in w._shard_fs:
                             sf.flush()
                         _unlink_source_with_sidecars(f)
@@ -1049,8 +1037,6 @@ def assemble_and_write(
                         names_done.add(k)
                         w.put(torch.load(tp, weights_only=False))
                         if tp in deletable:
-                            if w._f is not None:
-                                w._f.flush()
                             for sf in w._shard_fs:
                                 sf.flush()
                             _unlink_source_with_sidecars(tp)
@@ -1090,10 +1076,6 @@ def assemble_and_write(
     clock.progress(complete=not partial)
     if on_done is not None:
         on_done()
-    if w.reuse is not None:
-        pooled = sum(s.get("reused", 0) for s in (wstats if a.write_procs > 1 else {}).get("put", []))
-        log(f"write reuse: {w.reuse.hits} records ({w.reuse.bytes / 1e9:.3f} GB) copied from {w.reuse.ref} in this "
-            f"process; {pooled} in the pool processes")
     if w.shards_meta:
         tot_out_b = out.stat().st_size + sum(int(s["bytes"]) for s in w.shards_meta)
         out_label = out.name
@@ -1112,7 +1094,7 @@ def assemble_and_write(
         paths=dict(model=a.model, text=a.text, coverage=a.coverage, hout=a.hout or
                    (str(work / "hout") if hsrc is not None and not getattr(a, "hout_legacy", None) else getattr(a, "hout_legacy", None)), out=str(out),
                    work=str(work), transient=str(tdir)),
-        clock=clock.d, stats=state["stats"] | ends["stats"], quality=qual.summary(), pipeline=a.pipeline,
+        clock=clock.d, stats=state["stats"] | ends["stats"], quality={}, pipeline=a.pipeline,
         capture_spill=a.capture_spill, capture_shards=a.capture_shards), indent=1, default=str)
     _cleanup_work_after_verify(
         out, folder, work, tdir,
@@ -1123,13 +1105,14 @@ def assemble_and_write(
 
 def _cleanup_work_after_verify(out: Path, folder: Path, work: Path, tdir: Path | None = None,
                                keep_work: bool = False, log=print) -> bool:
-    """Verify final model.fitq is readable and complete, then remove the work directory unless keep_work is True.
+    """Verify final FITQ 2.0 checkpoint is readable and complete, then remove the work directory unless keep_work is True.
     Never removes work if verification fails, if work contains folder, or if keep_work is True. Returns True if removed."""
     if keep_work:
         return False
-    if not out.is_file() or out.stat().st_size < 16:
+    target = (out / "fitq_manifest.json") if out.is_dir() else out
+    if not target.is_file() or target.stat().st_size < 16:
         raise RuntimeError(f"{out}: post-write verification failed (missing or truncated); work dir {work} retained")
-    with fitq_read(out) as verified:
+    with fitq_read(target) as verified:
         if not verified.tensors:
             raise RuntimeError(f"{out}: post-write verification failed (0 tensors); work dir {work} retained")
     wres, fres = work.resolve(), folder.resolve()

@@ -226,8 +226,8 @@ def test_round_dense_vram_batched_bit_exact_onesided_and_twosided(monkeypatch):
     # Test both plain8 (one-sided) and tile-code (two-sided + one-sided) paths
     for twosided, choice_obj in (
         (False, "plain8"),
-        (False, CodeChoice("t4", effort="1x") if torch.cuda.is_available() else "plain8"),
-        (True, CodeChoice("t4", effort="1x") if torch.cuda.is_available() else None),
+        (False, CodeChoice("fq4", effort="1x") if torch.cuda.is_available() else "plain8"),
+        (True, CodeChoice("fq4", effort="1x") if torch.cuda.is_available() else None),
     ):
         if choice_obj is None:
             continue

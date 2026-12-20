@@ -25,7 +25,7 @@ _NAMES_DICT = {
     "head": "lm_head.weight",
 }
 _NAMES = hx.Names.of(_NAMES_DICT)
-_META = {"snapshot": "1.0", "partial": None, "names": _NAMES_DICT, "model": {"model_type": "qwen3"}}
+_META = {"snapshot": "2.0-dev", "partial": None, "names": _NAMES_DICT, "model": {"model_type": "qwen3"}}
 
 
 # ====================================================================================================
@@ -36,7 +36,7 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
     rec = ExactTensor(name="model.norm.weight", tensor=torch.ones(16, dtype=torch.float32), role="norms")
 
     # 1. DirectWriter: finish() before begin() raises HxFormatError (not AttributeError)
-    dw0 = DirectWriter(tmp_path / "a.fitq", _NAMES)
+    dw0 = DirectWriter(tmp_path / "a_ckpt", _NAMES)
     with pytest.raises(hx.HxFormatError, match="phase 'planning'"):
         dw0.finish()
     with pytest.raises(hx.HxFormatError, match="phase 'planning'"):
@@ -47,7 +47,8 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
         dw0.plan(rec)
 
     # 2. DirectWriter: double begin() refused, post-finish put/put_done/finish refused, abort idempotent
-    dw = DirectWriter(tmp_path / "b.fitq", _NAMES)
+    (tmp_path / "b_ckpt").mkdir()
+    dw = DirectWriter(tmp_path / "b_ckpt", _NAMES)
     dw.plan(rec)
     dw.begin(_META)
     with pytest.raises(hx.HxFormatError, match="phase 'writing'"):
@@ -63,7 +64,8 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
         dw.finish()
 
     # 3. Writer: post-close add/close refused, abort idempotent
-    wr = Writer(tmp_path / "c.fitq", tmp_path / "spool", _NAMES)
+    (tmp_path / "c_ckpt").mkdir()
+    wr = Writer(tmp_path / "c_ckpt", tmp_path / "spool", _NAMES)
     wr.add(rec)
     wr.close(_META)
     wr.abort()
@@ -73,7 +75,7 @@ def test_sm_direct_writer_and_writer_and_writepool_lifecycle(tmp_path):
         wr.close(_META)
 
     # 4. WritePool: plan() after close() raises HxFormatError (no silent 1-proc fallback)
-    dw_p = DirectWriter(tmp_path / "d.fitq", _NAMES)
+    dw_p = DirectWriter(tmp_path / "d_ckpt", _NAMES)
     wp = WritePool(dw_p, [], procs=1, threads=1)
     wp.close()
     with pytest.raises(hx.HxFormatError, match="phase 'closed'"):
@@ -163,38 +165,6 @@ def test_sm_upstream_tap_and_spilled_calls(tmp_path):
             raise RuntimeError("body boom")
     assert sc._th is None
     assert len(sc) == 1
-
-
-# ====================================================================================================
-# Tier 2: LayerQuality parity-keyed checkpointing
-# ====================================================================================================
-
-def test_sm_layer_quality_parity_preserves_input_on_mid_layer_crash(tmp_path):
-    from fitq.convert.quality import LayerQuality, QualityState
-
-    class _FakeArch:
-        def embed(self, ids):
-            return torch.ones(ids.shape[0], ids.shape[1], 8)
-
-        def run_layer(self, _layer, l, x, _ids):
-            return x + float(l + 1)
-
-    arch = _FakeArch()
-    q = LayerQuality(rows=2, tokens=4, warn=3.0, log=lambda _m: None, work=tmp_path)
-    assert q._state == QualityState.CONFIGURED
-    q.set_rows(None, torch.zeros(4, 8, dtype=torch.long), explicit=False)
-    q.start(arch, 0, "cpu")
-    assert q._state == QualityState.TRACKING
-    q.capture(arch, None, 0, measure=True, device="cpu")  # writes quality_x.1.pt (next=1)
-    q.capture(arch, None, 1, measure=True, device="cpu")  # writes quality_x.0.pt (next=2), leaving quality_x.1.pt (next=1) INTACT!
-
-    # Simulate crash during layer 1 rounding (state["next"] is still 1!)
-    q_resume = LayerQuality(rows=2, tokens=4, warn=3.0, log=lambda _m: None, work=tmp_path)
-    q_resume.set_rows(None, torch.zeros(4, 8, dtype=torch.long), explicit=False)
-    q_resume.start(arch, 1, "cpu")
-    assert q_resume._state == QualityState.TRACKING
-    assert q_resume.x_next == 1
-    assert torch.allclose(q_resume.x, torch.full((2, 4, 8), 2.0))
 
 
 # ====================================================================================================

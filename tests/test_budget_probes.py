@@ -116,78 +116,24 @@ def _make_calib(root: Path, *, rows: int = 4, seq_len: int = 32, vocab: int = 12
     return cdir
 
 
-def test_budget_matched_probe_brackets_and_role_resolution():
-    # 1. Exact bracket mapping on 2.0-dev
-    assert probe_math.select_probe_pair_for_budget(5.0, fmt="2.0-dev") == "fq3_fq5"
-    assert probe_math.select_probe_pair_for_budget(3.75, fmt="2.0-dev") == "fq3_fq5"
-    assert probe_math.select_probe_pair_for_budget(3.50, fmt="2.0-dev") == "fq2_fq4"
-    assert probe_math.select_probe_pair_for_budget(3.20, fmt="2.0-dev") == "fq2_fq4"
-    assert probe_math.select_probe_pair_for_budget(2.50, fmt="2.0-dev") == "fq2_fq4"
-    assert probe_math.select_probe_pair_for_budget(2.00, fmt="2.0-dev") == "fq1_fq2p5"
-    assert probe_math.select_probe_pair_for_budget(1.51, fmt="2.0-dev") == "fq1_fq2p5"
-    assert probe_math.select_probe_pair_for_budget(1.50, fmt="2.0-dev") == "fq0p5_fq1p75"
-    assert probe_math.select_probe_pair_for_budget(1.00, fmt="2.0-dev") == "fq0p5_fq1p75"
-
-    # 2. FITQ 1.0 stays 100% locked to t2p5_t5 regardless of bpw
-    for b in (2.0, 3.2, 4.0, 5.0):
-        assert probe_math.select_probe_pair_for_budget(b, fmt="1.0") == "t2p5_t5"
-
-    # 3. Exact per-role (lo, hi) specs for all 4 brackets
-    expected = {
-        "fq3_fq5": {
-            "experts": ("fq3_eq", "fq5_eq"),
-            "mlp": ("fq2p5_eq", "fq5_eq"),
-            "attn": ("fq4_eq", "fq6_eq"),
-            "linear_attn": ("fq4_eq", "fq6_eq"),
-            "shared": ("fq4_eq", "fq6_eq"),
-        },
-        "fq2_fq4": {
-            "experts": ("fq2_eq", "fq4_eq"),
-            "mlp": ("fq2_eq", "fq4_eq"),
-            "attn": ("fq3_eq", "fq5_eq"),
-            "linear_attn": ("fq3_eq", "fq5_eq"),
-            "shared": ("fq3_eq", "fq5_eq"),
-        },
-        "fq1_fq2p5": {
-            "experts": ("fq1_eq", "fq2p5_eq"),
-            "mlp": ("fq0p75_eq", "fq3_eq"),
-            "attn": ("fq2_eq", "fq5_eq"),
-            "linear_attn": ("fq2_eq", "fq5_eq"),
-            "shared": ("fq2_eq", "fq5_eq"),
-        },
-        "fq0p5_fq1p75": {
-            "experts": ("fq0p5_eq", "fq1p75_eq"),
-            "mlp": ("fq0p75_eq", "fq2_eq"),
-            "attn": ("fq2p5_eq", "fq4_eq"),
-            "linear_attn": ("fq2p5_eq", "fq4_eq"),
-            "shared": ("fq2p5_eq", "fq4_eq"),
-        },
-    }
-    for pair_name, by_role in expected.items():
-        for role, (want_lo, want_hi) in by_role.items():
-            got_lo = probe_math._probe_spec_for_unit(role, "lo", pair_name, fmt="2.0-dev")[0]
-            got_hi = probe_math._probe_spec_for_unit(role, "hi", pair_name, fmt="2.0-dev")[0]
-            assert (got_lo, got_hi) == (want_lo, want_hi), f"{pair_name}/{role}: {(got_lo, got_hi)} != {(want_lo, want_hi)}"
-
-    # 4. Calibrated stand-in MSEs match codes_fitq20.json tightly across all low-bit & high-bit specs
+def test_standin_probe_specs_match_fitq20_width_mse():
+    # Calibrated stand-in MSEs match codes_fitq20.json tightly across all low-bit & high-bit specs
     w_mse_20 = probe_math.width_mse_map("2.0-dev")
     g = torch.Generator().manual_seed(123)
     x = torch.randn((128, 2048), generator=g, dtype=torch.float32)
     x_std = x.std(dim=-1, unbiased=False, keepdim=True)
     norm_sq = float(x.pow(2).sum(dtype=torch.float64).item())
     for w_key in ("fq0p5", "fq0p75", "fq1", "fq1p75", "fq2", "fq2p5", "fq3", "fq4", "fq5", "fq6"):
-        _sn, qm, cs = probe_math.standin_spec_for_width(w_key, fmt="2.0-dev")
+        qm, cs = probe_math.PROBE_SPECS_20[f"{w_key}_eq"]
         s = (cs * x_std / qm).half().float().clamp_min(1e-30)
         q = (x / s).round().clamp(-qm, qm) * s
         realized = float((q - x).pow(2).sum(dtype=torch.float64).item()) / norm_sq
         target = w_mse_20[w_key]
         assert abs(realized - target) / target < 0.03, f"{w_key}: realized={realized:.6f} vs target={target:.6f}"
 
-    # 5. Planted-fault RED: unknown format or 2.0-dev pair on 1.0 refused
+    # Planted-fault RED: unknown format refused
     with pytest.raises(ValueError, match="unsupported FITQ format"):
-        probe_math.select_probe_pair_for_budget(3.0, fmt="9.9")
-    with pytest.raises(ValueError, match="unknown probe_pair"):
-        probe_math._probe_spec_for_unit("mlp", "lo", "fq1_fq2p5", fmt="1.0")
+        probe_math.width_mse_map("9.9")
 
 
 def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
@@ -206,8 +152,6 @@ def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     (sdir / "sensitivity.json").write_text(json.dumps({
         "format": "fitq-sensitivity/1",
         "fitq_format": "2.0-dev",
-        "probe_pair": "fq1_fq2p5",
-        "probe_points": probe_math.probe_points_for("fq1_fq2p5", fmt="2.0-dev"),
         "units": units_doc,
     }), encoding="utf-8")
 
@@ -240,20 +184,3 @@ def test_dense_dip_shrinkage_protects_noisy_single_layer_dip(tmp_path: Path):
     l2_w_raw = gen_raw["width_map"]["groups"]["model.layers.2.mlp.down_proj"]
     assert automap.WIDTH_BITS_20[l2_w_shrunk] > automap.WIDTH_BITS_20[l2_w_raw], (l2_w_shrunk, l2_w_raw)
     assert automap.WIDTH_BITS_20[l2_w_shrunk] >= 1.5
-
-    # At ultra-low 1.0 bpw (floorless 2.0-dev), L2.mlp.down_proj (< 0.75) and attn (< 2.0) are flagged below fq1_fq2p5
-    gen_low = automap.generate(mdir, bpw=1.0, alloc="sensitivity", sensitivity_dir=sdir, fmt="2.0-dev")
-    flagged_low = automap.find_dense_units_below_probe(gen_low["width_map"], info["units"], sdir, fmt="2.0-dev")
-    assert any(fl["uid"] == "L2.mlp.down_proj" for fl in flagged_low)
-    assert any(fl["role"] == "attn" for fl in flagged_low)
-
-
-def test_patch_curve_monotone_20():
-    # Pure-math curve patching catches nonlinear cliff cleanly and keeps monotonicity
-    w_mse = probe_math.width_mse_map("2.0-dev")
-    base_curve = {w: round(1.0 * w_mse[w], 10) for w in automap.WIDTH_ORDER_20}
-    patched = probe_math.patch_curve_with_measured_lowbit(base_curve, "fq1", measured_kl=5.0, low_probe_width="fq2", fmt="2.0-dev")
-    assert patched["fq1"] == 5.0
-    assert patched["fq2"] == base_curve["fq2"]
-    assert patched["fq4"] == base_curve["fq4"]
-    assert patched["fq0p5"] > patched["fq0p75"] > patched["fq1"] > patched["fq1p5"] > patched["fq2"] > patched["fq4"]

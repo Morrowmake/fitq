@@ -369,7 +369,7 @@ def test_deepseek_v41_real_header_classification_and_plan(tmp_path):
 def test_deepseek_v41_arch_forward_shared_kv_and_engram(tmp_path):
     """DeepSeekV41Arch loads FP8 [32,32] + FP4 I8 + MXFP8 Engram, runs 4-layer stack with cross-layer
     KV/indexer sharing and Engram host cache, and passes planted-fault propagation controls."""
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.widthmap import units
 
     d_q = _make_synthetic_dsv41_dir(tmp_path / "dsv41_q", quantized_src=True)

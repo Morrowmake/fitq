@@ -40,7 +40,6 @@ from fitq.format.container import (
     split_ring_words,
     split_rings_to_states,
 )
-from fitq.format.header import _read_prefix_header_text
 from fitq.format.safetensors_v2 import read_safetensors_header
 from fitq.format.tables import int8_rows
 from fitq.heal.patcher import patch_fitq2_srow
@@ -550,33 +549,24 @@ def test_heal_srow_patch_on_safetensors_shards(tmp_path: Path):
         assert torch.equal(hx._s_row(t_packed2), old_s_packed2)
 
 
-def test_v1_frozen_and_v1_reader_refuses_v2(tmp_path: Path):
-    """FITQ 1.0 .fitq files stay untouched; FITQ 1.0 prefix reader refuses FITQ 2.0 files; v2 writer refuses .fitq."""
-    # 1. Write a FITQ 1.0 .fitq file and verify it reads cleanly as v1
-    v1_path = tmp_path / "v1" / "model.fitq"
-    v1_path.parent.mkdir()
-    w1 = Writer(v1_path, tmp_path / "sp1", names=NAMES_01)
+def test_v2_refuses_legacy_v1_snapshot_and_fitq_suffix(tmp_path: Path):
+    """FITQ 2.0 rejects legacy snapshot='1.0' and .fitq output paths cleanly."""
+    # 1. Legacy snapshot="1.0" refused by Writer on close()
+    v1_dir = tmp_path / "v1"
+    w1 = Writer(v1_dir, tmp_path / "sp1", names=NAMES_01)
     w1.add(ExactTensor("model.norm.weight", torch.ones(16, dtype=torch.bfloat16), role="norm"))
-    w1.close({"snapshot": "1.0", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128})
-    assert v1_path.is_file()
-    assert not (v1_path.parent / MANIFEST_NAME).exists()
-    with fitq_read(v1_path) as hx:
-        assert hx.version == FORMAT_VERSION
-        assert hx.tile_order == "row_major"
-    verify_target(v1_path, require_folder_files=False)
+    with pytest.raises(HxFormatError):
+        w1.close({"snapshot": "1.0", "names": NAMES_01.as_dict(), "partial": None, "a8_block_size": 128})
+    w1.abort()
 
-    # 2. Write a FITQ 2.0 checkpoint and prove FITQ 1.0 prefix header reader cleanly refuses it
+    # 2. Valid FITQ 2.0 checkpoint writes and reads cleanly
     v2_dir = tmp_path / "v2"
     w2 = Writer(v2_dir, tmp_path / "sp2", names=NAMES_01)
     w2.add(ExactTensor("model.norm.weight", torch.ones(16, dtype=torch.bfloat16), role="norm"))
     w2.close(_meta_v2())
+    with fitq_read(v2_dir) as hx:
+        assert hx.version == FORMAT_VERSION_20
 
-    for p_bad in (v2_dir / MANIFEST_NAME, v2_dir / SAFETENSORS_SINGLE_NAME):
-        with open(p_bad, "rb") as fp, pytest.raises(HxFormatError):
-            _read_prefix_header_text(fp, p_bad.stat().st_size, p_bad.name)
-
-    # 3. FITQ 2.0 writer refuses legacy .fitq suffix
-    bad_w = Writer(tmp_path / "bad_v2.fitq", tmp_path / "sp3", names=NAMES_01)
-    bad_w.add(ExactTensor("model.norm.weight", torch.ones(16, dtype=torch.bfloat16), role="norm"))
+    # 3. FITQ 2.0 writer refuses legacy .fitq suffix upfront
     with pytest.raises(HxFormatError, match="safetensors"):
-        bad_w.close(_meta_v2())
+        Writer(tmp_path / "bad_v2.fitq", tmp_path / "sp3", names=NAMES_01)

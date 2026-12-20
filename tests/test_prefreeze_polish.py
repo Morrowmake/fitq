@@ -11,7 +11,6 @@ import pytest
 import torch
 
 from fitq.budget import automap
-from fitq.budget.probe_math import HEAD_FQ6_VS_PLAIN6_RATIO, HEAD_STANDIN_CALIB_20, HEAD_T6_VS_PLAIN6_RATIO, calibrate_head_curve_point
 from fitq.convert import drafter as fq_drafter
 from fitq.format import container as hx
 from fitq.format.hadamard import native_tp_compatibility
@@ -162,34 +161,16 @@ def test_automap_target_gb_distinguishes_gpu_weights_from_host_tables(tmp_path: 
 
 
 # ---------------------------------------------------------------------------------------------------- Fix 2
-def test_lm_head_fq6_standin_calibration_and_tight_vram_trade(tmp_path: Path):
-    # Measured stand-in raw points: kl_p8 = 7.84e-5, kl_p6 * ratio = 3.30e-4 (uncalibrated delta = 2.516e-4)
-    kl_p8_raw = 7.84e-5
-    kl_p6_raw = 3.30e-4 / HEAD_FQ6_VS_PLAIN6_RATIO
-
-    c20 = calibrate_head_curve_point(kl_p6_raw, kl_p8_raw, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev")
-    assert set(c20) == {"fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8"}
-    assert c20["8"] == pytest.approx(kl_p8_raw * HEAD_STANDIN_CALIB_20, rel=1e-6)
-    assert c20["fq6"] == pytest.approx(3.30e-4 * HEAD_STANDIN_CALIB_20, rel=1e-6)
-    assert c20["fq4"] > c20["fq4p5"] > c20["fq5"] > c20["fq5p5"] > c20["fq6"] > c20["8"]
-    delta_20 = c20["fq6"] - c20["8"]
-    assert delta_20 == pytest.approx(0.0001258, rel=1e-3)
-    # Ratio fq6/plain8 is preserved
-    assert (c20["fq6"] / c20["8"]) == pytest.approx(3.30e-4 / 7.84e-5, rel=1e-4)
-
-    # Frozen FITQ 1.0 stays at 1.0x unchanged
-    c10 = calibrate_head_curve_point(3.30e-4 / HEAD_T6_VS_PLAIN6_RATIO, kl_p8_raw, head_ratio=HEAD_T6_VS_PLAIN6_RATIO, fmt="1.0")
-    assert set(c10) == {"t6", "8"}
-    assert c10["8"] == pytest.approx(kl_p8_raw, rel=1e-6)
-    assert c10["t6"] == pytest.approx(3.30e-4, rel=1e-6)
-
-    # Monotonic clamp when kl_p6 * ratio < kl_p8; planted fault on unsupported fmt
-    c_clamped = calibrate_head_curve_point(1e-8, 1e-4, head_ratio=HEAD_FQ6_VS_PLAIN6_RATIO, fmt="2.0-dev")
-    assert c_clamped["fq6"] == c_clamped["8"]
-    with pytest.raises(ValueError, match="unsupported FITQ format"):
-        calibrate_head_curve_point(1e-3, 1e-4, head_ratio=0.25, fmt="3.0")
-
-    # End-to-end DP check: with calibrated cheap head delta vs steep trunk damage, tight target_gb trades lm_head to fq6
+def test_lm_head_fq6_tight_vram_trade(tmp_path: Path):
+    # End-to-end DP check: with cheap head delta vs steep trunk damage, tight target_gb trades lm_head to fq4..fq6
+    c20 = {
+        "fq4": 3.0e-3,
+        "fq4p5": 1.6e-3,
+        "fq5": 8.0e-4,
+        "fq5p5": 4.0e-4,
+        "fq6": 1.65e-4,
+        "8": 3.92e-5,
+    }
     mdir = _make_small_dense_spec(tmp_path)
     info = automap.inspect_model(mdir, fmt="2.0-dev")
     w_order = automap.WIDTH_ORDER_20

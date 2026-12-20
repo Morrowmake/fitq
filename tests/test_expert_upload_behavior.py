@@ -47,10 +47,10 @@ def test_helper_layout_and_values():
 
 def test_upload_call_sites_use_the_helper():
     cap = _src("capture.py")
-    assert "self._gu_sub = expert_to_device(ex.gate_up_proj[self.ids], dev, non_blocking=True)" in cap
+    assert "self._gu_sub = expert_to_device(_slice_experts(ex.gate_up_proj, self.ids), dev, non_blocking=True)" in cap
     assert "gu = F.linear(x, expert_to_device(w, x.device))" in cap
     assert "gu = F.linear(x, w)" not in cap
-    assert cap.count("gu_c = expert_to_device(self.ex.gate_up_proj[self.ids[j0:j1]], self.dev, non_blocking=True)") == 2
+    assert cap.count("gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)") == 2
     assert "self.ex.gate_up_proj[self.ids[j0:j1]].to(" not in cap
 
     common = _src("families/_common.py")

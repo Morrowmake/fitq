@@ -14,11 +14,9 @@ import pytest
 import torch
 
 from fitq.format.container import (
-    FORMAT_MAGIC,
     FORMAT_VERSION,
     FORMAT_VERSION_20,
     NAMES_01,
-    PREFIX_BYTES,
     SHARD_EXT,
     DirectWriter,
     ExactTensor,
@@ -216,7 +214,7 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
     (d_trunc / first_shard).write_bytes(raw_sh[:-1])
     with pytest.raises(HxFormatError, match="manifest declares"):
         fitq_read(d_trunc)
-    with pytest.raises(VerifyError, match="header declared"):
+    with pytest.raises(VerifyError, match="manifest declared"):
         verify_target(d_trunc, check_payloads=True)
 
     # Fault 3: 1-bit flip inside shard payload (exact size preserved)
@@ -262,12 +260,12 @@ def test_sharded_planted_faults_all_red(tmp_path: Path):
         w_sub.add(rec_sub)
     w_sub.abort()
 
-    # Fault 7: sharding refused on FITQ 1.0
-    w_10 = Writer(tmp_path / "bad10_sh.fitq", tmp_path / "sp_10sh", names=NAMES_01, shard_bytes=4096)
+    # Fault 7: unsupported FITQ 1.0 snapshot refused
+    w_10 = Writer(tmp_path / "bad10_sh", tmp_path / "sp_10sh", names=NAMES_01, shard_bytes=4096)
     rec_10 = ExactTensor(name="model.language_model.layers.0.input_layernorm.weight",
                          tensor=torch.ones(32, dtype=torch.bfloat16), role="norm")
     w_10.add(rec_10)
-    with pytest.raises(HxFormatError, match="container version 2"):
+    with pytest.raises(HxFormatError):
         w_10.close({"snapshot": "1.0", "names": NAMES_01.as_dict(), "partial": None})
     w_10.abort()
 

@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""FITQ 2.0-dev specification conformance checker (S2-v2):
+"""FITQ 2.0 specification conformance checker:
 
 Compiles an independent C99 reference decoder (-std=c99 -O2 -Wall -Wextra -Werror) implementing
-all 15 unified FITQ 2.0-dev trellis codes (fq0p5..fq6), planar fine unpacking (f_bits 0..4),
+all 15 unified FITQ 2.0 trellis codes (fq0p5..fq6), planar fine unpacking (f_bits 0..4),
 short packedrow rings, signed-i8 (q ^ 0x80) factored-centre dot equivalence, and normative
 block-128 A8 FP32 ties-to-even quantization, and cross-checks every vector bit-for-bit (0 ULP)
 against the Python reference implementation.
@@ -330,7 +330,7 @@ def check(plant_fault: bool = False) -> int:
         cc = CodeChoice(cname, snapshot="2.0-dev")
         u_hex = struct.unpack("<I", struct.pack("<f", float(np.float32(cc.unit))))[0]
         if f"0x{u_hex:08X}u" not in C99_DECODER:
-            print(f"S2-v2 FAIL: {cname} Python unit 0x{u_hex:08X} does not match C99 table!", file=sys.stderr)
+            print(f"FITQ 2.0 FAIL: {cname} Python unit 0x{u_hex:08X} does not match C99 table!", file=sys.stderr)
             return 1
 
     # 2. Build deterministic block-128 A8 tie/spike/zero-floor test vector (256 floats = 2 blocks)
@@ -431,7 +431,7 @@ def check(plant_fault: bool = False) -> int:
         f"    for (int i = 0; i < 256; i++) if (ao[i] != aref[i]) {{ fprintf(stderr, \"A8 tie[%d] got %d want %d\\n\", i, ao[i], aref[i]); return 40; }}",
         f"    for (int b = 0; b < 2; b++) if (f32_to_u32(so[b]) != sref[b]) {{ fprintf(stderr, \"A8 scale[%d] mismatch\\n\", b); return 41; }}",
         f"  }}",
-        '  printf("S2-v2 C99 PASS (%d vectors + signed-i8 + A8 ties)\\n", ' + str(len(vectors)) + ');',
+        '  printf("FITQ 2.0 C99 PASS (%d vectors + signed-i8 + A8 ties)\\n", ' + str(len(vectors)) + ');',
         "  return 0;",
         "}",
     ]
@@ -446,23 +446,19 @@ def check(plant_fault: bool = False) -> int:
             capture_output=True, text=True,
         )
         if cc_res.returncode != 0:
-            print(f"S2-v2 C99 compile FAIL:\n{cc_res.stderr}", file=sys.stderr)
+            print(f"FITQ 2.0 C99 compile FAIL:\n{cc_res.stderr}", file=sys.stderr)
             return 1
         run_res = subprocess.run([str(exe)], capture_output=True, text=True)
         if run_res.returncode != 0:
-            print(f"S2-v2 C99 FAIL (rc={run_res.returncode}): {run_res.stderr.strip()}", file=sys.stderr)
+            print(f"FITQ 2.0 C99 FAIL (rc={run_res.returncode}): {run_res.stderr.strip()}", file=sys.stderr)
             return 1
         print(run_res.stdout.strip())
 
-        # 4. Normative float-free v2 weights_sha256 vector from docs/FORMAT_2_DEV.md (or FORMAT.md)
+        # 4. Normative float-free v2 weights_sha256 vector from FORMAT.md
         repo_root = Path(__file__).resolve().parent
-        spec_candidates = (repo_root / "docs" / "FORMAT_2_DEV.md", repo_root / "FORMAT.md")
-        spec_md = next((p for p in spec_candidates if p.is_file()), None)
-        if spec_md is None:
-            print(
-                f"S2-v2 FAIL: FITQ 2.0 spec file not found (checked {', '.join(str(p) for p in spec_candidates)})",
-                file=sys.stderr,
-            )
+        spec_md = repo_root / "FORMAT.md"
+        if not spec_md.is_file():
+            print(f"FITQ 2.0 FAIL: FITQ 2.0 spec file not found ({spec_md})", file=sys.stderr)
             return 1
         m_vec = re.search(
             r"<!-- weights-sha256-v2:begin -->\s*```[a-z]*\n(.*?)```\s*<!-- weights-sha256-v2:end -->",
@@ -470,7 +466,7 @@ def check(plant_fault: bool = False) -> int:
             re.S,
         )
         if not m_vec:
-            print(f"S2-v2 FAIL: weights-sha256-v2 vector block missing in {spec_md}", file=sys.stderr)
+            print(f"FITQ 2.0 FAIL: weights-sha256-v2 vector block missing in {spec_md}", file=sys.stderr)
             return 1
         v_lines = dict(line.split(" ", 1) for line in m_vec.group(1).splitlines() if line.strip())
         u_f32 = struct.unpack(">f", bytes.fromhex("3f40bff2"))[0]
@@ -497,7 +493,7 @@ def check(plant_fault: bool = False) -> int:
         pre_sha = hashlib.sha256(v_lines["preimage"].encode("ascii")).hexdigest()
         if got_vec != v_lines["weights_sha256"] or pre_sha != v_lines["weights_sha256"]:
             print(
-                f"S2-v2 FAIL: weights_sha256 vector mismatch: got={got_vec} pre={pre_sha} want={v_lines['weights_sha256']}",
+                f"FITQ 2.0 FAIL: weights_sha256 vector mismatch: got={got_vec} pre={pre_sha} want={v_lines['weights_sha256']}",
                 file=sys.stderr,
             )
             return 1
@@ -540,24 +536,24 @@ def check(plant_fault: bool = False) -> int:
             w2.add(rec)
         res2 = w2.close(meta_v2)
         if weights_sha256_of(d_single) != weights_sha256_of(d_sh):
-            print("S2-v2 FAIL: layout-invariant weights_sha256 diverged between single and sharded!", file=sys.stderr)
+            print("FITQ 2.0 FAIL: layout-invariant weights_sha256 diverged between single and sharded!", file=sys.stderr)
             return 1
         # Verify stock safetensors.safe_open opens every shard and sees [K/16, N/16, W] = [1, 2, 4] input-major shape
         with safe_open(str(d_single / "model.safetensors"), framework="numpy") as sf:
             arr_st = sf.get_tensor(f"{rec_pk.name}.streams")
             if tuple(arr_st.shape) != (1, 2, 4):
-                print(f"S2-v2 FAIL: expected input-major shape (1, 2, 4), got {arr_st.shape}", file=sys.stderr)
+                print(f"FITQ 2.0 FAIL: expected input-major shape (1, 2, 4), got {arr_st.shape}", file=sys.stderr)
                 return 1
         for sm in res1["shards"] + res2["shards"]:
             if (sm["data_offset"] % 256) != 0 or (sm["bytes"] % 16384) != 0:
-                print(f"S2-v2 FAIL: alignment violation in {sm}", file=sys.stderr)
+                print(f"FITQ 2.0 FAIL: alignment violation in {sm}", file=sys.stderr)
                 return 1
         with fitq_read(d_sh) as f:
             if f.version != FORMAT_VERSION_20 or f.tile_order != "input_major":
-                print(f"S2-v2 FAIL: expected v2 input_major, got v{f.version} {f.tile_order}", file=sys.stderr)
+                print(f"FITQ 2.0 FAIL: expected v2 input_major, got v{f.version} {f.tile_order}", file=sys.stderr)
                 return 1
             if not torch.equal(f.states(rec_pk.name), st_fq0p5):
-                print("S2-v2 FAIL: non-square input-major round-trip states mismatch!", file=sys.stderr)
+                print("FITQ 2.0 FAIL: non-square input-major round-trip states mismatch!", file=sys.stderr)
                 return 1
         # Crash-safe overwrite refusal
         w3 = Writer(d_sh, td_p / "sp3", names=NAMES_01, shard_bytes=512)
@@ -565,11 +561,11 @@ def check(plant_fault: bool = False) -> int:
             w3.add(rec)
         try:
             w3.close(meta_v2)
-            print("S2-v2 FAIL: in-place sharded overwrite was not refused!", file=sys.stderr)
+            print("FITQ 2.0 FAIL: in-place sharded overwrite was not refused!", file=sys.stderr)
             return 1
         except HxFormatError:
             w3.abort()
-        print("S2-v2 Container PASS (v2 safetensors + input-major + 256B/16KiB alignment + sharded invariance + overwrite guard)")
+        print("FITQ 2.0 Container PASS (v2 safetensors + input-major + 256B/16KiB alignment + sharded invariance + overwrite guard)")
     return 0
 
 

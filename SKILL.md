@@ -1,11 +1,11 @@
 ---
 name: fitq
-description: Plan, collect personal sessions, convert, heal, monitor, verify, and evaluate FITQ quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM/VLM/MoE model to FITQ, choose bitrates for their hardware, personalize an MoE quant to their coding sessions, or verify and compare checkpoints.
+description: Plan, collect personal sessions, convert, heal, monitor, verify, and evaluate FITQ 2.0 quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM/VLM/MoE model to FITQ 2.0, choose bitrates for their hardware, personalize an MoE quant to their coding sessions, or verify and compare checkpoints.
 ---
 
 # FITQ Collaborator Skill
 
-Help the user turn a Hugging Face model into a verified **FITQ** checkpoint with zero guesswork, plain-English explanations, and honest runtime expectations.
+Help the user turn a Hugging Face model into a verified **FITQ 2.0** checkpoint (`fitq_manifest.json` + sharded `.safetensors`) with zero guesswork, plain-English explanations, and honest runtime expectations.
 
 ### Personalized Quantization in Two Lines
 
@@ -14,7 +14,7 @@ fitq collect -o sessions.jsonl
 fitq convert MODEL OUT --bpw 3.2 --personalize sessions.jsonl
 ```
 
-The everyday CLI has just four knobs: `--bpw` *(or `--size`)*, `--fast-conversion`, `--personalize FILE`, and `--calib FILE` — plus opt-in `--heal` and advanced `--max-expert-codes 1|2|3` under `--help-all`.
+The everyday CLI centers on four knobs: `--bpw` *(or `--size`)*, `--fast-conversion`, `--personalize FILE`, and `--calib FILE` — plus `--vision`, opt-in `--heal`, and advanced `--max-expert-codes 1|2|3|0` (default `3`) and `--starts 1|2|4` (default `1`) under `--help-all`.
 
 ---
 
@@ -34,7 +34,7 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 - Standard shell tools (`nvidia-smi`, `rocm-smi`, `sysctl -n hw.memsize`, `free -h`, `df -h`, `<MODEL>/config.json`).
 - One-command shortcuts when `fitq` is installed:
   - `fitq probe --json` — `< 2 s` hardware, memory, compiler, and package summary.
-  - `fitq plan <MODEL> --json` — zero-weight-load sizing menu (GPU weights vs. host RAM tables kept separate, accurate MTP sizing, Native TP compatibility; note that exact per-layer widths are solved by 1-Bwd Fisher during conversion unless a precomputed `--sensitivity DIR` is supplied).
+  - `fitq plan <MODEL> --json` — zero-weight-load sizing menu (GPU weights vs. host RAM tables kept separate, accurate MTP sizing, Native TP compatibility; exact per-layer widths are solved by 1-Bwd Fisher during conversion unless a precomputed `--sensitivity DIR` is supplied).
 
 ---
 
@@ -47,12 +47,12 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 
 ### Options Reference (Translate to Plain English & Share ONLY When Relevant)
 
-- **Default quality-first allocation (`--bpw` / `--size`, `starts=1` default everywhere):**
-  - On **standard MoE**, automatically runs equal-domain 1-Bwd Fisher sensitivity + 2-sided rounding with a 3-step neighbouring-width window (`--max-expert-codes 3` default, eliminating low-bit expert starvation cliffs and cross-family `V16+Q3` mixing). On **looped MoE**, automatically uses the fast finite-probe + Fisher hybrid. On **pure dense models**, automatically uses zero-sensitivity structural allocation (override with `--sensitivity-method fisher` if desired).
-  - Advanced MoE control (`--help-all`): pass `--max-expert-codes 1` for uniform routed experts inside each MoE layer (peak serving throughput while preserving full cross-layer sensitivity allocation), or `2`, `3`, or `0` (unconstrained).
-- **Faster conversion (`--fast-conversion`):** Keeps full 1-Bwd Fisher sensitivity (on MoE) and 2-sided output rounding, using half-width search beams for faster turnaround at `< 0.5%` quality cost (`starts=1`).
+- **Default quality-first allocation (`--bpw` / `--size`, `--starts 1` default):**
+  - On **standard MoE**, automatically runs equal-domain 1-Bwd Fisher sensitivity + 2-sided rounding with a 3-step neighbouring-width window (`--max-expert-codes 3` default, eliminating low-bit expert starvation cliffs and cross-family mixing). On **looped MoE**, automatically uses the fast finite-probe + Fisher hybrid. On **pure dense models**, automatically uses zero-sensitivity structural allocation (override with `--sensitivity-method fisher` if desired).
+  - Advanced MoE control (`--help-all`): pass `--max-expert-codes 1` for uniform routed experts inside each MoE layer (peak serving throughput while preserving full cross-layer sensitivity allocation), or `2`, `3` *(default)*, or `0` (unconstrained). Pass `--starts 2` or `--starts 4` as an advanced multi-start search option when extra quantization time is acceptable.
+- **Faster conversion (`--fast-conversion`):** Keeps full 1-Bwd Fisher sensitivity (on MoE) and 2-sided output rounding, using half-width search beams for faster turnaround at `< 0.5%` quality cost.
 - **Personalized quantization (`--personalize FILE`):**
-  - Tailors precision to the user's real workload without sacrificing general capability: uses a bitrate-agnostic **Reserve Floor** (locking every layer & expert at or above a general quality floor and spending only the reserve on personal sessions, shrinking smoothly toward 0% on small packs), blends **25% project-balanced personal sessions** into shared input/output calibration (benefiting **both MoE and Dense** models), and pairs with optional `--heal` (guarded by a general safety check + byte-exact reversible rollback sidecar; standalone `fitq heal MODEL CKPT --personalize FILE` / `--revert SIDECAR` also works on any existing FITQ 2.0 checkpoint).
+  - Tailors precision to the user's real workload without sacrificing general capability: uses a bitrate-agnostic **Reserve Floor** (`--max-expert-codes 3` default, locking every layer & expert at or above a general quality floor and spending only the reserve on personal sessions, shrinking smoothly toward 0% on small packs), blends **25% project-balanced personal sessions** into shared input/output calibration (benefiting **both MoE and Dense** models), and pairs with optional `--heal` (guarded by a general safety check + byte-exact reversible rollback sidecar; standalone `fitq heal MODEL CKPT --personalize FILE` / `--revert SIDECAR` also works on any existing FITQ 2.0 checkpoint).
   - **Collaborate actively on personal data selection (DO NOT treat `fitq collect` as a blind one-liner):**
     - Selecting the right sessions is the highest-leverage step in personalization. As an agent, you are **not** limited to rigid CLI flags — inspect the user's actual workspace, active git repos, recent commit activity, and local coding-agent logs (you can use `fitq collect --list-projects --json` for a fast overview with project names, recency, byte shares, and sample file paths, and read a few real session files or project READMEs directly to understand what each project actually is).
     - **Decide interactively with the user** what the model should be tailored for: ask which active repos/workflows matter most, whether to drop stale/throwaway/ops projects, whether to include active source files (`--include-code`), or whether they want to point at specific folders/files directly.
@@ -80,10 +80,10 @@ Never invent or quote a memorized wall-clock table for a model you haven't timed
 - Explain simply what drives runtime: model size, dense vs. MoE, `--fast-conversion`, GPU speed, and GPU count (`--gpus auto` shards work across visible GPUs).
 - When the user wants a real ETA before committing to a long run, offer an optional **~1–2 minute 1-layer timing test** on their actual model and GPU:
   1. Prepare a local calibration cache once: `python -m fitq.text.ingest --model <MODEL> --out <TMP_CALIB>`
-  2. Time layer 0 directly: `python -m fitq.convert.driver --model <MODEL> --text <TMP_CALIB> --bits 4 --format 2.0-dev --layers 0 --out <TMP_PROBE>`
+  2. Time layer 0 directly: `python -m fitq.convert.driver --model <MODEL> --text <TMP_CALIB> --bits 4 --layers 0 --out <TMP_PROBE>`
   3. Scale transparently from the measured per-layer pace and delete `<TMP_PROBE>` / `<TMP_CALIB>`.
 
-### Everyday Commands
+### Everyday Commands (All 10 CLI Commands)
 
 ```bash
 # 1. Inspect hardware & plan sizes (zero weight load, accurate MTP + Native TP + host tables)
@@ -104,16 +104,19 @@ fitq convert <MODEL> <OUT> --size 14G --fast-conversion --eval -y
 fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --eval
 fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --personalize sessions.jsonl --fast-conversion
 
-# Advanced: uniform routed experts per MoE layer (--max-expert-codes 1|2|3)
+# Optional on-policy calibration from an unquantized BF16/FP16 API server
+fitq self-calib --base-url http://127.0.0.1:8000/v1 --model <MODEL> --out ./self_calib.jsonl.gz
+
+# Advanced: uniform routed experts per MoE layer (--max-expert-codes 1|2|3|0) & multi-start (--starts 1|2|4)
 fitq convert <MODEL> <OUT> --bpw 3.2 --max-expert-codes 1 --eval -y
 
 # Low-bitrate conversion with opt-in +0 B healing (recommended for Dense <= 3.5 bpw / MoE <= 2.75 bpw)
 fitq convert <MODEL> <OUT> --bpw 2.5 --heal --eval -y
 
-# Standalone healing on an existing FITQ checkpoint
+# Standalone healing on an existing FITQ 2.0 checkpoint
 fitq heal <ORIG> <OUT> --in-place
 
-# 4. Verify integrity, measure held-out quality & compare checkpoints
+# 4. Verify integrity, measure held-out quality, compare checkpoints & convert drafters
 fitq verify <OUT>
 fitq eval <ORIG> <OUT> --gpus auto --out <OUT>/eval_report.json   # auto-buckets mixed <=4K and >4K docs
 fitq eval-compare <A>/eval_report.json <B>/eval_report.json --out compare.json
@@ -124,7 +127,7 @@ fitq drafter <DRAFTER_SRC> <OUT> <OUT_DRAFTER>
 Power users who want custom per-layer width maps or multi-bitrate sweeps can run individual stages directly:
 - **Measure sensitivity once:** `python -m fitq.budget.fisher_sens --model <MODEL> --text <CALIB> --out <SENS_DIR>`
 - **Synthesize or hand-edit a per-layer width map (`qf-widthmap/1`):** `python -m fitq.budget.automap` (or `fitq plan <MODEL> --bpw 3.2 --sensitivity <SENS_DIR> --write-map my_map.json`), then pass `--width-map my_map.json` to `fitq convert`.
-- **Direct low-level converter driver:** `python -m fitq.convert.driver --model <MODEL> --text <CALIB> --bits 4 --format 2.0-dev --width-map my_map.json --out <OUT>`
+- **Direct low-level converter driver:** `python -m fitq.convert.driver --model <MODEL> --text <CALIB> --bits 4 --width-map my_map.json --out <OUT>`
 
 ---
 
@@ -135,7 +138,7 @@ During any multi-stage conversion, check system health periodically and surface 
 - **GPU util, VRAM & health:** `nvidia-smi` (or `rocm-smi`) — catch idle GPUs, unexpected VRAM holders, or thermal throttling early.
 - **Host RAM & swap:** `free -h` — confirm swap stays near zero and RSS does not creep monotonically across layers; cap future runs with `--max-ram` if RAM climbs past 75%.
 - **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (pass `--low-disk` if disk headroom is tight).
-- **Minute-1 warnings:** watch stderr for missing linear-attention packages, stitched calibration rows, or very-low-bitrate advisories.
+- **Minute-1 warnings:** watch stderr for missing linear-attention packages or very-low-bitrate advisories.
 
 ### Safe Stop & Crash-Resume
 FITQ writes an atomic `pipeline_state.json` keyed by a deterministic SHA-256 plan signature inside `<OUT>.work/`.

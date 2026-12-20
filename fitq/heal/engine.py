@@ -27,7 +27,7 @@ import torch.nn.functional as F
 import torch.utils.checkpoint as ckpt_utils
 
 from fitq.convert.a8 import a8_block_size_for
-from fitq.convert.arch import load_arch
+from fitq.convert.families import load_arch
 from fitq.convert.runner import arch_schedule_info
 from fitq.convert.runtime.compat import mem_get_info
 from fitq.eval_weights import (
@@ -344,10 +344,10 @@ class Fitq2SRowHealer:
                 self.container_version = int(hx.version)
                 if self.container_version != FORMAT_VERSION_20:
                     raise RuntimeError(
-                        f"{quant_path}: fitq heal requires FITQ 2.0-dev container version {FORMAT_VERSION_20}, "
+                        f"{quant_path}: fitq heal requires FITQ 2.0 container version {FORMAT_VERSION_20}, "
                         f"got v{self.container_version}"
                     )
-                self.a8_block_size = a8_block_size_for(hx.meta.get("snapshot", "2.0-dev"), hx.meta)
+                self.a8_block_size = a8_block_size_for(hx.meta.get("snapshot", "2.0"), hx.meta)
                 lin_names = hx.linear_names()
 
                 emb_tn = lin_names.get((-1, "embed_tokens"))

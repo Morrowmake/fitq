@@ -33,38 +33,6 @@ enum Fitq2CoarseMode : int {
     MODE_V16_LIN  = 19,  // V=16, 0..3, centre=1.5
 };
 
-// Canonical frozen parameter table for all 15 FITQ 2.0-dev codes (matches Python CODES_20 bit-for-bit).
-struct Fitq2CodeSpec {
-    int mode_id;
-    int V;
-    int L;
-    int kS_c;
-    int f_bits;
-    int sc;
-    int delta;
-    int max_c;
-    float centre;
-    uint unit_f32_bits;
-};
-
-constant Fitq2CodeSpec FITQ2_CODES[15] = {
-    /*  0: fq0p5  */ {MODE_V16_LIN,  16, 32,  8, 0, 1, 0,  3,   1.5f, 0x3F40BFF2u},
-    /*  1: fq0p75 */ {MODE_V16_TERN, 16, 32, 12, 0, 1, 0,  2,   1.0f, 0x3FA43882u},
-    /*  2: fq1    */ {MODE_U4_V8,     8, 32,  8, 0, 1, 0, 15,   7.5f, 0x3E56958Au},
-    /*  3: fq1p25 */ {MODE_Q2,        8, 32, 10, 0, 1, 0, 30,  15.0f, 0x3E18AD25u},
-    /*  4: fq1p5  */ {MODE_Q2,        8, 32, 12, 0, 1, 0, 30,  15.0f, 0x3E19EED5u},
-    /*  5: fq1p75 */ {MODE_Q2,        4, 32,  7, 0, 1, 0, 30,  15.0f, 0x3E24ED9Bu},
-    /*  6: fq2    */ {MODE_Q3,        4, 32,  8, 0, 1, 0, 45,  22.5f, 0x3E004030u},
-    /*  7: fq2p5  */ {MODE_Q3,        4, 32, 10, 0, 1, 0, 45,  22.5f, 0x3E05617Au},
-    /*  8: fq3    */ {MODE_Q2,        4, 32,  8, 1, 1, 8, 30,  19.0f, 0x3E18A01Cu},
-    /*  9: fq3p5  */ {MODE_Q2,        4, 24,  6, 2, 1, 4, 30,  21.0f, 0x3E14F4B8u},
-    /* 10: fq4    */ {MODE_Q3,        4, 32,  8, 2, 1, 4, 45,  28.5f, 0x3DF62ACFu},
-    /* 11: fq4p5  */ {MODE_Q3,        4, 32, 10, 2, 1, 4, 45,  28.5f, 0x3DFCE181u},
-    /* 12: fq5    */ {MODE_Q3,        4, 32,  8, 3, 4, 7, 45, 114.5f, 0x3D073D59u},
-    /* 13: fq5p5  */ {MODE_Q3,        4, 24,  6, 4, 3, 4, 45,  97.5f, 0x3D1DDC2Bu},
-    /* 14: fq6    */ {MODE_Q4,        4, 32,  8, 4, 3, 4, 60, 120.0f, 0x3D116618u},
-};
-
 struct Fitq2Cfg {
     int mode;
     int V;         // 4, 8, or 16

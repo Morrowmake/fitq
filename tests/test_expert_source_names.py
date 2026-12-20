@@ -25,7 +25,7 @@ import torch
 from safetensors.numpy import save_file
 
 import fitq
-from fitq.convert.arch import _FAMILY_CLASSES
+from fitq.convert.families import _FAMILY_CLASSES
 from fitq.convert.ckpt import Checkpoint
 from fitq.convert.families._common import apply_checkpoint_transforms
 from fitq.convert.settings import discover_family_code_paths, for_model, load as load_settings

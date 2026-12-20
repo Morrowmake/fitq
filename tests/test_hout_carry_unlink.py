@@ -14,7 +14,7 @@ import torch
 from safetensors.torch import save_file
 
 from fitq.convert import hout as fq_hout
-from fitq.convert.arch import load_arch
+from fitq.convert.families import load_arch
 from fitq.convert.sources import ids_sha256
 
 

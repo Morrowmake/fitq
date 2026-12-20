@@ -54,7 +54,7 @@ if _HAS_TRITON:
         BLOCK_M: tl.constexpr,
         BLOCK_K: tl.constexpr,
     ):
-        """Exact IEEE-754 FP32 d=1 LDLQ over one lazy block of <= BLOCK_K columns for Plain8 / Plain6."""
+        """Exact IEEE-754 FP32 d=1 LDLQ over one lazy block of <= BLOCK_K columns for Plain8."""
         pid = tl.program_id(0)
         rows = pid * BLOCK_M + tl.arange(0, BLOCK_M)
         rmask = rows < m
@@ -103,7 +103,7 @@ def _is_unmodified_quantize(q, expected_cls_fn) -> bool:
 
 
 def can_use_plain_triton(W: torch.Tensor, q, lazy: int) -> bool:
-    """True when ``ldlq`` can execute ``Plain8Quantizer`` / ``Plain6Quantizer`` via Triton."""
+    """True when ``ldlq`` can execute ``Plain8Quantizer`` via Triton."""
     if not (_ENABLE_PLAIN_TRITON and _HAS_TRITON and W.is_cuda and W.dim() == 2):
         return False
     from fitq.convert.quantizers import Plain8Quantizer
@@ -129,7 +129,7 @@ def ldlq_plain_triton(
     precomputed: tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None = None,
     inplace: bool = False,
 ) -> torch.Tensor:
-    """Bit-exact Triton accelerated one-sided LDLQ for ``Plain8Quantizer`` / ``Plain6Quantizer``."""
+    """Bit-exact Triton accelerated one-sided LDLQ for ``Plain8Quantizer``."""
     from fitq.convert.enc import pmvit
     from fitq.convert.rounding import HessianError, _lazy_size, hinv_chol, prepare_hessian
 

@@ -478,7 +478,7 @@ def run_looped_qbg_direct(
     """Run quantized-background (``fq3_eq``) direct finite-step (``fq2_eq``) forward sweep for looped models."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan
     from fitq.budget.sens_fast import release_layer_mod
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.hout import _set_experts
     from fitq.convert.runner import arch_schedule_info, free_cuda_mem, ple_ctx, run_app
 

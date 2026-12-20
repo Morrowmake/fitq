@@ -194,9 +194,8 @@ def test_empty_chat_row_never_falls_back_to_all_tokens(tmp_path: Path, monkeypat
     assert inferred is not None
     assert int(inferred[0].sum().item()) == 0
     assert int(inferred[1].sum().item()) > 0
-    assert probe_math._row_scored_token_counts(2, 12, kl_mask=km) == [4, 0]
 
-    # 5. eval_text._load_eval_tokens: both prompt-only and unmatched chat docs produce all-False mask (0 scored tokens)
+    # 4. eval_text._load_eval_tokens: both prompt-only and unmatched chat docs produce all-False mask (0 scored tokens)
     ev_p = tmp_path / "empty_eval.jsonl"
     recs = [
         {"category": "chat", "messages": [{"role": "user", "content": "PROMPT_ONLY_CHAT_RECORD"}]},

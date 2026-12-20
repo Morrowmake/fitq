@@ -1,83 +1,108 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Canonical FITQ role rules, width ladder, pin policies, and protection defaults.
+"""Canonical FITQ 2.0 role rules, width ladder, pin policies, and protection defaults.
 
-Single source of truth imported by ``fitq.budget.automap``, ``fitq.budget.auto_sensitivity``,
-``fitq.convert.protect``, and ``fitq.quantize`` so allowed widths, pinned roles, ``lm_head`` policy,
-table storage, ``protect`` universal defaults, and ``L0``/``L_last`` soft floors never drift.
+Single source of truth imported by ``fitq.budget.automap``, ``fitq.convert.protect``,
+and ``fitq.quantize`` so allowed widths, pinned roles, ``lm_head`` policy, table storage,
+``protect`` universal defaults, and ``L0``/``L_last`` soft floors never drift.
 """
 from __future__ import annotations
 
 import functools
 import json
+import math
 from pathlib import Path
 
-# FITQ 1.0 Option-2 width ladder:
-#   (widthmap_spelling, bits_per_weight, canonical_code_name, rel_mse_proxy)
-# Relative MSE values match measured Option-2 trellis/plain8 curves (codes_fitq10.json).
-OPTION2_LADDER: tuple[tuple[str, float, str, float], ...] = (
-    ("2", 2.0, "t2", 0.0680),
-    ("2.5", 2.5, "t2p5", 0.0352),
-    ("3", 3.0, "t3", 0.0191),
-    ("3.5", 3.5, "t3p5", 0.00914),
-    ("4", 4.0, "t4", 0.00452),
-    ("t5", 5.0, "t5", 0.00115),
-    ("t6", 6.0, "t6", 0.000303),
-    ("8", 8.0, "plain8", 0.000075),
-)
 
-WIDTH_BITS: dict[str, float] = {w: b for w, b, _, _ in OPTION2_LADDER}
-WIDTH_CODE: dict[str, str] = {w: c for w, _, c, _ in OPTION2_LADDER}
-WIDTH_MSE: dict[str, float] = {w: m for w, _, _, m in OPTION2_LADDER}
-WIDTH_ORDER: tuple[str, ...] = tuple(w for w, _, _, _ in OPTION2_LADDER)
+@functools.lru_cache(maxsize=4)
+def _load_codes_preset(name: str = "codes_fitq20.json") -> dict:
+    p = Path(__file__).resolve().parent / "presets" / name
+    return json.loads(p.read_text(encoding="utf-8"))
 
-# Alias map from sensitivity table / calc.py width keys -> automap widthmap spelling.
+
+def _build_fitq20_ladder() -> tuple[tuple[str, float, str, float], ...]:
+    """Load the FITQ 2.0 width ladder ``(width_key, bits, code_name, rel_mse)`` from ``codes_fitq20.json``."""
+    doc = _load_codes_preset("codes_fitq20.json")
+    codes = doc.get("codes")
+    if not isinstance(codes, dict) or not codes:
+        raise ValueError("presets/codes_fitq20.json: missing non-empty 'codes' table")
+    rows: list[tuple[str, float, str, float]] = []
+    for rk, entry in sorted(codes.items(), key=lambda kv: float(kv[0])):
+        bits = float(entry.get("bits", float(rk)))
+        code = str(entry["code"])
+        w_key = "8" if code == "plain8" else code
+        mse = float(entry["mse_1x_measured"]["gauss"])
+        if not math.isfinite(mse) or mse <= 0.0:
+            raise ValueError(f"presets/codes_fitq20.json: invalid gauss MSE for {code!r}: {mse!r}")
+        rows.append((w_key, bits, code, mse))
+    return tuple(rows)
+
+
+# FITQ 2.0 width ladder: (widthmap_spelling, bits_per_weight, canonical_code_name, rel_mse_proxy)
+FITQ20_LADDER: tuple[tuple[str, float, str, float], ...] = _build_fitq20_ladder()
+
+WIDTH_BITS: dict[str, float] = {w: b for w, b, _, _ in FITQ20_LADDER}
+WIDTH_CODE: dict[str, str] = {w: c for w, _, c, _ in FITQ20_LADDER}
+WIDTH_MSE: dict[str, float] = {w: m for w, _, _, m in FITQ20_LADDER}
+WIDTH_ORDER: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
+
+# Alias map from numeric or code width keys -> canonical FITQ 2.0 widthmap spelling.
 SENS_WIDTH_ALIAS: dict[str, str] = {
-    "2": "2", "t2": "2", "2.0": "2",
-    "2.5": "2.5", "t2p5": "2.5",
-    "3": "3", "t3": "3", "3.0": "3",
-    "3.5": "3.5", "t3p5": "3.5",
-    "4": "4", "t4": "4", "4.0": "4",
-    "5": "t5", "t5": "t5", "5.0": "t5",
-    "6": "t6", "6p": "t6", "t6": "t6", "pdf6": "t6", "6.0": "t6",
-    "8": "8", "plain8": "8", "8.0": "8",
+    "0.5": "fq0p5", "fq0p5": "fq0p5",
+    "0.75": "fq0p75", "fq0p75": "fq0p75",
+    "1": "fq1", "1.0": "fq1", "fq1": "fq1",
+    "1.25": "fq1p25", "fq1p25": "fq1p25",
+    "1.5": "fq1p5", "fq1p5": "fq1p5",
+    "1.75": "fq1p75", "fq1p75": "fq1p75",
+    "2": "fq2", "2.0": "fq2", "fq2": "fq2",
+    "2.5": "fq2p5", "fq2p5": "fq2p5",
+    "3": "fq3", "3.0": "fq3", "fq3": "fq3",
+    "3.5": "fq3p5", "fq3p5": "fq3p5",
+    "4": "fq4", "4.0": "fq4", "fq4": "fq4",
+    "4.5": "fq4p5", "fq4p5": "fq4p5",
+    "5": "fq5", "5.0": "fq5", "fq5": "fq5",
+    "5.5": "fq5p5", "fq5p5": "fq5p5",
+    "6": "fq6", "6.0": "fq6", "fq6": "fq6",
+    "8": "8", "8.0": "8", "plain8": "8",
 }
 
-# Canonical mappings between solver width spellings and converter `--head` / `--table` values.
+# Canonical mappings between solver width spellings and converter `--head` values.
 HEAD_WIDTH_TO_DRIVER: dict[str, str] = {
     "8": "plain8",
     "plain8": "plain8",
-    "6p": "t6",
-    "t6": "t6",
-    "6": "plain6",
-    "plain6": "plain6",
-    "5": "t5",
-    "t5": "t5",
-    "4": "packed4",
-    "packed4": "packed4",
+    "fq6": "fq6",
+    "6": "fq6",
+    "fq5p5": "fq5p5",
+    "5.5": "fq5p5",
+    "fq5": "fq5",
+    "5": "fq5",
+    "fq4p5": "fq4p5",
+    "4.5": "fq4p5",
+    "fq4": "fq4",
+    "4": "fq4",
 }
 DRIVER_TO_HEAD_WIDTH: dict[str, str] = {
     "plain8": "8",
-    "t6": "6p",
-    "plain6": "6",
-    "t5": "5",
-    "packed4": "4",
+    "fq6": "fq6",
+    "fq5p5": "fq5p5",
+    "fq5": "fq5",
+    "fq4p5": "fq4p5",
+    "fq4": "fq4",
 }
 
 # Default end/storage policies:
 #   - embed_tokens = int8row (compressed in VRAM on CUDA & Metal)
 #   - PLE n-gram table = int8row (half BF16 size, host-side)
 #   - lm_head = plain8 when unmeasured (--alloc fast);
-#               allocatable across {t6, plain8} when sensitivity-measured (--alloc sensitivity)
+#               allocatable across {fq4..fq6, plain8} when sensitivity-measured
 EMBEDDING_DEFAULT: str = "int8row"
 TABLE_DEFAULT: str = "int8row"
 HEAD_FAST_DEFAULT: str = "plain8"
-HEAD_SENSITIVITY_ALLOWED: tuple[str, ...] = ("t6", "8")
-HEAD_SENSITIVITY_ALLOWED_CALC: str = "6p,8"
+HEAD_SENSITIVITY_ALLOWED: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
 
 # Pinned roles (never quantized below their contract):
 #   - exact: routers, norms, DeltaNet linear_gate (in_proj_a/b), conv1d/A_log/dt_bias, mixer_inject, mixer_final
-#   - plain8: mixer, ple_proj (engine-fused readout kernel contract on Flash-Next; models without mixers are unaffected),
+#   - plain8: mixer, ple_proj (engine-fused readout kernel contract),
 #             and standalone sparse-attention indexer (blind to <=1K sensitivity because top-k >= 2048 selects all tokens)
 EXACT_PINNED_ROLES: frozenset[str] = frozenset({
     "router",
@@ -97,8 +122,8 @@ def parse_role_widths(
 ) -> dict[str, tuple[str, ...]]:
     """Parse and validate per-role allowed-width constraints (``ROLE=W1,W2,...`` or mapping).
 
-    Supports comma-separated role pairs (e.g. ``core=6,experts=4``) and ``core`` shorthand
-    (expanding to ``attn, linear_attn, shared, mlp`` with explicit roles overriding ``core``).
+    Supports comma-separated role pairs (e.g. ``core=6,experts=4`` or ``experts=fq3,fq4``) and ``core``
+    shorthand (expanding to ``attn, linear_attn, shared, mlp`` with explicit roles overriding ``core``).
     Returns canonical ``{role: tuple_in_WIDTH_ORDER}``. Refuses unknown roles, pinned roles,
     empty width sets, and unknown width spellings loudly via ``ValueError``.
     """
@@ -111,8 +136,9 @@ def parse_role_widths(
         width_alias=SENS_WIDTH_ALIAS,
         width_order=WIDTH_ORDER,
         head_allowed=HEAD_SENSITIVITY_ALLOWED,
-        fmt_label="1.0",
+        fmt_label="2.0",
     )
+
 
 # Universal --protect defaults (used whenever a model settings file has protect=None so tiny-exact
 # ALWAYS protects tiny every-token bottlenecks on ALL architectures, including generic HF fallback).
@@ -125,28 +151,14 @@ PROTECT_DEFAULTS: dict[str, float | int] = {
 }
 
 # Soft floors for fast/unmeasured allocation and role-level minimums:
-#   - Dense attention unlocked down to 3.5-bit (A1 fix: never force t6 on dense attention)
-#   - MoE attention & shared unlocked down to 4-bit (capped at t6 under --prefer-speed)
-#   - L0 / L_last protected at >= 3.5-bit in --alloc fast when budget allows (relaxing only if infeasible)
-DENSE_ATTN_FLOOR_LADDER: tuple[str, ...] = ("3.5", "3", "2.5", "2")
-MOE_ATTN_SHARED_FLOOR_LADDER: tuple[str, ...] = ("4", "3.5", "3", "2.5", "2")
-END_LAYER_SOFT_FLOOR_LADDER: tuple[str, ...] = ("3.5", "3", "2.5", "2")
-END_LAYER_SOFT_FLOOR_WIDTH: str = "3.5"
+#   - Dense attention unlocked down to fq3p5 (relaxes only if infeasible)
+#   - MoE attention & shared unlocked down to fq4 (relaxes only if infeasible)
+#   - L0 / L_last protected at >= fq3p5 in --alloc fast when budget allows (relaxing only if infeasible)
+DENSE_ATTN_FLOOR_LADDER: tuple[str, ...] = ("fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
+MOE_ATTN_SHARED_FLOOR_LADDER: tuple[str, ...] = ("fq4", "fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
+END_LAYER_SOFT_FLOOR_LADDER: tuple[str, ...] = ("fq3p5", "fq3", "fq2p5", "fq2", "fq1p5", "fq1", "fq0p5")
+END_LAYER_SOFT_FLOOR_WIDTH: str = "fq3p5"
 END_LAYER_SOFT_FLOOR_BITS: float = 3.5
-
-# Canonical role allowed-width strings for `fitq.budget.cli` (replaces stale hardcoded head="8", experts="3,4").
-DEFAULT_ALLOWED_CLI: dict[str, str] = {
-    "attn": "3.5,4,5,6p,8",
-    "indexer": "8",
-    "linear_attn": "3.5,4,5,6p,8",
-    "mlp": "2,2.5,3,3.5,4,5,6p,8",
-    "shared": "4,5,6p,8",
-    "experts": "2,2.5,3,3.5,4,5,6p,8",
-    "mixer": "8",
-    "ple_proj": "8",
-    "table": "8",
-    "head": HEAD_SENSITIVITY_ALLOWED_CALC,
-}
 
 
 def allowed_widths_for_unit(
@@ -161,16 +173,16 @@ def allowed_widths_for_unit(
     end_floor_relax: int = 0,
     role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
-    """Return allowed Option-2 widthmap spellings for one allocation unit.
+    """Return allowed FITQ 2.0 widthmap spellings (``fq0p5..fq6``, ``8``) for one allocation unit.
 
     Policies enforced:
-      - ``mixer`` / ``ple_proj``: pinned to ``("8",)`` (plain8 engine-fused readout contract).
+      - ``mixer`` / ``ple_proj`` / ``indexer``: pinned to ``("8",)`` (plain8 contract).
       - Explicit ``role_widths`` constraints (when supplied for ``role``): strictly enforced.
-      - ``lm_head``: ``("t6", "8")`` in sensitivity mode; ``("8",)`` in fast mode.
-      - Dense ``attn`` / ``linear_attn``: unlocked ``3.5..8`` (relaxes only when ``floor_relax > 0``).
-      - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``4..8`` (floor relaxes only when ``floor_relax > 0``).
+      - ``lm_head``: ``HEAD_SENSITIVITY_ALLOWED`` in sensitivity mode; ``("8",)`` in fast mode.
+      - Dense ``attn`` / ``linear_attn``: unlocked ``fq3p5..8`` (relaxes only when ``floor_relax > 0``).
+      - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``fq4..8`` (relaxes only when ``floor_relax > 0``).
       - ``L0`` / ``L_last`` soft collapse guard (``alloc == "fast"``, ``n_layers >= 2``):
-        ``>= 3.5``-bit when budget allows, relaxing step-by-step via ``end_floor_relax`` only if infeasible.
+        ``>= fq3p5`` when budget allows, relaxing step-by-step via ``end_floor_relax`` only if infeasible.
     """
     _ = cap_level
     if role in PLAIN8_PINNED_ROLES:
@@ -188,26 +200,20 @@ def allowed_widths_for_unit(
     elif (not is_moe) and role in ("attn", "linear_attn"):
         role_floor = DENSE_ATTN_FLOOR_LADDER[min(max(0, floor_relax), len(DENSE_ATTN_FLOOR_LADDER) - 1)]
     else:
-        role_floor = "2"
+        role_floor = "fq0p5"
 
     # End-layer (L0 / L_last) soft collapse guard in --alloc fast
     if alloc == "fast" and n_layers >= 2 and layer in (0, n_layers - 1):
         end_floor = END_LAYER_SOFT_FLOOR_LADDER[min(max(0, end_floor_relax), len(END_LAYER_SOFT_FLOOR_LADDER) - 1)]
     else:
-        end_floor = "2"
+        end_floor = "fq0p5"
 
     lo_idx = min(hi_idx, max(WIDTH_ORDER.index(role_floor), WIDTH_ORDER.index(end_floor)))
     return WIDTH_ORDER[lo_idx : hi_idx + 1]
 
 
-@functools.lru_cache(maxsize=4)
-def _load_codes_preset(name: str = "codes_fitq10.json") -> dict:
-    p = Path(__file__).resolve().parent / "presets" / name
-    return json.loads(p.read_text(encoding="utf-8"))
-
-
-def preset_role_ratio(code_key: str, role: str, *, preset: str = "codes_fitq10.json") -> float:
-    """Return ``vs_plain6_role[role]`` for ``code_key`` from ``fitq/budget/presets/codes_fitq10.json``."""
+def preset_role_ratio(code_key: str, role: str, *, preset: str = "codes_fitq20.json") -> float:
+    """Return ``vs_plain6_role[role]`` for ``code_key`` from ``fitq/budget/presets/codes_fitq20.json``."""
     data = _load_codes_preset(preset)
     val = data["codes"][str(code_key)]["vs_plain6_role"][str(role)]
     return float(val)

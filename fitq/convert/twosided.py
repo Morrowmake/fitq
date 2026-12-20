@@ -679,12 +679,9 @@ _ENABLE_TRI_FINISH = True
 _ENABLE_BATCHED_2S = True
 
 
-# Lockstep groups of one two-sided round: 1 (default) keeps the full batch together on one CUDA stream so
-# fused trellis encoders (syav_fused / pmsplit_q2_fused / pmsplit_sm12x) and batched wavefront GEMMs saturate
-# all SMs without halving batch sizes (measured 1.32x-2.03x faster than PIPE_GROUPS=2 across dense and MoE).
-# Explicit PIPE_GROUPS > 1 remains supported for concurrent multi-stream pipelining (identical result).
+# Keep the full lockstep batch together on one CUDA stream so fused trellis encoders and batched wavefront
+# GEMMs saturate all SMs without halving batch sizes.
 PIPE_GROUPS = 1
-_STREAMS: dict = {}
 
 
 def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
@@ -814,76 +811,12 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
                 q0._amp_segments = None
 
 
-def _pipelined(groups, tr: int):
-    """_lockstep of every group at once, one CUDA stream and host thread per group; the caller's stream waits for all"""
-    import threading
-    dev = groups[0][0].W.device
-    main = torch.cuda.current_stream(dev)
-    # one persistent stream per (card, group): the caching allocator keeps freed blocks per stream
-    streams = [_STREAMS.setdefault((dev.index, i), torch.cuda.Stream(dev)) for i in range(len(groups))]
-    errs: list = []
-
-    def work(g, stream):
-        try:
-            with torch.cuda.device(dev), torch.cuda.stream(stream):
-                _lockstep(g, tr, in_pipelined=True)
-        except BaseException as e:   # re-raised in the caller's thread
-            errs.append(e)
-
-    for st in streams:
-        st.wait_stream(main)   # the jobs' precomputation (made on the caller's stream) first
-    th = [threading.Thread(target=work, args=(g, st), name=f"ldlq2-{i}") for i, (g, st) in
-          enumerate(zip(groups, streams))]
-    for t in th:
-        t.start()
-    for t in th:
-        t.join()
-    for st in streams:
-        main.wait_stream(st)
-    if errs:
-        raise errs[0]
-    for g, st in zip(groups, streams):   # results made on the side streams, read on the caller's stream
-        for j in g:
-            for t in (j.Q, j.states, *j.state.values()):
-                t.record_stream(main)
-
-
 def _quantizer_group_key(q):
     """Canonical value-equality grouping key for lockstep batching (independent of CodeChoice object identity)."""
     fn = getattr(q, "batch_key", None)
     if callable(fn):
         return fn()
     return type(q)
-
-
-def _partition_pipe_groups(jobs: list[_Job], ng: int, shared_in_keys: list[int | None]) -> list[list[_Job]]:
-    """Partition two-sided jobs into ``<= ng`` balanced lockstep groups while keeping identical-shape sibling
-    projections that share an input Hessian (e.g. dense ``gate_proj`` + ``up_proj``, ``k_proj`` + ``v_proj``)
-    in the SAME group so they stay fused in lockstep instead of splitting across streams."""
-    units: list[list[int]] = []
-    pair_map: dict[tuple[int, int, int], list[int]] = {}
-    for i, j in enumerate(jobs):
-        sk = shared_in_keys[i]
-        if sk is not None:
-            pkey = (sk, j.m, j.n)
-            grp = pair_map.get(pkey)
-            if grp is None:
-                grp = [i]
-                pair_map[pkey] = grp
-                units.append(grp)
-            else:
-                grp.append(i)
-        else:
-            units.append([i])
-    units.sort(key=lambda u: -sum(jobs[i].W.numel() for i in u))
-    bins: list[list[_Job]] = [[] for _ in range(ng)]
-    loads = [0] * ng
-    for u in units:
-        g = min(range(ng), key=lambda k: (loads[k], k))
-        for i in u:
-            bins[g].append(jobs[i])
-            loads[g] += jobs[i].W.numel()
-    return [b for b in bins if b]
 
 
 def _batch_hinv_out2_chunk_try(entries: list[tuple[int, torch.Tensor, str]]) -> list[tuple[int, torch.Tensor]]:
@@ -1034,26 +967,10 @@ def _batch_precompute_ldlq2_multi(
 
 def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = False):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
-    one quantiser (same code; per-row scale state passed along); with PIPE_GROUPS > 1 the matrices are dealt into
-    that many lockstep groups run concurrently (_pipelined; identical result). specs: list of (W, H_in, H_out prepared
+    one quantiser (same code; per-row scale state passed along). specs: list of (W, H_in, H_out prepared
     (fp64, see prepare_hout / prepare_hout_blocks), q, what[, precomputed_in]). Returns per matrix (Q fp32, states [R, C, nsteps]
     int64, row scales [m] fp32)."""
     specs_list = list(specs)
-    shared_in_keys: list[int | None] = []
-    # Track shared input-Hessian identity (precomputed_in or repeated id(H)) for sibling dense pairing
-    h_counts: dict[int, int] = {}
-    for sp in specs_list:
-        hid = id(sp[1])
-        h_counts[hid] = h_counts.get(hid, 0) + 1
-    for sp in specs_list:
-        pin = sp[5] if len(sp) > 5 else None
-        if pin is not None:
-            shared_in_keys.append(id(pin[1]))
-        elif h_counts.get(id(sp[1]), 0) >= 2:
-            shared_in_keys.append(id(sp[1]))
-        else:
-            shared_in_keys.append(None)
-
     batched_in, batched_out = _batch_precompute_ldlq2_multi(specs_list, damp)
 
     jobs = []
@@ -1070,19 +987,7 @@ def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = Fal
     k0 = _quantizer_group_key(jobs[0].q)
     for j in jobs[1:]:
         assert _quantizer_group_key(j.q) == k0 and j.d == jobs[0].d
-    peak_tiles = sum(min(j.R, j.C) for j in jobs)
-    if (not _in_multistream) and jobs[0].W.is_cuda and peak_tiles >= 1024:
-        ng = min(PIPE_GROUPS, len(jobs))
-    else:
-        ng = 1
-    if ng <= 1:
-        _lockstep(jobs, tr, in_pipelined=_in_multistream)
-    else:
-        groups = _partition_pipe_groups(jobs, ng, shared_in_keys)
-        if len(groups) <= 1:
-            _lockstep(groups[0], tr)
-        else:
-            _pipelined(groups, tr)
+    _lockstep(jobs, tr, in_pipelined=_in_multistream)
     return [(j.Q, j.states, j.state["s"][:, 0].clone()) for j in jobs]
 
 

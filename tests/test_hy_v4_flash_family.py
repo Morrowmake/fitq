@@ -375,7 +375,7 @@ def test_hy_v4_flash_classification_refusal_and_plan(tmp_path):
 def test_hy_v4_flash_forward_capture_hout_and_planted_faults(tmp_path):
     """End-to-end forward, HessianHooks, ExpertRecorder, H_out backward capture, sparse indexer,
     FamilyAdapter offload/dense-layer hooks, and planted-fault controls on a synthetic Hy4-flash checkpoint."""
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
     from fitq.convert.capture import ExpertRecorder, HessianHooks
     from fitq.convert.hout import _Capture, _Ieee
     from fitq.convert.layer import shared_down_hout_from_dense
@@ -541,7 +541,7 @@ def test_hy_v4_flash_sensitivity_and_hout_e2e(tmp_path):
     """Verify Hy4-flash runs cleanly through fisher_sens and hout.build on CPU."""
     from fitq.budget import fisher_sens
     from fitq.convert import hout as fq_hout
-    from fitq.convert.arch import load_arch
+    from fitq.convert.families import load_arch
 
     d = _make_synthetic_hy4_dir(tmp_path / "hy4_e2e", index_topk=8, seed=19)
     ids = torch.randint(0, 110, (2, 12), generator=torch.Generator().manual_seed(5), dtype=torch.int64)

@@ -19,7 +19,7 @@ import torch
 import torch.nn.functional as F
 
 from fitq.convert.a8 import a8_block_size_for
-from fitq.convert.arch import load_arch
+from fitq.convert.families import load_arch
 from fitq.convert.runner import arch_schedule_info, run_app
 from fitq.eval import _load_eval_tokens
 from fitq.eval_weights import (
@@ -1009,7 +1009,7 @@ def compute_exact_streaming_val_b0(
     arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16)
     sched_info = arch_schedule_info(arch)
     with HxFile(quant_path, device=device) as hx:
-        a8_blk = a8_block_size_for(hx.meta.get("snapshot", "2.0-dev"), hx.meta)
+        a8_blk = a8_block_size_for(hx.meta.get("snapshot", "2.0"), hx.meta)
         lin_names = hx.linear_names()
         emb_tn = lin_names.get((-1, "embed_tokens"))
         if emb_tn is None:

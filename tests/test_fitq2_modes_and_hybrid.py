@@ -765,7 +765,6 @@ def test_looped_hybrid_stratified_order_fusion_shard_merge_and_automap(tmp_path:
 def test_automap_storage_bytes_includes_exact_out_signs_and_in_signs(tmp_path: Path):
     m = _make_stub_moe(tmp_path / "m_bytes", n_layers=4, n_experts=8, hidden=512, inter=256, vocab=1024)
     info20 = inspect_model(m, fmt="2.0-dev")
-    info10 = inspect_model(m, fmt="1.0")
 
     # Exact byte match against fitq.format.header.part_sizes for every single trunk unit & lm_head
     for u in info20["units"]:
@@ -810,10 +809,6 @@ def test_automap_storage_bytes_includes_exact_out_signs_and_in_signs(tmp_path: P
     # Verify out_signs_bytes and in_signs_bytes are exposed and non-zero
     assert info20["out_signs_bytes"] > 0.0
     assert info20["in_signs_bytes"] > 0.0
-    # 2.0-dev vs 1.0 scale delta remains EXACTLY +2 B per output row (out_signs identical across 1.0 & 2.0-dev)
-    for u2, u1 in zip(info20["units"], info10["units"]):
-        assert u2.out_signs_bytes == u1.out_signs_bytes
-        assert u2.storage_bytes("fq4") - u1.storage_bytes("4") == pytest.approx(float(u1.out_rows * 2), abs=1e-6)
 
     # Verify global_alloc per-expert byte accounting includes out_signs cleanly (matches automap predicted bytes!)
     sdir = _make_fisher_sens_dir(tmp_path / "sens_b", m)
