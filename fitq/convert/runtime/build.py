@@ -60,6 +60,13 @@ KERNELS = {   # name -> source (relative to the package), extra flags
     "fitq2_v8_fused": ("enc/fitq2_v8_fused.cu", []),
     "fitq2_v4_fused": ("enc/fitq2_v4_fused.cu", []),
 }
+# Shared CUDA/HIP headers included by kernel sources; hashed into build cache keys and sources().
+EXTRA_DEPS: dict[str, tuple[str, ...]] = {
+    "fitq2_enc": ("enc/fitq2_common.cuh",),
+    "fitq2_v16_fused": ("enc/fitq2_common.cuh",),
+    "fitq2_v8_fused": ("enc/fitq2_common.cuh",),
+    "fitq2_v4_fused": ("enc/fitq2_common.cuh",),
+}
 # All FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean (no CUDA-only kernels).
 CUDA_ONLY_KERNELS: frozenset[str] = frozenset()
 # Kernels scoped by compute capability (currently none; kept empty for API compatibility).
@@ -99,12 +106,29 @@ def arch_kernels(arch: tuple) -> list:
     return [n for n, (_, _, archs) in ARCH_KERNELS.items() if t in archs]
 
 
+def kernel_sha(name: str) -> str:
+    """Combined sha256 of kernel `name`'s primary source and all declared header dependencies."""
+    src = kernel_entry(name)[0]
+    deps = EXTRA_DEPS.get(name, ())
+    if not deps:
+        return sha(HERE / src)
+    h = hashlib.sha256()
+    for rel in (src, *deps):
+        data = (HERE / rel).read_bytes()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(str(len(data)).encode("ascii"))
+        h.update(b"\0")
+        h.update(data)
+    return h.hexdigest()
+
+
 def sources() -> dict:
-    """{kernel name: sha256 of its source} (recorded in every output): every kernel of KERNELS,
+    """{kernel name: sha256 of its source + header deps} (recorded in every output): every kernel of KERNELS,
     plus the visible card's ARCH_KERNELS (if any)."""
-    out = {n: sha(HERE / src) for n, (src, _) in KERNELS.items()}
+    out = {n: kernel_sha(n) for n in KERNELS}
     if torch.cuda.is_available():
-        out.update({n: sha(HERE / ARCH_KERNELS[n][0]) for n in arch_kernels(device_arch())})
+        out.update({n: kernel_sha(n) for n in arch_kernels(device_arch())})
     return out
 
 
@@ -330,7 +354,7 @@ def build_dir(name: str, arch: tuple = (8, 0)) -> Path:
     """
     arch = tuple(arch)
     suffix = arch_suffix(arch)
-    leaf = f"{name}-{sha(HERE / kernel_entry(name)[0])[:12]}-{recipe(name, arch)}" + (f"-{suffix}" if suffix else "")
+    leaf = f"{name}-{kernel_sha(name)[:12]}-{recipe(name, arch)}" + (f"-{suffix}" if suffix else "")
     prebuilt = HERE / "torch_ext" / leaf
     mod = f"{name}_{suffix}" if suffix else name
     if (prebuilt / f"{mod}.so").is_file() and _stamp_matches(prebuilt / STAMP):
@@ -418,7 +442,7 @@ def load(name: str, arch: tuple | None = None):
                     pass
                 os.environ["PATH"] = ":".join(p for p in path_parts if p)
                 host, cuda = flags(name, arch, prefix_map())
-                extra_includes = rocm_extra_includes() if is_hip() else []
+                extra_includes = [str((HERE / src).parent), *rocm_extra_includes()] if is_hip() else []
                 if extra_includes:
                     # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
                     existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
@@ -457,7 +481,7 @@ def main(argv=None):
         arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
         for n in [*runtime_kernels(), *arch_kernels(arch)]:
             load(n, arch)
-            print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {sha(HERE / kernel_entry(n)[0])[:16]}",
+            print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {kernel_sha(n)[:16]}",
                   flush=True)
 
 

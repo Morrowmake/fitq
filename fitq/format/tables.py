@@ -87,6 +87,66 @@ def row_words(d: int, V: int, kS: int) -> int:
     return nf * (PIECE // V) * kS // 32 + -(-(r // V) * kS // 32)
 
 
+def check_packedrow_pad_bits(
+    words_u32,
+    d: int,
+    cc=None,
+    *,
+    V: int | None = None,
+    kS: int | None = None,
+    is_split: bool | None = None,
+    kS_c: int | None = None,
+    f_bits: int | None = None,
+    what: str | None = None,
+) -> tuple[int, int]:
+    """Validate that all unused tail-piece pad bits in a packedrow ``uint32 [R, rw]`` buffer are zero.
+
+    Returns ``(coarse_bad_rows, fine_bad_rows)`` (``fine_bad_rows == 0`` for non-split codes).
+    When ``what`` is provided and any pad bit is non-zero, raises ``HxFormatError``.
+    """
+    import numpy as np
+
+    nf, r = pieces(d)
+    if not r:
+        return 0, 0
+    V_e = int(cc.V if V is None else V)
+    kS_e = int(cc.kS if kS is None else kS)
+    split = bool(cc.pm.is_split if is_split is None else is_split)
+    n_st = r // V_e
+    if split:
+        from fitq.format.header import split_ring_words, words_per_stream
+
+        ks_c = int(cc.pm.kS_c if kS_c is None else kS_c)
+        fb = int(cc.pm.f_bits if f_bits is None else f_bits)
+        W_c, W_f = split_ring_words(n_st, ks_c, fb)
+        W_full = words_per_stream(V_e, kS_e)
+        rw = nf * W_full + W_c + W_f
+        arr = np.asarray(words_u32, dtype="<u4").reshape(-1, rw)
+        cpad = 32 * W_c - n_st * ks_c
+        cbad = int(np.count_nonzero(arr[:, nf * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))) if cpad else 0
+        fbad = 0
+        if fb == 3 and (n_st % 8 == 4):
+            fbad = int(np.count_nonzero((arr[:, -2] | arr[:, -1]) & np.uint32(0xC0C0C0C0)))
+        elif fb == 1 and (n_st % 8) != 0:
+            rem_f = n_st % 8
+            fpad_byte = (~((1 << rem_f) - 1)) & 0xFF
+            fpad_mask = np.uint32(fpad_byte * 0x01010101)
+            fbad = int(np.count_nonzero(arr[:, -1] & fpad_mask))
+    else:
+        rw = row_words(d, V_e, kS_e)
+        arr = np.asarray(words_u32, dtype="<u4").reshape(-1, rw)
+        pad = -(n_st * kS_e) % 32
+        cbad = int(np.count_nonzero(arr[:, -1] & np.uint32((1 << pad) - 1))) if pad else 0
+        fbad = 0
+    del arr
+    if what is not None and (cbad or fbad):
+        del words_u32
+        from fitq.format.header import HxFormatError
+
+        raise HxFormatError(f"{what}: {cbad + fbad} row(s) with non-zero pad bits after the tail piece")
+    return cbad, fbad
+
+
 def _floor_scale(s: torch.Tensor) -> torch.Tensor:
     """s with every 0 (fp16 underflow of a near-zero or all-zero row) replaced by SCALE_FLOOR"""
     import torch

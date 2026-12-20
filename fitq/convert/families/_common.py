@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import re
 import threading
 import types
@@ -372,6 +373,82 @@ def next_prime(start: int, seen: set[int]) -> int:
     while not _is_prime_64(cand) or cand in seen:
         cand += 1
     return cand
+
+
+def precompute_freqs_cis(
+    dim: int,
+    seqlen: int,
+    base: float,
+    device,
+    *,
+    original_seq_len: int = 0,
+    factor: float = 1.0,
+    beta_fast: float = 32.0,
+    beta_slow: float = 1.0,
+) -> torch.Tensor:
+    """Precompute complex polar rotary frequencies (optional YaRN ramp when ``original_seq_len > 0``)."""
+    freqs = 1.0 / (float(base) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / float(dim)))
+    if original_seq_len > 0:
+        def _corr(rotations: float) -> float:
+            return dim * math.log(original_seq_len / (rotations * 2.0 * math.pi)) / (2.0 * math.log(float(base)))
+
+        low = max(math.floor(_corr(beta_fast)), 0)
+        high = min(math.ceil(_corr(beta_slow)), dim - 1)
+        ramp = ((torch.arange(dim // 2, dtype=torch.float32, device=device) - low) / max(high - low, 1e-3)).clamp(0, 1)
+        smooth = 1.0 - ramp
+        freqs = freqs / float(factor) * (1.0 - smooth) + freqs * smooth
+    angles = torch.outer(torch.arange(seqlen, dtype=torch.float32, device=device), freqs)
+    return torch.polar(torch.ones_like(angles), angles)
+
+
+def apply_rotary_emb_pairs(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
+    """Differentiable consecutive-pair complex rotary embedding."""
+    xc = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
+    fc = freqs_cis.conj() if inverse else freqs_cis
+    fc = fc.view(1, xc.size(1), xc.size(-1)) if xc.ndim == 3 else fc.view(1, xc.size(1), 1, xc.size(-1))
+    return torch.view_as_real(xc * fc).flatten(-2).to(x.dtype)
+
+
+def engram_ngram_multipliers(seed: int, max_ngram_size: int, comp_vocab: int) -> np.ndarray:
+    """Deterministic odd int64 multipliers for rolling XOR n-gram hashing."""
+    bound = max(1, (np.iinfo(np.int64).max // max(1, int(comp_vocab))) // 2)
+    rng = np.random.default_rng(int(seed))
+    return rng.integers(low=0, high=bound, size=(int(max_ngram_size),), dtype=np.int64) * 2 + 1
+
+
+def engram_hash_ngrams(
+    comp: np.ndarray,
+    pad_val: int,
+    max_ngram_size: int,
+    multipliers: np.ndarray,
+    primes: np.ndarray,
+    offsets: np.ndarray,
+) -> np.ndarray:
+    """Compute ``[B, S, n_cols]`` int64 n-gram hash table row indices via rolling XOR."""
+    bsz, seqlen = comp.shape
+    pos = np.broadcast_to(np.arange(seqlen, dtype=np.int64)[None, :], (bsz, seqlen))
+    toks = [
+        np.where(pos < shift, pad_val, np.take_along_axis(comp, np.maximum(pos - shift, 0), axis=1))
+        for shift in range(max_ngram_size)
+    ]
+    prods = np.stack(toks, axis=-1) * multipliers[None, None, :]
+    rolling = prods[..., 0]
+    hashes = []
+    for i in range(1, max_ngram_size):
+        rolling = np.bitwise_xor(rolling, prods[..., i])
+        hashes.append(np.remainder(rolling[..., None], primes[i - 1][None, None, :]))
+    return np.concatenate(hashes, axis=-1) + offsets[None, None, :]
+
+
+def read_ckpt_rows_f32(ck, name: str, rows: np.ndarray) -> np.ndarray:
+    """Read selected 2-D table rows from checkpoint ``ck`` as float32 numpy without loading the full table."""
+    bfp = ck.blockfp(name)
+    if bfp is not None:
+        return bfp.values(rows=rows)
+    raw = np.array(ck.memmap(name)[rows])
+    if ck.dtype(name) == "BF16":
+        return torch.from_numpy(raw).view(torch.bfloat16).float().numpy()
+    return raw.astype(np.float32, copy=False)
 
 
 class HostTableCache:

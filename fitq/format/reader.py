@@ -59,7 +59,6 @@ from fitq.format.header import (
     rows_to_states,
     safetensors_part_map_for_entry,
     safetensors_part_spec,
-    split_ring_words,
     split_rows_to_states,
     split_streams_to_states,
     stored_signature10,
@@ -73,6 +72,7 @@ from fitq.format.header import (
 from fitq.format.tables import (
     PACKED_ROW_KINDS,
     TABLE_KINDS,
+    check_packedrow_pad_bits,
     packed_row_qvalues,
     pieces,
     row_words,
@@ -457,38 +457,18 @@ class HxFile:
                 _check_scale(name, "scale", self._fp16(name, "scale"), e["shape"][0])
                 if e["kind"] == "packedrow":
                     R, d = e["shape"]
-                    nf, r = pieces(d)
-                    if r:
+                    if pieces(d)[1]:
                         cc, _, kS_e, V_e, _ = entry_code_params(e, snapshot=self.snapshot, version=self.version)
                         off, _ = self._part_loc(name, "streams")
                         rw = row_words(d, V_e, kS_e)
                         buf_mm, buf_base = self._part_buf(name)
                         arr = np.frombuffer(buf_mm, "<u4", R * rw, buf_base + off).reshape(R, rw)
-                        if cc.pm.is_split:
-                            n_st = r // V_e
-                            W_c, W_f = split_ring_words(n_st, cc.pm.kS_c, cc.pm.f_bits)
-                            W_full = words_per_stream(V_e, kS_e)
-                            cpad = 32 * W_c - n_st * cc.pm.kS_c
-                            bad = int(np.count_nonzero(arr[:, nf * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))) if cpad else 0
-                            fbad = 0
-                            if cc.pm.f_bits == 3 and (n_st % 8 == 4):
-                                u0, u1 = arr[:, rw - 2], arr[:, rw - 1]
-                                fbad = int(np.count_nonzero((u0 | u1) & np.uint32(0xC0C0C0C0)))
-                            elif cc.pm.f_bits == 1 and (n_st % 8 == 4):
-                                fbad = int(np.count_nonzero(arr[:, rw - 1] & np.uint32(0xF0F0F0F0)))
-                            del arr
-                            if bad or fbad:
-                                raise HxFormatError(
-                                    f"{what}: {name}: {bad + fbad} row(s) with non-zero pad bits after the tail piece"
-                                )
-                        else:
-                            pad = -(r // V_e * kS_e) % 32
-                            bad = int(np.count_nonzero(arr[:, -1] & np.uint32((1 << pad) - 1))) if pad else 0
-                            del arr
-                            if bad:
-                                raise HxFormatError(
-                                    f"{what}: {name}: {bad} row(s) with non-zero pad bits after the tail piece"
-                                )
+                        cbad, fbad = check_packedrow_pad_bits(arr, d, cc, V=V_e, kS=kS_e)
+                        del arr
+                        if cbad or fbad:
+                            raise HxFormatError(
+                                f"{what}: {name}: {cbad + fbad} row(s) with non-zero pad bits after the tail piece"
+                            )
             elif e["kind"] == "signs":
                 unpack_signs(self._raw(name, "bits"), e["n"], name)
             elif e["kind"] == "exact" and e["dtype"] == "BOOL" and bool((self._raw(name, "data") > 1).any()):

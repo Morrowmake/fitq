@@ -3,12 +3,15 @@
 """Canonical domain and sub-domain schema for FITQ evaluation and text ingestion."""
 from __future__ import annotations
 
+import gzip
 import hashlib
 import json
 import math
+import os
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
+import zlib
 
 # Canonical v4 top-level domains (7 total; 6 standard 2K domains + long_context).
 CANONICAL_V4_DOMAINS: tuple[str, ...] = (
@@ -465,10 +468,14 @@ DEFAULT_REASONING_TAG_PAIRS: tuple[tuple[str, str], ...] = (
     ("<think>", "</think>"),
     ("<|begin_of_thought|>", "<|end_of_thought|>"),
     ("<thought>", "</thought>"),
+    ("<|thought_start|>", "<|thought_end|>"),
+    ("<|think|>", "<|/think|>"),
     ("<|channel|>analysis<|message|>", "<|end|>"),
     ("<|content_thinking|>", "<|end_message|>"),
     ("<|start|>assistant to=self<|message|>", "<|eom|>"),
 )
+
+REASONING_BLOCK_TYPES: frozenset[str] = frozenset({"thinking", "redacted_thinking", "reasoning"})
 
 
 def reasoning_tag_pairs(st: Any = None) -> tuple[tuple[str, str], ...]:
@@ -477,7 +484,7 @@ def reasoning_tag_pairs(st: Any = None) -> tuple[tuple[str, str], ...]:
     seen: set[tuple[str, str]] = set()
 
     def _add(start: Any, end: Any) -> None:
-        if isinstance(start, str) and isinstance(end, str) and start and end:
+        if isinstance(start, str) and isinstance(end, str) and start.strip() and end.strip():
             pair = (start, end)
             if pair not in seen:
                 seen.add(pair)
@@ -503,6 +510,88 @@ def compile_think_patterns(st: Any = None) -> tuple[re.Pattern[str], re.Pattern[
         re.compile(f"(?:{closed_alt})", re.DOTALL),
         re.compile(f"(?:{open_alt}).*$", re.DOTALL),
     )
+
+
+DEFAULT_THINK_BLOCK_RE, DEFAULT_UNCLOSED_THINK_RE = compile_think_patterns(None)
+
+TEXT_IO_ERRORS: tuple[type[BaseException], ...] = (OSError, EOFError, zlib.error, gzip.BadGzipFile)
+
+
+def open_text_maybe_gz(path: Path | str, *, errors: str | None = None):
+    """Open a plain UTF-8 or ``.gz`` compressed text file for reading."""
+    p = Path(path)
+    err_mode = errors or "strict"
+    if p.name.lower().endswith(".gz"):
+        return gzip.open(p, "rt", encoding="utf-8", errors=err_mode)
+    return open(p, "r", encoding="utf-8", errors=err_mode)
+
+
+def iter_jsonl_objects(
+    path: Path | str,
+    *,
+    strict: bool = False,
+    errors: str | None = None,
+    error_cls: type[Exception] = ValueError,
+    io_error_prefix: str | None = None,
+    ignore_io_errors: bool = False,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    """Stream ``(lineno, dict_obj)`` records from a ``.jsonl`` or ``.jsonl.gz`` file."""
+    p = Path(path)
+    try:
+        with open_text_maybe_gz(p, errors=errors) as f:
+            for lineno, raw_line in enumerate(f, 1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    if strict:
+                        raise error_cls(f"{p}:{lineno}: invalid JSON ({exc})") from None
+                    continue
+                if not isinstance(obj, dict):
+                    if strict:
+                        raise error_cls(f"{p}:{lineno}: expected JSON object")
+                    continue
+                yield lineno, obj
+    except TEXT_IO_ERRORS as exc:
+        if ignore_io_errors:
+            return
+        prefix = io_error_prefix or "failed to read JSONL file"
+        raise error_cls(f"{prefix} {p}: {exc}") from None
+
+
+def load_hf_tokenizer(
+    model_dir: Path | str,
+    *,
+    trust_remote_code: bool = False,
+    local_only: bool = False,
+    error_cls: type[Exception] = RuntimeError,
+    import_error_msg: str | None = None,
+) -> Any:
+    """Load an HF ``AutoTokenizer`` local-first, with ``tokenizer-compat`` and optional online fallback."""
+    try:
+        from transformers import AutoTokenizer
+    except ImportError as exc:
+        msg = f"{import_error_msg}: {exc}" if import_error_msg else f"transformers is required to load tokenizer: {exc}"
+        raise error_cls(msg) from exc
+    trc = bool(trust_remote_code) or os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
+    mp = Path(model_dir)
+    compat_dir = mp / "tokenizer-compat"
+    try:
+        return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc, local_files_only=True)
+    except Exception as first_err:
+        if compat_dir.is_dir():
+            try:
+                return AutoTokenizer.from_pretrained(str(compat_dir), trust_remote_code=False, local_files_only=True)
+            except Exception:
+                pass
+        if not local_only:
+            try:
+                return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc)
+            except Exception:
+                pass
+        raise first_err
 
 
 def _read_model_cfg_dict(model_dir_or_cfg: Path | str | dict[str, Any] | None) -> dict[str, Any] | None:

@@ -67,12 +67,8 @@ class VerifyError(ValueError):
     """Hard integrity or conformance failure."""
 
 
-def _file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for chunk in iter(lambda: f.read(1 << 22), b""):
-            h.update(chunk)
-    return h.hexdigest()
+file_sha256 = hx.file_sha256
+_file_sha256 = hx.file_sha256
 
 
 def _parse_sha256_sidecar(path: Path) -> tuple[str, str | None]:
@@ -472,37 +468,20 @@ def verify_target(
                                 and hx._int(sh_e[1]) and sh_e[1] > 0 and sh_e[1] % 32 == 0
                                 and cname_e in valid_codes):
                             R_e, d_e = int(sh_e[0]), int(sh_e[1])
-                            nf_e, r_e = hx.pieces(d_e)
-                            if r_e:
+                            if hx.pieces(d_e)[1]:
                                 cc_e, _, kS_e, V_e, _ = hx.entry_code_params(rec_e, snapshot=eff_snap, version=hdr_ver)
-                                if cc_e.pm.is_split:
-                                    n_st = r_e // V_e
-                                    W_c, W_f = hx.split_ring_words(n_st, cc_e.pm.kS_c, cc_e.pm.f_bits)
-                                    W_full = hx.words_per_stream(V_e, kS_e)
-                                    rw_e = nf_e * W_full + W_c + W_f
-                                    if nbytes == 4 * R_e * rw_e:
-                                        arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
-                                        cpad = 32 * W_c - n_st * cc_e.pm.kS_c
-                                        if cpad and int(np.count_nonzero(arr_u4[:, nf_e * W_full + W_c - 1] & np.uint32((1 << cpad) - 1))):
+                                rw_e = hx.row_words(d_e, V_e, kS_e)
+                                if nbytes == 4 * R_e * rw_e:
+                                    arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
+                                    cbad, fbad = hx.check_packedrow_pad_bits(arr_u4, d_e, cc_e, V=V_e, kS=kS_e)
+                                    del arr_u4
+                                    if cc_e.pm.is_split:
+                                        if cbad:
                                             t_errors.append(f"tensor {name!r}: non-zero coarse pad bits in packedrow tail piece")
-                                        if cc_e.pm.f_bits == 3 and (n_st % 8 == 4):
-                                            if int(np.count_nonzero((arr_u4[:, -2] | arr_u4[:, -1]) & np.uint32(0xC0C0C0C0))):
-                                                t_errors.append(f"tensor {name!r}: non-zero fine pad bits in packedrow tail piece")
-                                        elif cc_e.pm.f_bits == 1 and (n_st % 8) != 0:
-                                            rem_f = n_st % 8
-                                            fpad_byte = (~((1 << rem_f) - 1)) & 0xFF
-                                            fpad_mask = np.uint32(fpad_byte * 0x01010101)
-                                            if int(np.count_nonzero(arr_u4[:, -1] & fpad_mask)):
-                                                t_errors.append(f"tensor {name!r}: non-zero fine pad bits in packedrow tail piece")
-                                        del arr_u4
-                                else:
-                                    rw_e = hx.row_words(d_e, V_e, kS_e)
-                                    if nbytes == 4 * R_e * rw_e:
-                                        arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
-                                        pad = -(r_e // V_e * kS_e) % 32
-                                        if pad and int(np.count_nonzero(arr_u4[:, -1] & np.uint32((1 << pad) - 1))):
-                                            t_errors.append(f"tensor {name!r}: non-zero pad bits in packedrow tail piece")
-                                        del arr_u4
+                                        if fbad:
+                                            t_errors.append(f"tensor {name!r}: non-zero fine pad bits in packedrow tail piece")
+                                    elif cbad:
+                                        t_errors.append(f"tensor {name!r}: non-zero pad bits in packedrow tail piece")
         checked = False
         if thash is not None and want_tsha is not None:
             checked = True

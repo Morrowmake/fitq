@@ -22,6 +22,8 @@ from pathlib import Path
 
 import torch
 
+from fitq.format.header import _file_sha256, file_sha256
+
 
 class InputError(RuntimeError):
     pass
@@ -40,14 +42,6 @@ def pathfree(x):
     if isinstance(x, list):
         return [pathfree(v) for v in x]
     return x
-
-
-def file_sha256(p: Path) -> str:
-    h = hashlib.sha256()
-    with open(p, "rb") as f:
-        for b in iter(lambda: f.read(1 << 24), b""):
-            h.update(b)
-    return h.hexdigest()
 
 
 def _verify_sampletext_dir(d: Path, model_dir: str, *, role: str = "text") -> dict:
@@ -642,6 +636,11 @@ class HoutSource:
         """What the file records about the statistics: the manifest's data identity (no location, no job times)."""
         man = None if self.manifest is None else {k: v for k, v in pathfree(self.manifest).items()
                                                   if k not in ("jobs", "seconds")}
+        if isinstance(man, dict) and isinstance(man.get("blocks"), list):
+            man["blocks"] = [
+                {bk: bv for bk, bv in b.items() if bk not in ("jobs", "seconds")} if isinstance(b, dict) else b
+                for b in man["blocks"]
+            ]
         return {"legacy": self.legacy, "manifest": man, "files_read": dict(self.read)}
 
     def close(self) -> None:

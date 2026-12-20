@@ -23,7 +23,6 @@ from fitq.text.ingest import (
     _allocate_counts,
     _encode_tokens,
     _fingerprint_sources,
-    _has_reasoning_trace,
     _load_plan_structured_documents,
     _load_tokenizer,
     _message_char_len,
@@ -274,6 +273,7 @@ def _load_eval_tokens(
                 if raw_km is None:
                     raw_km, _ = _load_or_infer_kl_mask(
                         None, trimmed, model_dir=model_dir, tokenizer=tokenizer, raw_burn_in=raw_burn_in,
+                        trust_remote_code=trust_remote_code,
                     )
                 if raw_km is not None:
                     pred_m = (raw_km[:, 1:].to(torch.bool) & full_mask).clone()
@@ -847,8 +847,6 @@ def compute_token_diagnostics(
 
     Uses already-computed per-token ``kl``, ``top1``, and ``top1_prob`` arrays with zero extra forward passes.
     """
-    import numpy as np
-
     mask = np.asarray(score_mask_np, dtype=np.bool_).reshape(-1)
     n_tot = int(mask.sum())
     if n_tot <= 0:

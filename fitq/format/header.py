@@ -25,6 +25,7 @@ from fitq.format.tables import (
     PACKED_ROW_KINDS,
     TABLE_KINDS,
     TableRowsTensor,
+    check_packedrow_pad_bits,
     packed_row_kind,
     packed_row_qvalues,
     pieces,
@@ -159,9 +160,21 @@ def resolve_weights_path(path) -> Path:
     return manifest
 
 
+def file_sha256(path: Path | str, *, chunk_bytes: int = 1 << 24) -> str:
+    """Return lowercase hex SHA-256 of ``path`` via bounded streaming reads."""
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(chunk_bytes), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_file_sha256 = file_sha256
+
+
 def _file_entry(p: Path) -> dict:
-    b = p.read_bytes()
-    return {"bytes": len(b), "sha256": hashlib.sha256(b).hexdigest()}
+    path = Path(p)
+    return {"bytes": int(path.stat().st_size), "sha256": file_sha256(path)}
 
 
 def _has_auto_map(model_dir: Path) -> bool:
@@ -596,7 +609,10 @@ def rows_to_states(words: np.ndarray, L: int, kS: int, V: int, R: int, d: int) -
     """packedrow: u32 words [R * row_words(d, V, kS)] -> states int64 [R, d / V]."""
     nf, r = pieces(d)
     ns, W = 256 // V, words_per_stream(V, kS)
-    w = torch.from_numpy(np.asarray(words, np.uint32).astype(np.int64)).reshape(R, row_words(d, V, kS))
+    arr = np.asarray(words, np.uint32).reshape(R, row_words(d, V, kS))
+    if r:
+        check_packedrow_pad_bits(arr, d, V=V, kS=kS, is_split=False, what="packedrow")
+    w = torch.from_numpy(arr.astype(np.int64))
     out = []
     if nf:
         out.append(rings_to_states(w[:, :nf * W].reshape(R * nf, W), L, kS).reshape(R, nf * ns))
@@ -871,6 +887,8 @@ def split_rows_to_states(words: np.ndarray, cc, R: int, d: int, name: str) -> to
     nf, r = pieces(d)
     ns, W = 256 // cc.V, words_per_stream(cc.V, cc.kS)
     w = np.asarray(words, np.uint32).reshape(R, row_words(d, cc.V, cc.kS))
+    if r:
+        check_packedrow_pad_bits(w, d, cc, what=name)
     out = []
     if nf:
         out.append(

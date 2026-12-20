@@ -20,8 +20,6 @@ Resumable when the input signature matches an existing packed directory.
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
-import gzip
 import hashlib
 import json
 import math
@@ -62,10 +60,13 @@ from fitq.text.schema import (
     DEFAULT_V4_EVAL_DOMAIN_WEIGHTS,
     DEFAULT_V5_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_V5_EVAL_DOMAIN_WEIGHTS,
-    structured_doc_hash,
     allocate_counts as _schema_allocate_counts,
     default_calib_domain_weights_for,
     extract_record_tags,
+    load_hf_tokenizer,
+    open_text_maybe_gz as _open_text_auto,
+    reasoning_tag_pairs,
+    structured_doc_hash,
     validate_or_resolve_calib_domain_weights,
 )
 
@@ -75,7 +76,6 @@ from fitq.text.stream import (
     extract_thinking_controls as _extract_thinking_controls,
     iter_jsonl_structured as _stream_iter_jsonl_structured,
     iter_plan_structured_documents as _stream_iter_plan_structured_documents,
-    open_text_auto as _open_text_auto,
 )
 
 INGEST_FORMAT = "fitq-calib-ingest/1"
@@ -276,8 +276,6 @@ def _render_chat_messages(
     preserve_thinking: bool | None = None,
 ) -> str:
     """Format normalized chat messages using the model's chat template when available."""
-    from fitq.text.schema import reasoning_tag_pairs
-
     if not msgs:
         return ""
     norm = _merge_leading_system_messages(msgs)
@@ -751,24 +749,13 @@ def _allocate_counts(avail: dict[str, int], target: int, weights: dict[str, floa
 
 
 def _load_tokenizer(model_dir: Path, *, trust_remote_code: bool = False) -> Any:
-    try:
-        from transformers import AutoTokenizer
-    except ImportError as e:
-        raise IngestError(f"transformers is required to tokenize plain calibration text: {e}") from e
-    trc = bool(trust_remote_code) or os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
-    compat_dir = Path(model_dir) / "tokenizer-compat"
-    try:
-        return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc, local_files_only=True)
-    except Exception as first_err:
-        if compat_dir.is_dir():
-            try:
-                return AutoTokenizer.from_pretrained(str(compat_dir), trust_remote_code=False, local_files_only=True)
-            except Exception:
-                pass
-        try:
-            return AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=trc)
-        except Exception:
-            raise first_err
+    return load_hf_tokenizer(
+        model_dir,
+        trust_remote_code=trust_remote_code,
+        local_only=False,
+        error_cls=IngestError,
+        import_error_msg="transformers is required to tokenize plain calibration text",
+    )
 
 
 def _norm_dedup_text(text: str) -> str:

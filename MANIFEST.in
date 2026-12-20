@@ -5,6 +5,7 @@ include CITATION.cff
 include CHANGELOG.md
 include FORMAT.md
 include check_spec_20.py
+include fitq/convert/enc/fitq2_common.cuh
 graft reader2
 graft vectors_v2
 global-exclude __pycache__ *.py[cod]

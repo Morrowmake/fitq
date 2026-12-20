@@ -6,13 +6,18 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 from pathlib import Path
 from typing import Any
 import warnings
 import weakref
 
 import torch
+
+from fitq.text.schema import (
+    DEFAULT_REASONING_TAG_PAIRS as _THINK_TAG_PAIRS,
+    load_hf_tokenizer,
+    reasoning_tag_pairs,
+)
 
 MIN_WINDOW_MASK_TOKENS = 64
 MIN_DOC_MASK_TOKENS = 32
@@ -117,13 +122,6 @@ def build_raw_token_kl_mask(n_tokens: int, *, raw_burn_in: int = DEFAULT_RAW_BUR
     return [False] * burn + [True] * (n - burn)
 
 
-_THINK_TAG_PAIRS: tuple[tuple[str, str], ...] = (
-    ("<think>", "</think>"),
-    ("<thought>", "</thought>"),
-    ("<|begin_of_thought|>", "<|end_of_thought|>"),
-    ("<|thought_start|>", "<|thought_end|>"),
-    ("<|think|>", "<|/think|>"),
-)
 _THINK_PAIR_CACHE: weakref.WeakKeyDictionary[
     Any, dict[tuple[tuple[str, str], ...], list[tuple[tuple[int, ...], tuple[int, ...]]]]
 ] = weakref.WeakKeyDictionary()
@@ -334,19 +332,7 @@ def _turn_ended_cleanly_after(
 
 
 def _compiled_think_tag_pairs(tok: Any, st: Any = None) -> list[tuple[tuple[int, ...], tuple[int, ...]]]:
-    extra_pairs: list[tuple[str, str]] = []
-    chat = getattr(st, "chat", None) if st is not None else None
-    if isinstance(chat, dict):
-        ts = chat.get("think_start")
-        te = chat.get("think_end")
-        if isinstance(ts, str) and ts.strip() and isinstance(te, str) and te.strip():
-            extra_pairs.append((ts, te))
-        for extra in chat.get("extra_think_tags") or ():
-            if isinstance(extra, (list, tuple)) and len(extra) == 2:
-                s, e = extra
-                if isinstance(s, str) and s.strip() and isinstance(e, str) and e.strip():
-                    extra_pairs.append((s, e))
-    pair_key = tuple(dict.fromkeys((*extra_pairs, *_THINK_TAG_PAIRS)))
+    pair_key = reasoning_tag_pairs(st)
     tok_cache: dict[tuple[tuple[str, str], ...], list[tuple[tuple[int, ...], tuple[int, ...]]]] | None = None
     try:
         tok_cache = _THINK_PAIR_CACHE.get(tok)
@@ -780,7 +766,7 @@ def summarize_kl_mask(
     }
 
 
-def try_load_model_tokenizer(model_dir: Path | str | None) -> Any:
+def try_load_model_tokenizer(model_dir: Path | str | None, *, trust_remote_code: bool = False) -> Any:
     """Load local HF tokenizer from ``model_dir`` when tokenizer files exist; else return ``None`` cleanly."""
     if model_dir is None:
         return None
@@ -788,15 +774,7 @@ def try_load_model_tokenizer(model_dir: Path | str | None) -> Any:
     if not mp.is_dir() or not any((mp / f).is_file() for f in _TOK_PROBE_FILES):
         return None
     try:
-        from transformers import AutoTokenizer
-        trc = os.environ.get("FITQ_TRUST_REMOTE_CODE", "").strip().lower() in ("1", "true", "yes")
-        try:
-            return AutoTokenizer.from_pretrained(str(mp), trust_remote_code=trc, local_files_only=True)
-        except Exception:
-            compat = mp / "tokenizer-compat"
-            if compat.is_dir():
-                return AutoTokenizer.from_pretrained(str(compat), trust_remote_code=False, local_files_only=True)
-            return None
+        return load_hf_tokenizer(mp, trust_remote_code=trust_remote_code, local_only=True)
     except Exception:
         return None
 
@@ -808,6 +786,7 @@ def load_or_infer_kl_mask(
     model_dir: Path | str | None = None,
     tokenizer: Any = None,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+    trust_remote_code: bool = False,
 ) -> tuple[torch.Tensor | None, str]:
     """Load ``kl_mask.pt`` alongside ``tokens.pt`` when present (verifying manifest SHA-256), else infer."""
     if text_dir is not None:
@@ -846,7 +825,7 @@ def load_or_infer_kl_mask(
                         f"kl_mask.pt SHA-256 mismatch at {mp}: expected {expected_sha[:12]}..., got {actual_sha[:12]}..."
                     )
             return raw[: int(ids.shape[0]), : int(ids.shape[1])].to(torch.bool).contiguous(), "file"
-    tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir)
+    tok = tokenizer if tokenizer is not None else try_load_model_tokenizer(model_dir, trust_remote_code=trust_remote_code)
     if tok is not None:
         inferred = infer_kl_mask_from_tokens(ids, tok, raw_burn_in=raw_burn_in)
         if inferred is not None:

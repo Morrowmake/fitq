@@ -38,30 +38,26 @@
 #error "FITQ ROCm/HIP encoders require Wave32 (RDNA gfx10xx/gfx11xx/gfx12xx); CDNA Wave64 (warpSize == 64) is not supported."
 #endif
 
-namespace {
-
-#define V8_QINF __int_as_float(0x7F800000)
 #ifdef __HIP_PLATFORM_AMD__
 #define WARP_MASK 0xFFFFFFFFull
-#define V8_FULL 0xFFFFFFFFull
-#define V8_GRID_CONST
-#define V8_SYNCWARP() asm volatile("" ::: "memory")
 #else
 #define WARP_MASK 0xFFFFFFFFu
-#define V8_FULL 0xFFFFFFFFu
-#define V8_GRID_CONST __grid_constant__
-#define V8_SYNCWARP() __syncwarp()
 #endif
 
-constexpr int V8_MAX_K = 2048;
-constexpr int V8_MAX_CAND = 4096;
-constexpr int V8_MAX_NSTEPS = 64;
-constexpr int V8_NBIN_SEL = 512;
-constexpr float V8_X_LIMIT = 1e15f;
+#include "fitq2_common.cuh"
 
-// Frozen FITQ shared hash constants (K_FITQ10).
-__device__ __constant__ uint32_t D_K0[4] = {0xA4B0A0D3u, 0x56A38BFBu, 0x67BC822Du, 0xED744423u};
-__device__ __constant__ uint32_t D_K1[4] = {0xCA260199u, 0xE0A3BAE7u, 0x30541CA5u, 0x6764AA37u};
+namespace {
+
+#define V8_QINF FITQ2_INF
+#define V8_FULL WARP_MASK
+#define V8_GRID_CONST FITQ2_GRID_CONST
+#define V8_SYNCWARP() FITQ2_SYNCWARP()
+
+constexpr int V8_MAX_K = FITQ2_MAX_K;
+constexpr int V8_MAX_CAND = FITQ2_MAX_CAND;
+constexpr int V8_MAX_NSTEPS = FITQ2_MAX_NSTEPS;
+constexpr int V8_NBIN_SEL = FITQ2_NBIN_SEL;
+constexpr float V8_X_LIMIT = FITQ2_X_LIMIT;
 
 // Marginal counts for Q2 (0..30, sum = 256).
 __device__ __constant__ uint8_t D_CN_Q2[32] = {
@@ -69,285 +65,31 @@ __device__ __constant__ uint8_t D_CN_Q2[32] = {
     15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0
 };
 
-enum CoarseMode : int {
-    MODE_Q2       = 1,
-    MODE_Q3       = 2,
-    MODE_Q4       = 3,
-    MODE_U4_V8    = 16,
-    MODE_V16_TERN = 17,
-    MODE_V16_LIN  = 19,
-};
-
-struct Fitq2Cfg {
-    int mode;
-    int V;
-    int L;
-    int kS_c;
-    int f_bits;
-    int sc;
-    int delta;
-    int max_c;
-    float centre;
-    float unit;
-};
-
-__device__ __forceinline__ uint32_t coarse_eval_q(uint32_t x, int ph, int mode, int q) {
-    if (mode == MODE_Q2) {
-        const uint32_t k = (q == 0) ? D_K0[ph] : D_K1[ph];
-        const uint32_t A = x * k;
-        return A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-    } else if (mode == MODE_Q3) {
-        const uint32_t A = x * D_K0[ph];
-        const uint32_t B = x * D_K1[ph];
-        return (A - 15u * ((A >> 4) & 0x0F0F0F0Fu)) + (B & 0x0F0F0F0Fu);
-    } else if (mode == MODE_Q4) {
-        const uint32_t A = x * D_K0[ph];
-        const uint32_t B = x * D_K1[ph];
-        const uint32_t qA = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-        const uint32_t qB = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
-        return qA + qB;
-    } else if (mode == MODE_U4_V8) {
-        const uint32_t A = x * D_K0[ph];
-        return (q == 0) ? (A & 0x0F0F0F0Fu) : ((A >> 4) & 0x0F0F0F0Fu);
-    } else if (mode == MODE_V16_TERN) {
-        const uint32_t A = x * D_K0[ph];
-        const uint32_t S = A - ((A >> 1) & 0x55555555u);
-        return (S >> (2 * q)) & 0x03030303u;
-    } else {
-        const uint32_t A = x * D_K0[ph];
-        return (A >> (2 * q)) & 0x03030303u;
-    }
-}
-
 // ============================================================================
-// Low-level PTX & portable Wave32 HIP helpers
+// Low-level PTX & portable Wave32 HIP helpers (forwarded to fitq2_common.cuh)
 // ============================================================================
 
 extern __shared__ __align__(16) unsigned char g_v8_smem[];
 
-#ifdef __HIP_PLATFORM_AMD__
-__device__ __forceinline__ int v8_hip_reduce_add_sync(unsigned long long mask, int val) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) val += __shfl_xor_sync(mask, val, off);
-    return val;
-}
-__device__ __forceinline__ uint32_t v8_hip_reduce_min_sync(unsigned long long mask, uint32_t val) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const uint32_t o = __shfl_xor_sync(mask, val, off);
-        if (o < val) val = o;
-    }
-    return val;
-}
-__device__ __forceinline__ uint32_t v8_hip_reduce_max_sync(unsigned long long mask, uint32_t val) {
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const uint32_t o = __shfl_xor_sync(mask, val, off);
-        if (o > val) val = o;
-    }
-    return val;
-}
-#define __reduce_add_sync(m, v) v8_hip_reduce_add_sync((m), (v))
-#define __reduce_min_sync(m, v) v8_hip_reduce_min_sync((m), (v))
-#define __reduce_max_sync(m, v) v8_hip_reduce_max_sync((m), (v))
-#endif
-
-__device__ __forceinline__ uint32_t v8_lanemask_lt() {
-#ifdef __HIP_PLATFORM_AMD__
-    return (1u << (threadIdx.x & 31u)) - 1u;
-#else
-    uint32_t r;
-    asm("mov.u32 %0, %%lanemask_lt;" : "=r"(r));
-    return r;
-#endif
-}
-
-__device__ __forceinline__ uint32_t v8_smem_off(const void* p) {
-#ifdef __HIP_PLATFORM_AMD__
-    return static_cast<uint32_t>(reinterpret_cast<const unsigned char*>(p) - g_v8_smem);
-#else
-    return static_cast<uint32_t>(__cvta_generic_to_shared(p));
-#endif
-}
-
-__device__ __forceinline__ uint4 v8_ld_smem_u4(uint32_t off) {
-#ifdef __HIP_PLATFORM_AMD__
-    return *reinterpret_cast<const uint4*>(g_v8_smem + off);
-#else
-    uint4 v;
-    asm volatile("ld.shared.v4.u32 {%0, %1, %2, %3}, [%4];"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                 : "r"(off));
-    return v;
-#endif
-}
-
-__device__ __forceinline__ uint2 v8_ld_smem_u2(uint32_t off) {
-#ifdef __HIP_PLATFORM_AMD__
-    return *reinterpret_cast<const uint2*>(g_v8_smem + off);
-#else
-    uint2 v;
-    asm volatile("ld.shared.v2.u32 {%0, %1}, [%2];"
-                 : "=r"(v.x), "=r"(v.y)
-                 : "r"(off));
-    return v;
-#endif
-}
-
-__device__ __forceinline__ void v8_st_smem_u32(uint32_t off, uint32_t val) {
-#ifdef __HIP_PLATFORM_AMD__
-    *reinterpret_cast<uint32_t*>(g_v8_smem + off) = val;
-#else
-    asm volatile("st.shared.u32 [%0], %1;" : : "r"(off), "r"(val) : "memory");
-#endif
-}
-
-__device__ __forceinline__ uint32_t v8_bfind_u32(uint32_t x) {
-#ifdef __HIP_PLATFORM_AMD__
-    return (x == 0u) ? 0xFFFFFFFFu : (uint32_t)(31 - __clz(x));
-#else
-    uint32_t r;
-    asm("bfind.u32 %0, %1;" : "=r"(r) : "r"(x));
-    return r;
-#endif
-}
-
-__device__ __forceinline__ bool v8_elect_one() {
-    return (threadIdx.x & 31) == 0;
-}
-
-__device__ __forceinline__ void v8_smem_red_or_u32(void* p, uint32_t v) {
-#ifdef __HIP_PLATFORM_AMD__
-    (void)atomicOr(reinterpret_cast<uint32_t*>(p), v);
-#else
-    const uint32_t off = v8_smem_off(p);
-    asm volatile("red.shared.or.b32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
-#endif
-}
-
-__device__ __forceinline__ void v8_smem_red_add_s32(int* p, int v) {
-#ifdef __HIP_PLATFORM_AMD__
-    (void)atomicAdd(p, v);
-#else
-    const uint32_t off = v8_smem_off(p);
-    asm volatile("red.shared.add.s32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
-#endif
-}
-
-__device__ __forceinline__ int v8_smem_atomic_add_s32(int* p, int v) {
-#ifdef __HIP_PLATFORM_AMD__
-    return atomicAdd(p, v);
-#else
-    const uint32_t off = v8_smem_off(p);
-    int old;
-    asm volatile("atom.shared.add.s32 %0, [%1], %2;" : "=r"(old) : "r"(off), "r"(v) : "memory");
-    return old;
-#endif
-}
-
-__device__ __forceinline__ uint32_t v8_smem_atomic_cas_u32(uint32_t* p, uint32_t cmp, uint32_t val) {
-#ifdef __HIP_PLATFORM_AMD__
-    return atomicCAS(p, cmp, val);
-#else
-    const uint32_t off = v8_smem_off(p);
-    uint32_t old;
-    asm volatile("atom.shared.cas.b32 %0, [%1], %2, %3;"
-                 : "=r"(old) : "r"(off), "r"(cmp), "r"(val) : "memory");
-    return old;
-#endif
-}
-
-__device__ __forceinline__ void v8_smem_red_min_u32(uint32_t* p, uint32_t v) {
-#ifdef __HIP_PLATFORM_AMD__
-    (void)atomicMin(p, v);
-#else
-    const uint32_t off = v8_smem_off(p);
-    asm volatile("red.shared.min.u32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
-#endif
-}
-
-__device__ __forceinline__ void v8_smem_red_max_u32(uint32_t* p, uint32_t v) {
-#ifdef __HIP_PLATFORM_AMD__
-    (void)atomicMax(p, v);
-#else
-    const uint32_t off = v8_smem_off(p);
-    asm volatile("red.shared.max.u32 [%0], %1;" : : "r"(off), "r"(v) : "memory");
-#endif
-}
-
-__device__ __forceinline__ int v8_dp4a_s8(uint32_t a, uint32_t b, int c) {
-#ifdef __HIP_PLATFORM_AMD__
-    const int a0 = (int)(int8_t)(a & 0xFFu);
-    const int a1 = (int)(int8_t)((a >> 8) & 0xFFu);
-    const int a2 = (int)(int8_t)((a >> 16) & 0xFFu);
-    const int a3 = (int)(int8_t)((a >> 24) & 0xFFu);
-    const int b0 = (int)(int8_t)(b & 0xFFu);
-    const int b1 = (int)(int8_t)((b >> 8) & 0xFFu);
-    const int b2 = (int)(int8_t)((b >> 16) & 0xFFu);
-    const int b3 = (int)(int8_t)((b >> 24) & 0xFFu);
-    return c + a0 * b0 + a1 * b1 + a2 * b2 + a3 * b3;
-#else
-    int r;
-    asm("dp4a.s32.s32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
-    return r;
-#endif
-}
-
-__device__ __forceinline__ int v8_hist_shift_512(uint32_t span) {
-    const int b = 32 - __clz(span);
-    return (b > 9) ? (b - 9) : 0;
-}
-
-template <typename T>
-__device__ __forceinline__ void v8_warp_bitonic_step(T& val, int lane, int j2, bool ascending) {
-    const T other = __shfl_xor_sync(V8_FULL, val, j2);
-    const bool take_min = (((lane & j2) == 0) == ascending);
-    val = take_min ? min(val, other) : max(val, other);
-}
-
-template <typename T>
-__device__ __forceinline__ void v8_warp_bitonic_sort32(T& val, int lane, bool final_asc = true) {
-    #pragma unroll
-    for (int k2 = 2; k2 <= 32; k2 <<= 1) {
-        const bool asc = (k2 == 32) ? final_asc : ((lane & k2) == 0);
-        #pragma unroll
-        for (int j2 = k2 >> 1; j2 > 0; j2 >>= 1) {
-            v8_warp_bitonic_step(val, lane, j2, asc);
-        }
-    }
-}
-
-template <typename T>
-__device__ __forceinline__ void v8_warp_bitonic_merge64(T& ka, T& kb, int lane, bool asc) {
-    const T lo = min(ka, kb);
-    const T hi = max(ka, kb);
-    ka = asc ? lo : hi;
-    kb = asc ? hi : lo;
-    #pragma unroll
-    for (int j2 = 16; j2 > 0; j2 >>= 1) {
-        v8_warp_bitonic_step(ka, lane, j2, asc);
-        v8_warp_bitonic_step(kb, lane, j2, asc);
-    }
-}
-
-template <typename T>
-__device__ __forceinline__ void v8_warp_bitonic_sort64(T& ka, T& kb, int lane, bool asc = true) {
-    #pragma unroll
-    for (int k2 = 2; k2 <= 16; k2 <<= 1) {
-        const bool a_dir = ((lane & k2) == 0);
-        #pragma unroll
-        for (int j2 = k2 >> 1; j2 > 0; j2 >>= 1) {
-            v8_warp_bitonic_step(ka, lane, j2, a_dir);
-            v8_warp_bitonic_step(kb, lane, j2, a_dir);
-        }
-    }
-    #pragma unroll
-    for (int j2 = 16; j2 > 0; j2 >>= 1) {
-        v8_warp_bitonic_step(ka, lane, j2, true);
-        v8_warp_bitonic_step(kb, lane, j2, false);
-    }
-    v8_warp_bitonic_merge64(ka, kb, lane, asc);
-}
+__device__ __forceinline__ uint32_t v8_lanemask_lt() { return fitq2_lanemask_lt(); }
+__device__ __forceinline__ uint32_t v8_smem_off(const void* p) { return fitq2_smem_off(p, g_v8_smem); }
+__device__ __forceinline__ uint4 v8_ld_smem_u4(uint32_t off) { return fitq2_ld_smem_u4(off, g_v8_smem); }
+__device__ __forceinline__ uint2 v8_ld_smem_u2(uint32_t off) { return fitq2_ld_smem_u2(off, g_v8_smem); }
+__device__ __forceinline__ void v8_st_smem_u32(uint32_t off, uint32_t val) { fitq2_st_smem_u32(off, val, g_v8_smem); }
+__device__ __forceinline__ uint32_t v8_bfind_u32(uint32_t x) { return fitq2_bfind_u32(x); }
+__device__ __forceinline__ bool v8_elect_one() { return fitq2_elect_one(); }
+__device__ __forceinline__ void v8_smem_red_or_u32(void* p, uint32_t v) { fitq2_smem_red_or_u32(p, v); }
+__device__ __forceinline__ void v8_smem_red_add_s32(int* p, int v) { fitq2_smem_red_add_s32(p, v); }
+__device__ __forceinline__ int v8_smem_atomic_add_s32(int* p, int v) { return fitq2_smem_atomic_add_s32(p, v); }
+__device__ __forceinline__ uint32_t v8_smem_atomic_cas_u32(uint32_t* p, uint32_t cmp, uint32_t val) { return fitq2_smem_atomic_cas_u32(p, cmp, val); }
+__device__ __forceinline__ void v8_smem_red_min_u32(uint32_t* p, uint32_t v) { fitq2_smem_red_min_u32(p, v); }
+__device__ __forceinline__ void v8_smem_red_max_u32(uint32_t* p, uint32_t v) { fitq2_smem_red_max_u32(p, v); }
+__device__ __forceinline__ int v8_dp4a_s8(uint32_t a, uint32_t b, int c) { return fitq2_dp4a_s8(a, b, c); }
+__device__ __forceinline__ int v8_hist_shift_512(uint32_t span) { return fitq2_hist_shift_512(span); }
+template <typename T> __device__ __forceinline__ void v8_warp_bitonic_step(T& val, int lane, int j2, bool ascending) { fitq2_warp_bitonic_step(val, lane, j2, ascending); }
+template <typename T> __device__ __forceinline__ void v8_warp_bitonic_sort32(T& val, int lane, bool final_asc = true) { fitq2_warp_bitonic_sort32(val, lane, final_asc); }
+template <typename T> __device__ __forceinline__ void v8_warp_bitonic_merge64(T& ka, T& kb, int lane, bool asc) { fitq2_warp_bitonic_merge64(ka, kb, lane, asc); }
+template <typename T> __device__ __forceinline__ void v8_warp_bitonic_sort64(T& ka, T& kb, int lane, bool asc = true) { fitq2_warp_bitonic_sort64(ka, kb, lane, asc); }
 
 // 4-warp (NT=128) 256-element block bitonic sort on uint32_t[256] (4 __syncthreads, 2x faster than u64!).
 // On entry: ka = key[wid*64 + lane], kb = key[wid*64 + 32 + lane].
@@ -526,8 +268,6 @@ __device__ __forceinline__ int v8_dp4a_neg_thr(
 // ============================================================================
 // Fast V=8 Kernel Shared Memory Layout & State (NT = 128, 7-8 CTAs/SM!)
 // ============================================================================
-
-extern __shared__ __align__(16) unsigned char g_v8_smem[];
 
 template <int MODE>
 struct V8Traits;
@@ -2494,26 +2234,7 @@ __device__ __forceinline__ void v8_parallel_scan_hist512_4w(int need, bool save_
 
 __device__ __forceinline__ void v8_scan_hist256_w0(
     const int* __restrict__ h, int need, int lane, int& out_eb, int& out_prev, int& out_meb) {
-    int acc = 0, ebl = 255, prev = 0, meb = 0;
-    for (int b0 = 0; b0 < 256; b0 += 32) {
-        const int hv = h[b0 + lane];
-        int inc = hv;
-        #pragma unroll
-        for (int off = 1; off < 32; off <<= 1) {
-            const int y = __shfl_up_sync(V8_FULL, inc, off);
-            if (lane >= off) inc += y;
-        }
-        const unsigned hb = __ballot_sync(V8_FULL, acc + inc >= need);
-        if (hb) {
-            const int lhit = __ffs(hb) - 1;
-            ebl = b0 + lhit;
-            prev = acc + __shfl_sync(V8_FULL, inc - hv, lhit);
-            meb = __shfl_sync(V8_FULL, hv, lhit);
-            break;
-        }
-        acc += __shfl_sync(V8_FULL, inc, 31);
-    }
-    out_eb = ebl; out_prev = prev; out_meb = meb;
+    fitq2_scan_hist_w0<256>(h, need, lane, out_eb, out_prev, out_meb);
 }
 
 // ============================================================================
@@ -3630,39 +3351,20 @@ __global__ void fitq2_v8_merge_starts_kernel(
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
 
-    int b_stat = stat_all[b * n_starts];
-    float b_mse = (b_stat == 0) ? mse_all[b * n_starts] : V8_QINF;
-    int b_s = (b_stat == 0) ? 0 : -1;
-
-    for (int s = 1; s < n_starts; ++s) {
-        const int w = b * n_starts + s;
-        const int st = stat_all[w];
-        if (st == -999999) {
-            b_stat = -999999;
-            b_s = -1;
-            break;
-        }
-        if (st == 0) {
-            const float mse = mse_all[w];
-            if (b_s < 0 || mse < b_mse) {
-                b_mse = mse;
-                b_stat = 0;
-                b_s = s;
-            }
-        }
-    }
+    int b_stat = 0;
+    int b_s = -1;
+    fitq2_select_best_start(mse_all, stat_all, b * n_starts, n_starts, b_stat, b_s);
 
     best_stat[b] = b_stat;
+    const size_t dst_off = (size_t)b * nsteps;
     if (b_stat == 0 && b_s >= 0) {
         const size_t src_off = (size_t)(b * n_starts + b_s) * nsteps;
-        const size_t dst_off = (size_t)b * nsteps;
         for (int t = 0; t < nsteps; ++t) {
             const uint64_t c = (uint64_t)st_all[src_off + t];
             const uint64_t f = (has_fine && fi_all) ? (uint64_t)fi_all[src_off + t] : 0ull;
             best_states[dst_off + t] = (int64_t)(c | (f << 32));
         }
     } else {
-        const size_t dst_off = (size_t)b * nsteps;
         for (int t = 0; t < nsteps; ++t) {
             best_states[dst_off + t] = 0;
         }
@@ -3673,468 +3375,7 @@ __global__ void fitq2_v8_merge_starts_kernel(
 // On-Stream Exact Fallback Kernel (100% faithful to fitq2_viterbi.cu, 0 host sync)
 // ============================================================================
 
-constexpr int FB_NT = 256;
-
-__device__ __forceinline__ void fb_bitonic_sort_u64(uint64_t* keys, int m) {
-    int P2 = 1;
-    while (P2 < m) P2 <<= 1;
-    for (int i = m + threadIdx.x; i < P2; i += FB_NT) keys[i] = ~0ull;
-    __syncthreads();
-    for (int k2 = 2; k2 <= P2; k2 <<= 1) {
-        for (int j2 = k2 >> 1; j2 > 0; j2 >>= 1) {
-            for (int i = threadIdx.x; i < P2; i += FB_NT) {
-                const int ix = i ^ j2;
-                if (ix > i) {
-                    const uint64_t a = keys[i], b = keys[ix];
-                    if ((a > b) == ((i & k2) == 0)) {
-                        keys[i] = b;
-                        keys[ix] = a;
-                    }
-                }
-            }
-            __syncthreads();
-        }
-    }
-}
-
-__device__ __noinline__ void fb_viterbi_pass(
-    const float* __restrict__ xb,
-    bool has_start, uint32_t start_gv,
-    bool has_end, uint32_t end_gv,
-    int nsteps, int K, int roll_steps,
-    const Fitq2Cfg& cfg,
-    uint32_t* __restrict__ g_cost,
-    uint32_t* __restrict__ g_tag,
-    uint32_t* __restrict__ gl,
-    uint16_t* __restrict__ gp,
-#ifdef __HIP_PLATFORM_AMD__
-    uint64_t* __restrict__ fb_cand64,
-#endif
-    uint32_t* __restrict__ st_dst,
-    uint32_t* __restrict__ fi_dst,
-    uint32_t& overlap_out,
-    float& mse_out,
-    int& status_out,
-    bool unroll_output
-) {
-    const int tid = threadIdx.x;
-    const int tab_stride = (cfg.V == 16) ? 16 : 256;
-    const int n_vals = nsteps * cfg.V;
-
-    extern __shared__ uint64_t fb_smem64[];
-#ifdef __HIP_PLATFORM_AMD__
-    uint64_t* keys      = fb_cand64;                                         // 32 KB (global scratch)
-    uint32_t* cand_u    = reinterpret_cast<uint32_t*>(keys + V8_MAX_CAND);   // 16 KB (global scratch)
-    uint32_t* cand_tag  = cand_u + V8_MAX_CAND;                              // 16 KB (global scratch)
-    uint32_t* bG        = reinterpret_cast<uint32_t*>(fb_smem64);            //  8 KB (LDS)
-#else
-    uint64_t* keys      = fb_smem64;                                         // 32 KB
-    uint32_t* s32       = reinterpret_cast<uint32_t*>(keys + V8_MAX_CAND);
-    uint32_t* cand_u    = s32;                                               // 16 KB
-    uint32_t* cand_tag  = cand_u + V8_MAX_CAND;                              // 16 KB
-    uint32_t* bG        = cand_tag + V8_MAX_CAND;                            //  8 KB
-#endif
-    float*    bM        = reinterpret_cast<float*>(bG + V8_MAX_K);           //  8 KB
-    float*    tab_err   = bM + V8_MAX_K;                                     //  8 KB
-    uint32_t* hist      = reinterpret_cast<uint32_t*>(tab_err + 8 * 256);    //  1 KB
-    uint32_t* s_red     = hist + 256;                                        //  1 KB
-    uint32_t* s_red2    = s_red + FB_NT;                                     //  1 KB
-    uint32_t* s_meta    = s_red2 + FB_NT;                                    // 64 B
-
-    if (tid == 0) s_meta[10] = 0u;
-    __syncthreads();
-    for (int i = tid; i < n_vals; i += FB_NT) {
-        if (!isfinite(xb[i])) atomicOr(&s_meta[10], 1u);
-    }
-    __syncthreads();
-    if (s_meta[10] != 0u) {
-        if (tid == 0) { status_out = -999999; mse_out = INFINITY; }
-        __syncthreads();
-        return;
-    }
-
-    const int LG = cfg.L - cfg.kS_c;
-    const uint32_t maskL = (cfg.L == 32) ? 0xFFFFFFFFu : ((1u << cfg.L) - 1u);
-    const uint32_t maskG = (LG == 32) ? 0xFFFFFFFFu : ((1u << LG) - 1u);
-    const uint32_t g0 = has_start ? (start_gv & maskG) : 0u;
-    const uint32_t ge = has_end ? (end_gv & maskG) : 0u;
-    const int nF = 1 << cfg.f_bits;
-
-    if (tid == 0) {
-        bG[0] = g0;
-        bM[0] = 0.0f;
-        s_meta[0] = 1;
-        status_out = 0;
-    }
-    __syncthreads();
-
-    for (int t = 0; t < nsteps; ++t) {
-        const int tx = (t + roll_steps) % nsteps;
-        const int ph = tx & 3;
-
-        if (tid <= cfg.max_c) {
-            const int base_q = cfg.sc * tid;
-            for (int v = 0; v < cfg.V; ++v) {
-                const float xv = xb[cfg.V * tx + v];
-                float best_e = INFINITY;
-                for (int f = 0; f < nF; ++f) {
-                    const float qv = (float)(base_q + cfg.delta * f);
-                    const float d = xv - (qv - cfg.centre) * cfg.unit;
-                    const float e = d * d;
-                    if (e < best_e) best_e = e;
-                }
-                tab_err[v * tab_stride + tid] = best_e;
-            }
-        }
-        __syncthreads();
-
-        const int Kcur = (int)s_meta[0];
-        int c_bits = 0;
-        uint32_t forced_low = 0u;
-        if (has_end) {
-            const int rem = (nsteps - 1) - t;
-            const int rem_bits = rem * cfg.kS_c;
-            if (rem_bits < LG) {
-                c_bits = LG - rem_bits;
-                if (c_bits > cfg.kS_c) c_bits = cfg.kS_c;
-                forced_low = (ge >> rem_bits) & ((1u << c_bits) - 1u);
-            }
-        }
-        const int ns_bits = cfg.kS_c - c_bits;
-        const int ns = 1 << ns_bits;
-        const int N_trans = Kcur * ns;
-
-        uint32_t local_min = 0xFFFFFFFFu;
-        uint32_t local_max = 0u;
-        for (int i = tid; i < N_trans; i += FB_NT) {
-            const int slot = i >> ns_bits;
-            const uint32_t si = (uint32_t)(i & (ns - 1));
-            const uint32_t sym = (si << c_bits) | forced_low;
-            const uint32_t s = ((bG[slot] << cfg.kS_c) | sym) & maskL;
-            const uint32_t cw0 = coarse_eval_q(s, ph, cfg.mode, 0);
-            float step_e = tab_err[0 * tab_stride + (cw0 & 0xFFu)];
-            step_e = __fadd_rn(step_e, tab_err[1 * tab_stride + ((cw0 >> 8) & 0xFFu)]);
-            step_e = __fadd_rn(step_e, tab_err[2 * tab_stride + ((cw0 >> 16) & 0xFFu)]);
-            step_e = __fadd_rn(step_e, tab_err[3 * tab_stride + ((cw0 >> 24) & 0xFFu)]);
-            if (cfg.V >= 8) {
-                const uint32_t cw1 = coarse_eval_q(s, ph, cfg.mode, 1);
-                step_e = __fadd_rn(step_e, tab_err[4 * tab_stride + (cw1 & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[5 * tab_stride + ((cw1 >> 8) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[6 * tab_stride + ((cw1 >> 16) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[7 * tab_stride + ((cw1 >> 24) & 0xFFu)]);
-            }
-            if (cfg.V == 16) {
-                const uint32_t cw2 = coarse_eval_q(s, ph, cfg.mode, 2);
-                const uint32_t cw3 = coarse_eval_q(s, ph, cfg.mode, 3);
-                step_e = __fadd_rn(step_e, tab_err[8  * tab_stride + (cw2 & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[9  * tab_stride + ((cw2 >> 8) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[10 * tab_stride + ((cw2 >> 16) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[11 * tab_stride + ((cw2 >> 24) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[12 * tab_stride + (cw3 & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[13 * tab_stride + ((cw3 >> 8) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[14 * tab_stride + ((cw3 >> 16) & 0xFFu)]);
-                step_e = __fadd_rn(step_e, tab_err[15 * tab_stride + ((cw3 >> 24) & 0xFFu)]);
-            }
-            const float cost = __fadd_rn(bM[slot], step_e);
-            const uint32_t u = __float_as_uint(cost);
-            g_cost[i] = u;
-            g_tag[i] = ((uint32_t)slot << 12) | sym;
-            if (u < local_min) local_min = u;
-            if (u > local_max) local_max = u;
-        }
-        s_red[tid] = local_min;
-        s_red2[tid] = local_max;
-        __syncthreads();
-        for (int off = FB_NT >> 1; off > 0; off >>= 1) {
-            if (tid < off) {
-                if (s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
-                if (s_red2[tid + off] > s_red2[tid]) s_red2[tid] = s_red2[tid + off];
-            }
-            __syncthreads();
-        }
-
-        const int K_over = (N_trans < V8_MAX_CAND) ? N_trans : V8_MAX_CAND;
-        if (N_trans <= K_over) {
-            for (int i = tid; i < N_trans; i += FB_NT) {
-                cand_u[i] = g_cost[i];
-                cand_tag[i] = g_tag[i];
-            }
-            if (tid == 0) s_meta[8] = (uint32_t)N_trans;
-            __syncthreads();
-        } else {
-            if (tid == 0) {
-                s_meta[3] = s_red[0];
-                s_meta[4] = s_red2[0];
-                s_meta[5] = (uint32_t)K_over;
-            }
-            __syncthreads();
-            for (int pass = 0; pass < 4; ++pass) {
-                const uint32_t lo = s_meta[3];
-                const uint32_t hi = s_meta[4];
-                if (lo >= hi) break;
-                const uint32_t diff = hi - lo;
-                const int hb = 31 - __clz(diff);
-                const int sh = (hb > 7) ? (hb - 7) : 0;
-                hist[tid] = 0;
-                __syncthreads();
-                for (int i = tid; i < N_trans; i += FB_NT) {
-                    const uint32_t u = g_cost[i];
-                    if (u >= lo && u <= hi) atomicAdd(&hist[(u - lo) >> sh], 1u);
-                }
-                __syncthreads();
-                if (tid == 0) {
-                    uint32_t cum = 0;
-                    const uint32_t need = s_meta[5];
-                    int bstar = 255;
-                    for (int bb = 0; bb < 256; ++bb) {
-                        if (cum + hist[bb] >= need) { bstar = bb; break; }
-                        cum += hist[bb];
-                    }
-                    const uint32_t new_lo = lo + ((uint32_t)bstar << sh);
-                    const uint32_t span_m = (sh == 0) ? 0u : ((1u << sh) - 1u);
-                    uint32_t new_hi = new_lo + span_m;
-                    if (new_hi > hi) new_hi = hi;
-                    s_meta[3] = new_lo;
-                    s_meta[4] = new_hi;
-                    s_meta[5] = need - cum;
-                }
-                __syncthreads();
-            }
-
-            const uint32_t u_th = s_meta[3];
-            if (tid == 0) { s_meta[6] = 0; s_meta[7] = 0; }
-            __syncthreads();
-            for (int i = tid; i < N_trans; i += FB_NT) {
-                const uint32_t u = g_cost[i];
-                if (u < u_th) {
-                    const uint32_t pos = atomicAdd(&s_meta[6], 1u);
-                    if (pos < (uint32_t)K_over) {
-                        cand_u[pos] = u;
-                        cand_tag[pos] = g_tag[i];
-                    }
-                }
-            }
-            __syncthreads();
-            const uint32_t n_lt = s_meta[6];
-            if (n_lt < (uint32_t)K_over) {
-                const uint32_t rem_tie = (uint32_t)K_over - n_lt;
-                uint32_t s_lmin = 0xFFFFFFFFu, s_lmax = 0u;
-                for (int i = tid; i < N_trans; i += FB_NT) {
-                    if (g_cost[i] == u_th) {
-                        const uint32_t tag = g_tag[i];
-                        const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
-                        if (sv < s_lmin) s_lmin = sv;
-                        if (sv > s_lmax) s_lmax = sv;
-                    }
-                }
-                s_red[tid] = s_lmin;
-                s_red2[tid] = s_lmax;
-                __syncthreads();
-                for (int off = FB_NT >> 1; off > 0; off >>= 1) {
-                    if (tid < off) {
-                        if (s_red[tid + off] < s_red[tid]) s_red[tid] = s_red[tid + off];
-                        if (s_red2[tid + off] > s_red2[tid]) s_red2[tid] = s_red2[tid + off];
-                    }
-                    __syncthreads();
-                }
-                if (tid == 0) { s_meta[11] = s_red[0]; s_meta[12] = s_red2[0]; s_meta[13] = rem_tie; }
-                __syncthreads();
-                for (int pass = 0; pass < 4; ++pass) {
-                    const uint32_t lo = s_meta[11], hi = s_meta[12];
-                    if (lo >= hi) break;
-                    const uint32_t diff = hi - lo;
-                    const int hb = 31 - __clz(diff);
-                    const int sh = (hb > 7) ? (hb - 7) : 0;
-                    hist[tid] = 0;
-                    __syncthreads();
-                    for (int i = tid; i < N_trans; i += FB_NT) {
-                        if (g_cost[i] == u_th) {
-                            const uint32_t tag = g_tag[i];
-                            const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
-                            if (sv >= lo && sv <= hi) atomicAdd(&hist[(sv - lo) >> sh], 1u);
-                        }
-                    }
-                    __syncthreads();
-                    if (tid == 0) {
-                        uint32_t cum = 0;
-                        const uint32_t need = s_meta[13];
-                        int bstar = 255;
-                        for (int bb = 0; bb < 256; ++bb) {
-                            if (cum + hist[bb] >= need) { bstar = bb; break; }
-                            cum += hist[bb];
-                        }
-                        const uint32_t new_lo = lo + ((uint32_t)bstar << sh);
-                        const uint32_t span_m = (sh == 0) ? 0u : ((1u << sh) - 1u);
-                        const uint64_t nh64 = (uint64_t)new_lo + (uint64_t)span_m;
-                        const uint32_t new_hi = (nh64 > (uint64_t)hi) ? hi : (uint32_t)nh64;
-                        s_meta[11] = new_lo; s_meta[12] = new_hi; s_meta[13] = need - cum;
-                    }
-                    __syncthreads();
-                }
-                const uint32_t s_th = s_meta[11];
-                for (int i = tid; i < N_trans; i += FB_NT) {
-                    if (g_cost[i] == u_th) {
-                        const uint32_t tag = g_tag[i];
-                        const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
-                        if (sv < s_th) {
-                            const uint32_t pos = atomicAdd(&s_meta[7], 1u);
-                            if (pos < rem_tie) { cand_u[n_lt + pos] = u_th; cand_tag[n_lt + pos] = tag; }
-                        }
-                    }
-                }
-                __syncthreads();
-                for (int i = tid; i < N_trans; i += FB_NT) {
-                    if (g_cost[i] == u_th) {
-                        const uint32_t tag = g_tag[i];
-                        const uint32_t sv = ((bG[tag >> 12] << cfg.kS_c) | (tag & 0xFFFu)) & maskL;
-                        if (sv == s_th) {
-                            const uint32_t pos = atomicAdd(&s_meta[7], 1u);
-                            if (pos < rem_tie) { cand_u[n_lt + pos] = u_th; cand_tag[n_lt + pos] = tag; }
-                        }
-                    }
-                }
-            }
-            __syncthreads();
-            if (tid == 0) {
-                uint32_t tot = n_lt + s_meta[7];
-                if (tot > (uint32_t)K_over) tot = (uint32_t)K_over;
-                s_meta[8] = tot;
-            }
-            __syncthreads();
-        }
-
-        const int m = (int)s_meta[8];
-        for (int i = tid; i < m; i += FB_NT) {
-            const uint32_t tag = cand_tag[i];
-            const int slot = (int)(tag >> 12);
-            const uint32_t sym = tag & 0xFFFu;
-            const uint32_t g = (((bG[slot] << cfg.kS_c) | sym) & maskL) & maskG;
-            keys[i] = ((uint64_t)g << 13) | (uint64_t)i;
-        }
-        __syncthreads();
-        fb_bitonic_sort_u64(keys, m);
-
-        for (int i = tid; i < m; i += FB_NT) { g_cost[i] = 0xFFFFFFFFu; g_tag[i] = 0u; }
-        __syncthreads();
-        for (int i = tid; i < m; i += FB_NT) {
-            const uint32_t gi = (uint32_t)(keys[i] >> 13);
-            const bool is_head = (i == 0) || ((uint32_t)(keys[i - 1] >> 13) != gi);
-            if (is_head) {
-                int best_pos = i;
-                const uint32_t idx0 = (uint32_t)(keys[i] & 0x1FFFu);
-                uint32_t best_u = cand_u[idx0];
-                const uint32_t tag0 = cand_tag[idx0];
-                uint32_t best_s = ((bG[tag0 >> 12] << cfg.kS_c) | (tag0 & 0xFFFu)) & maskL;
-                int j = i + 1;
-                while (j < m && (uint32_t)(keys[j] >> 13) == gi) {
-                    const uint32_t idxj = (uint32_t)(keys[j] & 0x1FFFu);
-                    const uint32_t uj = cand_u[idxj];
-                    if (uj <= best_u) {
-                        const uint32_t tagj = cand_tag[idxj];
-                        const uint32_t sj = ((bG[tagj >> 12] << cfg.kS_c) | (tagj & 0xFFFu)) & maskL;
-                        if (uj < best_u || sj < best_s) { best_u = uj; best_s = sj; best_pos = j; }
-                    }
-                    ++j;
-                }
-                g_cost[i] = best_u;
-                g_tag[i] = (uint32_t)(keys[best_pos] & 0x1FFFu);
-            }
-        }
-        __syncthreads();
-
-        for (int i = tid; i < m; i += FB_NT) {
-            const uint32_t u_i = g_cost[i];
-            keys[i] = (u_i == 0xFFFFFFFFu)
-                ? ~0ull
-                : (((uint64_t)u_i << 26) | ((uint64_t)i << 13) | (uint64_t)g_tag[i]);
-        }
-        __syncthreads();
-        fb_bitonic_sort_u64(keys, m);
-
-        const int Knext = (m < K) ? m : K;
-        for (int k = tid; k < Knext; k += FB_NT) {
-            const uint64_t kv = keys[k];
-            const uint32_t u = (uint32_t)(kv >> 26);
-            const uint32_t idx = (uint32_t)(kv & 0x1FFFu);
-            if (kv == ~0ull || u == 0xFFFFFFFFu) {
-                g_cost[k] = 0xFFFFFFFFu;
-                g_tag[k] = 0u;
-            } else {
-                const uint32_t tag = cand_tag[idx];
-                const int slot = (int)(tag >> 12);
-                const uint32_t sym = tag & 0xFFFu;
-                const uint32_t s = ((bG[slot] << cfg.kS_c) | sym) & maskL;
-                g_cost[k] = u;
-                g_tag[k] = s;
-                gl[t * K + k] = s;
-                gp[t * K + k] = (uint16_t)slot;
-            }
-        }
-        __syncthreads();
-
-        if (tid == 0) s_meta[9] = 0;
-        __syncthreads();
-        for (int k = tid; k < Knext; k += FB_NT) {
-            const uint32_t u = g_cost[k];
-            if (u != 0xFFFFFFFFu) {
-                bG[k] = g_tag[k] & maskG;
-                bM[k] = __uint_as_float(u);
-                atomicMax(&s_meta[9], (uint32_t)(k + 1));
-            }
-        }
-        __syncthreads();
-        if (tid == 0) s_meta[0] = s_meta[9];
-        __syncthreads();
-    }
-
-    if (tid == 0) {
-        if (s_meta[0] == 0) {
-            status_out = -1;
-            mse_out = INFINITY;
-        } else {
-            int cur = 0;
-            uint32_t st_rev[V8_MAX_NSTEPS];
-            for (int t = nsteps - 1; t >= 0; --t) {
-                st_rev[t] = gl[t * K + cur];
-                cur = (int)gp[t * K + cur];
-            }
-            if (has_end && ((st_rev[nsteps - 1] & maskG) != ge)) status_out = -2;
-            if (!unroll_output) {
-                overlap_out = st_rev[(nsteps / 2) - 1] & maskG;
-            } else {
-                double se = 0.0;
-                const int nq = cfg.V >> 2;
-                for (int t = 0; t < nsteps; ++t) {
-                    const int tx = (t + roll_steps) % nsteps;
-                    const int ph = tx & 3;
-                    uint32_t fpack = 0u;
-                    for (int q = 0; q < nq; ++q) {
-                        const uint32_t cw = coarse_eval_q(st_rev[t], ph, cfg.mode, q);
-                        for (int e = 0; e < 4; ++e) {
-                            const int v = 4 * q + e;
-                            const int cv = (int)((cw >> (8 * e)) & 0xFFu);
-                            const float xv = xb[cfg.V * tx + v];
-                            float best_e = INFINITY;
-                            int best_f = 0;
-                            for (int f = 0; f < nF; ++f) {
-                                const float qv = (float)(cfg.sc * cv + cfg.delta * f);
-                                const float d = xv - (qv - cfg.centre) * cfg.unit;
-                                const float err2 = d * d;
-                                if (err2 < best_e) { best_e = err2; best_f = f; }
-                            }
-                            if (cfg.f_bits > 0 && v < 4) fpack |= ((uint32_t)best_f << (4 * v));
-                            se += (double)best_e;
-                        }
-                    }
-                    st_dst[tx] = st_rev[t];
-                    if (fi_dst) fi_dst[tx] = fpack;
-                }
-                mse_out = (float)(se / (double)n_vals);
-            }
-        }
-    }
-    __syncthreads();
-}
+constexpr int FB_NT = FITQ2_NT_FB;
 
 __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     const float* __restrict__ X,
@@ -4157,6 +3398,7 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     const int total = all_fallback ? (B * n_starts) : (*retry_cnt);
     if (total <= 0) return;
 
+    extern __shared__ uint64_t fb_smem64[];
     const int tid = threadIdx.x;
     const int rolls[4] = {r0, r1, r2, r3};
     uint32_t* p = pool_base + (size_t)blockIdx.x * (size_t)fb_words_per_blk;
@@ -4168,12 +3410,13 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
 #ifdef __HIP_PLATFORM_AMD__
     if ((reinterpret_cast<uintptr_t>(p) & 7u) != 0u) ++p;
     uint64_t* const fb_cand64 = reinterpret_cast<uint64_t*>(p);
+#else
+    uint64_t* const fb_cand64 = nullptr;
 #endif
 
     __shared__ int s_w;
     __shared__ uint32_t s_ov;
     __shared__ float s_mse;
-    __shared__ int s_stat;
 
     while (true) {
         if (tid == 0) s_w = atomicAdd(fb_ctr, 1);
@@ -4188,27 +3431,28 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
         const int roll1 = (roll0 + nsteps / 2) % nsteps;
         const float* const xb = X + (size_t)b * nsteps * cfg.V;
 
-        fb_viterbi_pass(xb, false, 0u, false, 0u, nsteps, K, roll1, cfg,
-                        g_cost, g_tag, gl, gp,
-#ifdef __HIP_PLATFORM_AMD__
-                        fb_cand64,
-#endif
-                        nullptr, nullptr, s_ov, s_mse, s_stat, false);
+        const int p1_stat = fitq2_exact_viterbi_pass<8 * 256, 0, 0, FB_NT>(
+            xb, 0u, false, 0u, nsteps, K, roll1, cfg,
+            g_cost, g_tag, gl, gp, fb_smem64, fb_cand64,
+            /*check_finite=*/true, /*unroll_output=*/false, /*unroll_only_if_ok=*/false,
+            nullptr, nullptr, nullptr, &s_mse, &s_ov
+        );
 
-        if (s_stat == 0) {
+        int final_stat = p1_stat;
+        if (p1_stat == 0) {
             uint32_t* st_dst = st_all + (size_t)w * nsteps;
             uint32_t* fi_dst = fi_all ? (fi_all + (size_t)w * nsteps) : nullptr;
-            fb_viterbi_pass(xb, true, s_ov, true, s_ov, nsteps, K, roll0, cfg,
-                            g_cost, g_tag, gl, gp,
-#ifdef __HIP_PLATFORM_AMD__
-                            fb_cand64,
-#endif
-                            st_dst, fi_dst, s_ov, s_mse, s_stat, true);
+            final_stat = fitq2_exact_viterbi_pass<8 * 256, 0, 0, FB_NT>(
+                xb, s_ov, true, s_ov, nsteps, K, roll0, cfg,
+                g_cost, g_tag, gl, gp, fb_smem64, fb_cand64,
+                /*check_finite=*/false, /*unroll_output=*/true, /*unroll_only_if_ok=*/false,
+                nullptr, st_dst, fi_dst, &s_mse, nullptr
+            );
         }
 
         if (n_starts == 1) {
-            if (tid == 0) status_out[b] = s_stat;
-            if (s_stat == 0) {
+            if (tid == 0) status_out[b] = final_stat;
+            if (final_stat == 0) {
                 const uint32_t* st_src = st_all + (size_t)w * nsteps;
                 const uint32_t* fi_src = fi_all ? (fi_all + (size_t)w * nsteps) : nullptr;
                 for (int t = tid; t < nsteps; t += FB_NT) {
@@ -4222,50 +3466,18 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
         } else {
             if (tid == 0) {
                 mse_all[w] = s_mse;
-                stat_all[w] = s_stat;
+                stat_all[w] = final_stat;
             }
         }
         __syncthreads();
     }
 }
 
-__global__ void fitq2_v8_decode_kernel(
-    const int64_t* __restrict__ states,
-    int64_t total, int64_t nsteps, int par0,
-    Fitq2Cfg cfg,
-    uint8_t* __restrict__ q_out
-) {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    const int t = (int)(idx % nsteps);
-    const int ph = (t + par0) & 3;
-    const uint64_t packed = (uint64_t)states[idx];
-    const uint32_t s = (uint32_t)(packed & 0xFFFFFFFFull);
-    const uint32_t fp = (uint32_t)((packed >> 32) & 0xFFFFull);
-    const int nq = cfg.V >> 2;
-    uint8_t* dst = q_out + (size_t)idx * cfg.V;
-    for (int q = 0; q < nq; ++q) {
-        const uint32_t cw = coarse_eval_q(s, ph, cfg.mode, q);
-        for (int e = 0; e < 4; ++e) {
-            const int v = 4 * q + e;
-            const int cv = (int)((cw >> (8 * e)) & 0xFFu);
-            const int fv = (cfg.f_bits > 0 && v < 4) ? (int)((fp >> (4 * v)) & 0xFu) : 0;
-            dst[v] = (uint8_t)(cfg.sc * cv + cfg.delta * fv);
-        }
-    }
-}
-
 size_t fb_smem_bytes() {
 #ifdef __HIP_PLATFORM_AMD__
-    return (size_t)V8_MAX_K * sizeof(uint32_t) * 2
-         + (size_t)(8 * 256) * sizeof(float)
-         + (size_t)(256 + 2 * FB_NT + 16) * sizeof(uint32_t);
+    return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/false);
 #else
-    return (size_t)V8_MAX_CAND * sizeof(uint64_t)
-         + (size_t)V8_MAX_CAND * sizeof(uint32_t) * 2
-         + (size_t)V8_MAX_K * sizeof(uint32_t) * 2
-         + (size_t)(8 * 256) * sizeof(float)
-         + (size_t)(256 + 2 * FB_NT + 16) * sizeof(uint32_t);
+    return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/true);
 #endif
 }
 
@@ -4403,34 +3615,8 @@ void clear_workspace() {
 }
 
 // ============================================================================
-// Fused LDLQ 16x16 Scale / Decode / Diff / Status-Acc Kernels (V=8, nsteps=32)
+// Fused LDLQ 16x16 Decode / Diff Kernel (V=8, nsteps=32)
 // ============================================================================
-
-__global__ void fitq2_v8_ldlq_scale_in_kern(
-    const float* __restrict__ X_raw,
-    const float* __restrict__ s_row,
-    float* __restrict__ x_scaled,
-    int64_t total_elems,
-    int64_t x_row_stride) {
-    const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total_elems) return;
-    const int64_t r = idx >> 4;
-    const int64_t c = idx & 15;
-    x_scaled[idx] = X_raw[r * x_row_stride + c] / s_row[r];
-}
-
-__global__ void fitq2_v8_status_acc_kern(
-    const int* __restrict__ stat,
-    int B,
-    int* __restrict__ status_acc) {
-    const int b = (int)blockIdx.x * blockDim.x + threadIdx.x;
-    if (b >= B) return;
-    const int st = stat[b];
-    if (st != 0) {
-        const int bit = (st == -999999) ? 1 : 2;
-        atomicOr(status_acc, bit);
-    }
-}
 
 __global__ void fitq2_v8_ldlq_decode_unscale_diff_kern(
     const int64_t* __restrict__ states,
@@ -4460,8 +3646,8 @@ __global__ void fitq2_v8_ldlq_decode_unscale_diff_kern(
     const int64_t c0 = (t & 1) << 3;
     const float sr = s_row[r];
     const uint32_t sv = (uint32_t)((uint64_t)states[idx] & 0xFFFFFFFFull);
-    const uint32_t cw0 = coarse_eval_q(sv, ph, mode, 0);
-    const uint32_t cw1 = coarse_eval_q(sv, ph, mode, 1);
+    const uint32_t cw0 = fitq2_coarse_eval_q(sv, ph, mode, 0);
+    const uint32_t cw1 = fitq2_coarse_eval_q(sv, ph, mode, 1);
 
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -4512,28 +3698,10 @@ void encode_tiles_core(
     const DevInfo dinfo = ensure_dev_info(dev);
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
 
-    int rolls[4] = {0, 0, 0, 0};
-    int n_starts = 0;
-    for (int s = 0; s < (int)starts; ++s) {
-        int r = ((s * (int)nsteps) / (int)starts) & ~3;
-        r %= (int)nsteps;
-        bool dup = false;
-        for (int j = 0; j < n_starts; ++j) if (rolls[j] == r) dup = true;
-        if (!dup) rolls[n_starts++] = r;
-    }
-    if (n_starts == 0) { rolls[0] = 0; n_starts = 1; }
+    int rolls[4];
+    const int n_starts = fitq2_build_rolls(starts, nsteps, rolls);
 
-    Fitq2Cfg cfg{};
-    cfg.mode = (int)mode;
-    cfg.V = (int)V;
-    cfg.L = (int)L;
-    cfg.kS_c = (int)kS_c;
-    cfg.f_bits = (int)f_bits;
-    cfg.sc = (int)sc;
-    cfg.delta = (int)delta;
-    cfg.max_c = (int)max_c;
-    cfg.centre = (float)centre;
-    cfg.unit = (float)unit;
+    const Fitq2Cfg cfg = fitq2_make_cfg(mode, V, L, kS_c, f_bits, sc, delta, max_c, centre, unit);
 
     const bool fast_ok =
         (V == 8) && (L == 32) && (f_bits == 0) && (K <= 2048) &&
@@ -4576,17 +3744,14 @@ void encode_tiles_core(
     {
         std::lock_guard<std::mutex> lk(g_v8_mu);
         V8Workspace& ws = g_v8_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
-        auto ensure_1d = [](at::Tensor& t, int64_t n, const torch::TensorOptions& o) {
-            if (!t.defined() || t.numel() < n) t = torch::empty({n}, o);
-        };
-        ensure_1d(ws.meta, 4, opts_i32);
-        ensure_1d(ws.retry_idx, total_work, opts_i32);
-        ensure_1d(ws.pool, pool_words, opts_i32);
-        ensure_1d(ws.st_all, total_work * nsteps, opts_i32);
-        if (f_bits > 0) ensure_1d(ws.fi_all, total_work * nsteps, opts_i32);
+        fitq2_ensure_1d(ws.meta, 4, opts_i32);
+        fitq2_ensure_1d(ws.retry_idx, total_work, opts_i32);
+        fitq2_ensure_1d(ws.pool, pool_words, opts_i32);
+        fitq2_ensure_1d(ws.st_all, total_work * nsteps, opts_i32);
+        if (f_bits > 0) fitq2_ensure_1d(ws.fi_all, total_work * nsteps, opts_i32);
         if (n_starts > 1 || !fast_ok) {
-            ensure_1d(ws.mse_all, total_work, opts_f32);
-            ensure_1d(ws.stat_all, total_work, opts_i32);
+            fitq2_ensure_1d(ws.mse_all, total_work, opts_f32);
+            fitq2_ensure_1d(ws.stat_all, total_work, opts_i32);
         }
         ws_local = ws;
     }
@@ -4712,31 +3877,13 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     double centre,
     double unit
 ) {
-    TORCH_CHECK(X.is_cuda(), "fitq2_v8_fused.encode_tiles: X must be a CUDA tensor");
-    TORCH_CHECK(X.dtype() == torch::kFloat32, "fitq2_v8_fused.encode_tiles: X must be float32");
-    TORCH_CHECK(X.dim() == 3, "fitq2_v8_fused.encode_tiles: X must be [B, nsteps, V]");
-    X = X.contiguous();
+    X = fitq2_validate_encode_tiles(
+        X, K, starts, mode, V, L, kS_c, f_bits, max_c,
+        /*expected_V=*/0, /*max_c_limit=*/255, /*check_work_limit=*/true,
+        "fitq2_v8_fused.encode_tiles"
+    );
     const int64_t B = X.size(0);
     const int64_t nsteps = X.size(1);
-    TORCH_CHECK(X.size(2) == V, "fitq2_v8_fused.encode_tiles: X.size(2) != V");
-    TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_v8_fused.encode_tiles: V must be 4, 8, or 16");
-    TORCH_CHECK(
-        (V == 4 && (mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4)) ||
-        (V == 8 && (mode == MODE_U4_V8 || mode == MODE_Q2)) ||
-        (V == 16 && (mode == MODE_V16_TERN || mode == MODE_V16_LIN)),
-        "fitq2_v8_fused.encode_tiles: invalid (mode, V) combination"
-    );
-    TORCH_CHECK(nsteps >= 4 && nsteps <= V8_MAX_NSTEPS && (nsteps % 4 == 0),
-                "fitq2_v8_fused.encode_tiles: nsteps must be in 4..64 and a multiple of 4");
-    TORCH_CHECK(K >= 1 && K <= V8_MAX_K, "fitq2_v8_fused.encode_tiles: K must be in 1..2048");
-    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v8_fused.encode_tiles: kS_c must be in 1..12");
-    TORCH_CHECK(L >= kS_c && L <= 32, "fitq2_v8_fused.encode_tiles: L must be in kS_c..32");
-    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v8_fused.encode_tiles: f_bits must be in 0..4");
-    TORCH_CHECK(max_c >= 0 && max_c <= 255 && !(V == 16 && max_c > 15),
-                "fitq2_v8_fused.encode_tiles: max_c out of range for V");
-    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, "fitq2_v8_fused.encode_tiles: starts must be 1, 2, or 4");
-    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
-                "fitq2_v8_fused.encode_tiles: B * starts exceeds int32 persistent work counter limit");
 
     auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X.device());
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X.device());
@@ -4771,65 +3918,19 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
     c10::optional<at::Tensor> diff_out,
     c10::optional<at::Tensor> status_acc
 ) {
-    TORCH_CHECK(X_raw.is_cuda() && X_raw.dtype() == torch::kFloat32 && X_raw.dim() == 2,
-                "fitq2_v8_fused.encode_tiles_ldlq: X_raw must be CUDA float32 [M, 16]");
-    TORCH_CHECK(X_raw.size(1) == 16 && (X_raw.size(0) % 16) == 0,
-                "fitq2_v8_fused.encode_tiles_ldlq: X_raw must be [M, 16] with M % 16 == 0");
-    TORCH_CHECK(V == 8 && L == 32 && f_bits == 0,
-                "fitq2_v8_fused.encode_tiles_ldlq: requires V=8, L=32, f_bits=0");
-    TORCH_CHECK(mode == MODE_U4_V8 || mode == MODE_Q2,
-                "fitq2_v8_fused.encode_tiles_ldlq: mode must be MODE_U4_V8 (16) or MODE_Q2 (1)");
-    TORCH_CHECK(K >= 1 && K <= V8_MAX_K, "fitq2_v8_fused.encode_tiles_ldlq: K must be in 1..2048");
-    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, "fitq2_v8_fused.encode_tiles_ldlq: kS_c must be in 1..12");
-    TORCH_CHECK(max_c >= 0 && max_c <= 255, "fitq2_v8_fused.encode_tiles_ldlq: max_c must be in 0..255");
-    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4,
-                "fitq2_v8_fused.encode_tiles_ldlq: starts must be 1, 2, or 4");
-
-    const int64_t M = X_raw.size(0);
-    const int64_t B = M >> 4;
-    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
-                "fitq2_v8_fused.encode_tiles_ldlq: B * starts exceeds int32 persistent work counter limit");
-    at::Tensor X_use = (X_raw.stride(1) == 1) ? X_raw : X_raw.contiguous();
-    const int64_t x_row_stride = X_use.stride(0);
-
-    at::Tensor sr = s_row.reshape({M});
-    TORCH_CHECK(sr.is_cuda() && sr.device() == X_raw.device() && sr.dtype() == torch::kFloat32,
-                "fitq2_v8_fused.encode_tiles_ldlq: s_row must be CUDA float32 [M] on same device");
-    sr = sr.contiguous();
-
-    float* out_dec_p = nullptr;
-    int64_t dec_row_stride = 16;
-    if (out_dec.has_value()) {
-        TORCH_CHECK(out_dec->is_cuda() && out_dec->device() == X_raw.device() &&
-                    out_dec->dtype() == torch::kFloat32 && out_dec->dim() == 2 &&
-                    out_dec->size(0) == M && out_dec->size(1) == 16 && out_dec->stride(1) == 1,
-                    "fitq2_v8_fused.encode_tiles_ldlq: out_dec must be CUDA float32 [M, 16] with stride(1)==1");
-        out_dec_p = out_dec->data_ptr<float>();
-        dec_row_stride = out_dec->stride(0);
-    }
-    float* diff_out_p = nullptr;
-    if (diff_out.has_value()) {
-        TORCH_CHECK(diff_out->is_cuda() && diff_out->device() == X_raw.device() &&
-                    diff_out->dtype() == torch::kFloat32 && diff_out->is_contiguous() &&
-                    diff_out->dim() == 2 && diff_out->size(0) == M && diff_out->size(1) == 16,
-                    "fitq2_v8_fused.encode_tiles_ldlq: diff_out must be contiguous CUDA float32 [M, 16]");
-        diff_out_p = diff_out->data_ptr<float>();
-    }
-    int* status_acc_p = nullptr;
-    if (status_acc.has_value()) {
-        TORCH_CHECK(status_acc->is_cuda() && status_acc->device() == X_raw.device() &&
-                    status_acc->dtype() == torch::kInt32 && status_acc->numel() == 1 &&
-                    status_acc->is_contiguous(),
-                    "fitq2_v8_fused.encode_tiles_ldlq: status_acc must be CUDA int32[1]");
-        status_acc_p = status_acc->data_ptr<int32_t>();
-    }
+    Fitq2LdlqValidated lv = fitq2_validate_ldlq_inputs(
+        X_raw, s_row, K, starts, mode, V, L, kS_c, f_bits, max_c,
+        /*expected_V=*/8, /*max_c_limit=*/255, /*require_l32_f0=*/true,
+        out_dec, diff_out, status_acc, "fitq2_v8_fused.encode_tiles_ldlq"
+    );
+    const int64_t B = lv.B;
 
     auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
     auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X_raw.device());
     at::Tensor best_states = torch::empty({B, 32}, opts_i64);
     if (B == 0) {
-        at::Tensor empty_stat = (status_acc_p != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
+        at::Tensor empty_stat = (lv.status_acc_p != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
         return {best_states, empty_stat};
     }
 
@@ -4842,25 +3943,21 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
     {
         std::lock_guard<std::mutex> lk(g_v8_mu);
         V8Workspace& ws = g_v8_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
-        if (!ws.x_ldlq_buf.defined() || ws.x_ldlq_buf.numel() < B * 256) {
-            ws.x_ldlq_buf = torch::empty({B * 256}, opts_f32);
-        }
+        fitq2_ensure_1d(ws.x_ldlq_buf, B * 256, opts_f32);
         x_scaled_buf = ws.x_ldlq_buf;
-        if (status_acc_p != nullptr) {
-            if (!ws.stat_tmp.defined() || ws.stat_tmp.numel() < B) {
-                ws.stat_tmp = torch::empty({B}, opts_i32);
-            }
+        if (lv.status_acc_p != nullptr) {
+            fitq2_ensure_1d(ws.stat_tmp, B, opts_i32);
             stat_buf = ws.stat_tmp;
         }
     }
-    at::Tensor status_ret = (status_acc_p != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
-    int* stat_write_p = (status_acc_p != nullptr) ? stat_buf.data_ptr<int32_t>() : status_ret.data_ptr<int32_t>();
+    at::Tensor status_ret = (lv.status_acc_p != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
+    int* stat_write_p = (lv.status_acc_p != nullptr) ? stat_buf.data_ptr<int32_t>() : status_ret.data_ptr<int32_t>();
 
     const int64_t total_elems = B * 256;
     const int io_grid = (int)((total_elems + 255) / 256);
-    fitq2_v8_ldlq_scale_in_kern<<<io_grid, 256, 0, stream>>>(
-        X_use.data_ptr<float>(), sr.data_ptr<float>(), x_scaled_buf.data_ptr<float>(),
-        total_elems, x_row_stride);
+    fitq2_ldlq_scale_in_kern<0><<<io_grid, 256, 0, stream>>>(
+        lv.X_use.data_ptr<float>(), lv.sr.data_ptr<float>(), x_scaled_buf.data_ptr<float>(),
+        total_elems, lv.x_row_stride);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 
     encode_tiles_core(
@@ -4868,16 +3965,16 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
         f_bits, sc, delta, max_c, centre, unit,
         best_states.data_ptr<int64_t>(), stat_write_p);
 
-    if (out_dec_p != nullptr || diff_out_p != nullptr) {
+    if (lv.out_dec_p != nullptr || lv.diff_out_p != nullptr) {
         const int d_grid = (int)((B * 32 + 255) / 256);
         fitq2_v8_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
-            best_states.data_ptr<int64_t>(), X_use.data_ptr<float>(), sr.data_ptr<float>(),
-            out_dec_p, diff_out_p, stat_write_p, status_acc_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
-            x_row_stride, dec_row_stride);
+            best_states.data_ptr<int64_t>(), lv.X_use.data_ptr<float>(), lv.sr.data_ptr<float>(),
+            lv.out_dec_p, lv.diff_out_p, stat_write_p, lv.status_acc_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
+            lv.x_row_stride, lv.dec_row_stride);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
-    } else if (status_acc_p != nullptr) {
+    } else if (lv.status_acc_p != nullptr) {
         const int s_grid = (int)((B + 255) / 256);
-        fitq2_v8_status_acc_kern<<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, status_acc_p);
+        fitq2_status_acc_kern<0><<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, lv.status_acc_p);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return {best_states, status_ret};
@@ -4892,18 +3989,7 @@ at::Tensor decode(
     int64_t sc,
     int64_t delta
 ) {
-    TORCH_CHECK(states.is_cuda(), "fitq2_v8_fused.decode: states must be a CUDA tensor");
-    TORCH_CHECK(states.dtype() == torch::kInt64, "fitq2_v8_fused.decode: states must be int64");
-    TORCH_CHECK(states.dim() >= 1, "fitq2_v8_fused.decode: states must have dim >= 1");
-    TORCH_CHECK(V == 4 || V == 8 || V == 16, "fitq2_v8_fused.decode: V must be 4, 8, or 16");
-    TORCH_CHECK(
-        (V == 4 && (mode == MODE_Q2 || mode == MODE_Q3 || mode == MODE_Q4)) ||
-        (V == 8 && (mode == MODE_U4_V8 || mode == MODE_Q2)) ||
-        (V == 16 && (mode == MODE_V16_TERN || mode == MODE_V16_LIN)),
-        "fitq2_v8_fused.decode: invalid (mode, V) combination"
-    );
-    TORCH_CHECK(f_bits >= 0 && f_bits <= 4, "fitq2_v8_fused.decode: f_bits must be in 0..4");
-    states = states.contiguous();
+    states = fitq2_validate_decode_args(states, mode, V, f_bits, "fitq2_v8_fused.decode");
     const int64_t nsteps = states.size(-1);
     const int64_t N_seq = states.numel() / std::max<int64_t>(1, nsteps);
 
@@ -4912,19 +3998,14 @@ at::Tensor decode(
     at::Tensor q_out = torch::empty(out_shape, torch::TensorOptions().dtype(torch::kUInt8).device(states.device()));
     if (states.numel() == 0) return q_out;
 
-    Fitq2Cfg cfg{};
-    cfg.mode = (int)mode;
-    cfg.V = (int)V;
-    cfg.f_bits = (int)f_bits;
-    cfg.sc = (int)sc;
-    cfg.delta = (int)delta;
+    const Fitq2Cfg cfg = fitq2_make_cfg(mode, V, 0, 0, f_bits, sc, delta, 0, 0.0, 0.0);
 
     c10::cuda::CUDAGuard device_guard(states.device());
     const int64_t total = N_seq * nsteps;
     const int64_t grid = (total + 255) / 256;
     TORCH_CHECK(grid <= INT32_MAX, "fitq2_v8_fused.decode: grid exceeds 32-bit block count");
     cudaStream_t stream = at::cuda::getCurrentCUDAStream(states.get_device());
-    fitq2_v8_decode_kernel<<<(int)grid, 256, 0, stream>>>(
+    fitq2_decode_kern<0><<<(int)grid, 256, 0, stream>>>(
         states.data_ptr<int64_t>(), total, nsteps, (int)par0, cfg, q_out.data_ptr<uint8_t>()
     );
     C10_CUDA_KERNEL_LAUNCH_CHECK();

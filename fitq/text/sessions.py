@@ -17,7 +17,6 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-import gzip
 import json
 import os
 from pathlib import Path
@@ -25,7 +24,8 @@ import re
 import sqlite3
 import time
 from typing import Any, Iterator
-import zlib
+
+from fitq.text.schema import TEXT_IO_ERRORS
 
 from fitq.text.session_hygiene import (
     DEFAULT_DEDUP_COSINE,
@@ -348,7 +348,7 @@ def detect_session_file_format(path: Path) -> str | None:
                     objs.append(val)
                     if len(objs) >= 12:
                         break
-    except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
+    except TEXT_IO_ERRORS:
         return None
     return _classify_jsonl_objects(objs, path)
 

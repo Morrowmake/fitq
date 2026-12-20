@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from collections import Counter
 from dataclasses import dataclass, field
-import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -13,10 +12,9 @@ import re
 import sqlite3
 from typing import Any
 from urllib.parse import unquote
-import zlib
 
+from fitq.text.schema import REASONING_BLOCK_TYPES, TEXT_IO_ERRORS, open_text_maybe_gz
 from fitq.text.session_hygiene import (
-    BINARY_OMITTED_TOKEN,
     DEFAULT_MAX_SYSTEM_CHARS,
     DEFAULT_MAX_TOOL_CHARS,
     IMAGE_OMITTED_TOKEN,
@@ -252,9 +250,7 @@ def slice_parsed_session(seg: ParsedSession, max_session_tokens: int) -> tuple[l
 
 
 def open_text_ro(path: Path):
-    if path.name.lower().endswith(".gz"):
-        return gzip.open(path, "rt", encoding="utf-8", errors="replace")
-    return open(path, "r", encoding="utf-8", errors="replace")
+    return open_text_maybe_gz(path, errors="replace")
 
 
 def read_jsonl_tolerant(path: Path) -> tuple[list[dict[str, Any]], int]:
@@ -276,7 +272,7 @@ def read_jsonl_tolerant(path: Path) -> tuple[list[dict[str, Any]], int]:
                     rows.append(obj)
                 else:
                     corrupt += 1
-    except (OSError, EOFError, zlib.error, gzip.BadGzipFile):
+    except TEXT_IO_ERRORS:
         corrupt += 1
     return rows, corrupt
 
@@ -599,7 +595,7 @@ def parse_claude_jsonl(
                         if not isinstance(blk, dict):
                             continue
                         btype = str(blk.get("type") or "").strip().lower()
-                        if btype in ("thinking", "redacted_thinking", "reasoning"):
+                        if btype in REASONING_BLOCK_TYPES:
                             continue
                         if btype == "text":
                             t = blk.get("text")
@@ -718,7 +714,7 @@ def parse_claude_export_json(
                         if not isinstance(blk, dict):
                             continue
                         bt = str(blk.get("type") or "").strip().lower()
-                        if bt in ("thinking", "redacted_thinking", "reasoning"):
+                        if bt in REASONING_BLOCK_TYPES:
                             continue
                         if bt == "text":
                             t = blk.get("text")
@@ -1236,7 +1232,7 @@ def parse_pi_omp_jsonl(
                             continue
                         btype = str(blk.get("type") or "").strip()
                         btype_low = btype.lower()
-                        if btype_low in ("thinking", "redacted_thinking", "reasoning"):
+                        if btype_low in REASONING_BLOCK_TYPES:
                             continue
                         if btype_low == "text":
                             t = blk.get("text")

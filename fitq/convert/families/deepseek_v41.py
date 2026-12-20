@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import contextlib
 import json
-import math
 import re
 import types
 from dataclasses import dataclass
@@ -23,10 +22,15 @@ from fitq.convert.families._common import (
     HostTableCache,
     RMSNormFP32,
     ThreadLocalSlot,
+    apply_rotary_emb_pairs,
+    engram_hash_ngrams,
+    engram_ngram_multipliers,
     fill_module,
     grouped_experts_forward,
     materialize_mxfp4_experts,
     next_prime,
+    precompute_freqs_cis,
+    read_ckpt_rows_f32,
     read_layer_tensors,
     stack_per_expert_tensors,
     topk_lowest,
@@ -40,25 +44,13 @@ def _precompute_freqs_cis(
     dim: int, seqlen: int, original_seq_len: int, base: float,
     factor: float, beta_fast: float, beta_slow: float, device,
 ) -> torch.Tensor:
-    freqs = 1.0 / (float(base) ** (torch.arange(0, dim, 2, dtype=torch.float32, device=device) / float(dim)))
-    if original_seq_len > 0:
-        def _corr(rotations: float) -> float:
-            return dim * math.log(original_seq_len / (rotations * 2.0 * math.pi)) / (2.0 * math.log(float(base)))
-
-        low = max(math.floor(_corr(beta_fast)), 0)
-        high = min(math.ceil(_corr(beta_slow)), dim - 1)
-        ramp = ((torch.arange(dim // 2, dtype=torch.float32, device=device) - low) / max(high - low, 1e-3)).clamp(0, 1)
-        smooth = 1.0 - ramp
-        freqs = freqs / float(factor) * (1.0 - smooth) + freqs * smooth
-    angles = torch.outer(torch.arange(seqlen, dtype=torch.float32, device=device), freqs)
-    return torch.polar(torch.ones_like(angles), angles)
+    return precompute_freqs_cis(
+        dim, seqlen, base, device,
+        original_seq_len=original_seq_len, factor=factor, beta_fast=beta_fast, beta_slow=beta_slow,
+    )
 
 
-def _apply_rotary_emb(x: torch.Tensor, freqs_cis: torch.Tensor, inverse: bool = False) -> torch.Tensor:
-    xc = torch.view_as_complex(x.float().unflatten(-1, (-1, 2)))
-    fc = freqs_cis.conj() if inverse else freqs_cis
-    fc = fc.view(1, xc.size(1), xc.size(-1)) if xc.ndim == 3 else fc.view(1, xc.size(1), 1, xc.size(-1))
-    return torch.view_as_real(xc * fc).flatten(-2).to(x.dtype)
+_apply_rotary_emb = apply_rotary_emb_pairs
 
 
 def _hc_split_sinkhorn(
@@ -193,9 +185,8 @@ class _EngramHasher:
         flat = [[p for per_ngram in layer for p in per_ngram] for layer in layout.primes]
         self.offsets = np.array([np.cumsum([0, *sizes[:-1]]) for sizes in flat], dtype=np.int64)
         self.primes = np.array(layout.primes, dtype=np.int64)
-        bound = max(1, (np.iinfo(np.int64).max // max(1, comp_vocab)) // 2)
         self.multipliers = np.stack([
-            np.random.default_rng(10007 * lid).integers(low=0, high=bound, size=(layout.max_ngram_size,), dtype=np.int64) * 2 + 1
+            engram_ngram_multipliers(10007 * lid, layout.max_ngram_size, comp_vocab)
             for lid in layout.layer_ids
         ], axis=0)
 
@@ -248,18 +239,10 @@ class _EngramHasher:
     def hash_layer(self, input_ids: torch.Tensor, layer_hash_idx: int) -> np.ndarray:
         ids_np = input_ids.detach().cpu().numpy().astype(np.int64, copy=False)
         comp = self.token_map[np.clip(ids_np, 0, len(self.token_map) - 1)]
-        bsz, seqlen = comp.shape
-        pos = np.broadcast_to(np.arange(seqlen, dtype=np.int64)[None, :], (bsz, seqlen))
-        toks = [
-            np.where(pos < shift, self.pad_id, np.take_along_axis(comp, np.maximum(pos - shift, 0), axis=1))
-            for shift in range(self.layout.max_ngram_size)
-        ]
-        prods = np.stack(toks, axis=-1) * self.multipliers[layer_hash_idx][None, None, :]
-        rolling, hashes = prods[..., 0], []
-        for i in range(1, self.layout.max_ngram_size):
-            rolling = np.bitwise_xor(rolling, prods[..., i])
-            hashes.append(rolling[..., None] % self.primes[layer_hash_idx, i - 1][None, None, :])
-        return np.concatenate(hashes, axis=-1) + self.offsets[layer_hash_idx][None, None, :]
+        return engram_hash_ngrams(
+            comp, self.pad_id, self.layout.max_ngram_size,
+            self.multipliers[layer_hash_idx], self.primes[layer_hash_idx], self.offsets[layer_hash_idx],
+        )
 
 
 # ---------------------------------------------------------------------------------------------------- Layer modules
@@ -683,13 +666,7 @@ class DeepSeekV41Arch(FamilyAdapter):
 
     def _fetch_engram_rows_np(self, layer_id: int, uniq: np.ndarray) -> np.ndarray:
         name = f"{self.layer_prefix(layer_id)}engram.embed.weight"
-        bfp = self.ck.blockfp(name)
-        if bfp is not None:
-            return bfp.values(rows=uniq)
-        raw = np.array(self.ck.memmap(name)[uniq])
-        if self.ck.dtype(name) == "BF16":
-            return torch.from_numpy(raw).view(torch.bfloat16).float().numpy()
-        return raw.astype(np.float32, copy=False)
+        return read_ckpt_rows_f32(self.ck, name, uniq)
 
     def _gather_engram_rows(self, layer_id: int, hash_ids: np.ndarray) -> torch.Tensor:
         bsz, seqlen, n_cols = hash_ids.shape
