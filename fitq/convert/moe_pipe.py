@@ -28,7 +28,7 @@ from typing import Any, Callable
 
 import torch
 
-from fitq.convert.runner import available_host_ram_bytes
+from fitq.convert.runner import available_host_ram_bytes, count_reclaimable_cache_env
 from fitq.format.records import SignVector
 
 DEFAULT_MOE_PIPE_RAM_RESERVE_BYTES = 2 << 30    # >= 2 GiB free host RAM headroom
@@ -201,7 +201,11 @@ def resolve_moe_pipeline_plan(
     if int(explicit_pipeline) <= 0 and not want_env:
         return _off("env_disabled")
 
-    get_ram = avail_ram_fn or (lambda: available_host_ram_bytes(fallback=None, use_sysconf_fallback=True))
+    get_ram = avail_ram_fn or (
+        lambda: available_host_ram_bytes(
+            fallback=None, use_sysconf_fallback=True, count_reclaimable_cache=count_reclaimable_cache_env()
+        )
+    )
     get_disk = free_disk_fn or _default_free_disk_bytes
     avail_ram = get_ram()
     free_disk = get_disk(capd)
@@ -255,7 +259,11 @@ def moe_pipe_effective_window(
     """
     if not plan.enabled or plan.extra_inflight <= 0:
         return 1, plan.reason
-    get_ram = avail_ram_fn or (lambda: available_host_ram_bytes(fallback=None, use_sysconf_fallback=True))
+    get_ram = avail_ram_fn or (
+        lambda: available_host_ram_bytes(
+            fallback=None, use_sysconf_fallback=True, count_reclaimable_cache=count_reclaimable_cache_env()
+        )
+    )
     get_disk = free_disk_fn or _default_free_disk_bytes
     per_disk = max(plan.per_layer_disk_bytes, int(measured_calls_bytes))
     per_ram = max(plan.per_layer_ram_bytes, per_disk + max(0, int(est_layer_raw_bytes)))
@@ -413,7 +421,9 @@ class AsyncPartSaver:
         self.enabled = _env_enabled("FITQ_ASYNC_PART_SAVE", True) if enabled is None else bool(enabled)
         self._ram_reserve_bytes = max(0, int(ram_reserve_bytes))
         self._avail_ram_fn = avail_ram_fn or (
-            lambda: available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+            lambda: available_host_ram_bytes(
+                fallback=None, use_sysconf_fallback=True, count_reclaimable_cache=count_reclaimable_cache_env()
+            )
         )
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_prefix) if self.enabled else None
         self._inflight: tuple[Future, set[tuple[Path, str]]] | None = None

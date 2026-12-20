@@ -42,7 +42,7 @@ from fitq.convert.moe_pipe import (
     publish_moe_layer_tasks,
     resolve_moe_pipeline_plan,
 )
-from fitq.convert.runner import available_host_ram_bytes
+from fitq.convert.runner import available_host_ram_bytes, count_reclaimable_cache_env
 from fitq.format.records import SignVector
 
 DEFAULT_SHM_PIPE_RESERVE_BYTES = 4 << 30          # keep >= 4 GiB free on /dev/shm for window=3
@@ -154,7 +154,11 @@ def resolve_moe_window_plan(
         return base
 
     target_extra = want_window - 1
-    get_ram = avail_ram_fn or (lambda: available_host_ram_bytes(fallback=None, use_sysconf_fallback=True))
+    get_ram = avail_ram_fn or (
+        lambda: available_host_ram_bytes(
+            fallback=None, use_sysconf_fallback=True, count_reclaimable_cache=count_reclaimable_cache_env()
+        )
+    )
     get_disk = free_disk_fn or _default_free_disk_bytes
     avail_ram = get_ram()
     free_disk = get_disk(capd)

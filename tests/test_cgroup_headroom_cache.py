@@ -6,6 +6,8 @@ flag of ``available_host_ram_bytes``. Contract: the DEFAULT path (no stat / flag
 unset) stays byte-identical to the historical raw ``max(0, lim - cur)`` semantics;
 the correction only ever RAISES the headroom toward the truth, never above the
 limit, and falls back to raw when ``memory.stat`` is missing or unparseable.
+The v2 arithmetic fallback also excludes the ``shmem`` field: cgroup v2's
+``file`` counter includes tmpfs/shmem, which is not drop-behind cache.
 """
 import pytest
 
@@ -100,3 +102,23 @@ def test_available_proc_walk_flag(tmp_path, monkeypatch):
     kw = dict(meminfo_path=mi, proc_cgroup_path=pcg, cgroup_v2_root=root, cgroup_v1_mem_root=tmp_path / "nov1")
     assert runner.available_host_ram_bytes(**kw) == 10
     assert runner.available_host_ram_bytes(count_reclaimable_cache=True, **kw) == 70
+
+
+SHMEM_STAT = "anon 100\nsock 4\nfile 70\nfile_dirty 5\nfile_writeback 5\nshmem 40\n"  # clean = 20
+
+
+def test_v2_fallback_subtracts_shmem(tmp_path):
+    # Shmem-heavy fixture with no inactive_file -> the v2 arithmetic fallback runs.
+    # Pre-fix this counted clean shmem as reclaimable file cache (70 - 5 - 5 = 60,
+    # headroom 70); subtracting the shmem field gives clean 20 and headroom 30.
+    d = _mk_cgroup(tmp_path, stat=SHMEM_STAT)
+    assert runner._cgroup_headroom(d / "memory.max", d / "memory.current", d / "memory.stat") == 30
+
+
+def test_inactive_file_path_ignores_shmem(tmp_path):
+    # The preferred inactive_file path is unchanged by the shmem correction:
+    # inactive_file 60 wins outright and the arithmetic terms (including shmem)
+    # are never consulted. 100 - (90 - 60) = 70.
+    both = "file 80\nfile_dirty 0\nfile_writeback 0\nshmem 30\ninactive_file 60\nactive_file 20\n"
+    d = _mk_cgroup(tmp_path, stat=both)
+    assert runner._cgroup_headroom(d / "memory.max", d / "memory.current", d / "memory.stat") == 70

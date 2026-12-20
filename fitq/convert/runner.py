@@ -42,7 +42,10 @@ def _reclaimable_file_cache_bytes(stat_p: Path) -> int | None:
     """Reclaimable (clean) file page cache charged to the cgroup, from ``memory.stat``.
 
     Prefers ``inactive_file`` (present in cgroup v1 and v2 memory.stat); falls back to
-    the v2 arithmetic ``file - file_dirty - file_writeback``. Returns ``None`` when the
+    the v2 arithmetic ``file - file_dirty - file_writeback - shmem`` (v2's ``file``
+    counter includes tmpfs/shmem, which is swap-backed rather than drop-behind cache;
+    the file LRU lists behind the kernel's MemAvailable estimate exclude it). Returns
+    ``None`` when the
     file is unreadable or none of the known field sets parse — callers then keep the
     raw headroom. The kernel reclaims clean file cache before anonymous allocations
     fail, so ``lim - (cur - clean)`` is the honest "can allocate" headroom under a
@@ -59,7 +62,10 @@ def _reclaimable_file_cache_bytes(stat_p: Path) -> int | None:
         if "inactive_file" in fields:
             return max(0, fields["inactive_file"])
         if all(k in fields for k in ("file", "file_dirty", "file_writeback")):
-            return max(0, fields["file"] - fields["file_dirty"] - fields["file_writeback"])
+            clean = fields["file"] - fields["file_dirty"] - fields["file_writeback"]
+            if "shmem" in fields:
+                clean -= fields["shmem"]
+            return max(0, clean)
     except OSError:
         pass
     return None
@@ -245,6 +251,17 @@ def available_host_ram_bytes(
     return min(candidates) if candidates else fallback
 
 
+def count_reclaimable_cache_env() -> bool:
+    """True when ``FITQ_RAM_COUNT_RECLAIMABLE_CACHE=1`` (opt-in; unset/0 keeps raw semantics).
+
+    Gates the cache-counting flag at the MoE cross-layer pipeline guard and the live RAM
+    gauge call sites: on a memory-capped cgroup whose ``memory.current`` is dominated by
+    clean mmap'd source page cache, the raw ``max(0, lim - cur)`` headroom reads ~0 and
+    clamps the pipeline window to K=0 for the whole run, while MemAvailable is healthy.
+    """
+    return os.environ.get("FITQ_RAM_COUNT_RECLAIMABLE_CACHE", "").strip() == "1"
+
+
 def resolve_sens_stream_ram_cap_bytes(
     avail_host_ram: int,
     eff_ram_shards: int,
@@ -278,7 +295,10 @@ def resolve_sens_stream_ram_cap_bytes(
 
 def host_ram_status_bytes(*, meminfo_path: Path | None = None) -> tuple[int | None, int | None, int | None]:
     """Return ``(used_bytes, total_bytes, avail_bytes)`` for host RAM (respecting cgroup caps)."""
-    avail = available_host_ram_bytes(meminfo_path=meminfo_path, fallback=None, use_sysconf_fallback=True)
+    avail = available_host_ram_bytes(
+        meminfo_path=meminfo_path, fallback=None, use_sysconf_fallback=True,
+        count_reclaimable_cache=count_reclaimable_cache_env(),
+    )
     total: int | None = None
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     try:
