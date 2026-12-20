@@ -67,6 +67,7 @@ EXTRA_DEPS: dict[str, tuple[str, ...]] = {
     "fitq2_v16_fused": ("enc/fitq2_common.cuh",),
     "fitq2_v8_fused": ("enc/fitq2_common.cuh",),
     "fitq2_v4_fused": ("enc/fitq2_common.cuh",),
+    "fitq2_fast_cuda": ("enc/fitq2_common.cuh",),
 }
 # NVIDIA-only kernels (not ported to AMD ROCm / HIP).
 # All 4 core FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean.

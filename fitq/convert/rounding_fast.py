@@ -441,12 +441,72 @@ def ldlq_multi_batched(
                 W_work[:, :, i2:].sub_(torch.bmm(E1_buf[:, :, :bw], U_all[:, i1:i2, i2:]))
 
     del W_work, U_all, Ubinv_all, W1_buf, E1_buf, wb_buf, q_buf, diff_buf
-    out: list[torch.Tensor] = []
-    for i, (_, H, q, _) in enumerate(jobs):
+    for i, (_, _, q, _) in enumerate(jobs):
         cap = cap_of.get(id(q))
         if cap is not None:
             cap.states = states_all[i].contiguous()
         q.last_states = states_all[i, :, nb - 1].contiguous()
+
+    # Batched one-sided row-scale refit across all B experts when eligible (0-bit exact with serial refit_row_scales).
+    from fitq.convert.trellis import _TileTrellisQuantizer
+    from fitq.convert.runtime.build import cuda_fast_ops
+
+    ext = cuda_fast_ops(dev) if dev.type == "cuda" else None
+    batched_refit_ok = (
+        ext is not None
+        and B >= 2
+        and all(
+            W_refs[i] is not None
+            and isinstance(jobs[i][2], _TileTrellisQuantizer)
+            and getattr(jobs[i][2], "fp32_scales", False)
+            and getattr(jobs[i][2], "srow_refit", False)
+            and type(jobs[i][2]).refit_row_scales is _TileTrellisQuantizer.refit_row_scales
+            and getattr(jobs[i][2], "s", None) is not None
+            for i in range(B)
+        )
+    )
+    if batched_refit_ok:
+        from fitq.convert.dense_row_shard import ROW_GEMM_CHUNK, mm_row_invariant
+
+        W_ref_b = torch.stack([w.to(device=dev, dtype=torch.float32) for w in W_refs], dim=0).contiguous()
+        s_old_b = torch.stack([jobs[i][2].s.reshape(m).to(device=dev, dtype=torch.float32) for i in range(B)], dim=0).contiguous()
+        shared_h = all(jobs[i][1] is jobs[0][1] for i in range(1, B))
+        if shared_h and m % ROW_GEMM_CHUNK == 0:
+            H0_sym = jobs[0][1].to(device=dev, dtype=torch.float32)
+            H0_sym = (H0_sym + H0_sym.T).mul_(0.5)
+            QH_b = mm_row_invariant(Q_all.view(B * m, n), H0_sym).view(B, m, n)
+        else:
+            QH_b = torch.empty_like(Q_all)
+            h_sym_cache: dict[int, torch.Tensor] = {}
+            for i in range(B):
+                Hi = jobs[i][1]
+                H_sym = h_sym_cache.get(id(Hi))
+                if H_sym is None:
+                    H_sym = Hi.to(device=dev, dtype=torch.float32)
+                    H_sym = (H_sym + H_sym.T).mul_(0.5)
+                    h_sym_cache[id(Hi)] = H_sym
+                QH_b[i] = mm_row_invariant(Q_all[i], H_sym)
+            del h_sym_cache
+        lo, hi = q0.SROW_REFIT_CLAMP
+        f32_min = q0.FP32_NORMAL_MIN
+        if QH_b.dtype == torch.float32 and QH_b.is_contiguous():
+            s_flat, q_flat, _dqh, amb = ext.trellis_refit(
+                QH_b.view(B * m, n), W_ref_b.view(B * m, n), Q_all.view(B * m, n), s_old_b.view(B * m),
+                float(lo), float(hi), float(f32_min), False,
+            )
+            if not amb.item():
+                s_new_b = s_flat.view(B, m)
+                Q_out_b = q_flat.view(B, m, n)
+                out_fast: list[torch.Tensor] = []
+                for i in range(B):
+                    qi = jobs[i][2]
+                    qi.s = s_new_b[i].reshape(qi.s.shape).contiguous()
+                    out_fast.append(Q_out_b[i].contiguous())
+                return out_fast
+        del W_ref_b, s_old_b, QH_b
+
+    out: list[torch.Tensor] = []
+    for i, (_, H, q, _) in enumerate(jobs):
         Q_i = Q_all[i].contiguous()
         if W_refs[i] is not None:
             Q_i = refit_fns[i](W_refs[i], H, Q_i)

@@ -255,46 +255,69 @@ def batch_refit_twosided_scales(
     H_b = (H_b + H_b.transpose(-1, -2)).mul_(0.5)
     s_old = torch.stack([r[2].reshape(M).to(device=dev, dtype=torch.float32) for r in qs_res], dim=0)  # [B, M]
 
+    from fitq.convert.runtime.build import cuda_fast_ops
+
+    ext = cuda_fast_ops(dev)
     QH_b = torch.bmm(Q_b, H_b)  # [B, M, N]
-    # Bounded sub-chunk FP64 reductions to cap peak FP64 VRAM
-    num = torch.empty((B, M), dtype=torch.float64, device=dev)
-    den = torch.empty((B, M), dtype=torch.float64, device=dev)
-    sub_b = max(1, (32 << 20) // max(1, M * N * 8 * 2))
-    for b0 in range(0, B, sub_b):
-        b1 = min(B, b0 + sub_b)
-        qh64 = QH_b[b0:b1].double()
-        num[b0:b1] = (qh64 * W_b[b0:b1].double()).sum(dim=2)
-        den[b0:b1] = (qh64 * Q_b[b0:b1].double()).sum(dim=2)
-        del qh64
+    used_fast = False
+    if (
+        ext is not None
+        and QH_b.dtype == torch.float32
+        and QH_b.is_contiguous()
+        and W_b.is_contiguous()
+        and Q_b.is_contiguous()
+        and s_old.is_contiguous()
+        and N > 0
+    ):
+        s_flat, q_flat, dqh_flat, amb = ext.trellis_refit(
+            QH_b.view(B * M, N), W_b.view(B * M, N), Q_b.view(B * M, N), s_old.view(B * M),
+            float(lo), float(hi), float(f32_min), True,
+        )
+        if not amb.item():
+            s_new = s_flat.view(B, M)
+            Q_out = q_flat.view(B, M, N)
+            dQH = dqh_flat.view(B, M, N)
+            used_fast = True
+    if not used_fast:
+        # Bounded sub-chunk FP64 reductions to cap peak FP64 VRAM
+        num = torch.empty((B, M), dtype=torch.float64, device=dev)
+        den = torch.empty((B, M), dtype=torch.float64, device=dev)
+        sub_b = max(1, (32 << 20) // max(1, M * N * 8 * 2))
+        for b0 in range(0, B, sub_b):
+            b1 = min(B, b0 + sub_b)
+            qh64 = QH_b[b0:b1].double()
+            num[b0:b1] = (qh64 * W_b[b0:b1].double()).sum(dim=2)
+            den[b0:b1] = (qh64 * Q_b[b0:b1].double()).sum(dim=2)
+            del qh64
 
-    valid = (den > 0.0) & (num > 0.0) & torch.isfinite(num) & torch.isfinite(den)
-    alpha_raw = torch.where(valid, num / den.clamp_min(1e-30), torch.ones_like(den))
-    alpha_clamped = alpha_raw.clamp(lo, hi)
+        valid = (den > 0.0) & (num > 0.0) & torch.isfinite(num) & torch.isfinite(den)
+        alpha_raw = torch.where(valid, num / den.clamp_min(1e-30), torch.ones_like(den))
+        alpha_clamped = alpha_raw.clamp(lo, hi)
 
-    s_old64 = s_old.double()
-    s_cand32 = (s_old64 * alpha_clamped).float()
-    alpha_eff64 = torch.where(
-        s_old64 > 0.0,
-        s_cand32.double() / s_old64.clamp_min(1e-30),
-        torch.ones_like(s_old64),
-    )
-    delta_e = (alpha_eff64 - 1.0) * ((alpha_eff64 + 1.0) * den - 2.0 * num)
-    accept = (
-        valid
-        & (s_old64 > 0.0)
-        & torch.isfinite(s_cand32)
-        & (s_cand32 >= f32_min)
-        & torch.isfinite(delta_e)
-        & (delta_e < 0.0)
-    )
-    s_new = torch.where(accept, s_cand32, s_old)
-    Q_out = torch.empty_like(Q_b)
-    for b0 in range(0, B, sub_b):
-        b1 = min(B, b0 + sub_b)
-        q_sc = (Q_b[b0:b1].double() * alpha_eff64[b0:b1, :, None]).float()
-        Q_out[b0:b1] = torch.where(accept[b0:b1, :, None], q_sc, Q_b[b0:b1])
-    dalpha = (alpha_eff64 - 1.0).float()
-    dQH = torch.where(accept[:, :, None], QH_b * dalpha[:, :, None], torch.zeros_like(QH_b))
+        s_old64 = s_old.double()
+        s_cand32 = (s_old64 * alpha_clamped).float()
+        alpha_eff64 = torch.where(
+            s_old64 > 0.0,
+            s_cand32.double() / s_old64.clamp_min(1e-30),
+            torch.ones_like(s_old64),
+        )
+        delta_e = (alpha_eff64 - 1.0) * ((alpha_eff64 + 1.0) * den - 2.0 * num)
+        accept = (
+            valid
+            & (s_old64 > 0.0)
+            & torch.isfinite(s_cand32)
+            & (s_cand32 >= f32_min)
+            & torch.isfinite(delta_e)
+            & (delta_e < 0.0)
+        )
+        s_new = torch.where(accept, s_cand32, s_old)
+        Q_out = torch.empty_like(Q_b)
+        for b0 in range(0, B, sub_b):
+            b1 = min(B, b0 + sub_b)
+            q_sc = (Q_b[b0:b1].double() * alpha_eff64[b0:b1, :, None]).float()
+            Q_out[b0:b1] = torch.where(accept[b0:b1, :, None], q_sc, Q_b[b0:b1])
+        dalpha = (alpha_eff64 - 1.0).float()
+        dQH = torch.where(accept[:, :, None], QH_b * dalpha[:, :, None], torch.zeros_like(QH_b))
     del QH_b
 
     # Batched 2-sided guard: <Ho (D_old + D_new), dQ H> across all B in chunks
@@ -309,10 +332,21 @@ def batch_refit_twosided_scales(
         Ho_sub = (Ho_sub + Ho_sub.transpose(-1, -2)).mul_(0.5)
         Ho_Dsum = torch.bmm(Ho_sub, D_sum[b0:b1])
         del Ho_sub
-        for k_loc in range(b1 - b0):
-            prod64 = Ho_Dsum[k_loc].double() * dQH[b0 + k_loc].double()
-            deltas[b0 + k_loc] = prod64.sum()
-            abss[b0 + k_loc] = prod64.abs().sum()
+        if (
+            ext is not None
+            and Ho_Dsum.dtype == torch.float32
+            and Ho_Dsum.is_contiguous()
+            and dQH.dtype == torch.float32
+            and dQH.is_contiguous()
+        ):
+            d_sub, a_sub = ext.batch_dot_abs_fp64(Ho_Dsum, dQH[b0:b1])
+            deltas[b0:b1] = d_sub
+            abss[b0:b1] = a_sub
+        else:
+            for k_loc in range(b1 - b0):
+                prod64 = Ho_Dsum[k_loc].double() * dQH[b0 + k_loc].double()
+                deltas[b0 + k_loc] = prod64.sum()
+                abss[b0 + k_loc] = prod64.abs().sum()
         del Ho_Dsum
     del D_sum, dQH
 
