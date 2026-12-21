@@ -87,3 +87,19 @@ def test_online_expert_tap_gsum_bit_exact_determinism():
         else:
             assert torch.equal(ref_gsum, tap.gsum), f"OnlineExpertTap.gsum drifted on repeat {rep}"
 
+
+def test_fisher_whole_batch_sharding_preserves_microbatches():
+    """Multi-GPU Fisher sharding must preserve contiguous micro-batches across 1/2/4/8 GPUs."""
+    from fitq.budget.fisher_sens import _shard_whole_batch_positions
+
+    for sh_num in (1, 2, 4, 8):
+        shards = [_shard_whole_batch_positions(256, r, sh_num, 4) for r in range(sh_num)]
+        # Every shard must have exact contiguous 4-row micro-batches [4k, 4k+1, 4k+2, 4k+3].
+        for s in shards:
+            assert len(s) == 256 // sh_num
+            for i in range(0, len(s), 4):
+                assert s[i : i + 4] == [s[i], s[i] + 1, s[i] + 2, s[i] + 3]
+        # Union across shards covers 0..255 exactly once.
+        assert sorted(r for s in shards for r in s) == list(range(256))
+
+
