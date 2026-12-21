@@ -171,7 +171,9 @@ def parse_gpus(spec: str | None) -> list[str]:
     return _orch_parse_gpus(spec, error_cls=QuantizeError)
 
 
-_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup"})
+# --hout-internal is generated with --low-disk to prune committed work files.
+# The actual --hout input and --hout-sums arithmetic remain part of the signature.
+_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup", "--hout-internal"})
 
 
 def _strip_argv_flags(

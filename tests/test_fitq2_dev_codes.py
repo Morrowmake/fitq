@@ -310,6 +310,7 @@ def test_short_ring_geometry_and_cross_snapshot_cli_refusals():
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA GPU required")
 def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
     """Test concurrent CUDA streams, deterministic ties, fitq verify on 2.0-dev, and batched MoE FP32 eval."""
+    from dataclasses import replace
     from fitq.eval_weights import _decode_packed_batch_tensors
     from fitq.format.container import HxFormatError
     from fitq.verify import verify_target
@@ -365,6 +366,9 @@ def test_concurrent_streams_determinism_verify_and_eval_batch_fp32(tmp_path):
             rot_out=1,
             role="moe_down",
         )
+        # A valid non-gated expert has both projections. Keep the two down
+        # tensors as the batch under test, and include a legal square up pair.
+        w.add(replace(rec, name=rec.name.replace(".down_proj.", ".up_proj."), role="moe_up"))
         w.add(rec)
         refs.append(rec.name)
     w.close(_base_meta_20())
