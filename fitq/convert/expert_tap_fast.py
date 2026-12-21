@@ -9,6 +9,7 @@ routed tokens) and fall back cleanly on CPU, non-standard expert modules, or tig
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import sys
@@ -617,15 +618,25 @@ class OnlineExpertTap:
             tm_list = tm_cpu.tolist()
             n_eff_cpu = n_valid_cpu * tm_cpu.to(dtype=torch.long)
             tm_dev = tm_cpu.to(device=self.dev)
-            slot_keep = tm_dev[exp_ids]
-            if bool(slot_keep.any().item()):
-                self.gsum.index_add_(0, exp_ids[slot_keep], w_all[slot_keep].double())
+            if any(c_eff and keep for c_eff, keep in zip(counts_list, tm_list, strict=True)):
                 self.n.add_(counts_valid_t * tm_dev.to(dtype=counts_valid_t.dtype))
         else:
             tm_list = None
             n_eff_cpu = n_valid_cpu
-            self.gsum.index_add_(0, exp_ids, w_all.double())
             self.n.add_(counts_valid_t)
+
+        # Deterministic per-expert routing weight sum in FP64 (zero CUDA atomicAdd).
+        w_cpu = w_all.detach().double().cpu().tolist()
+        gsum_delta = [0.0] * self.E
+        s0_g = 0
+        for e, c_eff in enumerate(counts_list):
+            if c_eff:
+                s1_g = s0_g + c_eff
+                if tm_list is None or tm_list[e]:
+                    gsum_delta[e] = math.fsum(w_cpu[s0_g:s1_g])
+                s0_g = s1_g
+        if any(gsum_delta):
+            self.gsum.add_(torch.tensor(gsum_delta, dtype=torch.float64, device=self.dev))
 
         r_buf, rd_buf = self._r_buf, self._rd_buf
         s0 = 0
