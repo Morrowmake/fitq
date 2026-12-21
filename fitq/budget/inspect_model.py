@@ -614,7 +614,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 for c_emb in _PACKED_TABLE_CODES_20:
                     embed_bytes_packed_20[c_emb] += float(
                         mem.tensor_storage_bytes(
-                            shape, "packed", bits=float(CODES_20[c_emb]["bits"]), scale_bytes_per_row=4,
+                            shape, "packedrow", bits=float(CODES_20[c_emb]["bits"]),
                         )
                     )
                 fixed_text_non_head_bytes += emb_b
@@ -680,7 +680,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 for c_tbl in _PACKED_TABLE_CODES_20:
                     table_bytes_packed_20[c_tbl] += float(
                         mem.tensor_storage_bytes(
-                            shape, "packed", bits=float(CODES_20[c_tbl]["bits"]), scale_bytes_per_row=4,
+                            shape, "packedrow", bits=float(CODES_20[c_tbl]["bits"]),
                         )
                     )
                 host_table_bytes += tb_int8

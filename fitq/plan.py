@@ -70,6 +70,7 @@ def add_targeting_arguments(
     g_opt.add_argument("--fast-conversion", action="store_true",
                        help="Faster conversion (~40%% shorter) with minimal quality impact")
     g_opt.add_argument("--table", default=None, metavar="exact|int8|fq2..fq6",
+                       type=lambda s: s.strip().lower(), choices=automap.valid_table_modes(DEFAULT_FORMAT),
                        help="Host-side lookup table storage (required in 'fitq convert' when model has a table, "
                             "e.g. PLE/Engram): exact | int8 | fq2..fq6")
     g_opt.add_argument("--drafter", "--mtp", dest="drafter", default=automap.rules.DRAFTER_DEFAULT,

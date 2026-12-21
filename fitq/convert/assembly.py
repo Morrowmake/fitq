@@ -659,6 +659,42 @@ def table_key(k: str, unique_leaf: bool) -> str:
     return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
 
 
+def _table_jobs(tables, directory, *, shared, worker_state=None):
+    """Claim entire shards. Only the lead waits for other encoders before assembly."""
+    if not shared:
+        yield from tables
+        return
+    import fcntl
+    from fitq.convert.runtime.workers import RunPhase
+
+    # All workers use the same sorted manifest order. Byte-range locks release on
+    # process death. Hold each through both the part save and its plan sidecar.
+    todo = list(enumerate(tables))
+    with (directory / ".table-locks").open("a+b") as lock:
+        for blocking in (False, True):
+            busy = []
+            for i, name in todo:
+                try:
+                    fcntl.lockf(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB), 1, i)
+                except BlockingIOError:
+                    if blocking:
+                        raise
+                    busy.append((i, name))
+                    continue
+                try:
+                    # During low-disk assembly the writer may already be deleting
+                    # parts. A worker waking up late must never recreate them.
+                    if worker_state is not None:
+                        if json.loads(worker_state.read_bytes())["phase"] != RunPhase.TABLES.value:
+                            return
+                    yield name
+                finally:
+                    fcntl.lockf(lock, fcntl.LOCK_UN, 1, i)
+            if worker_state is not None or not busy:
+                return
+            todo = busy
+
+
 def encode_tables(
     arch,
     st,
@@ -668,19 +704,32 @@ def encode_tables(
     clock,
     chunk_store_cls,
     log,
+    *,
+    worker_state=None,
 ) -> bool:
     """Encode host-side n-gram lookup tables (e.g. PLE / Engram) into TABLE.parts/. Returns unique_leaf."""
     unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
     if a.table != "exact" and tables:
         import numpy as np
         from fitq.format.tables import encode_table_streamed, int8_rows, packed_rows
-        from fitq.format.writer import PrepackedRecord, pack_record, write_plan_sidecar
+        from fitq.format.writer import PrepackedRecord, pack_record, plan_sidecar_path, write_plan_sidecar
         file_names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
+        shared = (len(tables) > 1 and isinstance(a.table_choice, CodeChoice)
+                  and (worker_state is not None or getattr(a, "expert_workers", False)))
+        encoded = 0
         with clock.phase("rounding"):
-            for k in tables:
+            for k in _table_jobs(tables, tstore.dir, shared=shared, worker_state=worker_state):
                 key = table_key(k, unique_leaf)
-                if (tstore.dir / f"{key}.pt").exists():
+                pt_path = tstore.dir / f"{key}.pt"
+                if pt_path.exists():
+                    # A process can stop after committing a part but before its sidecar.
+                    if shared and not plan_sidecar_path(pt_path).exists():
+                        saved = torch.load(pt_path, map_location="cpu", weights_only=False)
+                        if not isinstance(saved, PrepackedRecord) or saved.name != k:
+                            raise ValueError(f"unexpected table part for {k}")
+                        write_plan_sidecar(pt_path, [saved], file_names)
+                        del saved
                     continue
                 tstore.before()
                 c = a.table_choice
@@ -709,11 +758,11 @@ def encode_tables(
                     del E
                     trec = pack_record(trec, file_names)
                 tstore.save(key, trec)
-                pt_path = tstore.dir / f"{key}.pt"
                 if isinstance(trec, PrepackedRecord) and pt_path.is_file():
                     write_plan_sidecar(pt_path, [trec], file_names)
                 del trec
-        log(f"n-gram table: {len(tables)} shards as {a.table}")
+                encoded += 1
+        log(f"n-gram table: {len(tables)} shards as {a.table}, {encoded} encoded here")
     return unique_leaf
 
 
