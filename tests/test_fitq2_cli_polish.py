@@ -117,7 +117,7 @@ def test_format_plan_hides_heuristic_width_breakdown() -> None:
         },
     }
     txt = format_plan_table(base_plan)
-    assert "7.93 GB MTP/drafting" in txt
+    assert "7.93 GB drafter" in txt
     assert "solved per-layer during fitq convert" in txt
     assert "plain8 10.0%" not in txt
 

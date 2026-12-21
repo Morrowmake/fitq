@@ -950,8 +950,9 @@ def _resolve_targeting_budget_20(
 def generate(
     model_dir: Path, *, bpw: float | None = None, target_gb: float | None = None,
     uniform_bits: int | float | None = None,
-    vision: str = "int8",
-    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str = rules.TABLE_DEFAULT,
+    vision: str = rules.VISION_DEFAULT,
+    mtp: str = rules.DRAFTER_DEFAULT, embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
+    require_table: bool = False,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, per_expert: bool | None = None,
     per_expert_global: bool = True,
@@ -1016,12 +1017,22 @@ def generate(
             f"--bits cannot be combined with trunk --role-widths ({roles_s}); "
             "use --bpw/--size with --role-widths or pin all roles with --role-widths alone"
         )
-    for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
+    from fitq.budget.inspect_model import (
+        format_missing_table_error, normalize_drafter_mode, normalize_embedding_mode,
+        normalize_table_mode, normalize_vision_mode,
+    )
+    vision = normalize_vision_mode(vision)
+    mtp = normalize_drafter_mode(mtp)
+    embedding = normalize_embedding_mode(embedding)
+    table_norm = normalize_table_mode(table)
+    for flag, val, valid in (("--vision", vision, (*VALID_VISION, "int8row")),
+                             ("--drafter", mtp, VALID_MTP),
                              ("--embedding", embedding, valid_embedding_modes(fmt)),
-                             ("--table", table, valid_table_modes(fmt)),
                              ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
+    if table_norm is not None and table_norm not in valid_table_modes(fmt):
+        raise AutoMapError(f"--table {table!r}: expected exact | int8 | fq2..fq6")
 
     eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else 1)
     eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
@@ -1034,6 +1045,14 @@ def generate(
         raise AutoMapError(f"--size {target_gb}: must be a finite positive number")
 
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
+    if info.get("has_table") and table_norm is None:
+        if require_table:
+            raise AutoMapError(format_missing_table_error(info))
+        dtypes = list(info.get("table_source_dtypes") or [])
+        is_fp8_tbl = bool(dtypes) and all(d in ("F8_E4M3", "F8_E5M2", "U8", "I8") for d in dtypes)
+        table = "exact" if is_fp8_tbl else rules.TABLE_DEFAULT
+    else:
+        table = table_norm if table_norm is not None else "exact"
     if n_target_specs == 0:
         from fitq.budget.preset_helpers import implied_pinned_bpw, is_all_model_roles_pinned
 
@@ -1630,7 +1649,7 @@ def generate(
         "text_gpu_vram_gib": round(text_weights_bytes / float(mem.GIB), 4),
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
         "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),
-        "has_vision": info["has_vision"], "mtp_mode": mtp,
+        "has_vision": info["has_vision"], "mtp_mode": mtp, "drafter_mode": mtp,
         "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4), "has_mtp": info["has_mtp"],
         "embedding_mode": embedding, "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
         "host_table_gb": round(host_table_bytes / float(mem.GB), 4),

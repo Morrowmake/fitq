@@ -324,12 +324,18 @@ def main(argv=None):
         raise SystemExit(f"--code / --bits / --effort: {e}") from None
     if abs(float(choice.bits_per_weight) - float(a.bits)) > 1e-6:
         raise SystemExit(f"--code {choice.name} is a {choice.bits_per_weight}-bit code, --bits is {a.bits}")
+    if a.vision == "int8":
+        a.vision = "plain8"
+    if a.table == "int8":
+        a.table = "int8row"
+    if a.embedding == "int8":
+        a.embedding = "int8row"
     mtp_choice = ends_choice("mtp", a.mtp, a.kernel, starts=getattr(a, "starts", 1))
     if a.mtp_code:   # explicit MTP code override when --mtp packed4 / keep
         if a.mtp != "packed4":
             raise SystemExit("--mtp-code: only with --mtp packed4")
         mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel, starts=getattr(a, "starts", 1))
-    mtp_choice = None if mtp_choice in ("asshipped", "omit") else mtp_choice   # a CodeChoice: the drafting block packed
+    mtp_choice = None if mtp_choice in ("exact", "asshipped", "omit") else mtp_choice   # CodeChoice or "plain8"
     head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice
     a.table_choice = ends_choice("table", a.table, a.kernel, starts=getattr(a, "starts", 1))
@@ -517,7 +523,8 @@ def main(argv=None):
 
     sig_inputs = dict(recipe=rec, code=choice.describe(), kernels=kernel_sources(),
                       package={"version": fitq_version, "sha256": package_digest()},
-                      precision=precision, mtp_code=mtp_choice.describe() if mtp_choice is not None else None,
+                      precision=precision,
+                      mtp_code=(mtp_choice.describe() if isinstance(mtp_choice, CodeChoice) else (mtp_choice if mtp_choice == "plain8" else None)),
                       **({"role_codes": {r: c if isinstance(c, str) else c.describe()
                                          for r, c in sorted(role_choice.items())}}
                          if role_choice else {}),   # --role-code only: default runs keep their signature

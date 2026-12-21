@@ -142,8 +142,14 @@ def _auto_moe_coverage_rows(model_dir: Path, seq_len: int, base_rows: int) -> in
 
 PIPELINE_STATE_FORMAT = "fitq-pipeline-state/1"
 
-_VISION_TO_DRIVER = {"omit": "omit", "int8": "int8row", "exact": "exact"}
-_MTP_TO_DRIVER = {"omit": "omit", "keep": "packed4"}
+_VISION_TO_DRIVER = {
+    "omit": "omit", "int8": "plain8", "plain8": "plain8", "int8row": "int8row",
+    "exact": "exact", "fq4": "fq4", "fq5": "fq5", "fq6": "fq6",
+}
+_DRAFTER_TO_DRIVER = {
+    "omit": "omit", "exact": "exact", "asshipped": "exact",
+    "int8": "plain8", "plain8": "plain8", "keep": "fq6", "packed4": "fq4",
+}
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -567,24 +573,41 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
 
     valid_tbl = automap.valid_table_modes(fitq_fmt)
-    if opts["table"] not in valid_tbl:
+    if opts["table"] is not None and opts["table"] not in valid_tbl:
         raise QuantizeError(
-            f"--table {opts['table']!r} is not supported in FITQ 2.0; expected one of {valid_tbl}"
+            f"--table {opts['table']!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6"
         )
     valid_emb = automap.valid_embedding_modes(fitq_fmt)
     if opts["embedding"] not in valid_emb:
         raise QuantizeError(
-            f"--embedding {opts['embedding']!r} is not supported in FITQ 2.0; expected one of {valid_emb}"
+            f"--embedding {opts['embedding']!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6"
         )
     raw_head = getattr(a, "head", None)
-    head_override = _validate_end_opt("head", raw_head, fitq_fmt, ("plain8", "int8row", "exact")) if raw_head is not None else None
+    if raw_head is not None:
+        h_norm = "plain8" if str(raw_head).strip().lower() == "int8" else str(raw_head).strip()
+        head_override = _validate_end_opt("head", h_norm, fitq_fmt, ("plain8", "int8row", "exact"))
+    else:
+        head_override = None
     raw_mtp_code = getattr(a, "mtp_code", None)
     if raw_mtp_code is not None:
-        if opts["mtp"] != "keep":
-            raise QuantizeError("--mtp-code requires --mtp keep")
-        mtp_code_val: str | None = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("asshipped",))
+        if opts["drafter"] == "omit":
+            raise QuantizeError("--mtp-code cannot be combined with --drafter omit")
+        mc_norm = str(raw_mtp_code).strip().lower()
+        if mc_norm in ("asshipped", "exact"):
+            opts["drafter"] = opts["mtp"] = "exact"
+            mtp_code_val = None
+        elif mc_norm in ("int8", "plain8"):
+            opts["drafter"] = opts["mtp"] = "int8"
+            mtp_code_val = None
+        else:
+            mtp_code_val = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("exact", "asshipped", "plain8"))
     else:
         mtp_code_val = None
+    driver_drafter_val = (
+        mtp_code_val
+        if mtp_code_val is not None
+        else _DRAFTER_TO_DRIVER.get(opts["drafter"], opts["drafter"])
+    )
     raw_seed = getattr(a, "seed", 0)
     if isinstance(raw_seed, bool):
         raise QuantizeError(f"--seed must be an integer, got {raw_seed!r}")
@@ -673,6 +696,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         info = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
     except automap.AutoMapError as e:
         raise QuantizeError(str(e)) from None
+
+    if info.get("has_table") and opts.get("table") is None:
+        from fitq.budget.inspect_model import format_missing_table_error
+        raise QuantizeError(format_missing_table_error(info))
 
     total_params = info["total_params"]
     is_moe = bool(info["is_moe"] or st.moe)
@@ -1037,11 +1064,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--format", fitq_fmt, "--out", str(conv_out), "--work", str(conv_work),
         "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(eff_calib_bs),
         "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
-        "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
+        "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", driver_drafter_val,
         "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
-    if mtp_code_val is not None:
-        conv_argv += ["--mtp-code", mtp_code_val]
     if seed_explicit:
         conv_argv += ["--seed", str(seed_val)]
     conv_argv += ["--starts", str(starts)]
@@ -1312,10 +1337,9 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
                        help=H("Output sharding in GiB: auto (default: 4 GiB shards when > 8 GiB), 0 (single file), or GIB > 0"))
     g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
                        help=H("Cyclic multi-start count (default: 1; 2 or 4 opt-in)"))
-    g_adv.add_argument("--head", default=None, metavar="plain8|fq6|exact",
-                       help=H("Output layer (lm_head) storage: plain8, fq6, exact, int8row, or CODE[:EFFORT] (default: auto)"))
-    g_adv.add_argument("--mtp-code", default=None, metavar="CODE[:EFFORT]",
-                       help=H("MTP drafting block code when --mtp keep (e.g. fq4, fq5, asshipped; default: 4-bit code)"))
+    g_adv.add_argument("--head", default=None, metavar="int8|fq6|exact",
+                       help=H("Output layer (lm_head) storage: int8, fq6, exact, or CODE[:EFFORT] (default: auto)"))
+    p.add_argument("--mtp-code", default=None, help=argparse.SUPPRESS)
     g_adv.add_argument("--seed", type=int, default=0, action=_ExplicitFlagAction, metavar="N",
                        help=H("Random seed for sensitivity probes and rotation signs (default: 0)"))
     g_adv.add_argument("--width-map", default=None, help=H("Explicit mixed-width map JSON (from 'fitq plan --write-map')"))

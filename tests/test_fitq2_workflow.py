@@ -460,7 +460,7 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     p_i8 = json.loads(r_i8.stdout)
     assert p_fq4["auto_width_map"]["host_table_gb"] < p_i8["auto_width_map"]["host_table_gb"]
 
-    r_emb = _run_q("--embedding", "fq4")
+    r_emb = _run_q("--table", "int8", "--embedding", "fq4")
     assert r_emb.returncode == 0, r_emb.stderr
     p_emb = json.loads(r_emb.stdout)
     assert p_emb["embedding"] == "fq4"

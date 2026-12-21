@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from fitq.convert.cli_args import exact_stored, fp32_ieee, vision_record
+from fitq.convert.cli_args import effective_starts, exact_stored, fp32_ieee, vision_records
 from fitq.convert.runtime.version import deploy_record, version as converter_version
 from fitq.convert.sources import pathfree
 from fitq.format.codes import CodeChoice
@@ -948,14 +948,15 @@ def assemble_and_write(
 
         def exact_records(names_done):
             # Every checkpoint tensor is accounted for: quantised (records), or exact by its role
+            vision_rots = None
             for k in sorted(arch.ck.map):
                 role, kind = st.classify(k)
                 if a.mtp == "omit" and role in ("mtp", "mtp_experts", "mtp_fc"):
                     continue   # --mtp omit: all mtp.* tensors omitted (external drafter; 0 MTP tensors written)
                 if a.vision == "omit" and role == "vision":
                     continue   # --vision omit: all vision-tower tensors omitted (text-only file)
-                if a.mtp == "asshipped" and role in ("mtp", "mtp_experts", "mtp_fc"):
-                    kind = "exact"   # --mtp asshipped: the MTP block as shipped (per-expert tensors too)
+                if a.mtp in ("asshipped", "exact") and role in ("mtp", "mtp_experts", "mtp_fc"):
+                    kind = "exact"   # --mtp exact / asshipped: the MTP block as shipped (per-expert tensors too)
                 if role == "table":
                     kind = a.table
                 if role_choice.get(role) == "exact" or k in prot_exact or f"{k}.weight" in prot_exact:
@@ -970,7 +971,13 @@ def assemble_and_write(
                         continue
                     names_done.add(k)
                     if role == "vision" and a.vision != "exact":
-                        yield vision_record(k, arch.ck.get(k), a.vision)
+                        if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
+                            from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
+                            vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
+                            vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
+                        yield from vision_records(
+                            k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
+                        )
                     else:
                         t_exact = arch.ck.get(k)
                         if (

@@ -224,8 +224,18 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
             vmode = getattr(a, "vision", "exact")
             if vmode == "omit":
                 continue
-            if vmode in ("int8row", "plain8") and len(info["shape"]) == 2 and name.endswith(".weight"):
-                total += numel * 1.0
+            if len(info["shape"]) == 2 and name.endswith(".weight"):
+                if vmode in ("int8", "int8row", "plain8"):
+                    total += numel * 1.0
+                elif vmode != "exact":
+                    from fitq.format.codes import ALL_CODES, code_info
+                    vc = vmode.partition(":")[0]
+                    if vc in ALL_CODES and info["shape"][0] % 16 == 0 and info["shape"][1] % 16 == 0:
+                        total += numel * float(code_info(vc, snapshot="2.0-dev")["bits"]) / 8
+                    else:
+                        total += nb
+                else:
+                    total += nb
             else:
                 total += nb
         else:

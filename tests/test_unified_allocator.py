@@ -375,10 +375,15 @@ def test_ple_ngram_table_defaults_to_int8row_and_mixers_pinned_plain8(tmp_path, 
         if "hyper_connection" in k or ".ple." in k:
             assert w == "8", (k, w)
 
-    # fitq quantize passes --table int8row automatically when model has table tensors
+    # fitq quantize refuses a table model when --table is omitted, and forwards --table int8 -> int8row when given
+    assert quantize.main([
+        "--model", str(fn_dir), "--out", str(tmp_path / "out_fn_miss"), "--text", str(calib),
+        "--bpw", "3.5", "--dry-run",
+    ]) == 2
+    capsys.readouterr()
     assert quantize.main([
         "--model", str(fn_dir), "--out", str(tmp_path / "out_fn"), "--text", str(calib),
-        "--bpw", "3.5", "--dry-run",
+        "--bpw", "3.5", "--table", "int8", "--dry-run",
     ]) == 0
     qp = json.loads(capsys.readouterr().out)
     conv_argv = next(s["argv"] for s in qp["stages"] if s["name"] == "convert")

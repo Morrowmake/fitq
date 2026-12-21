@@ -36,7 +36,7 @@ if TYPE_CHECKING:
 
 LINEAR_RE = r"(^|\.)(fc\d*|[a-z_]*proj[a-z_]*|w[123]|dense)\.weight$"
 PACKED_KINDS = ("fq4", "fq5", "fq6")
-KINDS = ("plain8",) + PACKED_KINDS
+KINDS = ("exact", "int8", "plain8") + PACKED_KINDS
 FORMATS = ("2.0-dev",)
 ROLE = "drafter"
 HOT_VOCAB_RECORD = "hot_vocab"
@@ -416,9 +416,11 @@ def convert(
         raise SystemExit(f"unsupported format {fmt!r}: FITQ 2.0 drafter emits FITQ 2.0 folders only")
     if linear not in KINDS:
         raise SystemExit(
-            f"--linear {linear}: expected one of {' / '.join(KINDS)} "
+            f"--linear {linear}: expected one of exact / int8 / fq6 / fq5 / fq4 "
             f"(other packed codes need input statistics from target taps)"
         )
+    if linear == "int8":
+        linear = "plain8"
     fp32_scales = True
     if device == "auto":
         dev = "cuda" if (linear in PACKED_KINDS and torch.cuda.is_available()) else "cpu"
@@ -516,7 +518,7 @@ def convert(
         file_names = hx.Names(layer_prefix, "mlp.experts", emb_name, head_name)
         from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, validate_rot_in_max
         if rot_in_max is None:
-            eff_rot_in_max = 1 if linear == "plain8" else DEFAULT_ROT_IN_MAX_20
+            eff_rot_in_max = 1 if linear in ("plain8", "exact") else DEFAULT_ROT_IN_MAX_20
         else:
             eff_rot_in_max = validate_rot_in_max(rot_in_max)
         rots = Rotations(seed, dev, eff_rot_in_max, None)
@@ -524,7 +526,7 @@ def convert(
         recs, nlin = [], 0
         for k in names:
             t = ck.get(k)
-            if t.dim() == 2 and rx.search(k[len(prefix):]):
+            if linear != "exact" and t.dim() == 2 and rx.search(k[len(prefix):]):
                 rec, sv = rounded(
                     k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales
                 )
@@ -534,7 +536,7 @@ def convert(
                 nlin += 1
             else:
                 recs.append(ExactTensor(name=k, tensor=t, role=ROLE))
-        if not nlin:
+        if linear != "exact" and not nlin:
             raise SystemExit(
                 f"--linear-re {linear_re!r} matches no 2-D tensor under {prefix!r}: nothing would be rounded"
             )
@@ -612,9 +614,10 @@ def parser() -> argparse.ArgumentParser:
     g_core.add_argument("--out", default=None, help=argparse.SUPPRESS)
     g_core.add_argument(
         "--linear",
-        default="plain8",
+        default="int8",
         choices=KINDS,
-        help="Linear weight code: plain8 (default, unrotated) | fq6 | fq5 | fq4",
+        metavar="exact|int8|fq6|fq5|fq4",
+        help="Linear weight storage: int8 (default, unrotated plain8) | exact | fq6 | fq5 | fq4",
     )
     g_core.add_argument("--hot-vocab", default=None, help="Optional uint32[K] (K %% 128 == 0) hot-vocab binary file to embed")
 

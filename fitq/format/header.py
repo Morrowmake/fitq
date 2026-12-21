@@ -1085,7 +1085,7 @@ def expected_shard_sizes(path_or_header) -> list[int]:
 def classify_shard_group(name: str, entry: dict) -> str:
     """Deterministic storage group for sharded FITQ 2.0 checkpoints (native/core/experts/mtp/vision/tables)."""
     role = str(entry.get("role") or "")
-    if role == "vision":
+    if role == "vision" or name.startswith("VISION.") or str(entry.get("sign_in") or "").startswith("VISION."):
         return "vision"
     if role in ("table", "table_const"):
         return "tables"

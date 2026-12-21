@@ -91,12 +91,16 @@ DRIVER_TO_HEAD_WIDTH: dict[str, str] = {
 }
 
 # Default end/storage policies:
-#   - embed_tokens = int8row (compressed in VRAM on CUDA & Metal)
-#   - PLE n-gram table = int8row (half BF16 size, host-side)
+#   - embed_tokens = int8row (compressed in VRAM on CUDA & Metal; CLI alias: int8)
+#   - host-side lookup table (PLE/Engram) = required via --table when present; internal fallback reference: int8row
+#   - vision tower = fq6 (H=I rotated 6-bit trellis on 16-aligned 2D weights, exact on 1D/conv/unaligned)
+#   - built-in drafter (MTP/NextN/EAGLE) = fq6 (calibrated 6-bit trellis)
 #   - lm_head = plain8 when unmeasured (--alloc fast);
 #               allocatable across {fq4..fq6, plain8} when sensitivity-measured
 EMBEDDING_DEFAULT: str = "int8row"
 TABLE_DEFAULT: str = "int8row"
+VISION_DEFAULT: str = "fq6"
+DRAFTER_DEFAULT: str = "fq6"
 HEAD_FAST_DEFAULT: str = "plain8"
 HEAD_SENSITIVITY_ALLOWED: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
 
