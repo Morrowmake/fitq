@@ -461,25 +461,70 @@ def _apply_hx_layer(
             p_all: torch.nn.Parameter,
             lo_all: torch.Tensor | None,
             is_a8_ex: bool,
+            row_slice: slice | None = None,
         ) -> None:
             nonlocal applied
-            if tuple(w_e.shape) != tuple(p_all.shape[1:]):
+            want_shape = (
+                (int(row_slice.stop - row_slice.start), int(p_all.shape[2]))
+                if row_slice is not None
+                else tuple(p_all.shape[1:])
+            )
+            if tuple(w_e.shape) != want_shape:
                 raise EvalError(
                     f"Layer {layer_idx}: expert {e_idx} {kind_} shape mismatch: "
-                    f"FITQ {tuple(w_e.shape)} != model {tuple(p_all.shape[1:])}"
+                    f"FITQ {tuple(w_e.shape)} != model {want_shape}"
                 )
             w_hi_e = w_e.to(device=p_all.device, dtype=p_all.dtype)
-            p_all.data[e_idx].copy_(w_hi_e)
-            if lo_all is not None and is_a8_ex:
-                lo_all[e_idx].copy_(
-                    (w_e.to(device=p_all.device, dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
-                )
+            if row_slice is None:
+                p_all.data[e_idx].copy_(w_hi_e)
+                if lo_all is not None and is_a8_ex:
+                    lo_all[e_idx].copy_(
+                        (w_e.to(device=p_all.device, dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
+                    )
+            else:
+                p_all.data[e_idx, row_slice].copy_(w_hi_e)
+                if lo_all is not None and is_a8_ex:
+                    lo_all[e_idx, row_slice].copy_(
+                        (w_e.to(device=p_all.device, dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
+                    )
             applied += 1
 
-        for kind, p_all, lo_all, u_list, is_gu in (
-            ("gate_up", p_gu, gu_lo, u_gu_list, True),
-            ("down", p_dn, dn_lo, u_dn_list, False),
-        ):
+        # Build projection specs: fused ('gate_up' or non-gated 'up') OR unfused ('gate' + 'up' stacked into p_gu)
+        ex0 = ex_map[0]
+        if "gate_up" in ex0:
+            proj_specs = [
+                ("gate_up", p_gu, gu_lo, u_gu_list, True, None, True),
+                ("down", p_dn, dn_lo, u_dn_list, False, None, True),
+            ]
+        elif "gate" in ex0 and "up" in ex0:
+            if int(p_gu.shape[1]) % 2 != 0:
+                raise EvalError(
+                    f"Layer {layer_idx}: unfused gate+up experts require even gate_up_proj rows, got {tuple(p_gu.shape)}"
+                )
+            half_n = int(p_gu.shape[1]) // 2
+            if use_a8:
+                for e_chk in range(E):
+                    eg = hx.entry(ex_map[e_chk]["gate"])
+                    eu = hx.entry(ex_map[e_chk]["up"])
+                    rg, ru = int(eg.get("rot_in", 1)), int(eu.get("rot_in", 1))
+                    if (rg, eg.get("sign_in")) != (ru, eu.get("sign_in")):
+                        raise EvalError(
+                            f"Layer {layer_idx}: unfused expert {e_chk} gate/up have mismatched input rotation "
+                            f"(gate rot_in={rg} sign_in={eg.get('sign_in')!r} vs up rot_in={ru} sign_in={eu.get('sign_in')!r}); "
+                            "shared input rotation is required for fused A8 evaluation (or pass --activation a16)"
+                        )
+            proj_specs = [
+                ("gate", p_gu, gu_lo, u_gu_list, True, slice(0, half_n), True),
+                ("up", p_gu, gu_lo, u_gu_list, True, slice(half_n, 2 * half_n), False),
+                ("down", p_dn, dn_lo, u_dn_list, False, None, True),
+            ]
+        else:
+            proj_specs = [
+                ("up", p_gu, gu_lo, u_gu_list, True, None, True),
+                ("down", p_dn, dn_lo, u_dn_list, False, None, True),
+            ]
+
+        for kind, p_all, lo_all, u_list, is_gu, row_sl, bind_u in proj_specs:
             packed_groups: dict[tuple, list[tuple[int, str]]] = {}
             other_items: list[tuple[int, str]] = []
             for e in range(E):
@@ -498,23 +543,29 @@ def _apply_hx_layer(
 
             def _finish_expert(e_i: int, ent_i: dict, w_e: torch.Tensor, is_a8_ex: bool, ckey=None, u_obj=None) -> None:
                 nonlocal any_ex_a8, a8_bound
-                if is_a8_ex:
-                    u_list[e_i] = u_obj
-                    if is_gu:
-                        gu_keys.add(ckey)
-                    any_ex_a8 = True
-                    a8_bound += 1
-                elif is_gu:
-                    gu_keys.add(None)
-                _store_expert(e_i, kind, w_e, p_all, lo_all, is_a8_ex)
+                if bind_u:
+                    if is_a8_ex:
+                        u_list[e_i] = u_obj
+                        if is_gu:
+                            gu_keys.add(ckey)
+                        any_ex_a8 = True
+                        a8_bound += 1
+                    elif is_gu:
+                        gu_keys.add(None)
+                _store_expert(e_i, kind, w_e, p_all, lo_all, is_a8_ex, row_slice=row_sl)
 
+            want_slice_shape = (
+                (int(row_sl.stop - row_sl.start), int(p_all.shape[2]))
+                if row_sl is not None
+                else tuple(p_all.shape[1:])
+            )
             for gkey, items in packed_groups.items():
                 N_g, K_g, rot_in_g, rot_out_g = gkey[1], gkey[2], gkey[6], gkey[7]
                 is_a8_g = bool(use_a8 and rot_in_g > 1)
-                if (N_g, K_g) != tuple(p_all.shape[1:]):
+                if (N_g, K_g) != want_slice_shape:
                     raise EvalError(
                         f"Layer {layer_idx}: expert {items[0][0]} {kind} shape mismatch: "
-                        f"FITQ {(N_g, K_g)} != model {tuple(p_all.shape[1:])}"
+                        f"FITQ {(N_g, K_g)} != model {want_slice_shape}"
                     )
                 for sub, Wr_b in _decode_packed_batch_tensors(hx, items, device=p_all.device):
                     if rot_out_g > 1:
@@ -538,24 +589,35 @@ def _apply_hx_layer(
                     contiguous_e = len(e_idxs) > 0 and e_idxs == list(range(e_idxs[0], e_idxs[0] + len(e_idxs)))
                     if contiguous_e:
                         e0_c, e1_c = e_idxs[0], e_idxs[0] + len(e_idxs)
-                        p_all.data[e0_c:e1_c].copy_(w_hi_b)
-                        if w_lo_b is not None and lo_all is not None:
-                            lo_all[e0_c:e1_c].copy_(w_lo_b)
+                        if row_sl is None:
+                            p_all.data[e0_c:e1_c].copy_(w_hi_b)
+                            if w_lo_b is not None and lo_all is not None:
+                                lo_all[e0_c:e1_c].copy_(w_lo_b)
+                        else:
+                            p_all.data[e0_c:e1_c, row_sl].copy_(w_hi_b)
+                            if w_lo_b is not None and lo_all is not None:
+                                lo_all[e0_c:e1_c, row_sl].copy_(w_lo_b)
                     else:
                         for b_i, e_i in enumerate(e_idxs):
-                            p_all.data[e_i].copy_(w_hi_b[b_i])
-                            if w_lo_b is not None and lo_all is not None:
-                                lo_all[e_i].copy_(w_lo_b[b_i])
+                            if row_sl is None:
+                                p_all.data[e_i].copy_(w_hi_b[b_i])
+                                if w_lo_b is not None and lo_all is not None:
+                                    lo_all[e_i].copy_(w_lo_b[b_i])
+                            else:
+                                p_all.data[e_i, row_sl].copy_(w_hi_b[b_i])
+                                if w_lo_b is not None and lo_all is not None:
+                                    lo_all[e_i, row_sl].copy_(w_lo_b[b_i])
                     for e_i, tn in sub:
-                        if is_a8_g:
-                            ckey, u_obj = _get_u_in(hx.entry(tn), exec_dev)
-                            u_list[e_i] = u_obj
-                            if is_gu:
-                                gu_keys.add(ckey)
-                            any_ex_a8 = True
-                            a8_bound += 1
-                        elif is_gu:
-                            gu_keys.add(None)
+                        if bind_u:
+                            if is_a8_g:
+                                ckey, u_obj = _get_u_in(hx.entry(tn), exec_dev)
+                                u_list[e_i] = u_obj
+                                if is_gu:
+                                    gu_keys.add(ckey)
+                                any_ex_a8 = True
+                                a8_bound += 1
+                            elif is_gu:
+                                gu_keys.add(None)
                         applied += 1
                     del W_b, w_hi_b, w_lo_b, signs_in_b, signs_out_b
 

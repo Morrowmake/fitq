@@ -1295,7 +1295,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_core.add_argument("--eval", action="store_true",
                         help="Auto-run held-out accuracy evaluation after conversion -> <out>/eval_report.json")
     g_core.add_argument("--calib", dest="text", action="append", default=None, metavar="FILE",
-                        help="Custom general calibration data replacing the built-in 7-domain pack (repeatable)")
+                        help="Custom general calibration data replacing the built-in 6-domain pack (repeatable)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitFlagAction,
                         help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
@@ -1671,7 +1671,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_info=probe_info,
         fitq_fmt=str(plan.get("fitq_format") or DEFAULT_FORMAT),
     )
-    calib_parts = [", ".join(a.text) if a.text else "Built-in 7-domain pack (offline)"]
+    calib_parts = [", ".join(a.text) if a.text else "Built-in 6-domain pack (offline)"]
     if getattr(a, "personalize", None):
         calib_parts.append(f"personalized: {a.personalize}")
     calib_desc = " + ".join(calib_parts)

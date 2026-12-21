@@ -301,6 +301,20 @@ class Names:
     routed experts module (``experts``), embedding weight name (``embedding``), and output head name (``head``)."""
 
     KEYS = ("embedding", "experts", "head", "layers")
+    _EXPERT_PROJ_CANON = {
+        "gate_up": "gate_up",
+        "gate_proj": "gate",
+        "gate": "gate",
+        "up_proj": "up",
+        "up": "up",
+        "down_proj": "down",
+        "down": "down",
+    }
+
+    @classmethod
+    def canon_expert_proj(cls, raw: str) -> str:
+        """Normalize fused (``gate_up``/``up``/``down``) or unfused (``gate_proj``/``up_proj``/``down_proj``) names."""
+        return cls._EXPERT_PROJ_CANON[raw]
 
     def __init__(self, layers: str, experts: str, embedding: str, head: str):
         if not all(isinstance(x, str) and x for x in (layers, experts, embedding, head)):
@@ -310,11 +324,12 @@ class Names:
             )
         self.layers, self.experts, self.embedding, self.head = layers, experts, embedding, head
         p, x = re.escape(layers), re.escape(experts)
+        _ex_proj = r"(gate_up|gate_proj|up_proj|down_proj|gate|up|down)(?:\.weight)?"
         self.layer_re = re.compile("^" + p + r"(\d+)\.")
         self.lin_re = re.compile("^" + p + r"(\d+)\.(.+)\.weight$")
-        self.expert_re = re.compile("^" + p + r"(\d+)\." + x + r"\.(\d+)\.(gate_up|up|down)$")
-        self.mtp_expert_re = re.compile(r"^mtp\.layers\.(\d+)\." + x + r"\.(\d+)\.(gate_up|up|down)$")
-        self.short_expert_re = re.compile(x + r"\.(\d+)\.(gate_up|up|down)")
+        self.expert_re = re.compile("^" + p + r"(\d+)\." + x + r"\.(\d+)\." + _ex_proj + "$")
+        self.mtp_expert_re = re.compile(r"^mtp\.layers\.(\d+)\." + x + r"\.(\d+)\." + _ex_proj + "$")
+        self.short_expert_re = re.compile(x + r"\.(\d+)\." + _ex_proj)
 
     def as_dict(self) -> dict:
         return {k: getattr(self, k) for k in self.KEYS}

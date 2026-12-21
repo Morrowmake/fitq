@@ -73,7 +73,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_core.add_argument("-o", "--out", default=None, help="Output directory for healed checkpoint (default: <quant>-healed)")
     g_core.add_argument("--in-place", action="store_true", help="Patch the input checkpoint in place after full verification")
     g_core.add_argument("--personalize", default=None, metavar="PATH", help="Personal sessions (.jsonl/.jsonl.gz or packed dir); auto-enables general guard and reversible rollback sidecar")
-    g_core.add_argument("--calib", dest="text", default=None, metavar="FILE", help="Calibration text (.jsonl/.jsonl.gz/.txt or packed dir; default: bundled 7-domain pack)")
+    g_core.add_argument("--calib", dest="text", default=None, metavar="FILE", help="Calibration text (.jsonl/.jsonl.gz/.txt or packed dir; default: bundled 6-domain pack)")
     p.add_argument("--text", dest="text", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--gpus", default=None, metavar="auto|IDS", help="GPUs to use: auto (default: all visible GPUs unless --device is set) or comma-separated IDs (e.g. 0,1)")
     g_core.add_argument("--revert", default=None, metavar="SIDECAR", help="Revert a healed checkpoint back to its original scales using its rollback sidecar")

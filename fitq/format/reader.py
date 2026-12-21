@@ -754,7 +754,13 @@ class HxFile:
                     raise HxFormatError(f"{name}: an expert must be packed / plain8, got {e['kind']}")
                 key = int(m.group(1)) if m else f"mtp.{int(mt.group(1))}"
                 g = m or mt
-                self._experts.setdefault(key, {}).setdefault(int(g.group(2)), {})[g.group(3)] = name
+                proj = self.names.canon_expert_proj(g.group(3))
+                slot = self._experts.setdefault(key, {}).setdefault(int(g.group(2)), {})
+                if proj in slot:
+                    raise HxFormatError(
+                        f"{name} and {slot[proj]} both map to expert {g.group(2)}.{proj} in layer {key}"
+                    )
+                slot[proj] = name
                 continue
             if name == self.names.head:
                 key = (-1, "lm_head")
@@ -768,13 +774,18 @@ class HxFile:
             self._lin[key] = name
         for l, ex in self._experts.items():
             if sorted(ex) != list(range(len(ex))):
-                raise HxFormatError(f"layer {l}: experts must be 0..E-1, each with gate_up (or up) and down")
+                raise HxFormatError(
+                    f"layer {l}: experts must be 0..E-1, each with gate_up (or gate+up, or up) and down"
+                )
             kind_sets = {frozenset(v) for v in ex.values()}
             if len(kind_sets) != 1 or next(iter(kind_sets)) not in (
                 frozenset({"gate_up", "down"}),
+                frozenset({"gate", "up", "down"}),
                 frozenset({"up", "down"}),
             ):
-                raise HxFormatError(f"layer {l}: experts must be 0..E-1, each with gate_up (or up) and down")
+                raise HxFormatError(
+                    f"layer {l}: experts must be 0..E-1, each with gate_up (or gate+up, or up) and down"
+                )
 
     def linears(self):
         """(layer, name, W fp32 original basis) of every packed / plain8 matrix and table."""
@@ -796,9 +807,16 @@ class HxFile:
         if ex is None:
             return None
         E = len(ex)
-        up_key = "gate_up" if "gate_up" in ex[0] else "up"
+        if "gate_up" in ex[0]:
+            gu = torch.stack([self.weight(ex[e]["gate_up"]) for e in range(E)])
+        elif "gate" in ex[0]:
+            gu = torch.stack(
+                [torch.cat([self.weight(ex[e]["gate"]), self.weight(ex[e]["up"])], dim=0) for e in range(E)]
+            )
+        else:
+            gu = torch.stack([self.weight(ex[e]["up"]) for e in range(E)])
         return {
-            "gate_up_proj": torch.stack([self.weight(ex[e][up_key]) for e in range(E)]),
+            "gate_up_proj": gu,
             "down_proj": torch.stack([self.weight(ex[e]["down"]) for e in range(E)]),
         }
 
@@ -807,9 +825,20 @@ class HxFile:
         m = self.names.short_expert_re.fullmatch(name)
         if m:
             ex = self._experts.get("mtp.0" if layer == "mtp" else layer, {}).get(int(m.group(1)))
-            if ex is None or m.group(2) not in ex:
+            proj = self.names.canon_expert_proj(m.group(2))
+            if ex is None:
                 raise KeyError(f"{self.path}: no routed expert {m.group(1)}.{m.group(2)} in layer {layer!r}")
-            e = self.tensors[ex[m.group(2)]]
+            if proj == "gate_up" and proj not in ex and "gate" in ex and "up" in ex:
+                eg, eu = self.tensors[ex["gate"]], self.tensors[ex["up"]]
+                if (eg.get("rot_in"), eg.get("sign_in")) != (eu.get("rot_in"), eu.get("sign_in")):
+                    raise HxFormatError(
+                        f"{self.path}: unfused expert {m.group(1)} gate/up have mismatched input rotations"
+                    )
+                e = eg
+            elif proj in ex:
+                e = self.tensors[ex[proj]]
+            else:
+                raise KeyError(f"{self.path}: no routed expert {m.group(1)}.{m.group(2)} in layer {layer!r}")
         elif (layer, name) in self._lin:
             e = self.tensors[self._lin[(layer, name)]]
         else:

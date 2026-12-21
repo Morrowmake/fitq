@@ -2667,5 +2667,148 @@ def test_eval_default_batch_size_1_deterministic_zero_padding_noise(tmp_path: Pa
         assert rep_solo["metrics"][k] == dom_code[k], f"doc A mismatch on {k}: solo={rep_solo['metrics'][k]} vs multi={dom_code[k]}"
 
 
+def test_eval_unfused_experts_parity_a8_a16_and_planted_controls(tmp_path: Path):
+    """Unfused FITQ 2.0 routed experts (gate_proj.weight / up_proj.weight / down_proj.weight) decode and
+    evaluate bit-identically to fused (gate_up / down) under both A8 and A16, with planted RED controls."""
+    from fitq.eval_weights import EvalError, _apply_hx_layer
+    from fitq.format.container import write as write_fitq
+    from fitq.format.header import HxFormatError
+    from fitq.format.reader import read as open_fitq
+    from fitq.format.records import Plain8Tensor, SignVector
+
+    E, H, I = 2, 32, 16
+    rot = 16
+    g = torch.Generator().manual_seed(2026)
+
+    in_neg_gu = torch.randint(0, 2, (H,), generator=g, dtype=torch.bool)
+    in_neg_gu_alt = ~in_neg_gu
+    in_neg_dn = torch.randint(0, 2, (I,), generator=g, dtype=torch.bool)
+
+    def _mk_plain8(name: str, w: torch.Tensor, sign_in: str, rot_in: int) -> Plain8Tensor:
+        s_row = (w.abs().amax(dim=-1) / 127.0).clamp_min(1e-6).to(torch.float32)
+        q = torch.round(w / s_row.unsqueeze(-1)).clamp(-128, 127)
+        u8 = (q.to(torch.int32) + 128).to(torch.uint8)
+        return Plain8Tensor(
+            name=name, layer=0, shape=tuple(w.shape), u8=u8, s_row=s_row,
+            sign_in=sign_in, rot_in=rot_in, out_neg=None, rot_out=1, role="expert",
+        )
+
+    w_gates = [torch.randn((I, H), generator=g) for _ in range(E)]
+    w_ups = [torch.randn((I, H), generator=g) for _ in range(E)]
+    w_dns = [torch.randn((H, I), generator=g) for _ in range(E)]
+
+    meta = {
+        "snapshot": "2.0-dev",
+        "partial": None,
+        "a8_block_size": 16,
+        "names": {
+            "layers": "model.layers.",
+            "experts": "mlp.experts",
+            "embedding": "model.embed_tokens.weight",
+            "head": "lm_head.weight",
+        },
+        "model": {"model_type": "qwen4_moe", "config_sha256": "0" * 64},
+    }
+
+    sv_gu = SignVector(key="L0.in.experts.gu", neg=in_neg_gu, block=rot)
+    sv_gu_alt = SignVector(key="L0.in.experts.gu_alt", neg=in_neg_gu_alt, block=rot)
+    sv_dn = SignVector(key="L0.in.experts.dn", neg=in_neg_dn, block=rot)
+
+    fused_recs: list = [sv_gu, sv_dn]
+    unfused_recs: list = [sv_gu, sv_dn]
+    mismatch_recs: list = [sv_gu, sv_gu_alt, sv_dn]
+    for e in range(E):
+        w_gu = torch.cat([w_gates[e], w_ups[e]], dim=0)
+        fused_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.gate_up", w_gu, sv_gu.key, rot))
+        fused_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.down", w_dns[e], sv_dn.key, rot))
+
+        unfused_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.gate_proj.weight", w_gates[e], sv_gu.key, rot))
+        unfused_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.up_proj.weight", w_ups[e], sv_gu.key, rot))
+        unfused_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.down_proj.weight", w_dns[e], sv_dn.key, rot))
+
+        mismatch_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.gate_proj.weight", w_gates[e], sv_gu.key, rot))
+        mismatch_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.up_proj.weight", w_ups[e], sv_gu_alt.key, rot))
+        mismatch_recs.append(_mk_plain8(f"model.layers.0.mlp.experts.{e}.down_proj.weight", w_dns[e], sv_dn.key, rot))
+
+    d_fused = tmp_path / "fused"
+    d_unfused = tmp_path / "unfused"
+    d_mismatch = tmp_path / "mismatch"
+    write_fitq(d_fused, fused_recs, meta)
+    write_fitq(d_unfused, unfused_recs, meta)
+    write_fitq(d_mismatch, mismatch_recs, meta)
+
+    class _FakeExperts(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.num_experts = E
+            self.act_fn = torch.nn.SiLU()
+            self.gate_up_proj = torch.nn.Parameter(torch.zeros(E, 2 * I, H, dtype=torch.bfloat16))
+            self.down_proj = torch.nn.Parameter(torch.zeros(E, H, I, dtype=torch.bfloat16))
+
+        def forward(self, x: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
+            out = torch.zeros_like(x)
+            for e in range(E):
+                gu = torch.nn.functional.linear(x, self.gate_up_proj[e])
+                g_p, u_p = gu.chunk(2, dim=-1)
+                h = torch.nn.functional.silu(g_p) * u_p
+                out = out + top_k_weights[:, e : e + 1] * torch.nn.functional.linear(h, self.down_proj[e])
+            return out
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.experts = _FakeExperts()
+
+    class _FakeArch:
+        dev = torch.device("cpu")
+        def experts(self, layer): return layer.experts
+        def transpose_names(self, layer_idx): return set()
+        def local_renames(self, layer_idx): return {}
+
+    x_in = torch.randn((4, H), generator=g, dtype=torch.bfloat16)
+    tk_idx = torch.tensor([[0, 1]] * 4, dtype=torch.long)
+    tk_w = torch.full((4, 2), 0.5, dtype=torch.bfloat16)
+
+    with open_fitq(d_fused) as hxf, open_fitq(d_unfused) as hxu:
+        # 1. HxFile.experts() and input_rotation() bit-exact parity
+        ef, eu = hxf.experts(0), hxu.experts(0)
+        assert ef is not None and eu is not None
+        assert torch.equal(ef["gate_up_proj"], eu["gate_up_proj"])
+        assert torch.equal(ef["down_proj"], eu["down_proj"])
+        rf_s, rf_b = hxf.input_rotation(0, "mlp.experts.0.gate_up")
+        ru_s, ru_b = hxu.input_rotation(0, "mlp.experts.0.gate_up")
+        assert rf_b == ru_b and torch.equal(rf_s, ru_s)
+
+        # 2. _apply_hx_layer bit-exact parity under BOTH A16 and A8
+        for act_mode in ("a16", "a8"):
+            lf, lu = _FakeLayer(), _FakeLayer()
+            af = _FakeArch()
+            nf, bf = _apply_hx_layer(af, lf, 0, hxf, {}, activation=act_mode)
+            nu, bu = _apply_hx_layer(af, lu, 0, hxu, {}, activation=act_mode)
+            assert nf == 2 * E and nu == 3 * E
+            assert bf == bu
+            assert torch.equal(lf.experts.gate_up_proj, lu.experts.gate_up_proj)
+            assert torch.equal(lf.experts.down_proj, lu.experts.down_proj)
+            yf = lf.experts(x_in, tk_idx, tk_w)
+            yu = lu.experts(x_in, tk_idx, tk_w)
+            assert torch.equal(yf, yu), f"unfused vs fused output mismatch under {act_mode}"
+
+    # 3. Planted-fault control A: mismatched gate/up sign_in MUST refuse under A8, and pass under A16
+    with open_fitq(d_mismatch) as hxm:
+        with pytest.raises(EvalError, match="mismatched input rotation"):
+            _apply_hx_layer(_FakeArch(), _FakeLayer(), 0, hxm, {}, activation="a8")
+        lm_a16 = _FakeLayer()
+        nm, bm = _apply_hx_layer(_FakeArch(), lm_a16, 0, hxm, {}, activation="a16")
+        assert nm == 3 * E and bm == 0
+
+    # 4. Planted-fault control B: duplicate projection mapping on same expert MUST refuse on open
+    dup_recs = list(unfused_recs) + [_mk_plain8("model.layers.0.mlp.experts.0.gate", w_gates[0], sv_gu.key, rot)]
+    d_dup = tmp_path / "dup"
+    write_fitq(d_dup, dup_recs, meta)
+    with pytest.raises(HxFormatError, match="both map to expert 0.gate"):
+        open_fitq(d_dup)
+
+
+
 
 
