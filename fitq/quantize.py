@@ -1000,7 +1000,9 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:
-            conv_argv += ["--hout-sums", "split", "--hout-internal"]
+            conv_argv += ["--hout-sums", "split"]
+            if bool(a.low_disk) and not bool(a.keep_work):
+                conv_argv.append("--hout-internal")
         elif (man_h := Path(hout_dir) / "manifest.json").is_file():
             try:
                 h_doc = json.loads(man_h.read_text(encoding="utf-8"))
