@@ -113,6 +113,7 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
         return [vrec]
     if m == "plain8":
         if tensor.shape[0] % 16 == 0 and tensor.shape[1] % 16 == 0:
+            from fitq.convert.protect import check_recon_guard
             from fitq.format.tables import SCALE_FLOOR
             with torch.no_grad():
                 Ef = tensor.float()
@@ -121,6 +122,16 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
                 if not bool((torch.isfinite(s) & (s > 0)).all()):
                     raise ValueError(f"{name}: non-finite or non-positive fp32 row scale")
                 q = torch.round(Ef / s).clamp(-127, 127) + 0.0
+                Qr = q * s
+                wmse = float((Ef - Qr).pow(2).sum() / Ef.pow(2).sum().clamp_min(1e-30))
+                trig, lim = check_recon_guard("plain8", wmse)
+                if trig:
+                    import sys as _sys
+                    print(
+                        f"  WARNING: recon_guard: {name} (plain8) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
+                        file=_sys.stderr, flush=True,
+                    )
+                    return [ExactTensor(name=name, tensor=tensor, role="vision")]
                 u8 = (q + 128).to(torch.uint8).cpu()
                 s_row = s.view(-1).to(torch.float32).cpu()
             return [Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=u8, s_row=s_row,
@@ -132,6 +143,7 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
         if N % 16 != 0 or K % 16 != 0:
             return [ExactTensor(name=name, tensor=tensor, role="vision")]
         from fitq.convert.drafter import _encode_split_cpu
+        from fitq.convert.protect import check_recon_guard
         from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
         if rots is None:
             dev = "cuda" if torch.cuda.is_available() else "cpu"
@@ -147,12 +159,22 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
             q.fit(Wr, None)
             q.fit_group(Wr, 0)
             if Wr.is_cuda:
-                q.quantize(Wr, 0)
+                Qr = q.quantize(Wr, 0)
                 st = q.last_states
             else:
                 if getattr(choice, "starts", 1) != 1:
                     raise ValueError(f"--vision {mode}: CPU encoding supports --starts 1 only")
                 st = _encode_split_cpu(choice.pm, q._tiles(Wr / q.s))
+                Qr = q._untile(choice.pm.decode(st).to(Wr.dtype), N, K) * q.s
+            wmse = float((Wr - Qr).pow(2).sum() / Wr.pow(2).sum().clamp_min(1e-30))
+            trig, lim = check_recon_guard(code_name, wmse)
+            if trig:
+                import sys as _sys
+                print(
+                    f"  WARNING: recon_guard: {name} ({code_name}) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
+                    file=_sys.stderr, flush=True,
+                )
+                return [ExactTensor(name=name, tensor=tensor, role="vision")]
             states = st.reshape(N // 16, K // 16, choice.nsteps).to(torch.int64).cpu()
             s_row = q.s.view(-1).to(torch.float32).cpu()
         rec = PackedTensor(

@@ -306,11 +306,16 @@ def rounded(
     choice=None,
     *,
     fp32_scales: bool = False,
+    orig_tensor: "torch.Tensor | None" = None,
 ):
-    """(matrix record, sign record) of W [N, K]: rotated W U^T, rounded with H = I (no input statistics)."""
+    """(matrix record, sign record) of W [N, K]: rotated W U^T, rounded with H = I (no input statistics).
+    Automatically promotes to ExactTensor (returning ``(ExactTensor, None)``) if the universal
+    reconstruction-error guard triggers (e.g., near-identity joining projections like ``mtp_linear``)."""
+    import sys as _sys
     import torch
+    from fitq.convert.protect import check_recon_guard
     from fitq.convert.quantizers import Plain8Quantizer
-    from fitq.format.records import PackedTensor, Plain8Tensor, SignVector
+    from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
     N, K = W.shape
     if N % 16 or K % 16:
         raise SystemExit(
@@ -329,7 +334,7 @@ def rounded(
         q.fit(Wr, None)
         q.fit_group(Wr, 0)
         if Wr.is_cuda:
-            q.quantize(Wr, 0)
+            Qr = q.quantize(Wr, 0)
             st = q.last_states
         else:
             if getattr(choice, "starts", 1) != 1:
@@ -337,6 +342,16 @@ def rounded(
                     f"--starts {choice.starts}: CPU drafter encoding supports --starts 1 only; use --device cuda for multi-start"
                 )
             st = _encode_split_cpu(choice.pm, q._tiles(Wr / q.s))
+            Qr = q._untile(choice.pm.decode(st).to(Wr.dtype), N, K) * q.s
+        wmse = float((Wr - Qr).pow(2).sum() / Wr.pow(2).sum().clamp_min(1e-30))
+        trig, lim = check_recon_guard(choice, wmse)
+        if trig:
+            print(
+                f"  WARNING: recon_guard: {name} ({choice.name}) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
+                file=_sys.stderr, flush=True,
+            )
+            exact_t = (orig_tensor if orig_tensor is not None else W).detach().cpu()
+            return ExactTensor(name=name, tensor=exact_t, role=ROLE), None
         states = st.reshape(N // 16, K // 16, choice.nsteps).to(torch.int64).cpu()
         s = q.s.view(-1).to(s_dtype).cpu()
         rec = PackedTensor(
@@ -346,7 +361,16 @@ def rounded(
         return rec, sv
     q = Plain8Quantizer(name, fp32_scales=fp32_scales)
     q.fit_group(Wr, 0)
-    q.quantize(Wr, 0)
+    Qr = q.quantize(Wr, 0)
+    wmse = float((Wr - Qr).pow(2).sum() / Wr.pow(2).sum().clamp_min(1e-30))
+    trig, lim = check_recon_guard("plain8", wmse)
+    if trig:
+        print(
+            f"  WARNING: recon_guard: {name} (plain8) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
+            file=_sys.stderr, flush=True,
+        )
+        exact_t = (orig_tensor if orig_tensor is not None else W).detach().cpu()
+        return ExactTensor(name=name, tensor=exact_t, role=ROLE), None
     u = q.last_u.to(torch.uint8).cpu()
     s = q.s.view(-1).to(s_dtype).cpu()
     rec = Plain8Tensor(
@@ -528,7 +552,8 @@ def convert(
             t = ck.get(k)
             if linear != "exact" and t.dim() == 2 and rx.search(k[len(prefix):]):
                 rec, sv = rounded(
-                    k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales
+                    k, t.float(), linear, rots, file_names.layer_of(k), choice=choice, fp32_scales=fp32_scales,
+                    orig_tensor=t,
                 )
                 recs.append(rec)
                 if sv is not None:
