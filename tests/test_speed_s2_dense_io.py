@@ -459,7 +459,15 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
     }
     assert sorted(ext_shas) == ["layer000.pt", "layer001.pt", "layer002.pt"]
 
-    # 2. Managed work/hout with --hout <work>/hout --low-disk -> prunes strictly layer-by-layer!
+    # 2a. Explicit --hout <work>/hout even WITH --low-disk MUST NEVER prune user-passed --hout!
+    out_keep = tmp_path / "out_keep_in_work"
+    work_keep = tmp_path / "work_keep_in_work"
+    shutil.copytree(ext_hout, work_keep / "hout")
+    driver.main(_argv(out_keep, work_keep, ["--hout", str(work_keep / "hout"), "--low-disk", "--defer-work-cleanup"]))
+    assert verify_target(out_keep)["ok"] is True
+    assert sorted(p.name for p in (work_keep / "hout").glob("layer*.pt")) == ["layer000.pt", "layer001.pt", "layer002.pt"]
+
+    # 2b. Auto-managed internal work/hout (--low-disk --hout-internal) -> prunes strictly layer-by-layer!
     out_mgr = tmp_path / "out_mgr"
     work_mgr = tmp_path / "work_mgr"
     shutil.copytree(ext_hout, work_mgr / "hout")
@@ -475,7 +483,7 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
 
     with monkeypatch.context() as mp:
         mp.setattr(driver, "prune_internal_hout_file", _spy_prune)
-        driver.main(_argv(out_mgr, work_mgr, ["--hout", str(work_mgr / "hout"), "--low-disk", "--defer-work-cleanup"]))
+        driver.main(_argv(out_mgr, work_mgr, ["--hout", str(work_mgr / "hout"), "--low-disk", "--hout-internal", "--defer-work-cleanup"]))
 
     assert verify_target(out_mgr)["ok"] is True
     assert len(remaining_bytes) == 3

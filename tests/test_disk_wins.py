@@ -411,17 +411,17 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     ext_h = tmp_path / "ext_hout"
     ext_h.mkdir()
 
-    # Default (no --keep-work, internal hout): --defer-work-cleanup + --hout-internal
+    # Default (no --low-disk, no --keep-work): --defer-work-cleanup WITHOUT --hout-internal (never silently prune saved hout!)
     a_def = fq.parser().parse_args(["--model", str(m), "--bits", "4", "--out", str(tmp_path / "o1"), "--device", "cpu", "--dry-run"])
     p_def = fq.build_plan(a_def)
     conv_def = next(s["argv"] for s in p_def["stages"] if s["name"] == "convert")
     assert "--defer-work-cleanup" in conv_def
     assert "--keep-work" not in conv_def
-    assert "--hout-internal" in conv_def
+    assert "--hout-internal" not in conv_def
 
-    # External --hout DIR: NO --hout-internal!
+    # External --hout DIR (even with --low-disk): NO --hout-internal!
     a_ext = fq.parser().parse_args([
-        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o2"), "--hout", str(ext_h), "--device", "cpu", "--dry-run",
+        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o2"), "--hout", str(ext_h), "--low-disk", "--device", "cpu", "--dry-run",
     ])
     p_ext = fq.build_plan(a_ext)
     conv_ext = next(s["argv"] for s in p_ext["stages"] if s["name"] == "convert")
@@ -438,13 +438,14 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     assert "--defer-work-cleanup" not in conv_kw
     assert "--low-disk" not in conv_kw
 
-    # Explicit --low-disk: forwarded to driver.py and recorded in plan
+    # Explicit --low-disk (auto-created internal hout): forwards --low-disk AND --hout-internal
     a_ld = fq.parser().parse_args([
         "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o4"), "--low-disk", "--device", "cpu", "--dry-run",
     ])
     p_ld = fq.build_plan(a_ld)
     conv_ld = next(s["argv"] for s in p_ld["stages"] if s["name"] == "convert")
     assert "--low-disk" in conv_ld
+    assert "--hout-internal" in conv_ld
     assert p_ld["low_disk"] is True
 
     # --low-disk + --keep-work: refused loudly by both fitq quantize and driver.main!
@@ -1170,7 +1171,25 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
         assert (hout_ref / f"layer{l:03d}.pt").is_file()
     assert _file_sha256(out_ext / MANIFEST_NAME) == base_sha
 
-    # 3. Simulated crash mid-trunk right after layer 0 commits, saves state, and prunes work/hout/layer000.pt
+    # 2b. Pre-saved work/hout (WITHOUT --low-disk) AND explicit --hout <work>/hout WITH --low-disk NEVER delete layer000.pt!
+    for tag, extra_flags in (
+        ("default_no_low_disk", ["--defer-work-cleanup"]),
+        ("explicit_hout_in_work_low_disk", ["--low-disk", "--defer-work-cleanup"]),
+    ):
+        out_keep = tmp_path / f"out_{tag}"
+        work_keep = tmp_path / f"work_{tag}"
+        shutil.copytree(hout_ref, work_keep / "hout")
+        argv_keep = _base_argv(
+            out_keep,
+            work_keep,
+            (["--hout", str(work_keep / "hout")] if "explicit" in tag else []) + extra_flags,
+        )
+        driver.main(argv_keep)
+        assert verify_target(out_keep)["ok"] is True
+        for l in range(3):
+            assert (work_keep / "hout" / f"layer{l:03d}.pt").is_file(), f"{tag} unexpectedly deleted layer{l:03d}.pt!"
+
+    # 3. Simulated crash mid-trunk right after layer 0 commits, saves state, and prunes work/hout/layer000.pt (under --low-disk --hout-internal)
     class _MidTrunkCrash(RuntimeError):
         pass
 
@@ -1192,7 +1211,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     with monkeypatch.context() as mp:
         mp.setattr(driver, "prune_internal_hout_file", _spy_prune_and_crash)
         with pytest.raises(_MidTrunkCrash):
-            driver.main(_base_argv(out_res, work_res, ["--defer-work-cleanup"]))
+            driver.main(_base_argv(out_res, work_res, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
 
     # Confirm layer 0 committed & pruned layer000.pt while layer 1 & 2 remain on disk!
     assert (work_res / "layers" / "L000.pt").is_file()
@@ -1209,7 +1228,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     shutil.copytree(work_res, work_missing)
     (work_missing / "hout" / "layer001.pt").unlink()
     with pytest.raises(InputError, match="layer 1"):
-        driver.main(_base_argv(tmp_path / "out_fault_missing", work_missing, ["--defer-work-cleanup"]))
+        driver.main(_base_argv(tmp_path / "out_fault_missing", work_missing, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
 
     # 5. Planted fault (RED) #2: corrupt un-assembled layer001.pt (SHA mismatch) -> InputError!
     p1_path = work_res / "hout" / "layer001.pt"
@@ -1217,7 +1236,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     try:
         p1_path.write_bytes(b"corrupted-hout-bytes")
         with pytest.raises(InputError, match="sha256 differs"):
-            driver.main(_base_argv(out_res, work_res, ["--defer-work-cleanup"]))
+            driver.main(_base_argv(out_res, work_res, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
     finally:
         p1_path.write_bytes(p1_orig_bytes)
 
@@ -1233,7 +1252,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
 
     with monkeypatch.context() as mp:
         mp.setattr(driver, "prune_internal_hout_file", _spy_prune_resume)
-        driver.main(_base_argv(out_res, work_res, ["--defer-work-cleanup"]))
+        driver.main(_base_argv(out_res, work_res, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
 
     assert [e[0] for e in resume_events] == ["layer001.pt", "layer002.pt"]
     assert all(e[1] > 0 for e in resume_events)
@@ -1333,11 +1352,12 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
         with pytest.raises(_MidTableCrash):
             driver.main(_tbl_argv(out_crash, work_crash, ["--defer-work-cleanup"]))
 
-    # Confirm strict pre-TABLE cleanup ordering!
+    # Confirm strict pre-TABLE cleanup ordering: streams/ and capture/ are reclaimed before
+    # encode_tables, while pre-existing work/hout/ is preserved without --low-disk!
     assert observed_before_tables == {
         "streams_exists": False,
         "capture_exists": False,
-        "hout_exists": False,
+        "hout_exists": True,
         "head_done_exists": True,
     }
     st_mid = json.loads((work_crash / "state.json").read_text(encoding="utf-8"))
@@ -1346,7 +1366,7 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
     tparts_mid = sorted(p.name for p in (work_crash / "layers" / "TABLE.parts").glob("*.pt"))
     assert len(tparts_mid) == 1
     assert not (work_crash / "streams").exists()
-    assert not (work_crash / "hout").exists()
+    assert (work_crash / "hout" / "layer000.pt").is_file()
 
     # 3. Resume mid-TABLE: Stream MUST NOT be instantiated and work/streams MUST NOT be recreated!
     def _forbid_stream(*_args, **_kwargs):

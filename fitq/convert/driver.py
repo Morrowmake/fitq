@@ -666,14 +666,20 @@ def main(argv=None):
         hsrc = None
     else:
         hdir = Path(a.hout) if a.hout else work / "hout"
-        _hdir_in_work = False
-        try:
-            _wres, _hres_p = work.resolve(), hdir.resolve()
-            _hdir_in_work = (_hres_p != _wres and _hres_p.is_relative_to(_wres))
-        except OSError:
-            pass
-        hout_internal = bool(a.hout is None or getattr(a, "hout_internal", False)
-                             or (getattr(a, "low_disk", False) and _hdir_in_work))
+        _allow_hout_prune = bool(getattr(a, "low_disk", False)) and not bool(a.keep_work)
+        _preexisting_work_hout = bool(a.hout is None and not resumed and (hdir / "manifest.json").exists())
+        hout_internal = bool(
+            _allow_hout_prune
+            and (
+                getattr(a, "hout_internal", False)
+                or (a.hout is None and not _preexisting_work_hout)
+            )
+        )
+        if hout_internal and role != RunRole.WORKER:
+            log(
+                "WARNING: --low-disk active: internal work/hout/layer*.pt files will be deleted after each layer "
+                "commits to save disk space (pass --keep-work or --hout <dir> to preserve saved H_out)."
+            )
         if (resumed and hout_internal and all_hout_assembled
                 and state.get("phase") in (RunPhase.TABLES.value, RunPhase.WRITE.value, RunPhase.DONE.value)
                 and state.get("hout") is not None and not (hdir / "manifest.json").exists()):
