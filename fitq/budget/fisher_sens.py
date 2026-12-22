@@ -509,27 +509,16 @@ def _eval_fused_experts_sorted(
     return torch.cat(parts, dim=0) if parts else torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
 
 
-def _fisher_standin_cache_budget_bytes(num_shards: int, *, max_host_ram_bytes: int | None = None) -> int:
-    """Compute safe per-shard CPU cache budget for reusable Fisher stand-in weights (bytes)."""
-    env_raw = os.environ.get("FITQ_FISHER_STANDIN_CACHE_GIB")
-    if env_raw is not None and env_raw.strip() != "":
-        try:
-            return max(0, int(float(env_raw.strip()) * (1 << 30)))
-        except ValueError:
-            pass
-
-    from fitq.convert.runner import available_host_ram_bytes
-
-    headroom = available_host_ram_bytes(fallback=None)
-    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
-        cap_b = int(max_host_ram_bytes)
-        headroom = cap_b if headroom is None else min(headroom, cap_b)
-    if headroom is None:
-        return 4 << 30
-    if headroom < (8 << 30):
-        return 0
-    per_shard = int((headroom * 0.20) // max(1, int(num_shards)))
-    return min(per_shard, 12 << 30)
+from fitq.budget.sens_chunk import (
+    build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
+    choose_spill_chunk_rows as _should_spill_fisher_acts,
+    chunk_ckpt_enabled as _chunk_ckpt_enabled,
+    fisher_standin_cache_budget_bytes as _fisher_standin_cache_budget_bytes,
+    load_chunk_ckpt as _load_chunk_ckpt,
+    remove_chunk_ckpt as _remove_chunk_ckpt,
+    save_chunk_ckpt as _save_chunk_ckpt,
+    should_stage_g_cur_on_cpu as _should_stage_g_cur_on_cpu,
+)
 
 
 def _fisher_standin_cache_bytes(cache: dict[int, dict[tuple[str, int, str], torch.Tensor]]) -> int:
@@ -572,17 +561,6 @@ class _DiskActSpill:
     def cleanup(self) -> None:
         self._meta.clear()
         shutil.rmtree(self.dir, ignore_errors=True)
-
-
-from fitq.budget.sens_chunk import (
-    build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
-    choose_spill_chunk_rows as _should_spill_fisher_acts,
-    chunk_ckpt_enabled as _chunk_ckpt_enabled,
-    load_chunk_ckpt as _load_chunk_ckpt,
-    remove_chunk_ckpt as _remove_chunk_ckpt,
-    save_chunk_ckpt as _save_chunk_ckpt,
-    should_stage_g_cur_on_cpu as _should_stage_g_cur_on_cpu,
-)
 
 
 def _choose_fisher_chunk_and_batch(
@@ -1334,7 +1312,14 @@ def run_fisher_sensitivity(
             for l_s, _ in sched:
                 remaining_bwd_visits[l_s] += n_chunks
             standin_cache_cpu: dict[int, dict[tuple[str, int, str], torch.Tensor]] = {}
-            max_standin_cache_bytes = _fisher_standin_cache_budget_bytes(sh_num, max_host_ram_bytes=eff_max_host_ram)
+            res_host_b = (
+                (int(n_probes) * int(chunk_rows) * int(S) * int(carry_w) * int(elem_b) * max(1, int(sh_num)))
+                if g_cur_cpu else 0
+            ) + (2 * int(max_layer_bf16_b) if shared_expert_store is not None else 0)
+            max_standin_cache_bytes = _fisher_standin_cache_budget_bytes(
+                sh_num, max_host_ram_bytes=eff_max_host_ram, reserved_host_bytes=res_host_b,
+                n_chunks=n_chunks, is_looped=is_looped, huge_layer_vram=huge_layer_vram,
+            )
             w_dn_col_cache: dict[int, torch.Tensor] = {}
             t_run0 = time.monotonic()
             sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"

@@ -2028,3 +2028,32 @@ def test_unified_expert_transfer_skips_pinned_slots(monkeypatch):
     w = torch.zeros((5, 16, 16), dtype=torch.bfloat16)
     transfers = probe_math._ExpertTransfers(w, torch.device("cuda"), 2, True)
     assert not transfers.slots
+
+
+def test_standin_cache_budget_respects_reserved_host_ram_and_2chunk_huge_moe(monkeypatch):
+    """standin_cache_cpu deducts CPU G_cur + /dev/shm reservations and skips 2-chunk non-looped huge MoEs."""
+    from fitq.budget.sens_chunk import fisher_standin_cache_budget_bytes
+
+    monkeypatch.delenv("FITQ_FISHER_STANDIN_CACHE_GIB", raising=False)
+    # 1. Non-looped huge MoE with 2 chunks (e.g. 32-row chunks): skip 47 GiB duplicate dense cache!
+    assert fisher_standin_cache_budget_bytes(
+        4, avail_host_ram_bytes=236 << 30, reserved_host_bytes=94 << 30,
+        n_chunks=2, is_looped=False, huge_layer_vram=True,
+    ) == 0
+    # 2. Looped model with 2 chunks (revisits each layer 8-16x): keeps cache budget cleanly!
+    b_loop = fisher_standin_cache_budget_bytes(
+        4, avail_host_ram_bytes=236 << 30, reserved_host_bytes=50 << 30,
+        n_chunks=2, is_looped=True, huge_layer_vram=False,
+    )
+    assert b_loop == int(((236 - 50) << 30) * 0.20) // 4
+    # 3. Deducting large reserved_host_bytes drops budget to 0 when remaining headroom < 8 GiB
+    assert fisher_standin_cache_budget_bytes(
+        4, avail_host_ram_bytes=100 << 30, reserved_host_bytes=95 << 30,
+        n_chunks=4, is_looped=False, huge_layer_vram=False,
+    ) == 0
+    # 4. Explicit env override still wins
+    monkeypatch.setenv("FITQ_FISHER_STANDIN_CACHE_GIB", "3.5")
+    assert fisher_standin_cache_budget_bytes(
+        4, avail_host_ram_bytes=236 << 30, reserved_host_bytes=94 << 30,
+        n_chunks=2, is_looped=False, huge_layer_vram=True,
+    ) == int(3.5 * (1 << 30))

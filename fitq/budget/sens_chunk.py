@@ -381,3 +381,44 @@ def remove_chunk_ckpt(out_path: Path, sh_idx: int, sh_num: int) -> None:
     ckpt_p, sha_p = chunk_ckpt_paths(out_path, sh_idx, sh_num)
     ckpt_p.unlink(missing_ok=True)
     sha_p.unlink(missing_ok=True)
+
+
+def fisher_standin_cache_budget_bytes(
+    num_shards: int,
+    *,
+    max_host_ram_bytes: int | None = None,
+    reserved_host_bytes: int = 0,
+    n_chunks: int = 0,
+    is_looped: bool = False,
+    huge_layer_vram: bool = False,
+    avail_host_ram_bytes: int | None = None,
+) -> int:
+    """Compute safe per-shard CPU cache budget for reusable Fisher stand-in weights (bytes).
+
+    Deducts active host-RAM commitments (CPU-staged ``G_cur`` + shared-expert ``/dev/shm`` blobs) before
+    sizing, and skips caching non-expert stand-ins on non-looped huge-MoE runs with ``<= 2`` chunks
+    (where duplicating 40 layers of dense stand-ins across N shards burns ~40-47 GiB RAM to save < 10s).
+    """
+    env_raw = os.environ.get("FITQ_FISHER_STANDIN_CACHE_GIB")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            return max(0, int(float(env_raw.strip()) * (1 << 30)))
+        except ValueError:
+            pass
+    if huge_layer_vram and (not is_looped) and (0 < int(n_chunks) <= 2):
+        return 0
+    headroom = avail_host_ram_bytes
+    if headroom is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        headroom = available_host_ram_bytes(fallback=None)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        cap_b = int(max_host_ram_bytes)
+        headroom = cap_b if headroom is None else min(int(headroom), cap_b)
+    if headroom is None:
+        return 4 << 30
+    headroom = max(0, int(headroom) - max(0, int(reserved_host_bytes)))
+    if headroom < (8 << 30):
+        return 0
+    per_shard = int((headroom * 0.20) // max(1, int(num_shards)))
+    return min(per_shard, 12 << 30)
