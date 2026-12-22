@@ -503,6 +503,69 @@ def test_generic_fallback_pins_non16_tiny_and_mamba_mla_patterns(tmp_path):
     assert "model.layers.0.mlp.odd_up_proj.weight" in info["pinned_non16_exact"]
 
 
+def _llama_header_with_odd_mlp(mdir, rows: int):
+    """Header-only 2-layer Llama whose MLP has ``rows`` rows (a multiple of 16 or not) and calibration tokens."""
+    mdir.mkdir()
+    (mdir / "config.json").write_text(json.dumps({
+        "architectures": ["LlamaForCausalLM"], "model_type": "llama", "num_hidden_layers": 2, "hidden_size": 256,
+        "intermediate_size": rows, "num_attention_heads": 4, "num_key_value_heads": 4, "head_dim": 64, "vocab_size": 512,
+    }))
+    tensors = {n: ([512, 256], "BF16") for n in ("model.embed_tokens.weight", "lm_head.weight")}
+    tensors["model.norm.weight"] = ([256], "BF16")
+    for l in range(2):
+        p = f"model.layers.{l}."
+        for n in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            tensors[f"{p}self_attn.{n}.weight"] = ([256, 256], "BF16")
+        tensors[p + "mlp.gate_proj.weight"] = tensors[p + "mlp.up_proj.weight"] = ([rows, 256], "BF16")
+        tensors[p + "mlp.down_proj.weight"] = ([256, rows], "BF16")
+        for n in ("input_layernorm", "post_attention_layernorm"):
+            tensors[f"{p}{n}.weight"] = ([256], "BF16")
+    _write_st_header(mdir / "model.safetensors", tensors)
+    return mdir
+
+
+def test_unaligned_weight_is_refused_at_plan_time(tmp_path):
+    """convert cannot encode a weight that is not a multiple of 16 x 16: say so before sensitivity and H_out run."""
+    from fitq import quantize
+
+    def plan(mdir, *extra):
+        return quantize.build_plan(quantize.parser().parse_args(
+            [str(mdir), str(tmp_path / "out"), "--device", "cpu", "--dry-run", *extra]))
+
+    odd = _llama_header_with_odd_mlp(tmp_path / "odd", 520)
+    for sizing in (("--bpw", "4"), ("--bits", "4")):
+        with pytest.raises(quantize.QuantizeError, match=r"multiples of 16: model\.layers\.0\.mlp\.\w+\.weight \[.*\+2 more"):
+            plan(odd, *sizing)
+    assert plan(_llama_header_with_odd_mlp(tmp_path / "even", 512), "--bpw", "4")["stages"]   # control
+
+    # a width map that stores them exact is accepted, one that misses a tensor is not
+    groups = {f"model.layers.{l}.mlp.{n}": "exact" for l in range(2) for n in ("gate_proj", "up_proj", "down_proj")}
+    wm = tmp_path / "map.json"
+    wm.write_text(json.dumps({"format": "qf-widthmap/1", "groups": groups}))
+    assert plan(odd, "--width-map", str(wm))["stages"]
+    del groups["model.layers.1.mlp.up_proj"]
+    wm.write_text(json.dumps({"format": "qf-widthmap/1", "groups": groups}))
+    with pytest.raises(quantize.QuantizeError, match=r"multiples of 16: model\.layers\.1\.mlp\.up_proj\.weight \[520, 256\];"):
+        plan(odd, "--width-map", str(wm))
+
+
+def test_unaligned_weight_that_may_be_tiny_is_not_refused():
+    """convert keeps a tensor below 1e-4 of the model, or in a role below 1e-3 of it, exact by itself."""
+    from fitq.budget.inspect_model import unencodable_unaligned_weights
+
+    def check(shape, *, params=1_000_000_000, role="attn", role_bytes=1e9):
+        return unencodable_unaligned_weights({
+            "orig_model_bytes": 2.0 * params, "total_params": params, "protect_role_ckpt_bytes": {role: role_bytes},
+            "pinned_non16_info": {"model.layers.0.x.weight": (role, shape)},
+        })
+
+    assert check([1000, 1000]) == [("model.layers.0.x.weight", [1000, 1000])]
+    assert check([40, 256]) == []                        # tiny tensor
+    assert check([300, 1000], role_bytes=0.0) == []      # tiny role
+    assert check([8, 40, 256], role="experts") != []     # routed experts are never kept exact
+    assert check([40, 256], role="experts") == []        # one expert's gate or up: stacked to 80 rows, which is fine
+
+
 # ---------------------------------------------------------------------------------------------------- 9. fisher_sens end-to-end
 def test_quantize_quality_max_dry_run_and_auto_sensitivity_end_to_end(tmp_path, capsys):
     """fitq quantize --sensitivity-method fisher wires sensitivity -> plan_map -> hout -> convert -> verify,

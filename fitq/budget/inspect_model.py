@@ -351,6 +351,33 @@ def _is_non16_or_tiny_2d(shape: list[int]) -> bool:
     return False
 
 
+def unencodable_unaligned_weights(info: dict, mapped_exact=()) -> list[tuple[str, list[int]]]:
+    """``[(name, shape)]`` of non-16-aligned weights that ``convert`` would try to encode, and stop on.
+
+    ``inspect_model`` counts every non-16-aligned weight as exact, but the width map doesn't list them, so ``convert``
+    gives them the file's code. Only its tiny rule (``fitq.convert.protect``) keeps some of them exact. That rule needs
+    the output size, so this uses upper bounds and returns only weights that cannot be tiny. ``mapped_exact``: units a
+    ``--width-map`` stores exact.
+    """
+    from fitq.convert.protect import ROLE_FRAC, TENSOR_FRAC
+
+    base = max(float(info["orig_model_bytes"]), 2.0 * float(info["total_params"]))
+    role_bytes = Counter(info["protect_role_ckpt_bytes"])
+    for role, shape in info["pinned_non16_info"].values():
+        role_bytes[role] += 2 * math.prod(shape)
+    out = []
+    for name, (role, shape) in info["pinned_non16_info"].items():
+        if role is None or name.removesuffix(".weight") in mapped_exact:
+            continue
+        if role == "experts":   # never tiny; per-expert gate and up are stacked first, so one of them may be unaligned
+            surely_fails = len(shape) == 3
+        else:
+            surely_fails = 2 * math.prod(shape) >= TENSOR_FRAC * base and role_bytes[role] >= ROLE_FRAC * base
+        if surely_fails:
+            out.append((name, shape))
+    return out
+
+
 def _depth_multiplier(layer: int, n_layers: int) -> float:
     """Smooth U-shaped architectural sensitivity multiplier: protects first and last layers most."""
     if n_layers <= 1:
@@ -517,6 +544,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     lm_head_shape: list[int] | None = None
     lm_head_key: str | None = None
     pinned_non16_exact: list[str] = []
+    pinned_non16_info: dict[str, tuple[str | None, list[int]]] = {}   # name -> (settings role, shape)
 
     # dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim, st_role_eff, ckpt_b, is_bfp_16)
     dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int, str, float, bool]] = {}
@@ -595,6 +623,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             role = "other"
             st_kind = "exact"
             pinned_non16_exact.append(name)
+            pinned_non16_info[name] = (st_role, [int(s) for s in shape])
 
         total_params += numel
         role_params[role] += numel
@@ -1015,7 +1044,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             "exact": mtp_bytes_exact, "asshipped": mtp_bytes_exact, "packed4": mtp_bytes_packed["fq4"],
         },
         "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_packed[rules.VISION_DEFAULT],
-        "pinned_non16_exact": pinned_non16_exact,
+        "pinned_non16_exact": pinned_non16_exact, "pinned_non16_info": pinned_non16_info,
         "col_sharded_dims": sorted(set(col_sharded_dims)), "row_sharded_dims": sorted(set(row_sharded_dims)),
         "fused_gate_up_dims": sorted(set(fused_gate_up_dims)),
         "max_layer_params": max_layer_p, "max_linear_dim": max_linear_dim,

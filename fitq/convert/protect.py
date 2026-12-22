@@ -36,6 +36,8 @@ from dataclasses import dataclass, field
 
 from fitq.convert.roles import PACKED_ROLES
 
+TENSOR_FRAC = 1e-4   # tiny-exact: a tensor below this share of the model
+ROLE_FRAC = 1e-3     # tiny-exact: a role whose whole-model total is below this share
 ROW_BYTES = {"exact": None, "int8row": 1.0}   # bytes per value of the row kinds (None: as shipped)
 DTYPE_BYTES = {"BF16": 2, "F16": 2, "F32": 4, "I64": 8, "I32": 4, "U8": 1, "I8": 1, "BOOL": 1}
 
@@ -337,7 +339,7 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
         for k in ck.map
         if hasattr(ck, "blockfp") and ck.blockfp(k) is not None
     )
-    return Protect(mode=a.protect, tensor_frac=1e-4, role_frac=1e-3, small="exact",
+    return Protect(mode=a.protect, tensor_frac=TENSOR_FRAC, role_frac=ROLE_FRAC, small="exact",
                    floor_bits=const["floor_bits"], share_min=const["share_min"], bulk_factor=10.0,
                    floor_choice=floor, file_bytes=total, role_bytes=role_bytes,
                    bulk_share=bulk_s / bulk_w if bulk_w else 1.0, tiny_exempt=exempt,

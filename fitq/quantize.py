@@ -746,6 +746,22 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         from fitq.budget.inspect_model import format_missing_table_error
         raise QuantizeError(format_missing_table_error(info))
 
+    from fitq.budget.inspect_model import unencodable_unaligned_weights
+    mapped_exact: set[str] = set()
+    if a.width_map is not None:
+        from fitq.convert.widthmap import load as _load_width_map
+        try:
+            mapped_exact = {k for k, w in _load_width_map(a.width_map)[0].items() if w == "exact"}
+        except SystemExit as e:
+            raise QuantizeError(str(e)) from None
+    if unaligned := unencodable_unaligned_weights(info, mapped_exact):
+        raise QuantizeError(
+            "convert cannot encode weights whose sides are not multiples of 16: "
+            + ", ".join(f"{n} {s}" for n, s in unaligned[:4])
+            + (f" (+{len(unaligned) - 4} more)" if len(unaligned) > 4 else "")
+            + '; to store them as shipped, set them and their engine group to "exact" in a --width-map'
+        )
+
     total_params = info["total_params"]
     is_moe = bool(info["is_moe"] or st.moe)
     lp_info = info.get("loop_passes")
