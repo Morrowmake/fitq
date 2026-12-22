@@ -79,11 +79,11 @@ class DiskPartRef:
     offset: int = 0
 
 
-_STREAM_CHUNK_BYTES = 64 << 20  # 64 MiB streaming I/O chunk for DiskPartRef
+_STREAM_CHUNK_BYTES = 8 << 20  # One reusable buffer per active stream
 
 
 def _iter_disk_part_chunks(ref: DiskPartRef, chunk_bytes: int = _STREAM_CHUNK_BYTES):
-    """Yield contiguous byte chunks of ``ref`` verifying exact byte count."""
+    """Yield borrowed views, valid until the next iteration. Verify exact byte count."""
     p = Path(ref.path)
     if not p.is_file():
         raise HxFormatError(f"DiskPartRef missing file: {p}")
@@ -93,15 +93,18 @@ def _iter_disk_part_chunks(ref: DiskPartRef, chunk_bytes: int = _STREAM_CHUNK_BY
     with open(p, "rb") as f:
         if ref.offset:
             f.seek(int(ref.offset))
+        if chunk_bytes <= 0:
+            raise ValueError("invalid stream chunk size")
+        buf = memoryview(bytearray(min(chunk_bytes, rem)))
         while rem > 0:
-            buf = f.read(min(chunk_bytes, rem))
-            if not buf:
+            n = f.readinto(buf[:rem])
+            if not n:
                 raise HxFormatError(
                     f"DiskPartRef truncated file {p}: expected {ref.nbytes} bytes at offset {ref.offset}, "
                     f"short by {rem} bytes"
                 )
-            yield buf
-            rem -= len(buf)
+            yield buf[:n]
+            rem -= n
 
 
 def _write_part_to_file(f_dst, dst_off: int, buf, hasher=None) -> None:
@@ -1505,7 +1508,8 @@ def _source_resident_bytes(sources: list[str], job: str) -> list[int]:
                 except OSError:
                     pass
         try:
-            out.append(max(0, int(p.stat().st_size)))
+            scratch = _STREAM_CHUNK_BYTES if job == "put" and p.parent.name == "TABLE.parts" else 0
+            out.append(max(0, int(p.stat().st_size)) + scratch)
         except OSError:
             out.append(0)
     return out

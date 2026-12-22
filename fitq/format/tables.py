@@ -692,7 +692,7 @@ def encode_table_stripe_to_files(
                         )
                     data_u8 = np.ascontiguousarray(packed_w, dtype=np.uint32).view(np.uint8).reshape(-1)
                 else:
-                    sub, _ = int8_rows(name, chunk.to(device), role=role)
+                    sub, _ = int8_rows(name, chunk.to(device), role=role, need_recon=False)
                     data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
                 scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
                 if stripe_hashes is not None:
