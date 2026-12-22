@@ -68,24 +68,109 @@ def _hc_split_sinkhorn(
     return pre, post, comb
 
 
-def _sparse_attn_pytorch(
-    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+def _sparse_attn_chunk(
+    q_c: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, idx_c: torch.Tensor, softmax_scale: float,
 ) -> torch.Tensor:
-    bsz, seqlen, n_heads, head_dim = q.shape
-    k_sel = topk_idxs.shape[-1]
-    if k_sel == 0:
-        return torch.zeros_like(q)
-    valid = topk_idxs >= 0
-    flat_idx = topk_idxs.clamp_min(0).long().reshape(bsz, seqlen * k_sel)
-    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, seqlen, k_sel, head_dim)
-    scores = torch.einsum("bshd,bskd->bshk", q.float(), kv_sel.float()) * float(softmax_scale)
+    bsz, q_len, n_heads, head_dim = q_c.shape
+    k_sel = idx_c.shape[-1]
+    valid = idx_c >= 0
+    flat_idx = idx_c.clamp_min(0).long().reshape(bsz, q_len * k_sel)
+    kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, q_len, k_sel, head_dim)
+    scores = torch.einsum("bshd,bskd->bshk", q_c.float(), kv_sel.float()) * float(softmax_scale)
     valid_m = valid.unsqueeze(2)
     scores = scores.masked_fill(~valid_m, float("-inf"))
     row_max = scores.amax(dim=-1, keepdim=True).clamp_min(-1e30)
     exp_s = torch.where(valid_m, torch.exp(scores - row_max), torch.zeros_like(scores))
     sink_exp = torch.exp(attn_sink.float().view(1, 1, n_heads, 1) - row_max)
-    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q.dtype)
+    probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q_c.dtype)
     return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
+
+
+def _sparse_attn_q_chunk(bsz: int, seqlen: int, n_heads: int, head_dim: int, k_sel: int) -> int:
+    """Choose query chunk length keeping ``_sparse_attn_chunk`` peak VRAM <= ~512 MiB (safe on 16+ GB GPUs)."""
+    # Peak per query token across fwd/bwd: kv_sel (2B+4B) + scores/masked/exp_s (3*4B) + probs (2B) ~= bsz*k_sel*(6*D + 14*H).
+    per_q = max(1, int(bsz) * int(k_sel) * (6 * int(head_dim) + 14 * int(n_heads)))
+    target_b = 512 << 20
+    return max(1, min(int(seqlen), int(target_b // per_q)))
+
+
+class _ChunkedSparseAttnFn(torch.autograd.Function):
+    """Query-chunked sparse attention with O(q_chunk * k_sel * head_dim) VRAM in both fwd & bwd."""
+
+    @staticmethod
+    def forward(
+        ctx, q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor,
+        topk_idxs: torch.Tensor, softmax_scale: float, q_chunk: int,
+    ) -> torch.Tensor:
+        seqlen = q.shape[1]
+        out = torch.empty_like(q)
+        with torch.no_grad():
+            for s0 in range(0, seqlen, q_chunk):
+                s1 = min(seqlen, s0 + q_chunk)
+                out[:, s0:s1] = _sparse_attn_chunk(q[:, s0:s1], kv, attn_sink, topk_idxs[:, s0:s1], softmax_scale)
+        ctx.save_for_backward(q, kv, attn_sink, topk_idxs)
+        ctx.softmax_scale = float(softmax_scale)
+        ctx.q_chunk = int(q_chunk)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        q, kv, attn_sink, topk_idxs = ctx.saved_tensors
+        need_q, need_kv, need_sink = ctx.needs_input_grad[0], ctx.needs_input_grad[1], ctx.needs_input_grad[2]
+        gq = torch.empty_like(q) if need_q else None
+        gkv = torch.zeros_like(kv, dtype=torch.float32) if need_kv else None
+        gsink = torch.zeros_like(attn_sink, dtype=torch.float32) if need_sink else None
+        seqlen = q.shape[1]
+        q_chunk = ctx.q_chunk
+        scale = ctx.softmax_scale
+        for s0 in range(0, seqlen, q_chunk):
+            s1 = min(seqlen, s0 + q_chunk)
+            q_c = q[:, s0:s1].detach().requires_grad_(need_q)
+            kv_c = kv.detach().requires_grad_(need_kv)
+            sink_c = attn_sink.detach().requires_grad_(need_sink)
+            req = [t for t, flag in ((q_c, need_q), (kv_c, need_kv), (sink_c, need_sink)) if flag]
+            if not req:
+                continue
+            with torch.enable_grad():
+                o_c = _sparse_attn_chunk(q_c, kv_c, sink_c, topk_idxs[:, s0:s1], scale)
+                grads = torch.autograd.grad(o_c, req, grad_out[:, s0:s1])
+            gi = 0
+            if need_q:
+                gq[:, s0:s1] = grads[gi]
+                gi += 1
+            if need_kv:
+                gkv.add_(grads[gi].float())
+                gi += 1
+            if need_sink:
+                gsink.add_(grads[gi].float())
+            del q_c, kv_c, sink_c, o_c, grads
+        if gkv is not None and gkv.dtype != kv.dtype:
+            gkv = gkv.to(kv.dtype)
+        if gsink is not None and gsink.dtype != attn_sink.dtype:
+            gsink = gsink.to(attn_sink.dtype)
+        return gq, gkv, gsink, None, None, None
+
+
+def _sparse_attn_pytorch(
+    q: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, topk_idxs: torch.Tensor, softmax_scale: float,
+    *, q_chunk: int | None = None,
+) -> torch.Tensor:
+    bsz, seqlen, n_heads, head_dim = q.shape
+    k_sel = topk_idxs.shape[-1]
+    if k_sel == 0 or seqlen == 0:
+        return torch.zeros_like(q)
+    qc = int(q_chunk) if (q_chunk is not None and int(q_chunk) > 0) else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel)
+    if torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad):
+        if qc < seqlen:
+            return _ChunkedSparseAttnFn.apply(q, kv, attn_sink, topk_idxs, float(softmax_scale), qc)
+        return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, float(softmax_scale))
+    if qc >= seqlen:
+        return _sparse_attn_chunk(q, kv, attn_sink, topk_idxs, float(softmax_scale))
+    out = torch.empty_like(q)
+    for s0 in range(0, seqlen, qc):
+        s1 = min(seqlen, s0 + qc)
+        out[:, s0:s1] = _sparse_attn_chunk(q[:, s0:s1], kv, attn_sink, topk_idxs[:, s0:s1], float(softmax_scale))
+    return out
 
 
 def _get_window_topk_idxs(window_size: int, bsz: int, seqlen: int, device) -> torch.Tensor:
@@ -327,13 +412,34 @@ class DeepSeekV41Indexer(nn.Module):
         if comp_len == 0:
             return torch.empty(bsz, seqlen, 0, dtype=torch.int32, device=x.device), index_k_full
 
-        scores = (torch.einsum("bshd,btd->bsht", q.float(), index_k_full[:, :comp_len].float()).relu() * weights.float().unsqueeze(-1)).sum(dim=2)
-        compress_lens = (torch.arange(1, seqlen + 1, device=x.device) // ratio).unsqueeze(-1)
-        scores = scores.masked_fill(torch.arange(comp_len, device=x.device) >= compress_lens, float("-inf"))
-        if self.uses_candidates and comp_len > self.candidate_topk_blocks * self.candidate_block_size:
-            scores = scores.masked_fill(~_select_candidate_blocks(scores, compress_lens, self.candidate_topk_blocks, self.candidate_block_size), float("-inf"))
-        idxs = scores.topk(min(self.index_topk, comp_len), dim=-1, sorted=False).indices.sort(dim=-1).values
-        return torch.where(idxs < compress_lens, idxs + offset, -1).int(), index_k_full
+        # Index selection produces non-differentiable int32 indices; compute scores under no_grad in query chunks
+        # so long sequences (8K-16K) and backward passes never retain multi-GiB [B, S, H, comp_len] buffers.
+        with torch.no_grad():
+            ik_f = index_k_full[:, :comp_len].detach().float()
+            q_d = q.detach()
+            w_d = weights.detach()
+            per_q = max(1, int(bsz) * int(self.n_heads) * int(comp_len) * 4)
+            q_chk = max(1, min(int(seqlen), int((256 << 20) // per_q)))
+            if q_chk >= seqlen:
+                scores = (torch.einsum("bshd,btd->bsht", q_d.float(), ik_f).relu() * w_d.float().unsqueeze(-1)).sum(dim=2)
+            else:
+                scores = torch.empty((bsz, seqlen, comp_len), dtype=torch.float32, device=x.device)
+                for s0 in range(0, seqlen, q_chk):
+                    s1 = min(seqlen, s0 + q_chk)
+                    scores[:, s0:s1] = (
+                        torch.einsum("bshd,btd->bsht", q_d[:, s0:s1].float(), ik_f).relu()
+                        * w_d[:, s0:s1].float().unsqueeze(-1)
+                    ).sum(dim=2)
+            compress_lens = (torch.arange(1, seqlen + 1, device=x.device) // ratio).unsqueeze(-1)
+            scores = scores.masked_fill(torch.arange(comp_len, device=x.device) >= compress_lens, float("-inf"))
+            if self.uses_candidates and comp_len > self.candidate_topk_blocks * self.candidate_block_size:
+                scores = scores.masked_fill(
+                    ~_select_candidate_blocks(scores, compress_lens, self.candidate_topk_blocks, self.candidate_block_size),
+                    float("-inf"),
+                )
+            idxs = scores.topk(min(self.index_topk, comp_len), dim=-1, sorted=False).indices.sort(dim=-1).values
+            out_idxs = torch.where(idxs < compress_lens, idxs + offset, -1).int()
+        return out_idxs, index_k_full
 
 
 class DeepSeekV41Attention(nn.Module):

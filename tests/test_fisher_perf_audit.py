@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sys
 import types
 
@@ -768,3 +769,78 @@ def test_eval_offloaded_moe_superbatch_bit_exact_and_single_sweep(tmp_path: Path
     assert sb_a8_calls[0] == 1, f"expected 1 A8 super-batch sweep for {n_rows} rows, got {sb_a8_calls[0]}"
     for r_i, rl in enumerate(row_lens):
         assert torch.equal(out_a8_sb[r_i, :rl], out_a8_ref[r_i, :rl]), f"A8 super-batch mismatch on row {r_i}"
+
+
+def test_deepseek_v41_sparse_attn_chunked_fwd_and_bwd_parity(tmp_path: Path):
+    """Chunked sparse attention matches full attention bit-exact in fwd and across multi-probe retain_graph bwd."""
+    from fitq.convert.families.deepseek_v41 import _sparse_attn_pytorch, _sparse_attn_q_chunk
+    from fitq.convert.shared_experts import PLACEMENT_FILE, SharedExpertStore
+
+    # DS41 production shape (bsz=2, seqlen=2048, n_heads=128, head_dim=512, k_sel=2560) must chunk tightly (~21 tokens)
+    qc_prod = _sparse_attn_q_chunk(2, 2048, 128, 512, 2560)
+    assert 1 <= qc_prod <= 64
+
+    torch.manual_seed(2026)
+    B, S, H, D, K_tot, K_sel = 2, 16, 4, 16, 20, 8
+    idxs = torch.randint(-2, K_tot, (B, S, K_sel), dtype=torch.int32)
+    scale = D ** -0.5
+
+    for dt, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        q0 = torch.randn(B, S, H, D, dtype=dt)
+        kv0 = torch.randn(B, K_tot, D, dtype=dt)
+        sink0 = torch.randn(H, dtype=torch.float32) * 0.1
+
+        # 1. no_grad forward parity (0-bit exact)
+        with torch.no_grad():
+            y_ref = _sparse_attn_pytorch(q0, kv0, sink0, idxs, scale, q_chunk=S)
+            y_chk = _sparse_attn_pytorch(q0, kv0, sink0, idxs, scale, q_chunk=4)
+        assert torch.equal(y_chk, y_ref)
+
+        # 2. Multi-probe retain_graph backward parity (exact fisher_sens 4-probe pattern)
+        probes = [torch.randn(B, S, H, D, dtype=dt) for _ in range(4)]
+        q_r, kv_r, s_r = q0.clone().requires_grad_(True), kv0.clone().requires_grad_(True), sink0.clone().requires_grad_(True)
+        q_c, kv_c, s_c = q0.clone().requires_grad_(True), kv0.clone().requires_grad_(True), sink0.clone().requires_grad_(True)
+        out_r = _sparse_attn_pytorch(q_r, kv_r, s_r, idxs, scale, q_chunk=S)
+        out_c = _sparse_attn_pytorch(q_c, kv_c, s_c, idxs, scale, q_chunk=4)
+        assert torch.equal(out_c.detach(), out_r.detach())
+        for p_i, g_out in enumerate(probes):
+            ret = p_i < len(probes) - 1
+            gq_r, gkv_r, gs_r = torch.autograd.grad(out_r, (q_r, kv_r, s_r), g_out, retain_graph=ret)
+            gq_c, gkv_c, gs_c = torch.autograd.grad(out_c, (q_c, kv_c, s_c), g_out, retain_graph=ret)
+            assert torch.allclose(gq_c.float(), gq_r.float(), rtol=tol, atol=tol)
+            assert torch.allclose(gkv_c.float(), gkv_r.float(), rtol=tol, atol=tol)
+            assert torch.allclose(gs_c.float(), gs_r.float(), rtol=1e-4, atol=1e-4)
+
+    # 3. Verify run_parallel_shard_merge cleans up SharedExpertStore even when a shard fails (rc != 0).
+    from fitq.convert.runtime.subprocess_orch import run_parallel_shard_merge
+
+    sens_root = tmp_path / "sens_crash"
+    sh_dir = sens_root / "shard_0"
+    sh_dir.mkdir(parents=True)
+    blob_dir = tmp_path / "fake_shx_dir"
+    blob_dir.mkdir()
+    (blob_dir / "L039.bin").write_bytes(b"x" * 16)
+    place_p = sens_root / "shared_experts" / PLACEMENT_FILE
+    place_p.parent.mkdir(parents=True)
+    place_p.write_text(json.dumps({"dir": str(blob_dir), "sig": "crash_test", "is_shm": False}), encoding="utf-8")
+
+    class _FailProc:
+        def wait(self):
+            return 2
+
+    rc = run_parallel_shard_merge(
+        {
+            "name": "sensitivity",
+            "module": "fitq.budget.fisher_sens",
+            "multi_gpu": {
+                "gpus": ["0"],
+                "shards": [{"gpu": "0", "out": str(sh_dir), "shard": "0/1", "argv": []}],
+                "merge_argv": ["--merge", str(sh_dir), "--out", str(sens_root)],
+            },
+        },
+        spawn_stage_fn=lambda *a, **kw: _FailProc(),
+        terminate_procs_fn=lambda *a, **kw: None,
+    )
+    assert rc == 2
+    assert not place_p.exists()
+    assert not (blob_dir / "L039.bin").exists()

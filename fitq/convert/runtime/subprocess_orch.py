@@ -656,6 +656,16 @@ def run_parallel_shard_merge(
                     print(f"[fitq quantize] cleaned up {removed} sensitivity transient dir(s) after verifying {sens_p}", flush=True)
         return merge_rc
     finally:
+        if is_sens or is_hout:
+            try:
+                from fitq.convert.shared_experts import cleanup_shared_experts_dirs
+
+                shx_dirs = [Path(sh["out"]).parent for ws in waves for sh in ws if sh.get("out")]
+                if merge_out_dir is not None:
+                    shx_dirs.append(merge_out_dir)
+                cleanup_shared_experts_dirs(shx_dirs)
+            except Exception:
+                pass
         _shm_cm.__exit__(None, None, None)
         if shm_clean_dir is not None:
             shutil.rmtree(shm_clean_dir, ignore_errors=True)
