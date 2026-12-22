@@ -393,13 +393,13 @@
     "models": [
       "Qwen3.8-Flash-Next"
     ],
-    "source": "one release's members: sibling answers are allowed only within one generation (sampletext/arms.py --answers-from)"
+    "source": "sibling model family members sharing the same base generation"
   },
   "memory": {
     "kv_bytes_per_token": "(count('full_attention') + mtp_num_hidden_layers) * (2 * num_key_value_heads * head_dim * 2 + indexer_kv_heads * indexer_head_dim * 2 + indexer_kv_heads * indexer_head_dim * 2 // indexer_compress_ratio)",
     "kv_bytes_per_token_check": {
       "bytes": 30784,
-      "source": "engine/fitq/README.md:222 (FITQ engine, bf16 conversation memory)"
+      "source": "BF16 KV cache + compressed indexer cache formula per token"
     },
     "host_side": {
       "contains": [

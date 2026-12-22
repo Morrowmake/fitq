@@ -871,7 +871,7 @@ class CaptureShardCoordinator:
                                     recd.on = False
                                 try:
                                     if tap is None:
-                                        tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader))
+                                        tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader), force_fp64=hooks._force_fp64)
                                         tap.valid_mask = vm_b
                                         tap.pair(fwd, self.arch.embed(st_s.ids[rows]) if l == 0 else hx.to(self.dev), xt)
                                     else:

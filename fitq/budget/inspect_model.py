@@ -600,6 +600,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         role_params[role] += numel
         is_host_only = (
             role in ("table", "vision", "mtp")
+            or st_role == "table_const"
             or (st is not None and st.host_side(name))
         )
         if layer is not None and not is_host_only:
@@ -687,7 +688,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                     )
                 host_table_bytes += tb_int8
                 host_table_params += numel
-            elif st is not None and st.host_side(name):
+            elif st_role == "table_const" or (st is not None and st.host_side(name)):
                 hc_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 host_table_const_bytes += hc_b
                 host_table_bytes += hc_b

@@ -631,7 +631,19 @@ def main(argv=None):
         from fitq.convert.shared_experts import estimate_layer_expert_bytes, resolve_shared_experts_store
 
         if not a.worker:
-            _reap_shm()
+            from fitq.convert.runtime.workers import PLACEMENT as _STREAM_PLACEMENT
+            _preserve_shm: set[Path] = set()
+            _place_p = tdir / "streams" / _STREAM_PLACEMENT
+            if _place_p.is_file():
+                try:
+                    _pdoc = json.loads(_place_p.read_text(encoding="utf-8"))
+                    if isinstance(_pdoc, dict):
+                        for _pk in ("h0", "h1"):
+                            if _pdoc.get(_pk):
+                                _preserve_shm.add(Path(_pdoc[_pk]))
+                except (OSError, json.JSONDecodeError, TypeError):
+                    pass
+            _reap_shm(preserve=_preserve_shm)
         shared_expert_store, shared_experts_shm_dir = resolve_shared_experts_store(
             tdir=tdir,
             work=work,
@@ -1565,7 +1577,7 @@ def main(argv=None):
                                     recd.on = False
                                 try:
                                     if tap is None:   # first batch: the leader map exists only after its forward
-                                        tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader))
+                                        tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader), force_fp64=hooks._force_fp64)
                                         tap.valid_mask = vm_b
                                         tap.pair(fwd, arch.embed(st.ids[rows]) if l == 0 else hx.to(dev), xt)
                                     else:
@@ -1661,7 +1673,8 @@ def main(argv=None):
                             torch.cuda.empty_cache()
                     prof.stop(_ps)
                 if fuse_up and "t" in utap:
-                    hres["up"] = upstream_report(l, utap.pop("t").result(), hres)
+                    _keep64 = {k for k, v in hres["H"].items() if v.dtype == torch.float64}
+                    hres["up"] = upstream_report(l, utap.pop("t").result(h_n=hres.get("n"), keep_fp64=_keep64), hres)
                 if (a.record_to and l in todo and not looped and hres is not None
                         and not (work / "layers" / f"L{l:03d}.pt").exists()):
                     capd.mkdir(parents=True, exist_ok=True)

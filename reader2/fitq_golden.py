@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""The fitq-golden/1 expectations format (vectors/README.md): per-kind keys, value spelling, --check, --vectors."""
+"""The fitq-golden/1 expectations format (vectors_v2/README.md): per-kind keys, value spelling, --check, --vectors-v2."""
 from __future__ import annotations
 
 import argparse

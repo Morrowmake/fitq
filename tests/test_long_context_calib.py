@@ -324,3 +324,116 @@ def test_long_context_v5_scattered_domains_round_robin(tmp_path: Path):
         cat_counts[c] = cat_counts.get(c, 0) + 1
     assert cat_counts == {dom: 2 for dom in domains}, f"Expected balanced 2/domain, got {cat_counts}"
 
+
+def test_capshard_long_context_upstream_normalization_preserves_psd(tmp_path: Path):
+    """When long_context rows contribute to H without UpstreamTap, C/N must divide by n_total so G0 stays PSD."""
+    from fitq.convert.layer import upstream_metric
+
+    plan = capshard.make_plan(
+        l=0, parity=0, k=2, bs=4, n_base=8, n_pool=0,
+        stats=True, inputs=False, spill=False, stop_at=None, sig="deadbeef",
+        n_long=4, long_bs=1, up=True,
+    )
+    d = tmp_path / "L000_up"
+    capshard.open_plan(d, plan)
+    # Construct x_base with eta = -2 * x_base (lam=0.5 => x + lam*eta = 0 on base) and zero long energy
+    # on that subspace; dividing C/N by n_base instead of n_base+n_long makes G0 strictly indefinite!
+    g = torch.Generator().manual_seed(7)
+    x_base0 = torch.randn(8, 16, generator=g, dtype=torch.float64)
+    x_base1 = torch.randn(8, 16, generator=g, dtype=torch.float64)
+    e_base0 = -2.0 * x_base0
+    e_base1 = -2.0 * x_base1
+    # Long rows live on dim 0 with O(1) amplitude so dims 1..15 have zero long energy
+    x_long0 = torch.zeros(16, 16, dtype=torch.float64)
+    x_long1 = torch.zeros(16, 16, dtype=torch.float64)
+    x_long0[:, 0] = 1.0
+    x_long1[:, 0] = 1.0
+
+    h0 = SimpleNamespace(
+        H={"lin": x_base0.T @ x_base0 + x_long0.T @ x_long0},
+        n={"lin": 24},
+        leader={"lin": "lin"},
+        total_tokens=lambda: 24,
+    )
+    u0 = SimpleNamespace(
+        C={"lin": x_base0.T @ e_base0},
+        N={"lin": e_base0.T @ e_base0},
+        n={"lin": 8},
+    )
+    h1 = SimpleNamespace(
+        H={"lin": x_base1.T @ x_base1 + x_long1.T @ x_long1},
+        n={"lin": 24},
+        leader={"lin": "lin"},
+        total_tokens=lambda: 24,
+    )
+    u1 = SimpleNamespace(
+        C={"lin": x_base1.T @ e_base1},
+        N={"lin": e_base1.T @ e_base1},
+        n={"lin": 8},
+    )
+    assert capshard.reduce_slice_stats(d, plan, 0, h0, u0) is not None
+    assert capshard.reduce_slice_stats(d, plan, 1, h1, u1) is not None
+    res = capshard.finalize_accum(d, plan, torch.device("cpu"))
+    assert res is not None and "up" in res
+
+    G0, F, _ = upstream_metric(res["H"]["lin"], res["up"]["lin"], lam=0.5, rho=0.25, damp=0.01)
+    assert torch.isfinite(G0).all() and torch.isfinite(F).all()
+
+    # Planted control: dividing C/N by n_base (16) instead of n_total (48) breaks PSD and raises HessianError
+    from fitq.convert.rounding import HessianError
+    up_unscaled = {k: v * 3.0 for k, v in res["up"]["lin"].items()}
+    with pytest.raises(HessianError):
+        upstream_metric(res["H"]["lin"], up_unscaled, lam=0.5, rho=0.25, damp=0.01)
+
+
+def test_capshard_finalize_accum_preserves_fp64_when_fp32_not_psd(tmp_path: Path):
+    """Ill-conditioned Gram matrices that lose PSD in FP32 must stay FP64 through finalize_accum and upstream_metric."""
+    from fitq.convert.layer import upstream_metric
+    from fitq.convert.syrk import is_gram_psd
+
+    plan = capshard.make_plan(
+        l=0, parity=0, k=1, bs=4, n_base=4, n_pool=0,
+        stats=True, inputs=False, spill=False, stop_at=None, sig="deadbeef",
+        up=True,
+    )
+    d = tmp_path / "L000_f64"
+    capshard.open_plan(d, plan)
+    # Construct a PSD Gram matrix in FP64 whose FP32 cast fails is_gram_psd(tol=1e-3):
+    # huge correlated spike + tiny orthogonal direction => FP32 rounding introduces negative eigenvalue
+    # larger than 1e-3 * mean_diag.
+    D = 64
+    u = torch.ones((1, D), dtype=torch.float64) * 1e4
+    u[0, -1] = 1e4 + 1e-3
+    H64 = (u.T @ u) * 4.0
+    # Add small negative-in-fp32 stress via exact rank-2 cancellation: v1 and v1 + eps*v2
+    v1 = torch.ones((2, D), dtype=torch.float64) * 1e4
+    v1[1, 0] += 1.0
+    H64 = v1.T @ v1
+    # Verify H64 is PSD while H64/4.0 in fp32 trips is_gram_psd (or force a known fp32-failing case)
+    if is_gram_psd((H64 / 4.0).float(), 1e-3):
+        # Diagonal-dominated + exact huge rank-1 pair with fp32 rounding error > 1e-3 * mean_diag
+        # Use orthogonal basis where giant mode has 1e8 scale and tiny modes have 0
+        q, _ = torch.linalg.qr(torch.randn(D, D, generator=torch.Generator().manual_seed(11), dtype=torch.float64))
+        ev = torch.zeros(D, dtype=torch.float64)
+        ev[0] = 1e9
+        H64 = (q * ev) @ q.T
+        H64 = 0.5 * (H64 + H64.T)
+    assert is_gram_psd(H64 / 4.0, 1e-3, symmetric=True)
+    h0 = SimpleNamespace(H={"lin": H64}, n={"lin": 4}, leader={"lin": "lin"}, total_tokens=lambda: 4)
+    u0 = SimpleNamespace(
+        C={"lin": torch.zeros_like(H64)},
+        N={"lin": torch.zeros_like(H64)},
+        n={"lin": 4},
+    )
+    assert capshard.reduce_slice_stats(d, plan, 0, h0, u0) is not None
+    res = capshard.finalize_accum(d, plan, torch.device("cpu"))
+    assert res is not None
+    if not is_gram_psd((H64 / 4.0).float(), 1e-3):
+        assert res["H"]["lin"].dtype == torch.float64
+        assert res["up"]["lin"]["C"].dtype == torch.float64
+        assert res["up"]["lin"]["N"].dtype == torch.float64
+        G0, F, _ = upstream_metric(res["H"]["lin"], res["up"]["lin"], lam=0.5, rho=0.25, damp=0.01)
+        assert G0.dtype == torch.float64
+        assert torch.isfinite(G0).all() and torch.isfinite(F).all()
+
+

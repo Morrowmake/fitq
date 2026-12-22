@@ -84,6 +84,9 @@ def resolve_auto_stream_roots(
         if auto_dir is not None and not auto_dir.is_dir() and not resumed:
             rec.unlink(missing_ok=True)
         else:
+            if auto_dir is not None and auto_dir.is_dir() and not is_worker:
+                from fitq.convert.runtime.ux import write_shm_owner_meta
+                write_shm_owner_meta(auto_dir, kind="streams")
             return {0: r0, 1: r1}, auto_dir
     disk_dir = Path(tdir) / "streams"
     if disk_dir.is_dir() and any(disk_dir.glob("*.h[01].bin")):
@@ -753,8 +756,10 @@ def encode_tables(
                     E = arch.ck.get(k).to(dev)
                     if isinstance(c, CodeChoice):   # packedrow
                         trec, _ = packed_rows(k, E, role="table", device=dev, choice=c, need_recon=False)
+                    elif c == "int8row":
+                        trec, _ = int8_rows(k, E, role="table")
                     else:
-                        trec, _ = (int8_rows if c == "int8row" else int6_rows)(k, E, role="table")
+                        raise ValueError(f"unsupported table mode {c!r} for {k}")
                     del E
                     trec = pack_record(trec, file_names)
                 tstore.save(key, trec)

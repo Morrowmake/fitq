@@ -233,7 +233,7 @@
     "models": [
       "Qwen3.5-2B"
     ],
-    "source": "one release's members: sibling answers are allowed only within one generation (sampletext/arms.py --answers-from)"
+    "source": "one release's members"
   },
   "memory": {
     "kv_bytes_per_token": "(count('full_attention') + mtp_num_hidden_layers) * 2 * num_key_value_heads * head_dim * 2",

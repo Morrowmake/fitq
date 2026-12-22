@@ -174,12 +174,22 @@ def upstream_metric(H: torch.Tensor, up: dict, lam: float, rho: float, damp: flo
     G0 = 0.5 * (G0 + G0.T)
     trG0 = float(torch.diagonal(G0).sum())
     a = (damp if ridge is None else ridge) * (trG0 / G0.shape[0])
+    from fitq.convert.syrk import is_gram_psd
+
     G0_f32 = G0.float()
+    keep_g0_f64 = (H.dtype == torch.float64) or (not is_gram_psd(G0_f32, 1e-3, symmetric=True))
+    if keep_g0_f64:
+        del G0_f32
     G0.diagonal().add_(a)
     M.diagonal().add_(a)
     try:
         L = torch.linalg.cholesky(G0)
-        del G0
+        if keep_g0_f64:
+            G0.diagonal().sub_(a)
+            G0_out = G0
+        else:
+            del G0
+            G0_out = G0_f32
         MT = M.T.contiguous()
         del M
         F = torch.cholesky_solve(MT, L).T.contiguous()   # M G^-1 (G symmetric)
@@ -190,12 +200,12 @@ def upstream_metric(H: torch.Tensor, up: dict, lam: float, rho: float, damp: flo
         if isinstance(e, (torch.linalg.LinAlgError, RuntimeError)):
             raise HessianError(f"upstream_metric: Cholesky factorization failed (G not positive definite): {e}") from e
         raise
-    if not (bool(torch.isfinite(G0_f32).all()) and bool(torch.isfinite(F).all())):
+    if not (bool(torch.isfinite(G0_out).all()) and bool(torch.isfinite(F).all())):
         raise HessianError("upstream_metric: resulting G0 or F contains NaN or Inf")
     rec = dict(lam=lam, rho=rho, ridge=damp if ridge is None else ridge,
                drift=trN / max(trH, 1e-30),
                metric=trG0 / max(trH, 1e-30))
-    return G0_f32, F, rec
+    return G0_out, F, rec
 
 
 _LARGE_DENSE_DIM = 12288

@@ -105,16 +105,6 @@ SNAPSHOTS = ("2.0-dev", "2.0")
 FORMATS = ("2.0-dev", "2.0")
 SNAPSHOT = "2.0-dev"
 
-# Empty compatibility maps kept for CLI/widthmap callers.
-CODES_02: dict[str, dict] = {}
-READ_ONLY_02: tuple[str, ...] = ()
-PUBLIC_NAME: dict[str, str] = {}
-TEST_CODES: dict[str, dict] = {}
-TEST_CODES_ENV = "FITQ_TEST_CODES"
-
-LOWBIT_GATE_WEIGHTS = 1e9
-_STD_RX = re.compile(r"e(\d+(?:\.\d+)?)")
-_X_RX = re.compile(r"([1-9]\d*)x")
 _KEEP_RX = re.compile(r"keep([1-9]\d*)")
 
 
@@ -235,18 +225,6 @@ def default_code(bits, snapshot: str | None = None) -> str | None:
     return table.get(int(b) if b.is_integer() else b)
 
 
-def test_codes_on() -> tuple:
-    return ()
-
-
-def test_code_for_bits(bits) -> str | None:
-    return None
-
-
-def removed_message(code: str) -> str:
-    return f"code type {code!r} is not supported in FITQ 2.0 (supported: {sorted(CODES_20)})"
-
-
 def code_info(name: str, snapshot: str | None = None) -> dict:
     """Return code metadata for a canonical FITQ 2.0 trellis code; refuse FITQ 1.0 and unknown names."""
     if snapshot is not None and snapshot not in SNAPSHOTS:
@@ -260,20 +238,6 @@ def code_info(name: str, snapshot: str | None = None) -> dict:
     if isinstance(name, str) and name in CODES_20:
         return CODES_20[name]
     raise ValueError(f"unknown code {name!r}; FITQ 2.0 supports only {sorted(CODES_20)}")
-
-
-def std_label(e: float) -> str:
-    return f"e{float(e):g}"
-
-
-def std_e(effort) -> float | None:
-    m = _STD_RX.fullmatch(effort) if isinstance(effort, str) else None
-    return float(m.group(1)) if m else None
-
-
-def x_n(effort) -> int | None:
-    m = _X_RX.fullmatch(effort) if isinstance(effort, str) else None
-    return int(m.group(1)) if m else None
 
 
 def keep_n(effort) -> int | None:

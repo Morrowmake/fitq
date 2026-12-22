@@ -792,3 +792,52 @@ def test_end_to_end_multigpu_driver_lead_and_worker_parity(tmp_path: Path, quant
     finally:
         f_ref.close()
         f_shx.close()
+
+
+def test_shared_expert_store_max_blobs_eviction_and_cleanup(tmp_path: Path):
+    """SharedExpertStore(max_blobs=2) bounds live blobs without breaking existing RO mmaps, and cleanup removes all."""
+    from fitq.convert.shared_experts import (
+        SharedExpertStore,
+        SharedTensorSpec,
+        cleanup_shared_experts_at,
+        resolve_shared_experts_store,
+    )
+
+    store, _ = resolve_shared_experts_store(
+        work=tmp_path,
+        tdir=tmp_path,
+        sig="evict_sig",
+        est_layer_bytes=4096,
+        is_worker=False,
+        shm_root=tmp_path / "fake_shm",
+        max_blobs=2,
+    )
+    assert store is not None
+    specs = [SharedTensorSpec("w", (8, 8), torch.float32)]
+
+    w0 = torch.full((8, 8), 1.0, dtype=torch.float32)
+    w1 = torch.full((8, 8), 2.0, dtype=torch.float32)
+    w2 = torch.full((8, 8), 3.0, dtype=torch.float32)
+
+    m0, c0 = store.get_or_create("L000", specs, lambda d: d["w"].copy_(w0))
+    assert c0 is True
+    time.sleep(0.02)
+    m1, c1 = store.get_or_create("L000_std_fq3_eq", specs, lambda d: d["w"].copy_(w1))
+    assert c1 is True
+    assert len(list(store.root.glob("*.bin"))) == 2
+    time.sleep(0.02)
+    m2, c2 = store.get_or_create("L001", specs, lambda d: d["w"].copy_(w2))
+    assert c2 is True
+
+    # Eviction kept at most max_blobs=2 on disk (evicting oldest L000), while existing mmap m0 remains valid!
+    bins = sorted(p.name for p in store.root.glob("*.bin"))
+    assert bins == ["L000_std_fq3_eq.bin", "L001.bin"]
+    assert torch.equal(m0["w"], w0)
+    assert torch.equal(m1["w"], w1)
+    assert torch.equal(m2["w"], w2)
+    del m0, m1, m2
+
+    cleanup_shared_experts_at(tmp_path)
+    assert not (tmp_path / "shared_experts" / "placement.json").exists()
+    assert list(store.root.glob("*.bin")) == []
+

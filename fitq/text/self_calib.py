@@ -1878,7 +1878,7 @@ def format_summary(summary: dict[str, Any]) -> str:
             f"natural_eos={ev['natural_eos_rate'] * 100.0:.2f}%"
         )
         if ev.get("wrote_output"):
-            lines.append(f"  Ready for evaluation: fitq eval MODEL QUANT_OUT --text {ev['out']}")
+            lines.append(f"  Ready for evaluation: fitq eval MODEL QUANT_OUT --eval-set {ev['out']}")
     return "\n".join(lines)
 
 

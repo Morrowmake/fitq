@@ -155,6 +155,8 @@ def _spawn_lead_and_worker(
 ) -> tuple[str, str]:
     """Run real lead + worker ``fitq.convert.driver`` subprocesses and return ``(lead_log, worker_log)``."""
     env_base = os.environ.copy()
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env_base["PYTHONPATH"] = repo_root + (f":{env_base['PYTHONPATH']}" if env_base.get("PYTHONPATH") else "")
     if extra_env:
         env_base.update(extra_env)
     env_lead = dict(env_base)
@@ -522,6 +524,8 @@ def test_s6_crash_resume_interrupt_after_layer1_while_layer2_inflight(tmp_path: 
     )
 
     env_lead = os.environ.copy()
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env_lead["PYTHONPATH"] = repo_root + (f":{env_lead['PYTHONPATH']}" if env_lead.get("PYTHONPATH") else "")
     env_lead["FITQ_MOE_PIPE"] = "1"
     env_work = dict(env_lead)
     if lead_gpu is not None:

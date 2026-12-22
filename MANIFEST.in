@@ -4,8 +4,12 @@ include NOTICE
 include CITATION.cff
 include CHANGELOG.md
 include FORMAT.md
+include README.md
+include SKILL.md
+include CONTRIBUTING.md
 include check_spec_20.py
 include fitq/convert/enc/fitq2_common.cuh
+graft docs
 graft reader2
 graft vectors_v2
 global-exclude __pycache__ *.py[cod]

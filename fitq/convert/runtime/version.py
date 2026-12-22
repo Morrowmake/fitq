@@ -43,9 +43,9 @@ def deploy_record() -> dict | None:
     try:
         d = json.loads(COMMIT_FILE.read_text())
     except json.JSONDecodeError:
-        raise RuntimeError(f"{COMMIT_FILE} is not a deploy record (deploy with converter/deploy.sh, never by hand)")
+        raise RuntimeError(f"{COMMIT_FILE} is not a valid JSON deploy record")
     if not isinstance(d, dict) or not {"commit", "deployed", "package_sha256"} <= set(d):
-        raise RuntimeError(f"{COMMIT_FILE} lacks commit / deployed / package_sha256 (deploy with converter/deploy.sh)")
+        raise RuntimeError(f"{COMMIT_FILE} lacks required keys: commit / deployed / package_sha256")
     return d
 
 

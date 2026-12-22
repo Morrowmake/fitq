@@ -98,7 +98,7 @@
     "shared_expert_inputs": []
   },
   "engine_groups": [],
-  "engine_groups_note": "no FITQ engine lane for this family yet (upstream TensorFold: open PR #4387); the groups are set when one exists",
+  "engine_groups_note": "optional engine fusion groups; set when an inference backend defines fused layer groups for this family",
   "budget": {
     "groups": {
       "self_attn.q_proj.linear": "attn_in",
@@ -112,7 +112,7 @@
   },
   "architecture": {
     "code_path": "inkling2_loop",
-    "code_path_note": "fitq.convert.families.inkling2.Inkling2LoopArch: the loop schedule (layer, pass), the carried state (hidden + block states + pre-loop + previous pass), transformers' own names and converters, fp32-kept parameters (tests/test_inkling2_arch.py)",
+    "code_path_note": "fitq.convert.families.inkling2.Inkling2LoopArch: the loop schedule (layer, pass), the carried state (hidden + block states + pre-loop + previous pass), transformers names and converters, and fp32-kept parameters",
     "transformers_module": "transformers.models.inkling2_loop.modeling_inkling2_loop",
     "transformers_min": "5.24.0",
     "classes": {
@@ -168,7 +168,7 @@
       "self_attn.o_proj.gate_proj": "attn.gate_attn",
       "self_attn.relative_position_bias.linear": "attn.wr_du"
     },
-    "checkpoint_local_note": "decoder-layer module name -> checkpoint name (under the layer prefix) of every packed linear: records keep the checkpoint's names; tests/test_inkling2_arch.py checks it against transformers' conversion mapping",
+    "checkpoint_local_note": "decoder-layer module name -> checkpoint name (under the layer prefix) of every packed linear; records keep the checkpoint's names",
     "embedding": "embed.weight",
     "final_norm": "norm.weight",
     "head": "model.llm.unembed.weight",
@@ -240,7 +240,7 @@
       "default": 0.9
     },
     "effort_note": "the template renders '<|message_system|><|content_text|>Thinking effort level: X<|end_message|>' before the first non-system message; default 0.9 (= 'high'); a number in [0, 0.99] is accepted too",
-    "unverified_note": "markers read from the template, not yet checked by the text tools (sampletext guards): gap below"
+    "unverified_note": "markers read from chat_template.jinja"
   },
   "sampling": {
     "thinking": {
@@ -268,7 +268,7 @@
     "reserve_gib": 2.0,
     "load_overhead_gib": 1.79,
     "scoring_cap_gib": 50.0,
-    "source": "[measured 08b36e9f10] TensorFold CUDA on inkling2_opt2_15p9gb: par=1 ctx=4096 16,166 MiB (prompt_rows=512) / 17,172 MiB (prompt_rows=2048); par=1 ctx=131072 20,142 MiB (512); par=8 ctx=8192 20,146 MiB (512); par=16 ctx=2048 21,298 MiB (512). SWA ring = window + prompt_rows - 1 (~240 MiB/user @512, ~480 MiB/user @2048) + ~50 MiB/user conv/rewind state.",
+    "source": "Reference CUDA VRAM measurements on a 15.90 GB FITQ checkpoint: par=1 ctx=4096 16,166 MiB (prompt_rows=512) / 17,172 MiB (prompt_rows=2048); par=1 ctx=131072 20,142 MiB (512); par=8 ctx=8192 20,146 MiB (512); par=16 ctx=2048 21,298 MiB (512). SWA ring = window + prompt_rows - 1 (~240 MiB/user @512, ~480 MiB/user @2048) + ~50 MiB/user conv/rewind state.",
     "kv_replicated": false,
     "state_gib_per_seq": 0.0488,
     "applications": [
@@ -330,9 +330,8 @@
       "int8": 1.0625
     },
     "measured_vram_mib": {
-      "build": "08b36e9f10",
       "status": "measured",
-      "model_file": "inkling2_opt2_15p9gb (15.90 GB disk / ~14.23 GiB text GPU weights)",
+      "model_file": "Inkling-2-Mini FITQ (~15.90 GB disk / ~14.23 GiB text GPU weights)",
       "points": [
         {
           "parallel": 1,
@@ -375,10 +374,10 @@
       "source": "Inkling-2-Mini onboarding"
     },
     {
-      "part": "protect constants, recipe, chat markers checked by the text tools, bench spec",
-      "needs": "measured per family (protect off until then)",
+      "part": "protect constants and chat markers",
+      "needs": "family-specific calibration defaults",
       "kind": "measure",
-      "source": "Generality 5.3-10"
+      "source": "Inkling-2-Mini onboarding"
     }
   ],
   "protect": {

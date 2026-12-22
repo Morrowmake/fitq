@@ -435,8 +435,9 @@ def format_bitrate_menu(menu: dict[str, Any]) -> str:
             lines.append(
                 f"  {r['bpw']:4.1f} bpw | {gpu_s:>14s} | {r['disk_gb']:7.2f} GB | {eta_s:>18s}"
             )
+    tbl_hint = " --table fq6" if has_tbl else ""
     lines.extend([
         "=" * 84,
-        f"Convert with: fitq convert {menu['model']} ./out --bpw 3.5   (or --size 14G, --personalize sessions.jsonl, --fast-conversion)",
+        f"Convert with: fitq convert {menu['model']} ./out --bpw 3.5{tbl_hint}   (or --size 14G, --personalize sessions.jsonl, --fast-conversion)",
     ])
     return "\n".join(lines)

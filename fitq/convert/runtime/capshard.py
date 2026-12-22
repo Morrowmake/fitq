@@ -394,12 +394,18 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
                     sl_p = adir / f"{pfx}_{idx:04d}.slices.json"
                     if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_up_slices:
                         raise AccumCorruptError(f"{adir}/{pfx}_{idx:04d}: incomplete slice set")
+        from fitq.convert.syrk import is_gram_psd
+
         H_out = {}
         for idx, k in enumerate(meta["keys"]):
             bin_p = adir / f"H_{idx:04d}.bin"
             buf = _mmap_f64(bin_p, tuple(meta["shapes"][k]), create_zero=False)
-            H_out[k] = (buf.to(dev) / meta["n"][k]).float().cpu()
+            h64 = buf.to(dev) / max(1, int(meta["n"][k]))
             del buf
+            h32 = h64.float()
+            keep64_h = (not is_gram_psd(h32, 1e-3)) and is_gram_psd(h64, 1e-3)
+            H_out[k] = (h64 if keep64_h else h32).cpu()
+            del h64, h32
             bin_p.unlink(missing_ok=True)
         res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
         if meta.get("has_up"):
@@ -409,12 +415,17 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
                 n_p = adir / f"N_{idx:04d}.bin"
                 cbuf = _mmap_f64(c_p, tuple(meta["up_shapes"][k]), create_zero=False)
                 nbuf = _mmap_f64(n_p, tuple(meta["up_shapes"][k]), create_zero=False)
-                n_k = meta["up_n"][k]
+                # Normalize C, N by total H token count (base + long) so G0 = H + lam^2 N + lam(C + C^T)
+                # stays mathematically PSD when long_context rows contribute to H without upstream tap.
+                n_k = max(1, int(meta["up_n"][k]), int(meta["n"].get(k, 0)))
+                keep64 = k in H_out and H_out[k].dtype == torch.float64
+                c64 = cbuf.to(dev) / n_k
+                n64 = nbuf.to(dev) / n_k
                 up_out[k] = {
-                    "C": (cbuf.to(dev) / n_k).float().cpu(),
-                    "N": (nbuf.to(dev) / n_k).float().cpu(),
+                    "C": (c64 if keep64 else c64.float()).cpu(),
+                    "N": (n64 if keep64 else n64.float()).cpu(),
                 }
-                del cbuf, nbuf
+                del cbuf, nbuf, c64, n64
                 c_p.unlink(missing_ok=True)
                 n_p.unlink(missing_ok=True)
             res["up"] = up_out
@@ -825,8 +836,15 @@ class HessianSum:
     def result(self, dev) -> dict | None:
         if self.H is None:
             return None
-        return {"H": {k: (v.to(dev) / self.n[k]).float().cpu() for k, v in self.H.items()},
-                "leader": self.leader, "n": self.n, "n_tok": self.n_tok}
+        from fitq.convert.syrk import is_gram_psd
+
+        out_H = {}
+        for k, v in self.H.items():
+            h64 = v.to(dev) / max(1, int(self.n[k]))
+            h32 = h64.float()
+            keep64_h = (not is_gram_psd(h32, 1e-3)) and is_gram_psd(h64, 1e-3)
+            out_H[k] = (h64 if keep64_h else h32).cpu()
+        return {"H": out_H, "leader": self.leader, "n": self.n, "n_tok": self.n_tok}
 
 
 def merge_hessians(parts: list, dev) -> dict | None:

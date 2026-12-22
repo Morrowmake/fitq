@@ -75,12 +75,6 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
     return H, max(1, n)
 
 
-@torch.no_grad()
-def head_hessian(arch, stream, parity: int, bs: int, dev) -> torch.Tensor:
-    H, n = head_hessian_sums(arch, stream, parity, bs, dev)
-    return (H / n).float()
-
-
 HEAD_HESSIAN_NAME = "head_hessian.pt"
 
 
@@ -105,7 +99,7 @@ def save_head_hessian(work_dir, S: torch.Tensor, n: int, rows: int, seq_len: int
 @torch.no_grad()
 def _head_precompute(Hq: torch.Tensor, damp: float, head_choice):
     """Precompute shared LDLQ Cholesky factor for lm_head chunks (bit-exact)."""
-    if head_choice is None or head_choice == "plain6":
+    if head_choice is None:
         return precompute_ldlq(Hq, damp, 1, "lm_head")
     q_probe = head_choice.quantizer("lm_head")
     res = precompute_ldlq(Hq, damp, q_probe.block_cols, "lm_head")

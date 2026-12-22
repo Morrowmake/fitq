@@ -201,7 +201,7 @@ def needed_cuda_extensions(plan: dict | None, arch: tuple[int, int]) -> list[str
     from fitq.convert.runtime import build as cuda_build
 
     fmt = str((plan or {}).get("fitq_format") or "1.0")
-    if fmt == "2.0-dev":
+    if fmt in ("2.0", "2.0-dev"):
         return ["fitq2_v16_fused", "fitq2_v8_fused", "fitq2_v4_fused"]
     return [*cuda_build.runtime_kernels(), *cuda_build.arch_kernels(arch)]
 

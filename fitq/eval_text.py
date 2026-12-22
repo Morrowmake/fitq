@@ -165,8 +165,8 @@ def _load_eval_tokens(
     """
     if not text_specs:
         raise EvalError(
-            "No held-out evaluation text specified. Pass --text FILE.jsonl, --text packed_dir/, "
-            "or --text hf:Salesforce/wikitext:wikitext-2-raw-v1:test."
+            "No held-out evaluation text specified. Pass --eval-set FILE.jsonl, --eval-set packed_dir/, "
+            "or --eval-set hf:Salesforce/wikitext:wikitext-2-raw-v1:test."
         )
     if int(max_rows) < 1:
         raise EvalError(f"--rows must be >= 1, got {max_rows}")
@@ -185,7 +185,7 @@ def _load_eval_tokens(
             tok_file = p if is_pt else (p / "tokens.pt")
             ids = torch.load(tok_file, weights_only=True)
             if is_pt and (not isinstance(ids, torch.Tensor) or ids.dim() != 2):
-                raise EvalError(f"--text {p}: expected 2D int64 token tensor [rows, seq_len]")
+                raise EvalError(f"--eval-set {p}: expected 2D int64 token tensor [rows, seq_len]")
             ids = ids.to(torch.int64).contiguous()
             ids_full = ids
             sha = hashlib.sha256(tok_file.read_bytes()).hexdigest()
@@ -975,7 +975,7 @@ def build_eval_parser(
                             f"{default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len})"
                         ))
     g_core.add_argument("--rows", type=int, default=None,
-                        help=f"Number of evaluation documents (default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len} on bundled eval)")
+                        help=f"Number of evaluation documents; disables the {default_long_eval_seq_len}-token long-context pass (default: {default_eval_rows} @ {default_eval_seq_len} + {default_long_eval_rows} @ {default_long_eval_seq_len})")
     g_core.add_argument("--no-long", action="store_true",
                         help=f"Skip the {default_long_eval_seq_len}-token long-context pass")
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitEvalFlagAction,

@@ -469,12 +469,6 @@ WIDTH_MSE_20: dict[str, float] = WIDTH_MSE
 WIDTH_ORDER_20: tuple[str, ...] = WIDTH_ORDER
 _BITS_TO_WIDTH_STR_20: dict[float, str] = {b: w for w, b, _, _ in FITQ20_LADDER if w != "8"}
 _PEREXPERT_CAND_WIDTHS_20: tuple[str, ...] = tuple(w for w, _, _, _ in FITQ20_LADDER)
-# Slowest FITQ 2.0 trellis codes excluded under legacy --quality fast unless overridden.
-FAST_PRESET_EXCLUDED_EXPERT_CODES_20: frozenset[str] = frozenset({"fq1p5", "fq2p5", "fq4p5"})
-FAST_PRESET_EXCLUDED_DENSE_CODES_20: frozenset[str] = frozenset({"fq4p5"})
-_PEREXPERT_CAND_WIDTHS_20_FAST: tuple[str, ...] = tuple(
-    w for w in _PEREXPERT_CAND_WIDTHS_20 if w not in FAST_PRESET_EXCLUDED_EXPERT_CODES_20
-)
 
 
 def _parse_role_widths_20(

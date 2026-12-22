@@ -46,7 +46,7 @@ The converter streams **one decoder layer on GPU at a time**. Calibration activa
 | `fitq convert` | Yes (CUDA / ROCm Wave32 / Apple MPS) | Primary end-to-end pipeline (`fitq quantize` alias): ingest text → plan / sensitivity / MoE routing → `H_out` → LDLQ convert → shard & verify (+ optional `--heal` and `--eval`). |
 | `fitq heal` | Yes | Optional `+0 B` post-quantization FP32 `s_row` KL healing (standalone or via `fitq convert --heal`; supports `--personalize` with general guard and reversible `--revert`). |
 | `fitq self-calib` | Optional (API) | Generate on-policy 7-domain calibration corpora from an OpenAI-compatible server running the unquantized original model. |
-| `fitq verify` | No | Independently verify `fitq_manifest.json` signature, `meta.source_files`, shard alignment, every tensor SHA-256, finite FP32/FP16 scales, and native tensor-parallel (`--tp`) safety. |
+| `fitq verify` | No | Independently verify `fitq_manifest.json` signature, `meta.source_files`, shard alignment, every tensor SHA-256, finite FP32/FP16 scales, and native tensor-parallel compatibility. |
 | `fitq eval` | Recommended | Compare your quantized FITQ 2.0 checkpoint against the original BF16 model on held-out text (forward/reverse KL, equal-domain macro KL, doc median KL, top-1/top-5, HC flips, perplexity). |
 | `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + exact Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
 | `fitq drafter` | Optional | Convert a standalone speculative drafter (e.g. DFlash2, unrotated `plain8` default) that pairs generically with any FITQ 2.0 bit-width of the same base model. |
@@ -220,17 +220,17 @@ fitq heal /models/My-35B-MoE ./My-35B-MoE-FITQ-2.0bpw --revert ./My-35B-MoE-FITQ
 ### Scenario 6 — Vision-Language Models (VLMs)
 **When to use:** Your checkpoint contains a vision encoder (`visual.*` / `vision_tower.*` / `multi_modal_projector.*`).
 
-FITQ detects vision towers automatically and gives you three modes via `--vision`:
-- `--vision int8` *(default)* — Stores 2D vision projection matrices as `int8row` (~2× smaller than BF16, virtually lossless) and keeps 1D norms/biases/convolutions exact.
+FITQ detects vision towers automatically and gives you flexible modes via `--vision`:
+- `--vision fq6` *(default)* — Compresses 2D vision projections with 6-bit trellis quantization (compact, virtually lossless) and keeps 1D norms/biases/convolutions exact. (`fq4`, `fq5`, and `int8` are also supported.)
 - `--vision exact` — Keeps the entire vision tower unmodified in original BF16/FP16.
 - `--vision omit` — Drops all vision-tower tensors for a smaller text-only checkpoint.
 
 ```bash
-# Keep vision tower in compact int8row
+# Keep vision tower in compact default fq6 (or pass --vision int8 / exact / omit)
 fitq convert /models/My-VLM ./My-VLM-FITQ \
   --calib ./calib.jsonl \
   --size 14G \
-  --vision int8
+  --vision fq6
 ```
 
 ---
@@ -339,8 +339,8 @@ fitq eval Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-14G \
 ```
 
 ### How Much Calibration Text Do You Need?
-- **Auto sizing (omit `--calib-rows`, default):** `128` rows × `2,048` tokens (`262,144` tokens) base rows (pass `--calib-rows N` to override).
-- **Automatic MoE coverage pool:** On MoE models, `fitq convert` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` (override with `--coverage-rows N`) so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--calib` file that supplies your `128` base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--calib`, consumes all remaining `--calib` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--calib`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`).
+- **Auto sizing (omit `--calib-rows`, default):** `512` rows × `2,048` tokens on MoE models and `256` rows × `2,048` tokens on Dense models (`128` rows under `--fast-conversion`; pass `--calib-rows N` to override).
+- **Automatic MoE coverage pool:** On MoE models, `fitq convert` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` (override with `--coverage-rows N`) so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--calib` file that supplies your base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--calib`, consumes all remaining `--calib` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--calib`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`).
 - **On-policy self-calibration (`fitq self-calib`):** The bundled v5 7-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`2,091`-prompt seed bank** (`7` domains, `10` multilingual languages, native OpenAI `tools` schemas), `--count N` (`600` default; e.g. `300` for quick dense runs or `1200` for sparse 512+-expert MoEs), default **`--external-anchor 0.35`**, default **`--thinking-mix 0,0,50,50`** (`low:50,off:50`, forcing thinking OFF on multilingual prompts and capping general-chat thinking `<= 15%`), **`--turns 1|2`** (`1` default), and **`--max-think-chars 4800`** with automatic same-domain spare-seed backfill.
   > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
@@ -399,7 +399,7 @@ FITQ Held-Out Evaluation Report
 - **Block-128 8-bit rotated activations by default (`--activation a8`):** `fitq eval` defaults to FITQ 2.0's reference **`a8`** route — applying each tensor's stored input Hadamard rotation and block-128 symmetric `INT8` activation quantization across dense layers, MoE experts, and `lm_head`. Pass `--activation a16` to evaluate weights alone with 16-bit activations and isolate activation vs. weight error.
 - **Use genuinely long documents for `--seq-len > 2048`:** Supply full source repositories, books, or long transcripts when testing at `8K–64K`.
 - **GPU-accelerated decode & bit-exact `batch_size=1`:** `fitq eval` unpacks trellis weights and MoE expert batches directly on GPU, prefetches the next layer in the background, caches repeated physical layers on looped architectures within a host-RAM budget, keeps hidden states on GPU when VRAM allows, and runs at `batch_size=1` for bit-exact cross-GPU reproducibility while printing position-bucketed KL (`0-2K`, `2K-8K`, `8K-16K`, etc.).
-- **Practical ceiling (`2K–64K` vs. `128K–1M`):** Because `fitq eval` runs stateless PyTorch layers without a KV cache so it works without an inference engine, standard attention models typically reach `32K–64K` on a single GPU (models with explicit `S × S` masks or eager attention cap lower). For **true `128K–1M` long-context evaluation** (needle-in-a-haystack, long-document recall) and **live serving checks** (quantized KV caches, engine kernel correctness, multi-turn generation, or coding benchmarks), run evaluations through your serving engine (such as TensorFold).
+- **Practical ceiling (`2K–64K` vs. `128K–1M`):** Because `fitq eval` runs stateless PyTorch layers without a KV cache so it works without an inference engine, standard attention models typically reach `32K–64K` on a single GPU (models with explicit `S × S` masks or eager attention cap lower). For **true `128K–1M` long-context evaluation** (needle-in-a-haystack, long-document recall) and **live serving checks** (quantized KV caches, engine kernel correctness, multi-turn generation, or coding benchmarks), run evaluations through your serving engine.
 
 ### How to Read the Metrics (Plain English)
 - **Forward KL divergence (mean, nats/token):** The gold-standard measure of probability-distribution drift from the original model (`0.0000` = identical). Lower is better:
@@ -436,8 +436,8 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | `-y` / `--yes` | off | Skip interactive confirmation prompt on `> 1 hr` runs (auto-skipped on non-TTY) |
 | `--role-widths` | *(none)* | Restrict or pin widths per role (e.g. `--role-widths core=6,experts=4` or `core=6,mlp=4`; auto-skips sensitivity when all roles pinned) |
 | `--single-node` | off | Opt-in uncapped wide input Hadamard blocks **strictly for 1-GPU non-TP serving** (default caps cut inputs at `128` for universal multi-node TP) |
-| `--vision` / `--mtp` / `--mtp-code` | `int8` / `keep` / `fq4` | VLM vision (`int8` \| `exact` \| `omit`) and built-in MTP head (`keep` \| `omit`, code override e.g. `fq5`, `asshipped`) |
-| `--table` / `--embedding` / `--head` | `int8row` / `int8row` / `auto` | Host lookup tables (`int8row` \| `fq2..fq6` \| `exact`), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
+| `--vision` / `--drafter` (`--mtp`) | `fq6` / `fq6` | VLM vision (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) and built-in MTP drafter (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) |
+| `--table` / `--embedding` / `--head` | *(required on table models)* / `int8row` / `auto` | Host lookup tables (`exact` \| `int8` \| `fq2..fq6`, explicitly required when model has PLE/Engram tables), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
 | `--work` / `--keep-work` / `--low-disk` / `--max-ram` | `<out>.work` / off / off / auto | Scratch path, work retention, tight-disk streaming cleanup, and optional host RAM cap (`64G`) |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
@@ -497,6 +497,6 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | **`plain8` / `int8row` / `packedrow` / `exact`** | Non-trellis and table storage kinds: `plain8` (rotated 8-bit matrices like `lm_head`), `int8row` (8-bit per-row tables like token embeddings and vision projections), `packedrow` (trellis-coded lookup tables), and `exact` (unmodified norms, routers, and tiny gates). |
 | **Coverage pool** | Extra calibration rows streamed automatically on MoE models so rarely-routed experts see enough tokens to get reliable statistics. |
 | **Universal multi-node TP (default) / `--single-node`** | By default, row-parallel inputs (`o_proj`, `out_proj`, `down_proj`, expert `down`) cap Hadamard blocks at `128` so checkpoints split cleanly across multi-node tensor parallelism out of the box; pass `--single-node` to opt into uncapped wide blocks on cut inputs. |
-| **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--mtp keep` quantizes and includes it by default; `--mtp omit` optionally drops it when using a standalone drafter). |
+| **MTP (Multi-Token Prediction)** | A built-in speculative drafting block shipped inside some base checkpoints (`--drafter fq6` quantizes and includes it by default; `--drafter omit` optionally drops it when using a standalone drafter). |
 | **PLE / Engram tables** | Large n-gram embedding lookup tables used by certain architectures (such as Qwen3.8-Flash-Next and DeepSeek-V4.1) that live in host RAM rather than GPU VRAM. |
 | **High-confidence token flips** | In `fitq eval`, how often the quantized model picks a different top token when the original BF16 model was `≥ 90%` confident. |

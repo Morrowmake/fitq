@@ -219,9 +219,12 @@ def test_eval_shards_sim_tp_a8_block_red_and_sigterm_cleanup(tmp_path: Path):
         ")\n",
         encoding="utf-8",
     )
-    proc = subprocess.Popen([sys.executable, str(driver), str(sig_tmp)])
+    env = dict(os.environ)
+    repo_root = str(Path(__file__).resolve().parents[1])
+    env["PYTHONPATH"] = repo_root + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
+    proc = subprocess.Popen([sys.executable, str(driver), str(sig_tmp)], env=env)
     deadline = time.time() + 10.0
-    while not list(sig_tmp.glob("fitq_eval_shards_*")) and time.time() < deadline:
+    while not list(sig_tmp.glob("fitq_eval_shards_*")) and proc.poll() is None and time.time() < deadline:
         time.sleep(0.05)
     assert list(sig_tmp.glob("fitq_eval_shards_*")), "Expected driver to create shard temp dir before SIGTERM"
     proc.send_signal(signal.SIGTERM)

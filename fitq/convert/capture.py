@@ -288,10 +288,18 @@ class UpstreamTap:
     The error is that of the earlier layers only (layer granularity: the layer's own linears are original in both
     passes). Used by layer.round_dense (Activation Denoising, arXiv 2610.07522, Thm 1, with eta the measured error)."""
 
-    def __init__(self, layer: nn.Module, leader: dict, layer_t: nn.Module | None = None):
+    def __init__(
+        self,
+        layer: nn.Module,
+        leader: dict,
+        layer_t: nn.Module | None = None,
+        *,
+        force_fp64: set[str] | None = None,
+    ):
         """layer_t (--upstream-stages input): the module the 'xt' pass runs (the layer with its already rounded
         linears decoded in); None: `layer` itself (the layer's own linears original in both passes)"""
         self.leaders = sorted(set(leader.values()))
+        self._force_fp64: set[str] = force_fp64 if force_fp64 is not None else set()
         self.handles = []
         for mod in (layer,) if layer_t is None or layer_t is layer else (layer, layer_t):
             lin = {n: m for n, m in mod.named_modules() if isinstance(m, nn.Linear)}
@@ -340,14 +348,24 @@ class UpstreamTap:
                 self.C[name] = torch.zeros((width, width), dtype=torch.float64, device=acc_dev)
                 self.N[name] = torch.zeros_like(self.C[name])
                 self.n[name] = 0
-            # Transfer each FP32 product separately so accumulation stays FP64 in call order
+            # Transfer each product separately so accumulation stays FP64 in call order
             # without keeping two wide GPU products live simultaneously.
-            c = _mm32(X0.T.contiguous(), Et)
-            self.C[name].add_(c.to(self.C[name].device))
-            del c
-            nn_ = _mm32(Et, Et)
-            self.N[name].add_(nn_.to(self.N[name].device))
-            del nn_, Et, E, X0
+            if name in self._force_fp64:
+                x0_64 = X0.double()
+                e_64 = (X.double() - x0_64)
+                c = x0_64.T @ e_64
+                self.C[name].add_(c.to(self.C[name].device))
+                del c, x0_64
+                nn_ = e_64.T @ e_64
+                self.N[name].add_(nn_.to(self.N[name].device))
+                del nn_, e_64, Et, E, X0
+            else:
+                c = _mm32(X0.T.contiguous(), Et)
+                self.C[name].add_(c.to(self.C[name].device))
+                del c
+                nn_ = _mm32(Et, Et)
+                self.N[name].add_(nn_.to(self.N[name].device))
+                del nn_, Et, E, X0
             self.n[name] += X.shape[0]
             if self._allow_stop and not self.X:
                 raise _StopForward()
@@ -416,9 +434,17 @@ class UpstreamTap:
         self.X.clear()
         self._state = _TapState.REMOVED
 
-    def result(self) -> dict:
-        return {k: {"C": (self.C[k] / max(1, self.n[k])).float().cpu(), "N": (self.N[k] / max(1, self.n[k])).float().cpu()}
-                for k in self.C}
+    def result(self, h_n: dict | None = None, *, keep_fp64: set[str] | None = None) -> dict:
+        out = {}
+        for k in self.C:
+            denom = max(1, int(self.n[k]), int(h_n.get(k, 0)) if h_n else 0)
+            c64 = self.C[k] / denom
+            n64 = self.N[k] / denom
+            if keep_fp64 and k in keep_fp64:
+                out[k] = {"C": c64.cpu(), "N": n64.cpu()}
+            else:
+                out[k] = {"C": c64.float().cpu(), "N": n64.float().cpu()}
+        return out
 
 
 class _RecordedCallList(list):

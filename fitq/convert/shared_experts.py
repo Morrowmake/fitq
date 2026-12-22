@@ -349,6 +349,7 @@ class SharedExpertStore:
         placement_path: Path | None = None,
         is_lead: bool = True,
         log: Callable[[str], None] | None = None,
+        max_blobs: int | None = None,
     ):
         self.root = Path(root)
         self.sig = str(sig)
@@ -356,6 +357,7 @@ class SharedExpertStore:
         self.placement_path = Path(placement_path) if placement_path is not None else None
         self.is_lead = bool(is_lead)
         self.log = log
+        self.max_blobs = int(max_blobs) if (max_blobs is not None and int(max_blobs) > 0) else None
         self._tlock = threading.Lock()
         self._cleaned = False
         # Diagnostics counters (per process)
@@ -416,6 +418,47 @@ class SharedExpertStore:
         self.opened_count += 1
         return out
 
+    def _evict_old_blobs(self, keep_tag: str) -> int:
+        """Unlink oldest ``*.bin`` blobs so at most ``max_blobs - 1`` other blobs remain before creating ``keep_tag``.
+
+        POSIX ``unlink`` never invalidates existing read-only ``mmap`` views in peer processes;
+        the kernel reclaims pages automatically once the last reader closes its mapping.
+        """
+        if self.max_blobs is None or not self.root.is_dir():
+            return 0
+        keep_name = f"{keep_tag}.bin"
+        evict_lp = self.root / ".evict.lock"
+        freed = 0
+        lfd = os.open(evict_lp, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _flock_ex(lfd)
+            try:
+                others: list[tuple[float, Path]] = []
+                for p in self.root.glob("*.bin"):
+                    if p.name == keep_name:
+                        continue
+                    try:
+                        others.append((float(p.stat().st_mtime), p))
+                    except OSError:
+                        pass
+                others.sort(key=lambda x: x[0])
+                max_other = max(0, self.max_blobs - 1)
+                while len(others) > max_other:
+                    _, victim = others.pop(0)
+                    try:
+                        freed += int(victim.stat().st_size)
+                    except OSError:
+                        pass
+                    try:
+                        victim.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            finally:
+                _flock_un(lfd)
+        finally:
+            os.close(lfd)
+        return freed
+
     def get_or_create(
         self,
         layer: int | str,
@@ -444,6 +487,7 @@ class SharedExpertStore:
                 _flock_ex(lfd)
                 try:
                     if not bp.is_file():
+                        self._evict_old_blobs(tag)
                         self._create_locked(tag, bp, specs, populate_fn)
                         created = True
                         self.created_count += 1
@@ -600,6 +644,32 @@ class SharedExpertStore:
                     pass
 
 
+def cleanup_shared_experts_at(tdir: Path | str) -> None:
+    """Clean up any ``SharedExpertStore`` (including ``/dev/shm/fitq-ex-*``) registered under ``tdir/shared_experts``."""
+    disk_dir = Path(tdir) / "shared_experts"
+    place_p = disk_dir / PLACEMENT_FILE
+    if not place_p.is_file():
+        return
+    try:
+        doc = json.loads(place_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        doc = None
+    if isinstance(doc, dict) and isinstance(doc.get("dir"), str):
+        store = SharedExpertStore(
+            Path(doc["dir"]),
+            sig=str(doc.get("sig") or ""),
+            is_shm=bool(doc.get("is_shm", False)),
+            placement_path=place_p,
+            is_lead=True,
+        )
+        store.cleanup()
+    else:
+        try:
+            place_p.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
 def resolve_shared_experts_store(
     *,
     tdir: Path,
@@ -612,6 +682,7 @@ def resolve_shared_experts_store(
     shm_root: Path | None = None,
     shm_free_override: int | None = None,
     avail_ram_override: int | None = None,
+    max_blobs: int | None = None,
 ) -> tuple[SharedExpertStore | None, Path | None]:
     """Resolve and construct the run's ``SharedExpertStore``, returning ``(store, shm_dir_or_none)``.
 
@@ -645,6 +716,7 @@ def resolve_shared_experts_store(
                     placement_path=place_p,
                     is_lead=(not is_worker),
                     log=log,
+                    max_blobs=max_blobs,
                 )
                 if not is_worker:
                     store.prune_stale_tmps()
@@ -658,7 +730,7 @@ def resolve_shared_experts_store(
         # Fallback if a worker started before placement.json was written (or standalone worker test).
         disk_dir.mkdir(parents=True, exist_ok=True)
         return SharedExpertStore(
-            disk_dir, sig=sig, is_shm=False, placement_path=place_p, is_lead=False, log=log
+            disk_dir, sig=sig, is_shm=False, placement_path=place_p, is_lead=False, log=log, max_blobs=max_blobs
         ), None
 
     chosen_dir = disk_dir
@@ -701,7 +773,7 @@ def resolve_shared_experts_store(
     disk_dir.mkdir(parents=True, exist_ok=True)
     atomic_write_json(place_p, {"dir": str(chosen_dir), "sig": sig, "is_shm": chosen_shm})
     store = SharedExpertStore(
-        chosen_dir, sig=sig, is_shm=chosen_shm, placement_path=place_p, is_lead=True, log=log
+        chosen_dir, sig=sig, is_shm=chosen_shm, placement_path=place_p, is_lead=True, log=log, max_blobs=max_blobs
     )
     store.prune_stale_tmps()
     return store, (chosen_dir if chosen_shm else None)

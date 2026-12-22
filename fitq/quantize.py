@@ -94,11 +94,9 @@ from fitq.text.schema import peek_calib_meta as _peek_prebuilt_calib_meta
 
 DEFAULT_CALIB_TEXT = text_ingest.FALLBACK_HF_CALIB
 DEFAULT_DENSE_CALIB_ROWS = 128
-DEFAULT_DENSE_MAX_CALIB_ROWS = 256
 DEFAULT_MOE_BASE_CALIB_ROWS = 128
 DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS = 512
 DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS = 256
-DEFAULT_FITQ2_BASE_CALIB_ROWS = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS
 MAX_AUTO_MOE_COVERAGE_ROWS = 2048
 
 
@@ -291,15 +289,35 @@ def _init_or_resume_state(plan: dict) -> tuple[Path, dict]:
         if not isinstance(prev, dict) or prev.get("format") != PIPELINE_STATE_FORMAT:
             raise QuantizeError(f"{state_path}: invalid pipeline state format (expected {PIPELINE_STATE_FORMAT!r})")
         if prev.get("signature") != sig:
+            diff_hint = ""
+            prev_fields = prev.get("signature_fields")
+            if isinstance(prev_fields, dict):
+                cur_fields = {
+                    k: plan.get(k) for k in (
+                        "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp",
+                        "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
+                        "trust_remote_code", "calib_sources_sha256",
+                    )
+                }
+                changed = [k for k in sorted(cur_fields) if prev_fields.get(k) != cur_fields.get(k)]
+                if changed:
+                    diff_hint = f" [changed: {', '.join(changed)}]"
             raise QuantizeError(
                 f"cannot resume from {state_path}: config signature mismatch "
-                f"(existing {str(prev.get('signature'))[:12]} != current {sig[:12]}); "
+                f"(existing {str(prev.get('signature'))[:12]} != current {sig[:12]}){diff_hint}; "
                 f"use a fresh --work directory or match the original options"
             )
         return state_path, prev
     state = {
         "format": PIPELINE_STATE_FORMAT,
         "signature": sig,
+        "signature_fields": {
+            k: plan.get(k) for k in (
+                "model", "gpus", "device", "sizing", "table", "embedding", "vision", "mtp",
+                "head", "seed", "fast_conversion", "sensitivity_method", "fitq_format",
+                "trust_remote_code", "calib_sources_sha256",
+            )
+        },
         "toolchain": plan.get("toolchain") or _collect_toolchain_metadata(),
         "stages": {s["name"]: {"state": StageState.PENDING.value, "rc": None} for s in plan["stages"]},
     }
@@ -358,6 +376,29 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
     from fitq.format import header as hx_header
 
     model_dir = Path(plan["model"])
+    try:
+        from fitq.convert.settings import for_model as _for_model_settings
+        _st_pre = _for_model_settings(model_dir, plan.get("model_settings"))
+        _tf_min = str((_st_pre.arch or {}).get("transformers_min") or "").strip()
+        if _tf_min:
+            import transformers as _tf_mod
+            def _ver_tuple(v: str) -> tuple[int, ...]:
+                out_v: list[int] = []
+                for part in v.split("."):
+                    digits = "".join(ch for ch in part if ch.isdigit())
+                    out_v.append(int(digits) if digits else 0)
+                return tuple(out_v)
+            _tf_have = str(getattr(_tf_mod, "__version__", "0.0.0"))
+            if _ver_tuple(_tf_have) < _ver_tuple(_tf_min):
+                raise QuantizeError(
+                    f"preflight failed: {model_dir.name} ({_st_pre.name}) requires transformers >= {_tf_min} "
+                    f"(installed: {_tf_have}); upgrade with `pip install --upgrade transformers`"
+                )
+    except QuantizeError:
+        raise
+    except Exception:
+        pass
+
     try:
         hx_header.source_files_meta(model_dir)
     except hx_header.HxFormatError as e:
@@ -1053,11 +1094,21 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         stages.append(hout_stage)
 
     # Stage 2: FITQ conversion
-    head_default = rules.HEAD_FAST_DEFAULT if info.get("lm_head_16_aligned", True) else "int8row"
+    is_8bit_target = float(sizing.get("target_bpw") or sizing.get("bits") or 0) >= 8.0
+    if not info.get("lm_head_16_aligned", True):
+        head_default = "int8row"
+    elif is_8bit_target:
+        head_default = "plain8"
+    else:
+        head_default = rules.HEAD_FAST_DEFAULT
     head_width = (
         head_override
         if head_override is not None
-        else (str(auto_map_summary.get("head_width") or head_default) if auto_map_summary is not None else head_default)
+        else (
+            "plain8"
+            if is_8bit_target and info.get("lm_head_16_aligned", True)
+            else (str(auto_map_summary.get("head_width") or head_default) if auto_map_summary is not None else head_default)
+        )
     )
     conv_out, conv_work = out_dir, work_dir
     eff_calib_bs = _compute_calib_bs(eff_seq_len)
@@ -1438,7 +1489,7 @@ def _run_ingest_stage(stage: dict) -> int:
                 f"[fitq quantize] WARNING: calibration text had too few single documents >= {man['seq_len']} tokens "
                 f"and stitched {st}/{man['rows']} row(s) across EOS boundaries (base_stitched={base_st}/{man['base_rows']}). "
                 f"On hybrid linear-attention/SSM models (e.g. DeltaNet/Mamba), cross-document stitching can degrade "
-                f"calibration quality — provide longer documents >= {man['seq_len']} tokens, lower --seq-len, or pass --no-stitch.",
+                f"calibration quality — provide longer documents >= {man['seq_len']} tokens or lower --seq-len.",
                 file=sys.stderr,
                 flush=True,
             )

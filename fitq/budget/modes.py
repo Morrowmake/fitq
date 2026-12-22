@@ -21,7 +21,7 @@ from typing import Any
 
 import numpy as np
 
-from fitq.budget.fisher_sens import (
+from fitq.budget.fisher_math import (
     DEFAULT_EB_K0,
     DEFAULT_EXPERT_BETA,
     DEFAULT_REF_SPEC,

@@ -707,12 +707,6 @@ def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
     return value
 
 
-def read_only_refusals(uses) -> list:
-    """options carrying any code in codes.READ_ONLY_02 (empty in FITQ 1.0)."""
-    from fitq.format.codes import READ_ONLY_02, CodeChoice
-    return sorted({f"{o} {c.name}" for o, c in uses if isinstance(c, CodeChoice) and c.name in READ_ONLY_02})
-
-
 def exact_stored(stats: dict, width_choice: dict) -> set:
     """checkpoint names written exact from the checkpoint beyond the role table: protected to exact (--protect) or
     mapped exact (--width-map); records_out skips a name already written by the layers"""

@@ -47,7 +47,6 @@ from fitq.format.hadamard import (
 )
 
 VALID_FITQ20_KINDS = frozenset({"packed", "plain8", "int8row", "packedrow", "exact", "signs"})
-VALID_FITQ10_KINDS = VALID_FITQ20_KINDS  # compatibility alias
 VALID_FITQ20_CODES = frozenset(fitq_codes.CODES_20.keys())
 V2_SNAPSHOTS = frozenset({"2.0-dev", "2.0"})
 VALID_VERIFY_SNAPSHOTS = V2_SNAPSHOTS

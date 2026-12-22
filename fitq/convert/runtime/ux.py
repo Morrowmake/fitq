@@ -359,14 +359,23 @@ def reap_stale_fitq_shm(
     *,
     proc_root: Path = Path("/proc"),
     kill_fn: Callable[[int, int], None] | None = None,
+    preserve: set[Path] | list[Path] | tuple[Path, ...] | None = None,
 ) -> list[Path]:
     """Safely remove orphaned ``fitq-<kind>-<pid>-<hash>`` dirs whose owner PID is dead or recycled.
 
-    Never touches live sibling FITQ jobs, other users' directories, or non-``fitq-*`` paths.
+    Never touches live sibling FITQ jobs, paths listed in ``preserve``, other users' directories,
+    or non-``fitq-*`` paths.
     """
     root = Path(shm_root)
     if not root.is_dir():
         return []
+    preserve_resolved: set[Path] = set()
+    if preserve:
+        for p in preserve:
+            try:
+                preserve_resolved.add(Path(p).resolve())
+            except OSError:
+                preserve_resolved.add(Path(p))
     my_uid = os.getuid() if hasattr(os, "getuid") else None
     reaped: list[Path] = []
     try:
@@ -376,6 +385,13 @@ def reap_stale_fitq_shm(
     for child in children:
         if not child.is_dir() or child.is_symlink():
             continue
+        if preserve_resolved:
+            try:
+                if child.resolve() in preserve_resolved or child in preserve_resolved:
+                    continue
+            except OSError:
+                if child in preserve_resolved:
+                    continue
         m = _SHM_DIR_RE.match(child.name)
         m_cap = None if m else (_SHM_CAPSHARD_PID_RE.match(child.name) if child.name.startswith(_SHM_CAPSHARD_PREFIX) else None)
         is_capshard_name = child.name.startswith(_SHM_CAPSHARD_PREFIX)
