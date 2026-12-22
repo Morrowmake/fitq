@@ -732,22 +732,37 @@ class DeepSeekV41Arch(FamilyAdapter):
                 rest_names.append(k)
         raw = read_layer_tensors(self.ck, p, rest_names, pool=pool)
         if mx_names:
-            def _rd(item):
-                loc, bfp = item
-                d, s, _ = bfp.raw_bytes()
-                return loc, d, s
+            shared_store = getattr(self, "shared_expert_store", None)
+            if shared_store is not None:
+                # Defer raw_bytes() reads until inside SharedExpertStore.get_or_create() lock so
+                # only the single winning process reads MXFP4 expert bytes from disk (0x peer I/O).
+                mx_handles: dict[str, dict[int, object]] = {}
+                for loc, bfp in mx_names:
+                    m = rx.match(loc)
+                    mx_handles.setdefault(m.group(2), {})[int(m.group(1))] = bfp
+                if not {"w1", "w2", "w3"}.issubset(mx_handles):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts missing w1/w2/w3 (got {sorted(mx_handles)})")
+                E = len(mx_handles["w2"])
+                if any(sorted(d) != list(range(E)) for d in mx_handles.values()):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
+                raw["_mxfp4_experts_lazy"] = {w: [mx_handles[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
+            else:
+                def _rd(item):
+                    loc, bfp = item
+                    d, s, _ = bfp.raw_bytes()
+                    return loc, d, s
 
-            items_out = list(pool.map(_rd, mx_names)) if pool is not None else [_rd(it) for it in mx_names]
-            mx_parts: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
-            for loc, d, s in items_out:
-                m = rx.match(loc)
-                mx_parts.setdefault(m.group(2), {})[int(m.group(1))] = (d, s)
-            if not {"w1", "w2", "w3"}.issubset(mx_parts):
-                raise KeyError(f"layer {l}: mxfp4 ffn.experts missing w1/w2/w3 (got {sorted(mx_parts)})")
-            E = len(mx_parts["w2"])
-            if any(sorted(d) != list(range(E)) for d in mx_parts.values()):
-                raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
-            raw["_mxfp4_experts"] = {w: [mx_parts[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
+                items_out = list(pool.map(_rd, mx_names)) if pool is not None else [_rd(it) for it in mx_names]
+                mx_parts: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {}
+                for loc, d, s in items_out:
+                    m = rx.match(loc)
+                    mx_parts.setdefault(m.group(2), {})[int(m.group(1))] = (d, s)
+                if not {"w1", "w2", "w3"}.issubset(mx_parts):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts missing w1/w2/w3 (got {sorted(mx_parts)})")
+                E = len(mx_parts["w2"])
+                if any(sorted(d) != list(range(E)) for d in mx_parts.values()):
+                    raise KeyError(f"layer {l}: mxfp4 ffn.experts indices are not 0..{E - 1}")
+                raw["_mxfp4_experts"] = {w: [mx_parts[w][e] for e in range(E)] for w in ("w1", "w3", "w2")}
         stack_per_expert_tensors(raw, "ffn.experts", l, proj_map={"w1": "gate", "w3": "up", "w2": "down"})
         return raw
 
@@ -756,9 +771,11 @@ class DeepSeekV41Arch(FamilyAdapter):
 
     def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
-        mx_exp = raw.get("_mxfp4_experts")
+        mx_lazy = raw.get("_mxfp4_experts_lazy")
+        mx_exp = mx_lazy if mx_lazy is not None else raw.get("_mxfp4_experts")
+        is_lazy = mx_lazy is not None
         shared_pre = raw.get("_shared_experts") if isinstance(raw.get("_shared_experts"), dict) else None
-        clean_raw = {k: v for k, v in raw.items() if k != "_mxfp4_experts"}
+        clean_raw = {k: v for k, v in raw.items() if k not in ("_mxfp4_experts", "_mxfp4_experts_lazy")}
         if mx_exp is not None:
             E_mx, I_mx = len(mx_exp["w2"]), int(self.tc.moe_intermediate_size)
             plan_raw = {k: v for k, v in clean_raw.items() if k != "_shared_experts"}
@@ -778,6 +795,7 @@ class DeepSeekV41Arch(FamilyAdapter):
                 mx_exp, layer, offload_names, self.dev, self.dtype, self._dequant_mxfp4_batch,
                 f"layer {l}", inter_dim=int(self.tc.moe_intermediate_size), hidden_dim=self.D,
                 shared_store=getattr(self, "shared_expert_store", None), layer_tag=f"L{int(l):03d}",
+                lazy=is_lazy, read_pool=self.read_pool,
             )
         layer, _, _ = fill_module(
             self, layer, clean_raw, f"layer {l}",

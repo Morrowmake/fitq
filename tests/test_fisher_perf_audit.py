@@ -182,3 +182,64 @@ def test_shared_store_standin_uses_chunked_copy(tmp_path: Path, monkeypatch):
     assert id(mod.gate_up_proj) in spec_w
     assert spec_w[id(mod.gate_up_proj)]["fq3_eq"].shape == (4, 32, 16)
     assert spec_w[id(mod.gate_up_proj)]["fq3_eq"].dtype == torch.bfloat16
+
+
+def test_dsv41_lazy_mxfp4_eliminates_peer_stampede_and_0bit_parity(tmp_path: Path):
+    """Under SharedExpertStore, peers calling read_layer() before L000.bin exists do ZERO MXFP4 disk reads."""
+    from fitq.convert.families import load_arch
+    from fitq.convert.shared_experts import is_ro_mmap_tensor
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    mdir = _make_synthetic_dsv41_dir(tmp_path / "dsv41_lazy", quantized_src=True, seed=37)
+    arch_ref = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    layer_ref = arch_ref.build_layer(0)
+    ex_ref = arch_ref.experts(layer_ref)
+
+    shx_dir = tmp_path / "shx_lazy"
+    store_a = SharedExpertStore(shx_dir, sig="lazy_sig", is_lead=True)
+    store_b = SharedExpertStore(shx_dir, sig="lazy_sig", is_lead=False)
+    arch_a = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_b = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_a.configure_shared_experts(store_a)
+    arch_b.configure_shared_experts(store_b)
+
+    # Both peers call read_layer(0) simultaneously BEFORE L000.bin exists.
+    raw_a = arch_a.read_layer(0)
+    raw_b = arch_b.read_layer(0)
+    assert "_mxfp4_experts_lazy" in raw_a and "_mxfp4_experts_lazy" in raw_b
+
+    # Instrument raw_bytes() on both lazy handle sets to verify exact disk-read counts.
+    reads_a, reads_b = [0], [0]
+
+    def _wrap_handles(mx_lazy: dict, counter: list[int]) -> dict:
+        wrapped = {}
+        for w, lst in mx_lazy.items():
+            w_lst = []
+            for bfp in lst:
+                class _Spy:
+                    def __init__(self, inner, c):
+                        self._inner = inner
+                        self._c = c
+                    def raw_bytes(self):
+                        self._c[0] += 1
+                        return self._inner.raw_bytes()
+                w_lst.append(_Spy(bfp, counter))
+            wrapped[w] = w_lst
+        return wrapped
+
+    raw_a["_mxfp4_experts_lazy"] = _wrap_handles(raw_a["_mxfp4_experts_lazy"], reads_a)
+    raw_b["_mxfp4_experts_lazy"] = _wrap_handles(raw_b["_mxfp4_experts_lazy"], reads_b)
+
+    # Winner A builds L000.bin (reads MXFP4 once); Peer B opens L000.bin with ZERO MXFP4 reads!
+    layer_a = arch_a.build_layer(0, raw_a)
+    layer_b = arch_b.build_layer(0, raw_b)
+    E = int(ex_ref.gate_up_proj.shape[0])
+    assert reads_a[0] == 3 * E
+    assert reads_b[0] == 0, f"peer must read 0 MXFP4 tensors after winner creates L000.bin, got {reads_b[0]}"
+    assert store_a.created_count == 1 and store_b.created_count == 0
+
+    for lyr in (layer_a, layer_b):
+        ex = arch_ref.experts(lyr)
+        assert is_ro_mmap_tensor(ex.gate_up_proj) and is_ro_mmap_tensor(ex.down_proj)
+        assert torch.equal(ex.gate_up_proj, ex_ref.gate_up_proj)
+        assert torch.equal(ex.down_proj, ex_ref.down_proj)

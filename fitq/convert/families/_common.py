@@ -1131,8 +1131,16 @@ def materialize_mxfp4_experts(
     chunk_size: int = 16,
     shared_store=None,
     layer_tag: str | None = None,
+    lazy: bool = False,
+    read_pool=None,
 ) -> set[str]:
-    """Chunk-dequantize per-expert MXFP4 ``w1/w3/w2`` into fused ``gate_up_proj`` and ``down_proj``."""
+    """Chunk-dequantize per-expert MXFP4 ``w1/w3/w2`` into fused ``gate_up_proj`` and ``down_proj``.
+
+    When ``lazy=True``, ``mx_exp[w]`` holds ``BlockSource`` handles rather than pre-read raw arrays;
+    bytes are read chunk-by-chunk ONLY inside the single ``SharedExpertStore`` lock winner (zero
+    redundant peer disk reads / RAM buffers during multi-GPU races) and copied contiguously into
+    ``gate_up_proj`` via GPU-side ``cat((w1, w3), dim=1)``.
+    """
     params = dict(mod.named_parameters()) | dict(mod.named_buffers())
     for pname in (gu_name, dn_name):
         if pname not in params:
@@ -1145,15 +1153,63 @@ def materialize_mxfp4_experts(
     gu_dev = torch.device("cpu") if gu_name in offload_names else dev
     dn_dev = torch.device("cpu") if dn_name in offload_names else dev
 
+    def _read_chunk(e0: int, e1: int) -> dict[str, tuple[list[np.ndarray], list[np.ndarray]]]:
+        if not lazy:
+            return {
+                w: ([mx_exp[w][e][0] for e in range(e0, e1)], [mx_exp[w][e][1] for e in range(e0, e1)])
+                for w in ("w1", "w3", "w2")
+            }
+        reqs = [(w, e, mx_exp[w][e]) for w in ("w1", "w3", "w2") for e in range(e0, e1)]
+
+        def _rd(item):
+            w, e, bfp = item
+            d, s, _ = bfp.raw_bytes()
+            return w, e, d, s
+
+        rows = list(read_pool.map(_rd, reqs)) if read_pool is not None else [_rd(it) for it in reqs]
+        by_w: dict[str, dict[int, tuple[np.ndarray, np.ndarray]]] = {"w1": {}, "w3": {}, "w2": {}}
+        for w, e, d, s in rows:
+            by_w[w][e] = (d, s)
+        return {
+            w: ([by_w[w][e][0] for e in range(e0, e1)], [by_w[w][e][1] for e in range(e0, e1)])
+            for w in ("w1", "w3", "w2")
+        }
+
     def _fill_pair(gu_dst: torch.Tensor, dn_dst: torch.Tensor) -> None:
-        for e0 in range(0, E, chunk_size):
-            e1 = min(E, e0 + chunk_size)
-            w1_b = dequant_fn([mx_exp["w1"][e][0] for e in range(e0, e1)], [mx_exp["w1"][e][1] for e in range(e0, e1)])
-            w3_b = dequant_fn([mx_exp["w3"][e][0] for e in range(e0, e1)], [mx_exp["w3"][e][1] for e in range(e0, e1)])
-            w2_b = dequant_fn([mx_exp["w2"][e][0] for e in range(e0, e1)], [mx_exp["w2"][e][1] for e in range(e0, e1)])
-            gu_dst[e0:e1, :I] = w1_b if w1_b.device == gu_dst.device else w1_b.to(gu_dst.device)
-            gu_dst[e0:e1, I:] = w3_b if w3_b.device == gu_dst.device else w3_b.to(gu_dst.device)
-            dn_dst[e0:e1] = w2_b if w2_b.device == dn_dst.device else w2_b.to(dn_dst.device)
+        from concurrent.futures import ThreadPoolExecutor
+
+        ranges = [(e0, min(E, e0 + chunk_size)) for e0 in range(0, E, chunk_size)]
+        if not ranges:
+            return
+        if lazy and len(ranges) > 1:
+            # Overlap NVMe read of chunk k+1 with GPU dequant + D2H copy of chunk k.
+            with ThreadPoolExecutor(max_workers=1, thread_name_prefix="mx-pref") as pref:
+                fut = pref.submit(_read_chunk, *ranges[0])
+                for idx, (e0, e1) in enumerate(ranges):
+                    chk = fut.result()
+                    if idx + 1 < len(ranges):
+                        fut = pref.submit(_read_chunk, *ranges[idx + 1])
+                    w1_b = dequant_fn(*chk["w1"])
+                    w3_b = dequant_fn(*chk["w3"])
+                    gu_b = torch.cat((w1_b, w3_b), dim=1)
+                    del w1_b, w3_b
+                    gu_dst[e0:e1].copy_(gu_b)
+                    del gu_b
+                    w2_b = dequant_fn(*chk["w2"])
+                    dn_dst[e0:e1].copy_(w2_b)
+                    del w2_b, chk
+            return
+        for e0, e1 in ranges:
+            chk = _read_chunk(e0, e1)
+            w1_b = dequant_fn(*chk["w1"])
+            w3_b = dequant_fn(*chk["w3"])
+            gu_b = torch.cat((w1_b, w3_b), dim=1)
+            del w1_b, w3_b
+            gu_dst[e0:e1].copy_(gu_b)
+            del gu_b
+            w2_b = dequant_fn(*chk["w2"])
+            dn_dst[e0:e1].copy_(w2_b)
+            del w2_b, chk
 
     if shared_store is not None and gu_name in offload_names and dn_name in offload_names:
         from fitq.convert.shared_experts import SharedTensorSpec, layer_tag_from_where
