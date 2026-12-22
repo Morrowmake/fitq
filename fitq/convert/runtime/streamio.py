@@ -160,15 +160,25 @@ class _ReaderState(str, Enum):
     CLOSED = "closed"
 
 
+def _compact_transfer(carry, requested, dev):
+    if not requested or carry is None or _IS_HIP:
+        return False
+    if _cuda(dev):
+        from fitq.convert.runtime.compat import mem_get_info
+        return mem_get_info(dev)[0] >= 1 << 30
+    return torch.device(dev).type == "cpu"
+
+
 class RowReader:
     """Rows of a stream file (shape [N, S, D], dtype) in batches of bs rows, in order: iterating yields (i0, i1, x, h),
     x = rows i0:i1 on dev (a card: copied ahead on the copy stream, the current stream waits for it; the CPU: a copy of
     h), h = the host rows (valid until the next step; a second copy to the card gives the same bytes). drop: the pages
     read are dropped from the page cache. rows (r0, r1): only those rows, batches from r0 (a capture slice,
-    fitq.convert.runtime.capshard); None = all."""
+    fitq.convert.runtime.capshard); None = all. Capture-only compact transfers omit h."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None):
+    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None, compact_io=False):
         self.carry = carry
+        self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
         r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
         if not 0 <= r0 <= r1 <= N:
@@ -181,7 +191,7 @@ class RowReader:
         _advise(self.fd, 0, 0, "SEQUENTIAL")
         self.free, self.ready, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         for _ in range(min(DEPTH, len(self.batches))):
-            self.free.put(_host(bs * self.rowb, self.cuda))
+            self.free.put(_host(bs * (carry.size if self.compact else self.rowb), self.cuda))
         self.pool = ThreadPoolExecutor(READ_THREADS, thread_name_prefix="rowread")
         self._state = _ReaderState.READY
         self.th = threading.Thread(target=self._produce, name="rowreader", daemon=True)
@@ -189,7 +199,7 @@ class RowReader:
 
     def _produce(self):
         try:
-            if self.carry:
+            if self.carry and not self.compact:
                 compact = memoryview(bytearray(self.carry.size))
             for i0, i1 in self.batches:
                 buf = _get(self.free, self.stop)
@@ -197,7 +207,15 @@ class RowReader:
                     return
                 n, off = (i1 - i0) * self.rowb, i0 * self.rowb
                 mv = memoryview(buf.numpy())[:n]
-                if self.carry:
+                if self.compact:
+                    size = self.carry.size
+                    for row in range(i0, i1):
+                        start = (row - i0) * size
+                        data = mv[start:start+size]
+                        _pread_full(self.fd, data, row * self.rowb)
+                        if data[-32:] != self.carry.digest(row, data[:-32]):
+                            raise ValueError("history row digest or generation mismatch")
+                elif self.carry:
                     for row in range(i0, i1):
                         _pread_full(self.fd, compact, row * self.rowb)
                         start = (row - i0) * self.rowb
@@ -218,6 +236,19 @@ class RowReader:
         if isinstance(got, BaseException):
             raise got
         i0, i1, buf = got
+        if self.compact:
+            x = torch.empty(i1-i0, *self.shape, dtype=self.dtype, device=self.dev)
+            if not self.cuda:
+                self.carry.transfer(buf, x, writing=False)
+                return i0, i1, buf, None, x, None
+            cs = _copy_stream(self.dev)
+            cs.wait_stream(torch.cuda.current_stream(self.dev))
+            with torch.cuda.stream(cs):
+                self.carry.transfer(buf, x, writing=False)
+            x.record_stream(cs)
+            ev = torch.cuda.Event()
+            ev.record(cs)
+            return i0, i1, buf, None, x, ev
         h = buf[:(i1 - i0) * self.rowb].view(self.dtype).view(i1 - i0, *self.shape)
         if not self.cuda:
             return i0, i1, buf, h, h.clone(), None
@@ -292,8 +323,9 @@ class RowWriter:
     rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
     rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None):
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False):
         self.carry = carry
+        self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
         r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
         if not 0 <= r0 <= r1 <= N:
@@ -313,13 +345,13 @@ class RowWriter:
         self.free, self.work, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         self.err: BaseException | None = None
         for _ in range(min(DEPTH, -(-(r1 - r0) // bs))):
-            self.free.put(_host(bs * self.rowb, self.cuda))
+            self.free.put(_host(bs * (carry.size if self.compact else self.rowb), self.cuda))
         self.th = threading.Thread(target=self._write, name="rowwriter", daemon=True)
         self.th.start()
 
     def _write(self):
         try:
-            if self.carry:
+            if self.carry and not self.compact:
                 compact = memoryview(bytearray(self.carry.size))
             while True:
                 it = _get(self.work, self.stop)
@@ -329,7 +361,15 @@ class RowWriter:
                 if ev is not None:
                     ev.synchronize()
                 mv = memoryview(buf.numpy())[:n]
-                if self.carry:
+                if self.compact:
+                    size = self.carry.size
+                    if mv[size-1]:
+                        raise ValueError("inconsistent duplicate or nonzero omitted history slot")
+                    for k in range(n // self.rowb):
+                        data = mv[k*size:(k+1)*size]
+                        data[-32:] = self.carry.digest(off // self.rowb + k, data[:-32])
+                        _pwrite_full(self.fd, data, off + k*self.rowb)
+                elif self.carry:
                     for start in range(0, n, self.rowb):
                         self.carry.write((off+start)//self.rowb, mv[start:start+self.rowb], compact)
                         _pwrite_full(self.fd, compact, off+start)
@@ -361,20 +401,26 @@ class RowWriter:
         buf = _get(self.free, self.stop)
         if buf is None or self.err is not None:
             raise RuntimeError("RowWriter: the writer thread failed") from self.err
-        h = buf[:n].view(self.dtype).view(y.shape)
+        h = None if self.compact else buf[:n].view(self.dtype).view(y.shape)
         ev = None
         if y.is_cuda and y.dtype == self.dtype and not _IS_HIP:
             cs = _copy_stream(y.device)
             cs.wait_stream(torch.cuda.current_stream(y.device))
             with torch.cuda.stream(cs):
-                h.copy_(y, non_blocking=True)
+                if self.compact:
+                    self.carry.transfer(buf, y, writing=True)
+                else:
+                    h.copy_(y, non_blocking=True)
             y.record_stream(cs)
             ev = torch.cuda.Event()
             ev.record(cs)
         else:
             if y.is_cuda:
                 torch.cuda.current_stream(y.device).synchronize()
-            h.copy_(y.cpu())
+            if self.compact:
+                self.carry.transfer(buf, y.cpu().to(self.dtype), writing=True)
+            else:
+                h.copy_(y.cpu())
         self.work.put((i0 * self.rowb, n, buf, ev))
 
     def close(self):
@@ -408,18 +454,18 @@ class RowWriter:
         self.close()
 
 
-def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None) -> RowReader:
+def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None, compact_io=False) -> RowReader:
     """RowReader over parity par of a convert.Stream (rows: RowReader's; drop: evict pages from page cache)"""
     t = st.h[par]
     return RowReader(st.path(par), t.shape, t.dtype, bs, dev, drop=drop, rows=rows,
-                     carry=getattr(st, "carry", {}).get(generation))
+                     carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io)
 
 
-def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None) -> RowWriter:
+def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False) -> RowWriter:
     """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
     t = st.h[par]
     return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows,
-                     carry=getattr(st, "carry", {}).get(generation))
+                     carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io)
 
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):

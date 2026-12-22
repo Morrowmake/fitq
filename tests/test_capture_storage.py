@@ -176,7 +176,19 @@ def test_history_slots_across_restarts(tmp_path):
         if saved is not None:
             assert saved == st.path(1-parity).read_bytes()
         saved = st.path(parity).read_bytes()
+        with streamio.stream_writer(st, parity, 3, "cpu", generation=gen, compact_io=True) as out:
+            assert out.compact == (gen in st.carry)
+            for i in range(0, len(value), 3):
+                out.put(i, value[i:i+3])
+        assert st.path(parity).read_bytes() == saved
+        with streamio.stream_reader(st, parity, 2, "cpu", generation=gen, compact_io=True) as src:
+            pieces = []
+            for _, _, x, h in src:
+                assert (h is None) == (gen in st.carry)
+                pieces.append(x)
+            assert torch.equal(torch.cat(pieces).view(torch.int16), value.view(torch.int16))
         if gen == 7:
+            (tmp_path / "fault.bin").touch()
             layout = st.carry[gen]
             assert layout.size < layout.row_bytes
             for mode in ("unused", "duplicate"):
@@ -186,11 +198,19 @@ def test_history_slots_across_restarts(tmp_path):
                 row[0, pos, 0] = -0.
                 with pytest.raises(ValueError):
                     layout.write(0, row.view(torch.uint8).numpy(), memoryview(bytearray(layout.size)))
+                with pytest.raises(RuntimeError, match="writer thread failed") as exc:
+                    with streamio.RowWriter(tmp_path / "fault.bin", value.shape, arch.dtype, 1, "cpu",
+                                            carry=layout, compact_io=True) as out:
+                        out.put(0, row.reshape(1, 8, -1))
+                assert "history slot" in str(exc.value.__cause__)
     assert torch.equal(st.h[parity].view(torch.int16), value.view(torch.int16))
     with st.path(1-parity).open("r+b") as f:
         f.write(b"corrupt")
     with pytest.raises(ValueError, match="invalid resumed"):
         carry.verify_partial(st, gen-1, 1-parity, (0, 2))
+    with pytest.raises(ValueError, match="digest"):
+        with streamio.stream_reader(st, 1-parity, 2, "cpu", generation=gen-1, compact_io=True) as src:
+            next(iter(src))
 
 
 def test_expert_only_reads(tmp_path, monkeypatch):
@@ -372,3 +392,32 @@ def test_concurrent_reductions(tmp_path, monkeypatch, mode):
     assert recd.calls.has_tail_calls == (mode == "tail")
     assert not any(p.exists() for p in sources)
     assert cap.read_accum_state(d) == cap.AccumState.FINALIZED
+
+
+def test_history_transfer_budget_and_delayed_event(tmp_path, monkeypatch):
+    import hashlib
+    import threading
+    from fitq.convert.runtime import compat, streamio
+
+    monkeypatch.setattr(compat, "mem_get_info", lambda _: (1024, 1 << 30))
+    assert not streamio._compact_transfer(object(), True, "cuda")
+    monkeypatch.setattr(compat, "mem_get_info", lambda _: (2 << 30, 4 << 30))
+    monkeypatch.setattr(streamio, "_IS_HIP", False)
+    assert streamio._compact_transfer(object(), True, "cuda")
+    path = tmp_path / "rows"
+    path.write_bytes(bytes(64))
+    layout = SimpleNamespace(size=48, digest=lambda i, data: hashlib.sha256(data).digest())
+    checked = threading.Event()
+    with streamio.RowWriter(path, (1, 1, 64), torch.uint8, 1, "cpu", carry=layout, compact_io=True) as w:
+        buf = w.free.get()
+        buf.fill_(1)
+
+        def complete():
+            assert path.read_bytes() == bytes(64)
+            buf[:16].fill_(17)
+            buf[47] = 0
+            checked.set()
+
+        w.work.put((0, 64, buf, SimpleNamespace(synchronize=complete)))
+    payload = bytes([17] * 16)
+    assert checked.is_set() and path.read_bytes() == payload + hashlib.sha256(payload).digest() + bytes(16)

@@ -53,6 +53,36 @@ class CarryLayout:
                 raise ValueError("inconsistent duplicate history slot")
         dest[-32:] = self.digest(row, dest[:-32])
 
+    def transfer(self, buf, values, *, writing):
+        """Transfer only distinct slots. Caller orders copies and checks the flag after completion."""
+        import torch
+        raw = buf[:len(values)*self.size].view(len(values), self.size)
+        step = max(1, (4 << 20) // (len(self.indices) * self.slot_bytes))
+        if writing:
+            bad = torch.zeros((), dtype=torch.uint8, device=values.device)
+        for row, full in zip(raw, values):
+            host = row[:-32].view(self.tokens, len(self.first), self.slot_bytes)
+            for start in range(0, self.tokens, step):
+                sl = slice(start, start + step)
+                wide = full[sl].contiguous().view(torch.uint8).view(-1, len(self.indices), self.slot_bytes)
+                if writing:
+                    packed = torch.stack([wide[:, slot] for slot in self.first], dim=1)
+                    for slot, idx in enumerate(self.indices):
+                        if idx is None or slot != self.first[idx]:
+                            other = 0 if idx is None else packed[:, idx]
+                            bad.bitwise_or_((wide[:, slot] != other).any().byte())
+                    host[sl].copy_(packed, non_blocking=True)
+                else:
+                    packed = host[sl].to(values.device, non_blocking=True)
+                    for slot, idx in enumerate(self.indices):
+                        if idx is None:
+                            wide[:, slot].zero_()
+                        else:
+                            wide[:, slot].copy_(packed[:, idx])
+                del packed, wide
+        if writing:
+            raw[0, -1].copy_(bad, non_blocking=True)
+
     def read(self, row, src, full):
         if src[-32:] != self.digest(row, src[:-32]):
             raise ValueError("history row digest or generation mismatch")

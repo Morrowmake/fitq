@@ -838,10 +838,12 @@ class CaptureShardCoordinator:
                     bs_s = int(plan["long_bs"]) if name == "long" else bs
                     up_this = with_up and name == "base"
                     clog_part = "base" if name in ("base", "long") else "pool"
-                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s) if ai_s > 0 else None
+                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s,
+                                        compact_io=not up_this) if ai_s > 0 else None
                     csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
-                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1) as out,
+                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1,
+                                        compact_io=True) as out,
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
