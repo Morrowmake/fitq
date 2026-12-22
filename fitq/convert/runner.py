@@ -202,12 +202,12 @@ def available_host_ram_bytes(
 ) -> int | None:
     """Return conservative available host RAM in bytes (min of /proc/meminfo, cgroup headroom, and optional user cap).
 
-    With ``count_reclaimable_cache=True`` the cgroup terms discount reclaimable (clean)
-    file page cache from ``memory.current`` (via each cgroup's ``memory.stat``), so a
-    cache-heavy cgroup no longer reads ~0 headroom while MemAvailable is healthy.
-    Default ``False`` keeps the historical raw-charge semantics byte-for-byte. Note the
-    corrected value is honest about "can allocate" but optimistic about allocation
-    cost: consuming it forces reclaim of that cache.
+    With ``count_reclaimable_cache=True`` or ``FITQ_RAM_COUNT_RECLAIMABLE_CACHE=1`` the
+    cgroup terms discount reclaimable (clean) file page cache from ``memory.current`` (via
+    each cgroup's ``memory.stat``), so a cache-heavy cgroup no longer reads ~0 headroom while
+    MemAvailable is healthy. The default keeps the historical raw-charge semantics
+    byte-for-byte. Note the corrected value is honest about "can allocate" but optimistic
+    about allocation cost: consuming it forces reclaim of that cache.
     """
     mi_p = _PROC_MEMINFO_PATH if meminfo_path is None else Path(meminfo_path)
     candidates: list[int] = []
@@ -222,6 +222,7 @@ def available_host_ram_bytes(
     except OSError:
         pass
     explicit_cg_paths = any(p is not None for p in (cgroup_v2_max, cgroup_v2_cur, cgroup_v1_lim, cgroup_v1_use))
+    count_reclaimable_cache = count_reclaimable_cache or count_reclaimable_cache_env()
     for lp, cp in (
         (_CGROUP_V2_MAX_PATH if cgroup_v2_max is None else Path(cgroup_v2_max),
          _CGROUP_V2_CUR_PATH if cgroup_v2_cur is None else Path(cgroup_v2_cur)),
@@ -261,10 +262,10 @@ def available_host_ram_bytes(
 def count_reclaimable_cache_env() -> bool:
     """True when ``FITQ_RAM_COUNT_RECLAIMABLE_CACHE=1`` (opt-in; unset/0 keeps raw semantics).
 
-    Gates the cache-counting flag at the MoE cross-layer pipeline guard and the live RAM
-    gauge call sites: on a memory-capped cgroup whose ``memory.current`` is dominated by
-    clean mmap'd source page cache, the raw ``max(0, lim - cur)`` headroom reads ~0 and
-    clamps the pipeline window to K=0 for the whole run, while MemAvailable is healthy.
+    Read by ``available_host_ram_bytes``, so every host-RAM budget sees the same number: on
+    a memory-capped cgroup whose ``memory.current`` is dominated by clean mmap'd source page
+    cache, the raw ``max(0, lim - cur)`` headroom reads ~0 (which clamps the pipeline window
+    to K=0 for the whole run), while MemAvailable is healthy.
     """
     return os.environ.get("FITQ_RAM_COUNT_RECLAIMABLE_CACHE", "").strip() == "1"
 

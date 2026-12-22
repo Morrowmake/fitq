@@ -1,9 +1,7 @@
 """Unit tests for the ``FITQ_RAM_COUNT_RECLAIMABLE_CACHE`` enable knob (local-only).
 
-The knob gates ``count_reclaimable_cache=True`` at the MoE cross-layer pipeline guard
-(``moe_pipe.resolve_moe_pipeline_plan`` / ``moe_pipe_effective_window`` /
-``AsyncPartSaver``), the window upgrade resolver (``pipe_accel.resolve_moe_window_plan``)
-and the live RAM gauge (``runner.host_ram_status_bytes``). Unset/0 must keep raw semantics.
+``runner.available_host_ram_bytes`` reads the knob itself, so it applies to every host-RAM budget.
+Unset/0 must keep raw semantics.
 """
 
 import os
@@ -58,3 +56,27 @@ def test_gauge_wire_passes_flag(monkeypatch, tmp_path):
     assert avail_cc == 37041135232, avail_cc           # corrected 34.5 GiB scope term
     assert total_raw == total_cc
     assert used_raw > used_cc                          # gauge no longer overstates usage
+
+
+def test_knob_reaches_callers_that_pass_no_flag(monkeypatch, tmp_path):
+    # Numbers from a container with a 24 GiB limit after 31 GB of files had been read: all of it was page cache.
+    from fitq.convert import hout_plan, runner
+    from fitq.convert.runtime import streamio
+
+    gib = 1 << 30
+    (tmp_path / "meminfo").write_text(f"MemTotal: {122 * gib // 1024} kB\nMemAvailable: {111 * gib // 1024} kB\n", encoding="ascii")
+    (tmp_path / "memory.max").write_text(f"{24 * gib}\n", encoding="ascii")
+    (tmp_path / "memory.current").write_text(f"{24 * gib}\n", encoding="ascii")
+    (tmp_path / "memory.stat").write_text(f"anon {gib // 2}\ninactive_file {23 * gib}\n", encoding="ascii")
+    monkeypatch.setattr(runner, "_PROC_MEMINFO_PATH", tmp_path / "meminfo")
+    monkeypatch.setattr(runner, "_CGROUP_V2_MAX_PATH", tmp_path / "memory.max")
+    monkeypatch.setattr(runner, "_CGROUP_V2_CUR_PATH", tmp_path / "memory.current")
+    monkeypatch.setattr(runner, "_CGROUP_V1_LIM_PATH", tmp_path / "none")
+    monkeypatch.setattr(runner, "_PROC_CGROUP_PATH", tmp_path / "none")
+    monkeypatch.delenv("FITQ_MAX_HOST_RAM_BYTES", raising=False)
+    callers = (runner.available_host_ram_bytes, hout_plan._mem_available, streamio._mem_available)
+
+    monkeypatch.delenv("FITQ_RAM_COUNT_RECLAIMABLE_CACHE", raising=False)
+    assert [f() for f in callers] == [0, 0, 0]
+    monkeypatch.setenv("FITQ_RAM_COUNT_RECLAIMABLE_CACHE", "1")
+    assert [f() for f in callers] == [23 * gib] * 3
