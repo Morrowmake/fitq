@@ -402,7 +402,8 @@ def assemble_saved_moe_parts_dshards(
 
     def _load_one(k: str) -> tuple[str, dict]:
         from fitq.format.writer import load_layer_part
-        return k, load_layer_part(parts_dir / f"{k}.pt", getattr(ctx, "expert_names", None))
+        return k, load_layer_part(parts_dir / f"{k}.pt", getattr(ctx, "expert_names", None),
+                                  mapped=getattr(ctx, "map_expert_parts", False) and k.startswith("e"))
 
     n_io = min(max(1, int(load_workers)), max(1, len(all_keys)))
     if n_io > 1:

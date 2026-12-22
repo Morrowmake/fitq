@@ -81,6 +81,10 @@ def _is_post_convert_resume(plan: dict, *, plan_signature_fn: Callable[[dict], s
     phase = cst.get("phase")
     if phase == "done" and has_manifest:
         return True
+    if plan.get("low_disk") and phase in ("tables", "write"):
+        from fitq.convert.runtime.low_disk import publishing
+        if publishing(work_p, out_dir):
+            return True
     if phase == "write" and not has_manifest:
         return True
     return False

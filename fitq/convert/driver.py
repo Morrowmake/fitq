@@ -288,12 +288,14 @@ def main(argv=None):
         raise SystemExit(f"--out is the model folder (it gets {MANIFEST_NAME} and the tokenizer / config files), "
                          f"got {folder}")
     out = folder / MANIFEST_NAME
+    from fitq.convert.runtime import low_disk
+    work = Path(a.work) if a.work else folder.with_name(folder.name + ".work")
     if not a.worker and not getattr(a, "fingerprint", False):
         try:
-            check_no_checkpoint_overwrite(out)
+            if not (getattr(a, "low_disk", False) and low_disk.publishing(work, folder)):
+                check_no_checkpoint_overwrite(out)
         except HxFormatError as e:
             raise SystemExit(str(e)) from None
-    work = Path(a.work) if a.work else folder.with_name(folder.name + ".work")
     work.mkdir(parents=True, exist_ok=True)
     a.work_dir = str(work)
     # a card worker registers at once (<work>/workers), before its minutes of loading: the pipelined lead leaves open
@@ -677,6 +679,9 @@ def main(argv=None):
         save_state()
     L = arch.n_layers
     todo, partial = layer_set(a.layers, L)
+    reuse_chunks = (getattr(a, "low_disk", False) and not partial and not a.fingerprint
+                    and not a.round_from and not a.record_to and not a.stop_before_write)
+    low_disk.active(work, sig, reuse_chunks)
     from fitq.convert.runtime.clock import Clock
     clock = Clock(work, dict(model=Path(a.model).name, moe=bool(arch.moe), bits=a.bits, code=choice.name,
                              effort=choice.effort, layers_total=len(todo)), dev, T0)
@@ -948,6 +953,7 @@ def main(argv=None):
     layer_diag_on = False
     if not (up_on or layer_diag_on):
         ctx.expert_names = file_names_hdr
+        ctx.map_expert_parts = bool(reuse_chunks)
     _load_layer_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
 
     # ---- --upstream-lambda / --upstream-rho (study option): the compressed model's stream of the base rows
@@ -1089,6 +1095,7 @@ def main(argv=None):
             atomic_torch_save_fn=atomic_torch_save, atomic_write_json_fn=atomic_write_json,
             enc_total_fn=enc_total, drop_spill_fn=drop_spill, round_from=a.round_from,
             save_orig=False, fingerprint=bool(a.fingerprint), arch_dtype=arch.dtype,
+            low_disk_sig=sig if reuse_chunks else None,
             shared_expert_store=shared_expert_store,
         )
 

@@ -409,9 +409,9 @@ def pack_expert_part(part, names):
     ]
 
 
-def load_layer_part(path, names):
+def load_layer_part(path, names, *, mapped=False):
     """Check previously packed expert bytes before admitting a resumed part."""
-    part = torch.load(path, map_location="cpu", weights_only=False)
+    part = torch.load(path, map_location="cpu", weights_only=False, mmap=mapped)
     for rec in part.get("records", ()) if isinstance(part, dict) else ():
         if not isinstance(rec, PrepackedRecord):
             continue
@@ -1053,7 +1053,7 @@ class DirectWriter:
         if name not in self.entries or name in self._put:
             raise HxFormatError(f"tensor {name!r} {'not planned' if name not in self.entries else 'put twice'}")
 
-    def begin(self, meta: dict) -> dict:
+    def begin(self, meta: dict, *, journal=None) -> dict:
         """Plan FITQ 2.0 safetensors shards, preallocate shard ``.partial`` files, and write header prefixes."""
         self._require(_DirectPhase.PLANNING, "begin")
         _close_checks(self.entries, meta, str(self.path), self.names)
@@ -1069,7 +1069,9 @@ class DirectWriter:
             snapshot=snap,
             manifest_name=MANIFEST_NAME,
         )
-        check_no_checkpoint_overwrite(folder, plan["shards_meta"])
+        self._journal = journal
+        if journal is None:
+            check_no_checkpoint_overwrite(folder, plan["shards_meta"])
         folder.mkdir(parents=True, exist_ok=True)
         self._v2_folder = folder
         self._v2_manifest_path = manifest_path
@@ -1086,7 +1088,12 @@ class DirectWriter:
         self.shard_tmps = [folder / (s["file"] + ".partial") for s in self.shards_meta]
         try:
             self._shard_fs = []
-            for tp, sm, lay in zip(self.shard_tmps, self.shards_meta, plan["shard_layouts"]):
+            if journal is not None:
+                journal.start(self)
+                if journal.ready:
+                    self._phase = _DirectPhase.FINISHED
+                    return dict(shards=self.shards_meta, resumed=True)
+            for tp, sm, lay in zip(self.shard_tmps if journal is None else (), self.shards_meta, plan["shard_layouts"]):
                 sf = open(tp, "wb")
                 self._shard_fs.append(sf)
                 sf.write(lay["header_prefix"])
@@ -1199,6 +1206,8 @@ class DirectWriter:
 
         idx_path = folder / plan["index_name"]
         idx_tmp = folder / (plan["index_name"] + ".partial")
+        if self._journal is not None:
+            idx_tmp = self._journal.temp(plan["index_name"])
         man_tmp = self.tmp
         try:
             with open(idx_tmp, "wb") as f_idx:
@@ -1215,12 +1224,15 @@ class DirectWriter:
             raise
 
         check_no_checkpoint_overwrite(folder, self.shards_meta)
-        for stmp, sm in zip(self.shard_tmps, self.shards_meta):
-            os.replace(stmp, folder / sm["file"])
-        os.replace(idx_tmp, idx_path)
-        _fsync_dir(folder)
-        os.replace(man_tmp, manifest_path)
-        _fsync_dir(folder)
+        if self._journal is not None:
+            self._journal.publish(self)
+        else:
+            for stmp, sm in zip(self.shard_tmps, self.shards_meta):
+                os.replace(stmp, folder / sm["file"])
+            os.replace(idx_tmp, idx_path)
+            _fsync_dir(folder)
+            os.replace(man_tmp, manifest_path)
+            _fsync_dir(folder)
         _maybe_inject_v2_config(folder, self._v2_meta, snap)
         self._phase = _DirectPhase.FINISHED
         tot_all = self.total + sum(int(s["bytes"]) for s in self.shards_meta)

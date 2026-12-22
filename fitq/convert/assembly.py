@@ -1257,7 +1257,10 @@ def assemble_and_write(
                       and not (role == "head" and arch.tied)):
                     raise RuntimeError(f"checkpoint tensor {k} (role {role}, kind {kind}) was not written")
 
-        if verify_prepacked and state.get("phase") == "write" and not (folder / MANIFEST_NAME).exists():
+        from fitq.convert.runtime import low_disk
+        journaled = low_disk.active(work, sig, getattr(a, "low_disk", False) and not
+                                    (partial or a.keep_work or a.fingerprint))
+        if not journaled and verify_prepacked and state.get("phase") == "write" and not (folder / MANIFEST_NAME).exists():
             # Clean up uncommitted partial shards/index left if an earlier run crashed mid-DirectWriter.finish().
             from fitq.format.writer import find_existing_checkpoint_files
 
@@ -1276,7 +1279,29 @@ def assemble_and_write(
             log(f"write pool default: {a.write_procs} processes x {a.write_threads} threads on {ncores} cores "
                 f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
-        if a.write_procs == 1:
+        if journaled:
+            log("--low-disk mode active: verifying and committing one expert chunk at a time")
+            a.write_procs = 1
+            journal = low_disk.Journal(work, folder, sig)
+            w.verify_prepacked = True
+            names = set()
+            for f in files + tparts:
+                names.update(journal.plan(w, f))
+            for r in main_records(lambda: names):
+                w.plan(r)
+            try:
+                _publish_source_files()
+                w.begin(meta, journal=journal)
+                if not journal.ready:
+                    journal.transfer(w)
+                    for f in files + tparts:
+                        journal.put_inline(w, f)
+                    for r in main_records(lambda: names):
+                        w.put(r)
+                    w.finish()
+            finally:
+                w.abort()
+        elif a.write_procs == 1:
             from fitq.format.writer import plan_file, put_file
 
             planned_files = {}
