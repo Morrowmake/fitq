@@ -1124,8 +1124,22 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 h_sums = (h_doc.get("arith") or {}).get("sums") if isinstance(h_doc, dict) else None
                 if h_sums in ("split", "bf16"):
                     conv_argv += ["--hout-sums", str(h_sums)]
-            except (OSError, json.JSONDecodeError):
-                pass
+            except (OSError, json.JSONDecodeError) as e:
+                print(
+                    f"[fitq quantize] WARNING: external --hout manifest {man_h} is unreadable ({type(e).__name__}); "
+                    "the convert stage will assume the ieee sums contract. If the H_out run records split/bf16 "
+                    "sums (the MoE default), regenerate the plan after H_out completes.",
+                    file=sys.stderr,
+                    flush=True,
+                )
+        else:
+            print(
+                f"[fitq quantize] WARNING: external --hout {hout_dir} has no manifest.json yet; the convert stage "
+                "will assume the ieee sums contract. If the H_out run records split/bf16 sums (the MoE default), "
+                "regenerate the plan after H_out completes.",
+                file=sys.stderr,
+                flush=True,
+            )
     if effective_width_map:
         conv_argv += ["--width-map", str(effective_width_map)]
     has_split_groups = bool(auto_map_summary is not None and auto_map_summary.get("per_expert"))
