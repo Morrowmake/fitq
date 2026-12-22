@@ -21,12 +21,19 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch, lazy_torch_functional, lazy_torch_nn
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
-import torch.nn as nn
-import torch.nn.functional as F
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+else:
+    torch: Any = lazy_torch()
+    nn: Any = lazy_torch_nn()
+    F: Any = lazy_torch_functional()
 
 _PROC_MEMINFO_PATH = Path("/proc/meminfo")
 _PROC_CGROUP_PATH = Path("/proc/self/cgroup")

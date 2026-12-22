@@ -23,7 +23,6 @@ from pathlib import Path
 from typing import Callable
 
 import numpy as np
-import torch
 
 from fitq.format.writer import (
     find_existing_checkpoint_files,
@@ -289,29 +288,42 @@ def run_nvcc_header_probe(nvcc_path: str, include_dirs: list[Path], *, timeout_s
 
 def collect_toolchain_metadata(*, cuda_home_path: str | None = None) -> dict:
     """Collect portable toolchain versions (``nvcc``, ``cxx``, ``torch``, ``torch_cuda``, ``numpy``, ``python``)."""
-    from fitq.convert.runtime import build as cuda_build
+    hip = False
+    torch_ver: str | None = None
+    torch_cuda: str | None = None
+    torch_hip: str | None = None
+    try:
+        import torch as _torch
 
-    hip = cuda_build.is_hip()
+        torch_ver = str(_torch.__version__)
+        torch_cuda = getattr(_torch.version, "cuda", None)
+        torch_hip = getattr(_torch.version, "hip", None)
+        hip = torch_hip is not None
+    except ImportError:
+        pass
     ch = cuda_home_path
     if ch is None:
         try:
+            from fitq.convert.runtime import build as cuda_build
+
+            hip = cuda_build.is_hip()
             ch = cuda_build.cuda_home()
-        except RuntimeError:
-            ch = None
+        except Exception:
+            ch = os.environ.get("CUDA_HOME") or os.environ.get("CUDA_PATH") or None
     comp_path = _resolve_compiler_path(hip, ch)
     comp_ver = _probe_compiler_version(comp_path) if comp_path else None
     cxx_path = os.environ.get("CXX") or shutil.which("c++") or shutil.which("g++")
     cxx_ver = _probe_compiler_version(cxx_path) if cxx_path else None
     meta = {
         "python": f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
-        "torch": str(torch.__version__),
-        "torch_cuda": getattr(torch.version, "cuda", None),
+        "torch": torch_ver,
+        "torch_cuda": torch_cuda,
         "numpy": str(np.__version__),
         "nvcc": comp_ver or (Path(comp_path).name if comp_path else None),
         "cxx": cxx_ver or (Path(cxx_path).name if cxx_path else None),
     }
     if hip:
-        meta["torch_hip"] = getattr(torch.version, "hip", None)
+        meta["torch_hip"] = torch_hip
     return meta
 
 

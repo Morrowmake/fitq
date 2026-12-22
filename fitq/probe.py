@@ -276,7 +276,12 @@ def _find_compiler(name: str) -> str | None:
                 if cand.is_file():
                     return str(cand)
         except Exception:
-            pass
+            for env_k in ("CUDA_HOME", "CUDA_PATH"):
+                ch = os.environ.get(env_k)
+                if ch:
+                    cand = Path(ch) / "bin" / name
+                    if cand.is_file():
+                        return str(cand)
     return None
 
 
@@ -293,6 +298,9 @@ def _has_metal_compiler() -> bool:
 def detect_best_device(*, probe: dict[str, Any] | None = None) -> str:
     """Auto-detect the best available compute device (``cuda`` -> ``mps`` -> ``cpu``)."""
     info = probe if probe is not None else probe_hardware()
+    rec = info.get("recommended_device")
+    if isinstance(rec, str) and rec in ("cuda", "mps", "cpu"):
+        return rec
     backend = str(info.get("backend") or "cpu")
     if backend in ("cuda", "rocm") and int(info.get("gpu_count") or 0) > 0:
         return "cuda"
@@ -342,15 +350,50 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
     disk_tot, disk_free = _probe_disk_usage(disk_target)
 
     torch_ver: str | None = None
+    torch_cuda_build: str | None = None
+    torch_cuda_available: bool = False
     if _module_present("torch"):
         try:
             import torch
 
             torch_ver = str(getattr(torch, "__version__", "")) or None
+            torch_cuda_build = getattr(getattr(torch, "version", None), "cuda", None)
+            torch_cuda_available = bool(torch.cuda.is_available())
         except Exception:
             torch_ver = None
+            torch_cuda_build = None
+            torch_cuda_available = False
 
-    rec_dev = "cuda" if (backend in ("cuda", "rocm") and gpus) else ("mps" if backend == "mps" else "cpu")
+    warnings: list[str] = []
+    if backend == "cuda" and gpus:
+        if torch_ver is None:
+            rec_dev = "cpu"
+            warnings.append(
+                "NVIDIA GPU detected, but PyTorch is not installed (cannot run --device cuda). "
+                "Install CUDA PyTorch with: pip install -e '.[cuda]'"
+            )
+        elif not torch_cuda_available:
+            rec_dev = "cpu"
+            if torch_cuda_build is None:
+                warnings.append(
+                    f"NVIDIA GPU detected, but installed PyTorch ({torch_ver}) is CPU-only (no CUDA support). "
+                    "Install a CUDA build of PyTorch (e.g. pip install -e '.[cuda]' or "
+                    "https://pytorch.org/get-started/locally/)."
+                )
+            else:
+                warnings.append(
+                    f"NVIDIA GPU detected, but torch.cuda.is_available() is False "
+                    f"(PyTorch {torch_ver}, CUDA {torch_cuda_build}). "
+                    "Check your NVIDIA driver, CUDA_VISIBLE_DEVICES, or PyTorch CUDA wheel."
+                )
+        else:
+            rec_dev = "cuda"
+    elif backend == "rocm" and gpus:
+        rec_dev = "cuda"
+    elif backend == "mps":
+        rec_dev = "mps"
+    else:
+        rec_dev = "cpu"
 
     return {
         "format": "fitq-probe/1",
@@ -377,12 +420,14 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
             "causal_conv1d": _module_present("causal_conv1d"),
             "triton": _module_present("triton"),
             "torch": torch_ver,
+            "torch_cuda": torch_cuda_available,
         },
         "compilers": {
             "nvcc": _find_compiler("nvcc"),
             "hipcc": _find_compiler("hipcc"),
             "metal": _has_metal_compiler(),
         },
+        "warnings": warnings,
     }
 
 
@@ -429,7 +474,12 @@ def format_probe_table(info: dict[str, Any]) -> str:
     pkgs = info.get("packages") or {}
     pkg_bits = [f"{k}={'yes' if pkgs.get(k) else 'no'}" for k in ("fla", "causal_conv1d", "triton")]
     if pkgs.get("torch"):
-        pkg_bits.append(f"torch={pkgs['torch']}")
+        tc_tag = ""
+        if info.get("backend") == "cuda" and pkgs.get("torch_cuda") is False:
+            tc_tag = " (CPU-only / CUDA unavailable)"
+        pkg_bits.append(f"torch={pkgs['torch']}{tc_tag}")
+    else:
+        pkg_bits.append("torch=not installed")
     comp = info.get("compilers") or {}
     comp_bits = [
         f"nvcc={'yes' if comp.get('nvcc') else 'no'}",
@@ -443,8 +493,10 @@ def format_probe_table(info: dict[str, Any]) -> str:
         f"  {'Target disk:':20s} {disk_s}",
         f"  {'Fast kernels:':20s} {', '.join(pkg_bits)}",
         f"  {'Compilers:':20s} {', '.join(comp_bits)}",
-        "=" * 70,
     ])
+    for w in info.get("warnings") or ():
+        lines.append(f"  {'WARNING:':20s} {w}")
+    lines.append("=" * 70)
     return "\n".join(lines)
 
 

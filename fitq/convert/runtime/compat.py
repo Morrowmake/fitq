@@ -15,7 +15,14 @@ Centralises the three APIs that changed across PyTorch 2.7–2.9:
 """
 from __future__ import annotations
 
-import torch
+from typing import TYPE_CHECKING, Any
+
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 # Architecture-aware opt-in SMEM per block (bytes) for PyTorch < 2.7 where
 # DeviceProperties.shared_memory_per_block_optin is unavailable.

@@ -10,12 +10,19 @@ from __future__ import annotations
 import contextlib
 import threading
 import types
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import weakref
 
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
+from fitq._lazy import lazy_torch, lazy_torch_functional, lazy_torch_nn
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+else:
+    torch: Any = lazy_torch()
+    nn: Any = lazy_torch_nn()
+    F: Any = lazy_torch_functional()
 
 from fitq.convert.roles import PACKED_ROLES
 from fitq.format.hadamard import RHT, name_seed, pow2_block

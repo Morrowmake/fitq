@@ -7,11 +7,16 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 import warnings
 import weakref
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 from fitq.text.schema import (
     DEFAULT_REASONING_TAG_PAIRS as _THINK_TAG_PAIRS,

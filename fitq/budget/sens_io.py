@@ -4,8 +4,14 @@
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 SENS_RICH_SCORED_TOKENS = 256
 SENS_ACTIVE_FRAC_THRESHOLD = 0.90
