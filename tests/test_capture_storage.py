@@ -135,3 +135,56 @@ def test_tap_replacement(tmp_path):
     path.write_bytes(b"bad")
     with pytest.raises(RuntimeError, match="changed"):
         _read_tap(path, identity)
+
+
+def test_history_slots_across_restarts(tmp_path):
+    from fitq.convert.families.inkling2 import Inkling2LoopArch
+    from fitq.convert.runtime import carry, streamio
+    from fitq.convert.runtime.workers import Stream
+
+    arch = Inkling2LoopArch.__new__(Inkling2LoopArch)
+    arch.D, arch.dev, arch.dtype, arch.n_layers = 16, "cpu", torch.bfloat16, 24
+    arch.tc = SimpleNamespace(loop_layer_index_start=6, loop_layer_index_end=18,
+                              loop_num_passes=3, n_layers_per_attn_res_block=6)
+    arch._init_conversion_mapping = lambda: None
+    arch._init_carry()
+    ids = torch.zeros(5, 8, dtype=torch.long)
+
+    def reopen():
+        s = Stream(tmp_path, "base", ids, arch.W, arch.dtype)
+        carry.configure(s, arch, "sig")
+        return s
+
+    st = reopen()
+    hist = {i: torch.randn(5, 8, 16).bfloat16() for i in range(len(arch.schedule)+1)}
+    saved = None
+    for gen in range(1, len(arch.schedule)+1):
+        parity = gen % 2
+        value = arch.history_pack(gen, hist)
+        for bounds in ((0, 2), (2, 5)):
+            with streamio.stream_writer(st, parity, 2, "cpu", rows=bounds, generation=gen) as out:
+                for i in range(*bounds, 2):
+                    out.put(i, value[i:min(i+2, bounds[1])])
+            st = reopen()
+            carry.verify_partial(st, gen, parity, bounds)
+        with streamio.stream_reader(st, parity, 3, "cpu", generation=gen) as src:
+            got = torch.cat([x for _, _, x, _ in src])
+        assert torch.equal(value.view(torch.int16), got.view(torch.int16))
+        if saved is not None:
+            assert saved == st.path(1-parity).read_bytes()
+        saved = st.path(parity).read_bytes()
+        if gen == 7:
+            layout = st.carry[gen]
+            assert layout.size < layout.row_bytes
+            for mode in ("unused", "duplicate"):
+                row = value[0].clone().view(8, -1, 16)
+                pos = next(j for j, k in enumerate(layout.indices)
+                           if (k is None if mode == "unused" else k is not None and j != layout.first[k]))
+                row[0, pos, 0] = -0.
+                with pytest.raises(ValueError):
+                    layout.write(0, row.view(torch.uint8).numpy(), memoryview(bytearray(layout.size)))
+    assert torch.equal(st.h[parity].view(torch.int16), value.view(torch.int16))
+    with st.path(1-parity).open("r+b") as f:
+        f.write(b"corrupt")
+    with pytest.raises(ValueError, match="invalid resumed"):
+        carry.verify_partial(st, gen-1, 1-parity, (0, 2))

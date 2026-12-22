@@ -600,6 +600,12 @@ def main(argv=None):
         state.setdefault("layers", {})
         state.setdefault("head_done", False)
         log(f"resuming at layer {state['next']} (phase {state['phase']})")
+    from fitq.convert.runtime import carry
+    if (not resumed and looped and not up_on and not a.keep_work and not a.layers and not a.record_to
+            and not a.round_from and not a.stream_dirs and getattr(arch, "compact_history_slots", False)):
+        state["carry_storage"] = carry.VERSION
+    if "carry_storage" in state and state["carry_storage"] != carry.VERSION:
+        raise SystemExit("unknown stream history storage")
     state["inputs"] = json.loads(json.dumps(sig_inputs, default=str))
     def save_state():
         atomic_write_json(state_p, state)
@@ -827,6 +833,14 @@ def main(argv=None):
             resumed=bool(resumed and state["next"] > 0),
             log=log,
         )
+        # Preserve the original full-row layout for auto-placed shared memory,
+        # including subsequent resumes after its active parity moves to disk.
+        if auto_shm_dir is not None and state.get("carry_storage"):
+            if state["next"] > 0:
+                raise SystemExit("compact disk stream cannot resume from shared memory")
+            del state["carry_storage"]
+            if not a.worker:
+                save_state()
         check_placement(tdir, roots)
         streams = {"base": Stream(roots, "base", base, arch.W, arch.dtype, valid_mask=base_vm)}
         if long_ids is not None:
@@ -835,6 +849,9 @@ def main(argv=None):
             streams["pool"] = Stream(roots, "pool", pool, arch.W, arch.dtype, valid_mask=pool_vm)
         if up_on:   # the compressed model's hidden states of the base rows (fitq.convert.capture.UpstreamTap)
             streams["comp"] = Stream(roots, "comp", base, arch.W, arch.dtype, valid_mask=base_vm)
+        if state.get("carry_storage"):
+            for stream in streams.values():
+                carry.configure(stream, arch, sig)
         if auto_shm_dir is not None and not a.worker:
             from fitq.convert.runtime.ux import register_shm_cleanup_path
             _shm_cleaned = [False]
@@ -1554,9 +1571,9 @@ def main(argv=None):
             def run(st: Stream, bs: int, with_up: bool = False, stop_on_recd_done: bool = False):
                 # host I/O beside the card's work (fitq.convert.runtime.streamio): the input rows read and copied to the card one
                 # batch ahead, the output rows copied back and written by a thread; the same rows in the same order
-                with stream_writer(st, 1 - par, bs, dev) as out, contextlib.ExitStack() as rd:
+                with stream_writer(st, 1 - par, bs, dev, generation=ai+1) as out, contextlib.ExitStack() as rd:
                     it = (
-                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True)))
+                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True, generation=ai)))
                         if ai > 0
                         else None
                     )

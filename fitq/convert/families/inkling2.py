@@ -229,6 +229,8 @@ class Inkling2LoopArch(DecoderArch):
             raise ValueError(f"{self.CODE_PATH}: the converter expects separate embedding and head tensors")
         return self.st.head_name
 
+    compact_history_slots = True
+
     def _init_carry(self) -> None:
         tc, L, D = self.tc, self.n_layers, self.D
         self.loop = (tc.loop_layer_index_start, tc.loop_layer_index_end)

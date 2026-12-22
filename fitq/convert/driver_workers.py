@@ -786,6 +786,10 @@ class CaptureShardCoordinator:
 
     @torch.no_grad()
     def capture_slice(self, l: int, layer, ex, plan: dict, j: int, who: str) -> None:
+        from fitq.convert.runtime import carry
+        expected = carry.VERSION if hasattr(self.streams["base"], "carry") else None
+        if plan.get("carry_storage") != expected:
+            raise InputError("capture plan and stream history layout differ")
         app_s = plan.get("app")
         ai_s = int(app_s) if app_s is not None else l
         app_kw_s = {"app": int(app_s)} if app_s is not None else {}
@@ -833,10 +837,10 @@ class CaptureShardCoordinator:
                     bs_s = int(plan["long_bs"]) if name == "long" else bs
                     up_this = with_up and name == "base"
                     clog_part = "base" if name in ("base", "long") else "pool"
-                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1)) if ai_s > 0 else None
+                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s) if ai_s > 0 else None
                     csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
-                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1)) as out,
+                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1) as out,
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
@@ -971,10 +975,17 @@ class CaptureShardCoordinator:
                                   l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
                                   self.sig, up=want_up, app=app, epoch=attempt,
                                   n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l)
+        if app is not None and hasattr(self.streams["base"], "carry"):
+            from fitq.convert.runtime import carry
+            plan["carry_storage"] = carry.VERSION
         kept = capshard.open_plan(d, plan)
         if self.a.record_to and l in self.todo:
             self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
         done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]
+        if done0 and "carry_storage" in plan:
+            for name, stream in self.streams.items():
+                for j in done0:
+                    carry.verify_partial(stream, app+1, 1-par, plan[name][j])
         if done0:
             self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
         corrupt_err = None
