@@ -153,3 +153,96 @@ def test_failed_recovery(tmp_path, fault):
     with pytest.raises((fmt.HxFormatError, FileNotFoundError)):
         _run(tmp_path, records, target=50000 if fault == "plan" else 900)
     assert not (tmp_path / "out" / fmt.MANIFEST_NAME).exists()
+
+
+def test_disk_credits_payload_ram_and_exhaustion(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fitq.format import disk_credits as dc
+
+    sizes = [10000, 10000, 4000, 5000]
+    paths = [tmp_path / f"L{i}.pt" for i in range(4)]
+    for path in paths:
+        path.write_bytes(b"x")
+    shard = tmp_path / "weights.partial"
+    shard.touch()
+    w = SimpleNamespace(shard_tmps=[shard], shards_meta=[{"bytes": sum(sizes)+123}],
+                        sizes={i: {"scale": 2, "data": n-2} for i, n in enumerate(sizes)},
+                        shard_map=dict.fromkeys(range(4), 0))
+    args = (w, paths, [[i] for i in range(4)], set(range(4)), [1]*4)
+    waves = list(dc.disk_waves(*args, 0, 4))
+    assert [list(r) for r in waves] == [[0], [1], [2, 3]]
+    assert len(list(dc.disk_waves(*args, 1, 4))) == 4
+    monkeypatch.setattr(dc.shutil, "disk_usage", lambda _: SimpleNamespace(free=0))
+    with pytest.raises(fmt.HxFormatError, match="destination space"):
+        next(dc.disk_waves(*args, 0, 4))
+    assert all(p.exists() for p in paths)
+
+
+def test_low_disk_source_sync_and_sidecar_faults(tmp_path, monkeypatch):
+    from fitq.format.disk_credits import backing_files
+
+    source = tmp_path / "L000.pt"
+    rec = fmt.pack_record(_sample_v2_bundle()[0][0], NAMES_01)
+    torch.save(dict(records=[rec]), source)
+    dst = tmp_path / "out.partial"
+    dst.touch()
+    sizes = fmt._check_prepacked_meta(rec, NAMES_01)
+    offset, offsets = 0, {}
+    for key, length in sizes.items():
+        offsets[key] = offset
+        offset += length
+    plan = {rec.name: (rec.entry, sizes, rec.sha256, offsets, 0)}
+
+    def fail(*_):
+        raise OSError("sync failure")
+
+    monkeypatch.setattr(os, "fsync", fail)
+    with pytest.raises(OSError, match="sync failure"):
+        fmt._put_source(source, [dst], 0, plan, {}, NAMES_01, delete_after=True)
+    assert source.exists()
+    rec.parts[key] = fmt.DiskPartRef(str(tmp_path / "L000.data.bin"), length)
+    with pytest.raises(fmt.HxFormatError, match="sidecar"):
+        backing_files(source, [rec])
+    monkeypatch.setattr(os, "pwrite", lambda *_: 0)
+    with pytest.raises(OSError, match="short shard write"):
+        fmt._pwrite_all(0, memoryview(b"x"), 0)
+
+
+def test_disk_credits_independent_mounts_and_late_exhaustion(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from fitq.format import disk_credits as dc
+
+    def shard(dev):
+        return SimpleNamespace(parent=dev, stat=lambda: SimpleNamespace(st_dev=dev))
+
+    w = SimpleNamespace(shard_tmps=[shard(11), shard(12)], shards_meta=[{"bytes": 20}, {"bytes": 10}],
+                        sizes={i: {"data": 10} for i in range(3)}, shard_map={0: 0, 1: 1, 2: 0})
+    free = {11: 1 << 30, 12: 1 << 30}
+    monkeypatch.setattr(dc.shutil, "disk_usage", lambda p: SimpleNamespace(free=free[p]))
+    args = (w, ["a", "b", "c"], [[0], [1], [2]], set(), [1]*3, 0, 3)
+    waves = dc.disk_waves(*args)
+    assert list(next(waves)) == [0, 1]
+    free[11] = 0
+    with pytest.raises(fmt.HxFormatError, match="after low-disk"):
+        next(waves)
+    with pytest.raises(fmt.HxFormatError, match="destination space"):
+        next(dc.disk_waves(*args))
+
+
+def test_low_disk_release_keeps_descriptor_on_backing_failure(tmp_path, monkeypatch):
+    from fitq.format.disk_credits import release_source
+
+    source, backing = tmp_path / "s.pt", tmp_path / "s.data.bin"
+    source.touch()
+    backing.touch()
+    original = Path.unlink
+
+    def fail(path, **kw):
+        if path == backing:
+            raise PermissionError("busy")
+        return original(path, **kw)
+
+    monkeypatch.setattr(Path, "unlink", fail)
+    with pytest.raises(PermissionError, match="busy"):
+        release_source(source, [backing])
+    assert source.exists() and backing.exists()

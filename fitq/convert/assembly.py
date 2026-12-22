@@ -27,7 +27,6 @@ from fitq.format.container import (
     DirectWriter,
     Names,
     WritePool,
-    _unlink_source_with_sidecars,
     check_source_files,
     copy_source_files,
     read as fitq_read,
@@ -1351,21 +1350,29 @@ def assemble_and_write(
                         stmp.unlink(missing_ok=True)
                     raise
                 _publish_source_files()
-                for f in files:
-                    put_file(w, f, planned_files[f])
-                    if f in deletable:
-                        for sf in w._shard_fs:
-                            sf.flush()
-                        _unlink_source_with_sidecars(f)
+                if deletable:
+                    # Use the same verified, fsynced source writes and space checks
+                    # as the pool. Preserve the serial pass-one tensor order.
+                    from fitq.format.disk_credits import disk_waves
+                    from fitq.format.writer import _put_source
+
+                    sources = files + tparts
+                    by_index = [planned_files[f] for f in sources]
+                    remove = {i for i, f in enumerate(sources) if f in deletable}
+                    for wave in disk_waves(w, sources, by_index, remove, [0] * len(sources), 0, 1):
+                        i = wave[0]
+                        plan = {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n], w.shard_map[n])
+                                for n in by_index[i]}
+                        for name in _put_source(sources[i], w.shard_tmps, w.base, plan, {}, w.names, True, i in remove):
+                            w.put_done(name)
+                else:
+                    for f in files:
+                        put_file(w, f, planned_files[f])
                 for r in ends["records"]:
                     w.put(r)
-                if ends_too and a.table != "exact":
+                if not deletable:
                     for tp in tparts:
                         put_file(w, tp, planned_files[tp])
-                        if tp in deletable:
-                            for sf in w._shard_fs:
-                                sf.flush()
-                            _unlink_source_with_sidecars(tp)
                 for r in exact_records(names_done):
                     w.put(r)
                 w.finish()

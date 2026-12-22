@@ -51,7 +51,7 @@ from fitq.budget.probe_math import (
     HEAD_ALLOWED_20,
     HEAD_STANDIN_CALIB_20,
     PROBE_SPECS_20,
-    _rotated_standin_multi_detail,
+    _rotated_standin_multi_detail, _expert_weights,
     width_mse_map,
     width_order_for,
 )
@@ -771,7 +771,10 @@ def _build_layer_standin_deltas(
 
     if shared_ex_items and shared_store is not None:
         from fitq.convert.shared_experts import SharedTensorSpec
+        from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
 
+        ranges = {name: [striped_expert_range(len(p), i, sh_num, standin_expert_batch(p))
+                         for i in range(sh_num)] for name, _, p, _ in shared_ex_items}
         t_specs = [
             SharedTensorSpec(name=tname, shape=tuple(p.data.shape), dtype=p.data.dtype)
             for tname, _pid, p, _sd in shared_ex_items
@@ -781,23 +784,21 @@ def _build_layer_standin_deltas(
             blob_tag = f"L{int(layer_idx):03d}_std_{sp}"
 
             def _populate_slice(dst: dict[str, torch.Tensor], s_i: int, s_n: int, _pair=sp_pair) -> None:
-                from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
-
                 for tname, _pid, p, p_seed in shared_ex_items:
                     W = p.data
                     ex_b = standin_expert_batch(W)
                     e0, e1 = striped_expert_range(int(W.shape[0]), s_i, s_n, ex_b)
                     if e1 <= e0:
                         continue
-                    _rotated_standin_multi_detail(
+                    _expert_weights(
                         W[e0:e1], _pair, seed=p_seed + e0 * 31, rot_out=True, rot_in_max=rot_in_max,
-                        chunk_rows=8192, expert_batch=ex_b, compute_dev=dev, destination=dst[tname][e0:e1],
+                        expert_batch=ex_b, compute_dev=dev, destination=dst[tname][e0:e1],
                     )
                 if dev.type == "cuda" and torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
             ro_map, _ = shared_store.get_or_create_striped(
-                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num,
+                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num, ranges=ranges,
             )
             for tname, pid, _p, _sd in shared_ex_items:
                 spec_w_by_pid[pid][sp] = ro_map[tname]
@@ -826,17 +827,12 @@ def _build_layer_standin_deltas(
             for sp in specs:
                 entry[sp] = cached_entry[(u.uid, p_ord, sp)].to(W.device, dtype=W.dtype)
             continue
-        res_list = _rotated_standin_multi_detail(
-            W,
-            pair_specs,
-            seed=p_seed,
-            rot_out=True,
-            rot_in_max=rot_in_max,
-            chunk_rows=8192,
-            expert_batch=32,
-            compute_dev=dev,
-        )
-        for sp, (q_t, _er, _nr, _pe) in zip(specs, res_list):
+        options = dict(seed=p_seed, rot_out=True, rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev)
+        if u.is_expert and W.ndim == 3:
+            weights = _expert_weights(W, pair_specs, **options)
+        else:
+            weights = [r[0] for r in _rotated_standin_multi_detail(W, pair_specs, **options)]
+        for sp, q_t in zip(specs, weights):
             if u.is_expert and W.ndim == 3:
                 val = q_t.to(W.device, dtype=W.dtype)
             else:

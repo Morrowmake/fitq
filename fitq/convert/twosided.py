@@ -261,7 +261,7 @@ def precompute_twosided_in_batch(
 class _Job:
     """One matrix of a two-sided LDLQ run: precomputation, per-wavefront targets (prepare) and feedback (finish)."""
 
-    def __init__(self, W, H, Hop, q, damp, tr, what, precomputed_in=None, precomputed_out=None):
+    def __init__(self, W, H, Hop, q, damp, tr, what, precomputed_in=None, precomputed_out=None, pending=None):
         W = W.float()
         m, n = W.shape
         q.fit(W, H)
@@ -274,7 +274,10 @@ class _Job:
                 dead, Ui = precomputed_in
             else:
                 raise ValueError(f"{what}: precomputed_in must be a 2-tuple or 4-tuple, got len {len(precomputed_in)}")
-            if not bool(torch.isfinite(W).all()):
+            weight_ok = torch.isfinite(W).all()
+            if pending is not None:
+                pending.append((what, [weight_ok]))
+            elif not bool(weight_ok):
                 raise ValueError(f"{what}: weight matrix contains non-finite values")
             if tuple(dead.shape) != (n,) or tuple(Ui.shape) != (n, n):
                 raise ValueError(
@@ -340,7 +343,10 @@ class _Job:
                     f"{what}: precomputed_in reversed factor shapes "
                     f"{(tuple(pre_uibinv_rev.shape), tuple(pre_ui3_rev.shape))} != expected {((self.C, d, d), (self.C, d, n))}"
                 )
-            if not (uo_fin and torch.isfinite(self.Uobinv_T).all() and torch.isfinite(Ui).all()
+            if pending is not None:
+                pending[-1][1].extend((uo_fin, torch.isfinite(self.Uobinv_T).all(), torch.isfinite(Ui).all(),
+                                       torch.isfinite(pre_uibinv_rev).all(), torch.isfinite(pre_ui3_rev).all()))
+            elif not (uo_fin and torch.isfinite(self.Uobinv_T).all() and torch.isfinite(Ui).all()
                     and torch.isfinite(pre_uibinv_rev).all() and torch.isfinite(pre_ui3_rev).all()):
                 raise ValueError(f"{what}: non-finite two-sided Hessian factor")
             self.Uibinv_rev = pre_uibinv_rev if pre_uibinv_rev.device == W.device else pre_uibinv_rev.to(W.device)
@@ -966,6 +972,35 @@ def _batch_precompute_ldlq2_multi(
     return batched_in, batched_out
 
 
+def _can_batch_validation(specs, inputs, outputs):
+    if len(specs) < 2 or not specs[0][0].is_cuda:
+        return False
+    from fitq.convert.trellis import _TileTrellisQuantizer
+    w, _, hop, q = specs[0][:4]
+    for sp in specs:
+        factors = inputs.get(id(sp[1]))
+        out = outputs.get(id(sp[2]))
+        if ((len(sp) > 5 and sp[5] is not None) or factors is None or len(factors) != 4
+                or out is None or sp[0].shape != w.shape or sp[2].shape != hop.shape
+                or type(sp[3]) is not type(q) or type(q).__module__ != "fitq.format.codes"
+                or not isinstance(q, _TileTrellisQuantizer)
+                or any(t is None or t.device != w.device for t in (*sp[:3], *factors, out))):
+            return False
+    return True
+
+
+def _check_pending(pending):
+    if not pending:
+        return
+    # Construction can throw after the weight check but before factor checks.
+    flags = torch.stack([torch.stack(row + [row[0]] * (6 - len(row))) for _, row in pending]).cpu().tolist()
+    for (what, _), row in zip(pending, flags):
+        if not row[0]:
+            raise ValueError(f"{what}: weight matrix contains non-finite values")
+        if not all(row[1:]):
+            raise ValueError(f"{what}: non-finite two-sided Hessian factor")
+
+
 def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = False):
     """Two-sided block LDLQ of several matrices in lockstep: wavefront s of every matrix is quantised in one call of
     one quantiser (same code; per-row scale state passed along). specs: list of (W, H_in, H_out prepared
@@ -975,13 +1010,17 @@ def ldlq2_multi(specs, damp: float, tr: int = 16, *, _in_multistream: bool = Fal
     batched_in, batched_out = _batch_precompute_ldlq2_multi(specs_list, damp)
 
     jobs = []
-    for i in range(len(specs_list)):
-        sp = specs_list[i]
-        specs_list[i] = None
-        pin = sp[5] if (len(sp) > 5 and sp[5] is not None) else batched_in.get(id(sp[1]))
-        pout = batched_out.get(id(sp[2]))
-        jobs.append(_Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=pin, precomputed_out=pout))
-        del sp, pin, pout
+    pending = [] if _can_batch_validation(specs_list, batched_in, batched_out) else None
+    try:
+        for i in range(len(specs_list)):
+            sp = specs_list[i]
+            specs_list[i] = None
+            pin = sp[5] if (len(sp) > 5 and sp[5] is not None) else batched_in.get(id(sp[1]))
+            pout = batched_out.get(id(sp[2]))
+            jobs.append(_Job(sp[0], sp[1], sp[2], sp[3], damp, tr, sp[4], precomputed_in=pin, precomputed_out=pout, pending=pending))
+            del sp, pin, pout
+    finally:
+        _check_pending(pending)
     batched_in.clear()
     batched_out.clear()
     del specs_list

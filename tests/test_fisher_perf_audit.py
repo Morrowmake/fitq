@@ -1923,3 +1923,108 @@ def test_fisher_gcur_cpu_and_mid_shard_chunk_resume_bit_exact_and_refusals(tmp_p
     )
     _assert_cross_chunk_parity(res_resumed_cr4["document"], res_ref["document"])
     assert not cp4.exists() and not sp4.exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_expert_weights_raw_bytes_and_faults(monkeypatch, device):
+    from fitq.budget import probe_math as pm
+
+    monkeypatch.setenv("FITQ_STANDIN_EXPERT_BATCH", "2")
+    w = torch.randn(7, 32, 48, generator=torch.Generator().manual_seed(311)).bfloat16()
+    w[0].fill_(-0.)
+    w[1].fill_(0.5)
+    saved = w.clone()
+    specs = [(3., 2.5), (5., None)]
+    opts = dict(seed=91, compute_dev=torch.device(device), rot_in_max=16)
+    ref = pm._rotated_standin_multi_detail(w, specs, **opts)
+    calls = []
+    orig = pm._rht_signs_batched
+
+    def count(*a):
+        calls.append(a[0])
+        return orig(*a)
+
+    monkeypatch.setattr(pm, "_rht_signs_batched", count)
+    got = pm._expert_weights(w, specs, **opts)
+    assert calls == [7, 7] and len(got) == len(ref) == 2
+    for v, (q, err, norm, ratios) in zip(got, ref):
+        assert torch.equal(v.view(torch.int16), q.view(torch.int16))
+        assert norm > 0 and err > 0 and len(ratios) == 7
+    dst = torch.empty_like(w)
+    pm._expert_weights(w, specs[:1], destination=dst, **opts)
+    assert torch.equal(dst.view(torch.int16), got[0].view(torch.int16))
+    assert torch.equal(w.view(torch.int16), saved.view(torch.int16))
+    shifted = pm._expert_weights(w, specs[:1], **dict(opts, seed=122))[0]
+    assert not torch.equal(shifted, dst)
+    w[-1, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        pm._expert_weights(w, specs, **opts)
+
+
+def test_stripe_generation_stale_world_and_payload(tmp_path):
+    from fitq.convert.shared_experts import SharedTensorSpec, SharedExpertCorruptError
+
+    store = SharedExpertStore(tmp_path, sig="current")
+    specs = [SharedTensorSpec("w", (6, 8), torch.float32)]
+    spans = {"w": [(0, 3), (3, 6)]}
+
+    def fill(dst, i, n):
+        dst["w"][i*6//n:(i+1)*6//n].fill_(i + 1)
+
+    def crash(dst, i, n):
+        if i:
+            raise RuntimeError("stop")
+        fill(dst, i, n)
+
+    with pytest.raises(RuntimeError, match="stop"):
+        store.get_or_create_striped(0, specs, crash, sh_idx=0, sh_num=2, ranges=spans)
+    stage = tmp_path / "L000.striped.tmp"
+    stage.write_bytes(bytes(stage.stat().st_size))
+    ro, created = store.get_or_create_striped(0, specs, fill, sh_idx=1, sh_num=3,
+                                             ranges={"w": [(0, 2), (2, 4), (4, 6)]})
+    assert created and ro["w"][:, 0].tolist() == [1, 1, 2, 2, 3, 3]
+
+    def corrupt(dst, i, n):
+        fill(dst, i, n)
+        if i:
+            dst["w"][0].zero_()
+
+    with pytest.raises(SharedExpertCorruptError, match="receipt"):
+        store.get_or_create_striped(1, specs, corrupt, sh_idx=0, sh_num=2, ranges=spans)
+    assert not store.has_layer(1)
+    with pytest.raises(ValueError, match="ranges"):
+        store.get_or_create_striped(2, specs, fill, sh_idx=0, sh_num=2, ranges={"w": [(0, 2), (3, 6)]})
+
+
+def test_live_stripe_rejects_partition_change(tmp_path):
+    from fitq.convert.shared_experts import SharedTensorSpec, SharedExpertCorruptError
+
+    owner = SharedExpertStore(tmp_path, sig="current")
+    specs = [SharedTensorSpec("w", (6, 8), torch.float32)]
+    spans = {"w": [(0, 3), (3, 6)]}
+
+    def fill(dst, i, n):
+        if i == 0:
+            for sig, ranges in (("current", {"w": [(0, 2), (2, 6)]}), ("stale", spans)):
+                peer = SharedExpertStore(tmp_path, sig=sig)
+                with pytest.raises(SharedExpertCorruptError, match="incompatible"):
+                    peer.get_or_create_striped(0, specs, lambda *_: pytest.fail("reset active writer"),
+                                               sh_idx=1, sh_num=n, ranges=ranges)
+        dst["w"][3*i:3*i+3].fill_(i+1)
+
+    result, created = owner.get_or_create_striped(0, specs, fill, sh_idx=0, sh_num=2, ranges=spans)
+    assert created and result["w"][:, 0].tolist() == [1, 1, 1, 2, 2, 2]
+
+
+def test_unified_expert_transfer_skips_pinned_slots(monkeypatch):
+    from fitq.budget import probe_math
+    from fitq.convert.runtime import compat
+
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda _: (12, 1))
+    monkeypatch.setattr(probe_math, "_cap_mem_get_info", lambda _: (64 << 30, 128 << 30))
+    monkeypatch.setattr(compat, "is_unified_memory_device", lambda _: True)
+    monkeypatch.setattr(torch, "empty_like", lambda *_a, **_k: pytest.fail("unexpected bounce buffer"))
+    w = torch.zeros((5, 16, 16), dtype=torch.bfloat16)
+    transfers = probe_math._ExpertTransfers(w, torch.device("cuda"), 2, True)
+    assert not transfers.slots
