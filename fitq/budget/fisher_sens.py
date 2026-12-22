@@ -241,6 +241,226 @@ def score_module_fisher_1bwd(
     }
 
 
+@torch.no_grad()
+def _eval_expert_chunk_parts(
+    ex_mod: nn.Module,
+    x_c: torch.Tensor,
+    w_gu_c: torch.Tensor,
+    w_dn_c: torch.Tensor,
+    offs_loc: torch.Tensor,
+    counts_loc: torch.Tensor,
+    inter_dim: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute unweighted ``(h_clean, y_clean_unweighted)`` for one expert chunk ``[e0:e1]``."""
+    from fitq.convert.hout import _gmm
+    from fitq.convert.runner import apply_expert_gate
+
+    if x_c.shape[0] == 0:
+        empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
+        empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
+        return empty_h, empty_y
+    if x_c.is_cuda and w_gu_c.is_cuda and w_dn_c.is_cuda:
+        gu = _gmm(x_c, w_gu_c.transpose(-2, -1), offs_loc)
+        h = apply_expert_gate(ex_mod, gu, inter_dim)
+        y = _gmm(h, w_dn_c.transpose(-2, -1), offs_loc)
+        return h, y
+    h_parts: list[torch.Tensor] = []
+    y_parts: list[torch.Tensor] = []
+    s = 0
+    for idx_e, c in enumerate(counts_loc.tolist()):
+        if c == 0:
+            continue
+        xe = x_c[s : s + c]
+        gu_e = F.linear(xe, w_gu_c[idx_e].to(xe.device, xe.dtype))
+        h_e = apply_expert_gate(ex_mod, gu_e, inter_dim)
+        y_e = F.linear(h_e, w_dn_c[idx_e].to(xe.device, xe.dtype))
+        h_parts.append(h_e)
+        y_parts.append(y_e)
+        s += c
+    if not h_parts:
+        empty_h = torch.empty((0, inter_dim), dtype=x_c.dtype, device=x_c.device)
+        empty_y = torch.empty((0, int(w_dn_c.shape[-2])), dtype=x_c.dtype, device=x_c.device)
+        return empty_h, empty_y
+    return torch.cat(h_parts, dim=0), torch.cat(y_parts, dim=0)
+
+
+@torch.no_grad()
+def _eval_expert_chunk_down(
+    h_c: torch.Tensor,
+    w_dn_c: torch.Tensor,
+    offs_loc: torch.Tensor,
+    counts_loc: torch.Tensor,
+) -> torch.Tensor:
+    """Apply ``down_proj`` on precomputed ``h_c`` for one expert chunk ``[e0:e1]``."""
+    from fitq.convert.hout import _gmm
+
+    if h_c.shape[0] == 0:
+        return torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
+    if h_c.is_cuda and w_dn_c.is_cuda:
+        return _gmm(h_c, w_dn_c.transpose(-2, -1), offs_loc)
+    y_parts: list[torch.Tensor] = []
+    s = 0
+    for idx_e, c in enumerate(counts_loc.tolist()):
+        if c == 0:
+            continue
+        he = h_c[s : s + c]
+        y_parts.append(F.linear(he, w_dn_c[idx_e].to(he.device, he.dtype)))
+        s += c
+    return torch.cat(y_parts, dim=0) if y_parts else torch.empty((0, int(w_dn_c.shape[-2])), dtype=h_c.dtype, device=h_c.device)
+
+
+@torch.no_grad()
+def _score_fused_experts_chunked(
+    *,
+    ex_mod: nn.Module,
+    x_sorted: torch.Tensor,
+    wts_sorted: torch.Tensor,
+    tok_sorted: torch.Tensor,
+    exp_sorted: torch.Tensor,
+    row_sorted: torch.Tensor,
+    dom_sorted: torch.Tensor,
+    vm_sorted: torch.Tensor,
+    counts: torch.Tensor,
+    offs: torch.Tensor,
+    g_flat: torch.Tensor,
+    W_gu_clean: torch.Tensor,
+    W_dn_clean: torch.Tensor,
+    specs: list[str],
+    ref_spec: str,
+    gu_uid: str | None,
+    dn_uid: str | None,
+    gu_wq_by_sp: dict[str, torch.Tensor] | None,
+    dn_wq_by_sp: dict[str, torch.Tensor] | None,
+    n_experts: int,
+    n_probes: int,
+    bs_cur: int,
+    domains: list[str],
+    ls: str,
+    B: int,
+    c_slice: slice,
+    eff_exp_accum: str,
+    a_unit_by_spec: dict[str, dict[str, np.ndarray]],
+    exp_signed_coh: dict[str, dict[str, np.ndarray]],
+    exp_incoh_dom_acc: dict[str, dict[str, dict[str, np.ndarray]]],
+    cnt_acc: torch.Tensor | None,
+    e_dn_acc: torch.Tensor | None,
+    e_gu_acc: torch.Tensor | None,
+    w_dn_col_e: torch.Tensor | None,
+    chunk_size: int = 48,
+) -> None:
+    """Single-pass chunked MoE expert scorer fusing routing energy, clean output, and gate_up/down stand-ins.
+
+    For CPU-offloaded experts (e.g. 25+ GiB/layer), streams each expert chunk once to ``dev`` via
+    ``F.grouped_mm``, reuses ``W_dn_clean`` for ``gate_up`` stand-ins, and reuses ``h_clean`` for
+    both routing energy and ``down`` stand-ins (eliminating 3 of 6 GEMMs and 2x PCIe H2D traffic).
+    """
+    dev = x_sorted.device
+    inter_dim = int(W_dn_clean.shape[-1])
+    n_dom = len(domains)
+    offloaded = (W_gu_clean.device.type == "cpu") or (W_dn_clean.device.type == "cpu")
+    step = max(1, int(chunk_size)) if offloaded else max(1, int(n_experts))
+
+    offs_cpu = [0] + [int(v) for v in offs.detach().cpu().tolist()]
+    vm_f_all = vm_sorted.float()
+    bkey_all = exp_sorted * bs_cur + row_sorted
+    de_key_all = dom_sorted * n_experts + exp_sorted
+
+    def _accum_delta(kind_k: str, uid_k: str, sp: str, delta_c: torch.Tensor, s0: int, s1: int) -> None:
+        n_c = s1 - s0
+        dots = torch.empty((n_probes, n_c), dtype=torch.float32, device=dev)
+        tc_all = tok_sorted[s0:s1]
+        vc_all = vm_f_all[s0:s1]
+        for q0 in range(0, n_c, 16384):
+            q1 = min(n_c, q0 + 16384)
+            tc = tc_all[q0:q1]
+            dc = delta_c[q0:q1]
+            vc = vc_all[q0:q1]
+            for p_idx in range(n_probes):
+                ga = g_flat[p_idx].index_select(0, tc).float()
+                dots[p_idx, q0:q1] = (ga * dc).sum(dim=-1) * vc
+        a_er_np = _det_scatter_add_2d_f64(
+            n_probes, n_experts * bs_cur, bkey_all[s0:s1], dots.double()
+        ).reshape(n_probes, n_experts, bs_cur)
+        a_unit_by_spec[sp][uid_k][:, c_slice] += a_er_np.sum(axis=1)
+        if sp == ref_spec:
+            if eff_exp_accum == "coherent":
+                if ls not in exp_signed_coh[kind_k]:
+                    exp_signed_coh[kind_k][ls] = np.zeros((n_probes, n_experts, B), dtype=np.float64)
+                exp_signed_coh[kind_k][ls][:, :, c_slice] += a_er_np
+            else:
+                inc_np = _det_scatter_add_2d_f64(
+                    n_probes, n_dom * n_experts, de_key_all[s0:s1], dots.double().pow(2)
+                ).reshape(n_probes, n_dom, n_experts).mean(axis=0)
+                for di, dom in enumerate(domains):
+                    if ls not in exp_incoh_dom_acc[kind_k][dom]:
+                        exp_incoh_dom_acc[kind_k][dom][ls] = np.zeros(n_experts, dtype=np.float64)
+                    exp_incoh_dom_acc[kind_k][dom][ls] += inc_np[di]
+                del inc_np
+        del dots, a_er_np
+
+    for e0 in range(0, n_experts, step):
+        e1 = min(n_experts, e0 + step)
+        s0, s1 = offs_cpu[e0], offs_cpu[e1]
+        if s0 == s1:
+            continue
+        x_c = x_sorted[s0:s1]
+        w_c = wts_sorted[s0:s1]
+        counts_loc = counts[e0:e1]
+        offs_loc = (offs[e0:e1] - s0).to(torch.int32)
+
+        w_gu_c = W_gu_clean[e0:e1] if W_gu_clean.device == dev else W_gu_clean[e0:e1].to(dev, x_c.dtype)
+        w_dn_c = W_dn_clean[e0:e1] if W_dn_clean.device == dev else W_dn_clean[e0:e1].to(dev, x_c.dtype)
+        h_clean, y_clean_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_c, w_dn_c, offs_loc, counts_loc, inter_dim)
+        del w_gu_c
+        y_clean = y_clean_unw * w_c[:, None]
+
+        # Fuse free-routing energy from the exact clean intermediates we just computed!
+        if cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None and w_dn_col_e is not None:
+            vm_c = vm_sorted[s0:s1]
+            v_idx = torch.nonzero(vm_c, as_tuple=False).squeeze(-1)
+            if int(v_idx.numel()) > 0:
+                e_v = exp_sorted[s0:s1].index_select(0, v_idx)
+                d_v = dom_sorted[s0:s1].index_select(0, v_idx)
+                g2_v = w_c.index_select(0, v_idx).float().pow(2).double()
+                dn_v = y_clean_unw.index_select(0, v_idx).float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_v
+                gu_v = (
+                    h_clean.index_select(0, v_idx).float().pow(2).sum(dim=-1, dtype=torch.float64)
+                    * g2_v
+                    * w_dn_col_e.double().index_select(0, e_v)
+                )
+                flat_key = e_v * n_dom + d_v
+                _det_scatter_add_1d_f64(e_dn_acc.reshape(-1), flat_key, dn_v)
+                _det_scatter_add_1d_f64(e_gu_acc.reshape(-1), flat_key, gu_v)
+                cnt_acc.reshape(-1).add_(torch.bincount(flat_key, minlength=cnt_acc.numel()))
+        del y_clean_unw
+
+        # 1. gate_up stand-in(s): reuses w_dn_c still resident on GPU!
+        if gu_uid is not None and gu_wq_by_sp is not None:
+            for sp in specs:
+                W_gu_q = gu_wq_by_sp[sp]
+                w_gu_qc = W_gu_q[e0:e1] if W_gu_q.device == dev else W_gu_q[e0:e1].to(dev, x_c.dtype)
+                _h_q, y_q_unw = _eval_expert_chunk_parts(ex_mod, x_c, w_gu_qc, w_dn_c, offs_loc, counts_loc, inter_dim)
+                del w_gu_qc, _h_q
+                delta_gu = (y_q_unw * w_c[:, None] - y_clean).float()
+                del y_q_unw
+                _accum_delta("gate_up", gu_uid, sp, delta_gu, s0, s1)
+                del delta_gu
+        del w_dn_c
+
+        # 2. down stand-in(s): reuses h_clean directly (0 W_gu_clean copy, 0 gate_up GEMM)!
+        if dn_uid is not None and dn_wq_by_sp is not None:
+            for sp in specs:
+                W_dn_q = dn_wq_by_sp[sp]
+                w_dn_qc = W_dn_q[e0:e1] if W_dn_q.device == dev else W_dn_q[e0:e1].to(dev, x_c.dtype)
+                y_q_unw = _eval_expert_chunk_down(h_clean, w_dn_qc, offs_loc, counts_loc)
+                del w_dn_qc
+                delta_dn = (y_q_unw * w_c[:, None] - y_clean).float()
+                del y_q_unw
+                _accum_delta("down", dn_uid, sp, delta_dn, s0, s1)
+                del delta_dn
+        del h_clean, y_clean
+
+
 # ---------------------------------------------------------------------------------------------------- layer-streamed production runner
 def _eval_fused_experts_sorted(
     ex_mod: nn.Module,
@@ -1160,12 +1380,6 @@ def run_fisher_sensitivity(
                                     xh, ti, tw = extract_experts_inputs(args, kwargs)
                                     if xh is not None and ti is not None and tw is not None:
                                         ex_cap.append((xh.detach(), ti.detach(), tw.detach()))
-                                        if cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None and w_dn_col_e is not None:
-                                            _accumulate_free_routing_energy(
-                                                ex_mod, xh.detach(), ti.detach(), tw.detach(),
-                                                c_dom_ids[i:j], n_experts, cnt_acc, e_dn_acc, e_gu_acc, w_dn_col_e,
-                                                valid_mask=c_vm_dev[i:j, :Si],
-                                            )
                                     if out.requires_grad:
                                         out.register_hook(lambda g: g_ex_mb.append(g.detach()))
                                 handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
@@ -1242,63 +1456,48 @@ def run_fisher_sensitivity(
 
                                     W_gu_clean = ex_mod.gate_up_proj.data
                                     W_dn_clean = ex_mod.down_proj.data
-                                    y_clean_s = _eval_fused_experts_sorted(
-                                        ex_mod, x_sorted, W_gu_clean, W_dn_clean, offs, wts_sorted, counts,
-                                    )
                                     g_flat = g_ex_all.reshape(n_probes, T_mb, -1)
-                                    bkey_1d = exp_sorted * bs_cur + row_sorted
-                                    de_key_1d = dom_sorted * n_experts + exp_sorted
-                                    vm_f_s = vm_sorted.float()
-
-                                    for kind_k, uid_k, is_gu in (("gate_up", gu_uid, True), ("down", dn_uid, False)):
-                                        if uid_k is None:
-                                            continue
-                                        pid_k = expert_units[uid_k][1]
-                                        for sp in specs:
-                                            Wq = spec_w_by_pid[pid_k][sp]
-                                            y_q_s = _eval_fused_experts_sorted(
-                                                ex_mod, x_sorted,
-                                                Wq if is_gu else W_gu_clean,
-                                                W_dn_clean if is_gu else Wq,
-                                                offs, wts_sorted, counts,
-                                            )
-                                            delta_s = (y_q_s - y_clean_s).float()
-                                            del y_q_s
-                                            n_slots = int(tok_sorted.numel())
-                                            dots = torch.empty((n_probes, n_slots), dtype=torch.float32, device=dev)
-                                            for s0 in range(0, n_slots, 16384):
-                                                s1 = min(n_slots, s0 + 16384)
-                                                tc = tok_sorted[s0:s1]
-                                                dc = delta_s[s0:s1]
-                                                vc = vm_f_s[s0:s1]
-                                                for p_idx in range(n_probes):
-                                                    ga = g_flat[p_idx].index_select(0, tc).float()
-                                                    dots[p_idx, s0:s1] = (ga * dc).sum(dim=-1) * vc
-                                            del delta_s
-
-                                            # Signed coherent per-expert per-row [P, E, bs_cur] (deterministic FP64, zero atomicAdd)
-                                            a_er_np = _det_scatter_add_2d_f64(
-                                                n_probes, n_experts * bs_cur, bkey_1d, dots.double()
-                                            ).reshape(n_probes, n_experts, bs_cur)
-                                            # Layer total coherent per-row: sum over experts -> add to signed a_unit!
-                                            a_unit_by_spec[sp][uid_k][:, c0 + i : c0 + j] += a_er_np.sum(axis=1)
-
-                                            if sp == ref_spec:
-                                                if eff_exp_accum == "coherent":
-                                                    if ls not in exp_signed_coh[kind_k]:
-                                                        exp_signed_coh[kind_k][ls] = np.zeros((n_probes, n_experts, B), dtype=np.float64)
-                                                    exp_signed_coh[kind_k][ls][:, :, c0 + i : c0 + j] += a_er_np
-                                                else:
-                                                    inc_np = _det_scatter_add_2d_f64(
-                                                        n_probes, len(domains) * n_experts, de_key_1d, dots.double().pow(2)
-                                                    ).reshape(n_probes, len(domains), n_experts).mean(axis=0)
-                                                    for di, dom in enumerate(domains):
-                                                        if ls not in exp_incoh_dom_acc[kind_k][dom]:
-                                                            exp_incoh_dom_acc[kind_k][dom][ls] = np.zeros(n_experts, dtype=np.float64)
-                                                        exp_incoh_dom_acc[kind_k][dom][ls] += inc_np[di]
-                                                    del inc_np
-                                            del dots, a_er_np
-                                    del y_clean_s, g_flat, g_ex_all
+                                    gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
+                                    dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
+                                    ex_chk = int(offload_expert_chunk or 48)
+                                    _score_fused_experts_chunked(
+                                        ex_mod=ex_mod,
+                                        x_sorted=x_sorted,
+                                        wts_sorted=wts_sorted,
+                                        tok_sorted=tok_sorted,
+                                        exp_sorted=exp_sorted,
+                                        row_sorted=row_sorted,
+                                        dom_sorted=dom_sorted,
+                                        vm_sorted=vm_sorted,
+                                        counts=counts,
+                                        offs=offs,
+                                        g_flat=g_flat,
+                                        W_gu_clean=W_gu_clean,
+                                        W_dn_clean=W_dn_clean,
+                                        specs=specs,
+                                        ref_spec=ref_spec,
+                                        gu_uid=gu_uid,
+                                        dn_uid=dn_uid,
+                                        gu_wq_by_sp=gu_wq,
+                                        dn_wq_by_sp=dn_wq,
+                                        n_experts=n_experts,
+                                        n_probes=n_probes,
+                                        bs_cur=bs_cur,
+                                        domains=domains,
+                                        ls=ls,
+                                        B=B,
+                                        c_slice=slice(c0 + i, c0 + j),
+                                        eff_exp_accum=eff_exp_accum,
+                                        a_unit_by_spec=a_unit_by_spec,
+                                        exp_signed_coh=exp_signed_coh,
+                                        exp_incoh_dom_acc=exp_incoh_dom_acc,
+                                        cnt_acc=cnt_acc,
+                                        e_dn_acc=e_dn_acc,
+                                        e_gu_acc=e_gu_acc,
+                                        w_dn_col_e=w_dn_col_e,
+                                        chunk_size=ex_chk,
+                                    )
+                                    del g_flat, g_ex_all
                             del xb, yb
 
                         if has_fused_ex and cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None:

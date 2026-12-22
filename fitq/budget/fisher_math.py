@@ -959,7 +959,12 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
     try:
         from fitq.convert.shared_experts import cleanup_shared_experts_at
 
-        cleanup_shared_experts_at(out_path)
+        cleanup_dirs: set[Path] = {out_path}
+        for raw in shard_inputs:
+            p = Path(raw)
+            cleanup_dirs.add(p.parent if p.is_dir() else p.parent.parent)
+        for cdir in cleanup_dirs:
+            cleanup_shared_experts_at(cdir)
     except Exception:
         pass
     return {"path": str(target_p), "document": merged}

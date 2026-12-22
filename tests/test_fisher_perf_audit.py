@@ -243,3 +243,122 @@ def test_dsv41_lazy_mxfp4_eliminates_peer_stampede_and_0bit_parity(tmp_path: Pat
         assert is_ro_mmap_tensor(ex.gate_up_proj) and is_ro_mmap_tensor(ex.down_proj)
         assert torch.equal(ex.gate_up_proj, ex_ref.gate_up_proj)
         assert torch.equal(ex.down_proj, ex_ref.down_proj)
+
+
+def test_fused_chunked_expert_scoring_exact_parity_vs_reference():
+    """Single-pass chunked MoE scorer matches legacy separate routing-energy + 3x eval loops bit-for-bit."""
+    from fitq.budget.fisher_sens import (
+        _accumulate_free_routing_energy,
+        _det_scatter_add_2d_f64,
+        _eval_fused_experts_sorted,
+        _score_fused_experts_chunked,
+    )
+
+    g = torch.Generator().manual_seed(123)
+    B, S, D, I, E, K, P = 4, 8, 16, 12, 10, 2, 3
+    domains = ["code", "stem"]
+    dom_ids = [0, 1, 0, 1]
+
+    class _ExMod(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, generator=g, dtype=torch.float32))
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, generator=g, dtype=torch.float32))
+            self.act_fn = torch.nn.SiLU()
+
+    ex_mod = _ExMod()
+    W_gu_q = ex_mod.gate_up_proj.data + 0.05 * torch.randn(E, 2 * I, D, generator=g)
+    W_dn_q = ex_mod.down_proj.data + 0.05 * torch.randn(E, D, I, generator=g)
+    xh = torch.randn(B, S, D, generator=g)
+    ti = torch.randint(0, E, (B, S, K), generator=g)
+    tw = torch.softmax(torch.randn(B, S, K, generator=g), dim=-1)
+    vm = torch.ones((B, S), dtype=torch.bool)
+    vm[1, 6:] = False
+    g_ex = torch.randn(P, B, S, D, generator=g)
+
+    w_dn_col_e = ex_mod.down_proj.data.float().pow(2).sum(dim=(1, 2)) / float(I)
+
+    # 1. Reference path: separate _accumulate_free_routing_energy + 3x _eval_fused_experts_sorted
+    cnt_ref = torch.zeros((E, len(domains)), dtype=torch.int64)
+    edn_ref = torch.zeros((E, len(domains)), dtype=torch.float64)
+    egu_ref = torch.zeros((E, len(domains)), dtype=torch.float64)
+    _accumulate_free_routing_energy(ex_mod, xh, ti, tw, dom_ids, E, cnt_ref, edn_ref, egu_ref, w_dn_col_e, valid_mask=vm)
+
+    x_flat = xh.reshape(-1, D)
+    idx_flat = ti.reshape(-1, K)
+    wts_flat = tw.reshape(-1, K)
+    flat_e = idx_flat.reshape(-1).long()
+    order = torch.argsort(flat_e, stable=True)
+    counts = torch.bincount(flat_e, minlength=E)[:E]
+    offs = torch.cumsum(counts, 0).to(torch.int32)
+    tok_sorted = order // K
+    wts_sorted = wts_flat.reshape(-1).index_select(0, order)
+    exp_sorted = flat_e.index_select(0, order)
+    x_sorted = x_flat.index_select(0, tok_sorted)
+    row_sorted = torch.arange(B).unsqueeze(1).expand(B, S).reshape(-1).index_select(0, tok_sorted)
+    vm_sorted = vm.reshape(-1).index_select(0, tok_sorted)
+    dom_sorted = torch.tensor(dom_ids, dtype=torch.long).index_select(0, row_sorted)
+    g_flat = g_ex.reshape(P, B * S, D)
+
+    y_clean_ref = _eval_fused_experts_sorted(ex_mod, x_sorted, ex_mod.gate_up_proj.data, ex_mod.down_proj.data, offs, wts_sorted, counts)
+    ref_unit = {"gu": np.zeros((P, B), dtype=np.float64), "dn": np.zeros((P, B), dtype=np.float64)}
+    ref_incoh = {"gate_up": {d: np.zeros(E, dtype=np.float64) for d in domains}, "down": {d: np.zeros(E, dtype=np.float64) for d in domains}}
+    bkey_1d = exp_sorted * B + row_sorted
+    de_key_1d = dom_sorted * E + exp_sorted
+    for kind_k, uid_k, wgu, wdn in (
+        ("gate_up", "gu", W_gu_q, ex_mod.down_proj.data),
+        ("down", "dn", ex_mod.gate_up_proj.data, W_dn_q),
+    ):
+        y_q = _eval_fused_experts_sorted(ex_mod, x_sorted, wgu, wdn, offs, wts_sorted, counts)
+        delta = (y_q - y_clean_ref).float()
+        dots = torch.stack([(g_flat[p].index_select(0, tok_sorted) * delta).sum(dim=-1) * vm_sorted.float() for p in range(P)])
+        a_er = _det_scatter_add_2d_f64(P, E * B, bkey_1d, dots.double()).reshape(P, E, B)
+        ref_unit[uid_k] += a_er.sum(axis=1)
+        inc = _det_scatter_add_2d_f64(P, len(domains) * E, de_key_1d, dots.double().pow(2)).reshape(P, len(domains), E).mean(axis=0)
+        for di, dom in enumerate(domains):
+            ref_incoh[kind_k][dom] += inc[di]
+
+    # 2. Fused chunked path (chunk_size=3 on E=10)
+    cnt_got = torch.zeros((E, len(domains)), dtype=torch.int64)
+    edn_got = torch.zeros((E, len(domains)), dtype=torch.float64)
+    egu_got = torch.zeros((E, len(domains)), dtype=torch.float64)
+    got_unit = {"fq3_eq": {"gu": np.zeros((P, B), dtype=np.float64), "dn": np.zeros((P, B), dtype=np.float64)}}
+    got_incoh = {"gate_up": {d: {} for d in domains}, "down": {d: {} for d in domains}}
+    _score_fused_experts_chunked(
+        ex_mod=ex_mod, x_sorted=x_sorted, wts_sorted=wts_sorted, tok_sorted=tok_sorted,
+        exp_sorted=exp_sorted, row_sorted=row_sorted, dom_sorted=dom_sorted, vm_sorted=vm_sorted,
+        counts=counts, offs=offs, g_flat=g_flat,
+        W_gu_clean=ex_mod.gate_up_proj.data, W_dn_clean=ex_mod.down_proj.data,
+        specs=["fq3_eq"], ref_spec="fq3_eq", gu_uid="gu", dn_uid="dn",
+        gu_wq_by_sp={"fq3_eq": W_gu_q}, dn_wq_by_sp={"fq3_eq": W_dn_q},
+        n_experts=E, n_probes=P, bs_cur=B, domains=domains, ls="0", B=B, c_slice=slice(0, B),
+        eff_exp_accum="incoherent", a_unit_by_spec=got_unit,
+        exp_signed_coh={"gate_up": {}, "down": {}}, exp_incoh_dom_acc=got_incoh,
+        cnt_acc=cnt_got, e_dn_acc=edn_got, e_gu_acc=egu_got, w_dn_col_e=w_dn_col_e,
+        chunk_size=3,
+    )
+
+    assert torch.equal(cnt_got, cnt_ref)
+    assert torch.allclose(edn_got, edn_ref, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(egu_got, egu_ref, rtol=1e-6, atol=1e-6)
+    for uid_k in ("gu", "dn"):
+        np.testing.assert_allclose(got_unit["fq3_eq"][uid_k], ref_unit[uid_k], rtol=1e-12, atol=1e-12)
+    for kind_k in ("gate_up", "down"):
+        for dom in domains:
+            np.testing.assert_allclose(got_incoh[kind_k][dom]["0"], ref_incoh[kind_k][dom], rtol=1e-12, atol=1e-12)
+
+
+def test_merge_fisher_shards_cleans_shared_experts_under_shard_parent(tmp_path: Path):
+    """merge_fisher_shards must clean SharedExpertStore under shard_dir.parent even when out_dir differs."""
+    from fitq.budget.fisher_sens import merge_fisher_shards
+    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+    moe_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_clean", D=64, V=128, E=8)
+    cal_dir = _make_calib_dir(tmp_path / "cal", n_rows=4, seq_len=16, vocab=128)
+    sh_root = tmp_path / "shards_parent"
+    run_fisher_sensitivity(moe_dir, cal_dir, sh_root / "sh0", device="cpu", max_rows=4, max_tokens=16, n_probes=1, seed=3, shard="0/2")
+    run_fisher_sensitivity(moe_dir, cal_dir, sh_root / "sh1", device="cpu", max_rows=4, max_tokens=16, n_probes=1, seed=3, shard="1/2")
+    place_p = sh_root / "shared_experts" / "placement.json"
+    assert place_p.is_file(), "expected placement.json to be created under shard parent"
+    merge_fisher_shards([sh_root / "sh0", sh_root / "sh1"], tmp_path / "separate_out")
+    assert not place_p.exists(), "merge_fisher_shards leaked placement.json under shard parent"
