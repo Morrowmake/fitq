@@ -359,6 +359,8 @@ def verify_target(
     errors: list[str] = []
     warnings: list[str] = []
 
+    from fitq.format.verified import identity, receipt as scan_receipt
+    files = {fitq_path: identity(fitq_path)}
     file_size = fitq_path.stat().st_size
     try:
         _, hdr, raw_text = hx.read_header_text(fitq_path)
@@ -446,6 +448,7 @@ def verify_target(
                     )
                 try:
                     with open(sp, "rb") as sf_hdr:
+                        files[sp] = identity(sp, sf_hdr)
                         doff, st_hdr, pspans = hx.read_safetensors_header(sf_hdr, sz_s, sm["file"])
                     if doff != sm.get("data_offset"):
                         errors.append(
@@ -712,6 +715,8 @@ def verify_target(
         gaps_io = sorted(gaps_in, key=lambda g: g[0])
         gap_errors: list[str] = []
         with open(target_p, "rb") as f_v:
+            if target_p in files and identity(target_p, f_v) != files[target_p]:
+                raise VerifyError(f"{target_p}: shard replaced before hashing")
             with mmap.mmap(f_v.fileno(), 0, access=mmap.ACCESS_READ) as mm:
                 if hasattr(mm, "madvise") and hasattr(mmap, "MADV_SEQUENTIAL"):
                     try:
@@ -738,6 +743,8 @@ def verify_target(
                         out_res = list(pool.map(inspect, jobs_io))
                 else:
                     out_res = [inspect(job) for job in jobs_io]
+                if target_p in files and identity(target_p, f_v) != files[target_p]:
+                    raise VerifyError(f"{target_p}: shard changed during hashing")
                 return whole, out_res, gap_errors
 
     file_sha = _file_sha256(fitq_path)
@@ -966,6 +973,11 @@ def verify_target(
     }
     if errors:
         raise VerifyError("FITQ verification failed:\n  - " + "\n  - ".join(errors))
+    if any(identity(path) != saved for path, saved in files.items()):
+        raise VerifyError("checkpoint changed during verification")
+    if (check_payloads and payloads_checked == len(tensors) and len(files) == len(shards_meta)+1
+            and len(active_shards) == len(shards_meta) and not meta.get("partial")):
+        scan_receipt(files, meta["signature"], raw_text, publish=True)
     return receipt
 
 

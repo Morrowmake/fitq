@@ -205,12 +205,7 @@ def _check_entry(
             raise HxFormatError(f"{name}.{p}: safetensors name {e['parts'][p]!r}, expected {want_st!r}")
 
 
-FRESH_S = 2.0   # verified-once: a file modified less than this many seconds ago is hashed but not recorded
-
-
-def verified_dir() -> str:
-    """Default verified-once cache folder: $XDG_CACHE_HOME (else $HOME/.cache)/fitq/verified."""
-    return os.path.join(os.environ.get("XDG_CACHE_HOME") or str(Path.home() / ".cache"), "fitq", "verified")
+from fitq.format.verified import FRESH_S, verified_dir, identity, receipt as scan_receipt
 
 
 def hash_threads() -> int:
@@ -250,6 +245,7 @@ class HxFile:
             raise
 
     def _init_opened_v2_safetensors(self, what: str, need) -> None:
+        files = {self.path: identity(self.path, self._f)}
         size = os.fstat(self._f.fileno()).st_size
         H, hdr, text = read_manifest_text(self.path)
         self.header_len, self.header = H, hdr
@@ -283,7 +279,6 @@ class HxFile:
             print(f"{what}: skipped record {name!r} (not needed; unknown to this reader: {why})", file=sys.stderr)
 
         exp_shard_sizes = expected_shard_sizes(hdr) if not self.skipped else []
-        shard_stats: list[tuple[str, int, int, int]] = []
         per_shard_expected_keys: list[set[str]] = [set() for _ in range(len(self.shards))]
         expected_weight_map: dict[str, str] = {}
         st_name_owner: dict[str, str] = {}
@@ -312,7 +307,7 @@ class HxFile:
             self._shard_mms.append(smm)
             self._shard_st_headers.append(st_hdr)
             self._shard_data_offsets.append(data_offset)
-            shard_stats.append((os.path.realpath(sp), sst.st_size, sst.st_mtime_ns, sst.st_ino))
+            files[sp] = identity(sp, sf)
             for ps, pe, pname in pad_spans:
                 if any(smm[ps:pe]):
                     raise HxFormatError(f"{what}: non-zero padding bytes in {sm['file']!r} ({pname})")
@@ -378,17 +373,8 @@ class HxFile:
         if meta["weights_sha256"] != self.weights_sha256:
             raise HxFormatError(f"{what}: meta.weights_sha256: does not match the records")
 
-        vdir = os.environ.get("HXFILE_VERIFIED")
-        vdir = verified_dir() if vdir is None else vdir
-        vrec = None
-        st = os.fstat(self._f.fileno())
-        if vdir:
-            vkey_payload: list[Any] = [
-                os.path.realpath(self.path), st.st_size, st.st_mtime_ns, st.st_ino, meta["signature"], shard_stats
-            ]
-            vkey = hashlib.sha256(json.dumps(vkey_payload).encode()).hexdigest()
-            vrec = Path(vdir) / f"{vkey}.json"
-        if vrec is None or not vrec.exists():
+        cached = scan_receipt(files, meta["signature"], text)
+        if not cached:
             names = sorted(tensors)
             from concurrent.futures import ThreadPoolExecutor
             from fitq.format.hash_scan import hash_ranges
@@ -419,19 +405,6 @@ class HxFile:
                         f"{what}: {name}: payload sha256 mismatch "
                         f"(stored {meta['tensor_sha256'][name][:16]}..., data {g[:16]}...)"
                     )
-
-        all_aged = time.time() - st.st_mtime > FRESH_S if vrec is not None else False
-        if all_aged and self._shard_fs:
-            all_aged = all(time.time() - os.fstat(sf.fileno()).st_mtime > FRESH_S for sf in self._shard_fs)
-        if vrec is not None and not vrec.exists() and all_aged:
-            vrec.parent.mkdir(parents=True, exist_ok=True)
-            tmp = vrec.with_name(f"{vrec.name}.{os.getpid()}.tmp")
-            tmp.write_text(json.dumps({
-                "path": os.path.realpath(self.path),
-                "signature": meta["signature"],
-                "verified_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            }))
-            os.replace(tmp, vrec)
 
         for name, e in tensors.items():
             if name in self.skipped:
@@ -474,6 +447,11 @@ class HxFile:
         self.meta = dict(meta, file_bytes=size, total_bytes=size + sum(int(s["bytes"]) for s in self.shards))
         self.names = Names.of_meta(meta)
         self._index()
+        for (path, saved), f in zip(files.items(), [self._f, *self._shard_fs], strict=True):
+            if identity(path, f) != saved or identity(path) != saved:
+                raise HxFormatError(f"{path}: file changed during read")
+        if not cached and not self.skipped:
+            scan_receipt(files, meta["signature"], text, publish=True)
 
     # ---------------------------------------------------------------------------------------------- raw access
     def close(self):

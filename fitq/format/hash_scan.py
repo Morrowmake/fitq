@@ -24,7 +24,15 @@ def hash_ranges(buffer, parts, *, workers=1, window=64 << 20):
         if any(off < 0 or size < 0 or off+size > len(buffer) for off, size in ranges):
             raise ValueError(f"{name}: payload outside shard")
         if any(a+n > b for (a, n), (b, _) in zip(ranges, ranges[1:])):
-            revisit.append(name)
+            if ranges[-1][1] > sum(n for _, n in ranges[:-1]):
+                # Feed small logical prefixes first, leaving the dominant payload in the physical pass.
+                for off, size in ranges[:-1]:
+                    for i in range(off, off+size, window):
+                        hashes[name].update(memoryview(buffer)[i:min(i+window, off+size)])
+                off, size = ranges[-1]
+                spans.append((off, off+size, name))
+            else:
+                revisit.append(name)
         else:
             spans.extend((off, off+size, name) for off, size in ranges if size)
     spans.sort(reverse=True)

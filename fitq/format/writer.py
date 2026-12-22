@@ -918,6 +918,66 @@ def _parts_sha256(parts: dict) -> str:
     return h.hexdigest()
 
 
+@dataclass
+class ExactStream:
+    """Main-process exact source. Decoded FP32 rows have one global BF16 eligibility decision."""
+    name: str
+    role: str
+    shape: tuple
+    source: object
+    dtype: str | None = None
+
+    def scan(self, names, dst=None, planned=None):
+        entry = dict(kind="exact", shape=list(self.shape), dtype=self.dtype or "F32",
+                     layer=names.layer_of(self.name), role=self.role)
+        limit = part_sizes(entry)["data"]
+        if limit <= 0 or any(d <= 0 for d in self.shape):
+            raise HxFormatError(f"{self.name}: invalid exact shape {self.shape}")
+        if dst is not None:
+            if dict(entry, dtype=planned["dtype"]) != planned:
+                raise HxFormatError(f"{self.name}: exact stream metadata changed")
+            limit = part_sizes(planned)["data"]
+        full, narrow = hashlib.sha256(), hashlib.sha256()
+        count = 0
+        if self.dtype is not None:
+            if self.source.nbytes != limit or (planned and self.dtype != planned["dtype"]):
+                raise HxFormatError(f"{self.name}: exact stream extent or dtype changed")
+            for buf in _iter_disk_part_chunks(self.source):
+                full.update(buf)
+                count += len(buf)
+                if dst is not None:
+                    dst.write(buf)
+                del buf
+        else:
+            eligible = True
+            for rows in self.source():
+                if rows.dtype != torch.float32 or tuple(rows.shape[1:]) != self.shape[1:]:
+                    raise HxFormatError(f"{self.name}: invalid exact row block")
+                bf = rows.to(torch.bfloat16)
+                eligible = eligible and bool(torch.isfinite(bf).all())
+                if dst is None:
+                    full.update(_as_bytes(rows))
+                    if eligible:
+                        narrow.update(_as_bytes(bf))
+                    count += rows.numel() * rows.element_size()
+                else:
+                    buf = _as_bytes(bf if planned["dtype"] == "BF16" else rows)
+                    count += buf.nbytes
+                    if count > limit:
+                        raise HxFormatError(f"{self.name}: oversized exact stream")
+                    full.update(buf)
+                    dst.write(buf)
+                    del buf
+                del rows, bf
+            if eligible:
+                entry["dtype"] = "BF16"
+                if dst is None:
+                    full = narrow
+        if count != limit:
+            raise HxFormatError(f"{self.name}: wrong exact byte count {count}, expected {limit}")
+        return self.name, entry, part_sizes(entry), full.hexdigest()
+
+
 class _DirectPhase(str, Enum):
     PLANNING = "planning"
     WRITING = "writing"
@@ -966,6 +1026,8 @@ class DirectWriter:
 
     def plan(self, rec) -> str:
         self._require(_DirectPhase.PLANNING, "plan")
+        if isinstance(rec, ExactStream):
+            return self.plan_planned(*rec.scan(self.names))
         if isinstance(rec, PrepackedRecord):
             sizes = _check_prepacked_meta(rec, self.names)
             return self.plan_planned(rec.name, dict(rec.entry), sizes, rec.sha256)
@@ -1042,6 +1104,16 @@ class DirectWriter:
 
     def put(self, rec) -> str:
         self._require(_DirectPhase.WRITING, "put")
+        if isinstance(rec, ExactStream):
+            name = rec.name
+            self._check_put(name)
+            dst, base = self._dst_for(name)
+            dst.seek(base + self.offs[name]["data"])
+            _, entry, sizes, sha = rec.scan(self.names, dst, self.entries[name])
+            if (entry, sizes, sha) != (self.entries[name], self.sizes[name], self.hashes[name]):
+                raise HxFormatError(f"{name}: exact stream differs from planned bytes")
+            self._put.add(name)
+            return name
         if isinstance(rec, PrepackedRecord):
             sizes = _check_prepacked_meta(rec, self.names)
             name = rec.name

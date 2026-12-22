@@ -44,6 +44,45 @@ SHM_STREAMS_RAM_HEADROOM_BYTES = 16 << 30  # 16 GiB host RAM headroom above 2-pa
 SHM_STREAMS_PREFIX = "fitq-streams-"
 
 
+def _exact_stream(ck, key, role, budget=64 << 20):
+    """Stream plain safetensors and supported row-local decoders in both assembly passes."""
+    from fitq.convert.ckpt import Checkpoint
+    from fitq.format.writer import DiskPartRef, ExactStream
+
+    if not isinstance(ck, Checkpoint):
+        return None
+    src = ck.blockfp(key)
+    if src is None:
+        h = ck.info(key)
+        a, b = h["data_offsets"]
+        if b - a < budget:
+            return None
+        ref = DiskPartRef(str(ck.path / ck.map[key]), b - a, h["base"] + a)
+        return ExactStream(key, role, tuple(h["shape"]), ref, ck.dtype(key))
+    if len(src.shape) != 2 or math.prod(src.shape) * 4 < budget:
+        return None
+    if src.kind not in ("mxfp4", "mxfp8", "nvfp4", "fp8_f32", "fp8_e8m0_2d"):
+        return None
+    n, width = src.shape
+    align = 1
+    if src.kind in ("fp8_f32", "fp8_e8m0_2d"):
+        scale = src.raw[src.scale_name or (key + "_scale_inv")]["shape"]
+        if len(scale) == 2 and scale[0] != n and math.prod(scale) > 1:
+            if src.block_size:
+                align = int(src.block_size[0])
+            elif scale[0] > 0 and n % scale[0] == 0:
+                align = n // scale[0]
+            else:
+                return None
+    step = max(1, budget // (32 * width * align)) * align
+
+    def decoded():
+        for start in range(0, n, step):
+            yield torch.from_numpy(src.values(rows=slice(start, min(n, start + step))))
+
+    return ExactStream(key, role, tuple(src.shape), decoded)
+
+
 class InsufficientDiskError(RuntimeError):
     """Raised before writing output checkpoint when free disk space is below the safety threshold without --low-disk."""
 
@@ -1192,6 +1231,11 @@ def assemble_and_write(
                             k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
                         )
                     else:
+                        exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
+                        stream = _exact_stream(arch.ck, k, exact_role)
+                        if stream is not None:
+                            yield stream
+                            continue
                         t_exact = arch.ck.get(k)
                         if (
                             hasattr(arch.ck, "blockfp")
@@ -1204,7 +1248,7 @@ def assemble_and_write(
                         yield ExactTensor(
                             name=k,
                             tensor=t_exact,
-                            role="mtp" if role in ("mtp_experts", "mtp_fc") else role,
+                            role=exact_role,
                         )
                 elif role in ("experts", "mtp_experts"):
                     continue    # fused / per-expert source tensors: stored per expert, gate and up stacked

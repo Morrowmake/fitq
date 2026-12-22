@@ -170,3 +170,105 @@ def test_table_stripe_resume(tmp_path):
     paths[0].write_bytes(bytes(32))
     with pytest.raises(ValueError, match="backing"):
         stripes.plan(*args, ranges)
+
+
+def test_full_verification_receipt(tmp_path, monkeypatch):
+    import os
+    from fitq.format import hash_scan
+    from fitq.verify import verify_target, VerifyError
+    from tests.test_fitq2_safetensors import Writer
+
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("HXFILE_VERIFIED", str(cache))
+    root = tmp_path / "out"
+    w = Writer(root, tmp_path / "sp", names=NAMES_01)
+    records, _ = _sample_v2_bundle()
+    for r in records:
+        w.add(r)
+    w.close(_meta_v2())
+    for path in root.iterdir():
+        os.utime(path, (1000, 1000))
+    verify_target(root, check_payloads=False, require_folder_files=False)
+    assert not cache.exists()
+    verify_target(root, require_folder_files=False)
+    saved, = cache.glob("*.json")
+    calls = []
+    fn = hash_scan.hash_ranges
+    def spy(*a, **kw):
+        calls.append(1)
+        return fn(*a, **kw)
+    monkeypatch.setattr(hash_scan, "hash_ranges", spy)
+    with fitq_read(root):
+        pass
+    assert not calls
+    saved.write_bytes(b"{}")
+    with fitq_read(root):
+        pass
+    assert calls
+    path = next(root.glob("*.safetensors"))
+    b = bytearray(path.read_bytes())
+    b[-1] ^= 1
+    path.write_bytes(b)
+    os.utime(path, (1000, 1000))
+    with pytest.raises(HxFormatError):
+        fitq_read(root)
+    with pytest.raises(VerifyError):
+        verify_target(root, require_folder_files=False)
+
+
+@pytest.mark.parametrize("kind", ["BF16", "F32", "I32", "fp8_f32", "overflow", "mxfp4", "fp8_e8m0_2d"])
+def test_exact_stream(tmp_path, kind):
+    from safetensors.torch import save_file
+    from fitq.convert.assembly import _exact_stream
+    from fitq.convert.ckpt import Checkpoint, TORCH_DTYPE
+    from fitq.format.blockfp import BlockSource
+    from fitq.format.records import ExactTensor
+
+    path = tmp_path / "source.safetensors"
+    name = "table.weight"
+    src = torch.arange(160).reshape(5, 32).to(TORCH_DTYPE.get(kind, torch.float32))
+    save_file({"a": torch.zeros(11), name: src}, str(path))
+    ck = Checkpoint(path)
+    if kind not in TORCH_DTYPE:
+        data = np.full((5, 16 if kind == "mxfp4" else 32), 56, dtype=np.uint8)
+        if kind == "mxfp4":
+            scale = np.full((5, 1), 127, dtype=np.uint8)
+        elif kind == "fp8_e8m0_2d":
+            scale = np.arange(6, dtype=np.uint8).reshape(3, 2) + 125
+        else:
+            scale = np.ones((3, 2), dtype=np.float32)
+            if kind == "overflow":
+                scale[-1, -1] = np.finfo(np.float32).max
+        block = BlockSource(name, "fp8_f32" if kind == "overflow" else kind, "E4M3", (5, 32),
+                            {"s": {"dtype": "F32", "shape": scale.shape}}, scale_name="s", block_size=(2, 16))
+        block._mm = {name: data, "s": scale}.__getitem__
+        ck.blocks[name] = block
+        src = ck.get(name)
+        if torch.isfinite(src.bfloat16()).all():
+            src = src.bfloat16()
+        assert (src.dtype == torch.float32) == (kind == "overflow")
+    expected = writer.pack_record(ExactTensor(name=name, tensor=src, role="table"))
+    rec = _exact_stream(ck, name, "table", budget=1)
+    assert rec is not None
+    for attempt in ("ok", "fault"):
+        w = writer.DirectWriter(tmp_path / attempt, NAMES_01, verify_prepacked=False)
+        w.plan(rec)
+        assert w.entries[name] == expected.entry and w.hashes[name] == expected.sha256
+        w.begin(_meta_v2())
+        if attempt == "ok":
+            w.put(rec)
+            w.finish()
+            with fitq_read(tmp_path / attempt) as hx:
+                assert torch.equal(hx.weight(name).view(torch.uint8), src.view(torch.uint8))
+        else:
+            if kind in TORCH_DTYPE:
+                with open(path, "r+b") as f:
+                    f.seek(rec.source.offset)
+                    f.write(b"\x01")
+            else:
+                data[-1, 0] ^= 1
+            try:
+                with pytest.raises(HxFormatError, match="planned bytes"):
+                    w.put(rec)
+            finally:
+                w.abort()
