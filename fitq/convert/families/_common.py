@@ -852,6 +852,134 @@ def grouped_experts_forward(self, hidden_states, top_k_index, top_k_weights):
     return dispatch_grouped_experts(self, hidden_states, top_k_index, top_k_weights)
 
 
+def offloaded_experts_batch_forward(
+    ex,
+    calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    *,
+    dev: torch.device | str,
+    variant: str = "auto",
+    accum_dtype: torch.dtype | None = None,
+    post_expert_fn=None,
+) -> list[torch.Tensor]:
+    """Run ``M`` independent routed-expert calls with ONE PCIe sweep over CPU-offloaded expert chunks.
+
+    Each call ``(hidden_states_cpu, top_k_index_cpu, top_k_weights_cpu)`` preserves exact per-call
+    token shapes and routing (zero cross-row padding or mixing) while streaming each chunk
+    ``[c0:c1]`` of ``gate_up_proj`` / ``down_proj`` over PCIe once per super-batch instead of ``M`` times.
+    """
+    if not calls:
+        return []
+    target_dev = torch.device(dev)
+    E = int(ex.num_experts)
+    chunk_size = _offload_chunk_size(ex, E)
+    if post_expert_fn is None and hasattr(ex, "post_expert_norm"):
+        post_expert_fn = ex.post_expert_norm
+    if accum_dtype is None and (variant in ("f32", "post_norm_f32") or post_expert_fn is not None):
+        accum_dtype = torch.float32
+
+    sample_h = calls[0][0]
+    use_gmm = bool(
+        variant == "auto"
+        and accum_dtype is None
+        and target_dev.type == "cuda"
+        and _can_use_grouped_mm(ex, sample_h.to(target_dev, non_blocking=False)[:1], post_expert_fn=post_expert_fn)
+    )
+
+    prepared: list[dict[str, Any] | None] = []
+    outs: list[torch.Tensor | None] = [None] * len(calls)
+    for r_i, (h_cpu, idx_cpu, wts_cpu) in enumerate(calls):
+        T, K = int(idx_cpu.shape[0]), int(idx_cpu.shape[1])
+        if T == 0 or idx_cpu.numel() == 0:
+            outs[r_i] = torch.zeros_like(h_cpu)
+            prepared.append(None)
+            continue
+        h_d = h_cpu.to(target_dev, non_blocking=True)
+        idx_d = idx_cpu.to(target_dev, non_blocking=True)
+        wts_d = wts_cpu.to(target_dev, non_blocking=True)
+        flat = idx_d.reshape(-1)
+        order = torch.argsort(flat, stable=True)
+        counts_t = torch.bincount(flat, minlength=E)[:E]
+        counts = counts_t.tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
+        tok = order // K
+        wts = wts_d.reshape(-1)[order]
+        out_dt = torch.float32 if use_gmm else (accum_dtype if accum_dtype is not None else h_d.dtype)
+        prepared.append({
+            "h": h_d,
+            "order": order,
+            "counts_t": counts_t,
+            "offs_all": offs_all,
+            "tok": tok,
+            "wts": wts,
+            "K": K,
+            "out": torch.zeros(h_d.shape, dtype=out_dt, device=target_dev),
+            "out_dt": out_dt,
+            "h_dt": h_d.dtype,
+        })
+
+    for c0 in range(0, E, chunk_size):
+        c1 = min(E, c0 + chunk_size)
+        if not any(p is not None and p["offs_all"][c0] != p["offs_all"][c1] for p in prepared):
+            continue
+        gu_c = expert_to_device(ex.gate_up_proj[c0:c1], target_dev, non_blocking=True)
+        dn_c = expert_to_device(ex.down_proj[c0:c1], target_dev, non_blocking=True)
+        gu_c_t = gu_c.transpose(-2, -1) if use_gmm else None
+        dn_c_t = dn_c.transpose(-2, -1) if use_gmm else None
+        for p in prepared:
+            if p is None:
+                continue
+            offs_all = p["offs_all"]
+            s0_c, s1_c = offs_all[c0], offs_all[c1]
+            if s0_c == s1_c:
+                continue
+            if use_gmm:
+                offs_c = torch.cumsum(p["counts_t"][c0:c1], 0).to(torch.int32)
+                tok_c = p["tok"][s0_c:s1_c]
+                x_c = p["h"].index_select(0, tok_c)
+                gu_out = F.grouped_mm(x_c, gu_c_t, offs=offs_c)
+                h_c = apply_expert_gate(ex, gu_out)
+                y_c = (F.grouped_mm(h_c, dn_c_t, offs=offs_c) * p["wts"][s0_c:s1_c, None]).float()
+                slot_c = p["order"][s0_c:s1_c] % p["K"]
+                for k_i in range(p["K"]):
+                    km = slot_c == k_i
+                    if bool(km.any()):
+                        p["out"].index_add_(0, tok_c[km], y_c[km])
+                del offs_c, tok_c, x_c, gu_out, h_c, y_c, slot_c
+            else:
+                out_r = p["out"]
+                out_dt = p["out_dt"]
+                h_r = p["h"]
+                tok_r = p["tok"]
+                wts_r = p["wts"]
+                for e in range(c0, c1):
+                    s0, s1 = offs_all[e], offs_all[e + 1]
+                    if s0 == s1:
+                        continue
+                    t = tok_r[s0:s1]
+                    h_e = apply_expert_gate(ex, F.linear(h_r[t], gu_c[e - c0]))
+                    y_e = F.linear(h_e, dn_c[e - c0])
+                    if post_expert_fn is not None:
+                        y_e = post_expert_fn(y_e, e)
+                        out_r.index_add_(0, t, y_e.float() * wts_r[s0:s1].float()[:, None])
+                    else:
+                        y_e = y_e * wts_r[s0:s1, None]
+                        out_r.index_add_(0, t, y_e.to(out_dt))
+        del gu_c, dn_c, gu_c_t, dn_c_t
+
+    for r_i, p in enumerate(prepared):
+        if p is not None:
+            o = p["out"]
+            if o.dtype != p["h_dt"]:
+                o = o.to(p["h_dt"])
+            outs[r_i] = o.cpu()
+            p.clear()
+    return [o for o in outs if o is not None]
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # Layer tensor I/O, declarative checkpoint transforms, and meta-device materialisation
 # ----------------------------------------------------------------------------------------------------------------------

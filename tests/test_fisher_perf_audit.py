@@ -688,3 +688,83 @@ def test_packed_decode_chunk_size_vram_tiers():
     # CPU / MPS never attempts CUDA FP64 batched decode
     assert _packed_decode_chunk_size(1024, 2048, torch.device("cpu")) == 1
     assert _packed_decode_chunk_size(1024, 2048, torch.device("mps")) == 1
+
+
+def test_eval_offloaded_moe_superbatch_bit_exact_and_single_sweep(tmp_path: Path, monkeypatch):
+    """Super-batched offloaded MoE eval matches serial batch_size=1 bit-for-bit on both orig and A8 with 1x sweep."""
+    from fitq.convert.a8 import bind_a8_experts
+    from fitq.convert.families import load_arch
+    from fitq.eval import _run_batched_layer
+    from fitq.eval_weights import _superbatch_vram_budget_bytes
+    from fitq.format.hadamard import RHT
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    # VRAM budget guardrails across 16/24/64 GB GPUs
+    dev_cuda = torch.device("cuda", 0)
+    assert _superbatch_vram_budget_bytes(dev_cuda, free_vram_override=60 << 30) == (2048 << 20)
+    assert _superbatch_vram_budget_bytes(dev_cuda, free_vram_override=14 << 30) == (512 << 20)
+    assert _superbatch_vram_budget_bytes(dev_cuda, free_vram_override=4 << 30) == (4 << 30) // 10
+
+    mdir = _make_synthetic_dsv41_dir(tmp_path / "dsv41_sb", quantized_src=False, seed=71)
+    arch = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    layer = arch.build_layer(0)
+    ex = arch.experts(layer)
+
+    torch.manual_seed(99)
+    n_rows, s_max = 6, 16
+    row_lens = [12, 8, 16, 10, 14, 6]
+    ids = torch.randint(0, int(arch.tc.vocab_size), (n_rows, s_max), dtype=torch.long)
+    h0 = arch.embed(ids)
+
+    # 1. Original (BF16) grouped_experts_forward parity: serial vs super-batched
+    monkeypatch.setenv("FITQ_EVAL_SUPERBATCH_MOE", "0")
+    out_orig_ref = _run_batched_layer(
+        arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
+    )
+    sb_calls = [0]
+    orig_bf = ex._fitq_eval_batch_forward
+
+    def _spy_bf(calls, *, dev):
+        sb_calls[0] += 1
+        assert len(calls) == n_rows
+        return orig_bf(calls, dev=dev)
+
+    ex._fitq_eval_batch_forward = _spy_bf
+    monkeypatch.setenv("FITQ_EVAL_SUPERBATCH_MOE", "1")
+    out_orig_sb = _run_batched_layer(
+        arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
+    )
+    assert sb_calls[0] == 1, f"expected 1 super-batch sweep for {n_rows} rows, got {sb_calls[0]}"
+    for r_i, rl in enumerate(row_lens):
+        assert torch.equal(out_orig_sb[r_i, :rl], out_orig_ref[r_i, :rl]), f"orig super-batch mismatch on row {r_i}"
+
+    # 2. Quantized A8 (bind_a8_experts + gu_lo/dn_lo) parity: serial vs super-batched
+    E = int(ex.num_experts)
+    D = int(ex.gate_up_proj.shape[-1])
+    I = int(ex.down_proj.shape[-1])
+    u_gu = RHT(D, seed=3, max_block=16, device="cpu")
+    u_dn = [RHT(I, seed=10 + e, max_block=16, device="cpu") for e in range(E)]
+    gu_lo = torch.randn_like(ex.gate_up_proj) * 1e-3
+    dn_lo = torch.randn_like(ex.down_proj) * 1e-3
+    bind_a8_experts(ex, [u_gu] * E, u_dn, u_gu, gu_lo=gu_lo, dn_lo=dn_lo, block_size=128)
+
+    monkeypatch.setenv("FITQ_EVAL_SUPERBATCH_MOE", "0")
+    out_a8_ref = _run_batched_layer(
+        arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
+    )
+    sb_a8_calls = [0]
+    a8_bf = ex._fitq_eval_batch_forward
+
+    def _spy_a8_bf(calls, *, dev):
+        sb_a8_calls[0] += 1
+        assert len(calls) == n_rows
+        return a8_bf(calls, dev=dev)
+
+    ex._fitq_eval_batch_forward = _spy_a8_bf
+    monkeypatch.setenv("FITQ_EVAL_SUPERBATCH_MOE", "1")
+    out_a8_sb = _run_batched_layer(
+        arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
+    )
+    assert sb_a8_calls[0] == 1, f"expected 1 A8 super-batch sweep for {n_rows} rows, got {sb_a8_calls[0]}"
+    for r_i, rl in enumerate(row_lens):
+        assert torch.equal(out_a8_sb[r_i, :rl], out_a8_ref[r_i, :rl]), f"A8 super-batch mismatch on row {r_i}"

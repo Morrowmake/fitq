@@ -285,12 +285,69 @@ def bind_a8_experts(
     if dn_lo is not None:
         ex_mod.register_buffer("_fitq_dn_lo", dn_lo, persistent=False)
 
+    def _a8_chunk_size(self, dev: torch.device) -> int:
+        E = int(self.num_experts)
+        if self.gate_up_proj.device == dev and self.down_proj.device == dev:
+            return E
+        base_c = int(getattr(self, "_offload_expert_chunk", 0) or 32)
+        has_lo = getattr(self, "_fitq_gu_lo", None) is not None or getattr(self, "_fitq_dn_lo", None) is not None
+        # Halve chunk when hi+lo buffers both stream over PCIe so peak VRAM stays identical to orig offload.
+        return max(1, min(E, base_c // (2 if has_lo else 1)))
+
+    def _run_expert_slice(
+        self, e: int, w_gu: torch.Tensor, w_gu_lo: torch.Tensor | None,
+        w_dn: torch.Tensor, w_dn_lo: torch.Tensor | None,
+        hidden_states: torch.Tensor, shared_a: torch.Tensor | None, shared_s: torch.Tensor | None,
+        t: torch.Tensor, wts_e: torch.Tensor, out: torch.Tensor, dev: torch.device,
+        has_gate: bool, has_post_norm: bool,
+    ) -> None:
+        u_gu = u_gu_list[e]
+        if u_gu is not None:
+            if shared_a is not None:
+                a_gu, s_gu = shared_a[t], shared_s[t]
+            else:
+                if u_gu.signs.device != dev:
+                    u_gu.to(dev)
+                a_gu, s_gu = quantize_activation_a8(hidden_states[t], u_gu, block_size=block_size)
+            gu = a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu, block_size=block_size).to(hidden_states.dtype)
+        else:
+            gu = F.linear(hidden_states[t], w_gu)
+        if has_gate:
+            h = self._apply_gate(gu)
+        else:
+            g, u = gu.chunk(2, -1)
+            h = self.act_fn(g) * u
+        u_dn = u_dn_list[e]
+        if u_dn is not None:
+            if u_dn.signs.device != dev:
+                u_dn.to(dev)
+            dn_tp = int(dn_tp_ranks)
+            a_dn, s_dn = quantize_activation_a8(h, u_dn, tp_ranks=dn_tp, block_size=block_size)
+            y = a8_matmul_hilo(
+                a_dn, w_dn, w_dn_lo, s_dn,
+                tp_ranks=dn_tp, partial_dtype=(hidden_states.dtype if dn_tp > 1 else None),
+                block_size=block_size,
+            ).to(hidden_states.dtype)
+        else:
+            y = F.linear(h, w_dn)
+        if has_post_norm:
+            y = self.post_expert_norm(y, e)
+        out.index_add_(0, t, y.float() * wts_e[:, None])
+
     def _fwd(self, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor) -> torch.Tensor:
         dev = hidden_states.device
+        E = int(self.num_experts)
         T, K = top_k_index.shape
+        if T == 0 or top_k_index.numel() == 0:
+            return torch.zeros_like(hidden_states)
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
-        counts = torch.bincount(flat, minlength=self.num_experts).tolist()
+        counts = torch.bincount(flat, minlength=E)[:E].tolist()
+        offs_all = [0] * (E + 1)
+        acc = 0
+        for e, c in enumerate(counts):
+            acc += c
+            offs_all[e + 1] = acc
         tok = order // K
         wts = top_k_weights.reshape(-1)[order].float()
         out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=dev)
@@ -304,59 +361,125 @@ def bind_a8_experts(
         has_post_norm = hasattr(self, "post_expert_norm")
         gu_lo_buf = getattr(self, "_fitq_gu_lo", None)
         dn_lo_buf = getattr(self, "_fitq_dn_lo", None)
-        a0 = 0
-        for e, c in enumerate(counts[: self.num_experts]):
-            if not c:
+        offloaded = self.gate_up_proj.device != dev or self.down_proj.device != dev
+        chunk_size = _a8_chunk_size(self, dev)
+        for c0 in range(0, E, chunk_size):
+            c1 = min(E, c0 + chunk_size)
+            if offs_all[c0] == offs_all[c1]:
                 continue
-            t = tok[a0 : a0 + c]
-            w_gu = self.gate_up_proj[e]
-            if w_gu.device != dev:
-                w_gu = w_gu.to(dev)
-            u_gu = u_gu_list[e]
-            if u_gu is not None:
-                if shared_a is not None:
-                    a_gu, s_gu = shared_a[t], shared_s[t]
-                else:
-                    if u_gu.signs.device != dev:
-                        u_gu.to(dev)
-                    a_gu, s_gu = quantize_activation_a8(hidden_states[t], u_gu, block_size=block_size)
-                w_gu_lo = gu_lo_buf[e] if gu_lo_buf is not None else None
-                if w_gu_lo is not None and w_gu_lo.device != dev:
-                    w_gu_lo = w_gu_lo.to(dev)
-                gu = a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu, block_size=block_size).to(hidden_states.dtype)
-            else:
-                gu = F.linear(hidden_states[t], w_gu)
-            if has_gate:
-                h = self._apply_gate(gu)
-            else:
-                g, u = gu.chunk(2, -1)
-                h = self.act_fn(g) * u
-            w_dn = self.down_proj[e]
-            if w_dn.device != dev:
-                w_dn = w_dn.to(dev)
-            u_dn = u_dn_list[e]
-            if u_dn is not None:
-                if u_dn.signs.device != dev:
-                    u_dn.to(dev)
-                dn_tp = int(dn_tp_ranks)
-                a_dn, s_dn = quantize_activation_a8(h, u_dn, tp_ranks=dn_tp, block_size=block_size)
-                w_dn_lo = dn_lo_buf[e] if dn_lo_buf is not None else None
-                if w_dn_lo is not None and w_dn_lo.device != dev:
-                    w_dn_lo = w_dn_lo.to(dev)
-                y = a8_matmul_hilo(
-                    a_dn, w_dn, w_dn_lo, s_dn,
-                    tp_ranks=dn_tp, partial_dtype=(hidden_states.dtype if dn_tp > 1 else None),
-                    block_size=block_size,
-                ).to(hidden_states.dtype)
-            else:
-                y = F.linear(h, w_dn)
-            if has_post_norm:
-                y = self.post_expert_norm(y, e)
-            out.index_add_(0, t, y.float() * wts[a0 : a0 + c, None])
-            a0 += c
+            gu_c = self.gate_up_proj[c0:c1].to(dev, non_blocking=True) if offloaded else self.gate_up_proj[c0:c1]
+            dn_c = self.down_proj[c0:c1].to(dev, non_blocking=True) if offloaded else self.down_proj[c0:c1]
+            gu_lo_c = (gu_lo_buf[c0:c1].to(dev, non_blocking=True) if (gu_lo_buf is not None and gu_lo_buf.device != dev) else (gu_lo_buf[c0:c1] if gu_lo_buf is not None else None))
+            dn_lo_c = (dn_lo_buf[c0:c1].to(dev, non_blocking=True) if (dn_lo_buf is not None and dn_lo_buf.device != dev) else (dn_lo_buf[c0:c1] if dn_lo_buf is not None else None))
+            for e in range(c0, c1):
+                s0, s1 = offs_all[e], offs_all[e + 1]
+                if s0 == s1:
+                    continue
+                li = e - c0
+                _run_expert_slice(
+                    self, e,
+                    gu_c[li], (gu_lo_c[li] if gu_lo_c is not None else None),
+                    dn_c[li], (dn_lo_c[li] if dn_lo_c is not None else None),
+                    hidden_states, shared_a, shared_s, tok[s0:s1], wts[s0:s1], out, dev,
+                    has_gate, has_post_norm,
+                )
+            if offloaded:
+                del gu_c, dn_c, gu_lo_c, dn_lo_c
         return out.to(hidden_states.dtype)
 
+    def _batch_fwd(
+        self,
+        calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+        *,
+        dev: torch.device | str,
+    ) -> list[torch.Tensor]:
+        """Run ``M`` independent A8 routed-expert calls with ONE PCIe sweep over CPU-offloaded expert chunks."""
+        if not calls:
+            return []
+        target_dev = torch.device(dev)
+        E = int(self.num_experts)
+        has_gate = hasattr(self, "_apply_gate")
+        has_post_norm = hasattr(self, "post_expert_norm")
+        gu_lo_buf = getattr(self, "_fitq_gu_lo", None)
+        dn_lo_buf = getattr(self, "_fitq_dn_lo", None)
+        if shared_u_gu is not None and shared_u_gu.signs.device != target_dev:
+            shared_u_gu.to(target_dev)
+        offloaded = self.gate_up_proj.device != target_dev or self.down_proj.device != target_dev
+        chunk_size = _a8_chunk_size(self, target_dev)
+
+        prepared: list[dict | None] = []
+        outs: list[torch.Tensor | None] = [None] * len(calls)
+        for r_i, (h_cpu, idx_cpu, wts_cpu) in enumerate(calls):
+            T, K = int(idx_cpu.shape[0]), int(idx_cpu.shape[1])
+            if T == 0 or idx_cpu.numel() == 0:
+                outs[r_i] = torch.zeros_like(h_cpu)
+                prepared.append(None)
+                continue
+            h_d = h_cpu.to(target_dev, non_blocking=True)
+            idx_d = idx_cpu.to(target_dev, non_blocking=True)
+            wts_d = wts_cpu.to(target_dev, non_blocking=True)
+            flat = idx_d.reshape(-1)
+            order = torch.argsort(flat, stable=True)
+            counts = torch.bincount(flat, minlength=E)[:E].tolist()
+            offs_all = [0] * (E + 1)
+            acc = 0
+            for e, c in enumerate(counts):
+                acc += c
+                offs_all[e + 1] = acc
+            tok = order // K
+            wts = wts_d.reshape(-1)[order].float()
+            sa, ss = (
+                quantize_activation_a8(h_d, shared_u_gu, block_size=block_size)
+                if shared_u_gu is not None else (None, None)
+            )
+            prepared.append({
+                "h": h_d,
+                "sa": sa,
+                "ss": ss,
+                "offs_all": offs_all,
+                "tok": tok,
+                "wts": wts,
+                "out": torch.zeros(h_d.shape, dtype=torch.float32, device=target_dev),
+                "h_dt": h_d.dtype,
+            })
+
+        for c0 in range(0, E, chunk_size):
+            c1 = min(E, c0 + chunk_size)
+            if not any(p is not None and p["offs_all"][c0] != p["offs_all"][c1] for p in prepared):
+                continue
+            gu_c = self.gate_up_proj[c0:c1].to(target_dev, non_blocking=True) if offloaded else self.gate_up_proj[c0:c1]
+            dn_c = self.down_proj[c0:c1].to(target_dev, non_blocking=True) if offloaded else self.down_proj[c0:c1]
+            gu_lo_c = (gu_lo_buf[c0:c1].to(target_dev, non_blocking=True) if (gu_lo_buf is not None and gu_lo_buf.device != target_dev) else (gu_lo_buf[c0:c1] if gu_lo_buf is not None else None))
+            dn_lo_c = (dn_lo_buf[c0:c1].to(target_dev, non_blocking=True) if (dn_lo_buf is not None and dn_lo_buf.device != target_dev) else (dn_lo_buf[c0:c1] if dn_lo_buf is not None else None))
+            for p in prepared:
+                if p is None:
+                    continue
+                offs_all = p["offs_all"]
+                if offs_all[c0] == offs_all[c1]:
+                    continue
+                for e in range(c0, c1):
+                    s0, s1 = offs_all[e], offs_all[e + 1]
+                    if s0 == s1:
+                        continue
+                    li = e - c0
+                    _run_expert_slice(
+                        self, e,
+                        gu_c[li], (gu_lo_c[li] if gu_lo_c is not None else None),
+                        dn_c[li], (dn_lo_c[li] if dn_lo_c is not None else None),
+                        p["h"], p["sa"], p["ss"], p["tok"][s0:s1], p["wts"][s0:s1], p["out"], target_dev,
+                        has_gate, has_post_norm,
+                    )
+            if offloaded:
+                del gu_c, dn_c, gu_lo_c, dn_lo_c
+
+        for r_i, p in enumerate(prepared):
+            if p is not None:
+                outs[r_i] = p["out"].to(p["h_dt"]).cpu()
+                p.clear()
+        return [o for o in outs if o is not None]
+
     ex_mod.forward = types.MethodType(_fwd, ex_mod)
+    ex_mod._fitq_eval_batch_forward = types.MethodType(_batch_fwd, ex_mod)
 
 
 def quantize_activation_a8_orig_basis(

@@ -720,6 +720,179 @@ def _apply_hx_layer(
     return applied, a8_bound
 
 
+class _MoECaptureAbort(BaseException):
+    """Lightweight control-flow sentinel aborting pre-MoE capture right at ``ex_mod.forward``."""
+
+
+def _superbatch_vram_budget_bytes(dev: torch.device, *, free_vram_override: int | None = None) -> int:
+    """VRAM budget for super-batched offloaded-MoE eval (keeps inputs + FP32 outputs safely bounded)."""
+    if dev.type != "cuda":
+        return 256 << 20
+    if free_vram_override is not None:
+        free_v = max(0, int(free_vram_override))
+    else:
+        try:
+            free_v = int(torch.cuda.mem_get_info(dev)[0])
+        except Exception:
+            free_v = 8 << 30
+    if free_v >= (32 << 30):
+        return min(2048 << 20, max(256 << 20, free_v // 8))
+    return min(512 << 20, max(96 << 20, free_v // 10))
+
+
+def _eval_batch_calls_with_oom_split(
+    batch_fn: Callable[..., list[torch.Tensor]],
+    calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
+    dev: torch.device,
+) -> list[torch.Tensor]:
+    """Run ``batch_fn(calls, dev=dev)``, recursively halving on CUDA OOM down to single-call safety."""
+    try:
+        return batch_fn(calls, dev=dev)
+    except torch.cuda.OutOfMemoryError:
+        if len(calls) <= 1:
+            raise
+        torch.cuda.empty_cache()
+        mid = len(calls) // 2
+        return (
+            _eval_batch_calls_with_oom_split(batch_fn, calls[:mid], dev)
+            + _eval_batch_calls_with_oom_split(batch_fn, calls[mid:], dev)
+        )
+
+
+def run_offloaded_moe_superbatched_layer(
+    arch,
+    layer,
+    layer_idx: int,
+    h_buf: torch.Tensor,
+    ids: torch.Tensor,
+    batch_size: int,
+    *,
+    app: int | None,
+    takes_app: bool,
+    row_lens: list[int] | None = None,
+) -> torch.Tensor | None:
+    """Super-batch routed-expert PCIe sweeps across multiple ``batch_size`` calls for CPU-offloaded MoE layers.
+
+    Preserves exact ``batch_size`` attention/SSM/norm/router/post-MLP execution per row while streaming
+    CPU-offloaded expert chunks over PCIe once per super-batch instead of once per row. Returns ``None``
+    when not applicable so caller falls back seamlessly to the standard per-batch loop.
+    """
+    env_flag = os.environ.get("FITQ_EVAL_SUPERBATCH_MOE", "auto").strip().lower()
+    if env_flag in ("0", "off", "false", "no"):
+        return None
+    if not hasattr(arch, "experts"):
+        return None
+    ex_mod = arch.experts(layer)
+    if ex_mod is None or not hasattr(ex_mod, "gate_up_proj") or not hasattr(ex_mod, "down_proj"):
+        return None
+    batch_fn = getattr(ex_mod, "_fitq_eval_batch_forward", None)
+    if not callable(batch_fn):
+        return None
+    exec_dev = torch.device(arch.dev)
+    is_offloaded = bool(
+        ex_mod.gate_up_proj.device.type == "cpu"
+        and (exec_dev.type == "cuda" or env_flag in ("1", "on", "true", "yes"))
+    )
+    if not is_offloaded:
+        return None
+    n, s_max = int(h_buf.shape[0]), int(h_buf.shape[1])
+    cur_bs = max(1, int(batch_size))
+    if n <= cur_bs:
+        return None
+
+    def _call_layer(xb: torch.Tensor, ib: torch.Tensor) -> torch.Tensor:
+        if takes_app:
+            return arch.run_layer(layer, layer_idx, xb, ib, app=app)
+        return arch.run_layer(layer, layer_idx, xb, ib)
+
+    vram_budget = _superbatch_vram_budget_bytes(exec_dev)
+    store_dev = h_buf.device
+    out: torch.Tensor | None = None
+    orig_ex_fwd = ex_mod.forward
+    i = 0
+    try:
+        while i < n:
+            slices: list[tuple[int, int, int]] = []
+            calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+            acc_vram = 0
+            # Phase A: run exact pre-MoE layer prefix per batch and capture routed-expert inputs on CPU.
+            captured_box: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+            def _capture_fwd(hs: torch.Tensor, idx: torch.Tensor, wts: torch.Tensor):
+                captured_box.append((hs.detach().cpu(), idx.detach().cpu(), wts.detach().cpu()))
+                raise _MoECaptureAbort()
+
+            ex_mod.forward = _capture_fwd
+            j_cur = i
+            while j_cur < n:
+                j_nxt = min(n, j_cur + cur_bs)
+                b_len = min(s_max, max(row_lens[j_cur:j_nxt])) if row_lens is not None else s_max
+                xb = h_buf[j_cur:j_nxt, :b_len] if store_dev == exec_dev else h_buf[j_cur:j_nxt, :b_len].to(exec_dev)
+                ib = ids[j_cur:j_nxt, :b_len]
+                captured_box.clear()
+                aborted = False
+                try:
+                    _ = _call_layer(xb, ib)
+                except _MoECaptureAbort:
+                    aborted = True
+                finally:
+                    del xb
+                if not aborted or len(captured_box) != 1:
+                    # Layer did not invoke ex_mod.forward as a single routed-MoE step: abort safely to standard path.
+                    if i == 0 and not calls:
+                        return None
+                    raise RuntimeError("offloaded MoE super-batch encountered unexpected non-MoE call mid-layer")
+                rec = captured_box[0]
+                # Estimate GPU memory held per row during Phase B: h (2B) + out fp32 (4B) + optional a8 (1.5B) ~= 8B/elem.
+                row_vram = int(rec[0].numel()) * 8
+                slices.append((j_cur, j_nxt, b_len))
+                calls.append(rec)
+                acc_vram += row_vram
+                j_cur = j_nxt
+                if acc_vram >= vram_budget and len(calls) >= 2:
+                    break
+
+            # Phase B: ONE PCIe sweep over CPU-offloaded expert chunks for all captured rows in this super-batch.
+            ex_mod.forward = orig_ex_fwd
+            routed_outs = _eval_batch_calls_with_oom_split(batch_fn, calls, exec_dev)
+            del calls
+
+            # Phase C: replay exact layer with cached routed-expert outputs (0 expert PCIe traffic).
+            for (r0, r1, b_len), r_out_cpu in zip(slices, routed_outs):
+                used = [False]
+
+                def _replay_fwd(_hs: torch.Tensor, _idx: torch.Tensor, _wts: torch.Tensor, _ro=r_out_cpu, _u=used):
+                    if _u[0]:
+                        raise RuntimeError("offloaded MoE super-batch replay invoked ex_mod.forward more than once")
+                    _u[0] = True
+                    return _ro.to(device=_hs.device, dtype=_hs.dtype)
+
+                ex_mod.forward = _replay_fwd
+                xb = h_buf[r0:r1, :b_len] if store_dev == exec_dev else h_buf[r0:r1, :b_len].to(exec_dev)
+                ib = ids[r0:r1, :b_len]
+                yb = _call_layer(xb, ib)
+                del xb
+                if out is None:
+                    if yb.shape[2:] == h_buf.shape[2:] and yb.dtype == h_buf.dtype:
+                        out = h_buf
+                    else:
+                        try:
+                            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                        except torch.cuda.OutOfMemoryError:
+                            store_dev = torch.device("cpu")
+                            torch.cuda.empty_cache()
+                            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                if store_dev != yb.device:
+                    yb = yb.to(store_dev)
+                out[r0:r1, :b_len].copy_(yb)
+                del yb
+            del routed_outs
+            i = j_cur
+    finally:
+        ex_mod.forward = orig_ex_fwd
+    return out
+
+
 # ----------------------------------------------------------------------------------------------------------------------
 # On-demand quantized host lookup-table evaluation (PLE / Engram) with bounded LRU cache
 # ----------------------------------------------------------------------------------------------------------------------

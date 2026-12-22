@@ -94,6 +94,7 @@ from fitq.eval_weights import (
     _unrotate_weight_batch,
     _weight_in_rotated,
     _with_module_overrides,
+    run_offloaded_moe_superbatched_layer as _run_offloaded_moe_superbatched_layer,
 )
 from fitq.plan import PlanError, resolve_model_dir
 from fitq.text.ingest import (
@@ -265,6 +266,12 @@ def _run_batched_layer(
     store_dev = h_buf.device
     out: torch.Tensor | None = None
     cur_bs = max(1, int(batch_size))
+    sb_out = _run_offloaded_moe_superbatched_layer(
+        arch, layer, layer_idx, h_buf, ids, cur_bs,
+        app=app, takes_app=takes_app, row_lens=row_lens,
+    )
+    if sb_out is not None:
+        return sb_out
     i = 0
     while i < n:
         j = min(n, i + cur_bs)
