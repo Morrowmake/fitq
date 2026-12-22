@@ -357,8 +357,7 @@ def render_model_card(
         f"# {title_name} (FITQ 2.0 — {eff_bpw:.2f} bpw)",
         "",
         "> **Warning — Loader Compatibility:** This checkpoint uses the **FITQ 2.0** weight format "
-        "(sharded `safetensors` + `fitq_manifest.json`) and must be loaded with a FITQ-compatible inference engine "
-        "(CUDA, Metal, vLLM, SGLang, llama.cpp, or MLX FITQ backends). "
+        "(sharded `safetensors` + `fitq_manifest.json`) and requires an inference engine with FITQ support. "
         "**Plain `transformers.from_pretrained()` does NOT load FITQ weights yet** and will initialize random weights if forced.",
         "",
         "## Quantization Summary",
