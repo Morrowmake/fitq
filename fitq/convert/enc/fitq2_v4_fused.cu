@@ -4282,22 +4282,30 @@ void encode_tiles_core(
       if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 512, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
       else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 6, SCR_MOD4, 1024, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q2 && kS_c == 8) {
-      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 8, SCR_BIMOD, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 8, SCR_BIMOD,  512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<1, 8, SCR_BIMOD, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 6) {
       if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 512, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
       else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 6, SCR_INTV, 1024, 0>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 8) {
-      if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      if (screen == SCR_UNI) {
+        if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_UNI,  512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+        else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_UNI, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      }
       else if (K <= 512)           dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_INTV,  512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
       else                         dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     } else if (mode == MODE_Q3 && kS_c == 10) {
-      if (screen == SCR_UNI)       dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_UNI,  1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      if (screen == SCR_UNI) {
+        if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_UNI,  512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+        else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_UNI, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      }
       else {
         if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
         else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<2, 10, SCR_MOD4, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
       }
     } else {
-      dispatch_pool([&](V4Workspace& w){ launch_v4_spec<3, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      if (K <= 512) dispatch_pool([&](V4Workspace& w){ launch_v4_spec<3, 8, SCR_INTV,  512, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
+      else          dispatch_pool([&](V4Workspace& w){ launch_v4_spec<3, 8, SCR_INTV, 1024, 8>(args, io, dev, stream, n_sm, ex_words, w, opts_i32); });
     }
   }
 
