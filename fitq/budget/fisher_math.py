@@ -12,11 +12,18 @@ from collections import defaultdict
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
-import torch
-import torch.nn.functional as F
+
+from fitq._lazy import lazy_torch, lazy_torch_functional
+
+if TYPE_CHECKING:
+    import torch
+    import torch.nn.functional as F
+else:
+    torch: Any = lazy_torch()
+    F: Any = lazy_torch_functional()
 
 from fitq.budget.inspect_model import AllocUnit
 from fitq.budget.probe_math import (
@@ -143,7 +150,6 @@ def sample_hutchinson_head_probe_v(
     return out
 
 
-@torch.no_grad()
 def compute_head_fisher_probes(
     h_final: torch.Tensor,
     W_head: torch.Tensor,
@@ -166,6 +172,27 @@ def compute_head_fisher_probes(
 
     Deterministic per global row ID (``base_seed + 1009 * global_row_id``) for exact shard invariance.
     """
+    with torch.no_grad():
+        return _compute_head_fisher_probes_nograd(
+            h_final, W_head, scored_mask,
+            n_probes=n_probes, row_global_ids=row_global_ids, base_seed=base_seed,
+            chunk_tokens=chunk_tokens, head_dW=head_dW, out_dtype=out_dtype, logits_fn=logits_fn,
+        )
+
+
+def _compute_head_fisher_probes_nograd(
+    h_final: torch.Tensor,
+    W_head: torch.Tensor,
+    scored_mask: torch.Tensor,
+    *,
+    n_probes: int = DEFAULT_PROBES,
+    row_global_ids: list[int] | None = None,
+    base_seed: int = 0,
+    chunk_tokens: int = 256,
+    head_dW: torch.Tensor | None = None,
+    out_dtype: torch.dtype | None = None,
+    logits_fn: Any | None = None,
+) -> tuple[torch.Tensor, np.ndarray | None]:
     B, S, D = int(h_final.shape[0]), int(h_final.shape[1]), int(h_final.shape[2])
     V = int(W_head.shape[0])
     dev = h_final.device

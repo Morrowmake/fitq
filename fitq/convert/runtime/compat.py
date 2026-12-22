@@ -15,7 +15,14 @@ Centralises the three APIs that changed across PyTorch 2.7–2.9:
 """
 from __future__ import annotations
 
-import torch
+from typing import TYPE_CHECKING, Any
+
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 # Architecture-aware opt-in SMEM per block (bytes) for PyTorch < 2.7 where
 # DeviceProperties.shared_memory_per_block_optin is unavailable.
@@ -32,6 +39,41 @@ _OPTIN_SMEM_BY_CC: dict[tuple[int, int], int] = {
 
 _MM_OUT_DTYPE_OK: bool | None = None
 _BMM_OUT_DTYPE_OK: bool | None = None
+_UNIFIED_MEM_CACHE: dict[int, bool] = {}
+
+
+def clear_unified_memory_cache() -> None:
+    """Clear cached unified-memory device detection results (primarily for tests)."""
+    _UNIFIED_MEM_CACHE.clear()
+
+
+def is_unified_memory_device(dev=None) -> bool:
+    """True when CUDA device ``dev`` shares unified system memory (e.g. NVIDIA GB10 / DGX Spark, Orin, Thor)."""
+    from fitq.convert.runtime.subprocess_orch import is_unified_memory_gpu_name
+
+    if dev is None:
+        idx = int(torch.cuda.current_device())
+    elif isinstance(dev, int):
+        idx = int(dev)
+    else:
+        d = torch.device(dev)
+        if d.type != "cuda":
+            return False
+        idx = int(torch.cuda.current_device()) if d.index is None else int(d.index)
+    cached = _UNIFIED_MEM_CACHE.get(idx)
+    if cached is not None:
+        return cached
+    is_uni = False
+    try:
+        props = torch.cuda.get_device_properties(idx)
+        if bool(getattr(props, "is_integrated", False)):
+            is_uni = True
+        elif is_unified_memory_gpu_name(str(getattr(props, "name", ""))):
+            is_uni = True
+    except Exception:
+        is_uni = False
+    _UNIFIED_MEM_CACHE[idx] = is_uni
+    return is_uni
 
 
 def max_smem_optin(dev=None) -> int:
@@ -211,15 +253,16 @@ def _amdgpu_card_free(d, hip_total: int | None = None) -> int | None:
 
 
 def mem_get_info(dev=None) -> tuple[int, int]:
-    """torch.cuda.mem_get_info, but honouring a per-process memory-fraction cap.
+    """torch.cuda.mem_get_info, honouring unified-memory ``MemAvailable`` and per-process memory-fraction caps.
 
-    mem_get_info reports the whole card. When a caller sets torch.cuda.set_per_process_memory_fraction(f)
-    (e.g. 0.85 on a desktop-driving GPU so an oversized stage OOMs cleanly instead of starving the display),
-    PyTorch refuses to allocate past f * total, so every VRAM-sized choice (hout --segment auto, row chunks,
-    encoder batches) must see that limit: total = f * total, free = min(card free, f * total - memory PyTorch
-    already reserved). With no cap (f = 1.0) this returns what torch.cuda.mem_get_info returns, except that
-    on ROCm free is also capped by the card's free VRAM as the amdgpu driver counts it (other processes
-    included; see _amdgpu_card_free).
+    On unified-memory CUDA GPUs (such as NVIDIA GB10 / DGX Spark), ``torch.cuda.mem_get_info`` excludes
+    reclaimable Linux page cache (often reporting only a few GiB free when >100 GiB is actually available).
+    On those devices this queries ``/proc/meminfo`` ``MemAvailable`` (via ``fitq.convert.runner.host_ram_status_bytes``,
+    which also honours cgroup caps) so host + GPU share one accurate memory budget.
+
+    When a caller sets ``torch.cuda.set_per_process_memory_fraction(f)``, PyTorch refuses to allocate past
+    ``f * total``, so ``total = f * total`` and ``free = min(free, f * total - memory_reserved)``.
+    On ROCm ``free`` is also capped by the card's free VRAM from ``amdgpu`` sysfs (see ``_amdgpu_card_free``).
     """
     if dev is None:
         d = torch.device("cuda", torch.cuda.current_device())
@@ -229,10 +272,33 @@ def mem_get_info(dev=None) -> tuple[int, int]:
         d = torch.device(dev)
         if d.type == "cuda" and d.index is None:
             d = torch.device("cuda", torch.cuda.current_device())
-    free, total = torch.cuda.mem_get_info(d)
-    card_free = _amdgpu_card_free(d, hip_total=total)
-    if card_free is not None:
-        free = min(free, card_free)
+    if is_unified_memory_device(d):
+        cuda_free, cuda_total = 0, 0
+        try:
+            cuda_free, cuda_total = torch.cuda.mem_get_info(d)
+        except Exception:
+            try:
+                cuda_total = int(torch.cuda.get_device_properties(d).total_memory)
+            except Exception:
+                cuda_total = 0
+        host_tot: int | None = None
+        host_avail: int | None = None
+        try:
+            from fitq.convert.runner import host_ram_status_bytes
+
+            _, host_tot, host_avail = host_ram_status_bytes()
+        except Exception:
+            pass
+        total = int(cuda_total) if int(cuda_total) > 0 else int(host_tot or 0)
+        if host_avail is not None:
+            free = min(int(host_avail), total) if total > 0 else int(host_avail)
+        else:
+            free = int(cuda_free)
+    else:
+        free, total = torch.cuda.mem_get_info(d)
+        card_free = _amdgpu_card_free(d, hip_total=total)
+        if card_free is not None:
+            free = min(free, card_free)
     try:
         frac = float(torch.cuda.get_per_process_memory_fraction(d))
     except (AttributeError, RuntimeError, TypeError):

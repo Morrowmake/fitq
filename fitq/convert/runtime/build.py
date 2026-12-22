@@ -39,8 +39,14 @@ import shutil
 import sys
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 HERE = Path(__file__).resolve().parents[1]
 # Well-known compute capabilities -> build suffix ("": sm_80 original names); any major >= 8 is also accepted dynamically.

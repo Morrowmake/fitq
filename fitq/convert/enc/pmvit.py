@@ -13,12 +13,17 @@ import contextlib
 import copy
 import sys
 import threading
+from typing import TYPE_CHECKING, Any
 
-import torch
-
+from fitq._lazy import lazy_torch
 from fitq.convert.enc import metal as _metal
 from fitq.convert.runtime.build import load
 from fitq.convert.runtime.compat import max_smem_optin
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 M32 = 0xFFFFFFFF
 END_RULES = ("constrained",)
@@ -344,7 +349,8 @@ class PMCode:
                  end="constrained", kernel="auto", starts=1):
         self.L, self.kS, self.C0, self.C1, self.XR, self.em, self.x17 = int(L), int(kS), C0, C1, int(XR), em, int(x17)
         self.esh, self.xre, self.oadd, self.oam = int(esh), int(xre), int(oadd), int(oam)
-        self.fv = torch.tensor([], dtype=torch.int64)
+        self._fv_vals: list[int] = []
+        self._fv_tensor: Any = None
         self.is_split = False
         self.is_fitq2 = True
         self.fitq2: dict | None = None
@@ -369,6 +375,16 @@ class PMCode:
         self.maskG = (1 << self.LG) - 1
         self.stats = dict(calls=0, seqs=0, prune_reruns=0, trunc_reruns=0, spot_checked=0, spot_mismatch=0)
         self._ref = None
+
+    @property
+    def fv(self):
+        if self._fv_tensor is None:
+            self._fv_tensor = torch.tensor(self._fv_vals, dtype=torch.int64)
+        return self._fv_tensor
+
+    @fv.setter
+    def fv(self, val) -> None:
+        self._fv_tensor = val
 
     @property
     def mode(self) -> int:
@@ -414,7 +430,8 @@ class PMCode:
             coarse_kind=coarse_kind, mode_id=mode_id, L=L, kS_c=kS_c, f_bits=f_bits,
             sc=sc, delta=delta, max_c=max_c, K0=K0, K1=K1,
         )
-        code.fv = torch.tensor(K0 + K1, dtype=torch.int64)
+        code._fv_vals = list(K0) + list(K1)
+        code._fv_tensor = None
         return code
 
     def _fitq2_fused_ext(self, K_eff: int, n: int) -> str | None:

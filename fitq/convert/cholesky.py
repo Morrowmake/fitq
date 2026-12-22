@@ -13,9 +13,14 @@ from concurrent.futures import Future, ThreadPoolExecutor
 import os
 import threading
 import time
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 CHOLESKY_DEVICES = ("auto", "cpu", "gpu")
 

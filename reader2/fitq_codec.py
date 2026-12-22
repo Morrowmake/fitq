@@ -567,5 +567,10 @@ def run_vectors_v2(spec_path: str, golden_path: str | None = None) -> int:
                 fails += 1
             else:
                 print(f"OK   vectors_v2 single == sharded weights_sha256: {f_s.weights_sha256}")
+        p_e2e = os.path.join(base, "e2e_256x512")
+        if os.path.isdir(p_e2e) and os.path.isfile(os.path.join(p_e2e, "e2e_expected.json")):
+            from fitq_golden import check_e2e_256x512
+            if check_e2e_256x512(p_e2e) != 0:
+                fails += 1
     print(f"vectors-v2: {fails} differences")
     return 1 if fails else 0

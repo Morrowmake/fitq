@@ -280,14 +280,24 @@ def format_plan_table(plan: dict) -> str:
         if ce.get("estimated_scratch_ratio_orig")
         else ""
     )
+    res_lines = (
+        [
+            f"  {'  Unified RAM (shared):':30s} ~{ce['estimated_unified_ram_gib']:.1f} GiB  "
+            f"(auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
+        ]
+        if ce.get("unified_memory") and ce.get("estimated_unified_ram_gib") is not None
+        else [
+            f"  {'  Host RAM:':30s} ~{ce['estimated_host_ram_gib']:.1f} GiB",
+            f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  (auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
+        ]
+    )
     lines.extend([
         "-" * 74,
         f"  {'Native TP compatibility:':30s} {tp_str}  ({tp_mode})",
         f"  {'Active read / token (1u / 8u):':30s} {s['active_read_gb_1u']:.2f} GB / {s['active_read_gb_8u']:.2f} GB",
         "-" * 74,
         "  Estimated conversion-time resources (calculated):",
-        f"  {'  Host RAM:':30s} ~{ce['estimated_host_ram_gib']:.1f} GiB",
-        f"  {'  Peak GPU VRAM:':30s} ~{ce['estimated_gpu_vram_gib']:.1f} GiB  (auto row-chunk={ce['recommended_row_chunk']}, segment={ce['recommended_segment']})",
+        *res_lines,
         f"  {'  Transient scratch disk:':30s} ~{ce['estimated_scratch_disk_gb']:.1f} GB{ratio_s}",
         "=" * 74,
     ])

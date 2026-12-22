@@ -22,8 +22,14 @@ import sys
 import sysconfig
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 HERE = Path(__file__).resolve().parent
 MACOSX_MIN = "15.0"

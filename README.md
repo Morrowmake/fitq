@@ -286,8 +286,10 @@ python3 reader2/fitq_read.py vectors_v2/single --list
 Everything an inference engine needs to load, verify, and decode FITQ 2.0 checkpoints is self-contained in [`FORMAT.md`](FORMAT.md):
 
 1. Parse `fitq_manifest.json` (`version = 2`) and `model.safetensors.index.json` / `model*.safetensors` shards, verify `meta.signature`, `meta.source_files`, `meta.required_features` (hard-fail on unknown features), 256 B / 16 KiB alignment, and per-tensor SHA-256 digests (`meta.weights_sha256`).
-2. Implement the 15 integer trellis decoders (`V16`/`V8`/`Q2`/`Q3`/`Q4` across `fq0p5`–`fq6`, verified against `check_spec_20.py` and `reader2/fitq_read.py`) using the factored-`centre` epilogue and signed-`i8` lowering (`q ^ 0x80` only when `centre >= 64`).
+2. Implement the 15 integer trellis decoders (`V16`/`V8`/`Q2`/`Q3`/`Q4` across `fq0p5`–`fq6`, verified against `check_spec_20.py`, `reader2/fitq_read.py`, and the full-size `256×512` `128×128`-rotated + block-128 `A8` forward-pass suite in `vectors_v2/e2e_256x512/`) using the factored-`centre` epilogue and signed-`i8` lowering (`q ^ 0x80` only when `centre >= 64`).
 3. Support Hadamard unrotation, block-128 dynamic `A8` (`meta.a8_block_size = 128`), `plain8`, `int8row`, `packedrow`, `exact`, and generic `(model_type, config_sha256)` drafter pairing.
+
+> **Recommended minimum first-milestone profile (`--max-expert-codes 1`):** By default, FITQ 2.0 MoE checkpoints can mix up to 3 distinct routed-expert codes within a single MoE layer (`--max-expert-codes 3`). When bringing up a new inference engine, start by converting test MoE checkpoints with **`--max-expert-codes 1`** (single uniform code per MoE layer, while keeping full cross-layer sensitivity allocation) before implementing mixed-code grouped MoE dispatch kernels.
 
 FITQ is completely engine-agnostic — nothing in the container format, manifest schema, or trellis decoders depends on any specific runtime. Additional engine integrations (`llama.cpp`, `vLLM`, `SGLang`, `MLX`, and others) are very welcome.
 

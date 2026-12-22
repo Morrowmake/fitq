@@ -21,7 +21,11 @@ import subprocess
 import sys
 from typing import Any
 
-from fitq.convert.runtime.subprocess_orch import visible_devices_var
+from fitq.convert.runtime.subprocess_orch import (
+    is_unified_memory_gpu_name,
+    parse_nvidia_smi_mib,
+    visible_devices_var,
+)
 
 
 def _module_present(name: str) -> bool:
@@ -118,8 +122,29 @@ def _classify_fp64_tier(major: int | None, minor: int | None, *, device_idx: int
     return "unknown", False
 
 
+def _torch_cuda_total_memory_gib(idx_s: str) -> float | None:
+    """Fallback total memory query via ``torch.cuda.get_device_properties`` when ``nvidia-smi`` returns ``[N/A]``."""
+    if not idx_s.isdigit():
+        return None
+    try:
+        import torch
+
+        if torch.cuda.is_available() and int(idx_s) < torch.cuda.device_count():
+            tot_b = int(torch.cuda.get_device_properties(int(idx_s)).total_memory)
+            if tot_b > 0:
+                return round(tot_b / float(1 << 30), 2)
+    except Exception:
+        pass
+    return None
+
+
 def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
-    """Query visible NVIDIA GPUs via ``nvidia-smi`` without initializing CUDA."""
+    """Query visible NVIDIA GPUs via ``nvidia-smi`` without initializing CUDA.
+
+    Handles unified-memory GPUs (e.g. NVIDIA GB10 / DGX Spark) where ``nvidia-smi`` reports
+    ``[N/A]`` for ``memory.total`` / ``memory.free`` by sizing available memory from
+    ``/proc/meminfo`` ``MemAvailable`` (with ``torch.cuda.get_device_properties`` total fallback).
+    """
     if shutil.which("nvidia-smi") is None:
         return []
     try:
@@ -137,6 +162,7 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
         return []
     if r.returncode != 0:
         return []
+    host_ram_cache: tuple[float | None, float | None] | None = None
     raw_gpus: list[dict[str, Any]] = []
     for ln in r.stdout.splitlines():
         parts = [p.strip() for p in ln.split(",")]
@@ -144,10 +170,31 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
             continue
         idx_s, name = parts[0], parts[1]
         try:
-            tot_mib = float(parts[2])
-            free_mib = float(parts[3])
+            tot_mib = parse_nvidia_smi_mib(parts[2])
+            free_mib = parse_nvidia_smi_mib(parts[3])
         except ValueError:
             continue
+        is_unified = (tot_mib is None) or (free_mib is None) or is_unified_memory_gpu_name(name)
+        if is_unified:
+            if host_ram_cache is None:
+                host_ram_cache = _probe_host_ram_gib()
+            host_tot_g, host_avail_g = host_ram_cache
+            if tot_mib is not None:
+                vram_tot_g: float | None = round(tot_mib / 1024.0, 2)
+            elif host_tot_g is not None:
+                vram_tot_g = host_tot_g
+            else:
+                vram_tot_g = _torch_cuda_total_memory_gib(idx_s)
+            if host_avail_g is not None:
+                vram_free_g: float | None = host_avail_g
+            elif free_mib is not None:
+                vram_free_g = round(free_mib / 1024.0, 2)
+            else:
+                vram_free_g = vram_tot_g
+        else:
+            assert tot_mib is not None and free_mib is not None
+            vram_tot_g = round(tot_mib / 1024.0, 2)
+            vram_free_g = round(free_mib / 1024.0, 2)
         cc_raw = parts[4]
         uuid_s = parts[5] if len(parts) > 5 else None
         maj: int | None = None
@@ -161,8 +208,9 @@ def _query_nvidia_smi_detailed() -> list[dict[str, Any]]:
             "id": idx_s,
             "name": name,
             "uuid": uuid_s,
-            "vram_total_gib": round(tot_mib / 1024.0, 2),
-            "vram_free_gib": round(free_mib / 1024.0, 2),
+            "vram_total_gib": vram_tot_g,
+            "vram_free_gib": vram_free_g,
+            "unified_memory": bool(is_unified),
             "compute_capability": f"{maj}.{minr}" if (maj is not None and minr is not None) else None,
             "fp64_tier": fp64_tier,
             "is_low_fp64": is_low,
@@ -256,6 +304,7 @@ def _detect_apple_mps() -> dict[str, Any] | None:
         "name": f"{chip} (Apple MPS)",
         "vram_total_gib": tot_g,
         "vram_free_gib": avail_g,
+        "unified_memory": True,
         "compute_capability": "metal",
         "fp64_tier": "apple-silicon",
         "is_low_fp64": True,
@@ -276,7 +325,12 @@ def _find_compiler(name: str) -> str | None:
                 if cand.is_file():
                     return str(cand)
         except Exception:
-            pass
+            for env_k in ("CUDA_HOME", "CUDA_PATH"):
+                ch = os.environ.get(env_k)
+                if ch:
+                    cand = Path(ch) / "bin" / name
+                    if cand.is_file():
+                        return str(cand)
     return None
 
 
@@ -293,6 +347,9 @@ def _has_metal_compiler() -> bool:
 def detect_best_device(*, probe: dict[str, Any] | None = None) -> str:
     """Auto-detect the best available compute device (``cuda`` -> ``mps`` -> ``cpu``)."""
     info = probe if probe is not None else probe_hardware()
+    rec = info.get("recommended_device")
+    if isinstance(rec, str) and rec in ("cuda", "mps", "cpu"):
+        return rec
     backend = str(info.get("backend") or "cpu")
     if backend in ("cuda", "rocm") and int(info.get("gpu_count") or 0) > 0:
         return "cuda"
@@ -330,6 +387,7 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
 
     vram_totals = [float(g["vram_total_gib"]) for g in gpus if isinstance(g.get("vram_total_gib"), (int, float))]
     vram_frees = [float(g["vram_free_gib"]) for g in gpus if isinstance(g.get("vram_free_gib"), (int, float))]
+    is_unified_mem = any(bool(g.get("unified_memory")) for g in gpus)
 
     ram_tot, ram_avail = _probe_host_ram_gib()
     shm_path = Path("/dev/shm")
@@ -342,15 +400,50 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
     disk_tot, disk_free = _probe_disk_usage(disk_target)
 
     torch_ver: str | None = None
+    torch_cuda_build: str | None = None
+    torch_cuda_available: bool = False
     if _module_present("torch"):
         try:
             import torch
 
             torch_ver = str(getattr(torch, "__version__", "")) or None
+            torch_cuda_build = getattr(getattr(torch, "version", None), "cuda", None)
+            torch_cuda_available = bool(torch.cuda.is_available())
         except Exception:
             torch_ver = None
+            torch_cuda_build = None
+            torch_cuda_available = False
 
-    rec_dev = "cuda" if (backend in ("cuda", "rocm") and gpus) else ("mps" if backend == "mps" else "cpu")
+    warnings: list[str] = []
+    if backend == "cuda" and gpus:
+        if torch_ver is None:
+            rec_dev = "cpu"
+            warnings.append(
+                "NVIDIA GPU detected, but PyTorch is not installed (cannot run --device cuda). "
+                "Install CUDA PyTorch with: pip install -e '.[cuda]'"
+            )
+        elif not torch_cuda_available:
+            rec_dev = "cpu"
+            if torch_cuda_build is None:
+                warnings.append(
+                    f"NVIDIA GPU detected, but installed PyTorch ({torch_ver}) is CPU-only (no CUDA support). "
+                    "Install a CUDA build of PyTorch (e.g. pip install -e '.[cuda]' or "
+                    "https://pytorch.org/get-started/locally/)."
+                )
+            else:
+                warnings.append(
+                    f"NVIDIA GPU detected, but torch.cuda.is_available() is False "
+                    f"(PyTorch {torch_ver}, CUDA {torch_cuda_build}). "
+                    "Check your NVIDIA driver, CUDA_VISIBLE_DEVICES, or PyTorch CUDA wheel."
+                )
+        else:
+            rec_dev = "cuda"
+    elif backend == "rocm" and gpus:
+        rec_dev = "cuda"
+    elif backend == "mps":
+        rec_dev = "mps"
+    else:
+        rec_dev = "cpu"
 
     return {
         "format": "fitq-probe/1",
@@ -360,8 +453,13 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
         "recommended_device": rec_dev,
         "gpu_count": len(gpus),
         "gpus": gpus,
+        "unified_memory": is_unified_mem,
         "gpu_vram_min_gib": min(vram_totals) if vram_totals else None,
-        "gpu_vram_total_gib": round(sum(vram_totals), 2) if vram_totals else None,
+        "gpu_vram_total_gib": (
+            (round(max(vram_totals), 2) if is_unified_mem else round(sum(vram_totals), 2))
+            if vram_totals
+            else None
+        ),
         "gpu_vram_free_min_gib": min(vram_frees) if vram_frees else None,
         "fp64_tier": fp64_summary,
         "cpu_count": _available_cpu_count(),
@@ -377,12 +475,14 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
             "causal_conv1d": _module_present("causal_conv1d"),
             "triton": _module_present("triton"),
             "torch": torch_ver,
+            "torch_cuda": torch_cuda_available,
         },
         "compilers": {
             "nvcc": _find_compiler("nvcc"),
             "hipcc": _find_compiler("hipcc"),
             "metal": _has_metal_compiler(),
         },
+        "warnings": warnings,
     }
 
 
@@ -416,12 +516,15 @@ def format_probe_table(info: dict[str, Any]) -> str:
             v_free = f"{g['vram_free_gib']:.1f}" if isinstance(g.get("vram_free_gib"), (int, float)) else "?"
             cc = f"sm_{g['compute_capability'].replace('.', '')}" if g.get("compute_capability") and "." in str(g["compute_capability"]) else str(g.get("compute_capability") or "")
             cc_s = f" · {cc}" if cc else ""
-            lines.append(f"    [{g['id']}] {g['name']} ({v_free}/{v_tot} GiB free{cc_s} · {g['fp64_tier']})")
+            uni_s = ", unified" if g.get("unified_memory") else ""
+            lines.append(f"    [{g['id']}] {g['name']} ({v_free}/{v_tot} GiB free{uni_s}{cc_s} · {g['fp64_tier']})")
     else:
         lines.append(f"  {'GPUs:':20s} none detected (CPU fallback)")
 
     ram_t, ram_a = info.get("host_ram_total_gib"), info.get("host_ram_avail_gib")
     ram_s = f"{ram_a:.1f} / {ram_t:.1f} GiB free" if (ram_t is not None and ram_a is not None) else "unknown"
+    if info.get("unified_memory") and ram_s != "unknown":
+        ram_s += " (shared unified memory with GPU)"
     shm_t, shm_f = info.get("shm_total_gib"), info.get("shm_free_gib")
     shm_s = f"{shm_f:.1f} / {shm_t:.1f} GiB free" if (shm_t is not None and shm_f is not None) else "unavailable"
     d_t, d_f = info.get("disk_total_gib"), info.get("disk_free_gib")
@@ -429,7 +532,12 @@ def format_probe_table(info: dict[str, Any]) -> str:
     pkgs = info.get("packages") or {}
     pkg_bits = [f"{k}={'yes' if pkgs.get(k) else 'no'}" for k in ("fla", "causal_conv1d", "triton")]
     if pkgs.get("torch"):
-        pkg_bits.append(f"torch={pkgs['torch']}")
+        tc_tag = ""
+        if info.get("backend") == "cuda" and pkgs.get("torch_cuda") is False:
+            tc_tag = " (CPU-only / CUDA unavailable)"
+        pkg_bits.append(f"torch={pkgs['torch']}{tc_tag}")
+    else:
+        pkg_bits.append("torch=not installed")
     comp = info.get("compilers") or {}
     comp_bits = [
         f"nvcc={'yes' if comp.get('nvcc') else 'no'}",
@@ -443,8 +551,10 @@ def format_probe_table(info: dict[str, Any]) -> str:
         f"  {'Target disk:':20s} {disk_s}",
         f"  {'Fast kernels:':20s} {', '.join(pkg_bits)}",
         f"  {'Compilers:':20s} {', '.join(comp_bits)}",
-        "=" * 70,
     ])
+    for w in info.get("warnings") or ():
+        lines.append(f"  {'WARNING:':20s} {w}")
+    lines.append("=" * 70)
     return "\n".join(lines)
 
 

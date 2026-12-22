@@ -1147,6 +1147,15 @@ def assemble_and_write(
             finally:
                 w.abort()
     clock.progress(complete=not partial)
+    if not partial:
+        try:
+            from fitq.convert.model_card import write_model_card
+
+            mc_path = write_model_card(folder, source_model_dir=Path(a.model))
+            if mc_path is not None:
+                log(f"wrote model card: {mc_path.name}")
+        except Exception as exc:
+            log(f"WARNING: failed to write auto-generated README.md: {exc}")
     if on_done is not None:
         on_done()
     if w.shards_meta:

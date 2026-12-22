@@ -41,8 +41,10 @@ def _deterministic_flush_rows(dim: int, flush_rows: int | None) -> int:
 
 def _cuda_avail_vram_bytes(device: torch.device) -> int:
     """Available VRAM (driver free + PyTorch caching-allocator headroom) on ``device``."""
+    from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
+
     try:
-        free_b, _total_b = torch.cuda.mem_get_info(device)
+        free_b, _total_b = _cap_mem_get_info(device)
         cached_free = max(0, int(torch.cuda.memory_reserved(device)) - int(torch.cuda.memory_allocated(device)))
         return int(free_b) + cached_free
     except Exception:

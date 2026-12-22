@@ -293,6 +293,7 @@ def estimate_conversion_resources(
     orig_model_bytes: int | float | None = None,
     n_gpus: int = 1,
     shared_hout_reduce: bool = True,
+    unified_memory: bool = False,
 ) -> dict:
     """Upfront estimate of host RAM (GiB), peak GPU VRAM (GiB), and phase-peak transient scratch disk (GB)."""
     eff_calib_rows = int(calib_rows) if calib_rows is not None else 256
@@ -319,6 +320,11 @@ def estimate_conversion_resources(
     hidden_stream_gib = (eff_calib_rows * seq_len * carry_width * 2.0) / float(GIB)
     loop_sens_extra = 2.0 if is_looped else 0.0
     host_ram_gib = 3.0 + layer_bf16_gib * 2.0 + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    # Single shared budget on unified-memory SoCs (GB10 / Apple Silicon): do not double-count base + layer weights
+    unified_ram_gib = (
+        3.0 + layer_bf16_gib * 2.2 + hess_gib + act_gib
+        + min(hidden_stream_gib * 2.0, 16.0) + (2.0 if is_moe else 0.5) + loop_sens_extra
+    )
 
     if orig_model_bytes is not None and float(orig_model_bytes) > 0.0:
         orig_model_gb = float(orig_model_bytes) / float(GB)
@@ -366,6 +372,8 @@ def estimate_conversion_resources(
     return {
         "estimated_host_ram_gib": round(host_ram_gib, 1),
         "estimated_gpu_vram_gib": round(peak_gpu_vram_gib, 1),
+        "estimated_unified_ram_gib": round(unified_ram_gib, 1),
+        **({"unified_memory": True} if unified_memory else {}),
         "estimated_scratch_disk_gb": round(scratch_disk_gb, 1),
         "estimated_scratch_ratio_orig": round(scratch_ratio_orig, 3),
         "estimated_hout_disk_gb": round(hout_peak_gb, 1),

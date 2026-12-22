@@ -4,9 +4,15 @@
 from __future__ import annotations
 
 import os
+from typing import TYPE_CHECKING, Any
 
-import torch
+from fitq._lazy import lazy_torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
+
+if TYPE_CHECKING:
+    import torch
+else:
+    torch: Any = lazy_torch()
 
 from fitq.budget.rules import HEAD_SENSITIVITY_ALLOWED, WIDTH_MSE, WIDTH_ORDER
 from fitq.budget.sens_io import (
