@@ -27,7 +27,6 @@ from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.workers import LayerStatus, Stream
 from fitq.convert.sources import HoutSource, InputError, file_sha256, ids_sha256
 from fitq.format.codes import CodeChoice
-from tests._enc_guard import needs_trellis_encoder
 from fitq.format.container import (
     MANIFEST_NAME,
     Names,
@@ -411,7 +410,7 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     ext_h = tmp_path / "ext_hout"
     ext_h.mkdir()
 
-    # Default (no --low-disk, no --keep-work): --defer-work-cleanup WITHOUT --hout-internal (never silently prune saved hout!)
+    # Default (no --low-disk-resumeoff, no --keep-work): --defer-work-cleanup WITHOUT --hout-internal (never silently prune saved hout!)
     a_def = fq.parser().parse_args(["--model", str(m), "--bits", "4", "--out", str(tmp_path / "o1"), "--device", "cpu", "--dry-run"])
     p_def = fq.build_plan(a_def)
     conv_def = next(s["argv"] for s in p_def["stages"] if s["name"] == "convert")
@@ -419,16 +418,16 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     assert "--keep-work" not in conv_def
     assert "--hout-internal" not in conv_def
 
-    # External --hout DIR (even with --low-disk): NO --hout-internal!
+    # External --hout DIR (even with --low-disk-resumeoff): NO --hout-internal!
     a_ext = fq.parser().parse_args([
-        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o2"), "--hout", str(ext_h), "--low-disk", "--device", "cpu", "--dry-run",
+        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o2"), "--hout", str(ext_h), "--low-disk-resumeoff", "--device", "cpu", "--dry-run",
     ])
     p_ext = fq.build_plan(a_ext)
     conv_ext = next(s["argv"] for s in p_ext["stages"] if s["name"] == "convert")
     assert "--hout-internal" not in conv_ext
     assert "--defer-work-cleanup" in conv_ext
 
-    # Explicit --keep-work: passes --keep-work (never --defer-work-cleanup or --low-disk)
+    # Explicit --keep-work: passes --keep-work (never --defer-work-cleanup or --low-disk-resumeoff)
     a_kw = fq.parser().parse_args([
         "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o3"), "--keep-work", "--device", "cpu", "--dry-run",
     ])
@@ -436,31 +435,31 @@ def test_quantize_plan_sets_hout_internal_and_defer_cleanup_flags_correctly(tmp_
     conv_kw = next(s["argv"] for s in p_kw["stages"] if s["name"] == "convert")
     assert "--keep-work" in conv_kw
     assert "--defer-work-cleanup" not in conv_kw
-    assert "--low-disk" not in conv_kw
+    assert "--low-disk-resumeoff" not in conv_kw
 
-    # Explicit --low-disk (auto-created internal hout): forwards --low-disk AND --hout-internal
+    # Explicit --low-disk-resumeoff (auto-created internal hout): forwards --low-disk-resumeoff AND --hout-internal
     a_ld = fq.parser().parse_args([
-        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o4"), "--low-disk", "--device", "cpu", "--dry-run",
+        "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o4"), "--low-disk-resumeoff", "--device", "cpu", "--dry-run",
     ])
     p_ld = fq.build_plan(a_ld)
     conv_ld = next(s["argv"] for s in p_ld["stages"] if s["name"] == "convert")
-    assert "--low-disk" in conv_ld
+    assert "--low-disk-resumeoff" in conv_ld
     assert "--hout-internal" in conv_ld
     assert p_ld["low_disk"] is True
 
-    # --low-disk + --keep-work: refused loudly by both fitq quantize and driver.main!
+    # --low-disk-resumeoff + --keep-work: refused loudly by both fitq quantize and driver.main!
     a_bad = fq.parser().parse_args([
         "--model", str(m), "--bits", "4", "--out", str(tmp_path / "o5"),
-        "--low-disk", "--keep-work", "--device", "cpu", "--dry-run",
+        "--low-disk-resumeoff", "--keep-work", "--device", "cpu", "--dry-run",
     ])
     with pytest.raises(fq.QuantizeError, match="mutually exclusive"):
         fq.build_plan(a_bad)
     with pytest.raises(SystemExit, match="mutually exclusive"):
-        driver.main(["--model", str(m), "--bits", "4", "--out", str(tmp_path / "o6"), "--low-disk", "--keep-work"])
+        driver.main(["--model", str(m), "--bits", "4", "--out", str(tmp_path / "o6"), "--low-disk-resumeoff", "--keep-work"])
 
 
 # ----------------------------------------------------------------------------------------------------
-# Improvement #2: Explicit --low-disk opt-in and tight-disk refusal (< 1.25x planned model.fitq)
+# Improvement #2: Explicit --low-disk-resumeoff opt-in and tight-disk refusal (< 1.25x planned model.fitq)
 # ----------------------------------------------------------------------------------------------------
 def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     layers_d = tmp_path / "layers"
@@ -469,7 +468,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     out_d.mkdir()
     planned = 10_000_000_000  # 10 GB
 
-    # 1. Tight disk WITHOUT --low-disk -> 'fail' (never silent delete!)
+    # 1. Tight disk WITHOUT --low-disk-resumeoff -> 'fail' (never silent delete!)
     pol, fb, sfs = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
         low_disk=False, keep_work=False, partial=False, save_orig=False, fingerprint=False,
@@ -477,7 +476,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     )
     assert pol == "fail" and fb == int(1.25 * planned) - 1 and sfs is True
 
-    # 2. At exact 1.25x boundary WITHOUT --low-disk -> 'keep'
+    # 2. At exact 1.25x boundary WITHOUT --low-disk-resumeoff -> 'keep'
     pol, _, _ = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
         low_disk=False, keep_work=False, partial=False, save_orig=False, fingerprint=False,
@@ -485,7 +484,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     )
     assert pol == "keep"
 
-    # 3. Different filesystem WITHOUT --low-disk -> 'keep' even at 0.5x
+    # 3. Different filesystem WITHOUT --low-disk-resumeoff -> 'keep' even at 0.5x
     pol, _, sfs = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
         low_disk=False, keep_work=False, partial=False, save_orig=False, fingerprint=False,
@@ -493,7 +492,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     )
     assert pol == "keep" and sfs is False
 
-    # 4. Explicit --low-disk on full run -> 'delete'
+    # 4. Explicit --low-disk-resumeoff on full run -> 'delete'
     pol, _, _ = assembly._resolve_assembly_disk_policy(
         layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
         low_disk=True, keep_work=False, partial=False, save_orig=False, fingerprint=False,
@@ -501,7 +500,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
     )
     assert pol == "delete"
 
-    # 5. --low-disk + --keep-work -> raises ValueError
+    # 5. --low-disk-resumeoff + --keep-work -> raises ValueError
     with pytest.raises(ValueError, match="mutually exclusive"):
         assembly._resolve_assembly_disk_policy(
             layers_dir=layers_d, out_dir=out_d, planned_bytes=planned,
@@ -509,7 +508,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
             free_bytes_override=int(0.5 * planned), same_fs_override=True,
         )
 
-    # 6. Any opt-out flag with --low-disk -> 'keep' (never deletes layer files)
+    # 6. Any opt-out flag with --low-disk-resumeoff -> 'keep' (never deletes layer files)
     for kw in ({"partial": True}, {"save_orig": True}, {"fingerprint": True}):
         opts = {"partial": False, "save_orig": False, "fingerprint": False, **kw}
         pol, _, _ = assembly._resolve_assembly_disk_policy(
@@ -522,7 +521,7 @@ def test_assembly_disk_policy_decision_matrix(tmp_path: Path):
 
 @pytest.mark.parametrize("write_procs", [1, 2])
 def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, write_procs: int):
-    # 1. Tight disk WITHOUT --low-disk: fails loudly with InsufficientDiskError, keeps 100% of work/layers/*.pt intact!
+    # 1. Tight disk WITHOUT --low-disk-resumeoff: fails loudly with InsufficientDiskError, keeps 100% of work/layers/*.pt intact!
     case_refuse = tmp_path / f"refuse_p{write_procs}"
     with pytest.raises(assembly.InsufficientDiskError) as exc_info:
         _run_synthetic_assembly(
@@ -536,7 +535,7 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
     err_msg = str(exc_info.value)
     assert "INSUFFICIENT FREE DISK SPACE" in err_msg
     assert "1.25x" in err_msg
-    assert "--low-disk" in err_msg
+    assert "--low-disk-resumeoff" in err_msg
     assert "resuming from a crash will not be possible" in err_msg.lower()
     assert "kept intact" in err_msg
     # Every layer checkpoint AND its sidecars MUST still exist untouched!
@@ -549,7 +548,7 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
     assert not (case_refuse / "out_model" / MANIFEST_NAME).exists()
     assert not (case_refuse / "out_model" / (MANIFEST_NAME + ".partial")).exists()
 
-    # 2. Tight disk WITH --low-disk: explicit warning, L*.pt + sidecars deleted as written, valid model.fitq
+    # 2. Tight disk WITH --low-disk-resumeoff: explicit warning, L*.pt + sidecars deleted as written, valid model.fitq
     f_tight, w_tight, h_tight, logs_tight = _run_synthetic_assembly(
         tmp_path / f"tight_p{write_procs}",
         write_procs=write_procs,
@@ -559,7 +558,7 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
         hout_internal=True,
     )
     joined_tight = "\n".join(logs_tight)
-    assert "--low-disk mode active" in joined_tight
+    assert "--low-disk-resumeoff mode active" in joined_tight
     assert "work/layers/*.pt" in joined_tight
     assert "Resuming from a crash will NOT be possible" in joined_tight
     assert "pre-assembly cleanup: reclaimed" in joined_tight
@@ -577,7 +576,7 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
     rep_tight = verify_target(f_tight)
     assert rep_tight["ok"] is True
 
-    # 3. Ample disk (>= 1.25x planned model.fitq) WITHOUT --low-disk: NO warning, L*.pt retained, external hout untouched
+    # 3. Ample disk (>= 1.25x planned model.fitq) WITHOUT --low-disk-resumeoff: NO warning, L*.pt retained, external hout untouched
     f_ample, w_ample, h_ext, logs_ample = _run_synthetic_assembly(
         tmp_path / f"ample_p{write_procs}",
         write_procs=write_procs,
@@ -587,7 +586,7 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
         external_hout=True,
     )
     joined_ample = "\n".join(logs_ample)
-    assert "--low-disk" not in joined_ample
+    assert "--low-disk-resumeoff" not in joined_ample
     assert "Resuming from a crash will NOT be possible" not in joined_ample
     assert h_ext.is_dir() and (h_ext / "layer000.pt").is_file()
     for l in (0, 1):
@@ -597,7 +596,7 @@ def test_assemble_and_write_low_disk_refusal_opt_in_and_ample(tmp_path: Path, wr
     rep_ample = verify_target(f_ample)
     assert rep_ample["ok"] is True
 
-    # 4. Byte-for-byte identical manifest between --low-disk and ample-disk modes!
+    # 4. Byte-for-byte identical manifest between --low-disk-resumeoff and ample-disk modes!
     assert _file_sha256(f_tight / MANIFEST_NAME) == _file_sha256(f_ample / MANIFEST_NAME)
 
 
@@ -1105,7 +1104,6 @@ def test_hout_source_verify_available_and_note_crash_resume_and_planted_fault(tm
                           allow_pruned_assembled=True, need_mtp=True, mtp_assembled=True)
 
 
-@needs_trellis_encoder
 def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_path: Path, monkeypatch):
     """End-to-end driver.main() test proving:
       1. Internal work/hout/layer###.pt files are pruned strictly layer-by-layer right after commit + save_state.
@@ -1142,6 +1140,8 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
             "--out", str(out_dir),
             "--work", str(work_dir),
         ]
+        if dev == "cpu":  # Exercise pruning and resume without a GPU encoder.
+            argv += ["--role-code", "attn=plain8", "--role-code", "mlp=plain8"]
         if extra:
             argv += extra
         return argv
@@ -1171,10 +1171,10 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
         assert (hout_ref / f"layer{l:03d}.pt").is_file()
     assert _file_sha256(out_ext / MANIFEST_NAME) == base_sha
 
-    # 2b. Pre-saved work/hout (WITHOUT --low-disk) AND explicit --hout <work>/hout WITH --low-disk NEVER delete layer000.pt!
+    # 2b. Pre-saved work/hout (WITHOUT --low-disk-resumeoff) AND explicit --hout <work>/hout WITH --low-disk-resumeoff NEVER delete layer000.pt!
     for tag, extra_flags in (
         ("default_no_low_disk", ["--defer-work-cleanup"]),
-        ("explicit_hout_in_work_low_disk", ["--low-disk", "--defer-work-cleanup"]),
+        ("explicit_hout_in_work_low_disk", ["--low-disk-resumeoff", "--defer-work-cleanup"]),
     ):
         out_keep = tmp_path / f"out_{tag}"
         work_keep = tmp_path / f"work_{tag}"
@@ -1189,7 +1189,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
         for l in range(3):
             assert (work_keep / "hout" / f"layer{l:03d}.pt").is_file(), f"{tag} unexpectedly deleted layer{l:03d}.pt!"
 
-    # 3. Simulated crash mid-trunk right after layer 0 commits, saves state, and prunes work/hout/layer000.pt (under --low-disk --hout-internal)
+    # 3. Simulated crash mid-trunk right after layer 0 commits, saves state, and prunes work/hout/layer000.pt (under --low-disk-resumeoff --hout-internal)
     class _MidTrunkCrash(RuntimeError):
         pass
 
@@ -1211,7 +1211,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     with monkeypatch.context() as mp:
         mp.setattr(driver, "prune_internal_hout_file", _spy_prune_and_crash)
         with pytest.raises(_MidTrunkCrash):
-            driver.main(_base_argv(out_res, work_res, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
+            driver.main(_base_argv(out_res, work_res, ["--low-disk-resumeoff", "--hout-internal", "--defer-work-cleanup"]))
 
     # Confirm layer 0 committed & pruned layer000.pt while layer 1 & 2 remain on disk!
     assert (work_res / "layers" / "L000.pt").is_file()
@@ -1228,7 +1228,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     shutil.copytree(work_res, work_missing)
     (work_missing / "hout" / "layer001.pt").unlink()
     with pytest.raises(InputError, match="layer 1"):
-        driver.main(_base_argv(tmp_path / "out_fault_missing", work_missing, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
+        driver.main(_base_argv(tmp_path / "out_fault_missing", work_missing, ["--low-disk-resumeoff", "--hout-internal", "--defer-work-cleanup"]))
 
     # 5. Planted fault (RED) #2: corrupt un-assembled layer001.pt (SHA mismatch) -> InputError!
     p1_path = work_res / "hout" / "layer001.pt"
@@ -1236,7 +1236,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
     try:
         p1_path.write_bytes(b"corrupted-hout-bytes")
         with pytest.raises(InputError, match="sha256 differs"):
-            driver.main(_base_argv(out_res, work_res, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
+            driver.main(_base_argv(out_res, work_res, ["--low-disk-resumeoff", "--hout-internal", "--defer-work-cleanup"]))
     finally:
         p1_path.write_bytes(p1_orig_bytes)
 
@@ -1252,7 +1252,7 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
 
     with monkeypatch.context() as mp:
         mp.setattr(driver, "prune_internal_hout_file", _spy_prune_resume)
-        driver.main(_base_argv(out_res, work_res, ["--low-disk", "--hout-internal", "--defer-work-cleanup"]))
+        driver.main(_base_argv(out_res, work_res, ["--low-disk-resumeoff", "--hout-internal", "--defer-work-cleanup"]))
 
     assert [e[0] for e in resume_events] == ["layer001.pt", "layer002.pt"]
     assert all(e[1] > 0 for e in resume_events)
@@ -1264,7 +1264,6 @@ def test_per_layer_hout_pruning_mid_trunk_crash_resume_and_planted_fault(tmp_pat
         assert f_res.meta["hout"]["files_read"] == base_files_read
 
 
-@needs_trellis_encoder
 def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, monkeypatch):
     """End-to-end driver.main() test with host-side lookup tables and rotated plain8 lm_head proving:
       1. streams/, capture/, and remaining internal hout/ are deleted STRICTLY BEFORE encode_tables runs.
@@ -1305,6 +1304,8 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
             "--out", str(out_dir),
             "--work", str(work_dir),
         ]
+        if dev == "cpu":  # Exercise pruning and resume without a GPU encoder.
+            argv += ["--role-code", "attn=plain8", "--role-code", "mlp=plain8"]
         if extra:
             argv += extra
         return argv
@@ -1353,7 +1354,7 @@ def test_pre_table_stream_reclaim_and_mid_table_crash_resume(tmp_path: Path, mon
             driver.main(_tbl_argv(out_crash, work_crash, ["--defer-work-cleanup"]))
 
     # Confirm strict pre-TABLE cleanup ordering: streams/ and capture/ are reclaimed before
-    # encode_tables, while pre-existing work/hout/ is preserved without --low-disk!
+    # encode_tables, while pre-existing work/hout/ is preserved without --low-disk-resumeoff!
     assert observed_before_tables == {
         "streams_exists": False,
         "capture_exists": False,

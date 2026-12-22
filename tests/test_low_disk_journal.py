@@ -153,3 +153,10 @@ def test_failed_recovery(tmp_path, fault):
     with pytest.raises((fmt.HxFormatError, FileNotFoundError)):
         _run(tmp_path, records, target=50000 if fault == "plan" else 900)
     assert not (tmp_path / "out" / fmt.MANIFEST_NAME).exists()
+
+
+def test_existing_journal_requires_explicit_low_disk_opt_in(tmp_path):
+    ld.enable(tmp_path, "sig")
+    with pytest.raises(ld.HxFormatError, match="requires --low-disk-resumeoff"):
+        ld.active(tmp_path, "sig", False)
+    assert ld.active(tmp_path, "sig", True)

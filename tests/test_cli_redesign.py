@@ -191,7 +191,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
         "--quality", "--allow-lowbit", "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
     ):
         assert not re.search(rf"{re.escape(removed)}\b", r_def.stdout), f"Removed/hidden flag {removed} appeared in default --help"
-    for adv_only in ("--shard-gb", "--max-expert-codes", "--width-map", "--low-disk", "--starts", "--head", "--mtp-code", "--seed"):
+    for adv_only in ("--shard-gb", "--max-expert-codes", "--width-map", "--low-disk-resumeoff", "--starts", "--head", "--mtp-code", "--seed"):
         assert adv_only not in r_def.stdout, f"Advanced flag {adv_only} leaked into default --help"
 
     r_all = subprocess.run([sys.executable, "-m", "fitq", "convert", "--help-all"], capture_output=True, text=True)
@@ -201,7 +201,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
         "--quality", "--allow-lowbit", "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
     ):
         assert not re.search(rf"{re.escape(removed)}\b", r_all.stdout), f"Removed/hidden flag {removed} appeared in --help-all"
-    for adv_f in ("--shard-gb", "--starts", "--head", "--seed", "--max-expert-codes", "--table", "--vision", "--drafter", "--mtp", "--low-disk", "--max-ram", "--dry-run", "--trust-remote-code"):
+    for adv_f in ("--shard-gb", "--starts", "--head", "--seed", "--max-expert-codes", "--table", "--vision", "--drafter", "--mtp", "--low-disk-resumeoff", "--max-ram", "--dry-run", "--trust-remote-code"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
 
     # Spot-check newly cleaned Everyday Options on eval and collect
@@ -554,3 +554,17 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
             "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
         ):
             assert dead not in opts, f"dead flag {dead} still present on {name}"
+
+
+def test_low_disk_requires_full_resumeoff_flag(capsys):
+    from fitq.convert import cli_args
+
+    flag = "--low-disk-resumeoff"
+    args = ["--model", "model", "--bits", "4", "--out", "out"]
+    for parser in (fq_quantize.parser(), cli_args.parser()):
+        assert not parser.parse_args(args).low_disk
+        assert parser.parse_args([*args, flag]).low_disk
+        with pytest.raises(SystemExit) as exc:
+            parser.parse_args([*args, flag.removesuffix("-resumeoff")])
+        assert exc.value.code == 2
+        assert "unrecognized arguments" in capsys.readouterr().err
