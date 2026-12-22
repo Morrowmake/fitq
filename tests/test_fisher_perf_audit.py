@@ -1923,3 +1923,40 @@ def test_fisher_gcur_cpu_and_mid_shard_chunk_resume_bit_exact_and_refusals(tmp_p
     )
     _assert_cross_chunk_parity(res_resumed_cr4["document"], res_ref["document"])
     assert not cp4.exists() and not sp4.exists()
+
+
+@pytest.mark.parametrize("device", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA required"))])
+def test_expert_weights_raw_bytes_and_faults(monkeypatch, device):
+    from fitq.budget import probe_math as pm
+
+    monkeypatch.setenv("FITQ_STANDIN_EXPERT_BATCH", "2")
+    w = torch.randn(7, 32, 48, generator=torch.Generator().manual_seed(311)).bfloat16()
+    w[0].fill_(-0.)
+    w[1].fill_(0.5)
+    saved = w.clone()
+    specs = [(3., 2.5), (5., None)]
+    opts = dict(seed=91, compute_dev=torch.device(device), rot_in_max=16)
+    ref = pm._rotated_standin_multi_detail(w, specs, **opts)
+    calls = []
+    orig = pm._rht_signs_batched
+
+    def count(*a):
+        calls.append(a[0])
+        return orig(*a)
+
+    monkeypatch.setattr(pm, "_rht_signs_batched", count)
+    got = pm._expert_weights(w, specs, **opts)
+    assert calls == [7, 7] and len(got) == len(ref) == 2
+    for v, (q, err, norm, ratios) in zip(got, ref):
+        assert torch.equal(v.view(torch.int16), q.view(torch.int16))
+        assert norm > 0 and err > 0 and len(ratios) == 7
+    dst = torch.empty_like(w)
+    pm._expert_weights(w, specs[:1], destination=dst, **opts)
+    assert torch.equal(dst.view(torch.int16), got[0].view(torch.int16))
+    assert torch.equal(w.view(torch.int16), saved.view(torch.int16))
+    shifted = pm._expert_weights(w, specs[:1], **dict(opts, seed=122))[0]
+    assert not torch.equal(shifted, dst)
+    w[-1, 0, 0] = float("nan")
+    with pytest.raises(ValueError, match="non-finite"):
+        pm._expert_weights(w, specs, **opts)
