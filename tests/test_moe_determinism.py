@@ -103,3 +103,35 @@ def test_fisher_whole_batch_sharding_preserves_microbatches():
         assert sorted(r for s in shards for r in s) == list(range(256))
 
 
+
+
+@pytest.mark.parametrize("dev", ["cpu", pytest.param("cuda", marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason="CUDA unavailable"))])
+@pytest.mark.parametrize("accum", [None, torch.float32])
+@torch.no_grad()
+def test_loop_dispatch_repeated_routes_bit_exact(dev, accum):
+    from fitq.convert.families._common import offloaded_experts_batch_forward
+
+    ex = _DummyExperts(4, 16, 8, torch.device(dev), torch.bfloat16)
+    ex._force_loop = True
+    ex._offload_expert_chunk = 2
+    x = torch.randn(32, 16, generator=torch.Generator().manual_seed(34)).to(dev, torch.bfloat16)
+    idx = torch.tensor([[3, 0, 3, 2], [1, 2, 0, 1]], device=dev).repeat(16, 1)
+    wt = torch.tensor([[0.1, 0.2, 0.3, 0.4]], device=dev).repeat(32, 1)
+    ref = torch.zeros_like(x, dtype=accum or x.dtype)
+    for e in range(ex.num_experts):
+        tokens, slots = torch.where(idx == e)
+        g, u = F.linear(x[tokens], ex.gate_up_proj[e]).chunk(2, dim=-1)
+        y = F.linear(F.silu(g) * u, ex.down_proj[e]) * wt[tokens, slots, None]
+        for slot in range(idx.shape[1]):
+            mask = slots == slot
+            ref[tokens[mask]] += y[mask].to(ref.dtype)
+    bits = ref.to(x.dtype).view(torch.int16)
+    assert bits.count_nonzero()
+    for offload in (False, True):
+        ex._offload_experts = offload
+        for _ in range(5):
+            got = dispatch_grouped_experts(ex, x, idx, wt, accum_dtype=accum)
+            assert torch.equal(got.view(torch.int16), bits)
+    batch = offloaded_experts_batch_forward(ex, [(x.cpu(), idx.cpu(), wt.cpu())], dev=dev, accum_dtype=accum)
+    assert torch.equal(batch[0].view(torch.int16), bits.cpu())

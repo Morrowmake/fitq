@@ -570,6 +570,18 @@ def _can_use_grouped_mm_autograd(ex, hidden_states: torch.Tensor, *, post_expert
     )
 
 
+def _sum_expert_rows(rows, order, indices):
+    """Reduce expert-major rows in ascending expert order, including repeated routes."""
+    from fitq.convert.hout_fast import ScatterSeqSum
+
+    # Invert the permutation once. Each position is unique, so no atomic
+    # additions or cross-token writes are needed, even for duplicate experts.
+    inverse = torch.empty_like(order)
+    inverse.index_copy_(0, order, torch.arange(order.numel(), device=order.device))
+    pos = inverse.view_as(indices).gather(1, indices.argsort(dim=1, stable=True))
+    return ScatterSeqSum.apply(rows, pos, order // indices.shape[1], rows.dtype)
+
+
 class _OffloadedLoopExpertsFn(torch.autograd.Function):
     """Differentiable chunk-streamed expert forward/backward (never retains expert weight chunks on GPU)."""
 
@@ -615,7 +627,7 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                     del gu_c, dn_c, offs_c, x_c, gu_out, h_c, y_c
                 out = buf.view(T, K, hidden_states.shape[-1]).sum(dim=1).to(out_dtype)
             else:
-                out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=dev)
+                rows = hidden_states.new_zeros((T * K, hidden_states.shape[-1]), dtype=out_dtype)
                 for c0 in range(0, E, chunk_size):
                     c1 = min(E, c0 + chunk_size)
                     if offs_all[c0] == offs_all[c1]:
@@ -631,11 +643,12 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                         y = F.linear(h, dn_c[e - c0])
                         if post_expert_fn is not None:
                             y = post_expert_fn(y, e)
-                            out.index_add_(0, t, y.float() * wts[s0:s1].float()[:, None])
+                            rows[s0:s1] = y.float() * wts[s0:s1].float()[:, None]
                         else:
                             y = y * wts[s0:s1, None]
-                            out.index_add_(0, t, y.to(out_dtype))
+                            rows[s0:s1] = y
                     del gu_c, dn_c
+                out = _sum_expert_rows(rows, order, top_k_index)
         ctx.ex = ex
         ctx.chunk_size = chunk_size
         ctx.accum_dtype = accum_dtype
@@ -876,7 +889,7 @@ def offloaded_experts_forward(
     tok = order // K
     wts = top_k_weights.reshape(-1)[order]
     out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype
-    out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=dev)
+    rows = hidden_states.new_zeros((T * K, hidden_states.shape[-1]), dtype=out_dtype)
     for c0 in range(0, E, chunk_size):
         c1 = min(E, c0 + chunk_size)
         if offs_all[c0] == offs_all[c1]:
@@ -892,11 +905,12 @@ def offloaded_experts_forward(
             y = F.linear(h, dn_c[e - c0])
             if post_expert_fn is not None:
                 y = post_expert_fn(y, e)
-                out.index_add_(0, t, y.float() * wts[s0:s1].float()[:, None])
+                rows[s0:s1] = y.float() * wts[s0:s1].float()[:, None]
             else:
                 y = y * wts[s0:s1, None]
-                out.index_add_(0, t, y.to(out_dtype))
+                rows[s0:s1] = y
         del gu_c, dn_c
+    out = _sum_expert_rows(rows, order, top_k_index)
     return out.to(hidden_states.dtype) if out_dtype != hidden_states.dtype else out
 
 
@@ -947,7 +961,9 @@ def dispatch_grouped_experts(
         return out.to(hidden_states.dtype)
     counts = torch.bincount(flat, minlength=ex.num_experts).tolist()
     out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype
-    out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=hidden_states.device)
+    # Write directly into expert-major storage during capture. With
+    # autograd, concatenate once to avoid a chain of slice-copy backwards.
+    rows = [] if torch.is_grad_enabled() else hidden_states.new_empty((T * K, hidden_states.shape[-1]), dtype=out_dtype)
     a0 = 0
     for e, c in enumerate(counts[: ex.num_experts]):
         if not c:
@@ -958,11 +974,15 @@ def dispatch_grouped_experts(
         y = F.linear(h, expert_to_device(ex.down_proj[e], h.device))
         if post_expert_fn is not None:
             y = post_expert_fn(y, e)
-            out.index_add_(0, t, y.float() * wts[a0 : a0 + c].float()[:, None])
+            y = y.float() * wts[a0 : a0 + c].float()[:, None]
         else:
             y = y * wts[a0 : a0 + c, None]
-            out.index_add_(0, t, y.to(out_dtype))
+        if isinstance(rows, list):
+            rows.append(y.to(out_dtype))
+        else:
+            rows[a0:a0 + c] = y
         a0 += c
+    out = _sum_expert_rows(torch.cat(rows) if isinstance(rows, list) else rows, order, top_k_index)
     return out.to(hidden_states.dtype) if out_dtype != hidden_states.dtype else out
 
 
@@ -1035,8 +1055,8 @@ def offloaded_experts_batch_forward(
             "tok": tok,
             "wts": wts,
             "K": K,
-            "out": torch.zeros(h_d.shape, dtype=out_dt, device=target_dev),
-            "out_dt": out_dt,
+            "out": h_d.new_zeros((T * K, h_d.shape[-1]), dtype=out_dt),
+            "indices": idx_d,
             "h_dt": h_d.dtype,
         })
 
@@ -1062,15 +1082,10 @@ def offloaded_experts_batch_forward(
                 gu_out = F.grouped_mm(x_c, gu_c_t, offs=offs_c)
                 h_c = apply_expert_gate(ex, gu_out)
                 y_c = (F.grouped_mm(h_c, dn_c_t, offs=offs_c) * p["wts"][s0_c:s1_c, None]).float()
-                slot_c = p["order"][s0_c:s1_c] % p["K"]
-                for k_i in range(p["K"]):
-                    km = slot_c == k_i
-                    if bool(km.any()):
-                        p["out"].index_add_(0, tok_c[km], y_c[km])
-                del offs_c, tok_c, x_c, gu_out, h_c, y_c, slot_c
+                p["out"].index_copy_(0, p["order"][s0_c:s1_c], y_c)
+                del offs_c, tok_c, x_c, gu_out, h_c, y_c
             else:
                 out_r = p["out"]
-                out_dt = p["out_dt"]
                 h_r = p["h"]
                 tok_r = p["tok"]
                 wts_r = p["wts"]
@@ -1083,15 +1098,15 @@ def offloaded_experts_batch_forward(
                     y_e = F.linear(h_e, dn_c[e - c0])
                     if post_expert_fn is not None:
                         y_e = post_expert_fn(y_e, e)
-                        out_r.index_add_(0, t, y_e.float() * wts_r[s0:s1].float()[:, None])
+                        out_r[s0:s1] = y_e.float() * wts_r[s0:s1].float()[:, None]
                     else:
-                        y_e = y_e * wts_r[s0:s1, None]
-                        out_r.index_add_(0, t, y_e.to(out_dt))
+                        out_r[s0:s1] = y_e * wts_r[s0:s1, None]
         del gu_c, dn_c, gu_c_t, dn_c_t
 
     for r_i, p in enumerate(prepared):
         if p is not None:
-            o = p["out"]
+            o = (p["out"].view(len(p["h"]), p["K"], -1).sum(dim=1) if use_gmm else
+                 _sum_expert_rows(p["out"], p["order"], p["indices"]))
             if o.dtype != p["h_dt"]:
                 o = o.to(p["h_dt"])
             outs[r_i] = o.cpu()

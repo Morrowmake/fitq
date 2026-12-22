@@ -872,8 +872,9 @@ def run_offloaded_moe_superbatched_layer(
                         return None
                     raise RuntimeError("offloaded MoE super-batch encountered unexpected non-MoE call mid-layer")
                 rec = captured_box[0]
-                # Estimate GPU memory held per row during Phase B: h (2B) + out fp32 (4B) + optional a8 (1.5B) ~= 8B/elem.
-                row_vram = int(rec[0].numel()) * 8
+                # Hidden states and staging plus one FP32 result per routed
+                # slot until the deterministic reduction at the end of the sweep.
+                row_vram = int(rec[0].numel()) * (4 + 4 * int(rec[1].shape[-1]))
                 slices.append((j_cur, j_nxt, b_len))
                 calls.append(rec)
                 acc_vram += row_vram
