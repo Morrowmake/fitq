@@ -211,6 +211,7 @@ def packed_rows(
     choice=None,
     need_recon: bool = True,
     _fq6_out=None,
+    return_device_states: bool = False,
 ):
     """(record, reconstruction fp32 [R, d] on `device`, or None when need_recon=False) of a table in a
     FITQ 2.0 trellis code (kind 'packedrow'). The tail-biting search runs on CUDA; fp16 RMS row scale.
@@ -228,7 +229,7 @@ def packed_rows(
             raise ValueError(f"{name}: {bad}")
         nf, r = pieces(d)
         V = cc.V
-        Ef = E.float().to(device)
+        Ef = E.to(device=device, dtype=torch.float32)
         s = _floor_scale(fp16_round(Ef.pow(2).mean(1, keepdim=True).sqrt()))
         _check_scale(name, s)
         X = Ef / s
@@ -239,7 +240,8 @@ def packed_rows(
                 raise ValueError(f"{name}: invalid fq6 packing request")
             states = None
         else:
-            states = torch.empty(R, d // V, dtype=torch.int64)
+            st_dev = Ef.device if return_device_states else torch.device("cpu")
+            states = torch.empty(R, d // V, dtype=torch.int64, device=st_dev)
         vals = torch.empty(R, d // V, V, dtype=torch.float32, device=Ef.device) if need_recon else None
         segs = [(i * PIECE, PIECE) for i in range(nf)] + ([(nf * PIECE, r)] if r else [])
         rerun0, pmvit.TRUNC_RERUN = pmvit.TRUNC_RERUN, "pm_viterbi"
@@ -254,7 +256,7 @@ def packed_rows(
                         words = _fq6_words(name, st).cpu().numpy().view("<u4")
                         _fq6_out[b:b+bs, a*3//16:(a+n)*3//16] = words
                     else:
-                        states[b:b + bs, a // V:(a + n) // V] = st.cpu()
+                        states[b:b + bs, a // V:(a + n) // V] = st if return_device_states else st.cpu()
                     if vals is not None:
                         vals[b:b + bs, a // V:(a + n) // V] = enc.decode(st)[..., :V]
         finally:
@@ -266,6 +268,181 @@ def packed_rows(
             states, code=cc.describe(), role=role,
         )
         return rec, (vals.reshape(R, d) * s if vals is not None else None)
+
+
+def _symbols_to_words_torch(sym: torch.Tensor, kS: int) -> torch.Tensor | None:
+    """Bit-exact PyTorch (CPU or CUDA) coarse ring packer for common kS -> int32 [B, W] (unsigned u32 bits)."""
+    import torch
+
+    B, n = sym.shape
+    W = -(-n * kS // 32)
+    if B == 0 or W == 0:
+        return torch.empty((B, W), dtype=torch.int32, device=sym.device)
+    if kS == 8 and (n & 3) == 0:
+        g = sym.reshape(B, W, 4)
+        w = (g[:, :, 0] << 24) | (g[:, :, 1] << 16) | (g[:, :, 2] << 8) | g[:, :, 3]
+        return w.to(torch.int32)
+    if kS == 16 and (n & 1) == 0:
+        g = sym.reshape(B, W, 2)
+        return ((g[:, :, 0] << 16) | g[:, :, 1]).to(torch.int32)
+    if kS == 4 and (n & 7) == 0:
+        g = sym.reshape(B, W, 8)
+        w = (
+            (g[:, :, 0] << 28) | (g[:, :, 1] << 24) | (g[:, :, 2] << 20) | (g[:, :, 3] << 16)
+            | (g[:, :, 4] << 12) | (g[:, :, 5] << 8) | (g[:, :, 6] << 4) | g[:, :, 7]
+        )
+        return w.to(torch.int32)
+    if kS == 12 and (n & 7) == 0:
+        g = sym.reshape(B, n // 8, 8)
+        w0 = (g[:, :, 0] << 20) | (g[:, :, 1] << 8) | (g[:, :, 2] >> 4)
+        w1 = ((g[:, :, 2] & 0xF) << 28) | (g[:, :, 3] << 16) | (g[:, :, 4] << 4) | (g[:, :, 5] >> 8)
+        w2 = ((g[:, :, 5] & 0xFF) << 24) | (g[:, :, 6] << 12) | g[:, :, 7]
+        return torch.stack((w0, w1, w2), dim=2).reshape(B, W).to(torch.int32)
+    if kS == 6 and (n & 15) == 0:
+        g = sym.reshape(B, n // 16, 16)
+        w0 = (g[:, :, 0] << 26) | (g[:, :, 1] << 20) | (g[:, :, 2] << 14) | (g[:, :, 3] << 8) | (g[:, :, 4] << 2) | (g[:, :, 5] >> 4)
+        w1 = ((g[:, :, 5] & 0xF) << 28) | (g[:, :, 6] << 22) | (g[:, :, 7] << 16) | (g[:, :, 8] << 10) | (g[:, :, 9] << 4) | (g[:, :, 10] >> 2)
+        w2 = ((g[:, :, 10] & 0x3) << 30) | (g[:, :, 11] << 24) | (g[:, :, 12] << 18) | (g[:, :, 13] << 12) | (g[:, :, 14] << 6) | g[:, :, 15]
+        return torch.stack((w0, w1, w2), dim=2).reshape(B, W).to(torch.int32)
+    if kS == 10 and (n & 15) == 0:
+        g = sym.reshape(B, n // 16, 16)
+        w0 = (g[:, :, 0] << 22) | (g[:, :, 1] << 12) | (g[:, :, 2] << 2) | (g[:, :, 3] >> 8)
+        w1 = ((g[:, :, 3] & 0xFF) << 24) | (g[:, :, 4] << 14) | (g[:, :, 5] << 4) | (g[:, :, 6] >> 6)
+        w2 = ((g[:, :, 6] & 0x3F) << 26) | (g[:, :, 7] << 16) | (g[:, :, 8] << 6) | (g[:, :, 9] >> 4)
+        w3 = ((g[:, :, 9] & 0xF) << 28) | (g[:, :, 10] << 18) | (g[:, :, 11] << 8) | (g[:, :, 12] >> 2)
+        w4 = ((g[:, :, 12] & 0x3) << 30) | (g[:, :, 13] << 20) | (g[:, :, 14] << 10) | g[:, :, 15]
+        return torch.stack((w0, w1, w2, w3, w4), dim=2).reshape(B, W).to(torch.int32)
+    return None
+
+
+def _pack_fine_words_torch(fp: torch.Tensor, f_bits: int) -> torch.Tensor | None:
+    """Bit-exact PyTorch (CPU or CUDA) planar fine packer: fp int64 [B, n_steps] -> int32 [B, W_f] (or None on bad bits)."""
+    import torch
+
+    B, n_steps = fp.shape
+    lim = (1 << f_bits) - 1
+    bad_mask = (~(lim | (lim << 4) | (lim << 8) | (lim << 12))) & 0xFFFFFFFF
+    if bool((fp & bad_mask).any()):
+        return None
+    fw = (fp & 0xF) | ((fp & 0xF0) << 4) | ((fp & 0xF00) << 8) | ((fp & 0xF000) << 12)
+    if f_bits == 1:
+        ng, rem = divmod(n_steps, 8)
+        W_f = ng + (1 if rem else 0)
+        out = torch.zeros((B, W_f), dtype=torch.int64, device=fp.device)
+        if ng:
+            g = fw[:, :8 * ng].reshape(B, ng, 8)
+            acc = g[:, :, 0]
+            for s in range(1, 8):
+                acc = acc | (g[:, :, s] << s)
+            out[:, :ng] = acc
+        if rem:
+            h = fw[:, 8 * ng:]
+            out[:, ng] = h[:, 0] | (h[:, 1] << 1) | (h[:, 2] << 2) | (h[:, 3] << 3)
+        return out.to(torch.int32)
+    if f_bits == 2:
+        g = fw.reshape(B, n_steps // 4, 4)
+        return (g[:, :, 0] | (g[:, :, 1] << 2) | (g[:, :, 2] << 4) | (g[:, :, 3] << 6)).to(torch.int32)
+    if f_bits == 4:
+        g = fw.reshape(B, n_steps // 2, 2)
+        return (g[:, :, 0] | (g[:, :, 1] << 4)).to(torch.int32)
+    if f_bits == 3:
+        ng, rem = divmod(n_steps, 8)
+        W_f = 3 * ng + (2 if rem else 0)
+        out = torch.empty((B, W_f), dtype=torch.int64, device=fp.device)
+        if ng:
+            g = fw[:, :8 * ng].reshape(B, ng, 8)
+            u0 = g[:, :, 0] | (g[:, :, 1] << 3) | ((g[:, :, 6] & 0x03030303) << 6)
+            u1 = (g[:, :, 2] | (g[:, :, 3] << 3)
+                  | ((g[:, :, 6] & 0x04040404) << 4) | ((g[:, :, 7] & 0x01010101) << 7))
+            u2 = g[:, :, 4] | (g[:, :, 5] << 3) | ((g[:, :, 7] & 0x06060606) << 5)
+            out[:, :3 * ng] = torch.stack((u0, u1, u2), dim=2).reshape(B, 3 * ng)
+        if rem:
+            h = fw[:, 8 * ng:]
+            out[:, 3 * ng + 0] = h[:, 0] | (h[:, 1] << 3)
+            out[:, 3 * ng + 1] = h[:, 2] | (h[:, 3] << 3)
+        return out.to(torch.int32)
+    return None
+
+
+def _pack_ring_torch(st: torch.Tensor, L: int, kS: int) -> torch.Tensor | None:
+    """Validate tail-biting ring and pack coarse words on ``st.device``; returns None to fall back to CPU."""
+    import torch
+
+    n = int(st.shape[1])
+    if L >= 63 or n * kS < L:
+        return None
+    mS = (1 << kS) - 1
+    mH = (1 << max(L - kS, 0)) - 1
+    if bool(((st < 0) | ((st >> L) != 0) | ((st >> kS) != (torch.roll(st, 1, dims=1) & mH))).any()):
+        return None
+    return _symbols_to_words_torch(st & mS, kS)
+
+
+def _pack_rows_torch(states: torch.Tensor, cc, R: int, d: int):
+    """Bit-exact device packer for packedrow states [R, d/V] -> np.uint32 [R, rw], or None to fall back to CPU."""
+    import numpy as np
+    import torch
+
+    if states.dtype != torch.int64 or tuple(states.shape) != (R, d // cc.V):
+        return None
+    nf, r = pieces(d)
+    ns = 256 // cc.V
+    parts_i32: list[torch.Tensor] = []
+    if cc.pm.is_split:
+        if bool(((states < 0) | ((states >> 48) != 0)).any()):
+            return None
+        kS_c, f_bits = int(cc.pm.kS_c), int(cc.pm.f_bits)
+
+        def _pack_seg_split(seg: torch.Tensor) -> torch.Tensor | None:
+            wc = _pack_ring_torch(seg & 0xFFFFFFFF, cc.L, kS_c)
+            if wc is None:
+                return None
+            wf = _pack_fine_words_torch((seg >> 32) & 0xFFFF, f_bits)
+            if wf is None:
+                return None
+            return torch.cat((wc, wf), dim=1)
+
+        if nf:
+            pw = _pack_seg_split(states[:, :nf * ns].reshape(R * nf, ns))
+            if pw is None:
+                return None
+            parts_i32.append(pw.reshape(R, nf * pw.shape[1]))
+        if r:
+            tw = _pack_seg_split(states[:, nf * ns:].contiguous())
+            if tw is None:
+                return None
+            parts_i32.append(tw)
+    else:
+        if nf:
+            pw = _pack_ring_torch(states[:, :nf * ns].reshape(R * nf, ns), cc.L, cc.kS)
+            if pw is None:
+                return None
+            parts_i32.append(pw.reshape(R, nf * pw.shape[1]))
+        if r:
+            tw = _pack_ring_torch(states[:, nf * ns:].contiguous(), cc.L, cc.kS)
+            if tw is None:
+                return None
+            parts_i32.append(tw)
+    out_i32 = parts_i32[0] if len(parts_i32) == 1 else torch.cat(parts_i32, dim=1)
+    return np.ascontiguousarray(out_i32.contiguous().cpu().numpy()).view(np.uint32)
+
+
+def _default_table_chunk_rows(d: int, device) -> int:
+    """Choose bounded row chunk size: 32 MiB on CPU/MPS; up to 128 MiB (<= 8% free VRAM) on CUDA."""
+    import torch
+
+    budget_b = 32 << 20
+    max_rows = 65536
+    try:
+        dev_obj = torch.device(device)
+        if dev_obj.type == "cuda" and torch.cuda.is_available():
+            free_b, _ = torch.cuda.mem_get_info(dev_obj)
+            budget_b = max(32 << 20, min(128 << 20, int(free_b) // 12))
+            max_rows = 262144
+    except Exception:
+        pass
+    raw_rows = max(128, min(max_rows, budget_b // max(1, d * 4)))
+    return max(128, (raw_rows // 128) * 128)
 
 
 def encode_table_streamed(
@@ -293,8 +470,7 @@ def encode_table_streamed(
 
     R, d = int(shape[0]), int(shape[1])
     if chunk_rows is None:
-        raw_rows = max(128, min(65536, (32 << 20) // max(1, d * 4)))
-        chunk_rows = max(128, (raw_rows // 128) * 128)
+        chunk_rows = _default_table_chunk_rows(d, device)
 
     if prepack:
         from fitq.format.header import (
@@ -318,23 +494,24 @@ def encode_table_streamed(
             cc, ce = _code_fields(name, code_desc)
             rw = row_words(d, cc.V, cc.kS)
             streams_u32 = np.empty((R, rw), dtype=np.uint32)
+            use_dev_pack = (torch.device(device).type == "cuda")
             with torch.no_grad():
                 for r0 in range(0, R, chunk_rows):
                     r1 = min(R, r0 + chunk_rows)
                     chunk = read_rows(r0, r1)
-                    if choice.name == "fq6" and torch.device(device).type == "cuda":
-                        _, scale = packed_rows(name, chunk, role=role, device=device, choice=choice,
-                                               need_recon=False, _fq6_out=streams_u32[r0:r1])
-                        scales[r0:r1].copy_(scale)
-                        del chunk, scale
-                        continue
-                    sub, _ = packed_rows(name, chunk, role=role, device=device, choice=choice, need_recon=False)
-                    n_r = r1 - r0
-                    packed_w = (
-                        check_and_pack_split_rows(name, sub.data, cc, n_r, d)
-                        if cc.pm.is_split
-                        else check_and_pack_rows(name, sub.data, cc.L, cc.kS, cc.V, n_r, d)
+                    sub, _ = packed_rows(
+                        name, chunk, role=role, device=device, choice=choice,
+                        need_recon=False, return_device_states=use_dev_pack,
                     )
+                    n_r = r1 - r0
+                    packed_w = _pack_rows_torch(sub.data, cc, n_r, d) if use_dev_pack else None
+                    if packed_w is None:
+                        st_cpu = sub.data.cpu()
+                        packed_w = (
+                            check_and_pack_split_rows(name, st_cpu, cc, n_r, d)
+                            if cc.pm.is_split
+                            else check_and_pack_rows(name, st_cpu, cc.L, cc.kS, cc.V, n_r, d)
+                        )
                     streams_u32[r0:r1] = packed_w
                     scales[r0:r1].copy_(sub.scale)
                     del chunk, sub, packed_w
@@ -405,6 +582,164 @@ def encode_table_streamed(
             data[r0:r1].copy_(sub.data)
             del chunk, sub
     return TableRowsTensor(name, kind, (R, d), scales, data, code=code_desc, role=role)
+
+
+def table_packed_row_bytes(d: int, choice) -> tuple[str, int]:
+    """Return ``(data_part_key, bytes_per_row)`` for a 2-D table encoded as ``choice`` ('int8row' or CodeChoice)."""
+    from fitq.format.codes import CodeChoice
+
+    if isinstance(choice, CodeChoice):
+        bad = rows_refusal(d, choice)
+        if bad:
+            raise ValueError(f"packedrow d={d}: {bad}")
+        return "streams", row_words(d, choice.V, choice.kS) * 4
+    if choice == "int8row":
+        return "u8", int(d)
+    raise ValueError(f"unsupported table encoding choice {choice!r}")
+
+
+def _write_at_offset(fd: int, data: memoryview, offset: int) -> None:
+    import os
+
+    if hasattr(os, "pwrite"):
+        off = offset
+        mv = data
+        while len(mv):
+            n = os.pwrite(fd, mv, off)
+            mv, off = mv[n:], off + n
+    else:
+        os.lseek(fd, offset, os.SEEK_SET)
+        mv = data
+        while len(mv):
+            n = os.write(fd, mv)
+            mv = mv[n:]
+
+
+def encode_table_stripe_to_files(
+    name: str,
+    shape: tuple[int, int],
+    r0: int,
+    r1: int,
+    read_rows,
+    choice,
+    *,
+    scale_path,
+    data_path,
+    role: str = "table",
+    device="cuda",
+    chunk_rows: int | None = None,
+) -> tuple[int, int]:
+    """Encode row stripe ``[r0, r1)`` of a 2-D table directly into pre-allocated ``scale_path`` and ``data_path``.
+
+    Uses bounded host RAM (<= ~256 MiB) and is safe for concurrent disjoint-stripe multi-GPU ``pwrite``.
+    Returns ``(n_scale_bytes, n_data_bytes)`` written.
+    """
+    import os
+    import numpy as np
+    import torch
+    from fitq.format.codes import CodeChoice
+    from fitq.format.header import (
+        _check_little_endian,
+        _code_fields,
+        check_and_pack_rows,
+        check_and_pack_split_rows,
+    )
+
+    _check_little_endian()
+    R, d = int(shape[0]), int(shape[1])
+    if not (0 <= r0 <= r1 <= R):
+        raise ValueError(f"{name}: invalid stripe [{r0}, {r1}) for R={R}")
+    if chunk_rows is None:
+        chunk_rows = _default_table_chunk_rows(d, device)
+    data_key, row_b = table_packed_row_bytes(d, choice)
+    is_code = isinstance(choice, CodeChoice)
+    cc = _code_fields(name, choice.describe())[0] if is_code else None
+    use_dev_pack = is_code and (torch.device(device).type == "cuda")
+
+    s_fd = os.open(str(scale_path), os.O_RDWR)
+    d_fd = os.open(str(data_path), os.O_RDWR)
+    try:
+        with torch.no_grad():
+            for c0 in range(r0, r1, chunk_rows):
+                c1 = min(r1, c0 + chunk_rows)
+                n_r = c1 - c0
+                chunk = read_rows(c0, c1)
+                if is_code:
+                    sub, _ = packed_rows(
+                        name, chunk, role=role, device=device, choice=choice,
+                        need_recon=False, return_device_states=use_dev_pack,
+                    )
+                    packed_w = _pack_rows_torch(sub.data, cc, n_r, d) if use_dev_pack else None
+                    if packed_w is None:
+                        st_cpu = sub.data.cpu()
+                        packed_w = (
+                            check_and_pack_split_rows(name, st_cpu, cc, n_r, d)
+                            if cc.pm.is_split
+                            else check_and_pack_rows(name, st_cpu, cc.L, cc.kS, cc.V, n_r, d)
+                        )
+                    data_u8 = np.ascontiguousarray(packed_w, dtype=np.uint32).view(np.uint8).reshape(-1)
+                else:
+                    sub, _ = int8_rows(name, chunk.to(device), role=role)
+                    data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
+                scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
+                _write_at_offset(s_fd, memoryview(scale_u8), c0 * 2)
+                _write_at_offset(d_fd, memoryview(data_u8), c0 * row_b)
+                del chunk, sub, scale_u8, data_u8
+    finally:
+        os.close(s_fd)
+        os.close(d_fd)
+    return (r1 - r0) * 2, (r1 - r0) * row_b
+
+
+def finalize_disk_table_record(
+    name: str,
+    shape: tuple[int, int],
+    choice,
+    *,
+    scale_path,
+    data_path,
+    role: str = "table",
+    names=None,
+):
+    """Build and SHA-256 validate a ``PrepackedRecord`` backed by ``DiskPartRef`` files (<= 64 MiB RAM)."""
+    from pathlib import Path
+    from fitq.format.codes import CodeChoice
+    from fitq.format.header import NAMES_01, _check_little_endian, _code_fields
+    from fitq.format.writer import DiskPartRef, PrepackedRecord, _check_prepacked_meta, _parts_sha256
+
+    _check_little_endian()
+    R, d = int(shape[0]), int(shape[1])
+    file_names = NAMES_01 if names is None else names
+    data_key, row_b = table_packed_row_bytes(d, choice)
+    s_p, d_p = Path(scale_path), Path(data_path)
+    want_s, want_d = R * 2, R * row_b
+    if not s_p.is_file() or s_p.stat().st_size != want_s:
+        raise ValueError(f"{name}: scale file {s_p} size mismatch (want {want_s})")
+    if not d_p.is_file() or d_p.stat().st_size != want_d:
+        raise ValueError(f"{name}: data file {d_p} size mismatch (want {want_d})")
+    if isinstance(choice, CodeChoice):
+        kind = packed_row_kind(choice.bits_per_weight)
+        _, ce = _code_fields(name, choice.describe())
+        entry = dict(kind=kind, shape=[R, d], layer=file_names.layer_of(name), role=role, **ce)
+    elif choice == "int8row":
+        entry = dict(kind="int8row", shape=[R, d], layer=file_names.layer_of(name), role=role)
+    else:
+        raise ValueError(f"{name}: unsupported table encoding choice {choice!r}")
+    parts = {
+        "scale": DiskPartRef(str(s_p), want_s),
+        data_key: DiskPartRef(str(d_p), want_d),
+    }
+    sha = _parts_sha256(parts)
+    rec = PrepackedRecord(
+        name=name,
+        entry=entry,
+        parts=parts,
+        sha256=sha,
+        record_name=name,
+        names_meta=file_names.meta(),
+    )
+    _check_prepacked_meta(rec, file_names)
+    return rec
 
 
 def rows_values(rec: TableRowsTensor) -> torch.Tensor:

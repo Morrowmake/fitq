@@ -1573,7 +1573,7 @@ class WorkerCoordinator:
         return did
 
     def run_worker_loop(self, state_p: Path) -> None:
-        from fitq.convert.assembly import encode_tables
+        from fitq.convert.assembly import encode_tables, is_striped_table
         from fitq.convert.ends import work_head_chunks
         from fitq.format.codes import CodeChoice
 
@@ -1630,10 +1630,11 @@ class WorkerCoordinator:
                     continue
                 cur_phase = cur_state.get("phase")
                 if (cur_phase == RunPhase.TABLES.value and self.ends_too
-                        and isinstance(getattr(self.a, "table_choice", None), CodeChoice)
+                        and getattr(self.a, "table_choice", None) is not None
                         and not pend and not dshards_left):
                     tables = [k for k in sorted(self.arch.ck.map) if self.st.classify(k)[0] == "table"]
-                    if len(tables) > 1:
+                    has_striped = any(is_striped_table(self.arch, k, self.a.table_choice) for k in tables)
+                    if (len(tables) > 1 and (isinstance(self.a.table_choice, CodeChoice) or self.a.table_choice == "int8row")) or has_striped:
                         self.clear_layer()
                         self.flush_parts()
                         encode_tables(

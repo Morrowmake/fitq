@@ -86,11 +86,23 @@ def _sparse_attn_chunk(
     return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
 
 
-def _sparse_attn_q_chunk(bsz: int, seqlen: int, n_heads: int, head_dim: int, k_sel: int) -> int:
-    """Choose query chunk length keeping ``_sparse_attn_chunk`` peak VRAM <= ~512 MiB (safe on 16+ GB GPUs)."""
+def _sparse_attn_q_chunk(
+    bsz: int, seqlen: int, n_heads: int, head_dim: int, k_sel: int, *, device=None, free_vram_override: int | None = None,
+) -> int:
+    """Choose query chunk length keeping ``_sparse_attn_chunk`` VRAM safe (512 MiB on <=24 GB, up to 2 GiB on >=48 GB)."""
     # Peak per query token across fwd/bwd: kv_sel (2B+4B) + scores/masked/exp_s (3*4B) + probs (2B) ~= bsz*k_sel*(6*D + 14*H).
     per_q = max(1, int(bsz) * int(k_sel) * (6 * int(head_dim) + 14 * int(n_heads)))
     target_b = 512 << 20
+    free_b = free_vram_override
+    if free_b is None and device is not None:
+        try:
+            dev_obj = torch.device(device)
+            if dev_obj.type == "cuda" and torch.cuda.is_available():
+                free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+        except Exception:
+            free_b = None
+    if free_b is not None and free_b >= (28 << 30):
+        target_b = max(512 << 20, min(2048 << 20, int(free_b) // 16))
     return max(1, min(int(seqlen), int(target_b // per_q)))
 
 
@@ -159,7 +171,11 @@ def _sparse_attn_pytorch(
     k_sel = topk_idxs.shape[-1]
     if k_sel == 0 or seqlen == 0:
         return torch.zeros_like(q)
-    qc = int(q_chunk) if (q_chunk is not None and int(q_chunk) > 0) else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel)
+    qc = (
+        int(q_chunk)
+        if (q_chunk is not None and int(q_chunk) > 0)
+        else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel, device=q.device)
+    )
     if torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad):
         if qc < seqlen:
             return _ChunkedSparseAttnFn.apply(q, kv, attn_sink, topk_idxs, float(softmax_scale), qc)
@@ -851,7 +867,7 @@ class DeepSeekV41Arch(FamilyAdapter):
             SharedTensorSpec(gu_name, (E, 2 * I, D), self.dtype),
             SharedTensorSpec(dn_name, (E, D, I), self.dtype),
         ]
-        n_workers = max(1, min(4, (_os.cpu_count() or 2) // 4, E))
+        n_workers = max(1, min(12, (_os.cpu_count() or 2) // 4, E))
 
         def _populate_cpu(dst: dict[str, torch.Tensor]) -> None:
             gu_dst, dn_dst = dst[gu_name], dst[dn_name]
@@ -860,14 +876,10 @@ class DeepSeekV41Arch(FamilyAdapter):
                 d1, s1, _ = mx_handles["w1"][e].raw_bytes()
                 d3, s3, _ = mx_handles["w3"][e].raw_bytes()
                 d2, s2, _ = mx_handles["w2"][e].raw_bytes()
-                w1 = dequant_mxfp4(d1, s1, device=compute_device, dtype=self.dtype)
-                w3 = dequant_mxfp4(d3, s3, device=compute_device, dtype=self.dtype)
-                gu_dst[e, :I].copy_(w1)
-                gu_dst[e, I:].copy_(w3)
-                del w1, w3
-                w2 = dequant_mxfp4(d2, s2, device=compute_device, dtype=self.dtype)
-                dn_dst[e].copy_(w2)
-                del w2
+                # Copy FP32 directly into BF16 memmap dst (skips extra per-expert BF16 temp allocation, bit-exact).
+                gu_dst[e, :I].copy_(dequant_mxfp4(d1, s1, device=compute_device, dtype=None))
+                gu_dst[e, I:].copy_(dequant_mxfp4(d3, s3, device=compute_device, dtype=None))
+                dn_dst[e].copy_(dequant_mxfp4(d2, s2, device=compute_device, dtype=None))
 
             if n_workers <= 1:
                 for e in range(E):

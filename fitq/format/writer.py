@@ -72,6 +72,70 @@ from fitq.format.tables import (
 
 
 @dataclass
+class DiskPartRef:
+    """Reference to prepacked wire bytes stored directly on disk (streamed in bounded chunks, 0 giant RAM alloc)."""
+    path: str
+    nbytes: int
+    offset: int = 0
+
+
+_STREAM_CHUNK_BYTES = 64 << 20  # 64 MiB streaming I/O chunk for DiskPartRef
+
+
+def _iter_disk_part_chunks(ref: DiskPartRef, chunk_bytes: int = _STREAM_CHUNK_BYTES):
+    """Yield contiguous byte chunks of ``ref`` verifying exact byte count."""
+    p = Path(ref.path)
+    if not p.is_file():
+        raise HxFormatError(f"DiskPartRef missing file: {p}")
+    rem = int(ref.nbytes)
+    if rem < 0:
+        raise HxFormatError(f"DiskPartRef invalid nbytes {rem} for {p}")
+    with open(p, "rb") as f:
+        if ref.offset:
+            f.seek(int(ref.offset))
+        while rem > 0:
+            buf = f.read(min(chunk_bytes, rem))
+            if not buf:
+                raise HxFormatError(
+                    f"DiskPartRef truncated file {p}: expected {ref.nbytes} bytes at offset {ref.offset}, "
+                    f"short by {rem} bytes"
+                )
+            yield buf
+            rem -= len(buf)
+
+
+def _write_part_to_file(f_dst, dst_off: int, buf, hasher=None) -> None:
+    """Write a prepacked part buffer (in-memory or DiskPartRef) to ``f_dst`` at ``dst_off``."""
+    f_dst.seek(dst_off)
+    if isinstance(buf, DiskPartRef):
+        for chunk in _iter_disk_part_chunks(buf):
+            if hasher is not None:
+                hasher.update(chunk)
+            f_dst.write(chunk)
+        return
+    b = _part_view(buf)
+    if hasher is not None:
+        hasher.update(b)
+    f_dst.write(b)
+
+
+def _write_part_to_fd(fd: int, dst_off: int, buf, hasher=None) -> None:
+    """Write a prepacked part buffer (in-memory or DiskPartRef) to ``fd`` at ``dst_off`` via pwrite."""
+    if isinstance(buf, DiskPartRef):
+        off = dst_off
+        for chunk in _iter_disk_part_chunks(buf):
+            if hasher is not None:
+                hasher.update(chunk)
+            _pwrite_all(fd, memoryview(chunk), off)
+            off += len(chunk)
+        return
+    b = _part_view(buf)
+    if hasher is not None:
+        hasher.update(b)
+    _pwrite_all(fd, b, dst_off)
+
+
+@dataclass
 class PrepackedRecord:
     """A container record already validated, bit-packed into little-endian wire bytes, and SHA-256 hashed."""
     name: str
@@ -146,6 +210,8 @@ def _part_view(buf) -> memoryview:
 
 
 def _part_nbytes(buf) -> int:
+    if isinstance(buf, DiskPartRef):
+        return int(buf.nbytes)
     if isinstance(buf, (bytes, bytearray)):
         return len(buf)
     if isinstance(buf, memoryview):
@@ -158,6 +224,13 @@ def _part_nbytes(buf) -> int:
 
 
 def _part_u8(buf) -> np.ndarray:
+    if isinstance(buf, DiskPartRef):
+        p = Path(buf.path)
+        if not p.is_file():
+            raise HxFormatError(f"DiskPartRef missing file: {p}")
+        if buf.nbytes == 0:
+            return np.empty(0, dtype=np.uint8)
+        return np.memmap(p, dtype=np.uint8, mode="r", offset=int(buf.offset), shape=(int(buf.nbytes),))
     if isinstance(buf, np.ndarray):
         return np.ascontiguousarray(buf).view(np.uint8).reshape(-1)
     if isinstance(buf, (bytes, bytearray, memoryview)):
@@ -810,7 +883,12 @@ def _check_no_shard_overwrite(entry_path: Path, shards_meta: list[dict]) -> None
 def _parts_sha256(parts: dict) -> str:
     h = hashlib.sha256()
     for p in sorted(parts):
-        h.update(memoryview(parts[p]))
+        v = parts[p]
+        if isinstance(v, DiskPartRef):
+            for chunk in _iter_disk_part_chunks(v):
+                h.update(chunk)
+        else:
+            h.update(memoryview(v))
     return h.hexdigest()
 
 
@@ -947,11 +1025,7 @@ class DirectWriter:
             f_dst, base_dst = self._dst_for(name)
             h = hashlib.sha256() if self.verify_prepacked else None
             for p in sorted(rec.parts):
-                b = _part_view(rec.parts[p])
-                if h is not None:
-                    h.update(b)
-                f_dst.seek(base_dst + self.offs[name][p])
-                f_dst.write(b)
+                _write_part_to_file(f_dst, base_dst + self.offs[name][p], rec.parts[p], h)
             if h is not None and h.hexdigest() != self.hashes[name]:
                 raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
             self._put.add(name)
@@ -1163,9 +1237,22 @@ def _pwrite_all(fd: int, b: memoryview, off: int):
 
 
 def _unlink_source_with_sidecars(path) -> None:
-    """Remove a finished work-directory source file and its metadata sidecars if present."""
+    """Remove a finished work-directory source file, its disk-backed part files, and metadata sidecars if present."""
     src = Path(path)
-    for p in (src, plan_sidecar_path(src), Path(str(src) + ".meta.json")):
+    dp_p = Path(str(src) + ".diskparts.json")
+    if dp_p.is_file():
+        try:
+            rels = json.loads(dp_p.read_text(encoding="utf-8"))
+            if isinstance(rels, list):
+                for rel in rels:
+                    if isinstance(rel, str) and rel:
+                        try:
+                            (src.parent / rel).unlink(missing_ok=True)
+                        except OSError:
+                            pass
+        except Exception:
+            pass
+    for p in (src, plan_sidecar_path(src), Path(str(src) + ".meta.json"), dp_p):
         try:
             p.unlink(missing_ok=True)
         except OSError:
@@ -1219,10 +1306,7 @@ def _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked)
                 fd = _fd_for(s_idx)
                 h = hashlib.sha256() if verify_prepacked else None
                 for p in sorted(rec.parts):
-                    b = _part_view(rec.parts[p])
-                    if h is not None:
-                        h.update(b)
-                    _pwrite_all(fd, b, base + offs[p])
+                    _write_part_to_fd(fd, base + offs[p], rec.parts[p], h)
                 if h is not None and h.hexdigest() != sha:
                     raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
                 tm["prepacked"] = tm.get("prepacked", 0) + 1

@@ -1005,3 +1005,467 @@ def test_qbg_loop_history(tmp_path, monkeypatch):
     monkeypatch.setattr(lhs, "_compact_history", lambda arch, x: arch.history_out(x).detach().cpu())
     ref = run()
     assert got["stream_kl_sums"] and got["stream_kl_sums"] == ref["stream_kl_sums"]
+
+
+def test_mxfp4_cpu_lut_bit_exact_and_error_guards():
+    """Fast 256-entry byte-pair CPU MXFP4 dequant matches reference LUT formula bit-for-bit and rejects NaN/Inf."""
+    from fitq.format.blockfp_gpu import BlockFPError, dequant_mxfp4, get_luts
+
+    rng = np.random.default_rng(77)
+    N, K = 32, 256
+    data = rng.integers(0, 256, size=(2, N, K // 2), dtype=np.uint8)
+    scale = rng.integers(80, 160, size=(2, N, K // 32), dtype=np.uint8)
+
+    # Reference pure-torch nibble formula
+    luts = get_luts(torch.device("cpu"))
+    u = torch.from_numpy(data).long()
+    s = torch.from_numpy(scale).long()
+    ref_f32 = (
+        torch.stack((luts["e2m1"][u & 15], luts["e2m1"][u >> 4]), dim=-1)
+        .reshape(2, N, K // 32, 32)
+        * luts["e8m0"][s].unsqueeze(-1)
+    ).reshape(2, N, K)
+
+    got_f32 = dequant_mxfp4(data, scale, device="cpu", dtype=None)
+    got_bf16 = dequant_mxfp4(data, scale, device="cpu", dtype=torch.bfloat16)
+    assert torch.equal(got_f32, ref_f32)
+    assert torch.equal(got_bf16, ref_f32.to(torch.bfloat16))
+
+    # Planted faults: 0xFF E8M0 NaN and 0xFE overflow to Inf must both raise BlockFPError
+    bad_nan = scale.copy()
+    bad_nan[0, 0, 0] = 255
+    with pytest.raises(BlockFPError, match="0xFF"):
+        dequant_mxfp4(data, bad_nan, device="cpu")
+
+    bad_inf_s = np.full_like(scale, 127)
+    bad_inf_s[0, 0, 0] = 254
+    bad_inf_d = np.full_like(data, 0x77)  # e2m1[7] == 6.0; 6.0 * 2^127 -> +inf
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_mxfp4(bad_inf_d, bad_inf_s, device="cpu")
+
+
+def test_prepop_min_fs_total_slots_guards_backward_shm_quota(tmp_path: Path):
+    """Backward prepop (4 slots) refuses when fs_total < 5x layer size (protects 100 GiB /dev/shm quotas)."""
+    from fitq.convert.shared_experts import SharedExpertPrepopulator, SharedExpertStore
+
+    class _DummyArch:
+        def prepopulate_shared_experts(self, l, st, *, compute_device="cpu"):
+            return True
+
+    st = SharedExpertStore(tmp_path / "shx_q", sig="q", is_shm=True, is_lead=True)
+    # 124 GiB /dev/shm with 26 GiB layer: fwd (2 slots -> 78 GiB) allowed, bwd (4 slots -> 130 GiB) safely refused!
+    prepop_124 = SharedExpertPrepopulator(
+        _DummyArch(), st, est_layer_bytes=26 << 30, shm_free_override=124 << 30, avail_ram_override=200 << 30,
+    )
+    assert prepop_124._has_headroom(min_fs_total_slots=2) is True
+    assert prepop_124._has_headroom(min_fs_total_slots=4) is False
+    prepop_124.close()
+
+    # 250 GiB /dev/shm with 26 GiB layer: both fwd and bwd allowed!
+    prepop_250 = SharedExpertPrepopulator(
+        _DummyArch(), st, est_layer_bytes=26 << 30, shm_free_override=250 << 30, avail_ram_override=350 << 30,
+    )
+    assert prepop_250._has_headroom(min_fs_total_slots=2) is True
+    assert prepop_250._has_headroom(min_fs_total_slots=4) is True
+    prepop_250.close()
+
+
+def test_symbols_to_words_vectorized_parity_all_ks():
+    """Vectorized symbols_to_words matches reference bit-by-bit MSB-first packing across all kS and tail lengths."""
+    from fitq.format.header import symbols_to_words
+
+    def _ref_symbols_to_words(sym: torch.Tensor, kS: int) -> np.ndarray:
+        T, n = sym.shape
+        W = -(-n * kS // 32)
+        sT = np.ascontiguousarray(sym.numpy().T)
+        out = np.empty((W, T), np.int64)
+        for w in range(W):
+            acc = np.zeros(T, np.int64)
+            for t in range(32 * w // kS, min(n, (32 * w + 31) // kS + 1)):
+                sh = 32 * (w + 1) - (t + 1) * kS
+                acc |= (sT[t] << sh) if sh >= 0 else (sT[t] >> -sh)
+            out[w] = acc
+        return np.ascontiguousarray((out & 0xFFFFFFFF).astype(np.uint32).T)
+
+    rng = np.random.default_rng(1234)
+    for kS in (4, 6, 7, 8, 10, 12, 16):
+        for n in (4, 8, 12, 16, 24, 32, 48, 64):
+            sym = torch.from_numpy(rng.integers(0, 1 << kS, size=(19, n), dtype=np.int64))
+            got = symbols_to_words(sym, kS)
+            ref = _ref_symbols_to_words(sym, kS)
+            assert got.dtype == np.uint32 and got.flags["C_CONTIGUOUS"]
+            assert np.array_equal(got, ref), f"mismatch for kS={kS}, n={n}"
+
+
+def test_pack_rows_torch_parity_all_fitq2_codes_and_planted_faults():
+    """Device/torch _pack_rows_torch matches CPU check_and_pack_* bit-for-bit across all 15 FITQ 2.0 codes."""
+    from fitq.format.codes import CODES, CodeChoice
+    from fitq.format.header import (
+        HxFormatError,
+        check_and_pack_rows,
+        check_and_pack_split_rows,
+        states_from_symbols,
+    )
+    from fitq.format.tables import _pack_rows_torch, pieces, rows_refusal
+
+    rng = np.random.default_rng(20261223)
+    fitq2_codes = [name for name in sorted(CODES) if name.startswith("fq")]
+    assert len(fitq2_codes) == 15
+
+    tested = 0
+    for name in fitq2_codes:
+        cc = CodeChoice(name, "1x", "constrained", "auto")
+        for d in (64, 128, 192, 256, 384, 512):
+            if rows_refusal(d, cc) is not None:
+                continue
+            R = 11
+            nf, r = pieces(d)
+            ns = 256 // cc.V
+            kS_c = int(cc.pm.kS_c) if cc.pm.is_split else int(cc.kS)
+            segs = []
+            for seg_n in ([ns] * nf + ([r // cc.V] if r else [])):
+                sym = torch.from_numpy(rng.integers(0, 1 << kS_c, size=(R, seg_n), dtype=np.int64))
+                coarse = states_from_symbols(sym, kS_c, cc.L)
+                if cc.pm.is_split:
+                    fb = int(cc.pm.f_bits)
+                    f0 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    f1 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    f2 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    f3 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    fp = f0 | (f1 << 4) | (f2 << 8) | (f3 << 12)
+                    segs.append(coarse | (fp << 32))
+                else:
+                    segs.append(coarse)
+            states = torch.cat(segs, dim=1).contiguous()
+            ref = (
+                check_and_pack_split_rows("tbl", states, cc, R, d)
+                if cc.pm.is_split
+                else check_and_pack_rows("tbl", states, cc.L, cc.kS, cc.V, R, d)
+            )
+            got = _pack_rows_torch(states, cc, R, d)
+            if got is not None:
+                assert got.dtype == np.uint32 and got.flags["C_CONTIGUOUS"]
+                assert np.array_equal(got, ref), f"mismatch on {name} d={d}"
+                tested += 1
+            else:
+                # Only kS=7 (fq1p75) or non-block-aligned tail rings may defer to CPU fallback
+                assert kS_c == 7 or (r > 0), f"unexpected fallback on {name} d={d}"
+    assert tested >= 40
+
+    # Planted faults on fq6 must cause _pack_rows_torch -> None so CPU fallback raises HxFormatError
+    cc6 = CodeChoice("fq6", "1x", "constrained", "auto")
+    sym6 = torch.from_numpy(rng.integers(0, 256, size=(4, 64), dtype=np.int64))
+    good6 = states_from_symbols(sym6, 8, 32) | (torch.full((4, 64), 0x1234, dtype=torch.int64) << 32)
+    assert _pack_rows_torch(good6, cc6, 4, 256) is not None
+
+    bad_ring = good6.clone()
+    bad_ring[1, 3] ^= (1 << 12)  # breaks tail-biting transition
+    assert _pack_rows_torch(bad_ring, cc6, 4, 256) is None
+    with pytest.raises(HxFormatError, match="not tail-biting"):
+        check_and_pack_split_rows("tbl", bad_ring, cc6, 4, 256)
+
+    bad_hi = good6.clone()
+    bad_hi[0, 0] |= (1 << 50)
+    assert _pack_rows_torch(bad_hi, cc6, 4, 256) is None
+    with pytest.raises(HxFormatError, match="above bit 47"):
+        check_and_pack_split_rows("tbl", bad_hi, cc6, 4, 256)
+
+    cc3 = CodeChoice("fq3", "1x", "constrained", "auto")  # f_bits=1
+    bad_fine = states_from_symbols(sym6, 8, 32) | (torch.full((4, 64), 0x0002, dtype=torch.int64) << 32)
+    assert _pack_rows_torch(bad_fine, cc3, 4, 256) is None
+    with pytest.raises(HxFormatError, match="fine bits out of range"):
+        check_and_pack_split_rows("tbl", bad_fine, cc3, 4, 256)
+
+
+def test_dequant_torch_cached_lut_bit_exact_and_planted_nan():
+    """dequant_torch with cached LUTs and check_finite=True matches CPU values bit-for-bit and rejects NaN."""
+    from fitq.format.blockfp import (
+        BlockFPError,
+        dequant_torch,
+        mxfp4_values,
+        mxfp8_values,
+        nvfp4_values,
+    )
+
+    rng = np.random.default_rng(909)
+    # 1. MXFP8 E4M3 (exact Engram format)
+    d8 = rng.integers(0, 256, size=(16, 256), dtype=np.uint8)
+    d8[(d8 & 0x7F) == 0x7F] = 0  # finite E4M3 only
+    s8 = rng.integers(90, 150, size=(16, 8), dtype=np.uint8)
+    ref8 = torch.from_numpy(mxfp8_values(d8, s8, "E4M3"))
+    got8 = dequant_torch("mxfp8", torch.from_numpy(d8), torch.from_numpy(s8), elem="E4M3", check_finite=True)
+    assert torch.equal(got8, ref8)
+
+    # Planted 0xFF E8M0 NaN & 0x7F E4M3 NaN must raise BlockFPError
+    s8_bad = s8.copy()
+    s8_bad[2, 3] = 255
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_torch("mxfp8", torch.from_numpy(d8), torch.from_numpy(s8_bad), elem="E4M3", check_finite=True)
+    d8_bad = d8.copy()
+    d8_bad[1, 5] = 0x7F
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_torch("mxfp8", torch.from_numpy(d8_bad), torch.from_numpy(s8), elem="E4M3", check_finite=True)
+
+    # 2. MXFP4 & NVFP4
+    d4 = rng.integers(0, 256, size=(8, 128), dtype=np.uint8)
+    s4 = rng.integers(90, 150, size=(8, 8), dtype=np.uint8)
+    assert torch.equal(
+        dequant_torch("mxfp4", torch.from_numpy(d4), torch.from_numpy(s4), check_finite=True),
+        torch.from_numpy(mxfp4_values(d4, s4)),
+    )
+    snv = rng.integers(0, 120, size=(8, 16), dtype=np.uint8)
+    assert torch.equal(
+        dequant_torch("nvfp4", torch.from_numpy(d4), torch.from_numpy(snv), ts=0.25, check_finite=True),
+        torch.from_numpy(nvfp4_values(d4, snv, 0.25)),
+    )
+
+
+def test_disk_part_ref_striped_tables_writepool_bit_exact_and_cleanup(tmp_path: Path, monkeypatch):
+    """Row-sharded disk-backed encode_tables + DiskPartRef WritePool matches serial bit-exact and cleans up backing files."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from fitq.convert.assembly import encode_tables
+    from fitq.convert.driver_workers import ChunkStore
+    from fitq.format.header import HxFormatError, Names
+    from fitq.format.writer import DirectWriter, DiskPartRef, WritePool, plan_sidecar_path
+
+    rng = np.random.default_rng(4242)
+    tables = ["layers.1.engram.embed.weight", "layers.14.engram.embed.weight"]
+    R, d = 320, 64
+    rows = {k: rng.normal(size=(R, d)).astype(np.float32) for k in tables}
+    ck = SimpleNamespace(blocks={}, memmap=rows.__getitem__, dtype=lambda _: "F32", shape=lambda k: rows[k].shape)
+    st = SimpleNamespace(
+        record_names=lambda: dict(
+            layers="layers.", experts="ffn.experts", embedding="embed.weight", head="lm_head.weight",
+        )
+    )
+
+    # 1. Serial in-memory reference (stripe threshold very high)
+    serial_dir = tmp_path / "serial"
+    (serial_dir / "layers" / "TABLE.parts").mkdir(parents=True)
+    monkeypatch.setenv("FITQ_TABLE_STRIPE_MIN_BYTES", str(1 << 40))
+    a_ser = SimpleNamespace(expert_workers=False, table_choice="int8row", table="int8")
+    encode_tables(
+        SimpleNamespace(ck=ck), st, tables, a_ser, "cpu", SimpleNamespace(phase=lambda _: nullcontext()),
+        lambda name: ChunkStore(name, work=serial_dir), lambda _: None,
+    )
+
+    # 2. Disk-backed multi-stripe encoding (worker encodes half, lead finishes + finalizes)
+    striped_dir = tmp_path / "striped"
+    (striped_dir / "layers" / "TABLE.parts").mkdir(parents=True)
+    monkeypatch.setenv("FITQ_TABLE_STRIPE_MIN_BYTES", "1024")
+    monkeypatch.setenv("FITQ_TABLE_STRIPE_BYTES", "8192")  # 128 rows/stripe -> 3 stripes per table
+    a_str = SimpleNamespace(expert_workers=True, table_choice="int8row", table="int8")
+    encode_tables(
+        SimpleNamespace(ck=ck), st, tables, a_str, "cpu", SimpleNamespace(phase=lambda _: nullcontext()),
+        lambda name: ChunkStore(name, work=striped_dir), lambda _: None,
+    )
+
+    ser_parts = sorted((serial_dir / "layers" / "TABLE.parts").glob("*.pt"))
+    str_parts = sorted((striped_dir / "layers" / "TABLE.parts").glob("*.pt"))
+    assert [p.name for p in str_parts] == [p.name for p in ser_parts]
+
+    for sp, dp in zip(ser_parts, str_parts):
+        r_ser = torch.load(sp, weights_only=False)
+        r_str = torch.load(dp, weights_only=False)
+        assert r_str.sha256 == r_ser.sha256
+        assert r_str.entry == r_ser.entry
+        assert isinstance(r_str.parts["scale"], DiskPartRef)
+        assert isinstance(r_str.parts["u8"], DiskPartRef)
+        assert Path(str(dp) + ".diskparts.json").is_file()
+        assert plan_sidecar_path(dp).is_file()
+
+    # 3. Planted fault: corrupting a byte in DiskPartRef backing file must fail WritePool/DirectWriter SHA verify
+    corrupt_rec = torch.load(str_parts[0], weights_only=False)
+    u8_file = Path(corrupt_rec.parts["u8"].path)
+    orig_b = u8_file.read_bytes()
+    bad_b = bytearray(orig_b)
+    bad_b[7] ^= 0xFF
+    u8_file.write_bytes(bytes(bad_b))
+    out_bad = tmp_path / "out_bad"
+    out_bad.mkdir()
+    names = Names.of(st.record_names())
+    base_meta = {"format_version": 2, "snapshot": "2.0", "partial": None, "names": names.meta(), "source_files": {}}
+    w_bad = DirectWriter(out_bad, names=names, verify_prepacked=True)
+    w_bad.plan(corrupt_rec)
+    w_bad.begin(dict(base_meta))
+    with pytest.raises(HxFormatError, match="sha256"):
+        w_bad.put(corrupt_rec)
+    w_bad.abort()
+    u8_file.write_bytes(orig_b)
+
+    # 4. WritePool (procs=2) writes identical safetensors from DiskPartRef AND deletes backing .bin files on delete_sources
+    out_ser = tmp_path / "out_ser"
+    out_str = tmp_path / "out_str"
+    out_ser.mkdir()
+    out_str.mkdir()
+    for out_p, srcs, del_src in ((out_ser, ser_parts, False), (out_str, str_parts, True)):
+        w = DirectWriter(out_p, names=names, verify_prepacked=True)
+        with WritePool(w, srcs, procs=2, threads=1) as pool:
+            pool.plan(lambda _n: iter(()))
+            w.begin(dict(base_meta))
+            pool.put(lambda _n: iter(()), delete_sources=del_src)
+        w.finish()
+
+    ser_st = sorted(out_ser.glob("*.safetensors"))
+    str_st = sorted(out_str.glob("*.safetensors"))
+    assert [p.name for p in str_st] == [p.name for p in ser_st]
+    for a_f, b_f in zip(ser_st, str_st):
+        assert a_f.read_bytes() == b_f.read_bytes(), f"safetensors mismatch on {a_f.name}"
+    # Verify delete_sources=True cleaned up .pt, .plan.json, .diskparts.json, AND .scale.bin/.u8.bin!
+    remaining = [
+        p.name for p in (striped_dir / "layers" / "TABLE.parts").iterdir()
+        if not p.name.startswith(".") and not p.name.endswith(".enc.json")
+    ]
+    assert remaining == [], f"leftover disk-backed table artifacts after delete_sources: {remaining}"
+
+
+def test_offloaded_experts_analytical_bwd_matches_autograd():
+    """Analytical closed-form _OffloadedLoopExpertsFn.backward matches autograd bit-closely across multi-probe bwd."""
+    from fitq.convert.families._common import _OffloadedLoopExpertsFn
+
+    class _MiniSwiGLU(nn.Module):
+        def __init__(self, E: int, D: int, I: int, dtype: torch.dtype):
+            super().__init__()
+            self.num_experts = E
+            self.act_fn = nn.functional.silu
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, dtype=dtype) * 0.1, requires_grad=False)
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, dtype=dtype) * 0.1, requires_grad=False)
+
+    torch.manual_seed(555)
+    E, D, I, T, K = 8, 32, 16, 20, 2
+    idx = torch.randint(0, E, (T, K), dtype=torch.long)
+
+    for dt, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        ex = _MiniSwiGLU(E, D, I, dt)
+        x0 = torch.randn(T, D, dtype=dt)
+        w0 = torch.softmax(torch.randn(T, K, dtype=torch.float32), dim=-1).to(dt)
+        probes = [torch.randn(T, D, dtype=dt) for _ in range(4)]
+
+        # Reference via pure PyTorch autograd loop
+        x_ref = x0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        y_ref = torch.zeros_like(x_ref)
+        for e in range(E):
+            mask = idx == e
+            if not bool(mask.any()):
+                continue
+            t_pos, k_pos = torch.nonzero(mask, as_tuple=True)
+            gu = nn.functional.linear(x_ref[t_pos], ex.gate_up_proj[e])
+            g, u = gu.chunk(2, dim=-1)
+            ye = nn.functional.linear(nn.functional.silu(g) * u, ex.down_proj[e]) * w_ref[t_pos, k_pos, None]
+            y_ref = y_ref.index_add(0, t_pos, ye)
+
+        # Analytical _OffloadedLoopExpertsFn with chunk_size=3
+        x_an = x0.clone().requires_grad_(True)
+        w_an = w0.clone().requires_grad_(True)
+        y_an = _OffloadedLoopExpertsFn.apply(x_an, idx, w_an, ex, 3, None, None)
+        assert torch.allclose(y_an.float(), y_ref.detach().float(), rtol=tol, atol=tol)
+
+        for p_i, go in enumerate(probes):
+            ret = p_i < len(probes) - 1
+            gx_r, gw_r = torch.autograd.grad(y_ref, (x_ref, w_ref), go, retain_graph=ret)
+            gx_a, gw_a = torch.autograd.grad(y_an, (x_an, w_an), go, retain_graph=ret)
+            assert torch.allclose(gx_a.float(), gx_r.float(), rtol=tol, atol=tol)
+            assert torch.allclose(gw_a.float(), gw_r.float(), rtol=tol, atol=tol)
+
+
+def test_fisher_sens_hoisted_expert_scoring_standin_batch_and_q_chunk():
+    """Hoisted single-pass expert scoring matches per-microbatch bit-exact; standin_expert_batch & q_chunk scale safely."""
+    from fitq.budget.fisher_sens import _score_fused_experts_chunked
+    from fitq.budget.sens_fast import pack_buffered_expert_captures, standin_expert_batch
+    from fitq.convert.families.deepseek_v41 import _sparse_attn_q_chunk
+
+    # 1. standin_expert_batch prevents +28 GiB VRAM spikes on huge MoE layers while keeping small MoEs batched
+    assert standin_expert_batch(torch.empty((384, 4608, 5120), device="meta", dtype=torch.bfloat16)) == 2
+    assert standin_expert_batch(torch.empty((384, 5120, 2304), device="meta", dtype=torch.bfloat16)) == 5
+    assert standin_expert_batch(torch.empty((256, 1024, 2048), device="meta", dtype=torch.bfloat16)) == 32
+
+    # 2. _sparse_attn_q_chunk scales 4x on >=48 GB GPUs while staying <=512 MiB on 16-24 GB GPUs
+    assert _sparse_attn_q_chunk(2, 2048, 128, 512, 2560, free_vram_override=16 << 30) == 21
+    assert _sparse_attn_q_chunk(2, 2048, 128, 512, 2560, free_vram_override=50 << 30) == 86
+
+    # 3. Single-pass pack_buffered_expert_captures + _score_fused_experts_chunked matches per-microbatch 0-bit exact
+    class _MiniEx(nn.Module):
+        def __init__(self, E: int, D: int, I: int):
+            super().__init__()
+            self.act_fn = nn.functional.silu
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, dtype=torch.float32) * 0.1, requires_grad=False)
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, dtype=torch.float32) * 0.1, requires_grad=False)
+
+    torch.manual_seed(777)
+    E, D, I, Bc, S, K, P = 6, 16, 8, 4, 6, 2, 2
+    ex = _MiniEx(E, D, I)
+    gu_wq = {"fq3_eq": ex.gate_up_proj.data + torch.randn_like(ex.gate_up_proj.data) * 0.02}
+    dn_wq = {"fq3_eq": ex.down_proj.data + torch.randn_like(ex.down_proj.data) * 0.02}
+    w_dn_col_e = ex.down_proj.data.float().pow(2).sum(dim=1).mean(dim=1)
+    domains = ["d0", "d1"]
+    dom_of_row = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+
+    mbs = []
+    for mb_i, r0 in enumerate((0, 2)):
+        xh = torch.randn(2, S, D)
+        ti = torch.randint(0, E, (2, S, K))
+        tw = torch.softmax(torch.randn(2, S, K), dim=-1)
+        ga = torch.randn(P, 2, S, D)
+        vm = torch.ones(2, S, dtype=torch.bool)
+        vm[0, -1] = False
+        mbs.append((r0, xh, ti, tw, ga, vm))
+
+    def _blank_accs():
+        return (
+            {"fq3_eq": {"gu": np.zeros((P, Bc), dtype=np.float64), "dn": np.zeros((P, Bc), dtype=np.float64)}},
+            {"gate_up": {}, "down": {}},
+            {"gate_up": {"d0": {}, "d1": {}}, "down": {"d0": {}, "d1": {}}},
+            torch.zeros((E, 2), dtype=torch.int64),
+            torch.zeros((E, 2), dtype=torch.float64),
+            torch.zeros((E, 2), dtype=torch.float64),
+        )
+
+    # Reference: per-microbatch scoring (2 passes)
+    au_r, coh_r, inc_r, cnt_r, edn_r, egu_r = _blank_accs()
+    for r0, xh, ti, tw, ga, vm in mbs:
+        r_tok = torch.arange(2).unsqueeze(1).expand(2, S).reshape(-1)
+        x_s, w_s, t_s, e_s, r_s, d_s, v_s, cnts, offs, gf = pack_buffered_expert_captures(
+            [(xh.reshape(-1, D), ti.reshape(-1, K), tw.reshape(-1, K), ga.reshape(P, -1, D), r_tok, vm.reshape(-1))],
+            dom_of_row[r0 : r0 + 2], E, torch.device("cpu"),
+        )
+        _score_fused_experts_chunked(
+            ex_mod=ex, x_sorted=x_s, wts_sorted=w_s, tok_sorted=t_s, exp_sorted=e_s,
+            row_sorted=r_s, dom_sorted=d_s, vm_sorted=v_s, counts=cnts, offs=offs, g_flat=gf,
+            W_gu_clean=ex.gate_up_proj.data, W_dn_clean=ex.down_proj.data, specs=["fq3_eq"], ref_spec="fq3_eq",
+            gu_uid="gu", dn_uid="dn", gu_wq_by_sp=gu_wq, dn_wq_by_sp=dn_wq,
+            n_experts=E, n_probes=P, bs_cur=2, domains=domains, ls="0", B=Bc, c_slice=slice(r0, r0 + 2),
+            eff_exp_accum="coherent", a_unit_by_spec=au_r, exp_signed_coh=coh_r, exp_incoh_dom_acc=inc_r,
+            cnt_acc=cnt_r, e_dn_acc=edn_r, e_gu_acc=egu_r, w_dn_col_e=w_dn_col_e, chunk_size=3,
+        )
+
+    # Hoisted: single-pass scoring across all micro-batches
+    au_h, coh_h, inc_h, cnt_h, edn_h, egu_h = _blank_accs()
+    bufs = [
+        (
+            xh.reshape(-1, D), ti.reshape(-1, K), tw.reshape(-1, K), ga.reshape(P, -1, D),
+            (torch.arange(2) + r0).unsqueeze(1).expand(2, S).reshape(-1), vm.reshape(-1),
+        )
+        for r0, xh, ti, tw, ga, vm in mbs
+    ]
+    x_s, w_s, t_s, e_s, r_s, d_s, v_s, cnts, offs, gf = pack_buffered_expert_captures(
+        bufs, dom_of_row, E, torch.device("cpu"),
+    )
+    _score_fused_experts_chunked(
+        ex_mod=ex, x_sorted=x_s, wts_sorted=w_s, tok_sorted=t_s, exp_sorted=e_s,
+        row_sorted=r_s, dom_sorted=d_s, vm_sorted=v_s, counts=cnts, offs=offs, g_flat=gf,
+        W_gu_clean=ex.gate_up_proj.data, W_dn_clean=ex.down_proj.data, specs=["fq3_eq"], ref_spec="fq3_eq",
+        gu_uid="gu", dn_uid="dn", gu_wq_by_sp=gu_wq, dn_wq_by_sp=dn_wq,
+        n_experts=E, n_probes=P, bs_cur=Bc, domains=domains, ls="0", B=Bc, c_slice=slice(0, Bc),
+        eff_exp_accum="coherent", a_unit_by_spec=au_h, exp_signed_coh=coh_h, exp_incoh_dom_acc=inc_h,
+        cnt_acc=cnt_h, e_dn_acc=edn_h, e_gu_acc=egu_h, w_dn_col_e=w_dn_col_e, chunk_size=3,
+    )
+
+    for k in ("gu", "dn"):
+        assert np.allclose(au_h["fq3_eq"][k], au_r["fq3_eq"][k], rtol=1e-6, atol=1e-6)
+    for k in ("gate_up", "down"):
+        assert np.allclose(coh_h[k]["0"], coh_r[k]["0"], rtol=1e-6, atol=1e-6)
+    assert torch.equal(cnt_h, cnt_r)
+    assert torch.allclose(edn_h, edn_r, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(egu_h, egu_r, rtol=1e-6, atol=1e-6)

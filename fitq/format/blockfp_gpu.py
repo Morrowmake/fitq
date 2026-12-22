@@ -142,6 +142,22 @@ def _mul_2d_block_torch(
 
 
 # ---------------------------------------------------------------------------------------------------- Direct Dequant
+_CPU_MXFP4_LUTS: tuple[np.ndarray, np.ndarray] | None = None
+
+
+def _get_cpu_mxfp4_np_luts() -> tuple[np.ndarray, np.ndarray]:
+    """Cached 256-entry byte-pair float32 LUT [256, 2] + E8M0 scale LUT [256] for GIL-releasing CPU MXFP4 unpack."""
+    global _CPU_MXFP4_LUTS
+    if _CPU_MXFP4_LUTS is None:
+        luts = get_luts(torch.device("cpu"))
+        e2m1 = luts["e2m1"]
+        b = torch.arange(256, dtype=torch.long)
+        pair_lut = torch.stack((e2m1[b & 15], e2m1[b >> 4]), dim=-1).numpy().copy()
+        e8m0_np = luts["e8m0"].numpy().copy()
+        _CPU_MXFP4_LUTS = (pair_lut, e8m0_np)
+    return _CPU_MXFP4_LUTS
+
+
 def dequant_mxfp4(
     data,
     scale,
@@ -151,6 +167,31 @@ def dequant_mxfp4(
 ) -> torch.Tensor:
     """Bit-exact device dequantization of OCP MXFP4 ``[*lead, N, K/2]`` + E8M0 ``[*lead, N, K/32]``."""
     dev = _resolve_device(device)
+    if dev.type == "cpu":
+        u_np = data.detach().cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data)
+        s_np = scale.detach().cpu().numpy() if isinstance(scale, torch.Tensor) else np.asarray(scale)
+        u_np = np.ascontiguousarray(u_np, dtype=np.uint8)
+        s_np = np.ascontiguousarray(s_np, dtype=np.uint8)
+        if u_np.ndim < 2:
+            raise BlockFPError(f"mxfp4 expects >=2D packed tensor, got shape {tuple(u_np.shape)}")
+        lead = tuple(int(x) for x in u_np.shape[:-1])
+        K = 2 * int(u_np.shape[-1])
+        if K % 32 != 0 or tuple(int(x) for x in s_np.shape) != (*lead, K // 32):
+            raise BlockFPError(
+                f"mxfp4 scale shape {tuple(s_np.shape)} incompatible with packed weight shape {tuple(u_np.shape)} "
+                f"(logical {(*lead, K)})"
+            )
+        if bool((s_np == 255).any()):
+            raise BlockFPError("mxfp4 scale byte is 0xFF (E8M0 NaN)")
+        pair_lut, e8m0_np = _get_cpu_mxfp4_np_luts()
+        v = pair_lut[u_np].reshape(*lead, K // 32, 32)
+        with np.errstate(over="ignore"):
+            v *= e8m0_np[s_np][..., None]
+        if bool((s_np == 254).any()) and not bool(np.isfinite(v).all()):
+            raise BlockFPError(f"mxfp4 dequantized weight contains non-finite values for shape {(*lead, K)}")
+        out = torch.from_numpy(v.reshape(*lead, K))
+        return out.to(dtype) if dtype is not None else out
+
     luts = get_luts(dev)
     u = _as_u8_tensor(data, dev).long()
     s = _as_u8_tensor(scale, dev).long()
