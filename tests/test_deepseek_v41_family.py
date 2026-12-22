@@ -80,7 +80,7 @@ def _pack_mxfp8_1x32(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, torch.from_numpy(sc_u8)
 
 
-def _make_synthetic_dsv41_dir(out_dir: Path, *, quantized_src: bool = True, seed: int = 7) -> Path:
+def _make_synthetic_dsv41_dir(out_dir: Path, *, quantized_src: bool = True, seed: int = 7, width: int = 64) -> Path:
     """Create a 4-layer DeepSeek-V4.1 synthetic checkpoint:
       - L0: sliding attention (compress_ratio=0)
       - L1: sliding attention + Engram host table (engram_layer_ids=[1])
@@ -88,7 +88,7 @@ def _make_synthetic_dsv41_dir(out_dir: Path, *, quantized_src: bool = True, seed
       - L3: KV consumer + Index consumer (reuses L2's compressed KV and topk_idxs!)
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    D, I_moe, V = 64, 64, 128
+    D, I_moe, V = width, width, 128
     n_heads, head_dim, rope_dim = 4, 64, 16
     q_rank, o_rank, o_groups = 32, 32, 2
     idx_heads, idx_dim, idx_topk = 4, 32, 8

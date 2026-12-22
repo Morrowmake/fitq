@@ -238,11 +238,22 @@ def _scatter_sum_slots(
 
 def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, chunk_size: int, seq: bool):
     """No-grad chunk-streamed grouped forward used by ``_OffloadedGroupedExpertsFn`` and no-grad calls."""
-    from fitq.convert.hout_rows import grouped_rows
+    from fitq.convert.hout_rows import grouped_rows, take_prepared
+    result = take_prepared(ex, hidden_states, top_k_index, top_k_weights, chunk_size, seq)
+    if result is not None:
+        return result
     if top_k_index.numel() == 0:
         return torch.zeros_like(hidden_states), None, None, None
     with torch.no_grad():
         return grouped_rows([(hidden_states, top_k_index, top_k_weights)], ex, chunk_size, seq)[0]
+
+
+def _expert_chunk(ex, c0, c1, dev):
+    source = getattr(ex, "_packed_source", None)
+    if source is not None:
+        return source.chunk(c0, c1, dev, expert_to_device)
+    return (expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True),
+            expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True))
 
 
 class _OffloadedGroupedExpertsFn(torch.autograd.Function):
@@ -291,8 +302,7 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+            gu_c, dn_c = _expert_chunk(ex, c0, c1, dev)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             x_c = hidden_states.index_select(0, tok[s0:s1]).detach().requires_grad_(need_x)
             w_c = wts[s0:s1].detach().requires_grad_(need_w)
@@ -517,8 +527,7 @@ class _ExpertStats:
             c1 = min(self.E, c0 + chunk)
             if offs_all[c0] == offs_all[c1]:
                 continue
-            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+            gu_c, dn_c = _expert_chunk(ex, c0, c1, dev)
             for e in range(c0, c1):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 != s1:
@@ -585,7 +594,7 @@ class _Capture:
                         (hidden_states.detach(), top_k_index.detach(), top_k_weights.detach()))
                 return fwd(hidden_states, top_k_index, top_k_weights)
 
-            self.ex.forward = tapped
+            self.ex.forward = self._tap_forward = tapped
 
             def moe_out(mod, inp, out):
                 if not torch.is_tensor(out):
@@ -680,6 +689,7 @@ class _Capture:
             raise HoutError(f"{self.what}: unconsumed expert taps/grads for rows {sorted(set(self.rec) | set(self.dz))}")
         if self.ex is not None:
             self.ex.forward = self._ex_fwd
+            self._tap_forward = None  # release the closure capturing this layer
 
     def non_psd_dense(self, tol: float = 1e-3) -> list[str]:
         """Return kept dense linear names whose accumulated Gram fails ``is_gram_psd``."""
@@ -1442,8 +1452,16 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     r.clear()
 
                 with arch.ple_cache([l0], ids[r0:r0 + n]):
-                    _run_rows(zip(inputs(src, top), gin.rows(dev)), _one_fwd, _one_done, row_threads,
-                              lambda: row_guard(f"backward {ltag}"), back=_one_back)
+                    from fitq.convert.hout_rows import run_replay, window_size
+                    width = (window_size(arch, layer0, S, capture=cap0)
+                             if not looped and row_threads == 1 and n > 1 else 1)
+                    items = zip(inputs(src, top), gin.rows(dev))
+                    def check():
+                        row_guard(f"backward {ltag}")
+                    if width > 1:
+                        run_replay(arch, layer0, l0, items, ids[r0:r0+n], width, cap0, _one_back, _one_done, check)
+                    else:
+                        _run_rows(items, _one_fwd, _one_done, row_threads, check, back=_one_back)
 
         _run_bwd_pass(caps, write_gout=gout, record_fins=True)
         for f in fins.values():
@@ -1714,7 +1732,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     det = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
     torch.use_deterministic_algorithms(True, warn_only=bool(getattr(torch.version, "hip", None)))
     prec = _Ieee()
-    reads = _LayerReads(arch)
+    reader_arch = arch
+    if getattr(arch, "supports_packed_hout", False) and (experts == "grouped_seq" or (
+            experts == "off" and torch.device(dev).type == "cuda"
+            and not getattr(torch.version, "hip", None) and hasattr(F, "grouped_mm"))):
+        from copy import copy
+        reader_arch = copy(arch)
+        reader_arch._packed_hout = True
+    reads = _LayerReads(reader_arch)
     try:
         if _all_dense_skipped:
             log("hout: all dense linears skipped by role/width-map (--experts off, no MTP); writing empty layer records")

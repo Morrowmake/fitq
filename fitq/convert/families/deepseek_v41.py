@@ -614,10 +614,12 @@ class DeepSeekV41MoE(nn.Module):
         self.experts = DeepSeekV41Experts(tc)
         self.shared_experts = DeepSeekV41SharedExpert(tc)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, prepared=None) -> torch.Tensor:
         shape = x.shape
-        _, topk_weights, topk_indices = self.gate(x.reshape(-1, shape[-1]))
-        routed = self.experts(x.reshape(-1, shape[-1]), topk_indices, topk_weights).view(*shape)
+        if prepared is None:
+            _, weights, indices = self.gate(x.reshape(-1, shape[-1]))
+            prepared = (x.reshape(-1, shape[-1]), indices, weights)
+        routed = self.experts(*prepared).view(*shape)
         return routed + self.shared_experts(x)
 
 
@@ -715,7 +717,7 @@ class DeepSeekV41Block(nn.Module):
         if prepare_hout:
             flat = normalized.reshape(-1, normalized.shape[-1])
             _, weights, indices = self.ffn.gate(flat)
-            return (flat, indices, weights), (normalized, residual, ffn_post, ffn_comb, ffn_pre,
+            return (normalized.reshape_as(flat), indices, weights), (normalized, residual, ffn_post, ffn_comb, ffn_pre,
                                               shared_kv, shared_index_k, shared_topk_lo, shared_topk_hi)
         ffn_out = self.ffn(normalized)
         del normalized
@@ -729,6 +731,7 @@ class DeepSeekV41Arch(FamilyAdapter):
     """DeepSeek-V4.1-Flash streaming adapter (packs 4-stream HC + pre_mix + shared KV/indexer into carry width W)."""
 
     CODE_PATH = "deepseek_v41"
+    supports_packed_hout = True
     expert_source_mmap_ok = False   # read_layer restacks / dequantizes per-expert checkpoint tensors
     _FP32_PARAMS = FP32_PARAMS = frozenset({
         "attn.attn_sink", "ffn.gate.bias", "ffn.gate.bias_vl",
@@ -915,7 +918,7 @@ class DeepSeekV41Arch(FamilyAdapter):
             skip_k = set(self.expert_tensor_names(p))
             dense_names = [k for k in names if k not in skip_k and not rx.match(k[len(p) :])]
             return read_layer_tensors(self.ck, p, dense_names, pool=pool)
-        shared_ex = self._try_open_shared_experts(l)
+        shared_ex = None if getattr(self, "_packed_hout", False) else self._try_open_shared_experts(l)
         if shared_ex is not None:
             dense_names = [k for k in names if not rx.match(k[len(p) :])]
             raw = read_layer_tensors(self.ck, p, dense_names, pool=pool)
@@ -1002,7 +1005,18 @@ class DeepSeekV41Arch(FamilyAdapter):
         with torch.device("meta"):
             layer = self.new_layer(l)
         pre_filled: set[str] = set()
-        if mx_exp is not None:
+        pair = {"ffn.experts.gate_up_proj", "ffn.experts.down_proj"}
+        if (mx_exp is not None and getattr(self, "_packed_hout", False) and pair <= offload_names
+                and chunk_size and self.dtype == torch.bfloat16):
+            # Only grouped H_out reads this layer. Leave shape-only parameters on meta.
+            from fitq.convert.hout_mxfp4 import PackedExperts
+            layer.ffn.experts._packed_source = PackedExperts(
+                mx_exp, lazy=is_lazy, inter=int(self.tc.moe_intermediate_size), hidden=self.D,
+                count=int(layer.ffn.experts.num_experts), store=getattr(self, "shared_expert_store", None),
+                tag=f"L{int(l):03d}",
+            )
+            pre_filled = pair
+        elif mx_exp is not None:
             pre_filled = materialize_mxfp4_experts(
                 mx_exp, layer, offload_names, self.dev, self.dtype, self._dequant_mxfp4_batch,
                 f"layer {l}", inter_dim=int(self.tc.moe_intermediate_size), hidden_dim=self.D,
@@ -1057,6 +1071,11 @@ class DeepSeekV41Arch(FamilyAdapter):
         keys = min(length, a.window_size) + (a.index_topk if a.compress_ratio else 0)
         return total < (28 << 30) or length == _sparse_attn_q_chunk(
             1, length, a.n_heads, a.head_dim, keys, free_vram_override=0)
+
+    def replay_hout_row(self, layer, state, prepared):
+        x, residual, post, comb, *carry = state
+        y = layer.ffn(x, prepared=prepared)
+        return self._pack_result(layer.hc_post(y, residual, post, comb), *carry)
 
     def finish_hout_row(self, layer, state, routed):
         x, residual, post, comb, *carry = state

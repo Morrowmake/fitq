@@ -94,6 +94,7 @@ class LayerCtx:
         return self.up_lambda > 0 or self.up_rho > 0
     settings: object = None         # fitq.convert.settings.ModelSettings of the model (linear roles, shared-expert inputs)
 
+    map_expert_parts: bool = False
     expert_names: object = None    # writer namespace when routed parts can be packed before commit
 
     def __post_init__(self):

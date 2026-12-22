@@ -361,7 +361,8 @@ def assemble_saved_moe_parts(
 
     def _load_one(k: str) -> tuple[str, dict]:
         from fitq.format.writer import load_layer_part
-        return k, load_layer_part(parts_dir / f"{k}.pt", getattr(ctx, "expert_names", None))
+        return k, load_layer_part(parts_dir / f"{k}.pt", getattr(ctx, "expert_names", None),
+                                  mapped=getattr(ctx, "map_expert_parts", False) and k.startswith("e"))
 
     n_io = min(max(1, int(load_workers)), len(part_keys))
     if n_io > 1:
@@ -508,11 +509,17 @@ def write_and_cleanup_layer_commit(
     fingerprint: bool,
     arch_dtype,
     shared_expert_store=None,
+    low_disk_sig=None,
 ) -> None:
     """Atomically write ``L###.pt`` (or ``MTP.pt``), record encoder totals, and unlink transient part/capture files."""
     layer_out_p = work / "layers" / f"{name}.pt"
+    keep = set()
     if use_prepacked:
-        save_prepacked_fn(layer_out_p, records, stats=stats, names=file_names_hdr, write_sidecar=True)
+        if low_disk_sig and name.startswith("L") and not (save_orig or fingerprint or round_from):
+            from fitq.convert.runtime.low_disk import save_layer
+            keep = save_layer(layer_out_p, records, stats, file_names_hdr, low_disk_sig)
+        if not keep:
+            save_prepacked_fn(layer_out_p, records, stats=stats, names=file_names_hdr, write_sidecar=True)
     else:
         atomic_torch_save_fn({"records": records, "stats": stats}, layer_out_p)
     if shared_expert_store is not None:
@@ -521,7 +528,8 @@ def write_and_cleanup_layer_commit(
     parts_d = work / "layers" / f"{name}.parts"
     if parts_d.exists():
         for pf in parts_d.glob("*.pt"):
-            pf.unlink(missing_ok=True)
+            if pf not in keep:
+                pf.unlink(missing_ok=True)
     if not round_from:
         (capd / f"{name}.calls.pt").unlink(missing_ok=True)
         (capd / f"{name}.etap.json").unlink(missing_ok=True)
