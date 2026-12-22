@@ -1043,6 +1043,26 @@ def test_mxfp4_cpu_lut_bit_exact_and_error_guards():
     with pytest.raises(BlockFPError, match="non-finite"):
         dequant_mxfp4(bad_inf_d, bad_inf_s, device="cpu")
 
+    # scale == 253 (2^126) x e2m1[6]=4.0 -> 2^128 = +inf must also raise BlockFPError!
+    bad_253_s = np.full_like(scale, 127)
+    bad_253_s[0, 0, 0] = 253
+    bad_253_d = np.full_like(data, 0x66)  # e2m1[6] == 4.0; 4.0 * 2^126 == 2^128 -> +inf
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_mxfp4(bad_253_d, bad_253_s, device="cpu")
+
+    # Positive finite boundary controls: 253 x 3.0 (0x55) and 252 x 6.0 (0x77) are finite in FP32
+    ok_253_s = np.full_like(scale, 127)
+    ok_253_s[0, 0, 0] = 253
+    ok_253_d = np.full_like(data, 0x55)  # e2m1[5] == 3.0; 3.0 * 2^126 < FLT_MAX
+    out_253 = dequant_mxfp4(ok_253_d, ok_253_s, device="cpu", dtype=None)
+    assert bool(torch.isfinite(out_253).all()) and float(out_253[0, 0, 0]) == float(3.0 * (2.0 ** 126))
+
+    ok_252_s = np.full_like(scale, 127)
+    ok_252_s[0, 0, 0] = 252
+    ok_252_d = np.full_like(data, 0x77)  # e2m1[7] == 6.0; 6.0 * 2^125 < FLT_MAX
+    out_252 = dequant_mxfp4(ok_252_d, ok_252_s, device="cpu", dtype=None)
+    assert bool(torch.isfinite(out_252).all()) and float(out_252[0, 0, 0]) == float(6.0 * (2.0 ** 125))
+
 
 def test_prepop_min_fs_total_slots_guards_backward_shm_quota(tmp_path: Path):
     """Backward prepop (4 slots) refuses when fs_total < 5x layer size (protects 100 GiB /dev/shm quotas)."""
@@ -1469,3 +1489,157 @@ def test_fisher_sens_hoisted_expert_scoring_standin_batch_and_q_chunk():
     assert torch.equal(cnt_h, cnt_r)
     assert torch.allclose(edn_h, edn_r, rtol=1e-6, atol=1e-6)
     assert torch.allclose(egu_h, egu_r, rtol=1e-6, atol=1e-6)
+
+
+def test_choose_fisher_bwd_bs_all_hardware_tiers_and_gb10_unified(monkeypatch):
+    """Hardware-aware bwd_bs adapts cleanly across 16-96 GB discrete GPUs, GB10 unified RAM, and env override."""
+    from fitq.budget.sens_fast import choose_fisher_bwd_bs, stage_clean_experts_on_gpu
+
+    monkeypatch.delenv("FITQ_FISHER_BWD_BS", raising=False)
+    dev_cuda = torch.device("cuda", 0)
+    ds_layer_b = 26 << 30
+
+    # Discrete GPUs on huge MoE / wide-carry models
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=16 << 30, unified_override=False) == 1
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=24 << 30, unified_override=False) == 1
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=32 << 30, unified_override=False) == 2
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=48 << 30, unified_override=False) == 4
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=64 << 30, unified_override=False) == 4
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=80 << 30, unified_override=False) == 4
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, vram_total_bytes=96 << 30, unified_override=False) == 8
+
+    # Unified-memory workstation (e.g. 128 GB GB10): never double-counts host+GPU, deducts 1 layer footprint
+    assert choose_fisher_bwd_bs(
+        dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
+        vram_total_bytes=128 << 30, avail_host_ram_bytes=100 << 30, unified_override=True,
+    ) == 4
+    assert choose_fisher_bwd_bs(
+        dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
+        vram_total_bytes=64 << 30, avail_host_ram_bytes=50 << 30, unified_override=True,
+    ) == 1
+    assert choose_fisher_bwd_bs(
+        dev=dev_cuda, S=2048, huge_layer_vram=True, carry_w=22148, max_layer_bytes=ds_layer_b,
+        vram_total_bytes=128 << 30, avail_host_ram_bytes=124 << 30, unified_override=True,
+    ) == 8
+
+    # Explicit env override wins cleanly
+    monkeypatch.setenv("FITQ_FISHER_BWD_BS", "3")
+    assert choose_fisher_bwd_bs(dev=dev_cuda, S=2048, huge_layer_vram=True, vram_total_bytes=64 << 30, unified_override=False) == 3
+    monkeypatch.delenv("FITQ_FISHER_BWD_BS", raising=False)
+
+    # stage_clean_experts_on_gpu must skip on CPU, unified memory (GB10), and tight VRAM (< clean + reserve)
+    class _DummyEx(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.zeros((4, 16, 16), dtype=torch.bfloat16), requires_grad=False)
+            self.down_proj = nn.Parameter(torch.zeros((4, 16, 8), dtype=torch.bfloat16), requires_grad=False)
+
+    ex = _DummyEx()
+    with stage_clean_experts_on_gpu(ex, torch.device("cpu")) as staged:
+        assert staged is False
+    with stage_clean_experts_on_gpu(ex, dev_cuda, unified_override=True, free_vram_override=120 << 30) as staged:
+        assert staged is False
+    with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=4, unified_override=False, free_vram_override=20 << 30) as staged:
+        assert staged is False
+    monkeypatch.setenv("FITQ_FISHER_STAGE_EXPERTS", "0")
+    with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=2, unified_override=False, free_vram_override=60 << 30) as staged:
+        assert staged is False
+
+
+def _striped_worker_proc(args):
+    shx_dir, rank, sh_num, gu_bytes, dn_bytes, shape_gu, shape_dn = args
+    from fitq.budget.probe_math import _rotated_standin_multi_detail
+    from fitq.budget.sens_fast import striped_expert_range
+    from fitq.convert.shared_experts import SharedExpertStore, SharedTensorSpec
+
+    W_gu = torch.frombuffer(bytearray(gu_bytes), dtype=torch.bfloat16).reshape(shape_gu)
+    W_dn = torch.frombuffer(bytearray(dn_bytes), dtype=torch.bfloat16).reshape(shape_dn)
+    E = int(shape_gu[0])
+    specs = [SharedTensorSpec("gu", shape_gu, torch.bfloat16), SharedTensorSpec("dn", shape_dn, torch.bfloat16)]
+    pair = [(3.0, 2.5)]
+    seeds = {"gu": 101, "dn": 202}
+    weights = {"gu": W_gu, "dn": W_dn}
+
+    def _pop(dst, s_i, s_n):
+        for nm, W in weights.items():
+            e0, e1 = striped_expert_range(E, s_i, s_n, 2)
+            if e1 > e0:
+                _rotated_standin_multi_detail(
+                    W[e0:e1], pair, seed=seeds[nm] + e0 * 31, rot_out=True, rot_in_max=32,
+                    expert_batch=2, compute_dev=torch.device("cpu"), destination=dst[nm][e0:e1],
+                )
+
+    st = SharedExpertStore(Path(shx_dir), sig="s19", is_shm=False, is_lead=(rank == 0))
+    ro, created = st.get_or_create_striped("L000_std", specs, _pop, sh_idx=rank, sh_num=sh_num)
+    return bool(created), bytes(ro["gu"].view(torch.uint8).numpy()), bytes(ro["dn"].view(torch.uint8).numpy())
+
+
+def test_striped_shared_expert_standin_bit_exact_and_crash_recovery(tmp_path: Path):
+    """N-GPU cooperative get_or_create_striped stand-in matches 1-GPU bit-for-bit across real PIDs and recovers crashes."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+    from fitq.budget.probe_math import _rotated_standin_multi_detail
+    from fitq.budget.sens_fast import striped_expert_range
+    from fitq.convert.shared_experts import SharedExpertStore, SharedTensorSpec
+
+    torch.manual_seed(1919)
+    E, N, K = 12, 32, 32
+    W_gu = torch.randn(E, 2 * N, K, dtype=torch.bfloat16)
+    W_dn = torch.randn(E, K, N, dtype=torch.bfloat16)
+    specs = [
+        SharedTensorSpec("gu", tuple(W_gu.shape), W_gu.dtype),
+        SharedTensorSpec("dn", tuple(W_dn.shape), W_dn.dtype),
+    ]
+    pair = [(3.0, 2.5)]
+    seeds = {"gu": 101, "dn": 202}
+    weights = {"gu": W_gu, "dn": W_dn}
+
+    def _pop_slice(dst: dict[str, torch.Tensor], s_i: int, s_n: int) -> None:
+        for nm, W in weights.items():
+            e0, e1 = striped_expert_range(E, s_i, s_n, 2)
+            if e1 <= e0:
+                continue
+            _rotated_standin_multi_detail(
+                W[e0:e1], pair, seed=seeds[nm] + e0 * 31, rot_out=True, rot_in_max=32,
+                expert_batch=2, compute_dev=torch.device("cpu"), destination=dst[nm][e0:e1],
+            )
+
+    # 1. Single-GPU (sh_num=1) reference
+    st_ref = SharedExpertStore(tmp_path / "shx_ref", sig="s19", is_shm=False, is_lead=True)
+    ro_ref, created_ref = st_ref.get_or_create_striped("L000_std", specs, _pop_slice, sh_idx=0, sh_num=1)
+    assert created_ref is True
+    ref_gu_b = bytes(ro_ref["gu"].view(torch.uint8).numpy())
+    ref_dn_b = bytes(ro_ref["dn"].view(torch.uint8).numpy())
+
+    # 2. 4-rank cooperative striped build across 4 REAL distinct OS processes (matches 4-GPU fisher_sens!)
+    shx_4 = tmp_path / "shx_4"
+    gu_b = bytes(W_gu.view(torch.uint8).numpy())
+    dn_b = bytes(W_dn.view(torch.uint8).numpy())
+    tasks = [(str(shx_4), r, 4, gu_b, dn_b, tuple(W_gu.shape), tuple(W_dn.shape)) for r in range(4)]
+    with ProcessPoolExecutor(max_workers=4, mp_context=mp.get_context("spawn")) as pool:
+        outs = list(pool.map(_striped_worker_proc, tasks))
+    assert sum(1 for c, _, _ in outs if c) == 1
+    for _, got_gu_b, got_dn_b in outs:
+        assert got_gu_b == ref_gu_b
+        assert got_dn_b == ref_dn_b
+    assert not (shx_4 / "L000_std.striped.tmp").exists()
+    assert not (shx_4 / "L000_std.stripes").exists()
+
+    # 3. Crash-recovery: pre-create a partial striped temp with only slice 0 done; single survivor finishes slices 1..3
+    shx_rec = tmp_path / "shx_rec"
+    st_rec = SharedExpertStore(shx_rec, sig="s19", is_shm=False, is_lead=True)
+    shx_rec.mkdir(parents=True)
+    prefix, hdr_b, entries, tot_b = st_rec._build_blob_layout("L000_std", specs)
+    stage_p = shx_rec / "L000_std.striped.tmp"
+    s_dir = shx_rec / "L000_std.stripes"
+    s_dir.mkdir()
+    st_rec._init_blob_file(stage_p, prefix, hdr_b, tot_b)
+    dm, mms = st_rec._map_blob_rw(stage_p, entries)
+    _pop_slice(dm, 0, 4)
+    st_rec._close_mmaps(dm, mms, flush=True)
+    (s_dir / "s0000.done").write_bytes(b"ok")
+
+    ro_rec, created_rec = st_rec.get_or_create_striped("L000_std", specs, _pop_slice, sh_idx=1, sh_num=4)
+    assert created_rec is True
+    assert torch.equal(ro_rec["gu"], ro_ref["gu"])
+    assert torch.equal(ro_rec["dn"], ro_ref["dn"])

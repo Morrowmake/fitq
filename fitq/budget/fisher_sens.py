@@ -646,23 +646,22 @@ def _choose_fisher_chunk_and_batch(
     sh_num: int,
     max_host_ram_bytes: int | None = None,
     vram_total_bytes: int | None = None,
+    target_bwd_bs: int | None = None,
 ) -> tuple[int, int]:
-    """Choose ``(chunk_rows, bwd_bs)`` balancing host RAM, ``G_cur`` VRAM, and layer-rebuild amortization.
-
-    When ``compact_history`` is enabled (looped/attention-residual models where ``saved_w << carry_w``),
-    host activation storage scales with ``saved_w`` rather than ``carry_w``, so ``chunk_rows`` only needs
-    to be bounded by ``G_cur`` VRAM and ``saved_w`` host RAM while ``bwd_bs`` remains capped at 2 for wide
-    carries. Preserves exact micro-batch boundaries (``chunk_rows`` is a multiple of ``bwd_bs``).
-    """
+    """Choose ``(chunk_rows, bwd_bs)`` balancing host RAM, ``G_cur`` VRAM, and layer-rebuild amortization."""
     is_cuda = dev.type == "cuda"
     chunk_rows = max(1, min(int(B), 16 if (is_cuda and S >= 1024) else 8))
-    bwd_bs = max(1, min(chunk_rows, 4 if (is_cuda and S >= 1024) else 2))
+    if target_bwd_bs is not None and int(target_bwd_bs) > 0:
+        bwd_bs = max(1, min(chunk_rows, int(target_bwd_bs)))
+    else:
+        bwd_bs = max(1, min(chunk_rows, 4 if (is_cuda and S >= 1024) else 2))
+        if huge_layer_vram or (saved_w > 16384):
+            bwd_bs = max(1, min(bwd_bs, 2))
+        elif carry_w > 16384:
+            bwd_bs = max(1, min(bwd_bs, 2))
 
     if huge_layer_vram or (saved_w > 16384):
-        chunk_rows = max(1, min(chunk_rows, 4))
-        bwd_bs = max(1, min(bwd_bs, 2))
-    elif carry_w > 16384:
-        bwd_bs = max(1, min(bwd_bs, 2))
+        chunk_rows = max(1, min(chunk_rows, max(4, bwd_bs)))
 
     if is_cuda and carry_w > 0 and n_probes > 0 and S > 0:
         vram_tot = vram_total_bytes
@@ -775,6 +774,8 @@ def _build_layer_standin_deltas(
     standin_cache_cpu: dict[int, dict[tuple[str, int, str], torch.Tensor]] | None = None,
     remaining_visits_after: int = 0,
     max_cache_bytes: int | None = None,
+    sh_idx: int = 0,
+    sh_num: int = 1,
 ) -> tuple[dict[int, dict[str, torch.Tensor]], dict[str, list[nn.Parameter]], dict[str, AllocUnit]]:
     """Build rotated stand-in quantized weights (or ``dW = W_q - W``) for all units on ``layer_mod``.
 
@@ -826,20 +827,25 @@ def _build_layer_standin_deltas(
             sp_pair = [PROBE_SPECS_20[sp]]
             blob_tag = f"L{int(layer_idx):03d}_std_{sp}"
 
-            def _populate(dst: dict[str, torch.Tensor], _pair=sp_pair) -> None:
-                from fitq.budget.sens_fast import standin_expert_batch
+            def _populate_slice(dst: dict[str, torch.Tensor], s_i: int, s_n: int, _pair=sp_pair) -> None:
+                from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
 
                 for tname, _pid, p, p_seed in shared_ex_items:
                     W = p.data
                     ex_b = standin_expert_batch(W)
+                    e0, e1 = striped_expert_range(int(W.shape[0]), s_i, s_n, ex_b)
+                    if e1 <= e0:
+                        continue
                     _rotated_standin_multi_detail(
-                        W, _pair, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
-                        chunk_rows=8192, expert_batch=ex_b, compute_dev=dev, destination=dst[tname],
+                        W[e0:e1], _pair, seed=p_seed + e0 * 31, rot_out=True, rot_in_max=rot_in_max,
+                        chunk_rows=8192, expert_batch=ex_b, compute_dev=dev, destination=dst[tname][e0:e1],
                     )
                 if dev.type == "cuda" and torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
-            ro_map, _ = shared_store.get_or_create(blob_tag, t_specs, _populate)
+            ro_map, _ = shared_store.get_or_create_striped(
+                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num,
+            )
             for tname, pid, _p, _sd in shared_ex_items:
                 spec_w_by_pid[pid][sp] = ro_map[tname]
 
@@ -1177,14 +1183,19 @@ def run_fisher_sensitivity(
         dev = torch.device("cuda", torch.cuda.current_device())
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
+    from fitq.budget.sens_fast import choose_fisher_bwd_bs
+
     max_layer_bf16_b = max(
         (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
         default=0,
     )
     huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
-    # Shard in whole micro-batch blocks so 1-GPU and multi-GPU runs execute identical sibling batches.
-    shard_bs = 2 if huge_layer_vram else (4 if (dev.type == "cuda" and S >= 1024) else 2)
-    my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, shard_bs)
+    # Shard in whole hardware-sized micro-batch blocks so 1-GPU and multi-GPU runs execute identical sibling batches.
+    hw_bwd_bs = choose_fisher_bwd_bs(
+        dev=dev, S=S, huge_layer_vram=huge_layer_vram,
+        max_layer_bytes=max_layer_bf16_b, sh_num=sh_num,
+    )
+    my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, hw_bwd_bs)
     ids = ids_all[my_pos].contiguous()
     row_domains = [domains_all[i] for i in my_pos]
     row_session_ids = [row_session_ids_all[i] for i in my_pos]
@@ -1288,10 +1299,14 @@ def run_fisher_sensitivity(
             saved_w = int(arch.history_out(probe_h).shape[-1]) if compact_history else carry_w
             del probe_h
             elem_b = 2 if dtype == torch.bfloat16 else 4
+            hw_bwd_bs = choose_fisher_bwd_bs(
+                dev=dev, S=S, huge_layer_vram=huge_layer_vram, carry_w=carry_w,
+                max_layer_bytes=max_layer_bf16_b, sh_num=sh_num,
+            )
             chunk_rows, bwd_bs = _choose_fisher_chunk_and_batch(
                 B=B, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
                 compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
-                dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram,
+                dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram, target_bwd_bs=hw_bwd_bs,
             )
             spill_parent = out_path if out_path.is_dir() else out_path.parent
             spill_parent.mkdir(parents=True, exist_ok=True)
@@ -1303,6 +1318,9 @@ def run_fisher_sensitivity(
             )
             if use_act_spill:
                 chunk_rows = spill_chunk_rows
+                bwd_bs = max(1, min(chunk_rows, hw_bwd_bs))
+                if chunk_rows > bwd_bs:
+                    chunk_rows = max(bwd_bs, (chunk_rows // bwd_bs) * bwd_bs)
                 from fitq.convert.runtime.ux import _is_pid_live_owner
 
                 for stale_sp in out_path.glob(".act_spill_*"):
@@ -1450,6 +1468,8 @@ def run_fisher_sensitivity(
                             standin_cache_cpu=standin_cache_cpu,
                             remaining_visits_after=remaining_bwd_visits[l_i],
                             max_cache_bytes=max_standin_cache_bytes,
+                            sh_idx=sh_idx,
+                            sh_num=sh_num,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
                         ex_mod = arch.experts(lmod) if (is_moe and hasattr(arch, "experts")) else None
@@ -1498,179 +1518,185 @@ def run_fisher_sensitivity(
                         ex_score_bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
                         buf_to_cpu = bool(has_fused_ex and ex_mod is not None and ex_mod.gate_up_proj.device.type == "cpu")
 
-                        for i in range(0, Bc, bwd_bs):
-                            j = min(Bc, i + bwd_bs)
-                            bs_cur = j - i
-                            Si = max(row_lens[c0 + i : c0 + j])
-                            xb = x_app_all[i:j, :Si].detach().requires_grad_(True)
-                            vm_mb = c_vm_f[i:j, :Si]
+                        from fitq.budget.sens_fast import stage_clean_experts_on_gpu
 
-                            cur_p_box = [0]
-                            handles: list[Any] = []
-                            ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
-                            g_ex_mb: list[torch.Tensor] = []
+                        ex_chk = int(offload_expert_chunk or 48)
+                        with (
+                            stage_clean_experts_on_gpu(ex_mod, dev, bwd_bs=bwd_bs, chunk_size=ex_chk)
+                            if (has_fused_ex and ex_mod is not None) else contextlib.nullcontext(False)
+                        ):
+                            for i in range(0, Bc, bwd_bs):
+                                j = min(Bc, i + bwd_bs)
+                                bs_cur = j - i
+                                Si = max(row_lens[c0 + i : c0 + j])
+                                xb = x_app_all[i:j, :Si].detach().requires_grad_(True)
+                                vm_mb = c_vm_f[i:j, :Si]
 
-                            for _mid, (mod_l, entries_l) in dense_mod_map.items():
-                                def _make_dense_hook(loc_e: list[tuple[str, int]]):
-                                    def _fh(_m, inp, out):
-                                        x_in = inp[0].detach()
-                                        dy_by_sp: list[tuple[str, str, torch.Tensor]] = []
-                                        with torch.no_grad():
-                                            for uid_k, pid_k in loc_e:
-                                                for sp in specs:
-                                                    dW = spec_w_by_pid[pid_k][sp].to(device=x_in.device, dtype=x_in.dtype)
-                                                    dy = _apply_linear_delta(_m, x_in, dW).float()
-                                                    if dy.ndim == 3 and dy.shape[0] == bs_cur and dy.shape[1] == Si:
-                                                        dy = dy * vm_mb.unsqueeze(-1)
-                                                    dy_by_sp.append((sp, uid_k, dy))
+                                cur_p_box = [0]
+                                handles: list[Any] = []
+                                ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+                                g_ex_mb: list[torch.Tensor] = []
+
+                                for _mid, (mod_l, entries_l) in dense_mod_map.items():
+                                    def _make_dense_hook(loc_e: list[tuple[str, int]]):
+                                        def _fh(_m, inp, out):
+                                            x_in = inp[0].detach()
+                                            dy_by_sp: list[tuple[str, str, torch.Tensor]] = []
+                                            with torch.no_grad():
+                                                for uid_k, pid_k in loc_e:
+                                                    for sp in specs:
+                                                        dW = spec_w_by_pid[pid_k][sp].to(device=x_in.device, dtype=x_in.dtype)
+                                                        dy = _apply_linear_delta(_m, x_in, dW).float()
+                                                        if dy.ndim == 3 and dy.shape[0] == bs_cur and dy.shape[1] == Si:
+                                                            dy = dy * vm_mb.unsqueeze(-1)
+                                                        dy_by_sp.append((sp, uid_k, dy))
+                                            if out.requires_grad:
+                                                def _bh(grad: torch.Tensor) -> None:
+                                                    p_i = cur_p_box[0]
+                                                    gf = grad.detach().float()
+                                                    for sp, uid_k, dy in dy_by_sp:
+                                                        dots = (gf * dy).sum(dim=-1, dtype=torch.float64)
+                                                        a_unit_by_spec[sp][uid_k][p_i, c0 + i : c0 + j] += (
+                                                            dots.reshape(bs_cur, -1).sum(dim=1).cpu().numpy()
+                                                        )
+                                                out.register_hook(_bh)
+                                        return _fh
+                                    handles.append(mod_l.register_forward_hook(_make_dense_hook(entries_l)))
+
+                                if has_fused_ex and ex_mod is not None:
+                                    def _ex_fh(_m, args, kwargs, out):
+                                        xh, ti, tw = extract_experts_inputs(args, kwargs)
+                                        if xh is not None and ti is not None and tw is not None:
+                                            ex_cap.append((xh.detach(), ti.detach(), tw.detach()))
                                         if out.requires_grad:
-                                            def _bh(grad: torch.Tensor) -> None:
-                                                p_i = cur_p_box[0]
-                                                gf = grad.detach().float()
-                                                for sp, uid_k, dy in dy_by_sp:
-                                                    dots = (gf * dy).sum(dim=-1, dtype=torch.float64)
-                                                    a_unit_by_spec[sp][uid_k][p_i, c0 + i : c0 + j] += (
-                                                        dots.reshape(bs_cur, -1).sum(dim=1).cpu().numpy()
-                                                    )
-                                            out.register_hook(_bh)
-                                    return _fh
-                                handles.append(mod_l.register_forward_hook(_make_dense_hook(entries_l)))
+                                            out.register_hook(lambda g: g_ex_mb.append(g.detach()))
+                                    handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
 
-                            if has_fused_ex and ex_mod is not None:
-                                def _ex_fh(_m, args, kwargs, out):
-                                    xh, ti, tw = extract_experts_inputs(args, kwargs)
-                                    if xh is not None and ti is not None and tw is not None:
-                                        ex_cap.append((xh.detach(), ti.detach(), tw.detach()))
-                                    if out.requires_grad:
-                                        out.register_hook(lambda g: g_ex_mb.append(g.detach()))
-                                handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
-
-                            if rtap is not None:
-                                rtap.reset_chunk()
-                            prev_det = torch.are_deterministic_algorithms_enabled()
-                            prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
-                            try:
-                                # Force deterministic FlashAttention backward (eliminates dQ atomicAdd drift).
-                                if dev.type == "cuda":
-                                    torch.use_deterministic_algorithms(True, warn_only=False)
-                                with torch.enable_grad():
-                                    yb = run_app(arch, lmod, l_i, xb, c_ids[i:j, :Si], app_idx, is_looped)
-                                ex_out_dim = int(ex_mod.down_proj.shape[1]) if (has_fused_ex and ex_mod is not None) else int(arch.D)
-                                g_ex_all = (
-                                    torch.zeros((n_probes, bs_cur, Si, ex_out_dim), dtype=dtype, device=dev)
-                                    if (has_fused_ex and ex_cap) else None
-                                )
-                                for p_idx in range(n_probes):
-                                    cur_p_box[0] = p_idx
-                                    g_ex_mb.clear()
-                                    (dx,) = torch.autograd.grad(
-                                        yb, (xb,), grad_outputs=G_cur[p_idx, i:j, :Si],
-                                        retain_graph=(p_idx < n_probes - 1),
+                                if rtap is not None:
+                                    rtap.reset_chunk()
+                                prev_det = torch.are_deterministic_algorithms_enabled()
+                                prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
+                                try:
+                                    # Force deterministic FlashAttention backward (eliminates dQ atomicAdd drift).
+                                    if dev.type == "cuda":
+                                        torch.use_deterministic_algorithms(True, warn_only=False)
+                                    with torch.enable_grad():
+                                        yb = run_app(arch, lmod, l_i, xb, c_ids[i:j, :Si], app_idx, is_looped)
+                                    ex_out_dim = int(ex_mod.down_proj.shape[1]) if (has_fused_ex and ex_mod is not None) else int(arch.D)
+                                    g_ex_all = (
+                                        torch.zeros((n_probes, bs_cur, Si, ex_out_dim), dtype=dtype, device=dev)
+                                        if (has_fused_ex and ex_cap) else None
                                     )
-                                    G_cur[p_idx, i:j, :Si].copy_(dx)
-                                    if Si < Sc:
-                                        G_cur[p_idx, i:j, Si:].zero_()
-                                    if g_ex_all is not None and g_ex_mb:
-                                        g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
-                                    del dx
-                            finally:
-                                if dev.type == "cuda":
-                                    torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
-                                for h in handles:
-                                    h.remove()
-                            if rtap is not None:
-                                rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
+                                    for p_idx in range(n_probes):
+                                        cur_p_box[0] = p_idx
+                                        g_ex_mb.clear()
+                                        (dx,) = torch.autograd.grad(
+                                            yb, (xb,), grad_outputs=G_cur[p_idx, i:j, :Si],
+                                            retain_graph=(p_idx < n_probes - 1),
+                                        )
+                                        G_cur[p_idx, i:j, :Si].copy_(dx)
+                                        if Si < Sc:
+                                            G_cur[p_idx, i:j, Si:].zero_()
+                                        if g_ex_all is not None and g_ex_mb:
+                                            g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
+                                        del dx
+                                finally:
+                                    if dev.type == "cuda":
+                                        torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
+                                    for h in handles:
+                                        h.remove()
+                                if rtap is not None:
+                                    rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
 
-                            if not torch.isfinite(G_cur[:, i:j, :Si]).all():
-                                raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
+                                if not torch.isfinite(G_cur[:, i:j, :Si]).all():
+                                    raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
 
-                            # Buffer fused 3D MoE expert inputs/grads across micro-batches so _score_fused_experts_chunked
-                            # sweeps CPU-offloaded experts ONCE per layer instead of Bc/bwd_bs times (8x less PCIe H2D!).
-                            if has_fused_ex and ex_mod is not None and ex_cap and g_ex_all is not None:
+                                # Buffer fused 3D MoE expert inputs/grads across micro-batches so _score_fused_experts_chunked
+                                # sweeps CPU-offloaded experts ONCE per layer instead of Bc/bwd_bs times (8x less PCIe H2D!).
+                                if has_fused_ex and ex_mod is not None and ex_cap and g_ex_all is not None:
+                                    with torch.no_grad():
+                                        xh, ti, tw = ex_cap[0]
+                                        T_mb = int(ti.reshape(-1, ti.shape[-1]).shape[0])
+                                        r_tok = (torch.arange(bs_cur, device=dev) + i).unsqueeze(1).expand(bs_cur, Si).reshape(-1)
+                                        vm_tok = c_vm_dev[i:j, :Si].reshape(-1)
+                                        dst_b = torch.device("cpu") if buf_to_cpu else dev
+                                        ex_score_bufs.append((
+                                            xh.reshape(-1, xh.shape[-1]).to(dst_b),
+                                            ti.reshape(-1, ti.shape[-1]).to(dst_b),
+                                            tw.reshape(-1, tw.shape[-1]).to(dst_b),
+                                            g_ex_all.reshape(n_probes, T_mb, -1).to(dst_b),
+                                            r_tok.to(dst_b),
+                                            vm_tok.to(dst_b),
+                                        ))
+                                        del g_ex_all, r_tok, vm_tok
+                                del xb, yb
+                                # Backward holds 2 blobs/layer (clean + stand-in); require >= 4x + 1x fs_total so
+                                # lagging peers + prepop never collide with /dev/shm usrquotas.
+                                if shx_prepop is not None and app_idx > 0 and (i + bwd_bs) >= max(1, Bc // 2):
+                                    prev_shx_l = sched[app_idx - 1][0]
+                                    if prev_shx_l != l_i:
+                                        shx_prepop.submit(prev_shx_l, min_fs_total_slots=4)
+
+                            if has_fused_ex and ex_mod is not None and ex_score_bufs:
+                                from fitq.budget.sens_fast import pack_buffered_expert_captures
+
                                 with torch.no_grad():
-                                    xh, ti, tw = ex_cap[0]
-                                    T_mb = int(ti.reshape(-1, ti.shape[-1]).shape[0])
-                                    r_tok = (torch.arange(bs_cur, device=dev) + i).unsqueeze(1).expand(bs_cur, Si).reshape(-1)
-                                    vm_tok = c_vm_dev[i:j, :Si].reshape(-1)
-                                    dst_b = torch.device("cpu") if buf_to_cpu else dev
-                                    ex_score_bufs.append((
-                                        xh.reshape(-1, xh.shape[-1]).to(dst_b),
-                                        ti.reshape(-1, ti.shape[-1]).to(dst_b),
-                                        tw.reshape(-1, tw.shape[-1]).to(dst_b),
-                                        g_ex_all.reshape(n_probes, T_mb, -1).to(dst_b),
-                                        r_tok.to(dst_b),
-                                        vm_tok.to(dst_b),
-                                    ))
-                                    del g_ex_all, r_tok, vm_tok
-                            del xb, yb
-                            # Backward holds 2 blobs/layer (clean + stand-in); require >= 4x + 1x fs_total so
-                            # lagging peers + prepop never collide with /dev/shm usrquotas.
-                            if shx_prepop is not None and app_idx > 0 and (i + bwd_bs) >= max(1, Bc // 2):
-                                prev_shx_l = sched[app_idx - 1][0]
-                                if prev_shx_l != l_i:
-                                    shx_prepop.submit(prev_shx_l, min_fs_total_slots=4)
-
-                        if has_fused_ex and ex_mod is not None and ex_score_bufs:
-                            from fitq.budget.sens_fast import pack_buffered_expert_captures
-
-                            with torch.no_grad():
-                                (
-                                    x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted,
-                                    dom_sorted, vm_sorted, counts, offs, g_flat,
-                                ) = pack_buffered_expert_captures(ex_score_bufs, dom_of_row, n_experts, dev)
-                                ex_score_bufs.clear()
-                                v_pos = torch.nonzero(vm_sorted, as_tuple=False).squeeze(-1)
-                                if int(v_pos.numel()) > 0:
-                                    dh_key = dom_sorted.index_select(0, v_pos) * n_experts + exp_sorted.index_select(0, v_pos)
-                                    dh_cnt = torch.bincount(dh_key, minlength=len(domains) * n_experts).view(len(domains), n_experts).cpu().numpy()
-                                    for di, dom in enumerate(domains):
-                                        if ls not in exp_hits_dom_acc[dom]:
-                                            exp_hits_dom_acc[dom][ls] = np.zeros(n_experts, dtype=np.int64)
-                                        exp_hits_dom_acc[dom][ls] += dh_cnt[di]
-                                W_gu_clean = ex_mod.gate_up_proj.data
-                                W_dn_clean = ex_mod.down_proj.data
-                                gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
-                                dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
-                                ex_chk = int(offload_expert_chunk or 48)
-                                _score_fused_experts_chunked(
-                                    ex_mod=ex_mod,
-                                    x_sorted=x_sorted,
-                                    wts_sorted=wts_sorted,
-                                    tok_sorted=tok_sorted,
-                                    exp_sorted=exp_sorted,
-                                    row_sorted=row_sorted,
-                                    dom_sorted=dom_sorted,
-                                    vm_sorted=vm_sorted,
-                                    counts=counts,
-                                    offs=offs,
-                                    g_flat=g_flat,
-                                    W_gu_clean=W_gu_clean,
-                                    W_dn_clean=W_dn_clean,
-                                    specs=specs,
-                                    ref_spec=ref_spec,
-                                    gu_uid=gu_uid,
-                                    dn_uid=dn_uid,
-                                    gu_wq_by_sp=gu_wq,
-                                    dn_wq_by_sp=dn_wq,
-                                    n_experts=n_experts,
-                                    n_probes=n_probes,
-                                    bs_cur=Bc,
-                                    domains=domains,
-                                    ls=ls,
-                                    B=B,
-                                    c_slice=slice(c0, c1),
-                                    eff_exp_accum=eff_exp_accum,
-                                    a_unit_by_spec=a_unit_by_spec,
-                                    exp_signed_coh=exp_signed_coh,
-                                    exp_incoh_dom_acc=exp_incoh_dom_acc,
-                                    cnt_acc=cnt_acc,
-                                    e_dn_acc=e_dn_acc,
-                                    e_gu_acc=e_gu_acc,
-                                    w_dn_col_e=w_dn_col_e,
-                                    chunk_size=ex_chk,
-                                )
-                                del x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted
-                                del counts, offs, g_flat, W_gu_clean, W_dn_clean, gu_wq, dn_wq
+                                    (
+                                        x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted,
+                                        dom_sorted, vm_sorted, counts, offs, g_flat,
+                                    ) = pack_buffered_expert_captures(ex_score_bufs, dom_of_row, n_experts, dev)
+                                    ex_score_bufs.clear()
+                                    v_pos = torch.nonzero(vm_sorted, as_tuple=False).squeeze(-1)
+                                    if int(v_pos.numel()) > 0:
+                                        dh_key = dom_sorted.index_select(0, v_pos) * n_experts + exp_sorted.index_select(0, v_pos)
+                                        dh_cnt = torch.bincount(dh_key, minlength=len(domains) * n_experts).view(len(domains), n_experts).cpu().numpy()
+                                        for di, dom in enumerate(domains):
+                                            if ls not in exp_hits_dom_acc[dom]:
+                                                exp_hits_dom_acc[dom][ls] = np.zeros(n_experts, dtype=np.int64)
+                                            exp_hits_dom_acc[dom][ls] += dh_cnt[di]
+                                    W_gu_clean = ex_mod.gate_up_proj.data
+                                    W_dn_clean = ex_mod.down_proj.data
+                                    gu_wq = spec_w_by_pid[expert_units[gu_uid][1]] if gu_uid is not None else None
+                                    dn_wq = spec_w_by_pid[expert_units[dn_uid][1]] if dn_uid is not None else None
+                                    _score_fused_experts_chunked(
+                                        ex_mod=ex_mod,
+                                        x_sorted=x_sorted,
+                                        wts_sorted=wts_sorted,
+                                        tok_sorted=tok_sorted,
+                                        exp_sorted=exp_sorted,
+                                        row_sorted=row_sorted,
+                                        dom_sorted=dom_sorted,
+                                        vm_sorted=vm_sorted,
+                                        counts=counts,
+                                        offs=offs,
+                                        g_flat=g_flat,
+                                        W_gu_clean=W_gu_clean,
+                                        W_dn_clean=W_dn_clean,
+                                        specs=specs,
+                                        ref_spec=ref_spec,
+                                        gu_uid=gu_uid,
+                                        dn_uid=dn_uid,
+                                        gu_wq_by_sp=gu_wq,
+                                        dn_wq_by_sp=dn_wq,
+                                        n_experts=n_experts,
+                                        n_probes=n_probes,
+                                        bs_cur=Bc,
+                                        domains=domains,
+                                        ls=ls,
+                                        B=B,
+                                        c_slice=slice(c0, c1),
+                                        eff_exp_accum=eff_exp_accum,
+                                        a_unit_by_spec=a_unit_by_spec,
+                                        exp_signed_coh=exp_signed_coh,
+                                        exp_incoh_dom_acc=exp_incoh_dom_acc,
+                                        cnt_acc=cnt_acc,
+                                        e_dn_acc=e_dn_acc,
+                                        e_gu_acc=e_gu_acc,
+                                        w_dn_col_e=w_dn_col_e,
+                                        chunk_size=ex_chk,
+                                    )
+                                    del x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted
+                                    del counts, offs, g_flat, W_gu_clean, W_dn_clean, gu_wq, dn_wq
 
                         if has_fused_ex and cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None:
                             cnt_c = cnt_acc.cpu().tolist()
