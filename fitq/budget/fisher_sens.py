@@ -1079,8 +1079,10 @@ def run_fisher_sensitivity(
     dom_to_idx = {d: i for i, d in enumerate(domains)}
     kl_summary = summarize_kl_mask(km_all, domains_all, S, source=str(km_src))
     dw_mode = str(domain_weighting).strip().lower()
-    if dw_mode not in ("session", "auto", "off"):
-        raise FisherSensitivityError(f"--domain-weighting must be one of ('session', 'auto', 'off'), got {domain_weighting!r}")
+    if dw_mode != "session":
+        raise FisherSensitivityError(
+            f"label-based domain_weighting={domain_weighting!r} has been removed; Fisher sensitivity is always label-free ('session')"
+        )
     manifest_domain_weights: dict[str, float] | None = None
     manifest_distinct_sessions: int | None = None
     row_session_ids_all: list[str] = [f"row_{i}" for i in range(B_all)]
@@ -1903,7 +1905,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
-    p.add_argument("--domain-weighting", default="session", choices=["session", "auto", "off"])
     return p
 
 
@@ -1934,7 +1935,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             eb_k0=a.eb_k0, seed=a.seed,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
-            single_node=a.single_node, domain_weighting=a.domain_weighting,
+            single_node=a.single_node, domain_weighting="session",
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1962,8 +1963,6 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--max-host-ram", str(max_host_ram_b)]
     if a.single_node:
         base_av.append("--single-node")
-    if a.domain_weighting != "session":
-        base_av += ["--domain-weighting", str(a.domain_weighting)]
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -2010,7 +2009,7 @@ def main(argv: list[str] | None = None) -> int:
             eb_k0=a.eb_k0, seed=a.seed, shard=a.shard,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
-            single_node=a.single_node, domain_weighting=a.domain_weighting,
+            single_node=a.single_node, domain_weighting="session",
         )
         doc = res["document"]
         print(
