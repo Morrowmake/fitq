@@ -587,11 +587,12 @@ class SharedExpertStore:
         *,
         sh_idx: int,
         sh_num: int,
+        ranges=None,
     ) -> tuple[dict[str, torch.Tensor], bool]:
         """N-GPU parallel cooperative blob builder: each rank populates its disjoint slice in place (0 extra RAM).
 
         For ``sh_num <= 1`` or non-POSIX platforms, delegates directly to ``get_or_create`` with zero overhead.
-        Crash-safe: POSIX byte-range locks auto-release on peer death so surviving ranks recover any unfinished slice.
+        Crash-safe: POSIX file locks auto-release on peer death so surviving ranks recover any unfinished slice.
         """
         if not specs:
             raise ValueError("SharedExpertStore.get_or_create_striped requires at least one tensor spec")
@@ -599,101 +600,122 @@ class SharedExpertStore:
             return self.get_or_create(layer, specs, lambda dst: populate_slice_fn(dst, 0, 1))
         import fcntl
 
+        from fitq.convert.runtime.atomic import atomic_write_json
+
         tag = normalize_layer_tag(layer)
-        exp_map = {s.name: (tuple(s.shape), s.dtype) for s in specs}
+        expected = {s.name: (tuple(s.shape), s.dtype) for s in specs}
         bp = self.blob_path(tag)
         if bp.is_file():
-            return self.open_readonly(tag, expected_specs=exp_map), False
-
+            return self.open_readonly(tag, expected_specs=expected), False
         self.root.mkdir(parents=True, exist_ok=True)
-        lp = self.lock_path(tag)
-        stage_p = self.root / f"{tag}.striped.tmp"
-        s_dir = self.root / f"{tag}.stripes"
-        prefix, hdr_bytes, entries, total_bytes = self._build_blob_layout(tag, specs)
+        stage = self.root / f"{tag}.striped.tmp"
+        directory = self.root / f"{tag}.stripes"
+        plan = directory / "plan.json"
+        prefix, header, entries, total = self._build_blob_layout(tag, specs)
+        if ranges is not None:
+            for spec in specs:
+                spans = ranges[spec.name]
+                cursor = 0
+                for lo, hi in spans:
+                    if lo != cursor or hi < lo:
+                        raise ValueError("invalid expert stripe ranges")
+                    cursor = hi
+                if cursor != spec.shape[0] or len(spans) != sh_num:
+                    raise ValueError("incomplete expert stripe coverage")
+        key = hashlib.sha256(prefix + header + json.dumps([sh_num, ranges], sort_keys=True).encode()).hexdigest()
 
-        with self._tlock:
-            lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+        # Only live cooperators share a generation. After the last writer dies,
+        # rebuild even a same-length file with apparently complete receipts.
+        with self.lock_path(tag).open("a+b") as lock, (self.root / f"{tag}.stripe.lock").open("a+b") as lease:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            if bp.is_file():
+                return self.open_readonly(tag, expected_specs=expected), False
             try:
-                _flock_ex(lfd)
+                fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                fcntl.flock(lease, fcntl.LOCK_SH)
+                identity = json.loads(plan.read_bytes())
+            else:
+                self._evict_old_blobs(tag)
+                if directory.exists():
+                    shutil.rmtree(directory)
+                directory.mkdir()
+                stage.unlink(missing_ok=True)
+                self._init_blob_file(stage, prefix, header, total)
+                identity = dict(key=key, nonce=os.urandom(16).hex(), inode=stage.stat().st_ino)
+                atomic_write_json(plan, identity)
+                fcntl.flock(lease, fcntl.LOCK_SH)
+            with stage.open("r+b") as backing:
+                stat = os.fstat(backing.fileno())
+                if (identity["key"] != key or identity["inode"] != stat.st_ino or stat.st_size != total
+                        or backing.read(len(prefix) + len(header)) != prefix + header):
+                    raise SharedExpertCorruptError("incompatible active expert stripe generation")
+                dst, maps = self._map_blob_rw(stage, entries)
+                fcntl.flock(lock, fcntl.LOCK_UN)
                 try:
-                    if bp.is_file():
-                        return self.open_readonly(tag, expected_specs=exp_map), False
-                    if not stage_p.is_file() or stage_p.stat().st_size != total_bytes:
-                        self._evict_old_blobs(tag)
-                        shutil.rmtree(s_dir, ignore_errors=True)
-                        self._init_blob_file(stage_p, prefix, hdr_bytes, total_bytes)
-                        s_dir.mkdir(parents=True, exist_ok=True)
-                    else:
-                        s_dir.mkdir(parents=True, exist_ok=True)
-                finally:
-                    _flock_un(lfd)
-            finally:
-                os.close(lfd)
+                    def checksum(k):
+                        value = 0
+                        if ranges is not None:
+                            for name in sorted(dst):
+                                lo, hi = ranges[name][k]
+                                if hi > lo:
+                                    raw = dst[name][lo:hi].view(torch.uint8).numpy()
+                                    value = zlib.crc32(memoryview(raw).cast("B"), value)
+                        return value
 
-        order = [((int(sh_idx) + off) % int(sh_num)) for off in range(int(sh_num))]
-        dst_map: dict[str, torch.Tensor] = {}
-        mms: list[np.memmap] = []
-        created = False
-        try:
-            try:
-                dst_map, mms = self._map_blob_rw(stage_p, entries)
-            except FileNotFoundError:
-                if bp.is_file():
-                    return self.open_readonly(tag, expected_specs=exp_map), False
-                raise
-            slock_p = self.root / f"{tag}.stripe.lock"
-            with slock_p.open("a+b") as slf:
-                todo = list(order)
-                for blocking in (False, True):
-                    busy: list[int] = []
-                    for k in todo:
-                        done_p = s_dir / f"s{k:04d}.done"
-                        if bp.is_file() or done_p.is_file():
-                            continue
-                        try:
-                            fcntl.lockf(slf, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB), 1, k)
-                        except BlockingIOError:
-                            if blocking:
+                    todo = [(sh_idx + i) % sh_num for i in range(sh_num)]
+                    for blocking in (False, True):
+                        busy = []
+                        for k in todo:
+                            done = directory / f"s{k:04d}.done"
+                            if bp.is_file() or done.is_file():
+                                continue
+                            try:
+                                claim = (directory / f"s{k:04d}.lock").open("a+b")
+                            except FileNotFoundError:
+                                if bp.is_file():
+                                    break
                                 raise
-                            busy.append(k)
-                            continue
-                        try:
-                            if not bp.is_file() and not done_p.is_file():
-                                populate_slice_fn(dst_map, k, int(sh_num))
-                                tmp_d = s_dir / f"s{k:04d}.{os.getpid()}.{threading.get_ident()}.tmp"
+                            with claim:
                                 try:
-                                    tmp_d.write_bytes(b"ok")
-                                    os.replace(tmp_d, done_p)
-                                except FileNotFoundError:
-                                    if bp.is_file():
-                                        break
-                                    raise
-                        finally:
-                            fcntl.lockf(slf, fcntl.LOCK_UN, 1, k)
-                    if not busy:
-                        break
-                    todo = busy
-            self._close_mmaps(dst_map, mms, flush=True)
-        except BaseException:
-            self._close_mmaps(dst_map, mms, flush=False)
-            raise
+                                    fcntl.flock(claim, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+                                except BlockingIOError:
+                                    if blocking:
+                                        raise
+                                    busy.append(k)
+                                    continue
+                                if done.is_file() or bp.is_file():
+                                    continue
+                                populate_slice_fn(dst, k, sh_num)
+                                digest = checksum(k)
+                                if not self.is_shm:
+                                    os.fsync(backing.fileno())
+                                atomic_write_json(done, [identity, k, digest])
+                        todo = busy
 
-        with self._tlock:
-            lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
-            try:
-                _flock_ex(lfd)
-                try:
-                    if not bp.is_file():
-                        os.replace(stage_p, bp)
-                        shutil.rmtree(s_dir, ignore_errors=True)
-                        (self.root / f"{tag}.stripe.lock").unlink(missing_ok=True)
-                        created = True
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    created = not bp.is_file()
+                    if created:
+                        if (stage.stat().st_ino != stat.st_ino or stage.stat().st_size != total
+                                or json.loads(plan.read_bytes()) != identity):
+                            raise SharedExpertCorruptError("expert stripe backing changed")
+                        for k in range(sh_num):
+                            marker = directory / f"s{k:04d}.done"
+                            if json.loads(marker.read_bytes()) != [identity, k, checksum(k)]:
+                                raise SharedExpertCorruptError("invalid expert stripe receipt")
+                        os.fsync(backing.fileno())
+                        os.replace(stage, bp)
+                        if not self.is_shm:
+                            fd = os.open(self.root, os.O_RDONLY)
+                            try:
+                                os.fsync(fd)
+                            finally:
+                                os.close(fd)
                         self.created_count += 1
+                        shutil.rmtree(directory)
                 finally:
-                    _flock_un(lfd)
-            finally:
-                os.close(lfd)
-        return self.open_readonly(tag, expected_specs=exp_map), created
+                    self._close_mmaps(dst, maps)
+            return self.open_readonly(tag, expected_specs=expected), created
 
     def _create_locked(
         self,

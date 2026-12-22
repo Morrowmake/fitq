@@ -771,7 +771,10 @@ def _build_layer_standin_deltas(
 
     if shared_ex_items and shared_store is not None:
         from fitq.convert.shared_experts import SharedTensorSpec
+        from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
 
+        ranges = {name: [striped_expert_range(len(p), i, sh_num, standin_expert_batch(p))
+                         for i in range(sh_num)] for name, _, p, _ in shared_ex_items}
         t_specs = [
             SharedTensorSpec(name=tname, shape=tuple(p.data.shape), dtype=p.data.dtype)
             for tname, _pid, p, _sd in shared_ex_items
@@ -781,8 +784,6 @@ def _build_layer_standin_deltas(
             blob_tag = f"L{int(layer_idx):03d}_std_{sp}"
 
             def _populate_slice(dst: dict[str, torch.Tensor], s_i: int, s_n: int, _pair=sp_pair) -> None:
-                from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
-
                 for tname, _pid, p, p_seed in shared_ex_items:
                     W = p.data
                     ex_b = standin_expert_batch(W)
@@ -797,7 +798,7 @@ def _build_layer_standin_deltas(
                     torch.cuda.empty_cache()
 
             ro_map, _ = shared_store.get_or_create_striped(
-                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num,
+                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num, ranges=ranges,
             )
             for tname, pid, _p, _sd in shared_ex_items:
                 spec_w_by_pid[pid][sp] = ro_map[tname]
