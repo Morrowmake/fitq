@@ -211,7 +211,7 @@ def _positive_int_arg(raw: str) -> int:
 
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--model", required=True)
     p.add_argument("--model-settings", default=None, metavar="FILE",
                    help="the model's settings file (fitq/format/models/*.json; default: the one whose match.model_type "
@@ -228,7 +228,7 @@ def parser():
     p.add_argument("--keep-work", action="store_true",
                    help="retain the <out>.work directory after final checkpoint write and verification succeed "
                         "(default: remove <out>.work after verification; never deleted on partial/budget exit 3 or error)")
-    p.add_argument("--low-disk", action="store_true",
+    p.add_argument("--low-disk-resumeoff", dest="low_disk", action="store_true",
                    help="delete each work/layers/*.pt checkpoint immediately after copying its bytes into the output "
                         "(disables crash-resume during final assembly; cannot be combined with --keep-work)")
     p.add_argument("--defer-work-cleanup", action="store_true", help=argparse.SUPPRESS)

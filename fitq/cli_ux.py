@@ -291,7 +291,7 @@ def format_convert_preflight_card(
         if disk_b / 1e9 < rec_gb:
             lines.append(
                 f"  WARNING   : {disk_b / 1e9:.1f} GB free < ~{rec_gb:.1f} GB recommended "
-                "(pass --low-disk or move --work)"
+                "(pass --low-disk-resumeoff or move --work)"
             )
     lines.append(sep)
     return "\n".join(lines)

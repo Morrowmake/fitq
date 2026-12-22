@@ -2,18 +2,15 @@
 # Copyright 2026 Morrowmake
 """Self-contained Triton + cuBLAS exact IEEE FP32 kernels for causal 1D
 depthwise convolution and chunked gated delta rule (forward + backward).
-
-Eliminates the slow PyTorch fallback in linear-attention / hybrid models
-without requiring external ``fla`` or ``causal_conv1d`` packages, while
-matching the reference PyTorch implementation to exact IEEE FP32 precision.
 """
 from __future__ import annotations
 
-import os
 from typing import Any
 
 import torch
 import torch.nn.functional as F
+
+from .ux import fast_gdn_requested
 
 try:
     import triton
@@ -58,9 +55,7 @@ class _ScopedMatmulIEEE:
 
 
 def fast_gdn_enabled() -> bool:
-    if not _HAS_TRITON:
-        return False
-    return os.environ.get("FITQ_FAST_GDN", "1").strip().lower() not in ("0", "false", "off", "no")
+    return _HAS_TRITON and fast_gdn_requested()
 
 
 # ==============================================================================
@@ -302,6 +297,26 @@ class _CausalConv1dFn(torch.autograd.Function):
         return grad_x, grad_w, grad_b, None
 
 
+def _torch_causal_conv1d_fallback(hidden_states, weight, bias=None, activation=None, **kwargs):
+    """Depthwise causal convolution for unsupported devices and widths."""
+    act = None if activation is None else str(activation).lower()
+    _, hidden_size, seq_len = hidden_states.shape
+    padding = weight.shape[-1] - 1
+    out = F.conv1d(
+        hidden_states.to(weight.dtype),
+        weight=weight.unsqueeze(1),
+        bias=bias,
+        padding=padding,
+        groups=hidden_size,
+    )[:, :, :seq_len]
+    if act in ("silu", "swish"):
+        out = F.silu(out)
+    elif act is not None:
+        from transformers.activations import ACT2FN
+        out = ACT2FN[act](out)
+    return out.to(hidden_states.dtype)
+
+
 def fast_causal_conv1d_fn(
     hidden_states: torch.Tensor,
     weight: torch.Tensor,
@@ -321,18 +336,7 @@ def fast_causal_conv1d_fn(
         or kwargs.get("cu_seqlens") is not None
         or kwargs.get("seq_idx") is not None
     ):
-        _, hidden_size, seq_len = hidden_states.shape
-        padding = weight.shape[-1] - 1
-        out = F.conv1d(
-            hidden_states.to(weight.dtype),
-            weight=weight.unsqueeze(1),
-            bias=bias,
-            padding=padding,
-            groups=hidden_size,
-        )[:, :, :seq_len]
-        if act in ("silu", "swish"):
-            out = F.silu(out)
-        return out.to(hidden_states.dtype)
+        return _torch_causal_conv1d_fallback(hidden_states, weight, bias, activation, **kwargs)
     return _CausalConv1dFn.apply(hidden_states, weight, bias, act in ("silu", "swish"))
 
 
@@ -790,33 +794,35 @@ def make_fast_causal_conv1d(fallback_fn):
 def install_fast_gdn(modeling_module: Any) -> dict[str, bool]:
     """Patch ``causal_conv1d_fn``, ``torch_chunk_gated_delta_rule``, and ``chunk_gated_delta_rule`` in-place.
 
-    Safe to call repeatedly (idempotent). Redirects ``chunk_gated_delta_rule`` (when bound to an external
-    BF16 kernel) through the exact-FP32 Triton wrapper using ``torch_chunk_gated_delta_rule`` as CPU fallback.
-    No-op when Triton is unavailable or ``FITQ_FAST_GDN=0``.
+    Use the reference PyTorch functions even when Transformers imported other kernels.
     """
     applied = {
         "causal_conv1d_fn": False,
         "torch_chunk_gated_delta_rule": False,
         "chunk_gated_delta_rule": False,
     }
-    if not fast_gdn_enabled() or modeling_module is None:
+    if modeling_module is None:
         return applied
 
+    enabled = fast_gdn_enabled()
     cc = getattr(modeling_module, "causal_conv1d_fn", None)
-    if callable(cc) and not getattr(cc, "_fitq_fast_gdn", False):
-        setattr(modeling_module, "causal_conv1d_fn", make_fast_causal_conv1d(cc))
-        applied["causal_conv1d_fn"] = True
+    if hasattr(modeling_module, "causal_conv1d_fn") and not getattr(cc, "_fitq_fast_gdn", False):
+        if enabled:
+            modeling_module.causal_conv1d_fn = make_fast_causal_conv1d(_torch_causal_conv1d_fallback)
+            applied["causal_conv1d_fn"] = True
+        elif callable(cc):
+            # Some Transformers versions call this binding unconditionally.
+            modeling_module.causal_conv1d_fn = _torch_causal_conv1d_fallback
 
     gdn = getattr(modeling_module, "torch_chunk_gated_delta_rule", None)
-    raw_torch_gdn = getattr(gdn, "_fitq_fallback", gdn) if callable(gdn) else None
-    if callable(gdn) and not getattr(gdn, "_fitq_fast_gdn", False):
-        setattr(modeling_module, "torch_chunk_gated_delta_rule", make_fast_chunk_gdn(gdn))
-        applied["torch_chunk_gated_delta_rule"] = True
-
-    ext_gdn = getattr(modeling_module, "chunk_gated_delta_rule", None)
-    if callable(ext_gdn) and not getattr(ext_gdn, "_fitq_fast_gdn", False):
-        fallback = raw_torch_gdn if callable(raw_torch_gdn) else ext_gdn
-        setattr(modeling_module, "chunk_gated_delta_rule", make_fast_chunk_gdn(fallback))
-        applied["chunk_gated_delta_rule"] = True
+    if callable(gdn):
+        if enabled and not getattr(gdn, "_fitq_fast_gdn", False):
+            modeling_module.torch_chunk_gated_delta_rule = make_fast_chunk_gdn(gdn)
+            applied["torch_chunk_gated_delta_rule"] = True
+        if callable(getattr(modeling_module, "chunk_gated_delta_rule", None)):
+            replacement = modeling_module.torch_chunk_gated_delta_rule
+            if modeling_module.chunk_gated_delta_rule is not replacement:
+                modeling_module.chunk_gated_delta_rule = replacement
+                applied["chunk_gated_delta_rule"] = enabled
 
     return applied

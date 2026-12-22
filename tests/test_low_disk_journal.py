@@ -246,3 +246,10 @@ def test_low_disk_release_keeps_descriptor_on_backing_failure(tmp_path, monkeypa
     with pytest.raises(PermissionError, match="busy"):
         release_source(source, [backing])
     assert source.exists() and backing.exists()
+
+
+def test_existing_journal_requires_explicit_low_disk_opt_in(tmp_path):
+    ld.enable(tmp_path, "sig")
+    with pytest.raises(ld.HxFormatError, match="requires --low-disk-resumeoff"):
+        ld.active(tmp_path, "sig", False)
+    assert ld.active(tmp_path, "sig", True)

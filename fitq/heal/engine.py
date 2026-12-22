@@ -30,7 +30,7 @@ import torch.utils.checkpoint as ckpt_utils
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.families import load_arch
 from fitq.convert.runner import arch_schedule_info, available_host_ram_bytes
-from fitq.convert.runtime.compat import is_unified_memory_device, mem_get_info
+from fitq.convert.runtime.compat import disable_matmul_tf32, is_unified_memory_device, mem_get_info
 from fitq.eval_weights import (
     HxTableRowCache,
     _collect_hx_embed_norm_overrides,
@@ -1474,6 +1474,7 @@ def heal_checkpoint(
     cfg: HealConfig | None = None,
 ) -> HealResult:
     """End-to-end FITQ 2.0 FP32 ``s_row`` healing (auto-dispatches 1-GPU or CPU-staged multi-GPU)."""
+    disable_matmul_tf32()
     t_total0 = time.time()
     eff_cfg = cfg or HealConfig()
     orig_p = Path(orig_dir)

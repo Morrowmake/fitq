@@ -396,29 +396,13 @@ def _set_experts(arch, block, mode: str) -> None:
             ex.forward = experts_grouped_forward.__get__(ex)
 
 
-FAST_KERNELS = (("fla", "fla.ops.gated_delta_rule", "chunk_gated_delta_rule", "flash-linear-attention"),
-                ("causal_conv1d", "causal_conv1d", "causal_conv1d_fn", "causal-conv1d"))
-
-
 def arith_record(experts: str, sums: str = "ieee") -> dict:
-    """Record non-default arithmetic flags (experts mode, sums mode, fast DeltaNet kernel versions)."""
-    import importlib
-    import importlib.metadata
+    """Record non-default arithmetic flags."""
     rec = {}
     if experts != "loop":
         rec["experts"] = experts
     if sums != "ieee":
         rec["sums"] = sums
-    for key, mod, fn, dist in FAST_KERNELS:
-        try:
-            ok = getattr(importlib.import_module(mod), fn, None) is not None
-        except Exception:
-            ok = False
-        if ok:
-            try:
-                rec[key] = importlib.metadata.version(dist)
-            except importlib.metadata.PackageNotFoundError:
-                rec[key] = "unknown version"
     return rec
 
 
@@ -944,8 +928,6 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     arith = arith_record(experts, sums)
     if arith:
         sig["arith"] = arith
-    if row_threads > 1 and "fla" in arith:
-        raise HoutError("--row-threads > 1 with fla's Triton kernels: not thread-safe; use --row-threads 1")
     L, CW = arch.n_layers, arch.W
     names = [f"layer{l:03d}.pt" for l in range(L)]
     mtp = bool(arch.has_mtp)
@@ -1532,8 +1514,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         for _lm in lay.values():
             _release_layer(_lm)
         lay.clear()
-        del src, gin, gout
-        free()
+        del src, gin, gout, fh, cap_l, _lm, fins, _run_bwd_pass
+        if not is_seg:
+            free()
         cur_chunk = int(st["chunk"])
         finished_layers = (
             list(seq_rev)
@@ -1766,6 +1749,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                         _step_head_or_mtp(True)
                     while st["phase"] == "bwd":
                         _step_bwd()
+                        if SEG > 1:
+                            # Release the whole frame (including fallback Gram scratch
+                            # and row closures) before collecting and emptying CUDA.
+                            free(force_gc=True)
 
         if _drain_saves(0):
             _atomic_json(st_p, st)

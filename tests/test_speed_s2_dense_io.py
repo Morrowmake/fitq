@@ -4,7 +4,7 @@
   1. Multi-GPU dense conversion fanout (code-aware LPT, triu H_in, direct zero-duplicate H_out,
      non-HOL polling, pipelined & non-pipelined 1-GPU vs 2-GPU 0-bit exact parity + planted-fault RED).
   2. Dense H_out auto-streaming & consumption disk guard (managed work/hout pruned right after layer
-     commit; external user --hout strictly never deleted even under chmod 0555/0444 + --low-disk).
+     commit; external user --hout strictly never deleted even under chmod 0555/0444 + --low-disk-resumeoff).
   3. Zero-bubble bounded 1-layer weight prefetch + 1-slot async layer commit (bounded RAM / --max-host-ram
      guard, loud background error propagation, and 0-bit exact parity vs disabled).
 """
@@ -424,11 +424,10 @@ def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path,
 # ----------------------------------------------------------------------------------------------------
 # 3. Dense H_out auto-consumption disk guard + read-only external --hout protection
 # ----------------------------------------------------------------------------------------------------
-@needs_trellis_encoder
 def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_path: Path, monkeypatch):
     """Managed work/hout/layer###.pt files are freed immediately after each layer commits (monotonically
     reducing disk usage) and work/hout_work is freed before Layer 0; external user --hout dirs are NEVER
-    deleted even when read-only (chmod 0555/0444) and --low-disk is set."""
+    deleted even when read-only (chmod 0555/0444) and --low-disk-resumeoff is set."""
     monkeypatch.setenv("FITQ_UPSTREAM", "0")
     dev = "cuda:0" if torch.cuda.is_available() else "cpu"
     model_dir = _make_dense_llama_model(tmp_path / "model", n_layers=3, D=64, I=128, V=64)
@@ -443,6 +442,8 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
             "--calib-bs", "2", "--write-procs", "1",
             "--device", dev, "--out", str(out_d), "--work", str(work_d),
         ]
+        if dev == "cpu":  # The disk guard also applies to CPU-encodable layer records.
+            av += ["--role-code", "attn=plain8", "--role-code", "mlp=plain8"]
         if extra:
             av += extra
         return av
@@ -459,15 +460,15 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
     }
     assert sorted(ext_shas) == ["layer000.pt", "layer001.pt", "layer002.pt"]
 
-    # 2a. Explicit --hout <work>/hout even WITH --low-disk MUST NEVER prune user-passed --hout!
+    # 2a. Explicit --hout <work>/hout even WITH --low-disk-resumeoff MUST NEVER prune user-passed --hout!
     out_keep = tmp_path / "out_keep_in_work"
     work_keep = tmp_path / "work_keep_in_work"
     shutil.copytree(ext_hout, work_keep / "hout")
-    driver.main(_argv(out_keep, work_keep, ["--hout", str(work_keep / "hout"), "--low-disk", "--defer-work-cleanup"]))
+    driver.main(_argv(out_keep, work_keep, ["--hout", str(work_keep / "hout"), "--low-disk-resumeoff", "--defer-work-cleanup"]))
     assert verify_target(out_keep)["ok"] is True
     assert sorted(p.name for p in (work_keep / "hout").glob("layer*.pt")) == ["layer000.pt", "layer001.pt", "layer002.pt"]
 
-    # 2b. Auto-managed internal work/hout (--low-disk --hout-internal) -> prunes strictly layer-by-layer!
+    # 2b. Auto-managed internal work/hout (--low-disk-resumeoff --hout-internal) -> prunes strictly layer-by-layer!
     out_mgr = tmp_path / "out_mgr"
     work_mgr = tmp_path / "work_mgr"
     shutil.copytree(ext_hout, work_mgr / "hout")
@@ -483,7 +484,7 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
 
     with monkeypatch.context() as mp:
         mp.setattr(driver, "prune_internal_hout_file", _spy_prune)
-        driver.main(_argv(out_mgr, work_mgr, ["--hout", str(work_mgr / "hout"), "--low-disk", "--hout-internal", "--defer-work-cleanup"]))
+        driver.main(_argv(out_mgr, work_mgr, ["--hout", str(work_mgr / "hout"), "--low-disk-resumeoff", "--hout-internal", "--defer-work-cleanup"]))
 
     assert verify_target(out_mgr)["ok"] is True
     assert len(remaining_bytes) == 3
@@ -491,14 +492,14 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
         f"expected monotonic H_out disk reclamation down to 0, got {remaining_bytes}"
     )
 
-    # 3. External read-only --hout (chmod 0555 dir + 0444 files) WITH --low-disk -> NEVER unlinks or modifies!
+    # 3. External read-only --hout (chmod 0555 dir + 0444 files) WITH --low-disk-resumeoff -> NEVER unlinks or modifies!
     try:
         for p in ext_hout.iterdir():
             os.chmod(p, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
         os.chmod(ext_hout, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
         out_ext = tmp_path / "out_ext_ro"
         work_ext = tmp_path / "work_ext_ro"
-        driver.main(_argv(out_ext, work_ext, ["--hout", str(ext_hout), "--low-disk", "--defer-work-cleanup"]))
+        driver.main(_argv(out_ext, work_ext, ["--hout", str(ext_hout), "--low-disk-resumeoff", "--defer-work-cleanup"]))
         assert verify_target(out_ext)["ok"] is True
         after_shas = {
             p.name: hashlib.sha256(p.read_bytes()).hexdigest()

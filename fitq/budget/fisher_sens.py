@@ -56,6 +56,7 @@ from fitq.budget.probe_math import (
     width_order_for,
 )
 from fitq.budget.sens_io import AutoSensitivityError
+from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.kl_mask import summarize_kl_mask
 
@@ -1056,6 +1057,7 @@ def run_fisher_sensitivity(
         run_app,
     )
 
+    disable_matmul_tf32()
     rot_in_max: int | None = None if single_node else 128
     eff_max_host_ram: int | None = (
         int(max_host_ram_bytes) if (max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0) else None

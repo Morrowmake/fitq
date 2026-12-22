@@ -157,12 +157,8 @@ pip install -e ".[cuda]"   # NVIDIA CUDA or AMD ROCm/HIP (with ROCm PyTorch)
 
 *(For CPU-only probing, planning, verification, and container reading without PyTorch/CUDA: `pip install -e .`)*
 
-> **Optional (hybrid linear-attention / DeltaNet / Mamba models):** Conversion works out of the box via PyTorch's reference fallback,
-> but installing fast Triton/CUDA kernels significantly speeds up linear-attention/SSM layers during `H_out`, sensitivity probing, and activation capture:
-> `pip install flash-linear-attention causal-conv1d`
->
-> **ROCm:** install `flash-linear-attention` without dependencies so pip cannot replace the ROCm PyTorch wheel:
-> `pip install --no-deps flash-linear-attention fla-core einops` (verified on RX 7800 XT / `gfx1101`, ROCm 7.2, Triton 3.8, `fla` 0.6.1 on GatedDeltaNet blocks: ~1.9× faster bf16 forward+backward at half the memory; `causal-conv1d` is CUDA-only).
+> **Hybrid linear attention** uses built-in Triton kernels for supported gated delta rule and causal convolution operations.
+> Linux CUDA wheels of PyTorch normally include Triton. Without it, FITQ uses PyTorch reference operations, which can require more memory.
 
 ### Using FITQ with AI Coding Agents (`SKILL.md`)
 
@@ -220,7 +216,7 @@ Everyday & key advanced options:
 - **Optional `+0 B` healing (`--heal` / `fitq heal`):** Opt-in FP32 row-scale KL healing (recommended when base KL `>= 0.06`, i.e. Dense `<= 3.5 bpw` or MoE `<= 2.75 bpw`). Supports standalone `fitq heal ORIG QUANT --personalize sessions.jsonl` with automatic general guard and reversible `--revert SIDECAR`.
 - **Multi-GPU & sharding (`--gpus auto`, `--shard-gb auto`):** `--gpus auto` shards sensitivity, routing, `H_out`, and conversion across all visible GPUs (auto-detecting CUDA / ROCm / Apple MPS); `--shard-gb auto` writes dedup-friendly `4 GiB` `model-0000k-of-0000n.safetensors` shards on `> 8 GiB` models (pass `--shard-gb 0` for a single `model.safetensors` file).
 - **Special blocks & TP safety (`--help-all`):** `--vision fq6|fq4|fq5|int8|exact|omit` (`fq6` default, also in Everyday Options), `--drafter fq6|fq4|fq5|int8|exact|omit` (`fq6` default; `--mtp` alias), `--table exact|int8|fq2..fq6` (explicitly required on models with host PLE/Engram lookup tables; `--table fq6` or `fq4` saves `25–54 GB` of host RAM/disk on large lookup-table models), `--embedding int8row|fq2..fq6|exact`, `--head plain8|fq6|exact`, `--max-expert-codes 1|2|3|0`, and universal multi-node TP compatibility by default (`--single-node` opt-in strictly for 1-GPU non-TP deployments).
-- **Cryptographic crash-resume & memory bounds:** Every stage checkpoints atomically into `<out>.work` keyed by a SHA-256 plan signature; if interrupted (Ctrl-C, reboot, or stop), re-running the exact same command resumes cleanly from the last completed stage or layer and deletes `<out>.work` once `fitq verify` passes. `--offload-experts auto` streams `mmap` expert chunks for giant MoE layers automatically, and `--low-disk` / `--max-ram` bound storage and host RAM.
+- **Cryptographic crash-resume & memory bounds:** Every stage checkpoints atomically into `<out>.work` keyed by a SHA-256 plan signature; if interrupted (Ctrl-C, reboot, or stop), re-running the exact same command resumes cleanly from the last completed stage or layer and deletes `<out>.work` once `fitq verify` passes. `--offload-experts auto` streams `mmap` expert chunks for giant MoE layers automatically, and `--max-ram` bounds host RAM. With `--low-disk-resumeoff`, FITQ deletes layer checkpoints as it assembles the output to save space. An interruption during final assembly may require restarting conversion.
 - **Supported architectures:** Standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, etc.) work out of the box, alongside dedicated plugins for **`Tencent Hy4-Flash`** (`hy_v4_flash`), **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4), and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a 2-file plugin.
 
 ### 3. Optional: generate on-policy self-calibration data (`fitq self-calib`)

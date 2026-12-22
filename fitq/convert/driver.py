@@ -242,7 +242,7 @@ def main(argv=None):
     a = parser().parse_args(argv)
     if getattr(a, "low_disk", False) and a.keep_work:
         raise SystemExit(
-            "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
+            "--low-disk-resumeoff and --keep-work are mutually exclusive: --low-disk-resumeoff deletes layer checkpoints during final assembly"
         )
     if (Path(a.model) / "TRIM.json").exists() and (a.record_to or a.round_from or a.layers or a.with_ends
                                                    or a.dense_only):
@@ -679,6 +679,9 @@ def main(argv=None):
         save_state()
     L = arch.n_layers
     todo, partial = layer_set(a.layers, L)
+    if resumed and role == RunRole.LEAD_CONVERT and a.expert_workers and arch.moe:
+        from fitq.convert.moe_pipe import recover_missing_captures
+        recover_missing_captures(work, capd, todo, state, save_state, log)
     reuse_chunks = (getattr(a, "low_disk", False) and not partial and not a.fingerprint
                     and not a.round_from and not a.record_to and not a.stop_before_write)
     low_disk.active(work, sig, reuse_chunks)
@@ -715,7 +718,7 @@ def main(argv=None):
         )
         if hout_internal and role != RunRole.WORKER:
             log(
-                "WARNING: --low-disk active: internal work/hout/layer*.pt files will be deleted after each layer "
+                "WARNING: --low-disk-resumeoff active: internal work/hout/layer*.pt files will be deleted after each layer "
                 "commits to save disk space (pass --keep-work or --hout <dir> to preserve saved H_out)."
             )
         if (resumed and hout_internal and all_hout_assembled
