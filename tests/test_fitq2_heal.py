@@ -9,6 +9,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -152,6 +153,55 @@ def test_packed_linear_scale_matmul_grad_matches_eager():
     assert float((y_fast - y_ref).abs().max().item()) < 5e-3
     assert float((s_fast.grad - s_ref.grad).abs().max().item()) < 5e-3
     assert float((a_fast.grad.float() - a_ref.grad.float()).abs().max().item()) < 5e-3
+
+
+@pytest.mark.parametrize("family", ["hy_v4_flash", "deepseek_v41"])
+def test_grouped_experts_apply_the_family_swiglu_clamp(tmp_path: Path, family: str):
+    """The packed experts module borrows the family's ``_apply_gate``, which reads ``self.swiglu_limit``."""
+    from fitq.convert.families.deepseek_v41 import DeepSeekV41Experts
+    from fitq.convert.families.hy_v4_flash import HyV4FlashExperts
+    from fitq.heal.modules import GroupedFitq2PackedExperts
+
+    E, D, I, limit = 2, 64, 32, 1.0
+    out = tmp_path / "ckpt"
+    out.mkdir()
+    (out / "config.json").write_text("{}", encoding="utf-8")
+    names = hx.Names("model.layers.", "mlp.experts", "model.embed_tokens.weight", "lm_head.weight")
+    g = torch.Generator().manual_seed(3)
+    w = Writer(out, tmp_path / "spool", names=names, shard_bytes=0)
+    w.add(SignVector(key="gu.in", neg=torch.rand(D, generator=g) < 0.5, block=D))
+    w.add(SignVector(key="dn.in", neg=torch.rand(I, generator=g) < 0.5, block=I))
+    for e in range(E):
+        for kind, shape, key in (("gate_up", (2 * I, D), "gu.in"), ("down", (D, I), "dn.in")):
+            w.add(Plain8Tensor(
+                name=f"model.layers.0.mlp.experts.{e}.{kind}", layer=0, shape=shape,
+                u8=torch.randint(1, 256, shape, dtype=torch.uint8, generator=g), s_row=torch.full((shape[0],), 0.004),
+                sign_in=key, rot_in=shape[1], out_neg=None, rot_out=1, role="experts",
+            ))
+    w.close({
+        "snapshot": "2.0-dev", "partial": None, "names": names.as_dict(), "a8_block_size": 32,
+        "source_files": {"config.json": hx._file_entry(out / "config.json"), hx.STATS_NAME: write_stats_sidecar(out, {})},
+    })
+
+    dev = _device()
+    tc = SimpleNamespace(n_routed_experts=E, hidden_size=D, moe_intermediate_size=I, swiglu_limit=limit)
+    ref = {"hy_v4_flash": HyV4FlashExperts, "deepseek_v41": DeepSeekV41Experts}[family](tc).to(dev)
+    f = hx.HxFile(out, device=dev)
+    weights = f.experts(0)
+    with torch.no_grad():
+        ref.gate_up_proj.copy_(weights["gate_up_proj"])
+        ref.down_proj.copy_(weights["down_proj"])
+    healed = GroupedFitq2PackedExperts(f, 0, ref, a8_block_size=32, device=dev)
+
+    x = torch.randn(48, D, generator=g).to(dev)
+    idx = torch.randint(0, E, (48, 1), generator=g).to(dev)
+    wts = torch.ones(48, 1, device=dev)
+    with torch.no_grad():
+        want, got = ref(x, idx, wts), healed(x, idx, wts)
+        ref.swiglu_limit = 0.0
+        unclamped = ref(x, idx, wts)
+    assert float((got - want).norm() / want.norm()) < 0.03   # A8 and BF16 rounding only
+    assert float((unclamped - want).norm() / want.norm()) > 0.3   # control: these inputs do reach the clamp
 
 
 @pytest.mark.parametrize("softcap", [None, 20.0])
