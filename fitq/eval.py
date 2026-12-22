@@ -44,6 +44,7 @@ from fitq.convert.a8 import (
     quantize_activation_a8,
     rescale_a8_activation as _rescale_a8_activation,
 )
+from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runner import (
     LayerPrefetcher,
     arch_schedule_info,
@@ -1457,6 +1458,7 @@ def evaluate_checkpoint(
     table_cache_bytes: int | None = None,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
+    disable_matmul_tf32()
     t0 = time.time()
     eff_rows = resolve_eval_rows(rows, preset)
     preset_key = str(preset).strip().lower() if preset is not None else None

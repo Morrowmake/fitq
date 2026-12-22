@@ -1652,3 +1652,20 @@ def test_default_quality_max_matrix_plan_and_quantize(tmp_path, capsys):
     err_pbad = capsys.readouterr().err
     assert rc_pbad == 2
     assert "--sensitivity DIR" in err_pbad and "cannot be combined with fixed" in err_pbad
+
+
+@pytest.mark.parametrize("conv_tf32", [False, True])
+def test_disable_matmul_tf32_preserves_cudnn(conv_tf32):
+    from fitq.convert.runtime.compat import disable_matmul_tf32
+
+    previous = torch.get_float32_matmul_precision()
+    try:
+        with torch.backends.cudnn.flags(allow_tf32=conv_tf32):
+            torch.set_float32_matmul_precision("high")
+            assert torch.backends.cuda.matmul.allow_tf32
+            disable_matmul_tf32()
+            assert not torch.backends.cuda.matmul.allow_tf32
+            assert torch.get_float32_matmul_precision() == "highest"
+            assert torch.backends.cudnn.allow_tf32 is conv_tf32
+    finally:
+        torch.set_float32_matmul_precision(previous)

@@ -66,6 +66,7 @@ def _dp_worker_main(
         import numpy as np
         import torch
 
+        from fitq.convert.runtime.compat import disable_matmul_tf32
         from fitq.convert.shared_experts import cleanup_shared_experts_at, resolve_shared_experts_store
         from fitq.heal.engine import (
             Fitq2SRowHealer,
@@ -79,6 +80,7 @@ def _dp_worker_main(
         )
         from fitq.heal.teacher import load_teacher_cache, save_teacher_cache
 
+        disable_matmul_tf32()
         orig_p = Path(orig_dir_s)
         quant_p = Path(quant_dir_s)
         tcache_p = Path(tcache_path_s)
