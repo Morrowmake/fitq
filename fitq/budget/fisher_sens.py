@@ -34,6 +34,10 @@ from pathlib import Path
 import sys
 from typing import Any, Callable
 
+# Enable deterministic cuBLAS workspace before CUDA context creation so deterministic
+# FlashAttention backward (`torch.use_deterministic_algorithms(True, warn_only=False)`) works cleanly.
+os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -476,6 +480,91 @@ def aggregate_linear_macro_kl(
     }
 
 
+def aggregate_session_kl(
+    values_pr: np.ndarray,
+    row_scored_tokens: np.ndarray,
+    row_session_ids: list[str] | tuple[str, ...],
+    *,
+    already_squared: bool = False,
+    row_outlier_median_cap: float | None = DEFAULT_ROW_OUTLIER_MEDIAN_CAP,
+) -> dict[str, Any]:
+    """Label-free per-session Fisher KL aggregation (zero topic/category dependence).
+
+    Pools squared Fisher numerators and scored-token denominators within each independent
+    session/document ID so every distinct session gets one equal vote regardless of window
+    splitting or topic labels, then winsorizes extreme sessions at ``row_outlier_median_cap``
+    times the session median before averaging.
+    """
+    arr = np.asarray(values_pr, dtype=np.float64)
+    if arr.ndim != 2:
+        raise FisherSensitivityError(f"values_pr must be 2D [P, R], got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise FisherSensitivityError("non-finite Fisher values in aggregate_session_kl")
+    n_p, n_r = int(arr.shape[0]), int(arr.shape[1])
+    toks = np.asarray(row_scored_tokens, dtype=np.float64)
+    if toks.shape != (n_r,) or len(row_session_ids) != n_r:
+        raise FisherSensitivityError(
+            f"shape mismatch: values_pr={arr.shape}, row_scored_tokens={toks.shape}, len(row_session_ids)={len(row_session_ids)}"
+        )
+
+    sq_r = (0.5 * arr.mean(axis=0)) if already_squared else (0.5 * (arr ** 2).mean(axis=0))
+    sq_r = np.where(toks > 0.0, np.maximum(0.0, sq_r), 0.0)
+
+    by_ses: dict[str, list[int]] = defaultdict(list)
+    for r, sid in enumerate(row_session_ids):
+        key = str(sid).strip() if (sid is not None and str(sid).strip()) else f"row_{r}"
+        by_ses[key].append(r)
+
+    ses_d: list[float] = []
+    ses_toks: list[float] = []
+    for key in sorted(by_ses.keys()):
+        idxs = by_ses[key]
+        t_s = float(toks[idxs].sum())
+        if t_s > 0.0:
+            ses_d.append(float(sq_r[idxs].sum()) / t_s)
+            ses_toks.append(t_s)
+
+    n_sessions = len(ses_d)
+    if n_sessions == 0:
+        return {
+            "session_kl": 0.0,
+            "pooled_kl": 0.0,
+            "n_sessions": 0,
+            "n_clipped_sessions": 0,
+            "total_scored_tokens": 0,
+            "n_probes": n_p,
+            "n_rows": n_r,
+        }
+
+    d_arr = np.asarray(ses_d, dtype=np.float64)
+    cap_mult = float(row_outlier_median_cap) if (row_outlier_median_cap is not None and row_outlier_median_cap > 0.0) else 0.0
+    d_eff = d_arr.copy()
+    n_clipped = 0
+    if cap_mult > 0.0 and n_sessions >= MIN_ROWS_FOR_OUTLIER_CAP:
+        med = float(np.median(d_arr))
+        if med <= 0.0:
+            nz = d_arr[d_arr > 0.0]
+            med = float(np.median(nz)) if len(nz) >= MIN_ROWS_FOR_OUTLIER_CAP else 0.0
+        if med > 0.0:
+            cap = med * cap_mult
+            clipped_mask = d_arr > cap
+            if np.any(clipped_mask):
+                n_clipped = int(clipped_mask.sum())
+                d_eff = np.minimum(d_arr, cap)
+
+    tot_toks = float(toks.sum())
+    pooled_kl = float(sq_r.sum() / tot_toks) if tot_toks > 0.0 else 0.0
+    return {
+        "session_kl": float(d_eff.mean()),
+        "pooled_kl": pooled_kl,
+        "n_sessions": n_sessions,
+        "n_clipped_sessions": n_clipped,
+        "total_scored_tokens": int(round(tot_toks)),
+        "n_probes": n_p,
+        "n_rows": n_r,
+    }
+
+
 def _apply_linear_delta(mod: nn.Module, x_in: torch.Tensor, dW: torch.Tensor) -> torch.Tensor:
     """Apply linear weight delta ``dW`` matching standard ``nn.Linear`` or grouped ``wo_a`` (4D input)."""
     if hasattr(mod, "n_groups") and hasattr(mod, "o_lora_rank") and x_in.ndim == 4:
@@ -774,8 +863,16 @@ def _finalize_fisher_document(
     kl_mask_summary: dict[str, Any] | None,
     domain_weights: dict[str, float] | None = None,
     distinct_sessions: int | None = None,
+    domain_weighting: str = "session",
+    row_session_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
+    use_session = str(domain_weighting).strip().lower() == "session"
+    eff_session_ids = (
+        [str(s) for s in row_session_ids]
+        if (row_session_ids is not None and len(row_session_ids) == len(row_domains))
+        else [f"row_{i}" for i in range(len(row_domains))]
+    )
     ref_w = ref_width_for_spec(ref_spec)
     all_uids = [u.uid for u in units_meta]
     units_out: dict[str, dict[str, float]] = {}
@@ -790,7 +887,14 @@ def _finalize_fisher_document(
             )
             if not dom_toks_map:
                 dom_toks_map = dict(agg["domain_tokens"])
-            units_out[uid] = project_single_width_curve(agg["macro_kl"], ref_w, fmt="2.0-dev")
+            if use_session:
+                s_agg = aggregate_session_kl(
+                    a_unit_by_spec[ref_spec][uid], row_scored_tokens, eff_session_ids,
+                )
+                unit_score = float(s_agg["session_kl"])
+            else:
+                unit_score = float(agg["macro_kl"])
+            units_out[uid] = project_single_width_curve(unit_score, ref_w, fmt="2.0-dev")
             for d in domains:
                 domain_units[d][uid] = project_single_width_curve(agg["per_domain"].get(d, 0.0), ref_w, fmt="2.0-dev")
                 domain_signed_diag[d][uid] = {
@@ -807,7 +911,13 @@ def _finalize_fisher_document(
                 )
                 if not dom_toks_map:
                     dom_toks_map = dict(agg["domain_tokens"])
-                raw_curve[wk] = agg["macro_kl"]
+                if use_session:
+                    s_agg = aggregate_session_kl(
+                        a_unit_by_spec[sp][uid], row_scored_tokens, eff_session_ids,
+                    )
+                    raw_curve[wk] = float(s_agg["session_kl"])
+                else:
+                    raw_curve[wk] = float(agg["macro_kl"])
                 for d in domains:
                     dom_raw[d][wk] = agg["per_domain"].get(d, 0.0)
                     if sp == ref_spec:
@@ -840,7 +950,13 @@ def _finalize_fisher_document(
         agg_h = aggregate_linear_macro_kl(
             a_head_by_spec[DEFAULT_HEAD_SPEC], row_scored_tokens, row_domains, domain_weights=domain_weights,
         )
-        head_kl6 = max(0.0, float(agg_h["macro_kl"])) * HEAD_STANDIN_CALIB_20
+        if use_session:
+            s_agg_h = aggregate_session_kl(
+                a_head_by_spec[DEFAULT_HEAD_SPEC], row_scored_tokens, eff_session_ids,
+            )
+            head_kl6 = max(0.0, float(s_agg_h["session_kl"])) * HEAD_STANDIN_CALIB_20
+        else:
+            head_kl6 = max(0.0, float(agg_h["macro_kl"])) * HEAD_STANDIN_CALIB_20
         units_out["head"] = project_single_width_curve(head_kl6, "fq6", fmt="2.0-dev", allowed_widths=HEAD_ALLOWED_20)
         for d in domains:
             h_d = max(0.0, float(agg_h["per_domain"].get(d, 0.0))) * HEAD_STANDIN_CALIB_20
@@ -906,21 +1022,36 @@ def _finalize_fisher_document(
                 if not dom_scores_e:
                     continue
                 has_any_ef = True
-                from fitq.text.kl_mask import resolve_active_domain_weights
+                if use_session:
+                    # 100% label-free expert weighting: pool Fisher & hits across all rows (zero topic dependence).
+                    tot_f_raw = np.zeros(n_experts, dtype=np.float64)
+                    for f_v in dom_raw_map.values():
+                        tot_f_raw += f_v
+                    tot_toks_all = float(sum(float(dom_toks_map.get(d_k, 0)) for d_k, _ in dom_scores_e))
+                    s_pool_e = tot_f_raw / max(tot_toks_all, 1.0)
+                    s_eb_e, _ = shrink_expert_fisher_eb(s_pool_e, tot_hits_e, k0=eb_k0)
+                    ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
+                    if dom_hits_map:
+                        w_bl = compute_blended_expert_weights(
+                            {"all": tot_f_raw}, {"all": tot_hits_e}, n_experts=n_experts, k0=eb_k0, domain_weights=None,
+                        )
+                        ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
+                else:
+                    from fitq.text.kl_mask import resolve_active_domain_weights
 
-                eff_w_e = resolve_active_domain_weights(
-                    [d for d, _ in dom_scores_e], domain_weights, error_cls=FisherSensitivityError,
-                )
-                s_macro_e = np.zeros(n_experts, dtype=np.float64)
-                for d_k, s_vec in dom_scores_e:
-                    s_macro_e += float(eff_w_e[d_k]) * s_vec
-                s_eb_e, _ = shrink_expert_fisher_eb(s_macro_e, tot_hits_e, k0=eb_k0)
-                ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
-                if dom_hits_map:
-                    w_bl = compute_blended_expert_weights(
-                        dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0, domain_weights=domain_weights,
+                    eff_w_e = resolve_active_domain_weights(
+                        [d for d, _ in dom_scores_e], domain_weights, error_cls=FisherSensitivityError,
                     )
-                    ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
+                    s_macro_e = np.zeros(n_experts, dtype=np.float64)
+                    for d_k, s_vec in dom_scores_e:
+                        s_macro_e += float(eff_w_e[d_k]) * s_vec
+                    s_eb_e, _ = shrink_expert_fisher_eb(s_macro_e, tot_hits_e, k0=eb_k0)
+                    ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
+                    if dom_hits_map:
+                        w_bl = compute_blended_expert_weights(
+                            dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0, domain_weights=domain_weights,
+                        )
+                        ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
         if has_any_ef:
             expert_fisher_out = ef_doc
 
@@ -940,7 +1071,8 @@ def _finalize_fisher_document(
         "within_layer_mode": within_layer_mode,
         "expert_accum_mode": expert_accum_mode,
         "eb_k0": float(eb_k0),
-        "aggregation": "linear_macro_kl",
+        "aggregation": ("session_kl" if use_session else "linear_macro_kl"),
+        "domain_weighting": str(domain_weighting).strip().lower(),
         "row_outlier_median_cap": float(DEFAULT_ROW_OUTLIER_MEDIAN_CAP),
         "n_layers": int(n_layers),
         "n_experts": int(n_experts),
@@ -956,6 +1088,47 @@ def _finalize_fisher_document(
         **({"routed_energy": routed_energy} if routed_energy else {}),
         **({"expert_fisher": expert_fisher_out} if expert_fisher_out is not None else {}),
     }
+
+
+def _det_scatter_add_1d_f64(out_flat: torch.Tensor, idx: torch.Tensor, src: torch.Tensor) -> None:
+    """Deterministic FP64 scatter-add in index order (avoids CUDA FP64 atomicAdd drift)."""
+    if int(idx.numel()) == 0:
+        return
+    buf = np.zeros(int(out_flat.numel()), dtype=np.float64)
+    np.add.at(buf, idx.detach().cpu().numpy(), src.detach().cpu().numpy())
+    out_flat.add_(torch.from_numpy(buf).to(device=out_flat.device, dtype=torch.float64))
+
+
+def _det_scatter_add_2d_f64(
+    n_rows: int, n_cols: int, idx_1d: torch.Tensor, src_2d: torch.Tensor
+) -> np.ndarray:
+    """Deterministic FP64 row-wise scatter-add returning ``[n_rows, n_cols]`` numpy float64."""
+    out = np.zeros((n_rows, n_cols), dtype=np.float64)
+    if int(idx_1d.numel()) == 0:
+        return out
+    idx_np = idx_1d.detach().cpu().numpy()
+    src_np = src_2d.detach().cpu().numpy()
+    for r in range(n_rows):
+        np.add.at(out[r], idx_np, src_np[r])
+    return out
+
+
+def _shard_whole_batch_positions(
+    total_rows: int, sh_idx: int, sh_num: int, batch_block: int
+) -> list[int]:
+    """Assign rows to shard ``sh_idx / sh_num`` in contiguous whole micro-batch blocks.
+
+    Keeping micro-batches intact guarantees identical sibling rows, padding lengths,
+    and ``F.grouped_mm`` shapes across 1, 2, 4, and 8 GPUs while remaining domain- and
+    length-balanced over the stratified input order.
+    """
+    if sh_num <= 1:
+        return list(range(total_rows))
+    blk = max(1, int(batch_block))
+    if total_rows >= sh_num * blk:
+        blocks = [list(range(b0, min(total_rows, b0 + blk))) for b0 in range(0, total_rows, blk)]
+        return [r for block in blocks[sh_idx::sh_num] for r in block]
+    return list(range(sh_idx, total_rows, sh_num))
 
 
 @torch.no_grad()
@@ -1029,9 +1202,9 @@ def _accumulate_free_routing_energy(
         dn_all = y_all.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_all
         gu_all_e = h_all.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2_all * w_dn_col_e.double().index_select(0, e_ord)
         flat_key = e_ord * n_dom + dom_ord
-        e_dn_acc.reshape(-1).scatter_add_(0, flat_key, dn_all)
-        e_gu_acc.reshape(-1).scatter_add_(0, flat_key, gu_all_e)
-        cnt_acc.reshape(-1).scatter_add_(0, flat_key, torch.ones_like(flat_key, dtype=torch.int64))
+        _det_scatter_add_1d_f64(e_dn_acc.reshape(-1), flat_key, dn_all)
+        _det_scatter_add_1d_f64(e_gu_acc.reshape(-1), flat_key, gu_all_e)
+        cnt_acc.reshape(-1).add_(torch.bincount(flat_key, minlength=cnt_acc.numel()))
         return
 
     cnt_list = counts.tolist()
@@ -1050,9 +1223,9 @@ def _accumulate_free_routing_energy(
         y_e = F.linear(h_e, w_dn_e)
         dn_e = y_e.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2
         gu_e = h_e.float().pow(2).sum(dim=-1, dtype=torch.float64) * g2 * float(w_dn_col_list[e_i])
-        e_dn_acc[e_i].scatter_add_(0, d_vec, dn_e)
-        e_gu_acc[e_i].scatter_add_(0, d_vec, gu_e)
-        cnt_acc[e_i].scatter_add_(0, d_vec, torch.ones_like(d_vec, dtype=torch.int64))
+        _det_scatter_add_1d_f64(e_dn_acc[e_i], d_vec, dn_e)
+        _det_scatter_add_1d_f64(e_gu_acc[e_i], d_vec, gu_e)
+        cnt_acc[e_i].add_(torch.bincount(d_vec, minlength=n_dom))
         a0 += c
 
 
@@ -1078,7 +1251,7 @@ def run_fisher_sensitivity(
     expert_source: str = "auto",
     max_host_ram_bytes: int | None = None,
     single_node: bool = False,
-    domain_weighting: str = "auto",
+    domain_weighting: str = "session",
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -1138,8 +1311,12 @@ def run_fisher_sensitivity(
     domains = sorted(set(domains_all))
     dom_to_idx = {d: i for i, d in enumerate(domains)}
     kl_summary = summarize_kl_mask(km_all, domains_all, S, source=str(km_src))
+    dw_mode = str(domain_weighting).strip().lower()
+    if dw_mode not in ("session", "auto", "off"):
+        raise FisherSensitivityError(f"--domain-weighting must be one of ('session', 'auto', 'off'), got {domain_weighting!r}")
     manifest_domain_weights: dict[str, float] | None = None
     manifest_distinct_sessions: int | None = None
+    row_session_ids_all: list[str] = [f"row_{i}" for i in range(B_all)]
     man_p = text_path / "manifest.json"
     if man_p.is_file():
         try:
@@ -1149,19 +1326,36 @@ def run_fisher_sensitivity(
                 if isinstance(_sv, (int, float)) and not isinstance(_sv, bool) and int(_sv) > 0:
                     manifest_distinct_sessions = int(_sv)
                     break
+            _rdoc = _m_doc.get("row_doc_ids")
+            if isinstance(_rdoc, list) and len(_rdoc) >= B_all:
+                row_session_ids_all = [
+                    (str(_rdoc[i]).strip() or f"row_{i}") for i in range(B_all)
+                ]
         except (OSError, json.JSONDecodeError):
             pass
-    if str(domain_weighting).strip().lower() == "auto":
+    if dw_mode == "auto":
         from fitq.text.kl_mask import load_manifest_domain_weights
 
         dw_loaded, _ = load_manifest_domain_weights(text_path)
         if dw_loaded is not None and len(domains) >= 2:
             manifest_domain_weights = dw_loaded
 
-    # Round-robin shard over stratified order -> domain & length balanced across GPUs!
-    my_pos = list(range(sh_idx, B_all, sh_num))
+    dev = torch.device(device)
+    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
+        dev = torch.device("cuda", torch.cuda.current_device())
+    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
+
+    max_layer_bf16_b = max(
+        (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
+        default=0,
+    )
+    huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
+    # Shard in whole micro-batch blocks so 1-GPU and multi-GPU runs execute identical sibling batches.
+    shard_bs = 2 if huge_layer_vram else (4 if (dev.type == "cuda" and S >= 1024) else 2)
+    my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, shard_bs)
     ids = ids_all[my_pos].contiguous()
     row_domains = [domains_all[i] for i in my_pos]
+    row_session_ids = [row_session_ids_all[i] for i in my_pos]
     km = km_all[my_pos].contiguous() if km_all is not None else None
     vm = vm_all[my_pos].contiguous() if vm_all is not None else None
     B = int(ids.shape[0])
@@ -1169,11 +1363,6 @@ def run_fisher_sensitivity(
     scored_next, vm_full = compute_next_token_masks(B, S, kl_mask=km, valid_mask=vm)
     row_scored_tokens = scored_next.sum(dim=1).cpu().numpy().astype(np.float64)
     row_lens = [max(1, int(vm_full[r].sum().item())) for r in range(B)]
-
-    dev = torch.device(device)
-    if dev.type == "cuda" and dev.index is None and torch.cuda.is_available():
-        dev = torch.device("cuda", torch.cuda.current_device())
-    dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
     # Per-unit signed coherent accumulators [P, B] (summed across loop visits BEFORE squaring!)
     a_unit_by_spec: dict[str, dict[str, np.ndarray]] = {
@@ -1206,11 +1395,6 @@ def run_fisher_sensitivity(
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
-            max_layer_bf16_b = max(
-                (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
-                default=0,
-            )
-            huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
             eff_offload_experts = (
                 "always" if (huge_layer_vram and str(offload_experts) == "auto") else offload_experts
             )
@@ -1268,6 +1452,8 @@ def run_fisher_sensitivity(
                 max_rows_ram = max(1, int((shard_ram_b * 0.25) // per_row_act_b))
                 chunk_rows = max(1, min(chunk_rows, max_rows_ram))
                 bwd_bs = max(1, min(bwd_bs, chunk_rows))
+            if chunk_rows > bwd_bs:
+                chunk_rows = (chunk_rows // bwd_bs) * bwd_bs
 
             for c0 in range(0, B, chunk_rows):
                 c1 = min(B, c0 + chunk_rows)
@@ -1304,7 +1490,15 @@ def run_fisher_sensitivity(
                             out_parts: list[torch.Tensor] = []
                             for i in range(0, Bc, bwd_bs):
                                 j = min(Bc, i + bwd_bs)
-                                out_parts.append(run_app(arch, lmod, l_i, xb_f[i:j], c_ids[i:j], app_idx, is_looped))
+                                Si = max(row_lens[c0 + i : c0 + j])
+                                yi = run_app(arch, lmod, l_i, xb_f[i:j, :Si], c_ids[i:j, :Si], app_idx, is_looped)
+                                if Si < Sc:
+                                    pad_y = torch.zeros(
+                                        (j - i, Sc, *yi.shape[2:]), dtype=yi.dtype, device=yi.device
+                                    )
+                                    pad_y[:, :Si] = yi
+                                    yi = pad_y
+                                out_parts.append(yi)
                             yb_f = out_parts[0] if len(out_parts) == 1 else torch.cat(out_parts, dim=0)
                             if compact_history:
                                 hist_cpu[app_idx + 1] = arch.history_out(yb_f).detach().cpu()
@@ -1314,28 +1508,32 @@ def run_fisher_sensitivity(
                     h_last = h_cur.detach()
                     del h_cur
 
-                # 2. Head Fisher probes (exact 0 on prompt/unscored positions & empty-masked rows;
-                # use architecture's exact logits_fn whenever overridden for softcap/vocab-truncation/scaling!)
+                # 2. Head Fisher probes per micro-batch (exact 0 on prompt/unscored positions & empty-masked rows;
+                # per-micro-batch slicing keeps arch.final bit-exact across 1/2/4/8 GPU sharding and cuts VRAM 4x).
                 from fitq.convert.families.base import FamilyAdapter as _BaseArch
                 head_logits_fn = arch.logits if (type(arch).logits is not _BaseArch.logits) else None
-                h_last_req = h_last.detach().requires_grad_(True)
-                with torch.enable_grad():
-                    h_fin = arch.final(h_last_req)
-                g_fin, a_h_c = compute_head_fisher_probes(
-                    h_fin.detach(), W_head, c_scored, n_probes=n_probes,
-                    row_global_ids=c_gids, base_seed=seed, head_dW=head_dW, out_dtype=dtype,
-                    logits_fn=head_logits_fn,
-                )
-                if a_head_by_spec is not None and a_h_c is not None:
-                    a_head_by_spec[DEFAULT_HEAD_SPEC][:, c0:c1] = a_h_c
                 G_cur = torch.zeros((n_probes, Bc, Sc, int(arch.W)), dtype=dtype, device=dev)
-                for p_idx in range(n_probes):
-                    (dx_fin,) = torch.autograd.grad(
-                        h_fin, (h_last_req,), grad_outputs=g_fin[p_idx], retain_graph=(p_idx < n_probes - 1),
+                for i in range(0, Bc, bwd_bs):
+                    j = min(Bc, i + bwd_bs)
+                    Si = max(row_lens[c0 + i : c0 + j])
+                    h_last_req = h_last[i:j, :Si].detach().requires_grad_(True)
+                    with torch.enable_grad():
+                        h_fin = arch.final(h_last_req)
+                    g_fin, a_h_mb = compute_head_fisher_probes(
+                        h_fin.detach(), W_head, c_scored[i:j, : max(1, Si - 1)], n_probes=n_probes,
+                        row_global_ids=c_gids[i:j], base_seed=seed, head_dW=head_dW, out_dtype=dtype,
+                        logits_fn=head_logits_fn,
                     )
-                    G_cur[p_idx].copy_(dx_fin)
-                    del dx_fin
-                del h_last, h_last_req, h_fin, g_fin
+                    if a_head_by_spec is not None and a_h_mb is not None:
+                        a_head_by_spec[DEFAULT_HEAD_SPEC][:, c0 + i : c0 + j] = a_h_mb
+                    for p_idx in range(n_probes):
+                        (dx_fin,) = torch.autograd.grad(
+                            h_fin, (h_last_req,), grad_outputs=g_fin[p_idx], retain_graph=(p_idx < n_probes - 1),
+                        )
+                        G_cur[p_idx, i:j, :Si].copy_(dx_fin)
+                        del dx_fin
+                    del h_last_req, h_fin, g_fin
+                del h_last
 
                 # 3. Single reverse sweep over sched (A-1 .. 0)
                 c_vm_dev = c_vm.to(dev)
@@ -1398,8 +1596,9 @@ def run_fisher_sensitivity(
                         for i in range(0, Bc, bwd_bs):
                             j = min(Bc, i + bwd_bs)
                             bs_cur = j - i
-                            xb = x_app_all[i:j].detach().requires_grad_(True)
-                            vm_mb = c_vm_f[i:j]
+                            Si = max(row_lens[c0 + i : c0 + j])
+                            xb = x_app_all[i:j, :Si].detach().requires_grad_(True)
+                            vm_mb = c_vm_f[i:j, :Si]
 
                             cur_p_box = [0]
                             handles: list[Any] = []
@@ -1416,7 +1615,7 @@ def run_fisher_sensitivity(
                                                 for sp in specs:
                                                     dW = spec_w_by_pid[pid_k][sp].to(device=x_in.device, dtype=x_in.dtype)
                                                     dy = _apply_linear_delta(_m, x_in, dW).float()
-                                                    if dy.ndim == 3 and dy.shape[0] == bs_cur and dy.shape[1] == Sc:
+                                                    if dy.ndim == 3 and dy.shape[0] == bs_cur and dy.shape[1] == Si:
                                                         dy = dy * vm_mb.unsqueeze(-1)
                                                     dy_by_sp.append((sp, uid_k, dy))
                                         if out.requires_grad:
@@ -1441,7 +1640,7 @@ def run_fisher_sensitivity(
                                             _accumulate_free_routing_energy(
                                                 ex_mod, xh.detach(), ti.detach(), tw.detach(),
                                                 c_dom_ids[i:j], n_experts, cnt_acc, e_dn_acc, e_gu_acc, w_dn_col_e,
-                                                valid_mask=c_vm_dev[i:j],
+                                                valid_mask=c_vm_dev[i:j, :Si],
                                             )
                                     if out.requires_grad:
                                         out.register_hook(lambda g: g_ex_mb.append(g.detach()))
@@ -1449,32 +1648,41 @@ def run_fisher_sensitivity(
 
                             if rtap is not None:
                                 rtap.reset_chunk()
+                            prev_det = torch.are_deterministic_algorithms_enabled()
+                            prev_warn = torch.is_deterministic_algorithms_warn_only_enabled()
                             try:
+                                # Force deterministic FlashAttention backward (eliminates dQ atomicAdd drift).
+                                if dev.type == "cuda":
+                                    torch.use_deterministic_algorithms(True, warn_only=False)
                                 with torch.enable_grad():
-                                    yb = run_app(arch, lmod, l_i, xb, c_ids[i:j], app_idx, is_looped)
+                                    yb = run_app(arch, lmod, l_i, xb, c_ids[i:j, :Si], app_idx, is_looped)
                                 ex_out_dim = int(ex_mod.down_proj.shape[1]) if (has_fused_ex and ex_mod is not None) else int(arch.D)
                                 g_ex_all = (
-                                    torch.zeros((n_probes, bs_cur, Sc, ex_out_dim), dtype=dtype, device=dev)
+                                    torch.zeros((n_probes, bs_cur, Si, ex_out_dim), dtype=dtype, device=dev)
                                     if (has_fused_ex and ex_cap) else None
                                 )
                                 for p_idx in range(n_probes):
                                     cur_p_box[0] = p_idx
                                     g_ex_mb.clear()
                                     (dx,) = torch.autograd.grad(
-                                        yb, (xb,), grad_outputs=G_cur[p_idx, i:j],
+                                        yb, (xb,), grad_outputs=G_cur[p_idx, i:j, :Si],
                                         retain_graph=(p_idx < n_probes - 1),
                                     )
-                                    G_cur[p_idx, i:j].copy_(dx)
+                                    G_cur[p_idx, i:j, :Si].copy_(dx)
+                                    if Si < Sc:
+                                        G_cur[p_idx, i:j, Si:].zero_()
                                     if g_ex_all is not None and g_ex_mb:
-                                        g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Sc, -1))
+                                        g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
                                     del dx
                             finally:
+                                if dev.type == "cuda":
+                                    torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
                                 for h in handles:
                                     h.remove()
                             if rtap is not None:
-                                rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j])
+                                rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
 
-                            if not torch.isfinite(G_cur[:, i:j]).all():
+                            if not torch.isfinite(G_cur[:, i:j, :Si]).all():
                                 raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
 
                             # Score fused 3D MoE experts (both gate_up & down units + per-expert Fisher)
@@ -1484,7 +1692,7 @@ def run_fisher_sensitivity(
                                     x_flat = xh.reshape(-1, xh.shape[-1])
                                     idx_flat = ti.reshape(-1, ti.shape[-1])
                                     wts_flat = tw.reshape(-1, tw.shape[-1])
-                                    T_mb, K_top = int(idx_flat.shape[0]), int(idx_flat.shape[1])
+                                    T_mb, K_top = int(idx_flat.shape[0]), int(idx_flat.shape[-1])
                                     flat_e = idx_flat.reshape(-1).long()
                                     order = torch.argsort(flat_e, stable=True)
                                     counts = torch.bincount(flat_e, minlength=n_experts)[:n_experts]
@@ -1493,9 +1701,9 @@ def run_fisher_sensitivity(
                                     wts_sorted = wts_flat.reshape(-1).index_select(0, order)
                                     exp_sorted = flat_e.index_select(0, order)
                                     x_sorted = x_flat.index_select(0, tok_sorted)
-                                    row_of_tok = torch.arange(bs_cur, device=dev).unsqueeze(1).expand(bs_cur, Sc).reshape(-1)
+                                    row_of_tok = torch.arange(bs_cur, device=dev).unsqueeze(1).expand(bs_cur, Si).reshape(-1)
                                     row_sorted = row_of_tok.index_select(0, tok_sorted)
-                                    vm_sorted = c_vm_dev[i:j].reshape(-1).index_select(0, tok_sorted)
+                                    vm_sorted = c_vm_dev[i:j, :Si].reshape(-1).index_select(0, tok_sorted)
                                     dom_sorted = dom_of_row[i:j].index_select(0, row_sorted)
 
                                     # Record valid per-domain expert hits
@@ -1514,8 +1722,8 @@ def run_fisher_sensitivity(
                                         ex_mod, x_sorted, W_gu_clean, W_dn_clean, offs, wts_sorted, counts,
                                     )
                                     g_flat = g_ex_all.reshape(n_probes, T_mb, -1)
-                                    bkey = (exp_sorted * bs_cur + row_sorted).unsqueeze(0).expand(n_probes, -1)
-                                    de_key = (dom_sorted * n_experts + exp_sorted).unsqueeze(0).expand(n_probes, -1)
+                                    bkey_1d = exp_sorted * bs_cur + row_sorted
+                                    de_key_1d = dom_sorted * n_experts + exp_sorted
                                     vm_f_s = vm_sorted.float()
 
                                     for kind_k, uid_k, is_gu in (("gate_up", gu_uid, True), ("down", dn_uid, False)):
@@ -1544,28 +1752,28 @@ def run_fisher_sensitivity(
                                                     dots[p_idx, s0:s1] = (ga * dc).sum(dim=-1) * vc
                                             del delta_s
 
-                                            # Signed coherent per-expert per-row [P, E, bs_cur]
-                                            a_er = torch.zeros((n_probes, n_experts * bs_cur), dtype=torch.float64, device=dev)
-                                            a_er.scatter_add_(1, bkey, dots.double())
-                                            a_er = a_er.view(n_probes, n_experts, bs_cur)
+                                            # Signed coherent per-expert per-row [P, E, bs_cur] (deterministic FP64, zero atomicAdd)
+                                            a_er_np = _det_scatter_add_2d_f64(
+                                                n_probes, n_experts * bs_cur, bkey_1d, dots.double()
+                                            ).reshape(n_probes, n_experts, bs_cur)
                                             # Layer total coherent per-row: sum over experts -> add to signed a_unit!
-                                            a_unit_by_spec[sp][uid_k][:, c0 + i : c0 + j] += a_er.sum(dim=1).cpu().numpy()
+                                            a_unit_by_spec[sp][uid_k][:, c0 + i : c0 + j] += a_er_np.sum(axis=1)
 
                                             if sp == ref_spec:
                                                 if eff_exp_accum == "coherent":
                                                     if ls not in exp_signed_coh[kind_k]:
                                                         exp_signed_coh[kind_k][ls] = np.zeros((n_probes, n_experts, B), dtype=np.float64)
-                                                    exp_signed_coh[kind_k][ls][:, :, c0 + i : c0 + j] += a_er.cpu().numpy()
+                                                    exp_signed_coh[kind_k][ls][:, :, c0 + i : c0 + j] += a_er_np
                                                 else:
-                                                    inc_de = torch.zeros((n_probes, len(domains) * n_experts), dtype=torch.float64, device=dev)
-                                                    inc_de.scatter_add_(1, de_key, dots.double().pow(2))
-                                                    inc_np = inc_de.view(n_probes, len(domains), n_experts).mean(dim=0).cpu().numpy()
+                                                    inc_np = _det_scatter_add_2d_f64(
+                                                        n_probes, len(domains) * n_experts, de_key_1d, dots.double().pow(2)
+                                                    ).reshape(n_probes, len(domains), n_experts).mean(axis=0)
                                                     for di, dom in enumerate(domains):
                                                         if ls not in exp_incoh_dom_acc[kind_k][dom]:
                                                             exp_incoh_dom_acc[kind_k][dom][ls] = np.zeros(n_experts, dtype=np.float64)
                                                         exp_incoh_dom_acc[kind_k][dom][ls] += inc_np[di]
-                                                    del inc_de
-                                            del dots, a_er
+                                                    del inc_np
+                                            del dots, a_er_np
                                     del y_clean_s, g_flat, g_ex_all
                             del xb, yb
 
@@ -1642,7 +1850,9 @@ def run_fisher_sensitivity(
             "domains": domains,
             **({"distinct_sessions": int(manifest_distinct_sessions)} if manifest_distinct_sessions else {}),
             **({"domain_weights": manifest_domain_weights} if manifest_domain_weights is not None else {}),
+            "domain_weighting": dw_mode,
             "row_domains": row_domains,
+            "row_session_ids": row_session_ids,
             "row_global_ids": my_pos,
             "row_scored_tokens": [int(round(x)) for x in row_scored_tokens.tolist()],
             "kl_mask": kl_summary,
@@ -1700,6 +1910,8 @@ def run_fisher_sensitivity(
         kl_mask_summary=kl_summary,
         domain_weights=manifest_domain_weights,
         distinct_sessions=manifest_distinct_sessions,
+        domain_weighting=dw_mode,
+        row_session_ids=row_session_ids,
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -1746,7 +1958,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         for k in (
             "model", "ref_spec", "specs", "probes", "seed", "seq_len", "n_layers", "n_experts",
             "unit_uids", "has_head", "within_layer_mode", "expert_accum_mode", "eb_k0",
-            "domain_weights", "kl_mask",
+            "domain_weights", "domain_weighting", "kl_mask",
         ):
             if doc.get(k) != ref.get(k):
                 raise FisherSensitivityError(f"merge_fisher_shards: shard {doc.get('shard')} mismatch on {k!r}")
@@ -1767,6 +1979,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         )
 
     row_domains: list[str] = []
+    row_session_ids_merged: list[str] = []
     row_scored_tokens = np.zeros(total_rows, dtype=np.float64)
     a_unit_by_spec: dict[str, dict[str, np.ndarray]] = {
         sp: {uid: np.zeros((n_probes, total_rows), dtype=np.float64) for uid in unit_uids} for sp in specs
@@ -1775,9 +1988,14 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         {DEFAULT_HEAD_SPEC: np.zeros((n_probes, total_rows), dtype=np.float64)} if has_head else None
     )
 
-    for out_r, (_gid, di, loc_r) in enumerate(row_records):
+    for out_r, (gid, di, loc_r) in enumerate(row_records):
         doc = docs[di]
         row_domains.append(str(doc["row_domains"][loc_r]))
+        rsids = doc.get("row_session_ids")
+        if isinstance(rsids, list) and loc_r < len(rsids):
+            row_session_ids_merged.append(str(rsids[loc_r]))
+        else:
+            row_session_ids_merged.append(f"row_{gid}")
         row_scored_tokens[out_r] = float(doc["row_scored_tokens"][loc_r])
         for sp in specs:
             for uid in unit_uids:
@@ -1857,6 +2075,8 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         kl_mask_summary=ref.get("kl_mask"),
         domain_weights=ref.get("domain_weights"),
         distinct_sessions=(int(ref["distinct_sessions"]) if ref.get("distinct_sessions") else None),
+        domain_weighting=str(ref.get("domain_weighting") or "session"),
+        row_session_ids=row_session_ids_merged,
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1891,7 +2111,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
-    p.add_argument("--domain-weighting", default="auto", choices=["auto", "off"])
+    p.add_argument("--domain-weighting", default="session", choices=["session", "auto", "off"])
     return p
 
 
@@ -1950,7 +2170,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--max-host-ram", str(max_host_ram_b)]
     if a.single_node:
         base_av.append("--single-node")
-    if a.domain_weighting != "auto":
+    if a.domain_weighting != "session":
         base_av += ["--domain-weighting", str(a.domain_weighting)]
 
     shards, shard_dirs = [], []

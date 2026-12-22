@@ -69,19 +69,23 @@ def add_targeting_arguments(
                             "(run 'fitq collect' first)")
     g_opt.add_argument("--fast-conversion", action="store_true",
                        help="Faster conversion (~40%% shorter) with minimal quality impact")
-    g_opt.add_argument("--vision", choices=list(automap.VALID_VISION), default="int8",
-                       help="Vision-tower weights on VLMs: omit | int8 (default) | exact")
+    g_opt.add_argument("--table", default=None, metavar="exact|int8|fq2..fq6",
+                       type=lambda s: s.strip().lower(), choices=automap.valid_table_modes(DEFAULT_FORMAT),
+                       help="Host-side lookup table storage (required in 'fitq convert' when model has a table, "
+                            "e.g. PLE/Engram): exact | int8 | fq2..fq6")
+    g_opt.add_argument("--drafter", "--mtp", dest="drafter", default=automap.rules.DRAFTER_DEFAULT,
+                       metavar="fq6|fq5|fq4|int8|exact|omit",
+                       help="Built-in drafter (MTP/NextN/EAGLE) storage: fq6 (default) | fq5 | fq4 | int8 | exact | omit")
+    g_opt.add_argument("--vision", default=automap.rules.VISION_DEFAULT,
+                       metavar="fq6|fq5|fq4|int8|exact|omit",
+                       help="Vision-tower storage on VLMs: fq6 (default) | fq5 | fq4 | int8 | exact | omit")
 
     g_adv.add_argument("--bits", type=_bits_arg, default=None, metavar="BITS",
                        help=H("Uniform bit-width across all layers (e.g. 2, 2.5, 3, 3.5, 4, 5, 6)"))
     g_adv.add_argument("--max-expert-codes", dest="max_expert_codes_per_layer", type=int, default=None, metavar="{0,1,2,3}",
                        help=H("MoE allocator: max distinct routed-expert widths per layer (default: 3; 1=uniform, 0=unconstrained)"))
-    g_adv.add_argument("--mtp", choices=list(automap.VALID_MTP), default="keep",
-                       help=H("Built-in MTP drafting block: keep (default) | omit"))
-    g_adv.add_argument("--embedding", choices=list(automap.VALID_EMBEDDING_20), default="int8row",
-                       help=H("Token embedding storage: int8row (default) | fq2..fq6 | exact"))
-    g_adv.add_argument("--table", choices=list(automap.VALID_TABLE_20), default=automap.rules.TABLE_DEFAULT,
-                       help=H("Host-side lookup table storage: int8row (default) | fq2..fq6 | exact"))
+    g_adv.add_argument("--embedding", default="int8", metavar="int8|fq2..fq6|exact",
+                       help=H("Token embedding storage: int8 (default) | fq2..fq6 | exact"))
     g_adv.add_argument("--single-node", action="store_true",
                        help=H("Allow wider input rotations for single-node serving (default stays multi-node TP safe)"))
     g_adv.add_argument("--sensitivity", default=None, metavar="DIR",
@@ -114,6 +118,17 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         error_cls=PlanError,
     )
 
+    from fitq.budget.inspect_model import (
+        normalize_drafter_mode, normalize_embedding_mode, normalize_table_mode, normalize_vision_mode,
+    )
+    raw_drafter = getattr(a, "drafter", None)
+    if raw_drafter is None:
+        raw_drafter = getattr(a, "mtp", automap.rules.DRAFTER_DEFAULT)
+    drafter_mode = normalize_drafter_mode(raw_drafter)
+    vision_mode = normalize_vision_mode(getattr(a, "vision", automap.rules.VISION_DEFAULT))
+    embedding_mode = normalize_embedding_mode(getattr(a, "embedding", "int8"))
+    table_mode = normalize_table_mode(getattr(a, "table", None))
+
     return {
         "target_gb": target_gb_val,
         "bpw": a.bpw,
@@ -121,10 +136,11 @@ def parse_targeting_options(a: argparse.Namespace) -> dict:
         "max_expert_codes_per_layer": mode_res["max_expert_codes_per_layer"],
         "personalize": mode_res["personalize"],
         "expert_safe_floor": mode_res["expert_safe_floor"],
-        "vision": a.vision,
-        "mtp": a.mtp,
-        "embedding": str(getattr(a, "embedding", "int8row") or "int8row"),
-        "table": str(getattr(a, "table", automap.rules.TABLE_DEFAULT) or automap.rules.TABLE_DEFAULT),
+        "vision": vision_mode,
+        "drafter": drafter_mode,
+        "mtp": drafter_mode,
+        "embedding": embedding_mode,
+        "table": table_mode,
         "tp_safe": 1,
         "rot_in_sharded_max": rot_in_sharded_max,
         "single_node": single_node,
@@ -193,10 +209,11 @@ def format_plan_table(plan: dict) -> str:
         )
     if s.get("has_mtp"):
         mtp_gb = float(s.get("mtp_disk_gb", 0.0))
+        dft_m = s.get("drafter_mode") or s.get("mtp_mode") or "fq6"
         vis_parts.append(
-            f"{mtp_gb:.2f} GB MTP/drafting"
-            if s.get("mtp_mode") != "omit" and mtp_gb > 0.0
-            else "MTP omitted"
+            f"{mtp_gb:.2f} GB drafter ({dft_m})"
+            if dft_m != "omit" and mtp_gb > 0.0
+            else "drafter omitted"
         )
     vis_note = ("includes " + ", ".join(vis_parts)) if vis_parts else "text-only model"
     tp_str = ", ".join(f"TP={n}" for n in s["native_tp"])
@@ -229,7 +246,8 @@ def format_plan_table(plan: dict) -> str:
         f"  {'On-disk size (calculated):':30s} {s['disk_gb']:7.2f} GB  ({vis_note})",
         *(
             [
-                f"  {'GPU weights / Host tables:':30s} {gpu_gb:7.2f} GB GPU + {host_tbl_gb:.2f} GB host tables ({s.get('table_mode', 'int8row')})"
+                f"  {'GPU weights / Host tables:':30s} {gpu_gb:7.2f} GB GPU + {host_tbl_gb:.2f} GB host tables "
+                f"({'int8' if s.get('table_mode') == 'int8row' else s.get('table_mode', 'exact')})"
             ]
             if host_tbl_gb > 0.0
             else []

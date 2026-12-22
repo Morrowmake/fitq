@@ -533,6 +533,7 @@ def _pack_single_bucket(
     doc_ids: list[str] | None = None,
     bucket_sd: str | None = None,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+    endings: dict | None = None,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[Any, ...]], list[int]]:
     """Build single-document right-padded ``seq_len`` rows with aligned ``kl_mask`` for one bucket."""
     order, strat_keys = _stratified_doc_order(len(texts), sub_langs, rng)
@@ -580,6 +581,13 @@ def _pack_single_bucket(
             sl_key = (doc_sl if (isinstance(doc_sl, str) and doc_sl) else "") if strat_keys is not None else ""
             if n_tok >= seq_len:
                 w0 = select_chat_window_start(dmask, seq_len, doc_ids=ids, tok=tok) if is_chat_doc else 0
+                # A short reply can fall below the ordinary window-shift threshold.
+                # Rescue it only if the chosen window has no predictable target.
+                # Leave genuinely prompt-only documents masked for input calibration.
+                if is_chat_doc and not any(dmask[w0+1:w0+seq_len]):
+                    target = next((i for i, flag in enumerate(dmask) if i and flag), None)
+                    if target is not None:
+                        w0 = min(n_tok-seq_len, max(0, target-seq_len//2))
                 item0: RowRec = (ids[w0 : w0 + seq_len], dmask[w0 : w0 + seq_len], meta, seq_len)
                 if is_chat_doc and window_truncates_inside_think(item0[0], item0[1], tok):
                     # Demote chat docs whose seq_len window cuts off mid-<think> behind complete replies.
@@ -589,12 +597,21 @@ def _pack_single_bucket(
                     first_unbroken_by_sl[sl_key].append(item0)
                 else:
                     first_unbroken.append(item0)
+                scored_chat = is_chat_doc and any(item0[1][1:])
                 chunks: list[RowRec] = [
                     (ids[co : co + seq_len], dmask[co : co + seq_len], meta, seq_len)
                     for co in range(w0 + seq_len, n_tok - seq_len + 1, seq_len)
+                    if not scored_chat or any(dmask[co+1:co+seq_len])
                 ]
                 if chunks:
                     extra_doc_chunks.append(chunks)
+                if endings is not None and doc_rid and doc_rid not in endings:
+                    # Retain only a disjoint final fragment. It must have its own
+                    # context and enough answer targets to stand alone.
+                    start = n_tok - (n_tok-w0) % seq_len
+                    if (n_tok-start >= 128 and sum(dmask[start+64:]) >= 64
+                            and any(dmask[start-seq_len+1:start])):
+                        endings[doc_rid] = (ids[start:], [False]*64 + dmask[start+64:], meta)
                 if strat_keys is None and cap is not None and len(first_unbroken) >= cap:
                     break
             else:
@@ -658,6 +675,7 @@ def _pack_category_rows_with_masks(
     chat_docs: list[StructuredDoc | None] | None = None,
     doc_ids: list[str] | None = None,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+    endings: dict | None = None,
 ) -> tuple[list[list[int]], list[list[bool]], list[bool], list[tuple[Any, ...]], list[int]]:
     """Build single-doc rows of one category stratified across sub-domains and sub-langs with aligned ``kl_mask``."""
     n = len(texts)
@@ -671,7 +689,7 @@ def _pack_category_rows_with_masks(
         return _pack_single_bucket(
             texts, tok, seq_len, rng, max_rows=max_rows, batch_size=batch_size,
             sub_langs=sub_langs, sub_domains=sub_domains, chat_docs=chat_docs, doc_ids=doc_ids, bucket_sd=single_sd,
-            raw_burn_in=raw_burn_in,
+            raw_burn_in=raw_burn_in, endings=endings,
         )
 
     assert sub_domains is not None
@@ -702,7 +720,7 @@ def _pack_category_rows_with_masks(
             chat_docs=([chat_docs[i] for i in idxs] if chat_docs is not None else None),
             doc_ids=([doc_ids[i] for i in idxs] if doc_ids is not None else None),
             bucket_sd=(k if k else None),
-            raw_burn_in=raw_burn_in,
+            raw_burn_in=raw_burn_in, endings=endings,
         )
 
     packed_sd = {k: _pack_sd(k, sd_init_caps[k]) for k in sd_keys}
@@ -817,6 +835,35 @@ def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
     return man
 
 
+def _coverage_endings(pool, selected, shortfall, limit, width, pad_id):
+    """Spend the fewest extra rows possible, never displacing a normal window."""
+    if shortfall <= 0 or limit <= 0 or not pool:
+        return []
+    from array import array
+
+    def digest(row):
+        return hashlib.sha256(array("q",row)).digest()
+
+    seen = {digest(row[:n]) for _,row,_,_,_,_,n,_ in selected}
+    parents = {(c,did) for c,_,_,_,_,_,n,did in selected if n==width}
+    available = [(c,row,mask,meta) for c,ends in pool.items()
+                 for did,(row,mask,meta) in ends.items() if (c,did) in parents]
+    out = []
+    used = set()
+    for c,row,mask,(sd,sl,did) in sorted(available,key=lambda item:-len(item[1])):
+        key = digest(row)
+        if key in seen or did in used:
+            continue
+        seen.add(key)
+        used.add(did)
+        n = len(row)
+        out.append((c,row+[pad_id]*(width-n),mask+[False]*(width-n),True,sd,sl,n,did))
+        shortfall -= n
+        if shortfall <= 0 or len(out) >= limit:
+            break
+    return out
+
+
 def ingest_calibration_text(
     specs: str | list[str] | tuple[str, ...],
     model_dir: Path | str,
@@ -841,6 +888,7 @@ def ingest_calibration_text(
     pad_coverage_from_default: bool = True,
     default_coverage_path: Path | str | None = None,
     raw_burn_in: int = DEFAULT_RAW_BURN_IN,
+    coverage_endings: bool = False,
 ) -> dict:
     """Ingest calibration text into ``out_dir/tokens.pt`` + ``out_dir/manifest.json`` (deterministic & resumable).
 
@@ -851,6 +899,8 @@ def ingest_calibration_text(
     stitching, ``row_lengths`` persisted in ``manifest.json``, ``valid_mask.pt`` written,
     ``kl_mask[r, row_len:] == False``, and automatic active-token budget parity via
     ``target_tokens`` / ``max_rows``.
+    With ``coverage_endings=True``, shortfalls in extra coverage may use
+    non-overlapping document endings after exhausting ordinary windows.
     """
     parsed = parse_text_specs(specs)
     if len(parsed) == 1 and parsed[0][0] is None and is_prebuilt_calib_dir(parsed[0][1]):
@@ -890,7 +940,8 @@ def ingest_calibration_text(
     tok_identity = _tokenizer_identity(model_path, tok)
     sig_payload: dict[str, Any] = {
         "format": INGEST_FORMAT,
-        "packing_v": 7,
+        "packing_v": 8,
+        "coverage_endings": bool(coverage_endings),
         "pack_mode": pack_mode_s,
         "sources": src_meta,
         "tokenizer": tok_identity,
@@ -989,6 +1040,7 @@ def ingest_calibration_text(
     rng = random.Random(seed)
     PackedRow = tuple[list[int], list[bool], bool, str | None, str | None, int, str | None]
     packed_by_cat: dict[str, list[PackedRow]] = {}
+    ending_pool = {}
     any_capped_unweighted = False
     for cat in sorted(by_cat):
         if len(by_cat) == 1 or weights is not None:
@@ -1007,6 +1059,7 @@ def ingest_calibration_text(
             chat_docs=by_cat_docs[cat],
             doc_ids=by_cat_doc_ids[cat],
             raw_burn_in=eff_raw_burn_in,
+            endings=ending_pool.setdefault(cat,{}) if coverage_endings and want_extra else None,
         )
         if weights is None and len(by_cat) > 1 and len(cat_rows) >= cap_c:
             any_capped_unweighted = True
@@ -1072,14 +1125,23 @@ def ingest_calibration_text(
         selected_extra_user.extend((cat, *row_t) for row_t in packed_by_cat[cat][n_base : n_base + n_ext])
 
     selected_extra_padded: list[TaggedRow] = []
+    selected_endings: list[TaggedRow] = []
     coverage_padded_rows = 0
     coverage_pad_source: str | None = None
     if eff_target_base_tokens > 0:
         extra_tok_got = sum(x[6] for x in selected_extra_user)
+        if ending_pool and extra_tok_got < eff_target_extra_tokens:
+            selected_endings = _coverage_endings(
+                ending_pool, selected_base + selected_extra_user, eff_target_extra_tokens-extra_tok_got,
+                eff_max_extra_rows-len(selected_extra_user), int(seq_len), resolve_pad_token_id(tok),
+            )
+            for item in selected_endings:
+                cat_counts[item[0]] += 1
+                extra_tok_got += item[6]
         extra_tok_shortfall = max(0, eff_target_extra_tokens - extra_tok_got)
         extra_shortfall = (
             int(math.ceil(extra_tok_shortfall / float(seq_len)))
-            if (extra_tok_shortfall > 0 and len(selected_extra_user) < eff_max_extra_rows)
+            if (extra_tok_shortfall > 0 and len(selected_extra_user)+len(selected_endings) < eff_max_extra_rows)
             else 0
         )
     else:
@@ -1089,9 +1151,9 @@ def ingest_calibration_text(
 
     if want_extra > 0 and extra_shortfall > 0:
         if not pad_coverage_from_default:
-            total_got = len(selected_base) + len(selected_extra_user)
+            total_got = len(selected_base) + len(selected_extra_user) + len(selected_endings)
             detail = (
-                f"base={len(selected_base)}/{int(rows)}, extra_coverage={len(selected_extra_user)}/{want_extra}, "
+                f"base={len(selected_base)}/{int(rows)}, extra_coverage={len(selected_extra_user)+len(selected_endings)}/{want_extra}, "
                 f"shortfall={extra_shortfall} extra coverage row(s)"
             )
             if base_shortfall > 0:
@@ -1116,10 +1178,10 @@ def ingest_calibration_text(
                     if nt:
                         user_norms.add(nt)
                         user_shingles.update(_dedup_shingles(nt, k=100, stride=25))
-            existing_row_keys = {tuple(row[1]) for row in selected_base}
+            existing_row_keys = {tuple(row[1]) for row in selected_base + selected_endings}
             existing_row_keys.update(tuple(row[1]) for row in selected_extra_user)
 
-            pad_row_cap = eff_max_extra_rows - len(selected_extra_user)
+            pad_row_cap = eff_max_extra_rows - len(selected_extra_user) - len(selected_endings)
             pad_max_chars = max(64 << 20, max(extra_shortfall, pad_row_cap) * int(seq_len) * 20)
             pad_by_cat: dict[str, list[str]] = {}
             pad_by_cat_docs: dict[str, list[StructuredDoc | None]] = {}
@@ -1200,7 +1262,7 @@ def ingest_calibration_text(
     rng.shuffle(selected_extra_user)
     rng.shuffle(selected_extra_padded)
     # Keep user --text extra coverage rows ahead of padded rows so MoE early-stop consumes on-policy rows first!
-    selected_extra = selected_extra_user + selected_extra_padded
+    selected_extra = selected_extra_user + selected_endings + selected_extra_padded
     all_tagged = selected_base + selected_extra
     all_rows = [r for _, r, _, _, _, _, _, _ in all_tagged]
     all_masks = [m for _, _, m, _, _, _, _, _ in all_tagged]
@@ -1228,7 +1290,9 @@ def ingest_calibration_text(
     valid_mask_sha = hashlib.sha256(valid_mask_tensor.numpy().tobytes()).hexdigest()
     ids_sha = hashlib.sha256(tensor.numpy().tobytes()).hexdigest()
     mask_sha = hashlib.sha256(mask_tensor.numpy().tobytes()).hexdigest()
-    kl_scored_tok = int(mask_tensor.sum().item())
+    # The first token has no preceding logit within its window.
+    targets = mask_tensor[:, 1:].sum(dim=1)
+    kl_scored_tok = int(targets.sum().item())
     kl_total_tok = int(sum(row_lengths))
 
     long_rows_ids, long_row_lens, long_row_cats, long_row_sds = (
@@ -1329,6 +1393,7 @@ def ingest_calibration_text(
         "extra_coverage_rows": len(selected_extra),
         "coverage_padded_rows": int(coverage_padded_rows),
         "coverage_pad_source": coverage_pad_source,
+        "coverage_ending_rows": len(selected_endings),
         "pad_coverage_from_default": bool(pad_coverage_from_default),
         "unbroken_rows": int(total_unbroken_rows),
         "stitched_rows": int(total_stitched_rows),
@@ -1344,6 +1409,8 @@ def ingest_calibration_text(
         "domain_weights": weights,
         "sources": src_meta,
         "kl_scored_tokens": kl_scored_tok,
+        "kl_mask_tokens": int(mask_tensor.sum().item()),
+        "zero_target_rows": int((targets == 0).sum().item()),
         "kl_total_tokens": kl_total_tok,
         "kl_scored_fraction": round(float(kl_scored_tok) / float(max(1, kl_total_tok)), 6),
         "raw_burn_in": eff_raw_burn_in,

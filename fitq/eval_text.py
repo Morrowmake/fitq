@@ -967,7 +967,7 @@ def build_eval_parser(
     p.add_argument("--orig", default=None, help=argparse.SUPPRESS)
     p.add_argument("--quant", default=None, help=argparse.SUPPRESS)
     g_core.add_argument("--eval-set", dest="text", action="append", required=False, default=None, metavar="SRC",
-                        help="Custom held-out evaluation set (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 6-domain held-out set)")
+                        help="Custom held-out evaluation set (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 7-domain held-out set)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--full", action="store_true",
                         help=(

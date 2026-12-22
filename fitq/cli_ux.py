@@ -244,7 +244,7 @@ def format_convert_preflight_card(
     else:
         shard_line = "Single shard (model.safetensors)"
 
-    calib_line = calib_desc or "Built-in 6-domain pack (offline)"
+    calib_line = calib_desc or "Built-in 7-domain pack (offline)"
 
     if eta_info is None:
         kept_gpu_p = int(am.get("kept_gpu_params") or plan.get("total_params") or 0)

@@ -106,13 +106,13 @@ def test_bundled_self_calib_seeds_zero_assistant_turns_and_valid_user_prompts(tm
             user_texts = [str(m.get("content", "")).strip() for m in msgs if str(m.get("role", "")).strip().lower() == "user"]
             assert user_texts and any(user_texts), f"line {lineno} ({obj.get('id')}): empty user prompt"
 
-    assert n_records == man["self_calib_seeds"]["records"] == 1950
+    assert n_records == man["self_calib_seeds"]["records"] == 2340
     loaded_calib = sc.load_prompt_seeds(split="calib")
     loaded_eval = sc.load_prompt_seeds(split="eval")
     loaded_all = sc.load_prompt_seeds(split="all")
-    assert len(loaded_calib) == 1750
-    assert len(loaded_eval) == 200
-    assert len(loaded_all) == 1950
+    assert len(loaded_calib) == 2100
+    assert len(loaded_eval) == 240
+    assert len(loaded_all) == 2340
     assert {r["id"] for r in loaded_calib}.isdisjoint({r["id"] for r in loaded_eval})
 
     # Planted-fault control: seed file with an assistant turn MUST refuse by default

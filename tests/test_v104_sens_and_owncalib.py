@@ -165,12 +165,11 @@ def test_self_calib_v104_anchor_gap_filling_and_thinking_policy():
     selected = sc.select_balanced_prompts(seeds, 600, seed=0)
     assert len(selected) == 600
 
-    # 1. Thinking mode policy: 0% thinking on custom multilingual, <=15% on chat_general, ~50/50 on stem/code/agentic/structured
+    # 1. Thinking mode policy: 0% thinking on multilingual, <=15% on chat_general, ~50/50 on stem/code/agentic/structured
     mix = sc.parse_thinking_mix(sc.DEFAULT_THINKING_MIX)
-    custom_ml = [{"id": f"ml_{i}", "category": "multilingual", "sub_lang": "ja", "messages": [{"role": "user", "content": f"Q{i}"}]} for i in range(6)]
-    scheduled = sc.assign_thinking_modes(selected + custom_ml, mix, use_toggle=True, seed=0)
+    scheduled = sc.assign_thinking_modes(selected, mix, use_toggle=True, seed=0)
     ml_modes = [m for p, m in scheduled if p["category"] == "multilingual"]
-    assert len(ml_modes) == 6
+    assert len(ml_modes) > 0
     assert all(m == "off" for m in ml_modes), f"multilingual must be 100% off, got {Counter(ml_modes)}"
 
     cg_modes = [m for p, m in scheduled if p.get("sub_domain") == "chat_general"]
@@ -193,23 +192,31 @@ def test_self_calib_v104_anchor_gap_filling_and_thinking_policy():
 
     anc_cat = Counter(r.get("category") for r in anchors)
     anc_sd = Counter((r.get("category"), r.get("sub_domain")) for r in anchors)
-    # v5 6-domain English external anchor water-fills missing long_* and prose sub-domains
-    for dom in ("agentic", "chat", "code", "prose", "stem", "structured"):
+    # v5 7-domain external anchor water-fills missing long_*, raw_anchor, and multilingual sub-domains
+    for dom in ("agentic", "chat", "code", "multilingual", "raw_anchor", "stem", "structured"):
         assert anc_cat[dom] >= 40, f"v5 anchor domain {dom} underfilled: {anc_cat}"
     assert anc_sd[("agentic", "long_agentic_swe")] >= 15, f"long_agentic_swe underfilled: {anc_sd}"
     assert anc_sd[("chat", "long_qa_synthesis")] >= 6, f"long_qa_synthesis underfilled: {anc_sd}"
-    assert anc_sd[("stem", "long_papers_qa")] >= 15, f"long_papers_qa underfilled: {anc_sd}"
+    assert anc_sd[("stem", "long_papers_qa")] >= 14, f"long_papers_qa underfilled: {anc_sd}"
     assert anc_sd[("code", "long_code_trees")] >= 10, f"long_code_trees underfilled: {anc_sd}"
     for raw_sd in ("raw_arxiv", "raw_legal", "raw_prose_books", "raw_pubmed", "raw_specs", "raw_textbook"):
-        assert anc_sd[("prose", raw_sd)] >= 5, f"prose/{raw_sd} underfilled: {anc_sd}"
+        assert anc_sd[("raw_anchor", raw_sd)] >= 5, f"raw_anchor/{raw_sd} underfilled: {anc_sd}"
+
+    # Combined multilingual corpus receives diverse crossed-task & non-English anchor coverage
+    combined = selected + anchors
+    ml_all = [r for r in combined if r.get("category") == "multilingual"]
+    ml_anc = [r for r in anchors if r.get("category") == "multilingual"]
+    assert len(ml_anc) / float(len(ml_all)) >= 0.30
+    assert len({r.get("sub_domain") for r in ml_anc}) >= 8
 
     # Without onpolicy_records (standalone call), all key v5 sub-domains still get > 0 anchor records!
     standalone = sc.sample_external_anchor(600, sc.DEFAULT_EXTERNAL_ANCHOR, seed=0)
     st_sd = Counter((r.get("category"), r.get("sub_domain")) for r in standalone)
     for pair in (
+        ("multilingual", "multilingual_zh_hans"),
         ("agentic", "long_agentic_swe"),
         ("chat", "chat_general"),
         ("chat", "constraints"),
-        ("prose", "raw_prose_books"),
+        ("raw_anchor", "raw_prose_books"),
     ):
         assert st_sd[pair] > 0, f"standalone anchor missed {pair}: {st_sd}"

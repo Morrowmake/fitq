@@ -324,12 +324,18 @@ def main(argv=None):
         raise SystemExit(f"--code / --bits / --effort: {e}") from None
     if abs(float(choice.bits_per_weight) - float(a.bits)) > 1e-6:
         raise SystemExit(f"--code {choice.name} is a {choice.bits_per_weight}-bit code, --bits is {a.bits}")
+    if a.vision == "int8":
+        a.vision = "plain8"
+    if a.table == "int8":
+        a.table = "int8row"
+    if a.embedding == "int8":
+        a.embedding = "int8row"
     mtp_choice = ends_choice("mtp", a.mtp, a.kernel, starts=getattr(a, "starts", 1))
     if a.mtp_code:   # explicit MTP code override when --mtp packed4 / keep
         if a.mtp != "packed4":
             raise SystemExit("--mtp-code: only with --mtp packed4")
         mtp_choice = ends_choice("mtp", a.mtp_code, a.kernel, starts=getattr(a, "starts", 1))
-    mtp_choice = None if mtp_choice in ("asshipped", "omit") else mtp_choice   # a CodeChoice: the drafting block packed
+    mtp_choice = None if mtp_choice in ("exact", "asshipped", "omit") else mtp_choice   # CodeChoice or "plain8"
     head_choice = ends_choice("head", a.head, a.kernel, starts=getattr(a, "starts", 1))
     head_choice = None if head_choice == "plain8" else head_choice
     a.table_choice = ends_choice("table", a.table, a.kernel, starts=getattr(a, "starts", 1))
@@ -379,7 +385,9 @@ def main(argv=None):
     else:
         if prot.mode != "off":   # recorded only when on: --protect off keeps the files (and signatures) before the rule
             rec["protect"] = prot.record()
-        log(f"protect {prot.mode}: file estimate {prot.file_bytes / 1e9:.2f} GB, tiny < {prot.tensor_frac:g} per "
+        _pbase = prot.tiny_base_bytes if prot.tiny_base_bytes is not None else prot.file_bytes
+        _pbase_s = (f", GPU protect base {_pbase / 1e9:.2f} GB" if int(_pbase) != int(prot.file_bytes) else "")
+        log(f"protect {prot.mode}: file estimate {prot.file_bytes / 1e9:.2f} GB{_pbase_s}, tiny < {prot.tensor_frac:g} per "
             f"tensor or < {prot.role_frac:g} per role, floor {prot.floor_bits}-bit when usage >= {prot.bulk_factor:g} x "
             f"bulk {prot.bulk_share:.4f}" + (" (auto)" if prot.mode == "auto" else "")
             + (f"; tiny test skips roles {','.join(prot.tiny_exempt)} (--protect-tiny-exempt)" if prot.tiny_exempt
@@ -499,7 +507,7 @@ def main(argv=None):
         load_or_infer_kl_mask as _load_or_infer_kl_mask,
     )
     _hout_kl_mode = getattr(a, "hout_kl_mask", "auto")
-    _hout_dw_mode = getattr(a, "hout_domain_weighting", "auto")
+    _hout_dw_mode = getattr(a, "hout_domain_weighting", "off")
     _exp_km = None
     if a.rounding != "onesided" and _hout_kl_mode == "auto":
         _exp_km, _ = _load_or_infer_kl_mask(a.text, base, model_dir=a.model)
@@ -517,7 +525,8 @@ def main(argv=None):
 
     sig_inputs = dict(recipe=rec, code=choice.describe(), kernels=kernel_sources(),
                       package={"version": fitq_version, "sha256": package_digest()},
-                      precision=precision, mtp_code=mtp_choice.describe() if mtp_choice is not None else None,
+                      precision=precision,
+                      mtp_code=(mtp_choice.describe() if isinstance(mtp_choice, CodeChoice) else (mtp_choice if mtp_choice == "plain8" else None)),
                       **({"role_codes": {r: c if isinstance(c, str) else c.describe()
                                          for r, c in sorted(role_choice.items())}}
                          if role_choice else {}),   # --role-code only: default runs keep their signature
@@ -531,7 +540,7 @@ def main(argv=None):
                       **({"hout_valid_mask_sha256": _exp_vm_sha} if _exp_vm_sha is not None else {}),
                       **({"hout_domain_weight_sha256": _exp_dw_sha} if _exp_dw_sha is not None else {}),
                       **({"hout_kl_mask_mode": _hout_kl_mode} if _hout_kl_mode != "auto" else {}),
-                      **({"hout_domain_weighting_mode": _hout_dw_mode} if _hout_dw_mode != "auto" else {}),
+                      **({"hout_domain_weighting_mode": _hout_dw_mode} if _hout_dw_mode != "off" else {}),
                       **({"capture_shards": a.capture_shards}   # --capture-shards K > 1 only: fitq.convert.runtime.capshard
                          if a.capture_shards > 1 else {}),
                       torch=torch.__version__, transformers=__import__("transformers").__version__)

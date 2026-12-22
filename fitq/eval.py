@@ -129,12 +129,13 @@ STANDARD_EVAL_DOMAINS: tuple[str, ...] = (
     "agentic",
     "code",
     "chat",
+    "multilingual",
     "stem",
     "structured",
-    "prose",
+    "raw_anchor",
 )
 EVAL_PRESETS: dict[str, int] = {
-    "full": 230,  # All bundled v5 English default_eval docs (208 @ 4K + 22 @ 16K)
+    "full": 288,  # All bundled v5 default_eval docs (266 @ 4K + 22 @ 16K)
 }
 _POSITION_BUCKETS: tuple[tuple[str, int, int], ...] = (
     ("0-2K", 0, 2048),

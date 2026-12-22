@@ -91,13 +91,17 @@ DRIVER_TO_HEAD_WIDTH: dict[str, str] = {
 }
 
 # Default end/storage policies:
-#   - embed_tokens = int8row (compressed in VRAM on CUDA & Metal)
-#   - PLE n-gram table = int8row (half BF16 size, host-side)
-#   - lm_head = plain8 when unmeasured (--alloc fast);
+#   - embed_tokens = int8row (compressed in VRAM on CUDA & Metal; CLI alias: int8)
+#   - host-side lookup table (PLE/Engram) = required via --table when present; internal fallback reference: int8row
+#   - vision tower = fq6 (H=I rotated 6-bit trellis on 16-aligned 2D weights, exact on 1D/conv/unaligned)
+#   - built-in drafter (MTP/NextN/EAGLE) = fq6 (calibrated 6-bit trellis)
+#   - lm_head = fq6 when unmeasured (--alloc fast, 16-aligned; int8row otherwise);
 #               allocatable across {fq4..fq6, plain8} when sensitivity-measured
 EMBEDDING_DEFAULT: str = "int8row"
 TABLE_DEFAULT: str = "int8row"
-HEAD_FAST_DEFAULT: str = "plain8"
+VISION_DEFAULT: str = "fq6"
+DRAFTER_DEFAULT: str = "fq6"
+HEAD_FAST_DEFAULT: str = "fq6"
 HEAD_SENSITIVITY_ALLOWED: tuple[str, ...] = ("fq4", "fq4p5", "fq5", "fq5p5", "fq6", "8")
 
 # Pinned roles (never quantized below their contract):
@@ -178,21 +182,24 @@ def allowed_widths_for_unit(
     Policies enforced:
       - ``mixer`` / ``ple_proj`` / ``indexer``: pinned to ``("8",)`` (plain8 contract).
       - Explicit ``role_widths`` constraints (when supplied for ``role``): strictly enforced.
-      - ``lm_head``: ``HEAD_SENSITIVITY_ALLOWED`` in sensitivity mode; ``("8",)`` in fast mode.
+      - ``lm_head``: ``HEAD_SENSITIVITY_ALLOWED`` in sensitivity mode; ``("fq6",)`` in fast mode.
       - Dense ``attn`` / ``linear_attn``: unlocked ``fq3p5..8`` (relaxes only when ``floor_relax > 0``).
-      - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``fq4..8`` (relaxes only when ``floor_relax > 0``).
+      - MoE ``attn`` / ``linear_attn`` / ``shared``: unlocked ``fq4..fq6`` in fast mode (relaxing ceiling
+        to ``8`` only if ``cap_level > 0``, and relaxing floor only when ``floor_relax > 0``); ``fq4..8`` in sensitivity mode.
       - ``L0`` / ``L_last`` soft collapse guard (``alloc == "fast"``, ``n_layers >= 2``):
         ``>= fq3p5`` when budget allows, relaxing step-by-step via ``end_floor_relax`` only if infeasible.
     """
-    _ = cap_level
     if role in PLAIN8_PINNED_ROLES:
         return ("8",)
     if role_widths and role in role_widths:
         return tuple(role_widths[role])
     if role == "lm_head":
-        return HEAD_SENSITIVITY_ALLOWED if alloc == "sensitivity" else ("8",)
+        return HEAD_SENSITIVITY_ALLOWED if alloc == "sensitivity" else ("fq6",)
 
-    hi_idx = WIDTH_ORDER.index("8")
+    if alloc == "fast" and is_moe and cap_level == 0 and role in ("attn", "linear_attn", "shared"):
+        hi_idx = WIDTH_ORDER.index("fq6")
+    else:
+        hi_idx = WIDTH_ORDER.index("8")
 
     # Role-specific floor
     if is_moe and role in ("attn", "linear_attn", "shared"):

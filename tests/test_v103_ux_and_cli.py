@@ -98,7 +98,9 @@ def test_expert_source_auto_smart_default_and_fallback(monkeypatch):
         arch_no.configure_expert_offload(mode="auto", source="mmap")
 
 
-def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path):
+def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path, monkeypatch):
+    # This is a dry plan. Simulate a fixed device list independently of the test runner's allocation.
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "0,1")
     mdir = _make_header_llama(tmp_path / "m")
     out = tmp_path / "out"
 

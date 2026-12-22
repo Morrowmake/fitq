@@ -379,6 +379,20 @@ def test_codes_fitq20_preset_monotonic_mse_and_beats_fitq10():
         probe_math.width_mse_map("9.9")
 
 
+def test_packedrow_budget_matches_serialized_stream_words():
+    from fitq.budget.memory import tensor_storage_bytes
+    from fitq.format.codes import CodeChoice
+    from fitq.format.tables import row_words
+
+    for code in ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6"):
+        choice = CodeChoice(code)
+        for dim in (96, 128, 256, 352, 2048):
+            expected = 7 * (4 * row_words(dim, choice.V, choice.kS) + 2)
+            assert tensor_storage_bytes((7, dim), "packedrow", bits=choice.bits_per_weight) == expected
+    with pytest.raises(ValueError):
+        tensor_storage_bytes((7, 128), "packedrow", bits=float("nan"))
+
+
 def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Path):
     # Build stub model WITH a host-side PLE n-gram table so --table pricing & forwarding are exercised end-to-end
     mdir = tmp_path / "tiny_qwen3_table"
@@ -433,6 +447,9 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     assert "t4" not in t20 and "t6" not in t20
     e20 = info_20["embed_bytes_by_mode"]
     assert e20["fq2"] < e20["fq4"] < e20["fq6"] < e20["int8row"] < e20["exact"]
+    # Lookup rows use one FP16 scale each, independent of linear-layer scale precision.
+    assert t20["fq4"] == 65536 * (hidden // 2 + 2)
+    assert e20["fq4"] == vocab * (hidden // 2 + 2)
 
     # 2. quantize --table fq4 / --embedding fq4 --dry-run succeeds & prices accurately
     def _run_q(*extra: str) -> subprocess.CompletedProcess:
@@ -460,7 +477,7 @@ def test_quantize_table_embedding_20_dev_and_cross_snapshot_refusal(tmp_path: Pa
     p_i8 = json.loads(r_i8.stdout)
     assert p_fq4["auto_width_map"]["host_table_gb"] < p_i8["auto_width_map"]["host_table_gb"]
 
-    r_emb = _run_q("--embedding", "fq4")
+    r_emb = _run_q("--table", "int8", "--embedding", "fq4")
     assert r_emb.returncode == 0, r_emb.stderr
     p_emb = json.loads(r_emb.stdout)
     assert p_emb["embedding"] == "fq4"

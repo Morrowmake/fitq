@@ -135,7 +135,7 @@ def _unrotate_weight_batch(
     return X.to(Wr_batch.dtype)
 
 
-_EXACT_SKIP_ROLES = frozenset({"table", "table_const", "vision", "mtp", "embedding", "head"})
+_EXACT_SKIP_ROLES = frozenset({"table_const", "vision", "mtp", "embedding", "head"})
 
 
 def _assign_param_tensor(p: torch.Tensor, val: torch.Tensor) -> None:
@@ -368,9 +368,6 @@ def _apply_hx_layer(
         if ent_ex.get("kind") != "exact":
             continue
         role_ex = str(ent_ex.get("role", ""))
-        if role_ex == "table":
-            # Stored kind == "exact": original host lookup is already bit-identical (zero-overhead fast path).
-            continue
         if role_ex in _EXACT_SKIP_ROLES:
             continue
         if layer_pfx is not None:
@@ -385,6 +382,13 @@ def _apply_hx_layer(
             if not m_ex:
                 continue
             short_ex = m_ex.group(1)
+        if role_ex == "table":
+            # "Exact" describes storage. The file can contain different values from the teacher.
+            if tname in handled_tbl_set:
+                applied += 1
+            elif skipped_tables is not None and tname not in skipped_tables:
+                skipped_tables.append(tname)
+            continue
         cands_ex = [short_ex] + [c for c in candidate_param_keys(short_ex, inv_local, renames) if c != short_ex]
         target_key = next((c for c in cands_ex if c in all_tensors), None)
         if target_key is None:
@@ -881,7 +885,7 @@ class HxTableRowCache:
 
 
 def _layer_quant_table_names(arch, hx: HxFile, layer_idx: int) -> list[str]:
-    """Sorted quantized (non-exact) host table tensor names in ``hx`` belonging to ``layer_idx``."""
+    """All stored lookup tables in the evaluated layer, including exact records."""
     st_obj = arch.st if hasattr(arch, "st") else None
     layer_pfx = (
         arch.layer_prefix(layer_idx)
@@ -894,7 +898,7 @@ def _layer_quant_table_names(arch, hx: HxFile, layer_idx: int) -> list[str]:
         if tname in skipped:
             continue
         ent = hx.tensors[tname]
-        if ent.get("role") != "table" or ent.get("kind") not in TABLE_KINDS:
+        if ent.get("role") != "table" or ent.get("kind") not in (*TABLE_KINDS, "exact"):
             continue
         if layer_pfx is not None:
             if not tname.startswith(layer_pfx):
@@ -925,10 +929,9 @@ def _hx_host_tables_ctx(
     permute_rows: bool = False,
     row_index_transform: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
 ):
-    """Bind on-demand ``hx.table_rows`` lookup for quantized host tables on ``layer_idx``.
+    """Bind on-demand ``hx.table_rows`` lookup for stored host tables on ``layer_idx``.
 
-    Yields ``(handled_table_names, cache_or_None)``. When ``layer_idx`` has no quantized host tables
-    (e.g. tables are ``exact`` or absent), yields ``([], None)`` immediately with zero overhead.
+    Yields ``(handled_table_names, cache_or_None)``. Layers without tables yield ``([], None)``.
     """
     quant_tnames = _layer_quant_table_names(arch, hx, layer_idx)
     if not quant_tnames:
