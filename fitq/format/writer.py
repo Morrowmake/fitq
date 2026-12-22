@@ -1040,7 +1040,9 @@ class DirectWriter:
 # ------------------------------------------------------------------------------------------------ pooled write
 def load_source(path) -> list:
     """The records of a work-directory file: a layer / MTP file ({'records': [...], ...}) or a table part."""
-    d = torch.load(path, weights_only=False)
+    with open(path, "rb") as f:
+        zipped = f.read(4) == b"PK\x03\x04"
+    d = torch.load(path, weights_only=False, mmap=zipped)
     return d["records"] if isinstance(d, dict) else [d]
 
 
@@ -1110,6 +1112,19 @@ def _plan_source(path, tm: dict, names: Names) -> tuple[list, list]:
     return out, attr
 
 
+def plan_file(writer, path):
+    """Read a fresh sidecar when possible, preserving source and record order."""
+    records, attrs = _plan_source(path, {}, writer.names)
+    return [writer.plan_planned(*record) for record in records], attrs
+
+
+def put_file(writer, path, expected):
+    # Scope the final record and all mapped storage before any source deletion.
+    names = [writer.put(record) for record in load_source(path)]
+    if names != expected:
+        raise HxFormatError(f"{path}: records differ from planned source")
+
+
 def _pwrite_all(fd: int, b: memoryview, off: int):
     while len(b):
         n = os.pwrite(fd, b, off)
@@ -1136,7 +1151,14 @@ def _put_source(
     verify_prepacked: bool = True,
     delete_after: bool = False,
 ) -> list:
-    """Write a file source's records into shard ``.partial`` files on this process's own file handles."""
+    """Write a file source and release its mapping before any unlink."""
+    result = _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked)
+    if delete_after:
+        _unlink_source_with_sidecars(path)
+    return result
+
+
+def _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked):
     done = set()
     t0 = time.time()
     recs = load_source(path)
@@ -1198,8 +1220,6 @@ def _put_source(
     missing = sorted(set(planned) - done)
     if missing:
         raise HxFormatError(f"{len(missing)} planned tensor(s) not in the source at put, e.g. {missing[:3]}")
-    if delete_after:
-        _unlink_source_with_sidecars(path)
     return sorted(done)
 
 

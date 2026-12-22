@@ -163,7 +163,7 @@ def _check_scale(name: str, s: torch.Tensor):
 
 
 # ------------------------------------------------------------------------------------------------ encoders
-def int8_rows(name: str, E: torch.Tensor, role: str = "embedding", *, need_record: bool = True):
+def int8_rows(name: str, E: torch.Tensor, role: str = "embedding", *, need_record: bool = True, need_recon: bool = True):
     """(optional record, reconstruction fp32 [R, d]) of a table in int8 rows."""
     import torch
     from fitq.convert.quantizers import fp16_round
@@ -178,7 +178,25 @@ def int8_rows(name: str, E: torch.Tensor, role: str = "embedding", *, need_recor
             if need_record
             else None
         )
-        return rec, s * q
+        return rec, (s * q if need_recon else None)
+
+
+def _fq6_words(name, states):
+    """Pack a batch of complete 8-bit coarse / 4-bit fine rings on their device."""
+    import torch
+    from fitq.format.header import HxFormatError
+
+    if states.ndim != 2 or states.dtype != torch.int64 or states.size(1) < 4 or states.size(1) % 4:
+        raise HxFormatError(f"{name}: invalid fq6 ring")
+    coarse = states & 0xffffffff
+    invalid = ((states >> 48) != 0) | ((coarse >> 8) != (coarse.roll(1, 1) & 0xffffff))
+    if bool(invalid.any()):
+        raise HxFormatError(f"{name}: out-of-range or non-tail-biting fq6 state")
+    # Every fourth coarse window already contains four consecutive symbols, MSB first.
+    fine = states >> 32
+    planes = ((fine & 15) | ((fine & 240) << 4) | ((fine & 3840) << 8) | ((fine & 61440) << 12))
+    paired = planes[:, ::2] | (planes[:, 1::2] << 4)
+    return torch.cat((coarse[:, 3::4], paired), 1).to(torch.int32)
 
 
 def packed_rows(
@@ -192,6 +210,7 @@ def packed_rows(
     kernel: str = "auto",
     choice=None,
     need_recon: bool = True,
+    _fq6_out=None,
 ):
     """(record, reconstruction fp32 [R, d] on `device`, or None when need_recon=False) of a table in a
     FITQ 2.0 trellis code (kind 'packedrow'). The tail-biting search runs on CUDA; fp16 RMS row scale.
@@ -214,7 +233,13 @@ def packed_rows(
         _check_scale(name, s)
         X = Ef / s
         enc = cc.pm
-        states = torch.empty(R, d // V, dtype=torch.int64)
+        if _fq6_out is not None:
+            if (need_recon or cc.name != "fq6" or (cc.L, V, enc.kS_c, enc.f_bits) != (32, 4, 8, 4)
+                    or _fq6_out.shape != (R, row_words(d, V, cc.kS))):
+                raise ValueError(f"{name}: invalid fq6 packing request")
+            states = None
+        else:
+            states = torch.empty(R, d // V, dtype=torch.int64)
         vals = torch.empty(R, d // V, V, dtype=torch.float32, device=Ef.device) if need_recon else None
         segs = [(i * PIECE, PIECE) for i in range(nf)] + ([(nf * PIECE, r)] if r else [])
         rerun0, pmvit.TRUNC_RERUN = pmvit.TRUNC_RERUN, "pm_viterbi"
@@ -225,11 +250,17 @@ def packed_rows(
                 for b in range(0, R, bs):
                     with packing_timer(Ef.device):
                         st = enc.encode(Xs[b:b + bs].contiguous(), True)
-                    states[b:b + bs, a // V:(a + n) // V] = st.cpu()
+                    if states is None:
+                        words = _fq6_words(name, st).cpu().numpy().view("<u4")
+                        _fq6_out[b:b+bs, a*3//16:(a+n)*3//16] = words
+                    else:
+                        states[b:b + bs, a // V:(a + n) // V] = st.cpu()
                     if vals is not None:
                         vals[b:b + bs, a // V:(a + n) // V] = enc.decode(st)[..., :V]
         finally:
             pmvit.TRUNC_RERUN = rerun0
+        if states is None:
+            return None, s.view(-1).to(torch.float16).cpu()
         rec = TableRowsTensor(
             name, packed_row_kind(cc.bits_per_weight), (R, d), s.view(-1).to(torch.float16).cpu(),
             states, code=cc.describe(), role=role,
@@ -291,6 +322,12 @@ def encode_table_streamed(
                 for r0 in range(0, R, chunk_rows):
                     r1 = min(R, r0 + chunk_rows)
                     chunk = read_rows(r0, r1)
+                    if choice.name == "fq6" and torch.device(device).type == "cuda":
+                        _, scale = packed_rows(name, chunk, role=role, device=device, choice=choice,
+                                               need_recon=False, _fq6_out=streams_u32[r0:r1])
+                        scales[r0:r1].copy_(scale)
+                        del chunk, scale
+                        continue
                     sub, _ = packed_rows(name, chunk, role=role, device=device, choice=choice, need_recon=False)
                     n_r = r1 - r0
                     packed_w = (
@@ -321,7 +358,7 @@ def encode_table_streamed(
                 for r0 in range(0, R, chunk_rows):
                     r1 = min(R, r0 + chunk_rows)
                     chunk = read_rows(r0, r1)
-                    sub, _ = int8_rows(name, chunk.to(device), role=role)
+                    sub, _ = int8_rows(name, chunk.to(device), role=role, need_recon=False)
                     scales[r0:r1].copy_(sub.scale)
                     data_buf[r0:r1].copy_(sub.data)
                     del chunk, sub
@@ -363,7 +400,7 @@ def encode_table_streamed(
             if isinstance(choice, CodeChoice):
                 sub, _ = packed_rows(name, chunk, role=role, device=device, choice=choice, need_recon=False)
             else:
-                sub, _ = int8_rows(name, chunk.to(device), role=role)
+                sub, _ = int8_rows(name, chunk.to(device), role=role, need_recon=False)
             scales[r0:r1].copy_(sub.scale)
             data[r0:r1].copy_(sub.data)
             del chunk, sub

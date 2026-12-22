@@ -613,13 +613,12 @@ def verify_target(
 
     n_workers = max(1, min(8, os.cpu_count() or 4)) if workers is None else max(1, int(workers))
 
-    def _check_one_tensor(job: tuple[str, str, list[tuple[str, int, int, bool]], str | None], mm_buf):
+    def _check_one_tensor(job: tuple[str, str, list[tuple[str, int, int, bool]], str | None], mm_buf, got_sha):
         name, _kind, part_list, want_tsha = job
         t_errors: list[str] = []
         t_scales = 0
         has_nan_inf = False
         has_zero = False
-        thash = hashlib.sha256() if check_payloads else None
         rec_e = tensors[name]
         with memoryview(mm_buf) as mv:
             for pname, abs_start, nbytes, is_scale in part_list:
@@ -636,20 +635,16 @@ def verify_target(
                         else:
                             arr = np.frombuffer(buf, dtype=scale_dt)
                             t_scales += int(arr.size)
-                            if not bool(np.isfinite(arr).all()):
-                                has_nan_inf = True
-                            if bool((arr == 0).any()):
-                                has_zero = True
-                            if is_fp32_scale and bool((np.abs(arr) < hx.FP32_NORMAL_MIN).any()):
-                                has_zero = True
+                            for start in range(0, arr.size, 1 << 20):
+                                block = arr[start:start+(1 << 20)]
+                                if not bool(np.isfinite(block).all()):
+                                    has_nan_inf = True
+                                if bool((block == 0).any()):
+                                    has_zero = True
+                                if is_fp32_scale and bool((np.abs(block) < hx.FP32_NORMAL_MIN).any()):
+                                    has_zero = True
+                                del block
                             del arr
-                        if thash is not None:
-                            thash.update(buf)
-                    elif thash is not None:
-                        step = 1 << 24
-                        for p0 in range(0, nbytes, step):
-                            with buf[p0 : min(nbytes, p0 + step)] as sl:
-                                thash.update(sl)
                     if (_kind == "signs" and pname == "bits") or (_kind in ("packed", "plain8") and pname == "out_signs"):
                         if _kind == "signs":
                             raw_n = rec_e.get("n")
@@ -663,7 +658,7 @@ def verify_target(
                                 t_errors.append(f"tensor {name!r} part {pname!r}: non-zero unused sign pad bits")
                     elif _kind == "exact" and pname == "data" and rec_e.get("dtype") == "BOOL" and nbytes > 0:
                         arr_b = np.frombuffer(buf, dtype=np.uint8)
-                        if bool((arr_b > 1).any()):
+                        if any((arr_b[i:i+(1 << 20)] > 1).any() for i in range(0, nbytes, 1 << 20)):
                             t_errors.append(f"tensor {name!r}: BOOL exact tensor contains byte > 1")
                         del arr_b
                     elif _kind == "packedrow" and pname == "streams":
@@ -679,7 +674,12 @@ def verify_target(
                                 rw_e = hx.row_words(d_e, V_e, kS_e)
                                 if nbytes == 4 * R_e * rw_e:
                                     arr_u4 = np.frombuffer(buf, dtype="<u4").reshape(R_e, rw_e)
-                                    cbad, fbad = hx.check_packedrow_pad_bits(arr_u4, d_e, cc_e, V=V_e, kS=kS_e)
+                                    cbad = fbad = 0
+                                    step = max(1, (16 << 20) // rw_e)
+                                    for i in range(0, R_e, step):
+                                        c, f = hx.check_packedrow_pad_bits(arr_u4[i:i+step], d_e, cc_e, V=V_e, kS=kS_e)
+                                        cbad += c
+                                        fbad += f
                                     del arr_u4
                                     if cc_e.pm.is_split:
                                         if cbad:
@@ -689,9 +689,8 @@ def verify_target(
                                     elif cbad:
                                         t_errors.append(f"tensor {name!r}: non-zero pad bits in packedrow tail piece")
         checked = False
-        if thash is not None and want_tsha is not None:
+        if got_sha is not None and want_tsha is not None:
             checked = True
-            got_sha = thash.hexdigest()
             if got_sha != want_tsha:
                 t_errors.append(
                     f"tensor {name!r}: payload SHA-256 mismatch "
@@ -711,9 +710,6 @@ def verify_target(
     ) -> tuple[str, list, list[str]]:
         jobs_io = sorted(jobs_in, key=lambda jb: (jb[2][0][1] if jb[2] else 0, jb[0]))
         gaps_io = sorted(gaps_in, key=lambda g: g[0])
-        win_bytes = 128 << 20
-        page_sz = mmap.PAGESIZE
-        out_res = []
         gap_errors: list[str] = []
         with open(target_p, "rb") as f_v:
             with mmap.mmap(f_v.fileno(), 0, access=mmap.ACCESS_READ) as mm:
@@ -722,68 +718,27 @@ def verify_target(
                         mm.madvise(mmap.MADV_SEQUENTIAL)
                     except OSError:
                         pass
-                whole_h = hashlib.sha256() if need_whole_sha else None
+                from fitq.format.hash_scan import hash_ranges
+
+                whole, hashes = "", {}
+                if need_whole_sha:
+                    parts = {name: [(offset, size) for _, offset, size, _ in spans]
+                             for name, _, spans, _ in jobs_io}
+                    whole, hashes = hash_ranges(mm, parts, workers=pool_workers)
                 with memoryview(mm) as mv:
-                    hdr_end = min(target_size, hdr_prefix_end)
-                    if whole_h is not None:
-                        for p0 in range(0, hdr_end, 1 << 24):
-                            with mv[p0 : min(hdr_end, p0 + (1 << 24))] as sl:
-                                whole_h.update(sl)
-                    gap_idx = 0
-                    job_idx = 0
-                    n_jobs = len(jobs_io)
-                    eff_pw = max(1, int(pool_workers))
-                    pool = ThreadPoolExecutor(max_workers=eff_pw, thread_name_prefix="fitq-verify") if eff_pw > 1 else None
-                    try:
-                        win_pos = hdr_end
-                        while win_pos < target_size or job_idx < n_jobs:
-                            batch = []
-                            batch_end = min(target_size, win_pos + win_bytes)
-                            while job_idx < n_jobs:
-                                jb = jobs_io[job_idx]
-                                jb_start = jb[2][0][1] if jb[2] else win_pos
-                                jb_end = max((s + nb for _, s, nb, _ in jb[2]), default=jb_start)
-                                if batch and jb_start >= batch_end:
-                                    break
-                                batch.append(jb)
-                                if jb_end > batch_end:
-                                    batch_end = min(target_size, jb_end)
-                                job_idx += 1
-                            if not batch and win_pos < target_size:
-                                batch_end = min(target_size, win_pos + win_bytes)
-                            while gap_idx < len(gaps_io) and gaps_io[gap_idx][0] < batch_end:
-                                gs, ge, glbl = gaps_io[gap_idx]
-                                if any(mv[gs:ge]):
-                                    gap_errors.append(f"non-zero padding gap before {glbl} [{gs}, {ge})")
-                                gap_idx += 1
-                            if pool is not None:
-                                futs = [pool.submit(_check_one_tensor, jb, mm) for jb in batch]
-                                if whole_h is not None:
-                                    for p0 in range(win_pos, batch_end, 1 << 24):
-                                        with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
-                                            whole_h.update(sl)
-                                for fut in futs:
-                                    out_res.append(fut.result())
-                            else:
-                                if whole_h is not None:
-                                    for p0 in range(win_pos, batch_end, 1 << 24):
-                                        with mv[p0 : min(batch_end, p0 + (1 << 24))] as sl:
-                                            whole_h.update(sl)
-                                for jb in batch:
-                                    out_res.append(_check_one_tensor(jb, mm))
-                            if hasattr(mm, "madvise") and hasattr(mmap, "MADV_DONTNEED") and target_size > (256 << 20):
-                                adv_start = (win_pos // page_sz) * page_sz
-                                adv_len = ((batch_end - adv_start) // page_sz) * page_sz
-                                if adv_len > 0:
-                                    try:
-                                        mm.madvise(mmap.MADV_DONTNEED, adv_start, adv_len)
-                                    except OSError:
-                                        pass
-                            win_pos = batch_end
-                    finally:
-                        if pool is not None:
-                            pool.shutdown(wait=True)
-                return (whole_h.hexdigest() if whole_h is not None else ""), out_res, gap_errors
+                    for gs, ge, glbl in gaps_io:
+                        if any(mv[gs:ge]):
+                            gap_errors.append(f"non-zero padding gap before {glbl} [{gs}, {ge})")
+
+                def inspect(job):
+                    return _check_one_tensor(job, mm, hashes.get(job[0]))
+
+                if pool_workers > 1:
+                    with ThreadPoolExecutor(max_workers=pool_workers) as pool:
+                        out_res = list(pool.map(inspect, jobs_io))
+                else:
+                    out_res = [inspect(job) for job in jobs_io]
+                return whole, out_res, gap_errors
 
     file_sha = _file_sha256(fitq_path)
     results = []

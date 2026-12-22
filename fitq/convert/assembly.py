@@ -976,27 +976,8 @@ def assemble_and_write(
                 out_set.add(p)
             return out_set
 
-        def records_out():
-            """Every record of the file, same sequence on every call; raises if a checkpoint tensor would be missing."""
-            names_done = set()
-            for f in files:
-                d = torch.load(f, weights_only=False)
-                for r in d["records"]:
-                    names_done.add(getattr(r, "name", None))
-                    yield r
-                del d
-            for r in ends["records"]:
-                names_done.add(getattr(r, "name", None))
-                yield r
-            if ends_too and a.table != "exact":
-                for k in tables:
-                    names_done.add(k)
-                    yield torch.load(work / "layers" / "TABLE.parts" / f"{table_key(k, tbl_unique_leaf)}.pt",
-                                     weights_only=False)
-            yield from exact_records(names_done)
-
         def main_records(file_names_fn):
-            """--write-procs > 1: records_out() without the work-directory files (WritePool handles file sources)."""
+            """--write-procs > 1: records outside the work-directory files (WritePool handles file sources)."""
             yield from ends["records"]
             names_done = set(file_names_fn()) | {getattr(r, "name", None) for r in ends["records"]} | (
                 set(tables) if tparts else set())
@@ -1076,8 +1057,23 @@ def assemble_and_write(
                 f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
         if a.write_procs == 1:
-            for r in records_out():
+            from fitq.format.writer import plan_file, put_file
+
+            planned_files = {}
+            names_done = set()
+            for f in files:
+                planned_files[f], attrs = plan_file(w, f)
+                names_done.update(attrs)
+            for r in ends["records"]:
                 w.plan(r)
+                names_done.add(getattr(r, "name", None))
+            for k, tp in zip(tables, tparts):
+                planned_files[tp], _ = plan_file(w, tp)
+                names_done.add(k)
+            # exact_records adds each yielded key. Keep the write pass independent.
+            for r in exact_records(names_done.copy()):
+                w.plan(r)
+                del r
             log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
             try:
                 w.begin(meta)
@@ -1091,24 +1087,17 @@ def assemble_and_write(
                         stmp.unlink(missing_ok=True)
                     raise
                 _publish_source_files()
-                names_done = set()
                 for f in files:
-                    d = torch.load(f, weights_only=False)
-                    for r in d["records"]:
-                        names_done.add(getattr(r, "name", None))
-                        w.put(r)
-                    del d
+                    put_file(w, f, planned_files[f])
                     if f in deletable:
                         for sf in w._shard_fs:
                             sf.flush()
                         _unlink_source_with_sidecars(f)
                 for r in ends["records"]:
-                    names_done.add(getattr(r, "name", None))
                     w.put(r)
                 if ends_too and a.table != "exact":
-                    for k, tp in zip(tables, tparts):
-                        names_done.add(k)
-                        w.put(torch.load(tp, weights_only=False))
+                    for tp in tparts:
+                        put_file(w, tp, planned_files[tp])
                         if tp in deletable:
                             for sf in w._shard_fs:
                                 sf.flush()
