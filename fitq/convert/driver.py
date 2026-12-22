@@ -679,6 +679,9 @@ def main(argv=None):
         save_state()
     L = arch.n_layers
     todo, partial = layer_set(a.layers, L)
+    if resumed and role == RunRole.LEAD_CONVERT and a.expert_workers and arch.moe:
+        from fitq.convert.moe_pipe import recover_missing_captures
+        recover_missing_captures(work, capd, todo, state, save_state, log)
     reuse_chunks = (getattr(a, "low_disk", False) and not partial and not a.fingerprint
                     and not a.round_from and not a.record_to and not a.stop_before_write)
     low_disk.active(work, sig, reuse_chunks)

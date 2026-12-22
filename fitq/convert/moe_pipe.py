@@ -301,6 +301,37 @@ def moe_layer_parts_ready(
     return all((parts / f"{k}.pt").exists() for _, _, ks in tp_f for k in ks)
 
 
+def recover_missing_captures(work, capd, todo, state, save_state, log) -> None:
+    """Validate open indexes before workers start. Only the lead may reset capture."""
+    from fitq.convert.capture import load_calls
+    from fitq.convert.runtime.workers import LayerStatus, RunPhase
+
+    lost = []
+    for layer in todo:
+        name = f"L{layer:03d}"
+        index = capd / f"{name}.calls.pt"
+        if (work / "layers" / f"{name}.pt").is_file() or not index.is_file():
+            continue
+        try:
+            load_calls(index)
+        except FileNotFoundError as exc:
+            log(f"{name}: lost capture backing ({exc}), recapturing")
+            lost.append((layer, index))
+    if not lost:
+        return
+
+    # Alternating hidden-state files can both have been overwritten. Replay
+    # from embeddings, retaining committed layers and signature-matched parts.
+    # Persist the rewind BEFORE unlinking so another kill cannot hide the loss.
+    if any(layer < state["next"] for layer, _ in lost):
+        state.update(next=0, parity=0, phase=RunPhase.TRUNK.value)
+    for layer, _ in lost:
+        state["layers"][str(layer)] = LayerStatus.UNCAPTURED.value
+    save_state()
+    for _, index in lost:
+        index.unlink(missing_ok=True)
+
+
 def publish_moe_layer_tasks(
     capd: Path,
     l: int,

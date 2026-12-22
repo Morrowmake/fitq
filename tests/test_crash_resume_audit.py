@@ -557,3 +557,71 @@ def test_write_stats_sidecar_atomic_no_corrupt_on_error(tmp_path: Path, monkeypa
     assert (folder / STATS_NAME).read_bytes() == orig
     assert not list(folder.glob("*.tmp*"))
 
+
+
+def test_resume_after_expert_gram_loss(tmp_path):
+    """Crash behind the capture pointer, lose only the indexed binary, then replay on CPU."""
+    import subprocess
+    import sys
+    import tempfile
+
+    from tests.test_speed_s6_moe_pipe import _logical_fitq_digest, _make_calib_dir, _make_moe_fixture
+    from fitq.format.container import MANIFEST_NAME
+
+    model = _make_moe_fixture(tmp_path / "model", n_layers=2, E=4, top_k=2)
+    calib = _make_calib_dir(tmp_path / "calib", torch.arange(64).reshape(4, 16))
+    env = dict(os.environ, CUDA_VISIBLE_DEVICES="", FITQ_SHM_STREAMS="0", FITQ_UPSTREAM="0", FITQ_SHARED_EXPERTS="0")
+    args = ["--model", str(model), "--text", str(calib), "--calib-n", "4", "--coverage", "none",
+            "--format", "2.0-dev", "--bits", "4", "--code", "fq4", "--rounding", "onesided",
+            "--role-code", "attn=plain8", "--role-code", "mlp=plain8", "--role-code", "experts=plain8",
+            "--role-code", "shared=plain8",
+            "--head", "int8row", "--mtp", "omit", "--device", "cpu", "--write-procs", "1",
+            "--expert-workers", "--pipeline", "1", "--lead-claim-idle-min", "0", "--keep-work"]
+
+    def run(label, script, rc):
+        isolated = "from fitq.convert.runtime import ux; ux.reap_stale_fitq_shm = lambda **kw: []\n"
+        cmd = [sys.executable, "-c", isolated + script, *args, "--out", str(tmp_path / label),
+               "--work", str(tmp_path / (label + "_work"))]
+        proc = subprocess.run(cmd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=120)
+        assert proc.returncode == rc, proc.stdout
+        return proc.stdout
+
+    normal = "from fitq.convert import driver; driver.main()"
+    run("clean", normal, 0)
+    work = tmp_path / "retry_work"
+    cp = work / "capture/L001.calls.pt"
+    shm = Path("/dev/shm")
+    with tempfile.TemporaryDirectory(dir=shm if os.access(shm, os.W_OK) else tmp_path) as scratch:
+        blob = Path(scratch) / "gram.bin"
+        env["TEST_GRAM"] = str(blob)
+        # CPU capture normally spills calls. Publish an online index at the same
+        # commit boundary to exercise the shared-memory protocol without a GPU.
+        run("retry", """
+import os, torch
+from pathlib import Path
+from fitq.convert import driver, expert_tap_fast as tap
+from fitq.convert.runtime import atomic
+save = atomic.atomic_write_json
+def crash(path, obj, *args, **kwargs):
+    save(path, obj, *args, **kwargs)
+    if path.name == "state.json" and obj.get("next") == 2:
+        cp = path.parent / "capture/L001.calls.pt"
+        assert cp.is_file() and (path.parent / "layers/L000.pt").is_file()
+        bp = Path(os.environ["TEST_GRAM"])
+        bp.write_bytes(bytes(4 * tap._triu_layout(4, 128, 64)[2]))
+        tap.PrecomputedExpertGrams(E=4, D=128, I=64, N=64, Wsum=None, gvec=torch.ones(4),
+            n=torch.ones(4), n_calls=1, finalized_f32=True, bin_path=bp).write_index(cp)
+        os._exit(99)
+atomic.atomic_write_json = crash
+driver.main()
+""", 99)
+        assert fq_capture.load_calls(cp).bin_path == blob
+        blob.unlink()
+        with pytest.raises(FileNotFoundError, match="gram binary"):
+            fq_capture.load_calls(cp)
+    committed = work / "layers/L000.pt"
+    stamp = committed.stat().st_mtime_ns
+    assert "L001: lost capture backing" in run("retry", normal, 0)
+    assert not cp.exists() and committed.stat().st_mtime_ns == stamp
+    ref = _logical_fitq_digest(tmp_path / "clean" / MANIFEST_NAME)
+    assert ref[1] and _logical_fitq_digest(tmp_path / "retry" / MANIFEST_NAME) == ref

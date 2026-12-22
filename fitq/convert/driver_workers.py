@@ -1448,11 +1448,15 @@ class WorkerCoordinator:
                     and is_claimable(store.dir / f"{t}.claim", [store.dir / f"{k}.pt" for k in keys_of[t]])
                 ]
                 calls = None
-                if open_:
+                index = self.capd / f"{name}.calls.pt"
+                if open_ and index.is_file():
                     try:
-                        calls = load_calls(self.capd / f"{name}.calls.pt")
-                    except FileNotFoundError:
-                        pass
+                        calls = load_calls(index)
+                    except FileNotFoundError as exc:
+                        # The index may disappear after commit. A still-published
+                        # broken index cannot make progress by polling.
+                        if index.is_file() and not (self.work / "layers" / f"{name}.pt").is_file():
+                            raise InputError(f"{name}: lost capture backing, resume conversion: {exc}") from exc
                 shared_dn_hout = None
                 if calls is not None:
                     try:
