@@ -315,3 +315,40 @@ def test_feedback_prefix_storage_and_waves(rows, cols):
         old[:k, :, :, lo*16:].add_(update)
         gm[:k, :, :, lo*16:].add_(update)
         assert torch.equal(gm, old)
+
+
+@pytest.mark.parametrize("bad", range(6))
+def test_deferred_job_validation_before_wave(monkeypatch, bad):
+    mod = fq_twosided
+    class Quant:
+        block_cols = 16
+
+        def fit(self, *args):
+            pass
+
+        def group_cols(self, n):
+            return n
+
+    specs, inputs, outputs = [], {}, {}
+    for i in range(3):
+        w, h, hop, ui, uo = [torch.eye(16) for _ in range(5)]
+        dead = torch.ones(16, dtype=torch.bool)
+        rev, ui3 = torch.eye(16)[None], torch.eye(16)[None]
+        if i == 1 and bad != 2:
+            [w, uo, None, ui, rev, ui3][bad].flatten()[0] = float("nan")
+        if i == 2:
+            w[0, 0] = float("inf")
+        specs.append((w, h, hop, Quant(), f"job{i}"))
+        inputs[id(h)] = (dead, ui, rev, ui3)
+        outputs[id(hop)] = uo
+    if bad == 2:
+        inv = mod._diag_block_inv
+        target = outputs[id(specs[1][2])]
+        monkeypatch.setattr(mod, "_diag_block_inv", lambda u, b: inv(u, b) * (float("inf") if u is target else 1))
+    monkeypatch.setattr(mod, "_batch_precompute_ldlq2_multi", lambda *_: (inputs, outputs))
+    monkeypatch.setattr(mod, "_lockstep", lambda *a, **kw: pytest.fail("wave entered"))
+    message = "weight matrix contains non-finite values" if bad == 0 else "non-finite two-sided Hessian factor"
+    for enabled in (False, True):
+        monkeypatch.setattr(mod, "_can_batch_validation", lambda *_: enabled)
+        with pytest.raises(ValueError, match=f"^job1: {message}$"):
+            mod.ldlq2_multi(specs, 0.01)
