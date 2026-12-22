@@ -54,8 +54,8 @@ def test_upload_call_sites_use_the_helper():
     assert "self.ex.gate_up_proj[self.ids[j0:j1]].to(" not in cap
 
     common = _src("families/_common.py")
-    assert common.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 4
-    assert common.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 4
+    assert common.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 7
+    assert common.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 7
     assert "ex.gate_up_proj[c0:c1].to(dev" not in common
     assert "ex.down_proj[c0:c1].to(dev" not in common
     assert "F.linear(hidden_states[t], expert_to_device(ex.gate_up_proj[e], hidden_states.device))" in common
@@ -63,8 +63,10 @@ def test_upload_call_sites_use_the_helper():
 
     # Audit Trap #2: all 3 offloaded upload sites in hout.py MUST go through expert_to_device
     hout_src = _src("hout.py")
-    assert hout_src.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 3
-    assert hout_src.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 3
+    assert hout_src.count("gu_c, dn_c = _expert_chunk(ex, c0, c1, dev)") == 2
+    assert "gu, dn = _expert_chunk(ex, a, b, r.x.device)" in _src("hout_rows.py")
+    assert hout_src.count("expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)") == 1
+    assert hout_src.count("expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)") == 1
     assert "ex.gate_up_proj[c0:c1].to(dev" not in hout_src
     assert "ex.down_proj[c0:c1].to(dev" not in hout_src
 

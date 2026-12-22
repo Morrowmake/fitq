@@ -245,6 +245,14 @@ def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, c
         return grouped_rows([(hidden_states, top_k_index, top_k_weights)], ex, chunk_size, seq)[0]
 
 
+def _expert_chunk(ex, c0, c1, dev):
+    source = getattr(ex, "_packed_source", None)
+    if source is not None:
+        return source.chunk(c0, c1, dev, expert_to_device)
+    return (expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True),
+            expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True))
+
+
 class _OffloadedGroupedExpertsFn(torch.autograd.Function):
     """Differentiable chunk-streamed ``experts_grouped_forward`` for CPU-offloaded MoE experts."""
 
@@ -291,8 +299,7 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
             s0, s1 = offs_all[c0], offs_all[c1]
             if s0 == s1:
                 continue
-            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+            gu_c, dn_c = _expert_chunk(ex, c0, c1, dev)
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             x_c = hidden_states.index_select(0, tok[s0:s1]).detach().requires_grad_(need_x)
             w_c = wts[s0:s1].detach().requires_grad_(need_w)
@@ -517,8 +524,7 @@ class _ExpertStats:
             c1 = min(self.E, c0 + chunk)
             if offs_all[c0] == offs_all[c1]:
                 continue
-            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+            gu_c, dn_c = _expert_chunk(ex, c0, c1, dev)
             for e in range(c0, c1):
                 s0, s1 = offs_all[e], offs_all[e + 1]
                 if s0 != s1:
@@ -1714,7 +1720,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
     det = (torch.are_deterministic_algorithms_enabled(), torch.is_deterministic_algorithms_warn_only_enabled())
     torch.use_deterministic_algorithms(True, warn_only=bool(getattr(torch.version, "hip", None)))
     prec = _Ieee()
-    reads = _LayerReads(arch)
+    reader_arch = arch
+    if getattr(arch, "supports_packed_hout", False) and (experts == "grouped_seq" or (
+            experts == "off" and torch.device(dev).type == "cuda"
+            and not getattr(torch.version, "hip", None) and hasattr(F, "grouped_mm"))):
+        from copy import copy
+        reader_arch = copy(arch)
+        reader_arch._packed_hout = True
+    reads = _LayerReads(reader_arch)
     try:
         if _all_dense_skipped:
             log("hout: all dense linears skipped by role/width-map (--experts off, no MTP); writing empty layer records")

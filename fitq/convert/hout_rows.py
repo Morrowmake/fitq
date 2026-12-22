@@ -8,7 +8,7 @@ def grouped_rows(rows, ex, chunk_size, seq):
     """Share only uploads. Each row keeps its own sort, grouped products and slot reduction."""
     import torch
     from fitq.convert.families import _apply_expert_gate
-    from fitq.convert.hout import _gmm, _scatter_sum_slots, expert_to_device
+    from fitq.convert.hout import _gmm, _scatter_sum_slots, _expert_chunk
 
     E = int(ex.num_experts)
     pending = []
@@ -31,8 +31,7 @@ def grouped_rows(rows, ex, chunk_size, seq):
             if lo == hi:
                 continue
             if gu is None:
-                gu = expert_to_device(ex.gate_up_proj[a:b], r.x.device, non_blocking=True)
-                dn = expert_to_device(ex.down_proj[a:b], r.x.device, non_blocking=True)
+                gu, dn = _expert_chunk(ex, a, b, r.x.device)
             offsets = torch.cumsum(r.counts[a:b], 0).to(torch.int32)
             h = _apply_expert_gate(ex, _gmm(r.x.index_select(0, r.tok[lo:hi]), gu.transpose(-2, -1), offsets))
             r.slots[lo:hi] = _gmm(h, dn.transpose(-2, -1), offsets) * r.w[lo:hi, None]
