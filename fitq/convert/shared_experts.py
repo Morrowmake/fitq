@@ -893,17 +893,17 @@ class SharedExpertPrepopulator:
         need = self.est_layer_bytes
         if need <= 0:
             return True
-        if self.store.is_shm:
-            try:
-                shm_free = (
-                    int(self._shm_free_override)
-                    if self._shm_free_override is not None
-                    else int(shutil.disk_usage(self.store.root).free)
-                )
-            except OSError:
-                return False
-            if shm_free < need + SHM_EXPERTS_HEADROOM_BYTES:
-                return False
+        try:
+            fs_target = self.store.root if self.store.root.exists() else self.store.root.parent
+            fs_free = (
+                int(self._shm_free_override)
+                if self._shm_free_override is not None
+                else int(shutil.disk_usage(fs_target).free)
+            )
+        except OSError:
+            return False
+        if fs_free < need + SHM_EXPERTS_HEADROOM_BYTES:
+            return False
         avail_ram = (
             int(self._avail_ram_override)
             if self._avail_ram_override is not None

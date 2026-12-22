@@ -1202,7 +1202,7 @@ def run_fisher_sensitivity(
                 from fitq.convert.shared_experts import attach_peer_shared_experts
 
                 est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype == torch.bfloat16 else 2))
-                attach_peer_shared_experts(
+                shared_expert_store = attach_peer_shared_experts(
                     arch,
                     out_path.parent,
                     sig_seed=f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}",

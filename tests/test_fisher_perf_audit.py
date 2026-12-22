@@ -534,3 +534,42 @@ def test_attach_peer_shared_experts_for_hout_sharding_and_cleanup(tmp_path: Path
     del l0, l1
     cleanup_shared_experts_at(sh_root)
     assert not (sh_root / "shared_experts" / PLACEMENT_FILE).exists()
+
+
+def test_cross_platform_guardrails_16gb_gpu_docker_shm_and_tight_ssd(tmp_path: Path):
+    """Guardrails for 16 GB consumer GPUs, 64 MiB Docker /dev/shm, tight SSDs, and zero raw fcntl in fisher_sens."""
+    from fitq.budget import looped_hybrid_sens as lhs
+    from fitq.convert.shared_experts import SharedExpertPrepopulator, resolve_shared_experts_store
+
+    # 1. fisher_sens.py must not directly import Unix-only fcntl (uses cross-platform attach_peer_shared_experts).
+    fs_src = (Path(__file__).resolve().parent.parent / "fitq" / "budget" / "fisher_sens.py").read_text(encoding="utf-8")
+    assert "import fcntl" not in fs_src
+
+    # 2. 16 GB consumer GPU keeps G_cur VRAM <= 15% (2.4 GiB) and QBG stream batch <= 8% (1.28 GiB).
+    dev_cuda = torch.device("cuda", 0)
+    cr_16g, bs_16g = _choose_fisher_chunk_and_batch(
+        B=64, S=2048, A=48, n_probes=4,
+        carry_w=23040, saved_w=2304, compact_history=True, huge_layer_vram=False,
+        elem_b=2, dev=dev_cuda, sh_num=1,
+        max_host_ram_bytes=64 << 30, vram_total_bytes=16 << 30,
+    )
+    assert cr_16g == 6 and bs_16g == 2
+    assert lhs._choose_qbg_stream_batch(Bc=4, S=1024, carry_w=23040, dev=dev_cuda, vram_total_bytes=16 << 30) == 3
+
+    # 3. Docker 64 MiB /dev/shm falls back cleanly to disk-backed shared store.
+    store, shm_dir = resolve_shared_experts_store(
+        tdir=tmp_path / "tdir", work=tmp_path / "work", sig="docker64m",
+        est_layer_bytes=2 << 30, shm_free_override=64 << 20, avail_ram_override=64 << 30, log=lambda _: None,
+    )
+    assert store is not None and store.is_shm is False and shm_dir is None
+
+    # 4. Tight SSD on disk-backed store must refuse background prepopulation safely.
+    class _DummyArch:
+        def prepopulate_shared_experts(self, l, st, *, compute_device="cpu"):
+            return True
+
+    prepop_ssd = SharedExpertPrepopulator(
+        _DummyArch(), store, est_layer_bytes=26 << 30, shm_free_override=10 << 30, avail_ram_override=128 << 30,
+    )
+    assert prepop_ssd.submit(0) is False and prepop_ssd.skipped_headroom_count == 1
+    prepop_ssd.close()
