@@ -122,11 +122,15 @@ def test_cpu_only_commands_run_without_torch(tmp_path: Path):
     assert pdoc["recommended_device"] == "cpu"
     assert any("pip install" in w for w in pdoc.get("warnings") or [])
 
-    # 3. fitq verify vectors_v2/sharded
+    # 3. fitq verify vectors_v2/sharded and vectors_v2/single
     r_ver = _run_without_torch(["verify", str(REPO_ROOT / "vectors_v2" / "sharded"), "--json"])
     assert r_ver.returncode == 0, f"stdout={r_ver.stdout}\nstderr={r_ver.stderr}"
     vdoc = json.loads(r_ver.stdout)
     assert vdoc["ok"] is True
+
+    r_ver_s = _run_without_torch(["verify", str(REPO_ROOT / "vectors_v2" / "single"), "--json"])
+    assert r_ver_s.returncode == 0, f"stdout={r_ver_s.stdout}\nstderr={r_ver_s.stderr}"
+    assert json.loads(r_ver_s.stdout)["ok"] is True
 
     # 4. fitq plan MODEL --bpw 4.0 --json
     mdir = _make_header_only_model(tmp_path / "tiny_llama")

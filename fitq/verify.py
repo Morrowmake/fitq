@@ -24,12 +24,14 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
+import importlib.util
 import json
 import mmap
 import os
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 
@@ -114,6 +116,214 @@ def _is_fused_gate_up_tensor(name: str, shape: list, tensors: dict) -> bool:
     return True
 
 
+_READER2_CODEC_MOD: Any = None
+
+
+def _load_reader2_codec() -> Any:
+    """Load pure-NumPy ``reader2/fitq_codec.py`` without mutating ``sys.path`` or importing ``torch``."""
+    global _READER2_CODEC_MOD
+    if _READER2_CODEC_MOD is not None:
+        return _READER2_CODEC_MOD
+    codec_p = Path(__file__).resolve().parents[1] / "reader2" / "fitq_codec.py"
+    if not codec_p.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location("_fitq_verify_reader2_codec", str(codec_p))
+    if spec is None or spec.loader is None:
+        return None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    _READER2_CODEC_MOD = mod
+    return mod
+
+
+def _code_q_max(ct: Any) -> int:
+    fam_max = {"V16_LIN": 3, "V16_TERN": 2, "U4_V8": 15, "Q2": 30, "Q3": 45, "Q4": 60, "SYAV": 255}.get(ct.family, 255)
+    if ct.is_split:
+        return int(ct.sc * fam_max + ct.delta * ((1 << ct.f_bits) - 1))
+    return int(fam_max)
+
+
+def _sample_decode_via_reader2(
+    tensors: dict[str, dict],
+    shard_paths: list[Path],
+    shard_st_headers: list[dict | None],
+    shard_data_offsets: list[int],
+) -> tuple[int, list[str]]:
+    """Deterministically decode a small slice of sampled tensors per distinct code using pure-NumPy ``reader2``.
+
+    Confirms valid unpacking, in-range ``q`` values, finite FP32 rotated & unrotated weights, and scale sanity
+    without touching ``torch`` or reading full shards.
+    """
+    r2 = _load_reader2_codec()
+    if r2 is None:
+        return 0, []
+
+    selected: list[tuple[str, dict]] = []
+    seen_packed_codes: set[str] = set()
+    seen_packedrow_codes: set[str] = set()
+    seen_plain8 = False
+    seen_int8row = False
+
+    for name in sorted(tensors):
+        rec = tensors[name]
+        kind = rec.get("kind")
+        if kind == "packed":
+            c = str(rec.get("code") or "")
+            if c in r2.CODE_TYPES_V2 and c not in seen_packed_codes:
+                seen_packed_codes.add(c)
+                selected.append((name, rec))
+        elif kind == "packedrow":
+            c = str(rec.get("code") or "")
+            if c in r2.CODE_TYPES_V2 and c not in seen_packedrow_codes:
+                seen_packedrow_codes.add(c)
+                selected.append((name, rec))
+        elif kind == "plain8" and not seen_plain8:
+            seen_plain8 = True
+            selected.append((name, rec))
+        elif kind == "int8row" and not seen_int8row:
+            seen_int8row = True
+            selected.append((name, rec))
+
+    if not selected:
+        return 0, []
+
+    def _read_part_slice(rec_t: dict, pname: str, offset_in_part: int, nbytes: int) -> bytes | None:
+        si = rec_t.get("shard")
+        if not (isinstance(si, int) and 0 <= si < len(shard_paths)):
+            return None
+        sp = shard_paths[si]
+        st_hdr = shard_st_headers[si]
+        if st_hdr is None or not sp.is_file():
+            return None
+        st_name = (rec_t.get("parts") or {}).get(pname)
+        if not isinstance(st_name, str) or st_name not in st_hdr:
+            return None
+        s0, s1 = int(st_hdr[st_name]["data_offsets"][0]), int(st_hdr[st_name]["data_offsets"][1])
+        if offset_in_part < 0 or offset_in_part + nbytes > (s1 - s0):
+            return None
+        abs_off = int(shard_data_offsets[si]) + s0 + offset_in_part
+        with open(sp, "rb") as sf:
+            sf.seek(abs_off)
+            raw = sf.read(nbytes)
+        return raw if len(raw) == nbytes else None
+
+    decoded = 0
+    s_errors: list[str] = []
+    for name, rec in selected:
+        kind = rec.get("kind")
+        shape = rec.get("shape") or []
+        if not (isinstance(shape, list) and len(shape) == 2 and all(isinstance(x, int) and x > 0 for x in shape)):
+            continue
+        R, d = int(shape[0]), int(shape[1])
+        try:
+            if kind == "packed":
+                ct = r2.CODE_TYPES_V2[rec["code"]]
+                unit = float(rec["unit"])
+                rot_in = int(rec.get("rot_in") or 1)
+                rot_out = int(rec.get("rot_out") or 1)
+                # Decode a small top-left block: 1 rotation block if <= 128, else 1 single 16x16 tile
+                can_unrot = (rot_in <= 128 and rot_out <= 128 and R >= rot_out and d >= rot_in)
+                n_blk = max(16, rot_out) if can_unrot else 16
+                k_blk = max(16, rot_in) if can_unrot else 16
+                n_tiles_n = n_blk // 16
+                n_tiles_k = k_blk // 16
+                total_nt = R // 16
+                # input_major layout: [K/16, N/16, W] u32 -> read k_t in 0..n_tiles_k-1, n_t in 0..n_tiles_n-1
+                tile_w_bytes = ct.W * 4
+                tile_rows: list[np.ndarray] = []
+                for nt in range(n_tiles_n):
+                    for kt in range(n_tiles_k):
+                        t_off = (kt * total_nt + nt) * tile_w_bytes
+                        raw_t = _read_part_slice(rec, "streams", t_off, tile_w_bytes)
+                        if raw_t is None:
+                            raise ValueError("truncated streams tile payload")
+                        tile_rows.append(np.frombuffer(raw_t, dtype="<u4").copy())
+                words = np.stack(tile_rows, axis=0)
+                q_tiles = r2.decode_rings(words, 256, ct)
+                q_max = _code_q_max(ct)
+                if int(q_tiles.max()) > q_max:
+                    raise ValueError(f"decoded q max {int(q_tiles.max())} > valid code max {q_max}")
+                q_mat = r2.tiles_to_matrix(q_tiles, n_blk, k_blk)
+                raw_sr = _read_part_slice(rec, "s_row", 0, 4 * n_blk)
+                if raw_sr is None:
+                    raise ValueError("truncated s_row slice")
+                s_row = np.frombuffer(raw_sr, dtype="<f4").astype(np.float32)
+                if not bool(np.isfinite(s_row).all()) or bool((np.abs(s_row) < hx.FP32_NORMAL_MIN).any()):
+                    raise ValueError("non-finite or subnormal s_row in sample slice")
+                with np.errstate(over="ignore", invalid="ignore"):
+                    wt = r2.q_to_weight(q_mat, ct, unit, s_row)
+                if not bool(np.isfinite(wt).all()):
+                    raise ValueError("non-finite (NaN/Inf) decoded weight in sample slice (unit/scale overflow)")
+                if can_unrot and (rot_in > 1 or rot_out > 1):
+                    sig_in_sl = None
+                    if rot_in > 1:
+                        sname = rec.get("sign_in")
+                        srec = tensors.get(sname) if isinstance(sname, str) else None
+                        if isinstance(srec, dict):
+                            raw_si = _read_part_slice(srec, "bits", 0, 4 * ((k_blk + 31) // 32))
+                            if raw_si is None:
+                                raise ValueError("truncated sign_in bits slice")
+                            sig_in_sl = r2.sign_bits(np.frombuffer(raw_si, dtype=np.uint8), k_blk)
+                    sig_out_sl = None
+                    if rot_out > 1:
+                        raw_so = _read_part_slice(rec, "out_signs", 0, 4 * ((n_blk + 31) // 32))
+                        if raw_so is None:
+                            raise ValueError("truncated out_signs bits slice")
+                        sig_out_sl = r2.sign_bits(np.frombuffer(raw_so, dtype=np.uint8), n_blk)
+                    w_orig = r2.unrotate(wt, sig_in_sl, rot_in, sig_out_sl, rot_out)
+                    if not bool(np.isfinite(w_orig).all()):
+                        raise ValueError("non-finite (NaN/Inf) unrotated weight in sample slice")
+                decoded += 1
+            elif kind == "packedrow":
+                ct = r2.CODE_TYPES_V2[rec["code"]]
+                unit = float(rec["unit"])
+                rw = r2.row_words(d, ct)
+                raw_w = _read_part_slice(rec, "streams", 0, 4 * rw)
+                raw_sc = _read_part_slice(rec, "scale", 0, 2)
+                if raw_w is None or raw_sc is None:
+                    raise ValueError("truncated packedrow sample slice")
+                w0 = np.frombuffer(raw_w, dtype="<u4").reshape(1, rw)
+                nfull, tail_r = divmod(d, 256)
+                if tail_r and not r2.check_ring_pad_bits(w0[:, ct.W * nfull :], tail_r, ct):
+                    raise ValueError("non-zero pad bits in packedrow tail ring")
+                q0 = r2.packed_rows_q(w0, d, ct)
+                if int(q0.max()) > _code_q_max(ct):
+                    raise ValueError(f"decoded packedrow q max {int(q0.max())} > valid code max {_code_q_max(ct)}")
+                sc0 = r2.f16_bits_to_f32(np.frombuffer(raw_sc, dtype="<u2"))
+                wt0 = r2.q_to_weight(q0, ct, unit, sc0)
+                if not bool(np.isfinite(wt0).all()):
+                    raise ValueError("non-finite (NaN/Inf) decoded packedrow value in sample slice")
+                decoded += 1
+            elif kind == "plain8":
+                n_blk = min(R, 16)
+                raw_q = _read_part_slice(rec, "u8", 0, n_blk * d)
+                raw_sr = _read_part_slice(rec, "s_row", 0, 4 * n_blk)
+                if raw_q is None or raw_sr is None:
+                    raise ValueError("truncated plain8 sample slice")
+                q_u8 = np.frombuffer(raw_q, dtype=np.uint8).reshape(n_blk, d)
+                s_row = np.frombuffer(raw_sr, dtype="<f4").astype(np.float32)
+                wt = s_row[:, None] * (q_u8.astype(np.float32) - np.float32(128.0))
+                if not bool(np.isfinite(wt).all()):
+                    raise ValueError("non-finite (NaN/Inf) decoded plain8 weight in sample slice")
+                decoded += 1
+            elif kind == "int8row":
+                n_blk = min(R, 16)
+                raw_q = _read_part_slice(rec, "u8", 0, n_blk * d)
+                raw_sc = _read_part_slice(rec, "scale", 0, 2 * n_blk)
+                if raw_q is None or raw_sc is None:
+                    raise ValueError("truncated int8row sample slice")
+                q_u8 = np.frombuffer(raw_q, dtype=np.uint8).reshape(n_blk, d)
+                sc = r2.f16_bits_to_f32(np.frombuffer(raw_sc, dtype="<u2"))
+                wt = sc[:, None] * (q_u8.astype(np.float32) - np.float32(128.0))
+                if not bool(np.isfinite(wt).all()):
+                    raise ValueError("non-finite (NaN/Inf) decoded int8row value in sample slice")
+                decoded += 1
+        except Exception as exc:
+            s_errors.append(f"sample decode failed for tensor {name!r} ({kind}): {exc}")
+
+    return decoded, s_errors
+
+
 def verify_target(
     target: Path | str,
     *,
@@ -142,9 +352,6 @@ def verify_target(
             raise VerifyError(str(e)) from None
         folder = fitq_path.parent
         is_folder = False
-
-    if require_folder_files is None:
-        require_folder_files = is_folder
 
     if not fitq_path.is_file():
         raise VerifyError(f"{fitq_path}: FITQ 2.0 manifest not found")
@@ -669,6 +876,28 @@ def verify_target(
                     errors.append("meta.drafter.target.weights_sha256: not 64 lowercase hex digits")
 
     folder_checks: dict[str, str] = {}
+    is_synthetic_weights_only = (
+        require_folder_files is None
+        and is_folder
+        and not is_drafter
+        and "source_files" not in meta
+        and isinstance(meta.get("model"), dict)
+        and meta["model"].get("model_type") == "fitq_synthetic_v2"
+    )
+    eff_require_folder_files = (
+        False if is_synthetic_weights_only else (is_folder if require_folder_files is None else bool(require_folder_files))
+    )
+    if is_synthetic_weights_only:
+        folder_checks["mode"] = "weights-only (synthetic vector)"
+
+    # 2b. Lightweight pure-NumPy sample decode via reader2 across distinct codes
+    sample_decode_checked = 0
+    if shards_meta and all(p.is_file() for p in shard_paths):
+        sample_decode_checked, sd_errors = _sample_decode_via_reader2(
+            tensors, shard_paths, shard_st_headers, shard_data_offsets,
+        )
+        errors.extend(sd_errors)
+
     cfg_file = folder / "config.json"
     if not is_drafter and cfg_file.is_file():
         try:
@@ -682,7 +911,7 @@ def verify_target(
                     errors.append(f"{cfg_file}: quantization_config {qc!r} != expected {want_qc!r}")
         except Exception as e:
             errors.append(f"{cfg_file}: invalid JSON ({e})")
-    if require_folder_files and not is_drafter:
+    if eff_require_folder_files and not is_drafter:
         if not cfg_file.is_file():
             errors.append(f"{folder}: missing config.json")
             folder_checks["config.json"] = "missing"
@@ -700,7 +929,7 @@ def verify_target(
             folder_checks["tokenizer"] = f"ok ({', '.join(tok_present)})"
 
     if "source_files" in meta:
-        check_folder = folder if require_folder_files else None
+        check_folder = folder if eff_require_folder_files else None
         try:
             hx.check_source_files(meta, str(fitq_path), check_folder)
             if check_folder is not None and isinstance(meta.get("source_files"), dict) and meta["source_files"]:
@@ -772,6 +1001,7 @@ def verify_target(
         "tensors_total": len(tensors),
         "payloads_verified": payloads_checked,
         "scales_verified": scales_checked,
+        "sample_decode_checked": sample_decode_checked,
         "kinds": dict(sorted(kind_counts.items())),
         "codes": dict(sorted(code_counts.items())),
         "native_tp": native_tp,
@@ -801,7 +1031,8 @@ def format_receipt(r: dict) -> str:
         f"  {weights_label:18s} {r['text_gpu_vram_gib']:.3f} GiB",
         f"  SHA-256:           {r['file_sha256']} ({r['sha256_sidecar']})",
         f"  Weights SHA-256:   {r['weights_sha256']}",
-        f"  Tensors checked:   {r['tensors_total']:,} ({r['payloads_verified']:,} payload hashes, {r['scales_verified']:,} FP32/FP16 scales finite)",
+        f"  Tensors checked:   {r['tensors_total']:,} ({r['payloads_verified']:,} payload hashes, {r['scales_verified']:,} FP32/FP16 scales finite"
+        + (f", {int(r['sample_decode_checked'])} sample-decoded)" if r.get("sample_decode_checked") else ")"),
         f"  Storage kinds:     {kinds_str}",
         f"  Trellis codes:     {codes_str}",
         f"  Native TP compat:  {tp_str}",
@@ -822,6 +1053,11 @@ def parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Write the .sha256 sidecar if absent, or refresh one whose embedded filename is stale (digest must match), when verification passes",
     )
+    ap.add_argument(
+        "--weights-only",
+        action="store_true",
+        help="Verify manifest, shards, scales, and sample decodes without requiring config.json / tokenizer files",
+    )
     ap.add_argument("--json", action="store_true", dest="as_json", help="Print verification receipt as JSON")
     return ap
 
@@ -829,7 +1065,11 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
-        rec = verify_target(a.target, write_sha256=a.write_sha256)
+        rec = verify_target(
+            a.target,
+            write_sha256=a.write_sha256,
+            require_folder_files=(False if a.weights_only else None),
+        )
     except (VerifyError, OSError) as e:
         if a.as_json:
             print(json.dumps({"ok": False, "error": str(e)}, indent=2))

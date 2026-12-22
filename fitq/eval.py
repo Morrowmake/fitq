@@ -1341,8 +1341,45 @@ def _build_eval_report(
         int(text_info.get("fallback_unmasked_rows", 0)),
         empty_masked_rows=int(text_info.get("empty_masked_rows", 0)),
     )
+    def _redact_report_model_id(raw: Path | str) -> str:
+        from fitq.convert.model_card import _clean_repo_or_name
+
+        cleaned = _clean_repo_or_name(raw)
+        return cleaned if cleaned else Path(str(raw)).name
+
+    def _redact_text_source(raw: object) -> object:
+        if not isinstance(raw, str) or not raw.strip():
+            return raw
+        parts_out: list[str] = []
+        for tok in raw.split(","):
+            t = tok.strip()
+            if not t:
+                continue
+            if t.startswith("hf:"):
+                parts_out.append(t)
+            elif "=" in t and not t.startswith((".", "/", "~")):
+                cat, val = t.split("=", 1)
+                v = val.strip()
+                if v.startswith("hf:"):
+                    parts_out.append(f"{cat.strip()}={v}")
+                elif "/" in v or "\\" in v:
+                    parts_out.append(f"{cat.strip()}={Path(v.replace(chr(92), '/')).name}")
+                else:
+                    parts_out.append(f"{cat.strip()}={v}")
+            elif "/" in t or "\\" in t:
+                parts_out.append(Path(t.replace("\\", "/")).name)
+            else:
+                parts_out.append(t)
+        return ", ".join(parts_out)
+
+    clean_text_info = {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS}
+    if "source" in clean_text_info:
+        clean_text_info["source"] = _redact_text_source(clean_text_info["source"])
+
     report: dict = {
-        "format": "fitq-eval/1", "orig_model": str(orig_dir), "quant_model": str(quant_path),
+        "format": "fitq-eval/1",
+        "orig_model": _redact_report_model_id(orig_dir),
+        "quant_model": _redact_report_model_id(quant_path),
         "device": dev_str, "dtype": dtype, "activation_route": activation, "a8_matrices": a8_matrices,
         **({"a8_block_size": int(a8_block_size)} if a8_block_size is not None else {}),
         **({"sim_tp": int(sim_tp)} if int(sim_tp) > 1 else {}),
@@ -1350,7 +1387,7 @@ def _build_eval_report(
         "kl_mask_mode": kl_mask_mode, "kl_mask_summary": kl_mask_summary,
         "unpacked_single_doc": bool(text_info["unpacked_single_doc"]),
         "scored_tokens": int(n_tokens), "total_valid_tokens": int(text_info["total_valid_tokens"]),
-        "text": {k: v for k, v in text_info.items() if k not in _STRIP_TEXT_KEYS},
+        "text": clean_text_info,
         "in_sample_warning": in_sample_warning, "layers_evaluated": int(layers_evaluated),
         "tensors_applied": tensors_applied, "tokens_evaluated": n_tokens,
         "metrics": overall, "elapsed_s": round(time.time() - t0, 2),
