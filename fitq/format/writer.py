@@ -1381,6 +1381,8 @@ def put_file(writer, path, expected):
 def _pwrite_all(fd: int, b: memoryview, off: int):
     while len(b):
         n = os.pwrite(fd, b, off)
+        if n <= 0:
+            raise OSError("short shard write")
         b, off = b[n:], off + n
 
 
@@ -1418,17 +1420,22 @@ def _put_source(
     delete_after: bool = False,
 ) -> list:
     """Write a file source and release its mapping before any unlink."""
-    result = _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked)
+    backing = [] if delete_after else None
+    result = _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked or delete_after, backing)
     if delete_after:
-        _unlink_source_with_sidecars(path)
+        from fitq.format.disk_credits import release_source
+        release_source(path, backing)
     return result
 
 
-def _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked):
+def _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked, backing=None):
     done = set()
     t0 = time.time()
     recs = load_source(path)
     tm["load"] = time.time() - t0
+    if backing is not None:
+        from fitq.format.disk_credits import backing_files
+        backing.extend(backing_files(path, recs))
     open_fs: dict[str, Any] = {}
 
     def _fd_for(shard_idx: int) -> int:
@@ -1477,6 +1484,9 @@ def _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked)
             if h.hexdigest() != sha:
                 raise HxFormatError(f"{name}: bytes differ from the planned sha256 (non-deterministic record source)")
             done.add(name)
+        if backing is not None:
+            for f_obj in open_fs.values():
+                os.fsync(f_obj.fileno())
     finally:
         for f_obj in open_fs.values():
             f_obj.close()
@@ -1674,6 +1684,15 @@ def _drain(
         ))
 
 
+def _limited_put(index, path, tmp, base, planned, names, delete):
+    tm = {}
+    start, cpu = time.time(), time.process_time()
+    done = _put_source(path, tmp, base, planned, tm, names, True, delete)
+    tm.update(source=index, pid=os.getpid(), wall=time.time()-start, cpu=time.process_time()-cpu,
+              torch_threads=torch.get_num_threads(), os_threads=_os_threads(), omp=os.environ.get("OMP_NUM_THREADS"))
+    return done, tm
+
+
 class _PoolPhase(str, Enum):
     INIT = "init"
     PLANNED = "planned"
@@ -1812,6 +1831,37 @@ class WritePool:
         self._phase = _PoolPhase.PLANNED
         return len(self.w.entries)
 
+    def _put_low_disk(self, main, tmp, plans, deletable):
+        from fitq.format.disk_credits import disk_waves
+
+        # Parent owns both budgets. A dead worker fails its future and cannot
+        # strand another worker waiting for a credit it will never release.
+        resident = _source_resident_bytes(self.sources, "put")
+        waves = disk_waves(self.w, self.sources, self.src, deletable, resident,
+                           self.max_resident_bytes, self.nw + 1)
+        got, stats, peak = {}, [], 0
+        old = torch.get_num_threads()
+        torch.set_num_threads(self.threads)
+        try:
+            for wave in waves:
+                peak = max(peak, sum(resident[i] for i in wave))
+                args = [(i, self.sources[i], tmp, self.w.base, plans[i], self.w.names, i in deletable)
+                        for i in wave]
+                futures = [self.ex.submit(_limited_put, *a) for a in args[1:]]
+                got[wave[0]], tm = _limited_put(*args[0])
+                stats.append(tm)
+                for i, future in zip(wave[1:], futures):
+                    got[i], tm = future.result()
+                    stats.append(tm)
+            # Main records have reserved space and never overlap a source copy.
+            for rec in main(lambda: self.names):
+                self.w.put(rec)
+        finally:
+            torch.set_num_threads(old)
+        self.stats["put"] = stats
+        self.peak_resident["put"] = peak
+        return got
+
     def put(self, main, *, delete_sources=False):
         """Pass 2 (after begin(), before finish()): write every record into its shard at its final offset."""
         if self._phase != _PoolPhase.PLANNED:
@@ -1835,7 +1885,10 @@ class WritePool:
             )
         else:
             del_indices = frozenset()
-        got = self._run("put", main, (dst_arg, w.base, plans, w.names, w.verify_prepacked, del_indices))
+        if del_indices:
+            got = self._put_low_disk(main, dst_arg, plans, del_indices)
+        else:
+            got = self._run("put", main, (dst_arg, w.base, plans, w.names, w.verify_prepacked, del_indices))
         for i in range(len(self.sources)):
             if sorted(got[i]) != sorted(self.src[i]):
                 raise HxFormatError(
