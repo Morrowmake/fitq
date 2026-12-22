@@ -39,6 +39,9 @@ from fitq.convert.families.base import FamilyAdapter
 from fitq.convert.families.registry import register_family, register_router
 
 
+_MX_READ_CHUNK = 16
+
+
 # ---------------------------------------------------------------------------------------------------- Pure-PyTorch primitives
 def _precompute_freqs_cis(
     dim: int, seqlen: int, original_seq_len: int, base: float,
@@ -921,9 +924,9 @@ class DeepSeekV41Arch(FamilyAdapter):
         raw = read_layer_tensors(self.ck, p, rest_names, pool=pool)
         if mx_names:
             shared_store = getattr(self, "shared_expert_store", None)
-            if shared_store is not None:
-                # Defer raw_bytes() reads until inside SharedExpertStore.get_or_create() lock so
-                # only the single winning process reads MXFP4 expert bytes from disk (0x peer I/O).
+            if shared_store is not None or len(mx_names) > 3 * _MX_READ_CHUNK:
+                # Keep handles through prefetch. The builder reads at most two ranges,
+                # and only the lock winner reads any expert bytes when sharing.
                 mx_handles: dict[str, dict[int, object]] = {}
                 for loc, bfp in mx_names:
                     m = rx.match(loc)
@@ -996,7 +999,7 @@ class DeepSeekV41Arch(FamilyAdapter):
                 mx_exp, layer, offload_names, self.dev, self.dtype, self._dequant_mxfp4_batch,
                 f"layer {l}", inter_dim=int(self.tc.moe_intermediate_size), hidden_dim=self.D,
                 shared_store=getattr(self, "shared_expert_store", None), layer_tag=f"L{int(l):03d}",
-                lazy=is_lazy, read_pool=self.read_pool,
+                lazy=is_lazy, read_pool=self.read_pool, chunk_size=_MX_READ_CHUNK,
             )
         layer, _, _ = fill_module(
             self, layer, clean_raw, f"layer {l}",

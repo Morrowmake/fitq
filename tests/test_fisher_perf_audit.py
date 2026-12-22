@@ -1469,3 +1469,39 @@ def test_fisher_sens_hoisted_expert_scoring_standin_batch_and_q_chunk():
     assert torch.equal(cnt_h, cnt_r)
     assert torch.allclose(edn_h, edn_r, rtol=1e-6, atol=1e-6)
     assert torch.allclose(egu_h, egu_r, rtol=1e-6, atol=1e-6)
+
+
+def test_unshared_mxfp4_uses_two_ranges(tmp_path, monkeypatch):
+    import weakref
+    from fitq.convert.families import deepseek_v41, load_arch
+    from fitq.format.blockfp import BlockSource
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    arch = load_arch(_make_synthetic_dsv41_dir(tmp_path / "tiny"), device="cpu", dtype=torch.bfloat16,
+                     offload_experts="always", offload_expert_chunk=2)
+    ref = arch.experts(arch.build_layer(0))
+    monkeypatch.setattr(deepseek_v41, "_MX_READ_CHUNK", 1)
+    reads = []
+    original = BlockSource.raw_bytes
+
+    def read(block, *args, **kwargs):
+        d, s, t = original(block, *args, **kwargs)
+        if block.kind == "mxfp4":
+            reads.append((weakref.ref(d), weakref.ref(s)))
+            assert sum(a() is not None or b() is not None for a, b in reads) <= 6
+        return d, s, t
+
+    monkeypatch.setattr(BlockSource, "raw_bytes", read)
+    raw = arch.read_layer(0)
+    assert not reads and "_mxfp4_experts_lazy" in raw
+    got = arch.experts(arch.build_layer(0, raw))
+    assert len(reads) == 3 * len(ref.down_proj)
+    for name in ("gate_up_proj", "down_proj"):
+        assert torch.equal(getattr(ref, name).view(torch.uint8), getattr(got, name).view(torch.uint8))
+    def bad_scale():
+        raise OSError("bad scale")
+
+    damaged = arch.read_layer(0)
+    monkeypatch.setattr(damaged["_mxfp4_experts_lazy"]["w2"][-1], "raw_bytes", bad_scale)
+    with pytest.raises(OSError, match="bad scale"):
+        arch.build_layer(0, damaged)
