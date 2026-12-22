@@ -11,7 +11,10 @@ import json
 import math
 import os
 import re
-import resource
+try:
+    import resource  # POSIX-only; used for max-RSS reporting (_maxrss_mb)
+except ImportError:  # Windows: fall back to no-RSS reporting
+    resource = None
 import struct
 import sys
 import time
@@ -919,6 +922,8 @@ class FitqFile:
 
 
 def _maxrss_mb():
+    if resource is None:  # no POSIX resource module (Windows): report nan MB
+        return float("nan")
     r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return r / (1 << 20) if sys.platform == "darwin" else r / 1024
 

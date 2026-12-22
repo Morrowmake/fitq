@@ -1,0 +1,6 @@
+# Byte-exactness: the golden vectors and their manifests are size/hash-checked
+# by reader2 --check, so line endings must never change on checkout.
+# Force LF for text files and never touch the vector payloads.
+* text=auto eol=lf
+vectors/** -text
+vectors_v2/** -text
