@@ -20,6 +20,7 @@ import torch.nn.functional as F
 
 from fitq.convert.expert_upload import expert_to_device
 from fitq.convert.families.registry import ROUTER_FUNCTIONS, register_router
+from fitq.convert.mapped_rows import gather_mapped_rows
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info, mm_f32
 
 _ROUTER_OK: dict = {}
@@ -445,7 +446,7 @@ def read_ckpt_rows_f32(ck, name: str, rows: np.ndarray) -> np.ndarray:
     bfp = ck.blockfp(name)
     if bfp is not None:
         return bfp.values(rows=rows)
-    raw = np.array(ck.memmap(name)[rows])
+    raw = gather_mapped_rows(ck.memmap(name), rows)
     if ck.dtype(name) == "BF16":
         return torch.from_numpy(raw).view(torch.bfloat16).float().numpy()
     return raw.astype(np.float32, copy=False)
