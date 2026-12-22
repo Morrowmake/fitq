@@ -31,6 +31,7 @@ import json
 import math
 import os
 from pathlib import Path
+import shutil
 import sys
 import time
 from typing import Any, Callable
@@ -526,6 +527,108 @@ def _fisher_standin_cache_bytes(cache: dict[int, dict[tuple[str, int, str], torc
         for t in entry.values():
             total += int(t.numel()) * int(t.element_size())
     return total
+
+
+class _DiskActSpill:
+    """Raw binary NVMe spill for per-application forward activations (0-bit exact, unlinks on pop)."""
+
+    def __init__(self, spill_dir: Path):
+        self.dir = Path(spill_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._meta: dict[int, tuple[Path, tuple[int, ...], torch.dtype]] = {}
+
+    def put(self, app_idx: int, t: torch.Tensor) -> None:
+        cpu_t = t.detach().to("cpu").contiguous()
+        p = self.dir / f"app_{int(app_idx):04d}.bin"
+        raw = cpu_t.view(torch.uint8).reshape(-1).numpy()
+        with open(p, "wb") as fh:
+            raw.tofile(fh)
+        self._meta[int(app_idx)] = (p, tuple(int(s) for s in cpu_t.shape), cpu_t.dtype)
+        del cpu_t, raw
+
+    def pop(self, app_idx: int, dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        p, shape, saved_dt = self._meta.pop(int(app_idx))
+        try:
+            arr = np.fromfile(p, dtype=np.uint8)
+        finally:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        t = torch.from_numpy(arr).view(saved_dt).reshape(shape)
+        return t.to(dev, dtype)
+
+    def cleanup(self) -> None:
+        self._meta.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def _should_spill_fisher_acts(
+    *,
+    B: int,
+    S: int,
+    A: int,
+    n_probes: int,
+    carry_w: int,
+    saved_w: int,
+    compact_history: bool,
+    huge_layer_vram: bool,
+    elem_b: int,
+    dev: torch.device,
+    sh_num: int,
+    ram_chunk_rows: int,
+    bwd_bs: int,
+    spill_parent: Path,
+    vram_total_bytes: int | None = None,
+    disk_free_override: int | None = None,
+) -> tuple[bool, int]:
+    """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` for huge MoEs.
+
+    Returns ``(use_spill, target_chunk_rows)``. On 700B-class CPU-offloaded MoEs (``huge_layer_vram``),
+    spilling activations to fast NVMe drops host RAM by ~50+ GiB while cutting layer unpacks 4x
+    (e.g. ``chunk_rows: 4 -> 16``), subject to a strict >= 64 GiB free disk safety floor.
+    """
+    env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
+    if env_raw in ("0", "off", "false", "no"):
+        return False, int(ram_chunk_rows)
+    forced = env_raw in ("1", "on", "true", "yes")
+    if compact_history or B <= 0:
+        return False, int(ram_chunk_rows)
+
+    is_cuda = dev.type == "cuda"
+    target = max(1, min(int(B), 16 if (is_cuda and S >= 1024) else max(8, int(ram_chunk_rows))))
+    if is_cuda and carry_w > 0 and n_probes > 0 and S > 0:
+        vram_tot = vram_total_bytes
+        if vram_tot is None and torch.cuda.is_available():
+            try:
+                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                vram_tot = None
+        if vram_tot is not None and vram_tot > 0:
+            g_cur_budget_b = min(8 << 30, int(vram_tot * 0.15))
+            g_cur_per_row_b = max(1, int(n_probes) * int(S) * int(carry_w) * int(elem_b))
+            target = max(1, min(target, int(g_cur_budget_b // g_cur_per_row_b)))
+    if target > bwd_bs:
+        target = (target // bwd_bs) * bwd_bs
+    target = max(1, target)
+
+    if not forced:
+        if not (huge_layer_vram and saved_w > 16384 and target > int(ram_chunk_rows)):
+            return False, int(ram_chunk_rows)
+
+    est_per_shard = int(target) * max(1, int(A)) * int(S) * max(1, int(saved_w)) * int(elem_b)
+    need_disk = est_per_shard * max(1, int(sh_num)) + (64 << 30)
+    try:
+        disk_free = (
+            int(disk_free_override)
+            if disk_free_override is not None
+            else int(shutil.disk_usage(spill_parent).free)
+        )
+    except OSError:
+        disk_free = 0
+    if not forced and disk_free < need_disk:
+        return False, int(ram_chunk_rows)
+    return True, int(target if target >= int(ram_chunk_rows) else ram_chunk_rows)
 
 
 def _choose_fisher_chunk_and_batch(
@@ -1081,6 +1184,7 @@ def run_fisher_sensitivity(
     if B > 0:
         arch = prefetcher = own_pool = None
         shared_expert_store = None
+        act_spill = None
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
@@ -1170,6 +1274,17 @@ def run_fisher_sensitivity(
                 compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
                 dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram,
             )
+            spill_parent = out_path if out_path.is_dir() else out_path.parent
+            spill_parent.mkdir(parents=True, exist_ok=True)
+            use_act_spill, spill_chunk_rows = _should_spill_fisher_acts(
+                B=B, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
+                compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
+                dev=dev, sh_num=sh_num, ram_chunk_rows=chunk_rows, bwd_bs=bwd_bs,
+                spill_parent=spill_parent,
+            )
+            if use_act_spill:
+                chunk_rows = spill_chunk_rows
+            act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
             n_chunks = (B + chunk_rows - 1) // chunk_rows
             remaining_bwd_visits: dict[int, int] = defaultdict(int)
@@ -1183,7 +1298,8 @@ def run_fisher_sensitivity(
             if sh_idx == 0 or sh_num <= 1:
                 print(
                     f"[fitq fisher_sens] {sh_lbl} start: {B} rows x {S} tok, {n_chunks} chunks "
-                    f"(chunk_rows={chunk_rows}, bwd_bs={bwd_bs}, A={A}, P={n_probes})",
+                    f"(chunk_rows={chunk_rows}, bwd_bs={bwd_bs}, A={A}, P={n_probes}, "
+                    f"act_spill={'on' if use_act_spill else 'off'})",
                     flush=True,
                 )
 
@@ -1210,7 +1326,10 @@ def run_fisher_sensitivity(
                     for app_idx, (l_i, _pass_i) in enumerate(sched):
                         nxt_l = None if huge_layer_vram else (sched[app_idx + 1][0] if app_idx + 1 < A else None)
                         if not compact_history:
-                            app_in_cpu[app_idx] = h_cur.detach().cpu()
+                            if act_spill is not None:
+                                act_spill.put(app_idx, h_cur)
+                            else:
+                                app_in_cpu[app_idx] = h_cur.detach().cpu()
                         with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
                             lmod = prefetcher.build(l_i, nxt_l)
                             if is_moe:
@@ -1328,6 +1447,8 @@ def run_fisher_sensitivity(
                         if compact_history:
                             need = sorted({j for js in arch.history_refs(app_idx).values() for j in js})
                             x_app_all = arch.history_pack(app_idx, {j: hist_cpu[j].to(dev, dtype) for j in need})
+                        elif act_spill is not None:
+                            x_app_all = act_spill.pop(app_idx, dev, dtype)
                         else:
                             x_app_cpu = app_in_cpu[app_idx]
                             assert x_app_cpu is not None
@@ -1533,6 +1654,8 @@ def run_fisher_sensitivity(
                     )
             del W_head, head_dW, standin_cache_cpu, w_dn_col_cache
         finally:
+            if act_spill is not None:
+                act_spill.cleanup()
             if prefetcher is not None:
                 prefetcher.close()
             if own_pool is not None:

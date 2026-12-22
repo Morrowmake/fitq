@@ -456,3 +456,43 @@ def test_shared_expert_prepopulator_0bit_parity_and_headroom_guard(tmp_path: Pat
     assert is_ro_mmap_tensor(ex.gate_up_proj) and is_ro_mmap_tensor(ex.down_proj)
     assert torch.equal(ex.gate_up_proj, ex_ref.gate_up_proj)
     assert torch.equal(ex.down_proj, ex_ref.down_proj)
+
+
+def test_fisher_act_spill_decision_and_0bit_parity(tmp_path: Path, monkeypatch):
+    """NVMe activation spill unlocks chunk_rows=16 on DS41-class huge MoEs with 0-bit parity and full cleanup."""
+    from fitq.budget.fisher_sens import _should_spill_fisher_acts
+    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+    dev_cuda = torch.device("cuda", 0)
+    # 1. DS41 on epyc (1.5 TB free disk, 64 GiB GPU): auto-enables spill and unlocks chunk_rows=16 (4x fewer chunks).
+    use_sp, cr_sp = _should_spill_fisher_acts(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
+        compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
+        ram_chunk_rows=4, bwd_bs=2, spill_parent=tmp_path,
+        vram_total_bytes=64 << 30, disk_free_override=1500 << 30,
+    )
+    assert use_sp is True and cr_sp == 16
+
+    # 2. Low-disk machine (< 280 GiB free): auto-refuses spill safely and keeps ram_chunk_rows=4.
+    use_lo, cr_lo = _should_spill_fisher_acts(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
+        compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
+        ram_chunk_rows=4, bwd_bs=2, spill_parent=tmp_path,
+        vram_total_bytes=64 << 30, disk_free_override=120 << 30,
+    )
+    assert use_lo is False and cr_lo == 4
+
+    # 3. 0-bit parity on real tiny MoE checkpoint + zero leftover spill files after run.
+    moe_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_sp", D=64, V=128, E=8)
+    cal_dir = _make_calib_dir(tmp_path / "cal_sp", n_rows=8, seq_len=16, vocab=128)
+
+    monkeypatch.setenv("FITQ_FISHER_ACT_SPILL", "0")
+    r_mem = run_fisher_sensitivity(moe_dir, cal_dir, tmp_path / "out_mem", device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=11)
+
+    monkeypatch.setenv("FITQ_FISHER_ACT_SPILL", "1")
+    out_sp = tmp_path / "out_sp"
+    r_sp = run_fisher_sensitivity(moe_dir, cal_dir, out_sp, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=11)
+
+    assert r_sp["document"]["units"] == r_mem["document"]["units"]
+    assert r_sp["document"]["expert_fisher"] == r_mem["document"]["expert_fisher"]
+    assert list(out_sp.glob(".act_spill_*")) == [], "activation spill dir leaked after fisher_sens exit"
