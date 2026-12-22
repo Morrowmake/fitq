@@ -285,8 +285,8 @@ def parser():
                    help="the statistics' product / sum arithmetic the output statistics must have (fitq.convert.hout --sums; "
                         "the manifest's `arith`): statistics of another arithmetic are refused; built here with it. "
                         "Recipe key hout_sums when not ieee")
-    p.add_argument("--hout-domain-weighting", default="auto", choices=["auto", "off"],
-                   help="scored-token domain weighting for H_out: auto (default) | off")
+    p.add_argument("--hout-domain-weighting", default="off", choices=["auto", "off"],
+                   help="scored-token domain weighting for H_out: off (default, label-free) | auto")
     p.add_argument("--hout-kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only KL mask policy for H_out: auto (default) | off")
     p.add_argument("--role-code", action="append", default=[],

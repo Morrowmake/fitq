@@ -480,6 +480,91 @@ def aggregate_linear_macro_kl(
     }
 
 
+def aggregate_session_kl(
+    values_pr: np.ndarray,
+    row_scored_tokens: np.ndarray,
+    row_session_ids: list[str] | tuple[str, ...],
+    *,
+    already_squared: bool = False,
+    row_outlier_median_cap: float | None = DEFAULT_ROW_OUTLIER_MEDIAN_CAP,
+) -> dict[str, Any]:
+    """Label-free per-session Fisher KL aggregation (zero topic/category dependence).
+
+    Pools squared Fisher numerators and scored-token denominators within each independent
+    session/document ID so every distinct session gets one equal vote regardless of window
+    splitting or topic labels, then winsorizes extreme sessions at ``row_outlier_median_cap``
+    times the session median before averaging.
+    """
+    arr = np.asarray(values_pr, dtype=np.float64)
+    if arr.ndim != 2:
+        raise FisherSensitivityError(f"values_pr must be 2D [P, R], got shape {arr.shape}")
+    if not np.all(np.isfinite(arr)):
+        raise FisherSensitivityError("non-finite Fisher values in aggregate_session_kl")
+    n_p, n_r = int(arr.shape[0]), int(arr.shape[1])
+    toks = np.asarray(row_scored_tokens, dtype=np.float64)
+    if toks.shape != (n_r,) or len(row_session_ids) != n_r:
+        raise FisherSensitivityError(
+            f"shape mismatch: values_pr={arr.shape}, row_scored_tokens={toks.shape}, len(row_session_ids)={len(row_session_ids)}"
+        )
+
+    sq_r = (0.5 * arr.mean(axis=0)) if already_squared else (0.5 * (arr ** 2).mean(axis=0))
+    sq_r = np.where(toks > 0.0, np.maximum(0.0, sq_r), 0.0)
+
+    by_ses: dict[str, list[int]] = defaultdict(list)
+    for r, sid in enumerate(row_session_ids):
+        key = str(sid).strip() if (sid is not None and str(sid).strip()) else f"row_{r}"
+        by_ses[key].append(r)
+
+    ses_d: list[float] = []
+    ses_toks: list[float] = []
+    for key in sorted(by_ses.keys()):
+        idxs = by_ses[key]
+        t_s = float(toks[idxs].sum())
+        if t_s > 0.0:
+            ses_d.append(float(sq_r[idxs].sum()) / t_s)
+            ses_toks.append(t_s)
+
+    n_sessions = len(ses_d)
+    if n_sessions == 0:
+        return {
+            "session_kl": 0.0,
+            "pooled_kl": 0.0,
+            "n_sessions": 0,
+            "n_clipped_sessions": 0,
+            "total_scored_tokens": 0,
+            "n_probes": n_p,
+            "n_rows": n_r,
+        }
+
+    d_arr = np.asarray(ses_d, dtype=np.float64)
+    cap_mult = float(row_outlier_median_cap) if (row_outlier_median_cap is not None and row_outlier_median_cap > 0.0) else 0.0
+    d_eff = d_arr.copy()
+    n_clipped = 0
+    if cap_mult > 0.0 and n_sessions >= MIN_ROWS_FOR_OUTLIER_CAP:
+        med = float(np.median(d_arr))
+        if med <= 0.0:
+            nz = d_arr[d_arr > 0.0]
+            med = float(np.median(nz)) if len(nz) >= MIN_ROWS_FOR_OUTLIER_CAP else 0.0
+        if med > 0.0:
+            cap = med * cap_mult
+            clipped_mask = d_arr > cap
+            if np.any(clipped_mask):
+                n_clipped = int(clipped_mask.sum())
+                d_eff = np.minimum(d_arr, cap)
+
+    tot_toks = float(toks.sum())
+    pooled_kl = float(sq_r.sum() / tot_toks) if tot_toks > 0.0 else 0.0
+    return {
+        "session_kl": float(d_eff.mean()),
+        "pooled_kl": pooled_kl,
+        "n_sessions": n_sessions,
+        "n_clipped_sessions": n_clipped,
+        "total_scored_tokens": int(round(tot_toks)),
+        "n_probes": n_p,
+        "n_rows": n_r,
+    }
+
+
 def _apply_linear_delta(mod: nn.Module, x_in: torch.Tensor, dW: torch.Tensor) -> torch.Tensor:
     """Apply linear weight delta ``dW`` matching standard ``nn.Linear`` or grouped ``wo_a`` (4D input)."""
     if hasattr(mod, "n_groups") and hasattr(mod, "o_lora_rank") and x_in.ndim == 4:
@@ -778,8 +863,16 @@ def _finalize_fisher_document(
     kl_mask_summary: dict[str, Any] | None,
     domain_weights: dict[str, float] | None = None,
     distinct_sessions: int | None = None,
+    domain_weighting: str = "session",
+    row_session_ids: list[str] | None = None,
 ) -> dict[str, Any]:
     """Aggregate per-row signed Fisher scores + per-expert Fisher + EB shrinkage into ``fitq-sensitivity/2``."""
+    use_session = str(domain_weighting).strip().lower() == "session"
+    eff_session_ids = (
+        [str(s) for s in row_session_ids]
+        if (row_session_ids is not None and len(row_session_ids) == len(row_domains))
+        else [f"row_{i}" for i in range(len(row_domains))]
+    )
     ref_w = ref_width_for_spec(ref_spec)
     all_uids = [u.uid for u in units_meta]
     units_out: dict[str, dict[str, float]] = {}
@@ -794,7 +887,14 @@ def _finalize_fisher_document(
             )
             if not dom_toks_map:
                 dom_toks_map = dict(agg["domain_tokens"])
-            units_out[uid] = project_single_width_curve(agg["macro_kl"], ref_w, fmt="2.0-dev")
+            if use_session:
+                s_agg = aggregate_session_kl(
+                    a_unit_by_spec[ref_spec][uid], row_scored_tokens, eff_session_ids,
+                )
+                unit_score = float(s_agg["session_kl"])
+            else:
+                unit_score = float(agg["macro_kl"])
+            units_out[uid] = project_single_width_curve(unit_score, ref_w, fmt="2.0-dev")
             for d in domains:
                 domain_units[d][uid] = project_single_width_curve(agg["per_domain"].get(d, 0.0), ref_w, fmt="2.0-dev")
                 domain_signed_diag[d][uid] = {
@@ -811,7 +911,13 @@ def _finalize_fisher_document(
                 )
                 if not dom_toks_map:
                     dom_toks_map = dict(agg["domain_tokens"])
-                raw_curve[wk] = agg["macro_kl"]
+                if use_session:
+                    s_agg = aggregate_session_kl(
+                        a_unit_by_spec[sp][uid], row_scored_tokens, eff_session_ids,
+                    )
+                    raw_curve[wk] = float(s_agg["session_kl"])
+                else:
+                    raw_curve[wk] = float(agg["macro_kl"])
                 for d in domains:
                     dom_raw[d][wk] = agg["per_domain"].get(d, 0.0)
                     if sp == ref_spec:
@@ -844,7 +950,13 @@ def _finalize_fisher_document(
         agg_h = aggregate_linear_macro_kl(
             a_head_by_spec[DEFAULT_HEAD_SPEC], row_scored_tokens, row_domains, domain_weights=domain_weights,
         )
-        head_kl6 = max(0.0, float(agg_h["macro_kl"])) * HEAD_STANDIN_CALIB_20
+        if use_session:
+            s_agg_h = aggregate_session_kl(
+                a_head_by_spec[DEFAULT_HEAD_SPEC], row_scored_tokens, eff_session_ids,
+            )
+            head_kl6 = max(0.0, float(s_agg_h["session_kl"])) * HEAD_STANDIN_CALIB_20
+        else:
+            head_kl6 = max(0.0, float(agg_h["macro_kl"])) * HEAD_STANDIN_CALIB_20
         units_out["head"] = project_single_width_curve(head_kl6, "fq6", fmt="2.0-dev", allowed_widths=HEAD_ALLOWED_20)
         for d in domains:
             h_d = max(0.0, float(agg_h["per_domain"].get(d, 0.0))) * HEAD_STANDIN_CALIB_20
@@ -910,21 +1022,36 @@ def _finalize_fisher_document(
                 if not dom_scores_e:
                     continue
                 has_any_ef = True
-                from fitq.text.kl_mask import resolve_active_domain_weights
+                if use_session:
+                    # 100% label-free expert weighting: pool Fisher & hits across all rows (zero topic dependence).
+                    tot_f_raw = np.zeros(n_experts, dtype=np.float64)
+                    for f_v in dom_raw_map.values():
+                        tot_f_raw += f_v
+                    tot_toks_all = float(sum(float(dom_toks_map.get(d_k, 0)) for d_k, _ in dom_scores_e))
+                    s_pool_e = tot_f_raw / max(tot_toks_all, 1.0)
+                    s_eb_e, _ = shrink_expert_fisher_eb(s_pool_e, tot_hits_e, k0=eb_k0)
+                    ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
+                    if dom_hits_map:
+                        w_bl = compute_blended_expert_weights(
+                            {"all": tot_f_raw}, {"all": tot_hits_e}, n_experts=n_experts, k0=eb_k0, domain_weights=None,
+                        )
+                        ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
+                else:
+                    from fitq.text.kl_mask import resolve_active_domain_weights
 
-                eff_w_e = resolve_active_domain_weights(
-                    [d for d, _ in dom_scores_e], domain_weights, error_cls=FisherSensitivityError,
-                )
-                s_macro_e = np.zeros(n_experts, dtype=np.float64)
-                for d_k, s_vec in dom_scores_e:
-                    s_macro_e += float(eff_w_e[d_k]) * s_vec
-                s_eb_e, _ = shrink_expert_fisher_eb(s_macro_e, tot_hits_e, k0=eb_k0)
-                ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
-                if dom_hits_map:
-                    w_bl = compute_blended_expert_weights(
-                        dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0, domain_weights=domain_weights,
+                    eff_w_e = resolve_active_domain_weights(
+                        [d for d, _ in dom_scores_e], domain_weights, error_cls=FisherSensitivityError,
                     )
-                    ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
+                    s_macro_e = np.zeros(n_experts, dtype=np.float64)
+                    for d_k, s_vec in dom_scores_e:
+                        s_macro_e += float(eff_w_e[d_k]) * s_vec
+                    s_eb_e, _ = shrink_expert_fisher_eb(s_macro_e, tot_hits_e, k0=eb_k0)
+                    ef_doc[kind][ls] = [round(float(x), 10) for x in s_eb_e.tolist()]
+                    if dom_hits_map:
+                        w_bl = compute_blended_expert_weights(
+                            dom_raw_map, dom_hits_map, n_experts=n_experts, k0=eb_k0, domain_weights=domain_weights,
+                        )
+                        ef_doc["blended_weights"][kind][ls] = [round(float(x), 10) for x in w_bl.tolist()]
         if has_any_ef:
             expert_fisher_out = ef_doc
 
@@ -944,7 +1071,8 @@ def _finalize_fisher_document(
         "within_layer_mode": within_layer_mode,
         "expert_accum_mode": expert_accum_mode,
         "eb_k0": float(eb_k0),
-        "aggregation": "linear_macro_kl",
+        "aggregation": ("session_kl" if use_session else "linear_macro_kl"),
+        "domain_weighting": str(domain_weighting).strip().lower(),
         "row_outlier_median_cap": float(DEFAULT_ROW_OUTLIER_MEDIAN_CAP),
         "n_layers": int(n_layers),
         "n_experts": int(n_experts),
@@ -1123,7 +1251,7 @@ def run_fisher_sensitivity(
     expert_source: str = "auto",
     max_host_ram_bytes: int | None = None,
     single_node: bool = False,
-    domain_weighting: str = "auto",
+    domain_weighting: str = "session",
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -1183,8 +1311,12 @@ def run_fisher_sensitivity(
     domains = sorted(set(domains_all))
     dom_to_idx = {d: i for i, d in enumerate(domains)}
     kl_summary = summarize_kl_mask(km_all, domains_all, S, source=str(km_src))
+    dw_mode = str(domain_weighting).strip().lower()
+    if dw_mode not in ("session", "auto", "off"):
+        raise FisherSensitivityError(f"--domain-weighting must be one of ('session', 'auto', 'off'), got {domain_weighting!r}")
     manifest_domain_weights: dict[str, float] | None = None
     manifest_distinct_sessions: int | None = None
+    row_session_ids_all: list[str] = [f"row_{i}" for i in range(B_all)]
     man_p = text_path / "manifest.json"
     if man_p.is_file():
         try:
@@ -1194,9 +1326,14 @@ def run_fisher_sensitivity(
                 if isinstance(_sv, (int, float)) and not isinstance(_sv, bool) and int(_sv) > 0:
                     manifest_distinct_sessions = int(_sv)
                     break
+            _rdoc = _m_doc.get("row_doc_ids")
+            if isinstance(_rdoc, list) and len(_rdoc) >= B_all:
+                row_session_ids_all = [
+                    (str(_rdoc[i]).strip() or f"row_{i}") for i in range(B_all)
+                ]
         except (OSError, json.JSONDecodeError):
             pass
-    if str(domain_weighting).strip().lower() == "auto":
+    if dw_mode == "auto":
         from fitq.text.kl_mask import load_manifest_domain_weights
 
         dw_loaded, _ = load_manifest_domain_weights(text_path)
@@ -1218,6 +1355,7 @@ def run_fisher_sensitivity(
     my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, shard_bs)
     ids = ids_all[my_pos].contiguous()
     row_domains = [domains_all[i] for i in my_pos]
+    row_session_ids = [row_session_ids_all[i] for i in my_pos]
     km = km_all[my_pos].contiguous() if km_all is not None else None
     vm = vm_all[my_pos].contiguous() if vm_all is not None else None
     B = int(ids.shape[0])
@@ -1712,7 +1850,9 @@ def run_fisher_sensitivity(
             "domains": domains,
             **({"distinct_sessions": int(manifest_distinct_sessions)} if manifest_distinct_sessions else {}),
             **({"domain_weights": manifest_domain_weights} if manifest_domain_weights is not None else {}),
+            "domain_weighting": dw_mode,
             "row_domains": row_domains,
+            "row_session_ids": row_session_ids,
             "row_global_ids": my_pos,
             "row_scored_tokens": [int(round(x)) for x in row_scored_tokens.tolist()],
             "kl_mask": kl_summary,
@@ -1770,6 +1910,8 @@ def run_fisher_sensitivity(
         kl_mask_summary=kl_summary,
         domain_weights=manifest_domain_weights,
         distinct_sessions=manifest_distinct_sessions,
+        domain_weighting=dw_mode,
+        row_session_ids=row_session_ids,
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
@@ -1816,7 +1958,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         for k in (
             "model", "ref_spec", "specs", "probes", "seed", "seq_len", "n_layers", "n_experts",
             "unit_uids", "has_head", "within_layer_mode", "expert_accum_mode", "eb_k0",
-            "domain_weights", "kl_mask",
+            "domain_weights", "domain_weighting", "kl_mask",
         ):
             if doc.get(k) != ref.get(k):
                 raise FisherSensitivityError(f"merge_fisher_shards: shard {doc.get('shard')} mismatch on {k!r}")
@@ -1837,6 +1979,7 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         )
 
     row_domains: list[str] = []
+    row_session_ids_merged: list[str] = []
     row_scored_tokens = np.zeros(total_rows, dtype=np.float64)
     a_unit_by_spec: dict[str, dict[str, np.ndarray]] = {
         sp: {uid: np.zeros((n_probes, total_rows), dtype=np.float64) for uid in unit_uids} for sp in specs
@@ -1845,9 +1988,14 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         {DEFAULT_HEAD_SPEC: np.zeros((n_probes, total_rows), dtype=np.float64)} if has_head else None
     )
 
-    for out_r, (_gid, di, loc_r) in enumerate(row_records):
+    for out_r, (gid, di, loc_r) in enumerate(row_records):
         doc = docs[di]
         row_domains.append(str(doc["row_domains"][loc_r]))
+        rsids = doc.get("row_session_ids")
+        if isinstance(rsids, list) and loc_r < len(rsids):
+            row_session_ids_merged.append(str(rsids[loc_r]))
+        else:
+            row_session_ids_merged.append(f"row_{gid}")
         row_scored_tokens[out_r] = float(doc["row_scored_tokens"][loc_r])
         for sp in specs:
             for uid in unit_uids:
@@ -1927,6 +2075,8 @@ def merge_fisher_shards(shard_inputs: list[str | Path], out_dir: Path | str) -> 
         kl_mask_summary=ref.get("kl_mask"),
         domain_weights=ref.get("domain_weights"),
         distinct_sessions=(int(ref["distinct_sessions"]) if ref.get("distinct_sessions") else None),
+        domain_weighting=str(ref.get("domain_weighting") or "session"),
+        row_session_ids=row_session_ids_merged,
     )
     out_path = Path(out_dir)
     out_path.mkdir(parents=True, exist_ok=True)
@@ -1961,7 +2111,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
-    p.add_argument("--domain-weighting", default="auto", choices=["auto", "off"])
+    p.add_argument("--domain-weighting", default="session", choices=["session", "auto", "off"])
     return p
 
 
@@ -2020,7 +2170,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--max-host-ram", str(max_host_ram_b)]
     if a.single_node:
         base_av.append("--single-node")
-    if a.domain_weighting != "auto":
+    if a.domain_weighting != "session":
         base_av += ["--domain-weighting", str(a.domain_weighting)]
 
     shards, shard_dirs = [], []

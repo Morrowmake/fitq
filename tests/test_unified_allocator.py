@@ -269,18 +269,18 @@ def test_lm_head_fast_vs_sensitivity_and_quantize_flag(tmp_path, capsys):
     _make_dense_headers(mdir, n_layers=4, D=512, I=1536, V=32768)
     calib = _make_prebuilt_calib(tmp_path / "calib")
 
-    # 1. --alloc fast -> lm_head pinned to plain8, NOT in width_map["groups"]
+    # 1. --alloc fast -> lm_head pinned to fq6 (16-aligned default), NOT in width_map["groups"]
     g_fast = automap.generate(mdir, bpw=3.5, alloc="fast")
-    assert g_fast["summary"]["head_width"] == "plain8"
+    assert g_fast["summary"]["head_width"] == "fq6"
     assert "lm_head" not in g_fast["width_map"]["groups"]
 
-    # 2. --alloc sensitivity WITHOUT head row -> lm_head stays pinned to plain8
+    # 2. --alloc sensitivity WITHOUT head row -> lm_head stays pinned to default fq6
     sens_no_head = tmp_path / "sens_no_head"
     sens_no_head.mkdir()
     rows = {f"L{L}.mlp_in": {"3": 0.01, "4": 0.0025, "t6": 0.0002, "8": 0.00005} for L in range(4)}
     (sens_no_head / "s.json").write_text(json.dumps({"units": rows}))
     g_no_head = automap.generate(mdir, bpw=3.5, alloc="sensitivity", sensitivity_dir=sens_no_head)
-    assert g_no_head["summary"]["head_width"] == "plain8"
+    assert g_no_head["summary"]["head_width"] == "fq6"
 
     # 3. --alloc sensitivity WITH cheap-fq6 head row -> selects fq6 and quantize passes --head!
     sens_t6 = tmp_path / "sens_t6"
@@ -312,11 +312,12 @@ def test_lm_head_fast_vs_sensitivity_and_quantize_flag(tmp_path, capsys):
     sens_p8.mkdir()
     rows_p8 = dict(rows_t6, head={"fq4": 5.0, "fq4p5": 5.0, "fq5": 5.0, "fq5p5": 5.0, "fq6": 5.0, "8": 0.00001})
     (sens_p8 / "s.json").write_text(json.dumps({"fitq_format": "2.0-dev", "units": rows_p8}))
-    g_p8 = automap.generate(mdir, target_gb=tgb, alloc="sensitivity", sensitivity_dir=sens_p8)
+    tgb_p8 = round(g_fast["summary"]["disk_gb"] + 0.006, 4)
+    g_p8 = automap.generate(mdir, target_gb=tgb_p8, alloc="sensitivity", sensitivity_dir=sens_p8)
     assert g_p8["summary"]["head_width"] == "plain8"
     assert quantize.main([
         "--model", str(mdir), "--out", str(tmp_path / "out_p8"), "--calib", str(calib),
-        "--target-gb", str(tgb), "--sensitivity", str(sens_p8), "--dry-run",
+        "--target-gb", str(tgb_p8), "--sensitivity", str(sens_p8), "--dry-run",
     ]) == 0
     qp_p8 = json.loads(capsys.readouterr().out)
     conv_argv_p8 = next(s["argv"] for s in qp_p8["stages"] if s["name"] == "convert")
@@ -625,8 +626,8 @@ def test_audit_fix_3_active_read_bytes_includes_lm_head(tmp_path):
     mdir = tmp_path / "moe_read"
     _make_flash_next_like_headers(mdir, n_layers=2)
     info = automap.inspect_model(mdir)
-    lm_p8 = info["lm_head_bytes_plain8"]
-    assert lm_p8 > 0
+    lm_fast = info["lm_head_bytes_fast"]
+    assert lm_fast > 0
 
     gen_fast = automap.generate(mdir, bpw=3.5, alloc="fast")
     # Recompute trunk-only read bytes at the exact chosen widths
@@ -638,8 +639,8 @@ def test_audit_fix_3_active_read_bytes_includes_lm_head(tmp_path):
         trunk_1u += automap._active_read_bytes(u, w, 1, info["topk"], info["n_experts"])
         trunk_8u += automap._active_read_bytes(u, w, 8, info["topk"], info["n_experts"])
 
-    assert gen_fast["summary"]["active_read_gb_1u"] == pytest.approx((trunk_1u + lm_p8) / 1e9, rel=1e-4)
-    assert gen_fast["summary"]["active_read_gb_8u"] == pytest.approx((trunk_8u + lm_p8 / 8.0) / 1e9, rel=1e-4)
+    assert gen_fast["summary"]["active_read_gb_1u"] == pytest.approx((trunk_1u + lm_fast) / 1e9, rel=1e-4)
+    assert gen_fast["summary"]["active_read_gb_8u"] == pytest.approx((trunk_8u + lm_fast / 8.0) / 1e9, rel=1e-4)
 
 
 # ---------------------------------------------------------------------------------------------------- 15. Canonical rules

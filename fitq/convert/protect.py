@@ -65,13 +65,14 @@ class Protect:
     share_min: float                # every-token share: settings protect.share_min
     bulk_factor: float              # auto: share >= factor x bulk average -> floor
     floor_choice: object            # CodeChoice of the floor (the file's floor_bits default code)
-    file_bytes: float               # estimate of the output file (before the rule)
+    file_bytes: float               # estimate of the output file (before the rule; includes host tables for disk checks)
     role_bytes: dict = field(default_factory=dict)   # checkpoint bytes per packed trunk role (whole model)
     bulk_share: float = 1.0         # size-weighted average usage share of the packed bulk
     tiny_exempt: tuple = ()         # --protect-tiny-exempt: trunk roles the tiny test skips (empty = off)
     would: dict = field(default_factory=dict)        # --protect off: this process's would-protect decisions (log only)
     map_below: tuple = ()           # width-map units kept below floor_bits by the map (set by map_wins)
     blockfp_units: frozenset = field(default_factory=frozenset)  # 2.0-dev: block-FP tiny 16-aligned linears -> plain8
+    tiny_base_bytes: float | None = None  # GPU-resident model bytes (excludes CPU-only host tables); None -> file_bytes
 
     def record(self) -> dict:
         """meta.recipe.protect (signature input)"""
@@ -79,6 +80,8 @@ class Protect:
                  floor_bits=self.floor_bits, floor_code=label(self.floor_choice), bulk_factor=self.bulk_factor,
                  share_min=self.share_min, file_bytes_est=int(self.file_bytes), bulk_share=round(self.bulk_share, 6),
                  role_bytes={r: int(b) for r, b in sorted(self.role_bytes.items())})
+        if self.tiny_base_bytes is not None and int(self.tiny_base_bytes) != int(self.file_bytes):
+            r["tiny_base_bytes_est"] = int(self.tiny_base_bytes)
         if self.tiny_exempt:   # recorded only when on: without the option the record (and signature) is unchanged
             r["tiny_exempt"] = list(self.tiny_exempt)
         if self.map_below:   # recorded only when a width map puts a non-tiny tensor below the floor
@@ -89,9 +92,10 @@ class Protect:
         return r
 
     def tiny(self, role: str, nbytes: int) -> bool:
+        base = self.file_bytes if self.tiny_base_bytes is None else self.tiny_base_bytes
         return role not in self.tiny_exempt and (
-            nbytes < self.tensor_frac * self.file_bytes
-            or (role in self.role_bytes and self.role_bytes[role] < self.role_frac * self.file_bytes))
+            nbytes < self.tensor_frac * base
+            or (role in self.role_bytes and self.role_bytes[role] < self.role_frac * base))
 
     def map_wins(self, width_choice: dict, unit_roles: dict, ck) -> tuple:
         """the width-map units (non-expert, not tiny) whose mapped width is below floor_bits: the map keeps them
@@ -245,7 +249,7 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
     E = arch.st.value(arch.tc, "num_experts") or 0
     k = arch.st.value(arch.tc, "experts_per_token") or 0
     exp_share = k / E if E else 1.0
-    total, role_bytes, bulk_w, bulk_s = 0.0, {}, 0.0, 0.0
+    total, gpu_total, role_bytes, bulk_w, bulk_s = 0.0, 0.0, {}, 0.0, 0.0
     for name in ck.map:
         role, kind = arch.st.classify(name)
         info = ck.info(name)
@@ -256,9 +260,13 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
         if info.get("blockfp"):   # shipped block-scaled (NVFP4 / MXFP8): its bytes as shipped
             from fitq.format.blockfp import bits_per_weight
             nb = numel * bits_per_weight(info["blockfp"]) / 8
+        is_host_only = (role == "table") or bool(arch.st.host_side(name))
         if role in PACKED_ROLES:
             c = role_choice.get(role, choice)
-            total += numel * bits_of(c) / 8 if c not in ("exact", "asis") else nb
+            est_b = numel * bits_of(c) / 8 if c not in ("exact", "asis") else nb
+            total += est_b
+            if not is_host_only:
+                gpu_total += est_b
             role_bytes[role] = role_bytes.get(role, 0) + nb
             share = exp_share if role == "experts" else 1.0
             bulk_w += nb
@@ -268,41 +276,55 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
             total += nb if tb is None else numel * tb
         elif role == "embedding":
             eb = row_bytes(embedding_choice)
-            total += nb if eb is None else numel * eb
+            est_b = nb if eb is None else numel * eb
+            total += est_b
+            if not is_host_only:
+                gpu_total += est_b
         elif role == "head":
             if head_choice == "exact":
-                total += nb
+                est_b = nb
             elif head_choice in (None, "int8row"):
-                total += numel * 1.0
+                est_b = numel * 1.0
             else:
-                total += numel * bits_of(head_choice) / 8
+                est_b = numel * bits_of(head_choice) / 8
+            total += est_b
+            if not is_host_only:
+                gpu_total += est_b
         elif role in ("mtp", "mtp_experts", "mtp_fc"):
             if getattr(a, "mtp", None) == "omit":
                 continue
             if kind == "packed" and mtp_choice is not None:
-                total += numel * bits_of(mtp_choice) / 8
+                est_b = numel * bits_of(mtp_choice) / 8
             else:
-                total += nb
+                est_b = nb
+            total += est_b
+            if not is_host_only:
+                gpu_total += est_b
         elif role == "vision":
             vmode = getattr(a, "vision", "exact")
             if vmode == "omit":
                 continue
             if len(info["shape"]) == 2 and name.endswith(".weight"):
                 if vmode in ("int8", "int8row", "plain8"):
-                    total += numel * 1.0
+                    est_b = numel * 1.0
                 elif vmode != "exact":
                     from fitq.format.codes import ALL_CODES, code_info
                     vc = vmode.partition(":")[0]
                     if vc in ALL_CODES and info["shape"][0] % 16 == 0 and info["shape"][1] % 16 == 0:
-                        total += numel * float(code_info(vc, snapshot="2.0-dev")["bits"]) / 8
+                        est_b = numel * float(code_info(vc, snapshot="2.0-dev")["bits"]) / 8
                     else:
-                        total += nb
+                        est_b = nb
                 else:
-                    total += nb
+                    est_b = nb
             else:
-                total += nb
+                est_b = nb
+            total += est_b
+            if not is_host_only:
+                gpu_total += est_b
         else:
             total += nb
+            if not is_host_only:
+                gpu_total += nb
     from fitq.convert.cli_args import effective_starts
     floor = CodeChoice(default_code(const["floor_bits"]), None, None, a.kernel, starts=effective_starts(a))
     exempt = tuple(sorted({r for r in (a.protect_tiny_exempt or "").split(",") if r}))
@@ -319,7 +341,8 @@ def plan(a, arch, choice, role_choice: dict, mtp_choice, head_choice, table_choi
                    floor_bits=const["floor_bits"], share_min=const["share_min"], bulk_factor=10.0,
                    floor_choice=floor, file_bytes=total, role_bytes=role_bytes,
                    bulk_share=bulk_s / bulk_w if bulk_w else 1.0, tiny_exempt=exempt,
-                   blockfp_units=bfp_units)
+                   blockfp_units=bfp_units,
+                   tiny_base_bytes=(gpu_total if gpu_total > 0 else total))
 
 
 def table(stats: dict) -> list[str]:

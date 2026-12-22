@@ -518,10 +518,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     lm_head_key: str | None = None
     pinned_non16_exact: list[str] = []
 
-    # dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim)
-    dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int]] = {}
+    # dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim, st_role_eff, ckpt_b, is_bfp_16)
+    dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int, str, float, bool]] = {}
     # expert_items[(layer, map_key)] = [numel, out_rows, n_exp_seen, in_dim]
     expert_items: dict[tuple[int, str], list[int]] = {}
+    protect_role_ckpt_bytes: dict[str, float] = {}
     orig_model_bytes = 0.0
     max_layer = -1
 
@@ -560,7 +561,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         numel = math.prod(shape) if shape else 0
         if numel <= 0:
             continue
-        orig_model_bytes += float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+        tensor_ckpt_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
+        orig_model_bytes += tensor_ckpt_b
 
         st_role = None
         st_kind = None
@@ -715,6 +717,8 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             max_linear_dim = max(max_linear_dim, int(shape[-1]), int(shape[-2]))
 
         if role == "experts":
+            st_r_key = st_role if st_role is not None else role
+            protect_role_ckpt_bytes[st_r_key] = protect_role_ckpt_bytes.get(st_r_key, 0.0) + tensor_ckpt_b
             xm = st.experts_module if st is not None else "mlp.experts"
             pe = _PER_EXPERT_RX.match(name)
             if pe:
@@ -741,11 +745,20 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 rec[2] = max(rec[2], shape[0] if len(shape) == 3 else 1)
             rec[3] = max(rec[3], in_dim)
         else:
+            st_r_key = st_role if st_role is not None else role
+            protect_role_ckpt_bytes[st_r_key] = protect_role_ckpt_bytes.get(st_r_key, 0.0) + tensor_ckpt_b
             key = name[:-len(".weight")] if name.endswith(".weight") else name
             local_mod = key[len(layer_pfx):] if key.startswith(layer_pfx) else key
             out_rows = shape[0] if len(shape) >= 2 else 0
             in_dim = shape[1] if len(shape) >= 2 else 0
-            dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim)
+            is_bfp = (
+                any(sc in tensors for sc in (f"{name}_scale", f"{name}_scale_inv", f"{name}_scales", f"{name}.scale"))
+                or dtype.upper() in ("U8", "UINT8", "I8", "INT8", "F8_E4M3", "F8_E5M2")
+            )
+            is_bfp_16 = bool(is_bfp and len(shape) == 2 and int(shape[0]) % 16 == 0 and int(shape[1]) % 16 == 0)
+            dense_items[(layer, layer_pfx, local_mod)] = (
+                role, key, numel, out_rows, in_dim, st_r_key, tensor_ckpt_b, is_bfp_16,
+            )
 
     tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
     n_layers = int(tc.get("num_hidden_layers") or tc.get("n_layer") or (max_layer + 1 if max_layer >= 0 else 1))
@@ -773,12 +786,28 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         and int(lm_head_shape[1]) % 16 == 0
     )
     lm_head_default_kind = rules.HEAD_FAST_DEFAULT if lm_head_16_aligned else "int8row"
+    lm_head_plain8_kind = "plain8" if lm_head_16_aligned else "int8row"
     lm_head_bytes_plain8 = (
-        float(mem.tensor_storage_bytes(lm_head_shape, lm_head_default_kind)) if lm_head_shape is not None else 0.0
+        float(mem.tensor_storage_bytes(lm_head_shape, lm_head_plain8_kind)) if lm_head_shape is not None else 0.0
     )
-    if lm_head_shape is not None and lm_head_default_kind == "plain8" and scale_bpr != 2:
+    if lm_head_shape is not None and lm_head_plain8_kind == "plain8" and scale_bpr != 2:
         lm_head_bytes_plain8 += float(int(lm_head_shape[0]) * (scale_bpr - 2))
-    fixed_text_vram_bytes = fixed_text_non_head_bytes + lm_head_bytes_plain8
+    if lm_head_shape is None:
+        lm_head_bytes_fast = 0.0
+    elif lm_head_default_kind == "int8row":
+        lm_head_bytes_fast = float(mem.tensor_storage_bytes(lm_head_shape, "int8row"))
+    elif lm_head_default_kind == "plain8":
+        lm_head_bytes_fast = lm_head_bytes_plain8
+    else:
+        lm_head_bytes_fast = float(
+            mem.tensor_storage_bytes(
+                lm_head_shape,
+                "packed",
+                bits=float(rules.WIDTH_BITS[lm_head_default_kind]),
+                scale_bytes_per_row=scale_bpr,
+            )
+        )
+    fixed_text_vram_bytes = fixed_text_non_head_bytes + lm_head_bytes_fast
 
     is_moe = bool(expert_items) or bool(st is not None and st.moe)
     topk, n_experts = _extract_moe_params(cfg, st)
@@ -811,10 +840,13 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     fused_gate_up_dims: list[int] = []
 
     in_signs_bytes = 0.0
-    grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int]]] = {}
-    for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim) in sorted(dense_items.items()):
+    protect_unit_members: dict[str, list[dict[str, Any]]] = {}
+    grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int, str, float, bool]]] = {}
+    for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim, st_r_key, ckpt_b, is_bfp_16) in sorted(dense_items.items()):
         grp = group_of_local.get(local_mod, (local_mod,))
-        grouped_dense.setdefault((layer, layer_pfx, grp), []).append((role, key, numel, out_rows, local_mod, in_dim))
+        grouped_dense.setdefault((layer, layer_pfx, grp), []).append(
+            (role, key, numel, out_rows, local_mod, in_dim, st_r_key, ckpt_b, is_bfp_16)
+        )
 
     for (layer, _lpfx, grp), members in sorted(grouped_dense.items()):
         roles = [m[0] for m in members]
@@ -843,6 +875,18 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         pass_scale = (float(p_mult) ** 1.4) if role in ("attn", "linear_attn") else (float(p_mult) ** 1.2)
         imp = role_weights.get(role, 1.0) * moe_always_read_boost * dm * sub_mult * pass_scale
         uid = f"L{layer}.{grp[0]}"
+        protect_unit_members[uid] = [
+            {
+                "st_role": m[6],
+                "key": m[1],
+                "numel": int(m[2]),
+                "out_rows": int(m[3]),
+                "in_dim": int(m[5]),
+                "ckpt_bytes": float(m[7]),
+                "is_blockfp_16": bool(m[8]),
+            }
+            for m in members
+        ]
         units.append(AllocUnit(
             uid=uid, layer=layer, role=role, keys=keys, numel=numel, out_rows=out_rows,
             importance=imp, is_expert=False, passes=p_mult, in_dim=in_dim, is_col_sharded=is_col,
@@ -892,7 +936,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
 
     lm_head_unit: AllocUnit | None = None
     if lm_head_shape is not None and len(lm_head_shape) >= 2:
-        if lm_head_default_kind == "plain8":
+        if lm_head_default_kind != "int8row":
             in_signs_bytes += float(mem.sign_vector_bytes(int(lm_head_shape[1])))
         lm_head_unit = AllocUnit(
             uid="head",
@@ -926,7 +970,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     onesided_set = set(getattr(st, "onesided", ()) or ()) if st is not None else set()
     hout_dense_matrix_bytes = sum(
         (int(out_rows) * (int(out_rows) + 1) // 2) * 4
-        for (_lay, _lpfx, local_mod), (_role, _key, _numel, out_rows, _in_dim) in dense_items.items()
+        for (_lay, _lpfx, local_mod), (_role, _key, _numel, out_rows, _in_dim, _sr, _cb, _bfp) in dense_items.items()
         if int(out_rows) > 0 and local_mod not in onesided_set
     )
 
@@ -947,6 +991,9 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "lm_head_shape": lm_head_shape, "lm_head_16_aligned": lm_head_16_aligned,
         "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
         "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
+        "lm_head_bytes_fast": lm_head_bytes_fast,
+        "protect_role_ckpt_bytes": protect_role_ckpt_bytes,
+        "protect_unit_members": protect_unit_members,
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
         "host_table_const_bytes": host_table_const_bytes, "host_table_params": host_table_params,
         "table_source_dtypes": sorted(table_source_dtypes),
