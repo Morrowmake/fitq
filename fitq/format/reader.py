@@ -628,8 +628,7 @@ class HxFile:
     def table_rows(self, name: str, idx) -> torch.Tensor:
         """fp32 [len(idx), d] values of selected rows of a table (CPU, pure torch)."""
         e = self.entry(name)
-        exact_table = e["kind"] == "exact" and e.get("role") == "table" and len(e["shape"]) == 2
-        if not exact_table and e["kind"] not in TABLE_KINDS:
+        if e["kind"] not in TABLE_KINDS:
             raise KeyError(f"{name!r} is a {e['kind']} tensor, not a table")
         R, d = e["shape"]
         ix = torch.as_tensor(idx, dtype=torch.int64).reshape(-1)
@@ -637,14 +636,6 @@ class HxFile:
             raise IndexError(f"{name}: row index out of range [0, {R})")
         if not ix.numel():
             return torch.zeros(0, d)
-        if exact_table:
-            # Gather raw rows before interpreting the dtype. This keeps large tables
-            # memory mapped and works even without native float8 advanced indexing.
-            mm, buf_base = self._part_buf(name)
-            off, nb = self._part_loc(name, "data")
-            base = np.frombuffer(mm, np.uint8, nb, buf_base + off).reshape(R, -1)
-            rows = np.ascontiguousarray(base[ix.cpu().numpy()])
-            return torch.from_numpy(rows).view(_dtypes()[e["dtype"]]).reshape(-1, d).float()
         if e["kind"] in PACKED_ROW_KINDS:
             cc, L_e, kS_e, V_e, centre_e = self.code_params(e)
             rb = 4 * row_words(d, V_e, kS_e)

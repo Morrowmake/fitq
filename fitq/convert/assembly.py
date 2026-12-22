@@ -16,7 +16,7 @@ from pathlib import Path
 
 import torch
 
-from fitq.convert.cli_args import effective_starts, exact_stored, fp32_ieee, vision_records
+from fitq.convert.cli_args import exact_stored, fp32_ieee, vision_record
 from fitq.convert.runtime.version import deploy_record, version as converter_version
 from fitq.convert.sources import pathfree
 from fitq.format.codes import CodeChoice
@@ -659,42 +659,6 @@ def table_key(k: str, unique_leaf: bool) -> str:
     return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
 
 
-def _table_jobs(tables, directory, *, shared, worker_state=None):
-    """Claim entire shards. Only the lead waits for other encoders before assembly."""
-    if not shared:
-        yield from tables
-        return
-    import fcntl
-    from fitq.convert.runtime.workers import RunPhase
-
-    # All workers use the same sorted manifest order. Byte-range locks release on
-    # process death. Hold each through both the part save and its plan sidecar.
-    todo = list(enumerate(tables))
-    with (directory / ".table-locks").open("a+b") as lock:
-        for blocking in (False, True):
-            busy = []
-            for i, name in todo:
-                try:
-                    fcntl.lockf(lock, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB), 1, i)
-                except BlockingIOError:
-                    if blocking:
-                        raise
-                    busy.append((i, name))
-                    continue
-                try:
-                    # During low-disk assembly the writer may already be deleting
-                    # parts. A worker waking up late must never recreate them.
-                    if worker_state is not None:
-                        if json.loads(worker_state.read_bytes())["phase"] != RunPhase.TABLES.value:
-                            return
-                    yield name
-                finally:
-                    fcntl.lockf(lock, fcntl.LOCK_UN, 1, i)
-            if worker_state is not None or not busy:
-                return
-            todo = busy
-
-
 def encode_tables(
     arch,
     st,
@@ -704,32 +668,19 @@ def encode_tables(
     clock,
     chunk_store_cls,
     log,
-    *,
-    worker_state=None,
 ) -> bool:
     """Encode host-side n-gram lookup tables (e.g. PLE / Engram) into TABLE.parts/. Returns unique_leaf."""
     unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
     if a.table != "exact" and tables:
         import numpy as np
         from fitq.format.tables import encode_table_streamed, int8_rows, packed_rows
-        from fitq.format.writer import PrepackedRecord, pack_record, plan_sidecar_path, write_plan_sidecar
+        from fitq.format.writer import PrepackedRecord, pack_record, write_plan_sidecar
         file_names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
-        shared = (len(tables) > 1 and isinstance(a.table_choice, CodeChoice)
-                  and (worker_state is not None or getattr(a, "expert_workers", False)))
-        encoded = 0
         with clock.phase("rounding"):
-            for k in _table_jobs(tables, tstore.dir, shared=shared, worker_state=worker_state):
+            for k in tables:
                 key = table_key(k, unique_leaf)
-                pt_path = tstore.dir / f"{key}.pt"
-                if pt_path.exists():
-                    # A process can stop after committing a part but before its sidecar.
-                    if shared and not plan_sidecar_path(pt_path).exists():
-                        saved = torch.load(pt_path, map_location="cpu", weights_only=False)
-                        if not isinstance(saved, PrepackedRecord) or saved.name != k:
-                            raise ValueError(f"unexpected table part for {k}")
-                        write_plan_sidecar(pt_path, [saved], file_names)
-                        del saved
+                if (tstore.dir / f"{key}.pt").exists():
                     continue
                 tstore.before()
                 c = a.table_choice
@@ -758,11 +709,11 @@ def encode_tables(
                     del E
                     trec = pack_record(trec, file_names)
                 tstore.save(key, trec)
+                pt_path = tstore.dir / f"{key}.pt"
                 if isinstance(trec, PrepackedRecord) and pt_path.is_file():
                     write_plan_sidecar(pt_path, [trec], file_names)
                 del trec
-                encoded += 1
-        log(f"n-gram table: {len(tables)} shards as {a.table}, {encoded} encoded here")
+        log(f"n-gram table: {len(tables)} shards as {a.table}")
     return unique_leaf
 
 
@@ -997,15 +948,14 @@ def assemble_and_write(
 
         def exact_records(names_done):
             # Every checkpoint tensor is accounted for: quantised (records), or exact by its role
-            vision_rots = None
             for k in sorted(arch.ck.map):
                 role, kind = st.classify(k)
                 if a.mtp == "omit" and role in ("mtp", "mtp_experts", "mtp_fc"):
                     continue   # --mtp omit: all mtp.* tensors omitted (external drafter; 0 MTP tensors written)
                 if a.vision == "omit" and role == "vision":
                     continue   # --vision omit: all vision-tower tensors omitted (text-only file)
-                if a.mtp in ("asshipped", "exact") and role in ("mtp", "mtp_experts", "mtp_fc"):
-                    kind = "exact"   # --mtp exact / asshipped: the MTP block as shipped (per-expert tensors too)
+                if a.mtp == "asshipped" and role in ("mtp", "mtp_experts", "mtp_fc"):
+                    kind = "exact"   # --mtp asshipped: the MTP block as shipped (per-expert tensors too)
                 if role == "table":
                     kind = a.table
                 if role_choice.get(role) == "exact" or k in prot_exact or f"{k}.weight" in prot_exact:
@@ -1020,13 +970,7 @@ def assemble_and_write(
                         continue
                     names_done.add(k)
                     if role == "vision" and a.vision != "exact":
-                        if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
-                            from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
-                            vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
-                            vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
-                        yield from vision_records(
-                            k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
-                        )
+                        yield vision_record(k, arch.ck.get(k), a.vision)
                     else:
                         t_exact = arch.ck.get(k)
                         if (
@@ -1054,12 +998,9 @@ def assemble_and_write(
         w = DirectWriter(out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)
         t_w = time.time()
         if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
-            from fitq.convert.runner import available_host_ram_bytes
             ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
             a.write_procs = min(12, ncores // 2)
             a.write_procs, a.write_threads = (a.write_procs, 2) if a.write_procs > 1 else (1, 1)
-            log(f"write pool default: {a.write_procs} processes x {a.write_threads} threads on {ncores} cores "
-                f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
         if a.write_procs == 1:
             for r in records_out():

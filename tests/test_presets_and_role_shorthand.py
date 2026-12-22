@@ -458,9 +458,9 @@ def test_lm_head_consistent_pricing_bpw_vs_size_20_dev(tmp_path: Path):
     )
     assert g_size_hi["summary"]["head_width"] == "plain8"
 
-    # alloc="fast" keeps lm_head at fq6 (16-aligned default); explicit --role-widths lm_head=8 overrides
+    # alloc="fast" keeps lm_head at plain8; explicit --role-widths lm_head=fq6 overrides
     g_fast = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="fast")
-    assert g_fast["summary"]["head_width"] == "fq6"
+    assert g_fast["summary"]["head_width"] == "plain8"
     g_pin = automap.generate(mdir, bpw=1.5, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir, role_widths=["lm_head=fq6"])
     assert g_pin["summary"]["head_width"] == "fq6"
 

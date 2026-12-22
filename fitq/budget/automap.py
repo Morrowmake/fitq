@@ -843,16 +843,14 @@ def _allowed_for_unit_20(
     role_widths: dict[str, tuple[str, ...]] | None = None,
 ) -> tuple[str, ...]:
     """Return allowed FITQ 2.0 widthmap spellings (``fq0p5..fq6``, ``8``) for one allocation unit."""
+    _ = cap_level
     if u.role in rules.PLAIN8_PINNED_ROLES:
         return ("8",)
     if role_widths and u.role in role_widths:
         return tuple(role_widths[u.role])
     if u.role == "lm_head":
-        return _HEAD_SENSITIVITY_ALLOWED_20 if alloc == "sensitivity" else ("fq6",)
-    if alloc == "fast" and is_moe and cap_level == 0 and u.role in ("attn", "linear_attn", "shared"):
-        hi_idx = WIDTH_ORDER_20.index("fq6")
-    else:
-        hi_idx = WIDTH_ORDER_20.index("8")
+        return _HEAD_SENSITIVITY_ALLOWED_20 if alloc == "sensitivity" else ("8",)
+    hi_idx = WIDTH_ORDER_20.index("8")
     if alloc == "fast" and is_moe:
         if u.role in ("attn", "linear_attn", "shared"):
             role_floor = _MOE_ATTN_SHARED_FLOOR_LADDER_20[min(max(0, floor_relax), len(_MOE_ATTN_SHARED_FLOOR_LADDER_20) - 1)]
@@ -952,9 +950,8 @@ def _resolve_targeting_budget_20(
 def generate(
     model_dir: Path, *, bpw: float | None = None, target_gb: float | None = None,
     uniform_bits: int | float | None = None,
-    vision: str = rules.VISION_DEFAULT,
-    mtp: str = rules.DRAFTER_DEFAULT, embedding: str = rules.EMBEDDING_DEFAULT, table: str | None = None,
-    require_table: bool = False,
+    vision: str = "int8",
+    mtp: str = "keep", embedding: str = rules.EMBEDDING_DEFAULT, table: str = rules.TABLE_DEFAULT,
     tp_safe: int | None = None, alloc: str = "fast", sensitivity_dir: Path | str | None = None,
     model_settings: str | None = None, per_expert: bool | None = None,
     per_expert_global: bool = True,
@@ -1019,22 +1016,12 @@ def generate(
             f"--bits cannot be combined with trunk --role-widths ({roles_s}); "
             "use --bpw/--size with --role-widths or pin all roles with --role-widths alone"
         )
-    from fitq.budget.inspect_model import (
-        format_missing_table_error, normalize_drafter_mode, normalize_embedding_mode,
-        normalize_table_mode, normalize_vision_mode,
-    )
-    vision = normalize_vision_mode(vision)
-    mtp = normalize_drafter_mode(mtp)
-    embedding = normalize_embedding_mode(embedding)
-    table_norm = normalize_table_mode(table)
-    for flag, val, valid in (("--vision", vision, (*VALID_VISION, "int8row")),
-                             ("--drafter", mtp, VALID_MTP),
+    for flag, val, valid in (("--vision", vision, VALID_VISION), ("--mtp", mtp, VALID_MTP),
                              ("--embedding", embedding, valid_embedding_modes(fmt)),
+                             ("--table", table, valid_table_modes(fmt)),
                              ("--alloc", alloc, VALID_ALLOC)):
         if val not in valid:
             raise AutoMapError(f"{flag} {val!r}: expected one of {valid}")
-    if table_norm is not None and table_norm not in valid_table_modes(fmt):
-        raise AutoMapError(f"--table {table!r}: expected exact | int8 | fq2..fq6")
 
     eff_tp_safe = validate_tp_safe(tp_safe if tp_safe is not None else 1)
     eff_rot_in_sharded_max = validate_rot_in_sharded_max(rot_in_sharded_max)
@@ -1047,14 +1034,6 @@ def generate(
         raise AutoMapError(f"--size {target_gb}: must be a finite positive number")
 
     info = inspect_model(Path(model_dir), model_settings=model_settings, fmt=fmt)
-    if info.get("has_table") and table_norm is None:
-        if require_table:
-            raise AutoMapError(format_missing_table_error(info))
-        dtypes = list(info.get("table_source_dtypes") or [])
-        is_fp8_tbl = bool(dtypes) and all(d in ("F8_E4M3", "F8_E5M2", "U8", "I8") for d in dtypes)
-        table = "exact" if is_fp8_tbl else rules.TABLE_DEFAULT
-    else:
-        table = table_norm if table_norm is not None else "exact"
     if n_target_specs == 0:
         from fitq.budget.preset_helpers import implied_pinned_bpw, is_all_model_roles_pinned
 
@@ -1204,11 +1183,10 @@ def generate(
     emb_delta_bytes = emb_selected_bytes - emb_default_bytes
     fixed_text_non_head: float = info["fixed_text_non_head_bytes"] + emb_delta_bytes
     lm_head_plain8_bytes: float = info["lm_head_bytes_plain8"]
-    lm_head_fast_bytes: float = float(info.get("lm_head_bytes_fast", lm_head_plain8_bytes))
     lm_head_fixed_bytes: float = (
         lm_head_unit.storage_bytes(pinned_head_w)
         if (pinned_head_w is not None and lm_head_unit is not None)
-        else lm_head_fast_bytes
+        else lm_head_plain8_bytes
     )
     fixed_text_bytes: float = fixed_text_non_head if head_in_dp else (fixed_text_non_head + lm_head_fixed_bytes)
     replicated_text_bytes: float = info["replicated_text_vram_bytes"] + emb_delta_bytes
@@ -1221,75 +1199,6 @@ def generate(
     vis_vram_map = info.get("vision_vram_bytes_by_mode") or info["vision_bytes_by_mode"]
     vis_vram_bytes: float = 0.0 if vision == "omit" else vis_vram_map[vision]
     mtp_bytes: float = info["mtp_bytes_by_mode"][mtp]
-
-    # Account for --protect auto tiny-tensor exact-BF16 promotions against the GPU-resident model size
-    # (excludes CPU-only host tables, matching fitq.convert.protect.plan).
-    protect_exact_tensors = 0
-    protect_exact_bytes = 0.0
-    protect_role_ckpt = info.get("protect_role_ckpt_bytes") or {}
-    protect_members = info.get("protect_unit_members") or {}
-    if protect_members and norm_uniform_bits is None:
-        est_bpw = float(bpw) if bpw is not None else 3.5
-        if target_gb is not None:
-            gpu_protect_base = max(1.0, float(target_gb) * float(mem.GB))
-        else:
-            gpu_protect_base = max(
-                1.0,
-                fixed_text_bytes + vis_disk_bytes + mtp_bytes + float(mapped_params) * (est_bpw / 8.0),
-            )
-        t_frac = float(rules.PROTECT_DEFAULTS["tensor_frac"])
-        r_frac = float(rules.PROTECT_DEFAULTS["role_frac"])
-        adjusted_solve: list[AllocUnit] = []
-        for u in solve_units:
-            if u.is_expert or u.role == "lm_head" or u.uid not in protect_members:
-                adjusted_solve.append(u)
-                continue
-            mems = protect_members[u.uid]
-            keep_mems = []
-            tiny_mems = []
-            for m in mems:
-                sr = str(m["st_role"])
-                cb = float(m["ckpt_bytes"])
-                is_tiny = (cb < t_frac * gpu_protect_base) or (
-                    sr in protect_role_ckpt and float(protect_role_ckpt[sr]) < r_frac * gpu_protect_base
-                )
-                if is_tiny:
-                    tiny_mems.append(m)
-                else:
-                    keep_mems.append(m)
-            if not tiny_mems:
-                adjusted_solve.append(u)
-                continue
-            promo_b = 0.0
-            for m in tiny_mems:
-                protect_exact_tensors += 1
-                if m.get("is_blockfp_16"):
-                    promo_b += float(m["numel"]) + float(m["out_rows"]) * float(u.scale_bytes_per_row)
-                else:
-                    promo_b += float(m["ckpt_bytes"])
-            protect_exact_bytes += promo_b
-            fixed_text_non_head += promo_b
-            fixed_text_bytes += promo_b
-            if not keep_mems:
-                # Entire unit is promoted to exact BF16 by protect; remove its quantized budget from DP.
-                continue
-            rem_numel = sum(int(m["numel"]) for m in keep_mems)
-            rem_out_rows = sum(int(m["out_rows"]) for m in keep_mems)
-            rem_out_signs = sum(mem.sign_vector_bytes(int(m["out_rows"])) for m in keep_mems)
-            adjusted_solve.append(
-                AllocUnit(
-                    uid=u.uid, layer=u.layer, role=u.role, keys=u.keys,
-                    numel=rem_numel, out_rows=rem_out_rows, importance=u.importance,
-                    is_expert=u.is_expert, passes=u.passes, in_dim=u.in_dim,
-                    is_col_sharded=u.is_col_sharded, scale_bytes_per_row=u.scale_bytes_per_row,
-                    expert_kind=u.expert_kind, out_signs_bytes=rem_out_signs,
-                )
-            )
-        if protect_exact_tensors > 0:
-            solve_units = adjusted_solve
-            trunk_units = [u for u in solve_units if u.role != "lm_head"]
-            mapped_params = max(1, sum(u.numel for u in trunk_units))
-
     fixed_gpu_target_bytes = fixed_text_bytes + vis_disk_bytes + mtp_bytes
     fixed_disk_bytes = fixed_gpu_target_bytes + host_table_bytes
 
@@ -1660,9 +1569,9 @@ def generate(
             read_8u += _active_read_bytes(lm_head_unit, w_h, 8, topk, n_experts)
             role_widths.setdefault("lm_head", Counter())[cname_h] += 1
             total_damage += float(base_q(lm_head_unit, w_h))
-        elif lm_head_fixed_bytes > 0.0:
-            read_1u += lm_head_fixed_bytes
-            read_8u += lm_head_fixed_bytes / 8.0
+        elif lm_head_plain8_bytes > 0.0:
+            read_1u += lm_head_plain8_bytes
+            read_8u += lm_head_plain8_bytes / 8.0
             role_widths.setdefault("lm_head", Counter())[head_default_kind] += 1
 
     text_weights_bytes = fixed_text_bytes + cur_bytes
@@ -1721,7 +1630,7 @@ def generate(
         "text_gpu_vram_gib": round(text_weights_bytes / float(mem.GIB), 4),
         "replicated_text_vram_gib": round(replicated_text_bytes / float(mem.GIB), 4),
         "vision_mode": vision, "vision_disk_gb": round(vis_disk_bytes / float(mem.GB), 4),
-        "has_vision": info["has_vision"], "mtp_mode": mtp, "drafter_mode": mtp,
+        "has_vision": info["has_vision"], "mtp_mode": mtp,
         "mtp_disk_gb": round(mtp_bytes / float(mem.GB), 4), "has_mtp": info["has_mtp"],
         "embedding_mode": embedding, "embedding_disk_gb": round(emb_selected_bytes / float(mem.GB), 4),
         "host_table_gb": round(host_table_bytes / float(mem.GB), 4),
@@ -1748,10 +1657,6 @@ def generate(
             "expert_codes_per_layer_max": max(len(cs) for cs in expert_codes_by_layer.values()),
         } if expert_codes_by_layer else {}),
         "fitq_format": fmt,
-        **({
-            "protect_exact_tensors": int(protect_exact_tensors),
-            "protect_exact_bytes": int(round(protect_exact_bytes)),
-        } if protect_exact_tensors > 0 else {}),
     }
     ret: dict[str, Any] = {"width_map": width_map, "summary": summary}
     if _return_floor_widths:

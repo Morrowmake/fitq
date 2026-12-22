@@ -178,21 +178,3 @@ def test_atomic_write_helpers_leave_zero_tmp_and_preserve_on_error(tmp_path: Pat
         fq_atomic.atomic_write_json(p_json, {"bad": object()})
     assert json.loads(p_json.read_text(encoding="utf-8")) == {"good": True}
     assert not list(tmp_path.glob("*.tmp"))
-
-
-@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.gz"])
-def test_atomic_jsonl_preserves_existing_output_and_gzip_bytes(tmp_path, suffix):
-    import gzip
-
-    path = tmp_path / ("records" + suffix)
-    data = [{"name": "東京"}, {"id": 17}]
-    assert fq_atomic.atomic_write_jsonl(path, data) == path
-    original = path.read_bytes()
-    decoded = gzip.decompress(original) if suffix.endswith(".gz") else original
-    assert list(map(json.loads, decoded.splitlines())) == data
-    fq_atomic.atomic_write_jsonl(path, data)
-    assert path.read_bytes() == original
-    with pytest.raises(TypeError):
-        fq_atomic.atomic_write_jsonl(path, [{"id": 2}, {"bad": object()}])
-    assert path.read_bytes() == original
-    assert not list(tmp_path.glob("*.tmp"))

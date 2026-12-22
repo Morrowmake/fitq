@@ -245,13 +245,8 @@ def blend_personal_calib_dir(
     man["base_stitched_rows"] = new_base - man["base_unbroken_rows"]
     man["unbroken_rows"] = sum(1 for u in out_unb if u)
     man["stitched_rows"] = new_total - man["unbroken_rows"]
+    man["kl_scored_tokens"] = int(out_km.sum().item())
     man["active_tokens"] = int(sum(out_rlens))
-    targets = out_km[:, 1:].sum(dim=1)
-    man["kl_mask_tokens"] = int(out_km.sum().item())
-    man["kl_scored_tokens"] = int(targets.sum().item())
-    man["zero_target_rows"] = int((targets == 0).sum().item())
-    man["kl_total_tokens"] = man["active_tokens"]
-    man["kl_scored_fraction"] = round(man["kl_scored_tokens"] / max(1, man["kl_total_tokens"]), 6)
     man["base_active_tokens"] = int(sum(out_rlens[:new_base]))
 
     cat_counts: dict[str, int] = {}

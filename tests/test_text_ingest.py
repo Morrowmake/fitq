@@ -704,12 +704,12 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
             assert obj.get("license") in allowed_lics, f"non-permissive license in calib: {obj.get('license')!r}"
             calib_norms.add(_norm(_body(obj)))
 
-    assert sum(calib_cats.values()) == man["calib"]["records"] == 3211
+    assert sum(calib_cats.values()) == man["calib"]["records"] == 2409
     assert set(calib_cats.keys()) == set(CANONICAL_V5_DOMAINS)
     assert dict(calib_cats) == man["calib"]["records_by_domain"]
     assert dict(sorted(calib_sds.items())) == man["calib"]["records_by_sub_domain"]
-    assert calib_cats["raw_anchor"] == 123
-    assert calib_cats["multilingual"] == 802
+    assert calib_cats["prose"] == 123
+    assert "multilingual" not in calib_cats
 
     # 3. Strict zero-overlap check vs default_eval.jsonl.gz + planted-leak control
     eval_bodies: list[str] = []
@@ -718,7 +718,7 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
             obj = json.loads(line)
             assert obj.get("license") in allowed_lics, f"non-permissive license in eval: {obj.get('license')!r}"
             eval_bodies.append(_body(obj))
-    assert len(eval_bodies) == man["eval"]["records"] == 288
+    assert len(eval_bodies) == man["eval"]["records"] == 230
 
     exact_hits = sum(1 for b in eval_bodies if _norm(b) in calib_norms)
     assert exact_hits == 0, f"exact overlap between default_calib and default_eval: {exact_hits}"
@@ -791,9 +791,9 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
     eval_recs = _load(eval_path)
     calib_recs = _load(calib_path)
     seed_recs = _load(seeds_path)
-    assert len(eval_recs) == 288
-    assert len(calib_recs) == 3211
-    assert len(seed_recs) == 2340
+    assert len(eval_recs) == 230
+    assert len(calib_recs) == 2409
+    assert len(seed_recs) == 1950
 
     # 1. Clean bundled corpora MUST PASS
     _assert_clean(eval_recs, calib_recs, seed_recs)

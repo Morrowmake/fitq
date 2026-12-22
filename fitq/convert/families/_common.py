@@ -675,19 +675,6 @@ def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None)
     )
 
 
-def _deterministic_scatter_sum(
-    y: torch.Tensor, order: torch.Tensor, T: int, K: int, D: int
-) -> torch.Tensor:
-    """Deterministically scatter expert outputs back to ``[T, K, D]`` and sum in fixed slot order.
-
-    Replaces ``out.index_add_(0, tok, y.float())`` which uses non-deterministic CUDA ``atomicAdd``
-    when ``K > 1`` experts write to the same token slot concurrently.
-    """
-    buf = torch.empty((T * K, D), dtype=y.dtype, device=y.device)
-    buf.index_copy_(0, order, y)
-    return buf.view(T, K, D).sum(dim=1, dtype=torch.float32)
-
-
 def offloaded_experts_forward(
     ex,
     hidden_states,
@@ -722,7 +709,7 @@ def offloaded_experts_forward(
         for e, c in enumerate(counts):
             acc += c
             offs_all[e + 1] = acc
-        buf = torch.zeros((T * K, hidden_states.shape[-1]), dtype=torch.float32, device=dev)
+        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=dev)
         for c0 in range(0, E, chunk_size):
             c1 = min(E, c0 + chunk_size)
             s0, s1 = offs_all[c0], offs_all[c1]
@@ -736,9 +723,8 @@ def offloaded_experts_forward(
             gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
             h_c = apply_expert_gate(ex, gu_out)
             y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c) * wts[s0:s1, None]
-            buf.index_copy_(0, order[s0:s1], y_c.float())
+            out.index_add_(0, tok_c, y_c.float())
             del gu_c, dn_c, offs_c, x_c, gu_out, h_c, y_c
-        out = buf.view(T, K, hidden_states.shape[-1]).sum(dim=1)
         return out.to(hidden_states.dtype)
 
     if torch.is_grad_enabled() and (hidden_states.requires_grad or top_k_weights.requires_grad):
@@ -824,7 +810,8 @@ def dispatch_grouped_experts(
         if tap_hook is not None:
             tap_hook(hidden_states, x, h, tok, wts, counts_t, offs)
         y = F.grouped_mm(h, ex.down_proj.transpose(-2, -1), offs=offs) * wts[:, None]
-        out = _deterministic_scatter_sum(y, order, T, K, hidden_states.shape[-1])
+        out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=hidden_states.device)
+        out.index_add_(0, tok, y.float())
         return out.to(hidden_states.dtype)
     counts = torch.bincount(flat, minlength=ex.num_experts).tolist()
     out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype

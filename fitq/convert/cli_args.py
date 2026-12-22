@@ -93,27 +93,20 @@ def effective_hout_experts(a) -> str:
     return "off" if effective_moe_experts(a) == "onesided" else "loop"
 
 
-def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, starts: int = 1) -> list:
-    """Store one vision-tower tensor according to ``--vision`` (``exact | int8 | plain8 | int8row | fq4..fq6``).
-
-    Returns a list of 1 record (``[rec]``) or 2 records (``[SignVector, PackedTensor]`` for rotated trellis codes):
-    - ``exact``: ``ExactTensor`` as shipped;
-    - ``int8`` / ``plain8``: 16-aligned 2D ``.weight`` as unrotated ``Plain8Tensor`` (FP32 ``s_row``), others ``ExactTensor``;
-    - ``int8row`` (legacy): 2D ``.weight`` as ``TableRowsTensor(kind='int8row')``, others ``ExactTensor``;
-    - ``fq2..fq6``: 16-aligned 2D ``.weight`` as rotated ``PackedTensor`` (``H = I``, ``VISION.in.<mod>`` sign vector,
-      FP32 ``s_row``, ``role='vision'``), 1D/conv/non-16-aligned as ``ExactTensor``."""
-    from fitq.format.codes import ALL_CODES, CodeChoice
-    from fitq.format.records import ExactTensor, PackedTensor, Plain8Tensor, SignVector
-    m = "plain8" if mode == "int8" else mode
-    if m == "exact" or not name.endswith(".weight") or tensor.ndim != 2:
-        return [ExactTensor(name=name, tensor=tensor, role="vision")]
-    if m == "int8row":
-        from fitq.format.tables import int8_rows
+def vision_record(name: str, tensor: torch.Tensor, mode: str):
+    """Store one vision-tower tensor according to --vision (exact | int8row | plain8):
+    - exact: ExactTensor as shipped;
+    - int8row: 2D .weight matrices as TableRowsTensor(kind='int8row') (u8 + fp16 per-row scale), 1D/conv/non-weight exact;
+    - plain8: 2D .weight matrices with shape multiples of 16 as unrotated Plain8Tensor (rot_in=1, rot_out=1), else exact."""
+    from fitq.format.records import ExactTensor, Plain8Tensor
+    if mode == "exact" or not name.endswith(".weight") or tensor.ndim != 2:
+        return ExactTensor(name=name, tensor=tensor, role="vision")
+    from fitq.format.tables import int8_rows
+    if mode == "int8row":
         vrec, _ = int8_rows(name, tensor, role="vision")
-        return [vrec]
-    if m == "plain8":
+        return vrec
+    if mode == "plain8":
         if tensor.shape[0] % 16 == 0 and tensor.shape[1] % 16 == 0:
-            from fitq.convert.protect import check_recon_guard
             from fitq.format.tables import SCALE_FLOOR
             with torch.no_grad():
                 Ef = tensor.float()
@@ -122,73 +115,12 @@ def vision_records(name: str, tensor: torch.Tensor, mode: str, *, rots=None, sta
                 if not bool((torch.isfinite(s) & (s > 0)).all()):
                     raise ValueError(f"{name}: non-finite or non-positive fp32 row scale")
                 q = torch.round(Ef / s).clamp(-127, 127) + 0.0
-                Qr = q * s
-                wmse = float((Ef - Qr).pow(2).sum() / Ef.pow(2).sum().clamp_min(1e-30))
-                trig, lim = check_recon_guard("plain8", wmse)
-                if trig:
-                    import sys as _sys
-                    print(
-                        f"  WARNING: recon_guard: {name} (plain8) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
-                        file=_sys.stderr, flush=True,
-                    )
-                    return [ExactTensor(name=name, tensor=tensor, role="vision")]
                 u8 = (q + 128).to(torch.uint8).cpu()
                 s_row = s.view(-1).to(torch.float32).cpu()
-            return [Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=u8, s_row=s_row,
-                                 sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="vision")]
-        return [ExactTensor(name=name, tensor=tensor, role="vision")]
-    code_name, _, eff = m.partition(":")
-    if code_name in ALL_CODES:
-        N, K = int(tensor.shape[0]), int(tensor.shape[1])
-        if N % 16 != 0 or K % 16 != 0:
-            return [ExactTensor(name=name, tensor=tensor, role="vision")]
-        from fitq.convert.drafter import _encode_split_cpu
-        from fitq.convert.protect import check_recon_guard
-        from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
-        if rots is None:
-            dev = "cuda" if torch.cuda.is_available() else "cpu"
-            rots = Rotations(0, dev, DEFAULT_ROT_IN_MAX_20, None)
-        choice = CodeChoice(code_name, eff or None, None, "auto", snapshot="2.0-dev", starts=starts)
-        key = f"VISION.in.{name.removesuffix('.weight')}"
-        U = rots.get(key, K)
-        si_key = key if U.b > 1 else None
-        sv = SignVector(key=key, neg=(U.signs < 0).cpu(), block=U.b) if U.b > 1 else None
-        with torch.no_grad():
-            Wr = U.fwd(tensor.to(rots.device).double()).float()
-            q = choice.quantizer(name, fp32_scales=True)
-            q.fit(Wr, None)
-            q.fit_group(Wr, 0)
-            if Wr.is_cuda:
-                Qr = q.quantize(Wr, 0)
-                st = q.last_states
-            else:
-                if getattr(choice, "starts", 1) != 1:
-                    raise ValueError(f"--vision {mode}: CPU encoding supports --starts 1 only")
-                st = _encode_split_cpu(choice.pm, q._tiles(Wr / q.s))
-                Qr = q._untile(choice.pm.decode(st).to(Wr.dtype), N, K) * q.s
-            wmse = float((Wr - Qr).pow(2).sum() / Wr.pow(2).sum().clamp_min(1e-30))
-            trig, lim = check_recon_guard(code_name, wmse)
-            if trig:
-                import sys as _sys
-                print(
-                    f"  WARNING: recon_guard: {name} ({code_name}) wmse={wmse:.4%} > limit={lim:.2%} -> storing exact",
-                    file=_sys.stderr, flush=True,
-                )
-                return [ExactTensor(name=name, tensor=tensor, role="vision")]
-            states = st.reshape(N // 16, K // 16, choice.nsteps).to(torch.int64).cpu()
-            s_row = q.s.view(-1).to(torch.float32).cpu()
-        rec = PackedTensor(
-            name=name, layer=-1, shape=(N, K), code=choice.describe(), states=states, s_row=s_row,
-            sign_in=si_key, rot_in=U.b, out_neg=None, rot_out=1, role="vision",
-        )
-        return ([sv, rec] if sv is not None else [rec])
-    raise SystemExit(f"--vision {mode!r}: expected exact, int8, plain8, int8row, or a FITQ 2.0 code (e.g. fq6)")
-
-
-def vision_record(name: str, tensor: torch.Tensor, mode: str):
-    """Single-record wrapper for legacy callers (``exact | int8 | int8row | plain8``)."""
-    recs = vision_records(name, tensor, mode)
-    return recs[-1]
+            return Plain8Tensor(name=name, layer=-1, shape=tuple(tensor.shape), u8=u8, s_row=s_row,
+                                sign_in=None, rot_in=1, out_neg=None, rot_out=1, role="vision")
+        return ExactTensor(name=name, tensor=tensor, role="vision")
+    raise SystemExit(f"--vision {mode!r}: expected exact, int8row, or plain8")
 
 
 def _bits_arg(raw: str) -> int | float:
@@ -285,8 +217,8 @@ def parser():
                    help="the statistics' product / sum arithmetic the output statistics must have (fitq.convert.hout --sums; "
                         "the manifest's `arith`): statistics of another arithmetic are refused; built here with it. "
                         "Recipe key hout_sums when not ieee")
-    p.add_argument("--hout-domain-weighting", default="off", choices=["auto", "off"],
-                   help="scored-token domain weighting for H_out: off (default, label-free) | auto")
+    p.add_argument("--hout-domain-weighting", default="auto", choices=["auto", "off"],
+                   help="scored-token domain weighting for H_out: auto (default) | off")
     p.add_argument("--hout-kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only KL mask policy for H_out: auto (default) | off")
     p.add_argument("--role-code", action="append", default=[],
@@ -312,11 +244,10 @@ def parser():
                         "coverage (default) | routed = routed tokens only | all = all tokens of the layer")
     p.add_argument("--dense-only", action="store_true",
                    help="diagnostic check: with --layers, round dense parts only (routed experts stay original) and write no file")
-    p.add_argument("--vision", default=DEFAULTS["vision"], type=ends_value("vision"),
-                   metavar="exact|int8|plain8|int8row|omit|CODE[:EFFORT]",
-                   help="vision tower weights: exact (default, as shipped) | int8/plain8 (16-aligned 2D .weight as "
-                        "unrotated plain8, others exact) | fq4..fq6 (H=I rotated trellis on 16-aligned 2D .weight, "
-                        "others exact) | int8row (legacy u8+fp16) | omit (drop all vision-tower tensors)")
+    p.add_argument("--vision", default=DEFAULTS["vision"], choices=["exact", "int8row", "plain8", "omit"],
+                   help="vision tower weights: exact (default, as shipped) | int8row (2D .weight matrices as u8 + fp16 "
+                        "per-row scales, 1D norms/biases & convs exact; ~2x smaller) | plain8 (16-aligned 2D .weight "
+                        "matrices as unrotated plain8, others exact) | omit (drop all vision-tower tensors)")
     p.add_argument("--moe-dense", default=DEFAULTS["moe_dense"], choices=["onesided", "twosided"],
                    help="MoE models: dense linears one-sided (default) or two-sided (routed experts use --moe-experts)")
     p.add_argument("--moe-experts", default=None, choices=["twosided", "onesided"],
@@ -667,18 +598,13 @@ def role_choices(a, choice, st=None) -> dict:
     return out
 
 
-# the storage names --mtp / --head / --table / --embedding / --vision take besides CODE[:EFFORT]
-END_NAMED = {
-    "mtp": ("packed4", "asshipped", "exact", "plain8", "int8", "omit"),
-    "head": ("plain8", "int8", "packed4", "int8row", "exact"),
-    "table": ("exact", "int8row", "int8"),
-    "embedding": ("int8row", "int8", "exact"),
-    "vision": ("exact", "int8", "int8row", "plain8", "omit"),
-}
+# the storage names --mtp / --head / --table / --embedding take besides CODE[:EFFORT]
+END_NAMED = {"mtp": ("packed4", "asshipped", "omit"), "head": ("plain8", "packed4", "int8row", "exact"),
+             "table": ("exact", "int8row"), "embedding": ("int8row", "exact")}
 
 
 def ends_value(opt: str):
-    """argparse type of --mtp / --head / --table / --embedding / --vision: a name of END_NAMED[opt] or CODE[:EFFORT]."""
+    """argparse type of --mtp / --head / --table / --embedding: a name of END_NAMED[opt] or CODE[:EFFORT]."""
     def check(value: str) -> str:
         from fitq.format.codes import ALL_CODES
         if value in END_NAMED[opt] or value.partition(":")[0] in ALL_CODES:
@@ -688,7 +614,8 @@ def ends_value(opt: str):
 
 
 def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
-    """--mtp / --head / --table / --embedding / --vision value -> canonical mode or CodeChoice."""
+    """--mtp / --head / --table / --embedding value -> one of END_NAMED[opt], or the CodeChoice of packed4
+    (the run's 4-bit code, codes.default_code(4)) or of CODE[:EFFORT]; an unknown name, code or effort: SystemExit."""
     from fitq.format import codes as _codes
     from fitq.format.codes import CodeChoice, default_code
     if value not in END_NAMED[opt]:
@@ -700,10 +627,6 @@ def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
     if value == "packed4":
         return CodeChoice(default_code(4), None, None, "auto" if opt == "table" else kernel,
                           snapshot=_codes.SNAPSHOT, starts=starts)
-    if value == "int8":
-        return "int8row" if opt in ("table", "embedding") else "plain8"
-    if opt == "mtp" and value == "asshipped":
-        return "exact"
     return value
 
 

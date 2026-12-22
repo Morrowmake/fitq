@@ -152,12 +152,6 @@ def tensor_storage_bytes(
 
     if kind == "int8row":
         return numel + out_rows * 2
-    if kind == "packedrow":
-        if not out_rows or bits is None or not math.isfinite(float(bits)) or float(bits) <= 0:
-            raise ValueError(f"packedrow requires a matrix and positive bits, got {shape!r}, {bits!r}")
-        # Each row has its own final 32-bit stream word and its own FP16 scale.
-        # Unlike rotated linear weights, lookup rows never carry sign vectors.
-        return out_rows * (4 * math.ceil(in_cols * float(bits) / 32) + 2)
     if kind == "plain8":
         base = numel + out_rows * s_bpr
         if include_out_signs and n_tensors > 0 and per_tensor_out_rows > 0:

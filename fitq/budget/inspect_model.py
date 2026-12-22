@@ -21,84 +21,14 @@ WIDTHMAP_FORMAT = "qf-widthmap/1"
 ALLOCATION_SOURCE_FAST = "heuristic_no_sensitivity"
 ALLOCATION_SOURCE_SENS = "sensitivity_measured"
 ALLOCATION_SOURCE = ALLOCATION_SOURCE_FAST
-VALID_VISION = ("fq6", "fq5", "fq4", "int8", "exact", "omit")
-VALID_DRAFTER = ("fq6", "fq5", "fq4", "int8", "exact", "omit")
-_VISION_PACKED_CODES_20: tuple[str, ...] = ("fq4", "fq5", "fq6")
-_DRAFTER_PACKED_CODES_20: tuple[str, ...] = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
-VALID_MTP = ("keep", "omit", *_DRAFTER_PACKED_CODES_20, "int8", "plain8", "exact", "asshipped", "packed4")
+VALID_VISION = ("omit", "int8", "exact")
+VALID_MTP = ("keep", "omit")
 _PACKED_TABLE_CODES_20: tuple[str, ...] = ("fq2", "fq2p5", "fq3", "fq3p5", "fq4", "fq4p5", "fq5", "fq5p5", "fq6")
-VALID_EMBEDDING_20: tuple[str, ...] = ("int8", "int8row", *_PACKED_TABLE_CODES_20, "exact")
-VALID_TABLE_20: tuple[str, ...] = ("int8", "int8row", *_PACKED_TABLE_CODES_20, "exact")
+VALID_EMBEDDING_20: tuple[str, ...] = ("int8row", *_PACKED_TABLE_CODES_20, "exact")
+VALID_TABLE_20: tuple[str, ...] = ("int8row", *_PACKED_TABLE_CODES_20, "exact")
 VALID_EMBEDDING = VALID_EMBEDDING_20
 VALID_TABLE = VALID_TABLE_20
 VALID_ALLOC = ("fast", "sensitivity")
-
-
-def normalize_table_mode(raw: str | None) -> str | None:
-    """Normalize ``--table`` user value (``int8`` -> ``int8row``, preserving ``exact`` / ``fq2..fq6``)."""
-    if raw is None:
-        return None
-    v = str(raw).strip().lower()
-    if v == "int8":
-        return "int8row"
-    return v
-
-
-def normalize_embedding_mode(raw: str | None) -> str:
-    """Normalize ``--embedding`` user value (``int8`` -> ``int8row``, default ``int8row``)."""
-    if raw is None:
-        return rules.EMBEDDING_DEFAULT
-    v = str(raw).strip().lower()
-    if v == "int8":
-        return "int8row"
-    return v
-
-
-def normalize_vision_mode(raw: str | None) -> str:
-    """Normalize ``--vision`` user value (``plain8`` -> ``int8``, default ``fq6``)."""
-    if raw is None:
-        return rules.VISION_DEFAULT
-    v = str(raw).strip().lower()
-    if v == "plain8":
-        return "int8"
-    return v
-
-
-def normalize_drafter_mode(raw: str | None) -> str:
-    """Normalize ``--drafter`` / ``--mtp`` user value (``keep`` -> ``fq6``, ``asshipped`` -> ``exact``, ``plain8`` -> ``int8``)."""
-    if raw is None:
-        return rules.DRAFTER_DEFAULT
-    v = str(raw).strip().lower()
-    if v == "keep":
-        return rules.DRAFTER_DEFAULT
-    if v == "packed4":
-        return "fq4"
-    if v == "asshipped":
-        return "exact"
-    if v == "plain8":
-        return "int8"
-    return v
-
-
-def format_missing_table_error(info: dict) -> str:
-    """Build a clear, actionable error when a model has a host-side lookup table and ``--table`` was omitted."""
-    tbl_map = info.get("table_bytes_by_mode") or {}
-    const_b = float(info.get("host_table_const_bytes") or 0.0)
-    gb_exact = (float(tbl_map.get("exact", 0.0)) + const_b) / float(mem.GB)
-    gb_int8 = (float(tbl_map.get("int8row", 0.0)) + const_b) / float(mem.GB)
-    gb_fq4 = (float(tbl_map.get("fq4", 0.0)) + const_b) / float(mem.GB)
-    dtypes = list(info.get("table_source_dtypes") or [])
-    dt_str = "/".join(dtypes) if dtypes else "unknown"
-    is_fp8 = bool(dtypes) and all(d in ("F8_E4M3", "F8_E5M2", "U8", "I8") for d in dtypes)
-    exact_note = " — recommended (already 1-byte FP8/8-bit, lossless)" if is_fp8 else " (lossless)"
-    int8_note = "" if is_fp8 else " — recommended (halves 16-bit table size)"
-    return (
-        f"this model includes a {gb_exact:.2f} GB ({dt_str}) host-side lookup table; "
-        f"pass --table explicitly to choose how to store it:\n"
-        f"  --table exact   keep verbatim ({gb_exact:.2f} GB{exact_note})\n"
-        f"  --table int8    per-row 8-bit ({gb_int8:.2f} GB{int8_note})\n"
-        f"  --table fq4     4-bit packed ({gb_fq4:.2f} GB)"
-    )
 
 
 def valid_embedding_modes(fmt: str = "2.0-dev") -> tuple[str, ...]:
@@ -493,16 +423,10 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     table_bytes_int8 = 0.0
     table_bytes_exact = 0.0
     table_bytes_packed_20: dict[str, float] = {c: 0.0 for c in _PACKED_TABLE_CODES_20}
-    table_source_dtypes: set[str] = set()
     vision_bytes_exact = 0.0
     vision_bytes_int8 = 0.0
-    vision_bytes_int8row = 0.0
     vision_vram_bytes_int8 = 0.0
-    vision_bytes_packed: dict[str, float] = {c: 0.0 for c in _VISION_PACKED_CODES_20}
-    vision_vram_bytes_packed: dict[str, float] = {c: 0.0 for c in _VISION_PACKED_CODES_20}
-    mtp_bytes_exact = 0.0
-    mtp_bytes_int8 = 0.0
-    mtp_bytes_packed: dict[str, float] = {c: 0.0 for c in _DRAFTER_PACKED_CODES_20}
+    mtp_bytes_keep = 0.0
     has_vision = False
     has_mtp = False
     has_table = False
@@ -518,11 +442,10 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     lm_head_key: str | None = None
     pinned_non16_exact: list[str] = []
 
-    # dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim, st_role_eff, ckpt_b, is_bfp_16)
-    dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int, str, float, bool]] = {}
+    # dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim)
+    dense_items: dict[tuple[int, str, str], tuple[str, str, int, int, int]] = {}
     # expert_items[(layer, map_key)] = [numel, out_rows, n_exp_seen, in_dim]
     expert_items: dict[tuple[int, str], list[int]] = {}
-    protect_role_ckpt_bytes: dict[str, float] = {}
     orig_model_bytes = 0.0
     max_layer = -1
 
@@ -543,26 +466,18 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                     m_sc_role = _map_settings_role(sc_role)
                     if m_sc_role == "mtp" and sc_kind != "packed":
                         has_mtp = True
-                        mtp_bytes_exact += sidecar_b
-                        mtp_bytes_int8 += sidecar_b
-                        for c_m in _DRAFTER_PACKED_CODES_20:
-                            mtp_bytes_packed[c_m] += sidecar_b
+                        mtp_bytes_keep += sidecar_b
                     elif m_sc_role == "vision" and sc_kind == "exact":
                         has_vision = True
                         vision_bytes_exact += sidecar_b
                         vision_bytes_int8 += sidecar_b
-                        vision_bytes_int8row += sidecar_b
                         vision_vram_bytes_int8 += sidecar_b
-                        for c_v in _VISION_PACKED_CODES_20:
-                            vision_bytes_packed[c_v] += sidecar_b
-                            vision_vram_bytes_packed[c_v] += sidecar_b
             continue
         shape = _effective_weight_shape(name, raw_shape, dtype, tensors)
         numel = math.prod(shape) if shape else 0
         if numel <= 0:
             continue
-        tensor_ckpt_b = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
-        orig_model_bytes += tensor_ckpt_b
+        orig_model_bytes += float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
 
         st_role = None
         st_kind = None
@@ -616,7 +531,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 for c_emb in _PACKED_TABLE_CODES_20:
                     embed_bytes_packed_20[c_emb] += float(
                         mem.tensor_storage_bytes(
-                            shape, "packedrow", bits=float(CODES_20[c_emb]["bits"]),
+                            shape, "packed", bits=float(CODES_20[c_emb]["bits"]), scale_bytes_per_row=4,
                         )
                     )
                 fixed_text_non_head_bytes += emb_b
@@ -628,53 +543,26 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 has_vision = True
                 b_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 vision_bytes_exact += b_ex
-                is_2d_w = name.endswith(".weight") and len(shape) == 2
-                is_16_w = is_2d_w and (int(shape[0]) % 16 == 0) and (int(shape[1]) % 16 == 0)
-                if is_2d_w:
-                    vision_bytes_int8row += float(mem.tensor_storage_bytes(shape, "int8row"))
-                else:
-                    vision_bytes_int8row += b_ex
-                if is_16_w:
-                    vision_bytes_int8 += float(mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr))
-                    vision_vram_bytes_int8 += float(mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr))
-                    for c_v in _VISION_PACKED_CODES_20:
-                        bv = float(
-                            mem.tensor_storage_bytes(
-                                shape, "packed", bits=float(CODES_20[c_v]["bits"]),
-                                scale_bytes_per_row=scale_bpr, include_out_signs=False,
-                            )
-                        )
-                        vision_bytes_packed[c_v] += bv
-                        vision_vram_bytes_packed[c_v] += bv
+                if name.endswith(".weight") and len(shape) == 2:
+                    vision_bytes_int8 += float(mem.tensor_storage_bytes(shape, "int8row"))
+                    vision_vram_bytes_int8 += float(mem.tensor_storage_bytes(shape, "exact", dtype="BF16"))
                 else:
                     vision_bytes_int8 += b_ex
                     vision_vram_bytes_int8 += b_ex
-                    for c_v in _VISION_PACKED_CODES_20:
-                        vision_bytes_packed[c_v] += b_ex
-                        vision_vram_bytes_packed[c_v] += b_ex
             elif role == "mtp":
                 has_mtp = True
-                b_m_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
-                mtp_bytes_exact += b_m_ex
                 if st_kind == "packed":
-                    mtp_bytes_int8 += float(
-                        mem.tensor_storage_bytes(shape, "plain8", scale_bytes_per_row=scale_bpr, include_out_signs=True)
-                    )
-                    for c_m in _DRAFTER_PACKED_CODES_20:
-                        mtp_bytes_packed[c_m] += float(
-                            mem.tensor_storage_bytes(
-                                shape, "packed", bits=float(CODES_20[c_m]["bits"]),
-                                scale_bytes_per_row=scale_bpr, include_out_signs=True,
-                            )
+                    mtp_b = float(
+                        mem.tensor_storage_bytes(
+                            shape, "packed", bits=4.0, scale_bytes_per_row=scale_bpr, include_out_signs=True,
                         )
+                    )
+                    mtp_bytes_keep += mtp_b
                 else:
-                    mtp_bytes_int8 += b_m_ex
-                    for c_m in _DRAFTER_PACKED_CODES_20:
-                        mtp_bytes_packed[c_m] += b_m_ex
+                    mtp_bytes_keep += float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
             elif role == "table":
-                # Host-side lookup table (PLE/Engram): 0 GPU VRAM; user selects via --table
+                # Host-side PLE n-gram lookup table: defaults to int8row (0 GPU VRAM)
                 has_table = True
-                table_source_dtypes.add(str(dtype))
                 tb_int8 = float(mem.tensor_storage_bytes(shape, "int8row"))
                 tb_ex = float(mem.tensor_storage_bytes(raw_shape, "exact", dtype=dtype))
                 table_bytes_int8 += tb_int8
@@ -682,7 +570,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 for c_tbl in _PACKED_TABLE_CODES_20:
                     table_bytes_packed_20[c_tbl] += float(
                         mem.tensor_storage_bytes(
-                            shape, "packedrow", bits=float(CODES_20[c_tbl]["bits"]),
+                            shape, "packed", bits=float(CODES_20[c_tbl]["bits"]), scale_bytes_per_row=4,
                         )
                     )
                 host_table_bytes += tb_int8
@@ -717,8 +605,6 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
             max_linear_dim = max(max_linear_dim, int(shape[-1]), int(shape[-2]))
 
         if role == "experts":
-            st_r_key = st_role if st_role is not None else role
-            protect_role_ckpt_bytes[st_r_key] = protect_role_ckpt_bytes.get(st_r_key, 0.0) + tensor_ckpt_b
             xm = st.experts_module if st is not None else "mlp.experts"
             pe = _PER_EXPERT_RX.match(name)
             if pe:
@@ -745,20 +631,11 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
                 rec[2] = max(rec[2], shape[0] if len(shape) == 3 else 1)
             rec[3] = max(rec[3], in_dim)
         else:
-            st_r_key = st_role if st_role is not None else role
-            protect_role_ckpt_bytes[st_r_key] = protect_role_ckpt_bytes.get(st_r_key, 0.0) + tensor_ckpt_b
             key = name[:-len(".weight")] if name.endswith(".weight") else name
             local_mod = key[len(layer_pfx):] if key.startswith(layer_pfx) else key
             out_rows = shape[0] if len(shape) >= 2 else 0
             in_dim = shape[1] if len(shape) >= 2 else 0
-            is_bfp = (
-                any(sc in tensors for sc in (f"{name}_scale", f"{name}_scale_inv", f"{name}_scales", f"{name}.scale"))
-                or dtype.upper() in ("U8", "UINT8", "I8", "INT8", "F8_E4M3", "F8_E5M2")
-            )
-            is_bfp_16 = bool(is_bfp and len(shape) == 2 and int(shape[0]) % 16 == 0 and int(shape[1]) % 16 == 0)
-            dense_items[(layer, layer_pfx, local_mod)] = (
-                role, key, numel, out_rows, in_dim, st_r_key, tensor_ckpt_b, is_bfp_16,
-            )
+            dense_items[(layer, layer_pfx, local_mod)] = (role, key, numel, out_rows, in_dim)
 
     tc = st.text_config(cfg) if st is not None else (cfg.get("text_config") or cfg)
     n_layers = int(tc.get("num_hidden_layers") or tc.get("n_layer") or (max_layer + 1 if max_layer >= 0 else 1))
@@ -786,28 +663,12 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         and int(lm_head_shape[1]) % 16 == 0
     )
     lm_head_default_kind = rules.HEAD_FAST_DEFAULT if lm_head_16_aligned else "int8row"
-    lm_head_plain8_kind = "plain8" if lm_head_16_aligned else "int8row"
     lm_head_bytes_plain8 = (
-        float(mem.tensor_storage_bytes(lm_head_shape, lm_head_plain8_kind)) if lm_head_shape is not None else 0.0
+        float(mem.tensor_storage_bytes(lm_head_shape, lm_head_default_kind)) if lm_head_shape is not None else 0.0
     )
-    if lm_head_shape is not None and lm_head_plain8_kind == "plain8" and scale_bpr != 2:
+    if lm_head_shape is not None and lm_head_default_kind == "plain8" and scale_bpr != 2:
         lm_head_bytes_plain8 += float(int(lm_head_shape[0]) * (scale_bpr - 2))
-    if lm_head_shape is None:
-        lm_head_bytes_fast = 0.0
-    elif lm_head_default_kind == "int8row":
-        lm_head_bytes_fast = float(mem.tensor_storage_bytes(lm_head_shape, "int8row"))
-    elif lm_head_default_kind == "plain8":
-        lm_head_bytes_fast = lm_head_bytes_plain8
-    else:
-        lm_head_bytes_fast = float(
-            mem.tensor_storage_bytes(
-                lm_head_shape,
-                "packed",
-                bits=float(rules.WIDTH_BITS[lm_head_default_kind]),
-                scale_bytes_per_row=scale_bpr,
-            )
-        )
-    fixed_text_vram_bytes = fixed_text_non_head_bytes + lm_head_bytes_fast
+    fixed_text_vram_bytes = fixed_text_non_head_bytes + lm_head_bytes_plain8
 
     is_moe = bool(expert_items) or bool(st is not None and st.moe)
     topk, n_experts = _extract_moe_params(cfg, st)
@@ -840,13 +701,10 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     fused_gate_up_dims: list[int] = []
 
     in_signs_bytes = 0.0
-    protect_unit_members: dict[str, list[dict[str, Any]]] = {}
-    grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int, str, float, bool]]] = {}
-    for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim, st_r_key, ckpt_b, is_bfp_16) in sorted(dense_items.items()):
+    grouped_dense: dict[tuple[int, str, tuple[str, ...]], list[tuple[str, str, int, int, str, int]]] = {}
+    for (layer, layer_pfx, local_mod), (role, key, numel, out_rows, in_dim) in sorted(dense_items.items()):
         grp = group_of_local.get(local_mod, (local_mod,))
-        grouped_dense.setdefault((layer, layer_pfx, grp), []).append(
-            (role, key, numel, out_rows, local_mod, in_dim, st_r_key, ckpt_b, is_bfp_16)
-        )
+        grouped_dense.setdefault((layer, layer_pfx, grp), []).append((role, key, numel, out_rows, local_mod, in_dim))
 
     for (layer, _lpfx, grp), members in sorted(grouped_dense.items()):
         roles = [m[0] for m in members]
@@ -875,18 +733,6 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         pass_scale = (float(p_mult) ** 1.4) if role in ("attn", "linear_attn") else (float(p_mult) ** 1.2)
         imp = role_weights.get(role, 1.0) * moe_always_read_boost * dm * sub_mult * pass_scale
         uid = f"L{layer}.{grp[0]}"
-        protect_unit_members[uid] = [
-            {
-                "st_role": m[6],
-                "key": m[1],
-                "numel": int(m[2]),
-                "out_rows": int(m[3]),
-                "in_dim": int(m[5]),
-                "ckpt_bytes": float(m[7]),
-                "is_blockfp_16": bool(m[8]),
-            }
-            for m in members
-        ]
         units.append(AllocUnit(
             uid=uid, layer=layer, role=role, keys=keys, numel=numel, out_rows=out_rows,
             importance=imp, is_expert=False, passes=p_mult, in_dim=in_dim, is_col_sharded=is_col,
@@ -936,7 +782,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
 
     lm_head_unit: AllocUnit | None = None
     if lm_head_shape is not None and len(lm_head_shape) >= 2:
-        if lm_head_default_kind != "int8row":
+        if lm_head_default_kind == "plain8":
             in_signs_bytes += float(mem.sign_vector_bytes(int(lm_head_shape[1])))
         lm_head_unit = AllocUnit(
             uid="head",
@@ -970,7 +816,7 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     onesided_set = set(getattr(st, "onesided", ()) or ()) if st is not None else set()
     hout_dense_matrix_bytes = sum(
         (int(out_rows) * (int(out_rows) + 1) // 2) * 4
-        for (_lay, _lpfx, local_mod), (_role, _key, _numel, out_rows, _in_dim, _sr, _cb, _bfp) in dense_items.items()
+        for (_lay, _lpfx, local_mod), (_role, _key, _numel, out_rows, _in_dim) in dense_items.items()
         if int(out_rows) > 0 and local_mod not in onesided_set
     )
 
@@ -987,33 +833,19 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
         "in_signs_bytes": in_signs_bytes,
         "out_signs_bytes": float(sum(u.out_signs_bytes for u in units)),
         "replicated_text_vram_bytes": replicated_text_vram_bytes, "embed_shape": embed_shape,
-        "embed_bytes_by_mode": {"int8": embed_bytes_int8, "int8row": embed_bytes_int8, **embed_bytes_packed_20, "exact": embed_bytes_exact},
+        "embed_bytes_by_mode": {"int8row": embed_bytes_int8, **embed_bytes_packed_20, "exact": embed_bytes_exact},
         "lm_head_shape": lm_head_shape, "lm_head_16_aligned": lm_head_16_aligned,
         "lm_head_default_kind": lm_head_default_kind, "lm_head_key": lm_head_key,
         "lm_head_unit": lm_head_unit, "lm_head_bytes_plain8": lm_head_bytes_plain8,
-        "lm_head_bytes_fast": lm_head_bytes_fast,
-        "protect_role_ckpt_bytes": protect_role_ckpt_bytes,
-        "protect_unit_members": protect_unit_members,
         "tied_embeddings": tied_lm_head_added, "host_table_bytes": host_table_bytes,
         "host_table_const_bytes": host_table_const_bytes, "host_table_params": host_table_params,
-        "table_source_dtypes": sorted(table_source_dtypes),
-        "table_bytes_by_mode": {"int8": table_bytes_int8, "int8row": table_bytes_int8, **table_bytes_packed_20, "exact": table_bytes_exact},
+        "table_bytes_by_mode": {"int8row": table_bytes_int8, **table_bytes_packed_20, "exact": table_bytes_exact},
         "has_table": has_table, "table_mode": rules.TABLE_DEFAULT if has_table else None,
         "has_vision": has_vision, "has_mtp": has_mtp,
-        "vision_bytes_by_mode": {
-            "omit": 0.0, **vision_bytes_packed, "int8": vision_bytes_int8, "int8row": vision_bytes_int8row,
-            "plain8": vision_bytes_int8, "exact": vision_bytes_exact,
-        },
-        "vision_vram_bytes_by_mode": {
-            "omit": 0.0, **vision_vram_bytes_packed, "int8": vision_vram_bytes_int8, "int8row": vision_vram_bytes_int8,
-            "plain8": vision_vram_bytes_int8, "exact": vision_bytes_exact,
-        },
-        "mtp_bytes_by_mode": {
-            "omit": 0.0, "keep": mtp_bytes_packed[rules.DRAFTER_DEFAULT],
-            **mtp_bytes_packed, "int8": mtp_bytes_int8, "plain8": mtp_bytes_int8,
-            "exact": mtp_bytes_exact, "asshipped": mtp_bytes_exact, "packed4": mtp_bytes_packed["fq4"],
-        },
-        "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_packed[rules.VISION_DEFAULT],
+        "vision_bytes_by_mode": {"omit": 0.0, "int8": vision_bytes_int8, "exact": vision_bytes_exact},
+        "vision_vram_bytes_by_mode": {"omit": 0.0, "int8": vision_vram_bytes_int8, "exact": vision_bytes_exact},
+        "mtp_bytes_by_mode": {"omit": 0.0, "keep": mtp_bytes_keep},
+        "fixed_bytes": fixed_text_vram_bytes + host_table_bytes + vision_bytes_int8,
         "pinned_non16_exact": pinned_non16_exact,
         "col_sharded_dims": sorted(set(col_sharded_dims)), "row_sharded_dims": sorted(set(row_sharded_dims)),
         "fused_gate_up_dims": sorted(set(fused_gate_up_dims)),

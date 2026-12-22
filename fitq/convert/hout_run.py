@@ -48,8 +48,8 @@ def main():
     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
-    p.add_argument("--domain-weighting", default="off", choices=["auto", "off"],
-                   help="scored-token domain weighting from manifest domain_weights: off (default, label-free) | auto")
+    p.add_argument("--domain-weighting", default="auto", choices=["auto", "off"],
+                   help="scored-token domain weighting from manifest domain_weights: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE",
                    help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args

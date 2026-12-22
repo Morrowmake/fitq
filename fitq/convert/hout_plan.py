@@ -783,11 +783,9 @@ def chunk_plan(
     a, arch, n_rows: int, seq_len: int, log=print, *,
     mem_available_fn=None, segment_plan_fn=None,
     shm_root: Path = Path("/dev/shm"), shm_free_bytes_fn=None,
-    disk_free_bytes_fn=None,
 ) -> tuple[int | None, Path | None]:
     """Resolve ``(--row-chunk, --chunk-mem-gib, --chunk-dir)`` -> ``(rows_per_chunk, chunk_dir)``."""
     mem_fn = _mem_available if mem_available_fn is None else mem_available_fn
-    disk_fn = (lambda p: shutil.disk_usage(p).free) if disk_free_bytes_fn is None else disk_free_bytes_fn
     seg_fn = segment_plan if segment_plan_fn is None else segment_plan_fn
     seg_raw = str(getattr(a, "segment", "1"))
     item = torch.empty((), dtype=arch.dtype).element_size()
@@ -851,16 +849,6 @@ def chunk_plan(
                     budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
                 elif avail:
                     budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
-                    if a.chunk_dir is not None and not str(Path(a.chunk_dir)).startswith(str(shm_root)):
-                        # The segmented single pass streams its boundary files through the
-                        # explicit chunk-dir device, not through RAM: admit shapes the device
-                        # can hold, bounded to 4x the host-RAM figure so small disks change
-                        # nothing and unreadable disks keep the stock budget.
-                        try:
-                            disk_allowance = max(0, disk_fn(a.chunk_dir) - (8 << 30))
-                            budget = max(budget, min(disk_allowance, 4 * budget))
-                        except OSError:
-                            pass
                 else:
                     budget = None
                 if budget is not None and n_rows * per_row_seg <= budget:
@@ -872,10 +860,7 @@ def chunk_plan(
                         f"{n_rows * per_row_seg / 2 ** 30:.1f} GiB of boundary files in {cdir or 'the work dir'}")
                     return n_rows, cdir
                 if a.chunk_mem_gib is None:
-                    hint = (", or give --chunk-mem-gib to override the auto budget"
-                            if a.chunk_dir is not None else "")
-                    log(f"hout: --segment auto resolves to {est_seg} layers: "
-                        f"--row-chunk auto falling back to one pass (off){hint}")
+                    log(f"hout: --segment auto resolves to {est_seg} layers: --row-chunk auto falling back to one pass (off)")
                     return None, None
     per_row = ((arch.n_layers * arch.D + 2 * arch.W) if _has_history(arch) else ((arch.n_layers + 3) * arch.W)) * seq_len * item
     if a.row_chunk == "auto":

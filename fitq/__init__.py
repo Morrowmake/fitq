@@ -16,9 +16,6 @@ import os
 # Avoid NumPy MADV_HUGEPAGE kernel compaction stalls on Linux THP=madvise hosts under cgroup memory caps (#48).
 # Must run before numpy is imported; respects any explicit user setting (e.g. NUMPY_MADVISE_HUGEPAGE=1).
 os.environ.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
-# Enable deterministic cuBLAS workspace before CUDA init so deterministic FlashAttention backward
-# in 1-backward-pass Fisher sensitivity produces bit-exact results across 1/2/4/8 GPUs.
-os.environ.setdefault("CUBLAS_WORKSPACE_CONFIG", ":4096:8")
 
 __version__ = "2.0.0"
 

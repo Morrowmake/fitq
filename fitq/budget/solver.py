@@ -393,27 +393,18 @@ def validate_targeting_opts(
     if raw_smeth is not None:
         from fitq.budget.fisher_stage import resolve_sensitivity_method
         resolve_sensitivity_method(raw_smeth, error_cls=error_cls)
-    from fitq.budget.inspect_model import (
-        VALID_MTP, VALID_VISION, normalize_drafter_mode, normalize_embedding_mode,
-        normalize_table_mode, normalize_vision_mode, valid_embedding_modes, valid_table_modes,
-    )
+    from fitq.budget.inspect_model import valid_embedding_modes, valid_table_modes
 
-    tbl_mode = normalize_table_mode(opts.get("table"))
+    tbl_mode = opts.get("table")
     if tbl_mode is not None:
         v_tbl = valid_table_modes("2.0-dev")
         if tbl_mode not in v_tbl:
-            raise error_cls(f"--table {opts.get('table')!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6")
-    emb_mode = normalize_embedding_mode(opts.get("embedding"))
-    v_emb = valid_embedding_modes("2.0-dev")
-    if emb_mode not in v_emb:
-        raise error_cls(f"--embedding {opts.get('embedding')!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6")
-    vis_mode = normalize_vision_mode(opts.get("vision"))
-    if vis_mode not in (*VALID_VISION, "int8row"):
-        raise error_cls(f"--vision {opts.get('vision')!r} is not supported in FITQ 2.0; expected fq6 | fq5 | fq4 | int8 | exact | omit")
-    dft_raw = opts.get("drafter") if opts.get("drafter") is not None else opts.get("mtp")
-    dft_mode = normalize_drafter_mode(dft_raw)
-    if dft_mode not in VALID_MTP:
-        raise error_cls(f"--drafter {dft_raw!r} is not supported in FITQ 2.0; expected fq6 | fq5 | fq4 | int8 | exact | omit")
+            raise error_cls(f"--table {tbl_mode!r} is not supported in FITQ 2.0; expected one of {v_tbl}")
+    emb_mode = opts.get("embedding")
+    if emb_mode is not None:
+        v_emb = valid_embedding_modes("2.0-dev")
+        if emb_mode not in v_emb:
+            raise error_cls(f"--embedding {emb_mode!r} is not supported in FITQ 2.0; expected one of {v_emb}")
 
 
 def build_automap_kwargs(
@@ -425,10 +416,8 @@ def build_automap_kwargs(
     kw: dict[str, Any] = {
         "bpw": opts["bpw"] if bpw is None else bpw,
         "target_gb": opts["target_gb"],
-        "vision": opts.get("vision", rules.VISION_DEFAULT),
-        "mtp": opts.get("drafter", opts.get("mtp", rules.DRAFTER_DEFAULT)),
-        "embedding": opts.get("embedding", rules.EMBEDDING_DEFAULT),
-        "table": opts.get("table"),
+        "vision": opts["vision"], "mtp": opts["mtp"],
+        "embedding": opts.get("embedding", "int8row"), "table": opts.get("table", rules.TABLE_DEFAULT),
         "tp_safe": opts["tp_safe"], "alloc": opts.get("alloc", "fast") if alloc is None else alloc,
         "rot_in_sharded_max": opts.get("rot_in_sharded_max", 128),
         "sensitivity_dir": opts["sensitivity"] if sensitivity_dir is None else sensitivity_dir,

@@ -38,6 +38,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter, deque
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+import gzip
 import hashlib
 import json
 import math
@@ -52,7 +53,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from fitq.convert.runtime.atomic import atomic_write_json, atomic_write_jsonl as _atomic_write_jsonl
+from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.ingest import (
     DEFAULT_CALIB_DOMAIN_WEIGHTS,
     DEFAULT_CALIB_PATH,
@@ -1251,6 +1252,31 @@ def _load_resumed_records(out_path: Path, ckpt_path: Path) -> dict[str, dict[str
             if isinstance(pid, str) and pid.strip():
                 resumed[pid.strip()] = obj
     return resumed
+
+
+def _atomic_write_jsonl(path: Path, records: list[dict[str, Any]]) -> None:
+    """Atomically write JSONL or gzipped JSONL via per-PID temp file and ``os.replace``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    is_gz = path.name.lower().endswith(".gz")
+    try:
+        if is_gz:
+            with open(tmp, "wb") as raw_f:
+                with gzip.GzipFile(filename=path.stem, mode="wb", fileobj=raw_f, compresslevel=6, mtime=0) as gz:
+                    for rec in records:
+                        gz.write((json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8"))
+                raw_f.flush()
+                os.fsync(raw_f.fileno())
+        else:
+            with open(tmp, "w", encoding="utf-8") as f:
+                for rec in records:
+                    f.write(json.dumps(rec, ensure_ascii=False, separators=(",", ":")) + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def compute_non_think_domain_stats(records: list[dict[str, Any]]) -> tuple[dict[str, dict[str, Any]], list[str]]:

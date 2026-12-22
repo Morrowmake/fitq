@@ -96,18 +96,9 @@ def test_plan_and_quantize_forward_table_option_and_signature(tmp_path, capsys):
     s = json.loads(capsys.readouterr().out)["summary"]
     assert s["table_mode"] == "fq4"
 
-    # Table model without --table must refuse loudly on fitq convert
-    with pytest.raises(fitq_quantize.QuantizeError, match="--table"):
-        fitq_quantize.build_plan(
-            fitq_quantize.parser().parse_args([
-                "--model", str(mdir), "--out", str(tmp_path / "o0"), "--bpw", "4.0",
-            ])
-        )
-
-    p_int8 = fitq_quantize.build_plan(
+    p_default = fitq_quantize.build_plan(
         fitq_quantize.parser().parse_args([
             "--model", str(mdir), "--out", str(tmp_path / "o1"), "--bpw", "4.0",
-            "--table", "int8",
         ])
     )
     p_fq4 = fitq_quantize.build_plan(
@@ -116,8 +107,8 @@ def test_plan_and_quantize_forward_table_option_and_signature(tmp_path, capsys):
             "--table", "fq4",
         ])
     )
-    conv_int8 = [st for st in p_int8["stages"] if st["name"] == "convert"][0]["argv"]
+    conv_def = [st for st in p_default["stages"] if st["name"] == "convert"][0]["argv"]
     conv_fq4 = [st for st in p_fq4["stages"] if st["name"] == "convert"][0]["argv"]
-    assert conv_int8[conv_int8.index("--table") + 1] == "int8row"
+    assert conv_def[conv_def.index("--table") + 1] == "int8row"
     assert conv_fq4[conv_fq4.index("--table") + 1] == "fq4"
-    assert fitq_quantize.plan_signature(p_int8) != fitq_quantize.plan_signature(p_fq4)
+    assert fitq_quantize.plan_signature(p_default) != fitq_quantize.plan_signature(p_fq4)

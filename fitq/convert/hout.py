@@ -1926,8 +1926,8 @@ def _main_impl(argv=None) -> int:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"],
                    help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
-    p.add_argument("--domain-weighting", choices=("auto", "off"), default="off",
-                   help="scored-token domain weighting from manifest domain_weights: off (default, label-free) | auto")
+    p.add_argument("--domain-weighting", choices=("auto", "off"), default="auto",
+                   help="scored-token domain weighting from manifest domain_weights: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)

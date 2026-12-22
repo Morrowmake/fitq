@@ -731,40 +731,6 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
                         st["proxy2"] = proxy2(it_ref.W, r.Q, it_ref.H, Hoq / torch.diagonal(Hoq).mean().clamp_min(1e-30))
                         del Hoq
                 st.update(pstats.pop(unit, {}))   # a floored tensor: its protection record
-                # Universal per-tensor reconstruction-error guard: catches degenerate matrices
-                # (e.g., near-identity joining projections like 0.85*I + small under 128x128 RHT)
-                # whose relative weight-space MSE vastly exceeds the codebook's expected error.
-                from fitq.convert.protect import bits_of as _protect_bits, check_recon_guard, label as _protect_label
-                _rg_triggered, _rg_limit = check_recon_guard(c, st["wmse"])
-                if _rg_triggered:
-                    _w_orig = layer.get_submodule(name).weight.data
-                    _orig_bytes = int(_w_orig.numel() * _w_orig.element_size())
-                    _packed_bytes = int(_w_orig.numel() * _protect_bits(c) / 8.0)
-                    _delta_b = max(0, _orig_bytes - _packed_bytes)
-                    _from_lbl = _protect_label(c)
-                    if ctx.protect is not None and ctx.protect.mode == "off":
-                        log(
-                            f"  WARNING: recon_guard would protect {unit} ({_from_lbl}): "
-                            f"wmse={st['wmse']:.4%} > limit={_rg_limit:.2%} (--protect off)"
-                        )
-                    else:
-                        st["protected"] = "exact"
-                        st["protect_from"] = _from_lbl
-                        st["protect_why"] = "recon_guard"
-                        st["recon_guard_limit"] = float(_rg_limit)
-                        st["delta_bytes"] = _delta_b
-                        log(
-                            f"  WARNING: recon_guard: {unit} ({_from_lbl}) wmse={st['wmse']:.4%} "
-                            f"> limit={_rg_limit:.2%} -> storing exact (+{_delta_b / 1e6:.2f} MB)"
-                        )
-                        pstats[unit] = st
-                        if getattr(ctx, "keep_orig", False):
-                            orig[name] = _w_orig.detach().to(torch.float32).cpu()
-                        del Q
-                        if it_ref is not None:
-                            it_ref.W = None
-                            it_ref.H = None
-                        continue
                 stats_by_name[name] = (unit, st)
                 if getattr(ctx, "keep_orig", False):
                     orig[name] = Q.cpu()
@@ -794,8 +760,6 @@ def round_dense(layer, l: int, pfx: str, rk: str, hres: dict, hout: dict | None,
     records, stats = [], {}
     for e in order_entries:
         name = e["name"]
-        if name not in built_by_name:
-            continue
         key, U, rec = built_by_name[name]
         unit, st = stats_by_name[name]
         stats[unit] = st
@@ -945,22 +909,6 @@ def assemble_dense_tasks(order: list[str], parts: list[dict], pfx: str, ctx: Lay
             rec, st_final, orig_final = assemble_row_sliced_record(
                 unit, name, entries_u, expected_num_slices=exp_n,
             )
-            # Apply the exact same per-tensor reconstruction-error guard to row-sharded dense linears.
-            from fitq.convert.protect import check_recon_guard
-            _rec_code = (rec.code or {}).get("code") if isinstance(rec, PackedTensor) else "plain8"
-            _rg_trig, _rg_lim = check_recon_guard(_rec_code, float(st_final.get("wmse", 0.0)))
-            if _rg_trig and (ctx.protect is None or ctx.protect.mode != "off"):
-                _shp = st_final.get("shape") or list(rec.shape)
-                _numel = int(_shp[0]) * int(_shp[1]) if len(_shp) == 2 else 0
-                _orig_b = _numel * 2  # BF16/FP16 checkpoint bytes
-                _packed_b = int(_numel * (float((rec.code or {}).get("bits", 8.0)) if isinstance(rec, PackedTensor) else 8.0) / 8.0)
-                st_final["protected"] = "exact"
-                st_final["protect_from"] = str(_rec_code)
-                st_final["protect_why"] = "recon_guard"
-                st_final["recon_guard_limit"] = float(_rg_lim)
-                st_final["delta_bytes"] = max(0, _orig_b - _packed_b)
-                stats[unit] = st_final
-                continue
         else:
             rec, st_final, orig_final = entries_u[0]
             if st_final is None:

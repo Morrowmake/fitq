@@ -246,42 +246,8 @@ def test_hx_table_row_cache_bounded_lru_and_ondemand_only(tmp_path: Path):
         assert torch.equal(got_p, ref_p)
 
 
-@pytest.mark.parametrize("stored_dtype", [torch.float8_e4m3fn, torch.bfloat16])
-def test_eval_exact_host_table_uses_checkpoint_bytes(tmp_path: Path, stored_dtype):
-    """An exact record can have a different precision or different values from the teacher."""
-    arch = _TinyHostTableArch(dtype=torch.float32)
-    ids = torch.randint(0, 48, (4, 16), generator=torch.Generator().manual_seed(99))
-    score = torch.ones((4, 15), dtype=torch.bool)
-    info = dict(source="synthetic", rows=4, seq_len=16, scored_tokens=60, total_valid_tokens=60,
-                score_tokens_mode="all", unpacked_single_doc=True, row_lengths=[16]*4)
-    stored = [tbl.to(stored_dtype) for tbl in arch.shard_tables]
-    records = arch.base_exact_records()+[ExactTensor(name,tbl,role="table")
-                                        for name,tbl in zip(arch.shard_names,stored)]
-    file = _write_tiny_fitq(tmp_path/"different_exact",records)
-    with HxFile(file,device="cpu") as hx, torch.no_grad():
-        def evaluate(permute):
-            return _run_eval_pass(
-                arch, hx, hx.linear_names(), takes_app=False, schedule=[(0, 0), (1, 0)],
-                ids=ids, score_mask=score, text_info=info, batch_size=2, logit_chunk=16,
-                activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
-                quiet=True, table_row_permute=permute,
-            )
-        normal, fault = evaluate(False), evaluate(True)
-        kl = float(normal["scored"]["kl"].mean())
-        shifted = float(fault["scored"]["kl"].mean())
-        assert np.isfinite([kl, shifted]).all() and kl > 0
-        assert shifted > max(.05, kl*10)
-        assert normal["skipped_tables"] == [] and normal["tensors_applied"] == len(stored)
-        for name, table in zip(arch.shard_names, stored):
-            ix = [len(table)-1, 0, 1, 0]
-            assert torch.equal(hx.table_rows(name, ix), table.float()[ix])
-            assert hx.table_rows(name, []).shape == (0, table.shape[1])
-            with pytest.raises(IndexError):
-                hx.table_rows(name, [len(table)])
-
-
 def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
-    """Exact matches have KL=0. On-demand decoding and permutation controls cover both table kinds."""
+    """Exact tables take zero-overhead path (KL=0); int8row enters logits bit-identically; permute_rows spikes KL (RED)."""
     arch = _TinyHostTableArch(dtype=torch.float32)
     g = torch.Generator().manual_seed(99)
     ids = torch.randint(0, 48, (4, 16), generator=g, dtype=torch.long)
@@ -297,7 +263,7 @@ def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
         "row_lengths": [16] * 4,
     }
 
-    # 1. Exact matching rows must still be read from the file, and must give zero KL.
+    # 1. Exact table checkpoint: zero-overhead fast path (KL == 0, skipped_tables == [], table_rows never called)
     recs_exact = arch.base_exact_records() + [
         ExactTensor(tn, tbl, role="table") for tn, tbl in zip(arch.shard_names, arch.shard_tables)
     ]
@@ -312,7 +278,7 @@ def test_eval_host_table_exact_vs_int8row_vs_planted_fault_red(tmp_path: Path):
             activation="a16", dev=torch.device("cpu"), dt=torch.float32, dtype="fp32",
             quiet=True,
         )
-    assert set(called) == set(arch.shard_names)
+    assert called == []
     assert r_ex["skipped_tables"] == []
     assert float(r_ex["scored"]["kl"].max()) == 0.0
 

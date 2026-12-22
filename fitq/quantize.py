@@ -96,9 +96,7 @@ DEFAULT_CALIB_TEXT = text_ingest.FALLBACK_HF_CALIB
 DEFAULT_DENSE_CALIB_ROWS = 128
 DEFAULT_DENSE_MAX_CALIB_ROWS = 256
 DEFAULT_MOE_BASE_CALIB_ROWS = 128
-DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS = 512
-DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS = 256
-DEFAULT_FITQ2_BASE_CALIB_ROWS = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS
+DEFAULT_FITQ2_BASE_CALIB_ROWS = 256
 MAX_AUTO_MOE_COVERAGE_ROWS = 2048
 
 
@@ -144,14 +142,8 @@ def _auto_moe_coverage_rows(model_dir: Path, seq_len: int, base_rows: int) -> in
 
 PIPELINE_STATE_FORMAT = "fitq-pipeline-state/1"
 
-_VISION_TO_DRIVER = {
-    "omit": "omit", "int8": "plain8", "plain8": "plain8", "int8row": "int8row",
-    "exact": "exact", "fq4": "fq4", "fq5": "fq5", "fq6": "fq6",
-}
-_DRAFTER_TO_DRIVER = {
-    "omit": "omit", "exact": "exact", "asshipped": "exact",
-    "int8": "plain8", "plain8": "plain8", "keep": "fq6", "packed4": "fq4",
-}
+_VISION_TO_DRIVER = {"omit": "omit", "int8": "int8row", "exact": "exact"}
+_MTP_TO_DRIVER = {"omit": "omit", "keep": "packed4"}
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -173,9 +165,7 @@ def parse_gpus(spec: str | None) -> list[str]:
     return _orch_parse_gpus(spec, error_cls=QuantizeError)
 
 
-# --hout-internal is generated with --low-disk to prune committed work files.
-# The actual --hout input and --hout-sums arithmetic remain part of the signature.
-_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup", "--hout-internal"})
+_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk", "--keep-work", "--defer-work-cleanup"})
 
 
 def _strip_argv_flags(
@@ -577,41 +567,24 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         raise QuantizeError(f"--starts must be 1, 2, or 4, got {starts!r}")
 
     valid_tbl = automap.valid_table_modes(fitq_fmt)
-    if opts["table"] is not None and opts["table"] not in valid_tbl:
+    if opts["table"] not in valid_tbl:
         raise QuantizeError(
-            f"--table {opts['table']!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6"
+            f"--table {opts['table']!r} is not supported in FITQ 2.0; expected one of {valid_tbl}"
         )
     valid_emb = automap.valid_embedding_modes(fitq_fmt)
     if opts["embedding"] not in valid_emb:
         raise QuantizeError(
-            f"--embedding {opts['embedding']!r} is not supported in FITQ 2.0; expected exact | int8 | fq2..fq6"
+            f"--embedding {opts['embedding']!r} is not supported in FITQ 2.0; expected one of {valid_emb}"
         )
     raw_head = getattr(a, "head", None)
-    if raw_head is not None:
-        h_norm = "plain8" if str(raw_head).strip().lower() == "int8" else str(raw_head).strip()
-        head_override = _validate_end_opt("head", h_norm, fitq_fmt, ("plain8", "int8row", "exact"))
-    else:
-        head_override = None
+    head_override = _validate_end_opt("head", raw_head, fitq_fmt, ("plain8", "int8row", "exact")) if raw_head is not None else None
     raw_mtp_code = getattr(a, "mtp_code", None)
     if raw_mtp_code is not None:
-        if opts["drafter"] == "omit":
-            raise QuantizeError("--mtp-code cannot be combined with --drafter omit")
-        mc_norm = str(raw_mtp_code).strip().lower()
-        if mc_norm in ("asshipped", "exact"):
-            opts["drafter"] = opts["mtp"] = "exact"
-            mtp_code_val = None
-        elif mc_norm in ("int8", "plain8"):
-            opts["drafter"] = opts["mtp"] = "int8"
-            mtp_code_val = None
-        else:
-            mtp_code_val = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("exact", "asshipped", "plain8"))
+        if opts["mtp"] != "keep":
+            raise QuantizeError("--mtp-code requires --mtp keep")
+        mtp_code_val: str | None = _validate_end_opt("mtp-code", raw_mtp_code, fitq_fmt, ("asshipped",))
     else:
         mtp_code_val = None
-    driver_drafter_val = (
-        mtp_code_val
-        if mtp_code_val is not None
-        else _DRAFTER_TO_DRIVER.get(opts["drafter"], opts["drafter"])
-    )
     raw_seed = getattr(a, "seed", 0)
     if isinstance(raw_seed, bool):
         raise QuantizeError(f"--seed must be an integer, got {raw_seed!r}")
@@ -672,8 +645,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if used_default_text:
         if used_bundled_default:
             print(
-                "[fitq quantize] no --calib supplied; using bundled 7-domain default calibration corpus "
-                "(agentic/code/chat/multilingual/raw_anchor/stem/structured; pass --calib for custom data)",
+                "[fitq quantize] no --calib supplied; using bundled 6-domain default calibration corpus "
+                "(agentic/code/chat/prose/stem/structured; pass --calib for custom data)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -700,10 +673,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         info = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=fitq_fmt)
     except automap.AutoMapError as e:
         raise QuantizeError(str(e)) from None
-
-    if info.get("has_table") and opts.get("table") is None:
-        from fitq.budget.inspect_model import format_missing_table_error
-        raise QuantizeError(format_missing_table_error(info))
 
     total_params = info["total_params"]
     is_moe = bool(info["is_moe"] or st.moe)
@@ -839,7 +808,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
     elif not fast_conversion:
-        eff_calib_rows = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS if is_moe else DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS
+        eff_calib_rows = DEFAULT_FITQ2_BASE_CALIB_ROWS
     elif is_moe:
         eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
     else:
@@ -1068,9 +1037,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         "--format", fitq_fmt, "--out", str(conv_out), "--work", str(conv_work),
         "--device", stage_device, "--threads", str(a.threads), "--calib-bs", str(eff_calib_bs),
         "--rounding", rounding_mode, "--protect", "auto", "--head", head_width,
-        "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", driver_drafter_val,
+        "--vision", _VISION_TO_DRIVER[opts["vision"]], "--mtp", _MTP_TO_DRIVER[opts["mtp"]],
         "--keep-work" if a.keep_work else "--defer-work-cleanup",
     ]
+    if mtp_code_val is not None:
+        conv_argv += ["--mtp-code", mtp_code_val]
     if seed_explicit:
         conv_argv += ["--seed", str(seed_val)]
     conv_argv += ["--starts", str(starts)]
@@ -1112,10 +1083,6 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 conv_argv += ["--moe-cover-cap", f"{1.0 + float(eff_extra_cov) / float(eff_base_rows):.12g}"]
             if (d_in_cov := int(info.get("hidden_size") or 0)) > 0:
                 conv_argv += ["--moe-cover-n", str(max(256, 2 * d_in_cov))]
-    if a.write_procs is not None:
-        conv_argv += ["--write-procs", str(a.write_procs)]
-    if a.write_threads is not None:
-        conv_argv += ["--write-threads", str(a.write_threads)]
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:
@@ -1128,22 +1095,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 h_sums = (h_doc.get("arith") or {}).get("sums") if isinstance(h_doc, dict) else None
                 if h_sums in ("split", "bf16"):
                     conv_argv += ["--hout-sums", str(h_sums)]
-            except (OSError, json.JSONDecodeError) as e:
-                print(
-                    f"[fitq quantize] WARNING: external --hout manifest {man_h} is unreadable ({type(e).__name__}); "
-                    "the convert stage will assume the ieee sums contract. If the H_out run records split/bf16 "
-                    "sums (the MoE default), regenerate the plan after H_out completes.",
-                    file=sys.stderr,
-                    flush=True,
-                )
-        else:
-            print(
-                f"[fitq quantize] WARNING: external --hout {hout_dir} has no manifest.json yet; the convert stage "
-                "will assume the ieee sums contract. If the H_out run records split/bf16 sums (the MoE default), "
-                "regenerate the plan after H_out completes.",
-                file=sys.stderr,
-                flush=True,
-            )
+            except (OSError, json.JSONDecodeError):
+                pass
     if effective_width_map:
         conv_argv += ["--width-map", str(effective_width_map)]
     has_split_groups = bool(auto_map_summary is not None and auto_map_summary.get("per_expert"))
@@ -1344,7 +1297,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_core.add_argument("--eval", action="store_true",
                         help="Auto-run held-out accuracy evaluation after conversion -> <out>/eval_report.json")
     g_core.add_argument("--calib", dest="text", action="append", default=None, metavar="FILE",
-                        help="Custom general calibration data replacing the built-in 7-domain pack (repeatable)")
+                        help="Custom general calibration data replacing the built-in 6-domain pack (repeatable)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitFlagAction,
                         help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
@@ -1359,9 +1312,10 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
                        help=H("Output sharding in GiB: auto (default: 4 GiB shards when > 8 GiB), 0 (single file), or GIB > 0"))
     g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
                        help=H("Cyclic multi-start count (default: 1; 2 or 4 opt-in)"))
-    g_adv.add_argument("--head", default=None, metavar="int8|fq6|exact",
-                       help=H("Output layer (lm_head) storage: int8, fq6, exact, or CODE[:EFFORT] (default: auto)"))
-    p.add_argument("--mtp-code", default=None, help=argparse.SUPPRESS)
+    g_adv.add_argument("--head", default=None, metavar="plain8|fq6|exact",
+                       help=H("Output layer (lm_head) storage: plain8, fq6, exact, int8row, or CODE[:EFFORT] (default: auto)"))
+    g_adv.add_argument("--mtp-code", default=None, metavar="CODE[:EFFORT]",
+                       help=H("MTP drafting block code when --mtp keep (e.g. fq4, fq5, asshipped; default: 4-bit code)"))
     g_adv.add_argument("--seed", type=int, default=0, action=_ExplicitFlagAction, metavar="N",
                        help=H("Random seed for sensitivity probes and rotation signs (default: 0)"))
     g_adv.add_argument("--width-map", default=None, help=H("Explicit mixed-width map JSON (from 'fitq plan --write-map')"))
@@ -1395,8 +1349,6 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help=argparse.SUPPRESS)
     p.add_argument("--offload-expert-chunk", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--expert-source", default="auto", choices=("auto", "mmap", "copy"), help=argparse.SUPPRESS)
-    p.add_argument("--write-procs", type=int, default=None, help=argparse.SUPPRESS)
-    p.add_argument("--write-threads", type=int, default=None, help=argparse.SUPPRESS)
     return p
 
 
@@ -1721,7 +1673,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_info=probe_info,
         fitq_fmt=str(plan.get("fitq_format") or DEFAULT_FORMAT),
     )
-    calib_parts = [", ".join(a.text) if a.text else "Built-in 7-domain pack (offline)"]
+    calib_parts = [", ".join(a.text) if a.text else "Built-in 6-domain pack (offline)"]
     if getattr(a, "personalize", None):
         calib_parts.append(f"personalized: {a.personalize}")
     calib_desc = " + ".join(calib_parts)

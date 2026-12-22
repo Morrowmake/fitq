@@ -1547,18 +1547,6 @@ def test_stratified_sampling_balanced_vs_recent_vs_all_and_early_stop(tmp_path: 
     assert res_all_cap.stats.files_scanned < 20
 
 
-def test_encoded_project_paths_keep_adjacent_separators():
-    # A slash followed by a dot and repeated underscores each encode as two dashes.
-    filt = fq_sessions._ProjectFilter(["/workspace/.local/my__app"])
-    for slug in ("-workspace--local-my--app", "-workspace--local-my--app-src", "-workspace-local-my-app"):
-        assert filt.matches(cwd=None, project=None, path=None, encoded_slug=slug)
-    for slug in ("-different--local-my--app", "-workspace--local-my--application"):
-        assert not filt.matches(cwd=None, project=None, path=None, encoded_slug=slug)
-    # A literal repeated dash in the source slug must not become a looser project filter.
-    ordinary = fq_sessions._ProjectFilter(["/workspace/my-app"])
-    assert not ordinary.matches(cwd=None, project=None, path=None, encoded_slug="-workspace-my--app")
-
-
 def test_multi_project_filtering_substrings_paths_and_fast_reject(tmp_path: Path, monkeypatch, capsys):
     home = tmp_path / "home"
     real_repo = tmp_path / "live-local-repo"

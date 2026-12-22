@@ -545,14 +545,7 @@ class _ProjectFilter:
                         norm = _norm_posix_lower(str(cand_p))
                         if norm not in p_variants:
                             p_variants.append(norm)
-                    # Some session directories replace each separator separately
-                    # ("/.local" becomes "--local"). Keep the older compact spelling
-                    # too, without collapsing literal dashes in discovered slugs.
-                    s_variants = tuple(dict.fromkeys(
-                        slug for v in p_variants
-                        for slug in (_slugify_path_text(v), re.sub(r"[/\\._\s]", "-", v).strip("-"))
-                        if slug
-                    ))
+                    s_variants = tuple(dict.fromkeys(_slugify_path_text(v) for v in p_variants if _slugify_path_text(v)))
                     self.rules.append(
                         _ProjectRule(
                             raw=s,

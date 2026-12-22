@@ -161,12 +161,12 @@ def test_role_widths_lm_head_pin_or_refuse_when_head_not_in_dp(tmp_path):
     """When head_in_dp is False (--bpw or fast alloc), single-width lm_head pin applies cleanly and multi-width refuses."""
     mdir = _make_fake_moe_model(tmp_path, n_layers=2, n_experts=8)
 
-    # Single-width pin lm_head=8 or fq5 under --bpw MUST actually override default head_width='fq6'
+    # Single-width pin lm_head=fq6 under --bpw MUST actually pin head_width='fq6' (not silently stay plain8!)
     res_base = automap.generate(mdir, bpw=4.0)
-    res_pin = automap.generate(mdir, bpw=4.0, role_widths={"lm_head": ("fq5",)})
-    assert res_base["summary"]["head_width"] == "fq6"
-    assert res_pin["summary"]["head_width"] == "fq5"
-    assert res_pin["summary"]["role_widths"]["lm_head"] == {"fq5": 1}
+    res_pin = automap.generate(mdir, bpw=4.0, role_widths={"lm_head": ("fq6",)})
+    assert res_base["summary"]["head_width"] == "plain8"
+    assert res_pin["summary"]["head_width"] == "fq6"
+    assert res_pin["summary"]["role_widths"]["lm_head"] == {"fq6": 1}
     assert res_pin["summary"]["disk_gb"] <= res_base["summary"]["disk_gb"]
 
     # Multi-width lm_head=fq6,8 when head_in_dp is False MUST refuse loudly instead of silently ignoring!

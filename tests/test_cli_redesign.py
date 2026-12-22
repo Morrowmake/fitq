@@ -201,7 +201,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
         "--quality", "--allow-lowbit", "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",
     ):
         assert not re.search(rf"{re.escape(removed)}\b", r_all.stdout), f"Removed/hidden flag {removed} appeared in --help-all"
-    for adv_f in ("--shard-gb", "--starts", "--head", "--seed", "--max-expert-codes", "--table", "--vision", "--drafter", "--mtp", "--low-disk", "--max-ram", "--dry-run", "--trust-remote-code"):
+    for adv_f in ("--shard-gb", "--starts", "--head", "--mtp-code", "--seed", "--max-expert-codes", "--table", "--vision", "--mtp", "--low-disk", "--max-ram", "--dry-run", "--trust-remote-code"):
         assert adv_f in r_all.stdout, f"Advanced flag {adv_f} missing from --help-all"
 
     # Spot-check newly cleaned Everyday Options on eval and collect
@@ -277,7 +277,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
 
     # Bug 1 & Bug 5 fix: --size 14G + --shard-gb auto triggers 4 GiB shards on > 8 GiB Qwen4-like MoE, and 2.5 bpw needs NO --allow-lowbit on 2.0!
     p_big = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--size", "14G", "--table", "int8", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--size", "14G", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_big["shard_gb"] == pytest.approx(4.0)
     conv_big = next(s for s in p_big["stages"] if s["name"] == "convert")["argv"]
@@ -287,7 +287,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
 
     # --shard-gb 0 forces single-file even on > 8 GiB model
     p_big_single = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--size", "14G", "--table", "int8", "--shard-gb", "0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--size", "14G", "--shard-gb", "0", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_big_single["shard_gb"] == 0.0
     assert "--shard-gb" not in next(s for s in p_big_single["stages"] if s["name"] == "convert")["argv"]
@@ -295,7 +295,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     # Lowbit < 1.5 bpw warns on FITQ 2.0 without refusing; removed --format flag is rejected!
     capsys.readouterr()
     p_low20 = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--bpw", "1.25", "--table", "int8", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_big), str(out), "--bpw", "1.25", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_low20["fitq_format"] == "2.0-dev"
     assert "very low bitrate" in capsys.readouterr().err
@@ -312,7 +312,7 @@ def test_max_expert_codes_wiring_and_mps_preflight(tmp_path: Path, monkeypatch):
 
     # --max-expert-codes wired cleanly into plan, quantize, plan_map, and automap.generate (MoE)
     p_mc = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir_moe), str(out), "--bpw", "4.0", "--table", "int8", "--sensitivity-method", "fisher", "--max-expert-codes", "2", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir_moe), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--max-expert-codes", "2", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     assert p_mc["max_expert_codes_per_layer"] == 2
     pm_cfg = next(s for s in p_mc["stages"] if s["name"] == "plan_map")["config"]
@@ -356,7 +356,7 @@ def test_fitq_plan_positional_fitq2_bitrate_menu_and_preflight_card(tmp_path: Pa
     # Preflight Card & confirmation prompt helper
     cdir = _make_prebuilt_calib(tmp_path / "c")
     p_big = fq_quantize.build_plan(
-        fq_quantize.parser().parse_args([str(mdir), str(tmp_path / "out"), "--size", "14G", "--table", "int8", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
+        fq_quantize.parser().parse_args([str(mdir), str(tmp_path / "out"), "--size", "14G", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
     fake_probe = {
         "backend": "cuda", "gpu_count": 1, "fp64_tier": "1/64", "cpu_count": 16,
@@ -398,7 +398,7 @@ def test_eval_eval_compare_self_calib_and_drafter_polish(tmp_path: Path):
 
     dp = fq_drafter.parser()
     da_pos = dp.parse_args(["src_d", "tgt_d", "out_d"])
-    assert (da_pos.model, da_pos.target, da_pos.out, da_pos.linear) == ("src_d", "tgt_d", "out_d", "int8")
+    assert (da_pos.model, da_pos.target, da_pos.out, da_pos.linear) == ("src_d", "tgt_d", "out_d", "plain8")
     da_old = dp.parse_args(["--model", "src_d", "--target", "tgt_d", "--out", "out_d", "--linear", "fq4"])
     assert (da_old.model, da_old.target, da_old.out, da_old.linear) == ("src_d", "tgt_d", "out_d", "fq4")
 
@@ -508,7 +508,8 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     c_argv = st_map["convert"]["argv"]
     assert s_argv[s_argv.index("--seed") + 1] == "42"
     assert c_argv[c_argv.index("--head") + 1] == "fq6"
-    assert c_argv[c_argv.index("--mtp") + 1] == "fq5"
+    assert c_argv[c_argv.index("--mtp") + 1] == "packed4"
+    assert c_argv[c_argv.index("--mtp-code") + 1] == "fq5"
     assert c_argv[c_argv.index("--seed") + 1] == "42"
     assert st_map["convert"]["head_explicit"] is True
 
@@ -527,7 +528,7 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     assert p_ex["head"] == "exact"
     assert fq_quantize.plan_signature(p_ex) != fq_quantize.plan_signature(p)
 
-    with pytest.raises(fq_quantize.QuantizeError, match="--mtp-code cannot be combined"):
+    with pytest.raises(fq_quantize.QuantizeError, match="--mtp-code requires --mtp keep"):
         fq_quantize.build_plan(fq_quantize.parser().parse_args([
             str(mdir), str(out), "--bpw", "4.0", "--calib", str(cdir),
             "--mtp", "omit", "--mtp-code", "fq4", "--device", "cpu", "--dry-run",
@@ -548,7 +549,7 @@ def test_convert_power_user_head_mtp_code_seed_and_dead_flags_removed(tmp_path: 
     for name, opts in (("plan", plan_opts), ("quantize", quant_opts)):
         for dead in (
             "--sensitivity-mode", "--vram", "--cards", "--parallel", "--context", "--users",
-            "--kv-dtype", "--reserve", "--include-vision-vram",
+            "--kv-dtype", "--reserve", "--drafter", "--include-vision-vram",
             "--format", "--quality", "--alloc", "--allow-lowbit", "--probe-pair",
             "--dense-chaos-debias", "--personal-layer-weight",
             "--prefer-speed", "--max-codes", "--no-per-expert", "--pack-mode", "--depth-rebalance-beta",

@@ -1418,7 +1418,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--reduce-dtype", choices=VALID_REDUCE_DTYPES, default="fp32")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto")
-    p.add_argument("--domain-weighting", choices=("auto", "off"), default="off")
+    p.add_argument("--domain-weighting", choices=("auto", "off"), default="auto")
     p.add_argument("--keep-work", action="store_true")
     p.add_argument("--shm-stage", action="store_true")
     p.add_argument("--poll-sec", type=float, default=0.02)

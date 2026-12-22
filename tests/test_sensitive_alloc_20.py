@@ -145,7 +145,7 @@ def test_floorless_sensitivity_vs_fast_vs_frozen_10():
     for u in (u_mlp_l0, u_mlp_last):
         al_fast_end = automap._allowed_for_unit_20(u, is_moe=False, cap_level=0, n_layers=8, alloc="fast")
         assert al_fast_end[0] == "fq0p5"
-    assert automap._allowed_for_unit_20(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="fast") == ("fq6",)
+    assert automap._allowed_for_unit_20(u_head, is_moe=True, cap_level=0, n_layers=8, alloc="fast") == ("8",)
 
 
 def test_lm_head_multipoint_solver_selection(tmp_path: Path):
@@ -173,9 +173,9 @@ def test_lm_head_multipoint_solver_selection(tmp_path: Path):
     )
 
     # Under --bpw with sensitivity on 2.0-dev, lm_head prices consistently with --target-gb while trunk bpw stays exact;
-    # alloc='fast' keeps lm_head at fq6 (16-aligned default).
+    # alloc='fast' keeps lm_head at plain8.
     g_fast = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="fast")
-    assert g_fast["summary"]["head_width"] == "fq6"
+    assert g_fast["summary"]["head_width"] == "plain8"
     g_bpw = automap.generate(mdir, bpw=2.0, fmt="2.0-dev", alloc="sensitivity", sensitivity_dir=sdir)
     assert g_bpw["summary"]["head_width"] in ("fq4", "fq4p5", "fq5", "fq5p5", "fq6")
     assert abs(g_bpw["summary"]["predicted_bpw"] - 2.0) < 0.08

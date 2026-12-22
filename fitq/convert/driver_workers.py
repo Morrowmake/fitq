@@ -40,7 +40,6 @@ from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 from fitq.convert.runtime.streamio import stream_reader, stream_writer
 from fitq.convert.runtime.workers import (
     WORKER_EXIT_PHASES,
-    RunPhase,
     TaskStatus,
     claim_file,
     claim_owner,
@@ -1557,9 +1556,7 @@ class WorkerCoordinator:
         return did
 
     def run_worker_loop(self, state_p: Path) -> None:
-        from fitq.convert.assembly import encode_tables
         from fitq.convert.ends import work_head_chunks
-        from fitq.format.codes import CodeChoice
 
         idle0, beat_t, idle_sleep = None, time.time(), 0.02
         try:
@@ -1613,19 +1610,6 @@ class WorkerCoordinator:
                     idle_sleep = min(0.5, idle_sleep * 2.0)
                     continue
                 cur_phase = cur_state.get("phase")
-                if (cur_phase == RunPhase.TABLES.value and self.ends_too
-                        and isinstance(getattr(self.a, "table_choice", None), CodeChoice)
-                        and not pend and not dshards_left):
-                    tables = [k for k in sorted(self.arch.ck.map) if self.st.classify(k)[0] == "table"]
-                    if len(tables) > 1:
-                        self.clear_layer()
-                        self.flush_parts()
-                        encode_tables(
-                            self.arch, self.st, tables, self.a, self.dev, self.clock,
-                            lambda name: self.shared_store_cls(name, lead=False),
-                            self.log, worker_state=state_p,
-                        )
-                        return
                 if cur_phase is not None:
                     can_exit = (cur_phase in WORKER_EXIT_PHASES) and not pend and not dshards_left
                 else:
