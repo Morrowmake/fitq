@@ -618,12 +618,16 @@ def _write_at_offset(fd: int, data: memoryview, offset: int) -> None:
         mv = data
         while len(mv):
             n = os.pwrite(fd, mv, off)
+            if n <= 0:
+                raise OSError("short table write")
             mv, off = mv[n:], off + n
     else:
         os.lseek(fd, offset, os.SEEK_SET)
         mv = data
         while len(mv):
             n = os.write(fd, mv)
+            if n <= 0:
+                raise OSError("short table write")
             mv = mv[n:]
 
 
@@ -641,6 +645,7 @@ def encode_table_stripe_to_files(
     device="cuda",
     chunk_rows: int | None = None,
     stripe_hashes=None,
+    offsets=(0, 0),
 ) -> tuple[int, int]:
     """Encode row stripe ``[r0, r1)`` of a 2-D table directly into pre-allocated ``scale_path`` and ``data_path``.
 
@@ -695,11 +700,13 @@ def encode_table_stripe_to_files(
                     sub, _ = int8_rows(name, chunk.to(device), role=role, need_recon=False)
                     data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
                 scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
+                if scale_u8.nbytes != n_r * 2 or data_u8.nbytes != n_r * row_b:
+                    raise ValueError(f"{name}: encoded row chunk has the wrong byte count")
                 if stripe_hashes is not None:
                     stripe_hashes[0].update(scale_u8)
                     stripe_hashes[1].update(data_u8)
-                _write_at_offset(s_fd, memoryview(scale_u8), c0 * 2)
-                _write_at_offset(d_fd, memoryview(data_u8), c0 * row_b)
+                _write_at_offset(s_fd, memoryview(scale_u8), offsets[0] + c0 * 2)
+                _write_at_offset(d_fd, memoryview(data_u8), offsets[1] + c0 * row_b)
                 del chunk, sub, scale_u8, data_u8
         if stripe_hashes is not None:
             os.fsync(s_fd)

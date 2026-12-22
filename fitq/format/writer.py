@@ -1181,7 +1181,11 @@ class DirectWriter:
                 self._phase = _DirectPhase.ABORTED
                 raise HxFormatError(f"{stmp}: {stmp.stat().st_size} bytes, expected {sm['bytes']}")
         self._shard_fs = []
-        if len(self.shard_tmps) > 1:
+        if self._journal is not None:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
+                shard_shas = list(pool.map(lambda i: self._journal.hash_shard(self, i), range(len(self.shard_tmps))))
+        elif len(self.shard_tmps) > 1:
             from concurrent.futures import ThreadPoolExecutor
             nw = min(8, os.cpu_count() or 1, len(self.shard_tmps))
             with ThreadPoolExecutor(max_workers=nw) as ex:

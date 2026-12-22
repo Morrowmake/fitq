@@ -869,12 +869,31 @@ def encode_tables(
         tstore = chunk_store_cls("TABLE")
         multi_gpu = bool(worker_state is not None or getattr(a, "expert_workers", False))
         c = a.table_choice
+        from fitq.convert.runtime import direct_tables, low_disk
+        direct = [k for k in tables if direct_tables.eligible(a, arch, k, tstore.dir, table_key(k, unique_leaf))]
+        tables_all = tables
+        tables = [k for k in tables if k not in direct]
         large_tables = [k for k in tables if is_striped_table(arch, k, c)]
         small_tables = [k for k in tables if k not in set(large_tables)]
-        shared_small = (len(small_tables) > 1 and (isinstance(c, CodeChoice) or c == "int8row") and multi_gpu)
+        shared_small = ((len(small_tables) > 1 or bool(direct)) and (isinstance(c, CodeChoice) or c == "int8row") and multi_gpu)
         encoded = 0
         stripes_done_here = 0
         with clock.phase("rounding"):
+            if direct:
+                log("--low-disk: interrupted direct tables may need re-encoding")
+            for k in _table_jobs(direct, tstore.dir, shared=multi_gpu and bool(direct), worker_state=worker_state,
+                                 lock_name=".direct-table-locks"):
+                path = low_disk.safe(tstore.dir / f"{table_key(k, unique_leaf)}.pt")
+                if path.exists():
+                    continue
+                tstore.before()
+                shape = tuple(map(int, arch.ck.shape(k)))
+                row_b = table_packed_row_bytes(shape[1], c)[1]
+                ranges = (_table_stripe_ranges(shape[0], row_b) if is_striped_table(arch, k, c)
+                          else [(0, shape[0])])
+                direct_tables.encode(path, Path(a.out), k, shape, c, _make_table_row_reader(arch, k, dev),
+                                     ranges, file_names, dev)
+                encoded += 1
             # 1. Giant 2-D tables (>= 512 MiB packed): disk-backed row-sharded stripes across ALL GPUs (< 0.5 GiB RAM)
             if large_tables:
                 from fitq.convert.runtime import stripes
@@ -982,7 +1001,7 @@ def encode_tables(
                 del trec
                 encoded += 1
         stripe_note = f", {stripes_done_here} row stripes encoded here" if stripes_done_here else ""
-        log(f"n-gram table: {len(tables)} shards as {a.table}, {encoded} encoded here{stripe_note}")
+        log(f"n-gram table: {len(tables_all)} shards as {a.table}, {encoded} encoded here{stripe_note}")
     return unique_leaf
 
 

@@ -161,17 +161,34 @@ class Journal:
         self.work, self.folder, self.sig = safe(work), safe(folder), sig
         self.path = work / "ranges.json"
         self.chunks = {}
+        self.tables = {}
+        self.shard_parts = {}
+        self.adopted = {}
         self.sources = {}
         self.state = _read(self.path) if safe(self.path).exists() else {}
         self.ready = self.state.get("ready")
 
     def plan(self, w, path):
+        from fitq.convert.runtime.direct_tables import DirectTable
         safe(path)
+        check(path.parent in (self.work / "layers", self.work / "layers" / "TABLE.parts"),
+              "source outside work directory")
         obj = torch.load(path, map_location="cpu", weights_only=False, mmap=True)
         records = obj["records"] if isinstance(obj, dict) else [obj]
         attrs, planned = [], []
         for r in records:
-            if isinstance(r, ChunkRecord):
+            if isinstance(r, DirectTable):
+                check(path.parent == self.work / "layers" / "TABLE.parts" and r.sig == self.sig
+                      and r.entry["role"] == "table" and re.fullmatch("[0-9a-f]{64}", r.sha)
+                      and part_sizes(r.entry, version=FORMAT_VERSION_20) == r.sizes
+                      and 0 < w.shard_bytes < sum(r.sizes.values()), "bad direct table descriptor")
+                intent = _read(path.with_suffix(".direct"))
+                check(intent["sig"] == self.sig and intent["token"] == r.token and intent["name"] == r.name
+                      and intent["folder"] == str(self.folder.absolute()), "table ownership mismatch")
+                self.tables[r.name] = r
+                planned.append(w.plan_planned(r.name, r.entry, r.sizes, r.sha))
+                attrs.append(r.name)
+            elif isinstance(r, ChunkRecord):
                 check(obj["low_disk_sig"] == self.sig and r.entry.get("role") == "experts"
                       and r.entry.get("kind") == "packed" and re.fullmatch("[0-9a-f]{64}", r.sha)
                       and part_sizes(r.entry, version=FORMAT_VERSION_20) == r.sizes, "bad chunk descriptor")
@@ -180,14 +197,27 @@ class Journal:
                 planned.append(w.plan_planned(r.name, r.entry, r.sizes, r.sha))
                 attrs.append(r.name)
             else:
+                if isinstance(r, fmt.PrepackedRecord):
+                    for part, ref in r.parts.items():
+                        if isinstance(ref, fmt.DiskPartRef):
+                            check(path.parent == self.work / "layers" / "TABLE.parts"
+                                  and part in ("scale", "streams", "u8")
+                                  and safe(ref.path).absolute() == path.with_suffix(f".{part}.bin").absolute()
+                                  and ref.offset == 0 and Path(ref.path).stat().st_size == ref.nbytes,
+                                  "invalid table backing")
                 planned.append(w.plan(r))
                 attrs.append(r.record_name if isinstance(r, fmt.PrepackedRecord) else getattr(r, "name", None))
         self.sources[path] = planned
         return attrs
 
     def put_inline(self, w, path):
+        from fitq.convert.runtime.direct_tables import DirectTable
         names = []
         for r in fmt.load_source(path):
+            if isinstance(r, DirectTable):
+                check(self.tables[r.name] == r, "direct table changed")
+                names.append(w.put_done(r.name))
+                continue
             names.append(r.name if isinstance(r, ChunkRecord) else w.put(r))
         check(names == self.sources[path], "changed layer or table")
 
@@ -199,6 +229,7 @@ class Journal:
         layout = dict(sig=self.sig, folder=str(self.folder.absolute()), meta=w._v2_meta,
                       sources=[(key(p), names) for p, names in self.sources.items()],
                       chunks=[(key(p), names) for p, names in self.chunks.items()],
+                      tables={k: vars(v) for k, v in self.tables.items()},
                       entries=w.entries, offsets=w.offs, sizes=w.sizes, hashes=w.hashes,
                       shards=w.shards_meta, mapping=w.shard_map, index=_sha(plan["index_bytes"]),
                       headers=[_sha(s["header_prefix"]) for s in plan["shard_layouts"]])
@@ -217,6 +248,14 @@ class Journal:
         for source in list(self.chunks)[self.state["count"]:]:
             check(safe(source).is_file(), f"missing uncommitted source {source.name}")
         self.token = self.state["token"]
+        for name, i in w.shard_map.items():
+            self.shard_parts.setdefault(i, {})[name] = [
+                (w.offs[name][p], w.sizes[name][p]) for p in sorted(w.sizes[name])]
+        for name, rec in self.tables.items():
+            i = w.shard_map[name]
+            check(w.offs[name] == rec.offsets and len(self.shard_parts[i]) == 1,
+                  "direct table no longer occupies its planned singleton")
+            self.adopted[w.shards_meta[i]["file"]] = rec.path(self.folder)
         w.shard_tmps = [self.temp(sm["file"]) for sm in w.shards_meta]
         w.tmp = self.temp(MANIFEST_NAME)
         if self.ready:
@@ -226,7 +265,7 @@ class Journal:
         fmt.check_no_checkpoint_overwrite(self.folder)
         for p, lay in zip(w.shard_tmps, plan["shard_layouts"], strict=True):
             check(not p.exists() or (p.is_file() and p.stat().st_nlink == 1), "unsafe temporary")
-            if self.state["count"] == 0:
+            if self.state["count"] == 0 and p not in self.adopted.values():
                 with p.open("wb") as f:
                     f.write(lay["header_prefix"])
                     f.truncate(lay["total_bytes"])
@@ -239,7 +278,7 @@ class Journal:
 
     def temp(self, name):
         check(Path(name).name == name, "invalid shard filename")
-        return safe(self.folder / f".{self.token}.{name}.partial")
+        return safe(self.adopted.get(name, self.folder / f".{self.token}.{name}.partial"))
 
     @staticmethod
     def check_layout(f, lay):
@@ -292,10 +331,22 @@ class Journal:
                 source.unlink()
                 sync(source.parent)
 
+    def hash_shard(self, w, i):
+        """Validate the complete layout and every tensor in the final shard scan."""
+        import mmap
+        from fitq.format.hash_scan import hash_ranges
+        with safe(w.shard_tmps[i]).open("rb") as f:
+            self.check_layout(f, w._v2_plan["shard_layouts"][i])
+            with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
+                whole, tensors = hash_ranges(buf, self.shard_parts[i])
+        check(tensors and all(w.hashes[k] == d for k, d in tensors.items()), "shard tensor mismatch")
+        return whole
+
     def publish(self, w):
         """Persist the final digests before the first rename. A restart checks both locations."""
         names = [s["file"] for s in w.shards_meta] + [w._v2_plan["index_name"], MANIFEST_NAME]
-        if not self.ready:
+        recovering = bool(self.ready)
+        if not recovering:
             sync(self.folder)
             self.ready = [s["sha256"] for s in w.shards_meta] + [
                 _sha(w._v2_plan["index_bytes"]), fmt._file_sha256_streaming(w.tmp)]
@@ -309,7 +360,8 @@ class Journal:
             check(dst.exists() != tmp.exists(), f"missing or conflicting output {name}")
             if tmp.exists():
                 pending.append((tmp, dst))
-            check(fmt._file_sha256_streaming(tmp if tmp.exists() else dst) == sha, f"publication mismatch {name}")
+            if recovering or name == w._v2_plan["index_name"]:
+                check(fmt._file_sha256_streaming(tmp if tmp.exists() else dst) == sha, f"publication mismatch {name}")
         check(not pending or not destinations[-1].exists(), "premature manifest")
         for tmp, dst in pending:
             os.replace(tmp, dst)
