@@ -628,7 +628,11 @@ def main(argv=None):
         and a.offload_experts != "never"
     ):
         from fitq.convert.runtime.ux import reap_stale_fitq_shm as _reap_shm, register_shm_cleanup_path as _reg_shm
-        from fitq.convert.shared_experts import estimate_layer_expert_bytes, resolve_shared_experts_store
+        from fitq.convert.shared_experts import (
+            SharedExpertPrepopulator,
+            estimate_layer_expert_bytes,
+            resolve_shared_experts_store,
+        )
 
         if not a.worker:
             from fitq.convert.runtime.workers import PLACEMENT as _STREAM_PLACEMENT
@@ -644,21 +648,30 @@ def main(argv=None):
                 except (OSError, json.JSONDecodeError, TypeError):
                     pass
             _reap_shm(preserve=_preserve_shm)
+        _est_shared_ex_b = estimate_layer_expert_bytes(arch)
         shared_expert_store, shared_experts_shm_dir = resolve_shared_experts_store(
             tdir=tdir,
             work=work,
             sig=sig,
-            est_layer_bytes=estimate_layer_expert_bytes(arch),
+            est_layer_bytes=_est_shared_ex_b,
             is_worker=bool(a.worker),
             pipeline_slots=max(2, int(a.pipeline) + 1) if a.pipeline else 2,
             log=log,
         )
+        _shx_prepop = None
         if shared_expert_store is not None:
             arch.configure_shared_experts(shared_expert_store)
             if not a.worker:
+                if not a.record_to:
+                    _shx_prepop = SharedExpertPrepopulator(
+                        arch, shared_expert_store, est_layer_bytes=_est_shared_ex_b, log=log,
+                    )
+                    atexit.register(_shx_prepop.close)
                 atexit.register(shared_expert_store.cleanup)
                 if shared_experts_shm_dir is not None:
                     _reg_shm(shared_experts_shm_dir, cleanup_cb=shared_expert_store.cleanup)
+    else:
+        _shx_prepop = None
 
     if role != RunRole.WORKER:
         state["lead_boot"] = f"{os.getpid()}:{time.time():.6f}"
@@ -1497,6 +1510,8 @@ def main(argv=None):
                     log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
+            if _shx_prepop is not None and pending and not (work / "layers" / f"L{l:03d}.pt").exists():
+                _shx_prepop.submit(l)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
             worker_coord.evict_committed_layer()
             if a.budget_min and t_layer and (time.time() - T0) / 60 + max(t_layer) / 60 > a.budget_min:
@@ -1738,6 +1753,9 @@ def main(argv=None):
                     state["hout"] = hout_state()
                     save_state()
                     _prune_internal_hout(f"layer{_l:03d}.pt", str(_l), work / "layers" / f"L{_l:03d}.pt", last_of_layer=_last)
+                if (_shx_prepop is not None and nxt_l is not None and nxt_l != l
+                        and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):
+                    _shx_prepop.submit(nxt_l)
                 with clock.phase("rounding"):
                     _ps = prof.start("lead.quantise_layer")
                     nw = quantise_layer(l, layer, hres, calls, defer=bool(a.expert_workers and not looped),
@@ -1904,6 +1922,8 @@ def main(argv=None):
         del m, exm, hooks, recd, records
         clear_workspaces()
         free_cuda_mem(torch.device(dev))
+    if _shx_prepop is not None:
+        _shx_prepop.close()
     if shared_expert_store is not None and not a.worker:
         shared_expert_store.cleanup()
     # ---- ends (lm_head + embedding), pre-table scratch reclaim, host-side lookup tables (PLE / Engram), and assembly

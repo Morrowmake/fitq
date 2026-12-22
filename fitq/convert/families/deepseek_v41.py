@@ -712,6 +712,68 @@ class DeepSeekV41Arch(FamilyAdapter):
         from fitq.format.blockfp_gpu import dequant_mxfp4_batch
         return dequant_mxfp4_batch(data_list, scale_list, device=self.dev, dtype=self.dtype)
 
+    def prepopulate_shared_experts(self, l: int, store, *, compute_device: str = "cpu") -> bool:
+        """Pre-populate ``L{l:03d}.bin`` in ``store`` via multi-threaded CPU MXFP4 unpack (0 GPU contention)."""
+        if store is None or store.has_layer(l):
+            return False
+        p = self.layer_prefix(l)
+        rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
+        mx_handles: dict[str, dict[int, object]] = {}
+        for k in self.layer_names(l):
+            loc = k[len(p) :]
+            m = rx.match(loc)
+            if not m:
+                continue
+            bfp = self.ck.blockfp(k)
+            if bfp is None or bfp.kind != "mxfp4":
+                return False
+            mx_handles.setdefault(m.group(2), {})[int(m.group(1))] = bfp
+        if not {"w1", "w2", "w3"}.issubset(mx_handles):
+            return False
+        E = len(mx_handles["w2"])
+        if E <= 0 or any(sorted(d) != list(range(E)) for d in mx_handles.values()):
+            return False
+
+        from concurrent.futures import ThreadPoolExecutor
+        import os as _os
+        from fitq.convert.shared_experts import SharedTensorSpec
+        from fitq.format.blockfp_gpu import dequant_mxfp4
+
+        I, D = int(self.tc.moe_intermediate_size), int(self.D)
+        gu_name, dn_name = "ffn.experts.gate_up_proj", "ffn.experts.down_proj"
+        specs = [
+            SharedTensorSpec(gu_name, (E, 2 * I, D), self.dtype),
+            SharedTensorSpec(dn_name, (E, D, I), self.dtype),
+        ]
+        n_workers = max(1, min(4, (_os.cpu_count() or 2) // 4, E))
+
+        def _populate_cpu(dst: dict[str, torch.Tensor]) -> None:
+            gu_dst, dn_dst = dst[gu_name], dst[dn_name]
+
+            def _do_expert(e: int) -> None:
+                d1, s1, _ = mx_handles["w1"][e].raw_bytes()
+                d3, s3, _ = mx_handles["w3"][e].raw_bytes()
+                d2, s2, _ = mx_handles["w2"][e].raw_bytes()
+                w1 = dequant_mxfp4(d1, s1, device=compute_device, dtype=self.dtype)
+                w3 = dequant_mxfp4(d3, s3, device=compute_device, dtype=self.dtype)
+                gu_dst[e, :I].copy_(w1)
+                gu_dst[e, I:].copy_(w3)
+                del w1, w3
+                w2 = dequant_mxfp4(d2, s2, device=compute_device, dtype=self.dtype)
+                dn_dst[e].copy_(w2)
+                del w2
+
+            if n_workers <= 1:
+                for e in range(E):
+                    _do_expert(e)
+            else:
+                with ThreadPoolExecutor(max_workers=n_workers, thread_name_prefix="mx-prepop") as ex:
+                    for _ in ex.map(_do_expert, range(E)):
+                        pass
+
+        _, created = store.get_or_create(f"L{int(l):03d}", specs, _populate_cpu)
+        return bool(created)
+
     def read_layer(self, l: int, pool=None) -> dict:
         p = self.layer_prefix(l)
         names = [k for k in self.layer_names(l) if not k.endswith("engram.embed.weight")]

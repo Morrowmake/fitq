@@ -777,3 +777,121 @@ def resolve_shared_experts_store(
     )
     store.prune_stale_tmps()
     return store, (chosen_dir if chosen_shm else None)
+
+
+class SharedExpertPrepopulator:
+    """Single-slot background CPU prepopulator overlapping ``L+1`` expert unpack with ``L`` GPU rounding.
+
+    Checks ``/dev/shm`` (or disk) and host RAM headroom before submitting so peak memory never
+    exceeds safe limits. Uses strictly CPU dequantization so active GPU rounding kernels and
+    deterministic CUDA streams experience zero contention.
+    """
+
+    def __init__(
+        self,
+        arch,
+        store: SharedExpertStore | None,
+        *,
+        est_layer_bytes: int = 0,
+        enabled: bool = True,
+        log: Callable[[str], None] | None = None,
+        shm_free_override: int | None = None,
+        avail_ram_override: int | None = None,
+    ):
+        from concurrent.futures import ThreadPoolExecutor
+
+        env_flag = os.environ.get("FITQ_SHARED_EXPERTS_PREPOP", "auto").strip().lower()
+        self.arch = arch
+        self.store = store
+        self.est_layer_bytes = max(0, int(est_layer_bytes))
+        self.enabled = bool(
+            enabled
+            and store is not None
+            and env_flag not in ("0", "off", "false", "no")
+            and callable(getattr(arch, "prepopulate_shared_experts", None))
+        )
+        self.log = log
+        self._shm_free_override = shm_free_override
+        self._avail_ram_override = avail_ram_override
+        self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitq-shx-prepop") if self.enabled else None
+        self._inflight: tuple[int, Any] | None = None
+        self._lock = threading.Lock()
+        self.submitted_count: int = 0
+        self.completed_count: int = 0
+        self.skipped_headroom_count: int = 0
+        self.last_error: BaseException | None = None
+
+    def _has_headroom(self) -> bool:
+        if self.store is None:
+            return False
+        need = self.est_layer_bytes
+        if need <= 0:
+            return True
+        if self.store.is_shm:
+            try:
+                shm_free = (
+                    int(self._shm_free_override)
+                    if self._shm_free_override is not None
+                    else int(shutil.disk_usage(self.store.root).free)
+                )
+            except OSError:
+                return False
+            if shm_free < need + SHM_EXPERTS_HEADROOM_BYTES:
+                return False
+        avail_ram = (
+            int(self._avail_ram_override)
+            if self._avail_ram_override is not None
+            else available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+        )
+        if avail_ram is not None and avail_ram < need + SHM_EXPERTS_RAM_HEADROOM_BYTES:
+            return False
+        return True
+
+    def submit(self, layer_idx: int) -> bool:
+        """Queue background CPU unpack of ``layer_idx`` if idle, unbuilt, and headroom permits."""
+        if not self.enabled or self._pool is None or self.store is None:
+            return False
+        l = int(layer_idx)
+        with self._lock:
+            if self._inflight is not None:
+                prev_l, fut = self._inflight
+                if not fut.done():
+                    return False
+                self._inflight = None
+            if self.store.has_layer(l):
+                return False
+            if not self._has_headroom():
+                self.skipped_headroom_count += 1
+                return False
+
+            def _run() -> bool:
+                try:
+                    ok = bool(self.arch.prepopulate_shared_experts(l, self.store, compute_device="cpu"))
+                    if ok:
+                        self.completed_count += 1
+                    return ok
+                except BaseException as e:
+                    # Non-fatal: foreground build_layer() will execute normally & surface any real error.
+                    self.last_error = e
+                    return False
+
+            self._inflight = (l, self._pool.submit(_run))
+            self.submitted_count += 1
+            return True
+
+    def wait(self, layer_idx: int | None = None) -> None:
+        """Wait for the active background prepopulation (or specifically ``layer_idx``) to finish."""
+        with self._lock:
+            item = self._inflight
+            if item is None:
+                return
+            if layer_idx is not None and item[0] != int(layer_idx):
+                return
+            self._inflight = None
+        item[1].result()
+
+    def close(self) -> None:
+        self.wait()
+        if self._pool is not None:
+            self._pool.shutdown(wait=True)
+            self._pool = None

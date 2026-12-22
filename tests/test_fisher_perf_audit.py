@@ -409,3 +409,50 @@ def test_looped_qbg_stream_batching_exact_parity_and_sizing(tmp_path: Path, monk
         np.testing.assert_allclose(
             res_batched["stream_kl_sums"][k], res_unbatched["stream_kl_sums"][k], rtol=1e-5, atol=1e-7
         )
+
+
+def test_shared_expert_prepopulator_0bit_parity_and_headroom_guard(tmp_path: Path):
+    """Background CPU SharedExpertPrepopulator produces 0-bit exact blobs and enforces /dev/shm & RAM headroom."""
+    from fitq.convert.families import load_arch
+    from fitq.convert.shared_experts import SharedExpertPrepopulator, is_ro_mmap_tensor
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    mdir = _make_synthetic_dsv41_dir(tmp_path / "dsv41_prepop", quantized_src=True, seed=41)
+    arch_ref = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    ex_ref = arch_ref.experts(arch_ref.build_layer(0))
+
+    store = SharedExpertStore(tmp_path / "shx_prepop", sig="prepop_sig", is_shm=True, is_lead=True)
+    arch = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch.configure_shared_experts(store)
+
+    # 1. Headroom guard MUST refuse when /dev/shm or RAM is too low for L+1 + safety margin.
+    tight = SharedExpertPrepopulator(
+        arch, store, est_layer_bytes=26 << 30, shm_free_override=20 << 30, avail_ram_override=128 << 30,
+    )
+    assert tight.submit(0) is False
+    assert tight.skipped_headroom_count == 1 and tight.submitted_count == 0
+    tight.close()
+
+    tight_ram = SharedExpertPrepopulator(
+        arch, store, est_layer_bytes=26 << 30, shm_free_override=90 << 30, avail_ram_override=30 << 30,
+    )
+    assert tight_ram.submit(0) is False
+    assert tight_ram.skipped_headroom_count == 1
+    tight_ram.close()
+
+    # 2. Sufficient headroom -> background CPU unpack creates L000.bin once; build_layer(0) zero-copy opens it.
+    prepop = SharedExpertPrepopulator(
+        arch, store, est_layer_bytes=26 << 30, shm_free_override=90 << 30, avail_ram_override=128 << 30,
+    )
+    assert prepop.submit(0) is True
+    prepop.wait(0)
+    prepop.close()
+    assert prepop.submitted_count == 1 and prepop.completed_count == 1 and prepop.last_error is None
+    assert store.has_layer(0) and store.created_count == 1
+
+    layer = arch.build_layer(0)
+    ex = arch.experts(layer)
+    assert store.created_count == 1 and store.opened_count >= 1
+    assert is_ro_mmap_tensor(ex.gate_up_proj) and is_ro_mmap_tensor(ex.down_proj)
+    assert torch.equal(ex.gate_up_proj, ex_ref.gate_up_proj)
+    assert torch.equal(ex.down_proj, ex_ref.down_proj)
