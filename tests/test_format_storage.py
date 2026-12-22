@@ -93,3 +93,48 @@ def test_mapped_sources_and_block_decode(tmp_path, monkeypatch):
             writer.put_file(w, path, names[:-1])
     finally:
         w.abort()
+
+
+def test_resumed_expert_part(tmp_path):
+    from fitq.convert.driver_workers import ChunkStore, _est_part_obj_bytes
+    from fitq.format.records import stored_record_bytes
+
+    raw, _ = _sample_v2_bundle()
+    records = [r for r in raw if getattr(r, "role", "") == "experts"]
+    assert records
+    ref = [writer.pack_record(r, NAMES_01) for r in records]
+    part = {"records": list(records), "stats": {}, "orig": None}
+    initial = _est_part_obj_bytes(part)
+    writer.pack_expert_part(part, NAMES_01)
+    assert 0 < sum(map(stored_record_bytes, part["records"])) == _est_part_obj_bytes(part) < initial
+    part["records"][0] = records[0]  # pending work from an older raw part
+    (tmp_path / "layers").mkdir()
+    store = ChunkStore("L000", work=tmp_path, expert_names=NAMES_01)
+    store.save("expert", part)
+    resumed = store.load("expert")
+    for r, want in zip(resumed["records"], ref, strict=True):
+        got = writer.pack_record(r, NAMES_01)
+        assert got.entry == want.entry and got.sha256 == want.sha256
+        assert all(torch.equal(got.parts[k], value) for k, value in want.parts.items())
+    part["records"][-1].parts["streams"][0] ^= 1
+    store.save("broken", part)
+    with pytest.raises(HxFormatError, match="sha256 mismatch"):
+        store.load("broken")
+    with pytest.raises(HxFormatError, match="unexpected"):
+        writer.load_layer_part(store.dir / "expert.pt", None)
+
+
+def test_drafting_role_is_finalized_before_packing():
+    from fitq.convert.cli_args import _mtp_ctx
+    from fitq.convert.layer import LayerCtx
+
+    trunk = LayerCtx(None, None, "cpu", expert_names=NAMES_01)
+    draft = _mtp_ctx(trunk, None, object())
+    assert trunk.expert_names is NAMES_01 and draft.expert_names is None
+    raw, _ = _sample_v2_bundle()
+    expert = next(r for r in raw if isinstance(r, writer.PackedTensor) and r.role == "experts")
+    early = writer.pack_record(expert, trunk.expert_names)
+    expert.role = "mtp"
+    final = writer.pack_record(expert, NAMES_01)
+    assert final.sha256 == early.sha256
+    assert final.entry["role"] == "mtp" and early.entry["role"] != final.entry["role"]

@@ -82,6 +82,7 @@ def _est_part_obj_bytes(obj) -> int:
         return 0
     total = 0
     for rec in obj.get("records") or ():
+        total += sum(int(t.nbytes) for t in getattr(rec, "parts", {}).values())
         for attr in ("states", "u8", "u6", "s_row", "neg", "out_neg", "tensor", "data", "scale"):
             t = getattr(rec, attr, None)
             if isinstance(t, torch.Tensor):
@@ -95,8 +96,9 @@ class ChunkStore:
     def __init__(
         self, name: str, *, work: Path, budget_min: float | None = None,
         t0: float = 0.0, log: Callable[[str], None] = print, on_active: Callable[[], None] | None = None,
-        part_saver: AsyncPartSaver | None = None,
+        part_saver: AsyncPartSaver | None = None, expert_names=None,
     ):
+        self.expert_names = expert_names
         self.dir = work / "layers" / f"{name}.parts"
         self.dir.mkdir(exist_ok=True)
         self.budget_min, self.t0, self.log, self._on_active = budget_min, t0, log, on_active
@@ -122,7 +124,8 @@ class ChunkStore:
         if self._part_saver is not None:
             self._part_saver.flush_key(self.dir, key)
         p = self.dir / f"{key}.pt"
-        return torch.load(p, weights_only=False) if p.exists() else None
+        from fitq.format.writer import load_layer_part
+        return load_layer_part(p, self.expert_names) if p.exists() else None
 
     def before(self) -> None:
         if self.budget_min and self.secs and (time.time() - self.t0 + max(self.secs)) / 60 > self.budget_min:

@@ -526,6 +526,7 @@ def _mtp_ctx(ctx, mtp_choice, a):
     return dataclasses.replace(
         ctx,
         choice=mtp_choice,
+        expert_names=None,  # Drafting records acquire their final role only at commit.
         role_choice={},
         width_choice={},
         protect=None,

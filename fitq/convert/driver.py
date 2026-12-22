@@ -273,7 +273,8 @@ def main(argv=None):
     from fitq.format.records import PackedTensor, Plain8Tensor, SignVector, stored_record_bytes
     from fitq.convert.sources import HoutSource, InputError, load_coverage, load_long_text, load_text, load_valid_mask, ids_sha256
     # the stored matrices (progress counts their weights)
-    stored = (PackedTensor, Plain8Tensor)
+    from fitq.format.writer import PrepackedRecord
+    stored = (PackedTensor, Plain8Tensor, PrepackedRecord)
     for k in FIXED:   # constants of the recipe, recorded with the options (no switch)
         setattr(a, k, DEFAULTS[k])
     _resolve_default_tap_chunk(a, st, argv, log_fn=log)
@@ -928,6 +929,8 @@ def main(argv=None):
                    moe_keep=(0 if explicit_role_exp_effort else mk),
                    fp32_scales=True, settings=st)
     layer_diag_on = False
+    if not (up_on or layer_diag_on):
+        ctx.expert_names = file_names_hdr
     _load_layer_recs = lambda j: torch.load(work / "layers" / f"L{j:03d}.pt", weights_only=False)["records"]   # noqa: E731
 
     # ---- --upstream-lambda / --upstream-rho (study option): the compressed model's stream of the base rows
@@ -1009,11 +1012,13 @@ def main(argv=None):
 
     class ChunkStore(_BaseChunkStore):
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active, **kwargs)
+            super().__init__(*args, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active,
+                             expert_names=ctx.expert_names, **kwargs)
 
     class SharedChunkStore(_BaseSharedChunkStore):
         def __init__(self, *args, **kwargs):
-            super().__init__(*args, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active, **kwargs)
+            super().__init__(*args, work=work, budget_min=a.budget_min, t0=T0, log=log, on_active=worker_active,
+                             expert_names=ctx.expert_names, **kwargs)
 
     def embedding_record():
         from fitq.format.records import ExactTensor

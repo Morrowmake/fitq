@@ -94,6 +94,8 @@ class LayerCtx:
         return self.up_lambda > 0 or self.up_rho > 0
     settings: object = None         # fitq.convert.settings.ModelSettings of the model (linear roles, shared-expert inputs)
 
+    expert_names: object = None    # writer namespace when routed parts can be packed before commit
+
     def __post_init__(self):
         if self.onesided is None:
             self.onesided = tuple(self.settings.onesided) if self.settings is not None else ()
@@ -1986,6 +1988,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     break
                 if chunks is not None:
                     batch_items = [(fk, got_sub) for (_fc0, _e0, fk, _ps, _es), (_p, _e, got_sub) in zip(run_batch, sub_entries)]
+                    if ctx.expert_names is not None:
+                        from fitq.format.writer import pack_expert_part
+                        for _, part in batch_items:
+                            pack_expert_part(part, ctx.expert_names)
                     if len(batch_items) > 1 and hasattr(chunks, "save_batch"):
                         chunks.save_batch(batch_items)
                     else:

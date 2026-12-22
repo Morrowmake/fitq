@@ -83,6 +83,10 @@ class PrepackedRecord:
     stats: dict = field(default_factory=dict)
 
     @property
+    def shape(self):
+        return self.entry["shape"]
+
+    @property
     def tensor_sha256(self) -> str:
         return self.sha256
 
@@ -293,6 +297,33 @@ def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
         names_meta=names.meta(),
         stats=dict(getattr(rec, "stats", None) or {}),
     )
+
+
+def pack_expert_part(part, names):
+    """Compact complete routed matrices only, preserving signs and canonical order."""
+    part["records"] = [
+        pack_record(r, names) if isinstance(r, PackedTensor) and r.role == "experts" else r
+        for r in part["records"]
+    ]
+
+
+def load_layer_part(path, names):
+    """Check previously packed expert bytes before admitting a resumed part."""
+    part = torch.load(path, map_location="cpu", weights_only=False)
+    for rec in part.get("records", ()) if isinstance(part, dict) else ():
+        if not isinstance(rec, PrepackedRecord):
+            continue
+        if names is None or rec.record_name != rec.name:
+            raise HxFormatError(f"{path}: unexpected packed expert record")
+        _check_prepacked_meta(rec, names)
+        if rec.entry.get("kind") != "packed" or rec.entry.get("role") != "experts":
+            raise HxFormatError(f"{path}: invalid packed expert metadata")
+        h = hashlib.sha256()
+        for key in sorted(rec.parts):
+            h.update(_part_view(rec.parts[key]))
+        if h.hexdigest() != rec.sha256:
+            raise HxFormatError(f"{path}: {rec.name}: expert payload sha256 mismatch")
+    return part
 
 
 def pack_packed_matrix_u32(

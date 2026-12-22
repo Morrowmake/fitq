@@ -80,7 +80,7 @@ def stored_record_bytes(r) -> int:
     """
     if not is_dataclass(r):
         return 0
-    total = 0
+    total = sum(int(t.nbytes) for t in getattr(r, "parts", {}).values())
     for f in fields(r):
         v = getattr(r, f.name, None)
         numel = getattr(v, "numel", None)
