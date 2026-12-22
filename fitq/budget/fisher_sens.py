@@ -816,7 +816,7 @@ def _build_layer_standin_deltas(
                 other_items.append((u, p_ord, pid, p, seed + p_ord * 17))
 
     if shared_ex_items and shared_store is not None:
-        from fitq.convert.shared_experts import SharedTensorSpec, copy_tensor_chunked
+        from fitq.convert.shared_experts import SharedTensorSpec
 
         t_specs = [
             SharedTensorSpec(name=tname, shape=tuple(p.data.shape), dtype=p.data.dtype)
@@ -829,12 +829,10 @@ def _build_layer_standin_deltas(
             def _populate(dst: dict[str, torch.Tensor], _pair=sp_pair) -> None:
                 for tname, _pid, p, p_seed in shared_ex_items:
                     W = p.data
-                    [(q_t, _er, _nr, _pe)] = _rotated_standin_multi_detail(
+                    _rotated_standin_multi_detail(
                         W, _pair, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
-                        chunk_rows=8192, expert_batch=32, compute_dev=dev,
+                        chunk_rows=8192, expert_batch=32, compute_dev=dev, destination=dst[tname],
                     )
-                    copy_tensor_chunked(q_t, dst[tname])
-                    del q_t
 
             ro_map, _ = shared_store.get_or_create(blob_tag, t_specs, _populate)
             for tname, pid, _p, _sd in shared_ex_items:

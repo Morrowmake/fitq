@@ -142,8 +142,8 @@ def test_standin_cache_bit_exact_and_reduces_rebuilds(tmp_path: Path, monkeypatc
     assert callable(orig_choose)
 
 
-def test_shared_store_standin_uses_chunked_copy(tmp_path: Path, monkeypatch):
-    """Writing offloaded 3D expert stand-ins into SharedExpertStore uses copy_tensor_chunked."""
+def test_shared_store_standin_direct(tmp_path: Path, monkeypatch):
+    """Writing offloaded 3D expert stand-ins into SharedExpertStore avoids a whole-bank copy."""
     import fitq.convert.shared_experts as se
     from fitq.budget.inspect_model import AllocUnit
 
@@ -179,7 +179,13 @@ def test_shared_store_standin_uses_chunked_copy(tmp_path: Path, monkeypatch):
         mod, 0, "model.layers.0.", [u], None, ["fq3_eq"],
         dev=torch.device("cpu"), base_seed=0, shared_store=store,
     )
-    assert chunked_calls[0] == 1
+    assert chunked_calls[0] == 0
+    reference, _, _ = _build_layer_standin_deltas(
+        mod, 0, "model.layers.0.", [u], None, ["fq3_eq"],
+        dev=torch.device("cpu"), base_seed=0,
+    )
+    key = id(mod.gate_up_proj)
+    assert torch.equal(spec_w[key]["fq3_eq"].view(torch.int16), reference[key]["fq3_eq"].view(torch.int16))
     assert id(mod.gate_up_proj) in spec_w
     assert spec_w[id(mod.gate_up_proj)]["fq3_eq"].shape == (4, 32, 16)
     assert spec_w[id(mod.gate_up_proj)]["fq3_eq"].dtype == torch.bfloat16
@@ -950,3 +956,52 @@ def test_release_layer_mod_frees_experts_without_gc_no_ref_cycle(tmp_path: Path)
     finally:
         gc.enable()
         cleanup_shared_experts_at(tmp_path / "shx_rc")
+
+
+@pytest.mark.parametrize("clip", [None, 2.1])
+def test_direct_standin_tail_and_alias(clip):
+    from fitq.budget.probe_math import _rotated_standin_3d_multi as build
+
+    x = torch.randn(5, 16, 32, dtype=torch.bfloat16)
+    old = x.clone()
+    kwargs = dict(specs=[(4., clip)], seed=73, expert_batch=2)
+    ref = build(x, **kwargs)[0]
+    dst = torch.empty_like(x)
+    got = build(x, destination=dst, **kwargs)[0]
+    assert got[0] is dst and torch.equal(ref[0].view(torch.int16), dst.view(torch.int16))
+    assert got[1:] == ref[1:] and torch.equal(x, old)
+    for bad in (x, x[1:], dst.float()):
+        with pytest.raises(ValueError, match="destination"):
+            build(x, destination=bad, **kwargs)
+
+
+def test_compact_history_does_not_pin_carry():
+    from fitq.budget.looped_hybrid_sens import _compact_history
+
+    arch = types.SimpleNamespace(history_out=lambda y: y[..., 16:32])
+    batch = torch.randn(4, 8, 96)
+    x = arch.history_out(batch[:2])
+    got = _compact_history(arch, batch[:2])
+    assert torch.equal(x.view(torch.int32), got.view(torch.int32))
+    assert got.untyped_storage().nbytes() == got.numel() * got.element_size() < x.untyped_storage().nbytes()
+
+
+def test_qbg_loop_history(tmp_path, monkeypatch):
+    from fitq.budget import looped_hybrid_sens as lhs
+    from tests.test_all_adapters_fitq2 import (
+        _install_stub_inkling2_loop_module, _make_tiny_inkling2_loop_dir, _make_calib_dir, _tiny_loop_settings,
+    )
+
+    _install_stub_inkling2_loop_module(monkeypatch)
+    settings = _tiny_loop_settings(tmp_path, monkeypatch)
+    model = _make_tiny_inkling2_loop_dir(tmp_path / "loop")
+    calib = _make_calib_dir(tmp_path / "cal", n_rows=4, seq_len=16, vocab=128)
+    monkeypatch.setenv("FITQ_QBG_STREAM_BATCH", "3")
+
+    def run():
+        return lhs.run_looped_qbg_direct(model, calib, model_settings=str(settings), device="cpu", qbg_rows=4, qbg_max_tokens=16, seed=5)
+
+    got = run()
+    monkeypatch.setattr(lhs, "_compact_history", lambda arch, x: arch.history_out(x).detach().cpu())
+    ref = run()
+    assert got["stream_kl_sums"] and got["stream_kl_sums"] == ref["stream_kl_sums"]
