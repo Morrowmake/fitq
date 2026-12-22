@@ -598,3 +598,93 @@ def test_fisher_fwd_bs_sizing_and_parity(tmp_path: Path, monkeypatch):
     for uid, curve in r2["document"]["units"].items():
         for w, v in curve.items():
             assert r8["document"]["units"][uid][w] == pytest.approx(v, rel=1e-5, abs=1e-7), f"fwd_bs mismatch {uid}[{w}]"
+
+
+@pytest.mark.parametrize("activation", ["a8", "a16"])
+def test_eval_shared_experts_peer_parity_and_single_decode(tmp_path: Path, activation: str):
+    """Multi-GPU eval peers share decoded quantized CPU-offloaded experts (hi + A8 lo) bit-exact with 1x decode."""
+    from fitq.convert.shared_experts import SharedExpertStore, is_ro_mmap_tensor
+    from fitq.eval_weights import _apply_hx_layer
+    from tests.test_eval_ro_mmap import _DummyLayer, _StubArch, _make_stub_hx
+
+    D, I, E = 32, 16, 4
+    torch.manual_seed(42)
+    w_rot = torch.randn(D, D, dtype=torch.bfloat16)
+    w_plain = torch.randn(D, D, dtype=torch.bfloat16)
+    orig_gu = torch.randn(E, 2 * I, D, dtype=torch.bfloat16)
+    orig_dn = torch.randn(E, D, I, dtype=torch.bfloat16)
+    hx, lin_names = _make_stub_hx(D, I, E, activation_rot=16)
+
+    # Reference without SharedExpertStore
+    arch_ref = _StubArch()
+    lyr_ref = _DummyLayer(w_rot.clone(), w_plain.clone(), orig_gu.clone(), orig_dn.clone())
+    n_ref, a8_ref = _apply_hx_layer(arch_ref, lyr_ref, 0, hx, lin_names, activation=activation)
+
+    # Two peer eval shards sharing one SharedExpertStore
+    sh_root = tmp_path / f"eval_shx_{activation}"
+    st_0 = SharedExpertStore(sh_root, sig="eval_sig_test", is_shm=False, is_lead=True, max_blobs=2)
+    st_1 = SharedExpertStore(sh_root, sig="eval_sig_test", is_shm=False, is_lead=False, max_blobs=2)
+    arch_0, arch_1 = _StubArch(), _StubArch()
+    arch_0.shared_expert_store = st_0
+    arch_1.shared_expert_store = st_1
+
+    lyr_0 = _DummyLayer(w_rot.clone(), w_plain.clone(), orig_gu.clone(), orig_dn.clone())
+    lyr_1 = _DummyLayer(w_rot.clone(), w_plain.clone(), orig_gu.clone(), orig_dn.clone())
+
+    n_0, a8_0 = _apply_hx_layer(arch_0, lyr_0, 0, hx, lin_names, activation=activation)
+    # Plant a decoding trap on peer 1: peer 1 must NOT decode any expert weights (0-copy reuse of shard 0's blob).
+    orig_rot = hx.rotated
+    orig_wt = hx.weight
+
+    def _forbid_expert_decode(fn):
+        def _wrap(name, *args, **kwargs):
+            if ".experts." in name:
+                raise AssertionError(f"peer eval shard redundantly decoded expert {name}")
+            return fn(name, *args, **kwargs)
+        return _wrap
+
+    hx.rotated = _forbid_expert_decode(orig_rot)
+    hx.weight = _forbid_expert_decode(orig_wt)
+    try:
+        n_1, a8_1 = _apply_hx_layer(arch_1, lyr_1, 0, hx, lin_names, activation=activation)
+    finally:
+        hx.rotated = orig_rot
+        hx.weight = orig_wt
+
+    assert (n_0, a8_0) == (n_ref, a8_ref)
+    assert (n_1, a8_1) == (n_ref, a8_ref)
+    assert st_0.created_count == 1 and st_1.created_count == 0 and st_1.opened_count == 1
+
+    for lyr in (lyr_0, lyr_1):
+        ex = lyr.experts
+        assert is_ro_mmap_tensor(ex.gate_up_proj) and is_ro_mmap_tensor(ex.down_proj)
+        assert torch.equal(ex.gate_up_proj, lyr_ref.experts.gate_up_proj)
+        assert torch.equal(ex.down_proj, lyr_ref.experts.down_proj)
+        if activation == "a8":
+            assert is_ro_mmap_tensor(ex._fitq_gu_lo) and is_ro_mmap_tensor(ex._fitq_dn_lo)
+            assert torch.equal(ex._fitq_gu_lo, lyr_ref.experts._fitq_gu_lo)
+            assert torch.equal(ex._fitq_dn_lo, lyr_ref.experts._fitq_dn_lo)
+        else:
+            assert getattr(ex, "_fitq_gu_lo", None) is None
+            assert getattr(ex, "_fitq_dn_lo", None) is None
+
+    del lyr_0, lyr_1
+    st_0.cleanup()
+    assert list(sh_root.glob("*.bin")) == []
+
+
+def test_packed_decode_chunk_size_vram_tiers():
+    """VRAM-safe packed expert decode batching adapts across 16/24/64 GB GPUs and CPU/MPS."""
+    from fitq.eval_weights import _packed_decode_chunk_size
+
+    dev_cuda = torch.device("cuda", 0)
+    # Huge MoE expert (2048 x 7168): stays bounded on 16/24/64 GB GPUs without VRAM spikes
+    assert _packed_decode_chunk_size(2048, 7168, dev_cuda, free_vram_override=60 << 30) == 3
+    assert _packed_decode_chunk_size(2048, 7168, dev_cuda, free_vram_override=20 << 30) == 1
+    assert _packed_decode_chunk_size(2048, 7168, dev_cuda, free_vram_override=12 << 30) == 1
+    # Medium MoE expert (1024 x 2048): batches aggressively on 64 GB and safely on 16 GB
+    assert _packed_decode_chunk_size(1024, 2048, dev_cuda, free_vram_override=60 << 30) == 25
+    assert _packed_decode_chunk_size(1024, 2048, dev_cuda, free_vram_override=12 << 30) == 12
+    # CPU / MPS never attempts CUDA FP64 batched decode
+    assert _packed_decode_chunk_size(1024, 2048, torch.device("cpu")) == 1
+    assert _packed_decode_chunk_size(1024, 2048, torch.device("mps")) == 1

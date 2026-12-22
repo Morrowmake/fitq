@@ -967,68 +967,73 @@ def run_sharded_eval(
     try:
         with tempfile.TemporaryDirectory(prefix="fitq_eval_shards_", dir=tmp_base) as td:
             td_path = Path(td)
-            plan_meta_path = save_shard_plan(
-                td_path,
-                plan_meta=plan_meta,
-                ids_1=ids_1,
-                score_mask_1=score_mask_1,
-                ids_2=ids_2 if pass2_plan is not None else None,
-                score_mask_2=score_mask_2 if pass2_plan is not None else None,
-            )
-            shard_paths = [td_path / f"shard_{k}_of_{m_spawn}.npz" for k in range(m_spawn)]
-            procs: list[tuple[int, str, subprocess.Popen]] = []
             try:
-                for k, gid in enumerate(use_gpus):
-                    if k > 0 and stagger_s > 0.0:
-                        time.sleep(stagger_s)
-                    w_dev, w_env = dev_env_fn(gid)
-                    worker_argv = [
-                        "--orig", str(orig_dir),
-                        "--quant", str(quant_path),
-                        "--activation", activation,
-                        "--sim-tp", str(int(sim_tp)),
-                        "--dtype", dtype,
-                        "--logit-chunk", str(int(logit_chunk)),
-                        "--device", w_dev,
-                        "--_shard", f"{k}/{m_spawn}",
-                        "--_shard-plan", str(plan_meta_path),
-                        "--_shard-out", str(shard_paths[k]),
-                    ]
-                    if model_settings is not None:
-                        worker_argv.extend(["--model-settings", str(model_settings)])
-                    if trust_remote_code:
-                        worker_argv.append("--trust-remote-code")
-                    if quiet:
-                        worker_argv.append("--_quiet")
-                    proc = spawn_stage("fitq.eval", worker_argv, extra_env=w_env)
-                    procs.append((k, gid, proc))
+                plan_meta_path = save_shard_plan(
+                    td_path,
+                    plan_meta=plan_meta,
+                    ids_1=ids_1,
+                    score_mask_1=score_mask_1,
+                    ids_2=ids_2 if pass2_plan is not None else None,
+                    score_mask_2=score_mask_2 if pass2_plan is not None else None,
+                )
+                shard_paths = [td_path / f"shard_{k}_of_{m_spawn}.npz" for k in range(m_spawn)]
+                procs: list[tuple[int, str, subprocess.Popen]] = []
+                try:
+                    for k, gid in enumerate(use_gpus):
+                        if k > 0 and stagger_s > 0.0:
+                            time.sleep(stagger_s)
+                        w_dev, w_env = dev_env_fn(gid)
+                        worker_argv = [
+                            "--orig", str(orig_dir),
+                            "--quant", str(quant_path),
+                            "--activation", activation,
+                            "--sim-tp", str(int(sim_tp)),
+                            "--dtype", dtype,
+                            "--logit-chunk", str(int(logit_chunk)),
+                            "--device", w_dev,
+                            "--_shard", f"{k}/{m_spawn}",
+                            "--_shard-plan", str(plan_meta_path),
+                            "--_shard-out", str(shard_paths[k]),
+                        ]
+                        if model_settings is not None:
+                            worker_argv.extend(["--model-settings", str(model_settings)])
+                        if trust_remote_code:
+                            worker_argv.append("--trust-remote-code")
+                        if quiet:
+                            worker_argv.append("--_quiet")
+                        proc = spawn_stage("fitq.eval", worker_argv, extra_env=w_env)
+                        procs.append((k, gid, proc))
 
-                pending = list(procs)
-                while pending:
-                    still_running: list[tuple[int, str, subprocess.Popen]] = []
-                    for k, gid, proc in pending:
-                        rc = proc.poll()
-                        if rc is None:
-                            still_running.append((k, gid, proc))
-                        elif rc != 0:
-                            terminate_procs([p for _, _, p in procs if p is not proc])
-                            raise EvalError(
-                                f"fitq eval shard {k}/{m_spawn} (gpu={gid}) failed with exit code {rc}"
-                            )
-                    pending = still_running
-                    if pending:
-                        try:
-                            pending[0][2].wait(timeout=0.2)
-                        except subprocess.TimeoutExpired:
-                            pass
-            except BaseException:
-                terminate_procs([p for _, _, p in procs])
-                raise
+                    pending = list(procs)
+                    while pending:
+                        still_running: list[tuple[int, str, subprocess.Popen]] = []
+                        for k, gid, proc in pending:
+                            rc = proc.poll()
+                            if rc is None:
+                                still_running.append((k, gid, proc))
+                            elif rc != 0:
+                                terminate_procs([p for _, _, p in procs if p is not proc])
+                                raise EvalError(
+                                    f"fitq eval shard {k}/{m_spawn} (gpu={gid}) failed with exit code {rc}"
+                                )
+                        pending = still_running
+                        if pending:
+                            try:
+                                pending[0][2].wait(timeout=0.2)
+                            except subprocess.TimeoutExpired:
+                                pass
+                except BaseException:
+                    terminate_procs([p for _, _, p in procs])
+                    raise
 
-            r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
-                shard_paths, plan_meta=plan_meta
-            )
-            return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
+                r1, r2, merge_warnings, in_sample_warning, layers_evaluated = merge_shard_payloads(
+                    shard_paths, plan_meta=plan_meta
+                )
+                return r1, r2, merge_warnings, in_sample_warning, layers_evaluated, m_spawn
+            finally:
+                from fitq.convert.shared_experts import cleanup_shared_experts_at
+
+                cleanup_shared_experts_at(td_path)
     finally:
         if install_sigterm and prev_sigterm is not None:
             signal.signal(signal.SIGTERM, prev_sigterm)
@@ -1091,6 +1096,27 @@ def run_eval_shard_worker(
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
+    if (
+        os.name == "posix"
+        and m >= 2
+        and shard_plan is not None
+        and getattr(arch, "moe", False)
+        and hasattr(arch, "configure_shared_experts")
+        and getattr(arch, "offload_experts", "auto") != "never"
+    ):
+        from fitq.convert.shared_experts import attach_peer_shared_experts, estimate_layer_expert_bytes
+
+        est_b = estimate_layer_expert_bytes(arch)
+        # Under A8 BF16, a layer's orig blob (1x) + quantized hi/lo blob (2x) total ~3x est_b across 2 blobs.
+        slot_b = int(est_b * 1.5) if (activation == "a8" and dt == torch.bfloat16) else est_b
+        attach_peer_shared_experts(
+            arch,
+            shard_plan.parent,
+            sig=str(plan_meta["plan_signature"])[:24],
+            est_layer_bytes=slot_b,
+            max_blobs=(2 if est_b >= (8 << 30) else 3),
+            log=(lambda _m: None) if (quiet or est_b < (4 << 30)) else print,
+        )
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 

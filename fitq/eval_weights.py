@@ -80,6 +80,32 @@ def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
     return out
 
 
+def _packed_decode_chunk_size(
+    n_rows: int,
+    k_cols: int,
+    decode_dev: torch.device,
+    *,
+    free_vram_override: int | None = None,
+) -> int:
+    """VRAM-safe expert batch size for GPU-batched packed decode + FP64 unrotation."""
+    if decode_dev.type != "cuda":
+        return 1
+    free_v = 0
+    if free_vram_override is not None:
+        free_v = max(0, int(free_vram_override))
+    else:
+        try:
+            free_v = int(torch.cuda.mem_get_info(decode_dev)[0])
+        except Exception:
+            free_v = 8 << 30
+    cap_b = (1024 << 20) if free_v >= (32 << 30) else (512 << 20)
+    floor_b = (128 << 20) if free_v >= (32 << 30) else (64 << 20)
+    budget = min(cap_b, max(floor_b, free_v // 8))
+    # Peak per expert in _unrotate_weight_batch: Wr fp32 (4B) + X fp64 (8B) + transpose Xt fp64 (8B) ~= 20 * N * K.
+    per_ex = max(1, int(n_rows) * int(k_cols) * 20)
+    return max(1, min(32, int(budget // per_ex)))
+
+
 def _decode_packed_batch_tensors(
     hx: HxFile,
     items: list[tuple[int, str]],
@@ -418,36 +444,18 @@ def _apply_hx_layer(
         E = len(ex_map)
         p_gu = ex_mod.gate_up_proj
         p_dn = ex_mod.down_proj
-        # When experts are CPU-offloaded under --expert-source mmap, p_gu/p_dn alias read-only (PROT_READ)
-        # safetensors mmap pages (and may be non-contiguous transposed views). Detach onto fresh writable
-        # contiguous CPU buffers before overwriting expert slices in place (preserving zero-copy mmap for
-        # the preceding unquantized BF16 pass).
-        for p_ex in (p_gu, p_dn):
-            if p_ex.device.type == "cpu":
-                if E == int(p_ex.shape[0]):
-                    p_ex.data = torch.empty(p_ex.shape, dtype=p_ex.dtype, device=p_ex.device)
-                else:
-                    p_ex.data = p_ex.data.clone().contiguous()
+        gu_shape, gu_dtype, gu_dev = tuple(p_gu.shape), p_gu.dtype, p_gu.device
+        dn_shape, dn_dtype, dn_dev = tuple(p_dn.shape), p_dn.dtype, p_dn.device
         # When experts are CPU-offloaded (--offload-experts), p_gu/p_dn live on CPU while hidden_states run on arch.dev.
-        # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) on the execution device, not p_all.device!
+        # Keep A8 input RHTs (shared_u_gu / u_gu_list / u_dn_list) and GPU packed decoding on the execution device!
         raw_exec_dev = getattr(arch, "dev", None)
-        exec_dev = torch.device(raw_exec_dev) if raw_exec_dev is not None else p_gu.device
-        gu_lo = torch.zeros_like(p_gu.data) if (use_a8 and p_gu.dtype == torch.bfloat16) else None
-        dn_lo = torch.zeros_like(p_dn.data) if (use_a8 and p_dn.dtype == torch.bfloat16) else None
+        exec_dev = torch.device(raw_exec_dev) if raw_exec_dev is not None else gu_dev
+        decode_dev = exec_dev if exec_dev.type == "cuda" else gu_dev
         u_gu_list: list[RHT | None] = [None] * E
         u_dn_list: list[RHT | None] = [None] * E
         u_cache: dict[tuple[str, int, str], RHT] = {}
-        u_id_cache: dict[tuple[int, str], RHT] = {}
         gu_keys: set[tuple[str, int, str] | None] = set()
         any_ex_a8 = False
-
-        def _get_u_id(k_dim: int, dev_: torch.device) -> RHT:
-            id_key = (k_dim, str(dev_))
-            u0 = u_id_cache.get(id_key)
-            if u0 is None:
-                u0 = rht_from_signs(k_dim, 1, None, dev_)
-                u_id_cache[id_key] = u0
-            return u0
 
         def _get_u_in(ent_: dict, dev_: torch.device) -> tuple[tuple[str, int, str], RHT]:
             rot_in_ = int(ent_["rot_in"])
@@ -458,54 +466,19 @@ def _apply_hx_layer(
                 u_cache[ckey_] = u_obj_
             return ckey_, u_obj_
 
-        def _store_expert(
-            e_idx: int,
-            kind_: str,
-            w_e: torch.Tensor,
-            p_all: torch.nn.Parameter,
-            lo_all: torch.Tensor | None,
-            is_a8_ex: bool,
-            row_slice: slice | None = None,
-        ) -> None:
-            nonlocal applied
-            want_shape = (
-                (int(row_slice.stop - row_slice.start), int(p_all.shape[2]))
-                if row_slice is not None
-                else tuple(p_all.shape[1:])
-            )
-            if tuple(w_e.shape) != want_shape:
-                raise EvalError(
-                    f"Layer {layer_idx}: expert {e_idx} {kind_} shape mismatch: "
-                    f"FITQ {tuple(w_e.shape)} != model {want_shape}"
-                )
-            w_hi_e = w_e.to(device=p_all.device, dtype=p_all.dtype)
-            if row_slice is None:
-                p_all.data[e_idx].copy_(w_hi_e)
-                if lo_all is not None and is_a8_ex:
-                    lo_all[e_idx].copy_(
-                        (w_e.to(device=p_all.device, dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
-                    )
-            else:
-                p_all.data[e_idx, row_slice].copy_(w_hi_e)
-                if lo_all is not None and is_a8_ex:
-                    lo_all[e_idx, row_slice].copy_(
-                        (w_e.to(device=p_all.device, dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
-                    )
-            applied += 1
-
         # Build projection specs: fused ('gate_up' or non-gated 'up') OR unfused ('gate' + 'up' stacked into p_gu)
         ex0 = ex_map[0]
         if "gate_up" in ex0:
-            proj_specs = [
-                ("gate_up", p_gu, gu_lo, u_gu_list, True, None, True),
-                ("down", p_dn, dn_lo, u_dn_list, False, None, True),
+            proj_meta = [
+                ("gate_up", "gu", u_gu_list, True, None, True),
+                ("down", "dn", u_dn_list, False, None, True),
             ]
         elif "gate" in ex0 and "up" in ex0:
-            if int(p_gu.shape[1]) % 2 != 0:
+            if int(gu_shape[1]) % 2 != 0:
                 raise EvalError(
-                    f"Layer {layer_idx}: unfused gate+up experts require even gate_up_proj rows, got {tuple(p_gu.shape)}"
+                    f"Layer {layer_idx}: unfused gate+up experts require even gate_up_proj rows, got {gu_shape}"
                 )
-            half_n = int(p_gu.shape[1]) // 2
+            half_n = int(gu_shape[1]) // 2
             if use_a8:
                 for e_chk in range(E):
                     eg = hx.entry(ex_map[e_chk]["gate"])
@@ -517,131 +490,226 @@ def _apply_hx_layer(
                             f"(gate rot_in={rg} sign_in={eg.get('sign_in')!r} vs up rot_in={ru} sign_in={eu.get('sign_in')!r}); "
                             "shared input rotation is required for fused A8 evaluation (or pass --activation a16)"
                         )
-            proj_specs = [
-                ("gate", p_gu, gu_lo, u_gu_list, True, slice(0, half_n), True),
-                ("up", p_gu, gu_lo, u_gu_list, True, slice(half_n, 2 * half_n), False),
-                ("down", p_dn, dn_lo, u_dn_list, False, None, True),
+            proj_meta = [
+                ("gate", "gu", u_gu_list, True, slice(0, half_n), True),
+                ("up", "gu", u_gu_list, True, slice(half_n, 2 * half_n), False),
+                ("down", "dn", u_dn_list, False, None, True),
             ]
         else:
-            proj_specs = [
-                ("up", p_gu, gu_lo, u_gu_list, True, None, True),
-                ("down", p_dn, dn_lo, u_dn_list, False, None, True),
+            proj_meta = [
+                ("up", "gu", u_gu_list, True, None, True),
+                ("down", "dn", u_dn_list, False, None, True),
             ]
 
-        for kind, p_all, lo_all, u_list, is_gu, row_sl, bind_u in proj_specs:
-            packed_groups: dict[tuple, list[tuple[int, str]]] = {}
-            other_items: list[tuple[int, str]] = []
+        # Pre-scan lightweight header metadata across all experts (shape validation + A8 RHT binding + TP check)
+        # so multi-GPU eval peers validate identically and know exact SharedExpertStore specs before decoding.
+        for kind, target_tag, u_list, is_gu, row_sl, bind_u in proj_meta:
+            t_shape = gu_shape if target_tag == "gu" else dn_shape
+            want_slice_shape = (
+                (int(row_sl.stop - row_sl.start), int(t_shape[2]))
+                if row_sl is not None
+                else tuple(t_shape[1:])
+            )
             for e in range(E):
                 tn = ex_map[e][kind]
                 ent = hx.entry(tn)
                 N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
-                if p_all.device.type == "cuda" and ent["kind"] == "packed" and N_e * K_e <= ROW_CHUNK_ABOVE:
-                    _, _, _, V_e, centre_e = hx.code_params(ent)
-                    gkey = (
-                        str(ent["code"]), N_e, K_e, int(V_e), float(centre_e), float(ent["unit"]),
-                        int(ent.get("rot_in", 1)), int(ent.get("rot_out", 1)),
+                if (N_e, K_e) != want_slice_shape:
+                    raise EvalError(
+                        f"Layer {layer_idx}: expert {e} {kind} shape mismatch: "
+                        f"FITQ {(N_e, K_e)} != model {want_slice_shape}"
                     )
-                    packed_groups.setdefault(gkey, []).append((e, tn))
-                else:
-                    other_items.append((e, tn))
-
-            def _finish_expert(e_i: int, ent_i: dict, w_e: torch.Tensor, is_a8_ex: bool, ckey=None, u_obj=None) -> None:
-                nonlocal any_ex_a8, a8_bound
                 if bind_u:
-                    if is_a8_ex:
-                        u_list[e_i] = u_obj
+                    is_a8_e = bool(use_a8 and ent["kind"] in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1)
+                    if is_a8_e:
+                        ckey, u_obj = _get_u_in(ent, exec_dev)
+                        u_list[e] = u_obj
                         if is_gu:
                             gu_keys.add(ckey)
                         any_ex_a8 = True
                         a8_bound += 1
                     elif is_gu:
                         gu_keys.add(None)
-                _store_expert(e_i, kind, w_e, p_all, lo_all, is_a8_ex, row_slice=row_sl)
 
-            want_slice_shape = (
-                (int(row_sl.stop - row_sl.start), int(p_all.shape[2]))
-                if row_sl is not None
-                else tuple(p_all.shape[1:])
-            )
-            for gkey, items in packed_groups.items():
-                N_g, K_g, rot_in_g, rot_out_g = gkey[1], gkey[2], gkey[6], gkey[7]
-                is_a8_g = bool(use_a8 and rot_in_g > 1)
-                if (N_g, K_g) != want_slice_shape:
+        if use_a8 and any_ex_a8 and eff_sim_tp > 1:
+            dn_k = int(dn_shape[-1])
+            for e_chk, u_chk in enumerate(u_dn_list):
+                if u_chk is not None and (dn_k % eff_sim_tp != 0 or (dn_k // eff_sim_tp) % int(u_chk.b) != 0):
                     raise EvalError(
-                        f"Layer {layer_idx}: expert {items[0][0]} {kind} shape mismatch: "
-                        f"FITQ {(N_g, K_g)} != model {want_slice_shape}"
+                        f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with expert {e_chk} down "
+                        f"(K={dn_k}, rot_in={u_chk.b}; checkpoint requires --tp-safe {eff_sim_tp})"
                     )
-                for sub, Wr_b in _decode_packed_batch_tensors(hx, items, device=p_all.device):
-                    if rot_out_g > 1:
-                        neg_out_b = torch.stack([unpack_signs(hx._raw(tn, "out_signs"), N_g, tn) for _, tn in sub], dim=0)
-                        signs_out_b = (1.0 - 2.0 * neg_out_b.to(torch.float32)).to(p_all.device)
-                    else:
-                        signs_out_b = None
-                    if not is_a8_g and rot_in_g > 1:
-                        signs_in_b = torch.stack([_get_u_in(hx.entry(tn), p_all.device)[1].signs for _, tn in sub], dim=0)
-                    else:
-                        signs_in_b = None
-                    W_b = _unrotate_weight_batch(
-                        Wr_b, rot_in=rot_in_g, signs_in=signs_in_b, rot_out=rot_out_g, signs_out=signs_out_b,
-                    )
-                    w_hi_b = W_b.to(device=p_all.device, dtype=p_all.dtype)
-                    w_lo_b = (
-                        (W_b.to(device=p_all.device, dtype=torch.float32) - w_hi_b.float()).to(torch.bfloat16)
-                        if (lo_all is not None and is_a8_g) else None
-                    )
-                    e_idxs = [e for e, _ in sub]
-                    contiguous_e = len(e_idxs) > 0 and e_idxs == list(range(e_idxs[0], e_idxs[0] + len(e_idxs)))
-                    if contiguous_e:
-                        e0_c, e1_c = e_idxs[0], e_idxs[0] + len(e_idxs)
-                        if row_sl is None:
-                            p_all.data[e0_c:e1_c].copy_(w_hi_b)
-                            if w_lo_b is not None and lo_all is not None:
-                                lo_all[e0_c:e1_c].copy_(w_lo_b)
-                        else:
-                            p_all.data[e0_c:e1_c, row_sl].copy_(w_hi_b)
-                            if w_lo_b is not None and lo_all is not None:
-                                lo_all[e0_c:e1_c, row_sl].copy_(w_lo_b)
-                    else:
-                        for b_i, e_i in enumerate(e_idxs):
-                            if row_sl is None:
-                                p_all.data[e_i].copy_(w_hi_b[b_i])
-                                if w_lo_b is not None and lo_all is not None:
-                                    lo_all[e_i].copy_(w_lo_b[b_i])
-                            else:
-                                p_all.data[e_i, row_sl].copy_(w_hi_b[b_i])
-                                if w_lo_b is not None and lo_all is not None:
-                                    lo_all[e_i, row_sl].copy_(w_lo_b[b_i])
-                    for e_i, tn in sub:
-                        if bind_u:
-                            if is_a8_g:
-                                ckey, u_obj = _get_u_in(hx.entry(tn), exec_dev)
-                                u_list[e_i] = u_obj
-                                if is_gu:
-                                    gu_keys.add(ckey)
-                                any_ex_a8 = True
-                                a8_bound += 1
-                            elif is_gu:
-                                gu_keys.add(None)
-                        applied += 1
-                    del W_b, w_hi_b, w_lo_b, signs_in_b, signs_out_b
 
-            for e, tn in other_items:
-                ent = hx.entry(tn)
-                if use_a8 and ent["kind"] in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1:
-                    ckey, u_obj = _get_u_in(ent, exec_dev)
-                    _finish_expert(e, ent, _weight_in_rotated(hx, tn), True, ckey, u_obj)
-                else:
-                    _finish_expert(e, ent, hx.weight(tn), False)
+        want_gu_lo = bool(use_a8 and gu_dtype == torch.bfloat16 and any(u is not None for u in u_gu_list))
+        want_dn_lo = bool(use_a8 and dn_dtype == torch.bfloat16 and any(u is not None for u in u_dn_list))
+
+        def _fill_expert_buffers(
+            dst_gu: torch.Tensor,
+            dst_dn: torch.Tensor,
+            dst_gu_lo: torch.Tensor | None,
+            dst_dn_lo: torch.Tensor | None,
+        ) -> int:
+            n_written = 0
+            for kind, target_tag, _u_list, _is_gu, row_sl, _bind_u in proj_meta:
+                dst_all = dst_gu if target_tag == "gu" else dst_dn
+                lo_all = dst_gu_lo if target_tag == "gu" else dst_dn_lo
+                dst_dev = dst_all.device
+                dst_dt = dst_all.dtype
+                packed_groups: dict[tuple, list[tuple[int, str]]] = {}
+                other_items: list[tuple[int, str]] = []
+                for e in range(E):
+                    tn = ex_map[e][kind]
+                    ent = hx.entry(tn)
+                    N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
+                    if decode_dev.type == "cuda" and ent["kind"] == "packed" and N_e * K_e <= ROW_CHUNK_ABOVE:
+                        _, _, _, V_e, centre_e = hx.code_params(ent)
+                        gkey = (
+                            str(ent["code"]), N_e, K_e, int(V_e), float(centre_e), float(ent["unit"]),
+                            int(ent.get("rot_in", 1)), int(ent.get("rot_out", 1)),
+                        )
+                        packed_groups.setdefault(gkey, []).append((e, tn))
+                    else:
+                        other_items.append((e, tn))
+
+                for gkey, items in packed_groups.items():
+                    N_g, K_g, rot_in_g, rot_out_g = gkey[1], gkey[2], gkey[6], gkey[7]
+                    is_a8_g = bool(use_a8 and rot_in_g > 1)
+                    b_chunk = _packed_decode_chunk_size(N_g, K_g, decode_dev)
+                    for sub, Wr_b in _decode_packed_batch_tensors(hx, items, device=decode_dev, chunk=b_chunk):
+                        if rot_out_g > 1:
+                            neg_out_b = torch.stack([unpack_signs(hx._raw(tn, "out_signs"), N_g, tn) for _, tn in sub], dim=0)
+                            signs_out_b = (1.0 - 2.0 * neg_out_b.to(torch.float32)).to(decode_dev)
+                        else:
+                            signs_out_b = None
+                        if not is_a8_g and rot_in_g > 1:
+                            signs_in_b = torch.stack([_get_u_in(hx.entry(tn), decode_dev)[1].signs for _, tn in sub], dim=0)
+                        else:
+                            signs_in_b = None
+                        W_b = _unrotate_weight_batch(
+                            Wr_b, rot_in=rot_in_g, signs_in=signs_in_b, rot_out=rot_out_g, signs_out=signs_out_b,
+                        )
+                        # Compute BF16 hi/lo split on decode_dev BEFORE any D2H copy (2x less PCIe traffic, bit-exact).
+                        w_hi_b = W_b.to(dtype=dst_dt)
+                        w_lo_b = (
+                            (W_b.to(dtype=torch.float32) - w_hi_b.float()).to(torch.bfloat16)
+                            if (lo_all is not None and is_a8_g) else None
+                        )
+                        if w_hi_b.device != dst_dev:
+                            w_hi_b = w_hi_b.to(device=dst_dev)
+                        if w_lo_b is not None and w_lo_b.device != dst_dev:
+                            w_lo_b = w_lo_b.to(device=dst_dev)
+                        e_idxs = [e for e, _ in sub]
+                        contiguous_e = len(e_idxs) > 0 and e_idxs == list(range(e_idxs[0], e_idxs[0] + len(e_idxs)))
+                        if contiguous_e:
+                            e0_c, e1_c = e_idxs[0], e_idxs[0] + len(e_idxs)
+                            if row_sl is None:
+                                dst_all[e0_c:e1_c].copy_(w_hi_b)
+                                if w_lo_b is not None and lo_all is not None:
+                                    lo_all[e0_c:e1_c].copy_(w_lo_b)
+                            else:
+                                dst_all[e0_c:e1_c, row_sl].copy_(w_hi_b)
+                                if w_lo_b is not None and lo_all is not None:
+                                    lo_all[e0_c:e1_c, row_sl].copy_(w_lo_b)
+                        else:
+                            for b_i, e_i in enumerate(e_idxs):
+                                if row_sl is None:
+                                    dst_all[e_i].copy_(w_hi_b[b_i])
+                                    if w_lo_b is not None and lo_all is not None:
+                                        lo_all[e_i].copy_(w_lo_b[b_i])
+                                else:
+                                    dst_all[e_i, row_sl].copy_(w_hi_b[b_i])
+                                    if w_lo_b is not None and lo_all is not None:
+                                        lo_all[e_i, row_sl].copy_(w_lo_b[b_i])
+                        n_written += len(sub)
+                        del W_b, w_hi_b, w_lo_b, signs_in_b, signs_out_b
+
+                for e_i, tn in other_items:
+                    ent = hx.entry(tn)
+                    is_a8_ex = bool(use_a8 and ent["kind"] in MATRIX_KINDS and int(ent.get("rot_in", 1)) > 1)
+                    w_e = _weight_in_rotated(hx, tn) if is_a8_ex else hx.weight(tn)
+                    w_hi_e = w_e.to(dtype=dst_dt)
+                    w_lo_e = (
+                        (w_e.to(dtype=torch.float32) - w_hi_e.float()).to(torch.bfloat16)
+                        if (lo_all is not None and is_a8_ex) else None
+                    )
+                    if w_hi_e.device != dst_dev:
+                        w_hi_e = w_hi_e.to(device=dst_dev)
+                    if w_lo_e is not None and w_lo_e.device != dst_dev:
+                        w_lo_e = w_lo_e.to(device=dst_dev)
+                    if row_sl is None:
+                        dst_all[e_i].copy_(w_hi_e)
+                        if w_lo_e is not None and lo_all is not None:
+                            lo_all[e_i].copy_(w_lo_e)
+                    else:
+                        dst_all[e_i, row_sl].copy_(w_hi_e)
+                        if w_lo_e is not None and lo_all is not None:
+                            lo_all[e_i, row_sl].copy_(w_lo_e)
+                    n_written += 1
+                    del w_e, w_hi_e, w_lo_e
+            return n_written
+
+        shx_store = getattr(arch, "shared_expert_store", None)
+        use_shared_q = bool(
+            shx_store is not None
+            and gu_dev.type == "cpu"
+            and dn_dev.type == "cpu"
+            and E == int(gu_shape[0])
+            and E == int(dn_shape[0])
+        )
+        if use_shared_q:
+            from fitq.convert.shared_experts import SharedTensorSpec
+
+            # Release read-only original expert mappings first so evicted orig pages reclaim immediately.
+            p_gu.data = torch.empty(0, dtype=gu_dtype, device="cpu")
+            p_dn.data = torch.empty(0, dtype=dn_dtype, device="cpu")
+            q_specs = [
+                SharedTensorSpec("gate_up_proj", gu_shape, gu_dtype),
+                SharedTensorSpec("down_proj", dn_shape, dn_dtype),
+            ]
+            if want_gu_lo:
+                q_specs.append(SharedTensorSpec("gu_lo", gu_shape, torch.bfloat16))
+            if want_dn_lo:
+                q_specs.append(SharedTensorSpec("dn_lo", dn_shape, torch.bfloat16))
+            q_tag = f"L{int(layer_idx):03d}_q_{activation}"
+
+            def _populate_shared_q(dst: dict[str, torch.Tensor]) -> None:
+                if "gu_lo" in dst:
+                    dst["gu_lo"].zero_()
+                if "dn_lo" in dst:
+                    dst["dn_lo"].zero_()
+                _fill_expert_buffers(dst["gate_up_proj"], dst["down_proj"], dst.get("gu_lo"), dst.get("dn_lo"))
+
+            ro_q, _ = shx_store.get_or_create(q_tag, q_specs, _populate_shared_q)
+            p_gu.data = ro_q["gate_up_proj"]
+            p_dn.data = ro_q["down_proj"]
+            p_gu._fitq_ro_mmap = True
+            p_gu._fitq_shared_expert = True
+            p_dn._fitq_ro_mmap = True
+            p_dn._fitq_shared_expert = True
+            gu_lo = ro_q.get("gu_lo")
+            dn_lo = ro_q.get("dn_lo")
+            applied += E * len(proj_meta)
+        else:
+            # When experts are CPU-offloaded under --expert-source mmap, p_gu/p_dn alias read-only (PROT_READ)
+            # safetensors mmap pages (and may be non-contiguous transposed views). Release the old full buffer
+            # BEFORE allocating the fresh writable buffer so single-GPU offloaded eval avoids a 2x RAM spike.
+            for p_ex in (p_gu, p_dn):
+                if p_ex.device.type == "cpu":
+                    if E == int(p_ex.shape[0]):
+                        sh_ex, dt_ex = p_ex.shape, p_ex.dtype
+                        p_ex.data = torch.empty(0, dtype=dt_ex, device="cpu")
+                        p_ex.data = torch.empty(sh_ex, dtype=dt_ex, device="cpu")
+                    else:
+                        p_ex.data = p_ex.data.clone().contiguous()
+                    if hasattr(p_ex, "_fitq_ro_mmap"):
+                        p_ex._fitq_ro_mmap = False
+                    if hasattr(p_ex, "_fitq_shared_expert"):
+                        p_ex._fitq_shared_expert = False
+            gu_lo = torch.zeros_like(p_gu.data) if want_gu_lo else None
+            dn_lo = torch.zeros_like(p_dn.data) if want_dn_lo else None
+            applied += _fill_expert_buffers(p_gu.data, p_dn.data, gu_lo, dn_lo)
 
         if use_a8 and any_ex_a8:
-            if eff_sim_tp > 1:
-                dn_k = int(p_dn.shape[-1])
-                for e_chk, u_chk in enumerate(u_dn_list):
-                    if u_chk is not None and (dn_k % eff_sim_tp != 0 or (dn_k // eff_sim_tp) % int(u_chk.b) != 0):
-                        raise EvalError(
-                            f"Layer {layer_idx}: --sim-tp {eff_sim_tp} incompatible with expert {e_chk} down "
-                            f"(K={dn_k}, rot_in={u_chk.b}; checkpoint requires --tp-safe {eff_sim_tp})"
-                        )
             only_key = next(iter(gu_keys)) if len(gu_keys) == 1 else None
             shared_u_gu = u_cache[only_key] if only_key is not None else None
             _bind_a8_experts(
