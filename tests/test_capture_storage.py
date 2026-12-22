@@ -188,3 +188,35 @@ def test_history_slots_across_restarts(tmp_path):
         f.write(b"corrupt")
     with pytest.raises(ValueError, match="invalid resumed"):
         carry.verify_partial(st, gen-1, 1-parity, (0, 2))
+
+
+def test_expert_only_reads(tmp_path, monkeypatch):
+    import json
+    from fitq.convert import hout, hout_fast
+    from fitq.convert.layer import shared_down_hout_from_dense
+    from fitq.convert.sources import HoutSource, InputError, file_sha256
+
+    dense = {"mlp.shared_expert.down_proj": 3*torch.eye(16),
+             "mlp.shared_expert.up_proj": torch.eye(16), "self_attn.o_proj": torch.eye(32)}
+    packed, dims = hout.pack_dense_hout(dense)
+    files = {}
+    for name in ("mtp.pt", "layer000.pt"):
+        torch.save(dict(dense=packed, dense_triu=dims), tmp_path / name)
+        files[name] = file_sha256(tmp_path / name)
+    (tmp_path / "manifest.json").write_text(json.dumps(dict(files=files)))
+    src = HoutSource(tmp_path, legacy=False)
+    seen = []
+    original = hout_fast.unpack_sym_triu_fast
+
+    def spy(t, n):
+        seen.append(n)
+        return original(t, n)
+
+    monkeypatch.setattr(hout_fast, "unpack_sym_triu_fast", spy)
+    for obj in (src.layer(0, packed_dense=True), src.mtp(packed_dense=True)):
+        got = shared_down_hout_from_dense(obj["dense"], 16, triu=obj["dense_triu"])
+        assert torch.equal(got, dense["mlp.shared_expert.down_proj"])
+    assert seen == [16, 16]
+    (tmp_path / "mtp.pt").write_bytes(b"bad")
+    with pytest.raises(InputError, match="sha256"):
+        src.mtp(packed_dense=True)

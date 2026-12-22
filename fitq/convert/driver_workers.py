@@ -1453,22 +1453,24 @@ class WorkerCoordinator:
                     try:
                         if l >= 0:
                             blk = blk if blk is not None else self.get_layer(l)
-                            hl = hl or (self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None})
+                            if hl is None:
+                                hl = self.hsrc.layer(l, packed_dense=True) if self.hsrc is not None else {"experts": None}
                             exb, hx = self.arch.experts(blk), hl["experts"]
                             shared_dn_hout = shared_down_hout_from_dense(
-                                hl.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, l
+                                hl.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, l, triu=hl.get("dense_triu")
                             )
                             hl["dense"] = None
                             args = (l, self.arch.layer_prefix(l), f"L{l}", "", dataclasses.replace(self.ctx, signs_done=set()))
                         else:
                             self.clear_layer()
                             blk = self.arch.build_mtp()
-                            hm_w = self.hsrc.mtp() if self.hsrc is not None else {"dense": None, "experts": None}
+                            hm_w = self.hsrc.mtp(packed_dense=True) if self.hsrc is not None else {"dense": None, "experts": None}
                             hx = hm_w["experts"]
                             exb = self.arch.experts(self.arch.mtp_layer(blk))
                             ml, kp = self.arch.mtp_records
                             shared_dn_hout = shared_down_hout_from_dense(
-                                hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, ml, kp=kp
+                                hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, ml, kp=kp,
+                                triu=hm_w.get("dense_triu"),
                             )
                             del hm_w
                             args = (ml, self.st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a))
