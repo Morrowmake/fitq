@@ -724,6 +724,22 @@ class _MoECaptureAbort(BaseException):
     """Lightweight control-flow sentinel aborting pre-MoE capture right at ``ex_mod.forward``."""
 
 
+def _hidden_buffer(n, width, sample, device, lengths):
+    """Leave unwritten padding on shared zero pages for large host rectangles."""
+    import mmap
+    import sys
+
+    shape = (n, width, *sample.shape[2:])
+    if torch.device(device).type == "cpu" and lengths is not None and sys.platform == "linux":
+        import math
+        size = math.prod(shape) * sample.element_size()
+        if size >= 16 << 20 and any(length < width for length in lengths):
+            # frombuffer keeps the mapping alive, including through tensor views.
+            pages = mmap.mmap(-1, size, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+            return torch.frombuffer(pages, dtype=sample.dtype).view(shape)
+    return torch.zeros(shape, dtype=sample.dtype, device=device)
+
+
 def _superbatch_vram_budget_bytes(dev: torch.device, *, free_vram_override: int | None = None) -> int:
     """VRAM budget for super-batched offloaded-MoE eval (keeps inputs + FP32 outputs safely bounded)."""
     if dev.type != "cuda":
@@ -878,11 +894,11 @@ def run_offloaded_moe_superbatched_layer(
                         out = h_buf
                     else:
                         try:
-                            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                            out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
                         except torch.cuda.OutOfMemoryError:
                             store_dev = torch.device("cpu")
                             torch.cuda.empty_cache()
-                            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                            out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
                 if store_dev != yb.device:
                     yb = yb.to(store_dev)
                 out[r0:r1, :b_len].copy_(yb)

@@ -84,6 +84,7 @@ from fitq.eval_text import (
     split_mixed_length_eval_tensors,
 )
 from fitq.eval_weights import (
+    _hidden_buffer,
     _apply_hx_layer,
     _collect_hx_embed_norm_overrides,
     _collect_hx_final_overrides,
@@ -239,7 +240,7 @@ def _run_batched_embed(
         if yb.device != dst:
             yb = yb.to(dst)
         if out is None:
-            out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=dst)
+            out = _hidden_buffer(n, s_max, yb, dst, row_lens)
         out[i:j, :b_len].copy_(yb)
         del yb
     assert out is not None
@@ -306,11 +307,11 @@ def _run_batched_layer(
                 out = h_buf
             else:
                 try:
-                    out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
                 except torch.cuda.OutOfMemoryError:
                     store_dev = torch.device("cpu")
                     torch.cuda.empty_cache()
-                    out = torch.zeros((n, s_max, *yb.shape[2:]), dtype=yb.dtype, device=store_dev)
+                    out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
         if store_dev != yb.device:
             yb = yb.to(store_dev)
         out[i:j, :b_len].copy_(yb)
@@ -356,10 +357,15 @@ def _compute_logit_tensors(
     log_p = F.log_softmax(orig_logits.float(), dim=-1)
     log_q = F.log_softmax(quant_logits.float(), dim=-1)
     p = log_p.exp()
-    q = log_q.exp()
-
-    kl_raw = (p * (log_p - log_q)).sum(dim=-1)
-    rev_kl_raw = (q * (log_q - log_p)).sum(dim=-1)
+    orig_top1_val, orig_top1_idx = p.max(dim=-1)
+    if (log_p.requires_grad or log_q.requires_grad or
+            not (log_p.is_contiguous() and log_q.is_contiguous())):
+        kl_raw = (p * (log_p - log_q)).sum(dim=-1)
+        rev_kl_raw = (log_q.exp() * (log_q - log_p)).sum(dim=-1)
+    else:
+        kl_raw = p.mul_(log_p - log_q).sum(dim=-1)
+        del p
+        rev_kl_raw = log_q.exp().mul_(log_q - log_p).sum(dim=-1)
     if m_dev is not None:
         val_ok = (
             torch.isfinite(kl_raw)
@@ -378,7 +384,6 @@ def _compute_logit_tensors(
     kl_tok = kl_raw.clamp_min(0.0)
     rev_kl_tok = rev_kl_raw.clamp_min(0.0)
 
-    orig_top1_val, orig_top1_idx = p.max(dim=-1)
     quant_top1_idx = log_q.argmax(dim=-1)
     top1_hit_tok = orig_top1_idx == quant_top1_idx
 
@@ -814,6 +819,7 @@ def _run_eval_passes(
                                 )
                         finally:
                             arch.embed_w = orig_embed_w
+                            del orig_embed_w
                     else:
                         ps["quant_h"] = ps["orig_h"].clone()
                 except torch.cuda.OutOfMemoryError:
@@ -836,6 +842,7 @@ def _run_eval_passes(
                                 )
                         finally:
                             arch.embed_w = orig_embed_w
+                            del orig_embed_w
                     else:
                         ps["quant_h"] = ps["orig_h"].clone()
             except torch.cuda.OutOfMemoryError:
