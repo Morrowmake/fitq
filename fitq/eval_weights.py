@@ -106,6 +106,14 @@ def _packed_decode_chunk_size(
     return max(1, min(32, int(budget // per_ex)))
 
 
+def _decode_tiles(states, cc, decoder):
+    if decoder is None:
+        return cc.qbytes_cpu(states)
+    pm = cc.pm
+    return decoder.decode(states.contiguous(), 0, int(pm.fitq2["mode_id"]), int(cc.V),
+                          int(pm.f_bits), int(pm.sc), int(pm.delta))
+
+
 def _decode_packed_batch_tensors(
     hx: HxFile,
     items: list[tuple[int, str]],
@@ -122,6 +130,8 @@ def _decode_packed_batch_tensors(
     unit = float(e0["unit"])
     c32 = torch.tensor(centre, dtype=torch.float32, device=device)
     u32 = torch.tensor(unit, dtype=torch.float32, device=device)
+    from fitq.convert.runtime.build import prebuilt_decoder
+    decoder = prebuilt_decoder(torch.device(device))
     for start in range(0, len(items), chunk):
         sub = items[start : start + chunk]
         M = len(sub)
@@ -131,9 +141,10 @@ def _decode_packed_batch_tensors(
             st = split_streams_to_states(raw_all, cc, M * N, K, sub[0][1], device=device)
         else:
             st = streams_to_states(raw_all, L, kS, V, M * N, K, device=device)
-        q = untile(cc.qbytes_cpu(st)).reshape(M, N, K)
+        q = untile(_decode_tiles(st, cc, decoder)).reshape(M, N, K)
+        del st
         Wr = ((q.float() - c32) * u32) * s_all
-        del st, q, s_all
+        del q, s_all
         yield sub, Wr
         del Wr
 

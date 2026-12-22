@@ -54,3 +54,43 @@ def test_shared_planes():
     ref = h @ w.float().T + l @ w.float().T + h @ w.float().T
     assert torch.equal(bits(_split_mm(hi[t], lo[t], w, w)), bits(ref))
     assert not torch.equal(bits(_split_mm(hi[t], lo[t]*0, w, w)), bits(ref))
+
+
+def test_prebuilt_only(tmp_path, monkeypatch):
+    from fitq.convert.runtime import build
+
+    name = "fitq2_enc"
+    monkeypatch.setattr(build, "_LOADED", {})
+    monkeypatch.setattr(build, "build_dir", lambda *args: tmp_path / "missing")
+    monkeypatch.setattr(build, "device_arch", lambda: (8, 0))
+    assert build.prebuilt_decoder(torch.device("cpu")) is None
+    assert build.load(name, prebuilt_only=True) is None
+    assert not (tmp_path / "missing").exists()
+    marker = object()
+    build._LOADED[name, (8, 0)] = marker
+    assert build.load(name, prebuilt_only=True) is marker
+
+
+def test_byte_decoder_contract():
+    from fitq.eval_weights import _decode_tiles
+    from fitq.format.codes import CodeChoice
+    from fitq.format.header import untile
+    from tests.test_fitq2_safetensors import _det_states
+
+    for code in ("fq0p5", "fq2", "fq3p5", "fq6"):
+        cc = CodeChoice(code, snapshot="2.0-dev")
+        st = torch.stack([_det_states(code, 256, str(i)) for i in range(6)]).view(2, 3, -1)
+
+        class Decoder:
+            def decode(self, states, phase, mode, width, fine, sc, delta):
+                assert (phase, mode, width, fine, sc, delta) == (
+                    0, cc.pm.fitq2["mode_id"], cc.V, cc.pm.f_bits, cc.pm.sc, cc.pm.delta,
+                )
+                assert states.is_contiguous()
+                return cc.qbytes_cpu(states).byte()
+
+        want = untile(_decode_tiles(st, cc, None))
+        got = untile(_decode_tiles(st, cc, Decoder()))
+        assert got.dtype == torch.uint8 and torch.equal(want, got.long())
+        got[0, 0] ^= 1
+        assert not torch.equal(want, got.long())
