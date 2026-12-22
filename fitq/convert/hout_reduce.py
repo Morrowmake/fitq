@@ -676,6 +676,7 @@ class SharedHoutReducer:
         self.record_pid = bool(record_pid)
         self.on_commit = on_commit
         self._stop_ev = threading.Event()
+        self._state_lock = threading.Lock()
         self.state: dict[str, Any] = {}
         self._write_pool: ThreadPoolExecutor | None = None
         self._pending_write: Future[str] | None = None
@@ -882,16 +883,20 @@ class SharedHoutReducer:
         del acc
 
         # Single atomic commit point: persist reduce_state.json BEFORE unlinking prior carry & staging files!
-        self.state["committed"][ck] = sha
-        if fp64_orig:
-            self.state.setdefault("fp64_orig", {})[item] = sorted(fp64_orig)
-        if is_last:
-            self.state["final_files"][out_name] = sha
-        else:
-            self.state["carry_files"][dst.name] = sha
-        if prev_carry_path is not None:
-            self.state["carry_files"].pop(prev_carry_path.name, None)
-        _fsync_atomic_json(self.state_path, self.state)
+        import copy
+
+        with self._state_lock:
+            self.state["committed"][ck] = sha
+            if fp64_orig:
+                self.state.setdefault("fp64_orig", {})[item] = sorted(fp64_orig)
+            if is_last:
+                self.state["final_files"][out_name] = sha
+            else:
+                self.state["carry_files"][dst.name] = sha
+            if prev_carry_path is not None:
+                self.state["carry_files"].pop(prev_carry_path.name, None)
+            state_snap = copy.deepcopy(self.state)
+        _fsync_atomic_json(self.state_path, state_snap)
 
         # Immediately unlink superseded carry c{c-1} AND all N staging files + ready markers
         if prev_carry_path is not None:
@@ -907,8 +912,10 @@ class SharedHoutReducer:
     def reduce_item(self, chunk: int, item: str, out_name: str) -> str:
         """Reduce all ``N`` rank staging files for ``(chunk, item)`` in strict rank order ``0..N-1``."""
         ck = _commit_key(chunk, item)
-        if ck in self.state["committed"]:
-            return self.state["committed"][ck]
+        with self._state_lock:
+            existing_sha = self.state["committed"].get(ck)
+        if existing_sha is not None:
+            return existing_sha
 
         markers = self._wait_ready_markers(chunk, item)
         prev_carry_path = (self.carry_dir / _carry_name(chunk - 1, item)) if chunk > 0 else None
@@ -919,10 +926,10 @@ class SharedHoutReducer:
             self._flush_pending_write()
 
         acc: dict | None = None
-        fp64_orig: set[str] = set(self.state.get("fp64_orig", {}).get(item) or ())
+        with self._state_lock:
+            fp64_orig: set[str] = set(self.state.get("fp64_orig", {}).get(item) or ())
+            prev_sha = self.state["committed"].get(prev_ck) if prev_ck is not None else None
         if prev_carry_path is not None:
-            assert prev_ck is not None
-            prev_sha = self.state["committed"].get(prev_ck)
             if not prev_sha:
                 raise HoutError(f"missing committed SHA-256 for prior carry {prev_ck}")
             acc = _load_verified_torch(prev_carry_path, prev_sha)
@@ -1058,7 +1065,7 @@ class SharedHoutReducer:
                 raise HoutError(f"{fp}: final reduced statistics file missing")
             files[fn] = sha
 
-        # Build compatible per-rank pseudo-manifests so _merged_manifest emits the standard schema
+        # Build compatible per-rank pseudo-manifests so _merged_manifest emits the final manifest in ONE atomic write
         for m in metas:
             m.setdefault("files", files)
         _merged_manifest(
@@ -1071,21 +1078,23 @@ class SharedHoutReducer:
             kl_mask=self.kl_mask,
             valid_mask=self.valid_mask,
             domain_scales=self.domain_scales,
+            extra_fields={
+                "arithmetic": (
+                    metas[0]["arithmetic"]
+                    + f"; shared-accumulator multi-GPU reduce (ranks={self.n_ranks}, chunks={self.n_chunks}, dtype={self.reduce_dtype})"
+                ),
+                "shared_reduce": {
+                    "n_ranks": self.n_ranks,
+                    "n_chunks": self.n_chunks,
+                    "reduce_dtype": self.reduce_dtype,
+                },
+            },
         )
         man_p = self.out_dir / "manifest.json"
-        man = json.loads(man_p.read_text(encoding="utf-8"))
-        man["arithmetic"] = (
-            metas[0]["arithmetic"]
-            + f"; shared-accumulator multi-GPU reduce (ranks={self.n_ranks}, chunks={self.n_chunks}, dtype={self.reduce_dtype})"
-        )
-        man["shared_reduce"] = {
-            "n_ranks": self.n_ranks,
-            "n_chunks": self.n_chunks,
-            "reduce_dtype": self.reduce_dtype,
-        }
-        _atomic_json(man_p, man)
-        self.state["complete"] = True
-        _fsync_atomic_json(self.state_path, self.state)
+        with self._state_lock:
+            self.state["complete"] = True
+            st_snap = dict(self.state)
+        _fsync_atomic_json(self.state_path, st_snap)
         self.log(
             f"hout: shared-reduce complete ({self.n_ranks} ranks x {self.n_chunks} chunk(s), "
             f"{self.ids.shape[0]} rows, {len(files)} layers) -> {self.out_dir}"
@@ -1223,7 +1232,9 @@ def run_shared_reduce_orchestrator(
     out_dir = Path(sr["out_dir"])
     max_inflight = int(sr.get("max_inflight", DEFAULT_MAX_INFLIGHT))
 
-    if (out_dir / "manifest.json").is_file():
+    from fitq.convert.runtime.subprocess_orch import has_valid_hout_manifest
+
+    if has_valid_hout_manifest(out_dir):
         return 0
 
     left_min = None if deadline is None else (deadline - time.time()) / 60.0

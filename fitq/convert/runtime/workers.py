@@ -374,19 +374,23 @@ def save_part(path: Path, obj) -> str:
     the lead may be reading it. 'saved' | 'same' (another process saved it first, same content: this copy dropped) |
     'conflict' (saved first with DIFFERENT content: the first one stays; <path>.conflict.json records it)."""
     tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    torch.save(obj, tmp)
     try:
-        os.link(tmp, path)
-    except FileExistsError:
-        tmp.unlink()
-        if same_obj(obj, torch.load(path, map_location="cpu", weights_only=False)):
-            return "same"
-        rec = path.with_name(path.name + ".conflict.json")
-        rec.write_text(json.dumps({"kept": "the first copy linked in", "dropped_by":
-                                   {"host": platform.node(), "pid": os.getpid()}}))
-        return "conflict"
-    tmp.unlink()
-    return "saved"
+        torch.save(obj, tmp)
+        try:
+            os.link(tmp, path)
+        except FileExistsError:
+            tmp.unlink(missing_ok=True)
+            if same_obj(obj, torch.load(path, map_location="cpu", weights_only=False)):
+                return "same"
+            rec = path.with_name(path.name + ".conflict.json")
+            rec.write_text(json.dumps({"kept": "the first copy linked in", "dropped_by":
+                                       {"host": platform.node(), "pid": os.getpid()}}))
+            return "conflict"
+        tmp.unlink(missing_ok=True)
+        return "saved"
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def save_dense_task(p: Path, hres: dict) -> None:
@@ -409,9 +413,13 @@ def save_dense_task(p: Path, hres: dict) -> None:
     if h_triu:
         payload["H_triu"] = h_triu
         payload["H_dim"] = h_dim
-    tmp = p.with_name(p.name + ".tmp")
-    torch.save({"hres": payload}, tmp)
-    os.replace(tmp, p)
+    tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+    try:
+        torch.save({"hres": payload}, tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_dense_task(p: Path) -> dict | None:

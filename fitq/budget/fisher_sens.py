@@ -1199,40 +1199,15 @@ def run_fisher_sensitivity(
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
             if is_moe and sh_num > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
-                import fcntl
-                import hashlib
-                from fitq.convert.shared_experts import PLACEMENT_FILE, resolve_shared_experts_store
+                from fitq.convert.shared_experts import attach_peer_shared_experts
 
-                shared_root = out_path.parent
-                shared_root.mkdir(parents=True, exist_ok=True)
                 est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype == torch.bfloat16 else 2))
-                # Keep 2 blobs for huge layers (active W + stand-in q_t = ~2x layer size) so /dev/shm stays bounded.
-                max_blobs = 2 if est_layer_b >= (12 << 30) else 3
-                store_sig = hashlib.sha256(
-                    f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}".encode()
-                ).hexdigest()[:24]
-                init_lp = shared_root / ".shared_experts_init.lock"
-                lfd = os.open(init_lp, os.O_CREAT | os.O_RDWR, 0o600)
-                try:
-                    fcntl.flock(lfd, fcntl.LOCK_EX)
-                    try:
-                        place_p = shared_root / "shared_experts" / PLACEMENT_FILE
-                        is_peer = place_p.is_file()
-                        shared_expert_store, _ = resolve_shared_experts_store(
-                            work=shared_root,
-                            tdir=shared_root,
-                            sig=store_sig,
-                            est_layer_bytes=est_layer_b,
-                            pipeline_slots=max_blobs,
-                            is_worker=is_peer,
-                            max_blobs=max_blobs,
-                        )
-                    finally:
-                        fcntl.flock(lfd, fcntl.LOCK_UN)
-                finally:
-                    os.close(lfd)
-                if shared_expert_store is not None:
-                    arch.configure_shared_experts(shared_expert_store)
+                attach_peer_shared_experts(
+                    arch,
+                    out_path.parent,
+                    sig_seed=f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}",
+                    est_layer_bytes=est_layer_b,
+                )
             arch.expert_taps_alloc = False
             if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
                 arch.ck.drop_read_cache = True
@@ -1284,6 +1259,14 @@ def run_fisher_sensitivity(
             )
             if use_act_spill:
                 chunk_rows = spill_chunk_rows
+                from fitq.convert.runtime.ux import _is_pid_live_owner
+
+                for stale_sp in out_path.glob(".act_spill_*"):
+                    if not stale_sp.is_dir():
+                        continue
+                    tail = stale_sp.name[len(".act_spill_"):]
+                    if tail.isdigit() and not _is_pid_live_owner(int(tail)):
+                        shutil.rmtree(stale_sp, ignore_errors=True)
             act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
             n_chunks = (B + chunk_rows - 1) // chunk_rows

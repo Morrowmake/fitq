@@ -347,10 +347,10 @@ def _choose_etap_storage_dir(spill_dir: Path | None, need_bytes: int, tag: str) 
         try:
             free_b = shutil.disk_usage(shm).free
             if free_b >= int(need_bytes) + (4 << 30):
-                from fitq.convert.runtime.ux import make_fitq_shm_dir, register_shm_cleanup_path, write_shm_owner_meta
+                from fitq.convert.runtime.ux import make_fitq_shm_dir, register_shm_cleanup_path, register_shm_owner
 
                 sdir = make_fitq_shm_dir("etap", tag, shm_root=shm)
-                write_shm_owner_meta(sdir, kind="etap")
+                register_shm_owner(sdir, kind="etap")
                 register_shm_cleanup_path(sdir)
                 return sdir, True
         except OSError:
@@ -1106,11 +1106,15 @@ class PrecomputedExpertGrams:
             if in_shm:
                 self.shm_dir = store_dir
                 if self.spill_dir is not None:
+                    from fitq.convert.runtime.atomic import atomic_write_bytes
+
                     self.spill_dir.mkdir(parents=True, exist_ok=True)
-                    (self.spill_dir / _ETAP_SHM_LOC_NAME).write_text(str(store_dir), encoding="utf-8")
+                    atomic_write_bytes(self.spill_dir / _ETAP_SHM_LOC_NAME, str(store_dir).encode("utf-8"))
         elif self.shm_dir is not None and self.spill_dir is not None:
+            from fitq.convert.runtime.atomic import atomic_write_bytes
+
             self.spill_dir.mkdir(parents=True, exist_ok=True)
-            (self.spill_dir / _ETAP_SHM_LOC_NAME).write_text(str(self.shm_dir), encoding="utf-8")
+            atomic_write_bytes(self.spill_dir / _ETAP_SHM_LOC_NAME, str(self.shm_dir).encode("utf-8"))
 
         tail_meta = None
         if self.has_tail_calls:
@@ -1136,8 +1140,18 @@ class PrecomputedExpertGrams:
             **({"topup_quota": int(self.topup_quota)} if self.topup_quota is not None else {}),
         }
         tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
-        torch.save(idx, tmp)
-        os.replace(tmp, cp)
+        try:
+            torch.save(idx, tmp)
+            os.replace(tmp, cp)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+        if self.shm_dir is not None:
+            # Once indexed by durable cp, SIGINT/SIGTERM must not unlink shm_dir out from under a resumable layer;
+            # drop_spill() cleans it up when the layer commits and collect_resumable_shm_paths() preserves it on resume.
+            from fitq.convert.runtime.ux import unregister_shm_cleanup_path
+
+            unregister_shm_cleanup_path(self.shm_dir)
 
     @classmethod
     def from_index(cls, idx: dict, cap_dir: Path) -> "PrecomputedExpertGrams":

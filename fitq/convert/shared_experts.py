@@ -694,7 +694,19 @@ def attach_peer_shared_experts(
         _flock_ex(lfd)
         try:
             place_p = root / "shared_experts" / PLACEMENT_FILE
-            is_peer = place_p.is_file()
+            is_peer = False
+            if place_p.is_file():
+                try:
+                    pdoc = json.loads(place_p.read_text(encoding="utf-8"))
+                except (OSError, json.JSONDecodeError):
+                    pdoc = None
+                if (
+                    isinstance(pdoc, dict)
+                    and pdoc.get("sig") == eff_sig
+                    and isinstance(pdoc.get("dir"), str)
+                    and ((not bool(pdoc.get("is_shm", False))) or Path(pdoc["dir"]).is_dir())
+                ):
+                    is_peer = True
             store, _ = resolve_shared_experts_store(
                 work=root,
                 tdir=root,
@@ -759,6 +771,10 @@ def resolve_shared_experts_store(
             prev_dir = Path(doc["dir"])
             prev_shm = bool(doc.get("is_shm", False))
             if (not prev_shm) or prev_dir.is_dir():
+                if prev_shm and prev_dir.is_dir():
+                    from fitq.convert.runtime.ux import register_shm_owner
+
+                    register_shm_owner(prev_dir, kind="ex")
                 store = SharedExpertStore(
                     prev_dir,
                     sig=sig,

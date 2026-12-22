@@ -212,17 +212,24 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
             loc_p = _accum_loc_path(d)
             if loc_p.exists():
                 adir = Path(loc_p.read_text().strip())
+                if adir.is_dir() and adir.name.startswith("fitq-"):
+                    from fitq.convert.runtime.ux import register_shm_owner
+
+                    register_shm_owner(adir, kind="capshard")
             else:
                 adir = _shm_accum_dir(d, plan, est_bytes)
                 adir.mkdir(parents=True, exist_ok=True)
                 if adir.name.startswith("fitq-"):
-                    from fitq.convert.runtime.ux import register_shm_cleanup_path, write_shm_owner_meta
+                    from fitq.convert.runtime.ux import register_shm_owner
 
-                    write_shm_owner_meta(adir, kind="capshard")
-                    register_shm_cleanup_path(adir)
+                    register_shm_owner(adir, kind="capshard")
                 ltmp = loc_p.with_name(f"{loc_p.name}.{os.getpid()}.tmp")
-                ltmp.write_text(str(adir))
-                os.replace(ltmp, loc_p)
+                try:
+                    ltmp.write_text(str(adir))
+                    os.replace(ltmp, loc_p)
+                except BaseException:
+                    ltmp.unlink(missing_ok=True)
+                    raise
 
             meta_p = adir / "meta.json"
             if meta_p.exists():
@@ -612,7 +619,28 @@ def _accum_healthy_for_resume(d: Path, plan: dict) -> bool:
         meta = json.loads(meta_p.read_text())
         if meta.get("plan") != plan_id(plan):
             return False
-        return reduced_slices.issubset(set(meta.get("slices") or []))
+        if not reduced_slices.issubset(set(meta.get("slices") or [])):
+            return False
+        shapes = meta.get("shapes") or {}
+        for idx, k in enumerate(meta.get("keys") or []):
+            shp = shapes.get(k)
+            if not isinstance(shp, list) or len(shp) != 2:
+                return False
+            bp = adir / f"H_{idx:04d}.bin"
+            if not bp.is_file() or bp.stat().st_size != int(shp[0]) * int(shp[1]) * 8:
+                return False
+        if meta.get("has_up"):
+            up_shapes = meta.get("up_shapes") or {}
+            for idx, k in enumerate(meta.get("up_keys") or []):
+                shp = up_shapes.get(k)
+                if not isinstance(shp, list) or len(shp) != 2:
+                    return False
+                exp_b = int(shp[0]) * int(shp[1]) * 8
+                for pfx in ("C", "N"):
+                    bp = adir / f"{pfx}_{idx:04d}.bin"
+                    if not bp.is_file() or bp.stat().st_size != exp_b:
+                        return False
+        return True
     except (OSError, ValueError):
         return False
 
@@ -628,16 +656,24 @@ def open_plan(d: Path, plan: dict) -> bool:
     d.mkdir(parents=True)
     write_accum_state(d, AccumState.ACTIVE)
     tmp = d / f"plan.json.{os.getpid()}.tmp"
-    tmp.write_text(json.dumps(plan, sort_keys=True))
-    os.replace(tmp, d / "plan.json")
+    try:
+        tmp.write_text(json.dumps(plan, sort_keys=True))
+        os.replace(tmp, d / "plan.json")
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return False
 
 
 def save_partial(d: Path, j: int, obj: dict) -> None:
     p = part_path(d, j)
     tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
-    torch.save(obj, tmp)
-    os.replace(tmp, p)
+    try:
+        torch.save(obj, tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_partials(d: Path, plan: dict, hsum: "HessianSum | None" = None) -> list:

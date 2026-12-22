@@ -290,6 +290,16 @@ def make_fitq_shm_dir(
     return Path(shm_root) / f"fitq-{eff_kind}-{eff_pid}-{eff_tag}"
 
 
+def _owner_entry(pid: int, *, proc_root: Path = Path("/proc")) -> dict[str, Any]:
+    _, start_ticks = _proc_stat_info(pid, proc_root=proc_root)
+    cmdline = _proc_cmdline(pid, proc_root=proc_root) or " ".join(sys.argv)
+    return {
+        "pid": int(pid),
+        "start_ticks": start_ticks,
+        "cmdline": cmdline,
+    }
+
+
 def write_shm_owner_meta(
     shm_dir: Path | str,
     *,
@@ -305,17 +315,148 @@ def write_shm_owner_meta(
     if not overwrite and meta_p.is_file():
         return meta_p
     eff_pid = os.getpid() if pid is None else int(pid)
-    _, start_ticks = _proc_stat_info(eff_pid, proc_root=proc_root)
-    cmdline = _proc_cmdline(eff_pid, proc_root=proc_root) or " ".join(sys.argv)
+    entry = _owner_entry(eff_pid, proc_root=proc_root)
     payload = {
         "pid": eff_pid,
         "uid": os.getuid() if hasattr(os, "getuid") else None,
         "kind": str(kind),
-        "start_ticks": start_ticks,
-        "cmdline": cmdline,
+        "start_ticks": entry["start_ticks"],
+        "cmdline": entry["cmdline"],
+        "owners": [entry],
         "created_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }
     return atomic_write_json(meta_p, payload, sort_keys=True)
+
+
+def register_shm_owner(
+    shm_dir: Path | str,
+    *,
+    kind: str = "",
+    pid: int | None = None,
+    proc_root: Path = Path("/proc"),
+    kill_fn: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Additively register a live owner PID in ``.fitq_owner.json`` (safe for crash-resume & multi-peer SHM dirs).
+
+    Retains any still-live peer owners, prunes dead ones, and updates top-level ``pid`` so both multi-owner
+    and single-owner readers treat the directory as live while ANY registered peer is still running.
+    """
+    d = Path(shm_dir)
+    d.mkdir(parents=True, exist_ok=True)
+    meta_p = d / FITQ_SHM_OWNER_FILE
+    eff_pid = os.getpid() if pid is None else int(pid)
+    new_entry = _owner_entry(eff_pid, proc_root=proc_root)
+
+    def _update() -> Path:
+        prev_doc: dict[str, Any] = {}
+        if meta_p.is_file():
+            try:
+                loaded = json.loads(meta_p.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    prev_doc = loaded
+            except (OSError, json.JSONDecodeError, ValueError):
+                prev_doc = {}
+        live_by_pid: dict[int, dict[str, Any]] = {}
+        raw_owners = prev_doc.get("owners")
+        candidates: list[dict[str, Any]] = []
+        if isinstance(raw_owners, list):
+            candidates.extend(x for x in raw_owners if isinstance(x, dict))
+        elif isinstance(prev_doc.get("pid"), int) and not isinstance(prev_doc.get("pid"), bool):
+            candidates.append({
+                "pid": int(prev_doc["pid"]),
+                "start_ticks": prev_doc.get("start_ticks"),
+                "cmdline": prev_doc.get("cmdline"),
+            })
+        for ent in candidates:
+            ep = ent.get("pid")
+            if not isinstance(ep, int) or isinstance(ep, bool) or ep == eff_pid:
+                continue
+            st_t = ent.get("start_ticks")
+            st_val = int(st_t) if isinstance(st_t, int) and not isinstance(st_t, bool) else None
+            cmd_val = ent.get("cmdline") if isinstance(ent.get("cmdline"), str) else None
+            if _is_pid_live_owner(ep, st_val, cmd_val, proc_root=proc_root, kill_fn=kill_fn):
+                live_by_pid[ep] = {"pid": ep, "start_ticks": st_val, "cmdline": cmd_val}
+        live_by_pid[eff_pid] = new_entry
+        payload = {
+            "pid": eff_pid,
+            "uid": os.getuid() if hasattr(os, "getuid") else None,
+            "kind": str(kind or prev_doc.get("kind") or ""),
+            "start_ticks": new_entry["start_ticks"],
+            "cmdline": new_entry["cmdline"],
+            "owners": [live_by_pid[k] for k in sorted(live_by_pid)],
+            "created_utc": str(prev_doc.get("created_utc") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())),
+        }
+        return atomic_write_json(meta_p, payload, sort_keys=True)
+
+    if os.name == "posix":
+        import fcntl
+
+        lp = d / ".fitq_owner.lock"
+        fd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                return _update()
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+    return _update()
+
+
+def collect_resumable_shm_paths(work_dir: Path | str | None, tdir: Path | str | None = None) -> set[Path]:
+    """Collect ``/dev/shm`` directories referenced by durable crash-resume metadata under ``work_dir``/``tdir``."""
+    found: set[Path] = set()
+    roots: list[Path] = []
+    for raw in (work_dir, tdir):
+        if raw is None:
+            continue
+        p = Path(raw)
+        if p.is_dir() and p not in roots:
+            roots.append(p)
+        sub_sr = p / "hout_shared_reduce"
+        if sub_sr.is_dir() and sub_sr not in roots:
+            roots.append(sub_sr)
+
+    def _add_if_fitq(raw_p: Any) -> None:
+        if not isinstance(raw_p, str) or not raw_p.strip():
+            return
+        cand = Path(raw_p.strip())
+        if _is_fitq_shm_dir(cand):
+            found.add(cand)
+
+    for root in roots:
+        for rel, keys in (
+            ("streams/placement.json", ("h0", "h1")),
+            ("shared_experts/placement.json", ("dir",)),
+        ):
+            pp = root / rel
+            if not pp.is_file():
+                continue
+            try:
+                doc = json.loads(pp.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if isinstance(doc, dict):
+                for k in keys:
+                    _add_if_fitq(doc.get(k))
+        cap_dir = root / "capture"
+        if cap_dir.is_dir():
+            for loc in cap_dir.glob("*.spill.*/*etap_gram.shm.loc"):
+                if loc.is_file():
+                    try:
+                        _add_if_fitq(loc.read_text(encoding="utf-8"))
+                    except OSError:
+                        pass
+        cs_dir = root / "capshard"
+        if cs_dir.is_dir():
+            for loc in cs_dir.rglob("accum.loc"):
+                if loc.is_file():
+                    try:
+                        _add_if_fitq(loc.read_text(encoding="utf-8"))
+                    except OSError:
+                        pass
+    return found
 
 
 def _is_pid_live_owner(
@@ -406,6 +547,7 @@ def reap_stale_fitq_shm(
         owner_pid: int | None = int(m.group(2)) if m else (int(m_cap.group(1)) if m_cap else None)
         start_ticks: int | None = None
         cmdline: str | None = None
+        owners_list: list[tuple[int, int | None, str | None]] = []
         meta_p = child / FITQ_SHM_OWNER_FILE
         if meta_p.is_file():
             try:
@@ -417,8 +559,29 @@ def reap_stale_fitq_shm(
                         start_ticks = int(doc["start_ticks"])
                     if isinstance(doc.get("cmdline"), str):
                         cmdline = doc["cmdline"]
+                    raw_owners = doc.get("owners")
+                    if isinstance(raw_owners, list):
+                        for ent in raw_owners:
+                            if not isinstance(ent, dict):
+                                continue
+                            ep = ent.get("pid")
+                            if not isinstance(ep, int) or isinstance(ep, bool):
+                                continue
+                            st_t = ent.get("start_ticks")
+                            st_val = int(st_t) if isinstance(st_t, int) and not isinstance(st_t, bool) else None
+                            cmd_val = ent.get("cmdline") if isinstance(ent.get("cmdline"), str) else None
+                            owners_list.append((int(ep), st_val, cmd_val))
             except (OSError, json.JSONDecodeError, ValueError):
                 pass
+        if owners_list:
+            is_live = any(
+                _is_pid_live_owner(ep, st_v, cmd_v, proc_root=proc_root, kill_fn=kill_fn)
+                for ep, st_v, cmd_v in owners_list
+            )
+            if not is_live:
+                shutil.rmtree(child, ignore_errors=True)
+                reaped.append(child)
+            continue
         if owner_pid is None:
             continue
         if not _is_pid_live_owner(owner_pid, start_ticks, cmdline, proc_root=proc_root, kill_fn=kill_fn):

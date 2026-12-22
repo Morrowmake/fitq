@@ -444,7 +444,7 @@ def _merge_files(out: Path, jobs: list, procs: int | None, done, *, prune_shards
 
 def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text: dict, seed: int,
                      kl_mask: torch.Tensor | None = None, valid_mask: torch.Tensor | None = None,
-                     domain_scales: torch.Tensor | None = None) -> None:
+                     domain_scales: torch.Tensor | None = None, extra_fields: dict | None = None) -> None:
     N, S = ids.shape
     sig = {k: mans[0]["signature"][k] for k in ("builder", "version", "model", "seq_len", "seed")}
     sig.update(text=dict(text), rows=N, rows_sha256=ids_sha256(ids))
@@ -476,6 +476,8 @@ def _merged_manifest(out: Path, mans: list, files: dict, ids: torch.Tensor, text
             if domain_scales is not None
             else hashlib.sha256(":".join(str(m.get("domain_weight_sha256") or "") for m in mans).encode()).hexdigest()
         )
+    if extra_fields:
+        man.update(extra_fields)
     _atomic_json(out / "manifest.json", man)
 
 

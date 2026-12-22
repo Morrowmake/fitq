@@ -1552,8 +1552,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             ce_acc=st["ce_acc"], ce_mtp_acc=st["ce_mtp_acc"], min_bwd_layer=min_bwd_layer,
         )
         tag_c = "" if is_seg else ctag()
-        if not is_seg and (nxt.get("phase") == "fwd" or need_per_layer_unlink):
-            _drain_saves(0)
+        _drain_saves(0)
         done_step("bwd", ts, **nxt)
         if need_per_layer_unlink:
             unlinked_carry = False
@@ -1723,6 +1722,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         else:
             denom = N * (S - 1 if is_mtp else S)
         ce_upd = ({ce_key: ce / denom} if last_chunk() else {acc_key: [ce]})
+        if is_mtp:
+            _drain_saves(0)
         done_step(kind, ts, **_next_hout_step(
             HoutPhase.MTP if is_mtp else HoutPhase.HEAD, cur_next=A, gpar=st["gpar"],
             chunk=st["chunk"], A=A, nchunks=nchunks, mtp=mtp,
@@ -1968,8 +1969,9 @@ def _main_impl(argv=None) -> int:
         except Budget as e:
             log(str(e))
             return 3
-        from fitq.convert.shared_experts import cleanup_shared_experts_dirs
-        cleanup_shared_experts_dirs([a.out, Path(a.out).parent, *(Path(x).parent for x in a.merge)])
+        if (Path(a.out) / "manifest.json").is_file():
+            from fitq.convert.shared_experts import cleanup_shared_experts_dirs
+            cleanup_shared_experts_dirs([a.out, Path(a.out).parent, *(Path(x).parent for x in a.merge)])
         return 0   # finished, or stopped by the stop file (no manifest yet: rerun)
     if a.follow or a.consume or a.block_work or (a.prune_shards and not a.merge):
         p.error("--follow / --consume / --block-work / --prune-shards need --merge")

@@ -539,12 +539,30 @@ def run_parallel_shard_merge(
                         continue
                     if not is_hout and s_out and sh.get("shard") and "/" in str(sh["shard"]):
                         si_s, sn_s = str(sh["shard"]).split("/", 1)
-                        if (sf_p := Path(s_out) / f"shard_{si_s}_of_{sn_s}.json").is_file():
-                            try:
-                                json.loads(sf_p.read_text(encoding="utf-8"))
+                        cand_names = (
+                            (f"hybrid_shard_{si_s}_of_{sn_s}.json", f"shard_{si_s}_of_{sn_s}.json")
+                            if "hybrid" in str(mod)
+                            else (f"shard_{si_s}_of_{sn_s}.json", f"hybrid_shard_{si_s}_of_{sn_s}.json")
+                        )
+                        skip_shard = False
+                        for cname in cand_names:
+                            sf_p = Path(s_out) / cname
+                            if not sf_p.is_file():
                                 continue
-                            except (OSError, json.JSONDecodeError):
+                            try:
+                                sdoc = json.loads(sf_p.read_text(encoding="utf-8"))
+                                if (
+                                    isinstance(sdoc, dict)
+                                    and int(sdoc.get("shard", -1)) == int(si_s)
+                                    and int(sdoc.get("num_shards", -1)) == int(sn_s)
+                                    and bool(sdoc.get("schema") or sdoc.get("format"))
+                                ):
+                                    skip_shard = True
+                                    break
+                            except (OSError, json.JSONDecodeError, TypeError, ValueError):
                                 pass
+                        if skip_shard:
+                            continue
                     env_i = dict(extra_env or {})
                     gid = sh.get("gpu")
                     if gid is not None:
@@ -652,10 +670,15 @@ def atomic_hash_torch_save(
     fsync: bool = False,
 ) -> str:
     """Save ``obj`` via ``torch.save`` while hashing bytes in-memory, then atomically replace ``dst_path``."""
+    import threading
     import torch
 
     dst = Path(dst_path)
-    tmp = Path(tmp_path) if tmp_path is not None else dst.with_name(dst.name + ".tmp")
+    tmp = (
+        Path(tmp_path)
+        if tmp_path is not None
+        else dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    )
     h = hashlib.sha256()
 
     class _HashWriter:
@@ -669,10 +692,14 @@ def atomic_hash_torch_save(
         def tell(self):
             return self._f.tell()
 
-    with open(tmp, "wb") as fh:
-        torch.save(obj, _HashWriter(fh))
-        if fsync:
-            fh.flush()
-            os.fsync(fh.fileno())
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as fh:
+            torch.save(obj, _HashWriter(fh))
+            if fsync:
+                fh.flush()
+                os.fsync(fh.fileno())
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     return h.hexdigest()

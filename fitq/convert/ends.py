@@ -88,11 +88,15 @@ def save_head_hessian(work_dir, S: torch.Tensor, n: int, rows: int, seq_len: int
     if p.exists():
         return
     tmp = p.with_name(p.name + f".{os.getpid()}.tmp")
-    torch.save(dict(He=S.double().cpu(), Ho=torch.zeros_like(S, dtype=torch.float64, device="cpu"), ne=int(n), no=0,
-                    rows=int(rows), stride=1, rows_of=int(rows), seq_len=seq_len, D=int(S.shape[0]),
-                    split_rel_frobenius=None, split_norm_ratio=None, text_id=None, ids_sha256=None,
-                    source="fitq.convert.ends.convert_ends (single sum over every base row)"), tmp)
-    os.replace(tmp, p)
+    try:
+        torch.save(dict(He=S.double().cpu(), Ho=torch.zeros_like(S, dtype=torch.float64, device="cpu"), ne=int(n), no=0,
+                        rows=int(rows), stride=1, rows_of=int(rows), seq_len=seq_len, D=int(S.shape[0]),
+                        split_rel_frobenius=None, split_norm_ratio=None, text_id=None, ids_sha256=None,
+                        source="fitq.convert.ends.convert_ends (single sum over every base row)"), tmp)
+        os.replace(tmp, p)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     log(f"  head Hessian kept: {p} ({int(n)} tokens)")
 
 

@@ -35,11 +35,20 @@ _TOOL_VER_CACHE: dict[tuple[str, str], str | None] = {}
 
 
 def _is_post_convert_resume(plan: dict, *, plan_signature_fn: Callable[[dict], str]) -> bool:
-    """True only when ``pipeline_state.json`` matches ``plan`` and the ``convert`` stage already finished."""
+    """True when ``pipeline_state.json`` matches ``plan`` and ``out`` belongs to this resumable run.
+
+    Permits:
+      - ``convert`` already marked ``done`` in ``pipeline_state.json`` (post-convert verify/eval resume);
+      - crash right after ``driver.py`` published ``fitq_manifest.json`` & marked ``state.json`` ``phase='done'``
+        before ``quantize.py`` updated ``pipeline_state.json``;
+      - crash mid-publish (``state.json`` ``phase='write'`` with uncommitted partial shards and no ``fitq_manifest.json``).
+    Never permits overwriting an unrelated checkpoint or a conflicting ``fitq_manifest.json``.
+    """
     work = plan.get("work")
     if not work:
         return False
-    state_path = Path(work) / "pipeline_state.json"
+    work_p = Path(work)
+    state_path = work_p / "pipeline_state.json"
     if not state_path.is_file():
         return False
     try:
@@ -51,7 +60,31 @@ def _is_post_convert_resume(plan: dict, *, plan_signature_fn: Callable[[dict], s
     if prev.get("signature") != plan_signature_fn(plan):
         return False
     conv_st = ((prev.get("stages") or {}).get("convert") or {}).get("state")
-    return conv_st == "done"
+    if conv_st == "done":
+        return True
+    if conv_st not in ("running", "paused", "failed"):
+        return False
+    conv_state_p = work_p / "state.json"
+    if not conv_state_p.is_file():
+        return False
+    try:
+        cst = json.loads(conv_state_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return False
+    if not isinstance(cst, dict):
+        return False
+    out_raw = plan.get("out")
+    if not out_raw:
+        return False
+    out_p = Path(out_raw)
+    out_dir = out_p.parent if out_p.name == "fitq_manifest.json" else out_p
+    has_manifest = (out_dir / "fitq_manifest.json").is_file()
+    phase = cst.get("phase")
+    if phase == "done" and has_manifest:
+        return True
+    if phase == "write" and not has_manifest:
+        return True
+    return False
 
 
 def check_out_overwrite_preflight(plan: dict, *, plan_signature_fn: Callable[[dict], str]) -> None:

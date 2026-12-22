@@ -431,11 +431,15 @@ def save_shard_payload(path: Path, meta: dict[str, Any], arrays: dict[str, np.nd
     """Atomically save a shard payload ``.npz`` (metadata JSON + active-token arrays)."""
     dst = Path(path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp = dst.with_name(dst.name + ".tmp")
+    tmp = dst.with_name(f"{dst.name}.{os.getpid()}.tmp")
     meta_bytes = np.frombuffer(json.dumps(meta, sort_keys=True).encode("utf-8"), dtype=np.uint8)
-    with open(tmp, "wb") as fh:
-        np.savez(fh, meta_json=meta_bytes, **arrays)
-    os.replace(tmp, dst)
+    try:
+        with open(tmp, "wb") as fh:
+            np.savez(fh, meta_json=meta_bytes, **arrays)
+        os.replace(tmp, dst)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 def load_shard_payload(path: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:

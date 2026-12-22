@@ -820,7 +820,10 @@ def _verify_prebuilt_calib_dir(calib_dir: Path) -> dict:
             fp = calib_dir / fname
             if not fp.is_file():
                 raise IngestError(f"prebuilt calibration dir {calib_dir} manifest declares {fname} but file is missing")
-            t = torch.load(fp, map_location="cpu", weights_only=True)
+            try:
+                t = torch.load(fp, map_location="cpu", weights_only=True)
+            except Exception as e:
+                raise IngestError(f"prebuilt calibration file {fp} is unreadable or corrupted: {e}") from e
             if not isinstance(t, torch.Tensor):
                 raise IngestError(f"prebuilt calibration file {fp} is not a Tensor")
             arr = t.detach().cpu().contiguous()

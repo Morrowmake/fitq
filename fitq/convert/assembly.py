@@ -84,9 +84,9 @@ def resolve_auto_stream_roots(
         if auto_dir is not None and not auto_dir.is_dir() and not resumed:
             rec.unlink(missing_ok=True)
         else:
-            if auto_dir is not None and auto_dir.is_dir() and not is_worker:
-                from fitq.convert.runtime.ux import write_shm_owner_meta
-                write_shm_owner_meta(auto_dir, kind="streams")
+            if auto_dir is not None and auto_dir.is_dir():
+                from fitq.convert.runtime.ux import register_shm_owner
+                register_shm_owner(auto_dir, kind="streams")
             return {0: r0, 1: r1}, auto_dir
     disk_dir = Path(tdir) / "streams"
     if disk_dir.is_dir() and any(disk_dir.glob("*.h[01].bin")):
@@ -920,8 +920,10 @@ def assemble_and_write(
                 copy_source_files(a.model, folder, src_files)
             else:
                 non_cfg = {k: v for k, v in src_files.items() if k != "config.json"}
+                from fitq.convert.runtime.atomic import atomic_write_bytes
+
                 copy_source_files(a.model, folder, non_cfg)
-                (folder / "config.json").write_bytes(v2_config_bytes)
+                atomic_write_bytes(folder / "config.json", v2_config_bytes)
                 check_source_files({"source_files": src_files}, str(folder), folder)
 
         stats_extra = None
@@ -1054,6 +1056,13 @@ def assemble_and_write(
                       and not (role == "head" and arch.tied)):
                     raise RuntimeError(f"checkpoint tensor {k} (role {role}, kind {kind}) was not written")
 
+        if verify_prepacked and state.get("phase") == "write" and not (folder / MANIFEST_NAME).exists():
+            # Clean up uncommitted partial shards/index left if an earlier run crashed mid-DirectWriter.finish().
+            from fitq.format.writer import find_existing_checkpoint_files
+
+            for stale_out in find_existing_checkpoint_files(folder):
+                if stale_out.name != MANIFEST_NAME and stale_out.is_file():
+                    stale_out.unlink(missing_ok=True)
         # Written once (no spool): prepacked sources skip pass-1 payload read & double pack/hash; verify_prepacked=False
         # trusts records just packed by save_prepacked_source in this process, while resumed runs re-verify disk blobs.
         w = DirectWriter(out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)

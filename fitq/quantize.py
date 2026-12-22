@@ -1752,8 +1752,8 @@ def main(argv: list[str] | None = None) -> int:
     except QuantizeError as e:
         print(f"fitq quantize: {e}", file=sys.stderr)
         return 2
-    from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
-    reap_stale_fitq_shm()
+    from fitq.convert.runtime.ux import collect_resumable_shm_paths, reap_stale_fitq_shm, shm_signal_guard
+    reap_stale_fitq_shm(preserve=collect_resumable_shm_paths(Path(plan["work"])))
     try:
         pf_info = automap.inspect_model(
             Path(plan["model"]), model_settings=getattr(a, "model_settings", None), fmt=DEFAULT_FORMAT,
@@ -1845,44 +1845,57 @@ def main(argv: list[str] | None = None) -> int:
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))
             elif sname == "convert":
-                req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
-                if req_loop_b > 0:
-                    c_argv_p = stage.get("argv") or []
-                    conv_work_p = (Path(c_argv_p[c_argv_p.index("--work") + 1])
-                                   if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p)) else work_dir)
-                    if not (conv_work_p / "state.json").is_file():
-                        free_b = _free_disk_bytes(conv_work_p)
-                        if free_b is not None and req_loop_b > 0.95 * free_b:
-                            return _fail_stage(
-                                sname,
-                                f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
-                                f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
-                                f"Point --work to a larger filesystem or reduce --calib-rows.",
+                c_argv_p = stage.get("argv") or []
+                conv_work_p = (Path(c_argv_p[c_argv_p.index("--work") + 1])
+                               if ("--work" in c_argv_p and c_argv_p.index("--work") + 1 < len(c_argv_p)) else work_dir)
+                _conv_done_recovered = False
+                if (conv_work_p / "state.json").is_file() and (out_dir / "fitq_manifest.json").is_file():
+                    try:
+                        _cst = json.loads((conv_work_p / "state.json").read_text(encoding="utf-8"))
+                        _cman = json.loads((out_dir / "fitq_manifest.json").read_text(encoding="utf-8"))
+                        if isinstance(_cst, dict) and _cst.get("phase") == "done" and isinstance((_cman.get("meta") or {}).get("signature"), str):
+                            _conv_done_recovered = True
+                    except (OSError, json.JSONDecodeError, TypeError):
+                        _conv_done_recovered = False
+                if _conv_done_recovered:
+                    print("[fitq quantize] stage convert already published fitq_manifest.json (recovering pipeline_state.json)", flush=True)
+                    rc = 0
+                else:
+                    req_loop_b = int(stage.get("looped_scratch_bytes") or 0)
+                    if req_loop_b > 0:
+                        if not (conv_work_p / "state.json").is_file():
+                            free_b = _free_disk_bytes(conv_work_p)
+                            if free_b is not None and req_loop_b > 0.95 * free_b:
+                                return _fail_stage(
+                                    sname,
+                                    f"looped convert requires ~{req_loop_b / 1e9:.1f} GB scratch disk for work/loop + streams "
+                                    f"under {conv_work_p}, but only {free_b / 1e9:.1f} GB is free. "
+                                    f"Point --work to a larger filesystem or reduce --calib-rows.",
+                                )
+                    try:
+                        mg = stage.get("multi_gpu")
+                        if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
+                            rc = _run_moe_lead_workers(
+                                stage, plan_map_result_path if has_plan_map else None,
+                                extra_env=ram_env or None,
                             )
-                try:
-                    mg = stage.get("multi_gpu")
-                    if mg and mg["mode"] in ("moe_lead_workers", "dense_lead_workers", "looped_moe_lead_workers"):
-                        rc = _run_moe_lead_workers(
-                            stage, plan_map_result_path if has_plan_map else None,
-                            extra_env=ram_env or None,
-                        )
-                    else:
-                        if mg:
-                            kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
-                            print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
-                                  f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
-                        stage_argv = (
-                            _patch_convert_argv_from_plan_map(
-                                stage["argv"], plan_map_result_path, required=True,
-                                effort_auto=bool(stage.get("effort_auto", False)),
-                                head_explicit=bool(stage.get("head_explicit", False)),
+                        else:
+                            if mg:
+                                kind_lbl = "looped model" if mg["mode"] == "looped_single_gpu" else "dense model"
+                                print(f"[fitq quantize] {kind_lbl}: running convert on GPU {mg['gpus'][0]} "
+                                      f"(H_out & sensitivity used all {len(mg['all_gpus'])} GPUs)", flush=True)
+                            stage_argv = (
+                                _patch_convert_argv_from_plan_map(
+                                    stage["argv"], plan_map_result_path, required=True,
+                                    effort_auto=bool(stage.get("effort_auto", False)),
+                                    head_explicit=bool(stage.get("head_explicit", False)),
+                                )
+                                if has_plan_map else stage["argv"]
                             )
-                            if has_plan_map else stage["argv"]
-                        )
-                        env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
-                        rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
-                except QuantizeError as e:
-                    return _fail_stage(sname, str(e))
+                            env_c = ({**ram_env, **_gpu_env(mg["gpus"][0])} if mg else (dict(single_gpu_env) or None))
+                            rc = _run_stage_subprocess(stage["module"], stage_argv, extra_env=env_c)
+                    except QuantizeError as e:
+                        return _fail_stage(sname, str(e))
             elif sname in ("eval", "heal"):
                 ev_env = ({**ram_env, **_gpu_env(",".join(gpus))} if len(gpus) > 1 else (dict(single_gpu_env) or None))
                 rc = _run_stage_subprocess(stage["module"], stage["argv"], extra_env=ev_env)

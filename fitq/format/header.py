@@ -1533,11 +1533,13 @@ def weights_sha256_of(path) -> str:
 
 def write_stats_sidecar(folder, stats, *, extra: dict | None = None) -> dict:
     """Write the FITQ 2.0 stats sidecar STATS_NAME (canonical JSON of {"stats": stats}) into `folder`."""
+    from fitq.convert.runtime.atomic import atomic_write_bytes
+
     p = Path(folder) / STATS_NAME
     payload = {"stats": stats}
     if extra:
         payload.update(extra)
-    p.write_bytes(canonical_json(payload).encode("ascii"))
+    atomic_write_bytes(p, canonical_json(payload).encode("ascii"))
     return _file_entry(p)
 
 

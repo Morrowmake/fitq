@@ -627,7 +627,11 @@ def main(argv=None):
         and (a.expert_workers or a.worker or a.capture_shards > 1)
         and a.offload_experts != "never"
     ):
-        from fitq.convert.runtime.ux import reap_stale_fitq_shm as _reap_shm, register_shm_cleanup_path as _reg_shm
+        from fitq.convert.runtime.ux import (
+            collect_resumable_shm_paths as _resumable_shm,
+            reap_stale_fitq_shm as _reap_shm,
+            register_shm_cleanup_path as _reg_shm,
+        )
         from fitq.convert.shared_experts import (
             SharedExpertPrepopulator,
             estimate_layer_expert_bytes,
@@ -635,19 +639,7 @@ def main(argv=None):
         )
 
         if not a.worker:
-            from fitq.convert.runtime.workers import PLACEMENT as _STREAM_PLACEMENT
-            _preserve_shm: set[Path] = set()
-            _place_p = tdir / "streams" / _STREAM_PLACEMENT
-            if _place_p.is_file():
-                try:
-                    _pdoc = json.loads(_place_p.read_text(encoding="utf-8"))
-                    if isinstance(_pdoc, dict):
-                        for _pk in ("h0", "h1"):
-                            if _pdoc.get(_pk):
-                                _preserve_shm.add(Path(_pdoc[_pk]))
-                except (OSError, json.JSONDecodeError, TypeError):
-                    pass
-            _reap_shm(preserve=_preserve_shm)
+            _reap_shm(preserve=_resumable_shm(work, tdir))
         _est_shared_ex_b = estimate_layer_expert_bytes(arch)
         shared_expert_store, shared_experts_shm_dir = resolve_shared_experts_store(
             tdir=tdir,
@@ -1482,9 +1474,10 @@ def main(argv=None):
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
         atomic_write_json(work / "lead.ready", {"pid": os.getpid(), "sig": sig, "boot": state.get("lead_boot")})
-    from fitq.convert.runtime.ux import RollingProgress, reap_stale_fitq_shm, shm_signal_guard
-    if not a.worker and not (resumed and auto_shm_dir is not None):
-        reap_stale_fitq_shm()
+    from fitq.convert.runtime.ux import RollingProgress, collect_resumable_shm_paths, reap_stale_fitq_shm, shm_signal_guard
+    if not a.worker:
+        _keep_shm = collect_resumable_shm_paths(work, tdir) | {p for p in (auto_shm_dir, shared_experts_shm_dir) if p is not None}
+        reap_stale_fitq_shm(preserve=_keep_shm)
     layer_prog = RollingProgress(max(1, last_app + 1), disk_path=folder, unit="layer")
     if (auto_shm_dir is not None or shared_experts_shm_dir is not None) and not a.worker:
         _shm_cm = shm_signal_guard(())

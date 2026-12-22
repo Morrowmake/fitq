@@ -443,8 +443,12 @@ def save_prepacked_source(
     save_as_dict = (not is_single or stats is not None) if as_dict is None else bool(as_dict)
     obj = {"records": packed, "stats": dict(stats or {})} if save_as_dict else packed[0]
     tmp = src.with_name(f".{src.name}.tmp.{os.getpid()}")
-    torch.save(obj, tmp)
-    os.replace(tmp, src)
+    try:
+        torch.save(obj, tmp)
+        os.replace(tmp, src)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
     if write_sidecar:
         write_plan_sidecar(src, packed, names)
     return src

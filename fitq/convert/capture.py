@@ -803,8 +803,13 @@ class SpilledCalls:
             idx["topup_start"] = int(self.topup_start)
         if self.topup_quota is not None:
             idx["topup_quota"] = int(self.topup_quota)
-        torch.save(idx, p.with_name(p.name + ".tmp"))
-        os.replace(p.with_name(p.name + ".tmp"), p)
+        tmp = p.with_name(f"{p.name}.{os.getpid()}.tmp")
+        try:
+            torch.save(idx, tmp)
+            os.replace(tmp, p)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
 
 
 def _parts(call: tuple) -> list:
