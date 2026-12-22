@@ -2,9 +2,9 @@
 
 The bundled FITQ default corpora described by `default_corpora_manifest.json` consist of:
 
-- **`default_calib.jsonl.gz` (v5):** `2,409` records across 6 equal-weight English domains (`agentic`: 491, `chat`: 472, `code`: 550, `prose`: 123, `stem`: 161, `structured`: 612).
-- **`default_eval.jsonl.gz` (v5):** `230` held-out records across 6 equal-weight English domains (`agentic`: 50, `chat`: 36, `code`: 49, `prose`: 10, `stem`: 24, `structured`: 61; including 22 long-context records in `long_agentic_swe`, `long_code_trees`, and `long_papers_qa`).
-- **`self_calib_seeds.jsonl.gz` (v5):** `1,950` user-prompt seeds (`1,750` `self_calib_v5` + `200` held-out `self_eval_v5`) across 5 equal-weight interactive English domains (`agentic`: 390, `chat`: 390, `code`: 390, `stem`: 390, `structured`: 390; with long-context prompts folded into their natural domains and `prose` supplied via external anchor blending).
+- **`default_calib.jsonl.gz` (v5):** `3,211` records across 7 equal-weight domains (`agentic`: 491, `chat`: 472, `code`: 550, `multilingual`: 802, `raw_anchor`: 123, `stem`: 161, `structured`: 612).
+- **`default_eval.jsonl.gz` (v5):** `288` held-out records across 7 equal-weight domains (`agentic`: 50, `chat`: 36, `code`: 49, `multilingual`: 58, `raw_anchor`: 10, `stem`: 24, `structured`: 61; including 22 long-context records in `long_agentic_swe`, `long_code_trees`, and `long_papers_qa`).
+- **`self_calib_seeds.jsonl.gz` (v5):** `2,340` user-prompt seeds (`2,100` `self_calib_v5` + `240` held-out `self_eval_v5`) across 6 equal-weight interactive v5 domains (`agentic`: 390, `chat`: 390, `code`: 390, `multilingual`: 390, `stem`: 390, `structured`: 390; with long-context prompts folded into their natural domains and `raw_anchor` supplied via external anchor blending).
 
 These partitions consist primarily of **third-party permissively licensed open datasets** (and open-model responses grounded in permissive upstream seeds), plus original Morrowmake records (`Apache-2.0`). Third-party datasets remain governed by their original upstream licenses listed below.
 

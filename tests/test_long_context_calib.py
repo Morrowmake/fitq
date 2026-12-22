@@ -299,7 +299,7 @@ def test_long_context_v5_scattered_domains_round_robin(tmp_path: Path):
     """When no dedicated long_context domain exists (v5 schema), long rows stratify round-robin across all domains."""
     model_dir = _make_fake_model_dir(tmp_path / "model_v5")
     recs = []
-    domains = ["agentic", "chat", "code", "prose", "stem", "structured"]
+    domains = ["agentic", "chat", "code", "raw_anchor", "stem", "structured"]
     for dom in domains:
         # Short docs
         for i in range(6):

@@ -114,14 +114,14 @@ def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
 
 
 def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
-    """Bundled 1,950-seed v5 bank (1,750 calib + 200 held-out eval) satisfies 5-domain English balance
-    (350 calib / 40 eval per domain), code language caps (<=20.5%), 100% native OpenAI tools schemas
+    """Bundled 2,340-seed v5 bank (2,100 calib + 240 held-out eval) satisfies 6-domain balance (350 calib /
+    40 eval per domain), code language caps (<=20.5%), 11 human langs, 100% native OpenAI tools schemas
     on agentic seeds, prefix balance, and 0 exact / 150-char / 20-char user-prompt overlap vs
     default_eval + default_calib (with planted controls)."""
     from fitq.text.schema import CANONICAL_V5_CHAT_DOMAINS
 
     seeds = sc.load_prompt_seeds()
-    assert len(seeds) == 1750
+    assert len(seeds) == 2100
     ids = [s["id"] for s in seeds]
     assert len(ids) == len(set(ids))
 
@@ -131,7 +131,7 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     # Every seed MUST end on a user prompt with 0 off-policy assistant/tool turns (only system/user roles)
     all_seeds = sc.load_prompt_seeds(split="all")
     eval_seeds = sc.load_prompt_seeds(split="eval")
-    assert len(seeds) == 1750 and len(eval_seeds) == 200 and len(all_seeds) == 1950
+    assert len(seeds) == 2100 and len(eval_seeds) == 240 and len(all_seeds) == 2340
     for s in all_seeds:
         assert len(s["messages"]) >= 1
         roles = [str(m["role"]).strip().lower() for m in s["messages"]]
@@ -159,7 +159,12 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     for lang, n in code_langs.items():
         assert n / cats_all["code"] <= 0.205, f"code sub_lang {lang} exceeds 20.5%: {n}/{cats_all['code']}"
 
-    # Zero cloned "(Scenario #...)" prompts and zero unfilled template placeholders across all 1,950 seeds
+    # Multilingual coverage across all 11 languages
+    multi_langs = Counter(s.get("sub_lang") for s in all_seeds if s["category"] == "multilingual")
+    assert set(multi_langs.keys()) == {"zh", "ja", "ko", "es", "fr", "de", "ru", "ar", "hi", "pt", "vi"}
+    assert all(v >= 14 for v in multi_langs.values()), f"sparse multilingual counts: {multi_langs}"
+
+    # Zero cloned "(Scenario #...)" prompts and zero unfilled template placeholders across all 2,340 seeds
     import re
     clone_re = re.compile(r"\(Scenario\s*#\d+", re.I)
     ph_re = re.compile(r"\[(?:city_name|forbidden_words|address|venue|budget|partners|destination|customer name)\]", re.I)
@@ -189,14 +194,19 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
         p_cats = Counter(s["category"] for s in pref)
         assert set(p_cats.keys()) == set(CANONICAL_V5_CHAT_DOMAINS)
         assert len({s["sub_lang"] for s in pref if s["category"] == "code" and s.get("sub_lang")}) >= 7
+        assert len({s["sub_lang"] for s in pref if s["category"] == "multilingual" and s.get("sub_lang")}) >= 8
 
     for preset_name, want_n in (("fast", 300), ("standard", 600), ("large", 1200)):
         sel = sc.select_balanced_prompts(seeds, want_n, seed=0)
         assert len(sel) == want_n
         sel_cats = Counter(s["category"] for s in sel)
-        assert dict(sel_cats) == {d: want_n // 5 for d in CANONICAL_V5_CHAT_DOMAINS}
+        assert dict(sel_cats) == {d: want_n // 6 for d in CANONICAL_V5_CHAT_DOMAINS}
         sel_code = Counter(s["sub_lang"] for s in sel if s["category"] == "code" and s.get("sub_lang"))
         assert len(sel_code) >= 10
+        sel_multi = Counter(s["sub_lang"] for s in sel if s["category"] == "multilingual" and s.get("sub_lang"))
+        assert len(sel_multi) == 11
+        if want_n >= 600:
+            assert min(sel_multi.values()) >= 5
 
     # Leak-disjointness vs BOTH default_eval.jsonl.gz AND default_calib.jsonl.gz WITH planted-leak controls!
     eval_path = ingest.DEFAULT_EVAL_PATH
@@ -222,7 +232,7 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     with gzip.open(eval_path, "rt", encoding="utf-8") as f:
         for line in f:
             eval_texts.append(_flatten_text(json.loads(line)))
-    assert len(eval_texts) == 230
+    assert len(eval_texts) == 288
     ev_exact, ev_sh = _count_overlaps(eval_texts)
     assert ev_exact == 0 and ev_sh == 0, f"leak detected vs default_eval: exact={ev_exact}, sh150={ev_sh}"
 
@@ -230,7 +240,7 @@ def test_bundled_seeds_diversity_schemas_and_leak_disjointness():
     with gzip.open(calib_path, "rt", encoding="utf-8") as f:
         for line in f:
             calib_texts.append(_flatten_text(json.loads(line)))
-    assert len(calib_texts) == 2409
+    assert len(calib_texts) == 3211
     cal_exact, _cal_sh = _count_overlaps(calib_texts)
     assert cal_exact == 0, f"exact leak detected vs default_calib: exact={cal_exact}"
 
@@ -525,7 +535,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
         assert isinstance(asst.get("tool_calls"), list) and len(asst["tool_calls"]) == 1
 
     code_recs = [r for r in on_policy if r["category"] == "code"]
-    assert len(code_recs) == 4 and all(r.get("sub_lang") for r in code_recs)
+    assert len(code_recs) == 3 and all(r.get("sub_lang") for r in code_recs)
     assert any("reasoning_content" in r["messages"][-1] for r in on_policy)
     assert any("reasoning_content" not in r["messages"][-1] for r in on_policy)
 
@@ -538,9 +548,11 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
     assert rep["eos_gate_passed"] is True
     assert rep["max_think_chars"] == sc.DEFAULT_MAX_THINK_CHARS == 4800
     assert set(rep["thinking_modes"].keys()) == {"low", "off"}
-    assert "sub_domains" in rep and len(rep["sub_domains"]) == 5
+    assert "sub_domains" in rep and len(rep["sub_domains"]) == 6
 
     # Plug generated calib_own.jsonl.gz STRAIGHT into fitq.text.ingest!
+    from fitq.text.schema import CANONICAL_V4_DOMAINS
+
     tok = _IngestToolsTok()
     ing_out = tmp_path / "ingested_calib"
     ing_res = ingest.ingest_calibration_text(
@@ -554,7 +566,7 @@ def test_end_to_end_concurrent_generation_anchor_and_ingest(tmp_path: Path, monk
     )
     man = ing_res["manifest"]
     assert man["rows"] == 14
-    assert len(man["categories"]) >= 5
+    assert len(man["categories"]) >= 6
     assert tok.tools_rendered >= 4
     assert tok.thinking_enabled_calls >= 1
 
@@ -1370,9 +1382,18 @@ def test_stratified_sub_domain_and_sub_lang_proportional_across_counts():
                     f"count={want_n} {cat}/{sd}: got {sel_sds[sd]}, expected ~{expected:.2f}"
                 )
 
-        # Code sub_lang balance preserved alongside sub_domain proportionality
+        # Code & multilingual sub_lang balance preserved alongside sub_domain proportionality
         code_sl = Counter(s["sub_lang"] for s in selected if s["category"] == "code" and s.get("sub_lang"))
         assert len(code_sl) >= 10
+        multi_sl = Counter(s["sub_lang"] for s in selected if s["category"] == "multilingual" and s.get("sub_lang"))
+        if want_n >= 300:
+            assert len(multi_sl) == 11
+        else:
+            assert len(multi_sl) >= 10
+        if want_n <= 600:
+            assert min(multi_sl.values()) >= 1
+        else:
+            assert min(multi_sl.values()) >= 10
 
     # Tiny sub-domain guaranteed >= 1 whenever q >= n_subdomains, plus graceful fallback with missing keys
     tiny_pool = [
@@ -1534,11 +1555,14 @@ def test_default_mixed_turns_and_native_multilingual_followups(tmp_path: Path):
     assert sc.DEFAULT_TURNS == 1
     assert sc.DEFAULT_MIN_DOC_TOKENS == 1600
 
-    # 1. Verify custom multilingual prompts across all 11 supported languages map to native-language follow-ups
-    langs = {"ar", "zh", "es", "ja", "fr", "de", "ru", "ko", "pt", "hi", "vi"}
+    # 1. Verify every bundled multilingual seed sub_lang maps to a native-language follow-up
+    all_seeds = sc.load_prompt_seeds()
+    ml_seeds = [s for s in all_seeds if s["category"] == "multilingual"]
+    langs = {str(s.get("sub_lang") or "").strip().lower() for s in ml_seeds}
+    assert langs == {"ar", "zh", "es", "ja", "fr", "de", "ru", "ko", "pt", "hi", "vi"}
     english_fallbacks = set(sc._DOMAIN_FOLLOWUP_PROMPTS["multilingual"])
     for lang in sorted(langs):
-        sample = {"id": f"custom_ml_{lang}", "category": "multilingual", "sub_lang": lang, "messages": [{"role": "user", "content": "hi"}]}
+        sample = next(s for s in ml_seeds if str(s.get("sub_lang") or "").strip().lower() == lang)
         fu = sc.build_followup_turns(sample, {"role": "assistant", "content": "ok"})
         assert len(fu) == 1 and fu[0]["role"] == "user"
         assert fu[0]["content"] not in english_fallbacks, f"lang={lang} fell back to English!"
@@ -1686,7 +1710,7 @@ def test_self_calib_eval_out_generates_disjoint_on_policy_eval_split(tmp_path: P
     ev_ids = {r["id"] for r in ev_rows}
     assert cal_ids.isdisjoint(ev_ids)
     assert all(r["id"].startswith("self_eval_v5_") for r in ev_rows)
-    assert set(r["category"] for r in ev_rows) == {"agentic", "code", "chat", "stem", "structured"}
+    assert set(r["category"] for r in ev_rows) == {"agentic", "code", "chat", "multilingual", "stem", "structured"}
     assert any(
         any(m.get("reasoning_content") for m in r["messages"] if m.get("role") == "assistant")
         for r in ev_rows

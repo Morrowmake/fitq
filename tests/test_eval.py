@@ -975,7 +975,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert DEFAULT_EVAL_ROWS == 72
     assert DEFAULT_LONG_EVAL_ROWS == 12
     assert FULL_EVAL_PER_SUB_DOMAIN == 20
-    assert EVAL_PRESETS == {"full": 230}
+    assert EVAL_PRESETS == {"full": 288}
     assert "fast" not in EVAL_PRESETS
     assert set(LONG_EVAL_SUB_DOMAINS) == {
         "long_agentic_swe",
@@ -988,13 +988,14 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
         "agentic",
         "code",
         "chat",
+        "multilingual",
         "stem",
         "structured",
-        "prose",
+        "raw_anchor",
     }
 
     assert resolve_eval_rows(None, None) == 72
-    assert resolve_eval_rows(None, "full") == 230
+    assert resolve_eval_rows(None, "full") == 288
     assert resolve_eval_rows(12, None) == 12
 
     # Planted faults: unknown preset, and combining --full with --rows MUST fail loudly
@@ -1003,7 +1004,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     with pytest.raises(EvalError, match="Unsupported eval preset"):
         resolve_eval_rows(None, "bogus")
     with pytest.raises(EvalError, match="Cannot combine --full"):
-        resolve_eval_rows(230, "full")
+        resolve_eval_rows(288, "full")
 
     p = build_parser()
     a_def = p.parse_args(["--orig", "m", "--quant", "q"])
@@ -1011,7 +1012,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert resolve_eval_rows(a_def.rows, "full" if a_def.full else None) == 72
     a_full = p.parse_args(["--orig", "m", "--quant", "q", "--full"])
     assert a_full.full is True
-    assert resolve_eval_rows(a_full.rows, "full" if a_full.full else None) == 230
+    assert resolve_eval_rows(a_full.rows, "full" if a_full.full else None) == 288
     a_nolong = p.parse_args(["--orig", "m", "--quant", "q", "--no-long"])
     assert a_nolong.no_long is True
 
@@ -1062,9 +1063,9 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
     assert set(combined_def_doms.keys()) == set(STANDARD_EVAL_DOMAINS) | {"long_context"}
     assert info_d2["domains"] == {"long_context": 12}
 
-    # 2. --full 2-pass selection: 208 @ 4096 + 22 @ 16384 = 230 (exact full bundled v5 English corpus)
+    # 2. --full 2-pass selection: 266 @ 4096 + 22 @ 16384 = 288 (exact full bundled v5 corpus)
     _, _, _, info_f1 = _load_eval_tokens(
-        [def_src], tmp_path, max_rows=208, seq_len=DEFAULT_EVAL_SEQ_LEN,
+        [def_src], tmp_path, max_rows=266, seq_len=DEFAULT_EVAL_SEQ_LEN,
         score_tokens="auto", tokenizer=tok, exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
     )
     _, _, _, info_f2 = _load_eval_tokens(
@@ -1072,7 +1073,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
         seq_len=DEFAULT_LONG_EVAL_SEQ_LEN, score_tokens="auto", tokenizer=tok,
         include_sub_domains=LONG_EVAL_SUB_DOMAINS, override_category="long_context",
     )
-    assert info_f1["rows"] == 208
+    assert info_f1["rows"] == 266
     assert sorted(info_f1["domains"].keys()) == sorted(STANDARD_EVAL_DOMAINS)
     assert not (set(info_f1["sub_domains"].keys()) & set(LONG_EVAL_SUB_DOMAINS))
     assert info_f1["skipped_no_asst_docs"] == 0
@@ -1085,7 +1086,7 @@ def test_eval_presets_default_rows_and_conflict_refusal(tmp_path: Path):
         "long_papers_qa": 12,
     }
     assert info_f2["skipped_no_asst_docs"] == 0
-    assert info_f1["rows"] + info_f2["rows"] == 230
+    assert info_f1["rows"] + info_f2["rows"] == 288
 
 
 def test_eval_compare_stats_bootstrap_wilcoxon_cli_and_planted_faults(tmp_path: Path, capsys):
@@ -1367,7 +1368,7 @@ def test_eval_v4_seven_domains_21_subdomains_and_v2_compat(tmp_path: Path):
     # 1. Shared schema sanity
     assert len(CANONICAL_V4_DOMAINS) == 7
     assert sum(len(v) for v in CANONICAL_V4_SUB_DOMAINS.values()) == 21
-    assert LEGACY_DOMAIN_ALIASES == {"tools": "agentic", "math": "stem", "raw_anchor": "prose"}
+    assert LEGACY_DOMAIN_ALIASES == {"tools": "agentic", "math": "stem"}
     assert canonical_compare_domain("tools") == "agentic"
     assert canonical_compare_domain("math") == "stem"
     assert canonical_compare_domain("code") == "code"

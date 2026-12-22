@@ -258,10 +258,9 @@ def test_bundled_corpora_canonical_category_sub_domain_consistency():
     assert set(man["eval"]["records_by_domain"].keys()) == set(CANONICAL_V5_DOMAINS)
     assert set(man["self_calib_seeds"]["records_by_domain"].keys()) == set(CANONICAL_V5_CHAT_DOMAINS)
     assert man["calib"]["records_by_domain"]["agentic"] == 491
-    assert man["calib"]["records_by_domain"]["prose"] == 123
-    assert "multilingual" not in man["calib"]["records_by_domain"]
+    assert man["calib"]["records_by_domain"]["raw_anchor"] == 123
     assert "long_context" not in man["self_calib_seeds"]["records_by_domain"]
-    assert man["self_calib_seeds"]["records_by_split"] == {"self_calib_v5": 1750, "self_eval_v5": 200}
+    assert man["self_calib_seeds"]["records_by_split"] == {"self_calib_v5": 2100, "self_eval_v5": 240}
     assert man["self_calib_seeds"]["records_by_sub_domain"]["code_debug_recovery"] == 88
     assert man["self_calib_seeds"]["records_by_sub_domain"]["sql_debug_recovery"] == 60
     assert man["self_calib_seeds"]["records_by_sub_domain"]["yaml_config"] == 66

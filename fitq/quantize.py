@@ -96,7 +96,9 @@ DEFAULT_CALIB_TEXT = text_ingest.FALLBACK_HF_CALIB
 DEFAULT_DENSE_CALIB_ROWS = 128
 DEFAULT_DENSE_MAX_CALIB_ROWS = 256
 DEFAULT_MOE_BASE_CALIB_ROWS = 128
-DEFAULT_FITQ2_BASE_CALIB_ROWS = 256
+DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS = 512
+DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS = 256
+DEFAULT_FITQ2_BASE_CALIB_ROWS = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS
 MAX_AUTO_MOE_COVERAGE_ROWS = 2048
 
 
@@ -670,8 +672,8 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if used_default_text:
         if used_bundled_default:
             print(
-                "[fitq quantize] no --calib supplied; using bundled 6-domain default calibration corpus "
-                "(agentic/code/chat/prose/stem/structured; pass --calib for custom data)",
+                "[fitq quantize] no --calib supplied; using bundled 7-domain default calibration corpus "
+                "(agentic/code/chat/multilingual/raw_anchor/stem/structured; pass --calib for custom data)",
                 file=sys.stderr,
                 flush=True,
             )
@@ -837,7 +839,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
     elif not fast_conversion:
-        eff_calib_rows = DEFAULT_FITQ2_BASE_CALIB_ROWS
+        eff_calib_rows = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS if is_moe else DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS
     elif is_moe:
         eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
     else:
@@ -1324,7 +1326,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_core.add_argument("--eval", action="store_true",
                         help="Auto-run held-out accuracy evaluation after conversion -> <out>/eval_report.json")
     g_core.add_argument("--calib", dest="text", action="append", default=None, metavar="FILE",
-                        help="Custom general calibration data replacing the built-in 6-domain pack (repeatable)")
+                        help="Custom general calibration data replacing the built-in 7-domain pack (repeatable)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
     g_core.add_argument("--gpus", default="auto", metavar="auto|IDS", action=_ExplicitFlagAction,
                         help="GPUs to use: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
@@ -1699,7 +1701,7 @@ def main(argv: list[str] | None = None) -> int:
         probe_info=probe_info,
         fitq_fmt=str(plan.get("fitq_format") or DEFAULT_FORMAT),
     )
-    calib_parts = [", ".join(a.text) if a.text else "Built-in 6-domain pack (offline)"]
+    calib_parts = [", ".join(a.text) if a.text else "Built-in 7-domain pack (offline)"]
     if getattr(a, "personalize", None):
         calib_parts.append(f"personalized: {a.personalize}")
     calib_desc = " + ".join(calib_parts)
