@@ -537,8 +537,10 @@ def test_adaptive_vram_planner_64gb_vs_24gb(tmp_path: Path, monkeypatch):
         "model_type": "llama", "hidden_size": 7168, "intermediate_size": 22016, "num_hidden_layers": 52, "vocab_size": 166912,
     }), encoding="utf-8")
 
-    # Simulate 33B checkpoint packed uint8 size (33 GiB)
+    # Simulate 33B checkpoint packed uint8 size (33 GiB) on a discrete-GPU workstation with 128 GiB host RAM
     monkeypatch.setattr("fitq.heal.engine.estimate_checkpoint_q_bytes", lambda _p: (33 << 30, 52, False))
+    monkeypatch.setattr("fitq.heal.engine.is_unified_memory_device", lambda _d: False)
+    monkeypatch.setattr("fitq.heal.engine.available_host_ram_bytes", lambda **_kw: 128 << 30)
 
     # 24 GB RTX 3090 -> auto offload_q=True, micro_bs=1, ckpt_every=1
     monkeypatch.setattr("fitq.heal.engine.mem_get_info", lambda _d: (23 << 30, 24 << 30))

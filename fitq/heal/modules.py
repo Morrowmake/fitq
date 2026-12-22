@@ -3,6 +3,8 @@
 """Trainable FITQ 2.0 packed linear and grouped MoE expert modules for FP32 ``s_row`` healing."""
 from __future__ import annotations
 
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -18,8 +20,11 @@ from fitq.format.header import (
     untile,
 )
 from fitq.heal.kernels import (
+    DEFAULT_STREAM_EXPERT_CHUNK_BYTES,
     _GroupedPackedScaleMatmulFn,
     _PackedLinearScaleMatmulFn,
+    _StreamGroupedPackedScaleMatmulFn,
+    _StreamPackedLinearScaleMatmulFn,
     fast_hadamard,
     fast_rht_inv,
     quantize_activation_a8_ste,
@@ -47,7 +52,7 @@ def _replace_submodule(root: nn.Module, path: str, new_mod: nn.Module) -> None:
 
 
 class Fitq2PackedLinear(nn.Module):
-    """FITQ 2.0 packed linear storing lossless ``uint8`` ``q`` (GPU or pinned CPU) + trainable FP32 ``s_row``."""
+    """FITQ 2.0 packed linear supporting GPU ``resident``, CPU ``offload``, or on-the-fly mmap ``stream`` mode."""
 
     def __init__(
         self,
@@ -58,14 +63,21 @@ class Fitq2PackedLinear(nn.Module):
         bias: torch.Tensor | None = None,
         device: torch.device,
         offload_q: bool = False,
+        stream_packed: bool = False,
+        pin_offload_q: bool = True,
+        preloaded_q_u8_cpu: torch.Tensor | None = None,
     ):
         super().__init__()
+        if offload_q and stream_packed:
+            raise ValueError("Fitq2PackedLinear: offload_q and stream_packed are mutually exclusive")
         ent = hx.entry(tensor_name)
         if ent["kind"] != "packed":
             raise RuntimeError(f"{tensor_name}: expected packed, got {ent['kind']!r}")
         self.tensor_name = tensor_name
         self.a8_block_size = a8_block_size
         self.offload_q = bool(offload_q)
+        self.stream_packed = bool(stream_packed)
+        self._hx: HxFile | None = hx if self.stream_packed else None
 
         N = int(ent["shape"][0])
         rot_in = int(ent.get("rot_in", 1))
@@ -81,15 +93,24 @@ class Fitq2PackedLinear(nn.Module):
         self.centre = float(centre)
         self.unit = float(ent["unit"])
 
-        q = hx.qvalues(tensor_name, device=device).to(torch.uint8).contiguous()
-        if self.offload_q:
-            q_cpu = q.to("cpu", non_blocking=False)
-            if device.type == "cuda":
-                q_cpu = q_cpu.pin_memory()
-            del q
-            self._q_u8_cpu = q_cpu
+        if self.stream_packed:
+            # Verify packed streams part exists without unpacking uint8 into RAM/VRAM.
+            hx._part_loc(tensor_name, "streams")
+            self._q_u8_cpu = None
+            self.q_u8 = None
+        elif self.offload_q:
+            if preloaded_q_u8_cpu is not None:
+                self._q_u8_cpu = preloaded_q_u8_cpu
+            else:
+                q = hx.qvalues(tensor_name, device=device).to(torch.uint8).contiguous()
+                q_cpu = q.to("cpu", non_blocking=False)
+                if device.type == "cuda" and pin_offload_q:
+                    q_cpu = q_cpu.pin_memory()
+                del q
+                self._q_u8_cpu = q_cpu
             self.q_u8 = None
         else:
+            q = hx.qvalues(tensor_name, device=device).to(torch.uint8).contiguous()
             self._q_u8_cpu = None
             self.register_buffer("q_u8", q, persistent=False)
 
@@ -103,6 +124,13 @@ class Fitq2PackedLinear(nn.Module):
         else:
             self.bias_buf = None
 
+    def resident_q_u8_bytes(self) -> int:
+        if self.q_u8 is not None:
+            return int(self.q_u8.numel() * self.q_u8.element_size())
+        if self._q_u8_cpu is not None:
+            return int(self._q_u8_cpu.numel() * self._q_u8_cpu.element_size())
+        return 0
+
     def effective_s_row(self) -> torch.Tensor:
         s_raw = self.s_row_orig * (1.0 + self.delta.clamp(-DELTA_CLAMP, DELTA_CLAMP))
         return clamp_fp32_scale(s_raw)
@@ -113,12 +141,18 @@ class Fitq2PackedLinear(nn.Module):
         else:
             a_sc = x.to(torch.bfloat16)
 
-        q_ref = self._q_u8_cpu if self.offload_q else self.q_u8
-        assert q_ref is not None
         s_eff = self.effective_s_row()
-        z = _PackedLinearScaleMatmulFn.apply(
-            a_sc, s_eff, q_ref, self.centre, self.unit, self.offload_q
-        )
+        if self.stream_packed:
+            assert self._hx is not None
+            z = _StreamPackedLinearScaleMatmulFn.apply(
+                a_sc, s_eff, self._hx, self.tensor_name, self.centre, self.unit
+            )
+        else:
+            q_ref = self._q_u8_cpu if self.offload_q else self.q_u8
+            assert q_ref is not None
+            z = _PackedLinearScaleMatmulFn.apply(
+                a_sc, s_eff, q_ref, self.centre, self.unit, self.offload_q
+            )
         if self.v_out is not None:
             z = fast_rht_inv(z, self.v_out)
         if self.bias_buf is not None:
@@ -138,7 +172,7 @@ class Fitq2PackedLinear(nn.Module):
 
 
 class GroupedFitq2PackedExperts(nn.Module):
-    """Vectorized all-experts FITQ 2.0 MoE module storing ``uint8`` ``q`` + trainable FP32 ``s_row``."""
+    """Vectorized all-experts FITQ 2.0 MoE module supporting ``resident``, ``offload``, and mmap ``stream`` modes."""
 
     def __init__(
         self,
@@ -149,17 +183,29 @@ class GroupedFitq2PackedExperts(nn.Module):
         a8_block_size: int | None,
         device: torch.device,
         offload_q: bool = False,
+        stream_packed: bool = False,
+        pin_offload_q: bool = True,
+        stream_chunk_bytes: int = DEFAULT_STREAM_EXPERT_CHUNK_BYTES,
+        shared_q_store: Any | None = None,
     ):
         super().__init__()
+        if offload_q and stream_packed:
+            raise ValueError("GroupedFitq2PackedExperts: offload_q and stream_packed are mutually exclusive")
         ex_map = hx._experts[layer_idx]
         E = len(ex_map)
         self.layer_idx = int(layer_idx)
         self.num_experts = E
         self.a8_block_size = a8_block_size
         self.offload_q = bool(offload_q)
+        self.stream_packed = bool(stream_packed)
+        self._hx: HxFile | None = hx if self.stream_packed else None
+        self._stream_chunk_bytes = int(stream_chunk_bytes)
         self.act_fn = getattr(orig_ex_mod, "act_fn", F.silu)
         self._apply_gate_unbound = getattr(type(orig_ex_mod), "_apply_gate", None)
         self.post_expert_norm = getattr(orig_ex_mod, "post_expert_norm", None)
+        for _gattr in ("swiglu_limit", "alpha", "limit"):
+            if hasattr(orig_ex_mod, _gattr):
+                setattr(self, _gattr, getattr(orig_ex_mod, _gattr))
 
         if "gate_up" in ex_map[0]:
             gu_key = "gate_up"
@@ -176,6 +222,8 @@ class GroupedFitq2PackedExperts(nn.Module):
         ent_dn0 = hx.entry(ex_map[0]["down"])
         N_gu, K_gu = int(ent_gu0["shape"][0]), int(ent_gu0["shape"][1])
         N_dn, K_dn = int(ent_dn0["shape"][0]), int(ent_dn0["shape"][1])
+        self.N_gu, self.K_gu = N_gu, K_gu
+        self.N_dn, self.K_dn = N_dn, K_dn
         rot_in_gu = int(ent_gu0.get("rot_in", 1))
         rot_in_dn = int(ent_dn0.get("rot_in", 1))
         rot_out_gu = int(ent_gu0.get("rot_out", 1))
@@ -188,9 +236,6 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.gu_tnames: list[str] = [ex_map[e][gu_key] for e in range(E)]
         self.dn_tnames: list[str] = [ex_map[e]["down"] for e in range(E)]
 
-        q_dev_store = torch.device("cpu") if self.offload_q else device
-        q_u8_gu = torch.empty((E, N_gu, K_gu), dtype=torch.uint8, device=q_dev_store)
-        q_u8_dn = torch.empty((E, N_dn, K_dn), dtype=torch.uint8, device=q_dev_store)
         centre_gu = torch.empty((E, 1, 1), dtype=torch.float32, device=device)
         unit_gu = torch.empty((E, 1, 1), dtype=torch.float32, device=device)
         centre_dn = torch.empty((E, 1, 1), dtype=torch.float32, device=device)
@@ -207,16 +252,19 @@ class GroupedFitq2PackedExperts(nn.Module):
         u_dn_ref: RHT | None = None
         v_out_gu_ref: RHT | None = None
         v_out_dn_ref: RHT | None = None
+        packed_groups_by_tag: dict[str, dict[tuple, list[tuple[int, str]]]] = {"gu": {}, "dn": {}}
+        plain_items_by_tag: dict[str, list[tuple[int, str]]] = {"gu": [], "dn": []}
 
-        for kind, q_buf, c_buf, u_buf, s_buf, m_buf, os_buf, is_gu in (
-            (gu_key, q_u8_gu, centre_gu, unit_gu, s_orig_gu, train_mask_gu, out_signs_gu, True),
-            ("down", q_u8_dn, centre_dn, unit_dn, s_orig_dn, train_mask_dn, out_signs_dn, False),
+        # Pass 1: lightweight header/scale/sign metadata scan (zero packed stream unpacking!)
+        for tag, kind, c_buf, u_buf, s_buf, m_buf, os_buf, is_gu in (
+            ("gu", gu_key, centre_gu, unit_gu, s_orig_gu, train_mask_gu, out_signs_gu, True),
+            ("dn", "down", centre_dn, unit_dn, s_orig_dn, train_mask_dn, out_signs_dn, False),
         ):
             want_shape = (N_gu, K_gu) if is_gu else (N_dn, K_dn)
             want_rot_in = rot_in_gu if is_gu else rot_in_dn
             want_rot_out = rot_out_gu if is_gu else rot_out_dn
-            packed_groups: dict[tuple, list[tuple[int, str]]] = {}
-            plain_items: list[tuple[int, str]] = []
+            packed_groups = packed_groups_by_tag[tag]
+            plain_items = plain_items_by_tag[tag]
             for e in range(E):
                 tn = ex_map[e][kind]
                 ent = hx.entry(tn)
@@ -234,62 +282,27 @@ class GroupedFitq2PackedExperts(nn.Module):
                         f"(rot_in={want_rot_in}, rot_out={want_rot_out})"
                     )
                 if ent["kind"] == "packed":
+                    hx._part_loc(tn, "streams")
                     _, _, _, V_e, c_e = hx.code_params(ent)
                     gkey = (str(ent["code"]), N_e, K_e, int(V_e), float(c_e), float(ent["unit"]))
                     packed_groups.setdefault(gkey, []).append((e, tn))
+                    c_buf[e, 0, 0] = float(c_e)
+                    u_buf[e, 0, 0] = float(ent["unit"])
+                    s_row = hx._s_row(tn).to(device=device, dtype=torch.float32)
+                    assert_tensor_finite(f"{tn}.s_row", s_row)
+                    s_buf[e].copy_(s_row)
+                    m_buf[e, 0] = 1.0
                 elif ent["kind"] == "plain8":
+                    hx._part_loc(tn, "u8")
                     plain_items.append((e, tn))
+                    c_buf[e, 0, 0] = 128.0
+                    u_buf[e, 0, 0] = 1.0
+                    s_row = hx._s_row(tn).to(device=device, dtype=torch.float32)
+                    s_buf[e].copy_(s_row)
+                    m_buf[e, 0] = 0.0
                 else:
                     raise RuntimeError(f"L{layer_idx} e={e} {kind}: unsupported expert kind {ent['kind']!r}")
 
-            for gkey, items in packed_groups.items():
-                code_nm, N_e, K_e, V_e, c_e, u_e = gkey
-                cc = hx._cc(code_nm, V=V_e, centre=c_e)
-                for start in range(0, len(items), 32):
-                    sub = items[start : start + 32]
-                    M = len(sub)
-                    raw_all = np.concatenate([hx._streams_u32_rowmajor(tn) for _, tn in sub])
-                    if cc.pm.is_split:
-                        st = split_streams_to_states(raw_all, cc, M * N_e, K_e, sub[0][1], device=device)
-                    else:
-                        st = streams_to_states(raw_all, int(cc.L), int(cc.kS), int(cc.V), M * N_e, K_e, device=device)
-                    q_batch = untile(cc.qbytes_cpu(st)).reshape(M, N_e, K_e).to(torch.uint8)
-                    del st
-                    for idx_b, (e, tn) in enumerate(sub):
-                        ent = hx.entry(tn)
-                        q_buf[e].copy_(q_batch[idx_b].to(q_dev_store))
-                        c_buf[e, 0, 0] = float(c_e)
-                        u_buf[e, 0, 0] = float(u_e)
-                        s_row = hx._s_row(tn).to(device=device, dtype=torch.float32)
-                        assert_tensor_finite(f"{tn}.s_row", s_row)
-                        s_buf[e].copy_(s_row)
-                        m_buf[e, 0] = 1.0
-                        if os_buf is not None:
-                            neg = unpack_signs(hx._raw(tn, "out_signs"), N_e, tn)
-                            v_obj = rht_from_signs(N_e, int(ent["rot_out"]), neg, device)
-                            os_buf[e].copy_(v_obj.signs.to(torch.bfloat16))
-                            if is_gu and v_out_gu_ref is None:
-                                v_out_gu_ref = v_obj
-                            elif (not is_gu) and v_out_dn_ref is None:
-                                v_out_dn_ref = v_obj
-                        if is_gu:
-                            gu_sign_in_keys.add(str(ent["sign_in"]))
-                        else:
-                            u_dn = RHT.from_signs(hx.signs(ent["sign_in"]), int(ent["rot_in"]), device=device)
-                            dn_in_signs[e].copy_(u_dn.signs.to(torch.bfloat16))
-                            if u_dn_ref is None:
-                                u_dn_ref = u_dn
-                    del q_batch
-
-            for e, tn in plain_items:
-                ent = hx.entry(tn)
-                N_e = int(ent["shape"][0])
-                q_buf[e].copy_(hx.u8(tn).to(q_dev_store))
-                c_buf[e, 0, 0] = 128.0
-                u_buf[e, 0, 0] = 1.0
-                s_row = hx._s_row(tn).to(device=device, dtype=torch.float32)
-                s_buf[e].copy_(s_row)
-                m_buf[e, 0] = 0.0
                 if os_buf is not None:
                     neg = unpack_signs(hx._raw(tn, "out_signs"), N_e, tn)
                     v_obj = rht_from_signs(N_e, int(ent["rot_out"]), neg, device)
@@ -314,12 +327,63 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.v_out_gu_b = int(v_out_gu_ref.b) if v_out_gu_ref is not None else 1
         self.v_out_dn_b = int(v_out_dn_ref.b) if v_out_dn_ref is not None else 1
 
-        if self.offload_q:
-            self._q_u8_gu_cpu = q_u8_gu.pin_memory() if device.type == "cuda" else q_u8_gu
-            self._q_u8_dn_cpu = q_u8_dn.pin_memory() if device.type == "cuda" else q_u8_dn
+        def _populate_q_u8(q_gu_dst: torch.Tensor, q_dn_dst: torch.Tensor) -> None:
+            for tag, q_buf in (("gu", q_gu_dst), ("dn", q_dn_dst)):
+                q_store_dev = q_buf.device
+                for gkey, items in packed_groups_by_tag[tag].items():
+                    code_nm, N_e, K_e, V_e, c_e, _u_e = gkey
+                    cc = hx._cc(code_nm, V=V_e, centre=c_e)
+                    sub_b = max(1, min(32, (512 << 20) // max(1, 10 * N_e * K_e)))
+                    for start in range(0, len(items), sub_b):
+                        sub = items[start : start + sub_b]
+                        M = len(sub)
+                        raw_all = np.concatenate([hx._streams_u32_rowmajor(tn) for _, tn in sub])
+                        if cc.pm.is_split:
+                            st = split_streams_to_states(raw_all, cc, M * N_e, K_e, sub[0][1], device=device)
+                        else:
+                            st = streams_to_states(raw_all, int(cc.L), int(cc.kS), int(cc.V), M * N_e, K_e, device=device)
+                        q_batch = untile(cc.qbytes_cpu(st)).reshape(M, N_e, K_e).to(torch.uint8)
+                        del st
+                        for idx_b, (e, _tn) in enumerate(sub):
+                            q_buf[e].copy_(q_batch[idx_b].to(q_store_dev))
+                        del q_batch
+                for e, tn in plain_items_by_tag[tag]:
+                    q_buf[e].copy_(hx.u8(tn).to(q_store_dev))
+
+        # Pass 2: materialize q_u8 ONLY in resident/offload modes (0 bytes in stream_packed mode!)
+        if self.stream_packed:
+            self._q_u8_gu_cpu = None
+            self._q_u8_dn_cpu = None
+            self.q_u8_gu = None
+            self.q_u8_dn = None
+        elif self.offload_q and shared_q_store is not None:
+            from fitq.convert.shared_experts import SharedTensorSpec
+
+            specs = [
+                SharedTensorSpec("gu", (E, N_gu, K_gu), torch.uint8),
+                SharedTensorSpec("dn", (E, N_dn, K_dn), torch.uint8),
+            ]
+            ro_q, _ = shared_q_store.get_or_create(
+                f"heal_q_L{layer_idx:03d}_ex",
+                specs,
+                lambda dst: _populate_q_u8(dst["gu"], dst["dn"]),
+            )
+            self._q_u8_gu_cpu = ro_q["gu"]
+            self._q_u8_dn_cpu = ro_q["dn"]
+            self.q_u8_gu = None
+            self.q_u8_dn = None
+        elif self.offload_q:
+            q_u8_gu = torch.empty((E, N_gu, K_gu), dtype=torch.uint8, device="cpu")
+            q_u8_dn = torch.empty((E, N_dn, K_dn), dtype=torch.uint8, device="cpu")
+            _populate_q_u8(q_u8_gu, q_u8_dn)
+            self._q_u8_gu_cpu = q_u8_gu.pin_memory() if (device.type == "cuda" and pin_offload_q) else q_u8_gu
+            self._q_u8_dn_cpu = q_u8_dn.pin_memory() if (device.type == "cuda" and pin_offload_q) else q_u8_dn
             self.q_u8_gu = None
             self.q_u8_dn = None
         else:
+            q_u8_gu = torch.empty((E, N_gu, K_gu), dtype=torch.uint8, device=device)
+            q_u8_dn = torch.empty((E, N_dn, K_dn), dtype=torch.uint8, device=device)
+            _populate_q_u8(q_u8_gu, q_u8_dn)
             self._q_u8_gu_cpu = None
             self._q_u8_dn_cpu = None
             self.register_buffer("q_u8_gu", q_u8_gu, persistent=False)
@@ -346,6 +410,13 @@ class GroupedFitq2PackedExperts(nn.Module):
         self.delta_gu = nn.Parameter(torch.zeros((E, N_gu), dtype=torch.float32, device=device), requires_grad=False)
         self.delta_dn = nn.Parameter(torch.zeros((E, N_dn), dtype=torch.float32, device=device), requires_grad=False)
 
+    def resident_q_u8_bytes(self) -> int:
+        tot = 0
+        for t in (self.q_u8_gu, self.q_u8_dn, self._q_u8_gu_cpu, self._q_u8_dn_cpu):
+            if t is not None:
+                tot += int(t.numel() * t.element_size())
+        return tot
+
     def _eff_scale(self, s_orig: torch.Tensor, delta: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         s_raw = s_orig * (1.0 + (delta.clamp(-DELTA_CLAMP, DELTA_CLAMP) * mask))
         return clamp_fp32_scale(s_raw)
@@ -364,12 +435,28 @@ class GroupedFitq2PackedExperts(nn.Module):
             hidden_states, self.shared_u_gu, self.a8_block_size, out_dtype=torch.bfloat16
         )
         a_gu = shared_a_sc[tok]
-        q_gu_ref = self._q_u8_gu_cpu if self.offload_q else self.q_u8_gu
-        assert q_gu_ref is not None
         s_gu_eff = self._eff_scale(self.s_row_orig_gu, self.delta_gu, self.train_mask_gu)
-        z_gu = _GroupedPackedScaleMatmulFn.apply(
-            a_gu, s_gu_eff, offs, flat_sorted, q_gu_ref, self.centre_gu, self.unit_gu, self.offload_q
-        )
+        if self.stream_packed:
+            assert self._hx is not None
+            z_gu = _StreamGroupedPackedScaleMatmulFn.apply(
+                a_gu,
+                s_gu_eff,
+                offs,
+                flat_sorted,
+                self._hx,
+                self.gu_tnames,
+                self.centre_gu,
+                self.unit_gu,
+                self.N_gu,
+                self.K_gu,
+                self._stream_chunk_bytes,
+            )
+        else:
+            q_gu_ref = self._q_u8_gu_cpu if self.offload_q else self.q_u8_gu
+            assert q_gu_ref is not None
+            z_gu = _GroupedPackedScaleMatmulFn.apply(
+                a_gu, s_gu_eff, offs, flat_sorted, q_gu_ref, self.centre_gu, self.unit_gu, self.offload_q
+            )
         if self.has_rot_out_gu and self.out_signs_gu is not None:
             gu = (fast_hadamard(z_gu, self.v_out_gu_b) * self.out_signs_gu[flat_sorted].float()).to(hidden_states.dtype)
         else:
@@ -386,12 +473,28 @@ class GroupedFitq2PackedExperts(nn.Module):
         a_dn = quantize_per_expert_a8_ste(
             h, self.dn_in_signs, flat_sorted, self.u_dn_b, self.a8_block_size, out_dtype=torch.bfloat16
         )
-        q_dn_ref = self._q_u8_dn_cpu if self.offload_q else self.q_u8_dn
-        assert q_dn_ref is not None
         s_dn_eff = self._eff_scale(self.s_row_orig_dn, self.delta_dn, self.train_mask_dn)
-        z_dn = _GroupedPackedScaleMatmulFn.apply(
-            a_dn, s_dn_eff, offs, flat_sorted, q_dn_ref, self.centre_dn, self.unit_dn, self.offload_q
-        )
+        if self.stream_packed:
+            assert self._hx is not None
+            z_dn = _StreamGroupedPackedScaleMatmulFn.apply(
+                a_dn,
+                s_dn_eff,
+                offs,
+                flat_sorted,
+                self._hx,
+                self.dn_tnames,
+                self.centre_dn,
+                self.unit_dn,
+                self.N_dn,
+                self.K_dn,
+                self._stream_chunk_bytes,
+            )
+        else:
+            q_dn_ref = self._q_u8_dn_cpu if self.offload_q else self.q_u8_dn
+            assert q_dn_ref is not None
+            z_dn = _GroupedPackedScaleMatmulFn.apply(
+                a_dn, s_dn_eff, offs, flat_sorted, q_dn_ref, self.centre_dn, self.unit_dn, self.offload_q
+            )
         if self.has_rot_out_dn and self.out_signs_dn is not None:
             y = fast_hadamard(z_dn, self.v_out_dn_b) * self.out_signs_dn[flat_sorted].float()
         else:

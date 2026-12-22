@@ -59,12 +59,14 @@ SHM_EXPERTS_RAM_HEADROOM_BYTES = 16 << 30  # >= 16 GiB host RAM headroom
 PLACEMENT_FILE = "placement.json"
 
 _TORCH_TO_NP: dict[torch.dtype, Any] = {
+    torch.uint8: np.uint8,
     torch.bfloat16: np.uint16,
     torch.float16: np.float16,
     torch.float32: np.float32,
     torch.float64: np.float64,
 }
 _NAME_TO_TORCH: dict[str, torch.dtype] = {
+    "uint8": torch.uint8,
     "bfloat16": torch.bfloat16,
     "float16": torch.float16,
     "float32": torch.float32,

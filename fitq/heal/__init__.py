@@ -11,8 +11,7 @@ Public modules:
 """
 from __future__ import annotations
 
-from fitq.heal.engine import HealConfig, HealResult, heal_checkpoint
-from fitq.heal.patcher import PatchFitq2Error, patch_fitq2_srow
+from typing import Any
 
 __all__ = [
     "HealConfig",
@@ -21,3 +20,15 @@ __all__ = [
     "heal_checkpoint",
     "patch_fitq2_srow",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    if name in ("HealConfig", "HealResult", "heal_checkpoint"):
+        from fitq.heal import engine as _eng
+
+        return getattr(_eng, name)
+    if name in ("PatchFitq2Error", "patch_fitq2_srow"):
+        from fitq.heal import patcher as _pat
+
+        return getattr(_pat, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

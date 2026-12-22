@@ -293,14 +293,14 @@ class ErgoArch(FamilyAdapter):
         """Checkpoint names of routed experts under ``prefix`` (module names differ from checkpoint names)."""
         return (f"{prefix}feed_forward.up_proj", f"{prefix}feed_forward.down_proj")
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
         from fitq.format.blockfp_gpu import PackedBlockFP
 
-        base_raw = super().read_layer(l, pool)
+        base_raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts)
         shared_ex = base_raw.pop("_shared_experts", None)
         preserve = (
             frozenset(self.expert_source_names(""))
-            if getattr(self, "expert_source", "copy") == "mmap"
+            if (not skip_routed_experts and getattr(self, "expert_source", "copy") == "mmap")
             else frozenset()
         )
         raw = apply_checkpoint_transforms(base_raw, self.st, l, preserve_mmap_names=preserve)

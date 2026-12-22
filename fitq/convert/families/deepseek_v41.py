@@ -880,10 +880,14 @@ class DeepSeekV41Arch(FamilyAdapter):
         _, created = store.get_or_create(f"L{int(l):03d}", specs, _populate_cpu)
         return bool(created)
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
         p = self.layer_prefix(l)
         names = [k for k in self.layer_names(l) if not k.endswith("engram.embed.weight")]
         rx = re.compile(r"^ffn\.experts\.(\d+)\.(w1|w2|w3)\.weight$")
+        if skip_routed_experts:
+            skip_k = set(self.expert_tensor_names(p))
+            dense_names = [k for k in names if k not in skip_k and not rx.match(k[len(p) :])]
+            return read_layer_tensors(self.ck, p, dense_names, pool=pool)
         shared_ex = self._try_open_shared_experts(l)
         if shared_ex is not None:
             dense_names = [k for k in names if not rx.match(k[len(p) :])]
@@ -937,7 +941,20 @@ class DeepSeekV41Arch(FamilyAdapter):
     def expert_blocks(self, l: int) -> dict:
         return {}
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+        if skip_routed_experts:
+            raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
+            with torch.device("meta"):
+                layer = self.new_layer(l)
+            pre_filled = set(self.expert_tensor_names(""))
+            layer, _, _ = fill_module(
+                self, layer, raw, f"layer {l}",
+                optional_zeros=("ffn.gate.bias_vl",), plan_offload=False,
+                pre_filled=pre_filled, layer_tag=f"L{int(l):03d}",
+            )
+            self._bind_experts(layer, l, set(), None)
+            self.patch_layer(layer, l)
+            return layer
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         mx_lazy = raw.get("_mxfp4_experts_lazy")
         mx_exp = mx_lazy if mx_lazy is not None else raw.get("_mxfp4_experts")

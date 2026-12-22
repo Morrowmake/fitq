@@ -20,12 +20,16 @@ import threading
 import weakref
 from typing import Any
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 
 from fitq.convert.a8 import _resolve_a8_block_size
 from fitq.convert.runtime.compat import mm_f32
 from fitq.format.hadamard import RHT, hadamard_matrix
+from fitq.format.header import split_streams_to_states, streams_to_states, untile
+
+DEFAULT_STREAM_EXPERT_CHUNK_BYTES: int = 2 << 30
 
 try:
     import triton
@@ -439,6 +443,139 @@ def quantize_per_expert_a8_ste(
 # =============================================================================
 # 4. Zero-Weight-Save Packed Linear & MoE Matmul Autograd Functions
 # =============================================================================
+def decode_packed_q_u8(hx: Any, tensor_name: str, device: torch.device) -> torch.Tensor:
+    """Decode one ``packed`` or ``plain8`` matrix from an open mmap'd ``HxFile`` directly to ``uint8`` on ``device``."""
+    ent = hx.entry(tensor_name)
+    kind = ent["kind"]
+    if kind == "packed":
+        return hx.qvalues(tensor_name, device=device).to(torch.uint8).contiguous()
+    if kind == "plain8":
+        return hx.u8(tensor_name).to(device=device, dtype=torch.uint8, non_blocking=False).contiguous()
+    raise RuntimeError(f"{tensor_name}: expected packed or plain8, got {kind!r}")
+
+
+def decode_experts_q_u8_batch(
+    hx: Any,
+    tnames: list[str],
+    expert_indices: list[int],
+    shape_nk: tuple[int, int],
+    device: torch.device,
+) -> torch.Tensor:
+    """Decode ONLY the requested active ``expert_indices`` from ``hx`` into ``[M, N, K] uint8`` on ``device``."""
+    N_want, K_want = int(shape_nk[0]), int(shape_nk[1])
+    M_tot = len(expert_indices)
+    q_out = torch.empty((M_tot, N_want, K_want), dtype=torch.uint8, device=device)
+    if M_tot == 0:
+        return q_out
+
+    packed_groups: dict[tuple, list[tuple[int, str]]] = {}
+    plain_items: list[tuple[int, str]] = []
+    for local_i, e in enumerate(expert_indices):
+        tn = tnames[e]
+        ent = hx.entry(tn)
+        N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
+        if (N_e, K_e) != (N_want, K_want):
+            raise RuntimeError(f"{tn}: shape {(N_e, K_e)} != expected {(N_want, K_want)}")
+        kind = ent["kind"]
+        if kind == "packed":
+            _, _, _, V_e, c_e = hx.code_params(ent)
+            gkey = (str(ent["code"]), N_e, K_e, int(V_e), float(c_e))
+            packed_groups.setdefault(gkey, []).append((local_i, tn))
+        elif kind == "plain8":
+            plain_items.append((local_i, tn))
+        else:
+            raise RuntimeError(f"{tn}: unsupported expert kind {kind!r}")
+
+    # Bound temporary int64 state/qbytes buffer during decode to <= 512 MiB
+    decode_sub_batch = max(1, min(32, (512 << 20) // max(1, 10 * N_want * K_want)))
+    for gkey, items in packed_groups.items():
+        code_nm, N_e, K_e, V_e, c_e = gkey
+        cc = hx._cc(code_nm, V=V_e, centre=c_e)
+        for start in range(0, len(items), decode_sub_batch):
+            sub = items[start : start + decode_sub_batch]
+            M_sub = len(sub)
+            raw_all = np.concatenate([hx._streams_u32_rowmajor(tn) for _, tn in sub])
+            if cc.pm.is_split:
+                st = split_streams_to_states(raw_all, cc, M_sub * N_e, K_e, sub[0][1], device=device)
+            else:
+                st = streams_to_states(raw_all, int(cc.L), int(cc.kS), int(cc.V), M_sub * N_e, K_e, device=device)
+            q_batch = untile(cc.qbytes_cpu(st)).reshape(M_sub, N_e, K_e).to(torch.uint8)
+            del st
+            for b_i, (local_i, _tn) in enumerate(sub):
+                q_out[local_i].copy_(q_batch[b_i])
+            del q_batch
+
+    for local_i, tn in plain_items:
+        q_out[local_i].copy_(hx.u8(tn).to(device=device, dtype=torch.uint8, non_blocking=False))
+
+    return q_out
+
+
+class _StreamPackedLinearScaleMatmulFn(torch.autograd.Function):
+    """On-the-fly mmap streaming ``(a_sc @ W^T) * s_eff`` with ZERO resident ``q_u8`` or saved BF16 weights."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        a_sc: torch.Tensor,
+        s_eff: torch.Tensor,
+        hx: Any,
+        tensor_name: str,
+        centre: float,
+        unit: float,
+    ) -> torch.Tensor:
+        dev = a_sc.device
+        q_dev = decode_packed_q_u8(hx, tensor_name, dev)
+        k_dim = int(a_sc.shape[-1])
+        a2 = a_sc.reshape(-1, k_dim)
+        if a2.is_cuda:
+            w_hi = u8_to_bf16_dequant(q_dev, centre, unit)
+            del q_dev
+            a_bf16 = a2 if a2.dtype == torch.bfloat16 else a2.to(torch.bfloat16)
+            z = F.linear(a_bf16, w_hi).reshape(*a_sc.shape[:-1], w_hi.shape[0])
+            del w_hi
+        else:
+            w_f32 = (q_dev.to(torch.float32) - float(centre)) * float(unit)
+            del q_dev
+            z = F.linear(a_sc.float(), w_f32)
+            del w_f32
+
+        z_save = z if z.dtype == torch.bfloat16 else z.to(torch.bfloat16)
+        ctx.save_for_backward(z_save, s_eff)
+        ctx.hx = hx
+        ctx.tensor_name = tensor_name
+        ctx.centre = float(centre)
+        ctx.unit = float(unit)
+        ctx.a_dtype = a_sc.dtype
+        return z.float() * s_eff
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        z_save, s_eff = ctx.saved_tensors
+        dev = grad_y.device
+        gy_f32 = grad_y.float()
+
+        reduce_dims = tuple(range(gy_f32.ndim - 1))
+        grad_s_eff = (gy_f32 * z_save.float()).sum(dim=reduce_dims)
+
+        gz = gy_f32 * s_eff
+        q_dev = decode_packed_q_u8(ctx.hx, ctx.tensor_name, dev)
+        if dev.type == "cuda":
+            w_hi = u8_to_bf16_dequant(q_dev, ctx.centre, ctx.unit)
+            del q_dev
+            gz2 = gz.reshape(-1, gz.shape[-1]).to(torch.bfloat16)
+            ga2 = torch.mm(gz2, w_hi)
+            grad_a = ga2.reshape(*grad_y.shape[:-1], w_hi.shape[1]).to(ctx.a_dtype)
+            del w_hi
+        else:
+            w_f32 = (q_dev.to(torch.float32) - ctx.centre) * ctx.unit
+            del q_dev
+            gz2 = gz.reshape(-1, gz.shape[-1])
+            grad_a = torch.mm(gz2, w_f32).reshape(*grad_y.shape[:-1], w_f32.shape[1]).to(ctx.a_dtype)
+            del w_f32
+        return grad_a, grad_s_eff, None, None, None, None
+
+
 class _PackedLinearScaleMatmulFn(torch.autograd.Function):
     """Fused ``(a_sc @ W^T) * s_eff`` with fast Triton u8->bf16 dequant and ZERO saved BF16 weights.
 
@@ -512,6 +649,118 @@ class _PackedLinearScaleMatmulFn(torch.autograd.Function):
         return grad_a, grad_s_eff, None, None, None, None
 
 
+def _active_expert_spans(offs: torch.Tensor) -> list[tuple[int, int, int]]:
+    """Return ``[(expert_id, tok_start, tok_end), ...]`` for every expert with ``count > 0``."""
+    offs_l = offs.cpu().tolist()
+    active: list[tuple[int, int, int]] = []
+    prev = 0
+    for e, cur_raw in enumerate(offs_l):
+        cur = int(cur_raw)
+        if cur > prev:
+            active.append((e, prev, cur))
+        prev = cur
+    return active
+
+
+class _StreamGroupedPackedScaleMatmulFn(torch.autograd.Function):
+    """On-the-fly mmap streaming MoE matmul: decodes ONLY active experts in VRAM-bounded chunks (0 resident ``q_u8``)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        a_sc: torch.Tensor,
+        s_eff: torch.Tensor,
+        offs: torch.Tensor,
+        flat_sorted: torch.Tensor,
+        hx: Any,
+        tnames: list[str],
+        centre: torch.Tensor,
+        unit: torch.Tensor,
+        n_rows: int,
+        k_cols: int,
+        chunk_bytes: int,
+    ) -> torch.Tensor:
+        dev = a_sc.device
+        m_tok = int(a_sc.shape[0])
+        n_r, k_c = int(n_rows), int(k_cols)
+        active = _active_expert_spans(offs) if m_tok > 0 else []
+        z_bf16 = torch.empty((m_tok, n_r), dtype=torch.bfloat16, device=dev)
+        if active:
+            max_ex = max(1, min(64, int(chunk_bytes) // max(1, n_r * k_c * 3)))
+            a_bf16 = a_sc if a_sc.dtype == torch.bfloat16 else a_sc.to(torch.bfloat16)
+            use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+            for c0 in range(0, len(active), max_ex):
+                chunk = active[c0 : c0 + max_ex]
+                chunk_es = [e for e, _, _ in chunk]
+                q_chunk = decode_experts_q_u8_batch(hx, tnames, chunk_es, (n_r, k_c), dev)
+                e_idx_t = torch.tensor(chunk_es, dtype=torch.long, device=dev)
+                w_hi = u8_to_bf16_dequant_batched(q_chunk, centre.index_select(0, e_idx_t), unit.index_select(0, e_idx_t))
+                del q_chunk, e_idx_t
+                if use_gmm:
+                    tok_s, tok_e = chunk[0][1], chunk[-1][2]
+                    local_offs = torch.tensor([cur - prev for _, prev, cur in chunk], dtype=torch.int32, device=dev).cumsum(
+                        0, dtype=torch.int32
+                    )
+                    z_chunk = torch._grouped_mm(a_bf16[tok_s:tok_e], w_hi.transpose(1, 2), offs=local_offs)
+                    z_bf16[tok_s:tok_e].copy_(z_chunk)
+                    del z_chunk, local_offs
+                else:
+                    for idx_l, (_, prev, cur) in enumerate(chunk):
+                        z_bf16[prev:cur] = F.linear(a_sc[prev:cur].float(), w_hi[idx_l].float()).to(torch.bfloat16)
+                del w_hi
+
+        ctx.save_for_backward(z_bf16, s_eff, offs, flat_sorted, centre, unit)
+        ctx.hx = hx
+        ctx.tnames = tnames
+        ctx.n_rows = n_r
+        ctx.k_cols = k_c
+        ctx.chunk_bytes = int(chunk_bytes)
+        ctx.a_dtype = a_sc.dtype
+        ctx.active = active
+        return z_bf16.float() * s_eff[flat_sorted]
+
+    @staticmethod
+    def backward(ctx, grad_y: torch.Tensor):
+        z_bf16, s_eff, _offs, flat_sorted, centre, unit = ctx.saved_tensors
+        dev = grad_y.device
+        m_tok = int(grad_y.shape[0])
+        grad_s_eff = torch.zeros_like(s_eff, dtype=torch.float32)
+        if m_tok == 0:
+            grad_a = torch.empty((0, ctx.k_cols), dtype=ctx.a_dtype, device=dev)
+            return grad_a, grad_s_eff, None, None, None, None, None, None, None, None, None
+
+        gy_f32 = grad_y.float()
+        if flat_sorted.numel() > 0:
+            grad_s_eff.index_add_(0, flat_sorted, gy_f32 * z_bf16.float())
+
+        gz = (gy_f32 * s_eff[flat_sorted]).to(torch.bfloat16)
+        grad_a = torch.empty((m_tok, ctx.k_cols), dtype=ctx.a_dtype, device=dev)
+        active = ctx.active
+        if active:
+            max_ex = max(1, min(64, int(ctx.chunk_bytes) // max(1, ctx.n_rows * ctx.k_cols * 3)))
+            use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+            for c0 in range(0, len(active), max_ex):
+                chunk = active[c0 : c0 + max_ex]
+                chunk_es = [e for e, _, _ in chunk]
+                q_chunk = decode_experts_q_u8_batch(ctx.hx, ctx.tnames, chunk_es, (ctx.n_rows, ctx.k_cols), dev)
+                e_idx_t = torch.tensor(chunk_es, dtype=torch.long, device=dev)
+                w_hi = u8_to_bf16_dequant_batched(q_chunk, centre.index_select(0, e_idx_t), unit.index_select(0, e_idx_t))
+                del q_chunk, e_idx_t
+                if use_gmm:
+                    tok_s, tok_e = chunk[0][1], chunk[-1][2]
+                    local_offs = torch.tensor([cur - prev for _, prev, cur in chunk], dtype=torch.int32, device=dev).cumsum(
+                        0, dtype=torch.int32
+                    )
+                    ga_chunk = torch._grouped_mm(gz[tok_s:tok_e], w_hi, offs=local_offs).to(ctx.a_dtype)
+                    grad_a[tok_s:tok_e].copy_(ga_chunk)
+                    del ga_chunk, local_offs
+                else:
+                    for idx_l, (_, prev, cur) in enumerate(chunk):
+                        grad_a[prev:cur] = torch.mm(gz[prev:cur].float(), w_hi[idx_l].float()).to(ctx.a_dtype)
+                del w_hi
+        return grad_a, grad_s_eff, None, None, None, None, None, None, None, None, None
+
+
 class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
     """Fused MoE ``grouped_mm(a_sc, W_e^T) * s_eff[flat_sorted]`` with ZERO saved 3D BF16 weights."""
 
@@ -528,32 +777,62 @@ class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
         offload_q: bool,
     ) -> torch.Tensor:
         dev = a_sc.device
-        q_dev = q_u8_ref.to(dev, non_blocking=True) if offload_q else q_u8_ref
-        w_hi = u8_to_bf16_dequant_batched(q_dev, centre, unit)
-        if offload_q:
-            del q_dev
+        E, N_r, K_c = int(q_u8_ref.shape[0]), int(q_u8_ref.shape[1]), int(q_u8_ref.shape[2])
+        chunk_offload = bool(offload_q and (E * N_r * K_c * 3 > DEFAULT_STREAM_EXPERT_CHUNK_BYTES))
         a_bf16 = a_sc if a_sc.dtype == torch.bfloat16 else a_sc.to(torch.bfloat16)
-        if dev.type == "cuda" and hasattr(torch, "_grouped_mm"):
-            z_bf16 = torch._grouped_mm(a_bf16, w_hi.transpose(1, 2), offs=offs)
+        if chunk_offload:
+            m_tok = int(a_sc.shape[0])
+            active = _active_expert_spans(offs) if m_tok > 0 else []
+            z_bf16 = torch.empty((m_tok, N_r), dtype=torch.bfloat16, device=dev)
+            if active:
+                max_ex = max(1, min(64, DEFAULT_STREAM_EXPERT_CHUNK_BYTES // max(1, N_r * K_c * 3)))
+                use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+                for c0 in range(0, len(active), max_ex):
+                    chunk = active[c0 : c0 + max_ex]
+                    chunk_es = [e for e, _, _ in chunk]
+                    e_cpu = torch.tensor(chunk_es, dtype=torch.long)
+                    q_chunk = q_u8_ref.index_select(0, e_cpu).to(dev, non_blocking=True)
+                    e_dev = e_cpu.to(dev)
+                    w_hi = u8_to_bf16_dequant_batched(q_chunk, centre.index_select(0, e_dev), unit.index_select(0, e_dev))
+                    del q_chunk, e_dev
+                    if use_gmm:
+                        tok_s, tok_e = chunk[0][1], chunk[-1][2]
+                        local_offs = torch.tensor([cur - prev for _, prev, cur in chunk], dtype=torch.int32, device=dev).cumsum(
+                            0, dtype=torch.int32
+                        )
+                        z_chunk = torch._grouped_mm(a_bf16[tok_s:tok_e], w_hi.transpose(1, 2), offs=local_offs)
+                        z_bf16[tok_s:tok_e].copy_(z_chunk)
+                        del z_chunk, local_offs
+                    else:
+                        for idx_l, (_, prev, cur) in enumerate(chunk):
+                            z_bf16[prev:cur] = F.linear(a_sc[prev:cur].float(), w_hi[idx_l].float()).to(torch.bfloat16)
+                    del w_hi
         else:
-            # CPU fallback for unit tests
-            E = int(w_hi.shape[0])
-            outs = []
-            prev = 0
-            offs_l = offs.cpu().tolist()
-            for e in range(E):
-                cur = int(offs_l[e])
-                if cur > prev:
-                    outs.append(F.linear(a_sc[prev:cur].float(), w_hi[e].float()))
-                prev = cur
-            z_bf16 = torch.cat(outs, dim=0).to(torch.bfloat16) if outs else torch.empty(
-                (0, w_hi.shape[1]), dtype=torch.bfloat16, device=dev
-            )
-        del w_hi
+            q_dev = q_u8_ref.to(dev, non_blocking=True) if offload_q else q_u8_ref
+            w_hi = u8_to_bf16_dequant_batched(q_dev, centre, unit)
+            if offload_q:
+                del q_dev
+            if dev.type == "cuda" and hasattr(torch, "_grouped_mm"):
+                z_bf16 = torch._grouped_mm(a_bf16, w_hi.transpose(1, 2), offs=offs)
+            else:
+                # CPU fallback for unit tests
+                outs = []
+                prev = 0
+                offs_l = offs.cpu().tolist()
+                for e in range(E):
+                    cur = int(offs_l[e])
+                    if cur > prev:
+                        outs.append(F.linear(a_sc[prev:cur].float(), w_hi[e].float()))
+                    prev = cur
+                z_bf16 = torch.cat(outs, dim=0).to(torch.bfloat16) if outs else torch.empty(
+                    (0, N_r), dtype=torch.bfloat16, device=dev
+                )
+            del w_hi
 
         ctx.save_for_backward(z_bf16, s_eff, offs, flat_sorted, centre, unit)
         ctx.q_u8_ref = q_u8_ref
         ctx.offload_q = bool(offload_q)
+        ctx.chunk_offload = chunk_offload
         ctx.a_dtype = a_sc.dtype
         return z_bf16.float() * s_eff[flat_sorted]
 
@@ -569,26 +848,54 @@ class _GroupedPackedScaleMatmulFn(torch.autograd.Function):
             grad_s_eff.index_add_(0, flat_sorted, gy_f32 * z_bf16.float())
 
         gz = (gy_f32 * s_eff[flat_sorted]).to(torch.bfloat16)
-        q_dev = ctx.q_u8_ref.to(dev, non_blocking=True) if ctx.offload_q else ctx.q_u8_ref
-        w_hi = u8_to_bf16_dequant_batched(q_dev, centre, unit)
-        if ctx.offload_q:
-            del q_dev
-        if dev.type == "cuda" and hasattr(torch, "_grouped_mm"):
-            grad_a = torch._grouped_mm(gz, w_hi, offs=offs).to(ctx.a_dtype)
+        E, N_r, K_c = int(ctx.q_u8_ref.shape[0]), int(ctx.q_u8_ref.shape[1]), int(ctx.q_u8_ref.shape[2])
+        if ctx.chunk_offload:
+            m_tok = int(grad_y.shape[0])
+            active = _active_expert_spans(offs) if m_tok > 0 else []
+            grad_a = torch.empty((m_tok, K_c), dtype=ctx.a_dtype, device=dev)
+            if active:
+                max_ex = max(1, min(64, DEFAULT_STREAM_EXPERT_CHUNK_BYTES // max(1, N_r * K_c * 3)))
+                use_gmm = dev.type == "cuda" and hasattr(torch, "_grouped_mm")
+                for c0 in range(0, len(active), max_ex):
+                    chunk = active[c0 : c0 + max_ex]
+                    chunk_es = [e for e, _, _ in chunk]
+                    e_cpu = torch.tensor(chunk_es, dtype=torch.long)
+                    q_chunk = ctx.q_u8_ref.index_select(0, e_cpu).to(dev, non_blocking=True)
+                    e_dev = e_cpu.to(dev)
+                    w_hi = u8_to_bf16_dequant_batched(q_chunk, centre.index_select(0, e_dev), unit.index_select(0, e_dev))
+                    del q_chunk, e_dev
+                    if use_gmm:
+                        tok_s, tok_e = chunk[0][1], chunk[-1][2]
+                        local_offs = torch.tensor([cur - prev for _, prev, cur in chunk], dtype=torch.int32, device=dev).cumsum(
+                            0, dtype=torch.int32
+                        )
+                        ga_chunk = torch._grouped_mm(gz[tok_s:tok_e], w_hi, offs=local_offs).to(ctx.a_dtype)
+                        grad_a[tok_s:tok_e].copy_(ga_chunk)
+                        del ga_chunk, local_offs
+                    else:
+                        for idx_l, (_, prev, cur) in enumerate(chunk):
+                            grad_a[prev:cur] = torch.mm(gz[prev:cur].float(), w_hi[idx_l].float()).to(ctx.a_dtype)
+                    del w_hi
         else:
-            E = int(w_hi.shape[0])
-            outs = []
-            prev = 0
-            offs_l = offs.cpu().tolist()
-            for e in range(E):
-                cur = int(offs_l[e])
-                if cur > prev:
-                    outs.append(torch.mm(gz[prev:cur].float(), w_hi[e].float()))
-                prev = cur
-            grad_a = torch.cat(outs, dim=0).to(ctx.a_dtype) if outs else torch.empty(
-                (0, w_hi.shape[2]), dtype=ctx.a_dtype, device=dev
-            )
-        del w_hi
+            q_dev = ctx.q_u8_ref.to(dev, non_blocking=True) if ctx.offload_q else ctx.q_u8_ref
+            w_hi = u8_to_bf16_dequant_batched(q_dev, centre, unit)
+            if ctx.offload_q:
+                del q_dev
+            if dev.type == "cuda" and hasattr(torch, "_grouped_mm"):
+                grad_a = torch._grouped_mm(gz, w_hi, offs=offs).to(ctx.a_dtype)
+            else:
+                outs = []
+                prev = 0
+                offs_l = offs.cpu().tolist()
+                for e in range(E):
+                    cur = int(offs_l[e])
+                    if cur > prev:
+                        outs.append(torch.mm(gz[prev:cur].float(), w_hi[e].float()))
+                    prev = cur
+                grad_a = torch.cat(outs, dim=0).to(ctx.a_dtype) if outs else torch.empty(
+                    (0, K_c), dtype=ctx.a_dtype, device=dev
+                )
+            del w_hi
         return grad_a, grad_s_eff, None, None, None, None, None, None
 
 

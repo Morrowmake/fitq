@@ -404,7 +404,14 @@ class Inkling2LoopArch(DecoderArch):
     def layer_names(self, l: int) -> list[str]:
         return [k for v in self.layer_src[l].values() for k in v]
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
+        if skip_routed_experts:
+            skip_local = set(self.expert_tensor_names(""))
+            items = [(local, names) for local, names in self.layer_src[l].items() if local not in skip_local]
+            if pool is None or len(items) <= 1:
+                return {local: self._tensor_of(names, allow_packed=True) for local, names in items}
+            futs = {local: pool.submit(self._tensor_of, names, True) for local, names in items}
+            return {local: f.result() for local, f in futs.items()}
         shared_ex = self._try_open_shared_experts(l)
         items = [
             (local, names) for local, names in self.layer_src[l].items()
@@ -426,11 +433,23 @@ class Inkling2LoopArch(DecoderArch):
         kind = "sliding" if self.tc.layer_types[l] == self.st.arch["sliding_type"] else "full"
         return self.layer_classes[f"{kind}_{'loop' if self.is_loop(l) else 'plain'}"](self.tc, l)
 
-    def _fill(self, mod: nn.Module, raw: dict, where: str, keep_name: str = "", layer_idx: int = -1) -> nn.Module:
+    def _fill(
+        self,
+        mod: nn.Module,
+        raw: dict,
+        where: str,
+        keep_name: str = "",
+        layer_idx: int = -1,
+        *,
+        pre_filled: set[str] | None = None,
+        plan_offload: bool = True,
+    ) -> nn.Module:
         extra_fp32 = frozenset(
             n for n in raw if keep_name and any(k in f"{keep_name}.{n}" for k in getattr(self, "keep_fp32", ()))
         )
-        mod, offload_names, chunk_size = fill_module(self, mod, raw, where, extra_fp32=extra_fp32)
+        mod, offload_names, chunk_size = fill_module(
+            self, mod, raw, where, extra_fp32=extra_fp32, pre_filled=pre_filled, plan_offload=plan_offload
+        )
         self._bind_experts(mod, layer_idx, offload_names, chunk_size)
         ex = self.experts(mod)
         if ex is not None:
@@ -457,11 +476,14 @@ class Inkling2LoopArch(DecoderArch):
             out[kind] = (src, gate_up_order(src.shape[1], "interleaved") if kind == "gate_up" else None)
         return out
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
-        raw = self.read_layer(l, self.read_pool) if raw is None else raw
+    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+        raw = self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
-        return self._fill(layer, raw, f"layer {l}", layer_idx=l)
+        pre_filled = set(self.expert_tensor_names("")) if skip_routed_experts else None
+        return self._fill(
+            layer, raw, f"layer {l}", layer_idx=l, pre_filled=pre_filled, plan_offload=(not skip_routed_experts)
+        )
 
     def layer_kwargs(self, B: int, S: int) -> dict:
         if not isinstance(self._kw, OrderedDict):

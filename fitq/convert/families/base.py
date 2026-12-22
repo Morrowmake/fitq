@@ -477,9 +477,13 @@ class FamilyAdapter(ABC):
                     skip.add(k)
         return skip & set(names)
 
-    def read_layer(self, l: int, pool=None) -> dict:
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
         p = self.layer_prefix(l)
         names = self.layer_names(l)
+        if skip_routed_experts:
+            skip_k = self._routed_expert_checkpoint_keys(l, names)
+            names = [k for k in names if k not in skip_k]
+            return read_layer_tensors(self.ck, p, names, pool=pool)
         shared_ex = self._try_open_shared_experts(l)
         if shared_ex is not None:
             skip_k = self._routed_expert_checkpoint_keys(l, names)
@@ -568,7 +572,16 @@ class FamilyAdapter(ABC):
             pin_router(self.router(layer), st_obj.arch["routers"])
         ex.fitq_blocks = self.expert_blocks(l)
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
+    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+        if skip_routed_experts:
+            raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
+            with torch.device("meta"):
+                layer = self.new_layer(l)
+            pre_filled = set(self.expert_tensor_names(""))
+            layer, _, _ = fill_module(self, layer, raw, f"layer {l}", plan_offload=False, pre_filled=pre_filled)
+            self._bind_experts(layer, l, set(), None)
+            self.patch_layer(layer, l)
+            return layer
         raw = self.read_layer(l, self.read_pool) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
