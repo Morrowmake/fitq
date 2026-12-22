@@ -238,7 +238,10 @@ def _scatter_sum_slots(
 
 def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, chunk_size: int, seq: bool):
     """No-grad chunk-streamed grouped forward used by ``_OffloadedGroupedExpertsFn`` and no-grad calls."""
-    from fitq.convert.hout_rows import grouped_rows
+    from fitq.convert.hout_rows import grouped_rows, take_prepared
+    result = take_prepared(ex, hidden_states, top_k_index, top_k_weights, chunk_size, seq)
+    if result is not None:
+        return result
     if top_k_index.numel() == 0:
         return torch.zeros_like(hidden_states), None, None, None
     with torch.no_grad():
@@ -591,7 +594,7 @@ class _Capture:
                         (hidden_states.detach(), top_k_index.detach(), top_k_weights.detach()))
                 return fwd(hidden_states, top_k_index, top_k_weights)
 
-            self.ex.forward = tapped
+            self.ex.forward = self._tap_forward = tapped
 
             def moe_out(mod, inp, out):
                 if not torch.is_tensor(out):
@@ -686,6 +689,7 @@ class _Capture:
             raise HoutError(f"{self.what}: unconsumed expert taps/grads for rows {sorted(set(self.rec) | set(self.dz))}")
         if self.ex is not None:
             self.ex.forward = self._ex_fwd
+            self._tap_forward = None  # release the closure capturing this layer
 
     def non_psd_dense(self, tol: float = 1e-3) -> list[str]:
         """Return kept dense linear names whose accumulated Gram fails ``is_gram_psd``."""
@@ -1448,8 +1452,16 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     r.clear()
 
                 with arch.ple_cache([l0], ids[r0:r0 + n]):
-                    _run_rows(zip(inputs(src, top), gin.rows(dev)), _one_fwd, _one_done, row_threads,
-                              lambda: row_guard(f"backward {ltag}"), back=_one_back)
+                    from fitq.convert.hout_rows import run_replay, window_size
+                    width = (window_size(arch, layer0, S, capture=cap0)
+                             if not looped and row_threads == 1 and n > 1 else 1)
+                    items = zip(inputs(src, top), gin.rows(dev))
+                    def check():
+                        row_guard(f"backward {ltag}")
+                    if width > 1:
+                        run_replay(arch, layer0, l0, items, ids[r0:r0+n], width, cap0, _one_back, _one_done, check)
+                    else:
+                        _run_rows(items, _one_fwd, _one_done, row_threads, check, back=_one_back)
 
         _run_bwd_pass(caps, write_gout=gout, record_fins=True)
         for f in fins.values():

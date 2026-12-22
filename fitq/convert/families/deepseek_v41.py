@@ -614,10 +614,12 @@ class DeepSeekV41MoE(nn.Module):
         self.experts = DeepSeekV41Experts(tc)
         self.shared_experts = DeepSeekV41SharedExpert(tc)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, prepared=None) -> torch.Tensor:
         shape = x.shape
-        _, topk_weights, topk_indices = self.gate(x.reshape(-1, shape[-1]))
-        routed = self.experts(x.reshape(-1, shape[-1]), topk_indices, topk_weights).view(*shape)
+        if prepared is None:
+            _, weights, indices = self.gate(x.reshape(-1, shape[-1]))
+            prepared = (x.reshape(-1, shape[-1]), indices, weights)
+        routed = self.experts(*prepared).view(*shape)
         return routed + self.shared_experts(x)
 
 
@@ -715,7 +717,7 @@ class DeepSeekV41Block(nn.Module):
         if prepare_hout:
             flat = normalized.reshape(-1, normalized.shape[-1])
             _, weights, indices = self.ffn.gate(flat)
-            return (flat, indices, weights), (normalized, residual, ffn_post, ffn_comb, ffn_pre,
+            return (normalized.reshape_as(flat), indices, weights), (normalized, residual, ffn_post, ffn_comb, ffn_pre,
                                               shared_kv, shared_index_k, shared_topk_lo, shared_topk_hi)
         ffn_out = self.ffn(normalized)
         del normalized
@@ -1069,6 +1071,11 @@ class DeepSeekV41Arch(FamilyAdapter):
         keys = min(length, a.window_size) + (a.index_topk if a.compress_ratio else 0)
         return total < (28 << 30) or length == _sparse_attn_q_chunk(
             1, length, a.n_heads, a.head_dim, keys, free_vram_override=0)
+
+    def replay_hout_row(self, layer, state, prepared):
+        x, residual, post, comb, *carry = state
+        y = layer.ffn(x, prepared=prepared)
+        return self._pack_result(layer.hc_post(y, residual, post, comb), *carry)
 
     def finish_hout_row(self, layer, state, routed):
         x, residual, post, comb, *carry = state
