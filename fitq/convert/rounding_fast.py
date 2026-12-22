@@ -402,6 +402,7 @@ def ldlq_multi_batched(
             if flags is None:
                 U_all[i].copy_(U_i)
             Ubinv_all[i].copy_(Ubinv_i)
+            del pre, U_i, Ubinv_i, dead
         else:
             Hd, W_prep = prepare_hessian(H, W_in, damp, inplace=False)
             if need_ref:
@@ -422,7 +423,7 @@ def ldlq_multi_batched(
     pre_by_key.clear()
 
     B_lazy = _lazy_size(n, d, n, lazy)
-    Q_all = torch.empty((B, m, n), dtype=torch.float32, device=dev)
+    Q_all = W_work  # Completed columns never participate in later updates.
     W1_buf = torch.empty((B, m, B_lazy), dtype=torch.float32, device=dev)
     E1_buf = torch.empty((B, m, B_lazy), dtype=torch.float32, device=dev) if B_lazy < n else None
     wb_buf = torch.empty((B, m, d), dtype=torch.float32, device=dev)
@@ -481,6 +482,7 @@ def ldlq_multi_batched(
             if E1_buf is not None and i2 < n:
                 W_work[:, :, i2:].sub_(torch.bmm(E1_buf[:, :, :bw], U_all[:, i1:i2, i2:]))
 
+    del U1, W1_v, wb_2d, q_2d, diff_2d
     del W_work, U_all, Ubinv_all, W1_buf, E1_buf, wb_buf, q_buf, diff_buf
     for i, (_, _, q, _) in enumerate(jobs):
         cap = cap_of.get(id(q))
@@ -518,16 +520,16 @@ def ldlq_multi_batched(
             QH_b = mm_row_invariant(Q_all.view(B * m, n), H0_sym).view(B, m, n)
         else:
             QH_b = torch.empty_like(Q_all)
-            h_sym_cache: dict[int, torch.Tensor] = {}
+            previous = None
             for i in range(B):
                 Hi = jobs[i][1]
-                H_sym = h_sym_cache.get(id(Hi))
-                if H_sym is None:
+                if Hi is not previous:
+                    H_sym = None
                     H_sym = Hi.to(device=dev, dtype=torch.float32)
                     H_sym = (H_sym + H_sym.T).mul_(0.5)
-                    h_sym_cache[id(Hi)] = H_sym
+                    previous = Hi
                 QH_b[i] = mm_row_invariant(Q_all[i], H_sym)
-            del h_sym_cache
+            del H_sym
         lo, hi = q0.SROW_REFIT_CLAMP
         f32_min = q0.FP32_NORMAL_MIN
         if QH_b.dtype == torch.float32 and QH_b.is_contiguous():

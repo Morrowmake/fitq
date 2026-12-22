@@ -1463,7 +1463,16 @@ def shrink_alpha(n: torch.Tensor, N: int) -> torch.Tensor:
 EXPERT_STATS = ("blend", "routed", "all")
 
 
-def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, device, mode: str = "blend"):
+def _read_stats(src, pos, device, borrow):
+    if (borrow and pos and src.is_contiguous() and src.device == torch.device(device)
+            and pos[0] >= 0 and pos[-1] < len(src) and list(pos) == list(range(pos[0], pos[0]+len(pos)))):
+        view = src.narrow(0, pos[0], len(pos))
+        if view.data_ptr() % 256 == 0:
+            return view
+    return src[pos].to(device)
+
+
+def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, device, mode: str = "blend", *, borrow=False):
     """(quantisation H_e, routed metric R_e) for the experts at positions `pos` of the tap result, [C, n, n] fp32:
     blend (default): H_e = alpha R_e / gbar_e + (1 - alpha + eps) A, alpha = n_e / (n_e + N) (coverage blend;
     A = Hall, for down Ad_e: every token of the layer through expert e); routed (--expert-stats routed): alpha = 1,
@@ -1471,8 +1480,8 @@ def expert_hessians(eres: dict, pos: list[int], down: bool, eps: float, N: int, 
     (EXL3's way): alpha = 0, H_e = (1 + eps) A."""
     if mode not in EXPERT_STATS:
         raise ValueError(f"expert statistics {mode!r}: one of {EXPERT_STATS}")
-    R = (eres["Rd"] if down else eres["R"])[pos].to(device)
-    A = eres["Ad"][pos].to(device) if down else eres["Hall"].to(device).expand(len(pos), -1, -1)
+    R = _read_stats(eres["Rd"] if down else eres["R"], pos, device, borrow)
+    A = _read_stats(eres["Ad"], pos, device, borrow) if down else eres["Hall"].to(device).expand(len(pos), -1, -1)
     gbar = eres["gbar"][pos].to(device).view(-1, 1, 1)
     Rg = R / gbar.clamp_min(1e-30)
     Rg.masked_fill_(~(gbar > 0), 0.0)   # = torch.where(gbar > 0, R / gbar, 0) (also for NaN gbar), no extra temporaries

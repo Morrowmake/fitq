@@ -106,3 +106,124 @@ def test_double_buffer_fences(chunk):
     for event in list(pending.values()):
         event.synchronize()
     assert torch.equal(final, source+1)
+
+
+def test_borrowed_expert_stats():
+    from fitq.convert.capture import expert_hessians
+    from fitq.convert.expert_batch import _symmetric_stack
+
+    storage = torch.randn(5*16*16+64)
+    off = (-storage.data_ptr() % 256)//4
+    x = storage[off:off+5*256].view(5, 16, 16)
+    src = dict(R=x, Rd=x, Ad=x, Hall=x[0], gbar=torch.rand(5), n=torch.arange(5))
+    before = x.clone()
+    for pos in ([1, 2], [1, 3], [1, 1], [3, 2], [-1]):
+        for down in (True, False):
+            args = (src, pos, down, .01, 32, "cpu")
+            ref, _ = expert_hessians(*args)
+            got, r = expert_hessians(*args, borrow=True)
+            assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+            assert (r.data_ptr() == x[1].data_ptr()) == (pos == [1, 2])
+    assert torch.equal(before, x)
+    h = [x[0], x[2].T.double(), x[1].bfloat16()]
+    h.extend(h[:2])
+    ref = torch.stack([v.float() for v in h])
+    ref = (ref+ref.mT).mul_(.5)
+    got = _symmetric_stack(h, "cpu")
+    assert torch.equal(got.view(torch.int32), ref.view(torch.int32))
+    got[0].zero_()
+    assert not torch.equal(got[0], got[3])
+
+
+def test_expert_stream_pack():
+    from fitq.format.codes import CODES, CodeChoice
+    from fitq.format import writer
+    from tests.test_fitq2_safetensors import _pack_matrix_from_states, NAMES_01, HxFormatError
+
+    codes = sorted(c for c in CODES if c.startswith("fq"))
+    assert len(codes) == 15
+    for code in codes:
+        choice = CodeChoice(code, snapshot="2.0-dev")
+        rec, _ = _pack_matrix_from_states("model.language_model.layers.0.mlp.experts.1.down", code, 48, 32, 7,
+                                          sign_in="test", out_neg=torch.zeros(48, dtype=torch.bool), role="experts")
+        common = vars(rec).copy()
+        states = common.pop("states")
+        common.pop("code")
+        ref = writer.pack_record(rec, NAMES_01)
+        got = writer.expert_record(states, choice, common, NAMES_01, device_pack=True, strip=5)
+        assert got.entry == ref.entry and got.sha256 == ref.sha256
+        assert all(torch.equal(got.parts[k], v) for k, v in ref.parts.items())
+        states[0, 0, 0] |= 1 << 50
+        with pytest.raises(HxFormatError):
+            writer.expert_record(states, choice, common, NAMES_01, device_pack=True)
+
+
+def test_recycled_lazy_blocks():
+    from types import SimpleNamespace
+    from fitq.convert.rounding_fast import ldlq_multi_batched
+
+    class Quant:
+        tensor_name = "matrix"
+        n = 16
+
+        def __init__(self):
+            self.code = self
+
+        def fit(self, *args):
+            pass
+
+        def fit_group(self, w, *args, **kw):
+            self.s = torch.ones(len(w), 1)
+            self._floored_nz = torch.zeros_like(self.s, dtype=torch.bool)
+
+        def ldlq_fused_ok(self, _):
+            return True
+
+        def encode_ldlq_fused(self, x, s, out_dec, diff_out):
+            out_dec.copy_(x.round())
+            if diff_out is not None:
+                diff_out.copy_(x-out_dec)
+            return torch.zeros(len(x)//16, 16, dtype=torch.long)
+
+    h = torch.eye(80)
+    weights = torch.randn(2, 16, 80)
+    orig = weights.clone()
+    jobs = [(w, h, Quant(), "matrix") for w in weights]
+    for lazy in (32, 80):
+        got = ldlq_multi_batched(jobs, SimpleNamespace(_fitq_default_capture={}), {}, .01, lazy, [False]*2)
+        assert torch.equal(torch.stack(got), orig.round())
+        assert torch.equal(weights, orig) and not torch.equal(weights, orig.round())
+
+
+@pytest.mark.parametrize("rows,cols", [(2, 5), (4, 3)])
+def test_recycled_wavefront(rows, cols):
+    from fitq.convert.twosided_batched import run_batched_lockstep
+
+    tile = 16
+    m, n = rows * tile, cols * tile
+
+    class Quant:
+        tensor_name = "tiles"
+
+        def fit_group(self, x, *_args, **_kwargs):
+            self.s = x.abs().amax(1, keepdim=True)
+            self._floored_nz = torch.zeros_like(self.s, dtype=torch.bool)
+
+        def quantize(self, x, _):
+            self.last_states = x.round().long()
+            return x.round()
+
+    weights = torch.randn(3, m, n)
+    saved = weights.clone()
+    jobs = [SimpleNamespace(W=w, q=Quant(), m=m, n=n, d=tile, R=rows, C=cols, steps=rows+cols-1,
+                            blk_size=None, Uobinv_T=torch.eye(tile).repeat(rows, 1, 1),
+                            Uibinv_rev=torch.eye(tile).repeat(cols, 1, 1), Ui3_rev=torch.randn(cols, tile, n),
+                            UoA_all_rev=torch.zeros(rows, tile, m), state={}) for w in weights]
+    run_batched_lockstep(jobs, tile)
+    for j, original in zip(jobs, saved):
+        assert torch.equal(j.Q.view(torch.int32), original.round().view(torch.int32))
+        assert torch.equal(j.state["s"], original.abs().amax(1, keepdim=True))
+        expected = original.view(rows, tile, cols, tile).transpose(1, 2).reshape(rows, cols, -1).round().long()
+        assert torch.equal(j.states, expected)
+        assert not torch.equal(j.state["s"], j.Q.abs().amax(1, keepdim=True))
+    assert torch.equal(weights, saved)

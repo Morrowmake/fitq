@@ -1768,7 +1768,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     """one sub-chunk's items of one kind (gate_up or down) with what their records need"""
                     projs = ("down",) if down else (("gate", "up") if gated else ("up",))
                     _ps = prof.start("experts.hessians")
-                    Hq, R = expert_hessians(eres, pos_sub, down, ctx.moe_eps, covN, dev, mode=ctx.expert_stats)
+                    Hq, R = expert_hessians(eres, pos_sub, down, ctx.moe_eps, covN, dev, mode=ctx.expert_stats, borrow=True)
                     prof.stop(_ps)
                     _ps = prof.start("experts.hout_blocks")
                     hb = {p: expert_out_blocks(hx, es_sub, p, D, device=dev) for p in projs} if two else None
@@ -1888,9 +1888,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         if plain == "plain8":
                             got_sub["records"].append(Plain8Tensor(u8=r.u8.cpu(), **common))
                         else:
-                            st_dtype = torch.int64 if getattr(c.pm, "is_split", False) else torch.int32
-                            got_sub["records"].append(PackedTensor(code=c.describe(),
-                                                                   states=r.states.to(st_dtype).cpu(), **common))
+                            from fitq.format.writer import expert_record
+                            got_sub["records"].append(expert_record(r.states, c, common,
+                                                                     ctx.expert_names if chunks is not None else None))
 
                 def _round_chunked_shared_down(items_dn: list[Item], aux_dn: dict) -> dict:
                     """Round shared-H_out down items in code-grouped VRAM-safe slices when max_dn_batch < len(items_dn)."""

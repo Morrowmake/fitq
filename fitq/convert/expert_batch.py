@@ -251,8 +251,7 @@ def batch_refit_twosided_scales(
 
     W_b = torch.stack([it.W.to(device=dev, dtype=torch.float32) for it in items], dim=0)         # [B, M, N]
     Q_b = torch.stack([r[0].to(device=dev, dtype=torch.float32) for r in qs_res], dim=0)         # [B, M, N]
-    H_b = torch.stack([it.H.to(device=dev, dtype=torch.float32) for it in items], dim=0)         # [B, N, N]
-    H_b = (H_b + H_b.transpose(-1, -2)).mul_(0.5)
+    H_b = _symmetric_stack([it.H for it in items], dev)
     s_old = torch.stack([r[2].reshape(M).to(device=dev, dtype=torch.float32) for r in qs_res], dim=0)  # [B, M]
 
     from fitq.convert.runtime.build import cuda_fast_ops
@@ -406,3 +405,19 @@ def sort_items_by_code(items: Sequence) -> list:
         return (type(q).__name__, cname, keep, tuple(it.W.shape))
 
     return sorted(items, key=_key)
+
+
+def _symmetric_stack(inputs, device):
+    """Build a contiguous refit batch with a single allocation, preserving FP32 cast order."""
+    out = torch.empty((len(inputs), *inputs[0].shape), device=device, dtype=torch.float32)
+    seen = {}
+    for i, h in enumerate(inputs):
+        first = seen.setdefault(id(h), i)
+        if first != i:
+            out[i].copy_(out[first])
+        else:
+            v = h.to(device=device, dtype=torch.float32)
+            torch.add(v, v.T, out=out[i])
+            out[i].mul_(0.5)
+            del v
+    return out

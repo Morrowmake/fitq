@@ -280,7 +280,7 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
             j.UoA_all_rev = None
 
     Gm_all = torch.zeros((R, B, tr, n), dtype=torch.float32, device=dev)
-    Q_all = torch.empty((R, B, tr, n), dtype=torch.float32, device=dev)
+    Q_all = W_all  # Each row is fitted before its first tile, each tile read once.
     s_all = torch.zeros((R, B, tr, 1), dtype=torch.float32, device=dev)
     fnz_all = torch.zeros((R, B, tr, 1), dtype=torch.bool, device=dev)
     states_all: torch.Tensor | None = None

@@ -278,6 +278,18 @@ def _symbols_to_words_torch(sym: torch.Tensor, kS: int) -> torch.Tensor | None:
     W = -(-n * kS // 32)
     if B == 0 or W == 0:
         return torch.empty((B, W), dtype=torch.int32, device=sym.device)
+    if kS == 7 and n % 32 == 0:
+        # Seven words per group. A symbol crossing a word boundary contributes to both.
+        g = sym.reshape(B, n // 32, 32)
+        words = []
+        for start in range(0, 224, 32):
+            word = 0
+            for j in range(start // 7, (start + 31) // 7 + 1):
+                shift = start + 32 - (j+1)*7
+                v = g[:, :, j]
+                word = word | (v << shift if shift >= 0 else v >> -shift)
+            words.append(word)
+        return torch.stack(words, dim=2).reshape(B, W).to(torch.int32)
     if kS == 8 and (n & 3) == 0:
         g = sym.reshape(B, W, 4)
         w = (g[:, :, 0] << 24) | (g[:, :, 1] << 16) | (g[:, :, 2] << 8) | g[:, :, 3]

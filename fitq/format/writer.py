@@ -372,6 +372,32 @@ def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
     )
 
 
+def expert_record(states, choice, common, names, *, device_pack=None, strip=4096):
+    """Pack independent complete tile rings in bounded strips before transfer."""
+    from fitq.format.tables import _pack_rows_torch
+
+    if device_pack is None:
+        device_pack = states.is_cuda
+    if names is not None and device_pack:
+        n, k = common["shape"]
+        nr, nc, ns = n // TILE, k // TILE, 256 // choice.V
+        if states.shape != (nr, nc, ns) or states.dtype not in (torch.int32, torch.int64):
+            raise HxFormatError("invalid expert tile states")
+        words = np.empty((nc, nr, words_per_stream(choice.V, choice.kS)), dtype=np.uint32)
+        step = max(1, strip // nc)
+        for start in range(0, nr, step):
+            block = states[start:start+step]
+            flat = block.reshape(-1, ns).long()
+            packed = _pack_rows_torch(flat, choice, len(flat), 256)
+            if packed is None:
+                raise HxFormatError(f"{common['name']}: invalid expert ring")
+            words[:, start:start+step] = packed.reshape(len(block), nc, -1).transpose(1, 0, 2)
+        return pack_packed_matrix_u32(**common, code=choice.describe(), streams_u32=words,
+                                      names=names, tile_order=TILE_ORDER_V2)
+    dtype = torch.int64 if choice.pm.is_split else torch.int32
+    return PackedTensor(code=choice.describe(), states=states.to(dtype).cpu(), **common)
+
+
 def pack_expert_part(part, names):
     """Compact complete routed matrices only, preserving signs and canonical order."""
     part["records"] = [
