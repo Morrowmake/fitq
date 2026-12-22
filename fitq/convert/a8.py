@@ -486,7 +486,8 @@ def bind_a8_experts(
         return [o for o in outs if o is not None]
 
     ex_mod.forward = types.MethodType(_fwd, ex_mod)
-    ex_mod._fitq_eval_batch_forward = types.MethodType(_batch_fwd, ex_mod)
+    # Store as plain unbound callable (not MethodType) to avoid creating a Python reference cycle on ex_mod.
+    ex_mod._fitq_eval_batch_fn = _batch_fwd
 
 
 def quantize_activation_a8_orig_basis(

@@ -723,14 +723,14 @@ def test_eval_offloaded_moe_superbatch_bit_exact_and_single_sweep(tmp_path: Path
         arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
     )
     sb_calls = [0]
-    orig_bf = ex._fitq_eval_batch_forward
+    orig_bf = ex._fitq_eval_batch_fn
 
-    def _spy_bf(calls, *, dev):
+    def _spy_bf(ex_m, calls, *, dev):
         sb_calls[0] += 1
         assert len(calls) == n_rows
-        return orig_bf(calls, dev=dev)
+        return orig_bf(ex_m, calls, dev=dev)
 
-    ex._fitq_eval_batch_forward = _spy_bf
+    ex._fitq_eval_batch_fn = _spy_bf
     monkeypatch.setenv("FITQ_EVAL_SUPERBATCH_MOE", "1")
     out_orig_sb = _run_batched_layer(
         arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
@@ -754,14 +754,14 @@ def test_eval_offloaded_moe_superbatch_bit_exact_and_single_sweep(tmp_path: Path
         arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
     )
     sb_a8_calls = [0]
-    a8_bf = ex._fitq_eval_batch_forward
+    a8_bf = ex._fitq_eval_batch_fn
 
-    def _spy_a8_bf(calls, *, dev):
+    def _spy_a8_bf(ex_m, calls, *, dev):
         sb_a8_calls[0] += 1
         assert len(calls) == n_rows
-        return a8_bf(calls, dev=dev)
+        return a8_bf(ex_m, calls, dev=dev)
 
-    ex._fitq_eval_batch_forward = _spy_a8_bf
+    ex._fitq_eval_batch_fn = _spy_a8_bf
     monkeypatch.setenv("FITQ_EVAL_SUPERBATCH_MOE", "1")
     out_a8_sb = _run_batched_layer(
         arch, layer, 0, h0.clone(), ids, 1, app=None, takes_app=False, row_lens=row_lens,
@@ -907,3 +907,46 @@ def test_accumulate_loop_etap_grouped_single_pass_bit_exact(tmp_path: Path, monk
         t_grp = torch.load(d_grp / f"t{c0:04d}.pt", weights_only=False)
         for key in ("R", "Rd", "Ad", "gsum", "n"):
             assert torch.equal(t_grp[key], t_ref[key]), f"mismatch on chunk {c0} key {key}"
+
+
+def test_release_layer_mod_frees_experts_without_gc_no_ref_cycle(tmp_path: Path):
+    """release_layer_mod must break all bound-method cycles so del layer frees shared-expert mmaps immediately."""
+    import gc
+    import weakref
+    from fitq.budget.sens_fast import release_layer_mod
+    from fitq.convert.a8 import bind_a8_experts
+    from fitq.convert.families import load_arch
+    from fitq.convert.shared_experts import attach_peer_shared_experts, cleanup_shared_experts_at
+    from fitq.format.hadamard import RHT
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    mdir = _make_synthetic_dsv41_dir(tmp_path / "dsv41_rc", quantized_src=False, seed=88)
+    arch = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    attach_peer_shared_experts(arch, tmp_path / "shx_rc", sig="rc_sig", log=lambda _: None)
+
+    gc.disable()
+    try:
+        # 1. Original experts bound via BaseArch._bind_experts
+        l0 = arch.build_layer(0)
+        ex0 = arch.experts(l0)
+        wref0 = weakref.ref(ex0)
+        release_layer_mod(arch, l0)
+        assert ex0.gate_up_proj.numel() == 0 and ex0.down_proj.numel() == 0
+        del ex0, l0
+        assert wref0() is None, "reference cycle kept experts module alive after release_layer_mod (without GC)!"
+
+        # 2. Quantized A8 experts bound via bind_a8_experts
+        l1 = arch.build_layer(0)
+        ex1 = arch.experts(l1)
+        E, D, I = int(ex1.num_experts), int(ex1.gate_up_proj.shape[-1]), int(ex1.down_proj.shape[-1])
+        u_gu = RHT(D, seed=5, max_block=16, device="cpu")
+        u_dn = [RHT(I, seed=20 + e, max_block=16, device="cpu") for e in range(E)]
+        bind_a8_experts(ex1, [u_gu] * E, u_dn, u_gu, gu_lo=ex1.gate_up_proj.data, dn_lo=ex1.down_proj.data)
+        wref1 = weakref.ref(ex1)
+        release_layer_mod(arch, l1)
+        assert ex1.gate_up_proj.numel() == 0 and ex1._buffers.get("_fitq_gu_lo") is None
+        del ex1, l1
+        assert wref1() is None, "reference cycle kept A8 experts module alive after release_layer_mod (without GC)!"
+    finally:
+        gc.enable()
+        cleanup_shared_experts_at(tmp_path / "shx_rc")

@@ -974,6 +974,10 @@ def _run_eval_passes(
                         quant_cache[phys_l] = layer
                         cached_bytes += qbytes
                     else:
+                        if has_offload:
+                            from fitq.budget.sens_fast import release_layer_mod
+
+                            release_layer_mod(arch, layer)
                         del layer
                     _maybe_clear_cuda(dev)
 

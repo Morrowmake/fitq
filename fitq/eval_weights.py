@@ -742,20 +742,21 @@ def _superbatch_vram_budget_bytes(dev: torch.device, *, free_vram_override: int 
 
 def _eval_batch_calls_with_oom_split(
     batch_fn: Callable[..., list[torch.Tensor]],
+    ex_mod: nn.Module,
     calls: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]],
     dev: torch.device,
 ) -> list[torch.Tensor]:
-    """Run ``batch_fn(calls, dev=dev)``, recursively halving on CUDA OOM down to single-call safety."""
+    """Run ``batch_fn(ex_mod, calls, dev=dev)``, recursively halving on CUDA OOM down to single-call safety."""
     try:
-        return batch_fn(calls, dev=dev)
+        return batch_fn(ex_mod, calls, dev=dev)
     except torch.cuda.OutOfMemoryError:
         if len(calls) <= 1:
             raise
         torch.cuda.empty_cache()
         mid = len(calls) // 2
         return (
-            _eval_batch_calls_with_oom_split(batch_fn, calls[:mid], dev)
-            + _eval_batch_calls_with_oom_split(batch_fn, calls[mid:], dev)
+            _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[:mid], dev)
+            + _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[mid:], dev)
         )
 
 
@@ -785,7 +786,7 @@ def run_offloaded_moe_superbatched_layer(
     ex_mod = arch.experts(layer)
     if ex_mod is None or not hasattr(ex_mod, "gate_up_proj") or not hasattr(ex_mod, "down_proj"):
         return None
-    batch_fn = getattr(ex_mod, "_fitq_eval_batch_forward", None)
+    batch_fn = getattr(ex_mod, "_fitq_eval_batch_fn", None)
     if not callable(batch_fn):
         return None
     exec_dev = torch.device(arch.dev)
@@ -854,7 +855,7 @@ def run_offloaded_moe_superbatched_layer(
 
             # Phase B: ONE PCIe sweep over CPU-offloaded expert chunks for all captured rows in this super-batch.
             ex_mod.forward = orig_ex_fwd
-            routed_outs = _eval_batch_calls_with_oom_split(batch_fn, calls, exec_dev)
+            routed_outs = _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls, exec_dev)
             del calls
 
             # Phase C: replay exact layer with cached routed-expert outputs (0 expert PCIe traffic).

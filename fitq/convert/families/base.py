@@ -544,24 +544,24 @@ class FamilyAdapter(ABC):
             dispatch = caps.expert_dispatch if caps is not None else "auto"
             if dispatch == "f32_loop":
                 ex.forward = (lambda _s, hs, idx, wts: dispatch_grouped_experts(_s, hs, idx, wts, accum_dtype=torch.float32)).__get__(ex)
-                ex._fitq_eval_batch_forward = (
+                ex._fitq_eval_batch_fn = (
                     lambda _s, calls, *, dev: offloaded_experts_batch_forward(_s, calls, dev=dev, variant="f32", accum_dtype=torch.float32)
-                ).__get__(ex)
+                )
             elif dispatch == "post_norm_f32":
                 ex.forward = (lambda _s, hs, idx, wts: dispatch_grouped_experts(
                     _s, hs, idx, wts, accum_dtype=torch.float32, post_expert_fn=getattr(_s, "post_expert_norm", None),
                 )).__get__(ex)
-                ex._fitq_eval_batch_forward = (
+                ex._fitq_eval_batch_fn = (
                     lambda _s, calls, *, dev: offloaded_experts_batch_forward(
                         _s, calls, dev=dev, variant="post_norm_f32", accum_dtype=torch.float32,
                         post_expert_fn=getattr(_s, "post_expert_norm", None),
                     )
-                ).__get__(ex)
+                )
             else:
                 ex.forward = grouped_experts_forward.__get__(ex)
-                ex._fitq_eval_batch_forward = (
+                ex._fitq_eval_batch_fn = (
                     lambda _s, calls, *, dev: offloaded_experts_batch_forward(_s, calls, dev=dev, variant="auto")
-                ).__get__(ex)
+                )
         if offload_names:
             self._mark_offloaded_experts(ex, chunk_size)
         if st_obj is not None and st_obj.arch.get("routers"):
