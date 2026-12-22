@@ -266,3 +266,30 @@ def test_plan_and_quantize_cli_print_linear_attention_advisory(monkeypatch, tmp_
     ]) == 0
     cap = capsys.readouterr()
     assert "pip install triton" not in cap.err
+
+
+def test_reference_gdn_shrinks_auto_segment(monkeypatch):
+    from types import SimpleNamespace
+    from fitq.convert import hout_plan
+    from fitq.convert.runtime import gdn_fast
+
+    arch = SimpleNamespace(dev="cuda", dtype=torch.bfloat16, n_layers=48, D=4096, moe=False,
+                           tc=SimpleNamespace(layer_types=["linear_attention"], intermediate_size=11008))
+    args = SimpleNamespace(segment="auto")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(hout_plan, "_cap_mem_get_info", lambda d: (40 * GIB, 40 * GIB))
+    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
+    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+
+    def plan():
+        return hout_plan.segment_plan(args, arch, None, 64, log=lambda _: None)
+
+    arch.M = SimpleNamespace(torch_chunk_gated_delta_rule=lambda *a: None)
+    fallback = plan()
+    gdn_fast.install_fast_gdn(arch.M)
+    fused = plan()
+    assert 1 <= fallback <= 8 and fallback < fused
+    monkeypatch.setenv("FITQ_FAST_GDN", "0")
+    assert plan() == fallback
+    arch.tc.layer_types = ["full_attention"]
+    assert plan() == fused

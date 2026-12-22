@@ -48,6 +48,7 @@ from fitq.budget.preset_helpers import (
 )
 from fitq.budget.memory import (
     estimate_hout_segment as _estimate_hout_segment,
+    has_linear_attention_layers,
     hout_scratch_per_row_bytes as _hout_scratch_per_row_bytes,
     linear_attention_dependency_warning as _linear_attention_dependency_warning,
     select_hout_row_chunk as _select_hout_row_chunk,
@@ -1079,6 +1080,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             n_layers=n_layers_i, hidden_size=h_dim_i, total_params=int(total_params or 0),
             is_looped=is_looped, has_history=has_history, is_moe=is_moe,
             max_gram_dim=int(info.get("max_linear_dim") or 0),
+            recurrent=has_linear_attention_layers(st, info.get("config")),
             gpus=gpus, stage_device=stage_device,
         )
         hout_row_chunk = _select_hout_row_chunk(

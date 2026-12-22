@@ -226,7 +226,7 @@ def _is_recurrent_layer_type(lt: Any, extra_types: frozenset[str] = frozenset())
     s = str(lt).lower()
     if s in extra_types:
         return True
-    return any(tok in s for tok in ("linear", "recurrent", "ssm", "mamba", "deltanet", "kda"))
+    return any(tok in s for tok in ("linear", "recurrent", "ssm", "mamba", "deltanet", "gated_delta", "gdn", "kda"))
 
 
 def _module_spec_present(mod_name: str) -> bool:
@@ -387,8 +387,30 @@ def estimate_conversion_resources(
     }
 
 
+# Estimated per-layer reserve for the reference recurrence. Its chunked
+# triangular solve retains intermediate FP32 matrices for autograd.
+_REFERENCE_GDN_RESERVE = 4 << 30
+
+
+def reference_gdn_reserve(arch) -> int:
+    """Extra live graph memory when the loaded model uses the PyTorch recurrence."""
+    tc = getattr(arch, "tc", None)
+    cfg = tc if isinstance(tc, dict) else getattr(tc, "__dict__", {})
+    if not has_linear_attention_layers(getattr(arch, "st", None), cfg):
+        return 0
+    from fitq.convert.runtime.gdn_fast import fast_gdn_enabled
+
+    module = getattr(arch, "M", None)
+    if fast_gdn_enabled() and (module is None or any(
+        getattr(getattr(module, name, None), "_fitq_fast_gdn", False)
+        for name in ("torch_chunk_gated_delta_rule", "chunk_gated_delta_rule")
+    )):
+        return 0
+    return _REFERENCE_GDN_RESERVE
+
+
 def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") -> tuple[int, int, int]:
-    """Return ``(layer_bytes, hout_acc_bytes, max_gram_dim)`` for the heaviest layer in ``arch``."""
+    """Return weights, H_out buffers including reference activations, and largest Gram width."""
     import torch
 
     item = torch.empty((), dtype=arch.dtype).element_size()
@@ -454,7 +476,7 @@ def estimate_hout_segment_terms(arch, *, blk: int = 16, experts: str = "off") ->
         else:
             hout_acc_bytes = (4 * d_h * d_h + 2 * d_sh * d_sh) * 4
             max_gram_dim = max(max_gram_dim, d_h, d_sh)
-    return layer_bytes, hout_acc_bytes, max_gram_dim
+    return layer_bytes, hout_acc_bytes + reference_gdn_reserve(arch), max_gram_dim
 
 
 def estimate_hout_segment_from_vram(
@@ -493,6 +515,7 @@ def estimate_hout_segment(
     is_looped: bool = False,
     has_history: bool = False,
     is_moe: bool = False,
+    recurrent: bool = False,
     hout_acc_bytes: int = 0,
     max_gram_dim: int = 0,
     gpus: list[str] | None = None,
@@ -536,6 +559,10 @@ def estimate_hout_segment(
             acc_b = (2 * g_dim * g_dim + 4 * d_i * d_i) * 4
         else:
             acc_b = (4 * d_i * d_i) * 4
+    if recurrent:
+        from fitq.convert.runtime.ux import fast_gdn_requested
+        if not fast_gdn_requested() or not _module_spec_present("triton"):
+            acc_b += _REFERENCE_GDN_RESERVE
     return estimate_hout_segment_from_vram(
         n_l, int(free_vram), layer_bytes, hout_acc_bytes=acc_b, max_gram_dim=g_dim,
     )

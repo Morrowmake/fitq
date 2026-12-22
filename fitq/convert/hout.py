@@ -1512,8 +1512,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         for _lm in lay.values():
             _release_layer(_lm)
         lay.clear()
-        del src, gin, gout
-        free()
+        del src, gin, gout, fh, cap_l, _lm, fins, _run_bwd_pass
+        if not is_seg:
+            free()
         cur_chunk = int(st["chunk"])
         finished_layers = (
             list(seq_rev)
@@ -1746,6 +1747,10 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                         _step_head_or_mtp(True)
                     while st["phase"] == "bwd":
                         _step_bwd()
+                        if SEG > 1:
+                            # Release the whole frame (including fallback Gram scratch
+                            # and row closures) before collecting and emptying CUDA.
+                            free(force_gc=True)
 
         if _drain_saves(0):
             _atomic_json(st_p, st)

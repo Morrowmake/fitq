@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
-from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms
+from fitq.budget.memory import estimate_hout_segment_from_vram, estimate_hout_segment_terms, reference_gdn_reserve
 from fitq.convert.runner import (
     available_host_ram_bytes,
     has_history_arch as _has_history,
@@ -221,6 +221,9 @@ def _seg_grad_window(arch, n_layers_seg: int, seq_len: int, dev, max_window: int
     i_moe = (int(getattr(tc, "moe_intermediate_size", 0) or 0)
              * max(1, int(getattr(tc, "num_experts_per_tok", 1) or 1))) if tc is not None else 0
     est_per_layer = max(64 << 20, int(seq_len) * (10 * cw + 6 * max(i_dense, i_moe, 4 * cw)) * item)
+    # For long rows, budget the saved FP32 chunk intermediates as well.
+    if reserve := reference_gdn_reserve(arch):
+        est_per_layer += max(reserve, int(seq_len) * cw * 512)
     return max(1, min(m, min(int(avail * 0.50), max(0, avail - (2 << 30))) // est_per_layer))
 
 
@@ -821,7 +824,7 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     peak_scratch = 3 * max_gram_dim * max_gram_dim * 8
     log(f"hout: --segment auto -> {seg} layers (free VRAM {free_bytes / 2 ** 30:.1f} GiB, "
         f"est {per_layer_est / 2 ** 30:.2f} GiB/layer [weights {layer_bytes / 2 ** 30:.2f} + "
-        f"H_out {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")
+        f"H_out buffers and reference activations {hout_acc_bytes / 2 ** 30:.2f}], peak Gram scratch {peak_scratch / 2 ** 30:.2f} GiB)")
     return seg
 
 

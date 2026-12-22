@@ -197,3 +197,32 @@ def test_dense_row_threads_ignore_optional_packages(tmp_path, monkeypatch):
     fq_hout.build(arch, ids, tmp_path / "rows", row_threads=2, experts="off",
                   text={"text_id": "rows", "ids_sha256": ids_sha256(ids), "rows": 2})
     assert (tmp_path / "rows/layer000.pt").is_file()
+
+
+def test_backward_segment_released_before_next_load(tmp_path, monkeypatch):
+    import weakref
+
+    arch = load_arch(_make_tiny_dense_model(tmp_path), device="cpu")
+    ids = torch.arange(32).reshape(2, 16)
+    build, release = arch.build_layer, fq_hout.free_cuda_mem
+    refs, released = [], []
+
+    def track(layer, *args, **kwargs):
+        if len(refs) == 6:
+            assert 6 in released
+        mod = build(layer, *args, **kwargs)
+        refs.append(weakref.ref(mod))
+        return mod
+
+    def check(dev, **kwargs):
+        release(dev, **kwargs)
+        if len(refs) in (6, 8) and len(refs) not in released:
+            assert kwargs["min_free_gib"] is None and kwargs["collect_gc"]
+            assert all(ref() is None for ref in refs[-2:])
+            released.append(len(refs))
+
+    monkeypatch.setattr(arch, "build_layer", track)
+    monkeypatch.setattr(fq_hout, "free_cuda_mem", check)
+    fq_hout.build(arch, ids, tmp_path / "seg", segment=2, experts="off",
+                  text={"text_id": "seg", "ids_sha256": ids_sha256(ids), "rows": 2})
+    assert {6, 8} <= set(released)
