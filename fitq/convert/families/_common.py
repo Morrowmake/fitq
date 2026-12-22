@@ -543,6 +543,33 @@ def apply_expert_gate(ex, gu: torch.Tensor, *, gated: bool | None = None) -> tor
 _apply_expert_gate = apply_expert_gate
 
 
+def _is_standard_swiglu_experts(ex, post_expert_fn) -> bool:
+    return (
+        post_expert_fn is None
+        and not hasattr(ex, "_apply_gate")
+        and getattr(ex, "_experts_gated", True)
+        and getattr(ex, "act_fn", None) in (F.silu, torch.nn.functional.silu)
+    )
+
+
+def _can_use_grouped_mm_autograd(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
+    return (
+        hidden_states.is_cuda
+        and not getattr(torch.version, "hip", None)
+        and hidden_states.dtype in (torch.bfloat16, torch.float16)
+        and ex.gate_up_proj.dtype == hidden_states.dtype
+        and ex.down_proj.dtype == hidden_states.dtype
+        and not getattr(ex, "_force_loop", False)
+        and hasattr(F, "grouped_mm")
+        and _is_standard_swiglu_experts(ex, post_expert_fn)
+        and not hasattr(ex, "post_expert_norm")
+        and hidden_states.shape[-1] % 8 == 0
+        and ex.gate_up_proj.shape[1] % 8 == 0
+        and ex.down_proj.shape[1] % 8 == 0
+        and ex.down_proj.shape[2] % 8 == 0
+    )
+
+
 class _OffloadedLoopExpertsFn(torch.autograd.Function):
     """Differentiable chunk-streamed expert forward/backward (never retains expert weight chunks on GPU)."""
 
@@ -558,7 +585,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
         ctx.empty = False
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
-        counts = torch.bincount(flat, minlength=E)[:E].tolist()
+        counts_t = torch.bincount(flat, minlength=E)[:E]
+        counts = counts_t.tolist()
         offs_all = [0] * (E + 1)
         acc = 0
         for e, c in enumerate(counts):
@@ -567,34 +595,54 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
         tok = order // K
         wts = top_k_weights.reshape(-1)[order]
         out_dtype = accum_dtype if accum_dtype is not None else hidden_states.dtype
-        out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=dev)
+        use_gmm = _can_use_grouped_mm_autograd(ex, hidden_states, post_expert_fn=post_expert_fn)
         with torch.no_grad():
-            for c0 in range(0, E, chunk_size):
-                c1 = min(E, c0 + chunk_size)
-                if offs_all[c0] == offs_all[c1]:
-                    continue
-                gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-                dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
-                for e in range(c0, c1):
-                    s0, s1 = offs_all[e], offs_all[e + 1]
+            if use_gmm:
+                buf = torch.zeros((T * K, hidden_states.shape[-1]), dtype=torch.float32, device=dev)
+                for c0 in range(0, E, chunk_size):
+                    c1 = min(E, c0 + chunk_size)
+                    s0, s1 = offs_all[c0], offs_all[c1]
                     if s0 == s1:
                         continue
-                    t = tok[s0:s1]
-                    h = apply_expert_gate(ex, F.linear(hidden_states[t], gu_c[e - c0]))
-                    y = F.linear(h, dn_c[e - c0])
-                    if post_expert_fn is not None:
-                        y = post_expert_fn(y, e)
-                        out.index_add_(0, t, y.float() * wts[s0:s1].float()[:, None])
-                    else:
-                        y = y * wts[s0:s1, None]
-                        out.index_add_(0, t, y.to(out_dtype))
-                del gu_c, dn_c
+                    gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                    dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+                    offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+                    x_c = hidden_states.index_select(0, tok[s0:s1])
+                    gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
+                    h_c = apply_expert_gate(ex, gu_out)
+                    y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c) * wts[s0:s1, None]
+                    buf.index_copy_(0, order[s0:s1], y_c.float())
+                    del gu_c, dn_c, offs_c, x_c, gu_out, h_c, y_c
+                out = buf.view(T, K, hidden_states.shape[-1]).sum(dim=1).to(out_dtype)
+            else:
+                out = torch.zeros(hidden_states.shape, dtype=out_dtype, device=dev)
+                for c0 in range(0, E, chunk_size):
+                    c1 = min(E, c0 + chunk_size)
+                    if offs_all[c0] == offs_all[c1]:
+                        continue
+                    gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                    dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+                    for e in range(c0, c1):
+                        s0, s1 = offs_all[e], offs_all[e + 1]
+                        if s0 == s1:
+                            continue
+                        t = tok[s0:s1]
+                        h = apply_expert_gate(ex, F.linear(hidden_states[t], gu_c[e - c0]))
+                        y = F.linear(h, dn_c[e - c0])
+                        if post_expert_fn is not None:
+                            y = post_expert_fn(y, e)
+                            out.index_add_(0, t, y.float() * wts[s0:s1].float()[:, None])
+                        else:
+                            y = y * wts[s0:s1, None]
+                            out.index_add_(0, t, y.to(out_dtype))
+                    del gu_c, dn_c
         ctx.ex = ex
         ctx.chunk_size = chunk_size
         ctx.accum_dtype = accum_dtype
         ctx.post_expert_fn = post_expert_fn
         ctx.offs_all = offs_all
-        ctx.save_for_backward(hidden_states, top_k_index, top_k_weights, order)
+        ctx.use_gmm = use_gmm
+        ctx.save_for_backward(hidden_states, top_k_index, top_k_weights, order, counts_t)
         return out.to(hidden_states.dtype) if out_dtype != hidden_states.dtype else out
 
     @staticmethod
@@ -602,7 +650,7 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
         if ctx.empty:
             gx = torch.zeros_like(grad_output) if ctx.needs_input_grad[0] else None
             return gx, None, None, None, None, None, None
-        hidden_states, top_k_index, top_k_weights, order = ctx.saved_tensors
+        hidden_states, top_k_index, top_k_weights, order, counts_t = ctx.saved_tensors
         need_x = ctx.needs_input_grad[0]
         need_w = ctx.needs_input_grad[2]
         if not (need_x or need_w):
@@ -618,40 +666,111 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
         tok = order // K
         wts = top_k_weights.reshape(-1)[order]
         grad_out = grad_output.to(accum_dtype) if accum_dtype is not None else grad_output
-        grad_x = torch.zeros_like(hidden_states) if need_x else None
         gw_sorted = torch.zeros_like(wts) if need_w else None
-        for c0 in reversed(range(0, E, chunk_size)):
-            c1 = min(E, c0 + chunk_size)
-            if offs_all[c0] == offs_all[c1]:
-                continue
-            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
-            for e in range(c1 - 1, c0 - 1, -1):
-                s0, s1 = offs_all[e], offs_all[e + 1]
-                if s0 == s1:
+        is_swiglu = _is_standard_swiglu_experts(ex, post_expert_fn)
+        if ctx.use_gmm and is_swiglu:
+            gx_buf = torch.zeros((T * K, hidden_states.shape[-1]), dtype=torch.float32, device=dev) if need_x else None
+            with torch.no_grad():
+                for c0 in reversed(range(0, E, chunk_size)):
+                    c1 = min(E, c0 + chunk_size)
+                    s0, s1 = offs_all[c0], offs_all[c1]
+                    if s0 == s1:
+                        continue
+                    gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                    dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+                    offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
+                    tok_c = tok[s0:s1]
+                    x_c = hidden_states.index_select(0, tok_c)
+                    gy_c = grad_out.index_select(0, tok_c)
+                    w_c = wts[s0:s1]
+                    gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
+                    g, u = gu_out.chunk(2, dim=-1)
+                    gf = g.float()
+                    sg = torch.sigmoid(gf)
+                    silu_g = (gf * sg).to(g.dtype)
+                    if need_w:
+                        h_c = silu_g * u
+                        y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c)
+                        gw_sorted[s0:s1] = (gy_c.float() * y_c.float()).sum(dim=-1).to(gw_sorted.dtype)
+                        del h_c, y_c
+                    if need_x:
+                        gy_w = (gy_c * w_c[:, None]).to(dn_c.dtype)
+                        dh = F.grouped_mm(gy_w, dn_c, offs=offs_c)
+                        du = dh * silu_g
+                        dg = (dh.float() * u.float() * (sg * (1.0 + gf * (1.0 - sg)))).to(g.dtype)
+                        dx_c = F.grouped_mm(torch.cat((dg, du), dim=-1), gu_c, offs=offs_c)
+                        gx_buf.index_copy_(0, order[s0:s1], dx_c.float())
+                        del gy_w, dh, du, dg, dx_c
+                    del gu_c, dn_c, offs_c, tok_c, x_c, gy_c, w_c, gu_out, g, u, gf, sg, silu_g
+            grad_x = gx_buf.view(T, K, hidden_states.shape[-1]).sum(dim=1).to(hidden_states.dtype) if need_x else None
+        elif is_swiglu:
+            gx_buf = torch.zeros((T * K, hidden_states.shape[-1]), dtype=torch.float32, device=dev) if need_x else None
+            with torch.no_grad():
+                for c0 in reversed(range(0, E, chunk_size)):
+                    c1 = min(E, c0 + chunk_size)
+                    if offs_all[c0] == offs_all[c1]:
+                        continue
+                    gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                    dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+                    for e in range(c1 - 1, c0 - 1, -1):
+                        s0, s1 = offs_all[e], offs_all[e + 1]
+                        if s0 == s1:
+                            continue
+                        t = tok[s0:s1]
+                        x_e = hidden_states[t]
+                        w_e = wts[s0:s1]
+                        gy_e = grad_out[t]
+                        gu_w, dn_w = gu_c[e - c0], dn_c[e - c0]
+                        g, u = F.linear(x_e, gu_w).chunk(2, dim=-1)
+                        gf = g.float()
+                        sg = torch.sigmoid(gf)
+                        silu_g = (gf * sg).to(g.dtype)
+                        if need_w:
+                            y_e = F.linear(silu_g * u, dn_w)
+                            gw_sorted[s0:s1] = (gy_e.float() * y_e.float()).sum(dim=-1).to(gw_sorted.dtype)
+                        if need_x:
+                            gy_w = (gy_e * w_e[:, None]).to(dn_w.dtype)
+                            dh = F.linear(gy_w, dn_w.t())
+                            du = dh * silu_g
+                            dg = (dh.float() * u.float() * (sg * (1.0 + gf * (1.0 - sg)))).to(g.dtype)
+                            dx_e = F.linear(torch.cat((dg, du), dim=-1), gu_w.t())
+                            gx_buf.index_copy_(0, order[s0:s1], dx_e.float())
+                    del gu_c, dn_c
+            grad_x = gx_buf.view(T, K, hidden_states.shape[-1]).sum(dim=1).to(hidden_states.dtype) if need_x else None
+        else:
+            grad_x = torch.zeros_like(hidden_states) if need_x else None
+            for c0 in reversed(range(0, E, chunk_size)):
+                c1 = min(E, c0 + chunk_size)
+                if offs_all[c0] == offs_all[c1]:
                     continue
-                t = tok[s0:s1]
-                x_e = hidden_states[t].detach().requires_grad_(need_x)
-                w_e = wts[s0:s1].detach().requires_grad_(need_w)
-                gy_e = grad_out[t]
-                with torch.enable_grad():
-                    h = apply_expert_gate(ex, F.linear(x_e, gu_c[e - c0]))
-                    y = F.linear(h, dn_c[e - c0])
-                    if post_expert_fn is not None:
-                        y = post_expert_fn(y, e)
-                        y_out = y.float() * w_e.float()[:, None]
-                    else:
-                        y_out = (y * w_e[:, None]).to(grad_out.dtype)
-                    req = [inp for inp, flag in ((x_e, need_x), (w_e, need_w)) if flag]
-                    grads = torch.autograd.grad(y_out, req, gy_e)
-                gi = 0
-                if need_x:
-                    grad_x.index_add_(0, t, grads[gi].to(grad_x.dtype))
-                    gi += 1
-                if need_w:
-                    gw_sorted[s0:s1] = grads[gi].to(gw_sorted.dtype)
-                del x_e, w_e, gy_e, h, y, y_out, grads
-            del gu_c, dn_c
+                gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
+                dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
+                for e in range(c1 - 1, c0 - 1, -1):
+                    s0, s1 = offs_all[e], offs_all[e + 1]
+                    if s0 == s1:
+                        continue
+                    t = tok[s0:s1]
+                    x_e = hidden_states[t].detach().requires_grad_(need_x)
+                    w_e = wts[s0:s1].detach().requires_grad_(need_w)
+                    gy_e = grad_out[t]
+                    with torch.enable_grad():
+                        h = apply_expert_gate(ex, F.linear(x_e, gu_c[e - c0]))
+                        y = F.linear(h, dn_c[e - c0])
+                        if post_expert_fn is not None:
+                            y = post_expert_fn(y, e)
+                            y_out = y.float() * w_e.float()[:, None]
+                        else:
+                            y_out = (y * w_e[:, None]).to(grad_out.dtype)
+                        req = [inp for inp, flag in ((x_e, need_x), (w_e, need_w)) if flag]
+                        grads = torch.autograd.grad(y_out, req, gy_e)
+                    gi = 0
+                    if need_x:
+                        grad_x.index_add_(0, t, grads[gi].to(grad_x.dtype))
+                        gi += 1
+                    if need_w:
+                        gw_sorted[s0:s1] = grads[gi].to(gw_sorted.dtype)
+                    del x_e, w_e, gy_e, h, y, y_out, grads
+                del gu_c, dn_c
         grad_w = gw_sorted.index_select(0, torch.argsort(order)).view(T, K) if need_w else None
         return grad_x, None, grad_w, None, None, None, None
 

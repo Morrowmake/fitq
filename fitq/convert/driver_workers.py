@@ -1618,7 +1618,7 @@ class WorkerCoordinator:
                         and not pend and not dshards_left):
                     tables = [k for k in sorted(self.arch.ck.map) if self.st.classify(k)[0] == "table"]
                     has_striped = any(is_striped_table(self.arch, k, self.a.table_choice) for k in tables)
-                    if (len(tables) > 1 and isinstance(self.a.table_choice, CodeChoice)) or has_striped:
+                    if (len(tables) > 1 and (isinstance(self.a.table_choice, CodeChoice) or self.a.table_choice == "int8row")) or has_striped:
                         self.clear_layer()
                         self.flush_parts()
                         encode_tables(

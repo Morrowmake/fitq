@@ -826,7 +826,7 @@ def encode_tables(
         c = a.table_choice
         large_tables = [k for k in tables if is_striped_table(arch, k, c)]
         small_tables = [k for k in tables if k not in set(large_tables)]
-        shared_small = (len(small_tables) > 1 and isinstance(c, CodeChoice) and multi_gpu)
+        shared_small = (len(small_tables) > 1 and (isinstance(c, CodeChoice) or c == "int8row") and multi_gpu)
         encoded = 0
         stripes_done_here = 0
         with clock.phase("rounding"):

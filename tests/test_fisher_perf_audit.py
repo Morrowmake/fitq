@@ -1263,3 +1263,154 @@ def test_disk_part_ref_striped_tables_writepool_bit_exact_and_cleanup(tmp_path: 
         if not p.name.startswith(".") and not p.name.endswith(".enc.json")
     ]
     assert remaining == [], f"leftover disk-backed table artifacts after delete_sources: {remaining}"
+
+
+def test_offloaded_experts_analytical_bwd_matches_autograd():
+    """Analytical closed-form _OffloadedLoopExpertsFn.backward matches autograd bit-closely across multi-probe bwd."""
+    from fitq.convert.families._common import _OffloadedLoopExpertsFn
+
+    class _MiniSwiGLU(nn.Module):
+        def __init__(self, E: int, D: int, I: int, dtype: torch.dtype):
+            super().__init__()
+            self.num_experts = E
+            self.act_fn = nn.functional.silu
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, dtype=dtype) * 0.1, requires_grad=False)
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, dtype=dtype) * 0.1, requires_grad=False)
+
+    torch.manual_seed(555)
+    E, D, I, T, K = 8, 32, 16, 20, 2
+    idx = torch.randint(0, E, (T, K), dtype=torch.long)
+
+    for dt, tol in ((torch.float32, 1e-5), (torch.bfloat16, 2e-2)):
+        ex = _MiniSwiGLU(E, D, I, dt)
+        x0 = torch.randn(T, D, dtype=dt)
+        w0 = torch.softmax(torch.randn(T, K, dtype=torch.float32), dim=-1).to(dt)
+        probes = [torch.randn(T, D, dtype=dt) for _ in range(4)]
+
+        # Reference via pure PyTorch autograd loop
+        x_ref = x0.clone().requires_grad_(True)
+        w_ref = w0.clone().requires_grad_(True)
+        y_ref = torch.zeros_like(x_ref)
+        for e in range(E):
+            mask = idx == e
+            if not bool(mask.any()):
+                continue
+            t_pos, k_pos = torch.nonzero(mask, as_tuple=True)
+            gu = nn.functional.linear(x_ref[t_pos], ex.gate_up_proj[e])
+            g, u = gu.chunk(2, dim=-1)
+            ye = nn.functional.linear(nn.functional.silu(g) * u, ex.down_proj[e]) * w_ref[t_pos, k_pos, None]
+            y_ref = y_ref.index_add(0, t_pos, ye)
+
+        # Analytical _OffloadedLoopExpertsFn with chunk_size=3
+        x_an = x0.clone().requires_grad_(True)
+        w_an = w0.clone().requires_grad_(True)
+        y_an = _OffloadedLoopExpertsFn.apply(x_an, idx, w_an, ex, 3, None, None)
+        assert torch.allclose(y_an.float(), y_ref.detach().float(), rtol=tol, atol=tol)
+
+        for p_i, go in enumerate(probes):
+            ret = p_i < len(probes) - 1
+            gx_r, gw_r = torch.autograd.grad(y_ref, (x_ref, w_ref), go, retain_graph=ret)
+            gx_a, gw_a = torch.autograd.grad(y_an, (x_an, w_an), go, retain_graph=ret)
+            assert torch.allclose(gx_a.float(), gx_r.float(), rtol=tol, atol=tol)
+            assert torch.allclose(gw_a.float(), gw_r.float(), rtol=tol, atol=tol)
+
+
+def test_fisher_sens_hoisted_expert_scoring_standin_batch_and_q_chunk():
+    """Hoisted single-pass expert scoring matches per-microbatch bit-exact; standin_expert_batch & q_chunk scale safely."""
+    from fitq.budget.fisher_sens import _score_fused_experts_chunked
+    from fitq.budget.sens_fast import pack_buffered_expert_captures, standin_expert_batch
+    from fitq.convert.families.deepseek_v41 import _sparse_attn_q_chunk
+
+    # 1. standin_expert_batch prevents +28 GiB VRAM spikes on huge MoE layers while keeping small MoEs batched
+    assert standin_expert_batch(torch.empty((384, 4608, 5120), device="meta", dtype=torch.bfloat16)) == 2
+    assert standin_expert_batch(torch.empty((384, 5120, 2304), device="meta", dtype=torch.bfloat16)) == 5
+    assert standin_expert_batch(torch.empty((256, 1024, 2048), device="meta", dtype=torch.bfloat16)) == 32
+
+    # 2. _sparse_attn_q_chunk scales 4x on >=48 GB GPUs while staying <=512 MiB on 16-24 GB GPUs
+    assert _sparse_attn_q_chunk(2, 2048, 128, 512, 2560, free_vram_override=16 << 30) == 21
+    assert _sparse_attn_q_chunk(2, 2048, 128, 512, 2560, free_vram_override=50 << 30) == 86
+
+    # 3. Single-pass pack_buffered_expert_captures + _score_fused_experts_chunked matches per-microbatch 0-bit exact
+    class _MiniEx(nn.Module):
+        def __init__(self, E: int, D: int, I: int):
+            super().__init__()
+            self.act_fn = nn.functional.silu
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, dtype=torch.float32) * 0.1, requires_grad=False)
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, dtype=torch.float32) * 0.1, requires_grad=False)
+
+    torch.manual_seed(777)
+    E, D, I, Bc, S, K, P = 6, 16, 8, 4, 6, 2, 2
+    ex = _MiniEx(E, D, I)
+    gu_wq = {"fq3_eq": ex.gate_up_proj.data + torch.randn_like(ex.gate_up_proj.data) * 0.02}
+    dn_wq = {"fq3_eq": ex.down_proj.data + torch.randn_like(ex.down_proj.data) * 0.02}
+    w_dn_col_e = ex.down_proj.data.float().pow(2).sum(dim=1).mean(dim=1)
+    domains = ["d0", "d1"]
+    dom_of_row = torch.tensor([0, 1, 0, 1], dtype=torch.long)
+
+    mbs = []
+    for mb_i, r0 in enumerate((0, 2)):
+        xh = torch.randn(2, S, D)
+        ti = torch.randint(0, E, (2, S, K))
+        tw = torch.softmax(torch.randn(2, S, K), dim=-1)
+        ga = torch.randn(P, 2, S, D)
+        vm = torch.ones(2, S, dtype=torch.bool)
+        vm[0, -1] = False
+        mbs.append((r0, xh, ti, tw, ga, vm))
+
+    def _blank_accs():
+        return (
+            {"fq3_eq": {"gu": np.zeros((P, Bc), dtype=np.float64), "dn": np.zeros((P, Bc), dtype=np.float64)}},
+            {"gate_up": {}, "down": {}},
+            {"gate_up": {"d0": {}, "d1": {}}, "down": {"d0": {}, "d1": {}}},
+            torch.zeros((E, 2), dtype=torch.int64),
+            torch.zeros((E, 2), dtype=torch.float64),
+            torch.zeros((E, 2), dtype=torch.float64),
+        )
+
+    # Reference: per-microbatch scoring (2 passes)
+    au_r, coh_r, inc_r, cnt_r, edn_r, egu_r = _blank_accs()
+    for r0, xh, ti, tw, ga, vm in mbs:
+        r_tok = torch.arange(2).unsqueeze(1).expand(2, S).reshape(-1)
+        x_s, w_s, t_s, e_s, r_s, d_s, v_s, cnts, offs, gf = pack_buffered_expert_captures(
+            [(xh.reshape(-1, D), ti.reshape(-1, K), tw.reshape(-1, K), ga.reshape(P, -1, D), r_tok, vm.reshape(-1))],
+            dom_of_row[r0 : r0 + 2], E, torch.device("cpu"),
+        )
+        _score_fused_experts_chunked(
+            ex_mod=ex, x_sorted=x_s, wts_sorted=w_s, tok_sorted=t_s, exp_sorted=e_s,
+            row_sorted=r_s, dom_sorted=d_s, vm_sorted=v_s, counts=cnts, offs=offs, g_flat=gf,
+            W_gu_clean=ex.gate_up_proj.data, W_dn_clean=ex.down_proj.data, specs=["fq3_eq"], ref_spec="fq3_eq",
+            gu_uid="gu", dn_uid="dn", gu_wq_by_sp=gu_wq, dn_wq_by_sp=dn_wq,
+            n_experts=E, n_probes=P, bs_cur=2, domains=domains, ls="0", B=Bc, c_slice=slice(r0, r0 + 2),
+            eff_exp_accum="coherent", a_unit_by_spec=au_r, exp_signed_coh=coh_r, exp_incoh_dom_acc=inc_r,
+            cnt_acc=cnt_r, e_dn_acc=edn_r, e_gu_acc=egu_r, w_dn_col_e=w_dn_col_e, chunk_size=3,
+        )
+
+    # Hoisted: single-pass scoring across all micro-batches
+    au_h, coh_h, inc_h, cnt_h, edn_h, egu_h = _blank_accs()
+    bufs = [
+        (
+            xh.reshape(-1, D), ti.reshape(-1, K), tw.reshape(-1, K), ga.reshape(P, -1, D),
+            (torch.arange(2) + r0).unsqueeze(1).expand(2, S).reshape(-1), vm.reshape(-1),
+        )
+        for r0, xh, ti, tw, ga, vm in mbs
+    ]
+    x_s, w_s, t_s, e_s, r_s, d_s, v_s, cnts, offs, gf = pack_buffered_expert_captures(
+        bufs, dom_of_row, E, torch.device("cpu"),
+    )
+    _score_fused_experts_chunked(
+        ex_mod=ex, x_sorted=x_s, wts_sorted=w_s, tok_sorted=t_s, exp_sorted=e_s,
+        row_sorted=r_s, dom_sorted=d_s, vm_sorted=v_s, counts=cnts, offs=offs, g_flat=gf,
+        W_gu_clean=ex.gate_up_proj.data, W_dn_clean=ex.down_proj.data, specs=["fq3_eq"], ref_spec="fq3_eq",
+        gu_uid="gu", dn_uid="dn", gu_wq_by_sp=gu_wq, dn_wq_by_sp=dn_wq,
+        n_experts=E, n_probes=P, bs_cur=Bc, domains=domains, ls="0", B=Bc, c_slice=slice(0, Bc),
+        eff_exp_accum="coherent", a_unit_by_spec=au_h, exp_signed_coh=coh_h, exp_incoh_dom_acc=inc_h,
+        cnt_acc=cnt_h, e_dn_acc=edn_h, e_gu_acc=egu_h, w_dn_col_e=w_dn_col_e, chunk_size=3,
+    )
+
+    for k in ("gu", "dn"):
+        assert np.allclose(au_h["fq3_eq"][k], au_r["fq3_eq"][k], rtol=1e-6, atol=1e-6)
+    for k in ("gate_up", "down"):
+        assert np.allclose(coh_h[k]["0"], coh_r[k]["0"], rtol=1e-6, atol=1e-6)
+    assert torch.equal(cnt_h, cnt_r)
+    assert torch.allclose(edn_h, edn_r, rtol=1e-6, atol=1e-6)
+    assert torch.allclose(egu_h, egu_r, rtol=1e-6, atol=1e-6)

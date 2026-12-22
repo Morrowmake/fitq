@@ -86,11 +86,23 @@ def _sparse_attn_chunk(
     return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
 
 
-def _sparse_attn_q_chunk(bsz: int, seqlen: int, n_heads: int, head_dim: int, k_sel: int) -> int:
-    """Choose query chunk length keeping ``_sparse_attn_chunk`` peak VRAM <= ~512 MiB (safe on 16+ GB GPUs)."""
+def _sparse_attn_q_chunk(
+    bsz: int, seqlen: int, n_heads: int, head_dim: int, k_sel: int, *, device=None, free_vram_override: int | None = None,
+) -> int:
+    """Choose query chunk length keeping ``_sparse_attn_chunk`` VRAM safe (512 MiB on <=24 GB, up to 2 GiB on >=48 GB)."""
     # Peak per query token across fwd/bwd: kv_sel (2B+4B) + scores/masked/exp_s (3*4B) + probs (2B) ~= bsz*k_sel*(6*D + 14*H).
     per_q = max(1, int(bsz) * int(k_sel) * (6 * int(head_dim) + 14 * int(n_heads)))
     target_b = 512 << 20
+    free_b = free_vram_override
+    if free_b is None and device is not None:
+        try:
+            dev_obj = torch.device(device)
+            if dev_obj.type == "cuda" and torch.cuda.is_available():
+                free_b = int(torch.cuda.mem_get_info(dev_obj)[0])
+        except Exception:
+            free_b = None
+    if free_b is not None and free_b >= (28 << 30):
+        target_b = max(512 << 20, min(2048 << 20, int(free_b) // 16))
     return max(1, min(int(seqlen), int(target_b // per_q)))
 
 
@@ -159,7 +171,11 @@ def _sparse_attn_pytorch(
     k_sel = topk_idxs.shape[-1]
     if k_sel == 0 or seqlen == 0:
         return torch.zeros_like(q)
-    qc = int(q_chunk) if (q_chunk is not None and int(q_chunk) > 0) else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel)
+    qc = (
+        int(q_chunk)
+        if (q_chunk is not None and int(q_chunk) > 0)
+        else _sparse_attn_q_chunk(bsz, seqlen, n_heads, head_dim, k_sel, device=q.device)
+    )
     if torch.is_grad_enabled() and (q.requires_grad or kv.requires_grad or attn_sink.requires_grad):
         if qc < seqlen:
             return _ChunkedSparseAttnFn.apply(q, kv, attn_sink, topk_idxs, float(softmax_scale), qc)
