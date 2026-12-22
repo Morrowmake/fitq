@@ -359,8 +359,17 @@ def _score_fused_experts_chunked(
     dev = x_sorted.device
     inter_dim = int(W_dn_clean.shape[-1])
     n_dom = len(domains)
-    offloaded = (W_gu_clean.device.type == "cpu") or (W_dn_clean.device.type == "cpu")
-    step = max(1, int(chunk_size)) if offloaded else max(1, int(n_experts))
+    any_cpu_weights = (
+        W_gu_clean.device.type == "cpu"
+        or W_dn_clean.device.type == "cpu"
+        or any(w.device.type == "cpu" for w in (gu_wq_by_sp or {}).values())
+        or any(w.device.type == "cpu" for w in (dn_wq_by_sp or {}).values())
+    )
+    step = (
+        max(1, int(chunk_size))
+        if (any_cpu_weights or int(x_sorted.shape[0]) > 65536)
+        else max(1, int(n_experts))
+    )
 
     offs_cpu = [0] + [int(v) for v in offs.detach().cpu().tolist()]
     vm_f_all = vm_sorted.float()
@@ -1648,6 +1657,8 @@ def run_fisher_sensitivity(
                                     if prev_shx_l != l_i:
                                         shx_prepop.submit(prev_shx_l, min_fs_total_slots=4)
 
+                            del x_app_all
+                            x_app_all = None
                             if has_fused_ex and ex_mod is not None and ex_score_bufs:
                                 from fitq.budget.sens_fast import pack_buffered_expert_captures
 
