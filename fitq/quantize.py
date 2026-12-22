@@ -1112,6 +1112,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
                 conv_argv += ["--moe-cover-cap", f"{1.0 + float(eff_extra_cov) / float(eff_base_rows):.12g}"]
             if (d_in_cov := int(info.get("hidden_size") or 0)) > 0:
                 conv_argv += ["--moe-cover-n", str(max(256, 2 * d_in_cov))]
+    if a.write_procs is not None:
+        conv_argv += ["--write-procs", str(a.write_procs)]
+    if a.write_threads is not None:
+        conv_argv += ["--write-threads", str(a.write_threads)]
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:
@@ -1391,6 +1395,8 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--offload-experts", default="auto", choices=["auto", "always", "never"], help=argparse.SUPPRESS)
     p.add_argument("--offload-expert-chunk", type=int, default=None, help=argparse.SUPPRESS)
     p.add_argument("--expert-source", default="auto", choices=("auto", "mmap", "copy"), help=argparse.SUPPRESS)
+    p.add_argument("--write-procs", type=int, default=None, help=argparse.SUPPRESS)
+    p.add_argument("--write-threads", type=int, default=None, help=argparse.SUPPRESS)
     return p
 
 

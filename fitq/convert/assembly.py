@@ -1054,9 +1054,12 @@ def assemble_and_write(
         w = DirectWriter(out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)
         t_w = time.time()
         if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
+            from fitq.convert.runner import available_host_ram_bytes
             ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
             a.write_procs = min(12, ncores // 2)
             a.write_procs, a.write_threads = (a.write_procs, 2) if a.write_procs > 1 else (1, 1)
+            log(f"write pool default: {a.write_procs} processes x {a.write_threads} threads on {ncores} cores "
+                f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
         if a.write_procs == 1:
             for r in records_out():
