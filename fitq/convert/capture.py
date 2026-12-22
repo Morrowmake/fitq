@@ -480,6 +480,7 @@ class ExpertRecorder:
         self._online_spill = spill
         self._in_capshard = False
         self._spill_this_call = False
+        self._replay_pool = False
         self._on_stop_at_cb = None
         self._online = (
             OnlineExpertTap(ex)
@@ -519,7 +520,7 @@ class ExpertRecorder:
                     if (is_topup and not self._in_capshard)
                     else None
                 )
-                if self._online is not None:
+                if self._online is not None and not (is_topup and self._replay_pool):
                     hook_res: dict = {"called": False, "n_e": None}
 
                     def _tap_hook(hs_in, x_r, h_r, tok, wts, counts_t, offs):
@@ -883,6 +884,28 @@ def _slice_experts(t: torch.Tensor, ids: list[int]) -> torch.Tensor:
     return t[ids]
 
 
+class CompactTail:
+    """After the spill reader verifies a call, transfer only rows needed by any eligible expert."""
+
+    def __init__(self, source):
+        self.source = source
+
+    def __iter__(self):
+        counts = self.source.n.clone()
+        for x, idx, weights, *position in self.source.tail_calls:
+            if idx.ndim != 2 or idx.shape[0] != x.shape[0] or idx.shape != weights.shape:
+                raise RuntimeError("invalid tail routing shape")
+            ids = idx.long()
+            if ((ids < 0) | (ids >= len(counts))).any():
+                raise RuntimeError("invalid tail expert index")
+            eligible = counts < self.source.topup_quota
+            used = eligible[ids].any(1)
+            counts.add_(torch.bincount(ids.flatten(), minlength=len(counts)) * eligible)
+            # Preserve original token ordinals, slot order and unmodified position weights.
+            mapping = used.long().cumsum(0) - 1
+            yield x[used], idx, weights, position[0] if position else None, mapping
+
+
 class ExpertTap:
     """Expert Hessian ingredients over the recorded calls:
     Hall = E_t[x x^T], R_e = (1/N) sum_t g_te x x^T, Ad_e = E_t[a_e a_e^T], Rd_e = (1/N) sum_t g_te a_e a_e^T, gbar_e,
@@ -1009,7 +1032,7 @@ class ExpertTap:
                 a_grp = None
             for k_loc, j in enumerate(range(jb0, jb1)):
                 e = self.ids[j]
-                if is_topup and int(self.app_n[j].item()) >= int(topup_quota):
+                if is_topup and not self._eligible[j]:
                     continue
                 c = counts[e]
                 tk = sw = None
@@ -1018,6 +1041,8 @@ class ExpertTap:
                     tk = tok_all[s0:s0 + c]
                     w = w_all[s0:s0 + c] if pw is None else (w_all[s0:s0 + c] * pw[tk])
                     sw = w.sqrt()[:, None]
+                    if self._tail_rows is not None:
+                        tk = self._tail_rows[tk]
                     _accum_r(j, x[tk].float() * sw)
                     self.gsum[j] += w.sum().double()
                     self.n[j] += c
@@ -1037,7 +1062,12 @@ class ExpertTap:
             del a_grp
 
     @torch.no_grad()
-    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None, topup_quota: int | None = None):
+    def feed(self, x, top_k_index, top_k_weights, pw=None, *, call_idx: int | None = None, valid_mask: torch.Tensor | None = None, topup_quota: int | None = None, tail_rows=None):
+        self._tail_rows = tail_rows
+        if tail_rows is not None and (valid_mask is not None or topup_quota is None or len(tail_rows) != len(top_k_index)):
+            raise RuntimeError("incompatible compact tail")
+        if topup_quota is not None:
+            self._eligible = (self.app_n < int(topup_quota)).tolist()
         if valid_mask is not None:
             vm = valid_mask.reshape(-1).to(dtype=torch.bool)
             if vm.numel() != x.shape[0]:
@@ -1070,8 +1100,8 @@ class ExpertTap:
             del gu_c
 
     def _feed_w(self, x, top_k_index, top_k_weights, pw, *, call_idx: int | None = None, topup_quota: int | None = None):
-        if pw.numel() != x.shape[0]:
-            raise RuntimeError(f"ExpertTap: {x.shape[0]} tokens, {pw.numel()} position weights")
+        if pw.numel() != top_k_index.shape[0]:
+            raise RuntimeError(f"ExpertTap: {top_k_index.shape[0]} tokens, {pw.numel()} position weights")
         is_topup = topup_quota is not None
         pw = pw.float()
         sp = pw.sqrt()[:, None]

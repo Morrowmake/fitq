@@ -802,7 +802,7 @@ class CaptureShardCoordinator:
         sp = spill_dir(self.capd, f"L{l:03d}") if plan["spill"] and ex is not None else None
         recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp) if ex is not None else None
         receipts = {}
-        clog = capshard.CallLog(recd)
+        clog = capshard.CallLog(recd, d, plan, j)
         _ps = prof.start("capture.slice")
         stream_order = ("base", "long", "pool") if "long" in plan else ("base", "pool")
         slice_ids = [self.streams[nm].ids[plan[nm][j][0]:plan[nm][j][1]]
@@ -824,7 +824,7 @@ class CaptureShardCoordinator:
                             hooks.remove()
                         if recd is not None:
                             base_counts_j = recd.counts.clone()
-                            capshard.save_slice_counts(capshard.base_counts_path(d, j), base_counts_j)
+                            capshard.save_slice_counts(capshard.base_counts_path(d, j), base_counts_j, plan=plan)
                             recd.stop_at = plan["stop_at"]
                     if r0 == r1:
                         if name == "pool" and recd is not None and base_counts_j is not None:
@@ -983,7 +983,7 @@ class CaptureShardCoordinator:
             plan["carry_storage"] = carry.VERSION
         kept = capshard.open_plan(d, plan)
         if kept and not capshard.outputs_intact(d, plan, self.streams):
-            capshard.mark_accum_corrupt(d, "missing or altered stream rows")
+            capshard.write_accum_state(d, capshard.AccumState.CORRUPT, reason="missing or altered stream rows")
             kept = capshard.open_plan(d, plan)
         if self.a.record_to and l in self.todo:
             self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
@@ -1031,6 +1031,7 @@ class CaptureShardCoordinator:
         _ps = prof.start("capture.merge")
         try:
             parts = capshard.load_partials(d, plan, None)
+            recd = None
             if plan["stats"]:
                 need_reduced = [
                     p for p in parts
@@ -1038,7 +1039,7 @@ class CaptureShardCoordinator:
                     or (plan.get("long") and plan["long"][int(p["slice"])][1] > plan["long"][int(p["slice"])][0])
                 ]
                 if need_reduced and all(p.get("reduced") for p in need_reduced):
-                    hres = capshard.finalize_accum(d, plan, dev_m)
+                    hres, recd = capshard.finalize_reduced(d, plan, dev_m, parts, ex_num_experts, self.capd, stop_at)
                 elif any(p.get("reduced") for p in parts):
                     raise capshard.AccumCorruptError(f"layer {l}: mixed reduced and unreduced non-empty capture partials")
                 else:
@@ -1055,11 +1056,11 @@ class CaptureShardCoordinator:
             self._active_accum_dirs.discard(d)
             if hres is not None and "up" in hres:
                 self.upstream_report(l, hres["up"], hres)
-            recd = None
             if ex_num_experts is not None:
-                recd = capshard.merge_routing(parts, int(ex_num_experts), stop_at)
-                calls = capshard.merge_calls(parts, recd.keep, self.capd, stop_at=stop_at)
-                recd.calls = calls if calls is not None else []
+                if recd is None:
+                    recd = capshard.merge_routing(parts, int(ex_num_experts), stop_at)
+                    calls = capshard.merge_calls(parts, recd.keep, self.capd, stop_at=stop_at)
+                    recd.calls = calls if calls is not None else []
                 freed = capshard.drop_unkept(parts, recd.keep, self.capd)
                 if self.a.record_to and l in self.todo:
                     self.prune_spill(l, {p["calls"]["dir"] for p in parts if p["calls"] is not None and "dir" in p["calls"]})

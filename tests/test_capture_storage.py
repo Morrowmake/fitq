@@ -239,3 +239,136 @@ def test_capture_output_receipt(tmp_path):
     assert cap.outputs_intact(tmp_path, plan, streams)
     path.write_bytes(bytes(64))
     assert not cap.outputs_intact(tmp_path, plan, streams)
+
+
+def test_quota_replay_proof(tmp_path):
+    plan = cap.make_plan(0, 0, 2, 1, 2, 6, True, True, True, 5, "run")
+    before = torch.tensor([4, 1])
+    first = torch.tensor([1, 1])
+    rec = SimpleNamespace(counts=before, per_call=[first, first])
+    log = cap.CallLog(rec, tmp_path, plan, 0)
+    log._base_frozen = True
+    log._online_base_meta = {"n": before}
+    log.ntok["pool"] = [2, 2]
+    cap.save_slice_counts(cap.base_counts_path(tmp_path, 0), before, plan=plan)
+    cap.save_slice_counts(cap.base_counts_path(tmp_path, 1), before*0, plan=dict(plan, epoch=2))
+    log.check_replay()
+    assert not log.replay
+    cap.save_slice_counts(cap.base_counts_path(tmp_path, 1), before*0, plan=plan)
+    log.check_replay()
+    assert rec._replay_pool
+    part = dict(calls=dict(replay=log.replay, base_gram=log._online_base_meta), plan=cap.plan_id(plan),
+                pool_per_call=rec.per_call)
+    cap._validate_replay([part], [2], before, 5)
+    with pytest.raises(cap.AccumCorruptError):
+        cap._validate_replay([part], [1], before, 5)
+    with pytest.raises(cap.AccumCorruptError):
+        cap._validate_replay([part], [2], before+1, 5)
+
+
+@pytest.mark.parametrize("weighted", [True, False])
+def test_compact_tail(weighted):
+    from fitq.convert.capture import CompactTail, ExpertTap
+    from tests.test_calib_contract_p0 import _MiniExperts
+
+    ex = _MiniExperts(E=3)
+    start = torch.tensor([5, 4, 0])
+    calls = []
+    for _ in range(3):
+        ids = torch.tensor([[0, 0], [0, 1], [0, 2], [1, 2], [0, 0]])
+        calls.append((torch.randn(5, 8), ids, torch.rand(5, 2), torch.rand(5) if weighted else None))
+    compact = list(CompactTail(SimpleNamespace(n=start, topup_quota=5, tail_calls=calls)))
+    assert [len(c[0]) for c in compact] == [3, 2, 2]
+    for subset in ([0, 1, 2], [2, 0]):
+        taps = []
+        for batch in (calls, compact):
+            tap = ExpertTap(ex, subset)
+            tap.app_n.copy_(start[subset])
+            for ci, (x, idx, w, pw, *mapping) in enumerate(batch):
+                tap.feed(x, idx, w, pw, call_idx=ci, topup_quota=5, tail_rows=mapping[0] if mapping else None)
+            taps.append(tap.result())
+        for key in ("R", "Rd", "Ad", "gbar", "n"):
+            assert torch.equal(taps[0][key].view(torch.uint8), taps[1][key].view(torch.uint8))
+    calls[0][1][0, 0] = 3
+    with pytest.raises(RuntimeError, match="expert index"):
+        list(CompactTail(SimpleNamespace(n=start, topup_quota=5, tail_calls=calls)))
+
+
+@pytest.mark.parametrize("mode", ["full", "masked", "tail", "low", "dense_error", "expert_error"])
+def test_concurrent_reductions(tmp_path, monkeypatch, mode):
+    import threading
+    import numpy as np
+    from fitq.convert import expert_tap_fast as et, runner
+
+    monkeypatch.setattr(cap, "_shm_accum_dir", lambda d, *_: d / "accum")
+    monkeypatch.setattr(et, "_choose_etap_storage_dir", lambda d, *_: (d, False))
+    monkeypatch.setattr(runner, "host_ram_status_bytes", lambda: (0, 0, 0 if mode == "low" else 1 << 40))
+    d = tmp_path / "dense"
+    quota = 5
+    plan = cap.make_plan(0, 0, 2, 1, 2, 4, True, True, True, quota, "merge")
+    cap.open_plan(d, plan)
+    nd, ni, count = et._triu_layout(2, 257, 63)
+    parts, sources = [], []
+    expected = np.zeros(count, dtype=np.float64)
+    rng = np.random.default_rng(134)
+
+    for j in range(2):
+        hooks = SimpleNamespace(H={"a": torch.eye(3, dtype=torch.float64)}, n={"a": 2},
+                                leader={"a": "a"}, total_tokens=lambda: 2)
+        cap.reduce_slice_stats(d, plan, j, hooks, None)
+        cap.save_partial(d, j, dict(plan=cap.plan_id(plan), slice=j, reduced=True))
+        folder = tmp_path / str(j)
+        folder.mkdir()
+        calls = dict(dir=str(j), format=et.ONLINE_GRAM_FORMAT)
+        base = torch.tensor([3 if mode == "masked" else 2, 0])
+        pc = [torch.tensor([1, 1])] * 2 if mode in ("masked", "tail") else []
+        parts.append(dict(calls=calls, plan=cap.plan_id(plan), base_per_call=[base], base_ntok=[2],
+                          pool_per_call=pc, pool_ntok=[2]*len(pc), pool_calls=len(pc)))
+        for key in (["base_gram", "pool_gram"] if pc else ["base_gram"]):
+            src = folder / (key + ".bin")
+            sources.append(src)
+            data = rng.normal(size=count).astype(np.float32)
+            data.tofile(src)
+            if key == "base_gram":
+                expected += data
+            elif mode == "masked":
+                for off, length in ((nd * 2, nd), (nd * 3 + ni, ni)):
+                    expected[off:off+length] += data[off:off+length]
+            calls[key] = dict(bin=str(src), E=2, D=257, I=63, N=2, Wsum=1.5,
+                              n=base if key == "base_gram" else sum(pc),
+                              dtype="float32", gsum=torch.ones(2))
+        calls["pool_shards"] = [dict(file=str(i)) for i in range(len(pc))]
+
+    barrier = threading.Barrier(2, timeout=5)
+    dense, expert = cap.finalize_accum, cap._merge_online_gram_calls
+
+    def checked(fn, fault):
+        def work(*args, **kwargs):
+            barrier.wait()
+            out = fn(*args, **kwargs)
+            if mode == fault:
+                raise RuntimeError(fault)
+            return out
+        return work
+
+    if mode != "low":
+        monkeypatch.setattr(cap, "finalize_accum", checked(dense, "dense_error"))
+        monkeypatch.setattr(cap, "_merge_online_gram_calls", checked(expert, "expert_error"))
+    args = d, plan, "cpu", parts, 2, tmp_path, quota
+    if mode.endswith("_error"):
+        with pytest.raises(RuntimeError, match=mode):
+            cap.finalize_reduced(*args)
+        assert cap.open_plan(d, plan) and all(p.exists() for p in sources)
+        assert not list(tmp_path.rglob("*.etap_gram.bin"))
+        mode = "full"
+    hres, recd = cap.finalize_reduced(*args)
+    assert torch.equal(hres["H"]["a"], torch.eye(3) * .5)
+    if mode == "low":
+        assert recd is None and all(p.exists() for p in sources)
+        return
+    if mode != "tail":
+        expected = (expected * (1. / 3.)).astype(np.float32)
+    assert recd.calls.bin_path.read_bytes() == expected.tobytes()
+    assert recd.calls.has_tail_calls == (mode == "tail")
+    assert not any(p.exists() for p in sources)
+    assert cap.read_accum_state(d) == cap.AccumState.FINALIZED

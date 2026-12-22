@@ -441,9 +441,8 @@ def cleanup_accum(d: Path) -> None:
     (d / ".accum.corrupt").unlink(missing_ok=True)
 
 
-def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
-    """Finalize the shared in-place fp64 Gram accumulator into `hres` (`H`, `leader`, `n`, `n_tok`, and optional
-    `up: {k: {'C', 'N'}}`), then immediately delete the accumulator (freeing `/dev/shm` before rounding starts)."""
+def finalize_accum(d: Path, plan: dict, dev, *, consume=True) -> dict | None:
+    """Finalize the shared FP64 Grams. A concurrent merge defers cleanup until both results are ready."""
     d = Path(d)
     if read_accum_state(d) != AccumState.ACTIVE:
         raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value}")
@@ -489,7 +488,8 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
             keep64_h = (not is_gram_psd(h32, 1e-3)) and is_gram_psd(h64, 1e-3)
             H_out[k] = (h64 if keep64_h else h32).cpu()
             del h64, h32
-            bin_p.unlink(missing_ok=True)
+            if consume:
+                bin_p.unlink(missing_ok=True)
         res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
         if meta.get("has_up"):
             up_out = {}
@@ -505,16 +505,19 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
                     norm = _read_bin(path, meta, tuple(meta["up_shapes"][k]), dev) / n_k
                     up_out[k][kind] = (norm if keep64 else norm.float()).cpu()
                     del norm
-                c_p.unlink(missing_ok=True)
-                n_p.unlink(missing_ok=True)
+                if consume:
+                    c_p.unlink(missing_ok=True)
+                    n_p.unlink(missing_ok=True)
             res["up"] = up_out
-        write_accum_state(d, AccumState.FINALIZED)
+        if consume:
+            write_accum_state(d, AccumState.FINALIZED)
         return res
     except AccumCorruptError as e:
         mark_accum_corrupt(d, str(e))
         raise
     finally:
-        cleanup_accum(d)
+        if consume:
+            cleanup_accum(d)
 
 
 def plan_id(plan: dict) -> str:
@@ -542,12 +545,12 @@ def pool_prog_path(d: Path, j: int) -> Path:
     return Path(d) / f"s{j:03d}.pool_prog.pt"
 
 
-def save_slice_counts(path: Path, counts: torch.Tensor, *, early_stopped: bool = False) -> None:
+def save_slice_counts(path: Path, counts: torch.Tensor, *, early_stopped: bool = False, plan=None) -> None:
     """Atomically publish a slice's per-expert routed token counts (tiny ~2 KiB file) for cross-slice early-stop."""
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        torch.save({"counts": counts.detach().to(device="cpu", dtype=torch.long), "early_stopped": bool(early_stopped)}, tmp)
+        torch.save({"plan": plan_id(plan) if plan else None, "counts": counts.detach().to(device="cpu", dtype=torch.long), "early_stopped": bool(early_stopped)}, tmp)
         os.replace(tmp, path)
     except OSError:
         pass
@@ -777,7 +780,10 @@ class CallLog:
     forward, whether it will take the batch's expert call; after(part): exactly that many calls were recorded (one
     expert call per layer forward, else a hard error) and the call's tokens kept; part = 'base' | 'pool'."""
 
-    def __init__(self, recd):
+    def __init__(self, recd, directory=None, plan=None, index=None):
+        self.directory, self.plan, self.index = directory, plan, index
+        self.replay = None
+        self._checked_base = False
         self.recd = recd
         self.ntok = {"base": [], "pool": []}
         self.batches = {"base": 0, "pool": 0}
@@ -791,6 +797,35 @@ class CallLog:
             recd._in_capshard = True
             recd._spill_this_call = False
             recd._on_stop_at_cb = self._on_stop_at
+
+    def check_replay(self):
+        """A quota crossing before the second retained call forces the entire pool to replay."""
+        if (self.replay or self._checked_base or not self._base_frozen or not self.plan or not self.plan["spill"]
+                or not self.plan["stop_at"] or not self._online_base_meta):
+            return
+        from fitq.convert.runtime.atomic import atomic_write_json
+        key = plan_id(self.plan)
+        path = self.directory / "pool_replay.json"
+        if not path.exists() and self.index == 0 and len(self.ntok["pool"]) >= 2:
+            base = torch.zeros_like(self.recd.counts)
+            for j in range(self.plan["k"]):
+                file = base_counts_path(self.directory, j)
+                if not file.exists():
+                    return
+                data = torch.load(file, map_location="cpu", weights_only=True)
+                if data.get("plan") != key or data["counts"].shape != base.shape:
+                    return
+                base += data["counts"]
+            self._checked_base = True
+            first = self.recd.per_call[len(self.ntok["base"])]
+            if _crossing(base, first, self.plan["stop_at"]):
+                atomic_write_json(path, dict(plan=key, base=base.tolist(), first=first.tolist()))
+        if path.exists():
+            doc = json.loads(path.read_bytes())
+            if doc.get("plan") == key and _crossing(torch.tensor(doc["base"]), torch.tensor(doc["first"]),
+                                                    self.plan["stop_at"]):
+                self.replay = doc
+                self.recd._replay_pool = True
 
     def _write_online_gram(self, kind: str) -> dict | None:
         from fitq.convert.expert_tap_fast import _ETAP_SHM_LOC_NAME, _choose_etap_storage_dir, _triu_layout
@@ -838,6 +873,7 @@ class CallLog:
                     r._spill_this_call = True
                 else:
                     r._spill_this_call = False
+                self.check_replay()
             self.takes = bool(r.on) and (r.stop_at is None or int(r.counts.min()) < r.stop_at)
             self.c0, self.n0 = len(r.per_call), r.ntok
 
@@ -874,7 +910,10 @@ def partial(plan: dict, j: int, hooks, recd, log: CallLog, spill: Path | None, *
                 pool_meta = None
             else:
                 base_meta = log._online_base_meta
-                pool_meta = log._write_online_gram("pool") if (recd._online.N > 0 or int(recd._online.n.sum().item()) > 0) else None
+                log.check_replay()
+                pool_meta = None
+                if not log.replay and (recd._online.N > 0 or int(recd._online.n.sum().item()) > 0):
+                    pool_meta = log._write_online_gram("pool")
             recd._online.release_gpu()
             recd._online = None
             spilled_list = recd.calls.shards if spill is not None else list(recd.calls)
@@ -891,6 +930,7 @@ def partial(plan: dict, j: int, hooks, recd, log: CallLog, spill: Path | None, *
                 "dir": Path(spill).name if spill is not None else None,
                 "base_gram": base_meta,
                 "pool_gram": pool_meta,
+                "replay": log.replay,
                 "base_includes_pool": bool(log._exact_combined),
                 "pool_shards": pool_shards,
             }
@@ -1015,7 +1055,71 @@ def _unlink_online_meta(meta: dict | None) -> None:
             pass
 
 
-def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: int | None = None):
+def _crossing(before, first, quota):
+    after = before + first
+    return bool(((before < quota) & (after >= quota)).any() and (after < quota).any())
+
+
+def _validate_replay(parts, keep, base, quota):
+    for part in parts:
+        calls = part["calls"]
+        proof = calls.get("replay")
+        if proof is None:
+            if (part["pool_per_call"] and calls.get("pool_gram") is None
+                    and not calls.get("base_includes_pool") and any(bool(pc.any()) for pc in part["pool_per_call"])):
+                raise AccumCorruptError("missing pool Gram without replay proof")
+            continue
+        if (not quota or keep[0] < 2 or proof["plan"] != part["plan"] or base.tolist() != proof["base"]
+                or parts[0]["pool_per_call"][0].tolist() != proof["first"]
+                or not _crossing(base, parts[0]["pool_per_call"][0], quota)
+                or calls.get("pool_gram") is not None or not calls.get("base_gram")):
+            raise AccumCorruptError("invalid pool replay proof")
+
+
+def finalize_reduced(d, plan, dev, parts, experts, capd, stop_at):
+    """Join independent dense and online expert work before consuming either set of inputs."""
+    from concurrent.futures import ThreadPoolExecutor
+    from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT, _ETAP_SHM_LOC_NAME, _triu_layout
+    from fitq.convert.runner import host_ram_status_bytes
+    from fitq.convert.runtime.atomic import atomic_write_bytes
+
+    calls = [p["calls"] for p in parts] if experts is not None else []
+    if not calls or not all(isinstance(c, dict) and c.get("format") == ONLINE_GRAM_FORMAT for c in calls):
+        return finalize_accum(d, plan, dev), None
+    sources = [c[k] for c in calls for k in ("base_gram", "pool_gram") if c.get(k)]
+    if not sources:
+        return finalize_accum(d, plan, dev), None
+    sample = sources[0]
+    out_bytes = _triu_layout(sample["E"], sample["D"], sample["I"])[2] * 8
+    # Budget for mapped reads, a full precision tail, dense expansion and other host work.
+    adir = Path(_accum_loc_path(d).read_text().strip())
+    dense = sum(p.stat().st_size for p in adir.glob("*.bin"))
+    required = (8 << 30) + 4 * dense + out_bytes + sum(Path(m["bin"]).stat().st_size for m in sources)
+    if (host_ram_status_bytes()[2] or 0) < required:
+        return finalize_accum(d, plan, dev), None
+    recd = merge_routing(parts, int(experts), stop_at)
+    pending = {}
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="expert-merge") as executor:
+            task = executor.submit(_merge_online_gram_calls, parts, recd.keep, capd,
+                                   stop_at=stop_at, pending=pending)
+            hres = finalize_accum(d, plan, dev, consume=False)
+            recd.calls = task.result()
+        if hres is None:
+            raise AccumCorruptError(f"{d}: reduced capture lost its accumulator")
+        if recd.calls.shm_dir is not None and recd.calls.spill_dir is not None:
+            atomic_write_bytes(recd.calls.spill_dir / _ETAP_SHM_LOC_NAME, str(recd.calls.shm_dir).encode())
+        write_accum_state(d, AccumState.FINALIZED)
+    except BaseException:
+        _unlink_online_meta(pending)
+        raise
+    cleanup_accum(d)
+    for m in sources:
+        _unlink_online_meta(m)
+    return hres, recd
+
+
+def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: int | None = None, pending=None):
     """Merge per-slice online FP64 packed-triu Grams according to exact serial-prefix ``keep[j]``.
 
     Isolates MoE coverage top-up (``pool_gram``) strictly to unresolved experts (``n_tot < stop_at``):
@@ -1078,6 +1182,7 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
             if bg.get("Wsum") is not None:
                 Wsum_tot = (Wsum_tot or 0.0) + float(bg["Wsum"])
 
+    _validate_replay(parts, keep, n_tot, stop_at)
     # Walk pool slices in serial order. Fold full-slice pool_gram ONLY when no expert crosses stop_at
     # before the final kept call of that slice (guaranteeing exact per-call isolation parity with serial);
     # otherwise replay that slice's spilled pool_shards per call via tail_calls!
@@ -1149,7 +1254,9 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
     out_dtype = torch.float64 if has_tail else torch.float32
     need_bytes = tot_elems * (8 if has_tail else 4)
     store_dir, in_shm = _choose_etap_storage_dir(first_spill_dir or Path(capd), need_bytes, tag)
-    final_bin = store_dir / "etap_gram.bin"
+    final_bin = store_dir / ("etap_gram.bin" if pending is None else f"{tag}.etap_gram.bin")
+    if pending is not None:
+        pending.update(bin=final_bin, shm_dir=store_dir if in_shm else None)
     out_t = _mmap_triu_bin(final_bin, tot_elems, out_dtype, shared=True, create_zero=False)
     out_np = out_t.numpy()
     base_srcs = [
@@ -1182,18 +1289,19 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
             full_pool_srcs = [s for s, m in pool_srcs if m is None]
             masked_pool_srcs = [(s, m) for s, m in pool_srcs if m is not None]
             all_full_srcs = base_srcs + full_pool_srcs
-            n_workers = min(8, max(1, (os.cpu_count() or 4) // 2))
+            cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 4
+            n_workers = min(8, max(1, cores // 2))
             if tot_elems < (4 << 20):
                 n_workers = 1
-            sub_chunk = 4 << 20   # 4M elems (32 MiB FP64 scratch per thread)
+            sub_chunk = 1 << 15
             r_off0 = nd
             rd_off0 = nd + E * nd
 
             def _reduce_stripe(s0: int, s1: int) -> None:
-                buf = np.empty(min(sub_chunk, s1 - s0), dtype=np.float64)
+                buf = None if has_tail else np.empty(min(sub_chunk, s1 - s0), dtype=np.float64)
                 for off in range(s0, s1, sub_chunk):
                     n_c = min(sub_chunk, s1 - off)
-                    b = buf[:n_c]
+                    b = out_np[off:off+n_c] if has_tail else buf[:n_c]
                     if all_full_srcs:
                         np.copyto(b, all_full_srcs[0][off : off + n_c])
                         for src in all_full_srcs[1:]:
@@ -1226,8 +1334,6 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                     if not has_tail:
                         np.multiply(b, inv_denom, out=b)
                         out_np[off : off + n_c] = b
-                    else:
-                        np.copyto(out_np[off : off + n_c], b)
 
             if n_workers == 1:
                 _reduce_stripe(0, tot_elems)
@@ -1243,6 +1349,7 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                         f.result()
     finally:
         del base_srcs, pool_srcs, out_np, out_t
+    if pending is None:
         for m in all_metas:
             _unlink_online_meta(m)
 
@@ -1255,7 +1362,7 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
         finalized_f32 = False
         tail_calls = SpilledCalls(Path(capd), tail_shards)
 
-    if in_shm and first_spill_dir is not None:
+    if pending is None and in_shm and first_spill_dir is not None:
         first_spill_dir.mkdir(parents=True, exist_ok=True)
         (first_spill_dir / _ETAP_SHM_LOC_NAME).write_text(str(store_dir), encoding="utf-8")
 

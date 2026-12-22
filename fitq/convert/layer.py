@@ -1457,9 +1457,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     I = ex.down_proj.shape[2]
     gated = (I2 == 2 * I)
     xm = ctx.settings.experts_module if ctx.settings is not None else "mlp.experts"   # the record names' experts module
-    # --moe-experts onesided: routed experts one-sided, the rest as given; plain 6 / 8-bit experts are one-sided (as
-    # every plain matrix) and "asis" experts are not rounded (kept as released: nvfp4 / mxfp8 records of the shipped
-    # bytes, fitq.format.blockfp), so a layer whose experts are all plain / asis needs no expert output statistics
+    # Plain experts need no two-sided output statistics.
     two = ctx.twosided and ctx.experts_twosided and any(
         ctx.choice_of("experts", f"{pfx}{xm}.{e}.{k}") != "plain8"
         for e in range(E) for k in ("gate_up", "down"))
@@ -1646,7 +1644,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 tap = ExpertTap(ex, tap_ids, cached_hall=cached_hall, device=dev, route_cache=route_cache)
                 if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None:
                     rec_calls.load_into_tap(tap)
+                    from fitq.convert.capture import CompactTail
                     stream_src = rec_calls.tail_calls
+                    if rec_calls.topup_quota is not None:
+                        stream_src = route_cache.setdefault("tail", CompactTail(rec_calls))
                 else:
                     if prior_etap is not None:
                         chunk_st, hall_st = load_loop_etap_chunk(
@@ -1669,7 +1670,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                 _t_start = 0 if isinstance(rec_calls, PrecomputedExpertGrams) else getattr(rec_calls, "topup_start", None)
                 for ci, (x, idx, w, *pw) in enumerate(call_cache.iter_calls(stream_src)):   # pw: --position-weights
                     _q_eff = _t_quota if (_t_quota is not None and _t_start is not None and ci >= _t_start) else None
-                    tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=_q_eff)
+                    tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=_q_eff, tail_rows=pw[1] if len(pw) > 1 else None)
                 if qi >= len(queue) and not deferred:
                     call_cache.clear()
                 eres = tap.result()
