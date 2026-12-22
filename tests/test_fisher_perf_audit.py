@@ -1575,7 +1575,13 @@ def test_choose_fisher_bwd_bs_all_hardware_tiers_and_gb10_unified(monkeypatch):
         assert staged is False
     with stage_clean_experts_on_gpu(ex, dev_cuda, unified_override=True, free_vram_override=120 << 30) as staged:
         assert staged is False
-    with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=4, unified_override=False, free_vram_override=20 << 30) as staged:
+    with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=4, unified_override=False, free_vram_override=12 << 30) as staged:
+        assert staged is False
+    with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=8, unified_override=False, free_vram_override=26 << 30) as staged:
+        assert staged is False
+    # Verify exact reserve_b threshold: 48 GB discrete (~36 GiB free) safely skips a 25.3 GiB layer; 64 GB (~48 GiB free) fits!
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=4, unified_override=False, free_vram_override=(14 << 30) - 1) as staged:
         assert staged is False
     monkeypatch.setenv("FITQ_FISHER_STAGE_EXPERTS", "0")
     with stage_clean_experts_on_gpu(ex, dev_cuda, bwd_bs=2, unified_override=False, free_vram_override=60 << 30) as staged:

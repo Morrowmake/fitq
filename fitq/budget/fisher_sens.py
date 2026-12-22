@@ -1281,7 +1281,8 @@ def run_fisher_sensitivity(
                 vram_reserve_gib=proportional_vram_reserve_gib(dev, max_gib=12.0, frac=0.25),
             )
 
-            # Build lm_head stand-in delta once (optional)
+            # Build lm_head stand-in delta once (optional); offload large FP32 heads (>= 512 MiB) to CPU between
+            # chunks so 2-5 GiB of idle head weights do not occupy VRAM across all forward/backward trunk layers.
             W_head = arch.head_weight().to(dev, dtype=torch.float32)
             head_dW: torch.Tensor | None = None
             if head_unit is not None:
@@ -1292,6 +1293,13 @@ def run_fisher_sensitivity(
                 )
                 head_dW = (q_h.to(dev, dtype=torch.float32) - W_head).detach()
                 del q_h
+            offload_head = bool(dev.type == "cuda" and (W_head.numel() * 4) >= (512 << 20))
+            if offload_head:
+                W_head = W_head.to("cpu")
+                if head_dW is not None:
+                    head_dW = head_dW.to("cpu")
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
             # Process rows in memory-bounded chunks (keeping host RAM & VRAM low!)
             probe_h = arch.embed(ids[:1, : min(S, 8)]).to(dev, dtype=dtype)
@@ -1424,6 +1432,8 @@ def run_fisher_sensitivity(
                 # per-micro-batch slicing keeps arch.final bit-exact across 1/2/4/8 GPU sharding and cuts VRAM 4x).
                 from fitq.convert.families.base import FamilyAdapter as _BaseArch
                 head_logits_fn = arch.logits if (type(arch).logits is not _BaseArch.logits) else None
+                W_head_dev = W_head.to(dev) if offload_head else W_head
+                head_dW_dev = (head_dW.to(dev) if (offload_head and head_dW is not None) else head_dW)
                 G_cur = torch.zeros((n_probes, Bc, Sc, int(arch.W)), dtype=dtype, device=dev)
                 for i in range(0, Bc, bwd_bs):
                     j = min(Bc, i + bwd_bs)
@@ -1432,8 +1442,8 @@ def run_fisher_sensitivity(
                     with torch.enable_grad():
                         h_fin = arch.final(h_last_req)
                     g_fin, a_h_mb = compute_head_fisher_probes(
-                        h_fin.detach(), W_head, c_scored[i:j, : max(1, Si - 1)], n_probes=n_probes,
-                        row_global_ids=c_gids[i:j], base_seed=seed, head_dW=head_dW, out_dtype=dtype,
+                        h_fin.detach(), W_head_dev, c_scored[i:j, : max(1, Si - 1)], n_probes=n_probes,
+                        row_global_ids=c_gids[i:j], base_seed=seed, head_dW=head_dW_dev, out_dtype=dtype,
                         logits_fn=head_logits_fn,
                     )
                     if a_head_by_spec is not None and a_h_mb is not None:
@@ -1445,7 +1455,9 @@ def run_fisher_sensitivity(
                         G_cur[p_idx, i:j, :Si].copy_(dx_fin)
                         del dx_fin
                     del h_last_req, h_fin, g_fin
-                del h_last
+                del h_last, W_head_dev, head_dW_dev
+                if offload_head and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
 
                 # 3. Single reverse sweep over sched (A-1 .. 0)
                 t_bwd_start = time.monotonic()

@@ -207,7 +207,9 @@ def stage_clean_experts_on_gpu(
     orig_gu = ex_mod.gate_up_proj.data
     orig_dn = ex_mod.down_proj.data
     clean_b = int(orig_gu.numel()) * int(orig_gu.element_size()) + int(orig_dn.numel()) * int(orig_dn.element_size())
-    reserve_b = max(24 << 30, int(bwd_bs) * (6 << 30))
+    # Dynamic backward scratch is measured ~9.6 GiB at bwd_bs=4 on 384-expert MLA (base G_cur/x_app_all/lmod are
+    # already resident in VRAM before mem_get_info); 14 GiB floor leaves >4 GiB cushion + OOM fallback.
+    reserve_b = max(14 << 30, int(bwd_bs) * (3584 << 20))
     free_b = free_vram_override
     if free_b is None:
         if not torch.cuda.is_available():
