@@ -499,14 +499,7 @@ class SharedExpertStore:
                 os.close(lfd)
         return self.open_readonly(tag, expected_specs=exp_map), created
 
-    def _create_locked(
-        self,
-        tag: str,
-        bp: Path,
-        specs: list[SharedTensorSpec],
-        populate_fn: Callable[[dict[str, torch.Tensor]], None],
-    ) -> None:
-        # Compute header layout iteratively until page-aligned payload start stabilizes.
+    def _build_blob_layout(self, tag: str, specs: list[SharedTensorSpec]) -> tuple[bytes, bytes, list[dict[str, Any]], int]:
         entries_base = [
             {
                 "name": s.name,
@@ -539,56 +532,188 @@ class SharedExpertStore:
             if need_start <= data_start:
                 break
             data_start = need_start
-
         if len(hdr_bytes) > MAX_HEADER_BYTES:
             raise ValueError(f"shared expert header too large ({len(hdr_bytes)} > {MAX_HEADER_BYTES})")
         hdr_crc = zlib.crc32(hdr_bytes) & 0xFFFFFFFF
         prefix = struct.pack(PREFIX_FMT, MAGIC, VERSION, len(hdr_bytes), hdr_crc)
+        return prefix, hdr_bytes, entries, total_bytes
 
+    def _init_blob_file(self, path: Path, prefix: bytes, hdr_bytes: bytes, total_bytes: int) -> None:
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
+        try:
+            _preallocate_fd(fd, total_bytes)
+            hdr_buf = prefix + hdr_bytes
+            written = 0
+            while written < len(hdr_buf):
+                written += os.pwrite(fd, hdr_buf[written:], written)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _map_blob_rw(path: Path, entries: list[dict[str, Any]]) -> tuple[dict[str, torch.Tensor], list[np.memmap]]:
+        mms: list[np.memmap] = []
+        dst_map: dict[str, torch.Tensor] = {}
+        for e in entries:
+            dt = _NAME_TO_TORCH[e["dtype"]]
+            shape = tuple(int(s) for s in e["shape"])
+            nb = int(e["nbytes"])
+            if nb == 0:
+                dst_map[e["name"]] = torch.empty(shape, dtype=dt, device="cpu")
+            else:
+                mm = np.memmap(path, dtype=_TORCH_TO_NP[dt], mode="r+", offset=int(e["offset"]), shape=shape)
+                mms.append(mm)
+                dst_map[e["name"]] = _wrap_memmap_tensor(mm, dt, readonly=False)
+        return dst_map, mms
+
+    @staticmethod
+    def _close_mmaps(dst_map: dict[str, torch.Tensor], mms: list[np.memmap], *, flush: bool = False) -> None:
+        if flush:
+            for mm in mms:
+                mm.flush()
+        dst_map.clear()
+        for mm in mms:
+            try:
+                if getattr(mm, "_mmap", None) is not None:
+                    mm._mmap.close()
+            except Exception:
+                pass
+        mms.clear()
+
+    def get_or_create_striped(
+        self,
+        layer: int | str,
+        specs: list[SharedTensorSpec],
+        populate_slice_fn: Callable[[dict[str, torch.Tensor], int, int], None],
+        *,
+        sh_idx: int,
+        sh_num: int,
+    ) -> tuple[dict[str, torch.Tensor], bool]:
+        """N-GPU parallel cooperative blob builder: each rank populates its disjoint slice in place (0 extra RAM).
+
+        For ``sh_num <= 1`` or non-POSIX platforms, delegates directly to ``get_or_create`` with zero overhead.
+        Crash-safe: POSIX byte-range locks auto-release on peer death so surviving ranks recover any unfinished slice.
+        """
+        if not specs:
+            raise ValueError("SharedExpertStore.get_or_create_striped requires at least one tensor spec")
+        if int(sh_num) <= 1 or os.name != "posix":
+            return self.get_or_create(layer, specs, lambda dst: populate_slice_fn(dst, 0, 1))
+        import fcntl
+
+        tag = normalize_layer_tag(layer)
+        exp_map = {s.name: (tuple(s.shape), s.dtype) for s in specs}
+        bp = self.blob_path(tag)
+        if bp.is_file():
+            return self.open_readonly(tag, expected_specs=exp_map), False
+
+        self.root.mkdir(parents=True, exist_ok=True)
+        lp = self.lock_path(tag)
+        stage_p = self.root / f"{tag}.striped.tmp"
+        s_dir = self.root / f"{tag}.stripes"
+        prefix, hdr_bytes, entries, total_bytes = self._build_blob_layout(tag, specs)
+
+        with self._tlock:
+            lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                _flock_ex(lfd)
+                try:
+                    if bp.is_file():
+                        return self.open_readonly(tag, expected_specs=exp_map), False
+                    if not stage_p.is_file() or stage_p.stat().st_size != total_bytes:
+                        self._evict_old_blobs(tag)
+                        shutil.rmtree(s_dir, ignore_errors=True)
+                        self._init_blob_file(stage_p, prefix, hdr_bytes, total_bytes)
+                        s_dir.mkdir(parents=True, exist_ok=True)
+                    else:
+                        s_dir.mkdir(parents=True, exist_ok=True)
+                finally:
+                    _flock_un(lfd)
+            finally:
+                os.close(lfd)
+
+        order = [((int(sh_idx) + off) % int(sh_num)) for off in range(int(sh_num))]
+        dst_map: dict[str, torch.Tensor] = {}
+        mms: list[np.memmap] = []
+        created = False
+        try:
+            try:
+                dst_map, mms = self._map_blob_rw(stage_p, entries)
+            except FileNotFoundError:
+                if bp.is_file():
+                    return self.open_readonly(tag, expected_specs=exp_map), False
+                raise
+            slock_p = self.root / f"{tag}.stripe.lock"
+            with slock_p.open("a+b") as slf:
+                todo = list(order)
+                for blocking in (False, True):
+                    busy: list[int] = []
+                    for k in todo:
+                        done_p = s_dir / f"s{k:04d}.done"
+                        if bp.is_file() or done_p.is_file():
+                            continue
+                        try:
+                            fcntl.lockf(slf, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB), 1, k)
+                        except BlockingIOError:
+                            if blocking:
+                                raise
+                            busy.append(k)
+                            continue
+                        try:
+                            if not bp.is_file() and not done_p.is_file():
+                                populate_slice_fn(dst_map, k, int(sh_num))
+                                tmp_d = s_dir / f"s{k:04d}.{os.getpid()}.{threading.get_ident()}.tmp"
+                                try:
+                                    tmp_d.write_bytes(b"ok")
+                                    os.replace(tmp_d, done_p)
+                                except FileNotFoundError:
+                                    if bp.is_file():
+                                        break
+                                    raise
+                        finally:
+                            fcntl.lockf(slf, fcntl.LOCK_UN, 1, k)
+                    if not busy:
+                        break
+                    todo = busy
+            self._close_mmaps(dst_map, mms, flush=True)
+        except BaseException:
+            self._close_mmaps(dst_map, mms, flush=False)
+            raise
+
+        with self._tlock:
+            lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
+            try:
+                _flock_ex(lfd)
+                try:
+                    if not bp.is_file():
+                        os.replace(stage_p, bp)
+                        shutil.rmtree(s_dir, ignore_errors=True)
+                        (self.root / f"{tag}.stripe.lock").unlink(missing_ok=True)
+                        created = True
+                        self.created_count += 1
+                finally:
+                    _flock_un(lfd)
+            finally:
+                os.close(lfd)
+        return self.open_readonly(tag, expected_specs=exp_map), created
+
+    def _create_locked(
+        self,
+        tag: str,
+        bp: Path,
+        specs: list[SharedTensorSpec],
+        populate_fn: Callable[[dict[str, torch.Tensor]], None],
+    ) -> None:
+        prefix, hdr_bytes, entries, total_bytes = self._build_blob_layout(tag, specs)
         tmp_p = self.root / f"{tag}.bin.{os.getpid()}.{threading.get_ident()}.tmp"
         mms: list[np.memmap] = []
         dst_map: dict[str, torch.Tensor] = {}
         try:
-            fd = os.open(tmp_p, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
-            try:
-                _preallocate_fd(fd, total_bytes)
-                hdr_buf = prefix + hdr_bytes
-                written = 0
-                while written < len(hdr_buf):
-                    written += os.pwrite(fd, hdr_buf[written:], written)
-            finally:
-                os.close(fd)
-
-            for e in entries:
-                dt = _NAME_TO_TORCH[e["dtype"]]
-                shape = tuple(int(s) for s in e["shape"])
-                nb = int(e["nbytes"])
-                if nb == 0:
-                    dst_map[e["name"]] = torch.empty(shape, dtype=dt, device="cpu")
-                else:
-                    mm = np.memmap(tmp_p, dtype=_TORCH_TO_NP[dt], mode="r+", offset=int(e["offset"]), shape=shape)
-                    mms.append(mm)
-                    dst_map[e["name"]] = _wrap_memmap_tensor(mm, dt, readonly=False)
-
+            self._init_blob_file(tmp_p, prefix, hdr_bytes, total_bytes)
+            dst_map, mms = self._map_blob_rw(tmp_p, entries)
             populate_fn(dst_map)
-
-            for mm in mms:
-                mm.flush()
-            dst_map.clear()
-            for mm in mms:
-                if getattr(mm, "_mmap", None) is not None:
-                    mm._mmap.close()
-            mms.clear()
+            self._close_mmaps(dst_map, mms, flush=True)
             os.replace(tmp_p, bp)
         except BaseException:
-            dst_map.clear()
-            for mm in mms:
-                try:
-                    if getattr(mm, "_mmap", None) is not None:
-                        mm._mmap.close()
-                except Exception:
-                    pass
-            mms.clear()
+            self._close_mmaps(dst_map, mms, flush=False)
             try:
                 tmp_p.unlink(missing_ok=True)
             except OSError:
@@ -611,11 +736,15 @@ class SharedExpertStore:
         except OSError:
             pass
         if self.root.is_dir():
-            for tp in self.root.glob(f"{tag}.bin.*.tmp"):
+            for tp in list(self.root.glob(f"{tag}.bin.*.tmp")) + [
+                self.root / f"{tag}.striped.tmp",
+                self.root / f"{tag}.stripe.lock",
+            ]:
                 try:
                     tp.unlink(missing_ok=True)
                 except OSError:
                     pass
+            shutil.rmtree(self.root / f"{tag}.stripes", ignore_errors=True)
         return freed
 
     def cleanup(self) -> None:

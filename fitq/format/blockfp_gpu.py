@@ -187,7 +187,7 @@ def dequant_mxfp4(
         v = pair_lut[u_np].reshape(*lead, K // 32, 32)
         with np.errstate(over="ignore"):
             v *= e8m0_np[s_np][..., None]
-        if bool((s_np == 254).any()) and not bool(np.isfinite(v).all()):
+        if bool((s_np >= 253).any()) and not bool(np.isfinite(v).all()):
             raise BlockFPError(f"mxfp4 dequantized weight contains non-finite values for shape {(*lead, K)}")
         out = torch.from_numpy(v.reshape(*lead, K))
         return out.to(dtype) if dtype is not None else out

@@ -3,6 +3,8 @@
 """Layer module cleanup helper for sensitivity measurement and streaming evaluation."""
 from __future__ import annotations
 
+import contextlib
+import os
 import types
 
 import torch
@@ -51,6 +53,18 @@ def standin_expert_batch(W: torch.Tensor, max_batch: int = 32, target_fp32_bytes
     return max(1, min(int(max_batch), int(W.shape[0]), int(target_fp32_bytes) // per_e_fp32))
 
 
+def striped_expert_range(n_experts: int, s_i: int, s_n: int, batch: int) -> tuple[int, int]:
+    """Partition ``[0, n_experts)`` across ``s_n`` ranks on ``batch`` boundaries for 0-bit identical batched stand-ins."""
+    E = max(0, int(n_experts))
+    bs = max(1, int(batch))
+    sn = max(1, int(s_n))
+    si = max(0, min(sn, int(s_i)))
+    n_b = (E + bs - 1) // bs
+    b0 = (si * n_b) // sn
+    b1 = ((si + 1) * n_b) // sn
+    return min(E, b0 * bs), min(E, b1 * bs)
+
+
 @torch.no_grad()
 def pack_buffered_expert_captures(
     bufs: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]],
@@ -79,3 +93,169 @@ def pack_buffered_expert_captures(
     vm_sorted = vm_flat.index_select(0, tok_sorted)
     dom_sorted = dom_of_row.index_select(0, row_sorted)
     return x_sorted, wts_sorted, tok_sorted, exp_sorted, row_sorted, dom_sorted, vm_sorted, counts, offs, g_flat
+
+
+def choose_fisher_bwd_bs(
+    *,
+    dev: torch.device,
+    S: int,
+    huge_layer_vram: bool,
+    carry_w: int = 0,
+    max_layer_bytes: int = 0,
+    sh_num: int = 1,
+    vram_total_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+    unified_override: bool | None = None,
+) -> int:
+    """Choose hardware-aware backward micro-batch size across 16/24/32/48/64/80/96 GB discrete GPUs & GB10 unified RAM.
+
+    Respects ``FITQ_FISHER_BWD_BS`` env override. On unified-memory devices (e.g. GB10 / DGX Spark), sizes strictly
+    from ``min(vram, available_host_ram) / sh_num`` minus one layer's expert footprint so host+GPU memory is never
+    double-counted.
+    """
+    raw = os.environ.get("FITQ_FISHER_BWD_BS")
+    if raw is not None and raw.strip() != "":
+        try:
+            return max(1, int(raw.strip()))
+        except ValueError:
+            pass
+    if dev.type != "cuda":
+        return 2
+    vram_tot = vram_total_bytes
+    if vram_tot is None and torch.cuda.is_available():
+        try:
+            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+        except Exception:
+            vram_tot = None
+    is_uni = unified_override
+    if is_uni is None:
+        try:
+            from fitq.convert.runtime.compat import is_unified_memory_device
+
+            is_uni = bool(is_unified_memory_device(dev))
+        except Exception:
+            is_uni = False
+    eff_mem_b = vram_tot
+    if is_uni:
+        host_avail = avail_host_ram_bytes
+        if host_avail is None:
+            from fitq.convert.runner import available_host_ram_bytes
+
+            host_avail = available_host_ram_bytes(fallback=None)
+        if host_avail is not None and host_avail > 0:
+            per_sh_host = int(host_avail) // max(1, int(sh_num))
+            eff_mem_b = min(int(vram_tot), per_sh_host) if (vram_tot and vram_tot > 0) else per_sh_host
+            eff_mem_b = max(0, eff_mem_b - int(max_layer_bytes))
+    wide_or_huge = bool(huge_layer_vram or int(carry_w) > 16384)
+    if eff_mem_b is None or eff_mem_b <= 0:
+        return 2 if wide_or_huge else (4 if int(S) >= 1024 else 2)
+    if wide_or_huge:
+        if eff_mem_b >= (92 << 30):
+            return 8
+        if eff_mem_b >= (46 << 30):
+            return 4
+        if eff_mem_b >= (30 << 30):
+            return 2
+        return 1
+    if eff_mem_b >= (46 << 30):
+        return 4 if int(S) >= 1024 else 2
+    if eff_mem_b >= (22 << 30):
+        return 4 if (int(S) >= 1024 and not is_uni) else 2
+    return 1 if int(S) >= 2048 else 2
+
+
+@contextlib.contextmanager
+def stage_clean_experts_on_gpu(
+    ex_mod,
+    dev: torch.device,
+    *,
+    bwd_bs: int = 2,
+    chunk_size: int = 48,
+    free_vram_override: int | None = None,
+    unified_override: bool | None = None,
+):
+    """Temporarily stage CPU-offloaded clean routed experts in GPU HBM when ample free VRAM exists.
+
+    Eliminates repeated unpinned PCIe H2D sweeps across micro-batches and Fisher probes (e.g. 20-40x less
+    PCIe traffic on 64-96 GB datacenter GPUs). Automatically skips on CPU/MPS, unified memory (GB10, avoids
+    duplicating weights in shared RAM), and 16-48 GB GPUs where clean experts + activation headroom do not fit.
+    Always restores original CPU tensors in ``finally:``.
+    """
+    raw = os.environ.get("FITQ_FISHER_STAGE_EXPERTS", "1").strip().lower()
+    if (
+        raw in ("0", "false", "no", "off")
+        or ex_mod is None
+        or dev.type != "cuda"
+        or not isinstance(getattr(ex_mod, "gate_up_proj", None), torch.Tensor)
+        or not isinstance(getattr(ex_mod, "down_proj", None), torch.Tensor)
+        or ex_mod.gate_up_proj.device.type != "cpu"
+        or ex_mod.down_proj.device.type != "cpu"
+    ):
+        yield False
+        return
+    is_uni = unified_override
+    if is_uni is None:
+        try:
+            from fitq.convert.runtime.compat import is_unified_memory_device
+
+            is_uni = bool(is_unified_memory_device(dev))
+        except Exception:
+            is_uni = False
+    if is_uni:
+        yield False
+        return
+    orig_gu = ex_mod.gate_up_proj.data
+    orig_dn = ex_mod.down_proj.data
+    clean_b = int(orig_gu.numel()) * int(orig_gu.element_size()) + int(orig_dn.numel()) * int(orig_dn.element_size())
+    reserve_b = max(24 << 30, int(bwd_bs) * (6 << 30))
+    free_b = free_vram_override
+    if free_b is None:
+        if not torch.cuda.is_available():
+            yield False
+            return
+        try:
+            free_b = int(torch.cuda.mem_get_info(dev)[0])
+            if free_b < clean_b + reserve_b:
+                torch.cuda.empty_cache()
+                free_b = int(torch.cuda.mem_get_info(dev)[0])
+        except Exception:
+            yield False
+            return
+    if free_b < clean_b + reserve_b:
+        yield False
+        return
+
+    gu_gpu = dn_gpu = None
+    had_offload_attr = hasattr(ex_mod, "_offload_experts")
+    orig_offload = getattr(ex_mod, "_offload_experts", False)
+    try:
+        gu_gpu = torch.empty(orig_gu.shape, dtype=orig_gu.dtype, device=dev)
+        dn_gpu = torch.empty(orig_dn.shape, dtype=orig_dn.dtype, device=dev)
+        E = int(orig_gu.shape[0])
+        step = max(1, int(chunk_size))
+        for e0 in range(0, E, step):
+            e1 = min(E, e0 + step)
+            gu_gpu[e0:e1].copy_(orig_gu[e0:e1], non_blocking=False)
+            dn_gpu[e0:e1].copy_(orig_dn[e0:e1], non_blocking=False)
+        ex_mod.gate_up_proj.data = gu_gpu
+        ex_mod.down_proj.data = dn_gpu
+        if had_offload_attr:
+            ex_mod._offload_experts = False
+    except torch.cuda.OutOfMemoryError:
+        ex_mod.gate_up_proj.data = orig_gu
+        ex_mod.down_proj.data = orig_dn
+        if had_offload_attr:
+            ex_mod._offload_experts = orig_offload
+        del gu_gpu, dn_gpu
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        yield False
+        return
+    try:
+        yield True
+    finally:
+        ex_mod.gate_up_proj.data = orig_gu
+        ex_mod.down_proj.data = orig_dn
+        if had_offload_attr:
+            ex_mod._offload_experts = orig_offload
+        del gu_gpu, dn_gpu
