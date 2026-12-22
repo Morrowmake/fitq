@@ -5,10 +5,118 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
 from typing import Any
 
 import torch
+
+
+def hout_batch_rows() -> int:
+    """Return ``FITQ_HOUT_BATCH_ROWS`` (default 1 = stock single-row; 2..8 enables batched H_out)."""
+    raw = os.environ.get("FITQ_HOUT_BATCH_ROWS", "1").strip()
+    try:
+        return max(1, int(raw))
+    except ValueError:
+        return 1
+
+
+def run_batched_hout_fwd(src_iter, ids: torch.Tensor, r0: int, batch_rows: int, run_fn, done_fn, guard_fn) -> None:
+    """Batch ``batch_rows`` consecutive H_out forward rows into one ``arch.run_layer`` call."""
+    buf_i: list[int] = []
+    buf_x: list[torch.Tensor] = []
+
+    def _flush():
+        if not buf_i:
+            return
+        guard_fn()
+        i0, i1 = buf_i[0], buf_i[-1] + 1
+        x_b = buf_x[0] if len(buf_x) == 1 else torch.cat(buf_x, dim=0)
+        with torch.no_grad():
+            y_b = run_fn(x_b, ids[r0 + i0 : r0 + i1])
+        for k, idx in enumerate(buf_i):
+            done_fn(idx, y_b[k : k + 1])
+        buf_i.clear()
+        buf_x.clear()
+
+    for i, x in enumerate(src_iter):
+        buf_i.append(i)
+        buf_x.append(x)
+        if len(buf_i) >= batch_rows:
+            _flush()
+    _flush()
+
+
+def run_batched_hout_bwd(
+    pair_iter, ids: torch.Tensor, r0: int, batch_rows: int,
+    arch, layer, l0: int, app_kw: dict, cap, fins, write_gout, record_fins: bool, guard_fn,
+) -> None:
+    """Batch ``batch_rows`` consecutive H_out backward rows into one forward+backward pass (experts='off')."""
+    buf_i: list[int] = []
+    buf_x: list[torch.Tensor] = []
+    buf_g: list[torch.Tensor] = []
+
+    def _flush():
+        if not buf_i:
+            return
+        guard_fn()
+        act_pos = [k for k, gk in enumerate(buf_g) if bool(gk.any())]
+        if not act_pos and cap.dense:
+            for k, idx in enumerate(buf_i):
+                g_one = buf_g[k]
+                if record_fins:
+                    fins.add(idx, g_one)
+                if write_gout is not None:
+                    write_gout.put(idx, g_one)
+            buf_i.clear()
+            buf_x.clear()
+            buf_g.clear()
+            return
+        if len(act_pos) == len(buf_i) or not act_pos:
+            i0, i1 = buf_i[0], buf_i[-1] + 1
+            x_b = (buf_x[0] if len(buf_x) == 1 else torch.cat(buf_x, dim=0)).detach().requires_grad_(True)
+            g_b = buf_g[0] if len(buf_g) == 1 else torch.cat(buf_g, dim=0)
+            cap.set_row(slice(i0, i1))
+            with torch.enable_grad():
+                y_b = arch.run_layer(layer, l0, x_b, ids[r0 + i0 : r0 + i1], **app_kw)
+            y_b.backward(g_b)
+            gx = x_b.grad
+            for k, idx in enumerate(buf_i):
+                g_one = gx[k : k + 1]
+                if record_fins:
+                    fins.add(idx, g_one)
+                if write_gout is not None:
+                    write_gout.put(idx, g_one)
+            del y_b, g_b, x_b, gx
+        else:
+            x_b = (buf_x[act_pos[0]] if len(act_pos) == 1 else torch.cat([buf_x[k] for k in act_pos], dim=0)).detach().requires_grad_(True)
+            g_b = buf_g[act_pos[0]] if len(act_pos) == 1 else torch.cat([buf_g[k] for k in act_pos], dim=0)
+            act_rows = [buf_i[k] for k in act_pos]
+            ids_act = ids[[r0 + idx for idx in act_rows]]
+            cap.set_row(act_rows)
+            with torch.enable_grad():
+                y_b = arch.run_layer(layer, l0, x_b, ids_act, **app_kw)
+            y_b.backward(g_b)
+            gx = x_b.grad
+            gx_map = {act_pos[j]: gx[j : j + 1] for j in range(len(act_pos))}
+            for k, idx in enumerate(buf_i):
+                g_one = gx_map.get(k, buf_g[k])
+                if record_fins:
+                    fins.add(idx, g_one)
+                if write_gout is not None:
+                    write_gout.put(idx, g_one)
+            del y_b, g_b, x_b, gx, gx_map
+        buf_i.clear()
+        buf_x.clear()
+        buf_g.clear()
+
+    for i, (x, g) in enumerate(pair_iter):
+        buf_i.append(i)
+        buf_x.append(x)
+        buf_g.append(g)
+        if len(buf_i) >= batch_rows:
+            _flush()
+    _flush()
 
 _TRITON_OK = False
 try:

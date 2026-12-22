@@ -1289,13 +1289,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             dst.put(i, arch.history_out(y) if compact_history else y)
 
         r0, n = span()
+        from fitq.convert.hout_fast import hout_batch_rows, run_batched_hout_fwd
+        from fitq.convert.hout_rows import run_windowed, window_size
         with torch.no_grad(), arch.ple_cache(seq, ids[r0:r0 + n]):
-            from fitq.convert.hout_rows import run_windowed, window_size
-            width = (window_size(arch, lay[seq[0]], ids.shape[1])
-                     if not is_seg and not looped and row_threads == 1 and n > 1 else 1)
-            if width > 1:
-                run_windowed(arch, lay[seq[0]], seq[0], inputs(src, a), ids[r0:r0+n], width, done,
-                             lambda: row_guard(f"forward {tag}"))
+            width = window_size(arch, lay[seq[0]], ids.shape[1]) if not is_seg and not looped and row_threads == 1 and n > 1 else 1
+            if (hb := hout_batch_rows()) > 1 and not is_seg and not compact_history and row_threads == 1:
+                run_batched_hout_fwd(inputs(src, a), ids, r0, hb, lambda xb, ib: arch.run_layer(lay[seq[0]], seq[0], xb, ib, **app_kw(a)), done, lambda: row_guard(f"forward {tag}"))
+            elif width > 1:
+                run_windowed(arch, lay[seq[0]], seq[0], inputs(src, a), ids[r0:r0+n], width, done, lambda: row_guard(f"forward {tag}"))
             else:
                 _run_rows(inputs(src, a), fwd, done, 1 if is_seg else row_threads, lambda: row_guard(f"forward {tag}"))
         for f in fins.values():
@@ -1451,14 +1452,15 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     cap0.row_done(i)
                     r.clear()
 
+                from fitq.convert.hout_fast import hout_batch_rows, run_batched_hout_bwd
+                from fitq.convert.hout_rows import run_replay, window_size
                 with arch.ple_cache([l0], ids[r0:r0 + n]):
-                    from fitq.convert.hout_rows import run_replay, window_size
-                    width = (window_size(arch, layer0, S, capture=cap0)
-                             if not looped and row_threads == 1 and n > 1 else 1)
                     items = zip(inputs(src, top), gin.rows(dev))
-                    def check():
-                        row_guard(f"backward {ltag}")
-                    if width > 1:
+                    check = lambda: row_guard(f"backward {ltag}")
+                    width = window_size(arch, layer0, S, capture=cap0) if not looped and row_threads == 1 and n > 1 else 1
+                    if (hb := hout_batch_rows()) > 1 and experts == "off" and row_threads == 1 and cap0.ex is None:
+                        run_batched_hout_bwd(items, ids, r0, hb, arch, layer0, l0, app_kw(top), cap0, fins[l0], write_gout, record_fins, check)
+                    elif width > 1:
                         run_replay(arch, layer0, l0, items, ids[r0:r0+n], width, cap0, _one_back, _one_done, check)
                     else:
                         _run_rows(items, _one_fwd, _one_done, row_threads, check, back=_one_back)
