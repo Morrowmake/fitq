@@ -1222,6 +1222,36 @@ def unpack_sym_f64(triu: torch.Tensor, n: int, device=None) -> torch.Tensor:
     return out
 
 
+def _estimate_etap_chunk_bytes(ex, n_experts_chunk: int) -> int:
+    """Estimate GPU/host memory footprint of one ``ExpertTap`` chunk (R, Rd, Ad FP64 + buffers)."""
+    c = max(1, int(n_experts_chunk))
+    d = int(ex.gate_up_proj.shape[2])
+    gated = getattr(ex, "_experts_gated", True)
+    inter = int(ex.down_proj.shape[2]) if hasattr(ex, "down_proj") else (int(ex.gate_up_proj.shape[1]) // (2 if gated else 1))
+    # R [C, D, D] + Rd [C, I, I] + Ad [C, I, I] in FP64 (8B) plus ~25% headroom for BufferedGramAccum & staging.
+    return int(c * (d * d + 2 * inter * inter) * 10)
+
+
+def _etap_group_budget_bytes(dev: torch.device, *, free_vram_override: int | None = None) -> int:
+    """Memory budget for grouping multiple ``ExpertTap`` chunks into a single pass over spilled calls."""
+    env_raw = os.environ.get("FITQ_LOOP_ETAP_GROUP_GIB", "").strip()
+    if env_raw:
+        try:
+            return max(0, int(float(env_raw) * (1 << 30)))
+        except ValueError:
+            pass
+    if dev.type != "cuda":
+        return 2 << 30
+    if free_vram_override is not None:
+        free_v = max(0, int(free_vram_override))
+    else:
+        try:
+            free_v = int(torch.cuda.mem_get_info(dev)[0])
+        except Exception:
+            free_v = 8 << 30
+    return min(14 << 30, max(1 << 30, int(free_v * 0.45)))
+
+
 def accumulate_loop_etap(
     ex,
     rec_calls,
@@ -1236,10 +1266,13 @@ def accumulate_loop_etap(
 ) -> int:
     """Run ``ExpertTap`` online over one looped pass's calls and atomically accumulate FP64 stats per tap chunk.
 
+    Groups as many pending tap chunks as fit safely in VRAM so spilled call shards are streamed from disk
+    and over PCIe once per group instead of once per chunk (0-bit identical FP64 accumulators).
     Crash-resume idempotent: if ``hall.pt`` or ``t{c0:04d}.pt`` already records ``prev_apps + [app_idx]`` with
     matching ``sig`` and ``experts``, that chunk is skipped; any other state raises ``RuntimeError``.
     Returns total bytes stored across ``etap_dir``.
     """
+    from concurrent.futures import ThreadPoolExecutor
     from fitq.convert.runtime.atomic import atomic_torch_save
     from fitq.convert.runtime.streamio import calls_on
 
@@ -1262,8 +1295,8 @@ def accumulate_loop_etap(
     elif prev_apps:
         raise RuntimeError(f"{hall_p}: missing prior loop ExpertTap Hall accumulator for apps {prev_apps}")
 
-    route_cache: dict = {}
-    dummy_hall = torch.empty(0, device=device)
+    # Validate existing chunks and collect only pending chunks to accumulate.
+    pending: list[tuple[int, list[int], Path, dict | None]] = []
     for c0, es_tap, _keys in tap_plans:
         tp = etap_dir / f"t{c0:04d}.pt"
         prev_chunk = None
@@ -1282,29 +1315,71 @@ def accumulate_loop_etap(
             prev_chunk = c_obj
         elif prev_apps:
             raise RuntimeError(f"{tp}: missing prior loop ExpertTap chunk for apps {prev_apps}")
+        pending.append((c0, es_tap, tp, prev_chunk))
 
-        need_hall = not hall_done
-        tap = ExpertTap(
-            ex,
-            es_tap,
-            cached_hall=(None if need_hall else dummy_hall),
-            device=device,
-            route_cache=route_cache,
-        )
-        if prev_chunk is not None:
-            tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
-        _t_quota = getattr(rec_calls, "topup_quota", None)
-        _t_start = getattr(rec_calls, "topup_start", None)
+    dev = torch.device(device)
+    budget_b = _etap_group_budget_bytes(dev)
+    groups: list[list[tuple[int, list[int], Path, dict | None]]] = []
+    cur_grp: list[tuple[int, list[int], Path, dict | None]] = []
+    cur_b = 0
+    for item in pending:
+        est_b = _estimate_etap_chunk_bytes(ex, len(item[1]))
+        if cur_grp and cur_b + est_b > budget_b:
+            groups.append(cur_grp)
+            cur_grp = []
+            cur_b = 0
+        cur_grp.append(item)
+        cur_b += est_b
+    if cur_grp:
+        groups.append(cur_grp)
+
+    route_cache: dict = {}
+    dummy_hall = torch.empty(0, device=device)
+    meta = {"sig": sig, "apps": want_apps}
+    _t_quota = getattr(rec_calls, "topup_quota", None)
+    _t_start = getattr(rec_calls, "topup_start", None)
+
+    for grp in groups:
+        taps: list[tuple[ExpertTap, Path, bool]] = []
+        for c0, es_tap, tp, prev_chunk in grp:
+            need_hall = not hall_done and not any(nh for _, _, nh in taps)
+            tap = ExpertTap(
+                ex,
+                es_tap,
+                cached_hall=(None if need_hall else dummy_hall),
+                device=device,
+                route_cache=route_cache,
+            )
+            if prev_chunk is not None:
+                tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
+            taps.append((tap, tp, need_hall))
+
         for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, device)):
+            idx_l = idx.long()
+            pw0 = pw[0] if pw else None
             _q_eff = _t_quota if (_t_quota is not None and _t_start is not None and ci >= _t_start) else None
-            tap.feed(x, idx.long(), w, pw[0] if pw else None, call_idx=ci, topup_quota=_q_eff)
-        meta = {"sig": sig, "apps": want_apps}
-        # Save hall.pt before t{c0}.pt so a crash between the two still replays only this chunk without duplicating Hall.
-        if need_hall:
-            atomic_torch_save(tap.save_hall_state(packed_triu=packed_triu, meta=meta), hall_p)
-            hall_done = True
-        atomic_torch_save(tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta), tp)
-        del tap, prev_chunk
+            for tap, _tp, _nh in taps:
+                tap.feed(x, idx_l, w, pw0, call_idx=ci, topup_quota=_q_eff)
+
+        # Save hall.pt synchronously BEFORE any t{c0}.pt so a crash between the two never duplicates Hall.
+        for tap, _tp, need_hall in taps:
+            if need_hall:
+                atomic_torch_save(tap.save_hall_state(packed_triu=packed_triu, meta=meta), hall_p)
+                hall_done = True
+
+        with ThreadPoolExecutor(max_workers=min(2, max(1, len(taps))), thread_name_prefix="fitq-etap-save") as pool:
+            futs = []
+            for tap, tp, _nh in taps:
+                st_cpu = tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta)
+                futs.append(pool.submit(atomic_torch_save, st_cpu, tp))
+                del tap
+            for f in futs:
+                f.result()
+        taps.clear()
+        del grp[:]
+        if dev.type == "cuda" and len(groups) > 1:
+            torch.cuda.empty_cache()
+
     route_cache.clear()
     return sum(p.stat().st_size for p in etap_dir.glob("*.pt"))
 

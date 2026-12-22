@@ -844,3 +844,66 @@ def test_deepseek_v41_sparse_attn_chunked_fwd_and_bwd_parity(tmp_path: Path):
     assert rc == 2
     assert not place_p.exists()
     assert not (blob_dir / "L039.bin").exists()
+
+
+def test_accumulate_loop_etap_grouped_single_pass_bit_exact(tmp_path: Path, monkeypatch):
+    """VRAM-grouped accumulate_loop_etap streams calls ONCE across chunks with 0-bit identical FP64 states."""
+    from fitq.convert.capture import _etap_group_budget_bytes, accumulate_loop_etap
+
+    dev_cuda = torch.device("cuda", 0)
+    assert _etap_group_budget_bytes(dev_cuda, free_vram_override=40 << 30) == (14 << 30)
+    assert _etap_group_budget_bytes(dev_cuda, free_vram_override=10 << 30) == int((10 << 30) * 0.45)
+
+    class _MiniEx(nn.Module):
+        def __init__(self, E: int, D: int, I: int):
+            super().__init__()
+            self.gate_up_proj = nn.Parameter(torch.randn(E, 2 * I, D, dtype=torch.bfloat16) * 0.1, requires_grad=False)
+            self.down_proj = nn.Parameter(torch.randn(E, D, I, dtype=torch.bfloat16) * 0.1, requires_grad=False)
+            self.act_fn = nn.functional.silu
+
+    torch.manual_seed(321)
+    E, D, I = 8, 32, 16
+    ex = _MiniEx(E, D, I)
+    raw_calls = [
+        (
+            torch.randn(24, D, dtype=torch.bfloat16),
+            torch.randint(0, E, (24, 2), dtype=torch.long),
+            torch.softmax(torch.randn(24, 2, dtype=torch.float32), dim=-1),
+        )
+        for _ in range(4)
+    ]
+
+    class _CountingCalls:
+        def __init__(self, items):
+            self._items = items
+            self.iter_passes = 0
+
+        def __iter__(self):
+            self.iter_passes += 1
+            return iter(self._items)
+
+    tap_plans = [(c0, [c0, c0 + 1], [f"e{c0:04d}"]) for c0 in range(0, E, 2)]
+
+    # 1. Un-grouped reference (budget=0 forces 1 chunk per pass -> 4 passes)
+    c_ref = _CountingCalls(raw_calls)
+    d_ref = tmp_path / "etap_ref"
+    monkeypatch.setenv("FITQ_LOOP_ETAP_GROUP_GIB", "0")
+    accumulate_loop_etap(ex, c_ref, d_ref, tap_plans, device="cpu", sig="s1", prev_apps=[], app_idx=6)
+    assert c_ref.iter_passes == 4
+
+    # 2. Grouped single pass (default budget fits all 4 chunks in 1 pass!)
+    c_grp = _CountingCalls(raw_calls)
+    d_grp = tmp_path / "etap_grp"
+    monkeypatch.delenv("FITQ_LOOP_ETAP_GROUP_GIB", raising=False)
+    accumulate_loop_etap(ex, c_grp, d_grp, tap_plans, device="cpu", sig="s1", prev_apps=[], app_idx=6)
+    assert c_grp.iter_passes == 1
+
+    # 3. 0-bit exact equality of hall.pt and every chunk t{c0}.pt
+    h_ref = torch.load(d_ref / "hall.pt", weights_only=False)
+    h_grp = torch.load(d_grp / "hall.pt", weights_only=False)
+    assert torch.equal(h_grp["Hall"], h_ref["Hall"]) and h_grp["N"] == h_ref["N"]
+    for c0, _, _ in tap_plans:
+        t_ref = torch.load(d_ref / f"t{c0:04d}.pt", weights_only=False)
+        t_grp = torch.load(d_grp / f"t{c0:04d}.pt", weights_only=False)
+        for key in ("R", "Rd", "Ad", "gsum", "n"):
+            assert torch.equal(t_grp[key], t_ref[key]), f"mismatch on chunk {c0} key {key}"
