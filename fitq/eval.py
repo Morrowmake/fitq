@@ -84,7 +84,7 @@ from fitq.eval_text import (
     split_mixed_length_eval_tensors,
 )
 from fitq.eval_weights import (
-    _hidden_buffer,
+    _hidden_buffer, _write_hidden, _teacher_head, _original_tables,
     _apply_hx_layer,
     _collect_hx_embed_norm_overrides,
     _collect_hx_final_overrides,
@@ -312,9 +312,7 @@ def _run_batched_layer(
                     store_dev = torch.device("cpu")
                     torch.cuda.empty_cache()
                     out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
-        if store_dev != yb.device:
-            yb = yb.to(store_dev)
-        out[i:j, :b_len].copy_(yb)
+        _write_hidden(arch, layer_idx, app, out[i:j, :b_len], yb, out is h_buf and batch_size == 1)
         del yb
         i = j
     assert out is not None
@@ -933,7 +931,7 @@ def _run_eval_passes(
             nxt_l = schedule[step_idx + 1][0] if step_idx + 1 < len(schedule) else None
             has_q_tables = bool(_layer_quant_table_names(arch, hx, phys_l))
             if has_q_tables:
-                with _ple_ctx(arch, [phys_l], *active_ids):
+                with _original_tables(arch, phys_l, active_ids, _ple_ctx):
                     layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
                     _run_orig_and_noise_all(layer, phys_l, step_idx)
                 q_ctx = _hx_host_tables_ctx(
@@ -942,7 +940,7 @@ def _run_eval_passes(
                 )
             else:
                 q_ctx = contextlib.nullcontext(([], None))
-            outer_ctx = contextlib.nullcontext() if has_q_tables else _ple_ctx(arch, [phys_l], *active_ids)
+            outer_ctx = contextlib.nullcontext() if has_q_tables else _original_tables(arch, phys_l, active_ids, _ple_ctx)
             with outer_ctx:
                 if not has_q_tables:
                     # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
@@ -1012,6 +1010,8 @@ def _run_eval_passes(
         else:
             quant_head = orig_head
 
+        if not is_tied:
+            orig_head = _teacher_head(arch, orig_head, quant_head, logit_chunk)
         if tensors_applied == 0 and any(
             e["kind"] not in ("exact", "signs") for e in hx.tensors.values()
         ):

@@ -94,3 +94,68 @@ def test_byte_decoder_contract():
         assert got.dtype == torch.uint8 and torch.equal(want, got.long())
         got[0, 0] ^= 1
         assert not torch.equal(want, got.long())
+
+
+def test_striped_head_and_teacher(monkeypatch):
+    from types import SimpleNamespace
+    from fitq import eval_weights as ew
+    from fitq.format.header import dequant_u8
+    from fitq.eval_text import EvalError
+
+    u = torch.arange(256).byte().view(16, 16)
+    s = torch.linspace(.1, 1., 16)
+    hx = SimpleNamespace(_part_buf=lambda _: (u.numpy(), 0), _part_loc=lambda *_: (0, 256),
+                         _s_row=lambda _: s, device="cpu")
+    monkeypatch.setattr(ew, "ROW_CHUNK", 3)
+    got = ew._plain_head(hx, "head", 16, 16)
+    assert torch.equal(bits(got), bits(dequant_u8(u, s)))
+    with pytest.raises(EvalError):
+        ew._plain_head(hx, "head", 15, 16)
+    t = got.bfloat16()
+    arch = SimpleNamespace(logits=str, fp32_eval_logits=str)
+    assert ew._teacher_head(arch, t, got, 32, available=0) is t
+    assert torch.equal(bits(ew._teacher_head(arch, t, got, 32, available=1 << 40)), bits(t.float()))
+    arch.logits = int
+    assert ew._teacher_head(arch, t, got, 32, available=1 << 40) is t
+
+
+def test_bounded_lookup_and_history(monkeypatch):
+    import numpy as np
+    from types import SimpleNamespace
+    from fitq import eval_weights as ew
+
+    monkeypatch.setattr(ew, "_TABLE_DECODE_CHUNK_ROWS", 3)
+    x = torch.randn(9, 4)
+    idx = np.array([1, 2, 2, 4, 3, 0, 0, 1])
+    calls = []
+    def fetch(keys):
+        calls.append(len(keys))
+        return x[keys].numpy()
+    adapter = SimpleNamespace(engram_layout=SimpleNamespace(layer_ids=[0], head_dim=4),
+                              eval_engram_lookup=True, _engram_row_cache={}, dtype=torch.bfloat16,
+                              _fetch_engram_rows_np=lambda _, keys: fetch(keys))
+    with ew._original_tables(adapter, 0, (), None):
+        out = adapter._engram_row_cache[0].lookup(idx)
+    assert calls == [2, 3, 2] and not adapter._engram_row_cache
+    assert torch.equal(bits(x[idx].bfloat16()), bits(out))
+    arch = SimpleNamespace(compact_history_slots=True, schedule=[(0, 0), (1, 0), (2, 0)], block=2,
+                           history_out=lambda x: x[..., :4], history_refs=lambda a: dict(h=[a], hist=[0]))
+    src, dst = torch.randn(1, 4, 12), torch.zeros(1, 4, 12)
+    ew._write_hidden(arch, 1, 1, dst, src, True)
+    assert torch.equal(dst[..., :4], src[..., :4]) and not dst[..., 4:].any()
+    ew._write_hidden(arch, 2, 2, dst, src, True)
+    assert torch.equal(dst, src)
+
+
+def test_retry_drops_failed_frame():
+    import weakref
+    from fitq.eval_weights import _eval_batch_calls_with_oom_split
+    refs = []
+    def run(_, calls, dev):
+        if len(calls) > 1:
+            buf = torch.ones(8)
+            refs.append(weakref.ref(buf))
+            raise torch.cuda.OutOfMemoryError()
+        assert refs[0]() is None
+        return calls
+    assert _eval_batch_calls_with_oom_split(run, None, [1, 2], "cpu") == [1, 2]

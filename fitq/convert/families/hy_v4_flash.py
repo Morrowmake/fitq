@@ -1014,3 +1014,5 @@ class HyV4FlashArch(FamilyAdapter):
 
     def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
         return F.linear(h.float(), W.float())
+
+    fp32_eval_logits = logits

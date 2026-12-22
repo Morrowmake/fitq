@@ -324,7 +324,7 @@ def bind_a8_experts(
     def _run_expert_slice(
         self, e: int, w_gu: torch.Tensor, w_gu_lo: torch.Tensor | None,
         w_dn: torch.Tensor, w_dn_lo: torch.Tensor | None,
-        hidden_states: torch.Tensor, shared_a: torch.Tensor | None, shared_s: torch.Tensor | None,
+        hidden_states: torch.Tensor | None, input_dtype, shared_a: torch.Tensor | None, shared_s: torch.Tensor | None,
         t: torch.Tensor, wts_e: torch.Tensor, out: torch.Tensor, dev: torch.device,
         has_gate: bool, has_post_norm: bool,
     ) -> None:
@@ -337,9 +337,9 @@ def bind_a8_experts(
                     u_gu.to(dev)
                 a_gu, s_gu = quantize_activation_a8(hidden_states[t], u_gu, block_size=block_size)
             if shared_a is not None and a_gu.dtype == torch.bfloat16 and s_gu.dtype == torch.bfloat16:
-                gu = _split_mm(a_gu, s_gu, w_gu, w_gu_lo).to(hidden_states.dtype)
+                gu = _split_mm(a_gu, s_gu, w_gu, w_gu_lo).to(input_dtype)
             else:
-                gu = a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu, block_size=block_size).to(hidden_states.dtype)
+                gu = a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu, block_size=block_size).to(input_dtype)
         else:
             gu = F.linear(hidden_states[t], w_gu)
         if has_gate:
@@ -355,9 +355,9 @@ def bind_a8_experts(
             a_dn, s_dn = quantize_activation_a8(h, u_dn, tp_ranks=dn_tp, block_size=block_size)
             y = a8_matmul_hilo(
                 a_dn, w_dn, w_dn_lo, s_dn,
-                tp_ranks=dn_tp, partial_dtype=(hidden_states.dtype if dn_tp > 1 else None),
+                tp_ranks=dn_tp, partial_dtype=(input_dtype if dn_tp > 1 else None),
                 block_size=block_size,
-            ).to(hidden_states.dtype)
+            ).to(input_dtype)
         else:
             y = F.linear(h, w_dn)
         if has_post_norm:
@@ -407,7 +407,7 @@ def bind_a8_experts(
                     self, e,
                     gu_c[li], (gu_lo_c[li] if gu_lo_c is not None else None),
                     dn_c[li], (dn_lo_c[li] if dn_lo_c is not None else None),
-                    hidden_states, shared_a, shared_s, tok[s0:s1], wts[s0:s1], out, dev,
+                    hidden_states, hidden_states.dtype, shared_a, shared_s, tok[s0:s1], wts[s0:s1], out, dev,
                     has_gate, has_post_norm,
                 )
             if offloaded:
@@ -434,6 +434,8 @@ def bind_a8_experts(
         offloaded = self.gate_up_proj.device != target_dev or self.down_proj.device != target_dev
         chunk_size = _a8_chunk_size(self, target_dev)
 
+        shared_only = (not torch.is_grad_enabled() and shared_u_gu is not None and len(u_gu_list) == E
+                       and all(u is shared_u_gu for u in u_gu_list))
         prepared: list[dict | None] = []
         outs: list[torch.Tensor | None] = [None] * len(calls)
         for r_i, (h_cpu, idx_cpu, wts_cpu) in enumerate(calls):
@@ -457,7 +459,7 @@ def bind_a8_experts(
             wts = wts_d.reshape(-1)[order].float()
             sa, ss = _shared_inputs(self, h_d, K)
             prepared.append({
-                "h": h_d,
+                "h": None if shared_only and sa is not None and ss is not None else h_d,
                 "sa": sa,
                 "ss": ss,
                 "offs_all": offs_all,
@@ -466,6 +468,8 @@ def bind_a8_experts(
                 "out": torch.zeros(h_d.shape, dtype=torch.float32, device=target_dev),
                 "h_dt": h_d.dtype,
             })
+            clear_a8_memo()
+            del h_d, idx_d, wts_d, flat, order, sa, ss
 
         for c0 in range(0, E, chunk_size):
             c1 = min(E, c0 + chunk_size)
@@ -490,7 +494,7 @@ def bind_a8_experts(
                         self, e,
                         gu_c[li], (gu_lo_c[li] if gu_lo_c is not None else None),
                         dn_c[li], (dn_lo_c[li] if dn_lo_c is not None else None),
-                        p["h"], p["sa"], p["ss"], p["tok"][s0:s1], p["wts"][s0:s1], p["out"], target_dev,
+                        p["h"], p["h_dt"], p["sa"], p["ss"], p["tok"][s0:s1], p["wts"][s0:s1], p["out"], target_dev,
                         has_gate, has_post_norm,
                     )
             if offloaded:

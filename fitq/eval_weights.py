@@ -57,6 +57,8 @@ def _weight_in_rotated(hx: HxFile, tname: str) -> torch.Tensor:
     """FITQ A8 weight unrotation (FORMAT.md): ``W_c = V^T W~ = W U^T`` (input-rotated basis, fp32 on ``hx.device``)."""
     e = hx.entry(tname)
     N, K = e["shape"]
+    if e["kind"] == "plain8" and int(e["rot_out"]) == 1 and N * K > ROW_CHUNK_ABOVE:
+        return _plain_head(hx, tname, N, K)
     U_id = rht_from_signs(K, 1, None, hx.device)
     neg = unpack_signs(hx._raw(tname, "out_signs"), N, tname) if int(e["rot_out"]) > 1 else None
     if N * K <= ROW_CHUNK_ABOVE:
@@ -779,12 +781,11 @@ def _eval_batch_calls_with_oom_split(
     except torch.cuda.OutOfMemoryError:
         if len(calls) <= 1:
             raise
-        torch.cuda.empty_cache()
-        mid = len(calls) // 2
-        return (
-            _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[:mid], dev)
-            + _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[mid:], dev)
-        )
+    # Drop the failed frame and its prepared buffers before allocating either half.
+    torch.cuda.empty_cache()
+    mid = len(calls) // 2
+    return (_eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[:mid], dev)
+            + _eval_batch_calls_with_oom_split(batch_fn, ex_mod, calls[mid:], dev))
 
 
 def run_offloaded_moe_superbatched_layer(
@@ -910,9 +911,7 @@ def run_offloaded_moe_superbatched_layer(
                             store_dev = torch.device("cpu")
                             torch.cuda.empty_cache()
                             out = _hidden_buffer(n, s_max, yb, store_dev, row_lens)
-                if store_dev != yb.device:
-                    yb = yb.to(store_dev)
-                out[r0:r1, :b_len].copy_(yb)
+                _write_hidden(arch, layer_idx, app, out[r0:r1, :b_len], yb, out is h_buf and batch_size == 1)
                 del yb
             del routed_outs
             i = j_cur
@@ -1122,8 +1121,8 @@ class HxTableRowCache:
                         self._evict_locked(keep_tname=tname)
                 else:
                     if uniq.size > cap_rows:
-                        keep_k = uniq[:cap_rows]
-                        keep_v = out_u[:cap_rows]
+                        keep_k = uniq[:cap_rows].copy()
+                        keep_v = out_u[:cap_rows].clone()
                     else:
                         keep_k = uniq
                         keep_v = out_u
@@ -1353,7 +1352,10 @@ def _hx_host_tables_ctx(
 
             try:
                 arch._fetch_engram_rows_np = _hx_fetch_ds
-                if eff_max_b > 0 and active_ids and getattr(arch, "engram_hasher", None) is not None:
+                if getattr(arch, "eval_engram_lookup", False):
+                    arch._engram_row_cache[layer_idx] = _BatchLookup(lambda ids: cache.fetch(ds_name, ids),
+                                                                   engram_layout.head_dim, dtype)
+                elif eff_max_b > 0 and active_ids and getattr(arch, "engram_hasher", None) is not None:
                     lhi = engram_layout.layer_ids.index(layer_idx)
                     parts = [arch.engram_hasher.hash_layer(x, lhi).reshape(-1) for x in active_ids if x is not None and x.numel()]
                     if parts:
@@ -1361,6 +1363,7 @@ def _hx_host_tables_ctx(
                 yield [ds_name], cache
             finally:
                 arch._fetch_engram_rows_np = orig_fetch_ds
+                arch._engram_row_cache.pop(layer_idx, None)
                 if orig_entry is not None:
                     arch._engram_row_cache[layer_idx] = orig_entry
                 if owns_cache:
@@ -1371,3 +1374,93 @@ def _hx_host_tables_ctx(
     if owns_cache:
         cache.clear()
     yield [], None
+
+
+@torch.no_grad()
+def _plain_head(hx, name, n, k):
+    """Expand checked byte stripes directly into the final input-rotated matrix."""
+    from fitq.convert.runtime.compat import mem_get_info
+
+    mm, base = hx._part_buf(name)
+    off, size = hx._part_loc(name, "u8")
+    if size != n*k:
+        raise EvalError(f"{name}: invalid plain8 byte count")
+    scales = hx._s_row(name).to(hx.device)
+    out = torch.empty(n, k, device=hx.device, dtype=torch.float32)
+    budget = 16 << 20
+    if out.is_cuda:
+        budget = min(budget, mem_get_info(out.device)[0] // 8)
+    step = max(1, min(ROW_CHUNK, budget // k))
+    for a in range(0, n, step):
+        b = min(n, a + step)
+        raw = np.frombuffer(mm, np.uint8, (b-a)*k, base+off+a*k).copy()
+        dst = out[a:b]
+        dst.copy_(torch.from_numpy(raw).view(b-a, k).to(hx.device))
+        dst.sub_(128.)
+        torch.mul(scales[a:b, None], dst, out=dst)
+        del raw
+    return out
+
+
+def _teacher_head(arch, teacher, quant, chunk, *, available=None):
+    from fitq.convert.runtime.compat import mem_get_info
+
+    if (teacher.dtype != torch.bfloat16 or quant.dtype != torch.float32 or not teacher.is_contiguous()
+            or getattr(arch, "fp32_eval_logits", None) != getattr(arch, "logits", False)
+            or teacher.untyped_storage().data_ptr() == quant.untyped_storage().data_ptr()):
+        return teacher
+    if available is None:
+        if not teacher.is_cuda:
+            return teacher
+        available = mem_get_info(teacher.device)[0]
+    if available < 2*teacher.nbytes + chunk*teacher.shape[0]*48 + (2 << 30):
+        return teacher
+    try:
+        return teacher.float()
+    except torch.cuda.OutOfMemoryError:
+        return teacher
+
+
+def _write_hidden(arch, layer, app, dst, src, in_place):
+    if (in_place and dst.device.type == "cpu" and dst.shape == src.shape and dst.dtype == src.dtype
+            and len(dst) == 1 and getattr(arch, "compact_history_slots", False)):
+        step = layer if app is None else app
+        if (arch.schedule[step][0] == layer and layer % arch.block and layer != getattr(arch, "loop", (-1,))[0]):
+            before, after = arch.history_refs(step), arch.history_refs(step+1)
+            before.pop("h")
+            after.pop("h")
+            if before == after:
+                arch.history_out(dst).copy_(arch.history_out(src))
+                return
+    dst.copy_(src)
+
+
+class _BatchLookup:
+    """Only the output spans the full call. Decode, round and gather in bounded CPU stripes."""
+    def __init__(self, fetch, dim, dtype):
+        self.fetch, self.dim, self.dtype = fetch, dim, dtype
+
+    def lookup(self, hash_ids, fetch_miss=None):
+        flat = np.asarray(hash_ids).reshape(-1)
+        out = torch.empty((len(flat), self.dim), dtype=self.dtype)
+        for a in range(0, len(flat), _TABLE_DECODE_CHUNK_ROWS):
+            ids, inv = np.unique(flat[a:a+_TABLE_DECODE_CHUNK_ROWS], return_inverse=True)
+            rows = torch.as_tensor(self.fetch(ids)).to(self.dtype)
+            out[a:a+len(inv)] = rows.index_select(0, torch.from_numpy(inv))
+        return out
+
+
+@contextlib.contextmanager
+def _original_tables(arch, layer, ids, default):
+    layout = getattr(arch, "engram_layout", None)
+    if (not getattr(arch, "eval_engram_lookup", False) or layout is None
+            or layer not in layout.layer_ids or layer in arch._engram_row_cache):
+        with default(arch, [layer], *ids):
+            yield
+        return
+    arch._engram_row_cache[layer] = _BatchLookup(lambda keys: arch._fetch_engram_rows_np(layer, keys),
+                                                layout.head_dim, arch.dtype)
+    try:
+        yield
+    finally:
+        arch._engram_row_cache.pop(layer, None)

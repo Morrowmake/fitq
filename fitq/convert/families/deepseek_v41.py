@@ -792,6 +792,8 @@ class DeepSeekV41Arch(FamilyAdapter):
         name = f"{self.layer_prefix(layer_id)}engram.embed.weight"
         return read_ckpt_rows_f32(self.ck, name, uniq)
 
+    eval_engram_lookup = True
+
     def _gather_engram_rows(self, layer_id: int, hash_ids: np.ndarray) -> torch.Tensor:
         bsz, seqlen, n_cols = hash_ids.shape
         cached = self._engram_row_cache.get(layer_id)
@@ -1047,3 +1049,5 @@ class DeepSeekV41Arch(FamilyAdapter):
 
     def logits(self, h: torch.Tensor, W: torch.Tensor) -> torch.Tensor:
         return F.linear(h.float(), W.float())
+
+    fp32_eval_logits = logits
