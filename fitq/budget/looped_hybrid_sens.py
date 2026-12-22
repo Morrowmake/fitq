@@ -27,6 +27,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any
 
 import numpy as np
@@ -259,6 +260,35 @@ def fuse_qbg_direct_and_fisher(
     if qbg_meta is not None:
         out["qbg_direct"] = dict(qbg_meta)
     return out
+
+
+def _choose_qbg_stream_batch(
+    *,
+    Bc: int,
+    S: int,
+    carry_w: int,
+    dev: torch.device,
+    vram_total_bytes: int | None = None,
+) -> int:
+    """Choose number of identical-weight QBG streams to micro-batch along dim 0."""
+    env_raw = os.environ.get("FITQ_QBG_STREAM_BATCH")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            return max(1, int(env_raw.strip()))
+        except ValueError:
+            pass
+    per_stream_b = max(1, int(Bc) * int(S) * max(1, int(carry_w)) * 4)
+    if dev.type == "cuda":
+        vram_tot = vram_total_bytes
+        if vram_tot is None and torch.cuda.is_available():
+            try:
+                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                vram_tot = None
+        cap_b = min(3 << 30, int(vram_tot * 0.08)) if (vram_tot is not None and vram_tot > 0) else (1 << 30)
+    else:
+        cap_b = 256 << 20
+    return max(1, min(8, int(cap_b // per_stream_b)))
 
 
 def _standin_cache_budget_bytes(num_shards: int, *, max_host_ram_bytes: int | None = None) -> int:
@@ -558,11 +588,24 @@ def run_looped_qbg_direct(
             remaining_visits: dict[int, int] = defaultdict(int)
             for l_s, _ in sched:
                 remaining_visits[l_s] += n_chunks
-            for c0 in range(0, B, chunk_rows):
+            t_qbg0 = time.monotonic()
+            sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
+            log_stride = max(1, len(sched) // 4)
+            for chunk_idx, c0 in enumerate(range(0, B, chunk_rows)):
                 c1 = min(B, c0 + chunk_rows)
                 c_ids = ids[c0:c1].contiguous()
                 c_scored = scored_next[c0:c1].contiguous()
                 h_bg: torch.Tensor | None = arch.embed(c_ids).to(dev, dtype=torch.float32)
+                Bc_cur = int(c_ids.shape[0])
+                stream_batch = _choose_qbg_stream_batch(
+                    Bc=Bc_cur, S=S, carry_w=int(h_bg.shape[-1]), dev=dev,
+                )
+                if chunk_idx == 0 and (sh_idx == 0 or sh_num <= 1):
+                    print(
+                        f"[fitq looped_hybrid_sens] {sh_lbl} qbg start: {B} rows x {S} tok, "
+                        f"A={len(sched)} apps, {len(jobs)} streams (stream_batch={stream_batch})",
+                        flush=True,
+                    )
                 active_h: dict[str, torch.Tensor] = {}
                 hist_bg: dict[int, torch.Tensor] = (
                     {0: arch.history_out(h_bg).detach().cpu()} if has_history else {}
@@ -622,39 +665,90 @@ def run_looped_qbg_direct(
                             cfg_order.append((bg_sp, bg_sp))
                             for exp_sp, dense_sp in cfg_order:
                                 _apply_qbg_weight_config(managed_params, w_maps, exp_pidxs, dense_pidxs, exp_sp, dense_sp)
-                                for sname, is_fork in groups[(exp_sp, dense_sp)]:
-                                    if sname == "__bg__":
-                                        if has_history:
-                                            assert bg_packed is not None
-                                            h_bg = run_app(arch, layer_mod, l_i, bg_packed, c_ids, app_idx, is_looped)
-                                            hist_bg[app_idx + 1] = arch.history_out(h_bg).detach().cpu()
-                                        else:
-                                            assert h_bg is not None
-                                            hin = h_bg
-                                            h_bg = None
-                                            h_bg = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
-                                            del hin
-                                    elif is_fork:
-                                        assert h_fork_src is not None
-                                        y_out = run_app(arch, layer_mod, l_i, h_fork_src, c_ids, app_idx, is_looped)
-                                        active_h[sname] = y_out
-                                        if has_history:
-                                            active_hist[sname] = {app_idx + 1: arch.history_out(y_out).detach().cpu()}
-                                    else:
-                                        if has_history:
-                                            s_hist = active_hist[sname]
-                                            s_packed = arch.history_pack(
-                                                app_idx,
-                                                {j: (s_hist[j] if j in s_hist else hist_bg[j]).to(dev, torch.float32) for j in need_hist},
-                                            )
-                                            y_out = run_app(arch, layer_mod, l_i, s_packed, c_ids, app_idx, is_looped)
-                                            del s_packed
+                                grp_items = groups[(exp_sp, dense_sp)]
+                                # Micro-batch streams sharing identical weights along dim 0 to cut Python/MoE dispatch overhead.
+                                for b0 in range(0, len(grp_items), stream_batch):
+                                    batch_items = grp_items[b0 : b0 + stream_batch]
+                                    if len(batch_items) == 1:
+                                        sname, is_fork = batch_items[0]
+                                        if sname == "__bg__":
+                                            if has_history:
+                                                assert bg_packed is not None
+                                                h_bg = run_app(arch, layer_mod, l_i, bg_packed, c_ids, app_idx, is_looped)
+                                                hist_bg[app_idx + 1] = arch.history_out(h_bg).detach().cpu()
+                                            else:
+                                                assert h_bg is not None
+                                                hin = h_bg
+                                                h_bg = None
+                                                h_bg = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
+                                                del hin
+                                        elif is_fork:
+                                            assert h_fork_src is not None
+                                            y_out = run_app(arch, layer_mod, l_i, h_fork_src, c_ids, app_idx, is_looped)
                                             active_h[sname] = y_out
-                                            s_hist[app_idx + 1] = arch.history_out(y_out).detach().cpu()
+                                            if has_history:
+                                                active_hist[sname] = {app_idx + 1: arch.history_out(y_out).detach().cpu()}
                                         else:
-                                            hin = active_h.pop(sname)
-                                            active_h[sname] = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
-                                            del hin
+                                            if has_history:
+                                                s_hist = active_hist[sname]
+                                                s_packed = arch.history_pack(
+                                                    app_idx,
+                                                    {j: (s_hist[j] if j in s_hist else hist_bg[j]).to(dev, torch.float32) for j in need_hist},
+                                                )
+                                                y_out = run_app(arch, layer_mod, l_i, s_packed, c_ids, app_idx, is_looped)
+                                                del s_packed
+                                                active_h[sname] = y_out
+                                                s_hist[app_idx + 1] = arch.history_out(y_out).detach().cpu()
+                                            else:
+                                                hin = active_h.pop(sname)
+                                                active_h[sname] = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
+                                                del hin
+                                    else:
+                                        in_tensors: list[torch.Tensor] = []
+                                        for sname, is_fork in batch_items:
+                                            if sname == "__bg__":
+                                                if has_history:
+                                                    assert bg_packed is not None
+                                                    in_tensors.append(bg_packed)
+                                                else:
+                                                    assert h_bg is not None
+                                                    in_tensors.append(h_bg)
+                                                    h_bg = None
+                                            elif is_fork:
+                                                assert h_fork_src is not None
+                                                in_tensors.append(h_fork_src)
+                                            else:
+                                                if has_history:
+                                                    s_hist = active_hist[sname]
+                                                    in_tensors.append(
+                                                        arch.history_pack(
+                                                            app_idx,
+                                                            {j: (s_hist[j] if j in s_hist else hist_bg[j]).to(dev, torch.float32) for j in need_hist},
+                                                        )
+                                                    )
+                                                else:
+                                                    in_tensors.append(active_h.pop(sname))
+                                        h_cat = torch.cat(in_tensors, dim=0)
+                                        del in_tensors
+                                        c_ids_rep = c_ids.repeat(len(batch_items), 1)
+                                        y_cat = run_app(arch, layer_mod, l_i, h_cat, c_ids_rep, app_idx, is_looped)
+                                        del h_cat, c_ids_rep
+                                        y_parts = y_cat.split(Bc_cur, dim=0)
+                                        for (sname, is_fork), y_part in zip(batch_items, y_parts):
+                                            y_out = y_part.contiguous()
+                                            if sname == "__bg__":
+                                                h_bg = y_out
+                                                if has_history:
+                                                    hist_bg[app_idx + 1] = arch.history_out(h_bg).detach().cpu()
+                                            elif is_fork:
+                                                active_h[sname] = y_out
+                                                if has_history:
+                                                    active_hist[sname] = {app_idx + 1: arch.history_out(y_out).detach().cpu()}
+                                            else:
+                                                active_h[sname] = y_out
+                                                if has_history:
+                                                    active_hist[sname][app_idx + 1] = arch.history_out(y_out).detach().cpu()
+                                        del y_parts, y_cat
 
                             if has_history:
                                 expired = [j for j in list(hist_bg.keys()) if sched_info.last_use.get(j, -1) <= app_idx]
@@ -665,6 +759,12 @@ def run_looped_qbg_direct(
                             del h_fork_src, bg_packed, w_maps
                             release_layer_mod(arch, layer_mod)
                             del layer_mod
+                            if (sh_idx == 0 or sh_num <= 1) and ((app_idx + 1) % log_stride == 0 or app_idx + 1 == len(sched)):
+                                print(
+                                    f"[fitq looped_hybrid_sens] {sh_lbl} qbg chunk {chunk_idx + 1}/{n_chunks} "
+                                    f"app {app_idx + 1}/{len(sched)} (active={len(active_h)}, elapsed={time.monotonic() - t_qbg0:.1f}s)",
+                                    flush=True,
+                                )
                 finally:
                     pref_pool.shutdown(wait=True)
                 hist_bg.clear()
@@ -748,12 +848,19 @@ def run_looped_hybrid_sensitivity(
     out_path.mkdir(parents=True, exist_ok=True)
     sh_idx, sh_num = parse_shard_spec(shard)
 
+    t0 = time.monotonic()
     qbg_res = run_looped_qbg_direct(
         model_dir, text_dir, device=device, model_settings=model_settings,
         qbg_rows=qbg_rows, qbg_max_tokens=qbg_max_tokens, seed=seed, shard=shard,
         offload_experts=offload_experts, offload_expert_chunk=offload_expert_chunk,
         expert_source=expert_source, max_host_ram_bytes=max_host_ram_bytes, single_node=single_node,
     )
+    if sh_idx == 0 or sh_num <= 1:
+        sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
+        print(
+            f"[fitq looped_hybrid_sens] {sh_lbl} qbg done ({time.monotonic() - t0:.1f}s) -> starting fisher",
+            flush=True,
+        )
 
     fisher_out = out_path / "fisher"
     fisher_res = run_fisher_sensitivity(

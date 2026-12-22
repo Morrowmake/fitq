@@ -362,3 +362,50 @@ def test_merge_fisher_shards_cleans_shared_experts_under_shard_parent(tmp_path: 
     assert place_p.is_file(), "expected placement.json to be created under shard parent"
     merge_fisher_shards([sh_root / "sh0", sh_root / "sh1"], tmp_path / "separate_out")
     assert not place_p.exists(), "merge_fisher_shards leaked placement.json under shard parent"
+
+
+def test_looped_qbg_stream_batching_exact_parity_and_sizing(tmp_path: Path, monkeypatch):
+    """Micro-batching identical-weight QBG streams matches unbatched stream KL to <1e-5 with fewer run_app calls."""
+    from fitq.budget import looped_hybrid_sens as lhs
+    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+    # 1. Sizing guardrails (64 GiB vs 24 GiB vs CPU)
+    assert lhs._choose_qbg_stream_batch(Bc=4, S=1024, carry_w=23040, dev=torch.device("cuda", 0), vram_total_bytes=64 << 30) == 8
+    assert lhs._choose_qbg_stream_batch(Bc=4, S=1024, carry_w=23040, dev=torch.device("cuda", 0), vram_total_bytes=24 << 30) == 5
+    assert lhs._choose_qbg_stream_batch(Bc=4, S=1024, carry_w=23040, dev=torch.device("cpu")) == 1
+
+    # 2. Exact parity + call-count reduction on real tiny MoE checkpoint
+    moe_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_qbg", D=64, V=128, E=8)
+    cal_dir = _make_calib_dir(tmp_path / "cal_qbg", n_rows=4, seq_len=16, vocab=128)
+
+    import fitq.convert.runner as runner_mod
+    orig_run_app = runner_mod.run_app
+    calls = [0]
+
+    def _counting_run_app(*args, **kwargs):
+        calls[0] += 1
+        return orig_run_app(*args, **kwargs)
+
+    monkeypatch.setattr(runner_mod, "run_app", _counting_run_app)
+
+    monkeypatch.setenv("FITQ_QBG_STREAM_BATCH", "1")
+    calls[0] = 0
+    res_unbatched = lhs.run_looped_qbg_direct(
+        moe_dir, cal_dir, device="cpu", qbg_rows=4, qbg_max_tokens=16, seed=5,
+    )
+    n_unbatched = calls[0]
+
+    monkeypatch.setenv("FITQ_QBG_STREAM_BATCH", "4")
+    calls[0] = 0
+    res_batched = lhs.run_looped_qbg_direct(
+        moe_dir, cal_dir, device="cpu", qbg_rows=4, qbg_max_tokens=16, seed=5,
+    )
+    n_batched = calls[0]
+
+    assert n_batched < n_unbatched, f"expected fewer run_app calls: batched={n_batched} vs unbatched={n_unbatched}"
+    assert res_batched["n_scored_by_row"] == res_unbatched["n_scored_by_row"]
+    assert set(res_batched["stream_kl_sums"].keys()) == set(res_unbatched["stream_kl_sums"].keys())
+    for k in res_unbatched["stream_kl_sums"]:
+        np.testing.assert_allclose(
+            res_batched["stream_kl_sums"][k], res_unbatched["stream_kl_sums"][k], rtol=1e-5, atol=1e-7
+        )
