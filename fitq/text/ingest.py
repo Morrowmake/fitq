@@ -545,7 +545,11 @@ def _pack_single_bucket(
     first_unbroken: list[RowRec] = []
     first_unbroken_by_sl: dict[str, list[RowRec]] = {k: [] for k in strat_keys} if strat_keys else {}
     deferred_think_overflow: list[RowRec] = []
-    extra_doc_chunks: list[list[RowRec]] = []
+    import heapq
+
+    # Negative keys put the least preferred continuation at the heap root.
+    extras: list[tuple[int, int, RowRec]] = []
+    primary_count = 0
     sl_pool_counts: dict[str, int] = {}
     if strat_keys is not None and sub_langs is not None:
         for sl in sub_langs:
@@ -598,13 +602,23 @@ def _pack_single_bucket(
                 else:
                     first_unbroken.append(item0)
                 scored_chat = is_chat_doc and any(item0[1][1:])
-                chunks: list[RowRec] = [
-                    (ids[co : co + seq_len], dmask[co : co + seq_len], meta, seq_len)
-                    for co in range(w0 + seq_len, n_tok - seq_len + 1, seq_len)
-                    if not scored_chat or any(dmask[co+1:co+seq_len])
-                ]
-                if chunks:
-                    extra_doc_chunks.append(chunks)
+                primary_count += 1
+                room = None if cap is None else max(0, cap - primary_count)
+                while room is not None and len(extras) > room:
+                    heapq.heappop(extras)
+                ordinal = 0
+                for co in range(w0 + seq_len, n_tok - seq_len + 1, seq_len):
+                    key = (-ordinal, -primary_count)
+                    if room == 0 or (room == len(extras) and key <= extras[0][:2]):
+                        break
+                    if scored_chat and not any(dmask[co+1:co+seq_len]):
+                        continue
+                    rec = (ids[co:co+seq_len], dmask[co:co+seq_len], meta, seq_len)
+                    if room == len(extras):
+                        heapq.heapreplace(extras, (*key, rec))
+                    else:
+                        heapq.heappush(extras, (*key, rec))
+                    ordinal += 1
                 if endings is not None and doc_rid and doc_rid not in endings:
                     # Retain only a disjoint final fragment. It must have its own
                     # context and enough answer targets to stand alone.
@@ -615,6 +629,9 @@ def _pack_single_bucket(
                 if strat_keys is None and cap is not None and len(first_unbroken) >= cap:
                     break
             else:
+                primary_count += 1
+                if cap is not None and extras and len(extras) > cap - primary_count:
+                    heapq.heappop(extras)
                 pad_n = seq_len - n_tok
                 item_short: RowRec = (ids + [pad_id] * pad_n, dmask + [False] * pad_n, meta, n_tok)
                 if strat_keys is not None and sub_langs is not None:
@@ -635,19 +652,7 @@ def _pack_single_bucket(
         first_unbroken = _proportional_interleave_groups(first_unbroken_by_sl, strat_keys, weights=sl_weights)
 
     unbroken_items = list(first_unbroken[:cap] if cap is not None else first_unbroken)
-    if (cap is None or len(unbroken_items) < cap) and extra_doc_chunks:
-        round_idx = 0
-        while cap is None or len(unbroken_items) < cap:
-            progressed = False
-            for chunks in extra_doc_chunks:
-                if round_idx < len(chunks):
-                    unbroken_items.append(chunks[round_idx])
-                    progressed = True
-                    if cap is not None and len(unbroken_items) >= cap:
-                        break
-            if not progressed:
-                break
-            round_idx += 1
+    unbroken_items.extend(item for _, _, item in sorted(extras, reverse=True))
 
     if deferred_think_overflow and (cap is None or len(unbroken_items) < cap):
         need_ov = None if cap is None else (cap - len(unbroken_items))

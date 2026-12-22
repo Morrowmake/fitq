@@ -150,7 +150,8 @@ def select_long_context_rows(
             pref_s = tuple(ids[:dedup_len])
             if pref_s not in seen_prefix and pref_s not in base_prefixes:
                 seen_prefix.add(pref_s)
-                short_disjoint_by_pk[pk].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
+                if len(short_disjoint_by_pk[pk]) < remaining:
+                    short_disjoint_by_pk[pk].append((ids, n_tok, cat, sd_val))
                 return
             if pref_s in base_prefixes:
                 if n_tok - m_seq > m_seq:
@@ -158,11 +159,13 @@ def select_long_context_rows(
                     pref_suf = tuple(suf[:dedup_len])
                     if pref_suf not in seen_prefix and pref_suf not in base_prefixes:
                         seen_prefix.add(pref_suf)
-                        short_disjoint_by_pk[pk].append((suf + [pad_id] * (l_seq - len(suf)), len(suf), cat, sd_val))
+                        if len(short_disjoint_by_pk[pk]) < remaining:
+                            short_disjoint_by_pk[pk].append((suf, len(suf), cat, sd_val))
                         return
                 if pref_s not in seen_prefix:
                     seen_prefix.add(pref_s)
-                    short_overlap_by_pk[pk].append((ids + [pad_id] * (l_seq - n_tok), n_tok, cat, sd_val))
+                    if len(short_overlap_by_pk[pk]) < remaining:
+                        short_overlap_by_pk[pk].append((ids, n_tok, cat, sd_val))
 
         def _pk_full_count(pk: tuple[str, str]) -> int:
             return len(full_disjoint_by_pk[pk]) + len(full_offset_by_pk[pk])
@@ -249,7 +252,7 @@ def select_long_context_rows(
                 pos += 1
 
     return (
-        [r for r, _, _, _ in selected],
+        [r if length == l_seq else r + [pad_id] * (l_seq - length) for r, length, _, _ in selected],
         [rl for _, rl, _, _ in selected],
         [c for _, _, c, _ in selected],
         [sd for _, _, _, sd in selected],
