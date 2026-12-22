@@ -49,3 +49,49 @@ def test_probe_groups(monkeypatch):
         assert len(ref) == 8 and all(torch.equal(a, b) for a, b in zip(ref, run(size), strict=True))
     with pytest.raises(RuntimeError, match="probe gradient"):
         run(4, fault=True)
+
+
+@torch.no_grad()
+def test_offloaded_row_windows(tmp_path, monkeypatch):
+    from fitq.convert import hout, hout_rows
+    from fitq.convert.families import load_arch
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    arch = load_arch(_make_synthetic_dsv41_dir(tmp_path / "rows"), device="cpu", dtype=torch.bfloat16,
+                     offload_experts="always", offload_expert_chunk=2)
+    ids = torch.arange(60).reshape(5, 12)
+    inputs = [arch.embed(row[None]) for row in ids]
+    uploads = []
+    copy = hout.expert_to_device
+
+    def record(w, *args, **kwargs):
+        uploads.append(w.nbytes)
+        return copy(w, *args, **kwargs)
+
+    monkeypatch.setattr(hout, "expert_to_device", record)
+    with arch.ple_cache(range(4), ids):
+        for l in range(4):
+            layer = arch.build_layer(l)
+            hout._set_experts(arch, layer, "grouped_seq")
+            ex = arch.experts(layer)
+            ex._offload_experts = True
+            ex._offload_expert_chunk = 2
+            memory = (12 << 30, 16 << 30)
+            assert hout_rows.window_size(arch, layer, 12, memory=(1, 16 << 30)) == 1
+            assert hout_rows.window_size(arch, layer, 12, memory=memory) == 4
+            hook = ex.register_forward_hook(lambda *args: None)
+            assert hout_rows.window_size(arch, layer, 12, memory=memory) == 1
+            hook.remove()
+            uploads.clear()
+            ref = [arch.run_layer(layer, l, x, row[None]) for x, row in zip(inputs, ids)]
+            full = sum(uploads)
+            uploads.clear()
+            got, guards = [], []
+            hout_rows.run_windowed(arch, layer, l, inputs, ids, 4, lambda i, out: got.append((i, out)),
+                                   lambda: guards.append(True))
+            assert 0 < sum(uploads) < full and len(guards) == len(got) == 5
+            for i, (j, out) in enumerate(got):
+                assert i == j and torch.isfinite(out).all()
+                assert torch.equal(ref[i].view(torch.uint8), out.view(torch.uint8))
+            assert not torch.equal(ref[1], got[0][1])
+            inputs = ref

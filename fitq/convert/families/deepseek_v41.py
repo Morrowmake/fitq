@@ -699,7 +699,7 @@ class DeepSeekV41Block(nn.Module):
     def forward(
         self, h: torch.Tensor, pre_mix: torch.Tensor, freqs_cis: torch.Tensor,
         shared_kv: torch.Tensor, shared_index_k: torch.Tensor,
-        shared_topk_lo: torch.Tensor, shared_topk_hi: torch.Tensor,
+        shared_topk_lo: torch.Tensor, shared_topk_hi: torch.Tensor, *, prepare_hout=False,
     ):
         if self.engram is not None:
             h = self.engram(h)
@@ -711,7 +711,15 @@ class DeepSeekV41Block(nn.Module):
         h = self.hc_post(x, residual, attn_post, attn_comb)
         residual = h
         ffn_pre, ffn_post, ffn_comb = self._hc_mixes(h, self.hc_ffn_fn, self.hc_ffn_scale, self.hc_ffn_base)
-        h = self.hc_post(self.ffn(self.ffn_norm(self.hc_pre(h, attn_pre))), residual, ffn_post, ffn_comb)
+        normalized = self.ffn_norm(self.hc_pre(h, attn_pre))
+        if prepare_hout:
+            flat = normalized.reshape(-1, normalized.shape[-1])
+            _, weights, indices = self.ffn.gate(flat)
+            return (flat, indices, weights), (normalized, residual, ffn_post, ffn_comb, ffn_pre,
+                                              shared_kv, shared_index_k, shared_topk_lo, shared_topk_hi)
+        ffn_out = self.ffn(normalized)
+        del normalized
+        h = self.hc_post(ffn_out, residual, ffn_post, ffn_comb)
         return h, ffn_pre, shared_kv, shared_index_k, shared_topk_lo, shared_topk_hi
 
 
@@ -1022,7 +1030,7 @@ class DeepSeekV41Arch(FamilyAdapter):
         return out
 
     def run_layer(self, layer, l: int, x: torch.Tensor, ids: torch.Tensor | None = None,
-                  app: int | None = None) -> torch.Tensor:
+                  app: int | None = None, *, prepare_hout=False):
         _, seqlen, _ = x.shape
         if layer.engram is not None:
             if ids is None:
@@ -1032,14 +1040,30 @@ class DeepSeekV41Arch(FamilyAdapter):
         h = self._carry.get(x, "h").unflatten(-1, (self.hc_mult, self.D))
         freqs = self._freqs_for(seqlen, is_compressed=(layer.attn.compress_ratio > 0))
         try:
-            h_out, pm_out, skv_out, sik_out, slo_out, shi_out = layer(
+            result = layer(
                 h, self._carry.get(x, "pm"), freqs,
                 self._carry.get(x, "kv"), self._carry.get(x, "ik"),
                 self._carry.get(x, "lo"), self._carry.get(x, "hi"),
+                **({"prepare_hout": True} if prepare_hout else {}),
             )
         finally:
             if layer.engram is not None:
                 layer.engram.set_precomputed(None)
+        return result if prepare_hout else self._pack_result(*result)
+
+    def fixed_hout_attention(self, layer, length, total):
+        # On large devices restrict windows to rows that fit even the smallest query tile.
+        a = layer.attn
+        keys = min(length, a.window_size) + (a.index_topk if a.compress_ratio else 0)
+        return total < (28 << 30) or length == _sparse_attn_q_chunk(
+            1, length, a.n_heads, a.head_dim, keys, free_vram_override=0)
+
+    def finish_hout_row(self, layer, state, routed):
+        x, residual, post, comb, *carry = state
+        y = routed.view(x.shape) + layer.ffn.shared_experts(x)
+        return self._pack_result(layer.hc_post(y, residual, post, comb), *carry)
+
+    def _pack_result(self, h_out, pm_out, skv_out, sik_out, slo_out, shi_out):
         return self._carry.pack({
             "h": h_out.flatten(2), "pm": pm_out.to(h_out.dtype), "kv": skv_out.to(h_out.dtype),
             "ik": sik_out.to(h_out.dtype), "lo": slo_out, "hi": shi_out,

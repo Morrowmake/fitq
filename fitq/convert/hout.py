@@ -238,37 +238,11 @@ def _scatter_sum_slots(
 
 def _offloaded_grouped_fwd_core(hidden_states, top_k_index, top_k_weights, ex, chunk_size: int, seq: bool):
     """No-grad chunk-streamed grouped forward used by ``_OffloadedGroupedExpertsFn`` and no-grad calls."""
-    from fitq.convert.families import _apply_expert_gate
-
-    T, K = top_k_index.shape
-    if T == 0 or top_k_index.numel() == 0:
+    from fitq.convert.hout_rows import grouped_rows
+    if top_k_index.numel() == 0:
         return torch.zeros_like(hidden_states), None, None, None
-    dev, E = hidden_states.device, int(ex.num_experts)
-    flat = top_k_index.reshape(-1)
-    order = torch.argsort(flat, stable=True)
-    counts_t = torch.bincount(flat, minlength=E)[:E]
-    offs_all = [0]
-    for c in counts_t.tolist():
-        offs_all.append(offs_all[-1] + c)
-    tok = order // K
-    wts = top_k_weights.reshape(-1).index_select(0, order)
-    y_all = torch.empty((T * K, hidden_states.shape[-1]),
-                        dtype=torch.promote_types(hidden_states.dtype, top_k_weights.dtype), device=dev)
     with torch.no_grad():
-        for c0 in range(0, E, chunk_size):
-            c1 = min(E, c0 + chunk_size)
-            s0, s1 = offs_all[c0], offs_all[c1]
-            if s0 == s1:
-                continue
-            gu_c = expert_to_device(ex.gate_up_proj[c0:c1], dev, non_blocking=True)
-            dn_c = expert_to_device(ex.down_proj[c0:c1], dev, non_blocking=True)
-            offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
-            h_c = _apply_expert_gate(ex, _gmm(hidden_states.index_select(0, tok[s0:s1]), gu_c.transpose(-2, -1), offs_c))
-            y_all[s0:s1] = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * wts[s0:s1, None]
-            del gu_c, dn_c, offs_c, h_c
-        out = _scatter_sum_slots(y_all, order, top_k_index, T, K, seq, hidden_states.dtype)
-    del y_all
-    return out, order, counts_t, offs_all
+        return grouped_rows([(hidden_states, top_k_index, top_k_weights)], ex, chunk_size, seq)[0]
 
 
 class _OffloadedGroupedExpertsFn(torch.autograd.Function):
@@ -1306,7 +1280,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
 
         r0, n = span()
         with torch.no_grad(), arch.ple_cache(seq, ids[r0:r0 + n]):
-            _run_rows(inputs(src, a), fwd, done, 1 if is_seg else row_threads, lambda: row_guard(f"forward {tag}"))
+            from fitq.convert.hout_rows import run_windowed, window_size
+            width = (window_size(arch, lay[seq[0]], ids.shape[1])
+                     if not is_seg and not looped and row_threads == 1 and n > 1 else 1)
+            if width > 1:
+                run_windowed(arch, lay[seq[0]], seq[0], inputs(src, a), ids[r0:r0+n], width, done,
+                             lambda: row_guard(f"forward {tag}"))
+            else:
+                _run_rows(inputs(src, a), fwd, done, 1 if is_seg else row_threads, lambda: row_guard(f"forward {tag}"))
         for f in fins.values():
             f.check()
         w2 = time.time()
