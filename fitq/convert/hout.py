@@ -1968,12 +1968,16 @@ def _main_impl(argv=None) -> int:
         except Budget as e:
             log(str(e))
             return 3
+        from fitq.convert.shared_experts import cleanup_shared_experts_dirs
+        cleanup_shared_experts_dirs([a.out, Path(a.out).parent, *(Path(x).parent for x in a.merge)])
         return 0   # finished, or stopped by the stop file (no manifest yet: rerun)
     if a.follow or a.consume or a.block_work or (a.prune_shards and not a.merge):
         p.error("--follow / --consume / --block-work / --prune-shards need --merge")
     if a.merge:
         merge([Path(x) for x in a.merge], a.out, ids, text, a.seed, log, procs=a.merge_procs,
               kl_mask=kl_mask, valid_mask=valid_mask, domain_scales=domain_scales, prune_shards=bool(a.prune_shards))
+        from fitq.convert.shared_experts import cleanup_shared_experts_dirs
+        cleanup_shared_experts_dirs([a.out, Path(a.out).parent, *(Path(x).parent for x in a.merge)])
         return 0
     row0 = 0
     if a.block and a.row_range:
@@ -2019,6 +2023,10 @@ def _main_impl(argv=None) -> int:
         chunk, cdir = chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
         seg = segment_plan(a, arch, chunk, int(ids.shape[0]), log)
         sr_emitter = emitter_from_args(a)
+        if arch.moe and a.offload_experts != "never" and (sr_emitter is not None or a.block or a.row_range):
+            from fitq.convert.shared_experts import attach_peer_shared_experts
+            attach_peer_shared_experts(arch, sr_emitter.work_dir if sr_emitter is not None else Path(a.out).parent,
+                                       sig_seed=f"hout:{Path(a.model).resolve()}", log=log)
         with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
             build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0,
                   row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,

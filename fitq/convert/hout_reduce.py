@@ -1395,6 +1395,8 @@ def run_shared_reduce_orchestrator(
         _term([p for _, p in worker_procs] + ([reducer_proc] if reducer_proc is not None else []))
         raise
     finally:
+        from fitq.convert.shared_experts import cleanup_shared_experts_at
+        cleanup_shared_experts_at(sr_work)
         _shm_cm.__exit__(None, None, None)
         if is_shm_stage:
             shutil.rmtree(stage_dir, ignore_errors=True)

@@ -670,6 +670,56 @@ def cleanup_shared_experts_at(tdir: Path | str) -> None:
             pass
 
 
+def attach_peer_shared_experts(
+    arch,
+    shared_root: Path | str,
+    *,
+    sig: str | None = None,
+    sig_seed: str = "",
+    est_layer_bytes: int | None = None,
+    max_blobs: int | None = None,
+    log: Callable[[str], None] = print,
+) -> SharedExpertStore | None:
+    """Lock-coordinated peer ``SharedExpertStore`` attachment for multi-GPU sharded stages (e.g. ``hout``, ``fisher_sens``)."""
+    if not getattr(arch, "moe", False) or not hasattr(arch, "configure_shared_experts"):
+        return None
+    eff_sig = sig if sig else hashlib.sha256(f"{sig_seed}:{getattr(arch, 'path', '')}:{getattr(arch, 'dtype', '')}".encode()).hexdigest()[:24]
+    root = Path(shared_root)
+    root.mkdir(parents=True, exist_ok=True)
+    est_b = int(est_layer_bytes) if (est_layer_bytes is not None and int(est_layer_bytes) > 0) else estimate_layer_expert_bytes(arch)
+    eff_blobs = int(max_blobs) if (max_blobs is not None and int(max_blobs) > 0) else (2 if est_b >= (12 << 30) else 3)
+    init_lp = root / ".shared_experts_init.lock"
+    lfd = os.open(init_lp, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        _flock_ex(lfd)
+        try:
+            place_p = root / "shared_experts" / PLACEMENT_FILE
+            is_peer = place_p.is_file()
+            store, _ = resolve_shared_experts_store(
+                work=root,
+                tdir=root,
+                sig=eff_sig,
+                est_layer_bytes=est_b,
+                pipeline_slots=eff_blobs,
+                is_worker=is_peer,
+                max_blobs=eff_blobs,
+                log=log,
+            )
+        finally:
+            _flock_un(lfd)
+    finally:
+        os.close(lfd)
+    if store is not None:
+        arch.configure_shared_experts(store)
+    return store
+
+
+def cleanup_shared_experts_dirs(dirs) -> None:
+    """Clean up any ``SharedExpertStore`` under each directory in ``dirs`` (deduplicated)."""
+    for d in {Path(x) for x in dirs}:
+        cleanup_shared_experts_at(d)
+
+
 def resolve_shared_experts_store(
     *,
     tdir: Path,

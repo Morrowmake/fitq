@@ -464,7 +464,7 @@ def test_fisher_act_spill_decision_and_0bit_parity(tmp_path: Path, monkeypatch):
     from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
 
     dev_cuda = torch.device("cuda", 0)
-    # 1. DS41 on epyc (1.5 TB free disk, 64 GiB GPU): auto-enables spill and unlocks chunk_rows=16 (4x fewer chunks).
+    # 1. 700B MoE on 4x 64 GiB host (1.5 TB free disk): auto-enables spill and unlocks chunk_rows=16 (4x fewer chunks).
     use_sp, cr_sp = _should_spill_fisher_acts(
         B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
         compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
@@ -496,3 +496,41 @@ def test_fisher_act_spill_decision_and_0bit_parity(tmp_path: Path, monkeypatch):
     assert r_sp["document"]["units"] == r_mem["document"]["units"]
     assert r_sp["document"]["expert_fisher"] == r_mem["document"]["expert_fisher"]
     assert list(out_sp.glob(".act_spill_*")) == [], "activation spill dir leaked after fisher_sens exit"
+
+
+def test_attach_peer_shared_experts_for_hout_sharding_and_cleanup(tmp_path: Path):
+    """Multi-shard hout peer attachment shares ONE read-only blob across shards and cleans up cleanly."""
+    from fitq.convert.families import load_arch
+    from fitq.convert.shared_experts import (
+        PLACEMENT_FILE,
+        attach_peer_shared_experts,
+        cleanup_shared_experts_at,
+        is_ro_mmap_tensor,
+    )
+    from tests.test_deepseek_v41_family import _make_synthetic_dsv41_dir
+
+    mdir = _make_synthetic_dsv41_dir(tmp_path / "dsv41_hout_shx", quantized_src=True, seed=53)
+    arch_ref = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    ex_ref = arch_ref.experts(arch_ref.build_layer(0))
+
+    sh_root = tmp_path / "hout_shared_root"
+    arch_0 = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    arch_1 = load_arch(mdir, device="cpu", dtype=torch.bfloat16, offload_experts="always", offload_expert_chunk=2)
+    st_0 = attach_peer_shared_experts(arch_0, sh_root, sig="hout_test_sig", log=lambda _: None)
+    st_1 = attach_peer_shared_experts(arch_1, sh_root, sig="hout_test_sig", log=lambda _: None)
+    assert st_0 is not None and st_1 is not None
+    assert st_0.root == st_1.root
+    assert (sh_root / "shared_experts" / PLACEMENT_FILE).is_file()
+
+    l0 = arch_0.build_layer(0)
+    l1 = arch_1.build_layer(0)
+    assert st_0.created_count == 1 and st_1.created_count == 0
+    for lyr in (l0, l1):
+        ex = arch_ref.experts(lyr)
+        assert is_ro_mmap_tensor(ex.gate_up_proj) and is_ro_mmap_tensor(ex.down_proj)
+        assert torch.equal(ex.gate_up_proj, ex_ref.gate_up_proj)
+        assert torch.equal(ex.down_proj, ex_ref.down_proj)
+
+    del l0, l1
+    cleanup_shared_experts_at(sh_root)
+    assert not (sh_root / "shared_experts" / PLACEMENT_FILE).exists()
