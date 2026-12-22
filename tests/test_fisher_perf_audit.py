@@ -950,3 +950,66 @@ def test_release_layer_mod_frees_experts_without_gc_no_ref_cycle(tmp_path: Path)
     finally:
         gc.enable()
         cleanup_shared_experts_at(tmp_path / "shx_rc")
+
+
+def test_mxfp4_cpu_lut_bit_exact_and_error_guards():
+    """Fast 256-entry byte-pair CPU MXFP4 dequant matches reference LUT formula bit-for-bit and rejects NaN/Inf."""
+    from fitq.format.blockfp_gpu import BlockFPError, dequant_mxfp4, get_luts
+
+    rng = np.random.default_rng(77)
+    N, K = 32, 256
+    data = rng.integers(0, 256, size=(2, N, K // 2), dtype=np.uint8)
+    scale = rng.integers(80, 160, size=(2, N, K // 32), dtype=np.uint8)
+
+    # Reference pure-torch nibble formula
+    luts = get_luts(torch.device("cpu"))
+    u = torch.from_numpy(data).long()
+    s = torch.from_numpy(scale).long()
+    ref_f32 = (
+        torch.stack((luts["e2m1"][u & 15], luts["e2m1"][u >> 4]), dim=-1)
+        .reshape(2, N, K // 32, 32)
+        * luts["e8m0"][s].unsqueeze(-1)
+    ).reshape(2, N, K)
+
+    got_f32 = dequant_mxfp4(data, scale, device="cpu", dtype=None)
+    got_bf16 = dequant_mxfp4(data, scale, device="cpu", dtype=torch.bfloat16)
+    assert torch.equal(got_f32, ref_f32)
+    assert torch.equal(got_bf16, ref_f32.to(torch.bfloat16))
+
+    # Planted faults: 0xFF E8M0 NaN and 0xFE overflow to Inf must both raise BlockFPError
+    bad_nan = scale.copy()
+    bad_nan[0, 0, 0] = 255
+    with pytest.raises(BlockFPError, match="0xFF"):
+        dequant_mxfp4(data, bad_nan, device="cpu")
+
+    bad_inf_s = np.full_like(scale, 127)
+    bad_inf_s[0, 0, 0] = 254
+    bad_inf_d = np.full_like(data, 0x77)  # e2m1[7] == 6.0; 6.0 * 2^127 -> +inf
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_mxfp4(bad_inf_d, bad_inf_s, device="cpu")
+
+
+def test_prepop_min_fs_total_slots_guards_backward_shm_quota(tmp_path: Path):
+    """Backward prepop (4 slots) refuses when fs_total < 5x layer size (protects 100 GiB /dev/shm quotas)."""
+    from fitq.convert.shared_experts import SharedExpertPrepopulator, SharedExpertStore
+
+    class _DummyArch:
+        def prepopulate_shared_experts(self, l, st, *, compute_device="cpu"):
+            return True
+
+    st = SharedExpertStore(tmp_path / "shx_q", sig="q", is_shm=True, is_lead=True)
+    # 124 GiB /dev/shm with 26 GiB layer: fwd (2 slots -> 78 GiB) allowed, bwd (4 slots -> 130 GiB) safely refused!
+    prepop_124 = SharedExpertPrepopulator(
+        _DummyArch(), st, est_layer_bytes=26 << 30, shm_free_override=124 << 30, avail_ram_override=200 << 30,
+    )
+    assert prepop_124._has_headroom(min_fs_total_slots=2) is True
+    assert prepop_124._has_headroom(min_fs_total_slots=4) is False
+    prepop_124.close()
+
+    # 250 GiB /dev/shm with 26 GiB layer: both fwd and bwd allowed!
+    prepop_250 = SharedExpertPrepopulator(
+        _DummyArch(), st, est_layer_bytes=26 << 30, shm_free_override=250 << 30, avail_ram_override=350 << 30,
+    )
+    assert prepop_250._has_headroom(min_fs_total_slots=2) is True
+    assert prepop_250._has_headroom(min_fs_total_slots=4) is True
+    prepop_250.close()

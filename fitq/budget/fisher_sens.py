@@ -1222,6 +1222,7 @@ def run_fisher_sensitivity(
     if B > 0:
         arch = prefetcher = own_pool = None
         shared_expert_store = None
+        shx_prepop = None
         act_spill = None
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
@@ -1237,7 +1238,7 @@ def run_fisher_sensitivity(
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
             if is_moe and sh_num > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
-                from fitq.convert.shared_experts import attach_peer_shared_experts
+                from fitq.convert.shared_experts import SharedExpertPrepopulator, attach_peer_shared_experts
 
                 est_layer_b = int(max(1, max_layer_bf16_b) * (1 if dtype == torch.bfloat16 else 2))
                 shared_expert_store = attach_peer_shared_experts(
@@ -1246,6 +1247,8 @@ def run_fisher_sensitivity(
                     sig_seed=f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}",
                     est_layer_bytes=est_layer_b,
                 )
+                if sh_idx == 0 and shared_expert_store is not None:
+                    shx_prepop = SharedExpertPrepopulator(arch, shared_expert_store, est_layer_bytes=est_layer_b)
             arch.expert_taps_alloc = False
             if getattr(arch, "ck", None) is not None and hasattr(arch.ck, "drop_read_cache"):
                 arch.ck.drop_read_cache = True
@@ -1360,6 +1363,10 @@ def run_fisher_sensitivity(
                                 app_in_cpu[app_idx] = h_cur.detach().cpu()
                         with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
                             lmod = prefetcher.build(l_i, nxt_l)
+                            if shx_prepop is not None and app_idx + 1 < A:
+                                nxt_shx_l = sched[app_idx + 1][0]
+                                if nxt_shx_l != l_i:
+                                    shx_prepop.submit(nxt_shx_l, min_fs_total_slots=2)
                             if is_moe:
                                 _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
                             if compact_history:
@@ -1648,6 +1655,12 @@ def run_fisher_sensitivity(
                                     )
                                     del g_flat, g_ex_all, W_gu_clean, W_dn_clean, gu_wq, dn_wq
                             del xb, yb
+                            # Backward holds 2 blobs/layer (clean + stand-in); require >= 4x + 1x fs_total so
+                            # lagging peers + prepop never collide with /dev/shm usrquotas.
+                            if shx_prepop is not None and app_idx > 0 and (i + bwd_bs) >= max(1, Bc // 2):
+                                prev_shx_l = sched[app_idx - 1][0]
+                                if prev_shx_l != l_i:
+                                    shx_prepop.submit(prev_shx_l, min_fs_total_slots=4)
 
                         if has_fused_ex and cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None:
                             cnt_c = cnt_acc.cpu().tolist()
@@ -1692,6 +1705,8 @@ def run_fisher_sensitivity(
                     )
             del W_head, head_dW, standin_cache_cpu, w_dn_col_cache
         finally:
+            if shx_prepop is not None:
+                shx_prepop.close()
             if act_spill is not None:
                 act_spill.cleanup()
             if prefetcher is not None:

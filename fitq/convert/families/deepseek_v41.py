@@ -851,7 +851,7 @@ class DeepSeekV41Arch(FamilyAdapter):
             SharedTensorSpec(gu_name, (E, 2 * I, D), self.dtype),
             SharedTensorSpec(dn_name, (E, D, I), self.dtype),
         ]
-        n_workers = max(1, min(4, (_os.cpu_count() or 2) // 4, E))
+        n_workers = max(1, min(12, (_os.cpu_count() or 2) // 4, E))
 
         def _populate_cpu(dst: dict[str, torch.Tensor]) -> None:
             gu_dst, dn_dst = dst[gu_name], dst[dn_name]
@@ -860,14 +860,10 @@ class DeepSeekV41Arch(FamilyAdapter):
                 d1, s1, _ = mx_handles["w1"][e].raw_bytes()
                 d3, s3, _ = mx_handles["w3"][e].raw_bytes()
                 d2, s2, _ = mx_handles["w2"][e].raw_bytes()
-                w1 = dequant_mxfp4(d1, s1, device=compute_device, dtype=self.dtype)
-                w3 = dequant_mxfp4(d3, s3, device=compute_device, dtype=self.dtype)
-                gu_dst[e, :I].copy_(w1)
-                gu_dst[e, I:].copy_(w3)
-                del w1, w3
-                w2 = dequant_mxfp4(d2, s2, device=compute_device, dtype=self.dtype)
-                dn_dst[e].copy_(w2)
-                del w2
+                # Copy FP32 directly into BF16 memmap dst (skips extra per-expert BF16 temp allocation, bit-exact).
+                gu_dst[e, :I].copy_(dequant_mxfp4(d1, s1, device=compute_device, dtype=None))
+                gu_dst[e, I:].copy_(dequant_mxfp4(d3, s3, device=compute_device, dtype=None))
+                dn_dst[e].copy_(dequant_mxfp4(d2, s2, device=compute_device, dtype=None))
 
             if n_workers <= 1:
                 for e in range(E):

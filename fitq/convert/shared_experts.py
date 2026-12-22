@@ -887,7 +887,7 @@ class SharedExpertPrepopulator:
         self.skipped_headroom_count: int = 0
         self.last_error: BaseException | None = None
 
-    def _has_headroom(self) -> bool:
+    def _has_headroom(self, *, min_fs_total_slots: int | None = None) -> bool:
         if self.store is None:
             return False
         need = self.est_layer_bytes
@@ -895,15 +895,17 @@ class SharedExpertPrepopulator:
             return True
         try:
             fs_target = self.store.root if self.store.root.exists() else self.store.root.parent
-            fs_free = (
-                int(self._shm_free_override)
-                if self._shm_free_override is not None
-                else int(shutil.disk_usage(fs_target).free)
-            )
+            du = shutil.disk_usage(fs_target)
+            fs_free = int(self._shm_free_override) if self._shm_free_override is not None else int(du.free)
+            fs_total = int(self._shm_free_override) if self._shm_free_override is not None else int(du.total)
         except OSError:
             return False
         if fs_free < need + SHM_EXPERTS_HEADROOM_BYTES:
             return False
+        if min_fs_total_slots is not None and int(min_fs_total_slots) > 0:
+            req_total = int(min_fs_total_slots) * need + max(SHM_EXPERTS_HEADROOM_BYTES, need)
+            if fs_total < req_total:
+                return False
         avail_ram = (
             int(self._avail_ram_override)
             if self._avail_ram_override is not None
@@ -913,7 +915,7 @@ class SharedExpertPrepopulator:
             return False
         return True
 
-    def submit(self, layer_idx: int) -> bool:
+    def submit(self, layer_idx: int, *, min_fs_total_slots: int | None = None) -> bool:
         """Queue background CPU unpack of ``layer_idx`` if idle, unbuilt, and headroom permits."""
         if not self.enabled or self._pool is None or self.store is None:
             return False
@@ -926,7 +928,7 @@ class SharedExpertPrepopulator:
                 self._inflight = None
             if self.store.has_layer(l):
                 return False
-            if not self._has_headroom():
+            if not self._has_headroom(min_fs_total_slots=min_fs_total_slots):
                 self.skipped_headroom_count += 1
                 return False
 
