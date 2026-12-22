@@ -553,6 +553,164 @@ def encode_table_streamed(
     return TableRowsTensor(name, kind, (R, d), scales, data, code=code_desc, role=role)
 
 
+def table_packed_row_bytes(d: int, choice) -> tuple[str, int]:
+    """Return ``(data_part_key, bytes_per_row)`` for a 2-D table encoded as ``choice`` ('int8row' or CodeChoice)."""
+    from fitq.format.codes import CodeChoice
+
+    if isinstance(choice, CodeChoice):
+        bad = rows_refusal(d, choice)
+        if bad:
+            raise ValueError(f"packedrow d={d}: {bad}")
+        return "streams", row_words(d, choice.V, choice.kS) * 4
+    if choice == "int8row":
+        return "u8", int(d)
+    raise ValueError(f"unsupported table encoding choice {choice!r}")
+
+
+def _write_at_offset(fd: int, data: memoryview, offset: int) -> None:
+    import os
+
+    if hasattr(os, "pwrite"):
+        off = offset
+        mv = data
+        while len(mv):
+            n = os.pwrite(fd, mv, off)
+            mv, off = mv[n:], off + n
+    else:
+        os.lseek(fd, offset, os.SEEK_SET)
+        mv = data
+        while len(mv):
+            n = os.write(fd, mv)
+            mv = mv[n:]
+
+
+def encode_table_stripe_to_files(
+    name: str,
+    shape: tuple[int, int],
+    r0: int,
+    r1: int,
+    read_rows,
+    choice,
+    *,
+    scale_path,
+    data_path,
+    role: str = "table",
+    device="cuda",
+    chunk_rows: int | None = None,
+) -> tuple[int, int]:
+    """Encode row stripe ``[r0, r1)`` of a 2-D table directly into pre-allocated ``scale_path`` and ``data_path``.
+
+    Uses bounded host RAM (<= ~256 MiB) and is safe for concurrent disjoint-stripe multi-GPU ``pwrite``.
+    Returns ``(n_scale_bytes, n_data_bytes)`` written.
+    """
+    import os
+    import numpy as np
+    import torch
+    from fitq.format.codes import CodeChoice
+    from fitq.format.header import (
+        _check_little_endian,
+        _code_fields,
+        check_and_pack_rows,
+        check_and_pack_split_rows,
+    )
+
+    _check_little_endian()
+    R, d = int(shape[0]), int(shape[1])
+    if not (0 <= r0 <= r1 <= R):
+        raise ValueError(f"{name}: invalid stripe [{r0}, {r1}) for R={R}")
+    if chunk_rows is None:
+        chunk_rows = _default_table_chunk_rows(d, device)
+    data_key, row_b = table_packed_row_bytes(d, choice)
+    is_code = isinstance(choice, CodeChoice)
+    cc = _code_fields(name, choice.describe())[0] if is_code else None
+    use_dev_pack = is_code and (torch.device(device).type == "cuda")
+
+    s_fd = os.open(str(scale_path), os.O_RDWR)
+    d_fd = os.open(str(data_path), os.O_RDWR)
+    try:
+        with torch.no_grad():
+            for c0 in range(r0, r1, chunk_rows):
+                c1 = min(r1, c0 + chunk_rows)
+                n_r = c1 - c0
+                chunk = read_rows(c0, c1)
+                if is_code:
+                    sub, _ = packed_rows(
+                        name, chunk, role=role, device=device, choice=choice,
+                        need_recon=False, return_device_states=use_dev_pack,
+                    )
+                    packed_w = _pack_rows_torch(sub.data, cc, n_r, d) if use_dev_pack else None
+                    if packed_w is None:
+                        st_cpu = sub.data.cpu()
+                        packed_w = (
+                            check_and_pack_split_rows(name, st_cpu, cc, n_r, d)
+                            if cc.pm.is_split
+                            else check_and_pack_rows(name, st_cpu, cc.L, cc.kS, cc.V, n_r, d)
+                        )
+                    data_u8 = np.ascontiguousarray(packed_w, dtype=np.uint32).view(np.uint8).reshape(-1)
+                else:
+                    sub, _ = int8_rows(name, chunk.to(device), role=role)
+                    data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
+                scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
+                _write_at_offset(s_fd, memoryview(scale_u8), c0 * 2)
+                _write_at_offset(d_fd, memoryview(data_u8), c0 * row_b)
+                del chunk, sub, scale_u8, data_u8
+    finally:
+        os.close(s_fd)
+        os.close(d_fd)
+    return (r1 - r0) * 2, (r1 - r0) * row_b
+
+
+def finalize_disk_table_record(
+    name: str,
+    shape: tuple[int, int],
+    choice,
+    *,
+    scale_path,
+    data_path,
+    role: str = "table",
+    names=None,
+):
+    """Build and SHA-256 validate a ``PrepackedRecord`` backed by ``DiskPartRef`` files (<= 64 MiB RAM)."""
+    from pathlib import Path
+    from fitq.format.codes import CodeChoice
+    from fitq.format.header import NAMES_01, _check_little_endian, _code_fields
+    from fitq.format.writer import DiskPartRef, PrepackedRecord, _check_prepacked_meta, _parts_sha256
+
+    _check_little_endian()
+    R, d = int(shape[0]), int(shape[1])
+    file_names = NAMES_01 if names is None else names
+    data_key, row_b = table_packed_row_bytes(d, choice)
+    s_p, d_p = Path(scale_path), Path(data_path)
+    want_s, want_d = R * 2, R * row_b
+    if not s_p.is_file() or s_p.stat().st_size != want_s:
+        raise ValueError(f"{name}: scale file {s_p} size mismatch (want {want_s})")
+    if not d_p.is_file() or d_p.stat().st_size != want_d:
+        raise ValueError(f"{name}: data file {d_p} size mismatch (want {want_d})")
+    if isinstance(choice, CodeChoice):
+        kind = packed_row_kind(choice.bits_per_weight)
+        _, ce = _code_fields(name, choice.describe())
+        entry = dict(kind=kind, shape=[R, d], layer=file_names.layer_of(name), role=role, **ce)
+    elif choice == "int8row":
+        entry = dict(kind="int8row", shape=[R, d], layer=file_names.layer_of(name), role=role)
+    else:
+        raise ValueError(f"{name}: unsupported table encoding choice {choice!r}")
+    parts = {
+        "scale": DiskPartRef(str(s_p), want_s),
+        data_key: DiskPartRef(str(d_p), want_d),
+    }
+    sha = _parts_sha256(parts)
+    rec = PrepackedRecord(
+        name=name,
+        entry=entry,
+        parts=parts,
+        sha256=sha,
+        record_name=name,
+        names_meta=file_names.meta(),
+    )
+    _check_prepacked_meta(rec, file_names)
+    return rec
+
+
 def rows_values(rec: TableRowsTensor) -> torch.Tensor:
     """fp32 [R, d] values of a table record (on CPU)."""
     import torch

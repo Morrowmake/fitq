@@ -1163,3 +1163,103 @@ def test_dequant_torch_cached_lut_bit_exact_and_planted_nan():
         dequant_torch("nvfp4", torch.from_numpy(d4), torch.from_numpy(snv), ts=0.25, check_finite=True),
         torch.from_numpy(nvfp4_values(d4, snv, 0.25)),
     )
+
+
+def test_disk_part_ref_striped_tables_writepool_bit_exact_and_cleanup(tmp_path: Path, monkeypatch):
+    """Row-sharded disk-backed encode_tables + DiskPartRef WritePool matches serial bit-exact and cleans up backing files."""
+    from contextlib import nullcontext
+    from types import SimpleNamespace
+    from fitq.convert.assembly import encode_tables
+    from fitq.convert.driver_workers import ChunkStore
+    from fitq.format.header import HxFormatError, Names
+    from fitq.format.writer import DirectWriter, DiskPartRef, WritePool, plan_sidecar_path
+
+    rng = np.random.default_rng(4242)
+    tables = ["layers.1.engram.embed.weight", "layers.14.engram.embed.weight"]
+    R, d = 320, 64
+    rows = {k: rng.normal(size=(R, d)).astype(np.float32) for k in tables}
+    ck = SimpleNamespace(blocks={}, memmap=rows.__getitem__, dtype=lambda _: "F32", shape=lambda k: rows[k].shape)
+    st = SimpleNamespace(
+        record_names=lambda: dict(
+            layers="layers.", experts="ffn.experts", embedding="embed.weight", head="lm_head.weight",
+        )
+    )
+
+    # 1. Serial in-memory reference (stripe threshold very high)
+    serial_dir = tmp_path / "serial"
+    (serial_dir / "layers" / "TABLE.parts").mkdir(parents=True)
+    monkeypatch.setenv("FITQ_TABLE_STRIPE_MIN_BYTES", str(1 << 40))
+    a_ser = SimpleNamespace(expert_workers=False, table_choice="int8row", table="int8")
+    encode_tables(
+        SimpleNamespace(ck=ck), st, tables, a_ser, "cpu", SimpleNamespace(phase=lambda _: nullcontext()),
+        lambda name: ChunkStore(name, work=serial_dir), lambda _: None,
+    )
+
+    # 2. Disk-backed multi-stripe encoding (worker encodes half, lead finishes + finalizes)
+    striped_dir = tmp_path / "striped"
+    (striped_dir / "layers" / "TABLE.parts").mkdir(parents=True)
+    monkeypatch.setenv("FITQ_TABLE_STRIPE_MIN_BYTES", "1024")
+    monkeypatch.setenv("FITQ_TABLE_STRIPE_BYTES", "8192")  # 128 rows/stripe -> 3 stripes per table
+    a_str = SimpleNamespace(expert_workers=True, table_choice="int8row", table="int8")
+    encode_tables(
+        SimpleNamespace(ck=ck), st, tables, a_str, "cpu", SimpleNamespace(phase=lambda _: nullcontext()),
+        lambda name: ChunkStore(name, work=striped_dir), lambda _: None,
+    )
+
+    ser_parts = sorted((serial_dir / "layers" / "TABLE.parts").glob("*.pt"))
+    str_parts = sorted((striped_dir / "layers" / "TABLE.parts").glob("*.pt"))
+    assert [p.name for p in str_parts] == [p.name for p in ser_parts]
+
+    for sp, dp in zip(ser_parts, str_parts):
+        r_ser = torch.load(sp, weights_only=False)
+        r_str = torch.load(dp, weights_only=False)
+        assert r_str.sha256 == r_ser.sha256
+        assert r_str.entry == r_ser.entry
+        assert isinstance(r_str.parts["scale"], DiskPartRef)
+        assert isinstance(r_str.parts["u8"], DiskPartRef)
+        assert Path(str(dp) + ".diskparts.json").is_file()
+        assert plan_sidecar_path(dp).is_file()
+
+    # 3. Planted fault: corrupting a byte in DiskPartRef backing file must fail WritePool/DirectWriter SHA verify
+    corrupt_rec = torch.load(str_parts[0], weights_only=False)
+    u8_file = Path(corrupt_rec.parts["u8"].path)
+    orig_b = u8_file.read_bytes()
+    bad_b = bytearray(orig_b)
+    bad_b[7] ^= 0xFF
+    u8_file.write_bytes(bytes(bad_b))
+    out_bad = tmp_path / "out_bad"
+    out_bad.mkdir()
+    names = Names.of(st.record_names())
+    base_meta = {"format_version": 2, "snapshot": "2.0", "partial": None, "names": names.meta(), "source_files": {}}
+    w_bad = DirectWriter(out_bad, names=names, verify_prepacked=True)
+    w_bad.plan(corrupt_rec)
+    w_bad.begin(dict(base_meta))
+    with pytest.raises(HxFormatError, match="sha256"):
+        w_bad.put(corrupt_rec)
+    w_bad.abort()
+    u8_file.write_bytes(orig_b)
+
+    # 4. WritePool (procs=2) writes identical safetensors from DiskPartRef AND deletes backing .bin files on delete_sources
+    out_ser = tmp_path / "out_ser"
+    out_str = tmp_path / "out_str"
+    out_ser.mkdir()
+    out_str.mkdir()
+    for out_p, srcs, del_src in ((out_ser, ser_parts, False), (out_str, str_parts, True)):
+        w = DirectWriter(out_p, names=names, verify_prepacked=True)
+        with WritePool(w, srcs, procs=2, threads=1) as pool:
+            pool.plan(lambda _n: iter(()))
+            w.begin(dict(base_meta))
+            pool.put(lambda _n: iter(()), delete_sources=del_src)
+        w.finish()
+
+    ser_st = sorted(out_ser.glob("*.safetensors"))
+    str_st = sorted(out_str.glob("*.safetensors"))
+    assert [p.name for p in str_st] == [p.name for p in ser_st]
+    for a_f, b_f in zip(ser_st, str_st):
+        assert a_f.read_bytes() == b_f.read_bytes(), f"safetensors mismatch on {a_f.name}"
+    # Verify delete_sources=True cleaned up .pt, .plan.json, .diskparts.json, AND .scale.bin/.u8.bin!
+    remaining = [
+        p.name for p in (striped_dir / "layers" / "TABLE.parts").iterdir()
+        if not p.name.startswith(".") and not p.name.endswith(".enc.json")
+    ]
+    assert remaining == [], f"leftover disk-backed table artifacts after delete_sources: {remaining}"

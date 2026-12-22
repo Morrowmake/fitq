@@ -662,18 +662,90 @@ def table_key(k: str, unique_leaf: bool) -> str:
     return k.split(".")[-2] if unique_leaf else k.replace(".", "_")
 
 
-def _table_jobs(tables, directory, *, shared, worker_state=None):
-    """Claim entire shards. Only the lead waits for other encoders before assembly."""
+_DEFAULT_TABLE_STRIPE_MIN_BYTES = 512 << 20  # >= 512 MiB packed table -> disk-backed row-sharded stripes
+_DEFAULT_TABLE_STRIPE_BYTES = 2 << 30        # ~2 GiB packed rows per stripe (good balance across 1..16 GPUs)
+
+
+def _table_stripe_thresholds() -> tuple[int, int]:
+    """Return ``(min_bytes_to_stripe, target_stripe_bytes)`` with optional env overrides for testing/tuning."""
+    raw_min = os.environ.get("FITQ_TABLE_STRIPE_MIN_BYTES")
+    raw_sz = os.environ.get("FITQ_TABLE_STRIPE_BYTES")
+    min_b = int(raw_min) if (raw_min and raw_min.strip().isdigit()) else _DEFAULT_TABLE_STRIPE_MIN_BYTES
+    stripe_b = int(raw_sz) if (raw_sz and raw_sz.strip().isdigit()) else _DEFAULT_TABLE_STRIPE_BYTES
+    return max(1, min_b), max(1, stripe_b)
+
+
+def is_striped_table(arch, k: str, choice) -> bool:
+    """True when table ``k`` should use disk-backed multi-GPU row-striped encoding."""
+    if choice not in ("int8row",) and not isinstance(choice, CodeChoice):
+        return False
+    sh = arch.ck.shape(k)
+    if len(sh) != 2:
+        return False
+    from fitq.format.tables import table_packed_row_bytes
+
+    _, row_b = table_packed_row_bytes(int(sh[1]), choice)
+    min_b, _ = _table_stripe_thresholds()
+    return int(sh[0]) * int(row_b) >= min_b
+
+
+def _table_stripe_ranges(R: int, row_b: int) -> list[tuple[int, int]]:
+    _, stripe_b = _table_stripe_thresholds()
+    rows_per_stripe = max(128, (max(1, stripe_b // max(1, row_b)) // 128) * 128)
+    return [(r0, min(R, r0 + rows_per_stripe)) for r0 in range(0, R, rows_per_stripe)]
+
+
+def _make_table_row_reader(arch, k: str, dev: str):
+    import numpy as np
+
+    if k in arch.ck.blocks:
+        blk_src = arch.ck.blocks[k]
+        if (
+            torch.device(dev).type == "cuda"
+            and getattr(blk_src, "kind", None) in ("mxfp8", "nvfp4", "mxfp4")
+        ):
+            from fitq.format.blockfp import dequant_torch
+
+            def _read_rows(r0: int, r1: int, _src=blk_src, _dev=dev):
+                d_np, s_np, ts = _src.raw_bytes(None, slice(r0, r1))
+                d_t = torch.from_numpy(d_np).to(_dev)
+                s_t = torch.from_numpy(s_np).to(_dev)
+                return dequant_torch(_src.kind, d_t, s_t, ts=ts, elem=_src.elem, check_finite=True)
+
+            return _read_rows
+
+        def _read_rows_blk(r0: int, r1: int, _src=blk_src):
+            return torch.from_numpy(_src.values(None, slice(r0, r1)))
+
+        return _read_rows_blk
+
+    mm = arch.ck.memmap(k)
+    dt = arch.ck.dtype(k)
+
+    def _read_rows_mm(r0: int, r1: int, _mm=mm, _dt=dt):
+        t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
+        return t.view(torch.bfloat16) if _dt == "BF16" else t
+
+    return _read_rows_mm
+
+
+def _table_jobs(tables, directory, *, shared, worker_state=None, lock_name: str = ".table-locks"):
+    """Claim shards or row stripes. Only the lead waits for other encoders before assembly."""
     if not shared:
         yield from tables
         return
-    import fcntl
+    try:
+        import fcntl
+    except ImportError:
+        if worker_state is None:
+            yield from tables
+        return
     from fitq.convert.runtime.workers import RunPhase
 
     # All workers use the same sorted manifest order. Byte-range locks release on
     # process death. Hold each through both the part save and its plan sidecar.
     todo = list(enumerate(tables))
-    with (directory / ".table-locks").open("a+b") as lock:
+    with (directory / lock_name).open("a+b") as lock:
         for blocking in (False, True):
             busy = []
             for i, name in todo:
@@ -698,6 +770,32 @@ def _table_jobs(tables, directory, *, shared, worker_state=None):
             todo = busy
 
 
+def _ensure_preallocated_table_files(directory: Path, key: str, data_key: str, want_s: int, want_d: int) -> tuple[Path, Path]:
+    """Idempotently pre-allocate sparse scale/data backing files for concurrent disjoint-stripe pwrite."""
+    s_path = directory / f"{key}.scale.bin"
+    d_path = directory / f"{key}.{data_key}.bin"
+    lock_p = directory / f".{key}.alloc.lock"
+    try:
+        import fcntl
+    except ImportError:
+        fcntl = None
+    with lock_p.open("a+b") as lf:
+        if fcntl is not None:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+        try:
+            for p, want in ((s_path, want_s), (d_path, want_d)):
+                fd = os.open(str(p), os.O_CREAT | os.O_RDWR, 0o644)
+                try:
+                    if os.fstat(fd).st_size != want:
+                        os.ftruncate(fd, want)
+                finally:
+                    os.close(fd)
+        finally:
+            if fcntl is not None:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    return s_path, d_path
+
+
 def encode_tables(
     arch,
     st,
@@ -713,21 +811,95 @@ def encode_tables(
     """Encode host-side n-gram lookup tables (e.g. PLE / Engram) into TABLE.parts/. Returns unique_leaf."""
     unique_leaf = len({k.split(".")[-2] for k in tables}) == len(tables)
     if a.table != "exact" and tables:
-        import numpy as np
-        from fitq.format.tables import encode_table_streamed, int8_rows, packed_rows
+        from fitq.format.tables import (
+            encode_table_streamed,
+            encode_table_stripe_to_files,
+            finalize_disk_table_record,
+            int8_rows,
+            packed_rows,
+            table_packed_row_bytes,
+        )
         from fitq.format.writer import PrepackedRecord, pack_record, plan_sidecar_path, write_plan_sidecar
         file_names = Names.of(st.record_names())
         tstore = chunk_store_cls("TABLE")
-        shared = (len(tables) > 1 and isinstance(a.table_choice, CodeChoice)
-                  and (worker_state is not None or getattr(a, "expert_workers", False)))
+        multi_gpu = bool(worker_state is not None or getattr(a, "expert_workers", False))
+        c = a.table_choice
+        large_tables = [k for k in tables if is_striped_table(arch, k, c)]
+        small_tables = [k for k in tables if k not in set(large_tables)]
+        shared_small = (len(small_tables) > 1 and isinstance(c, CodeChoice) and multi_gpu)
         encoded = 0
+        stripes_done_here = 0
         with clock.phase("rounding"):
-            for k in _table_jobs(tables, tstore.dir, shared=shared, worker_state=worker_state):
+            # 1. Giant 2-D tables (>= 512 MiB packed): disk-backed row-sharded stripes across ALL GPUs (< 0.5 GiB RAM)
+            if large_tables:
+                stripe_items: list[tuple[str, str, int, int, int, int, int, str, Path, Path, Path]] = []
+                large_meta: list[tuple[str, str, int, int, str, Path, Path, Path]] = []
+                for k in large_tables:
+                    key = table_key(k, unique_leaf)
+                    pt_path = tstore.dir / f"{key}.pt"
+                    if pt_path.exists():
+                        if multi_gpu and not plan_sidecar_path(pt_path).exists():
+                            saved = torch.load(pt_path, map_location="cpu", weights_only=False)
+                            if not isinstance(saved, PrepackedRecord) or saved.name != k:
+                                raise ValueError(f"unexpected table part for {k}")
+                            write_plan_sidecar(pt_path, [saved], file_names)
+                            del saved
+                        continue
+                    sh = arch.ck.shape(k)
+                    R, d = int(sh[0]), int(sh[1])
+                    data_key, row_b = table_packed_row_bytes(d, c)
+                    s_path, d_path = _ensure_preallocated_table_files(tstore.dir, key, data_key, R * 2, R * row_b)
+                    s_dir = tstore.dir / f"{key}.stripes"
+                    s_dir.mkdir(parents=True, exist_ok=True)
+                    large_meta.append((k, key, R, d, data_key, s_path, d_path, s_dir))
+                    for s_idx, (r0, r1) in enumerate(_table_stripe_ranges(R, row_b)):
+                        stripe_items.append((k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir))
+                can_share_stripes = multi_gpu and hasattr(os, "pwrite") and len(stripe_items) > 1
+                readers: dict[str, object] = {}
+                for k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir in _table_jobs(
+                    stripe_items, tstore.dir, shared=can_share_stripes, worker_state=worker_state,
+                    lock_name=".table-stripe-locks",
+                ):
+                    pt_path = tstore.dir / f"{key}.pt"
+                    done_p = s_dir / f"s{s_idx:04d}.done"
+                    if pt_path.exists() or done_p.exists():
+                        continue
+                    tstore.before()
+                    if k not in readers:
+                        readers[k] = _make_table_row_reader(arch, k, dev)
+                    encode_table_stripe_to_files(
+                        k, (R, d), r0, r1, readers[k], c,
+                        scale_path=s_path, data_path=d_path, role="table", device=dev,
+                    )
+                    tmp_done = s_dir / f"s{s_idx:04d}.{os.getpid()}.tmp"
+                    tmp_done.write_text(json.dumps({"r0": r0, "r1": r1}), encoding="utf-8")
+                    os.replace(tmp_done, done_p)
+                    stripes_done_here += 1
+                if worker_state is None:
+                    for k, key, R, d, data_key, s_path, d_path, s_dir in large_meta:
+                        pt_path = tstore.dir / f"{key}.pt"
+                        if pt_path.exists():
+                            continue
+                        trec = finalize_disk_table_record(
+                            k, (R, d), c, scale_path=s_path, data_path=d_path, role="table", names=file_names,
+                        )
+                        tstore.save(key, trec)
+                        dp_tmp = tstore.dir / f"{key}.pt.diskparts.{os.getpid()}.tmp"
+                        dp_tmp.write_text(json.dumps([s_path.name, d_path.name]), encoding="utf-8")
+                        os.replace(dp_tmp, Path(str(pt_path) + ".diskparts.json"))
+                        if isinstance(trec, PrepackedRecord) and pt_path.is_file():
+                            write_plan_sidecar(pt_path, [trec], file_names)
+                        shutil.rmtree(s_dir, ignore_errors=True)
+                        del trec
+                        encoded += 1
+
+            # 2. Regular/small tables (< 512 MiB packed): original per-table path
+            for k in _table_jobs(small_tables, tstore.dir, shared=shared_small, worker_state=worker_state):
                 key = table_key(k, unique_leaf)
                 pt_path = tstore.dir / f"{key}.pt"
                 if pt_path.exists():
                     # A process can stop after committing a part but before its sidecar.
-                    if shared and not plan_sidecar_path(pt_path).exists():
+                    if shared_small and not plan_sidecar_path(pt_path).exists():
                         saved = torch.load(pt_path, map_location="cpu", weights_only=False)
                         if not isinstance(saved, PrepackedRecord) or saved.name != k:
                             raise ValueError(f"unexpected table part for {k}")
@@ -735,36 +907,11 @@ def encode_tables(
                         del saved
                     continue
                 tstore.before()
-                c = a.table_choice
                 sh = arch.ck.shape(k)
                 if len(sh) == 2:
-                    if k in arch.ck.blocks:
-                        blk_src = arch.ck.blocks[k]
-                        if (
-                            torch.device(dev).type == "cuda"
-                            and getattr(blk_src, "kind", None) in ("mxfp8", "nvfp4", "mxfp4")
-                        ):
-                            from fitq.format.blockfp import dequant_torch
-
-                            def _read_rows(r0: int, r1: int, _src=blk_src, _dev=dev):
-                                d_np, s_np, ts = _src.raw_bytes(None, slice(r0, r1))
-                                d_t = torch.from_numpy(d_np).to(_dev)
-                                s_t = torch.from_numpy(s_np).to(_dev)
-                                return dequant_torch(
-                                    _src.kind, d_t, s_t, ts=ts, elem=_src.elem, check_finite=True,
-                                )
-                        else:
-                            def _read_rows(r0: int, r1: int, _src=blk_src):
-                                return torch.from_numpy(_src.values(None, slice(r0, r1)))
-                    else:
-                        mm = arch.ck.memmap(k)
-                        dt = arch.ck.dtype(k)
-                        def _read_rows(r0: int, r1: int, _mm=mm, _dt=dt):
-                            t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
-                            return t.view(torch.bfloat16) if _dt == "BF16" else t
                     trec = encode_table_streamed(
-                        k, (int(sh[0]), int(sh[1])), _read_rows, c, role="table", device=dev,
-                        prepack=True, names=file_names,
+                        k, (int(sh[0]), int(sh[1])), _make_table_row_reader(arch, k, dev), c,
+                        role="table", device=dev, prepack=True, names=file_names,
                     )
                 else:
                     E = arch.ck.get(k).to(dev)
@@ -781,7 +928,8 @@ def encode_tables(
                     write_plan_sidecar(pt_path, [trec], file_names)
                 del trec
                 encoded += 1
-        log(f"n-gram table: {len(tables)} shards as {a.table}, {encoded} encoded here")
+        stripe_note = f", {stripes_done_here} row stripes encoded here" if stripes_done_here else ""
+        log(f"n-gram table: {len(tables)} shards as {a.table}, {encoded} encoded here{stripe_note}")
     return unique_leaf
 
 
