@@ -401,7 +401,8 @@ def assemble_saved_moe_parts_dshards(
     all_keys = d_tags + e_keys
 
     def _load_one(k: str) -> tuple[str, dict]:
-        return k, torch.load(parts_dir / f"{k}.pt", map_location="cpu", weights_only=False)
+        from fitq.format.writer import load_layer_part
+        return k, load_layer_part(parts_dir / f"{k}.pt", getattr(ctx, "expert_names", None))
 
     n_io = min(max(1, int(load_workers)), max(1, len(all_keys)))
     if n_io > 1:

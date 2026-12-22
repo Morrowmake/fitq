@@ -476,9 +476,9 @@ class HoutSource:
         d = torch.load(p, map_location="cpu")
         unpacked = None
         if unpack_dense and not self.legacy and isinstance(d, dict):
-            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout, unpack_expert_blocks
             dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
-            unpacked = {"dense": dense, "experts": d.get("experts")}
+            unpacked = {"dense": dense, "experts": unpack_expert_blocks(d.get("experts"))}
         return sha, fsize, d, unpacked
 
     def prefetch(self, l: int, *, unpack_dense: bool = False) -> bool:
@@ -590,7 +590,7 @@ class HoutSource:
             return {}
         return {k: d[k] for k in want if k in d}
 
-    def layer(self, l: int) -> dict:
+    def layer(self, l: int, *, packed_dense=False) -> dict:
         li = int(l)
         if self._cached_unpacked is not None and self._cached_unpacked[0] == li:
             out = self._cached_unpacked[1]
@@ -604,9 +604,11 @@ class HoutSource:
                 return out
         d = self._load_raw_layer(li)
         if not self.legacy:
-            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+            from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout, unpack_expert_blocks
+            if packed_dense:
+                return dict(d, experts=unpack_expert_blocks(d.get("experts")))
             dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
-            return {"dense": dense, "experts": d.get("experts")}
+            return {"dense": dense, "experts": unpack_expert_blocks(d.get("experts"))}
         if "Rg" in d or "Rd" in d:          # MoE rounding hout_moe layout (experts only)
             return {"dense": {}, "experts": d}
         return {"dense": d, "experts": None}   # hout.py layout {linear name: H_out}
@@ -616,7 +618,7 @@ class HoutSource:
         self._cached_layer = None
         self._cached_unpacked = None
 
-    def mtp(self) -> dict:
+    def mtp(self, *, packed_dense=False) -> dict:
         """Output statistics of the MTP block (<root>/mtp.pt, same layout as a layer file)."""
         if self.legacy:
             raise InputError("legacy output-statistics directories have no MTP statistics")
@@ -628,9 +630,11 @@ class HoutSource:
             raise InputError(f"{p}: sha256 differs from the manifest")
         self.read[p.name] = sha
         d = torch.load(p, map_location="cpu")
-        from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout
+        from fitq.convert.hout import HOUT_DENSE_TRIU_KEY, unpack_dense_hout, unpack_expert_blocks
+        if packed_dense:
+            return dict(d, experts=unpack_expert_blocks(d.get("experts")))
         dense = unpack_dense_hout(d.get("dense", {}), d.get(HOUT_DENSE_TRIU_KEY))
-        return {"dense": dense, "experts": d.get("experts")}
+        return {"dense": dense, "experts": unpack_expert_blocks(d.get("experts"))}
 
     def describe(self) -> dict:
         """What the file records about the statistics: the manifest's data identity (no location, no job times)."""

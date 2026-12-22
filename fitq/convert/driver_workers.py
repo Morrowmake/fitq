@@ -82,6 +82,7 @@ def _est_part_obj_bytes(obj) -> int:
         return 0
     total = 0
     for rec in obj.get("records") or ():
+        total += sum(int(t.nbytes) for t in getattr(rec, "parts", {}).values())
         for attr in ("states", "u8", "u6", "s_row", "neg", "out_neg", "tensor", "data", "scale"):
             t = getattr(rec, attr, None)
             if isinstance(t, torch.Tensor):
@@ -95,8 +96,9 @@ class ChunkStore:
     def __init__(
         self, name: str, *, work: Path, budget_min: float | None = None,
         t0: float = 0.0, log: Callable[[str], None] = print, on_active: Callable[[], None] | None = None,
-        part_saver: AsyncPartSaver | None = None,
+        part_saver: AsyncPartSaver | None = None, expert_names=None,
     ):
+        self.expert_names = expert_names
         self.dir = work / "layers" / f"{name}.parts"
         self.dir.mkdir(exist_ok=True)
         self.budget_min, self.t0, self.log, self._on_active = budget_min, t0, log, on_active
@@ -122,7 +124,8 @@ class ChunkStore:
         if self._part_saver is not None:
             self._part_saver.flush_key(self.dir, key)
         p = self.dir / f"{key}.pt"
-        return torch.load(p, weights_only=False) if p.exists() else None
+        from fitq.format.writer import load_layer_part
+        return load_layer_part(p, self.expert_names) if p.exists() else None
 
     def before(self) -> None:
         if self.budget_min and self.secs and (time.time() - self.t0 + max(self.secs)) / 60 > self.budget_min:
@@ -783,6 +786,10 @@ class CaptureShardCoordinator:
 
     @torch.no_grad()
     def capture_slice(self, l: int, layer, ex, plan: dict, j: int, who: str) -> None:
+        from fitq.convert.runtime import carry
+        expected = carry.VERSION if hasattr(self.streams["base"], "carry") else None
+        if plan.get("carry_storage") != expected:
+            raise InputError("capture plan and stream history layout differ")
         app_s = plan.get("app")
         ai_s = int(app_s) if app_s is not None else l
         app_kw_s = {"app": int(app_s)} if app_s is not None else {}
@@ -830,10 +837,10 @@ class CaptureShardCoordinator:
                     bs_s = int(plan["long_bs"]) if name == "long" else bs
                     up_this = with_up and name == "base"
                     clog_part = "base" if name in ("base", "long") else "pool"
-                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1)) if ai_s > 0 else None
+                    src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s) if ai_s > 0 else None
                     csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
-                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1)) as out,
+                    with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1) as out,
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
@@ -968,10 +975,17 @@ class CaptureShardCoordinator:
                                   l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
                                   self.sig, up=want_up, app=app, epoch=attempt,
                                   n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l)
+        if app is not None and hasattr(self.streams["base"], "carry"):
+            from fitq.convert.runtime import carry
+            plan["carry_storage"] = carry.VERSION
         kept = capshard.open_plan(d, plan)
         if self.a.record_to and l in self.todo:
             self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
         done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]
+        if done0 and "carry_storage" in plan:
+            for name, stream in self.streams.items():
+                for j in done0:
+                    carry.verify_partial(stream, app+1, 1-par, plan[name][j])
         if done0:
             self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
         corrupt_err = None
@@ -1439,22 +1453,24 @@ class WorkerCoordinator:
                     try:
                         if l >= 0:
                             blk = blk if blk is not None else self.get_layer(l)
-                            hl = hl or (self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None})
+                            if hl is None:
+                                hl = self.hsrc.layer(l, packed_dense=True) if self.hsrc is not None else {"experts": None}
                             exb, hx = self.arch.experts(blk), hl["experts"]
                             shared_dn_hout = shared_down_hout_from_dense(
-                                hl.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, l
+                                hl.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, l, triu=hl.get("dense_triu")
                             )
                             hl["dense"] = None
                             args = (l, self.arch.layer_prefix(l), f"L{l}", "", dataclasses.replace(self.ctx, signs_done=set()))
                         else:
                             self.clear_layer()
                             blk = self.arch.build_mtp()
-                            hm_w = self.hsrc.mtp() if self.hsrc is not None else {"dense": None, "experts": None}
+                            hm_w = self.hsrc.mtp(packed_dense=True) if self.hsrc is not None else {"dense": None, "experts": None}
                             hx = hm_w["experts"]
                             exb = self.arch.experts(self.arch.mtp_layer(blk))
                             ml, kp = self.arch.mtp_records
                             shared_dn_hout = shared_down_hout_from_dense(
-                                hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, ml, kp=kp
+                                hm_w.get("dense"), int(exb.gate_up_proj.shape[2]), self.st, ml, kp=kp,
+                                triu=hm_w.get("dense_triu"),
                             )
                             del hm_w
                             args = (ml, self.st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a))

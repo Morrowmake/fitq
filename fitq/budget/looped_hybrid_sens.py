@@ -489,6 +489,11 @@ def _compute_direct_vs_base_kl(
 
 
 @torch.no_grad()
+def _compact_history(arch, carry):
+    # A CPU slice may otherwise retain the entire wide microbatch.
+    return arch.history_out(carry).detach().to("cpu", copy=True, memory_format=torch.contiguous_format)
+
+
 def run_looped_qbg_direct(
     model_dir: Path | str,
     text_dir: Path | str,
@@ -606,9 +611,9 @@ def run_looped_qbg_direct(
                         f"A={len(sched)} apps, {len(jobs)} streams (stream_batch={stream_batch})",
                         flush=True,
                     )
-                active_h: dict[str, torch.Tensor] = {}
+                active_h: dict[str, torch.Tensor | None] = {}
                 hist_bg: dict[int, torch.Tensor] = (
-                    {0: arch.history_out(h_bg).detach().cpu()} if has_history else {}
+                    {0: _compact_history(arch, h_bg)} if has_history else {}
                 )
                 active_hist: dict[str, dict[int, torch.Tensor]] = {}
 
@@ -675,7 +680,7 @@ def run_looped_qbg_direct(
                                             if has_history:
                                                 assert bg_packed is not None
                                                 h_bg = run_app(arch, layer_mod, l_i, bg_packed, c_ids, app_idx, is_looped)
-                                                hist_bg[app_idx + 1] = arch.history_out(h_bg).detach().cpu()
+                                                hist_bg[app_idx + 1] = _compact_history(arch, h_bg)
                                             else:
                                                 assert h_bg is not None
                                                 hin = h_bg
@@ -687,7 +692,7 @@ def run_looped_qbg_direct(
                                             y_out = run_app(arch, layer_mod, l_i, h_fork_src, c_ids, app_idx, is_looped)
                                             active_h[sname] = y_out
                                             if has_history:
-                                                active_hist[sname] = {app_idx + 1: arch.history_out(y_out).detach().cpu()}
+                                                active_hist[sname] = {app_idx + 1: _compact_history(arch, y_out)}
                                         else:
                                             if has_history:
                                                 s_hist = active_hist[sname]
@@ -698,7 +703,7 @@ def run_looped_qbg_direct(
                                                 y_out = run_app(arch, layer_mod, l_i, s_packed, c_ids, app_idx, is_looped)
                                                 del s_packed
                                                 active_h[sname] = y_out
-                                                s_hist[app_idx + 1] = arch.history_out(y_out).detach().cpu()
+                                                s_hist[app_idx + 1] = _compact_history(arch, y_out)
                                             else:
                                                 hin = active_h.pop(sname)
                                                 active_h[sname] = run_app(arch, layer_mod, l_i, hin, c_ids, app_idx, is_looped)
@@ -739,16 +744,24 @@ def run_looped_qbg_direct(
                                             if sname == "__bg__":
                                                 h_bg = y_out
                                                 if has_history:
-                                                    hist_bg[app_idx + 1] = arch.history_out(h_bg).detach().cpu()
+                                                    hist_bg[app_idx + 1] = _compact_history(arch, h_bg)
                                             elif is_fork:
                                                 active_h[sname] = y_out
                                                 if has_history:
-                                                    active_hist[sname] = {app_idx + 1: arch.history_out(y_out).detach().cpu()}
+                                                    active_hist[sname] = {app_idx + 1: _compact_history(arch, y_out)}
                                             else:
                                                 active_h[sname] = y_out
                                                 if has_history:
-                                                    active_hist[sname][app_idx + 1] = arch.history_out(y_out).detach().cpu()
-                                        del y_parts, y_cat
+                                                    active_hist[sname][app_idx + 1] = _compact_history(arch, y_out)
+                                        del y_part, y_parts, y_cat
+                                    if has_history and app_idx + 1 < len(sched):
+                                        # Only insertion order and membership survive until finalization.
+                                        y_out = None
+                                        for name, _ in batch_items:
+                                            if name == "__bg__":
+                                                h_bg = None
+                                            else:
+                                                active_h[name] = None
 
                             if has_history:
                                 expired = [j for j in list(hist_bg.keys()) if sched_info.last_use.get(j, -1) <= app_idx]

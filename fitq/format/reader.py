@@ -390,36 +390,23 @@ class HxFile:
             vrec = Path(vdir) / f"{vkey}.json"
         if vrec is None or not vrec.exists():
             names = sorted(tensors)
-            mvs = [memoryview(m) for m in self._shard_mms]
-            try:
-                def shard_sha(si_idx: int) -> str:
-                    mv_s = mvs[si_idx]
-                    h = hashlib.sha256()
-                    n_s = len(mv_s)
-                    for c in range(0, n_s, 1 << 26):
-                        with mv_s[c:min(c + (1 << 26), n_s)] as piece:
-                            h.update(piece)
-                    return h.hexdigest()
+            from concurrent.futures import ThreadPoolExecutor
+            from fitq.format.hash_scan import hash_ranges
 
-                def tensor_sha(name: str) -> str:
-                    e = tensors[name]
-                    mv_s = mvs[int(e["shard"])]
-                    locs = self._v2_part_offsets[name]
-                    h = hashlib.sha256()
-                    for p in sorted(locs):
-                        off, nb = locs[p]
-                        for c in range(off, off + nb, 1 << 26):
-                            with mv_s[c:min(c + (1 << 26), off + nb)] as piece:
-                                h.update(piece)
-                    return h.hexdigest()
+            groups = [{} for _ in self.shards]
+            for name in names:
+                locs = self._v2_part_offsets[name]
+                groups[int(tensors[name]["shard"])][name] = [locs[p] for p in sorted(locs)]
+            workers = hash_threads()
+            outer = min(workers, max(1, len(groups)))
 
-                from concurrent.futures import ThreadPoolExecutor
-                with ThreadPoolExecutor(max_workers=hash_threads()) as pool:
-                    got_shards = list(pool.map(shard_sha, range(len(self.shards))))
-                    got_tensors = list(pool.map(tensor_sha, names))
-            finally:
-                for mv_s in mvs:
-                    mv_s.release()
+            def scan(i):
+                return hash_ranges(self._shard_mms[i], groups[i], workers=max(1, workers // outer))
+
+            with ThreadPoolExecutor(max_workers=outer) as pool:
+                scans = list(pool.map(scan, range(len(groups))))
+            got_shards = [digest for digest, _ in scans]
+            got_tensors = [scans[int(tensors[name]["shard"])][1][name] for name in names]
             for sm, gs in zip(self.shards, got_shards):
                 if gs != sm["sha256"]:
                     raise HxFormatError(
@@ -718,6 +705,26 @@ class HxFile:
             return dequant_u8(u, s_row)
         raise KeyError(f"{name!r} is a {e['kind']} tensor, not packed / plain8")
 
+    def _rotated_rows(self, name, e, scales, a, b):
+        """Decode complete tile rows into owned CPU storage."""
+        n, k = e["shape"]
+        mm, base = self._part_buf(name)
+        if e["kind"] == "plain8":
+            off, _ = self._part_loc(name, "u8")
+            u = np.frombuffer(mm, np.uint8, (b-a)*k, base+off+a*k).copy()
+            return dequant_u8(torch.from_numpy(u).view(b-a, k), scales[a:b])
+        cc, length, bits, width, centre = self.code_params(e)
+        words = words_per_stream(width, bits)
+        off, nb = self._part_loc(name, "streams")
+        tiles = np.frombuffer(mm, "<u4", nb//4, base+off).reshape(k//16, n//16, words)
+        raw = tiles[:, a//16:b//16].transpose(1, 0, 2).copy().reshape(-1)
+        del tiles
+        if cc.pm.is_split:
+            states = split_streams_to_states(raw, cc, b-a, k, name)
+        else:
+            states = streams_to_states(raw, length, bits, width, b-a, k)
+        return dequant_packed(untile(cc.qbytes_cpu(states)), centre, e["unit"], scales[a:b])
+
     def weight(self, name: str) -> torch.Tensor:
         """W fp32 in the ORIGINAL basis on self.device."""
         e = self.entry(name)
@@ -733,13 +740,13 @@ class HxFile:
         if N * K <= ROW_CHUNK_ABOVE:
             Wr = self.rotated(name, device=self.device)
             return unrotate_weight(Wr, U, rht_from_signs(N, e["rot_out"], neg, self.device))
-        Wr = self.rotated(name)
+        scales = self._s_row(name)
         out = torch.empty(N, K, dtype=torch.float32, device=self.device)
         step = max(ROW_CHUNK, e["rot_out"])
         for a in range(0, N, step):
             b = min(N, a + step)
             V = rht_from_signs(b - a, e["rot_out"], neg[a:b] if neg is not None else None, self.device)
-            out[a:b] = unrotate_weight(Wr[a:b].to(self.device), U, V)
+            out[a:b] = unrotate_weight(self._rotated_rows(name, e, scales, a, b).to(self.device), U, V)
         return out
 
     def exact_tensor(self, name: str) -> torch.Tensor:

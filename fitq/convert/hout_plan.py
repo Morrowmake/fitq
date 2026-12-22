@@ -366,6 +366,68 @@ def _check_blocks(parts: list, mans: list, ids: torch.Tensor, text: dict, seed: 
         raise HoutError(f"text dict {text!r} does not describe the {N} rows passed in")
 
 
+_BLOCKS = ("Rg", "Ru", "Rd", "Ad")
+_BLOCK_LAYOUT = "block_triu_v1"
+
+
+def pack_expert_blocks(stats):
+    """Compact only bit-symmetric routed statistics, leaving asymmetric blocks intact."""
+    out = dict(stats)
+    shapes = {}
+    for key in _BLOCKS:
+        x = stats[key]
+        if x.dtype == torch.float32 and x.shape[-2:] == (BLK, BLK):
+            bits = x.view(torch.int32)
+            if torch.equal(bits, bits.transpose(-1, -2)):
+                shapes[key] = list(x.shape)
+                r, c = torch.triu_indices(BLK, BLK, device=x.device)
+                x = x[..., r, c]
+        out[key] = x.cpu()
+    if shapes:
+        out[_BLOCK_LAYOUT] = shapes
+    return out
+
+
+def _block_shapes(stats):
+    shapes = stats.get(_BLOCK_LAYOUT, {})
+    if not isinstance(shapes, dict) or set(shapes).difference(_BLOCKS):
+        raise HoutError("invalid expert block layout")
+    for key, shape in shapes.items():
+        x = stats.get(key)
+        if (not isinstance(shape, list) or len(shape) != (3 if key == "Ad" else 4)
+                or any(type(n) is not int or n < 1 for n in shape) or shape[-2:] != [BLK, BLK]
+                or not torch.is_tensor(x) or x.dtype != torch.float32
+                or list(x.shape) != shape[:-2] + [BLK * (BLK+1)//2]):
+            raise HoutError(f"invalid packed expert statistic {key}")
+    return shapes
+
+
+def unpack_expert_blocks(stats):
+    if stats is None or _BLOCK_LAYOUT not in stats:
+        return stats
+    out = dict(stats)
+    del out[_BLOCK_LAYOUT]
+    for key, shape in _block_shapes(stats).items():
+        x = stats[key]
+        r, c = torch.triu_indices(BLK, BLK, device=x.device)
+        full = x.new_empty(shape)
+        full[..., r, c] = x
+        full[..., c, r] = x
+        out[key] = full
+    return out
+
+
+def matching_experts(acc, rec):
+    a, b = acc["experts"], rec["experts"]
+    if _block_shapes(a) != _block_shapes(b):
+        a = acc["experts"] = unpack_expert_blocks(a)
+        b = unpack_expert_blocks(b)
+    for key in _BLOCKS:
+        if a[key].shape != b[key].shape:
+            raise HoutError(f"mismatched expert statistic {key}")
+    return a, b
+
+
 def _load_verified_torch(fp: Path, expected_sha: str) -> dict:
     """Read a statistics shard ONCE into memory, verify its SHA-256, and deserialize via ``io.BytesIO``."""
     raw = fp.read_bytes()
@@ -384,7 +446,7 @@ def _sum_file(n: str, parts: list, shas: list) -> dict:
         for k, v in d["dense"].items():
             acc["dense"][k] = acc["dense"][k] + v
         if "experts" in d:
-            ea, eb = acc["experts"], d["experts"]
+            ea, eb = matching_experts(acc, d)
             for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
                 ea[k] = ea[k] + eb[k]
             ea["ntok"] += eb["ntok"]
@@ -909,3 +971,45 @@ def chunk_plan(
     log(f"hout: row chunks of {rows} of {n_rows} rows ({-(-n_rows // rows)} chunks), {rows * per_row / 2 ** 30:.1f} GiB "
         f"of work files per chunk in {cdir or 'the work dir'}")
     return rows, cdir
+
+
+def sampled_grad_blocks(GRAD_BLOCK, logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None,
+                 valid_mask: torch.Tensor | None = None):
+    """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens, optionally scaled/masked per token)."""
+    with torch.no_grad():
+        T, dev = logits.shape[0], logits.device
+        if valid_mask is not None:
+            vm = valid_mask.reshape(-1).to(device=dev, dtype=torch.bool)
+            if vm.numel() != T:
+                raise HoutError(f"sampled_grad: valid_mask length {vm.numel()} != logits length {T}")
+            active = torch.nonzero(vm, as_tuple=False).squeeze(-1)
+            T = active.numel()
+            out_g = torch.zeros_like(logits)
+            if not T:
+                return out_g, 0.0
+            if scale is not None:
+                scale = scale.to(dev).index_select(0, active)
+        else:
+            active = None
+            out_g = torch.empty_like(logits)
+        gen = torch.Generator(device=dev).manual_seed(gen_seed)
+        ce_parts: list[torch.Tensor] = []
+        for b0 in range(0, T, GRAD_BLOCK):
+            b1 = min(T, b0 + GRAD_BLOCK)
+            rows = logits[b0:b1] if active is None else logits.index_select(0, active[b0:b1])
+            probs = torch.softmax(rows.float(), dim=-1)
+            del rows
+            y = torch.multinomial(probs, 1, generator=gen)[:, 0]
+            ar = torch.arange(probs.shape[0], device=dev)
+            ce_parts.append(torch.log(probs[ar, y].clamp_min(1e-30)).sum())
+            probs[ar, y] -= 1.0
+            blk = probs.to(logits.dtype)
+            if scale is not None:
+                blk = (blk.float() * scale[b0:b1].to(dev)[:, None]).to(blk.dtype)
+            if active is None:
+                out_g[b0:b1] = blk
+            else:
+                out_g.index_copy_(0, active[b0:b1], blk)
+            del probs, blk
+        ce = sum(-float(v) for v in torch.stack(ce_parts).cpu().tolist()) if ce_parts else 0.0
+        return out_g, ce

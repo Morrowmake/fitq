@@ -89,13 +89,16 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
             self.W = D
             self.D = D
             self.dev = dev
+            import weakref
             self.embed_w = emb.clone()
+            self.original = weakref.ref(self.embed_w)
             self.st = types.SimpleNamespace(embedding_name="embed.weight", head_name="lm_head.weight", arch={})
 
         def embed(self, x_ids):
             return F.embedding(x_ids.to(dev), self.embed_w)
 
         def build_layer(self, l):
+            assert self.embed_w is None and self.original() is None
             build_calls.append(l)
             return _Block(*w_orig[l])
 
@@ -154,6 +157,8 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
             return self._wr[tn]
 
     hx = _MockHxA8()
+    hx.tensors["embed.weight"] = {"kind": "exact"}
+    hx._wr["embed.weight"] = emb
     lin_names = {(l, nm): f"layers.{l}.{nm}.weight" for l in range(n_phys) for nm in ("lin1", "lin2")}
     ids = torch.randint(0, V, (4, 16), dtype=torch.int64)
     mask = torch.ones((4, 15), dtype=torch.bool)
@@ -199,7 +204,7 @@ def test_eval_loop_drops_orig_cache_and_sizes_quant_cache_with_a8_buffers(monkey
             }],
             takes_app=True, schedule=schedule, logit_chunk=32,
             activation="a8", dev=dev, dt=torch.bfloat16, dtype="bf16", quiet=True,
-            num_shards=num_shards,
+            num_shards=num_shards, release_untied_embed=True,
         )[0]
 
     # Reference: no cache (budget=0) -> all 4 steps build orig + apply hx

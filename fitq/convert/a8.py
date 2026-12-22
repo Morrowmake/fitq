@@ -161,6 +161,21 @@ def quantize_activation_a8(
     return a, scale
 
 
+def _split_activation(a, scale):
+    scaled = rescale_a8_activation(a, scale).reshape(-1, a.shape[-1])
+    hi = scaled.to(torch.bfloat16)
+    return hi, (scaled - hi.float()).to(torch.bfloat16)
+
+
+def _split_mm(hi, lo, w_hi, w_lo):
+    from fitq.convert.runtime.compat import mm_f32
+
+    y = mm_f32(hi, w_hi.T) + mm_f32(lo, w_hi.T)
+    if w_lo is not None:
+        y = y + mm_f32(hi, w_lo.T)
+    return y
+
+
 def a8_matmul_hilo(
     a: torch.Tensor,
     w_hi: torch.Tensor,
@@ -203,15 +218,10 @@ def a8_matmul_hilo(
         return acc
 
     if b_eff is not None:
-        a_sc = rescale_a8_activation(a, scale)
         if a.is_cuda and w_hi.dtype == torch.bfloat16:
-            a2 = a_sc.reshape(-1, k_dim)
-            a_hi = a2.to(torch.bfloat16)
-            a_lo = (a2 - a_hi.float()).to(torch.bfloat16)
-            y2 = mm_f32(a_hi, w_hi.T) + mm_f32(a_lo, w_hi.T)
-            if w_lo is not None:
-                y2 = y2 + mm_f32(a_hi, w_lo.T)
+            y2 = _split_mm(*_split_activation(a, scale), w_hi, w_lo)
             return y2.reshape(*a.shape[:-1], w_hi.shape[0])
+        a_sc = rescale_a8_activation(a, scale)
         if w_lo is not None:
             return F.linear(a_sc, w_hi.float()) + F.linear(a_sc, w_lo.float())
         return F.linear(a_sc, w_hi.float())
@@ -292,6 +302,16 @@ def bind_a8_experts(
     if dn_lo is not None:
         ex_mod.register_buffer("_fitq_dn_lo", dn_lo, persistent=False)
 
+    def _shared_inputs(self, h, routes):
+        if shared_u_gu is None:
+            return None, None
+        a, scale = quantize_activation_a8(h, shared_u_gu, block_size=block_size)
+        if (h.is_cuda and routes > 1 and block_size is not None and not torch.is_grad_enabled()
+                and self.gate_up_proj.dtype == torch.bfloat16):
+            # Both planes are pointwise. Gather them in the original route order.
+            return _split_activation(a, scale)
+        return a, scale
+
     def _a8_chunk_size(self, dev: torch.device) -> int:
         E = int(self.num_experts)
         if self.gate_up_proj.device == dev and self.down_proj.device == dev:
@@ -316,7 +336,10 @@ def bind_a8_experts(
                 if u_gu.signs.device != dev:
                     u_gu.to(dev)
                 a_gu, s_gu = quantize_activation_a8(hidden_states[t], u_gu, block_size=block_size)
-            gu = a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu, block_size=block_size).to(hidden_states.dtype)
+            if shared_a is not None and a_gu.dtype == torch.bfloat16 and s_gu.dtype == torch.bfloat16:
+                gu = _split_mm(a_gu, s_gu, w_gu, w_gu_lo).to(hidden_states.dtype)
+            else:
+                gu = a8_matmul_hilo(a_gu, w_gu, w_gu_lo, s_gu, block_size=block_size).to(hidden_states.dtype)
         else:
             gu = F.linear(hidden_states[t], w_gu)
         if has_gate:
@@ -360,10 +383,7 @@ def bind_a8_experts(
         out = torch.zeros(hidden_states.shape, dtype=torch.float32, device=dev)
         if shared_u_gu is not None and shared_u_gu.signs.device != dev:
             shared_u_gu.to(dev)
-        shared_a, shared_s = (
-            quantize_activation_a8(hidden_states, shared_u_gu, block_size=block_size)
-            if shared_u_gu is not None else (None, None)
-        )
+        shared_a, shared_s = _shared_inputs(self, hidden_states, K)
         has_gate = hasattr(self, "_apply_gate")
         has_post_norm = hasattr(self, "post_expert_norm")
         gu_lo_buf = getattr(self, "_fitq_gu_lo", None)
@@ -435,10 +455,7 @@ def bind_a8_experts(
                 offs_all[e + 1] = acc
             tok = order // K
             wts = wts_d.reshape(-1)[order].float()
-            sa, ss = (
-                quantize_activation_a8(h_d, shared_u_gu, block_size=block_size)
-                if shared_u_gu is not None else (None, None)
-            )
+            sa, ss = _shared_inputs(self, h_d, K)
             prepared.append({
                 "h": h_d,
                 "sa": sa,

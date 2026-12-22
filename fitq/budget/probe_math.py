@@ -223,6 +223,7 @@ def _rotated_standin_3d_multi(
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
     inplace: bool | str = False,
+    destination: torch.Tensor | None = None,
 ) -> list[tuple[torch.Tensor, float, float, list[float]]]:
     """Fused multi-spec batched 3D MoE rotated stand-in: runs sign RNG, forward RHT, and norm ONCE.
 
@@ -259,7 +260,14 @@ def _rotated_standin_3d_multi(
     if inplace and M != 1:
         raise ValueError("_rotated_standin_3d_multi: inplace needs exactly one spec")
     write_inplace = bool(inplace is True or (inplace == "auto" and out_dev.type == "cuda" and out_storage_dev.type == "cpu"))
-    if write_inplace:
+    if destination is not None:
+        if (inplace or M != 1 or destination.device.type != "cpu" or out_dev.type != "cpu"
+                or destination.shape != W3.shape or destination.dtype != orig_dtype
+                or not destination.is_contiguous() or destination.requires_grad
+                or destination.untyped_storage().data_ptr() == W3.untyped_storage().data_ptr()):
+            raise ValueError("expected separate contiguous CPU destination for one expert spec")
+        outs = [destination]
+    elif write_inplace:
         out_storage_dev = out_dev
         outs = [W3]
     else:
@@ -329,14 +337,17 @@ def _rotated_standin_multi_detail(
     chunk_rows: int = 8192,
     expert_batch: int = 32,
     compute_dev: torch.device | None = None,
+    destination: torch.Tensor | None = None,
 ) -> list[tuple[torch.Tensor, float, float, list[float] | None]]:
     """Fused multi-spec stand-in quantization sharing forward RHT + sign RNG across ``specs``."""
+    if destination is not None and W.ndim != 3:
+        raise ValueError("stand-in destination requires expert weights")
     if W.ndim == 3:
         return [
             (q3, er, nr, pe)
             for q3, er, nr, pe in _rotated_standin_3d_multi(
                 W, specs, seed=seed, rot_out=rot_out, rot_in_max=rot_in_max,
-                expert_batch=expert_batch, compute_dev=compute_dev,
+                expert_batch=expert_batch, compute_dev=compute_dev, destination=destination,
             )
         ]
     if W.ndim == 2:

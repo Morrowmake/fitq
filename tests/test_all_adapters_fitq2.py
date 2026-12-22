@@ -913,6 +913,60 @@ def _install_stub_inkling2_loop_module(monkeypatch, *, D: int = 64, I: int = 32,
     return mod
 
 
+def _tiny_loop_settings(tmp_path, monkeypatch):
+    from fitq.convert import settings as fitq_settings
+    # Build lightweight settings profile using Inkling2LoopArch + exact stub names
+    st_doc = json.loads((fitq_settings.DIR / "inkling2_loop.json").read_text(encoding="utf-8"))
+    st_doc["architecture"]["embedding"] = "embed_tokens.weight"
+    st_doc["architecture"]["module_layer_prefix"] = "model.llm.layers."
+    st_doc["architecture"]["routers"] = {"_StubRouter": "softmax_topk_renorm_f32"}
+    st_doc["architecture"]["experts"]["module"] = "mlp.experts"
+    st_doc["architecture"]["experts"]["router"] = "mlp.router"
+    st_doc["architecture"]["experts"]["fused"] = {"gate_up": "mlp.experts.gate_up_proj", "down": "mlp.experts.down_proj"}
+    st_doc["architecture"]["model_names"] = {
+        "embedding": "model.llm.embed_tokens.weight",
+        "embed_norm": "model.llm.embed_tokens.embed_norm.weight",
+        "final_norm": "model.llm.norm.weight",
+        "final_input": "model.llm.final_input.query",
+        "message_input": "model.llm.message_input.query",
+    }
+    st_doc["roles"] = [
+        {"role": "attn", "match": r"{layer}self_attn\.(q|k|v|o)_proj\.weight$", "kind": "packed"},
+        {"role": "experts", "match": r"{layer}mlp\.experts\.(gate_up|down)_proj$", "kind": "packed"},
+        {"role": "router", "match": r"{layer}mlp\.router\.weight$", "kind": "exact"},
+        {"role": "norms", "match": r"{layer}(input_layernorm|post_attention_layernorm)\.weight$", "kind": "exact"},
+        {"role": "norms", "match": r"{prefix}(norm\.weight|embed_tokens\.embed_norm\.weight)$", "kind": "exact"},
+        {"role": "exact_misc", "match": r"{prefix}(final_input|message_input)\.query$", "kind": "exact"},
+        {"role": "embedding", "match": r"{prefix}embed_tokens\.weight$", "kind": "int8row"},
+        {"role": "head", "match": r"^{prefix}unembed\.weight$", "kind": "plain8"},
+        {"role": "vision", "match": r"^model\.vision\.", "kind": "exact"},
+    ]
+    st_doc["linear_roles"] = {
+        "self_attn.q_proj": "attn", "self_attn.k_proj": "attn",
+        "self_attn.v_proj": "attn", "self_attn.o_proj": "attn",
+    }
+    st_doc["engine_groups"] = [["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]]
+    st_doc["rounding"] = {"onesided": ["self_attn.v_proj"], "shared_expert_inputs": []}
+    st_path = tmp_path / "inkling2_tiny_settings.json"
+    st_path.write_text(json.dumps(st_doc), encoding="utf-8")
+
+    import transformers
+    import transformers.conversion_mapping as _cm
+    from fitq.convert.families.inkling2 import Inkling2LoopArch
+
+    monkeypatch.setattr(_cm, "get_checkpoint_conversion_mapping", lambda name: [])
+    monkeypatch.setattr(
+        Inkling2LoopArch,
+        "_load_config",
+        lambda self: (
+            json.loads((self.path / "config.json").read_text()),
+            "inkling2_loop",
+            types.SimpleNamespace(**json.loads((self.path / "config.json").read_text())["text_config"]),
+        ),
+    )
+    return st_path
+
+
 def _make_tiny_inkling2_loop_dir(root: Path, *, D: int = 64, I: int = 32, V: int = 128, E: int = 4) -> Path:
     root.mkdir(parents=True, exist_ok=True)
     cfg = {
@@ -1079,56 +1133,7 @@ def test_gpu_e2e_fitq2_sharded_convert_verify_eval_all_9_adapters(
     elif adapter_name == "inkling2":
         _install_stub_inkling2_loop_module(monkeypatch)
         mdir = _make_tiny_inkling2_loop_dir(tmp_path / "m_inkling2")
-        # Build lightweight settings profile using Inkling2LoopArch + exact stub names
-        st_doc = json.loads((fitq_settings.DIR / "inkling2_loop.json").read_text(encoding="utf-8"))
-        st_doc["architecture"]["embedding"] = "embed_tokens.weight"
-        st_doc["architecture"]["module_layer_prefix"] = "model.llm.layers."
-        st_doc["architecture"]["routers"] = {"_StubRouter": "softmax_topk_renorm_f32"}
-        st_doc["architecture"]["experts"]["module"] = "mlp.experts"
-        st_doc["architecture"]["experts"]["router"] = "mlp.router"
-        st_doc["architecture"]["experts"]["fused"] = {"gate_up": "mlp.experts.gate_up_proj", "down": "mlp.experts.down_proj"}
-        st_doc["architecture"]["model_names"] = {
-            "embedding": "model.llm.embed_tokens.weight",
-            "embed_norm": "model.llm.embed_tokens.embed_norm.weight",
-            "final_norm": "model.llm.norm.weight",
-            "final_input": "model.llm.final_input.query",
-            "message_input": "model.llm.message_input.query",
-        }
-        st_doc["roles"] = [
-            {"role": "attn", "match": r"{layer}self_attn\.(q|k|v|o)_proj\.weight$", "kind": "packed"},
-            {"role": "experts", "match": r"{layer}mlp\.experts\.(gate_up|down)_proj$", "kind": "packed"},
-            {"role": "router", "match": r"{layer}mlp\.router\.weight$", "kind": "exact"},
-            {"role": "norms", "match": r"{layer}(input_layernorm|post_attention_layernorm)\.weight$", "kind": "exact"},
-            {"role": "norms", "match": r"{prefix}(norm\.weight|embed_tokens\.embed_norm\.weight)$", "kind": "exact"},
-            {"role": "exact_misc", "match": r"{prefix}(final_input|message_input)\.query$", "kind": "exact"},
-            {"role": "embedding", "match": r"{prefix}embed_tokens\.weight$", "kind": "int8row"},
-            {"role": "head", "match": r"^{prefix}unembed\.weight$", "kind": "plain8"},
-            {"role": "vision", "match": r"^model\.vision\.", "kind": "exact"},
-        ]
-        st_doc["linear_roles"] = {
-            "self_attn.q_proj": "attn", "self_attn.k_proj": "attn",
-            "self_attn.v_proj": "attn", "self_attn.o_proj": "attn",
-        }
-        st_doc["engine_groups"] = [["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]]
-        st_doc["rounding"] = {"onesided": ["self_attn.v_proj"], "shared_expert_inputs": []}
-        st_path = tmp_path / "inkling2_tiny_settings.json"
-        st_path.write_text(json.dumps(st_doc), encoding="utf-8")
-        eval_model_settings = st_path
-
-        import transformers
-        import transformers.conversion_mapping as _cm
-        from fitq.convert.families.inkling2 import Inkling2LoopArch
-
-        monkeypatch.setattr(_cm, "get_checkpoint_conversion_mapping", lambda name: [])
-        monkeypatch.setattr(
-            Inkling2LoopArch,
-            "_load_config",
-            lambda self: (
-                json.loads((self.path / "config.json").read_text()),
-                "inkling2_loop",
-                types.SimpleNamespace(**json.loads((self.path / "config.json").read_text())["text_config"]),
-            ),
-        )
+        eval_model_settings = st_path = _tiny_loop_settings(tmp_path, monkeypatch)
         extra_args = [
             "--model-settings", str(st_path),
             "--rounding", "onesided", "--coverage", "none", "--vision", "int8row",

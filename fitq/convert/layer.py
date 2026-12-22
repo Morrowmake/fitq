@@ -94,6 +94,8 @@ class LayerCtx:
         return self.up_lambda > 0 or self.up_rho > 0
     settings: object = None         # fitq.convert.settings.ModelSettings of the model (linear roles, shared-expert inputs)
 
+    expert_names: object = None    # writer namespace when routed parts can be packed before commit
+
     def __post_init__(self):
         if self.onesided is None:
             self.onesided = tuple(self.settings.onesided) if self.settings is not None else ()
@@ -1286,12 +1288,10 @@ def shared_down_hout_from_dense(
     settings=None,
     layer: int | None = None,
     kp: str = "",
+    triu: dict | None = None,
 ) -> torch.Tensor | None:
-    """Extract the shared-expert output projection's full ``[D, D]`` ``H_out`` from a layer's dense ``H_out`` dict.
-
-    Returns ``None`` cleanly when ``hout_dense`` is absent or the model/layer has no shared expert (e.g.
-    models without a shared expert or when two-sided ``H_out`` is disabled). Zero extra capture pass.
-    """
+    """Resolve using logical shapes, expanding only the selected shared output."""
+    triu = triu or {}
     if not hout_dense or D <= 0:
         return None
     shared_inputs = set(getattr(settings, "shared_expert_inputs", ()) or ())
@@ -1301,7 +1301,9 @@ def shared_down_hout_from_dense(
         if kp and not k.startswith(kp):
             continue
         t = hout_dense[k]
-        if not isinstance(t, torch.Tensor) or t.dim() != 2 or tuple(t.shape) != (int(D), int(D)):
+        if not isinstance(t, torch.Tensor):
+            continue
+        if (int(triu[k]) != D if k in triu else tuple(t.shape) != (D, D)):
             continue
         loc = local_name(k)
         if loc in shared_inputs:
@@ -1324,11 +1326,13 @@ def shared_down_hout_from_dense(
         else:
             if ("shared_expert" in loc or "shared_down" in loc) and loc.endswith(_SHARED_DOWN_SUFFIXES):
                 preferred.append((k, t))
-    if preferred:
-        return preferred[0][1]
-    if fallback:
-        return fallback[0][1]
-    return None
+    if not (preferred or fallback):
+        return None
+    key, t = (preferred or fallback)[0]
+    if key in triu:
+        from fitq.convert.hout_fast import unpack_sym_triu_fast
+        return unpack_sym_triu_fast(t, D)
+    return t
 
 
 def assemble_expert_chunk_outputs(
@@ -1986,6 +1990,10 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     break
                 if chunks is not None:
                     batch_items = [(fk, got_sub) for (_fc0, _e0, fk, _ps, _es), (_p, _e, got_sub) in zip(run_batch, sub_entries)]
+                    if ctx.expert_names is not None:
+                        from fitq.format.writer import pack_expert_part
+                        for _, part in batch_items:
+                            pack_expert_part(part, ctx.expert_names)
                     if len(batch_items) > 1 and hasattr(chunks, "save_batch"):
                         chunks.save_batch(batch_items)
                     else:

@@ -544,6 +544,23 @@ def _cpu_hinv_one_ex(
     return U, 0, None
 
 
+def _staged_ranges(batch, chunk, upload, download):
+    """Overlap the next input with compute, fencing output before slot reuse."""
+    pending = [None, None]
+    ready = upload(0, min(batch, chunk), 0)
+    for start in range(0, batch, chunk):
+        end = min(start + chunk, batch)
+        slot = (start // chunk) % 2
+        offset = slot * chunk
+        ready.synchronize()
+        if end < batch:
+            ready = upload(end, min(batch, end + chunk), chunk - offset)
+        if pending[slot] is not None:
+            pending[slot].synchronize()
+        yield start, end
+        pending[slot] = download(start, end, offset)
+
+
 def hinv_chol_batch_cpu_overlapped(
     Hs: torch.Tensor,
     labels: Sequence[str],
@@ -574,28 +591,32 @@ def hinv_chol_batch_cpu_overlapped(
         h2d_stream = torch.cuda.Stream(device=dev)
         cur_stream = torch.cuda.current_stream(dev)
         d2h_stream.wait_stream(cur_stream)
-        h_pin = torch.empty((B, n, n), dtype=Hs.dtype, pin_memory=True)
-        u_pin = torch.empty((B, n, n), dtype=res_dtype, pin_memory=True).transpose(-1, -2)
+        capacity = min(B, 2 * chunk)
+        h_pin = torch.empty((capacity, n, n), dtype=Hs.dtype, pin_memory=True)
+        u_pin = torch.empty((capacity, n, n), dtype=res_dtype, pin_memory=True).transpose(-1, -2)
         with torch.cuda.stream(h2d_stream):
             out = torch.empty((B, n, n), dtype=res_dtype, device=dev).transpose(-1, -2)
 
-        # Stage 1: enqueue chunked async D2H transfers with per-chunk completion events.
-        d2h_events: list[tuple[int, int, torch.cuda.Event]] = []
-        with torch.cuda.stream(d2h_stream):
-            for s0 in range(0, B, chunk):
-                s1 = min(B, s0 + chunk)
-                h_pin[s0:s1].copy_(Hs[s0:s1], non_blocking=True)
-                ev = torch.cuda.Event()
-                ev.record(d2h_stream)
-                d2h_events.append((s0, s1, ev))
+        def _input(start, end, off):
+            with torch.cuda.stream(d2h_stream):
+                h_pin[off:off+end-start].copy_(Hs[start:end], non_blocking=True)
+                return d2h_stream.record_event()
+
+        def _output(start, end, off):
+            with torch.cuda.stream(h2d_stream):
+                out[start:end].copy_(u_pin[off:off+end-start], non_blocking=True)
+                return h2d_stream.record_event()
+
         Hs.record_stream(d2h_stream)
+        ranges = _staged_ranges(B, chunk, _input, _output)
     else:
         d2h_stream = None
         h2d_stream = None
         h_pin = Hs.detach()
         u_pin = torch.empty((B, n, n), dtype=res_dtype).transpose(-1, -2)
         out = u_pin
-        d2h_events = [(s0, min(B, s0 + chunk), None) for s0 in range(0, B, chunk)]
+        capacity = B
+        ranges = ((s0, min(B, s0 + chunk)) for s0 in range(0, B, chunk))
 
     eye_fp64 = torch.eye(n, dtype=torch.float64) if mode in ("auto", "fp64") else None
     err_lock = threading.Lock()
@@ -604,14 +625,14 @@ def hinv_chol_batch_cpu_overlapped(
     def _run_item(i: int) -> None:
         if first_err:
             return
-        H_i = h_pin[i]
+        H_i = h_pin[i % capacity]
         U_i, info_i, kind = _cpu_hinv_one_ex(H_i, mode, out_dtype, eye_fp64, assume_finite=assume_finite)
         if kind is not None:
             with err_lock:
                 first_err.append((i, kind, info_i))
             return
         assert U_i is not None
-        u_pin[i].copy_(U_i)
+        u_pin[i % capacity].copy_(U_i)
 
     global _ACTIVE_THREAD_OVERRIDES, _SAVED_NUM_THREADS
     entered_override = False
@@ -625,31 +646,20 @@ def hinv_chol_batch_cpu_overlapped(
                 _ACTIVE_THREAD_OVERRIDES += 1
                 entered_override = True
             with ThreadPoolExecutor(max_workers=workers) as pool:
-                for s0, s1, ev in d2h_events:
-                    if ev is not None:
-                        ev.synchronize()
+                for s0, s1 in ranges:
                     futs = [pool.submit(_run_item, i) for i in range(s0, s1)]
                     for f in futs:
                         f.result()
                     if first_err:
                         break
-                    # Stage 3: full-duplex async H2D on h2d_stream while d2h_stream/CPU process later chunks.
-                    if is_cuda and h2d_stream is not None:
-                        with torch.cuda.stream(h2d_stream):
-                            out[s0:s1].copy_(u_pin[s0:s1], non_blocking=True)
         else:
-            for s0, s1, ev in d2h_events:
-                if ev is not None:
-                    ev.synchronize()
+            for s0, s1 in ranges:
                 for i in range(s0, s1):
                     _run_item(i)
                     if first_err:
                         break
                 if first_err:
                     break
-                if is_cuda and h2d_stream is not None:
-                    with torch.cuda.stream(h2d_stream):
-                        out[s0:s1].copy_(u_pin[s0:s1], non_blocking=True)
     finally:
         if entered_override:
             with _THREADS_LOCK:

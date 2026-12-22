@@ -302,6 +302,35 @@ def can_batch_onesided_jobs(jobs, quantize_many, lazy: int) -> bool:
     return True
 
 
+def _factor_batch(jobs, pre_by_key, n, dev):
+    """Reuse only a complete column-major batch in exact job order."""
+    first = None
+    for i, (_, h, _, _) in enumerate(jobs):
+        pre = pre_by_key.get((id(h), 16))
+        if pre is None:
+            return None
+        u = pre[1]
+        if (u.device != dev or u.dtype != torch.float32 or u.shape != (n, n)
+                or u.stride() != (1, n) or u.storage_offset() != i*n*n):
+            return None
+        if i == 0:
+            first = u
+            if u.data_ptr() % 256:
+                return None
+        elif u.untyped_storage().data_ptr() != first.untyped_storage().data_ptr():
+            return None
+    return first.as_strided((len(jobs), n, n), (n*n, 1, n))
+
+
+def _factor_flags(jobs, pre_by_key):
+    checks = []
+    for w, h, _, _ in jobs:
+        dead, u, inv = pre_by_key[(id(h), 16)]
+        checks.append(torch.stack((torch.isfinite(w.float()).all(), torch.isfinite(u).all(),
+                                   torch.isfinite(inv).all(), dead.any())))
+    return torch.stack(checks).cpu().tolist()
+
+
 def ldlq_multi_batched(
     jobs,
     quantize_many,
@@ -336,7 +365,12 @@ def ldlq_multi_batched(
 
     # Prepare W_work [B, m, n], U [B, n, n] (preserving col-major (1, n) inner strides), Ubinv [B, nb, 16, 16]
     W_work = torch.empty((B, m, n), dtype=torch.float32, device=dev)
-    U_all = torch.empty((B, n, n), dtype=torch.float32, device=dev).transpose(-1, -2)
+    U_all = _factor_batch(jobs, pre_by_key, n, dev)
+    flags = None
+    if U_all is None:
+        U_all = torch.empty((B, n, n), dtype=torch.float32, device=dev).transpose(-1, -2)
+    else:
+        flags = _factor_flags(jobs, pre_by_key)
     Ubinv_all = torch.empty((B, nb, d, d), dtype=torch.float32, device=dev)
     W_refs: list[torch.Tensor | None] = [None] * B
     refit_fns = [getattr(j[2], "refit_row_scales", None) for j in jobs]
@@ -346,12 +380,18 @@ def ldlq_multi_batched(
         need_ref = callable(refit_fns[i])
         pre = pre_by_key.get((id(H), d))
         if pre is not None:
-            if not torch.isfinite(W_in).all():
-                raise ValueError(f"{what}: weight matrix contains non-finite values")
             dead, U_i, Ubinv_i = pre
-            if not torch.isfinite(U_i).all() or (Ubinv_i is not None and not torch.isfinite(Ubinv_i).all()):
+            if flags is None:
+                weight_ok = bool(torch.isfinite(W_in).all())
+                factor_ok = bool(torch.isfinite(U_i).all())
+                inverse_ok = Ubinv_i is None or bool(torch.isfinite(Ubinv_i).all())
+                has_dead = bool(dead.any())
+            else:
+                weight_ok, factor_ok, inverse_ok, has_dead = flags[i]
+            if not weight_ok:
+                raise ValueError(f"{what}: weight matrix contains non-finite values")
+            if not factor_ok or not inverse_ok:
                 raise ValueError(f"{what}: non-finite precomputed Hessian factor")
-            has_dead = bool(dead.any())
             W_work[i].copy_(W_in)
             if has_dead:
                 W_work[i, :, dead] = 0
@@ -359,7 +399,8 @@ def ldlq_multi_batched(
                     W_refs[i] = W_work[i].clone()
             elif need_ref:
                 W_refs[i] = W_in
-            U_all[i].copy_(U_i)
+            if flags is None:
+                U_all[i].copy_(U_i)
             Ubinv_all[i].copy_(Ubinv_i)
         else:
             Hd, W_prep = prepare_hessian(H, W_in, damp, inplace=False)

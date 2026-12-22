@@ -83,6 +83,10 @@ class PrepackedRecord:
     stats: dict = field(default_factory=dict)
 
     @property
+    def shape(self):
+        return self.entry["shape"]
+
+    @property
     def tensor_sha256(self) -> str:
         return self.sha256
 
@@ -293,6 +297,33 @@ def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
         names_meta=names.meta(),
         stats=dict(getattr(rec, "stats", None) or {}),
     )
+
+
+def pack_expert_part(part, names):
+    """Compact complete routed matrices only, preserving signs and canonical order."""
+    part["records"] = [
+        pack_record(r, names) if isinstance(r, PackedTensor) and r.role == "experts" else r
+        for r in part["records"]
+    ]
+
+
+def load_layer_part(path, names):
+    """Check previously packed expert bytes before admitting a resumed part."""
+    part = torch.load(path, map_location="cpu", weights_only=False)
+    for rec in part.get("records", ()) if isinstance(part, dict) else ():
+        if not isinstance(rec, PrepackedRecord):
+            continue
+        if names is None or rec.record_name != rec.name:
+            raise HxFormatError(f"{path}: unexpected packed expert record")
+        _check_prepacked_meta(rec, names)
+        if rec.entry.get("kind") != "packed" or rec.entry.get("role") != "experts":
+            raise HxFormatError(f"{path}: invalid packed expert metadata")
+        h = hashlib.sha256()
+        for key in sorted(rec.parts):
+            h.update(_part_view(rec.parts[key]))
+        if h.hexdigest() != rec.sha256:
+            raise HxFormatError(f"{path}: {rec.name}: expert payload sha256 mismatch")
+    return part
 
 
 def pack_packed_matrix_u32(
@@ -1040,7 +1071,9 @@ class DirectWriter:
 # ------------------------------------------------------------------------------------------------ pooled write
 def load_source(path) -> list:
     """The records of a work-directory file: a layer / MTP file ({'records': [...], ...}) or a table part."""
-    d = torch.load(path, weights_only=False)
+    with open(path, "rb") as f:
+        zipped = f.read(4) == b"PK\x03\x04"
+    d = torch.load(path, weights_only=False, mmap=zipped)
     return d["records"] if isinstance(d, dict) else [d]
 
 
@@ -1110,6 +1143,19 @@ def _plan_source(path, tm: dict, names: Names) -> tuple[list, list]:
     return out, attr
 
 
+def plan_file(writer, path):
+    """Read a fresh sidecar when possible, preserving source and record order."""
+    records, attrs = _plan_source(path, {}, writer.names)
+    return [writer.plan_planned(*record) for record in records], attrs
+
+
+def put_file(writer, path, expected):
+    # Scope the final record and all mapped storage before any source deletion.
+    names = [writer.put(record) for record in load_source(path)]
+    if names != expected:
+        raise HxFormatError(f"{path}: records differ from planned source")
+
+
 def _pwrite_all(fd: int, b: memoryview, off: int):
     while len(b):
         n = os.pwrite(fd, b, off)
@@ -1136,7 +1182,14 @@ def _put_source(
     verify_prepacked: bool = True,
     delete_after: bool = False,
 ) -> list:
-    """Write a file source's records into shard ``.partial`` files on this process's own file handles."""
+    """Write a file source and release its mapping before any unlink."""
+    result = _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked)
+    if delete_after:
+        _unlink_source_with_sidecars(path)
+    return result
+
+
+def _write_source_records(path, tmp, base, planned, tm, names, verify_prepacked):
     done = set()
     t0 = time.time()
     recs = load_source(path)
@@ -1198,8 +1251,6 @@ def _put_source(
     missing = sorted(set(planned) - done)
     if missing:
         raise HxFormatError(f"{len(missing)} planned tensor(s) not in the source at put, e.g. {missing[:3]}")
-    if delete_after:
-        _unlink_source_with_sidecars(path)
     return sorted(done)
 
 

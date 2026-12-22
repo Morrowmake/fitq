@@ -393,7 +393,15 @@ def cuda_fast_ops(device: torch.device):
         return load("fitq2_fast_cuda")
 
 
-def load(name: str, arch: tuple | None = None):
+def prebuilt_decoder(device):
+    """Return a matching byte decoder without compiling anything during evaluation."""
+    if device.type != "cuda" or is_hip() or not is_supported_arch(torch.cuda.get_device_capability(device)):
+        return None
+    with torch.cuda.device(device):
+        return load("fitq2_enc", prebuilt_only=True)
+
+
+def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
     """The compiled extension `name` for `arch` (default: the visible device's): a prebuilt one (its .so and a
     BUILT.json equal to `stamp()`) is imported directly, otherwise built first; errors are raised, never swallowed.
     A visible card must match `arch`."""
@@ -434,6 +442,8 @@ def load(name: str, arch: tuple | None = None):
             _LOADED[name, arch] = ext
             return ext
 
+        if prebuilt_only:
+            return None
         build.mkdir(parents=True, exist_ok=True)
         lock_path = build / ".build.lock"
         # M4: Inter-process flock prevents multi-GPU cold-start processes from racing on nvcc/ninja in build_dir!

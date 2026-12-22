@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import shutil
 import threading
@@ -181,6 +182,99 @@ def _mmap_f64(path: Path, shape: tuple[int, ...], create_zero: bool) -> torch.Te
     return t
 
 
+def _layout(path, meta, shape, *, write=None):
+    """Legacy accumulators are full. New bins are described under the matrix lock."""
+    if "matrix_storage" not in meta:
+        return False
+    side = path.with_suffix(".layout.json")
+    desc = dict(plan=meta["plan"], tag=path.stem, shape=list(shape), dtype="float64")
+    if meta["matrix_storage"] != "per-tag-v1":
+        raise AccumCorruptError(f"{path}: unknown matrix storage")
+    if write is not None:
+        tmp = side.with_suffix(".tmp")
+        tmp.write_text(json.dumps(dict(desc, layout="upper-v1" if write else "full-v1")))
+        os.replace(tmp, side)
+        return write
+    try:
+        saved = json.loads(side.read_text())
+        layout = saved.pop("layout")
+    except (OSError, ValueError, AttributeError, KeyError, TypeError) as exc:
+        raise AccumCorruptError(f"{path}: missing or invalid layout") from exc
+    if saved != desc or layout not in ("upper-v1", "full-v1"):
+        raise AccumCorruptError(f"{path}: inconsistent layout")
+    if layout == "upper-v1" and (path.stem.startswith("C_") or len(shape) != 2 or shape[0] != shape[1]):
+        raise AccumCorruptError(f"{path}: invalid triangular layout")
+    return layout == "upper-v1"
+
+
+def _open_bin(path, shape):
+    if not path.is_file() or path.stat().st_size != 8 * math.prod(shape):
+        raise AccumCorruptError(f"{path}: missing or truncated accumulator")
+    return _mmap_f64(path, shape, create_zero=False)
+
+
+def _read_bin(path, meta, shape, dev):
+    if _layout(path, meta, shape):
+        from fitq.convert.hout_fast import unpack_sym_triu_fast
+        n = shape[0]
+        return unpack_sym_triu_fast(_open_bin(path, (n * (n + 1) // 2,)), n, device=dev)
+    return _open_bin(path, shape).to(dev)
+
+
+def _is_symmetric(x):
+    if x.dtype != torch.float64 or x.ndim != 2 or x.shape[0] != x.shape[1]:
+        return False
+    bits = x.view(torch.int64)
+    # Bound boolean scratch, including for very wide projection matrices.
+    return all(torch.equal(bits[i:i+256], bits.T[i:i+256]) for i in range(0, len(x), 256))
+
+
+def _pieces(x, packed):
+    if not packed:
+        yield from x.reshape(-1).split(_REDUCE_CHUNK_ELEMS)
+        return
+    # Bound the index and gather allocations independently of the full square.
+    n = len(x)
+    rows = max(1, min(1 << 20, _REDUCE_CHUNK_ELEMS) // n)
+    for i in range(0, n, rows):
+        r, c = torch.triu_indices(min(rows, n-i), n, offset=i, device=x.device)
+        yield x[i:i+rows][r, c]
+
+
+def _reduce_bin(path, meta, x, shape, first, scratch):
+    if tuple(x.shape) != shape:
+        raise AccumCorruptError(f"{path}: unexpected matrix shape")
+    packed = False if first else _layout(path, meta, shape)
+    if "matrix_storage" in meta and not path.stem.startswith("C_") and (first or packed):
+        symmetric = _is_symmetric(x)
+        if packed and not symmetric:
+            # The dirty marker covers both the bin replacement and its layout.
+            prior = _read_bin(path, meta, shape, "cpu")
+            tmp = path.with_suffix(".expand")
+            _mmap_f64(tmp, shape, create_zero=False).copy_(prior)
+            del prior
+            os.replace(tmp, path)
+            _layout(path, meta, shape, write=False)
+        packed = symmetric
+    if first:
+        _layout(path, meta, shape, write=packed)
+    count = len(x) * (len(x) + 1) // 2 if packed else x.numel()
+    dest = (_mmap_f64(path, (count,), create_zero=False) if first else _open_bin(path, (count,)))
+    off = 0
+    for piece in _pieces(x.detach(), packed):
+        size = piece.numel()
+        if piece.device.type != "cpu" or piece.dtype != torch.float64:
+            piece = scratch[:size].copy_(piece)
+        target = dest[off:off+size]
+        if first:
+            target.copy_(piece)
+        else:
+            target.add_(piece)
+        off += size
+    if off != count:
+        raise AccumCorruptError(f"{path}: incomplete matrix reduction")
+
+
 def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | None:
     """Reduce slice `j`'s fp64 Gram sums (`hooks.H` and optional `utap.C` / `utap.N`) IN-PLACE into a single
     shared accumulator (preferring `/dev/shm`, falling back to `d / 'accum'`) using per-matrix locks and a
@@ -247,6 +341,7 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
                     "format": FORMAT,
                     "plan": pid_hash,
                     "keys": list(hooks.H.keys()),
+                    "matrix_storage": "per-tag-v1",
                     "shapes": {k: list(v.shape) for k, v in hooks.H.items()},
                     "leader": dict(hooks.leader),
                     "n": {k: 0 for k in hooks.H},
@@ -264,28 +359,23 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
             fcntl.flock(mlk, fcntl.LOCK_UN)
 
     # 2. Per-matrix parallel streaming reduction with 1 reusable 256 MiB pinned buffer, staggered across slices
-    items: list[tuple[str, torch.Tensor, str, str]] = []
-    for idx, k in enumerate(meta["keys"]):
-        items.append((f"H_{idx:04d}", hooks.H[k], "H", k))
+    owners = {"H": hooks.H}
     if meta["has_up"] and utap is not None:
-        for idx, k in enumerate(meta["up_keys"]):
-            items.append((f"C_{idx:04d}", utap.C[k], "C", k))
-            items.append((f"N_{idx:04d}", utap.N[k], "N", k))
+        owners.update(C=utap.C, N=utap.N)
+    items = [(f"H_{i:04d}", "H", k) for i, k in enumerate(meta["keys"])]
+    if "C" in owners:
+        items.extend((f"{kind}_{i:04d}", kind, k)
+                     for i, k in enumerate(meta["up_keys"]) for kind in ("C", "N"))
+    items.sort(key=lambda item: owners[item[1]][item[2]].numel(), reverse=True)
+    rot = int(j) % max(1, len(items))
+    stage = [(v.numel(), v.is_cuda) for owner in owners.values() for v in owner.values()
+             if v.device.type != "cpu" or v.dtype != torch.float64]
+    scratch = None
+    if stage:
+        scratch = torch.empty(min(max(stage)[0], _REDUCE_CHUNK_ELEMS), dtype=torch.float64,
+                              pin_memory=any(cuda for _, cuda in stage))
 
-    # Sort largest matrices first, then rotate by slice index j so K workers hit different large matrices concurrently
-    items.sort(key=lambda x: x[1].numel(), reverse=True)
-    if items:
-        rot = int(j) % len(items)
-        items = items[rot:] + items[:rot]
-        max_n = max(t.numel() for _, t, _, _ in items)
-        use_pin = any(t.is_cuda for _, t, _, _ in items)
-        scratch = torch.empty(min(max_n, _REDUCE_CHUNK_ELEMS), dtype=torch.float64, pin_memory=use_pin)
-    else:
-        scratch = None
-
-    for tag, tensor, kind, key in items:
-        flat = tensor.detach().reshape(-1)
-        numel = flat.numel()
+    for tag, kind, key in items[rot:] + items[:rot]:
         with open(adir / f"{tag}.lock", "a") as tlk:
             fcntl.flock(tlk, fcntl.LOCK_EX)
             try:
@@ -297,16 +387,8 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
                 if int(j) not in done_s:
                     first_mat = len(done_s) == 0
                     tdirty.write_text(f"{os.getpid()}\n")
-                    mm = _mmap_f64(adir / f"{tag}.bin", (numel,), create_zero=False)
-                    for off in range(0, numel, _REDUCE_CHUNK_ELEMS):
-                        n_c = min(_REDUCE_CHUNK_ELEMS, numel - off)
-                        sub = scratch[:n_c]
-                        sub.copy_(flat[off:off + n_c])
-                        if first_mat:
-                            mm[off:off + n_c].copy_(sub)
-                        else:
-                            mm[off:off + n_c].add_(sub)
-                    del mm
+                    shape = tuple(meta["shapes" if kind == "H" else "up_shapes"][key])
+                    _reduce_bin(adir / f"{tag}.bin", meta, owners[kind][key], shape, first_mat, scratch)
                     done_s.append(int(j))
                     stmp = sl_p.with_name(f"{sl_p.name}.{os.getpid()}.tmp")
                     stmp.write_text(json.dumps(done_s))
@@ -314,13 +396,7 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
                     tdirty.unlink(missing_ok=True)
             finally:
                 fcntl.flock(tlk, fcntl.LOCK_UN)
-        # Release GPU tensor immediately once reduced
-        if kind == "H":
-            hooks.H[key] = None
-        elif kind == "C":
-            utap.C[key] = None
-        else:
-            utap.N[key] = None
+        owners[kind][key] = None
     del scratch
 
     # 3. Record token counts & slice completion under .meta.lock (< 1 ms)
@@ -393,20 +469,20 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
             raise AccumCorruptError(f"{adir}: expected slices {sorted(need_slices)}, reduced {sorted(have_slices)}")
         for idx in range(len(meta["keys"])):
             sl_p = adir / f"H_{idx:04d}.slices.json"
-            if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_slices:
+            if not sl_p.exists() or set(json.loads(sl_p.read_text())) != need_slices:
                 raise AccumCorruptError(f"{adir}/H_{idx:04d}: incomplete slice set")
         if meta.get("has_up"):
             for idx in range(len(meta["up_keys"])):
                 for pfx in ("C", "N"):
                     sl_p = adir / f"{pfx}_{idx:04d}.slices.json"
-                    if sl_p.exists() and set(json.loads(sl_p.read_text())) != need_up_slices:
+                    if not sl_p.exists() or set(json.loads(sl_p.read_text())) != need_up_slices:
                         raise AccumCorruptError(f"{adir}/{pfx}_{idx:04d}: incomplete slice set")
         from fitq.convert.syrk import is_gram_psd
 
         H_out = {}
         for idx, k in enumerate(meta["keys"]):
             bin_p = adir / f"H_{idx:04d}.bin"
-            buf = _mmap_f64(bin_p, tuple(meta["shapes"][k]), create_zero=False)
+            buf = _read_bin(bin_p, meta, tuple(meta["shapes"][k]), dev)
             h64 = buf.to(dev) / max(1, int(meta["n"][k]))
             del buf
             h32 = h64.float()
@@ -420,19 +496,15 @@ def finalize_accum(d: Path, plan: dict, dev) -> dict | None:
             for idx, k in enumerate(meta["up_keys"]):
                 c_p = adir / f"C_{idx:04d}.bin"
                 n_p = adir / f"N_{idx:04d}.bin"
-                cbuf = _mmap_f64(c_p, tuple(meta["up_shapes"][k]), create_zero=False)
-                nbuf = _mmap_f64(n_p, tuple(meta["up_shapes"][k]), create_zero=False)
                 # Normalize C, N by total H token count (base + long) so G0 = H + lam^2 N + lam(C + C^T)
                 # stays mathematically PSD when long_context rows contribute to H without upstream tap.
                 n_k = max(1, int(meta["up_n"][k]), int(meta["n"].get(k, 0)))
                 keep64 = k in H_out and H_out[k].dtype == torch.float64
-                c64 = cbuf.to(dev) / n_k
-                n64 = nbuf.to(dev) / n_k
-                up_out[k] = {
-                    "C": (c64 if keep64 else c64.float()).cpu(),
-                    "N": (n64 if keep64 else n64.float()).cpu(),
-                }
-                del cbuf, nbuf, c64, n64
+                up_out[k] = {}
+                for kind, path in (("C", c_p), ("N", n_p)):
+                    norm = _read_bin(path, meta, tuple(meta["up_shapes"][k]), dev) / n_k
+                    up_out[k][kind] = (norm if keep64 else norm.float()).cpu()
+                    del norm
                 c_p.unlink(missing_ok=True)
                 n_p.unlink(missing_ok=True)
             res["up"] = up_out

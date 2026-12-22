@@ -1,0 +1,222 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+from types import SimpleNamespace
+import weakref
+
+import pytest
+import torch
+
+from fitq.convert.runtime import capshard as cap
+
+
+@pytest.mark.parametrize("fault", ["asymmetric", "truncated", "layout", "dirty", None])
+def test_packed_accum(tmp_path, monkeypatch, fault):
+    monkeypatch.setattr(cap, "_shm_accum_dir", lambda d, *_: d / "accum")
+    monkeypatch.setattr(cap, "_REDUCE_CHUNK_ELEMS", 13)
+    plan = cap.make_plan(l=0, parity=0, k=2, bs=2, n_base=4, n_pool=0, stats=True,
+                         inputs=False, spill=False, stop_at=None, sig="capture", up=True)
+    cap.open_plan(tmp_path, plan)
+    matrix = torch.eye(7, dtype=torch.float64)
+    matrix[0, 1] = matrix[1, 0] = .25
+    expected = matrix.clone()
+    original = cap._reduce_bin
+    last = []
+
+    def check_lifetime(path, meta, x, *args):
+        if last:
+            assert last.pop()() is None
+        last.append(weakref.ref(x))
+        return original(path, meta, x, *args)
+
+    monkeypatch.setattr(cap, "_reduce_bin", check_lifetime)
+    for j in range(2):
+        hooks = SimpleNamespace(H={"a": matrix.clone()}, n={"a": 2}, leader={"a": "a"}, total_tokens=lambda: 2)
+        if j:
+            if fault == "asymmetric":
+                hooks.H["a"][4, 1] = .125
+            expected += hooks.H["a"]
+        tap = SimpleNamespace(C={"a": matrix.clone()}, N={"a": matrix.clone()}, n={"a": 2})
+        folder = cap.reduce_slice_stats(tmp_path, plan, j, hooks, tap)
+        assert last[-1]() is None
+        h = folder / "H_0000.bin"
+        assert h.stat().st_size == (49 if j and fault == "asymmetric" else 28) * 8
+        assert (folder / "C_0000.bin").stat().st_size == 49 * 8
+        assert (folder / "N_0000.bin").stat().st_size == 28 * 8
+
+    if fault in ("truncated", "layout", "dirty"):
+        if fault == "truncated":
+            (folder / "N_0000.bin").write_bytes(b"x")
+        elif fault == "layout":
+            h.with_suffix(".layout.json").write_text("{}")
+        else:
+            h.with_suffix(".dirty").touch()
+        with pytest.raises(cap.AccumCorruptError):
+            cap.finalize_accum(tmp_path, plan, "cpu")
+        return
+    got = cap.finalize_accum(tmp_path, plan, "cpu")
+    assert torch.equal(got["H"]["a"].view(torch.int32), (expected / 4).float().view(torch.int32))
+    for key in ("C", "N"):
+        assert torch.equal(got["up"]["a"][key].view(torch.int32), (matrix / 2).float().view(torch.int32))
+    matrix[0, 6] = -0.
+    assert not cap._is_symmetric(matrix)
+
+
+def test_continuation_priority_and_long_padding(monkeypatch):
+    import random
+    from fitq.text import ingest
+    from fitq.text.long_calib import select_long_context_rows
+
+    tok = SimpleNamespace(pad_token_id=0)
+    docs = ["100", "200", "300"]
+    monkeypatch.setattr(ingest, "_encode_batch", lambda _, batch: [list(range(int(t), int(t)+80)) for t in batch])
+
+    def pack(limit):
+        return ingest._pack_single_bucket(docs, tok, 8, random.Random(22), max_rows=limit,
+                                          raw_burn_in=0, doc_ids=docs)
+    full = pack(None)
+    assert [r[0] for r in full[0][3:6]] == [r[0]+8 for r in full[0][:3]]
+    for cap_rows in range(1, 25):
+        assert pack(cap_rows) == tuple(col[:cap_rows] for col in full)
+
+    texts = [str(i) for i in range(1, 101)]
+    rows, lengths, _, _ = select_long_context_rows(
+        {"a": texts}, {"a": [None]*100}, {"a": [None]*100}, tok,
+        long_rows=3, long_seq_len=64, min_seq_len=8, seed=3, pad_id=0,
+        encode_batch=lambda _, batch: [[int(t)]*17 for t in batch], doc_kl_mask=lambda *args: [True]*17,
+    )
+    assert lengths == [17]*3 and len({row[0] for row in rows}) == 3
+    assert all(row == [row[0]]*17 + [0]*47 for row in rows)
+
+
+def test_mixed_block_storage():
+    from fitq.convert.hout_plan import pack_expert_blocks, unpack_expert_blocks, HoutError
+    from fitq.convert.hout_reduce import _sum_dense_inplace
+
+    x = torch.eye(128).expand(2, 1, -1, -1).clone()
+    full = dict(Rg=x, Ru=x, Rd=x, Ad=x[0], gsum=torch.ones(2), n=torch.ones(2).long(), ntok=1)
+    packed = pack_expert_blocks(full)
+    assert packed["Rg"].shape == (2, 1, 8256)
+    assert torch.equal(unpack_expert_blocks(packed)["Rg"], x)
+    with pytest.raises(HoutError):
+        unpack_expert_blocks(dict(packed, Rg=packed["Rg"][..., :-1]))
+    bad = x.clone()
+    bad[0, 0, 7, 2] = -0.
+    mixed = pack_expert_blocks(dict(full, Rg=bad))
+    assert "Rg" not in mixed["block_triu_v1"]
+    acc = dict(dense={}, experts=packed)
+    _sum_dense_inplace(acc, dict(dense={}, experts=pack_expert_blocks(full)))
+    assert torch.equal(unpack_expert_blocks(acc["experts"])["Rg"], x*2)
+    _sum_dense_inplace(acc, dict(dense={}, experts=mixed))
+    assert torch.equal(acc["experts"]["Rg"], x*2 + bad)
+
+
+@pytest.mark.parametrize("active", [0, 1, 7, 8, 9, 17])
+def test_sample_blocks(monkeypatch, active):
+    from fitq.convert import hout
+
+    monkeypatch.setattr(hout, "GRAD_BLOCK", 8)
+    x = torch.randn(37, 17).bfloat16()
+    scale = torch.rand(37)
+    mask = (torch.arange(37) % 2 == 0) & (torch.arange(37) < 2*active)
+    g, ce = hout.sampled_grad(x, 31, scale, mask)
+    ref, expected = hout.sampled_grad(x[mask], 31, scale[mask])
+    assert ce == expected and torch.equal(g[mask].view(torch.int16), ref.view(torch.int16))
+    assert not g[~mask].view(torch.int16).any()
+
+
+def test_tap_replacement(tmp_path):
+    from fitq.convert.capture import _read_tap, _tap_identity, _packed_snapshot, pack_sym_f64
+
+    x = torch.randn(3, 32, 32).double()
+    path = tmp_path / "prior.pt"
+    torch.save(_packed_snapshot(x), path)
+    identity = _tap_identity(path)
+    assert torch.equal(_read_tap(path, identity), pack_sym_f64(x))
+    path.write_bytes(b"bad")
+    with pytest.raises(RuntimeError, match="changed"):
+        _read_tap(path, identity)
+
+
+def test_history_slots_across_restarts(tmp_path):
+    from fitq.convert.families.inkling2 import Inkling2LoopArch
+    from fitq.convert.runtime import carry, streamio
+    from fitq.convert.runtime.workers import Stream
+
+    arch = Inkling2LoopArch.__new__(Inkling2LoopArch)
+    arch.D, arch.dev, arch.dtype, arch.n_layers = 16, "cpu", torch.bfloat16, 24
+    arch.tc = SimpleNamespace(loop_layer_index_start=6, loop_layer_index_end=18,
+                              loop_num_passes=3, n_layers_per_attn_res_block=6)
+    arch._init_conversion_mapping = lambda: None
+    arch._init_carry()
+    ids = torch.zeros(5, 8, dtype=torch.long)
+
+    def reopen():
+        s = Stream(tmp_path, "base", ids, arch.W, arch.dtype)
+        carry.configure(s, arch, "sig")
+        return s
+
+    st = reopen()
+    hist = {i: torch.randn(5, 8, 16).bfloat16() for i in range(len(arch.schedule)+1)}
+    saved = None
+    for gen in range(1, len(arch.schedule)+1):
+        parity = gen % 2
+        value = arch.history_pack(gen, hist)
+        for bounds in ((0, 2), (2, 5)):
+            with streamio.stream_writer(st, parity, 2, "cpu", rows=bounds, generation=gen) as out:
+                for i in range(*bounds, 2):
+                    out.put(i, value[i:min(i+2, bounds[1])])
+            st = reopen()
+            carry.verify_partial(st, gen, parity, bounds)
+        with streamio.stream_reader(st, parity, 3, "cpu", generation=gen) as src:
+            got = torch.cat([x for _, _, x, _ in src])
+        assert torch.equal(value.view(torch.int16), got.view(torch.int16))
+        if saved is not None:
+            assert saved == st.path(1-parity).read_bytes()
+        saved = st.path(parity).read_bytes()
+        if gen == 7:
+            layout = st.carry[gen]
+            assert layout.size < layout.row_bytes
+            for mode in ("unused", "duplicate"):
+                row = value[0].clone().view(8, -1, 16)
+                pos = next(j for j, k in enumerate(layout.indices)
+                           if (k is None if mode == "unused" else k is not None and j != layout.first[k]))
+                row[0, pos, 0] = -0.
+                with pytest.raises(ValueError):
+                    layout.write(0, row.view(torch.uint8).numpy(), memoryview(bytearray(layout.size)))
+    assert torch.equal(st.h[parity].view(torch.int16), value.view(torch.int16))
+    with st.path(1-parity).open("r+b") as f:
+        f.write(b"corrupt")
+    with pytest.raises(ValueError, match="invalid resumed"):
+        carry.verify_partial(st, gen-1, 1-parity, (0, 2))
+
+
+def test_expert_only_reads(tmp_path, monkeypatch):
+    import json
+    from fitq.convert import hout, hout_fast
+    from fitq.convert.layer import shared_down_hout_from_dense
+    from fitq.convert.sources import HoutSource, InputError, file_sha256
+
+    dense = {"mlp.shared_expert.down_proj": 3*torch.eye(16),
+             "mlp.shared_expert.up_proj": torch.eye(16), "self_attn.o_proj": torch.eye(32)}
+    packed, dims = hout.pack_dense_hout(dense)
+    files = {}
+    for name in ("mtp.pt", "layer000.pt"):
+        torch.save(dict(dense=packed, dense_triu=dims), tmp_path / name)
+        files[name] = file_sha256(tmp_path / name)
+    (tmp_path / "manifest.json").write_text(json.dumps(dict(files=files)))
+    src = HoutSource(tmp_path, legacy=False)
+    seen = []
+    original = hout_fast.unpack_sym_triu_fast
+
+    def spy(t, n):
+        seen.append(n)
+        return original(t, n)
+
+    monkeypatch.setattr(hout_fast, "unpack_sym_triu_fast", spy)
+    for obj in (src.layer(0, packed_dense=True), src.mtp(packed_dense=True)):
+        got = shared_down_hout_from_dense(obj["dense"], 16, triu=obj["dense_triu"])
+        assert torch.equal(got, dense["mlp.shared_expert.down_proj"])
+    assert seen == [16, 16]
+    (tmp_path / "mtp.pt").write_bytes(b"bad")
+    with pytest.raises(InputError, match="sha256"):
+        src.mtp(packed_dense=True)

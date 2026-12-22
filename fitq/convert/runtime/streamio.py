@@ -89,7 +89,10 @@ def _pread_full(fd: int, mv: memoryview, off: int) -> None:
 def _pwrite_full(fd: int, mv: memoryview, off: int) -> None:
     put = 0
     while put < len(mv):
-        put += os.pwritev(fd, [mv[put:]], off + put)
+        wrote = os.pwritev(fd, [mv[put:]], off + put)
+        if wrote <= 0:
+            raise OSError("stream write made no progress")
+        put += wrote
 
 
 _POOL: list = []
@@ -164,7 +167,8 @@ class RowReader:
     read are dropped from the page cache. rows (r0, r1): only those rows, batches from r0 (a capture slice,
     fitq.convert.runtime.capshard); None = all."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None):
+    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None):
+        self.carry = carry
         N, S, D = (int(s) for s in shape)
         r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
         if not 0 <= r0 <= r1 <= N:
@@ -185,14 +189,22 @@ class RowReader:
 
     def _produce(self):
         try:
+            if self.carry:
+                compact = memoryview(bytearray(self.carry.size))
             for i0, i1 in self.batches:
                 buf = _get(self.free, self.stop)
                 if buf is None:
                     return
                 n, off = (i1 - i0) * self.rowb, i0 * self.rowb
                 mv = memoryview(buf.numpy())[:n]
-                for f in [self.pool.submit(_pread_full, self.fd, mv[a:b], off + a) for a, b in _pieces(n)]:
-                    f.result()
+                if self.carry:
+                    for row in range(i0, i1):
+                        _pread_full(self.fd, compact, row * self.rowb)
+                        start = (row - i0) * self.rowb
+                        self.carry.read(row, compact, mv[start:start+self.rowb])
+                else:
+                    for f in [self.pool.submit(_pread_full, self.fd, mv[a:b], off + a) for a, b in _pieces(n)]:
+                        f.result()
                 self.ready.put((i0, i1, buf))
         except BaseException as e:   # noqa: BLE001 - handed to the consumer
             self.ready.put(e)
@@ -280,7 +292,8 @@ class RowWriter:
     rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
     rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None):
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None):
+        self.carry = carry
         N, S, D = (int(s) for s in shape)
         r0, r1 = (0, N) if rows is None else (int(rows[0]), int(rows[1]))
         if not 0 <= r0 <= r1 <= N:
@@ -303,6 +316,8 @@ class RowWriter:
 
     def _write(self):
         try:
+            if self.carry:
+                compact = memoryview(bytearray(self.carry.size))
             while True:
                 it = _get(self.work, self.stop)
                 if it is None or it is _END:
@@ -311,8 +326,13 @@ class RowWriter:
                 if ev is not None:
                     ev.synchronize()
                 mv = memoryview(buf.numpy())[:n]
-                for a, b in _pieces(n):
-                    _pwrite_full(self.fd, mv[a:b], off + a)
+                if self.carry:
+                    for start in range(0, n, self.rowb):
+                        self.carry.write((off+start)//self.rowb, mv[start:start+self.rowb], compact)
+                        _pwrite_full(self.fd, compact, off+start)
+                else:
+                    for a, b in _pieces(n):
+                        _pwrite_full(self.fd, mv[a:b], off + a)
                 self.free.put(buf)
                 if self.drop:   # start the writeback of the batch before; drop the one written DEPTH batches ago
                     self.behind.append((off, n))
@@ -380,16 +400,18 @@ class RowWriter:
         self.close()
 
 
-def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True) -> RowReader:
+def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None) -> RowReader:
     """RowReader over parity par of a convert.Stream (rows: RowReader's; drop: evict pages from page cache)"""
     t = st.h[par]
-    return RowReader(st.path(par), t.shape, t.dtype, bs, dev, drop=drop, rows=rows)
+    return RowReader(st.path(par), t.shape, t.dtype, bs, dev, drop=drop, rows=rows,
+                     carry=getattr(st, "carry", {}).get(generation))
 
 
-def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None) -> RowWriter:
+def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None) -> RowWriter:
     """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
     t = st.h[par]
-    return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows)
+    return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows,
+                     carry=getattr(st, "carry", {}).get(generation))
 
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):
