@@ -641,6 +641,10 @@ def role_code_table(specs: list, st=None, default_effort_override: str | None = 
             raise SystemExit(f"--role-code {s!r}: {e} (or plain8, exact)") from None
         if not effort:
             effort = resolve_effort(code, default_effort_override, fallback_default=True) or default_effort(code)
+        else:
+            if not effort_ok(code, effort):
+                raise SystemExit(f"--role-code {s!r}: effort {effort!r}; {code} has {efforts_of(code)}")
+            effort = resolve_effort(code, effort, fallback_default=False) or effort
         if not effort_ok(code, effort):
             raise SystemExit(f"--role-code {s!r}: effort {effort!r}; {code} has {efforts_of(code)}")
         out[role] = f"{code}:{effort}"
@@ -695,7 +699,10 @@ def ends_choice(opt: str, value: str, kernel: str = "auto", *, starts: int = 1):
     if value not in END_NAMED[opt]:
         code, _, effort = value.partition(":")
         try:
-            return CodeChoice(code, effort or None, None, kernel, snapshot=_codes.SNAPSHOT, starts=starts)
+            if effort and not _codes.effort_ok(code, effort):
+                raise SystemExit(f"--{opt} {value!r}: effort {effort!r}; {code} has {_codes.efforts_of(code)}")
+            eff_res = _codes.resolve_effort(code, effort, fallback_default=False) if effort else None
+            return CodeChoice(code, eff_res, None, kernel, snapshot=_codes.SNAPSHOT, starts=starts)
         except ValueError as e:
             raise SystemExit(f"--{opt} {value!r}: {e} (or one of {list(END_NAMED[opt])})") from None
     if value == "packed4":

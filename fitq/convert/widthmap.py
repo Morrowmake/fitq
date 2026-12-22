@@ -212,7 +212,11 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
         try:
             if effort and not effort_ok(ws, effort):
                 raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {ws} has {efforts_of(ws)}")
-            eff_use = effort or resolve_effort(ws, default_effort_override, fallback_default=True)
+            eff_use = (
+                resolve_effort(ws, effort, fallback_default=False)
+                if effort
+                else resolve_effort(ws, default_effort_override, fallback_default=True)
+            )
             if ws == choice.name and (not eff_use or eff_use == choice.effort):
                 return choice
             return CodeChoice(ws, eff_use, end if ws == choice.name else None, kernel,
@@ -231,7 +235,11 @@ def width_choice(w: str, choice, end, kernel, *, default_effort_override: str | 
     name = choice.name if own else dflt
     if effort and not effort_ok(name, effort):
         raise SystemExit(f"--width-map: width {w}: effort {effort!r}; {name} has {efforts_of(name)}")
-    eff_use = effort or resolve_effort(name, default_effort_override, fallback_default=True)
+    eff_use = (
+        resolve_effort(name, effort, fallback_default=False)
+        if effort
+        else resolve_effort(name, default_effort_override, fallback_default=True)
+    )
     if own and (not eff_use or eff_use == choice.effort):
         return choice
     return CodeChoice(name, eff_use, end if name == choice.name else None, kernel,
