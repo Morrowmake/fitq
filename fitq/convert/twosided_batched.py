@@ -59,6 +59,38 @@ def _stack_preserve_inner_cm(tensors: list[torch.Tensor]) -> torch.Tensor:
     return buf
 
 
+class _InputWindow:
+    """Mirror the last R shared columns so each descending wave is contiguous."""
+
+    def __init__(self, factors, rows):
+        self.rows = rows
+        self.source = None
+        self.batch = len(factors)
+        x = factors[0]
+        c, d, n = x.shape
+        if c > 2 * rows and all(t is x for t in factors):
+            self.source = x
+            self.buffer = x.new_empty((2 * rows, self.batch, n, d)).transpose(-1, -2)
+            self.next = c - 1
+        else:
+            self.buffer = _stack_preserve_inner_cm(factors)
+
+    def view(self, first, count, start):
+        slot = first
+        if self.source is not None:
+            slot = first % self.rows
+            if first == self.next:
+                self.buffer[slot].copy_(self.source[first])
+                self.buffer[slot + self.rows].copy_(self.buffer[slot])
+                self.next -= 1
+            elif first != 0 or self.next != -1:
+                raise RuntimeError("out-of-order input factor wave")
+        _, _, d, n = self.buffer.shape
+        return torch.as_strided(self.buffer, size=(count*self.batch, d, n-start),
+                                stride=(n*d, 1, d),
+                                storage_offset=slot*self.batch*n*d + start*d)
+
+
 def _stack_preserve_inner_rm(tensors: list[torch.Tensor]) -> torch.Tensor:
     """Stack ``[A, r, c]`` tensors to ``[A, B, r, c]`` preserving row-major inner stride ``(c, 1)``."""
     B = len(tensors)
@@ -219,7 +251,7 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
 
     Uobinv_T_all = _stack_preserve_inner_rm([j.Uobinv_T for j in jobs])
     Uibinv_rev_all = _stack_preserve_inner_cm([j.Uibinv_rev for j in jobs])
-    Ui3_rev_all = _stack_preserve_inner_cm([j.Ui3_rev for j in jobs])
+    input_window = _InputWindow([j.Ui3_rev for j in jobs], R)
     for j in jobs:
         j.Uobinv_T = None
         j.Uibinv_rev = None
@@ -385,12 +417,7 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
                 t_e = _bmm_rm_rm_exact(uob_v, err, T)
                 E = _bmm_match_single_batch(t_e, uib_v) if T == 1 else torch.bmm(t_e, uib_v)
                 n_lo = c_lo * d
-                ui3_v = torch.as_strided(
-                    Ui3_rev_all,
-                    size=(TB, d, n - n_lo),
-                    stride=(n * d, 1, d),
-                    storage_offset=c_rev0 * B * n * d + n_lo * d,
-                )
+                ui3_v = input_window.view(c_rev0, T, n_lo)
                 upd = _bmm_match_single_batch(E, ui3_v) if T == 1 else torch.bmm(E, ui3_v)
                 Gm_all[a_sl, :, :, n_lo:].add_(upd.view(T, B, tr, n - n_lo))
 

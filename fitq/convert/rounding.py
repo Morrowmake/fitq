@@ -487,6 +487,7 @@ def _precompute_ldlq_chunk_try(
     damp: float,
     d: int,
     whats: Sequence[str],
+    *, _share_batch: bool = False,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
     """Run batched prep + FP64 Cholesky + diagonal block inversion for one memory-bounded chunk."""
     B = len(Hs)
@@ -506,7 +507,7 @@ def _precompute_ldlq_chunk_try(
                 if not bool(torch.isfinite(Ubinvs[i]).all()):
                     raise HessianError(f"{whats[i]}: triangular block inverse Ubinv contains NaN or Inf")
     return [
-        (dead[i].clone(), Us[i].clone(), None if Ubinvs is None else Ubinvs[i].clone())
+        (dead[i].clone(), Us[i] if _share_batch else Us[i].clone(), None if Ubinvs is None else Ubinvs[i].clone())
         for i in range(B)
     ]
 
@@ -516,6 +517,7 @@ def precompute_ldlq_batch(
     damp: float,
     d: int,
     whats: Sequence[str],
+    *, _share_batch: bool = False,
 ) -> list[tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
     """Memory-chunked batched equivalent of ``precompute_ldlq`` for same-shape CUDA input Hessians."""
     B = len(Hs)
@@ -541,7 +543,7 @@ def precompute_ldlq_batch(
         oom = False
         chunk_res = None
         try:
-            chunk_res = _precompute_ldlq_chunk_try(sub_h, damp, d, sub_w)
+            chunk_res = _precompute_ldlq_chunk_try(sub_h, damp, d, sub_w, _share_batch=_share_batch and chunk_b >= B)
         except BaseException as e:
             if is_oom_error(e):
                 oom = True
@@ -662,7 +664,8 @@ def _batch_precompute_ldlq_multi(
     for (_, _, d_q), entries in uniq_by_shape.items():
         if len(entries) >= 2:
             pres = precompute_ldlq_batch(
-                [e[1] for e in entries], damp, d_q, [e[2] for e in entries]
+                [e[1] for e in entries], damp, d_q, [e[2] for e in entries],
+                _share_batch=len(entries) == len(jobs) and d_q == 16,
             )
             for (key, _, _), pre in zip(entries, pres):
                 pre_by_key[key] = pre

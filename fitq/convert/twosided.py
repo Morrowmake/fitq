@@ -16,6 +16,7 @@ scales actually used, so the file writer stores exactly what the rounding chose.
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field, replace
 
 import torch
@@ -1054,7 +1055,7 @@ class _Capture:
         self.states = None
         self.u8 = None
         orig = q.quantize
-        self._orig_quantize = orig
+        self._previous = {key: vars(q)[key] for key in ("quantize", "_capture") if key in vars(q)}
 
         def quantize(Wb, b0):
             out = orig(Wb, b0)
@@ -1064,6 +1065,17 @@ class _Capture:
         quantize._fitq_capture_wrap = orig
         q.quantize = quantize
         q._capture = self
+
+    def close(self):
+        if self._previous is None:
+            return
+        for key in ("quantize", "_capture"):
+            if key in self._previous:
+                setattr(self.q, key, self._previous[key])
+            else:
+                vars(self.q).pop(key, None)
+        self._previous = None
+        self.states = self.u8 = self.q = None
 
     def record(self, Wb, b0):
         q, m, n = self.q, self.m, self.n
@@ -1212,48 +1224,50 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
                 return local_out
 
             b = task["batch"]
-            jobs, caps, job_inplace = [], [], []
-            for u in b:
-                if len(u) == 1:
-                    W = u[0].W
-                    can_inplace = bool(u[0].consume_w) and global_w_ptrs.get(W.data_ptr(), 0) == 1
+            with ExitStack() as stack:
+                jobs, caps, job_inplace = [], [], []
+                for u in b:
+                    if len(u) == 1:
+                        W = u[0].W
+                        can_inplace = bool(u[0].consume_w) and global_w_ptrs.get(W.data_ptr(), 0) == 1
+                    else:
+                        W = torch.cat([it.W for it in u])
+                        can_inplace = True
+                    caps.append(_Capture(u[0].q, *W.shape))
+                    stack.callback(caps[-1].close)
+                    jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+                    job_inplace.append(can_inplace)
+                if len(jobs) == 1:
+                    W, H, q, what = jobs[0]
+                    Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=None, inplace=job_inplace[0])]
                 else:
-                    W = torch.cat([it.W for it in u])
-                    can_inplace = True
-                caps.append(_Capture(u[0].q, *W.shape))
-                jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
-                job_inplace.append(can_inplace)
-            if len(jobs) == 1:
-                W, H, q, what = jobs[0]
-                Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=None, inplace=job_inplace[0])]
-            else:
-                cls = type(jobs[0][2])
-                cap_of = {id(c.q): c for c in caps}
+                    cls = type(jobs[0][2])
+                    cap_of = {id(c.q): c for c in caps}
 
-                def quantize_many(qs, wbs, cols):
-                    outs = cls.quantize_many(qs, wbs, cols)
-                    for q, wb, col in zip(qs, wbs, cols):
-                        cap_of[id(q)].record(wb, col)
-                    return outs
+                    def quantize_many(qs, wbs, cols):
+                        outs = cls.quantize_many(qs, wbs, cols)
+                        for q, wb, col in zip(qs, wbs, cols):
+                            cap_of[id(q)].record(wb, col)
+                        return outs
 
-                quantize_many._fitq_default_capture = cap_of
-                Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
-            dt = time.time() - t0
-            ntot = sum(j[0].numel() for j in jobs)
-            for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
-                m, n = W.shape
-                s_all = _row_scales(q, m)
-                r0 = 0
-                for it in u:
-                    mi = it.W.shape[0]
-                    local_out[it.name] = Result(
-                        Q=Q[r0:r0 + mi],
-                        s=s_all[r0:r0 + mi],
-                        states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
-                        u8=None if cap.u8 is None else cap.u8[r0:r0 + mi],
-                        sec=dt * mi * n / ntot,
-                    )
-                    r0 += mi
+                    quantize_many._fitq_default_capture = cap_of
+                    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+                dt = time.time() - t0
+                ntot = sum(j[0].numel() for j in jobs)
+                for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
+                    m, n = W.shape
+                    s_all = _row_scales(q, m)
+                    r0 = 0
+                    for it in u:
+                        mi = it.W.shape[0]
+                        local_out[it.name] = Result(
+                            Q=Q[r0:r0 + mi],
+                            s=s_all[r0:r0 + mi],
+                            states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                            u8=None if cap.u8 is None else cap.u8[r0:r0 + mi],
+                            sec=dt * mi * n / ntot,
+                        )
+                        r0 += mi
             return local_out
 
         def _ms_inputs(task: dict) -> list[torch.Tensor]:
@@ -1404,64 +1418,66 @@ def round_items(items: list[Item], damp: float, lazy: int = 128, log=None) -> di
     try:
         for bi, b in enumerate(batches):
             t0 = time.time()
-            jobs, caps, job_inplace = [], [], []
-            for u in b:
-                if len(u) == 1:
-                    W = u[0].W
-                    can_inplace = bool(u[0].consume_w)
+            with ExitStack() as stack:
+                jobs, caps, job_inplace = [], [], []
+                for u in b:
+                    if len(u) == 1:
+                        W = u[0].W
+                        can_inplace = bool(u[0].consume_w)
+                    else:
+                        W = torch.cat([it.W for it in u])
+                        can_inplace = True
+                    caps.append(_Capture(u[0].q, *W.shape))
+                    stack.callback(caps[-1].close)
+                    jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
+                    job_inplace.append(can_inplace)
+                # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
+                if len(jobs) > 1:
+                    ptr_counts: dict[int, int] = {}
+                    for jW, _, _, _ in jobs:
+                        p = jW.data_ptr()
+                        ptr_counts[p] = ptr_counts.get(p, 0) + 1
+                    job_inplace = [
+                        flag and ptr_counts.get(jW.data_ptr(), 0) == 1
+                        for flag, (jW, _, _, _) in zip(job_inplace, jobs)
+                    ]
+                pre_one = None
+                if len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
+                    dead_c, u_c, ubinv_c = one_prefetcher.get(bi)
+                    one_prefetched.discard(bi)
+                    dev_h = jobs[0][1].device
+                    u_d = copy_to_gpu_pinned(u_c, dev_h, col_major=True)
+                    ubinv_d = None if ubinv_c is None else copy_to_gpu_pinned(ubinv_c, dev_h, col_major=False)
+                    pre_one = (dead_c.to(dev_h), u_d, ubinv_d)
+                if bi + 1 < len(batches):
+                    _submit_one_prefetch(bi + 1)
+                if len(jobs) == 1:
+                    W, H, q, what = jobs[0]
+                    Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=pre_one, inplace=job_inplace[0])]
                 else:
-                    W = torch.cat([it.W for it in u])
-                    can_inplace = True
-                caps.append(_Capture(u[0].q, *W.shape))
-                jobs.append((W, u[0].H, u[0].q, "+".join(it.name for it in u)))
-                job_inplace.append(can_inplace)
-            # Never mutate in-place if two jobs in the same lockstep batch alias the same storage.
-            if len(jobs) > 1:
-                ptr_counts: dict[int, int] = {}
-                for jW, _, _, _ in jobs:
-                    p = jW.data_ptr()
-                    ptr_counts[p] = ptr_counts.get(p, 0) + 1
-                job_inplace = [
-                    flag and ptr_counts.get(jW.data_ptr(), 0) == 1
-                    for flag, (jW, _, _, _) in zip(job_inplace, jobs)
-                ]
-            pre_one = None
-            if len(jobs) == 1 and bi in one_prefetched and one_prefetcher is not None:
-                dead_c, u_c, ubinv_c = one_prefetcher.get(bi)
-                one_prefetched.discard(bi)
-                dev_h = jobs[0][1].device
-                u_d = copy_to_gpu_pinned(u_c, dev_h, col_major=True)
-                ubinv_d = None if ubinv_c is None else copy_to_gpu_pinned(ubinv_c, dev_h, col_major=False)
-                pre_one = (dead_c.to(dev_h), u_d, ubinv_d)
-            if bi + 1 < len(batches):
-                _submit_one_prefetch(bi + 1)
-            if len(jobs) == 1:
-                W, H, q, what = jobs[0]
-                Qs = [ldlq(W, H, q, damp=damp, lazy=lazy, what=what, precomputed=pre_one, inplace=job_inplace[0])]
-            else:
-                cls = type(jobs[0][2])
-                cap_of = {id(c.q): c for c in caps}
+                    cls = type(jobs[0][2])
+                    cap_of = {id(c.q): c for c in caps}
 
-                def quantize_many(qs, wbs, cols):
-                    outs = cls.quantize_many(qs, wbs, cols)
-                    for q, wb, col in zip(qs, wbs, cols):
-                        cap_of[id(q)].record(wb, col)
-                    return outs
+                    def quantize_many(qs, wbs, cols):
+                        outs = cls.quantize_many(qs, wbs, cols)
+                        for q, wb, col in zip(qs, wbs, cols):
+                            cap_of[id(q)].record(wb, col)
+                        return outs
 
-                quantize_many._fitq_default_capture = cap_of
-                Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
-            dt = time.time() - t0
-            ntot = sum(j[0].numel() for j in jobs)
-            for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
-                m, n = W.shape
-                s_all = _row_scales(q, m)
-                r0 = 0
-                for it in u:
-                    mi = it.W.shape[0]
-                    res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
-                                          states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
-                                          u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
-                    r0 += mi
+                    quantize_many._fitq_default_capture = cap_of
+                    Qs = ldlq_multi(jobs, quantize_many, damp=damp, lazy=lazy, inplace=job_inplace)
+                dt = time.time() - t0
+                ntot = sum(j[0].numel() for j in jobs)
+                for u, (W, _, q, _), cap, Q in zip(b, jobs, caps, Qs):
+                    m, n = W.shape
+                    s_all = _row_scales(q, m)
+                    r0 = 0
+                    for it in u:
+                        mi = it.W.shape[0]
+                        res[it.name] = Result(Q=Q[r0:r0 + mi], s=s_all[r0:r0 + mi],
+                                              states=None if cap.states is None else cap.states[r0 // 16:(r0 + mi) // 16],
+                                              u8=None if cap.u8 is None else cap.u8[r0:r0 + mi], sec=dt * mi * n / ntot)
+                        r0 += mi
     finally:
         if one_prefetcher is not None:
             one_prefetcher.close()
