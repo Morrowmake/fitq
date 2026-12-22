@@ -408,6 +408,8 @@ def is_gram_psd(H: torch.Tensor, tol: float = 1e-3, *, symmetric: bool = False) 
     """
     if H.numel() == 0:
         return True
+    if H.is_cuda and os.environ.get("FITQ_GRAM_PSD_CPU", "").strip().lower() in ("1", "true", "yes"):
+        H = H.detach().to("cpu")
     Hc = H.to(dtype=torch.float32, copy=True)
     if not symmetric:
         Hc = (Hc + Hc.T).mul_(0.5)
