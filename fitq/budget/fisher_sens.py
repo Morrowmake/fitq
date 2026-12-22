@@ -698,6 +698,44 @@ def _choose_fisher_chunk_and_batch(
     return int(chunk_rows), int(bwd_bs)
 
 
+def _choose_fisher_fwd_bs(
+    *,
+    chunk_rows: int,
+    bwd_bs: int,
+    huge_layer_vram: bool,
+    is_offloaded: bool,
+    dev: torch.device,
+    vram_total_bytes: int | None = None,
+) -> int:
+    """Choose larger ``torch.no_grad()`` forward micro-batch for CPU-offloaded MoEs to cut PCIe expert sweeps."""
+    env_raw = os.environ.get("FITQ_FISHER_FWD_BS")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            return max(1, min(int(chunk_rows), int(env_raw.strip())))
+        except ValueError:
+            pass
+    if not (is_offloaded or huge_layer_vram) or dev.type != "cuda" or int(chunk_rows) <= int(bwd_bs):
+        return int(bwd_bs)
+    vram_tot = vram_total_bytes
+    if vram_tot is None and torch.cuda.is_available():
+        try:
+            vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+        except Exception:
+            vram_tot = None
+    if vram_tot is None:
+        return int(bwd_bs)
+    if vram_tot >= (48 << 30):
+        target = max(int(bwd_bs), 8)
+    elif vram_tot >= (24 << 30):
+        target = max(int(bwd_bs), 4)
+    else:
+        return int(bwd_bs)
+    fwd_bs = min(int(chunk_rows), target)
+    if fwd_bs > int(bwd_bs):
+        fwd_bs = (fwd_bs // int(bwd_bs)) * int(bwd_bs)
+    return max(int(bwd_bs), fwd_bs)
+
+
 @torch.no_grad()
 def _compute_w_dn_col_energy(
     w_dn_d: torch.Tensor,
@@ -1267,6 +1305,13 @@ def run_fisher_sensitivity(
                     tail = stale_sp.name[len(".act_spill_"):]
                     if tail.isdigit() and not _is_pid_live_owner(int(tail)):
                         shutil.rmtree(stale_sp, ignore_errors=True)
+            fwd_bs = _choose_fisher_fwd_bs(
+                chunk_rows=chunk_rows,
+                bwd_bs=bwd_bs,
+                huge_layer_vram=huge_layer_vram,
+                is_offloaded=bool(shared_expert_store is not None or str(eff_offload_experts) == "always"),
+                dev=dev,
+            )
             act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
             n_chunks = (B + chunk_rows - 1) // chunk_rows
@@ -1281,7 +1326,7 @@ def run_fisher_sensitivity(
             if sh_idx == 0 or sh_num <= 1:
                 print(
                     f"[fitq fisher_sens] {sh_lbl} start: {B} rows x {S} tok, {n_chunks} chunks "
-                    f"(chunk_rows={chunk_rows}, bwd_bs={bwd_bs}, A={A}, P={n_probes}, "
+                    f"(chunk_rows={chunk_rows}, fwd_bs={fwd_bs}, bwd_bs={bwd_bs}, A={A}, P={n_probes}, "
                     f"act_spill={'on' if use_act_spill else 'off'})",
                     flush=True,
                 )
@@ -1323,8 +1368,8 @@ def run_fisher_sensitivity(
                             else:
                                 xb_f = h_cur
                             out_parts: list[torch.Tensor] = []
-                            for i in range(0, Bc, bwd_bs):
-                                j = min(Bc, i + bwd_bs)
+                            for i in range(0, Bc, fwd_bs):
+                                j = min(Bc, i + fwd_bs)
                                 Si = max(row_lens[c0 + i : c0 + j])
                                 yi = run_app(arch, lmod, l_i, xb_f[i:j, :Si], c_ids[i:j, :Si], app_idx, is_looped)
                                 if Si < Sc:

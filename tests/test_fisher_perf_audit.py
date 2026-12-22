@@ -573,3 +573,28 @@ def test_cross_platform_guardrails_16gb_gpu_docker_shm_and_tight_ssd(tmp_path: P
     )
     assert prepop_ssd.submit(0) is False and prepop_ssd.skipped_headroom_count == 1
     prepop_ssd.close()
+
+
+def test_fisher_fwd_bs_sizing_and_parity(tmp_path: Path, monkeypatch):
+    """Larger no-grad fwd_bs for offloaded MoEs scales safely by GPU VRAM and matches bwd_bs=2 closely."""
+    from fitq.budget.fisher_sens import _choose_fisher_fwd_bs
+    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+    dev_cuda = torch.device("cuda", 0)
+    assert _choose_fisher_fwd_bs(chunk_rows=16, bwd_bs=2, huge_layer_vram=True, is_offloaded=True, dev=dev_cuda, vram_total_bytes=64 << 30) == 8
+    assert _choose_fisher_fwd_bs(chunk_rows=16, bwd_bs=2, huge_layer_vram=True, is_offloaded=True, dev=dev_cuda, vram_total_bytes=24 << 30) == 4
+    assert _choose_fisher_fwd_bs(chunk_rows=16, bwd_bs=2, huge_layer_vram=True, is_offloaded=True, dev=dev_cuda, vram_total_bytes=16 << 30) == 2
+    assert _choose_fisher_fwd_bs(chunk_rows=16, bwd_bs=2, huge_layer_vram=False, is_offloaded=False, dev=dev_cuda, vram_total_bytes=64 << 30) == 2
+    assert _choose_fisher_fwd_bs(chunk_rows=16, bwd_bs=2, huge_layer_vram=True, is_offloaded=True, dev=torch.device("cpu")) == 2
+
+    moe_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_fbs", D=64, V=128, E=8)
+    cal_dir = _make_calib_dir(tmp_path / "cal_fbs", n_rows=8, seq_len=16, vocab=128)
+
+    monkeypatch.setenv("FITQ_FISHER_FWD_BS", "2")
+    r2 = run_fisher_sensitivity(moe_dir, cal_dir, tmp_path / "out_f2", device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13)
+    monkeypatch.setenv("FITQ_FISHER_FWD_BS", "8")
+    r8 = run_fisher_sensitivity(moe_dir, cal_dir, tmp_path / "out_f8", device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13)
+
+    for uid, curve in r2["document"]["units"].items():
+        for w, v in curve.items():
+            assert r8["document"]["units"][uid][w] == pytest.approx(v, rel=1e-5, abs=1e-7), f"fwd_bs mismatch {uid}[{w}]"
