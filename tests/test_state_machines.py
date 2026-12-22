@@ -349,11 +349,15 @@ def test_sm_quantize_follow_resume_sensitivity_skip_and_plan_map_refusal(tmp_pat
     assert len(captured_calls) == 1
     assert "--follow" in captured_calls[0][1] and "--consume" in captured_calls[0][1]
 
-    # 3. Completed sensitivity shard is skipped on resume
+    # 3. Completed sensitivity shard is skipped on resume (and invalid partial shard JSON is NOT skipped!)
     s0 = tmp_path / "sens_shard_0"
     s1 = tmp_path / "sens_shard_1"
     s0.mkdir()
-    (s0 / "shard_0_of_2.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
+    s1.mkdir()
+    (s0 / "shard_0_of_2.json").write_text(
+        json.dumps({"schema": "fitq-fisher-shard/1", "shard": 0, "num_shards": 2}), encoding="utf-8"
+    )
+    (s1 / "shard_1_of_2.json").write_text(json.dumps({"ok": True}), encoding="utf-8")
     sens_stage = {
         "name": "sensitivity",
         "module": "fitq.budget.auto_sensitivity",

@@ -67,6 +67,10 @@ def test_recon_guard_limits_table():
     assert check_recon_guard("fq0p5", 1.05)[0] is True
 
 
+from tests._enc_guard import needs_trellis_encoder
+
+
+@needs_trellis_encoder
 def test_drafter_recon_guard_promotes_near_identity_and_keeps_normal():
     rots = Rotations(0, _dev(), DEFAULT_ROT_IN_MAX_20, None)
     choice = CodeChoice("fq6", None, None, "auto", snapshot="2.0-dev", starts=1)
@@ -88,6 +92,7 @@ def test_drafter_recon_guard_promotes_near_identity_and_keeps_normal():
     assert sv_norm is not None
 
 
+@needs_trellis_encoder
 def test_vision_recon_guard_promotes_near_identity_and_keeps_normal():
     rots = Rotations(0, _dev(), DEFAULT_ROT_IN_MAX_20, None)
     w_id = _near_identity_joining_weight(2048, seed=9).to(torch.bfloat16)
@@ -119,6 +124,7 @@ def test_vision_guard_cpu_reconstructs_before_promoting(monkeypatch):
     assert recs[0].role == "vision" and torch.equal(recs[0].tensor, w)
 
 
+@needs_trellis_encoder
 def test_round_dense_recon_guard_auto_and_off():
     from fitq.convert.layer import LayerCtx, round_dense
     from fitq.convert.protect import Protect

@@ -300,6 +300,7 @@ def _make_calib_dir(path: Path, ids: torch.Tensor) -> Path:
     return path
 
 
+@needs_trellis_encoder
 def test_s2_1gpu_vs_2gpu_dense_zero_bit_parity_and_planted_fault(tmp_path: Path, monkeypatch):
     """End-to-end 4-layer FITQ 2.0-dev two-sided dense conversion proves 100% 0-bit exact parity between:
       - 1-GPU serial driver,
