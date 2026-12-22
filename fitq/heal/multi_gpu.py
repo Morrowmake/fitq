@@ -57,11 +57,16 @@ def _dp_worker_main(
 
     shm_grads = None
     shm_sum = None
+    healer = None
+    offload_q_dir = Path(work_dir_s) / f"heal_offload_q_{run_id}"
+    tcache_shx_dir = Path(work_dir_s) / f"tcache_shx_{run_id}"
     try:
         import gc
+        import hashlib
         import numpy as np
         import torch
 
+        from fitq.convert.shared_experts import cleanup_shared_experts_at, resolve_shared_experts_store
         from fitq.heal.engine import (
             Fitq2SRowHealer,
             HealConfig,
@@ -72,6 +77,7 @@ def _dp_worker_main(
             run_controls_abc,
             train_srow_healing,
         )
+        from fitq.heal.teacher import load_teacher_cache, save_teacher_cache
 
         orig_p = Path(orig_dir_s)
         quant_p = Path(quant_dir_s)
@@ -86,6 +92,7 @@ def _dp_worker_main(
 
         # ------------------------------------------------------------------
         # Phase 1: Sharded TeacherCache extraction across all N GPUs
+        # (with SharedExpertStore so N ranks share ONE read-only expert layer)
         # ------------------------------------------------------------------
         if tcache_inputs_s is not None and not tcache_p.is_file():
             inp = torch.load(tcache_inputs_s, weights_only=False)
@@ -94,33 +101,39 @@ def _dp_worker_main(
             ranges = _row_ranges(int(all_ids.shape[0]), world_size)
             r0, r1 = ranges[rank]
             shard_p = work_p / f"tcache_shard_{run_id}_r{rank}.pt"
+            tcache_shx_sig = hashlib.sha256(f"tcache:{run_id}:{orig_p}".encode("utf-8")).hexdigest()[:24]
             if r1 > r0:
-                ref_sh, ple_sh, st_sh = compute_teacher_ref_activations_shard(
+                ref_sh, _ple_sh, st_sh = compute_teacher_ref_activations_shard(
                     orig_p,
                     all_ids[r0:r1],
                     all_sm[r0:r1],
                     device=dev,
                     eval_bs=max(1, int(cfg.eval_bs)) if cfg.eval_bs is not None else 4,
                     rank_label=f"r{rank}/gpu{gpu_id}",
+                    shared_experts_dir=tcache_shx_dir,
+                    shared_experts_sig=tcache_shx_sig,
                 )
             else:
                 ref_sh = torch.empty((0, 0), dtype=torch.bfloat16)
-                ple_sh = {}
                 st_sh = {"elapsed_s": 0.0, "peak_vram_gib": 0.0}
-            torch.save({"ref": ref_sh, "ple": ple_sh, "stats": st_sh, "r0": r0, "r1": r1}, shard_p)
+            torch.save({"ref": ref_sh, "stats": st_sh, "r0": r0, "r1": r1}, shard_p)
             barrier.wait()
 
             if rank == 0:
+                cleanup_shared_experts_at(tcache_shx_dir)
+                try:
+                    if tcache_shx_dir.exists():
+                        import shutil as _shutil
+                        _shutil.rmtree(tcache_shx_dir, ignore_errors=True)
+                except Exception:
+                    pass
                 ref_parts = []
-                ple_parts: dict[int, list[torch.Tensor]] = {}
                 meta_st: dict[str, Any] = {}
                 for k in range(world_size):
                     sp = work_p / f"tcache_shard_{run_id}_r{k}.pt"
                     obj = torch.load(sp, weights_only=False)
                     if obj["r1"] > obj["r0"]:
                         ref_parts.append(obj["ref"])
-                        for pl, pt in obj["ple"].items():
-                            ple_parts.setdefault(int(pl), []).append(pt)
                         if not meta_st:
                             meta_st = dict(obj["stats"])
                     try:
@@ -128,7 +141,6 @@ def _dp_worker_main(
                     except OSError:
                         pass
                 ref_all = torch.cat(ref_parts, dim=0).contiguous()
-                ple_all = {pl: torch.cat(ts, dim=0).contiguous() for pl, ts in ple_parts.items()}
                 meta_st["n_gpus_teacher"] = world_size
                 if inp.get("fingerprint") is not None:
                     meta_st["fingerprint"] = inp["fingerprint"]
@@ -150,25 +162,24 @@ def _dp_worker_main(
                     inp["va_sm"],
                     inp["va_cats"],
                     ref_all,
-                    ple_all,
+                    None,
                     meta_extra=meta_st,
                     guard_ids=inp.get("gu_ids"),
                     guard_sm=inp.get("gu_sm"),
                     guard_cats=inp.get("gu_cats"),
                 )
-                tmp_tc = tcache_p.with_name(f"{tcache_p.name}.{os.getpid()}.tmp")
-                torch.save(tcache_obj, tmp_tc)
-                os.replace(tmp_tc, tcache_p)
-                del tcache_obj, ref_parts, ref_all, ple_all
+                save_teacher_cache(tcache_obj, tcache_p)
+                del tcache_obj, ref_parts, ref_all
             barrier.wait()
             gc.collect()
             if dev.type == "cuda":
                 torch.cuda.empty_cache()
 
-        tcache = torch.load(tcache_p, weights_only=False)
+        # Memory-mapped read-only load so N worker ranks share ONE physical copy of ref_final_act
+        tcache = load_teacher_cache(tcache_p)
 
         # ------------------------------------------------------------------
-        # Phase 2: Adaptive VRAM plan + Load Healer on this GPU
+        # Phase 2: Adaptive VRAM + Host RAM plan + Load Healer on this GPU
         # ------------------------------------------------------------------
         local_bs = max(1, (cfg.batch_rows + world_size - 1) // world_size)
         vplan = plan_vram_config(
@@ -178,23 +189,54 @@ def _dp_worker_main(
             local_batch_rows=local_bs,
             seq_len=cfg.seq_len,
             cfg=cfg,
+            world_size=world_size,
         )
         if rank == 0:
             print(
-                f"[fitq heal {world_size}-GPU DP] VRAM plan/GPU: free={vplan['free_vram_gib']:.1f}/{vplan['total_vram_gib']:.1f} GiB "
-                f"q={vplan['q_bytes_gib']:.1f} GiB -> offload_q={vplan['offload_q']}, micro_bs={vplan['micro_bs']}, "
+                f"[fitq heal {world_size}-GPU DP] plan: mode={vplan['weight_mode']} "
+                f"(free_vram={vplan['free_vram_gib']:.1f}/{vplan['total_vram_gib']:.1f} GiB, "
+                f"host_ram_avail={vplan['host_ram_avail_gib']:.1f} GiB, q={vplan['q_bytes_gib']:.1f} GiB, "
+                f"unified={vplan['unified_memory']}) -> est_vram={vplan['est_vram_gib']:.1f} GiB, "
+                f"est_host_ram={vplan['est_host_ram_gib']:.1f} GiB, micro_bs={vplan['micro_bs']}, "
                 f"ckpt={vplan['n_checkpointed_layers']}/{vplan['n_layers']}L, eval_bs={vplan['eval_bs']}, "
                 f"logit_chunk={vplan['logit_chunk']}",
                 flush=True,
             )
+
+        # In offload mode across N GPUs, share ONE read-only uint8 q copy across all ranks via SharedExpertStore!
+        offload_q_store = None
+        if vplan["offload_q"] and world_size > 1:
+            q_sig = hashlib.sha256(f"healq:{run_id}:{quant_p}".encode("utf-8")).hexdigest()[:24]
+            if rank == 0:
+                offload_q_dir.mkdir(parents=True, exist_ok=True)
+                offload_q_store, _ = resolve_shared_experts_store(
+                    tdir=offload_q_dir,
+                    work=offload_q_dir,
+                    sig=q_sig,
+                    est_layer_bytes=max(1, int(vplan["q_bytes_gib"] * (1 << 30))),
+                    is_worker=False,
+                    pipeline_slots=1,
+                )
+            barrier.wait()
+            if rank != 0:
+                offload_q_store, _ = resolve_shared_experts_store(
+                    tdir=offload_q_dir,
+                    work=offload_q_dir,
+                    sig=q_sig,
+                    est_layer_bytes=max(1, int(vplan["q_bytes_gib"] * (1 << 30))),
+                    is_worker=True,
+                    pipeline_slots=1,
+                )
 
         healer = Fitq2SRowHealer(
             orig_p,
             quant_p,
             device=dev,
             offload_q=vplan["offload_q"],
+            stream_packed=vplan["stream_packed"],
+            pin_offload_q=vplan["pin_offload_q"],
+            shared_q_store=offload_q_store,
             ckpt_mask=vplan["ckpt_mask"],
-            teacher_cache=tcache,
             quiet=(rank != 0),
         )
         ps = healer.srow_parameters()
@@ -378,6 +420,11 @@ def _dp_worker_main(
         except Exception:
             pass
     finally:
+        if healer is not None:
+            try:
+                healer.close()
+            except Exception:
+                pass
         if shm_grads is not None:
             try:
                 shm_grads.close()
@@ -395,6 +442,16 @@ def _dp_worker_main(
         if rank == 0:
             try:
                 (Path(work_dir_s) / f"dp_shm_{run_id}.json").unlink(missing_ok=True)
+            except Exception:
+                pass
+            try:
+                from fitq.convert.shared_experts import cleanup_shared_experts_at
+                import shutil as _shutil
+
+                for _sd in (tcache_shx_dir, offload_q_dir):
+                    cleanup_shared_experts_at(_sd)
+                    if _sd.exists():
+                        _shutil.rmtree(_sd, ignore_errors=True)
             except Exception:
                 pass
 
@@ -628,6 +685,16 @@ def heal_checkpoint_multi_gpu(
         shm_meta_p.with_name(f"{shm_meta_p.name}.tmp").unlink(missing_ok=True)
         if tcache_inputs_p is not None:
             tcache_inputs_p.unlink(missing_ok=True)
+        try:
+            from fitq.convert.shared_experts import cleanup_shared_experts_at
+            import shutil as _shutil
+
+            for _sd in (work_dir / f"tcache_shx_{run_id}", work_dir / f"heal_offload_q_{run_id}"):
+                cleanup_shared_experts_at(_sd)
+                if _sd.exists():
+                    _shutil.rmtree(_sd, ignore_errors=True)
+        except Exception:
+            pass
 
     failed = [r for r in results if not r.get("ok")]
     if failed:

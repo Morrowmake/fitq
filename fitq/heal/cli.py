@@ -12,7 +12,6 @@ import sys
 from typing import Any
 
 from fitq.convert.runtime.subprocess_orch import parse_gpus as _orch_parse_gpus
-from fitq.heal.engine import HealConfig, heal_checkpoint
 
 
 def build_heal_stage_argv(
@@ -98,6 +97,12 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--seq-len", type=int, default=2048, help=H("Sequence length for healing (default: 2048)"))
     g_adv.add_argument("--eval-every", type=int, default=20, help=H("Validation cadence in steps (default: 20)"))
     g_adv.add_argument("--early-stop-patience", type=int, default=0, help=H("Stop after N non-improving validations (0 = disabled)"))
+    g_adv.add_argument(
+        "--weight-mode",
+        choices=("auto", "resident", "offload", "stream"),
+        default="auto",
+        help=H("Weight residency mode: auto (default), resident (GPU uint8), offload (CPU uint8), or stream (on-the-fly mmap decode)"),
+    )
     g_adv.add_argument("--micro-bs", type=int, default=None, help=H("Override per-GPU micro-batch rows (default: auto from free VRAM)"))
     g_adv.add_argument("--ckpt-every", type=int, default=None, help=H("Override layer checkpointing cadence: 0=none, 1=every layer, k=every k-th (default: auto)"))
     g_adv.add_argument("--logit-chunk", type=int, default=None, help=H("Override vocabulary KL token chunk size (default: auto)"))
@@ -195,6 +200,26 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"fitq heal: {exc}", file=sys.stderr)
         return 2
+
+    if a.dry_run:
+        plan: dict[str, Any] = {
+            "command": "fitq heal",
+            "orig": str(a.orig),
+            "quant": str(a.quant),
+            "out": str(a.out) if a.out is not None else None,
+            "in_place": bool(a.in_place),
+            "gpus": gpus,
+            "device": str(a.device),
+            "weight_mode": str(a.weight_mode),
+            "steps": int(a.steps),
+            "batch_rows": int(a.batch_rows),
+            "lr_max": float(a.lr_max),
+        }
+        print(json.dumps(plan, indent=2))
+        return 0
+
+    from fitq.heal.engine import HealConfig, heal_checkpoint
+
     cfg = HealConfig(
         steps=int(a.steps),
         batch_rows=int(a.batch_rows),
@@ -208,6 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         eval_every=int(a.eval_every),
         early_stop_patience=int(a.early_stop_patience),
         seed=int(a.seed),
+        weight_mode=str(a.weight_mode),
         micro_bs=a.micro_bs,
         ckpt_every=a.ckpt_every,
         logit_chunk=a.logit_chunk,
@@ -217,22 +243,6 @@ def main(argv: list[str] | None = None) -> int:
         guard_rows=int(a.guard_rows),
         guard_max_regress_pct=float(a.guard_max_regress_pct),
     )
-
-    if a.dry_run:
-        plan: dict[str, Any] = {
-            "command": "fitq heal",
-            "orig": str(a.orig),
-            "quant": str(a.quant),
-            "out": str(a.out) if a.out is not None else None,
-            "in_place": bool(a.in_place),
-            "gpus": gpus,
-            "device": str(a.device),
-            "steps": cfg.steps,
-            "batch_rows": cfg.batch_rows,
-            "lr_max": cfg.lr_max,
-        }
-        print(json.dumps(plan, indent=2))
-        return 0
 
     rb_stage: Path | None = None
     rb_final: Path | None = None

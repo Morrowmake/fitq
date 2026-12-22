@@ -21,6 +21,8 @@ import torch.nn.functional as F
 from fitq.convert.a8 import a8_block_size_for
 from fitq.convert.families import load_arch
 from fitq.convert.runner import arch_schedule_info, run_app
+from fitq.convert.runtime.compat import mem_get_info
+from fitq.convert.shared_experts import attach_peer_shared_experts, estimate_layer_expert_bytes
 from fitq.eval import _load_eval_tokens
 from fitq.eval_weights import (
     _apply_hx_layer,
@@ -28,6 +30,7 @@ from fitq.eval_weights import (
     _collect_hx_final_overrides,
     _hx_host_tables_ctx,
     _input_rht,
+    _layer_quant_table_names,
     _weight_in_rotated,
     _with_module_overrides,
 )
@@ -617,6 +620,22 @@ def load_train_val_tokens(
     return tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats
 
 
+def _configure_teacher_expert_offload(arch: Any, device: torch.device) -> None:
+    """Force CPU expert offload on CUDA whenever one MoE layer's experts exceed free VRAM / 3."""
+    arch.expert_taps_alloc = False
+    if device.type != "cuda" or not getattr(arch, "moe", False):
+        return
+    ex_b = estimate_layer_expert_bytes(arch)
+    if ex_b <= 0:
+        return
+    try:
+        free_b, _ = mem_get_info(device)
+    except Exception:
+        return
+    if ex_b > (int(free_b) // 3):
+        arch.configure_expert_offload(mode="always")
+
+
 @torch.no_grad()
 def compute_teacher_ref_activations_shard(
     orig_dir: Path,
@@ -626,8 +645,10 @@ def compute_teacher_ref_activations_shard(
     device: torch.device,
     eval_bs: int = 4,
     rank_label: str = "rank0",
+    shared_experts_dir: Path | None = None,
+    shared_experts_sig: str | None = None,
 ) -> tuple[torch.Tensor, dict[int, torch.Tensor], dict[str, Any]]:
-    """Run one streaming BF16 teacher pass on a row shard returning ``(ref_final_act, ple_emb, stats)``."""
+    """Run one streaming BF16 teacher pass on a row shard returning ``(ref_final_act, {}, stats)``."""
     t0 = time.time()
     if device.type == "cuda":
         torch.cuda.set_device(device)
@@ -635,13 +656,23 @@ def compute_teacher_ref_activations_shard(
     N_all, S = int(ids_shard.shape[0]), int(ids_shard.shape[1])
     pred_len = S - 1
 
-    arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16)
+    arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16, offload_experts="auto")
+    _configure_teacher_expert_offload(arch, device)
+    if (
+        shared_experts_dir is not None
+        and getattr(arch, "moe", False)
+        and getattr(arch, "offload_experts", "auto") != "never"
+    ):
+        attach_peer_shared_experts(
+            arch,
+            shared_experts_dir,
+            sig=shared_experts_sig,
+            sig_seed="heal_tcache",
+            max_blobs=2,
+        )
     n_layers = int(arch.n_layers)
     D = int(arch.D)
-    ple_layers = list(getattr(arch, "ple_layers", []) or [])
     ple_emb: dict[int, torch.Tensor] = {}
-    for pl in ple_layers:
-        ple_emb[pl] = arch.ngram(pl).embed(ids_shard.cpu()).to(torch.bfloat16).contiguous()
 
     h_chunks = []
     for r0 in range(0, N_all, eval_bs):
@@ -662,27 +693,15 @@ def compute_teacher_ref_activations_shard(
             raw = arch.read_layer(l, read_pool)
             layer = arch.build_layer(l, raw=raw)
             del raw
-            for r0 in range(0, N_all, eval_bs):
-                r1 = min(N_all, r0 + eval_bs)
-                xb = h_buf[r0:r1].to(device, torch.bfloat16)
-                if l in ple_emb:
-                    layer.ple.ple_embedding.cur = ple_emb[l][r0:r1].to(device, torch.bfloat16)
-                    try:
-                        yb = layer(
-                            xb,
-                            position_embeddings=arch._pos_emb(r1 - r0, S),
-                            attention_mask=None,
-                            conv_mask=None,
-                            past_key_values=None,
-                            ple_input_ids=torch.zeros((r1 - r0, S), dtype=torch.long, device=device),
-                        )
-                        yb = yb[0] if isinstance(yb, (tuple, list)) else yb
-                    finally:
-                        layer.ple.ple_embedding.cur = None
-                else:
+            # Bounded per-layer host-table cache (handles Qwen4 PLE, DeepSeekV41 Engram, and HyV4Flash Engram
+            # with <= 256 MiB RAM, never materializing multi-GiB full-model ple_emb tensors).
+            with arch.ple_cache([l], ids_shard, max_bytes=256 << 20):
+                for r0 in range(0, N_all, eval_bs):
+                    r1 = min(N_all, r0 + eval_bs)
+                    xb = h_buf[r0:r1].to(device, torch.bfloat16)
                     yb = run_app(arch, layer, l, xb, ids_shard[r0:r1], app_idx, sched_info.is_looped)
-                h_buf[r0:r1].copy_(yb.cpu())
-                del xb, yb
+                    h_buf[r0:r1].copy_(yb.cpu())
+                    del xb, yb
             del layer
             if (app_idx + 1) % 16 == 0 or app_idx == n_apps - 1:
                 print(
@@ -791,14 +810,15 @@ def assemble_teacher_cache(
     va_sm: torch.Tensor,
     va_cats: list[str],
     ref_all: torch.Tensor,
-    ple_emb: dict[int, torch.Tensor],
+    ple_emb: dict[int, torch.Tensor] | None = None,
     *,
     meta_extra: dict[str, Any],
     guard_ids: torch.Tensor | None = None,
     guard_sm: torch.Tensor | None = None,
     guard_cats: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Assemble standard train/val (+ optional general guard_val) TeacherCache dictionary."""
+    """Assemble standard train/val (+ optional general guard_val) TeacherCache dictionary (zero saved ple_emb)."""
+    del ple_emb  # Host-table embeddings are computed on demand per microbatch during healing, never cached here.
     n_tr = int(tr_ids.shape[0])
     n_va = int(va_ids.shape[0])
     n_gu = int(guard_ids.shape[0]) if guard_ids is not None else 0
@@ -821,7 +841,7 @@ def assemble_teacher_cache(
             "row_cats": list(tr_cats),
             "row_tok_offs": _row_offs(tr_sm),
             "ref_final_act": ref_all[:tr_tok_n].contiguous(),
-            "ple_emb": {pl: t[:n_tr].contiguous() for pl, t in ple_emb.items()},
+            "ple_emb": {},
         },
         "val": {
             "ids": va_ids,
@@ -829,7 +849,7 @@ def assemble_teacher_cache(
             "row_cats": list(va_cats),
             "row_tok_offs": _row_offs(va_sm),
             "ref_final_act": ref_all[tr_tok_n : tr_tok_n + va_tok_n].contiguous(),
-            "ple_emb": {pl: t[n_tr : n_tr + n_va].contiguous() for pl, t in ple_emb.items()},
+            "ple_emb": {},
         },
         "meta": {
             "orig_dir": str(orig_dir),
@@ -852,9 +872,88 @@ def assemble_teacher_cache(
             "row_cats": list(guard_cats or ["general"] * n_gu),
             "row_tok_offs": _row_offs(guard_sm),
             "ref_final_act": ref_all[tr_tok_n + va_tok_n :].contiguous(),
-            "ple_emb": {pl: t[n_tr + n_va :].contiguous() for pl, t in ple_emb.items()},
+            "ple_emb": {},
         }
     return out_cache
+
+
+def teacher_cache_meta_path(cache_path: Path) -> Path:
+    """Return the lightweight JSON sidecar path alongside a ``teacher_cache_*.pt`` file."""
+    return cache_path.with_name(cache_path.name + ".meta.json")
+
+
+def load_teacher_cache(cache_path: Path) -> dict[str, Any]:
+    """Load a TeacherCache using read-only ``mmap=True`` when supported (shares pages across multi-GPU ranks)."""
+    try:
+        return torch.load(cache_path, weights_only=False, mmap=True)
+    except (TypeError, RuntimeError):
+        return torch.load(cache_path, weights_only=False)
+
+
+def save_teacher_cache(cache_obj: dict[str, Any], cache_path: Path) -> Path:
+    """Atomically write ``cache_path`` plus its tiny ``<cache>.meta.json`` sidecar."""
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
+    torch.save(cache_obj, tmp)
+    os.replace(tmp, cache_path)
+    st = cache_path.stat()
+    tr_obj = cache_obj.get("train")
+    train_sl = int(tr_obj["ids"].shape[1]) if (isinstance(tr_obj, dict) and "ids" in tr_obj) else None
+    meta_doc = {
+        "meta": dict(cache_obj.get("meta") or {}),
+        "has_guard_val": bool("guard_val" in cache_obj),
+        "train_seq_len": train_sl,
+        "cache_size_bytes": int(st.st_size),
+        "cache_mtime_ns": int(st.st_mtime_ns),
+    }
+    meta_p = teacher_cache_meta_path(cache_path)
+    meta_tmp = meta_p.with_name(f"{meta_p.name}.{os.getpid()}.tmp")
+    meta_tmp.write_text(json.dumps(meta_doc, sort_keys=True, indent=2) + "\n", encoding="utf-8")
+    os.replace(meta_tmp, meta_p)
+    return meta_p
+
+
+def _validate_teacher_cache_meta(
+    meta: Any,
+    *,
+    has_guard_val: bool,
+    train_seq_len: int | None,
+    expected_fingerprint: str | None = None,
+    expected_orig_dir: Path | None = None,
+    expected_seq_len: int | None = None,
+    expected_train_rows: int | None = None,
+    expected_val_rows: int | None = None,
+    expected_guard_path: Path | str | None = None,
+    expected_guard_rows: int | None = None,
+) -> bool:
+    if not (isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS):
+        return False
+    if expected_orig_dir is not None and meta.get("orig_fp") != _path_content_fingerprint(expected_orig_dir):
+        return False
+    if expected_fingerprint is not None and meta.get("fingerprint") != expected_fingerprint:
+        return False
+    if expected_seq_len is not None:
+        req_sl = meta.get("requested_seq_len")
+        if req_sl is not None:
+            if int(req_sl) != int(expected_seq_len):
+                return False
+        elif train_seq_len is not None and int(train_seq_len) != int(expected_seq_len):
+            return False
+    if expected_train_rows is not None and meta.get("requested_train_rows") is not None:
+        if int(meta["requested_train_rows"]) != int(expected_train_rows):
+            return False
+    if expected_val_rows is not None and meta.get("requested_val_rows") is not None:
+        if int(meta["requested_val_rows"]) != int(expected_val_rows):
+            return False
+    if expected_guard_path is not None:
+        if not has_guard_val:
+            return False
+        if meta.get("guard_fp") != _path_content_fingerprint(Path(expected_guard_path)):
+            return False
+        if expected_guard_rows is not None and meta.get("requested_guard_rows") is not None:
+            if int(meta["requested_guard_rows"]) != int(expected_guard_rows):
+                return False
+    return True
 
 
 def teacher_cache_is_current(
@@ -868,46 +967,57 @@ def teacher_cache_is_current(
     expected_guard_path: Path | str | None = None,
     expected_guard_rows: int | None = None,
 ) -> bool:
-    """Return True iff ``cache_path`` exists, carries current causal mask semantics, and matches model/fingerprint."""
+    """Return True iff ``cache_path`` exists, carries current causal mask semantics, and matches model/fingerprint.
+
+    Reads the 1 KB ``<cache_path>.meta.json`` sidecar when present and stat-matched (avoiding a multi-GB
+    ``torch.load`` double-load), falling back cleanly to ``load_teacher_cache`` for legacy sidecar-less files.
+    """
     if not cache_path.is_file():
         return False
+    meta_p = teacher_cache_meta_path(cache_path)
+    if meta_p.is_file():
+        try:
+            st = cache_path.stat()
+            sdoc = json.loads(meta_p.read_text(encoding="utf-8"))
+            if (
+                isinstance(sdoc, dict)
+                and int(sdoc.get("cache_size_bytes", -1)) == int(st.st_size)
+                and int(sdoc.get("cache_mtime_ns", -1)) == int(st.st_mtime_ns)
+            ):
+                return _validate_teacher_cache_meta(
+                    sdoc.get("meta"),
+                    has_guard_val=bool(sdoc.get("has_guard_val", False)),
+                    train_seq_len=sdoc.get("train_seq_len"),
+                    expected_fingerprint=expected_fingerprint,
+                    expected_orig_dir=expected_orig_dir,
+                    expected_seq_len=expected_seq_len,
+                    expected_train_rows=expected_train_rows,
+                    expected_val_rows=expected_val_rows,
+                    expected_guard_path=expected_guard_path,
+                    expected_guard_rows=expected_guard_rows,
+                )
+        except Exception:
+            pass
     try:
-        obj = torch.load(cache_path, weights_only=False)
+        obj = load_teacher_cache(cache_path)
     except Exception:
         return False
     if not isinstance(obj, dict):
         return False
-    meta = obj.get("meta")
-    if not (isinstance(meta, dict) and meta.get("mask_semantics") == _TEACHER_CACHE_MASK_SEMANTICS):
-        return False
-    if expected_orig_dir is not None and meta.get("orig_fp") != _path_content_fingerprint(expected_orig_dir):
-        return False
-    if expected_fingerprint is not None and meta.get("fingerprint") != expected_fingerprint:
-        return False
-    if expected_seq_len is not None:
-        req_sl = meta.get("requested_seq_len")
-        if req_sl is not None:
-            if int(req_sl) != int(expected_seq_len):
-                return False
-        else:
-            tr_obj = obj.get("train")
-            if isinstance(tr_obj, dict) and "ids" in tr_obj and int(tr_obj["ids"].shape[1]) != int(expected_seq_len):
-                return False
-    if expected_train_rows is not None and meta.get("requested_train_rows") is not None:
-        if int(meta["requested_train_rows"]) != int(expected_train_rows):
-            return False
-    if expected_val_rows is not None and meta.get("requested_val_rows") is not None:
-        if int(meta["requested_val_rows"]) != int(expected_val_rows):
-            return False
-    if expected_guard_path is not None:
-        if "guard_val" not in obj:
-            return False
-        if meta.get("guard_fp") != _path_content_fingerprint(Path(expected_guard_path)):
-            return False
-        if expected_guard_rows is not None and meta.get("requested_guard_rows") is not None:
-            if int(meta["requested_guard_rows"]) != int(expected_guard_rows):
-                return False
-    return True
+    tr_obj = obj.get("train")
+    train_sl = int(tr_obj["ids"].shape[1]) if (isinstance(tr_obj, dict) and "ids" in tr_obj) else None
+    return _validate_teacher_cache_meta(
+        obj.get("meta"),
+        has_guard_val=bool("guard_val" in obj),
+        train_seq_len=train_sl,
+        expected_fingerprint=expected_fingerprint,
+        expected_orig_dir=expected_orig_dir,
+        expected_seq_len=expected_seq_len,
+        expected_train_rows=expected_train_rows,
+        expected_val_rows=expected_val_rows,
+        expected_guard_path=expected_guard_path,
+        expected_guard_rows=expected_guard_rows,
+    )
 
 
 def build_teacher_cache(
@@ -935,7 +1045,7 @@ def build_teacher_cache(
     if cache_path is not None and cache_path.is_file():
         if teacher_cache_is_current(cache_path, expected_fingerprint=want_fp):
             print(f"[TeacherCache] Reusing verified cache: {cache_path}", flush=True)
-            return torch.load(cache_path, weights_only=False)
+            return load_teacher_cache(cache_path)
         print(
             f"[TeacherCache] Rebuilding stale/mismatched cache ({cache_path.name}): fingerprint or mask semantics changed",
             flush=True,
@@ -961,7 +1071,7 @@ def build_teacher_cache(
     else:
         all_ids = torch.cat([tr_ids, va_ids], dim=0).contiguous()
         all_sm = torch.cat([tr_sm, va_sm], dim=0).contiguous()
-    ref_all, ple_emb, st = compute_teacher_ref_activations_shard(
+    ref_all, _ple_emb, st = compute_teacher_ref_activations_shard(
         orig_dir, all_ids, all_sm, device=device, eval_bs=eval_bs, rank_label="1-gpu",
     )
     st_meta = dict(st)
@@ -973,14 +1083,11 @@ def build_teacher_cache(
     if guard_src is not None:
         st_meta["guard_fp"] = _path_content_fingerprint(Path(guard_src))
     cache_obj = assemble_teacher_cache(
-        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, ple_emb,
+        orig_dir, tr_ids, tr_sm, tr_cats, va_ids, va_sm, va_cats, ref_all, None,
         meta_extra=st_meta, guard_ids=gu_ids, guard_sm=gu_sm, guard_cats=gu_cats,
     )
     if cache_path is not None:
-        cache_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache_path.with_name(f"{cache_path.name}.{os.getpid()}.tmp")
-        torch.save(cache_obj, tmp)
-        os.replace(tmp, cache_path)
+        save_teacher_cache(cache_obj, cache_path)
     return cache_obj
 
 
@@ -1006,7 +1113,8 @@ def compute_exact_streaming_val_b0(
     N, S = int(ids.shape[0]), int(ids.shape[1])
     pred_len = S - 1
 
-    arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16)
+    arch = load_arch(orig_dir, device=device, dtype=torch.bfloat16, offload_experts="auto")
+    _configure_teacher_expert_offload(arch, device)
     sched_info = arch_schedule_info(arch)
     with HxFile(quant_path, device=device) as hx:
         a8_blk = a8_block_size_for(hx.meta.get("snapshot", "2.0"), hx.meta)
@@ -1041,35 +1149,23 @@ def compute_exact_streaming_val_b0(
                 layer = arch.build_layer(l, raw=raw)
                 del raw
                 _apply_hx_layer(arch, layer, l, hx, lin_names, activation="a8")
-                q_ple_l = None
-                if l in val_cache["ple_emb"]:
-                    with _hx_host_tables_ctx(arch, hx, l, (ids,), dtype=torch.bfloat16) as (handled_tbl, _):
-                        q_ple_l = (
-                            arch.ngram(l).embed(ids.cpu()).to(torch.bfloat16).contiguous()
-                            if handled_tbl
-                            else val_cache["ple_emb"][l]
-                        )
-                for r0 in range(0, N, eval_bs):
-                    r1 = min(N, r0 + eval_bs)
-                    xb = h_buf[r0:r1].to(device, torch.bfloat16)
-                    if q_ple_l is not None:
-                        layer.ple.ple_embedding.cur = q_ple_l[r0:r1].to(device, torch.bfloat16)
-                        try:
-                            yb = layer(
-                                xb,
-                                position_embeddings=arch._pos_emb(r1 - r0, S),
-                                attention_mask=None,
-                                conv_mask=None,
-                                past_key_values=None,
-                                ple_input_ids=torch.zeros((r1 - r0, S), dtype=torch.long, device=device),
-                            )
-                            yb = yb[0] if isinstance(yb, (tuple, list)) else yb
-                        finally:
-                            layer.ple.ple_embedding.cur = None
-                    else:
-                        yb = run_app(arch, layer, l, xb, ids[r0:r1], app_idx, sched_info.is_looped)
-                    h_buf[r0:r1].copy_(yb.cpu())
-                    del xb, yb
+                has_hx_tbl = bool(_layer_quant_table_names(arch, hx, l))
+                if has_hx_tbl:
+                    with _hx_host_tables_ctx(arch, hx, l, (ids,), dtype=torch.bfloat16):
+                        for r0 in range(0, N, eval_bs):
+                            r1 = min(N, r0 + eval_bs)
+                            xb = h_buf[r0:r1].to(device, torch.bfloat16)
+                            yb = run_app(arch, layer, l, xb, ids[r0:r1], app_idx, sched_info.is_looped)
+                            h_buf[r0:r1].copy_(yb.cpu())
+                            del xb, yb
+                else:
+                    with arch.ple_cache([l], ids, max_bytes=256 << 20):
+                        for r0 in range(0, N, eval_bs):
+                            r1 = min(N, r0 + eval_bs)
+                            xb = h_buf[r0:r1].to(device, torch.bfloat16)
+                            yb = run_app(arch, layer, l, xb, ids[r0:r1], app_idx, sched_info.is_looped)
+                            h_buf[r0:r1].copy_(yb.cpu())
+                            del xb, yb
                 ex_tmp = arch.experts(layer)
                 if ex_tmp is not None:
                     ex_tmp.__dict__.pop("forward", None)

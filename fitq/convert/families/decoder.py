@@ -45,12 +45,12 @@ class DecoderArch(FamilyAdapter):
     def new_layer(self, l: int) -> nn.Module:
         return self.Layer(self.tc, l)
 
-    def read_layer(self, l: int, pool=None) -> dict:
-        raw = super().read_layer(l, pool)
+    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
+        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts)
         shared_ex = raw.pop("_shared_experts", None)
         preserve = (
             frozenset(getattr(self, "expert_source_names", self.expert_tensor_names)(""))
-            if getattr(self, "expert_source", "copy") == "mmap"
+            if (not skip_routed_experts and getattr(self, "expert_source", "copy") == "mmap")
             else frozenset()
         )
         out = apply_checkpoint_transforms(raw, self.st, l, preserve_mmap_names=preserve)

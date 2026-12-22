@@ -1170,10 +1170,12 @@ def _hx_host_tables_ctx(
     max_bytes: int | None = None,
     permute_rows: bool = False,
     row_index_transform: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
+    row_cache: HxTableRowCache | None = None,
 ):
     """Bind on-demand ``hx.table_rows`` lookup for stored host tables on ``layer_idx``.
 
     Yields ``(handled_table_names, cache_or_None)``. Layers without tables yield ``([], None)``.
+    When ``row_cache`` is supplied, it is reused without clearing on exit (caller owns lifecycle).
     """
     quant_tnames = _layer_quant_table_names(arch, hx, layer_idx)
     if not quant_tnames:
@@ -1182,15 +1184,20 @@ def _hx_host_tables_ctx(
 
     quant_set = set(quant_tnames)
     _warm_table_code_params(hx, quant_tnames)
+    owns_cache = row_cache is None
     eff_max_b = int(DEFAULT_EVAL_TABLE_CACHE_BYTES if max_bytes is None else max(0, int(max_bytes)))
     per_shard_b = max(0, eff_max_b // max(1, len(quant_tnames))) if eff_max_b > 0 else 0
-    cache = HxTableRowCache(
-        hx,
-        dtype=dtype,
-        max_bytes=eff_max_b,
-        per_shard_cap_bytes=per_shard_b,
-        permute_rows=permute_rows,
-        row_index_transform=row_index_transform,
+    cache = (
+        row_cache
+        if row_cache is not None
+        else HxTableRowCache(
+            hx,
+            dtype=dtype,
+            max_bytes=eff_max_b,
+            per_shard_cap_bytes=per_shard_b,
+            permute_rows=permute_rows,
+            row_index_transform=row_index_transform,
+        )
     )
 
     # 1. Custom / generic architecture hook (e.g. lightweight test harnesses)
@@ -1199,7 +1206,8 @@ def _hx_host_tables_ctx(
             try:
                 yield list(handled), cache
             finally:
-                cache.clear()
+                if owns_cache:
+                    cache.clear()
         return
 
     # 2. Qwen4 / Flash-Next PLE n-gram sharded tables (arch.ngram(layer_idx))
@@ -1273,7 +1281,8 @@ def _hx_host_tables_ctx(
             finally:
                 ng._cache = orig_cache
                 ng._fetch_tensor = orig_fetch
-                cache.clear()
+                if owns_cache:
+                    cache.clear()
             return
 
     # 3. HyV4Flash / DeepSeekV41 Engram single-table per layer
@@ -1302,7 +1311,8 @@ def _hx_host_tables_ctx(
                 arch._read_engram_rows_np = orig_read
                 if orig_entry is not None:
                     arch._engram_row_cache[layer_idx] = orig_entry
-                cache.clear()
+                if owns_cache:
+                    cache.clear()
             return
 
         if ds_name in quant_set and hasattr(arch, "_fetch_engram_rows_np"):
@@ -1326,9 +1336,11 @@ def _hx_host_tables_ctx(
                 arch._fetch_engram_rows_np = orig_fetch_ds
                 if orig_entry is not None:
                     arch._engram_row_cache[layer_idx] = orig_entry
-                cache.clear()
+                if owns_cache:
+                    cache.clear()
             return
 
     # Fallback: architecture has quantized table tensor(s) we do not know how to bind -> leave unhandled so warning fires.
-    cache.clear()
+    if owns_cache:
+        cache.clear()
     yield [], None

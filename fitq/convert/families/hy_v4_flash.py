@@ -968,8 +968,9 @@ class HyV4FlashArch(FamilyAdapter):
         raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
-        pre_filled = {n for n, _ in layer.named_parameters() if n.startswith("mlp.experts.")}
+        pre_filled = set(self.expert_tensor_names(""))
         layer, _, _ = fill_module(self, layer, raw, f"layer {l}", plan_offload=False, pre_filled=pre_filled)
+        self._bind_experts(layer, l, set(), None)
         self.patch_layer(layer, l)
         return layer
 

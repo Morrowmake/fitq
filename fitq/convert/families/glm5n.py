@@ -133,16 +133,30 @@ class Glm5NextArch(DecoderArch):
             d["trim"] = self.trim
         return d
 
-    def _fill(self, mod: nn.Module, raw: dict, where: str, layer_idx: int = -1) -> nn.Module:
-        mod, offload_names, chunk_size = fill_module(self, mod, raw, where)
+    def _fill(
+        self,
+        mod: nn.Module,
+        raw: dict,
+        where: str,
+        layer_idx: int = -1,
+        *,
+        pre_filled: set[str] | None = None,
+        plan_offload: bool = True,
+    ) -> nn.Module:
+        mod, offload_names, chunk_size = fill_module(
+            self, mod, raw, where, pre_filled=pre_filled, plan_offload=plan_offload
+        )
         self._bind_experts(mod, layer_idx, offload_names, chunk_size)
         return mod
 
-    def build_layer(self, l: int, raw: dict | None = None) -> nn.Module:
-        raw = self.read_layer(l, self.read_pool) if raw is None else raw
+    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+        raw = self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)
-        return self._fill(layer, raw, f"layer {l}", layer_idx=l)
+        pre_filled = set(self.expert_tensor_names("")) if skip_routed_experts else None
+        return self._fill(
+            layer, raw, f"layer {l}", layer_idx=l, pre_filled=pre_filled, plan_offload=(not skip_routed_experts)
+        )
 
     def _uses_compression_mask(self) -> bool:
         """True on transformers >= 5.26.0 where ``glm5_next`` indexed_attention expects cumulative count masks."""
