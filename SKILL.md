@@ -41,7 +41,7 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 ## Step 2: Plain-English, Grounded Conversation
 
 **Communication Rules (CRITICAL):**
-- **Keep internal jargon behind the curtain:** Do **not** throw implementation terms (`Cholesky`, `CPU-BLAS`, `H_out`/`H_in`, `LDLQ`, `Hadamard blocks`, `KL`, `int8row`, `fla`, `causal_conv1d`, `s_row`) at non-technical users unless they ask for technical details. Translate concepts into plain outcomes: **quality, speed, GPU VRAM, system RAM, image support, and faster token generation**.
+- **Keep internal jargon behind the curtain:** Do **not** throw implementation terms (`Cholesky`, `CPU-BLAS`, `H_out`/`H_in`, `LDLQ`, `Hadamard blocks`, `KL`, `int8row`, `s_row`) at non-technical users unless they ask for technical details. Translate concepts into plain outcomes: **quality, speed, GPU VRAM, system RAM, image support, and faster token generation**.
 - **Open short and conversational (Turn 1):** Summarize what fits on their machine in 2–3 plain lines and ask an open-ended question about what they want (where they'll run it, how much context/quality they care about, and whether they want to tailor it to their own workload). **Do not dump a full CLI block or checklist on Turn 1.**
 - **Match a hands-off user's brevity:** If someone says *"just give me the best quant for my hardware"*, give **one** clear recommendation (leaving comfortable GPU VRAM headroom for context), a 2–3 line plain-English explanation, and ask only the 1–2 choices that genuinely change the output (e.g., image support or personal workload tuning). **Never silently drop Vision** (`--vision omit`) unless they say they don't need images — default `--vision fq6` is tiny (`~0.2–0.8 GB`).
 

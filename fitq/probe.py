@@ -4,8 +4,8 @@
 
 Detects GPU backend (CUDA / ROCm / Apple Silicon MPS / CPU), GPU names, count, VRAM,
 compute capability, FP64 throughput tier (1/2 datacenter vs 1/64 consumer/workstation),
-host RAM, ``/dev/shm``, target disk space, optional fast-kernel packages (``fla``,
-``causal_conv1d``, ``triton``), and GPU compilers (``nvcc``, ``hipcc``, Metal) in < 2 s
+host RAM, ``/dev/shm``, target disk space, Triton availability,
+and GPU compilers (``nvcc``, ``hipcc``, Metal) in < 2 s
 without allocating GPU memory.
 """
 from __future__ import annotations
@@ -445,6 +445,8 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
     else:
         rec_dev = "cpu"
 
+    from fitq.convert.runtime.ux import fast_gdn_requested
+    triton = _module_present("triton")
     return {
         "format": "fitq-probe/1",
         "platform": platform.system().lower(),
@@ -471,9 +473,8 @@ def probe_hardware(target_path: str | Path | None = None) -> dict[str, Any]:
         "disk_total_gib": disk_tot,
         "disk_free_gib": disk_free,
         "packages": {
-            "fla": _module_present("fla"),
-            "causal_conv1d": _module_present("causal_conv1d"),
-            "triton": _module_present("triton"),
+            "triton": triton,
+            "fast_gdn": triton and fast_gdn_requested(),
             "torch": torch_ver,
             "torch_cuda": torch_cuda_available,
         },
@@ -530,7 +531,7 @@ def format_probe_table(info: dict[str, Any]) -> str:
     d_t, d_f = info.get("disk_total_gib"), info.get("disk_free_gib")
     disk_s = f"{d_f:.1f} / {d_t:.1f} GiB free ({info.get('disk_path', '.')})" if (d_t is not None and d_f is not None) else "unknown"
     pkgs = info.get("packages") or {}
-    pkg_bits = [f"{k}={'yes' if pkgs.get(k) else 'no'}" for k in ("fla", "causal_conv1d", "triton")]
+    pkg_bits = [f"{k}={'yes' if pkgs.get(k) else 'no'}" for k in ("triton", "fast_gdn")]
     if pkgs.get("torch"):
         tc_tag = ""
         if info.get("backend") == "cuda" and pkgs.get("torch_cuda") is False:

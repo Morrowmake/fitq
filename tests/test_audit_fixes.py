@@ -550,16 +550,11 @@ def test_r2_medium_guards_prepacked_hout_ergo_pmvit_exact_stored_reader():
     assert "u" in ex_set and "u.weight" in ex_set
 
 
-def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
-    """Stress-test catch: hout_expect() must call arith_record() so environments with
-    flash-linear-attention / causal-conv1d installed accept their own H_out manifests,
-    while still refusing mismatched kernel versions or sums/experts modes."""
-    from fitq.convert import hout as fitq_hout
+def test_hout_expect_matches_arithmetic(tmp_path):
     from fitq.convert.cli_args import hout_expect
     from fitq.convert.sources import HoutSource, InputError
 
-    fake_arith = {"experts": "off", "sums": "split", "fla": "0.6.0", "causal_conv1d": "1.7.0"}
-    monkeypatch.setattr(fitq_hout, "arith_record", lambda experts, sums="ieee": dict(fake_arith))
+    fake_arith = {"experts": "off", "sums": "split"}
 
     model_id = {"model_type": "qwen3_5_moe", "config_sha256": "a" * 64}
     rows_text = {"ids_sha256": "b" * 64, "rows": 16, "seq_len": 512}
@@ -574,19 +569,13 @@ def test_hout_expect_matches_fast_deltanet_kernels(tmp_path, monkeypatch):
         "files": {},
     }), encoding="utf-8")
 
-    # Same fast-kernel environment -> PASS
+    # Same arithmetic -> PASS
     exp = hout_expect(model_id, rows_text, 0, None, experts="off", sums="split")
     assert exp["arith"] == fake_arith
     src = HoutSource(hdir, legacy=False, expect=exp, experts_optional=False)
     assert src.manifest["arith"] == fake_arith
 
-    # Mismatched fla version -> REFUSE
-    monkeypatch.setattr(
-        fitq_hout,
-        "arith_record",
-        lambda experts, sums="ieee": {"experts": "off", "sums": "split", "fla": "0.5.0", "causal_conv1d": "1.7.0"},
-    )
-    exp_bad = hout_expect(model_id, rows_text, 0, None, experts="off", sums="split")
+    exp_bad = hout_expect(model_id, rows_text, 0, None, experts="off", sums="ieee")
     with pytest.raises(InputError, match="arith"):
         HoutSource(hdir, legacy=False, expect=exp_bad, experts_optional=False)
 
@@ -1065,7 +1054,7 @@ def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
     from fitq import quantize as fq
     from fitq.convert.driver import resolve_moe_cover_stop_at
 
-    # Synthetic MoE model with E=256, top_k=8, hidden_size=2048 -> _auto_moe_coverage_rows = 256 (> 128 base)
+    # Synthetic MoE model with E=256, top_k=8, hidden_size=2048 with automatic coverage
     m = tmp_path / "moe_256e"
     m.mkdir()
     (m / "config.json").write_text(
@@ -1108,15 +1097,15 @@ def test_moe_auto_coverage_pool_not_truncated_and_stop_at_aligned(tmp_path):
         assert flag in argv, f"missing {flag} in {argv}"
         return argv[argv.index(flag) + 1]
 
-    # Case 1: Auto-sized coverage pool (FITQ 2.0-dev default 256 base + 256 extra)
+    # Case 1: Auto-sized coverage pool (FITQ 2.0-dev default 512 base + 512 extra)
     a1 = fq.parser().parse_args(["--model", str(m), "--bpw", "4.0", "--out", str(tmp_path / "out1"), "--device", "cpu", "--dry-run"])
     plan1 = fq.build_plan(a1)
     ing1 = next(s for s in plan1["stages"] if s["name"] == "ingest")["config"]
     conv1 = next(s for s in plan1["stages"] if s["name"] == "convert")["argv"]
-    assert ing1["rows"] == 256 and ing1["extra_coverage_rows"] == 256
+    assert ing1["rows"] == 512 and ing1["extra_coverage_rows"] == 512
     cap1 = float(_arg_val(conv1, "--moe-cover-cap"))
     # Driver slicing formula: extra = int(round((cap - 1.0) * calib_n))
-    assert int(round((cap1 - 1.0) * 256)) == 256
+    assert int(round((cap1 - 1.0) * ing1["rows"])) == ing1["extra_coverage_rows"]
     assert int(_arg_val(conv1, "--moe-cover-n")) == 4096
 
     # Case 2: Explicit --coverage-rows 300 with --calib-rows 128

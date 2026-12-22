@@ -75,7 +75,8 @@ pip install -e .
 
 > **First-run encoder compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA/HIP trellis encoder kernels via `nvcc`/`hipcc` + `ninja` (or Metal shaders on macOS) and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
 
-> **Optional fast kernels for hybrid linear-attention / DeltaNet / Mamba models:** Conversion works out of the box via PyTorch's reference fallback, but installing `pip install flash-linear-attention causal-conv1d` significantly speeds up linear-attention/SSM layers during `H_out` backward passes, sensitivity probing, and activation capture. (`fitq probe` and `fitq convert` automatically check for both and print an advisory if either is missing.)
+> **Hybrid linear attention** uses built-in Triton kernels for supported gated delta rule and causal convolution operations.
+> Linux CUDA wheels of PyTorch normally include Triton. Without it, FITQ uses PyTorch reference operations, which can require more memory.
 
 ### Hardware Sizing Matrix
 

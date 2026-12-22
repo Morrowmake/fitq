@@ -185,3 +185,15 @@ def test_chunked_hout_per_layer_carry_unlink_bounds_peak_files_and_mid_chunk_res
         experts="off", row_chunk=2, sums="ieee", log=lambda *_: None,
     )
     _assert_hout_bit_exact(out_ref, out_res, L)
+
+
+def test_dense_row_threads_ignore_optional_packages(tmp_path, monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    arch = load_arch(_make_tiny_dense_model(tmp_path, n_layers=1), device="cpu")
+    ids = torch.arange(32).reshape(2, 16)
+    monkeypatch.setitem(sys.modules, "fla.ops.gated_delta_rule", SimpleNamespace(chunk_gated_delta_rule=pytest.fail))
+    fq_hout.build(arch, ids, tmp_path / "rows", row_threads=2, experts="off",
+                  text={"text_id": "rows", "ids_sha256": ids_sha256(ids), "rows": 2})
+    assert (tmp_path / "rows/layer000.pt").is_file()

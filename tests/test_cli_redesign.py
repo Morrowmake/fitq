@@ -157,7 +157,7 @@ def test_fitq_probe_json_and_table_and_mps_mock(monkeypatch):
     assert doc["recommended_device"] in ("cuda", "mps", "cpu")
     assert isinstance(doc["gpus"], list)
     assert isinstance(doc["packages"], dict)
-    for k in ("fla", "causal_conv1d", "triton"):
+    for k in ("triton", "fast_gdn"):
         assert isinstance(doc["packages"][k], bool)
     assert isinstance(doc["compilers"], dict)
 

@@ -254,3 +254,29 @@ def test_install_fast_gdn_redirects_chunk_gated_delta_rule_away_from_external_ke
         "torch_chunk_gated_delta_rule": False,
         "chunk_gated_delta_rule": False,
     }
+
+
+@pytest.mark.parametrize("width,act", [(4, None), (4, "swish"), (9, "silu")])
+@pytest.mark.parametrize("prebound", [False, True])
+def test_install_conv_cpu_reference(monkeypatch, width, act, prebound):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(gdn_fast, "_HAS_TRITON", True)
+    monkeypatch.setenv("FITQ_FAST_GDN", "1")
+    mod = SimpleNamespace(causal_conv1d_fn=pytest.fail if prebound else None)
+    assert gdn_fast.install_fast_gdn(mod)["causal_conv1d_fn"]
+    x, w, b = torch.randn(2, 5, 13), torch.randn(5, width), torch.randn(5)
+    got = mod.causal_conv1d_fn(x, w, bias=b, activation=act)
+    assert torch.equal(got, _ref_causal_conv1d(x, w, b, act))
+    assert not gdn_fast.install_fast_gdn(mod)["causal_conv1d_fn"]
+
+
+def test_disabled_fast_kernels_keep_reference_conv_callable(monkeypatch):
+    from types import SimpleNamespace
+
+    monkeypatch.setenv("FITQ_FAST_GDN", "0")
+    mod = SimpleNamespace(causal_conv1d_fn=pytest.fail)
+    assert not any(gdn_fast.install_fast_gdn(mod).values())
+    x, w = torch.randn(2, 5, 13), torch.randn(5, 4)
+    got = mod.causal_conv1d_fn(x, w, activation="relu")
+    assert torch.equal(got, _ref_causal_conv1d(x, w).relu())

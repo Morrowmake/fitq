@@ -267,7 +267,7 @@ def has_linear_attention_layers(st: Any = None, cfg_json: dict | None = None) ->
 
 
 def linear_attention_dependency_warning(st: Any = None, cfg_json: dict | None = None) -> str | None:
-    """Return a 1-line advisory if a linear-attention/SSM/short-conv model is missing ``fla`` or ``causal_conv1d``."""
+    """Describe the built-in kernel requirements for recurrent models."""
     from fitq.convert.runtime.ux import format_fast_kernel_speedup_tip
 
     return format_fast_kernel_speedup_tip(st=st, cfg_json=cfg_json)

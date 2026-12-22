@@ -75,8 +75,12 @@ def _is_truthy_config_val(val: Any) -> bool:
     return True
 
 
+def fast_gdn_requested() -> bool:
+    return os.environ.get("FITQ_FAST_GDN", "1").strip().lower() not in ("0", "false", "off", "no")
+
+
 def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None) -> str | None:
-    """Return a friendly 1-line speedup tip if a linear-attention/SSM/short-conv model lacks ``fla`` or ``causal_conv1d``."""
+    """Explain the reference path when built-in kernels are unavailable."""
     mem = (getattr(st, "memory", None) if st is not None else None) or {}
     arch = (getattr(st, "arch", None) if st is not None else None) or {}
     extra_rec_lt = frozenset(str(x).lower() for x in (mem.get("recurrent_layer_types") or ()))
@@ -85,8 +89,7 @@ def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None)
         s = str(lt).lower()
         return s in extra_rec_lt or any(tok in s for tok in _RECURRENT_LAYER_TOKENS)
 
-    needs_fla = False
-    needs_cc1d = False
+    needs_kernel = False
 
     if isinstance(cfg_json, dict):
         tc_key = arch.get("text_config")
@@ -100,46 +103,30 @@ def format_fast_kernel_speedup_tip(st: Any = None, cfg_json: dict | None = None)
         if isinstance(tc, dict):
             ltypes = tc.get("layer_types")
             if isinstance(ltypes, list) and any(_is_rec_lt(lt) for lt in ltypes):
-                needs_fla = needs_cc1d = True
+                needs_kernel = True
             if any(tc.get(k) is not None for k in (*_LINEAR_ATTN_KEYS, *_SSM_KEYS)):
-                needs_fla = needs_cc1d = True
+                needs_kernel = True
             for k, v in tc.items():
                 kl = str(k).lower()
                 if not _is_truthy_config_val(v):
                     continue
                 if any(tok in kl for tok in _RECURRENT_KEY_TOKENS):
-                    needs_fla = needs_cc1d = True
+                    needs_kernel = True
                 if kl in _CONV1D_KEYS:
-                    needs_cc1d = True
+                    needs_kernel = True
 
     if st is not None:
         arch_lt = arch.get("layer_types") or {}
         if any(_is_rec_lt(k) for k in arch_lt) or extra_rec_lt:
-            needs_fla = needs_cc1d = True
+            needs_kernel = True
         if arch.get("conv_mask"):
-            needs_cc1d = True
+            needs_kernel = True
 
-    if not needs_fla and not needs_cc1d:
+    if not needs_kernel or not fast_gdn_requested() or _module_spec_present("triton"):
         return None
-    missing: list[str] = []
-    if needs_fla and not _module_spec_present("fla"):
-        missing.append("flash-linear-attention")
-    if needs_cc1d and not _module_spec_present("causal_conv1d"):
-        missing.append("causal-conv1d")
-    if not missing:
-        return None
-    missing_str = " and ".join(missing)
-    if needs_fla:
-        return (
-            f"Tip: this model uses linear-attention / recurrent (DeltaNet/KDA/Mamba) layers and optional fast-kernel "
-            f"package(s) ({missing_str}) are not installed — PyTorch fallback works but is significantly slower; "
-            f"installing `pip install flash-linear-attention causal-conv1d` speeds up linear-attention calibration "
-            f"~5-6x and cuts VRAM ~45%."
-        )
     return (
-        f"Tip: this model uses causal 1D short-convolution / SSM layers and optional fast-kernel package "
-        f"({missing_str}) is not installed — PyTorch fallback works but is slower; "
-        f"installing `pip install causal-conv1d` speeds up calibration and evaluation."
+        "Tip: Triton is missing. PyTorch fallback for linear attention or causal convolution "
+        "may use more memory and run slower. Install Triton for supported GPUs with `pip install triton`."
     )
 
 

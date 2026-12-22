@@ -129,25 +129,13 @@ def test_quantize_cli_defaults_and_ephemeral_signature_invariance(tmp_path: Path
 
 
 def test_linear_attention_one_line_speedup_tip(monkeypatch):
-    import importlib.util
     from types import SimpleNamespace
 
-    orig_fs = importlib.util.find_spec
-
-    def _mock_specs(*, has_fla: bool, has_cc1d: bool):
-        def _fake(name: str, package=None):
-            if name == "fla":
-                return object() if has_fla else None
-            if name == "causal_conv1d":
-                return object() if has_cc1d else None
-            return orig_fs(name, package)
-        monkeypatch.setattr(importlib.util, "find_spec", _fake)
-
-    _mock_specs(has_fla=False, has_cc1d=False)
+    monkeypatch.delenv("FITQ_FAST_GDN", raising=False)
+    monkeypatch.setattr(ux, "_module_spec_present", lambda name: False)
     tip = fq_mem.linear_attention_dependency_warning(None, {"layer_types": ["linear_attention", "full_attention"]})
     assert tip is not None and "\n" not in tip
-    assert "flash-linear-attention" in tip and "causal-conv1d" in tip
-    assert "~5-6x" in tip and "~45%" in tip
+    assert "pip install triton" in tip
 
     # Generic conv1d / SSM / gated_delta / linear_attn / mamba config-key detection in ux.py
     for conv_cfg in (
@@ -156,24 +144,22 @@ def test_linear_attention_one_line_speedup_tip(monkeypatch):
         {"text_config": {"conv_kernel": 4, "num_hidden_layers": 24}},
     ):
         ctip = ux.format_fast_kernel_speedup_tip(None, conv_cfg)
-        assert ctip is not None and "\n" not in ctip and "causal-conv1d" in ctip
-    # Declarative conv_mask in ModelSettings (e.g. short-conv hybrid models) triggers causal-conv1d tip
+        assert ctip is not None and "\n" not in ctip and "pip install triton" in ctip
+    # Declarative conv_mask in ModelSettings (e.g. short-conv hybrid models) triggers pip install triton tip
     st_conv = SimpleNamespace(arch={"conv_mask": "create_recurrent_attention_mask"}, memory={})
     ctip_st = ux.format_fast_kernel_speedup_tip(st_conv, {"num_hidden_layers": 24})
-    assert ctip_st is not None and "\n" not in ctip_st and "causal-conv1d" in ctip_st
-    # Conv-only config stays silent once causal_conv1d is installed (even without fla)
-    _mock_specs(has_fla=False, has_cc1d=True)
+    assert ctip_st is not None and "\n" not in ctip_st and "pip install triton" in ctip_st
+    monkeypatch.setattr(ux, "_module_spec_present", lambda name: name == "triton")
     assert ux.format_fast_kernel_speedup_tip(None, {"conv_kernel": 4}) is None
     assert ux.format_fast_kernel_speedup_tip(st_conv, {"num_hidden_layers": 24}) is None
-    # Generic linear_attn / gated_delta / mamba keys include causal-conv1d and flash-linear-attention
-    _mock_specs(has_fla=False, has_cc1d=False)
+    monkeypatch.setattr(ux, "_module_spec_present", lambda name: False)
     for rec_cfg in (
         {"linear_attn_heads": 16},
         {"gated_delta_heads": 16},
         {"mamba_expand": 2},
     ):
         rtip = ux.format_fast_kernel_speedup_tip(None, rec_cfg)
-        assert rtip is not None and "\n" not in rtip and "causal-conv1d" in rtip and "flash-linear-attention" in rtip
+        assert rtip is not None and "\n" not in rtip and "pip install triton" in rtip
     # Plain standard transformer stays silent
     assert ux.format_fast_kernel_speedup_tip(None, {"num_hidden_layers": 32, "hidden_size": 4096}) is None
 
