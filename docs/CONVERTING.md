@@ -75,7 +75,8 @@ pip install -e .
 
 > **First-run encoder compile:** On the first GPU conversion, FITQ automatically JIT-compiles its CUDA/HIP trellis encoder kernels via `nvcc`/`hipcc` + `ninja` (or Metal shaders on macOS) and caches them in `~/.cache/fitq/torch_ext` (takes ~30–60 seconds once, then instant on subsequent runs).
 
-> **Optional fast kernels for hybrid linear-attention / DeltaNet / Mamba models:** Conversion works out of the box via PyTorch's reference fallback, but installing `pip install flash-linear-attention causal-conv1d` significantly speeds up linear-attention/SSM layers during `H_out` backward passes, sensitivity probing, and activation capture. (`fitq probe` and `fitq convert` automatically check for both and print an advisory if either is missing.)
+> **Hybrid linear attention** uses built-in Triton kernels for supported gated delta rule and causal convolution operations.
+> Linux CUDA wheels of PyTorch normally include Triton. Without it, FITQ uses PyTorch reference operations, which can require more memory.
 
 ### Hardware Sizing Matrix
 
@@ -90,7 +91,7 @@ pip install -e .
   - **NVIDIA CUDA:** Ampere (`sm_80`/`sm_86`: RTX 3090, A100, CMP 170HX), Ada (`sm_89`: RTX 4090), Hopper (`sm_90`: H100/H200), and Blackwell (`sm_120`/`sm_121`: RTX 5090, RTX PRO 6000, B200, GB10).
   - **AMD ROCm / HIP:** Wave32 GPUs (`RDNA3` / `RDNA4`) with ROCm PyTorch + `hipcc` (CDNA Wave64 GPUs are not supported and are refused explicitly).
   - **Apple Silicon (`MPS`):** Bit-exact Metal trellis encoder via `pip install -e ".[mps]"`.
-- **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq convert` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into the output safetensors shards — disabling crash-resume during final assembly).
+- **Disk tip:** `<out>.work` holds temporary hidden states and per-layer checkpoints during conversion. Put `--work` on a fast local SSD; `fitq convert` deletes `<out>.work` automatically once final verification passes (pass `--keep-work` if you want to inspect or reuse it, or `--low-disk-resumeoff` on tight storage to delete each `work/layers/*.pt` file immediately after copying it into the output safetensors shards — disabling crash-resume during final assembly).
 - **Giant MoE layers (`> 64 GB/layer`):** Routed MoE expert weights are automatically memory-mapped in host RAM on POSIX and streamed in bounded chunks (`<= 4 GiB` per chunk) to GPU whenever a single layer's experts exceed available GPU VRAM headroom, with zero overhead when a layer fits on GPU.
 
 ---
@@ -438,7 +439,7 @@ Run `fitq convert --help` for everyday flags, or `fitq convert --help-all` for a
 | `--single-node` | off | Opt-in uncapped wide input Hadamard blocks **strictly for 1-GPU non-TP serving** (default caps cut inputs at `128` for universal multi-node TP) |
 | `--vision` / `--drafter` (`--mtp`) | `fq6` / `fq6` | VLM vision (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) and built-in MTP drafter (`fq6` \| `fq4` \| `fq5` \| `int8` \| `exact` \| `omit`) |
 | `--table` / `--embedding` / `--head` | *(required on table models)* / `int8row` / `auto` | Host lookup tables (`exact` \| `int8` \| `fq2..fq6`, explicitly required when model has PLE/Engram tables), token embeddings (`int8row` \| `fq2..fq6` \| `exact`), and `lm_head` (`plain8` \| `fq6` \| `exact`) |
-| `--work` / `--keep-work` / `--low-disk` / `--max-ram` | `<out>.work` / off / off / auto | Scratch path, work retention, tight-disk streaming cleanup, and optional host RAM cap (`64G`) |
+| `--work` / `--keep-work` / `--low-disk-resumeoff` / `--max-ram` | `<out>.work` / off / off / auto | Scratch path, work retention, reduced disk use with limited crash recovery during final assembly, and optional host RAM cap (`64G`) |
 | `--dry-run` | off | Validate inputs and print stage plan JSON without running |
 
 ### Most-Used `fitq eval` Flags

@@ -327,15 +327,24 @@ def _symbols_to_words_torch(sym: torch.Tensor, kS: int) -> torch.Tensor | None:
     return None
 
 
-def _pack_fine_words_torch(fp: torch.Tensor, f_bits: int) -> torch.Tensor | None:
+def _invalid_pack(bits, status):
+    if status is None:
+        return bool(bits)
+    status.bitwise_or_(bits.to(status.dtype))
+    return False
+
+
+def _pack_fine_words_torch(fp: torch.Tensor, f_bits: int, status=None) -> torch.Tensor | None:
     """Bit-exact PyTorch (CPU or CUDA) planar fine packer: fp int64 [B, n_steps] -> int32 [B, W_f] (or None on bad bits)."""
     import torch
 
     B, n_steps = fp.shape
     lim = (1 << f_bits) - 1
     bad_mask = (~(lim | (lim << 4) | (lim << 8) | (lim << 12))) & 0xFFFFFFFF
-    if bool((fp & bad_mask).any()):
+    if _invalid_pack((fp & bad_mask).any(), status):
         return None
+    if status is not None:
+        fp = fp & ~bad_mask
     fw = (fp & 0xF) | ((fp & 0xF0) << 4) | ((fp & 0xF00) << 8) | ((fp & 0xF000) << 12)
     if f_bits == 1:
         ng, rem = divmod(n_steps, 8)
@@ -376,7 +385,7 @@ def _pack_fine_words_torch(fp: torch.Tensor, f_bits: int) -> torch.Tensor | None
     return None
 
 
-def _pack_ring_torch(st: torch.Tensor, L: int, kS: int) -> torch.Tensor | None:
+def _pack_ring_torch(st: torch.Tensor, L: int, kS: int, status=None) -> torch.Tensor | None:
     """Validate tail-biting ring and pack coarse words on ``st.device``; returns None to fall back to CPU."""
     import torch
 
@@ -385,12 +394,12 @@ def _pack_ring_torch(st: torch.Tensor, L: int, kS: int) -> torch.Tensor | None:
         return None
     mS = (1 << kS) - 1
     mH = (1 << max(L - kS, 0)) - 1
-    if bool(((st < 0) | ((st >> L) != 0) | ((st >> kS) != (torch.roll(st, 1, dims=1) & mH))).any()):
+    if _invalid_pack(((st < 0) | ((st >> L) != 0) | ((st >> kS) != (torch.roll(st, 1, dims=1) & mH))).any(), status):
         return None
     return _symbols_to_words_torch(st & mS, kS)
 
 
-def _pack_rows_torch(states: torch.Tensor, cc, R: int, d: int):
+def _pack_rows_torch(states: torch.Tensor, cc, R: int, d: int, *, status=None):
     """Bit-exact device packer for packedrow states [R, d/V] -> np.uint32 [R, rw], or None to fall back to CPU."""
     import numpy as np
     import torch
@@ -401,15 +410,15 @@ def _pack_rows_torch(states: torch.Tensor, cc, R: int, d: int):
     ns = 256 // cc.V
     parts_i32: list[torch.Tensor] = []
     if cc.pm.is_split:
-        if bool(((states < 0) | ((states >> 48) != 0)).any()):
+        if _invalid_pack(((states < 0) | ((states >> 48) != 0)).any(), status):
             return None
         kS_c, f_bits = int(cc.pm.kS_c), int(cc.pm.f_bits)
 
         def _pack_seg_split(seg: torch.Tensor) -> torch.Tensor | None:
-            wc = _pack_ring_torch(seg & 0xFFFFFFFF, cc.L, kS_c)
+            wc = _pack_ring_torch(seg & 0xFFFFFFFF, cc.L, kS_c, status)
             if wc is None:
                 return None
-            wf = _pack_fine_words_torch((seg >> 32) & 0xFFFF, f_bits)
+            wf = _pack_fine_words_torch((seg >> 32) & 0xFFFF, f_bits, status)
             if wf is None:
                 return None
             return torch.cat((wc, wf), dim=1)
@@ -426,16 +435,19 @@ def _pack_rows_torch(states: torch.Tensor, cc, R: int, d: int):
             parts_i32.append(tw)
     else:
         if nf:
-            pw = _pack_ring_torch(states[:, :nf * ns].reshape(R * nf, ns), cc.L, cc.kS)
+            pw = _pack_ring_torch(states[:, :nf * ns].reshape(R * nf, ns), cc.L, cc.kS, status)
             if pw is None:
                 return None
             parts_i32.append(pw.reshape(R, nf * pw.shape[1]))
         if r:
-            tw = _pack_ring_torch(states[:, nf * ns:].contiguous(), cc.L, cc.kS)
+            tw = _pack_ring_torch(states[:, nf * ns:].contiguous(), cc.L, cc.kS, status)
             if tw is None:
                 return None
             parts_i32.append(tw)
     out_i32 = parts_i32[0] if len(parts_i32) == 1 else torch.cat(parts_i32, dim=1)
+    if status is not None:
+        # Speculative words must stay private until the caller checks status.
+        return out_i32
     return np.ascontiguousarray(out_i32.contiguous().cpu().numpy()).view(np.uint32)
 
 

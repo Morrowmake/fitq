@@ -277,6 +277,20 @@ def test_scored_token_domain_weighting_fisher_blended_and_hout():
     assert meta["sha256"] == hout_domain_scales_sha256(scales)
 
 
+def test_stale_domain_weighting_cli_flags_removed():
+    """Disproved --domain-weighting / --hout-domain-weighting CLI flags must be rejected across all stage parsers."""
+    from fitq.budget.fisher_sens import parser as fisher_parser
+    from fitq.convert.cli_args import parser as driver_parser
+
+    for p, argv in (
+        (driver_parser(), ["--model", "M", "--text", "T", "--out", "O", "--hout-domain-weighting", "auto"]),
+        (fisher_parser(), ["--model", "M", "--text", "T", "--out", "O", "--domain-weighting", "auto"]),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            p.parse_args(argv)
+        assert exc.value.code != 0
+
+
 # ---------------------------------------------------------------------------
 # 4. Isolated MoE coverage top-up (OnlineExpertTap AND ExpertTap!)
 # ---------------------------------------------------------------------------

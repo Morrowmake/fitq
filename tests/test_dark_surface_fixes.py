@@ -7,7 +7,7 @@
   3. All-zero dense linears in round_dense / protect.table / plan_dense_tasks / assemble_dense_tasks.
   4. Complete TP-sharded suffix tables in hadamard.py + CI audit of all fitq/format/models/*.json linear_roles.
   5. Qwen35Arch / DecoderArch.build_layer preserves native FP32 for A_log / dt_bias / e_score_correction_bias.
-  6. fitq quantize --low-disk / --keep-work / --defer-work-cleanup crash-resume plan_signature stability.
+  6. fitq quantize --low-disk-resumeoff / --keep-work / --defer-work-cleanup crash-resume plan_signature stability.
   7. automap.inspect_model applies Ergo BF16 transpose on shared_up/down_proj and non-blockfp up/down_proj.
   8. Consistent --quality max behavior with --bits / --width-map across plan.py and quantize.py.
   9. hout_run.py resolves segment="auto" and row_chunk="auto" via hout.chunk_plan / hout.segment_plan.
@@ -631,7 +631,7 @@ def test_bug5_decoder_arch_preserves_native_fp32_params():
 
 # ---------------------------------------------------------------------------------------------------- Bug 6
 def test_bug6_quantize_low_disk_resume_signature_stable(tmp_path, capsys):
-    """Adding --low-disk (or toggling --keep-work) preserves fitq quantize plan_signature for crash-resume."""
+    """Adding --low-disk-resumeoff (or toggling --keep-work) preserves fitq quantize plan_signature for crash-resume."""
     from fitq import quantize as fq_quantize
 
     mdir = tmp_path / "m_sig"
@@ -679,7 +679,7 @@ def test_bug6_quantize_low_disk_resume_signature_stable(tmp_path, capsys):
         return json.loads(cap.out)
 
     p_def = _plan()
-    p_low = _plan("--low-disk")
+    p_low = _plan("--low-disk-resumeoff")
     p_keep = _plan("--keep-work")
     p_bits3 = _plan("--bits", "3")
 
@@ -688,11 +688,11 @@ def test_bug6_quantize_low_disk_resume_signature_stable(tmp_path, capsys):
     sig_keep = fq_quantize.plan_signature(p_keep)
     sig_b3 = fq_quantize.plan_signature(p_bits3)
 
-    assert sig_def == sig_low, "--low-disk must not break resume plan_signature"
+    assert sig_def == sig_low, "--low-disk-resumeoff must not break resume plan_signature"
     assert sig_def == sig_keep, "--keep-work must not break resume plan_signature"
-    # Confirm --low-disk IS still present in convert argv (just stripped from signature)
+    # Confirm --low-disk-resumeoff IS still present in convert argv (just stripped from signature)
     conv_low = next(s["argv"] for s in p_low["stages"] if s["name"] == "convert")
-    assert "--low-disk" in conv_low
+    assert "--low-disk-resumeoff" in conv_low
     # Planted-fault control: real quantization change MUST change signature
     assert sig_def != sig_b3
 
@@ -961,4 +961,6 @@ def test_bug10_mtp_fc_normalized_and_excluded_from_text_vram(tmp_path):
 
     # 2. Verify assembly.py normalizes mtp_fc alongside mtp_experts to "mtp"
     assembly_src = (Path(__file__).resolve().parent.parent / "fitq" / "convert" / "assembly.py").read_text(encoding="utf-8")
-    assert 'role="mtp" if role in ("mtp_experts", "mtp_fc") else role' in assembly_src
+    assert 'exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role' in assembly_src
+    assert "_exact_stream(arch.ck, k, exact_role)" in assembly_src
+    assert "role=exact_role," in assembly_src

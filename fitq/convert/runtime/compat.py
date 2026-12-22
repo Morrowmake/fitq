@@ -128,6 +128,15 @@ def _fp32_mods():
     )
 
 
+def disable_matmul_tf32() -> None:
+    """Request IEEE FP32 matmuls without changing cuDNN convolution or RNN settings."""
+    # The public setter synchronizes both generations of cuBLAS precision flags.
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("highest")
+    else:
+        torch.backends.cuda.matmul.allow_tf32 = False
+
+
 def set_ieee_fp32(set_: bool = True) -> dict[str, str]:
     """Set (if ``set_``) and read IEEE FP32 precision state (TF32 off everywhere).
 

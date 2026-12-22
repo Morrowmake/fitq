@@ -484,10 +484,14 @@ def test_hy_v4_flash_forward_capture_hout_and_planted_faults(tmp_path):
             cap.row_done(0)
         h_out = cap.result()
         assert "experts" in h_out
-        # Latent expert output stats Rd / Ad have width D_lat = 128 -> 1 block of 128
-        assert tuple(h_out["experts"]["Ad"].shape) == (1, 128, 128)
-        assert tuple(h_out["experts"]["Rd"].shape) == (4, 1, 128, 128)
-        assert h_out["experts"]["Ad"].abs().sum() > 0
+        # Latent expert output stats Rd / Ad have width D_lat = 128 -> 1 packed upper-tri block (128*129//2 = 8256)
+        from fitq.convert.hout_plan import unpack_expert_blocks
+        assert tuple(h_out["experts"]["Ad"].shape) == (1, 8256)
+        assert tuple(h_out["experts"]["Rd"].shape) == (4, 1, 8256)
+        ex_sq = unpack_expert_blocks(h_out["experts"])
+        assert tuple(ex_sq["Ad"].shape) == (1, 128, 128)
+        assert tuple(ex_sq["Rd"].shape) == (4, 1, 128, 128)
+        assert ex_sq["Ad"].abs().sum() > 0
         assert "mlp.routed_expert_down_proj" in h_out["dense"]
         assert "mlp.routed_expert_up_proj" in h_out["dense"]
         assert "engram_layer.value_proj" in h_out["dense"]

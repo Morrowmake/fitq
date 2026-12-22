@@ -213,6 +213,79 @@ def _resolve_standin_expert_batch(N: int, K: int, expert_batch: int, dev: torch.
     return step
 
 
+class _ExpertTransfers:
+    """Two bounded host slots. Fence both directions before reuse or publication."""
+
+    def __init__(self, source, dev, step, single):
+        self.dev = dev
+        self.slots = []
+        self.pending = {}
+        self.native = False
+        if (source.device.type != "cpu" or dev.type != "cuda" or source.dtype != torch.bfloat16
+                or not source.is_contiguous() or torch.version.hip or torch.cuda.get_device_capability(dev)[0] < 8):
+            return
+        tile = source[:step]
+        size = tile.numel() * tile.element_size()
+        free, _ = _cap_mem_get_info(dev)
+        if not size or free < (1 << 30) + 18 * size:
+            return
+        self.native = True
+        from fitq.convert.runtime.compat import is_unified_memory_device
+        if not single or len(source) <= step or size > (128 << 20) or is_unified_memory_device(dev):
+            return
+        from fitq.convert.runner import available_host_ram_bytes
+        if (available_host_ram_bytes(fallback=0) or 0) < (2 << 30) + 4 * size * torch.cuda.device_count():
+            return
+        if os.name != "posix":
+            return
+        import resource
+        limit = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+        if limit != resource.RLIM_INFINITY and limit < 4 * size:
+            return
+        try:
+            self.slots = [(torch.empty_like(tile, pin_memory=True), torch.empty_like(tile, pin_memory=True))
+                          for _ in range(2)]
+        except torch.OutOfMemoryError:
+            self.slots = []
+            return
+        self.upload = torch.cuda.Stream(device=dev)
+        self.download = torch.cuda.Stream(device=dev)
+
+    def drain(self, slot):
+        if slot in self.pending:
+            event, dst = self.pending.pop(slot)
+            event.synchronize()
+            dst.copy_(self.slots[slot][1][:len(dst)])
+
+    def load(self, slot, src):
+        if not self.native:
+            return src.to(self.dev, dtype=torch.float32)
+        if self.slots:
+            self.drain(slot)
+            src = self.slots[slot][0][:len(src)].copy_(src)
+            compute = torch.cuda.current_stream(self.dev)
+            with torch.cuda.stream(self.upload):
+                native = src.to(self.dev, non_blocking=True)
+            compute.wait_stream(self.upload)
+            native.record_stream(compute)
+            return native.float()
+        return src.to(self.dev).float()
+
+    def store(self, slot, dst, q):
+        if self.slots:
+            self.download.wait_stream(torch.cuda.current_stream(self.dev))
+            with torch.cuda.stream(self.download):
+                self.slots[slot][1][:len(dst)].copy_(q, non_blocking=True)
+                q.record_stream(self.download)
+                self.pending[slot] = (self.download.record_event(), dst)
+        else:
+            dst.copy_(q.to(dst.device, dtype=dst.dtype))
+
+
+def _expert_weights(W, specs, **kwargs):
+    return _rotated_standin_3d_multi(W, specs, weights_only=True, **kwargs)
+
+
 def _rotated_standin_3d_multi(
     W3: torch.Tensor,
     specs: list[tuple[float, float | None]],
@@ -224,7 +297,8 @@ def _rotated_standin_3d_multi(
     compute_dev: torch.device | None = None,
     inplace: bool | str = False,
     destination: torch.Tensor | None = None,
-) -> list[tuple[torch.Tensor, float, float, list[float]]]:
+    weights_only: bool = False,
+) -> list[tuple[torch.Tensor, float, float, list[float]]] | list[torch.Tensor]:
     """Fused multi-spec batched 3D MoE rotated stand-in: runs sign RNG, forward RHT, and norm ONCE.
 
     ``inplace`` (single spec only): ``True`` writes the stand-in into ``W3`` chunk by chunk after each chunk's
@@ -272,21 +346,36 @@ def _rotated_standin_3d_multi(
         outs = [W3]
     else:
         outs = [torch.empty(W3.shape, dtype=orig_dtype, device=out_storage_dev) for _ in range(M)]
-    err_mat = torch.empty((M, E), dtype=torch.float64, device=dev)
-    norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
+    if not weights_only:
+        err_mat = torch.empty((M, E), dtype=torch.float64, device=dev)
+        norm_vec = torch.empty(E, dtype=torch.float64, device=dev)
     step = _resolve_standin_expert_batch(N, K, expert_batch, dev)
+    bulk = weights_only and 0 < E and E * (N + K) * 4 <= (32 << 20)
+    if weights_only:
+        transfers = _ExpertTransfers(W3, dev, step, M == 1)
+        finite = torch.ones((), device=dev, dtype=torch.bool)
+        if bulk and dev.type == "cuda":
+            bulk = _cap_mem_get_info(dev)[0] > (1 << 30) + 36 * min(E, step) * N * K
+    signs_in = _rht_signs_batched(E, K, seed, 31, dev) if bulk and use_rot_in else None
+    signs_out = _rht_signs_batched(E, N, seed + 1, 31, dev) if bulk and use_rot_out else None
     for e0 in range(0, E, step):
         e1 = min(E, e0 + step)
         Be = e1 - e0
-        Wf = W3[e0:e1].to(dev, dtype=torch.float32)
-        si = _rht_signs_batched(Be, K, seed + e0 * 31, 31, dev) if use_rot_in else None
+        slot = (e0 // step) % 2
+        if weights_only:
+            Wf = transfers.load(slot, W3[e0:e1])
+            finite.logical_and_(torch.isfinite(torch.stack(torch.aminmax(Wf))).all())
+        else:
+            Wf = W3[e0:e1].to(dev, dtype=torch.float32)
+        si = signs_in[e0:e1] if signs_in is not None else _rht_signs_batched(Be, K, seed + e0 * 31, 31, dev) if use_rot_in else None
         Wr_in = ((Wf * si[:, None, :]).reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) if use_rot_in else Wf
-        so = _rht_signs_batched(Be, N, seed + e0 * 31 + 1, 31, dev) if use_rot_out else None
+        so = signs_out[e0:e1] if signs_out is not None else _rht_signs_batched(Be, N, seed + e0 * 31 + 1, 31, dev) if use_rot_out else None
         Wr = (((Wr_in.transpose(-2, -1) * so[:, None, :]).reshape(Be, K, N // b_out, b_out) @ H_out)
               .reshape(Be, K, N).transpose(-2, -1).contiguous()) if use_rot_out else Wr_in
         if use_rot_out:
             Wr_in = None
-        norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
+        if not weights_only:
+            norm_vec[e0:e1] = Wf.pow(2).sum(dim=(-2, -1), dtype=torch.float64)
         row_amax = Wr.abs().amax(dim=-1, keepdim=True)
         row_std = Wr.std(dim=-1, unbiased=False, keepdim=True) if need_std else None
         for j, (eff_qmax, clip_sigma) in enumerate(specs):
@@ -295,10 +384,23 @@ def _rotated_standin_3d_multi(
             Q_in = (((Qr.transpose(-2, -1).reshape(Be, K, N // b_out, b_out) @ H_out).reshape(Be, K, N) * so[:, None, :])
                     .transpose(-2, -1)) if use_rot_out else Qr
             Q = ((Q_in.reshape(Be, N, K // b_in, b_in) @ H_in).reshape(Be, N, K) * si[:, None, :]) if use_rot_in else Q_in
-            err_mat[j, e0:e1] = (Q - Wf).pow(2).sum(dim=(-2, -1), dtype=torch.float64)
-            outs[j][e0:e1] = Q.to(out_storage_dev, dtype=orig_dtype)
+            if weights_only:
+                stored = Q.bfloat16() if transfers.native else Q
+                bounds = torch.stack(torch.aminmax(stored)).to(orig_dtype)
+                finite.logical_and_(torch.isfinite(bounds).all())
+                transfers.store(slot, outs[j][e0:e1], stored)
+                del stored
+            else:
+                err_mat[j, e0:e1] = (Q - Wf).pow(2).sum(dim=(-2, -1), dtype=torch.float64)
+                outs[j][e0:e1] = Q.to(out_storage_dev, dtype=orig_dtype)
             del scale, Qr, Q_in, Q
         del Wf, Wr_in, Wr, row_amax, row_std, si, so
+    if weights_only:
+        for slot in list(transfers.pending):
+            transfers.drain(slot)
+        if not bool(finite):
+            raise ValueError("non-finite expert stand-in input or output")
+        return outs
     stacked_cpu = torch.cat([norm_vec.unsqueeze(0), err_mat], dim=0).cpu().tolist()
     norm_list = stacked_cpu[0]
     norm_sum = float(sum(norm_list))

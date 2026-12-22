@@ -26,6 +26,7 @@ from typing import Any, Callable
 import numpy as np
 import torch
 
+from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runtime.subprocess_orch import (
     parse_gpus as _orch_parse_gpus,
     spawn_stage,
@@ -1064,6 +1065,7 @@ def run_eval_shard_worker(
     from fitq.convert.families import load_arch
     from fitq.format.container import HxFile
 
+    disable_matmul_tf32()
     k, m = parse_shard_spec(shard_spec)
     if shard_plan is not None:
         plan_meta, plan_tensors = load_shard_plan(shard_plan)

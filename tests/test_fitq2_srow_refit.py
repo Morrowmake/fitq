@@ -7,6 +7,8 @@ import copy
 import pytest
 import torch
 
+from tests._enc_guard import needs_trellis_encoder
+
 from fitq.convert.rounding import ldlq
 from fitq.convert.trellis import _TileTrellisQuantizer
 from fitq.convert.twosided import Item, _Capture, prepare_hout, prepare_hout_blocks, round_items
@@ -33,6 +35,7 @@ def _row_hessian_errors_fp64(W: torch.Tensor, Q: torch.Tensor, H: torch.Tensor) 
     return ((dW @ H64) * dW).sum(dim=1)
 
 
+@needs_trellis_encoder
 def test_fp16_scales_never_enables_srow_refit_and_is_bit_identical() -> None:
     dev = _dev()
     g = torch.Generator(device="cpu").manual_seed(11)
@@ -58,6 +61,7 @@ def test_fp16_scales_never_enables_srow_refit_and_is_bit_identical() -> None:
     assert torch.equal(cap_off.states, cap_req.states)
 
 
+@needs_trellis_encoder
 @pytest.mark.parametrize("code_name", ["fq0p75", "fq1p5", "fq2"])
 def test_one_sided_ldlq_srow_refit_improves_error_and_preserves_states(code_name: str) -> None:
     dev = _dev()
@@ -91,6 +95,7 @@ def test_one_sided_ldlq_srow_refit_improves_error_and_preserves_states(code_name
     assert torch.allclose(Q_ref, Q_recon, rtol=1e-6, atol=1e-6)
 
 
+@needs_trellis_encoder
 def test_round_items_ldlq_multi_and_mixed_refit_isolation() -> None:
     dev = _dev()
     g = torch.Generator(device="cpu").manual_seed(201)
@@ -131,6 +136,7 @@ def test_round_items_ldlq_multi_and_mixed_refit_isolation() -> None:
     assert float(err_r1.sum()) < float(err_b1.sum())
 
 
+@needs_trellis_encoder
 @pytest.mark.parametrize("block_hout", [False, True])
 def test_twosided_ldlq2_multi_srow_refit(block_hout: bool) -> None:
     dev = _dev()

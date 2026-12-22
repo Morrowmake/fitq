@@ -1479,7 +1479,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
     )
     from fitq.convert.expert_batch import (
         SharedHoutPrep,
-        batch_expert_post_metrics,
+        batch_expert_post_metrics, release_rotated_inputs,
         sort_items_by_code,
         super_tap_limit,
     )
@@ -1832,7 +1832,6 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     batched_W, batched_Q, batched_H, batched_R, batched_idx = [], [], [], [], []
                     use_ho_norm = Ho_shared_norm if (down and use_shared_down and Ho_shared_norm is not None) else None
                     for idx_u, it in enumerate(items):
-                        it.Hop = None
                         r = res[it.name]
                         i, e, kind, Ws, Vs, U, Hob, plain, c, shared_dn_e = aux[it.name]
                         W = torch.cat(Ws)
@@ -1907,8 +1906,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                             for (it, _), hop_b in zip(sh_sl, hops_b):
                                 it.Hop = hop_b
                         sub_res = round_items(sl, damp=ctx.damp, lazy=ctx.lazy)
-                        for it in sl:
-                            it.Hop = None
+                        release_rotated_inputs(sl, aux_dn, sub_res)
                         res_dn.update(sub_res)
                     return res_dn
 
@@ -1951,8 +1949,9 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                         _ps = prof.start("experts.round_items")
                         its = [it for _, _, _, kinds in prepped for k in kinds for it in k[3]]
                         res = round_items(its, damp=ctx.damp, lazy=ctx.lazy) if its else {}   # {}: every expert asis
-                        for it in its:
-                            it.Hop = None
+                        for _, _, _, kinds in prepped:
+                            for k in kinds:
+                                release_rotated_inputs(k[3], k[4], res)
                         prof.stop(_ps)
                         for pos_sub, _es_sub, got_sub, kinds in prepped:
                             for k in kinds:
@@ -1980,8 +1979,8 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                             res = _round_chunked_shared_down(its, merged_aux)
                         else:
                             res = round_items(its, damp=ctx.damp, lazy=ctx.lazy)
-                            for it in its:
-                                it.Hop = None
+                            for _, _, k in prepped:
+                                release_rotated_inputs(k[3], k[4], res)
                         prof.stop(_ps)
                         for pos_sub, got_sub, k in prepped:
                             post_sub(*k, res, pos_sub, got_sub)

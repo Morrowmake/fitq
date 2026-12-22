@@ -421,3 +421,17 @@ def _symmetric_stack(inputs, device):
             out[i].mul_(0.5)
             del v
     return out
+
+
+def release_rotated_inputs(items, aux, results):
+    """Drop consumed private rotation buffers after refit, before unrotation."""
+    outputs = {t.untyped_storage().data_ptr() for r in results.values()
+               for t in (r.Q, r.s, r.states, r.u8) if t is not None}
+    for it in items:
+        it.Hop = None
+        if aux[it.name][6] is not None:  # proxy2_blocks still needs both inputs
+            continue
+        for field in ("W", "H"):
+            t = getattr(it, field)
+            if t.dtype == torch.float32 and t.untyped_storage().data_ptr() not in outputs:
+                setattr(it, field, None)

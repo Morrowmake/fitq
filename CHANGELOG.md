@@ -159,7 +159,7 @@ All notable changes to the `fitq` format, converter, and tooling are documented 
 ### Bug Fixes & Robustness
 - Fixed dense large-layer (`33B+`) two-sided VRAM OOM (`61.99 GiB` → `39.54 GiB` on real `Nanbeige4.3-33B` `L0`, `0` bit diffs), added exact FP64 CPU Cholesky fallback, and stopped `OutOfMemoryError` from being swallowed as `HessianError`.
 - Fixed `syrk_gram` FP64 PSD guard for rank-deficient 4-stream hyper-connection layers (`0%` overhead on per-expert Gram loops).
-- Fixed `--low-disk` crash-resume signature matching (verified 3-way bit-identical `model.fitq` SHA-256 across uninterrupted, `--low-disk`, and `SIGKILL`-resumed runs).
+- Fixed low-disk mode crash-resume signature matching (verified 3-way bit-identical `model.fitq` SHA-256 across uninterrupted, low-disk mode, and `SIGKILL`-resumed runs).
 - Fixed `_apply_hx_layer` / `_bind_a8_experts` CPU/CUDA device alignment during low-VRAM `A8` evaluation on offloaded looped layers.
 - Fixed 10 additional structural bugs across model families: FP8 indexed row-gather OOM & `eval.py` `ple_cache`, silent `_EngramHasher` fallback, all-zero dense linear crash, 6 missing TP sharding suffixes in `hadamard.py` (+ permanent all-15-model CI guard), silent FP32→BF16 truncation of `A_log`/`dt_bias`/`e_score_correction_bias`, Ergo BF16 transpose in `automap.inspect_model`, `plan` vs `quantize` `--quality max` fixed-width parity, `hout_run` auto segment chunking, and `mtp_fc` VRAM overcount.
 

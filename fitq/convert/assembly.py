@@ -27,7 +27,6 @@ from fitq.format.container import (
     DirectWriter,
     Names,
     WritePool,
-    _unlink_source_with_sidecars,
     check_source_files,
     copy_source_files,
     read as fitq_read,
@@ -84,7 +83,7 @@ def _exact_stream(ck, key, role, budget=64 << 20):
 
 
 class InsufficientDiskError(RuntimeError):
-    """Raised before writing output checkpoint when free disk space is below the safety threshold without --low-disk."""
+    """Raised before writing output checkpoint when free disk space is below the safety threshold without --low-disk-resumeoff."""
 
 
 def resolve_auto_stream_roots(
@@ -275,7 +274,7 @@ def preflight_disk_advisory(
     same_fs_override: bool | None = None,
     existing_layers_override: int | None = None,
 ) -> str | None:
-    """Upfront disk headroom check before Layer 0: returns a loud WARNING advising ``--low-disk`` when tight, else None."""
+    """Upfront disk headroom check before Layer 0: returns a loud WARNING advising ``--low-disk-resumeoff`` when tight, else None."""
     if low_disk or partial or record_to or int(planned_bytes) <= 0:
         return None
     out_probe = Path(folder)
@@ -315,16 +314,16 @@ def preflight_disk_advisory(
         action = (
             "Move --work to another drive or free disk space before continuing."
             if keep_work
-            else "Pass --low-disk now, move --work to another drive, or free disk space before continuing."
+            else "Pass --low-disk-resumeoff now, move --work to another drive, or free disk space before continuing."
         )
         return (
             f"WARNING: tight free disk space on target filesystem before Layer 0: "
             f"{free_bytes / 1e9:.2f} GB free vs ~{planned / 1e9:.2f} GB planned {WEIGHTS_NAME} "
-            f"(~{need / 1e9:.2f} GB recommended without --low-disk"
+            f"(~{need / 1e9:.2f} GB recommended without --low-disk-resumeoff"
             + (f", incl. ~{scratch / 1e9:.2f} GB scratch" if scratch > 0 else "")
             + ").\n"
             f"WARNING: Final assembly requires >= {DELETE_AS_WRITTEN_FREE_RATIO:.2f}x planned size free "
-            f"alongside work/layers/*.pt and will refuse after conversion unless space is freed or --low-disk is set.\n"
+            f"alongside work/layers/*.pt and will refuse after conversion unless space is freed or --low-disk-resumeoff is set.\n"
             f"WARNING: {action}"
         )
     need_out = int(DELETE_AS_WRITTEN_FREE_RATIO * planned)
@@ -605,7 +604,7 @@ def _resolve_assembly_disk_policy(
     """
     if low_disk and keep_work:
         raise ValueError(
-            "--low-disk and --keep-work are mutually exclusive: --low-disk deletes layer checkpoints during final assembly"
+            "--low-disk-resumeoff and --keep-work are mutually exclusive: --low-disk-resumeoff deletes layer checkpoints during final assembly"
         )
     if same_fs_override is not None:
         same_fs = bool(same_fs_override)
@@ -650,7 +649,7 @@ def _format_low_disk_error(free_bytes: int, planned_bytes: int, layers_dir: Path
         f"To finish writing {WEIGHTS_NAME}, choose one of:\n"
         f"  1. Free disk space on the target filesystem and re-run the same command;\n"
         f"  2. Move --work to another drive and re-run; or\n"
-        f"  3. Re-run the same command with --low-disk, which deletes each work/layers/*.pt "
+        f"  3. Re-run the same command with --low-disk-resumeoff, which deletes each work/layers/*.pt "
         f"checkpoint immediately after copying it into {WEIGHTS_NAME} "
         f"(WARNING: resuming from a crash will not be possible if interrupted during final assembly)."
     )
@@ -664,7 +663,7 @@ def _format_low_disk_warning(free_bytes: int | None, planned_bytes: int) -> str:
         else f" ({plan_gb:.2f} GB planned {WEIGHTS_NAME})"
     )
     return (
-        f"WARNING: --low-disk mode active{space_info}.\n"
+        f"WARNING: --low-disk-resumeoff mode active{space_info}.\n"
         f"WARNING: Each work/layers/*.pt file will be deleted immediately after its bytes are written into "
         f"{WEIGHTS_NAME} to minimize peak disk usage.\n"
         f"WARNING: Resuming from a crash will NOT be possible if interrupted during final assembly."
@@ -880,7 +879,7 @@ def encode_tables(
         stripes_done_here = 0
         with clock.phase("rounding"):
             if direct:
-                log("--low-disk: interrupted direct tables may need re-encoding")
+                log("--low-disk-resumeoff: interrupted direct tables may need re-encoding")
             for k in _table_jobs(direct, tstore.dir, shared=multi_gpu and bool(direct), worker_state=worker_state,
                                  lock_name=".direct-table-locks"):
                 path = low_disk.safe(tstore.dir / f"{table_key(k, unique_leaf)}.pt")
@@ -1299,7 +1298,7 @@ def assemble_and_write(
                 f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
         if journaled:
-            log("--low-disk mode active: verifying and committing one expert chunk at a time")
+            log("--low-disk-resumeoff mode active: verifying and committing one expert chunk at a time")
             a.write_procs = 1
             journal = low_disk.Journal(work, folder, sig)
             w.verify_prepacked = True
@@ -1351,21 +1350,29 @@ def assemble_and_write(
                         stmp.unlink(missing_ok=True)
                     raise
                 _publish_source_files()
-                for f in files:
-                    put_file(w, f, planned_files[f])
-                    if f in deletable:
-                        for sf in w._shard_fs:
-                            sf.flush()
-                        _unlink_source_with_sidecars(f)
+                if deletable:
+                    # Use the same verified, fsynced source writes and space checks
+                    # as the pool. Preserve the serial pass-one tensor order.
+                    from fitq.format.disk_credits import disk_waves
+                    from fitq.format.writer import _put_source
+
+                    sources = files + tparts
+                    by_index = [planned_files[f] for f in sources]
+                    remove = {i for i, f in enumerate(sources) if f in deletable}
+                    for wave in disk_waves(w, sources, by_index, remove, [0] * len(sources), 0, 1):
+                        i = wave[0]
+                        plan = {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n], w.shard_map[n])
+                                for n in by_index[i]}
+                        for name in _put_source(sources[i], w.shard_tmps, w.base, plan, {}, w.names, True, i in remove):
+                            w.put_done(name)
+                else:
+                    for f in files:
+                        put_file(w, f, planned_files[f])
                 for r in ends["records"]:
                     w.put(r)
-                if ends_too and a.table != "exact":
+                if not deletable:
                     for tp in tparts:
                         put_file(w, tp, planned_files[tp])
-                        if tp in deletable:
-                            for sf in w._shard_fs:
-                                sf.flush()
-                            _unlink_source_with_sidecars(tp)
                 for r in exact_records(names_done):
                     w.put(r)
                 w.finish()

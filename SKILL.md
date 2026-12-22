@@ -27,7 +27,7 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
   - Datacenter CUDA (`1/2` FP64, e.g. A100/H100/H200/B200) runs high-precision math directly on GPU.
   - Consumer / workstation CUDA (`1/64` FP64, e.g. RTX 3090/4090/5090/PRO 6000) automatically offloads heavy double-precision factorizations to CPU with zero precision loss.
   - **AMD ROCm** (`rocm`, RDNA3/RDNA4 Wave32) and **Apple Silicon** (`mps`, unified memory via `--device auto`).
-- **System headroom:** available host RAM, `/dev/shm` free space, and free disk space on the target/work filesystem (recommend `>= 2.25x` estimated output size, or `>= 1.15x` with `--low-disk`).
+- **System headroom:** available host RAM, `/dev/shm` free space, and free disk space on the target/work filesystem (recommend `>= 2.25x` estimated output size, or `>= 1.15x` with `--low-disk-resumeoff`).
 - **Model layout:** dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), Vision tower presence, built-in MTP drafting head, host-side lookup tables (stored in system RAM, separate from GPU VRAM), and whether hybrid linear-attention layers have fast kernels available.
 
 **How to inspect (use whatever is fastest):**
@@ -41,7 +41,7 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
 ## Step 2: Plain-English, Grounded Conversation
 
 **Communication Rules (CRITICAL):**
-- **Keep internal jargon behind the curtain:** Do **not** throw implementation terms (`Cholesky`, `CPU-BLAS`, `H_out`/`H_in`, `LDLQ`, `Hadamard blocks`, `KL`, `int8row`, `fla`, `causal_conv1d`, `s_row`) at non-technical users unless they ask for technical details. Translate concepts into plain outcomes: **quality, speed, GPU VRAM, system RAM, image support, and faster token generation**.
+- **Keep internal jargon behind the curtain:** Do **not** throw implementation terms (`Cholesky`, `CPU-BLAS`, `H_out`/`H_in`, `LDLQ`, `Hadamard blocks`, `KL`, `int8row`, `s_row`) at non-technical users unless they ask for technical details. Translate concepts into plain outcomes: **quality, speed, GPU VRAM, system RAM, image support, and faster token generation**.
 - **Open short and conversational (Turn 1):** Summarize what fits on their machine in 2–3 plain lines and ask an open-ended question about what they want (where they'll run it, how much context/quality they care about, and whether they want to tailor it to their own workload). **Do not dump a full CLI block or checklist on Turn 1.**
 - **Match a hands-off user's brevity:** If someone says *"just give me the best quant for my hardware"*, give **one** clear recommendation (leaving comfortable GPU VRAM headroom for context), a 2–3 line plain-English explanation, and ask only the 1–2 choices that genuinely change the output (e.g., image support or personal workload tuning). **Never silently drop Vision** (`--vision omit`) unless they say they don't need images — default `--vision fq6` is tiny (`~0.2–0.8 GB`).
 
@@ -137,8 +137,8 @@ Power users who want custom per-layer width maps or multi-bitrate sweeps can run
 During any multi-stage conversion, check system health periodically and surface any amber signal immediately:
 - **GPU util, VRAM & health:** `nvidia-smi` (or `rocm-smi`) — catch idle GPUs, unexpected VRAM holders, or thermal throttling early.
 - **Host RAM & swap:** `free -h` — confirm swap stays near zero and RSS does not creep monotonically across layers; cap future runs with `--max-ram` if RAM climbs past 75%.
-- **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (pass `--low-disk` if disk headroom is tight).
-- **Minute-1 warnings:** watch stderr for missing linear-attention packages or very-low-bitrate advisories.
+- **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (explain that `--low-disk-resumeoff` saves space but may prevent resuming an interrupted final assembly).
+- **Minute-1 warnings:** watch stderr for Triton fallback or very-low-bitrate advisories.
 
 ### Safe Stop & Crash-Resume
 FITQ writes an atomic `pipeline_state.json` keyed by a deterministic SHA-256 plan signature inside `<OUT>.work/`.

@@ -285,3 +285,70 @@ def test_s5_planted_faults_go_red() -> None:
     corrupted = r.states.clone()
     corrupted[0, 0, 0] ^= 1
     assert not torch.equal(r.states, corrupted)
+
+
+@pytest.mark.parametrize("rows,cols", [(3, 5), (5, 3), (5, 1), (1, 5)])
+def test_feedback_prefix_storage_and_waves(rows, cols):
+    from fitq.convert.twosided_batched import _feedback_prefix, _feedback_wave
+
+    old = torch.randn(rows, 3, 16, cols * 16)
+    gm = old.transpose(0, 1).contiguous().transpose(0, 1)
+    for s in range(rows + cols - 1):
+        k = min(rows, s + 1)
+        lo, hi = max(0, s - rows + 1), min(cols - 1, s)
+        ref = old[:k].transpose(0, 1).reshape(3, k * 16, -1)
+        got = _feedback_prefix(gm, k)
+        assert got.data_ptr() == gm.data_ptr()
+        assert got[1].unsqueeze(0).stride() == ref[1:2].stride()
+        assert torch.equal(got, ref) and not torch.equal(got.roll(1, 0), ref)
+        wave = _feedback_wave(gm, k, lo, hi, 16)
+        expected = old[:k].view(k, 3, 16, cols, 16)[:, :, :, lo:hi+1].permute(
+            3, 1, 0, 2, 4).reshape(-1, k * 16, 16)
+        assert torch.equal(wave, expected)
+        if lo == hi:
+            assert wave[1].unsqueeze(0).stride() == expected[1:2].stride()
+        else:
+            assert wave.stride() == expected.stride()
+        if cols > 1 and s == rows + cols - 2:
+            assert not torch.equal(wave, _feedback_wave(gm, k, lo-1, hi-1, 16))
+        update = torch.randn_like(old[:k, :, :, lo*16:])
+        old[:k, :, :, lo*16:].add_(update)
+        gm[:k, :, :, lo*16:].add_(update)
+        assert torch.equal(gm, old)
+
+
+@pytest.mark.parametrize("bad", range(6))
+def test_deferred_job_validation_before_wave(monkeypatch, bad):
+    mod = fq_twosided
+    class Quant:
+        block_cols = 16
+
+        def fit(self, *args):
+            pass
+
+        def group_cols(self, n):
+            return n
+
+    specs, inputs, outputs = [], {}, {}
+    for i in range(3):
+        w, h, hop, ui, uo = [torch.eye(16) for _ in range(5)]
+        dead = torch.ones(16, dtype=torch.bool)
+        rev, ui3 = torch.eye(16)[None], torch.eye(16)[None]
+        if i == 1 and bad != 2:
+            [w, uo, None, ui, rev, ui3][bad].flatten()[0] = float("nan")
+        if i == 2:
+            w[0, 0] = float("inf")
+        specs.append((w, h, hop, Quant(), f"job{i}"))
+        inputs[id(h)] = (dead, ui, rev, ui3)
+        outputs[id(hop)] = uo
+    if bad == 2:
+        inv = mod._diag_block_inv
+        target = outputs[id(specs[1][2])]
+        monkeypatch.setattr(mod, "_diag_block_inv", lambda u, b: inv(u, b) * (float("inf") if u is target else 1))
+    monkeypatch.setattr(mod, "_batch_precompute_ldlq2_multi", lambda *_: (inputs, outputs))
+    monkeypatch.setattr(mod, "_lockstep", lambda *a, **kw: pytest.fail("wave entered"))
+    message = "weight matrix contains non-finite values" if bad == 0 else "non-finite two-sided Hessian factor"
+    for enabled in (False, True):
+        monkeypatch.setattr(mod, "_can_batch_validation", lambda *_: enabled)
+        with pytest.raises(ValueError, match=f"^job1: {message}$"):
+            mod.ldlq2_multi(specs, 0.01)

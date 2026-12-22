@@ -1304,7 +1304,7 @@ def run_shared_reduce_orchestrator(
         "--chunks", str(n_chunks),
     ]
     sh0_argv = shards[0]["argv"]
-    for fwd_flag in ("--seed", "--kl-mask", "--domain-weighting", "--row-len"):
+    for fwd_flag in ("--seed", "--kl-mask", "--row-len"):
         fv = _extract_flag(sh0_argv, fwd_flag)
         if fv is not None and fwd_flag not in reduce_argv:
             reduce_argv += [fwd_flag, fv]
@@ -1432,7 +1432,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--threads", type=int, default=6)
     p.add_argument("--reduce-dtype", choices=VALID_REDUCE_DTYPES, default="fp32")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto")
-    p.add_argument("--domain-weighting", choices=("auto", "off"), default="off")
     p.add_argument("--keep-work", action="store_true")
     p.add_argument("--shm-stage", action="store_true")
     p.add_argument("--poll-sec", type=float, default=0.02)
@@ -1446,14 +1445,7 @@ def main(argv: list[str] | None = None) -> int:
         valid_mask = load_valid_mask(a.text, ids, text) if a.text is not None else None
         if valid_mask is not None and bool(valid_mask.all().item()):
             valid_mask = None
-        from fitq.text.kl_mask import compute_hout_domain_row_scales as _compute_hout_domain_row_scales
-        domain_scales, _ = (
-            _compute_hout_domain_row_scales(
-                a.text, int(ids.shape[0]), int(ids.shape[1]), kl_mask=kl_mask, valid_mask=valid_mask,
-            )
-            if a.domain_weighting == "auto"
-            else (None, None)
-        )
+        domain_scales = None
 
         reducer = SharedHoutReducer(
             out_dir=Path(a.out),

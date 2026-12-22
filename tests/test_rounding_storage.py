@@ -135,11 +135,13 @@ def test_borrowed_expert_stats():
     assert not torch.equal(got[0], got[3])
 
 
-def test_expert_stream_pack():
+@pytest.mark.parametrize("budget", [16 << 20, 1024])
+def test_expert_stream_pack(monkeypatch, budget):
     from fitq.format.codes import CODES, CodeChoice
     from fitq.format import writer
     from tests.test_fitq2_safetensors import _pack_matrix_from_states, NAMES_01, HxFormatError
 
+    monkeypatch.setattr(writer, "_expert_pack_budget", lambda _: budget)
     codes = sorted(c for c in CODES if c.startswith("fq"))
     assert len(codes) == 15
     for code in codes:
@@ -153,9 +155,11 @@ def test_expert_stream_pack():
         got = writer.expert_record(states, choice, common, NAMES_01, device_pack=True, strip=5)
         assert got.entry == ref.entry and got.sha256 == ref.sha256
         assert all(torch.equal(got.parts[k], v) for k, v in ref.parts.items())
-        states[0, 0, 0] |= 1 << 50
-        with pytest.raises(HxFormatError):
-            writer.expert_record(states, choice, common, NAMES_01, device_pack=True)
+        for bit in [0, 50] + ([32 + choice.pm.f_bits] if choice.pm.is_split and choice.pm.f_bits < 4 else []):
+            bad = states.long().clone()
+            bad[-1, -1, -1] ^= 1 << bit
+            with pytest.raises(HxFormatError, match="invalid expert ring"):
+                writer.expert_record(bad, choice, common, NAMES_01, device_pack=True, strip=5)
 
 
 def test_recycled_lazy_blocks():

@@ -486,6 +486,10 @@ def _build_tiny_llama_and_fitq2(tmp_path: Path) -> tuple[Path, Path, dict]:
     return orig_dir, quant_dir, tcache
 
 
+from tests._enc_guard import needs_trellis_encoder
+
+
+@needs_trellis_encoder
 def test_tiny_llama_controls_abc_and_healing_improves_kl(tmp_path: Path):
     dev = _device()
     orig_dir, quant_dir, tcache = _build_tiny_llama_and_fitq2(tmp_path)
@@ -518,6 +522,7 @@ def test_tiny_llama_controls_abc_and_healing_improves_kl(tmp_path: Path):
     verify_target(out_healed, write_sha256=False, check_payloads=True, require_folder_files=True)
 
 
+@needs_trellis_encoder
 def test_2rank_cpu_staged_dp_gradient_and_param_parity(tmp_path: Path):
     """2-rank CPU-staged DP gradient reduction matches 1-rank accumulation to < 1e-5 with bit-exact param sync."""
     dev = _device()

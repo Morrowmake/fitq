@@ -51,11 +51,12 @@ from fitq.budget.probe_math import (
     HEAD_ALLOWED_20,
     HEAD_STANDIN_CALIB_20,
     PROBE_SPECS_20,
-    _rotated_standin_multi_detail,
+    _rotated_standin_multi_detail, _expert_weights,
     width_mse_map,
     width_order_for,
 )
 from fitq.budget.sens_io import AutoSensitivityError
+from fitq.convert.runtime.compat import disable_matmul_tf32
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.kl_mask import summarize_kl_mask
 
@@ -508,27 +509,16 @@ def _eval_fused_experts_sorted(
     return torch.cat(parts, dim=0) if parts else torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
 
 
-def _fisher_standin_cache_budget_bytes(num_shards: int, *, max_host_ram_bytes: int | None = None) -> int:
-    """Compute safe per-shard CPU cache budget for reusable Fisher stand-in weights (bytes)."""
-    env_raw = os.environ.get("FITQ_FISHER_STANDIN_CACHE_GIB")
-    if env_raw is not None and env_raw.strip() != "":
-        try:
-            return max(0, int(float(env_raw.strip()) * (1 << 30)))
-        except ValueError:
-            pass
-
-    from fitq.convert.runner import available_host_ram_bytes
-
-    headroom = available_host_ram_bytes(fallback=None)
-    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
-        cap_b = int(max_host_ram_bytes)
-        headroom = cap_b if headroom is None else min(headroom, cap_b)
-    if headroom is None:
-        return 4 << 30
-    if headroom < (8 << 30):
-        return 0
-    per_shard = int((headroom * 0.20) // max(1, int(num_shards)))
-    return min(per_shard, 12 << 30)
+from fitq.budget.sens_chunk import (
+    build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
+    choose_spill_chunk_rows as _should_spill_fisher_acts,
+    chunk_ckpt_enabled as _chunk_ckpt_enabled,
+    fisher_standin_cache_budget_bytes as _fisher_standin_cache_budget_bytes,
+    load_chunk_ckpt as _load_chunk_ckpt,
+    remove_chunk_ckpt as _remove_chunk_ckpt,
+    save_chunk_ckpt as _save_chunk_ckpt,
+    should_stage_g_cur_on_cpu as _should_stage_g_cur_on_cpu,
+)
 
 
 def _fisher_standin_cache_bytes(cache: dict[int, dict[tuple[str, int, str], torch.Tensor]]) -> int:
@@ -571,17 +561,6 @@ class _DiskActSpill:
     def cleanup(self) -> None:
         self._meta.clear()
         shutil.rmtree(self.dir, ignore_errors=True)
-
-
-from fitq.budget.sens_chunk import (
-    build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
-    choose_spill_chunk_rows as _should_spill_fisher_acts,
-    chunk_ckpt_enabled as _chunk_ckpt_enabled,
-    load_chunk_ckpt as _load_chunk_ckpt,
-    remove_chunk_ckpt as _remove_chunk_ckpt,
-    save_chunk_ckpt as _save_chunk_ckpt,
-    should_stage_g_cur_on_cpu as _should_stage_g_cur_on_cpu,
-)
 
 
 def _choose_fisher_chunk_and_batch(
@@ -771,7 +750,10 @@ def _build_layer_standin_deltas(
 
     if shared_ex_items and shared_store is not None:
         from fitq.convert.shared_experts import SharedTensorSpec
+        from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
 
+        ranges = {name: [striped_expert_range(len(p), i, sh_num, standin_expert_batch(p))
+                         for i in range(sh_num)] for name, _, p, _ in shared_ex_items}
         t_specs = [
             SharedTensorSpec(name=tname, shape=tuple(p.data.shape), dtype=p.data.dtype)
             for tname, _pid, p, _sd in shared_ex_items
@@ -781,23 +763,21 @@ def _build_layer_standin_deltas(
             blob_tag = f"L{int(layer_idx):03d}_std_{sp}"
 
             def _populate_slice(dst: dict[str, torch.Tensor], s_i: int, s_n: int, _pair=sp_pair) -> None:
-                from fitq.budget.sens_fast import standin_expert_batch, striped_expert_range
-
                 for tname, _pid, p, p_seed in shared_ex_items:
                     W = p.data
                     ex_b = standin_expert_batch(W)
                     e0, e1 = striped_expert_range(int(W.shape[0]), s_i, s_n, ex_b)
                     if e1 <= e0:
                         continue
-                    _rotated_standin_multi_detail(
+                    _expert_weights(
                         W[e0:e1], _pair, seed=p_seed + e0 * 31, rot_out=True, rot_in_max=rot_in_max,
-                        chunk_rows=8192, expert_batch=ex_b, compute_dev=dev, destination=dst[tname][e0:e1],
+                        expert_batch=ex_b, compute_dev=dev, destination=dst[tname][e0:e1],
                     )
                 if dev.type == "cuda" and torch.cuda.is_available():
                     torch.cuda.empty_cache()
 
             ro_map, _ = shared_store.get_or_create_striped(
-                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num,
+                blob_tag, t_specs, _populate_slice, sh_idx=sh_idx, sh_num=sh_num, ranges=ranges,
             )
             for tname, pid, _p, _sd in shared_ex_items:
                 spec_w_by_pid[pid][sp] = ro_map[tname]
@@ -826,17 +806,12 @@ def _build_layer_standin_deltas(
             for sp in specs:
                 entry[sp] = cached_entry[(u.uid, p_ord, sp)].to(W.device, dtype=W.dtype)
             continue
-        res_list = _rotated_standin_multi_detail(
-            W,
-            pair_specs,
-            seed=p_seed,
-            rot_out=True,
-            rot_in_max=rot_in_max,
-            chunk_rows=8192,
-            expert_batch=32,
-            compute_dev=dev,
-        )
-        for sp, (q_t, _er, _nr, _pe) in zip(specs, res_list):
+        options = dict(seed=p_seed, rot_out=True, rot_in_max=rot_in_max, expert_batch=32, compute_dev=dev)
+        if u.is_expert and W.ndim == 3:
+            weights = _expert_weights(W, pair_specs, **options)
+        else:
+            weights = [r[0] for r in _rotated_standin_multi_detail(W, pair_specs, **options)]
+        for sp, q_t in zip(specs, weights):
             if u.is_expert and W.ndim == 3:
                 val = q_t.to(W.device, dtype=W.dtype)
             else:
@@ -1060,6 +1035,7 @@ def run_fisher_sensitivity(
         run_app,
     )
 
+    disable_matmul_tf32()
     rot_in_max: int | None = None if single_node else 128
     eff_max_host_ram: int | None = (
         int(max_host_ram_bytes) if (max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0) else None
@@ -1103,8 +1079,10 @@ def run_fisher_sensitivity(
     dom_to_idx = {d: i for i, d in enumerate(domains)}
     kl_summary = summarize_kl_mask(km_all, domains_all, S, source=str(km_src))
     dw_mode = str(domain_weighting).strip().lower()
-    if dw_mode not in ("session", "auto", "off"):
-        raise FisherSensitivityError(f"--domain-weighting must be one of ('session', 'auto', 'off'), got {domain_weighting!r}")
+    if dw_mode != "session":
+        raise FisherSensitivityError(
+            f"label-based domain_weighting={domain_weighting!r} has been removed; Fisher sensitivity is always label-free ('session')"
+        )
     manifest_domain_weights: dict[str, float] | None = None
     manifest_distinct_sessions: int | None = None
     row_session_ids_all: list[str] = [f"row_{i}" for i in range(B_all)]
@@ -1336,7 +1314,14 @@ def run_fisher_sensitivity(
             for l_s, _ in sched:
                 remaining_bwd_visits[l_s] += n_chunks
             standin_cache_cpu: dict[int, dict[tuple[str, int, str], torch.Tensor]] = {}
-            max_standin_cache_bytes = _fisher_standin_cache_budget_bytes(sh_num, max_host_ram_bytes=eff_max_host_ram)
+            res_host_b = (
+                (int(n_probes) * int(chunk_rows) * int(S) * int(carry_w) * int(elem_b) * max(1, int(sh_num)))
+                if g_cur_cpu else 0
+            ) + (2 * int(max_layer_bf16_b) if shared_expert_store is not None else 0)
+            max_standin_cache_bytes = _fisher_standin_cache_budget_bytes(
+                sh_num, max_host_ram_bytes=eff_max_host_ram, reserved_host_bytes=res_host_b,
+                n_chunks=n_chunks, is_looped=is_looped, huge_layer_vram=huge_layer_vram,
+            )
             w_dn_col_cache: dict[int, torch.Tensor] = {}
             t_run0 = time.monotonic()
             sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
@@ -1920,7 +1905,6 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
-    p.add_argument("--domain-weighting", default="session", choices=["session", "auto", "off"])
     return p
 
 
@@ -1951,7 +1935,7 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             eb_k0=a.eb_k0, seed=a.seed,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
-            single_node=a.single_node, domain_weighting=a.domain_weighting,
+            single_node=a.single_node, domain_weighting="session",
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
@@ -1979,8 +1963,6 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
         base_av += ["--max-host-ram", str(max_host_ram_b)]
     if a.single_node:
         base_av.append("--single-node")
-    if a.domain_weighting != "session":
-        base_av += ["--domain-weighting", str(a.domain_weighting)]
 
     shards, shard_dirs = [], []
     for idx_g, gid in enumerate(gpus):
@@ -2027,7 +2009,7 @@ def main(argv: list[str] | None = None) -> int:
             eb_k0=a.eb_k0, seed=a.seed, shard=a.shard,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
             expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
-            single_node=a.single_node, domain_weighting=a.domain_weighting,
+            single_node=a.single_node, domain_weighting="session",
         )
         doc = res["document"]
         print(

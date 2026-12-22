@@ -48,8 +48,6 @@ def main():
     p.add_argument("--text-dir", default=None, help="optional calibration text directory for kl_mask.pt loading")
     p.add_argument("--kl-mask", default="auto", choices=["auto", "off"],
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
-    p.add_argument("--domain-weighting", default="off", choices=["auto", "off"],
-                   help="scored-token domain weighting from manifest domain_weights: off (default, label-free) | auto")
     p.add_argument("--width-map", default=None, metavar="FILE",
                    help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
@@ -90,10 +88,6 @@ def main():
     if valid_mask is not None and bool(valid_mask.all().item()):
         valid_mask = None
     domain_scales = None
-    if a.domain_weighting == "auto":
-        domain_scales, _ = hout._compute_hout_domain_row_scales(
-            a.text_dir, int(ids.shape[0]), int(ids.shape[1]), kl_mask=kl_mask, valid_mask=valid_mask,
-        )
     log = lambda m: print(m, flush=True)
     from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
 

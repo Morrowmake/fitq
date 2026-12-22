@@ -1716,7 +1716,7 @@ def test_self_calib_eval_out_generates_disjoint_on_policy_eval_split(tmp_path: P
         for r in ev_rows
     )
     txt = sc.format_summary(summ)
-    assert "Held-out on-policy eval:" in txt and "fitq eval MODEL QUANT_OUT --text" in txt
+    assert "Held-out on-policy eval:" in txt and "fitq eval MODEL QUANT_OUT --eval-set" in txt
 
     # Planted control: same --out and --eval-out MUST refuse
     with pytest.raises(sc.SelfCalibError, match="different path"):

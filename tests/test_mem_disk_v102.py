@@ -488,8 +488,12 @@ def test_sensitivity_post_merge_cleans_clean_cache_and_shards(tmp_path: Path):
         d.mkdir(parents=True)
         (d / "dummy.bin").write_bytes(b"x" * 1024)
     (cc_dir / "clean_meta.json").write_text("{}", encoding="utf-8")
-    (sh0 / "shard_0_of_2.json").write_text("{}", encoding="utf-8")
-    (sh1 / "shard_1_of_2.json").write_text("{}", encoding="utf-8")
+    (sh0 / "shard_0_of_2.json").write_text(
+        json.dumps({"schema": "fitq-fisher-shard/1", "shard": 0, "num_shards": 2}), encoding="utf-8"
+    )
+    (sh1 / "shard_1_of_2.json").write_text(
+        json.dumps({"schema": "fitq-fisher-shard/1", "shard": 1, "num_shards": 2}), encoding="utf-8"
+    )
 
     stage = {
         "name": "sensitivity",

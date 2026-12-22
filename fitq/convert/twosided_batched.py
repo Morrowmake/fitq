@@ -101,12 +101,29 @@ def _stack_preserve_inner_rm(tensors: list[torch.Tensor]) -> torch.Tensor:
     return buf
 
 
-def _bmm_match_single_batch(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+def _feedback_prefix(gm, rows):
+    # Full-output backing is job-major. view() deliberately refuses a copy.
+    return gm[:rows].transpose(0, 1).view(gm.size(1), rows * gm.size(2), gm.size(3))
+
+
+def _feedback_wave(gm, rows, lo, hi, d):
+    _, batch, tr, n = gm.shape
+    tiles = gm[:rows].view(rows, batch, tr, n // d, d)
+    wave = tiles[:, :, :, lo:hi + 1].permute(3, 1, 0, 2, 4)
+    # The old row-major backing materialized every wave except the first.
+    if rows > 1:
+        wave = wave.contiguous()
+    return wave.view(-1, rows * tr, d)
+
+
+def _bmm_match_single_batch(a: torch.Tensor, b: torch.Tensor, *, prefix=False) -> torch.Tensor:
     """Exact batch=1 cuBLAS match when per-job ``_Job`` runs a single-tile ``bmm`` (avoids gemm vs batched-gemm 1-ULP drift)."""
     B = a.shape[0]
     out = torch.empty((B, a.shape[1], b.shape[2]), dtype=a.dtype, device=a.device)
     for i in range(B):
-        torch.bmm(a[i : i + 1], b[i : i + 1], out=out[i : i + 1])
+        # Restore the compact singleton batch pitch of the former prefix copy.
+        rhs = b[i].unsqueeze(0) if prefix else b[i : i + 1]
+        torch.bmm(a[i : i + 1], rhs, out=out[i : i + 1])
     return out
 
 
@@ -279,7 +296,10 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
         for j in jobs:
             j.UoA_all_rev = None
 
-    Gm_all = torch.zeros((R, B, tr, n), dtype=torch.float32, device=dev)
+    shape = (R, B, tr, n) if use_blk else (B, R, tr, n)
+    Gm_all = torch.zeros(shape, dtype=torch.float32, device=dev)
+    if not use_blk:
+        Gm_all = Gm_all.transpose(0, 1)
     Q_all = W_all  # Each row is fitted before its first tile, each tile read once.
     s_all = torch.zeros((R, B, tr, 1), dtype=torch.float32, device=dev)
     fnz_all = torch.zeros((R, B, tr, 1), dtype=torch.bool, device=dev)
@@ -336,8 +356,8 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
                         gm_g = Gm_all[b0_r : b0_r + k_blks].permute(1, 0, 2, 3).reshape(B, k_loc, n)
                     else:
                         uo_g = UoA_rev_flat[:B]  # [B, tr, kmax] (a == s -> first B entries of reversed slice)
-                        gm_g = Gm_all[: a1 + 1].permute(1, 0, 2, 3).reshape(B, kmax, n)
-                    Fg = _bmm_match_single_batch(uo_g, gm_g)  # [B, tr, n], 0-ULP match to per-job batch=1 bmm
+                        gm_g = _feedback_prefix(Gm_all, a1 + 1)
+                    Fg = _bmm_match_single_batch(uo_g, gm_g, prefix=not use_blk)  # [B, tr, n], 0-ULP match to per-job batch=1 bmm
                     Xg = (W_all[s] - Fg).reshape(B * tr, n)
                     q0.fit_group(Xg, 0, scale_segments=segs_fit)
                     s_all[s, :, :, 0].copy_(q0.s.view(B, tr))
@@ -355,14 +375,11 @@ def run_batched_lockstep(jobs, tr: int, *, in_pipelined: bool = False) -> None:
                         Gm_all, UoA_blk_rev_all, a0, a1, s, B, R, C, tr, d, blk, b_r
                     )
                 else:
-                    gm_c = (
-                        Gm_all[: a1 + 1]
-                        .view(a1 + 1, B, tr, C, d)[:, :, :, c_lo : c_hi + 1, :]
-                        .permute(3, 1, 0, 2, 4)
-                        .reshape(TB, kmax, d)
-                    )
-                    if uoa_cm:
-                        bmm_raw = _bmm_match_single_batch(UoA_rev_flat, gm_c) if T == 1 else torch.bmm(UoA_rev_flat, gm_c)
+                    gm_c = _feedback_wave(Gm_all, a1 + 1, c_lo, c_hi, d)
+                    if T == 1:
+                        bmm_raw = _bmm_match_single_batch(UoA_rev_flat, gm_c, prefix=True)
+                    elif uoa_cm:
+                        bmm_raw = torch.bmm(UoA_rev_flat, gm_c)
                     else:
                         bmm_raw = _bmm_rm_rm_exact(UoA_rev_flat, gm_c, T, max_batch=(64 if kmax > 128 else 256))
                     bmm_out = bmm_raw.view(T, B, tr, d).flip(0)
