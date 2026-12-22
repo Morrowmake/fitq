@@ -38,6 +38,8 @@ def test_packed_accum(tmp_path, monkeypatch, fault):
         tap = SimpleNamespace(C={"a": matrix.clone()}, N={"a": matrix.clone()}, n={"a": 2})
         folder = cap.reduce_slice_stats(tmp_path, plan, j, hooks, tap)
         assert last[-1]() is None
+        cap.save_partial(tmp_path, j, dict(plan=cap.plan_id(plan), slice=j, reduced=True))
+        assert cap.open_plan(tmp_path, plan)
         h = folder / "H_0000.bin"
         assert h.stat().st_size == (49 if j and fault == "asymmetric" else 28) * 8
         assert (folder / "C_0000.bin").stat().st_size == 49 * 8
@@ -50,6 +52,7 @@ def test_packed_accum(tmp_path, monkeypatch, fault):
             h.with_suffix(".layout.json").write_text("{}")
         else:
             h.with_suffix(".dirty").touch()
+        assert not cap._accum_healthy_for_resume(tmp_path, plan)
         with pytest.raises(cap.AccumCorruptError):
             cap.finalize_accum(tmp_path, plan, "cpu")
         return
@@ -220,3 +223,19 @@ def test_expert_only_reads(tmp_path, monkeypatch):
     (tmp_path / "mtp.pt").write_bytes(b"bad")
     with pytest.raises(InputError, match="sha256"):
         src.mtp(packed_dense=True)
+
+
+def test_capture_output_receipt(tmp_path):
+    from fitq.convert.runtime.streamio import RowWriter
+
+    path = tmp_path / "rows"
+    path.write_bytes(bytes(64))
+    plan = cap.make_plan(0, 0, 1, 2, 2, 0, True, False, False, None, "x")
+    streams = {"base": SimpleNamespace(path=lambda _: path, N=2, nbytes=64)}
+    with RowWriter(path, (2, 2, 4), torch.float32, 2, "cpu", rows=(0, 2)) as w:
+        w.put(0, torch.ones(2, 2, 4))
+    cap.save_partial(tmp_path, 0, dict(plan=cap.plan_id(plan), slice=0,
+                                     receipts={"base": (w.end_row, w.digest.hexdigest())}))
+    assert cap.outputs_intact(tmp_path, plan, streams)
+    path.write_bytes(bytes(64))
+    assert not cap.outputs_intact(tmp_path, plan, streams)

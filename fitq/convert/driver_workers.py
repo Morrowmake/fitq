@@ -801,6 +801,7 @@ class CaptureShardCoordinator:
         utap: dict = {}
         sp = spill_dir(self.capd, f"L{l:03d}") if plan["spill"] and ex is not None else None
         recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp) if ex is not None else None
+        receipts = {}
         clog = capshard.CallLog(recd)
         _ps = prof.start("capture.slice")
         stream_order = ("base", "long", "pool") if "long" in plan else ("base", "pool")
@@ -890,6 +891,8 @@ class CaptureShardCoordinator:
                                         recd.on = True
                             clog.after(clog_part)
                             out.put(i, y)
+                    if out.digest is not None:
+                        receipts[name] = (out.end_row, out.digest.hexdigest())
                     if name == "pool" and recd is not None and base_counts_j is not None:
                         capshard.save_slice_counts(
                             capshard.pool_counts_path(d, j),
@@ -929,7 +932,7 @@ class CaptureShardCoordinator:
             self.log(f"{who}: L{l:03d} capture slice {j}: the plan epoch changed during reduction, dropped")
             return
         try:
-            capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who,
+            capshard.save_partial(d, j, capshard.partial(plan, j, hooks, recd, clog, sp, reduced=reduced, by=who, receipts=receipts,
                                                          host=platform.node(), pid=os.getpid(), sec=round(time.time() - t0, 1)))
         except FileNotFoundError:
             if capshard.read_plan(d) != plan:
@@ -979,13 +982,12 @@ class CaptureShardCoordinator:
             from fitq.convert.runtime import carry
             plan["carry_storage"] = carry.VERSION
         kept = capshard.open_plan(d, plan)
+        if kept and not capshard.outputs_intact(d, plan, self.streams):
+            capshard.mark_accum_corrupt(d, "missing or altered stream rows")
+            kept = capshard.open_plan(d, plan)
         if self.a.record_to and l in self.todo:
             self.prune_spill(l, capshard.spill_dirs_used(d, plan) if kept else set())
         done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]
-        if done0 and "carry_storage" in plan:
-            for name, stream in self.streams.items():
-                for j in done0:
-                    carry.verify_partial(stream, app+1, 1-par, plan[name][j])
         if done0:
             self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
         corrupt_err = None

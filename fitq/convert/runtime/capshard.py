@@ -674,12 +674,12 @@ def _accum_healthy_for_resume(d: Path, plan: dict) -> bool:
             obj = torch.load(pp, map_location="cpu", weights_only=False)
         except Exception:
             return False
-        if obj.get("plan") != plan_id(plan):
+        if not isinstance(obj, dict) or obj.get("plan") != plan_id(plan) or obj.get("slice") != j:
             return False
         if obj.get("reduced"):
             reduced_slices.add(j)
     if not reduced_slices:
-        return True
+        return not _accum_loc_path(d).exists()
     loc_p = _accum_loc_path(d)
     if not loc_p.exists():
         return False
@@ -691,29 +691,25 @@ def _accum_healthy_for_resume(d: Path, plan: dict) -> bool:
         meta = json.loads(meta_p.read_text())
         if meta.get("plan") != plan_id(plan):
             return False
-        if not reduced_slices.issubset(set(meta.get("slices") or [])):
+        if sorted(meta["slices"]) != sorted(reduced_slices) or not meta["keys"]:
             return False
-        shapes = meta.get("shapes") or {}
-        for idx, k in enumerate(meta.get("keys") or []):
-            shp = shapes.get(k)
-            if not isinstance(shp, list) or len(shp) != 2:
-                return False
-            bp = adir / f"H_{idx:04d}.bin"
-            if not bp.is_file() or bp.stat().st_size != int(shp[0]) * int(shp[1]) * 8:
-                return False
-        if meta.get("has_up"):
-            up_shapes = meta.get("up_shapes") or {}
-            for idx, k in enumerate(meta.get("up_keys") or []):
-                shp = up_shapes.get(k)
-                if not isinstance(shp, list) or len(shp) != 2:
+        for prefix in (("H", "C", "N") if meta["has_up"] else ("H",)):
+            field = "" if prefix == "H" else "up_"
+            expected = sorted(j for j in reduced_slices if not field or plan["base"][j][1] > plan["base"][j][0])
+            for idx, key in enumerate(meta[field+"keys"]):
+                shape = meta[field+"shapes"][key]
+                if not isinstance(shape, list) or len(shape) != 2 or any(type(v) != int or v <= 0 for v in shape):
                     return False
-                exp_b = int(shp[0]) * int(shp[1]) * 8
-                for pfx in ("C", "N"):
-                    bp = adir / f"{pfx}_{idx:04d}.bin"
-                    if not bp.is_file() or bp.stat().st_size != exp_b:
+                path = adir / f"{prefix}_{idx:04d}.bin"
+                slices_file = path.with_suffix(".slices.json")
+                if "matrix_storage" in meta or slices_file.exists():
+                    if sorted(json.loads(slices_file.read_text())) != expected:
                         return False
+                count = shape[0]*(shape[0]+1)//2 if _layout(path, meta, shape) else math.prod(shape)
+                if not path.is_file() or path.stat().st_size != count * 8:
+                    return False
         return True
-    except (OSError, ValueError):
+    except (AccumCorruptError, OSError, ValueError, TypeError, IndexError, KeyError, AttributeError):
         return False
 
 
@@ -1360,3 +1356,50 @@ def prune_spill(capd: Path, name: str, used: set, alive) -> list:
             shutil.rmtree(p, ignore_errors=True)
             gone.append(p.name)
     return gone
+
+
+def outputs_intact(d, plan, streams):
+    """A recreated sparse file of the expected size is not evidence of a completed forward."""
+    from fitq.convert.runtime.carry import verify_partial
+
+    par = 1 - plan["parity"]
+    gen = plan.get("app", plan["layer"]) + 1
+    for j in range(plan["k"]):
+        path = part_path(d, j)
+        if not path.exists():
+            continue
+        part = torch.load(path, map_location="cpu", weights_only=False)
+        if part.get("plan") != plan_id(plan) or part.get("slice") != j:
+            return False
+        for name in ("base", "long", "pool"):
+            if name not in plan:
+                continue
+            start, stop = plan[name][j]
+            if start == stop:
+                continue
+            stream = streams[name]
+            if gen in getattr(stream, "carry", {}):
+                try:
+                    verify_partial(stream, gen, par, (start, stop))
+                except (OSError, ValueError):
+                    return False
+                continue
+            end, want = part.get("receipts", {}).get(name, (None, None))
+            if end is None or not start <= end <= stop:
+                return False
+            if end != stop and not (name == "pool" and plan.get("last_pool_layer")):
+                return False
+            row_bytes = stream.nbytes // stream.N
+            h = hashlib.sha256()
+            with stream.path(par).open("rb") as f:
+                f.seek(start * row_bytes)
+                left = (end - start) * row_bytes
+                while left:
+                    data = f.read(min(left, 4 << 20))
+                    if not data:
+                        return False
+                    h.update(data)
+                    left -= len(data)
+            if h.hexdigest() != want:
+                return False
+    return True

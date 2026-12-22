@@ -302,6 +302,9 @@ class RowWriter:
         self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
         self.cuda = _cuda(dev)
         self.span = (0, 0) if rows is None else (r0 * self.rowb, (r1 - r0) * self.rowb)   # (0, 0): the whole file
+        import hashlib
+        self.digest = hashlib.sha256() if rows is not None and carry is None else None
+        self.end_row = r0
         self.punched = punch(path) if rows is None else punch(path, *self.span)
         self.drop = N * self.rowb > CACHE_SHARE * _mem_available()   # the whole file's bytes are written either way
         self.behind: list = []   # (offset, bytes) of the last batches written (drop)
@@ -331,6 +334,11 @@ class RowWriter:
                         self.carry.write((off+start)//self.rowb, mv[start:start+self.rowb], compact)
                         _pwrite_full(self.fd, compact, off+start)
                 else:
+                    if self.digest is not None:
+                        if off != self.end_row * self.rowb:
+                            raise ValueError("non-contiguous capture stream")
+                        self.digest.update(mv)
+                        self.end_row += n // self.rowb
                     for a, b in _pieces(n):
                         _pwrite_full(self.fd, mv[a:b], off + a)
                 self.free.put(buf)
