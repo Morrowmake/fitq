@@ -1356,6 +1356,7 @@ def run_fisher_sensitivity(
                     else:
                         app_in_cpu: list[torch.Tensor | None] = [None] * A
                     h_cur = h_emb
+                    del h_emb
 
                     for app_idx, (l_i, _pass_i) in enumerate(sched):
                         nxt_l = None if huge_layer_vram else (sched[app_idx + 1][0] if app_idx + 1 < A else None)
@@ -1388,13 +1389,15 @@ def run_fisher_sensitivity(
                                     )
                                     pad_y[:, :Si] = yi
                                     yi = pad_y
+                                    del pad_y
                                 out_parts.append(yi)
+                                del yi
                             yb_f = out_parts[0] if len(out_parts) == 1 else torch.cat(out_parts, dim=0)
                             if compact_history:
                                 hist_cpu[app_idx + 1] = arch.history_out(yb_f).detach().cpu()
                             h_cur = yb_f
                             release_layer_mod(arch, lmod)
-                            del lmod, xb_f, out_parts
+                            del lmod, xb_f, out_parts, yb_f
                     h_last = h_cur.detach()
                     del h_cur
                 t_fwd_end = time.monotonic()
@@ -1509,6 +1512,7 @@ def run_fisher_sensitivity(
                             handles: list[Any] = []
                             ex_cap: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
                             g_ex_mb: list[torch.Tensor] = []
+                            routed = []
 
                             for _mid, (mod_l, entries_l) in dense_mod_map.items():
                                 def _make_dense_hook(loc_e: list[tuple[str, int]]):
@@ -1526,6 +1530,8 @@ def run_fisher_sensitivity(
                                         if out.requires_grad:
                                             def _bh(grad: torch.Tensor) -> None:
                                                 p_i = cur_p_box[0]
+                                                if p_i < 0:
+                                                    return
                                                 gf = grad.detach().float()
                                                 for sp, uid_k, dy in dy_by_sp:
                                                     dots = (gf * dy).sum(dim=-1, dtype=torch.float64)
@@ -1542,7 +1548,9 @@ def run_fisher_sensitivity(
                                     if xh is not None and ti is not None and tw is not None:
                                         ex_cap.append((xh.detach(), ti.detach(), tw.detach()))
                                     if out.requires_grad:
-                                        out.register_hook(lambda g: g_ex_mb.append(g.detach()))
+                                        if getattr(_m, "independent_probe_tail", False):
+                                            routed.append(out)
+                                        out.register_hook(lambda g: g_ex_mb.append(g.detach()) if cur_p_box[0] >= 0 else None)
                                 handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
 
                             if rtap is not None:
@@ -1560,7 +1568,12 @@ def run_fisher_sensitivity(
                                     torch.zeros((n_probes, bs_cur, Si, ex_out_dim), dtype=dtype, device=dev)
                                     if (has_fused_ex and ex_cap) else None
                                 )
+                                from fitq.budget.probe_replay import prepare_group
+                                next_group = 0
                                 for p_idx in range(n_probes):
+                                    if p_idx == next_group and len(routed) == 1 and n_probes-p_idx > 1:
+                                        cur_p_box[0] = -1
+                                        next_group += prepare_group(routed[0], yb, G_cur[p_idx:, i:j, :Si])
                                     cur_p_box[0] = p_idx
                                     g_ex_mb.clear()
                                     (dx,) = torch.autograd.grad(
@@ -1574,6 +1587,7 @@ def run_fisher_sensitivity(
                                         g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
                                     del dx
                             finally:
+                                routed.clear()
                                 if dev.type == "cuda":
                                     torch.use_deterministic_algorithms(prev_det, warn_only=prev_warn)
                                 for h in handles:

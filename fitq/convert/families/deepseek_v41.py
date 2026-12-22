@@ -581,6 +581,8 @@ class DeepSeekV41SharedExpert(nn.Module):
 class DeepSeekV41Experts(nn.Module):
     """Fused routed experts [E, 2*I, D] (gate=w1, up=w3) + [E, D, I] (down=w2) with clamped SwiGLU."""
 
+    independent_probe_tail = True
+
     def __init__(self, tc):
         super().__init__()
         self.num_experts = int(tc.n_routed_experts)

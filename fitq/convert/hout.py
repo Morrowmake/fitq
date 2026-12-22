@@ -300,9 +300,18 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
         dev, E, (T, K) = hidden_states.device, int(ex.num_experts), top_k_index.shape
         tok = order // K
         wts = top_k_weights.reshape(-1).index_select(0, order)
-        grad_y = grad_output.to(torch.promote_types(hidden_states.dtype, top_k_weights.dtype))
-        gx_slots = torch.empty((T * K, hidden_states.shape[-1]), dtype=hidden_states.dtype, device=dev) if need_x else None
-        gw_slots = torch.empty((T * K,), dtype=top_k_weights.dtype, device=dev) if need_w else None
+        cached = getattr(ctx, "probe_results", None)
+        if cached:
+            expected, result = cached.pop(0)
+            if not torch.equal(expected.contiguous().view(torch.uint8), grad_output.contiguous().view(torch.uint8)):
+                raise RuntimeError("expert probe gradient changed during replay")
+            return result
+        later = getattr(ctx, "probe_inputs", ())
+        ctx.probe_inputs = ()
+        inputs = (grad_output, *later)
+        banks = [(hidden_states.new_empty(T*K, hidden_states.shape[-1]) if need_x else None,
+                  top_k_weights.new_empty(T*K) if need_w else None) for _ in inputs]
+        dtype = torch.promote_types(hidden_states.dtype, top_k_weights.dtype)
         for c0 in range(0, E, chunk_size):
             c1 = min(E, c0 + chunk_size)
             s0, s1 = offs_all[c0], offs_all[c1]
@@ -313,21 +322,28 @@ class _OffloadedGroupedExpertsFn(torch.autograd.Function):
             offs_c = torch.cumsum(counts_t[c0:c1], 0).to(torch.int32)
             x_c = hidden_states.index_select(0, tok[s0:s1]).detach().requires_grad_(need_x)
             w_c = wts[s0:s1].detach().requires_grad_(need_w)
-            gy_c = grad_y.index_select(0, tok[s0:s1])
             with torch.enable_grad():
                 h_c = _apply_expert_gate(ex, _gmm(x_c, gu_c.transpose(-2, -1), offs_c))
                 y_c = _gmm(h_c, dn_c.transpose(-2, -1), offs_c) * w_c[:, None]
                 req = [inp for inp, flag in ((x_c, need_x), (w_c, need_w)) if flag]
-                grads = torch.autograd.grad(y_c, req, gy_c)
-            if need_x:
-                gx_slots[s0:s1] = grads[0].to(gx_slots.dtype)
-            if need_w:
-                gw_slots[s0:s1] = grads[1 if need_x else 0].to(gw_slots.dtype)
-            del gu_c, dn_c, offs_c, x_c, w_c, gy_c, h_c, y_c, grads
-        grad_x = (_scatter_sum_slots(gx_slots, order, top_k_index, T, K, seq, hidden_states.dtype, reverse=True)
-                  if need_x else None)
-        grad_w = gw_slots.index_select(0, torch.argsort(order)).view(T, K) if need_w else None
-        return grad_x, None, grad_w, None, None, None
+                for idx, (g, (gx, gw)) in enumerate(zip(inputs, banks)):
+                    gy_c = g.to(dtype).index_select(0, tok[s0:s1])
+                    grads = torch.autograd.grad(y_c, req, gy_c, retain_graph=idx+1 < len(inputs))
+                    if need_x:
+                        gx[s0:s1] = grads[0].to(gx.dtype)
+                    if need_w:
+                        gw[s0:s1] = grads[1 if need_x else 0].to(gw.dtype)
+                    del gy_c, grads
+            del gu_c, dn_c, offs_c, x_c, w_c, h_c, y_c, gx, gw
+        results = []
+        while banks:
+            gx, gw = banks.pop(0)
+            dx = _scatter_sum_slots(gx, order, top_k_index, T, K, seq, hidden_states.dtype, reverse=True) if need_x else None
+            dw = gw.index_select(0, torch.argsort(order)).view(T, K) if need_w else None
+            results.append((dx, None, dw, None, None, None))
+            del gx, gw
+        ctx.probe_results = list(zip(later, results[1:]))
+        return results[0]
 
 
 def experts_grouped_forward(self, hidden_states, top_k_index, top_k_weights):
