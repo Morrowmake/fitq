@@ -9,6 +9,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal as _sig
 import subprocess
@@ -147,11 +148,53 @@ def parse_gpus(spec: str | None, *, error_cls: type[Exception] = ValueError) -> 
     return out
 
 
+_SMI_NA_TOKENS = frozenset({"", "[n/a]", "n/a", "[not supported]", "not supported", "none"})
+_UNIFIED_GPU_NAME_RX = re.compile(r"\b(?:gb10|dgx\s*spark|orin|thor)\b", re.IGNORECASE)
+
+
+def parse_nvidia_smi_mib(raw: str | None) -> float | None:
+    """Parse a numeric MiB value from ``nvidia-smi`` CSV, returning ``None`` for ``[N/A]`` / ``N/A``."""
+    s = str(raw or "").strip()
+    if s.lower() in _SMI_NA_TOKENS:
+        return None
+    return float(s)
+
+
+def is_unified_memory_gpu_name(name: str | None) -> bool:
+    """True when a CUDA GPU name identifies a unified-memory SoC (e.g. NVIDIA GB10 / DGX Spark, Orin, Thor)."""
+    return bool(name and _UNIFIED_GPU_NAME_RX.search(str(name)))
+
+
+def _unified_cuda_free_bytes(idx_s: str) -> int:
+    """Resolve available memory on a unified-memory CUDA GPU from ``/proc/meminfo`` ``MemAvailable`` (with torch fallback)."""
+    try:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+        if avail is not None and int(avail) > 0:
+            return int(avail)
+    except Exception:
+        pass
+    if idx_s.isdigit():
+        try:
+            import torch
+
+            if torch.cuda.is_available() and int(idx_s) < torch.cuda.device_count():
+                return int(torch.cuda.get_device_properties(int(idx_s)).total_memory)
+        except Exception:
+            pass
+    return 0
+
+
 def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:
-    """Query physical GPU ``{index_str: (free_bytes, (cc_major, cc_minor))}`` via ``nvidia-smi`` without initializing CUDA."""
+    """Query physical GPU ``{index_str: (free_bytes, (cc_major, cc_minor))}`` via ``nvidia-smi`` without initializing CUDA.
+
+    Accepts ``[N/A]`` / ``N/A`` memory fields reported on unified-memory GPUs (such as NVIDIA GB10 / DGX Spark)
+    and sizes available memory from ``/proc/meminfo`` ``MemAvailable`` (or ``torch.cuda.get_device_properties`` fallback).
+    """
     try:
         r = subprocess.run(
-            ["nvidia-smi", "--query-gpu=index,memory.free,compute_cap", "--format=csv,noheader,nounits"],
+            ["nvidia-smi", "--query-gpu=index,memory.free,compute_cap,name", "--format=csv,noheader,nounits"],
             capture_output=True,
             text=True,
             timeout=10,
@@ -164,13 +207,20 @@ def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:
             if len(parts) < 3:
                 continue
             idx_s = parts[0]
+            gpu_name = parts[3] if len(parts) > 3 else ""
             try:
-                free_mib = int(float(parts[1]))
+                free_mib = parse_nvidia_smi_mib(parts[1])
                 cc_parts = parts[2].split(".")
                 cc = (int(cc_parts[0]), int(cc_parts[1]) if len(cc_parts) > 1 else 0)
             except ValueError:
                 continue
-            out[idx_s] = (free_mib * (1 << 20), cc)
+            if free_mib is None or is_unified_memory_gpu_name(gpu_name):
+                free_bytes = _unified_cuda_free_bytes(idx_s)
+                if free_bytes <= 0 and free_mib is not None:
+                    free_bytes = int(free_mib) * (1 << 20)
+            else:
+                free_bytes = int(free_mib) * (1 << 20)
+            out[idx_s] = (free_bytes, cc)
         return out
     except OSError:
         return {}

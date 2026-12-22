@@ -516,8 +516,10 @@ def _call_tuple_bytes(call: tuple) -> int:
 
 def _cuda_mem_budget(dev: torch.device) -> tuple[int, int]:
     """Return ``(avail_bytes, total_bytes)`` on ``dev`` (including PyTorch allocator free headroom)."""
+    from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
+
     try:
-        free_b, total_b = torch.cuda.mem_get_info(dev)
+        free_b, total_b = _cap_mem_get_info(dev)
         cached_free = max(0, int(torch.cuda.memory_reserved(dev)) - int(torch.cuda.memory_allocated(dev)))
         return int(free_b) + cached_free, int(total_b)
     except Exception:

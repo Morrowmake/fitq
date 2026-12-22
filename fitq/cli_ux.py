@@ -179,7 +179,11 @@ def format_convert_preflight_card(
         by_id = {str(g.get("id")): g for g in p_gpus}
         sel = [by_id[g] for g in gpus if g in by_id] or p_gpus[: len(gpus)]
         g0 = sel[0]
-        v_str = f"{g0['vram_total_gib']:.0f} GiB" if isinstance(g0.get("vram_total_gib"), (int, float)) else "?"
+        is_uni_gpu = bool(g0.get("unified_memory") or p_info.get("unified_memory"))
+        if isinstance(g0.get("vram_total_gib"), (int, float)):
+            v_str = f"{g0['vram_total_gib']:.0f} GiB unified" if is_uni_gpu else f"{g0['vram_total_gib']:.0f} GiB"
+        else:
+            v_str = "unified" if is_uni_gpu else "?"
         tier_s = (
             "1/2 FP64 datacenter"
             if fp64_tier == "1/2"
@@ -198,7 +202,9 @@ def format_convert_preflight_card(
         hw_line = f"{str(plan.get('device') or backend).upper()} ({p_info.get('cpu_count', '?')} CPU cores)"
 
     ram_t, ram_a = p_info.get("host_ram_total_gib"), p_info.get("host_ram_avail_gib")
-    ram_s = f"{ram_a:.0f}/{ram_t:.0f} GiB RAM" if (ram_t is not None and ram_a is not None) else "RAM ?"
+    is_unified_mem = bool(p_info.get("unified_memory") or backend == "mps")
+    ram_lbl = "unified RAM" if is_unified_mem else "RAM"
+    ram_s = f"{ram_a:.0f}/{ram_t:.0f} GiB {ram_lbl}" if (ram_t is not None and ram_a is not None) else f"{ram_lbl} ?"
     shm_f = p_info.get("shm_free_gib")
     shm_s = f"{shm_f:.0f} GiB /dev/shm" if shm_f is not None else "/dev/shm off"
     out_dir = Path(str(plan.get("out") or "."))
