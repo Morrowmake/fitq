@@ -563,72 +563,15 @@ class _DiskActSpill:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def _should_spill_fisher_acts(
-    *,
-    B: int,
-    S: int,
-    A: int,
-    n_probes: int,
-    carry_w: int,
-    saved_w: int,
-    compact_history: bool,
-    huge_layer_vram: bool,
-    elem_b: int,
-    dev: torch.device,
-    sh_num: int,
-    ram_chunk_rows: int,
-    bwd_bs: int,
-    spill_parent: Path,
-    vram_total_bytes: int | None = None,
-    disk_free_override: int | None = None,
-) -> tuple[bool, int]:
-    """Decide whether spilling ``app_in_cpu`` to NVMe unlocks larger ``chunk_rows`` for huge MoEs.
-
-    Returns ``(use_spill, target_chunk_rows)``. On 700B-class CPU-offloaded MoEs (``huge_layer_vram``),
-    spilling activations to fast NVMe drops host RAM by ~50+ GiB while cutting layer unpacks 4x
-    (e.g. ``chunk_rows: 4 -> 16``), subject to a strict >= 64 GiB free disk safety floor.
-    """
-    env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
-    if env_raw in ("0", "off", "false", "no"):
-        return False, int(ram_chunk_rows)
-    forced = env_raw in ("1", "on", "true", "yes")
-    if compact_history or B <= 0:
-        return False, int(ram_chunk_rows)
-
-    is_cuda = dev.type == "cuda"
-    target = max(1, min(int(B), 16 if (is_cuda and S >= 1024) else max(8, int(ram_chunk_rows))))
-    if is_cuda and carry_w > 0 and n_probes > 0 and S > 0:
-        vram_tot = vram_total_bytes
-        if vram_tot is None and torch.cuda.is_available():
-            try:
-                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
-            except Exception:
-                vram_tot = None
-        if vram_tot is not None and vram_tot > 0:
-            g_cur_budget_b = min(8 << 30, int(vram_tot * 0.15))
-            g_cur_per_row_b = max(1, int(n_probes) * int(S) * int(carry_w) * int(elem_b))
-            target = max(1, min(target, int(g_cur_budget_b // g_cur_per_row_b)))
-    if target > bwd_bs:
-        target = (target // bwd_bs) * bwd_bs
-    target = max(1, target)
-
-    if not forced:
-        if not (huge_layer_vram and saved_w > 16384 and target > int(ram_chunk_rows)):
-            return False, int(ram_chunk_rows)
-
-    est_per_shard = int(target) * max(1, int(A)) * int(S) * max(1, int(saved_w)) * int(elem_b)
-    need_disk = est_per_shard * max(1, int(sh_num)) + (64 << 30)
-    try:
-        disk_free = (
-            int(disk_free_override)
-            if disk_free_override is not None
-            else int(shutil.disk_usage(spill_parent).free)
-        )
-    except OSError:
-        disk_free = 0
-    if not forced and disk_free < need_disk:
-        return False, int(ram_chunk_rows)
-    return True, int(target if target >= int(ram_chunk_rows) else ram_chunk_rows)
+from fitq.budget.sens_chunk import (
+    build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
+    choose_spill_chunk_rows as _should_spill_fisher_acts,
+    chunk_ckpt_enabled as _chunk_ckpt_enabled,
+    load_chunk_ckpt as _load_chunk_ckpt,
+    remove_chunk_ckpt as _remove_chunk_ckpt,
+    save_chunk_ckpt as _save_chunk_ckpt,
+    should_stage_g_cur_on_cpu as _should_stage_g_cur_on_cpu,
+)
 
 
 def _choose_fisher_chunk_and_batch(
@@ -1322,7 +1265,7 @@ def run_fisher_sensitivity(
                 B=B, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
                 compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
                 dev=dev, sh_num=sh_num, ram_chunk_rows=chunk_rows, bwd_bs=bwd_bs,
-                spill_parent=spill_parent,
+                spill_parent=spill_parent, max_host_ram_bytes=eff_max_host_ram, max_layer_bytes=max_layer_bf16_b,
             )
             if use_act_spill:
                 chunk_rows = spill_chunk_rows
@@ -1337,6 +1280,10 @@ def run_fisher_sensitivity(
                     tail = stale_sp.name[len(".act_spill_"):]
                     if tail.isdigit() and not _is_pid_live_owner(int(tail)):
                         shutil.rmtree(stale_sp, ignore_errors=True)
+            g_cur_cpu = _should_stage_g_cur_on_cpu(
+                dev=dev, chunk_rows=chunk_rows, S=S, n_probes=n_probes, carry_w=carry_w,
+                elem_b=elem_b, huge_layer_vram=huge_layer_vram,
+            )
             fwd_bs = _choose_fisher_fwd_bs(
                 chunk_rows=chunk_rows,
                 bwd_bs=bwd_bs,
@@ -1346,7 +1293,35 @@ def run_fisher_sensitivity(
             )
             act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
-            n_chunks = (B + chunk_rows - 1) // chunk_rows
+            ckpt_on = _chunk_ckpt_enabled()
+            ckpt_sig = _build_chunk_ckpt_signature(
+                model_path=model_path, text_path=text_path, sh_idx=sh_idx, sh_num=sh_num,
+                B=B, S=S, n_probes=n_probes, seed=seed, ref_spec=ref_spec, specs=list(specs),
+                within_layer_mode=within_layer_mode, eff_exp_accum=eff_exp_accum, rot_in_max=rot_in_max,
+                dtype=dtype, n_layers=n_layers, n_experts=n_experts, domains=domains, my_pos=my_pos,
+                unit_uids=[u.uid for u in units_meta], has_head=bool(head_unit is not None),
+            )
+            done_rows = 0
+            if ckpt_on:
+                resumed_ckpt = _load_chunk_ckpt(
+                    out_path, sh_idx=sh_idx, sh_num=sh_num,
+                    expected_signature=ckpt_sig, error_cls=FisherSensitivityError,
+                )
+                if resumed_ckpt is not None:
+                    done_rows = int(resumed_ckpt["done_rows"])
+                    a_unit_by_spec = resumed_ckpt["a_unit_by_spec"]
+                    a_head_by_spec = resumed_ckpt["a_head_by_spec"]
+                    route_counts = resumed_ckpt["route_counts"]
+                    routed_energy = resumed_ckpt["routed_energy"]
+                    has_routed_energy = bool(resumed_ckpt["has_routed_energy"])
+                    exp_signed_coh = resumed_ckpt["exp_signed_coh"]
+                    exp_incoh_dom_acc = resumed_ckpt["exp_incoh_dom_acc"]
+                    exp_hits_dom_acc = resumed_ckpt["exp_hits_dom_acc"]
+                    if sh_idx == 0 or sh_num <= 1:
+                        print(f"[fitq fisher_sens] resumed mid-shard checkpoint: done_rows={done_rows}/{B}", flush=True)
+
+            chunk_starts = list(range(done_rows, B, chunk_rows))
+            n_chunks = len(chunk_starts)
             remaining_bwd_visits: dict[int, int] = defaultdict(int)
             for l_s, _ in sched:
                 remaining_bwd_visits[l_s] += n_chunks
@@ -1359,11 +1334,11 @@ def run_fisher_sensitivity(
                 print(
                     f"[fitq fisher_sens] {sh_lbl} start: {B} rows x {S} tok, {n_chunks} chunks "
                     f"(chunk_rows={chunk_rows}, fwd_bs={fwd_bs}, bwd_bs={bwd_bs}, A={A}, P={n_probes}, "
-                    f"act_spill={'on' if use_act_spill else 'off'})",
+                    f"act_spill={'on' if use_act_spill else 'off'}, g_cur={'cpu' if g_cur_cpu else 'gpu'})",
                     flush=True,
                 )
 
-            for chunk_idx, c0 in enumerate(range(0, B, chunk_rows)):
+            for chunk_idx, c0 in enumerate(chunk_starts):
                 t_c0 = time.monotonic()
                 c1 = min(B, c0 + chunk_rows)
                 Bc = c1 - c0
@@ -1434,7 +1409,10 @@ def run_fisher_sensitivity(
                 head_logits_fn = arch.logits if (type(arch).logits is not _BaseArch.logits) else None
                 W_head_dev = W_head.to(dev) if offload_head else W_head
                 head_dW_dev = (head_dW.to(dev) if (offload_head and head_dW is not None) else head_dW)
-                G_cur = torch.zeros((n_probes, Bc, Sc, int(arch.W)), dtype=dtype, device=dev)
+                G_cur = torch.zeros(
+                    (n_probes, Bc, Sc, int(arch.W)), dtype=dtype,
+                    device=(torch.device("cpu") if g_cur_cpu else dev),
+                )
                 for i in range(0, Bc, bwd_bs):
                     j = min(Bc, i + bwd_bs)
                     Si = max(row_lens[c0 + i : c0 + j])
@@ -1611,19 +1589,18 @@ def run_fisher_sensitivity(
                                         if (has_fused_ex and ex_cap) else None
                                     )
                                     next_group = 0
+                                    G_mb = G_cur[:, i:j, :Si].to(dev) if g_cur_cpu else G_cur[:, i:j, :Si]
                                     for p_idx in range(n_probes):
                                         if p_idx == next_group and len(routed) == 1 and n_probes - p_idx > 1:
                                             cur_p_box[0] = -1
-                                            next_group += prepare_group(routed[0], yb, G_cur[p_idx:, i:j, :Si])
+                                            next_group += prepare_group(routed[0], yb, G_mb[p_idx:])
                                         cur_p_box[0] = p_idx
                                         g_ex_mb.clear()
                                         (dx,) = torch.autograd.grad(
-                                            yb, (xb,), grad_outputs=G_cur[p_idx, i:j, :Si],
+                                            yb, (xb,), grad_outputs=G_mb[p_idx],
                                             retain_graph=(p_idx < n_probes - 1),
                                         )
-                                        G_cur[p_idx, i:j, :Si].copy_(dx)
-                                        if Si < Sc:
-                                            G_cur[p_idx, i:j, Si:].zero_()
+                                        G_mb[p_idx].copy_(dx)
                                         if g_ex_all is not None and g_ex_mb:
                                             g_ex_all[p_idx].copy_(g_ex_mb[0].reshape(bs_cur, Si, -1))
                                         del dx
@@ -1636,8 +1613,13 @@ def run_fisher_sensitivity(
                                 if rtap is not None:
                                     rtap.accumulate(route_counts, l_i, row_domains[c0 + i : c0 + j], n_experts, valid_mask=c_vm[i:j, :Si])
 
-                                if not torch.isfinite(G_cur[:, i:j, :Si]).all():
+                                if not torch.isfinite(G_mb).all():
                                     raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
+                                if g_cur_cpu:
+                                    G_cur[:, i:j, :Si].copy_(G_mb)
+                                if Si < Sc:
+                                    G_cur[:, i:j, Si:].zero_()
+                                del G_mb
 
                                 # Buffer fused 3D MoE expert inputs/grads across micro-batches so _score_fused_experts_chunked
                                 # sweeps CPU-offloaded experts ONCE per layer instead of Bc/bwd_bs times (8x less PCIe H2D!).
@@ -1758,6 +1740,14 @@ def run_fisher_sensitivity(
                 del G_cur
                 if dev.type == "cuda":
                     free_cuda_mem(dev, collect_gc=False)
+                if ckpt_on:
+                    _save_chunk_ckpt(
+                        out_path, sh_idx=sh_idx, sh_num=sh_num, signature=ckpt_sig, done_rows=c1,
+                        a_unit_by_spec=a_unit_by_spec, a_head_by_spec=a_head_by_spec,
+                        route_counts=route_counts, routed_energy=routed_energy,
+                        has_routed_energy=has_routed_energy, exp_signed_coh=exp_signed_coh,
+                        exp_incoh_dom_acc=exp_incoh_dom_acc, exp_hits_dom_acc=exp_hits_dom_acc,
+                    )
                 t_c1 = time.monotonic()
                 if sh_idx == 0 or sh_num <= 1:
                     print(
@@ -1854,6 +1844,7 @@ def run_fisher_sensitivity(
         }
         sp_path = out_path / f"shard_{sh_idx}_of_{sh_num}.json"
         atomic_write_json(sp_path, shard_doc, indent=2, sort_keys=True, trailing_newline=True)
+        _remove_chunk_ckpt(out_path, sh_idx, sh_num)
         return {"path": str(sp_path), "document": shard_doc}
 
     doc = _finalize_fisher_document(
@@ -1887,6 +1878,7 @@ def run_fisher_sensitivity(
     )
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
+    _remove_chunk_ckpt(out_path, sh_idx, sh_num)
     return {"path": str(target_p), "document": doc}
 
 

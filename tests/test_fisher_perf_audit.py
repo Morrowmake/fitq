@@ -471,14 +471,15 @@ def test_fisher_act_spill_decision_and_0bit_parity(tmp_path: Path, monkeypatch):
     from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
 
     dev_cuda = torch.device("cuda", 0)
-    # 1. 700B MoE on 4x 64 GiB host (1.5 TB free disk): auto-enables spill and unlocks chunk_rows=16 (4x fewer chunks).
+    # 1. 700B MoE on 4x 64 GiB host (1.5 TB free disk, 176 GiB avail RAM): auto-enables spill & unlocks chunk_rows=32 (2 chunks!).
     use_sp, cr_sp = _should_spill_fisher_acts(
         B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148,
         compact_history=False, huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4,
         ram_chunk_rows=4, bwd_bs=2, spill_parent=tmp_path,
         vram_total_bytes=64 << 30, disk_free_override=1500 << 30,
+        avail_host_ram_bytes=176 << 30, unified_override=False,
     )
-    assert use_sp is True and cr_sp == 16
+    assert use_sp is True and cr_sp == 32
 
     # 2. Low-disk machine (< 280 GiB free): auto-refuses spill safely and keeps ram_chunk_rows=4.
     use_lo, cr_lo = _should_spill_fisher_acts(
@@ -1685,3 +1686,240 @@ def test_striped_shared_expert_standin_bit_exact_and_crash_recovery(tmp_path: Pa
     assert created_rec is True
     assert torch.equal(ro_rec["gu"], ro_ref["gu"])
     assert torch.equal(ro_rec["dn"], ro_ref["dn"])
+
+
+def test_gcur_cpu_policy_and_dynamic_spill_chunk_sizing_all_tiers(tmp_path: Path, monkeypatch):
+    """CPU-staged G_cur & dynamic act_spill chunk_rows (up to 64) adapt cleanly across 16-96 GB, GB10, and tight disk/RAM."""
+    from fitq.budget.sens_chunk import choose_spill_chunk_rows, should_stage_g_cur_on_cpu
+
+    monkeypatch.delenv("FITQ_FISHER_GCUR_CPU", raising=False)
+    monkeypatch.delenv("FITQ_FISHER_ACT_SPILL", raising=False)
+    dev_cuda = torch.device("cuda", 0)
+
+    # 1. should_stage_g_cur_on_cpu across discrete tiers, GB10 unified RAM, CPU, and env overrides
+    assert should_stage_g_cur_on_cpu(
+        dev=torch.device("cpu"), chunk_rows=16, S=2048, n_probes=4, carry_w=22148, elem_b=2, huge_layer_vram=True,
+    ) is False
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=16, S=2048, n_probes=4, carry_w=22148, elem_b=2,
+        huge_layer_vram=True, vram_total_bytes=64 << 30, unified_override=False,
+    ) is True
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=16, S=2048, n_probes=4, carry_w=22148, elem_b=2,
+        huge_layer_vram=True, vram_total_bytes=128 << 30, unified_override=True,
+    ) is False  # unified memory keeps single copy on device
+    # Non-huge model on 24 GB GPU where G_cur > 10% VRAM (2.4 GiB) -> stages on CPU
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=16, S=2048, n_probes=4, carry_w=12288, elem_b=2,
+        huge_layer_vram=False, vram_total_bytes=24 << 30, unified_override=False,
+    ) is True
+    # Small G_cur (~0.5 GiB) on 64 GB GPU -> stays on GPU
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=8, S=2048, n_probes=4, carry_w=4096, elem_b=2,
+        huge_layer_vram=False, vram_total_bytes=64 << 30, unified_override=False,
+    ) is False
+    monkeypatch.setenv("FITQ_FISHER_GCUR_CPU", "0")
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=16, S=2048, n_probes=4, carry_w=22148, elem_b=2,
+        huge_layer_vram=True, vram_total_bytes=64 << 30, unified_override=False,
+    ) is False
+    monkeypatch.setenv("FITQ_FISHER_GCUR_CPU", "1")
+    assert should_stage_g_cur_on_cpu(
+        dev=dev_cuda, chunk_rows=4, S=512, n_probes=2, carry_w=2048, elem_b=2,
+        huge_layer_vram=False, vram_total_bytes=80 << 30, unified_override=True,
+    ) is True
+    monkeypatch.delenv("FITQ_FISHER_GCUR_CPU", raising=False)
+
+    # 2. Dynamic act_spill chunk_rows sizing:
+    # 4x64 GB discrete, 1.4 TiB free SSD, 176 GiB avail RAM, 40L huge MoE (B=64, bwd_bs=4) -> balanced 32 (2 chunks!)
+    use_sp, cr = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4, ram_chunk_rows=4, bwd_bs=4,
+        spill_parent=tmp_path, vram_total_bytes=64 << 30, disk_free_override=1400 << 30,
+        avail_host_ram_bytes=176 << 30, unified_override=False,
+    )
+    assert (use_sp, cr) == (True, 32)
+
+    # 1x96 GB discrete, 1.5 TiB free SSD, 256 GiB avail RAM, B=64, bwd_bs=8 -> 64 (1 single chunk!)
+    use_sp96, cr96 = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=1, ram_chunk_rows=4, bwd_bs=8,
+        spill_parent=tmp_path, vram_total_bytes=96 << 30, disk_free_override=1500 << 30,
+        avail_host_ram_bytes=256 << 30, unified_override=False,
+    )
+    assert (use_sp96, cr96) == (True, 64)
+
+    # 16 GB consumer GPU: h_cur VRAM ceiling (8% of 16 GiB = 1.28 GiB -> 15 rows) keeps chunk_rows <= 15
+    use_sp16, cr16 = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=1, ram_chunk_rows=2, bwd_bs=1,
+        spill_parent=tmp_path, vram_total_bytes=16 << 30, disk_free_override=1500 << 30,
+        avail_host_ram_bytes=128 << 30, unified_override=False,
+    )
+    assert use_sp16 is True and 4 <= cr16 <= 15
+
+    # Tight disk (300 GiB free across 4 shards: 16 rows = 216 GiB + 64 GiB = 280 GiB fits, >16 refused by 50%/128 GiB rule)
+    use_sp_td, cr_td = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4, ram_chunk_rows=4, bwd_bs=4,
+        spill_parent=tmp_path, vram_total_bytes=64 << 30, disk_free_override=300 << 30,
+        avail_host_ram_bytes=176 << 30, unified_override=False,
+    )
+    assert (use_sp_td, cr_td) == (True, 16)
+
+    # Very tight disk (80 GiB free -> < 64 GiB floor after 4 shards) -> disables spill cleanly
+    use_sp_no, cr_no = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4, ram_chunk_rows=4, bwd_bs=4,
+        spill_parent=tmp_path, vram_total_bytes=64 << 30, disk_free_override=80 << 30,
+        avail_host_ram_bytes=176 << 30, unified_override=False,
+    )
+    assert (use_sp_no, cr_no) == (False, 4)
+
+    # Tight host RAM cap (max_host_ram_bytes=48 GiB across 4 shards -> 14.4 GiB G_cur budget -> <= 8 rows)
+    use_sp_tr, cr_tr = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4, ram_chunk_rows=4, bwd_bs=4,
+        spill_parent=tmp_path, vram_total_bytes=64 << 30, disk_free_override=1400 << 30,
+        max_host_ram_bytes=48 << 30, avail_host_ram_bytes=176 << 30, unified_override=False,
+    )
+    assert use_sp_tr is True and cr_tr == 8
+
+    # Unified-memory workstation (128 GiB GB10, 1 shard, 26 GiB layer deducted -> 25% of 102 GiB = 25.5 GiB -> 64 rows!)
+    use_sp_gb, cr_gb = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=1, ram_chunk_rows=4, bwd_bs=4,
+        spill_parent=tmp_path, vram_total_bytes=128 << 30, disk_free_override=1400 << 30,
+        avail_host_ram_bytes=128 << 30, unified_override=True, max_layer_bytes=26 << 30,
+    )
+    assert (use_sp_gb, cr_gb) == (True, 64)
+
+    # Explicit FITQ_FISHER_GCUR_CPU=0 reverts to 15%/8 GiB VRAM G_cur cap (<= 16 rows)
+    monkeypatch.setenv("FITQ_FISHER_GCUR_CPU", "0")
+    use_sp_vram, cr_vram = choose_spill_chunk_rows(
+        B=64, S=2048, A=40, n_probes=4, carry_w=22148, saved_w=22148, compact_history=False,
+        huge_layer_vram=True, elem_b=2, dev=dev_cuda, sh_num=4, ram_chunk_rows=4, bwd_bs=4,
+        spill_parent=tmp_path, vram_total_bytes=64 << 30, disk_free_override=1400 << 30,
+        avail_host_ram_bytes=176 << 30, unified_override=False,
+    )
+    assert (use_sp_vram, cr_vram) == (True, 16)
+
+
+def test_fisher_gcur_cpu_and_mid_shard_chunk_resume_bit_exact_and_refusals(tmp_path: Path, monkeypatch):
+    """CPU-staged G_cur and mid-shard crash-resume (even with changed chunk_rows) are 0-bit exact and refuse tampering."""
+    from fitq.budget.fisher_sens import FisherSensitivityError
+    from fitq.budget.sens_chunk import chunk_ckpt_paths
+    from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_res", D=64, V=128, E=8)
+    text_dir = _make_calib_dir(tmp_path / "calib_res", n_rows=8, seq_len=16, vocab=128)
+
+    # 1. Baseline: chunk_rows=2, bwd_bs=2, G_cur in-place (g_cur_cpu=False)
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (2, 2))
+    monkeypatch.setattr(fs, "_should_stage_g_cur_on_cpu", lambda **kw: False)
+    out_ref = tmp_path / "out_ref"
+    res_ref = run_fisher_sensitivity(
+        model_dir, text_dir, out_ref, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+    )
+    ckpt_ref_p, sha_ref_p = chunk_ckpt_paths(out_ref, 0, 1)
+    assert not ckpt_ref_p.exists() and not sha_ref_p.exists()  # cleaned up after final write
+
+    # 2a. CPU-staged G_cur path at same chunk_rows=2 -> 0-bit exact JSON match!
+    monkeypatch.setattr(fs, "_should_stage_g_cur_on_cpu", lambda **kw: True)
+    out_gcpu2 = tmp_path / "out_gcpu2"
+    res_gcpu2 = run_fisher_sensitivity(
+        model_dir, text_dir, out_gcpu2, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+    )
+    assert res_gcpu2["document"] == res_ref["document"]
+
+    def _assert_cross_chunk_parity(got_doc: dict, ref_doc: dict) -> None:
+        assert got_doc["route_counts"] == ref_doc["route_counts"]
+        assert got_doc["routed_energy"]["counts"] == ref_doc["routed_energy"]["counts"]
+        for uid, rv in ref_doc["units"].items():
+            gv = got_doc["units"][uid]
+            if ".experts." not in uid:
+                assert gv == rv, f"dense unit {uid} must be 0-bit exact across chunk_rows"
+            else:
+                for k_f, rf in rv.items():
+                    if isinstance(rf, (int, float)):
+                        assert np.isclose(gv[k_f], rf, rtol=1e-5, atol=1e-6), f"{uid}.{k_f}: {gv[k_f]} vs {rf}"
+        for kind in ("gate_up", "down"):
+            for dom, by_l in ref_doc["routed_energy"][kind].items():
+                for ls_k, rvec in by_l.items():
+                    assert np.allclose(got_doc["routed_energy"][kind][dom][ls_k], rvec, rtol=1e-5, atol=1e-6)
+
+    # 2b. CPU-staged G_cur path + larger chunk_rows=4 (bwd_bs=2) -> dense 0-bit exact, hoisted MoE GEMM <= 1e-6!
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (4, 2))
+    out_gcpu4 = tmp_path / "out_gcpu4"
+    res_gcpu4 = run_fisher_sensitivity(
+        model_dir, text_dir, out_gcpu4, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+    )
+    _assert_cross_chunk_parity(res_gcpu4["document"], res_ref["document"])
+
+    # 3. Mid-shard crash after chunk 1 (done_rows=2), then verify refusals + resume (both same and changed chunk_rows)!
+    out_crash = tmp_path / "out_crash"
+    orig_save = fs._save_chunk_ckpt
+    crash_once = [True]
+
+    def _crash_after_first_save(*args, **kwargs):
+        p = orig_save(*args, **kwargs)
+        if crash_once[0]:
+            crash_once[0] = False
+            raise RuntimeError("simulated mid-shard power loss")
+        return p
+
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (2, 2))
+    monkeypatch.setattr(fs, "_save_chunk_ckpt", _crash_after_first_save)
+    with pytest.raises(RuntimeError, match="simulated mid-shard power loss"):
+        run_fisher_sensitivity(
+            model_dir, text_dir, out_crash, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+        )
+    ckpt_p, sha_p = chunk_ckpt_paths(out_crash, 0, 1)
+    assert ckpt_p.is_file() and sha_p.is_file()
+    saved_bytes = ckpt_p.read_bytes()
+    saved_sha = sha_p.read_text(encoding="utf-8")
+
+    # Planted control A: signature mismatch (changed seed) MUST refuse with FisherSensitivityError
+    monkeypatch.setattr(fs, "_save_chunk_ckpt", orig_save)
+    with pytest.raises(FisherSensitivityError, match="signature mismatch"):
+        run_fisher_sensitivity(
+            model_dir, text_dir, out_crash, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=99,
+        )
+
+    # Planted control B: 1-byte corruption in chunk checkpoint MUST refuse with SHA-256 mismatch
+    bad_bytes = bytearray(saved_bytes)
+    bad_bytes[len(bad_bytes) // 2] ^= 0xFF
+    ckpt_p.write_bytes(bytes(bad_bytes))
+    with pytest.raises(FisherSensitivityError, match="SHA-256 mismatch"):
+        run_fisher_sensitivity(
+            model_dir, text_dir, out_crash, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+        )
+    ckpt_p.write_bytes(saved_bytes)
+
+    # Planted control C: missing companion .sha256 MUST refuse
+    sha_p.unlink()
+    with pytest.raises(FisherSensitivityError, match="missing companion"):
+        run_fisher_sensitivity(
+            model_dir, text_dir, out_crash, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+        )
+    sha_p.write_text(saved_sha, encoding="utf-8")
+
+    # 3a. Clean resume with SAME chunk_rows=2 -> 0-bit exact identical sensitivity.json & checkpoint deleted!
+    res_resumed_same = run_fisher_sensitivity(
+        model_dir, text_dir, out_crash, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+    )
+    assert res_resumed_same["document"] == res_ref["document"]
+    assert not ckpt_p.exists() and not sha_p.exists()
+
+    # 3b. Clean resume from same chunk-1 checkpoint with CHANGED chunk_rows=4 -> dense 0-bit exact, MoE <= 1e-6!
+    out_crash_cr4 = tmp_path / "out_crash_cr4"
+    out_crash_cr4.mkdir(parents=True)
+    cp4, sp4 = chunk_ckpt_paths(out_crash_cr4, 0, 1)
+    cp4.write_bytes(saved_bytes)
+    sp4.write_text(saved_sha, encoding="utf-8")
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (4, 2))
+    res_resumed_cr4 = run_fisher_sensitivity(
+        model_dir, text_dir, out_crash_cr4, device="cpu", max_rows=8, max_tokens=16, n_probes=2, seed=13,
+    )
+    _assert_cross_chunk_parity(res_resumed_cr4["document"], res_ref["document"])
+    assert not cp4.exists() and not sp4.exists()
