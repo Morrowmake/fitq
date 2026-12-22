@@ -24,7 +24,7 @@ from fitq.convert.syrk import syrk_gram, syrk_mode, triton_syrk, _use_triton_for
 
 _DEFAULT_FLUSH_ROWS = 3200
 _WIDE_FLUSH_ROWS = 2048
-_PER_EXPERT_MAX_BYTES = 32 << 20    # deterministic per-expert cap (depends only on dim, never num_experts)
+_PER_EXPERT_MAX_BYTES = 64 << 20    # deterministic per-expert cap (>= 2048 rows at dim=7168 for Triton SYRK)
 _EMERGENCY_MIN_FREE_BYTES = 2 << 30  # emergency OOM guard only when live free VRAM drops below 2 GiB
 _VRAM_CHECK_STEP_BYTES = 256 << 20
 _DOWN_GROUP_MAX = 8
@@ -162,13 +162,25 @@ class BufferedGramAccum:
                 self.flush_one(j, dst_all[j])
 
 
+def _is_ungated_experts(ex) -> bool:
+    if getattr(ex, "_experts_gated", None) is False:
+        return True
+    return (
+        hasattr(ex, "gate_up_proj")
+        and hasattr(ex, "down_proj")
+        and int(ex.gate_up_proj.shape[1]) == int(ex.down_proj.shape[2])
+    )
+
+
 def can_batch_down_input(ex) -> bool:
-    """True when ``ex`` uses standard gated ``act_fn(g) * u`` without a custom ``_apply_gate`` override."""
+    """True when ``ex`` supports batched ``F.linear`` down-input (standard gated OR ungated ``_apply_gate``)."""
+    if not (hasattr(ex, "gate_up_proj") and ex.gate_up_proj.dim() == 3):
+        return False
+    if _is_ungated_experts(ex):
+        return hasattr(ex, "_apply_gate") or hasattr(ex, "act_fn")
     return (
         not hasattr(ex, "_apply_gate")
         and hasattr(ex, "act_fn")
-        and hasattr(ex, "gate_up_proj")
-        and ex.gate_up_proj.dim() == 3
         and (int(ex.gate_up_proj.shape[1]) % 2 == 0)
     )
 
@@ -186,27 +198,19 @@ def batched_down_inputs(
     x: torch.Tensor,
     w_group: torch.Tensor,
 ) -> torch.Tensor:
-    """Compute ``a_g = act_fn(gate_g x) * (up_g x)`` for ``G`` experts in ONE ``F.linear`` GEMM.
+    """Compute ``a_g`` for ``G`` experts in ONE ``F.linear`` GEMM (both gated and ungated experts).
 
-    Parameters
-    ----------
-    ex : nn.Module
-        Experts module providing ``ex.act_fn``.
-    x : torch.Tensor
-        Input activations ``[N_tok, D]`` on compute device.
-    w_group : torch.Tensor
-        Contiguous (or sliceable) ``[G, 2*I, D]`` weights on ``x.device``.
-
-    Returns
-    -------
-    torch.Tensor
-        Activations ``[G, N_tok, I]`` in ``x.dtype`` (contiguous per expert ``out[k]`` is ``[N_tok, I]``).
+    Returns ``[G, N_tok, I]`` in ``x.dtype`` (contiguous per expert ``out[k]`` is ``[N_tok, I]``).
     """
     G, I2, D = int(w_group.shape[0]), int(w_group.shape[1]), int(w_group.shape[2])
-    I = I2 // 2
     if w_group.device != x.device:
         w_group = expert_to_device(w_group, x.device)
     w_flat = w_group.reshape(G * I2, D)
+    if _is_ungated_experts(ex):
+        h = F.linear(x, w_flat).view(int(x.shape[0]), G, I2)
+        a = ex._apply_gate(h) if hasattr(ex, "_apply_gate") else ex.act_fn(h)
+        return a.permute(1, 0, 2).contiguous()
+    I = I2 // 2
     gu = F.linear(x, w_flat).view(int(x.shape[0]), G, 2, I)
     a = ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
     return a.permute(1, 0, 2).contiguous()
@@ -504,9 +508,14 @@ class OnlineExpertTap:
                 b1 = min(E, b0 + g_step)
                 g_cur = b1 - b0
                 w_flat = self.ex.gate_up_proj[b0:b1].reshape(g_cur * i2, self.D)
-                gu = F.linear(hs_use, w_flat).view(n_tok, g_cur, 2, self.I)
-                a_tgi = self.ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
-                del gu
+                if _is_ungated_experts(self.ex):
+                    h = F.linear(hs_use, w_flat).view(n_tok, g_cur, self.I)
+                    a_tgi = self.ex._apply_gate(h) if hasattr(self.ex, "_apply_gate") else self.ex.act_fn(h)
+                    del h
+                else:
+                    gu = F.linear(hs_use, w_flat).view(n_tok, g_cur, 2, self.I)
+                    a_tgi = self.ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
+                    del gu
                 for k_loc in range(g_cur):
                     e = b0 + k_loc
                     if ad_buf is not None and ad_buf._rows[e] > 0:

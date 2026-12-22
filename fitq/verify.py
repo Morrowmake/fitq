@@ -614,7 +614,7 @@ def verify_target(
         except hx.HxFormatError as e:
             errors.append(str(e))
 
-    n_workers = max(1, min(8, os.cpu_count() or 4)) if workers is None else max(1, int(workers))
+    n_workers = max(1, min(24, os.cpu_count() or 4)) if workers is None else max(1, int(workers))
 
     def _check_one_tensor(job: tuple[str, str, list[tuple[str, int, int, bool]], str | None], mm_buf, got_sha):
         name, _kind, part_list, want_tsha = job
