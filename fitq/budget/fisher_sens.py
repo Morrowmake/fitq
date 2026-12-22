@@ -32,6 +32,7 @@ import math
 import os
 from pathlib import Path
 import sys
+import time
 from typing import Any, Callable
 
 # Enable deterministic cuBLAS workspace before CUDA context creation so deterministic
@@ -276,6 +277,127 @@ def _eval_fused_experts_sorted(
     return torch.cat(parts, dim=0) if parts else torch.empty((0, int(w_dn.shape[-2])), dtype=x_sorted.dtype, device=x_sorted.device)
 
 
+def _fisher_standin_cache_budget_bytes(num_shards: int, *, max_host_ram_bytes: int | None = None) -> int:
+    """Compute safe per-shard CPU cache budget for reusable Fisher stand-in weights (bytes)."""
+    env_raw = os.environ.get("FITQ_FISHER_STANDIN_CACHE_GIB")
+    if env_raw is not None and env_raw.strip() != "":
+        try:
+            return max(0, int(float(env_raw.strip()) * (1 << 30)))
+        except ValueError:
+            pass
+
+    from fitq.convert.runner import available_host_ram_bytes
+
+    headroom = available_host_ram_bytes(fallback=None)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        cap_b = int(max_host_ram_bytes)
+        headroom = cap_b if headroom is None else min(headroom, cap_b)
+    if headroom is None:
+        return 4 << 30
+    if headroom < (8 << 30):
+        return 0
+    per_shard = int((headroom * 0.20) // max(1, int(num_shards)))
+    return min(per_shard, 12 << 30)
+
+
+def _fisher_standin_cache_bytes(cache: dict[int, dict[tuple[str, int, str], torch.Tensor]]) -> int:
+    total = 0
+    for entry in cache.values():
+        for t in entry.values():
+            total += int(t.numel()) * int(t.element_size())
+    return total
+
+
+def _choose_fisher_chunk_and_batch(
+    *,
+    B: int,
+    S: int,
+    A: int,
+    n_probes: int,
+    carry_w: int,
+    saved_w: int,
+    compact_history: bool,
+    huge_layer_vram: bool,
+    elem_b: int,
+    dev: torch.device,
+    sh_num: int,
+    max_host_ram_bytes: int | None = None,
+    vram_total_bytes: int | None = None,
+) -> tuple[int, int]:
+    """Choose ``(chunk_rows, bwd_bs)`` balancing host RAM, ``G_cur`` VRAM, and layer-rebuild amortization.
+
+    When ``compact_history`` is enabled (looped/attention-residual models where ``saved_w << carry_w``),
+    host activation storage scales with ``saved_w`` rather than ``carry_w``, so ``chunk_rows`` only needs
+    to be bounded by ``G_cur`` VRAM and ``saved_w`` host RAM while ``bwd_bs`` remains capped at 2 for wide
+    carries. Preserves exact micro-batch boundaries (``chunk_rows`` is a multiple of ``bwd_bs``).
+    """
+    is_cuda = dev.type == "cuda"
+    chunk_rows = max(1, min(int(B), 16 if (is_cuda and S >= 1024) else 8))
+    bwd_bs = max(1, min(chunk_rows, 4 if (is_cuda and S >= 1024) else 2))
+
+    if huge_layer_vram or (saved_w > 16384):
+        chunk_rows = max(1, min(chunk_rows, 4))
+        bwd_bs = max(1, min(bwd_bs, 2))
+    elif carry_w > 16384:
+        bwd_bs = max(1, min(bwd_bs, 2))
+
+    if is_cuda and carry_w > 0 and n_probes > 0 and S > 0:
+        vram_tot = vram_total_bytes
+        if vram_tot is None and torch.cuda.is_available():
+            try:
+                vram_tot = int(torch.cuda.get_device_properties(dev).total_memory)
+            except Exception:
+                vram_tot = None
+        if vram_tot is not None and vram_tot > 0:
+            g_cur_budget_b = min(8 << 30, int(vram_tot * 0.15))
+            g_cur_per_row_b = max(1, int(n_probes) * int(S) * int(carry_w) * int(elem_b))
+            max_rows_vram = max(1, int(g_cur_budget_b // g_cur_per_row_b))
+            chunk_rows = max(1, min(chunk_rows, max_rows_vram))
+            bwd_bs = max(1, min(bwd_bs, chunk_rows))
+
+    host_cap_b = max_host_ram_bytes
+    ram_frac = 0.25
+    if host_cap_b is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        host_cap_b = available_host_ram_bytes(fallback=None)
+        ram_frac = 0.35
+    if host_cap_b is not None and int(host_cap_b) > 0:
+        n_saved = (int(A) + 1) if compact_history else max(1, int(A))
+        per_row_act_b = max(1, n_saved * int(S) * max(1, int(saved_w)) * int(elem_b))
+        shard_ram_b = max(1, int(host_cap_b) // max(1, int(sh_num)))
+        max_rows_ram = max(1, int((shard_ram_b * ram_frac) // per_row_act_b))
+        chunk_rows = max(1, min(chunk_rows, max_rows_ram))
+        bwd_bs = max(1, min(bwd_bs, chunk_rows))
+
+    if chunk_rows > bwd_bs:
+        chunk_rows = (chunk_rows // bwd_bs) * bwd_bs
+    return int(chunk_rows), int(bwd_bs)
+
+
+@torch.no_grad()
+def _compute_w_dn_col_energy(
+    w_dn_d: torch.Tensor,
+    inter_dim: int,
+    dev: torch.device,
+    *,
+    chunk_size: int = 48,
+) -> torch.Tensor:
+    """Compute per-expert ``sum(W_dn^2) / inter_dim`` on ``dev`` in bounded chunks (zero CPU FP32 loop)."""
+    n_experts = int(w_dn_d.shape[0])
+    denom = float(max(1, int(inter_dim)))
+    if w_dn_d.device.type != "cpu" or dev.type != "cuda":
+        return w_dn_d.float().pow(2).sum(dim=(1, 2)).to(dev) / denom
+    out = torch.empty((n_experts,), dtype=torch.float32, device=dev)
+    step = max(1, int(chunk_size))
+    for e0 in range(0, n_experts, step):
+        e1 = min(n_experts, e0 + step)
+        wc = w_dn_d[e0:e1].to(dev, non_blocking=False)
+        out[e0:e1] = wc.float().pow(2).sum(dim=(1, 2)) / denom
+        del wc
+    return out
+
+
 @torch.no_grad()
 def _build_layer_standin_deltas(
     layer_mod: nn.Module,
@@ -289,12 +411,17 @@ def _build_layer_standin_deltas(
     base_seed: int = 0,
     rot_in_max: int | None = 128,
     shared_store: Any = None,
+    standin_cache_cpu: dict[int, dict[tuple[str, int, str], torch.Tensor]] | None = None,
+    remaining_visits_after: int = 0,
+    max_cache_bytes: int | None = None,
 ) -> tuple[dict[int, dict[str, torch.Tensor]], dict[str, list[nn.Parameter]], dict[str, AllocUnit]]:
     """Build rotated stand-in quantized weights (or ``dW = W_q - W``) for all units on ``layer_mod``.
 
     When ``shared_store`` is attached (multi-GPU sharded sensitivity on offloaded MoE layers),
     3D CPU-offloaded expert stand-in tensors for all expert units in ``layer_idx`` are computed
     ONCE into a single read-only shared blob per spec and zero-copy mmapped across all GPUs.
+    When ``standin_cache_cpu`` is provided, non-shared layer stand-ins are cached across chunks
+    and loop visits (bounded by ``max_cache_bytes``, popping automatically on the final visit).
     """
     from fitq.budget.sens_clean import _unit_seed
     from fitq.convert.runner import resolve_unit_params
@@ -306,7 +433,7 @@ def _build_layer_standin_deltas(
 
     # Collect offloaded 3D expert params so they can share ONE read-only blob per spec across GPUs.
     shared_ex_items: list[tuple[str, int, nn.Parameter, int]] = []
-    other_items: list[tuple[AllocUnit, int, nn.Parameter, int]] = []
+    other_items: list[tuple[AllocUnit, int, int, nn.Parameter, int]] = []
 
     for u in layer_units:
         params = resolve_unit_params(
@@ -325,10 +452,10 @@ def _build_layer_standin_deltas(
                 tname = f"{u.uid}_p{p_ord}"
                 shared_ex_items.append((tname, pid, p, seed + p_ord * 17))
             else:
-                other_items.append((u, pid, p, seed + p_ord * 17))
+                other_items.append((u, p_ord, pid, p, seed + p_ord * 17))
 
     if shared_ex_items and shared_store is not None:
-        from fitq.convert.shared_experts import SharedTensorSpec
+        from fitq.convert.shared_experts import SharedTensorSpec, copy_tensor_chunked
 
         t_specs = [
             SharedTensorSpec(name=tname, shape=tuple(p.data.shape), dtype=p.data.dtype)
@@ -345,15 +472,37 @@ def _build_layer_standin_deltas(
                         W, _pair, seed=p_seed, rot_out=True, rot_in_max=rot_in_max,
                         chunk_rows=8192, expert_batch=32, compute_dev=dev,
                     )
-                    dst[tname].copy_(q_t.to(dtype=W.dtype))
+                    copy_tensor_chunked(q_t, dst[tname])
                     del q_t
 
             ro_map, _ = shared_store.get_or_create(blob_tag, t_specs, _populate)
             for tname, pid, _p, _sd in shared_ex_items:
                 spec_w_by_pid[pid][sp] = ro_map[tname]
 
-    for u, pid, p, p_seed in other_items:
+    cached_entry: dict[tuple[str, int, str], torch.Tensor] | None = None
+    if standin_cache_cpu is not None and layer_idx in standin_cache_cpu:
+        cached_entry = (
+            standin_cache_cpu.pop(layer_idx)
+            if int(remaining_visits_after) <= 0
+            else standin_cache_cpu[layer_idx]
+        )
+
+    should_cache = False
+    new_cache_entry: dict[tuple[str, int, str], torch.Tensor] = {}
+    if cached_entry is None and standin_cache_cpu is not None and other_items and int(remaining_visits_after) > 0:
+        need_b = len(specs) * sum(int(p.data.numel()) * int(p.data.element_size()) for _, _, _, p, _ in other_items)
+        should_cache = (
+            max_cache_bytes is None
+            or (_fisher_standin_cache_bytes(standin_cache_cpu) + need_b <= int(max_cache_bytes))
+        )
+
+    for u, p_ord, pid, p, p_seed in other_items:
         W = p.data
+        entry = spec_w_by_pid[pid]
+        if cached_entry is not None and all((u.uid, p_ord, sp) in cached_entry for sp in specs):
+            for sp in specs:
+                entry[sp] = cached_entry[(u.uid, p_ord, sp)].to(W.device, dtype=W.dtype)
+            continue
         res_list = _rotated_standin_multi_detail(
             W,
             pair_specs,
@@ -364,12 +513,17 @@ def _build_layer_standin_deltas(
             expert_batch=32,
             compute_dev=dev,
         )
-        entry = spec_w_by_pid[pid]
         for sp, (q_t, _er, _nr, _pe) in zip(specs, res_list):
             if u.is_expert and W.ndim == 3:
-                entry[sp] = q_t.to(W.device, dtype=W.dtype)
+                val = q_t.to(W.device, dtype=W.dtype)
             else:
-                entry[sp] = (q_t.to(W.device, dtype=W.dtype) - W).detach()
+                val = (q_t.to(W.device, dtype=W.dtype) - W).detach()
+            entry[sp] = val
+            if should_cache:
+                new_cache_entry[(u.uid, p_ord, sp)] = val.detach().to("cpu")
+
+    if should_cache and new_cache_entry:
+        standin_cache_cpu[layer_idx] = new_cache_entry
     return spec_w_by_pid, params_by_uid, unit_by_uid
 
 
@@ -786,28 +940,35 @@ def run_fisher_sensitivity(
                 del q_h
 
             # Process rows in memory-bounded chunks (keeping host RAM & VRAM low!)
-            chunk_rows = max(1, min(B, 16 if (dev.type == "cuda" and S >= 1024) else 8))
-            bwd_bs = max(1, min(chunk_rows, 4 if (dev.type == "cuda" and S >= 1024) else 2))
-            # Wide multi-stream carry tensors (e.g. 4-stream mHC W=22,148) inflate app_in_cpu by 4x: cap chunk_rows<=4.
             probe_h = arch.embed(ids[:1, : min(S, 8)]).to(dev, dtype=dtype)
             carry_w = int(probe_h.shape[-1])
             saved_w = int(arch.history_out(probe_h).shape[-1]) if compact_history else carry_w
             del probe_h
-            if carry_w > 16384 or huge_layer_vram:
-                chunk_rows = max(1, min(chunk_rows, 4))
-                bwd_bs = max(1, min(bwd_bs, 2))
-            if eff_max_host_ram is not None:
-                elem_b = 2 if dtype == torch.bfloat16 else 4
-                n_saved = (A + 1) if compact_history else A
-                per_row_act_b = max(1, n_saved * S * saved_w * elem_b)
-                shard_ram_b = max(1, eff_max_host_ram // max(1, sh_num))
-                max_rows_ram = max(1, int((shard_ram_b * 0.25) // per_row_act_b))
-                chunk_rows = max(1, min(chunk_rows, max_rows_ram))
-                bwd_bs = max(1, min(bwd_bs, chunk_rows))
-            if chunk_rows > bwd_bs:
-                chunk_rows = (chunk_rows // bwd_bs) * bwd_bs
+            elem_b = 2 if dtype == torch.bfloat16 else 4
+            chunk_rows, bwd_bs = _choose_fisher_chunk_and_batch(
+                B=B, S=S, A=A, n_probes=n_probes, carry_w=carry_w, saved_w=saved_w,
+                compact_history=compact_history, huge_layer_vram=huge_layer_vram, elem_b=elem_b,
+                dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram,
+            )
 
-            for c0 in range(0, B, chunk_rows):
+            n_chunks = (B + chunk_rows - 1) // chunk_rows
+            remaining_bwd_visits: dict[int, int] = defaultdict(int)
+            for l_s, _ in sched:
+                remaining_bwd_visits[l_s] += n_chunks
+            standin_cache_cpu: dict[int, dict[tuple[str, int, str], torch.Tensor]] = {}
+            max_standin_cache_bytes = _fisher_standin_cache_budget_bytes(sh_num, max_host_ram_bytes=eff_max_host_ram)
+            w_dn_col_cache: dict[int, torch.Tensor] = {}
+            t_run0 = time.monotonic()
+            sh_lbl = f"shard {sh_idx + 1}/{sh_num}" if sh_num > 1 else "single"
+            if sh_idx == 0 or sh_num <= 1:
+                print(
+                    f"[fitq fisher_sens] {sh_lbl} start: {B} rows x {S} tok, {n_chunks} chunks "
+                    f"(chunk_rows={chunk_rows}, bwd_bs={bwd_bs}, A={A}, P={n_probes})",
+                    flush=True,
+                )
+
+            for chunk_idx, c0 in enumerate(range(0, B, chunk_rows)):
+                t_c0 = time.monotonic()
                 c1 = min(B, c0 + chunk_rows)
                 Bc = c1 - c0
                 Sc = max(row_lens[c0:c1])
@@ -859,6 +1020,7 @@ def run_fisher_sensitivity(
                             del lmod, xb_f, out_parts
                     h_last = h_cur.detach()
                     del h_cur
+                t_fwd_end = time.monotonic()
 
                 # 2. Head Fisher probes per micro-batch (exact 0 on prompt/unscored positions & empty-masked rows;
                 # per-micro-batch slicing keeps arch.final bit-exact across 1/2/4/8 GPU sharding and cuts VRAM 4x).
@@ -888,12 +1050,14 @@ def run_fisher_sensitivity(
                 del h_last
 
                 # 3. Single reverse sweep over sched (A-1 .. 0)
+                t_bwd_start = time.monotonic()
                 c_vm_dev = c_vm.to(dev)
                 c_vm_f = c_vm_dev.float()
                 dom_of_row = torch.tensor(c_dom_ids, device=dev, dtype=torch.long)
 
                 for app_idx in range(A - 1, -1, -1):
                     l_i, _pass_i = sched[app_idx]
+                    remaining_bwd_visits[l_i] -= 1
                     prev_l = None if huge_layer_vram else (sched[app_idx - 1][0] if app_idx - 1 >= 0 else None)
                     l_units = units_by_layer.get(l_i, [])
                     ls = str(l_i)
@@ -906,6 +1070,9 @@ def run_fisher_sensitivity(
                             lmod, l_i, arch.layer_prefix(l_i), l_units, st, specs,
                             dev=dev, base_seed=seed, rot_in_max=rot_in_max,
                             shared_store=shared_expert_store,
+                            standin_cache_cpu=standin_cache_cpu,
+                            remaining_visits_after=remaining_bwd_visits[l_i],
+                            max_cache_bytes=max_standin_cache_bytes,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
                         ex_mod = arch.experts(lmod) if (is_moe and hasattr(arch, "experts")) else None
@@ -921,13 +1088,17 @@ def run_fisher_sensitivity(
                         if has_fused_ex and ex_mod is not None:
                             has_routed_energy = True
                             inter_dim = int(ex_mod.down_proj.shape[-1])
-                            w_dn_d = ex_mod.down_proj.data
-                            w_dn_col_e = (
-                                torch.stack([w_dn_d[ei].float().pow(2).sum() for ei in range(n_experts)]).to(dev)
-                                / float(max(1, inter_dim))
-                                if w_dn_d.device.type == "cpu"
-                                else w_dn_d.float().pow(2).sum(dim=(1, 2)) / float(max(1, inter_dim))
-                            )
+                            if l_i in w_dn_col_cache:
+                                w_dn_col_e = (
+                                    w_dn_col_cache.pop(l_i) if remaining_bwd_visits[l_i] <= 0 else w_dn_col_cache[l_i]
+                                )
+                            else:
+                                ex_chk = int(offload_expert_chunk or 48)
+                                w_dn_col_e = _compute_w_dn_col_energy(
+                                    ex_mod.down_proj.data, inter_dim, dev, chunk_size=ex_chk,
+                                )
+                                if remaining_bwd_visits[l_i] > 0:
+                                    w_dn_col_cache[l_i] = w_dn_col_e
                             cnt_acc = torch.zeros((n_experts, len(domains)), dtype=torch.int64, device=dev)
                             e_dn_acc = torch.zeros((n_experts, len(domains)), dtype=torch.float64, device=dev)
                             e_gu_acc = torch.zeros((n_experts, len(domains)), dtype=torch.float64, device=dev)
@@ -1152,7 +1323,16 @@ def run_fisher_sensitivity(
                 del G_cur
                 if dev.type == "cuda":
                     free_cuda_mem(dev, collect_gc=False)
-            del W_head, head_dW
+                t_c1 = time.monotonic()
+                if sh_idx == 0 or sh_num <= 1:
+                    print(
+                        f"[fitq fisher_sens] {sh_lbl} chunk {chunk_idx + 1}/{n_chunks} "
+                        f"(rows {c0}..{c1}/{B}, Sc={Sc}): fwd={t_fwd_end - t_c0:.1f}s "
+                        f"head={t_bwd_start - t_fwd_end:.1f}s bwd={t_c1 - t_bwd_start:.1f}s "
+                        f"elapsed={t_c1 - t_run0:.1f}s",
+                        flush=True,
+                    )
+            del W_head, head_dW, standin_cache_cpu, w_dn_col_cache
         finally:
             if prefetcher is not None:
                 prefetcher.close()
