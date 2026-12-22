@@ -740,8 +740,22 @@ def encode_tables(
                 if len(sh) == 2:
                     if k in arch.ck.blocks:
                         blk_src = arch.ck.blocks[k]
-                        def _read_rows(r0: int, r1: int, _src=blk_src):
-                            return torch.from_numpy(_src.values(None, slice(r0, r1)))
+                        if (
+                            torch.device(dev).type == "cuda"
+                            and getattr(blk_src, "kind", None) in ("mxfp8", "nvfp4", "mxfp4")
+                        ):
+                            from fitq.format.blockfp import dequant_torch
+
+                            def _read_rows(r0: int, r1: int, _src=blk_src, _dev=dev):
+                                d_np, s_np, ts = _src.raw_bytes(None, slice(r0, r1))
+                                d_t = torch.from_numpy(d_np).to(_dev)
+                                s_t = torch.from_numpy(s_np).to(_dev)
+                                return dequant_torch(
+                                    _src.kind, d_t, s_t, ts=ts, elem=_src.elem, check_finite=True,
+                                )
+                        else:
+                            def _read_rows(r0: int, r1: int, _src=blk_src):
+                                return torch.from_numpy(_src.values(None, slice(r0, r1)))
                     else:
                         mm = arch.ck.memmap(k)
                         dt = arch.ck.dtype(k)

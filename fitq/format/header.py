@@ -486,7 +486,50 @@ def symbols_to_words(sym: torch.Tensor, kS: int) -> np.ndarray:
     """sym int64 [T, nsteps] (values < 2^kS) -> uint32 [T, words] (MSB-first stream bits)."""
     T, n = sym.shape
     W = -(-n * kS // 32)
-    sT = np.ascontiguousarray(sym.numpy().T)
+    if T == 0 or W == 0:
+        return np.empty((T, W), np.uint32)
+    arr = sym.numpy()
+    if kS == 8 and (n & 3) == 0:
+        return np.ascontiguousarray(arr.astype(np.uint8, copy=False)).view(">u4").astype(np.uint32)
+    if kS == 16 and (n & 1) == 0:
+        s = arr.astype(np.uint32, copy=False)
+        return np.ascontiguousarray((s[:, 0::2] << np.uint32(16)) | s[:, 1::2])
+    if kS == 4 and (n & 7) == 0:
+        s = arr.astype(np.uint8, copy=False)
+        return np.ascontiguousarray((s[:, 0::2] << np.uint8(4)) | s[:, 1::2]).view(">u4").astype(np.uint32)
+    if kS == 12 and (n & 7) == 0:
+        g = arr.astype(np.uint32, copy=False).reshape(T, n // 8, 8)
+        out32 = np.empty((T, n // 8, 3), np.uint32)
+        out32[:, :, 0] = (g[:, :, 0] << np.uint32(20)) | (g[:, :, 1] << np.uint32(8)) | (g[:, :, 2] >> np.uint32(4))
+        out32[:, :, 1] = ((g[:, :, 2] & np.uint32(0xF)) << np.uint32(28)) | (g[:, :, 3] << np.uint32(16)) | (g[:, :, 4] << np.uint32(4)) | (g[:, :, 5] >> np.uint32(8))
+        out32[:, :, 2] = ((g[:, :, 5] & np.uint32(0xFF)) << np.uint32(24)) | (g[:, :, 6] << np.uint32(12)) | g[:, :, 7]
+        return out32.reshape(T, W)
+    if kS == 6 and (n & 15) == 0:
+        g = arr.astype(np.uint32, copy=False).reshape(T, n // 16, 16)
+        out32 = np.empty((T, n // 16, 3), np.uint32)
+        out32[:, :, 0] = (
+            (g[:, :, 0] << np.uint32(26)) | (g[:, :, 1] << np.uint32(20)) | (g[:, :, 2] << np.uint32(14))
+            | (g[:, :, 3] << np.uint32(8)) | (g[:, :, 4] << np.uint32(2)) | (g[:, :, 5] >> np.uint32(4))
+        )
+        out32[:, :, 1] = (
+            ((g[:, :, 5] & np.uint32(0xF)) << np.uint32(28)) | (g[:, :, 6] << np.uint32(22)) | (g[:, :, 7] << np.uint32(16))
+            | (g[:, :, 8] << np.uint32(10)) | (g[:, :, 9] << np.uint32(4)) | (g[:, :, 10] >> np.uint32(2))
+        )
+        out32[:, :, 2] = (
+            ((g[:, :, 10] & np.uint32(0x3)) << np.uint32(30)) | (g[:, :, 11] << np.uint32(24)) | (g[:, :, 12] << np.uint32(18))
+            | (g[:, :, 13] << np.uint32(12)) | (g[:, :, 14] << np.uint32(6)) | g[:, :, 15]
+        )
+        return out32.reshape(T, W)
+    if kS == 10 and (n & 15) == 0:
+        g = arr.astype(np.uint32, copy=False).reshape(T, n // 16, 16)
+        out32 = np.empty((T, n // 16, 5), np.uint32)
+        out32[:, :, 0] = (g[:, :, 0] << np.uint32(22)) | (g[:, :, 1] << np.uint32(12)) | (g[:, :, 2] << np.uint32(2)) | (g[:, :, 3] >> np.uint32(8))
+        out32[:, :, 1] = ((g[:, :, 3] & np.uint32(0xFF)) << np.uint32(24)) | (g[:, :, 4] << np.uint32(14)) | (g[:, :, 5] << np.uint32(4)) | (g[:, :, 6] >> np.uint32(6))
+        out32[:, :, 2] = ((g[:, :, 6] & np.uint32(0x3F)) << np.uint32(26)) | (g[:, :, 7] << np.uint32(16)) | (g[:, :, 8] << np.uint32(6)) | (g[:, :, 9] >> np.uint32(4))
+        out32[:, :, 3] = ((g[:, :, 9] & np.uint32(0xF)) << np.uint32(28)) | (g[:, :, 10] << np.uint32(18)) | (g[:, :, 11] << np.uint32(8)) | (g[:, :, 12] >> np.uint32(2))
+        out32[:, :, 4] = ((g[:, :, 12] & np.uint32(0x3)) << np.uint32(30)) | (g[:, :, 13] << np.uint32(20)) | (g[:, :, 14] << np.uint32(10)) | g[:, :, 15]
+        return out32.reshape(T, W)
+    sT = np.ascontiguousarray(arr.T)
     out = np.empty((W, T), np.int64)
     for w in range(W):
         acc = np.zeros(T, np.int64)
@@ -529,7 +572,7 @@ def unpack_signs(raw: np.ndarray, n: int, what: str) -> torch.Tensor:
     return torch.from_numpy(bits[:n].astype(bool))
 
 
-_CHUNK_TILES = 4096
+_CHUNK_TILES = 16384
 
 
 def _states_int64(states: torch.Tensor, name: str) -> torch.Tensor:

@@ -1013,3 +1013,153 @@ def test_prepop_min_fs_total_slots_guards_backward_shm_quota(tmp_path: Path):
     assert prepop_250._has_headroom(min_fs_total_slots=2) is True
     assert prepop_250._has_headroom(min_fs_total_slots=4) is True
     prepop_250.close()
+
+
+def test_symbols_to_words_vectorized_parity_all_ks():
+    """Vectorized symbols_to_words matches reference bit-by-bit MSB-first packing across all kS and tail lengths."""
+    from fitq.format.header import symbols_to_words
+
+    def _ref_symbols_to_words(sym: torch.Tensor, kS: int) -> np.ndarray:
+        T, n = sym.shape
+        W = -(-n * kS // 32)
+        sT = np.ascontiguousarray(sym.numpy().T)
+        out = np.empty((W, T), np.int64)
+        for w in range(W):
+            acc = np.zeros(T, np.int64)
+            for t in range(32 * w // kS, min(n, (32 * w + 31) // kS + 1)):
+                sh = 32 * (w + 1) - (t + 1) * kS
+                acc |= (sT[t] << sh) if sh >= 0 else (sT[t] >> -sh)
+            out[w] = acc
+        return np.ascontiguousarray((out & 0xFFFFFFFF).astype(np.uint32).T)
+
+    rng = np.random.default_rng(1234)
+    for kS in (4, 6, 7, 8, 10, 12, 16):
+        for n in (4, 8, 12, 16, 24, 32, 48, 64):
+            sym = torch.from_numpy(rng.integers(0, 1 << kS, size=(19, n), dtype=np.int64))
+            got = symbols_to_words(sym, kS)
+            ref = _ref_symbols_to_words(sym, kS)
+            assert got.dtype == np.uint32 and got.flags["C_CONTIGUOUS"]
+            assert np.array_equal(got, ref), f"mismatch for kS={kS}, n={n}"
+
+
+def test_pack_rows_torch_parity_all_fitq2_codes_and_planted_faults():
+    """Device/torch _pack_rows_torch matches CPU check_and_pack_* bit-for-bit across all 15 FITQ 2.0 codes."""
+    from fitq.format.codes import CODES, CodeChoice
+    from fitq.format.header import (
+        HxFormatError,
+        check_and_pack_rows,
+        check_and_pack_split_rows,
+        states_from_symbols,
+    )
+    from fitq.format.tables import _pack_rows_torch, pieces, rows_refusal
+
+    rng = np.random.default_rng(20261223)
+    fitq2_codes = [name for name in sorted(CODES) if name.startswith("fq")]
+    assert len(fitq2_codes) == 15
+
+    tested = 0
+    for name in fitq2_codes:
+        cc = CodeChoice(name, "1x", "constrained", "auto")
+        for d in (64, 128, 192, 256, 384, 512):
+            if rows_refusal(d, cc) is not None:
+                continue
+            R = 11
+            nf, r = pieces(d)
+            ns = 256 // cc.V
+            kS_c = int(cc.pm.kS_c) if cc.pm.is_split else int(cc.kS)
+            segs = []
+            for seg_n in ([ns] * nf + ([r // cc.V] if r else [])):
+                sym = torch.from_numpy(rng.integers(0, 1 << kS_c, size=(R, seg_n), dtype=np.int64))
+                coarse = states_from_symbols(sym, kS_c, cc.L)
+                if cc.pm.is_split:
+                    fb = int(cc.pm.f_bits)
+                    f0 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    f1 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    f2 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    f3 = torch.from_numpy(rng.integers(0, 1 << fb, size=(R, seg_n), dtype=np.int64))
+                    fp = f0 | (f1 << 4) | (f2 << 8) | (f3 << 12)
+                    segs.append(coarse | (fp << 32))
+                else:
+                    segs.append(coarse)
+            states = torch.cat(segs, dim=1).contiguous()
+            ref = (
+                check_and_pack_split_rows("tbl", states, cc, R, d)
+                if cc.pm.is_split
+                else check_and_pack_rows("tbl", states, cc.L, cc.kS, cc.V, R, d)
+            )
+            got = _pack_rows_torch(states, cc, R, d)
+            if got is not None:
+                assert got.dtype == np.uint32 and got.flags["C_CONTIGUOUS"]
+                assert np.array_equal(got, ref), f"mismatch on {name} d={d}"
+                tested += 1
+            else:
+                # Only kS=7 (fq1p75) or non-block-aligned tail rings may defer to CPU fallback
+                assert kS_c == 7 or (r > 0), f"unexpected fallback on {name} d={d}"
+    assert tested >= 40
+
+    # Planted faults on fq6 must cause _pack_rows_torch -> None so CPU fallback raises HxFormatError
+    cc6 = CodeChoice("fq6", "1x", "constrained", "auto")
+    sym6 = torch.from_numpy(rng.integers(0, 256, size=(4, 64), dtype=np.int64))
+    good6 = states_from_symbols(sym6, 8, 32) | (torch.full((4, 64), 0x1234, dtype=torch.int64) << 32)
+    assert _pack_rows_torch(good6, cc6, 4, 256) is not None
+
+    bad_ring = good6.clone()
+    bad_ring[1, 3] ^= (1 << 12)  # breaks tail-biting transition
+    assert _pack_rows_torch(bad_ring, cc6, 4, 256) is None
+    with pytest.raises(HxFormatError, match="not tail-biting"):
+        check_and_pack_split_rows("tbl", bad_ring, cc6, 4, 256)
+
+    bad_hi = good6.clone()
+    bad_hi[0, 0] |= (1 << 50)
+    assert _pack_rows_torch(bad_hi, cc6, 4, 256) is None
+    with pytest.raises(HxFormatError, match="above bit 47"):
+        check_and_pack_split_rows("tbl", bad_hi, cc6, 4, 256)
+
+    cc3 = CodeChoice("fq3", "1x", "constrained", "auto")  # f_bits=1
+    bad_fine = states_from_symbols(sym6, 8, 32) | (torch.full((4, 64), 0x0002, dtype=torch.int64) << 32)
+    assert _pack_rows_torch(bad_fine, cc3, 4, 256) is None
+    with pytest.raises(HxFormatError, match="fine bits out of range"):
+        check_and_pack_split_rows("tbl", bad_fine, cc3, 4, 256)
+
+
+def test_dequant_torch_cached_lut_bit_exact_and_planted_nan():
+    """dequant_torch with cached LUTs and check_finite=True matches CPU values bit-for-bit and rejects NaN."""
+    from fitq.format.blockfp import (
+        BlockFPError,
+        dequant_torch,
+        mxfp4_values,
+        mxfp8_values,
+        nvfp4_values,
+    )
+
+    rng = np.random.default_rng(909)
+    # 1. MXFP8 E4M3 (exact Engram format)
+    d8 = rng.integers(0, 256, size=(16, 256), dtype=np.uint8)
+    d8[(d8 & 0x7F) == 0x7F] = 0  # finite E4M3 only
+    s8 = rng.integers(90, 150, size=(16, 8), dtype=np.uint8)
+    ref8 = torch.from_numpy(mxfp8_values(d8, s8, "E4M3"))
+    got8 = dequant_torch("mxfp8", torch.from_numpy(d8), torch.from_numpy(s8), elem="E4M3", check_finite=True)
+    assert torch.equal(got8, ref8)
+
+    # Planted 0xFF E8M0 NaN & 0x7F E4M3 NaN must raise BlockFPError
+    s8_bad = s8.copy()
+    s8_bad[2, 3] = 255
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_torch("mxfp8", torch.from_numpy(d8), torch.from_numpy(s8_bad), elem="E4M3", check_finite=True)
+    d8_bad = d8.copy()
+    d8_bad[1, 5] = 0x7F
+    with pytest.raises(BlockFPError, match="non-finite"):
+        dequant_torch("mxfp8", torch.from_numpy(d8_bad), torch.from_numpy(s8), elem="E4M3", check_finite=True)
+
+    # 2. MXFP4 & NVFP4
+    d4 = rng.integers(0, 256, size=(8, 128), dtype=np.uint8)
+    s4 = rng.integers(90, 150, size=(8, 8), dtype=np.uint8)
+    assert torch.equal(
+        dequant_torch("mxfp4", torch.from_numpy(d4), torch.from_numpy(s4), check_finite=True),
+        torch.from_numpy(mxfp4_values(d4, s4)),
+    )
+    snv = rng.integers(0, 120, size=(8, 16), dtype=np.uint8)
+    assert torch.equal(
+        dequant_torch("nvfp4", torch.from_numpy(d4), torch.from_numpy(snv), ts=0.25, check_finite=True),
+        torch.from_numpy(nvfp4_values(d4, snv, 0.25)),
+    )

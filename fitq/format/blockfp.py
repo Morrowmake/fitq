@@ -313,46 +313,63 @@ register_source_format("fp8_f32", decoder=lambda d, s, elem="E4M3", block_size=N
 register_source_format("fp8_e8m0_2d", decoder=lambda d, s, elem="E4M3", block_size=None, **_: fp8_e8m0_2d_values(d, s, elem, block_size=block_size), passthrough=False, elem_bits=8.0)
 
 
-def dequant_torch(kind: str, data, scale, ts=None, elem: str | None = None):
-    """Vectorized PyTorch (CPU or CUDA) fp32 dequantization of NVFP4 or MXFP8 bytes, bit-exact to nvfp4_values /
-    mxfp8_values and transformers' Inkling2LoopDequantizeExperts:
+_TORCH_LUT_CACHE: dict[tuple[str, str], object] = {}
+
+
+def _torch_lut(key: str, arr: np.ndarray, dev):
+    import torch
+
+    ck = (key, str(dev))
+    t = _TORCH_LUT_CACHE.get(ck)
+    if t is None:
+        t = torch.tensor(arr, dtype=torch.float32, device=dev)
+        _TORCH_LUT_CACHE[ck] = t
+    return t
+
+
+def dequant_torch(kind: str, data, scale, ts=None, elem: str | None = None, *, check_finite: bool = False):
+    """Vectorized PyTorch (CPU or CUDA) fp32 dequantization of NVFP4, MXFP8, or MXFP4 bytes, bit-exact to
+    nvfp4_values / mxfp8_values / mxfp4_values:
       nvfp4: data uint8 [..., N, K/2] (low nibble first), scale uint8/float8_e4m3fn [..., N, K/16], ts float or [E]
-      mxfp8: data uint8/float8_e4m3fn/float8_e5m2 [..., N, K], scale uint8 [..., N, K/32], elem 'E4M3' | 'E5M2'"""
+      mxfp8: data uint8/float8_e4m3fn/float8_e5m2 [..., N, K], scale uint8 [..., N, K/32], elem 'E4M3' | 'E5M2'
+      mxfp4: data uint8/int8 [..., N, K/2] (low nibble first), scale uint8 [..., N, K/32]"""
     import torch
     dev = data.device
     if kind == "nvfp4":
-        e2m1 = torch.tensor(E2M1, dtype=torch.float32, device=dev)
+        e2m1 = _torch_lut("E2M1", E2M1, dev)
         u = data.view(torch.uint8).long()
         lo, hi = e2m1[u & 0xF], e2m1[u >> 4]
         v = torch.stack((lo, hi), dim=-1).reshape(*data.shape[:-1], data.shape[-1] * 2)
         sb = scale.view(torch.uint8).long()
-        e4 = torch.tensor(E4M3, dtype=torch.float32, device=dev)
+        e4 = _torch_lut("E4M3", E4M3, dev)
         v = v.reshape(*sb.shape, 16) * e4[sb][..., None]
         if torch.is_tensor(ts):
             ts_f = ts.to(device=dev, dtype=torch.float32)
             v = v * (ts_f.reshape(-1)[0] if ts_f.numel() == 1 else ts_f.reshape(-1, *([1] * (v.ndim - 1))))
         else:
             v = v * torch.tensor(float(ts), dtype=torch.float32, device=dev)
-        return v.reshape(*data.shape[:-1], data.shape[-1] * 2)
-    if kind == "mxfp8":
+        out = v.reshape(*data.shape[:-1], data.shape[-1] * 2)
+    elif kind == "mxfp8":
         if elem not in ELEM:
             raise BlockFPError(f"mxfp8 elem {elem!r}; expected one of {sorted(ELEM)}")
-        tab = torch.tensor(ELEM[elem], dtype=torch.float32, device=dev)
-        e8 = torch.tensor(E8M0, dtype=torch.float32, device=dev)
+        tab = _torch_lut(f"ELEM_{elem}", ELEM[elem], dev)
+        e8 = _torch_lut("E8M0", E8M0, dev)
         u = data.view(torch.uint8).long()
         sb = scale.view(torch.uint8).long()
-        v = tab[u].reshape(*sb.shape, 32) * e8[sb][..., None]
-        return v.reshape(data.shape)
-    if kind == "mxfp4":
-        e2m1 = torch.tensor(E2M1, dtype=torch.float32, device=dev)
-        e8 = torch.tensor(E8M0, dtype=torch.float32, device=dev)
+        out = (tab[u].reshape(*sb.shape, 32) * e8[sb][..., None]).reshape(data.shape)
+    elif kind == "mxfp4":
+        e2m1 = _torch_lut("E2M1", E2M1, dev)
+        e8 = _torch_lut("E8M0", E8M0, dev)
         u = data.view(torch.uint8).long()
         lo, hi = e2m1[u & 0xF], e2m1[u >> 4]
         v = torch.stack((lo, hi), dim=-1).reshape(*data.shape[:-1], data.shape[-1] * 2)
         sb = scale.view(torch.uint8).long()
-        v = v.reshape(*sb.shape, 32) * e8[sb][..., None]
-        return v.reshape(*data.shape[:-1], data.shape[-1] * 2)
-    raise BlockFPError(f"dequant_torch: unknown blockfp kind {kind!r} (expected one of {KINDS + ('mxfp4',)})")
+        out = (v.reshape(*sb.shape, 32) * e8[sb][..., None]).reshape(*data.shape[:-1], data.shape[-1] * 2)
+    else:
+        raise BlockFPError(f"dequant_torch: unknown blockfp kind {kind!r} (expected one of {KINDS + ('mxfp4',)})")
+    if check_finite and not bool(torch.isfinite(out).all()):
+        raise BlockFPError(f"{kind}: dequantized tensor contains non-finite values (NaN or Inf)")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------- sources
