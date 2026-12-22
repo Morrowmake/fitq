@@ -138,3 +138,35 @@ def test_drafting_role_is_finalized_before_packing():
     final = writer.pack_record(expert, NAMES_01)
     assert final.sha256 == early.sha256
     assert final.entry["role"] == "mtp" and early.entry["role"] != final.entry["role"]
+
+
+def test_table_stripe_resume(tmp_path):
+    from fitq.convert.runtime import stripes
+
+    root = tmp_path / "layers" / "TABLE.parts" / "t.stripes"
+    root.mkdir(parents=True)
+    paths = (root / "s", root / "d")
+    for path in paths:
+        path.write_bytes(bytes(range(32)))
+    ranges = [(0, 8), (8, 16)]
+    args = (root, "t", (16, 2), "int8row", paths)
+    key = stripes.plan(*args, ranges)
+    digest = lambda: stripes.checked_digest(root, key, ranges, paths, (2, 2), 16)
+    for i, bounds in enumerate(ranges):
+        with pytest.raises(ValueError, match="missing"):
+            digest()
+        hashes = [hashlib.sha256(p.read_bytes()[i*16:i*16+16]).hexdigest() for p in paths]
+        stripes.receipt(root, i, bounds, key, hashes)
+    assert stripes.plan(*args, ranges) == key
+    assert digest() == hashlib.sha256(bytes(range(32))*2).hexdigest()
+    with pytest.raises(ValueError, match="plan"):
+        stripes.plan(*args, [(0, 16)])
+    with pytest.raises(ValueError, match="bounds"):
+        stripes.receipt(root, 0, (0, 16), key)
+    paths[1].write_bytes(bytes(32))
+    with pytest.raises(ValueError, match="digest"):
+        digest()
+    paths[0].rename(root / "old")
+    paths[0].write_bytes(bytes(32))
+    with pytest.raises(ValueError, match="backing"):
+        stripes.plan(*args, ranges)

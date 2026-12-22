@@ -628,6 +628,7 @@ def encode_table_stripe_to_files(
     role: str = "table",
     device="cuda",
     chunk_rows: int | None = None,
+    stripe_hashes=None,
 ) -> tuple[int, int]:
     """Encode row stripe ``[r0, r1)`` of a 2-D table directly into pre-allocated ``scale_path`` and ``data_path``.
 
@@ -682,9 +683,15 @@ def encode_table_stripe_to_files(
                     sub, _ = int8_rows(name, chunk.to(device), role=role)
                     data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
                 scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
+                if stripe_hashes is not None:
+                    stripe_hashes[0].update(scale_u8)
+                    stripe_hashes[1].update(data_u8)
                 _write_at_offset(s_fd, memoryview(scale_u8), c0 * 2)
                 _write_at_offset(d_fd, memoryview(data_u8), c0 * row_b)
                 del chunk, sub, scale_u8, data_u8
+        if stripe_hashes is not None:
+            os.fsync(s_fd)
+            os.fsync(d_fd)
     finally:
         os.close(s_fd)
         os.close(d_fd)
@@ -700,6 +707,7 @@ def finalize_disk_table_record(
     data_path,
     role: str = "table",
     names=None,
+    verified_digest=None,
 ):
     """Build and SHA-256 validate a ``PrepackedRecord`` backed by ``DiskPartRef`` files (<= 64 MiB RAM)."""
     from pathlib import Path
@@ -729,7 +737,7 @@ def finalize_disk_table_record(
         "scale": DiskPartRef(str(s_p), want_s),
         data_key: DiskPartRef(str(d_p), want_d),
     }
-    sha = _parts_sha256(parts)
+    sha = verified_digest() if verified_digest is not None else _parts_sha256(parts)
     rec = PrepackedRecord(
         name=name,
         entry=entry,

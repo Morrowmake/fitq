@@ -745,6 +745,10 @@ def _table_jobs(tables, directory, *, shared, worker_state=None, lock_name: str 
     # All workers use the same sorted manifest order. Byte-range locks release on
     # process death. Hold each through both the part save and its plan sidecar.
     todo = list(enumerate(tables))
+    if lock_name == ".table-stripe-locks":
+        # A completed table may have disappeared from another worker's todo list.
+        todo = [(int.from_bytes(hashlib.sha256(f"{item[0]}:{item[4]}".encode()).digest()[:7], "little"), item)
+                for _, item in todo]
     with (directory / lock_name).open("a+b") as lock:
         for blocking in (False, True):
             busy = []
@@ -787,6 +791,8 @@ def _ensure_preallocated_table_files(directory: Path, key: str, data_key: str, w
                 fd = os.open(str(p), os.O_CREAT | os.O_RDWR, 0o644)
                 try:
                     if os.fstat(fd).st_size != want:
+                        if (directory / f"{key}.stripes" / "plan.json").exists():
+                            raise ValueError(f"{key}: partial stripe backing size changed")
                         os.ftruncate(fd, want)
                 finally:
                     os.close(fd)
@@ -832,6 +838,8 @@ def encode_tables(
         with clock.phase("rounding"):
             # 1. Giant 2-D tables (>= 512 MiB packed): disk-backed row-sharded stripes across ALL GPUs (< 0.5 GiB RAM)
             if large_tables:
+                from fitq.convert.runtime import stripes
+                plans = {}
                 stripe_items: list[tuple[str, str, int, int, int, int, int, str, Path, Path, Path]] = []
                 large_meta: list[tuple[str, str, int, int, str, Path, Path, Path]] = []
                 for k in large_tables:
@@ -851,37 +859,43 @@ def encode_tables(
                     s_path, d_path = _ensure_preallocated_table_files(tstore.dir, key, data_key, R * 2, R * row_b)
                     s_dir = tstore.dir / f"{key}.stripes"
                     s_dir.mkdir(parents=True, exist_ok=True)
+                    ranges = _table_stripe_ranges(R, row_b)
+                    identity = stripes.plan(s_dir, k, (R, d), c.describe() if isinstance(c, CodeChoice) else c,
+                                            (s_path, d_path), ranges)
+                    plans[k] = (identity, ranges, row_b)
                     large_meta.append((k, key, R, d, data_key, s_path, d_path, s_dir))
-                    for s_idx, (r0, r1) in enumerate(_table_stripe_ranges(R, row_b)):
+                    for s_idx, (r0, r1) in enumerate(ranges):
                         stripe_items.append((k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir))
-                can_share_stripes = multi_gpu and hasattr(os, "pwrite") and len(stripe_items) > 1
+                can_share_stripes = multi_gpu and hasattr(os, "pwrite")
                 readers: dict[str, object] = {}
                 for k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir in _table_jobs(
                     stripe_items, tstore.dir, shared=can_share_stripes, worker_state=worker_state,
                     lock_name=".table-stripe-locks",
                 ):
                     pt_path = tstore.dir / f"{key}.pt"
-                    done_p = s_dir / f"s{s_idx:04d}.done"
-                    if pt_path.exists() or done_p.exists():
+                    identity = plans[k][0]
+                    if pt_path.exists() or stripes.receipt(s_dir, s_idx, (r0, r1), identity) is not None:
                         continue
                     tstore.before()
                     if k not in readers:
                         readers[k] = _make_table_row_reader(arch, k, dev)
+                    hashes = [hashlib.sha256(), hashlib.sha256()]
                     encode_table_stripe_to_files(
                         k, (R, d), r0, r1, readers[k], c,
-                        scale_path=s_path, data_path=d_path, role="table", device=dev,
+                        scale_path=s_path, data_path=d_path, role="table", device=dev, stripe_hashes=hashes,
                     )
-                    tmp_done = s_dir / f"s{s_idx:04d}.{os.getpid()}.tmp"
-                    tmp_done.write_text(json.dumps({"r0": r0, "r1": r1}), encoding="utf-8")
-                    os.replace(tmp_done, done_p)
+                    stripes.receipt(s_dir, s_idx, (r0, r1), identity, [h.hexdigest() for h in hashes])
                     stripes_done_here += 1
                 if worker_state is None:
                     for k, key, R, d, data_key, s_path, d_path, s_dir in large_meta:
                         pt_path = tstore.dir / f"{key}.pt"
                         if pt_path.exists():
                             continue
+                        identity, ranges, row_b = plans[k]
                         trec = finalize_disk_table_record(
                             k, (R, d), c, scale_path=s_path, data_path=d_path, role="table", names=file_names,
+                            verified_digest=lambda: stripes.checked_digest(
+                                s_dir, identity, ranges, (s_path, d_path), (2, row_b), R),
                         )
                         tstore.save(key, trec)
                         dp_tmp = tstore.dir / f"{key}.pt.diskparts.{os.getpid()}.tmp"
