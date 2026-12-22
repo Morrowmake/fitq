@@ -375,6 +375,17 @@ def pack_record(rec, names: Names = NAMES_01) -> PrepackedRecord:
     )
 
 
+def _expert_pack_budget(device):
+    budget = 16 << 20
+    if device.type == "cuda":
+        from fitq.convert.runtime.compat import is_unified_memory_device, mem_get_info
+        free, _ = mem_get_info(device)
+        budget = min(budget, max(0, free - (512 << 20)) // 16)
+        if is_unified_memory_device(device):
+            budget = min(budget, 1 << 20)
+    return budget
+
+
 def expert_record(states, choice, common, names, *, device_pack=None, strip=4096):
     """Pack independent complete tile rings in bounded strips before transfer."""
     from fitq.format.tables import _pack_rows_torch
@@ -386,15 +397,35 @@ def expert_record(states, choice, common, names, *, device_pack=None, strip=4096
         nr, nc, ns = n // TILE, k // TILE, 256 // choice.V
         if states.shape != (nr, nc, ns) or states.dtype not in (torch.int32, torch.int64):
             raise HxFormatError("invalid expert tile states")
-        words = np.empty((nc, nr, words_per_stream(choice.V, choice.kS)), dtype=np.uint32)
+        nw = words_per_stream(choice.V, choice.kS)
         step = max(1, strip // nc)
-        for start in range(0, nr, step):
-            block = states[start:start+step]
-            flat = block.reshape(-1, ns).long()
-            packed = _pack_rows_torch(flat, choice, len(flat), 256)
-            if packed is None:
+        budget = _expert_pack_budget(states.device)
+        step = min(step, max(1, (budget - 4) // (nc * nw * 4)))
+        group = max(1, (budget - 4) // (step * nc * nw * 4)) * step
+        words = np.empty((nc, nr, nw), dtype=np.uint32) if group < nr else None
+        for first in range(0, nr, group):
+            end = min(first + group, nr)
+            buf = torch.empty(nc * (end - first) * nw + 1, dtype=torch.int32, device=states.device)
+            status = buf[-1].zero_()
+            payload = buf[:-1].view(nc, end - first, nw)
+            for start in range(first, end, step):
+                block = states[start:start+step]
+                flat = block.reshape(-1, ns).long()
+                packed = _pack_rows_torch(flat, choice, len(flat), 256, status=status)
+                if packed is None:
+                    raise HxFormatError(f"{common['name']}: invalid expert ring")
+                offset = start - first
+                payload[:, offset:offset+len(block)].copy_(packed.view(len(block), nc, nw).transpose(0, 1))
+                del flat, packed
+            host = buf.cpu().numpy()
+            del payload, status, buf
+            if host[-1]:
                 raise HxFormatError(f"{common['name']}: invalid expert ring")
-            words[:, start:start+step] = packed.reshape(len(block), nc, -1).transpose(1, 0, 2)
+            checked = host[:-1].view(np.uint32).reshape(nc, end - first, nw)
+            if words is None:
+                words = checked
+            else:
+                words[:, first:end] = checked
         return pack_packed_matrix_u32(**common, code=choice.describe(), streams_u32=words,
                                       names=names, tile_order=TILE_ORDER_V2)
     dtype = torch.int64 if choice.pm.is_split else torch.int32
