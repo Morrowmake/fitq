@@ -1638,7 +1638,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
 
             if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None and not rec_calls.has_tail_calls:
                 eres = rec_calls.extract_subset(tap_ids, dev, cached_hall=cached_hall)
-                if qi >= len(queue) and not deferred:
+                if not deferred and all(c in _claimed_done for c in queue[qi:]):  # fused chunks lie ahead of qi
                     rec_calls.release_device_cache()
                 tap = None
             else:
