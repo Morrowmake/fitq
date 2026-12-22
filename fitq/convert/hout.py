@@ -39,7 +39,7 @@ from fitq.convert.hout_fast import (
     unpack_sym_triu_fast,
 )
 from fitq.convert.hout_plan import (
-    BLK,
+    BLK, pack_expert_blocks, unpack_expert_blocks,
     BUILDER,
     STUB_TAG,
     VERSION,
@@ -535,7 +535,10 @@ class _ExpertStats:
                     _accum_expert(e, tok[s0:s1], wts[s0:s1], gu_c[e - c0], dn_c[e - c0])
             del gu_c, dn_c
 
-    def result(self) -> dict:
+    def result(self, *, packed=False) -> dict:
+        if packed:
+            return pack_expert_blocks({**{k: getattr(self, k) for k in ("Rg", "Ru", "Rd", "Ad")},
+                                       "gsum": self.gsum.cpu(), "n": self.n.cpu(), "ntok": self.ntok})
         return {**{k: getattr(self, k).cpu() for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n")}, "ntok": self.ntok}
 
 
@@ -580,8 +583,9 @@ class _Capture:
                 self.stats = _ExpertStats(self.ex, dev, _swiglu_limit(arch, self.ex), sums)
             self._ex_fwd = fwd = self.ex.forward
             if init is not None and init.get("stats") is not None:
+                restored = unpack_expert_blocks(init["stats"])
                 for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
-                    getattr(self.stats, k).copy_(init["stats"][k])
+                    getattr(self.stats, k).copy_(restored[k])
                 self.stats.ntok = init["stats"]["ntok"]
                 self.pend = [tuple(t.to(dev) for t in p) for p in init["pend"]]
 
@@ -703,7 +707,7 @@ class _Capture:
         if triu_dims:
             st[HOUT_DENSE_TRIU_KEY] = triu_dims
         if self.ex is not None:
-            st["stats"] = self.stats.result()
+            st["stats"] = self.stats.result(packed=True)
             st["pend"] = [tuple(t.cpu() for t in p) for p in self.pend]
         return st
 
@@ -726,7 +730,7 @@ class _Capture:
         if triu_dims:
             out[HOUT_DENSE_TRIU_KEY] = triu_dims
         if self.ex is not None:
-            out["experts"] = self.stats.result()
+            out["experts"] = self.stats.result(packed=True)
             for k, v in out["experts"].items():
                 if torch.is_tensor(v) and v.is_floating_point() and not _finite(v):
                     raise HoutError(f"{self.what}: non-finite experts statistic {k}")
@@ -777,6 +781,8 @@ def unpack_dense_hout(dense: dict[str, torch.Tensor], triu_dims: dict[str, int] 
 
 def unpack_hout_record(obj: dict) -> dict:
     """Unpack a loaded ``layer###.pt`` / ``mtp.pt`` dict if packed with ``dense_triu``; backward-compatible."""
+    if isinstance(obj, dict) and "experts" in obj:
+        obj = dict(obj, experts=unpack_expert_blocks(obj["experts"]))
     if isinstance(obj, dict) and HOUT_DENSE_TRIU_KEY in obj and isinstance(obj.get("dense"), dict):
         out = dict(obj)
         triu_dims = out.pop(HOUT_DENSE_TRIU_KEY)
@@ -860,37 +866,8 @@ def _device_name(dev) -> str:
 def sampled_grad(logits: torch.Tensor, gen_seed: int, scale: torch.Tensor | None = None,
                  valid_mask: torch.Tensor | None = None):
     """dL/dlogits = softmax - onehot of sampled labels (blocked over GRAD_BLOCK tokens, optionally scaled/masked per token)."""
-    with torch.no_grad():
-        T, dev = logits.shape[0], logits.device
-        if valid_mask is not None:
-            vm = valid_mask.reshape(-1).to(device=dev, dtype=torch.bool)
-            if vm.numel() != T:
-                raise HoutError(f"sampled_grad: valid_mask length {vm.numel()} != logits length {T}")
-            out_g = torch.zeros_like(logits)
-            active_idx = torch.nonzero(vm, as_tuple=False).squeeze(-1)
-            if active_idx.numel() == 0:
-                return out_g, 0.0
-            sub_scale = scale.to(dev).index_select(0, active_idx) if scale is not None else None
-            g_sub, ce = sampled_grad(logits.index_select(0, active_idx), gen_seed, sub_scale, valid_mask=None)
-            out_g.index_copy_(0, active_idx, g_sub)
-            return out_g, ce
-        gen = torch.Generator(device=dev).manual_seed(gen_seed)
-        out_g = torch.empty_like(logits)
-        ce_parts: list[torch.Tensor] = []
-        for b0 in range(0, T, GRAD_BLOCK):
-            b1 = min(T, b0 + GRAD_BLOCK)
-            probs = torch.softmax(logits[b0:b1].float(), dim=-1)
-            y = torch.multinomial(probs, 1, generator=gen)[:, 0]
-            ar = torch.arange(probs.shape[0], device=dev)
-            ce_parts.append(torch.log(probs[ar, y].clamp_min(1e-30)).sum())
-            probs[ar, y] -= 1.0
-            blk = probs.to(logits.dtype)
-            if scale is not None:
-                blk = (blk.float() * scale[b0:b1].to(dev)[:, None]).to(blk.dtype)
-            out_g[b0:b1] = blk
-            del probs, blk
-        ce = sum(-float(v) for v in torch.stack(ce_parts).cpu().tolist()) if ce_parts else 0.0
-        return out_g, ce
+    from fitq.convert.hout_plan import sampled_grad_blocks
+    return sampled_grad_blocks(GRAD_BLOCK, logits, gen_seed, scale, valid_mask)
 
 
 def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = None, work_dir=None,

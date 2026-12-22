@@ -86,3 +86,52 @@ def test_continuation_priority_and_long_padding(monkeypatch):
     )
     assert lengths == [17]*3 and len({row[0] for row in rows}) == 3
     assert all(row == [row[0]]*17 + [0]*47 for row in rows)
+
+
+def test_mixed_block_storage():
+    from fitq.convert.hout_plan import pack_expert_blocks, unpack_expert_blocks, HoutError
+    from fitq.convert.hout_reduce import _sum_dense_inplace
+
+    x = torch.eye(128).expand(2, 1, -1, -1).clone()
+    full = dict(Rg=x, Ru=x, Rd=x, Ad=x[0], gsum=torch.ones(2), n=torch.ones(2).long(), ntok=1)
+    packed = pack_expert_blocks(full)
+    assert packed["Rg"].shape == (2, 1, 8256)
+    assert torch.equal(unpack_expert_blocks(packed)["Rg"], x)
+    with pytest.raises(HoutError):
+        unpack_expert_blocks(dict(packed, Rg=packed["Rg"][..., :-1]))
+    bad = x.clone()
+    bad[0, 0, 7, 2] = -0.
+    mixed = pack_expert_blocks(dict(full, Rg=bad))
+    assert "Rg" not in mixed["block_triu_v1"]
+    acc = dict(dense={}, experts=packed)
+    _sum_dense_inplace(acc, dict(dense={}, experts=pack_expert_blocks(full)))
+    assert torch.equal(unpack_expert_blocks(acc["experts"])["Rg"], x*2)
+    _sum_dense_inplace(acc, dict(dense={}, experts=mixed))
+    assert torch.equal(acc["experts"]["Rg"], x*2 + bad)
+
+
+@pytest.mark.parametrize("active", [0, 1, 7, 8, 9, 17])
+def test_sample_blocks(monkeypatch, active):
+    from fitq.convert import hout
+
+    monkeypatch.setattr(hout, "GRAD_BLOCK", 8)
+    x = torch.randn(37, 17).bfloat16()
+    scale = torch.rand(37)
+    mask = (torch.arange(37) % 2 == 0) & (torch.arange(37) < 2*active)
+    g, ce = hout.sampled_grad(x, 31, scale, mask)
+    ref, expected = hout.sampled_grad(x[mask], 31, scale[mask])
+    assert ce == expected and torch.equal(g[mask].view(torch.int16), ref.view(torch.int16))
+    assert not g[~mask].view(torch.int16).any()
+
+
+def test_tap_replacement(tmp_path):
+    from fitq.convert.capture import _read_tap, _tap_identity, _packed_snapshot, pack_sym_f64
+
+    x = torch.randn(3, 32, 32).double()
+    path = tmp_path / "prior.pt"
+    torch.save(_packed_snapshot(x), path)
+    identity = _tap_identity(path)
+    assert torch.equal(_read_tap(path, identity), pack_sym_f64(x))
+    path.write_bytes(b"bad")
+    with pytest.raises(RuntimeError, match="changed"):
+        _read_tap(path, identity)

@@ -600,7 +600,8 @@ def _sum_dense_inplace(
     if "experts" in rec:
         if "experts" not in acc:
             raise HoutError("shared reduce: rank has 'experts' stats but accumulator does not")
-        ea, eb = acc["experts"], rec["experts"]
+        from fitq.convert.hout_plan import matching_experts
+        ea, eb = matching_experts(acc, rec)
         for k in ("Rg", "Ru", "Rd", "Ad", "gsum", "n"):
             if torch.is_tensor(ea[k]) and torch.is_tensor(eb[k]) and ea[k].dtype == eb[k].dtype:
                 ea[k].add_(eb[k])

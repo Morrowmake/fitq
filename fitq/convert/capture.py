@@ -1162,13 +1162,13 @@ class ExpertTap:
             "I": int(self.Rd.shape[-1]),
             "packed_triu": bool(packed_triu),
             "Hall": (
-                (pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone())
+                (_packed_snapshot(self.Hall) if packed_triu else self.Hall.cpu().clone())
                 if (include_hall and self.Hall is not None)
                 else None
             ),
-            "R": pack_sym_f64(self.R.cpu()) if packed_triu else self.R.cpu().clone(),
-            "Rd": pack_sym_f64(self.Rd.cpu()) if packed_triu else self.Rd.cpu().clone(),
-            "Ad": pack_sym_f64(self.Ad.cpu()) if packed_triu else self.Ad.cpu().clone(),
+            "R": _packed_snapshot(self.R) if packed_triu else self.R.cpu().clone(),
+            "Rd": _packed_snapshot(self.Rd) if packed_triu else self.Rd.cpu().clone(),
+            "Ad": _packed_snapshot(self.Ad) if packed_triu else self.Ad.cpu().clone(),
             "gsum": self.gsum.cpu().clone(),
             "n": self.n.cpu().clone(),
             "N": int(self.N),
@@ -1186,7 +1186,7 @@ class ExpertTap:
             "format": ETAP_ACCUM_FORMAT,
             "D": int(self.Hall.shape[-1]),
             "packed_triu": bool(packed_triu),
-            "Hall": pack_sym_f64(self.Hall.cpu()) if packed_triu else self.Hall.cpu().clone(),
+            "Hall": _packed_snapshot(self.Hall) if packed_triu else self.Hall.cpu().clone(),
             "N": int(self.N),
             "Wsum": self.Wsum,
         }
@@ -1196,6 +1196,33 @@ class ExpertTap:
 
 
 ETAP_ACCUM_FORMAT = "fitq-etap-accum/1"
+
+
+def _packed_snapshot(x):
+    if not x.is_cuda:
+        return pack_sym_f64(x)
+    from fitq.convert.hout_fast import pack_sym_triu_fast
+    n = x.shape[-1]
+    out = torch.empty((*x.shape[:-2], n*(n+1)//2), dtype=torch.float64)
+    for dst, src in zip(out.view(-1, out.shape[-1]), x.view(-1, n, n)):
+        dst.copy_(pack_sym_triu_fast(src))
+    return out
+
+
+def _tap_identity(path):
+    st = path.stat()
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+
+
+def _read_tap(path, identity):
+    if _tap_identity(path) != identity:
+        raise RuntimeError(f"{path}: loop ExpertTap changed during accumulation")
+    with path.open("rb") as f:
+        zipped = f.read(4) == b"PK\x03\x04"
+    obj = torch.load(path, weights_only=False, map_location="cpu", mmap=zipped)
+    if _tap_identity(path) != identity:
+        raise RuntimeError(f"{path}: loop ExpertTap replaced while reading")
+    return obj
 
 
 def pack_sym_f64(m: torch.Tensor) -> torch.Tensor:
@@ -1296,12 +1323,13 @@ def accumulate_loop_etap(
         raise RuntimeError(f"{hall_p}: missing prior loop ExpertTap Hall accumulator for apps {prev_apps}")
 
     # Validate existing chunks and collect only pending chunks to accumulate.
-    pending: list[tuple[int, list[int], Path, dict | None]] = []
+    pending: list[tuple[int, list[int], Path, tuple | None]] = []
     for c0, es_tap, _keys in tap_plans:
         tp = etap_dir / f"t{c0:04d}.pt"
         prev_chunk = None
         if tp.is_file():
-            c_obj = torch.load(tp, weights_only=False)
+            identity = _tap_identity(tp)
+            c_obj = _read_tap(tp, identity)
             if (
                 c_obj.get("format") != ETAP_ACCUM_FORMAT
                 or c_obj.get("sig") != sig
@@ -1309,18 +1337,20 @@ def accumulate_loop_etap(
             ):
                 raise RuntimeError(f"{tp}: incompatible loop ExpertTap chunk (sig/format/experts mismatch)")
             if c_obj.get("apps") == want_apps:
+                del c_obj
                 continue
             if c_obj.get("apps") != list(prev_apps):
                 raise RuntimeError(f"{tp}: expected apps {prev_apps} or {want_apps}, got {c_obj.get('apps')}")
-            prev_chunk = c_obj
+            prev_chunk = identity
+            del c_obj
         elif prev_apps:
             raise RuntimeError(f"{tp}: missing prior loop ExpertTap chunk for apps {prev_apps}")
         pending.append((c0, es_tap, tp, prev_chunk))
 
     dev = torch.device(device)
     budget_b = _etap_group_budget_bytes(dev)
-    groups: list[list[tuple[int, list[int], Path, dict | None]]] = []
-    cur_grp: list[tuple[int, list[int], Path, dict | None]] = []
+    groups: list[list[tuple[int, list[int], Path, tuple | None]]] = []
+    cur_grp: list[tuple[int, list[int], Path, tuple | None]] = []
     cur_b = 0
     for item in pending:
         est_b = _estimate_etap_chunk_bytes(ex, len(item[1]))
@@ -1351,7 +1381,7 @@ def accumulate_loop_etap(
                 route_cache=route_cache,
             )
             if prev_chunk is not None:
-                tap.load_state(prev_chunk, hall_state=(prev_hall if need_hall else None))
+                tap.load_state(_read_tap(tp, prev_chunk), hall_state=(prev_hall if need_hall else None))
             taps.append((tap, tp, need_hall))
 
         for ci, (x, idx, w, *pw) in enumerate(calls_on(rec_calls, device)):
@@ -1372,7 +1402,9 @@ def accumulate_loop_etap(
             for tap, tp, _nh in taps:
                 st_cpu = tap.save_state(packed_triu=packed_triu, include_hall=False, meta=meta)
                 futs.append(pool.submit(atomic_torch_save, st_cpu, tp))
-                del tap
+                del tap, st_cpu
+                if len(futs) >= 2:
+                    futs.pop(0).result()
             for f in futs:
                 f.result()
         taps.clear()
