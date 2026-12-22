@@ -1646,7 +1646,7 @@ def run_fisher_sensitivity(
                                         w_dn_col_e=w_dn_col_e,
                                         chunk_size=ex_chk,
                                     )
-                                    del g_flat, g_ex_all
+                                    del g_flat, g_ex_all, W_gu_clean, W_dn_clean, gu_wq, dn_wq
                             del xb, yb
 
                         if has_fused_ex and cnt_acc is not None and e_dn_acc is not None and e_gu_acc is not None:
@@ -1666,8 +1666,18 @@ def run_fisher_sensitivity(
                                 routed_energy["gate_up"][dom][ls] = [a + b for a, b in zip(prev_gu, add_gu)] if prev_gu else add_gu
                         if rtap is not None:
                             rtap.remove()
+                        W_gu_clean = W_dn_clean = gu_wq = dn_wq = None
                         release_layer_mod(arch, lmod)
-                        del lmod, x_app_all, spec_w_by_pid
+                        del (
+                            lmod,
+                            ex_mod,
+                            x_app_all,
+                            spec_w_by_pid,
+                            params_by_uid,
+                            unit_by_uid,
+                            dense_mod_map,
+                            expert_units,
+                        )
                 del G_cur
                 if dev.type == "cuda":
                     free_cuda_mem(dev, collect_gc=False)
