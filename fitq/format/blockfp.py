@@ -663,6 +663,7 @@ def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str 
 
 
 _ORPHAN_SCALE_SUFFIXES = (
+    ".qscale_weight",
     ".weight_scale", "_weight_scale", ".weight_scale_2", "_weight_scale_2",
     ".weight_scale_inv", "_scale_inv", "_weight_amax", "_weight_outer_scale_denominator",
 )
@@ -830,7 +831,7 @@ def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
         if dt in ELEM_DTYPE:
             cands = [n + "_scale_inv", n + "_scale"]
             if n.endswith(".weight"):
-                cands.append(n[:-len(".weight")] + ".scale")
+                cands.extend(n[:-len(".weight")] + suffix for suffix in (".scale", ".qscale_weight"))
             sk = next((c for c in cands if c in headers), None)
             if sk is not None:
                 sdt = headers[sk]["dtype"]

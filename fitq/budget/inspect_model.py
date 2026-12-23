@@ -481,7 +481,7 @@ def _is_quant_scale_sidecar(name: str, all_tensors: dict[str, dict] | None = Non
             return (name[:-len(".scale")] + ".weight") in all_tensors
         return True
     return lo.endswith((
-        "_scale", "_scales", "_scale_inv", ".weight_scale", "_weight_scale",
+        ".qscale_weight", "_scale", "_scales", "_scale_inv", ".weight_scale", "_weight_scale",
         ".weight_scale_inv", ".input_scale", ".scale_inv", "_amax", ".amax",
         ".weight_scale_2", "_weight_scale_2", "_scale_2", "_outer_scale_denominator",
     ))

@@ -136,7 +136,7 @@ class Checkpoint:
         if not has_qcfg:
             has_qcfg = any(
                 k.endswith((
-                    ".weight_scale", "_weight_scale", ".weight_scale_2", "_weight_scale_2",
+                    ".qscale_weight", ".weight_scale", "_weight_scale", ".weight_scale_2", "_weight_scale_2",
                     "_scale", ".scale", ".weight_scale_inv", "_scale_inv",
                     ".input_scale", ".k_scale", ".v_scale",
                 ))

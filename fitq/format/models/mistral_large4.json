@@ -1,0 +1,99 @@
+{
+  "format": "fitq-model/1",
+  "name": "mistral_large4",
+  "describes": "Mistral Large 4 consolidated checkpoint. Indexed MLA with shared top-k and NoPE latents, one dense MLP then routed and shared SwiGLU experts. The separate dSpark backbone and autoregressive head are retained as shipped.",
+  "match": {"model_type": ["mistral_large4"]},
+  "prefix": "",
+  "roles": [
+    {"role": "embedding", "match": "^tok_embeddings\\.weight$", "kind": "int8row"},
+    {"role": "head", "match": "^output\\.weight$", "kind": "plain8"},
+    {"role": "norms", "match": "^norm\\.weight$", "kind": "exact"},
+    {"role": "exact_misc", "match": "^lerope\\.alpha$", "kind": "exact"},
+    {"role": "attn", "match": "{layer}attention\\.(wq|wkv_a_with_mqa|wkv_b|wo)\\.weight$", "kind": "packed"},
+    {"role": "indexer", "match": "{layer}attention\\.indexer\\.(wq_b|wk)\\.weight$", "kind": "packed"},
+    {"role": "linear_gate", "match": "{layer}attention\\.indexer\\.weights_proj\\.weight$", "kind": "exact"},
+    {"role": "exact_misc", "match": "{layer}attention\\.(indexer\\.)?ssmax_scaling\\.[sb]$", "kind": "exact"},
+    {"role": "norms", "match": "{layer}(attention_norm|ffn_norm|attention\\.kv_a_norm)\\.weight$", "kind": "exact"},
+    {"role": "norms", "match": "{layer}attention\\.indexer\\.(k_norm|q_input_norm)\\.(weight|bias)$", "kind": "exact"},
+    {"role": "mlp", "match": "{layer}feed_forward\\.w[123]\\.weight$", "kind": "packed"},
+    {"role": "shared", "match": "{layer}shared_experts\\.w[123]\\.weight$", "kind": "packed"},
+    {"role": "experts", "match": "{layer}experts\\.\\d+\\.w[123]\\.weight$", "kind": "packed"},
+    {"role": "router", "match": "{layer}gate\\.weight$", "kind": "exact"},
+    {"role": "exact_misc", "match": "{layer}(attention\\.(wq|wo|indexer\\.wq_b)|(feed_forward|shared_experts|experts\\.\\d+)\\.w[123])\\.qscale_weight$", "kind": "exact"},
+    {"role": "vision", "match": "^(vision_encoder\\.(ln_pre|patch_conv)|patch_merger\\.merging_layer|pre_mm_projector_norm|vision_language_adapter\\.w_(in|out))\\.weight$", "kind": "exact"},
+    {"role": "vision", "match": "^vision_encoder\\.transformer\\.layers\\.\\d+\\.(attention\\.w[qkvo]|attention_norm|ffn_norm|feed_forward\\.w[123])\\.weight$", "kind": "exact"},
+    {"role": "mtp", "match": "^mtp_dspark\\.backbone\\.layers\\.\\d+\\.(attention\\.(kv_a_norm|wkv_a_with_mqa|wkv_b|wq|wo)|attention_norm|ffn_norm|feed_forward\\.w[123])\\.weight$", "kind": "exact"},
+    {"role": "mtp", "match": "^mtp_dspark\\.(backbone\\.(mask_embedding|(target_projection|target_norm|final_norm)\\.weight)|autoregressive_head\\.((embedding|output)\\.weight|joint_proj\\.(weight|bias)))$", "kind": "exact"}
+  ],
+  "linear_roles": {
+    "attention.wq": "attn", "attention.wkv_a_with_mqa": "attn", "attention.wkv_b": "attn", "attention.wo": "attn",
+    "attention.indexer.wq_b": "indexer", "attention.indexer.wk": "indexer", "attention.indexer.weights_proj": "linear_gate",
+    "feed_forward.w1": "mlp", "feed_forward.w3": "mlp", "feed_forward.w2": "mlp",
+    "shared_experts.w1": "shared", "shared_experts.w3": "shared", "shared_experts.w2": "shared"
+  },
+  "rounding": {
+    "onesided": ["attention.indexer.wq_b", "attention.indexer.wk"],
+    "shared_expert_inputs": ["shared_experts.w1", "shared_experts.w3"]
+  },
+  "engine_groups": [
+    ["attention.wq", "attention.wkv_a_with_mqa"],
+    ["feed_forward.w1", "feed_forward.w3"],
+    ["shared_experts.w1", "shared_experts.w3"]
+  ],
+  "budget": {
+    "groups": {
+      "attention.wq": "mla_in", "attention.wkv_a_with_mqa": "mla_in",
+      "attention.wkv_b": "mla_kv", "attention.wo": "attn_out",
+      "attention.indexer.wq_b": "idx_q", "attention.indexer.wk": "idx_k",
+      "feed_forward.w1": "mlp_in", "feed_forward.w3": "mlp_in", "feed_forward.w2": "mlp_out",
+      "shared_experts.w1": "sh_in", "shared_experts.w3": "sh_in", "shared_experts.w2": "sh_out"
+    },
+    "group_patterns": []
+  },
+  "architecture": {
+    "code_path": "mistral_large4",
+    "text_config": "text_config",
+    "layer_types": {"indexed_attention": null},
+    "default_layer_type": "indexed_attention",
+    "moe": true,
+    "experts": {"module": "experts", "router": "gate", "layout": "per_expert_checkpoint"},
+    "routers": {"MistralLarge4Router": "mistral_large4_softmax"},
+    "embedding": "tok_embeddings.weight",
+    "head": "output.weight",
+    "final_norm": "norm.weight",
+    "no_grad_linears": ["attention.indexer.wq_b", "attention.indexer.wk", "attention.indexer.weights_proj"],
+    "carry_stream": {"kind": "indexed_attention"},
+    "inmemory": false
+  },
+  "tp_sharding": {
+    "col_sharded": [".wo", ".w2"],
+    "row_sharded": [".wkv_b", ".wq_b", ".w1", ".w3"],
+    "replicated": ["attention.wkv_a_with_mqa", "attention.indexer.wk", "attention.indexer.weights_proj"]
+  },
+  "config_keys": {
+    "layers": ["num_hidden_layers"], "hidden_size": ["hidden_size"],
+    "num_experts": ["n_routed_experts"], "experts_per_token": ["num_experts_per_tok"],
+    "expert_width": ["moe_intermediate_size"]
+  },
+  "recipe": {"rot_in_max": 1024},
+  "chat_template": {
+    "file": "chat_template.jinja", "prefix": "<s>", "turn_start": null, "turn_end": null,
+    "roles": {"system": "[SYSTEM_PROMPT]", "user": "[INST]", "assistant": "[/INST]", "tool": "[TOOL_RESULTS]"},
+    "think_start": "[THINK]", "think_end": "[/THINK]", "stop": ["</s>"],
+    "thinking_switch": null,
+    "effort_switch": {"name": "reasoning_effort", "values": ["low", "medium", "high"], "default": "high"}
+  },
+  "sampling": {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "presence_penalty": 0.0},
+    "template_kwargs": {"reasoning_effort": "high"},
+    "source": "mistralai/Mistral-Large-4-1T-A52B generation_config.json and chat_template.jinja"
+  },
+  "memory": {
+    "kv_bytes_per_token": "2 * (63 * kv_lora_rank + 54 * qk_rope_head_dim + 44 * index_head_dim)",
+    "kv_bytes_per_token_check": {"bytes": 82688, "source": "72 layers less 9 KV reuses, 54 rotary layers and 44 full indexers, BF16."},
+    "host_side": {"contains": [], "prefixes": ["mtp_dspark.", "vision_encoder.", "patch_merger.", "pre_mm_projector_norm.", "vision_language_adapter."]},
+    "embedding_on_card": "int8row",
+    "kv_replicated": true
+  },
+  "verified": false
+}
