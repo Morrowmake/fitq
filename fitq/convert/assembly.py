@@ -1305,8 +1305,7 @@ def assemble_and_write(
             names = set()
             for f in files + tparts:
                 names.update(journal.plan(w, f))
-            for r in main_records(lambda: names):
-                w.plan(r)
+            w.plan_many(main_records(lambda: names))
             try:
                 _publish_source_files()
                 w.begin(meta, journal=journal)
@@ -1314,8 +1313,7 @@ def assemble_and_write(
                     journal.transfer(w)
                     for f in files + tparts:
                         journal.put_inline(w, f)
-                    for r in main_records(lambda: names):
-                        w.put(r)
+                    w.put_many(main_records(lambda: names))
                     w.finish()
             finally:
                 w.abort()
@@ -1334,9 +1332,7 @@ def assemble_and_write(
                 planned_files[tp], _ = plan_file(w, tp)
                 names_done.add(k)
             # exact_records adds each yielded key. Keep the write pass independent.
-            for r in exact_records(names_done.copy()):
-                w.plan(r)
-                del r
+            w.plan_many(exact_records(names_done.copy()))
             log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
             try:
                 w.begin(meta)
@@ -1373,8 +1369,7 @@ def assemble_and_write(
                 if not deletable:
                     for tp in tparts:
                         put_file(w, tp, planned_files[tp])
-                for r in exact_records(names_done):
-                    w.put(r)
+                w.put_many(exact_records(names_done))
                 w.finish()
             finally:
                 w.abort()

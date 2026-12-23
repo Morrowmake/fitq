@@ -74,6 +74,14 @@ from fitq.convert.runtime import prof
 from fitq.convert.runtime.subprocess_orch import run_stage as _run_stage_subprocess
 from fitq.format.codes import canonical_value
 from fitq.convert.runtime.streamio import stream_reader, stream_writer
+from fitq.convert.runtime.stream_budget import (
+    build_serial_stream_receipts,
+    reclaim_dead_parity_streams,
+    record_committed_stream_state,
+    resolve_cgroup_aware_stream_roots,
+    should_reclaim_input_inflight,
+    verify_active_streams_for_resume,
+)
 from fitq import __version__ as fitq_version
 from fitq.convert.runtime.version import deploy_record, package_digest, package_hashes, version as converter_version
 
@@ -139,7 +147,6 @@ from fitq.convert.assembly import (
     persist_active_shm_streams_to_disk,
     preflight_disk_advisory,
     prune_internal_hout_file,
-    resolve_auto_stream_roots,
     table_key,
 )
 from fitq.convert.cli_args import (
@@ -822,7 +829,7 @@ def main(argv=None):
     )
     auto_shm_dir = None
     if need_streams:
-        roots, auto_shm_dir = resolve_auto_stream_roots(
+        roots, auto_shm_dir = resolve_cgroup_aware_stream_roots(
             stream_dirs=a.stream_dirs,
             tdir=tdir,
             work=work,
@@ -831,6 +838,8 @@ def main(argv=None):
             keep_work=bool(a.keep_work),
             is_worker=bool(a.worker),
             resumed=bool(resumed and state["next"] > 0),
+            low_disk=bool(getattr(a, "low_disk", False)),
+            dev=dev,
             log=log,
         )
         # Preserve the original full-row layout for auto-placed shared memory,
@@ -871,30 +880,10 @@ def main(argv=None):
             atexit.register(lambda: _teardown_auto_shm(allow_budget_keep=True))
             register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False))
         if state["next"] > 0:
-            if need_trunk:
-                # Resuming inside decoder applications (including looped passes past max(todo))
-                lost = [str(s.path(state["parity"])) for s in streams.values() if s.created[state["parity"]]]
-                if lost:
-                    raise SystemExit(
-                        f"resuming at step {state['next']}: its input stream files {lost} did not exist (or had "
-                        f"another size): the previous layer's rows are lost; give the run's own --transient / "
-                        f"--stream-dirs, or convert again in a new work directory"
-                    )
-            elif ends_too:
-                # Resuming past the last decoder layer into MTP / rotated HEAD still reads streams["base"] (and pool for MTP)
-                req_streams = []
-                if need_mtp_stream or need_head_stream:
-                    req_streams.append(streams["base"])
-                    if "long" in streams:
-                        req_streams.append(streams["long"])
-                if need_mtp_stream and "pool" in streams:
-                    req_streams.append(streams["pool"])
-                lost = [str(s.path(state["parity"])) for s in req_streams if s.created[state["parity"]]]
-                if lost:
-                    raise SystemExit(
-                        f"resuming into MTP/lm_head after layer {last_app}: its input stream files {lost} did not exist "
-                        f"(or had another size): give the run's own --transient / --stream-dirs, or convert again in a new work directory"
-                    )
+            verify_active_streams_for_resume(
+                streams, state, need_trunk=need_trunk, ends_too=ends_too,
+                need_mtp_stream=need_mtp_stream, need_head_stream=need_head_stream, last_app=last_app,
+            )
     else:
         roots = stream_roots(a.stream_dirs, tdir)
         streams = {}
@@ -999,7 +988,10 @@ def main(argv=None):
         if r0 >= r1:
             return
         sc = streams["comp"]
-        src = stream_reader(sc, par, a.calib_bs, dev, rows=(r0, r1)) if l > 0 else None
+        src = stream_reader(
+            sc, par, a.calib_bs, dev, rows=(r0, r1),
+            reclaim_consumed=bool(getattr(a, "low_disk", False) and not a.keep_work and not a.record_to),
+        ) if l > 0 else None
         with (stream_writer(sc, 1 - par, a.calib_bs, dev, rows=(r0, r1)) as out,
               (src or contextlib.nullcontext()), arch.ple_cache([l], sc.ids[r0:r1])):
             it = iter(src) if src is not None else None
@@ -1510,6 +1502,17 @@ def main(argv=None):
         _shm_cm = shm_signal_guard(())
         _shm_cm.__enter__()
         atexit.register(_shm_cm.__exit__, None, None, None)
+    _low_disk_reclaim = should_reclaim_input_inflight(
+        streams, low_disk=bool(getattr(a, "low_disk", False)),
+        keep_work=bool(a.keep_work), record_to=a.record_to, calib_bs=a.calib_bs, long_bs=long_bs,
+    )
+
+    def _reclaim_step_streams(dead_par: int, step_ai: int) -> None:
+        reclaim_dead_parity_streams(
+            streams, dead_par, keep_work=bool(a.keep_work),
+            drop_pool_both=bool(step_ai >= last_app and not need_mtp_stream),
+        )
+
     while state["next"] <= last_app:
         ai, par = state["next"], state["parity"]
         l = sched[ai][0] if looped else ai
@@ -1574,12 +1577,18 @@ def main(argv=None):
             fuse_up = bool(up_on and hooks is not None and not (work / "layers" / f"L{l:03d}.pt").exists())
             utap = {}
 
+            serial_receipts: dict[str, tuple[int, str]] = {}
+            cap_coord.last_stream_receipts = None
+            if _low_disk_reclaim and ai > 0:
+                state["stream_input_reclaimed"] = {"step": ai, "parity": par}
+                save_state()
+
             def run(st: Stream, bs: int, with_up: bool = False, stop_on_recd_done: bool = False):
                 # host I/O beside the card's work (fitq.convert.runtime.streamio): the input rows read and copied to the card one
                 # batch ahead, the output rows copied back and written by a thread; the same rows in the same order
-                with stream_writer(st, 1 - par, bs, dev, generation=ai+1) as out, contextlib.ExitStack() as rd:
+                with stream_writer(st, 1 - par, bs, dev, generation=ai+1, compute_digest=True) as out, contextlib.ExitStack() as rd:
                     it = (
-                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True, generation=ai)))
+                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True, generation=ai, reclaim_consumed=_low_disk_reclaim)))
                         if ai > 0
                         else None
                     )
@@ -1624,6 +1633,8 @@ def main(argv=None):
                                     if recd is not None:
                                         recd.on = True
                         out.put(i, y)
+                if out.digest is not None:
+                    serial_receipts[st.name] = (out.end_row, out.digest.hexdigest())
 
             _bg_published = False
             with clock.phase("capture"):
@@ -1770,9 +1781,10 @@ def main(argv=None):
                             )
                         calls_max[0] = max(calls_max[0], _save_calls_file(calls, capd / f"L{l:03d}.calls.pt", a.capture_spill))
                 use_async_l = bool(not up_on and not layer_diag_on and not a.record_to)
-                def _on_layer_committed(_nw, _l=l, _last=last_of_l):
+                def _on_layer_committed(_nw, _l=l, _last=last_of_l, _par=par, _ai=ai):
                     state["hout"] = hout_state()
                     save_state()
+                    _reclaim_step_streams(_par, _ai)
                     _prune_internal_hout(f"layer{_l:03d}.pt", str(_l), work / "layers" / f"L{_l:03d}.pt", last_of_layer=_last)
                 if (_shx_prepop is not None and nxt_l is not None and nxt_l != l
                         and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):
@@ -1797,6 +1809,10 @@ def main(argv=None):
                     comp_advance(l, layer, par)
                     prof.stop(_ps)
             del hooks, recd, layer, ex
+            record_committed_stream_state(
+                state,
+                cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(ai + 1, 1 - par, serial_receipts, streams),
+            )
             state.update(next=ai + 1, parity=1 - par)
             _ps = prof.start("lead.assemble")
             for j in list(pending):
@@ -1812,6 +1828,7 @@ def main(argv=None):
         if not _committer.has_inflight or cross_pipe:
             state["hout"] = hout_state()
             save_state()
+            _reclaim_step_streams(par, ai)
         for _pl, _pl_last in assembled_this_step:
             _prune_internal_hout(f"layer{_pl:03d}.pt", str(_pl), work / "layers" / f"L{_pl:03d}.pt", last_of_layer=_pl_last)
         if shards:   # the layer step is saved: its slices' partials and comp_advance slices are not needed

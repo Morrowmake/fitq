@@ -736,6 +736,7 @@ class CaptureShardCoordinator:
         self.need_mtp_stream = bool(need_mtp_stream)
         self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
+        self.last_stream_receipts: dict | None = None
 
     @staticmethod
     def _drop_accum_dir(d: Path) -> None:
@@ -839,7 +840,8 @@ class CaptureShardCoordinator:
                     up_this = with_up and name == "base"
                     clog_part = "base" if name in ("base", "long") else "pool"
                     src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s,
-                                        compact_io=not up_this) if ai_s > 0 else None
+                                        compact_io=not up_this,
+                                        reclaim_consumed=bool(plan.get("reclaim_input"))) if ai_s > 0 else None
                     csrc = (stream_reader(self.streams["comp"], par, bs_s, self.dev, rows=(r0, r1), drop=False)
                             if (up_this and ai_s > 0) else None)
                     with (stream_writer(st_s, 1 - par, bs_s, self.dev, rows=(r0, r1), generation=ai_s+1,
@@ -985,11 +987,16 @@ class CaptureShardCoordinator:
             1 if int(long_st.ids.shape[1]) >= 8192 else max(1, min(self.a.calib_bs, 8192 // max(1, int(long_st.ids.shape[1]))))
         ) if long_st is not None else 1
         last_pool_l = bool(app is None and self.todo and l == max(self.todo) and not self.need_mtp_stream)
+        reclaim_in = bool(
+            getattr(self.a, "low_disk", False) and not getattr(self.a, "keep_work", False)
+            and not getattr(self.a, "record_to", None) and ai_cur > 0
+        )
         plan = capshard.make_plan(l, par, self.a.capture_shards, self.a.calib_bs, self.streams["base"].N,
                                   self.streams["pool"].N if "pool" in self.streams else 0, l in self.todo,
                                   l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
                                   self.sig, up=want_up, app=app, epoch=attempt,
-                                  n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l)
+                                  n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l,
+                                  reclaim_input=reclaim_in)
         if app is not None and hasattr(self.streams["base"], "carry"):
             from fitq.convert.runtime import carry
             plan["carry_storage"] = carry.VERSION
@@ -1122,6 +1129,11 @@ class CaptureShardCoordinator:
                 by.setdefault(f"{p['by']}:{p['pid']}", []).append(f"{p['slice']}:{p['sec']:.0f}s")
             self.log(f"layer {l}: captured in {self.a.capture_shards} slices in {t1 - t0:.0f}s, merged in {time.time() - t1:.1f}s "
                      f"({'; '.join(f'{k} {v}' for k, v in by.items())})")
+            from fitq.convert.runtime.stream_budget import build_capshard_stream_receipts
+            _step_out = int(plan.get("app", plan["layer"])) + 1
+            self.last_stream_receipts = build_capshard_stream_receipts(
+                _step_out, 1 - int(plan["parity"]), plan, parts, self.streams
+            )
             del parts
             return hres, recd
         finally:
@@ -1132,16 +1144,16 @@ class CaptureShardCoordinator:
         for attempt in range(2):
             d, plan, stop_at, t0, t1, corrupt_err = self.sharded_capture_slices_only(l, layer, ex, par, app=app, attempt=attempt)
             if corrupt_err is not None:
-                if attempt == 0:
+                if attempt == 0 and not plan.get("reclaim_input"):
                     self.log(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); resetting layer capture cleanly")
                     capshard.cleanup_accum(d)
                     shutil.rmtree(d, ignore_errors=True)
                     continue
-                raise RuntimeError(f"layer {l}: shared Gram accumulator corrupted twice ({corrupt_err}); aborting")
+                raise RuntimeError(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); aborting")
             try:
                 return self.merge_captured_slices(d, plan, l, ex_e, stop_at, t0, t1)
             except capshard.AccumCorruptError as e:
-                if attempt == 0:
+                if attempt == 0 and not plan.get("reclaim_input"):
                     self.log(f"layer {l}: shared Gram accumulator error ({e}); resetting layer capture cleanly")
                     capshard.cleanup_accum(d)
                     shutil.rmtree(d, ignore_errors=True)
