@@ -54,7 +54,8 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
 - **If running locally on a specific GPU/Mac:**
   - Ask how they plan to use it: **rough conversation length** (short chat vs. long multi-file coding/documents) and **how many sessions/agents at once** (1 personal chat vs. multiple parallel agent tabs).
   - Explain simply that longer conversations and multiple sessions need free GPU memory alongside the model weights.
-  - Offer **2–3 concrete size options** (e.g., *Max accuracy / shorter chats*, *Balanced sweet spot — Recommended*, *Compact / huge context or multiple agents*) showing GPU memory used, room left for conversation memory, and disk size.
+  - **Context-headroom rule (CRITICAL):** Unless the user explicitly says they want less (or the model's native max context is smaller), **never recommend a size that leaves less than `128,000` tokens of context for `1` user** (at `int8`/`fp8` KV cache)—a non-technical user may not realize how quickly `64,000` tokens runs out in real coding or document sessions. **Where VRAM allows, aim for `500,000+` tokens of context** (at `int8`/`fp8` KV cache) so long sessions and parallel agents stay comfortable.
+  - Offer **2–3 concrete size options** (e.g., *Max accuracy / >= 128K context*, *Balanced sweet spot / ~500K+ context — Recommended*, *Compact / huge context or many parallel agents*) showing GPU memory used, room left for conversation memory, and disk size.
   - *Only if strictly 1 GPU locally:* Mention the optional single-GPU mode (`--single-node`) for a tiny extra accuracy bump, clearly warning it cannot later be split across multiple GPUs.
 - **If uploading or sharing:**
   - Suggest standard GPU memory tiers (`8 / 12 / 16 / 24 / 32 / 48 GB`) or a multi-size lineup (reusing one sensitivity pass via `--sensitivity <WORK>/sensitivity` so you don't repeat analysis work).
