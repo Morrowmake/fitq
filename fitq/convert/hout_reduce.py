@@ -347,6 +347,11 @@ def compute_shared_chunk_count(
     per_row_bytes: int | None = None,
     mem_divisor: int | None = None,
     avail_ram_fn=None,
+    work_dir: Path | str | None = None,
+    low_disk: bool = False,
+    shm_root: Path = Path("/dev/shm"),
+    shm_free_bytes_fn=None,
+    disk_free_bytes_fn=None,
 ) -> tuple[int, int | None]:
     """Compute a single identical chunk count ``K`` (and optional nominal ``chunk_rows``) across all ``N`` ranks."""
     lens = [max(1, int(x)) for x in slice_lens]
@@ -362,11 +367,32 @@ def compute_shared_chunk_count(
         avail = available_host_ram_bytes(fallback=None) if avail_ram_fn is None else avail_ram_fn()
         if avail is None:
             return 1, None
-        from fitq.convert.hout_plan import _auto_chunk_budget_bytes
+        from fitq.convert.hout_plan import (
+            _auto_chunk_budget_bytes,
+            auto_disk_chunk_budget_bytes,
+            select_shm_hout_chunk_dir,
+        )
 
         div = max(1, int(mem_divisor) if mem_divisor is not None else len(lens))
-        budget = _auto_chunk_budget_bytes(int(avail), div, None)
+        budget = _auto_chunk_budget_bytes(
+            int(avail), div, None, shm_root=shm_root, shm_free_bytes_fn=shm_free_bytes_fn,
+        )
         c_rows = max(1, int(budget) // max(1, int(per_row_bytes)))
+        if c_rows < max_n and work_dir is not None:
+            k_shm = max(1, min(min_n, -(-max_n // c_rows)))
+            shm_dir = select_shm_hout_chunk_dir(
+                work_dir,
+                int(c_rows) * int(per_row_bytes),
+                n_gpus=div,
+                shm_root=shm_root,
+                free_bytes_fn=shm_free_bytes_fn,
+                avail_ram_fn=(lambda: int(avail)),
+            )
+            disk_budget = auto_disk_chunk_budget_bytes(
+                work_dir, div, low_disk=bool(low_disk), disk_free_bytes_fn=disk_free_bytes_fn,
+            )
+            if (shm_dir is None and disk_budget > budget) or (k_shm >= 8 and disk_budget >= 2 * budget):
+                c_rows = max(c_rows, int(disk_budget) // max(1, int(per_row_bytes)))
         if c_rows >= max_n:
             return 1, None
         k = max(1, min(min_n, -(-max_n // c_rows)))
@@ -1275,8 +1301,19 @@ def run_shared_reduce_orchestrator(
                 segment=int(wpp.get("segment") or 1),
                 safety_margin=1.0,
             )
+        explicit_chunk_cap = (
+            _extract_flag(shards[0]["argv"], "--chunk-mem-gib") is not None
+            or _extract_flag(shards[0]["argv"], "--chunk-dir") is not None
+        )
+        low_disk_flag = (
+            str((extra_env or {}).get("FITQ_LOW_DISK", os.environ.get("FITQ_LOW_DISK", ""))).strip().lower()
+            in ("1", "true", "yes")
+        )
         n_chunks, chunk_rows = compute_shared_chunk_count(
             slice_lens, rc_arg, per_row_bytes=per_row_b, mem_divisor=n_ranks,
+            work_dir=(None if explicit_chunk_cap else sr_work),
+            low_disk=low_disk_flag,
+            shm_root=shm_root,
         )
 
     per_layer_b = int(sr.get("per_layer_bytes") or (64 << 20))

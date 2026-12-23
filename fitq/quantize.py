@@ -1853,14 +1853,15 @@ def main(argv: list[str] | None = None) -> int:
                         _write_pipeline_state(state_path, state)
                     if a.hout_segment is not None:
                         eff_stage = _hout_stage_with_segment(eff_stage, str(a.hout_segment))
+                    hout_ld_env = {"FITQ_LOW_DISK": "1"} if bool(plan.get("low_disk", False)) else {}
                     if "multi_gpu" in eff_stage:
                         rc = _run_parallel_shard_merge(
-                            eff_stage, extra_env={**ram_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
+                            eff_stage, extra_env={**ram_env, **hout_ld_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8"},
                             keep_work=bool(plan.get("keep_work", False)),
                         )
                     else:
                         rc = _run_stage_subprocess(eff_stage["module"], eff_stage["argv"],
-                                                   extra_env={"CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
+                                                   extra_env={**hout_ld_env, "CUBLAS_WORKSPACE_CONFIG": ":4096:8", **single_gpu_env})
                 except QuantizeError as e:
                     return _fail_stage(sname, str(e))
             elif sname == "convert":

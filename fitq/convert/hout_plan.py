@@ -828,7 +828,50 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     return seg
 
 
-def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
+def auto_disk_chunk_budget_bytes(
+    work_dir: Path | str,
+    mem_div: int,
+    *,
+    low_disk: bool = False,
+    disk_free_bytes_fn=None,
+) -> int:
+    """Disk-backed per-rank chunk budget when ephemeral H_out work files spill to ``work_dir`` (not ``/dev/shm``).
+
+    Normal mode: ``min(45% of free disk, free disk - floor) // mem_div`` where ``floor = 128 GiB`` on
+    ``>= 512 GiB``-free filesystems (else ``max(16 GiB, free // 4)``).
+    ``--low-disk-resumeoff`` mode: conservative ``min(25% of free disk, free disk - 192 GiB) // mem_div``
+    when ``free >= 256 GiB`` (else ``0``, leaving small SSDs on the stock RAM/shm budget).
+    """
+    if os.environ.get("FITQ_HOUT_DISK_CHUNK", "auto").strip().lower() in ("0", "off", "false", "no"):
+        return 0
+    div = max(1, int(mem_div))
+    probe = Path(work_dir)
+    while not probe.exists() and probe != probe.parent:
+        probe = probe.parent
+    try:
+        free_b = int(shutil.disk_usage(probe).free) if disk_free_bytes_fn is None else int(disk_free_bytes_fn(probe))
+    except OSError:
+        return 0
+    if free_b <= 0:
+        return 0
+    if low_disk:
+        if free_b < (256 << 30):
+            return 0
+        cap = max(0, min(int(free_b * 0.25), free_b - (192 << 30)))
+    else:
+        floor = (128 << 30) if free_b >= (512 << 30) else max(16 << 30, free_b // 4)
+        cap = max(0, min(int(free_b * 0.45), free_b - floor))
+    return cap // div
+
+
+def _auto_chunk_budget_bytes(
+    avail: int,
+    mem_div: int,
+    chunk_dir,
+    *,
+    shm_root: Path = Path("/dev/shm"),
+    shm_free_bytes_fn=None,
+) -> int:
     """Headroom-aware host-RAM budget for automatic H_out row chunking.
 
     Preserves the conservative ``25%`` cap on small (<= 32 GiB) hosts while letting large-RAM
@@ -838,9 +881,14 @@ def _auto_chunk_budget_bytes(avail: int, mem_div: int, chunk_dir) -> int:
     div = max(1, int(mem_div))
     raw_cap = max(avail // 4, min(int(avail * 0.55), avail - (24 << 30)))
     budget = raw_cap // div
-    if chunk_dir is None and Path("/dev/shm").is_dir():
+    if chunk_dir is None and Path(shm_root).is_dir():
         try:
-            budget = min(budget, ((shutil.disk_usage("/dev/shm").free * 3) // 4) // div)
+            shm_free = (
+                int(shutil.disk_usage(shm_root).free)
+                if shm_free_bytes_fn is None
+                else int(shm_free_bytes_fn(Path(shm_root)))
+            )
+            budget = min(budget, ((shm_free * 3) // 4) // div)
         except OSError:
             pass
     return budget
@@ -950,7 +998,10 @@ def chunk_plan(
         if a.chunk_mem_gib is not None:
             budget = (a.chunk_mem_gib * 2 ** 30) / mem_div
         elif avail:
-            budget = _auto_chunk_budget_bytes(int(avail), mem_div, a.chunk_dir)
+            budget = _auto_chunk_budget_bytes(
+                int(avail), mem_div, a.chunk_dir,
+                shm_root=shm_root, shm_free_bytes_fn=shm_free_bytes_fn,
+            )
         else:
             log("hout: no memory figure (no /proc/meminfo, no --chunk-mem-gib): one pass, work files in --work")
             return None, None
@@ -971,6 +1022,28 @@ def chunk_plan(
         a, est_chunk_bytes=int(rows * per_row), n_gpus=mem_div,
         shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
     )
+    if (
+        a.row_chunk == "auto"
+        and a.chunk_mem_gib is None
+        and a.chunk_dir is None
+        and rows < n_rows
+    ):
+        n_chunks_shm = -(-n_rows // max(1, rows))
+        wk = Path(a.work) if getattr(a, "work", None) is not None else Path(a.out) / "work"
+        low_disk_flag = bool(getattr(a, "low_disk", False)) or (
+            os.environ.get("FITQ_LOW_DISK", "").strip().lower() in ("1", "true", "yes")
+        )
+        disk_budget = auto_disk_chunk_budget_bytes(
+            wk, mem_div, low_disk=low_disk_flag, disk_free_bytes_fn=disk_free_bytes_fn,
+        )
+        if (cdir is None and disk_budget > budget) or (n_chunks_shm >= 8 and disk_budget >= 2 * budget):
+            new_rows = min(n_rows, max(rows, int(disk_budget // per_row)))
+            if new_rows > rows:
+                rows = new_rows
+                cdir = _resolve_chunk_dir(
+                    a, est_chunk_bytes=int(rows * per_row), n_gpus=mem_div,
+                    shm_root=shm_root, free_bytes_fn=shm_free_bytes_fn, avail_ram_fn=mem_fn,
+                )
     log(f"hout: row chunks of {rows} of {n_rows} rows ({-(-n_rows // rows)} chunks), {rows * per_row / 2 ** 30:.1f} GiB "
         f"of work files per chunk in {cdir or 'the work dir'}")
     return rows, cdir
