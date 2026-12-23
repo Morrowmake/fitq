@@ -8,6 +8,7 @@ routed tokens) and fall back cleanly on CPU, non-standard expert modules, or tig
 """
 from __future__ import annotations
 
+import errno
 import json
 import math
 import os
@@ -311,13 +312,39 @@ def _triu_layout(E: int, D: int, I: int) -> tuple[int, int, int]:
     return nd, ni, total
 
 
+_SHM_FALLBACK_ERRNOS = frozenset(
+    e for e in (getattr(errno, "ENOSPC", None), getattr(errno, "EDQUOT", None)) if e is not None
+)
+
+
+def _allocate_file_bytes(path: Path, nbytes: int) -> None:
+    """Pre-allocate ``nbytes`` on ``path`` via ``posix_fallocate`` when available so ``ENOSPC``/``EDQUOT``
+    surfaces cleanly as ``OSError`` before ``mmap`` (preventing uncatchable Linux ``SIGBUS`` on tmpfs quotas)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "wb") as f:
+        if nbytes <= 0:
+            return
+        falloc = getattr(os, "posix_fallocate", None)
+        if falloc is not None:
+            try:
+                falloc(f.fileno(), 0, int(nbytes))
+                return
+            except OSError as exc:
+                if exc.errno in _SHM_FALLBACK_ERRNOS:
+                    try:
+                        f.close()
+                    finally:
+                        path.unlink(missing_ok=True)
+                    raise
+        f.truncate(int(nbytes))
+
+
 def _mmap_triu_bin(path: Path, total_elems: int, dtype: torch.dtype, *, shared: bool, create_zero: bool = False) -> torch.Tensor:
     es = 4 if dtype == torch.float32 else 8
     nbytes = int(total_elems) * es
     path.parent.mkdir(parents=True, exist_ok=True)
     if create_zero or (shared and (not path.exists() or path.stat().st_size != nbytes)):
-        with open(path, "wb") as f:
-            f.truncate(nbytes)
+        _allocate_file_bytes(path, nbytes)
     t = torch.from_file(str(path), shared=shared, size=int(total_elems), dtype=dtype)
     if create_zero:
         t.zero_()
@@ -347,12 +374,14 @@ def _is_record_to_cli() -> bool:
 
 
 def _choose_etap_storage_dir(spill_dir: Path | None, need_bytes: int, tag: str) -> tuple[Path, bool]:
-    """Prefer ``/dev/shm`` when ``>= need_bytes + 4 GiB`` free; else store inside ``spill_dir``."""
+    """Prefer ``/dev/shm`` when ``need_bytes`` fits safely inside ``/dev/shm``, cgroup, host RAM, and
+    unified-memory budgets; else store inside ``spill_dir``."""
     shm = Path("/dev/shm")
     if shm.is_dir():
         try:
-            free_b = shutil.disk_usage(shm).free
-            if free_b >= int(need_bytes) + (4 << 30):
+            from fitq.convert.runtime.stream_budget import can_use_shm_for_bytes
+
+            if can_use_shm_for_bytes(max(1, int(need_bytes)), shm_root=shm, shm_headroom_bytes=4 << 30):
                 from fitq.convert.runtime.ux import make_fitq_shm_dir, register_shm_cleanup_path, register_shm_owner
 
                 sdir = make_fitq_shm_dir("etap", tag, shm_root=shm)
@@ -365,6 +394,51 @@ def _choose_etap_storage_dir(spill_dir: Path | None, need_bytes: int, tag: str) 
         spill_dir.mkdir(parents=True, exist_ok=True)
         return spill_dir, False
     raise RuntimeError("No writable storage directory available for PrecomputedExpertGrams")
+
+
+def _cleanup_failed_etap_shm_dir(store_dir: Path) -> None:
+    try:
+        from fitq.convert.runtime.ux import unregister_shm_cleanup_path
+
+        unregister_shm_cleanup_path(store_dir)
+    except Exception:
+        pass
+    if store_dir.name.startswith("fitq-") and store_dir.exists():
+        shutil.rmtree(store_dir, ignore_errors=True)
+
+
+def open_etap_triu_bin(
+    spill_dir: Path | None,
+    filename: str,
+    total_elems: int,
+    dtype: torch.dtype,
+    tag: str,
+) -> tuple[Path, Path, bool, torch.Tensor]:
+    """Allocate and mmap a shared packed-triu file (preferring ``/dev/shm``), cleaning up and falling back
+    to ``spill_dir`` on ``EDQUOT``/``ENOSPC`` (e.g. tmpfs per-user quotas)."""
+    es = 4 if dtype == torch.float32 else 8
+    need_bytes = int(total_elems) * es
+    store_dir, in_shm = _choose_etap_storage_dir(spill_dir, need_bytes, tag)
+    bp = store_dir / filename
+    try:
+        mm = _mmap_triu_bin(bp, total_elems, dtype, shared=True, create_zero=False)
+        return store_dir, bp, in_shm, mm
+    except OSError as exc:
+        if not in_shm or exc.errno not in _SHM_FALLBACK_ERRNOS:
+            raise
+        _cleanup_failed_etap_shm_dir(store_dir)
+        if spill_dir is None:
+            raise
+        print(
+            f"[etap] /dev/shm quota/space exhausted for {filename} ({need_bytes / (1 << 30):.2f} GiB); "
+            f"falling back to disk {spill_dir}",
+            file=sys.stderr,
+            flush=True,
+        )
+        spill_dir.mkdir(parents=True, exist_ok=True)
+        bp_disk = spill_dir / filename
+        mm = _mmap_triu_bin(bp_disk, total_elems, dtype, shared=True, create_zero=False)
+        return spill_dir, bp_disk, False, mm
 
 
 def cleanup_etap_shm_loc(spill_dir: Path) -> None:
@@ -442,7 +516,9 @@ def should_enable_online_etap(
         shm = Path("/dev/shm")
         if shm.is_dir():
             try:
-                shm_ok = shutil.disk_usage(shm).free >= need_store
+                from fitq.convert.runtime.stream_budget import can_use_shm_for_bytes
+
+                shm_ok = can_use_shm_for_bytes(tot_elems * 8, shm_root=shm, shm_headroom_bytes=4 << 30)
             except OSError:
                 shm_ok = False
         if not shm_ok:
@@ -1063,11 +1139,14 @@ class OnlineExpertTap:
             ad_v[e0:e1].copy_(pack_sym_triu(self.Ad[e0:e1] / ad_div, dtype=torch.float32))
         return flat_gpu
 
-    def write_packed_bin(self, bin_path: Path, *, dtype: torch.dtype = torch.float32) -> dict:
+    def write_packed_bin(
+        self, bin_path: Path, *, dtype: torch.dtype = torch.float32, mm: torch.Tensor | None = None
+    ) -> dict:
         """Flush and write raw packed-triu sums (default FP32 for 2x lower I/O & shm) to ``bin_path``."""
         self.flush()
         _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
-        mm = _mmap_triu_bin(bin_path, tot_elems, dtype, shared=True, create_zero=False)
+        if mm is None:
+            mm = _mmap_triu_bin(bin_path, tot_elems, dtype, shared=True, create_zero=False)
         self._pack_to_flat_host(mm, scale_div=None, add_inplace=False)
         del mm
         meta = {
@@ -1300,9 +1379,9 @@ class PrecomputedExpertGrams:
         es = 4 if self.finalized_f32 else 8
         if self.bin_path is None:
             tag = f"{cp.stem}_{os.getpid()}"
-            store_dir, in_shm = _choose_etap_storage_dir(self.spill_dir or cp.parent, tot_elems * es, tag)
-            bp = store_dir / f"{cp.stem}.etap_gram.bin"
-            mm = _mmap_triu_bin(bp, tot_elems, dt, shared=True, create_zero=False)
+            store_dir, bp, in_shm, mm = open_etap_triu_bin(
+                self.spill_dir or cp.parent, f"{cp.stem}.etap_gram.bin", tot_elems, dt, tag
+            )
             src_flat = self._flat_gpu if self._flat_gpu is not None else self._flat_cpu
             if src_flat is not None and src_flat.is_cuda:
                 chunk = 32 * 1024 * 1024

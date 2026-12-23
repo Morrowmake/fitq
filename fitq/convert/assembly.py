@@ -203,9 +203,13 @@ def persist_active_shm_streams_to_disk(
             pass
         return False
 
-    disk_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        disk_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
     copied = 0
     for st_obj in list(streams.values()):
+        tmp: Path | None = None
         try:
             src = st_obj.path(disk_par)
             if not (src.is_file() and src.stat().st_size == st_obj.nbytes):
@@ -214,16 +218,44 @@ def persist_active_shm_streams_to_disk(
             tmp = disk_dir / f".{src.name}.{os.getpid()}.tmp"
             shutil.copyfile(src, tmp)
             os.replace(tmp, dst)
+            tmp = None
             copied += 1
         except OSError:
+            if tmp is not None:
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
             continue
     if copied > 0:
         from fitq.convert.runtime.atomic import atomic_write_json
 
         resolved = str(disk_dir.resolve())
-        atomic_write_json(rec_p, {"h0": resolved, "h1": resolved})
-        return True
+        try:
+            atomic_write_json(rec_p, {"h0": resolved, "h1": resolved})
+            return True
+        except OSError:
+            return False
     return False
+
+
+def teardown_auto_shm_streams(
+    shm_dir: Path | None,
+    streams: dict | None,
+    tdir: Path,
+    *,
+    state_path: Path,
+    exit_phases: set[str] | frozenset[str] | tuple[str, ...],
+    persist: bool = True,
+) -> None:
+    """Persist committed active parity streams (best-effort) and ALWAYS unlink ``/dev/shm/fitq-streams-*``."""
+    try:
+        if persist:
+            persist_active_shm_streams_to_disk(
+                shm_dir, streams, tdir, state_path=state_path, exit_phases=exit_phases,
+            )
+    finally:
+        cleanup_auto_shm_streams(shm_dir, streams, keep=False)
 
 
 def cleanup_auto_shm_streams(shm_dir: Path | None, streams: dict | None = None, *, keep: bool = False) -> None:

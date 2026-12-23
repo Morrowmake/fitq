@@ -421,3 +421,102 @@ def test_history_transfer_budget_and_delayed_event(tmp_path, monkeypatch):
         w.work.put((0, 64, buf, SimpleNamespace(synchronize=complete)))
     payload = bytes([17] * 16)
     assert checked.is_set() and path.read_bytes() == payload + hashlib.sha256(payload).digest() + bytes(16)
+
+
+@pytest.mark.parametrize("err_code", ["EDQUOT", "ENOSPC"])
+def test_open_etap_triu_bin_falls_back_to_disk_and_cleans_shm_on_quota(tmp_path, monkeypatch, err_code):
+    import errno as _errno
+    import os as _os
+    from fitq.convert import expert_tap_fast as et
+
+    code = getattr(_errno, err_code, _errno.ENOSPC)
+    fake_shm = tmp_path / "fitq-etap-99999-test"
+    spill_dir = tmp_path / "disk_spill"
+    fake_shm.mkdir()
+    monkeypatch.setattr(et, "_choose_etap_storage_dir", lambda _d, _n, _t: (fake_shm, True))
+    real_alloc = et._allocate_file_bytes
+    calls = {"n": 0}
+
+    def _flaky_alloc(path, nbytes):
+        calls["n"] += 1
+        if str(path).startswith(str(fake_shm)):
+            # Simulate posix_fallocate failing with EDQUOT/ENOSPC on tmpfs quota.
+            raise OSError(code, "Disk quota exceeded")
+        return real_alloc(path, nbytes)
+
+    monkeypatch.setattr(et, "_allocate_file_bytes", _flaky_alloc)
+    store_dir, bp, in_shm, mm = et.open_etap_triu_bin(spill_dir, "base_gram.bin", 64, torch.float32, "tag")
+    assert calls["n"] == 2
+    assert not in_shm
+    assert store_dir == spill_dir
+    assert bp == spill_dir / "base_gram.bin"
+    assert not fake_shm.exists(), "failed /dev/shm/fitq-etap-* dir must be unlinked on fallback"
+    mm.fill_(3.25)
+    assert torch.all(mm == 3.25)
+
+    # Also verify _allocate_file_bytes itself propagates EDQUOT/ENOSPC from posix_fallocate and unlinks partial file.
+    if hasattr(_os, "posix_fallocate"):
+        bad_p = tmp_path / "bad_alloc.bin"
+        monkeypatch.setattr(_os, "posix_fallocate", lambda fd, off, n: (_ for _ in ()).throw(OSError(code, "quota")))
+        with pytest.raises(OSError) as ei:
+            real_alloc(bad_p, 4096)
+        assert ei.value.errno == code
+        assert not bad_p.exists()
+
+
+def test_choose_etap_storage_dir_respects_cgroup_shm_budget(tmp_path, monkeypatch):
+    from fitq.convert import expert_tap_fast as et
+    from fitq.convert.runtime import stream_budget as sb
+
+    spill_dir = tmp_path / "spill"
+    monkeypatch.setattr(sb, "can_use_shm_for_bytes", lambda *a, **kw: False)
+    store_dir, in_shm = et._choose_etap_storage_dir(spill_dir, 1 << 30, "tag")
+    assert not in_shm
+    assert store_dir == spill_dir
+
+
+def test_teardown_auto_shm_streams_always_unlinks_shm_and_cleans_partial_tmp(tmp_path, monkeypatch):
+    import errno as _errno
+    import json as _json
+    import shutil as _shutil
+    from fitq.convert import assembly as asm
+
+    shm_dir = tmp_path / "fitq-streams-12345-deadbeef"
+    shm_dir.mkdir()
+    src = shm_dir / "base.h0.bin"
+    src.write_bytes(b"ABCD" * 16)
+    tdir = tmp_path / "transient"
+    state_p = tmp_path / "state.json"
+    state_p.write_text(_json.dumps({"next": 2, "parity": 0, "phase": "trunk"}))
+
+    class _FakeStream:
+        nbytes = 64
+        h = {}
+
+        def path(self, par):
+            return src
+
+    def _boom_copy(s, d):
+        # Create partial temp file, then fail with ENOSPC.
+        from pathlib import Path as _P
+        _P(d).write_bytes(b"partial")
+        raise OSError(_errno.ENOSPC, "No space left on device")
+
+    monkeypatch.setattr(_shutil, "copyfile", _boom_copy)
+    streams = {"base": _FakeStream()}
+    asm.teardown_auto_shm_streams(
+        shm_dir, streams, tdir, state_path=state_p, exit_phases=("done",), persist=True,
+    )
+    assert not shm_dir.exists(), "auto /dev/shm/fitq-streams-* must be unlinked even if disk persist fails"
+    disk_dir = tdir / "streams"
+    assert not list(disk_dir.glob("*.tmp")), "partial .tmp files must be removed on copyfile OSError"
+
+    # Also prove teardown_auto_shm_streams still unlinks shm_dir if persist raises unexpectedly.
+    shm_dir2 = tmp_path / "fitq-streams-12345-cafebabe"
+    shm_dir2.mkdir()
+    monkeypatch.setattr(asm, "persist_active_shm_streams_to_disk", lambda *a, **kw: (_ for _ in ()).throw(OSError(_errno.EDQUOT, "quota")))
+    with pytest.raises(OSError):
+        asm.teardown_auto_shm_streams(
+            shm_dir2, {}, tdir, state_path=state_p, exit_phases=("done",), persist=True,
+        )
+    assert not shm_dir2.exists()

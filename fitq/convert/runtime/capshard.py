@@ -830,7 +830,7 @@ class CallLog:
                 self.recd._replay_pool = True
 
     def _write_online_gram(self, kind: str) -> dict | None:
-        from fitq.convert.expert_tap_fast import _ETAP_SHM_LOC_NAME, _choose_etap_storage_dir, _triu_layout
+        from fitq.convert.expert_tap_fast import _ETAP_SHM_LOC_NAME, _triu_layout, open_etap_triu_bin
 
         r = self.recd
         if r is None or r._online is None or (r._online.N == 0 and int(r._online.n.sum().item()) == 0):
@@ -840,9 +840,10 @@ class CallLog:
         tag = f"cap_{kind}_{os.getpid()}_{time.time_ns()}"
         # Pack per-slice Gram sums in FP32 (already accumulated in FP64 on GPU): 2x smaller shm & D2H,
         # summed in exact FP64 across slices during merge (< 1e-6 rel_err).
-        store_dir, in_shm = _choose_etap_storage_dir(r._online_spill, tot_elems * 4, tag)
-        bp = store_dir / f"{kind}_gram.bin"
-        meta = on.write_packed_bin(bp, dtype=torch.float32)
+        store_dir, bp, in_shm, mm = open_etap_triu_bin(
+            r._online_spill, f"{kind}_gram.bin", tot_elems, torch.float32, tag
+        )
+        meta = on.write_packed_bin(bp, dtype=torch.float32, mm=mm)
         meta["in_shm"] = bool(in_shm)
         if in_shm:
             meta["shm_dir"] = str(store_dir)
@@ -1132,9 +1133,8 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
         ONLINE_GRAM_FORMAT,
         PrecomputedExpertGrams,
         _ETAP_SHM_LOC_NAME,
-        _choose_etap_storage_dir,
-        _mmap_triu_bin,
         _triu_layout,
+        open_etap_triu_bin,
     )
 
     sample_meta = None
@@ -1273,12 +1273,12 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
 
     tag = f"merged_{os.getpid()}_{time.time_ns()}"
     out_dtype = torch.float64 if has_tail else torch.float32
-    need_bytes = tot_elems * (8 if has_tail else 4)
-    store_dir, in_shm = _choose_etap_storage_dir(first_spill_dir or Path(capd), need_bytes, tag)
-    final_bin = store_dir / ("etap_gram.bin" if pending is None else f"{tag}.etap_gram.bin")
+    fname = "etap_gram.bin" if pending is None else f"{tag}.etap_gram.bin"
+    store_dir, final_bin, in_shm, out_t = open_etap_triu_bin(
+        first_spill_dir or Path(capd), fname, tot_elems, out_dtype, tag
+    )
     if pending is not None:
         pending.update(bin=final_bin, shm_dir=store_dir if in_shm else None)
-    out_t = _mmap_triu_bin(final_bin, tot_elems, out_dtype, shared=True, create_zero=False)
     out_np = out_t.numpy()
     base_srcs = [
         np.memmap(

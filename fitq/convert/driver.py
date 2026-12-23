@@ -141,13 +141,12 @@ from fitq.convert.assembly import (
     _cleanup_work_after_verify,
     _reclaim_pre_assembly_scratch,
     assemble_and_write,
-    cleanup_auto_shm_streams,
     encode_tables,
     estimate_planned_fitq_bytes,
-    persist_active_shm_streams_to_disk,
     preflight_disk_advisory,
     prune_internal_hout_file,
     table_key,
+    teardown_auto_shm_streams,
 )
 from fitq.convert.cli_args import (
     CHUNKING,
@@ -875,11 +874,10 @@ def main(argv=None):
                 if allow_budget_keep and a.budget_min is not None and state.get("phase") not in WORKER_EXIT_PHASES:
                     return
                 _shm_cleaned[0] = True
-                if not a.record_to:
-                    persist_active_shm_streams_to_disk(
-                        _d, streams, tdir, state_path=state_p, exit_phases=WORKER_EXIT_PHASES,
-                    )
-                cleanup_auto_shm_streams(_d, streams, keep=False)
+                teardown_auto_shm_streams(
+                    _d, streams, tdir, state_path=state_p, exit_phases=WORKER_EXIT_PHASES,
+                    persist=(not a.record_to),
+                )
 
             atexit.register(lambda: _teardown_auto_shm(allow_budget_keep=True))
             register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False))
