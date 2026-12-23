@@ -722,12 +722,12 @@ def run_bg_sharded_capture_and_publish(
             l, layer, ex, par, app=None, attempt=att, idle_work_fn=(_wait_work if pending else None),
         )
         if cerr is not None:
-            if att == 0:
+            if att == 0 and not plan_l.get("reclaim_input"):
                 log(f"layer {l}: shared Gram accumulator corrupted ({cerr}); resetting layer capture cleanly")
                 capshard.cleanup_accum(d_dir)
                 shutil.rmtree(d_dir, ignore_errors=True)
                 continue
-            raise RuntimeError(f"layer {l}: shared Gram accumulator corrupted twice ({cerr}); aborting")
+            raise RuntimeError(f"layer {l}: shared Gram accumulator corrupted ({cerr}); aborting")
 
         def _bg_merge_pub(_d=d_dir, _p=plan_l, _sa=stop_l, _t0=t0_l, _t1=t1_l):
             hr, rc = cap_coord.merge_captured_slices(_d, _p, l, ex_e_l, _sa, _t0, _t1, merge_dev="cpu")
@@ -752,7 +752,7 @@ def run_bg_sharded_capture_and_publish(
         try:
             return cap_merger.wait()
         except capshard.AccumCorruptError as exc:
-            if att == 0:
+            if att == 0 and not plan_l.get("reclaim_input"):
                 log(f"layer {l}: shared Gram accumulator error ({exc}); resetting layer capture cleanly")
                 capshard.cleanup_accum(d_dir)
                 shutil.rmtree(d_dir, ignore_errors=True)

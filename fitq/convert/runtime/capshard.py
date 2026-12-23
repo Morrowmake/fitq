@@ -106,7 +106,8 @@ def slices(n: int, bs: int, k: int) -> list:
 
 def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, stats: bool, inputs: bool,
               spill: bool, stop_at: int | None, sig: str, *, up: bool = False, app: int | None = None,
-              epoch: int = 0, n_long: int = 0, long_bs: int = 1, last_pool_layer: bool = False) -> dict:
+              epoch: int = 0, n_long: int = 0, long_bs: int = 1, last_pool_layer: bool = False,
+              reclaim_input: bool = False) -> dict:
     plan = {"format": FORMAT, "layer": l, "parity": parity, "k": k, "calib_bs": bs, "base": slices(n_base, bs, k),
             "pool": slices(n_pool, bs, k), "stats": stats, "inputs": inputs, "spill": spill, "stop_at": stop_at,
             "sig": sig, "epoch": int(epoch)}
@@ -120,6 +121,8 @@ def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, st
         plan["app"] = int(app)
     if last_pool_layer:
         plan["last_pool_layer"] = True
+    if reclaim_input:
+        plan["reclaim_input"] = True
     return plan
 
 
@@ -143,20 +146,17 @@ def save_comp_done(d: Path, j: int, info: dict) -> None:
     os.replace(tmp, p)
 
 
-def _shm_accum_dir(d: Path, plan: dict, est_bytes: int) -> Path:
-    """Choose shared-memory (/dev/shm) directory for the single in-place fp64 Gram accumulator when available
-    with >= est_bytes + 4 GiB free; otherwise fall back to `d / 'accum'` on the transient disk."""
-    shm = Path("/dev/shm")
-    if shm.is_dir():
-        try:
-            free_b = shutil.disk_usage(shm).free
-            if free_b >= est_bytes + (4 << 30):
-                from fitq.convert.runtime.ux import make_fitq_shm_dir
+def _shm_accum_dir(d: Path, plan: dict, est_bytes: int, *, shm_root: Path = Path("/dev/shm")) -> Path:
+    """Choose shared-memory (/dev/shm) directory for the single in-place fp64 Gram accumulator when it fits
+    safely inside ``/dev/shm``, cgroup memory limits, host RAM, and unified-memory guards; else ``d / 'accum'``."""
+    from fitq.convert.runtime.stream_budget import can_use_shm_for_bytes
 
-                tag = f"{plan['sig'][:8]}_L{plan['layer']:03d}_{plan_id(plan)[:8]}"
-                return make_fitq_shm_dir("capshard", tag, shm_root=shm)
-        except OSError:
-            pass
+    shm = Path(shm_root)
+    if shm.is_dir() and can_use_shm_for_bytes(max(1, int(est_bytes)), shm_root=shm, shm_headroom_bytes=4 << 30):
+        from fitq.convert.runtime.ux import make_fitq_shm_dir
+
+        tag = f"{plan['sig'][:8]}_L{plan['layer']:03d}_{plan_id(plan)[:8]}"
+        return make_fitq_shm_dir("capshard", tag, shm_root=shm)
     return Path(d) / "accum"
 
 

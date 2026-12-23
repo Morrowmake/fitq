@@ -47,23 +47,31 @@ def _mem_available() -> int:
     return int(avail) if avail is not None else (1 << 62)
 
 
-def punch(path, off: int = 0, n: int | None = None) -> bool:
-    """Releases every block of the file, or of bytes [off, off + n) (its size kept, reads give zeros). False where the
-    system or file system has no hole punching (the caller's full rewrite is correct either way)."""
+def punch_fd(fd: int, off: int = 0, n: int | None = None) -> bool:
+    """Release blocks of open writable descriptor ``fd`` over ``[off, off + n)`` via Linux ``PUNCH_HOLE | KEEP_SIZE``."""
     try:
         fn = ctypes.CDLL(None, use_errno=True).fallocate
     except (OSError, AttributeError):
         return False
     fn.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int64, ctypes.c_int64]
-    fd = os.open(path, os.O_RDWR)
+    n = os.fstat(fd).st_size - off if n is None else n
+    if n > 0 and fn(fd, _PUNCH, off, n) != 0:
+        e = ctypes.get_errno()
+        if e in (errno.EOPNOTSUPP, errno.ENOSYS, errno.EINVAL, errno.EBADF, errno.EACCES, errno.EROFS):
+            return False
+        raise OSError(e, f"fallocate(PUNCH_HOLE) fd={fd}: {os.strerror(e)}")
+    return True
+
+
+def punch(path, off: int = 0, n: int | None = None) -> bool:
+    """Releases every block of the file, or of bytes [off, off + n) (its size kept, reads give zeros). False where the
+    system or file system has no hole punching (the caller's full rewrite is correct either way)."""
     try:
-        n = os.fstat(fd).st_size - off if n is None else n
-        if n > 0 and fn(fd, _PUNCH, off, n) != 0:
-            e = ctypes.get_errno()
-            if e in (errno.EOPNOTSUPP, errno.ENOSYS):
-                return False
-            raise OSError(e, f"fallocate(PUNCH_HOLE) {path}: {os.strerror(e)}")
-        return True
+        fd = os.open(path, os.O_RDWR)
+    except OSError:
+        return False
+    try:
+        return punch_fd(fd, off, n)
     finally:
         os.close(fd)
 
@@ -258,7 +266,7 @@ class RowReader:
     read are dropped from the page cache. rows (r0, r1): only those rows, batches from r0 (a capture slice,
     fitq.convert.runtime.capshard); None = all. Capture-only compact transfers omit h."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None, compact_io=False):
+    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None, compact_io=False, reclaim_consumed: bool = False):
         self.carry = carry
         self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
@@ -269,7 +277,23 @@ class RowReader:
         self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
         self.batches = [(i, min(r1, i + bs)) for i in range(r0, r1, bs)]
         self.cuda = _cuda(dev)
-        self.fd = os.open(path, os.O_RDONLY)
+        self.reclaim_consumed = bool(reclaim_consumed and len(self.batches) >= 2)
+        self.reclaimed_bytes = 0
+        if self.reclaim_consumed:
+            try:
+                self.fd = os.open(path, os.O_RDWR)
+            except OSError:
+                self.reclaim_consumed = False
+                self.fd = os.open(path, os.O_RDONLY)
+        else:
+            self.fd = os.open(path, os.O_RDONLY)
+        if self.reclaim_consumed:
+            st_blk = int(getattr(os.fstat(self.fd), "st_blksize", 4096) or 4096)
+            self._reclaim_blk = max(4096, st_blk)
+            self._reclaim_cursor = ((r0 * self.rowb + self._reclaim_blk - 1) // self._reclaim_blk) * self._reclaim_blk
+        else:
+            self._reclaim_blk = 4096
+            self._reclaim_cursor = 0
         _advise(self.fd, 0, 0, "SEQUENTIAL")
         self.free, self.ready, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         for _ in range(min(DEPTH, len(self.batches))):
@@ -363,6 +387,15 @@ class RowReader:
             yield i0, i1, x, h
             if ev is not None:
                 ev.synchronize()      # its copy is done before the buffer is refilled
+            if self.reclaim_consumed and self.fd >= 0:
+                hi = ((i1 * self.rowb) // self._reclaim_blk) * self._reclaim_blk
+                if hi > self._reclaim_cursor:
+                    span = hi - self._reclaim_cursor
+                    if punch_fd(self.fd, self._reclaim_cursor, span):
+                        self.reclaimed_bytes += span
+                        self._reclaim_cursor = hi
+                    else:
+                        self.reclaim_consumed = False
             if self.drop and self.fd >= 0:
                 _advise(self.fd, i0 * self.rowb, (i1 - i0) * self.rowb, "DONTNEED")
             del x, h
@@ -405,7 +438,7 @@ class RowWriter:
     rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
     rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False):
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None):
         self.carry = carry
         self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
@@ -416,7 +449,8 @@ class RowWriter:
         self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
         self.cuda = _cuda(dev)
         self.span = (0, 0) if rows is None else (r0 * self.rowb, (r1 - r0) * self.rowb)   # (0, 0): the whole file
-        self.digest = StreamDigest() if rows is not None and carry is None else None
+        want_digest = (rows is not None) if compute_digest is None else bool(compute_digest)
+        self.digest = StreamDigest() if (want_digest and carry is None) else None
         self.end_row = r0
         self.punched = punch(path) if rows is None else punch(path, *self.span)
         self.drop = N * self.rowb > CACHE_SHARE * _mem_available()   # the whole file's bytes are written either way
@@ -535,18 +569,20 @@ class RowWriter:
         self.close()
 
 
-def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None, compact_io=False) -> RowReader:
+def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None, compact_io=False, reclaim_consumed: bool = False) -> RowReader:
     """RowReader over parity par of a convert.Stream (rows: RowReader's; drop: evict pages from page cache)"""
     t = st.h[par]
     return RowReader(st.path(par), t.shape, t.dtype, bs, dev, drop=drop, rows=rows,
-                     carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io)
+                     carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io,
+                     reclaim_consumed=reclaim_consumed)
 
 
-def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False) -> RowWriter:
+def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False, compute_digest: bool | None = None) -> RowWriter:
     """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
     t = st.h[par]
     return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows,
-                     carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io)
+                     carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io,
+                     compute_digest=compute_digest)
 
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):
