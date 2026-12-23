@@ -377,3 +377,71 @@ def test_houtsource_compat_prepare_hout_shared_down_and_planted_fault_red(tmp_pa
     with pytest.raises(InputError, match="probes >= 1"):
         HoutSource(hout_dir, legacy=False, expect=exp, experts_optional=True)
     mp.write_text(orig_man, encoding="utf-8")
+
+
+def test_fused_hout_skips_nograd_ple_linears_and_refuses_unrun_or_missing_grad(tmp_path: Path):
+    """Non-differentiable token-lookup linears (like PLE key/value_proj) skip cleanly; missing grad on live linear refuses."""
+    from fitq.budget.fisher_hout import FisherHoutAccumulator
+
+    class _DummyArch:
+        n_layers = 1
+        no_grad_linears = ()
+        st = None
+        def identity(self):
+            return {"model_type": "dummy", "layers": 1}
+
+    class _LayerWithPle(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.main_proj = nn.Linear(8, 8, bias=False)
+            self.ple_proj = nn.Linear(8, 8, bias=False)
+            for p in self.parameters():
+                p.requires_grad_(False)
+
+        def forward(self, x: torch.Tensor, tok_emb: torch.Tensor) -> torch.Tensor:
+            return self.main_proj(x) + self.ple_proj(tok_emb)
+
+    ids = torch.zeros((2, 4), dtype=torch.int64)
+    cal = tmp_path / "cal_ple"
+    cal.mkdir()
+    hout_d = tmp_path / "hout_ple"
+    acc = FisherHoutAccumulator(
+        hout_d, arch=_DummyArch(), ids_all=ids, text_dir=cal,
+        n_probes=2, seed=0, sh_idx=0, sh_num=1, my_pos=[0, 1], sums="ieee",
+    )
+    mod = _LayerWithPle()
+    acc.begin_chunk(0, 2, 2, [(0, 0)])
+    acc.begin_layer(0, mod)
+    cur_p = [0]
+    handles = acc.attach_microbatch_hooks(cur_p, None, has_pad=False)
+    try:
+        x = torch.randn(2, 4, 8, requires_grad=True)
+        tok_emb = torch.randn(2, 4, 8)  # requires_grad=False (like PLE lookup table)
+        y = mod(x, tok_emb)
+        torch.autograd.grad(y, (x,), grad_outputs=torch.randn_like(y))
+    finally:
+        for h in handles:
+            h.remove()
+    acc.end_layer(0)
+    acc.commit_chunk_after_ckpt()
+    acc.finalize()
+    loaded = HoutSource(hout_d, legacy=False).layer(0)["dense"]
+    assert set(loaded.keys()) == {"main_proj"}
+
+    # Control: differentiable linear whose backward never ran MUST still raise FisherSensitivityError!
+    acc2 = FisherHoutAccumulator(
+        tmp_path / "hout_fail", arch=_DummyArch(), ids_all=ids, text_dir=cal,
+        n_probes=1, seed=0, sh_idx=0, sh_num=1, my_pos=[0, 1], sums="ieee",
+    )
+    acc2.begin_chunk(0, 2, 2, [(0, 0)])
+    acc2.begin_layer(0, mod)
+    handles2 = acc2.attach_microbatch_hooks([0], None, has_pad=False)
+    try:
+        x2 = torch.randn(2, 4, 8, requires_grad=True)
+        _ = mod(x2, torch.randn(2, 4, 8))  # forward only, NO backward!
+    finally:
+        for h in handles2:
+            h.remove()
+    with pytest.raises(FisherSensitivityError, match="no gradient reached"):
+        acc2.end_layer(0)
+    acc2.cleanup_layer_on_error()
