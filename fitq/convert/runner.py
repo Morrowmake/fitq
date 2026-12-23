@@ -488,6 +488,8 @@ class LayerPrefetcher:
         self, arch, *, dev: torch.device | None = None, raw_cache_cap_bytes: int = 0,
         priority_layers: set[int] | None = None, vram_reserve_gib: float = 18.0,
         read_threads: int = 0, thread_prefix: str = "fitq-prefetch",
+        async_blockfp: bool | None = None,
+        bfp_prefetch_kwargs: dict[str, Any] | None = None,
     ):
         self.arch, self.enabled = arch, hasattr(arch, "read_layer")
         self._dev = dev
@@ -504,6 +506,25 @@ class LayerPrefetcher:
             arch.read_pool = self._own_read_pool
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_prefix) if self.enabled else None
         self._fut: dict[int, Any] = {}
+        self._bfp_prefetch: Any | None = None
+        if self.enabled and self._raw_cap == 0 and async_blockfp is not False:
+            from fitq.convert.blockfp_prefetch import AsyncBlockFPPrefetcher, arch_has_blockfp, resolve_arch_device
+
+            bfp_kw = dict(bfp_prefetch_kwargs or {})
+            bfp_dev = resolve_arch_device(arch, dev)
+            allow_mock = bool(bfp_kw.get("allow_mock_device", False))
+            want_bfp = (
+                True
+                if async_blockfp is True
+                else (arch_has_blockfp(arch) and (allow_mock or (bfp_dev is not None and bfp_dev.type == "cuda")))
+            )
+            if want_bfp:
+                self._bfp_prefetch = AsyncBlockFPPrefetcher(
+                    arch,
+                    dev=bfp_dev,
+                    thread_prefix=f"{thread_prefix}-bfp",
+                    **bfp_kw,
+                )
 
     @staticmethod
     def _raw_nbytes(raw: dict) -> int:
@@ -546,8 +567,20 @@ class LayerPrefetcher:
             for k, v in raw.items()
         }
 
+    @property
+    def blockfp_prefetch(self):
+        return self._bfp_prefetch
+
     def prefetch(self, nxt: int | None) -> None:
-        if not self.enabled or nxt is None or nxt in self._fut or self._is_cached(nxt):
+        if not self.enabled or nxt is None or self._is_cached(nxt):
+            return
+        if self._bfp_prefetch is not None:
+            for k in list(self._fut):
+                if k != nxt:
+                    self._fut.pop(k).cancel()
+            if nxt not in self._fut and self._bfp_prefetch.submit(nxt):
+                return
+        if nxt in self._fut:
             return
         assert self._io is not None
         self._fut[nxt] = self._io.submit(self.arch.read_layer, nxt, getattr(self.arch, "read_pool", None))
@@ -555,6 +588,24 @@ class LayerPrefetcher:
     def build(self, l: int, nxt: int | None = None):
         if not self.enabled:
             return self.arch.build_layer(l)
+        if self._bfp_prefetch is not None:
+            mod, fallback_raw = self._bfp_prefetch.take(l)
+            if mod is not None:
+                for k in list(self._fut):
+                    if k != nxt:
+                        self._fut.pop(k).cancel()
+                if nxt is not None:
+                    self.prefetch(nxt)
+                return mod
+            if fallback_raw is not None:
+                for k in list(self._fut):
+                    if k != nxt:
+                        self._fut.pop(k).cancel()
+                mod = self.arch.build_layer(l, fallback_raw)
+                self._bfp_prefetch.observe_built_module(mod)
+                if nxt is not None:
+                    self.prefetch(nxt)
+                return mod
         cached = self._vram_cache.get(l)
         if cached is None:
             cached = self._raw_cache.get(l)
@@ -574,28 +625,48 @@ class LayerPrefetcher:
         for k in list(self._fut):
             if k != nxt:
                 self._fut.pop(k).cancel()
+        if self._bfp_prefetch is not None:
+            mod = self.arch.build_layer(l, raw)
+            self._bfp_prefetch.observe_built_module(mod)
+            if nxt is not None:
+                self.prefetch(nxt)
+            return mod
         if nxt is not None:
             self.prefetch(nxt)
         return self.arch.build_layer(l, raw)
 
     def clear_cache(self) -> None:
+        if self._bfp_prefetch is not None:
+            self._bfp_prefetch.discard_pending()
         self._vram_cache.clear()
         self._raw_cache.clear()
         self._raw_bytes = 0
 
     def close(self) -> None:
-        for f in self._fut.values():
-            f.cancel()
-        self._fut.clear()
-        self.clear_cache()
-        if self._io is not None:
-            self._io.shutdown(wait=True)
-            self._io = None
-        if self._own_read_pool is not None:
-            self._own_read_pool.shutdown(wait=True)
-            if getattr(self.arch, "read_pool", None) is self._own_read_pool:
-                self.arch.read_pool = None
-            self._own_read_pool = None
+        try:
+            if self._bfp_prefetch is not None:
+                self._bfp_prefetch.close()
+        finally:
+            for f in self._fut.values():
+                f.cancel()
+            self._fut.clear()
+            self._vram_cache.clear()
+            self._raw_cache.clear()
+            self._raw_bytes = 0
+            if self._io is not None:
+                self._io.shutdown(wait=True)
+                self._io = None
+            if self._own_read_pool is not None:
+                self._own_read_pool.shutdown(wait=True)
+                if getattr(self.arch, "read_pool", None) is self._own_read_pool:
+                    self.arch.read_pool = None
+                self._own_read_pool = None
+
+    def __enter__(self) -> "LayerPrefetcher":
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.close()
 
 
 @dataclass(frozen=True)

@@ -91,6 +91,10 @@ def main():
         valid_mask = None
     domain_scales = None
     log = lambda m: print(m, flush=True)
+    from fitq.convert.blockfp_prefetch import arch_has_blockfp, describe_blockfp_prefetch_status
+    if arch_has_blockfp(arch):
+        bfp_ok, bfp_reason = describe_blockfp_prefetch_status(arch, dev=getattr(arch, "dev", a.device))
+        log(f"hout: block-FP async GPU prefetch {'active' if bfp_ok else f'fallback ({bfp_reason})'}")
     from fitq.convert.runtime.ux import reap_stale_fitq_shm, shm_signal_guard
 
     reap_stale_fitq_shm()

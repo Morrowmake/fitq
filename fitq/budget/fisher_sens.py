@@ -1021,7 +1021,7 @@ def run_fisher_sensitivity(
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
-    from fitq.budget.sens_fast import release_layer_mod
+    from fitq.budget.sens_fast import allow_fisher_next_prefetch, release_layer_mod
     from fitq.convert.families import load_arch
     from fitq.convert.hout import _set_experts
     from fitq.convert.runner import (
@@ -1213,6 +1213,7 @@ def run_fisher_sensitivity(
                 arch, dev=dev, raw_cache_cap_bytes=0,
                 vram_reserve_gib=proportional_vram_reserve_gib(dev, max_gib=12.0, frac=0.25),
             )
+            allow_next_pf = allow_fisher_next_prefetch(arch, huge_layer_vram=huge_layer_vram, dev=dev, max_host_ram_bytes=eff_max_host_ram)
 
             # Build lm_head stand-in delta once (optional); offload large FP32 heads (>= 512 MiB) to CPU between
             # chunks so 2-5 GiB of idle head weights do not occupy VRAM across all forward/backward trunk layers.
@@ -1369,7 +1370,7 @@ def run_fisher_sensitivity(
                     del h_emb
 
                     for app_idx, (l_i, _pass_i) in enumerate(sched):
-                        nxt_l = None if huge_layer_vram else (sched[app_idx + 1][0] if app_idx + 1 < A else None)
+                        nxt_l = (sched[app_idx + 1][0] if app_idx + 1 < A else None) if allow_next_pf else None
                         if not compact_history:
                             if act_spill is not None:
                                 act_spill.put(app_idx, h_cur)
@@ -1455,7 +1456,7 @@ def run_fisher_sensitivity(
                 for app_idx in range(A - 1, -1, -1):
                     l_i, _pass_i = sched[app_idx]
                     remaining_bwd_visits[l_i] -= 1
-                    prev_l = None if huge_layer_vram else (sched[app_idx - 1][0] if app_idx - 1 >= 0 else None)
+                    prev_l = (sched[app_idx - 1][0] if app_idx - 1 >= 0 else None) if allow_next_pf else None
                     l_units = units_by_layer.get(l_i, [])
                     ls = str(l_i)
 

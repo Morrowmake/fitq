@@ -342,3 +342,59 @@ def choose_fisher_ple_hoist(
     if est_bytes_per_row is not None and (est_bytes_per_row * int(n_rem_rows)) <= int(budget_b):
         return "shard", budget_b
     return "chunk", budget_b
+
+
+def allow_fisher_next_prefetch(
+    arch,
+    *,
+    huge_layer_vram: bool,
+    dev: torch.device,
+    max_host_ram_bytes: int | None = None,
+    free_vram_bytes_override: int | None = None,
+    total_vram_bytes_override: int | None = None,
+    avail_host_ram_bytes_override: int | None = None,
+    unified_override: bool | None = None,
+    allow_mock_device: bool = False,
+) -> bool:
+    """Return True when ``fisher_sens`` may safely prefetch the next layer ahead during forward/backward.
+
+    Non-huge layers always preserve existing next-layer prefetch. Huge-layer models (``> 16 GiB/layer`` BF16)
+    enable next-layer block-FP async decode prefetch only when experts are offloaded/shared and hardware
+    VRAM/RAM/unified-memory guards in ``fitq.convert.blockfp_prefetch`` pass.
+    """
+    if not huge_layer_vram:
+        return True
+    from fitq.convert.blockfp_prefetch import (
+        arch_has_blockfp,
+        blockfp_prefetch_env_enabled,
+        can_async_gpu_prefetch,
+        estimate_layer_device_bytes,
+    )
+
+    if not blockfp_prefetch_env_enabled() or not arch_has_blockfp(arch):
+        return False
+    has_offload_or_shared = (
+        getattr(arch, "offload_experts", "auto") == "always"
+        or getattr(arch, "shared_expert_store", None) is not None
+    )
+    if not has_offload_or_shared:
+        return False
+    gpu_b, cpu_b = estimate_layer_device_bytes(arch, 0)
+    avail_ram = avail_host_ram_bytes_override
+    if avail_ram is None and max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail_ram = available_host_ram_bytes(
+            fallback=None, use_sysconf_fallback=True, max_host_ram_bytes=int(max_host_ram_bytes),
+        )
+    ok, _reason = can_async_gpu_prefetch(
+        dev,
+        layer_gpu_bytes=gpu_b,
+        layer_cpu_bytes=cpu_b,
+        free_vram_bytes_override=free_vram_bytes_override,
+        total_vram_bytes_override=total_vram_bytes_override,
+        avail_host_ram_bytes_override=avail_ram,
+        unified_override=unified_override,
+        allow_mock_device=allow_mock_device,
+    )
+    return bool(ok)
