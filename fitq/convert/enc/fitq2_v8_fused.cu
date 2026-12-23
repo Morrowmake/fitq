@@ -85,35 +85,6 @@ __device__ __forceinline__ uint32_t v8_smem_atomic_cas_u32(uint32_t* p, uint32_t
 __device__ __forceinline__ void v8_smem_red_min_u32(uint32_t* p, uint32_t v) { fitq2_smem_red_min_u32(p, v); }
 __device__ __forceinline__ void v8_smem_red_max_u32(uint32_t* p, uint32_t v) { fitq2_smem_red_max_u32(p, v); }
 __device__ __forceinline__ int v8_dp4a_s8(uint32_t a, uint32_t b, int c) { return fitq2_dp4a_s8(a, b, c); }
-
-__device__ __forceinline__ int v8_dp4a_u8(uint32_t a, uint32_t b, int c) {
-#ifdef __HIP_PLATFORM_AMD__
-    return c
-         + (int)((a & 0xFFu) * (b & 0xFFu))
-         + (int)(((a >> 8) & 0xFFu) * ((b >> 8) & 0xFFu))
-         + (int)(((a >> 16) & 0xFFu) * ((b >> 16) & 0xFFu))
-         + (int)((a >> 24) * (b >> 24));
-#else
-    int r;
-    asm("dp4a.u32.u32 %0, %1, %2, %3;" : "=r"(r) : "r"(a), "r"(b), "r"(c));
-    return r;
-#endif
-}
-
-__device__ __forceinline__ uint32_t v8_vabsdiffu4(uint32_t a, uint32_t b) {
-#ifdef __HIP_PLATFORM_AMD__
-    const uint32_t a0 = a & 0xFFu, b0 = b & 0xFFu;
-    const uint32_t a1 = (a >> 8) & 0xFFu, b1 = (b >> 8) & 0xFFu;
-    const uint32_t a2 = (a >> 16) & 0xFFu, b2 = (b >> 16) & 0xFFu;
-    const uint32_t a3 = a >> 24, b3 = b >> 24;
-    return ((a0 > b0) ? (a0 - b0) : (b0 - a0))
-         | (((a1 > b1) ? (a1 - b1) : (b1 - a1)) << 8)
-         | (((a2 > b2) ? (a2 - b2) : (b2 - a2)) << 16)
-         | (((a3 > b3) ? (a3 - b3) : (b3 - a3)) << 24);
-#else
-    return __vabsdiffu4(a, b);
-#endif
-}
 __device__ __forceinline__ int v8_hist_shift_512(uint32_t span) { return fitq2_hist_shift_512(span); }
 template <typename T> __device__ __forceinline__ void v8_warp_bitonic_step(T& val, int lane, int j2, bool ascending) { fitq2_warp_bitonic_step(val, lane, j2, ascending); }
 template <typename T> __device__ __forceinline__ void v8_warp_bitonic_sort32(T& val, int lane, bool final_asc = true) { fitq2_warp_bitonic_sort32(val, lane, final_asc); }
@@ -252,30 +223,30 @@ __device__ __forceinline__ int v8_dp4a_u4(
     return sq * 4 + dt;
 }
 
-// MODE_Q2 V=8 (T1-1: unsigned S=8 VABSDIFFU4 + DP4A.U32.U32):
-// c in [0..30] => (c << 3) in [0..240] (fits uint8!), q_u8 in [0..255]:
-// Cuts 4x dp4a.s32 -> 2x vabsdiffu4 + 2x dp4a.u32 AND tightens S=2 -> S=8 (16x tighter!).
+// MODE_Q2 V=8 (S=2, q in [-127..128], neg_q = -q in [-128..127]):
+// Exact 4-IDP dot-product screen: (2*c - q)^2 = 4*(sum(c^2) + sum(c * (-q))) + sum(q^2).
+// Eliminates 4*c+bmq IMADs, ^0x80808080 XORs, and -7 negative-X clamping (13 ops/trans, 7 ALU : 6 FMA!).
 __device__ __forceinline__ int v8_dp4a_q2(
-    uint32_t r0, uint32_t r1, uint32_t q_u8_0, uint32_t q_u8_1, int neg_thr) {
+    uint32_t r0, uint32_t r1, uint32_t neg_q0, uint32_t neg_q1, int neg_thr_4) {
     const uint32_t h0 = (r0 >> 4) & 0x0F0F0F0Fu;
     const uint32_t c0 = r0 - 15u * h0;
     const uint32_t h1 = (r1 >> 4) & 0x0F0F0F0Fu;
     const uint32_t c1 = r1 - 15u * h1;
-    const uint32_t d0 = v8_vabsdiffu4(c0 << 3, q_u8_0);
-    const uint32_t d1 = v8_vabsdiffu4(c1 << 3, q_u8_1);
-    const int acc = v8_dp4a_u8(d0, d0, neg_thr);
-    return v8_dp4a_u8(d1, d1, acc);
+    int acc = v8_dp4a_s8(c0, c0, neg_thr_4);
+    acc = v8_dp4a_s8(c1, c1, acc);
+    acc = v8_dp4a_s8(c0, neg_q0, acc);
+    return v8_dp4a_s8(c1, neg_q1, acc);
 }
 
 template <int MODE>
 __device__ __forceinline__ int v8_dp4a_neg_thr(
     float T, float M, bool use_dp4a, float dp_A_mul, float dp_slack_sum, int sum_q2 = 0) {
+    if (!(M < T)) return 100000;
+    if (!use_dp4a) return -100000;
+    if (dp_slack_sum < -1e20f) return 100000;
+    const float lim = __fadd_ru(__fmul_ru(__fsub_ru(T, M), dp_A_mul), dp_slack_sum);
+    if (!(lim >= 0.0f)) return 100000;
     if constexpr (MODE == MODE_U4_V8) {
-        if (!(M < T)) return 100000;
-        if (!use_dp4a) return -100000;
-        if (dp_slack_sum < -1e20f) return 100000;
-        const float lim = __fadd_ru(__fmul_ru(__fsub_ru(T, M), dp_A_mul), dp_slack_sum);
-        if (!(lim >= 0.0f)) return 100000;
         if (lim >= 800000.0f) return -100000;
         const int thr = __float2int_ru(lim) + 1;
         const int diff = thr - sum_q2;
@@ -284,16 +255,13 @@ __device__ __forceinline__ int v8_dp4a_neg_thr(
         if (t16 > 50000) return -100000;
         return -t16;
     } else {
-        // Unsigned S=8 V8 Q2: max sum_{v=0}^7 d_v^2 = 8 * 255^2 = 520,200.
-        if (!(M < T)) return 600000;
-        if (!use_dp4a) return -600000;
-        if (dp_slack_sum < -1e20f) return 600000;
-        const float lim = __fadd_ru(__fmul_ru(__fsub_ru(T, M), dp_A_mul), dp_slack_sum);
-        if (!(lim >= 0.0f)) return 600000;
-        if (lim >= 520201.0f) return -600000;
-        int t = __float2int_ru(lim) + 1;
-        if (t > 600000) t = 600000;
-        return -t;
+        if (lim >= 200000.0f) return -100000;
+        const int thr = __float2int_ru(lim) + 1;
+        const int diff = thr - sum_q2;
+        const int t4 = (diff + 3) >> 2;   // exact ceil(diff / 4) for all signed diff!
+        if (t4 < -50000) return 100000;
+        if (t4 > 50000) return -100000;
+        return -t4;
     }
 }
 
@@ -319,63 +287,21 @@ struct V8Traits<MODE_Q2> {
     static constexpr int CMAX = 30;
     static constexpr int NC = 31;
     static constexpr int CSTRIDE = 32;
-    static constexpr int S_SCALE = 8;
+    static constexpr int S_SCALE = 2;
     static constexpr float H_NORM = 1.0f / 256.0f;
     using RoScT = uint2;
 };
 
-struct V8LdlqIO {
-    const float* X_raw;
-    const float* s_row;
-    float* out_dec;
-    float* diff_out;
-    int* status_acc;
-    int64_t x_row_stride;
-    int64_t x_batch_stride;
-    int64_t s_row_stride;
-    int64_t s_batch_stride;
-    int64_t dec_row_stride;
-    int64_t dec_batch_stride;
-    int64_t diff_row_stride;
-    int64_t diff_batch_stride;
-    int64_t st_tile_stride;
-    int64_t st_batch_stride;
-    int tiles_per_exp;  // 0 for 2D [M, 16]; m/16 for 3D [B_exp, m, 16]
-    int enabled;
-    int do_epilogue;
-};
-
-__device__ __forceinline__ void v8_ldlq_tile_bases(
-    const V8LdlqIO& l, int b, int nsteps,
-    int64_t& x_base, int64_t& s_base, int64_t& dec_base, int64_t& diff_base, int64_t& st_base) {
-    if (l.tiles_per_exp <= 0) {
-        const int64_t r0 = (int64_t)b << 4;
-        x_base = r0 * l.x_row_stride;
-        s_base = r0 * l.s_row_stride;
-        dec_base = r0 * l.dec_row_stride;
-        diff_base = r0 * l.diff_row_stride;
-        st_base = (int64_t)b * (l.st_tile_stride > 0 ? l.st_tile_stride : (int64_t)nsteps);
-    } else {
-        const int64_t exp = (int64_t)b / (int64_t)l.tiles_per_exp;
-        const int64_t tr = (int64_t)b - exp * (int64_t)l.tiles_per_exp;
-        const int64_t r0 = tr << 4;
-        x_base = exp * l.x_batch_stride + r0 * l.x_row_stride;
-        s_base = exp * l.s_batch_stride + r0 * l.s_row_stride;
-        dec_base = exp * l.dec_batch_stride + r0 * l.dec_row_stride;
-        diff_base = exp * l.diff_batch_stride + r0 * l.diff_row_stride;
-        st_base = exp * l.st_batch_stride + tr * l.st_tile_stride;
-    }
-}
-
 struct V8FastIO {
-    const float* X;          // [B, nsteps, 8] (unused when ldlq.enabled != 0)
-    int64_t* states_out;     // [B, nsteps] / strided out_states (used directly when n_starts == 1)
-    int* status_out;         // [B] or nullptr when ldlq.do_epilogue && ldlq.status_acc != nullptr
+    const float* X;          // [B, nsteps, 8]
+    int64_t* states_out;     // [B, nsteps] (used directly when n_starts == 1)
+    int* status_out;         // [B]         (used directly when n_starts == 1)
     uint32_t* st_all;        // [B * n_starts * nsteps] (when n_starts > 1)
     float* mse_all;          // [B * n_starts]          (when n_starts > 1)
     int* stat_all;           // [B * n_starts]          (when n_starts > 1)
     uint32_t* pool;          // per-CTA workspace pool
-    int* meta;               // [8]: [0]=tile_ctr, [1]=retry_cnt, [2]=fb_ctr, [3]=fast_done, [4]=fb_done
+    int* tile_ctr;           // [1] dynamic work counter
+    int* retry_cnt;          // [1] count of fallback work items
     int* retry_idx;          // [B * n_starts] work indices needing exact fallback
     int rolls[4];
     int B;
@@ -387,7 +313,6 @@ struct V8FastIO {
     float unit;
     float tmul;
     int persistent;
-    V8LdlqIO ldlq;
 };
 
 template <int MODE>
@@ -396,7 +321,6 @@ struct alignas(16) FixedV8 {
 
     // Per-CTA pointers
     const float* x_tile;
-    float* x_tile_buf;
     uint32_t* bt_tile;
     uint2* buf_raw_ptr;
     uint2* buf_uniq_ptr;
@@ -412,17 +336,6 @@ struct alignas(16) FixedV8 {
     float emin_other6_rd;
     float emin_other4_rd;
     float emin_all;
-
-    // Cached kernel-invariant scalars & IO (T2-1: avoids passing V8FastIO& to __noinline__ helpers -> STACK:0!)
-    int cfg_K, cfg_nsteps, cfg_sc, cfg_n_starts;
-    float cfg_centre, cfg_unit, cfg_tmul;
-    int64_t* states_out_ptr;
-    int* status_out_ptr;
-    uint32_t* st_all_ptr;
-    int* stat_all_ptr;
-    float* mse_all_ptr;
-    V8LdlqIO ldlq;
-    int roll0;
 
     // Step geometry & hash constants
     uint32_t cur_K0p, cur_K0p8, cur_K1p, cur_K1p8;
@@ -474,7 +387,7 @@ struct LayV8 {
     using RoScT = typename V8Traits<MODE>::RoScT;
 
     static constexpr int64_t pool_words_per_blk(int K, int nsteps) {
-        return (int64_t)nsteps * (int64_t)K + (int64_t)(2 * BUF_RAW + 2 * BUF_UNIQ + 1536 + 256);
+        return (int64_t)nsteps * (int64_t)K + (int64_t)(2 * BUF_RAW + 2 * BUF_UNIQ + 1536);
     }
 
     static constexpr int up(int o) { return (o + 15) & ~15; }
@@ -609,11 +522,12 @@ __device__ __forceinline__ void v8_compute_dp_slack_warp(FixedV8<MODE>* const F,
             }
         }
     } else {
-        #pragma unroll 1
+        #pragma unroll
         for (int v = 0; v < 8; ++v) {
             const float e_lim_v = __fsub_ru(dTM_hi, F->emin_other7_rd[v]);
             const uint32_t pack = (v < 4) ? bmq0 : bmq1;
-            const int qv = (int)((pack >> (8 * (v & 3))) & 0xFFu); // unsigned S=8 q_v in [0..255]
+            const int8_t nqv = (int8_t)((pack >> (8 * (v & 3))) & 0xFFu);
+            const int qv = -(int)nqv; // exact signed q_v in [-127..128]
             float smax = -1e30f;
             if (lane <= CMAX) {
                 const float ev = F->tab_err[v][lane];
@@ -781,7 +695,7 @@ __device__ __forceinline__ void v8_tree_conv32_8w(
         const float ha = (float)pred_H[(pair * 2) * 32 + lane] * hn_a;
         const float hb = (float)pred_H[(pair * 2 + 1) * 32 + lane] * HN;
         float acc = 0.0f;
-        #pragma unroll 4
+        #pragma unroll
         for (int k = 0; k < 16; ++k) {
             const int i = k * 2 + sub;
             const float a = __shfl_sync(V8_FULL, ha, i);
@@ -799,7 +713,7 @@ __device__ __forceinline__ void v8_tree_conv32_8w(
         const float ha = vcbuf[(pair2 * 2) * 32 + lane] + vcbuf[(4 + pair2 * 2) * 32 + lane];
         const float hb = vcbuf[(pair2 * 2 + 1) * 32 + lane] + vcbuf[(4 + pair2 * 2 + 1) * 32 + lane];
         float acc = 0.0f;
-        #pragma unroll 4
+        #pragma unroll
         for (int k = 0; k < 8; ++k) {
             const int i = k * 4 + sub4;
             const float a = __shfl_sync(V8_FULL, ha, i);
@@ -983,22 +897,16 @@ __device__ __noinline__ void predict_T32_v8() {
 // ============================================================================
 
 template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void prepare_v8() {
+__device__ __noinline__ void prepare_v8(const V8FastIO& io) {
     using L = LayV8<MODE, KSC, KM, NT>;
     constexpr int CMAX = L::CMAX;
     constexpr int NC = L::NC;
     constexpr int S = L::S_SCALE;
     FixedV8<MODE>* const F = L::F();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    const int nsteps = F->cfg_nsteps;
-    const int K = F->cfg_K;
-    const int sc = F->cfg_sc;
-    const float centre = F->cfg_centre;
-    const float unit = F->cfg_unit;
-    const float tmul = F->cfg_tmul;
     const int t = F->step_t;
     int tx = t + F->pass_roll;
-    if (tx >= nsteps) tx -= nsteps;
+    if (tx >= io.nsteps) tx -= io.nsteps;
     const int ph = tx & 3;
     const uint32_t K0p = D_K0[ph];
     const uint32_t K1p = D_K1[ph];
@@ -1007,7 +915,7 @@ __device__ __noinline__ void prepare_v8() {
     int c_bits = 0;
     uint32_t forced_low = 0u;
     if (F->pass_is2) {
-        const int rem = (nsteps - 1) - t;
+        const int rem = (io.nsteps - 1) - t;
         const int rem_bits = rem * KSC;
         if (rem_bits < L::LG) {
             c_bits = L::LG - rem_bits;
@@ -1023,12 +931,12 @@ __device__ __noinline__ void prepare_v8() {
     const uint32_t forced_lo_mask = forced_low & ((1u << c_lo) - 1u);
     const uint32_t forced_hi_base = forced_low >> 8;
 
-    const bool all_fit = ((int64_t)Kcur * (int64_t)ns <= (int64_t)K);
+    const bool all_fit = ((int64_t)Kcur * (int64_t)ns <= (int64_t)io.K);
     const bool small_exact = (F->pass_is2 && c_bits > 0 && (int64_t)Kcur * (int64_t)ns <= (int64_t)L::BUF_RAW);
     const bool need_pred = (!all_fit) && (!small_exact) && (Kcur > 1) && (ns > 1) &&
                            ((int64_t)Kcur * (int64_t)ns > (int64_t)V8_MAX_CAND);
-    const bool is_p1_last = (!F->pass_is2 && t == nsteps - 1);
-    const float want_k = is_p1_last ? 16.0f : ((float)K * tmul);
+    const bool is_p1_last = (!F->pass_is2 && t == io.nsteps - 1);
+    const float want_k = is_p1_last ? 16.0f : ((float)io.K * io.tmul);
     const float ptarget = want_k * F->rho / F->cal;
 
     const float* const xt = F->x_tile + 8 * tx;
@@ -1060,8 +968,8 @@ __device__ __noinline__ void prepare_v8() {
             const int v = tid >> 4;
             const int c = tid & 15;
             const float xv = __ldg(&xt[v]);
-            const float qv = (float)(sc * c);
-            const float d = xv - (qv - centre) * unit;
+            const float qv = (float)(io.sc * c);
+            const float d = xv - (qv - io.centre) * io.unit;
             F->tab_err[v][c] = d * d;
         } else if (do_fused_pred) {
             int* const pred_H = L::pred_H();
@@ -1075,51 +983,36 @@ __device__ __noinline__ void prepare_v8() {
             const int v = idx / NC;
             const int c = idx - v * NC;
             const float xv = __ldg(&xt[v]);
-            const float qv = (float)(sc * c);
-            const float d = xv - (qv - centre) * unit;
+            const float qv = (float)(io.sc * c);
+            const float d = xv - (qv - io.centre) * io.unit;
             F->tab_err[v][c] = d * d;
         }
     }
     // Static DP4A parameters
     if (tid == NT - 1) {
-        const float eff_u = unit * (float)sc;
+        const float eff_u = io.unit * (float)io.sc;
         if (eff_u > 1e-6f) {
             const float inv_eu = 1.0f / eff_u;
-            const float mid_c = centre / (float)sc;
+            const float mid_c = io.centre / (float)io.sc;
             uint32_t bmq0 = 0u, bmq1 = 0u;
             int sum_q2 = 0;
-            if constexpr (MODE == MODE_U4_V8) {
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const float cd = fmaf(__ldg(&xt[v]), inv_eu, mid_c);
-                    const int qv = (int)rintf(fminf(fmaxf((float)S * cd, -127.0f), 128.0f));
-                    sum_q2 += qv * qv;
-                    bmq0 |= ((uint32_t)(uint8_t)(int8_t)(-qv) << (8 * v));
-                }
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const float cd = fmaf(__ldg(&xt[4 + v]), inv_eu, mid_c);
-                    const int qv = (int)rintf(fminf(fmaxf((float)S * cd, -127.0f), 128.0f));
-                    sum_q2 += qv * qv;
-                    bmq1 |= ((uint32_t)(uint8_t)(int8_t)(-qv) << (8 * v));
-                }
-            } else {
-                // T1-1: unsigned S=8 q_v clamped to [0, 255]; exact per-lane slack guarantees 0 false negatives
-                // even for out-of-range cd < 0 or cd > 31.875!
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const float cd = fmaf(__ldg(&xt[v]), inv_eu, mid_c);
-                    const int qv = (int)rintf(fminf(fmaxf((float)S * cd, 0.0f), 255.0f));
-                    bmq0 |= ((uint32_t)qv << (8 * v));
-                }
-                #pragma unroll
-                for (int v = 0; v < 4; ++v) {
-                    const float cd = fmaf(__ldg(&xt[4 + v]), inv_eu, mid_c);
-                    const int qv = (int)rintf(fminf(fmaxf((float)S * cd, 0.0f), 255.0f));
-                    bmq1 |= ((uint32_t)qv << (8 * v));
-                }
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const float cd = fmaf(__ldg(&xt[v]), inv_eu, mid_c);
+                const int qv = (int)rintf(fminf(fmaxf((float)S * cd, -127.0f), 128.0f));
+                sum_q2 += qv * qv;
+                bmq0 |= ((uint32_t)(uint8_t)(int8_t)(-qv) << (8 * v));
             }
-            const float A = ((float)(S * S) / (eff_u * eff_u)) * ((MODE == MODE_Q2) ? 1.02f : 1.0005f);
+            #pragma unroll
+            for (int v = 0; v < 4; ++v) {
+                const float cd = fmaf(__ldg(&xt[4 + v]), inv_eu, mid_c);
+                const int qv = (int)rintf(fminf(fmaxf((float)S * cd, -127.0f), 128.0f));
+                sum_q2 += qv * qv;
+                bmq1 |= ((uint32_t)(uint8_t)(int8_t)(-qv) << (8 * v));
+            }
+            // Slight slope margin on Q2 (S=2) absorbs linear DP4A quantization slack across smaller (T - M_j),
+            // reducing false positives with exact discrete per-lane slack guaranteeing 0 false negatives.
+            const float A = ((float)(S * S) / (eff_u * eff_u)) * ((MODE == MODE_Q2) ? 1.06f : 1.0005f);
             F->dp_bmq0 = bmq0;
             F->dp_bmq1 = bmq1;
             F->dp_bmq2367 = (bmq0 >> 16) | (bmq1 & 0xFFFF0000u);
@@ -1556,7 +1449,7 @@ __device__ __noinline__ void flush_err8_2x_v8(int q_off_words, int qn) {
 // ============================================================================
 
 template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void eval_hits_v8() {
+__device__ __noinline__ void eval_hits_v8(const V8FastIO& io) {
     using L = LayV8<MODE, KSC, KM, NT>;
     FixedV8<MODE>* const F = L::F();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -1755,7 +1648,7 @@ __device__ __noinline__ void eval_hits_v8() {
         const uint32_t hi1 = (MODE == MODE_Q2 && lane_act) ? (P_base * K1p8) : 0u;
         const int neg_thr = lane_act
             ? v8_dp4a_neg_thr<MODE>(T, mj, use_dp4a, dp_A_mul, dp_slack_sum, dp_sum_q2)
-            : ((MODE == MODE_U4_V8) ? 100000 : 600000);
+            : 100000;
 
         if constexpr (MODE == MODE_U4_V8 && KSC == 8) {
             auto score4_u4 = [&](uint4 sc, uint32_t& hmask) __attribute__((always_inline)) {
@@ -1853,19 +1746,23 @@ __device__ __noinline__ void eval_hits_v8() {
             for (; kc + 16 <= k_end; kc += 16) {
                 uint32_t h0 = 0u, h1 = 0u;
                 uint32_t sc_off = ro_sc_off + ((uint32_t)kc << 3);
-                #pragma unroll 1
+                uint4 scA = v8_ld_smem_u4(sc_off);
+                #pragma unroll
                 for (int it = 0; it < 4; ++it) {
-                    const uint4 scA = v8_ld_smem_u4(sc_off);
                     sc_off += 16u;
+                    const uint4 scN = v8_ld_smem_u4(sc_off);
                     score_ki_4(make_uint2(scA.x, scA.y), h0);
                     score_ki_4(make_uint2(scA.z, scA.w), h0);
+                    scA = scN;
                 }
-                #pragma unroll 1
+                #pragma unroll
                 for (int it = 0; it < 4; ++it) {
-                    const uint4 scA = v8_ld_smem_u4(sc_off);
                     sc_off += 16u;
+                    uint4 scN{};
+                    if (it < 3) scN = v8_ld_smem_u4(sc_off);
                     score_ki_4(make_uint2(scA.x, scA.y), h1);
                     score_ki_4(make_uint2(scA.z, scA.w), h1);
+                    scA = scN;
                 }
                 drain_mask(h0, h1, kc, jb_sh);
             }
@@ -1895,7 +1792,7 @@ __device__ __noinline__ void eval_hits_v8() {
             auto score_ki_16 = [&](uint2 sc, uint32_t& hmask) __attribute__((always_inline)) {
                 uint32_t r0 = sc.x + hi0;
                 uint32_t r1 = sc.y + hi1;
-                #pragma unroll 1
+                #pragma unroll
                 for (int h = 0; h < 16; ++h) {
                     const int s = v8_dp4a_q2(r0, r1, bmq0, bmq1, neg_thr);
                     hmask = __funnelshift_l((uint32_t)s, hmask, 1);
@@ -1908,16 +1805,12 @@ __device__ __noinline__ void eval_hits_v8() {
             for (; kc + 4 <= k_end; kc += 4) {
                 uint32_t h0 = 0u, h1 = 0u;
                 const uint32_t sc_off = ro_sc_off + ((uint32_t)kc << 3);
-                {
-                    const uint4 sc01 = v8_ld_smem_u4(sc_off);
-                    score_ki_16(make_uint2(sc01.x, sc01.y), h0);
-                    score_ki_16(make_uint2(sc01.z, sc01.w), h0);
-                }
-                {
-                    const uint4 sc23 = v8_ld_smem_u4(sc_off + 16u);
-                    score_ki_16(make_uint2(sc23.x, sc23.y), h1);
-                    score_ki_16(make_uint2(sc23.z, sc23.w), h1);
-                }
+                const uint4 sc01 = v8_ld_smem_u4(sc_off);
+                const uint4 sc23 = v8_ld_smem_u4(sc_off + 16u);
+                score_ki_16(make_uint2(sc01.x, sc01.y), h0);
+                score_ki_16(make_uint2(sc01.z, sc01.w), h0);
+                score_ki_16(make_uint2(sc23.x, sc23.y), h1);
+                score_ki_16(make_uint2(sc23.z, sc23.w), h1);
                 drain_mask(h0, h1, kc, jb_sh);
             }
             if (kc < k_end) {
@@ -2569,7 +2462,7 @@ __device__ __noinline__ void trim_top4096_part_and_dedup_v8(int N_in) {
 // ============================================================================
 
 template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void exact_small_step_v8() {
+__device__ __noinline__ void exact_small_step_v8(const V8FastIO& io) {
     using L = LayV8<MODE, KSC, KM, NT>;
     FixedV8<MODE>* const F = L::F();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -2690,11 +2583,11 @@ __device__ __noinline__ void exact_small_step_v8() {
 // ============================================================================
 
 template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void select_beam_v8() {
+__device__ __noinline__ void select_beam_v8(const V8FastIO& io) {
     using L = LayV8<MODE, KSC, KM, NT>;
     FixedV8<MODE>* const F = L::F();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    const int cnt = F->cnt, K = F->cfg_K;
+    const int cnt = F->cnt, K = io.K;
     const bool all = (cnt <= K);
     const uint2* const buf_uniq = F->buf_uniq_ptr;
     uint2* const bGM = L::bGM();
@@ -2847,7 +2740,7 @@ __device__ __noinline__ void select_beam_v8() {
     uint32_t l_max = 0u;
     const unsigned lt = v8_lanemask_lt();
     const int t = F->step_t;
-    const int mid_step = (F->cfg_nsteps >> 1) - 1;
+    const int mid_step = (io.nsteps >> 1) - 1;
     const bool need_jb = (F->pass_is2 != 0) || (t > mid_step);
 
     if (sel_sorted) {
@@ -2979,137 +2872,12 @@ __device__ __noinline__ void select_beam_v8() {
 // ============================================================================
 
 template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void pass2_last_step_v8() {
+__device__ __noinline__ void run_pass_v8(const V8FastIO& io) {
     using L = LayV8<MODE, KSC, KM, NT>;
     FixedV8<MODE>* const F = L::F();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    const int nsteps = F->cfg_nsteps, K = F->cfg_K, sc = F->cfg_sc;
-    const float centre = F->cfg_centre, unit = F->cfg_unit;
-    const int t = F->step_t;
-    int tx = t + F->pass_roll;
-    if (tx >= nsteps) tx -= nsteps;
-    const int ph = tx & 3;
-    const uint32_t K0p = D_K0[ph], K1p = D_K1[ph];
-    const float* const xt = F->x_tile + 8 * tx;
-    for (int idx = tid; idx < 8 * L::NC; idx += NT) {
-        const int v = idx / L::NC;
-        const int c = idx - v * L::NC;
-        const float xv = __ldg(&xt[v]);
-        const float qv = (float)(sc * c);
-        const float d = xv - (qv - centre) * unit;
-        F->tab_err[v][c] = d * d;
-    }
-    __syncthreads();
-
-    const uint32_t sym = F->o_state & L::MASK_SYM;
-    const int Kcur = F->Kcur;
-    const uint2* const bGM = L::bGM();
-    uint64_t best_key = ~0ull;
-    int best_j = -1;
-    for (int j = tid; j < Kcur; j += NT) {
-        const uint2 gm = bGM[j];
-        const uint32_t s = (gm.x << KSC) | sym;
-        uint32_t cw0, cw1;
-        if constexpr (MODE == MODE_U4_V8) {
-            const uint32_t A = s * K0p;
-            cw0 = A & 0x0F0F0F0Fu; cw1 = (A >> 4) & 0x0F0F0F0Fu;
-        } else {
-            const uint32_t A = s * K0p, B = s * K1p;
-            cw0 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-            cw1 = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
-        }
-        float se = F->tab_err[0][cw0 & 0xFFu];
-        se = __fadd_rn(se, F->tab_err[1][(cw0 >> 8) & 0xFFu]);
-        se = __fadd_rn(se, F->tab_err[2][(cw0 >> 16) & 0xFFu]);
-        se = __fadd_rn(se, F->tab_err[3][cw0 >> 24]);
-        se = __fadd_rn(se, F->tab_err[4][cw1 & 0xFFu]);
-        se = __fadd_rn(se, F->tab_err[5][(cw1 >> 8) & 0xFFu]);
-        se = __fadd_rn(se, F->tab_err[6][(cw1 >> 16) & 0xFFu]);
-        se = __fadd_rn(se, F->tab_err[7][cw1 >> 24]);
-        const float cost = __fadd_rn(__uint_as_float(gm.y), se);
-        const uint64_t key = ((uint64_t)__float_as_uint(cost) << 32) | (uint64_t)s;
-        if (key < best_key) { best_key = key; best_j = j; }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const uint64_t ok = __shfl_xor_sync(V8_FULL, best_key, off);
-        const int oj = __shfl_xor_sync(V8_FULL, best_j, off);
-        if (ok < best_key) { best_key = ok; best_j = oj; }
-    }
-    uint64_t* const wb = L::wbest();
-    int* const wj = reinterpret_cast<int*>(wb + L::NW);
-    if (lane == 0) { wb[wid] = best_key; wj[wid] = best_j; }
-    __syncthreads();
-    if (wid == 0) {
-        uint64_t bk = (lane < L::NW) ? wb[lane] : ~0ull;
-        int bj = (lane < L::NW) ? wj[lane] : -1;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint64_t ok = __shfl_xor_sync(V8_FULL, bk, off);
-            const int oj = __shfl_xor_sync(V8_FULL, bj, off);
-            if (ok < bk) { bk = ok; bj = oj; }
-        }
-        if (lane == 0) {
-            if (bk >= 0x7F80000000000000ull || bj < 0) F->tile_ok = 0;
-            else {
-                F->bt_tile[(size_t)t * (size_t)K + 0] = ((uint32_t)bj << 12) | sym;
-                F->besti = 0;
-            }
-        }
-    }
-    __syncthreads();
-}
-
-template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void pass1_last_step_v8() {
-    using L = LayV8<MODE, KSC, KM, NT>;
-    FixedV8<MODE>* const F = L::F();
-    const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
-    const int nu = F->cnt, t = F->step_t, K = F->cfg_K;
-    const uint2* const buf_uniq = F->buf_uniq_ptr;
-    const uint2* const bGM = L::bGM();
-    const uint32_t* const anc_src = ((t - 1) & 1) ? (F->bt_tile + K) : F->bt_tile;
-    uint64_t best = ~0ull;
-    uint32_t best_jb = 0u;
-    for (int i = tid; i < nu; i += NT) {
-        const uint2 cl = buf_uniq[i];
-        const uint32_t jb = cl.y >> 12;
-        const uint32_t gv = ((bGM[jb].x << KSC) | (cl.y & 0xFFFu)) & L::MASK_G;
-        const uint64_t kv = ((uint64_t)cl.x << 32) | (uint64_t)gv;
-        if (kv < best) { best = kv; best_jb = jb; }
-    }
-    #pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        const uint64_t ok = __shfl_xor_sync(V8_FULL, best, off);
-        const uint32_t oj = __shfl_xor_sync(V8_FULL, best_jb, off);
-        if (ok < best) { best = ok; best_jb = oj; }
-    }
-    uint64_t* const wb = L::wbest();
-    uint32_t* const wj = reinterpret_cast<uint32_t*>(wb + L::NW);
-    if (lane == 0) { wb[wid] = best; wj[wid] = best_jb; }
-    __syncthreads();
-    if (wid == 0) {
-        uint64_t bk = (lane < L::NW) ? wb[lane] : ~0ull;
-        uint32_t bj = (lane < L::NW) ? wj[lane] : 0u;
-        #pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            const uint64_t ok = __shfl_xor_sync(V8_FULL, bk, off);
-            const uint32_t oj = __shfl_xor_sync(V8_FULL, bj, off);
-            if (ok < bk) { bk = ok; bj = oj; }
-        }
-        if (lane == 0) {
-            if (bk >= 0x7F80000000000000ull) F->tile_ok = 0;
-            else F->o_state = anc_src[bj];
-        }
-    }
-    __syncthreads();
-}
-
-template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void run_pass_v8() {
-    using L = LayV8<MODE, KSC, KM, NT>;
-    FixedV8<MODE>* const F = L::F();
-    const int tid = threadIdx.x;
+    const int nsteps = io.nsteps;
+    const int mid_step = (nsteps >> 1) - 1;
 
     if (tid == 0) {
         const uint32_t g0 = F->pass_is2 ? (F->o_state & L::MASK_G) : 0u;
@@ -3125,28 +2893,104 @@ __device__ __noinline__ void run_pass_v8() {
     __syncthreads();
 
     #pragma unroll 1
-    while (F->step_t < F->cfg_nsteps) {
+    while (F->step_t < nsteps) {
+        const int t = F->step_t;
+
         // Pass 2 final step (t == nsteps - 1): ns == 1, ALL transitions share g == o_state!
-        if (F->pass_is2 && F->step_t == F->cfg_nsteps - 1) {
-            pass2_last_step_v8<MODE, KSC, KM, NT>();
+        if (F->pass_is2 && t == nsteps - 1) {
+            int tx = t + F->pass_roll;
+            if (tx >= nsteps) tx -= nsteps;
+            const int ph = tx & 3;
+            const uint32_t K0p = D_K0[ph], K1p = D_K1[ph];
+            const float* const xt = F->x_tile + 8 * tx;
+            for (int idx = tid; idx < 8 * L::NC; idx += NT) {
+                const int v = idx / L::NC;
+                const int c = idx - v * L::NC;
+                const float xv = __ldg(&xt[v]);
+                const float qv = (float)(io.sc * c);
+                const float d = xv - (qv - io.centre) * io.unit;
+                F->tab_err[v][c] = d * d;
+            }
+            __syncthreads();
+
+            const uint32_t sym = F->o_state & L::MASK_SYM;
+            const int Kcur = F->Kcur;
+            const uint2* const bGM = L::bGM();
+            uint64_t best_key = ~0ull;
+            int best_j = -1;
+            for (int j = tid; j < Kcur; j += NT) {
+                const uint2 gm = bGM[j];
+                const uint32_t s = (gm.x << KSC) | sym;
+                uint32_t cw0, cw1;
+                if constexpr (MODE == MODE_U4_V8) {
+                    const uint32_t A = s * K0p;
+                    cw0 = A & 0x0F0F0F0Fu; cw1 = (A >> 4) & 0x0F0F0F0Fu;
+                } else {
+                    const uint32_t A = s * K0p, B = s * K1p;
+                    cw0 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+                    cw1 = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
+                }
+                float se = F->tab_err[0][cw0 & 0xFFu];
+                se = __fadd_rn(se, F->tab_err[1][(cw0 >> 8) & 0xFFu]);
+                se = __fadd_rn(se, F->tab_err[2][(cw0 >> 16) & 0xFFu]);
+                se = __fadd_rn(se, F->tab_err[3][cw0 >> 24]);
+                se = __fadd_rn(se, F->tab_err[4][cw1 & 0xFFu]);
+                se = __fadd_rn(se, F->tab_err[5][(cw1 >> 8) & 0xFFu]);
+                se = __fadd_rn(se, F->tab_err[6][(cw1 >> 16) & 0xFFu]);
+                se = __fadd_rn(se, F->tab_err[7][cw1 >> 24]);
+                const float cost = __fadd_rn(__uint_as_float(gm.y), se);
+                const uint64_t key = ((uint64_t)__float_as_uint(cost) << 32) | (uint64_t)s;
+                if (key < best_key) { best_key = key; best_j = j; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ok = __shfl_xor_sync(V8_FULL, best_key, off);
+                const int oj = __shfl_xor_sync(V8_FULL, best_j, off);
+                if (ok < best_key) { best_key = ok; best_j = oj; }
+            }
+            uint64_t* const wb = L::wbest();
+            int* const wj = reinterpret_cast<int*>(wb + L::NW);
+            if (lane == 0) { wb[wid] = best_key; wj[wid] = best_j; }
+            __syncthreads();
+            if (wid == 0) {
+                uint64_t bk = (lane < L::NW) ? wb[lane] : ~0ull;
+                int bj = (lane < L::NW) ? wj[lane] : -1;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const uint64_t ok = __shfl_xor_sync(V8_FULL, bk, off);
+                    const int oj = __shfl_xor_sync(V8_FULL, bj, off);
+                    if (ok < bk) { bk = ok; bj = oj; }
+                }
+                if (lane == 0) {
+                    if (bk >= 0x7F80000000000000ull || bj < 0) F->tile_ok = 0;
+                    else {
+                        F->bt_tile[(size_t)t * (size_t)io.K + 0] = ((uint32_t)bj << 12) | sym;
+                        F->besti = 0;
+                    }
+                }
+            }
+            __syncthreads();
             return;
         }
 
-        prepare_v8<MODE, KSC, KM, NT>();
+        prepare_v8<MODE, KSC, KM, NT>(io);
 
         // Fast exact bounded path for constrained Pass-2 tail steps with Kcur*ns <= 8192 (e.g. fq1p5 t=30!)
         if (F->pass_is2 && F->cur_c_bits > 0 && (int64_t)F->Kcur * (int64_t)F->cur_ns <= (int64_t)L::BUF_RAW) {
-            exact_small_step_v8<MODE, KSC, KM, NT>();
+            exact_small_step_v8<MODE, KSC, KM, NT>(io);
             if (!F->tile_ok) return;
             if (F->cnt <= 0) { if (tid == 0) F->tile_ok = 0; __syncthreads(); return; }
             if (tid == 0) { F->next_rho = F->rho; F->next_cal = F->cal; }
             __syncthreads();
-            select_beam_v8<MODE, KSC, KM, NT>();
+            select_beam_v8<MODE, KSC, KM, NT>(io);
             if (!F->tile_ok) return;
             if (tid == 0) F->step_t++;
             __syncthreads();
             continue;
         }
+
+        const bool is_p1_last = (!F->pass_is2 && t == nsteps - 1);
+        const int need_k = is_p1_last ? 1 : io.K;
 
         while (true) {
             if (F->attempt > 0) {
@@ -3154,6 +2998,7 @@ __device__ __noinline__ void run_pass_v8() {
                 __syncthreads();
                 predict_T32_v8<MODE, KSC, KM, NT>();
                 if constexpr (L::OVERLAY_E04S) {
+                    // Rebuild e04s[0..255] from preserved ro[0..n_lo-1] (overlaid by ht_u/ht_uc during dedup)
                     const int n_lo = F->cur_n_lo;
                     const uint32_t K0p = F->cur_K0p, K1p = F->cur_K1p;
                     for (int pos = tid; pos < 256; pos += NT) {
@@ -3183,7 +3028,7 @@ __device__ __noinline__ void run_pass_v8() {
                 return;
             }
 
-            eval_hits_v8<MODE, KSC, KM, NT>();
+            eval_hits_v8<MODE, KSC, KM, NT>(io);
 
             if (F->p_ovf) {
                 __syncthreads();
@@ -3191,10 +3036,9 @@ __device__ __noinline__ void run_pass_v8() {
                     if (F->cur_all_fit || F->Kcur == 1 || F->attempt >= 31) {
                         F->tile_ok = 0;
                     } else {
-                        const bool is_p1_last = (!F->pass_is2 && F->step_t == F->cfg_nsteps - 1);
                         const float raw = (float)max(F->nraw, V8_MAX_CAND + 1);
                         const float pt = F->cur_ptarget;
-                        const float want = is_p1_last ? 16.0f : ((float)F->cfg_K * F->cfg_tmul);
+                        const float want = is_p1_last ? 16.0f : ((float)io.K * io.tmul);
                         const float cal = fminf(fmaxf(raw / pt, 0.0625f), 16.0f);
                         F->step_cal = cal;
                         F->T_hi = F->T;
@@ -3220,9 +3064,7 @@ __device__ __noinline__ void run_pass_v8() {
                 exact_top4096 = (raw_before_trim == V8_MAX_CAND);
             }
 
-            const bool is_p1_last = (!F->pass_is2 && F->step_t == F->cfg_nsteps - 1);
-            const int need_k = is_p1_last ? 1 : F->cfg_K;
-            const int raw_cnt = F->nraw;
+            const int raw_cnt = raw_before_trim;
             const int nu = F->cnt;
 
             if (nu >= need_k || exact_top4096 || F->cur_all_fit || F->T == V8_QINF || F->Kcur == 1) {
@@ -3250,7 +3092,7 @@ __device__ __noinline__ void run_pass_v8() {
                 } else {
                     float rho = F->step_rho, cal = F->step_cal;
                     const float pt = F->cur_ptarget;
-                    const float want = is_p1_last ? 16.0f : ((float)F->cfg_K * F->cfg_tmul);
+                    const float want = is_p1_last ? 16.0f : ((float)io.K * io.tmul);
                     if (nu > 0) {
                         const float raw = (float)raw_cnt;
                         const float new_rho = fminf(fmaxf(raw / (float)nu, 1.0f), 64.0f);
@@ -3269,16 +3111,53 @@ __device__ __noinline__ void run_pass_v8() {
         }
 
         // On Pass 1 final step: directly reduce min (cost_u32, g) from buf_uniq (skip select_beam!)
-        if (!F->pass_is2 && F->step_t == F->cfg_nsteps - 1) {
-            pass1_last_step_v8<MODE, KSC, KM, NT>();
+        if (is_p1_last) {
+            const int nu = F->cnt;
+            const uint2* const buf_uniq = F->buf_uniq_ptr;
+            const uint2* const bGM = L::bGM();
+            const uint32_t* const anc_src = ((t - 1) & 1) ? (F->bt_tile + io.K) : F->bt_tile;
+            uint64_t best = ~0ull;
+            uint32_t best_jb = 0u;
+            for (int i = tid; i < nu; i += NT) {
+                const uint2 cl = buf_uniq[i];
+                const uint32_t jb = cl.y >> 12;
+                const uint32_t gv = ((bGM[jb].x << KSC) | (cl.y & 0xFFFu)) & L::MASK_G;
+                const uint64_t kv = ((uint64_t)cl.x << 32) | (uint64_t)gv;
+                if (kv < best) { best = kv; best_jb = jb; }
+            }
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                const uint64_t ok = __shfl_xor_sync(V8_FULL, best, off);
+                const uint32_t oj = __shfl_xor_sync(V8_FULL, best_jb, off);
+                if (ok < best) { best = ok; best_jb = oj; }
+            }
+            uint64_t* const wb = L::wbest();
+            uint32_t* const wj = reinterpret_cast<uint32_t*>(wb + L::NW);
+            if (lane == 0) { wb[wid] = best; wj[wid] = best_jb; }
+            __syncthreads();
+            if (wid == 0) {
+                uint64_t bk = (lane < L::NW) ? wb[lane] : ~0ull;
+                uint32_t bj = (lane < L::NW) ? wj[lane] : 0u;
+                #pragma unroll
+                for (int off = 16; off > 0; off >>= 1) {
+                    const uint64_t ok = __shfl_xor_sync(V8_FULL, bk, off);
+                    const uint32_t oj = __shfl_xor_sync(V8_FULL, bj, off);
+                    if (ok < bk) { bk = ok; bj = oj; }
+                }
+                if (lane == 0) {
+                    if (bk >= 0x7F80000000000000ull) F->tile_ok = 0;
+                    else F->o_state = anc_src[bj];
+                }
+            }
+            __syncthreads();
             return;
         }
 
-        select_beam_v8<MODE, KSC, KM, NT>();
+        select_beam_v8<MODE, KSC, KM, NT>(io);
         if (!F->tile_ok) return;
 
         // Pass-1 exact early exit when all beam states share the same midpoint ancestor
-        if (!F->pass_is2 && F->step_t >= ((F->cfg_nsteps >> 1) - 1) && F->anc_min == F->anc_max) {
+        if (!F->pass_is2 && t >= mid_step && F->anc_min == F->anc_max) {
             if (tid == 0) F->o_state = F->anc_min;
             __syncthreads();
             return;
@@ -3287,201 +3166,6 @@ __device__ __noinline__ void run_pass_v8() {
         if (tid == 0) F->step_t++;
         __syncthreads();
     }
-}
-
-template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void load_and_check_tile_v8() {
-    using L = LayV8<MODE, KSC, KM, NT>;
-    FixedV8<MODE>* const F = L::F();
-    const int tid = threadIdx.x;
-    const int nsteps = F->cfg_nsteps;
-    const int n_vals = nsteps * 8;
-    const int b = F->tile_b;
-
-    if (F->ldlq.enabled) {
-        int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = 0;
-        v8_ldlq_tile_bases(F->ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
-        float* const xbuf = F->x_tile_buf;
-        for (int i = tid; i < n_vals; i += NT) {
-            const int64_t r_loc = (int64_t)(i >> 4);
-            const int64_t c_loc = (int64_t)(i & 15);
-            const float xv = __ldg(&F->ldlq.X_raw[x_base + r_loc * F->ldlq.x_row_stride + c_loc])
-                           / __ldg(&F->ldlq.s_row[s_base + r_loc * F->ldlq.s_row_stride]);
-            xbuf[i] = xv;
-            if (!isfinite(xv)) v8_smem_red_or_u32(&F->bad_nf, 1u);
-            else if (fabsf(xv) > V8_X_LIMIT) v8_smem_red_or_u32(&F->bad_x, 1u);
-        }
-    } else {
-        const float* const xp = F->x_tile;
-        for (int i = tid; i < n_vals; i += NT) {
-            const float xv = __ldg(&xp[i]);
-            if (!isfinite(xv)) v8_smem_red_or_u32(&F->bad_nf, 1u);
-            else if (fabsf(xv) > V8_X_LIMIT) v8_smem_red_or_u32(&F->bad_x, 1u);
-        }
-    }
-    __syncthreads();
-
-    if (F->bad_nf) {
-        if (F->cfg_n_starts == 1) {
-            int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
-            if (F->ldlq.do_epilogue) {
-                v8_ldlq_tile_bases(F->ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
-            }
-            for (int t = tid; t < nsteps; t += NT) {
-                F->states_out_ptr[st_base + (int64_t)t] = 0;
-                if (F->ldlq.do_epilogue && (F->ldlq.out_dec != nullptr || F->ldlq.diff_out != nullptr)) {
-                    const int64_t r_loc = (int64_t)(t >> 1);
-                    const int64_t c0 = (int64_t)((t & 1) << 3);
-                    const float sr = __ldg(&F->ldlq.s_row[s_base + r_loc * F->ldlq.s_row_stride]);
-                    const float qf = (-F->cfg_centre * F->cfg_unit) * sr;
-                    const int64_t x_row = x_base + r_loc * F->ldlq.x_row_stride;
-                    const int64_t dec_row = dec_base + r_loc * F->ldlq.dec_row_stride;
-                    const int64_t diff_row = diff_base + r_loc * F->ldlq.diff_row_stride;
-                    #pragma unroll
-                    for (int e = 0; e < 8; ++e) {
-                        const int64_t col = c0 + e;
-                        if (F->ldlq.out_dec != nullptr) F->ldlq.out_dec[dec_row + col] = qf;
-                        if (F->ldlq.diff_out != nullptr) F->ldlq.diff_out[diff_row + col] = __ldg(&F->ldlq.X_raw[x_row + col]) - qf;
-                    }
-                }
-            }
-            if (tid == 0) {
-                if (F->status_out_ptr != nullptr) F->status_out_ptr[b] = -999999;
-                if (F->ldlq.do_epilogue && F->ldlq.status_acc != nullptr) atomicOr(F->ldlq.status_acc, 1);
-            }
-        } else if (tid == 0) {
-            const int w = F->work_idx;
-            F->stat_all_ptr[w] = -999999;
-            F->mse_all_ptr[w] = V8_QINF;
-        }
-        __syncthreads();
-    }
-}
-
-template <int MODE, int KSC, int KM, int NT>
-__device__ __noinline__ void close_and_write_v8() {
-    using L = LayV8<MODE, KSC, KM, NT>;
-    FixedV8<MODE>* const F = L::F();
-    const int tid = threadIdx.x;
-    const int nsteps = F->cfg_nsteps;
-    const int n_vals = nsteps * 8;
-    const int K = F->cfg_K;
-    const int b = F->tile_b;
-    const int w = F->work_idx;
-    const int roll0 = F->roll0;
-
-    uint32_t* const st_rev = reinterpret_cast<uint32_t*>(g_v8_smem + L::o_scratch);
-    uint16_t* const syms   = reinterpret_cast<uint16_t*>(st_rev + 64);
-    float* const step_e    = reinterpret_cast<float*>(st_rev + 128);
-    if (tid == 0) {
-        int cur = F->besti;
-        const uint32_t* const bt = F->bt_tile;
-        for (int t = nsteps - 1; t >= 0; --t) {
-            const uint32_t ent = bt[(size_t)t * (size_t)K + cur];
-            syms[t] = (uint16_t)(ent & 0xFFFu);
-            cur = (int)(ent >> 12);
-        }
-        uint32_t g = F->o_state & L::MASK_G;
-        for (int t = 0; t < nsteps; ++t) {
-            const uint32_t sv = (g << KSC) | (uint32_t)syms[t];
-            st_rev[t] = sv;
-            g = sv & L::MASK_G;
-        }
-    }
-    __syncthreads();
-    const float* const xp = F->x_tile;
-    if (F->cfg_n_starts == 1) {
-        int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
-        const bool do_ep = (F->ldlq.do_epilogue != 0);
-        const bool do_dec_diff = do_ep && (F->ldlq.out_dec != nullptr || F->ldlq.diff_out != nullptr);
-        if (do_ep) {
-            v8_ldlq_tile_bases(F->ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
-        }
-        if (tid < nsteps) {
-            int tx = tid + roll0;
-            if (tx >= nsteps) tx -= nsteps;
-            const uint32_t sv = st_rev[tid];
-            F->states_out_ptr[st_base + (int64_t)tx] = (int64_t)(uint64_t)sv;
-            if (do_dec_diff) {
-                const int ph = tx & 3;
-                const int64_t r_loc = (int64_t)(tx >> 1);
-                const int64_t c0 = (int64_t)((tx & 1) << 3);
-                const float sr = __ldg(&F->ldlq.s_row[s_base + r_loc * F->ldlq.s_row_stride]);
-                uint32_t cw0, cw1;
-                if constexpr (MODE == MODE_U4_V8) {
-                    const uint32_t A = sv * D_K0[ph];
-                    cw0 = A & 0x0F0F0F0Fu; cw1 = (A >> 4) & 0x0F0F0F0Fu;
-                } else {
-                    const uint32_t A = sv * D_K0[ph], B = sv * D_K1[ph];
-                    cw0 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-                    cw1 = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
-                }
-                const int64_t x_row = x_base + r_loc * F->ldlq.x_row_stride;
-                const int64_t dec_row = dec_base + r_loc * F->ldlq.dec_row_stride;
-                const int64_t diff_row = diff_base + r_loc * F->ldlq.diff_row_stride;
-                const int sc = F->cfg_sc;
-                const float centre = F->cfg_centre, unit = F->cfg_unit;
-                #pragma unroll
-                for (int e = 0; e < 4; ++e) {
-                    const uint8_t q0 = (uint8_t)(sc * (int)((cw0 >> (8 * e)) & 0xFFu));
-                    const float qf0 = (((float)q0 - centre) * unit) * sr;
-                    const int64_t col0 = c0 + e;
-                    if (F->ldlq.out_dec != nullptr) F->ldlq.out_dec[dec_row + col0] = qf0;
-                    if (F->ldlq.diff_out != nullptr) F->ldlq.diff_out[diff_row + col0] = __ldg(&F->ldlq.X_raw[x_row + col0]) - qf0;
-
-                    const uint8_t q1 = (uint8_t)(sc * (int)((cw1 >> (8 * e)) & 0xFFu));
-                    const float qf1 = (((float)q1 - centre) * unit) * sr;
-                    const int64_t col1 = c0 + 4 + e;
-                    if (F->ldlq.out_dec != nullptr) F->ldlq.out_dec[dec_row + col1] = qf1;
-                    if (F->ldlq.diff_out != nullptr) F->ldlq.diff_out[diff_row + col1] = __ldg(&F->ldlq.X_raw[x_row + col1]) - qf1;
-                }
-            }
-        }
-        if (tid == 0 && F->status_out_ptr != nullptr) F->status_out_ptr[b] = 0;
-    } else {
-        if (tid < nsteps) {
-            int tx = tid + roll0;
-            if (tx >= nsteps) tx -= nsteps;
-            const int ph = tx & 3;
-            const uint32_t sv = st_rev[tid];
-            F->st_all_ptr[(size_t)w * nsteps + tx] = sv;
-            uint32_t cw0, cw1;
-            if constexpr (MODE == MODE_U4_V8) {
-                const uint32_t A = sv * D_K0[ph];
-                cw0 = A & 0x0F0F0F0Fu; cw1 = (A >> 4) & 0x0F0F0F0Fu;
-            } else {
-                const uint32_t A = sv * D_K0[ph], B = sv * D_K1[ph];
-                cw0 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
-                cw1 = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
-            }
-            const int sc = F->cfg_sc;
-            const float centre = F->cfg_centre, unit = F->cfg_unit;
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int cv = (int)((cw0 >> (8 * e)) & 0xFFu);
-                const float xv = __ldg(&xp[8 * tx + e]);
-                const float qv = (float)(sc * cv);
-                const float d = xv - (qv - centre) * unit;
-                step_e[tid * 8 + e] = d * d;
-            }
-            #pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                const int cv = (int)((cw1 >> (8 * e)) & 0xFFu);
-                const float xv = __ldg(&xp[8 * tx + 4 + e]);
-                const float qv = (float)(sc * cv);
-                const float d = xv - (qv - centre) * unit;
-                step_e[tid * 8 + 4 + e] = d * d;
-            }
-        }
-        __syncthreads();
-        if (tid == 0) {
-            double se = 0.0;
-            for (int i = 0; i < n_vals; ++i) se += (double)step_e[i];
-            F->mse_all_ptr[w] = (float)(se / (double)n_vals);
-            F->stat_all_ptr[w] = 0;
-        }
-    }
-    __syncthreads();
 }
 
 // ============================================================================
@@ -3499,92 +3183,155 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v8_fast_kernel(
     const int total_work = io.B * io.n_starts;
 
     if (tid == 0) {
-        F->cfg_K = io.K;
-        F->cfg_nsteps = nsteps;
-        F->cfg_sc = io.sc;
-        F->cfg_n_starts = io.n_starts;
-        F->cfg_centre = io.centre;
-        F->cfg_unit = io.unit;
-        F->cfg_tmul = io.tmul;
-        F->states_out_ptr = io.states_out;
-        F->status_out_ptr = io.status_out;
-        F->st_all_ptr = io.st_all;
-        F->stat_all_ptr = io.stat_all;
-        F->mse_all_ptr = io.mse_all;
-        F->ldlq = io.ldlq;
         const size_t per_blk = (size_t)L::pool_words_per_blk(io.K, nsteps);
         uint32_t* p = io.pool + (size_t)blockIdx.x * per_blk;
         F->bt_tile = p; p += (size_t)nsteps * (size_t)io.K;
         F->buf_raw_ptr = reinterpret_cast<uint2*>(p); p += (size_t)(2 * L::BUF_RAW);
         F->buf_uniq_ptr = reinterpret_cast<uint2*>(p); p += (size_t)(2 * L::BUF_UNIQ);
-        F->ht_tie_ptr = p; p += (size_t)1536u;
-        F->x_tile_buf = reinterpret_cast<float*>(p);
+        F->ht_tie_ptr = p;
     }
     __syncthreads();
 
     #pragma unroll 1
     for (int iter = 0;; ++iter) {
         if (tid == 0) {
-            const int w = io.persistent ? atomicAdd(&io.meta[0], 1) : ((iter == 0) ? (int)blockIdx.x : total_work);
+            const int w = io.persistent ? atomicAdd(io.tile_ctr, 1) : ((iter == 0) ? (int)blockIdx.x : total_work);
             F->work_idx = w;
-            if (w < total_work) {
-                F->tile_b = w / io.n_starts;
-                F->start_s = w - F->tile_b * io.n_starts;
-                F->roll0 = io.rolls[F->start_s];
-                F->tile_ok = 1;
-                F->bad_nf = 0;
-                F->bad_x = 0;
-                F->x_tile = io.ldlq.enabled ? F->x_tile_buf : (io.X + (size_t)F->tile_b * (size_t)n_vals);
-            }
+            F->tile_b = w / io.n_starts;
+            F->start_s = w - F->tile_b * io.n_starts;
+            F->tile_ok = 1;
+            F->bad_nf = 0;
+            F->bad_x = 0;
+            F->x_tile = io.X + (size_t)F->tile_b * (size_t)n_vals;
         }
         __syncthreads();
 
-        if (F->work_idx >= total_work) break;
+        const int w = F->work_idx;
+        if (w >= total_work) break;
+        const int b = F->tile_b;
+        const int s_idx = F->start_s;
 
-        load_and_check_tile_v8<MODE, KSC, KM, NT>();
-        if (F->bad_nf) continue;
+        const float* const xp = F->x_tile;
+        for (int i = tid; i < n_vals; i += NT) {
+            const float xv = __ldg(&xp[i]);
+            if (!isfinite(xv)) v8_smem_red_or_u32(&F->bad_nf, 1u);
+            else if (fabsf(xv) > V8_X_LIMIT) v8_smem_red_or_u32(&F->bad_x, 1u);
+        }
+        __syncthreads();
 
-        if (F->bad_x) {
-            if (tid == 0) {
-                const int ri = atomicAdd(&io.meta[1], 1);
-                io.retry_idx[ri] = F->work_idx;
+        if (F->bad_nf) {
+            if (io.n_starts == 1) {
+                for (int t = tid; t < nsteps; t += NT) io.states_out[(size_t)b * nsteps + t] = 0;
+                if (tid == 0) io.status_out[b] = -999999;
+            } else {
+                if (tid == 0) {
+                    io.stat_all[w] = -999999;
+                    io.mse_all[w] = V8_QINF;
+                }
             }
             __syncthreads();
             continue;
         }
+        if (F->bad_x) {
+            if (tid == 0) {
+                const int ri = atomicAdd(io.retry_cnt, 1);
+                io.retry_idx[ri] = w;
+            }
+            __syncthreads();
+            continue;
+        }
+
+        const int roll0 = io.rolls[s_idx];
+        const int roll1 = (roll0 + (nsteps >> 1)) % nsteps;
 
         // Pass 1 & Pass 2 in a single non-unrolled loop (halves SASS I-cache footprint!)
         #pragma unroll 1
         for (int pass = 0; pass < 2; ++pass) {
             if (pass == 1 && !F->tile_ok) break;
-            if (tid == 0) {
-                F->pass_is2 = pass;
-                F->pass_roll = (pass == 0) ? ((F->roll0 + (nsteps >> 1)) % nsteps) : F->roll0;
-            }
+            if (tid == 0) { F->pass_is2 = pass; F->pass_roll = (pass == 0) ? roll1 : roll0; }
             __syncthreads();
-            run_pass_v8<MODE, KSC, KM, NT>();
+            run_pass_v8<MODE, KSC, KM, NT>(io);
         }
 
         if (!F->tile_ok) {
             if (tid == 0) {
-                const int ri = atomicAdd(&io.meta[1], 1);
-                io.retry_idx[ri] = F->work_idx;
+                const int ri = atomicAdd(io.retry_cnt, 1);
+                io.retry_idx[ri] = w;
             }
             __syncthreads();
             continue;
         }
 
-        close_and_write_v8<MODE, KSC, KM, NT>();
-    }
-
-    // T1-4: Last-CTA atomic self-reset of tile_ctr & fast_done (eliminates per-call cudaMemsetAsync!)
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence();
-        if (atomicAdd(&io.meta[3], 1) == (int)gridDim.x - 1) {
-            io.meta[0] = 0;
-            io.meta[3] = 0;
+        // Backtrack Pass 2 in thread 0, then parallelize step decode/unroll across tid < nsteps
+        // while preserving exact sequential FP64 MSE sum order 0..n_vals-1 in thread 0.
+        uint32_t* const st_rev = reinterpret_cast<uint32_t*>(g_v8_smem + L::o_scratch);
+        uint16_t* const syms   = reinterpret_cast<uint16_t*>(st_rev + 64);
+        float* const step_e    = reinterpret_cast<float*>(st_rev + 128);
+        if (tid == 0) {
+            int cur = F->besti;
+            const uint32_t* const bt = F->bt_tile;
+            for (int t = nsteps - 1; t >= 0; --t) {
+                const uint32_t ent = bt[(size_t)t * (size_t)io.K + cur];
+                syms[t] = (uint16_t)(ent & 0xFFFu);
+                cur = (int)(ent >> 12);
+            }
+            uint32_t g = F->o_state & L::MASK_G;
+            for (int t = 0; t < nsteps; ++t) {
+                const uint32_t sv = (g << KSC) | (uint32_t)syms[t];
+                st_rev[t] = sv;
+                g = sv & L::MASK_G;
+            }
         }
+        __syncthreads();
+        if (io.n_starts == 1) {
+            if (tid < nsteps) {
+                int tx = tid + roll0;
+                if (tx >= nsteps) tx -= nsteps;
+                io.states_out[(size_t)b * nsteps + tx] = (int64_t)(uint64_t)st_rev[tid];
+            }
+            if (tid == 0) io.status_out[b] = 0;
+        } else {
+            if (tid < nsteps) {
+                int tx = tid + roll0;
+                if (tx >= nsteps) tx -= nsteps;
+                const int ph = tx & 3;
+                const uint32_t sv = st_rev[tid];
+                io.st_all[(size_t)w * nsteps + tx] = sv;
+                uint32_t cw0, cw1;
+                if constexpr (MODE == MODE_U4_V8) {
+                    const uint32_t A = sv * D_K0[ph];
+                    cw0 = A & 0x0F0F0F0Fu; cw1 = (A >> 4) & 0x0F0F0F0Fu;
+                } else {
+                    const uint32_t A = sv * D_K0[ph], B = sv * D_K1[ph];
+                    cw0 = A - 15u * ((A >> 4) & 0x0F0F0F0Fu);
+                    cw1 = B - 15u * ((B >> 4) & 0x0F0F0F0Fu);
+                }
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int cv = (int)((cw0 >> (8 * e)) & 0xFFu);
+                    const float xv = __ldg(&xp[8 * tx + e]);
+                    const float qv = (float)(io.sc * cv);
+                    const float d = xv - (qv - io.centre) * io.unit;
+                    step_e[tid * 8 + e] = d * d;
+                }
+                #pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const int cv = (int)((cw1 >> (8 * e)) & 0xFFu);
+                    const float xv = __ldg(&xp[8 * tx + 4 + e]);
+                    const float qv = (float)(io.sc * cv);
+                    const float d = xv - (qv - io.centre) * io.unit;
+                    step_e[tid * 8 + 4 + e] = d * d;
+                }
+            }
+            __syncthreads();
+            if (tid == 0) {
+                double se = 0.0;
+                for (int i = 0; i < n_vals; ++i) se += (double)step_e[i];
+                io.mse_all[w] = (float)(se / (double)n_vals);
+                io.stat_all[w] = 0;
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -3599,8 +3346,7 @@ __global__ void fitq2_v8_merge_starts_kernel(
     const int* __restrict__ stat_all,
     int B, int nsteps, int n_starts, bool has_fine,
     int64_t* __restrict__ best_states,
-    int* __restrict__ best_stat,
-    V8LdlqIO ldlq
+    int* __restrict__ best_stat
 ) {
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     if (b >= B) return;
@@ -3609,31 +3355,24 @@ __global__ void fitq2_v8_merge_starts_kernel(
     int b_s = -1;
     fitq2_select_best_start(mse_all, stat_all, b * n_starts, n_starts, b_stat, b_s);
 
-    if (best_stat != nullptr) best_stat[b] = b_stat;
-    if (ldlq.status_acc != nullptr && b_stat != 0) {
-        atomicOr(ldlq.status_acc, (b_stat == FITQ2_STATUS_NONFINITE) ? 1 : 2);
-    }
-    int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
-    if (ldlq.enabled) {
-        v8_ldlq_tile_bases(ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
-    }
+    best_stat[b] = b_stat;
+    const size_t dst_off = (size_t)b * nsteps;
     if (b_stat == 0 && b_s >= 0) {
         const size_t src_off = (size_t)(b * n_starts + b_s) * nsteps;
         for (int t = 0; t < nsteps; ++t) {
             const uint64_t c = (uint64_t)st_all[src_off + t];
             const uint64_t f = (has_fine && fi_all) ? (uint64_t)fi_all[src_off + t] : 0ull;
-            best_states[st_base + (int64_t)t] = (int64_t)(c | (f << 32));
+            best_states[dst_off + t] = (int64_t)(c | (f << 32));
         }
     } else {
         for (int t = 0; t < nsteps; ++t) {
-            best_states[st_base + (int64_t)t] = 0;
+            best_states[dst_off + t] = 0;
         }
     }
 }
 
 // ============================================================================
 // On-Stream Exact Fallback Kernel (100% faithful to fitq2_viterbi.cu, 0 host sync)
-// Uses cand_in_smem=false (~26 KiB SMEM) so it NEVER triggers L1/SMEM carveout thrash!
 // ============================================================================
 
 constexpr int FB_NT = FITQ2_NT_FB;
@@ -3644,8 +3383,9 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     int r0, int r1, int r2, int r3,
     Fitq2Cfg cfg,
     int all_fallback,
-    int* __restrict__ meta,
+    const int* __restrict__ retry_cnt,
     const int* __restrict__ retry_idx,
+    int* __restrict__ fb_ctr,
     uint32_t* __restrict__ pool_base,
     int64_t fb_words_per_blk,
     int64_t* __restrict__ states_out,
@@ -3653,10 +3393,9 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     uint32_t* __restrict__ st_all,
     uint32_t* __restrict__ fi_all,
     float* __restrict__ mse_all,
-    int* __restrict__ stat_all,
-    V8LdlqIO ldlq
+    int* __restrict__ stat_all
 ) {
-    const int total = all_fallback ? (B * n_starts) : meta[1];
+    const int total = all_fallback ? (B * n_starts) : (*retry_cnt);
     if (total <= 0) return;
 
     extern __shared__ uint64_t fb_smem64[];
@@ -3668,16 +3407,19 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
     uint32_t* const gl     = p; p += (size_t)nsteps * (size_t)K;
     uint16_t* const gp     = reinterpret_cast<uint16_t*>(p);
     p += (((size_t)nsteps * (size_t)K + 1u) >> 1);
+#ifdef __HIP_PLATFORM_AMD__
     if ((reinterpret_cast<uintptr_t>(p) & 7u) != 0u) ++p;
     uint64_t* const fb_cand64 = reinterpret_cast<uint64_t*>(p);
+#else
+    uint64_t* const fb_cand64 = nullptr;
+#endif
 
     __shared__ int s_w;
     __shared__ uint32_t s_ov;
     __shared__ float s_mse;
-    __shared__ float s_x_tile[256];
 
     while (true) {
-        if (tid == 0) s_w = atomicAdd(&meta[2], 1);
+        if (tid == 0) s_w = atomicAdd(fb_ctr, 1);
         __syncthreads();
         const int idx = s_w;
         if (idx >= total) break;
@@ -3687,22 +3429,7 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
         const int s_idx = w - b * n_starts;
         const int roll0 = rolls[s_idx];
         const int roll1 = (roll0 + nsteps / 2) % nsteps;
-        int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
-        const float* xb = nullptr;
-        if (ldlq.enabled) {
-            v8_ldlq_tile_bases(ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
-            const int n_vals = nsteps * 8;
-            for (int i = tid; i < n_vals; i += FB_NT) {
-                const int64_t r_loc = (int64_t)(i >> 4);
-                const int64_t c_loc = (int64_t)(i & 15);
-                s_x_tile[i] = __ldg(&ldlq.X_raw[x_base + r_loc * ldlq.x_row_stride + c_loc])
-                            / __ldg(&ldlq.s_row[s_base + r_loc * ldlq.s_row_stride]);
-            }
-            __syncthreads();
-            xb = s_x_tile;
-        } else {
-            xb = X + (size_t)b * nsteps * cfg.V;
-        }
+        const float* const xb = X + (size_t)b * nsteps * cfg.V;
 
         const int p1_stat = fitq2_exact_viterbi_pass<8 * 256, 0, 0, FB_NT>(
             xb, 0u, false, 0u, nsteps, K, roll1, cfg,
@@ -3724,52 +3451,17 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
         }
 
         if (n_starts == 1) {
-            if (tid == 0) {
-                if (status_out != nullptr) status_out[b] = final_stat;
-                if (ldlq.do_epilogue && ldlq.status_acc != nullptr && final_stat != 0) {
-                    atomicOr(ldlq.status_acc, (final_stat == FITQ2_STATUS_NONFINITE) ? 1 : 2);
-                }
-            }
-            const int64_t st_dst_base = ldlq.do_epilogue ? st_base : ((int64_t)b * (int64_t)nsteps);
+            if (tid == 0) status_out[b] = final_stat;
             if (final_stat == 0) {
                 const uint32_t* st_src = st_all + (size_t)w * nsteps;
                 const uint32_t* fi_src = fi_all ? (fi_all + (size_t)w * nsteps) : nullptr;
                 for (int t = tid; t < nsteps; t += FB_NT) {
                     const uint64_t c = (uint64_t)st_src[t];
                     const uint64_t f = (cfg.f_bits > 0 && fi_src) ? (uint64_t)fi_src[t] : 0ull;
-                    states_out[st_dst_base + (int64_t)t] = (int64_t)(c | (f << 32));
+                    states_out[(size_t)b * nsteps + t] = (int64_t)(c | (f << 32));
                 }
             } else {
-                for (int t = tid; t < nsteps; t += FB_NT) states_out[st_dst_base + (int64_t)t] = 0;
-            }
-            if (ldlq.do_epilogue && (ldlq.out_dec != nullptr || ldlq.diff_out != nullptr)) {
-                __syncthreads();
-                for (int t = tid; t < nsteps; t += FB_NT) {
-                    const int ph = t & 3;
-                    const int64_t r_loc = (int64_t)(t >> 1);
-                    const int64_t c0 = (int64_t)((t & 1) << 3);
-                    const float sr = __ldg(&ldlq.s_row[s_base + r_loc * ldlq.s_row_stride]);
-                    const uint32_t sv = (uint32_t)((uint64_t)states_out[st_dst_base + (int64_t)t] & 0xFFFFFFFFull);
-                    const uint32_t cw0 = fitq2_coarse_eval_q(sv, ph, cfg.mode, 0);
-                    const uint32_t cw1 = fitq2_coarse_eval_q(sv, ph, cfg.mode, 1);
-                    const int64_t x_row = x_base + r_loc * ldlq.x_row_stride;
-                    const int64_t dec_row = dec_base + r_loc * ldlq.dec_row_stride;
-                    const int64_t diff_row = diff_base + r_loc * ldlq.diff_row_stride;
-                    #pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const uint8_t q0 = (uint8_t)(cfg.sc * (int)((cw0 >> (8 * e)) & 0xFFu));
-                        const float qf0 = (((float)q0 - cfg.centre) * cfg.unit) * sr;
-                        const int64_t col0 = c0 + e;
-                        if (ldlq.out_dec != nullptr) ldlq.out_dec[dec_row + col0] = qf0;
-                        if (ldlq.diff_out != nullptr) ldlq.diff_out[diff_row + col0] = __ldg(&ldlq.X_raw[x_row + col0]) - qf0;
-
-                        const uint8_t q1 = (uint8_t)(cfg.sc * (int)((cw1 >> (8 * e)) & 0xFFu));
-                        const float qf1 = (((float)q1 - cfg.centre) * cfg.unit) * sr;
-                        const int64_t col1 = c0 + 4 + e;
-                        if (ldlq.out_dec != nullptr) ldlq.out_dec[dec_row + col1] = qf1;
-                        if (ldlq.diff_out != nullptr) ldlq.diff_out[diff_row + col1] = __ldg(&ldlq.X_raw[x_row + col1]) - qf1;
-                    }
-                }
+                for (int t = tid; t < nsteps; t += FB_NT) states_out[(size_t)b * nsteps + t] = 0;
             }
         } else {
             if (tid == 0) {
@@ -3779,21 +3471,14 @@ __global__ void __launch_bounds__(FB_NT) fitq2_v8_fallback_kernel(
         }
         __syncthreads();
     }
-
-    // T1-4: Last-CTA atomic self-reset of retry_cnt, fb_ctr, fb_done (only runs when total > 0!)
-    __syncthreads();
-    if (tid == 0) {
-        __threadfence();
-        if (atomicAdd(&meta[4], 1) == (int)gridDim.x - 1) {
-            meta[1] = 0;
-            meta[2] = 0;
-            meta[4] = 0;
-        }
-    }
 }
 
 size_t fb_smem_bytes() {
+#ifdef __HIP_PLATFORM_AMD__
     return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/false);
+#else
+    return fitq2_exact_smem_bytes(8 * 256, /*cand_in_smem=*/true);
+#endif
 }
 
 // ============================================================================
@@ -3802,12 +3487,14 @@ size_t fb_smem_bytes() {
 
 struct V8Workspace {
     at::Tensor pool;        // overlaid scratch for both fast kernel and stream-ordered fallback kernel
-    at::Tensor meta;        // [8]: zero-initialized once, self-reset atomically by last CTA
+    at::Tensor meta;        // [4]: tile_ctr, retry_cnt, fb_ctr, pad
     at::Tensor retry_idx;
     at::Tensor st_all;
     at::Tensor fi_all;
     at::Tensor mse_all;
     at::Tensor stat_all;
+    at::Tensor x_ldlq_buf;
+    at::Tensor stat_tmp;
 };
 
 struct DevInfo {
@@ -3903,7 +3590,7 @@ DevInfo ensure_dev_info(int dev) {
         info.sm_count = prop.multiProcessorCount;
         info.max_smem = (int)prop.sharedMemPerBlockOptin;
         const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688); // 99 KiB GPUs (sm_86/sm_89/sm_120)
-        // T1-4: fallback uses cand_in_smem=false (~26 KiB <= 48 KiB default), avoiding carveout thrash!
+        set_max_smem_and_occ(fitq2_v8_fallback_kernel, FB_NT, fb_smem_bytes(), "fallback", false);
         info.occ_fq1_1k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 256, 4>, 256, LayV8<MODE_U4_V8, 8, 1024, 256>::total, "fq1_1k_256", small_smem_sm);
         info.occ_fq1_1k_512    = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 1024, 512, 2>, 512, LayV8<MODE_U4_V8, 8, 1024, 512>::total, "fq1_1k_512", false);
         info.occ_fq1_2k        = set_max_smem_and_occ(fitq2_v8_fast_kernel<MODE_U4_V8, 8, 2048, 128, 4>, 128, LayV8<MODE_U4_V8, 8, 2048, 128>::total, "fq1_2k",     true);
@@ -3933,42 +3620,48 @@ void clear_workspace() {
 
 __global__ void fitq2_v8_ldlq_decode_unscale_diff_kern(
     const int64_t* __restrict__ states,
-    V8LdlqIO ldlq,
+    const float* __restrict__ X_raw,
+    const float* __restrict__ s_row,
+    float* __restrict__ out_dec,
+    float* __restrict__ diff_out,
+    const int* __restrict__ stat_in,
+    int* __restrict__ status_acc,
     int64_t B,
     int mode,
     int sc,
     float centre,
-    float unit) {
+    float unit,
+    int64_t x_row_stride,
+    int64_t dec_row_stride) {
     const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * 32) return;
-    const int b = (int)(idx >> 5);
+    const int64_t b = idx >> 5;
     const int t = (int)(idx & 31);
-    int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = 0;
-    v8_ldlq_tile_bases(ldlq, b, 32, x_base, s_base, dec_base, diff_base, st_base);
+    if (t == 0 && status_acc != nullptr) {
+        const int st = stat_in[b];
+        if (st != 0) atomicOr(status_acc, (st == -999999) ? 1 : 2);
+    }
     const int ph = t & 3;
-    const int64_t r_loc = (int64_t)(t >> 1);
-    const int64_t c0 = (int64_t)((t & 1) << 3);
-    const float sr = __ldg(&ldlq.s_row[s_base + r_loc * ldlq.s_row_stride]);
-    const uint32_t sv = (uint32_t)((uint64_t)states[st_base + (int64_t)t] & 0xFFFFFFFFull);
+    const int64_t r = (b << 4) + (t >> 1);
+    const int64_t c0 = (t & 1) << 3;
+    const float sr = s_row[r];
+    const uint32_t sv = (uint32_t)((uint64_t)states[idx] & 0xFFFFFFFFull);
     const uint32_t cw0 = fitq2_coarse_eval_q(sv, ph, mode, 0);
     const uint32_t cw1 = fitq2_coarse_eval_q(sv, ph, mode, 1);
 
-    const int64_t x_row = x_base + r_loc * ldlq.x_row_stride;
-    const int64_t dec_row = dec_base + r_loc * ldlq.dec_row_stride;
-    const int64_t diff_row = diff_base + r_loc * ldlq.diff_row_stride;
     #pragma unroll
     for (int e = 0; e < 4; ++e) {
         const uint8_t q0 = (uint8_t)(sc * (int)((cw0 >> (8 * e)) & 0xFFu));
         const float qf0 = (((float)q0 - centre) * unit) * sr;
         const int64_t col0 = c0 + e;
-        if (ldlq.out_dec != nullptr) ldlq.out_dec[dec_row + col0] = qf0;
-        if (ldlq.diff_out != nullptr) ldlq.diff_out[diff_row + col0] = __ldg(&ldlq.X_raw[x_row + col0]) - qf0;
+        if (out_dec != nullptr) out_dec[r * dec_row_stride + col0] = qf0;
+        if (diff_out != nullptr) diff_out[r * 16 + col0] = X_raw[r * x_row_stride + col0] - qf0;
 
         const uint8_t q1 = (uint8_t)(sc * (int)((cw1 >> (8 * e)) & 0xFFu));
         const float qf1 = (((float)q1 - centre) * unit) * sr;
         const int64_t col1 = c0 + 4 + e;
-        if (ldlq.out_dec != nullptr) ldlq.out_dec[dec_row + col1] = qf1;
-        if (ldlq.diff_out != nullptr) ldlq.diff_out[diff_row + col1] = __ldg(&ldlq.X_raw[x_row + col1]) - qf1;
+        if (out_dec != nullptr) out_dec[r * dec_row_stride + col1] = qf1;
+        if (diff_out != nullptr) diff_out[r * 16 + col1] = X_raw[r * x_row_stride + col1] - qf1;
     }
 }
 
@@ -3994,10 +3687,10 @@ void encode_tiles_core(
     double centre,
     double unit,
     int64_t* states_out_ptr,
-    int* stat_out_ptr,
-    const V8LdlqIO& ldlq_in
+    int* stat_out_ptr
 ) {
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
+    auto opts_u16 = torch::TensorOptions().dtype(torch::kInt16).device(device);
     auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(device);
 
     c10::cuda::CUDAGuard device_guard(device);
@@ -4040,16 +3733,18 @@ void encode_tiles_core(
         ? LayV8<MODE_U4_V8, 8, 1024, 256>::pool_words_per_blk((int)K, (int)nsteps)
         : LayV8<MODE_Q2, 10, 1024, 128>::pool_words_per_blk((int)K, (int)nsteps);
     const int64_t fast_pool_words = fast_ok ? ((int64_t)grid_fast * per_blk_words) : 0LL;
+#ifdef __HIP_PLATFORM_AMD__
     const int64_t fb_words_per_blk = (2LL * max_trans + nsteps * K + ((nsteps * K + 1LL) >> 1) + 4LL * V8_MAX_CAND + 4LL) & ~1LL;
+#else
+    const int64_t fb_words_per_blk = (2LL * max_trans + nsteps * K + ((nsteps * K + 1LL) >> 1) + 4LL) & ~1LL;
+#endif
     const int64_t pool_words = std::max<int64_t>(fast_pool_words, (int64_t)fb_blocks * fb_words_per_blk);
 
     V8Workspace ws_local;
     {
         std::lock_guard<std::mutex> lk(g_v8_mu);
         V8Workspace& ws = g_v8_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
-        if (!ws.meta.defined() || ws.meta.numel() < 8) {
-            ws.meta = torch::zeros({8}, opts_i32);
-        }
+        fitq2_ensure_1d(ws.meta, 4, opts_i32);
         fitq2_ensure_1d(ws.retry_idx, total_work, opts_i32);
         fitq2_ensure_1d(ws.pool, pool_words, opts_i32);
         fitq2_ensure_1d(ws.st_all, total_work * nsteps, opts_i32);
@@ -4062,15 +3757,13 @@ void encode_tiles_core(
     }
 
     int* d_meta = ws_local.meta.data_ptr<int>();
+    C10_CUDA_CHECK(cudaMemsetAsync(d_meta, 0, 4 * sizeof(int), stream));
 
     uint32_t* d_pool     = reinterpret_cast<uint32_t*>(ws_local.pool.data_ptr<int32_t>());
     uint32_t* d_st_all   = reinterpret_cast<uint32_t*>(ws_local.st_all.data_ptr<int32_t>());
     uint32_t* d_fi_all   = (f_bits > 0) ? reinterpret_cast<uint32_t*>(ws_local.fi_all.data_ptr<int32_t>()) : nullptr;
     float*    d_mse_all  = (n_starts > 1 || !fast_ok) ? ws_local.mse_all.data_ptr<float>() : nullptr;
     int*      d_stat_all = (n_starts > 1 || !fast_ok) ? ws_local.stat_all.data_ptr<int32_t>() : nullptr;
-
-    V8LdlqIO ldlq_kern = ldlq_in;
-    ldlq_kern.do_epilogue = (ldlq_in.enabled && n_starts == 1) ? 1 : 0;
 
     if (fast_ok) {
         V8FastIO io{};
@@ -4081,7 +3774,8 @@ void encode_tiles_core(
         io.mse_all = d_mse_all;
         io.stat_all = d_stat_all;
         io.pool = d_pool;
-        io.meta = d_meta;
+        io.tile_ctr = d_meta + 0;
+        io.retry_cnt = d_meta + 1;
         io.retry_idx = ws_local.retry_idx.data_ptr<int>();
         for (int i = 0; i < 4; ++i) io.rolls[i] = rolls[i];
         io.B = (int)B;
@@ -4093,7 +3787,6 @@ void encode_tiles_core(
         io.unit = (float)unit;
         io.tmul = (mode == MODE_U4_V8) ? 1.20f : ((kS_c == 10) ? 1.24f : 1.32f);
         io.persistent = persistent ? 1 : 0;
-        io.ldlq = ldlq_kern;
 
         if (mode == MODE_U4_V8) {
             if (K <= 1024) {
@@ -4151,11 +3844,10 @@ void encode_tiles_core(
     fitq2_v8_fallback_kernel<<<fb_blocks, FB_NT, fb_smem_bytes(), stream>>>(
         x_ptr, (int)B, (int)nsteps, (int)K, n_starts, (int)max_trans,
         rolls[0], rolls[1], rolls[2], rolls[3], cfg,
-        fast_ok ? 0 : 1, d_meta, ws_local.retry_idx.data_ptr<int>(),
+        fast_ok ? 0 : 1, d_meta + 1, ws_local.retry_idx.data_ptr<int>(), d_meta + 2,
         d_pool, fb_words_per_blk,
         states_out_ptr, stat_out_ptr,
-        d_st_all, d_fi_all, d_mse_all, d_stat_all,
-        ldlq_kern
+        d_st_all, d_fi_all, d_mse_all, d_stat_all
     );
 
     if (n_starts > 1) {
@@ -4163,13 +3855,8 @@ void encode_tiles_core(
         fitq2_v8_merge_starts_kernel<<<m_blocks, 256, 0, stream>>>(
             d_st_all, d_fi_all, d_mse_all, d_stat_all,
             (int)B, (int)nsteps, n_starts, (f_bits > 0),
-            states_out_ptr, stat_out_ptr, ldlq_in
+            states_out_ptr, stat_out_ptr
         );
-        if (ldlq_in.enabled && (ldlq_in.out_dec != nullptr || ldlq_in.diff_out != nullptr)) {
-            const int d_grid = (int)((B * 32 + 255) / 256);
-            fitq2_v8_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
-                states_out_ptr, ldlq_in, B, (int)mode, (int)sc, (float)centre, (float)unit);
-        }
     }
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -4205,163 +3892,11 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     at::Tensor best_stat = torch::zeros({B}, opts_i32);
     if (B == 0) return {best_states, best_stat};
 
-    V8LdlqIO ldlq{};
     encode_tiles_core(
         X.data_ptr<float>(), X.device(), B, nsteps, K, starts, mode, V, L, kS_c,
         f_bits, sc, delta, max_c, centre, unit,
-        best_states.data_ptr<int64_t>(), best_stat.data_ptr<int>(), ldlq);
+        best_states.data_ptr<int64_t>(), best_stat.data_ptr<int>());
     return {best_states, best_stat};
-}
-
-std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq_strided(
-    at::Tensor X_raw,
-    at::Tensor s_row,
-    int64_t K,
-    int64_t starts,
-    int64_t mode,
-    int64_t V,
-    int64_t L,
-    int64_t kS_c,
-    int64_t f_bits,
-    int64_t sc,
-    int64_t delta,
-    int64_t max_c,
-    double centre,
-    double unit,
-    c10::optional<at::Tensor> out_dec,
-    c10::optional<at::Tensor> diff_out,
-    c10::optional<at::Tensor> status_acc,
-    c10::optional<at::Tensor> out_states
-) {
-    const char* tag = "fitq2_v8_fused.encode_tiles_ldlq_strided";
-    TORCH_CHECK(X_raw.is_cuda() && X_raw.dtype() == torch::kFloat32 &&
-                (X_raw.dim() == 2 || X_raw.dim() == 3),
-                tag, ": X_raw must be CUDA float32 [M, 16] or [B_exp, m, 16]");
-    TORCH_CHECK(V == 8 && L == 32 && f_bits == 0, tag, ": requires V == 8, L == 32, f_bits == 0");
-    TORCH_CHECK(fitq2_is_valid_mode_v(mode, V), tag, ": invalid (mode, V) combination");
-    TORCH_CHECK(K >= 1 && K <= FITQ2_MAX_K, tag, ": K must be in 1..2048");
-    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, tag, ": kS_c must be in 1..12");
-    TORCH_CHECK(max_c >= 0 && max_c <= 255, tag, ": max_c out of range");
-    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, tag, ": starts must be 1, 2, or 4");
-
-    const bool is_3d = (X_raw.dim() == 3);
-    const int64_t B_exp = is_3d ? X_raw.size(0) : 1;
-    const int64_t m_rows = is_3d ? X_raw.size(1) : X_raw.size(0);
-    const int64_t cols = is_3d ? X_raw.size(2) : X_raw.size(1);
-    TORCH_CHECK(cols == 16 && (m_rows % 16) == 0,
-                tag, ": X_raw last dim must be 16 and row dim divisible by 16");
-    const int64_t tiles_per_exp = m_rows >> 4;
-    const int64_t B = B_exp * tiles_per_exp;
-    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
-                tag, ": B * starts exceeds int32 persistent work counter limit");
-
-    at::Tensor X_use = (X_raw.stride(is_3d ? 2 : 1) == 1) ? X_raw : X_raw.contiguous();
-    V8LdlqIO ldlq{};
-    ldlq.enabled = 1;
-    ldlq.tiles_per_exp = is_3d ? (int)tiles_per_exp : 0;
-    ldlq.X_raw = X_use.data_ptr<float>();
-    ldlq.x_row_stride = X_use.stride(is_3d ? 1 : 0);
-    ldlq.x_batch_stride = is_3d ? X_use.stride(0) : 0;
-
-    TORCH_CHECK(s_row.is_cuda() && s_row.device() == X_raw.device() && s_row.dtype() == torch::kFloat32,
-                tag, ": s_row must be CUDA float32 on same device");
-    at::Tensor sr_use;
-    if (is_3d && s_row.dim() == 3 && s_row.size(0) == B_exp && s_row.size(1) == m_rows && s_row.size(2) == 1) {
-        sr_use = s_row;
-        ldlq.s_batch_stride = sr_use.stride(0);
-        ldlq.s_row_stride = sr_use.stride(1);
-    } else if (is_3d && s_row.dim() == 2 && s_row.size(0) == B_exp && s_row.size(1) == m_rows) {
-        sr_use = s_row;
-        ldlq.s_batch_stride = sr_use.stride(0);
-        ldlq.s_row_stride = sr_use.stride(1);
-    } else if (!is_3d && s_row.dim() == 2 && s_row.size(0) == m_rows && s_row.size(1) == 1) {
-        sr_use = s_row;
-        ldlq.s_row_stride = sr_use.stride(0);
-        ldlq.s_batch_stride = 0;
-    } else if (!is_3d && s_row.dim() == 1 && s_row.size(0) == m_rows) {
-        sr_use = s_row;
-        ldlq.s_row_stride = sr_use.stride(0);
-        ldlq.s_batch_stride = 0;
-    } else {
-        sr_use = s_row.reshape({B_exp * m_rows}).contiguous();
-        ldlq.s_row_stride = 1;
-        ldlq.s_batch_stride = m_rows;
-    }
-    ldlq.s_row = sr_use.data_ptr<float>();
-
-    if (out_dec.has_value()) {
-        TORCH_CHECK(out_dec->is_cuda() && out_dec->device() == X_raw.device() &&
-                    out_dec->dtype() == torch::kFloat32 && out_dec->dim() == X_raw.dim() &&
-                    out_dec->sizes() == X_raw.sizes() && out_dec->stride(is_3d ? 2 : 1) == 1,
-                    tag, ": out_dec must match X_raw shape/device with stride(-1)==1");
-        ldlq.out_dec = out_dec->data_ptr<float>();
-        ldlq.dec_row_stride = out_dec->stride(is_3d ? 1 : 0);
-        ldlq.dec_batch_stride = is_3d ? out_dec->stride(0) : 0;
-    }
-    if (diff_out.has_value()) {
-        TORCH_CHECK(diff_out->is_cuda() && diff_out->device() == X_raw.device() &&
-                    diff_out->dtype() == torch::kFloat32 && diff_out->dim() == X_raw.dim() &&
-                    diff_out->sizes() == X_raw.sizes() && diff_out->stride(is_3d ? 2 : 1) == 1,
-                    tag, ": diff_out must match X_raw shape/device with stride(-1)==1");
-        ldlq.diff_out = diff_out->data_ptr<float>();
-        ldlq.diff_row_stride = diff_out->stride(is_3d ? 1 : 0);
-        ldlq.diff_batch_stride = is_3d ? diff_out->stride(0) : 0;
-    }
-    if (status_acc.has_value()) {
-        TORCH_CHECK(status_acc->is_cuda() && status_acc->device() == X_raw.device() &&
-                    status_acc->dtype() == torch::kInt32 && status_acc->numel() == 1 &&
-                    status_acc->is_contiguous(),
-                    tag, ": status_acc must be CUDA int32[1]");
-        ldlq.status_acc = status_acc->data_ptr<int32_t>();
-    }
-
-    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
-    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
-    at::Tensor best_states;
-    if (out_states.has_value()) {
-        if (is_3d) {
-            TORCH_CHECK(out_states->is_cuda() && out_states->device() == X_raw.device() &&
-                        out_states->dtype() == torch::kInt64 && out_states->dim() == 3 &&
-                        out_states->size(0) == B_exp && out_states->size(1) == tiles_per_exp &&
-                        out_states->size(2) == 32 && out_states->stride(2) == 1,
-                        tag, ": out_states must be CUDA int64 [B_exp, m//16, 32] with stride(2)==1");
-            ldlq.st_batch_stride = out_states->stride(0);
-            ldlq.st_tile_stride = out_states->stride(1);
-        } else {
-            TORCH_CHECK(out_states->is_cuda() && out_states->device() == X_raw.device() &&
-                        out_states->dtype() == torch::kInt64 && out_states->dim() == 2 &&
-                        out_states->size(0) == B && out_states->size(1) == 32 &&
-                        out_states->stride(1) == 1,
-                        tag, ": out_states must be CUDA int64 [B, 32] with stride(1)==1");
-            ldlq.st_tile_stride = out_states->stride(0);
-            ldlq.st_batch_stride = 0;
-        }
-        best_states = *out_states;
-    } else {
-        if (is_3d) {
-            best_states = torch::empty({B_exp, tiles_per_exp, 32}, opts_i64);
-            ldlq.st_batch_stride = tiles_per_exp * 32;
-            ldlq.st_tile_stride = 32;
-        } else {
-            best_states = torch::empty({B, 32}, opts_i64);
-            ldlq.st_tile_stride = 32;
-            ldlq.st_batch_stride = 0;
-        }
-    }
-
-    if (B == 0) {
-        at::Tensor empty_stat = (ldlq.status_acc != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
-        return {best_states, empty_stat};
-    }
-
-    at::Tensor status_ret = (ldlq.status_acc != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
-    int* stat_write_p = (ldlq.status_acc != nullptr) ? nullptr : status_ret.data_ptr<int32_t>();
-
-    encode_tiles_core(
-        nullptr, X_raw.device(), B, 32, K, starts, mode, V, L, kS_c,
-        f_bits, sc, delta, max_c, centre, unit,
-        best_states.data_ptr<int64_t>(), stat_write_p, ldlq);
-    return {best_states, status_ret};
 }
 
 std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
@@ -4383,10 +3918,66 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
     c10::optional<at::Tensor> diff_out,
     c10::optional<at::Tensor> status_acc
 ) {
-    TORCH_CHECK(X_raw.dim() == 2, "fitq2_v8_fused.encode_tiles_ldlq: X_raw must be CUDA float32 [M, 16]");
-    return encode_tiles_ldlq_strided(
-        X_raw, s_row, K, starts, mode, V, L, kS_c, f_bits, sc, delta, max_c, centre, unit,
-        out_dec, diff_out, status_acc, c10::nullopt);
+    Fitq2LdlqValidated lv = fitq2_validate_ldlq_inputs(
+        X_raw, s_row, K, starts, mode, V, L, kS_c, f_bits, max_c,
+        /*expected_V=*/8, /*max_c_limit=*/255, /*require_l32_f0=*/true,
+        out_dec, diff_out, status_acc, "fitq2_v8_fused.encode_tiles_ldlq"
+    );
+    const int64_t B = lv.B;
+
+    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
+    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
+    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X_raw.device());
+    at::Tensor best_states = torch::empty({B, 32}, opts_i64);
+    if (B == 0) {
+        at::Tensor empty_stat = (lv.status_acc_p != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
+        return {best_states, empty_stat};
+    }
+
+    c10::cuda::CUDAGuard device_guard(X_raw.device());
+    const int dev = X_raw.get_device();
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
+
+    at::Tensor x_scaled_buf;
+    at::Tensor stat_buf;
+    {
+        std::lock_guard<std::mutex> lk(g_v8_mu);
+        V8Workspace& ws = g_v8_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
+        fitq2_ensure_1d(ws.x_ldlq_buf, B * 256, opts_f32);
+        x_scaled_buf = ws.x_ldlq_buf;
+        if (lv.status_acc_p != nullptr) {
+            fitq2_ensure_1d(ws.stat_tmp, B, opts_i32);
+            stat_buf = ws.stat_tmp;
+        }
+    }
+    at::Tensor status_ret = (lv.status_acc_p != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
+    int* stat_write_p = (lv.status_acc_p != nullptr) ? stat_buf.data_ptr<int32_t>() : status_ret.data_ptr<int32_t>();
+
+    const int64_t total_elems = B * 256;
+    const int io_grid = (int)((total_elems + 255) / 256);
+    fitq2_ldlq_scale_in_kern<0><<<io_grid, 256, 0, stream>>>(
+        lv.X_use.data_ptr<float>(), lv.sr.data_ptr<float>(), x_scaled_buf.data_ptr<float>(),
+        total_elems, lv.x_row_stride);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+
+    encode_tiles_core(
+        x_scaled_buf.data_ptr<float>(), X_raw.device(), B, 32, K, starts, mode, V, L, kS_c,
+        f_bits, sc, delta, max_c, centre, unit,
+        best_states.data_ptr<int64_t>(), stat_write_p);
+
+    if (lv.out_dec_p != nullptr || lv.diff_out_p != nullptr) {
+        const int d_grid = (int)((B * 32 + 255) / 256);
+        fitq2_v8_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
+            best_states.data_ptr<int64_t>(), lv.X_use.data_ptr<float>(), lv.sr.data_ptr<float>(),
+            lv.out_dec_p, lv.diff_out_p, stat_write_p, lv.status_acc_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
+            lv.x_row_stride, lv.dec_row_stride);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    } else if (lv.status_acc_p != nullptr) {
+        const int s_grid = (int)((B + 255) / 256);
+        fitq2_status_acc_kern<0><<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, lv.status_acc_p);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+    }
+    return {best_states, status_ret};
 }
 
 at::Tensor decode(
@@ -4433,14 +4024,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("centre"), py::arg("unit"),
           py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
           py::arg("status_acc") = c10::nullopt);
-    m.def("encode_tiles_ldlq_strided", &encode_tiles_ldlq_strided,
-          "Fused 2D/3D strided 16x16 LDLQ scale/encode/dequant/diff FITQ 2.0-dev V=8 encoder",
-          py::arg("X_raw"), py::arg("s_row"), py::arg("K"), py::arg("starts"),
-          py::arg("mode"), py::arg("V"), py::arg("L"), py::arg("kS_c"),
-          py::arg("f_bits"), py::arg("sc"), py::arg("delta"), py::arg("max_c"),
-          py::arg("centre"), py::arg("unit"),
-          py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
-          py::arg("status_acc") = c10::nullopt, py::arg("out_states") = c10::nullopt);
     m.def("decode", &decode, "FITQ 2.0-dev u8 decoder");
     m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
 }

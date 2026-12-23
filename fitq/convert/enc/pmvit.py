@@ -42,7 +42,7 @@ _ENCODE_TLS = threading.local()
 # Standing spot-check of the fast fused kernels against the reference encoder (kernel='generic'):
 # every SPOT_CALLS-th call (or seqhash % SPOT_EVERY == 0), re-encodes a seeded sample on fitq2_enc;
 # 0 = off (tests only).
-SPOT_CALLS = 8192
+SPOT_CALLS = 512
 SPOT_SEQS = 128
 SPOT_SEED = 20261114
 SPOT_RULES = ("calls", "seqhash")
@@ -467,27 +467,14 @@ class PMCode:
         return False
 
     def ldlq_fused_ok(self, X_raw, keep=None) -> bool:
-        """True when row-major 16x16 LDLQ fused scale/encode/dequant/diff kernel can run directly on ``X_raw``
-        (2D ``[M, 16]`` or 3D strided ``[B_exp, m, 16]`` with ``stride(-1) == 1``)."""
+        """True when row-major 16x16 LDLQ fused scale/encode/dequant/diff kernel can run directly on ``X_raw``."""
         if not (X_raw.is_cuda and X_raw.dtype == torch.float32):
             return False
         if not self.is_fitq2 or self.fitq2 is None or self.kernel != "auto":
             return False
         if max_smem_optin(X_raw.device) < FITQ2_FUSED_MAX_SMEM_BYTES:
             return False
-        if X_raw.dim() == 2:
-            if X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
-                return False
-        elif X_raw.dim() == 3:
-            if (
-                X_raw.shape[2] != 16
-                or X_raw.shape[0] <= 0
-                or X_raw.shape[1] <= 0
-                or (X_raw.shape[1] % 16) != 0
-                or X_raw.stride(2) != 1
-            ):
-                return False
-        else:
+        if X_raw.dim() != 2 or X_raw.shape[1] != 16 or X_raw.shape[0] <= 0 or (X_raw.shape[0] % 16) != 0:
             return False
         K_eff = self.keep if keep is None else int(keep)
         if not (1 <= K_eff <= 2048) or int(self.starts) not in (1, 2, 4):
@@ -508,20 +495,13 @@ class PMCode:
         *,
         out_dec: torch.Tensor | None = None,
         diff_out: torch.Tensor | None = None,
-        out_states: torch.Tensor | None = None,
         keep: int | None = None,
     ) -> torch.Tensor:
         """Fused row-major 16x16 LDLQ scale, tail-biting trellis encode (with multi-start), scaled dequant
-        into ``out_dec``, optional fused ``diff_out`` (``X_raw - out_dec``), optional in-place strided
-        ``out_states``, and 1-sync device ``status_acc``. Supports 2D ``[M, 16]`` and 3D strided
-        ``[B_exp, m, 16]`` inputs. Preserves standing spot-checks against the reference encoder."""
+        into ``out_dec``, optional fused ``diff_out`` (``X_raw - out_dec``), and 1-sync device ``status_acc``.
+        Preserves standing spot-checks against the reference encoder."""
         K = keep or self.keep
-        if X_raw.dim() == 2:
-            B = X_raw.shape[0] // 16
-        elif X_raw.dim() == 3:
-            B = X_raw.shape[0] * (X_raw.shape[1] // 16)
-        else:
-            raise ValueError(f"encode_ldlq_fused expects 2D [M, 16] or 3D [B_exp, m, 16], got shape {tuple(X_raw.shape)}")
+        B = (X_raw.shape[0] // 16) if X_raw.dim() == 2 else X_raw.shape[0]
         n_steps = 256 // self.V
         ctx = current_deferred_status()
         acc = ctx.status_acc_for(X_raw.device, self.name, self.end) if ctx is not None else None
@@ -531,28 +511,13 @@ class PMCode:
             "fitq2_v4_fused" if self.V == 4 else
             ("fitq2_v8_fused" if self.V == 8 else "fitq2_v16_fused")
         )
-        ext = load(ext_name)
-        use_strided = (
-            X_raw.dim() == 3
-            or out_states is not None
-            or (diff_out is not None and not diff_out.is_contiguous())
+        st, status = load(ext_name).encode_tiles_ldlq(
+            X_raw, s_row, int(K), int(self.starts),
+            mode_id, int(self.V), int(self.L), int(self.kS_c),
+            int(self.f_bits), int(self.sc), int(self.delta), int(f2["max_c"]),
+            float(self.centre), float(self.unit),
+            out_dec, diff_out, acc,
         )
-        if use_strided:
-            st, status = ext.encode_tiles_ldlq_strided(
-                X_raw, s_row, int(K), int(self.starts),
-                mode_id, int(self.V), int(self.L), int(self.kS_c),
-                int(self.f_bits), int(self.sc), int(self.delta), int(f2["max_c"]),
-                float(self.centre), float(self.unit),
-                out_dec, diff_out, acc, out_states,
-            )
-        else:
-            st, status = ext.encode_tiles_ldlq(
-                X_raw, s_row, int(K), int(self.starts),
-                mode_id, int(self.V), int(self.L), int(self.kS_c),
-                int(self.f_bits), int(self.sc), int(self.delta), int(f2["max_c"]),
-                float(self.centre), float(self.unit),
-                out_dec, diff_out, acc,
-            )
         if acc is None and bool((status != 0).any()):
             _check_status(status, f"{self.name} pass 2 ({self.end})")
 
@@ -579,11 +544,10 @@ class PMCode:
             else:
                 Xi = X_scaled[i]
             ref = self._reference()._encode(Xi, keep, None)
-            st_flat = st.reshape(B, n_steps)
             with _STATE_LOCK:
                 self.stats["spot_checked"] += int(i.numel())
                 COUNTS["spot_checked"] += int(i.numel())
-            if not torch.equal(ref, st_flat[i]):
+            if not torch.equal(ref, st[i]):
                 with _STATE_LOCK:
                     self.stats["spot_mismatch"] += 1
                     COUNTS["spot_mismatch"] += 1
@@ -596,13 +560,8 @@ class PMCode:
                 )
                 if X_scaled is None:
                     X_scaled = (X_raw.reshape(B, 16, 16) / s_row.reshape(B, 16, 1)).reshape(B, n_steps, self.V)
-                ref_all = self._reference()._encode(X_scaled, keep, None)
-                if out_states is not None:
-                    out_states.copy_(ref_all.reshape_as(out_states))
-                    st = out_states
-                else:
-                    st = ref_all.reshape_as(st)
-                dec_s = self.decode(ref_all).reshape(B, 16, 16) * s_row.reshape(B, 16, 1)
+                st = self._reference()._encode(X_scaled, keep, None)
+                dec_s = self.decode(st).reshape(B, 16, 16) * s_row.reshape(B, 16, 1)
                 if out_dec is not None:
                     out_dec.copy_(dec_s.reshape_as(out_dec))
                 if diff_out is not None:
@@ -612,21 +571,6 @@ class PMCode:
             self.stats["seqs"] += B
             COUNTS["seqs"] += B
         return st
-
-    def encode_ldlq_strided(
-        self,
-        X_raw: torch.Tensor,
-        s_row: torch.Tensor,
-        *,
-        out_dec: torch.Tensor | None = None,
-        diff_out: torch.Tensor | None = None,
-        out_states: torch.Tensor | None = None,
-        keep: int | None = None,
-    ) -> torch.Tensor:
-        """Zero-copy 2D/3D strided LDLQ entry point (delegates to ``encode_ldlq_fused``)."""
-        return self.encode_ldlq_fused(
-            X_raw, s_row, out_dec=out_dec, diff_out=diff_out, out_states=out_states, keep=keep,
-        )
 
     def _spot_eligible_cached(self, device: torch.device) -> bool:
         if self.kernel == "generic":
