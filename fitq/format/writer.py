@@ -962,54 +962,15 @@ class ExactStream:
     dtype: str | None = None
 
     def scan(self, names, dst=None, planned=None):
-        entry = dict(kind="exact", shape=list(self.shape), dtype=self.dtype or "F32",
-                     layer=names.layer_of(self.name), role=self.role)
-        limit = part_sizes(entry)["data"]
-        if limit <= 0 or any(d <= 0 for d in self.shape):
-            raise HxFormatError(f"{self.name}: invalid exact shape {self.shape}")
-        if dst is not None:
-            if dict(entry, dtype=planned["dtype"]) != planned:
-                raise HxFormatError(f"{self.name}: exact stream metadata changed")
-            limit = part_sizes(planned)["data"]
-        full, narrow = hashlib.sha256(), hashlib.sha256()
-        count = 0
-        if self.dtype is not None:
-            if self.source.nbytes != limit or (planned and self.dtype != planned["dtype"]):
-                raise HxFormatError(f"{self.name}: exact stream extent or dtype changed")
-            for buf in _iter_disk_part_chunks(self.source):
-                full.update(buf)
-                count += len(buf)
-                if dst is not None:
-                    dst.write(buf)
-                del buf
-        else:
-            eligible = True
-            for rows in self.source():
-                if rows.dtype != torch.float32 or tuple(rows.shape[1:]) != self.shape[1:]:
-                    raise HxFormatError(f"{self.name}: invalid exact row block")
-                bf = rows.to(torch.bfloat16)
-                eligible = eligible and bool(torch.isfinite(bf).all())
-                if dst is None:
-                    full.update(_as_bytes(rows))
-                    if eligible:
-                        narrow.update(_as_bytes(bf))
-                    count += rows.numel() * rows.element_size()
-                else:
-                    buf = _as_bytes(bf if planned["dtype"] == "BF16" else rows)
-                    count += buf.nbytes
-                    if count > limit:
-                        raise HxFormatError(f"{self.name}: oversized exact stream")
-                    full.update(buf)
-                    dst.write(buf)
-                    del buf
-                del rows, bf
-            if eligible:
-                entry["dtype"] = "BF16"
-                if dst is None:
-                    full = narrow
-        if count != limit:
-            raise HxFormatError(f"{self.name}: wrong exact byte count {count}, expected {limit}")
-        return self.name, entry, part_sizes(entry), full.hexdigest()
+        from fitq.format.exact_stream import resolve_exact_workers, scan_exact_stream
+        return scan_exact_stream(
+            self,
+            names,
+            dst=dst,
+            planned=planned,
+            chunk_bytes=_STREAM_CHUNK_BYTES,
+            pipeline=(dst is None and resolve_exact_workers() >= 2),
+        )
 
 
 class _DirectPhase(str, Enum):
@@ -1067,6 +1028,34 @@ class DirectWriter:
             return self.plan_planned(rec.name, dict(rec.entry), sizes, rec.sha256)
         name, e, parts = encode_record(rec, self.names)
         return self.plan_planned(name, e, {p: parts[p].nbytes for p in parts}, _parts_sha256(parts))
+
+    def plan_many(self, records, *, workers: int | None = None) -> list[str]:
+        """Plan an iterable of records, hashing ``ExactStream``s in parallel across bounded worker threads."""
+        from fitq.format.exact_stream import plan_exact_streams
+
+        self._require(_DirectPhase.PLANNING, "plan")
+        ordered: list[str] = []
+        pending: list[ExactStream] = []
+        pending_names: set[str] = set()
+        for rec in records:
+            if isinstance(rec, ExactStream):
+                if rec.name in self.entries or rec.name in pending_names:
+                    raise HxFormatError(f"tensor {rec.name!r} added twice")
+                pending_names.add(rec.name)
+                pending.append(rec)
+                ordered.append(rec.name)
+            else:
+                rec_name = rec.key if isinstance(rec, SignVector) else getattr(rec, "name", None)
+                if rec_name in pending_names:
+                    raise HxFormatError(f"tensor {rec_name!r} added twice")
+                name = self.plan(rec)
+                if name in pending_names:
+                    raise HxFormatError(f"tensor {name!r} added twice")
+                ordered.append(name)
+        if pending:
+            for item in plan_exact_streams(pending, self.names, workers=workers, chunk_bytes=_STREAM_CHUNK_BYTES):
+                self.plan_planned(*item)
+        return ordered
 
     def plan_planned(self, name: str, e: dict, sizes: dict, sha: str) -> str:
         """plan() of a record encoded elsewhere (WritePool): its entry, part sizes and sha256."""
@@ -1146,11 +1135,27 @@ class DirectWriter:
     def put(self, rec) -> str:
         self._require(_DirectPhase.WRITING, "put")
         if isinstance(rec, ExactStream):
+            from fitq.format.exact_stream import resolve_exact_workers, scan_exact_stream, try_fileno
+
             name = rec.name
             self._check_put(name)
             dst, base = self._dst_for(name)
-            dst.seek(base + self.offs[name]["data"])
-            _, entry, sizes, sha = rec.scan(self.names, dst, self.entries[name])
+            abs_off = base + self.offs[name]["data"]
+            fd = try_fileno(dst)
+            if fd is not None:
+                dst.flush()
+                _, entry, sizes, sha = scan_exact_stream(
+                    rec,
+                    self.names,
+                    dst_fd=fd,
+                    dst_off=abs_off,
+                    planned=self.entries[name],
+                    chunk_bytes=_STREAM_CHUNK_BYTES,
+                    pipeline=(resolve_exact_workers() >= 2),
+                )
+            else:
+                dst.seek(abs_off)
+                _, entry, sizes, sha = rec.scan(self.names, dst, self.entries[name])
             if (entry, sizes, sha) != (self.entries[name], self.sizes[name], self.hashes[name]):
                 raise HxFormatError(f"{name}: exact stream differs from planned bytes")
             self._put.add(name)
@@ -1190,6 +1195,31 @@ class DirectWriter:
         self._check_put(name)
         self._put.add(name)
         return name
+
+    def put_many(self, records, *, workers: int | None = None) -> list[str]:
+        """Put an iterable of records, streaming ``ExactStream``s in parallel via ``os.pwrite`` across bounded threads."""
+        from fitq.format.exact_stream import put_exact_streams
+
+        self._require(_DirectPhase.WRITING, "put")
+        ordered: list[str] = []
+        pending: list[ExactStream] = []
+        pending_names: set[str] = set()
+        for rec in records:
+            if isinstance(rec, ExactStream):
+                self._check_put(rec.name)
+                if rec.name in pending_names:
+                    raise HxFormatError(f"tensor {rec.name!r} put twice")
+                pending_names.add(rec.name)
+                pending.append(rec)
+                ordered.append(rec.name)
+            else:
+                rec_name = rec.key if isinstance(rec, SignVector) else getattr(rec, "name", None)
+                if rec_name in pending_names:
+                    raise HxFormatError(f"tensor {rec_name!r} put twice")
+                ordered.append(self.put(rec))
+        if pending:
+            put_exact_streams(self, pending, workers=workers, chunk_bytes=_STREAM_CHUNK_BYTES)
+        return ordered
 
     def finish(self) -> dict:
         """Finalize shards, compute whole-shard SHA-256s, write index + manifest, and publish atomically."""
@@ -1808,8 +1838,10 @@ class WritePool:
         old = torch.get_num_threads()
         torch.set_num_threads(self.threads)
         try:
-            for r in main(names):
-                (self.w.plan if job == "plan" else self.w.put)(r)
+            if job == "plan":
+                self.w.plan_many(main(names))
+            else:
+                self.w.put_many(main(names))
             names()
         except BaseException:
             with self.res_cond:
@@ -1854,8 +1886,7 @@ class WritePool:
                     got[i], tm = future.result()
                     stats.append(tm)
             # Main records have reserved space and never overlap a source copy.
-            for rec in main(lambda: self.names):
-                self.w.put(rec)
+            self.w.put_many(main(lambda: self.names))
         finally:
             torch.set_num_threads(old)
         self.stats["put"] = stats
