@@ -274,6 +274,7 @@ class FisherHoutAccumulator:
 
     def attach_microbatch_hooks(
         self, cur_p_box: list[int], vm_mb_dev: torch.Tensor | None, *, has_pad: bool,
+        layer_input: torch.Tensor | None = None,
     ) -> list[Any]:
         """Register forward/backward ``H_out`` hooks for the active layer on one micro-batch."""
         if not self._cur_linears:
@@ -286,7 +287,10 @@ class FisherHoutAccumulator:
             def _make_fwd(loc_name: str):
                 def _fh(_m, inp, out):
                     x_in = inp[0] if (isinstance(inp, tuple) and len(inp) > 0 and torch.is_tensor(inp[0])) else None
-                    if not (torch.is_tensor(out) and out.requires_grad and (x_in is None or x_in.requires_grad)):
+                    # autograd.grad(yb, (xb,)) only backprops along paths reaching layer_input (xb); external leaf
+                    # side-inputs (e.g. token-table PLE embeddings with requires_grad=True) are pruned cleanly.
+                    ext_leaf = (x_in is not None and layer_input is not None and x_in.is_leaf and x_in is not layer_input)
+                    if not (torch.is_tensor(out) and out.requires_grad and (x_in is None or x_in.requires_grad) and not ext_leaf):
                         ran_nograd.add(loc_name)
                         return
                     ran_grad.add(loc_name)

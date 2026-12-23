@@ -1567,6 +1567,7 @@ def run_fisher_sensitivity(
                                 if hout_acc is not None:
                                     handles.extend(hout_acc.attach_microbatch_hooks(
                                         cur_p_box, c_vm_dev[i:j, :Si], has_pad=not bool(c_vm[i:j, :Si].all().item()),
+                                        layer_input=xb,
                                     ))
 
                                 if rtap is not None:

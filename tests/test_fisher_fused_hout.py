@@ -413,10 +413,12 @@ def test_fused_hout_skips_nograd_ple_linears_and_refuses_unrun_or_missing_grad(t
     acc.begin_chunk(0, 2, 2, [(0, 0)])
     acc.begin_layer(0, mod)
     cur_p = [0]
-    handles = acc.attach_microbatch_hooks(cur_p, None, has_pad=False)
+    x = torch.randn(2, 4, 8, requires_grad=True)
+    handles = acc.attach_microbatch_hooks(cur_p, None, has_pad=False, layer_input=x)
     try:
-        x = torch.randn(2, 4, 8, requires_grad=True)
-        tok_emb = torch.randn(2, 4, 8)  # requires_grad=False (like PLE lookup table)
+        # External leaf side-input with requires_grad=True (exact Qwen4 PrecomputedNGram behavior):
+        # autograd.grad(y, (x,)) prunes it because it does not depend on layer_input x!
+        tok_emb = torch.randn(2, 4, 8, requires_grad=True)
         y = mod(x, tok_emb)
         torch.autograd.grad(y, (x,), grad_outputs=torch.randn_like(y))
     finally:
@@ -435,10 +437,10 @@ def test_fused_hout_skips_nograd_ple_linears_and_refuses_unrun_or_missing_grad(t
     )
     acc2.begin_chunk(0, 2, 2, [(0, 0)])
     acc2.begin_layer(0, mod)
-    handles2 = acc2.attach_microbatch_hooks([0], None, has_pad=False)
+    x2 = torch.randn(2, 4, 8, requires_grad=True)
+    handles2 = acc2.attach_microbatch_hooks([0], None, has_pad=False, layer_input=x2)
     try:
-        x2 = torch.randn(2, 4, 8, requires_grad=True)
-        _ = mod(x2, torch.randn(2, 4, 8))  # forward only, NO backward!
+        _ = mod(x2, torch.randn(2, 4, 8, requires_grad=True))  # forward only, NO backward!
     finally:
         for h in handles2:
             h.remove()
