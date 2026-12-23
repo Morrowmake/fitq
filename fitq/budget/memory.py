@@ -513,6 +513,7 @@ def estimate_hout_segment(
     n_layers: int,
     hidden_size: int,
     total_params: int = 0,
+    max_layer_params: int = 0,
     is_looped: bool = False,
     has_history: bool = False,
     is_moe: bool = False,
@@ -549,7 +550,9 @@ def estimate_hout_segment(
     if free_vram is None or free_vram <= 0:
         return 1
     d_i = max(1, int(hidden_size))
-    if total_params > 0:
+    if int(max_layer_params) > 0:
+        layer_bytes = max(1, int(max_layer_params) * 2)
+    elif total_params > 0:
         layer_bytes = max(1, (int(total_params) * 2) // n_l)
     else:
         layer_bytes = max(1, d_i * d_i * 12 * 2)

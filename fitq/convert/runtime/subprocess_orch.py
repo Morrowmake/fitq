@@ -165,8 +165,8 @@ def is_unified_memory_gpu_name(name: str | None) -> bool:
     return bool(name and _UNIFIED_GPU_NAME_RX.search(str(name)))
 
 
-def _unified_cuda_free_bytes(idx_s: str) -> int:
-    """Resolve available memory on a unified-memory CUDA GPU from ``/proc/meminfo`` ``MemAvailable`` (with torch fallback)."""
+def _unified_cuda_free_bytes(idx_s: str, *, allow_torch_fallback: bool = True) -> int:
+    """Resolve available memory on a unified-memory CUDA GPU from ``/proc/meminfo`` ``MemAvailable`` (with optional torch fallback)."""
     try:
         from fitq.convert.runner import available_host_ram_bytes
 
@@ -175,7 +175,7 @@ def _unified_cuda_free_bytes(idx_s: str) -> int:
             return int(avail)
     except Exception:
         pass
-    if idx_s.isdigit():
+    if allow_torch_fallback and idx_s.isdigit():
         try:
             import torch
 
@@ -184,6 +184,62 @@ def _unified_cuda_free_bytes(idx_s: str) -> int:
         except Exception:
             pass
     return 0
+
+
+def query_gpu_total_vram_bytes(gpus: list[str] | tuple[str, ...]) -> list[int]:
+    """Query per-GPU total VRAM bytes for physical GPU IDs/UUIDs via ``nvidia-smi`` without initializing CUDA.
+
+    Handles unified-memory GPUs (e.g. NVIDIA GB10 / DGX Spark, Orin, Thor) where ``memory.total``
+    is ``[N/A]`` or shared with host RAM by sizing from ``/proc/meminfo`` without touching ``torch.cuda``.
+    """
+    if not gpus:
+        return []
+    try:
+        r = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.total,name,uuid", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if r.returncode != 0:
+        return []
+    by_id: dict[str, int] = {}
+    by_uuid: dict[str, int] = {}
+    for ln in r.stdout.splitlines():
+        parts = [p.strip() for p in ln.split(",")]
+        if len(parts) < 3:
+            continue
+        idx_s, tot_raw, gpu_name = parts[0], parts[1], parts[2]
+        uuid_s = parts[3] if len(parts) > 3 else ""
+        try:
+            tot_mib = parse_nvidia_smi_mib(tot_raw)
+        except ValueError:
+            continue
+        if tot_mib is None or is_unified_memory_gpu_name(gpu_name):
+            tot_b = _unified_cuda_free_bytes(idx_s, allow_torch_fallback=False)
+            if tot_b <= 0 and tot_mib is not None:
+                tot_b = int(tot_mib) * (1 << 20)
+        else:
+            tot_b = int(tot_mib) * (1 << 20)
+        if tot_b > 0:
+            by_id[idx_s] = tot_b
+            if uuid_s:
+                u = uuid_s.lower()
+                by_uuid[u] = tot_b
+                if u.startswith("gpu-"):
+                    by_uuid[u[4:]] = tot_b
+    out: list[int] = []
+    for gid in gpus:
+        g = str(gid).strip()
+        v = by_id.get(g)
+        if v is None:
+            gl = g.lower()
+            v = by_uuid.get(gl) or (by_uuid.get(gl[4:]) if gl.startswith("gpu-") else None)
+        if v is not None and v > 0:
+            out.append(int(v))
+    return out
 
 
 def query_nvidia_smi_gpus() -> dict[str, tuple[int, tuple[int, int]]]:

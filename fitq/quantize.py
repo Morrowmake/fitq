@@ -80,6 +80,7 @@ from fitq.convert.runtime.subprocess_orch import (
     has_valid_hout_manifest as _has_valid_hout_manifest,
     is_safe_work_dir as _is_safe_work_dir_to_delete,
     parse_gpus as _orch_parse_gpus,
+    query_gpu_total_vram_bytes as _query_gpu_total_vram_bytes,
     query_nvidia_smi_gpus as _query_nvidia_smi_gpus,
     run_parallel_shard_merge as _orch_run_parallel_shard_merge,
     run_stage as _run_stage_subprocess,
@@ -448,7 +449,7 @@ def _hout_cmd(
     model_dir: Path, text_dir: Path, out_dir: Path, device: str, threads: int,
     hout_row_chunk: str, hout_rows: int | None, model_settings: str | None,
     offload_argv: list[str] | None = None, extra: list[str] | None = None,
-    width_map: str | None = None, segment: str | None = None,
+    width_map: str | None = None, segment: str | None = None, no_mtp: bool = False,
 ) -> list[str]:
     argv = [
         "--model", str(model_dir), "--text", str(text_dir), "--out", str(out_dir),
@@ -456,6 +457,8 @@ def _hout_cmd(
         "--experts", "off", "--sums", "split", "--row-chunk", hout_row_chunk,
         "--segment", str(segment) if segment is not None else "auto", "--max-minutes", "0",
     ]
+    if no_mtp:
+        argv.append("--no-mtp")
     if extra:
         argv += extra
     if hout_rows is not None:
@@ -1078,6 +1081,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         h_dim_i = int(info.get("hidden_size") or 4096)
         est_hout_seg = _estimate_hout_segment(
             n_layers=n_layers_i, hidden_size=h_dim_i, total_params=int(total_params or 0),
+            max_layer_params=int(info.get("max_layer_params") or 0),
             is_looped=is_looped, has_history=has_history, is_moe=is_moe,
             max_gram_dim=int(info.get("max_linear_dim") or 0),
             recurrent=has_linear_attention_layers(st, info.get("config")),
@@ -1088,10 +1092,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             is_looped=is_looped, has_history=has_history, hc_mult=hc_mult, carry_mult=carry_mult,
             n_apps=n_apps_i, segment=est_hout_seg,
         )
+        hout_no_mtp = driver_drafter_val in ("omit", "exact")
         hout_argv = _hout_cmd(
             model_dir, hessian_text_dir, hout_dir, stage_device, int(a.threads),
             hout_row_chunk, hout_rows, opts["model_settings"], offload_argv,
-            width_map=effective_width_map, segment=a.hout_segment,
+            width_map=effective_width_map, segment=a.hout_segment, no_mtp=hout_no_mtp,
         )
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         mg_hout = _build_hout_waves_plan(
@@ -1102,7 +1107,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             has_history=has_history, carry_mult=carry_mult, segment=est_hout_seg,
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
-            width_map=effective_width_map, segment_arg=a.hout_segment, keep_work=bool(a.keep_work),
+            width_map=effective_width_map, segment_arg=a.hout_segment, keep_work=bool(a.keep_work), no_mtp=hout_no_mtp,
             per_layer_hout_bytes=(int(info["hout_dense_matrix_bytes"]) // max(1, n_layers_i) if info.get("hout_dense_matrix_bytes") else None))
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -1261,12 +1266,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else:
             n_exp = int(info.get("n_experts") or 0)
             if is_moe and n_exp > 0:
-                from fitq.convert.families._common import cuda_total_vram_bytes, read_moe_dims
+                from fitq.convert.families._common import read_moe_dims
 
                 d_moe, i_moe = read_moe_dims(model_dir, st)
                 d_moe = d_moe or int(info.get("hidden_size") or 0)
-                vrams = [v for gid in gpus if (v := cuda_total_vram_bytes(f"cuda:{gid}" if str(gid).isdigit() else stage_device)) is not None]
-                min_vram = min(vrams) if vrams else cuda_total_vram_bytes(stage_device)
+                # Query total VRAM via nvidia-smi (zero CUDA context in parent; supports physical IDs/UUIDs & unified RAM).
+                vrams = _query_gpu_total_vram_bytes(gpus)
+                min_vram = min(vrams) if vrams else None
                 tap_extra = [
                     "--tap-chunk",
                     str(_compute_moe_tap_chunk(n_exp, len(gpus), hidden_size=d_moe, moe_intermediate_size=i_moe, total_vram_bytes=min_vram)),
@@ -1633,7 +1639,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
             model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
             carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
             offload_argv=list(wpp.get("offload_argv") or ()),
-            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)), per_layer_hout_bytes=wpp.get("per_layer_hout_bytes"))
+            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)), no_mtp=bool(wpp.get("no_mtp", False)), per_layer_hout_bytes=wpp.get("per_layer_hout_bytes"))
         if rebuilt is None:
             st.pop("multi_gpu", None)
         else:

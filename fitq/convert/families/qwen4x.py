@@ -335,11 +335,16 @@ class Qwen4ExpArch(Qwen35Arch):
             yield
             return
         saved = []
+        per_layer_max = (
+            max(1, int(max_bytes) // len(hit))
+            if (max_bytes is not None and int(max_bytes) > 0)
+            else max_bytes
+        )
         try:
             for l in hit:
                 ng = self.ngram(l)
                 saved.append((ng, ng._cache))
-                ng.preload(*ids_list, max_bytes=max_bytes)
+                ng.preload(*ids_list, max_bytes=per_layer_max)
             yield
         finally:
             for ng, prev in saved:

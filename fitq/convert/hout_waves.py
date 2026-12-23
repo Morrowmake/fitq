@@ -38,6 +38,7 @@ def build_hout_waves_plan(
     width_map: str | None = None,
     segment_arg: str | None = None,
     keep_work: bool = False,
+    no_mtp: bool = False,
     per_layer_hout_bytes: int | None = None,
     hout_cmd_fn: Callable[..., list[str]],
     free_disk_bytes_fn: Callable[[Path], int | None],
@@ -93,7 +94,7 @@ def build_hout_waves_plan(
                 "argv": hout_cmd_fn(
                     model_dir, effective_text_dir, sdir, "cuda:0" if gid is not None else stage_device,
                     threads, hout_row_chunk, hout_rows, model_settings, offload_argv, extra,
-                    width_map=width_map, segment=segment_arg,
+                    width_map=width_map, segment=segment_arg, no_mtp=no_mtp,
                 ),
             }
             wave_shards.append(sh_spec)
@@ -123,6 +124,6 @@ def build_hout_waves_plan(
             "seq_len": int(seq_len), "hidden_size": int(hidden_size), "hc_mult": int(hc_mult),
             "has_history": bool(has_history), "carry_mult": carry_mult, "segment": int(max(1, segment)),
             "is_looped": bool(is_looped), "model_settings": model_settings, "offload_argv": list(offload_argv or ()),
-            "width_map": width_map, "segment_arg": segment_arg, "keep_work": bool(keep_work), "per_layer_hout_bytes": per_layer_hout_bytes,
+            "width_map": width_map, "segment_arg": segment_arg, "keep_work": bool(keep_work), "no_mtp": bool(no_mtp), "per_layer_hout_bytes": per_layer_hout_bytes,
         },
     }

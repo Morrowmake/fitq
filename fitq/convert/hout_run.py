@@ -50,6 +50,8 @@ def main():
                    help="assistant-only Fisher mask: auto (default, load kl_mask.pt or infer) | off")
     p.add_argument("--width-map", default=None, metavar="FILE",
                    help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
+    p.add_argument("--no-mtp", action="store_true",
+                   help="skip MTP/drafter H_out capture (when drafter is omitted or stored exact)")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
     a = p.parse_args()
@@ -100,7 +102,8 @@ def main():
             hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                        log=log, experts=a.experts, sums=a.sums,
                        row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
-                       valid_mask=valid_mask, domain_scales=domain_scales, shared_reduce=sr_emitter)
+                       valid_mask=valid_mask, domain_scales=domain_scales, shared_reduce=sr_emitter,
+                       include_mtp=not bool(a.no_mtp))
     except hout.Budget:
         sys.exit(3)
     if fp32_ieee(set_=False) != precision:

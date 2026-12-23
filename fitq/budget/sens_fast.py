@@ -261,3 +261,84 @@ def stage_clean_experts_on_gpu(
         if had_offload_attr:
             ex_mod._offload_experts = orig_offload
         del gu_gpu, dn_gpu
+
+
+def choose_fisher_ple_hoist(
+    arch,
+    sched_layers: list[int],
+    *,
+    n_rem_rows: int,
+    seq_len: int,
+    elem_b: int,
+    dev: torch.device,
+    sh_num: int = 1,
+    max_host_ram_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+    unified_override: bool | None = None,
+) -> tuple[str, int | None]:
+    """Choose host-table PLE/Engram preload scope for ``fisher_sens`` (``'none'|'shard'|'chunk'|'off'``).
+
+    Hoisting ``ple_ctx`` from per-layer (called twice per chunk in ``fwd`` and ``bwd``) to once per shard
+    (or once per chunk when host RAM is tight) eliminates ``2 * n_chunks`` redundant random NVMe gathers
+    from multi-GB host tables while preserving 0-bit exact lookups and bounding RAM on low-RAM & GB10 hosts.
+    """
+    if not hasattr(arch, "ple_cache") or n_rem_rows <= 0 or not sched_layers:
+        return "none", None
+    raw_env = os.environ.get("FITQ_FISHER_PLE_HOIST", "auto").strip().lower()
+    if raw_env in ("0", "false", "no", "off", "layer"):
+        return "off", max_host_ram_bytes
+
+    sched_set = set(int(l) for l in sched_layers)
+    ple_layers: list[int] | None = None
+    est_bytes_per_row: int | None = None
+    el = getattr(arch, "engram_layout", None)
+    if el is not None and getattr(el, "layer_ids", None):
+        ple_layers = [int(l) for l in el.layer_ids if int(l) in sched_set]
+        n_cols = int(getattr(el, "n_cols", 0) or (max(1, int(getattr(el, "max_ngram_size", 3)) - 1) * int(getattr(el, "n_heads", 8))))
+        h_dim = int(getattr(el, "head_dim", 128) or 128)
+        est_bytes_per_row = len(ple_layers) * int(seq_len) * max(1, n_cols) * max(1, h_dim) * max(1, int(elem_b))
+    elif getattr(arch, "ple_layers", None):
+        ple_layers = [int(l) for l in arch.ple_layers if int(l) in sched_set]
+        tc = getattr(arch, "tc", None)
+        n_gram = int(getattr(tc, "ngram_size", 3) or 3)
+        hpn = int(getattr(tc, "heads_per_ngram", 8) or 8)
+        heads = max(1, (n_gram - 1) * hpn)
+        h_dim = int(getattr(tc, "ngram_head_dim", 0) or getattr(tc, "ple_dim", 0) or 128)
+        est_bytes_per_row = len(ple_layers) * int(seq_len) * heads * max(1, h_dim) * max(1, int(elem_b))
+
+    if ple_layers is not None and len(ple_layers) == 0:
+        return "none", None
+
+    is_uni = unified_override
+    if is_uni is None:
+        try:
+            from fitq.convert.runtime.compat import is_unified_memory_device
+
+            is_uni = bool(is_unified_memory_device(dev))
+        except Exception:
+            is_uni = False
+
+    cap_b = int(max_host_ram_bytes) if (max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0) else None
+    if cap_b is None:
+        avail = avail_host_ram_bytes
+        if avail is None:
+            from fitq.convert.runner import available_host_ram_bytes
+
+            avail = available_host_ram_bytes(fallback=None)
+        if avail is not None and int(avail) > 0:
+            cap_b = int(avail)
+
+    if cap_b is not None and cap_b > 0:
+        per_sh = max(1, cap_b // max(1, int(sh_num)))
+        budget_b: int | None = min(4 << 30, per_sh // 10) if is_uni else min(8 << 30, per_sh // 6)
+        budget_b = max(64 << 20, budget_b)
+    else:
+        budget_b = (2 << 30) if is_uni else (4 << 30)
+
+    if raw_env == "shard":
+        return "shard", budget_b
+    if raw_env == "chunk":
+        return "chunk", budget_b
+    if est_bytes_per_row is not None and (est_bytes_per_row * int(n_rem_rows)) <= int(budget_b):
+        return "shard", budget_b
+    return "chunk", budget_b

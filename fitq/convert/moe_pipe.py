@@ -77,7 +77,17 @@ def estimate_moe_layer_calls_bytes(streams: dict, arch, st) -> int:
             n_tok += int(s_obj.ids.shape[0]) * int(s_obj.ids.shape[1])
     if n_tok <= 0:
         return 0
-    d_model = int(getattr(arch, "W", 0) or st.value(arch.tc, "hidden_size") or 0)
+    d_model = 0
+    for kname in ("expert_hidden_size", "hidden_size"):
+        try:
+            v = st.value(arch.tc, kname)
+            if v:
+                d_model = int(v)
+                break
+        except Exception:
+            pass
+    if d_model <= 0:
+        d_model = int(getattr(arch, "D", 0) or getattr(arch, "W", 0) or 0)
     top_k = 0
     for kname in ("num_experts_per_tok", "top_k", "moe_k"):
         try:
@@ -265,8 +275,16 @@ def moe_pipe_effective_window(
         )
     )
     get_disk = free_disk_fn or _default_free_disk_bytes
-    per_disk = max(plan.per_layer_disk_bytes, int(measured_calls_bytes))
-    per_ram = max(plan.per_layer_ram_bytes, per_disk + max(0, int(est_layer_raw_bytes)))
+    per_disk = (
+        max(_MIN_LAYER_CALLS_EST_BYTES, int(int(measured_calls_bytes) * 5 // 4))
+        if int(measured_calls_bytes) > 0
+        else int(plan.per_layer_disk_bytes)
+    )
+    per_ram = (
+        per_disk + max(0, int(est_layer_raw_bytes))
+        if int(measured_calls_bytes) > 0
+        else max(plan.per_layer_ram_bytes, per_disk + max(0, int(est_layer_raw_bytes)))
+    )
     allowed_extra, lim_reason = _max_extra_slots_by_headroom(
         per_layer_ram_bytes=per_ram,
         per_layer_disk_bytes=per_disk,
@@ -489,6 +507,11 @@ class AsyncPartSaver:
     def flush_key(self, part_dir: Path, key: str) -> None:
         """Flush only if ``(part_dir, key)`` is currently in flight (preserves read-after-write consistency)."""
         if self._inflight is not None and (part_dir, key) in self._inflight[1]:
+            self.flush()
+
+    def flush_dir(self, part_dir: Path) -> None:
+        """Flush only if any in-flight part write targets ``part_dir`` (avoids missing a just-finished layer)."""
+        if self._inflight is not None and any(d == part_dir for d, _k in self._inflight[1]):
             self.flush()
 
     def submit(

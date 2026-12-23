@@ -1169,6 +1169,8 @@ def run_fisher_sensitivity(
         shared_expert_store = None
         shx_prepop = None
         act_spill = None
+        shard_ple_stack = contextlib.ExitStack()
+        chunk_ple_stack = contextlib.ExitStack()
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
@@ -1333,7 +1335,17 @@ def run_fisher_sensitivity(
                     flush=True,
                 )
 
+            from fitq.budget.sens_fast import choose_fisher_ple_hoist
+
+            sched_layers = list(dict.fromkeys(l_i for l_i, _ in sched))
+            ple_mode, ple_budget_b = choose_fisher_ple_hoist(
+                arch, sched_layers, n_rem_rows=max(0, B - done_rows), seq_len=S, elem_b=elem_b,
+                dev=dev, sh_num=sh_num, max_host_ram_bytes=eff_max_host_ram,
+            )
+            if ple_mode == "shard" and done_rows < B:
+                shard_ple_stack.enter_context(ple_ctx(arch, sched_layers, ids[done_rows:B], max_bytes=ple_budget_b))
             for chunk_idx, c0 in enumerate(chunk_starts):
+                chunk_ple_stack.close()
                 t_c0 = time.monotonic()
                 c1 = min(B, c0 + chunk_rows)
                 Bc = c1 - c0
@@ -1343,6 +1355,8 @@ def run_fisher_sensitivity(
                 c_vm = vm_full[c0:c1, :Sc].contiguous()
                 c_gids = my_pos[c0:c1]
                 c_dom_ids = [dom_to_idx[row_domains[i]] for i in range(c0, c1)]
+                if ple_mode == "chunk":
+                    chunk_ple_stack.enter_context(ple_ctx(arch, sched_layers, c_ids, max_bytes=ple_budget_b))
 
                 # 1. Forward pass: store exact ragged CPU states per application
                 with torch.no_grad():
@@ -1361,7 +1375,7 @@ def run_fisher_sensitivity(
                                 act_spill.put(app_idx, h_cur)
                             else:
                                 app_in_cpu[app_idx] = h_cur.detach().cpu()
-                        with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
+                        with (ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram) if ple_mode == "off" else contextlib.nullcontext()):
                             lmod = prefetcher.build(l_i, nxt_l)
                             if shx_prepop is not None and app_idx + 1 < A:
                                 nxt_shx_l = sched[app_idx + 1][0]
@@ -1445,7 +1459,7 @@ def run_fisher_sensitivity(
                     l_units = units_by_layer.get(l_i, [])
                     ls = str(l_i)
 
-                    with ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram):
+                    with (ple_ctx(arch, [l_i], c_ids, max_bytes=eff_max_host_ram) if ple_mode == "off" else contextlib.nullcontext()):
                         lmod = prefetcher.build(l_i, prev_l)
                         if is_moe:
                             _set_experts(arch, lmod, "grouped_seq" if dev.type == "cuda" else "loop")
@@ -1734,6 +1748,7 @@ def run_fisher_sensitivity(
                             dense_mod_map,
                             expert_units,
                         )
+                chunk_ple_stack.close()
                 del G_cur
                 if shared_expert_store is not None:
                     shared_expert_store.evict_standin_blobs()
@@ -1757,8 +1772,11 @@ def run_fisher_sensitivity(
                         f"elapsed={t_c1 - t_run0:.1f}s",
                         flush=True,
                     )
+            shard_ple_stack.close()
             del W_head, head_dW, standin_cache_cpu, w_dn_col_cache
         finally:
+            chunk_ple_stack.close()
+            shard_ple_stack.close()
             if shx_prepop is not None:
                 shx_prepop.close()
             if act_spill is not None:

@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import tempfile
 import time
 
@@ -29,7 +30,12 @@ def receipt(files, signature, manifest, *, publish=False):
     try:
         if publish:
             directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-        st = directory.stat()
+        st = directory.lstat()
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+            return False
+        if publish and (st.st_mode & 0o077):
+            os.chmod(directory, 0o700)
+            st = directory.lstat()
         if st.st_mode & 0o022 or st.st_uid != os.getuid():
             return False
         now = time.time_ns()
