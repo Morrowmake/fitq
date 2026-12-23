@@ -83,10 +83,8 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
 - **Best Quality vs. Faster Turnaround:**
   - **Best Quality (Standard — recommended):** Runs the full two-sided precision matching; takes longer, delivers the highest accuracy.
   - **Faster Turnaround (`--fast-conversion`):** Cuts conversion time substantially (on MoE skips the slower output-gradient pass and uses a lighter sensitivity scan; on Dense uses faster search beams) with a modest quality trade-off.
-  - **Honest ETAs (never invent memorized times):** Explain what drives runtime (model size, GPU speed, GPU count with `--gpus auto`). If they want a real ETA before committing to a long run, offer an optional **~1–2 min 1-layer timing probe**:
-    1. `python -m fitq.text.ingest --model <MODEL> --out <TMP_CALIB>`
-    2. `python -m fitq.convert.driver --model <MODEL> --text <TMP_CALIB> --bits 4 --layers 0 --out <TMP_PROBE>`
-    3. Extrapolate transparently from the measured per-layer time and delete the temp folders.
+  - **Honest ETAs (never invent memorized times):** Explain what drives runtime (model size, GPU speed, GPU count with `--gpus auto`). Before committing to a long run, explicitly offer the built-in **~1–2 min real-hardware timing probe**:
+    - `fitq plan <MODEL> <their options> --time-probe` *(include `--heal`, `--fast-conversion`, `--personalize`, `--table`, `--gpus`, etc. so every active stage—including detected heal residency mode—is measured on their actual hardware and all temp scratch is auto-cleaned)*.
 - **Zero-Size Accuracy Polish (`--heal`):**
   - Opt-in `+0 B` post-quantization polish that tunes row scales against the original model (adds **zero** bytes to disk or GPU memory; includes a general-ability safety check + reversible rollback sidecar when personalized).
   - **When to recommend it:** Generally recommend healing for **`< 3 bpw`** checkpoints (materially improves accuracy and performance) **or any Personalized checkpoint** (improves performance on the user's own workloads). Always present it as the user's choice on the Go screen, and let them know that **if they skip healing now, they can always run it later on the finished checkpoint** (`fitq heal <ORIG> <OUT> --in-place`).
@@ -109,10 +107,10 @@ Once you understand the user's intent and have agreed on the choices, **STOP bef
 | **Extras:** `--vision fq6`, `--drafter fq6` *(only list parts present)* | Full image support + built-in fast drafting included (~`1 GB` on disk, zero extra GPU text VRAM) |
 | **Quality & Polish:** Standard 2-sided *(or `--fast-conversion`)*; `--heal` (`+0 B`) *(recommended for `< 3 bpw` or Personalized; optional)* | Maximum accuracy; zero-size polish improves quality with no extra VRAM or disk—your choice now, and if you skip it you can always heal the finished model later |
 | **Portability & Disk:** Multi-GPU safe (`Native TP`), `~51 GB` final folder, `~120 GB` free needed | Ready for 1+ GPUs or uploading; full crash-resume protection enabled |
-| **Runtime & Verification:** Honest ETA (or offer 2-min probe) + `fitq verify` *(+ `fitq eval` only if requested)* | Verified byte-for-byte intact before declaring done; optional accuracy eval available on request |
+| **Runtime & Verification:** Honest ETA (or offer `fitq plan <MODEL> <options> --time-probe`) + `fitq verify` *(+ `fitq eval` only if requested)* | Optional ~1–2 min real-hardware probe for a stage-by-stage ETA before starting; verified byte-for-byte intact before declaring done; optional accuracy eval available on request |
 
-Show the **exact CLI command** cleanly right below the table for transparency, then ask explicitly:
-> **"Does this match what you want? Are we good to proceed?"**
+Show the **exact CLI command** cleanly right below the table for transparency, then offer the optional timing probe (`fitq plan <MODEL> <their options> --time-probe`, including `--heal` if selected) if they want a measured runtime estimate first, and ask explicitly:
+> **"Want me to run a quick ~1–2 min hardware timing probe first, or are we good to proceed?"**
 
 **Do not launch the conversion until the user gives the green light.**
 
@@ -148,10 +146,11 @@ Before declaring the job complete:
 ## Reference: Everyday & Power-User CLI Commands (For Agent Lookup)
 
 ```bash
-# Inspect & plan (zero weight load)
+# Inspect & plan (zero weight load; add --time-probe for a ~1-2 min real-hardware ETA)
 fitq probe --json
 fitq plan <MODEL> --json
 fitq plan <MODEL> --bpw 3.2
+fitq plan <MODEL> --bpw 3.2 --heal --time-probe
 
 # All-Rounder conversions (`fitq convert` and `fitq quantize` are aliases; add --eval only if requested)
 fitq convert <MODEL> <OUT> --bpw 3.5

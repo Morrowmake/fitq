@@ -339,8 +339,28 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     p.add_argument("--model", default=None, help=argparse.SUPPRESS)
     g_adv = p.add_argument_group("Advanced")
     add_targeting_arguments(p, hw_group=g_core, opt_group=g_core, adv_group=g_adv, show_all=show_all)
+    g_core.add_argument("--time-probe", action="store_true",
+                        help="Run a quick real-hardware timing probe (~1-2 min) to estimate stage-by-stage runtime")
+    g_core.add_argument("--heal", action="store_true",
+                        help="Include optional +0 B accuracy healing in the --time-probe ETA")
+    g_core.add_argument("--calib", dest="text", action="append", default=None, metavar="FILE",
+                        help="Custom calibration data for --time-probe (default: bundled 7-domain pack)")
+    g_core.add_argument("--gpus", default="auto", metavar="auto|IDS",
+                        help="GPUs to plan/probe for: auto (default: all visible GPUs) or comma-separated IDs (e.g. 0,1)")
     g_core.add_argument("--json", action="store_true", dest="as_json", help="Emit full plan as JSON")
     g_core.add_argument("--help-all", action="store_true", help=argparse.SUPPRESS)
+    g_adv.add_argument("--time-probe-rows", type=int, default=4, metavar="N",
+                       help=H("Calibration rows used by --time-probe (default: 4)"))
+    g_adv.add_argument("--starts", type=int, default=None, choices=[1, 2, 4],
+                       help=H("Cyclic multi-start count for convert / --time-probe (default: 1)"))
+    g_adv.add_argument("--device", default="auto",
+                       help=H("Compute device for --time-probe: auto (default), cuda, mps, or cpu"))
+    g_adv.add_argument("--seq-len", default="2048", metavar="auto|N",
+                       help=H("Calibration sequence length for --time-probe (default: 2048)"))
+    g_adv.add_argument("--calib-rows", type=int, default=None,
+                       help=H("Target base calibration rows for --time-probe ETA scaling (default: auto)"))
+    g_adv.add_argument("--trust-remote-code", action="store_true",
+                       help=H("Allow custom HF model/tokenizer code during --time-probe"))
     g_adv.add_argument("--write-map", default=None, metavar="FILE",
                        help=H("Write the planned width-map JSON to FILE"))
     return p
@@ -486,7 +506,7 @@ def _linear_attention_advisory(model_dir: Path, model_settings: str | None) -> s
 def main(argv: list[str] | None = None) -> int:
     a = parser().parse_args(argv)
     try:
-        model_dir = resolve_model_dir(a.model, headers_only=True)
+        model_dir = resolve_model_dir(a.model, headers_only=not bool(getattr(a, "time_probe", False)))
         opts = parse_targeting_options(a)
         _validate_plan_inputs(model_dir, opts)
         no_target = all(opts.get(k) is None for k in ("target_gb", "bpw", "bits"))
@@ -496,7 +516,7 @@ def main(argv: list[str] | None = None) -> int:
 
             info_p = automap.inspect_model(model_dir, model_settings=opts["model_settings"], fmt=DEFAULT_FORMAT)
             all_pinned = is_all_model_roles_pinned(info_p, opts.get("role_widths"))
-        if no_target and not a.write_map and not all_pinned:
+        if no_target and not a.write_map and not all_pinned and not bool(getattr(a, "time_probe", False)):
             bmenu = compute_bitrate_menu(model_dir, opts)
             if a.as_json:
                 print(json.dumps(bmenu, indent=2))
@@ -508,6 +528,35 @@ def main(argv: list[str] | None = None) -> int:
         plan = compute_plan(model_dir, opts)
         if a.write_map:
             automap.write_width_map(plan["width_map"], Path(a.write_map))
+        if bool(getattr(a, "time_probe", False)):
+            from fitq.budget.time_probe import TimeProbeError, format_time_probe_table, run_time_probe
+
+            try:
+                probe_res = run_time_probe(
+                    model_dir,
+                    opts,
+                    plan=plan,
+                    probe_rows=int(getattr(a, "time_probe_rows", 4)),
+                    gpus_spec=getattr(a, "gpus", "auto"),
+                    device=str(getattr(a, "device", "auto") or "auto"),
+                    calib_specs=getattr(a, "text", None),
+                    starts=getattr(a, "starts", None),
+                    heal=bool(getattr(a, "heal", False)),
+                    seq_len=getattr(a, "seq_len", "2048"),
+                    calib_rows=getattr(a, "calib_rows", None),
+                    trust_remote_code=bool(getattr(a, "trust_remote_code", False)),
+                )
+            except TimeProbeError as e:
+                raise PlanError(str(e)) from None
+            if a.as_json:
+                print(json.dumps(probe_res, indent=2))
+            else:
+                print(format_plan_table(plan))
+                print()
+                print(format_time_probe_table(probe_res))
+            if (la_warn := _linear_attention_advisory(model_dir, opts["model_settings"])):
+                print(f"[fitq plan] {la_warn}", file=sys.stderr, flush=True)
+            return 0
     except (PlanError, OSError) as e:
         print(f"fitq plan: {e}", file=sys.stderr)
         return 2

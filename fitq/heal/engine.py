@@ -199,6 +199,7 @@ def plan_vram_config(
     seq_len: int,
     cfg: HealConfig,
     world_size: int = 1,
+    q_bytes_override: tuple[int, int, bool] | None = None,
 ) -> dict[str, Any]:
     """Auto-select ``weight_mode`` (``resident|offload|stream``), ``micro_bs``, ``ckpt_mask``, ``eval_bs``, ``logit_chunk``."""
     wm_req = str(getattr(cfg, "weight_mode", "auto") or "auto").strip().lower()
@@ -206,7 +207,10 @@ def plan_vram_config(
         raise ValueError(f"Invalid weight_mode {wm_req!r}; expected one of {VALID_WEIGHT_MODES}")
     eff_world = max(1, int(world_size))
 
-    q_bytes, n_layers, is_moe = estimate_checkpoint_q_bytes(quant_path)
+    if q_bytes_override is not None:
+        q_bytes, n_layers, is_moe = int(q_bytes_override[0]), max(1, int(q_bytes_override[1])), bool(q_bytes_override[2])
+    else:
+        q_bytes, n_layers, is_moe = estimate_checkpoint_q_bytes(quant_path)
     cfg_raw = json.loads((orig_dir / "config.json").read_text(encoding="utf-8"))
     tc = cfg_raw.get("text_config") or cfg_raw.get("llm_config") or cfg_raw
     D = int(tc.get("hidden_size") or tc.get("d_model") or 4096)
