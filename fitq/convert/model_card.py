@@ -352,11 +352,11 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
 
 
 def _fmt_size(nbytes: int) -> str:
-    gib = float(nbytes) / float(mem.GIB)
-    if gib >= 0.1:
-        return f"{gib:.2f} GiB"
-    mib = float(nbytes) / float(1 << 20)
-    return f"{mib:.1f} MiB"
+    gb = float(nbytes) / float(mem.GIB)
+    if gb >= 0.1:
+        return f"{gb:.2f} GB"
+    mb = float(nbytes) / float(1 << 20)
+    return f"{mb:.1f} MB"
 
 
 def render_model_card(
