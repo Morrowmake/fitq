@@ -1081,6 +1081,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         h_dim_i = int(info.get("hidden_size") or 4096)
         est_hout_seg = _estimate_hout_segment(
             n_layers=n_layers_i, hidden_size=h_dim_i, total_params=int(total_params or 0),
+            max_layer_params=int(info.get("max_layer_params") or 0),
             is_looped=is_looped, has_history=has_history, is_moe=is_moe,
             max_gram_dim=int(info.get("max_linear_dim") or 0),
             recurrent=has_linear_attention_layers(st, info.get("config")),
