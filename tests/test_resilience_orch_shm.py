@@ -131,3 +131,158 @@ def test_shared_experts_edquot_enospc_evict_retry_and_standin_eviction(tmp_path:
     assert created_s is False
     assert torch.equal(priv_s["w"], w0)
     assert not (tmp_path / "shx_tiny_shm" / "L005.striped.tmp").exists()
+
+
+def test_shared_experts_explicit_lifecycle_preserves_active_blobs_on_edquot(tmp_path: Path, monkeypatch):
+    """When max_blobs=None (driver explicit commit-unlink mode), EDQUOT never unlinks active peer blobs."""
+    st = SharedExpertStore(tmp_path / "shx_driver", sig="drv26", is_shm=True, is_lead=True, max_blobs=None)
+    spec = [SharedTensorSpec("w", (4, 8), torch.float32)]
+    w0 = torch.randn(4, 8)
+    w1 = torch.randn(4, 8)
+    st.get_or_create("L002", spec, lambda d: d["w"].copy_(w0))
+    assert (tmp_path / "shx_driver" / "L002.bin").is_file()
+
+    monkeypatch.setattr(
+        se,
+        "_preallocate_fd",
+        lambda fd, n: (_ for _ in ()).throw(OSError(errno.EDQUOT, "Disk quota exceeded")),
+    )
+    monkeypatch.setattr(se.time, "sleep", lambda _s: None)
+    with pytest.warns(RuntimeWarning, match="private CPU buffer"):
+        priv, created = st.get_or_create("L005", spec, lambda d: d["w"].copy_(w1))
+    assert created is False
+    assert torch.equal(priv["w"], w1)
+    assert (tmp_path / "shx_driver" / "L002.bin").is_file()
+
+
+def test_shared_experts_prepop_and_moe_window_respect_shm_quota_and_stream_reservation(tmp_path: Path):
+    """MoE window clamping, prepop headroom, and auto-shm streams never overbook /dev/shm."""
+    from fitq.convert.assembly import resolve_auto_stream_roots
+    from fitq.convert.pipe_accel import effective_moe_window, resolve_moe_window_plan
+    from fitq.convert.shared_experts import SharedExpertPrepopulator
+
+    gib = 1 << 30
+    layer_b = int(25.3 * gib)
+
+    # 1. On 124 GiB /dev/shm (e.g. 100 GiB usrquota) with 25.3 GiB/layer shared experts, clamp window 3 -> 2
+    #    so peak /dev/shm stays <= 3 blobs (2 open + 1 prepop = 75.9 GiB <= 93 GiB).
+    plan_124 = resolve_moe_window_plan(
+        is_moe=True,
+        expert_workers=True,
+        mode="streamed",
+        up_on=False,
+        layer_diag_on=False,
+        looped=False,
+        record_to=None,
+        dense_only=False,
+        n_todo=40,
+        explicit_pipeline=0,
+        est_calls_bytes=20 * gib,
+        est_layer_raw_bytes=layer_b,
+        capd=tmp_path,
+        n_gpus=4,
+        auto_shm_active=False,
+        shared_expert_shm_bytes=layer_b,
+        avail_ram_fn=lambda: 220 * gib,
+        free_disk_fn=lambda _p: 1300 * gib,
+        free_shm_fn=lambda: 124 * gib,
+        total_shm_fn=lambda: 124 * gib,
+        env_enabled=True,
+    )
+    assert plan_124.enabled is True
+    assert plan_124.window == 2
+
+    # 2. On 250 GiB /dev/shm, 25.3 GiB/layer easily fits window=3 + prepop (101 GiB <= 187.5 GiB).
+    plan_250 = resolve_moe_window_plan(
+        is_moe=True,
+        expert_workers=True,
+        mode="streamed",
+        up_on=False,
+        layer_diag_on=False,
+        looped=False,
+        record_to=None,
+        dense_only=False,
+        n_todo=40,
+        explicit_pipeline=0,
+        est_calls_bytes=20 * gib,
+        est_layer_raw_bytes=layer_b,
+        capd=tmp_path,
+        n_gpus=4,
+        auto_shm_active=False,
+        shared_expert_shm_bytes=layer_b,
+        avail_ram_fn=lambda: 400 * gib,
+        free_disk_fn=lambda _p: 1300 * gib,
+        free_shm_fn=lambda: 250 * gib,
+        total_shm_fn=lambda: 250 * gib,
+        env_enabled=True,
+    )
+    assert plan_250.window == 3
+    win_clamped, why_clamped = effective_moe_window(
+        plan_250,
+        measured_calls_bytes=20 * gib,
+        est_layer_raw_bytes=layer_b,
+        capd=tmp_path,
+        shared_expert_shm_bytes=layer_b,
+        avail_ram_fn=lambda: 400 * gib,
+        free_disk_fn=lambda _p: 1300 * gib,
+        free_shm_fn=lambda: 124 * gib,
+        total_shm_fn=lambda: 124 * gib,
+    )
+    assert win_clamped == 2 and why_clamped == "shm_clamped"
+
+    # 3. SharedExpertPrepopulator caps live + prepop <= 75% of tmpfs total on is_shm=True.
+    class _DummyArch:
+        def prepopulate_shared_experts(self, l, store, *, compute_device="cpu"):
+            return True
+
+    st_dir2 = tmp_path / "shx_prepop_gib"
+    st_dir2.mkdir()
+    for nm in ("L002.bin", "L003.bin"):
+        with open(st_dir2 / nm, "wb") as fh:
+            fh.truncate(layer_b)
+    st_pre2 = SharedExpertStore(st_dir2, sig="pre26g", is_shm=True, is_lead=True, max_blobs=None)
+    pre2 = SharedExpertPrepopulator(
+        _DummyArch(),
+        st_pre2,
+        est_layer_bytes=layer_b,
+        shm_free_override=70 * gib,
+        avail_ram_override=200 * gib,
+    )
+    pre2._shm_total_override = 124 * gib
+    assert pre2._has_headroom() is True  # 50.6 + 25.3 = 75.9 <= 93.0 GiB
+    with open(st_dir2 / "L004.bin", "wb") as fh:
+        fh.truncate(layer_b)
+    assert pre2._has_headroom() is False  # 75.9 + 25.3 = 101.2 > 93.0 GiB -> skips cleanly!
+    pre2.close()
+
+    # 4. resolve_auto_stream_roots subtracts shared_experts reservation so /dev/shm is never double-booked.
+    work_d = tmp_path / "work_res"
+    work_d.mkdir()
+    shm_fake = tmp_path / "fake_shm"
+    shm_fake.mkdir()
+    _, shm_picked = resolve_auto_stream_roots(
+        stream_dirs=None,
+        tdir=work_d,
+        work=work_d,
+        sig="s26",
+        est_stream_bytes=20 * gib,  # two_par = 40 GiB
+        shm_root=shm_fake,
+        shm_free_override=90 * gib,
+        shm_reserved_bytes=50 * gib,  # leaves 40 GiB < 40 + 8 GiB headroom -> falls back to disk!
+        avail_ram_override=220 * gib,
+        log=lambda _m: None,
+    )
+    assert shm_picked is None
+    _, shm_picked_ok = resolve_auto_stream_roots(
+        stream_dirs=None,
+        tdir=work_d,
+        work=work_d,
+        sig="s26",
+        est_stream_bytes=20 * gib,  # two_par = 40 GiB
+        shm_root=shm_fake,
+        shm_free_override=120 * gib,
+        shm_reserved_bytes=50 * gib,  # leaves 70 GiB >= 48 GiB -> fits cleanly!
+        avail_ram_override=220 * gib,
+        log=lambda _m: None,
+    )
+    assert shm_picked_ok is not None

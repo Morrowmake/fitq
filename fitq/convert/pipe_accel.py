@@ -75,6 +75,15 @@ def multistream_pack_enabled() -> bool:
     return _env_enabled("FITQ_MULTISTREAM_PACK", True)
 
 
+def _shm_total_bytes(shm_path: Path = Path("/dev/shm")) -> int | None:
+    if not shm_path.exists():
+        return None
+    try:
+        return int(shutil.disk_usage(shm_path).total)
+    except OSError:
+        return None
+
+
 def _shm_free_bytes(shm_path: Path = Path("/dev/shm")) -> int | None:
     if not shm_path.exists():
         return None
@@ -106,9 +115,11 @@ def resolve_moe_window_plan(
     capd: Path,
     n_gpus: int = 2,
     auto_shm_active: bool = False,
+    shared_expert_shm_bytes: int = 0,
     avail_ram_fn: Callable[[], int | None] | None = None,
     free_disk_fn: Callable[[Path], int | None] | None = None,
     free_shm_fn: Callable[[], int | None] | None = None,
+    total_shm_fn: Callable[[], int | None] | None = None,
     ram_reserve_bytes: int = DEFAULT_MOE_PIPE_RAM_RESERVE_BYTES,
     disk_reserve_bytes: int = DEFAULT_MOE_PIPE_DISK_RESERVE_BYTES,
     shm_reserve_bytes: int = DEFAULT_SHM_PIPE_RESERVE_BYTES,
@@ -171,21 +182,35 @@ def resolve_moe_window_plan(
         disk_reserve_bytes=disk_reserve_bytes,
         cap_extra=target_extra,
     )
-    # Guard /dev/shm separately when auto-shm streams or shm-backed capture scratch are active
-    if allowed_extra > 1 and (auto_shm_active or _is_on_shm(capd)):
+    # Guard /dev/shm separately when auto-shm streams, shm-backed capture scratch, or shm-backed shared experts are active
+    shx_shm_b = max(0, int(shared_expert_shm_bytes))
+    if allowed_extra > 1 and (auto_shm_active or _is_on_shm(capd) or shx_shm_b > 0):
         get_shm = free_shm_fn or _shm_free_bytes
         free_shm = get_shm()
         if free_shm is not None:
-            shm_unit = max(1, int(base.per_layer_disk_bytes))
-            shm_headroom = int(free_shm) - int(shm_reserve_bytes) - shm_unit
-            if shm_headroom < 2 * shm_unit:
-                allowed_extra = min(allowed_extra, 1)
-                lim_reason = "shm_clamped"
-            else:
-                shm_slots = shm_headroom // shm_unit
-                if shm_slots < allowed_extra:
-                    allowed_extra = max(1, int(shm_slots))
+            if shx_shm_b > 0:
+                # Cap shared-expert blobs (window open layers + 1 prepop slot) to <= 75% of /dev/shm total
+                # (leaves margin below per-user tmpfs quotas such as 100 GiB on 124 GiB /dev/shm).
+                get_tot = total_shm_fn or _shm_total_bytes
+                tot_shm = get_tot()
+                eff_shm = min(int(free_shm), int(tot_shm * 0.75)) if (tot_shm is not None and tot_shm > 0) else int(free_shm)
+                max_blobs_fit = max(0, (eff_shm - int(shm_reserve_bytes)) // shx_shm_b)
+                # window open blobs + 1 prepop blob <= max_blobs_fit -> extra <= max_blobs_fit - 2
+                shx_extra = max(1, max_blobs_fit - 2) if max_blobs_fit >= 3 else 1
+                if shx_extra < allowed_extra:
+                    allowed_extra = int(shx_extra)
                     lim_reason = "shm_clamped"
+            if allowed_extra > 1 and (auto_shm_active or _is_on_shm(capd)):
+                shm_unit = max(1, int(base.per_layer_disk_bytes))
+                shm_headroom = int(free_shm) - int(shm_reserve_bytes) - shm_unit
+                if shm_headroom < 2 * shm_unit:
+                    allowed_extra = min(allowed_extra, 1)
+                    lim_reason = "shm_clamped"
+                else:
+                    shm_slots = shm_headroom // shm_unit
+                    if shm_slots < allowed_extra:
+                        allowed_extra = max(1, int(shm_slots))
+                        lim_reason = "shm_clamped"
 
     if allowed_extra <= 1:
         return base
@@ -209,9 +234,11 @@ def effective_moe_window(
     est_layer_raw_bytes: int,
     capd: Path,
     auto_shm_active: bool = False,
+    shared_expert_shm_bytes: int = 0,
     avail_ram_fn: Callable[[], int | None] | None = None,
     free_disk_fn: Callable[[Path], int | None] | None = None,
     free_shm_fn: Callable[[], int | None] | None = None,
+    total_shm_fn: Callable[[], int | None] | None = None,
     ram_reserve_bytes: int = DEFAULT_MOE_PIPE_RAM_RESERVE_BYTES,
     disk_reserve_bytes: int = DEFAULT_MOE_PIPE_DISK_RESERVE_BYTES,
     shm_reserve_bytes: int = DEFAULT_SHM_PIPE_RESERVE_BYTES,
@@ -227,20 +254,31 @@ def effective_moe_window(
         ram_reserve_bytes=ram_reserve_bytes,
         disk_reserve_bytes=disk_reserve_bytes,
     )
-    if win > 2 and (auto_shm_active or _is_on_shm(capd)):
+    shx_shm_b = max(0, int(shared_expert_shm_bytes))
+    if win > 2 and (auto_shm_active or _is_on_shm(capd) or shx_shm_b > 0):
         get_shm = free_shm_fn or _shm_free_bytes
         free_shm = get_shm()
         if free_shm is not None:
-            per_disk = (
-                max(64 << 20, int(int(measured_calls_bytes) * 5 // 4))
-                if int(measured_calls_bytes) > 0
-                else int(plan.per_layer_disk_bytes)
-            )
-            shm_headroom = int(free_shm) - int(shm_reserve_bytes) - per_disk
-            if shm_headroom < (win - 1) * per_disk:
-                extra = max(1, shm_headroom // max(1, per_disk)) if shm_headroom >= per_disk else 1
-                win = min(win, 1 + extra)
-                why = "shm_clamped"
+            if shx_shm_b > 0:
+                get_tot = total_shm_fn or _shm_total_bytes
+                tot_shm = get_tot()
+                eff_shm = min(int(free_shm), int(tot_shm * 0.75)) if (tot_shm is not None and tot_shm > 0) else int(free_shm)
+                max_blobs_fit = max(0, (eff_shm - int(shm_reserve_bytes)) // shx_shm_b)
+                shx_win = max(2, max_blobs_fit - 1) if max_blobs_fit >= 3 else 2
+                if shx_win < win:
+                    win = int(shx_win)
+                    why = "shm_clamped"
+            if win > 2 and (auto_shm_active or _is_on_shm(capd)):
+                per_disk = (
+                    max(64 << 20, int(int(measured_calls_bytes) * 5 // 4))
+                    if int(measured_calls_bytes) > 0
+                    else int(plan.per_layer_disk_bytes)
+                )
+                shm_headroom = int(free_shm) - int(shm_reserve_bytes) - per_disk
+                if shm_headroom < (win - 1) * per_disk:
+                    extra = max(1, shm_headroom // max(1, per_disk)) if shm_headroom >= per_disk else 1
+                    win = min(win, 1 + extra)
+                    why = "shm_clamped"
     return win, why
 
 

@@ -99,6 +99,7 @@ def resolve_auto_stream_roots(
     log=print,
     shm_root: Path | None = None,
     shm_free_override: int | None = None,
+    shm_reserved_bytes: int = 0,
     avail_ram_override: int | None = None,
 ) -> tuple[dict[int, Path], Path | None]:
     """Resolve 2-parity stream directories, auto-routing to ``/dev/shm/fitq-streams-<hash>`` when safe headroom fits.
@@ -141,6 +142,7 @@ def resolve_auto_stream_roots(
         shm_free = int(shm_free_override) if shm_free_override is not None else int(shutil.disk_usage(shm_base).free)
     except OSError:
         return stream_roots(None, tdir), None
+    shm_free = max(0, shm_free - max(0, int(shm_reserved_bytes)))
     two_par = int(2 * int(est_stream_bytes))
     if shm_free < two_par + SHM_STREAMS_HEADROOM_BYTES:
         return stream_roots(None, tdir), None

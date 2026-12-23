@@ -630,6 +630,8 @@ def main(argv=None):
 
     shared_expert_store = None
     shared_experts_shm_dir = None
+    _est_shared_ex_b = 0
+    _shx_shm_slots = max(2, int(a.pipeline) + 1) if a.pipeline else 2
     if (
         arch.moe
         and (a.expert_workers or a.worker or a.capture_shards > 1)
@@ -655,7 +657,7 @@ def main(argv=None):
             sig=sig,
             est_layer_bytes=_est_shared_ex_b,
             is_worker=bool(a.worker),
-            pipeline_slots=max(2, int(a.pipeline) + 1) if a.pipeline else 2,
+            pipeline_slots=_shx_shm_slots,
             log=log,
         )
         _shx_prepop = None
@@ -829,6 +831,7 @@ def main(argv=None):
     )
     auto_shm_dir = None
     if need_streams:
+        _shx_shm_reserve = int(_shx_shm_slots * _est_shared_ex_b) if shared_experts_shm_dir is not None else 0
         roots, auto_shm_dir = resolve_cgroup_aware_stream_roots(
             stream_dirs=a.stream_dirs,
             tdir=tdir,
@@ -840,6 +843,7 @@ def main(argv=None):
             resumed=bool(resumed and state["next"] > 0),
             low_disk=bool(getattr(a, "low_disk", False)),
             dev=dev,
+            shm_reserved_bytes=_shx_shm_reserve,
             log=log,
         )
         # Preserve the original full-row layout for auto-placed shared memory,
@@ -1345,14 +1349,16 @@ def main(argv=None):
         and not up_on and not looped and not a.record_to
         and len(todo) >= _dense_shard_n_gpus()
     )
-    _est_layer_raw_b = estimate_layer_raw_bytes(arch, min(todo)) if todo else 0
+    _est_layer_raw_b = max(estimate_layer_raw_bytes(arch, min(todo)) if todo else 0, int(_est_shared_ex_b))
     _est_moe_calls_b = estimate_moe_layer_calls_bytes(streams, arch, st) if arch.moe else 0
+    _shx_shm_per_layer = int(_est_shared_ex_b) if shared_experts_shm_dir is not None else 0
     moe_pipe_plan = resolve_moe_window_plan(
         is_moe=bool(arch.moe), expert_workers=bool(a.expert_workers), mode="streamed", up_on=up_on,
         layer_diag_on=False, looped=looped, record_to=a.record_to, dense_only=bool(a.dense_only),
         n_todo=len(todo), explicit_pipeline=int(a.pipeline), est_calls_bytes=_est_moe_calls_b,
         est_layer_raw_bytes=_est_layer_raw_b, capd=capd,
         n_gpus=_dense_shard_n_gpus(), auto_shm_active=(auto_shm_dir is not None),
+        shared_expert_shm_bytes=_shx_shm_per_layer,
     )
     moe_cross_pipe = bool(moe_pipe_plan.enabled and not a.worker)
     cross_pipe = bool(a.pipeline or dense_cross_pipe or moe_cross_pipe)
@@ -1528,6 +1534,7 @@ def main(argv=None):
                 _pw, _pw_why = effective_moe_window(
                     moe_pipe_plan, measured_calls_bytes=calls_max[0], est_layer_raw_bytes=_est_layer_raw_b,
                     capd=capd, auto_shm_active=(auto_shm_dir is not None),
+                    shared_expert_shm_bytes=_shx_shm_per_layer,
                 )
                 if _pw == 1 and moe_pipe_plan.window > 1:
                     log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")

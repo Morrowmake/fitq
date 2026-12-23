@@ -609,8 +609,15 @@ class SharedExpertStore:
         *,
         max_attempts: int = 16,
     ) -> None:
-        """Allocate & initialize blob file, proactively reclaiming/evicting + retrying on EDQUOT/ENOSPC."""
-        if self.is_shm and self.root.is_dir():
+        """Allocate & initialize blob file, reclaiming/evicting + retrying on EDQUOT/ENOSPC.
+
+        Only evicts older ``*.bin`` blobs when ``self.max_blobs is not None`` (LRU-managed stores such as
+        ``fisher_sens``). When ``self.max_blobs is None`` (explicit commit-unlink lifecycle in ``driver.py``),
+        unlinking active peer blobs while workers still round them would force redundant re-unpacks or private
+        CPU fallbacks, so we only reclaim stale ``.tmp`` files and let the caller wait/fall back cleanly.
+        """
+        can_evict = self.max_blobs is not None
+        if can_evict and self.is_shm and self.root.is_dir():
             try:
                 if shutil.disk_usage(self.root).free < int(total_bytes) + (4 << 30):
                     self._evict_old_blobs(tag, max_other_override=0)
@@ -628,7 +635,9 @@ class SharedExpertStore:
                     pass
                 if exc.errno not in (errno.EDQUOT, errno.ENOSPC) or attempt + 1 >= max(1, int(max_attempts)):
                     raise
-                self._evict_old_blobs(tag, max_other_override=0)
+                self.prune_stale_tmps()
+                if can_evict:
+                    self._evict_old_blobs(tag, max_other_override=0)
                 gc.collect()
                 time.sleep(min(0.25 * (attempt + 1), 2.0))
 
@@ -1135,6 +1144,7 @@ class SharedExpertPrepopulator:
         )
         self.log = log
         self._shm_free_override = shm_free_override
+        self._shm_total_override: int | None = None
         self._avail_ram_override = avail_ram_override
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitq-shx-prepop") if self.enabled else None
         self._inflight: tuple[int, Any] | None = None
@@ -1154,11 +1164,26 @@ class SharedExpertPrepopulator:
             fs_target = self.store.root if self.store.root.exists() else self.store.root.parent
             du = shutil.disk_usage(fs_target)
             fs_free = int(self._shm_free_override) if self._shm_free_override is not None else int(du.free)
-            fs_total = int(self._shm_free_override) if self._shm_free_override is not None else int(du.total)
+            fs_total = (
+                int(self._shm_total_override)
+                if self._shm_total_override is not None
+                else (int(self._shm_free_override) if self._shm_free_override is not None else int(du.total))
+            )
         except OSError:
             return False
         if fs_free < need + SHM_EXPERTS_HEADROOM_BYTES:
             return False
+        if getattr(self.store, "is_shm", False) and self.store.root.is_dir():
+            live_b = 0
+            for bp in self.store.root.glob("*.bin"):
+                try:
+                    live_b += int(bp.stat().st_size)
+                except OSError:
+                    pass
+            # Cap live + prepopulated /dev/shm blobs to <= 75% of tmpfs total so per-user quotas
+            # (e.g. 100 GiB on 124 GiB /dev/shm) are never tripped by background prepopulation.
+            if fs_total > 0 and (live_b + need) > int(fs_total * 0.75):
+                return False
         if min_fs_total_slots is not None and int(min_fs_total_slots) > 0:
             req_total = int(min_fs_total_slots) * need + max(SHM_EXPERTS_HEADROOM_BYTES, need)
             if fs_total < req_total:

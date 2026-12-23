@@ -154,6 +154,7 @@ def compute_effective_shm_budget(
     cap_frac: float = SHM_STREAMS_CAP_FRAC,
     shm_headroom_bytes: int = SHM_STREAMS_HEADROOM_BYTES,
     ram_headroom_bytes: int = SHM_STREAMS_RAM_HEADROOM_BYTES,
+    shm_reserved_bytes: int = 0,
     shm_free_override: int | None = None,
     cgroup_headroom_override: int | None = None,
     host_avail_override: int | None = None,
@@ -236,7 +237,8 @@ def compute_effective_shm_budget(
     def _cap_of(avail: int, reserve: int) -> int:
         return min(int(avail * eff_cap_frac), max(0, avail - reserve))
 
-    named_caps: list[tuple[str, int]] = [("exceeds_shm_budget", _cap_of(shm_free, eff_shm_reserve))]
+    eff_shm_free = max(0, shm_free - max(0, int(shm_reserved_bytes)))
+    named_caps: list[tuple[str, int]] = [("exceeds_shm_budget", _cap_of(eff_shm_free, eff_shm_reserve))]
     if cg_hr is not None:
         named_caps.append(("exceeds_cgroup_budget", _cap_of(cg_hr, eff_ram_reserve)))
     if host_avail is not None:
@@ -249,7 +251,7 @@ def compute_effective_shm_budget(
             shm_free=shm_free, cgroup_headroom=cg_hr, host_avail=host_avail,
             unified_memory=is_uni, cap_frac=eff_cap_frac,
         )
-    discrete_shm_cap = min(int(shm_free * float(cap_frac)), max(0, shm_free - eff_shm_reserve))
+    discrete_shm_cap = min(int(eff_shm_free * float(cap_frac)), max(0, eff_shm_free - eff_shm_reserve))
     reason = "unified_guard" if (is_uni and req <= discrete_shm_cap) else limiting_reason
     return ShmBudgetDecision(
         allowed=False, required_bytes=req, budget_bytes=budget, reason=reason,
@@ -295,6 +297,7 @@ def resolve_cgroup_aware_stream_roots(
     resumed: bool = False,
     low_disk: bool = False,
     dev=None,
+    shm_reserved_bytes: int = 0,
     log: Callable[[str], None] = print,
     shm_root: Path | None = None,
     cap_frac: float = SHM_STREAMS_CAP_FRAC,
@@ -363,6 +366,7 @@ def resolve_cgroup_aware_stream_roots(
         shm_root=shm_base,
         dev=dev,
         cap_frac=cap_frac,
+        shm_reserved_bytes=shm_reserved_bytes,
         shm_free_override=shm_free_override,
         cgroup_headroom_override=cgroup_headroom_override,
         host_avail_override=eff_host_override,
