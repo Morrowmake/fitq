@@ -137,16 +137,58 @@ __device__ __forceinline__ int map_2b(uint32_t a) {
 
 // --- Persistent kernel IO & SMEM Layout ---
 
+struct V16LdlqIO {
+    const float* X_raw;
+    const float* s_row;
+    float* out_dec;
+    float* diff_out;
+    int* status_acc;
+    int64_t x_row_stride;
+    int64_t x_batch_stride;
+    int64_t s_row_stride;
+    int64_t s_batch_stride;
+    int64_t dec_row_stride;
+    int64_t dec_batch_stride;
+    int64_t diff_row_stride;
+    int64_t diff_batch_stride;
+    int64_t st_tile_stride;
+    int64_t st_batch_stride;
+    int tiles_per_exp;  // 0 for 2D [M, 16]; m/16 for 3D [B_exp, m, 16]
+    int enabled;
+    int do_epilogue;
+};
+
+__device__ __forceinline__ void v16_ldlq_tile_bases(
+    const V16LdlqIO& l, int b, int nsteps,
+    int64_t& x_base, int64_t& s_base, int64_t& dec_base, int64_t& diff_base, int64_t& st_base) {
+    if (l.tiles_per_exp <= 0) {
+        const int64_t r0 = (int64_t)b << 4;
+        x_base = r0 * l.x_row_stride;
+        s_base = r0 * l.s_row_stride;
+        dec_base = r0 * l.dec_row_stride;
+        diff_base = r0 * l.diff_row_stride;
+        st_base = (int64_t)b * (l.st_tile_stride > 0 ? l.st_tile_stride : (int64_t)nsteps);
+    } else {
+        const int64_t exp = (int64_t)b / (int64_t)l.tiles_per_exp;
+        const int64_t tr = (int64_t)b - exp * (int64_t)l.tiles_per_exp;
+        const int64_t r0 = tr << 4;
+        x_base = exp * l.x_batch_stride + r0 * l.x_row_stride;
+        s_base = exp * l.s_batch_stride + r0 * l.s_row_stride;
+        dec_base = exp * l.dec_batch_stride + r0 * l.dec_row_stride;
+        diff_base = exp * l.diff_batch_stride + r0 * l.diff_row_stride;
+        st_base = exp * l.st_batch_stride + tr * l.st_tile_stride;
+    }
+}
+
 struct V16FastIO {
-    const float* X;          // [B, nsteps, 16]
+    const float* X;          // [B, nsteps, 16] (unused when ldlq.enabled != 0)
     uint32_t* pool;          // per-CTA workspace pool
-    int64_t* states_out;     // [B, nsteps] (used directly when n_starts == 1)
-    int* status_out;         // [B] (used directly when n_starts == 1)
+    int64_t* states_out;     // [B, nsteps] / strided out_states (used directly when n_starts == 1)
+    int* status_out;         // [B] or nullptr when ldlq.do_epilogue && ldlq.status_acc != nullptr
     int64_t* cand_st;        // [B * n_starts, nsteps] (used when n_starts > 1)
     float* cand_mse;         // [B * n_starts] (used when n_starts > 1)
     int* cand_stat;          // [B * n_starts] (used when n_starts > 1)
-    int* task_ctr;           // [1]
-    int* retry_cnt;          // [1]
+    int* meta;               // [8]: [0]=task_ctr, [1]=retry_cnt, [2]=fast_done, [3]=fb_done
     int* retry_tasks;        // [B * n_starts]
     int rolls[4];
     int B;
@@ -155,11 +197,13 @@ struct V16FastIO {
     int n_starts;
     int persistent;
     int64_t pool_words_per_blk;
+    V16LdlqIO ldlq;
 };
 
 struct alignas(16) FixedV16 {
-    // Per-CTA pointers (64 B)
+    // Per-CTA pointers
     const float* x_tile;
+    float* x_tile_buf;
     uint32_t* bt_tile;
     uint2* buf_raw_ptr;
     uint2* buf_uniq_ptr;
@@ -167,6 +211,16 @@ struct alignas(16) FixedV16 {
     uint32_t* tie_out_ptr;
     uint32_t* sel_dst_ptr;
     const uint32_t* sel_src_anc;
+
+    // Cached kernel-invariant IO & cfg (T2-1: eliminates passing cfg&/io& to __noinline__ -> STACK:0!)
+    int64_t* states_out_ptr;
+    int* status_out_ptr;
+    int64_t* cand_st_ptr;
+    float* cand_mse_ptr;
+    int* cand_stat_ptr;
+    V16LdlqIO ldlq;
+    int cfg_sc, cfg_max_c, n_starts;
+    float cfg_centre, cfg_unit;
 
     // Exact per-weight squared error table (256 B)
     float tab_err[16][4];
@@ -548,11 +602,15 @@ __device__ __noinline__ void predict_T_v16() {
 // --- Step prepare: tab_err[16][4] + unified 6w byte-group tables (zero bitonic sort!) ---
 
 template <int KM, bool IS_TERN, int NT>
-__device__ __noinline__ void prepare_v16(const Fitq2V16Cfg& cfg, int t) {
+__device__ __noinline__ void prepare_v16(int t) {
     using L = LayV16<KM, IS_TERN, NT>;
     FixedV16* const F = L::F();
     const int tid = threadIdx.x;
     const int nsteps = F->nsteps;
+    const int cfg_sc = F->cfg_sc;
+    const int cfg_max_c = F->cfg_max_c;
+    const float cfg_centre = F->cfg_centre;
+    const float cfg_unit = F->cfg_unit;
     int tx = t + F->roll_cur;
     if (tx >= nsteps) tx -= nsteps;
     const int ph = tx & 3;
@@ -604,10 +662,10 @@ __device__ __noinline__ void prepare_v16(const Fitq2V16Cfg& cfg, int t) {
     if (tid < 64) {
         const int v = tid >> 2;
         const int c = tid & 3;
-        if (c <= cfg.max_c) {
+        if (c <= cfg_max_c) {
             const float xv = __ldg(&F->x_tile[16 * tx + v]);
-            const float qv = (float)(cfg.sc * c);
-            const float d = xv - (qv - cfg.centre) * cfg.unit;
+            const float qv = (float)(cfg_sc * c);
+            const float d = xv - (qv - cfg_centre) * cfg_unit;
             F->tab_err[v][c] = d * d;
         } else {
             F->tab_err[v][c] = V16_INF;
@@ -2241,7 +2299,7 @@ __device__ __forceinline__ V16CloseKey v16_warp_reduce_close(V16CloseKey best) {
 }
 
 template <int KM, bool IS_TERN, int NT>
-__device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V16FastIO& io) {
+__device__ __noinline__ void close_and_write_v16() {
     using L = LayV16<KM, IS_TERN, NT>;
     FixedV16* const F = L::F();
     const int tid = threadIdx.x, lane = tid & 31, wid = tid >> 5;
@@ -2249,6 +2307,11 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
     const int K = F->K;
     const int Kcur = F->Kcur;
     const int roll0 = F->roll0;
+    const int cfg_sc = F->cfg_sc;
+    const int cfg_max_c = F->cfg_max_c;
+    const float cfg_centre = F->cfg_centre;
+    const float cfg_unit = F->cfg_unit;
+    const int n_starts = F->n_starts;
     const uint32_t ge = F->o_state & L::MASK_G;
     const uint2* const bGM = L::bGM();
 
@@ -2268,10 +2331,10 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
         const int c = vc & 3;
         int tx = (t0 + st) + roll0;
         if (tx >= nsteps) tx -= nsteps;
-        if (c <= cfg.max_c) {
+        if (c <= cfg_max_c) {
             const float xv = __ldg(&F->x_tile[16 * tx + v]);
-            const float qv = (float)(cfg.sc * c);
-            const float d = xv - (qv - cfg.centre) * cfg.unit;
+            const float qv = (float)(cfg_sc * c);
+            const float d = xv - (qv - cfg_centre) * cfg_unit;
             tab_tail[st][v][c] = d * d;
         } else {
             tab_tail[st][v][c] = V16_INF;
@@ -2341,15 +2404,16 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
     }
     __syncthreads();
 
+    // T2-1: Keep syms[64] in SMEM (eliminates 128 B local stack array!)
     uint32_t* const st_rev_s = reinterpret_cast<uint32_t*>(g_v16_smem + L::o_scratch);
-    float* const step_e = reinterpret_cast<float*>(st_rev_s + 64);
+    uint16_t* const syms     = reinterpret_cast<uint16_t*>(st_rev_s + 64);
+    float* const step_e      = reinterpret_cast<float*>(st_rev_s + 128);
 
     if (tid == 0) {
         int j = F->besti;
         if (F->ub >= 0x7F800000u || j < 0) {
             F->tile_ok = 0;
         } else {
-            uint16_t syms[MAX_NSTEPS];
             if constexpr (!IS_TERN) {
                 syms[t0 + 0] = (uint16_t)((ge >> 16) & 0xFFu);
                 syms[t0 + 1] = (uint16_t)((ge >> 8) & 0xFFu);
@@ -2376,18 +2440,47 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
     if (!F->tile_ok) return;
 
     const int b = F->tile_b;
-    if (io.n_starts == 1) {
-        int64_t* const dst = io.states_out + (size_t)b * (size_t)nsteps;
+    if (n_starts == 1) {
+        int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
+        const bool do_ep = (F->ldlq.do_epilogue != 0);
+        const bool do_dec_diff = do_ep && (F->ldlq.out_dec != nullptr || F->ldlq.diff_out != nullptr);
+        if (do_ep) {
+            v16_ldlq_tile_bases(F->ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
+        }
+        int64_t* const dst = F->states_out_ptr + st_base;
         if (tid < nsteps) {
             int tx = tid + roll0;
             if (tx >= nsteps) tx -= nsteps;
-            dst[tx] = (int64_t)(uint64_t)st_rev_s[tid];
+            const uint32_t stv = st_rev_s[tid];
+            dst[tx] = (int64_t)(uint64_t)stv;
+            if (do_dec_diff) {
+                const int ph = tx & 3;
+                const int64_t r_loc = (int64_t)tx;
+                const float sr = __ldg(&F->ldlq.s_row[s_base + r_loc * F->ldlq.s_row_stride]);
+                const uint32_t A = stv * D_K0[ph];
+                const uint32_t S = IS_TERN ? (A - ((A >> 1) & 0x55555555u)) : A;
+                const int64_t x_row = x_base + r_loc * F->ldlq.x_row_stride;
+                const int64_t dec_row = dec_base + r_loc * F->ldlq.dec_row_stride;
+                const int64_t diff_row = diff_base + r_loc * F->ldlq.diff_row_stride;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t cw = (S >> (2 * q)) & 0x03030303u;
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const uint8_t qv = (uint8_t)(cfg_sc * (int)((cw >> (8 * e)) & 0xFFu));
+                        const float qf = (((float)qv - cfg_centre) * cfg_unit) * sr;
+                        const int64_t col = 4 * q + e;
+                        if (F->ldlq.out_dec != nullptr) F->ldlq.out_dec[dec_row + col] = qf;
+                        if (F->ldlq.diff_out != nullptr) F->ldlq.diff_out[diff_row + col] = __ldg(&F->ldlq.X_raw[x_row + col]) - qf;
+                    }
+                }
+            }
         }
-        if (tid == 0) io.status_out[b] = 0;
+        if (tid == 0 && F->status_out_ptr != nullptr) F->status_out_ptr[b] = 0;
         __syncthreads();
     } else {
-        const int task_idx = b * io.n_starts + F->start_idx;
-        int64_t* const dst = io.cand_st + (size_t)task_idx * (size_t)nsteps;
+        const int task_idx = b * n_starts + F->start_idx;
+        int64_t* const dst = F->cand_st_ptr + (size_t)task_idx * (size_t)nsteps;
         const int n_vals = nsteps * 16;
         for (int idx = tid; idx < n_vals; idx += NT) {
             const int t = idx >> 4;
@@ -2404,8 +2497,8 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
             const uint32_t cw = (S >> (2 * q)) & 0x03030303u;
             const int cv = (int)((cw >> (8 * e)) & 0xFFu);
             const float xv = __ldg(&F->x_tile[16 * tx + v]);
-            const float qv = (float)(cfg.sc * cv);
-            const float d = xv - (qv - cfg.centre) * cfg.unit;
+            const float qv = (float)(cfg_sc * cv);
+            const float d = xv - (qv - cfg_centre) * cfg_unit;
             step_e[idx] = d * d;
         }
         __syncthreads();
@@ -2413,8 +2506,8 @@ __device__ __noinline__ void close_and_write_v16(const Fitq2V16Cfg& cfg, const V
             // Exact double MSE in rolled t = 0..nsteps-1, v = 0..15 order (bit-identical to fitq2_viterbi.cu)
             double se = 0.0;
             for (int i = 0; i < n_vals; ++i) se += (double)step_e[i];
-            io.cand_mse[task_idx] = (float)(se / (double)n_vals);
-            io.cand_stat[task_idx] = 0;
+            F->cand_mse_ptr[task_idx] = (float)(se / (double)n_vals);
+            F->cand_stat_ptr[task_idx] = 0;
         }
         __syncthreads();
     }
@@ -2492,40 +2585,35 @@ __device__ __noinline__ void pass1_last_step_pick_v16(int step_t) {
 // --- Full Pass Driver (Pass 1 with anc early-exit, Pass 2 with bt write) ---
 
 template <int KM, bool IS_TERN, int NT>
-__device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
+__device__ __noinline__ void run_pass_v16() {
     using L = LayV16<KM, IS_TERN, NT>;
     FixedV16* const F = L::F();
     const int tid = threadIdx.x;
-    const int mid_step = (F->nsteps / 2) - 1;
-
-    const int pass_n_loop = F->pass_n_loop;
-    const int K = F->K;
-    const bool is_p2 = (F->pass_is2 != 0);
 
     if (tid == 0) {
-        const uint32_t g0 = is_p2 ? (F->o_state & L::MASK_G) : 0u;
+        const uint32_t g0 = F->pass_is2 ? (F->o_state & L::MASK_G) : 0u;
         L::bGM()[0] = make_uint2(g0, 0u);
         F->Kcur = 1;
         F->Mmin = 0.0f; F->Mspan = 0.0f; F->D = 16.0f;
         F->rho = 1.05f; F->cal = 1.0f; F->fail = 0;
         F->p1_done_early = 0;
+        F->step_t = 0;
     }
     __syncthreads();
 
     #pragma unroll 1
-    for (int step_t = 0; step_t < pass_n_loop; ++step_t) {
+    while (F->step_t < F->pass_n_loop) {
         V16_PROF_INC(8, 1);
         {
             V16_PROF_T0();
-            prepare_v16<KM, IS_TERN, NT>(cfg, step_t);
+            prepare_v16<KM, IS_TERN, NT>(F->step_t);
             V16_PROF_ADD(0);
         }
 
         while (true) {
             V16_PROF_INC(9, 1);
             if (tid == 0) F->raw_truncated = 0;
-            const bool need_pred = (!F->cur_all_fit && F->Kcur > 1);
-            if (need_pred) {
+            if (!F->cur_all_fit && F->Kcur > 1) {
                 __syncthreads();
                 if (tid == 0) F->pred_start_try = 0;
                 __syncthreads();
@@ -2582,7 +2670,7 @@ __device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
             // Fast Pass-1 final step (t == nsteps - 1): only need global min (cost, g, s)!
             if (F->p1_last_step) {
                 if (F->nraw > 0) {
-                    pass1_last_step_pick_v16<KM, IS_TERN, NT>(step_t);
+                    pass1_last_step_pick_v16<KM, IS_TERN, NT>(F->step_t);
                     return;
                 }
                 if (F->cur_all_fit || F->T == V16_INF) {
@@ -2618,6 +2706,7 @@ __device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
 
             const int raw_cnt = F->nraw;
             const int nu = F->cnt;
+            const int K = F->K;
             const bool all_fit_now = (F->cur_all_fit != 0);
             const bool t_inf = (F->T == V16_INF);
             const bool was_trunc = (F->raw_truncated != 0);
@@ -2644,6 +2733,8 @@ __device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
                 __syncthreads();
                 if (nu <= 0) { if (tid == 0) F->tile_ok = 0; __syncthreads(); return; }
                 if (tid == 0) {
+                    const int step_t = F->step_t;
+                    const int mid_step = (F->nsteps / 2) - 1;
                     float rho = F->step_rho, cal = F->step_cal;
                     const float raw_eff = (float)(was_trunc ? F->raw_before_trunc : raw_cnt);
                     const float raw = (float)raw_cnt, pt = F->cur_ptarget;
@@ -2654,7 +2745,7 @@ __device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
                     F->sel_cnt = nu;
                     F->sel_upd_cal = (!all_fit_now && !t_inf) ? 1 : 0;
                     uint32_t* const bt = F->bt_tile;
-                    if (is_p2) {
+                    if (F->pass_is2) {
                         F->sel_anc_mode = 0;
                         F->sel_dst_ptr = bt + (size_t)step_t * (size_t)K;
                         F->sel_src_anc = nullptr;
@@ -2707,13 +2798,81 @@ __device__ __noinline__ void run_pass_v16(const Fitq2V16Cfg& cfg) {
             V16_PROF_ADD(6);
         }
         if (!F->tile_ok) return;
-        if (!is_p2 && F->p1_done_early) {
+        if (!F->pass_is2 && F->p1_done_early) {
             V16_PROF_INC(12, 1);
             return;
         }
+        if (tid == 0) F->step_t++;
         __syncthreads();
     }
-    if (!is_p2) V16_PROF_INC(13, 1);
+    if (!F->pass_is2) V16_PROF_INC(13, 1);
+}
+
+template <int KM, bool IS_TERN, int NT>
+__device__ __noinline__ void load_and_check_tile_v16() {
+    using L = LayV16<KM, IS_TERN, NT>;
+    FixedV16* const F = L::F();
+    const int tid = threadIdx.x;
+    const int b = F->tile_b;
+    const int nsteps = F->nsteps;
+    const int n_vals = nsteps * 16;
+
+    if (F->ldlq.enabled) {
+        int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = 0;
+        v16_ldlq_tile_bases(F->ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
+        float* const xbuf = F->x_tile_buf;
+        for (int i = tid; i < n_vals; i += NT) {
+            const int64_t r_loc = (int64_t)(i >> 4);
+            const int64_t c_loc = (int64_t)(i & 15);
+            const float xv = __ldg(&F->ldlq.X_raw[x_base + r_loc * F->ldlq.x_row_stride + c_loc])
+                           / __ldg(&F->ldlq.s_row[s_base + r_loc * F->ldlq.s_row_stride]);
+            xbuf[i] = xv;
+            if (!isfinite(xv)) v16_smem_red_or_u32(&F->bad_nf, 1u);
+            else if (fabsf(xv) > X_LIMIT) v16_smem_red_or_u32(&F->bad_x, 1u);
+        }
+    } else {
+        const float* const xp = F->x_tile;
+        for (int i = tid; i < n_vals; i += NT) {
+            const float xv = __ldg(&xp[i]);
+            if (!isfinite(xv)) v16_smem_red_or_u32(&F->bad_nf, 1u);
+            else if (fabsf(xv) > X_LIMIT) v16_smem_red_or_u32(&F->bad_x, 1u);
+        }
+    }
+    __syncthreads();
+
+    if (F->bad_nf) {
+        if (F->n_starts == 1) {
+            int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
+            if (F->ldlq.do_epilogue) {
+                v16_ldlq_tile_bases(F->ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
+            }
+            for (int t = tid; t < nsteps; t += NT) {
+                F->states_out_ptr[st_base + (int64_t)t] = 0;
+                if (F->ldlq.do_epilogue && (F->ldlq.out_dec != nullptr || F->ldlq.diff_out != nullptr)) {
+                    const int64_t r_loc = (int64_t)t;
+                    const float sr = __ldg(&F->ldlq.s_row[s_base + r_loc * F->ldlq.s_row_stride]);
+                    const float qf = (-F->cfg_centre * F->cfg_unit) * sr;
+                    const int64_t x_row = x_base + r_loc * F->ldlq.x_row_stride;
+                    const int64_t dec_row = dec_base + r_loc * F->ldlq.dec_row_stride;
+                    const int64_t diff_row = diff_base + r_loc * F->ldlq.diff_row_stride;
+                    #pragma unroll
+                    for (int col = 0; col < 16; ++col) {
+                        if (F->ldlq.out_dec != nullptr) F->ldlq.out_dec[dec_row + col] = qf;
+                        if (F->ldlq.diff_out != nullptr) F->ldlq.diff_out[diff_row + col] = __ldg(&F->ldlq.X_raw[x_row + col]) - qf;
+                    }
+                }
+            }
+            if (tid == 0) {
+                if (F->status_out_ptr != nullptr) F->status_out_ptr[b] = -999999;
+                if (F->ldlq.do_epilogue && F->ldlq.status_acc != nullptr) atomicOr(F->ldlq.status_acc, 1);
+            }
+        } else if (tid == 0) {
+            const int tk = b * F->n_starts + F->start_idx;
+            F->cand_stat_ptr[tk] = -999999;
+            F->cand_mse_ptr[tk] = V16_INF;
+        }
+        __syncthreads();
+    }
 }
 
 // --- Persistent Fused V16 Kernel ---
@@ -2730,6 +2889,17 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
     if (tid == 0) {
         F->K = io.K;
         F->nsteps = io.nsteps;
+        F->n_starts = io.n_starts;
+        F->cfg_sc = cfg.sc;
+        F->cfg_max_c = cfg.max_c;
+        F->cfg_centre = cfg.centre;
+        F->cfg_unit = cfg.unit;
+        F->states_out_ptr = io.states_out;
+        F->status_out_ptr = io.status_out;
+        F->cand_st_ptr = io.cand_st;
+        F->cand_mse_ptr = io.cand_mse;
+        F->cand_stat_ptr = io.cand_stat;
+        F->ldlq = io.ldlq;
         F->cur_tmul = (io.K >= 1024) ? 1.28f : ((io.K >= 256) ? 1.45f : 1.75f);
         uint32_t* p = io.pool + (size_t)blockIdx.x * (size_t)io.pool_words_per_blk;
         const int bt_rows = (io.nsteps > 2) ? io.nsteps : 2;
@@ -2739,7 +2909,8 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
         F->buf_raw_ptr = reinterpret_cast<uint2*>(p); p += (size_t)(2 * L::BUF_RAW_L);
         F->buf_uniq_ptr = reinterpret_cast<uint2*>(p); p += (size_t)(2 * BUF_UNIQ);
         F->tie_tmp_ptr = reinterpret_cast<unsigned long long*>(p); p += (size_t)(2 * L::HT_N_L);
-        F->tie_out_ptr = p;
+        F->tie_out_ptr = p; p += (size_t)L::HT_N_L;
+        F->x_tile_buf = reinterpret_cast<float*>(p);
     }
     __syncthreads();
 
@@ -2750,7 +2921,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
     for (int iter = 0;; iter++) {
         if (tid == 0) {
             int tk;
-            if (io.persistent) tk = atomicAdd(io.task_ctr, 1);
+            if (io.persistent) tk = atomicAdd(&io.meta[0], 1);
             else tk = (iter == 0) ? (int)blockIdx.x : n_total_tasks;
             F->tile_b = (tk < n_total_tasks) ? (tk / io.n_starts) : io.B;
             F->start_idx = (tk < n_total_tasks) ? (tk - F->tile_b * io.n_starts) : 0;
@@ -2758,40 +2929,20 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
             F->tile_ok = 1;
             F->bad_nf = 0;
             F->bad_x = 0;
-            F->x_tile = io.X + (size_t)F->tile_b * (size_t)n_vals;
+            F->x_tile = io.ldlq.enabled ? F->x_tile_buf : (io.X + (size_t)F->tile_b * (size_t)n_vals);
         }
         __syncthreads();
         const int b = F->tile_b;
         if (b >= io.B) break;
 
-        // In-kernel NaN / Inf & huge-X check
-        const float* const xp = F->x_tile;
-        for (int i = tid; i < n_vals; i += NT) {
-            const float xv = __ldg(&xp[i]);
-            if (!isfinite(xv)) v16_smem_red_or_u32(&F->bad_nf, 1u);
-            else if (fabsf(xv) > X_LIMIT) v16_smem_red_or_u32(&F->bad_x, 1u);
-        }
-        __syncthreads();
-
-        if (F->bad_nf) {
-            if (io.n_starts == 1) {
-                for (int t = tid; t < io.nsteps; t += NT) {
-                    io.states_out[(size_t)b * (size_t)io.nsteps + (size_t)t] = 0;
-                }
-                if (tid == 0) io.status_out[b] = -999999;
-            } else if (tid == 0) {
-                const int tk = b * io.n_starts + F->start_idx;
-                io.cand_stat[tk] = -999999;
-                io.cand_mse[tk] = V16_INF;
-            }
-            __syncthreads();
-            continue;
-        }
+        // In-kernel LDLQ scale_in prologue + NaN / Inf & huge-X check (isolated helper -> STACK:0!)
+        load_and_check_tile_v16<KM, IS_TERN, NT>();
+        if (F->bad_nf) continue;
 
         if (F->bad_x) {
             if (tid == 0) {
-                const int tk = b * io.n_starts + F->start_idx;
-                const int ri = atomicAdd(io.retry_cnt, 1);
+                const int tk = F->tile_b * io.n_starts + F->start_idx;
+                const int ri = atomicAdd(&io.meta[1], 1);
                 io.retry_tasks[ri] = tk;
             }
             __syncthreads();
@@ -2805,7 +2956,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
             F->pass_n_loop = io.nsteps;
         }
         __syncthreads();
-        run_pass_v16<KM, IS_TERN, NT>(cfg);
+        run_pass_v16<KM, IS_TERN, NT>();
         if (F->tile_ok && !F->p1_done_early) {
             pass1_pick_best_v16<KM, IS_TERN, NT>();
         }
@@ -2819,27 +2970,38 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
                 F->pass_n_loop = io.nsteps - N_TAIL;
             }
             __syncthreads();
-            run_pass_v16<KM, IS_TERN, NT>(cfg);
+            run_pass_v16<KM, IS_TERN, NT>();
         }
         if (F->tile_ok) {
             V16_PROF_T0();
-            close_and_write_v16<KM, IS_TERN, NT>(cfg, io);
+            close_and_write_v16<KM, IS_TERN, NT>();
             V16_PROF_ADD(7);
         }
 
         if (!F->tile_ok) {
             if (tid == 0) {
                 const int tk = b * io.n_starts + F->start_idx;
-                const int ri = atomicAdd(io.retry_cnt, 1);
+                const int ri = atomicAdd(&io.meta[1], 1);
                 io.retry_tasks[ri] = tk;
                 V16_PROF_INC(15, 1);
             }
         }
         __syncthreads();
     }
+
+    // T1-4: Last-CTA atomic self-reset of task_ctr & fast_done (eliminates per-call cudaMemsetAsync!)
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&io.meta[2], 1) == (int)gridDim.x - 1) {
+            io.meta[0] = 0;
+            io.meta[2] = 0;
+        }
+    }
 }
 
 // --- Exact On-Stream Fallback Kernel (100% bit-identical to fitq2_viterbi.cu) ---
+// Uses cand_in_smem=false (~18 KiB SMEM) so it NEVER triggers L1/SMEM carveout thrash!
 
 __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
     const V16_GRID_CONST Fitq2V16Cfg cfg,
@@ -2849,8 +3011,8 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
     int64_t fb_words_per_blk
 ) {
     const int tid = threadIdx.x;
-    const int n_retry = all_fallback ? (io.B * io.n_starts) : io.retry_cnt[0];
-    if (n_retry == 0) return;
+    const int n_retry = all_fallback ? (io.B * io.n_starts) : io.meta[1];
+    if (n_retry <= 0) return;
 
     extern __shared__ uint64_t fb_smem64[];
     uint32_t* base = io.pool + (size_t)blockIdx.x * (size_t)fb_words_per_blk;
@@ -2858,15 +3020,12 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
     uint32_t* g_tag  = base; base += (size_t)max_trans;
     uint32_t* gl     = base; base += (size_t)io.nsteps * (size_t)io.K;
     uint16_t* gp     = reinterpret_cast<uint16_t*>(base);
-#ifdef __HIP_PLATFORM_AMD__
     base += (size_t)(((size_t)io.nsteps * (size_t)io.K + 1u) / 2u);
     if ((reinterpret_cast<uintptr_t>(base) & 7u) != 0u) ++base;
     uint64_t* const fb_cand64 = reinterpret_cast<uint64_t*>(base);
-#else
-    uint64_t* const fb_cand64 = nullptr;
-#endif
 
     __shared__ uint32_t sh_ov;
+    __shared__ float s_x_tile[256];
     const int n_vals = io.nsteps * 16;
 
     for (int ri = blockIdx.x; ri < n_retry; ri += gridDim.x) {
@@ -2875,7 +3034,21 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
         const int s_idx = tk - b * io.n_starts;
         const int roll0 = io.rolls[s_idx];
         const int roll1 = (roll0 + io.nsteps / 2) % io.nsteps;
-        const float* const xb = io.X + (size_t)b * (size_t)n_vals;
+        int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)io.nsteps;
+        const float* xb = nullptr;
+        if (io.ldlq.enabled) {
+            v16_ldlq_tile_bases(io.ldlq, b, io.nsteps, x_base, s_base, dec_base, diff_base, st_base);
+            for (int i = tid; i < n_vals; i += NT_FB) {
+                const int64_t r_loc = (int64_t)(i >> 4);
+                const int64_t c_loc = (int64_t)(i & 15);
+                s_x_tile[i] = __ldg(&io.ldlq.X_raw[x_base + r_loc * io.ldlq.x_row_stride + c_loc])
+                            / __ldg(&io.ldlq.s_row[s_base + r_loc * io.ldlq.s_row_stride]);
+            }
+            __syncthreads();
+            xb = s_x_tile;
+        } else {
+            xb = io.X + (size_t)b * (size_t)n_vals;
+        }
 
         // Pass 1 (includes in-kernel NaN/Inf check)
         const int p1_stat = fitq2_exact_viterbi_pass<16 * 16, 16, 16, NT_FB>(
@@ -2887,9 +3060,10 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
 
         // Pass 2
         int final_stat = p1_stat;
+        int64_t* const st_dst_b = io.states_out + (io.ldlq.do_epilogue ? st_base : ((int64_t)b * (int64_t)io.nsteps));
         if (p1_stat == 0) {
             int64_t* const packed_dst = (io.n_starts == 1)
-                ? (io.states_out + (size_t)b * (size_t)io.nsteps)
+                ? st_dst_b
                 : (io.cand_st + (size_t)tk * (size_t)io.nsteps);
             float* const mse_dst = (io.n_starts == 1) ? nullptr : (io.cand_mse + tk);
             final_stat = fitq2_exact_viterbi_pass<16 * 16, 16, 16, NT_FB>(
@@ -2902,39 +3076,76 @@ __global__ void __launch_bounds__(NT_FB) fitq2_v16_fallback_kernel(
 
         if (final_stat != 0) {
             if (io.n_starts == 1) {
-                for (int t = tid; t < io.nsteps; t += NT_FB) io.states_out[(size_t)b * io.nsteps + t] = 0;
-                if (tid == 0) io.status_out[b] = final_stat;
+                for (int t = tid; t < io.nsteps; t += NT_FB) st_dst_b[t] = 0;
+                if (tid == 0) {
+                    if (io.status_out != nullptr) io.status_out[b] = final_stat;
+                    if (io.ldlq.do_epilogue && io.ldlq.status_acc != nullptr) {
+                        atomicOr(io.ldlq.status_acc, (final_stat == FITQ2_STATUS_NONFINITE) ? 1 : 2);
+                    }
+                }
             } else if (tid == 0) {
                 io.cand_stat[tk] = final_stat;
                 io.cand_mse[tk] = V16_INF;
             }
         } else if (tid == 0) {
-            if (io.n_starts == 1) io.status_out[b] = 0;
-            else io.cand_stat[tk] = 0;
+            if (io.n_starts == 1) {
+                if (io.status_out != nullptr) io.status_out[b] = 0;
+            } else {
+                io.cand_stat[tk] = 0;
+            }
+        }
+        if (io.n_starts == 1 && io.ldlq.do_epilogue &&
+            (io.ldlq.out_dec != nullptr || io.ldlq.diff_out != nullptr)) {
+            __syncthreads();
+            for (int t = tid; t < io.nsteps; t += NT_FB) {
+                const int ph = t & 3;
+                const int64_t r_loc = (int64_t)t;
+                const float sr = __ldg(&io.ldlq.s_row[s_base + r_loc * io.ldlq.s_row_stride]);
+                const uint32_t sv = (uint32_t)((uint64_t)st_dst_b[t] & 0xFFFFFFFFull);
+                const int64_t x_row = x_base + r_loc * io.ldlq.x_row_stride;
+                const int64_t dec_row = dec_base + r_loc * io.ldlq.dec_row_stride;
+                const int64_t diff_row = diff_base + r_loc * io.ldlq.diff_row_stride;
+                #pragma unroll
+                for (int q = 0; q < 4; ++q) {
+                    const uint32_t cw = fitq2_coarse_eval_q(sv, ph, cfg.mode, q);
+                    #pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const uint8_t qv = (uint8_t)(cfg.sc * (int)((cw >> (8 * e)) & 0xFFu));
+                        const float qf = (((float)qv - cfg.centre) * cfg.unit) * sr;
+                        const int64_t col = 4 * q + e;
+                        if (io.ldlq.out_dec != nullptr) io.ldlq.out_dec[dec_row + col] = qf;
+                        if (io.ldlq.diff_out != nullptr) io.ldlq.diff_out[diff_row + col] = __ldg(&io.ldlq.X_raw[x_row + col]) - qf;
+                    }
+                }
+            }
         }
         __syncthreads();
+    }
+
+    // T1-4: Last-CTA atomic self-reset of retry_cnt & fb_done (only runs when n_retry > 0!)
+    __syncthreads();
+    if (tid == 0) {
+        __threadfence();
+        if (atomicAdd(&io.meta[3], 1) == (int)gridDim.x - 1) {
+            io.meta[1] = 0;
+            io.meta[3] = 0;
+        }
     }
 }
 
 // --- Host Workspace & Dispatch ---
 
 size_t fb_smem_bytes() {
-#ifdef __HIP_PLATFORM_AMD__
     return fitq2_exact_smem_bytes(16 * 16, /*cand_in_smem=*/false);
-#else
-    return fitq2_exact_smem_bytes(16 * 16, /*cand_in_smem=*/true);
-#endif
 }
 
 struct V16Workspace {
     at::Tensor pool;
-    at::Tensor meta;        // [2]: task_ctr, retry_cnt
+    at::Tensor meta;        // [8]: zero-initialized once, self-reset atomically by last CTA
     at::Tensor retry_tasks; // [B * n_starts]
     at::Tensor cand_st;     // [B * n_starts * nsteps]
     at::Tensor cand_mse;    // [B * n_starts]
     at::Tensor cand_stat;   // [B * n_starts]
-    at::Tensor x_ldlq_buf;
-    at::Tensor stat_tmp;
 };
 
 std::mutex g_v16_mu;
@@ -2990,13 +3201,7 @@ int get_sm_count_and_init(int dev) {
     cudaDeviceProp prop{};
     C10_CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
     g_v16_sm_count[dev] = prop.multiProcessorCount;
-    const size_t fb_sz = fb_smem_bytes();
-    cudaError_t err = cudaFuncSetAttribute(
-        fitq2_v16_fallback_kernel,
-        cudaFuncAttributeMaxDynamicSharedMemorySize,
-        (int)fb_sz
-    );
-    TORCH_CHECK(err == cudaSuccess, "fitq2_v16_fused: cudaFuncSetAttribute(fallback) failed: ", cudaGetErrorString(err));
+    // T1-4: fallback uses cand_in_smem=false (~18 KiB <= 48 KiB default), avoiding carveout thrash!
     const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688);
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 256, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false, 256>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 4>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 256>::total));
@@ -3018,31 +3223,58 @@ void clear_workspace() {
     g_v16_ws.clear();
 }
 
+__global__ void fitq2_v16_merge_starts_strided_kern(
+    const int64_t* __restrict__ cand_st,
+    const float* __restrict__ cand_mse,
+    const int* __restrict__ cand_stat,
+    int B, int nsteps, int n_starts,
+    int64_t* __restrict__ best_states,
+    int* __restrict__ best_stat,
+    V16LdlqIO ldlq) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= B) return;
+    const int base = b * n_starts;
+    int b_stat = 0;
+    int b_win = -1;
+    fitq2_select_best_start(cand_mse, cand_stat, base, n_starts, b_stat, b_win);
+    if (best_stat != nullptr) best_stat[b] = b_stat;
+    if (ldlq.status_acc != nullptr && b_stat != 0) {
+        atomicOr(ldlq.status_acc, (b_stat == FITQ2_STATUS_NONFINITE) ? 1 : 2);
+    }
+    int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = (int64_t)b * (int64_t)nsteps;
+    if (ldlq.enabled) {
+        v16_ldlq_tile_bases(ldlq, b, nsteps, x_base, s_base, dec_base, diff_base, st_base);
+    }
+    int64_t* const dst = best_states + st_base;
+    if (b_win >= 0 && b_stat == 0) {
+        const int64_t* const src = cand_st + (size_t)(base + b_win) * (size_t)nsteps;
+        for (int t = 0; t < nsteps; ++t) dst[t] = src[t];
+    } else {
+        for (int t = 0; t < nsteps; ++t) dst[t] = 0;
+    }
+}
+
 __global__ void fitq2_v16_ldlq_decode_unscale_diff_kern(
     const int64_t* __restrict__ states,
-    const float* __restrict__ X_raw,
-    const float* __restrict__ s_row,
-    float* __restrict__ out_dec,
-    float* __restrict__ diff_out,
-    const int* __restrict__ stat_in,
-    int* __restrict__ status_acc,
+    V16LdlqIO ldlq,
     int64_t B,
     int mode,
     int sc,
     float centre,
-    float unit,
-    int64_t x_row_stride,
-    int64_t dec_row_stride) {
+    float unit) {
     const int64_t idx = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= B * 16) return;
-    const int64_t r = idx;  // b * 16 + t
-    if ((idx & 15) == 0 && status_acc != nullptr) {
-        const int st = stat_in[idx >> 4];
-        if (st != 0) atomicOr(status_acc, (st == -999999) ? 1 : 2);
-    }
-    const int ph = (int)(idx & 3);
-    const float sr = s_row[r];
-    const uint32_t sv = (uint32_t)((uint64_t)states[idx] & 0xFFFFFFFFull);
+    const int b = (int)(idx >> 4);
+    const int t = (int)(idx & 15);
+    int64_t x_base = 0, s_base = 0, dec_base = 0, diff_base = 0, st_base = 0;
+    v16_ldlq_tile_bases(ldlq, b, 16, x_base, s_base, dec_base, diff_base, st_base);
+    const int ph = t & 3;
+    const int64_t r_loc = (int64_t)t;
+    const float sr = __ldg(&ldlq.s_row[s_base + r_loc * ldlq.s_row_stride]);
+    const uint32_t sv = (uint32_t)((uint64_t)states[st_base + (int64_t)t] & 0xFFFFFFFFull);
+    const int64_t x_row = x_base + r_loc * ldlq.x_row_stride;
+    const int64_t dec_row = dec_base + r_loc * ldlq.dec_row_stride;
+    const int64_t diff_row = diff_base + r_loc * ldlq.diff_row_stride;
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
         const uint32_t cw = fitq2_coarse_eval_q(sv, ph, mode, q);
@@ -3051,8 +3283,8 @@ __global__ void fitq2_v16_ldlq_decode_unscale_diff_kern(
             const uint8_t qv = (uint8_t)(sc * (int)((cw >> (8 * e)) & 0xFFu));
             const float qf = (((float)qv - centre) * unit) * sr;
             const int64_t col = 4 * q + e;
-            if (out_dec != nullptr) out_dec[r * dec_row_stride + col] = qf;
-            if (diff_out != nullptr) diff_out[r * 16 + col] = X_raw[r * x_row_stride + col] - qf;
+            if (ldlq.out_dec != nullptr) ldlq.out_dec[dec_row + col] = qf;
+            if (ldlq.diff_out != nullptr) ldlq.diff_out[diff_row + col] = __ldg(&ldlq.X_raw[x_row + col]) - qf;
         }
     }
 }
@@ -3075,7 +3307,8 @@ void encode_tiles_core(
     double centre,
     double unit,
     int64_t* states_out_ptr,
-    int* stat_out_ptr
+    int* stat_out_ptr,
+    const V16LdlqIO& ldlq_in
 ) {
     auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(device);
     auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(device);
@@ -3115,14 +3348,10 @@ void encode_tiles_core(
     const int64_t buf_raw_words = fast_tern ? (2LL * NP * 1024) : (2LL * NP * 512);
     const int64_t fast_words_per_blk =
         (int64_t)bt_rows * K + 4
-        + buf_raw_words + (int64_t)(2 * BUF_UNIQ + 3 * HT_N_MAX);
+        + buf_raw_words + (int64_t)(2 * BUF_UNIQ + 3 * HT_N_MAX + 256);
 
     const int64_t max_trans = K * (1LL << kS_c);
-#ifdef __HIP_PLATFORM_AMD__
     const int64_t fb_words_per_blk = 2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 4 * MAX_CAND + 32;
-#else
-    const int64_t fb_words_per_blk = 2 * max_trans + nsteps * K + ((nsteps * K + 1) / 2) + 16;
-#endif
     const int fb_grid = (int)std::min<int64_t>(n_tasks, use_fast ? 4 : std::min<int64_t>(n_sms, 32));
     const int64_t pool_words = std::max<int64_t>(
         use_fast ? ((int64_t)grid_fast * fast_words_per_blk) : 0,
@@ -3134,7 +3363,9 @@ void encode_tiles_core(
         std::lock_guard<std::mutex> lk(g_v16_mu);
         V16Workspace& ws = g_v16_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
         fitq2_ensure_1d(ws.pool, pool_words, opts_i32);
-        fitq2_ensure_1d(ws.meta, 4, opts_i32);
+        if (!ws.meta.defined() || ws.meta.numel() < 8) {
+            ws.meta = torch::zeros({8}, opts_i32);
+        }
         fitq2_ensure_1d(ws.retry_tasks, n_tasks, opts_i32);
         if (n_starts > 1) {
             fitq2_ensure_1d(ws.cand_st, n_tasks * nsteps, opts_i64);
@@ -3144,7 +3375,8 @@ void encode_tiles_core(
         ws_local = ws;
     }
 
-    C10_CUDA_CHECK(cudaMemsetAsync(ws_local.meta.data_ptr<int32_t>(), 0, 2 * sizeof(int32_t), stream));
+    V16LdlqIO ldlq_kern = ldlq_in;
+    ldlq_kern.do_epilogue = (ldlq_in.enabled && n_starts == 1) ? 1 : 0;
 
     V16FastIO io{};
     io.X = x_ptr;
@@ -3154,8 +3386,7 @@ void encode_tiles_core(
     io.cand_st = (n_starts > 1) ? ws_local.cand_st.data_ptr<int64_t>() : nullptr;
     io.cand_mse = (n_starts > 1) ? ws_local.cand_mse.data_ptr<float>() : nullptr;
     io.cand_stat = (n_starts > 1) ? ws_local.cand_stat.data_ptr<int32_t>() : nullptr;
-    io.task_ctr = ws_local.meta.data_ptr<int32_t>();
-    io.retry_cnt = ws_local.meta.data_ptr<int32_t>() + 1;
+    io.meta = ws_local.meta.data_ptr<int32_t>();
     io.retry_tasks = ws_local.retry_tasks.data_ptr<int32_t>();
     for (int i = 0; i < 4; ++i) io.rolls[i] = rolls[i];
     io.B = (int)B;
@@ -3164,6 +3395,7 @@ void encode_tiles_core(
     io.n_starts = n_starts;
     io.persistent = persistent;
     io.pool_words_per_blk = fast_words_per_blk;
+    io.ldlq = ldlq_kern;
 
     if (fast_lin) {
         if (use_512) {
@@ -3190,10 +3422,15 @@ void encode_tiles_core(
 
     if (n_starts > 1) {
         const int m_blocks = ((int)B + 255) / 256;
-        fitq2_merge_starts_packed_kern<0><<<m_blocks, 256, 0, stream>>>(
+        fitq2_v16_merge_starts_strided_kern<<<m_blocks, 256, 0, stream>>>(
             io.cand_st, io.cand_mse, io.cand_stat, (int)B, (int)nsteps, n_starts,
-            states_out_ptr, stat_out_ptr
+            states_out_ptr, stat_out_ptr, ldlq_in
         );
+        if (ldlq_in.enabled && (ldlq_in.out_dec != nullptr || ldlq_in.diff_out != nullptr)) {
+            const int d_grid = (int)((B * 16 + 255) / 256);
+            fitq2_v16_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
+                states_out_ptr, ldlq_in, B, (int)mode, (int)sc, (float)centre, (float)unit);
+        }
     }
 
     C10_CUDA_KERNEL_LAUNCH_CHECK();
@@ -3229,11 +3466,163 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles(
     at::Tensor best_stat = torch::zeros({B}, opts_i32);
     if (B == 0) return {best_states, best_stat};
 
+    V16LdlqIO ldlq{};
     encode_tiles_core(
         X.data_ptr<float>(), X.device(), B, nsteps, K, starts, mode, V, L, kS_c,
         f_bits, sc, delta, max_c, centre, unit,
-        best_states.data_ptr<int64_t>(), best_stat.data_ptr<int32_t>());
+        best_states.data_ptr<int64_t>(), best_stat.data_ptr<int32_t>(), ldlq);
     return {best_states, best_stat};
+}
+
+std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq_strided(
+    at::Tensor X_raw,
+    at::Tensor s_row,
+    int64_t K,
+    int64_t starts,
+    int64_t mode,
+    int64_t V,
+    int64_t L,
+    int64_t kS_c,
+    int64_t f_bits,
+    int64_t sc,
+    int64_t delta,
+    int64_t max_c,
+    double centre,
+    double unit,
+    c10::optional<at::Tensor> out_dec,
+    c10::optional<at::Tensor> diff_out,
+    c10::optional<at::Tensor> status_acc,
+    c10::optional<at::Tensor> out_states
+) {
+    const char* tag = "fitq2_v16_fused.encode_tiles_ldlq_strided";
+    TORCH_CHECK(X_raw.is_cuda() && X_raw.dtype() == torch::kFloat32 &&
+                (X_raw.dim() == 2 || X_raw.dim() == 3),
+                tag, ": X_raw must be CUDA float32 [M, 16] or [B_exp, m, 16]");
+    TORCH_CHECK(V == 16 && L == 32 && f_bits == 0, tag, ": requires V == 16, L == 32, f_bits == 0");
+    TORCH_CHECK(fitq2_is_valid_mode_v(mode, V), tag, ": invalid (mode, V) combination");
+    TORCH_CHECK(K >= 1 && K <= FITQ2_MAX_K, tag, ": K must be in 1..2048");
+    TORCH_CHECK(kS_c >= 1 && kS_c <= 12, tag, ": kS_c must be in 1..12");
+    TORCH_CHECK(max_c >= 0 && max_c <= 15, tag, ": max_c out of range");
+    TORCH_CHECK(starts == 1 || starts == 2 || starts == 4, tag, ": starts must be 1, 2, or 4");
+
+    const bool is_3d = (X_raw.dim() == 3);
+    const int64_t B_exp = is_3d ? X_raw.size(0) : 1;
+    const int64_t m_rows = is_3d ? X_raw.size(1) : X_raw.size(0);
+    const int64_t cols = is_3d ? X_raw.size(2) : X_raw.size(1);
+    TORCH_CHECK(cols == 16 && (m_rows % 16) == 0,
+                tag, ": X_raw last dim must be 16 and row dim divisible by 16");
+    const int64_t tiles_per_exp = m_rows >> 4;
+    const int64_t B = B_exp * tiles_per_exp;
+    TORCH_CHECK(B <= ((int64_t)INT32_MAX - 65536LL) / starts,
+                tag, ": B * starts exceeds int32 persistent work counter limit");
+
+    at::Tensor X_use = (X_raw.stride(is_3d ? 2 : 1) == 1) ? X_raw : X_raw.contiguous();
+    V16LdlqIO ldlq{};
+    ldlq.enabled = 1;
+    ldlq.tiles_per_exp = is_3d ? (int)tiles_per_exp : 0;
+    ldlq.X_raw = X_use.data_ptr<float>();
+    ldlq.x_row_stride = X_use.stride(is_3d ? 1 : 0);
+    ldlq.x_batch_stride = is_3d ? X_use.stride(0) : 0;
+
+    TORCH_CHECK(s_row.is_cuda() && s_row.device() == X_raw.device() && s_row.dtype() == torch::kFloat32,
+                tag, ": s_row must be CUDA float32 on same device");
+    at::Tensor sr_use;
+    if (is_3d && s_row.dim() == 3 && s_row.size(0) == B_exp && s_row.size(1) == m_rows && s_row.size(2) == 1) {
+        sr_use = s_row;
+        ldlq.s_batch_stride = sr_use.stride(0);
+        ldlq.s_row_stride = sr_use.stride(1);
+    } else if (is_3d && s_row.dim() == 2 && s_row.size(0) == B_exp && s_row.size(1) == m_rows) {
+        sr_use = s_row;
+        ldlq.s_batch_stride = sr_use.stride(0);
+        ldlq.s_row_stride = sr_use.stride(1);
+    } else if (!is_3d && s_row.dim() == 2 && s_row.size(0) == m_rows && s_row.size(1) == 1) {
+        sr_use = s_row;
+        ldlq.s_row_stride = sr_use.stride(0);
+        ldlq.s_batch_stride = 0;
+    } else if (!is_3d && s_row.dim() == 1 && s_row.size(0) == m_rows) {
+        sr_use = s_row;
+        ldlq.s_row_stride = sr_use.stride(0);
+        ldlq.s_batch_stride = 0;
+    } else {
+        sr_use = s_row.reshape({B_exp * m_rows}).contiguous();
+        ldlq.s_row_stride = 1;
+        ldlq.s_batch_stride = m_rows;
+    }
+    ldlq.s_row = sr_use.data_ptr<float>();
+
+    if (out_dec.has_value()) {
+        TORCH_CHECK(out_dec->is_cuda() && out_dec->device() == X_raw.device() &&
+                    out_dec->dtype() == torch::kFloat32 && out_dec->dim() == X_raw.dim() &&
+                    out_dec->sizes() == X_raw.sizes() && out_dec->stride(is_3d ? 2 : 1) == 1,
+                    tag, ": out_dec must match X_raw shape/device with stride(-1)==1");
+        ldlq.out_dec = out_dec->data_ptr<float>();
+        ldlq.dec_row_stride = out_dec->stride(is_3d ? 1 : 0);
+        ldlq.dec_batch_stride = is_3d ? out_dec->stride(0) : 0;
+    }
+    if (diff_out.has_value()) {
+        TORCH_CHECK(diff_out->is_cuda() && diff_out->device() == X_raw.device() &&
+                    diff_out->dtype() == torch::kFloat32 && diff_out->dim() == X_raw.dim() &&
+                    diff_out->sizes() == X_raw.sizes() && diff_out->stride(is_3d ? 2 : 1) == 1,
+                    tag, ": diff_out must match X_raw shape/device with stride(-1)==1");
+        ldlq.diff_out = diff_out->data_ptr<float>();
+        ldlq.diff_row_stride = diff_out->stride(is_3d ? 1 : 0);
+        ldlq.diff_batch_stride = is_3d ? diff_out->stride(0) : 0;
+    }
+    if (status_acc.has_value()) {
+        TORCH_CHECK(status_acc->is_cuda() && status_acc->device() == X_raw.device() &&
+                    status_acc->dtype() == torch::kInt32 && status_acc->numel() == 1 &&
+                    status_acc->is_contiguous(),
+                    tag, ": status_acc must be CUDA int32[1]");
+        ldlq.status_acc = status_acc->data_ptr<int32_t>();
+    }
+
+    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
+    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
+    at::Tensor best_states;
+    if (out_states.has_value()) {
+        if (is_3d) {
+            TORCH_CHECK(out_states->is_cuda() && out_states->device() == X_raw.device() &&
+                        out_states->dtype() == torch::kInt64 && out_states->dim() == 3 &&
+                        out_states->size(0) == B_exp && out_states->size(1) == tiles_per_exp &&
+                        out_states->size(2) == 16 && out_states->stride(2) == 1,
+                        tag, ": out_states must be CUDA int64 [B_exp, m//16, 16] with stride(2)==1");
+            ldlq.st_batch_stride = out_states->stride(0);
+            ldlq.st_tile_stride = out_states->stride(1);
+        } else {
+            TORCH_CHECK(out_states->is_cuda() && out_states->device() == X_raw.device() &&
+                        out_states->dtype() == torch::kInt64 && out_states->dim() == 2 &&
+                        out_states->size(0) == B && out_states->size(1) == 16 &&
+                        out_states->stride(1) == 1,
+                        tag, ": out_states must be CUDA int64 [B, 16] with stride(1)==1");
+            ldlq.st_tile_stride = out_states->stride(0);
+            ldlq.st_batch_stride = 0;
+        }
+        best_states = *out_states;
+    } else {
+        if (is_3d) {
+            best_states = torch::empty({B_exp, tiles_per_exp, 16}, opts_i64);
+            ldlq.st_batch_stride = tiles_per_exp * 16;
+            ldlq.st_tile_stride = 16;
+        } else {
+            best_states = torch::empty({B, 16}, opts_i64);
+            ldlq.st_tile_stride = 16;
+            ldlq.st_batch_stride = 0;
+        }
+    }
+
+    if (B == 0) {
+        at::Tensor empty_stat = (ldlq.status_acc != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
+        return {best_states, empty_stat};
+    }
+
+    at::Tensor status_ret = (ldlq.status_acc != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
+    int* stat_write_p = (ldlq.status_acc != nullptr) ? nullptr : status_ret.data_ptr<int32_t>();
+
+    encode_tiles_core(
+        nullptr, X_raw.device(), B, 16, K, starts, mode, V, L, kS_c,
+        f_bits, sc, delta, max_c, centre, unit,
+        best_states.data_ptr<int64_t>(), stat_write_p, ldlq);
+    return {best_states, status_ret};
 }
 
 std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
@@ -3255,66 +3644,10 @@ std::tuple<at::Tensor, at::Tensor> encode_tiles_ldlq(
     c10::optional<at::Tensor> diff_out,
     c10::optional<at::Tensor> status_acc
 ) {
-    Fitq2LdlqValidated lv = fitq2_validate_ldlq_inputs(
-        X_raw, s_row, K, starts, mode, V, L, kS_c, f_bits, max_c,
-        /*expected_V=*/16, /*max_c_limit=*/15, /*require_l32_f0=*/true,
-        out_dec, diff_out, status_acc, "fitq2_v16_fused.encode_tiles_ldlq"
-    );
-    const int64_t B = lv.B;
-
-    auto opts_i64 = torch::TensorOptions().dtype(torch::kInt64).device(X_raw.device());
-    auto opts_i32 = torch::TensorOptions().dtype(torch::kInt32).device(X_raw.device());
-    auto opts_f32 = torch::TensorOptions().dtype(torch::kFloat32).device(X_raw.device());
-    at::Tensor best_states = torch::empty({B, 16}, opts_i64);
-    if (B == 0) {
-        at::Tensor empty_stat = (lv.status_acc_p != nullptr) ? *status_acc : torch::zeros({0}, opts_i32);
-        return {best_states, empty_stat};
-    }
-
-    c10::cuda::CUDAGuard device_guard(X_raw.device());
-    const int dev = X_raw.get_device();
-    cudaStream_t stream = at::cuda::getCurrentCUDAStream(dev);
-
-    at::Tensor x_scaled_buf;
-    at::Tensor stat_buf;
-    {
-        std::lock_guard<std::mutex> lk(g_v16_mu);
-        V16Workspace& ws = g_v16_ws[{dev, reinterpret_cast<uintptr_t>(stream)}];
-        fitq2_ensure_1d(ws.x_ldlq_buf, B * 256, opts_f32);
-        x_scaled_buf = ws.x_ldlq_buf;
-        if (lv.status_acc_p != nullptr) {
-            fitq2_ensure_1d(ws.stat_tmp, B, opts_i32);
-            stat_buf = ws.stat_tmp;
-        }
-    }
-    at::Tensor status_ret = (lv.status_acc_p != nullptr) ? *status_acc : torch::zeros({B}, opts_i32);
-    int* stat_write_p = (lv.status_acc_p != nullptr) ? stat_buf.data_ptr<int32_t>() : status_ret.data_ptr<int32_t>();
-
-    const int64_t total_elems = B * 256;
-    const int io_grid = (int)((total_elems + 255) / 256);
-    fitq2_ldlq_scale_in_kern<0><<<io_grid, 256, 0, stream>>>(
-        lv.X_use.data_ptr<float>(), lv.sr.data_ptr<float>(), x_scaled_buf.data_ptr<float>(),
-        total_elems, lv.x_row_stride);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-
-    encode_tiles_core(
-        x_scaled_buf.data_ptr<float>(), X_raw.device(), B, 16, K, starts, mode, V, L, kS_c,
-        f_bits, sc, delta, max_c, centre, unit,
-        best_states.data_ptr<int64_t>(), stat_write_p);
-
-    if (lv.out_dec_p != nullptr || lv.diff_out_p != nullptr) {
-        const int d_grid = (int)((B * 16 + 255) / 256);
-        fitq2_v16_ldlq_decode_unscale_diff_kern<<<d_grid, 256, 0, stream>>>(
-            best_states.data_ptr<int64_t>(), lv.X_use.data_ptr<float>(), lv.sr.data_ptr<float>(),
-            lv.out_dec_p, lv.diff_out_p, stat_write_p, lv.status_acc_p, B, (int)mode, (int)sc, (float)centre, (float)unit,
-            lv.x_row_stride, lv.dec_row_stride);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    } else if (lv.status_acc_p != nullptr) {
-        const int s_grid = (int)((B + 255) / 256);
-        fitq2_status_acc_kern<0><<<s_grid, 256, 0, stream>>>(stat_write_p, (int)B, lv.status_acc_p);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-    }
-    return {best_states, status_ret};
+    TORCH_CHECK(X_raw.dim() == 2, "fitq2_v16_fused.encode_tiles_ldlq: X_raw must be CUDA float32 [M, 16]");
+    return encode_tiles_ldlq_strided(
+        X_raw, s_row, K, starts, mode, V, L, kS_c, f_bits, sc, delta, max_c, centre, unit,
+        out_dec, diff_out, status_acc, c10::nullopt);
 }
 
 } // namespace
@@ -3342,6 +3675,14 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
           py::arg("centre"), py::arg("unit"),
           py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
           py::arg("status_acc") = c10::nullopt);
+    m.def("encode_tiles_ldlq_strided", &encode_tiles_ldlq_strided,
+          "Fused 2D/3D strided 16x16 LDLQ scale/encode/dequant/diff FITQ 2.0-dev V=16 encoder",
+          py::arg("X_raw"), py::arg("s_row"), py::arg("K"), py::arg("starts"),
+          py::arg("mode"), py::arg("V"), py::arg("L"), py::arg("kS_c"),
+          py::arg("f_bits"), py::arg("sc"), py::arg("delta"), py::arg("max_c"),
+          py::arg("centre"), py::arg("unit"),
+          py::arg("out_dec") = c10::nullopt, py::arg("diff_out") = c10::nullopt,
+          py::arg("status_acc") = c10::nullopt, py::arg("out_states") = c10::nullopt);
     m.def("clear_workspace", &clear_workspace, "Release cached device workspace buffers");
 #ifdef V16_PROF_PHASES
     m.def("get_and_reset_prof", &get_and_reset_prof, "Read and zero internal phase cycle counters");
