@@ -80,6 +80,7 @@ from fitq.convert.runtime.subprocess_orch import (
     has_valid_hout_manifest as _has_valid_hout_manifest,
     is_safe_work_dir as _is_safe_work_dir_to_delete,
     parse_gpus as _orch_parse_gpus,
+    query_gpu_total_vram_bytes as _query_gpu_total_vram_bytes,
     query_nvidia_smi_gpus as _query_nvidia_smi_gpus,
     run_parallel_shard_merge as _orch_run_parallel_shard_merge,
     run_stage as _run_stage_subprocess,
@@ -1261,12 +1262,13 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         else:
             n_exp = int(info.get("n_experts") or 0)
             if is_moe and n_exp > 0:
-                from fitq.convert.families._common import cuda_total_vram_bytes, read_moe_dims
+                from fitq.convert.families._common import read_moe_dims
 
                 d_moe, i_moe = read_moe_dims(model_dir, st)
                 d_moe = d_moe or int(info.get("hidden_size") or 0)
-                vrams = [v for gid in gpus if (v := cuda_total_vram_bytes(f"cuda:{gid}" if str(gid).isdigit() else stage_device)) is not None]
-                min_vram = min(vrams) if vrams else cuda_total_vram_bytes(stage_device)
+                # Query total VRAM via nvidia-smi (zero CUDA context in parent; supports physical IDs/UUIDs & unified RAM).
+                vrams = _query_gpu_total_vram_bytes(gpus)
+                min_vram = min(vrams) if vrams else None
                 tap_extra = [
                     "--tap-chunk",
                     str(_compute_moe_tap_chunk(n_exp, len(gpus), hidden_size=d_moe, moe_intermediate_size=i_moe, total_vram_bytes=min_vram)),
