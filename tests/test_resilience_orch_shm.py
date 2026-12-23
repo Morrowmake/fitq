@@ -409,3 +409,53 @@ def test_wide_hout_dense_only_flips_cpu_cholesky_to_gpu_across_vram_tiers(tmp_pa
     monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d: (90 * gib, 96 * gib))
     assert wc._should_use_dense_only_for_wide_hout(0, wide_hd) is False
     wc.close()
+
+
+def test_device_call_cache_skips_oversized_spilled_calls_upfront_and_expandable_segments(monkeypatch):
+    """DeviceCallCache refuses uncacheable streams upfront (0 VRAM allocated) and subprocess_env sets expandable_segments."""
+    import sys
+
+    from fitq.convert.runtime import streamio, subprocess_orch
+
+    gib = 1 << 30
+
+    class _FakeSpilled:
+        def __init__(self, shard_bytes):
+            self.shards = [{"bytes": b} for b in shard_bytes]
+
+        def __iter__(self):
+            yield (torch.zeros(4, 4),)
+            yield (torch.ones(4, 4),)
+
+    monkeypatch.setattr(streamio, "_cuda", lambda _dev: True)
+    monkeypatch.setattr(streamio, "_cuda_mem_budget", lambda _dev: (32 * gib, 64 * gib))
+    monkeypatch.setattr(streamio, "calls_on", lambda calls, _dev: iter(calls))
+
+    # 36 GiB SpilledCalls > 16 GiB max_cap -> MUST abort upfront without caching any tensors!
+    dcc = streamio.DeviceCallCache("cuda:0", enabled=True)
+    got = list(dcc.iter_calls(_FakeSpilled([9 * gib] * 4)))
+    assert len(got) == 2
+    assert dcc.aborted is True
+    assert dcc.ready is False
+    assert dcc.cached_bytes == 0
+
+    # Small 2 GiB SpilledCalls <= 16 GiB budget -> caches cleanly!
+    dcc_ok = streamio.DeviceCallCache("cuda:0", enabled=True)
+    got_ok = list(dcc_ok.iter_calls(_FakeSpilled([512 << 20] * 4)))
+    assert len(got_ok) == 2
+    assert dcc_ok.ready is True
+    assert dcc_ok.aborted is False
+
+    # FITQ_CALL_CACHE=0 MUST disable caching even when caller passes enabled=True.
+    monkeypatch.setenv("FITQ_CALL_CACHE", "0")
+    assert streamio.DeviceCallCache("cuda:0", enabled=True).enabled is False
+    monkeypatch.delenv("FITQ_CALL_CACHE", raising=False)
+
+    # subprocess_env defaults PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True on Linux non-ROCm (preserves user override).
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    monkeypatch.setattr(subprocess_orch, "_on_rocm", lambda: False)
+    env = subprocess_orch.subprocess_env()
+    if sys.platform.startswith("linux"):
+        assert env.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+    assert subprocess_orch.subprocess_env().get("PYTORCH_CUDA_ALLOC_CONF") == "max_split_size_mb:128"

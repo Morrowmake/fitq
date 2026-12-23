@@ -719,6 +719,28 @@ def _cuda_mem_budget(dev: torch.device) -> tuple[int, int]:
         return 0, 0
 
 
+def _estimate_calls_total_bytes(calls) -> int | None:
+    """Fast O(shards) upfront byte estimate for ``calls`` so DeviceCallCache skips uncacheable streams without allocating."""
+    shards = getattr(calls, "shards", None)
+    if isinstance(shards, (list, tuple)) and shards:
+        tot = 0
+        for s in shards:
+            if isinstance(s, dict) and isinstance(s.get("bytes"), (int, float)):
+                tot += int(s["bytes"])
+            else:
+                return None
+        return tot if tot > 0 else None
+    if isinstance(calls, (list, tuple)) and calls:
+        tot = 0
+        for c in calls:
+            if isinstance(c, (list, tuple)):
+                tot += _call_tuple_bytes(c)
+            else:
+                return None
+        return tot if tot > 0 else None
+    return None
+
+
 class DeviceCallCache:
     """Layer-scoped VRAM-guarded device cache for ``calls_on(calls, dev)``.
 
@@ -739,7 +761,7 @@ class DeviceCallCache:
     ):
         self.dev = torch.device(dev)
         env_on = os.environ.get("FITQ_CALL_CACHE", "1").strip().lower() not in ("0", "false", "off", "no")
-        self.enabled = bool(self.dev.type == "cuda" and (env_on if enabled is None else enabled))
+        self.enabled = bool(self.dev.type == "cuda" and env_on and (True if enabled is None else enabled))
         self._min_free_bytes = None if min_free_bytes is None else max(0, int(min_free_bytes))
         self._max_cache_bytes = None if max_cache_bytes is None else max(0, int(max_cache_bytes))
         self._items: list[tuple] = []
@@ -787,7 +809,8 @@ class DeviceCallCache:
         min_free = self._min_free_bytes if self._min_free_bytes is not None else max(8 << 30, int(0.18 * total_b))
         max_cap = self._max_cache_bytes if self._max_cache_bytes is not None else int(0.25 * total_b)
         budget = min(max_cap, max(0, avail_b - min_free))
-        if budget <= 0:
+        est_total = _estimate_calls_total_bytes(calls)
+        if budget <= 0 or (est_total is not None and est_total > budget):
             self.enabled = False
             self.aborted = True
             yield from calls_on(calls, self.dev)
@@ -800,7 +823,8 @@ class DeviceCallCache:
             for c in calls_on(calls, self.dev):
                 if caching:
                     cb = _call_tuple_bytes(c)
-                    if collected_bytes + cb <= budget:
+                    live_avail, _ = _cuda_mem_budget(self.dev)
+                    if collected_bytes + cb <= budget and live_avail >= min_free + cb:
                         collected.append(c)
                         collected_bytes += cb
                     else:

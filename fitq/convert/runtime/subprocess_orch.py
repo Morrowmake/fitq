@@ -293,6 +293,8 @@ def subprocess_env(extra_env: dict[str, str] | None = None) -> dict[str, str]:
     """Build a clean child-process environment preserving repo PYTHONPATH and merging ``extra_env``."""
     env = dict(os.environ)
     env.setdefault("NUMPY_MADVISE_HUGEPAGE", "0")
+    if sys.platform.startswith("linux") and not _on_rocm():
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
     pp = [str(_PKG_ROOT)] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p and p != str(_PKG_ROOT)]
     env["PYTHONPATH"] = os.pathsep.join(pp)
     if extra_env:
