@@ -704,10 +704,18 @@ def run_bg_sharded_capture_and_publish(
     """Run sharded forward capture slices, then overlap pure-CPU merge + task publish with ``lead_work``."""
     from fitq.convert.runtime import capshard
 
+    def _wait_work(yield_fn: Callable[[], bool]) -> bool:
+        for pj in sorted(pending):
+            if yield_fn():
+                return False
+            if lead_work_fn(pj, extra_yield=yield_fn):
+                return True
+        return False
+
     ex_e_l = int(ex.gate_up_proj.shape[0])
     for att in range(2):
         d_dir, plan_l, stop_l, t0_l, t1_l, cerr = cap_coord.sharded_capture_slices_only(
-            l, layer, ex, par, app=None, attempt=att
+            l, layer, ex, par, app=None, attempt=att, idle_work_fn=(_wait_work if pending else None),
         )
         if cerr is not None:
             if att == 0:

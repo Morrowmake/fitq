@@ -947,7 +947,17 @@ class CaptureShardCoordinator:
                  f"{plan['pool'][j]} ({len(clog.ntok['pool'])} of {clog.batches['pool']} pool calls recorded) in "
                  f"{time.time() - t0:.0f}s")
 
-    def sharded_capture_slices_only(self, l: int, layer, ex, par: int, app: int | None = None, *, attempt: int = 0):
+    def sharded_capture_slices_only(
+        self,
+        l: int,
+        layer,
+        ex,
+        par: int,
+        app: int | None = None,
+        *,
+        attempt: int = 0,
+        idle_work_fn=None,
+    ):
         """Run sharded forward capture slices for layer ``l`` until all ``k`` partials exist on disk.
 
         Returns ``(d, plan, stop_at, t0, t1, corrupt_err)`` so the caller can run ``merge_captured_slices``
@@ -992,6 +1002,40 @@ class CaptureShardCoordinator:
         done0 = [j for j in range(plan["k"]) if capshard.part_path(d, j).exists()]
         if done0:
             self.log(f"layer {l}: capture slices {done0} kept from an earlier job (same plan)")
+        def _capture_wait_ready() -> bool:
+            return (
+                all(capshard.part_path(d, j).exists() for j in range(plan["k"]))
+                or capshard.read_accum_state(d) == capshard.AccumState.CORRUPT
+            )
+
+        def _can_run_idle_work() -> bool:
+            if idle_work_fn is None:
+                return False
+            dev_t = torch.device(self.dev)
+            if dev_t.type != "cuda" or not torch.cuda.is_available():
+                return True
+            try:
+                from fitq.convert.runtime.compat import is_unified_memory_device
+                free_b, _ = torch.cuda.mem_get_info(dev_t)
+                cached_free_b = max(0, int(torch.cuda.memory_reserved(dev_t)) - int(torch.cuda.memory_allocated(dev_t)))
+                avail_b = int(free_b) + cached_free_b
+                layer_gpu_b = sum(
+                    int(p.numel()) * int(p.element_size())
+                    for p in layer.parameters()
+                    if p.device.type == "cuda"
+                )
+                min_need = max(8 << 30, int(layer_gpu_b * 2.5))
+                if avail_b < min_need:
+                    return False
+                if is_unified_memory_device(dev_t):
+                    from fitq.convert.runner import available_host_ram_bytes
+                    host_avail = available_host_ram_bytes(fallback=None)
+                    if host_avail is not None and int(host_avail) < max(24 << 30, min_need):
+                        return False
+                return True
+            except Exception:
+                return False
+
         corrupt_err = None
         wait_sleep = 0.02
         while not all(capshard.part_path(d, j).exists() for j in range(plan["k"])):
@@ -1012,6 +1056,9 @@ class CaptureShardCoordinator:
                 self._active_accum_dirs.discard(d)
                 self.log("budget: stopping while waiting for capture slices (rerun to resume)")
                 sys.exit(3)
+            if _can_run_idle_work() and idle_work_fn(_capture_wait_ready):
+                wait_sleep = 0.02
+                continue
             time.sleep(wait_sleep)
             wait_sleep = min(0.10, wait_sleep * 1.5)
         return d, plan, stop_at, t0, time.time(), corrupt_err
