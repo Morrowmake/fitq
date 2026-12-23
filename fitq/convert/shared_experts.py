@@ -1202,6 +1202,15 @@ class SharedExpertPrepopulator:
         if not self.enabled or self._pool is None or self.store is None:
             return False
         l = int(layer_idx)
+        # Under offload_experts="auto", skip writing large CPU shared-expert blobs once a layer has
+        # already built without triggering CPU offload (keeps GPU-resident runs free of unused disk I/O).
+        if (
+            getattr(self.arch, "offload_experts", "auto") == "auto"
+            and l > 0
+            and hasattr(self.arch, "_ever_offloaded_experts")
+            and not getattr(self.arch, "_ever_offloaded_experts", False)
+        ):
+            return False
         with self._lock:
             if self._inflight is not None:
                 prev_l, fut = self._inflight

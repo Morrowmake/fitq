@@ -1558,6 +1558,7 @@ def main(argv=None):
                 if (_prefetcher is not None and ai + 1 <= last_app)
                 else None
             )
+            worker_coord.prepare_for_layer(l)
             layer = _prefetcher.build(l, nxt_l) if _prefetcher is not None else arch.build_layer(l)
             if (hsrc is not None and not hsrc.legacy and nxt_l is not None and nxt_l != l
                     and nxt_l in todo and not (work / "layers" / f"L{nxt_l:03d}.pt").exists()):

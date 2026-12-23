@@ -355,6 +355,8 @@ class FamilyAdapter(ABC):
             usable = max(0, avail_vram - headroom)
             trigger = need_bytes > usable
         if not trigger:
+            if not hasattr(self, "_ever_offloaded_experts"):
+                self._ever_offloaded_experts = False
             return set(), None
         explicit = getattr(self, "offload_expert_chunk", None)
         if explicit is not None:
@@ -383,6 +385,7 @@ class FamilyAdapter(ABC):
     def _mark_offloaded_experts(self, ex, chunk_size: int | None) -> None:
         if ex is None or chunk_size is None:
             return
+        self._ever_offloaded_experts = True
         ex._offload_experts = True
         ex._offload_expert_chunk = int(chunk_size)
         ex._offload_chunk_budget_bytes = int(

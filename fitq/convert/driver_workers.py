@@ -1308,7 +1308,12 @@ class WorkerCoordinator:
     def _est_layer_bytes(self, layer_idx: int) -> int:
         est = self._layer_est_cache.get(layer_idx)
         if est is None:
-            est = estimate_layer_raw_bytes(self.arch, layer_idx)
+            from fitq.convert.shared_experts import estimate_layer_expert_bytes
+
+            est = max(
+                int(estimate_layer_raw_bytes(self.arch, layer_idx)),
+                int(estimate_layer_expert_bytes(self.arch)),
+            )
             self._layer_est_cache[layer_idx] = est
         return est if est > 0 else (2 << 30)
 
@@ -1372,6 +1377,18 @@ class WorkerCoordinator:
             return nxt
         return None
 
+    def _reclaim_evicted_layer_mem(self, *, clear_hsrc: bool = False) -> None:
+        """Break cyclic module refs via gc.collect() BEFORE releasing CUDA allocator cache."""
+        if clear_hsrc and self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
+            self.hsrc.clear_cache()
+        gc.collect()
+        dev_t = torch.device(self.dev)
+        if dev_t.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        else:
+            free_cuda_mem(dev_t, min_free_gib=16.0)
+        _malloc_trim()
+
     def evict_committed_layer(self) -> None:
         """Drop any cached layer(s) whose ``L###.pt`` is already committed on disk."""
         evicted = False
@@ -1380,21 +1397,32 @@ class WorkerCoordinator:
                 self._cache_lru.pop(cl, None)
                 evicted = True
         if evicted:
-            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
-            gc.collect()
-            _malloc_trim()
+            self._reclaim_evicted_layer_mem()
 
     def clear_layer(self) -> None:
         if self._cache_lru:
             self._cache_lru.clear()
-            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
-            gc.collect()
-            _malloc_trim()
-        if self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
+            self._reclaim_evicted_layer_mem(clear_hsrc=True)
+        elif self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
             self.hsrc.clear_cache()
 
+    def prepare_for_layer(self, layer_idx: int) -> bool:
+        """Evict cached layer(s) before building ``layer_idx`` so full VRAM headroom is visible to offload planning."""
+        li = int(layer_idx)
+        self.evict_committed_layer()
+        if li in self._cache_lru:
+            return False
+        max_slots = self._max_cache_slots(li)
+        evicted = False
+        while len(self._cache_lru) >= max_slots:
+            self._cache_lru.popitem(last=False)
+            evicted = True
+        if evicted:
+            self._reclaim_evicted_layer_mem(clear_hsrc=(max_slots <= 1))
+        return evicted
+
     def put_layer(self, layer_idx: int, blk: object) -> bool:
-        """Store an already-built layer in the 2-slot LRU cache when RAM/VRAM headroom permits."""
+        """Store an already-built layer in the LRU cache when RAM/VRAM headroom permits."""
         li = int(layer_idx)
         if li in self._cache_lru:
             self._cache_lru[li] = blk
@@ -1402,11 +1430,14 @@ class WorkerCoordinator:
             return True
         self.evict_committed_layer()
         max_slots = self._max_cache_slots(li)
+        evicted = False
         if max_slots < 2 and self._cache_lru:
             self.clear_layer()
         while len(self._cache_lru) >= max_slots:
             self._cache_lru.popitem(last=False)
-            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
+            evicted = True
+        if evicted:
+            self._reclaim_evicted_layer_mem()
         self._cache_lru[li] = blk
         return True
 
@@ -1419,18 +1450,8 @@ class WorkerCoordinator:
             if nxt_hit is not None and self.hsrc is not None and not getattr(self.hsrc, "legacy", True):
                 self.hsrc.prefetch(nxt_hit, unpack_dense=False)
             return cached
-        self.evict_committed_layer()
+        self.prepare_for_layer(li)
         max_slots = self._max_cache_slots(li)
-        evicted = False
-        while len(self._cache_lru) >= max_slots:
-            self._cache_lru.popitem(last=False)
-            evicted = True
-        if evicted:
-            free_cuda_mem(torch.device(self.dev), min_free_gib=16.0)
-            if max_slots <= 1 and self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
-                self.hsrc.clear_cache()
-            gc.collect()
-            _malloc_trim()
         nxt = self._next_prefetch_layer(li) if max_slots > 1 else None
         blk_new = (self._prefetcher.build(li, nxt) if self._prefetcher is not None
                    else self.arch.build_layer(li))

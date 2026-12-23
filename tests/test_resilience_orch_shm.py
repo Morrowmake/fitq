@@ -286,3 +286,75 @@ def test_shared_experts_prepop_and_moe_window_respect_shm_quota_and_stream_reser
         log=lambda _m: None,
     )
     assert shm_picked_ok is not None
+
+
+def test_worker_layer_cache_uses_decoded_expert_bytes_and_prepares_before_build(tmp_path: Path, monkeypatch):
+    """_est_layer_bytes uses decoded BF16 expert size (not 4-bit MXFP4 raw size) and evicts before build."""
+    import types
+
+    from fitq.convert import driver_workers as dw
+    from fitq.convert.shared_experts import SharedExpertPrepopulator
+
+    gib = 1 << 30
+    # Simulate an MXFP4 40L x 384E model: raw checkpoint layer ~6.5 GiB, decoded BF16 experts ~25.3 GiB.
+    class _FakeSt:
+        class caps:
+            experts_gated = True
+
+        def value(self, _tc, k):
+            return {"num_experts": 384, "expert_width": 1536, "hidden_size": 7168}.get(k)
+
+    class _FakeArch:
+        moe = True
+        dtype = torch.bfloat16
+        st = _FakeSt()
+        tc = {}
+        offload_experts = "auto"
+
+        def prepopulate_shared_experts(self, l, store, *, compute_device="cpu"):
+            return True
+
+    arch = _FakeArch()
+    monkeypatch.setattr(dw, "estimate_layer_raw_bytes", lambda _a, _l: int(6.5 * gib))
+    monkeypatch.setattr(dw, "available_host_ram_bytes", lambda **_kw: 220 * gib)
+    monkeypatch.setattr(dw.torch.cuda, "is_available", lambda: True)
+    # 64 GiB GPU with 62 GiB free: 25.3 GiB decoded -> 3 * 25.3 = 75.9 > 62 -> MUST return 1 slot (not 3!).
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _dev: (62 * gib, 64 * gib))
+
+    ns = types.SimpleNamespace(worker=False, expert_workers=True, capture_shards=4, mode="streamed", lead_claim_idle_min=5.0)
+    wc = dw.WorkerCoordinator(
+        a=ns, arch=arch, st=arch.st, ctx=None, hsrc=None, dev="cuda:0",
+        work=tmp_path, tdir=tmp_path, capd=tmp_path, sig="s27",
+        todo=list(range(40)), last_app=39, ends_too=True, mtp_choice=None,
+        head_choice=None, clock=None, t0=0.0, log=lambda _m: None,
+        worker_active=lambda: None, shared_store_cls=None, dense_part_fn=None,
+        cap_coord=None, lead_gate_fn=lambda: True,
+    )
+    assert wc._est_layer_bytes(0) > 23 * gib
+    assert wc._max_cache_slots(1) == 1
+
+    # On a 141 GiB GPU (130 GiB free) with ample host RAM, 3 * 25.3 = 75.9 <= 130 -> allows 2+ slots cleanly.
+    monkeypatch.setattr(dw, "available_host_ram_bytes", lambda **_kw: 512 * gib)
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _dev: (130 * gib, 141 * gib))
+    assert wc._max_cache_slots(1) >= 2
+
+    # Back to 64 GiB GPU: prepare_for_layer(1) MUST evict L000 and call gc.collect() BEFORE empty_cache().
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _dev: (36 * gib, 64 * gib))
+    events: list[str] = []
+    orig_gc = dw.gc.collect
+    monkeypatch.setattr(dw.gc, "collect", lambda: (events.append("gc"), orig_gc())[1])
+    monkeypatch.setattr(dw.torch.cuda, "empty_cache", lambda: events.append("empty_cache"))
+    wc._cache_lru[0] = object()
+    assert wc.prepare_for_layer(1) is True
+    assert 0 not in wc._cache_lru
+    assert events[:2] == ["gc", "empty_cache"]
+    wc.close()
+
+    # SharedExpertPrepopulator skips unused CPU unpack once L000 built on GPU without offloading under auto.
+    st_pre = SharedExpertStore(tmp_path / "shx_auto", sig="s27p", is_shm=False, is_lead=True)
+    arch._ever_offloaded_experts = False
+    pre = SharedExpertPrepopulator(arch, st_pre, est_layer_bytes=1024, avail_ram_override=200 * gib)
+    assert pre.submit(1) is False
+    arch._ever_offloaded_experts = True
+    assert pre.submit(1) is True
+    pre.close()
