@@ -476,3 +476,205 @@ def test_plan_time_probe_help_and_invalid_arg_refusals(tmp_path: Path):
         capture_output=True, text=True,
     )
     assert r_bad_starts.returncode != 0
+
+
+# =============================================================================
+# 6. Calibrated Physics Equations (Log Parsing, Width-Map Beam Ratios & 40L MoE)
+# =============================================================================
+def test_log_parsers_and_widthmap_beam_cost_ratios():
+    """Verify log parsers extract exact fixed vs compute timers and width-map beam ratios catch --moe-keep."""
+    sens_log = (
+        "[fitq fisher_sens] single start: 7 rows x 2048 tok, 1 chunks "
+        "(chunk_rows=7, fwd_bs=4, bwd_bs=4, A=40, P=2, act_spill=off, g_cur=gpu)\n"
+        "[fitq fisher_sens] single chunk 1/1 (rows 0..7/7, Sc=2048): "
+        "fwd=34.0s head=2.0s bwd=213.0s elapsed=249.0s\n"
+    )
+    sp = tp.parse_sensitivity_log(sens_log)
+    assert sp["parsed"] is True
+    assert sp["n_chunks"] == 1
+    assert sp["fwd_s"] == pytest.approx(34.0)
+    assert sp["head_s"] == pytest.approx(2.0)
+    assert sp["bwd_s"] == pytest.approx(213.0)
+    assert sp["elapsed_s"] == pytest.approx(249.0)
+    assert sp["fwd_bs"] == 4
+
+    # Synthetic 40L H_out log with cold-start JIT spike on first fwd & bwd layers
+    hout_lines = [
+        "hout: forward layer 0/40 4s (layer read 0.4s, rows 2.0s, files closed 0.0s)",
+        *[f"hout: forward layer {l}/40 1s (layer read 0.4s, rows 0.35s, files closed 0.0s)" for l in range(1, 40)],
+        "hout: head gradient 0.5s (CE 1.23)",
+        "hout: backward layer 39 4s (layer read 0.4s, rows 2.6s, files closed 0.0s, statistics + saved 0.05s) -> x",
+        *[
+            f"hout: backward layer {l} 1s (layer read 0.4s, rows 0.65s, files closed 0.0s, statistics + saved 0.05s) -> x"
+            for l in range(38, -1, -1)
+        ],
+    ]
+    hp = tp.parse_hout_log("\n".join(hout_lines))
+    assert hp["parsed"] is True
+    assert hp["n_fwd_steps"] == 40 and hp["n_bwd_steps"] == 40
+    assert hp["fwd_layer_read_s"] == pytest.approx(16.0, rel=1e-4)
+    assert hp["layer_read_s"] == pytest.approx(32.0, rel=1e-4)
+    assert hp["jit_s"] > 2.5  # cold L0 fwd + L39 bwd spikes isolated from warm rows
+    assert hp["rows_warm_s"] == pytest.approx(40 * 0.35 + 40 * 0.65 + (0.525 - 0.35) + (0.975 - 0.65), rel=0.05)
+
+    # Width-map beam-cost ratios: L0/L39 experts at fq4 (moe_keep=512) vs L1..L38 experts at fq2p5 (keep=1024)
+    class _U:
+        def __init__(self, layer: int, role: str, numel: int, key: str, is_expert: bool = False):
+            self.layer, self.role, self.numel, self.keys, self.is_expert = layer, role, numel, (key,), is_expert
+
+    units = [_U(-1, "lm_head", 300_000_000, "lm_head")]
+    groups: dict[str, str] = {"lm_head": "fq6"}
+    for l in range(40):
+        units.append(_U(l, "attn", 50_000_000, f"L{l}.dense", is_expert=False))
+        groups[f"L{l}.dense"] = "fq4"
+        units.append(_U(l, "experts", 800_000_000, f"L{l}.exp", is_expert=True))
+        groups[f"L{l}.exp"] = "fq4" if l in (0, 39) else "fq2p5"
+
+    ratios = tp.compute_widthmap_layer_cost_ratios(
+        {"n_layers": 40, "units": units}, {"groups": groups}, effort="1x", moe_keep=512,
+    )
+    assert ratios["dense_layer_mult"] == pytest.approx(40.0, rel=1e-4)
+    assert ratios["expert_layer_mult"] == pytest.approx(78.0, rel=1e-4)  # (1 + 38*2 + 1) / 1
+    assert ratios["head_to_l0_dense"] == pytest.approx(6.0, rel=1e-4)
+
+    # CPU plain8 probe forces uniform cost -> exact 40.0x across both dense and experts
+    ratios_cpu = tp.compute_widthmap_layer_cost_ratios(
+        {"n_layers": 40, "units": units}, {"groups": groups}, cpu_plain8_probe=True,
+    )
+    assert ratios_cpu["dense_layer_mult"] == pytest.approx(40.0, rel=1e-4)
+    assert ratios_cpu["expert_layer_mult"] == pytest.approx(40.0, rel=1e-4)
+
+
+def test_calibrated_physics_40l_moe_4gpu_and_8gpu_within_25pct():
+    """Regression proof: calibrated physics match real 40L 256-expert MoE timings within +/-25% across all 4 stages."""
+    # Ground truth measured on 4x/8x 64 GiB datacenter GPUs for a 40L 35B MoE (2.75 bpw, exact host tables + heal):
+    #   sensitivity: actual ~1520s (4 GPU) / 759.6s (8 GPU) from 269.2s (7 rows x P=2) probe
+    #   hout:        actual ~2930s (4 GPU) / 1465.6s (8 GPU) from 87.9s (2 rows x 40L) probe
+    #   convert:     actual 3924s (4 GPU) from L0=169.7s (cap=3.10s, dense=10.35s, exp=65.18s)
+    #   heal:        actual 1237.8s (teacher=625.8s, train+val=612s, 4.50s/step) from L0 step=0.070s, teacher_row=0.0153s
+    sens_parsed = tp.parse_sensitivity_log(
+        "[fitq fisher_sens] single start: 7 rows x 2048 tok, 1 chunks "
+        "(chunk_rows=7, fwd_bs=4, bwd_bs=4, A=40, P=2, act_spill=off, g_cur=gpu)\n"
+        "[fitq fisher_sens] single chunk 1/1 (rows 0..7/7, Sc=2048): "
+        "fwd=34.0s head=2.0s bwd=213.0s elapsed=249.0s\n"
+    )
+    hout_lines = [
+        "hout: forward layer 0/40 3s (layer read 0.45s, rows 2.0s, files closed 0.0s)",
+        *[f"hout: forward layer {l}/40 1s (layer read 0.45s, rows 0.35s, files closed 0.0s)" for l in range(1, 40)],
+        "hout: head gradient 0.5s (CE 1.2)",
+        "hout: backward layer 39 3s (layer read 0.40s, rows 2.6s, files closed 0.0s, statistics + saved 0.05s) -> x",
+        *[
+            f"hout: backward layer {l} 1s (layer read 0.40s, rows 0.65s, files closed 0.0s, statistics + saved 0.05s) -> x"
+            for l in range(38, -1, -1)
+        ],
+    ]
+    hout_parsed = tp.parse_hout_log("\n".join(hout_lines))
+
+    # 1) Sensitivity (4 GPUs and 8 GPUs, both with parsed logs and fallback without logs)
+    for use_log in (True, False):
+        s4 = tp.project_sensitivity_eta(
+            t_sens_s=269.2, probe_rows=7, probe_probes=2, target_rows=256, target_probes=4,
+            n_gpus=4, n_sens_passes=1, is_moe=True, is_cuda=True, seq_len=2048, n_apps=40,
+            hidden_size=2048, model_weight_gb=70.0, host_ram_avail_gib=450.0,
+            parsed_log=(sens_parsed if use_log else None),
+            measured_fwd_read_s=(hout_parsed["fwd_layer_read_s"] if use_log else None),
+        )
+        assert abs(s4["estimated_s"] - 1520.0) / 1520.0 <= 0.25, f"sens 4-GPU (log={use_log}): {s4}"
+        s8 = tp.project_sensitivity_eta(
+            t_sens_s=269.2, probe_rows=7, probe_probes=2, target_rows=256, target_probes=4,
+            n_gpus=8, n_sens_passes=1, is_moe=True, is_cuda=True, seq_len=2048, n_apps=40,
+            hidden_size=2048, model_weight_gb=70.0, host_ram_avail_gib=450.0,
+            parsed_log=(sens_parsed if use_log else None),
+            measured_fwd_read_s=(hout_parsed["fwd_layer_read_s"] if use_log else None),
+        )
+        assert abs(s8["estimated_s"] - 759.6) / 759.6 <= 0.25, f"sens 8-GPU (log={use_log}): {s8}"
+
+    # 2) Two-sided H_out (4 GPUs and 8 GPUs, both with parsed logs and fallback without logs)
+    for use_log in (True, False):
+        h4 = tp.project_hout_eta(
+            t_hout_s=87.9, probe_hout_rows=2, target_hout_rows=512, n_gpus=4, n_layers=40,
+            seq_len=2048, hidden_size=2048, model_weight_gb=70.0, row_chunk_flag="auto",
+            n_waves=1, host_ram_avail_gib=450.0, parsed_log=(hout_parsed if use_log else None),
+        )
+        assert abs(h4["estimated_s"] - 2930.0) / 2930.0 <= 0.25, f"hout 4-GPU (log={use_log}): {h4}"
+        h8 = tp.project_hout_eta(
+            t_hout_s=87.9, probe_hout_rows=2, target_hout_rows=512, n_gpus=8, n_layers=40,
+            seq_len=2048, hidden_size=2048, model_weight_gb=70.0, row_chunk_flag="auto",
+            n_waves=1, host_ram_avail_gib=450.0, parsed_log=(hout_parsed if use_log else None),
+        )
+        assert abs(h8["estimated_s"] - 1465.6) / 1465.6 <= 0.25, f"hout 8-GPU (log={use_log}): {h8}"
+
+    # 3) Convert (4 GPUs, both with H_out warm-forward reference and cold-JIT fallback)
+    hout_fwd_row = hout_parsed["fwd_rows_warm_s"] / 2.0
+    for use_ref in (True, False):
+        c4 = tp.project_convert_eta(
+            t_conv_s=169.7, cap_base_s=2.95, cap_hess_s=0.15, dense_round_s=10.35,
+            expert_tap_s=0.18, expert_encode_s=65.0, quant_layer_s=81.2,
+            convert_probe_rows=2, target_cap_rows=832.0, calib_bs=8, seq_len=2048,
+            n_layers=40, n_apps=40, n_gpus=4, is_moe=True, is_looped=False, is_cuda=True,
+            predicted_disk_gb=54.0, model_weight_gb=70.0, n_experts=256, top_k=8,
+            dense_layer_mult=40.0, expert_layer_mult=78.0, head_to_l0_dense=6.0,
+            warm_fwd_row_per_layer_s=(hout_fwd_row / 40.0 if use_ref else None),
+            warm_fwd_ref_bs=1,
+            measured_layer_read_per_layer_s=(hout_parsed["fwd_layer_read_s"] / 40.0 if use_ref else None),
+        )
+        assert abs(c4["estimated_s"] - 3924.0) / 3924.0 <= 0.25, f"convert 4-GPU (ref={use_ref}): {c4}"
+        assert 900.0 <= c4["projected_capture_s"] <= 1900.0, f"capture out of range: {c4}"
+        assert 1800.0 <= c4["projected_round_s"] <= 2900.0, f"round out of range: {c4}"
+
+    # 4) Heal (4 GPUs resident, both with H_out forward reference and fallback)
+    for use_ref in (True, False):
+        hl4 = tp.project_heal_eta(
+            teacher_s_per_row_layer=0.0153, step_layer0_s=0.070, val_fwd_layer0_s=0.0282,
+            micro_bs_probe=1, local_batch_rows=1, n_gpus=4, n_layers=40, n_apps=40,
+            n_checkpointed_layers=31, ckpt_l0=False, train_rows=256, val_rows=42, guard_rows=28,
+            has_personal=False, steps=60, eval_every=20, alpha_candidates=(1.0, 0.75, 0.5),
+            has_table=True, q_bytes_gib=35.0, predicted_disk_gb=54.0, model_weight_gb=70.0,
+            host_table_gb=14.0,
+            hout_fwd_row_s=(hout_fwd_row if use_ref else None),
+            hout_fwd_layer_read_s=(hout_parsed["fwd_layer_read_s"] if use_ref else None),
+        )
+        assert abs(hl4["teacher_s"] - 625.8) / 625.8 <= 0.25, f"heal teacher (ref={use_ref}): {hl4}"
+        train_val_s = hl4["train_s"] + hl4["val_s"] + hl4["load_patch_s"]
+        assert abs(train_val_s - 612.0) / 612.0 <= 0.25, f"heal train+val (ref={use_ref}): {hl4}"
+        assert abs(hl4["train_step_est_s"] - 4.50) / 4.50 <= 0.25, f"heal step_s (ref={use_ref}): {hl4}"
+        assert abs(hl4["estimated_s"] - 1237.8) / 1237.8 <= 0.25, f"heal total (ref={use_ref}): {hl4}"
+
+
+def test_physics_invariants_capture_hessians_and_non_table_heal():
+    """Verify capture.hessians does not scale by row count and non-table models pay zero host-table tax."""
+    c_low = tp.project_convert_eta(
+        t_conv_s=20.0, cap_base_s=0.2, cap_hess_s=1.0, dense_round_s=5.0,
+        expert_tap_s=0.0, expert_encode_s=0.0, quant_layer_s=5.0,
+        convert_probe_rows=2, target_cap_rows=100.0, calib_bs=8, seq_len=2048,
+        n_layers=4, n_apps=4, n_gpus=1, is_moe=False, is_looped=False, is_cuda=False,
+        predicted_disk_gb=0.0, model_weight_gb=0.01,
+    )
+    c_hi = tp.project_convert_eta(
+        t_conv_s=20.0, cap_base_s=0.2, cap_hess_s=1.0, dense_round_s=5.0,
+        expert_tap_s=0.0, expert_encode_s=0.0, quant_layer_s=5.0,
+        convert_probe_rows=2, target_cap_rows=400.0, calib_bs=8, seq_len=2048,
+        n_layers=4, n_apps=4, n_gpus=1, is_moe=False, is_looped=False, is_cuda=False,
+        predicted_disk_gb=0.0, model_weight_gb=0.01,
+    )
+    # Only cap_base_s (0.2s) scales 4x across 100->400 rows; cap_hess_s (1.0s * 4L = 4.0s) stays constant!
+    assert (c_hi["projected_capture_s"] - 4.0) / (c_low["projected_capture_s"] - 4.0) == pytest.approx(4.0, rel=1e-4)
+
+    # Non-table model has strictly lower teacher/step/val projection than host-table model with identical L0 timings
+    hl_notbl = tp.project_heal_eta(
+        teacher_s_per_row_layer=0.02, step_layer0_s=0.08, val_fwd_layer0_s=0.03,
+        micro_bs_probe=1, local_batch_rows=1, n_gpus=4, n_layers=32, n_apps=32,
+        n_checkpointed_layers=16, ckpt_l0=False, train_rows=256, val_rows=42, guard_rows=28,
+        has_personal=False, steps=60, eval_every=20, alpha_candidates=(1.0, 0.75, 0.5),
+        has_table=False, q_bytes_gib=20.0, predicted_disk_gb=20.0, model_weight_gb=40.0, host_table_gb=0.0,
+    )
+    hl_tbl = tp.project_heal_eta(
+        teacher_s_per_row_layer=0.02, step_layer0_s=0.08, val_fwd_layer0_s=0.03,
+        micro_bs_probe=1, local_batch_rows=1, n_gpus=4, n_layers=32, n_apps=32,
+        n_checkpointed_layers=16, ckpt_l0=False, train_rows=256, val_rows=42, guard_rows=28,
+        has_personal=False, steps=60, eval_every=20, alpha_candidates=(1.0, 0.75, 0.5),
+        has_table=True, q_bytes_gib=20.0, predicted_disk_gb=20.0, model_weight_gb=40.0, host_table_gb=10.0,
+    )
+    assert hl_notbl["teacher_s"] < hl_tbl["teacher_s"]
+    assert hl_notbl["train_s"] < hl_tbl["train_s"]
+    assert hl_notbl["val_s"] < hl_tbl["val_s"]
