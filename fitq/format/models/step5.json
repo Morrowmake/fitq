@@ -194,8 +194,7 @@
       "self_attn.sparse_indexer_q",
       "self_attn.sparse_indexer_k",
       "self_attn.sparse_indexer_z",
-      "self_attn.sparse_indexer_w",
-      "self_attn.g_proj"
+      "self_attn.sparse_indexer_w"
     ]
   },
   "config_keys": {
