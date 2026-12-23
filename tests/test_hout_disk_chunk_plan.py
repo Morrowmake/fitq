@@ -122,3 +122,52 @@ def test_chunk_plan_upgrades_when_shm_rejected_and_respects_explicit_cap(tmp_pat
         disk_free_bytes_fn=lambda _p: 1433 * GiB,
     )
     assert rows_exp == 2  # 32 GiB / 4 = 8 GiB / 3.63 GiB = 2 rows
+
+
+def test_sticky_fp64_names_and_capture_parity(monkeypatch):
+    """Sticky FP64 promotion respects VRAM budget and matches full fp64_gram bit-exact on promoted linears."""
+    from fitq.convert import hout as fq_hout
+
+    class _ToyMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq_b = torch.nn.Linear(8, 16, bias=False)
+            self.wo = torch.nn.Linear(16, 8, bias=False)
+
+        def forward(self, x):
+            return self.wo(self.wq_b(x))
+
+    m = _ToyMod()
+    # CPU promotes all candidates
+    assert hout_plan.select_sticky_fp64_names(m, ["wq_b"], "cpu") == frozenset({"wq_b"})
+    # Tight simulated CUDA free memory skips oversized linear (out=24576 -> 2.25 GiB delta)
+    class _BigMod(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.wq_b = torch.nn.Linear(4, 24576, bias=False, device="meta")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(hout_plan, "_cap_mem_get_info", lambda _d: (10 * GiB, 24 * GiB))
+    assert hout_plan.select_sticky_fp64_names(_BigMod(), ["wq_b"], "cuda:0") == frozenset()
+    monkeypatch.setattr(hout_plan, "_cap_mem_get_info", lambda _d: (32 * GiB, 64 * GiB))
+    assert hout_plan.select_sticky_fp64_names(_BigMod(), ["wq_b"], "cuda:0") == frozenset({"wq_b"})
+
+    # Numerical bit-exact parity: _Capture(fp64_names={"wq_b"}) == _Capture(fp64_gram=True) on wq_b
+    arch = SimpleNamespace(experts=lambda _m: None, st=None, tc=SimpleNamespace(hidden_act="silu"))
+    prec = fq_hout._Ieee()
+    torch.manual_seed(0)
+    x0 = torch.randn(4, 8, requires_grad=True)
+    g0 = torch.randn(4, 8)
+
+    cap_full = fq_hout._Capture(arch, m, m, prec, "cpu", "full", sums="ieee", experts_hout=False, fp64_gram=True)
+    m(x0).backward(g0)
+    cap_full._detach()
+
+    x1 = x0.detach().clone().requires_grad_(True)
+    cap_sel = fq_hout._Capture(arch, m, m, prec, "cpu", "sel", sums="split", experts_hout=False, fp64_names={"wq_b"})
+    m(x1).backward(g0)
+    cap_sel._detach()
+
+    assert cap_sel.dense["wq_b"].dtype == torch.float64
+    assert cap_sel.dense["wo"].dtype == torch.float32
+    assert torch.equal(cap_sel.dense["wq_b"], cap_full.dense["wq_b"])
+

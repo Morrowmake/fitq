@@ -828,6 +828,29 @@ def segment_plan(a, arch, chunk_rows: int | None, n_rows: int, log=print) -> int
     return seg
 
 
+def select_sticky_fp64_names(module, candidate_names, dev) -> frozenset[str]:
+    """Select previously ``is_gram_psd``-tripped dense linears that safely fit in FP64 on ``dev``."""
+    cands = set(candidate_names or ())
+    if not cands:
+        return frozenset()
+    d = torch.device(dev)
+    if d.type != "cuda" or not torch.cuda.is_available():
+        return frozenset(cands)
+    free_b, _ = _cap_mem_get_info(d)
+    budget = int(max(0, int(free_b) - (8 << 30)) * 0.35)
+    if budget <= 0:
+        return frozenset()
+    kept: set[str] = set()
+    used = 0
+    for n, m in module.named_modules():
+        if n in cands and isinstance(m, torch.nn.Linear):
+            extra = int(m.out_features) * int(m.out_features) * 4  # FP64 vs FP32 delta
+            if used + extra <= budget:
+                kept.add(n)
+                used += extra
+    return frozenset(kept)
+
+
 def auto_disk_chunk_budget_bytes(
     work_dir: Path | str,
     mem_div: int,

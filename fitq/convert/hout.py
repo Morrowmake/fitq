@@ -532,8 +532,10 @@ class _Capture:
                  sums: str = "ieee", experts_hout: bool = True, layer_idx: int | None = None,
                  width_map: dict[str, str] | None = None, experts_mode: str = "off",
                  only_names: set[str] | None = None, fp64_gram: bool = False,
+                 fp64_names: frozenset[str] | set[str] = frozenset(),
                  row_masks: torch.Tensor | None = None):
         self.prec, self.what, self.sums, self.fp64_gram = prec, what, sums, bool(fp64_gram)
+        self.fp64_names = frozenset(fp64_names)
         self.row_masks = row_masks
         self.dense: dict[str, torch.Tensor] = {}
         lin = [
@@ -591,11 +593,10 @@ class _Capture:
         if init is not None:
             keep_set = set(self.names)
             triu_dims = init.get(HOUT_DENSE_TRIU_KEY) or {}
-            dst_dt = torch.float64 if self.fp64_gram else None
-            self.dense = {}
             for n, t in init["dense"].items():
                 if n not in keep_set:
                     continue
+                dst_dt = torch.float64 if (self.fp64_gram or n in self.fp64_names) else None
                 if n in triu_dims:
                     u = unpack_sym_triu_fast(t, int(triu_dims[n]), device=dev)
                     self.dense[n] = u.to(dtype=dst_dt) if (dst_dt is not None and u.dtype != dst_dt) else u
@@ -620,11 +621,11 @@ class _Capture:
                     g2 = g2[rm.repeat_interleave(g2.shape[0] // rm.numel()).to(g2.device)]
                 if g2.shape[0] == 0:
                     if name not in self.dense:
-                        dt = torch.float64 if self.fp64_gram else torch.float32
+                        dt = torch.float64 if (self.fp64_gram or name in self.fp64_names) else torch.float32
                         self.dense[name] = torch.zeros(g.shape[-1], g.shape[-1], dtype=dt, device=g.device)
                     return
             acc = self.dense.get(name)
-            if self.fp64_gram:
+            if self.fp64_gram or name in self.fp64_names:
                 from fitq.convert.syrk import _fp64_gram_add_
                 if acc is None:
                     acc = self.dense[name] = torch.zeros(g2.shape[1], g2.shape[1], dtype=torch.float64, device=g2.device)
@@ -1239,9 +1240,13 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
             _set_experts(arch, lay[l], experts)
         return lay
 
+    from fitq.convert.hout_plan import select_sticky_fp64_names
     from fitq.convert.runtime.ux import RollingProgress
-    fwd_prog = RollingProgress(max(1, (L + SEG - 1) // SEG) if SEG > 1 else A, disk_path=out, unit="step")
-    bwd_prog = RollingProgress(max(1, (L + SEG - 1) // SEG) if SEG > 1 else A, disk_path=out, unit="step")
+    steps_pc = max(1, (L + SEG - 1) // SEG) if SEG > 1 else A
+    fwd_prog = RollingProgress(steps_pc * nchunks, disk_path=out, unit="step")
+    bwd_prog = RollingProgress(steps_pc * nchunks, disk_path=out, unit="step")
+    fwd_prog._done = st["chunk"] * steps_pc + ((st["next"] // SEG if SEG > 1 else st["next"]) if st["phase"] == "fwd" else steps_pc)
+    bwd_prog._done = st["chunk"] * steps_pc + (((L - 1 - st["next"]) // SEG if SEG > 1 else (A - 1 - st["next"])) if st["phase"] == "bwd" else 0)
 
     def _step_fwd() -> None:
         """Unified forward step for both ``SEG == 1`` (incl. looped/history/row_threads) and ``SEG > 1``."""
@@ -1338,6 +1343,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     arch, lay[l], lay[l], prec, dev, f"layer {l}", sums=sums,
                     experts_hout=(experts != "off" and l not in sr_skip_l), layer_idx=l, width_map=wm_groups,
                     experts_mode=experts, only_names=(set() if l in sr_skip_l else None),
+                    fp64_names=(select_sticky_fp64_names(lay[l], st.get("fp64_linears", {}).get(str(l), ()), dev) if sums != "ieee" else frozenset()),
                     row_masks=bwd_masks,
                 )
                 for l in seq_rev
@@ -1353,6 +1359,7 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     arch, lay[l0], lay[l0], prec, dev, f"layer {l0}", init=init, sums=sums,
                     experts_hout=(experts != "off" and l0 not in sr_skip_l), layer_idx=l0, width_map=wm_groups,
                     experts_mode=experts, only_names=(set() if l0 in sr_skip_l else None),
+                    fp64_names=(select_sticky_fp64_names(lay[l0], st.get("fp64_linears", {}).get(str(l0), ()), dev) if sums != "ieee" else frozenset()),
                     row_masks=bwd_masks,
                 )
             }
@@ -1454,6 +1461,14 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         for f in fins.values():
             f.check()
         if sums != "ieee":
+            from fitq.convert.syrk import _symmetrize_inplace, is_gram_psd
+            for cap_l in caps.values():
+                for fn in cap_l.fp64_names:
+                    if fn in cap_l.dense and cap_l.dense[fn].dtype == torch.float64:
+                        H64 = _symmetrize_inplace(cap_l.dense.pop(fn))
+                        H32 = H64.float()
+                        cap_l.dense[fn] = (H32 if is_gram_psd(H32, tol=1e-3, symmetric=True) else H64).cpu()
+                        del H32, H64
             bad_by_l = {l: set(bad) for l in seq_rev if (bad := caps[l].non_psd_dense(tol=1e-3))}
             if bad_by_l:
                 log(f"hout: layer-end is_gram_psd tripped on { {l: sorted(ns) for l, ns in bad_by_l.items()} }; "
@@ -1476,8 +1491,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
                     for l in seq_rev
                 }
                 _run_bwd_pass(fb_caps, write_gout=None, record_fins=False)
-                from fitq.convert.syrk import _symmetrize_inplace, is_gram_psd
                 for l, bad_names in bad_by_l.items():
+                    fp64_map = st.setdefault("fp64_linears", {})
+                    fp64_map[str(l)] = sorted(set(fp64_map.get(str(l), ())) | set(bad_names))
                     fb_caps[l]._detach()
                     for bn in bad_names:
                         H64 = _symmetrize_inplace(fb_caps[l].dense.pop(bn))
