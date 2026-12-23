@@ -619,6 +619,7 @@ def save_loop_application(
         etap_dir = d / f"L{l:03d}.etap"
         etap_b = accumulate_loop_etap(
             ex, calls, etap_dir, tp, device=dev, sig=sig, prev_apps=prev_apps, app_idx=ai,
+            ad_cap=int(getattr(ctx, "ad_cap", 0) or 0),
         )
         atomic_torch_save_fn(
             {"hres": hres, "calls": None, "etap_dir": str(etap_dir), "etap_apps": prev_apps + [ai]}, p

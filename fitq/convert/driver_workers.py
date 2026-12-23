@@ -801,7 +801,9 @@ class CaptureShardCoordinator:
         with_up = bool(plan.get("up") and hooks is not None)
         utap: dict = {}
         sp = spill_dir(self.capd, f"L{l:03d}") if plan["spill"] and ex is not None else None
-        recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp) if ex is not None else None
+        plan_ad_cap = int(plan.get("ad_cap") or 0)
+        slice_ad_cap = ((plan_ad_cap + int(plan["k"]) - 1) // int(plan["k"])) if plan_ad_cap > 0 else 0
+        recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp, ad_cap=slice_ad_cap) if ex is not None else None
         receipts = {}
         clog = capshard.CallLog(recd, d, plan, j)
         _ps = prof.start("capture.slice")
@@ -996,7 +998,8 @@ class CaptureShardCoordinator:
                                   l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
                                   self.sig, up=want_up, app=app, epoch=attempt,
                                   n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l,
-                                  reclaim_input=reclaim_in)
+                                  reclaim_input=reclaim_in,
+                                  ad_cap=int(getattr(self.a, "ad_cap", 0) or 0))
         if app is not None and hasattr(self.streams["base"], "carry"):
             from fitq.convert.runtime import carry
             plan["carry_storage"] = carry.VERSION

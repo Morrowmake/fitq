@@ -463,19 +463,26 @@ class OnlineExpertTap:
     multi-GPU partitioning.
     """
 
-    def __init__(self, ex, *, device=None):
+    def __init__(self, ex, *, device=None, ad_cap: int = 0):
+        ad_cap_i = int(ad_cap)
+        if ad_cap_i < 0:
+            raise ValueError(f"OnlineExpertTap: ad_cap must be >= 0, got {ad_cap!r}")
         self.ex = ex
         E, I2, D = int(ex.gate_up_proj.shape[0]), int(ex.gate_up_proj.shape[1]), int(ex.gate_up_proj.shape[2])
         gated = getattr(ex, "_experts_gated", True)
         I = int(ex.down_proj.shape[2]) if hasattr(ex, "down_proj") else (I2 // (2 if gated else 1))
         dev = torch.device(device) if device is not None else ex.gate_up_proj.device
         self.E, self.D, self.I, self.dev = E, D, I, dev
+        self.ad_cap = ad_cap_i
         self.Hall = torch.zeros(D, D, device=dev, dtype=torch.float64)
         self.R = torch.zeros(E, D, D, device=dev, dtype=torch.float64)
         self.Rd = torch.zeros(E, I, I, device=dev, dtype=torch.float64)
         self.Ad = torch.zeros(E, I, I, device=dev, dtype=torch.float64)
         self.gsum = torch.zeros(E, device=dev, dtype=torch.float64)
         self.n = torch.zeros(E, device=dev, dtype=torch.long)
+        self.ad_tok = torch.zeros(E, dtype=torch.long)
+        self.ad_wsum: torch.Tensor | None = None
+        self._n_cpu: list[int] = [0] * E
         self.N = 0
         self.Wsum: float | None = None
         self._can_batch_dn = bool(dev.type == "cuda" and can_batch_down_input(ex))
@@ -483,7 +490,7 @@ class OnlineExpertTap:
         self._rd_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
         self._ad_buf = BufferedGramAccum(E, I) if (dev.type == "cuda" and E > 0 and I >= 256) else None
 
-    def _accum_ad(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
+    def _accum_ad_all(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
         from fitq.convert.capture import down_input
         from fitq.convert.runtime.compat import mm_f32
 
@@ -544,6 +551,108 @@ class OnlineExpertTap:
                     _gram_add_fp64_(self.Ad[e], a_in)
             del a_grp
 
+    def _accum_ad_subset(self, hs_use: torch.Tensor, active_ids: list[int], *, sp: torch.Tensor | None = None) -> None:
+        """Accumulate ``Ad`` for a subset of still-warming experts using the same kernels as ``_accum_ad_all``."""
+        from fitq.convert.capture import down_input
+        from fitq.convert.runtime.compat import mm_f32
+
+        E_act = len(active_ids)
+        n_tok = int(hs_use.shape[0])
+        if E_act == 0 or n_tok == 0:
+            return
+        if E_act == self.E:
+            self._accum_ad_all(hs_use, sp=sp)
+            return
+        ad_buf = self._ad_buf
+        i2 = int(self.ex.gate_up_proj.shape[1])
+        if (
+            self._can_batch_dn
+            and E_act >= 2
+            and sp is None
+            and hs_use.is_cuda
+            and hs_use.dtype in (torch.bfloat16, torch.float16)
+            and n_tok >= 2048
+        ):
+            act_t = torch.tensor(active_ids, dtype=torch.long, device=self.dev)
+            g_step = down_group_size(n_tok, i2, E_act, max_group=32, mem_budget=512 << 20)
+            for b0 in range(0, E_act, g_step):
+                b1 = min(E_act, b0 + g_step)
+                g_cur = b1 - b0
+                w_flat = self.ex.gate_up_proj.index_select(0, act_t[b0:b1]).reshape(g_cur * i2, self.D)
+                if _is_ungated_experts(self.ex):
+                    h = F.linear(hs_use, w_flat).view(n_tok, g_cur, self.I)
+                    a_tgi = self.ex._apply_gate(h) if hasattr(self.ex, "_apply_gate") else self.ex.act_fn(h)
+                    del h
+                else:
+                    gu = F.linear(hs_use, w_flat).view(n_tok, g_cur, 2, self.I)
+                    a_tgi = self.ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
+                    del gu
+                for k_loc in range(g_cur):
+                    e = active_ids[b0 + k_loc]
+                    if ad_buf is not None and ad_buf._rows[e] > 0:
+                        ad_buf.flush_one(e, self.Ad[e])
+                    ak = a_tgi[:, k_loc, :]
+                    self.Ad[e].add_(mm_f32(ak.T, ak))
+                del a_tgi
+            return
+
+        if self._can_batch_dn and E_act >= 2:
+            g_step = down_group_size(n_tok, i2, E_act)
+            act_t = torch.tensor(active_ids, dtype=torch.long, device=self.ex.gate_up_proj.device)
+        else:
+            g_step = 1
+            act_t = None
+        for b0 in range(0, E_act, g_step):
+            b1 = min(E_act, b0 + g_step)
+            if g_step > 1 and (b1 - b0) >= 2 and act_t is not None:
+                a_grp = batched_down_inputs(self.ex, hs_use, self.ex.gate_up_proj.index_select(0, act_t[b0:b1]))
+            else:
+                a_grp = None
+            for k_loc, e in enumerate(active_ids[b0:b1]):
+                a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, hs_use, e)
+                a_in = a if sp is None else (a.float() * sp)
+                if ad_buf is not None:
+                    ad_buf.add(e, a_in, self.Ad)
+                else:
+                    _gram_add_fp64_(self.Ad[e], a_in)
+            del a_grp
+
+    def _accum_ad(
+        self,
+        hs_use: torch.Tensor,
+        *,
+        sp: torch.Tensor | None = None,
+        active_ids: list[int] | None = None,
+        pw_sum: float | None = None,
+    ) -> None:
+        n_tok = int(hs_use.shape[0])
+        if self.E == 0 or n_tok == 0:
+            return
+        if active_ids is None:
+            self._accum_ad_all(hs_use, sp=sp)
+            self.ad_tok.add_(n_tok)
+            if pw_sum is not None:
+                if self.ad_wsum is None:
+                    self.ad_wsum = torch.zeros(self.E, dtype=torch.float64)
+                self.ad_wsum.add_(pw_sum)
+            return
+        if not active_ids:
+            return
+        self._accum_ad_subset(hs_use, active_ids, sp=sp)
+        if len(active_ids) == self.E:
+            self.ad_tok.add_(n_tok)
+            if pw_sum is not None:
+                if self.ad_wsum is None:
+                    self.ad_wsum = torch.zeros(self.E, dtype=torch.float64)
+                self.ad_wsum.add_(pw_sum)
+        else:
+            if pw_sum is not None and self.ad_wsum is None:
+                self.ad_wsum = torch.zeros(self.E, dtype=torch.float64)
+            for e in active_ids:
+                self.ad_tok[e] += n_tok
+                if pw_sum is not None and self.ad_wsum is not None:
+                    self.ad_wsum[e] += pw_sum
+
     @torch.no_grad()
     def feed_from_dispatch(
         self,
@@ -587,18 +696,22 @@ class OnlineExpertTap:
 
         pw_full = None
         sp = None
+        pw_sum: float | None = None
         if pw is not None:
             if pw.numel() != hidden_states.shape[0]:
                 raise RuntimeError(f"OnlineExpertTap: {hidden_states.shape[0]} tokens, {pw.numel()} position weights")
             pw_full = pw.to(device=self.dev, dtype=torch.float32)
             pw_use = pw_full[vm_dev] if vm_dev is not None else pw_full
             if not is_topup:
-                self.Wsum = (self.Wsum or 0.0) + float(pw_use.double().sum().item())
+                pw_sum = float(pw_use.double().sum().item())
+                self.Wsum = (self.Wsum or 0.0) + pw_sum
             sp = pw_use.sqrt()[:, None]
 
         if not is_topup:
             self.N += int(hs_use.shape[0])
             _gram_add_fp64_(self.Hall, hs_use if sp is None else (hs_use.float() * sp))
+
+        n_prev = list(self._n_cpu) if (not is_topup and self.ad_cap > 0) else None
 
         exp_ids_all = torch.repeat_interleave(
             torch.arange(self.E, device=self.dev, dtype=torch.long), counts_t
@@ -631,10 +744,16 @@ class OnlineExpertTap:
             tm_dev = tm_cpu.to(device=self.dev)
             if any(c_eff and keep for c_eff, keep in zip(counts_list, tm_list, strict=True)):
                 self.n.add_(counts_valid_t * tm_dev.to(dtype=counts_valid_t.dtype))
+                for e_i, (c_eff, keep) in enumerate(zip(counts_list, tm_list, strict=True)):
+                    if c_eff and keep:
+                        self._n_cpu[e_i] += int(c_eff)
         else:
             tm_list = None
             n_eff_cpu = n_valid_cpu
             self.n.add_(counts_valid_t)
+            for e_i, c_eff in enumerate(counts_list):
+                if c_eff:
+                    self._n_cpu[e_i] += int(c_eff)
 
         # Deterministic per-expert routing weight sum in FP64 (zero CUDA atomicAdd).
         w_cpu = w_all.detach().double().cpu().tolist()
@@ -671,7 +790,12 @@ class OnlineExpertTap:
             s0 = s1
 
         if not is_topup:
-            self._accum_ad(hs_use, sp=sp)
+            active_ids = (
+                [e for e in range(self.E) if n_prev[e] < self.ad_cap]
+                if (self.ad_cap > 0 and n_prev is not None)
+                else None
+            )
+            self._accum_ad(hs_use, sp=sp, active_ids=active_ids, pw_sum=pw_sum)
         return n_eff_cpu
 
     @torch.no_grad()
@@ -695,14 +819,23 @@ class OnlineExpertTap:
             raise RuntimeError("OnlineExpertTap: calls with and without position weights mixed")
         pw_dev = None
         sp = None
+        pw_sum: float | None = None
         if pw is not None:
             pw_dev = pw.to(device=self.dev, dtype=torch.float32)
             if not is_topup:
-                self.Wsum = (self.Wsum or 0.0) + float(pw_dev.double().sum().item())
+                pw_sum = float(pw_dev.double().sum().item())
+                self.Wsum = (self.Wsum or 0.0) + pw_sum
             sp = pw_dev.sqrt()[:, None]
         if not is_topup:
             self.N += int(x.shape[0])
             _gram_add_fp64_(self.Hall, x if sp is None else (x.float() * sp))
+        n_prev = list(self._n_cpu) if (not is_topup and self.ad_cap > 0) else None
+        want_ad_flags = (
+            [n_prev[e] < self.ad_cap for e in range(self.E)]
+            if n_prev is not None
+            else None
+        )
+        n_tok_x = int(x.shape[0])
         K = int(top_k_index.shape[1])
         flat = top_k_index.reshape(-1).long()
         order = torch.argsort(flat, stable=True)
@@ -728,7 +861,8 @@ class OnlineExpertTap:
         g_step = down_group_size(int(x.shape[0]), int(self.ex.gate_up_proj.shape[1]), self.E) if (self._can_batch_dn and self.E >= 2 and not is_topup) else 1
         for b0 in range(0, self.E, g_step):
             b1 = min(self.E, b0 + g_step)
-            a_grp = batched_down_inputs(self.ex, x, self.ex.gate_up_proj[b0:b1]) if (g_step > 1 and (b1 - b0) >= 2) else None
+            all_want_ad = want_ad_flags is None or all(want_ad_flags[e] for e in range(b0, b1))
+            a_grp = batched_down_inputs(self.ex, x, self.ex.gate_up_proj[b0:b1]) if (g_step > 1 and (b1 - b0) >= 2 and all_want_ad) else None
             for k_loc, e in enumerate(range(b0, b1)):
                 c = int(counts[e])
                 want_e = (tm_list is None) or bool(tm_list[e])
@@ -745,15 +879,30 @@ class OnlineExpertTap:
                         _gram_add_fp64_(self.R[e], xr)
                     self.gsum[e] += w.sum().double()
                     self.n[e] += c
+                    self._n_cpu[e] += c
                 if not is_topup:
-                    a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, x, e)
-                    a_in = a if sp is None else (a.float() * sp)
-                    if ad_buf is not None:
-                        ad_buf.add(e, a_in, self.Ad)
-                    else:
-                        _gram_add_fp64_(self.Ad[e], a_in)
-                    if c:
-                        ar = a[tk].float() * sw
+                    want_ad_e = want_ad_flags is None or want_ad_flags[e]
+                    if want_ad_e:
+                        a = a_grp[k_loc] if a_grp is not None else down_input(self.ex, x, e)
+                        a_in = a if sp is None else (a.float() * sp)
+                        if ad_buf is not None:
+                            ad_buf.add(e, a_in, self.Ad)
+                        else:
+                            _gram_add_fp64_(self.Ad[e], a_in)
+                        self.ad_tok[e] += n_tok_x
+                        if pw_sum is not None:
+                            if self.ad_wsum is None:
+                                self.ad_wsum = torch.zeros(self.E, dtype=torch.float64)
+                            self.ad_wsum[e] += pw_sum
+                        if c:
+                            ar = a[tk].float() * sw
+                            if rd_buf is not None:
+                                rd_buf.add(e, ar, self.Rd)
+                            else:
+                                _gram_add_fp64_(self.Rd[e], ar)
+                    elif c:
+                        a_routed = down_input(self.ex, x[tk], e)
+                        ar = a_routed.float() * sw
                         if rd_buf is not None:
                             rd_buf.add(e, ar, self.Rd)
                         else:
@@ -785,6 +934,9 @@ class OnlineExpertTap:
         self.Ad.zero_()
         self.gsum.zero_()
         self.n.zero_()
+        self.ad_tok.zero_()
+        self.ad_wsum = None
+        self._n_cpu = [0] * self.E
         self.N = 0
         self.Wsum = None
 
@@ -800,7 +952,22 @@ class OnlineExpertTap:
         self.gsum = None
         self.n = None
 
-    def _pack_to_flat_host(self, dst_flat: torch.Tensor, *, scale_div: float | None = None, add_inplace: bool = False) -> None:
+    def _ad_scale_div_gpu(self) -> torch.Tensor | None:
+        if self.ad_cap <= 0:
+            return None
+        if self.Wsum is None:
+            return self.ad_tok.to(device=self.dev, dtype=torch.float64).clamp_min(1.0).view(-1, 1, 1)
+        ws = self.ad_wsum if self.ad_wsum is not None else torch.full((self.E,), float(self.Wsum), dtype=torch.float64)
+        return ws.to(device=self.dev, dtype=torch.float64).clamp_min(1e-30).view(-1, 1, 1)
+
+    def _pack_to_flat_host(
+        self,
+        dst_flat: torch.Tensor,
+        *,
+        scale_div: float | None = None,
+        ad_scale_div: torch.Tensor | None = None,
+        add_inplace: bool = False,
+    ) -> None:
         """Pack GPU FP64 ``(Hall, R, Rd, Ad)`` into flat host/mmap ``dst_flat`` with double-buffered pinned D2H."""
         self.flush()
         dst_dtype = dst_flat.dtype
@@ -813,21 +980,22 @@ class OnlineExpertTap:
         use_pin = bool(self.dev.type == "cuda" and not getattr(torch.version, "hip", None))
         pin_elems = max(nd, chunk_d * nd, chunk_i * ni)
         if not use_pin:
-            def _write_sync(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
-                pk_c = pack_sym_triu((gpu_src / scale_div) if scale_div is not None else gpu_src, dtype=dst_dtype).cpu()
+            def _write_sync(dst_t: torch.Tensor, gpu_src: torch.Tensor, div=None) -> None:
+                pk_c = pack_sym_triu((gpu_src / div) if div is not None else gpu_src, dtype=dst_dtype).cpu()
                 if add_inplace:
                     dst_t.add_(pk_c)
                 else:
                     dst_t.copy_(pk_c)
 
-            _write_sync(h_v, self.Hall)
+            _write_sync(h_v, self.Hall, scale_div)
             for e0 in range(0, self.E, chunk_d):
                 e1 = min(self.E, e0 + chunk_d)
-                _write_sync(r_v[e0:e1], self.R[e0:e1])
+                _write_sync(r_v[e0:e1], self.R[e0:e1], scale_div)
             for e0 in range(0, self.E, chunk_i):
                 e1 = min(self.E, e0 + chunk_i)
-                _write_sync(rd_v[e0:e1], self.Rd[e0:e1])
-                _write_sync(ad_v[e0:e1], self.Ad[e0:e1])
+                _write_sync(rd_v[e0:e1], self.Rd[e0:e1], scale_div)
+                ad_div = ad_scale_div[e0:e1] if ad_scale_div is not None else scale_div
+                _write_sync(ad_v[e0:e1], self.Ad[e0:e1], ad_div)
             return
 
         # Double-buffered async D2H: enqueue next GPU pack+copy while CPU copies the previous buffer to dst_flat.
@@ -851,9 +1019,9 @@ class OnlineExpertTap:
                 p_dst.copy_(p_stage)
             pending = None
 
-        def _enqueue(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
+        def _enqueue(dst_t: torch.Tensor, gpu_src: torch.Tensor, div=None) -> None:
             nonlocal pending, slot
-            pk = pack_sym_triu((gpu_src / scale_div) if scale_div is not None else gpu_src, dtype=dst_dtype)
+            pk = pack_sym_triu((gpu_src / div) if div is not None else gpu_src, dtype=dst_dtype)
             n_el = pk.numel()
             cur = slot
             slot ^= 1
@@ -864,18 +1032,19 @@ class OnlineExpertTap:
             _drain_pending()
             pending = (cur, dst_t, stage)
 
-        _enqueue(h_v, self.Hall)
+        _enqueue(h_v, self.Hall, scale_div)
         for e0 in range(0, self.E, chunk_d):
             e1 = min(self.E, e0 + chunk_d)
-            _enqueue(r_v[e0:e1], self.R[e0:e1])
+            _enqueue(r_v[e0:e1], self.R[e0:e1], scale_div)
         for e0 in range(0, self.E, chunk_i):
             e1 = min(self.E, e0 + chunk_i)
-            _enqueue(rd_v[e0:e1], self.Rd[e0:e1])
-            _enqueue(ad_v[e0:e1], self.Ad[e0:e1])
+            _enqueue(rd_v[e0:e1], self.Rd[e0:e1], scale_div)
+            ad_div = ad_scale_div[e0:e1] if ad_scale_div is not None else scale_div
+            _enqueue(ad_v[e0:e1], self.Ad[e0:e1], ad_div)
         _drain_pending()
         del pin_bufs
 
-    def _pack_to_flat_gpu(self, scale_div: float) -> torch.Tensor:
+    def _pack_to_flat_gpu(self, scale_div: float, *, ad_scale_div: torch.Tensor | None = None) -> torch.Tensor:
         """Pack GPU FP64 ``(Hall, R, Rd, Ad)`` directly into GPU FP32 packed-triu (~35 ms, zero PCIe)."""
         self.flush()
         _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
@@ -890,7 +1059,8 @@ class OnlineExpertTap:
         for e0 in range(0, self.E, chunk_i):
             e1 = min(self.E, e0 + chunk_i)
             rd_v[e0:e1].copy_(pack_sym_triu(self.Rd[e0:e1] / scale_div, dtype=torch.float32))
-            ad_v[e0:e1].copy_(pack_sym_triu(self.Ad[e0:e1] / scale_div, dtype=torch.float32))
+            ad_div = ad_scale_div[e0:e1] if ad_scale_div is not None else scale_div
+            ad_v[e0:e1].copy_(pack_sym_triu(self.Ad[e0:e1] / ad_div, dtype=torch.float32))
         return flat_gpu
 
     def write_packed_bin(self, bin_path: Path, *, dtype: torch.dtype = torch.float32) -> dict:
@@ -900,7 +1070,7 @@ class OnlineExpertTap:
         mm = _mmap_triu_bin(bin_path, tot_elems, dtype, shared=True, create_zero=False)
         self._pack_to_flat_host(mm, scale_div=None, add_inplace=False)
         del mm
-        return {
+        meta = {
             "bin": str(bin_path),
             "E": self.E,
             "D": self.D,
@@ -911,6 +1081,11 @@ class OnlineExpertTap:
             "gsum": self.gsum.detach().cpu().clone(),
             "n": self.n.detach().cpu().clone(),
         }
+        if self.ad_cap > 0:
+            meta["ad_tok"] = self.ad_tok.detach().cpu().clone()
+            if self.ad_wsum is not None:
+                meta["ad_wsum"] = self.ad_wsum.detach().cpu().clone()
+        return meta
 
     def write_packed_f64_bin(self, bin_path: Path) -> dict:
         """Flush and write raw packed-triu FP64 sums to ``bin_path``; return lightweight CPU metadata."""
@@ -920,9 +1095,16 @@ class OnlineExpertTap:
         """Finalize online FP64 accumulators into packed-triu FP32 ``PrecomputedExpertGrams`` and free GPU FP64."""
         self.flush()
         denom = float(max(self.N, 1)) if self.Wsum is None else float(self.Wsum)
+        ad_scale_div = self._ad_scale_div_gpu()
         _, _, tot_elems = _triu_layout(self.E, self.D, self.I)
         gbar_cpu = (self.gsum / denom).float().cpu()
         n_cpu = self.n.detach().cpu().clone()
+        ad_tok_cpu = self.ad_tok.detach().cpu().clone() if self.ad_cap > 0 else None
+        ad_wsum_cpu = (
+            self.ad_wsum.detach().cpu().clone()
+            if (self.ad_cap > 0 and self.ad_wsum is not None)
+            else None
+        )
         N_tot = int(self.N)
         Wsum_tot = self.Wsum
         E, D, I = self.E, self.D, self.I
@@ -931,10 +1113,10 @@ class OnlineExpertTap:
         flat_gpu = None
         flat_cpu = None
         if self.dev.type == "cuda" and _cuda_avail_vram_bytes(self.dev) >= tot_elems * 4 + (18 << 30):
-            flat_gpu = self._pack_to_flat_gpu(denom)
+            flat_gpu = self._pack_to_flat_gpu(denom, ad_scale_div=ad_scale_div)
         else:
             flat_cpu = torch.empty(tot_elems, dtype=torch.float32)
-            self._pack_to_flat_host(flat_cpu, scale_div=denom, add_inplace=False)
+            self._pack_to_flat_host(flat_cpu, scale_div=denom, ad_scale_div=ad_scale_div, add_inplace=False)
         self.release_gpu()
         return PrecomputedExpertGrams(
             E=E,
@@ -949,6 +1131,8 @@ class OnlineExpertTap:
             flat_cpu=flat_cpu,
             flat_gpu=flat_gpu,
             spill_dir=spill_dir,
+            ad_tok=ad_tok_cpu,
+            ad_wsum=ad_wsum_cpu,
         )
 
 
@@ -981,12 +1165,16 @@ class PrecomputedExpertGrams:
         shm_dir: Path | None = None,
         tail_calls=None,
         topup_quota: int | None = None,
+        ad_tok: torch.Tensor | None = None,
+        ad_wsum: torch.Tensor | None = None,
     ):
         self.E, self.D, self.I = int(E), int(D), int(I)
         self.N = int(N)
         self.Wsum = None if Wsum is None else float(Wsum)
         self.gvec = gvec.detach().cpu()   # gbar (f32) when finalized_f32 else gsum (f64)
         self.n = n.detach().cpu().to(dtype=torch.long)
+        self.ad_tok = ad_tok.detach().cpu().to(dtype=torch.long) if ad_tok is not None else None
+        self.ad_wsum = ad_wsum.detach().cpu().to(dtype=torch.float64) if ad_wsum is not None else None
         self.n_calls = int(n_calls)
         self.finalized_f32 = bool(finalized_f32)
         self._flat_cpu = flat_cpu
@@ -1053,7 +1241,14 @@ class PrecomputedExpertGrams:
             hall = cached_hall if cached_hall is not None else (unpack_sym_triu(h_v, self.D, device=dev, dtype=torch.float64).div_(denom).float())
             R = unpack_sym_triu(r_v[idx_t], self.D, device=dev, dtype=torch.float64).div_(denom).float()
             Rd = unpack_sym_triu(rd_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(denom).float()
-            Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(denom).float()
+            if self.Wsum is not None and self.ad_wsum is not None:
+                ad_div = self.ad_wsum[idx_cpu].to(device=dev, dtype=torch.float64).clamp_min(1e-30).view(-1, 1, 1)
+                Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(ad_div).float()
+            elif self.ad_tok is not None:
+                ad_div = self.ad_tok[idx_cpu].to(device=dev, dtype=torch.float64).clamp_min(1.0).view(-1, 1, 1)
+                Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(ad_div).float()
+            else:
+                Ad = unpack_sym_triu(ad_v[idx_t], self.I, device=dev, dtype=torch.float64).div_(denom).float()
             gbar = (self.gvec[idx_cpu].to(device=dev, dtype=torch.float64) / denom).float()
         return {
             "Hall": hall,
@@ -1082,6 +1277,16 @@ class PrecomputedExpertGrams:
         tap.n.copy_(self.n[idx_cpu].to(device=tap.dev, dtype=torch.long))
         if hasattr(tap, "app_n"):
             tap.app_n.copy_(tap.n)
+        if self.ad_tok is not None and hasattr(tap, "ad_tok"):
+            tap.ad_tok.copy_(self.ad_tok[idx_cpu])
+            tap._has_ad_counts = True
+        elif hasattr(tap, "ad_tok") and getattr(tap, "_has_ad_counts", False):
+            tap.ad_tok.fill_(int(self.N))
+            if self.Wsum is not None:
+                tap.ad_wsum = torch.full((len(idx_cpu),), float(self.Wsum), dtype=torch.float64)
+        if self.ad_wsum is not None and hasattr(tap, "ad_wsum"):
+            tap.ad_wsum = self.ad_wsum[idx_cpu].clone()
+            tap._has_ad_counts = True
         tap.N = int(self.N)
         tap.Wsum = self.Wsum
         if tap.Hall is not None:
@@ -1149,6 +1354,8 @@ class PrecomputedExpertGrams:
             "bin_bytes": tot_elems * es,
             "tail": tail_meta,
             **({"topup_quota": int(self.topup_quota)} if self.topup_quota is not None else {}),
+            **({"ad_tok": self.ad_tok} if self.ad_tok is not None else {}),
+            **({"ad_wsum": self.ad_wsum} if self.ad_wsum is not None else {}),
         }
         tmp = cp.with_name(f"{cp.name}.{os.getpid()}.tmp")
         try:
@@ -1192,4 +1399,6 @@ class PrecomputedExpertGrams:
             bin_path=bp,
             tail_calls=tail_calls,
             topup_quota=idx.get("topup_quota"),
+            ad_tok=idx.get("ad_tok"),
+            ad_wsum=idx.get("ad_wsum"),
         )

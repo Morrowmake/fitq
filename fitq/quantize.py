@@ -1191,6 +1191,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv += ["--write-procs", str(a.write_procs)]
     if a.write_threads is not None:
         conv_argv += ["--write-threads", str(a.write_threads)]
+    ad_cap = int(getattr(a, "ad_cap", 0) or 0)
+    if ad_cap < 0:
+        raise QuantizeError(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
+    if ad_cap > 0:
+        conv_argv += ["--ad-cap", str(ad_cap)]
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
         if hout_built_here:
@@ -1461,6 +1466,8 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--long-seq-len", type=int, default=text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN, metavar="N",
                        help=H(f"Long-context sequence length (default: {text_ingest.DEFAULT_LONG_CALIB_SEQ_LEN})"))
     g_adv.add_argument("--domain-weights", default=None, metavar="CAT=W,...", help=H("Custom calibration domain weights"))
+    g_adv.add_argument("--ad-cap", type=int, default=0, metavar="N",
+                       help=H("Routed-expert Ad cap-once-warm threshold in routed tokens per expert (0 = off / unlimited)"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     g_adv.add_argument("--dry-run", action="store_true", help=H("Validate inputs and print stage plan JSON without running"))
 

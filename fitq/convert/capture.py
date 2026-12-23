@@ -466,10 +466,22 @@ class ExpertRecorder:
     per_call: every recorded call's routed tokens per expert (the coverage file's counts without reading the calls
     back: a spilled layer's base calls were re-read from the disk for them)."""
 
-    def __init__(self, ex, inputs: bool = True, spill: Path | None = None, *, online: bool | None = None):
+    def __init__(
+        self,
+        ex,
+        inputs: bool = True,
+        spill: Path | None = None,
+        *,
+        online: bool | None = None,
+        ad_cap: int = 0,
+    ):
         from fitq.convert.expert_tap_fast import OnlineExpertTap, should_enable_online_etap
 
+        ad_cap_i = int(ad_cap)
+        if ad_cap_i < 0:
+            raise ValueError(f"ExpertRecorder: ad_cap must be >= 0, got {ad_cap!r}")
         self.ex, self.calls = ex, (_RecordedCallList() if spill is None else SpilledCalls(spill))
+        self.ad_cap = ad_cap_i
         self.w: torch.Tensor | None = None
         self.valid_mask: torch.Tensor | None = None
         E = ex.gate_up_proj.shape[0]
@@ -483,7 +495,7 @@ class ExpertRecorder:
         self._replay_pool = False
         self._on_stop_at_cb = None
         self._online = (
-            OnlineExpertTap(ex)
+            OnlineExpertTap(ex, ad_cap=ad_cap_i)
             if should_enable_online_etap(ex, inputs=inputs, spill=spill, online=online)
             else None
         )
@@ -915,10 +927,14 @@ class ExpertTap:
     stays the routed-token count. Calls without weights take the unchanged arithmetic; a mix is refused."""
 
     def __init__(self, ex, subset: list[int], *, cached_hall: torch.Tensor | None = None, device=None,
-                 route_cache: dict | None = None):
+                 route_cache: dict | None = None, ad_cap: int = 0):
+        ad_cap_i = int(ad_cap)
+        if ad_cap_i < 0:
+            raise ValueError(f"ExpertTap: ad_cap must be >= 0, got {ad_cap!r}")
         self.ex = ex
         self.ids = [int(e) for e in subset]
         self._route_cache = route_cache
+        self.ad_cap = ad_cap_i
         E, D = len(self.ids), ex.gate_up_proj.shape[2]
         gated = getattr(ex, "_experts_gated", True)
         I = ex.down_proj.shape[2] if hasattr(ex, "down_proj") else (ex.gate_up_proj.shape[1] // (2 if gated else 1))
@@ -932,6 +948,10 @@ class ExpertTap:
         self.gsum = torch.zeros(E, device=dev, dtype=torch.float64)
         self.n = torch.zeros(E, device=dev, dtype=torch.long)
         self.app_n = torch.zeros(E, device=dev, dtype=torch.long)   # application-local counts (independent of load_state for looped models)
+        self.ad_tok = torch.zeros(E, dtype=torch.long)
+        self.ad_wsum: torch.Tensor | None = None
+        self._has_ad_counts: bool = ad_cap_i > 0
+        self._ad_eligible: list[bool] | None = None
         self.N = 0
         self.Wsum = None      # sum of the position weights fed (None: unweighted calls)
         self._offloaded = (ex.gate_up_proj.device != dev)
@@ -994,7 +1014,7 @@ class ExpertTap:
             self._route_cache[call_idx] = (tok_all.cpu(), w_all.cpu(), counts, offs)
         return tok_all, w_all, counts, offs
 
-    def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None, topup_quota: int | None = None):
+    def _feed_group(self, x, tok_all, w_all, counts, offs, j0: int, j1: int, gu_src, *, pw=None, sp=None, pw_sum: float | None = None, topup_quota: int | None = None):
         """Process experts ``j0..j1`` using batched ``down_input`` and buffered FP32 Gram updates when on CUDA."""
         from fitq.convert.expert_tap_fast import batched_down_inputs, down_group_size
 
@@ -1006,6 +1026,8 @@ class ExpertTap:
         else:
             g_step = 1
         r_buf, rd_buf = self._r_buf, self._rd_buf
+        n_tok_x = int(x.shape[0])
+        ad_elig = self._ad_eligible if (not is_topup and self.ad_cap > 0) else None
 
         def _accum_r(j: int, xr: torch.Tensor) -> None:
             if r_buf is not None:
@@ -1022,7 +1044,8 @@ class ExpertTap:
         for b0 in range(0, n_grp, g_step):
             b1 = min(n_grp, b0 + g_step)
             jb0, jb1 = j0 + b0, j0 + b1
-            if g_step > 1 and (b1 - b0) >= 2:
+            all_want_ad = ad_elig is None or all(ad_elig[j] for j in range(jb0, jb1))
+            if g_step > 1 and (b1 - b0) >= 2 and all_want_ad:
                 if gu_src is not None:
                     w_grp = gu_src[b0:b1]
                 else:
@@ -1048,12 +1071,25 @@ class ExpertTap:
                     self.n[j] += c
                     self.app_n[j] += c
                 if not is_topup:
-                    a = a_grp[k_loc] if a_grp is not None else down_input(
-                        self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
-                    )
-                    self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
-                    if c:
-                        _accum_rd(j, a[tk].float() * sw)
+                    want_ad = ad_elig is None or ad_elig[j]
+                    if want_ad:
+                        a = a_grp[k_loc] if a_grp is not None else down_input(
+                            self.ex, x, e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                        )
+                        self.Ad[j].add_(_gram(a if sp is None else (a.float() * sp)))
+                        if self._has_ad_counts:
+                            self.ad_tok[j] += n_tok_x
+                            if pw_sum is not None:
+                                if self.ad_wsum is None:
+                                    self.ad_wsum = torch.zeros(len(self.ids), dtype=torch.float64)
+                                self.ad_wsum[j] += pw_sum
+                        if c:
+                            _accum_rd(j, a[tk].float() * sw)
+                    elif c:
+                        a_routed = down_input(
+                            self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
+                        )
+                        _accum_rd(j, a_routed.float() * sw)
                 elif c:
                     a_routed = down_input(
                         self.ex, x[tk], e, w_gu=(gu_src[b0 + k_loc] if gu_src is not None else None)
@@ -1083,6 +1119,7 @@ class ExpertTap:
         is_topup = topup_quota is not None
         if not is_topup and (pw is None) != (self.Wsum is None) and self.N:
             raise RuntimeError("ExpertTap: calls with and without position weights mixed")
+        self._ad_eligible = (self.n < self.ad_cap).cpu().tolist() if (not is_topup and self.ad_cap > 0) else None
         if pw is not None:
             return self._feed_w(x, top_k_index, top_k_weights, pw, call_idx=call_idx, topup_quota=topup_quota)
         if not is_topup:
@@ -1105,19 +1142,21 @@ class ExpertTap:
         is_topup = topup_quota is not None
         pw = pw.float()
         sp = pw.sqrt()[:, None]
+        pw_sum: float | None = None
         if not is_topup:
             self.N += x.shape[0]
-            self.Wsum = (self.Wsum or 0.0) + float(pw.double().sum())
+            pw_sum = float(pw.double().sum())
+            self.Wsum = (self.Wsum or 0.0) + pw_sum
             if self.Hall is not None:
                 self.Hall.add_(_gram(x.float() * sp))
         tok_all, w_all, counts, offs = self._route_groups_cached(top_k_index, top_k_weights, call_idx)
         if not self._offloaded or self._gu_sub is not None:
-            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, pw=pw, sp=sp, topup_quota=topup_quota)
+            self._feed_group(x, tok_all, w_all, counts, offs, 0, len(self.ids), self._gu_sub, pw=pw, sp=sp, pw_sum=pw_sum, topup_quota=topup_quota)
             return
         for j0 in range(0, len(self.ids), self._gu_chunk):
             j1 = min(len(self.ids), j0 + self._gu_chunk)
             gu_c = expert_to_device(_slice_experts(self.ex.gate_up_proj, self.ids[j0:j1]), self.dev, non_blocking=True)
-            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, pw=pw, sp=sp, topup_quota=topup_quota)
+            self._feed_group(x, tok_all, w_all, counts, offs, j0, j1, gu_c, pw=pw, sp=sp, pw_sum=pw_sum, topup_quota=topup_quota)
             del gu_c
 
     def _flush_gram_buffers(self) -> None:
@@ -1144,7 +1183,15 @@ class ExpertTap:
         self.R = None
         Rd_out = self.Rd.div_(N).float()
         self.Rd = None
-        Ad_out = self.Ad.div_(N).float()
+        if self._has_ad_counts:
+            if self.Wsum is None:
+                ad_denom = self.ad_tok.to(device=self.dev, dtype=torch.float64).clamp_min(1.0).view(-1, 1, 1)
+            else:
+                ws = self.ad_wsum if self.ad_wsum is not None else torch.full((len(self.ids),), float(self.Wsum), dtype=torch.float64)
+                ad_denom = ws.to(device=self.dev, dtype=torch.float64).clamp_min(1e-30).view(-1, 1, 1)
+            Ad_out = self.Ad.div_(ad_denom).float()
+        else:
+            Ad_out = self.Ad.div_(N).float()
         self.Ad = None
         gbar_out = self.gsum.div_(N).float()
         self.gsum = None
@@ -1169,6 +1216,12 @@ class ExpertTap:
         self.Ad.copy_(unpack_sym_f64(state["Ad"], I, device=self.dev) if packed else state["Ad"].to(self.dev, torch.float64))
         self.gsum.copy_(state["gsum"].to(self.dev, torch.float64))
         self.n.copy_(state["n"].to(self.dev, torch.long))
+        if state.get("ad_tok") is not None:
+            self.ad_tok.copy_(state["ad_tok"].to(dtype=torch.long))
+            self._has_ad_counts = True
+        if state.get("ad_wsum") is not None:
+            self.ad_wsum = state["ad_wsum"].to(dtype=torch.float64).clone()
+            self._has_ad_counts = True
         self.N = int(state["N"])
         self.Wsum = None if state.get("Wsum") is None else float(state["Wsum"])
         if self.Hall is not None:
@@ -1204,6 +1257,10 @@ class ExpertTap:
             "N": int(self.N),
             "Wsum": self.Wsum,
         }
+        if self._has_ad_counts:
+            out["ad_tok"] = self.ad_tok.cpu().clone()
+            if self.ad_wsum is not None:
+                out["ad_wsum"] = self.ad_wsum.cpu().clone()
         if meta:
             out.update(meta)
         return out
@@ -1220,6 +1277,10 @@ class ExpertTap:
             "N": int(self.N),
             "Wsum": self.Wsum,
         }
+        if self._has_ad_counts:
+            out["ad_tok"] = self.ad_tok.cpu().clone()
+            if self.ad_wsum is not None:
+                out["ad_wsum"] = self.ad_wsum.cpu().clone()
         if meta:
             out.update(meta)
         return out
@@ -1320,6 +1381,7 @@ def accumulate_loop_etap(
     prev_apps: list[int],
     app_idx: int,
     packed_triu: bool = True,
+    ad_cap: int = 0,
 ) -> int:
     """Run ``ExpertTap`` online over one looped pass's calls and atomically accumulate FP64 stats per tap chunk.
 
@@ -1409,6 +1471,7 @@ def accumulate_loop_etap(
                 cached_hall=(None if need_hall else dummy_hall),
                 device=device,
                 route_cache=route_cache,
+                ad_cap=ad_cap,
             )
             if prev_chunk is not None:
                 tap.load_state(_read_tap(tp, prev_chunk), hall_state=(prev_hall if need_hall else None))

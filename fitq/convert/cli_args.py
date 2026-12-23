@@ -200,6 +200,16 @@ def _bits_arg(raw: str) -> int | float:
         raise argparse.ArgumentTypeError(str(e)) from None
 
 
+def _nonneg_int_arg(raw: str) -> int:
+    try:
+        v = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer >= 0, got {raw!r}") from None
+    if v < 0:
+        raise argparse.ArgumentTypeError(f"must be a non-negative integer >= 0, got {v}")
+    return v
+
+
 def _positive_int_arg(raw: str) -> int:
     try:
         v = int(raw)
@@ -263,6 +273,11 @@ def parser():
                    help="MoE coverage minimum N: coverage pool rows are read while an expert has fewer tokens; also the "
                         "shrink-blend constant (default: 2 x expert input dimension)")
     p.add_argument("--moe-eps", type=float, default=DEFAULTS["moe_eps"])
+    p.add_argument("--ad-cap", type=_nonneg_int_arg, default=0, metavar="N",
+                   help="routed-expert Ad (down-input prior) cap-once-warm threshold in routed tokens per expert "
+                        "(0 = off / unlimited, default; e.g. 4096 skips Ad updates once an expert reaches N routed "
+                        "tokens while keeping Hall, R, Rd, gsum, n full and normalizing Ad unbiasedly by its exact "
+                        "accumulated token count)")
     p.add_argument("--rot-in-max", type=int, default=DEFAULTS["rot_in_max"], action=_ExplicitRotInMaxAction,
                    help="cap of the input Hadamard block size for all inputs (default: 128 on FITQ 2.0; pass 0 for uncapped)")
     p.add_argument("--single-node", action="store_true",
@@ -516,6 +531,9 @@ def role_checks(a, moe: bool) -> None:
     k = getattr(a, "capture_shards", 1)
     if k < 1 or (k > 1 and a.round_from):
         raise SystemExit(f"--capture-shards {k}: K >= 1; K > 1 not allowed with --round-from")
+    ad_cap = int(getattr(a, "ad_cap", 0) or 0)
+    if ad_cap < 0:
+        raise SystemExit(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
 
 
 def _mtp_ctx(ctx, mtp_choice, a):
@@ -608,6 +626,9 @@ def recipe_of(a, choice, st=None) -> dict:
         r["width_map"] = dict(dev["width_map"])
     if getattr(a, "embedding", "int8row") != "int8row":   # recorded only when not the default int8 rows
         r["embedding"] = dev["embedding"] = canonical_value(a.embedding)
+    ad_cap = int(getattr(a, "ad_cap", 0) or 0)
+    if ad_cap > 0:
+        r["ad_cap"] = dev["ad_cap"] = ad_cap
     r["deviations"] = dev
     return r
 

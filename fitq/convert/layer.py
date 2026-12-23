@@ -87,13 +87,13 @@ class LayerCtx:
     up_rho: float = 0.0
     up_ridge: float | None = None   # relative ridge of upstream correction (None: damp)
     moe_keep: int = 0               # --moe-keep: routed-expert fq3p5..fq6 keep cap for unmapped experts (0 = off)
+    ad_cap: int = 0                 # --ad-cap: routed-expert Ad cap-once-warm token threshold (0 = off)
     fp32_scales: bool = True        # FITQ 2.0: store linear s_row in fp32 (tables remain fp16)
 
     @property
     def up_on(self) -> bool:
         return self.up_lambda > 0 or self.up_rho > 0
     settings: object = None         # fitq.convert.settings.ModelSettings of the model (linear roles, shared-expert inputs)
-
     map_expert_parts: bool = False
     expert_names: object = None    # writer namespace when routed parts can be packed before commit
 
@@ -1642,7 +1642,7 @@ def round_experts(ex, l: int, pfx: str, rk: str, kp: str, rec_calls: list, hx: d
                     rec_calls.release_device_cache()
                 tap = None
             else:
-                tap = ExpertTap(ex, tap_ids, cached_hall=cached_hall, device=dev, route_cache=route_cache)
+                tap = ExpertTap(ex, tap_ids, cached_hall=cached_hall, device=dev, route_cache=route_cache, ad_cap=ctx.ad_cap)
                 if isinstance(rec_calls, PrecomputedExpertGrams) and prior_etap is None:
                     rec_calls.load_into_tap(tap)
                     from fitq.convert.capture import CompactTail

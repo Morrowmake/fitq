@@ -107,7 +107,7 @@ def slices(n: int, bs: int, k: int) -> list:
 def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, stats: bool, inputs: bool,
               spill: bool, stop_at: int | None, sig: str, *, up: bool = False, app: int | None = None,
               epoch: int = 0, n_long: int = 0, long_bs: int = 1, last_pool_layer: bool = False,
-              reclaim_input: bool = False) -> dict:
+              reclaim_input: bool = False, ad_cap: int = 0) -> dict:
     plan = {"format": FORMAT, "layer": l, "parity": parity, "k": k, "calib_bs": bs, "base": slices(n_base, bs, k),
             "pool": slices(n_pool, bs, k), "stats": stats, "inputs": inputs, "spill": spill, "stop_at": stop_at,
             "sig": sig, "epoch": int(epoch)}
@@ -123,6 +123,8 @@ def make_plan(l: int, parity: int, k: int, bs: int, n_base: int, n_pool: int, st
         plan["last_pool_layer"] = True
     if reclaim_input:
         plan["reclaim_input"] = True
+    if int(ad_cap) > 0:
+        plan["ad_cap"] = int(ad_cap)
     return plan
 
 
@@ -1246,6 +1248,25 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                     n_sim = n_sim + pc[ci_p]
 
     has_tail = bool(tail_shards)
+    full_pool_metas = [m for m, m_l in pool_metas_with_mask if m_l is None]
+    ad_metas = base_metas + full_pool_metas
+    has_ad_tok = any("ad_tok" in m for m in ad_metas)
+    ad_tok_tot: torch.Tensor | None = None
+    ad_wsum_tot: torch.Tensor | None = None
+    if has_ad_tok:
+        ad_tok_tot = torch.zeros(E, dtype=torch.long)
+        if any(m.get("ad_wsum") is not None for m in ad_metas):
+            ad_wsum_tot = torch.zeros(E, dtype=torch.float64)
+        for m in ad_metas:
+            if "ad_tok" in m:
+                ad_tok_tot.add_(m["ad_tok"].to(dtype=torch.long))
+            else:
+                ad_tok_tot.add_(int(m["N"]))
+            if ad_wsum_tot is not None:
+                if m.get("ad_wsum") is not None:
+                    ad_wsum_tot.add_(m["ad_wsum"].to(dtype=torch.float64))
+                elif m.get("Wsum") is not None:
+                    ad_wsum_tot.add_(float(m["Wsum"]))
 
     import numpy as np
     from concurrent.futures import ThreadPoolExecutor
@@ -1282,6 +1303,13 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
     ]
     denom = float(max(N_tot, 1)) if Wsum_tot is None else float(Wsum_tot)
     inv_denom = 1.0 / denom
+    inv_ad_denom: np.ndarray | None = None
+    if has_ad_tok and not has_tail:
+        if Wsum_tot is not None and ad_wsum_tot is not None:
+            inv_ad_denom = 1.0 / np.maximum(ad_wsum_tot.numpy(), 1e-30)
+        else:
+            assert ad_tok_tot is not None
+            inv_ad_denom = 1.0 / np.maximum(ad_tok_tot.numpy().astype(np.float64), 1.0)
     try:
         if not base_srcs and not pool_srcs:
             out_np.fill(0)
@@ -1296,6 +1324,7 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
             sub_chunk = 1 << 15
             r_off0 = nd
             rd_off0 = nd + E * nd
+            ad_off0 = rd_off0 + E * ni
 
             def _reduce_stripe(s0: int, s1: int) -> None:
                 buf = None if has_tail else np.empty(min(sub_chunk, s1 - s0), dtype=np.float64)
@@ -1332,7 +1361,20 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                                 if seg_b > seg_a:
                                     b[seg_a - off : seg_b - off] += psrc[seg_a:seg_b]
                     if not has_tail:
-                        np.multiply(b, inv_denom, out=b)
+                        end = off + n_c
+                        if inv_ad_denom is None or end <= ad_off0:
+                            np.multiply(b, inv_denom, out=b)
+                        else:
+                            if off < ad_off0:
+                                b[: ad_off0 - off] *= inv_denom
+                            ad_start = max(off, ad_off0)
+                            e_lo = max(0, (ad_start - ad_off0) // ni)
+                            e_hi = min(E, (end - ad_off0 + ni - 1) // ni)
+                            for e_i in range(e_lo, e_hi):
+                                seg_a = max(ad_start, ad_off0 + e_i * ni)
+                                seg_b = min(end, ad_off0 + (e_i + 1) * ni)
+                                if seg_b > seg_a:
+                                    b[seg_a - off : seg_b - off] *= inv_ad_denom[e_i]
                         out_np[off : off + n_c] = b
 
             if n_workers == 1:
@@ -1381,6 +1423,8 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
         shm_dir=(store_dir if in_shm else None),
         tail_calls=tail_calls,
         topup_quota=stop_at,
+        ad_tok=ad_tok_tot,
+        ad_wsum=ad_wsum_tot,
     )
 
 

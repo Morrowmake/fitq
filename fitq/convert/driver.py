@@ -937,7 +937,7 @@ def main(argv=None):
                    expert_stats=a.expert_stats, experts_twosided=effective_moe_experts(a) == "twosided",
                    up_lambda=a.upstream_lambda, up_rho=a.upstream_rho,
                    moe_keep=(0 if explicit_role_exp_effort else mk),
-                   fp32_scales=True, settings=st)
+                   fp32_scales=True, settings=st, ad_cap=int(getattr(a, "ad_cap", 0) or 0))
     layer_diag_on = False
     if not (up_on or layer_diag_on):
         ctx.expert_names = file_names_hdr
@@ -1575,7 +1575,7 @@ def main(argv=None):
             hooks = HessianHooks(layer) if l in todo and not shards else None
             if a.record_to and l in todo and not shards:   # a re-recording (resumed job): the layer's earlier shards go
                 drop_spill(capd, f"L{l:03d}")              # first (sharded: open_layer_plan)
-            recd = (ExpertRecorder(ex, inputs=l in todo,   # --capture-spill: a captured layer's calls to shards
+            recd = (ExpertRecorder(ex, inputs=l in todo, ad_cap=int(getattr(a, "ad_cap", 0) or 0),
                                    spill=spill_dir(capd, f"L{l:03d}") if a.capture_spill and l in todo
                                    else None) if ex is not None and not shards else None)
 
@@ -1897,8 +1897,8 @@ def main(argv=None):
         exm = arch.experts(arch.mtp_layer(m))
         ml, kp = arch.mtp_records   # record layer field (-1 for 'mtp.' names) and the module prefix of its layer
         hooks = HessianHooks(m)
-        recd = (ExpertRecorder(exm, spill=spill_dir(tdir / "capture", "MTP") if a.capture_spill else None)
-                if exm is not None else None)
+        recd = (ExpertRecorder(exm, spill=spill_dir(tdir / "capture", "MTP") if a.capture_spill else None,
+                               ad_cap=int(getattr(a, "ad_cap", 0) or 0)) if exm is not None else None)
 
         def run_m(st: Stream, row_bs: int = a.calib_bs):
             for i in range(0, st.N, row_bs):
