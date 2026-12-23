@@ -1,0 +1,264 @@
+{
+  "format": "fitq-model/1",
+  "name": "step5",
+  "describes": "Step-5 Preview BF16 decoder with gated sliding and region-sparse GQA, dense and routed SwiGLU layers. Vision and three appended prediction layers are auxiliary weights.",
+  "match": {
+    "model_type": [
+      "step5_vl"
+    ]
+  },
+  "prefix": "model.",
+  "roles": [
+    {
+      "role": "vision",
+      "match": "^(vision_model\\.|vit_large_projector\\.weight$)",
+      "kind": "exact"
+    },
+    {
+      "role": "mtp",
+      "match": "{prefix}layers\\.9[234]\\.",
+      "kind": "exact"
+    },
+    {
+      "role": "embedding",
+      "match": "{prefix}embed_tokens\\.weight$",
+      "kind": "int8row"
+    },
+    {
+      "role": "head",
+      "match": "^lm_head\\.weight$",
+      "kind": "plain8"
+    },
+    {
+      "role": "norms",
+      "match": "{prefix}norm\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "norms",
+      "match": "{layer}(input_layernorm|post_attention_layernorm|self_attn\\.(q_norm|k_norm|sparse_indexer_[qk]_norm))\\.weight$",
+      "kind": "exact"
+    },
+    {
+      "role": "exact_misc",
+      "match": "{layer}self_attn\\.(ssmax_s|sparse_indexer_k_norm\\.bias|sparse_indexer_w\\.weight|g_proj\\.weight)$",
+      "kind": "exact"
+    },
+    {
+      "role": "router",
+      "match": "{layer}moe\\.(gate\\.weight|router_bias)$",
+      "kind": "exact"
+    },
+    {
+      "role": "experts",
+      "match": "{layer}moe\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "attn",
+      "match": "{layer}self_attn\\.(q|k|v|o)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "mlp",
+      "match": "{layer}mlp\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "shared",
+      "match": "{layer}share_expert\\.(gate|up|down)_proj\\.weight$",
+      "kind": "packed"
+    },
+    {
+      "role": "indexer",
+      "match": "{layer}self_attn\\.sparse_indexer_[qkz]\\.weight$",
+      "kind": "packed"
+    }
+  ],
+  "linear_roles": {
+    "self_attn.q_proj": "attn",
+    "self_attn.k_proj": "attn",
+    "self_attn.v_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "mlp.gate_proj": "mlp",
+    "mlp.up_proj": "mlp",
+    "mlp.down_proj": "mlp",
+    "share_expert.gate_proj": "shared",
+    "share_expert.up_proj": "shared",
+    "share_expert.down_proj": "shared",
+    "self_attn.sparse_indexer_q": "indexer",
+    "self_attn.sparse_indexer_k": "indexer",
+    "self_attn.sparse_indexer_z": "indexer",
+    "self_attn.g_proj": "exact_misc",
+    "self_attn.sparse_indexer_w": "exact_misc"
+  },
+  "rounding": {
+    "onesided": [],
+    "shared_expert_inputs": []
+  },
+  "engine_groups": [
+    [
+      "self_attn.q_proj",
+      "self_attn.k_proj",
+      "self_attn.v_proj",
+      "self_attn.sparse_indexer_q",
+      "self_attn.sparse_indexer_k",
+      "self_attn.sparse_indexer_z"
+    ],
+    [
+      "mlp.gate_proj",
+      "mlp.up_proj"
+    ],
+    [
+      "share_expert.gate_proj",
+      "share_expert.up_proj"
+    ]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.q_proj": "attn_in",
+      "self_attn.k_proj": "attn_in",
+      "self_attn.v_proj": "attn_in",
+      "self_attn.o_proj": "attn_out",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.up_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out",
+      "share_expert.gate_proj": "sh_in",
+      "share_expert.up_proj": "sh_in",
+      "share_expert.down_proj": "sh_out",
+      "self_attn.sparse_indexer_q": "idx",
+      "self_attn.sparse_indexer_k": "idx",
+      "self_attn.sparse_indexer_z": "idx"
+    }
+  },
+  "architecture": {
+    "code_path": "step5",
+    "transformers_module": null,
+    "classes": {
+      "layer": "Step5Block",
+      "norm": "Step5Norm",
+      "rotary": null,
+      "inmemory_model": null
+    },
+    "text_config": "text_config",
+    "layer_types": {
+      "full_attention": "create_causal_mask",
+      "sliding_attention": "create_sliding_window_causal_mask"
+    },
+    "default_layer_type": "sliding_attention",
+    "moe": true,
+    "experts": {
+      "module": "moe.experts",
+      "router": "moe.gate",
+      "layout": "fused_gate_up",
+      "dispatch": "f32_loop",
+      "gate_grad": "module"
+    },
+    "routers": {
+      "Step5Router": "sigmoid_bias_group_topk_scaled"
+    },
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": [
+      "self_attn.sparse_indexer_q",
+      "self_attn.sparse_indexer_k",
+      "self_attn.sparse_indexer_z",
+      "self_attn.sparse_indexer_w"
+    ],
+    "inmemory": false,
+    "fp32_params": [
+      "input_layernorm.weight",
+      "post_attention_layernorm.weight",
+      "self_attn.q_norm.weight",
+      "self_attn.k_norm.weight",
+      "self_attn.sparse_indexer_q_norm.weight",
+      "self_attn.sparse_indexer_k_norm.weight",
+      "self_attn.sparse_indexer_k_norm.bias",
+      "self_attn.sparse_indexer_w.weight",
+      "self_attn.ssmax_s",
+      "moe.gate.e_score_correction_bias"
+    ],
+    "checkpoint_renames": {
+      "moe.gate_proj.weight": "moe.experts.gate_up_proj",
+      "moe.up_proj.weight": "moe.experts.gate_up_proj",
+      "moe.down_proj.weight": "moe.experts.down_proj",
+      "moe.router_bias": "moe.gate.e_score_correction_bias"
+    }
+  },
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [],
+    "replicated": [
+      "self_attn.sparse_indexer_q",
+      "self_attn.sparse_indexer_k",
+      "self_attn.sparse_indexer_z",
+      "self_attn.sparse_indexer_w",
+      "self_attn.g_proj"
+    ]
+  },
+  "config_keys": {
+    "layers": [
+      "num_hidden_layers"
+    ],
+    "hidden_size": [
+      "hidden_size"
+    ],
+    "num_experts": [
+      "moe_num_experts"
+    ],
+    "experts_per_token": [
+      "num_experts_per_tok"
+    ],
+    "expert_width": [
+      "moe_intermediate_size"
+    ],
+    "expert_hidden_size": [
+      "hidden_size"
+    ],
+    "drafting_layers": [
+      "num_nextn_predict_layers"
+    ]
+  },
+  "recipe": {
+    "rot_in_max": 1024
+  },
+  "chat_template": {
+    "file": "chat_template.jinja",
+    "prefix": null,
+    "turn_start": "<|im_start|>",
+    "turn_end": "<|im_end|>",
+    "roles": {
+      "system": "system\n",
+      "assistant": "assistant\n",
+      "user": "user\n",
+      "tool": "tool\n"
+    },
+    "think_start": "<think>",
+    "think_end": "</think>",
+    "stop": [
+      "<|im_end|>"
+    ]
+  },
+  "memory": {
+    "kv_bytes_per_token": "count('full_attention') * (4 * num_attention_groups * head_dim + 32)",
+    "host_side": {
+      "contains": [],
+      "prefixes": [
+        "vision_model.",
+        "vit_large_projector.",
+        "model.layers.92.",
+        "model.layers.93.",
+        "model.layers.94."
+      ]
+    },
+    "embedding_on_card": "int8row",
+    "state_gib_per_seq": 0.10107421875
+  },
+  "sampling": {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "presence_penalty": 0.0},
+    "source": "Step-5 Preview model card"
+  },
+  "verified": false
+}
