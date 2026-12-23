@@ -229,6 +229,16 @@ def compute_carry_spec(cfg: dict, st: "ModelSettings | None", n_layers: int) -> 
     else:
         carry_mult = max(hc_mult, int(cs.get("default_carry_mult") or 2))
 
+    # Auxiliary state (e.g. shared attention indices) travels with each
+    # activation. Resource plans use whole hidden-width units, independently
+    # of the number of hyper-connection streams used in the layer math.
+    if "extra_width" in cs:
+        extra = evaluate(str(cs["extra_width"]), tc, st.arch.get("layer_types_key", "layer_types"))
+        hidden = st.value(tc, "hidden_size")
+        if type(extra) is not int or extra < 0 or type(hidden) is not int or hidden <= 0:
+            raise SettingsError("carry_stream.extra_width needs a nonnegative integer width and positive hidden_size")
+        carry_mult += (extra + hidden - 1) // hidden
+
     return CarrySpec(
         kind=kind, hc_mult=hc_mult, loop_passes=loop_passes,
         has_history=has_history, carry_mult=carry_mult, n_apps=n_apps,

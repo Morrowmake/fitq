@@ -234,6 +234,7 @@ def _build_header_stub_for_settings(st: fitq_settings.ModelSettings, root: Path)
     elif arch["code_path"] == "deepseek_v41":
         tc.update({"hc_mult": 4, "q_lora_rank": 64, "o_lora_rank": 64, "o_groups": 4, "qk_rope_head_dim": 32, "compress_ratios": [0, 4, 0, 4], "engram_layer_ids": [1]})
 
+    tc.setdefault(arch.get("layer_types_key", "layer_types"), ltypes)
     tc_key = arch.get("text_config")
     cfg = {"model_type": mt, tc_key: tc} if tc_key else dict(tc)
     (root / "config.json").write_text(json.dumps(cfg), encoding="utf-8")

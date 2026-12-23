@@ -300,7 +300,6 @@ def estimate_conversion_resources(
     eff_apps = max(int(n_layers), int(n_apps)) if n_apps is not None else int(n_layers)
     eff_hc = max(1, int(hc_mult))
     base_hidden = max(int(hidden_size), 1024)
-    eff_hidden = base_hidden * eff_hc
     is_looped = eff_apps > int(n_layers)
     uses_history = bool(has_history or is_looped)
     eff_carry = (
@@ -309,6 +308,8 @@ def estimate_conversion_resources(
         else (max(eff_hc, 9) if uses_history else eff_hc)
     )
     carry_width = base_hidden * eff_carry
+    # Non-history adapters write the entire carry at each layer boundary.
+    eff_hidden = base_hidden * (eff_hc if uses_history else max(eff_hc, eff_carry))
     n_gpus_i = max(1, int(n_gpus))
 
     layer_bf16_gib = (max_layer_params * 2.0) / float(GIB)
@@ -592,7 +593,7 @@ def hout_scratch_per_row_bytes(
         raw = (a_i * d_i + 2 * w_i + d_i) * s_i * it
     else:
         seg = max(1, int(segment))
-        eff_hidden = d_i * max(1, int(hc_mult))
+        eff_hidden = d_i * max(1, int(hc_mult), int(carry_mult or 1))
         n_files = math.ceil(a_i / seg) + 3
         raw = n_files * s_i * eff_hidden * it
     if safety_margin != 1.0:
