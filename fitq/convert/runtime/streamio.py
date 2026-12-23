@@ -33,6 +33,22 @@ import torch
 PIECE = 4 << 20       # bytes per pread / pwrite call
 READ_THREADS = 8      # concurrent preads of one reader (queue depth on the disk)
 DEPTH = 3             # host buffers of a reader / writer (two held by the consumer, one in flight)
+
+
+def _read_threads() -> int:
+    """Effective reader-pool width: ``FITQ_READ_THREADS`` overrides ``READ_THREADS`` per host.
+
+    Lets an operator dial reader concurrency down on hosts that need it (small pinned-memory
+    budgets, IO contention with other tenants) or up on fast disks. Unset/empty/non-integer/<1
+    keeps the stock default byte-for-byte. Note the free-queue buffer COUNT is DEPTH-bound and
+    does not scale with this knob; this bounds concurrent piece preads and thread stacks.
+    """
+    try:
+        n = int(os.environ.get("FITQ_READ_THREADS", ""))
+    except ValueError:
+        return READ_THREADS
+    return n if n >= 1 else READ_THREADS
+
 CALLS_AHEAD = 2       # recorded calls loaded ahead of the tap
 CACHE_SHARE = 0.25    # a written stream file above this share of the available memory is not kept cached (RowWriter)
 _PUNCH = 0x01 | 0x02  # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
@@ -193,7 +209,7 @@ def _pool() -> ThreadPoolExecutor:
     """the process's pool of reader threads for whole files (read_file)"""
     with _POOL_LOCK:
         if not _POOL:
-            _POOL.append(ThreadPoolExecutor(READ_THREADS, thread_name_prefix="fileread"))
+            _POOL.append(ThreadPoolExecutor(_read_threads(), thread_name_prefix="fileread"))
         return _POOL[0]
 
 
@@ -298,7 +314,7 @@ class RowReader:
         self.free, self.ready, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         for _ in range(min(DEPTH, len(self.batches))):
             self.free.put(_host(bs * (carry.size if self.compact else self.rowb), self.cuda))
-        self.pool = ThreadPoolExecutor(READ_THREADS, thread_name_prefix="rowread")
+        self.pool = ThreadPoolExecutor(_read_threads(), thread_name_prefix="rowread")
         self._state = _ReaderState.READY
         self.th = threading.Thread(target=self._produce, name="rowreader", daemon=True)
         self.th.start()
