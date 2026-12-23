@@ -486,3 +486,453 @@ def test_ref_cache_off_and_tight_disk_graceful_skip_and_cli(tmp_path: Path, monk
     monkeypatch.setenv(fq_rc.ENV_REF_CACHE_MAX_GIB, "-1")
     with pytest.raises(EvalError, match="FITQ_EVAL_REF_CACHE_MAX_GIB"):
         fq_rc.resolve_ref_cache("auto")
+
+
+def _install_ckpt_read_spy(monkeypatch):
+    """Record every checkpoint tensor key read via ``Checkpoint.get``, ``get_many``, or ``mmap_tensor``."""
+    from fitq.convert.ckpt import Checkpoint
+
+    real_get = Checkpoint.get
+    real_get_many = Checkpoint.get_many
+    real_mmap = Checkpoint.mmap_tensor
+    reads: list[tuple[str, str]] = []
+
+    def _spy_get(self, name: str):
+        reads.append(("get", name))
+        return real_get(self, name)
+
+    def _spy_get_many(self, names, pool=None):
+        for n in names:
+            reads.append(("get_many", n))
+        return real_get_many(self, names, pool)
+
+    def _spy_mmap(self, name: str):
+        reads.append(("mmap", name))
+        return real_mmap(self, name)
+
+    monkeypatch.setattr(Checkpoint, "get", _spy_get)
+    monkeypatch.setattr(Checkpoint, "get_many", _spy_get_many)
+    monkeypatch.setattr(Checkpoint, "mmap_tensor", _spy_mmap)
+    return reads
+
+
+def _make_rotated_plain8(name: str, w: torch.Tensor, layer: int, sign_key: str, u_rht) -> Any:
+    from fitq.format.records import Plain8Tensor
+
+    wf = w.detach().to(torch.float32)
+    wr = u_rht.fwd(wf)  # W U^T
+    s_row = (wr.abs().amax(dim=-1) / 127.0).clamp_min(1e-8).to(torch.float32)
+    q = torch.round(wr / s_row.unsqueeze(-1)).clamp(-128, 127)
+    u8 = (q.to(torch.int32) + 128).to(torch.uint8)
+    return Plain8Tensor(
+        name=name,
+        layer=layer,
+        shape=tuple(wf.shape),
+        u8=u8,
+        s_row=s_row,
+        sign_in=sign_key,
+        rot_in=int(u_rht.b),
+        out_neg=None,
+        rot_out=1,
+    )
+
+
+def _make_tiny_qwen35_moe_pair(tmp_path: Path, *, seed: int = 515) -> tuple[Path, Path]:
+    """Build a tiny hybrid Qwen3_5Moe (linear_attention + full_attention, E=4 fused experts) + rotated FITQ."""
+    import numpy as np
+    from safetensors.torch import save_file
+    from transformers.models.qwen3_5_moe.configuration_qwen3_5_moe import Qwen3_5MoeConfig
+    from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeDecoderLayer
+
+    from fitq.format.container import copy_source_files, source_files_meta, write as write_fitq
+    from fitq.format.hadamard import RHT
+    from fitq.format.records import SignVector
+
+    orig_dir = tmp_path / "tiny_qwen35_moe"
+    orig_dir.mkdir(parents=True, exist_ok=True)
+    D, I_e, E, V, n_layers = 64, 64, 4, 256, 2
+    tc_d = {
+        "model_type": "qwen3_5_moe_text",
+        "vocab_size": V,
+        "hidden_size": D,
+        "num_hidden_layers": n_layers,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": D // 4,
+        "linear_conv_kernel_dim": 4,
+        "linear_key_head_dim": D // 4,
+        "linear_value_head_dim": D // 4,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "moe_intermediate_size": I_e,
+        "shared_expert_intermediate_size": I_e,
+        "num_experts": E,
+        "num_experts_per_tok": 2,
+        "rms_norm_eps": 1e-6,
+        "layer_types": ["linear_attention", "full_attention"],
+        "tie_word_embeddings": False,
+        "max_position_embeddings": 256,
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0, "mrope_section": [2, 2, 2]},
+    }
+    cfg = Qwen3_5MoeConfig(text_config=tc_d, tie_word_embeddings=False)
+    cfg.save_pretrained(orig_dir)
+    (orig_dir / "tokenizer.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+    (orig_dir / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}\n', encoding="utf-8")
+    (orig_dir / "LICENSE").write_text("Apache-2.0\n", encoding="utf-8")
+
+    tc = cfg.text_config
+    gen = torch.Generator(device="cpu").manual_seed(seed)
+    sd: dict[str, torch.Tensor] = {
+        "model.language_model.embed_tokens.weight": (torch.randn((V, D), generator=gen) * 0.05).to(torch.bfloat16),
+        "model.language_model.norm.weight": torch.ones((D,), dtype=torch.bfloat16),
+        "lm_head.weight": (torch.randn((V, D), generator=gen) * 0.05).to(torch.bfloat16),
+    }
+    for l in range(n_layers):
+        lay = Qwen3_5MoeDecoderLayer(tc, l)
+        g_l = torch.Generator(device="cpu").manual_seed(seed + 100 + l)
+        for k, v in lay.state_dict().items():
+            full_k = f"model.language_model.layers.{l}.{k}"
+            if not v.is_floating_point():
+                sd[full_k] = v.detach().clone()
+            elif v.ndim >= 2:
+                sd[full_k] = (torch.randn(v.shape, generator=g_l) * (1.0 / np.sqrt(max(1, v.shape[-1])))).to(torch.bfloat16)
+            elif k.endswith(("A_log", "dt_bias")):
+                sd[full_k] = (torch.randn(v.shape, generator=g_l) * 0.1).to(torch.float32)
+            else:
+                sd[full_k] = torch.ones(v.shape, dtype=torch.bfloat16)
+    save_file(sd, str(orig_dir / "model.safetensors"))
+
+    # Quantize all attention/linear_attn/shared_expert 2D linears (except small gates/in_proj_a/in_proj_b) + all routed experts
+    quant_suffixes = (
+        "self_attn.q_proj.weight", "self_attn.k_proj.weight", "self_attn.v_proj.weight", "self_attn.o_proj.weight",
+        "linear_attn.in_proj_qkv.weight", "linear_attn.in_proj_z.weight", "linear_attn.out_proj.weight",
+        "mlp.shared_expert.gate_proj.weight", "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight",
+    )
+    u_d = RHT(D, seed=17, max_block=16)
+    u_i = RHT(I_e, seed=19, max_block=16)
+    records: list[Any] = [
+        SignVector(key="s_d", neg=(u_d.signs < 0), block=int(u_d.b)),
+        SignVector(key="s_i", neg=(u_i.signs < 0), block=int(u_i.b)),
+    ]
+    for name, w in sd.items():
+        if name.endswith(".mlp.experts.gate_up_proj"):
+            l_idx = int(name.split(".")[3])
+            for e in range(E):
+                records.append(_make_rotated_plain8(
+                    f"model.language_model.layers.{l_idx}.mlp.experts.{e}.gate_up",
+                    w[e], l_idx, "s_d", u_d,
+                ))
+        elif name.endswith(".mlp.experts.down_proj"):
+            l_idx = int(name.split(".")[3])
+            for e in range(E):
+                records.append(_make_rotated_plain8(
+                    f"model.language_model.layers.{l_idx}.mlp.experts.{e}.down",
+                    w[e], l_idx, "s_i", u_i,
+                ))
+        elif name.endswith(quant_suffixes):
+            l_idx = int(name.split(".")[3])
+            k_in = int(w.shape[1])
+            u_use, sk = (u_d, "s_d") if k_in == D else (u_i, "s_i")
+            records.append(_make_rotated_plain8(name, w, l_idx, sk, u_use))
+        else:
+            # Leave norms/routers/conv1d/A_log/dt_bias/in_proj_a/in_proj_b unstored in FITQ to prove
+            # fast-load STILL loads every unquantized parameter bit-for-bit from original safetensors!
+            pass
+
+    quant_dir = tmp_path / "fitq_qwen35_moe_a8"
+    quant_dir.mkdir(parents=True, exist_ok=True)
+    sf = source_files_meta(orig_dir)
+    copy_source_files(orig_dir, quant_dir, sf)
+    meta = {
+        "snapshot": "2.0-dev",
+        "partial": None,
+        "source_files": sf,
+        "names": {
+            "layers": "model.language_model.layers.",
+            "experts": "mlp.experts",
+            "embedding": "model.language_model.embed_tokens.weight",
+            "head": "lm_head.weight",
+        },
+        "source": {"model_type": "qwen3_5_moe"},
+    }
+    write_fitq(quant_dir, records, meta)
+    return orig_dir, quant_dir
+
+
+@pytest.mark.parametrize("tied", [False, True])
+def test_ref_cache_warm_fastload_skips_quantized_dense_and_partial_bf16_bit_exact(tmp_path: Path, monkeypatch, tied: bool):
+    """Warm ref-cache hit skips reading quantized BF16 linears, keeps unquantized/partial linears, and is 0-bit exact."""
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from fitq.format.container import copy_source_files, source_files_meta, write as write_fitq
+    from fitq.format.hadamard import RHT
+    from fitq.format.records import SignVector
+
+    orig_dir = tmp_path / f"tiny_qwen3_tied_{tied}"
+    torch.manual_seed(601 if tied else 602)
+    D, I_m = 32, 64
+    cfg = Qwen3Config(
+        vocab_size=256,
+        hidden_size=D,
+        intermediate_size=I_m,
+        num_hidden_layers=2,
+        num_attention_heads=2,
+        num_key_value_heads=2,
+        head_dim=16,
+        max_position_embeddings=256,
+        tie_word_embeddings=tied,
+    )
+    model = Qwen3ForCausalLM(cfg).eval()
+    orig_dir.mkdir()
+    cfg.save_pretrained(orig_dir)
+    (orig_dir / "tokenizer.json").write_text('{"version":"1.0"}\n', encoding="utf-8")
+    (orig_dir / "tokenizer_config.json").write_text('{"tokenizer_class":"Qwen2Tokenizer"}\n', encoding="utf-8")
+    sd = {k: v.detach().to(torch.bfloat16).contiguous() for k, v in model.state_dict().items()}
+    if tied:
+        sd.pop("lm_head.weight", None)
+    save_file(sd, str(orig_dir / "model.safetensors"))
+
+    # Partial quantization: leave self_attn.q_proj.weight unquantized (stays original BF16), quantize all other linears with A8 RHT.
+    u_d = RHT(D, seed=7, max_block=16)
+    u_i = RHT(I_m, seed=9, max_block=16)
+    records: list[Any] = [
+        SignVector(key="s_d", neg=(u_d.signs < 0), block=int(u_d.b)),
+        SignVector(key="s_i", neg=(u_i.signs < 0), block=int(u_i.b)),
+    ]
+    quant_lin_keys: set[str] = set()
+    kept_bf16_keys: set[str] = set()
+    for name, w in sd.items():
+        if not name.startswith("model.layers."):
+            continue
+        if name.endswith(".self_attn.q_proj.weight"):
+            kept_bf16_keys.add(name)
+            continue
+        if name.endswith("_proj.weight") and w.ndim == 2:
+            l_idx = int(name.split(".")[2])
+            u_use, sk = (u_d, "s_d") if int(w.shape[1]) == D else (u_i, "s_i")
+            records.append(_make_rotated_plain8(name, w, l_idx, sk, u_use))
+            quant_lin_keys.add(name)
+        else:
+            kept_bf16_keys.add(name)
+
+    quant_dir = tmp_path / f"fitq_partial_tied_{tied}"
+    quant_dir.mkdir()
+    sf = source_files_meta(orig_dir)
+    copy_source_files(orig_dir, quant_dir, sf)
+    write_fitq(quant_dir, records, {
+        "snapshot": "2.0-dev",
+        "partial": None,
+        "source_files": sf,
+        "names": {
+            "layers": "model.layers.",
+            "experts": "mlp.experts",
+            "embedding": "model.embed_tokens.weight",
+            "head": "model.embed_tokens.weight" if tied else "lm_head.weight",
+        },
+        "source": {"model_type": "qwen3"},
+    })
+
+    pt_eval = tmp_path / "eval_ids.pt"
+    torch.save(torch.randint(5, 200, (4, 24), generator=torch.Generator().manual_seed(33), dtype=torch.int64), pt_eval)
+    cache_dir = tmp_path / f"cache_tied_{tied}"
+    reads = _install_ckpt_read_spy(monkeypatch)
+
+    # Baseline (--ref-cache off) reads every original layer tensor
+    rep_off = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=4, seq_len=24, batch_size=1, activation="a8",
+        device="cpu", dtype="bf16", quiet=True, ref_cache="off",
+    )
+    off_keys = {k for _, k in reads}
+    assert quant_lin_keys <= off_keys and kept_bf16_keys <= off_keys
+
+    # Cold run populates cache
+    reads.clear()
+    rep_cold = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=4, seq_len=24, batch_size=1, activation="a8",
+        device="cpu", dtype="bf16", quiet=True, ref_cache=cache_dir,
+    )
+    _assert_zero_bit_parity(rep_off, rep_cold)
+
+    # Warm run: MUST NOT read any quantized linear tensor from original safetensors, MUST read all kept BF16 tensors!
+    reads.clear()
+    rep_warm_a8 = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=4, seq_len=24, batch_size=1, activation="a8",
+        device="cpu", dtype="bf16", quiet=True, ref_cache=cache_dir,
+    )
+    warm_keys = {k for _, k in reads}
+    assert (warm_keys & quant_lin_keys) == set(), (
+        f"Warm fast-load must NOT read quantized BF16 linears from original checkpoint, read: {sorted(warm_keys & quant_lin_keys)}"
+    )
+    assert kept_bf16_keys <= warm_keys, f"Missing unquantized/partial tensors on warm load: {sorted(kept_bf16_keys - warm_keys)}"
+    if tied:
+        emb_reads = [k for _, k in reads if k == "model.embed_tokens.weight"]
+        assert len(emb_reads) == 1, f"Tied model must reuse embed_w for orig_head instead of re-reading (got {len(emb_reads)})"
+    _assert_zero_bit_parity(rep_off, rep_warm_a8)
+
+    # Cross-route a16 warm hit also skips quantized linears and matches --ref-cache off 0-bit exact
+    reads.clear()
+    rep_warm_a16 = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=4, seq_len=24, batch_size=1, activation="a16",
+        device="cpu", dtype="bf16", quiet=True, ref_cache=cache_dir,
+    )
+    assert ({k for _, k in reads} & quant_lin_keys) == set()
+    rep_off_a16 = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=4, seq_len=24, batch_size=1, activation="a16",
+        device="cpu", dtype="bf16", quiet=True, ref_cache="off",
+    )
+    _assert_zero_bit_parity(rep_off_a16, rep_warm_a16)
+
+
+@pytest.mark.parametrize("offload_mode", ["never", "always"])
+def test_ref_cache_warm_fastload_moe_skips_routed_experts_and_dense_a8_bit_exact(
+    tmp_path: Path, monkeypatch, offload_mode: str,
+):
+    """Hybrid MoE (GDN + full_attn + fused experts) warm hit skips reading/mmapping experts & quantized linears (0-bit exact)."""
+    from fitq.convert import families as fam_pkg
+
+    orig_dir, quant_dir = _make_tiny_qwen35_moe_pair(tmp_path, seed=707)
+    pt_eval = tmp_path / "moe_eval.pt"
+    torch.save(torch.randint(5, 200, (3, 20), generator=torch.Generator().manual_seed(41), dtype=torch.int64), pt_eval)
+    cache_dir = tmp_path / f"moe_cache_{offload_mode}"
+
+    real_load_arch = fam_pkg.load_arch
+
+    def _load_with_offload(*args, **kwargs):
+        kwargs["offload_experts"] = offload_mode
+        kwargs["expert_source"] = "mmap"
+        return real_load_arch(*args, **kwargs)
+
+    monkeypatch.setattr(fam_pkg, "load_arch", _load_with_offload)
+    reads = _install_ckpt_read_spy(monkeypatch)
+
+    rep_off = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=3, seq_len=20, batch_size=1, activation="a8",
+        device="cpu", dtype="bf16", quiet=True, ref_cache="off",
+    )
+    expert_keys = {
+        f"model.language_model.layers.{l}.mlp.experts.{p}"
+        for l in range(2)
+        for p in ("gate_up_proj", "down_proj")
+    }
+    assert expert_keys <= {k for _, k in reads}
+
+    # Cold populate
+    reads.clear()
+    rep_cold = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=3, seq_len=20, batch_size=1, activation="a8",
+        device="cpu", dtype="bf16", quiet=True, ref_cache=cache_dir,
+    )
+    _assert_zero_bit_parity(rep_off, rep_cold)
+
+    # Warm hit: ZERO routed experts and ZERO quantized dense linears read or mmapped; GDN/router/norms still loaded!
+    reads.clear()
+    rep_warm = fq_eval.evaluate_checkpoint(
+        orig_dir, quant_dir, [str(pt_eval)],
+        rows=3, seq_len=20, batch_size=1, activation="a8",
+        device="cpu", dtype="bf16", quiet=True, ref_cache=cache_dir,
+    )
+    warm_keys = {k for _, k in reads}
+    assert (warm_keys & expert_keys) == set(), f"Warm hit must NOT read/mmap routed experts: {sorted(warm_keys & expert_keys)}"
+    quant_dense_keys = {
+        "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+        "model.language_model.layers.0.linear_attn.in_proj_z.weight",
+        "model.language_model.layers.0.linear_attn.out_proj.weight",
+        "model.language_model.layers.1.self_attn.q_proj.weight",
+        "model.language_model.layers.1.self_attn.k_proj.weight",
+        "model.language_model.layers.1.self_attn.v_proj.weight",
+        "model.language_model.layers.1.self_attn.o_proj.weight",
+        "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+        "model.language_model.layers.1.mlp.shared_expert.down_proj.weight",
+    }
+    assert (warm_keys & quant_dense_keys) == set(), f"Warm hit must NOT read quantized dense linears: {sorted(warm_keys & quant_dense_keys)}"
+    # Verify unquantized GDN/norm/router parameters WERE loaded from original safetensors
+    must_keep = {
+        "model.language_model.layers.0.linear_attn.conv1d.weight",
+        "model.language_model.layers.0.linear_attn.A_log",
+        "model.language_model.layers.0.linear_attn.dt_bias",
+        "model.language_model.layers.0.mlp.gate.weight",
+        "model.language_model.layers.0.mlp.shared_expert_gate.weight",
+        "model.language_model.layers.1.input_layernorm.weight",
+        "model.language_model.layers.1.mlp.gate.weight",
+    }
+    assert must_keep <= warm_keys, f"Unquantized parameters missing from warm load: {sorted(must_keep - warm_keys)}"
+    _assert_zero_bit_parity(rep_off, rep_warm)
+
+
+def test_apply_hx_layer_refuses_unoverwritten_fastload_placeholder():
+    """RED control: _apply_hx_layer must raise EvalError if a fast-load skipped parameter is never overwritten."""
+    import torch.nn as nn
+    from fitq.eval_weights import _apply_hx_layer
+
+    class _MinLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.keep_proj = nn.Linear(8, 8, bias=False, dtype=torch.bfloat16)
+
+    layer = _MinLayer()
+    layer._fitq_uninit_params = {"keep_proj.weight"}
+    stub_arch = SimpleNamespace(dev=torch.device("cpu"))
+    stub_hx = SimpleNamespace(tensors={}, skipped=(), _experts={}, snapshot="2.0", meta={})
+    with pytest.raises(EvalError, match="fast-load skipped original parameter"):
+        _apply_hx_layer(stub_arch, layer, 0, stub_hx, {}, activation="a16")
+
+
+def test_eval_json_stdout_clean_under_expert_mmap_and_offload(tmp_path: Path, monkeypatch, capsys):
+    """--json emits pure valid JSON on stdout even with --expert-source mmap and --offload-experts active."""
+    from fitq.convert import families as fam_pkg
+    from fitq.convert.families import base as fam_base
+
+    orig_dir, quant_dir = _make_tiny_qwen35_moe_pair(tmp_path, seed=808)
+    pt_eval = tmp_path / "json_eval.pt"
+    torch.save(torch.randint(5, 200, (3, 20), generator=torch.Generator().manual_seed(55), dtype=torch.int64), pt_eval)
+
+    # 1. Default base.py logger (offload_log=None) must write mmap & offload diagnostics to stderr, NEVER stdout!
+    fam_base._EXPERT_MMAP_LOGGED_KEYS.clear()
+    arch_direct = fam_pkg.load_arch(
+        orig_dir, device=torch.device("cpu"), dtype=torch.bfloat16,
+        offload_experts="always", expert_source="mmap",
+    )
+    capsys.readouterr()
+    _ = arch_direct.build_layer(0)
+    captured = capsys.readouterr()
+    assert captured.out == "", f"Diagnostic logs leaked to stdout: {captured.out!r}"
+    assert "expert-source mmap: active" in captured.err
+    assert "[offload-experts]" in captured.err
+
+    # 2. CLI `fitq eval ... --json` stays 100% pure JSON on stdout (both --ref-cache off and warm cache hit)
+    real_load_arch = fam_pkg.load_arch
+
+    def _load_mmap_offload(*args, **kwargs):
+        kwargs["offload_experts"] = "always"
+        kwargs["expert_source"] = "mmap"
+        return real_load_arch(*args, **kwargs)
+
+    monkeypatch.setattr(fam_pkg, "load_arch", _load_mmap_offload)
+    cache_dir = tmp_path / "json_cache"
+
+    for rc_arg in ("off", str(cache_dir), str(cache_dir)):
+        fam_base._EXPERT_MMAP_LOGGED_KEYS.clear()
+        capsys.readouterr()
+        rc = fq_eval.main([
+            str(orig_dir), str(quant_dir),
+            "--eval-set", str(pt_eval),
+            "--rows", "3", "--seq-len", "20",
+            "--device", "cpu", "--dtype", "bf16",
+            "--ref-cache", rc_arg,
+            "--json",
+        ])
+        cap = capsys.readouterr()
+        assert rc == 0, f"fitq eval --json failed (rc={rc}): {cap.err}"
+        assert "expert-source mmap" not in cap.out
+        assert "[offload-experts]" not in cap.out
+        parsed = json.loads(cap.out)
+        assert parsed["format"] == "fitq-eval/1"
+        assert parsed["tokens_evaluated"] == 3 * 19

@@ -406,10 +406,21 @@ class Inkling2LoopArch(DecoderArch):
     def layer_names(self, l: int) -> list[str]:
         return [k for v in self.layer_src[l].values() for k in v]
 
-    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
+        skip_set = set(skip_names) if skip_names else ()
         if skip_routed_experts:
             skip_local = set(self.expert_tensor_names(""))
-            items = [(local, names) for local, names in self.layer_src[l].items() if local not in skip_local]
+            items = [
+                (local, names) for local, names in self.layer_src[l].items()
+                if local not in skip_local and not (skip_set and names and all(k in skip_set for k in names))
+            ]
             if pool is None or len(items) <= 1:
                 return {local: self._tensor_of(names, allow_packed=True) for local, names in items}
             futs = {local: pool.submit(self._tensor_of, names, True) for local, names in items}
@@ -417,7 +428,8 @@ class Inkling2LoopArch(DecoderArch):
         shared_ex = self._try_open_shared_experts(l)
         items = [
             (local, names) for local, names in self.layer_src[l].items()
-            if shared_ex is None or local not in shared_ex
+            if (shared_ex is None or local not in shared_ex)
+            and not (skip_set and names and all(k in skip_set for k in names))
         ]
         if pool is None or len(items) <= 1:
             raw = {local: self._tensor_of(names, allow_packed=True) for local, names in items}
@@ -478,7 +490,32 @@ class Inkling2LoopArch(DecoderArch):
             out[kind] = (src, gate_up_order(src.shape[1], "interleaved") if kind == "gate_up" else None)
         return out
 
-    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            raw = (
+                self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
+                if raw is None
+                else raw
+            )
+            with torch.device("meta"):
+                layer = self.new_layer(l)
+            layer, offload_names, chunk_size = self._plan_and_fill_skipped_layer(layer, l, raw, skip_params)
+            self._bind_experts(layer, l, offload_names, chunk_size)
+            ex = self.experts(layer)
+            if ex is not None:
+                ex.forward = experts_forward_f32.__get__(ex)
+            attn = getattr(layer, "self_attn", None)
+            if attn is not None and hasattr(attn, "relative_position_bias") and hasattr(attn, "q_proj"):
+                _bind_chunked_attention(attn)
+            return layer
         raw = self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)

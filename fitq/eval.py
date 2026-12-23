@@ -104,16 +104,11 @@ from fitq.eval_text import (
 )
 from fitq.eval_weights import (
     _hidden_buffer, _write_hidden, _teacher_head, _original_tables,
-    _apply_hx_layer,
-    _collect_hx_embed_norm_overrides,
-    _collect_hx_final_overrides,
-    _decode_packed_batch_tensors,
-    _hx_host_tables_ctx,
-    _input_rht,
-    _layer_quant_table_names,
-    _unrotate_weight_batch,
-    _weight_in_rotated,
-    _with_module_overrides,
+    _apply_hx_layer, _collect_hx_embed_norm_overrides, _collect_hx_final_overrides,
+    _decode_packed_batch_tensors, _hx_host_tables_ctx, _input_rht, _layer_quant_table_names,
+    _unrotate_weight_batch, _weight_in_rotated, _with_module_overrides,
+    build_eval_layer as _build_eval_layer, make_eval_layer_skip_fn as _make_eval_layer_skip_fn,
+    resolve_eval_orig_head as _resolve_eval_orig_head,
     run_offloaded_moe_superbatched_layer as _run_offloaded_moe_superbatched_layer,
 )
 from fitq.plan import PlanError, resolve_model_dir
@@ -982,7 +977,8 @@ def _run_eval_passes(
         )
         cached_bytes = 0
         can_prefetch = hasattr(arch, "read_layer") and "raw" in inspect.signature(arch.build_layer).parameters
-        prefetcher = LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch") if can_prefetch else None
+        layer_skip_fn = _make_eval_layer_skip_fn(arch, hx, lin_names, states)
+        prefetcher = LayerPrefetcher(arch, read_threads=4, thread_prefix="eval-prefetch", skip_fn=layer_skip_fn) if can_prefetch else None
 
         def _persist_reduced_bs(ps: dict[str, Any], new_bs: int) -> None:
             ps["eff_bs"] = max(1, min(int(ps["eff_bs"]), int(new_bs)))
@@ -1053,15 +1049,17 @@ def _run_eval_passes(
             active_ids = tuple(ps["ids"] for ps in states if ps["active"])
             need_orig_layer = any(ps["active"] and ps.get("needs_orig", True) for ps in states)
             nxt_l = schedule[step_idx + 1][0] if step_idx + 1 < len(schedule) else None
+            nxt_pref = None if (not need_orig_layer and nxt_l in quant_cache) else nxt_l
+            skip_build_cached = bool(not need_orig_layer and phys_l in quant_cache)
             has_q_tables = bool(_layer_quant_table_names(arch, hx, phys_l))
             if has_q_tables:
                 if need_orig_layer:
                     orig_ids = tuple(ps["ids"] for ps in states if ps["active"] and ps.get("needs_orig", True))
                     with _original_tables(arch, phys_l, orig_ids, _ple_ctx):
-                        layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                        layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn)
                         _run_orig_and_noise_all(layer, phys_l, step_idx)
                 else:
-                    layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                    layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn, skip_build=skip_build_cached)
                 q_ctx = _hx_host_tables_ctx(
                     arch, hx, phys_l, active_ids, dtype=getattr(arch, "dtype", dt),
                     max_bytes=table_cache_bytes, permute_rows=table_row_permute, row_index_transform=table_row_hook,
@@ -1071,8 +1069,7 @@ def _run_eval_passes(
             outer_ctx = contextlib.nullcontext() if has_q_tables else _original_tables(arch, phys_l, active_ids, _ple_ctx)
             with outer_ctx:
                 if not has_q_tables:
-                    # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
-                    layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                    layer = _build_eval_layer(arch, prefetcher, phys_l, nxt_pref, layer_skip_fn, skip_build=skip_build_cached)
                     if need_orig_layer:
                         _run_orig_and_noise_all(layer, phys_l, step_idx)
                 with q_ctx as (handled_tbls, _tcache):
@@ -1117,7 +1114,7 @@ def _run_eval_passes(
 
         # 3. Final norm + output head + chunked fp32 logit metrics (head & final overrides loaded ONCE for all passes)
         final_overrides = _collect_hx_final_overrides(arch, hx)
-        orig_head = arch.head_weight().to(device=dev, dtype=dt)
+        orig_head = _resolve_eval_orig_head(arch, dev, dt, is_tied=is_tied)
         head_tname = lin_names.get((-1, "lm_head"))
         if head_tname is None and hasattr(arch, "st") and arch.st.head_name in hx.tensors:
             head_tname = arch.st.head_name
@@ -1744,6 +1741,8 @@ def evaluate_checkpoint(
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
+    if quiet:
+        arch.offload_log = lambda _m: None
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 

@@ -940,11 +940,20 @@ class HyV4FlashArch(FamilyAdapter):
         is_dense = self._mlp_types[l] == "dense"
         return HyV4FlashBlock(self.tc, l, is_sliding=is_sliding, is_dense_mlp=is_dense, engram_layout=self.engram_layout)
 
-    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
         p = self.layer_prefix(l)
         # Skip giant host-side Engram table and CPU lookup_table (handled host-side in _HyV4EngramHasher).
         skip_suffixes = ("engram_layer.multi_head_embedding.embedding.weight", "engram_layer.lookup_table")
         names = [k for k in self.layer_names(l) if not k.endswith(skip_suffixes)]
+        if skip_names:
+            names = [k for k in names if k not in skip_names]
         if skip_routed_experts:
             names = [k for k in names if not k.startswith(p + "mlp.experts.")]
             return read_layer_tensors(self.ck, p, names, pool=pool)
@@ -962,7 +971,19 @@ class HyV4FlashArch(FamilyAdapter):
                 mm_sel = ()
         return read_layer_tensors(self.ck, p, names, pool=pool, mmap_names=mm_sel)
 
-    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            return super().build_layer(
+                l, raw, skip_routed_experts=skip_routed_experts, skip_names=skip_names, skip_params=skip_params
+            )
         if not skip_routed_experts:
             return super().build_layer(l, raw)
         raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw

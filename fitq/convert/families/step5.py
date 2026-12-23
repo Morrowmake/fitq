@@ -249,10 +249,11 @@ class Step5Arch(FamilyAdapter):
     def expert_source_names(self, prefix=""):
         return tuple(prefix + f"moe.{kind}_proj.weight" for kind in ("gate", "up", "down"))
 
-    def read_layer(self, l, pool=None, *, skip_routed_experts=False):
-        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts)
+    def read_layer(self, l, pool=None, *, skip_routed_experts=False, skip_names=None):
+        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
         if l in self.tc.moe_layer_list:
-            raw["moe.gate.e_score_correction_bias"] = raw.pop("moe.router_bias")
+            if "moe.router_bias" in raw:
+                raw["moe.gate.e_score_correction_bias"] = raw.pop("moe.router_bias")
             if not skip_routed_experts and "_shared_experts" not in raw:
                 gate, up, down = (raw.pop(k) for k in self.expert_source_names())
                 if gate.shape != up.shape:

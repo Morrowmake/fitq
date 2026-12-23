@@ -981,6 +981,8 @@ def run_multisuite_shard_worker(
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
+    if quiet:
+        arch.offload_log = lambda _m: None
     if (
         os.name == "posix"
         and m >= 2
@@ -1358,6 +1360,8 @@ def evaluate_suites(
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
+    if quiet:
+        arch.offload_log = lambda _m: None
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 

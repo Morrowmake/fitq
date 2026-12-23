@@ -21,7 +21,7 @@ import os
 from pathlib import Path
 import re
 import sys
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 from fitq._lazy import lazy_torch, lazy_torch_functional, lazy_torch_nn
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
@@ -477,6 +477,19 @@ def module_bytes(mod: nn.Module) -> int:
     return total
 
 
+@dataclass(frozen=True)
+class LayerSkipSpec:
+    """Original-checkpoint tensors and module params to omit when immediately overwritten (e.g. ref-cache eval)."""
+
+    skip_routed_experts: bool = False
+    skip_names: frozenset[str] = frozenset()
+    skip_params: frozenset[str] = frozenset()
+
+    @property
+    def active(self) -> bool:
+        return bool(self.skip_routed_experts or self.skip_names or self.skip_params)
+
+
 class LayerPrefetcher:
     """Background 1-layer-ahead safetensors prefetcher with optional VRAM-first + bounded-RAM loop cache.
 
@@ -490,6 +503,7 @@ class LayerPrefetcher:
         read_threads: int = 0, thread_prefix: str = "fitq-prefetch",
         async_blockfp: bool | None = None,
         bfp_prefetch_kwargs: dict[str, Any] | None = None,
+        skip_fn: Callable[[int], LayerSkipSpec | None] | None = None,
     ):
         self.arch, self.enabled = arch, hasattr(arch, "read_layer")
         self._dev = dev
@@ -500,12 +514,20 @@ class LayerPrefetcher:
         self._vram_cache: dict[int, dict] = {}
         self._raw_cache: dict[int, dict] = {}
         self._raw_bytes = 0
+        self._skip_fn = skip_fn
+        read_sig = inspect.signature(arch.read_layer).parameters if self.enabled else {}
+        build_sig = inspect.signature(arch.build_layer).parameters if hasattr(arch, "build_layer") else {}
+        self._read_accepts_skip = ("skip_routed_experts" in read_sig and "skip_names" in read_sig)
+        self._build_accepts_skip = (
+            "skip_params" in build_sig and "skip_routed_experts" in build_sig and "skip_names" in build_sig
+        )
         self._own_read_pool: ThreadPoolExecutor | None = None
         if self.enabled and read_threads > 1 and getattr(arch, "read_pool", None) is None:
             self._own_read_pool = ThreadPoolExecutor(max_workers=int(read_threads), thread_name_prefix=f"{thread_prefix}-ck")
             arch.read_pool = self._own_read_pool
         self._io = ThreadPoolExecutor(max_workers=1, thread_name_prefix=thread_prefix) if self.enabled else None
         self._fut: dict[int, Any] = {}
+        self._fut_skip: dict[int, LayerSkipSpec | None] = {}
         self._bfp_prefetch: Any | None = None
         if self.enabled and self._raw_cap == 0 and async_blockfp is not False:
             from fitq.convert.blockfp_prefetch import AsyncBlockFPPrefetcher, arch_has_blockfp, resolve_arch_device
@@ -571,29 +593,62 @@ class LayerPrefetcher:
     def blockfp_prefetch(self):
         return self._bfp_prefetch
 
+    def _resolve_skip(self, l: int) -> LayerSkipSpec | None:
+        if self._skip_fn is None or not (self._read_accepts_skip and self._build_accepts_skip):
+            return None
+        spec = self._skip_fn(int(l))
+        return spec if (spec is not None and spec.active) else None
+
+    def _read_layer_with_skip(self, l: int, spec: LayerSkipSpec | None):
+        pool = getattr(self.arch, "read_pool", None)
+        if spec is not None and self._read_accepts_skip:
+            return self.arch.read_layer(
+                l, pool, skip_routed_experts=spec.skip_routed_experts, skip_names=spec.skip_names,
+            )
+        return self.arch.read_layer(l, pool)
+
+    def _build_layer_with_skip(self, l: int, raw: dict | None, spec: LayerSkipSpec | None):
+        if spec is not None and self._build_accepts_skip:
+            return self.arch.build_layer(
+                l,
+                raw,
+                skip_routed_experts=spec.skip_routed_experts,
+                skip_names=spec.skip_names,
+                skip_params=spec.skip_params,
+            )
+        return self.arch.build_layer(l, raw) if raw is not None else self.arch.build_layer(l)
+
     def prefetch(self, nxt: int | None) -> None:
         if not self.enabled or nxt is None or self._is_cached(nxt):
             return
-        if self._bfp_prefetch is not None:
+        spec = self._resolve_skip(nxt)
+        if self._bfp_prefetch is not None and spec is None:
             for k in list(self._fut):
                 if k != nxt:
                     self._fut.pop(k).cancel()
+                    self._fut_skip.pop(k, None)
             if nxt not in self._fut and self._bfp_prefetch.submit(nxt):
                 return
         if nxt in self._fut:
-            return
+            if self._fut_skip.get(nxt) == spec:
+                return
+            self._fut.pop(nxt).cancel()
+            self._fut_skip.pop(nxt, None)
         assert self._io is not None
-        self._fut[nxt] = self._io.submit(self.arch.read_layer, nxt, getattr(self.arch, "read_pool", None))
+        self._fut_skip[nxt] = spec
+        self._fut[nxt] = self._io.submit(self._read_layer_with_skip, nxt, spec)
 
     def build(self, l: int, nxt: int | None = None):
+        want_spec = self._resolve_skip(l)
         if not self.enabled:
-            return self.arch.build_layer(l)
-        if self._bfp_prefetch is not None:
+            return self._build_layer_with_skip(l, None, want_spec)
+        if self._bfp_prefetch is not None and l not in self._fut:
             mod, fallback_raw = self._bfp_prefetch.take(l)
             if mod is not None:
                 for k in list(self._fut):
                     if k != nxt:
                         self._fut.pop(k).cancel()
+                        self._fut_skip.pop(k, None)
                 if nxt is not None:
                     self.prefetch(nxt)
                 return mod
@@ -601,6 +656,7 @@ class LayerPrefetcher:
                 for k in list(self._fut):
                     if k != nxt:
                         self._fut.pop(k).cancel()
+                        self._fut_skip.pop(k, None)
                 mod = self.arch.build_layer(l, fallback_raw)
                 self._bfp_prefetch.observe_built_module(mod)
                 if nxt is not None:
@@ -609,14 +665,24 @@ class LayerPrefetcher:
         cached = self._vram_cache.get(l)
         if cached is None:
             cached = self._raw_cache.get(l)
+        eff_spec = want_spec
         if cached is not None:
             raw = self._raw_for_build(cached)
+            eff_spec = None
         else:
             f = self._fut.pop(l, None)
-            raw = f.result() if f is not None else (
-                self.arch.read_layer(l, getattr(self.arch, "read_pool", None)) if self._raw_cap > 0 else None
-            )
-            if raw is not None:
+            f_spec = self._fut_skip.pop(l, None)
+            if f is not None and want_spec is None and f_spec is not None:
+                # Caller requires full weights but prefetched a skipped raw dict: discard and read full.
+                f.cancel()
+                f = None
+                f_spec = None
+            if f is not None:
+                raw = f.result()
+                eff_spec = f_spec
+            else:
+                raw = self._read_layer_with_skip(l, eff_spec) if (self._raw_cap > 0 and eff_spec is None) else None
+            if raw is not None and eff_spec is None:
                 self._maybe_cache(l, raw)
                 if l in self._vram_cache:
                     raw = self._raw_for_build(self._vram_cache[l])
@@ -625,7 +691,8 @@ class LayerPrefetcher:
         for k in list(self._fut):
             if k != nxt:
                 self._fut.pop(k).cancel()
-        if self._bfp_prefetch is not None:
+                self._fut_skip.pop(k, None)
+        if self._bfp_prefetch is not None and eff_spec is None:
             mod = self.arch.build_layer(l, raw)
             self._bfp_prefetch.observe_built_module(mod)
             if nxt is not None:
@@ -633,7 +700,7 @@ class LayerPrefetcher:
             return mod
         if nxt is not None:
             self.prefetch(nxt)
-        return self.arch.build_layer(l, raw)
+        return self._build_layer_with_skip(l, raw, eff_spec)
 
     def clear_cache(self) -> None:
         if self._bfp_prefetch is not None:
@@ -650,6 +717,7 @@ class LayerPrefetcher:
             for f in self._fut.values():
                 f.cancel()
             self._fut.clear()
+            self._fut_skip.clear()
             self._vram_cache.clear()
             self._raw_cache.clear()
             self._raw_bytes = 0

@@ -1109,6 +1109,8 @@ def run_eval_shard_worker(
 
     arch = load_arch(orig_dir, device=dev, dtype=dt, settings=model_settings)
     arch.expert_taps_alloc = False
+    if quiet:
+        arch.offload_log = lambda _m: None
     if (
         os.name == "posix"
         and m >= 2

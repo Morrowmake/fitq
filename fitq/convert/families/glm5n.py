@@ -149,7 +149,19 @@ class Glm5NextArch(DecoderArch):
         self._bind_experts(mod, layer_idx, offload_names, chunk_size)
         return mod
 
-    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            return super().build_layer(
+                l, raw, skip_routed_experts=skip_routed_experts, skip_names=skip_names, skip_params=skip_params
+            )
         raw = self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts) if raw is None else raw
         with torch.device("meta"):
             layer = self.new_layer(l)

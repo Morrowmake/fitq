@@ -6,6 +6,7 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import inspect
 import os
 import re
 import threading
@@ -22,6 +23,7 @@ from fitq.convert.a8 import (
     bind_a8_linear as _bind_a8_linear,
 )
 from fitq.convert.runner import (
+    LayerSkipSpec,
     build_ckpt_local_inv,
     candidate_param_keys,
 )
@@ -324,6 +326,7 @@ def _apply_hx_layer(
     a8_bound = 0
     u_dense_cache: dict[tuple[str, int, str], RHT] = {}
     applied_tnames: set[str] = set()
+    written_params: set[str] = set()
     handled_tbl_set = frozenset(handled_tables) if handled_tables else frozenset()
 
     for (li, short_name), tname in sorted(lin_names.items()):
@@ -388,6 +391,7 @@ def _apply_hx_layer(
                 _attach_a8_input_hook(mod, u_in, tp_ranks=lin_tp, block_size=a8_block)
                 a8_bound += 1
         applied_tnames.add(tname)
+        written_params.add(target_key)
         applied += 1
 
     # Load ALL kind == "exact" layer tensors from the FITQ checkpoint (norms, routers, biases, SSM params, protected linears)
@@ -448,6 +452,7 @@ def _apply_hx_layer(
                 )
         _assign_param_tensor(p_ex, w_ex)
         applied_tnames.add(tname)
+        written_params.add(target_key)
 
     ex_map = hx._experts.get(layer_idx)
     if ex_map is not None:
@@ -722,6 +727,11 @@ def _apply_hx_layer(
             dn_lo = torch.zeros_like(p_dn.data) if want_dn_lo else None
             applied += _fill_expert_buffers(p_gu.data, p_dn.data, gu_lo, dn_lo)
 
+        if E == int(gu_shape[0]) and E == int(dn_shape[0]):
+            for pn, pv in params.items():
+                if pv is p_gu or pv is p_dn:
+                    written_params.add(pn)
+
         if use_a8 and any_ex_a8:
             only_key = next(iter(gu_keys)) if len(gu_keys) == 1 else None
             shared_u_gu = u_cache[only_key] if only_key is not None else None
@@ -729,6 +739,16 @@ def _apply_hx_layer(
                 ex_mod, u_gu_list, u_dn_list, shared_u_gu,
                 gu_lo=gu_lo, dn_lo=dn_lo, dn_tp_ranks=eff_sim_tp, block_size=a8_block,
             )
+
+    uninit = getattr(layer, "_fitq_uninit_params", None)
+    if uninit:
+        remaining = sorted(set(uninit) - written_params)
+        if remaining:
+            raise EvalError(
+                f"Layer {layer_idx}: fast-load skipped original parameter(s) {remaining[:8]} "
+                f"that were not overwritten by FITQ checkpoint"
+            )
+        delattr(layer, "_fitq_uninit_params")
 
     return applied, a8_bound
 
@@ -1465,3 +1485,153 @@ def _original_tables(arch, layer, ids, default):
         yield
     finally:
         arch._engram_row_cache.pop(layer, None)
+
+
+def build_eval_layer_skip_plan(
+    arch,
+    hx: HxFile,
+    lin_names: dict,
+    layer_idx: int,
+) -> LayerSkipSpec | None:
+    """Compute original-checkpoint tensors/params guaranteed overwritten by ``_apply_hx_layer`` for ``layer_idx``.
+
+    Used when ``need_orig_layer == False`` (100% teacher ref-cache hit) to skip reading/copying
+    quantized BF16/block-FP linear and routed-expert tensors while keeping every unquantized parameter
+    (norms, routers, biases, SSM/conv1d params, and any unquantized/skipped linears) loaded bit-for-bit.
+    """
+    if not hasattr(arch, "build_layer") or "skip_params" not in inspect.signature(arch.build_layer).parameters:
+        return None
+    if not (hasattr(arch, "layer_prefix") and hasattr(arch, "layer_names")):
+        return None
+
+    st_obj = getattr(arch, "st", None)
+    inv_local, renames = build_ckpt_local_inv(st_obj)
+    layer_pfx = arch.layer_prefix(layer_idx)
+    layer_ckpt_set = set(arch.layer_names(layer_idx))
+
+    concat_srcs: set[str] = set()
+    if st_obj is not None and isinstance(getattr(st_obj, "arch", None), dict):
+        for srcs in (st_obj.arch.get("checkpoint_concat") or {}).values():
+            concat_srcs.update(str(s) for s in srcs)
+    caps = getattr(st_obj, "caps", None)
+    if caps is not None and hasattr(caps, "fp32_leaves"):
+        fp32_leaves = caps.fp32_leaves
+    else:
+        fp32_leaves = getattr(arch, "_KEEP_FP32_LEAVES", frozenset({"A_log", "dt_bias", "e_score_correction_bias"}))
+
+    skip_routed_experts = False
+    skip_params: set[str] = set()
+    ex_map = getattr(hx, "_experts", {}).get(layer_idx)
+    if ex_map and hasattr(arch, "expert_tensor_names"):
+        exp_e: int | None = None
+        tc = getattr(arch, "tc", None)
+        if st_obj is not None and tc is not None:
+            try:
+                exp_e = int(st_obj.value(tc, "num_experts"))
+            except Exception:
+                exp_e = None
+        if exp_e is None and tc is not None:
+            for k_e in ("num_experts", "num_local_experts", "n_routed_experts"):
+                v_e = tc.get(k_e) if isinstance(tc, dict) else getattr(tc, k_e, None)
+                if v_e is not None:
+                    exp_e = int(v_e)
+                    break
+        if exp_e is not None and len(ex_map) == exp_e:
+            skip_routed_experts = True
+            skip_params.update(arch.expert_tensor_names(""))
+
+    skipped_hx = getattr(hx, "skipped", ())
+    skip_ckpt_names: set[str] = set()
+    for (li, short_name), tname in lin_names.items():
+        if li != layer_idx or tname in skipped_hx:
+            continue
+        if hx.entry(tname).get("role") == "table":
+            continue
+        if tname in layer_ckpt_set:
+            ckpt_key = tname
+        elif tname.endswith(".weight") and tname[:-7] in layer_ckpt_set:
+            ckpt_key = tname[:-7]
+        else:
+            continue
+        if not ckpt_key.startswith(layer_pfx):
+            continue
+        rel = ckpt_key[len(layer_pfx) :]
+        if rel in concat_srcs or rel.rsplit(".", 1)[-1] in fp32_leaves:
+            continue
+        cands = candidate_param_keys(short_name, inv_local, renames)
+        if any(c.rsplit(".", 1)[-1] in fp32_leaves for c in cands):
+            continue
+        skip_ckpt_names.add(ckpt_key)
+        skip_params.update(cands)
+
+    if not skip_routed_experts and not skip_ckpt_names:
+        return None
+    return LayerSkipSpec(
+        skip_routed_experts=skip_routed_experts,
+        skip_names=frozenset(skip_ckpt_names),
+        skip_params=frozenset(skip_params),
+    )
+
+
+def make_eval_layer_skip_fn(
+    arch,
+    hx: HxFile,
+    lin_names: dict,
+    states: list[dict[str, Any]],
+) -> Callable[[int], LayerSkipSpec | None]:
+    """Return a cached per-layer skip resolver active whenever no active pass requires original weights."""
+    cache: dict[int, LayerSkipSpec | None] = {}
+
+    def _skip_for(layer_idx: int) -> LayerSkipSpec | None:
+        if any(ps["active"] and ps.get("needs_orig", True) for ps in states):
+            return None
+        l_i = int(layer_idx)
+        if l_i not in cache:
+            cache[l_i] = build_eval_layer_skip_plan(arch, hx, lin_names, l_i)
+        return cache[l_i]
+
+    return _skip_for
+
+
+def build_eval_layer(
+    arch,
+    prefetcher,
+    phys_l: int,
+    nxt_l: int | None,
+    skip_fn: Callable[[int], LayerSkipSpec | None],
+    *,
+    skip_build: bool = False,
+):
+    """Build layer ``phys_l`` (via ``prefetcher`` when available), honoring ``skip_fn`` and cached-layer skip."""
+    if skip_build:
+        if prefetcher is not None and nxt_l is not None:
+            prefetcher.prefetch(nxt_l)
+        return None
+    if prefetcher is not None:
+        return prefetcher.build(phys_l, nxt_l)
+    spec = skip_fn(phys_l)
+    if spec is not None and spec.active and "skip_params" in inspect.signature(arch.build_layer).parameters:
+        return arch.build_layer(
+            phys_l,
+            skip_routed_experts=spec.skip_routed_experts,
+            skip_names=spec.skip_names,
+            skip_params=spec.skip_params,
+        )
+    return arch.build_layer(phys_l)
+
+
+def resolve_eval_orig_head(arch, dev: torch.device, dt: torch.dtype, *, is_tied: bool) -> torch.Tensor:
+    """Load teacher ``lm_head`` weight, reusing already-resident ``arch.embed_w`` on tied FamilyAdapter models."""
+    from fitq.convert.families.base import FamilyAdapter
+
+    embed_w = getattr(arch, "embed_w", None)
+    st_obj = getattr(arch, "st", None)
+    if (
+        is_tied
+        and isinstance(arch, FamilyAdapter)
+        and type(arch).head_weight is FamilyAdapter.head_weight
+        and isinstance(embed_w, torch.Tensor)
+        and getattr(arch, "head_name", None) == getattr(st_obj, "embedding_name", None)
+    ):
+        return embed_w.to(device=dev, dtype=dt)
+    return arch.head_weight().to(device=dev, dtype=dt)

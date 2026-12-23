@@ -45,8 +45,15 @@ class DecoderArch(FamilyAdapter):
     def new_layer(self, l: int) -> nn.Module:
         return self.Layer(self.tc, l)
 
-    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
-        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts)
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
+        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
         shared_ex = raw.pop("_shared_experts", None)
         preserve = (
             frozenset(getattr(self, "expert_source_names", self.expert_tensor_names)(""))

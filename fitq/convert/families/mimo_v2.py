@@ -164,8 +164,8 @@ class MiMoArch(DecoderArch):
     def _resolve_classes(self):
         self.Layer, self.Norm, self.Rot = MiMoBlock, MiMoNorm, None
 
-    def read_layer(self, l, pool=None, *, skip_routed_experts=False):
-        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts)
+    def read_layer(self, l, pool=None, *, skip_routed_experts=False, skip_names=None):
+        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
         tp = int(self.ck.metadata.get("tp_size", 1))
         if tp == 1:
             return raw
@@ -175,6 +175,8 @@ class MiMoArch(DecoderArch):
         if tp < 1 or h % tp or kv % tp:
             raise ValueError(f"Incompatible checkpoint tp_size={tp} for {h} heads and {kv} KV heads")
         key = "self_attn.qkv_proj.weight"
+        if key not in raw:
+            return raw
         weight = raw[key]
         if weight.shape[0] != (h + kv) * d + kv * v:
             raise ValueError(f"Layer {l}: fused QKV shape {weight.shape} disagrees with head dimensions")

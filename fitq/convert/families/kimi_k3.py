@@ -314,8 +314,8 @@ class KimiArch(FamilyAdapter):
     def new_layer(self, l):
         return KimiBlock(self.tc, l)
 
-    def read_layer(self, l, pool=None, *, skip_routed_experts=False):
-        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts)
+    def read_layer(self, l, pool=None, *, skip_routed_experts=False, skip_names=None):
+        raw = super().read_layer(l, pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
         name = "self_attn.A_log"
         if name in raw and raw[name].shape == (128,) and self.tc.linear_attn_config["num_heads"] == 96:
             # Native checkpoints pad this FP32 vector up to the head dimension.

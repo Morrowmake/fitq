@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 from typing import Any
 
 import torch
@@ -367,7 +368,7 @@ class FamilyAdapter(ABC):
                 budget = min(budget, max(per_exp_bytes, int(0.25 * avail_vram)))
             raw_chunk = max(1, min(E, budget // per_exp_bytes))
             chunk_size = (raw_chunk // 16) * 16 if (raw_chunk >= 16 and raw_chunk < E) else raw_chunk
-        log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, flush=True))
+        log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, file=sys.stderr, flush=True))
         reason = (
             "forced (--offload-experts always)" if mode == "always" else
             f"auto: experts+dense+work {need_bytes / (1 << 30):.2f} GiB "
@@ -480,9 +481,18 @@ class FamilyAdapter(ABC):
                     skip.add(k)
         return skip & set(names)
 
-    def read_layer(self, l: int, pool=None, *, skip_routed_experts: bool = False) -> dict:
+    def read_layer(
+        self,
+        l: int,
+        pool=None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+    ) -> dict:
         p = self.layer_prefix(l)
         names = self.layer_names(l)
+        if skip_names:
+            names = [k for k in names if k not in skip_names]
         if skip_routed_experts:
             skip_k = self._routed_expert_checkpoint_keys(l, names)
             names = [k for k in names if k not in skip_k]
@@ -514,7 +524,7 @@ class FamilyAdapter(ABC):
                 if log_key not in _EXPERT_MMAP_LOGGED_KEYS:
                     _EXPERT_MMAP_LOGGED_KEYS.add(log_key)
                     mapped_b = sum(raw[r].numel() * raw[r].element_size() for r in mm_hit)
-                    log_fn = custom_log or (lambda m: print(m, flush=True))
+                    log_fn = custom_log or (lambda m: print(m, file=sys.stderr, flush=True))
                     log_fn(
                         f"expert-source mmap: active ({len(mm_hit)} expert tensors, "
                         f"{mapped_b / 2**30:.2f} GiB/layer shared via OS page cache)"
@@ -575,7 +585,79 @@ class FamilyAdapter(ABC):
             pin_router(self.router(layer), st_obj.arch["routers"])
         ex.fitq_blocks = self.expert_blocks(l)
 
-    def build_layer(self, l: int, raw: dict | None = None, *, skip_routed_experts: bool = False) -> nn.Module:
+    def _plan_and_fill_skipped_layer(
+        self,
+        layer: nn.Module,
+        l: int,
+        raw: dict,
+        skip_params: set[str] | frozenset[str],
+        *,
+        extra_fp32: frozenset[str] = frozenset(),
+        optional_zeros: tuple[str, ...] = (),
+        layer_tag: str | None = None,
+    ) -> tuple[nn.Module, set[str], int | None]:
+        """Materialize ``layer`` skipping disk-omitted ``skip_params`` while preserving exact offload planning & dtypes."""
+        meta_params = dict(layer.named_parameters())
+        shared_pre = raw.get("_shared_experts") if isinstance(raw.get("_shared_experts"), dict) else None
+        raw_keys = {k for k in raw if k != "_shared_experts"}
+        if shared_pre:
+            raw_keys |= set(shared_pre)
+        uninit = {n for n in skip_params if n in meta_params and n not in raw_keys}
+        plan_raw = {k: v for k, v in raw.items() if k != "_shared_experts"}
+        if shared_pre:
+            plan_raw.update(shared_pre)
+        for n in uninit:
+            plan_raw[n] = meta_params[n]
+        offload_names, chunk_size = self._plan_layer_offload(plan_raw, f"layer {l}")
+        layer, _, _ = fill_module(
+            self,
+            layer,
+            raw,
+            f"layer {l}",
+            extra_fp32=extra_fp32,
+            optional_zeros=optional_zeros,
+            plan_offload=False,
+            pre_filled=uninit,
+            offload_override=(offload_names, chunk_size),
+            layer_tag=layer_tag,
+        )
+        if uninit:
+            caps = getattr(getattr(self, "st", None), "caps", None)
+            fp32_exact = (
+                (caps.fp32_params if caps is not None else frozenset())
+                | getattr(self, "FP32_PARAMS", frozenset())
+                | extra_fp32
+            )
+            cur_params = dict(layer.named_parameters())
+            for n in sorted(uninit):
+                p = cur_params[n]
+                dst_dt = torch.float32 if n in fp32_exact else self._param_dtype(n, p, None)
+                target_dev = torch.device("cpu") if n in offload_names else self.dev
+                set_module_tensor(layer, n, torch.empty(p.shape, dtype=dst_dt, device=target_dev))
+            layer._fitq_uninit_params = set(uninit)
+        return layer, offload_names, chunk_size
+
+    def build_layer(
+        self,
+        l: int,
+        raw: dict | None = None,
+        *,
+        skip_routed_experts: bool = False,
+        skip_names: set[str] | frozenset[str] | None = None,
+        skip_params: set[str] | frozenset[str] | None = None,
+    ) -> nn.Module:
+        if skip_params:
+            raw = (
+                self.read_layer(l, self.read_pool, skip_routed_experts=skip_routed_experts, skip_names=skip_names)
+                if raw is None
+                else raw
+            )
+            with torch.device("meta"):
+                layer = self.new_layer(l)
+            layer, offload_names, chunk_size = self._plan_and_fill_skipped_layer(layer, l, raw, skip_params)
+            self._bind_experts(layer, l, offload_names, chunk_size)
+            self.patch_layer(layer, l)
+            return layer
         if skip_routed_experts:
             raw = self.read_layer(l, self.read_pool, skip_routed_experts=True) if raw is None else raw
             with torch.device("meta"):
