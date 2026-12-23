@@ -56,7 +56,7 @@ from fitq.budget.probe_math import (
     width_order_for,
 )
 from fitq.budget.sens_io import AutoSensitivityError
-from fitq.convert.runtime.compat import disable_matmul_tf32
+from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
 from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.text.kl_mask import summarize_kl_mask
 
@@ -1005,7 +1005,6 @@ def run_fisher_sensitivity(
         run_app,
     )
 
-    disable_matmul_tf32()
     rot_in_max: int | None = None if single_node else 128
     eff_max_host_ram: int | None = (
         int(max_host_ram_bytes) if (max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0) else None
@@ -1084,19 +1083,23 @@ def run_fisher_sensitivity(
         dev = torch.device("cuda", torch.cuda.current_device())
     dtype = torch.bfloat16 if dev.type == "cuda" else torch.float32
 
-    from fitq.budget.sens_fast import choose_fisher_bwd_bs
+    from fitq.budget.sens_fast import align_chunk_and_fwd_bs, choose_fisher_bwd_bs, choose_fisher_shard_block
 
     max_layer_bf16_b = max(
         (sum(int(u.numel) * 2 for u in lu) for lu in units_by_layer.values()),
         default=0,
     )
     huge_layer_vram = bool(dev.type == "cuda" and max_layer_bf16_b > (16 << 30))
-    # Shard in whole hardware-sized micro-batch blocks so 1-GPU and multi-GPU runs execute identical sibling batches.
+    # Shard in whole max(fwd_bs, bwd_bs) blocks so multi-GPU runs execute identical forward AND backward micro-batches.
     hw_bwd_bs = choose_fisher_bwd_bs(
         dev=dev, S=S, huge_layer_vram=huge_layer_vram,
         max_layer_bytes=max_layer_bf16_b, sh_num=sh_num,
     )
-    my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, hw_bwd_bs)
+    shard_block = choose_fisher_shard_block(
+        B_all=B_all, hw_bwd_bs=hw_bwd_bs, huge_layer_vram=huge_layer_vram, is_moe=is_moe,
+        sh_num=sh_num, offload_experts=offload_experts, dev=dev, fwd_bs_fn=_choose_fisher_fwd_bs,
+    )
+    my_pos = _shard_whole_batch_positions(B_all, sh_idx, sh_num, shard_block)
     ids = ids_all[my_pos].contiguous()
     row_domains = [domains_all[i] for i in my_pos]
     row_session_ids = [row_session_ids_all[i] for i in my_pos]
@@ -1138,6 +1141,8 @@ def run_fisher_sensitivity(
     if B > 0:
         arch = prefetcher = own_pool = shared_expert_store = shx_prepop = act_spill = hout_acc = None
         shard_ple_stack, chunk_ple_stack = contextlib.ExitStack(), contextlib.ExitStack()
+        saved_fp32 = save_fp32_state()
+        set_ieee_fp32(set_=True)
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
@@ -1257,6 +1262,7 @@ def run_fisher_sensitivity(
                 is_offloaded=bool(shared_expert_store is not None or str(eff_offload_experts) == "always"),
                 dev=dev,
             )
+            chunk_rows, fwd_bs = align_chunk_and_fwd_bs(chunk_rows, bwd_bs, fwd_bs, shard_block)
             act_spill = _DiskActSpill(out_path / f".act_spill_{os.getpid()}") if use_act_spill else None
 
             ckpt_on = _chunk_ckpt_enabled()
@@ -1778,6 +1784,7 @@ def run_fisher_sensitivity(
             gc.collect()
             if dev.type == "cuda":
                 free_cuda_mem(dev, collect_gc=False)
+            restore_fp32_state(saved_fp32)
     elif emit_hout is not None:
         from fitq.budget.fisher_hout import finalize_empty_shard_hout
         hout_manifest_path = finalize_empty_shard_hout(

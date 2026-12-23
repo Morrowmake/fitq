@@ -398,3 +398,48 @@ def allow_fisher_next_prefetch(
         allow_mock_device=allow_mock_device,
     )
     return bool(ok)
+
+
+def choose_fisher_shard_block(
+    *,
+    B_all: int,
+    hw_bwd_bs: int,
+    huge_layer_vram: bool,
+    is_moe: bool,
+    sh_num: int,
+    offload_experts: str,
+    dev: torch.device,
+    fwd_bs_fn,
+    vram_total_bytes: int | None = None,
+) -> int:
+    """Whole-block shard unit ``max(hw_bwd_bs, hw_fwd_bs)`` so multi-GPU shards run identical fwd AND bwd batches."""
+    eff_offload = "always" if (huge_layer_vram and str(offload_experts) == "auto") else str(offload_experts)
+    will_offload = bool(
+        (is_moe and int(sh_num) > 1 and eff_offload != "never") or eff_offload == "always" or huge_layer_vram
+    )
+    hw_fwd_bs = int(fwd_bs_fn(
+        chunk_rows=max(int(B_all), int(hw_bwd_bs)),
+        bwd_bs=int(hw_bwd_bs),
+        huge_layer_vram=huge_layer_vram,
+        is_offloaded=will_offload,
+        dev=dev,
+        vram_total_bytes=vram_total_bytes,
+    ))
+    return max(int(hw_bwd_bs), hw_fwd_bs)
+
+
+def align_chunk_and_fwd_bs(
+    chunk_rows: int, bwd_bs: int, fwd_bs: int, shard_block: int
+) -> tuple[int, int]:
+    """Ensure ``fwd_bs`` divides ``shard_block`` and ``chunk_rows`` is a multiple of ``fwd_bs`` (no split fwd batches)."""
+    b = max(1, int(bwd_bs))
+    sb = max(b, int(shard_block))
+    f = max(b, min(int(fwd_bs), sb, max(1, int(chunk_rows))))
+    if sb % b == 0:
+        while f > b and (sb % f != 0 or f % b != 0):
+            f -= b
+        f = max(b, f)
+    c = max(1, int(chunk_rows))
+    if c > f:
+        c = max(f, (c // f) * f)
+    return c, f

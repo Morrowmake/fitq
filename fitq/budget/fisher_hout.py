@@ -22,9 +22,11 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import math
 import os
 from pathlib import Path
 import shutil
+import statistics
 from typing import Any
 
 import torch
@@ -54,6 +56,25 @@ FISHER_HOUT_ESTIMATOR = "fisher_hutchinson"
 FISHER_HOUT_VERSION = 2
 SHARD_MANIFEST_NAME = "hout_shard_manifest.json"
 DEFAULT_HOUT_SUMS = "split"
+DEFAULT_HOUT_SPIKE_CAP = 25.0
+SPIKE_MIN_SAMPLES = 4
+
+
+def resolve_hout_spike_cap(spike_cap: float | None = None) -> float:
+    """Resolve catastrophe-only microbatch gradient-energy spike cap multiplier (``0.0`` disables)."""
+    if spike_cap is not None:
+        val = float(spike_cap)
+    else:
+        raw = os.environ.get("FITQ_FUSED_HOUT_SPIKE_CAP")
+        if raw is None or raw.strip() == "":
+            return DEFAULT_HOUT_SPIKE_CAP
+        try:
+            val = float(raw.strip())
+        except ValueError:
+            raise FisherSensitivityError(f"FITQ_FUSED_HOUT_SPIKE_CAP must be a non-negative number, got {raw!r}") from None
+    if not math.isfinite(val) or val < 0.0:
+        raise FisherSensitivityError(f"fused hout spike_cap must be finite and >= 0, got {val!r}")
+    return val
 
 
 def _keep_fused_hout_linear(arch: Any, layer_idx: int, name: str, wm_groups: dict[str, str] | None) -> bool:
@@ -167,6 +188,7 @@ class FisherHoutAccumulator:
         width_map: Path | str | None = None,
         kl_mask_all: torch.Tensor | None = None,
         valid_mask_all: torch.Tensor | None = None,
+        spike_cap: float | None = None,
     ) -> None:
         if sums not in SUM_MODES:
             raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
@@ -186,6 +208,7 @@ class FisherHoutAccumulator:
         self.S = int(ids_all.shape[1])
         self.B_shard = len(self.my_pos)
         self.sums = str(sums)
+        self.spike_cap = resolve_hout_spike_cap(spike_cap)
         self.arith = arith_record("off", self.sums)
         self.wm_groups, self.wm_sha = _load_width_map_groups(width_map)
 
@@ -216,6 +239,9 @@ class FisherHoutAccumulator:
         self._cur_dense: dict[str, torch.Tensor] = {}
         self._cur_ran_grad: set[str] = set()
         self._cur_ran_nograd: set[str] = set()
+        self._mb_energies: dict[int, dict[str, list[float]]] = {}
+        self._layer_spikes: dict[int, dict[str, Any]] = {}
+        self._cur_chunk_spikes: dict[str, Any] = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
         self._io_pool: ThreadPoolExecutor | None = None
         self._pending_io: Any = None
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -227,6 +253,7 @@ class FisherHoutAccumulator:
             "sums": self.sums,
             "width_map_sha256": self.wm_sha,
             "n_probes": self.n_probes,
+            "spike_cap": self.spike_cap,
         }
 
     def restore_from_ckpt(self, done_rows: int, ckpt_extra: dict[str, Any] | None) -> None:
@@ -270,6 +297,22 @@ class FisherHoutAccumulator:
                     fp.unlink(missing_ok=True)
         self.committed_tag = tag
         self.committed_shas = restored
+        raw_eng = ckpt_extra.get("hout_mb_energies")
+        if isinstance(raw_eng, dict):
+            self._mb_energies = {
+                int(li_s): {str(k): [float(x) for x in vs] for k, vs in d.items()}
+                for li_s, d in raw_eng.items() if isinstance(d, dict)
+            }
+        raw_sp = ckpt_extra.get("hout_layer_spikes")
+        if isinstance(raw_sp, dict):
+            self._layer_spikes = {
+                int(li_s): {
+                    "clamped": int(v.get("clamped", 0)),
+                    "total": int(v.get("total", 0)),
+                    "max_ratio": float(v.get("max_ratio", 0.0)),
+                }
+                for li_s, v in raw_sp.items() if isinstance(v, dict)
+            }
 
     def begin_chunk(self, c0: int, c1: int, B: int, sched: list[tuple[int, int]]) -> None:
         self._chunk_c0 = int(c0)
@@ -289,6 +332,7 @@ class FisherHoutAccumulator:
         ]
         self._cur_layer, self._cur_linears, self._cur_names = li, lin, [n for n, _ in lin]
         self._cur_dense, self._cur_ran_grad, self._cur_ran_nograd = {}, set(), set()
+        self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
 
     def attach_microbatch_hooks(
         self, cur_p_box: list[int], vm_mb_dev: torch.Tensor | None, *, has_pad: bool,
@@ -299,6 +343,9 @@ class FisherHoutAccumulator:
             return []
         rm_flat = vm_mb_dev.reshape(-1).to(dtype=torch.bool) if (has_pad and vm_mb_dev is not None) else None
         dense_acc, ran_grad, ran_nograd, sums = self._cur_dense, self._cur_ran_grad, self._cur_ran_nograd, self.sums
+        cur_li, cap_mult = int(self._cur_layer or 0), float(self.spike_cap)
+        layer_energies = self._mb_energies.setdefault(cur_li, {})
+        sp_rec = self._cur_chunk_spikes
         handles: list[Any] = []
 
         for name, mod in self._cur_linears:
@@ -334,6 +381,25 @@ class FisherHoutAccumulator:
                             acc = dense_acc[loc_name] = torch.zeros(
                                 (g2.shape[1], g2.shape[1]), dtype=torch.float32, device=g2.device
                             )
+                        if cap_mult > 0.0:
+                            g_norm = float(torch.linalg.vector_norm(g2, dtype=torch.float32).item())
+                            e_tok = (g_norm * g_norm) / float(g2.shape[0])
+                            if not math.isfinite(e_tok):
+                                raise FisherSensitivityError(
+                                    f"fused hout layer {cur_li}.{loc_name}: non-finite gradient energy"
+                                )
+                            if e_tok > 0.0:
+                                hist = layer_energies.setdefault(loc_name, [])
+                                sp_rec["total"] += 1
+                                if len(hist) >= SPIKE_MIN_SAMPLES:
+                                    med = float(statistics.median(hist))
+                                    if med > 0.0 and e_tok > cap_mult * med:
+                                        scale = math.sqrt((cap_mult * med) / e_tok)
+                                        g2 = g2 * scale
+                                        sp_rec["clamped"] += 1
+                                        sp_rec["max_ratio"] = max(sp_rec["max_ratio"], e_tok / med)
+                                        sp_rec["linears"].add(loc_name)
+                                hist.append(e_tok)
                         syrk_add_inplace(acc, g2, sums)
 
                     out.register_hook(_bh)
@@ -377,8 +443,22 @@ class FisherHoutAccumulator:
             raise FisherSensitivityError(f"fused hout end_layer({li}) does not match active layer {self._cur_layer}")
         names, dense_gpu = list(self._cur_names), self._cur_dense
         ran_grad, ran_nograd = set(self._cur_ran_grad), set(self._cur_ran_nograd)
+        sp_chunk = self._cur_chunk_spikes
         self._cur_layer, self._cur_linears, self._cur_names, self._cur_dense = None, [], [], {}
         self._cur_ran_grad, self._cur_ran_nograd = set(), set()
+        self._cur_chunk_spikes = {"clamped": 0, "total": 0, "max_ratio": 0.0, "linears": set()}
+        if sp_chunk["total"] > 0:
+            ls_rec = self._layer_spikes.setdefault(li, {"clamped": 0, "total": 0, "max_ratio": 0.0})
+            ls_rec["clamped"] += int(sp_chunk["clamped"])
+            ls_rec["total"] += int(sp_chunk["total"])
+            ls_rec["max_ratio"] = max(float(ls_rec["max_ratio"]), float(sp_chunk["max_ratio"]))
+            if sp_chunk["clamped"] > 0:
+                print(
+                    f"[fitq fisher_hout] WARNING: L{li:02d} clamped {sp_chunk['clamped']}/{sp_chunk['total']} "
+                    f"catastrophic microbatch spike(s) > {self.spike_cap:.1f}x median "
+                    f"(max {sp_chunk['max_ratio']:.1f}x across {len(sp_chunk['linears'])} linear(s))",
+                    flush=True,
+                )
 
         try:
             never_ran = [n for n in names if n not in ran_grad and n not in ran_nograd]
@@ -420,6 +500,10 @@ class FisherHoutAccumulator:
         return {
             "hout_done_tag": f"r{self._chunk_c1}",
             "hout_carry_shas": {str(k): v for k, v in sorted(self._pending_carry_shas.items())},
+            "hout_mb_energies": {
+                str(li): {k: list(vs) for k, vs in d.items()} for li, d in sorted(self._mb_energies.items())
+            },
+            "hout_layer_spikes": {str(li): dict(v) for li, v in sorted(self._layer_spikes.items())},
         }
 
     def commit_chunk_after_ckpt(self) -> None:
@@ -470,6 +554,23 @@ class FisherHoutAccumulator:
             f"sums={self.sums}, routed experts omitted)"
         )
 
+        tot_clamped = sum(int(v["clamped"]) for v in self._layer_spikes.values())
+        tot_checked = sum(int(v["total"]) for v in self._layer_spikes.values())
+        max_sp_ratio = max((float(v["max_ratio"]) for v in self._layer_spikes.values()), default=0.0)
+        spike_guard_meta = {
+            "cap_mult": self.spike_cap,
+            "clamped_microbatches": tot_clamped,
+            "total_microbatches": tot_checked,
+            "max_ratio": round(max_sp_ratio, 2),
+        }
+        if tot_clamped > 0:
+            n_sp_layers = sum(1 for v in self._layer_spikes.values() if int(v["clamped"]) > 0)
+            print(
+                f"[fitq fisher_hout] WARNING: clamped {tot_clamped}/{tot_checked} microbatch spike(s) "
+                f"across {n_sp_layers} layer(s) (> {self.spike_cap:.1f}x median, max {max_sp_ratio:.1f}x)",
+                flush=True,
+            )
+
         base_meta: dict[str, Any] = {
             "builder": FISHER_HOUT_BUILDER, "version": FISHER_HOUT_VERSION,
             "estimator": FISHER_HOUT_ESTIMATOR, "probes": self.n_probes, "labels_k": 1,
@@ -480,6 +581,7 @@ class FisherHoutAccumulator:
             sig = {**base_meta, "rows": self.B_all, "rows_sha256": self.full_rows_sha}
             man: dict[str, Any] = {
                 **sig, "probe_scaled": True, "row0": 0, "files": files_sorted, "commit": commit,
+                "spike_guard": spike_guard_meta,
                 "labels": {
                     "trunk": (
                         f"row r: P={self.n_probes} Rademacher Hutchinson Fisher probes "
@@ -506,6 +608,7 @@ class FisherHoutAccumulator:
                 "rows": self.B_shard, "total_rows": self.B_all, "rows_sha256": self.shard_rows_sha,
                 "full_rows_sha256": self.full_rows_sha, "row_global_ids": list(self.my_pos),
                 "n_layers": self.n_layers, "files": files_sorted, "commit": commit,
+                "spike_guard": spike_guard_meta,
                 "arithmetic": arith_desc, "arith": dict(self.arith) if self.arith else None,
                 "kl_mask_sha256": self.full_kl_sha, "valid_mask_sha256": self.full_vm_sha,
                 "width_map_sha256": self.wm_sha,
@@ -756,6 +859,14 @@ def merge_fisher_hout_shards(
         "arithmetic": f"{ref.get('arithmetic', '')}; shards summed in rank order (merge)",
         "signature": sig,
     }
+    sg_list = [m.get("spike_guard") for _, m in pairs if isinstance(m.get("spike_guard"), dict)]
+    if sg_list:
+        man_out["spike_guard"] = {
+            "cap_mult": float(sg_list[0].get("cap_mult", DEFAULT_HOUT_SPIKE_CAP)),
+            "clamped_microbatches": sum(int(s.get("clamped_microbatches", 0)) for s in sg_list),
+            "total_microbatches": sum(int(s.get("total_microbatches", 0)) for s in sg_list),
+            "max_ratio": round(max((float(s.get("max_ratio", 0.0)) for s in sg_list), default=0.0), 2),
+        }
     for opt in ("kl_mask_sha256", "valid_mask_sha256", "width_map_sha256"):
         if ref.get(opt) is not None:
             sig[opt] = man_out[opt] = ref[opt]

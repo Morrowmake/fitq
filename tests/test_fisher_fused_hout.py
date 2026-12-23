@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import pytest
@@ -474,3 +475,228 @@ def test_fused_hout_skips_plain8_pinned_roles_by_default():
     assert not _keep_fused_hout_linear(arch, 0, "self_attn.indexer.wk", None)
     assert _keep_fused_hout_linear(arch, 0, "self_attn.q_proj", None)
     assert _keep_fused_hout_linear(arch, 0, "mlp.shared_expert.down_proj", None)
+
+
+def test_shard_invariant_fwd_and_bwd_batching_and_ieee_fp32(tmp_path: Path, monkeypatch):
+    """2-shard vs 3-shard execute identical fwd+bwd microbatches (0.0 diff) and enforce+restore IEEE FP32."""
+    from fitq.budget.fisher_math import merge_fisher_shards
+    from fitq.budget.fisher_sens import _choose_fisher_fwd_bs, _shard_whole_batch_positions
+    from fitq.budget.sens_fast import align_chunk_and_fwd_bs, choose_fisher_shard_block
+    from fitq.convert.runtime.compat import restore_fp32_state, save_fp32_state, set_ieee_fp32
+
+    # 1. Pure batch-partition invariance across 2/3/4/8 GPUs for 64 GiB MoE (fwd_bs=8, bwd_bs=4)
+    dev_cuda = torch.device("cuda", 0)
+    expected_fwd_batches = {tuple(range(b0, b0 + 8)) for b0 in range(0, 256, 8)}
+    expected_bwd_batches = {tuple(range(b0, b0 + 4)) for b0 in range(0, 256, 4)}
+    for sh_num in (2, 3, 4, 8):
+        sb = choose_fisher_shard_block(
+            B_all=256, hw_bwd_bs=4, huge_layer_vram=False, is_moe=True,
+            sh_num=sh_num, offload_experts="auto", dev=dev_cuda,
+            fwd_bs_fn=_choose_fisher_fwd_bs, vram_total_bytes=64 << 30,
+        )
+        assert sb == 8, f"sh_num={sh_num}: expected shard_block=8, got {sb}"
+        seen_fwd, seen_bwd = set(), set()
+        for sh_idx in range(sh_num):
+            pos = _shard_whole_batch_positions(256, sh_idx, sh_num, sb)
+            # Even if RAM budget proposes chunk_rows=12, alignment keeps chunk_rows a multiple of fwd_bs=8!
+            cr, fb = align_chunk_and_fwd_bs(12, 4, 8, sb)
+            assert cr == 8 and fb == 8
+            for c0 in range(0, len(pos), cr):
+                chunk = pos[c0 : c0 + cr]
+                for i in range(0, len(chunk), fb):
+                    seen_fwd.add(tuple(chunk[i : i + fb]))
+                for i in range(0, len(chunk), 4):
+                    seen_bwd.add(tuple(chunk[i : i + 4]))
+        assert seen_fwd == expected_fwd_batches, f"sh_num={sh_num}: forward batches drifted!"
+        assert seen_bwd == expected_bwd_batches, f"sh_num={sh_num}: backward batches drifted!"
+
+    # 2. End-to-end 2-shard vs 3-shard with ragged valid_mask + FITQ_FISHER_FWD_BS=4 (bwd_bs=2) -> 0.0 diff!
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_sh23", D=32, V=64, E=4)
+    text_dir = _make_calib_dir(tmp_path / "cal_sh23", n_rows=16, seq_len=12, vocab=64, seed=41)
+    # Add ragged valid_mask lengths so partner-swaps in fwd_bs would change Si padding if sharding were misaligned
+    vm = torch.ones((16, 12), dtype=torch.bool)
+    for r_i, ln in enumerate([6, 12, 8, 10, 7, 11, 9, 12, 6, 9, 12, 8, 10, 7, 12, 8]):
+        vm[r_i, ln:] = False
+    torch.save(vm, text_dir / "valid_mask.pt")
+
+    monkeypatch.setenv("FITQ_FISHER_FWD_BS", "4")
+    monkeypatch.setenv("FITQ_FISHER_BWD_BS", "2")
+
+    # Check IEEE FP32 enforcement & restoration on exit, plus record exact (fwd, bwd) batch shapes & token IDs
+    orig_fp32 = save_fp32_state()
+    seen_inside: list[dict[str, str]] = []
+    orig_set_ieee = set_ieee_fp32
+
+    def _spy_ieee(set_: bool = True):
+        res = orig_set_ieee(set_=set_)
+        if set_:
+            seen_inside.append(dict(res))
+        return res
+
+    monkeypatch.setattr("fitq.budget.fisher_sens.set_ieee_fp32", _spy_ieee)
+
+    from fitq.convert import runner as _runner_mod
+    orig_run_app = _runner_mod.run_app
+    batch_log: dict[int, dict[str, set[tuple]]] = {2: {"fwd": set(), "bwd": set()}, 3: {"fwd": set(), "bwd": set()}}
+    cur_sh_num = [2]
+
+    def _spy_run_app(arch, lmod, l_i, xb, mb_ids, app_idx, is_looped):
+        key = "bwd" if torch.is_grad_enabled() else "fwd"
+        sig = (int(l_i), tuple(int(x) for x in mb_ids[:, 0].tolist()), int(mb_ids.shape[1]))
+        batch_log[cur_sh_num[0]][key].add(sig)
+        return orig_run_app(arch, lmod, l_i, xb, mb_ids, app_idx, is_looped)
+
+    monkeypatch.setattr(_runner_mod, "run_app", _spy_run_app)
+
+    merged_by_n: dict[int, tuple[dict, Path]] = {}
+    for sh_num in (2, 3):
+        cur_sh_num[0] = sh_num
+        sh_jsons, sh_houts = [], []
+        for s in range(sh_num):
+            s_out = tmp_path / f"sh{sh_num}_s{s}"
+            h_out = tmp_path / f"sh{sh_num}_h{s}"
+            run_fisher_sensitivity(
+                model_dir, text_dir, s_out,
+                device="cpu", max_rows=16, max_tokens=12, n_probes=2, seed=9,
+                shard=f"{s}/{sh_num}", emit_hout=h_out, hout_sums="ieee",
+            )
+            sh_jsons.append(s_out / f"shard_{s}_of_{sh_num}.json")
+            sh_houts.append(h_out)
+        m_sens = tmp_path / f"merged_sens_{sh_num}"
+        m_hout = tmp_path / f"merged_hout_{sh_num}"
+        merge_fisher_shards(sh_jsons, m_sens)
+        sens_doc = json.loads((m_sens / "sensitivity.json").read_text(encoding="utf-8"))
+        merge_fisher_hout_shards(sh_houts, m_hout)
+        merged_by_n[sh_num] = (sens_doc, m_hout)
+
+    assert len(seen_inside) == 5  # 2 shards + 3 shards all invoked set_ieee_fp32(set_=True)
+    assert all(all(v == "ieee" for v in d.values()) for d in seen_inside)
+    assert save_fp32_state() == orig_fp32
+    restore_fp32_state(orig_fp32)
+
+    # Exact forward AND backward micro-batch identity (same sibling rows + identical Si padding!)
+    assert batch_log[2]["fwd"] == batch_log[3]["fwd"] and len(batch_log[2]["fwd"]) == 8  # 2 layers x 4 batches of 4
+    assert batch_log[2]["bwd"] == batch_log[3]["bwd"] and len(batch_log[2]["bwd"]) == 16  # 2 layers x 8 batches of 2
+
+    s2, h2_dir = merged_by_n[2]
+    s3, h3_dir = merged_by_n[3]
+    for uid, v2 in s2["units"].items():
+        v3 = s3["units"][uid]
+        if ".experts." not in uid:
+            assert v2 == v3, f"dense unit {uid} drifted between 2-shard and 3-shard!"
+        else:
+            for w in v2:
+                a, b = float(v2[w]), float(v3[w])
+                assert abs(a - b) <= 1e-9 + 1e-6 * abs(a), f"expert unit {uid}[{w}] drifted: {a} vs {b}"
+    hs2, hs3 = HoutSource(h2_dir, legacy=False), HoutSource(h3_dir, legacy=False)
+    for l in range(2):
+        d2, d3 = hs2.layer(l)["dense"], hs3.layer(l)["dense"]
+        assert set(d2.keys()) == set(d3.keys())
+        for k in d2:
+            rel_diff = float((d2[k].float() - d3[k].float()).abs().max().item()) / max(
+                float(d2[k].float().abs().max().item()), 1e-12
+            )
+            assert rel_diff < 1e-6, f"L{l}.{k}: 2-shard vs 3-shard H_out rel_diff={rel_diff}"
+
+
+def test_catastrophe_spike_guard_preserves_normal_and_clamps_500x_spike(tmp_path: Path, monkeypatch, capsys):
+    """Normal 1x-10x microbatches are 0-bit untouched; planted 500x rank-1 spike hijacks cap=0 but cap=25 keeps cos > 0.98."""
+    from fitq.budget.fisher_hout import FisherHoutAccumulator, resolve_hout_spike_cap
+
+    class _DummyArch:
+        n_layers = 1
+        no_grad_linears = ()
+        st = None
+        def identity(self):
+            return {"model_type": "dummy", "layers": 1}
+
+    class _SingleLinear(nn.Module):
+        def __init__(self, d: int):
+            super().__init__()
+            self.proj = nn.Linear(d, d, bias=False)
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return self.proj(x)
+
+    D = 16
+    torch.manual_seed(123)
+    mod = _SingleLinear(D)
+    cal = tmp_path / "cal_sp"
+    cal.mkdir()
+    ids = torch.zeros((4, 4), dtype=torch.int64)
+
+    # Generate 180 clean microbatches spanning 1x..10x energy along a structured low-rank subspace (dim 0..3),
+    # plus 2 zero-energy (masked) microbatches to prove zeros never poison running_med.
+    gen = torch.Generator().manual_seed(77)
+    clean_grads: list[torch.Tensor] = []
+    mults = [1.0, 1.0, 1.0, 1.0, 2.0, 4.0, 8.0, 10.0, 1.0, 3.0, 5.0, 10.0]
+    for i in range(180):
+        g = torch.zeros((4, 4, D), dtype=torch.float32)
+        g[..., :4] = torch.randn((4, 4, 4), generator=gen)
+        # Normalize exact per-token energy to mults[i % len(mults)]
+        cur_e = float(g.pow(2).sum().item()) / 16.0
+        g = g * math.sqrt(mults[i % len(mults)] / cur_e)
+        clean_grads.append(g)
+    # Insert 2 zero-energy (kl_mask=False) microbatches mid-stream
+    clean_grads.insert(10, torch.zeros((4, 4, D), dtype=torch.float32))
+    clean_grads.insert(20, torch.zeros((4, 4, D), dtype=torch.float32))
+
+    # Planted 500x rank-1 orthogonal catastrophe spike (along dim 15, completely orthogonal to clean subspace 0..3!)
+    u_spike = torch.zeros((D,), dtype=torch.float32)
+    u_spike[-1] = 1.0
+    g_spike = u_spike.view(1, 1, D).expand(4, 4, D).clone()
+    # Set exact per-token energy to 500.0 * median(~2.5) = 1250.0 -> ~500x median!
+    g_spike = g_spike * math.sqrt(1250.0)
+
+    def _run_acc(out_d: Path, grads: list[torch.Tensor], cap: float | None) -> tuple[torch.Tensor, dict]:
+        acc = FisherHoutAccumulator(
+            out_d, arch=_DummyArch(), ids_all=ids, text_dir=cal,
+            n_probes=1, seed=0, sh_idx=0, sh_num=1, my_pos=[0, 1, 2, 3], sums="ieee",
+            spike_cap=cap,
+        )
+        acc.begin_chunk(0, 4, 4, [(0, 0)])
+        acc.begin_layer(0, mod)
+        for g_out in grads:
+            x = torch.randn(4, 4, D, requires_grad=True)
+            hs = acc.attach_microbatch_hooks([0], None, has_pad=False, layer_input=x)
+            try:
+                y = mod(x)
+                torch.autograd.grad(y, (x,), grad_outputs=g_out)
+            finally:
+                for h in hs:
+                    h.remove()
+        acc.end_layer(0)
+        acc.commit_chunk_after_ckpt()
+        mp = acc.finalize()
+        man = json.loads(mp.read_text(encoding="utf-8"))
+        H = HoutSource(out_d, legacy=False).layer(0)["dense"]["proj"].double()
+        return H, man
+
+    # 1. Normal 1x..10x stream: cap=25.0 MUST be 0-bit identical to cap=0.0 (disabled), 0 clamped!
+    H_clean_off, man_off = _run_acc(tmp_path / "h_clean_off", clean_grads, cap=0.0)
+    H_clean_on, man_on = _run_acc(tmp_path / "h_clean_on", clean_grads, cap=25.0)
+    assert torch.equal(H_clean_off, H_clean_on), "normal 1x..10x microbatches must be 0-bit untouched by cap=25!"
+    assert man_on["spike_guard"]["clamped_microbatches"] == 0
+
+    # 2. Planted-fault control (cap=0 via env var): 500x rank-1 spike MUST hijack H_out (cos < 0.35)!
+    spiked_grads = [*clean_grads, g_spike]
+    monkeypatch.setenv("FITQ_FUSED_HOUT_SPIKE_CAP", "0")
+    assert resolve_hout_spike_cap() == 0.0
+    H_uncapped, _ = _run_acc(tmp_path / "h_spiked_off", spiked_grads, cap=None)
+    cos_uncapped = float((H_clean_off * H_uncapped).sum() / (H_clean_off.norm() * H_uncapped.norm()))
+    assert cos_uncapped < 0.35, f"planted 500x spike control should hijack uncapped H_out, got cos={cos_uncapped:.4f}"
+
+    # 3. Guarded (default cap=25): clamps the single 500x spike, logs warning, preserves cos > 0.98!
+    monkeypatch.delenv("FITQ_FUSED_HOUT_SPIKE_CAP", raising=False)
+    capsys.readouterr()
+    H_guarded, man_guarded = _run_acc(tmp_path / "h_spiked_on", spiked_grads, cap=None)
+    out_txt = capsys.readouterr().out
+    assert "WARNING: L00 clamped 1/" in out_txt
+    assert man_guarded["spike_guard"]["clamped_microbatches"] == 1
+    assert man_guarded["spike_guard"]["max_ratio"] > 400.0
+    cos_guarded = float((H_clean_off * H_guarded).sum() / (H_clean_off.norm() * H_guarded.norm()))
+    assert cos_guarded > 0.98, f"cap=25 spike guard should preserve cos > 0.98, got {cos_guarded:.4f}"
+
+    # 4. Invalid env value refuses loudly
+    monkeypatch.setenv("FITQ_FUSED_HOUT_SPIKE_CAP", "-5")
+    with pytest.raises(FisherSensitivityError, match="finite and >= 0"):
+        resolve_hout_spike_cap()
