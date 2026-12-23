@@ -198,6 +198,9 @@ def _build_header_stub_for_settings(st: fitq_settings.ModelSettings, root: Path)
     arch = st.arch
     pfx = st.prefix
     D, I, V, E, topk, n_layers = 256, 512, 512, 8, 2, 4
+    D = st.value(st.config_equals, "hidden_size", D)
+    n_layers = st.value(st.config_equals, "layers", n_layers)
+    E = st.value(st.config_equals, "num_experts", E)
     lt_keys = list((arch.get("layer_types") or {"full_attention": "create_causal_mask"}).keys())
     ltypes = [lt_keys[i % len(lt_keys)] for i in range(n_layers)]
     tc: dict = {

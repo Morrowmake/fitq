@@ -3,7 +3,7 @@
 """Model settings: ONE file per model family (``fitq/format/models/<name>.json``) that every stage reads.
 
 What a settings file holds (format ``fitq-model/1``):
-  match           model_type values of config.json this file is for; optional ``template_contains``
+  match           model_type values of config.json this file is for; optional config_equals and template_contains
   prefix          checkpoint name prefix of the text model
   roles           tensor-name -> role table ``[{role, match, kind[, layer_types]}]``, first match wins
   linear_roles    decoder-layer linear module name -> role (plus optional ``linear_roles_by_type``)
@@ -58,6 +58,10 @@ REQUIRED = ("format", "name", "match", "prefix", "roles", "linear_roles", "round
 
 class SettingsError(ValueError):
     pass
+
+
+class ConfigMismatch(ValueError):
+    """A known model type with an unsupported variant. Never fall back to heuristic planning."""
 
 
 @dataclass(frozen=True)
@@ -263,6 +267,9 @@ class ModelSettings:
         self.verified = bool(doc.get("verified", False))
         self.sha256 = hashlib.sha256(raw if raw is not None else json.dumps(doc, sort_keys=True).encode()).hexdigest()
         self.name = doc["name"]
+        self.config_equals = doc["match"].get("config_equals", {})
+        if not isinstance(self.config_equals, dict):
+            raise SettingsError(f"{path}: match.config_equals must be a mapping of config keys to values")
         self.template_contains = tuple(doc["match"].get("template_contains") or ())
         if not all(isinstance(s, str) and s for s in self.template_contains):
             raise SettingsError(f"{path}: match.template_contains must be a list of non-empty strings")
@@ -362,8 +369,13 @@ class ModelSettings:
             return self.layer_types[l]
         return (self.drafting or {}).get("layer_type")
 
+    def matches_config(self, cfg: dict) -> bool:
+        return all(key in cfg and cfg[key] == value for key, value in self.config_equals.items())
+
     def bind(self, cfg: dict) -> "ModelSettings":
         """Bind these settings to one model config dict so layer-type-dependent roles resolve."""
+        if not self.matches_config(cfg):
+            raise ConfigMismatch(f"{self.name}: expected config fields {self.config_equals}")
         if not self.by_type:
             return self
         tc = self.text_config(cfg)
@@ -523,13 +535,17 @@ def _template_holds(s: ModelSettings, model_dir) -> bool:
 
 
 def for_config(cfg: dict, model_dir=None) -> ModelSettings:
-    """Match a model settings JSON by ``model_type`` (and ``template_contains``), or fall back to generic HF."""
+    """Match by model type, optional config fields and chat template. Unknown types use generic HF."""
     mt = cfg.get("model_type")
     hits = [s for s in available() if mt in s.model_types]
     if not hits:
         if mt:
             return generic_hf_settings(mt, cfg, model_dir=model_dir).bind(cfg)
         raise SettingsError("config.json has no model_type; add a model settings JSON or pass --model-settings FILE")
+    variants = [s for s in hits if s.matches_config(cfg)]
+    if not variants:
+        raise ConfigMismatch(f"model_type {mt!r}: expected one of {[s.config_equals for s in hits]}")
+    hits = variants
     pick = [s for s in hits if _template_holds(s, model_dir)] or [s for s in hits if not s.template_contains]
     if not pick:
         raise SettingsError(f"model_type {mt!r}: only {[s.path.name for s in hits]} match it, by chat-template "
@@ -547,14 +563,16 @@ def for_model(model_dir, file=None) -> ModelSettings:
         if d in _MODELS and _MODELS[d].path != s.path:
             raise SettingsError(f"{d}: settings {_MODELS[d].path} already in use, {s.path} given")
         if d not in _MODELS:
-            _MODELS[d] = s.bind(json.loads((d / "config.json").read_text())) if s.by_type else s
+            if s.by_type or s.config_equals:
+                s = s.bind(json.loads((d / "config.json").read_text()))
+            _MODELS[d] = s
     if d not in _MODELS:
         _MODELS[d] = for_config(json.loads((d / "config.json").read_text()), d)
     return _MODELS[d]
 
 
 __all__ = [
-    "CODE_PATHS", "CarrySpec", "DEFAULT_FP32_LEAVES", "DIR", "FORMAT", "KINDS",
+    "CODE_PATHS", "CarrySpec", "ConfigMismatch", "DEFAULT_FP32_LEAVES", "DIR", "FORMAT", "KINDS",
     "LEGACY_LAYER_TYPES", "ModelCapabilities", "ModelSettings", "REQUIRED",
     "SettingsError", "TPSpec", "available", "compute_carry_spec", "discover_family_code_paths",
     "discover_hf_classes", "evaluate", "for_config", "for_model", "generic_dense_settings",

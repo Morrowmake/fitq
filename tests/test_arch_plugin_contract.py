@@ -218,6 +218,7 @@ def test_all_registered_model_profiles_contract(tmp_path: Path):
         assert {"A_log", "dt_bias", "e_score_correction_bias"}.issubset(st.caps.fp32_leaves)
 
         cfg = _synth_config_for_settings(st)
+        cfg.update(st.config_equals)
         mdir = tmp_path / jf.stem
         mdir.mkdir()
         (mdir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
