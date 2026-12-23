@@ -105,7 +105,7 @@ def test_is_low_fp64_gpu_and_auto_routing_with_mocked_skus_cuda(monkeypatch):
         monkeypatch.setattr(
             fq_chol,
             "probe_fp64_cholesky_speed",
-            lambda _d=None, dim=768: {"dim": dim, "gpu_ms": 40.0, "cpu_ms": 8.0, "cpu_faster": True},
+            lambda _d=None, dim=4096: {"dim": dim, "gpu_ms": 40.0, "cpu_ms": 8.0, "cpu_faster": True},
         )
         assert is_low_fp64_gpu(dev) is True
         monkeypatch.setenv("FITQ_CHOLESKY_DEVICE", "auto")
@@ -127,7 +127,7 @@ def test_is_low_fp64_gpu_and_auto_routing_with_mocked_skus_cuda(monkeypatch):
     monkeypatch.setattr(
         fq_chol,
         "probe_fp64_cholesky_speed",
-        lambda _d=None, dim=768: {"dim": dim, "gpu_ms": 10.0, "cpu_ms": 30.0, "cpu_faster": False},
+        lambda _d=None, dim=4096: {"dim": dim, "gpu_ms": 10.0, "cpu_ms": 30.0, "cpu_faster": False},
     )
     monkeypatch.setenv("FITQ_CHOLESKY_DEVICE", "auto")
     assert should_use_cpu_cholesky(dev, 4096, for_async_prefetch=False) is False
@@ -140,7 +140,7 @@ def test_is_low_fp64_gpu_and_auto_routing_with_mocked_skus_cuda(monkeypatch):
     monkeypatch.setattr(
         fq_chol,
         "probe_fp64_cholesky_speed",
-        lambda _d=None, dim=768: {"dim": dim, "gpu_ms": 50.0, "cpu_ms": 10.0, "cpu_faster": True},
+        lambda _d=None, dim=4096: {"dim": dim, "gpu_ms": 50.0, "cpu_ms": 10.0, "cpu_faster": True},
     )
     assert is_low_fp64_gpu(dev) is True
     clear_cholesky_cache()
