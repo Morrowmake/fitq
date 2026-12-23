@@ -52,6 +52,10 @@ def main():
                    help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
     p.add_argument("--no-mtp", action="store_true",
                    help="skip MTP/drafter H_out capture (when drafter is omitted or stored exact)")
+    p.add_argument("--emit-hin", default="auto", choices=["auto", "on", "off"],
+                   help="emit triu-packed dense H_in cache during forward pass: auto (dense models) | on | off")
+    p.add_argument("--hin-out", default=None, metavar="DIR",
+                   help="output directory for dense H_in cache (default: <out>/hin_cache)")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
     a = p.parse_args()
@@ -101,15 +105,39 @@ def main():
     chunk, cdir = hout.chunk_plan(a, arch, int(ids.shape[0]), int(ids.shape[1]), log)
     seg = hout.segment_plan(a, arch, chunk, int(ids.shape[0]), log)
     sr_emitter = emitter_from_args(a)
+    from fitq.convert.hout_hin_cache import DenseHinEmitter, resolve_model_fingerprint, should_emit_hin
+    hin_emitter = None
+    if should_emit_hin(arch, mode=a.emit_hin, shared_reduce=sr_emitter):
+        hin_dir = Path(a.hin_out) if a.hin_out is not None else (Path(a.out) / "hin_cache")
+        hin_emitter = DenseHinEmitter(
+            arch,
+            ids,
+            hin_dir,
+            Path(a.work),
+            model_id=resolve_model_fingerprint(arch, a.model),
+            row_chunk=chunk,
+            valid_mask=valid_mask,
+            text_id=text.get("text_id") if isinstance(text, dict) else None,
+            log=log,
+        )
     try:
         with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
+            if hin_emitter is not None:
+                hin_emitter.install()
             hout.build(arch, ids, Path(a.out), seed=a.seed, text=text, work_dir=Path(a.work), budget_min=a.budget_min,
                        log=log, experts=a.experts, sums=a.sums,
                        row_chunk=chunk, chunk_dir=cdir, segment=seg, kl_mask=kl_mask, width_map=a.width_map,
                        valid_mask=valid_mask, domain_scales=domain_scales, shared_reduce=sr_emitter,
                        include_mtp=not bool(a.no_mtp))
+            if hin_emitter is not None:
+                hin_emitter.finalize()
     except hout.Budget:
+        if hin_emitter is not None:
+            hin_emitter.close()
         sys.exit(3)
+    finally:
+        if hin_emitter is not None:
+            hin_emitter.close()
     if fp32_ieee(set_=False) != precision:
         sys.exit("hout_run: fp32 precision settings changed during the statistics build")
 

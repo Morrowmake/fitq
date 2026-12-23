@@ -47,7 +47,9 @@ COMP_FORMAT = "fitq.compshard/1"
 ACCUM_STATE_FILE = "accum_state.json"
 POOL_WAVE_BATCHES = 3   # mini-wave pool count publication (~15 rows <= 16 rows at calib_bs=5)
 _XSLICE_EXACT_LOCAL = threading.local()
+_XSLICE_LB_LOCAL = threading.local()
 _CAPSHARD_LOOPED_LOCAL = threading.local()
+_ETAP_BASE_LOC_FILE = "etap_base.loc"
 
 
 def is_current_slice_looped() -> bool:
@@ -164,6 +166,10 @@ def _shm_accum_dir(d: Path, plan: dict, est_bytes: int, *, shm_root: Path = Path
 
 def _accum_loc_path(d: Path) -> Path:
     return Path(d) / "accum.loc"
+
+
+def _etap_base_loc_path(d: Path) -> Path:
+    return Path(d) / _ETAP_BASE_LOC_FILE
 
 
 _REDUCE_CHUNK_ELEMS = 32 * 1024 * 1024   # 256 MiB fp64 streaming buffer (pinned on CUDA)
@@ -426,20 +432,21 @@ def reduce_slice_stats(d: Path, plan: dict, j: int, hooks, utap=None) -> Path | 
 def cleanup_accum(d: Path) -> None:
     """Delete the shared Gram accumulator (whether in `/dev/shm` or under `d / 'accum'`) and its locator file."""
     d = Path(d)
-    loc_p = _accum_loc_path(d)
-    if loc_p.exists():
-        try:
-            adir = Path(loc_p.read_text().strip())
-            if adir.name.startswith("fitq-"):
-                from fitq.convert.runtime.ux import unregister_shm_cleanup_path
+    for loc_p in (_accum_loc_path(d), _etap_base_loc_path(d)):
+        if loc_p.exists():
+            try:
+                adir = Path(loc_p.read_text().strip())
+                if adir.name.startswith("fitq-"):
+                    from fitq.convert.runtime.ux import unregister_shm_cleanup_path
 
-                unregister_shm_cleanup_path(adir)
-            if adir.exists():
-                shutil.rmtree(adir, ignore_errors=True)
-        except OSError:
-            pass
-        loc_p.unlink(missing_ok=True)
+                    unregister_shm_cleanup_path(adir)
+                if adir.exists():
+                    shutil.rmtree(adir, ignore_errors=True)
+            except OSError:
+                pass
+            loc_p.unlink(missing_ok=True)
     shutil.rmtree(d / "accum", ignore_errors=True)
+    shutil.rmtree(d / "etap_base", ignore_errors=True)
     (d / ".accum.corrupt").unlink(missing_ok=True)
 
 
@@ -603,13 +610,35 @@ def cross_slice_pool_met(
                 except Exception:
                     pass
 
+    def _cur_base_lb() -> torch.Tensor:
+        lb_b = own_pool_counts.clone()
+        for t in base_map.values():
+            lb_b += t
+        return lb_b
+
     _scan_base()
-    # On pool batch 0 with k > 1, wait briefly (<= 2s) if sibling base_counts are almost done so slice 0
-    # immediately knows exact serial counts (0 pool spill) and all slices skip pool if base already met stop_at.
+    # On pool batch 0 with k > 1, wait for any actively running sibling slices (live "busy" claims) to
+    # finish base_counts so fast GPUs never silently time out after 2s and spill surplus pool shards.
+    # Deadlock-free when k > num_gpus (only waits on slices with a live busy claim) and 0ms in serial tests.
     if batch_no == 0 and k > 1 and len(base_map) < k and d.is_dir():
+        from fitq.convert.runtime.workers import claim_owner
+
+        try:
+            sync_timeout = float(os.environ.get("FITQ_BASE_COUNTS_SYNC_TIMEOUT", "180.0"))
+        except ValueError:
+            sync_timeout = 180.0
         t_wait = time.monotonic()
-        while len(base_map) < k and (time.monotonic() - t_wait) < 2.0:
-            time.sleep(0.02)
+        while len(base_map) < k and (time.monotonic() - t_wait) < sync_timeout:
+            if int(_cur_base_lb().min()) >= int(stop_at):
+                break
+            missing = [p for p in range(k) if p not in base_map]
+            any_live_sibling = any(
+                (d / f"s{p:03d}.claim").is_file() and claim_owner(d / f"s{p:03d}.claim") == "busy"
+                for p in missing
+            )
+            if not any_live_sibling:
+                break
+            time.sleep(0.05)
             _scan_base()
 
     for p in range(j):
@@ -653,6 +682,7 @@ def cross_slice_pool_met(
             lb += pool_map[p][0]
         elif p in prog_map:
             lb += prog_map[p]
+    _XSLICE_LB_LOCAL.value = (d, int(j), lb.clone())
     return int(lb.min()) >= int(stop_at)
 
 
@@ -684,7 +714,21 @@ def _accum_healthy_for_resume(d: Path, plan: dict) -> bool:
         if obj.get("reduced"):
             reduced_slices.add(j)
     if not reduced_slices:
+        if _etap_base_loc_path(d).exists():
+            try:
+                bdir = Path(_etap_base_loc_path(d).read_text().strip())
+                if not bdir.is_dir() or any(bdir.glob("*.dirty")):
+                    return False
+            except OSError:
+                return False
         return not _accum_loc_path(d).exists()
+    if _etap_base_loc_path(d).exists():
+        try:
+            bdir = Path(_etap_base_loc_path(d).read_text().strip())
+            if not bdir.is_dir() or any(bdir.glob("*.dirty")):
+                return False
+        except OSError:
+            return False
     loc_p = _accum_loc_path(d)
     if not loc_p.exists():
         return False
@@ -777,6 +821,194 @@ def spill_dirs_used(d: Path, plan: dict) -> set:
     return used
 
 
+def _base_counts_lower_bound(d: Path | None, plan: dict | None, j: int | None, own_base_n: torch.Tensor) -> torch.Tensor:
+    """Strict componentwise lower bound on total base counts across slices ``0..k-1``."""
+    lb = own_base_n.detach().to(device="cpu", dtype=torch.long).clone()
+    if d is None or plan is None or j is None:
+        return lb
+    k = int(plan.get("k", 1))
+    pid = plan_id(plan)
+    for p in range(k):
+        if p == int(j):
+            continue
+        bp = base_counts_path(Path(d), p)
+        if not bp.is_file():
+            continue
+        try:
+            obj = torch.load(bp, map_location="cpu", weights_only=False)
+            if isinstance(obj, dict) and obj.get("plan") in (None, pid) and isinstance(obj.get("counts"), torch.Tensor):
+                cnt = obj["counts"].to(dtype=torch.long)
+                if cnt.shape == lb.shape:
+                    lb += cnt
+        except Exception:
+            pass
+    return lb
+
+
+def reduce_online_base_gram(
+    d: Path,
+    plan: dict,
+    j: int,
+    on,
+    spill_dir: Path | None = None,
+    *,
+    n_stripes: int | None = None,
+) -> dict:
+    """Reduce slice ``j``'s online FP64 expert base Grams IN-PLACE into one shared striped mmap.
+
+    Uses matrix-aligned deterministic stripes with per-stripe POSIX ``flock`` + ``.dirty`` crash sentinels,
+    staggered across slices ``j`` so all K GPUs reduce disjoint stripes simultaneously with zero lock
+    contention and 1x (not Kx) ``/dev/shm`` footprint.
+    """
+    import fcntl
+    from fitq.convert.expert_tap_fast import (
+        _ETAP_SHM_LOC_NAME,
+        _mmap_triu_bin,
+        _triu_layout,
+        _triu_stripe_plan,
+        open_etap_triu_bin,
+    )
+
+    d = Path(d)
+    d.mkdir(parents=True, exist_ok=True)
+    pid_hash = plan_id(plan)
+    E, D, I = int(on.E), int(on.D), int(on.I)
+    _, _, tot_elems = _triu_layout(E, D, I)
+    k_slices = max(1, int(plan.get("k", 1)))
+    eff_stripes = max(1, min(16, max(8, k_slices * 2))) if n_stripes is None else max(1, int(n_stripes))
+    stripe_plan = _triu_stripe_plan(E, D, I, eff_stripes)
+    n_st = len(stripe_plan)
+    on.flush()
+
+    # 1. Fast metadata/file init under .etap_base.lock
+    with open(d / ".etap_base.lock", "a") as mlk:
+        fcntl.flock(mlk, fcntl.LOCK_EX)
+        try:
+            if read_accum_state(d) != AccumState.ACTIVE:
+                raise AccumCorruptError(f"{d}: shared Gram accumulator is {read_accum_state(d).value} (not active)")
+            loc_p = _etap_base_loc_path(d)
+            if loc_p.exists():
+                bdir = Path(loc_p.read_text().strip())
+                in_shm = bdir.name.startswith("fitq-")
+                if in_shm and bdir.is_dir():
+                    from fitq.convert.runtime.ux import register_shm_owner
+
+                    register_shm_owner(bdir, kind="etap")
+                bp = bdir / "etap_base.bin"
+            else:
+                tag = f"baseacc_{plan['sig'][:8]}_L{plan['layer']:03d}_{pid_hash[:8]}"
+                fallback_dir = d / "etap_base"
+                bdir, bp, in_shm, mm_init = open_etap_triu_bin(fallback_dir, "etap_base.bin", tot_elems, torch.float64, tag)
+                del mm_init
+                ltmp = loc_p.with_name(f"{loc_p.name}.{os.getpid()}.tmp")
+                try:
+                    ltmp.write_text(str(bdir))
+                    os.replace(ltmp, loc_p)
+                except BaseException:
+                    ltmp.unlink(missing_ok=True)
+                    raise
+                if in_shm and spill_dir is not None:
+                    spill_dir.mkdir(parents=True, exist_ok=True)
+                    (spill_dir / f"baseacc.{_ETAP_SHM_LOC_NAME}").write_text(str(bdir), encoding="utf-8")
+
+            meta_p = bdir / "meta.json"
+            if meta_p.exists():
+                meta = json.loads(meta_p.read_text())
+                if (
+                    meta.get("plan") != pid_hash
+                    or int(meta.get("E", -1)) != E
+                    or int(meta.get("D", -1)) != D
+                    or int(meta.get("I", -1)) != I
+                ):
+                    raise AccumCorruptError(f"{bdir}: shared base_gram accumulator plan/shape mismatch")
+                n_st = int(meta["n_stripes"])
+                stripe_plan = _triu_stripe_plan(E, D, I, n_st)
+                already_done = int(j) in meta["slices"]
+            else:
+                meta = {
+                    "format": FORMAT,
+                    "plan": pid_hash,
+                    "E": E,
+                    "D": D,
+                    "I": I,
+                    "dtype": "float64",
+                    "n_stripes": n_st,
+                    "slices": [],
+                }
+                mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
+                mtmp.write_text(json.dumps(meta))
+                os.replace(mtmp, meta_p)
+                already_done = False
+        finally:
+            fcntl.flock(mlk, fcntl.LOCK_UN)
+
+    # 2. Staggered parallel per-stripe FP64 in-place reduction
+    if not already_done and n_st > 0:
+        mm = _mmap_triu_bin(bp, tot_elems, torch.float64, shared=True, create_zero=False)
+        try:
+            rot = (int(j) * n_st) // k_slices
+            order = list(range(rot, n_st)) + list(range(0, rot))
+            for si in order:
+                s0, s1, items = stripe_plan[si]
+                with open(bdir / f"stripe_{si:03d}.lock", "a") as slk:
+                    fcntl.flock(slk, fcntl.LOCK_EX)
+                    try:
+                        sdirty = bdir / f"stripe_{si:03d}.dirty"
+                        if sdirty.exists():
+                            raise AccumCorruptError(f"{bdir}/stripe_{si:03d}: base_gram stripe left dirty by crashed worker")
+                        sl_p = bdir / f"stripe_{si:03d}.slices.json"
+                        done_s = json.loads(sl_p.read_text()) if sl_p.exists() else []
+                        if int(j) not in done_s:
+                            sdirty.write_text(f"{os.getpid()}\n")
+                            on.pack_stripe_to_host(mm[s0:s1], items, add_inplace=(len(done_s) > 0))
+                            done_s.append(int(j))
+                            stmp = sl_p.with_name(f"{sl_p.name}.{os.getpid()}.tmp")
+                            stmp.write_text(json.dumps(done_s))
+                            os.replace(stmp, sl_p)
+                            sdirty.unlink(missing_ok=True)
+                    finally:
+                        fcntl.flock(slk, fcntl.LOCK_UN)
+        finally:
+            del mm
+
+        with open(d / ".etap_base.lock", "a") as mlk:
+            fcntl.flock(mlk, fcntl.LOCK_EX)
+            try:
+                meta_p = bdir / "meta.json"
+                meta = json.loads(meta_p.read_text())
+                if int(j) not in meta["slices"]:
+                    meta["slices"].append(int(j))
+                    mtmp = meta_p.with_name(f"meta.json.{os.getpid()}.tmp")
+                    mtmp.write_text(json.dumps(meta))
+                    os.replace(mtmp, meta_p)
+            finally:
+                fcntl.flock(mlk, fcntl.LOCK_UN)
+
+    out_meta = {
+        "bin": str(bp),
+        "E": E,
+        "D": D,
+        "I": I,
+        "dtype": "float64",
+        "N": int(on.N),
+        "Wsum": on.Wsum,
+        "gsum": on.gsum.detach().cpu().clone(),
+        "n": on.n.detach().cpu().clone(),
+        "shared_accum": True,
+        "accum_dir": str(bdir),
+        "n_stripes": n_st,
+        "slice": int(j),
+        "in_shm": bool(in_shm),
+    }
+    if in_shm:
+        out_meta["shm_dir"] = str(bdir)
+    if on.ad_cap > 0:
+        out_meta["ad_tok"] = on.ad_tok.detach().cpu().clone()
+        if on.ad_wsum is not None:
+            out_meta["ad_wsum"] = on.ad_wsum.detach().cpu().clone()
+    return out_meta
+
+
 class CallLog:
     """A slice's per-batch record of its ExpertRecorder: before(): the recorder's own test, made before the batch's
     forward, whether it will take the batch's expert call; after(part): exactly that many calls were recorded (one
@@ -798,6 +1030,7 @@ class CallLog:
         if recd is not None and getattr(recd, "_online", None) is not None:
             recd._in_capshard = True
             recd._spill_this_call = False
+            recd._spill_counts_lb = None
             recd._on_stop_at_cb = self._on_stop_at
 
     def check_replay(self):
@@ -836,6 +1069,48 @@ class CallLog:
         if r is None or r._online is None or (r._online.N == 0 and int(r._online.n.sum().item()) == 0):
             return None
         on = r._online
+        if (
+            kind == "base"
+            and self.directory is not None
+            and self.plan is not None
+            and self.index is not None
+            and int(self.plan.get("k", 1)) > 1
+        ):
+            meta = reduce_online_base_gram(self.directory, self.plan, int(self.index), on, spill_dir=r._online_spill)
+            if meta.get("in_shm") and meta.get("shm_dir"):
+                self._online_shm_dirs.append(Path(meta["shm_dir"]))
+            return meta
+        if kind == "pool" and self.plan is not None and self.plan.get("stop_at") is not None:
+            stop_at = int(self.plan["stop_at"])
+            own_base_n = (
+                self._online_base_meta["n"]
+                if (self._online_base_meta is not None and isinstance(self._online_base_meta.get("n"), torch.Tensor))
+                else torch.zeros(on.E, dtype=torch.long)
+            )
+            lb = _base_counts_lower_bound(self.directory, self.plan, self.index, own_base_n)
+            n_pool_cpu = on.n.detach().cpu().to(dtype=torch.long)
+            sparse_ids = [e for e in range(on.E) if int(lb[e]) < stop_at and int(n_pool_cpu[e]) > 0]
+            nd, ni, _ = _triu_layout(on.E, on.D, on.I)
+            tot_sparse = len(sparse_ids) * (nd + ni)
+            if tot_sparse > 0:
+                tag = f"cap_pool_{os.getpid()}_{time.time_ns()}"
+                store_dir, bp, in_shm, mm = open_etap_triu_bin(
+                    r._online_spill, "pool_gram.bin", tot_sparse, torch.float32, tag
+                )
+            else:
+                store_dir = Path(r._online_spill) if r._online_spill is not None else Path(self.directory or ".")
+                bp = store_dir / f"pool_gram.{os.getpid()}.{time.time_ns()}.bin"
+                in_shm = False
+                mm = None
+            meta = on.write_packed_sparse_bin(bp, sparse_ids, dtype=torch.float32, mm=mm)
+            meta["in_shm"] = bool(in_shm)
+            if in_shm:
+                meta["shm_dir"] = str(store_dir)
+                self._online_shm_dirs.append(store_dir)
+                if r._online_spill is not None:
+                    r._online_spill.mkdir(parents=True, exist_ok=True)
+                    (r._online_spill / f"pool.{_ETAP_SHM_LOC_NAME}").write_text(str(store_dir), encoding="utf-8")
+            return meta
         _, _, tot_elems = _triu_layout(on.E, on.D, on.I)
         tag = f"cap_{kind}_{os.getpid()}_{time.time_ns()}"
         # Pack per-slice Gram sums in FP32 (already accumulated in FP64 on GPU): 2x smaller shm & D2H,
@@ -876,6 +1151,18 @@ class CallLog:
                     r._spill_this_call = True
                 else:
                     r._spill_this_call = False
+                if r._spill_this_call:
+                    lb_rec = getattr(_XSLICE_LB_LOCAL, "value", None)
+                    if (
+                        lb_rec is not None
+                        and self.directory is not None
+                        and self.index is not None
+                        and lb_rec[0] == self.directory
+                        and lb_rec[1] == int(self.index)
+                    ):
+                        r._spill_counts_lb = lb_rec[2]
+                    else:
+                        r._spill_counts_lb = None
                 self.check_replay()
             self.takes = bool(r.on) and (r.stop_at is None or int(r.counts.min()) < r.stop_at)
             self.c0, self.n0 = len(r.per_call), r.ntok
@@ -903,6 +1190,7 @@ def partial(plan: dict, j: int, hooks, recd, log: CallLog, spill: Path | None, *
     from fitq.convert.expert_tap_fast import ONLINE_GRAM_FORMAT
 
     _CAPSHARD_LOOPED_LOCAL.value = False
+    _XSLICE_LB_LOCAL.value = None
     kb = len(log.ntok["base"])
     pc = recd.per_call if recd is not None else []
     calls = None
@@ -1097,7 +1385,8 @@ def finalize_reduced(d, plan, dev, parts, experts, capd, stop_at):
     # Budget for mapped reads, a full precision tail, dense expansion and other host work.
     adir = Path(_accum_loc_path(d).read_text().strip())
     dense = sum(p.stat().st_size for p in adir.glob("*.bin"))
-    required = (8 << 30) + 4 * dense + out_bytes + sum(Path(m["bin"]).stat().st_size for m in sources)
+    uniq_src_bins = {Path(m["bin"]) for m in sources if m.get("bin")}
+    required = (8 << 30) + 4 * dense + out_bytes + sum(p.stat().st_size for p in uniq_src_bins if p.exists())
     if (host_ram_status_bytes()[2] or 0) < required:
         return finalize_accum(d, plan, dev), None
     recd = merge_routing(parts, int(experts), stop_at)
@@ -1117,7 +1406,13 @@ def finalize_reduced(d, plan, dev, parts, experts, capd, stop_at):
         _unlink_online_meta(pending)
         raise
     cleanup_accum(d)
+    seen_bins: set[str] = set()
     for m in sources:
+        bp_s = str(m.get("bin") or "")
+        if bp_s and bp_s in seen_bins:
+            continue
+        if bp_s:
+            seen_bins.add(bp_s)
         _unlink_online_meta(m)
     return hres, recd
 
@@ -1271,36 +1566,130 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
     import numpy as np
     from concurrent.futures import ThreadPoolExecutor
 
+    # Validate & deduplicate shared in-place striped base_gram accumulators (1x file instead of Kx).
+    shared_base_metas = [m for m in base_metas if m.get("shared_accum")]
+    uniq_base_metas: list[dict] = []
+    shared_accum_meta: dict | None = None
+    if shared_base_metas:
+        seen_shared_dirs: dict[str, set[int]] = {}
+        for m in shared_base_metas:
+            bdir = Path(m["accum_dir"])
+            bkey = str(bdir)
+            if bkey not in seen_shared_dirs:
+                seen_shared_dirs[bkey] = set()
+                uniq_base_metas.append(m)
+                if shared_accum_meta is None:
+                    shared_accum_meta = m
+            seen_shared_dirs[bkey].add(int(m["slice"]))
+        for bkey, need_sl in seen_shared_dirs.items():
+            bdir = Path(bkey)
+            if any(bdir.glob("*.dirty")):
+                raise AccumCorruptError(f"{bdir}: shared base_gram accumulator has dirty stripe(s)")
+            meta_p = bdir / "meta.json"
+            if not meta_p.is_file():
+                raise AccumCorruptError(f"{bdir}: missing meta.json in shared base_gram accumulator")
+            bmeta = json.loads(meta_p.read_text())
+            if not need_sl.issubset(set(bmeta.get("slices", []))):
+                raise AccumCorruptError(f"{bdir}: shared base_gram missing slices {sorted(need_sl - set(bmeta.get('slices', [])))}")
+            n_st = int(bmeta.get("n_stripes", 0))
+            for si in range(n_st):
+                sl_p = bdir / f"stripe_{si:03d}.slices.json"
+                if not sl_p.is_file() or not need_sl.issubset(set(json.loads(sl_p.read_text()))):
+                    raise AccumCorruptError(f"{bdir}/stripe_{si:03d}: incomplete slice set")
+        for m in base_metas:
+            if not m.get("shared_accum"):
+                uniq_base_metas.append(m)
+    else:
+        uniq_base_metas = base_metas
+
+    # Validate sparse pool_grams fail-closed: every active needed expert MUST be present in sparse_ids.
+    pool_srcs: list[tuple[np.memmap | None, list[bool] | None, dict[int, int] | None, int]] = []
+    for m, mask_l in pool_metas_with_mask:
+        if m.get("sparse"):
+            if mask_l is None:
+                raise AccumCorruptError("sparse pool_gram cannot be merged without a coverage mask")
+            s_ids = [int(e) for e in m.get("sparse_ids", ())]
+            s_pos = {e: idx for idx, e in enumerate(s_ids)}
+            pg_n = m["n"].to(dtype=torch.long)
+            missing_e = [e for e in range(E) if mask_l[e] and int(pg_n[e]) > 0 and e not in s_pos]
+            if missing_e:
+                raise AccumCorruptError(
+                    f"sparse pool_gram missing active needed expert(s) {missing_e[:8]} (bin={m.get('bin')})"
+                )
+            k_sp = len(s_ids)
+            if k_sp == 0:
+                continue
+            sp_elems = k_sp * (nd + ni)
+            mm_sp = np.memmap(
+                str(m["bin"]),
+                dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
+                mode="r",
+                shape=(sp_elems,),
+            )
+            pool_srcs.append((mm_sp, mask_l, s_pos, k_sp))
+        else:
+            mm_dn = np.memmap(
+                str(m["bin"]),
+                dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
+                mode="r",
+                shape=(tot_elems,),
+            )
+            pool_srcs.append((mm_dn, mask_l, None, 0))
+
+    full_pool_srcs = [s for s, m, sp, _k in pool_srcs if m is None and sp is None and s is not None]
+    masked_pool_srcs = [(s, m, sp, k_sp) for s, m, sp, k_sp in pool_srcs if m is not None and s is not None]
+
+    # Fast zero-copy in-place tail reuse when pending is None and a single shared FP64 base_gram exists.
+    reuse_shared_inplace = (
+        pending is None
+        and has_tail
+        and shared_accum_meta is not None
+        and len(uniq_base_metas) == 1
+        and not full_pool_srcs
+        and shared_accum_meta.get("dtype") == "float64"
+    )
     tag = f"merged_{os.getpid()}_{time.time_ns()}"
     out_dtype = torch.float64 if has_tail else torch.float32
-    fname = "etap_gram.bin" if pending is None else f"{tag}.etap_gram.bin"
-    store_dir, final_bin, in_shm, out_t = open_etap_triu_bin(
-        first_spill_dir or Path(capd), fname, tot_elems, out_dtype, tag
-    )
-    if pending is not None:
-        pending.update(bin=final_bin, shm_dir=store_dir if in_shm else None)
-    out_np = out_t.numpy()
-    base_srcs = [
-        np.memmap(
-            str(m["bin"]),
-            dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
-            mode="r",
-            shape=(tot_elems,),
+    base_srcs: list[np.memmap] = []
+    if reuse_shared_inplace:
+        src_shared_bin = Path(shared_accum_meta["bin"])
+        in_shm = bool(shared_accum_meta.get("in_shm", False))
+        if in_shm:
+            from fitq.convert.runtime.ux import make_fitq_shm_dir, register_shm_cleanup_path, register_shm_owner
+
+            store_dir = make_fitq_shm_dir("etap", tag, shm_root=src_shared_bin.parent.parent)
+            register_shm_owner(store_dir, kind="etap")
+            register_shm_cleanup_path(store_dir)
+        else:
+            store_dir = first_spill_dir or Path(capd)
+            store_dir.mkdir(parents=True, exist_ok=True)
+        final_bin = store_dir / "etap_gram.bin"
+        try:
+            os.replace(src_shared_bin, final_bin)
+        except OSError:
+            # Cross-device fallback (e.g. different mount): keep in-place in src_shared_bin's dir.
+            store_dir = src_shared_bin.parent
+            final_bin = src_shared_bin
+        out_t = None
+        out_np = np.memmap(str(final_bin), dtype=np.float64, mode="r+", shape=(tot_elems,))
+    else:
+        fname = "etap_gram.bin" if pending is None else f"{tag}.etap_gram.bin"
+        store_dir, final_bin, in_shm, out_t = open_etap_triu_bin(
+            first_spill_dir or Path(capd), fname, tot_elems, out_dtype, tag
         )
-        for m in base_metas
-    ]
-    pool_srcs = [
-        (
+        if pending is not None:
+            pending.update(bin=final_bin, shm_dir=store_dir if in_shm else None)
+        out_np = out_t.numpy()
+        base_srcs = [
             np.memmap(
                 str(m["bin"]),
                 dtype=(np.float32 if m.get("dtype") == "float32" else np.float64),
                 mode="r",
                 shape=(tot_elems,),
-            ),
-            mask_l,
-        )
-        for m, mask_l in pool_metas_with_mask
-    ]
+            )
+            for m in uniq_base_metas
+        ]
+
     denom = float(max(N_tot, 1)) if Wsum_tot is None else float(Wsum_tot)
     inv_denom = 1.0 / denom
     inv_ad_denom: np.ndarray | None = None
@@ -1311,34 +1700,53 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
             assert ad_tok_tot is not None
             inv_ad_denom = 1.0 / np.maximum(ad_tok_tot.numpy().astype(np.float64), 1.0)
     try:
-        if not base_srcs and not pool_srcs:
+        r_off0 = nd
+        rd_off0 = nd + E * nd
+        ad_off0 = rd_off0 + E * ni
+        if reuse_shared_inplace:
+            # In-place add ONLY the sparse/masked cold experts from pool_gram into etap_base.bin (0 base copy!).
+            for psrc, m_list, s_pos, k_sp in masked_pool_srcs:
+                if s_pos is not None:
+                    for e_i, pos_k in s_pos.items():
+                        if not m_list[e_i]:
+                            continue
+                        r_a = r_off0 + e_i * nd
+                        out_np[r_a : r_a + nd] += psrc[pos_k * nd : (pos_k + 1) * nd]
+                        rd_a = rd_off0 + e_i * ni
+                        sp_rd0 = k_sp * nd + pos_k * ni
+                        out_np[rd_a : rd_a + ni] += psrc[sp_rd0 : sp_rd0 + ni]
+                else:
+                    for e_i in range(E):
+                        if not m_list[e_i]:
+                            continue
+                        r_a = r_off0 + e_i * nd
+                        out_np[r_a : r_a + nd] += psrc[r_a : r_a + nd]
+                        rd_a = rd_off0 + e_i * ni
+                        out_np[rd_a : rd_a + ni] += psrc[rd_a : rd_a + ni]
+            out_np.flush()
+        elif not base_srcs and not pool_srcs:
             out_np.fill(0)
         else:
-            full_pool_srcs = [s for s, m in pool_srcs if m is None]
-            masked_pool_srcs = [(s, m) for s, m in pool_srcs if m is not None]
             all_full_srcs = base_srcs + full_pool_srcs
             cores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 4
-            n_workers = min(8, max(1, cores // 2))
+            n_workers = min(8, max(1, cores))
             if tot_elems < (4 << 20):
                 n_workers = 1
-            sub_chunk = 1 << 15
-            r_off0 = nd
-            rd_off0 = nd + E * nd
-            ad_off0 = rd_off0 + E * ni
+            sub_chunk = 1 << 18
 
             def _reduce_stripe(s0: int, s1: int) -> None:
                 buf = None if has_tail else np.empty(min(sub_chunk, s1 - s0), dtype=np.float64)
                 for off in range(s0, s1, sub_chunk):
                     n_c = min(sub_chunk, s1 - off)
-                    b = out_np[off:off+n_c] if has_tail else buf[:n_c]
+                    b = out_np[off : off + n_c] if has_tail else buf[:n_c]
                     if all_full_srcs:
                         np.copyto(b, all_full_srcs[0][off : off + n_c])
                         for src in all_full_srcs[1:]:
                             np.add(b, src[off : off + n_c], out=b)
                     else:
                         b.fill(0.0)
-                    for psrc, m_list in masked_pool_srcs:
-                        end = off + n_c
+                    end = off + n_c
+                    for psrc, m_list, s_pos, k_sp in masked_pool_srcs:
                         if off < rd_off0 and end > r_off0:
                             e_lo = max(0, (off - r_off0) // nd)
                             e_hi = min(E, (end - r_off0 + nd - 1) // nd)
@@ -1347,7 +1755,16 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                                     continue
                                 seg_a = max(off, r_off0 + e_i * nd)
                                 seg_b = min(end, r_off0 + (e_i + 1) * nd)
-                                if seg_b > seg_a:
+                                if seg_b <= seg_a:
+                                    continue
+                                if s_pos is not None:
+                                    pos_k = s_pos.get(e_i)
+                                    if pos_k is None:
+                                        continue
+                                    loc_a = seg_a - (r_off0 + e_i * nd)
+                                    loc_b = seg_b - (r_off0 + e_i * nd)
+                                    b[seg_a - off : seg_b - off] += psrc[pos_k * nd + loc_a : pos_k * nd + loc_b]
+                                else:
                                     b[seg_a - off : seg_b - off] += psrc[seg_a:seg_b]
                         rd_end = rd_off0 + E * ni
                         if off < rd_end and end > rd_off0:
@@ -1358,10 +1775,19 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
                                     continue
                                 seg_a = max(off, rd_off0 + e_i * ni)
                                 seg_b = min(end, rd_off0 + (e_i + 1) * ni)
-                                if seg_b > seg_a:
+                                if seg_b <= seg_a:
+                                    continue
+                                if s_pos is not None:
+                                    pos_k = s_pos.get(e_i)
+                                    if pos_k is None:
+                                        continue
+                                    loc_a = seg_a - (rd_off0 + e_i * ni)
+                                    loc_b = seg_b - (rd_off0 + e_i * ni)
+                                    sp_base = k_sp * nd + pos_k * ni
+                                    b[seg_a - off : seg_b - off] += psrc[sp_base + loc_a : sp_base + loc_b]
+                                else:
                                     b[seg_a - off : seg_b - off] += psrc[seg_a:seg_b]
                     if not has_tail:
-                        end = off + n_c
                         if inv_ad_denom is None or end <= ad_off0:
                             np.multiply(b, inv_denom, out=b)
                         else:
@@ -1392,7 +1818,16 @@ def _merge_online_gram_calls(parts: list, keep: list, capd: Path, *, stop_at: in
     finally:
         del base_srcs, pool_srcs, out_np, out_t
     if pending is None:
+        keep_bin = str(final_bin) if reuse_shared_inplace else None
+        seen_unlink: set[str] = set()
         for m in all_metas:
+            bp_s = str(m.get("bin") or "")
+            if keep_bin is not None and bp_s == keep_bin:
+                continue
+            if bp_s and bp_s in seen_unlink:
+                continue
+            if bp_s:
+                seen_unlink.add(bp_s)
             _unlink_online_meta(m)
 
     if not has_tail:
@@ -1541,11 +1976,13 @@ def outputs_intact(d, plan, streams):
             if end != stop and not (name == "pool" and plan.get("last_pool_layer")):
                 return False
             row_bytes = stream.nbytes // stream.N
-            from fitq.convert.runtime.streamio import STREAM_DIGEST_PREFIX, StreamDigest
+            from fitq.convert.runtime.streamio import StreamDigest
 
-            use_stream_b2 = isinstance(want, str) and want.startswith(STREAM_DIGEST_PREFIX)
-            h = StreamDigest() if use_stream_b2 else hashlib.sha256()
-            read_chunk = (32 << 20) if use_stream_b2 else (4 << 20)
+            h = StreamDigest.from_receipt(want)
+            use_stream_tree = h is not None
+            if h is None:
+                h = hashlib.sha256()
+            read_chunk = (32 << 20) if use_stream_tree else (4 << 20)
             with stream.path(par).open("rb") as f:
                 f.seek(start * row_bytes)
                 left = (end - start) * row_bytes
