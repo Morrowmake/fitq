@@ -179,7 +179,7 @@ def test_full_assembly_with_direct_and_ordinary_tables(tmp_path, monkeypatch, pr
         return _run_synthetic_assembly(tmp_path / label, write_procs=procs, free_bytes_override=10**10,
                                        low_disk=low)[0]
     from fitq.convert.cli_args import parser
-    opts = parser().parse_args(["--model", "model", "--bits", "4", "--out", "out", "--low-disk-resumeoff"])
+    opts = parser().parse_args(["--model", "model", "--bits", "4", "--out", "out", "--low-disk-noresume"])
     assert opts.low_disk
     ref, got = run("ordinary", False), run("direct", opts.low_disk)
     expected = _contents(ref)

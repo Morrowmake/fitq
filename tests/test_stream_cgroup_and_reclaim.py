@@ -226,7 +226,7 @@ def test_cgroup_v2_memory_max_bounds_shm_stream_budget(tmp_path: Path, monkeypat
     # Only 10 GiB of file is clean non-shmem cache -> effective cur = 100 GiB -> headroom = 50 GiB (NOT 140 GiB!).
     assert hr_sh == (50 << 30)
 
-    # Case 4: --low-disk-resumeoff with hole-punching reduces required shm peak (~1.25x vs 2x) safely.
+    # Case 4: --low-disk-noresume with hole-punching reduces required shm peak (~1.25x vs 2x) safely.
     tdir_ld = tmp_path / "tdir_ld"
     work_ld = tmp_path / "work_ld"
     tdir_ld.mkdir()
@@ -397,8 +397,8 @@ def test_driver_e2e_stream_reclaim_crash_resume_and_planted_faults(tmp_path: Pat
       1. Default mode reclaims dead parity strictly AFTER state.json commits next=ai+1, parity=1-par (zero premature delete).
       2. Default mode survives mid-trunk crash after post-commit reclaim and resumes to 0-bit identical output.
       3. Planted-fault RED controls: 1-bit corrupt, truncated, punched-zero active stream, and mid-layer
-         --low-disk-resumeoff crash ALL refuse resume loudly.
-      4. --low-disk-resumeoff completes to 0-bit identical output with reduced peak stream disk allocation.
+         --low-disk-noresume crash ALL refuse resume loudly.
+      4. --low-disk-noresume completes to 0-bit identical output with reduced peak stream disk allocation.
     """
     monkeypatch.setenv("FITQ_SHM_STREAMS", "0")
     model_dir = _make_tiny_llama_hf_model(tmp_path / "model", n_layers=3, hidden=128, vocab=64)
@@ -519,13 +519,13 @@ def test_driver_e2e_stream_reclaim_crash_resume_and_planted_faults(tmp_path: Pat
         with pytest.raises(SystemExit, match="failed integrity check|0 allocated blocks"):
             driver.main(_argv(tmp_path / "out_fault_punch", w_punch, ["--defer-work-cleanup"]))
 
-    # Fault D: mid-layer crash guard from --low-disk-resumeoff -> MUST refuse resume loudly!
+    # Fault D: mid-layer crash guard from --low-disk-noresume -> MUST refuse resume loudly!
     w_ld_crash = _clone_work(work_res, tmp_path / "work_fault_ld_crash")
     st_ld = json.loads((w_ld_crash / "state.json").read_text(encoding="utf-8"))
     st_ld["stream_input_reclaimed"] = {"step": 2, "parity": 0}
     (w_ld_crash / "state.json").write_text(json.dumps(st_ld), encoding="utf-8")
     with pytest.raises(SystemExit, match="already reclaimed input stream slices"):
-        driver.main(_argv(tmp_path / "out_fault_ld_crash", w_ld_crash, ["--low-disk-resumeoff", "--defer-work-cleanup"]))
+        driver.main(_argv(tmp_path / "out_fault_ld_crash", w_ld_crash, ["--low-disk-noresume", "--defer-work-cleanup"]))
 
     # 4. Clean resume of unmodified crashed work_res -> 0-bit identical output to uninterrupted baseline!
     driver.main(_argv(out_res, work_res, ["--defer-work-cleanup"]))
@@ -533,7 +533,7 @@ def test_driver_e2e_stream_reclaim_crash_resume_and_planted_faults(tmp_path: Pat
     assert _file_sha256(out_res / MANIFEST_NAME) == base_man_sha
     assert _file_sha256(out_res / "model.safetensors") == base_st_sha
 
-    # 5. --low-disk-resumeoff uninterrupted run -> 0-bit identical output + lower pre-commit peak stream allocation!
+    # 5. --low-disk-noresume uninterrupted run -> 0-bit identical output + lower pre-commit peak stream allocation!
     out_ld = tmp_path / "out_ld"
     work_ld = tmp_path / "work_ld"
     ld_reclaim_log: list[tuple[int, int, int]] = []
@@ -547,10 +547,10 @@ def test_driver_e2e_stream_reclaim_crash_resume_and_planted_faults(tmp_path: Pat
 
     with monkeypatch.context() as mp:
         mp.setattr(driver, "reclaim_dead_parity_streams", _spy_ld_reclaim)
-        driver.main(_argv(out_ld, work_ld, ["--low-disk-resumeoff", "--defer-work-cleanup"]))
+        driver.main(_argv(out_ld, work_ld, ["--low-disk-noresume", "--defer-work-cleanup"]))
     assert verify_target(out_ld)["ok"] is True
     assert _file_sha256(out_ld / MANIFEST_NAME) == base_man_sha
     assert _file_sha256(out_ld / "model.safetensors") == base_st_sha
     if supports_hole_punch(tmp_path):
-        # Before post-commit reclaim on Layer 1, --low-disk-resumeoff ALREADY punched consumed input batches in-flight!
+        # Before post-commit reclaim on Layer 1, --low-disk-noresume ALREADY punched consumed input batches in-flight!
         assert ld_reclaim_log[1][1] < reclaim_log[1][2]

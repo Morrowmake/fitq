@@ -66,7 +66,7 @@ def test_compute_shared_chunk_count_upgrades_when_shm_rejected(tmp_path: Path):
     assert k_norm == 5
     assert c_norm is not None and c_norm >= 40
 
-    # --low-disk-resumeoff mode with 1.4 TiB free SSD: conservative ~9 chunks (>1.1 TiB free)
+    # --low-disk-noresume mode with 1.4 TiB free SSD: conservative ~9 chunks (>1.1 TiB free)
     k_low, c_low = hout_reduce.compute_shared_chunk_count(
         lens, "auto", per_row_bytes=per_row, mem_divisor=4,
         avail_ram_fn=lambda: 224 * GiB,

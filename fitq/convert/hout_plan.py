@@ -862,7 +862,7 @@ def auto_disk_chunk_budget_bytes(
 
     Normal mode: ``min(45% of free disk, free disk - floor) // mem_div`` where ``floor = 128 GiB`` on
     ``>= 512 GiB``-free filesystems (else ``max(16 GiB, free // 4)``).
-    ``--low-disk-resumeoff`` mode: conservative ``min(25% of free disk, free disk - 192 GiB) // mem_div``
+    ``--low-disk-noresume`` mode: conservative ``min(25% of free disk, free disk - 192 GiB) // mem_div``
     when ``free >= 256 GiB`` (else ``0``, leaving small SSDs on the stock RAM/shm budget).
     """
     if os.environ.get("FITQ_HOUT_DISK_CHUNK", "auto").strip().lower() in ("0", "off", "false", "no"):

@@ -249,7 +249,7 @@ def main(argv=None):
     a = parser().parse_args(argv)
     if getattr(a, "low_disk", False) and a.keep_work:
         raise SystemExit(
-            "--low-disk-resumeoff and --keep-work are mutually exclusive: --low-disk-resumeoff deletes layer checkpoints during final assembly"
+            "--low-disk-noresume and --keep-work are mutually exclusive: --low-disk-noresume deletes layer checkpoints during final assembly"
         )
     if (Path(a.model) / "TRIM.json").exists() and (a.record_to or a.round_from or a.layers or a.with_ends
                                                    or a.dense_only):
@@ -719,7 +719,7 @@ def main(argv=None):
         )
         if hout_internal and role != RunRole.WORKER:
             log(
-                "WARNING: --low-disk-resumeoff active: internal work/hout/layer*.pt files will be deleted after each layer "
+                "WARNING: --low-disk-noresume active: internal work/hout/layer*.pt files will be deleted after each layer "
                 "commits to save disk space (pass --keep-work or --hout <dir> to preserve saved H_out)."
             )
         if (resumed and hout_internal and all_hout_assembled

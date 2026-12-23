@@ -5,7 +5,7 @@
      crash-resume idempotency, immediate spill drop, and planted-fault RED controls).
   2. Auto-/dev/shm routing for 2-parity hidden-state streams (headroom gating, placement resume,
      fallbacks, and pre-assembly + atexit cleanup).
-  3. Upfront --low-disk-resumeoff pre-flight disk advisory before Layer 0.
+  3. Upfront --low-disk-noresume pre-flight disk advisory before Layer 0.
 """
 from __future__ import annotations
 
@@ -338,12 +338,12 @@ def test_preflight_low_disk_advisory(tmp_path: Path):
     folder.mkdir()
     planned = 40 * 10**9  # 40 GB
 
-    # Tight free space (< 2.1 * 40 GB = 84 GB) -> loud WARNING advising --low-disk-resumeoff
+    # Tight free space (< 2.1 * 40 GB = 84 GB) -> loud WARNING advising --low-disk-noresume
     w1 = preflight_disk_advisory(
         work=work, folder=folder, planned_bytes=planned, low_disk=False,
         free_bytes_override=60 * 10**9, same_fs_override=True, existing_layers_override=0,
     )
-    assert w1 is not None and "WARNING:" in w1 and "--low-disk-resumeoff" in w1
+    assert w1 is not None and "WARNING:" in w1 and "--low-disk-noresume" in w1
 
     # Free >= 2.1 * planned (86 GB) but < 1.25 * planned + 40 GB scratch (90 GB) -> warns!
     w2 = preflight_disk_advisory(
@@ -358,18 +358,18 @@ def test_preflight_low_disk_advisory(tmp_path: Path):
         scratch_bytes=10 * 10**9, free_bytes_override=100 * 10**9, same_fs_override=True, existing_layers_override=0,
     ) is None
 
-    # --low-disk-resumeoff already set -> None
+    # --low-disk-noresume already set -> None
     assert preflight_disk_advisory(
         work=work, folder=folder, planned_bytes=planned, low_disk=True,
         free_bytes_override=50 * 10**9, same_fs_override=True, existing_layers_override=0,
     ) is None
 
-    # --keep-work + tight space -> warns WITHOUT advising mutually-exclusive --low-disk-resumeoff
+    # --keep-work + tight space -> warns WITHOUT advising mutually-exclusive --low-disk-noresume
     w_keep = preflight_disk_advisory(
         work=work, folder=folder, planned_bytes=planned, low_disk=False, keep_work=True,
         free_bytes_override=60 * 10**9, same_fs_override=True, existing_layers_override=0,
     )
-    assert w_keep is not None and "WARNING:" in w_keep and "Pass --low-disk-resumeoff" not in w_keep
+    assert w_keep is not None and "WARNING:" in w_keep and "Pass --low-disk-noresume" not in w_keep
 
     # Resumed run crediting already-written layers -> no false alarm
     assert preflight_disk_advisory(

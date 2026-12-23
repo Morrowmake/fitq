@@ -27,7 +27,7 @@ As soon as a user names a model (or asks to quantize), **quietly inspect the mac
   - Datacenter CUDA (`1/2` FP64, e.g. A100/H100/H200/B200) runs high-precision math directly on GPU.
   - Consumer / workstation CUDA (`1/64` FP64, e.g. RTX 3090/4090/5090/PRO 6000) automatically offloads heavy double-precision factorizations to CPU with zero precision loss.
   - **AMD ROCm** (`rocm`, RDNA3/RDNA4 Wave32) and **Apple Silicon** (`mps`, unified memory via `--device auto`).
-- **System headroom:** available host RAM, `/dev/shm` free space, and free disk space on the target/work filesystem (recommend `>= 2.25x` estimated output size, or `>= 1.15x` with `--low-disk-resumeoff`).
+- **System headroom:** available host RAM, `/dev/shm` free space, and free disk space on the target/work filesystem (recommend `>= 2.25x` estimated output size, or `>= 1.15x` with `--low-disk-noresume`).
 - **Model layout:** dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), Vision tower presence, built-in MTP drafting head, host-side lookup tables (stored in system RAM, separate from GPU VRAM), and whether hybrid linear-attention layers have fast kernels available.
 
 **How to inspect (use whatever is fastest):**
@@ -137,7 +137,7 @@ Power users who want custom per-layer width maps or multi-bitrate sweeps can run
 During any multi-stage conversion, check system health periodically and surface any amber signal immediately:
 - **GPU util, VRAM & health:** `nvidia-smi` (or `rocm-smi`) — catch idle GPUs, unexpected VRAM holders, or thermal throttling early.
 - **Host RAM & swap:** `free -h` — confirm swap stays near zero and RSS does not creep monotonically across layers; cap future runs with `--max-ram` if RAM climbs past 75%.
-- **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (explain that `--low-disk-resumeoff` saves space but may prevent resuming an interrupted final assembly).
+- **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (explain that `--low-disk-noresume` saves space but may prevent resuming an interrupted final assembly).
 - **Minute-1 warnings:** watch stderr for Triton fallback or very-low-bitrate advisories.
 
 ### Safe Stop & Crash-Resume

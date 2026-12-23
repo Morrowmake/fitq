@@ -173,9 +173,9 @@ def parse_gpus(spec: str | None) -> list[str]:
     return _orch_parse_gpus(spec, error_cls=QuantizeError)
 
 
-# --hout-internal is generated with --low-disk-resumeoff to prune committed work files.
+# --hout-internal is generated with --low-disk-noresume to prune committed work files.
 # The actual --hout input and --hout-sums arithmetic remain part of the signature.
-_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk-resumeoff", "--keep-work", "--defer-work-cleanup", "--hout-internal"})
+_CONVERT_SIGNATURE_STRIP_FLAGS = frozenset({"--low-disk-noresume", "--keep-work", "--defer-work-cleanup", "--hout-internal"})
 
 
 def _strip_argv_flags(
@@ -689,7 +689,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     _parse_int_opt("--threads", a.threads, lo=1)
     if getattr(a, "low_disk", False) and a.keep_work:
         raise QuantizeError(
-            "--low-disk-resumeoff and --keep-work are mutually exclusive: --low-disk-resumeoff deletes layer checkpoints during final assembly"
+            "--low-disk-noresume and --keep-work are mutually exclusive: --low-disk-noresume deletes layer checkpoints during final assembly"
         )
     offload_mode = str(getattr(a, "offload_experts", "auto") or "auto")
     offload_chunk = _parse_int_opt("--offload-expert-chunk", getattr(a, "offload_expert_chunk", None), lo=1)
@@ -1171,7 +1171,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if opts["embedding"] != "int8row":
         conv_argv += ["--embedding", opts["embedding"]]
     if getattr(a, "low_disk", False):
-        conv_argv.append("--low-disk-resumeoff")
+        conv_argv.append("--low-disk-noresume")
     if offload_argv:
         conv_argv += offload_argv
     if is_moe and not is_looped:
@@ -1446,7 +1446,7 @@ def parser(*, show_all: bool = False) -> argparse.ArgumentParser:
     g_adv.add_argument("--hout", default=None, help=H("Precomputed H_out statistics dir (skips hout stage)"))
     g_adv.add_argument("--work", default=None, help=H("Work directory (default: <out>.work)"))
     g_adv.add_argument("--keep-work", action="store_true", help=H("Keep work directory after verified completion"))
-    g_adv.add_argument("--low-disk-resumeoff", dest="low_disk", action="store_true",
+    g_adv.add_argument("--low-disk-noresume", dest="low_disk", action="store_true",
                        help=H("Save disk by deleting copied layer checkpoints. An interrupted final assembly may require a restart."))
     g_adv.add_argument("--max-ram", "--max-host-ram", dest="max_host_ram", default=None, metavar="SIZE",
                        help=H("Optional host RAM ceiling (e.g. 64G, 48GiB)"))

@@ -12,7 +12,7 @@ Owns two complementary storage/memory optimizations without bloating ``driver.py
        ``state.json`` durably commits ``next = step + 1, parity = 1 - par`` (and punches both parities of
        ``pool`` once no later layer or MTP needs it), keeping steady-state stream usage at 1x instead of 2x
        while preserving full crash-resume recoverability and cryptographic stream receipts.
-     - ``--low-disk-resumeoff`` mode: enables in-flight block-aligned input-batch punching inside
+     - ``--low-disk-noresume`` mode: enables in-flight block-aligned input-batch punching inside
        ``RowReader`` so peak stream storage stays near ~1x even during capture (~50% peak reduction),
        recording a fail-closed journal guard that refuses unsafe mid-layer resume.
 """
@@ -473,7 +473,7 @@ def should_reclaim_input_inflight(
     calib_bs: int,
     long_bs: int,
 ) -> bool:
-    """True when ``--low-disk-resumeoff`` should punch consumed input batches in-flight during capture.
+    """True when ``--low-disk-noresume`` should punch consumed input batches in-flight during capture.
 
     Only enabled when at least one active stream spans >= 2 batches (a single-batch stream reaches 2x
     peak before batch 0 completes anyway, so post-commit parity reclaim suffices without breaking retry).
@@ -584,7 +584,7 @@ def verify_active_streams_for_resume(
     """Fail-closed verification of active-parity stream files on crash-resume (``state['next'] > 0``).
 
     Refuses loudly when:
-      - ``--low-disk-resumeoff`` had already begun reclaiming input slices for ``state['next']``,
+      - ``--low-disk-noresume`` had already begun reclaiming input slices for ``state['next']``,
       - Any required active-parity stream file is missing or truncated (``st_size != nbytes``),
       - Any required non-empty stream file has 0 allocated blocks (punched/unwritten sparse hole),
       - Any committed cryptographic stream receipt (``StreamDigest`` or ``carry`` per-row SHA-256) mismatches.
@@ -595,7 +595,7 @@ def verify_active_streams_for_resume(
     reclaimed_guard = state.get("stream_input_reclaimed")
     if isinstance(reclaimed_guard, dict) and int(reclaimed_guard.get("step", -1)) == step:
         raise SystemExit(
-            f"resuming at step {step}: refused because --low-disk-resumeoff already reclaimed input stream slices "
+            f"resuming at step {step}: refused because --low-disk-noresume already reclaimed input stream slices "
             f"for parity {reclaimed_guard.get('parity')} before step {step} committed; restart in a new --work directory"
         )
 

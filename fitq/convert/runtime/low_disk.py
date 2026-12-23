@@ -82,7 +82,7 @@ def active(work, sig, enabled):
     if not p.exists() and not p.is_symlink():
         check(not (work / "ranges.json").exists(), "missing work identity")
         return False
-    check(enabled, "this work requires --low-disk-resumeoff")
+    check(enabled, "this work requires --low-disk-noresume")
     enable(work, sig)
     return True
 
