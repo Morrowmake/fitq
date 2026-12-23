@@ -313,13 +313,119 @@ class RHT:
         """U x along the last dim."""
         if self.b == 1:
             return x
+        if x.is_cuda and 2 <= self.b <= 4096:
+            import torch
+            if x.dtype == torch.float64:
+                fn = _cuda_fwht_fp64(x.device)
+                if fn is not None:
+                    shp = x.shape
+                    x3 = x.contiguous().reshape(1, -1, self.n)
+                    return fn(x3, self._signs_for(x).contiguous(), self.b, False).reshape(shp)
         return self._had(x * self._signs_for(x))
 
     def inv(self, y: torch.Tensor) -> torch.Tensor:
         """U^T y along the last dim."""
         if self.b == 1:
             return y
+        if y.is_cuda and 2 <= self.b <= 4096:
+            import torch
+            if y.dtype == torch.float64:
+                fn = _cuda_fwht_fp64(y.device)
+                if fn is not None:
+                    shp = y.shape
+                    y3 = y.contiguous().reshape(1, -1, self.n)
+                    return fn(y3, self._signs_for(y).contiguous(), self.b, True).reshape(shp)
         return self._had(y) * self._signs_for(y)
+
+
+def _cuda_fwht_fp64(device):
+    """Return the compiled CUDA exact-FP64 FWHT op on sm_80+ when enabled, else None."""
+    import os
+    if os.environ.get("FITQ_FWHT_FP64", "1").strip().lower() in ("0", "off", "false"):
+        return None
+    try:
+        from fitq.convert.runtime.build import cuda_fast_ops
+        ext = cuda_fast_ops(device)
+    except Exception:
+        return None
+    return getattr(ext, "fwht_fp64", None) if ext is not None else None
+
+
+def fwht_fp64_cpu(x: torch.Tensor, signs: torch.Tensor, block: int, is_inv: bool = False) -> torch.Tensor:
+    """Exact FP64 Sylvester FWHT along last dim with fused +/-1 signs (CPU/reference butterfly).
+
+    Supports ``x`` of shape ``[Bx, R, N]`` and ``signs`` of shape ``[N]`` or ``[B, N]`` (broadcasting
+    ``Bx == 1`` across ``B`` when ``signs`` is 2-D). Matches dense ``hadamard_matrix(block, fp64)``
+    to ``<= 1e-14`` max abs error.
+    """
+    import torch
+
+    if block == 1:
+        if signs.dim() == 2 and x.shape[0] == 1 and signs.shape[0] > 1:
+            return x.expand(signs.shape[0], -1, -1).clone()
+        return x.clone()
+    assert block > 0 and (block & (block - 1)) == 0, f"block must be power of two, got {block}"
+    Bx, R, N = x.shape
+    assert N % block == 0, (N, block)
+    s = signs.to(device=x.device, dtype=torch.float64)
+    y = x.to(dtype=torch.float64)
+    if s.dim() == 2:
+        if Bx == 1 and s.shape[0] > 1:
+            y = y.expand(s.shape[0], R, N)
+        s_b = s.unsqueeze(1)
+    else:
+        s_b = s.view(1, 1, N)
+    if not is_inv:
+        y = y * s_b
+    B_out = y.shape[0]
+    nb = N // block
+    v = y.reshape(B_out, R, nb, block).clone()
+    stride = 1
+    while stride < block:
+        v_pair = v.view(B_out, R, nb, block // (2 * stride), 2, stride)
+        a = v_pair[..., 0, :].clone()
+        b_t = v_pair[..., 1, :].clone()
+        v_pair[..., 0, :] = a + b_t
+        v_pair[..., 1, :] = a - b_t
+        stride <<= 1
+    v.mul_(1.0 / math.sqrt(float(block)))
+    out = v.reshape(B_out, R, N)
+    if is_inv:
+        out = out * s_b
+    return out
+
+
+def fwht_fp64_batched(x: torch.Tensor, signs: torch.Tensor, block: int, is_inv: bool = False) -> torch.Tensor:
+    """Batched exact FP64 RHT along last dim using warp-shuffle CUDA FWHT when available, else exact fallback.
+
+    ``x`` has shape ``[Bx, R, N]`` (fp64), ``signs`` has shape ``[N]`` or ``[B, N]`` (fp64).
+    """
+    import torch
+
+    if block == 1:
+        if signs.dim() == 2 and x.shape[0] == 1 and signs.shape[0] > 1:
+            return x.to(dtype=torch.float64).expand(signs.shape[0], -1, -1).clone()
+        return x.to(dtype=torch.float64)
+    x64 = x.to(dtype=torch.float64).contiguous()
+    s64 = signs.to(device=x64.device, dtype=torch.float64).contiguous()
+    if x64.is_cuda and 2 <= block <= 4096:
+        fn = _cuda_fwht_fp64(x64.device)
+        if fn is not None:
+            return fn(x64, s64, int(block), bool(is_inv))
+    # Exact fallback: dense Hadamard matmul on large blocks / CPU (matches fwht_fp64_cpu to <= 1e-14)
+    Bx, R, N = x64.shape
+    nb = N // block
+    s_b = s64.unsqueeze(1) if s64.dim() == 2 else s64.view(1, 1, N)
+    if s64.dim() == 2 and Bx == 1 and s64.shape[0] > 1:
+        y = x64 * s_b if not is_inv else x64.expand(s64.shape[0], R, N)
+    else:
+        y = x64 * s_b if not is_inv else x64
+    B_out = y.shape[0]
+    h = hadamard_matrix(block, x64.device, torch.float64)
+    out = (y.reshape(B_out, R, nb, block) @ h).reshape(B_out, R, N)
+    if is_inv:
+        out = out * s_b
+    return out
 
 
 # Weight / Hessian rotations are done in fp64 (exact to ~1e-16; FP64 is full rate on GA100) so that a
