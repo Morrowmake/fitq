@@ -41,6 +41,7 @@ FIXED = ("head_chunk", "expert_chunk")
 # and per claim (--tap-chunk)
 CHUNKING = FIXED + ("tap_chunk",)
 MAX_BATCH_TOKENS = 32768   # max --calib-bs x row length per batch
+HIGH_VRAM_AUTO_BS_BYTES = 48 << 30   # >= 48 GiB GPU threshold for dynamic calib_bs (8->16) & long_bs (1->2)
 MOE_KEEP_DEFAULT = 512   # default routed-expert beam keep for fq3p5..fq6 in FITQ 2.0
 MOE_KEEP_10 = MOE_KEEP_DEFAULT
 
@@ -64,6 +65,75 @@ def effective_rot_in_max(a) -> int | None:
         )
     except ValueError as e:
         raise SystemExit(f"--rot-in-max: {e}") from None
+
+
+def resolve_auto_calib_bs(
+    a,
+    seq_len: int,
+    argv,
+    *,
+    st=None,
+    total_vram_bytes: int | None = None,
+    log_fn=None,
+) -> int:
+    """Auto-scale default ``calib_bs`` (8 -> 16) on ``>= 48 GiB`` GPUs when not explicitly overridden.
+
+    Respects ``MAX_BATCH_TOKENS=32768``, explicit ``--calib-bs``, model recipe overrides, ``--round-from``,
+    and ``FITQ_AUTO_CALIB_BS=0|off``. Uses deterministic total GPU VRAM so lead and workers always agree.
+    """
+    if os.environ.get("FITQ_AUTO_CALIB_BS", "1").strip().lower() in ("0", "off", "false", "no"):
+        return int(a.calib_bs)
+    if getattr(a, "round_from", None):
+        return int(a.calib_bs)
+    given = list(sys.argv[1:] if argv is None else argv)
+    explicit = any(g == "--calib-bs" or g.startswith("--calib-bs=") for g in given)
+    if explicit:
+        return int(a.calib_bs)
+    if st is not None and "calib_bs" in (getattr(st, "recipe", None) or {}):
+        return int(a.calib_bs)
+    if int(a.calib_bs) != int(DEFAULTS["calib_bs"]):
+        return int(a.calib_bs)
+    vram_b = total_vram_bytes
+    if vram_b is None:
+        from fitq.convert.families._common import cuda_total_vram_bytes
+        vram_b = cuda_total_vram_bytes(getattr(a, "device", "cuda"))
+    if vram_b is None or int(vram_b) < HIGH_VRAM_AUTO_BS_BYTES:
+        return int(a.calib_bs)
+    s_len = max(1, int(seq_len))
+    max_by_tokens = max(1, MAX_BATCH_TOKENS // s_len)
+    target = min(16, max_by_tokens)
+    if target > int(a.calib_bs):
+        old_bs = int(a.calib_bs)
+        a.calib_bs = int(target)
+        if log_fn is not None:
+            log_fn(
+                f"[calib-bs] auto-sized default --calib-bs {old_bs} -> {a.calib_bs} "
+                f"(seq_len={s_len}, {a.calib_bs * s_len}/{MAX_BATCH_TOKENS} tokens/batch on "
+                f"{int(vram_b) / (1 << 30):.1f} GiB GPU)"
+            )
+    return int(a.calib_bs)
+
+
+def resolve_long_bs(
+    long_seq_len: int,
+    calib_bs: int,
+    *,
+    total_vram_bytes: int | None = None,
+    device=None,
+) -> int:
+    """Resolve long-context calibration batch size (1 -> 2 on ``>= 48 GiB`` GPUs within ``MAX_BATCH_TOKENS``)."""
+    s_long = max(1, int(long_seq_len))
+    vram_b = total_vram_bytes
+    if vram_b is None and device is not None:
+        from fitq.convert.families._common import cuda_total_vram_bytes
+        vram_b = cuda_total_vram_bytes(device)
+    auto_on = os.environ.get("FITQ_AUTO_CALIB_BS", "1").strip().lower() not in ("0", "off", "false", "no")
+    if auto_on and vram_b is not None and int(vram_b) >= HIGH_VRAM_AUTO_BS_BYTES:
+        max_by_tok = max(1, MAX_BATCH_TOKENS // s_long)
+        if s_long >= 8192:
+            return max(1, min(2, max_by_tok, int(calib_bs)))
+        return max(1, min(int(calib_bs), max_by_tok))
+    return 1 if s_long >= 8192 else max(1, min(int(calib_bs), 8192 // s_long))
 
 
 def effective_moe_keep(a) -> int:

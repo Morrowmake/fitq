@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 from typing import Any
 
 import torch
@@ -62,6 +63,7 @@ class FamilyAdapter(ABC):
     offload_vram_headroom_bytes: int = DEFAULT_OFFLOAD_HEADROOM_BYTES
     offload_chunk_budget_bytes: int = DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES
     offload_log = None
+    offload_phase: str = "full"
     _offload_free_vram_override: int | None = None
     shared_expert_store = None
 
@@ -304,7 +306,33 @@ class FamilyAdapter(ABC):
         except Exception:
             return None
 
-    def _plan_layer_offload(self, raw: dict, where: str, *, prefix: str = "") -> tuple[set[str], int | None]:
+    def _current_offload_phase(self, phase: str | None = None) -> str:
+        if phase is not None:
+            return str(phase)
+        tls = getattr(self, "_offload_phase_tls", None)
+        if tls is not None:
+            p_tls = getattr(tls, "phase", None)
+            if p_tls is not None:
+                return str(p_tls)
+        return str(getattr(self, "offload_phase", "full") or "full")
+
+    @contextlib.contextmanager
+    def offload_phase_scope(self, phase: str):
+        """Temporarily override offload VRAM planning phase (``'capture'`` vs ``'full'``) on this thread."""
+        tls = getattr(self, "_offload_phase_tls", None)
+        if tls is None:
+            tls = threading.local()
+            self._offload_phase_tls = tls
+        prev = getattr(tls, "phase", None)
+        tls.phase = str(phase)
+        try:
+            yield
+        finally:
+            tls.phase = prev
+
+    def _plan_layer_offload(
+        self, raw: dict, where: str, *, prefix: str = "", phase: str | None = None,
+    ) -> tuple[set[str], int | None]:
         mode = getattr(self, "offload_experts", "auto")
         if mode == "never" or not getattr(self, "moe", True):
             return set(), None
@@ -344,8 +372,11 @@ class FamilyAdapter(ABC):
         # Peak MoE GPU working set for C = tap_c experts across the two sequential phases:
         # 1) ExpertTap FP64 accumulation + FP32 materialization (tap_bytes), and
         # 2) round_experts: live FP32 tap outputs (eres) + batched LDLQ/trellis scratch (round_bytes).
+        # During capture-only loading (`phase == "capture"`), exclude round_bytes so experts remain
+        # GPU-resident whenever capture fits cleanly, offloading before rounding only if needed.
         tap_bytes, round_bytes = estimate_moe_working_bytes(tap_c, D, I, I2=I2)
-        work_bytes = max(tap_bytes, round_bytes)
+        eff_phase = self._current_offload_phase(phase)
+        work_bytes = tap_bytes if eff_phase == "capture" else max(tap_bytes, round_bytes)
         need_bytes = exp_bytes + dense_bytes + work_bytes
         avail_vram = self._free_vram_bytes()
         trigger = False
@@ -383,9 +414,10 @@ class FamilyAdapter(ABC):
             raw_chunk = max(1, min(E, budget // per_exp_bytes))
             chunk_size = (raw_chunk // 16) * 16 if (raw_chunk >= 16 and raw_chunk < E) else raw_chunk
         log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        phase_sfx = f" [phase={eff_phase}]" if eff_phase == "capture" else ""
         reason = (
             "forced (--offload-experts always)" if mode == "always" else
-            f"auto: experts+dense+work {need_bytes / (1 << 30):.2f} GiB "
+            f"auto{phase_sfx}: experts+dense+work {need_bytes / (1 << 30):.2f} GiB "
             f"(experts {exp_bytes / (1 << 30):.2f} + dense {dense_bytes / (1 << 30):.2f} + "
             f"tap[{tap_c}] {tap_bytes / (1 << 30):.2f} / round[{tap_c}] {round_bytes / (1 << 30):.2f}) > "
             f"usable VRAM {usable / (1 << 30):.2f} GiB (free {avail_vram / (1 << 30):.2f} GiB)"
@@ -396,6 +428,79 @@ class FamilyAdapter(ABC):
             f"({(chunk_size * per_exp_bytes) / (1 << 30):.2f} GiB/chunk) [{reason}]"
         )
         return set(exp_names), int(chunk_size)
+
+    def maybe_offload_experts_for_rounding(self, layer: nn.Module | None, l: int, *, where: str | None = None) -> bool:
+        """Move capture-resident GPU experts to CPU before rounding when ``round[C]`` exceeds live VRAM headroom."""
+        if layer is None or getattr(self, "offload_experts", "auto") == "never" or not getattr(self, "moe", True):
+            return False
+        ex = self.experts(layer)
+        if ex is None or getattr(ex, "_offload_experts", False):
+            return False
+        if ex.gate_up_proj.device.type == "cpu" and ex.down_proj.device.type == "cpu":
+            return False
+        E = int(ex.gate_up_proj.shape[0])
+        I2 = int(ex.gate_up_proj.shape[1])
+        D = int(ex.gate_up_proj.shape[2])
+        I = int(ex.down_proj.shape[2])
+        if E <= 0:
+            return False
+        tap_cfg = getattr(self, "offload_tap_chunk", None)
+        tap_c = min(E, int(tap_cfg)) if tap_cfg is not None else min(E, DEFAULT_OFFLOAD_TAP_CHUNK)
+        tap_bytes, round_bytes = estimate_moe_working_bytes(tap_c, D, I, I2=I2)
+        work_bytes = max(tap_bytes, round_bytes)
+        avail_vram = self._free_vram_bytes()
+        mode = getattr(self, "offload_experts", "auto")
+        if mode != "always":
+            if avail_vram is None:
+                return False
+            headroom = int(getattr(self, "offload_vram_headroom_bytes", DEFAULT_OFFLOAD_HEADROOM_BYTES))
+            usable = max(0, avail_vram - headroom)
+            if work_bytes <= usable:
+                return False
+            from fitq.convert.enc.pmvit import clear_workspaces
+            clear_workspaces()
+            gc.collect()
+            if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            rechecked = self._free_vram_bytes()
+            if rechecked is not None:
+                avail_vram = rechecked
+                usable = max(0, avail_vram - headroom)
+                if work_bytes <= usable:
+                    return False
+        exp_bytes = int(ex.gate_up_proj.numel() * ex.gate_up_proj.element_size()
+                        + ex.down_proj.numel() * ex.down_proj.element_size())
+        per_exp_bytes = max(1, exp_bytes // E)
+        explicit = getattr(self, "offload_expert_chunk", None)
+        if explicit is not None:
+            chunk_size = max(1, min(E, int(explicit)))
+        else:
+            budget = int(getattr(self, "offload_chunk_budget_bytes", DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES))
+            if avail_vram is not None:
+                budget = min(budget, max(per_exp_bytes, int(0.25 * (avail_vram + exp_bytes))))
+            raw_chunk = max(1, min(E, budget // per_exp_bytes))
+            chunk_size = (raw_chunk // 16) * 16 if (raw_chunk >= 16 and raw_chunk < E) else raw_chunk
+        shared_ex = self._try_open_shared_experts(l)
+        ex_names = self.expert_tensor_names("")
+        if shared_ex is not None and len(ex_names) == 2 and all(k in shared_ex for k in ex_names):
+            gu_cpu = shared_ex[ex_names[0]]
+            dn_cpu = shared_ex[ex_names[1]]
+        else:
+            gu_cpu = ex.gate_up_proj.detach().cpu()
+            dn_cpu = ex.down_proj.detach().cpu()
+        set_module_tensor(ex, "gate_up_proj", gu_cpu)
+        set_module_tensor(ex, "down_proj", dn_cpu)
+        self._mark_offloaded_experts(ex, int(chunk_size))
+        if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        log_fn = getattr(self, "offload_log", None) or (lambda msg: print(msg, file=sys.stderr, flush=True))
+        loc = where or f"layer {l}"
+        log_fn(
+            f"[offload-experts] {loc} (pre-rounding): released {E} capture-resident experts to CPU RAM "
+            f"({exp_bytes / (1 << 30):.2f} GiB; round[{tap_c}] {round_bytes / (1 << 30):.2f} GiB > "
+            f"live headroom, chunk={chunk_size})"
+        )
+        return True
 
     def _mark_offloaded_experts(self, ex, chunk_size: int | None) -> None:
         if ex is None or chunk_size is None:
@@ -593,6 +698,16 @@ class FamilyAdapter(ABC):
                 ex._fitq_eval_batch_fn = (
                     lambda _s, calls, *, dev: offloaded_experts_batch_forward(_s, calls, dev=dev, variant="auto")
                 )
+            _base_fwd = ex.forward
+
+            def _sb_dispatch(_s, hs, idx, wts, *_a, _f=_base_fwd, **_kw):
+                ov = getattr(_s, "_fitq_superbatch_override", None)
+                if ov is not None:
+                    return ov(hs, idx, wts, *_a, **_kw)
+                return _f(hs, idx, wts, *_a, **_kw)
+
+            ex.forward = _sb_dispatch.__get__(ex)
+            ex._fitq_superbatch_proxied = True
         if offload_names:
             self._mark_offloaded_experts(ex, chunk_size)
         if st_obj is not None and st_obj.arch.get("routers"):

@@ -46,7 +46,11 @@ from fitq.convert.runner import available_host_ram_bytes, count_reclaimable_cach
 from fitq.format.records import SignVector
 
 DEFAULT_SHM_PIPE_RESERVE_BYTES = 4 << 30          # keep >= 4 GiB free on /dev/shm for window=3
-DEFAULT_MOE_DENSE_SHARD_MIN_NUMEL = 4_000_000     # shard MoE dense linears when >= 4M params
+DEFAULT_MOE_DENSE_SHARD_MIN_NUMEL = 4_000_000     # opt-in threshold for FITQ_MOE_DENSE_SHARDS=1
+AUTO_MOE_DENSE_SHARD_MIN_NUMEL = 64_000_000       # auto-enable threshold for heavy multi-code MoE dense layers
+AUTO_MOE_DENSE_SHARD_HUGE_NUMEL = 128_000_000     # auto-enable threshold for ultra-heavy dense layers
+AUTO_MOE_DENSE_SHARD_MIN_CODES = 3                # distinct dense codes to justify breaking by_code batching
+AUTO_MOE_DENSE_SHARD_MIN_TASKS = 3
 MAX_MULTISTREAM_GROUPS = 4
 MULTISTREAM_VRAM_RESERVE_BYTES = 2 << 30          # keep >= 2 GiB free VRAM headroom
 MULTISTREAM_PER_STREAM_OVERHEAD_BYTES = 192 << 20  # workspace + cuBLAS scratch per side stream
@@ -282,36 +286,103 @@ def effective_moe_window(
     return win, why
 
 
+def _count_plan_distinct_codes(plan: dict, heavy_tasks: list[dict], *, ctx=None, l: int | None = None, pfx: str | None = None) -> int:
+    """Count distinct non-exact quantization codes across ``heavy_tasks`` (best-effort)."""
+    if isinstance(plan.get("distinct_codes"), int):
+        return int(plan["distinct_codes"])
+    codes: set[Any] = set()
+    for t in heavy_tasks:
+        c = t.get("code") if t.get("code") is not None else t.get("batch_key")
+        if c is not None:
+            codes.add(c)
+    if codes:
+        return len(codes)
+    if ctx is not None and pfx is not None and l is not None and getattr(ctx, "settings", None) is not None:
+        from fitq.convert.roles import role_of
+        ck = ctx.settings.checkpoint_local
+        for t in heavy_tasks:
+            for name in t.get("names") or ():
+                role = role_of(name, ctx.settings, int(l))
+                unit = f"{pfx}{ck(name)}"
+                ch = ctx.choice_of(role, unit)
+                if ch != "exact":
+                    codes.add(ch if isinstance(ch, str) else getattr(ch, "name", str(ch)))
+    return len(codes)
+
+
 def should_shard_moe_dense(
     plan: dict,
     *,
     n_gpus: int,
     min_numel: int | None = None,
+    ctx=None,
+    l: int | None = None,
+    pfx: str | None = None,
 ) -> bool:
-    """True when opt-in MoE dense sharding (``FITQ_MOE_DENSE_SHARDS=1``) should shard a layer.
+    """Decide whether to shard an MoE layer's dense linears across multiple GPUs.
 
-    Disabled by default on MoE layers because sibling GPUs are already saturated by routed experts
-    and splitting 6-9 dense linears into single-linear shards breaks ``by_code`` trellis batching
-    (measured +51 card-s packing tax on Qwen4-35B-A3B two-sided dense). Opt in via
-    ``FITQ_MOE_DENSE_SHARDS=1`` for dense-dominated MoE architectures.
+    - Explicit ``FITQ_MOE_DENSE_SHARDS=0|off`` disables; ``1|on`` enables using ``min_numel``
+      (default 4M two-sided/packed params).
+    - Default auto mode keeps small/homogeneous MoE dense layers unsharded (preserving monolithic
+      ``by_code`` trellis batching) while automatically sharding heavy multi-code dense layers
+      (``>= 3`` heavy tasks, ``>= 64M`` params, and ``>= 3`` distinct codes or ``>= 128M`` params or
+      row-sharded wide linears) where multi-GPU speedup beats batching overhead.
     """
     if int(n_gpus) < 2:
         return False
     tasks = plan.get("tasks") or []
     if len(tasks) < 2:
         return False
-    if not _env_enabled("FITQ_MOE_DENSE_SHARDS", False):
+    raw_env = os.environ.get("FITQ_MOE_DENSE_SHARDS", "").strip().lower()
+    if raw_env in ("0", "off", "false", "no"):
         return False
-    if min_numel is None:
-        raw = os.environ.get("FITQ_MOE_DENSE_SHARD_MIN_NUMEL", "").strip()
-        try:
-            min_numel = int(raw) if raw else DEFAULT_MOE_DENSE_SHARD_MIN_NUMEL
-        except ValueError:
-            min_numel = DEFAULT_MOE_DENSE_SHARD_MIN_NUMEL
-    if int(min_numel) <= 0:
-        return sum(int(t.get("numel", 0)) for t in tasks) > 0
-    heavy_numel = sum(int(t.get("numel", 0)) for t in tasks if t.get("two") or t.get("packed"))
-    return heavy_numel >= int(min_numel)
+    if raw_env in ("1", "on", "true", "yes"):
+        if min_numel is None:
+            raw_m = os.environ.get("FITQ_MOE_DENSE_SHARD_MIN_NUMEL", "").strip()
+            try:
+                min_numel = int(raw_m) if raw_m else DEFAULT_MOE_DENSE_SHARD_MIN_NUMEL
+            except ValueError:
+                min_numel = DEFAULT_MOE_DENSE_SHARD_MIN_NUMEL
+        if int(min_numel) <= 0:
+            return sum(int(t.get("numel", 0)) for t in tasks) > 0
+        heavy_numel = sum(int(t.get("numel", 0)) for t in tasks if t.get("two") or t.get("packed"))
+        return heavy_numel >= int(min_numel)
+    # Smart auto mode: shard only heavy multi-code or row-sharded dense layers
+    heavy_tasks = [t for t in tasks if t.get("two") or t.get("packed") or (t.get("row_range") is not None)]
+    if len(heavy_tasks) < AUTO_MOE_DENSE_SHARD_MIN_TASKS:
+        return False
+    heavy_numel = sum(int(t.get("numel", 0)) for t in heavy_tasks)
+    if heavy_numel < AUTO_MOE_DENSE_SHARD_MIN_NUMEL:
+        return False
+    max_task_numel = max(int(t.get("numel", 0)) for t in heavy_tasks)
+    if heavy_numel > 0 and (max_task_numel / float(heavy_numel)) > 0.85:
+        return False
+    n_codes = _count_plan_distinct_codes(plan, heavy_tasks, ctx=ctx, l=l, pfx=pfx)
+    has_row_shards = any(t.get("row_range") is not None for t in heavy_tasks)
+    return bool(
+        n_codes >= AUTO_MOE_DENSE_SHARD_MIN_CODES
+        or heavy_numel >= AUTO_MOE_DENSE_SHARD_HUGE_NUMEL
+        or has_row_shards
+    )
+
+
+def should_use_bg_capture_merge(
+    *,
+    cap_merger_enabled: bool,
+    ex,
+    in_todo: bool,
+    pending: list[int],
+    layer_committed: bool,
+    keep_orig: bool,
+) -> bool:
+    """True when sharded MoE capture can overlap CPU merge/publish and idle-wait rounding on the lead GPU.
+
+    Safe with ``--protect auto|on|off`` because ``ctx.protect`` is read-only during auto/on publish
+    and isolated when ``mode == 'off'``.
+    """
+    return bool(
+        cap_merger_enabled and ex is not None and in_todo and pending and not layer_committed and not keep_orig
+    )
 
 
 def publish_moe_tasks_maybe_dshards(
@@ -346,7 +417,7 @@ def publish_moe_tasks_maybe_dshards(
         plan = _load_or_build_dense_plan(
             layer, l, pfx, hres, hd_plan, ctx, store, sig=sig, log=log, stage=0, hsrc=hsrc, n_gpus=int(n_gpus),
         )
-        if should_shard_moe_dense(plan, n_gpus=int(n_gpus)):
+        if should_shard_moe_dense(plan, n_gpus=int(n_gpus), ctx=ctx, l=l, pfx=pfx):
             capd.mkdir(parents=True, exist_ok=True)
             calls_p = capd / f"L{l:03d}.calls.pt"
             with ThreadPoolExecutor(max_workers=2, thread_name_prefix="moe-dpub") as pool:
@@ -771,9 +842,15 @@ def run_bg_sharded_capture_and_publish(
             hr, rc = cap_coord.merge_captured_slices(_d, _p, l, ex_e_l, _sa, _t0, _t1, merge_dev="cpu")
             if rc is not None:
                 coverage_file_fn(l, rc.per_call, None)
+            prot_pub = (
+                dataclasses.replace(ctx.protect, would={})
+                if (ctx.protect is not None and getattr(ctx.protect, "mode", None) == "off")
+                else ctx.protect
+            )
+            ctx_pub = dataclasses.replace(ctx, signs_done=set(), protect=prot_pub)
             cb = publish_moe_tasks_maybe_dshards(
                 capd=capd, l=l, layer=layer, pfx=pfx, hres=hr,
-                calls=(rc.calls if rc is not None else None), hsrc=hsrc, ctx=ctx,
+                calls=(rc.calls if rc is not None else None), hsrc=hsrc, ctx=ctx_pub,
                 store=store, sig=sig, n_gpus=n_gpus, save_dense=True,
                 allow_dshards=allow_dshards, capture_spill=capture_spill,
                 save_dense_fn=save_dense_fn, save_calls_fn=save_calls_fn, log=log,

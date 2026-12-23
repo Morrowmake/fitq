@@ -20,8 +20,27 @@ from typing import Callable
 import torch
 
 from fitq.convert.capture import ExpertRecorder, HessianHooks, UpstreamTap, load_calls, spill_dir
-from fitq.convert.cli_args import _mtp_ctx
-from fitq.convert.dense_io import BoundedLayerPrefetcher, estimate_layer_raw_bytes
+from fitq.convert.capture_accel import (
+    AffinityThreadPlan,
+    DriverLayerPrefetcher,
+    apply_affinity_worker_threads,
+    can_superbatch_offloaded_capture,
+    compute_trimmed_seq_len,
+    ensure_superbatch_proxy,
+    get_affinity_cpu_count,
+    infer_local_worker_ranks,
+    pad_trimmed_output,
+    plan_affinity_worker_threads,
+    run_offloaded_capture_superbatch,
+)
+from fitq.convert.cli_args import _mtp_ctx, resolve_long_bs
+from fitq.convert.dense_io import estimate_layer_raw_bytes
+from fitq.convert.elastic_sched import (
+    read_elastic_state,
+    resolve_worker_role,
+    worker_should_prefer_capture,
+    worker_should_yield_for_capture,
+)
 from fitq.convert.dense_row_shard import validate_loaded_dense_part
 from fitq.convert.moe_pipe import AsyncPartSaver
 from fitq.convert.enc import pmvit
@@ -495,8 +514,9 @@ def post_dense_shards(
             atomic_torch_save(payload, hp)
 
         n_writes = len(to_write_leaders) + len(to_write_hout)
-        if n_writes > 1:
-            with ThreadPoolExecutor(max_workers=min(4, n_writes), thread_name_prefix="dshard-io") as io_pool:
+        io_workers = max(1, min(4, n_writes, get_affinity_cpu_count()))
+        if io_workers > 1:
+            with ThreadPoolExecutor(max_workers=io_workers, thread_name_prefix="dshard-io") as io_pool:
                 futs = [io_pool.submit(_save_leader_file, lp, H, up_d) for lp, H, up_d in to_write_leaders]
                 futs += [io_pool.submit(_save_hout_file, hp, hout_d) for hp, hout_d in to_write_hout]
                 for fut in futs:
@@ -724,7 +744,7 @@ class CaptureShardCoordinator:
         streams: dict, emb_q: dict, up_on: bool, t0: float, log: Callable[[str], None],
         worker_active: Callable[[], None], comp_input: Callable, comp_advance_rows: Callable,
         apply_layer_dense_records: Callable, upstream_report: Callable, resolve_cover_stop_at: Callable,
-        need_mtp_stream: bool = True,
+        need_mtp_stream: bool = True, last_pool_layer: int | None = None,
     ):
         self.a, self.arch, self.dev = a, arch, dev
         self.work, self.capd, self.sig, self.todo = work, capd, sig, todo
@@ -734,6 +754,8 @@ class CaptureShardCoordinator:
         self.apply_layer_dense_records, self.upstream_report = apply_layer_dense_records, upstream_report
         self.resolve_cover_stop_at = resolve_cover_stop_at
         self.need_mtp_stream = bool(need_mtp_stream)
+        self.last_pool_layer = last_pool_layer if last_pool_layer is not None else (max(todo) if todo else None)
+        self._last_pool_pruned_layer: int | None = None
         self.enabled, self.shard_root = a.capture_shards > 1, tdir / "capshard"
         self._active_accum_dirs: set[Path] = set()
         self.last_stream_receipts: dict | None = None
@@ -803,6 +825,7 @@ class CaptureShardCoordinator:
         sp = spill_dir(self.capd, f"L{l:03d}") if plan["spill"] and ex is not None else None
         plan_ad_cap = int(plan.get("ad_cap") or 0)
         slice_ad_cap = ((plan_ad_cap + int(plan["k"]) - 1) // int(plan["k"])) if plan_ad_cap > 0 else 0
+        restore_sb_proxy = ensure_superbatch_proxy(ex) if ex is not None else (lambda: None)
         recd = ExpertRecorder(ex, inputs=plan["inputs"], spill=sp, ad_cap=slice_ad_cap) if ex is not None else None
         receipts = {}
         clog = capshard.CallLog(recd, d, plan, j)
@@ -841,6 +864,12 @@ class CaptureShardCoordinator:
                     bs_s = int(plan["long_bs"]) if name == "long" else bs
                     up_this = with_up and name == "base"
                     clog_part = "base" if name in ("base", "long") else "pool"
+                    seq_full = int(st_s.ids.shape[1])
+                    use_sb = bool(
+                        can_superbatch_offloaded_capture(ex, recd=recd, with_up=up_this, device=self.dev)
+                        and (r1 - r0) > bs_s
+                    )
+                    sb_max_m = 4 if name == "pool" else 8
                     src = stream_reader(st_s, par, bs_s, self.dev, rows=(r0, r1), generation=ai_s,
                                         compact_io=not up_this,
                                         reclaim_consumed=bool(plan.get("reclaim_input"))) if ai_s > 0 else None
@@ -851,7 +880,9 @@ class CaptureShardCoordinator:
                           (src or contextlib.nullcontext()), (csrc or contextlib.nullcontext())):
                         it = iter(src) if src is not None else None
                         cit = iter(csrc) if csrc is not None else None
-                        for i in range(r0, r1, bs_s):
+
+                        def _check_pool_stop() -> bool:
+                            nonlocal pool_early_stopped
                             if name == "pool" and recd is not None and recd.on and base_counts_j is not None:
                                 own_pool = recd.counts - base_counts_j
                                 if capshard.cross_slice_pool_met(
@@ -860,43 +891,127 @@ class CaptureShardCoordinator:
                                     recd.on = False
                                     pool_early_stopped = True
                                     if plan.get("last_pool_layer"):
-                                        break
+                                        return True
                             elif name == "pool" and pool_early_stopped and plan.get("last_pool_layer"):
-                                break
-                            rows = slice(i, min(r1, i + bs_s))
-                            vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
-                            x, hx = (next(it)[2:] if it is not None else (self.arch.embed(st_s.ids[rows]), None))
+                                return True
+                            return False
+
+                        def _run_one_batch(i_b: int, rows_b: slice, x_b, hx_b, vm_raw) -> None:
+                            s_eff = compute_trimmed_seq_len(vm_raw, seq_full)
+                            ids_b = st_s.ids[rows_b]
+                            if s_eff < seq_full:
+                                ids_in = ids_b[:, :s_eff].contiguous()
+                                vm_in = vm_raw[:, :s_eff].contiguous() if vm_raw is not None else None
+                                x_in = (x_b[:, :s_eff].contiguous() if x_b is not None else self.arch.embed(ids_in))
+                            else:
+                                ids_in = ids_b
+                                vm_in = vm_raw
+                                x_in = x_b if x_b is not None else self.arch.embed(ids_in)
                             if hooks is not None:
-                                hooks.valid_mask = vm_b
+                                hooks.valid_mask = vm_in
                                 hooks.reset_call()
                             if recd is not None:
-                                recd.valid_mask = vm_b
+                                recd.valid_mask = vm_in
                             clog.before()
                             tap = utap.get("t")
                             if up_this and tap is not None:
-                                tap.valid_mask = vm_b
+                                tap.valid_mask = vm_in
                                 tap.first()
-                            y = self.arch.run_layer(layer, l, x, st_s.ids[rows], **app_kw_s)
+                            y_eff = self.arch.run_layer(layer, l, x_in, ids_in, **app_kw_s)
                             if up_this:
-                                fwd = lambda h: self.arch.run_layer(layer, l, h, st_s.ids[rows], **app_kw_s)  # noqa: E731
-                                xt = next(cit)[2] if cit is not None else self.comp_input(l, par, rows)
+                                fwd = lambda h: self.arch.run_layer(layer, l, h, ids_in, **app_kw_s)  # noqa: E731
+                                xt_raw = next(cit)[2] if cit is not None else self.comp_input(l, par, rows_b)
+                                xt = xt_raw[:, :s_eff].contiguous() if s_eff < seq_full else xt_raw
                                 hooks.on = False
                                 if recd is not None:
                                     recd.on = False
                                 try:
                                     if tap is None:
                                         tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader), force_fp64=hooks._force_fp64)
-                                        tap.valid_mask = vm_b
-                                        tap.pair(fwd, self.arch.embed(st_s.ids[rows]) if l == 0 else hx.to(self.dev), xt)
+                                        tap.valid_mask = vm_in
+                                        x0_up = self.arch.embed(ids_in) if l == 0 else (
+                                            hx_b[:, :s_eff].contiguous().to(self.dev) if s_eff < seq_full else hx_b.to(self.dev)
+                                        )
+                                        tap.pair(fwd, x0_up, xt)
                                     else:
-                                        tap.valid_mask = vm_b
+                                        tap.valid_mask = vm_in
                                         tap.second(fwd, xt)
                                 finally:
                                     hooks.on = True
                                     if recd is not None:
                                         recd.on = True
                             clog.after(clog_part)
-                            out.put(i, y)
+                            out.put(i_b, pad_trimmed_output(y_eff, seq_full))
+
+                        if use_sb:
+                            sb_buf: list[dict] = []
+                            sb_bytes = 0
+                            sb_cap_bytes = 2 << 30
+                            stopped_early = False
+
+                            def _flush_sb() -> None:
+                                nonlocal use_sb, sb_bytes
+                                if not sb_buf:
+                                    return
+                                ran = False
+                                if len(sb_buf) >= 2:
+                                    ran = run_offloaded_capture_superbatch(
+                                        arch=self.arch, layer=layer, l=l, ex=ex, batches=sb_buf, dev=self.dev,
+                                        hooks=hooks, recd=recd, app_kw=app_kw_s,
+                                        should_stop_fn=_check_pool_stop,
+                                        before_replay_fn=lambda _it: clog.before(),
+                                        after_replay_fn=lambda it, y_full: (clog.after(clog_part), out.put(it["i"], y_full)),
+                                    )
+                                if not ran:
+                                    use_sb = False
+                                    for item in sb_buf:
+                                        if _check_pool_stop():
+                                            break
+                                        x_dev = item["x"].to(self.dev) if item["x"].device != torch.device(self.dev) else item["x"]
+                                        if hooks is not None:
+                                            hooks.valid_mask = item["vm"]
+                                            hooks.reset_call()
+                                        if recd is not None:
+                                            recd.valid_mask = item["vm"]
+                                        clog.before()
+                                        y_e = self.arch.run_layer(layer, l, x_dev, item["ids"], **app_kw_s)
+                                        clog.after(clog_part)
+                                        out.put(item["i"], pad_trimmed_output(y_e, item["s_full"]))
+                                sb_buf.clear()
+                                sb_bytes = 0
+
+                            for i in range(r0, r1, bs_s):
+                                if _check_pool_stop():
+                                    stopped_early = True
+                                    break
+                                rows = slice(i, min(r1, i + bs_s))
+                                vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
+                                x_raw, hx_raw = (next(it)[2:] if it is not None else (None, None))
+                                if not use_sb:
+                                    _run_one_batch(i, rows, x_raw, hx_raw, vm_b)
+                                    continue
+                                s_eff = compute_trimmed_seq_len(vm_b, seq_full)
+                                ids_in = st_s.ids[rows][:, :s_eff].contiguous() if s_eff < seq_full else st_s.ids[rows]
+                                vm_in = (vm_b[:, :s_eff].contiguous() if (vm_b is not None and s_eff < seq_full) else vm_b)
+                                x_cpu = (
+                                    (x_raw[:, :s_eff].contiguous().cpu() if s_eff < seq_full else x_raw.detach().cpu())
+                                    if x_raw is not None
+                                    else self.arch.embed(ids_in).detach().cpu()
+                                )
+                                sb_buf.append({"i": i, "x": x_cpu, "ids": ids_in, "vm": vm_in, "s_full": seq_full, "s_eff": s_eff})
+                                sb_bytes += int(x_cpu.numel()) * int(x_cpu.element_size())
+                                if len(sb_buf) >= sb_max_m or sb_bytes >= sb_cap_bytes:
+                                    _flush_sb()
+                            if not stopped_early:
+                                _flush_sb()
+                        else:
+                            for i in range(r0, r1, bs_s):
+                                if _check_pool_stop():
+                                    break
+                                rows = slice(i, min(r1, i + bs_s))
+                                vm_b = st_s.valid_mask[rows] if getattr(st_s, "valid_mask", None) is not None else None
+                                x_raw, hx_raw = (next(it)[2:] if it is not None else (None, None))
+                                _run_one_batch(i, rows, x_raw, hx_raw, vm_b)
                     if out.digest is not None:
                         receipts[name] = (out.end_row, out.digest.hexdigest())
                     if name == "pool" and recd is not None and base_counts_j is not None:
@@ -914,6 +1029,7 @@ class CaptureShardCoordinator:
                 recd.remove()
                 if sp is not None:
                     recd.calls.flush(raise_on_error=False)
+            restore_sb_proxy()
             prof.stop(_ps)
         if sp is not None:
             recd.calls.flush()
@@ -985,16 +1101,21 @@ class CaptureShardCoordinator:
         self._active_accum_dirs.add(d)
         long_st = self.streams.get("long")
         n_long = long_st.N if long_st is not None else 0
-        long_bs = (
-            1 if int(long_st.ids.shape[1]) >= 8192 else max(1, min(self.a.calib_bs, 8192 // max(1, int(long_st.ids.shape[1]))))
-        ) if long_st is not None else 1
-        last_pool_l = bool(app is None and self.todo and l == max(self.todo) and not self.need_mtp_stream)
+        long_bs = resolve_long_bs(int(long_st.ids.shape[1]), self.a.calib_bs, device=self.dev) if long_st is not None else 1
+        eff_last_pool = getattr(self, "last_pool_layer", None)
+        if eff_last_pool is None and self.todo:
+            eff_last_pool = max(self.todo)
+        can_prune_pool = bool(app is None and not self.need_mtp_stream and not getattr(self.a, "record_to", None))
+        last_pool_l = bool(can_prune_pool and eff_last_pool is not None and l >= int(eff_last_pool))
+        skip_pool_l = bool(can_prune_pool and eff_last_pool is not None and l > int(eff_last_pool))
+        self._last_pool_pruned_layer = int(l) if skip_pool_l else None
+        n_pool_plan = 0 if skip_pool_l else (self.streams["pool"].N if "pool" in self.streams else 0)
         reclaim_in = bool(
             getattr(self.a, "low_disk", False) and not getattr(self.a, "keep_work", False)
             and not getattr(self.a, "record_to", None) and ai_cur > 0
         )
         plan = capshard.make_plan(l, par, self.a.capture_shards, self.a.calib_bs, self.streams["base"].N,
-                                  self.streams["pool"].N if "pool" in self.streams else 0, l in self.todo,
+                                  n_pool_plan, l in self.todo,
                                   l in self.todo, bool(self.a.capture_spill and l in self.todo), stop_at,
                                   self.sig, up=want_up, app=app, epoch=attempt,
                                   n_long=n_long, long_bs=long_bs, last_pool_layer=last_pool_l,
@@ -1123,6 +1244,11 @@ class CaptureShardCoordinator:
                 freed = capshard.drop_unkept(parts, recd.keep, self.capd)
                 if self.a.record_to and l in self.todo:
                     self.prune_spill(l, {p["calls"]["dir"] for p in parts if p["calls"] is not None and "dir" in p["calls"]})
+                if self._last_pool_pruned_layer == int(l) and stop_at is not None and int(recd.counts.min()) < int(stop_at):
+                    raise RuntimeError(
+                        f"layer {l}: pool pass was pruned via base routing counts, but actual min expert count "
+                        f"{int(recd.counts.min())} < stop_at={int(stop_at)} (stale/mismatched routing counts)"
+                    )
                 rec_pool = sum(len(p["pool_per_call"]) for p in parts)
                 self.log(f"  layer {l}: pool calls taken {sum(recd.keep)} (serial rule) of {rec_pool} recorded by the slices "
                          f"of {sum(p['pool_calls'] for p in parts)}"
@@ -1242,7 +1368,8 @@ class CaptureShardCoordinator:
                 got = self._take_shard_slice(d, plan["k"], capshard.comp_done_path, run_c, plan=plan)
             elif fmt == capshard.FORMAT:
                 def run_s(j):
-                    lyr = get_worker_layer(l) if self.a.worker else self.arch.build_layer(l)
+                    with self.arch.offload_phase_scope("capture"):
+                        lyr = get_worker_layer(l) if self.a.worker else self.arch.build_layer(l)
                     if not self.a.worker:
                         box["layer"] = lyr
                     with clock.phase("capture"):
@@ -1302,7 +1429,7 @@ class WorkerCoordinator:
         self._cache_lru: OrderedDict[int, object] = OrderedDict()
         self._layer_est_cache: dict[int, int] = {}
         self._prefetcher = (
-            BoundedLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-w-prefetch")
+            DriverLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-w-prefetch")
             if (getattr(a, "worker", False) and getattr(a, "mode", "streamed") == "streamed")
             else None
         )
@@ -1437,6 +1564,8 @@ class WorkerCoordinator:
             self._reclaim_evicted_layer_mem()
 
     def clear_layer(self) -> None:
+        if self._prefetcher is not None:
+            self._prefetcher.discard_pending()
         if self._cache_lru:
             self._cache_lru.clear()
             self._reclaim_evicted_layer_mem(clear_hsrc=True)
@@ -1449,6 +1578,10 @@ class WorkerCoordinator:
         self.evict_committed_layer()
         if li in self._cache_lru:
             return False
+        if self._prefetcher is not None:
+            bfp = self._prefetcher.blockfp_prefetch
+            if bfp is not None and bfp.pending_layer not in (None, li):
+                bfp.discard_pending()
         max_slots = self._max_cache_slots(li)
         evicted = False
         while len(self._cache_lru) >= max_slots:
@@ -1628,6 +1761,8 @@ class WorkerCoordinator:
                         prior_etap = Path(em["etap_dir"])
                         prior_etap_apps = list(em["apps"])
                     self.log(f"{who}: {name}, {len(open_)} open expert chunks")
+                    if l >= 0 and hasattr(self.arch, "maybe_offload_experts_for_rounding"):
+                        self.arch.maybe_offload_experts_for_rounding(blk, l, where=f"{who} {name}")
                     hall_p = (self.capd / f"{name}.hall.pt") if (l >= 0 and not self.a.record_to) else None
                     with self.clock.phase("rounding"):
                         round_experts(exb, *args[:4], calls, hx, args[4], self.log, tap_chunk=self.a.tap_chunk,
@@ -1721,7 +1856,22 @@ class WorkerCoordinator:
         try:
             while True:
                 self.poll_part_errors()
-                if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
+                e_state = read_elastic_state(self.work, sig=self.sig)
+                e_role = resolve_worker_role(e_state, os.getpid(), sig=self.sig)
+                pend = sorted({p.name.split(".")[0] for g in ("*.calls.pt", "*.dense.pt") for p in self.capd.glob(g)}
+                              if self.capd.exists() and not self.a.record_to else ())
+                pend = [n for n in pend if (n == "MTP" or int(n[1:]) in self.todo)
+                        and not (self.work / "layers" / f"{n}.pt").exists()]
+                dshards_open = any(
+                    int(mp.parent.name[1:].split(".")[0]) in self.todo
+                    and not (self.work / "layers" / f"{mp.parent.name.split('.')[0]}.pt").exists()
+                    for mp in self.capd.glob("L[0-9]*.dshards/manifest_*.json")
+                ) if self.capd.exists() and not self.a.record_to else False
+                e_pending_cnt = max(len(pend), int((e_state or {}).get("pending_count", 0)))
+                prefer_cap = worker_should_prefer_capture(
+                    e_role, has_round_work=bool(pend or dshards_open), pending_count=e_pending_cnt,
+                )
+                if prefer_cap and self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
                     idle0 = None
                     idle_sleep = 0.02
                     continue
@@ -1738,20 +1888,25 @@ class WorkerCoordinator:
                         idle0 = None
                         idle_sleep = 0.02
                         continue
-                pend = sorted({p.name.split(".")[0] for g in ("*.calls.pt", "*.dense.pt") for p in self.capd.glob(g)}
-                              if self.capd.exists() and not self.a.record_to else ())
-                pend = [n for n in pend if (n == "MTP" or int(n[1:]) in self.todo)
-                        and not (self.work / "layers" / f"{n}.pt").exists()]
                 did = False
-                cap_yield = self.cap_coord.has_open_capture if self.cap_coord.enabled else None
+                cap_yield = (
+                    (lambda _r=e_role, _pc=e_pending_cnt: worker_should_yield_for_capture(
+                        _r, has_open_capture_fn=self.cap_coord.has_open_capture,
+                        has_more_round_work=True, pending_count=_pc,
+                    ))
+                    if self.cap_coord.enabled
+                    else None
+                )
                 for name in pend:
-                    if self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
+                    if prefer_cap and self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
                         did = True
                         break
                     if self.work_layer(name, should_yield=cap_yield):
                         did = True
                         if cap_yield is not None and cap_yield():
                             break
+                if not did and not prefer_cap and self.cap_coord.capture_work(self.clock, self.get_layer, self.clear_layer):
+                    did = True
                 if did:
                     idle0 = None
                     idle_sleep = 0.02
