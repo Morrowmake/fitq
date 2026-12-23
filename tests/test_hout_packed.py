@@ -78,3 +78,24 @@ def test_packed_adapter(tmp_path):
         y = hout._OffloadedGroupedExpertsFn.apply(x, idx, w, module, 3, True)
         return [t.contiguous().view(torch.uint8) for t in (y, *torch.autograd.grad(y.sum(), (x, w)))]
     assert all(torch.equal(a, b) for a, b in zip(run(ref), run(ex), strict=True))
+
+
+def test_capture_result_mixed_cpu_and_device_finiteness():
+    """Regression for FP64 fallback leaving one dense Gram on CPU while siblings stay on CUDA."""
+    mod = torch.nn.Module()
+    mod.a = torch.nn.Linear(4, 4, bias=False)
+    mod.b = torch.nn.Linear(4, 4, bias=False)
+    dev = torch.device("cuda:0") if torch.cuda.is_available() else torch.device("cpu")
+    cap = hout._Capture(None, mod, None, hout._Ieee(), dev, "layer 1", only_names={"a", "b"}, experts_hout=False)
+    cap.dense["a"] = torch.eye(4, dtype=torch.float32, device="cpu")
+    cap.dense["b"] = torch.eye(4, dtype=torch.float32, device=dev)
+    res = cap.result()
+    assert set(res["dense"]) == {"a", "b"}
+    # Planted non-finite CPU Gram must still be caught loudly
+    cap2 = hout._Capture(None, mod, None, hout._Ieee(), dev, "layer 1", only_names={"a", "b"}, experts_hout=False)
+    bad = torch.eye(4, dtype=torch.float32, device="cpu")
+    bad[0, 0] = float("nan")
+    cap2.dense["a"] = bad
+    cap2.dense["b"] = torch.eye(4, dtype=torch.float32, device=dev)
+    with pytest.raises(hout.HoutError, match="non-finite dense statistic a"):
+        cap2.result()

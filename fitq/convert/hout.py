@@ -704,8 +704,9 @@ class _Capture:
         if missing:
             raise HoutError(f"{self.what}: no gradient reached linear(s) {missing}")
         # Check finiteness on-device before D2H packing (avoids slow 450 MB CPU scans per layer).
-        gpu_fin = [torch.isfinite(self.dense[n]).all() for n in self.names if torch.is_tensor(self.dense[n]) and self.dense[n].is_floating_point()]
-        if gpu_fin and not bool(torch.stack(gpu_fin).all().item()):
+        gpu_fin = [torch.isfinite(self.dense[n]).all() for n in self.names if torch.is_tensor(self.dense[n]) and self.dense[n].is_floating_point() and self.dense[n].device.type != "cpu"]
+        cpu_bad = any(not _finite(self.dense[n]) for n in self.names if torch.is_tensor(self.dense[n]) and self.dense[n].is_floating_point() and self.dense[n].device.type == "cpu")
+        if cpu_bad or (gpu_fin and not bool(torch.stack(gpu_fin).all().item())):
             for n in self.names:
                 t = self.dense[n]
                 if torch.is_tensor(t) and t.is_floating_point() and not _finite(t):
