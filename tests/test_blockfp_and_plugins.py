@@ -121,3 +121,29 @@ def test_driver_submodules_and_facade_parity():
     assert driver._cleanup_work_after_verify is assembly._cleanup_work_after_verify
     assert assembly.table_key("model.layers.1.engram.embed.weight", False) == "model_layers_1_engram_embed_weight"
     assert assembly.table_key("model.ple.shard_0.weight", True) == "shard_0"
+
+
+def test_compressed_tensors_mxfp4_names(tmp_path):
+    import json
+    from safetensors.torch import save_file
+    from fitq.convert.ckpt import Checkpoint
+
+    data = {"p.weight_packed": torch.full((2, 16), 0x23, dtype=torch.uint8),
+            "p.weight_scale": torch.full((2, 1), 128, dtype=torch.uint8)}
+    save_file(data, tmp_path / "model.safetensors")
+    headers = {k: {"shape": list(t.shape), "dtype": "U8"} for k, t in data.items()}
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"quantization_config": {"format": "pack-quantized"}}))
+    blockfp.normalize_packed_mxfp4(headers, tmp_path)
+    assert headers.keys() == data.keys()
+    config.write_text(json.dumps({"text_config": {"quantization_config": {"format": "mxfp4-pack-quantized"}}}))
+    ck = Checkpoint(tmp_path)
+    assert set(ck.map) == {"p.weight"} and set(ck.companions) == {"p.weight_scale"}
+    assert torch.equal(ck.get("p.weight"), torch.tensor([[3., 2.]]).repeat(2, 16))
+    for extra in ({"p.weight": headers["p.weight_packed"]},
+                  {"p.weight_scale": {"shape": [2, 2], "dtype": "U8"}},
+                  {"p.weight_scale": {"shape": [2, 1], "dtype": "F32"}}):
+        with pytest.raises(blockfp.BlockFPError, match="p.weight"):
+            blockfp.normalize_packed_mxfp4({**headers, **extra}, tmp_path)
+    with pytest.raises(blockfp.BlockFPError, match="missing companion"):
+        blockfp.normalize_packed_mxfp4({"p.weight_packed": headers["p.weight_packed"]}, tmp_path)

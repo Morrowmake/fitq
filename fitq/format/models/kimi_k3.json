@@ -1,0 +1,160 @@
+{
+  "format": "fitq-model/1",
+  "name": "kimi_k3",
+  "describes": "Moonshot Kimi K3 and K3.1 Pro. KDA with gated NoPE MLA, optional sparse indexing, block attention residuals and latent SiTU experts.",
+  "match": {"model_type": ["kimi_k3", "kimi_k31"]},
+  "prefix": "language_model.model.",
+  "roles": [
+    {"role": "vision", "match": "^(vision_tower|mm_projector)\\.", "kind": "exact"},
+    {"role": "embedding", "match": "{prefix}embed_tokens\\.weight$", "kind": "int8row"},
+    {"role": "head", "match": "^language_model\\.lm_head\\.weight$", "kind": "plain8"},
+    {"role": "norms", "match": "{prefix}norm\\.weight$", "kind": "exact"},
+    {"role": "mixer_final", "match": "{prefix}output_attn_res_(proj|norm)\\.weight$", "kind": "exact"},
+    {"role": "exact_misc", "match": "{layer}(self_attention|mlp)_res_proj\\.weight$", "kind": "exact"},
+    {"role": "norms", "match": "{layer}(input_layernorm|post_attention_layernorm|(self_attention|mlp)_res_norm|self_attn\\.(o_norm|q_a_layernorm|kv_a_layernorm)|block_sparse_moe\\.routed_expert_norm)\\.weight$", "kind": "exact"},
+    {"role": "attn", "match": "{layer}self_attn\\.(g_proj|o_proj|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)\\.weight$", "kind": "packed"},
+    {"role": "linear_attn", "match": "{layer}self_attn\\.(q|k|v|f_a|f_b)_proj\\.weight$", "kind": "packed"},
+    {"role": "exact_misc", "match": "{layer}self_attn\\.(A_log|dt_bias|[qkv]_conv1d\\.weight|b_proj\\.weight)$", "kind": "exact"},
+    {"role": "indexer", "match": "{layer}self_attn\\.indexer\\.(wq_b|wk)\\.weight$", "kind": "packed"},
+    {"role": "norms", "match": "{layer}self_attn\\.indexer\\.k_norm\\.(weight|bias)$", "kind": "exact"},
+    {"role": "exact_misc", "match": "{layer}self_attn\\.indexer\\.weights_proj\\.weight$", "kind": "exact"},
+    {"role": "mlp", "match": "{layer}mlp\\.(up|gate|down)_proj\\.weight$", "kind": "packed"},
+    {"role": "shared", "match": "{layer}block_sparse_moe\\.(shared_experts\\.(up|gate|down)|routed_expert_(down|up))_proj\\.weight$", "kind": "packed"},
+    {"role": "router", "match": "{layer}block_sparse_moe\\.gate\\.(weight|e_score_correction_bias)$", "kind": "exact"},
+    {"role": "experts", "match": "{layer}block_sparse_moe\\.experts\\.\\d+\\.w[123]\\.weight(_packed)?$", "kind": "packed"},
+    {"role": "exact_misc", "match": "{layer}block_sparse_moe\\.experts\\.\\d+\\.w[123]\\.weight_scale$", "kind": "exact"}
+  ],
+  "linear_roles": {
+    "self_attn.q_proj": "linear_attn",
+    "self_attn.k_proj": "linear_attn",
+    "self_attn.v_proj": "linear_attn",
+    "self_attn.f_a_proj": "linear_attn",
+    "self_attn.f_b_proj": "linear_attn",
+    "self_attn.b_proj": "exact_misc",
+    "self_attn.g_proj": "attn",
+    "self_attn.o_proj": "attn",
+    "self_attn.q_a_proj": "attn",
+    "self_attn.q_b_proj": "attn",
+    "self_attn.kv_a_proj_with_mqa": "attn",
+    "self_attn.kv_b_proj": "attn",
+    "self_attn.indexer.wq_b": "indexer",
+    "self_attn.indexer.wk": "indexer",
+    "self_attn.indexer.weights_proj": "exact_misc",
+    "mlp.up_proj": "mlp",
+    "mlp.gate_proj": "mlp",
+    "mlp.down_proj": "mlp",
+    "block_sparse_moe.routed_expert_down_proj": "shared",
+    "block_sparse_moe.routed_expert_up_proj": "shared",
+    "block_sparse_moe.shared_experts.gate_proj": "shared",
+    "block_sparse_moe.shared_experts.up_proj": "shared",
+    "block_sparse_moe.shared_experts.down_proj": "shared"
+  },
+  "rounding": {
+    "onesided": ["self_attn.indexer.wq_b", "self_attn.indexer.wk"],
+    "shared_expert_inputs": []
+  },
+  "engine_groups": [
+    ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"],
+    ["self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa"],
+    ["mlp.up_proj", "mlp.gate_proj"],
+    ["block_sparse_moe.shared_experts.gate_proj", "block_sparse_moe.shared_experts.up_proj", "block_sparse_moe.routed_expert_down_proj"]
+  ],
+  "budget": {
+    "groups": {
+      "self_attn.q_proj": "kda_in",
+      "self_attn.k_proj": "kda_in",
+      "self_attn.v_proj": "kda_in",
+      "self_attn.f_a_proj": "forget_in",
+      "self_attn.f_b_proj": "forget_out",
+      "self_attn.g_proj": "gate",
+      "self_attn.o_proj": "attn_out",
+      "self_attn.q_a_proj": "mla_in",
+      "self_attn.kv_a_proj_with_mqa": "mla_in",
+      "self_attn.q_b_proj": "mla_q",
+      "self_attn.kv_b_proj": "mla_kv",
+      "self_attn.indexer.wq_b": "idx_q",
+      "self_attn.indexer.wk": "idx_k",
+      "mlp.up_proj": "mlp_in",
+      "mlp.gate_proj": "mlp_in",
+      "mlp.down_proj": "mlp_out",
+      "block_sparse_moe.routed_expert_down_proj": "sh_in",
+      "block_sparse_moe.routed_expert_up_proj": "latent_out",
+      "block_sparse_moe.shared_experts.gate_proj": "sh_in",
+      "block_sparse_moe.shared_experts.up_proj": "sh_in",
+      "block_sparse_moe.shared_experts.down_proj": "sh_out"
+    }
+  },
+  "architecture": {
+    "code_path": "kimi_k3",
+    "transformers_module": null,
+    "classes": {"layer": "KimiBlock", "norm": "RMSNormFP32", "rotary": null, "inmemory_model": null},
+    "text_config": "text_config",
+    "layer_types": {"linear_attention": null, "full_attention": "create_causal_mask"},
+    "default_layer_type": "linear_attention",
+    "moe": true,
+    "experts": {
+      "module": "block_sparse_moe.experts",
+      "router": "block_sparse_moe.gate",
+      "layout": "per_expert_checkpoint",
+      "dispatch": "f32_loop",
+      "gate_grad": "module"
+    },
+    "routers": {"KimiGate": "sigmoid_bias_group_topk_scaled"},
+    "embedding": "embed_tokens.weight",
+    "final_norm": "norm.weight",
+    "head": "language_model.lm_head.weight",
+    "drafting": null,
+    "no_grad_linears": ["self_attn.indexer.wq_b", "self_attn.indexer.wk", "self_attn.indexer.weights_proj"],
+    "inmemory": false,
+    "carry_stream": {"kind": "attn_res", "attn_res_block_keys": ["attn_res_block_size"]},
+    "fp32_params": [
+      "self_attn.A_log", "self_attn.dt_bias", "self_attn.o_norm.weight",
+      "self_attn.q_conv1d.weight", "self_attn.k_conv1d.weight", "self_attn.v_conv1d.weight",
+      "block_sparse_moe.gate.e_score_correction_bias"
+    ]
+  },
+  "tp_sharding": {
+    "col_sharded": [],
+    "row_sharded": [".self_attn.g_proj", ".self_attn.f_b_proj", ".indexer.wq_b"],
+    "replicated": [
+      "self_attn.f_a_proj", "self_attn.b_proj",
+      "self_attn.q_a_proj", "self_attn.kv_a_proj_with_mqa", "self_attn.indexer.wk",
+      "self_attn.indexer.weights_proj", "block_sparse_moe.routed_expert_down_proj",
+      "block_sparse_moe.routed_expert_up_proj"
+    ]
+  },
+  "config_keys": {
+    "layers": ["num_hidden_layers"],
+    "hidden_size": ["hidden_size"],
+    "num_experts": ["num_experts"],
+    "experts_per_token": ["num_experts_per_token"],
+    "expert_width": ["moe_intermediate_size"],
+    "expert_hidden_size": ["routed_expert_hidden_size"],
+    "drafting_layers": ["num_nextn_predict_layers"]
+  },
+  "recipe": {"rot_in_max": 1024},
+  "chat_template": {
+    "file": null,
+    "prefix": null,
+    "turn_start": "<|open|>message ",
+    "turn_end": "<|close|>message<|sep|><|end_of_msg|>",
+    "roles": {"system": "role=\"system\"<|sep|>", "user": "role=\"user\"<|sep|>", "assistant": "role=\"assistant\"<|sep|>", "tool": "role=\"tool\"<|sep|>"},
+    "think_start": "<|open|>think<|sep|>",
+    "think_end": "<|close|>think<|sep|>",
+    "stop": ["<|end_of_msg|>"]
+  },
+  "sampling": {
+    "thinking": {"temperature": 1.0, "top_p": 0.95, "top_k": 0, "presence_penalty": 0.0},
+    "template_kwargs": {"thinking": true, "thinking_effort": "max"},
+    "source": "Kimi K3 and K3.1 Pro model cards, single-step evaluations."
+  },
+  "memory": {
+    "kv_bytes_per_token": "24 * (kv_lora_rank + qk_rope_head_dim + 128) * 2",
+    "kv_note": "24 MLA layers. Includes 128 BF16 index key values per layer on K3.1 Pro, an upper bound for K3.",
+    "state_gib_per_seq": 0.42,
+    "host_side": {"contains": [], "prefixes": ["vision_tower.", "mm_projector."]},
+    "embedding_on_card": "int8row",
+    "kv_replicated": true
+  },
+  "verified": false
+}

@@ -497,7 +497,9 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     if not cfg_path.is_file():
         raise AutoMapError(f"{model_dir}: config.json not found")
     cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+    from fitq.format.blockfp import normalize_packed_mxfp4
     tensors = read_safetensors_headers(model_dir)
+    normalize_packed_mxfp4(tensors, model_dir)
 
     st = None
     try:

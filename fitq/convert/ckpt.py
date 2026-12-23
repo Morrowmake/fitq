@@ -131,7 +131,7 @@ class Checkpoint:
         self._total_shard_opens: int = 0
         self._lock = threading.Lock()
         self.drop_read_cache: bool = False
-        from fitq.format.blockfp import discover_sources, quant_groups
+        from fitq.format.blockfp import discover_sources, normalize_packed_mxfp4, quant_groups
         groups = quant_groups(self.path)
         self.blocks: dict = {}       # block-scaled weight name -> fitq.format.blockfp.BlockSource
         self.companions: dict = {}   # their companion tensors -> file (hidden from map)
@@ -139,7 +139,7 @@ class Checkpoint:
         if not has_qcfg:
             has_qcfg = any(
                 k.endswith((
-                    ".qscale_weight", ".weight_scale", "_weight_scale", ".weight_scale_2", "_weight_scale_2",
+                    ".qscale_weight", ".weight_packed", ".weight_scale", "_weight_scale", ".weight_scale_2", "_weight_scale_2",
                     "_scale", ".scale", ".weight_scale_inv", "_scale_inv",
                     ".input_scale", ".k_scale", ".v_scale",
                 ))
@@ -156,6 +156,7 @@ class Checkpoint:
                 for k, v in read_header(self.path / fn).items():
                     if self.map.get(k) == fn:
                         hdrs[k] = dict(v, file=str(self.path / fn))
+            normalize_packed_mxfp4(hdrs, self.path, self.map)
             self.blocks, comp = discover_sources(hdrs, self.path, tp_size=self.metadata.get("tp_size", 1))
             self.companions = {k: self.map.pop(k) for k in sorted(comp)}
 

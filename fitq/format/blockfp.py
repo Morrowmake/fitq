@@ -807,6 +807,34 @@ def sources(headers: dict, groups: dict) -> tuple[dict, set]:
     return out, comp
 
 
+def normalize_packed_mxfp4(headers: dict, model_dir, weight_map: dict | None = None) -> None:
+    """Expose compressed-tensors MXFP4 .weight_packed as .weight to the planner and loader.
+
+    Only the logical key changes. BlockSource reads the original bytes by shard and offset.
+    Other packed formats (including integer quantization) can use the same suffix.
+    """
+    packed = [n for n in headers if n.endswith(".weight_packed")]
+    if not packed:
+        return
+    config = Path(model_dir) / "config.json"
+    if not config.is_file():
+        return
+    cfg = json.loads(config.read_text(encoding="utf-8"))
+    quant = cfg.get("quantization_config") or (cfg.get("text_config") or {}).get("quantization_config")
+    if not isinstance(quant, dict) or quant.get("format") != "mxfp4-pack-quantized":
+        return
+    for name in packed:
+        logical = name.removesuffix("_packed")
+        if logical in headers or (weight_map is not None and logical in weight_map):
+            raise BlockFPError(f"{name}: conflicting tensor {logical}")
+        if len(headers[name]["shape"]) not in (2, 3):
+            raise BlockFPError(f"{name}: expected a matrix or stack of matrices")
+        _parse_one(name, "mxfp4", headers, logical + "_scale")
+        headers[logical] = headers.pop(name)
+        if weight_map is not None:
+            weight_map[logical] = weight_map.pop(name)
+
+
 def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]:
     """Model-agnostic block-scaled source discovery:
       1. If hf_quant_config.json has parameter_groups (e.g. Thinking Machines' Inkling-2-Mini), use sources().
