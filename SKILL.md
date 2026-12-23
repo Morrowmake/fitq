@@ -1,6 +1,6 @@
 ---
 name: fitq
-description: Guide users—technical or non-technical—through planning, converting, optionally personalizing or healing, actively monitoring, verifying, and evaluating FITQ 2.0 quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM, VLM, or MoE model to FITQ 2.0, choose sizes for their hardware or for public sharing, tailor a model to their local sessions, or verify and compare checkpoints.
+description: Guide users—technical or non-technical—through planning, converting, optionally personalizing or healing, actively monitoring, verifying, and evaluating FITQ 2.0 quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM, VLM, or MoE model to FITQ 2.0, choose sizes for their hardware or for public sharing or tailor a model to their local sessions.
 ---
 
 # FITQ Collaborator Skill
@@ -40,7 +40,7 @@ Keep Turn 1 short, warm, and conversational (never dump a full CLI block or a 10
    - Uploading/sharing (e.g., Hugging Face) for others across different GPUs?
 2. **Fork #1 — All-Rounder vs. Personalized *(ALWAYS offer explicitly unless they already asked for an all-rounder / general / public quant)*:**
    - **All-Rounder:** Balanced accuracy across everything—coding, chat, reasoning, math, writing, and multiple languages. The best default, and always the right choice when sharing/uploading.
-   - **Personalized:** Scans the user's real coding/agent sessions on their machine to find the parts of the model most important to *their* daily workload and gives those parts extra accuracy, while holding a safety floor so general capability stays intact. Ideal for a private daily-driver model (never for public uploads).
+   - **Personalized:** Scans the user's real coding/agent sessions on their machine to find the parts of the model most important to *their* daily workload and gives those parts extra accuracy, while holding a safety floor so general capability stays intact. Ideal for a private daily-driver model or a model for specialised workloads.
 
 *(Match a hands-off user's pace: if they say "just make me the best all-rounder for my 3090," respect their brevity—skip open-ended back-and-forth, propose one clear recommended setup, and only ask the 1–2 choices that genuinely change the outcome.)*
 
@@ -55,6 +55,12 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
   - Ask how they plan to use it: **rough conversation length** (short chat vs. long multi-file coding/documents) and **how many sessions/agents at once** (1 personal chat vs. multiple parallel agent tabs).
   - Explain simply that longer conversations and multiple sessions need free GPU memory alongside the model weights.
   - **Context-headroom rule (CRITICAL):** Unless the user explicitly says they want less (or the model's native max context is smaller), **never recommend a size that leaves less than `128,000` tokens of context for `1` user** (at `int8`/`fp8` KV cache)—a non-technical user may not realize how quickly `64,000` tokens runs out in real coding or document sessions. **Where VRAM allows, aim for `500,000+` tokens of context** (at `int8`/`fp8` KV cache) so long sessions and parallel agents stay comfortable.
+  - **Calculate the KV-cache math for *this specific model* from `<MODEL>/config.json`** (never use a generic guess—it varies by `10×+` across architectures):
+    - *Standard / GQA attention:* `2 × n_full_attn_layers × num_key_value_heads × head_dim × 1 byte` per token at `int8`/`fp8` KV (plus `~1–2 GiB` serving runtime/activation headroom).
+    - *Hybrid linear-attention / GDN / Mamba models:* Only full-attention layers (`layer_types` / `full_attention_interval`) grow with token count; recurrent/linear layers use a small fixed `O(1)` state per active session.
+    - *MLA (compressed latent attention):* `n_attn_layers × (kv_lora_rank + qk_rope_head_dim) × 1 byte` per token.
+    - *Sliding-window layers:* Cap those layers at `min(context_tokens, sliding_window)`.
+    - Multiply by target context × concurrent sessions to compute the exact GPU VRAM available for model weights.
   - Offer **2–3 concrete size options** (e.g., *Max accuracy / >= 128K context*, *Balanced sweet spot / ~500K+ context — Recommended*, *Compact / huge context or many parallel agents*) showing GPU memory used, room left for conversation memory, and disk size.
   - *Only if strictly 1 GPU locally:* Mention the optional single-GPU mode (`--single-node`) for a tiny extra accuracy bump, clearly warning it cannot later be split across multiple GPUs.
 - **If uploading or sharing:**
@@ -64,10 +70,10 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
 ### B. Model-Specific Extras *(ONLY ask for parts this model actually has!)*
 - **Image support (`--vision`):** *"This model can read images. Keeping image support only takes ~0.3–0.8 GB — keep it (recommended) or drop it for text-only?"* Never silently drop Vision (`--vision omit`) without asking.
 - **Built-in speed booster (`--drafter`):** *"This model has a built-in speed booster that lets compatible engines generate multiple tokens at once (~0.4–0.7 GB on disk, 0 GB GPU cost if unused). Keep it (recommended), or drop it if you'll use a separate external drafter?"*
-- **System-RAM lookup table (`--table` — required on PLE/Engram models):** *"Part of this model lives in regular computer RAM (~XX GB), not GPU memory. Keeping it untouched (`exact`) gives zero accuracy loss if you have the RAM and disk; compressing it (`int8`, `fq6`, or `fq4`) saves tens of GB of RAM and disk on tighter machines."*
+- **System-RAM lookup table (`--table` — required on PLE/Engram models):** *"Part of this model lives in regular computer RAM or your storage (~XX GB), not GPU memory. Keeping it untouched (`exact`) gives zero accuracy loss if you have the RAM and disk; compressing it (`int8`, `fq6`, or `fq4`) saves tens of GB of RAM or disk on tighter machines."*
 
 ### C. Calibration Data (Branching on Fork #1)
-- **All-Rounder path:** FITQ's built-in offline 7-domain calibration pack runs automatically with zero setup. Only mention custom text (`--calib FILE`) or on-policy text (`fitq self-calib`) if they ask about a specialized domain (e.g. legal, medical, rare language).
+- **All-Rounder path:** FITQ's built-in offline 7-domain calibration pack runs automatically with zero setup. Recommend that the user use the general calibration pack unless they have a carefully designed calibration pack of their own (`--calib FILE`).
 - **Personalized path *(collaborate actively — never treat `fitq collect` as a blind one-liner)*:**
   - Run `fitq collect --list-projects --json` and inspect real project names, recency, byte shares, and sample session paths (even reading a couple of project READMEs/samples if helpful) to understand what each project actually is.
   - Decide **together** with the user: which active projects matter most, which stale/throwaway/ops projects to drop, whether to include active source files (`--include-code`), and whether to hold out their newest sessions (`--eval-out personal_eval.jsonl`) to verify real improvement honestly.
@@ -171,7 +177,7 @@ fitq eval-compare <A>/eval_report.json <B>/eval_report.json --out compare.json
 fitq drafter <DRAFTER_SRC> <OUT> <OUT_DRAFTER>
 ```
 
-**Power-user knobs (`--help-all`, surface ONLY when asked):**
+**Power-user knobs (`--help-all`, surface ONLY when asked and do NOT use without specific instructions):**
 - `--max-expert-codes 1|2|3|0`: `1` = uniform routed experts per MoE layer (peak serving speed, full cross-layer allocation); `3` = default for `--personalize` (Reserve Floor); `0` = unconstrained.
 - `--starts 1|2|4`: multi-start trellis search (`1` default; `2` or `4` trades extra runtime for tiny extra accuracy).
 - `--role-widths core=6,experts=4`: manual per-role width pins (skips sensitivity when every role is pinned to one width).
