@@ -432,6 +432,14 @@ def expert_record(states, choice, common, names, *, device_pack=None, strip=4096
     return PackedTensor(code=choice.describe(), states=states.to(dtype).cpu(), **common)
 
 
+from fitq.format.expert_pack_async import (  # noqa: E402
+    PendingExpertBatch,
+    expert_record_batch_async,
+    materialize_part_records,
+    submit_expert_part_async,
+)
+
+
 def pack_expert_part(part, names):
     """Compact complete routed matrices only, preserving signs and canonical order."""
     part["records"] = [
@@ -996,6 +1004,7 @@ class DirectWriter:
         verify_prepacked: bool = True,
         shard_bytes: int = 0,
         split_shard_groups: bool = True,
+        defer_exact_hash: bool = False,
     ):
         _check_little_endian()
         self.path = _validate_writer_path(Path(path))
@@ -1019,6 +1028,9 @@ class DirectWriter:
         self._put: set = set()
         self.names = names
         self.verify_prepacked = bool(verify_prepacked)
+        self.defer_exact_hash = bool(defer_exact_hash)
+        self._deferred_exact: set[str] = set()
+        self._precomputed_shard_sha: dict[int, str] = {}
 
     def _require(self, expected: _DirectPhase, op: str) -> None:
         if self._phase != expected:
@@ -1027,6 +1039,13 @@ class DirectWriter:
     def plan(self, rec) -> str:
         self._require(_DirectPhase.PLANNING, "plan")
         if isinstance(rec, ExactStream):
+            if self.defer_exact_hash:
+                from fitq.format.exact_stream_fast import can_defer_exact_stream, plan_deferred_exact_stream
+                if can_defer_exact_stream(rec):
+                    name, e, sizes = plan_deferred_exact_stream(rec, self.names)
+                    out_name = self.plan_planned(name, e, sizes, None)
+                    self._deferred_exact.add(out_name)
+                    return out_name
             return self.plan_planned(*rec.scan(self.names))
         if isinstance(rec, PrepackedRecord):
             sizes = _check_prepacked_meta(rec, self.names)
@@ -1042,10 +1061,18 @@ class DirectWriter:
         ordered: list[str] = []
         pending: list[ExactStream] = []
         pending_names: set[str] = set()
+        if self.defer_exact_hash:
+            from fitq.format.exact_stream_fast import can_defer_exact_stream, plan_deferred_exact_stream
         for rec in records:
             if isinstance(rec, ExactStream):
                 if rec.name in self.entries or rec.name in pending_names:
                     raise HxFormatError(f"tensor {rec.name!r} added twice")
+                if self.defer_exact_hash and can_defer_exact_stream(rec):
+                    name, e, sizes = plan_deferred_exact_stream(rec, self.names)
+                    self.plan_planned(name, e, sizes, None)
+                    self._deferred_exact.add(name)
+                    ordered.append(name)
+                    continue
                 pending_names.add(rec.name)
                 pending.append(rec)
                 ordered.append(rec.name)
@@ -1140,10 +1167,14 @@ class DirectWriter:
     def put(self, rec) -> str:
         self._require(_DirectPhase.WRITING, "put")
         if isinstance(rec, ExactStream):
-            from fitq.format.exact_stream import resolve_exact_workers, scan_exact_stream, try_fileno
-
             name = rec.name
             self._check_put(name)
+            if name in self._deferred_exact:
+                from fitq.format.exact_stream_fast import put_deferred_exact_streams
+                put_deferred_exact_streams(self, [rec], workers=None, chunk_bytes=_STREAM_CHUNK_BYTES)
+                return name
+            from fitq.format.exact_stream import resolve_exact_workers, scan_exact_stream, try_fileno
+
             dst, base = self._dst_for(name)
             abs_off = base + self.offs[name]["data"]
             fd = try_fileno(dst)
@@ -1208,6 +1239,7 @@ class DirectWriter:
         self._require(_DirectPhase.WRITING, "put")
         ordered: list[str] = []
         pending: list[ExactStream] = []
+        pending_deferred: list[ExactStream] = []
         pending_names: set[str] = set()
         for rec in records:
             if isinstance(rec, ExactStream):
@@ -1215,13 +1247,19 @@ class DirectWriter:
                 if rec.name in pending_names:
                     raise HxFormatError(f"tensor {rec.name!r} put twice")
                 pending_names.add(rec.name)
-                pending.append(rec)
+                if rec.name in self._deferred_exact:
+                    pending_deferred.append(rec)
+                else:
+                    pending.append(rec)
                 ordered.append(rec.name)
             else:
                 rec_name = rec.key if isinstance(rec, SignVector) else getattr(rec, "name", None)
                 if rec_name in pending_names:
                     raise HxFormatError(f"tensor {rec_name!r} put twice")
                 ordered.append(self.put(rec))
+        if pending_deferred:
+            from fitq.format.exact_stream_fast import put_deferred_exact_streams
+            put_deferred_exact_streams(self, pending_deferred, workers=workers, chunk_bytes=_STREAM_CHUNK_BYTES)
         if pending:
             put_exact_streams(self, pending, workers=workers, chunk_bytes=_STREAM_CHUNK_BYTES)
         return ordered
@@ -1232,6 +1270,10 @@ class DirectWriter:
         missing = sorted(set(self.entries) - self._put)
         if missing:
             raise HxFormatError(f"{len(missing)} planned tensor(s) never put, e.g. {missing[:3]}")
+        for n in self.entries:
+            sha = self.hashes.get(n)
+            if not isinstance(sha, str) or not _HEX64_RE.match(sha):
+                raise HxFormatError(f"{n}: missing or invalid tensor sha256 at finish: {sha!r}")
         assert self._v2_folder is not None and self._v2_manifest_path is not None
         assert self._v2_plan is not None and self._v2_meta is not None
         folder = self._v2_folder
@@ -1247,17 +1289,28 @@ class DirectWriter:
                 self._phase = _DirectPhase.ABORTED
                 raise HxFormatError(f"{stmp}: {stmp.stat().st_size} bytes, expected {sm['bytes']}")
         self._shard_fs = []
+        def _finish_shard_sha(i: int) -> str:
+            if i in self._precomputed_shard_sha:
+                from fitq.format.exact_stream_fast import verify_shard_layout_file
+                verify_shard_layout_file(self.shard_tmps[i], plan["shard_layouts"][i])
+                return self._precomputed_shard_sha[i]
+            return _file_sha256_streaming(self.shard_tmps[i])
+
         if self._journal is not None:
             from concurrent.futures import ThreadPoolExecutor
-            with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 1)) as pool:
-                shard_shas = list(pool.map(lambda i: self._journal.hash_shard(self, i), range(len(self.shard_tmps))))
+            n_cpu = os.cpu_count() or 1
+            n_scan = max(1, sum(1 for i in range(len(self.shard_tmps)) if i not in self._precomputed_shard_sha))
+            per_w = max(1, min(2, n_cpu // n_scan))
+            with ThreadPoolExecutor(max_workers=min(8, n_cpu)) as pool:
+                shard_shas = list(pool.map(lambda i: self._journal.hash_shard(self, i, workers=per_w),
+                                           range(len(self.shard_tmps))))
         elif len(self.shard_tmps) > 1:
             from concurrent.futures import ThreadPoolExecutor
             nw = min(8, os.cpu_count() or 1, len(self.shard_tmps))
             with ThreadPoolExecutor(max_workers=nw) as ex:
-                shard_shas = list(ex.map(_file_sha256_streaming, self.shard_tmps))
+                shard_shas = list(ex.map(_finish_shard_sha, range(len(self.shard_tmps))))
         else:
-            shard_shas = [_file_sha256_streaming(p) for p in self.shard_tmps]
+            shard_shas = [_finish_shard_sha(i) for i in range(len(self.shard_tmps))]
         for sm, digest in zip(self.shards_meta, shard_shas):
             sm["sha256"] = digest
 
