@@ -82,7 +82,7 @@ Once you know **where it runs** and **All-Rounder vs. Personalized**, walk throu
     3. Extrapolate transparently from the measured per-layer time and delete the temp folders.
 - **Zero-Size Accuracy Polish (`--heal`):**
   - Opt-in `+0 B` post-quantization polish that tunes row scales against the original model (adds **zero** bytes to disk or GPU memory; includes a general-ability safety check + reversible rollback sidecar when personalized).
-  - Recommend it whenever compressing aggressively or into mid/lower bitrates (e.g. `<= 3.5 bpw`, where it routinely recovers `5–17%` of quantization error in ~10–15 min on resident GPUs).
+  - **When to recommend it:** Generally recommend healing for **`< 3 bpw`** checkpoints (materially improves accuracy and performance) **or any Personalized checkpoint** (improves performance on the user's own workloads). Always present it as the user's choice on the Go screen, and let them know that **if they skip healing now, they can always run it later on the finished checkpoint** (`fitq heal <ORIG> <OUT> --in-place`).
 
 ### E. Disk Space Check *(Silent unless tight!)*
 - If free disk space on the target/work drive is `>= 2.25×` estimated output: say nothing—full crash-resumability is automatic.
@@ -100,9 +100,9 @@ Once you understand the user's intent and have agreed on the choices, **STOP bef
 | **Target Size:** e.g. `2.75 bpw` (`11.8 GiB` GPU weights) | Fits inside your `16 GB` GPU with `~4 GiB` left for long coding sessions / multi-turn context |
 | **System-RAM Table:** e.g. `--table exact` (`41 GB` host RAM) *(omit row if model has no table)* | Untouched in regular PC RAM for zero accuracy loss (comfortable in your `64 GB` RAM) |
 | **Extras:** `--vision fq6`, `--drafter fq6` *(only list parts present)* | Full image support + built-in fast drafting included (~`1 GB` on disk, zero extra GPU text VRAM) |
-| **Quality & Polish:** Standard 2-sided + `--heal` (`+0 B`) *(or `--fast-conversion`)* | Maximum accuracy + short zero-size polish pass at the end (no extra VRAM or file size) |
+| **Quality & Polish:** Standard 2-sided *(or `--fast-conversion`)*; `--heal` (`+0 B`) *(recommended for `< 3 bpw` or Personalized; optional)* | Maximum accuracy; zero-size polish improves quality with no extra VRAM or disk—your choice now, and if you skip it you can always heal the finished model later |
 | **Portability & Disk:** Multi-GPU safe (`Native TP`), `~51 GB` final folder, `~120 GB` free needed | Ready for 1+ GPUs or uploading; full crash-resume protection enabled |
-| **Runtime & Verification:** Honest ETA (or offer 2-min probe) + `fitq verify` + `fitq eval` | Verified byte-for-byte intact and accuracy-checked before declaring done |
+| **Runtime & Verification:** Honest ETA (or offer 2-min probe) + `fitq verify` *(+ `fitq eval` only if requested)* | Verified byte-for-byte intact before declaring done; optional accuracy eval available on request |
 
 Show the **exact CLI command** cleanly right below the table for transparency, then ask explicitly:
 > **"Does this match what you want? Are we good to proceed?"**
@@ -133,8 +133,8 @@ Whenever you spot a bottleneck, warning, or failure:
 ### Post-Conversion Ship Gate & Plain-English Wrap-Up
 Before declaring the job complete:
 1. Confirm **`fitq verify <OUT>`** reports **PASS** (0 errors, valid codes, finite non-zero scales, Native TP compatibility).
-2. If **`fitq eval`** (or `--eval`) ran, summarize the results in plain English (accuracy preserved, before/after `+0 B` polish gain, or personalized vs. all-rounder gain on their held-out sessions)—only show raw KL/perplexity tables if the user wants them.
-3. Give the user the exact folder path, final GPU memory / RAM / disk footprint, and confirm it's ready to serve (or upload).
+2. **Do NOT run `fitq eval` by default**—only run it if the user explicitly asked to measure/benchmark quality (or offer it as an optional follow-up). If it ran, summarize the result in plain English (only showing raw KL/perplexity tables if asked).
+3. Give the user the exact folder path, final GPU memory / RAM / disk footprint, confirm it's ready to serve (or upload), and remind them they can run `fitq heal` later if they skipped healing now.
 
 ---
 
@@ -146,16 +146,16 @@ fitq probe --json
 fitq plan <MODEL> --json
 fitq plan <MODEL> --bpw 3.2
 
-# All-Rounder conversions (`fitq convert` and `fitq quantize` are aliases)
-fitq convert <MODEL> <OUT> --bpw 3.5 --eval
-fitq convert <MODEL> <OUT> --size 14G --fast-conversion --eval -y
-fitq convert <MODEL> <OUT> --bpw 2.5 --table exact --heal --eval -y
-fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --eval
+# All-Rounder conversions (`fitq convert` and `fitq quantize` are aliases; add --eval only if requested)
+fitq convert <MODEL> <OUT> --bpw 3.5
+fitq convert <MODEL> <OUT> --size 14G --fast-conversion -y
+fitq convert <MODEL> <OUT> --bpw 2.5 --table exact --heal -y
+fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl
 
-# Personalized conversions (curate collaboratively first, reversible +0 B heal)
+# Personalized conversions (curate collaboratively first; --heal recommended, reversible +0 B)
 fitq collect --list-projects --json
 fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl
-fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal --eval
+fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal
 fitq heal <ORIG> <OUT> --personalize sessions.jsonl
 fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors
 
