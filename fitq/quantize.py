@@ -449,7 +449,7 @@ def _hout_cmd(
     model_dir: Path, text_dir: Path, out_dir: Path, device: str, threads: int,
     hout_row_chunk: str, hout_rows: int | None, model_settings: str | None,
     offload_argv: list[str] | None = None, extra: list[str] | None = None,
-    width_map: str | None = None, segment: str | None = None,
+    width_map: str | None = None, segment: str | None = None, no_mtp: bool = False,
 ) -> list[str]:
     argv = [
         "--model", str(model_dir), "--text", str(text_dir), "--out", str(out_dir),
@@ -457,6 +457,8 @@ def _hout_cmd(
         "--experts", "off", "--sums", "split", "--row-chunk", hout_row_chunk,
         "--segment", str(segment) if segment is not None else "auto", "--max-minutes", "0",
     ]
+    if no_mtp:
+        argv.append("--no-mtp")
     if extra:
         argv += extra
     if hout_rows is not None:
@@ -1089,10 +1091,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             is_looped=is_looped, has_history=has_history, hc_mult=hc_mult, carry_mult=carry_mult,
             n_apps=n_apps_i, segment=est_hout_seg,
         )
+        hout_no_mtp = driver_drafter_val in ("omit", "exact")
         hout_argv = _hout_cmd(
             model_dir, hessian_text_dir, hout_dir, stage_device, int(a.threads),
             hout_row_chunk, hout_rows, opts["model_settings"], offload_argv,
-            width_map=effective_width_map, segment=a.hout_segment,
+            width_map=effective_width_map, segment=a.hout_segment, no_mtp=hout_no_mtp,
         )
         hout_stage: dict = {"name": "hout", "module": "fitq.convert.hout", "argv": hout_argv}
         mg_hout = _build_hout_waves_plan(
@@ -1103,7 +1106,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             has_history=has_history, carry_mult=carry_mult, segment=est_hout_seg,
             defer_disk_error=(not bool(a.dry_run)) and (work_dir / "pipeline_state.json").is_file(),
             offload_argv=offload_argv,
-            width_map=effective_width_map, segment_arg=a.hout_segment, keep_work=bool(a.keep_work),
+            width_map=effective_width_map, segment_arg=a.hout_segment, keep_work=bool(a.keep_work), no_mtp=hout_no_mtp,
             per_layer_hout_bytes=(int(info["hout_dense_matrix_bytes"]) // max(1, n_layers_i) if info.get("hout_dense_matrix_bytes") else None))
         if mg_hout is not None:
             if mg_hout.get("mode") == "deferred_disk_error":
@@ -1635,7 +1638,7 @@ def _patch_hout_rows_from_ingest(stage: dict, text_dir: Path) -> dict:
             model_settings=wpp.get("model_settings"), has_history=bool(wpp.get("has_history", False)),
             carry_mult=wpp.get("carry_mult"), segment=int(wpp.get("segment", 1)),
             offload_argv=list(wpp.get("offload_argv") or ()),
-            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)), per_layer_hout_bytes=wpp.get("per_layer_hout_bytes"))
+            width_map=wpp.get("width_map"), segment_arg=wpp.get("segment_arg"), keep_work=bool(wpp.get("keep_work", False)), no_mtp=bool(wpp.get("no_mtp", False)), per_layer_hout_bytes=wpp.get("per_layer_hout_bytes"))
         if rebuilt is None:
             st.pop("multi_gpu", None)
         else:

@@ -861,7 +861,8 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
           keep_work: bool = False, kl_mask: torch.Tensor | None = None,
           width_map=None, valid_mask: torch.Tensor | None = None,
           domain_scales: torch.Tensor | None = None,
-          shared_reduce=None) -> Path:
+          shared_reduce=None,
+          include_mtp: bool = True) -> Path:
     """Build layer-streamed 1-draw Fisher output statistics for ``arch`` on ``ids`` into ``out_dir``."""
     t0 = _clock()
     deadline = None if budget_min is None else t0 + 60.0 * budget_min
@@ -930,7 +931,9 @@ def build(arch, ids: torch.Tensor, out_dir, seed: int = 0, text: dict | None = N
         sig["arith"] = arith
     L, CW = arch.n_layers, arch.W
     names = [f"layer{l:03d}.pt" for l in range(L)]
-    mtp = bool(arch.has_mtp)
+    mtp = bool(arch.has_mtp) and bool(include_mtp)
+    if arch.has_mtp and not include_mtp:
+        sig["no_mtp"] = True
     all_files = names + (["mtp.pt"] if mtp else [])
     sched = list(getattr(arch, "schedule", None) or [(j, 0) for j in range(L)])
     looped = [j for j, _ in sched] != list(range(L))
@@ -1916,6 +1919,7 @@ def _main_impl(argv=None) -> int:
                    help="how offloaded routed experts are held in host RAM: auto (default — mmap on POSIX when supported) | mmap | copy")
     p.add_argument("--kl-mask", choices=("auto", "off"), default="auto", help="assistant-only Fisher gradient masking: auto (default) | off")
     p.add_argument("--width-map", default=None, metavar="FILE", help="width-map JSON; skips H_out hooks on linears pinned to exact/plain8")
+    p.add_argument("--no-mtp", action="store_true", help="skip MTP/drafter H_out capture (when drafter is omitted or stored exact)")
     from fitq.convert.hout_reduce import add_shared_reduce_args, emitter_from_args
     add_shared_reduce_args(p)
     a = p.parse_args(argv)
@@ -2014,7 +2018,7 @@ def _main_impl(argv=None) -> int:
                   row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,
                   segment=seg, grad_dir=a.grad_dir, keep_work=a.keep_work, kl_mask=kl_mask,
                   width_map=a.width_map, valid_mask=valid_mask, domain_scales=domain_scales,
-                  shared_reduce=sr_emitter)
+                  shared_reduce=sr_emitter, include_mtp=not bool(a.no_mtp))
     except Budget as e:
         log(str(e))
         return 3
