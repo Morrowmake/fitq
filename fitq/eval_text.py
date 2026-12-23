@@ -1005,6 +1005,8 @@ def build_eval_parser(
     g_adv.add_argument("--model-settings", default=None, metavar="FILE", help=H("Explicit model settings JSON path"))
     g_adv.add_argument("--max-ram", "--max-host-ram", dest="max_host_ram", default=None, metavar="SIZE",
                        help=H("Cap host RAM used for evaluation hidden states (e.g. 64G); excess passes spill cleanly to disk"))
+    g_adv.add_argument("--ref-cache", dest="ref_cache", default="auto", metavar="auto|PATH|off",
+                       help=H("BF16 teacher hidden-state cache: auto (default, bounded LRU), explicit dir PATH, or off"))
     g_adv.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help=H("Dump per-token high-confidence flip records as JSONL"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)

@@ -726,6 +726,7 @@ def run_sharded_multisuite_eval(
     shard_tmp_dir: str | Path | None = None,
     collect_flips: bool = False,
     max_host_ram_bytes: int | None = None,
+    ref_cache: str | Path | Any | None = "auto",
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any] | None, list[str], bool]], int, int] | None:
     """Orchestrate multi-GPU sharded multi-suite single-pass ``fitq eval`` across ``gpu_ids``."""
@@ -875,6 +876,13 @@ def run_sharded_multisuite_eval(
                         if k > 0 and stagger_s > 0.0:
                             time.sleep(stagger_s)
                         w_dev, w_env = dev_env_fn(gid)
+                        from fitq.eval_ref_cache import EvalRefCache as _EvalRefCache
+
+                        rc_arg = (
+                            ("auto" if ref_cache.mode == "auto" else str(ref_cache.cache_dir))
+                            if isinstance(ref_cache, _EvalRefCache)
+                            else ("auto" if ref_cache is None else str(ref_cache))
+                        )
                         worker_argv = [
                             "--orig", str(orig_dir),
                             "--quant", str(quant_path),
@@ -883,6 +891,7 @@ def run_sharded_multisuite_eval(
                             "--dtype", dtype,
                             "--logit-chunk", str(int(logit_chunk)),
                             "--device", w_dev,
+                            "--ref-cache", rc_arg,
                             "--_shard", f"{k}/{m_spawn}",
                             "--_shard-plan", str(plan_meta_path),
                             "--_shard-out", str(shard_paths[k]),
@@ -944,6 +953,8 @@ def run_multisuite_shard_worker(
     dev_str: str,
     logit_chunk: int,
     model_settings: str | Path | None,
+    trust_remote_code: bool = False,
+    ref_cache: str | Path | Any | None = "auto",
     quiet: bool,
     run_passes_fn: Callable[..., list[dict[str, Any] | None]],
     check_overlap_fn: Callable[..., bool],
@@ -1063,6 +1074,16 @@ def run_multisuite_shard_worker(
                 passes_extra["max_host_ram_bytes"] = int(plan_meta["max_host_ram_bytes"])
             if "spill_tmp_dir" in sig_params:
                 passes_extra["spill_tmp_dir"] = shard_plan.parent
+            if "ref_cache_store" in sig_params:
+                from fitq.eval_ref_cache import resolve_ref_cache as _resolve_ref_cache
+
+                passes_extra["ref_cache_store"] = _resolve_ref_cache(ref_cache, quiet=quiet)
+            if "orig_dir" in sig_params:
+                passes_extra["orig_dir"] = orig_dir
+            if "model_settings" in sig_params:
+                passes_extra["model_settings"] = model_settings
+            if "trust_remote_code" in sig_params:
+                passes_extra["trust_remote_code"] = bool(trust_remote_code)
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,
@@ -1180,6 +1201,7 @@ def evaluate_suites(
     table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
     table_cache_bytes: int | None = None,
     spill_stats_out: dict[str, int] | None = None,
+    ref_cache: str | Path | Any | None = "auto",
 ) -> dict[str, Any]:
     """Evaluate multiple named suites in ONE shared streaming pass over the model layers.
 
@@ -1204,6 +1226,9 @@ def evaluate_suites(
     score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
     if batch_size is not None and int(batch_size) < 1:
         raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+    from fitq.eval_ref_cache import resolve_ref_cache as _resolve_ref_cache
+
+    ref_cache_store = _resolve_ref_cache(ref_cache, quiet=quiet)
     gpu_ids = parse_eval_gpus(gpus, device=device)
     if trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
@@ -1259,6 +1284,7 @@ def evaluate_suites(
             shard_tmp_dir=shard_tmp_dir,
             collect_flips=(dump_flips is not None),
             max_host_ram_bytes=max_host_ram_bytes,
+            ref_cache=ref_cache,
         )
         if sharded is not None:
             suite_pass_res, layers_eval_s, eff_shards = sharded
@@ -1393,6 +1419,10 @@ def evaluate_suites(
             max_host_ram_bytes=max_host_ram_bytes,
             spill_tmp_dir=shard_tmp_dir,
             spill_stats_out=spill_stats_out,
+            ref_cache_store=ref_cache_store,
+            orig_dir=orig_dir,
+            model_settings=model_settings,
+            trust_remote_code=trust_remote_code,
         )
 
     reports_by_name = {}

@@ -68,6 +68,12 @@ from fitq.eval_multisuite import (
 )
 from fitq.format.container import HxFile, resolve_weights_path
 from fitq.format.hadamard import RHT
+from fitq.eval_ref_cache import (
+    EvalRefCache,
+    prepare_pass_ref_cache as _prepare_pass_ref_cache,
+    resolve_ref_cache as _resolve_ref_cache,
+    save_pass_ref_cache as _save_pass_ref_cache,
+)
 from fitq.eval_shards import (
     OOM_PASS2_WARNING,
     arch_has_history as _arch_has_history,
@@ -564,7 +570,7 @@ def _summarize_domain_macro(dom_map: dict[str, dict[str, Any]]) -> dict[str, Any
 
 def _score_logit_pair(
     arch,
-    h_ref: torch.Tensor,
+    h_ref: torch.Tensor | None,
     h_cmp: torch.Tensor,
     ids: torch.Tensor,
     score_mask: torch.Tensor,
@@ -581,6 +587,8 @@ def _score_logit_pair(
     cmp_final_overrides: list[tuple[nn.Module, str, torch.Tensor]] | None = None,
     return_top1_prob: bool = False,
     flips_out: list[dict[str, Any]] | None = None,
+    cached_ref_act: torch.Tensor | None = None,
+    collect_ref_act: list[torch.Tensor] | None = None,
     err_label: str = "logit evaluation",
 ) -> dict[str, np.ndarray]:
     """Stream final-norm + head logits and return 2D per-token metric arrays for a ``(ref, cmp)`` hidden pair."""
@@ -599,6 +607,7 @@ def _score_logit_pair(
     if return_top1_prob:
         out["top1_prob"] = np.zeros((n_rows, pred_len), dtype=np.float32)
 
+    ref_offset = 0
     for r0 in range(0, n_rows, eff_bs):
         r1 = min(n_rows, r0 + eff_bs)
         b_len = min(s_len, max(row_lens[r0:r1])) if row_lens is not None else s_len
@@ -606,16 +615,23 @@ def _score_logit_pair(
         active_idx = torch.nonzero(score_mask[r0:r1, :b_pred].reshape(-1), as_tuple=False).squeeze(-1)
         if active_idx.numel() == 0:
             continue
-        ref_f = _run_final(arch, h_ref[r0:r1, :b_len])[:, :b_pred, :]
         with _with_module_overrides(cmp_final_overrides):
             cmp_f = _run_final(arch, h_cmp[r0:r1, :b_len])[:, :b_pred, :]
-        ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
         cmp_flat = cmp_f.reshape(-1, cmp_f.shape[-1])
         tgt_flat = ids[r0:r1, 1:b_len].reshape(-1)
-        ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
         cmp_act = cmp_flat.index_select(0, active_idx.to(device=cmp_flat.device))
         tgt_act = tgt_flat.index_select(0, active_idx.to(device=tgt_flat.device))
-        total_b = int(ref_act.shape[0])
+        total_b = int(cmp_act.shape[0])
+        if cached_ref_act is not None:
+            ref_act = cached_ref_act[ref_offset : ref_offset + total_b].to(device=dev)
+            ref_offset += total_b
+        else:
+            assert h_ref is not None
+            ref_f = _run_final(arch, h_ref[r0:r1, :b_len])[:, :b_pred, :]
+            ref_flat = ref_f.reshape(-1, ref_f.shape[-1])
+            ref_act = ref_flat.index_select(0, active_idx.to(device=ref_flat.device))
+            if collect_ref_act is not None:
+                collect_ref_act.append(ref_act.detach().cpu())
         cols: dict[str, list[torch.Tensor]] = {k: [] for k in out}
         b_ok = torch.tensor(True, device=dev)
         for c0 in range(0, total_b, logit_chunk):
@@ -643,6 +659,10 @@ def _score_logit_pair(
         bm_2d = score_mask_np[r0:r1, :b_pred]
         for k_arr, buf in out.items():
             buf[r0:r1, :b_pred][bm_2d] = torch.cat(cols[k_arr]).detach().cpu().numpy().astype(buf.dtype)
+    if cached_ref_act is not None and ref_offset != int(cached_ref_act.shape[0]):
+        raise EvalError(
+            f"Cached teacher activation count mismatch: consumed {ref_offset} != {int(cached_ref_act.shape[0])}"
+        )
     return out
 
 
@@ -720,6 +740,10 @@ def _run_eval_passes(
     max_host_ram_bytes: int | None = None,
     spill_tmp_dir: str | Path | None = None,
     spill_stats_out: dict[str, int] | None = None,
+    ref_cache_store: EvalRefCache | None = None,
+    orig_dir: Path | None = None,
+    model_settings: str | Path | None = None,
+    trust_remote_code: bool = False,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -764,6 +788,16 @@ def _run_eval_passes(
             "quant_h": None,
         })
 
+    _prepare_pass_ref_cache(
+        states,
+        ref_cache_store=ref_cache_store,
+        orig_dir=orig_dir,
+        dtype=dtype,
+        dev=dev,
+        model_settings=model_settings,
+        trust_remote_code=trust_remote_code,
+        quiet=quiet,
+    )
     spill_store = _HiddenStateSpillStore(base_dir=spill_tmp_dir)
     hidden_ram_budget = _compute_hidden_ram_budget_bytes(
         num_shards=num_shards, max_host_ram_bytes=max_host_ram_bytes,
@@ -772,7 +806,7 @@ def _run_eval_passes(
     def _drop_pass_oom(ps: dict[str, Any], ps_idx: int) -> None:
         ps["active"] = False
         ps["oom"] = True
-        ps["orig_h"] = ps["quant_h"] = None
+        ps["orig_h"] = ps["quant_h"] = ps["cached_ref_act"] = None
         if ps.get("spilled"):
             spill_store.drop(f"p{ps_idx}_orig")
             spill_store.drop(f"p{ps_idx}_quant")
@@ -846,68 +880,74 @@ def _run_eval_passes(
                 del orig_embed_w
 
         has_q_embed = bool(q_embed_w is not None or embed_norm_overrides)
+
+        def _init_pass_embed(ps: dict[str, Any], ps_idx: int, dst: torch.device | str) -> None:
+            nonlocal ram_used
+            need_orig = bool(ps.get("needs_orig", True))
+            if not need_orig:
+                qh = (
+                    _embed_quant_into(ps, dst)
+                    if has_q_embed
+                    else _run_batched_embed(arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=dst)
+                )
+                if dst == "cpu":
+                    h_bytes = int(qh.numel()) * int(qh.element_size()) * _state_mult(int(qh.shape[-1]))
+                    if ram_used + h_bytes <= hidden_ram_budget:
+                        ps["quant_h"] = qh
+                        ram_used += h_bytes
+                    else:
+                        ps["spilled"] = True
+                        spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del qh
+                else:
+                    ps["quant_h"] = qh
+                return
+            orig_h = _run_batched_embed(arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=dst)
+            if dst == "cpu":
+                h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * _state_mult(int(orig_h.shape[-1]))
+                if ram_used + 2 * h_bytes <= hidden_ram_budget:
+                    ps["orig_h"] = orig_h
+                    ps["quant_h"] = _embed_quant_into(ps, "cpu") if has_q_embed else orig_h.clone()
+                    ram_used += 2 * h_bytes
+                else:
+                    ps["spilled"] = True
+                    spill_store.save(f"p{ps_idx}_orig", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                    if not has_q_embed:
+                        spill_store.save(f"p{ps_idx}_quant", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del orig_h
+                    else:
+                        del orig_h
+                        qh = _embed_quant_into(ps, "cpu")
+                        spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del qh
+            else:
+                ps["orig_h"] = orig_h
+                ps["quant_h"] = _embed_quant_into(ps, dst) if has_q_embed else orig_h.clone()
+
         for ps_idx, ps in enumerate(states):
             n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
+            n_streams = 2 if ps.get("needs_orig", True) else 1
             est_h_bytes = n_p * s_p * est_w * item_sz if est_w > 0 else 0
-            want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + 2 * est_h_bytes <= pin_budget))
+            want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + n_streams * est_h_bytes <= pin_budget))
             emb_dst: torch.device | str = dev if want_gpu else "cpu"
             try:
                 try:
-                    orig_h = _run_batched_embed(
-                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
-                    )
-                    if emb_dst == "cpu":
-                        h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * _state_mult(int(orig_h.shape[-1]))
-                        if ram_used + 2 * h_bytes <= hidden_ram_budget:
-                            ps["orig_h"] = orig_h
-                            ps["quant_h"] = _embed_quant_into(ps, "cpu") if has_q_embed else orig_h.clone()
-                            ram_used += 2 * h_bytes
-                        else:
-                            ps["spilled"] = True
-                            spill_store.save(f"p{ps_idx}_orig", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
-                            if not has_q_embed:
-                                spill_store.save(f"p{ps_idx}_quant", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
-                                del orig_h
-                            else:
-                                del orig_h
-                                qh = _embed_quant_into(ps, "cpu")
-                                spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
-                                del qh
-                    else:
-                        ps["orig_h"] = orig_h
-                        ps["quant_h"] = _embed_quant_into(ps, emb_dst) if has_q_embed else orig_h.clone()
+                    _init_pass_embed(ps, ps_idx, emb_dst)
                 except torch.cuda.OutOfMemoryError:
                     if not want_gpu:
                         raise
                     ps["orig_h"] = ps["quant_h"] = None
                     free_cuda_mem(dev)
                     emb_dst = "cpu"
-                    orig_h = _run_batched_embed(
-                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
-                    )
-                    h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * _state_mult(int(orig_h.shape[-1]))
-                    if ram_used + 2 * h_bytes <= hidden_ram_budget:
-                        ps["orig_h"] = orig_h
-                        ps["quant_h"] = _embed_quant_into(ps, "cpu") if has_q_embed else orig_h.clone()
-                        ram_used += 2 * h_bytes
-                    else:
-                        ps["spilled"] = True
-                        spill_store.save(f"p{ps_idx}_orig", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
-                        if not has_q_embed:
-                            spill_store.save(f"p{ps_idx}_quant", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
-                            del orig_h
-                        else:
-                            del orig_h
-                            qh = _embed_quant_into(ps, "cpu")
-                            spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
-                            del qh
+                    _init_pass_embed(ps, ps_idx, "cpu")
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
                 _drop_pass_oom(ps, ps_idx)
                 continue
-            if emb_dst == dev and ps["orig_h"] is not None:
-                pin_used += 2 * int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size())
+            ref_pin = ps["orig_h"] if ps.get("needs_orig", True) else ps["quant_h"]
+            if emb_dst == dev and ref_pin is not None:
+                pin_used += n_streams * int(ref_pin.numel()) * int(ref_pin.element_size())
 
         is_tied = bool(getattr(arch, "tied", False))
         if not is_tied:
@@ -917,14 +957,20 @@ def _run_eval_passes(
 
         if dev.type == "cuda":
             for ps in states:
-                if not ps["active"] or ps["spilled"] or ps["orig_h"].device == dev:
+                if not ps["active"] or ps["spilled"]:
                     continue
-                h_bytes = int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size()) * _state_mult(int(ps["orig_h"].shape[-1]))
-                if pin_used + 2 * h_bytes <= pin_budget:
-                    ps["orig_h"] = ps["orig_h"].to(dev)
+                need_orig = bool(ps.get("needs_orig", True))
+                ref_t = ps["orig_h"] if need_orig else ps["quant_h"]
+                if ref_t is None or ref_t.device == dev:
+                    continue
+                n_streams = 2 if need_orig else 1
+                h_bytes = int(ref_t.numel()) * int(ref_t.element_size()) * _state_mult(int(ref_t.shape[-1]))
+                if pin_used + n_streams * h_bytes <= pin_budget:
+                    if need_orig:
+                        ps["orig_h"] = ps["orig_h"].to(dev)
                     ps["quant_h"] = ps["quant_h"].to(dev)
-                    pin_used += 2 * h_bytes
-                    ram_used = max(0, ram_used - 2 * h_bytes)
+                    pin_used += n_streams * h_bytes
+                    ram_used = max(0, ram_used - n_streams * h_bytes)
 
         # 2. Fused decoder trunk (layer-by-layer; reads BF16 layer & applies FITQ weights ONCE for all active passes)
         seen_phys: set[int] = set()
@@ -943,7 +989,7 @@ def _run_eval_passes(
 
         def _run_orig_and_noise_all(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
             for ps_idx, ps in enumerate(states):
-                if not ps["active"]:
+                if not ps["active"] or not ps.get("needs_orig", True):
                     continue
                 h_in = (
                     spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
@@ -1005,12 +1051,17 @@ def _run_eval_passes(
             rem_uses[phys_l] -= 1
             keep_after = rem_uses[phys_l] > 0
             active_ids = tuple(ps["ids"] for ps in states if ps["active"])
+            need_orig_layer = any(ps["active"] and ps.get("needs_orig", True) for ps in states)
             nxt_l = schedule[step_idx + 1][0] if step_idx + 1 < len(schedule) else None
             has_q_tables = bool(_layer_quant_table_names(arch, hx, phys_l))
             if has_q_tables:
-                with _original_tables(arch, phys_l, active_ids, _ple_ctx):
+                if need_orig_layer:
+                    orig_ids = tuple(ps["ids"] for ps in states if ps["active"] and ps.get("needs_orig", True))
+                    with _original_tables(arch, phys_l, orig_ids, _ple_ctx):
+                        layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
+                        _run_orig_and_noise_all(layer, phys_l, step_idx)
+                else:
                     layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
-                    _run_orig_and_noise_all(layer, phys_l, step_idx)
                 q_ctx = _hx_host_tables_ctx(
                     arch, hx, phys_l, active_ids, dtype=getattr(arch, "dtype", dt),
                     max_bytes=table_cache_bytes, permute_rows=table_row_permute, row_index_transform=table_row_hook,
@@ -1022,7 +1073,8 @@ def _run_eval_passes(
                 if not has_q_tables:
                     # Original weights are always built fresh from OS-page-cache-shared safetensors (no private orig_cache).
                     layer = prefetcher.build(phys_l, nxt_l) if prefetcher is not None else arch.build_layer(phys_l)
-                    _run_orig_and_noise_all(layer, phys_l, step_idx)
+                    if need_orig_layer:
+                        _run_orig_and_noise_all(layer, phys_l, step_idx)
                 with q_ctx as (handled_tbls, _tcache):
                     if phys_l in quant_cache:
                         del layer
@@ -1107,19 +1159,32 @@ def _run_eval_passes(
                 score_mask_np = ps["score_mask"].cpu().numpy().astype(np.bool_)
                 if not bool(score_mask_np.any()):
                     raise EvalError("Zero scored tokens evaluated")
+                cached_ref_act = ps.get("cached_ref_act")
+                want_save_ref = bool(
+                    cached_ref_act is None
+                    and ref_cache_store is not None
+                    and ps.get("ref_cache_key") is not None
+                    and int(ps["eff_bs"]) == int(ps.get("init_eff_bs", ps["eff_bs"]))
+                )
+                collect_ref_act: list[torch.Tensor] | None = [] if want_save_ref else None
                 if ps["spilled"]:
-                    orig_h_s = spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
+                    orig_h_s = None if cached_ref_act is not None else spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
                     quant_h_s = spill_store.load(f"p{ps_idx}_quant", row_lens=ps["row_lens"])
                 else:
-                    orig_h_s, quant_h_s = ps["orig_h"], ps["quant_h"]
+                    orig_h_s, quant_h_s = (None if cached_ref_act is not None else ps["orig_h"]), ps["quant_h"]
                 flips_p: list[dict[str, Any]] | None = [] if collect_flips else None
                 scored = _score_logit_pair(
                     arch, orig_h_s, quant_h_s, ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
                     cmp_head_u=head_u, cmp_head_a8_block=a8_block_size, cmp_final_overrides=final_overrides,
-                    return_top1_prob=True, flips_out=flips_p, err_label="logit evaluation",
+                    return_top1_prob=True, flips_out=flips_p,
+                    cached_ref_act=cached_ref_act, collect_ref_act=collect_ref_act,
+                    err_label="logit evaluation",
                 )
+                if want_save_ref and collect_ref_act:
+                    _save_pass_ref_cache(ps, collect_ref_act, ref_cache_store=ref_cache_store, quiet=quiet)
+                    del collect_ref_act
                 pass_out: dict[str, Any] = {
                     "scored": scored,
                     "score_mask_np": score_mask_np,
@@ -1140,7 +1205,7 @@ def _run_eval_passes(
                 results.append(None)
             finally:
                 del orig_h_s, quant_h_s
-                ps["orig_h"] = ps["quant_h"] = None
+                ps["orig_h"] = ps["quant_h"] = ps["cached_ref_act"] = None
                 if ps["spilled"]:
                     spill_store.drop(f"p{ps_idx}_orig")
                     spill_store.drop(f"p{ps_idx}_quant")
@@ -1151,7 +1216,7 @@ def _run_eval_passes(
             prefetcher.close()
         quant_cache.clear()
         for ps in states:
-            ps["orig_h"] = ps["quant_h"] = None
+            ps["orig_h"] = ps["quant_h"] = ps["cached_ref_act"] = None
         if spill_stats_out is not None:
             spill_stats_out.update(spill_store.stats())
             spill_stats_out["hidden_ram_budget"] = int(hidden_ram_budget)
@@ -1548,6 +1613,7 @@ def evaluate_checkpoint(
     table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
     table_cache_bytes: int | None = None,
     max_host_ram_bytes: int | None = None,
+    ref_cache: str | Path | EvalRefCache | None = "auto",
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
     disable_matmul_tf32()
@@ -1565,6 +1631,7 @@ def evaluate_checkpoint(
     score_mode, kl_mask_mode = resolve_eval_mask_modes(score_tokens, kl_mask)
     if batch_size is not None and int(batch_size) < 1:
         raise EvalError(f"--batch-size must be >= 1, got {batch_size}")
+    ref_cache_store = _resolve_ref_cache(ref_cache, quiet=quiet)
     gpu_ids = parse_eval_gpus(gpus, device=device)
     if trust_remote_code:
         os.environ["FITQ_TRUST_REMOTE_CODE"] = "1"
@@ -1624,6 +1691,7 @@ def evaluate_checkpoint(
             quiet=quiet,
             shard_tmp_dir=shard_tmp_dir,
             collect_flips=(dump_flips is not None),
+            ref_cache=ref_cache,
         )
         if sharded is not None:
             r1_s, r2_s, merge_warns, in_sample_s, layers_eval_s, eff_shards = sharded
@@ -1724,6 +1792,10 @@ def evaluate_checkpoint(
                 table_cache_bytes=table_cache_bytes,
                 max_host_ram_bytes=max_host_ram_bytes,
                 spill_tmp_dir=shard_tmp_dir,
+                ref_cache_store=ref_cache_store,
+                orig_dir=orig_dir,
+                model_settings=model_settings,
+                trust_remote_code=trust_remote_code,
             )
             r1 = pass_results[0]
             assert r1 is not None
@@ -1840,6 +1912,8 @@ def main(argv: list[str] | None = None) -> int:
                     dev_str=dev_str,
                     logit_chunk=a.logit_chunk,
                     model_settings=a.model_settings,
+                    trust_remote_code=bool(a.trust_remote_code),
+                    ref_cache=a.ref_cache,
                     quiet=bool(a._quiet or a.json),
                     run_passes_fn=_run_eval_passes,
                     check_overlap_fn=_check_calib_overlap,
@@ -1887,6 +1961,7 @@ def main(argv: list[str] | None = None) -> int:
                 shard_tmp_dir=(Path(a.out_dir) if a.out_dir else (Path(a.out).parent if a.out else None)),
                 dump_flips=a.dump_flips,
                 max_host_ram_bytes=max_host_ram_bytes,
+                ref_cache=a.ref_cache,
             )
         except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
             print(f"fitq eval: error: {e}", file=sys.stderr)
@@ -1938,6 +2013,7 @@ def main(argv: list[str] | None = None) -> int:
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
             dump_flips=a.dump_flips,
             max_host_ram_bytes=max_host_ram_bytes,
+            ref_cache=a.ref_cache,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)

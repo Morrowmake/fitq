@@ -837,6 +837,7 @@ def run_sharded_eval(
     quiet: bool = False,
     shard_tmp_dir: str | Path | None = None,
     collect_flips: bool = False,
+    ref_cache: str | Path | Any | None = "auto",
     worker_device_env_fn: Callable[[str], tuple[str, dict[str, str]]] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None, list[str], bool, int, int] | None:
     """Orchestrate multi-GPU sharded ``fitq eval`` across ``gpu_ids`` in a cleaned temp dir.
@@ -984,6 +985,13 @@ def run_sharded_eval(
                         if k > 0 and stagger_s > 0.0:
                             time.sleep(stagger_s)
                         w_dev, w_env = dev_env_fn(gid)
+                        from fitq.eval_ref_cache import EvalRefCache as _EvalRefCache
+
+                        rc_arg = (
+                            ("auto" if ref_cache.mode == "auto" else str(ref_cache.cache_dir))
+                            if isinstance(ref_cache, _EvalRefCache)
+                            else ("auto" if ref_cache is None else str(ref_cache))
+                        )
                         worker_argv = [
                             "--orig", str(orig_dir),
                             "--quant", str(quant_path),
@@ -992,6 +1000,7 @@ def run_sharded_eval(
                             "--dtype", dtype,
                             "--logit-chunk", str(int(logit_chunk)),
                             "--device", w_dev,
+                            "--ref-cache", rc_arg,
                             "--_shard", f"{k}/{m_spawn}",
                             "--_shard-plan", str(plan_meta_path),
                             "--_shard-out", str(shard_paths[k]),
@@ -1055,6 +1064,8 @@ def run_eval_shard_worker(
     dev_str: str,
     logit_chunk: int,
     model_settings: str | Path | None,
+    trust_remote_code: bool = False,
+    ref_cache: str | Path | Any | None = "auto",
     quiet: bool,
     run_passes_fn: Callable[..., list[dict[str, Any] | None]],
     check_overlap_fn: Callable[..., bool],
@@ -1172,13 +1183,24 @@ def run_eval_shard_worker(
                 assert p2_plan is not None and ids_2 is not None and score_mask_2 is not None
                 idx_p2 = len(fused_specs)
                 fused_specs.append(_make_spec(p2_plan, ids_2, score_mask_2, r0_2, r1_2, allow_oom=True))
-            passes_extra = {}
-            if "num_shards" in inspect.signature(run_passes_fn).parameters:
+            sig_p = inspect.signature(run_passes_fn).parameters
+            passes_extra: dict[str, Any] = {}
+            if "num_shards" in sig_p:
                 passes_extra["num_shards"] = m
-            if "sim_tp" in inspect.signature(run_passes_fn).parameters:
+            if "sim_tp" in sig_p:
                 passes_extra["sim_tp"] = int(sim_tp)
-            if bool(plan_meta.get("collect_flips")) and "collect_flips" in inspect.signature(run_passes_fn).parameters:
+            if bool(plan_meta.get("collect_flips")) and "collect_flips" in sig_p:
                 passes_extra["collect_flips"] = True
+            if "ref_cache_store" in sig_p:
+                from fitq.eval_ref_cache import resolve_ref_cache as _resolve_ref_cache
+
+                passes_extra["ref_cache_store"] = _resolve_ref_cache(ref_cache, quiet=quiet)
+            if "orig_dir" in sig_p:
+                passes_extra["orig_dir"] = orig_dir
+            if "model_settings" in sig_p:
+                passes_extra["model_settings"] = model_settings
+            if "trust_remote_code" in sig_p:
+                passes_extra["trust_remote_code"] = bool(trust_remote_code)
             fused_res = run_passes_fn(
                 arch, hx, lin_names,
                 pass_specs=fused_specs,
