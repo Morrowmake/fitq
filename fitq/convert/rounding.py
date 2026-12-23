@@ -15,15 +15,18 @@ from collections.abc import Sequence
 import gc
 import math
 import os
+from typing import Any
 
 import torch
 from fitq.convert.cholesky import (
+    CholeskyFactorCache,
     hinv_chol_batch_cpu_overlapped,
     hinv_chol_cpu_single,
     hinv_onepass_fp64,
     hinv_stock_fp64,
     precompute_ldlq_cpu_single,
     should_use_cpu_cholesky,
+    trtri_lower_fp64,
 )
 from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info   # honours a memory-fraction cap
 
@@ -161,22 +164,33 @@ def hinv_chol(
     mode: str | None = None,
     out_dtype: torch.dtype | None = None,
     _assume_finite: bool = False,
+    cache: CholeskyFactorCache | None = None,
+    leader: Any = None,
+    use_fingerprint: bool = False,
 ) -> torch.Tensor:
     """Upper Cholesky factor U of H^-1 in exact FP64. Not positive definite: HessianError (no hidden extra damping).
 
     Modes (env ``FITQ_HINV_MODE``, default ``auto``):
-      - ``auto`` / ``fp64``: exact single-pass FP64 reverse Cholesky + triangular solve
-        (2.0x-2.2x faster than legacy 3-pass ``stock`` with ~1e-13 relative error in FP64).
+      - ``auto`` / ``fp64``: exact single-pass FP64 reverse Cholesky + blocked TRTRI
+        (1/3 n^3 FLOPs, zero n x n eye allocation, <= 1e-13 relative error in FP64).
       - ``stock``: legacy 3-pass FP64 (chol -> cholesky_inverse -> chol(upper=True)).
     Device routing (env ``FITQ_CHOLESKY_DEVICE``, default ``auto``):
       - Datacenter 1/2-FP64 GPUs stay on GPU (with automatic OOM fallback to exact FP64 CPU).
       - Consumer 1/64-FP64 GPUs auto-route to exact FP64 CPU-BLAS with pinned async H2D/D2H when faster.
     """
-    if not _assume_finite and not bool(torch.isfinite(H).all()):
-        raise HessianError(f"{what}: Hessian contains NaN or Inf before Cholesky")
     m = hinv_mode() if mode is None else mode
     if m not in HINV_MODES:
         raise ValueError(f"{what}: invalid hinv_chol mode {m!r} (expected one of {HINV_MODES})")
+    cache_key: Any = None
+    if cache is not None:
+        cache_key = cache.make_key(
+            H, leader=leader, mode=m, out_dtype=out_dtype, use_fingerprint=use_fingerprint
+        )
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
+    if not _assume_finite and not bool(torch.isfinite(H).all()):
+        raise HessianError(f"{what}: Hessian contains NaN or Inf before Cholesky")
     orig_dev = H.device
     use_cpu_fast = (
         orig_dev.type == "cuda"
@@ -190,8 +204,11 @@ def hinv_chol(
     if orig_dev.type == "cuda" and not use_cpu_fast:
         mat_bytes = int(H.numel()) * 8
         if mat_bytes >= _CPU_FALLBACK_MIN_BYTES:
-            # Working overhead beyond H: 3x FP64 matrices (+1x if H needs cast to FP64) + cuSOLVER workspace
-            extra_mult = 3.5 if H.dtype == torch.float64 else 4.5
+            # In-place blocked TRTRI cuts peak working set by 1.0x FP64 matrix vs solve_triangular(L, eye).
+            if m == "stock":
+                extra_mult = 3.5 if H.dtype == torch.float64 else 4.5
+            else:
+                extra_mult = 2.5 if H.dtype == torch.float64 else 3.5
             need_bytes = int(extra_mult * mat_bytes)
             avail_b = _cuda_avail_bytes(orig_dev)
             if need_bytes > int(0.85 * avail_b):
@@ -238,6 +255,8 @@ def hinv_chol(
         raise
     if not bool(torch.isfinite(U).all()):
         raise HessianError(f"{what}: Cholesky inverse factor U contains NaN or Inf")
+    if cache is not None and cache_key is not None:
+        cache.put(cache_key, U)
     return U
 
 
@@ -297,9 +316,12 @@ def _hinv_chol_batch_try(
         del Hrev
         if bool((info != 0).any()):
             return None, info, None
-        eye = torch.eye(n, dtype=torch.float64, device=dev).expand(B, n, n)
-        Urev = torch.linalg.solve_triangular(Lrev, eye, upper=False)
-        del Lrev, eye
+        try:
+            Urev = trtri_lower_fp64(Lrev, inplace=True, assume_lower_zero=True)
+        except torch.linalg.LinAlgError:
+            del Lrev
+            return None, torch.ones((B,), dtype=torch.int32, device=dev), None
+        del Lrev
         if out_dtype is not None and out_dtype != torch.float64:
             U = Urev.to(dtype=out_dtype).flip(-2, -1)
         else:
@@ -357,7 +379,10 @@ def hinv_chol_batch(
     dev = Hs.device
     elem_bytes = 4 if res_dtype == torch.float32 else 8
     out_bytes = B * n * n * elem_bytes
-    extra_mult = 3.5 if Hs.dtype == torch.float64 else 4.5
+    if m == "stock":
+        extra_mult = 3.5 if Hs.dtype == torch.float64 else 4.5
+    else:
+        extra_mult = 2.5 if Hs.dtype == torch.float64 else 3.5
     chunk_b = _cuda_batch_chunk_size(dev, B, n, extra_mult=extra_mult, out_bytes_total=out_bytes)
 
     # Preserve column-major inner stride (1, n) matching single-matrix hinv_chol so downstream
@@ -564,13 +589,41 @@ def precompute_ldlq_batch(
     return results
 
 
-def precompute_ldlq(H: torch.Tensor, damp: float, d: int, what: str = "Hessian") -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Precompute ``(dead_mask, U, Ubinv)`` once for a shared input Hessian ``H`` (e.g. ``lm_head`` chunks).
+def precompute_ldlq(
+    H: torch.Tensor,
+    damp: float,
+    d: int,
+    what: str = "Hessian",
+    *,
+    cache: CholeskyFactorCache | None = None,
+    leader: Any = None,
+    use_fingerprint: bool = False,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Precompute ``(dead_mask, U, Ubinv)`` once for a shared input Hessian ``H`` (e.g. ``lm_head`` / row-sharded dense).
 
     Bit-identical to calling ``prepare_hessian`` + ``hinv_chol`` + ``solve_triangular`` inside ``_ldlq_steps``.
+    When ``cache`` is supplied, deduplicates redundant Cholesky factorisations by ``(leader, damp, d)`` or
+    exact matrix fingerprint (``use_fingerprint=True``).
     """
+    cache_key: Any = None
+    if cache is not None:
+        cache_key = cache.make_key(
+            H,
+            leader=leader,
+            damp=damp,
+            d=d,
+            mode=hinv_mode(),
+            out_dtype=torch.float32,
+            use_fingerprint=use_fingerprint,
+        )
+        cached = cache.get(cache_key)
+        if cached is not None:
+            return cached
     if H.device.type == "cuda" and should_use_cpu_cholesky(H.device, int(H.shape[-1])):
-        return precompute_ldlq_cpu_single(H, damp, d, what, mode=hinv_mode(), err_cls=HessianError)
+        res = precompute_ldlq_cpu_single(H, damp, d, what, mode=hinv_mode(), err_cls=HessianError)
+        if cache is not None and cache_key is not None:
+            cache.put(cache_key, res)
+        return res
     Hc = H.to(dtype=torch.float64, copy=True)
     in_fin = torch.isfinite(Hc).all()
     Hc = (Hc + Hc.T).mul_(0.5)
@@ -601,7 +654,10 @@ def precompute_ldlq(H: torch.Tensor, damp: float, d: int, what: str = "Hessian")
         Ubinv = torch.linalg.solve_triangular(Ub, torch.eye(d, device=U.device, dtype=U.dtype).expand_as(Ub).contiguous(), upper=True)
         if not bool(torch.isfinite(Ubinv).all()):
             raise HessianError(f"{what}: triangular block inverse Ubinv contains NaN or Inf")
-    return dead, U, Ubinv
+    res = (dead, U, Ubinv)
+    if cache is not None and cache_key is not None:
+        cache.put(cache_key, res)
+    return res
 
 
 def ldlq(
@@ -640,35 +696,58 @@ def _batch_precompute_ldlq_multi(
     jobs,
     damp: float,
 ) -> dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]]:
-    """Deduplicate and batch same-shape CUDA input Hessians in an isolated frame so temporaries release immediately."""
+    """Deduplicate and batch same-shape input Hessians in an isolated frame so temporaries release immediately.
+
+    Deduplicates both identical tensor objects and storage-identical views (e.g. row-sharded dense linears
+    sharing the same ``H_in``), including when a single unique ``H`` is shared across ``>= 2`` jobs.
+    """
     pre_by_key: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]] = {}
     if len(jobs) <= 1:
         return pre_by_key
-    uniq_by_shape: dict[tuple, list[tuple[tuple[int, int], torch.Tensor, str]]] = {}
-    seen_keys: set[tuple[int, int]] = set()
+    uniq_by_shape: dict[tuple, list[tuple[tuple, torch.Tensor, str]]] = {}
+    storage_to_keys: dict[tuple, list[tuple[int, int]]] = {}
+    storage_counts: dict[tuple, int] = {}
     for W, H, q, what in jobs:
         d_q = getattr(q, "block_cols", 1)
-        key = (id(H), d_q)
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
         if (
-            H.device.type == "cuda"
-            and H.dim() == 2
-            and H.shape[0] == H.shape[1]
-            and W.dim() == 2
-            and H.shape[0] == W.shape[1]
-            and H.shape[0] % d_q == 0
+            H.dim() != 2
+            or H.shape[0] != H.shape[1]
+            or W.dim() != 2
+            or H.shape[0] != W.shape[1]
+            or H.shape[0] % d_q != 0
         ):
-            uniq_by_shape.setdefault((H.device, int(H.shape[0]), d_q), []).append((key, H, what))
-    for (_, _, d_q), entries in uniq_by_shape.items():
-        if len(entries) >= 2:
+            continue
+        id_key = (id(H), d_q)
+        s_key = (
+            int(H.data_ptr()),
+            int(H.storage_offset()),
+            tuple(int(s) for s in H.shape),
+            tuple(int(s) for s in H.stride()),
+            H.dtype,
+            H.device,
+            d_q,
+        )
+        storage_counts[s_key] = storage_counts.get(s_key, 0) + 1
+        keys_list = storage_to_keys.setdefault(s_key, [])
+        if id_key not in keys_list:
+            keys_list.append(id_key)
+        if storage_counts[s_key] == 1:
+            uniq_by_shape.setdefault((H.device, int(H.shape[0]), d_q), []).append((s_key, H, what))
+    for (dev, _, d_q), entries in uniq_by_shape.items():
+        if dev.type == "cuda" and len(entries) >= 2:
             pres = precompute_ldlq_batch(
                 [e[1] for e in entries], damp, d_q, [e[2] for e in entries],
                 _share_batch=len(entries) == len(jobs) and d_q == 16,
             )
-            for (key, _, _), pre in zip(entries, pres):
-                pre_by_key[key] = pre
+            for (s_key, _, _), pre in zip(entries, pres):
+                for id_key in storage_to_keys[s_key]:
+                    pre_by_key[id_key] = pre
+        else:
+            for s_key, H_e, what_e in entries:
+                if storage_counts[s_key] >= 2:
+                    pre = precompute_ldlq(H_e, damp, d_q, what_e)
+                    for id_key in storage_to_keys[s_key]:
+                        pre_by_key[id_key] = pre
     return pre_by_key
 
 
