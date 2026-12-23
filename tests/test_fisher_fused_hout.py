@@ -447,3 +447,30 @@ def test_fused_hout_skips_nograd_ple_linears_and_refuses_unrun_or_missing_grad(t
     with pytest.raises(FisherSensitivityError, match="no gradient reached"):
         acc2.end_layer(0)
     acc2.cleanup_layer_on_error()
+
+
+def test_fused_hout_skips_plain8_pinned_roles_by_default():
+    """PLAIN8_PINNED_ROLES (mixer/ple_proj/indexer) are skipped when no width_map is provided."""
+    from fitq.budget.fisher_hout import _keep_fused_hout_linear
+
+    class _FakeSettings:
+        onesided = ()
+        def linear_role(self, name: str, layer_idx: int) -> str:
+            return {
+                "attn_hyper_connection.input_mix_weight_up": "mixer",
+                "ple.proj": "ple_proj",
+                "self_attn.indexer.wk": "indexer",
+                "self_attn.q_proj": "attn",
+                "mlp.shared_expert.down_proj": "shared",
+            }[name]
+
+    class _FakeArch:
+        no_grad_linears = ()
+        st = _FakeSettings()
+
+    arch = _FakeArch()
+    assert not _keep_fused_hout_linear(arch, 0, "attn_hyper_connection.input_mix_weight_up", None)
+    assert not _keep_fused_hout_linear(arch, 0, "ple.proj", None)
+    assert not _keep_fused_hout_linear(arch, 0, "self_attn.indexer.wk", None)
+    assert _keep_fused_hout_linear(arch, 0, "self_attn.q_proj", None)
+    assert _keep_fused_hout_linear(arch, 0, "mlp.shared_expert.down_proj", None)

@@ -31,6 +31,7 @@ import torch
 import torch.nn as nn
 
 from fitq.budget.fisher_math import FisherSensitivityError
+from fitq.budget.rules import PLAIN8_PINNED_ROLES
 from fitq.convert.hout import (
     HOUT_DENSE_TRIU_KEY,
     SUM_MODES,
@@ -53,6 +54,23 @@ FISHER_HOUT_ESTIMATOR = "fisher_hutchinson"
 FISHER_HOUT_VERSION = 2
 SHARD_MANIFEST_NAME = "hout_shard_manifest.json"
 DEFAULT_HOUT_SUMS = "split"
+
+
+def _keep_fused_hout_linear(arch: Any, layer_idx: int, name: str, wm_groups: dict[str, str] | None) -> bool:
+    """Skip non-two-sided linears, plus ``PLAIN8_PINNED_ROLES`` (mixer/ple_proj/indexer) when no width_map is passed."""
+    if not _keep_dense_linear(arch, layer_idx, name, wm_groups, "off"):
+        return False
+    if wm_groups is None:
+        st = getattr(arch, "st", None)
+        if st is not None and hasattr(st, "linear_role"):
+            from fitq.convert.roles import UnknownRole
+            from fitq.convert.settings import SettingsError
+            try:
+                if st.linear_role(name, layer_idx) in PLAIN8_PINNED_ROLES:
+                    return False
+            except (KeyError, UnknownRole, SettingsError):
+                pass
+    return True
 
 
 def _build_text_record(text_dir: Path | str, ids_all: torch.Tensor) -> dict[str, Any]:
@@ -267,7 +285,7 @@ class FisherHoutAccumulator:
         li = int(layer_idx)
         lin = [
             (n, m) for n, m in layer_mod.named_modules()
-            if isinstance(m, nn.Linear) and _keep_dense_linear(self.arch, li, n, self.wm_groups, "off")
+            if isinstance(m, nn.Linear) and _keep_fused_hout_linear(self.arch, li, n, self.wm_groups)
         ]
         self._cur_layer, self._cur_linears, self._cur_names = li, lin, [n for n, _ in lin]
         self._cur_dense, self._cur_ran_grad, self._cur_ran_nograd = {}, set(), set()
