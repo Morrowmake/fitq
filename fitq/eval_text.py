@@ -969,6 +969,10 @@ def build_eval_parser(
     g_core.add_argument("--eval-set", dest="text", action="append", required=False, default=None, metavar="SRC",
                         help="Custom held-out evaluation set (.jsonl/.jsonl.gz/.txt/dir/packed/hf:dataset; default: bundled 7-domain held-out set)")
     p.add_argument("--text", dest="text", action="append", default=argparse.SUPPRESS, help=argparse.SUPPRESS)
+    g_core.add_argument("--suite", dest="suites", action="append", required=False, default=None, metavar="NAME=SRC",
+                        help="Evaluate multiple named suites in a single pass over model layers (repeatable, e.g. --suite wiki=wiki.jsonl --suite default=default)")
+    g_core.add_argument("--out-dir", dest="out_dir", default=None, metavar="DIR",
+                        help="Write per-suite JSON reports (DIR/<name>.json) when using --suite")
     g_core.add_argument("--full", action="store_true",
                         help=(
                             f"Evaluate all bundled rows (mutually exclusive with --rows; default is "
@@ -999,6 +1003,8 @@ def build_eval_parser(
     g_adv.add_argument("--device", default="auto", help=H("Single-device override: auto (default), cuda, mps, cuda:0, or cpu"))
     g_adv.add_argument("--dtype", choices=["bf16", "fp32"], default="bf16", help=H("Layer execution dtype (default: bf16)"))
     g_adv.add_argument("--model-settings", default=None, metavar="FILE", help=H("Explicit model settings JSON path"))
+    g_adv.add_argument("--max-ram", "--max-host-ram", dest="max_host_ram", default=None, metavar="SIZE",
+                       help=H("Cap host RAM used for evaluation hidden states (e.g. 64G); excess passes spill cleanly to disk"))
     g_adv.add_argument("--dump-flips", default=None, metavar="FLIPS.jsonl", help=H("Dump per-token high-confidence flip records as JSONL"))
     g_adv.add_argument("--trust-remote-code", action="store_true", help=H("Allow custom HF model/tokenizer code"))
     p.add_argument("--_shard", default=None, help=argparse.SUPPRESS)

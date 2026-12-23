@@ -52,7 +52,19 @@ from fitq.convert.runner import (
     free_vram_bytes as _free_vram_bytes,
     loop_cache_budget_bytes as _loop_cache_budget_bytes,
     module_bytes as _module_bytes,
+    parse_byte_size as _parse_byte_size,
     ple_ctx as _ple_ctx,
+)
+from fitq.eval_multisuite import (
+    HiddenStateSpillStore as _HiddenStateSpillStore,
+    MULTISUITE_REPORT_FORMAT,
+    MULTISUITE_SHARD_PLAN_FORMAT,
+    compute_hidden_ram_budget_bytes as _compute_hidden_ram_budget_bytes,
+    evaluate_suites,
+    format_multisuite_report,
+    parse_suite_specs,
+    prepare_eval_suite as _prepare_eval_suite,
+    run_multisuite_shard_worker as _run_multisuite_shard_worker,
 )
 from fitq.format.container import HxFile, resolve_weights_path
 from fitq.format.hadamard import RHT
@@ -705,6 +717,9 @@ def _run_eval_passes(
     table_row_permute: bool = False,
     table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
     table_cache_bytes: int | None = None,
+    max_host_ram_bytes: int | None = None,
+    spill_tmp_dir: str | Path | None = None,
+    spill_stats_out: dict[str, int] | None = None,
 ) -> list[dict[str, Any] | None]:
     """Run one or more streaming evaluation passes (e.g. 4K + 16K) in a single fused layer loop.
 
@@ -744,14 +759,23 @@ def _run_eval_passes(
             "allow_oom": bool(spec.get("allow_oom", False)),
             "active": True,
             "oom": False,
+            "spilled": False,
             "orig_h": None,
             "quant_h": None,
         })
 
-    def _drop_pass_oom(ps: dict[str, Any]) -> None:
+    spill_store = _HiddenStateSpillStore(base_dir=spill_tmp_dir)
+    hidden_ram_budget = _compute_hidden_ram_budget_bytes(
+        num_shards=num_shards, max_host_ram_bytes=max_host_ram_bytes,
+    )
+
+    def _drop_pass_oom(ps: dict[str, Any], ps_idx: int) -> None:
         ps["active"] = False
         ps["oom"] = True
         ps["orig_h"] = ps["quant_h"] = None
+        if ps.get("spilled"):
+            spill_store.drop(f"p{ps_idx}_orig")
+            spill_store.drop(f"p{ps_idx}_quant")
         if dev.type == "cuda":
             free_cuda_mem(dev)
 
@@ -782,9 +806,11 @@ def _run_eval_passes(
         embed_norm_overrides = _collect_hx_embed_norm_overrides(arch, hx)
 
         # Pin hidden states directly on GPU during embedding when they fit in pin_budget,
-        # avoiding a transient 2x CPU RAM spike before moving them to GPU.
+        # avoiding a transient 2x CPU RAM spike before moving them to GPU; excess CPU passes
+        # spill cleanly to disk under hidden_ram_budget.
         pin_budget = 0
         pin_used = 0
+        ram_used = 0
         arch_w = int(getattr(arch, "W", 0) or 0)
         arch_d = int(getattr(arch, "D", 0) or 0)
         est_w = arch_w or arch_d
@@ -797,59 +823,90 @@ def _run_eval_passes(
                 else int(free_v * 0.15)
             )
 
-        for ps in states:
+        def _state_mult(h_last: int) -> int:
+            if arch_w > 0 and h_last >= arch_w:
+                return 1
+            if arch_w > arch_d > 0 and h_last == arch_d:
+                return max(1, (arch_w + arch_d - 1) // arch_d)
+            if hasattr(arch, "final_blocks"):
+                return max(1, int(getattr(arch, "final_blocks", 1)) + 4)
+            return 1
+
+        def _embed_quant_into(ps: dict[str, Any], dst: torch.device | str) -> torch.Tensor:
+            orig_embed_w = arch.embed_w
+            try:
+                if q_embed_w is not None:
+                    arch.embed_w = q_embed_w
+                with _with_module_overrides(embed_norm_overrides):
+                    return _run_batched_embed(
+                        arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=dst,
+                    )
+            finally:
+                arch.embed_w = orig_embed_w
+                del orig_embed_w
+
+        has_q_embed = bool(q_embed_w is not None or embed_norm_overrides)
+        for ps_idx, ps in enumerate(states):
             n_p, s_p = int(ps["ids"].shape[0]), int(ps["ids"].shape[1])
             est_h_bytes = n_p * s_p * est_w * item_sz if est_w > 0 else 0
             want_gpu = bool(dev.type == "cuda" and est_h_bytes > 0 and (pin_used + 2 * est_h_bytes <= pin_budget))
             emb_dst: torch.device | str = dev if want_gpu else "cpu"
             try:
                 try:
-                    ps["orig_h"] = _run_batched_embed(
+                    orig_h = _run_batched_embed(
                         arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
                     )
-                    if q_embed_w is not None or embed_norm_overrides:
-                        orig_embed_w = arch.embed_w
-                        try:
-                            if q_embed_w is not None:
-                                arch.embed_w = q_embed_w
-                            with _with_module_overrides(embed_norm_overrides):
-                                ps["quant_h"] = _run_batched_embed(
-                                    arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev=emb_dst,
-                                )
-                        finally:
-                            arch.embed_w = orig_embed_w
-                            del orig_embed_w
+                    if emb_dst == "cpu":
+                        h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * _state_mult(int(orig_h.shape[-1]))
+                        if ram_used + 2 * h_bytes <= hidden_ram_budget:
+                            ps["orig_h"] = orig_h
+                            ps["quant_h"] = _embed_quant_into(ps, "cpu") if has_q_embed else orig_h.clone()
+                            ram_used += 2 * h_bytes
+                        else:
+                            ps["spilled"] = True
+                            spill_store.save(f"p{ps_idx}_orig", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                            if not has_q_embed:
+                                spill_store.save(f"p{ps_idx}_quant", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                                del orig_h
+                            else:
+                                del orig_h
+                                qh = _embed_quant_into(ps, "cpu")
+                                spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                                del qh
                     else:
-                        ps["quant_h"] = ps["orig_h"].clone()
+                        ps["orig_h"] = orig_h
+                        ps["quant_h"] = _embed_quant_into(ps, emb_dst) if has_q_embed else orig_h.clone()
                 except torch.cuda.OutOfMemoryError:
                     if not want_gpu:
                         raise
                     ps["orig_h"] = ps["quant_h"] = None
                     free_cuda_mem(dev)
                     emb_dst = "cpu"
-                    ps["orig_h"] = _run_batched_embed(
+                    orig_h = _run_batched_embed(
                         arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
                     )
-                    if q_embed_w is not None or embed_norm_overrides:
-                        orig_embed_w = arch.embed_w
-                        try:
-                            if q_embed_w is not None:
-                                arch.embed_w = q_embed_w
-                            with _with_module_overrides(embed_norm_overrides):
-                                ps["quant_h"] = _run_batched_embed(
-                                    arch, ps["ids"], ps["eff_bs"], row_lens=ps["row_lens"], store_dev="cpu",
-                                )
-                        finally:
-                            arch.embed_w = orig_embed_w
-                            del orig_embed_w
+                    h_bytes = int(orig_h.numel()) * int(orig_h.element_size()) * _state_mult(int(orig_h.shape[-1]))
+                    if ram_used + 2 * h_bytes <= hidden_ram_budget:
+                        ps["orig_h"] = orig_h
+                        ps["quant_h"] = _embed_quant_into(ps, "cpu") if has_q_embed else orig_h.clone()
+                        ram_used += 2 * h_bytes
                     else:
-                        ps["quant_h"] = ps["orig_h"].clone()
+                        ps["spilled"] = True
+                        spill_store.save(f"p{ps_idx}_orig", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        if not has_q_embed:
+                            spill_store.save(f"p{ps_idx}_quant", orig_h, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                            del orig_h
+                        else:
+                            del orig_h
+                            qh = _embed_quant_into(ps, "cpu")
+                            spill_store.save(f"p{ps_idx}_quant", qh, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                            del qh
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
-                _drop_pass_oom(ps)
+                _drop_pass_oom(ps, ps_idx)
                 continue
-            if emb_dst == dev:
+            if emb_dst == dev and ps["orig_h"] is not None:
                 pin_used += 2 * int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size())
 
         is_tied = bool(getattr(arch, "tied", False))
@@ -860,22 +917,14 @@ def _run_eval_passes(
 
         if dev.type == "cuda":
             for ps in states:
-                if not ps["active"] or ps["orig_h"].device == dev:
+                if not ps["active"] or ps["spilled"] or ps["orig_h"].device == dev:
                     continue
-                h_last = int(ps["orig_h"].shape[-1])
-                if arch_w > 0 and h_last >= arch_w:
-                    state_mult = 1
-                elif arch_w > arch_d > 0 and h_last == arch_d:
-                    state_mult = max(1, (arch_w + arch_d - 1) // arch_d)
-                elif hasattr(arch, "final_blocks"):
-                    state_mult = max(1, int(getattr(arch, "final_blocks", 1)) + 4)
-                else:
-                    state_mult = 1
-                h_bytes = int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size()) * state_mult
+                h_bytes = int(ps["orig_h"].numel()) * int(ps["orig_h"].element_size()) * _state_mult(int(ps["orig_h"].shape[-1]))
                 if pin_used + 2 * h_bytes <= pin_budget:
                     ps["orig_h"] = ps["orig_h"].to(dev)
                     ps["quant_h"] = ps["quant_h"].to(dev)
                     pin_used += 2 * h_bytes
+                    ram_used = max(0, ram_used - 2 * h_bytes)
 
         # 2. Fused decoder trunk (layer-by-layer; reads BF16 layer & applies FITQ weights ONCE for all active passes)
         seen_phys: set[int] = set()
@@ -893,35 +942,62 @@ def _run_eval_passes(
             ps["eff_bs"] = max(1, min(int(ps["eff_bs"]), int(new_bs)))
 
         def _run_orig_and_noise_all(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
-            for ps in states:
+            for ps_idx, ps in enumerate(states):
                 if not ps["active"]:
                     continue
+                h_in = (
+                    spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
+                    if ps["spilled"]
+                    else ps.pop("orig_h")
+                )
                 try:
-                    ps["orig_h"] = _run_batched_layer(
-                        arch, mod_l, phys_l, ps.pop("orig_h"), ps["ids"], ps["eff_bs"],
+                    h_out = _run_batched_layer(
+                        arch, mod_l, phys_l, h_in, ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
+                    del h_in
+                    if ps["spilled"]:
+                        spill_store.save(f"p{ps_idx}_orig", h_out, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del h_out
+                        ps["orig_h"] = None
+                    else:
+                        ps["orig_h"] = h_out
                 except torch.cuda.OutOfMemoryError:
+                    h_in = None
                     if not ps["allow_oom"]:
                         raise
-                    _drop_pass_oom(ps)
+                    _drop_pass_oom(ps, ps_idx)
 
         def _run_quant_all(mod_l: nn.Module, phys_l: int, step_idx: int) -> None:
-            for ps in states:
+            for ps_idx, ps in enumerate(states):
                 if not ps["active"]:
                     continue
+                h_in = (
+                    spill_store.load(f"p{ps_idx}_quant", row_lens=ps["row_lens"])
+                    if ps["spilled"]
+                    else ps.pop("quant_h")
+                )
                 try:
-                    ps["quant_h"] = _run_batched_layer(
-                        arch, mod_l, phys_l, ps.pop("quant_h"), ps["ids"], ps["eff_bs"],
+                    h_out = _run_batched_layer(
+                        arch, mod_l, phys_l, h_in, ps["ids"], ps["eff_bs"],
                         app=step_idx, takes_app=takes_app, row_lens=ps["row_lens"],
                         on_bs_reduce=lambda nb, _ps=ps: _persist_reduced_bs(_ps, nb),
                     )
+                    del h_in
+                    if ps["spilled"]:
+                        spill_store.save(f"p{ps_idx}_quant", h_out, row_lens=ps["row_lens"], eff_bs=ps["eff_bs"])
+                        del h_out
+                        ps["quant_h"] = None
+                    else:
+                        ps["quant_h"] = h_out
                 except torch.cuda.OutOfMemoryError:
+                    h_in = None
                     if not ps["allow_oom"]:
                         raise
-                    _drop_pass_oom(ps)
-            _clear_a8_memo()
+                    _drop_pass_oom(ps, ps_idx)
+                finally:
+                    _clear_a8_memo()
 
         if prefetcher is not None and schedule:
             prefetcher.prefetch(schedule[0][0])
@@ -1022,17 +1098,23 @@ def _run_eval_passes(
             )
 
         results: list[dict[str, Any] | None] = []
-        for ps in states:
+        for ps_idx, ps in enumerate(states):
             if not ps["active"]:
                 results.append(None)
                 continue
+            orig_h_s = quant_h_s = None
             try:
                 score_mask_np = ps["score_mask"].cpu().numpy().astype(np.bool_)
                 if not bool(score_mask_np.any()):
                     raise EvalError("Zero scored tokens evaluated")
+                if ps["spilled"]:
+                    orig_h_s = spill_store.load(f"p{ps_idx}_orig", row_lens=ps["row_lens"])
+                    quant_h_s = spill_store.load(f"p{ps_idx}_quant", row_lens=ps["row_lens"])
+                else:
+                    orig_h_s, quant_h_s = ps["orig_h"], ps["quant_h"]
                 flips_p: list[dict[str, Any]] | None = [] if collect_flips else None
                 scored = _score_logit_pair(
-                    arch, ps["orig_h"], ps["quant_h"], ps["ids"], ps["score_mask"], score_mask_np,
+                    arch, orig_h_s, quant_h_s, ps["ids"], ps["score_mask"], score_mask_np,
                     orig_head, quant_head,
                     eff_bs=ps["eff_bs"], logit_chunk=logit_chunk, dev=dev, row_lens=ps["row_lens"],
                     cmp_head_u=head_u, cmp_head_a8_block=a8_block_size, cmp_final_overrides=final_overrides,
@@ -1054,10 +1136,14 @@ def _run_eval_passes(
             except torch.cuda.OutOfMemoryError:
                 if not ps["allow_oom"]:
                     raise
-                _drop_pass_oom(ps)
+                _drop_pass_oom(ps, ps_idx)
                 results.append(None)
             finally:
+                del orig_h_s, quant_h_s
                 ps["orig_h"] = ps["quant_h"] = None
+                if ps["spilled"]:
+                    spill_store.drop(f"p{ps_idx}_orig")
+                    spill_store.drop(f"p{ps_idx}_quant")
         return results
     finally:
         _clear_a8_memo()
@@ -1066,6 +1152,11 @@ def _run_eval_passes(
         quant_cache.clear()
         for ps in states:
             ps["orig_h"] = ps["quant_h"] = None
+        if spill_stats_out is not None:
+            spill_stats_out.update(spill_store.stats())
+            spill_stats_out["hidden_ram_budget"] = int(hidden_ram_budget)
+            spill_stats_out["spilled_passes"] = sum(1 for ps in states if ps.get("spilled"))
+        spill_store.close()
         del orig_head, quant_head, q_embed_w, embed_norm_overrides, final_overrides
         if dev.type == "cuda":
             free_cuda_mem(dev)
@@ -1456,6 +1547,7 @@ def evaluate_checkpoint(
     table_row_permute: bool = False,
     table_row_hook: Callable[[str, np.ndarray, int], np.ndarray] | None = None,
     table_cache_bytes: int | None = None,
+    max_host_ram_bytes: int | None = None,
 ) -> dict:
     """Run layer-by-layer streaming evaluation of ``quant_model`` vs. ``orig_model``."""
     disable_matmul_tf32()
@@ -1488,168 +1580,26 @@ def evaluate_checkpoint(
 
     dt = torch.bfloat16 if dtype == "bf16" else torch.float32
 
-    is_bundled = _is_bundled_default_eval(text_specs)
-    want_dual_pass = (
-        is_bundled
-        and seq_len is None
-        and rows is None
-        and domain_weights is None
-        and not bool(no_long)
+    prep = _prepare_eval_suite(
+        text_specs,
+        orig_dir,
+        rows=rows,
+        eff_rows=eff_rows,
+        preset_key=preset_key,
+        seq_len=seq_len,
+        no_long=no_long,
+        domain_weights=domain_weights,
+        score_mode=score_mode,
+        kl_mask_mode=kl_mask_mode,
+        trust_remote_code=trust_remote_code,
+        tokenizer_box=[tokenizer],
+        quiet=quiet,
     )
-    bundled_standard_only = (
-        is_bundled
-        and bool(no_long)
-        and domain_weights is None
-    )
-
-    preloaded: tuple[list[dict], list[StructuredDoc]] | None = None
-    has_v4_long = False
-    n_std_docs = 0
-    n_long_docs = 0
-    active_long_sds: list[str] = []
-    if want_dual_pass or bundled_standard_only:
-        try:
-            parsed_b = parse_text_specs(text_specs)
-            src_meta_b, plan_items_b = _fingerprint_sources(parsed_b)
-            max_chars_b = max(64 << 20, max(EVAL_PRESETS["full"], 420) * DEFAULT_LONG_EVAL_SEQ_LEN * 16)
-            docs_b = _load_plan_structured_documents(plan_items_b, max_chars_per_source=max_chars_b)
-            preloaded = (src_meta_b, docs_b)
-            long_set = set(LONG_EVAL_SUB_DOMAINS)
-            active_long_sds = sorted({str(d.sub_domain) for d in docs_b if d.sub_domain in long_set})
-            n_long_docs = sum(1 for d in docs_b if d.sub_domain in long_set)
-            n_std_docs = len(docs_b) - n_long_docs
-            has_v4_long = n_long_docs > 0 and n_std_docs > 0
-        except IngestError as e:
-            raise EvalError(f"Failed to ingest evaluation text: {e}") from None
-
-    dual_pass = want_dual_pass and has_v4_long
-    tok_cached = (
-        tokenizer
-        if tokenizer is not None
-        else (
-            _load_tokenizer(orig_dir, trust_remote_code=trust_remote_code)
-            if dual_pass
-            else None
-        )
-    )
-
-    eval_warnings: list[str] = []
-
-    def _warn(msg: str) -> None:
-        eval_warnings.append(msg)
-        if not quiet:
-            print(f"WARNING: {msg}", file=sys.stderr)
-
-    pass1_seq_cap = DEFAULT_EVAL_SEQ_LEN if seq_len is None else int(seq_len)
-    pass2_seq_cap = DEFAULT_LONG_EVAL_SEQ_LEN
-    # Respect model max_position_embeddings so short-context models (e.g. 4K/8K) never evaluate past trained context.
-    try:
-        cfg_p = orig_dir / "config.json"
-        if cfg_p.is_file():
-            cfg_obj = json.loads(cfg_p.read_text(encoding="utf-8"))
-            tc_obj = cfg_obj.get("text_config") if isinstance(cfg_obj.get("text_config"), dict) else cfg_obj
-            raw_mpe = tc_obj.get("max_position_embeddings") or cfg_obj.get("max_position_embeddings")
-            if raw_mpe is not None:
-                mpe = int(raw_mpe)
-                if mpe > 0 and mpe < pass1_seq_cap:
-                    pass1_seq_cap = mpe
-                    _warn(f"Capping standard eval pass to model max_position_embeddings={mpe}.")
-                if dual_pass and mpe > 0 and mpe < pass2_seq_cap:
-                    pass2_seq_cap = mpe
-                    _warn(f"Capping long-context pass to model max_position_embeddings={mpe}.")
-    except (OSError, ValueError, TypeError):
-        pass
-    if dual_pass or (bundled_standard_only and has_v4_long):
-        if rows is None and preset_key == "full":
-            p1_per_sd: int | None = None
-            p1_max_rows = max(1, n_std_docs)
-        else:
-            p1_per_sd = None
-            p1_max_rows = DEFAULT_EVAL_ROWS if rows is None else int(rows)
-        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=p1_max_rows,
-            seq_len=pass1_seq_cap,
-            domain_weights=None,
-            score_tokens=score_mode,
-            kl_mask=kl_mask_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            exclude_sub_domains=LONG_EVAL_SUB_DOMAINS,
-            per_sub_domain=p1_per_sd,
-            _preloaded=preloaded,
-        )
-    else:
-        ids_1, _vm_1, score_mask_1, text_info_1 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=eff_rows,
-            seq_len=pass1_seq_cap,
-            domain_weights=domain_weights,
-            score_tokens=score_mode,
-            kl_mask=kl_mask_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            _preloaded=preloaded,
-        )
-
-    ids_2: torch.Tensor | None = None
-    score_mask_2: torch.Tensor | None = None
-    text_info_2: dict | None = None
-    if dual_pass:
-        if preset_key == "full":
-            p2_per_sd: int | None = None
-            p2_max_rows = max(1, n_long_docs)
-        else:
-            n_active_long_sd = max(1, len(active_long_sds))
-            p2_per_sd = max(1, (DEFAULT_LONG_EVAL_ROWS + n_active_long_sd - 1) // n_active_long_sd)
-            p2_max_rows = DEFAULT_LONG_EVAL_ROWS
-        ids_2, _vm_2, score_mask_2, text_info_2 = _load_eval_tokens(
-            text_specs,
-            orig_dir,
-            max_rows=p2_max_rows,
-            seq_len=pass2_seq_cap,
-            domain_weights=None,
-            score_tokens=score_mode,
-            kl_mask=kl_mask_mode,
-            trust_remote_code=trust_remote_code,
-            tokenizer=tok_cached,
-            include_sub_domains=LONG_EVAL_SUB_DOMAINS,
-            per_sub_domain=p2_per_sd,
-            override_category="long_context",
-            _preloaded=preloaded,
-        )
-    elif ids_2 is None:
-        ids_1, score_mask_1, text_info_1, ids_2, score_mask_2, text_info_2 = split_mixed_length_eval_tensors(
-            ids_1, score_mask_1, text_info_1, short_cap=DEFAULT_EVAL_SEQ_LEN,
-        )
-        if ids_2 is not None:
-            dual_pass = True
-
-    preloaded = None
-    tok_cached = None
-
-    if not text_info_1.get("unpacked_single_doc", False):
-        _warn(
-            "Evaluating pre-packed token tensor (not raw documents): cross-document stitching and "
-            "system/user prompt tokens are not masked, which can inflate KL on chat or hybrid linear-attention/SSM "
-            "models. Pass raw .jsonl/.txt for clean single-document assistant-token evaluation."
-        )
-    if (skipped_na_1 := int(text_info_1.get("skipped_no_asst_docs") or 0)) > 0:
-        _warn(
-            f"Skipped {skipped_na_1} chat document(s) whose prompt exceeded --seq-len {pass1_seq_cap} "
-            "(leaving 0 assistant tokens inside the window; increase --seq-len to include them)."
-        )
-    if (trunc_lc_1 := int(text_info_1.get("truncated_long_context_docs") or 0)) > 0 and pass1_seq_cap < DEFAULT_LONG_EVAL_SEQ_LEN:
-        _warn(
-            f"Truncated {trunc_lc_1} long_context document(s) to --seq-len {pass1_seq_cap} "
-            "(pass --seq-len 8192 or 16384 to evaluate full long-context spans)."
-        )
-    if dual_pass and text_info_2 is not None and (skipped_na_2 := int(text_info_2.get("skipped_no_asst_docs") or 0)) > 0:
-        _warn(
-            f"Skipped {skipped_na_2} chat document(s) in 16K pass whose prompt exceeded {pass2_seq_cap} tokens."
-        )
+    ids_1, score_mask_1, text_info_1 = prep["ids_1"], prep["score_mask_1"], prep["text_info_1"]
+    ids_2, score_mask_2, text_info_2 = prep["ids_2"], prep["score_mask_2"], prep["text_info_2"]
+    dual_pass = prep["dual_pass"]
+    eval_warnings = prep["eval_warnings"]
+    _warn = prep["warn_fn"]
 
     if len(gpu_ids) >= 2:
         sharded = _run_sharded_eval(
@@ -1772,6 +1722,8 @@ def evaluate_checkpoint(
                 table_row_permute=table_row_permute,
                 table_row_hook=table_row_hook,
                 table_cache_bytes=table_cache_bytes,
+                max_host_ram_bytes=max_host_ram_bytes,
+                spill_tmp_dir=shard_tmp_dir,
             )
             r1 = pass_results[0]
             assert r1 is not None
@@ -1862,10 +1814,22 @@ def main(argv: list[str] | None = None) -> int:
             dev = torch.device(dev_str)
             dt = torch.bfloat16 if a.dtype == "bf16" else torch.float32
             with torch.no_grad():
-                _run_eval_shard_worker(
+                plan_path = Path(a._shard_plan)
+                plan_fmt = None
+                if plan_path.is_file():
+                    try:
+                        plan_fmt = json.loads(plan_path.read_text(encoding="utf-8")).get("format")
+                    except (OSError, json.JSONDecodeError):
+                        plan_fmt = None
+                worker_fn = (
+                    _run_multisuite_shard_worker
+                    if plan_fmt == MULTISUITE_SHARD_PLAN_FORMAT
+                    else _run_eval_shard_worker
+                )
+                worker_fn(
                     shard_spec=a._shard,
                     shard_out=Path(a._shard_out),
-                    shard_plan=Path(a._shard_plan),
+                    shard_plan=plan_path,
                     orig_dir=orig_dir,
                     quant_path=quant_path,
                     activation=str(a.activation).strip().lower(),
@@ -1885,6 +1849,70 @@ def main(argv: list[str] | None = None) -> int:
             print(f"fitq eval: error: {e}", file=sys.stderr)
             return 2
 
+    max_host_ram_bytes: int | None = None
+    if getattr(a, "max_host_ram", None) is not None and str(a.max_host_ram).strip() != "":
+        try:
+            max_host_ram_bytes = _parse_byte_size(a.max_host_ram)
+        except ValueError as e:
+            print(f"fitq eval: error: --max-host-ram: {e}", file=sys.stderr)
+            return 2
+
+    gpus_explicit = bool(getattr(a, "_gpus_explicit", False))
+    eff_gpus = a.gpus
+    if not gpus_explicit:
+        if str(a.device).strip().lower() not in ("auto", "cuda"):
+            eff_gpus = None
+        else:
+            try:
+                detected = parse_eval_gpus("auto", device=a.device)
+                eff_gpus = "auto" if len(detected) > 1 else None
+            except EvalError:
+                eff_gpus = None
+
+    if getattr(a, "suites", None):
+        if a.text:
+            print(
+                "fitq eval: error: Cannot combine --suite with --eval-set/--text; pass all datasets via --suite NAME=SRC",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            ms_report = evaluate_suites(
+                a.orig, a.quant, a.suites, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
+                no_long=bool(a.no_long),
+                batch_size=1, logit_chunk=a.logit_chunk, domain_weights=a.domain_weights,
+                score_tokens=a.score_tokens, activation=a.activation, sim_tp=int(a.sim_tp), device=a.device, gpus=eff_gpus, dtype=a.dtype,
+                model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
+                quiet=a.json,
+                shard_tmp_dir=(Path(a.out_dir) if a.out_dir else (Path(a.out).parent if a.out else None)),
+                dump_flips=a.dump_flips,
+                max_host_ram_bytes=max_host_ram_bytes,
+            )
+        except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
+            print(f"fitq eval: error: {e}", file=sys.stderr)
+            return 2
+
+        if a.out_dir or a.out:
+            from fitq.convert.runtime.atomic import atomic_write_json
+
+            if a.out_dir:
+                out_dir_p = Path(a.out_dir)
+                out_dir_p.mkdir(parents=True, exist_ok=True)
+                for s_name, s_rep in ms_report["suites"].items():
+                    atomic_write_json(out_dir_p / f"{s_name}.json", s_rep, indent=2, trailing_newline=True)
+            if a.out:
+                atomic_write_json(a.out, ms_report, indent=2, trailing_newline=True)
+
+        if a.json:
+            print(json.dumps(ms_report, indent=2))
+        else:
+            print(format_multisuite_report(ms_report))
+        return 0
+
+    if getattr(a, "out_dir", None):
+        print("fitq eval: error: --out-dir can only be used together with --suite NAME=SRC", file=sys.stderr)
+        return 2
+
     text_specs = a.text
     eff_domain_weights = a.domain_weights
     if not text_specs:
@@ -1900,17 +1928,6 @@ def main(argv: list[str] | None = None) -> int:
                 )
         else:
             text_specs = []
-    gpus_explicit = bool(getattr(a, "_gpus_explicit", False))
-    eff_gpus = a.gpus
-    if not gpus_explicit:
-        if str(a.device).strip().lower() not in ("auto", "cuda"):
-            eff_gpus = None
-        else:
-            try:
-                detected = parse_eval_gpus("auto", device=a.device)
-                eff_gpus = "auto" if len(detected) > 1 else None
-            except EvalError:
-                eff_gpus = None
     try:
         report = evaluate_checkpoint(
             a.orig, a.quant, text_specs, rows=a.rows, preset=("full" if a.full else None), seq_len=a.seq_len,
@@ -1920,6 +1937,7 @@ def main(argv: list[str] | None = None) -> int:
             model_settings=a.model_settings, trust_remote_code=a.trust_remote_code,
             quiet=a.json, shard_tmp_dir=(Path(a.out).parent if a.out else None),
             dump_flips=a.dump_flips,
+            max_host_ram_bytes=max_host_ram_bytes,
         )
     except (EvalError, FileNotFoundError, KeyError, ValueError) as e:
         print(f"fitq eval: error: {e}", file=sys.stderr)
