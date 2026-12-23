@@ -220,6 +220,7 @@ def expert_post_sub(
         Wrs = [it.W for it in items]
         Qrs = [res[it.name].Q for it in items]
         norms = batch_expert_fast_wmse(Wrs, Qrs)
+        pending_batch: list[tuple[torch.Tensor, Any, dict[str, Any]]] = []
         for it, (w_norm2, diff_norm2) in zip(items, norms):
             r = res[it.name]
             i, e, kind, w_store, Vs, U, _Hob, plain, c, _shared_dn_e = aux[it.name]
@@ -287,12 +288,12 @@ def expert_post_sub(
             )
             got_sub["stats"][it.name] = st
             si_exp = (f"{rk}.in.{kp}{xm}.{e}.down" if down else k_gu) if U.b > 1 else None
-            s_row_e = (r.s.to(torch.float32) if ctx.fp32_scales else r.s.to(torch.float16)).cpu()
+            s_row_raw = r.s.to(torch.float32) if ctx.fp32_scales else r.s.to(torch.float16)
             common = dict(
                 name=it.name,
                 layer=l,
                 shape=tuple(w_shape),
-                s_row=s_row_e,
+                s_row=s_row_raw if (plain != "plain8" and chunks is not None) else s_row_raw.cpu(),
                 sign_in=si_exp,
                 rot_in=U.b,
                 out_neg=out_neg,
@@ -302,11 +303,16 @@ def expert_post_sub(
             )
             if plain == "plain8":
                 got_sub["records"].append(Plain8Tensor(u8=r.u8.cpu(), **common))
+            elif chunks is not None:
+                pending_batch.append((r.states, c, common))
             else:
                 from fitq.format.writer import expert_record
                 got_sub["records"].append(
-                    expert_record(r.states, c, common, ctx.expert_names if chunks is not None else None)
+                    expert_record(r.states, c, common, None)
                 )
+        if pending_batch:
+            from fitq.format.writer import expert_record_batch_async
+            got_sub["records"].append(expert_record_batch_async(pending_batch, ctx.expert_names))
         return
 
     # Full-stats / keep_orig / block-H_out path: unrotate all items and evaluate full metrics in ONE GPU->CPU sync.

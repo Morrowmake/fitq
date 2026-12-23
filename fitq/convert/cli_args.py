@@ -393,6 +393,9 @@ def parser():
     p.add_argument("--expert-stats", default="blend", choices=["blend", "routed", "all"],
                    help="routed-expert input statistics: blend = routed tokens shrunk toward layer-wide tokens by "
                         "coverage (default) | routed = routed tokens only | all = all tokens of the layer")
+    p.add_argument("--full-stats", action="store_true",
+                   help="compute full unrotated original-basis diagnostic proxy/error metrics for routed experts "
+                        "(off by default; rotated-basis wmse runaway guard remains active)")
     p.add_argument("--dense-only", action="store_true",
                    help="diagnostic check: with --layers, round dense parts only (routed experts stay original) and write no file")
     p.add_argument("--vision", default=DEFAULTS["vision"], type=ends_value("vision"),

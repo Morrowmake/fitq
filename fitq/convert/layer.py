@@ -1399,10 +1399,16 @@ def assemble_expert_chunk_outputs(
     stats: dict = {}
     if orig is None and keep_orig:
         orig = {"gate_up_proj": torch.empty(E, I2, D), "down_proj": torch.empty(E, D, I)}
+    def _mat(recs):
+        if any(hasattr(r, "materialize") for r in recs):
+            from fitq.format.expert_pack_async import materialize_part_records
+            return materialize_part_records(recs)
+        return recs
+
     if not reordered:
         for c0 in sorted(outs):
             for got in outs[c0]:
-                out_records += got["records"]
+                out_records += _mat(got["records"])
                 stats.update(got["stats"])
                 if orig is not None:
                     for (kind, e), Q in got["orig"].items():
@@ -1421,7 +1427,7 @@ def assemble_expert_chunk_outputs(
                 if orig is not None:
                     for (kind, e), Q in got["orig"].items():
                         orig["down_proj" if kind == "down" else "gate_up_proj"][e] = Q
-                for rec in got["records"]:
+                for rec in _mat(got["records"]):
                     is_sign = isinstance(rec, SignVector) or (
                         hasattr(rec, "entry") and isinstance(rec.entry, dict) and rec.entry.get("kind") == "signs"
                     )

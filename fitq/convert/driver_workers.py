@@ -101,6 +101,9 @@ def _est_part_obj_bytes(obj) -> int:
         return 0
     total = 0
     for rec in obj.get("records") or ():
+        if hasattr(rec, "est_bytes") and hasattr(rec, "materialize"):
+            total += int(rec.est_bytes)
+            continue
         total += sum(int(t.nbytes) for t in getattr(rec, "parts", {}).values())
         for attr in ("states", "u8", "u6", "s_row", "neg", "out_neg", "tensor", "data", "scale"):
             t = getattr(rec, attr, None)
@@ -155,6 +158,10 @@ class ChunkStore:
         self.c0 = dict(pmvit.COUNTS)
 
     def _write_part(self, key: str, obj, enc: dict) -> None:
+        if isinstance(obj, dict) and isinstance(obj.get("records"), list):
+            if any(hasattr(r, "materialize") for r in obj["records"]):
+                from fitq.format.expert_pack_async import materialize_part_records
+                obj = dict(obj, records=materialize_part_records(obj["records"]))
         atomic_write_json(self.dir / f"{key}.enc.json", enc)
         got = save_part(self.dir / f"{key}.pt", obj)
         if got == "conflict":
