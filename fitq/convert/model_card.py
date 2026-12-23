@@ -203,12 +203,18 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
     code_counts: Counter[str] = Counter()
     code_params: Counter[str] = Counter()
     code_bpw: dict[str, float] = {}
+    text_coded_bits_sum = 0.0
+    text_coded_params = 0
     gpu_bytes = 0
     gpu_params = 0
     host_table_bytes = 0
     host_table_formats: set[str] = set()
     vision_bytes = 0
+    vision_params = 0
+    mtp_bytes = 0
+    mtp_params = 0
     has_vision = False
+    has_mtp = False
     col_sharded: list[tuple[int, int]] = []
     row_sharded: list[tuple[int, int]] = []
     fused_gate_up: list[tuple[int, int]] = []
@@ -230,9 +236,17 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
 
         is_table = role in ("table", "table_const")
         is_vis = mem.is_vision_name(name, role)
+        is_mtp = role in ("mtp", "mtp_experts", "mtp_fc")
         if is_vis:
             has_vision = True
             vision_bytes += part_bytes
+            if kind != "signs":
+                vision_params += numel
+        elif is_mtp:
+            has_mtp = True
+            mtp_bytes += part_bytes
+            if kind != "signs":
+                mtp_params += numel
 
         if is_table:
             host_table_bytes += part_bytes
@@ -249,19 +263,30 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
         if kind == "packed":
             c = str(e.get("code") or "")
             if c in fitq_codes.CODES_20:
+                cb = float(fitq_codes.CODES_20[c]["bits"])
                 code_counts[c] += 1
                 code_params[c] += numel
-                code_bpw[c] = float(fitq_codes.CODES_20[c]["bits"])
+                code_bpw[c] = cb
+                if not is_table and not is_vis and not is_mtp:
+                    text_coded_bits_sum += cb * numel
+                    text_coded_params += numel
         elif kind == "plain8":
             code_counts["plain8"] += 1
             code_params["plain8"] += numel
             code_bpw["plain8"] = 8.0
+            if not is_table and not is_vis and not is_mtp:
+                text_coded_bits_sum += 8.0 * numel
+                text_coded_params += numel
         elif kind == "packedrow" and not is_table:
             c = str(e.get("code") or "")
             if c in fitq_codes.CODES_20:
+                cb = float(fitq_codes.CODES_20[c]["bits"])
                 code_counts[c] += 1
                 code_params[c] += numel
-                code_bpw[c] = float(fitq_codes.CODES_20[c]["bits"])
+                code_bpw[c] = cb
+                if not is_vis and not is_mtp:
+                    text_coded_bits_sum += cb * numel
+                    text_coded_params += numel
 
         if kind in ("packed", "plain8") and isinstance(shape, list) and len(shape) >= 2:
             if _is_col_sharded_tensor(name):
@@ -294,6 +319,14 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
     man_bytes = man_path.stat().st_size if man_path.is_file() else 0
     total_disk_bytes = man_bytes + sum(int(s.get("bytes") or 0) for s in shards)
     eff_gpu_bpw = round((gpu_bytes * 8.0) / float(gpu_params), 2) if gpu_params > 0 else 0.0
+    text_gpu_bytes = max(0, gpu_bytes - vision_bytes - mtp_bytes)
+    text_gpu_params = max(0, gpu_params - vision_params - mtp_params)
+    text_gpu_bpw = round((text_gpu_bytes * 8.0) / float(text_gpu_params), 2) if text_gpu_params > 0 else eff_gpu_bpw
+    text_coded_bpw = (
+        round(text_coded_bits_sum / float(text_coded_params), 2)
+        if text_coded_params > 0
+        else text_gpu_bpw
+    )
 
     return {
         "snapshot": snap,
@@ -301,11 +334,17 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
         "total_disk_bytes": total_disk_bytes,
         "gpu_weight_bytes": gpu_bytes,
         "gpu_weight_params": gpu_params,
+        "text_gpu_weight_bytes": text_gpu_bytes,
+        "text_gpu_weight_params": text_gpu_params,
+        "text_gpu_bpw": text_gpu_bpw,
+        "text_coded_bpw": text_coded_bpw,
         "effective_gpu_bpw": eff_gpu_bpw,
         "host_table_bytes": host_table_bytes,
         "host_table_formats": sorted(host_table_formats),
         "has_vision": has_vision,
         "vision_bytes": vision_bytes,
+        "has_mtp": has_mtp,
+        "mtp_bytes": mtp_bytes,
         "codes": codes_detail,
         "native_tp": native_tp,
         "a8_block_size": a8_blk,
@@ -345,20 +384,25 @@ def render_model_card(
     ])
 
     eff_bpw = float(summary.get("effective_gpu_bpw") or 0.0)
+    text_bpw = float(summary.get("text_gpu_bpw") or eff_bpw)
+    coded_bpw = float(summary.get("text_coded_bpw") or text_bpw)
+    raw_target = summary.get("target_bpw")
+    title_bpw = float(raw_target) if raw_target is not None else coded_bpw
     title_name = base_model.split("/")[-1]
     tp_list = summary.get("native_tp") or [1]
     tp_str = ", ".join(f"TP={n}" for n in tp_list)
     shards_n = int(summary.get("shards") or 1)
     shard_s = f"{shards_n} shard" if shards_n == 1 else f"{shards_n} shards"
+    gpu_b = int(summary.get("gpu_weight_bytes") or 0)
+    text_b = int(summary.get("text_gpu_weight_bytes") if summary.get("text_gpu_weight_bytes") is not None else gpu_b)
+    vis_b = int(summary.get("vision_bytes") or 0)
+    mtp_b = int(summary.get("mtp_bytes") or 0)
+    aux_b = vis_b + mtp_b
 
     lines = [
         *fm,
         "",
-        f"# {title_name} (FITQ 2.0 — {eff_bpw:.2f} bpw)",
-        "",
-        "> **Warning — Loader Compatibility:** This checkpoint uses the **FITQ 2.0** weight format "
-        "(sharded `safetensors` + `fitq_manifest.json`) and requires an inference engine with FITQ support. "
-        "**Plain `transformers.from_pretrained()` does NOT load FITQ weights yet** and will initialize random weights if forced.",
+        f"# {title_name} (FITQ 2.0 — {title_bpw:.2f} bpw)",
         "",
         "## Quantization Summary",
         "",
@@ -366,9 +410,21 @@ def render_model_card(
         "|---|---|",
         f"| **Base Model** | `{base_model}` |",
         f"| **Format** | FITQ 2.0 (`{summary.get('snapshot', '2.0')}`, {shard_s}) |",
-        f"| **Effective GPU Bitrate** | `{eff_bpw:.2f} bpw` |",
-        f"| **GPU Weight Size** | {_fmt_size(int(summary.get('gpu_weight_bytes') or 0))} |",
     ]
+    if raw_target is not None:
+        lines.append(f"| **Target Bitrate** | `{title_bpw:.2f} bpw` |")
+    if aux_b > 0 and text_b < gpu_b:
+        aux_parts = []
+        if vis_b > 0:
+            aux_parts.append(f"{_fmt_size(vis_b)} vision")
+        if mtp_b > 0:
+            aux_parts.append(f"{_fmt_size(mtp_b)} MTP drafter")
+        aux_desc = " + ".join(aux_parts)
+        lines.append(f"| **Text-Only GPU Weight Size** | {_fmt_size(text_b)} (`{text_bpw:.2f} bpw` incl. scales) |")
+        lines.append(f"| **Total GPU Weight Size** | {_fmt_size(gpu_b)} (`{eff_bpw:.2f} bpw`, includes {aux_desc}) |")
+    else:
+        lines.append(f"| **Effective GPU Bitrate** | `{eff_bpw:.2f} bpw` |")
+        lines.append(f"| **GPU Weight Size** | {_fmt_size(gpu_b)} |")
     host_b = int(summary.get("host_table_bytes") or 0)
     if host_b > 0:
         ht_fmt = ", ".join(f"`{f}`" for f in (summary.get("host_table_formats") or [])) or "host table"

@@ -157,16 +157,16 @@ def test_write_model_card_frontmatter_codes_and_no_path_leaks(tmp_path: Path):
     assert fm["pipeline_tag"] == "image-text-to-text"
     assert fm["tags"] == ["fitq", "quantized"]
 
-    # Loader warning explicitly warns against plain transformers.from_pretrained()
-    assert "transformers.from_pretrained()" in txt
-    assert "random weights" in txt
-    assert "does NOT load FITQ weights" in txt
+    # No noisy loader compatibility warning banner
+    assert "Loader Compatibility" not in txt
+    assert "random weights" not in txt
 
-    # Exact codes + exact bits/weight + host table + TP compatibility listed
+    # Exact codes + exact bits/weight + text vs total GPU size + host table + TP compatibility listed
     assert "`fq3`" in txt and "`3.00 bpw`" in txt
     assert "`fq4`" in txt and "`4.00 bpw`" in txt
     assert "`plain8`" in txt and "`8.00 bpw`" in txt
-    assert "Effective GPU Bitrate" in txt
+    assert "Text-Only GPU Weight Size" in txt
+    assert "Total GPU Weight Size" in txt
     assert "Host Tables" in txt and "`int8row`" in txt
     assert "TP=1" in txt
 
