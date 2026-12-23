@@ -1243,6 +1243,9 @@ def assemble_and_write(
                 out_set.add(p)
             return out_set
 
+        from fitq.convert.vision_cache import VisionRecordCache
+        vision_cache = VisionRecordCache(file_names, spill_dir=tdir / ".vision_cache")
+
         def main_records(file_names_fn):
             """--write-procs > 1: records outside the work-directory files (WritePool handles file sources)."""
             yield from ends["records"]
@@ -1275,13 +1278,19 @@ def assemble_and_write(
                         continue
                     names_done.add(k)
                     if role == "vision" and a.vision != "exact":
-                        if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
-                            from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
-                            vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
-                            vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
-                        yield from vision_records(
-                            k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
-                        )
+                        if k in vision_cache:
+                            yield from vision_cache.get(
+                                k, verify_bytes=(not w.verify_prepacked), consume=True,
+                            )
+                        else:
+                            if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
+                                from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
+                                vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
+                                vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
+                            raw_v = vision_records(
+                                k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
+                            )
+                            yield from vision_cache.store(k, raw_v)
                     else:
                         exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
                         stream = _exact_stream(arch.ck, k, exact_role)
@@ -1321,7 +1330,9 @@ def assemble_and_write(
                     stale_out.unlink(missing_ok=True)
         # Written once (no spool): prepacked sources skip pass-1 payload read & double pack/hash; verify_prepacked=False
         # trusts records just packed by save_prepacked_source in this process, while resumed runs re-verify disk blobs.
-        w = DirectWriter(out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes)
+        w = DirectWriter(
+            out, file_names, verify_prepacked=verify_prepacked, shard_bytes=shard_bytes, defer_exact_hash=True,
+        )
         t_w = time.time()
         if a.write_procs is None:   # default: 12 processes x 2 threads, fewer when fewer cores are available
             from fitq.convert.runner import available_host_ram_bytes
@@ -1331,93 +1342,45 @@ def assemble_and_write(
             log(f"write pool default: {a.write_procs} processes x {a.write_threads} threads on {ncores} cores "
                 f"({available_host_ram_bytes() / 2 ** 30:.0f} GiB host RAM available)")
         wstats = None
-        if journaled:
-            log("--low-disk-noresume mode active: verifying and committing one expert chunk at a time")
-            a.write_procs = 1
-            journal = low_disk.Journal(work, folder, sig)
-            w.verify_prepacked = True
-            names = set()
-            for f in files + tparts:
-                names.update(journal.plan(w, f))
-            w.plan_many(main_records(lambda: names))
-            try:
-                _publish_source_files()
-                w.begin(meta, journal=journal)
-                if not journal.ready:
-                    journal.transfer(w)
-                    for f in files + tparts:
-                        journal.put_inline(w, f)
-                    w.put_many(main_records(lambda: names))
-                    w.finish()
-            finally:
-                w.abort()
-        elif a.write_procs == 1:
-            from fitq.format.writer import plan_file, put_file
-
-            planned_files = {}
-            names_done = set()
-            for f in files:
-                planned_files[f], attrs = plan_file(w, f)
-                names_done.update(attrs)
-            for r in ends["records"]:
-                w.plan(r)
-                names_done.add(getattr(r, "name", None))
-            for k, tp in zip(tables, tparts):
-                planned_files[tp], _ = plan_file(w, tp)
-                names_done.add(k)
-            # exact_records adds each yielded key. Keep the write pass independent.
-            w.plan_many(exact_records(names_done.copy()))
-            log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
-            try:
-                w.begin(meta)
-                planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
+        try:
+            if journaled:
+                ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
+                j_workers = max(1, min(int(a.write_procs or 1), int(ncores)))
+                log(f"--low-disk-noresume mode active: shard-batched journaled assembly ({j_workers} worker(s))")
+                journal = low_disk.Journal(work, folder, sig)
+                w.verify_prepacked = True
+                names = set()
+                for f in files + tparts:
+                    names.update(journal.plan(w, f))
+                w.plan_many(main_records(lambda: names), workers=j_workers)
                 try:
-                    deletable = _resolve_deletable_sources(planned_out_b)
-                except InsufficientDiskError:
+                    _publish_source_files()
+                    w.begin(meta, journal=journal)
+                    if not journal.ready:
+                        journal.transfer(w, workers=j_workers)
+                        journal.put_inline_many(w, files + tparts, workers=j_workers)
+                        w.put_many(main_records(lambda: names), workers=j_workers)
+                        w.finish()
+                finally:
                     w.abort()
-                    w.tmp.unlink(missing_ok=True)
-                    for stmp in w.shard_tmps:
-                        stmp.unlink(missing_ok=True)
-                    raise
-                _publish_source_files()
-                if deletable:
-                    # Use the same verified, fsynced source writes and space checks
-                    # as the pool. Preserve the serial pass-one tensor order.
-                    from fitq.format.disk_credits import disk_waves
-                    from fitq.format.writer import _put_source
+            elif a.write_procs == 1:
+                from fitq.format.writer import plan_file, put_file
 
-                    sources = files + tparts
-                    by_index = [planned_files[f] for f in sources]
-                    remove = {i for i, f in enumerate(sources) if f in deletable}
-                    for wave in disk_waves(w, sources, by_index, remove, [0] * len(sources), 0, 1):
-                        i = wave[0]
-                        plan = {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n], w.shard_map[n])
-                                for n in by_index[i]}
-                        for name in _put_source(sources[i], w.shard_tmps, w.base, plan, {}, w.names, True, i in remove):
-                            w.put_done(name)
-                else:
-                    for f in files:
-                        put_file(w, f, planned_files[f])
+                planned_files = {}
+                names_done = set()
+                for f in files:
+                    planned_files[f], attrs = plan_file(w, f)
+                    names_done.update(attrs)
                 for r in ends["records"]:
-                    w.put(r)
-                if not deletable:
-                    for tp in tparts:
-                        put_file(w, tp, planned_files[tp])
-                w.put_many(exact_records(names_done))
-                w.finish()
-            finally:
-                w.abort()
-        else:
-            ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
-            if a.write_procs * a.write_threads > ncores:
-                raise SystemExit(f"--write-procs {a.write_procs} x --write-threads {a.write_threads} > the {ncores} cores "
-                                 f"this process may use")
-            try:
-                with WritePool(w, files + tparts, a.write_procs, a.write_threads) as pool:
-                    pool.plan(main_records)
-                    log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s, {a.write_procs} "
-                        f"processes x {a.write_threads} threads)")
-                    log(f"write pool {pool.summary('plan')}")
+                    w.plan(r)
+                    names_done.add(getattr(r, "name", None))
+                for k, tp in zip(tables, tparts):
+                    planned_files[tp], _ = plan_file(w, tp)
+                    names_done.add(k)
+                # exact_records adds each yielded key. Keep the write pass independent.
+                w.plan_many(exact_records(names_done.copy()))
+                log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s)")
+                try:
                     w.begin(meta)
                     planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
                     try:
@@ -1429,12 +1392,63 @@ def assemble_and_write(
                             stmp.unlink(missing_ok=True)
                         raise
                     _publish_source_files()
-                    pool.put(main_records, delete_sources=(deletable if deletable else False))
-                    log(f"write pool {pool.summary('put')}")
-                    wstats = pool.stats
-                w.finish()
-            finally:
-                w.abort()
+                    if deletable:
+                        # Use the same verified, fsynced source writes and space checks
+                        # as the pool. Preserve the serial pass-one tensor order.
+                        from fitq.format.disk_credits import disk_waves
+                        from fitq.format.writer import _put_source
+
+                        sources = files + tparts
+                        by_index = [planned_files[f] for f in sources]
+                        remove = {i for i, f in enumerate(sources) if f in deletable}
+                        for wave in disk_waves(w, sources, by_index, remove, [0] * len(sources), 0, 1):
+                            i = wave[0]
+                            plan = {n: (w.entries[n], w.sizes[n], w.hashes[n], w.offs[n], w.shard_map[n])
+                                    for n in by_index[i]}
+                            for name in _put_source(sources[i], w.shard_tmps, w.base, plan, {}, w.names, True, i in remove):
+                                w.put_done(name)
+                    else:
+                        for f in files:
+                            put_file(w, f, planned_files[f])
+                    for r in ends["records"]:
+                        w.put(r)
+                    if not deletable:
+                        for tp in tparts:
+                            put_file(w, tp, planned_files[tp])
+                    w.put_many(exact_records(names_done))
+                    w.finish()
+                finally:
+                    w.abort()
+            else:
+                ncores = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count()
+                if a.write_procs * a.write_threads > ncores:
+                    raise SystemExit(f"--write-procs {a.write_procs} x --write-threads {a.write_threads} > the {ncores} cores "
+                                     f"this process may use")
+                try:
+                    with WritePool(w, files + tparts, a.write_procs, a.write_threads) as pool:
+                        pool.plan(main_records)
+                        log(f"writing: {len(w.entries)} tensors planned ({time.time() - t_w:.0f}s, {a.write_procs} "
+                            f"processes x {a.write_threads} threads)")
+                        log(f"write pool {pool.summary('plan')}")
+                        w.begin(meta)
+                        planned_out_b = int(w.total) + sum(int(s["bytes"]) for s in w.shards_meta)
+                        try:
+                            deletable = _resolve_deletable_sources(planned_out_b)
+                        except InsufficientDiskError:
+                            w.abort()
+                            w.tmp.unlink(missing_ok=True)
+                            for stmp in w.shard_tmps:
+                                stmp.unlink(missing_ok=True)
+                            raise
+                        _publish_source_files()
+                        pool.put(main_records, delete_sources=(deletable if deletable else False))
+                        log(f"write pool {pool.summary('put')}")
+                        wstats = pool.stats
+                    w.finish()
+                finally:
+                    w.abort()
+        finally:
+            vision_cache.close()
     clock.progress(complete=not partial)
     if not partial:
         try:

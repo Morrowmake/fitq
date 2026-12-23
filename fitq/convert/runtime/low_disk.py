@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
 """Private, restartable low-disk assembly. Only durable winning expert chunks may be released."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import hashlib
 import json
@@ -221,6 +222,74 @@ class Journal:
             names.append(r.name if isinstance(r, ChunkRecord) else w.put(r))
         check(names == self.sources[path], "changed layer or table")
 
+    def put_inline_many(self, w, paths, *, workers: int = 1):
+        """Write inline (non-chunk) records across ``paths`` in parallel via ``os.pwrite`` when safe."""
+        paths = list(paths)
+        use_pwrite = (
+            int(workers) > 1
+            and len(paths) > 1
+            and hasattr(os, "pwrite")
+            and all(hasattr(sf, "fileno") for sf in w._shard_fs)
+        )
+        if not use_pwrite:
+            for p in paths:
+                self.put_inline(w, p)
+            return
+        from fitq.convert.runtime.direct_tables import DirectTable
+        for sf in w._shard_fs:
+            sf.flush()
+        fds = [sf.fileno() for sf in w._shard_fs]
+
+        def _write_one(path):
+            names = []
+            put_names = []
+            for r in fmt.load_source(path):
+                if isinstance(r, DirectTable):
+                    check(self.tables[r.name] == r, "direct table changed")
+                    names.append(r.name)
+                    put_names.append(r.name)
+                    continue
+                if isinstance(r, ChunkRecord):
+                    names.append(r.name)
+                    continue
+                if isinstance(r, fmt.PrepackedRecord):
+                    sizes = fmt._check_prepacked_meta(r, w.names)
+                    name = r.name
+                    check(name in w.entries and r.entry == w.entries[name]
+                          and sizes == w.sizes[name] and r.sha256 == w.hashes[name],
+                          f"{name}: inline prepacked record mismatch")
+                    fd = fds[w.shard_map[name]]
+                    h = hashlib.sha256() if w.verify_prepacked else None
+                    for part in sorted(r.parts):
+                        fmt._write_part_to_fd(fd, w.offs[name][part], r.parts[part], h)
+                    if h is not None:
+                        check(h.hexdigest() == w.hashes[name], f"{name}: inline sha256 mismatch")
+                    names.append(name)
+                    put_names.append(name)
+                    continue
+                name, e, parts = fmt.encode_record(r, w.names)
+                check(name in w.entries and e == w.entries[name]
+                      and {p: parts[p].nbytes for p in parts} == w.sizes[name],
+                      f"{name}: inline record metadata mismatch")
+                fd = fds[w.shard_map[name]]
+                h = hashlib.sha256()
+                for part in sorted(parts):
+                    b = memoryview(parts[part]).cast("B")
+                    h.update(b)
+                    fmt._pwrite_all(fd, b, w.offs[name][part])
+                check(h.hexdigest() == w.hashes[name], f"{name}: inline sha256 mismatch")
+                names.append(name)
+                put_names.append(name)
+            check(names == self.sources[path], "changed layer or table")
+            return put_names
+
+        nw = max(1, min(int(workers), len(paths)))
+        with ThreadPoolExecutor(max_workers=nw, thread_name_prefix="fitq-ld-inline") as pool:
+            done_lists = list(pool.map(_write_one, paths))
+        for put_names in done_lists:
+            for name in put_names:
+                w.put_done(name)
+
     def start(self, w):
         plan = w._v2_plan
         def key(p):
@@ -310,35 +379,148 @@ class Journal:
         names = [w.put(r) for r in part["records"] if isinstance(r, fmt.PrepackedRecord)]
         check(sorted(names) == sorted(expected), "chunk contents changed")
 
-    def transfer(self, w):
-        for i, (source, names) in enumerate(self.chunks.items()):
-            if i < self.state["count"]:
-                self.verify(w, names)
-                for name in names:
-                    w.put_done(name)
-            else:
-                self.copy_chunk(w, source, names)
-                for idx in {w.shard_map[n] for n in names}:
-                    f = w._shard_fs[idx]
-                    f.flush()
-                    os.fsync(f.fileno())
-                self.verify(w, names)
-                self.state["count"] = i + 1
-                _save(self.path, self.state)
+    @staticmethod
+    def _copy_chunk_single_pass(w, path, expected, fds):
+        """Stream-verify and write one chunk in a single SHA-256 pass directly via ``os.pwrite``."""
+        part = torch.load(safe(path), map_location="cpu", weights_only=False, mmap=True)
+        try:
+            written = []
+            for r in part.get("records", ()) if isinstance(part, dict) else ():
+                if not isinstance(r, fmt.PrepackedRecord):
+                    continue
+                check(w.names is not None and r.record_name == r.name, f"{path}: unexpected packed expert record")
+                sizes = fmt._check_prepacked_meta(r, w.names)
+                check(r.entry.get("kind") == "packed" and r.entry.get("role") == "experts",
+                      f"{path}: invalid packed expert metadata")
+                name = r.name
+                check(name in w.entries and r.entry == w.entries[name]
+                      and sizes == w.sizes[name] and r.sha256 == w.hashes[name],
+                      f"{name}: chunk record differs from planned metadata")
+                h = hashlib.sha256()
+                if fds is not None:
+                    fd = fds[w.shard_map[name]]
+                    for pk in sorted(r.parts):
+                        fmt._write_part_to_fd(fd, w.offs[name][pk], r.parts[pk], h)
+                else:
+                    f_dst = w._shard_fs[w.shard_map[name]]
+                    for pk in sorted(r.parts):
+                        fmt._write_part_to_file(f_dst, w.offs[name][pk], r.parts[pk], h)
+                check(h.hexdigest() == w.hashes[name], f"{name}: chunk payload sha256 mismatch")
+                written.append(name)
+            check(sorted(written) == sorted(expected), "chunk contents changed")
+            return written
+        finally:
+            del part
+
+    @staticmethod
+    def _chunk_batches(items, start, w, max_batch_bytes=None):
+        """Partition uncommitted chunks into shard-boundary (or byte-capped) commit batches."""
+        cap = (
+            int(max_batch_bytes)
+            if max_batch_bytes is not None
+            else (int(w.shard_bytes) if int(getattr(w, "shard_bytes", 0) or 0) > 0 else (4 << 30))
+        )
+        sharded = int(getattr(w, "shard_bytes", 0) or 0) > 0
+        batches = []
+        i = start
+        n = len(items)
+        while i < n:
+            _, names_0 = items[i]
+            batch_shards = {w.shard_map[nm] for nm in names_0}
+            batch_bytes = sum(sum(w.sizes[nm].values()) for nm in names_0)
+            j = i + 1
+            while j < n:
+                _, names_j = items[j]
+                next_shards = {w.shard_map[nm] for nm in names_j}
+                next_bytes = sum(sum(w.sizes[nm].values()) for nm in names_j)
+                if sharded:
+                    if not next_shards.issubset(batch_shards):
+                        break
+                else:
+                    if cap > 0 and batch_bytes + next_bytes > cap:
+                        break
+                batch_shards |= next_shards
+                batch_bytes += next_bytes
+                j += 1
+            batches.append((i, j, sorted(batch_shards)))
+            i = j
+        return batches
+
+    def transfer(self, w, *, workers: int = 1, max_batch_bytes: int | None = None):
+        items = list(self.chunks.items())
+        committed = int(self.state["count"])
+        released = int(self.state.get("released", max(0, committed - 1)))
+        # 1. Crash-recovery prefix: verify already-committed chunks on disk and finish any pending unlinks.
+        recovery_parents = set()
+        for i in range(committed):
+            source, names = items[i]
+            self.verify(w, names)
+            for name in names:
+                w.put_done(name)
             if safe(source).exists():
-                if i < self.state["count"] - 1:
+                if i < released:
                     raise HxFormatError(f"unexpected released source {source}")
                 source.unlink()
-                sync(source.parent)
+                recovery_parents.add(source.parent)
+        for parent in sorted(recovery_parents):
+            sync(parent)
 
-    def hash_shard(self, w, i):
+        # 2. Forward transfer: coalesce fsyncs & journal commits to per-shard boundaries and parallelize chunk copies.
+        if committed >= len(items):
+            return
+        use_pwrite = hasattr(os, "pwrite") and all(hasattr(sf, "fileno") for sf in w._shard_fs)
+        if use_pwrite:
+            for sf in w._shard_fs:
+                sf.flush()
+            fds = [sf.fileno() for sf in w._shard_fs]
+        else:
+            fds = None
+
+        for b_start, b_end, shard_idxs in self._chunk_batches(items, committed, w, max_batch_bytes=max_batch_bytes):
+            batch = items[b_start:b_end]
+            nw = max(1, min(int(workers), len(batch))) if use_pwrite else 1
+            if nw > 1:
+                with ThreadPoolExecutor(max_workers=nw, thread_name_prefix="fitq-ld-xfer") as pool:
+                    written_lists = list(
+                        pool.map(lambda item: self._copy_chunk_single_pass(w, item[0], item[1], fds), batch)
+                    )
+            else:
+                written_lists = [self._copy_chunk_single_pass(w, src, nms, fds) for src, nms in batch]
+            for written in written_lists:
+                for name in written:
+                    w.put_done(name)
+            for idx in shard_idxs:
+                f = w._shard_fs[idx]
+                f.flush()
+                os.fsync(f.fileno())
+            self.state["released"] = b_start
+            self.state["count"] = b_end
+            _save(self.path, self.state)
+            parents = set()
+            for src, _ in batch:
+                if safe(src).exists():
+                    src.unlink()
+                    parents.add(src.parent)
+            for parent in sorted(parents):
+                sync(parent)
+
+    def hash_shard(self, w, i, *, workers: int = 1):
         """Validate the complete layout and every tensor in the final shard scan."""
         import mmap
         from fitq.format.hash_scan import hash_ranges
+        pre = getattr(w, "_precomputed_shard_sha", None)
+        if pre is not None and i in pre:
+            parts_i = self.shard_parts.get(i) or {}
+            if len(parts_i) == 1:
+                sole_name = next(iter(parts_i))
+                if sole_name in getattr(w, "_deferred_exact", ()) and isinstance(w.hashes.get(sole_name), str):
+                    with safe(w.shard_tmps[i]).open("rb") as f:
+                        self.check_layout(f, w._v2_plan["shard_layouts"][i])
+                    return pre[i]
         with safe(w.shard_tmps[i]).open("rb") as f:
             self.check_layout(f, w._v2_plan["shard_layouts"][i])
             with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as buf:
-                whole, tensors = hash_ranges(buf, self.shard_parts[i])
+                whole, tensors = hash_ranges(buf, self.shard_parts[i], workers=max(1, int(workers)))
         check(tensors and all(w.hashes[k] == d for k, d in tensors.items()), "shard tensor mismatch")
         return whole
 
