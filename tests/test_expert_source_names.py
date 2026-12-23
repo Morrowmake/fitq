@@ -36,6 +36,11 @@ for _mod in sorted(p.stem for p in FAMILIES_DIR.glob("*.py") if not p.stem.start
     importlib.import_module(f"fitq.convert.families.{_mod}")
 
 CHECKPOINT_EXPERT_NAMES = {
+    "muse_spark": (
+        "model.layers.0.mlp.experts.gate_up_proj",
+        "model.layers.0.mlp.experts.down_proj",
+        "model.layers.0.mlp.experts.post_expert_norm.weight",
+    ),
     "qwen35": (
         "model.layers.0.mlp.experts.gate_up_proj",
         "model.layers.0.mlp.experts.down_proj",
@@ -61,6 +66,7 @@ CHECKPOINT_EXPERT_NAMES = {
 }
 
 EXPERTS_MODULE = {
+    "muse_spark": "mlp.experts",
     "qwen35": "mlp.experts",
     "qwen4x": "mlp.experts",
     "ergo": "feed_forward.experts",
