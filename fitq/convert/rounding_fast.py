@@ -560,20 +560,33 @@ def ldlq_multi_batched(
                 col = i1 + j
                 b_idx = col // d
                 need_fb = (j + d < bw) or (i2 < n)
-                # Keep contiguous (16, 1) strides for encode_ldlq_fused so Viterbi prologue/epilogue stays coalesced.
-                wb_buf.copy_(W1_v[:, :, j : j + d])
-                with packing_timer(dev):
-                    sts = code.encode_ldlq_fused(
-                        wb_2d,
-                        s_flat,
-                        out_dec=q_2d,
-                        diff_out=diff_2d if need_fb else None,
-                    )
-                Q_all[:, :, col : col + d].copy_(q_buf)
-                states_all[:, :, b_idx].copy_(sts.view(B, m // 16, nsteps_code))
-                if has_any_fnz:
-                    amp_all = _compute_amp_fp64(wb_2d, q_2d, fnz_2d)
-                    dctx.record_scale_floor_amp_many(segs, amp_all)
+                w_sl = W1_v[:, :, j : j + d]
+                q_sl = Q_all[:, :, col : col + d]
+                st_sl = states_all[:, :, b_idx]
+                if not has_any_fnz and hasattr(code, "encode_ldlq_strided") and code.ldlq_fused_ok(w_sl):
+                    with packing_timer(dev):
+                        code.encode_ldlq_strided(
+                            w_sl,
+                            s_all,
+                            out_dec=q_sl,
+                            diff_out=diff_buf if need_fb else None,
+                            out_states=st_sl,
+                        )
+                else:
+                    # Keep contiguous (16, 1) strides for encode_ldlq_fused when strided fast-path is unavailable.
+                    wb_buf.copy_(w_sl)
+                    with packing_timer(dev):
+                        sts = code.encode_ldlq_fused(
+                            wb_2d,
+                            s_flat,
+                            out_dec=q_2d,
+                            diff_out=diff_2d if need_fb else None,
+                        )
+                    q_sl.copy_(q_buf)
+                    st_sl.copy_(sts.view(B, m // 16, nsteps_code))
+                    if has_any_fnz:
+                        amp_all = _compute_amp_fp64(wb_2d, q_2d, fnz_2d)
+                        dctx.record_scale_floor_amp_many(segs, amp_all)
                 if need_fb:
                     e = torch.bmm(diff_buf, Ubinv_all[:, b_idx])
                     if j + d < bw:

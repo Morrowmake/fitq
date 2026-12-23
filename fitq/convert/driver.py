@@ -664,6 +664,7 @@ def main(argv=None):
                  "base_ids_sha256": ids_sha256(base)}
     hdir: Path | None = None
     hout_internal = False
+    _fh_no_mtp = False
     if a.rounding == "onesided":
         if a.hout:
             raise SystemExit("--rounding onesided reads no output statistics: drop --hout")
@@ -740,6 +741,12 @@ def main(argv=None):
                               ),
                               experts_optional=exp_opt)
             atexit.register(hsrc.close)
+            _fh_no_mtp = bool(
+                hsrc.manifest
+                and hsrc.manifest.get("estimator") == "fisher_hutchinson"
+                and (hsrc.manifest.get("labels") or {}).get("mtp") is None
+                and "mtp.pt" not in (hsrc.manifest.get("files") or {})
+            )
             if role not in (RunRole.LEAD_RECORD, RunRole.WORKER):
                 prior_read = (state.get("hout") or {}).get("files_read")
                 hsrc.verify_available(
@@ -747,7 +754,7 @@ def main(argv=None):
                     assembled_layers=assembled_layers,
                     prior_files_read=prior_read,
                     allow_pruned_assembled=bool(hout_internal),
-                    need_mtp=need_mtp_hout,
+                    need_mtp=need_mtp_hout and not _fh_no_mtp,
                     mtp_assembled=mtp_assembled,
                 )
 
@@ -1905,7 +1912,7 @@ def main(argv=None):
                 torch.cuda.empty_cache()
         if a.expert_workers and exm is not None:
             _save_calls_file(recd.calls, tdir / "capture" / "MTP.calls.pt", a.capture_spill)
-        hm = hsrc.mtp() if hsrc is not None else {"dense": None, "experts": None}
+        hm = hsrc.mtp() if (hsrc is not None and not _fh_no_mtp) else {"dense": None, "experts": None}
         with clock.phase("rounding"):
             # parts like a decoder layer (<work>/layers/MTP.parts: 'dense' + expert chunks): the block's 512 experts
             # at the 4-bit code take longer than one job (Flash-Next); resumed parts give the same result
