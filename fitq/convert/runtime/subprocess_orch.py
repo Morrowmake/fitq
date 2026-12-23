@@ -281,8 +281,6 @@ def terminate_procs(procs: list[subprocess.Popen]) -> None:
             try:
                 os.killpg(p.pid, sig)
                 return
-            except ProcessLookupError:
-                return
             except OSError:
                 pass
         try:
@@ -452,12 +450,24 @@ def _wait_parallel_procs(
 ) -> int:
     bad_rc = 0
     try:
-        for lbl, proc in procs:
-            rc = int(proc.wait())
-            if rc != 0:
-                print(f"[fitq quantize] stage={stage_name} gpu={lbl} exited with code {rc}", file=sys.stderr)
-                bad_rc = bad_rc or rc
-                terminate_procs_fn([p for _, p in procs if p is not proc])
+        pending = list(procs)
+        while pending:
+            still: list[tuple[str, subprocess.Popen]] = []
+            for lbl, proc in pending:
+                poll_fn = getattr(proc, "poll", None)
+                rc = int(proc.wait()) if poll_fn is None else poll_fn()
+                if rc is None:
+                    still.append((lbl, proc))
+                    continue
+                if rc != 0:
+                    print(f"[fitq quantize] stage={stage_name} gpu={lbl} exited with code {rc}", file=sys.stderr)
+                    bad_rc = bad_rc or int(rc)
+                    terminate_procs_fn([p for _, p in procs if p is not proc])
+                    return bad_rc
+            if not still:
+                break
+            pending = still
+            time.sleep(0.1)
         return bad_rc
     except BaseException:
         terminate_procs_fn([p for _, p in procs])
@@ -623,15 +633,27 @@ def run_parallel_shard_merge(
                 if merge_mode == MergeMode.FOLLOW_CONSUME and procs:
                     follow_proc = _spawn(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "15", "--max-minutes", "0"], extra_env=extra_env)
                 bad_rc, paused = 0, False
-                for lbl, _sh, proc in procs:
-                    rc = proc.wait()
-                    if rc == 3:   # paused at the time budget: the others pause at their own checkpoint, keep them
-                        print(f"[fitq quantize] stage={stage['name']} gpu={lbl} paused (exit 3)", file=sys.stderr)
-                        paused = True
-                    elif rc != 0:
-                        print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
-                        bad_rc = bad_rc or rc
-                        _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
+                pending = list(procs)
+                while pending:
+                    still: list[tuple[str, dict[str, Any], subprocess.Popen]] = []
+                    for lbl, sh_i, proc in pending:
+                        poll_fn = getattr(proc, "poll", None)
+                        rc = proc.wait() if poll_fn is None else poll_fn()
+                        if rc is None:
+                            still.append((lbl, sh_i, proc))
+                            continue
+                        if rc == 3:   # paused at the time budget: the others pause at their own checkpoint, keep them
+                            print(f"[fitq quantize] stage={stage['name']} gpu={lbl} paused (exit 3)", file=sys.stderr)
+                            paused = True
+                        elif rc != 0:
+                            print(f"[fitq quantize] stage={stage['name']} gpu={lbl} exited with code {rc}", file=sys.stderr)
+                            bad_rc = bad_rc or rc
+                            _term([p for _, _, p in procs if p is not proc] + ([follow_proc] if follow_proc else []))
+                            return bad_rc
+                    if not still:
+                        break
+                    pending = still
+                    time.sleep(0.1)
                 if bad_rc != 0:
                     return bad_rc
                 if paused:

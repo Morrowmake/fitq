@@ -26,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import errno
+import gc
 import hashlib
 import json
 import math
@@ -35,6 +36,7 @@ import re
 import shutil
 import struct
 import threading
+import time
 from typing import Any, Callable
 import warnings
 import zlib
@@ -420,13 +422,13 @@ class SharedExpertStore:
         self.opened_count += 1
         return out
 
-    def _evict_old_blobs(self, keep_tag: str) -> int:
+    def _evict_old_blobs(self, keep_tag: str, *, max_other_override: int | None = None) -> int:
         """Unlink oldest ``*.bin`` blobs so at most ``max_blobs - 1`` other blobs remain before creating ``keep_tag``.
 
         POSIX ``unlink`` never invalidates existing read-only ``mmap`` views in peer processes;
         the kernel reclaims pages automatically once the last reader closes its mapping.
         """
-        if self.max_blobs is None or not self.root.is_dir():
+        if (self.max_blobs is None and max_other_override is None) or not self.root.is_dir():
             return 0
         keep_name = f"{keep_tag}.bin"
         evict_lp = self.root / ".evict.lock"
@@ -444,7 +446,7 @@ class SharedExpertStore:
                     except OSError:
                         pass
                 others.sort(key=lambda x: x[0])
-                max_other = max(0, self.max_blobs - 1)
+                max_other = max(0, (int(self.max_blobs) - 1) if max_other_override is None else int(max_other_override))
                 while len(others) > max_other:
                     _, victim = others.pop(0)
                     try:
@@ -461,6 +463,35 @@ class SharedExpertStore:
             os.close(lfd)
         return freed
 
+    def evict_standin_blobs(self) -> int:
+        """Unlink all ``*_std_*.bin`` stand-in blobs (e.g. at chunk boundaries) to reclaim quota."""
+        if not self.root.is_dir():
+            return 0
+        evict_lp = self.root / ".evict.lock"
+        freed = 0
+        lfd = os.open(evict_lp, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            _flock_ex(lfd)
+            try:
+                for p in list(self.root.glob("*_std_*.bin")):
+                    try:
+                        freed += int(p.stat().st_size)
+                    except OSError:
+                        pass
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            finally:
+                _flock_un(lfd)
+        finally:
+            os.close(lfd)
+        return freed
+
+    @staticmethod
+    def _allocate_private_cpu(specs: list[SharedTensorSpec]) -> dict[str, torch.Tensor]:
+        return {s.name: torch.empty(tuple(int(x) for x in s.shape), dtype=s.dtype, device="cpu") for s in specs}
+
     def get_or_create(
         self,
         layer: int | str,
@@ -471,6 +502,8 @@ class SharedExpertStore:
 
         Returns ``(tensors_ro, created_by_me)``. ``populate_fn(dst_map)`` writes directly into
         writable file-backed tensor views of the temp blob (0 intermediate private copies).
+        On ``/dev/shm`` quota/space exhaustion (``EDQUOT``/``ENOSPC``) after evict+retry, falls back
+        cleanly to a per-process private CPU buffer rather than crashing.
         """
         if not specs:
             raise ValueError("SharedExpertStore.get_or_create requires at least one tensor spec")
@@ -483,6 +516,7 @@ class SharedExpertStore:
         self.root.mkdir(parents=True, exist_ok=True)
         lp = self.lock_path(tag)
         created = False
+        fallback_private = False
         with self._tlock:
             lfd = os.open(lp, os.O_CREAT | os.O_RDWR, 0o600)
             try:
@@ -490,13 +524,29 @@ class SharedExpertStore:
                 try:
                     if not bp.is_file():
                         self._evict_old_blobs(tag)
-                        self._create_locked(tag, bp, specs, populate_fn)
-                        created = True
-                        self.created_count += 1
+                        try:
+                            self._create_locked(tag, bp, specs, populate_fn)
+                            created = True
+                            self.created_count += 1
+                        except OSError as exc:
+                            if self.is_shm and exc.errno in (errno.EDQUOT, errno.ENOSPC):
+                                warnings.warn(
+                                    f"SharedExpertStore: /dev/shm quota/space exhausted on {tag} "
+                                    f"(errno={exc.errno}); falling back to private CPU buffer.",
+                                    RuntimeWarning,
+                                    stacklevel=2,
+                                )
+                                fallback_private = True
+                            else:
+                                raise
                 finally:
                     _flock_un(lfd)
             finally:
                 os.close(lfd)
+        if fallback_private:
+            priv = self._allocate_private_cpu(specs)
+            populate_fn(priv)
+            return priv, False
         return self.open_readonly(tag, expected_specs=exp_map), created
 
     def _build_blob_layout(self, tag: str, specs: list[SharedTensorSpec]) -> tuple[bytes, bytes, list[dict[str, Any]], int]:
@@ -548,6 +598,39 @@ class SharedExpertStore:
                 written += os.pwrite(fd, hdr_buf[written:], written)
         finally:
             os.close(fd)
+
+    def _init_blob_file_retry(
+        self,
+        tag: str,
+        path: Path,
+        prefix: bytes,
+        hdr_bytes: bytes,
+        total_bytes: int,
+        *,
+        max_attempts: int = 16,
+    ) -> None:
+        """Allocate & initialize blob file, proactively reclaiming/evicting + retrying on EDQUOT/ENOSPC."""
+        if self.is_shm and self.root.is_dir():
+            try:
+                if shutil.disk_usage(self.root).free < int(total_bytes) + (4 << 30):
+                    self._evict_old_blobs(tag, max_other_override=0)
+                    gc.collect()
+            except OSError:
+                pass
+        for attempt in range(max(1, int(max_attempts))):
+            try:
+                self._init_blob_file(path, prefix, hdr_bytes, total_bytes)
+                return
+            except OSError as exc:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if exc.errno not in (errno.EDQUOT, errno.ENOSPC) or attempt + 1 >= max(1, int(max_attempts)):
+                    raise
+                self._evict_old_blobs(tag, max_other_override=0)
+                gc.collect()
+                time.sleep(min(0.25 * (attempt + 1), 2.0))
 
     @staticmethod
     def _map_blob_rw(path: Path, entries: list[dict[str, Any]]) -> tuple[dict[str, torch.Tensor], list[np.memmap]]:
@@ -626,6 +709,7 @@ class SharedExpertStore:
 
         # Only live cooperators share a generation. After the last writer dies,
         # rebuild even a same-length file with apparently complete receipts.
+        fallback_private = False
         with self.lock_path(tag).open("a+b") as lock, (self.root / f"{tag}.stripe.lock").open("a+b") as lease:
             fcntl.flock(lock, fcntl.LOCK_EX)
             if bp.is_file():
@@ -641,10 +725,30 @@ class SharedExpertStore:
                     shutil.rmtree(directory)
                 directory.mkdir()
                 stage.unlink(missing_ok=True)
-                self._init_blob_file(stage, prefix, header, total)
-                identity = dict(key=key, nonce=os.urandom(16).hex(), inode=stage.stat().st_ino)
-                atomic_write_json(plan, identity)
-                fcntl.flock(lease, fcntl.LOCK_SH)
+                try:
+                    self._init_blob_file_retry(tag, stage, prefix, header, total)
+                except OSError as exc:
+                    if self.is_shm and exc.errno in (errno.EDQUOT, errno.ENOSPC):
+                        warnings.warn(
+                            f"SharedExpertStore: /dev/shm quota/space exhausted on striped {tag} "
+                            f"(errno={exc.errno}); falling back to private CPU buffer.",
+                            RuntimeWarning,
+                            stacklevel=2,
+                        )
+                        fallback_private = True
+                    else:
+                        raise
+                if not fallback_private:
+                    identity = dict(key=key, nonce=os.urandom(16).hex(), inode=stage.stat().st_ino)
+                    atomic_write_json(plan, identity)
+                    fcntl.flock(lease, fcntl.LOCK_SH)
+            if fallback_private:
+                fcntl.flock(lease, fcntl.LOCK_UN)
+                fcntl.flock(lock, fcntl.LOCK_UN)
+                priv = self._allocate_private_cpu(specs)
+                for k in range(int(sh_num)):
+                    populate_slice_fn(priv, k, int(sh_num))
+                return priv, False
             with stage.open("r+b") as backing:
                 stat = os.fstat(backing.fileno())
                 if (identity["key"] != key or identity["inode"] != stat.st_ino or stat.st_size != total
@@ -729,7 +833,7 @@ class SharedExpertStore:
         mms: list[np.memmap] = []
         dst_map: dict[str, torch.Tensor] = {}
         try:
-            self._init_blob_file(tmp_p, prefix, hdr_bytes, total_bytes)
+            self._init_blob_file_retry(tag, tmp_p, prefix, hdr_bytes, total_bytes)
             dst_map, mms = self._map_blob_rw(tmp_p, entries)
             populate_fn(dst_map)
             self._close_mmaps(dst_map, mms, flush=True)

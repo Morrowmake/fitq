@@ -1735,6 +1735,9 @@ def run_fisher_sensitivity(
                             expert_units,
                         )
                 del G_cur
+                if shared_expert_store is not None:
+                    shared_expert_store.evict_standin_blobs()
+                    gc.collect()
                 if dev.type == "cuda":
                     free_cuda_mem(dev, collect_gc=False)
                 if ckpt_on:
