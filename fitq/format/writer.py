@@ -810,6 +810,11 @@ class Writer:
             m = dict(meta)
             m["shards"] = shards_meta
             m["tensor_sha256"] = {n: self.hashes[n] for n in sorted(self.hashes)}
+            from fitq.budget.memory import compute_manifest_decoder_bpw
+
+            raw_bpw, bpw_params = compute_manifest_decoder_bpw(tensors_v2)
+            if raw_bpw is not None and bpw_params > 0:
+                m["final_bpw"] = round(raw_bpw, 2)
             man_bytes = header10_text(m, tensors_v2, version=FORMAT_VERSION_20)
             sig = json.loads(man_bytes)["meta"]["signature"]
 
@@ -1265,6 +1270,11 @@ class DirectWriter:
         m = dict(self._v2_meta)
         m["shards"] = self.shards_meta
         m["tensor_sha256"] = {n: self.hashes[n] for n in sorted(self.hashes)}
+        from fitq.budget.memory import compute_manifest_decoder_bpw
+
+        raw_bpw, bpw_params = compute_manifest_decoder_bpw(tensors_v2)
+        if raw_bpw is not None and bpw_params > 0:
+            m["final_bpw"] = round(raw_bpw, 2)
         man_bytes = header10_text(m, tensors_v2, version=FORMAT_VERSION_20)
         self.signature = json.loads(man_bytes)["meta"]["signature"]
         self.total = len(man_bytes)

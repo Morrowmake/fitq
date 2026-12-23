@@ -26,6 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import importlib.util
 import json
+import math
 import mmap
 import os
 import sys
@@ -397,6 +398,15 @@ def verify_target(
         errors.append(f"meta.sizes: forbidden in a FITQ {snap} manifest")
     if "stats" in meta:
         errors.append(f"meta.stats: forbidden in a FITQ {snap} manifest (store in fitq_stats.json)")
+    if "final_bpw" in meta and meta["final_bpw"] is not None:
+        raw_fbpw = meta["final_bpw"]
+        if (
+            isinstance(raw_fbpw, bool)
+            or not isinstance(raw_fbpw, (int, float))
+            or not math.isfinite(float(raw_fbpw))
+            or not (0.0 < float(raw_fbpw) <= 8.0)
+        ):
+            errors.append(f"meta.final_bpw: invalid value {raw_fbpw!r} (expected finite number in (0, 8])")
     try:
         hx.check_partial(meta, tensors, str(fitq_path))
     except hx.HxFormatError as e:
@@ -943,6 +953,7 @@ def verify_target(
     mtp_b = float(sum(role_bytes.get(r, 0) for r in ("mtp", "mtp_experts", "mtp_fc")))
     text_vram_b = max(0.0, float(sum(role_bytes.values())) - vision_b - table_b - mtp_b)
 
+    final_bpw = mem.resolve_manifest_final_bpw(meta, tensors)
     total_disk_bytes = file_size + sum(shard_sizes_actual)
     receipt = {
         "ok": len(errors) == 0,
@@ -952,6 +963,7 @@ def verify_target(
         "snapshot": snap,
         "tile_order": str(hdr.get("tile_order")),
         "is_drafter": is_drafter,
+        "final_bpw": final_bpw,
         "file_bytes": file_size,
         "total_bytes": total_disk_bytes,
         "shards": len(shards_meta),
@@ -994,6 +1006,11 @@ def format_receipt(r: dict) -> str:
         "FITQ Verification Receipt — PASS",
         f"  File:              {r['path']}",
         f"  Format:            FITQ {r['snapshot']} (v{r.get('version', 2)}{shard_note})" + (" (drafter)" if r["is_drafter"] else ""),
+        *(
+            [f"  Average width:     {float(r['final_bpw']):.2f} bpw"]
+            if r.get("final_bpw") is not None
+            else []
+        ),
         f"  On-disk size:      {r['disk_gb']:.3f} GB ({tot_b:,} B)",
         f"  {weights_label:18s} {r['text_gpu_vram_gib']:.3f} GiB",
         f"  SHA-256:           {r['file_sha256']} ({r['sha256_sidecar']})",

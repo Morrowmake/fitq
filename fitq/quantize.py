@@ -817,6 +817,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "bits": resolved_bits,
             "target_bpw": auto_map_summary["target_bpw"],
             "predicted_bpw": auto_map_summary["predicted_bpw"],
+            "final_bpw": auto_map_summary["final_bpw"],
             "predicted_gb": auto_map_summary["predicted_gb"],
             "disk_gb": am_disk_gb,
             "gpu_weights_gb": float(auto_map_summary.get("gpu_weights_gb", am_disk_gb)),
@@ -1562,13 +1563,14 @@ def _run_plan_map_stage(
             "needs_lowbit": False,
             "per_expert": bool(s.get("per_expert", False)),
             "predicted_bpw": s["predicted_bpw"],
+            "final_bpw": s["final_bpw"],
             "predicted_gb": s["predicted_gb"],
         }
         atomic_write_json(Path(cfg["out_result"]), result_rec, indent=2, sort_keys=True, trailing_newline=True)
         mec_s = f", max_expert_codes/layer={s['expert_codes_per_layer_max']}" if s.get("expert_codes_per_layer_max") is not None else ""
         print(
             f"[fitq quantize] sensitivity plan_map -> {cfg['out_map']} "
-            f"(bpw={s['predicted_bpw']:.2f}, head={result_rec['head_width']}, per_expert={result_rec['per_expert']}{mec_s})",
+            f"(bpw={s['final_bpw']:.2f}, head={result_rec['head_width']}, per_expert={result_rec['per_expert']}{mec_s})",
             flush=True,
         )
         return 0

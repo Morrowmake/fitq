@@ -161,6 +161,10 @@ def test_write_model_card_frontmatter_codes_and_no_path_leaks(tmp_path: Path):
     assert "Loader Compatibility" not in txt
     assert "random weights" not in txt
 
+    # Exact canonical title bpw (excludes lm_head plain8, vision, host table, norms): (3.0 + 4.0)/2 = 3.50 bpw
+    assert "# Acme-8B (FITQ 2.0 — 3.50 bpw)" in txt
+    assert json.loads((out_dir / "fitq_manifest.json").read_text(encoding="utf-8"))["meta"]["final_bpw"] == 3.5
+
     # Exact codes + exact bits/weight + text vs total GPU size + host table + TP compatibility listed
     assert "`fq3`" in txt and "`3.00 bpw`" in txt
     assert "`fq4`" in txt and "`4.00 bpw`" in txt

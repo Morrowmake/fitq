@@ -2,9 +2,8 @@
 # Copyright 2026 Morrowmake
 """Auto-generated Hugging Face model card (``README.md``) for converted FITQ 2.0 checkpoints.
 
-Writes a clean, path-free ``README.md`` with valid YAML frontmatter, an explicit loader
-warning (plain ``transformers.from_pretrained()`` does not load FITQ weights yet), and an
-exact quantization summary computed directly from ``fitq_manifest.json``.
+Writes a clean, path-free ``README.md`` with valid YAML frontmatter and an exact quantization
+summary computed directly from ``fitq_manifest.json`` using the canonical decoder ``final_bpw``.
 """
 from __future__ import annotations
 
@@ -203,8 +202,6 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
     code_counts: Counter[str] = Counter()
     code_params: Counter[str] = Counter()
     code_bpw: dict[str, float] = {}
-    text_coded_bits_sum = 0.0
-    text_coded_params = 0
     gpu_bytes = 0
     gpu_params = 0
     host_table_bytes = 0
@@ -236,7 +233,7 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
 
         is_table = role in ("table", "table_const")
         is_vis = mem.is_vision_name(name, role)
-        is_mtp = role in ("mtp", "mtp_experts", "mtp_fc")
+        is_mtp = mem.is_mtp_name(name, role)
         if is_vis:
             has_vision = True
             vision_bytes += part_bytes
@@ -267,16 +264,10 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
                 code_counts[c] += 1
                 code_params[c] += numel
                 code_bpw[c] = cb
-                if not is_table and not is_vis and not is_mtp:
-                    text_coded_bits_sum += cb * numel
-                    text_coded_params += numel
         elif kind == "plain8":
             code_counts["plain8"] += 1
             code_params["plain8"] += numel
             code_bpw["plain8"] = 8.0
-            if not is_table and not is_vis and not is_mtp:
-                text_coded_bits_sum += 8.0 * numel
-                text_coded_params += numel
         elif kind == "packedrow" and not is_table:
             c = str(e.get("code") or "")
             if c in fitq_codes.CODES_20:
@@ -284,9 +275,6 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
                 code_counts[c] += 1
                 code_params[c] += numel
                 code_bpw[c] = cb
-                if not is_vis and not is_mtp:
-                    text_coded_bits_sum += cb * numel
-                    text_coded_params += numel
 
         if kind in ("packed", "plain8") and isinstance(shape, list) and len(shape) >= 2:
             if _is_col_sharded_tensor(name):
@@ -322,11 +310,8 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
     text_gpu_bytes = max(0, gpu_bytes - vision_bytes - mtp_bytes)
     text_gpu_params = max(0, gpu_params - vision_params - mtp_params)
     text_gpu_bpw = round((text_gpu_bytes * 8.0) / float(text_gpu_params), 2) if text_gpu_params > 0 else eff_gpu_bpw
-    text_coded_bpw = (
-        round(text_coded_bits_sum / float(text_coded_params), 2)
-        if text_coded_params > 0
-        else text_gpu_bpw
-    )
+    resolved_bpw = mem.resolve_manifest_final_bpw(meta, tensors)
+    final_bpw = resolved_bpw if resolved_bpw is not None else text_gpu_bpw
 
     return {
         "snapshot": snap,
@@ -336,8 +321,9 @@ def summarize_manifest_for_model_card(out_dir: Path | str) -> dict[str, Any]:
         "gpu_weight_params": gpu_params,
         "text_gpu_weight_bytes": text_gpu_bytes,
         "text_gpu_weight_params": text_gpu_params,
+        "final_bpw": final_bpw,
         "text_gpu_bpw": text_gpu_bpw,
-        "text_coded_bpw": text_coded_bpw,
+        "text_coded_bpw": final_bpw,
         "effective_gpu_bpw": eff_gpu_bpw,
         "host_table_bytes": host_table_bytes,
         "host_table_formats": sorted(host_table_formats),
@@ -382,11 +368,13 @@ def render_model_card(
         "---",
     ])
 
-    eff_bpw = float(summary.get("effective_gpu_bpw") or 0.0)
-    text_bpw = float(summary.get("text_gpu_bpw") or eff_bpw)
-    coded_bpw = float(summary.get("text_coded_bpw") or text_bpw)
-    raw_target = summary.get("target_bpw")
-    title_bpw = float(raw_target) if raw_target is not None else coded_bpw
+    raw_final = summary.get("final_bpw")
+    if raw_final is not None:
+        title_bpw = float(raw_final)
+    else:
+        eff_bpw = float(summary.get("effective_gpu_bpw") or 0.0)
+        text_bpw = float(summary.get("text_gpu_bpw") or eff_bpw)
+        title_bpw = float(summary.get("text_coded_bpw") or text_bpw)
     title_name = base_model.split("/")[-1]
     tp_list = summary.get("native_tp") or [1]
     tp_str = ", ".join(f"TP={n}" for n in tp_list)

@@ -219,7 +219,11 @@ def format_convert_preflight_card(
     disk_s = f"{disk_b / 1e9:.0f} GB disk free" if disk_b is not None else "disk ?"
     mem_line = f"{ram_s} · {shm_s} · {disk_s}"
 
-    bpw_val = sizing.get("predicted_bpw") or sizing.get("target_bpw") or sizing.get("bits")
+    bpw_val = (
+        sizing.get("final_bpw")
+        if sizing.get("final_bpw") is not None
+        else (sizing.get("predicted_bpw") or sizing.get("target_bpw") or sizing.get("bits"))
+    )
     bpw_s = f"{float(bpw_val):.2f} bpw" if bpw_val is not None else "custom map"
     fast_conv = bool(plan.get("fast_conversion", False))
     tags: list[str] = [bpw_s]
@@ -384,6 +388,7 @@ def compute_bitrate_menu(
         rows.append({
             "bpw": float(bpw),
             "predicted_bpw": float(s["predicted_bpw"]),
+            "final_bpw": float(s["final_bpw"]) if s.get("final_bpw") is not None else round(float(s["predicted_bpw"]), 2),
             "gpu_weights_gb": round(gpu_gb, 2),
             "gpu_weights_gib": round(gpu_gb * 1e9 / float(1 << 30), 2),
             "host_table_gb": round(float(s.get("host_table_gb", 0.0)), 2),

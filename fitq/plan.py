@@ -240,6 +240,7 @@ def format_plan_table(plan: dict) -> str:
 
     gpu_gb = float(s.get("gpu_weights_gb", s["disk_gb"]))
     host_tbl_gb = float(s.get("host_table_gb", 0.0))
+    disp_bpw = float(s["final_bpw"]) if s.get("final_bpw") is not None else float(s["predicted_bpw"])
     lines = [
         f"FITQ 2.0 Quantization Plan ({arch_kind}, {s['n_layers']} layers, {s['total_params'] / 1e9:.2f}B params)",
         "=" * 74,
@@ -252,7 +253,7 @@ def format_plan_table(plan: dict) -> str:
             if host_tbl_gb > 0.0
             else []
         ),
-        f"  {'Average width (trunk):':30s} {s['predicted_bpw']:7.2f} bpw  (total {s['predicted_total_bpw']:.2f} bpw)",
+        f"  {'Average width:':30s} {disp_bpw:7.2f} bpw",
         f"  {'Width breakdown:':30s} {codes_str}",
         *(
             [

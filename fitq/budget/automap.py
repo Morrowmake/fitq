@@ -883,7 +883,7 @@ def _resolve_targeting_budget_20(
 
     if bpw is not None:
         target_bpw = float(bpw)
-        target_solve_bytes = mapped_params * (target_bpw / 8.0) + trunk_scale_total
+        target_solve_bytes = mapped_params * (target_bpw / 8.0) + trunk_scale_total + head_nom
         strict_cap = False
     elif target_gb is not None:
         target_gb_val = float(target_gb)
@@ -1662,7 +1662,8 @@ def generate(
     text_weights_bytes = fixed_text_bytes + cur_bytes
     gpu_weights_bytes = text_weights_bytes + vis_disk_bytes + mtp_bytes
     predicted_disk_bytes = fixed_disk_bytes + cur_bytes
-    predicted_trunk_bpw = (mapped_payload * 8.0) / float(mapped_params)
+    predicted_trunk_bpw, _ = mem.compute_decoder_bpw(code_params)
+    final_bpw_val = round(predicted_trunk_bpw, 2)
     predicted_total_bpw = (predicted_disk_bytes * 8.0) / float(kept_total_params)
 
     st_obj = info.get("settings")
@@ -1708,7 +1709,9 @@ def generate(
         "table_mode": table if info["has_table"] else None,
         "end_floor_relax": end_floor_relax, "floor_relax": floor_relax,
         "target_bpw": round(target_bpw, 4), "target_gb": target_gb_val,
-        "predicted_bpw": round(predicted_trunk_bpw, 4), "predicted_total_bpw": round(predicted_total_bpw, 4),
+        "predicted_bpw": round(predicted_trunk_bpw, 4),
+        "final_bpw": final_bpw_val,
+        "predicted_total_bpw": round(predicted_total_bpw, 4),
         "predicted_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "disk_gb": round(predicted_disk_bytes / float(mem.GB), 4),
         "gpu_weights_gb": round(gpu_weights_bytes / float(mem.GB), 4),

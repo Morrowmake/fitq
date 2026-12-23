@@ -14,6 +14,7 @@ from __future__ import annotations
 import importlib.util
 import math
 import os
+from collections.abc import Mapping
 from pathlib import Path
 import re
 from typing import Any
@@ -191,6 +192,162 @@ def is_vision_name(name: str, role: str | None = None) -> bool:
         or ".vision_tower." in lo
         or ".multi_modal_projector." in lo
     )
+
+
+def is_mtp_name(name: str, role: str | None = None) -> bool:
+    """True when a tensor belongs to an MTP / built-in drafter block."""
+    role_lo = str(role or "").strip().lower()
+    if role_lo in ("mtp", "mtp_experts", "mtp_fc", "drafter"):
+        return True
+    lo = str(name).lower()
+    return (
+        lo.startswith(("mtp.", "language_model.mtp.", "model.mtp.", "model.language_model.mtp."))
+        or ".mtp." in lo
+    )
+
+
+_EXCLUDED_BPW_ROLES: frozenset[str] = frozenset({
+    "head", "lm_head",
+    "embedding", "embed",
+    "vision",
+    "mtp", "mtp_experts", "mtp_fc", "drafter",
+    "table", "table_const",
+    "norms", "norm", "router", "exact_misc", "mixer_inject", "mixer_final", "signs", "quant_meta",
+})
+
+
+def _is_excluded_bpw_tensor(name: str, role: str | None = None) -> bool:
+    """True for tensors excluded from canonical text-decoder ``final_bpw``."""
+    s = str(name)
+    if s.startswith("__fitq_shard_pad"):
+        return True
+    role_lo = str(role or "").strip().lower()
+    if role_lo in _EXCLUDED_BPW_ROLES:
+        return True
+    if is_vision_name(s, role) or is_mtp_name(s, role):
+        return True
+    lo = s.lower()
+    if (
+        "lm_head" in lo
+        or lo in ("output.weight", "output", "head.weight", "head")
+        or lo.endswith((".unembed.weight", ".unembed"))
+    ):
+        return True
+    if (
+        "embed_tokens" in lo
+        or "word_embeddings" in lo
+        or "tok_embeddings" in lo
+        or lo in ("wte.weight", "wte")
+        or lo.endswith((".wte.weight", ".embed.weight"))
+    ):
+        return True
+    if ".ple_embedding." in lo or "ngram_embedding" in lo:
+        return True
+    if lo.endswith((".bias", ".s_row", ".scale", ".scales", ".signs")):
+        return True
+    return False
+
+
+def _code_bits_for_key(code_key: str) -> float | None:
+    """Return nominal codebook bits per weight for a FITQ 2.0 code key or ``plain8`` / ``8``."""
+    if code_key in ("plain8", "8"):
+        return 8.0
+    from fitq.format.codes import CODES_20
+
+    if code_key in CODES_20:
+        return float(CODES_20[code_key]["bits"])
+    return None
+
+
+def _decoder_linear_code_key(name: str, entry: Mapping[str, Any]) -> str | None:
+    """Return canonical code key if ``(name, entry)`` counts toward canonical text-decoder ``final_bpw``."""
+    if not isinstance(entry, Mapping):
+        return None
+    kind = str(entry.get("kind") or "")
+    if kind not in ("packed", "plain8", "packedrow"):
+        return None
+    role = entry.get("role")
+    if _is_excluded_bpw_tensor(name, str(role) if role is not None else None):
+        return None
+    if kind == "plain8":
+        return "plain8"
+    from fitq.format.codes import CODES_20
+
+    code = str(entry.get("code") or "")
+    return code if code in CODES_20 else None
+
+
+def is_decoder_linear_for_bpw(name: str, entry: Mapping[str, Any]) -> bool:
+    """True iff a manifest tensor record is a quantized text-decoder linear included in canonical ``final_bpw``."""
+    return _decoder_linear_code_key(name, entry) is not None
+
+
+def compute_decoder_bpw(code_params: Mapping[str, int]) -> tuple[float, int]:
+    """Compute canonical ``(raw_bpw, params_sum) = (sum(numel * code_bits) / sum(numel), sum(numel))``.
+
+    Returns ``(0.0, 0)`` when ``params_sum == 0``.
+    """
+    bits_sum = 0.0
+    params_sum = 0
+    for code_key, raw_numel in code_params.items():
+        numel = int(raw_numel)
+        if numel <= 0:
+            continue
+        cb = _code_bits_for_key(str(code_key))
+        if cb is None:
+            continue
+        bits_sum += cb * float(numel)
+        params_sum += numel
+    if params_sum <= 0:
+        return 0.0, 0
+    return bits_sum / float(params_sum), params_sum
+
+
+def compute_manifest_decoder_bpw(tensors: Mapping[str, Mapping[str, Any]]) -> tuple[float | None, int]:
+    """Compute canonical text-decoder ``(raw_bpw, params_sum)`` directly from a manifest ``tensors`` dict.
+
+    Includes ONLY quantized text-decoder linear weights (``packed``, ``plain8``, or non-table/non-embed
+    ``packedrow``) and explicitly excludes ``lm_head``, ``embed_tokens``, ``vision``, ``mtp``/drafter,
+    host ``table``/``table_const``, norms, routers, biases, scales, signs, pad tensors, and exact weights.
+    Returns ``(None, 0)`` when no quantized text-decoder linear weights are present.
+    """
+    code_params: dict[str, int] = {}
+    for name, entry in tensors.items():
+        code_key = _decoder_linear_code_key(name, entry)
+        if code_key is None:
+            continue
+        shape = entry.get("shape")
+        if not isinstance(shape, (list, tuple)) or not shape:
+            continue
+        try:
+            numel = int(math.prod(int(d) for d in shape))
+        except (TypeError, ValueError):
+            continue
+        if numel <= 0:
+            continue
+        code_params[code_key] = code_params.get(code_key, 0) + numel
+    raw_bpw, params_sum = compute_decoder_bpw(code_params)
+    if params_sum <= 0:
+        return None, 0
+    return raw_bpw, params_sum
+
+
+def resolve_manifest_final_bpw(
+    meta: Mapping[str, Any] | None,
+    tensors: Mapping[str, Mapping[str, Any]] | None,
+) -> float | None:
+    """Resolve canonical rounded ``final_bpw`` (2 decimals), preferring valid ``meta['final_bpw']``."""
+    if isinstance(meta, Mapping):
+        raw = meta.get("final_bpw")
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            val = float(raw)
+            if math.isfinite(val) and 0.0 < val <= 8.0:
+                return round(val, 2)
+    if isinstance(tensors, Mapping):
+        raw_bpw, params_sum = compute_manifest_decoder_bpw(tensors)
+        if raw_bpw is not None and params_sum > 0:
+            return round(raw_bpw, 2)
+    return None
 
 
 def card_tensor_bytes(
