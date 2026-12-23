@@ -165,6 +165,9 @@ def estimate_checkpoint_q_bytes(quant_path: Path) -> tuple[int, int, bool]:
             tn for ex_map in hx._experts.values() for ex in ex_map.values() for tn in ex.values()
         }
         for tn, ent in hx.tensors.items():
+            role = str(ent.get("role", ""))
+            if role in ("table", "table_const", "vision", "mtp"):
+                continue
             li = int(ent.get("layer", -1))
             if li >= 0:
                 layers.add(li)
@@ -173,7 +176,7 @@ def estimate_checkpoint_q_bytes(quant_path: Path) -> tuple[int, int, bool]:
             if kind == "packed":
                 if len(sh) == 2:
                     q_bytes += int(sh[0]) * int(sh[1])
-            elif kind == "plain8" and li >= 0 and str(ent.get("role", "")) != "table":
+            elif kind == "plain8" and li >= 0:
                 if len(sh) == 2:
                     elem_b = 1 if tn in expert_tnames else 2
                     q_bytes += int(sh[0]) * int(sh[1]) * elem_b

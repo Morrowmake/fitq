@@ -774,6 +774,37 @@ def test_plan_vram_config_auto_selection_matrix(tmp_path: Path, monkeypatch):
     assert p_ds["est_host_ram_gib"] < 10.0, f"Expected low host RAM in stream mode, got {p_ds['est_host_ram_gib']} GiB"
 
 
+def test_estimate_checkpoint_q_bytes_excludes_host_tables_vision_mtp(monkeypatch, tmp_path: Path):
+    """Exact/packed host tables, vision, and MTP drafter never reside on heal GPUs and must not inflate q_bytes."""
+    from fitq.heal.engine import estimate_checkpoint_q_bytes
+
+    class _FakeHx:
+        def __init__(self, *_a, **_kw):
+            self._experts = {0: {0: {"gate_up": "l0.ex.gu"}}}
+            self.tensors = {
+                "l0.ex.gu": {"layer": 0, "role": "experts", "kind": "packed", "shape": [1024, 1024]},
+                "l0.attn.q": {"layer": 0, "role": "attn", "kind": "packed", "shape": [512, 512]},
+                "l0.router": {"layer": 0, "role": "router", "kind": "exact", "dtype": "bf16", "shape": [256, 64]},
+                "l0.ple.exact": {"layer": 0, "role": "table", "kind": "exact", "dtype": "bf16", "shape": [100000, 1024]},
+                "l0.ple.packed": {"layer": 0, "role": "table", "kind": "packed", "shape": [100000, 1024]},
+                "l0.ple.const": {"layer": 0, "role": "table_const", "kind": "exact", "dtype": "bf16", "shape": [10000, 64]},
+                "vision.w": {"layer": -1, "role": "vision", "kind": "packed", "shape": [4096, 4096]},
+                "mtp.w": {"layer": -1, "role": "mtp", "kind": "packed", "shape": [4096, 4096]},
+            }
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_exc):
+            return False
+
+    monkeypatch.setattr("fitq.heal.engine.HxFile", _FakeHx)
+    q_b, n_l, is_moe = estimate_checkpoint_q_bytes(tmp_path / "dummy")
+    want = (1024 * 1024) + (512 * 512) + (256 * 64 * 2)
+    assert q_b == want, f"Expected {want} B (excluding table/vision/mtp), got {q_b} B"
+    assert n_l == 1 and is_moe is True
+
+
 # =============================================================================
 # 4. TeacherCache Sidecar (Zero torch.load Double-Load), Zero ple_emb & Offload Guard
 # =============================================================================
