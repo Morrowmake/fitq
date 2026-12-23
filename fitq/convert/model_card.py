@@ -411,8 +411,6 @@ def render_model_card(
         f"| **Base Model** | `{base_model}` |",
         f"| **Format** | FITQ 2.0 (`{summary.get('snapshot', '2.0')}`, {shard_s}) |",
     ]
-    if raw_target is not None:
-        lines.append(f"| **Target Bitrate** | `{title_bpw:.2f} bpw` |")
     if aux_b > 0 and text_b < gpu_b:
         aux_parts = []
         if vis_b > 0:
@@ -420,11 +418,10 @@ def render_model_card(
         if mtp_b > 0:
             aux_parts.append(f"{_fmt_size(mtp_b)} MTP drafter")
         aux_desc = " + ".join(aux_parts)
-        lines.append(f"| **Text-Only GPU Weight Size** | {_fmt_size(text_b)} (`{text_bpw:.2f} bpw` incl. scales) |")
-        lines.append(f"| **Total GPU Weight Size** | {_fmt_size(gpu_b)} (`{eff_bpw:.2f} bpw`, includes {aux_desc}) |")
+        lines.append(f"| **Text GPU Weights** | {_fmt_size(text_b)} |")
+        lines.append(f"| **Total GPU Weights** | {_fmt_size(gpu_b)} *(includes {aux_desc})* |")
     else:
-        lines.append(f"| **Effective GPU Bitrate** | `{eff_bpw:.2f} bpw` |")
-        lines.append(f"| **GPU Weight Size** | {_fmt_size(gpu_b)} |")
+        lines.append(f"| **GPU Weights** | {_fmt_size(gpu_b)} |")
     host_b = int(summary.get("host_table_bytes") or 0)
     if host_b > 0:
         ht_fmt = ", ".join(f"`{f}`" for f in (summary.get("host_table_formats") or [])) or "host table"

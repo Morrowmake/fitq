@@ -165,8 +165,8 @@ def test_write_model_card_frontmatter_codes_and_no_path_leaks(tmp_path: Path):
     assert "`fq3`" in txt and "`3.00 bpw`" in txt
     assert "`fq4`" in txt and "`4.00 bpw`" in txt
     assert "`plain8`" in txt and "`8.00 bpw`" in txt
-    assert "Text-Only GPU Weight Size" in txt
-    assert "Total GPU Weight Size" in txt
+    assert "Text GPU Weights" in txt
+    assert "Total GPU Weights" in txt
     assert "Host Tables" in txt and "`int8row`" in txt
     assert "TP=1" in txt
 
