@@ -883,7 +883,7 @@ def main(argv=None):
 
             atexit.register(lambda: _teardown_auto_shm(allow_budget_keep=True))
             register_shm_cleanup_path(auto_shm_dir, cleanup_cb=lambda: _teardown_auto_shm(allow_budget_keep=False))
-        if state["next"] > 0:
+        if state["next"] > 0 and not a.worker:
             verify_active_streams_for_resume(
                 streams, state, need_trunk=need_trunk, ends_too=ends_too,
                 need_mtp_stream=need_mtp_stream, need_head_stream=need_head_stream, last_app=last_app,

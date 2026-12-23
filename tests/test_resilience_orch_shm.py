@@ -459,3 +459,27 @@ def test_device_call_cache_skips_oversized_spilled_calls_upfront_and_expandable_
         assert env.get("PYTORCH_CUDA_ALLOC_CONF") == "expandable_segments:True"
     monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
     assert subprocess_orch.subprocess_env().get("PYTORCH_CUDA_ALLOC_CONF") == "max_split_size_mb:128"
+
+
+def test_driver_resume_stream_verify_runs_on_lead_only():
+    """Workers must not re-run verify_active_streams_for_resume while lead is already capturing/punching."""
+    import ast
+    from pathlib import Path
+
+    src = (Path(__file__).resolve().parents[1] / "fitq" / "convert" / "driver.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    found = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If):
+            has_call = any(
+                isinstance(stmt, ast.Expr)
+                and isinstance(stmt.value, ast.Call)
+                and isinstance(stmt.value.func, ast.Name)
+                and stmt.value.func.id == "verify_active_streams_for_resume"
+                for stmt in node.body
+            )
+            if has_call:
+                test_src = ast.unparse(node.test)
+                assert "not a.worker" in test_src, f"expected 'not a.worker' guard on resume stream verify, got: {test_src}"
+                found = True
+    assert found is True
