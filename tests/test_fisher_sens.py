@@ -602,7 +602,7 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
             str(mdir), str(out), "--bpw", "3.2", "--device", "cpu", "--dry-run", *extra,
         ]))
 
-    # Standard MoE: 1-bwd Fisher across default, --fast-conversion, and --quality max
+    # Standard MoE: 1-bwd Fisher across default (256x4 + H_out + 1x beams) and --fast-conversion (128x2 + skip H_out + 1x beams)
     p_fast = _plan(moe_dir, "--fast-conversion", "--calib", str(cdir))
     st_f = {s["name"]: s for s in p_fast["stages"]}
     assert p_fast["fast_conversion"] is True
@@ -611,10 +611,11 @@ def test_automap_auto_beta_zero_and_locked_3_preset_matrix(tmp_path: Path, monke
     assert st_f["sensitivity"]["module"] == "fitq.budget.fisher_sens"
     av_f = st_f["sensitivity"]["argv"]
     assert av_f[av_f.index("--max-rows") + 1] == "128"
-    assert av_f[av_f.index("--probes") + 1] == "4"
-    assert "plan_map" in st_f and "hout" in st_f
-    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "twosided"
-    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--effort") + 1] == "fast"
+    assert av_f[av_f.index("--probes") + 1] == "2"
+    assert "plan_map" in st_f and "hout" not in st_f
+    assert st_f["convert"]["argv"][st_f["convert"]["argv"].index("--rounding") + 1] == "onesided"
+    assert "--hout" not in st_f["convert"]["argv"]
+    assert "--effort" not in st_f["convert"]["argv"]
 
     p_bal = _plan(moe_dir, "--calib", str(cdir))
     st_b = {s["name"]: s for s in p_bal["stages"]}

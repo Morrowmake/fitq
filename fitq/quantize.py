@@ -879,15 +879,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # Rounding & effort: --fast-conversion keeps 1-Bwd Fisher + 2-sided H_out and enables 1/2 beams
-    rounding_mode = "twosided"
+    # Rounding & effort: under --fast-conversion, MoE skips H_out (onesided) + uses 128x2 Fisher while keeping
+    # full 1x routed-expert beams; Dense keeps 2-sided H_out + 128x2 Fisher and enables half-width fast beams.
+    rounding_mode = "onesided" if (fast_conversion and is_moe and a.hout is None) else "twosided"
     raw_effort = getattr(a, "effort", None)
     if raw_effort is not None:
         eff_effort: str | None = str(raw_effort).strip()
         if not eff_effort:
             raise QuantizeError("--effort must be a non-empty effort label (e.g. 1x, 2x, keep<N>)")
         effort_auto = False
-    elif fast_conversion:
+    elif fast_conversion and (not is_moe):
         eff_effort = "fast"
         effort_auto = True
     else:
@@ -899,12 +900,12 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     # Stage 0: Calibration text ingestion when --calib is raw .jsonl / .txt / dir / cat=path / hf:dataset
     if a.calib_rows is not None:
         eff_calib_rows = int(a.calib_rows)
-    elif not fast_conversion:
-        eff_calib_rows = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS if is_moe else DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS
     elif is_moe:
-        eff_calib_rows = DEFAULT_MOE_BASE_CALIB_ROWS
-    else:
+        eff_calib_rows = DEFAULT_FITQ2_MOE_BASE_CALIB_ROWS
+    elif fast_conversion:
         eff_calib_rows = DEFAULT_DENSE_CALIB_ROWS
+    else:
+        eff_calib_rows = DEFAULT_FITQ2_DENSE_BASE_CALIB_ROWS
 
     from fitq.text.schema import detect_sparse_attention_threshold, recommended_seq_len
 
@@ -1067,7 +1068,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             out_dir=hessian_text_dir, seed=seed_val,
         ))
 
-    # Stage 1: H_out statistics (skipped on --quality fast or when precomputed --hout is provided)
+    # Stage 1: H_out statistics (skipped on MoE --fast-conversion or when precomputed --hout is provided)
     hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
     hout_built_here = rounding_mode == "twosided" and a.hout is None
     n_est_rows = hout_rows if hout_rows is not None else eff_calib_rows
@@ -1340,18 +1341,20 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
     if auto_map_summary is not None:
         plan["auto_width_map"] = auto_map_summary
 
+    fisher_tag = " 128x2" if fast_conversion else ""
     alloc_desc = (
-        "fast finite+Fisher hybrid" if uses_looped_hybrid
+        f"fast finite+Fisher hybrid{fisher_tag}" if uses_looped_hybrid
         else (
             "structural fast allocation" if uses_dense_structural
-            else ("1-bwd Fisher" if uses_fisher_sens else "direct allocation")
+            else (f"1-bwd Fisher{fisher_tag}" if uses_fisher_sens else "direct allocation")
         )
     )
-    beam_desc = "fast 1/2 beams" if fast_conversion else "1x beams"
+    rounding_desc = "1-sided H_in (skip H_out)" if rounding_mode == "onesided" else "2-sided H_out"
+    beam_desc = "fast 1/2 beams" if applied_effort == "fast" else (f"{applied_effort} beams" if applied_effort else "1x beams")
     pers_tag = ", personalized" if opts.get("personalize") else ""
-    fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround (< 0.5% quality cost)"
+    fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround"
     print(
-        f"[fitq convert] FITQ 2.0 (2-sided H_out, {alloc_desc}, {beam_desc}{pers_tag}, starts={starts}{fc_hint})",
+        f"[fitq convert] FITQ 2.0 ({rounding_desc}, {alloc_desc}, {beam_desc}{pers_tag}, starts={starts}{fc_hint})",
         file=sys.stderr, flush=True,
     )
     if (la_warn := _linear_attention_dependency_warning(st, info.get("config"))):

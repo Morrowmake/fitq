@@ -259,7 +259,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     assert "--effort" not in st_bal["convert"]["argv"]
     assert "--shard-gb" not in st_bal["convert"]["argv"]  # small model <= 8 GiB -> single file
 
-    # Explicit --sensitivity-method fisher on dense + --fast-conversion keeps 1-bwd Fisher (128x4) + 2-sided H_out, enables --effort fast, starts=1!
+    # Explicit --sensitivity-method fisher on dense + --fast-conversion keeps 1-bwd Fisher (128x2) + 2-sided H_out, enables --effort fast, starts=1!
     p_fast = fq_quantize.build_plan(
         fq_quantize.parser().parse_args([str(mdir_small), str(out), "--bpw", "4.0", "--sensitivity-method", "fisher", "--fast-conversion", "--eval", "--calib", str(cdir), "--device", "cpu", "--dry-run"])
     )
@@ -269,7 +269,7 @@ def test_convert_help_tiers_presets_shard_auto_lowbit_and_effort(tmp_path: Path,
     st_fast = {s["name"]: s for s in p_fast["stages"]}
     assert st_fast["sensitivity"]["module"] == "fitq.budget.fisher_sens"
     assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--max-rows") + 1] == "128"
-    assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--probes") + 1] == "4"
+    assert st_fast["sensitivity"]["argv"][st_fast["sensitivity"]["argv"].index("--probes") + 1] == "2"
     assert "plan_map" in st_fast and "hout" in st_fast
     assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--rounding") + 1] == "twosided"
     assert st_fast["convert"]["argv"][st_fast["convert"]["argv"].index("--effort") + 1] == "fast"

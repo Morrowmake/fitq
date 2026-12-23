@@ -82,9 +82,10 @@ def estimate_convert_eta_seconds(
 ) -> dict[str, Any]:
     """Estimate conversion wall-clock time calibrated to hardware backend, FP64 tier, expert count, and GPU count.
 
-    Calibrated from 1/2-FP64 datacenter GPU baselines (e.g. 4-GPU 35B 256-expert MoE: ~38-42 min
-    with ``--fast-conversion`` [1-Bwd Fisher + 2-sided H_out + 1/2 beam], ~60-68 min default
-    [1-Bwd Fisher + 2-sided H_out + 1x beam]) and 1/64-FP64 consumer/workstation ratios
+    Calibrated from 1/2-FP64 datacenter GPU baselines (e.g. 4-GPU 35B 256-expert MoE: ~40-44 min
+    with ``--fast-conversion`` [128x2 1-Bwd Fisher + 0 H_out + full 1x beams], ~60-68 min default
+    [256x4 1-Bwd Fisher + 2-sided H_out + 1x beams]; Dense ``--fast-conversion`` keeps 2-sided H_out
+    and 128x2 Fisher while switching to half-width beams) and 1/64-FP64 consumer/workstation ratios
     (with auto CPU-BLAS Cholesky active).
     """
     params_b = max(0.05, float(kept_gpu_params) / 1e9)
@@ -123,12 +124,18 @@ def estimate_convert_eta_seconds(
 
     def _for_fast(is_fast: bool, st_override: int | None = None) -> float:
         eff_st = st_override if st_override is not None else 1
-        if is_fast:
-            p_mult = 0.38 if high_expert_moe else (0.28 if is_moe else 0.33)
-        else:
-            p_mult = 0.62 if high_expert_moe else (0.45 if is_moe else 0.55)
         st_mult = 1.0 if eff_st <= 1 else (1.20 if eff_st == 2 else 1.60)
-        return max(15.0, base_1gpu_s * hw_mult * gpu_scale * p_mult * st_mult)
+        # Stage breakdown (Fisher sensitivity + 2-sided H_out + trellis convert):
+        #   - MoE --fast-conversion   : 0.25x Fisher (128x2 vs 256x4) + 0 H_out + full 1x beams
+        #   - Dense --fast-conversion : 2-sided H_out kept + half-width fast beams (~0.55x convert)
+        if high_expert_moe:
+            sens_s, hout_s, conv_s = (0.025, 0.0, 0.37) if is_fast else (0.10, 0.15, 0.37)
+        elif is_moe:
+            sens_s, hout_s, conv_s = (0.02, 0.0, 0.25) if is_fast else (0.08, 0.12, 0.25)
+        else:
+            sens_s, hout_s, conv_s = (0.0, 0.15, 0.22) if is_fast else (0.0, 0.15, 0.40)
+        p_mult = sens_s + hout_s + conv_s * st_mult
+        return max(15.0, base_1gpu_s * hw_mult * gpu_scale * p_mult)
 
     cur_s = _for_fast(bool(fast_conversion), st_override=starts)
     return {
@@ -266,7 +273,9 @@ def format_convert_preflight_card(
         )
     tip_parts = []
     if not fast_conv:
-        tip_parts.append(f"--fast-conversion ({eta_info['eta_fast_conversion']}, < 0.5% quality cost)")
+        tip_parts.append(f"--fast-conversion ({eta_info['eta_fast_conversion']})")
+    elif plan.get("moe"):
+        tip_parts.append(f"default 2-sided H_out + full Fisher ({eta_info['eta_default']})")
     else:
         tip_parts.append(f"default full beams ({eta_info['eta_default']})")
 

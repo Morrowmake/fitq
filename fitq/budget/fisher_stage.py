@@ -113,10 +113,10 @@ def resolve_sensitivity_method(
 
 
 def fisher_rows_probes(quality: str = "standard", *, fast_conversion: bool = False) -> tuple[int, int]:
-    """Return ``(max_rows, n_probes)`` for FITQ 2.0-dev 1-Bwd Fisher (default ``256 x 4``, ``--fast-conversion`` ``128 x 4``)."""
+    """Return ``(max_rows, n_probes)`` for FITQ 2.0-dev 1-Bwd Fisher (default ``256 x 4``, ``--fast-conversion`` ``128 x 2``)."""
     q = str(quality).strip().lower()
     if fast_conversion and q in ("standard", "balanced"):
-        return (128, 4)
+        return FISHER_QUALITY_CONFIG["fast"]
     return FISHER_QUALITY_CONFIG.get(q, FISHER_QUALITY_CONFIG["standard"])
 
 

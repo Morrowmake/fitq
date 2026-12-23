@@ -411,9 +411,8 @@ def test_mode_preset_and_personal_data_removed_and_rejected() -> None:
 
 
 def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path) -> None:
-    """--fast-conversion (Option A) keeps 1-Bwd Fisher (128x4) + 2-sided H_out, enables --effort fast
-    (KNEE_SAFE_KEEP), keeps starts=1 everywhere, changes plan_signature, and refuses on --format 1.0."""
-    import pytest
+    """MoE --fast-conversion skips H_out (onesided), runs 128x2 1-Bwd Fisher, keeps full 1x beams,
+    keeps starts=1 everywhere, and changes plan_signature."""
     from fitq import quantize as fq_quantize
     from tests.test_fitq2_modes_and_hybrid import _make_prebuilt_calib, _make_stub_moe
 
@@ -435,11 +434,13 @@ def test_fast_conversion_keeps_fisher_hout_and_knee_safe_starts1(tmp_path: Path)
     assert st_fc["sensitivity"]["module"] == "fitq.budget.fisher_sens"
     sav = st_fc["sensitivity"]["argv"]
     assert sav[sav.index("--max-rows") + 1] == "128"
-    assert sav[sav.index("--probes") + 1] == "4"
-    assert "hout" in st_fc
+    assert sav[sav.index("--probes") + 1] == "2"
+    assert "hout" not in st_fc
     cav = st_fc["convert"]["argv"]
-    assert cav[cav.index("--rounding") + 1] == "twosided"
-    assert cav[cav.index("--effort") + 1] == "fast"
+    assert cav[cav.index("--rounding") + 1] == "onesided"
+    assert "--hout" not in cav
+    assert "--effort" not in cav
+    assert p_fc["effort"] is None
     assert cav[cav.index("--starts") + 1] == "1"
 
 
@@ -517,7 +518,7 @@ def test_personalize_standalone_and_all_combinations_with_calib_and_text(tmp_pat
                 ]))
                 assert pl["starts"] == 1
                 st = {s["name"]: s for s in pl["stages"]}
-                assert "hout" in st and "sensitivity" in st
+                assert ("hout" not in st if fc_argv else "hout" in st) and "sensitivity" in st
                 if txt_src != cdir:
                     assert "ingest" in st and str(txt_src) in st["ingest"]["config"]["specs"]
 

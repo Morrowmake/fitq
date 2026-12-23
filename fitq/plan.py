@@ -68,7 +68,7 @@ def add_targeting_arguments(
                        help="Tailor bit allocation and calibration to your coding sessions or logs "
                             "(run 'fitq collect' first)")
     g_opt.add_argument("--fast-conversion", action="store_true",
-                       help="Faster conversion (~40%% shorter) with minimal quality impact")
+                       help="Faster conversion (~35-40%% shorter): skips H_out + 128x2 Fisher on MoE (full 1x beams); keeps H_out + half-width beams on Dense")
     g_opt.add_argument("--table", default=None, metavar="exact|int8|fq2..fq6",
                        type=lambda s: s.strip().lower(), choices=automap.valid_table_modes(DEFAULT_FORMAT),
                        help="Host-side lookup table storage (required in 'fitq convert' when model has a table, "
