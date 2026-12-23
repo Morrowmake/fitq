@@ -841,3 +841,137 @@ def test_shared_expert_store_max_blobs_eviction_and_cleanup(tmp_path: Path):
     assert not (tmp_path / "shared_experts" / "placement.json").exists()
     assert list(store.root.glob("*.bin")) == []
 
+
+def test_plan_layer_offload_reclaims_gc_before_triggering(monkeypatch):
+    """_plan_layer_offload reclaims GC/CUDA cache once before committing to auto CPU expert offload."""
+    import gc
+    from types import SimpleNamespace
+    from fitq.convert.families.base import FamilyAdapter
+
+    gib = 1 << 30
+
+    class _StubAdapter(FamilyAdapter):
+        def new_layer(self, l: int):
+            raise NotImplementedError
+
+    arch = object.__new__(_StubAdapter)
+    arch.dev = "cpu"
+    arch.dtype = torch.bfloat16
+    arch.moe = True
+    arch.offload_experts = "auto"
+    arch.offload_tap_chunk = 16
+    arch.offload_vram_headroom_bytes = 10 * gib
+    arch.st = SimpleNamespace(arch={"experts": {"module": "mlp.experts"}})
+
+    raw = {
+        "mlp.experts.gate_up_proj": SimpleNamespace(shape=(384, 3072, 5120)),
+        "mlp.experts.down_proj": SimpleNamespace(shape=(384, 5120, 1536)),
+        "attn.wq_b.weight": SimpleNamespace(shape=(32768, 5120)),
+    }
+    gc_calls = [0]
+    orig_gc = gc.collect
+
+    def _spy_gc(*args, **kwargs):
+        gc_calls[0] += 1
+        return orig_gc(*args, **kwargs)
+
+    monkeypatch.setattr(gc, "collect", _spy_gc)
+
+    # Case 1: first reading misses usable VRAM (40 GiB free -> 30 GiB usable < ~38 GiB needed), after reclaim 63 GiB fits -> NO offload.
+    readings = iter([int(40.0 * gib), int(63.0 * gib)])
+    arch._free_vram_bytes = lambda: next(readings)
+    logs: list[str] = []
+    arch.offload_log = logs.append
+    names, chunk = arch._plan_layer_offload(raw, "layer 3")
+    assert names == set() and chunk is None
+    assert gc_calls[0] == 1
+    assert logs == []
+
+    # Case 2: VRAM stays genuinely tight (30 GiB free even after reclaim) -> still offloads cleanly.
+    gc_calls[0] = 0
+    readings2 = iter([30 * gib, 30 * gib])
+    arch._free_vram_bytes = lambda: next(readings2)
+    names2, chunk2 = arch._plan_layer_offload(raw, "layer 3")
+    assert len(names2) == 2 and chunk2 is not None and chunk2 > 0
+    assert gc_calls[0] == 1
+    assert any("[offload-experts]" in line for line in logs)
+
+
+def test_dense_only_worker_reclaims_workspaces_and_vram_before_experts(tmp_path: Path, monkeypatch):
+    """After a use_dense_only wide-H_out task, WorkerCoordinator clears workspaces and reclaims VRAM before get_layer."""
+    import contextlib
+    from dataclasses import dataclass, field
+    from types import SimpleNamespace
+    import fitq.convert.driver_workers as dw
+    import fitq.convert.enc.pmvit as pmvit_mod
+
+    @dataclass
+    class _Ctx:
+        up_on: bool = False
+        signs_done: set = field(default_factory=set)
+
+    events: list[str] = []
+    capd = tmp_path / "capture"
+    capd.mkdir()
+    (capd / "L003.dense.pt").write_bytes(b"stub")
+    (capd / "L003.calls.pt").write_bytes(b"stub")
+    layers_dir = tmp_path / "layers" / "L003.parts"
+    layers_dir.mkdir(parents=True)
+
+    monkeypatch.setattr(dw, "load_dense_task", lambda p: {"x": 1})
+    monkeypatch.setattr(pmvit_mod, "clear_workspaces", lambda: events.append("clear_workspaces"))
+    monkeypatch.setattr(dw, "plan_expert_tap_chunks", lambda *a, **kw: [])
+
+    class _FakeStore:
+        def __init__(self, d: Path):
+            self.dir = d
+            self.saved = []
+
+        def claim(self, k: str) -> bool:
+            return k == "dense"
+
+        def before(self) -> None:
+            pass
+
+        def save(self, k: str, val) -> None:
+            self.saved.append(k)
+            events.append(f"save:{k}")
+
+    arch = SimpleNamespace(
+        moe=True,
+        tc=SimpleNamespace(),
+        layer_prefix=lambda l: f"layers.{l}.",
+        build_dense_rounding_layer=lambda l: (events.append(f"build_dense:{l}"), object())[1],
+    )
+    st = SimpleNamespace(
+        value=lambda tc, k: 4,
+        experts_module="mlp.experts",
+    )
+    clock = SimpleNamespace(phase=lambda name: contextlib.nullcontext())
+    coord = object.__new__(dw.WorkerCoordinator)
+    coord.arch = arch
+    coord.st = st
+    coord.dev = "cuda:0"
+    coord.work = tmp_path
+    coord.capd = capd
+    coord.ctx = _Ctx()
+    coord._cache_lru = {}
+    coord.a = SimpleNamespace(tap_chunk=16, expert_chunk=16)
+    coord.clock = clock
+    coord.log = lambda msg: None
+    coord._part_saver = None
+    coord.hsrc = SimpleNamespace(layer=lambda l, **kw: {"dense": {"attn.wq_b": torch.zeros(1)}, "experts": None})
+    coord.shared_store_cls = lambda name, lead=False, part_saver=None: _FakeStore(layers_dir)
+    coord.poll_part_errors = lambda: None
+    coord.lead_gate_fn = None
+    coord._should_use_dense_only_for_wide_hout = lambda l, hd: True
+    coord.clear_layer = lambda: events.append("clear_layer")
+    coord._reclaim_evicted_layer_mem = lambda *, clear_hsrc=False: events.append(f"reclaim:{int(clear_hsrc)}")
+    coord.dense_part_fn = lambda blk, l, hres, hd, ctx: (events.append("dense_part"), {"ok": True})[1]
+
+    did = coord.work_layer("L003", who="worker")
+    assert did is True
+    assert events[:5] == ["clear_layer", "build_dense:3", "dense_part", "clear_workspaces", "reclaim:1"]
+    assert "save:dense" in events
+
+

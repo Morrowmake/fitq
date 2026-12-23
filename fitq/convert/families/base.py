@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import contextlib
+import gc
 import importlib
 import json
 import os
@@ -355,6 +356,17 @@ class FamilyAdapter(ABC):
             headroom = int(getattr(self, "offload_vram_headroom_bytes", DEFAULT_OFFLOAD_HEADROOM_BYTES))
             usable = max(0, avail_vram - headroom)
             trigger = need_bytes > usable
+            if trigger:
+                # Reclaim any cyclic Python references or cached CUDA allocator blocks from a prior dense
+                # rounding task before committing to a multi-GB CPU expert offload.
+                gc.collect()
+                if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+                rechecked = self._free_vram_bytes()
+                if rechecked is not None:
+                    avail_vram = rechecked
+                    usable = max(0, avail_vram - headroom)
+                    trigger = need_bytes > usable
         if not trigger:
             if not hasattr(self, "_ever_offloaded_experts"):
                 self._ever_offloaded_experts = False

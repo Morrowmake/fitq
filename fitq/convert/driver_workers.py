@@ -1545,11 +1545,16 @@ class WorkerCoordinator:
                     with self.clock.phase("rounding"):
                         store.before()
                         dp = self.dense_part_fn(blk, l, hres, hl["dense"], dataclasses.replace(self.ctx, signs_done=set()))
+                    hl = None
                     if use_dense_only:
                         blk = None
+                        from fitq.convert.enc.pmvit import clear_workspaces
+                        clear_workspaces()
+                        self._reclaim_evicted_layer_mem(clear_hsrc=True)
                     task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
                     atomic_write_json(store.dir / "dense.task.json", task)
                     store.save("dense", dp)
+                    del dp
                     self.log(f"{who}: {name} dense task {task['sec']:.0f}s")
                     del hres
                     did = True
