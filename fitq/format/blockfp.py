@@ -412,13 +412,17 @@ class BlockSource:
     scales: tuple | None = None   # NVFP4: tensor_scale per expert (E entries; one for a 2-D weight)
     scale_name: str | None = None  # companion scale tensor name (default: name + "_scale")
     block_size: tuple[int, int] | None = None  # FP8 2D block size (br, bc) from config.json weight_block_size
+    scale_rows: tuple[int, ...] | None = None  # regular grid -> independently blocked TP scale rows
 
     @property
     def experts(self) -> int | None:
         return self.shape[0] if len(self.shape) == 3 else None
 
     def _mm(self, which: str) -> np.ndarray:
-        return _memmap(self.raw[which])
+        data = _memmap(self.raw[which])
+        if which == self.scale_name and self.scale_rows is not None:
+            return data[list(self.scale_rows)]
+        return data
 
     def raw_bytes(self, e: int | None = None, rows=None) -> tuple[np.ndarray, np.ndarray, float | None]:
         """(element bytes [n, K/2 or K], scale bytes [n, K/16 or K/32], tensor_scale or None) of expert e (None for a
@@ -426,7 +430,7 @@ class BlockSource:
         if (e is None) != (self.experts is None):
             raise BlockFPError(f"{self.name}: expert index {e!r} for shape {self.shape}")
         sk = self.scale_name or (self.name + "_scale")
-        d, s = self._mm(self.name), self._mm(sk)
+        d, s = self._mm(self.name), self._mm(sk) if self.scale_rows is None else _memmap(self.raw[sk])
         if e is not None:
             d = d[e]
             if s.ndim == len(self.shape):
@@ -697,6 +701,7 @@ def _parse_fp8_f32(
     headers: dict,
     scale_key: str,
     block_size: tuple[int, int] | None = None,
+    *, tp_size=1,
 ) -> tuple[BlockSource, set]:
     """Validate and construct a read-only BlockSource for standard HF FP8 weight + F32/F16/BF16 scale/scale_inv."""
     w, s = headers[n], headers[scale_key]
@@ -708,6 +713,7 @@ def _parse_fp8_f32(
     N, K = shape[-2], shape[-1]
     # Strip leading expert axis when 3D weight has per-expert scales ([E], [E, N], [E, sr, sc])
     s_mat = s_shape[1:] if (len(shape) == 3 and len(s_shape) >= 1 and s_shape[0] == shape[0] and (len(s_shape) > 1 or shape[0] > 1)) else s_shape
+    scale_rows = None
     eff_bs: tuple[int, int] | None = None
     if len(s_mat) == 2 and s_mat != (1, 1) and s_mat != (N, 1):
         sr, sc = s_mat
@@ -715,12 +721,21 @@ def _parse_fp8_f32(
             raise BlockFPError(f"{n}: FP8 scale {scale_key} shape {list(s_shape)} incompatible with weight {list(shape)}")
         if block_size is not None:
             br, bc = block_size
-            if sr != (N + br - 1) // br or sc != (K + bc - 1) // bc:
+            # Fused QKV can concatenate independently block-scaled TP shards.
+            # Subdivide the scale grid at shard boundaries, leaving FP8 data intact.
+            eff_bs = block_size
+            if (len(shape) == 2 and n.endswith(".qkv_proj.weight") and isinstance(tp_size, int)
+                    and tp_size > 1 and N % tp_size == 0 and sr != (N + br - 1) // br
+                    and sr == tp_size * ((N // tp_size + br - 1) // br) and sc == (K + bc - 1) // bc):
+                shard = N // tp_size
+                step = int(np.gcd(shard, br))
+                scale_rows = tuple((r // shard) * (sr // tp_size) + (r % shard) // br for r in range(0, N, step))
+                eff_bs = (step, bc)
+            elif sr != (N + br - 1) // br or sc != (K + bc - 1) // bc:
                 raise BlockFPError(
                     f"{n}: FP8 scale {scale_key} shape {list(s_shape)} does not match weight {list(shape)} "
                     f"with config weight_block_size={list(block_size)}"
                 )
-            eff_bs = block_size
         else:
             if N % sr != 0 or K % sc != 0:
                 raise BlockFPError(
@@ -730,7 +745,7 @@ def _parse_fp8_f32(
             eff_bs = (N // sr, K // sc)
     comp = {scale_key}
     raw = {n: w, scale_key: s}
-    return BlockSource(n, "fp8_f32", elem, shape, raw, None, scale_name=scale_key, block_size=eff_bs), comp
+    return BlockSource(n, "fp8_f32", elem, shape, raw, None, scale_name=scale_key, block_size=eff_bs, scale_rows=scale_rows), comp
 
 
 def _parse_fp8_e8m0_2d(
@@ -792,7 +807,7 @@ def sources(headers: dict, groups: dict) -> tuple[dict, set]:
     return out, comp
 
 
-def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
+def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]:
     """Model-agnostic block-scaled source discovery:
       1. If hf_quant_config.json has parameter_groups (e.g. Thinking Machines' Inkling-2-Mini), use sources().
       2. Otherwise auto-discover NVFP4 (U8 + F8_E4M3 _scale + F32 _scale_2 or _amax/_outer_scale_denominator),
@@ -845,7 +860,7 @@ def discover_sources(headers: dict, model_dir) -> tuple[dict, set]:
                     out[n] = bs
                     comp |= c
                 elif sdt in _FP8_FLOAT_SCALE_DTYPES:
-                    bs, c = _parse_fp8_f32(n, headers, sk, block_size=cfg_bs)
+                    bs, c = _parse_fp8_f32(n, headers, sk, block_size=cfg_bs, tp_size=tp_size)
                     out[n] = bs
                     comp |= c
                 else:

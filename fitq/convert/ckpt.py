@@ -101,6 +101,7 @@ class Checkpoint:
     """Lazy tensor access over safetensors shards with a bounded LRU shard-handle and header cache."""
 
     def __init__(self, path, *, max_open_shards: int | None = None, max_cached_headers: int | None = None):
+        self.metadata = {}
         raw_path = Path(path)
         if raw_path.is_file() and raw_path.suffix == ".safetensors":
             self.path = raw_path.parent
@@ -109,7 +110,9 @@ class Checkpoint:
             self.path = raw_path
             idx = self.path / "model.safetensors.index.json"
             if idx.exists():
-                self.map = json.loads(idx.read_text())["weight_map"]
+                index = json.loads(idx.read_text())
+                self.map = index["weight_map"]
+                self.metadata = index.get("metadata") or {}
             else:
                 self.map = {}
                 for f in sorted(self.path.glob("*.safetensors")):
@@ -153,7 +156,7 @@ class Checkpoint:
                 for k, v in read_header(self.path / fn).items():
                     if self.map.get(k) == fn:
                         hdrs[k] = dict(v, file=str(self.path / fn))
-            self.blocks, comp = discover_sources(hdrs, self.path)
+            self.blocks, comp = discover_sources(hdrs, self.path, tp_size=self.metadata.get("tp_size", 1))
             self.companions = {k: self.map.pop(k) for k in sorted(comp)}
 
     def _header(self, fn: str) -> dict:
