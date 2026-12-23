@@ -599,6 +599,27 @@ def _memmap(h: dict) -> np.ndarray:
                      ).reshape(h["shape"])
 
 
+def normalize_packed_nvfp4(headers: dict, cfg: dict) -> None:
+    """Expose compressed-tensors NVFP4 payloads as logical weights using only header metadata."""
+    quant = cfg.get("quantization_config") or (cfg.get("text_config") or {}).get("quantization_config")
+    if not isinstance(quant, dict) or "nvfp4-pack-quantized" not in (quant.get("format"), quant.get("moe_quant_format")):
+        return
+    for key in [k for k in headers if k.endswith(".weight_packed")]:
+        name = key.removesuffix("_packed")
+        if name in headers:
+            raise BlockFPError(f"{key}: conflicting tensor {name}")
+        w = headers[key]
+        scale = headers.get(name + "_scale", {})
+        den = headers.get(name + "_global_scale", {})
+        shape = w["shape"]
+        if (w["dtype"] != "U8" or len(shape) != 2 or shape[-1] % 8 or scale.get("dtype") != "F8_E4M3"
+                or scale.get("shape") != [shape[0], shape[1] // 8]):
+            raise BlockFPError(f"{key}: expected U8 matrix with one E4M3 scale per 16 values")
+        if den.get("dtype") != "F32" or den.get("shape") not in ([], [1]):
+            raise BlockFPError(f"{key}: expected F32 scalar weight_global_scale")
+        headers[name] = dict(headers.pop(key), packed_nvfp4=key)
+
+
 def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str | None = None) -> tuple[BlockSource, set]:
     """Validate and construct one BlockSource (nvfp4 or mxfp8) + its companion names from safetensors headers."""
     if n not in headers:
@@ -613,7 +634,15 @@ def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str 
         if scale_fmt is not None and scale_fmt not in ("amax_denominator", "scale_2"):
             raise BlockFPError(f"{n}: NVFP4 weight_scale_format {scale_fmt!r}, only 'amax_denominator' or 'scale_2' is read")
         use_s2 = (scale_fmt == "scale_2") or (scale_fmt is None and has_s2 and not any(has_ad))
-        if use_s2:
+        global_key = n + "_global_scale"
+        if w.get("packed_nvfp4"):
+            if has_s2 or any(has_ad):
+                raise BlockFPError(f"{n}: conflicting NVFP4 global scales")
+            comp.add(global_key)
+            input_key = n.removesuffix(".weight") + ".input_global_scale"
+            if input_key in headers:
+                comp.add(input_key)
+        elif use_s2:
             if not has_s2:
                 raise BlockFPError(f"{n}: NVFP4 (scale_2) needs {n}_scale_2")
             comp.add(n + "_scale_2")
@@ -646,7 +675,15 @@ def _parse_one(n: str, kind: str, headers: dict, scale_key: str, scale_fmt: str 
     scales = None
     if kind == "nvfp4":
         E = shape[0] if len(shape) == 3 else 1
-        if use_s2:
+        if global_key in comp:
+            for key in comp - {scale_key}:
+                h = headers[key]
+                if h["dtype"] != "F32" or h["shape"] not in ([], [1]):
+                    raise BlockFPError(f"{key}: expected an F32 scalar")
+            # compressed-tensors stores the quantization multiplier, not its reciprocal.
+            den = _memmap(headers[global_key]).item()
+            scales = (tensor_scale(1, den, global_key),) * E
+        elif use_s2:
             s2 = headers[n + "_scale_2"]
             if s2["dtype"] != "F32" or s2["shape"] not in ([E], [1], []):
                 raise BlockFPError(f"{n}: {n}_scale_2 expects F32 [{E}] or [1]/[], got {s2['dtype']} {s2['shape']}")
@@ -845,6 +882,11 @@ def discover_sources(headers: dict, model_dir, *, tp_size=1) -> tuple[dict, set]
     groups = quant_groups(model_dir)
     if groups:
         return sources(headers, groups)
+    if any(k.endswith(".weight_packed") for k in headers):
+        config = Path(model_dir) / "config.json"
+        if config.is_file():
+            headers = headers.copy()
+            normalize_packed_nvfp4(headers, json.loads(config.read_text(encoding="utf-8")))
     cfg_bs = _config_weight_block_size(model_dir)
     out, comp = {}, set()
     for n in sorted(headers):

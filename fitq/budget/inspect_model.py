@@ -513,6 +513,9 @@ def inspect_model(model_dir: Path, model_settings: str | None = None, *, fmt: st
     from fitq.convert.roles import PACKED_ROLES, UnknownRole
     from fitq.convert.widthmap import fused_kind
 
+    from fitq.format.blockfp import normalize_packed_nvfp4
+    normalize_packed_nvfp4(tensors, cfg)
+
     total_params = 0
     fixed_text_non_head_bytes = 0.0
     replicated_text_vram_bytes = 0.0

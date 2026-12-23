@@ -159,6 +159,10 @@ class Checkpoint:
             normalize_packed_mxfp4(hdrs, self.path, self.map)
             self.blocks, comp = discover_sources(hdrs, self.path, tp_size=self.metadata.get("tp_size", 1))
             self.companions = {k: self.map.pop(k) for k in sorted(comp)}
+            for name, block in self.blocks.items():
+                packed = block.raw[name].get("packed_nvfp4")
+                if packed is not None:
+                    self.map[name] = self.map.pop(packed)
 
     def _header(self, fn: str) -> dict:
         with self._lock:
