@@ -378,6 +378,18 @@ class HoutSource:
                 raise InputError(f"{self.root}: no manifest.json (not an fitq.convert.hout directory)")
             self.manifest = json.loads(mp.read_text())
             if expect is not None:
+                estimator = self.manifest.get("estimator")
+                is_fh = estimator == "fisher_hutchinson"
+                fh_subset = False
+                if is_fh:
+                    ht = self.manifest.get("text")
+                    wt = expect.get("text")
+                    if (isinstance(ht, dict) and isinstance(wt, dict)
+                            and isinstance(ht.get("rows"), int) and isinstance(wt.get("rows"), int)
+                            and 1 <= ht["rows"] < wt["rows"]
+                            and ht.get("ids_sha256") and ht.get("ids_sha256") == wt.get("ids_sha256")
+                            and ht.get("text_id") == wt.get("text_id")):
+                        fh_subset = True
                 for k, v in expect.items():
                     if k == "labels_k":
                         continue
@@ -390,11 +402,24 @@ class HoutSource:
                         wa.pop("experts", None)
                         if hexp in (None, "off", "loop", "grouped_seq") and ha == wa:
                             continue
+                    if is_fh and k == "text" and fh_subset:
+                        # Fused fisher_hutchinson H_out is computed on a strict prefix subset of the
+                        # exact same calibration corpus (identical text_id + full corpus ids_sha256).
+                        continue
+                    if is_fh and fh_subset and k in ("kl_mask_sha256", "valid_mask_sha256"):
+                        # Prefix-subset mask hashes cover have_rows < want_rows; require matching presence.
+                        if (want_v is None and have_v is None) or (
+                            isinstance(want_v, str) and bool(want_v)
+                            and isinstance(have_v, str) and bool(have_v)
+                        ):
+                            continue
+                    if is_fh and k == "domain_weight_sha256" and have_v is None:
+                        # Fused fisher_hutchinson uses session-weighted Fisher without domain_weight_sha256.
+                        continue
                     if have_v != want_v:
                         raise InputError(f"{self.root}: output statistics were made for {k}={self.manifest.get(k)!r}, "
                                          f"this conversion needs {v!r}")
-                estimator = self.manifest.get("estimator")
-                if estimator == "fisher_hutchinson":
+                if is_fh:
                     probes = self.manifest.get("probes")
                     if not isinstance(probes, int) or isinstance(probes, bool) or probes < 1:
                         raise InputError(
