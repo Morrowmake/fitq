@@ -1305,6 +1305,38 @@ class WorkerCoordinator:
         )
         self._part_saver = AsyncPartSaver(thread_prefix="fitq-w-partsave")
 
+    def _should_use_dense_only_for_wide_hout(self, layer_idx: int, hd: dict | None) -> bool:
+        """True when skipping GPU routed experts during dense rounding lets a wide 2D H_out stay on GPU instead of CPU."""
+        if not isinstance(hd, dict) or not hd:
+            return False
+        dev_t = torch.device(self.dev)
+        if dev_t.type != "cuda" or not torch.cuda.is_available():
+            return False
+        max_w = 0
+        for v in hd.values():
+            if isinstance(v, torch.Tensor) and v.ndim == 2 and int(v.shape[0]) == int(v.shape[1]):
+                max_w = max(max_w, int(v.shape[0]))
+        if max_w < 8192:
+            return False
+        try:
+            _, total_b = _cap_mem_get_info(dev_t)
+        except Exception:
+            return False
+        if int(total_b) <= (20 << 30):
+            return False
+        est_exp = int(self._est_layer_bytes(layer_idx))
+        if est_exp <= 0:
+            return False
+        # Match runner.wide_fp64_to_host(dev, max_w, fp64_matrices=3) + Hoq already allocated on GPU (w*w*8)
+        need_with_hoq = 4 * max_w * max_w * 8 + max_w * max_w * 4
+        headroom_b = min(4 << 30, max(2 << 30, int(int(total_b) * 0.15)))
+        req_b = need_with_hoq + headroom_b
+        # Reserve ~4 GiB for dense weights + CUDA context; skip experts ONLY when skipping flips CPU -> GPU.
+        dense_overhead = 4 << 30
+        fits_without_experts = (int(total_b) - dense_overhead) >= req_b
+        fits_with_experts = (int(total_b) - dense_overhead - est_exp) >= req_b
+        return bool(fits_without_experts and not fits_with_experts)
+
     def _est_layer_bytes(self, layer_idx: int) -> int:
         est = self._layer_est_cache.get(layer_idx)
         if est is None:
@@ -1485,20 +1517,28 @@ class WorkerCoordinator:
                 hres = load_dense_task(self.capd / f"{name}.dense.pt")
                 if hres is not None:
                     t = time.time()
-                    build_dense = getattr(self.arch, "build_dense_rounding_layer", None)
-                    has_moe_calls = bool(self.arch.moe and (self.capd / f"{name}.calls.pt").exists())
-                    use_dense_only = bool(build_dense is not None and not self.ctx.up_on and not has_moe_calls)
-                    if use_dense_only:
-                        self.clear_layer()
-                        blk = build_dense(l)
-                    else:
-                        blk = self.get_layer(l)
                     try:
                         hl = self.hsrc.layer(l) if self.hsrc is not None else {"dense": None, "experts": None}
                     except InputError:
                         if (self.work / "layers" / f"{name}.pt").exists():
                             return did
                         raise
+                    build_dense = getattr(self.arch, "build_dense_rounding_layer", None)
+                    has_moe_calls = bool(self.arch.moe and (self.capd / f"{name}.calls.pt").exists())
+                    wide_dense_gpu = bool(
+                        build_dense is not None
+                        and not self.ctx.up_on
+                        and has_moe_calls
+                        and self._should_use_dense_only_for_wide_hout(l, hl.get("dense"))
+                    )
+                    use_dense_only = bool(
+                        build_dense is not None and not self.ctx.up_on and (not has_moe_calls or wide_dense_gpu)
+                    )
+                    if use_dense_only:
+                        self.clear_layer()
+                        blk = build_dense(l)
+                    else:
+                        blk = self.get_layer(l)
                     with self.clock.phase("rounding"):
                         store.before()
                         dp = self.dense_part_fn(blk, l, hres, hl["dense"], dataclasses.replace(self.ctx, signs_done=set()))

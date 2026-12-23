@@ -358,3 +358,54 @@ def test_worker_layer_cache_uses_decoded_expert_bytes_and_prepares_before_build(
     arch._ever_offloaded_experts = True
     assert pre.submit(1) is True
     pre.close()
+
+
+def test_wide_hout_dense_only_flips_cpu_cholesky_to_gpu_across_vram_tiers(tmp_path: Path, monkeypatch):
+    """MoE dense rounding skips routed experts ONLY when doing so flips wide 2D H_out from CPU to GPU."""
+    import types
+
+    from fitq.convert import driver_workers as dw
+
+    gib = 1 << 30
+
+    class _FakeSt:
+        class caps:
+            experts_gated = True
+
+        def value(self, _tc, k):
+            return {"num_experts": 384, "expert_width": 1536, "hidden_size": 7168}.get(k)
+
+    class _FakeArch:
+        moe = True
+        dtype = torch.bfloat16
+        st = _FakeSt()
+        tc = {}
+
+    arch = _FakeArch()
+    monkeypatch.setattr(dw, "estimate_layer_raw_bytes", lambda _a, _l: int(6.5 * gib))
+    monkeypatch.setattr(dw.torch.cuda, "is_available", lambda: True)
+    ns = types.SimpleNamespace(worker=True, expert_workers=True, capture_shards=4, mode="streamed", lead_claim_idle_min=5.0)
+    wc = dw.WorkerCoordinator(
+        a=ns, arch=arch, st=arch.st, ctx=None, hsrc=None, dev="cuda:0",
+        work=tmp_path, tdir=tmp_path, capd=tmp_path, sig="s28",
+        todo=list(range(40)), last_app=39, ends_too=True, mtp_choice=None,
+        head_choice=None, clock=None, t0=0.0, log=lambda _m: None,
+        worker_active=lambda: None, shared_store_cls=None, dense_part_fn=None,
+        cap_coord=None, lead_gate_fn=lambda: True,
+    )
+    wide_hd = {"attn.wq_b": torch.empty((32768, 32768), device="meta")}
+    narrow_hd = {"attn.wo": torch.empty((7168, 7168), device="meta")}
+
+    # 64 GiB GPU: 32768x32768 needs ~40 GiB total -> fits WITHOUT 23.6 GiB experts, spills WITH them -> True!
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d: (60 * gib, 64 * gib))
+    assert wc._should_use_dense_only_for_wide_hout(0, wide_hd) is True
+    assert wc._should_use_dense_only_for_wide_hout(0, narrow_hd) is False
+
+    # 24 GiB GPU: 32768x32768 spills to host RAM either way -> False (no wasted reload).
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d: (22 * gib, 24 * gib))
+    assert wc._should_use_dense_only_for_wide_hout(0, wide_hd) is False
+
+    # 96 GiB GPU: 32768x32768 fits WITH experts loaded (96 - 4 - 23.6 = 68.4 >= 40) -> False (keeps cache).
+    monkeypatch.setattr(dw, "_cap_mem_get_info", lambda _d: (90 * gib, 96 * gib))
+    assert wc._should_use_dense_only_for_wide_hout(0, wide_hd) is False
+    wc.close()

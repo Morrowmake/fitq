@@ -1033,6 +1033,10 @@ class DeepSeekV41Arch(FamilyAdapter):
         self.patch_layer(layer, l)
         return layer
 
+    def build_dense_rounding_layer(self, l: int) -> nn.Module:
+        """Materialize only dense weights for rounding from captured statistics (skips routed expert banks)."""
+        return self.build_layer(l, skip_routed_experts=True)
+
     def embed(self, ids: torch.Tensor) -> torch.Tensor:
         bsz, seqlen = ids.shape
         e = F.embedding(ids.to(self.dev), self.embed_w)
