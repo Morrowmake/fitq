@@ -1333,6 +1333,9 @@ class WorkerCoordinator:
     def flush_parts(self) -> None:
         self._part_saver.flush()
 
+    def flush_parts_for(self, part_dir: Path) -> None:
+        self._part_saver.flush_dir(part_dir)
+
     def poll_part_errors(self) -> None:
         _part_saver_poll_error(self._part_saver)
 

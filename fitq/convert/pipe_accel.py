@@ -231,7 +231,11 @@ def effective_moe_window(
         get_shm = free_shm_fn or _shm_free_bytes
         free_shm = get_shm()
         if free_shm is not None:
-            per_disk = max(plan.per_layer_disk_bytes, int(measured_calls_bytes))
+            per_disk = (
+                max(64 << 20, int(int(measured_calls_bytes) * 5 // 4))
+                if int(measured_calls_bytes) > 0
+                else int(plan.per_layer_disk_bytes)
+            )
             shm_headroom = int(free_shm) - int(shm_reserve_bytes) - per_disk
             if shm_headroom < (win - 1) * per_disk:
                 extra = max(1, shm_headroom // max(1, per_disk)) if shm_headroom >= per_disk else 1

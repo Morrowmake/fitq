@@ -1212,9 +1212,11 @@ def main(argv=None):
         if (work / "layers" / f"L{l:03d}.pt").exists():
             pending.remove(l)
             return
+        parts = work / "layers" / f"L{l:03d}.parts"
         if block:
             worker_coord.flush_parts()
-        parts = work / "layers" / f"L{l:03d}.parts"
+        else:
+            worker_coord.flush_parts_for(parts)
         dcap = capd / f"L{l:03d}.dshards"
         mp = dcap / "manifest_00.json"
         is_pure_dense_l = (not arch.moe) or (
@@ -1401,6 +1403,7 @@ def main(argv=None):
 
     _lead_idle_sec = [0.02]
     _moe_num_experts = int(st.value(arch.tc, "num_experts") or 0) if arch.moe else 0
+    _cur_pw = [max(1, moe_pipe_plan.window)]
 
     def lead_work(j: int, *, extra_yield=None) -> bool:
         name = f"L{j:03d}"
@@ -1426,7 +1429,7 @@ def main(argv=None):
             return False
         yield_fn = extra_yield
         if (arch.moe and _moe_num_experts > 0 and cross_pipe and pending
-                and len(pending) >= max(2, moe_pipe_plan.window) and j > min(pending)):
+                and len(pending) >= max(2, _cur_pw[0]) and j > min(pending)):
             oldest = min(pending)
             _old_ready = lambda _old=oldest: moe_layer_ready_with_dshards(  # noqa: E731
                 work, capd, _old, _moe_num_experts, a.tap_chunk, a.expert_chunk, ctx, arch.layer_prefix(_old), st.experts_module,
@@ -1527,6 +1530,7 @@ def main(argv=None):
                     log(f"moe cross-layer pipeline: clamping to sync K=0 before layer {l} ({_pw_why})")
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
+            _cur_pw[0] = max(1, int(_pw))
             if _shx_prepop is not None and pending and not (work / "layers" / f"L{l:03d}.pt").exists():
                 _shx_prepop.submit(l)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
