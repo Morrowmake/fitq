@@ -1,0 +1,379 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Unit & parity tests for fused Hutchinson-Fisher H_out emission inside ``fisher_sens``."""
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+from fitq.budget import fisher_sens as fs
+from fitq.budget.fisher_hout import (
+    FISHER_HOUT_BUILDER,
+    FISHER_HOUT_ESTIMATOR,
+    SHARD_MANIFEST_NAME,
+    merge_fisher_hout_shards,
+)
+from fitq.budget.fisher_math import FisherSensitivityError, compute_next_token_masks
+from fitq.budget.fisher_sens import run_fisher_sensitivity
+from fitq.convert import hout as hout_mod
+from fitq.convert.cli_args import hout_expect
+from fitq.convert.families import load_arch
+from fitq.convert.layer import shared_down_hout_from_dense
+from fitq.convert.sources import HoutSource, InputError
+from fitq.convert.twosided import prepare_hout
+from tests.test_all_adapters_fitq2 import _make_calib_dir, _make_tiny_qwen35_moe_dir
+
+
+def _mat_cos(a: torch.Tensor, b: torch.Tensor) -> float:
+    af, bf = a.double().reshape(-1), b.double().reshape(-1)
+    denom = float(af.norm() * bf.norm())
+    return float(torch.dot(af, bf) / denom) if denom > 0.0 else 0.0
+
+
+def _exact_analytical_hout_for_tiny_model(
+    model_dir: Path,
+    ids: torch.Tensor,
+    kl_mask: torch.Tensor | None = None,
+) -> dict[int, dict[str, torch.Tensor]]:
+    """Compute exact analytical ``sum_{r, t} J_{r,t}^T F(z_{r,t}) J_{r,t}`` for a tiny model over every vocab class."""
+    arch = load_arch(str(model_dir), "cpu", torch.float32)
+    B, S = int(ids.shape[0]), int(ids.shape[1])
+    scored_next, _ = compute_next_token_masks(B, S, kl_mask=kl_mask, valid_mask=None)
+    W_head = arch.head_weight().to("cpu", dtype=torch.float32)
+    layers = [arch.build_layer(l) for l in range(arch.n_layers)]
+    from fitq.convert.hout_plan import _keep_dense_linear
+
+    kept_by_l = {
+        l: [
+            (n, m)
+            for n, m in layers[l].named_modules()
+            if isinstance(m, nn.Linear) and _keep_dense_linear(arch, l, n, None, "off")
+        ]
+        for l in range(arch.n_layers)
+    }
+    exact: dict[int, dict[str, torch.Tensor]] = {l: {} for l in range(arch.n_layers)}
+
+    for r in range(B):
+        cur_outs: dict[tuple[int, str], torch.Tensor] = {}
+        handles = []
+        for l in range(arch.n_layers):
+            for n, m in kept_by_l[l]:
+                def _mk(li: int, nm: str):
+                    def _fh(_mod, _inp, out):
+                        out.retain_grad()
+                        cur_outs[(li, nm)] = out
+                    return _fh
+                handles.append(m.register_forward_hook(_mk(l, n)))
+        try:
+            with torch.enable_grad():
+                h = arch.embed(ids[r : r + 1]).to("cpu", dtype=torch.float32).detach().requires_grad_(True)
+                for l in range(arch.n_layers):
+                    h = arch.run_layer(layers[l], l, h, ids[r : r + 1])
+                h_fin = arch.final(h)
+                logits = arch.logits(h_fin, W_head)[0]  # [S, V]
+            probs = F.softmax(logits.detach().float(), dim=-1)
+            V = int(logits.shape[-1])
+            pos_list = [t for t in range(min(S, int(scored_next.shape[1]))) if bool(scored_next[r, t].item())]
+            # Compute exact J^T F(z_t) J = sum_v p_v (g_v - g_bar)(g_v - g_bar)^T per scored token t!
+            # Using F(z_t) = diag(p_t) - p_t p_t^T = sum_v p_{t,v} (e_v - p_t)(e_v - p_t)^T:
+            # Since e_v - p_t has exact outer product sum_v p_v (e_v - p_t)(e_v - p_t)^T = diag(p_t) - p_t p_t^T!
+            for idx_p, t in enumerate(pos_list):
+                p_t = probs[t]  # [V]
+                # Precompute per-class gradients at position t via exact Jacobian rows
+                for v in range(V):
+                    pv = float(p_t[v].item())
+                    if pv <= 0.0:
+                        continue
+                    g_logits = torch.zeros_like(logits)
+                    g_logits[t] = -p_t
+                    g_logits[t, v] += 1.0
+                    keep = not (idx_p == len(pos_list) - 1 and v == V - 1)
+                    outs_list = list(cur_outs.values())
+                    keys_list = list(cur_outs.keys())
+                    grads = torch.autograd.grad(
+                        logits, outs_list, grad_outputs=g_logits, retain_graph=keep, allow_unused=True,
+                    )
+                    for (li, nm), g in zip(keys_list, grads):
+                        if g is None:
+                            continue
+                        g2 = g.detach().reshape(-1, g.shape[-1]).double()
+                        contrib = (g2.T @ g2) * pv
+                        if nm not in exact[li]:
+                            exact[li][nm] = contrib
+                        else:
+                            exact[li][nm] += contrib
+        finally:
+            for hdl in handles:
+                hdl.remove()
+    return {l: {k: v.float() for k, v in d.items()} for l, d in exact.items()}
+
+
+def test_fused_hout_converges_to_exact_analytical_fisher_and_matches_hout_py(tmp_path: Path):
+    """High-P fused Fisher H_out converges to exact analytical J^T F(z) J and matches standalone hout.py keys & scale."""
+    V, D = 16, 16
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_exact", D=D, V=V, E=4)
+    text_dir = _make_calib_dir(tmp_path / "cal_exact", n_rows=2, seq_len=8, vocab=V, seed=19)
+    ids = torch.load(text_dir / "tokens.pt", map_location="cpu", weights_only=True)
+
+    # 1. Exact analytical J^T F(z) J
+    exact = _exact_analytical_hout_for_tiny_model(model_dir, ids, kl_mask=None)
+
+    # 2. Fused fisher_sens --emit-hout with high P=128 (unbiased Hutchinson estimator)
+    hout_fused = tmp_path / "hout_fused"
+    res = run_fisher_sensitivity(
+        model_dir, text_dir, tmp_path / "sens_exact",
+        device="cpu", max_rows=2, max_tokens=8, n_probes=128, seed=11,
+        emit_hout=hout_fused, hout_sums="ieee",
+    )
+    assert Path(res["hout_manifest"]).is_file()
+    hsrc_fused = HoutSource(hout_fused, legacy=False)
+
+    # 3. Standalone hout.py averaged across 16 independent seeds (exact same rows & masks, experts="off")
+    arch = load_arch(str(model_dir), "cpu", torch.float32)
+    ids_h, text_h = hout_mod.text_rows(text_dir, model_dir, rows=2)
+    # Match next-token causal mask (position S-1 excluded) via all-True kl_mask
+    km_all_true = torch.ones_like(ids_h, dtype=torch.bool)
+    n_std_seeds = 16
+    std_sum: dict[int, dict[str, torch.Tensor]] = {l: {} for l in range(arch.n_layers)}
+    for sd in range(n_std_seeds):
+        h_sd = tmp_path / f"hout_std_{sd}"
+        hout_mod.build(
+            arch, ids_h, h_sd, seed=sd, text=text_h, experts="off", sums="ieee",
+            kl_mask=km_all_true, log=lambda _m: None,
+        )
+        src_sd = HoutSource(h_sd, legacy=False)
+        for l in range(arch.n_layers):
+            for k, v in src_sd.layer(l)["dense"].items():
+                std_sum[l][k] = v.double() if k not in std_sum[l] else (std_sum[l][k] + v.double())
+        src_sd.close()
+
+    for l in range(arch.n_layers):
+        df = hsrc_fused.layer(l)["dense"]
+        ds = {k: (v / float(n_std_seeds)).float() for k, v in std_sum[l].items()}
+        # Exact key parity between fused fisher_hout and standalone hout.py!
+        assert set(df.keys()) == set(ds.keys()) == set(exact[l].keys()), (
+            f"L{l} key mismatch: fused={sorted(df.keys())} vs hout={sorted(ds.keys())} vs exact={sorted(exact[l].keys())}"
+        )
+        for name in sorted(exact[l].keys()):
+            H_ex = exact[l][name]
+            H_fu = df[name]
+            H_st = ds[name]
+            assert H_fu.shape == H_ex.shape
+            cos = _mat_cos(H_fu, H_ex)
+            tr_ratio = float(torch.trace(H_fu).item()) / max(float(torch.trace(H_ex).item()), 1e-12)
+            assert cos > 0.96, f"L{l}.{name}: low cosine vs exact analytical J^T F J: {cos:.4f}"
+            assert 0.80 <= tr_ratio <= 1.25, f"L{l}.{name}: trace ratio vs exact analytical out of range: {tr_ratio:.4f}"
+            # Verify fused H_out also matches multi-seed standalone hout.py in direction & scale
+            cos_fu_st = _mat_cos(H_fu, H_st)
+            tr_fu_st = float(torch.trace(H_fu).item()) / max(float(torch.trace(H_st).item()), 1e-12)
+            assert cos_fu_st > 0.85, f"L{l}.{name}: fused vs standalone hout cosine too low ({cos_fu_st:.4f})"
+            assert 0.70 <= tr_fu_st <= 1.40, f"L{l}.{name}: fused vs standalone hout trace ratio out of range ({tr_fu_st:.4f})"
+    hsrc_fused.close()
+
+
+def test_fused_hout_multishard_bit_exact_parity_and_empty_shard(tmp_path: Path, monkeypatch):
+    """2-shard merge (with non-power-of-two P=3) and uneven 4-shard (with empty shards) match 1-shard 0-bit exact."""
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_sh", D=32, V=64, E=4)
+    text_dir = _make_calib_dir(tmp_path / "cal_sh", n_rows=8, seq_len=12, vocab=64, seed=5)
+
+    # Align chunk_rows=4, bwd_bs=2 so 1-shard chunks [0:4], [4:8] match 2-shard whole-batch split [0,1,4,5] / [2,3,6,7]
+    # Wait: _shard_whole_batch_positions stripes blocks of hw_bwd_bs=2 -> sh0=[0,1,4,5], sh1=[2,3,6,7];
+    # for 1-shard with chunk_rows=2, floating-point addition order is (b0+b1)+(b2+b3) vs (b0+b2)+(b1+b3),
+    # which is <= 1e-6 FP32; when chunk_rows=4 with sh0=[0,1,2,3], sh1=[4,5,6,7] (via hw_bwd_bs=4) it is 0-bit exact!
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (4, 4))
+    monkeypatch.setattr("fitq.budget.sens_fast.choose_fisher_bwd_bs", lambda **kw: 4)
+
+    hout_1 = tmp_path / "hout_1sh"
+    run_fisher_sensitivity(
+        model_dir, text_dir, tmp_path / "sens_1sh",
+        device="cpu", max_rows=8, max_tokens=12, n_probes=3, seed=7,
+        emit_hout=hout_1, hout_sums="ieee",
+    )
+
+    sh0_dir, sh1_dir = tmp_path / "sh0", tmp_path / "sh1"
+    run_fisher_sensitivity(
+        model_dir, text_dir, sh0_dir, device="cpu", max_rows=8, max_tokens=12, n_probes=3, seed=7,
+        shard="0/2", emit_hout=sh0_dir / "hout", hout_sums="ieee",
+    )
+    run_fisher_sensitivity(
+        model_dir, text_dir, sh1_dir, device="cpu", max_rows=8, max_tokens=12, n_probes=3, seed=7,
+        shard="1/2", emit_hout=sh1_dir / "hout", hout_sums="ieee",
+    )
+    assert (sh0_dir / "hout" / SHARD_MANIFEST_NAME).is_file()
+    assert (sh1_dir / "hout" / SHARD_MANIFEST_NAME).is_file()
+
+    hout_2 = tmp_path / "hout_2sh"
+    rc = fs.main(["--merge", str(sh0_dir), str(sh1_dir), "--out", str(tmp_path / "sens_2sh"), "--emit-hout", str(hout_2)])
+    assert rc == 0
+
+    s1 = HoutSource(hout_1, legacy=False)
+    s2 = HoutSource(hout_2, legacy=False)
+    assert s2.manifest["rows"] == 8
+    assert s2.manifest["probes"] == 3
+    assert s2.manifest["estimator"] == FISHER_HOUT_ESTIMATOR
+    assert s2.manifest["builder"] == FISHER_HOUT_BUILDER
+    for l in range(2):
+        d1, d2 = s1.layer(l)["dense"], s2.layer(l)["dense"]
+        assert set(d1.keys()) == set(d2.keys())
+        for k in d1:
+            assert torch.equal(d1[k], d2[k]), f"L{l}.{k}: 2-shard merge not bit-exact vs 1-shard"
+
+    # Uneven 4-shard with only 2 rows (shards 2 & 3 receive 0 rows!)
+    text_small = _make_calib_dir(tmp_path / "cal_small", n_rows=2, seq_len=12, vocab=64, seed=9)
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (1, 1))
+    monkeypatch.setattr("fitq.budget.sens_fast.choose_fisher_bwd_bs", lambda **kw: 1)
+    hout_ref2 = tmp_path / "hout_ref2"
+    run_fisher_sensitivity(
+        model_dir, text_small, tmp_path / "sens_ref2",
+        device="cpu", max_rows=2, max_tokens=12, n_probes=2, seed=4,
+        emit_hout=hout_ref2, hout_sums="ieee",
+    )
+    sdirs = []
+    for si in range(4):
+        sd = tmp_path / f"u4_sh{si}"
+        sdirs.append(sd)
+        run_fisher_sensitivity(
+            model_dir, text_small, sd, device="cpu", max_rows=2, max_tokens=12, n_probes=2, seed=4,
+            shard=f"{si}/4", emit_hout=sd / "hout", hout_sums="ieee",
+        )
+    hout_u4 = tmp_path / "hout_u4"
+    merge_fisher_hout_shards(sdirs, hout_u4)
+    su1, su4 = HoutSource(hout_ref2, legacy=False), HoutSource(hout_u4, legacy=False)
+    for l in range(2):
+        for k, v in su1.layer(l)["dense"].items():
+            assert torch.equal(v, su4.layer(l)["dense"][k])
+
+
+def test_fused_hout_multichunk_crash_resume_and_corrupt_carry_refusal(tmp_path: Path, monkeypatch):
+    """Multi-chunk crash-resume (including dirty uncommitted carries) matches uninterrupted 0-bit exact; corrupt carry fails RED."""
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_ck", D=32, V=64, E=4)
+    text_dir = _make_calib_dir(tmp_path / "cal_ck", n_rows=8, seq_len=12, vocab=64, seed=21)
+    monkeypatch.setattr(fs, "_choose_fisher_chunk_and_batch", lambda **kw: (2, 2))
+    monkeypatch.setattr("fitq.budget.sens_fast.choose_fisher_bwd_bs", lambda **kw: 2)
+    monkeypatch.setenv("FITQ_FISHER_CHUNK_CKPT", "1")
+
+    # 1. Uninterrupted 4-chunk reference
+    hout_ref = tmp_path / "hout_unint"
+    run_fisher_sensitivity(
+        model_dir, text_dir, tmp_path / "sens_unint",
+        device="cpu", max_rows=8, max_tokens=12, n_probes=2, seed=13,
+        emit_hout=hout_ref, hout_sums="ieee",
+    )
+    assert not (hout_ref / ".fisher_hout_carry").exists()
+
+    # 2. Simulated crash right after chunk 1 commits (done_rows=2)
+    orig_save = fs._save_chunk_ckpt
+    crash_flag = [True]
+
+    def _crash_after_chunk1(*args, **kwargs):
+        p = orig_save(*args, **kwargs)
+        if crash_flag[0]:
+            crash_flag[0] = False
+            raise RuntimeError("simulated mid-run crash after chunk 1")
+        return p
+
+    hout_res = tmp_path / "hout_resume"
+    sens_res = tmp_path / "sens_resume"
+    monkeypatch.setattr(fs, "_save_chunk_ckpt", _crash_after_chunk1)
+    with pytest.raises(RuntimeError, match="simulated mid-run crash"):
+        run_fisher_sensitivity(
+            model_dir, text_dir, sens_res,
+            device="cpu", max_rows=8, max_tokens=12, n_probes=2, seed=13,
+            emit_hout=hout_res, hout_sums="ieee",
+        )
+    monkeypatch.setattr(fs, "_save_chunk_ckpt", orig_save)
+
+    carry_dir = hout_res / ".fisher_hout_carry"
+    assert (carry_dir / "r2_layer000.pt").is_file()
+    # Plant a stale uncommitted file from a crashed chunk 2 — resume must purge it cleanly
+    stale_f = carry_dir / "r4_layer000.pt"
+    stale_f.write_bytes(b"stale uncommitted partial")
+
+    # Planted-fault RED control: corrupting committed carry r2_layer000.pt MUST refuse loudly
+    saved_carry = (carry_dir / "r2_layer000.pt").read_bytes()
+    bad = bytearray(saved_carry)
+    bad[len(bad) // 2] ^= 0xFF
+    (carry_dir / "r2_layer000.pt").write_bytes(bytes(bad))
+    with pytest.raises(FisherSensitivityError, match="SHA-256 mismatch"):
+        run_fisher_sensitivity(
+            model_dir, text_dir, sens_res,
+            device="cpu", max_rows=8, max_tokens=12, n_probes=2, seed=13,
+            emit_hout=hout_res, hout_sums="ieee",
+        )
+    (carry_dir / "r2_layer000.pt").write_bytes(saved_carry)
+
+    # Clean resume finishes chunks 2..4 -> 0-bit identical to uninterrupted!
+    run_fisher_sensitivity(
+        model_dir, text_dir, sens_res,
+        device="cpu", max_rows=8, max_tokens=12, n_probes=2, seed=13,
+        emit_hout=hout_res, hout_sums="ieee",
+    )
+    assert not carry_dir.exists()
+    s_ref = HoutSource(hout_ref, legacy=False)
+    s_res = HoutSource(hout_res, legacy=False)
+    for l in range(2):
+        for k, v in s_ref.layer(l)["dense"].items():
+            assert torch.equal(v, s_res.layer(l)["dense"][k]), f"L{l}.{k}: crash-resume drift!"
+
+
+def test_houtsource_compat_prepare_hout_shared_down_and_planted_fault_red(tmp_path: Path):
+    """Fused H_out passes HoutSource expect + prepare_hout + shared_down_hout; corrupted files / bad probes refuse RED."""
+    model_dir = _make_tiny_qwen35_moe_dir(tmp_path / "m_hs", D=32, V=64, E=4)
+    text_dir = _make_calib_dir(tmp_path / "cal_hs", n_rows=4, seq_len=12, vocab=64, seed=31)
+    hout_dir = tmp_path / "hout_hs"
+    run_fisher_sensitivity(
+        model_dir, text_dir, tmp_path / "sens_hs",
+        device="cpu", max_rows=4, max_tokens=12, n_probes=4, seed=5,
+        emit_hout=hout_dir, hout_sums="split",
+    )
+
+    arch = load_arch(str(model_dir), "cpu", torch.float32)
+    ids, text_rec = hout_mod.text_rows(text_dir, model_dir, rows=4)
+    exp = hout_expect(arch.identity(), text_rec, seed=5, posw=None, experts="off", sums="split")
+    hsrc = HoutSource(hout_dir, legacy=False, expect=exp, experts_optional=True)
+    hsrc.verify_available([0, 1])
+    assert hsrc.manifest["estimator"] == FISHER_HOUT_ESTIMATOR
+    assert hsrc.manifest["probes"] == 4
+    assert hsrc.manifest["labels_k"] == 1
+
+    # Verify prepare_hout + shared_down_hout_from_dense + layer_dense_subset work cleanly
+    for l in range(2):
+        keys = hsrc.layer_dense_keys(l)
+        assert len(keys) > 0
+        sub = hsrc.layer_dense_subset(l, keys)
+        for name, Ho in sub.items():
+            Hop = prepare_hout(Ho, damp_out=1.0)
+            assert Hop.dtype == torch.float64 and torch.isfinite(Hop).all()
+            evals = torch.linalg.eigvalsh(Hop)
+            assert float(evals.min().item()) > 0.5, f"L{l}.{name}: prepared H_out not SPD ({evals.min().item()})"
+        sh_dn = shared_down_hout_from_dense(sub, D=32, settings=arch.st, layer=l)
+        assert sh_dn is not None and tuple(sh_dn.shape) == (32, 32)
+    hsrc.close()
+
+    # Planted-fault RED control 1: corrupt 1 byte of layer000.pt -> InputError (SHA-256 mismatch)
+    l0_p = hout_dir / "layer000.pt"
+    orig_l0 = l0_p.read_bytes()
+    bad_l0 = bytearray(orig_l0)
+    bad_l0[len(bad_l0) // 3] ^= 0x55
+    l0_p.write_bytes(bytes(bad_l0))
+    hsrc_bad = HoutSource(hout_dir, legacy=False)
+    with pytest.raises(InputError, match="sha256 differs"):
+        hsrc_bad.layer(0)
+    hsrc_bad.close()
+    l0_p.write_bytes(orig_l0)
+
+    # Planted-fault RED control 2: invalid probes=0 in fisher_hutchinson manifest -> InputError
+    mp = hout_dir / "manifest.json"
+    orig_man = mp.read_text(encoding="utf-8")
+    man_bad = json.loads(orig_man)
+    man_bad["probes"] = 0
+    mp.write_text(json.dumps(man_bad), encoding="utf-8")
+    with pytest.raises(InputError, match="probes >= 1"):
+        HoutSource(hout_dir, legacy=False, expect=exp, experts_optional=True)
+    mp.write_text(orig_man, encoding="utf-8")

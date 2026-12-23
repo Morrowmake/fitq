@@ -985,6 +985,9 @@ def run_fisher_sensitivity(
     max_host_ram_bytes: int | None = None,
     single_node: bool = False,
     domain_weighting: str = "session",
+    emit_hout: Path | str | None = None,
+    hout_sums: str = "split",
+    hout_width_map: Path | str | None = None,
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
@@ -1131,13 +1134,10 @@ def run_fisher_sensitivity(
     }
     exp_hits_dom_acc: dict[str, dict[str, np.ndarray]] = {d: {} for d in domains}
 
+    hout_manifest_path: Path | None = None
     if B > 0:
-        arch = prefetcher = own_pool = None
-        shared_expert_store = None
-        shx_prepop = None
-        act_spill = None
-        shard_ple_stack = contextlib.ExitStack()
-        chunk_ple_stack = contextlib.ExitStack()
+        arch = prefetcher = own_pool = shared_expert_store = shx_prepop = act_spill = hout_acc = None
+        shard_ple_stack, chunk_ple_stack = contextlib.ExitStack(), contextlib.ExitStack()
         try:
             # Large-layer VRAM guard (e.g. 763B 384-expert MoE with ~25 GiB/layer BF16):
             # force expert offloading and disable next-layer GPU prefetch so backward never OOMs 64 GiB cards.
@@ -1149,6 +1149,13 @@ def run_fisher_sensitivity(
                 offload_experts=eff_offload_experts, offload_expert_chunk=offload_expert_chunk,
                 expert_source=expert_source,
             )
+            if emit_hout is not None:
+                from fitq.budget.fisher_hout import FisherHoutAccumulator
+                hout_acc = FisherHoutAccumulator(
+                    emit_hout, arch=arch, ids_all=ids_all, text_dir=text_path, n_probes=n_probes, seed=seed,
+                    sh_idx=sh_idx, sh_num=sh_num, my_pos=my_pos, sums=hout_sums, width_map=hout_width_map,
+                    kl_mask_all=km_all, valid_mask_all=vm_all,
+                )
             # Multi-GPU sharded MoE sensitivity: share ONE read-only CPU expert store (W and stand-in q_t)
             # across all shards via SharedExpertStore so N GPUs hold 1x expert RAM instead of Nx.
             if is_moe and sh_num > 1 and str(eff_offload_experts) != "never" and hasattr(arch, "configure_shared_experts"):
@@ -1259,6 +1266,7 @@ def run_fisher_sensitivity(
                 within_layer_mode=within_layer_mode, eff_exp_accum=eff_exp_accum, rot_in_max=rot_in_max,
                 dtype=dtype, n_layers=n_layers, n_experts=n_experts, domains=domains, my_pos=my_pos,
                 unit_uids=[u.uid for u in units_meta], has_head=bool(head_unit is not None),
+                emit_hout_sig=(hout_acc.ckpt_signature() if hout_acc is not None else None),
             )
             done_rows = 0
             if ckpt_on:
@@ -1276,6 +1284,8 @@ def run_fisher_sensitivity(
                     exp_signed_coh = resumed_ckpt["exp_signed_coh"]
                     exp_incoh_dom_acc = resumed_ckpt["exp_incoh_dom_acc"]
                     exp_hits_dom_acc = resumed_ckpt["exp_hits_dom_acc"]
+                    if hout_acc is not None:
+                        hout_acc.restore_from_ckpt(done_rows, resumed_ckpt.get("extra"))
                     if sh_idx == 0 or sh_num <= 1:
                         print(f"[fitq fisher_sens] resumed mid-shard checkpoint: done_rows={done_rows}/{B}", flush=True)
 
@@ -1317,6 +1327,8 @@ def run_fisher_sensitivity(
                 chunk_ple_stack.close()
                 t_c0 = time.monotonic()
                 c1 = min(B, c0 + chunk_rows)
+                if hout_acc is not None:
+                    hout_acc.begin_chunk(c0, c1, B, sched)
                 Bc = c1 - c0
                 Sc = max(row_lens[c0:c1])
                 c_ids = ids[c0:c1, :Sc].contiguous()
@@ -1443,6 +1455,8 @@ def run_fisher_sensitivity(
                             sh_num=sh_num,
                         )
                         dense_mod_map, expert_units = _map_linear_modules_to_units(lmod, params_by_uid, unit_by_uid)
+                        if hout_acc is not None:
+                            hout_acc.begin_layer(l_i, lmod)
                         ex_mod = arch.experts(lmod) if (is_moe and hasattr(arch, "experts")) else None
                         has_fused_ex = (
                             ex_mod is not None
@@ -1550,6 +1564,10 @@ def run_fisher_sensitivity(
                                                 lambda g: g_ex_mb.append(g.detach()) if cur_p_box[0] >= 0 else None
                                             )
                                     handles.append(ex_mod.register_forward_hook(_ex_fh, with_kwargs=True))
+                                if hout_acc is not None:
+                                    handles.extend(hout_acc.attach_microbatch_hooks(
+                                        cur_p_box, c_vm_dev[i:j, :Si], has_pad=not bool(c_vm[i:j, :Si].all().item()),
+                                    ))
 
                                 if rtap is not None:
                                     rtap.reset_chunk()
@@ -1627,6 +1645,8 @@ def run_fisher_sensitivity(
 
                             del x_app_all
                             x_app_all = None
+                            if hout_acc is not None:
+                                hout_acc.end_layer(l_i)
                             if has_fused_ex and ex_mod is not None and ex_score_bufs:
                                 from fitq.budget.sens_fast import pack_buffered_expert_captures
 
@@ -1707,16 +1727,7 @@ def run_fisher_sensitivity(
                             rtap.remove()
                         W_gu_clean = W_dn_clean = gu_wq = dn_wq = None
                         release_layer_mod(arch, lmod)
-                        del (
-                            lmod,
-                            ex_mod,
-                            x_app_all,
-                            spec_w_by_pid,
-                            params_by_uid,
-                            unit_by_uid,
-                            dense_mod_map,
-                            expert_units,
-                        )
+                        del lmod, ex_mod, x_app_all, spec_w_by_pid, params_by_uid, unit_by_uid, dense_mod_map, expert_units
                 chunk_ple_stack.close()
                 del G_cur
                 if shared_expert_store is not None:
@@ -1731,7 +1742,10 @@ def run_fisher_sensitivity(
                         route_counts=route_counts, routed_energy=routed_energy,
                         has_routed_energy=has_routed_energy, exp_signed_coh=exp_signed_coh,
                         exp_incoh_dom_acc=exp_incoh_dom_acc, exp_hits_dom_acc=exp_hits_dom_acc,
+                        extra=(hout_acc.ckpt_extra_for_chunk() if hout_acc is not None else None),
                     )
+                if hout_acc is not None:
+                    hout_acc.commit_chunk_after_ckpt()
                 t_c1 = time.monotonic()
                 if sh_idx == 0 or sh_num <= 1:
                     print(
@@ -1741,9 +1755,13 @@ def run_fisher_sensitivity(
                         f"elapsed={t_c1 - t_run0:.1f}s",
                         flush=True,
                     )
+            if hout_acc is not None:
+                hout_manifest_path = hout_acc.finalize()
             shard_ple_stack.close()
             del W_head, head_dW, standin_cache_cpu, w_dn_col_cache
         finally:
+            if hout_acc is not None:
+                hout_acc.cleanup_layer_on_error()
             chunk_ple_stack.close()
             shard_ple_stack.close()
             if shx_prepop is not None:
@@ -1759,6 +1777,13 @@ def run_fisher_sensitivity(
             gc.collect()
             if dev.type == "cuda":
                 free_cuda_mem(dev, collect_gc=False)
+    elif emit_hout is not None:
+        from fitq.budget.fisher_hout import finalize_empty_shard_hout
+        hout_manifest_path = finalize_empty_shard_hout(
+            emit_hout, sh_idx=sh_idx, sh_num=sh_num, n_probes=n_probes, seed=seed, ids_all=ids_all,
+            text_dir=text_path, n_layers=n_layers, sums=hout_sums, width_map=hout_width_map,
+            kl_mask_all=km_all, valid_mask_all=vm_all,
+        )
 
     # Finalize per-expert domain sums (squaring coherent exp_signed_coh ONLY AFTER all loop visits!)
     if is_moe:
@@ -1828,11 +1853,15 @@ def run_fisher_sensitivity(
                 {d: {ls: arr.tolist() for ls, arr in by_l.items()} for d, by_l in (exp_hits_dom or {}).items()}
                 if is_moe else None
             ),
+            **({"emit_hout_dir": str(Path(emit_hout).resolve())} if emit_hout is not None else {}),
         }
         sp_path = out_path / f"shard_{sh_idx}_of_{sh_num}.json"
         atomic_write_json(sp_path, shard_doc, indent=2, sort_keys=True, trailing_newline=True)
         _remove_chunk_ckpt(out_path, sh_idx, sh_num)
-        return {"path": str(sp_path), "document": shard_doc}
+        return {
+            "path": str(sp_path), "document": shard_doc,
+            **({"hout_path": str(emit_hout), "hout_manifest": str(hout_manifest_path)} if hout_manifest_path else {}),
+        }
 
     doc = _finalize_fisher_document(
         model_path=str(model_path),
@@ -1866,11 +1895,15 @@ def run_fisher_sensitivity(
     target_p = out_path / "sensitivity.json"
     atomic_write_json(target_p, doc, indent=2, sort_keys=True, trailing_newline=True)
     _remove_chunk_ckpt(out_path, sh_idx, sh_num)
-    return {"path": str(target_p), "document": doc}
+    return {
+        "path": str(target_p), "document": doc,
+        **({"hout_path": str(emit_hout), "hout_manifest": str(hout_manifest_path)} if hout_manifest_path else {}),
+    }
 
 
 # ---------------------------------------------------------------------------------------------------- CLI
 def parser() -> argparse.ArgumentParser:
+    from fitq.budget.fisher_hout import add_fisher_hout_cli_args
     p = argparse.ArgumentParser(prog="python -m fitq.budget.fisher_sens", description=__doc__)
     p.add_argument("--model", default=None)
     p.add_argument("--text", default=None)
@@ -1895,6 +1928,7 @@ def parser() -> argparse.ArgumentParser:
     p.add_argument("--expert-source", default="auto", choices=["auto", "mmap", "copy"])
     p.add_argument("--max-host-ram", default=None)
     p.add_argument("--single-node", action="store_true")
+    add_fisher_hout_cli_args(p)
     return p
 
 
@@ -1911,6 +1945,7 @@ def _parse_max_host_ram_arg(raw: Any) -> int | None:
 
 
 def _run_multigpu_cli(a: argparse.Namespace) -> int:
+    from fitq.budget.fisher_hout import configure_multigpu_hout
     from fitq.convert.runtime.subprocess_orch import parse_gpus, run_parallel_shard_merge
 
     max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
@@ -1918,39 +1953,35 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
     if len(gpus) <= 1:
         dev = "cuda:0" if gpus else a.device
         res = run_fisher_sensitivity(
-            a.model, a.text, a.out, device=dev, model_settings=a.model_settings,
-            max_rows=a.max_rows, max_tokens=a.max_tokens, n_probes=a.probes,
-            ref_spec=a.ref_spec, multi_specs=a.multi_specs,
-            within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum,
-            eb_k0=a.eb_k0, seed=a.seed,
+            a.model, a.text, a.out, device=dev, model_settings=a.model_settings, max_rows=a.max_rows,
+            max_tokens=a.max_tokens, n_probes=a.probes, ref_spec=a.ref_spec, multi_specs=a.multi_specs,
+            within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum, eb_k0=a.eb_k0, seed=a.seed,
             offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
-            expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
-            single_node=a.single_node, domain_weighting="session",
+            expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
+            domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
         )
         print(f"[fitq fisher_sens] saved {res['path']} ({res['document']['rows']} rows, P={a.probes})", flush=True)
         return 0
 
-    out_p = Path(a.out)
-    n_g = len(gpus)
+    out_p, n_g = Path(a.out), len(gpus)
     base_av = [
         "--model", str(a.model), "--text", str(a.text), "--device", "cuda:0",
-        "--max-rows", str(a.max_rows), "--max-tokens", str(a.max_tokens),
-        "--probes", str(a.probes), "--ref-spec", str(a.ref_spec),
-        "--within-layer-mode", str(a.within_layer_mode), "--expert-accum", str(a.expert_accum),
-        "--eb-k0", str(a.eb_k0), "--seed", str(a.seed),
+        "--max-rows", str(a.max_rows), "--max-tokens", str(a.max_tokens), "--probes", str(a.probes),
+        "--ref-spec", str(a.ref_spec), "--within-layer-mode", str(a.within_layer_mode),
+        "--expert-accum", str(a.expert_accum), "--eb-k0", str(a.eb_k0), "--seed", str(a.seed),
     ]
+    for flag, val in (
+        ("--model-settings", a.model_settings), ("--offload-expert-chunk", a.offload_expert_chunk),
+        ("--max-host-ram", max_host_ram_b),
+    ):
+        if val is not None:
+            base_av += [flag, str(val)]
     if a.multi_specs:
         base_av += ["--multi-specs", *a.multi_specs]
-    if a.model_settings:
-        base_av += ["--model-settings", str(a.model_settings)]
     if a.offload_experts != "auto":
         base_av += ["--offload-experts", str(a.offload_experts)]
-    if a.offload_expert_chunk is not None:
-        base_av += ["--offload-expert-chunk", str(a.offload_expert_chunk)]
     if a.expert_source != "auto":
         base_av += ["--expert-source", str(a.expert_source)]
-    if max_host_ram_b is not None:
-        base_av += ["--max-host-ram", str(max_host_ram_b)]
     if a.single_node:
         base_av.append("--single-node")
 
@@ -1962,15 +1993,11 @@ def _run_multigpu_cli(a: argparse.Namespace) -> int:
             "gpu": gid, "out": str(sdir), "shard": f"{idx_g}/{n_g}",
             "argv": [*base_av, "--out", str(sdir), "--shard", f"{idx_g}/{n_g}"],
         })
+    merge_argv = ["--merge", *shard_dirs, "--out", str(out_p)]
+    configure_multigpu_hout(a, shards, merge_argv)
     stage = {
-        "name": "sensitivity",
-        "module": "fitq.budget.fisher_sens",
-        "multi_gpu": {
-            "mode": "shard_merge",
-            "gpus": list(gpus),
-            "shards": shards,
-            "merge_argv": ["--merge", *shard_dirs, "--out", str(out_p)],
-        },
+        "name": "sensitivity", "module": "fitq.budget.fisher_sens",
+        "multi_gpu": {"mode": "shard_merge", "gpus": list(gpus), "shards": shards, "merge_argv": merge_argv},
     }
     return int(run_parallel_shard_merge(stage, error_cls=FisherSensitivityError))
 
@@ -1981,10 +2008,11 @@ def main(argv: list[str] | None = None) -> int:
         if a.merge:
             res = merge_fisher_shards(a.merge, a.out)
             doc = res["document"]
-            print(
-                f"[fitq fisher_sens] merged {len(a.merge)} shards ({doc['rows']} rows, P={doc['probes']}) -> {res['path']}",
-                flush=True,
-            )
+            if a.emit_hout:
+                from fitq.budget.fisher_hout import merge_fisher_hout_shards
+                hres = merge_fisher_hout_shards(a.merge, a.emit_hout)
+                print(f"[fitq fisher_sens] merged fused H_out -> {hres['path']}", flush=True)
+            print(f"[fitq fisher_sens] merged {len(a.merge)} shards ({doc['rows']} rows, P={doc['probes']}) -> {res['path']}", flush=True)
             return 0
         if not a.model or not a.text:
             raise FisherSensitivityError("--model and --text are required unless --merge is given")
@@ -1992,20 +2020,15 @@ def main(argv: list[str] | None = None) -> int:
             return _run_multigpu_cli(a)
         max_host_ram_b = _parse_max_host_ram_arg(a.max_host_ram)
         res = run_fisher_sensitivity(
-            a.model, a.text, a.out, device=a.device, model_settings=a.model_settings,
-            max_rows=a.max_rows, max_tokens=a.max_tokens, n_probes=a.probes,
-            ref_spec=a.ref_spec, multi_specs=a.multi_specs,
-            within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum,
-            eb_k0=a.eb_k0, seed=a.seed, shard=a.shard,
-            offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
-            expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b,
-            single_node=a.single_node, domain_weighting="session",
+            a.model, a.text, a.out, device=a.device, model_settings=a.model_settings, max_rows=a.max_rows,
+            max_tokens=a.max_tokens, n_probes=a.probes, ref_spec=a.ref_spec, multi_specs=a.multi_specs,
+            within_layer_mode=a.within_layer_mode, expert_accum_mode=a.expert_accum, eb_k0=a.eb_k0, seed=a.seed,
+            shard=a.shard, offload_experts=a.offload_experts, offload_expert_chunk=a.offload_expert_chunk,
+            expert_source=a.expert_source, max_host_ram_bytes=max_host_ram_b, single_node=a.single_node,
+            domain_weighting="session", emit_hout=a.emit_hout, hout_sums=a.hout_sums, hout_width_map=a.hout_width_map,
         )
         doc = res["document"]
-        print(
-            f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})",
-            flush=True,
-        )
+        print(f"[fitq fisher_sens] saved {res['path']} ({doc['rows']} rows, P={doc['probes']}, ref={doc['ref_spec']})", flush=True)
         return 0
     except Exception as e:
         print(f"fitq fisher_sens: {e}", file=sys.stderr)

@@ -430,9 +430,10 @@ def build_chunk_ckpt_signature(
     my_pos: list[int],
     unit_uids: list[str],
     has_head: bool,
+    emit_hout_sig: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Immutable run signature verified strictly before resuming any per-chunk checkpoint."""
-    return {
+    sig: dict[str, Any] = {
         "schema": CHUNK_CKPT_SCHEMA,
         "model": str(model_path.resolve()),
         "text_path": str(text_path.resolve()),
@@ -455,6 +456,9 @@ def build_chunk_ckpt_signature(
         "unit_uids": list(unit_uids),
         "has_head": bool(has_head),
     }
+    if emit_hout_sig is not None:
+        sig["emit_hout"] = emit_hout_sig
+    return sig
 
 
 def _file_sha256(path: Path) -> str:
@@ -483,6 +487,7 @@ def save_chunk_ckpt(
     exp_signed_coh: dict[str, dict[str, np.ndarray]],
     exp_incoh_dom_acc: dict[str, dict[str, dict[str, np.ndarray]]],
     exp_hits_dom_acc: dict[str, dict[str, np.ndarray]],
+    extra: dict[str, Any] | None = None,
 ) -> Path:
     """Atomically write a SHA-256 verified mid-shard accumulator checkpoint keyed by ``done_rows``."""
     out_path.mkdir(parents=True, exist_ok=True)
@@ -500,6 +505,8 @@ def save_chunk_ckpt(
         "exp_incoh_dom_acc": exp_incoh_dom_acc,
         "exp_hits_dom_acc": exp_hits_dom_acc,
     }
+    if extra is not None:
+        payload["extra"] = extra
     pid = os.getpid()
     tmp_p = ckpt_p.with_name(f".{ckpt_p.name}.{pid}.tmp")
     tmp_sha = sha_p.with_name(f".{sha_p.name}.{pid}.tmp")

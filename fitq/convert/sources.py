@@ -393,10 +393,19 @@ class HoutSource:
                     if have_v != want_v:
                         raise InputError(f"{self.root}: output statistics were made for {k}={self.manifest.get(k)!r}, "
                                          f"this conversion needs {v!r}")
-                have = self.manifest.get("labels_k", 1)
-                if have != 1:
-                    raise InputError(f"{self.root}: output statistics were made with {have} label draw(s) per "
-                                     f"position, this conversion requires 1-draw Fisher statistics")
+                estimator = self.manifest.get("estimator")
+                if estimator == "fisher_hutchinson":
+                    probes = self.manifest.get("probes")
+                    if not isinstance(probes, int) or isinstance(probes, bool) or probes < 1:
+                        raise InputError(
+                            f"{self.root}: fisher_hutchinson output statistics require integer probes >= 1, "
+                            f"got {probes!r}"
+                        )
+                else:
+                    have = self.manifest.get("labels_k", 1)
+                    if have != 1:
+                        raise InputError(f"{self.root}: output statistics were made with {have} label draw(s) per "
+                                         f"position, this conversion requires 1-draw Fisher statistics")
 
     def note(self, l: int, *, prior_files_read: dict[str, str] | None = None, allow_pruned: bool = False) -> None:
         """layer l's statistics file recorded as read (sha256 checked against the manifest) without loading it: a

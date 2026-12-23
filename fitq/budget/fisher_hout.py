@@ -1,0 +1,791 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Fused Hutchinson-Fisher output-Hessian (``H_out``) emitter inside ``fisher_sens``.
+
+Accumulates per-layer dense output Fisher matrices
+
+    H_out = (1 / P) * sum_{p=0}^{P-1} sum_{r, t} g_{y,p}(r, t) g_{y,p}(r, t)^T
+
+directly during ``fitq.budget.fisher_sens``'s single backward pass, eliminating the separate
+``fitq.convert.hout`` forward+backward pass while writing exact ``HoutSource``-compatible
+upper-triangle packed ``layerNNN.pt`` files and ``manifest.json``.
+
+Key properties:
+  - Identical module filtering & naming to ``fitq.convert.hout`` (``_keep_dense_linear``).
+  - Active-layer-only GPU accumulator (packed on-device via ``pack_sym_triu_fast`` and freed
+    immediately after each layer finishes backward; bounded VRAM for consumer GPUs & GB10).
+  - Exact multi-chunk & looped-visit accumulation with atomic ``chunk_ckpt`` crash-resume.
+  - Deterministic CPU-staged multi-GPU shard merge (zero GPU-to-GPU P2P).
+"""
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+import os
+from pathlib import Path
+import shutil
+from typing import Any
+
+import torch
+import torch.nn as nn
+
+from fitq.budget.fisher_math import FisherSensitivityError
+from fitq.convert.hout import (
+    HOUT_DENSE_TRIU_KEY,
+    SUM_MODES,
+    arith_record,
+    converter_commit,
+)
+from fitq.convert.hout_fast import pack_sym_triu_fast, syrk_add_inplace
+from fitq.convert.hout_plan import (
+    _keep_dense_linear,
+    _load_verified_torch,
+    _load_width_map_groups,
+)
+from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.subprocess_orch import atomic_hash_torch_save
+from fitq.convert.sources import _mask_sha256, file_sha256, ids_sha256, pathfree
+from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256
+
+FISHER_HOUT_BUILDER = "fitq.budget.fisher_hout"
+FISHER_HOUT_ESTIMATOR = "fisher_hutchinson"
+FISHER_HOUT_VERSION = 2
+SHARD_MANIFEST_NAME = "hout_shard_manifest.json"
+DEFAULT_HOUT_SUMS = "split"
+
+
+def _build_text_record(text_dir: Path | str, ids_all: torch.Tensor) -> dict[str, Any]:
+    """Build an ``HoutSource``-compatible ``text`` record from ``text_dir`` and ``ids_all``."""
+    base_sha = ids_sha256(ids_all)
+    n_rows = int(ids_all.shape[0])
+    p = Path(text_dir)
+    man: dict[str, Any] = {}
+    if p.is_dir() and (p / "manifest.json").is_file():
+        try:
+            loaded = json.loads((p / "manifest.json").read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                man = loaded
+        except (OSError, json.JSONDecodeError):
+            man = {}
+    tok_meta = (man.get("files") or {}).get("tokens.pt") if isinstance(man.get("files"), dict) else None
+    full_ids_sha = tok_meta.get("ids_sha256") if isinstance(tok_meta, dict) and tok_meta.get("ids_sha256") else base_sha
+    text_id = man.get("text_id") or f"fisher_{base_sha[:12]}"
+    return {
+        "text_id": text_id,
+        "ids_sha256": str(full_ids_sha),
+        "rows": n_rows,
+        "base_ids_sha256": base_sha,
+    }
+
+
+def _pack_and_free_dense(
+    dense_gpu: dict[str, torch.Tensor],
+    ordered_names: list[str],
+) -> tuple[dict[str, torch.Tensor], dict[str, int]]:
+    """Pack GPU square matrices to 1-D upper-triangle FP32 on CPU one by one, freeing GPU tensors immediately."""
+    packed: dict[str, torch.Tensor] = {}
+    triu_dims: dict[str, int] = {}
+    for name in ordered_names:
+        t = dense_gpu.pop(name)
+        if t.ndim == 2 and t.shape[0] == t.shape[1] and t.shape[0] > 0:
+            packed[name] = pack_sym_triu_fast(t).detach().cpu()
+            triu_dims[name] = int(t.shape[0])
+        else:
+            packed[name] = t.detach().cpu()
+        del t
+    return packed, triu_dims
+
+
+def _add_packed_records_inplace(acc: dict[str, Any], rec: dict[str, Any]) -> dict[str, Any]:
+    """Sum two upper-triangle packed layer records in-place (validating keys & ``dense_triu``)."""
+    acc_dense, rec_dense = acc["dense"], rec["dense"]
+    if set(acc_dense.keys()) != set(rec_dense.keys()):
+        raise FisherSensitivityError(
+            f"fused hout dense key mismatch: {sorted(acc_dense.keys())[:4]} vs {sorted(rec_dense.keys())[:4]}"
+        )
+    acc_triu = acc.get(HOUT_DENSE_TRIU_KEY) or {}
+    rec_triu = rec.get(HOUT_DENSE_TRIU_KEY) or {}
+    if acc_triu != rec_triu:
+        raise FisherSensitivityError(f"fused hout dense_triu mismatch: {acc_triu!r} vs {rec_triu!r}")
+    for k in sorted(acc_dense.keys()):
+        a, b = acc_dense[k], rec_dense[k]
+        if torch.is_tensor(a) and torch.is_tensor(b) and a.dtype == b.dtype:
+            a.add_(b)
+        else:
+            acc_dense[k] = a + b
+    return acc
+
+
+def _scale_packed_record_inplace(rec: dict[str, Any], denom: float) -> dict[str, Any]:
+    """Divide all floating dense tensors in a packed layer record in-place by ``denom``."""
+    inv_d = float(denom)
+    if inv_d <= 0.0:
+        raise FisherSensitivityError(f"invalid probe scale denominator: {denom!r}")
+    if inv_d == 1.0:
+        return rec
+    for t in rec["dense"].values():
+        if torch.is_tensor(t) and t.is_floating_point():
+            t.div_(inv_d)
+    return rec
+
+
+class FisherHoutAccumulator:
+    """Layer-streamed fused ``H_out`` accumulator attached to ``run_fisher_sensitivity``."""
+
+    def __init__(
+        self,
+        out_dir: Path | str,
+        *,
+        arch: Any,
+        ids_all: torch.Tensor,
+        text_dir: Path | str,
+        n_probes: int,
+        seed: int,
+        sh_idx: int,
+        sh_num: int,
+        my_pos: list[int],
+        sums: str = DEFAULT_HOUT_SUMS,
+        width_map: Path | str | None = None,
+        kl_mask_all: torch.Tensor | None = None,
+        valid_mask_all: torch.Tensor | None = None,
+    ) -> None:
+        if sums not in SUM_MODES:
+            raise FisherSensitivityError(f"--hout-sums must be one of {SUM_MODES}, got {sums!r}")
+        if int(n_probes) < 1:
+            raise FisherSensitivityError(f"fused hout requires probes >= 1, got {n_probes!r}")
+        self.out_dir = Path(out_dir)
+        self.carry_dir = self.out_dir / ".fisher_hout_carry"
+        self.arch = arch
+        self.model_identity = arch.identity()
+        self.n_layers = int(arch.n_layers)
+        self.n_probes = int(n_probes)
+        self.seed = int(seed)
+        self.sh_idx = int(sh_idx)
+        self.sh_num = int(sh_num)
+        self.my_pos = [int(x) for x in my_pos]
+        self.B_all = int(ids_all.shape[0])
+        self.S = int(ids_all.shape[1])
+        self.B_shard = len(self.my_pos)
+        self.sums = str(sums)
+        self.arith = arith_record("off", self.sums)
+        self.wm_groups, self.wm_sha = _load_width_map_groups(width_map)
+
+        ids_cpu = ids_all.detach().cpu().contiguous()
+        self.full_rows_sha = ids_sha256(ids_cpu)
+        self.shard_rows_sha = ids_sha256(ids_cpu[self.my_pos].contiguous()) if self.B_shard > 0 else ids_sha256(ids_cpu[:0])
+        self.full_text_rec = _build_text_record(text_dir, ids_cpu)
+        self.full_kl_sha = _kl_mask_sha256(kl_mask_all) if kl_mask_all is not None else None
+        self.full_vm_sha = (
+            _mask_sha256(valid_mask_all)
+            if (valid_mask_all is not None and not bool(valid_mask_all.all().item()))
+            else None
+        )
+
+        self.committed_tag: str | None = None
+        self.committed_shas: dict[int, str] = {}
+        self.final_files: dict[str, str] = {}
+        self._chunk_c0: int = 0
+        self._chunk_c1: int = 0
+        self._chunk_is_last: bool = False
+        self._chunk_rem_visits: dict[int, int] = {}
+        self._pending_carry_shas: dict[int, str] = {}
+        self._loop_carry: dict[int, tuple[Path, str]] = {}
+
+        self._cur_layer: int | None = None
+        self._cur_linears: list[tuple[str, nn.Module]] = []
+        self._cur_names: list[str] = []
+        self._cur_dense: dict[str, torch.Tensor] = {}
+
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+
+    def ckpt_signature(self) -> dict[str, Any]:
+        """Immutable signature embedded inside ``fisher_sens`` chunk checkpoints."""
+        return {
+            "out_dir": str(self.out_dir.resolve()),
+            "sums": self.sums,
+            "width_map_sha256": self.wm_sha,
+            "n_probes": self.n_probes,
+        }
+
+    def restore_from_ckpt(self, done_rows: int, ckpt_extra: dict[str, Any] | None) -> None:
+        """Restore committed carry or final file SHAs from a verified chunk checkpoint; purge stale uncommitted carries."""
+        if not isinstance(ckpt_extra, dict):
+            raise FisherSensitivityError("fisher chunk checkpoint missing fused H_out state; cannot safely resume")
+        if int(done_rows) >= self.B_shard:
+            raw_fin = ckpt_extra.get("hout_final_files")
+            if not isinstance(raw_fin, dict):
+                raise FisherSensitivityError("fisher chunk checkpoint missing hout_final_files at done_rows == B")
+            for fname, want_sha in raw_fin.items():
+                fp = self.out_dir / fname
+                if not fp.is_file() or file_sha256(fp) != want_sha:
+                    raise FisherSensitivityError(f"fused hout final file {fp} missing or corrupted on resume")
+                self.final_files[str(fname)] = str(want_sha)
+            return
+
+        tag = ckpt_extra.get("hout_done_tag")
+        raw_shas = ckpt_extra.get("hout_carry_shas")
+        if not isinstance(tag, str) or not isinstance(raw_shas, dict):
+            raise FisherSensitivityError("fisher chunk checkpoint has malformed fused H_out carry state")
+        expected_keep: set[str] = set()
+        restored: dict[int, str] = {}
+        for k_str, want_sha in raw_shas.items():
+            li = int(k_str)
+            fname = f"{tag}_layer{li:03d}.pt"
+            fp = self.carry_dir / fname
+            if not fp.is_file():
+                raise FisherSensitivityError(f"fused hout carry file missing on resume: {fp}")
+            got_sha = file_sha256(fp)
+            if got_sha != want_sha:
+                raise FisherSensitivityError(
+                    f"fused hout carry file SHA-256 mismatch on resume ({fp}): expected {want_sha}, got {got_sha}"
+                )
+            restored[li] = str(want_sha)
+            expected_keep.add(fname)
+        # Clean any uncommitted carry files left behind by a crashed chunk.
+        if self.carry_dir.is_dir():
+            for fp in self.carry_dir.iterdir():
+                if fp.is_file() and fp.name not in expected_keep:
+                    fp.unlink(missing_ok=True)
+        self.committed_tag = tag
+        self.committed_shas = restored
+
+    def begin_chunk(self, c0: int, c1: int, B: int, sched: list[tuple[int, int]]) -> None:
+        self._chunk_c0 = int(c0)
+        self._chunk_c1 = int(c1)
+        self._chunk_is_last = (int(c1) >= int(B))
+        self._chunk_rem_visits = {}
+        for l_i, _ in sched:
+            self._chunk_rem_visits[int(l_i)] = self._chunk_rem_visits.get(int(l_i), 0) + 1
+        self._pending_carry_shas = {}
+        self._loop_carry = {}
+
+    def begin_layer(self, layer_idx: int, layer_mod: nn.Module) -> None:
+        li = int(layer_idx)
+        lin = [
+            (n, m)
+            for n, m in layer_mod.named_modules()
+            if isinstance(m, nn.Linear) and _keep_dense_linear(self.arch, li, n, self.wm_groups, "off")
+        ]
+        self._cur_layer = li
+        self._cur_linears = lin
+        self._cur_names = [n for n, _ in lin]
+        self._cur_dense = {}
+
+    def attach_microbatch_hooks(
+        self,
+        cur_p_box: list[int],
+        vm_mb_dev: torch.Tensor | None,
+        *,
+        has_pad: bool,
+    ) -> list[Any]:
+        """Register forward/backward ``H_out`` hooks for the active layer on one micro-batch."""
+        if not self._cur_linears:
+            return []
+        rm_flat = vm_mb_dev.reshape(-1).to(dtype=torch.bool) if (has_pad and vm_mb_dev is not None) else None
+        dense_acc = self._cur_dense
+        sums = self.sums
+        handles: list[Any] = []
+
+        for name, mod in self._cur_linears:
+            def _make_fwd(loc_name: str):
+                def _fh(_m, _inp, out):
+                    if not (torch.is_tensor(out) and out.requires_grad):
+                        return
+
+                    def _bh(grad: torch.Tensor) -> None:
+                        if cur_p_box[0] < 0:
+                            return
+                        g2 = grad.detach().reshape(-1, grad.shape[-1])
+                        if rm_flat is not None:
+                            rm = rm_flat if rm_flat.device == g2.device else rm_flat.to(g2.device)
+                            if rm.numel() == g2.shape[0]:
+                                g2 = g2[rm]
+                            elif rm.numel() > 0 and g2.shape[0] % rm.numel() == 0:
+                                g2 = g2[rm.repeat_interleave(g2.shape[0] // rm.numel())]
+                        if g2.shape[0] == 0:
+                            if loc_name not in dense_acc:
+                                dense_acc[loc_name] = torch.zeros(
+                                    (grad.shape[-1], grad.shape[-1]), dtype=torch.float32, device=grad.device
+                                )
+                            return
+                        acc = dense_acc.get(loc_name)
+                        if acc is None:
+                            acc = dense_acc[loc_name] = torch.zeros(
+                                (g2.shape[1], g2.shape[1]), dtype=torch.float32, device=g2.device
+                            )
+                        syrk_add_inplace(acc, g2, sums)
+
+                    out.register_hook(_bh)
+                return _fh
+            handles.append(mod.register_forward_hook(_make_fwd(name)))
+        return handles
+
+    def end_layer(self, layer_idx: int) -> None:
+        """Finalize active-layer ``H_out``, pack upper-triangle, free GPU memory, and write carry or final file."""
+        li = int(layer_idx)
+        if self._cur_layer != li:
+            raise FisherSensitivityError(f"fused hout end_layer({li}) does not match active layer {self._cur_layer}")
+        names = list(self._cur_names)
+        dense_gpu = self._cur_dense
+        self._cur_layer = None
+        self._cur_linears = []
+        self._cur_names = []
+        self._cur_dense = {}
+
+        try:
+            missing = [n for n in names if n not in dense_gpu]
+            if missing:
+                raise FisherSensitivityError(f"fused hout layer {li}: no gradient reached linear(s) {missing}")
+            if names:
+                fin_flags = [
+                    torch.isfinite(dense_gpu[n]).all()
+                    for n in names
+                    if torch.is_tensor(dense_gpu[n]) and dense_gpu[n].is_floating_point()
+                ]
+                if fin_flags and not bool(torch.stack(fin_flags).all().item()):
+                    for n in names:
+                        if not bool(torch.isfinite(dense_gpu[n]).all().item()):
+                            raise FisherSensitivityError(f"fused hout layer {li}: non-finite statistic for {n}")
+            packed_dense, triu_dims = _pack_and_free_dense(dense_gpu, names)
+        finally:
+            dense_gpu.clear()
+
+        rec: dict[str, Any] = {"dense": packed_dense}
+        if triu_dims:
+            rec[HOUT_DENSE_TRIU_KEY] = triu_dims
+
+        # Fold any earlier loop-visit partial within this same chunk.
+        if li in self._loop_carry:
+            prev_p, prev_sha = self._loop_carry.pop(li)
+            prev_rec = _load_verified_torch(prev_p, prev_sha)
+            rec = _add_packed_records_inplace(prev_rec, rec)
+            prev_p.unlink(missing_ok=True)
+
+        rem = max(0, self._chunk_rem_visits.get(li, 1) - 1)
+        self._chunk_rem_visits[li] = rem
+        if rem > 0:
+            self.carry_dir.mkdir(parents=True, exist_ok=True)
+            lp = self.carry_dir / f"r{self._chunk_c1}_loop{rem}_layer{li:03d}.pt"
+            lsha = atomic_hash_torch_save(rec, lp, fsync=False)
+            self._loop_carry[li] = (lp, lsha)
+            del rec
+            return
+
+        # Last visit of layer li in this chunk: fold committed carry from prior chunk if present.
+        if self.committed_tag is not None and li in self.committed_shas:
+            prev_fp = self.carry_dir / f"{self.committed_tag}_layer{li:03d}.pt"
+            prev_rec = _load_verified_torch(prev_fp, self.committed_shas[li])
+            rec = _add_packed_records_inplace(prev_rec, rec)
+
+        if not self._chunk_is_last:
+            self.carry_dir.mkdir(parents=True, exist_ok=True)
+            cp = self.carry_dir / f"r{self._chunk_c1}_layer{li:03d}.pt"
+            csha = atomic_hash_torch_save(rec, cp, fsync=False)
+            self._pending_carry_shas[li] = csha
+        else:
+            if self.sh_num == 1:
+                _scale_packed_record_inplace(rec, float(self.n_probes))
+            fname = f"layer{li:03d}.pt"
+            fsha = atomic_hash_torch_save(rec, self.out_dir / fname, fsync=False)
+            self.final_files[fname] = fsha
+        del rec
+
+    def ckpt_extra_for_chunk(self) -> dict[str, Any]:
+        if self._chunk_is_last:
+            return {"hout_final_files": dict(self.final_files)}
+        return {
+            "hout_done_tag": f"r{self._chunk_c1}",
+            "hout_carry_shas": {str(k): v for k, v in sorted(self._pending_carry_shas.items())},
+        }
+
+    def commit_chunk_after_ckpt(self) -> None:
+        """Delete superseded prior-chunk carry files ONLY after ``chunk_ckpt`` has committed atomically."""
+        old_tag = self.committed_tag
+        if old_tag is not None and self.carry_dir.is_dir():
+            for li in list(self.committed_shas.keys()):
+                (self.carry_dir / f"{old_tag}_layer{li:03d}.pt").unlink(missing_ok=True)
+        if not self._chunk_is_last:
+            self.committed_tag = f"r{self._chunk_c1}"
+            self.committed_shas = dict(self._pending_carry_shas)
+        else:
+            self.committed_tag = None
+            self.committed_shas = {}
+        self._pending_carry_shas = {}
+
+    def cleanup_layer_on_error(self) -> None:
+        self._cur_dense.clear()
+        self._cur_linears.clear()
+        self._cur_names.clear()
+        self._cur_layer = None
+
+    def finalize(self) -> Path:
+        """Write atomic ``manifest.json`` (single shard) or ``hout_shard_manifest.json`` (multi-shard) and prune carry."""
+        expected_files = [f"layer{l:03d}.pt" for l in range(self.n_layers)]
+        missing = [f for f in expected_files if f not in self.final_files or not (self.out_dir / f).is_file()]
+        if missing:
+            raise FisherSensitivityError(f"fused hout missing finalized layer file(s): {missing[:4]}")
+        files_sorted = {f: self.final_files[f] for f in expected_files}
+        commit = converter_commit()
+        arith_desc = (
+            f"fused Hutchinson-Fisher H_out (P={self.n_probes} Rademacher probes, "
+            f"sums={self.sums}, routed experts omitted)"
+        )
+
+        if self.sh_num == 1:
+            sig: dict[str, Any] = {
+                "builder": FISHER_HOUT_BUILDER,
+                "version": FISHER_HOUT_VERSION,
+                "estimator": FISHER_HOUT_ESTIMATOR,
+                "probes": self.n_probes,
+                "labels_k": 1,
+                "model": self.model_identity,
+                "text": dict(self.full_text_rec),
+                "rows": self.B_all,
+                "seq_len": self.S,
+                "seed": self.seed,
+                "rows_sha256": self.full_rows_sha,
+            }
+            man: dict[str, Any] = {
+                "builder": FISHER_HOUT_BUILDER,
+                "version": FISHER_HOUT_VERSION,
+                "estimator": FISHER_HOUT_ESTIMATOR,
+                "probes": self.n_probes,
+                "labels_k": 1,
+                "probe_scaled": True,
+                "model": self.model_identity,
+                "text": dict(self.full_text_rec),
+                "rows": self.B_all,
+                "seq_len": self.S,
+                "seed": self.seed,
+                "rows_sha256": self.full_rows_sha,
+                "row0": 0,
+                "files": files_sorted,
+                "commit": commit,
+                "labels": {
+                    "trunk": (
+                        f"row r: P={self.n_probes} Rademacher Hutchinson Fisher probes "
+                        f"v_t = sqrt(p_t)*xi - <sqrt(p_t), xi>*p_t (seed + 1009 * r), averaged by 1/{self.n_probes}"
+                    ),
+                    "mtp": None,
+                },
+                "arithmetic": arith_desc,
+                "signature": sig,
+            }
+            if self.full_kl_sha is not None:
+                sig["kl_mask_sha256"] = man["kl_mask_sha256"] = self.full_kl_sha
+            if self.full_vm_sha is not None:
+                sig["valid_mask_sha256"] = man["valid_mask_sha256"] = self.full_vm_sha
+            if self.wm_sha is not None:
+                sig["width_map_sha256"] = man["width_map_sha256"] = self.wm_sha
+            if self.arith:
+                sig["arith"] = man["arith"] = dict(self.arith)
+            target = self.out_dir / "manifest.json"
+            atomic_write_json(target, man, indent=1)
+        else:
+            shard_man: dict[str, Any] = {
+                "builder": FISHER_HOUT_BUILDER,
+                "version": FISHER_HOUT_VERSION,
+                "estimator": FISHER_HOUT_ESTIMATOR,
+                "probes": self.n_probes,
+                "labels_k": 1,
+                "probe_scaled": False,
+                "shard": self.sh_idx,
+                "num_shards": self.sh_num,
+                "model": self.model_identity,
+                "text": dict(self.full_text_rec),
+                "rows": self.B_shard,
+                "total_rows": self.B_all,
+                "seq_len": self.S,
+                "seed": self.seed,
+                "rows_sha256": self.shard_rows_sha,
+                "full_rows_sha256": self.full_rows_sha,
+                "row_global_ids": list(self.my_pos),
+                "n_layers": self.n_layers,
+                "files": files_sorted,
+                "commit": commit,
+                "arithmetic": arith_desc,
+                "arith": dict(self.arith) if self.arith else None,
+                "kl_mask_sha256": self.full_kl_sha,
+                "valid_mask_sha256": self.full_vm_sha,
+                "width_map_sha256": self.wm_sha,
+            }
+            target = self.out_dir / SHARD_MANIFEST_NAME
+            atomic_write_json(target, shard_man, indent=1)
+
+        shutil.rmtree(self.carry_dir, ignore_errors=True)
+        return target
+
+
+def finalize_empty_shard_hout(
+    out_dir: Path | str,
+    *,
+    sh_idx: int,
+    sh_num: int,
+    n_probes: int,
+    seed: int,
+    ids_all: torch.Tensor,
+    text_dir: Path | str,
+    n_layers: int,
+    sums: str = DEFAULT_HOUT_SUMS,
+    width_map: Path | str | None = None,
+    kl_mask_all: torch.Tensor | None = None,
+    valid_mask_all: torch.Tensor | None = None,
+) -> Path:
+    """Write a valid zero-row shard manifest when a multi-GPU shard receives 0 rows."""
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    _, wm_sha = _load_width_map_groups(width_map)
+    ids_cpu = ids_all.detach().cpu().contiguous()
+    doc: dict[str, Any] = {
+        "builder": FISHER_HOUT_BUILDER,
+        "version": FISHER_HOUT_VERSION,
+        "estimator": FISHER_HOUT_ESTIMATOR,
+        "probes": int(n_probes),
+        "labels_k": 1,
+        "probe_scaled": False,
+        "shard": int(sh_idx),
+        "num_shards": int(sh_num),
+        "model": None,
+        "text": _build_text_record(text_dir, ids_cpu),
+        "rows": 0,
+        "total_rows": int(ids_cpu.shape[0]),
+        "seq_len": int(ids_cpu.shape[1]),
+        "seed": int(seed),
+        "rows_sha256": ids_sha256(ids_cpu[:0]),
+        "full_rows_sha256": ids_sha256(ids_cpu),
+        "row_global_ids": [],
+        "n_layers": int(n_layers),
+        "files": {},
+        "commit": converter_commit(),
+        "arith": arith_record("off", sums) or None,
+        "kl_mask_sha256": _kl_mask_sha256(kl_mask_all) if kl_mask_all is not None else None,
+        "valid_mask_sha256": (
+            _mask_sha256(valid_mask_all)
+            if (valid_mask_all is not None and not bool(valid_mask_all.all().item()))
+            else None
+        ),
+        "width_map_sha256": wm_sha,
+    }
+    target = out_p / SHARD_MANIFEST_NAME
+    atomic_write_json(target, doc, indent=1)
+    return target
+
+
+def _resolve_shard_hout_dir(raw: str | Path) -> Path:
+    p = Path(raw)
+    if (p / SHARD_MANIFEST_NAME).is_file():
+        return p
+    if (p / "hout" / SHARD_MANIFEST_NAME).is_file():
+        return p / "hout"
+    if p.is_file():
+        try:
+            sdoc = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(sdoc, dict) and sdoc.get("emit_hout_dir"):
+                cand = Path(sdoc["emit_hout_dir"])
+                if (cand / SHARD_MANIFEST_NAME).is_file():
+                    return cand
+        except (OSError, json.JSONDecodeError):
+            pass
+    elif p.is_dir():
+        cands = sorted(p.glob("shard_*_of_*.json"))
+        if cands:
+            try:
+                sdoc = json.loads(cands[0].read_text(encoding="utf-8"))
+                if isinstance(sdoc, dict) and sdoc.get("emit_hout_dir"):
+                    cand = Path(sdoc["emit_hout_dir"])
+                    if (cand / SHARD_MANIFEST_NAME).is_file():
+                        return cand
+            except (OSError, json.JSONDecodeError):
+                pass
+    raise FisherSensitivityError(f"merge_fisher_hout_shards: no {SHARD_MANIFEST_NAME} found under {p}")
+
+
+def _merge_one_layer_file(
+    out_dir: Path,
+    fname: str,
+    shard_dirs: list[Path],
+    shas: list[str],
+    scale_denom: float,
+    prune_shards: bool,
+) -> tuple[str, str]:
+    acc: dict[str, Any] | None = None
+    for sdir, want_sha in zip(shard_dirs, shas):
+        rec = _load_verified_torch(sdir / fname, want_sha)
+        if acc is None:
+            acc = rec
+        else:
+            acc = _add_packed_records_inplace(acc, rec)
+    assert acc is not None
+    if scale_denom != 1.0:
+        _scale_packed_record_inplace(acc, scale_denom)
+    sha = atomic_hash_torch_save(acc, out_dir / fname, fsync=bool(prune_shards))
+    if prune_shards:
+        for sdir in shard_dirs:
+            (sdir / fname).unlink(missing_ok=True)
+    return fname, sha
+
+
+def merge_fisher_hout_shards(
+    shard_inputs: list[str | Path],
+    out_dir: Path | str,
+    *,
+    procs: int | None = None,
+    prune_shards: bool = False,
+) -> dict[str, Any]:
+    """Sum per-shard fused Hutchinson ``H_out`` files into one ``HoutSource``-compatible directory."""
+    if not shard_inputs:
+        raise FisherSensitivityError("merge_fisher_hout_shards: no shard inputs provided")
+    pairs: list[tuple[Path, dict[str, Any]]] = []
+    for raw in shard_inputs:
+        hdir = _resolve_shard_hout_dir(raw)
+        try:
+            man = json.loads((hdir / SHARD_MANIFEST_NAME).read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as e:
+            raise FisherSensitivityError(f"merge_fisher_hout_shards: unreadable {hdir / SHARD_MANIFEST_NAME}: {e}") from None
+        if not isinstance(man, dict) or man.get("builder") != FISHER_HOUT_BUILDER:
+            raise FisherSensitivityError(f"merge_fisher_hout_shards: {hdir} has unexpected builder {man.get('builder')!r}")
+        pairs.append((hdir, man))
+
+    pairs.sort(key=lambda item: int(item[1].get("shard", 0)))
+    n_expected = int(pairs[0][1].get("num_shards") or len(pairs))
+    seen_ids = [int(m.get("shard", -1)) for _, m in pairs]
+    if seen_ids != list(range(n_expected)):
+        raise FisherSensitivityError(f"merge_fisher_hout_shards: expected shard IDs 0..{n_expected - 1}, got {seen_ids}")
+
+    non_empty = [(d, m) for d, m in pairs if int(m.get("rows") or 0) > 0]
+    if not non_empty:
+        raise FisherSensitivityError("merge_fisher_hout_shards: all shards have 0 rows")
+
+    ref_dir, ref = non_empty[0]
+    all_gids: list[int] = []
+    for d, m in pairs:
+        for k in (
+            "version", "estimator", "probes", "seq_len", "seed", "total_rows",
+            "full_rows_sha256", "arith", "kl_mask_sha256", "valid_mask_sha256", "width_map_sha256",
+        ):
+            if pathfree(m.get(k)) != pathfree(ref.get(k)):
+                raise FisherSensitivityError(f"merge_fisher_hout_shards: {d} mismatch on {k!r}")
+        all_gids.extend(int(x) for x in (m.get("row_global_ids") or []))
+
+    for d, m in non_empty[1:]:
+        if pathfree(m.get("model")) != pathfree(ref.get("model")):
+            raise FisherSensitivityError(f"merge_fisher_hout_shards: {d} model identity mismatch")
+        if bool(m.get("probe_scaled", False)) != bool(ref.get("probe_scaled", False)):
+            raise FisherSensitivityError(f"merge_fisher_hout_shards: {d} probe_scaled mismatch")
+        if sorted(m.get("files") or {}) != sorted(ref.get("files") or {}):
+            raise FisherSensitivityError(f"merge_fisher_hout_shards: {d} layer file list mismatch")
+
+    total_rows = int(ref["total_rows"])
+    if sorted(all_gids) != list(range(total_rows)):
+        raise FisherSensitivityError(
+            f"merge_fisher_hout_shards: global row IDs do not cover 0..{total_rows - 1} cleanly"
+        )
+
+    out_p = Path(out_dir)
+    out_p.mkdir(parents=True, exist_ok=True)
+    n_probes = int(ref["probes"])
+    scale_denom = 1.0 if bool(ref.get("probe_scaled", False)) else float(n_probes)
+    fnames = sorted(ref["files"].keys())
+    active_dirs = [d for d, _ in non_empty]
+    jobs = [(fn, [m["files"][fn] for _, m in non_empty]) for fn in fnames]
+
+    eff_workers = min(4, max(1, os.cpu_count() or 1)) if procs is None else max(1, int(procs))
+    max_workers = min(eff_workers, max(1, len(jobs)))
+    merged_files: dict[str, str] = {}
+    if max_workers <= 1:
+        for fn, shas in jobs:
+            _, sha = _merge_one_layer_file(out_p, fn, active_dirs, shas, scale_denom, prune_shards)
+            merged_files[fn] = sha
+    else:
+        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-merge") as ex:
+            futs = [
+                ex.submit(_merge_one_layer_file, out_p, fn, active_dirs, shas, scale_denom, prune_shards)
+                for fn, shas in jobs
+            ]
+            try:
+                for fut in as_completed(futs):
+                    fn, sha = fut.result()
+                    merged_files[fn] = sha
+            except BaseException:
+                for fut in futs:
+                    fut.cancel()
+                raise
+
+    files_sorted = {fn: merged_files[fn] for fn in fnames}
+    sig: dict[str, Any] = {
+        "builder": FISHER_HOUT_BUILDER,
+        "version": FISHER_HOUT_VERSION,
+        "estimator": FISHER_HOUT_ESTIMATOR,
+        "probes": n_probes,
+        "labels_k": 1,
+        "model": ref["model"],
+        "text": dict(ref["text"]),
+        "rows": total_rows,
+        "seq_len": int(ref["seq_len"]),
+        "seed": int(ref["seed"]),
+        "rows_sha256": ref["full_rows_sha256"],
+    }
+    man_out: dict[str, Any] = {
+        "builder": FISHER_HOUT_BUILDER,
+        "version": FISHER_HOUT_VERSION,
+        "estimator": FISHER_HOUT_ESTIMATOR,
+        "probes": n_probes,
+        "labels_k": 1,
+        "probe_scaled": True,
+        "model": ref["model"],
+        "text": dict(ref["text"]),
+        "rows": total_rows,
+        "seq_len": int(ref["seq_len"]),
+        "seed": int(ref["seed"]),
+        "rows_sha256": ref["full_rows_sha256"],
+        "row0": 0,
+        "files": files_sorted,
+        "shards": [
+            {"shard": int(m["shard"]), "rows": int(m["rows"]), "commit": m.get("commit"), "files": m.get("files", {})}
+            for _, m in pairs
+        ],
+        "commit": converter_commit(),
+        "labels": {
+            "trunk": (
+                f"row r: P={n_probes} Rademacher Hutchinson Fisher probes "
+                f"v_t = sqrt(p_t)*xi - <sqrt(p_t), xi>*p_t (seed + 1009 * r), averaged by 1/{n_probes}"
+            ),
+            "mtp": None,
+        },
+        "arithmetic": f"{ref.get('arithmetic', '')}; shards summed in rank order (merge)",
+        "signature": sig,
+    }
+    for opt in ("kl_mask_sha256", "valid_mask_sha256", "width_map_sha256"):
+        if ref.get(opt) is not None:
+            sig[opt] = man_out[opt] = ref[opt]
+    if ref.get("arith"):
+        sig["arith"] = man_out["arith"] = dict(ref["arith"])
+
+    atomic_write_json(out_p / "manifest.json", man_out, indent=1)
+    if prune_shards:
+        for d, _ in pairs:
+            (d / SHARD_MANIFEST_NAME).unlink(missing_ok=True)
+            shutil.rmtree(d / ".fisher_hout_carry", ignore_errors=True)
+    return {"path": str(out_p), "manifest": man_out}
+
+
+def add_fisher_hout_cli_args(parser: argparse.ArgumentParser) -> None:
+    """Register ``--emit-hout`` / ``--hout-sums`` / ``--hout-width-map`` on ``fisher_sens`` CLI."""
+    parser.add_argument("--emit-hout", default=None, metavar="DIR", help="Emit fused H_out matrices into DIR during backward")
+    parser.add_argument("--hout-sums", default=DEFAULT_HOUT_SUMS, choices=list(SUM_MODES), help="Fused H_out Gram arithmetic")
+    parser.add_argument("--hout-width-map", default=None, metavar="FILE", help="Optional width-map JSON to skip exact/plain8 H_out")
+
+
+def configure_multigpu_hout(a: argparse.Namespace, shards: list[dict], merge_argv: list[str]) -> None:
+    """Wire ``--emit-hout`` into per-shard worker args and the multi-GPU merge command."""
+    if not getattr(a, "emit_hout", None):
+        return
+    extra: list[str] = []
+    if getattr(a, "hout_sums", DEFAULT_HOUT_SUMS) != DEFAULT_HOUT_SUMS:
+        extra += ["--hout-sums", str(a.hout_sums)]
+    if getattr(a, "hout_width_map", None):
+        extra += ["--hout-width-map", str(a.hout_width_map)]
+    for sh in shards:
+        sh["argv"] = [*sh["argv"], *extra, "--emit-hout", str(Path(sh["out"]) / "hout")]
+    merge_argv += ["--emit-hout", str(a.emit_hout)]
