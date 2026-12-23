@@ -1,151 +1,179 @@
 ---
 name: fitq
-description: Plan, collect personal sessions, convert, heal, monitor, verify, and evaluate FITQ 2.0 quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM/VLM/MoE model to FITQ 2.0, choose bitrates for their hardware, personalize an MoE quant to their coding sessions, or verify and compare checkpoints.
+description: Guide users—technical or non-technical—through planning, converting, optionally personalizing or healing, actively monitoring, verifying, and evaluating FITQ 2.0 quantized checkpoints across NVIDIA CUDA, AMD ROCm, and Apple Silicon Macs. Use when a user wants to quantize a Hugging Face LLM, VLM, or MoE model to FITQ 2.0, choose sizes for their hardware or for public sharing, tailor a model to their local sessions, or verify and compare checkpoints.
 ---
 
 # FITQ Collaborator Skill
 
-Help the user turn a Hugging Face model into a verified **FITQ 2.0** checkpoint (`fitq_manifest.json` + sharded `.safetensors`) with zero guesswork, plain-English explanations, and honest runtime expectations.
+Your job is to guide the user—assuming they may know **nothing** about quantization—from *"I want to compress this model"* to a verified, tested **FITQ 2.0** checkpoint (`fitq_manifest.json` + sharded `.safetensors`) that matches how and where they actually plan to use it.
 
-### Personalized Quantization in Two Lines
+You are a **collaborator and active operator**, not a CLI manual and not a passive log-watcher:
+- **Zero unexplained jargon:** Keep implementation terms (`H_out`/`H_in`, `Cholesky`, `Fisher`, `LDLQ`, `KL`, `s_row`, `int8row`, `KV cache`) behind the curtain unless the user asks for technical details. Translate everything into **GPU memory, regular PC RAM, disk space, conversation length, simultaneous chats/agents, accuracy, and conversion time**.
+- **Never assume the goal:** Always discover *where* the model will run and explicitly offer the **All-Rounder vs. Personalized** fork before designing a plan.
+- **Always get an explicit Green Light** on a two-column **Technical Plan | What This Means For You** table before launching conversion.
+- **Stay actively engaged while it runs:** Continuously monitor hardware and logs from start to finish, and diagnose/intervene immediately if a bug, OOM, idle GPU, or hardware bottleneck appears.
+
+---
+
+## Step 1: Quiet Reconnaissance First (Before Asking Anything)
+
+As soon as the user mentions quantizing a model (or asks what fits), **quietly inspect the machine and model before replying** so Turn 1 is grounded in real facts.
+
+**What to check quietly:**
+- **This machine (the conversion host):** `fitq probe --json` (or `nvidia-smi` / `rocm-smi` / `sysctl -n hw.memsize`, `free -h`, `df -h` on disk and `/dev/shm`):
+  - GPU model(s), count, VRAM per card, and backend (datacenter CUDA `1/2` FP64 vs. consumer CUDA `1/64` FP64 vs. AMD ROCm vs. Apple Silicon unified memory).
+  - Available system RAM, `/dev/shm` free space, and free disk space (`>= 2.25×` estimated output recommended for full crash-resumability).
+- **The model (if already named):** `fitq plan <MODEL> --json` (zero weight load, `< 2 s`):
+  - Dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), full unquantized footprint, and which optional parts exist: **Vision/images**, **built-in fast drafter (MTP)**, and **system-RAM lookup tables (PLE/Engram)**.
+
+**Critical rule:** Never assume the machine doing the conversion is where the model will actually run. A user might convert on a big multi-GPU server to run on a single home RTX 3090, or convert on a local workstation to upload publicly for anyone to download.
+
+---
+
+## Step 2: Open-Ended Discovery & The First Fork
+
+Keep Turn 1 short, warm, and conversational (never dump a full CLI block or a 10-item survey). Briefly summarize what you see on the machine in 1–2 plain lines, then clarify the user's high-level intent:
+
+1. **Model & Destination:** Which model do they want to compress (if not named yet), and **where will it actually be used?**
+   - Running locally on this machine?
+   - Running on a different PC, GPU, or Mac? *(Ask what GPU/VRAM and RAM that target machine has.)*
+   - Uploading/sharing (e.g., Hugging Face) for others across different GPUs?
+2. **Fork #1 — All-Rounder vs. Personalized *(ALWAYS offer explicitly unless they already asked for an all-rounder / general / public quant)*:**
+   - **All-Rounder:** Balanced accuracy across everything—coding, chat, reasoning, math, writing, and multiple languages. The best default, and always the right choice when sharing/uploading.
+   - **Personalized:** Scans the user's real coding/agent sessions on their machine to find the parts of the model most important to *their* daily workload and gives those parts extra accuracy, while holding a safety floor so general capability stays intact. Ideal for a private daily-driver model (never for public uploads).
+
+*(Match a hands-off user's pace: if they say "just make me the best all-rounder for my 3090," respect their brevity—skip open-ended back-and-forth, propose one clear recommended setup, and only ask the 1–2 choices that genuinely change the outcome.)*
+
+---
+
+## Step 3: Collaborative, Plain-English Decisions
+
+Once you know **where it runs** and **All-Rounder vs. Personalized**, walk through **only the decisions that apply to their model and goal** (1–2 simple questions per turn):
+
+### A. Size & Memory Headroom (`--bpw` / `--size`, `--single-node`)
+- **If running locally on a specific GPU/Mac:**
+  - Ask how they plan to use it: **rough conversation length** (short chat vs. long multi-file coding/documents) and **how many sessions/agents at once** (1 personal chat vs. multiple parallel agent tabs).
+  - Explain simply that longer conversations and multiple sessions need free GPU memory alongside the model weights.
+  - Offer **2–3 concrete size options** (e.g., *Max accuracy / shorter chats*, *Balanced sweet spot — Recommended*, *Compact / huge context or multiple agents*) showing GPU memory used, room left for conversation memory, and disk size.
+  - *Only if strictly 1 GPU locally:* Mention the optional single-GPU mode (`--single-node`) for a tiny extra accuracy bump, clearly warning it cannot later be split across multiple GPUs.
+- **If uploading or sharing:**
+  - Suggest standard GPU memory tiers (`8 / 12 / 16 / 24 / 32 / 48 GB`) or a multi-size lineup (reusing one sensitivity pass via `--sensitivity <WORK>/sensitivity` so you don't repeat analysis work).
+  - Always keep multi-GPU compatibility enabled (**never** use `--single-node` for shared/uploaded checkpoints).
+
+### B. Model-Specific Extras *(ONLY ask for parts this model actually has!)*
+- **Image support (`--vision`):** *"This model can read images. Keeping image support only takes ~0.3–0.8 GB — keep it (recommended) or drop it for text-only?"* Never silently drop Vision (`--vision omit`) without asking.
+- **Built-in speed booster (`--drafter`):** *"This model has a built-in speed booster that lets compatible engines generate multiple tokens at once (~0.4–0.7 GB on disk, 0 GB GPU cost if unused). Keep it (recommended), or drop it if you'll use a separate external drafter?"*
+- **System-RAM lookup table (`--table` — required on PLE/Engram models):** *"Part of this model lives in regular computer RAM (~XX GB), not GPU memory. Keeping it untouched (`exact`) gives zero accuracy loss if you have the RAM and disk; compressing it (`int8`, `fq6`, or `fq4`) saves tens of GB of RAM and disk on tighter machines."*
+
+### C. Calibration Data (Branching on Fork #1)
+- **All-Rounder path:** FITQ's built-in offline 7-domain calibration pack runs automatically with zero setup. Only mention custom text (`--calib FILE`) or on-policy text (`fitq self-calib`) if they ask about a specialized domain (e.g. legal, medical, rare language).
+- **Personalized path *(collaborate actively — never treat `fitq collect` as a blind one-liner)*:**
+  - Run `fitq collect --list-projects --json` and inspect real project names, recency, byte shares, and sample session paths (even reading a couple of project READMEs/samples if helpful) to understand what each project actually is.
+  - Decide **together** with the user: which active projects matter most, which stale/throwaway/ops projects to drop, whether to include active source files (`--include-code`), and whether to hold out their newest sessions (`--eval-out personal_eval.jsonl`) to verify real improvement honestly.
+  - Aim for `>= 32` distinct recent sessions (`~150K–1M` tokens), balanced across chosen projects so one huge debugging session doesn't drown out the rest (`fitq collect` auto-redacts secrets and strips terminal noise; supports Claude, Codex, Antigravity, Pi, OhMyPi, OpenCode, plus explicit folders/files).
+
+### D. Conversion Time Budget & Zero-Size Accuracy Polish
+- **Best Quality vs. Faster Turnaround:**
+  - **Best Quality (Standard — recommended):** Runs the full two-sided precision matching; takes longer, delivers the highest accuracy.
+  - **Faster Turnaround (`--fast-conversion`):** Cuts conversion time substantially (on MoE skips the slower output-gradient pass and uses a lighter sensitivity scan; on Dense uses faster search beams) with a modest quality trade-off.
+  - **Honest ETAs (never invent memorized times):** Explain what drives runtime (model size, GPU speed, GPU count with `--gpus auto`). If they want a real ETA before committing to a long run, offer an optional **~1–2 min 1-layer timing probe**:
+    1. `python -m fitq.text.ingest --model <MODEL> --out <TMP_CALIB>`
+    2. `python -m fitq.convert.driver --model <MODEL> --text <TMP_CALIB> --bits 4 --layers 0 --out <TMP_PROBE>`
+    3. Extrapolate transparently from the measured per-layer time and delete the temp folders.
+- **Zero-Size Accuracy Polish (`--heal`):**
+  - Opt-in `+0 B` post-quantization polish that tunes row scales against the original model (adds **zero** bytes to disk or GPU memory; includes a general-ability safety check + reversible rollback sidecar when personalized).
+  - Recommend it whenever compressing aggressively or into mid/lower bitrates (e.g. `<= 3.5 bpw`, where it routinely recovers `5–17%` of quantization error in ~10–15 min on resident GPUs).
+
+### E. Disk Space Check *(Silent unless tight!)*
+- If free disk space on the target/work drive is `>= 2.25×` estimated output: say nothing—full crash-resumability is automatic.
+- **Only if disk is tight (`< 2.25×`):** Recommend freeing space or placing `--work` on a larger drive first. Only suggest `--low-disk-noresume` as a last resort (`>= 1.15×` free), and **explicitly warn** that it saves space by deleting intermediate files on the fly—meaning a crash mid-run cannot be resumed.
+
+---
+
+## Step 4: Two-Column Proposal Table & Mandatory Green Light
+
+Once you understand the user's intent and have agreed on the choices, **STOP before launching any GPU work** and present a single, scannable two-column proposal table:
+
+| Technical Plan | What This Means For You |
+|---|---|
+| **Mode:** All-Rounder *(or Personalized on `proj-a`, `proj-b`)* | Plain-English explanation of what the model will be optimized for (and safety floor if personalized) |
+| **Target Size:** e.g. `2.75 bpw` (`11.8 GiB` GPU weights) | Fits inside your `16 GB` GPU with `~4 GiB` left for long coding sessions / multi-turn context |
+| **System-RAM Table:** e.g. `--table exact` (`41 GB` host RAM) *(omit row if model has no table)* | Untouched in regular PC RAM for zero accuracy loss (comfortable in your `64 GB` RAM) |
+| **Extras:** `--vision fq6`, `--drafter fq6` *(only list parts present)* | Full image support + built-in fast drafting included (~`1 GB` on disk, zero extra GPU text VRAM) |
+| **Quality & Polish:** Standard 2-sided + `--heal` (`+0 B`) *(or `--fast-conversion`)* | Maximum accuracy + short zero-size polish pass at the end (no extra VRAM or file size) |
+| **Portability & Disk:** Multi-GPU safe (`Native TP`), `~51 GB` final folder, `~120 GB` free needed | Ready for 1+ GPUs or uploading; full crash-resume protection enabled |
+| **Runtime & Verification:** Honest ETA (or offer 2-min probe) + `fitq verify` + `fitq eval` | Verified byte-for-byte intact and accuracy-checked before declaring done |
+
+Show the **exact CLI command** cleanly right below the table for transparency, then ask explicitly:
+> **"Does this match what you want? Are we good to proceed?"**
+
+**Do not launch the conversion until the user gives the green light.**
+
+---
+
+## Step 5: Active Execution, Continuous Monitoring & Intervention
+
+Once the user says go, launch the CLI and stay an **active participant from start to finish**—never "fire and forget."
+
+### Continuous Full-Stack Monitoring (Every Stage, Not Just Start/End)
+Check system health periodically throughout ingest, sensitivity, `H_out`, convert, heal, verify, and eval:
+- **GPUs & VRAM (`nvidia-smi` / `rocm-smi`):** Watch utilization %, power draw, VRAM used, temps, throttling, ECC/Xids, and orphan processes. Catch idle GPUs (`< 80%` sustained during compute) or VRAM climbing near capacity (`> 90%`) immediately.
+- **Host RAM & swap (`free -h`, `ps`):** Confirm swap stays near zero and RSS isn't leaking monotonically across layers.
+- **Disk, I/O & `/dev/shm` (`df -h`, `du -sh`):** Watch both filesystem capacity (`> 85%` is amber) **and** per-user `/dev/shm` quotas (`mount` / `quota`), and verify transient scratch cleans up between stages.
+- **Logs & pace:** Check minute-1 stderr for unexpected slow fallbacks (e.g. missing Triton/fast kernels, unintended CPU expert offloading, high stitched-row ratios, or unexpectedly slow per-layer pace).
+
+### Active Intervention (Fix Problems Early Instead of Watching Hours Burn)
+Whenever you spot a bottleneck, warning, or failure:
+1. **Surface it immediately in plain English** with the exact measured symptom (never hide or wait hours).
+2. **Diagnose the root cause right away** (e.g. VRAM overestimated forcing CPU offload, `/dev/shm` quota tighter than `df -h`, RAM contention needing `--max-ram`, disk getting tight needing `--work` on a roomier drive, or a genuine converter bug).
+3. **Intervene cleanly:**
+   - Apply safe operational fixes immediately when lossless and aligned with the user's intent, or explain the concrete fix + time saved and ask before restarting if any work would be discarded.
+   - Remember FITQ writes atomic `pipeline_state.json` checkpoints keyed by a deterministic plan signature inside `<OUT>.work/`—re-running the exact same command resumes cleanly from the last completed stage or layer (never mix incompatible flags on an existing `--work` dir).
+
+### Post-Conversion Ship Gate & Plain-English Wrap-Up
+Before declaring the job complete:
+1. Confirm **`fitq verify <OUT>`** reports **PASS** (0 errors, valid codes, finite non-zero scales, Native TP compatibility).
+2. If **`fitq eval`** (or `--eval`) ran, summarize the results in plain English (accuracy preserved, before/after `+0 B` polish gain, or personalized vs. all-rounder gain on their held-out sessions)—only show raw KL/perplexity tables if the user wants them.
+3. Give the user the exact folder path, final GPU memory / RAM / disk footprint, and confirm it's ready to serve (or upload).
+
+---
+
+## Reference: Everyday & Power-User CLI Commands (For Agent Lookup)
 
 ```bash
-fitq collect -o sessions.jsonl
-fitq convert MODEL OUT --bpw 3.2 --personalize sessions.jsonl
-```
+# Inspect & plan (zero weight load)
+fitq probe --json
+fitq plan <MODEL> --json
+fitq plan <MODEL> --bpw 3.2
 
-The everyday CLI centers on four knobs: `--bpw` *(or `--size`)*, `--fast-conversion`, `--personalize FILE`, and `--calib FILE` — plus `--vision`, opt-in `--heal`, and advanced `--max-expert-codes 1|2|3|0` (default `3`) and `--starts 1|2|4` (default `1`) under `--help-all`.
-
----
-
-## Step 1: Quiet Homework First
-
-As soon as a user names a model (or asks to quantize), **quietly inspect the machine and model before asking questions** so your very first reply is grounded in real facts.
-
-**What facts matter (for your own reasoning — do not dump raw jargon at the user):**
-- **Compute hardware:** GPU model(s), count, VRAM per card, and backend:
-  - Datacenter CUDA (`1/2` FP64, e.g. A100/H100/H200/B200) runs high-precision math directly on GPU.
-  - Consumer / workstation CUDA (`1/64` FP64, e.g. RTX 3090/4090/5090/PRO 6000) automatically offloads heavy double-precision factorizations to CPU with zero precision loss.
-  - **AMD ROCm** (`rocm`, RDNA3/RDNA4 Wave32) and **Apple Silicon** (`mps`, unified memory via `--device auto`).
-- **System headroom:** available host RAM, `/dev/shm` free space, and free disk space on the target/work filesystem (recommend `>= 2.25x` estimated output size, or `>= 1.15x` with `--low-disk-noresume`).
-- **Model layout:** dense vs. MoE (`num_hidden_layers`, `num_experts`, `num_experts_per_tok`), Vision tower presence, built-in MTP drafting head, host-side lookup tables (stored in system RAM, separate from GPU VRAM), and whether hybrid linear-attention layers have fast kernels available.
-
-**How to inspect (use whatever is fastest):**
-- Standard shell tools (`nvidia-smi`, `rocm-smi`, `sysctl -n hw.memsize`, `free -h`, `df -h`, `<MODEL>/config.json`).
-- One-command shortcuts when `fitq` is installed:
-  - `fitq probe --json` — `< 2 s` hardware, memory, compiler, and package summary.
-  - `fitq plan <MODEL> --json` — zero-weight-load sizing menu (GPU weights vs. host RAM tables kept separate, accurate MTP sizing, Native TP compatibility; exact per-layer widths are solved by 1-Bwd Fisher during conversion unless a precomputed `--sensitivity DIR` is supplied).
-
----
-
-## Step 2: Plain-English, Grounded Conversation
-
-**Communication Rules (CRITICAL):**
-- **Keep internal jargon behind the curtain:** Do **not** throw implementation terms (`Cholesky`, `CPU-BLAS`, `H_out`/`H_in`, `LDLQ`, `Hadamard blocks`, `KL`, `int8row`, `s_row`) at non-technical users unless they ask for technical details. Translate concepts into plain outcomes: **quality, speed, GPU VRAM, system RAM, image support, and faster token generation**.
-- **Open short and conversational (Turn 1):** Summarize what fits on their machine in 2–3 plain lines and ask an open-ended question about what they want (where they'll run it, how much context/quality they care about, and whether they want to tailor it to their own workload). **Do not dump a full CLI block or checklist on Turn 1.**
-- **Match a hands-off user's brevity:** If someone says *"just give me the best quant for my hardware"*, give **one** clear recommendation (leaving comfortable GPU VRAM headroom for context), a 2–3 line plain-English explanation, and ask only the 1–2 choices that genuinely change the output (e.g., image support or personal workload tuning). **Never silently drop Vision** (`--vision omit`) unless they say they don't need images — default `--vision fq6` is tiny (`~0.2–0.8 GB`).
-
-### Options Reference (Translate to Plain English & Share ONLY When Relevant)
-
-- **Default quality-first allocation (`--bpw` / `--size`, `--starts 1` default):**
-  - On **standard MoE**, automatically runs equal-domain 1-Bwd Fisher sensitivity + 2-sided rounding with a 3-step neighbouring-width window (`--max-expert-codes 3` default, eliminating low-bit expert starvation cliffs and cross-family mixing). On **looped MoE**, automatically uses the fast finite-probe + Fisher hybrid. On **pure dense models**, automatically uses zero-sensitivity structural allocation (override with `--sensitivity-method fisher` if desired).
-  - Advanced MoE control (`--help-all`): pass `--max-expert-codes 1` for uniform routed experts inside each MoE layer (peak serving throughput while preserving full cross-layer sensitivity allocation), or `2`, `3` *(default)*, or `0` (unconstrained). Pass `--starts 2` or `--starts 4` as an advanced multi-start search option when extra quantization time is acceptable.
-- **Faster conversion (`--fast-conversion`):** On **MoE**, skips the 2-sided `H_out` pass and runs `128×2` 1-Bwd Fisher while keeping full `1x` routed-expert beams and full MoE calibration rows. On **Dense**, keeps 2-sided `H_out` and switches to half-width search beams (with `128×2` Fisher if enabled).
-- **Personalized quantization (`--personalize FILE`):**
-  - Tailors precision to the user's real workload without sacrificing general capability: uses a bitrate-agnostic **Reserve Floor** (`--max-expert-codes 3` default, locking every layer & expert at or above a general quality floor and spending only the reserve on personal sessions, shrinking smoothly toward 0% on small packs), blends **25% project-balanced personal sessions** into shared input/output calibration (benefiting **both MoE and Dense** models), and pairs with optional `--heal` (guarded by a general safety check + byte-exact reversible rollback sidecar; standalone `fitq heal MODEL CKPT --personalize FILE` / `--revert SIDECAR` also works on any existing FITQ 2.0 checkpoint).
-  - **Collaborate actively on personal data selection (DO NOT treat `fitq collect` as a blind one-liner):**
-    - Selecting the right sessions is the highest-leverage step in personalization. As an agent, you are **not** limited to rigid CLI flags — inspect the user's actual workspace, active git repos, recent commit activity, and local coding-agent logs (you can use `fitq collect --list-projects --json` for a fast overview with project names, recency, byte shares, and sample file paths, and read a few real session files or project READMEs directly to understand what each project actually is).
-    - **Decide interactively with the user** what the model should be tailored for: ask which active repos/workflows matter most, whether to drop stale/throwaway/ops projects, whether to include active source files (`--include-code`), or whether they want to point at specific folders/files directly.
-    - **What makes a strong pack:** `>= 32` distinct sessions (`~150K–1M` tokens) across the projects the user genuinely cares about, recent work prioritized over stale archives, balanced across projects so one marathon debugging spree doesn't drown out the rest, and secrets redacted. Use `--eval-out personal_eval.jsonl` when the user wants a clean chronological holdout of their newest sessions to measure personal improvement honestly.
-    - `fitq collect` supports Claude, Codex, Antigravity, Pi, OhMyPi, and OpenCode out of the box (plus explicit files/directories), auto-redacts secrets, strips terminal noise, synthesizes missing tool schemas, collapses near-duplicates (`--dedup-threshold`), caps single-project dominance (`--max-project-share`), filters dead retry loops, and prints sample redacted task titles so the user can sanity-check the pack before converting.
-- **Bring-your-own general calibration (`--calib FILE`, repeatable):**
-  - Replaces the built-in offline 7-domain calibration corpus with your own `.jsonl`/`.jsonl.gz`, `.txt`/`.txt.gz`, directories, `domain=file.jsonl`, pre-packed dirs, or `hf:<dataset>` (or generate on-policy text via `fitq self-calib`).
-  - Works seamlessly alongside `--personalize FILE`, `--fast-conversion`, and `--heal`.
-- **Optional zero-byte post-quantization healing (`--heal` / `fitq heal`):**
-  - Opt-in (`+0 B` file size — tunes FP32 row scales against the original model).
-  - **When to recommend it:** Big quality gains when base KL `>= 0.06` — typically **Dense `<= 3.5 bpw`** or **MoE `<= 2.75 bpw`**. At higher bitrates (base KL `< 0.06`), standard conversion is already near-lossless and healing is usually unnecessary.
-- **Image support (Vision models):** `--vision fq6` *(default — compact 6-bit trellis, near-zero quality loss)*, `fq4`/`fq5`, `int8`, `exact` *(untouched)*, or `omit` *(text-only)*.
-- **Built-in fast drafting (`--drafter` / `--mtp`):** *"A built-in speed booster that lets compatible engines predict multiple tokens at once."* Default `--drafter fq6` stores it compactly (`fq4`/`fq5`/`int8`/`exact` also supported); use `--drafter omit` if pairing with a separate external drafter (`fitq drafter`).
-- **System-RAM lookup tables (n-gram / PLE models):** Stored in **system RAM**, not GPU VRAM. Pass `--table` explicitly on lookup-table models (`exact` for untouched weights, `int8` for 8-bit rows, or `fq6` / `fq4` to save `10–54 GB` of system RAM and disk on tighter hosts).
-- **`--single-node` (IMPORTANT WARNING):** Slightly boosts quality **strictly for 1-GPU serving with no multi-GPU split**. **Never** enable `--single-node` for multi-GPU serving (`--tp 2/4/8`) or public uploads — the default is Native TP-safe everywhere.
-- **Manual per-role widths (zero-sensitivity shortcut):** `--role-widths core=6,experts=4` (MoE) or `--role-widths core=6,mlp=4` (Dense) pins every role directly (`core` = `attn`, `linear_attn`, `shared`, `mlp`). When all roles are pinned to 1 width, omit `--bpw`/`--size` — sensitivity is skipped automatically.
-- **Multi-bitrate lineups:** Reuse one sensitivity scan across multiple sizes via `--sensitivity <WORK>/sensitivity`.
-
----
-
-## Step 3: Honest ETAs & Core Workflow
-
-### Honest ETAs (No Hardcoded Model-Minute Tables)
-Never invent or quote a memorized wall-clock table for a model you haven't timed on the user's machine.
-- Explain simply what drives runtime: model size, dense vs. MoE, `--fast-conversion`, GPU speed, and GPU count (`--gpus auto` shards work across visible GPUs).
-- When the user wants a real ETA before committing to a long run, offer an optional **~1–2 minute 1-layer timing test** on their actual model and GPU:
-  1. Prepare a local calibration cache once: `python -m fitq.text.ingest --model <MODEL> --out <TMP_CALIB>`
-  2. Time layer 0 directly: `python -m fitq.convert.driver --model <MODEL> --text <TMP_CALIB> --bits 4 --layers 0 --out <TMP_PROBE>`
-  3. Scale transparently from the measured per-layer pace and delete `<TMP_PROBE>` / `<TMP_CALIB>`.
-
-### Everyday Commands (All 10 CLI Commands)
-
-```bash
-# 1. Inspect hardware & plan sizes (zero weight load, accurate MTP + Native TP + host tables)
-fitq probe
-fitq plan <MODEL>
-fitq plan <MODEL> --bpw 3.2   # exact widths are solved per-layer by 1-Bwd Fisher during convert
-
-# 2. Personalized quantization (curate real sessions collaboratively, then personalize + reversible heal)
-fitq collect --list-projects --json                       # fast inventory w/ recency, shares & sample paths
-fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl # interactive picker on TTY (or pass --project / -y)
-fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal
-fitq heal <ORIG> <OUT> --personalize sessions.jsonl       # reversible +0 B tune-up on any existing checkpoint
-fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors
-
-# 3. Everyday conversions (`fitq convert` and `fitq quantize` are aliases; --help-all shows advanced flags)
+# All-Rounder conversions (`fitq convert` and `fitq quantize` are aliases)
 fitq convert <MODEL> <OUT> --bpw 3.5 --eval
 fitq convert <MODEL> <OUT> --size 14G --fast-conversion --eval -y
+fitq convert <MODEL> <OUT> --bpw 2.5 --table exact --heal --eval -y
 fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --eval
-fitq convert <MODEL> <OUT> --bpw 3.2 --calib ./my_calib.jsonl --personalize sessions.jsonl --fast-conversion
 
-# Optional on-policy calibration from an unquantized BF16/FP16 API server
-fitq self-calib --base-url http://127.0.0.1:8000/v1 --model <MODEL> --out ./self_calib.jsonl.gz
+# Personalized conversions (curate collaboratively first, reversible +0 B heal)
+fitq collect --list-projects --json
+fitq collect -o sessions.jsonl --eval-out pers_eval.jsonl
+fitq convert <MODEL> <OUT> --bpw 3.2 --personalize sessions.jsonl --heal --eval
+fitq heal <ORIG> <OUT> --personalize sessions.jsonl
+fitq heal <ORIG> <OUT> --revert <OUT>/pre_personal_heal_rollback.safetensors
 
-# Advanced: uniform routed experts per MoE layer (--max-expert-codes 1|2|3|0) & multi-start (--starts 1|2|4)
-fitq convert <MODEL> <OUT> --bpw 3.2 --max-expert-codes 1 --eval -y
-
-# Low-bitrate conversion with opt-in +0 B healing (recommended for Dense <= 3.5 bpw / MoE <= 2.75 bpw)
-fitq convert <MODEL> <OUT> --bpw 2.5 --heal --eval -y
-
-# Standalone healing on an existing FITQ 2.0 checkpoint
+# Standalone +0 B healing on an existing FITQ 2.0 checkpoint
 fitq heal <ORIG> <OUT> --in-place
 
-# 4. Verify integrity, measure held-out quality, compare checkpoints & convert drafters
+# Verify, multi-suite single-pass eval, compare & external drafters
 fitq verify <OUT>
-fitq eval <ORIG> <OUT> --gpus auto --out <OUT>/eval_report.json   # auto-buckets mixed <=4K and >4K docs
+fitq eval <ORIG> <OUT> --gpus auto --out <OUT>/eval_report.json
+fitq eval <ORIG> <OUT> --suite default_eval=default --suite custom=./pers_eval.jsonl --gpus auto --out-dir <OUT>/evals
 fitq eval-compare <A>/eval_report.json <B>/eval_report.json --out compare.json
 fitq drafter <DRAFTER_SRC> <OUT> <OUT_DRAFTER>
 ```
 
-### Under the Hood (Composable Stages)
-Power users who want custom per-layer width maps or multi-bitrate sweeps can run individual stages directly:
-- **Measure sensitivity once:** `python -m fitq.budget.fisher_sens --model <MODEL> --text <CALIB> --out <SENS_DIR>`
-- **Synthesize or hand-edit a per-layer width map (`qf-widthmap/1`):** `python -m fitq.budget.automap` (or `fitq plan <MODEL> --bpw 3.2 --sensitivity <SENS_DIR> --write-map my_map.json`), then pass `--width-map my_map.json` to `fitq convert`.
-- **Direct low-level converter driver:** `python -m fitq.convert.driver --model <MODEL> --text <CALIB> --bits 4 --width-map my_map.json --out <OUT>`
-
----
-
-## Step 4: Live Monitoring, Crash-Resume & Ship Gate
-
-### Live Resource Monitoring
-During any multi-stage conversion, check system health periodically and surface any amber signal immediately:
-- **GPU util, VRAM & health:** `nvidia-smi` (or `rocm-smi`) — catch idle GPUs, unexpected VRAM holders, or thermal throttling early.
-- **Host RAM & swap:** `free -h` — confirm swap stays near zero and RSS does not creep monotonically across layers; cap future runs with `--max-ram` if RAM climbs past 75%.
-- **Disk & `/dev/shm`:** `df -h <OUT> <WORK> /dev/shm` — confirm free disk stays `> 15%` and transient directories clean up between stages (explain that `--low-disk-noresume` saves space but may prevent resuming an interrupted final assembly).
-- **Minute-1 warnings:** watch stderr for Triton fallback or very-low-bitrate advisories.
-
-### Safe Stop & Crash-Resume
-FITQ writes an atomic `pipeline_state.json` keyed by a deterministic SHA-256 plan signature inside `<OUT>.work/`.
-- To pause or recover after a crash, re-run the **exact same command** to resume cleanly from the last completed stage or layer.
-- Never mix incompatible flags on an existing `--work` directory — FITQ refuses signature mismatches loudly.
-
-### Post-Conversion Ship Gate
-Before declaring a checkpoint ready to serve or share, confirm:
-1. `fitq verify <OUT>` reports **PASS** (integrity, valid codes, finite non-zero scales, Native TP compatibility).
-2. `fitq eval <ORIG> <OUT> --out <OUT>/eval_report.json` (or `--eval` during `fitq convert`) reports quality metrics (automatically bucketing mixed short/long documents without dropping `> 4K` spans) and separate GPU-weight vs. host-table footprints — summarize the result to the user in plain English unless they ask for raw numbers.
+**Power-user knobs (`--help-all`, surface ONLY when asked):**
+- `--max-expert-codes 1|2|3|0`: `1` = uniform routed experts per MoE layer (peak serving speed, full cross-layer allocation); `3` = default for `--personalize` (Reserve Floor); `0` = unconstrained.
+- `--starts 1|2|4`: multi-start trellis search (`1` default; `2` or `4` trades extra runtime for tiny extra accuracy).
+- `--role-widths core=6,experts=4`: manual per-role width pins (skips sensitivity when every role is pinned to one width).
+- `--sensitivity <WORK>/sensitivity` & `--hout <WORK>/hout`: reuse one sensitivity / `H_out` pass across a multi-size lineup.
+- `fitq self-calib --base-url <URL> --model <MODEL> --out ./self_calib.jsonl.gz`: optional on-policy calibration from an unquantized server.
+- **Composable stages:** `python -m fitq.budget.fisher_sens`, `python -m fitq.budget.automap` (`fitq plan --write-map`), and `python -m fitq.convert.driver`.
