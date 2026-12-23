@@ -510,6 +510,7 @@ def _eval_fused_experts_sorted(
 
 
 from fitq.budget.sens_chunk import (
+    DiskActSpill as _DiskActSpill,
     build_chunk_ckpt_signature as _build_chunk_ckpt_signature,
     choose_spill_chunk_rows as _should_spill_fisher_acts,
     chunk_ckpt_enabled as _chunk_ckpt_enabled,
@@ -527,40 +528,6 @@ def _fisher_standin_cache_bytes(cache: dict[int, dict[tuple[str, int, str], torc
         for t in entry.values():
             total += int(t.numel()) * int(t.element_size())
     return total
-
-
-class _DiskActSpill:
-    """Raw binary NVMe spill for per-application forward activations (0-bit exact, unlinks on pop)."""
-
-    def __init__(self, spill_dir: Path):
-        self.dir = Path(spill_dir)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        self._meta: dict[int, tuple[Path, tuple[int, ...], torch.dtype]] = {}
-
-    def put(self, app_idx: int, t: torch.Tensor) -> None:
-        cpu_t = t.detach().to("cpu").contiguous()
-        p = self.dir / f"app_{int(app_idx):04d}.bin"
-        raw = cpu_t.view(torch.uint8).reshape(-1).numpy()
-        with open(p, "wb") as fh:
-            raw.tofile(fh)
-        self._meta[int(app_idx)] = (p, tuple(int(s) for s in cpu_t.shape), cpu_t.dtype)
-        del cpu_t, raw
-
-    def pop(self, app_idx: int, dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
-        p, shape, saved_dt = self._meta.pop(int(app_idx))
-        try:
-            arr = np.fromfile(p, dtype=np.uint8)
-        finally:
-            try:
-                p.unlink(missing_ok=True)
-            except OSError:
-                pass
-        t = torch.from_numpy(arr).view(saved_dt).reshape(shape)
-        return t.to(dev, dtype)
-
-    def cleanup(self) -> None:
-        self._meta.clear()
-        shutil.rmtree(self.dir, ignore_errors=True)
 
 
 def _choose_fisher_chunk_and_batch(
@@ -1274,6 +1241,7 @@ def run_fisher_sensitivity(
             g_cur_cpu = _should_stage_g_cur_on_cpu(
                 dev=dev, chunk_rows=chunk_rows, S=S, n_probes=n_probes, carry_w=carry_w,
                 elem_b=elem_b, huge_layer_vram=huge_layer_vram,
+                max_host_ram_bytes=eff_max_host_ram, sh_num=sh_num,
             )
             fwd_bs = _choose_fisher_fwd_bs(
                 chunk_rows=chunk_rows,

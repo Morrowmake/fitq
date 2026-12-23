@@ -15,6 +15,137 @@ import torch
 
 CHUNK_CKPT_SCHEMA = "fitq-fisher-chunk-ckpt/1"
 
+_HIGH_VRAM_DISCRETE_BYTES = 80 << 30
+_HIGH_VRAM_GCUR_GPU_CAP_BYTES = 12 << 30
+_DEFAULT_ACT_SPILL_SLICE_BYTES = 256 << 20
+
+
+def _readinto_full(fh, mv: memoryview) -> int:
+    """Read into ``mv`` until full or EOF; returns exact number of bytes read."""
+    total = 0
+    n = len(mv)
+    while total < n:
+        got = fh.readinto(mv[total:])
+        if not got:
+            break
+        total += got
+    return total
+
+
+class DiskActSpill:
+    """Raw binary NVMe spill for per-application forward activations (0-bit exact, bounded row-slice streaming)."""
+
+    def __init__(self, spill_dir: Path, *, slice_bytes: int = _DEFAULT_ACT_SPILL_SLICE_BYTES):
+        self.dir = Path(spill_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._slice_bytes = max(1, int(slice_bytes))
+        self._meta: dict[int, tuple[Path, tuple[int, ...], torch.dtype]] = {}
+
+    def _slice_rows(self, shape: tuple[int, ...], elem_size: int) -> tuple[int, int]:
+        row_elems = math.prod(int(s) for s in shape[1:]) if len(shape) > 1 else 1
+        row_bytes = max(1, row_elems * max(1, int(elem_size)))
+        slice_rows = max(1, self._slice_bytes // row_bytes)
+        return row_bytes, slice_rows
+
+    def put(self, app_idx: int, t: torch.Tensor) -> None:
+        p = self.dir / f"app_{int(app_idx):04d}.bin"
+        shape = tuple(int(s) for s in t.shape)
+        dt = t.dtype
+        n_elems = int(t.numel())
+        try:
+            with open(p, "wb") as fh:
+                if n_elems == 0:
+                    pass
+                elif t.ndim == 0:
+                    chunk = t.detach().to("cpu").contiguous()
+                    raw = chunk.reshape(-1).view(torch.uint8).numpy()
+                    fh.write(memoryview(raw))
+                    del chunk, raw
+                else:
+                    n_rows = int(shape[0])
+                    _row_bytes, slice_rows = self._slice_rows(shape, int(t.element_size()))
+                    for r0 in range(0, n_rows, slice_rows):
+                        r1 = min(n_rows, r0 + slice_rows)
+                        sl = t[r0:r1].detach()
+                        chunk = sl if (sl.device.type == "cpu" and sl.is_contiguous()) else sl.to("cpu").contiguous()
+                        raw = chunk.reshape(-1).view(torch.uint8).numpy()
+                        fh.write(memoryview(raw))
+                        del sl, chunk, raw
+        except Exception:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
+        self._meta[int(app_idx)] = (p, shape, dt)
+
+    def pop(self, app_idx: int, dev: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        p, shape, saved_dt = self._meta.pop(int(app_idx))
+        dev = torch.device(dev)
+        n_elems = math.prod(shape) if shape else 1
+        elem_size = int(torch.empty((), dtype=saved_dt).element_size())
+        try:
+            if n_elems == 0:
+                return torch.empty(shape, dtype=dtype, device=dev)
+            if not shape:
+                buf_u8 = torch.empty(elem_size, dtype=torch.uint8, device="cpu")
+                with open(p, "rb") as fh:
+                    n_read = _readinto_full(fh, memoryview(buf_u8.numpy()))
+                if n_read != elem_size:
+                    raise EOFError(
+                        f"truncated activation spill {p}: expected {elem_size} bytes, got {n_read}"
+                    )
+                t = buf_u8.view(saved_dt).reshape(shape)
+                return t.to(dev, dtype)
+
+            n_rows = int(shape[0])
+            row_bytes, slice_rows = self._slice_rows(shape, elem_size)
+
+            if dev.type == "cpu" and dtype == saved_dt:
+                out = torch.empty(shape, dtype=dtype, device=dev)
+                out_u8 = out.reshape(-1).view(torch.uint8).numpy()
+                with open(p, "rb") as fh:
+                    for r0 in range(0, n_rows, slice_rows):
+                        r1 = min(n_rows, r0 + slice_rows)
+                        b0, b1 = r0 * row_bytes, r1 * row_bytes
+                        n_read = _readinto_full(fh, memoryview(out_u8[b0:b1]))
+                        if n_read != (b1 - b0):
+                            raise EOFError(
+                                f"truncated activation spill {p}: expected {b1 - b0} bytes for rows {r0}:{r1}, got {n_read}"
+                            )
+                return out
+
+            out = torch.empty(shape, dtype=dtype, device=dev)
+            buf_rows = min(n_rows, slice_rows)
+            stage_u8 = torch.empty(buf_rows * row_bytes, dtype=torch.uint8, device="cpu")
+            stage_np = stage_u8.numpy()
+            with open(p, "rb") as fh:
+                for r0 in range(0, n_rows, slice_rows):
+                    r1 = min(n_rows, r0 + slice_rows)
+                    rc = r1 - r0
+                    need_b = rc * row_bytes
+                    n_read = _readinto_full(fh, memoryview(stage_np[:need_b]))
+                    if n_read != need_b:
+                        raise EOFError(
+                            f"truncated activation spill {p}: expected {need_b} bytes for rows {r0}:{r1}, got {n_read}"
+                        )
+                    chunk_t = stage_u8[:need_b].view(saved_dt).reshape((rc, *shape[1:]))
+                    if dtype == saved_dt:
+                        out[r0:r1].copy_(chunk_t, non_blocking=False)
+                    else:
+                        out[r0:r1].copy_(chunk_t.to(dtype), non_blocking=False)
+            del stage_u8, stage_np
+            return out
+        finally:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def cleanup(self) -> None:
+        self._meta.clear()
+        shutil.rmtree(self.dir, ignore_errors=True)
+
 
 def _resolve_vram_and_unified(
     dev: torch.device,
@@ -39,6 +170,40 @@ def _resolve_vram_and_unified(
     return vram_tot, bool(is_uni)
 
 
+def _resolve_avail_host_ram(
+    *,
+    avail_host_ram_bytes: int | None = None,
+    max_host_ram_bytes: int | None = None,
+) -> int | None:
+    avail_ram = avail_host_ram_bytes
+    if avail_ram is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail_ram = available_host_ram_bytes(fallback=None)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        avail_ram = int(max_host_ram_bytes) if avail_ram is None else min(int(avail_ram), int(max_host_ram_bytes))
+    return None if avail_ram is None else int(avail_ram)
+
+
+def _high_vram_tight_host_ram(
+    vram_tot: int | None,
+    avail_ram: int | None,
+    *,
+    sh_num: int = 1,
+) -> bool:
+    """True on >= 80 GiB discrete GPUs whose per-shard available host/cgroup RAM is <= 1.5x VRAM."""
+    if vram_tot is None or vram_tot < _HIGH_VRAM_DISCRETE_BYTES:
+        return False
+    if avail_ram is None or avail_ram < 0:
+        return False
+    per_sh_ram = int(avail_ram) // max(1, int(sh_num))
+    return per_sh_ram <= int(vram_tot * 1.5)
+
+
+def _high_vram_gcur_gpu_budget_bytes(vram_tot: int) -> int:
+    return min(_HIGH_VRAM_GCUR_GPU_CAP_BYTES, int(vram_tot * 0.15))
+
+
 def should_stage_g_cur_on_cpu(
     *,
     dev: torch.device,
@@ -50,11 +215,17 @@ def should_stage_g_cur_on_cpu(
     huge_layer_vram: bool,
     vram_total_bytes: int | None = None,
     unified_override: bool | None = None,
+    max_host_ram_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+    sh_num: int = 1,
 ) -> bool:
     """Decide whether Fisher backward gradient tensor ``G_cur`` should live in CPU RAM and stream per micro-batch.
 
-    Respects ``FITQ_FISHER_GCUR_CPU=auto|1|0``. On discrete CUDA GPUs, stages ``G_cur`` on CPU whenever
-    ``huge_layer_vram`` is set or ``G_cur`` exceeds ``min(4 GiB, 10% VRAM)`` (freeing 2-11+ GiB of VRAM).
+    Respects ``FITQ_FISHER_GCUR_CPU=auto|1|0``. On discrete CUDA GPUs below 80 GiB, stages ``G_cur`` on CPU
+    whenever ``huge_layer_vram`` is set or ``G_cur`` exceeds ``min(4 GiB, 10% VRAM)`` (preserving 16-64 GiB
+    defaults). On >= 80 GiB discrete GPUs, allows GPU-resident ``G_cur`` up to ``min(12 GiB, 15% VRAM)``
+    whenever layers are not huge OR per-shard available host/cgroup RAM is tight (``<= 1.5x VRAM``), avoiding
+    spilling multi-GiB ``G_cur`` onto constrained host/container RAM while ample VRAM sits idle.
     On unified-memory devices (where CPU and GPU share one physical RAM pool), keeps ``G_cur`` single-copy on ``dev``.
     """
     if dev.type != "cuda":
@@ -69,9 +240,19 @@ def should_stage_g_cur_on_cpu(
     )
     if is_uni:
         return False
+    g_cur_b = max(1, int(n_probes)) * max(1, int(chunk_rows)) * max(1, int(S)) * max(1, int(carry_w)) * max(1, int(elem_b))
+    if vram_tot is not None and vram_tot >= _HIGH_VRAM_DISCRETE_BYTES:
+        if not huge_layer_vram:
+            return g_cur_b > _high_vram_gcur_gpu_budget_bytes(vram_tot)
+        avail_ram = _resolve_avail_host_ram(
+            avail_host_ram_bytes=avail_host_ram_bytes,
+            max_host_ram_bytes=max_host_ram_bytes,
+        )
+        if _high_vram_tight_host_ram(vram_tot, avail_ram, sh_num=sh_num):
+            return g_cur_b > _high_vram_gcur_gpu_budget_bytes(vram_tot)
+        return True
     if huge_layer_vram:
         return True
-    g_cur_b = max(1, int(n_probes)) * max(1, int(chunk_rows)) * max(1, int(S)) * max(1, int(carry_w)) * max(1, int(elem_b))
     if vram_tot is not None and vram_tot > 0:
         return g_cur_b > min(4 << 30, int(vram_tot * 0.10))
     return g_cur_b > (4 << 30)
@@ -105,7 +286,10 @@ def choose_spill_chunk_rows(
     Returns ``(use_spill, target_chunk_rows)``. When ``G_cur`` is CPU-staged (not VRAM-limited), lifts the
     chunk cap dynamically up to ``min(B, 64)`` subject to strict disk (``>= 64 GiB`` free for ``<= 16`` rows;
     ``>= 128 GiB`` free AND ``<= 50%`` of free disk for ``> 16`` rows), host RAM (respecting unified-memory
-    single-pool accounting and ``max_host_ram_bytes``), and forward carry-state VRAM ceilings.
+    single-pool accounting and ``max_host_ram_bytes``), and forward carry-state VRAM ceilings. On >= 80 GiB
+    discrete GPUs with tight per-shard host/cgroup RAM (``<= 1.5x VRAM``) under ``FITQ_FISHER_GCUR_CPU=auto``,
+    sizes ``chunk_rows`` to keep ``G_cur`` GPU-resident within ``min(12 GiB, 15% VRAM)`` instead of staging a
+    16+ GiB ``G_cur`` onto constrained host RAM.
     """
     env_raw = os.environ.get("FITQ_FISHER_ACT_SPILL", "auto").strip().lower()
     if env_raw in ("0", "off", "false", "no"):
@@ -124,6 +308,20 @@ def choose_spill_chunk_rows(
     h_cur_per_row_b = max(1, int(S) * max(1, int(carry_w)) * max(1, int(elem_b)))
     sh_n = max(1, int(sh_num))
 
+    avail_ram = (
+        _resolve_avail_host_ram(
+            avail_host_ram_bytes=avail_host_ram_bytes,
+            max_host_ram_bytes=max_host_ram_bytes,
+        )
+        if is_cuda else None
+    )
+    prefer_gpu_gcur = (
+        is_cuda
+        and (not is_uni)
+        and gcur_env not in ("0", "off", "false", "no", "1", "on", "true", "yes")
+        and _high_vram_tight_host_ram(vram_tot, avail_ram, sh_num=sh_n)
+    )
+
     if is_cuda and S >= 1024:
         target = min(int(B), 64 if (cpu_gcur_allowed or is_uni) else 16)
     else:
@@ -138,16 +336,13 @@ def choose_spill_chunk_rows(
             # Bound forward h_cur + backward x_app_all carry tensor on GPU (<= 8% VRAM each; keeps 16-24 GB safe).
             h_vram_budget = max(h_cur_per_row_b, int(vram_tot * 0.08))
             target = max(1, min(target, int(h_vram_budget // h_cur_per_row_b)))
+            if prefer_gpu_gcur:
+                gpu_gcur_budget_b = _high_vram_gcur_gpu_budget_bytes(vram_tot)
+                target = max(1, min(target, int(gpu_gcur_budget_b // g_cur_per_row_b)))
 
     # Bound total G_cur across all shards inside available host RAM (single-pool aware on unified memory).
-    if is_cuda and target > 1:
-        avail_ram = avail_host_ram_bytes
-        if avail_ram is None:
-            from fitq.convert.runner import available_host_ram_bytes
-
-            avail_ram = available_host_ram_bytes(fallback=None)
-        if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
-            avail_ram = int(max_host_ram_bytes) if avail_ram is None else min(int(avail_ram), int(max_host_ram_bytes))
+    # When prefer_gpu_gcur keeps G_cur GPU-resident on >= 80 GiB discrete GPUs, G_cur uses 0 host RAM.
+    if is_cuda and target > 1 and not prefer_gpu_gcur:
         if avail_ram is not None and avail_ram > 0:
             if is_uni:
                 usable_uni = max(0, min(int(avail_ram), int(vram_tot or avail_ram)) - int(max_layer_bytes))
