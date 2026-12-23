@@ -847,6 +847,7 @@ def test_plan_layer_offload_reclaims_gc_before_triggering(monkeypatch):
     import gc
     from types import SimpleNamespace
     from fitq.convert.families.base import FamilyAdapter
+    import fitq.convert.enc.pmvit as pmvit_mod
 
     gib = 1 << 30
 
@@ -869,6 +870,7 @@ def test_plan_layer_offload_reclaims_gc_before_triggering(monkeypatch):
         "attn.wq_b.weight": SimpleNamespace(shape=(32768, 5120)),
     }
     gc_calls = [0]
+    ws_calls = [0]
     orig_gc = gc.collect
 
     def _spy_gc(*args, **kwargs):
@@ -876,6 +878,7 @@ def test_plan_layer_offload_reclaims_gc_before_triggering(monkeypatch):
         return orig_gc(*args, **kwargs)
 
     monkeypatch.setattr(gc, "collect", _spy_gc)
+    monkeypatch.setattr(pmvit_mod, "clear_workspaces", lambda: (ws_calls.__setitem__(0, ws_calls[0] + 1), 1)[1])
 
     # Case 1: first reading misses usable VRAM (40 GiB free -> 30 GiB usable < ~38 GiB needed), after reclaim 63 GiB fits -> NO offload.
     readings = iter([int(40.0 * gib), int(63.0 * gib)])
@@ -884,16 +887,17 @@ def test_plan_layer_offload_reclaims_gc_before_triggering(monkeypatch):
     arch.offload_log = logs.append
     names, chunk = arch._plan_layer_offload(raw, "layer 3")
     assert names == set() and chunk is None
-    assert gc_calls[0] == 1
+    assert gc_calls[0] == 1 and ws_calls[0] == 1
     assert logs == []
 
     # Case 2: VRAM stays genuinely tight (30 GiB free even after reclaim) -> still offloads cleanly.
     gc_calls[0] = 0
+    ws_calls[0] = 0
     readings2 = iter([30 * gib, 30 * gib])
     arch._free_vram_bytes = lambda: next(readings2)
     names2, chunk2 = arch._plan_layer_offload(raw, "layer 3")
     assert len(names2) == 2 and chunk2 is not None and chunk2 > 0
-    assert gc_calls[0] == 1
+    assert gc_calls[0] == 1 and ws_calls[0] == 1
     assert any("[offload-experts]" in line for line in logs)
 
 
@@ -966,12 +970,11 @@ def test_dense_only_worker_reclaims_workspaces_and_vram_before_experts(tmp_path:
     coord.lead_gate_fn = None
     coord._should_use_dense_only_for_wide_hout = lambda l, hd: True
     coord.clear_layer = lambda: events.append("clear_layer")
-    coord._reclaim_evicted_layer_mem = lambda *, clear_hsrc=False: events.append(f"reclaim:{int(clear_hsrc)}")
     coord.dense_part_fn = lambda blk, l, hres, hd, ctx: (events.append("dense_part"), {"ok": True})[1]
 
     did = coord.work_layer("L003", who="worker")
     assert did is True
-    assert events[:5] == ["clear_layer", "build_dense:3", "dense_part", "clear_workspaces", "reclaim:1"]
+    assert events[:4] == ["clear_layer", "build_dense:3", "dense_part", "clear_workspaces"]
     assert "save:dense" in events
 
 

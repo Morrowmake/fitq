@@ -1413,9 +1413,11 @@ class WorkerCoordinator:
         return None
 
     def _reclaim_evicted_layer_mem(self, *, clear_hsrc: bool = False) -> None:
-        """Break cyclic module refs via gc.collect() BEFORE releasing CUDA allocator cache."""
+        """Break cyclic module refs and drop C++ encoder workspaces BEFORE releasing CUDA allocator cache."""
         if clear_hsrc and self.hsrc is not None and hasattr(self.hsrc, "clear_cache"):
             self.hsrc.clear_cache()
+        from fitq.convert.enc.pmvit import clear_workspaces
+        clear_workspaces()
         gc.collect()
         dev_t = torch.device(self.dev)
         if dev_t.type == "cuda" and torch.cuda.is_available():
@@ -1548,8 +1550,6 @@ class WorkerCoordinator:
                     hl = None
                     if use_dense_only:
                         blk = None
-                        from fitq.convert.enc.pmvit import clear_workspaces
-                        clear_workspaces()
                         self._reclaim_evicted_layer_mem(clear_hsrc=True)
                     task = dict(by=who, host=platform.node(), pid=os.getpid(), sec=round(time.time() - t, 1))
                     atomic_write_json(store.dir / "dense.task.json", task)

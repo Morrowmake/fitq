@@ -357,8 +357,10 @@ class FamilyAdapter(ABC):
             usable = max(0, avail_vram - headroom)
             trigger = need_bytes > usable
             if trigger:
-                # Reclaim any cyclic Python references or cached CUDA allocator blocks from a prior dense
-                # rounding task before committing to a multi-GB CPU expert offload.
+                # Reclaim cyclic Python refs, persistent C++ encoder workspaces (raw cudaMalloc outside
+                # PyTorch's caching allocator), and cached CUDA blocks before committing to CPU expert offload.
+                from fitq.convert.enc.pmvit import clear_workspaces
+                clear_workspaces()
                 gc.collect()
                 if torch.device(self.dev).type == "cuda" and torch.cuda.is_available():
                     torch.cuda.empty_cache()
