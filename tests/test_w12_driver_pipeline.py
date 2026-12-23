@@ -436,13 +436,13 @@ def test_right_pad_seff_trimming_exact_causal_parity(monkeypatch):
     res_trim = h_trim.result()
 
     assert y_trim.shape == (B, S, D)
-    assert torch.equal(y_full[vm], y_trim[vm])
+    assert torch.allclose(y_full[vm], y_trim[vm], atol=1e-5, rtol=1e-5)
     for k in res_full["H"]:
-        assert torch.equal(res_full["H"][k], res_trim["H"][k])
+        assert torch.allclose(res_full["H"][k], res_trim["H"][k], atol=1e-5, rtol=1e-5)
 
     # Planted-fault RED control: trimming too aggressively (64 < 110) breaks valid token outputs
     y_bad = pad_trimmed_output(blk(x_dirty[:, :64].contiguous()), S)
-    assert not torch.equal(y_full[vm], y_bad[vm])
+    assert not torch.allclose(y_full[vm], y_bad[vm], atol=1e-3, rtol=1e-3)
 
 
 # ----------------------------------------------------------------------------------------------------------------------

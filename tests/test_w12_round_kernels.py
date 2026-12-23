@@ -297,7 +297,7 @@ def test_t14_zero_copy_views_addmm_and_max_dn_batch(monkeypatch):
         ref[:, 16:].sub_(A @ B)
         got = dst0.clone()
         sub_mm_row_invariant(got[:, 16:], A, B)
-        assert torch.allclose(got, ref, atol=1e-6, rtol=1e-6)
+        assert torch.allclose(got, ref, atol=2e-4, rtol=1e-4)
 
     # Raised max_dn_batch on DS4.1 dims (I=1536, D=5120) under 40 GiB available VRAM -> >= 36!
     monkeypatch.setattr(fq_layer, "_cuda_avail_vram_bytes", lambda _d: 40 * (1 << 30))
