@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ctypes
 import errno
+import hashlib
 import os
 import queue
 import threading
@@ -97,6 +98,87 @@ def _pwrite_full(fd: int, mv: memoryview, off: int) -> None:
 
 _POOL: list = []
 _POOL_LOCK = threading.Lock()
+_HASH_POOL: list = []
+_HASH_POOL_LOCK = threading.Lock()
+
+STREAM_DIGEST_PREFIX = "blake2b-4m:"
+STREAM_DIGEST_PERSON = b"fitq.stream.b2v1"
+STREAM_DIGEST_CHUNK = PIECE  # 4 MiB fixed leaf chunk size (batch-size independent)
+
+
+def _hash_threads() -> int:
+    try:
+        avail = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        avail = os.cpu_count() or 1
+    return min(4, max(1, int(avail)))
+
+
+def _hash_pool() -> ThreadPoolExecutor:
+    """Bounded worker pool for parallel GIL-releasing BLAKE2b-256 chunk digests."""
+    with _HASH_POOL_LOCK:
+        if not _HASH_POOL:
+            _HASH_POOL.append(ThreadPoolExecutor(_hash_threads(), thread_name_prefix="streamhash"))
+        return _HASH_POOL[0]
+
+
+def _blake2b_leaf(chunk: memoryview | bytes | bytearray) -> bytes:
+    return hashlib.blake2b(chunk, digest_size=32).digest()
+
+
+class StreamDigest:
+    """Deterministic, batch-size-independent 256-bit parallel BLAKE2b tree digest for transient capture receipts.
+
+    Hashes fixed ``STREAM_DIGEST_CHUNK`` (4 MiB) leaves in parallel across up to 4 threads (releasing the Python GIL
+    in C) and folds ordered 32-byte leaf digests plus exact total byte length into a 256-bit BLAKE2b root. Avoids
+    single-core SHA-256 throttling on large hidden-state streams (e.g. 25-50 GiB/GPU/layer) while keeping full
+    256-bit cryptographic collision/tamper resistance.
+    """
+
+    def __init__(self, chunk_size: int = STREAM_DIGEST_CHUNK):
+        self._chunk = max(1, int(chunk_size))
+        self._root = hashlib.blake2b(digest_size=32, person=STREAM_DIGEST_PERSON)
+        self._tail = bytearray()
+        self._total = 0
+
+    def update(self, data: bytes | bytearray | memoryview) -> None:
+        mv = memoryview(data)
+        if mv.ndim != 1 or mv.format != "B":
+            mv = mv.cast("B")
+        n = len(mv)
+        if n == 0:
+            return
+        self._total += n
+        pos = 0
+        cs = self._chunk
+        if self._tail:
+            need = cs - len(self._tail)
+            if n < need:
+                self._tail.extend(mv)
+                return
+            self._tail.extend(mv[:need])
+            self._root.update(_blake2b_leaf(self._tail))
+            self._tail.clear()
+            pos = need
+        rem = n - pos
+        n_full = rem // cs
+        if n_full == 1:
+            self._root.update(_blake2b_leaf(mv[pos : pos + cs]))
+            pos += cs
+        elif n_full > 1:
+            chunks = [mv[pos + i * cs : pos + (i + 1) * cs] for i in range(n_full)]
+            for leaf in _hash_pool().map(_blake2b_leaf, chunks):
+                self._root.update(leaf)
+            pos += n_full * cs
+        if pos < n:
+            self._tail.extend(mv[pos:])
+
+    def hexdigest(self) -> str:
+        h = self._root.copy()
+        if self._tail:
+            h.update(_blake2b_leaf(self._tail))
+        h.update(self._total.to_bytes(8, "little"))
+        return f"{STREAM_DIGEST_PREFIX}{h.hexdigest()}"
 
 
 def _pool() -> ThreadPoolExecutor:
@@ -334,8 +416,7 @@ class RowWriter:
         self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
         self.cuda = _cuda(dev)
         self.span = (0, 0) if rows is None else (r0 * self.rowb, (r1 - r0) * self.rowb)   # (0, 0): the whole file
-        import hashlib
-        self.digest = hashlib.sha256() if rows is not None and carry is None else None
+        self.digest = StreamDigest() if rows is not None and carry is None else None
         self.end_row = r0
         self.punched = punch(path) if rows is None else punch(path, *self.span)
         self.drop = N * self.rowb > CACHE_SHARE * _mem_available()   # the whole file's bytes are written either way

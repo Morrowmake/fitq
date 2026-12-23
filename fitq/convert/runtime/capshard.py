@@ -1497,12 +1497,16 @@ def outputs_intact(d, plan, streams):
             if end != stop and not (name == "pool" and plan.get("last_pool_layer")):
                 return False
             row_bytes = stream.nbytes // stream.N
-            h = hashlib.sha256()
+            from fitq.convert.runtime.streamio import STREAM_DIGEST_PREFIX, StreamDigest
+
+            use_stream_b2 = isinstance(want, str) and want.startswith(STREAM_DIGEST_PREFIX)
+            h = StreamDigest() if use_stream_b2 else hashlib.sha256()
+            read_chunk = (32 << 20) if use_stream_b2 else (4 << 20)
             with stream.path(par).open("rb") as f:
                 f.seek(start * row_bytes)
                 left = (end - start) * row_bytes
                 while left:
-                    data = f.read(min(left, 4 << 20))
+                    data = f.read(min(left, read_chunk))
                     if not data:
                         return False
                     h.update(data)
