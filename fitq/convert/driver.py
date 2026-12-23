@@ -48,7 +48,20 @@ from fitq.convert.driver_workers import (
     post_dense_shards as _post_dense_shards_impl,
     save_calls_file as _save_calls_file,
 )
-from fitq.convert.dense_io import AsyncLayerCommitter, BoundedLayerPrefetcher, estimate_layer_raw_bytes
+from fitq.convert.dense_io import AsyncLayerCommitter, estimate_layer_raw_bytes
+from fitq.convert.capture_accel import (
+    DriverLayerPrefetcher,
+    apply_affinity_worker_threads,
+    compute_last_pool_layer,
+    compute_trimmed_seq_len,
+    discover_verified_route_counts,
+    ensure_superbatch_proxy,
+    infer_local_worker_ranks,
+    pad_trimmed_output,
+    plan_affinity_worker_threads,
+    run_serial_capture_stream,
+)
+from fitq.convert.elastic_sched import ElasticScheduler
 from fitq.convert.moe_pipe import (
     AsyncPartSaver,
     drop_loop_state,
@@ -67,6 +80,7 @@ from fitq.convert.pipe_accel import (
     publish_moe_tasks_maybe_dshards,
     resolve_moe_window_plan,
     run_bg_sharded_capture_and_publish,
+    should_use_bg_capture_merge,
 )
 from fitq.convert.runner import arch_schedule_info, free_cuda_mem
 from fitq.convert.runtime import capshard
@@ -138,85 +152,23 @@ def resolve_moe_cover_stop_at(moe_cover_n: int | None, coverage: str | None, d_i
     return max(256, target) if coverage == "auto" else target
 
 from fitq.convert.assembly import (
-    _cleanup_work_after_verify,
-    _reclaim_pre_assembly_scratch,
-    assemble_and_write,
-    encode_tables,
-    estimate_planned_fitq_bytes,
-    preflight_disk_advisory,
-    prune_internal_hout_file,
-    table_key,
+    _cleanup_work_after_verify, _reclaim_pre_assembly_scratch, assemble_and_write, encode_tables,
+    estimate_planned_fitq_bytes, preflight_disk_advisory, prune_internal_hout_file, table_key,
     teardown_auto_shm_streams,
 )
 from fitq.convert.cli_args import (
-    CHUNKING,
-    CODE_OPTS,
-    DEFAULTS,
-    END_NAMED,
-    FIXED,
-    KIND_DEFAULTS,
-    MAX_BATCH_TOKENS,
-    MOE_KEEP_10,
-    REFERENCE_OPTS,
-    _bits_arg,
-    _mtp_ctx,
-    _positive_int_arg,
-    apply_model_recipe,
-    banner,
-    code_set_of,
-    effective_hout_experts,
-    effective_moe_experts,
-    effective_moe_keep,
-    ends_choice,
-    ends_value,
-    exact_stored,
-    fp32_ieee,
-    hout_expect,
-    kind_defaults,
-    layer_set,
-    model_defaults,
-    parser,
-    recipe_of,
-    role_checks,
-    role_choices,
-    role_code_table,
-    vision_record,
+    CHUNKING, CODE_OPTS, DEFAULTS, END_NAMED, FIXED, KIND_DEFAULTS, MAX_BATCH_TOKENS, MOE_KEEP_10,
+    REFERENCE_OPTS, _bits_arg, _mtp_ctx, _positive_int_arg, apply_model_recipe, banner, code_set_of,
+    effective_hout_experts, effective_moe_experts, effective_moe_keep, ends_choice, ends_value,
+    exact_stored, fp32_ieee, hout_expect, kind_defaults, layer_set, model_defaults, parser, recipe_of,
+    resolve_auto_calib_bs, resolve_long_bs, role_checks, role_choices, role_code_table, vision_record,
 )
 from fitq.convert.runtime.workers import (
-    PLACEMENT,
-    RECORDING,
-    WORKER_EXIT_PHASES,
-    WORKERS_DIR,
-    LayerStatus,
-    RunPhase,
-    RunRole,
-    Stream,
-    TaskStatus,
-    check_placement,
-    claim_file,
-    claim_owner,
-    file_tensor,
-    floor_shortfalls,
-    is_claimable,
-    lead_may_claim,
-    live_workers,
-    load_dense_task,
-    parse_floor,
-    pid_alive,
-    pipeline_wait,
-    proc_start,
-    record_layer,
-    recording_manifest,
-    registered_since,
-    resolve_run_role,
-    restore_layer_stats,
-    same_obj,
-    save_dense_task,
-    save_part,
-    stream_roots,
-    task_status,
-    unallocated,
-    worker_beat,
+    PLACEMENT, RECORDING, WORKER_EXIT_PHASES, WORKERS_DIR, LayerStatus, RunPhase, RunRole, Stream,
+    TaskStatus, check_placement, claim_file, claim_owner, file_tensor, floor_shortfalls, is_claimable,
+    lead_may_claim, live_workers, load_dense_task, parse_floor, pid_alive, pipeline_wait, proc_start,
+    record_layer, recording_manifest, registered_since, resolve_run_role, restore_layer_stats, same_obj,
+    save_dense_task, save_part, stream_roots, task_status, unallocated, worker_beat,
 )
 
 
@@ -262,7 +214,14 @@ def main(argv=None):
         a.bits = parse_bits(a.bits, snapshot=code_set_of(a))
     except ValueError as e:
         raise SystemExit(f"--bits: {e}") from None
-    torch.set_num_threads(a.threads)
+    _thr_plan = apply_affinity_worker_threads(
+        plan_affinity_worker_threads(
+            a.threads, a.read_threads,
+            local_ranks=infer_local_worker_ranks(a, Path(a.work) if a.work else None),
+        ),
+        log_fn=log,
+    )
+    a.threads, a.read_threads = _thr_plan.torch_threads, _thr_plan.read_threads
     precision = fp32_ieee()
     from fitq.convert.families import load_arch
     from fitq.convert.settings import for_model
@@ -438,6 +397,12 @@ def main(argv=None):
     if a.width_map:   # in the recipe, so in the signature
         rec["width_map"]["choices"] = width_record(width_choice, width_units(arch.ck), st)
     ids, text = load_text(a.text, a.model, row_len=a.row_len)
+    _prev_cbs = int(a.calib_bs)
+    resolve_auto_calib_bs(a, int(ids.shape[1]), argv, st=st, log_fn=log)
+    if int(a.calib_bs) != _prev_cbs:
+        rec["calib_bs"] = int(a.calib_bs)
+        if int(a.calib_bs) != int(model_defaults(st)["calib_bs"]):
+            rec.setdefault("deviations", {})["calib_bs"] = int(a.calib_bs)
     if a.calib_bs * int(ids.shape[1]) > MAX_BATCH_TOKENS:
         raise SystemExit(f"--calib-bs {a.calib_bs} x rows of {int(ids.shape[1])} tokens = {a.calib_bs * int(ids.shape[1])} "
                          f"tokens per forward batch > {MAX_BATCH_TOKENS} (today's 8 x 2,048 = 16,384; measured on a 64 GB "
@@ -474,9 +439,7 @@ def main(argv=None):
         n_act, n_tot = int(base_vm.sum().item()), int(base_vm.numel())
         log(f"valid_mask: {100.0 * n_act / max(1, n_tot):.1f}% active tokens ({n_act:,}/{n_tot:,}, padded {n_tot - n_act:,}) across {calib_n} base rows")
     long_ids, long_vm = load_long_text(a.text, text) if a.text is not None else (None, None)
-    long_bs = (
-        1 if int(long_ids.shape[1]) >= 8192 else max(1, min(a.calib_bs, 8192 // max(1, int(long_ids.shape[1]))))
-    ) if long_ids is not None else 1
+    long_bs = resolve_long_bs(int(long_ids.shape[1]), a.calib_bs, device=dev) if long_ids is not None else 1
     if long_ids is not None:
         l_act = int(long_vm.sum().item()) if long_vm is not None else int(long_ids.numel())
         log(f"long_context calibration pass: {int(long_ids.shape[0])}x{int(long_ids.shape[1])} rows "
@@ -997,10 +960,17 @@ def main(argv=None):
         with (stream_writer(sc, 1 - par, a.calib_bs, dev, rows=(r0, r1)) as out,
               (src or contextlib.nullcontext()), arch.ple_cache([l], sc.ids[r0:r1])):
             it = iter(src) if src is not None else None
+            seq_c = int(sc.ids.shape[1])
             for i in range(r0, r1, a.calib_bs):
                 rows = slice(i, min(r1, i + a.calib_bs))
+                vm_c = sc.valid_mask[rows] if getattr(sc, "valid_mask", None) is not None else None
+                s_eff_c = compute_trimmed_seq_len(vm_c, seq_c)
                 x = next(it)[2] if it is not None else comp_input(l, par, rows)
-                out.put(i, arch.run_layer(layer, l, x, sc.ids[rows]))
+                if s_eff_c < seq_c:
+                    y_c = arch.run_layer(layer, l, x[:, :s_eff_c].contiguous(), sc.ids[rows][:, :s_eff_c].contiguous())
+                    out.put(i, pad_trimmed_output(y_c, seq_c))
+                else:
+                    out.put(i, arch.run_layer(layer, l, x, sc.ids[rows]))
 
     @torch.no_grad()
     def comp_advance(l: int, layer, par: int) -> None:
@@ -1171,6 +1141,8 @@ def main(argv=None):
             ctx.signs_done.update(r.key for r in records if isinstance(r, SignVector))   # loaded part: no second record
             o2 = None
             if ex is not None and not a.dense_only:   # --dense-only: the routed experts stay original (no records)
+                if layer is not None and hasattr(arch, "maybe_offload_experts_for_rounding"):
+                    arch.maybe_offload_experts_for_rounding(layer, l, where=f"layer {l}")
                 k_gu = f"L{l}.in.{st.experts_module}.gate_up"
                 had = k_gu in ctx.signs_done
                 try:
@@ -1266,7 +1238,8 @@ def main(argv=None):
                                          f"its input statistics are lost and cannot be recaptured from this work "
                                          f"directory (the layer's input stream is overwritten); convert again in a new "
                                          f"work directory")
-            layer = arch.build_layer(l)
+            with arch.offload_phase_scope("full"):
+                layer = arch.build_layer(l)
             ex_l = arch.experts(layer)
             calls_l = load_calls(cp) if ex_l is not None else None
             etap_p, etap_apps = None, None
@@ -1372,12 +1345,32 @@ def main(argv=None):
             claim_asked.append(now)
         return lead_may_claim(work, a.lead_claim_idle_min, T0, a.lead_claim_grace_min, now=now, since=claim_asked[0])
 
+    _moe_e_pool = int(st.value(arch.tc, "num_experts") or 0) if arch.moe else 0
+    _moe_d_pool = int(st.value(arch.tc, "expert_hidden_size") or arch.D) if arch.moe else 0
+    _pool_stop_est = resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, _moe_d_pool) if (arch.moe and "pool" in streams) else None
+    _verified_rc = (
+        discover_verified_route_counts(
+            hsrc=hsrc, width_map_path=a.width_map, ids_sha256=text.get("ids_sha256"),
+            base_ids_sha256=rows_text["base_ids_sha256"], calib_n=calib_n, num_experts=_moe_e_pool,
+        )
+        if (arch.moe and "pool" in streams and not looped and not need_mtp_stream and not a.record_to)
+        else None
+    )
+    last_pool_layer = compute_last_pool_layer(
+        todo, stop_at=_pool_stop_est, num_experts=_moe_e_pool, base_route_counts=_verified_rc,
+        need_mtp_stream=need_mtp_stream, looped=looped, record_to=a.record_to,
+    )
+    if (last_pool_layer is not None and todo and last_pool_layer < max(todo)
+            and arch.moe and "pool" in streams and not a.worker):
+        log(f"pool pruning: verified base routing counts cover tail layers > {last_pool_layer} (skipping pool pass)")
+
     cap_coord = CaptureShardCoordinator(
         a=a, arch=arch, dev=dev, work=work, tdir=tdir, capd=capd, sig=sig, todo=todo,
         streams=streams, emb_q=emb_q, up_on=up_on, t0=T0, log=log, worker_active=worker_active,
         comp_input=comp_input, comp_advance_rows=comp_advance_rows,
         apply_layer_dense_records=_apply_layer_dense_records, upstream_report=upstream_report,
         resolve_cover_stop_at=resolve_moe_cover_stop_at, need_mtp_stream=need_mtp_stream,
+        last_pool_layer=last_pool_layer,
     )
     shards = cap_coord.enabled
     shard_root = cap_coord.shard_root
@@ -1487,12 +1480,17 @@ def main(argv=None):
             lead_idle()
             time.sleep(25)
 
-    _prefetcher = BoundedLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-prefetch")
+    _prefetcher = DriverLayerPrefetcher(arch, dev=dev, thread_prefix="fitq-prefetch")
     atexit.register(_prefetcher.close)
     _cap_merger = AsyncCaptureMerger(
         enabled=bool(moe_cross_pipe and shards and not up_on and not looped and not a.record_to)
     )
     atexit.register(_cap_merger.close)
+    _elastic = ElasticScheduler(
+        work, sig, enabled=bool(cross_pipe and shards and not up_on and not looped and not a.record_to),
+        idle_min=max(1.0, a.lead_claim_idle_min), log_fn=log,
+    )
+    atexit.register(_elastic.cleanup)
     if role != RunRole.WORKER:
         if state["next"] <= last_app:
             set_phase(RunPhase.TRUNK)
@@ -1512,11 +1510,13 @@ def main(argv=None):
     )
 
     def _reclaim_step_streams(dead_par: int, step_ai: int) -> None:
+        pool_cutoff = last_pool_layer if (last_pool_layer is not None and not looped and not a.record_to) else last_app
         reclaim_dead_parity_streams(
             streams, dead_par, keep_work=bool(a.keep_work),
-            drop_pool_both=bool(step_ai >= last_app and not need_mtp_stream),
+            drop_pool_both=bool(step_ai >= pool_cutoff and not need_mtp_stream and not a.record_to),
         )
 
+    arch.offload_phase = "capture"
     while state["next"] <= last_app:
         ai, par = state["next"], state["parity"]
         l = sched[ai][0] if looped else ai
@@ -1539,6 +1539,7 @@ def main(argv=None):
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             _cur_pw[0] = max(1, int(_pw))
+            _elastic.refresh(window=_cur_pw[0], pending_count=len(pending))
             if _shx_prepop is not None and pending and not (work / "layers" / f"L{l:03d}.pt").exists():
                 _shx_prepop.submit(l)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
@@ -1573,6 +1574,8 @@ def main(argv=None):
             hooks = HessianHooks(layer) if l in todo and not shards else None
             if a.record_to and l in todo and not shards:   # a re-recording (resumed job): the layer's earlier shards go
                 drop_spill(capd, f"L{l:03d}")              # first (sharded: open_layer_plan)
+            if ex is not None and not shards:
+                ensure_superbatch_proxy(ex)
             recd = (ExpertRecorder(ex, inputs=l in todo, ad_cap=int(getattr(a, "ad_cap", 0) or 0),
                                    spill=spill_dir(capd, f"L{l:03d}") if a.capture_spill and l in todo
                                    else None) if ex is not None and not shards else None)
@@ -1590,65 +1593,19 @@ def main(argv=None):
                 save_state()
 
             def run(st: Stream, bs: int, with_up: bool = False, stop_on_recd_done: bool = False):
-                # host I/O beside the card's work (fitq.convert.runtime.streamio): the input rows read and copied to the card one
-                # batch ahead, the output rows copied back and written by a thread; the same rows in the same order
-                with stream_writer(st, 1 - par, bs, dev, generation=ai+1, compute_digest=True) as out, contextlib.ExitStack() as rd:
-                    it = (
-                        iter(rd.enter_context(stream_reader(st, par, bs, dev, drop=True, generation=ai, reclaim_consumed=_low_disk_reclaim)))
-                        if ai > 0
-                        else None
-                    )
-                    cit = (
-                        iter(rd.enter_context(stream_reader(streams["comp"], par, bs, dev, drop=False)))
-                        if (with_up and ai > 0)
-                        else None
-                    )
-                    for i in range(0, st.N, bs):
-                        if stop_on_recd_done and recd is not None and recd.stop_at is not None and int(recd.counts.min()) >= recd.stop_at:
-                            break
-                        rows = slice(i, min(st.N, i + bs))
-                        vm_b = st.valid_mask[rows] if getattr(st, "valid_mask", None) is not None else None
-                        x, hx = (next(it)[2:] if it is not None else (arch.embed(st.ids[rows]), None))
-                        if hooks is not None:
-                            hooks.valid_mask = vm_b
-                            hooks.reset_call()
-                        if recd is not None:
-                            recd.valid_mask = vm_b
-                        tap = utap.get("t")
-                        with torch.no_grad():
-                            if with_up and tap is not None:
-                                tap.valid_mask = vm_b
-                                tap.first()
-                            y = arch.run_layer(layer, l, x, st.ids[rows], **app_kw)
-                            if with_up:
-                                fwd = lambda h: arch.run_layer(layer, l, h, st.ids[rows], **app_kw)   # noqa: E731
-                                xt = next(cit)[2] if cit is not None else comp_input(l, par, rows)
-                                hooks.on = False
-                                if recd is not None:
-                                    recd.on = False
-                                try:
-                                    if tap is None:   # first batch: the leader map exists only after its forward
-                                        tap = utap["t"] = UpstreamTap(layer, dict(hooks.leader), force_fp64=hooks._force_fp64)
-                                        tap.valid_mask = vm_b
-                                        tap.pair(fwd, arch.embed(st.ids[rows]) if l == 0 else hx.to(dev), xt)
-                                    else:
-                                        tap.valid_mask = vm_b
-                                        tap.second(fwd, xt)
-                                finally:
-                                    hooks.on = True
-                                    if recd is not None:
-                                        recd.on = True
-                        out.put(i, y)
-                if out.digest is not None:
-                    serial_receipts[st.name] = (out.end_row, out.digest.hexdigest())
+                run_serial_capture_stream(
+                    arch=arch, layer=layer, l=l, ai=ai, par=par, st=st, bs=bs, dev=dev, streams=streams,
+                    hooks=hooks, recd=recd, utap=utap, comp_input=comp_input, app_kw=app_kw,
+                    low_disk_reclaim=_low_disk_reclaim, with_up=with_up,
+                    stop_on_recd_done=stop_on_recd_done, serial_receipts=serial_receipts,
+                )
 
             _bg_published = False
             with clock.phase("capture"):
                 if shards:
-                    _use_bg_merge = bool(
-                        _cap_merger.enabled and ex is not None and l in todo and pending
-                        and not (work / "layers" / f"L{l:03d}.pt").exists()
-                        and not ctx.keep_orig and ctx.protect is None
+                    _use_bg_merge = should_use_bg_capture_merge(
+                        cap_merger_enabled=_cap_merger.enabled, ex=ex, in_todo=(l in todo), pending=pending,
+                        layer_committed=(work / "layers" / f"L{l:03d}.pt").exists(), keep_orig=bool(ctx.keep_orig),
                     )
                     if _use_bg_merge:
                         hres, recd, _pub_b = run_bg_sharded_capture_and_publish(
@@ -1695,12 +1652,27 @@ def main(argv=None):
                         if hooks is not None:
                             hooks.remove()
                         if "pool" in streams:
+                            _skip_pool_serial = bool(
+                                not looped and not need_mtp_stream and not a.record_to
+                                and last_pool_layer is not None and l > last_pool_layer
+                            )
+                            _stop_pool_serial = bool(
+                                not looped and not need_mtp_stream and not a.record_to
+                                and (l >= last_pool_layer if last_pool_layer is not None else l == last)
+                            )
                             if recd is not None:
                                 n_base, ntok_base = recd.counts.clone(), recd.ntok
                                 recd.stop_at = resolve_moe_cover_stop_at(a.moe_cover_n, a.coverage, ex.gate_up_proj.shape[2])
-                            _ps = prof.start("capture.pool")
-                            run(streams["pool"], a.calib_bs, stop_on_recd_done=(not looped and l == last and not need_mtp_stream))
-                            prof.stop(_ps)
+                            if _skip_pool_serial:
+                                if recd is not None and recd.stop_at is not None and int(recd.counts.min()) < int(recd.stop_at):
+                                    raise RuntimeError(
+                                        f"layer {l}: pool pass pruned via base routing counts, but actual min "
+                                        f"{int(recd.counts.min())} < stop_at={int(recd.stop_at)}"
+                                    )
+                            else:
+                                _ps = prof.start("capture.pool")
+                                run(streams["pool"], a.calib_bs, stop_on_recd_done=_stop_pool_serial)
+                                prof.stop(_ps)
                             if recd is not None:
                                 key_cov = f"{l}.a{ai}" if looped else str(l)
                                 cs = cover_summary(n_base, recd.counts, recd.stop_at, ntok_base, recd.ntok)
@@ -1846,10 +1818,13 @@ def main(argv=None):
             _committer.flush()
             loop_drop(l)           # save reruns that application, and its merge needs the earlier ones' files
         t_layer.append(time.time() - t1)
+        _elastic.record_timings(cap_sec=max(0.01, time.time() - tc))
         layer_prog.record(t_layer[-1], done=state["next"])
         _pstat = layer_prog.format_status(state["next"])
         log(f"{done}: {t_layer[-1]:.0f}s" + (f" ({_pstat})" if _pstat else ""))
         prof.dump(work / "prof" / f"lead_{os.getpid()}.json")
+    arch.offload_phase = "full"
+    _elastic.refresh(window=1, pending_count=len(pending))
 
     _committer.flush()
     if role == RunRole.LEAD_RECORD:   # every --layers layer recorded (recording.json); rounding is the --round-from runs' job

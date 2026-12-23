@@ -1,0 +1,308 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 Morrowmake
+"""Elastic capture/round GPU role partitioning with automatic bidirectional work-stealing.
+
+On multi-GPU runs (``N >= 4`` GPUs with cross-layer pipelining ``window >= 2``), partitions GPUs
+into ``C`` capture-affinity ranks (lead + ``C - 1`` workers) and ``N - C`` rounding-affinity ranks
+so capture of layer ``L + 1`` overlaps rounding/packing of layer ``L`` without barrier stampedes
+or N-way disk/tmpfs contention, while producing 0-bit identical outputs:
+
+  - Capture-affinity ranks prioritize open capture slices and automatically steal open rounding
+    chunks whenever the capture queue is empty or the pipeline window is full.
+  - Rounding-affinity ranks stay on open rounding work without yielding to capture while pending
+    layers exist, and automatically steal open capture slices whenever the rounding queue empties
+    or capture starves the pipeline (``pending_count == 0`` or prolonged capture wait).
+  - Controlled via ``FITQ_ELASTIC_SCHED`` (default ``1``; set ``0|off`` to revert to all-N capture)
+    and optional ``FITQ_ELASTIC_CAP_GPUS`` override.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from enum import Enum
+import json
+import os
+from pathlib import Path
+import time
+from typing import Callable
+
+from fitq.convert.runtime.atomic import atomic_write_json
+from fitq.convert.runtime.workers import live_workers
+
+ELASTIC_STATE_FILE = "elastic_sched.json"
+DEFAULT_STEAL_GRACE_SEC = 2.0
+_DISABLED_ENV = frozenset({"0", "off", "false", "no"})
+
+
+class ElasticRole(str, Enum):
+    """Per-process scheduling affinity role (work-stealing allows any role to take any task when idle)."""
+
+    CAPTURE = "capture"
+    ROUND = "round"
+    SHARED = "shared"
+
+
+@dataclass(frozen=True)
+class ElasticPlan:
+    """Snapshot of the active elastic capture/round role partition."""
+
+    enabled: bool
+    n_gpus: int
+    cap_gpus: int
+    round_gpus: int
+    reason: str
+    capture_pids: tuple[int, ...] = ()
+    round_pids: tuple[int, ...] = ()
+    pending_count: int = 0
+    window: int = 1
+
+
+def elastic_sched_enabled() -> bool:
+    """True unless explicitly disabled via ``FITQ_ELASTIC_SCHED=0|off|false|no``."""
+    raw = os.environ.get("FITQ_ELASTIC_SCHED", "1").strip().lower()
+    return raw not in _DISABLED_ENV
+
+
+def _parse_env_cap_gpus() -> int | None:
+    raw = os.environ.get("FITQ_ELASTIC_CAP_GPUS", "").strip()
+    if not raw:
+        return None
+    try:
+        v = int(raw)
+    except ValueError:
+        return None
+    return v if v >= 1 else None
+
+
+def compute_capture_pool_size(
+    n_gpus: int,
+    window: int,
+    *,
+    cap_sec: float | None = None,
+    round_sec: float | None = None,
+    env_cap_gpus: int | None = None,
+) -> int:
+    """Compute capture-affinity GPU count ``C`` for ``n_gpus`` GPUs and pipeline ``window``.
+
+    - When ``n_gpus < 4`` or ``window < 2``: returns ``max(1, n_gpus)`` (no partitioning).
+    - When ``cap_sec`` and ``round_sec`` EMAs are positive: allocates GPUs proportionally to
+      ``cap_sec / (cap_sec + round_sec)``, clamped to ``[max(1, n_gpus // 4), n_gpus - 1]`` so
+      neither stage starves.
+    - Cold-start default for ``n_gpus >= 4``: balanced split ``max(2, min(n_gpus - 2, n_gpus // 2))``
+      (e.g. ``4 -> 2``, ``6 -> 3``, ``8 -> 4``).
+    """
+    n = max(1, int(n_gpus))
+    if n < 4 or int(window) < 2:
+        return n
+    override = env_cap_gpus if env_cap_gpus is not None else _parse_env_cap_gpus()
+    if override is not None:
+        return max(1, min(n, int(override)))
+    if cap_sec is not None and round_sec is not None and cap_sec > 0.0 and round_sec > 0.0:
+        frac = float(cap_sec) / (float(cap_sec) + float(round_sec))
+        want = int(round(n * frac))
+        lo = max(1, n // 4)
+        hi = n - 1
+        return max(lo, min(hi, want))
+    return max(2, min(n - 2, n // 2))
+
+
+def write_elastic_state(work: Path, sig: str, plan: ElasticPlan, *, updated: float | None = None) -> Path:
+    """Atomically persist the current elastic role partition into ``<work>/elastic_sched.json``."""
+    p = Path(work) / ELASTIC_STATE_FILE
+    payload = {
+        "sig": str(sig),
+        "enabled": bool(plan.enabled),
+        "n_gpus": int(plan.n_gpus),
+        "cap_gpus": int(plan.cap_gpus),
+        "round_gpus": int(plan.round_gpus),
+        "reason": str(plan.reason),
+        "capture_pids": [int(x) for x in plan.capture_pids],
+        "round_pids": [int(x) for x in plan.round_pids],
+        "pending_count": int(plan.pending_count),
+        "window": int(plan.window),
+        "updated": float(time.time() if updated is None else updated),
+    }
+    atomic_write_json(p, payload)
+    return p
+
+
+def read_elastic_state(work: Path, *, sig: str) -> dict | None:
+    """Read and validate ``<work>/elastic_sched.json`` (returns None if missing, stale, or mismatched)."""
+    p = Path(work) / ELASTIC_STATE_FILE
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("sig") != sig:
+        return None
+    return data
+
+
+def resolve_worker_role(state: dict | None, pid: int, *, sig: str) -> ElasticRole:
+    """Resolve ``ElasticRole`` for ``pid`` from a published elastic state dict."""
+    if not isinstance(state, dict) or state.get("sig") != sig or not state.get("enabled"):
+        return ElasticRole.SHARED
+    p_int = int(pid)
+    if p_int in (state.get("capture_pids") or ()):
+        return ElasticRole.CAPTURE
+    if p_int in (state.get("round_pids") or ()):
+        return ElasticRole.ROUND
+    return ElasticRole.SHARED
+
+
+def worker_should_prefer_capture(
+    role: ElasticRole,
+    *,
+    has_round_work: bool,
+    pending_count: int,
+    capture_wait_sec: float = 0.0,
+    steal_grace_sec: float = DEFAULT_STEAL_GRACE_SEC,
+) -> bool:
+    """True when this worker should check/claim capture slices ahead of rounding work.
+
+    - ``CAPTURE`` and ``SHARED`` roles always prioritize capture slices.
+    - ``ROUND`` roles stay on open rounding work while ``pending_count >= 1`` and open rounding work
+      exists, automatically stealing capture slices whenever the rounding queue empties, the pipeline
+      is starved (``pending_count <= 0``), or a single-layer pipeline has waited beyond ``steal_grace_sec``.
+    """
+    if role != ElasticRole.ROUND:
+        return True
+    if not has_round_work:
+        return True
+    if int(pending_count) <= 0:
+        return True
+    if int(pending_count) <= 1 and float(capture_wait_sec) >= float(steal_grace_sec):
+        return True
+    return False
+
+
+def worker_should_yield_for_capture(
+    role: ElasticRole,
+    *,
+    has_open_capture_fn: Callable[[], bool] | None,
+    has_more_round_work: bool,
+    pending_count: int,
+) -> bool:
+    """Return whether a worker rounding a layer should yield between chunks for an open capture slice."""
+    if has_open_capture_fn is None:
+        return False
+    if role == ElasticRole.ROUND and has_more_round_work and int(pending_count) >= 1:
+        return False
+    return bool(has_open_capture_fn())
+
+
+class ElasticScheduler:
+    """Lead-side adaptive capture/round GPU role partitioner with EMA timing feedback."""
+
+    def __init__(
+        self,
+        work: Path,
+        sig: str,
+        *,
+        enabled: bool = True,
+        lead_pid: int | None = None,
+        idle_min: float = 5.0,
+        ema_alpha: float = 0.35,
+        live_workers_fn: Callable[[Path, float], list[dict]] | None = None,
+        log_fn: Callable[[str], None] | None = None,
+    ):
+        self.work = Path(work)
+        self.sig = str(sig)
+        self.enabled = bool(enabled and elastic_sched_enabled())
+        self.lead_pid = int(os.getpid() if lead_pid is None else lead_pid)
+        self.idle_min = max(1.0, float(idle_min))
+        self.ema_alpha = min(0.9, max(0.05, float(ema_alpha)))
+        self._live_workers_fn = live_workers_fn or (lambda w, m: live_workers(w, m))
+        self._log_fn = log_fn
+        self._cap_ema: float | None = None
+        self._round_ema: float | None = None
+        self._last_plan: ElasticPlan | None = None
+
+    @property
+    def last_plan(self) -> ElasticPlan | None:
+        return self._last_plan
+
+    def record_timings(self, *, cap_sec: float | None = None, round_sec: float | None = None) -> None:
+        """Update exponential moving averages of per-layer capture and rounding wall times."""
+        a = self.ema_alpha
+        if cap_sec is not None and cap_sec > 0.0:
+            self._cap_ema = float(cap_sec) if self._cap_ema is None else (a * float(cap_sec) + (1.0 - a) * self._cap_ema)
+        if round_sec is not None and round_sec > 0.0:
+            self._round_ema = (
+                float(round_sec) if self._round_ema is None else (a * float(round_sec) + (1.0 - a) * self._round_ema)
+            )
+
+    def refresh(
+        self,
+        *,
+        window: int,
+        pending_count: int,
+        workers: list[dict] | None = None,
+        persist: bool = True,
+    ) -> ElasticPlan:
+        """Recompute and optionally publish the elastic role partition for the current fleet state."""
+        w_entries = list(self._live_workers_fn(self.work, self.idle_min) if workers is None else workers)
+        w_entries.sort(key=lambda e: (float(e.get("t_start", 0.0)), int(e["pid"])))
+        worker_pids = [int(e["pid"]) for e in w_entries if int(e["pid"]) != self.lead_pid]
+        n_gpus = 1 + len(worker_pids)
+        win = max(1, int(window))
+        pend = max(0, int(pending_count))
+
+        if not self.enabled:
+            plan = ElasticPlan(
+                enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="disabled",
+                capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                pending_count=pend, window=win,
+            )
+        elif n_gpus < 4:
+            plan = ElasticPlan(
+                enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="small_fleet",
+                capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                pending_count=pend, window=win,
+            )
+        elif win < 2:
+            plan = ElasticPlan(
+                enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="sync_window",
+                capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                pending_count=pend, window=win,
+            )
+        else:
+            c_gpus = compute_capture_pool_size(n_gpus, win, cap_sec=self._cap_ema, round_sec=self._round_ema)
+            if c_gpus >= n_gpus:
+                plan = ElasticPlan(
+                    enabled=False, n_gpus=n_gpus, cap_gpus=n_gpus, round_gpus=0, reason="all_capture",
+                    capture_pids=(self.lead_pid, *worker_pids), round_pids=(),
+                    pending_count=pend, window=win,
+                )
+            else:
+                cap_w = max(0, c_gpus - 1)
+                cap_pids = (self.lead_pid, *worker_pids[:cap_w])
+                rnd_pids = tuple(worker_pids[cap_w:])
+                why = "ema_balanced" if (self._cap_ema is not None and self._round_ema is not None) else "default_split"
+                plan = ElasticPlan(
+                    enabled=True, n_gpus=n_gpus, cap_gpus=len(cap_pids), round_gpus=len(rnd_pids),
+                    reason=why, capture_pids=cap_pids, round_pids=rnd_pids,
+                    pending_count=pend, window=win,
+                )
+
+        prev = self._last_plan
+        changed = (
+            prev is None
+            or prev.enabled != plan.enabled
+            or prev.cap_gpus != plan.cap_gpus
+            or prev.round_gpus != plan.round_gpus
+        )
+        self._last_plan = plan
+        if changed and plan.enabled and self._log_fn is not None:
+            self._log_fn(
+                f"elastic scheduler: {plan.cap_gpus} capture-affinity / {plan.round_gpus} round-affinity GPUs "
+                f"(N={plan.n_gpus}, window={plan.window}, reason={plan.reason})"
+            )
+        if persist:
+            write_elastic_state(self.work, self.sig, plan)
+        return plan
+
+    def cleanup(self) -> None:
+        try:
+            (self.work / ELASTIC_STATE_FILE).unlink(missing_ok=True)
+        except OSError:
+            pass

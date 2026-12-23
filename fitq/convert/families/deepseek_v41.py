@@ -37,6 +37,7 @@ from fitq.convert.families._common import (
 )
 from fitq.convert.families.base import FamilyAdapter
 from fitq.convert.families.registry import register_family, register_router
+from fitq.convert.runtime.compat import bmm_f32
 
 
 _MX_READ_CHUNK = 16
@@ -71,6 +72,18 @@ def _hc_split_sinkhorn(
     return pre, post, comb
 
 
+def _bmm_f32_chunked(a: torch.Tensor, b: torch.Tensor, *, max_batch: int = 65535) -> torch.Tensor:
+    """Run ``bmm_f32(a, b)`` respecting CUDA batched GEMM ``gridDim.z <= 65535``."""
+    nb = int(a.shape[0])
+    if nb <= max_batch:
+        return bmm_f32(a, b)
+    out = torch.empty((nb, int(a.shape[1]), int(b.shape[2])), dtype=torch.float32, device=a.device)
+    for i0 in range(0, nb, max_batch):
+        i1 = min(nb, i0 + max_batch)
+        out[i0:i1] = bmm_f32(a[i0:i1], b[i0:i1])
+    return out
+
+
 def _sparse_attn_chunk(
     q_c: torch.Tensor, kv: torch.Tensor, attn_sink: torch.Tensor, idx_c: torch.Tensor, softmax_scale: float,
 ) -> torch.Tensor:
@@ -79,14 +92,26 @@ def _sparse_attn_chunk(
     valid = idx_c >= 0
     flat_idx = idx_c.clamp_min(0).long().reshape(bsz, q_len * k_sel)
     kv_sel = kv.gather(1, flat_idx.unsqueeze(-1).expand(-1, -1, head_dim)).view(bsz, q_len, k_sel, head_dim)
-    scores = torch.einsum("bshd,bskd->bshk", q_c.float(), kv_sel.float()) * float(softmax_scale)
+    nb = bsz * q_len
+    q_3d = q_c.reshape(nb, n_heads, head_dim)
+    kv_3d = kv_sel.reshape(nb, k_sel, head_dim)
+    if kv_3d.dtype != q_3d.dtype:
+        kv_3d = kv_3d.to(q_3d.dtype)
+    need_grad = bool(torch.is_grad_enabled() and (q_c.requires_grad or kv.requires_grad or attn_sink.requires_grad))
+    if not need_grad:
+        scores = _bmm_f32_chunked(q_3d, kv_3d.transpose(1, 2)).view(bsz, q_len, n_heads, k_sel) * float(softmax_scale)
+    else:
+        scores = torch.bmm(q_3d.float(), kv_3d.float().transpose(1, 2)).view(bsz, q_len, n_heads, k_sel) * float(softmax_scale)
     valid_m = valid.unsqueeze(2)
     scores = scores.masked_fill(~valid_m, float("-inf"))
     row_max = scores.amax(dim=-1, keepdim=True).clamp_min(-1e30)
     exp_s = torch.where(valid_m, torch.exp(scores - row_max), torch.zeros_like(scores))
     sink_exp = torch.exp(attn_sink.float().view(1, 1, n_heads, 1) - row_max)
     probs = (exp_s / (exp_s.sum(dim=-1, keepdim=True) + sink_exp)).to(q_c.dtype)
-    return torch.einsum("bshk,bskd->bshd", probs, kv_sel)
+    probs_3d = probs.reshape(nb, n_heads, k_sel)
+    if not need_grad:
+        return _bmm_f32_chunked(probs_3d, kv_3d).to(q_c.dtype).view(bsz, q_len, n_heads, head_dim)
+    return torch.bmm(probs_3d, kv_3d).view(bsz, q_len, n_heads, head_dim)
 
 
 def _sparse_attn_q_chunk(
@@ -209,21 +234,26 @@ def _select_candidate_blocks(logits: torch.Tensor, compress_lens: torch.Tensor, 
     return keep.repeat_interleave(block_size, dim=-1)[..., :width]
 
 
-def _encode_topk_pair(idxs: torch.Tensor, index_topk: int, dtype: torch.dtype) -> tuple[torch.Tensor, torch.Tensor]:
+def _encode_topk_pair(
+    idxs: torch.Tensor, index_topk: int, dtype: torch.dtype, *, max_valid_index: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
     bsz, seqlen, k_cur = idxs.shape
     padded = idxs.new_full((bsz, seqlen, index_topk), -1)
     if k_cur > 0:
         padded[:, :, :k_cur] = idxs[:, :, :index_topk]
     shifted = (padded + 1).clamp_min(0)
-    if int(shifted.max().item()) >= (1 << 14):
-        raise ValueError(f"DeepSeek-V4.1 carry stream supports sequence lengths up to 16382 (got max index {int(padded.max().item())})")
+    # Skip synchronous GPU->CPU .item() stall when caller statically bounds max index < 16383
+    if max_valid_index is None or int(max_valid_index) >= ((1 << 14) - 1):
+        if int(shifted.max().item()) >= (1 << 14):
+            raise ValueError(f"DeepSeek-V4.1 carry stream supports sequence lengths up to 16382 (got max index {int(padded.max().item())})")
     return (shifted & 0x7F).to(dtype), (shifted >> 7).to(dtype)
 
 
 def _decode_topk_pair(lo: torch.Tensor, hi: torch.Tensor, k_eff: int) -> torch.Tensor:
     if k_eff <= 0:
         return torch.empty(lo.size(0), lo.size(1), 0, dtype=torch.int32, device=lo.device)
-    return ((hi[:, :, :k_eff].float().round().to(torch.int32) << 7) | lo[:, :, :k_eff].float().round().to(torch.int32)) - 1
+    # Values in [0, 127] are exact integers in BF16/FP16/FP32 -> direct int32 cast avoids FP32 round buffers
+    return ((hi[:, :, :k_eff].to(torch.int32) << 7) | lo[:, :, :k_eff].to(torch.int32)) - 1
 
 
 # ---------------------------------------------------------------------------------------------------- Engram host hash state
@@ -432,23 +462,30 @@ class DeepSeekV41Indexer(nn.Module):
             return torch.empty(bsz, seqlen, 0, dtype=torch.int32, device=x.device), index_k_full
 
         # Index selection produces non-differentiable int32 indices; compute scores under no_grad in query chunks
-        # so long sequences (8K-16K) and backward passes never retain multi-GiB [B, S, H, comp_len] buffers.
+        # using Tensor-Core bmm_f32 (FP32 accumulation) so long sequences never retain multi-GiB buffers.
         with torch.no_grad():
-            ik_f = index_k_full[:, :comp_len].detach().float()
+            ik_d = index_k_full[:, :comp_len].detach()
             q_d = q.detach()
+            if ik_d.dtype != q_d.dtype:
+                ik_d = ik_d.to(q_d.dtype)
+            ik_t = ik_d.transpose(1, 2)
             w_d = weights.detach()
             per_q = max(1, int(bsz) * int(self.n_heads) * int(comp_len) * 4)
             q_chk = max(1, min(int(seqlen), int((256 << 20) // per_q)))
             if q_chk >= seqlen:
-                scores = (torch.einsum("bshd,btd->bsht", q_d.float(), ik_f).relu() * w_d.float().unsqueeze(-1)).sum(dim=2)
+                dots = bmm_f32(
+                    q_d.reshape(bsz, seqlen * self.n_heads, self.index_head_dim), ik_t,
+                ).view(bsz, seqlen, self.n_heads, comp_len)
+                scores = (dots.relu_() * w_d.float().unsqueeze(-1)).sum(dim=2)
             else:
                 scores = torch.empty((bsz, seqlen, comp_len), dtype=torch.float32, device=x.device)
                 for s0 in range(0, seqlen, q_chk):
                     s1 = min(seqlen, s0 + q_chk)
-                    scores[:, s0:s1] = (
-                        torch.einsum("bshd,btd->bsht", q_d[:, s0:s1].float(), ik_f).relu()
-                        * w_d[:, s0:s1].float().unsqueeze(-1)
-                    ).sum(dim=2)
+                    ql = s1 - s0
+                    dots = bmm_f32(
+                        q_d[:, s0:s1].reshape(bsz, ql * self.n_heads, self.index_head_dim), ik_t,
+                    ).view(bsz, ql, self.n_heads, comp_len)
+                    scores[:, s0:s1] = (dots.relu_() * w_d[:, s0:s1].float().unsqueeze(-1)).sum(dim=2)
             compress_lens = (torch.arange(1, seqlen + 1, device=x.device) // ratio).unsqueeze(-1)
             scores = scores.masked_fill(torch.arange(comp_len, device=x.device) >= compress_lens, float("-inf"))
             if self.uses_candidates and comp_len > self.candidate_topk_blocks * self.candidate_block_size:
@@ -512,7 +549,7 @@ class DeepSeekV41Attention(nn.Module):
             latent = self.compressor(x) if self.is_kv_source else None
             if self.is_index_source:
                 comp_idxs, out_shared_ik = self.indexer(x, qr, latent, shared_index_k, freqs_cis, offset=0)
-                out_lo, out_hi = _encode_topk_pair(comp_idxs, self.index_topk, x.dtype)
+                out_lo, out_hi = _encode_topk_pair(comp_idxs, self.index_topk, x.dtype, max_valid_index=max(0, comp_len - 1))
             else:
                 comp_idxs = _decode_topk_pair(shared_topk_lo, shared_topk_hi, min(self.index_topk, comp_len))
             if latent is not None and comp_len > 0:
