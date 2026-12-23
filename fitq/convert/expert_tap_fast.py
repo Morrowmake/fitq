@@ -21,7 +21,93 @@ import torch
 import torch.nn.functional as F
 
 from fitq.convert.expert_upload import expert_to_device
-from fitq.convert.syrk import syrk_gram, syrk_mode, triton_syrk, _use_triton_for
+from fitq.convert.syrk import _TRITON_OK, syrk_gram, syrk_mode, triton_syrk, _use_triton_for
+
+if _TRITON_OK:
+    import triton as _triton
+    import triton.language as _tl
+
+    @_triton.jit
+    def _segmented_sum_f64_kernel(W_ptr, START_ptr, CNT_ptr, OUT_ptr, BLOCK: _tl.constexpr):
+        e = _tl.program_id(0)
+        cnt = _tl.load(CNT_ptr + e)
+        if cnt <= 0:
+            _tl.store(OUT_ptr + e, 0.0)
+            return
+        start = _tl.load(START_ptr + e)
+        acc = _tl.zeros((BLOCK,), dtype=_tl.float64)
+        offs = _tl.arange(0, BLOCK)
+        i = 0
+        while i < cnt:
+            idx = i + offs
+            m = idx < cnt
+            v = _tl.load(W_ptr + start + idx, mask=m, other=0.0).to(_tl.float64)
+            acc += v
+            i += BLOCK
+        _tl.store(OUT_ptr + e, _tl.sum(acc, axis=0))
+
+
+def _segmented_cumsum_diff_f64(
+    w_all: torch.Tensor,
+    counts_t: torch.Tensor,
+    mask_t: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Zero-sync FP64 per-expert segmented sum via prefix-sum differencing (``< 1e-13`` exact)."""
+    E = int(counts_t.numel())
+    if w_all.numel() == 0 or E == 0:
+        return torch.zeros(E, dtype=torch.float64, device=w_all.device)
+    cs = torch.cumsum(w_all.to(dtype=torch.float64), dim=0)
+    ends = torch.cumsum(counts_t, dim=0)
+    starts = ends - counts_t
+    nz = counts_t > 0
+    end_v = cs[(ends - 1).clamp_min(0)]
+    start_v = torch.where(starts > 0, cs[(starts - 1).clamp_min(0)], torch.zeros_like(end_v))
+    out = torch.where(nz, end_v - start_v, torch.zeros_like(end_v))
+    if mask_t is not None:
+        out = torch.where(mask_t, out, torch.zeros_like(out))
+    return out
+
+
+def _segmented_sum_f64(
+    w_all: torch.Tensor,
+    counts_t: torch.Tensor,
+    counts_list: list[int],
+    *,
+    mask_t: torch.Tensor | None = None,
+    mask_list: list[bool] | None = None,
+) -> torch.Tensor:
+    """Deterministic zero-atomic FP64 per-expert weight sum with zero extra GPU->CPU syncs.
+
+    - CUDA + Triton: 1-launch per-expert FP64 reduction (0 syncs, 0-ULP claim-partition invariant).
+    - CUDA without Triton: GPU FP64 ``cumsum`` segmented diff (0 syncs, ``< 1e-13`` exact).
+    - CPU: per-expert slice FP64 sum (0-ULP claim-partition invariant).
+    """
+    E = int(counts_t.numel())
+    if w_all.numel() == 0 or E == 0:
+        return torch.zeros(E, dtype=torch.float64, device=w_all.device)
+    if w_all.is_cuda:
+        if _TRITON_OK:
+            w_c = w_all.contiguous()
+            ends = torch.cumsum(counts_t, dim=0)
+            starts = (ends - counts_t).contiguous()
+            cnt_c = counts_t.contiguous()
+            out = torch.empty(E, dtype=torch.float64, device=w_all.device)
+            with torch.cuda.device(w_all.device):
+                _segmented_sum_f64_kernel[(E,)](w_c, starts, cnt_c, out, BLOCK=256)
+            if mask_t is not None:
+                out = torch.where(mask_t, out, torch.zeros_like(out))
+            return out
+        return _segmented_cumsum_diff_f64(w_all, counts_t, mask_t=mask_t)
+    w_f64 = w_all.detach().to(dtype=torch.float64)
+    out = torch.zeros(E, dtype=torch.float64, device=w_all.device)
+    s0 = 0
+    for e, c_eff in enumerate(counts_list):
+        if c_eff:
+            s1 = s0 + c_eff
+            if mask_list is None or mask_list[e]:
+                out[e] = w_f64[s0:s1].sum()
+            s0 = s1
+    return out
 
 _DEFAULT_FLUSH_ROWS = 3200
 _WIDE_FLUSH_ROWS = 2048
@@ -312,6 +398,61 @@ def _triu_layout(E: int, D: int, I: int) -> tuple[int, int, int]:
     return nd, ni, total
 
 
+def _triu_stripe_plan(E: int, D: int, I: int, n_stripes: int = 16) -> list[tuple[int, int, list[tuple[str, int, int, int, int]]]]:
+    """Deterministically partition packed-triu ``[Hall, R, Rd, Ad]`` into matrix-aligned contiguous stripes.
+
+    Returns a list of ``(stripe_start, stripe_end, items)`` where each item is
+    ``(section, e0, e1, local_off_start, local_off_end)`` with ``section in ('Hall', 'R', 'Rd', 'Ad')``.
+    """
+    nd, ni, total = _triu_layout(E, D, I)
+    if total == 0:
+        return []
+    target_stripes = max(1, min(int(n_stripes), 1 + 3 * int(E)))
+    target_elems = max(1, (total + target_stripes - 1) // target_stripes)
+    # Build atomic matrix units: (section, e_idx, elems, global_off)
+    units: list[tuple[str, int, int, int]] = [("Hall", 0, nd, 0)]
+    off = nd
+    for e in range(int(E)):
+        units.append(("R", e, nd, off))
+        off += nd
+    for e in range(int(E)):
+        units.append(("Rd", e, ni, off))
+        off += ni
+    for e in range(int(E)):
+        units.append(("Ad", e, ni, off))
+        off += ni
+
+    raw_stripes: list[list[tuple[str, int, int, int]]] = []
+    cur: list[tuple[str, int, int, int]] = []
+    cur_el = 0
+    for u in units:
+        if cur and cur_el >= target_elems and len(raw_stripes) + 1 < target_stripes:
+            raw_stripes.append(cur)
+            cur = []
+            cur_el = 0
+        cur.append(u)
+        cur_el += u[2]
+    if cur:
+        raw_stripes.append(cur)
+
+    plan: list[tuple[int, int, list[tuple[str, int, int, int, int]]]] = []
+    for grp in raw_stripes:
+        s0 = grp[0][3]
+        s1 = grp[-1][3] + grp[-1][2]
+        # Merge adjacent units of the same section into contiguous (section, e0, e1, local_a, local_b) runs.
+        runs: list[tuple[str, int, int, int, int]] = []
+        for sec, e_idx, el, g_off in grp:
+            la = g_off - s0
+            lb = la + el
+            if runs and runs[-1][0] == sec and runs[-1][2] == e_idx and runs[-1][4] == la:
+                p_sec, p_e0, _p_e1, p_la, _p_lb = runs[-1]
+                runs[-1] = (p_sec, p_e0, e_idx + 1, p_la, lb)
+            else:
+                runs.append((sec, e_idx, e_idx + 1, la, lb))
+        plan.append((s0, s1, runs))
+    return plan
+
+
 _SHM_FALLBACK_ERRNOS = frozenset(
     e for e in (getattr(errno, "ENOSPC", None), getattr(errno, "EDQUOT", None)) if e is not None
 )
@@ -568,7 +709,7 @@ class OnlineExpertTap:
 
     def _accum_ad_all(self, hs_use: torch.Tensor, *, sp: torch.Tensor | None = None) -> None:
         from fitq.convert.capture import down_input
-        from fitq.convert.runtime.compat import mm_f32
+        from fitq.convert.runtime.compat import bmm_f32
 
         E = self.E
         n_tok = int(hs_use.shape[0])
@@ -576,8 +717,8 @@ class OnlineExpertTap:
             return
         ad_buf = self._ad_buf
         i2 = int(self.ex.gate_up_proj.shape[1])
-        # Fast zero-copy strided path for large unweighted BF16/FP16 calls: avoids [T, G, I] -> [G, T, I]
-        # permute().contiguous() HBM copy and per-expert syrk_mode() env dispatch.
+        # Fast zero-copy strided path for large unweighted BF16/FP16 calls: batched bmm_f32 replaces E
+        # serial mm_f32 calls while avoiding [T, G, I] -> [G, T, I] contiguous HBM copies.
         if (
             self._can_batch_dn
             and E >= 2
@@ -587,6 +728,7 @@ class OnlineExpertTap:
             and n_tok >= 2048
         ):
             g_step = down_group_size(n_tok, i2, E, max_group=32, mem_budget=512 << 20)
+            bmm_cap = max(1, (256 << 20) // max(1, self.I * self.I * 4))
             for b0 in range(0, E, g_step):
                 b1 = min(E, b0 + g_step)
                 g_cur = b1 - b0
@@ -599,12 +741,16 @@ class OnlineExpertTap:
                     gu = F.linear(hs_use, w_flat).view(n_tok, g_cur, 2, self.I)
                     a_tgi = self.ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
                     del gu
-                for k_loc in range(g_cur):
-                    e = b0 + k_loc
-                    if ad_buf is not None and ad_buf._rows[e] > 0:
-                        ad_buf.flush_one(e, self.Ad[e])
-                    ak = a_tgi[:, k_loc, :]
-                    self.Ad[e].add_(mm_f32(ak.T, ak))
+                if ad_buf is not None:
+                    for e in range(b0, b1):
+                        if ad_buf._rows[e] > 0:
+                            ad_buf.flush_one(e, self.Ad[e])
+                for c0 in range(0, g_cur, bmm_cap):
+                    c1 = min(g_cur, c0 + bmm_cap)
+                    a_sub = a_tgi[:, c0:c1, :]
+                    grams = bmm_f32(a_sub.permute(1, 2, 0), a_sub.permute(1, 0, 2))
+                    self.Ad[b0 + c0 : b0 + c1].add_(grams)
+                    del grams
                 del a_tgi
             return
 
@@ -630,7 +776,7 @@ class OnlineExpertTap:
     def _accum_ad_subset(self, hs_use: torch.Tensor, active_ids: list[int], *, sp: torch.Tensor | None = None) -> None:
         """Accumulate ``Ad`` for a subset of still-warming experts using the same kernels as ``_accum_ad_all``."""
         from fitq.convert.capture import down_input
-        from fitq.convert.runtime.compat import mm_f32
+        from fitq.convert.runtime.compat import bmm_f32
 
         E_act = len(active_ids)
         n_tok = int(hs_use.shape[0])
@@ -651,6 +797,7 @@ class OnlineExpertTap:
         ):
             act_t = torch.tensor(active_ids, dtype=torch.long, device=self.dev)
             g_step = down_group_size(n_tok, i2, E_act, max_group=32, mem_budget=512 << 20)
+            bmm_cap = max(1, (256 << 20) // max(1, self.I * self.I * 4))
             for b0 in range(0, E_act, g_step):
                 b1 = min(E_act, b0 + g_step)
                 g_cur = b1 - b0
@@ -663,12 +810,23 @@ class OnlineExpertTap:
                     gu = F.linear(hs_use, w_flat).view(n_tok, g_cur, 2, self.I)
                     a_tgi = self.ex.act_fn(gu[:, :, 0, :]) * gu[:, :, 1, :]
                     del gu
-                for k_loc in range(g_cur):
-                    e = active_ids[b0 + k_loc]
-                    if ad_buf is not None and ad_buf._rows[e] > 0:
-                        ad_buf.flush_one(e, self.Ad[e])
-                    ak = a_tgi[:, k_loc, :]
-                    self.Ad[e].add_(mm_f32(ak.T, ak))
+                if ad_buf is not None:
+                    for e in active_ids[b0:b1]:
+                        if ad_buf._rows[e] > 0:
+                            ad_buf.flush_one(e, self.Ad[e])
+                for c0 in range(0, g_cur, bmm_cap):
+                    c1 = min(g_cur, c0 + bmm_cap)
+                    a_sub = a_tgi[:, c0:c1, :]
+                    grams = bmm_f32(a_sub.permute(1, 2, 0), a_sub.permute(1, 0, 2))
+                    sub_ids = active_ids[b0 + c0 : b0 + c1]
+                    if sub_ids[-1] - sub_ids[0] + 1 == len(sub_ids) and all(
+                        sub_ids[k] == sub_ids[0] + k for k in range(len(sub_ids))
+                    ):
+                        self.Ad[sub_ids[0] : sub_ids[-1] + 1].add_(grams)
+                    else:
+                        for k_loc, e in enumerate(sub_ids):
+                            self.Ad[e].add_(grams[k_loc])
+                    del grams
                 del a_tgi
             return
 
@@ -811,6 +969,7 @@ class OnlineExpertTap:
         n_valid_cpu = counts_valid_t.cpu()
         counts_list = n_valid_cpu.tolist()
 
+        tm_dev = None
         if topup_mask is not None:
             tm_cpu = topup_mask.detach().cpu().to(dtype=torch.bool).reshape(-1)
             if tm_cpu.numel() != self.E:
@@ -831,39 +990,89 @@ class OnlineExpertTap:
                 if c_eff:
                     self._n_cpu[e_i] += int(c_eff)
 
-        # Deterministic per-expert routing weight sum in FP64 (zero CUDA atomicAdd).
-        w_cpu = w_all.detach().double().cpu().tolist()
-        gsum_delta = [0.0] * self.E
-        s0_g = 0
-        for e, c_eff in enumerate(counts_list):
-            if c_eff:
-                s1_g = s0_g + c_eff
-                if tm_list is None or tm_list[e]:
-                    gsum_delta[e] = math.fsum(w_cpu[s0_g:s1_g])
-                s0_g = s1_g
-        if any(gsum_delta):
-            self.gsum.add_(torch.tensor(gsum_delta, dtype=torch.float64, device=self.dev))
+        # Deterministic per-expert routing weight sum in FP64 (zero CUDA atomicAdd, zero extra GPU->CPU sync).
+        if w_all.numel() > 0:
+            gsum_delta = _segmented_sum_f64(
+                w_all, counts_valid_t, counts_list, mask_t=tm_dev, mask_list=tm_list
+            )
+            self.gsum.add_(gsum_delta)
 
         r_buf, rd_buf = self._r_buf, self._rd_buf
-        s0 = 0
-        for e in range(self.E):
-            c_eff = int(counts_list[e])
-            if c_eff == 0:
-                continue
-            s1 = s0 + c_eff
-            if tm_list is None or tm_list[e]:
-                sw_e = sw_all[s0:s1]
-                xr = x_routed[s0:s1].float() * sw_e
-                hr = h_routed[s0:s1].float() * sw_e
-                if r_buf is not None:
-                    r_buf.add(e, xr, self.R)
+        total_routed = int(sw_all.shape[0])
+        if total_routed > 0:
+            active_rows = (
+                sum(c_eff for c_eff, keep in zip(counts_list, tm_list, strict=True) if keep)
+                if tm_list is not None
+                else total_routed
+            )
+            if active_rows > 0:
+                if tm_list is not None and active_rows * 2 < total_routed:
+                    # Sparse top-up: only scale the few active cold experts.
+                    s0 = 0
+                    for e in range(self.E):
+                        c_eff = int(counts_list[e])
+                        if c_eff == 0:
+                            continue
+                        s1 = s0 + c_eff
+                        if tm_list[e]:
+                            sw_e = sw_all[s0:s1]
+                            xr = x_routed[s0:s1].float() * sw_e
+                            hr = h_routed[s0:s1].float() * sw_e
+                            if r_buf is not None:
+                                r_buf.add(e, xr, self.R)
+                            else:
+                                _gram_add_fp64_(self.R[e], xr)
+                            if rd_buf is not None:
+                                rd_buf.add(e, hr, self.Rd)
+                            else:
+                                _gram_add_fp64_(self.Rd[e], hr)
+                        s0 = s1
                 else:
-                    _gram_add_fp64_(self.R[e], xr)
-                if rd_buf is not None:
-                    rd_buf.add(e, hr, self.Rd)
-                else:
-                    _gram_add_fp64_(self.Rd[e], hr)
-            s0 = s1
+                    # Vectorized slab-chunked cast+scale (<= 256 MiB temp VRAM, eliminates 2*E tiny kernel launches).
+                    row_bytes = max(1, (self.D + self.I) * 4)
+                    slab_rows = max(256, (256 << 20) // row_bytes)
+                    e_cur = 0
+                    s0 = 0
+                    while e_cur < self.E:
+                        # Group consecutive experts up to slab_rows.
+                        sl_e0 = e_cur
+                        sl_s0 = s0
+                        sl_rows = 0
+                        while e_cur < self.E:
+                            c_eff = int(counts_list[e_cur])
+                            if sl_rows > 0 and sl_rows + c_eff > slab_rows:
+                                break
+                            sl_rows += c_eff
+                            s0 += c_eff
+                            e_cur += 1
+                        if sl_rows == 0:
+                            continue
+                        sl_s1 = sl_s0 + sl_rows
+                        sw_sl = sw_all[sl_s0:sl_s1]
+                        xr_sl = x_routed[sl_s0:sl_s1].float()
+                        xr_sl = xr_sl.mul_(sw_sl) if x_routed.dtype != torch.float32 else (xr_sl * sw_sl)
+                        hr_sl = h_routed[sl_s0:sl_s1].float()
+                        hr_sl = hr_sl.mul_(sw_sl) if h_routed.dtype != torch.float32 else (hr_sl * sw_sl)
+                        loc = 0
+                        for e in range(sl_e0, e_cur):
+                            c_eff = int(counts_list[e])
+                            if c_eff == 0:
+                                continue
+                            loc1 = loc + c_eff
+                            if tm_list is None or tm_list[e]:
+                                xr_e = xr_sl[loc:loc1]
+                                hr_e = hr_sl[loc:loc1]
+                                if r_buf is not None:
+                                    # Detach buffered slice from whole-slab storage so BufferedGramAccum never pins slabs.
+                                    r_buf.add(e, xr_e.clone() if (c_eff < r_buf.flush_rows and xr_e.is_cuda) else xr_e, self.R)
+                                else:
+                                    _gram_add_fp64_(self.R[e], xr_e)
+                                if rd_buf is not None:
+                                    rd_buf.add(e, hr_e.clone() if (c_eff < rd_buf.flush_rows and hr_e.is_cuda) else hr_e, self.Rd)
+                                else:
+                                    _gram_add_fp64_(self.Rd[e], hr_e)
+                            loc = loc1
+                        del xr_sl, hr_sl
 
         if not is_topup:
             active_ids = (
@@ -1138,6 +1347,153 @@ class OnlineExpertTap:
             ad_div = ad_scale_div[e0:e1] if ad_scale_div is not None else scale_div
             ad_v[e0:e1].copy_(pack_sym_triu(self.Ad[e0:e1] / ad_div, dtype=torch.float32))
         return flat_gpu
+
+    def pack_stripe_to_host(
+        self,
+        dst_slice: torch.Tensor,
+        stripe_items: list[tuple[str, int, int, int, int]],
+        *,
+        add_inplace: bool = False,
+    ) -> None:
+        """Pack matrix-aligned ``stripe_items`` from GPU accumulators into ``dst_slice`` (host/mmap)."""
+        dst_dtype = dst_slice.dtype
+        nd, ni, _ = _triu_layout(self.E, self.D, self.I)
+        es = 4 if dst_dtype == torch.float32 else 8
+        chunk_d = max(1, (64 << 20) // max(1, nd * es))
+        chunk_i = max(1, (64 << 20) // max(1, ni * es))
+        use_pin = bool(self.dev.type == "cuda" and not getattr(torch.version, "hip", None))
+
+        def _write_sync(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
+            pk_c = pack_sym_triu(gpu_src, dtype=dst_dtype).cpu()
+            if add_inplace:
+                dst_t.add_(pk_c)
+            else:
+                dst_t.copy_(pk_c)
+
+        if not use_pin:
+            for sec, e0, e1, la, lb in stripe_items:
+                if sec == "Hall":
+                    _write_sync(dst_slice[la:lb], self.Hall)
+                elif sec == "R":
+                    v = dst_slice[la:lb].view(e1 - e0, nd)
+                    for k0 in range(0, e1 - e0, chunk_d):
+                        k1 = min(e1 - e0, k0 + chunk_d)
+                        _write_sync(v[k0:k1], self.R[e0 + k0 : e0 + k1])
+                elif sec == "Rd":
+                    v = dst_slice[la:lb].view(e1 - e0, ni)
+                    for k0 in range(0, e1 - e0, chunk_i):
+                        k1 = min(e1 - e0, k0 + chunk_i)
+                        _write_sync(v[k0:k1], self.Rd[e0 + k0 : e0 + k1])
+                elif sec == "Ad":
+                    v = dst_slice[la:lb].view(e1 - e0, ni)
+                    for k0 in range(0, e1 - e0, chunk_i):
+                        k1 = min(e1 - e0, k0 + chunk_i)
+                        _write_sync(v[k0:k1], self.Ad[e0 + k0 : e0 + k1])
+            return
+
+        pin_elems = max(nd, min(self.E, chunk_d) * nd, min(self.E, chunk_i) * ni)
+        pin_bufs = [
+            torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
+            torch.empty(pin_elems, dtype=dst_dtype, pin_memory=True),
+        ]
+        evts = [torch.cuda.Event(), torch.cuda.Event()]
+        pending: tuple[int, torch.Tensor, torch.Tensor] | None = None
+        slot = 0
+
+        def _drain() -> None:
+            nonlocal pending
+            if pending is None:
+                return
+            p_slot, p_dst, p_stage = pending
+            evts[p_slot].synchronize()
+            if add_inplace:
+                p_dst.add_(p_stage)
+            else:
+                p_dst.copy_(p_stage)
+            pending = None
+
+        def _enqueue(dst_t: torch.Tensor, gpu_src: torch.Tensor) -> None:
+            nonlocal pending, slot
+            pk = pack_sym_triu(gpu_src, dtype=dst_dtype)
+            n_el = pk.numel()
+            cur = slot
+            slot ^= 1
+            stage = pin_bufs[cur][:n_el].view(pk.shape)
+            stage.copy_(pk, non_blocking=True)
+            evts[cur].record()
+            _drain()
+            pending = (cur, dst_t, stage)
+
+        for sec, e0, e1, la, lb in stripe_items:
+            if sec == "Hall":
+                _enqueue(dst_slice[la:lb], self.Hall)
+            elif sec == "R":
+                v = dst_slice[la:lb].view(e1 - e0, nd)
+                for k0 in range(0, e1 - e0, chunk_d):
+                    k1 = min(e1 - e0, k0 + chunk_d)
+                    _enqueue(v[k0:k1], self.R[e0 + k0 : e0 + k1])
+            elif sec == "Rd":
+                v = dst_slice[la:lb].view(e1 - e0, ni)
+                for k0 in range(0, e1 - e0, chunk_i):
+                    k1 = min(e1 - e0, k0 + chunk_i)
+                    _enqueue(v[k0:k1], self.Rd[e0 + k0 : e0 + k1])
+            elif sec == "Ad":
+                v = dst_slice[la:lb].view(e1 - e0, ni)
+                for k0 in range(0, e1 - e0, chunk_i):
+                    k1 = min(e1 - e0, k0 + chunk_i)
+                    _enqueue(v[k0:k1], self.Ad[e0 + k0 : e0 + k1])
+        _drain()
+        del pin_bufs
+
+    def write_packed_sparse_bin(
+        self,
+        bin_path: Path,
+        sparse_ids: Sequence[int],
+        *,
+        dtype: torch.dtype = torch.float32,
+        mm: torch.Tensor | None = None,
+    ) -> dict:
+        """Flush and pack ONLY ``R[sparse_ids]`` and ``Rd[sparse_ids]`` (no Hall/Ad/warm experts) for sparse pool_gram."""
+        self.flush()
+        ids_sorted = sorted({int(e) for e in sparse_ids})
+        if any(e < 0 or e >= self.E for e in ids_sorted):
+            raise ValueError(f"write_packed_sparse_bin: expert id out of range 0..{self.E - 1}")
+        K = len(ids_sorted)
+        nd, ni, _ = _triu_layout(self.E, self.D, self.I)
+        tot_elems = K * (nd + ni)
+        if tot_elems == 0:
+            bin_path.parent.mkdir(parents=True, exist_ok=True)
+            bin_path.write_bytes(b"")
+        else:
+            if mm is None:
+                mm = _mmap_triu_bin(bin_path, tot_elems, dtype, shared=True, create_zero=False)
+            r_v = mm[: K * nd].view(K, nd)
+            rd_v = mm[K * nd :].view(K, ni)
+            es = 4 if dtype == torch.float32 else 8
+            chunk_d = max(1, min(K, (64 << 20) // max(1, nd * es)))
+            chunk_i = max(1, min(K, (64 << 20) // max(1, ni * es)))
+            idx_dev = torch.tensor(ids_sorted, dtype=torch.long, device=self.dev)
+            for k0 in range(0, K, chunk_d):
+                k1 = min(K, k0 + chunk_d)
+                r_v[k0:k1].copy_(pack_sym_triu(self.R.index_select(0, idx_dev[k0:k1]), dtype=dtype).cpu())
+            for k0 in range(0, K, chunk_i):
+                k1 = min(K, k0 + chunk_i)
+                rd_v[k0:k1].copy_(pack_sym_triu(self.Rd.index_select(0, idx_dev[k0:k1]), dtype=dtype).cpu())
+            del mm
+        return {
+            "bin": str(bin_path),
+            "E": self.E,
+            "D": self.D,
+            "I": self.I,
+            "dtype": "float32" if dtype == torch.float32 else "float64",
+            "N": int(self.N),
+            "Wsum": self.Wsum,
+            "gsum": self.gsum.detach().cpu().clone(),
+            "n": self.n.detach().cpu().clone(),
+            "sparse": True,
+            "sparse_ids": ids_sorted,
+            "sparse_elems": tot_elems,
+        }
 
     def write_packed_bin(
         self, bin_path: Path, *, dtype: torch.dtype = torch.float32, mm: torch.Tensor | None = None

@@ -32,6 +32,7 @@ import torch
 
 PIECE = 4 << 20       # bytes per pread / pwrite call
 READ_THREADS = 8      # concurrent preads of one reader (queue depth on the disk)
+WRITE_THREADS = 4     # cap on concurrent pwrites of one writer (bounded by CPU affinity)
 DEPTH = 3             # host buffers of a reader / writer (two held by the consumer, one in flight)
 
 
@@ -48,6 +49,48 @@ def _read_threads() -> int:
     except ValueError:
         return READ_THREADS
     return n if n >= 1 else READ_THREADS
+
+
+def _avail_cpus() -> int:
+    try:
+        return max(1, len(os.sched_getaffinity(0)))
+    except (AttributeError, OSError):
+        return max(1, int(os.cpu_count() or 1))
+
+
+def _write_threads() -> int:
+    """Effective writer-pool width for parallel disjoint ``pwrite`` calls, bounded by CPU affinity."""
+    raw = os.environ.get("FITQ_WRITE_THREADS", "").strip()
+    if raw:
+        try:
+            n = int(raw)
+            if n >= 1:
+                return n
+        except ValueError:
+            pass
+    avail = _avail_cpus()
+    return min(WRITE_THREADS, max(1, avail // 2))
+
+
+def compute_valid_seq_lens(valid_mask: torch.Tensor | None, seq_len: int) -> list[int] | None:
+    """Return per-row active prefix lengths ``S_eff`` (``0 <= s <= seq_len``) from bool ``valid_mask[N, S]``.
+
+    Returns ``None`` when ``valid_mask`` is ``None`` or every row uses the full ``seq_len`` (no trimming).
+    """
+    if valid_mask is None:
+        return None
+    vm = valid_mask.detach().to(device="cpu", dtype=torch.bool)
+    if vm.ndim != 2 or int(vm.shape[1]) != int(seq_len):
+        raise ValueError(f"compute_valid_seq_lens: expected [N, {seq_len}] mask, got {tuple(vm.shape)}")
+    S = int(seq_len)
+    if S == 0 or bool(vm.all().item()):
+        return None
+    # Active prefix length per row = 1 + last True column index (0 when a row has no valid tokens).
+    rev = vm.flip(dims=(1,))
+    has_any = rev.any(dim=1)
+    first_from_end = rev.to(dtype=torch.int64).argmax(dim=1)
+    lens = torch.where(has_any, S - first_from_end, torch.zeros_like(first_from_end)).tolist()
+    return None if all(l == S for l in lens) else [int(l) for l in lens]
 
 CALLS_AHEAD = 2       # recorded calls loaded ahead of the tap
 CACHE_SHARE = 0.25    # a written stream file above this share of the available memory is not kept cached (RowWriter)
@@ -125,21 +168,26 @@ _POOL_LOCK = threading.Lock()
 _HASH_POOL: list = []
 _HASH_POOL_LOCK = threading.Lock()
 
-STREAM_DIGEST_PREFIX = "blake2b-4m:"
+try:
+    import xxhash as _XXHASH
+except ImportError:
+    _XXHASH = None
+
+STREAM_DIGEST_PREFIX_XXH3 = "xxh3-128-4m:"
+STREAM_DIGEST_PREFIX_BLAKE2B = "blake2b-4m:"
+STREAM_DIGEST_PREFIX = STREAM_DIGEST_PREFIX_XXH3 if _XXHASH is not None else STREAM_DIGEST_PREFIX_BLAKE2B
+STREAM_DIGEST_PREFIXES = (STREAM_DIGEST_PREFIX_XXH3, STREAM_DIGEST_PREFIX_BLAKE2B)
 STREAM_DIGEST_PERSON = b"fitq.stream.b2v1"
+STREAM_DIGEST_PERSON_XXH3 = b"fitq.stream.xxv1"
 STREAM_DIGEST_CHUNK = PIECE  # 4 MiB fixed leaf chunk size (batch-size independent)
 
 
 def _hash_threads() -> int:
-    try:
-        avail = len(os.sched_getaffinity(0))
-    except (AttributeError, OSError):
-        avail = os.cpu_count() or 1
-    return min(4, max(1, int(avail)))
+    return min(4, _avail_cpus())
 
 
 def _hash_pool() -> ThreadPoolExecutor:
-    """Bounded worker pool for parallel GIL-releasing BLAKE2b-256 chunk digests."""
+    """Bounded worker pool for parallel GIL-releasing chunk digests."""
     with _HASH_POOL_LOCK:
         if not _HASH_POOL:
             _HASH_POOL.append(ThreadPoolExecutor(_hash_threads(), thread_name_prefix="streamhash"))
@@ -150,20 +198,52 @@ def _blake2b_leaf(chunk: memoryview | bytes | bytearray) -> bytes:
     return hashlib.blake2b(chunk, digest_size=32).digest()
 
 
+def _xxh3_128_leaf(chunk: memoryview | bytes | bytearray) -> bytes:
+    if _XXHASH is None:
+        raise RuntimeError("xxh3_128 stream digest requested but 'xxhash' is not installed")
+    return _XXHASH.xxh3_128_digest(chunk)
+
+
 class StreamDigest:
-    """Deterministic, batch-size-independent 256-bit parallel BLAKE2b tree digest for transient capture receipts.
+    """Deterministic, batch-size-independent tree digest for transient capture receipts.
 
     Hashes fixed ``STREAM_DIGEST_CHUNK`` (4 MiB) leaves in parallel across up to 4 threads (releasing the Python GIL
-    in C) and folds ordered 32-byte leaf digests plus exact total byte length into a 256-bit BLAKE2b root. Avoids
-    single-core SHA-256 throttling on large hidden-state streams (e.g. 25-50 GiB/GPU/layer) while keeping full
-    256-bit cryptographic collision/tamper resistance.
+    in C) using ``xxhash.xxh3_128`` when installed (prefix ``xxh3-128-4m:``) or ``hashlib.blake2b`` fallback
+    (prefix ``blake2b-4m:``), and folds ordered leaf digests plus exact total byte length into a 256-bit BLAKE2b root.
+    The digest algorithm is explicitly recorded in the receipt prefix so cross-environment verification never
+    silently mismatches.
     """
 
-    def __init__(self, chunk_size: int = STREAM_DIGEST_CHUNK):
+    def __init__(self, chunk_size: int = STREAM_DIGEST_CHUNK, *, algo: str | None = None):
         self._chunk = max(1, int(chunk_size))
-        self._root = hashlib.blake2b(digest_size=32, person=STREAM_DIGEST_PERSON)
+        eff_algo = ("xxh3_128" if _XXHASH is not None else "blake2b") if algo is None else str(algo)
+        if eff_algo == "xxh3_128":
+            if _XXHASH is None:
+                raise RuntimeError("StreamDigest: algo='xxh3_128' requested but 'xxhash' is not installed")
+            self.algo = "xxh3_128"
+            self.prefix = STREAM_DIGEST_PREFIX_XXH3
+            self._leaf_fn = _xxh3_128_leaf
+            self._root = hashlib.blake2b(digest_size=32, person=STREAM_DIGEST_PERSON_XXH3)
+        elif eff_algo == "blake2b":
+            self.algo = "blake2b"
+            self.prefix = STREAM_DIGEST_PREFIX_BLAKE2B
+            self._leaf_fn = _blake2b_leaf
+            self._root = hashlib.blake2b(digest_size=32, person=STREAM_DIGEST_PERSON)
+        else:
+            raise ValueError(f"StreamDigest: unknown algo {eff_algo!r} (expected 'xxh3_128' or 'blake2b')")
         self._tail = bytearray()
         self._total = 0
+
+    @classmethod
+    def from_receipt(cls, receipt: str | None, *, chunk_size: int = STREAM_DIGEST_CHUNK) -> "StreamDigest | None":
+        """Instantiate a ``StreamDigest`` matching the algorithm header recorded in ``receipt`` (or ``None`` for legacy SHA-256)."""
+        if not isinstance(receipt, str):
+            return None
+        if receipt.startswith(STREAM_DIGEST_PREFIX_XXH3):
+            return cls(chunk_size=chunk_size, algo="xxh3_128")
+        if receipt.startswith(STREAM_DIGEST_PREFIX_BLAKE2B):
+            return cls(chunk_size=chunk_size, algo="blake2b")
+        return None
 
     def update(self, data: bytes | bytearray | memoryview) -> None:
         mv = memoryview(data)
@@ -175,23 +255,24 @@ class StreamDigest:
         self._total += n
         pos = 0
         cs = self._chunk
+        leaf_fn = self._leaf_fn
         if self._tail:
             need = cs - len(self._tail)
             if n < need:
                 self._tail.extend(mv)
                 return
             self._tail.extend(mv[:need])
-            self._root.update(_blake2b_leaf(self._tail))
+            self._root.update(leaf_fn(self._tail))
             self._tail.clear()
             pos = need
         rem = n - pos
         n_full = rem // cs
         if n_full == 1:
-            self._root.update(_blake2b_leaf(mv[pos : pos + cs]))
+            self._root.update(leaf_fn(mv[pos : pos + cs]))
             pos += cs
         elif n_full > 1:
             chunks = [mv[pos + i * cs : pos + (i + 1) * cs] for i in range(n_full)]
-            for leaf in _hash_pool().map(_blake2b_leaf, chunks):
+            for leaf in _hash_pool().map(leaf_fn, chunks):
                 self._root.update(leaf)
             pos += n_full * cs
         if pos < n:
@@ -200,9 +281,9 @@ class StreamDigest:
     def hexdigest(self) -> str:
         h = self._root.copy()
         if self._tail:
-            h.update(_blake2b_leaf(self._tail))
+            h.update(self._leaf_fn(self._tail))
         h.update(self._total.to_bytes(8, "little"))
-        return f"{STREAM_DIGEST_PREFIX}{h.hexdigest()}"
+        return f"{self.prefix}{h.hexdigest()}"
 
 
 def _pool() -> ThreadPoolExecutor:
@@ -282,7 +363,7 @@ class RowReader:
     read are dropped from the page cache. rows (r0, r1): only those rows, batches from r0 (a capture slice,
     fitq.convert.runtime.capshard); None = all. Capture-only compact transfers omit h."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None, compact_io=False, reclaim_consumed: bool = False):
+    def __init__(self, path, shape, dtype, bs: int, dev, drop: bool = True, rows: tuple | None = None, *, carry=None, compact_io=False, reclaim_consumed: bool = False, seq_lens=None):
         self.carry = carry
         self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
@@ -290,7 +371,15 @@ class RowReader:
         if not 0 <= r0 <= r1 <= N:
             raise ValueError(f"RowReader: rows {rows} outside 0..{N}")
         self.shape, self.dtype, self.dev, self.drop = (S, D), dtype, torch.device(dev), drop
-        self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
+        self._tok_bytes = D * torch.empty((), dtype=dtype).element_size()
+        self.rowb = S * self._tok_bytes
+        self.seq_lens: list[int] | None = None
+        if seq_lens is not None and carry is None:
+            sl = [int(v) for v in (seq_lens.tolist() if isinstance(seq_lens, torch.Tensor) else seq_lens)]
+            if len(sl) != N or any(v < 0 or v > S for v in sl):
+                raise ValueError(f"RowReader: seq_lens must have length {N} with values in 0..{S}")
+            if any(v < S for v in sl[r0:r1]):
+                self.seq_lens = sl
         self.batches = [(i, min(r1, i + bs)) for i in range(r0, r1, bs)]
         self.cuda = _cuda(dev)
         self.reclaim_consumed = bool(reclaim_consumed and len(self.batches) >= 2)
@@ -327,6 +416,26 @@ class RowReader:
                 buf = _get(self.free, self.stop)
                 if buf is None:
                     return
+                s_eff = self.shape[0]
+                if self.seq_lens is not None:
+                    s_eff = max((self.seq_lens[r] for r in range(i0, i1)), default=0)
+                    batch_rowb = s_eff * self._tok_bytes
+                    n = (i1 - i0) * batch_rowb
+                    mv = memoryview(buf.numpy())[:n]
+                    futs = []
+                    for k, row in enumerate(range(i0, i1)):
+                        row_len_b = self.seq_lens[row] * self._tok_bytes
+                        dst0 = k * batch_rowb
+                        if row_len_b > 0:
+                            src0 = row * self.rowb
+                            for a, b in _pieces(row_len_b):
+                                futs.append(self.pool.submit(_pread_full, self.fd, mv[dst0 + a : dst0 + b], src0 + a))
+                        if row_len_b < batch_rowb:
+                            mv[dst0 + row_len_b : dst0 + batch_rowb] = bytes(batch_rowb - row_len_b)
+                    for f in futs:
+                        f.result()
+                    self.ready.put((i0, i1, buf, s_eff))
+                    continue
                 n, off = (i1 - i0) * self.rowb, i0 * self.rowb
                 mv = memoryview(buf.numpy())[:n]
                 if self.compact:
@@ -345,7 +454,7 @@ class RowReader:
                 else:
                     for f in [self.pool.submit(_pread_full, self.fd, mv[a:b], off + a) for a, b in _pieces(n)]:
                         f.result()
-                self.ready.put((i0, i1, buf))
+                self.ready.put((i0, i1, buf, s_eff))
         except BaseException as e:   # noqa: BLE001 - handed to the consumer
             self.ready.put(e)
 
@@ -357,7 +466,7 @@ class RowReader:
         got = self.ready.get()
         if isinstance(got, BaseException):
             raise got
-        i0, i1, buf = got
+        i0, i1, buf, s_eff = got
         if self.compact:
             x = torch.empty(i1-i0, *self.shape, dtype=self.dtype, device=self.dev)
             if not self.cuda:
@@ -371,7 +480,9 @@ class RowReader:
             ev = torch.cuda.Event()
             ev.record(cs)
             return i0, i1, buf, None, x, ev
-        h = buf[:(i1 - i0) * self.rowb].view(self.dtype).view(i1 - i0, *self.shape)
+        eff_rowb = s_eff * self._tok_bytes
+        eff_shape = (s_eff, self.shape[1])
+        h = buf[:(i1 - i0) * eff_rowb].view(self.dtype).view(i1 - i0, *eff_shape)
         if not self.cuda:
             return i0, i1, buf, h, h.clone(), None
         if _IS_HIP:
@@ -454,7 +565,7 @@ class RowWriter:
     rows (r0, r1): this pass writes only those rows (a capture slice, fitq.convert.runtime.capshard; other processes write the
     rest of the file at the same time): only their bytes are punched and dropped; None = the whole file."""
 
-    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None):
+    def __init__(self, path, shape, dtype, bs: int, dev, rows: tuple | None = None, *, carry=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None):
         self.carry = carry
         self.compact = _compact_transfer(carry, compact_io, dev)
         N, S, D = (int(s) for s in shape)
@@ -462,7 +573,15 @@ class RowWriter:
         if not 0 <= r0 <= r1 <= N:
             raise ValueError(f"RowWriter: rows {rows} outside 0..{N}")
         self.shape, self.dtype, self.dev = (S, D), dtype, torch.device(dev)
-        self.rowb = S * D * torch.empty((), dtype=dtype).element_size()
+        self._tok_bytes = D * torch.empty((), dtype=dtype).element_size()
+        self.rowb = S * self._tok_bytes
+        self.seq_lens: list[int] | None = None
+        if seq_lens is not None and carry is None:
+            sl = [int(v) for v in (seq_lens.tolist() if isinstance(seq_lens, torch.Tensor) else seq_lens)]
+            if len(sl) != N or any(v < 0 or v > S for v in sl):
+                raise ValueError(f"RowWriter: seq_lens must have length {N} with values in 0..{S}")
+            if any(v < S for v in sl[r0:r1]):
+                self.seq_lens = sl
         self.cuda = _cuda(dev)
         self.span = (0, 0) if rows is None else (r0 * self.rowb, (r1 - r0) * self.rowb)   # (0, 0): the whole file
         want_digest = (rows is not None) if compute_digest is None else bool(compute_digest)
@@ -473,12 +592,25 @@ class RowWriter:
         self.behind: list = []   # (offset, bytes) of the last batches written (drop)
         self.fd = os.open(path, os.O_WRONLY)
         self._state = _WriterState.OPEN
+        wt = _write_threads() if write_threads is None else max(1, int(write_threads))
+        self._write_pool = ThreadPoolExecutor(wt, thread_name_prefix="rowwrite") if wt > 1 else None
         self.free, self.work, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         self.err: BaseException | None = None
         for _ in range(min(DEPTH, -(-(r1 - r0) // bs))):
             self.free.put(_host(bs * (carry.size if self.compact else self.rowb), self.cuda))
         self.th = threading.Thread(target=self._write, name="rowwriter", daemon=True)
         self.th.start()
+
+    def _pwrite_disjoint(self, jobs: list[tuple[memoryview, int]]) -> None:
+        if not jobs:
+            return
+        if self._write_pool is not None and len(jobs) > 1:
+            futs = [self._write_pool.submit(_pwrite_full, self.fd, mv, off) for mv, off in jobs]
+            for f in futs:
+                f.result()
+        else:
+            for mv, off in jobs:
+                _pwrite_full(self.fd, mv, off)
 
     def _write(self):
         try:
@@ -488,7 +620,12 @@ class RowWriter:
                 it = _get(self.work, self.stop)
                 if it is None or it is _END:
                     return
-                off, n, buf, ev = it
+                if len(it) == 4:
+                    off, n, buf, ev = it
+                    s_batch = self.shape[0]
+                    n_rows = n // self.rowb if self.rowb else 0
+                else:
+                    off, n, buf, ev, s_batch, n_rows = it
                 if ev is not None:
                     ev.synchronize()
                 mv = memoryview(buf.numpy())[:n]
@@ -496,25 +633,56 @@ class RowWriter:
                     size = self.carry.size
                     if mv[size-1]:
                         raise ValueError("inconsistent duplicate or nonzero omitted history slot")
+                    jobs = []
                     for k in range(n // self.rowb):
                         data = mv[k*size:(k+1)*size]
                         data[-32:] = self.carry.digest(off // self.rowb + k, data[:-32])
-                        _pwrite_full(self.fd, data, off + k*self.rowb)
+                        jobs.append((data, off + k * self.rowb))
+                    self._pwrite_disjoint(jobs)
                 elif self.carry:
-                    for start in range(0, n, self.rowb):
-                        self.carry.write((off+start)//self.rowb, mv[start:start+self.rowb], compact)
-                        _pwrite_full(self.fd, compact, off+start)
+                    if self._write_pool is not None and (n // self.rowb) > 1:
+                        def _pack_and_write(start_off: int) -> None:
+                            row_buf = memoryview(bytearray(self.carry.size))
+                            self.carry.write((off + start_off) // self.rowb, mv[start_off : start_off + self.rowb], row_buf)
+                            _pwrite_full(self.fd, row_buf, off + start_off)
+
+                        futs = [self._write_pool.submit(_pack_and_write, start) for start in range(0, n, self.rowb)]
+                        for f in futs:
+                            f.result()
+                    else:
+                        for start in range(0, n, self.rowb):
+                            self.carry.write((off+start)//self.rowb, mv[start:start+self.rowb], compact)
+                            _pwrite_full(self.fd, compact, off+start)
+                elif self.seq_lens is not None:
+                    i0 = off // self.rowb
+                    if self.digest is not None and i0 != self.end_row:
+                        raise ValueError("non-contiguous capture stream")
+                    batch_rowb = s_batch * self._tok_bytes
+                    jobs = []
+                    for k in range(n_rows):
+                        row = i0 + k
+                        s_r = min(s_batch, self.seq_lens[row])
+                        row_len_b = s_r * self._tok_bytes
+                        src0 = k * batch_rowb
+                        if self.digest is not None:
+                            self.digest.update(mv[src0 : src0 + row_len_b])
+                        dst0 = row * self.rowb
+                        for a, b in _pieces(row_len_b):
+                            jobs.append((mv[src0 + a : src0 + b], dst0 + a))
+                    if self.digest is not None:
+                        self.end_row += n_rows
+                    self._pwrite_disjoint(jobs)
                 else:
                     if self.digest is not None:
                         if off != self.end_row * self.rowb:
                             raise ValueError("non-contiguous capture stream")
                         self.digest.update(mv)
                         self.end_row += n // self.rowb
-                    for a, b in _pieces(n):
-                        _pwrite_full(self.fd, mv[a:b], off + a)
+                    self._pwrite_disjoint([(mv[a:b], off + a) for a, b in _pieces(n)])
                 self.free.put(buf)
                 if self.drop:   # start the writeback of the batch before; drop the one written DEPTH batches ago
-                    self.behind.append((off, n))
+                    drop_span = n_rows * self.rowb if self.seq_lens is not None else n
+                    self.behind.append((off, drop_span))
                     if len(self.behind) > 1:
                         _advise(self.fd, *self.behind[-2], "DONTNEED")
                     if len(self.behind) > DEPTH:
@@ -526,9 +694,21 @@ class RowWriter:
     def put(self, i0: int, y: torch.Tensor) -> None:
         if self._state != _WriterState.OPEN:
             raise RuntimeError(f"RowWriter.put() in state {self._state.value!r} (expected 'open')")
-        if tuple(y.shape[1:]) != self.shape:
-            raise ValueError(f"RowWriter: rows of shape {tuple(y.shape[1:])}, the stream's are {self.shape}")
-        n = y.shape[0] * self.rowb
+        if self.seq_lens is not None:
+            if y.ndim != 3 or int(y.shape[2]) != self.shape[1] or int(y.shape[1]) > self.shape[0]:
+                raise ValueError(f"RowWriter: rows of shape {tuple(y.shape[1:])}, the stream's are {self.shape}")
+            s_batch = int(y.shape[1])
+            n_rows = int(y.shape[0])
+            need_s = max((self.seq_lens[r] for r in range(i0, i0 + n_rows)), default=0)
+            if s_batch < need_s:
+                raise ValueError(f"RowWriter: trimmed batch width {s_batch} < required seq_len {need_s}")
+            n = n_rows * s_batch * self._tok_bytes
+        else:
+            if tuple(y.shape[1:]) != self.shape:
+                raise ValueError(f"RowWriter: rows of shape {tuple(y.shape[1:])}, the stream's are {self.shape}")
+            s_batch = self.shape[0]
+            n_rows = int(y.shape[0])
+            n = n_rows * self.rowb
         buf = _get(self.free, self.stop)
         if buf is None or self.err is not None:
             raise RuntimeError("RowWriter: the writer thread failed") from self.err
@@ -552,7 +732,10 @@ class RowWriter:
                 self.carry.transfer(buf, y.cpu().to(self.dtype), writing=True)
             else:
                 h.copy_(y.cpu())
-        self.work.put((i0 * self.rowb, n, buf, ev))
+        if self.seq_lens is not None:
+            self.work.put((i0 * self.rowb, n, buf, ev, s_batch, n_rows))
+        else:
+            self.work.put((i0 * self.rowb, n, buf, ev))
 
     def close(self):
         if self._state != _WriterState.OPEN:
@@ -561,6 +744,9 @@ class RowWriter:
         if self.th.is_alive():
             self.work.put(_END)
             self.th.join()
+        if self._write_pool is not None:
+            self._write_pool.shutdown(wait=True)
+            self._write_pool = None
         if self.drop and self.err is None and self.fd >= 0:
             _advise(self.fd, *self.span, "DONTNEED")   # the rest's writeback started, clean pages dropped
         if self.fd >= 0:
@@ -578,6 +764,9 @@ class RowWriter:
                 self._state = _WriterState.ABORTED
                 self.stop.set()
                 self.th.join()
+                if self._write_pool is not None:
+                    self._write_pool.shutdown(wait=True)
+                    self._write_pool = None
                 if self.fd >= 0:
                     fd, self.fd = self.fd, -1
                     os.close(fd)
@@ -585,20 +774,20 @@ class RowWriter:
         self.close()
 
 
-def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None, compact_io=False, reclaim_consumed: bool = False) -> RowReader:
+def stream_reader(st, par: int, bs: int, dev, rows: tuple | None = None, *, drop: bool = True, generation=None, compact_io=False, reclaim_consumed: bool = False, seq_lens=None) -> RowReader:
     """RowReader over parity par of a convert.Stream (rows: RowReader's; drop: evict pages from page cache)"""
     t = st.h[par]
     return RowReader(st.path(par), t.shape, t.dtype, bs, dev, drop=drop, rows=rows,
                      carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io,
-                     reclaim_consumed=reclaim_consumed)
+                     reclaim_consumed=reclaim_consumed, seq_lens=seq_lens)
 
 
-def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False, compute_digest: bool | None = None) -> RowWriter:
+def stream_writer(st, par: int, bs: int, dev, rows: tuple | None = None, *, generation=None, compact_io=False, compute_digest: bool | None = None, write_threads: int | None = None, seq_lens=None) -> RowWriter:
     """RowWriter of parity par of a convert.Stream (every row of it, or of rows (r0, r1), is written by the pass)"""
     t = st.h[par]
     return RowWriter(st.path(par), t.shape, t.dtype, bs, dev, rows=rows,
                      carry=getattr(st, "carry", {}).get(generation), compact_io=compact_io,
-                     compute_digest=compute_digest)
+                     compute_digest=compute_digest, write_threads=write_threads, seq_lens=seq_lens)
 
 
 def _pin(t, pool_slot: dict | None = None, idx: int = 0):
