@@ -284,8 +284,9 @@ class FisherHoutAccumulator:
 
         for name, mod in self._cur_linears:
             def _make_fwd(loc_name: str):
-                def _fh(_m, _inp, out):
-                    if not (torch.is_tensor(out) and out.requires_grad):
+                def _fh(_m, inp, out):
+                    x_in = inp[0] if (isinstance(inp, tuple) and len(inp) > 0 and torch.is_tensor(inp[0])) else None
+                    if not (torch.is_tensor(out) and out.requires_grad and (x_in is None or x_in.requires_grad)):
                         ran_nograd.add(loc_name)
                         return
                     ran_grad.add(loc_name)

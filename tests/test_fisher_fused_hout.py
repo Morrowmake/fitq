@@ -395,8 +395,8 @@ def test_fused_hout_skips_nograd_ple_linears_and_refuses_unrun_or_missing_grad(t
             super().__init__()
             self.main_proj = nn.Linear(8, 8, bias=False)
             self.ple_proj = nn.Linear(8, 8, bias=False)
-            for p in self.parameters():
-                p.requires_grad_(False)
+            # Keep default requires_grad=True on weights (matching real build_layer):
+            # ple_proj's output has requires_grad=True, yet torch.autograd.grad(y, (x,)) prunes it because tok_emb has requires_grad=False!
 
         def forward(self, x: torch.Tensor, tok_emb: torch.Tensor) -> torch.Tensor:
             return self.main_proj(x) + self.ple_proj(tok_emb)
