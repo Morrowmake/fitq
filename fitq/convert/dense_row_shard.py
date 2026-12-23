@@ -78,13 +78,26 @@ def sub_mm_row_invariant(
     *,
     chunk_m: int = ROW_GEMM_CHUNK,
 ) -> None:
-    """In-place ``dst -= A @ B`` using fixed ``chunk_m``-row blocks (0-bit ``M``-invariant & low peak VRAM)."""
+    """In-place ``dst -= A @ B`` using fixed ``chunk_m``-row blocks (0-bit ``M``-invariant & zero temp alloc)."""
     m = int(A.shape[0])
     if m == 0:
         return
     A_c = A if A.is_contiguous() else A.contiguous()
+    s0, s1 = dst.stride()
+    can_addmm = (
+        dst.dtype == A_c.dtype == B.dtype
+        and ((s1 == 1 and s0 >= dst.shape[1]) or (s0 == 1 and s1 >= dst.shape[0]))
+    )
     if m <= chunk_m:
-        dst.sub_(A_c @ B)
+        if can_addmm:
+            dst.addmm_(A_c, B, beta=1.0, alpha=-1.0)
+        else:
+            dst.sub_(A_c @ B)
+        return
+    if can_addmm:
+        for r0 in range(0, m, chunk_m):
+            r1 = min(m, r0 + chunk_m)
+            dst[r0:r1].addmm_(A_c[r0:r1], B, beta=1.0, alpha=-1.0)
         return
     n = int(B.shape[1])
     buf = torch.empty((chunk_m, n), dtype=A_c.dtype, device=A_c.device)

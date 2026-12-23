@@ -762,6 +762,710 @@ std::vector<at::Tensor> fitq_batch_dot_abs_fp64(at::Tensor A, at::Tensor B) {
   return {part_dot.sum(1), part_abs.sum(1)};
 }
 
+// =================================================================================================
+// Fused deterministic two-sided wavefront GEMM kernels (Step 1 Fg, Step 2 X, Step 5 E & Gm_col +=)
+// Fixed-K accumulation order guarantees 0-bit parity across all batch sizes (B=1 == B=48).
+// =================================================================================================
+
+constexpr int TS_THREADS = 256;  // 16 x 16 tile -> 1 thread per (r, j)
+
+template <bool UOA_CM>
+__global__ void __launch_bounds__(TS_THREADS) fitq_twosided_step1_fg_kernel(
+    const float* __restrict__ W_s,
+    const float* __restrict__ Uo_s,
+    const float* __restrict__ Gm_col,
+    float* __restrict__ Xg_out,
+    int B,
+    int C,
+    int m,
+    int n,
+    int k_end) {
+  __shared__ float sm_u[16][17];
+  __shared__ float sm_g[16][17];
+  const int c = (int)blockIdx.x;
+  const int b = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const int r = tid >> 4;
+  const int j = tid & 15;
+
+  const int64_t w_off = ((int64_t)(b * 16 + r) * n) + (int64_t)c * 16 + j;
+  float acc = 0.0f;
+  if (k_end > 0) {
+    const float* const uo_b = Uo_s + (int64_t)b * 16 * m;
+    const float* const gm_cb = Gm_col + (int64_t)(c * B + b) * m * 16;
+    for (int k0 = 0; k0 < k_end; k0 += 16) {
+      sm_g[r][j] = __ldg(&gm_cb[(int64_t)(k0 + r) * 16 + j]);
+      if constexpr (!UOA_CM) {
+        sm_u[r][j] = __ldg(&uo_b[(int64_t)r * m + (k0 + j)]);
+      } else {
+        sm_u[j][r] = __ldg(&uo_b[(int64_t)(k0 + r) * 16 + j]);
+      }
+      __syncthreads();
+      #pragma unroll
+      for (int kk = 0; kk < 16; ++kk) {
+        acc = fmaf(sm_u[r][kk], sm_g[kk][j], acc);
+      }
+      if (k0 + 16 < k_end) __syncthreads();
+    }
+  }
+  Xg_out[w_off] = __fsub_rn(__ldg(&W_s[w_off]), acc);
+}
+
+template <bool UOA_CM>
+__global__ void __launch_bounds__(TS_THREADS) fitq_twosided_step2_wavefront_kernel(
+    const float* __restrict__ W_all,
+    const float* __restrict__ UoA_rev,
+    const float* __restrict__ Gm_col,
+    float* __restrict__ X_out,
+    int a0,
+    int c_hi,
+    int R,
+    int B,
+    int m,
+    int n) {
+  __shared__ float sm_u[16][17];
+  __shared__ float sm_g[16][17];
+  const int t = (int)blockIdx.x;
+  const int b = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const int r = tid >> 4;
+  const int j = tid & 15;
+
+  const int a = a0 + t;
+  const int c = c_hi - t;
+  const int a_rev = R - 1 - a;
+  const int k_end = (a + 1) * 16;
+
+  const float* const uo_ab = UoA_rev + (int64_t)(a_rev * B + b) * 16 * m;
+  const float* const gm_cb = Gm_col + (int64_t)(c * B + b) * m * 16;
+
+  float acc = 0.0f;
+  for (int k0 = 0; k0 < k_end; k0 += 16) {
+    sm_g[r][j] = __ldg(&gm_cb[(int64_t)(k0 + r) * 16 + j]);
+    if constexpr (!UOA_CM) {
+      sm_u[r][j] = __ldg(&uo_ab[(int64_t)r * m + (k0 + j)]);
+    } else {
+      sm_u[j][r] = __ldg(&uo_ab[(int64_t)(k0 + r) * 16 + j]);
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int kk = 0; kk < 16; ++kk) {
+      acc = fmaf(sm_u[r][kk], sm_g[kk][j], acc);
+    }
+    if (k0 + 16 < k_end) __syncthreads();
+  }
+  const int64_t w_off = ((int64_t)((a * B + b) * 16 + r) * n) + (int64_t)c * 16 + j;
+  const int64_t x_off = ((int64_t)(t * B + b) * 16 + r) * 16 + j;
+  X_out[x_off] = __fsub_rn(__ldg(&W_all[w_off]), acc);
+}
+
+__global__ void __launch_bounds__(TS_THREADS) fitq_twosided_step5_compute_e_kernel(
+    const float* __restrict__ Uobinv_T,
+    const float* __restrict__ err,
+    const float* __restrict__ Uibinv_rev,
+    float* __restrict__ E_out,
+    int a0,
+    int c_rev0,
+    int B) {
+  __shared__ float sm_a[16][17];
+  __shared__ float sm_x[16][17];
+  __shared__ float sm_b[16][17];
+  const int t = (int)blockIdx.x;
+  const int b = (int)blockIdx.y;
+  const int tid = (int)threadIdx.x;
+  const int r = tid >> 4;
+  const int j = tid & 15;
+
+  const int tb = t * B + b;
+  sm_a[r][j] = __ldg(&Uobinv_T[(int64_t)((a0 + t) * B + b) * 256 + r * 16 + j]);
+  sm_x[r][j] = __ldg(&err[(int64_t)tb * 256 + r * 16 + j]);
+  // Uibinv_rev has col-major inner stride (1, 16): element (row=j, col=r) is at r*16 + j.
+  sm_b[j][r] = __ldg(&Uibinv_rev[(int64_t)((c_rev0 + t) * B + b) * 256 + r * 16 + j]);
+  __syncthreads();
+
+  float te = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    te = fmaf(sm_a[r][k], sm_x[k][j], te);
+  }
+  __syncthreads();
+  sm_x[r][j] = te;
+  __syncthreads();
+
+  float ev = 0.0f;
+  #pragma unroll
+  for (int k = 0; k < 16; ++k) {
+    ev = fmaf(sm_x[r][k], sm_b[k][j], ev);
+  }
+  E_out[(int64_t)tb * 256 + r * 16 + j] = ev;
+}
+
+constexpr int TS_STEP5_CT = 4;
+
+__global__ void __launch_bounds__(TS_THREADS) fitq_twosided_step5_feedback_kernel(
+    const float* __restrict__ E,
+    const float* __restrict__ Ui3_v,
+    float* __restrict__ Gm_col,
+    int a0,
+    int c_hi,
+    int B,
+    int C,
+    int m,
+    int64_t stride_tb) {
+  __shared__ float sm_e[16][17];
+  __shared__ float sm_u[16][17];
+  const int cg = (int)blockIdx.x;
+  const int t = (int)blockIdx.y;
+  const int b = (int)blockIdx.z;
+  const int c_base = (c_hi - t) + cg * TS_STEP5_CT;
+  if (c_base >= C) return;
+
+  const int tid = (int)threadIdx.x;
+  const int r = tid >> 4;
+  const int j = tid & 15;
+  const int tb = t * B + b;
+  const int a = a0 + t;
+
+  sm_e[r][j] = __ldg(&E[(int64_t)tb * 256 + r * 16 + j]);
+  const float* const ui_tb = Ui3_v + (int64_t)tb * stride_tb;
+
+  for (int off = 0; off < TS_STEP5_CT; ++off) {
+    const int c_tgt = c_base + off;
+    if (c_tgt >= C) break;
+    // Ui3_v has col-major inner stride (1, 16): element (p=j, col=c_tgt*16+r) is at (c_tgt*16+r)*16 + j.
+    sm_u[j][r] = __ldg(&ui_tb[(int64_t)(c_tgt * 16 + r) * 16 + j]);
+    __syncthreads();
+    float acc = 0.0f;
+    #pragma unroll
+    for (int p = 0; p < 16; ++p) {
+      acc = fmaf(sm_e[r][p], sm_u[p][j], acc);
+    }
+    const int64_t g_off = ((int64_t)(c_tgt * B + b) * m + (int64_t)a * 16 + r) * 16 + j;
+    Gm_col[g_off] = __fadd_rn(Gm_col[g_off], acc);
+    if (off + 1 < TS_STEP5_CT && c_base + off + 1 < C) __syncthreads();
+  }
+}
+
+at::Tensor fitq_twosided_step1_fg(
+    at::Tensor W_s,
+    at::Tensor Uo_s,
+    at::Tensor Gm_col,
+    int64_t k_end,
+    bool uoa_cm) {
+  TORCH_CHECK(W_s.is_cuda() && W_s.scalar_type() == at::kFloat && W_s.is_contiguous() && W_s.dim() == 3,
+              "twosided_step1_fg: W_s must be contiguous CUDA fp32 [B, 16, n]");
+  TORCH_CHECK(Gm_col.device() == W_s.device() && Gm_col.scalar_type() == at::kFloat && Gm_col.is_contiguous()
+                  && Gm_col.dim() == 4,
+              "twosided_step1_fg: Gm_col must be contiguous CUDA fp32 [C, B, m, 16]");
+  TORCH_CHECK(Uo_s.device() == W_s.device() && Uo_s.scalar_type() == at::kFloat && Uo_s.dim() == 3,
+              "twosided_step1_fg: Uo_s must be CUDA fp32 [B, 16, m]");
+  const int64_t B = W_s.size(0);
+  const int64_t n = W_s.size(2);
+  const int64_t C = Gm_col.size(0);
+  const int64_t m = Gm_col.size(2);
+  TORCH_CHECK(W_s.size(1) == 16 && Gm_col.size(1) == B && Gm_col.size(3) == 16 && n == C * 16,
+              "twosided_step1_fg: shape mismatch");
+  TORCH_CHECK(Uo_s.size(0) == B && Uo_s.size(1) == 16 && Uo_s.size(2) == m,
+              "twosided_step1_fg: Uo_s shape mismatch");
+  TORCH_CHECK(0 <= k_end && k_end <= m && (k_end % 16) == 0 && B <= 65535 && C <= 65535,
+              "twosided_step1_fg: invalid k_end or grid dims");
+  if (uoa_cm) {
+    TORCH_CHECK((B == 1 || Uo_s.stride(0) == 16 * m) && Uo_s.stride(1) == 1 && Uo_s.stride(2) == 16,
+                "twosided_step1_fg: bad col-major Uo_s strides");
+  } else {
+    TORCH_CHECK((B == 1 || Uo_s.stride(0) == 16 * m) && Uo_s.stride(1) == m && Uo_s.stride(2) == 1,
+                "twosided_step1_fg: bad row-major Uo_s strides");
+  }
+  auto Xg = at::empty_like(W_s);
+  if (B == 0 || C == 0) return Xg;
+  const at::cuda::OptionalCUDAGuard guard(W_s.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const dim3 grid((unsigned)C, (unsigned)B, 1u);
+  if (uoa_cm) {
+    fitq_twosided_step1_fg_kernel<true><<<grid, TS_THREADS, 0, stream>>>(
+        W_s.data_ptr<float>(), Uo_s.data_ptr<float>(), Gm_col.data_ptr<float>(),
+        Xg.data_ptr<float>(), (int)B, (int)C, (int)m, (int)n, (int)k_end);
+  } else {
+    fitq_twosided_step1_fg_kernel<false><<<grid, TS_THREADS, 0, stream>>>(
+        W_s.data_ptr<float>(), Uo_s.data_ptr<float>(), Gm_col.data_ptr<float>(),
+        Xg.data_ptr<float>(), (int)B, (int)C, (int)m, (int)n, (int)k_end);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return Xg;
+}
+
+at::Tensor fitq_twosided_step2_wavefront(
+    at::Tensor W_all,
+    at::Tensor UoA_rev,
+    at::Tensor Gm_col,
+    int64_t a0,
+    int64_t c_hi,
+    int64_t T,
+    bool uoa_cm) {
+  TORCH_CHECK(W_all.is_cuda() && W_all.scalar_type() == at::kFloat && W_all.is_contiguous() && W_all.dim() == 4,
+              "twosided_step2_wavefront: W_all must be contiguous CUDA fp32 [R, B, 16, n]");
+  TORCH_CHECK(Gm_col.device() == W_all.device() && Gm_col.scalar_type() == at::kFloat && Gm_col.is_contiguous()
+                  && Gm_col.dim() == 4,
+              "twosided_step2_wavefront: Gm_col must be contiguous CUDA fp32 [C, B, m, 16]");
+  TORCH_CHECK(UoA_rev.device() == W_all.device() && UoA_rev.scalar_type() == at::kFloat && UoA_rev.dim() == 4,
+              "twosided_step2_wavefront: UoA_rev must be CUDA fp32 [R, B, 16, m]");
+  const int64_t R = W_all.size(0);
+  const int64_t B = W_all.size(1);
+  const int64_t n = W_all.size(3);
+  const int64_t C = Gm_col.size(0);
+  const int64_t m = Gm_col.size(2);
+  TORCH_CHECK(W_all.size(2) == 16 && Gm_col.size(1) == B && Gm_col.size(3) == 16 && m == R * 16 && n == C * 16,
+              "twosided_step2_wavefront: shape mismatch");
+  TORCH_CHECK(UoA_rev.size(0) == R && UoA_rev.size(1) == B && UoA_rev.size(2) == 16 && UoA_rev.size(3) == m,
+              "twosided_step2_wavefront: UoA_rev shape mismatch");
+  TORCH_CHECK(T > 0 && a0 >= 0 && a0 + T <= R && c_hi >= T - 1 && c_hi < C && T <= 65535 && B <= 65535,
+              "twosided_step2_wavefront: wavefront bounds out of range");
+  if (uoa_cm) {
+    TORCH_CHECK((R == 1 || UoA_rev.stride(0) == B * 16 * m) && (B == 1 || UoA_rev.stride(1) == 16 * m)
+                    && UoA_rev.stride(2) == 1 && UoA_rev.stride(3) == 16,
+                "twosided_step2_wavefront: bad col-major UoA_rev strides");
+  } else {
+    TORCH_CHECK((R == 1 || UoA_rev.stride(0) == B * 16 * m) && (B == 1 || UoA_rev.stride(1) == 16 * m)
+                    && UoA_rev.stride(2) == m && UoA_rev.stride(3) == 1,
+                "twosided_step2_wavefront: bad row-major UoA_rev strides");
+  }
+  auto X_out = at::empty({T, B, 16, 16}, W_all.options());
+  const at::cuda::OptionalCUDAGuard guard(W_all.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const dim3 grid((unsigned)T, (unsigned)B, 1u);
+  if (uoa_cm) {
+    fitq_twosided_step2_wavefront_kernel<true><<<grid, TS_THREADS, 0, stream>>>(
+        W_all.data_ptr<float>(), UoA_rev.data_ptr<float>(), Gm_col.data_ptr<float>(),
+        X_out.data_ptr<float>(), (int)a0, (int)c_hi, (int)R, (int)B, (int)m, (int)n);
+  } else {
+    fitq_twosided_step2_wavefront_kernel<false><<<grid, TS_THREADS, 0, stream>>>(
+        W_all.data_ptr<float>(), UoA_rev.data_ptr<float>(), Gm_col.data_ptr<float>(),
+        X_out.data_ptr<float>(), (int)a0, (int)c_hi, (int)R, (int)B, (int)m, (int)n);
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return X_out;
+}
+
+at::Tensor fitq_twosided_step5_compute_e(
+    at::Tensor Uobinv_T,
+    at::Tensor err,
+    at::Tensor Uibinv_rev,
+    int64_t a0,
+    int64_t c_rev0,
+    int64_t T) {
+  TORCH_CHECK(Uobinv_T.is_cuda() && Uobinv_T.scalar_type() == at::kFloat && Uobinv_T.is_contiguous()
+                  && Uobinv_T.dim() == 4,
+              "twosided_step5_compute_e: Uobinv_T must be contiguous CUDA fp32 [R, B, 16, 16]");
+  TORCH_CHECK(err.device() == Uobinv_T.device() && err.scalar_type() == at::kFloat && err.is_contiguous()
+                  && err.dim() == 3,
+              "twosided_step5_compute_e: err must be contiguous CUDA fp32 [T*B, 16, 16]");
+  TORCH_CHECK(Uibinv_rev.device() == Uobinv_T.device() && Uibinv_rev.scalar_type() == at::kFloat
+                  && Uibinv_rev.dim() == 4,
+              "twosided_step5_compute_e: Uibinv_rev must be CUDA fp32 [C, B, 16, 16]");
+  const int64_t R = Uobinv_T.size(0);
+  const int64_t B = Uobinv_T.size(1);
+  const int64_t C = Uibinv_rev.size(0);
+  TORCH_CHECK(Uobinv_T.size(2) == 16 && Uobinv_T.size(3) == 16
+                  && Uibinv_rev.size(1) == B && Uibinv_rev.size(2) == 16 && Uibinv_rev.size(3) == 16
+                  && err.size(0) == T * B && err.size(1) == 16 && err.size(2) == 16,
+              "twosided_step5_compute_e: shape mismatch");
+  TORCH_CHECK((C == 1 || Uibinv_rev.stride(0) == B * 256) && (B == 1 || Uibinv_rev.stride(1) == 256)
+                  && Uibinv_rev.stride(2) == 1 && Uibinv_rev.stride(3) == 16,
+              "twosided_step5_compute_e: bad Uibinv_rev strides");
+  TORCH_CHECK(T > 0 && a0 >= 0 && a0 + T <= R && c_rev0 >= 0 && c_rev0 + T <= C && T <= 65535 && B <= 65535,
+              "twosided_step5_compute_e: bounds out of range");
+  auto E_out = at::empty_like(err);
+  const at::cuda::OptionalCUDAGuard guard(Uobinv_T.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const dim3 grid((unsigned)T, (unsigned)B, 1u);
+  fitq_twosided_step5_compute_e_kernel<<<grid, TS_THREADS, 0, stream>>>(
+      Uobinv_T.data_ptr<float>(), err.data_ptr<float>(), Uibinv_rev.data_ptr<float>(),
+      E_out.data_ptr<float>(), (int)a0, (int)c_rev0, (int)B);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return E_out;
+}
+
+void fitq_twosided_step5_feedback(
+    at::Tensor E,
+    at::Tensor Ui3_v,
+    at::Tensor Gm_col,
+    int64_t a0,
+    int64_t c_hi,
+    int64_t T) {
+  TORCH_CHECK(E.is_cuda() && E.scalar_type() == at::kFloat && E.is_contiguous() && E.dim() == 3,
+              "twosided_step5_feedback: E must be contiguous CUDA fp32 [T*B, 16, 16]");
+  TORCH_CHECK(Gm_col.device() == E.device() && Gm_col.scalar_type() == at::kFloat && Gm_col.is_contiguous()
+                  && Gm_col.dim() == 4,
+              "twosided_step5_feedback: Gm_col must be contiguous CUDA fp32 [C, B, m, 16]");
+  TORCH_CHECK(Ui3_v.device() == E.device() && Ui3_v.scalar_type() == at::kFloat && Ui3_v.dim() == 3,
+              "twosided_step5_feedback: Ui3_v must be CUDA fp32 [T*B, 16, n]");
+  const int64_t C = Gm_col.size(0);
+  const int64_t B = Gm_col.size(1);
+  const int64_t m = Gm_col.size(2);
+  const int64_t n = C * 16;
+  TORCH_CHECK(Gm_col.size(3) == 16 && E.size(0) == T * B && E.size(1) == 16 && E.size(2) == 16
+                  && Ui3_v.size(0) == T * B && Ui3_v.size(1) == 16 && Ui3_v.size(2) == n,
+              "twosided_step5_feedback: shape mismatch");
+  TORCH_CHECK(Ui3_v.stride(1) == 1 && Ui3_v.stride(2) == 16,
+              "twosided_step5_feedback: Ui3_v must have col-major inner stride (1, 16)");
+  const int64_t c_lo = c_hi - (T - 1);
+  TORCH_CHECK(T > 0 && a0 >= 0 && (a0 + T) * 16 <= m && c_lo >= 0 && c_hi < C && T <= 65535 && B <= 65535,
+              "twosided_step5_feedback: bounds out of range");
+  const int64_t max_c_span = C - c_lo;
+  const int64_t n_cg = (max_c_span + TS_STEP5_CT - 1) / TS_STEP5_CT;
+  if (n_cg <= 0 || B == 0) return;
+  const at::cuda::OptionalCUDAGuard guard(E.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+  const dim3 grid((unsigned)n_cg, (unsigned)T, (unsigned)B);
+  fitq_twosided_step5_feedback_kernel<<<grid, TS_THREADS, 0, stream>>>(
+      E.data_ptr<float>(), Ui3_v.data_ptr<float>(), Gm_col.data_ptr<float>(),
+      (int)a0, (int)c_hi, (int)B, (int)C, (int)m, Ui3_v.stride(0));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// =================================================================================================
+// Exact-FP64 Fast Walsh-Hadamard Transform fused with +/-1 signs (b=128 warp-shuffle + general 2^k)
+// Replaces dense 128x128 FP64 DGEMM (128 FMAs/elem) with 7 butterfly add/subs/elem (18.3x fewer ops).
+// =================================================================================================
+
+constexpr int FWHT_WARPS = 4;
+constexpr int FWHT_THREADS = FWHT_WARPS * 32;
+
+template <bool IS_INV, bool SIGNS_2D, bool BROADCAST_X>
+__global__ void __launch_bounds__(FWHT_THREADS) fitq_fwht_fp64_b128_kernel(
+    const double* __restrict__ x,
+    const double* __restrict__ signs,
+    double* __restrict__ out,
+    int64_t total_blocks,
+    int64_t R,
+    int64_t N,
+    int64_t nb,
+    double inv_sqrt) {
+  const int wid = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31);
+  const int64_t blk_id = (int64_t)blockIdx.x * FWHT_WARPS + wid;
+  if (blk_id >= total_blocks) return;
+
+  const int64_t blk_in_row = blk_id % nb;
+  const int64_t row_all = blk_id / nb;
+  const int64_t b_idx = row_all / R;
+  const int64_t r_idx = row_all % R;
+  const int64_t in_b = BROADCAST_X ? 0 : b_idx;
+  const int64_t col_off = blk_in_row << 7;
+  const int64_t in_base = (in_b * R + r_idx) * N + col_off;
+  const int64_t out_base = (b_idx * R + r_idx) * N + col_off;
+  const int64_t s_base = (SIGNS_2D ? b_idx * N : 0) + col_off;
+
+  const double* const xb = x + in_base;
+  const double* const sb = signs + s_base;
+  double* const ob = out + out_base;
+
+  double v0 = __ldg(&xb[lane]);
+  double v1 = __ldg(&xb[lane + 32]);
+  double v2 = __ldg(&xb[lane + 64]);
+  double v3 = __ldg(&xb[lane + 96]);
+  double s0 = __ldg(&sb[lane]);
+  double s1 = __ldg(&sb[lane + 32]);
+  double s2 = __ldg(&sb[lane + 64]);
+  double s3 = __ldg(&sb[lane + 96]);
+
+  if constexpr (!IS_INV) {
+    v0 = __dmul_rn(v0, s0);
+    v1 = __dmul_rn(v1, s1);
+    v2 = __dmul_rn(v2, s2);
+    v3 = __dmul_rn(v3, s3);
+  }
+
+  #pragma unroll
+  for (int stride = 1; stride <= 16; stride <<= 1) {
+    const bool hi = (lane & stride) != 0;
+    const double o0 = __shfl_xor_sync(FULL_MASK, v0, stride);
+    const double o1 = __shfl_xor_sync(FULL_MASK, v1, stride);
+    const double o2 = __shfl_xor_sync(FULL_MASK, v2, stride);
+    const double o3 = __shfl_xor_sync(FULL_MASK, v3, stride);
+    v0 = hi ? __dsub_rn(o0, v0) : __dadd_rn(v0, o0);
+    v1 = hi ? __dsub_rn(o1, v1) : __dadd_rn(v1, o1);
+    v2 = hi ? __dsub_rn(o2, v2) : __dadd_rn(v2, o2);
+    v3 = hi ? __dsub_rn(o3, v3) : __dadd_rn(v3, o3);
+  }
+
+  const double t0 = __dadd_rn(v0, v1);
+  const double t1 = __dsub_rn(v0, v1);
+  const double t2 = __dadd_rn(v2, v3);
+  const double t3 = __dsub_rn(v2, v3);
+
+  v0 = __dmul_rn(__dadd_rn(t0, t2), inv_sqrt);
+  v1 = __dmul_rn(__dadd_rn(t1, t3), inv_sqrt);
+  v2 = __dmul_rn(__dsub_rn(t0, t2), inv_sqrt);
+  v3 = __dmul_rn(__dsub_rn(t1, t3), inv_sqrt);
+
+  if constexpr (IS_INV) {
+    v0 = __dmul_rn(v0, s0);
+    v1 = __dmul_rn(v1, s1);
+    v2 = __dmul_rn(v2, s2);
+    v3 = __dmul_rn(v3, s3);
+  }
+
+  ob[lane] = v0;
+  ob[lane + 32] = v1;
+  ob[lane + 64] = v2;
+  ob[lane + 96] = v3;
+}
+
+template <bool IS_INV, bool SIGNS_2D, bool BROADCAST_X>
+__global__ void __launch_bounds__(FWHT_THREADS) fitq_fwht_fp64_b64_kernel(
+    const double* __restrict__ x,
+    const double* __restrict__ signs,
+    double* __restrict__ out,
+    int64_t total_blocks,
+    int64_t R,
+    int64_t N,
+    int64_t nb,
+    double inv_sqrt) {
+  const int wid = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31);
+  const int64_t blk_id = (int64_t)blockIdx.x * FWHT_WARPS + wid;
+  if (blk_id >= total_blocks) return;
+
+  const int64_t blk_in_row = blk_id % nb;
+  const int64_t row_all = blk_id / nb;
+  const int64_t b_idx = row_all / R;
+  const int64_t r_idx = row_all % R;
+  const int64_t in_b = BROADCAST_X ? 0 : b_idx;
+  const int64_t col_off = blk_in_row << 6;
+  const int64_t in_base = (in_b * R + r_idx) * N + col_off;
+  const int64_t out_base = (b_idx * R + r_idx) * N + col_off;
+  const int64_t s_base = (SIGNS_2D ? b_idx * N : 0) + col_off;
+
+  const double* const xb = x + in_base;
+  const double* const sb = signs + s_base;
+  double* const ob = out + out_base;
+
+  double v0 = __ldg(&xb[lane]);
+  double v1 = __ldg(&xb[lane + 32]);
+  double s0 = __ldg(&sb[lane]);
+  double s1 = __ldg(&sb[lane + 32]);
+
+  if constexpr (!IS_INV) {
+    v0 = __dmul_rn(v0, s0);
+    v1 = __dmul_rn(v1, s1);
+  }
+
+  #pragma unroll
+  for (int stride = 1; stride <= 16; stride <<= 1) {
+    const bool hi = (lane & stride) != 0;
+    const double o0 = __shfl_xor_sync(FULL_MASK, v0, stride);
+    const double o1 = __shfl_xor_sync(FULL_MASK, v1, stride);
+    v0 = hi ? __dsub_rn(o0, v0) : __dadd_rn(v0, o0);
+    v1 = hi ? __dsub_rn(o1, v1) : __dadd_rn(v1, o1);
+  }
+
+  const double t0 = __dmul_rn(__dadd_rn(v0, v1), inv_sqrt);
+  const double t1 = __dmul_rn(__dsub_rn(v0, v1), inv_sqrt);
+  if constexpr (IS_INV) {
+    ob[lane] = __dmul_rn(t0, s0);
+    ob[lane + 32] = __dmul_rn(t1, s1);
+  } else {
+    ob[lane] = t0;
+    ob[lane + 32] = t1;
+  }
+}
+
+template <bool IS_INV, bool SIGNS_2D, bool BROADCAST_X>
+__global__ void __launch_bounds__(FWHT_THREADS) fitq_fwht_fp64_small_kernel(
+    const double* __restrict__ x,
+    const double* __restrict__ signs,
+    double* __restrict__ out,
+    int64_t total_blocks,
+    int64_t R,
+    int64_t N,
+    int64_t nb,
+    int block_sz,
+    double inv_sqrt) {
+  const int wid = (int)(threadIdx.x >> 5);
+  const int lane = (int)(threadIdx.x & 31);
+  const int blks_per_warp = 32 / block_sz;
+  const int64_t blk_id = ((int64_t)blockIdx.x * FWHT_WARPS + wid) * blks_per_warp + (lane / block_sz);
+  const bool active = (blk_id < total_blocks);
+  const int elem = lane & (block_sz - 1);
+
+  double val = 0.0;
+  double s_val = 1.0;
+  int64_t out_idx = 0;
+  if (active) {
+    const int64_t blk_in_row = blk_id % nb;
+    const int64_t row_all = blk_id / nb;
+    const int64_t b_idx = row_all / R;
+    const int64_t r_idx = row_all % R;
+    const int64_t in_b = BROADCAST_X ? 0 : b_idx;
+    const int64_t col_off = blk_in_row * block_sz + elem;
+    val = __ldg(&x[(in_b * R + r_idx) * N + col_off]);
+    s_val = __ldg(&signs[(SIGNS_2D ? b_idx * N : 0) + col_off]);
+    out_idx = (b_idx * R + r_idx) * N + col_off;
+    if constexpr (!IS_INV) val = __dmul_rn(val, s_val);
+  }
+
+  for (int stride = 1; stride < block_sz; stride <<= 1) {
+    const bool hi = (lane & stride) != 0;
+    const double o = __shfl_xor_sync(FULL_MASK, val, stride);
+    val = hi ? __dsub_rn(o, val) : __dadd_rn(val, o);
+  }
+
+  if (active) {
+    val = __dmul_rn(val, inv_sqrt);
+    if constexpr (IS_INV) val = __dmul_rn(val, s_val);
+    out[out_idx] = val;
+  }
+}
+
+template <bool IS_INV, bool SIGNS_2D, bool BROADCAST_X>
+__global__ void __launch_bounds__(256) fitq_fwht_fp64_smem_kernel(
+    const double* __restrict__ x,
+    const double* __restrict__ signs,
+    double* __restrict__ out,
+    int64_t R,
+    int64_t N,
+    int64_t nb,
+    int block_sz,
+    double inv_sqrt) {
+  extern __shared__ double sm_buf[];
+  const int64_t blk_id = (int64_t)blockIdx.x;
+  const int tid = (int)threadIdx.x;
+  const int wid = tid >> 5;
+  const int lane = tid & 31;
+
+  const int64_t blk_in_row = blk_id % nb;
+  const int64_t row_all = blk_id / nb;
+  const int64_t b_idx = row_all / R;
+  const int64_t r_idx = row_all % R;
+  const int64_t in_b = BROADCAST_X ? 0 : b_idx;
+  const int64_t col_off = blk_in_row * block_sz;
+  const double* const xb = x + (in_b * R + r_idx) * N + col_off;
+  const double* const sb = signs + (SIGNS_2D ? b_idx * N : 0) + col_off;
+  double* const ob = out + (b_idx * R + r_idx) * N + col_off;
+
+  for (int i = tid; i < block_sz; i += 256) {
+    double v = __ldg(&xb[i]);
+    if constexpr (!IS_INV) v = __dmul_rn(v, __ldg(&sb[i]));
+    sm_buf[i] = v;
+  }
+  __syncthreads();
+
+  for (int base = wid * 32; base < block_sz; base += 256) {
+    double v = sm_buf[base + lane];
+    #pragma unroll
+    for (int stride = 1; stride <= 16; stride <<= 1) {
+      const bool hi = (lane & stride) != 0;
+      const double o = __shfl_xor_sync(FULL_MASK, v, stride);
+      v = hi ? __dsub_rn(o, v) : __dadd_rn(v, o);
+    }
+    sm_buf[base + lane] = v;
+  }
+  __syncthreads();
+
+  const int half = block_sz >> 1;
+  for (int stride = 32; stride < block_sz; stride <<= 1) {
+    const int mask = stride - 1;
+    for (int p = tid; p < half; p += 256) {
+      const int i0 = ((p & ~mask) << 1) | (p & mask);
+      const int i1 = i0 | stride;
+      const double a = sm_buf[i0];
+      const double c = sm_buf[i1];
+      sm_buf[i0] = __dadd_rn(a, c);
+      sm_buf[i1] = __dsub_rn(a, c);
+    }
+    __syncthreads();
+  }
+
+  for (int i = tid; i < block_sz; i += 256) {
+    double v = __dmul_rn(sm_buf[i], inv_sqrt);
+    if constexpr (IS_INV) v = __dmul_rn(v, __ldg(&sb[i]));
+    ob[i] = v;
+  }
+}
+
+template <bool IS_INV, bool SIGNS_2D, bool BROADCAST_X>
+void launch_fwht_fp64_dispatch(
+    const double* x_ptr,
+    const double* s_ptr,
+    double* out_ptr,
+    int64_t total_blocks,
+    int64_t R,
+    int64_t N,
+    int64_t nb,
+    int block_sz,
+    double inv_sqrt,
+    cudaStream_t stream) {
+  if (block_sz == 128) {
+    const unsigned grid = (unsigned)((total_blocks + FWHT_WARPS - 1) / FWHT_WARPS);
+    fitq_fwht_fp64_b128_kernel<IS_INV, SIGNS_2D, BROADCAST_X><<<grid, FWHT_THREADS, 0, stream>>>(
+        x_ptr, s_ptr, out_ptr, total_blocks, R, N, nb, inv_sqrt);
+  } else if (block_sz == 64) {
+    const unsigned grid = (unsigned)((total_blocks + FWHT_WARPS - 1) / FWHT_WARPS);
+    fitq_fwht_fp64_b64_kernel<IS_INV, SIGNS_2D, BROADCAST_X><<<grid, FWHT_THREADS, 0, stream>>>(
+        x_ptr, s_ptr, out_ptr, total_blocks, R, N, nb, inv_sqrt);
+  } else if (block_sz <= 32) {
+    const int64_t blks_per_cta = (int64_t)FWHT_WARPS * (32 / block_sz);
+    const unsigned grid = (unsigned)((total_blocks + blks_per_cta - 1) / blks_per_cta);
+    fitq_fwht_fp64_small_kernel<IS_INV, SIGNS_2D, BROADCAST_X><<<grid, FWHT_THREADS, 0, stream>>>(
+        x_ptr, s_ptr, out_ptr, total_blocks, R, N, nb, block_sz, inv_sqrt);
+  } else {
+    const size_t smem = (size_t)block_sz * sizeof(double);
+    fitq_fwht_fp64_smem_kernel<IS_INV, SIGNS_2D, BROADCAST_X><<<(unsigned)total_blocks, 256, smem, stream>>>(
+        x_ptr, s_ptr, out_ptr, R, N, nb, block_sz, inv_sqrt);
+  }
+}
+
+at::Tensor fitq_fwht_fp64(at::Tensor x, at::Tensor signs, int64_t block, bool is_inv) {
+  TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kDouble && x.is_contiguous() && x.dim() == 3,
+              "fwht_fp64: x must be contiguous CUDA fp64 [Bx, R, N]");
+  TORCH_CHECK(signs.device() == x.device() && signs.scalar_type() == at::kDouble && signs.is_contiguous()
+                  && (signs.dim() == 1 || signs.dim() == 2),
+              "fwht_fp64: signs must be contiguous CUDA fp64 [N] or [B, N]");
+  TORCH_CHECK(block >= 2 && block <= 4096 && (block & (block - 1)) == 0,
+              "fwht_fp64: block must be a power of two in [2, 4096]");
+  const int64_t Bx = x.size(0);
+  const int64_t R = x.size(1);
+  const int64_t N = x.size(2);
+  TORCH_CHECK(N > 0 && (N % block) == 0, "fwht_fp64: N must be positive and divisible by block");
+  const bool signs_2d = (signs.dim() == 2);
+  int64_t B_out = Bx;
+  if (signs_2d) {
+    const int64_t Bs = signs.size(0);
+    TORCH_CHECK(signs.size(1) == N && (Bx == Bs || Bx == 1),
+                "fwht_fp64: 2D signs [B, N] requires Bx == B or Bx == 1");
+    B_out = Bs;
+  } else {
+    TORCH_CHECK(signs.size(0) == N, "fwht_fp64: 1D signs length != N");
+  }
+  auto out = at::empty({B_out, R, N}, x.options());
+  const int64_t nb = N / block;
+  const int64_t total_blocks = B_out * R * nb;
+  if (total_blocks == 0) return out;
+  TORCH_CHECK(total_blocks <= (int64_t)INT_MAX * FWHT_WARPS, "fwht_fp64: grid overflow");
+
+  const bool broadcast_x = signs_2d && (Bx == 1) && (B_out > 1);
+  const double inv_sqrt = 1.0 / std::sqrt((double)block);
+  const at::cuda::OptionalCUDAGuard guard(x.device());
+  cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+  const int mode = (is_inv ? 4 : 0) | (signs_2d ? 2 : 0) | (broadcast_x ? 1 : 0);
+  const double* xp = x.data_ptr<double>();
+  const double* sp = signs.data_ptr<double>();
+  double* op = out.data_ptr<double>();
+  switch (mode) {
+    case 0: launch_fwht_fp64_dispatch<false, false, false>(xp, sp, op, total_blocks, R, N, nb, (int)block, inv_sqrt, stream); break;
+    case 2: launch_fwht_fp64_dispatch<false, true,  false>(xp, sp, op, total_blocks, R, N, nb, (int)block, inv_sqrt, stream); break;
+    case 3: launch_fwht_fp64_dispatch<false, true,  true >(xp, sp, op, total_blocks, R, N, nb, (int)block, inv_sqrt, stream); break;
+    case 4: launch_fwht_fp64_dispatch<true,  false, false>(xp, sp, op, total_blocks, R, N, nb, (int)block, inv_sqrt, stream); break;
+    case 6: launch_fwht_fp64_dispatch<true,  true,  false>(xp, sp, op, total_blocks, R, N, nb, (int)block, inv_sqrt, stream); break;
+    case 7: launch_fwht_fp64_dispatch<true,  true,  true >(xp, sp, op, total_blocks, R, N, nb, (int)block, inv_sqrt, stream); break;
+    default: TORCH_CHECK(false, "fwht_fp64: invalid dispatch mode");
+  }
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+  return out;
+}
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -771,4 +1475,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("batch_dot_abs_fp64", &fitq_batch_dot_abs_fp64);
   m.def("decode_norm", &decode_norm);
   m.def("decode_v4", &decode_v4);
+  m.def("twosided_step1_fg", &fitq_twosided_step1_fg);
+  m.def("twosided_step2_wavefront", &fitq_twosided_step2_wavefront);
+  m.def("twosided_step5_compute_e", &fitq_twosided_step5_compute_e);
+  m.def("twosided_step5_feedback", &fitq_twosided_step5_feedback);
+  m.def("fwht_fp64", &fitq_fwht_fp64);
 }

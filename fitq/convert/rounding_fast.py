@@ -8,6 +8,8 @@ non-CUDA devices, non-uniform batches, custom monkeypatched quantizers, or when 
 from __future__ import annotations
 
 from collections.abc import Sequence
+import os
+import threading
 
 import torch
 
@@ -331,6 +333,74 @@ def _factor_flags(jobs, pre_by_key):
     return torch.stack(checks).cpu().tolist()
 
 
+def _pingpong_enabled() -> bool:
+    return os.environ.get("FITQ_PINGPONG_OVERLAP", "1").strip().lower() not in ("0", "off", "false")
+
+
+def can_pingpong_onesided(B: int, m: int, n: int, dev: torch.device, *, in_pingpong: bool = False) -> bool:
+    """True when a one-sided batched LDLQ group can split into 2 concurrent ping-pong streams (packing || rounding).
+
+    Enforces ``B >= 16``, tile-count floor ``(B // 2) * (m // 16) >= 4 * n_sm``, and strict ``<= 45%`` live VRAM guard.
+    """
+    if in_pingpong or dev.type != "cuda" or B < 16 or not _pingpong_enabled():
+        return False
+    from fitq.convert.pipe_accel import multistream_pack_enabled
+    from fitq.convert.rounding import _cuda_avail_bytes
+
+    if not multistream_pack_enabled():
+        return False
+    n_sm = max(1, int(torch.cuda.get_device_properties(dev).multi_processor_count))
+    half = B // 2
+    if half * (m // 16) < 4 * n_sm:
+        return False
+    avail_b = int(_cuda_avail_bytes(dev))
+    if avail_b < (4 << 30):
+        return False
+    est_vram = B * (m * n * 16 + n * n * 4) + (384 << 20)
+    return est_vram <= int(0.45 * avail_b)
+
+
+def _run_pingpong_halves(dev: torch.device, fn0, fn1, in_tensors0, in_tensors1):
+    """Execute two independent halves concurrently on 2 persistent side CUDA streams with strict stream fencing."""
+    from fitq.convert.pipe_accel import _ensure_cuda_linalg_initialized, get_by_code_streams
+
+    _ensure_cuda_linalg_initialized(dev)
+    main = torch.cuda.current_stream(dev)
+    streams = get_by_code_streams(dev, 2)
+    for st in streams:
+        st.wait_stream(main)
+    for t in in_tensors0:
+        if isinstance(t, torch.Tensor) and t.is_cuda:
+            t.record_stream(streams[0])
+    for t in in_tensors1:
+        if isinstance(t, torch.Tensor) and t.is_cuda:
+            t.record_stream(streams[1])
+
+    out: list = [None, None]
+    errs: list[BaseException] = []
+    lock = threading.Lock()
+
+    def _run(slot: int, fn, st: torch.cuda.Stream) -> None:
+        try:
+            with torch.cuda.device(dev), torch.cuda.stream(st):
+                out[slot] = fn()
+        except BaseException as exc:
+            with lock:
+                errs.append(exc)
+
+    t0 = threading.Thread(target=_run, args=(0, fn0, streams[0]), name="fitq-pp1s-0")
+    t1 = threading.Thread(target=_run, args=(1, fn1, streams[1]), name="fitq-pp1s-1")
+    t0.start()
+    t1.start()
+    t0.join()
+    t1.join()
+    for st in streams:
+        main.wait_stream(st)
+    if errs:
+        raise errs[0]
+    return out[0], out[1]
+
+
 def ldlq_multi_batched(
     jobs,
     quantize_many,
@@ -338,6 +408,8 @@ def ldlq_multi_batched(
     damp: float,
     lazy: int,
     inplace_flags: Sequence[bool],
+    *,
+    _in_pingpong: bool = False,
 ) -> list[torch.Tensor]:
     """Batched uniform one-sided LDLQ over ``[B, m, n]`` using single batched ``torch.bmm`` and zero-copy fused encode."""
     from fitq.convert.enc import pmvit
@@ -351,6 +423,35 @@ def ldlq_multi_batched(
     nb = n // d
     dev = W0.device
     cap_of = quantize_many._fitq_default_capture
+
+    # Dual-stream ping-pong overlap (packing || rounding) on large same-code batches (0-bit exact).
+    if can_pingpong_onesided(B, m, n, dev, in_pingpong=_in_pingpong):
+        half = B // 2
+        if jobs[0][2] is not jobs[half][2]:
+            jobs_0, jobs_1 = list(jobs[:half]), list(jobs[half:])
+            inp_0, inp_1 = list(inplace_flags[:half]), list(inplace_flags[half:])
+            pre_0 = {k: v for k, v in pre_by_key.items()}
+            pre_1 = {k: v for k, v in pre_by_key.items()}
+            ts0 = [t for W_j, H_j, _, _ in jobs_0 for t in (W_j, H_j)]
+            ts1 = [t for W_j, H_j, _, _ in jobs_1 for t in (W_j, H_j)]
+            for pre_v in pre_0.values():
+                ts0.extend(t for t in pre_v if isinstance(t, torch.Tensor))
+                ts1.extend(t for t in pre_v if isinstance(t, torch.Tensor))
+            r0, r1 = _run_pingpong_halves(
+                dev,
+                lambda: ldlq_multi_batched(jobs_0, quantize_many, pre_0, damp, lazy, inp_0, _in_pingpong=True),
+                lambda: ldlq_multi_batched(jobs_1, quantize_many, pre_1, damp, lazy, inp_1, _in_pingpong=True),
+                ts0,
+                ts1,
+            )
+            pre_by_key.clear()
+            if r0 is None or r1 is None:
+                return None
+            main = torch.cuda.current_stream(dev)
+            for t in (*r0, *r1):
+                if isinstance(t, torch.Tensor) and t.is_cuda:
+                    t.record_stream(main)
+            return list(r0) + list(r1)
 
     # Fit quantizers and verify fused encoder eligibility before allocating batched state
     for W, H, q, _ in jobs:
@@ -476,11 +577,11 @@ def ldlq_multi_batched(
                 if need_fb:
                     e = torch.bmm(diff_buf, Ubinv_all[:, b_idx])
                     if j + d < bw:
-                        W1_v[:, :, j + d :].sub_(torch.bmm(e, U1[:, j : j + d, j + d :]))
+                        W1_v[:, :, j + d :].baddbmm_(e, U1[:, j : j + d, j + d :], beta=1.0, alpha=-1.0)
                     if E1_buf is not None and i2 < n:
                         E1_buf[:, :, j : j + d].copy_(e)
             if E1_buf is not None and i2 < n:
-                W_work[:, :, i2:].sub_(torch.bmm(E1_buf[:, :, :bw], U_all[:, i1:i2, i2:]))
+                W_work[:, :, i2:].baddbmm_(E1_buf[:, :, :bw], U_all[:, i1:i2, i2:], beta=1.0, alpha=-1.0)
 
     del U1, W1_v, wb_2d, q_2d, diff_2d
     del W_work, U_all, Ubinv_all, W1_buf, E1_buf, wb_buf, q_buf, diff_buf

@@ -12,7 +12,7 @@ from typing import Sequence
 
 import torch
 
-from fitq.format.hadamard import RHT, hadamard_matrix, rotate_hessian
+from fitq.format.hadamard import RHT, fwht_fp64_batched, hadamard_matrix, rotate_hessian, rotate_weight
 
 
 class SharedHoutPrep:
@@ -52,20 +52,18 @@ class SharedHoutPrep:
             hop0 = prepare_hout(rotate_hessian(ho, vs[0]), self.damp_out)
             return [hop0.clone() for _ in vs]
         ho64 = ho.to(dtype=torch.float64)
-        h_mat = hadamard_matrix(b0, ho.device, torch.float64)
-        nb = D // b0
         step = max(1, min(len(vs), (512 << 20) // max(1, D * D * 8 * 2)))
         eye_idx = torch.arange(D, device=ho.device)
         for s0 in range(0, len(vs), step):
             sub_vs = vs[s0 : s0 + step]
             B = len(sub_vs)
-            signs = torch.stack([v._signs_for(ho64) for v in sub_vs], dim=0)  # [B, D] fp64
-            # Match rotate_hessian(ho, v) = U.fwd(U.fwd(ho.double()).T).T.to(ho.dtype) exactly
-            X = ho64.unsqueeze(0) * signs.unsqueeze(1)
-            X = (X.view(B, D, nb, b0) @ h_mat).view(B, D, D)
-            X.mul_(signs.unsqueeze(2))
-            Y = (h_mat @ X.view(B, nb, b0, D)).view(B, D, D)
+            signs = torch.stack([v._signs_for(ho64) for v in sub_vs], dim=0).contiguous()  # [B, D] fp64
+            # Match rotate_hessian(ho, v) = V.fwd(V.fwd(ho.double()).T).T.to(ho.dtype) via exact-FP64 FWHT.
+            X = fwht_fp64_batched(ho64.unsqueeze(0), signs, b0, is_inv=False)
+            X_t = X.transpose(-1, -2).contiguous()
             del X
+            Y = fwht_fp64_batched(X_t, signs, b0, is_inv=False).transpose(-1, -2).contiguous()
+            del X_t
             Y = Y.to(dtype=ho.dtype).to(dtype=torch.float64)
             Y = (Y + Y.transpose(-1, -2)).mul_(0.5)
             diags = Y[:, eye_idx, eye_idx]
@@ -75,14 +73,141 @@ class SharedHoutPrep:
                 mean_d = diags.mean(dim=-1, keepdim=True).unsqueeze(-1)
                 Y.div_(mean_d)
                 Y[:, eye_idx, eye_idx] += self.damp_out
+                # Zero-copy contiguous views of Y flow straight into _contiguous_stack_view -> hinv_chol_batch.
                 for i in range(B):
-                    out.append(Y[i].clone())
-                del Y
+                    out.append(Y[i])
             else:
                 del Y
                 for v in sub_vs:
                     out.append(prepare_hout(rotate_hessian(ho, v), self.damp_out))
         return out
+
+
+@torch.no_grad()
+def batch_rotate_weights_and_hessians(
+    W_groups: list[list[torch.Tensor]],
+    U_list: Sequence[RHT],
+    V_groups: list[list[RHT]],
+    Hs: Sequence[torch.Tensor],
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
+    """Batched 3D exact-FP64 FWHT rotation for ``B`` experts' weights and input Hessians.
+
+    ``W_groups[p]`` holds the ``B`` tensors for projection ``p`` (e.g. ``[gate, up]`` or ``[down]``);
+    ``V_groups[p]`` holds the corresponding ``B`` output rotations; ``U_list`` holds the ``B`` input
+    rotations; ``Hs`` holds the ``B`` input Hessians ``[N, N]``. Returns ``([Wr_0, ...], [Hr_0, ...])``
+    matching per-expert ``torch.cat([rotate_weight(Wp, U, Vp) ...])`` and ``rotate_hessian(H, U)``.
+    """
+    B = len(U_list)
+    if B == 0:
+        return [], []
+    if B == 1:
+        Wrs = [
+            torch.cat([rotate_weight(W_groups[p][0], U_list[0], V_groups[p][0]) for p in range(len(W_groups))])
+        ]
+        Hrs = [rotate_hessian(Hs[0], U_list[0])]
+        return Wrs, Hrs
+
+    ub0 = U_list[0].b
+    n_in = int(Hs[0].shape[0])
+    dev = Hs[0].device
+    u_uniform = all(u.b == ub0 and u.n == n_in for u in U_list) and all(tuple(h.shape) == (n_in, n_in) for h in Hs)
+    if not u_uniform:
+        Wrs = [
+            torch.cat([rotate_weight(W_groups[p][i], U_list[i], V_groups[p][i]) for p in range(len(W_groups))])
+            for i in range(B)
+        ]
+        Hrs = [rotate_hessian(Hs[i], U_list[i]) for i in range(B)]
+        return Wrs, Hrs
+
+    shared_u = all(U_list[i] is U_list[0] for i in range(1, B))
+    u_dummy = torch.empty((1,), device=dev, dtype=torch.float64)
+    u_signs = (
+        U_list[0]._signs_for(u_dummy).contiguous()
+        if shared_u
+        else torch.stack([u._signs_for(u_dummy) for u in U_list], dim=0).contiguous()
+    )
+
+    # Rotate each projection group across all B experts in 2 batched FWHT calls (chunked to <= 256 MiB fp64 scratch)
+    n_projs = len(W_groups)
+    rot_projs: list[list[torch.Tensor]] = [[] for _ in range(B)]
+    for p in range(n_projs):
+        Ws_p = W_groups[p]
+        Vs_p = V_groups[p]
+        m_p = int(Ws_p[0].shape[0])
+        vb0 = Vs_p[0].b
+        w_dt = Ws_p[0].dtype
+        if all(int(w.shape[0]) == m_p and int(w.shape[1]) == n_in and w.dtype == w_dt for w in Ws_p) and all(
+            v.b == vb0 for v in Vs_p
+        ):
+            step = max(1, min(B, (256 << 20) // max(1, m_p * n_in * 8 * 2)))
+            for s0 in range(0, B, step):
+                s1 = min(B, s0 + step)
+                w_blk = torch.stack([Ws_p[k].to(device=dev, dtype=torch.float64) for k in range(s0, s1)], dim=0)
+                su_blk = u_signs if shared_u else u_signs[s0:s1]
+                # Step 1: U.fwd along cols (N)
+                x_u = fwht_fp64_batched(w_blk, su_blk, ub0, is_inv=False)
+                del w_blk
+                # Step 2: V.fwd along rows (M_p)
+                sv_blk = torch.stack([Vs_p[k]._signs_for(u_dummy) for k in range(s0, s1)], dim=0).contiguous()
+                x_t = x_u.transpose(-1, -2).contiguous()
+                del x_u
+                y_v = fwht_fp64_batched(x_t, sv_blk, vb0, is_inv=False).transpose(-1, -2).to(dtype=w_dt).contiguous()
+                del x_t
+                for k_loc in range(s1 - s0):
+                    rot_projs[s0 + k_loc].append(y_v[k_loc])
+        else:
+            for i in range(B):
+                rot_projs[i].append(rotate_weight(Ws_p[i], U_list[i], Vs_p[i]))
+
+    Wrs = [
+        (rot_projs[i][0] if n_projs == 1 else torch.cat(rot_projs[i], dim=0)).contiguous()
+        for i in range(B)
+    ]
+
+    # Rotate B input Hessians [B, N, N] in 2 batched FWHT calls (chunked to <= 256 MiB fp64 scratch)
+    h_dt = Hs[0].dtype
+    if all(h.dtype == h_dt for h in Hs) and n_in < 8192:
+        Hrs: list[torch.Tensor] = [None] * B  # type: ignore[list-item]
+        step_h = max(1, min(B, (256 << 20) // max(1, n_in * n_in * 8 * 2)))
+        for s0 in range(0, B, step_h):
+            s1 = min(B, s0 + step_h)
+            h_blk = torch.stack([Hs[k].to(device=dev, dtype=torch.float64) for k in range(s0, s1)], dim=0)
+            su_blk = u_signs if shared_u else u_signs[s0:s1]
+            xh = fwht_fp64_batched(h_blk, su_blk, ub0, is_inv=False)
+            del h_blk
+            xh_t = xh.transpose(-1, -2).contiguous()
+            del xh
+            yh = fwht_fp64_batched(xh_t, su_blk, ub0, is_inv=False).transpose(-1, -2).to(dtype=h_dt).contiguous()
+            del xh_t
+            for k_loc in range(s1 - s0):
+                Hrs[s0 + k_loc] = yh[k_loc]
+    else:
+        Hrs = [rotate_hessian(Hs[i], U_list[i]) for i in range(B)]
+
+    return Wrs, Hrs
+
+
+@torch.no_grad()
+def batch_expert_fast_wmse(
+    Wrs: Sequence[torch.Tensor],
+    Qrs: Sequence[torch.Tensor],
+) -> list[tuple[float, float]]:
+    """Compute orthogonally invariant ``(w_norm2, diff_norm2)`` in rotated basis with ONE GPU->CPU sync.
+
+    Avoids FP64 ``unrotate_weight`` and diagnostic-only ``proxy``/``proxy2`` GEMMs when ``keep_orig=False``
+    and ``full_stats=False``, while keeping the runaway-error guard ``wmse > 1.0`` 100% active.
+    """
+    B = len(Wrs)
+    if B == 0:
+        return []
+    scalars: list[torch.Tensor] = []
+    for Wr, Qr in zip(Wrs, Qrs):
+        wf = Wr.float()
+        dw = wf - Qr.float()
+        scalars.append(wf.pow(2).sum().double())
+        scalars.append(dw.pow(2).sum().double())
+    vals = torch.stack(scalars).tolist()
+    return [(float(vals[2 * i]), float(vals[2 * i + 1])) for i in range(B)]
 
 
 @torch.no_grad()
@@ -423,15 +548,18 @@ def _symmetric_stack(inputs, device):
     return out
 
 
-def release_rotated_inputs(items, aux, results):
-    """Drop consumed private rotation buffers after refit, before unrotation."""
+def release_rotated_inputs(items, aux, results, *, keep_w: bool = False):
+    """Drop consumed private rotation buffers after refit, before post-processing."""
     outputs = {t.untyped_storage().data_ptr() for r in results.values()
                for t in (r.Q, r.s, r.states, r.u8) if t is not None}
+    fields = ("H",) if keep_w else ("W", "H")
     for it in items:
         it.Hop = None
+        if hasattr(it, "precomputed_out"):
+            it.precomputed_out = None
         if aux[it.name][6] is not None:  # proxy2_blocks still needs both inputs
             continue
-        for field in ("W", "H"):
+        for field in fields:
             t = getattr(it, field)
-            if t.dtype == torch.float32 and t.untyped_storage().data_ptr() not in outputs:
+            if t is not None and t.dtype == torch.float32 and t.untyped_storage().data_ptr() not in outputs:
                 setattr(it, field, None)
