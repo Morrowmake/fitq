@@ -893,7 +893,9 @@ class CaptureShardCoordinator:
                             if name == "pool" and recd is not None and recd.on and base_counts_j is not None:
                                 own_pool = recd.counts - base_counts_j
                                 if capshard.cross_slice_pool_met(
-                                    d, int(plan["k"]), j, base_counts_j, own_pool, plan["stop_at"], cache=xslice_cache
+                                    d, int(plan["k"]), j, base_counts_j, own_pool, plan["stop_at"],
+                                    cache=xslice_cache,
+                                    wait_for_siblings=bool(plan.get("last_pool_layer")),
                                 ):
                                     recd.on = False
                                     pool_early_stopped = True
