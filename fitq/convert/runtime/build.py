@@ -71,12 +71,12 @@ KERNELS = {   # name -> source (relative to the package), extra flags
 EXTRA_DEPS: dict[str, tuple[str, ...]] = {
     "fitq2_enc": ("enc/fitq2_common.cuh",),
     "fitq2_v16_fused": ("enc/fitq2_common.cuh", "enc/fitq2_v16_sm12x.cuh"),
-    "fitq2_v8_fused": ("enc/fitq2_common.cuh",),
+    "fitq2_v8_fused": ("enc/fitq2_common.cuh", "enc/fitq2_v8_sm12x.cuh"),
     "fitq2_v4_fused": ("enc/fitq2_common.cuh",),
     "fitq2_fast_cuda": ("enc/fitq2_common.cuh",),
 }
 # Kernels with their own search kernels for sm_120 / sm_121, selected by -DFITQ2_SM12X (`flags`).
-SM12X_KERNELS: frozenset[str] = frozenset({"fitq2_v16_fused"})
+SM12X_KERNELS: frozenset[str] = frozenset({"fitq2_v16_fused", "fitq2_v8_fused"})
 # NVIDIA-only kernels (not ported to AMD ROCm / HIP).
 # All 4 core FITQ 2.0 compact fused kernels use <= 48 KiB SMEM and are HIP-clean.
 CUDA_ONLY_KERNELS: frozenset[str] = frozenset({

@@ -15,7 +15,7 @@ from fitq.convert.runtime import build
 from fitq.format.codes import CodeChoice
 
 ENC = Path(build.__file__).resolve().parents[1] / "enc"
-CODES = {"fitq2_v16_fused": ("fq0p5", "fq0p75")}
+CODES = {"fitq2_v16_fused": ("fq0p5", "fq0p75"), "fitq2_v8_fused": ("fq1", "fq1p25", "fq1p5")}
 SM12X_CODES = [c for k in sorted(build.SM12X_KERNELS) for c in CODES[k]]
 gpu = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
