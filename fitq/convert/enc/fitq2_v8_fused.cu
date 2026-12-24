@@ -205,6 +205,9 @@ __device__ __forceinline__ void v8_block_bitonic_sort256_8w(
     }
 }
 
+#ifdef FITQ2_SM12X
+#include "fitq2_v8_sm12x.cuh"
+#else
 // ============================================================================
 // Fast DP4A screen evaluators (100% sound, zero false negatives)
 // ============================================================================
@@ -3334,6 +3337,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v8_fast_kernel(
         __syncthreads();
     }
 }
+#endif  // FITQ2_SM12X
 
 // ============================================================================
 // Multi-start merge kernel (used only when n_starts > 1)
@@ -3713,7 +3717,13 @@ void encode_tiles_core(
 
     const int64_t total_work = B * n_starts;
     const bool use_512 = (K <= 1024) && (total_work <= 2LL * dinfo.sm_count);
+#ifdef FITQ2_SM12X
+    // NT=256 also for large batches unless NT=128 keeps more threads resident.
+    const bool use_256_q2_10 = (K <= 1024) && (!use_512) &&
+        ((total_work <= 4LL * dinfo.sm_count) || (dinfo.occ_fq1p25_1k_256 * 256 >= dinfo.occ_fq1p25_1k * 128));
+#else
     const bool use_256_q2_10 = (K <= 1024) && (!use_512) && (total_work <= 4LL * dinfo.sm_count);
+#endif
     int ctas_per_sm = 4;
     if (mode == MODE_U4_V8) {
         ctas_per_sm = (K <= 1024) ? (use_512 ? dinfo.occ_fq1_1k_512 : dinfo.occ_fq1_1k) : dinfo.occ_fq1_2k;
@@ -3736,6 +3746,9 @@ void encode_tiles_core(
 
     const int64_t per_blk_words = (mode == MODE_U4_V8)
         ? LayV8<MODE_U4_V8, 8, 1024, 256>::pool_words_per_blk((int)K, (int)nsteps)
+#ifdef FITQ2_SM12X
+        : (kS_c == 12) ? LayV8<MODE_Q2, 12, 512, 256>::pool_words_per_blk((int)K, (int)nsteps)
+#endif
         : LayV8<MODE_Q2, 10, 1024, 128>::pool_words_per_blk((int)K, (int)nsteps);
     const int64_t fast_pool_words = fast_ok ? ((int64_t)grid_fast * per_blk_words) : 0LL;
 #ifdef __HIP_PLATFORM_AMD__
@@ -3790,7 +3803,11 @@ void encode_tiles_core(
         io.sc = (int)sc;
         io.centre = (float)centre;
         io.unit = (float)unit;
+#ifdef FITQ2_SM12X
+        io.tmul = (mode == MODE_U4_V8) ? 1.22f : ((kS_c == 10) ? 1.28f : 1.36f);
+#else
         io.tmul = (mode == MODE_U4_V8) ? 1.20f : ((kS_c == 10) ? 1.24f : 1.32f);
+#endif
         io.persistent = persistent ? 1 : 0;
 
         if (mode == MODE_U4_V8) {

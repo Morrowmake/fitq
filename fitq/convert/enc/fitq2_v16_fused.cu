@@ -157,6 +157,9 @@ struct V16FastIO {
     int64_t pool_words_per_blk;
 };
 
+#ifdef FITQ2_SM12X
+#include "fitq2_v16_sm12x.cuh"
+#else
 struct alignas(16) FixedV16 {
     // Per-CTA pointers (64 B)
     const float* x_tile;
@@ -2854,6 +2857,7 @@ __global__ void __launch_bounds__(NT, MIN_BLKS) fitq2_v16_fused_kernel(
         __syncthreads();
     }
 }
+#endif  // FITQ2_SM12X
 
 // --- Exact On-Stream Fallback Kernel (100% bit-identical to fitq2_viterbi.cu) ---
 
@@ -3128,10 +3132,17 @@ void encode_tiles_core(
     const int persistent = (n_tasks > grid_fast) ? 1 : 0;
 
     const int bt_rows = (nsteps > 2) ? (int)nsteps : 2;
+#ifdef FITQ2_SM12X
+    const int64_t buf_raw_words = 2LL * (fast_tern ? LayV16<512, true, 256>::BUF_RAW_L : LayV16<2048, false, 256>::BUF_RAW_L);
+    const int64_t fast_words_per_blk =
+        (int64_t)bt_rows * K + 16
+        + buf_raw_words + (int64_t)(2 * BUF_UNIQ + (BUF_UNIQ / 2) + (fast_tern ? 2048 : 0) + 3 * HT_N_MAX + MAX_K);
+#else
     const int64_t buf_raw_words = fast_tern ? (2LL * NP * 1024) : (2LL * NP * 512);
     const int64_t fast_words_per_blk =
         (int64_t)bt_rows * K + 4
         + buf_raw_words + (int64_t)(2 * BUF_UNIQ + 3 * HT_N_MAX);
+#endif
 
     const int64_t max_trans = K * (1LL << kS_c);
 #ifdef __HIP_PLATFORM_AMD__
