@@ -68,6 +68,7 @@ from fitq.convert.runtime.atomic import atomic_write_json
 from fitq.convert.runtime.preflight import (
     check_cuda_preflight as _check_cuda_preflight,
     check_out_overwrite_preflight as _check_out_overwrite_preflight,
+    check_thp_advisory as _check_thp_advisory,
     collect_toolchain_metadata as _collect_toolchain_metadata,
 )
 from fitq.probe import detect_best_device, probe_hardware
@@ -416,6 +417,9 @@ def _preflight_checks(plan: dict, a: argparse.Namespace) -> None:
         _check_out_overwrite_preflight(plan, plan_signature_fn=plan_signature)
     except RuntimeError as e:
         raise QuantizeError(f"preflight failed: {e}") from None
+
+    for _w in _check_thp_advisory():
+        print(f"fitq preflight: {_w}", file=sys.stderr)
 
     stage_dev = str(plan.get("device") or getattr(a, "device", "auto") or "auto").strip().lower()
     if stage_dev == "auto":
