@@ -577,12 +577,11 @@ def _choose_fisher_chunk_and_batch(
             bwd_bs = max(1, min(bwd_bs, chunk_rows))
 
     host_cap_b = max_host_ram_bytes
-    ram_frac = 0.25
+    ram_frac = 0.35 if (host_cap_b is None or (not huge_layer_vram and int(host_cap_b) >= (128 << 30))) else 0.25
     if host_cap_b is None:
         from fitq.convert.runner import available_host_ram_bytes
 
         host_cap_b = available_host_ram_bytes(fallback=None)
-        ram_frac = 0.35
     if host_cap_b is not None and int(host_cap_b) > 0:
         n_saved = (int(A) + 1) if compact_history else max(1, int(A))
         per_row_act_b = max(1, n_saved * int(S) * max(1, int(saved_w)) * int(elem_b))
