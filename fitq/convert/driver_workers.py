@@ -1298,10 +1298,12 @@ class CaptureShardCoordinator:
         finally:
             prof.stop(_ps)
 
-    def sharded_capture(self, l: int, layer, ex, par: int, app: int | None = None):
+    def sharded_capture(self, l: int, layer, ex, par: int, app: int | None = None, *, idle_work_fn=None):
         ex_e = int(ex.gate_up_proj.shape[0]) if ex is not None else None
         for attempt in range(2):
-            d, plan, stop_at, t0, t1, corrupt_err = self.sharded_capture_slices_only(l, layer, ex, par, app=app, attempt=attempt)
+            d, plan, stop_at, t0, t1, corrupt_err = self.sharded_capture_slices_only(
+                l, layer, ex, par, app=app, attempt=attempt, idle_work_fn=idle_work_fn,
+            )
             if corrupt_err is not None:
                 if attempt == 0 and not plan.get("reclaim_input"):
                     self.log(f"layer {l}: shared Gram accumulator corrupted ({corrupt_err}); resetting layer capture cleanly")
