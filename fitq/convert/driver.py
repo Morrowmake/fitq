@@ -469,6 +469,9 @@ def main(argv=None):
         log(f"CUT CHECKPOINT (TRIM.json): trunk = layers 0-{trim['layers'] - 1} of {trim['of']}; drafting layer "
             f"{trim['of'] if trim['mtp'] else 'none'}, head and output statistics on layer {trim['layers'] - 1}'s "
             f"output: an engine-check file, NOT the model (meta.trim)")
+    if not a.worker:
+        from fitq.convert.runtime.build import start_background_prebuild
+        start_background_prebuild(dev, log=log)
     t_sum = time.time()
     _sha_threads = int(a.threads) if a.worker else max(int(a.threads), min(16, get_affinity_cpu_count()))
     model_files = arch.ck.files_sha256(work / "model_files.json", _sha_threads)
