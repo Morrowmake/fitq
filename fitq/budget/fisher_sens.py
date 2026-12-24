@@ -990,22 +990,10 @@ def run_fisher_sensitivity(
 ) -> dict[str, Any]:
     """Run 1-Backward-Pass Hutchinson-Fisher sensitivity on ``model_dir`` (single GPU or shard ``I/N``)."""
     from fitq.budget.sens_clean import _load_calib_tokens_stratified_plan, _unit_seed
-    from fitq.budget.sens_fast import (
-        accum_dense_dot_gpu, allow_fisher_next_prefetch, flush_dense_dot_gpu,
-        release_layer_mod, should_drop_fisher_read_cache,
-    )
+    from fitq.budget.sens_fast import accum_dense_dot_gpu, allow_fisher_next_prefetch, flush_dense_dot_gpu, release_layer_mod, should_drop_fisher_read_cache
     from fitq.convert.families import load_arch
     from fitq.convert.hout import _set_experts
-    from fitq.convert.runner import (
-        LayerPrefetcher,
-        RoutingTap,
-        arch_schedule_info,
-        extract_experts_inputs,
-        free_cuda_mem,
-        ple_ctx,
-        proportional_vram_reserve_gib,
-        run_app,
-    )
+    from fitq.convert.runner import LayerPrefetcher, RoutingTap, arch_schedule_info, extract_experts_inputs, free_cuda_mem, ple_ctx, proportional_vram_reserve_gib, run_app
 
     rot_in_max: int | None = None if single_node else 128
     eff_max_host_ram: int | None = (

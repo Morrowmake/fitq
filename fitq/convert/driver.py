@@ -453,11 +453,7 @@ def main(argv=None):
         a.rot_in_sharded_max = None
     else:
         a.rot_in_sharded_max = validate_rot_in_sharded_max(getattr(a, "rot_in_sharded_max", DEFAULT_SHARDED_ROT_IN_MAX))
-    rots = Rotations(
-        a.seed, dev, a.rot_in_max, a.rot_out_max,
-        tp_div=1, tp_spec=st.caps.tp_spec,
-        max_block_in_sharded=a.rot_in_sharded_max,
-    )
+    rots = Rotations(a.seed, dev, a.rot_in_max, a.rot_out_max, tp_div=1, tp_spec=st.caps.tp_spec, max_block_in_sharded=a.rot_in_sharded_max)
 
     # ---- signature of everything that determines the result (content hashes only: no machine path, SPEC Q9)
     from fitq.convert.sources import pathfree
@@ -478,10 +474,7 @@ def main(argv=None):
     log(f"weight files: sha256 of {len(model_files)} files ({time.time() - t_sum:.0f}s)")
     model_sums = None
     from fitq.convert.sources import _mask_sha256
-    from fitq.text.kl_mask import (
-        kl_mask_sha256 as _kl_mask_sha256,
-        load_or_infer_kl_mask as _load_or_infer_kl_mask,
-    )
+    from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256, load_or_infer_kl_mask as _load_or_infer_kl_mask
     _hout_kl_mode = getattr(a, "hout_kl_mask", "auto")
     _exp_km = None
     if a.rounding != "onesided" and _hout_kl_mode == "auto":
