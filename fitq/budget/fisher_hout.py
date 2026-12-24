@@ -920,14 +920,14 @@ def _resolve_merge_workers(procs: int | None, n_jobs: int, sample_bytes: int = 0
         n_cpu = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     except OSError:
         n_cpu = os.cpu_count() or 1
-    cap = min(12, max(1, int(n_cpu)))
+    cap = min(24, max(1, int(n_cpu)))
     if sample_bytes > 0:
         from fitq.convert.runner import available_host_ram_bytes
 
         avail = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
         if avail is not None and int(avail) > 0:
-            # Each worker holds ~3x layer bytes transiently (acc + raw read buffer + decoded shard).
-            per_w = max(1, int(sample_bytes) * 3)
+            # Each worker holds ~2x layer bytes transiently (acc + decoded shard; streaming digest avoids raw bytes copy).
+            per_w = max(1, int(sample_bytes) * 2)
             cap = min(cap, max(1, int((int(avail) * 0.25) // per_w)))
     return min(cap, max(1, int(n_jobs)))
 
@@ -1009,19 +1009,26 @@ def merge_fisher_hout_shards(
             _, sha = _merge_one_layer_file(out_p, fn, active_dirs, shas, scale_denom, prune_shards)
             merged_files[fn] = sha
     else:
-        with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-merge") as ex:
-            futs = [
-                ex.submit(_merge_one_layer_file, out_p, fn, active_dirs, shas, scale_denom, prune_shards)
-                for fn, shas in jobs
-            ]
-            try:
-                for fut in as_completed(futs):
-                    fn, sha = fut.result()
-                    merged_files[fn] = sha
-            except BaseException:
-                for fut in futs:
-                    fut.cancel()
-                raise
+        prev_threads = torch.get_num_threads()
+        if prev_threads != 1:
+            torch.set_num_threads(1)
+        try:
+            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="fhout-merge") as ex:
+                futs = [
+                    ex.submit(_merge_one_layer_file, out_p, fn, active_dirs, shas, scale_denom, prune_shards)
+                    for fn, shas in jobs
+                ]
+                try:
+                    for fut in as_completed(futs):
+                        fn, sha = fut.result()
+                        merged_files[fn] = sha
+                except BaseException:
+                    for fut in futs:
+                        fut.cancel()
+                    raise
+        finally:
+            if prev_threads != 1:
+                torch.set_num_threads(prev_threads)
 
     files_sorted = {fn: merged_files[fn] for fn in fnames}
     sig: dict[str, Any] = {

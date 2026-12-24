@@ -802,6 +802,22 @@ def run_parallel_shard_merge(
             _ACTIVE_SHM_DIRS.discard(shm_clean_dir)
 
 
+def _sha256_stream(fh: Any) -> str:
+    """Compute SHA-256 hex digest of an open binary stream without holding the GIL."""
+    fd_fn = getattr(hashlib, "file_digest", None)
+    if fd_fn is not None:
+        return fd_fn(fh, "sha256").hexdigest()
+    h = hashlib.sha256()
+    buf = bytearray(1 << 20)
+    mv = memoryview(buf)
+    while True:
+        n = fh.readinto(buf)
+        if not n:
+            break
+        h.update(mv[:n])
+    return h.hexdigest()
+
+
 def atomic_hash_torch_save(
     obj: Any,
     dst_path: Path,
@@ -809,7 +825,7 @@ def atomic_hash_torch_save(
     tmp_path: Path | None = None,
     fsync: bool = False,
 ) -> str:
-    """Save ``obj`` via ``torch.save`` while hashing bytes in-memory, then atomically replace ``dst_path``."""
+    """Save ``obj`` via native C++ ``torch.save``, hash without GIL contention, and atomically replace ``dst_path``."""
     import threading
     import torch
 
@@ -819,27 +835,16 @@ def atomic_hash_torch_save(
         if tmp_path is not None
         else dst.with_name(f"{dst.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     )
-    h = hashlib.sha256()
-
-    class _HashWriter:
-        def __init__(self, fh):
-            self._f = fh
-        def write(self, b):
-            h.update(b)
-            return self._f.write(b)
-        def flush(self):
-            return self._f.flush()
-        def tell(self):
-            return self._f.tell()
-
     try:
-        with open(tmp, "wb") as fh:
-            torch.save(obj, _HashWriter(fh))
+        with open(tmp, "w+b") as fh:
+            torch.save(obj, fh)
+            fh.flush()
+            fh.seek(0)
+            digest = _sha256_stream(fh)
             if fsync:
-                fh.flush()
                 os.fsync(fh.fileno())
         os.replace(tmp, dst)
     except BaseException:
         tmp.unlink(missing_ok=True)
         raise
-    return h.hexdigest()
+    return digest

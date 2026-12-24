@@ -496,15 +496,27 @@ def load_verified_torch(
     weights_only: bool | None = False,
     error_cls: type[Exception] = RuntimeError,
 ) -> dict[str, Any]:
-    """Read a checkpoint/carry file ONCE into memory, verify SHA-256, and deserialize via ``io.BytesIO``."""
+    """Verify SHA-256 via GIL-free streaming digest, then deserialize via native C++ file reader."""
     if not p.exists():
         hint = f"; delete {work_dir} and the output to restart" if work_dir is not None else ""
         raise error_cls(f"{p}: {label} missing or altered{hint}")
-    raw = p.read_bytes()
-    if hashlib.sha256(raw).hexdigest() != expected_sha:
+    fd_fn = getattr(hashlib, "file_digest", None)
+    with open(p, "rb") as fh:
+        if fd_fn is not None:
+            got = fd_fn(fh, "sha256").hexdigest()
+        else:
+            h = hashlib.sha256()
+            buf = bytearray(1 << 20)
+            mv = memoryview(buf)
+            while True:
+                n = fh.readinto(buf)
+                if not n:
+                    break
+                h.update(mv[:n])
+            got = h.hexdigest()
+    if got != expected_sha:
         hint = f"; delete {work_dir} and the output to restart" if work_dir is not None else ""
         raise error_cls(f"{p}: {label} missing or altered{hint}")
-    bio = io.BytesIO(raw)
     if weights_only is None:
-        return torch.load(bio, map_location="cpu")
-    return torch.load(bio, map_location="cpu", weights_only=weights_only)
+        return torch.load(str(p), map_location="cpu")
+    return torch.load(str(p), map_location="cpu", weights_only=weights_only)
