@@ -1980,6 +1980,11 @@ def main(argv=None):
                                 sig=sig, long_stream=streams.get("long"), long_bs=long_bs)
             atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
             state["head_done"] = True
+            if a.expert_workers and a.vision not in ("exact", "omit", "int8", "plain8", "int8row"):
+                from fitq.convert.vision_cache import prequantize_vision_sharded
+                prequantize_vision_sharded(
+                    arch, st, a, SharedChunkStore("VISION", lead=True), capd / "VISION.dshards", sig, log, dev=dev,
+                )
             set_phase(RunPhase.TABLES if tables else RunPhase.WRITE)
     else:
         ends = {"records": [], "stats": {}}
