@@ -152,71 +152,9 @@
       "Public Domain": 8
     }
   },
-  "self_calib_seeds": {
-    "file": "self_calib_seeds_v5.jsonl.gz",
-    "sha256": "f956629f8e2d08fa83dfe616d64e9aa56ec44eb19f6592aac0e2bb148cce98f2",
-    "bytes": 3922134,
-    "records": 2340,
-    "records_by_split": {
-      "self_calib_v5": 2100,
-      "self_eval_v5": 240
-    },
-    "records_by_domain": {
-      "agentic": 390,
-      "chat": 390,
-      "code": 390,
-      "multilingual": 390,
-      "stem": 390,
-      "structured": 390
-    },
-    "records_by_sub_domain": {
-      "chat_general": 57,
-      "code_debug_recovery": 88,
-      "code_edit": 95,
-      "code_gen": 73,
-      "code_patch": 76,
-      "constraints": 56,
-      "creative_prose": 58,
-      "ethical_reasoning": 8,
-      "extraction_conversion": 65,
-      "extraction_logs": 12,
-      "factual_knowledge": 74,
-      "grounded_qa": 74,
-      "html_tables": 30,
-      "json_schema": 81,
-      "long_code_trees": 58,
-      "long_papers_qa": 110,
-      "long_qa_synthesis": 55,
-      "multilingual_chat": 390,
-      "sql_debug_recovery": 60,
-      "sql_tables": 76,
-      "stem_formal": 78,
-      "stem_science": 90,
-      "stem_worked_solution": 112,
-      "technical_discussion": 8,
-      "tools_multistep": 87,
-      "tools_nocall": 67,
-      "tools_parallel": 92,
-      "tools_single": 144,
-      "yaml_config": 66
-    },
-    "licenses": {
-      "Apache-2.0": 1177,
-      "BSD-2-Clause": 14,
-      "BSD-3-Clause": 41,
-      "CC-BY-3.0": 67,
-      "CC-BY-4.0": 514,
-      "CC0-1.0": 8,
-      "ISC": 4,
-      "MIT": 496,
-      "Public Domain": 17,
-      "Unlicense": 2
-    }
-  },
   "hygiene_and_spdx_audit": {
     "calib_defects": 0,
     "eval_defects": 0,
-    "seeds_defects": 0,
     "allowed_spdx_whitelist": [
       "Apache-2.0",
       "BSD-2-Clause",
@@ -239,23 +177,11 @@
         "exact": 0,
         "shingle_150": 0
       },
-      "calib_v4_vs_seeds_v4": {
-        "exact": 0,
-        "shingle_150": 0
-      },
-      "eval_v4_vs_seeds_v4": {
-        "exact": 0,
-        "shingle_150": 0
-      },
       "calib_v4_vs_eval_v2": {
         "exact": 0,
         "shingle_150": 0
       },
       "eval_v4_vs_eval_v2": {
-        "exact": 0,
-        "shingle_150": 0
-      },
-      "seeds_v4_vs_eval_v2": {
         "exact": 0,
         "shingle_150": 0
       }
@@ -287,20 +213,12 @@
       "eval_v4": {
         "exact": 0,
         "shingle_80": 0
-      },
-      "seeds_v4": {
-        "exact": 0,
-        "shingle_80": 0
       }
     },
-    "planted_controls_red": "16/16",
+    "planted_controls_red": "15/15",
     "planted_controls_detail": {
       "cli_eval_v4_leak_rc": 2,
       "partial_160_eval_v4": {
-        "hits": 1,
-        "status": "RED_OK"
-      },
-      "partial_160_seeds_v4": {
         "hits": 1,
         "status": "RED_OK"
       },
@@ -358,10 +276,7 @@
       }
     },
     "cross_partition_short_user_prompt_20_char": {
-      "calib_v4_vs_eval_v4": 0,
-      "seeds_v4_vs_eval_v4": 0,
-      "seeds_v4_vs_calib_v4": 0,
-      "seeds_v4_internal_dups": 0
+      "calib_v4_vs_eval_v4": 0
     }
   },
   "tokenizer_audit": {

@@ -227,18 +227,15 @@ def test_pack_category_sub_domain_stratification_never_starves_short_sub_domains
 
 # ---------------------------------------------------------------------------------------------------- Fix 3 & Fix 6
 def test_bundled_corpora_canonical_category_sub_domain_consistency():
-    """All 3 bundled corpora (v5 calib, eval, and self_calib_seeds) match default_corpora_manifest.json exactly,
-    with canonical v5 domains and valid sub-domain mapping."""
-    from fitq.text.schema import CANONICAL_V5_CHAT_DOMAINS, CANONICAL_V5_DOMAINS, CANONICAL_V5_SEED_SUB_DOMAINS
+    """Bundled v5 corpora (calib and eval) match default_corpora_manifest.json exactly with canonical v5 domains."""
+    from fitq.text.schema import CANONICAL_V5_DOMAINS
 
     text_dir = ingest.DEFAULT_CALIB_PATH.parent
     man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
-    sd_to_dom_v5_seeds = {sd: dom for dom, sds in CANONICAL_V5_SEED_SUB_DOMAINS.items() for sd in sds}
 
     for sec, fname in (
         ("calib", "default_calib.jsonl.gz"),
         ("eval", "default_eval.jsonl.gz"),
-        ("self_calib_seeds", "self_calib_seeds.jsonl.gz"),
     ):
         cats: Counter[str] = Counter()
         sds: Counter[str] = Counter()
@@ -249,22 +246,13 @@ def test_bundled_corpora_canonical_category_sub_domain_consistency():
                 cats[cat] += 1
                 if sd:
                     sds[sd] += 1
-                    if sec == "self_calib_seeds":
-                        assert sd_to_dom_v5_seeds.get(sd) == cat, f"{fname}: misfiled ({cat!r}, {sd!r})"
         assert dict(cats) == man[sec]["records_by_domain"], f"{fname} domain count mismatch"
         assert dict(sorted(sds.items())) == man[sec]["records_by_sub_domain"], f"{fname} sub_domain mismatch"
 
     assert set(man["calib"]["records_by_domain"].keys()) == set(CANONICAL_V5_DOMAINS)
     assert set(man["eval"]["records_by_domain"].keys()) == set(CANONICAL_V5_DOMAINS)
-    assert set(man["self_calib_seeds"]["records_by_domain"].keys()) == set(CANONICAL_V5_CHAT_DOMAINS)
     assert man["calib"]["records_by_domain"]["agentic"] == 491
     assert man["calib"]["records_by_domain"]["raw_anchor"] == 123
-    assert "long_context" not in man["self_calib_seeds"]["records_by_domain"]
-    assert man["self_calib_seeds"]["records_by_split"] == {"self_calib_v5": 2100, "self_eval_v5": 240}
-    assert man["self_calib_seeds"]["records_by_sub_domain"]["code_debug_recovery"] == 88
-    assert man["self_calib_seeds"]["records_by_sub_domain"]["sql_debug_recovery"] == 60
-    assert man["self_calib_seeds"]["records_by_sub_domain"]["yaml_config"] == 66
-    assert "ODC-BY-1.0" not in man["self_calib_seeds"]["licenses"]
 
 
 # ---------------------------------------------------------------------------------------------------- Fix 5

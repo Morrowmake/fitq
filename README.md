@@ -17,7 +17,7 @@
 
 This repository contains the **FITQ 2.0** format specification ([`FORMAT.md`](FORMAT.md)), normative C99 reference decoder and conformance checker ([`check_spec_20.py`](check_spec_20.py)), independent Python + NumPy reference reader ([`reader2/`](reader2/)), binary conformance vectors ([`vectors_v2/`](vectors_v2/)), official AI agent skill ([`SKILL.md`](SKILL.md)), **and the open-source FITQ converter (`fitq` Python package + fused CUDA / ROCm HIP / Apple Metal trellis encoders)** for quantizing dense and MoE Hugging Face models into verified checkpoints.
 
-> **FITQ 2.0 Format:** Standard Hugging Face sharded `safetensors` + `fitq_manifest.json` (container version `2`), unified **15-code** `fq0p5`–`fq6` ladder (`0.50–6.00 bpw` + `plain8` / `int8row` / `packedrow` / `exact` / `signs`), unconditional FP32 linear row scales, block-128 dynamic `A8` activations, `input_major` tile order, `256 B` tensor / `16 KiB` shard zero-copy alignment, anti-fragile equal-domain + 3-step neighbouring-width MoE allocation (`--max-expert-codes 3` default), zero-sensitivity structural allocation on pure dense models, fused `V16`/`V8`/`V4` CUDA/HIP/Metal encoders (`--starts 1` default; advanced `--starts 2|4`), opt-in `+0 B` `fitq heal`, and the unified 10-command `fitq` CLI + [`SKILL.md`](SKILL.md).
+> **FITQ 2.0 Format:** Standard Hugging Face sharded `safetensors` + `fitq_manifest.json` (container version `2`), unified **15-code** `fq0p5`–`fq6` ladder (`0.50–6.00 bpw` + `plain8` / `int8row` / `packedrow` / `exact` / `signs`), unconditional FP32 linear row scales, block-128 dynamic `A8` activations, `input_major` tile order, `256 B` tensor / `16 KiB` shard zero-copy alignment, anti-fragile equal-domain + 3-step neighbouring-width MoE allocation (`--max-expert-codes 3` default), zero-sensitivity structural allocation on pure dense models, fused `V16`/`V8`/`V4` CUDA/HIP/Metal encoders (`--starts 1` default; advanced `--starts 2|4`), opt-in `+0 B` `fitq heal`, and the unified 9-command `fitq` CLI + [`SKILL.md`](SKILL.md).
 
 > **Early-format note:** FITQ is brand new. First-generation inference kernels have been hardware-tested and tuned on **NVIDIA Ampere (`sm_80` / `sm_86`)** so far. Newer NVIDIA architectures (`sm_89`–`sm_120`) and **Apple Silicon (`Metal`)** inference backends are early/experimental, and **AMD, Intel, Vulkan, and fast CPU** inference backends do not exist yet. The **converter** runs on NVIDIA CUDA (`sm_80+`), AMD ROCm/HIP (`RDNA3`/`RDNA4` Wave32), and Apple Silicon (`MPS`). See [Current Implementation Status](#current-implementation-status) below.
 
@@ -95,7 +95,7 @@ Full benchmark receipts and model cards are published alongside releases — fol
 
 | Target / Component | Status | Notes |
 |---|---|---|
-| **FITQ 2.0 Converter (`fitq probe \| plan \| collect \| convert \| self-calib \| heal \| verify \| eval \| eval-compare \| drafter`)** | **Released (`v2.0.0`) & tested** | Open-source Apache-2.0 Python package with fused NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders; clean everyday `fitq convert` CLI (`--bpw`/`--size`, `--fast-conversion`, `--personalize`, `--calib`, `--heal`, `--eval`) + official [`SKILL.md`](SKILL.md); standard sharded `safetensors` + `fitq_manifest.json` (`--shard-gb auto`), FP32 linear scales, block-128 `A8`, equal-domain + 3-step neighbouring-width 1-Bwd Fisher sensitivity (MoE) / structural fast allocation (pure dense), opt-in `+0 B` `fitq heal`, multi-GPU sharding, auto CPU-BLAS FP64 Cholesky prefetch, and automatic generic Hugging Face dense & MoE support. |
+| **FITQ 2.0 Converter (`fitq probe \| plan \| collect \| convert \| heal \| verify \| eval \| eval-compare \| drafter`)** | **Released (`v2.0.0`) & tested** | Open-source Apache-2.0 Python package with fused NVIDIA CUDA (`sm_80+`: Ampere, Ada, Hopper, Blackwell), Apple Silicon Metal (`MPS`, `pip install -e ".[mps]"`), and AMD ROCm / HIP (`RDNA3` / `RDNA4` Wave32) trellis encoders; clean everyday `fitq convert` CLI (`--bpw`/`--size`, `--fast-conversion`, `--personalize`, `--calib`, `--heal`, `--eval`) + official [`SKILL.md`](SKILL.md); standard sharded `safetensors` + `fitq_manifest.json` (`--shard-gb auto`), FP32 linear scales, block-128 `A8`, equal-domain + 3-step neighbouring-width 1-Bwd Fisher sensitivity (MoE) / structural fast allocation (pure dense), opt-in `+0 B` `fitq heal`, multi-GPU sharding, auto CPU-BLAS FP64 Cholesky prefetch, and automatic generic Hugging Face dense & MoE support. |
 | **Normative C99 decoder (`check_spec_20.py`) & Python reader (`reader2/fitq_read.py`)** | **Tested** | `19 / 19` vectors (all 15 `fq0p5`–`fq6` codes + 4 short rings), signed-`i8` factored-`centre`, block-128 `A8` ties, and sharded container v2 pass (`check_spec_20.py --plant-fault` RED); independent Python + NumPy reader (`reader2/fitq_read.py`) verifies `FORMAT.md` vectors and `vectors_v2/EXPECTED.json`. |
 | **NVIDIA CUDA Serving — Ampere (`sm_80` / `sm_86`)** | **Hardware-tested** | First-generation FITQ decode kernels verified by contract tests, sanitizers, and live serving benchmarks on Ampere; engine-agnostic format ready for vLLM, SGLang, llama.cpp, MLX, and custom CUDA/Metal engines. |
 | **NVIDIA CUDA Serving — Ada / Hopper / Blackwell (`sm_89` / `sm_90` / `sm_120`)** | **Converter hardware-tested · Serving early** | FITQ 2.0 **converter** is hardware-tested and tuned on Blackwell (`sm_120`, RTX PRO 6000) and Ampere (`sm_80`/`sm_86`). Serving kernels are not yet tuned for Ada, Hopper, or Blackwell. |
@@ -123,7 +123,7 @@ Full benchmark receipts and model cards are published alongside releases — fol
 
 | Path | Description |
 |---|---|
-| [`fitq/`](fitq/) | Open-source FITQ 2.0 Python package (`fitq probe`, `fitq plan`, `fitq collect`, `fitq convert`, `fitq self-calib`, `fitq heal`, `fitq verify`, `fitq eval`, `fitq eval-compare`, `fitq drafter`), fused CUDA / ROCm HIP / Apple Metal trellis encoders, two-sided `H_in`/`H_out` LDLQ, Fisher sensitivity & Smart MoE allocation, and model plugins |
+| [`fitq/`](fitq/) | Open-source FITQ 2.0 Python package (`fitq probe`, `fitq plan`, `fitq collect`, `fitq convert`, `fitq heal`, `fitq verify`, `fitq eval`, `fitq eval-compare`, `fitq drafter`), fused CUDA / ROCm HIP / Apple Metal trellis encoders, two-sided `H_in`/`H_out` LDLQ, Fisher sensitivity & Smart MoE allocation, and model plugins |
 | [`SKILL.md`](SKILL.md) | Official AI coding-agent skill for planning, collecting personal sessions, converting, healing, monitoring, verifying, and evaluating FITQ 2.0 checkpoints across CUDA, ROCm, and Apple Silicon |
 | [`FORMAT.md`](FORMAT.md) | Normative **FITQ 2.0** specification (container v2, sharded `safetensors` + `fitq_manifest.json`, 15-code `fq0p5`–`fq6` ladder, FP32 linear scales, block-128 `A8`, drafter pairing) |
 | [`docs/CONVERTING.md`](docs/CONVERTING.md) | End-to-end converter guide: personalized quantization (`--personalize`), `--fast-conversion`, `--calib`, `--heal`, `--role-widths`, held-out `fitq eval`, hardware sizing, and adding new model architectures |
@@ -219,23 +219,7 @@ Everyday & key advanced options:
 - **Cryptographic crash-resume & memory bounds:** Every stage checkpoints atomically into `<out>.work` keyed by a SHA-256 plan signature; if interrupted (Ctrl-C, reboot, or stop), re-running the exact same command resumes cleanly from the last completed stage or layer and deletes `<out>.work` once `fitq verify` passes. `--offload-experts auto` streams `mmap` expert chunks for giant MoE layers automatically, and `--max-ram` bounds host RAM. With `--low-disk-noresume`, FITQ deletes layer checkpoints as it assembles the output to save space. An interruption during final assembly may require restarting conversion.
 - **Supported architectures:** Standard Hugging Face dense and MoE CausalLM models (`llama`, `qwen2`, `qwen3`, `qwen3_moe`, `qwen3_5`, `qwen4_moe`, `mistral`, `mixtral`, `gemma`, `gemma2`, `gemma3`, `phi3`, `olmoe`, `deepseek_v3`, `inkling2_loop`, `glm5_next`, `glm_loop`, etc.) work out of the box, alongside dedicated plugins for **`Tencent Hy4-Flash`** (`hy_v4_flash`), **`Amazon-FMR/Ergo`** (`ergo`: BF16 / MXFP8 / MXFP4), and **`DeepSeek-V4.1-Flash`** (`deepseek_v41`: FP8 `[32,32]` + FP4 experts, shared KV/indexer, Engram host-RAM n-gram tables, 4-stream hyper-connections). Pass `--trust-remote-code` for checkpoints with custom Hub modeling code, or see [`CONTRIBUTING.md`](CONTRIBUTING.md) to add a 2-file plugin.
 
-### 3. Optional: generate on-policy self-calibration data (`fitq self-calib`)
-
-> **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its **model-card sampling settings** — **never** a quantized checkpoint.
-
-```bash
-fitq self-calib \
-  --base-url http://127.0.0.1:8000/v1 \
-  --model Qwen/Qwen3-8B \
-  --temperature 0.7 --top-p 0.8 --top-k 20 \
-  --out ./my_self_calib.jsonl.gz
-
-fitq convert Qwen/Qwen3-8B ./Qwen3-8B-FITQ-3.5bpw --calib ./my_self_calib.jsonl.gz --bpw 3.5 --eval
-```
-
-Key flags: `--count N` (default `600` prompts from the bundled leak-disjoint `2,091`-prompt 7-domain seed bank), `--external-anchor 0.35`, `--thinking-mix`, `--max-think-chars 4800`, `--turns 1|2`, `--resume`, and `--prompts`.
-
-### 4. Verify integrity, heal, measure held-out quality & convert a drafter
+### 3. Verify integrity, heal, measure held-out quality & convert a drafter
 
 ```bash
 # Verify manifest signature, per-tensor SHA-256 digests, finite FP32/FP16 scales, shard layout & native TP safety
@@ -295,7 +279,7 @@ FITQ is completely engine-agnostic — nothing in the container format, manifest
 
 - **Specification (`FORMAT.md`) and test vectors (`vectors_v2/`):** Creative Commons Attribution 4.0 International ([`LICENSE-CC-BY-4.0`](LICENSE-CC-BY-4.0)), `Copyright 2026 Morrowmake`.
 - **Converter package (`fitq/` code and CUDA/HIP/Metal encoders), reference C99 decoder (`check_spec_20.py`), `SKILL.md`, and `reader2/`:** Apache License 2.0 ([`LICENSE`](LICENSE)), `Copyright 2026 Morrowmake`.
-- **Bundled default corpora & prompt seed bank (`fitq/text/*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
+- **Bundled default corpora (`fitq/text/*.jsonl.gz`):** Third-party open datasets under their respective upstream permissive licenses (`Apache-2.0`, `CC-BY-4.0`, `ODC-BY-1.0`, and `MIT`/`BSD`/`ISC`). See [`fitq/text/NOTICE.md`](fitq/text/NOTICE.md) for full provenance, attribution notices, and license terms.
 
 ### Attribution & Citing
 

@@ -25,7 +25,6 @@ from fitq import quantize as fq_quantize
 from fitq.budget import automap
 from fitq.convert import drafter as fq_drafter
 from fitq.eval_text import compute_ext11_diagnostics, format_eval_report
-from fitq.text import self_calib as fq_self_calib
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -129,8 +128,9 @@ def _make_prebuilt_calib(cdir: Path) -> Path:
 def test_top_level_cli_commands_and_aliases(tmp_path: Path):
     r = subprocess.run([sys.executable, "-m", "fitq", "--help"], capture_output=True, text=True)
     assert r.returncode == 0
-    for cmd in ("fitq convert", "fitq plan", "fitq probe", "fitq self-calib", "fitq verify", "fitq eval", "fitq eval-compare", "fitq drafter"):
+    for cmd in ("fitq convert", "fitq plan", "fitq probe", "fitq verify", "fitq eval", "fitq eval-compare", "fitq drafter"):
         assert cmd in r.stdout, f"missing {cmd} in fitq --help"
+    assert "fitq self-calib" not in r.stdout
 
     mdir = _make_stub_dense(tmp_path / "m")
     cdir = _make_prebuilt_calib(tmp_path / "c")
@@ -380,8 +380,8 @@ def test_fitq_plan_positional_fitq2_bitrate_menu_and_preflight_card(tmp_path: Pa
     assert cli_ux.confirm_long_run(7200.0, yes=False, stdin=_FakeTTY("y\n"), stderr=io.StringIO()) is True
 
 
-def test_eval_eval_compare_self_calib_and_drafter_polish(tmp_path: Path):
-    # Positional + backward-compat flag aliases on eval, eval-compare, self-calib, drafter
+def test_eval_eval_compare_and_drafter_polish(tmp_path: Path):
+    # Positional + backward-compat flag aliases on eval, eval-compare, drafter
     ep = fq_eval.build_parser()
     a_pos = ep.parse_args(["orig_dir", "quant_dir", "--out", "r.json"])
     assert (a_pos.orig, a_pos.quant, a_pos.out) == ("orig_dir", "quant_dir", "r.json")
@@ -391,10 +391,6 @@ def test_eval_eval_compare_self_calib_and_drafter_polish(tmp_path: Path):
     ecp = fq_eval_compare.build_parser()
     assert ecp.parse_args(["a.json", "b.json", "--out", "cmp.json"]).json_out == "cmp.json"
     assert ecp.parse_args(["a.json", "b.json", "--json-out", "cmp.json"]).json_out == "cmp.json"
-
-    scp = fq_self_calib._build_parser()
-    assert scp.parse_args(["--base-url", "http://127.0.0.1:8000/v1", "--model", "m", "--out", "c.jsonl", "--report", "r.json"]).report_json == "r.json"
-    assert scp.parse_args(["--base-url", "http://127.0.0.1:8000/v1", "--model", "m", "--out", "c.jsonl", "--report-json", "r.json"]).report_json == "r.json"
 
     dp = fq_drafter.parser()
     da_pos = dp.parse_args(["src_d", "tgt_d", "out_d"])

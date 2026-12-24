@@ -36,7 +36,7 @@ Instead of rounding each weight independently on a coarse grid, the converter co
 ### Why you don't need huge VRAM to convert a huge model
 The converter streams **one decoder layer on GPU at a time**. Calibration activations are saved on host disk between layers, so a `70B` dense model or a `200B+` MoE model can be quantized on a single `24–48 GB` GPU (or faster across multiple GPUs with `--gpus auto`, the default). On `1/64`-FP64 consumer and workstation GPUs (e.g., RTX 3090 / 4090 / 5090 / RTX PRO 6000), large dense FP64 Cholesky factorizations automatically prefetch on pinned CPU-BLAS overlapped behind GPU LDLQ.
 
-### All 10 CLI Commands at a Glance
+### All 9 CLI Commands at a Glance
 
 | Command | GPU needed? | Purpose |
 |---|---:|---|
@@ -45,7 +45,6 @@ The converter streams **one decoder layer on GPU at a time**. Calibration activa
 | `fitq collect` | No | Collect, redact, deduplicate, and project-balance local coding-agent sessions (Claude, Codex, Antigravity, Pi, OhMyPi, OpenCode, or files/dirs) for `--personalize`. |
 | `fitq convert` | Yes (CUDA / ROCm Wave32 / Apple MPS) | Primary end-to-end pipeline (`fitq quantize` alias): ingest text → plan / sensitivity / MoE routing → `H_out` → LDLQ convert → shard & verify (+ optional `--heal` and `--eval`). |
 | `fitq heal` | Yes | Optional `+0 B` post-quantization FP32 `s_row` KL healing (standalone or via `fitq convert --heal`; supports `--personalize` with general guard and reversible `--revert`). |
-| `fitq self-calib` | Optional (API) | Generate on-policy 7-domain calibration corpora from an OpenAI-compatible server running the unquantized original model. |
 | `fitq verify` | No | Independently verify `fitq_manifest.json` signature, `meta.source_files`, shard alignment, every tensor SHA-256, finite FP32/FP16 scales, and native tensor-parallel compatibility. |
 | `fitq eval` | Recommended | Compare your quantized FITQ 2.0 checkpoint against the original BF16 model on held-out text (forward/reverse KL, equal-domain macro KL, doc median KL, top-1/top-5, HC flips, perplexity). |
 | `fitq eval-compare` | No | Run paired statistical comparisons (paired bootstrap CIs + exact Wilcoxon signed-rank test) between two `fitq eval` JSON reports. |
@@ -315,7 +314,7 @@ python -m fitq.budget.fisher_sens --merge s0 s1 --out WORK/sensitivity
 ### Built-in Offline Defaults (Zero Flags Needed)
 If you omit `--calib`:
 - **`fitq convert`** uses the **bundled offline v5 7-domain calibration corpus** (`fitq/text/default_calib.jsonl.gz`, `3,211` permissive-license records across `7` equal-weight domains: `agentic`, `chat`, `code`, `multilingual`, `raw_anchor`, `stem`, and `structured`, with `sub_lang`-stratified unpacked single-document rows and automatic MoE coverage sizing).
-- **`fitq eval`** uses the **bundled strictly disjoint v5 7-domain held-out eval set** (`fitq/text/default_eval.jsonl.gz`, `288` records across `7` domains: `266` @ `4K` + `22` @ `16K` long-context, audited for zero overlap with `default_calib.jsonl.gz`, `self_calib_seeds.jsonl.gz`, and 7 public benchmarks: HumanEval, MBPP, LiveCodeBench, SWE-bench Verified, Multi-SWE-bench, BFCL, and GSM8K-test).
+- **`fitq eval`** uses the **bundled strictly disjoint v5 7-domain held-out eval set** (`fitq/text/default_eval.jsonl.gz`, `288` records across `7` domains: `266` @ `4K` + `22` @ `16K` long-context, audited for zero overlap with `default_calib.jsonl.gz` and 7 public benchmarks: HumanEval, MBPP, LiveCodeBench, SWE-bench Verified, Multi-SWE-bench, BFCL, and GSM8K-test).
 
 ### Accepted `--calib` Inputs (Repeatable)
 
@@ -330,7 +329,7 @@ If you omit `--calib`:
 | **Pre-packed directory** | `--calib ./packed_calib/` | Reuses an existing `tokens.pt` + `manifest.json` directly without re-tokenizing. |
 
 ### Single-Document Calibration Packing
-FITQ always places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially important for recurrent/DeltaNet/SSM layers and own-model `self-calib` corpora).
+FITQ always places **one document per calibration row** (right-padded and masked via `valid_mask.pt` across sensitivity, `H_out`, and Hessian capture, with `0` cross-document seam contamination — especially important for recurrent/DeltaNet/SSM layers and multi-turn chat corpora).
 
 ### Public Multi-Domain Example (Custom Hugging Face Datasets)
 If you want to customize beyond the bundled offline defaults, you can also stream standard public Hugging Face datasets directly — using `train` splits for calibration and separate `test` splits for held-out evaluation:
@@ -357,8 +356,6 @@ fitq eval Qwen/Qwen3-30B-A3B ./Qwen3-30B-A3B-FITQ-14G \
 ### How Much Calibration Text Do You Need?
 - **Auto sizing (omit `--calib-rows`, default):** `512` rows × `2,048` tokens on MoE models (kept under `--fast-conversion` to preserve expert coverage) and `256` rows × `2,048` tokens on Dense models (`128` rows on Dense under `--fast-conversion`; pass `--calib-rows N` to override).
 - **Automatic MoE coverage pool:** On MoE models, `fitq convert` automatically calculates extra coverage rows from the model's `(num_experts, top_k, hidden_size)` (override with `--coverage-rows N`) so even rarely-routed experts in `128–512`-expert models see enough tokens for clean Hessian statistics. If you pass a custom `--calib` file that supplies your base rows but runs short on extra MoE coverage rows, FITQ keeps **100% of base rows** (`H_out`, sensitivity, dense `H_in`) from your `--calib`, consumes all remaining `--calib` rows first, and automatically tops up only the missing extra coverage rows from bundled `default_calib.jsonl.gz` (deduplicated against `--calib`, with a loud notice and `coverage_padded_rows` recorded in `manifest.json`).
-- **On-policy self-calibration (`fitq self-calib`):** The bundled v5 7-domain default already matches strong multi-domain baselines out of the box. For specialized production workloads, aggressive low bitrates (`< 3.5 bpw`), or heavy reasoning (`<think>`) models, generate on-policy calibration replies with `fitq self-calib` using the bundled leak-disjoint **`2,091`-prompt seed bank** (`7` domains, `10` multilingual languages, native OpenAI `tools` schemas), `--count N` (`600` default; e.g. `300` for quick dense runs or `1200` for sparse 512+-expert MoEs), default **`--external-anchor 0.35`**, default **`--thinking-mix 0,0,50,50`** (`low:50,off:50`, forcing thinking OFF on multilingual prompts and capping general-chat thinking `<= 15%`), **`--turns 1|2`** (`1` default), and **`--max-think-chars 4800`** with automatic same-domain spare-seed backfill.
-  > **Important — UNQUANTIZED original model only:** Always point `fitq self-calib` at the **UNQUANTIZED original model (`BF16` / `FP16`)** served with its model-card sampling settings — **never** a quantized checkpoint.
 - **Golden rule:** Never evaluate a model on the same text you calibrated it on. Keep a separate held-out file (or use the bundled disjoint default) for `fitq eval`.
 
 ---

@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Unit tests for v1.0.4 sensitivity guardrails and own-model calibration upgrades."""
+"""Unit tests for v1.0.4 sensitivity guardrails."""
 from __future__ import annotations
 
-from collections import Counter
 import json
 from pathlib import Path
 
@@ -14,7 +13,6 @@ import torch
 from fitq.budget import automap, sens_clean
 from fitq.budget.rules import WIDTH_BITS
 from fitq.convert.sources import _mask_sha256
-from fitq.text import self_calib as sc
 
 
 # ---------------------------------------------------------------------------------------------------- Part A.2
@@ -153,70 +151,3 @@ def test_routed_energy_32813x_outlier_winsorized():
     eh_z = automap._compute_per_expert_joint_usage_energy(0, "down", 16, re_zero["counts"], re_zero, beta=1.0)
     assert eh_z is not None and all(np.isfinite(eh_z))
     assert eh_z[15] / max(eh_z[12], 1e-12) <= 21.0
-
-
-# ---------------------------------------------------------------------------------------------------- Part B
-def test_self_calib_v104_anchor_gap_filling_and_thinking_policy():
-    """v1.0.4 self-calib: 35% external anchor backfills missing sub-domains; thinking disabled on multilingual & trimmed on chat_general."""
-    assert sc.DEFAULT_EXTERNAL_ANCHOR == pytest.approx(0.35)
-    assert sc.DEFAULT_TURNS == 1
-
-    seeds = sc.load_prompt_seeds()
-    selected = sc.select_balanced_prompts(seeds, 600, seed=0)
-    assert len(selected) == 600
-
-    # 1. Thinking mode policy: 0% thinking on multilingual, <=15% on chat_general, ~50/50 on stem/code/agentic/structured
-    mix = sc.parse_thinking_mix(sc.DEFAULT_THINKING_MIX)
-    scheduled = sc.assign_thinking_modes(selected, mix, use_toggle=True, seed=0)
-    ml_modes = [m for p, m in scheduled if p["category"] == "multilingual"]
-    assert len(ml_modes) > 0
-    assert all(m == "off" for m in ml_modes), f"multilingual must be 100% off, got {Counter(ml_modes)}"
-
-    cg_modes = [m for p, m in scheduled if p.get("sub_domain") == "chat_general"]
-    assert len(cg_modes) > 0
-    cg_think_frac = sum(1 for m in cg_modes if m != "off") / float(len(cg_modes))
-    assert cg_think_frac <= 0.15 + 1e-9, f"chat_general thinking share {cg_think_frac:.3f} > 0.15"
-
-    for dom in ("stem", "code", "agentic", "structured"):
-        d_modes = Counter(m for p, m in scheduled if p["category"] == dom)
-        assert abs(d_modes["low"] - d_modes["off"]) <= 1, f"{dom} lost 50/50 thinking balance: {d_modes}"
-
-    # 2. Sub-domain gap-filling in sample_external_anchor(600, 0.35, onpolicy_records=...)
-    anchors = sc.sample_external_anchor(
-        len(selected), sc.DEFAULT_EXTERNAL_ANCHOR, seed=0, onpolicy_records=selected,
-    )
-    assert len(anchors) == int(round(600 * 0.35 / 0.65))  # 323
-    assert all(r.get("source") == "external_anchor" for r in anchors)
-    # Zero foreign <think> traces injected
-    assert not any(sc._has_reasoning_trace(r["messages"]) for r in anchors if isinstance(r.get("messages"), list))
-
-    anc_cat = Counter(r.get("category") for r in anchors)
-    anc_sd = Counter((r.get("category"), r.get("sub_domain")) for r in anchors)
-    # v5 7-domain external anchor water-fills missing long_*, raw_anchor, and multilingual sub-domains
-    for dom in ("agentic", "chat", "code", "multilingual", "raw_anchor", "stem", "structured"):
-        assert anc_cat[dom] >= 40, f"v5 anchor domain {dom} underfilled: {anc_cat}"
-    assert anc_sd[("agentic", "long_agentic_swe")] >= 15, f"long_agentic_swe underfilled: {anc_sd}"
-    assert anc_sd[("chat", "long_qa_synthesis")] >= 6, f"long_qa_synthesis underfilled: {anc_sd}"
-    assert anc_sd[("stem", "long_papers_qa")] >= 14, f"long_papers_qa underfilled: {anc_sd}"
-    assert anc_sd[("code", "long_code_trees")] >= 10, f"long_code_trees underfilled: {anc_sd}"
-    for raw_sd in ("raw_arxiv", "raw_legal", "raw_prose_books", "raw_pubmed", "raw_specs", "raw_textbook"):
-        assert anc_sd[("raw_anchor", raw_sd)] >= 5, f"raw_anchor/{raw_sd} underfilled: {anc_sd}"
-
-    # Combined multilingual corpus receives diverse crossed-task & non-English anchor coverage
-    combined = selected + anchors
-    ml_all = [r for r in combined if r.get("category") == "multilingual"]
-    ml_anc = [r for r in anchors if r.get("category") == "multilingual"]
-    assert len(ml_anc) / float(len(ml_all)) >= 0.30
-    assert len({r.get("sub_domain") for r in ml_anc}) >= 8
-
-    # Without onpolicy_records (standalone call), all key v5 sub-domains still get > 0 anchor records!
-    standalone = sc.sample_external_anchor(600, sc.DEFAULT_EXTERNAL_ANCHOR, seed=0)
-    st_sd = Counter((r.get("category"), r.get("sub_domain")) for r in standalone)
-    for pair in (
-        ("multilingual", "multilingual_zh_hans"),
-        ("agentic", "long_agentic_swe"),
-        ("chat", "chat_general"),
-        ("chat", "constraints"),
-        ("raw_anchor", "raw_prose_books"),
-    ):
-        assert st_sd[pair] > 0, f"standalone anchor missed {pair}: {st_sd}"

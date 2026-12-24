@@ -1,10 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
-"""Phase 0 calibration integrity regression tests (seed purge, empty-row masking, first-decision edge, raw burn-in)."""
+"""Phase 0 calibration integrity regression tests (unscored prefix turns, empty-row masking, first-decision edge, raw burn-in)."""
 from __future__ import annotations
 
-import gzip
-import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -14,7 +12,7 @@ import torch
 
 from fitq.budget import probe_math
 from fitq.eval_text import _load_eval_tokens
-from fitq.text import ingest, self_calib as sc
+from fitq.text import ingest
 from fitq.text.kl_mask import (
     DEFAULT_RAW_BURN_IN,
     build_raw_token_kl_mask,
@@ -80,65 +78,16 @@ class _ChatMLTok:
         return {"input_ids": [self.encode(t) for t in texts]}
 
 
-def test_bundled_self_calib_seeds_zero_assistant_turns_and_valid_user_prompts(tmp_path: Path):
-    """Bundled self_calib_seeds.jsonl.gz contains 0 off-policy assistant turns, every seed has a non-empty
-    user prompt and only system/user roles, manifest SHA-256 matches, and load_prompt_seeds refuses assistant turns."""
-    seeds_path = sc.DEFAULT_SEEDS_PATH
-    assert seeds_path.is_file()
-    man = json.loads((seeds_path.parent / "default_corpora_manifest.json").read_text(encoding="utf-8"))
-    raw = seeds_path.read_bytes()
-    assert hashlib.sha256(raw).hexdigest() == man["self_calib_seeds"]["sha256"]
-    assert len(raw) == man["self_calib_seeds"]["bytes"]
-
-    n_records = 0
-    with gzip.open(seeds_path, "rt", encoding="utf-8") as f:
-        for lineno, line in enumerate(f, 1):
-            line = line.strip()
-            if not line:
-                continue
-            obj = json.loads(line)
-            n_records += 1
-            msgs = obj.get("messages")
-            assert isinstance(msgs, list) and len(msgs) >= 1, f"line {lineno}: missing messages"
-            roles = [str(m.get("role", "")).strip().lower() for m in msgs]
-            assert "assistant" not in roles, f"line {lineno} ({obj.get('id')}): off-policy assistant turn found"
-            assert all(r in ("system", "user") for r in roles), f"line {lineno}: unexpected roles {roles}"
-            user_texts = [str(m.get("content", "")).strip() for m in msgs if str(m.get("role", "")).strip().lower() == "user"]
-            assert user_texts and any(user_texts), f"line {lineno} ({obj.get('id')}): empty user prompt"
-
-    assert n_records == man["self_calib_seeds"]["records"] == 2340
-    loaded_calib = sc.load_prompt_seeds(split="calib")
-    loaded_eval = sc.load_prompt_seeds(split="eval")
-    loaded_all = sc.load_prompt_seeds(split="all")
-    assert len(loaded_calib) == 2100
-    assert len(loaded_eval) == 240
-    assert len(loaded_all) == 2340
-    assert {r["id"] for r in loaded_calib}.isdisjoint({r["id"] for r in loaded_eval})
-
-    # Planted-fault control: seed file with an assistant turn MUST refuse by default
-    bad_seed_p = tmp_path / "contaminated_seed.jsonl"
-    bad_rec = {
-        "id": "bad_001",
+def test_unscored_prefix_turns_excludes_imported_assistant_from_kl_mask(tmp_path: Path):
+    """Records with unscored_prefix_turns exclude imported off-policy assistant turns from kl_mask while scoring new turns."""
+    gen_rec = {
+        "id": "prefix_001",
         "category": "chat",
+        "unscored_prefix_turns": 3,
         "messages": [
             {"role": "user", "content": "Explain binary search."},
             {"role": "assistant", "content": "Off-policy reply from another model."},
             {"role": "user", "content": "Give an example."},
-        ],
-    }
-    bad_seed_p.write_text(json.dumps(bad_rec) + "\n", encoding="utf-8")
-    with pytest.raises(sc.SelfCalibError, match="off-policy 'assistant' turn"):
-        sc.load_prompt_seeds(bad_seed_p)
-
-    # Explicit opt-in warns, tags unscored_prefix_turns, and ingest excludes imported assistant turn from kl_mask
-    with pytest.warns(UserWarning, match="imported assistant turns"):
-        opt_seeds = sc.load_prompt_seeds(bad_seed_p, allow_assistant_turns=True)
-    assert opt_seeds[0]["unscored_prefix_turns"] == 3
-
-    gen_rec = {
-        **opt_seeds[0],
-        "messages": [
-            *opt_seeds[0]["messages"],
             {"role": "assistant", "content": "ON_POLICY_REPLY_XYZ"},
         ],
     }

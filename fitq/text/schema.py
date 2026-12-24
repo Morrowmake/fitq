@@ -131,61 +131,6 @@ CANONICAL_V5_DOMAINS: tuple[str, ...] = (
     "multilingual",
 )
 
-CANONICAL_V5_SEED_SUB_DOMAINS: dict[str, tuple[str, ...]] = {
-    "agentic": (
-        "agentic_swe",
-        "long_agentic_swe",
-        "tools_multistep",
-        "tools_nocall",
-        "tools_parallel",
-        "tools_single",
-    ),
-    "code": (
-        "code_debug_recovery",
-        "code_edit",
-        "code_gen",
-        "code_patch",
-        "long_code_trees",
-    ),
-    "chat": (
-        "chat_general",
-        "constraints",
-        "creative_prose",
-        "ethical_reasoning",
-        "factual_knowledge",
-        "factual_qa",
-        "grounded_qa",
-        "long_qa_synthesis",
-        "technical_discussion",
-    ),
-    "multilingual": (
-        "multilingual_ar",
-        "multilingual_chat",
-        "multilingual_hi",
-        "multilingual_ko",
-        "multilingual_ru",
-        "multilingual_table_analysis",
-        "multilingual_vi",
-        "multilingual_zh_hans",
-        "multilingual_zh_hant",
-    ),
-    "stem": (
-        "long_papers_qa",
-        "stem_formal",
-        "stem_science",
-        "stem_worked_solution",
-    ),
-    "structured": (
-        "extraction_conversion",
-        "extraction_logs",
-        "html_tables",
-        "json_schema",
-        "sql_debug_recovery",
-        "sql_tables",
-        "yaml_config",
-    ),
-}
-
 DEFAULT_V5_CORE_CALIB_DOMAIN_WEIGHTS: dict[str, float] = {
     d: 1.0 / float(len(CANONICAL_V5_CORE_DOMAINS)) for d in CANONICAL_V5_CORE_DOMAINS
 }
@@ -204,7 +149,6 @@ DEFAULT_V5_EVAL_DOMAIN_WEIGHTS: dict[str, float] = {
 
 CALIB_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_CALIB_DOMAIN_WEIGHTS
 EVAL_DOMAIN_WEIGHTS_V4: dict[str, float] = DEFAULT_V4_EVAL_DOMAIN_WEIGHTS
-NON_THINK_FLOOR_DOMAINS: tuple[str, ...] = ("agentic", "code", "tools", "multilingual", "structured")
 
 DEFAULT_HC_THRESHOLD: float = 0.90
 CODE_SUB_DOMAIN_HC_THRESHOLD: float = 0.70

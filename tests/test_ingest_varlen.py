@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Morrowmake
 """Unit tests & planted-fault controls for single-doc varlen ingest, <think> boundary guards,
-sources.load_text/load_valid_mask, and fitq self-calib stub filtering + multi-turn generation."""
+and sources.load_text/load_valid_mask."""
 from __future__ import annotations
 
-import gzip
 import json
 from pathlib import Path
 from typing import Any
@@ -12,12 +11,9 @@ from typing import Any
 import pytest
 import torch
 
-from fitq import cli
 from fitq.convert import sources
 from fitq.text import ingest
 from fitq.text import kl_mask as km
-from fitq.text import self_calib as sc
-from tests.test_self_calib import _MockOpenAIServer
 
 
 class _ThinkChatMLTok:
@@ -108,11 +104,6 @@ class _ThinkChatMLTok:
             elif tid >= 10:
                 chars.append(chr(tid - 10))
         return "".join(chars)
-
-
-def _read_jsonl_gz(path: Path) -> list[dict[str, Any]]:
-    with gzip.open(path, "rt", encoding="utf-8") as f:
-        return [json.loads(line) for line in f if line.strip()]
 
 
 # -------------------------------------------------------------------------------------- 1. single-doc + sources
@@ -382,269 +373,3 @@ def test_kl_mask_empty_think_natural_eos_and_window_shift_past_think():
     forced = km.select_chat_window_start(giant_mask, seq_len, doc_ids=giant_ids, tok=tok, allow_drop_prompt=True)
     assert forced > 60
     assert giant_ids[forced : forced + seq_len].count(40) >= 100
-
-
-# -------------------------------------------------------------------------------------- 5. self_calib stub filter
-def test_self_calib_min_answer_tokens_stub_rejection_and_backfill(tmp_path: Path):
-    """--min-answer-tokens 32 rejects degenerate <32-token stubs (plain or behind <think>), exempts valid
-    tool_calls, and backfills cleanly from domain spares."""
-    # Unit checks on validate_completion
-    resp_ok_stub = {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": " ОК"}}]}
-    assert sc.validate_completion(resp_ok_stub)[1] == "answer_too_short"
-
-    resp_json_stub = {
-        "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": ' {"output_value": "1-2"}'}}]
-    }
-    assert sc.validate_completion(resp_json_stub)[1] == "answer_too_short"
-
-    # Long <think> + 1-token final answer + large usage.completion_tokens MUST still be rejected as stub!
-    resp_think_stub = {
-        "usage": {"prompt_tokens": 50, "completion_tokens": 400, "total_tokens": 450},
-        "choices": [{
-            "finish_reason": "stop",
-            "message": {"role": "assistant", "reasoning_content": "Detailed reasoning step " * 25, "content": "OK"},
-        }],
-    }
-    assert sc.validate_completion(resp_think_stub)[1] == "answer_too_short"
-
-    # Valid tool_calls reply is exempt from text stub filter!
-    resp_tc = {
-        "choices": [{
-            "finish_reason": "tool_calls",
-            "message": {
-                "role": "assistant",
-                "content": "",
-                "tool_calls": [{
-                    "id": "call_1",
-                    "type": "function",
-                    "function": {"name": "lookup", "arguments": '{"id":"42"}'},
-                }],
-            },
-        }]
-    }
-    tc_msg, tc_rej, tc_fr = sc.validate_completion(resp_tc)
-    assert tc_msg is not None and tc_rej is None and tc_fr == "tool_calls"
-
-    # min_answer_tokens=0 disables the stub filter
-    assert sc.validate_completion(resp_ok_stub, min_answer_tokens=0)[1] is None
-
-    # End-to-end backfill test with mock OpenAI server
-    prompts_p = tmp_path / "stub_pool.jsonl"
-    pool = [
-        {"id": f"st_{i:02d}", "category": "structured", "messages": [{"role": "user", "content": f"Extract item {i:02d}"}]}
-        for i in range(10)
-    ]
-    prompts_p.write_text("\n".join(json.dumps(r) for r in pool) + "\n", encoding="utf-8")
-
-    init_sel, _ = sc.select_balanced_prompts_with_spares(sc.load_prompt_seeds(prompts_p), 4, seed=0)
-    stub_ids = {init_sel[0]["id"], init_sel[1]["id"]}
-
-    def _handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        num = payload["messages"][-1]["content"].split()[-1]
-        pid = f"st_{num}"
-        if pid in stub_ids:
-            return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": '{"v":"1"}'}}]}
-        good_body = (
-            f'{{"item_id": "{pid}", "status": "verified", "summary": "Complete structured extraction with '
-            'explicit schema fields, validation rules, provenance notes, and deterministic unit values."}}'
-        )
-        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": good_body}}]}
-
-    out_gz = tmp_path / "stub_filtered.jsonl.gz"
-    with _MockOpenAIServer(_handler) as srv:
-        summ = sc.run_self_calib(
-            base_url=srv.base_url,
-            model="demo-bf16",
-            out_path=out_gz,
-            prompts_path=prompts_p,
-            count=4,
-            concurrency=2,
-            min_answer_tokens=32,
-            external_anchor=0.0,
-            seed=0,
-        )
-    assert summ["wrote_output"] is True
-    assert summ["accepted"] == 4
-    assert summ["rejections"] == {"answer_too_short": 2}
-    assert summ["backfills_attempted"] == 2
-    assert summ["backfills_accepted"] == 2
-    written = _read_jsonl_gz(out_gz)
-    assert len(written) == 4
-    assert all(r["id"] not in stub_ids for r in written)
-
-
-# -------------------------------------------------------------------------------------- 6. self_calib --turns 2
-def test_self_calib_multiturn_turns2_followup_and_tool_observation_to_single_doc_ingest(tmp_path: Path):
-    """--turns 2 appends simulated role:tool observations for agentic tool calls and domain follow-ups
-    for short chat/code/structured docs (< min_doc_tokens), skips already-long or ineligible domains,
-    falls back cleanly if Turn 2 fails validation, and ingests cleanly in single-doc mode."""
-    prompts_p = tmp_path / "mt2_prompts.jsonl"
-    prompts = [
-        {
-            "id": "ag_tool",
-            "category": "agentic",
-            "sub_domain": "tools_single",
-            "tools": [{
-                "type": "function",
-                "function": {
-                    "name": "query_metrics",
-                    "description": "Query live cluster metrics",
-                    "parameters": {"type": "object", "properties": {"cluster": {"type": "string"}}},
-                },
-            }],
-            "messages": [{"role": "user", "content": "Check latency for cluster prod-east."}],
-        },
-        {
-            "id": "code_short",
-            "category": "code",
-            "sub_domain": "code_gen",
-            "messages": [{"role": "user", "content": "Write a bounded ring buffer in Python."}],
-        },
-        {
-            "id": "chat_fail_t2",
-            "category": "chat",
-            "sub_domain": "chat_general",
-            "messages": [{"role": "user", "content": "Explain backpressure in streaming queues."}],
-        },
-        {
-            "id": "long_inelig",
-            "category": "long_context",
-            "sub_domain": "long_papers",
-            "messages": [{"role": "user", "content": "Summarize the methodology section."}],
-        },
-        {
-            "id": "code_already_long",
-            "category": "code",
-            "sub_domain": "code_edit",
-            "messages": [{"role": "user", "content": "Refactor this module: " + ("context " * 260)}],
-        },
-    ]
-    prompts_p.write_text("\n".join(json.dumps(r) for r in prompts) + "\n", encoding="utf-8")
-
-    long_t1 = (
-        "Here is a complete, well-structured explanation covering core invariants, edge-case handling, "
-        "bounded resource complexity, error recovery paths, and deterministic verification examples."
-    )
-    long_t2 = (
-        "Following up with deep verification: all boundary conditions, malformed inputs, timeout recovery, "
-        "unit test assertions, and operational rollback steps are verified against the observed state."
-    )
-
-    def _mt2_handler(payload: dict[str, Any], _hdrs: dict[str, str]) -> tuple[int, dict[str, Any]]:
-        msgs = payload["messages"]
-        first_u = msgs[0]["content"]
-        # Turn 2 requests have len(msgs) >= 3
-        if len(msgs) >= 3:
-            if "prod-east" in first_u:
-                assert msgs[-1]["role"] == "tool"
-                assert msgs[-1]["name"] == "query_metrics"
-                assert msgs[-1]["tool_call_id"] == "call_prod_1"
-                return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": long_t2}}]}
-            if "backpressure" in first_u:
-                # Simulate Turn-2 length truncation -> must cleanly keep valid Turn 1!
-                return 200, {"choices": [{"finish_reason": "length", "message": {"role": "assistant", "content": "cut..."}}]}
-            assert msgs[-1]["role"] == "user"
-            return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": long_t2}}]}
-
-        # Turn 1 requests
-        if "prod-east" in first_u:
-            return 200, {
-                "choices": [{
-                    "finish_reason": "tool_calls",
-                    "message": {
-                        "role": "assistant",
-                        "content": "",
-                        "tool_calls": [{
-                            "id": "call_prod_1",
-                            "type": "function",
-                            "function": {"name": "query_metrics", "arguments": '{"cluster":"prod-east"}'},
-                        }],
-                    },
-                }]
-            }
-        return 200, {"choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": long_t1}}]}
-
-    out_gz = tmp_path / "mt2_out.jsonl.gz"
-    rep_p = tmp_path / "mt2_rep.json"
-    with _MockOpenAIServer(_mt2_handler) as srv:
-        rc = cli.main([
-            "self-calib",
-            "--base-url", srv.base_url,
-            "--model", "demo-bf16",
-            "--prompts", str(prompts_p),
-            "--out", str(out_gz),
-            "--count", "5",
-            "--concurrency", "2",
-            "--turns", "2",
-            "--min-doc-tokens", "400",
-            "--min-answer-tokens", "32",
-            "--external-anchor", "0.0",
-            "--no-thinking-toggle",
-            "--report-json", str(rep_p),
-        ])
-        assert rc == 0
-        # Turn 1 = 5 calls; Turn 2 = 3 calls (ag_tool, code_short, chat_fail_t2); skipped stem_inelig + code_already_long!
-        assert len(srv.requests) == 8
-
-    rep = json.loads(rep_p.read_text(encoding="utf-8"))
-    assert rep["turns"] == 2
-    assert rep["min_doc_tokens"] == 400
-    assert rep["accepted"] == 5
-    assert rep["turn2_attempted"] == 3
-    assert rep["turn2_accepted"] == 2
-    assert rep["turn2_rejections"] == {"length": 1}
-
-    by_id = {r["id"]: r for r in _read_jsonl_gz(out_gz)}
-    # ag_tool: [user, assistant(tool_calls), tool(simulated obs), assistant(final)]
-    ag_msgs = by_id["ag_tool"]["messages"]
-    assert [m["role"] for m in ag_msgs] == ["user", "assistant", "tool", "assistant"]
-    assert by_id["ag_tool"]["turns_generated"] == 2
-    assert ag_msgs[2]["tool_call_id"] == "call_prod_1" and ag_msgs[2]["name"] == "query_metrics"
-
-    # code_short: [user, assistant, user(followup), assistant]
-    assert [m["role"] for m in by_id["code_short"]["messages"]] == ["user", "assistant", "user", "assistant"]
-    assert by_id["code_short"]["turns_generated"] == 2
-
-    # chat_fail_t2 fell back cleanly to validated Turn 1
-    assert [m["role"] for m in by_id["chat_fail_t2"]["messages"]] == ["user", "assistant"]
-    assert "turns_generated" not in by_id["chat_fail_t2"]
-
-    # long_inelig & code_already_long stayed 1 turn
-    assert [m["role"] for m in by_id["long_inelig"]["messages"]] == ["user", "assistant"]
-    assert [m["role"] for m in by_id["code_already_long"]["messages"]] == ["user", "assistant"]
-
-    # Verify all 6 short-reply domains have 8 distinct follow-up prompts + native prompts for all 10 multilingual langs
-    from fitq.text.self_calib import (
-        DEFAULT_TURNS,
-        _DOMAIN_FOLLOWUP_PROMPTS,
-        _MULTILINGUAL_FOLLOWUP_BY_LANG,
-        build_followup_turns,
-    )
-    assert DEFAULT_TURNS == 1
-    for dom in ("code", "structured", "agentic", "chat", "stem", "multilingual"):
-        opts = _DOMAIN_FOLLOWUP_PROMPTS[dom]
-        assert len(opts) == 8 and len(set(opts)) == 8
-    for lang in ("ar", "zh", "es", "ja", "fr", "de", "ru", "ko", "pt", "hi"):
-        lopts = _MULTILINGUAL_FOLLOWUP_BY_LANG[lang]
-        assert len(lopts) == 4 and len(set(lopts)) == 4
-        msg = build_followup_turns({"id": f"ml_{lang}", "category": "multilingual", "sub_lang": lang}, {"role": "assistant", "content": "ok"})
-        assert msg[0]["role"] == "user" and msg[0]["content"] in lopts
-
-    # Plug directly into single-doc ingest!
-    tok = _ThinkChatMLTok()
-    ing = ingest.ingest_calibration_text(
-        [str(out_gz)],
-        tmp_path,
-        tmp_path / "mt2_ingested",
-        rows=5,
-        seq_len=512,
-        target_tokens=0,
-        pack_mode="single-doc",
-        domain_weights={"agentic": 0.25, "chat": 0.25, "code": 0.25, "long_context": 0.25},
-        tokenizer=tok,
-    )
-    man = ing["manifest"]
-    assert man["pack_mode"] == "single-doc"
-    assert man["rows"] == 5
-    assert man["stitched_rows"] == 0
-    assert (tmp_path / "mt2_ingested" / "valid_mask.pt").is_file()

@@ -11,7 +11,6 @@ import pytest
 from fitq import quantize as fitq_quantize
 from fitq.text import ingest as text_ingest
 from fitq.text import schema as text_schema
-from fitq.text import self_calib as sc
 
 
 def test_generic_conv1d_seam_detection():
@@ -60,14 +59,7 @@ def test_sparse_attention_threshold_opt_in_auto_and_explicit_defaults(tmp_path: 
 
 
 def test_preserve_thinking_and_reasoning_effort_roundtrip():
-    """--preserve-thinking kwargs and per-record reasoning_effort/preserve_thinking forward cleanly into chat templates."""
-    kw = sc.thinking_request_kwargs("low", preserve_thinking=True)
-    assert kw["reasoning_effort"] == "low"
-    assert kw["chat_template_kwargs"] == {"enable_thinking": True, "preserve_thinking": True}
-
-    kw_off = sc.thinking_request_kwargs("off", preserve_thinking=False)
-    assert kw_off == {"chat_template_kwargs": {"enable_thinking": False, "preserve_thinking": False}}
-
+    """Per-record reasoning_effort/preserve_thinking forward cleanly into chat templates."""
     # Ingest forwarding: accepts valid reasoning_effort/preserve_thinking, propagates strict ValueError, falls back on TypeError
     seen: list[dict] = []
 

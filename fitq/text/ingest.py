@@ -1219,7 +1219,7 @@ def ingest_calibration_text(
                 detail += f" and {base_shortfall} base row(s)"
             raise IngestError(
                 f"calibration text supplied {total_got}/{want_total} rows ({detail}), and --no-coverage-pad was set; "
-                f"provide more calibration text (e.g. fitq self-calib --preset large), lower --coverage-rows, "
+                f"provide more calibration text via --calib, lower --coverage-rows, "
                 f"or omit --no-coverage-pad to pad extra MoE coverage rows from bundled default_calib"
             )
         if not is_already_default:

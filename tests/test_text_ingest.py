@@ -656,11 +656,10 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
     man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
     assert man["version"] == 5
 
-    # 1. Exact file SHA-256 and byte size match for all three bundled partitions
+    # 1. Exact file SHA-256 and byte size match for both bundled partitions
     bundled_map = {
         "calib": text_dir / "default_calib.jsonl.gz",
         "eval": text_dir / "default_eval.jsonl.gz",
-        "self_calib_seeds": text_dir / "self_calib_seeds.jsonl.gz",
     }
     for sec, p in bundled_map.items():
         assert p.is_file(), f"missing bundled corpus: {p}"
@@ -729,17 +728,15 @@ def test_bundled_default_calib_v4_manifest_sub_langs_and_zero_leak():
     assert sum(1 for b in eval_bodies if _norm(b) in planted_norms) >= 1
 
 
-def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
+def test_bundled_corpora_short_prompt_leak_ci_guard():
     """Permanent CI guard: 0 normalized user-prompt (>= 20 chars, excl. harness env wrapper) leaks across
-    bundled default_eval / default_calib / self_calib_seeds and 0 internal duplicate user prompts across
-    records in self_calib_seeds (with planted 25-char fault controls verified RED)."""
+    bundled default_eval and default_calib (with planted 25-char fault control verified RED)."""
     import gzip
     import hashlib
 
     text_dir = ingest.DEFAULT_CALIB_PATH.parent
     eval_path = text_dir / "default_eval.jsonl.gz"
     calib_path = text_dir / "default_calib.jsonl.gz"
-    seeds_path = text_dir / "self_calib_seeds.jsonl.gz"
     man = json.loads((text_dir / "default_corpora_manifest.json").read_text(encoding="utf-8"))
 
     # default_eval.jsonl.gz matches manifest SHA-256 exactly
@@ -763,7 +760,7 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
         with gzip.open(p, "rt", encoding="utf-8") as f:
             return [json.loads(line) for line in f if line.strip()]
 
-    def _assert_clean(eval_recs: list[dict], calib_recs: list[dict], seed_recs: list[dict]) -> None:
+    def _assert_clean(eval_recs: list[dict], calib_recs: list[dict]) -> None:
         eval_u = {u for o in eval_recs for u in _norm_user_prompts(o)}
         calib_u = {u for o in calib_recs for u in _norm_user_prompts(o)}
         assert len(eval_u) > 0 and len(calib_u) > 0
@@ -771,57 +768,21 @@ def test_bundled_corpora_short_prompt_leak_and_seed_uniqueness_ci_guard():
         cal_vs_eval = [o.get("id") for o in calib_recs if any(u in eval_u for u in _norm_user_prompts(o))]
         assert not cal_vs_eval, f"short-prompt (>=20 char) leak calib vs eval: {cal_vs_eval[:5]}"
 
-        seeds_vs_eval = [o.get("id") for o in seed_recs if any(u in eval_u for u in _norm_user_prompts(o))]
-        assert not seeds_vs_eval, f"short-prompt (>=20 char) leak seeds vs eval: {seeds_vs_eval[:5]}"
-
-        seeds_vs_calib = [o.get("id") for o in seed_recs if any(u in calib_u for u in _norm_user_prompts(o))]
-        assert not seeds_vs_calib, f"short-prompt (>=20 char) leak seeds vs calib: {seeds_vs_calib[:5]}"
-
-        seen_seed_u: dict[str, str] = {}
-        internal_dups: list[tuple[str, str]] = []
-        for o in seed_recs:
-            rid = str(o.get("id") or "")
-            for u in set(_norm_user_prompts(o)):
-                if u in seen_seed_u:
-                    internal_dups.append((seen_seed_u[u], rid))
-                else:
-                    seen_seed_u[u] = rid
-        assert not internal_dups, f"internal duplicate user prompt in self_calib_seeds: {internal_dups[:5]}"
-
     eval_recs = _load(eval_path)
     calib_recs = _load(calib_path)
-    seed_recs = _load(seeds_path)
     assert len(eval_recs) == 288
     assert len(calib_recs) == 3211
-    assert len(seed_recs) == 2340
 
     # 1. Clean bundled corpora MUST PASS
-    _assert_clean(eval_recs, calib_recs, seed_recs)
+    _assert_clean(eval_recs, calib_recs)
 
-    # 2. Planted-fault control A: inserting a 25-char duplicate from default_eval into calib MUST FAIL RED
+    # 2. Planted-fault control: inserting a 25-char duplicate from default_eval into calib MUST FAIL RED
     short_eval_prompt = "Explain TCP congestion 25"
     assert len(short_eval_prompt) == 25
     planted_eval = [*eval_recs, {"id": "ev_25", "messages": [{"role": "user", "content": short_eval_prompt}]}]
     planted_calib = [*calib_recs, {"id": "cal_25", "messages": [{"role": "user", "content": "  EXPLAIN   tcp congestion 25  "}]}]
     with pytest.raises(AssertionError, match="calib vs eval"):
-        _assert_clean(planted_eval, planted_calib, seed_recs)
-
-    # 3. Planted-fault control B: inserting a real prompt from default_eval into seeds MUST FAIL RED
-    real_short_eval = next(u for o in eval_recs for u in _norm_user_prompts(o) if len(u) >= 20)
-    planted_seeds_ev = [*seed_recs, {"id": "sd_leak_ev", "messages": [{"role": "user", "content": real_short_eval}]}]
-    with pytest.raises(AssertionError, match="seeds vs eval"):
-        _assert_clean(eval_recs, calib_recs, planted_seeds_ev)
-
-    # 4. Planted-fault control C: inserting an internal 25-char duplicate into self_calib_seeds MUST FAIL RED
-    dup_25 = "Unique seed prompt 25 chr"
-    assert len(dup_25) == 25
-    planted_seeds_dup = [
-        *seed_recs,
-        {"id": "sd_dup_a", "messages": [{"role": "user", "content": dup_25}]},
-        {"id": "sd_dup_b", "messages": [{"role": "user", "content": dup_25.upper()}]},
-    ]
-    with pytest.raises(AssertionError, match="internal duplicate"):
-        _assert_clean(eval_recs, calib_recs, planted_seeds_dup)
+        _assert_clean(planted_eval, planted_calib)
 
 
 def test_v4_default_weights_explicit_and_omitted_text_and_v3_legacy_compat(tmp_path: Path):
@@ -928,7 +889,7 @@ def test_moe_coverage_topup_keeps_base_onpolicy_dedups_and_refuses_no_coverage_p
     # User --text has 10 distinct unbroken docs (chars 'A'..'J', each 40 chars >= seq_len=32 -> exactly 10 rows)
     user_chars = "ABCDEFGHIJ"
     user_tok_ids = {10 + (ord(c) % 200) for c in user_chars}
-    user_p = tmp_path / "user_self_calib.jsonl"
+    user_p = tmp_path / "user_custom_calib.jsonl"
     user_recs = [
         {"category": "code" if i % 2 == 0 else "chat", "text": ch * 40}
         for i, ch in enumerate(user_chars)
@@ -1134,7 +1095,7 @@ def test_effort_only_generalizes_to_none_low_strength_and_off_alias():
     ink = _InklingTok()
     assert ingest._render_record_text({"messages": plain}, ink).startswith("<sys>effort:0</sys>")
     assert ingest._render_record_text({"messages": reasoned}, ink).startswith("<sys>effort:0.9</sys>")
-    # Generic self_calib off alias translates cleanly to "none" instead of crashing.
+    # Generic "off" reasoning_effort alias translates cleanly to "none" instead of crashing.
     assert ingest._render_record_text({"messages": plain, "reasoning_effort": "off"}, ink).startswith("<sys>effort:0</sys>")
     # Explicit valid effort wins; explicit invalid effort still raises ValueError.
     assert ingest._render_chat_messages(plain, ink, reasoning_effort="high").startswith("<sys>effort:0.9</sys>")
