@@ -542,9 +542,11 @@ def build_capshard_stream_receipts(
 ) -> dict[str, Any] | None:
     """Package per-slice ``StreamDigest`` receipts already produced by sharded capture partials."""
     by_name: dict[str, list[list[Any]]] = {}
+    trimmed_names: set[str] = set()
     for part in parts:
         j = int(part.get("slice", -1))
         recs = part.get("receipts") or {}
+        trimmed_names.update(part.get("trimmed_receipts") or ())
         for name, val in recs.items():
             if name not in plan or name not in streams or j < 0 or j >= len(plan[name]):
                 continue
@@ -558,11 +560,14 @@ def build_capshard_stream_receipts(
     for name, slist in by_name.items():
         st_obj = streams[name]
         slist.sort(key=lambda item: item[0])
-        out[name] = {
+        rec_entry: dict[str, Any] = {
             "slices": slist,
             "nbytes": int(st_obj.nbytes),
             "n_rows": int(st_obj.N),
         }
+        if name in trimmed_names:
+            rec_entry["trimmed"] = True
+        out[name] = rec_entry
     return {"step": int(step), "parity": int(parity), "streams": out}
 
 
@@ -673,12 +678,27 @@ def verify_active_streams_for_resume(
             slices = entry.get("slices") or []
             if not slices:
                 raise SystemExit(f"resuming {ctx_desc}: stream {p} has empty committed receipt")
+            is_trimmed = bool(entry.get("trimmed", False))
+            sl_trim = None
+            tok_bytes = row_bytes // max(1, int(st_obj.h[0].shape[1])) if hasattr(st_obj, "h") else 0
+            if is_trimmed:
+                from fitq.convert.runtime.streamio import digest_stream_rows, stream_valid_seq_lens
+
+                sl_trim = stream_valid_seq_lens(st_obj)
+                if sl_trim is None:
+                    raise SystemExit(
+                        f"resuming {ctx_desc}: stream {p} has trimmed receipt but no active valid_mask; "
+                        f"convert again in a new work directory"
+                    )
             for r0, end_row, want in slices:
                 r0_i, end_i = int(r0), int(end_row)
                 if not (0 <= r0_i <= end_i <= int(st_obj.N)):
                     raise SystemExit(f"resuming {ctx_desc}: stream {p} has out-of-range receipt rows [{r0_i}, {end_i})")
-                span_b = (end_i - r0_i) * row_bytes
-                got = _digest_file_span(p, r0_i * row_bytes, span_b, str(want))
+                if is_trimmed:
+                    got = digest_stream_rows(p, r0_i, end_i, row_bytes, tok_bytes, str(want), seq_lens=sl_trim)
+                else:
+                    span_b = (end_i - r0_i) * row_bytes
+                    got = _digest_file_span(p, r0_i * row_bytes, span_b, str(want))
                 if got != str(want):
                     raise SystemExit(
                         f"resuming {ctx_desc}: stream {p} failed integrity check for rows [{r0_i}, {end_i}) "

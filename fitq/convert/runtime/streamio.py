@@ -94,6 +94,79 @@ def compute_valid_seq_lens(valid_mask: torch.Tensor | None, seq_len: int) -> lis
     lens = torch.where(has_any, S - first_from_end, torch.zeros_like(first_from_end)).tolist()
     return None if all(l == S for l in lens) else [int(l) for l in lens]
 
+
+def stream_valid_seq_lens(st, *, align: int = 64) -> list[int] | None:
+    """Return cached ``align``-rounded active sequence lengths per row for ``st``, or ``None`` if full-width.
+
+    Matches ``compute_trimmed_seq_len(..., align=align)`` so trimmed ``RowReader`` / ``RowWriter`` I/O
+    transfers, hashes, and stores only active prefix tokens (0-bit exact for causal models).
+    """
+    if os.environ.get("FITQ_TRIM_PAD", "1").strip().lower() in _TMPFS_DISABLED:
+        return None
+    vm = getattr(st, "valid_mask", None)
+    if vm is None or not hasattr(st, "h"):
+        return None
+    S = int(st.h[0].shape[1])
+    al = max(1, int(align))
+    cache = getattr(st, "_fitq_valid_seq_lens_cache", None)
+    key = (id(vm), S, al)
+    if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == key:
+        return cache[1]
+    raw = compute_valid_seq_lens(vm, S)
+    if raw is None:
+        out = None
+    else:
+        aligned = [0 if l <= 0 else min(S, ((l + al - 1) // al) * al) for l in raw]
+        out = None if all(l == S for l in aligned) else aligned
+    try:
+        st._fitq_valid_seq_lens_cache = (key, out)
+    except Exception:
+        pass
+    return out
+
+
+def digest_stream_rows(
+    path,
+    r0: int,
+    r1: int,
+    row_bytes: int,
+    tok_bytes: int,
+    want: str,
+    *,
+    seq_lens: list[int] | None = None,
+) -> str | None:
+    """Recompute the committed receipt digest over rows ``[r0, r1)`` (full-row or ``seq_lens``-trimmed)."""
+    from pathlib import Path as _Path
+
+    h = StreamDigest.from_receipt(want)
+    use_stream_tree = h is not None
+    if h is None:
+        h = hashlib.sha256()
+    read_chunk = (32 << 20) if use_stream_tree else (4 << 20)
+    with _Path(path).open("rb") as f:
+        if seq_lens is None:
+            f.seek(int(r0) * int(row_bytes))
+            left = (int(r1) - int(r0)) * int(row_bytes)
+            while left > 0:
+                data = f.read(min(left, read_chunk))
+                if not data:
+                    return None
+                h.update(data)
+                left -= len(data)
+        else:
+            for row in range(int(r0), int(r1)):
+                left = int(seq_lens[row]) * int(tok_bytes)
+                if left <= 0:
+                    continue
+                f.seek(row * int(row_bytes))
+                while left > 0:
+                    data = f.read(min(left, read_chunk))
+                    if not data:
+                        return None
+                    h.update(data)
+                    left -= len(data)
+    return h.hexdigest()
+
 CALLS_AHEAD = 2       # recorded calls loaded ahead of the tap
 CACHE_SHARE = 0.25    # a written stream file above this share of the available memory is not kept cached (RowWriter)
 _PUNCH = 0x01 | 0x02  # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE

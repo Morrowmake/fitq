@@ -65,10 +65,14 @@ def head_hessian_sums(arch, stream, parity: int, bs: int, dev) -> tuple[torch.Te
             n += int(X.shape[0])
 
     if hasattr(stream, "path") and callable(stream.path):
-        from fitq.convert.runtime.streamio import stream_reader
-        with stream_reader(stream, parity, bs, dev) as rdr:
+        from fitq.convert.runtime.streamio import stream_reader, stream_valid_seq_lens
+        sl_h = stream_valid_seq_lens(stream)
+        with stream_reader(stream, parity, bs, dev, seq_lens=sl_h) as rdr:
             for _i0, _i1, chunk, _h in rdr:
-                _accum(chunk, vm_all[_i0:_i1] if vm_all is not None else None)
+                vm_c = vm_all[_i0:_i1] if vm_all is not None else None
+                if vm_c is not None and int(chunk.shape[1]) < int(vm_c.shape[1]):
+                    vm_c = vm_c[:, : int(chunk.shape[1])]
+                _accum(chunk, vm_c)
     else:
         for i in range(0, stream.N, bs):
             _accum(stream.h[parity][i:i + bs].to(dev), vm_all[i:i + bs] if vm_all is not None else None)
