@@ -843,7 +843,7 @@ def offloaded_experts_forward(
     if accum_dtype is None and (variant in ("f32", "post_norm_f32") or post_expert_fn is not None):
         accum_dtype = torch.float32
 
-    if variant == "auto" and accum_dtype is None and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn):
+    if variant in ("auto", "f32") and accum_dtype in (None, torch.float32) and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn):
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
         tok = order // K
@@ -943,7 +943,7 @@ def dispatch_grouped_experts(
     tok = order // K
     wts = top_k_weights.reshape(-1)[order]
     if (
-        accum_dtype is None
+        accum_dtype in (None, torch.float32)
         and ex.gate_up_proj.is_cuda
         and ex.down_proj.is_cuda
         and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn)
@@ -1019,8 +1019,8 @@ def offloaded_experts_batch_forward(
 
     sample_h = calls[0][0]
     use_gmm = bool(
-        variant == "auto"
-        and accum_dtype is None
+        variant in ("auto", "f32")
+        and accum_dtype in (None, torch.float32)
         and target_dev.type == "cuda"
         and _can_use_grouped_mm(ex, sample_h.to(target_dev, non_blocking=False)[:1], post_expert_fn=post_expert_fn)
     )
