@@ -288,15 +288,62 @@ def claim_file(p: Path) -> bool:
 WORKERS_DIR = "workers"   # <work>/workers/<host>.<pid>.json: the run's --worker processes (the pipelined lead's rule)
 
 
+_PCIE_ROOT_CACHE: str | None = None
+
+
+def parse_pcie_root_from_sysfs(real_path: str) -> str:
+    """Extract the upstream PCIe root-bus/root-port identifier from a resolved ``/sys/devices/pci...`` path."""
+    parts = [p for p in str(real_path).split("/") if p]
+    for i, seg in enumerate(parts):
+        if seg.startswith("pci") and ":" in seg:
+            if i + 2 < len(parts):
+                return f"{seg}/{parts[i + 1]}"
+            return seg
+    return ""
+
+
+def gpu_pcie_root_group(dev: int = 0) -> str:
+    """Return this process's CUDA GPU upstream PCIe root port (e.g. ``'pci0000:00/0000:00:02.0'``), or ``''``."""
+    global _PCIE_ROOT_CACHE
+    if dev == 0 and _PCIE_ROOT_CACHE is not None:
+        return _PCIE_ROOT_CACHE
+    root = ""
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            p = torch.cuda.get_device_properties(int(dev))
+            dom = int(getattr(p, "pci_domain_id", 0))
+            bus = int(getattr(p, "pci_bus_id", -1))
+            slot = int(getattr(p, "pci_device_id", -1))
+            if bus >= 0 and slot >= 0:
+                sysfs = Path(f"/sys/bus/pci/devices/{dom:04x}:{bus:02x}:{slot:02x}.0")
+                if sysfs.exists():
+                    root = parse_pcie_root_from_sysfs(os.path.realpath(sysfs))
+    except Exception:
+        root = ""
+    if dev == 0:
+        _PCIE_ROOT_CACHE = root
+    return root
+
+
 def worker_beat(work: Path, t_start: float) -> None:
-    """A --worker's registry entry {host, pid, start, t_start, t_active}: written when it starts and whenever it claims
-    or saves work (t_active = now), atomically (tmp + rename)."""
+    """A --worker's registry entry {host, pid, start, t_start, t_active, pcie_root}: written atomically."""
     d = Path(work) / WORKERS_DIR
     d.mkdir(parents=True, exist_ok=True)
     p = d / f"{platform.node()}.{os.getpid()}.json"
     tmp = p.with_name(f"{p.name}.tmp")
-    tmp.write_text(json.dumps({"host": platform.node(), "pid": os.getpid(), "start": proc_start(os.getpid()),
-                               "t_start": t_start, "t_active": time.time()}))
+    rec = {
+        "host": platform.node(),
+        "pid": os.getpid(),
+        "start": proc_start(os.getpid()),
+        "t_start": t_start,
+        "t_active": time.time(),
+    }
+    pcie_root = gpu_pcie_root_group()
+    if pcie_root:
+        rec["pcie_root"] = pcie_root
+    tmp.write_text(json.dumps(rec))
     os.replace(tmp, p)
 
 
