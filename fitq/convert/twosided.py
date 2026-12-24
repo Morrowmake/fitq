@@ -419,6 +419,9 @@ class _Job:
         self.ar_R = torch.arange(self.R, device=W.device) if need_ar else None
         self.states = None
         self._upd_buf: torch.Tensor | None = None
+        self._ts_ext = None
+        self._ts_uoa_cm: bool = False
+        self._gm_col: torch.Tensor | None = None
 
     def _ensure_uoa(self) -> None:
         """Materialize ``UoA_all_rev`` lazily when falling back from batched lockstep to scalar ``_Job``."""
@@ -434,6 +437,35 @@ class _Job:
         else:
             self.UoA_all_rev = uo_p.transpose(-1, -2).contiguous().transpose(-1, -2)
         del uo_p
+
+    def _enable_cuda_ts(self) -> None:
+        """Enable fused deterministic CUDA wavefront kernels on scalar ``_Job`` when eligible.
+
+        Guarantees 0-bit identical FP32 accumulation between mixed-shape / solo ``_Job`` lockstep
+        and homogeneous ``run_batched_lockstep`` across 1-GPU vs multi-GPU and VRAM batching splits.
+        """
+        if (
+            self._ts_ext is not None
+            or self.blk_size is not None
+            or self.ng != 1
+            or self.d != 16
+            or self.tr != 16
+            or not self._w_row_major
+            or not self.W.is_cuda
+            or self.R > 65535
+            or self.C > 65535
+        ):
+            return
+        from fitq.convert.twosided_batched import _cuda_twosided_ops
+
+        ts_ext = _cuda_twosided_ops(self.W.device)
+        if ts_ext is None:
+            return
+        self._ensure_uoa()
+        self._ts_ext = ts_ext
+        self._ts_uoa_cm = self.UoA_all_rev.stride(-2) == 1
+        # Zero-copy reinterpretation of zero-initialized contiguous [m, n] Gm as [C, 1, m, d] Gm_col.
+        self._gm_col = self.Gm.view(self.C, 1, self.m, self.d)
 
     def _blk_bmm_groups(self, a_indices: list[int], g_indices: list[int], ng: int, G: int) -> torch.Tensor:
         """Compute [len(a_indices), tr, G] block-diagonal Uo @ Gm for scale-group fits using only <= blk rows per tile."""
@@ -548,20 +580,33 @@ class _Job:
         c_lo = s - a1
         a_sl = slice(a0, a1 + 1)
         use_blk = self.blk_size is not None
+        ts_ext = self._ts_ext
         UoA_rev = None
         kmax = 0
-        if not use_blk:
+        if not use_blk and ts_ext is None:
             a_rev_sl = slice(R - 1 - a1, R - a0)
             kmax = (a1 + 1) * tr  # U_o[:, r] is zero below row block r
             UoA_rev = self.UoA_all_rev[a_rev_sl, :, :kmax]  # [T, tr, kmax] in reversed a order (a1..a0), zero-copy!
         Xg_defer = None
         if s < R:
+            r_start = s * tr
             if use_blk:
                 Fg = self._blk_bmm_groups([s], [0], 1, self.n)
+                Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
+            elif ts_ext is not None:
+                if s == 0:
+                    Xg = self.W[:tr]
+                else:
+                    Xg = ts_ext.twosided_step1_fg(
+                        self.W[r_start:r_start + tr].unsqueeze(0),
+                        self.UoA_all_rev[R - 1 - s].unsqueeze(0),
+                        self._gm_col,
+                        r_start,
+                        self._ts_uoa_cm,
+                    ).reshape(tr, self.n)
             else:
                 Fg = torch.bmm(UoA_rev[0:1], self.Gm[:kmax].unsqueeze(0))  # [1, tr, n]
-            r_start = s * tr
-            Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
+                Xg = (self.W[r_start:r_start + tr].unsqueeze(0) - Fg).reshape(-1, self.n)
             if defer_fit:
                 Xg_defer = Xg
             else:
@@ -574,7 +619,18 @@ class _Job:
                         if k not in self.state:
                             self.state[k] = torch.zeros(self.m, 1, device=dev, dtype=v.dtype)
                         self.state[k][r_start:r_start + tr, 0] = v[:, 0]
-        X = self._wavefront_target(a0, a1, c_hi, c_lo, s, use_blk, UoA_rev, kmax)
+        if ts_ext is not None:
+            X = ts_ext.twosided_step2_wavefront(
+                self.W.view(R, 1, tr, self.n),
+                self.UoA_all_rev.unsqueeze(1),
+                self._gm_col,
+                a0,
+                c_hi,
+                a1 + 1 - a0,
+                self._ts_uoa_cm,
+            ).squeeze(1)
+        else:
+            X = self._wavefront_target(a0, a1, c_hi, c_lo, s, use_blk, UoA_rev, kmax)
         c_rev_sl = slice(C - 1 - c_hi, C - c_lo)
         self.cur = (s, a0, a1, c_hi, c_lo, a_sl, c_rev_sl)
         if defer_fit:
@@ -687,6 +743,18 @@ class _Job:
             return
         # Preserve exact col-major cuBLAS strides when X is col-major; reuse fused row-major diff when contiguous.
         err = diff if (diff is not None and X.is_contiguous()) else (X - Qt)
+        if self._ts_ext is not None:
+            c_rev0 = self.C - 1 - c_hi
+            E = self._ts_ext.twosided_step5_compute_e(
+                self.Uobinv_T.unsqueeze(1),
+                err.contiguous(),
+                self.Uibinv_rev.unsqueeze(1),
+                a0,
+                c_rev0,
+                T,
+            )
+            self._ts_ext.twosided_step5_feedback(E, self.Ui3_rev[c_rev_sl], self._gm_col, a0, c_hi, T)
+            return
         E = torch.bmm(torch.bmm(self.Uobinv_T[a_sl], err), self.Uibinv_rev[c_rev_sl])  # [T, tr, d]
         n_lo = c_min * self.d
         Gm_v = self.Gm.view(self.R, self.tr, self.n)
@@ -733,6 +801,8 @@ def _lockstep(jobs, tr: int, *, in_pipelined: bool = False):
     for j in jobs:
         if hasattr(j, "_ensure_uoa"):
             j._ensure_uoa()
+        if hasattr(j, "_enable_cuda_ts"):
+            j._enable_cuda_ts()
 
     q0 = jobs[0].q
     d = jobs[0].d

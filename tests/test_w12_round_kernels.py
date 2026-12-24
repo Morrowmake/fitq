@@ -546,3 +546,53 @@ def test_t24_chunk_ahead_prefetcher_double_buffer_and_error_propagation():
         with pytest.raises(ZeroDivisionError):
             pf.get(1)
     assert torch.equal(results[0], torch.tensor([1, 2, 3]))
+
+
+@pytest.mark.skipif(
+    not (torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8),
+    reason="sm_80+ CUDA GPU required",
+)
+@pytest.mark.parametrize("fused_env", ["1", "0"])
+def test_t11_mixed_shape_scalar_job_matches_batched_cuda_0bit_exact(monkeypatch, fused_env: str):
+    """Mixed-shape two-sided _lockstep (scalar _Job) matches solo and homogeneous batched
+    run_batched_lockstep 0-bit identically under both FITQ_TWOSIDED_FUSED_CUDA=1 and =0."""
+    monkeypatch.setenv("FITQ_TWOSIDED_FUSED_CUDA", fused_env)
+    dev = torch.device("cuda:0")
+    cc = CodeChoice("fq4", "1x", snapshot="2.0-dev", starts=1)
+    g = torch.Generator(device="cpu").manual_seed(20261224)
+
+    # Mixed shapes: two (64, 64) + one (128, 64) -> mixed call cannot take run_batched_lockstep
+    shapes = [("a0", 64, 64), ("a1", 64, 64), ("b0", 128, 64)]
+    Ws = {nm: (torch.randn((m, n), generator=g) * 0.1).to(dev) for nm, m, n in shapes}
+    Hs = {nm: _make_spd(n, seed=700 + i, dtype=torch.float32).to(dev) for i, (nm, _, n) in enumerate(shapes)}
+    Hops = {
+        nm: prepare_hout(_make_spd(m, seed=800 + i, dtype=torch.float64).to(dev), 0.01)
+        for i, (nm, m, _) in enumerate(shapes)
+    }
+
+    def _mk_item(nm: str) -> Item:
+        return Item(
+            name=nm,
+            W=Ws[nm].clone(),
+            H=Hs[nm],
+            Hop=Hops[nm].clone(),
+            q=cc.quantizer(nm, fp32_scales=True, srow_refit=True),
+        )
+
+    # 1. Mixed-shape lockstep (forces scalar _Job fallback)
+    res_mixed = round_items([_mk_item(nm) for nm, _, _ in shapes], damp=0.01)
+    # 2. Homogeneous batched (a0, a1) + solo (b0) -> both take run_batched_lockstep when fused_env=1
+    res_split = round_items([_mk_item("a0"), _mk_item("a1")], damp=0.01)
+    res_split.update(round_items([_mk_item("b0")], damp=0.01))
+    # 3. Solo per-item with _ENABLE_BATCHED_2S=False
+    monkeypatch.setattr(twosided, "_ENABLE_BATCHED_2S", False)
+    res_solo = {}
+    for nm, _, _ in shapes:
+        res_solo.update(round_items([_mk_item(nm)], damp=0.01))
+
+    for nm, _, _ in shapes:
+        for other_lbl, other in (("split", res_split), ("solo", res_solo)):
+            assert torch.equal(res_mixed[nm].states, other[nm].states), f"{fused_env} {nm} vs {other_lbl}: states"
+            assert torch.equal(res_mixed[nm].s, other[nm].s), f"{fused_env} {nm} vs {other_lbl}: s_row"
+            assert torch.equal(res_mixed[nm].Q, other[nm].Q), f"{fused_env} {nm} vs {other_lbl}: Q"
+

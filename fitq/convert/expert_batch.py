@@ -379,10 +379,22 @@ def batch_refit_twosided_scales(
     H_b = _symmetric_stack([it.H for it in items], dev)
     s_old = torch.stack([r[2].reshape(M).to(device=dev, dtype=torch.float32) for r in qs_res], dim=0)  # [B, M]
 
+    from fitq.convert.dense_row_shard import ROW_GEMM_CHUNK
     from fitq.convert.runtime.build import cuda_fast_ops
 
     ext = cuda_fast_ops(dev)
-    QH_b = torch.bmm(Q_b, H_b)  # [B, M, N]
+    # Match single-item refit_row_scales (mm_row_invariant: fixed ROW_GEMM_CHUNK-row torch.mm blocks)
+    # so batched refit stays 0-bit identical to single-item / mixed-shape / row-sharded paths.
+    QH_b = torch.empty((B, M, N), dtype=torch.float32, device=dev)
+    if M <= ROW_GEMM_CHUNK:
+        for i in range(B):
+            torch.mm(Q_b[i], H_b[i], out=QH_b[i])
+    else:
+        for i in range(B):
+            q_i, h_i, out_i = Q_b[i], H_b[i], QH_b[i]
+            for r0 in range(0, M, ROW_GEMM_CHUNK):
+                r1 = min(M, r0 + ROW_GEMM_CHUNK)
+                torch.mm(q_i[r0:r1], h_i, out=out_i[r0:r1])
     used_fast = False
     if (
         ext is not None
@@ -454,7 +466,9 @@ def batch_refit_twosided_scales(
         b1 = min(B, b0 + ho_step)
         Ho_sub = torch.stack([items[k].Hop.to(device=dev, dtype=torch.float32) for k in range(b0, b1)], dim=0)
         Ho_sub = (Ho_sub + Ho_sub.transpose(-1, -2)).mul_(0.5)
-        Ho_Dsum = torch.bmm(Ho_sub, D_sum[b0:b1])
+        Ho_Dsum = torch.empty((b1 - b0, M, N), dtype=torch.float32, device=dev)
+        for k_loc in range(b1 - b0):
+            torch.mm(Ho_sub[k_loc], D_sum[b0 + k_loc], out=Ho_Dsum[k_loc])
         del Ho_sub
         if (
             ext is not None
