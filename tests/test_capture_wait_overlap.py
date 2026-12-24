@@ -97,3 +97,39 @@ def test_sharded_capture_yields_immediately_on_corrupt_accum(tmp_path, monkeypat
     )
     assert cerr == "lock-verified dirty matrix accumulator"
     assert idle_seen == [False]
+
+
+def test_sharded_capture_sync_path_forwards_idle_work_fn_and_helper_respects_yield(tmp_path, monkeypatch):
+    """Sync default sharded_capture() must forward idle_work_fn so lead overlaps worker-slice waits."""
+    from fitq.convert.pipe_accel import make_capture_idle_work
+
+    coord, _shard_root, layer = _make_stub_coord(tmp_path, k=2)
+    ex = SimpleNamespace(gate_up_proj=torch.zeros((4, 8, 4)))
+
+    seen_idle = []
+
+    def _fake_slices_only(l, layer, ex, par, app=None, attempt=0, idle_work_fn=None):
+        seen_idle.append(idle_work_fn)
+        assert idle_work_fn is not None
+        assert idle_work_fn(lambda: False) is True
+        return tmp_path / "d", {"k": 2}, None, 0.0, 1.0, None
+
+    monkeypatch.setattr(coord, "sharded_capture_slices_only", _fake_slices_only)
+    monkeypatch.setattr(coord, "merge_captured_slices", lambda *_a, **_kw: ({"H": {}}, None))
+
+    worked = []
+
+    def _lead_work(pj, *, extra_yield=None):
+        worked.append((pj, extra_yield()))
+        return pj == 0
+
+    idle_fn = make_capture_idle_work([2, 0, 1], _lead_work)
+    hres, recd = coord.sharded_capture(3, layer, ex, par=0, idle_work_fn=idle_fn)
+    assert hres == {"H": {}} and recd is None
+    assert len(seen_idle) == 1
+    assert worked == [(0, False)]
+
+    # Planted-fault / immediate-yield control: when yield_fn() is already True, no lead_work is invoked.
+    worked.clear()
+    assert idle_fn(lambda: True) is False
+    assert worked == []

@@ -76,6 +76,7 @@ from fitq.convert.pipe_accel import (
     commit_moe_layer_parts,
     effective_moe_window,
     finish_pure_dense_layer,
+    make_capture_idle_work,
     moe_dense_parts_ready,
     moe_layer_ready_with_dshards,
     publish_moe_tasks_maybe_dshards,
@@ -1642,7 +1643,8 @@ def main(argv=None):
                                 recd.n_base, recd.counts, recd.stop_at, recd.ntok_base, recd.ntok
                             )
                     else:
-                        hres, recd = cap_coord.sharded_capture(l, layer, ex, par, app=(ai if looped else None))
+                        _idle_cap_fn = make_capture_idle_work(pending, lead_work) if (cross_pipe and pending) else None
+                        hres, recd = cap_coord.sharded_capture(l, layer, ex, par, app=(ai if looped else None), idle_work_fn=_idle_cap_fn)
                         if recd is not None:
                             coverage_file(l, recd.per_call, ai if looped else None)
                             if "pool" in streams:

@@ -790,6 +790,19 @@ def commit_moe_layer_parts(
         commit_saved_moe_layer(**common)
 
 
+def make_capture_idle_work(pending: list[int], lead_work_fn: Callable) -> Callable[[Callable[[], bool]], bool]:
+    """Return a capture-wait callback that lets lead round open pending layers while waiting on worker slices."""
+    def _wait_work(yield_fn: Callable[[], bool]) -> bool:
+        for pj in sorted(pending):
+            if yield_fn():
+                return False
+            if lead_work_fn(pj, extra_yield=yield_fn):
+                return True
+        return False
+
+    return _wait_work
+
+
 def run_bg_sharded_capture_and_publish(
     *,
     l: int,
@@ -817,13 +830,7 @@ def run_bg_sharded_capture_and_publish(
     """Run sharded forward capture slices, then overlap pure-CPU merge + task publish with ``lead_work``."""
     from fitq.convert.runtime import capshard
 
-    def _wait_work(yield_fn: Callable[[], bool]) -> bool:
-        for pj in sorted(pending):
-            if yield_fn():
-                return False
-            if lead_work_fn(pj, extra_yield=yield_fn):
-                return True
-        return False
+    _wait_work = make_capture_idle_work(pending, lead_work_fn)
 
     ex_e_l = int(ex.gate_up_proj.shape[0])
     for att in range(2):
