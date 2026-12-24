@@ -361,6 +361,59 @@ def load_expert_fisher_weights(
     return out if found else None
 
 
+def _relativize_work_str(val: str, prefixes: tuple[str, ...]) -> str:
+    for pref in prefixes:
+        if val == pref:
+            return "<work>"
+        if val.startswith(pref + "/"):
+            return "<work>/" + val[len(pref) + 1 :]
+    return val
+
+
+def _relativize_json_obj(obj: Any, prefixes: tuple[str, ...]) -> Any:
+    if isinstance(obj, str):
+        return _relativize_work_str(obj, prefixes)
+    if isinstance(obj, list):
+        return [_relativize_json_obj(x, prefixes) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _relativize_json_obj(v, prefixes) for k, v in obj.items()}
+    return obj
+
+
+def relativize_argv_for_work_dir(argv: list[str], work_dir: Path | str | None) -> list[str]:
+    """Rewrite paths inside ``work_dir`` to ``<work>/...`` so ``plan_signature`` is invariant to moving ``--work``."""
+    if work_dir is None or str(work_dir).strip() == "":
+        return list(argv)
+    raw = str(work_dir).rstrip("/")
+    cands: list[str] = [raw] if raw else []
+    try:
+        res = str(Path(work_dir).resolve()).rstrip("/")
+        if res and res not in cands:
+            cands.append(res)
+    except OSError:
+        pass
+    if not cands:
+        return list(argv)
+    prefixes = tuple(sorted(cands, key=len, reverse=True))
+    out: list[str] = []
+    i = 0
+    while i < len(argv):
+        tok = str(argv[i])
+        if tok == "--json-config" and i + 1 < len(argv):
+            out.append(tok)
+            raw_cfg = str(argv[i + 1])
+            try:
+                parsed = json.loads(raw_cfg)
+                out.append(json.dumps(_relativize_json_obj(parsed, prefixes), sort_keys=True))
+            except (TypeError, ValueError):
+                out.append(_relativize_work_str(raw_cfg, prefixes))
+            i += 2
+            continue
+        out.append(_relativize_work_str(tok, prefixes))
+        i += 1
+    return out
+
+
 def build_fisher_sensitivity_stages(
     *,
     model_dir: Path,
@@ -383,6 +436,8 @@ def build_fisher_sensitivity_stages(
     ref_spec: str = DEFAULT_REF_SPEC,
     eb_k0: float = DEFAULT_EB_K0,
     personal_sensitivity_dir: Path | str | None = None,
+    emit_hout_dir: Path | None = None,
+    hout_sums: str = "split",
 ) -> tuple[list[dict[str, Any]], str]:
     """Build FITQ 2.0-dev ``fisher_1bwd`` sensitivity + ``plan_map`` stages (single-GPU or multi-GPU shard-merge)."""
     from fitq.budget.solver import build_automap_kwargs
@@ -416,10 +471,11 @@ def build_fisher_sensitivity_stages(
             cmd += list(extra)
         return cmd + list(offload_argv)
 
+    single_extra = ["--emit-hout", str(emit_hout_dir), "--hout-sums", str(hout_sums)] if emit_hout_dir is not None else None
     sens_stage: dict[str, Any] = {
         "name": "sensitivity",
         "module": "fitq.budget.fisher_sens",
-        "argv": _fisher_cmd(sens_dir, stage_device),
+        "argv": _fisher_cmd(sens_dir, stage_device, single_extra),
     }
     if len(gpus) > 1:
         n_g = len(gpus)
@@ -427,17 +483,23 @@ def build_fisher_sensitivity_stages(
         for idx_g, gid in enumerate(gpus):
             sdir = sens_dir / f"shard_{idx_g}"
             shard_dirs.append(str(sdir))
+            sh_extra = ["--shard", f"{idx_g}/{n_g}"]
+            if emit_hout_dir is not None:
+                sh_extra += ["--emit-hout", str(sdir / "hout"), "--hout-sums", str(hout_sums)]
             shard_specs.append({
                 "gpu": gid,
                 "out": str(sdir),
                 "shard": f"{idx_g}/{n_g}",
-                "argv": _fisher_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}"]),
+                "argv": _fisher_cmd(sdir, "cuda:0", sh_extra),
             })
+        merge_argv = ["--merge", *shard_dirs, "--out", str(sens_dir)]
+        if emit_hout_dir is not None:
+            merge_argv += ["--emit-hout", str(emit_hout_dir)]
         sens_stage["multi_gpu"] = {
             "mode": "shard_merge",
             "gpus": list(gpus),
             "shards": shard_specs,
-            "merge_argv": ["--merge", *shard_dirs, "--out", str(sens_dir)],
+            "merge_argv": merge_argv,
         }
 
     plan_map_out = Path(effective_width_map) if effective_width_map else (work_dir / "auto_width_map.json")

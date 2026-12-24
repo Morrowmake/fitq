@@ -386,7 +386,7 @@ class HoutSource:
                     wt = expect.get("text")
                     if (isinstance(ht, dict) and isinstance(wt, dict)
                             and isinstance(ht.get("rows"), int) and isinstance(wt.get("rows"), int)
-                            and 1 <= ht["rows"] < wt["rows"]
+                            and 1 <= ht["rows"] <= wt["rows"]
                             and ht.get("ids_sha256") and ht.get("ids_sha256") == wt.get("ids_sha256")
                             and ht.get("text_id") == wt.get("text_id")):
                         fh_subset = True

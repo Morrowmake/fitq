@@ -35,12 +35,14 @@ from pathlib import Path
 from fitq.budget import automap, rules
 from fitq.budget.fisher_stage import (
     is_looped_architecture as _is_looped_architecture,
+    relativize_argv_for_work_dir as _relativize_argv_for_work_dir,
     resolve_sensitivity_method as _resolve_sensitivity_method,
 )
 from fitq.budget.modes import (
     DEFAULT_PERSONAL_RESERVE_TOL_PCT as _DEFAULT_PERSONAL_RESERVE_TOL_PCT,
     build_all_sensitivity_stages as _build_all_sensitivity_stages,
     build_personal_blend_stage as _build_personal_blend_stage,
+    build_personal_hout_blend_stage as _build_personal_hout_blend_stage,
     hash_personal_data_source as _hash_personal_data_source,
 )
 from fitq.budget.preset_helpers import (
@@ -199,51 +201,53 @@ def _strip_argv_flags(
     return norm
 
 
-def _normalize_stage_for_signature(stage: dict) -> dict:
-    """Strip ephemeral execution knobs (--row-chunk, --mem-divisor, hout --segment, --offload-experts*, --expert-source, --stream-wave-size, --clean-shard, --pipeline, disk/cleanup flags) and the --work location from plan_signature.
-
-    --work is a location, not configuration: the same plan must produce the same signature under a
-    moved or copied work directory (stage argvs carry --work; the pipeline state lives inside the
-    work dir it names).
-    """
+def _normalize_stage_for_signature(stage: dict, *, work_dir: str | Path | None = None) -> dict:
+    """Strip ephemeral execution knobs and relativize paths inside ``--work`` for ``plan_signature``."""
     ephemeral_offload = ("--offload-experts", "--offload-expert-chunk", "--expert-source")
     ephemeral_sens = (*ephemeral_offload, "--stream-wave-size", "--clean-shard")
     path_free = ("--work",)
+    raw_argv = list(stage.get("argv") or ())
+    eff_work = work_dir
+    if eff_work is None:
+        if "--work" in raw_argv and raw_argv.index("--work") + 1 < len(raw_argv):
+            eff_work = raw_argv[raw_argv.index("--work") + 1]
+        elif isinstance(stage.get("multi_gpu"), dict) and stage["multi_gpu"].get("work_dir"):
+            eff_work = stage["multi_gpu"]["work_dir"]
     name = stage.get("name")
     if name == "hout":
-        return {
-            "name": "hout",
-            "module": stage.get("module"),
-            "argv": _strip_argv_flags(list(stage.get("argv") or ()), (*path_free, "--row-chunk", "--mem-divisor", "--segment", "--chunk-dir", "--grad-dir", *ephemeral_offload)),
-        }
+        norm_av = _strip_argv_flags(raw_argv, (*path_free, "--row-chunk", "--mem-divisor", "--segment", "--chunk-dir", "--grad-dir", *ephemeral_offload))
+        return {"name": "hout", "module": stage.get("module"), "argv": _relativize_argv_for_work_dir(norm_av, eff_work)}
     val_strip = (
         (*path_free, *ephemeral_offload, "--pipeline")
         if name == "convert"
-        else ((*path_free, *ephemeral_sens) if name == "sensitivity" else (*path_free, *ephemeral_offload))
+        else ((*path_free, *ephemeral_sens) if name in ("sensitivity", "sensitivity_personal") else (*path_free, *ephemeral_offload))
     )
-    bool_strip = _CONVERT_SIGNATURE_STRIP_FLAGS if name == "convert" else ()
-    out = {
-        "name": name,
-        "module": stage.get("module"),
-        "argv": _strip_argv_flags(list(stage.get("argv") or ()), val_strip, bool_strip),
-    }
+    bool_strip: frozenset[str] | tuple[str, ...] = (
+        _CONVERT_SIGNATURE_STRIP_FLAGS if name == "convert"
+        else (("--prune-hout-shards",) if name in ("sensitivity", "sensitivity_personal")
+              else (("--prune-inputs",) if name == "blend_hout" else ()))
+    )
+    def _norm_av(av: list[str]) -> list[str]:
+        return _relativize_argv_for_work_dir(_strip_argv_flags(list(av), val_strip, bool_strip), eff_work)
+    out = {"name": name, "module": stage.get("module"), "argv": _norm_av(raw_argv)}
     if "multi_gpu" in stage:
         mg = dict(stage["multi_gpu"])
         mg.pop("clean_shard", None)
+        if mg.get("work_dir") is not None:
+            mg["work_dir"] = _relativize_argv_for_work_dir([str(mg["work_dir"])], eff_work)[0]
         if isinstance(mg.get("lead"), dict) and "argv" in mg["lead"]:
-            mg["lead"] = {**mg["lead"], "argv": _strip_argv_flags(list(mg["lead"]["argv"]), val_strip, bool_strip)}
+            mg["lead"] = {**mg["lead"], "argv": _norm_av(mg["lead"]["argv"])}
         if isinstance(mg.get("workers"), list):
-            mg["workers"] = [
-                {**w, "argv": _strip_argv_flags(list(w["argv"]), val_strip, bool_strip)}
-                if isinstance(w, dict) and "argv" in w else w
-                for w in mg["workers"]
-            ]
+            mg["workers"] = [{**w, "argv": _norm_av(w["argv"])} if isinstance(w, dict) and "argv" in w else w for w in mg["workers"]]
         if isinstance(mg.get("clean_argv"), list):
-            mg["clean_argv"] = _strip_argv_flags(list(mg["clean_argv"]), val_strip, bool_strip)
+            mg["clean_argv"] = _norm_av(mg["clean_argv"])
+        if isinstance(mg.get("merge_argv"), list):
+            mg["merge_argv"] = _norm_av(mg["merge_argv"])
         if isinstance(mg.get("shards"), list):
             mg["shards"] = [
-                {**sh, "argv": _strip_argv_flags(list(sh["argv"]), val_strip, bool_strip)}
-                if isinstance(sh, dict) and "argv" in sh else sh
+                {**sh, **({"out": _relativize_argv_for_work_dir([str(sh["out"])], eff_work)[0]} if sh.get("out") else {}),
+                 **({"argv": _norm_av(sh["argv"])} if "argv" in sh else {})}
+                if isinstance(sh, dict) else sh
                 for sh in mg["shards"]
             ]
         out["multi_gpu"] = mg
@@ -252,6 +256,13 @@ def _normalize_stage_for_signature(stage: dict) -> dict:
 
 def plan_signature(plan: dict) -> str:
     """Deterministic SHA-256 signature of a normalized ``fitq quantize`` plan for safe resume."""
+    work_dir = plan.get("work")
+    sizing_norm = plan.get("sizing")
+    if isinstance(sizing_norm, dict) and sizing_norm.get("auto_width_map") and work_dir:
+        sizing_norm = {
+            **sizing_norm,
+            "auto_width_map": _relativize_argv_for_work_dir([str(sizing_norm["auto_width_map"])], work_dir)[0],
+        }
     payload = {
         "model": str(Path(plan["model"]).resolve()),
         "model_settings": plan.get("model_settings"),
@@ -273,11 +284,11 @@ def plan_signature(plan: dict) -> str:
         **({"role_widths": plan.get("role_widths")} if plan.get("role_widths") else {}),
         "tp_safe": plan.get("tp_safe"),
         "gpus": plan.get("gpus") or [],
-        "sizing": plan.get("sizing"),
+        "sizing": sizing_norm,
         "fitq_format": plan.get("fitq_format"),
         **({"starts": plan.get("starts")} if plan.get("starts", 1) != 1 else {}),
         "out": str(Path(plan["out"]).resolve()),
-        "stages": [_normalize_stage_for_signature(s) for s in plan.get("stages", [])],
+        "stages": [_normalize_stage_for_signature(s, work_dir=work_dir) for s in plan.get("stages", [])],
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
 
@@ -890,9 +901,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             raise QuantizeError("--coverage is for MoE models only")
         eff_coverage = None
 
-    # Rounding & effort: under --fast-conversion, MoE skips H_out (onesided) + uses 128x2 Fisher while keeping
-    # full 1x routed-expert beams; Dense keeps 2-sided H_out + 128x2 Fisher and enables half-width fast beams.
-    rounding_mode = "onesided" if (fast_conversion and is_moe and a.hout is None) else "twosided"
+    # Rounding & effort: fuse H_out into fisher_sens on non-looped runs (both standard 256x4 and --fast-conversion 128x2
+    # MoE), enabling 2-sided rounding with zero separate H_out pass. Non-Fisher MoE --fast-conversion stays one-sided.
+    uses_fused_hout = bool(uses_fisher_sens and a.hout is None and (not is_looped))
+    rounding_mode = "onesided" if (fast_conversion and is_moe and a.hout is None and not uses_fused_hout) else "twosided"
     raw_effort = getattr(a, "effort", None)
     if raw_effort is not None:
         eff_effort: str | None = str(raw_effort).strip()
@@ -1051,7 +1063,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             "config": ingest_meta,
         })
 
-    # Sensitivity (1-bwd Fisher or looped fast hybrid) + optional personal-calibration
+    # Sensitivity (1-bwd Fisher with default-ON fused H_out, or looped fast hybrid) + optional personal-calibration
+    hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
+    uses_fused_personal_hout = bool(uses_fused_hout and opts.get("personalize"))
+    emit_hout_gen = (work_dir / "hout_general") if uses_fused_personal_hout else (hout_dir if uses_fused_hout else None)
+    emit_hout_pers = (work_dir / "hout_personal") if uses_fused_personal_hout else None
     sens_stages, effective_width_map = _build_all_sensitivity_stages(
         uses_fisher_sens=uses_fisher_sens, uses_looped_hybrid=uses_looped_hybrid,
         personal_data=opts.get("personalize"), personal_is_prebuilt=personal_is_prebuilt,
@@ -1063,10 +1079,11 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         seed_explicit=seed_explicit, seed_val=seed_val,
         max_host_ram_bytes=max_host_ram_bytes,
         per_expert_opt=per_expert_opt, fitq_fmt=fitq_fmt,
+        emit_hout_general=emit_hout_gen, emit_hout_personal=emit_hout_pers,
     )
     stages.extend(sens_stages)
 
-    # Joint 75/25 general+personal calibration blend for H_out and H_in (exact shared rows; MoE + Dense)
+    # Joint 75/25 general+personal calibration blend for H_in (and linear fused H_out blend when fused)
     personal_text_dir = (
         (Path(opts["personalize"]) if personal_is_prebuilt else (work_dir / "personal_calib"))
         if opts.get("personalize") else None
@@ -1078,10 +1095,16 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             general_dir=effective_text_dir, personal_dir=personal_text_dir,
             out_dir=hessian_text_dir, seed=seed_val,
         ))
+        if uses_fused_personal_hout:
+            assert emit_hout_gen is not None and emit_hout_pers is not None
+            stages.append(_build_personal_hout_blend_stage(
+                general_hout_dir=emit_hout_gen, personal_hout_dir=emit_hout_pers,
+                out_dir=hout_dir, text_dir=hessian_text_dir,
+            ))
 
-    # Stage 1: H_out statistics (skipped on MoE --fast-conversion or when precomputed --hout is provided)
-    hout_dir = Path(a.hout) if a.hout else (work_dir / "hout")
-    hout_built_here = rounding_mode == "twosided" and a.hout is None
+    # Stage 1: Standalone H_out statistics (skipped when fused into fisher_sens, one-sided, or external --hout is given)
+    hout_built_here = rounding_mode == "twosided" and a.hout is None and (not uses_fused_hout)
+    hout_produced_here = rounding_mode == "twosided" and a.hout is None
     n_est_rows = hout_rows if hout_rows is not None else eff_calib_rows
     n_layers_i = int(info.get("n_layers") or 1)
     lp_dict = lp_info if isinstance(lp_info, dict) else {}
@@ -1209,7 +1232,7 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
         conv_argv += ["--ad-cap", str(ad_cap)]
     if rounding_mode == "twosided":
         conv_argv += ["--hout", str(hout_dir)]
-        if hout_built_here:
+        if hout_produced_here:
             conv_argv += ["--hout-sums", "split"]
             if bool(a.low_disk) and not bool(a.keep_work):
                 conv_argv.append("--hout-internal")
@@ -1365,7 +1388,10 @@ def _build_plan_with_automap(a: argparse.Namespace) -> tuple[dict, dict | None]:
             else (f"1-bwd Fisher{fisher_tag}" if uses_fisher_sens else "direct allocation")
         )
     )
-    rounding_desc = "1-sided H_in (skip H_out)" if rounding_mode == "onesided" else "2-sided H_out"
+    rounding_desc = (
+        "1-sided H_in (skip H_out)" if rounding_mode == "onesided"
+        else ("fused 2-sided H_out" if uses_fused_hout else "2-sided H_out")
+    )
     beam_desc = "fast 1/2 beams" if applied_effort == "fast" else (f"{applied_effort} beams" if applied_effort else "1x beams")
     pers_tag = ", personalized" if opts.get("personalize") else ""
     fc_hint = "" if fast_conversion else "; pass --fast-conversion for faster turnaround"
@@ -1862,7 +1888,14 @@ def main(argv: list[str] | None = None) -> int:
             elif sname == "plan_map":
                 rc = _run_plan_map_stage(stage, single_gpu_env=single_gpu_env or None)
             elif sname in ("sensitivity", "sensitivity_personal") and "multi_gpu" in stage:
-                rc = _run_parallel_shard_merge(stage, extra_env=ram_env or None)
+                rc = _run_parallel_shard_merge(
+                    stage, extra_env=ram_env or None, keep_work=bool(plan.get("keep_work", False)),
+                )
+            elif sname == "blend_hout":
+                bh_argv = list(stage["argv"])
+                if not bool(plan.get("keep_work", False)) and "--prune-inputs" not in bh_argv:
+                    bh_argv.append("--prune-inputs")
+                rc = _run_stage_subprocess(stage["module"], bh_argv, extra_env=ram_env or None)
             elif sname == "hout":
                 saved_hout = state.get("hout_exec_plan")
                 try:

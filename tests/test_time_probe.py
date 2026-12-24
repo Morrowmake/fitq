@@ -225,7 +225,9 @@ def test_time_probe_dense_e2e_standard_heal_and_personalize(tmp_path: Path):
     st_full = _stages_by_name(doc_full)
     assert st_full["sensitivity"]["active"] is True
     assert "gen+pers" in st_full["sensitivity"]["mode"]
-    assert st_full["hout"]["active"] is True
+    assert "+fused H_out" in st_full["sensitivity"]["mode"]
+    assert st_full["hout"]["active"] is False
+    assert st_full["hout"]["mode"] == "fused"
     assert st_full["convert"]["active"] is True
     assert "effort=fast" in st_full["convert"]["mode"]
     assert st_full["heal"]["active"] is True
@@ -240,11 +242,11 @@ def test_time_probe_dense_e2e_standard_heal_and_personalize(tmp_path: Path):
 
 
 def test_time_probe_moe_standard_vs_fast_conversion_and_heal(tmp_path: Path):
-    """Proof: standard MoE has hout active=True; MoE --fast-conversion has hout active=False; --heal activates heal."""
+    """Proof: standard MoE and MoE --fast-conversion both fuse H_out into sensitivity (2-sided convert); --heal activates heal."""
     mdir = _make_tiny_moe(tmp_path / "moe_m", n_layers=2)
     cdir = _make_prebuilt_calib(tmp_path / "calib_moe", n_rows=6, seq_len=32, seed=33)
 
-    # Standard MoE: sensitivity=True, hout=True, convert=True, heal=False
+    # Standard MoE: sensitivity=True (+fused H_out), standalone hout=False (fused), convert=True (twosided), heal=False
     r_std = subprocess.run(
         [
             sys.executable, "-m", "fitq", "plan", str(mdir),
@@ -258,12 +260,14 @@ def test_time_probe_moe_standard_vs_fast_conversion_and_heal(tmp_path: Path):
     _assert_valid_probe_schema(doc_std)
     st_std = _stages_by_name(doc_std)
     assert st_std["sensitivity"]["active"] is True
-    assert st_std["hout"]["active"] is True
+    assert "+fused H_out" in st_std["sensitivity"]["mode"]
+    assert st_std["hout"]["active"] is False
+    assert st_std["hout"]["mode"] == "fused"
     assert st_std["convert"]["active"] is True
     assert "twosided" in st_std["convert"]["mode"]
     assert st_std["heal"]["active"] is False
 
-    # MoE --fast-conversion + --heal: sensitivity=True (128x2), hout=False, convert=True (onesided), heal=True
+    # MoE --fast-conversion + --heal: sensitivity=True (128x2+fused H_out), standalone hout=False (fused), convert=True (twosided), heal=True
     r_fast = subprocess.run(
         [
             sys.executable, "-m", "fitq", "plan", str(mdir),
@@ -278,10 +282,12 @@ def test_time_probe_moe_standard_vs_fast_conversion_and_heal(tmp_path: Path):
     st_fast = _stages_by_name(doc_fast)
     assert st_fast["sensitivity"]["active"] is True
     assert "128x2" in st_fast["sensitivity"]["mode"]
+    assert "+fused H_out" in st_fast["sensitivity"]["mode"]
     assert st_fast["hout"]["active"] is False
+    assert st_fast["hout"]["mode"] == "fused"
     assert st_fast["hout"]["estimated_s"] == 0.0
     assert st_fast["convert"]["active"] is True
-    assert "onesided" in st_fast["convert"]["mode"]
+    assert "twosided" in st_fast["convert"]["mode"]
     assert st_fast["heal"]["active"] is True
     assert st_fast["heal"]["mode"] == "resident"
     assert doc_fast["heal_vram_plan"]["weight_mode"] == "resident"
@@ -379,10 +385,10 @@ def test_planted_control_scaling_proportional_to_layers_and_rows(tmp_path: Path,
     monkeypatch.setattr(tp, "_run_probe_subprocess", _fake_subproc)
 
     opts_2l = fq_plan.parse_targeting_options(
-        fq_plan.parser().parse_args([str(mdir_2l), "--bpw", "4.0", "--sensitivity-method", "fisher"])
+        fq_plan.parser().parse_args([str(mdir_2l), "--bpw", "4.0"])
     )
     opts_6l = fq_plan.parse_targeting_options(
-        fq_plan.parser().parse_args([str(mdir_6l), "--bpw", "4.0", "--sensitivity-method", "fisher"])
+        fq_plan.parser().parse_args([str(mdir_6l), "--bpw", "4.0"])
     )
 
     res_2l_16 = tp.run_time_probe(mdir_2l, opts_2l, probe_rows=4, device="cpu", calib_specs=[str(cdir_16)])

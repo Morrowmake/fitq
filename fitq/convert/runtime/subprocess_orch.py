@@ -680,6 +680,10 @@ def run_parallel_shard_merge(
                             except (OSError, json.JSONDecodeError, TypeError, ValueError):
                                 pass
                         if skip_shard:
+                            sh_emit_h = _extract_flag_value(sh.get("argv") or [], "--emit-hout")
+                            if sh_emit_h and not (Path(sh_emit_h) / "hout_shard_manifest.json").is_file():
+                                skip_shard = False
+                        if skip_shard:
                             continue
                     env_i = dict(extra_env or {})
                     gid = sh.get("gpu")
@@ -735,11 +739,11 @@ def run_parallel_shard_merge(
         elif merge_mode == MergeMode.FOLLOW_CONSUME:
             merge_rc = _run(mod, [*merge_argv, "--follow", "--consume", "--poll-sec", "5", "--max-minutes", "0"], extra_env=extra_env)
         else:
-            eff_merge_argv = (
-                [*merge_argv, "--prune-shards"]
-                if (is_hout and not keep_work and "--merge" in merge_argv and "--prune-shards" not in merge_argv)
-                else merge_argv
-            )
+            eff_merge_argv = list(merge_argv)
+            if is_hout and not keep_work and "--merge" in eff_merge_argv and "--prune-shards" not in eff_merge_argv:
+                eff_merge_argv.append("--prune-shards")
+            elif is_sens and not keep_work and "--emit-hout" in eff_merge_argv and "--prune-hout-shards" not in eff_merge_argv:
+                eff_merge_argv.append("--prune-hout-shards")
             merge_rc = _run(mod, eff_merge_argv, extra_env=extra_env)
 
         if merge_rc == 0 and is_hout and has_valid_hout_manifest(merge_out_dir):
@@ -764,7 +768,9 @@ def run_parallel_shard_merge(
                     sens_ok = isinstance(sens_doc, dict) and bool(sens_doc.get("units"))
                 except (OSError, json.JSONDecodeError):
                     sens_ok = False
-            if sens_ok:
+            merge_emit_h = _extract_flag_value(merge_argv, "--emit-hout")
+            hout_emit_ok = (merge_emit_h is None) or has_valid_hout_manifest(Path(merge_emit_h))
+            if sens_ok and hout_emit_ok:
                 merged_res, removed = merge_out_dir.resolve(), 0
                 to_clean: list[Path] = []
                 if eff_clean_cache_dir is not None:

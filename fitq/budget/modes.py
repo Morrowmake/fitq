@@ -724,6 +724,31 @@ def build_personal_blend_stage(
     }
 
 
+def build_personal_hout_blend_stage(
+    *,
+    general_hout_dir: Path,
+    personal_hout_dir: Path,
+    out_dir: Path,
+    text_dir: Path | None = None,
+    blend_frac: float = DEFAULT_PERSONAL_HESSIAN_BLEND_FRAC,
+) -> dict[str, Any]:
+    """Build the CPU weighted-blend stage combining fused general and personal ``H_out`` directories."""
+    w_p = max(0.0, min(1.0, float(blend_frac)))
+    w_g = 1.0 - w_p
+    argv = [
+        "--blend-dirs", str(general_hout_dir), str(personal_hout_dir),
+        "--weights", f"{w_g:g},{w_p:g}",
+        "--out", str(out_dir),
+    ]
+    if text_dir is not None:
+        argv += ["--text-dir", str(text_dir)]
+    return {
+        "name": "blend_hout",
+        "module": "fitq.budget.fisher_hout",
+        "argv": argv,
+    }
+
+
 def build_personal_calibration_stages(
     *,
     personal_data: str | Path,
@@ -748,6 +773,8 @@ def build_personal_calibration_stages(
     within_layer_mode: str = DEFAULT_WITHIN_LAYER_MODE,
     eb_k0: float = DEFAULT_EB_K0,
     uses_looped_hybrid: bool = False,
+    emit_hout_dir: Path | None = None,
+    hout_sums: str = "split",
 ) -> tuple[list[dict[str, Any]], Path]:
     """Build ``ingest_personal`` (when raw text) + ``sensitivity_personal`` (1-GPU or multi-GPU shard-merge) stages."""
     import json
@@ -814,10 +841,12 @@ def build_personal_calibration_stages(
             cmd += list(extra)
         return cmd + list(offload_argv)
 
+    emit_pers_hout = (emit_hout_dir if (emit_hout_dir is not None and not uses_looped_hybrid) else None)
+    single_extra = ["--emit-hout", str(emit_pers_hout), "--hout-sums", str(hout_sums)] if emit_pers_hout is not None else None
     psens_stage: dict[str, Any] = {
         "name": "sensitivity_personal",
         "module": "fitq.budget.looped_hybrid_sens" if uses_looped_hybrid else "fitq.budget.fisher_sens",
-        "argv": _pfisher_cmd(pers_sens_dir, stage_device),
+        "argv": _pfisher_cmd(pers_sens_dir, stage_device, single_extra),
     }
     if len(gpus) > 1:
         n_g = len(gpus)
@@ -825,17 +854,23 @@ def build_personal_calibration_stages(
         for idx_g, gid in enumerate(gpus):
             sdir = pers_sens_dir / f"shard_{idx_g}"
             shard_dirs.append(str(sdir))
+            sh_extra = ["--shard", f"{idx_g}/{n_g}"]
+            if emit_pers_hout is not None:
+                sh_extra += ["--emit-hout", str(sdir / "hout"), "--hout-sums", str(hout_sums)]
             shard_specs.append({
                 "gpu": gid,
                 "out": str(sdir),
                 "shard": f"{idx_g}/{n_g}",
-                "argv": _pfisher_cmd(sdir, "cuda:0", ["--shard", f"{idx_g}/{n_g}"]),
+                "argv": _pfisher_cmd(sdir, "cuda:0", sh_extra),
             })
+        merge_argv = ["--merge", *shard_dirs, "--out", str(pers_sens_dir)]
+        if emit_pers_hout is not None:
+            merge_argv += ["--emit-hout", str(emit_pers_hout)]
         psens_stage["multi_gpu"] = {
             "mode": "shard_merge",
             "gpus": list(gpus),
             "shards": shard_specs,
-            "merge_argv": ["--merge", *shard_dirs, "--out", str(pers_sens_dir)],
+            "merge_argv": merge_argv,
         }
     stages.append(psens_stage)
     return stages, pers_sens_dir
@@ -865,6 +900,9 @@ def build_all_sensitivity_stages(
     max_host_ram_bytes: int | None,
     per_expert_opt: bool | None,
     fitq_fmt: str = "2.0-dev",
+    emit_hout_general: Path | None = None,
+    emit_hout_personal: Path | None = None,
+    hout_sums: str = "split",
 ) -> tuple[list[dict[str, Any]], str | None]:
     """Assemble general sensitivity + optional personal-calibration + ``plan_map`` stages."""
     import json
@@ -884,6 +922,8 @@ def build_all_sensitivity_stages(
             trust_remote_code=trust_remote_code, seed_explicit=seed_explicit, seed_val=seed_val,
             max_host_ram_bytes=max_host_ram_bytes, fitq_fmt=fitq_fmt,
             uses_looped_hybrid=uses_looped_hybrid,
+            emit_hout_dir=emit_hout_personal,
+            hout_sums=hout_sums,
         )
 
     base_stages: list[dict[str, Any]] = []
@@ -905,6 +945,8 @@ def build_all_sensitivity_stages(
             seed_explicit=seed_explicit, seed_val=seed_val, max_host_ram_bytes=max_host_ram_bytes,
             per_expert_opt=per_expert_opt, eff_allow_lowbit=True, fitq_fmt=fitq_fmt,
             personal_sensitivity_dir=pers_sens_dir,
+            emit_hout_dir=emit_hout_general,
+            hout_sums=hout_sums,
         )
 
     if not personal_stages or pers_sens_dir is None:

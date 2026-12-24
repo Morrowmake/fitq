@@ -126,12 +126,13 @@ def estimate_convert_eta_seconds(
         eff_st = st_override if st_override is not None else 1
         st_mult = 1.0 if eff_st <= 1 else (1.20 if eff_st == 2 else 1.60)
         # Stage breakdown (Fisher sensitivity + 2-sided H_out + trellis convert):
-        #   - MoE --fast-conversion   : 0.25x Fisher (128x2 vs 256x4) + 0 H_out + full 1x beams
+        #   - MoE default             : fused 256x4 Fisher+H_out + full 1x beams (no separate H_out pass)
+        #   - MoE --fast-conversion   : fused 128x2 Fisher+H_out + full 1x beams
         #   - Dense --fast-conversion : 2-sided H_out kept + half-width fast beams (~0.55x convert)
         if high_expert_moe:
-            sens_s, hout_s, conv_s = (0.025, 0.0, 0.37) if is_fast else (0.10, 0.15, 0.37)
+            sens_s, hout_s, conv_s = (0.04, 0.0, 0.37) if is_fast else (0.12, 0.0, 0.37)
         elif is_moe:
-            sens_s, hout_s, conv_s = (0.02, 0.0, 0.25) if is_fast else (0.08, 0.12, 0.25)
+            sens_s, hout_s, conv_s = (0.03, 0.0, 0.25) if is_fast else (0.10, 0.0, 0.25)
         else:
             sens_s, hout_s, conv_s = (0.0, 0.15, 0.22) if is_fast else (0.0, 0.15, 0.40)
         p_mult = sens_s + hout_s + conv_s * st_mult
