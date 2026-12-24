@@ -1560,7 +1560,7 @@ def main(argv=None):
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             _cur_pw[0] = max(1, int(_pw))
-            _elastic.refresh(window=_cur_pw[0], pending_count=len(pending))
+            _elastic.refresh(window=_cur_pw[0], pending_count=len(pending), pending_layers=pending)
             if _shx_prepop is not None and pending and not (work / "layers" / f"L{l:03d}.pt").exists():
                 _shx_prepop.submit(l)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
@@ -1820,6 +1820,7 @@ def main(argv=None):
                     cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(ai + 1, 1 - par, serial_receipts, streams),
                 )
             state.update(next=ai + 1, parity=1 - par)
+            _elastic.sync_pending(pending)
             _ps = prof.start("lead.assemble")
             for j in list(pending):
                 if cross_pipe:
@@ -1846,7 +1847,8 @@ def main(argv=None):
             _committer.flush()
             loop_drop(l)           # save reruns that application, and its merge needs the earlier ones' files
         t_layer.append(time.time() - t1)
-        _elastic.record_timings(cap_sec=max(0.01, time.time() - tc))
+        _elastic.sync_pending(pending)
+        _elastic.record_capture_wall(max(0.01, time.time() - tc))
         layer_prog.record(t_layer[-1], done=state["next"])
         _pstat = layer_prog.format_status(state["next"])
         log(f"{done}: {t_layer[-1]:.0f}s" + (f" ({_pstat})" if _pstat else ""))
