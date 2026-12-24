@@ -370,6 +370,41 @@ def _check_expert_completeness(tensors: dict, names: hx.Names) -> list[str]:
     return errs
 
 
+def _plan_shard_verify_schedule(
+    active_shards: list[tuple[int, Path, int, int]],
+    n_workers: int,
+    *,
+    giant_shard_bytes: int = 8 << 30,
+) -> tuple[int, list[tuple[int, Path, int, int, int]]]:
+    """Schedule multi-shard verification largest-first (LPT) and allocate ``>= 2`` inner hash threads
+    for giant shards so ``hash_ranges`` overlaps whole-shard and per-tensor SHA-256 while smaller shards
+    finish concurrently."""
+    ordered = sorted(active_shards, key=lambda item: (-int(item[2]), int(item[0])))
+    n_w = max(1, int(n_workers))
+    if len(ordered) <= 1 or n_w <= 1:
+        return 1, [(si, sp, sz, doff, n_w) for si, sp, sz, doff in ordered]
+    base_shard_workers = min(n_w, len(ordered))
+    base_inner = max(1, n_w // base_shard_workers)
+    sizes_sorted = sorted(int(item[2]) for item in ordered)
+    median_sz = sizes_sorted[len(sizes_sorted) // 2]
+    asym_thresh = max(256 << 20, 4 * median_sz) if len(ordered) >= 4 else int(giant_shard_bytes)
+    eff_thresh = min(int(giant_shard_bytes), asym_thresh)
+    plan: list[tuple[int, Path, int, int, int]] = []
+    n_boosted = 0
+    for si, sp, sz, doff in ordered:
+        inner = max(base_inner, 2) if (int(sz) >= eff_thresh) else base_inner
+        inner = min(inner, n_w)
+        if inner > base_inner:
+            n_boosted += 1
+        plan.append((si, sp, sz, doff, inner))
+    if n_boosted > 0 and base_inner == 1:
+        # LPT submits boosted (inner=2) shards first: active threads = s + min(s, n_boosted) <= n_w.
+        shard_workers = max(1, min(len(ordered), n_w - n_boosted if n_boosted <= n_w // 2 else n_w // 2))
+    else:
+        shard_workers = base_shard_workers
+    return shard_workers, plan
+
+
 def verify_target(
     target: Path | str,
     *,
@@ -814,8 +849,7 @@ def verify_target(
     ]
     want_shard_sha = check_payloads
     if len(active_shards) > 1 and n_workers > 1:
-        shard_workers = min(n_workers, len(active_shards))
-        inner_workers = max(1, n_workers // shard_workers)
+        shard_workers, shard_plan = _plan_shard_verify_schedule(active_shards, n_workers)
         with ThreadPoolExecutor(max_workers=shard_workers, thread_name_prefix="fitq-verify-shard") as spool:
             sfuts = [
                 (
@@ -826,13 +860,13 @@ def verify_target(
                         tensor_jobs_by_shard.get(si, []),
                         gap_spans_by_shard.get(si, []),
                         need_whole_sha=want_shard_sha,
-                        pool_workers=inner_workers,
+                        pool_workers=eff_inner,
                     ),
                 )
-                for si, sp, sz_s, doff_s in active_shards
+                for si, sp, sz_s, doff_s, eff_inner in shard_plan
             ]
-            for si, sfut in sfuts:
-                got_ssha, s_res, s_gaps = sfut.result()
+            shard_outcomes = sorted(((si, sfut.result()) for si, sfut in sfuts), key=lambda kv: kv[0])
+            for si, (got_ssha, s_res, s_gaps) in shard_outcomes:
                 if want_shard_sha and got_ssha != shards_meta[si].get("sha256"):
                     errors.append(
                         f"shard {shards_meta[si]['file']!r}: whole-shard SHA-256 mismatch "

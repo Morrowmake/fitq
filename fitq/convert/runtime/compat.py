@@ -15,6 +15,7 @@ Centralises the three APIs that changed across PyTorch 2.7–2.9:
 """
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Any
 
 from fitq._lazy import lazy_torch
@@ -261,13 +262,32 @@ def _amdgpu_card_free(d, hip_total: int | None = None) -> int | None:
         return None
 
 
+def unified_available_bytes() -> int | None:
+    """Memory a unified-memory GPU can still get: ``MemAvailable`` minus ``FITQ_UNIFIED_RESERVE_GIB`` (default 0).
+
+    Deliberately not the cgroup headroom: GPU allocations there are not charged to the process's cgroup, so a
+    container's memory limit bounds its host memory only. None when ``/proc/meminfo`` cannot be read."""
+    from fitq.convert import runner
+
+    try:
+        with open(runner._PROC_MEMINFO_PATH, encoding="utf-8") as f:
+            avail = next(int(ln.split()[1]) * 1024 for ln in f if ln.startswith("MemAvailable:"))
+    except (OSError, StopIteration, ValueError, IndexError):
+        return None
+    try:
+        reserve = max(0, int(float(os.environ.get("FITQ_UNIFIED_RESERVE_GIB", "")) * (1 << 30)))
+    except (ValueError, OverflowError):
+        reserve = 0
+    return max(0, avail - reserve)
+
+
 def mem_get_info(dev=None) -> tuple[int, int]:
     """torch.cuda.mem_get_info, honouring unified-memory ``MemAvailable`` and per-process memory-fraction caps.
 
     On unified-memory CUDA GPUs (such as NVIDIA GB10 / DGX Spark), ``torch.cuda.mem_get_info`` excludes
     reclaimable Linux page cache (often reporting only a few GiB free when >100 GiB is actually available).
-    On those devices this queries ``/proc/meminfo`` ``MemAvailable`` (via ``fitq.convert.runner.host_ram_status_bytes``,
-    which also honours cgroup caps) so host + GPU share one accurate memory budget.
+    On those devices this queries ``/proc/meminfo`` ``MemAvailable`` (see ``unified_available_bytes``) so host + GPU
+    share one accurate memory budget.
 
     When a caller sets ``torch.cuda.set_per_process_memory_fraction(f)``, PyTorch refuses to allocate past
     ``f * total``, so ``total = f * total`` and ``free = min(free, f * total - memory_reserved)``.
@@ -298,6 +318,9 @@ def mem_get_info(dev=None) -> tuple[int, int]:
             _, host_tot, host_avail = host_ram_status_bytes()
         except Exception:
             pass
+        unified_avail = unified_available_bytes()
+        if unified_avail is not None:
+            host_avail = unified_avail
         total = int(cuda_total) if int(cuda_total) > 0 else int(host_tot or 0)
         if host_avail is not None:
             free = min(int(host_avail), total) if total > 0 else int(host_avail)

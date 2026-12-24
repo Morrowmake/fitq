@@ -38,8 +38,8 @@ WRITE_THREADS = 4     # cap on concurrent pwrites of one writer (bounded by CPU 
 DEPTH = 3             # host buffers of a reader / writer (two held by the consumer, one in flight)
 
 
-def _read_threads() -> int:
-    """Effective reader-pool width: ``FITQ_READ_THREADS`` overrides ``READ_THREADS`` per host.
+def _read_threads(stock: int = READ_THREADS) -> int:
+    """Effective reader-pool width: ``FITQ_READ_THREADS`` overrides the pool's ``stock`` width per host.
 
     Lets an operator dial reader concurrency down on hosts that need it (small pinned-memory
     budgets, IO contention with other tenants) or up on fast disks. Unset/empty/non-integer/<1
@@ -49,8 +49,8 @@ def _read_threads() -> int:
     try:
         n = int(os.environ.get("FITQ_READ_THREADS", ""))
     except ValueError:
-        return READ_THREADS
-    return n if n >= 1 else READ_THREADS
+        return stock
+    return n if n >= 1 else stock
 
 
 def _avail_cpus() -> int:

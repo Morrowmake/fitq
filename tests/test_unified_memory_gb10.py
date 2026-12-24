@@ -8,6 +8,9 @@ import sys
 import types
 from pathlib import Path
 
+import pytest
+import torch
+
 from fitq import cli_ux, plan as fq_plan, probe as fq_probe
 from fitq.budget import memory as fq_mem
 from fitq.convert import runner as fq_runner
@@ -166,6 +169,68 @@ def test_compat_mem_get_info_uses_memavailable_on_unified_cuda(monkeypatch, tmp_
     assert total_cap == int(128 * (1 << 30) * 0.75)
     assert free_cap == total_cap - 10 * (1 << 30)
     fq_compat.clear_unified_memory_cache()
+
+
+def _fake_gpu(monkeypatch, *, name: str, integrated: bool, free_gib: int, total_gib: int, fraction: float = 1.0) -> None:
+    fq_compat.clear_unified_memory_cache()
+    cuda = types.SimpleNamespace(
+        current_device=lambda: 0,
+        get_device_properties=lambda d: types.SimpleNamespace(
+            name=name, total_memory=total_gib * (1 << 30), is_integrated=integrated),
+        mem_get_info=lambda d: (free_gib * (1 << 30), total_gib * (1 << 30)),
+        get_per_process_memory_fraction=lambda d: fraction,
+        memory_reserved=lambda d: 0,
+    )
+    monkeypatch.setattr(fq_compat, "torch", types.SimpleNamespace(
+        cuda=cuda, version=types.SimpleNamespace(hip=None, cuda="13.0"),
+        device=lambda *a: types.SimpleNamespace(type="cuda", index=0)))
+
+
+@pytest.fixture()
+def container_40gib(monkeypatch, tmp_path: Path):
+    """A 128 GiB machine with 116 GiB available, seen from a container limited to 40 GiB with 30 GiB charged."""
+    _patch_meminfo(monkeypatch, _write_fake_meminfo(tmp_path, total_gib=128, avail_gib=116), tmp_path)
+    for attr, gib in (("_CGROUP_V2_MAX_PATH", 40), ("_CGROUP_V2_CUR_PATH", 30)):
+        (tmp_path / attr).write_text(str(gib * (1 << 30)), encoding="ascii")
+        monkeypatch.setattr(fq_runner, attr, tmp_path / attr)
+    for env in ("FITQ_UNIFIED_RESERVE_GIB", "FITQ_MAX_HOST_RAM_BYTES", "FITQ_RAM_COUNT_RECLAIMABLE_CACHE"):
+        monkeypatch.delenv(env, raising=False)
+    yield
+    fq_compat.clear_unified_memory_cache()
+
+
+def test_container_limit_does_not_shrink_unified_gpu_memory(monkeypatch, container_40gib):
+    """The limit bounds host memory only: a unified GPU still has the machine's MemAvailable, minus the optional reserve."""
+    gib = 1 << 30
+    _fake_gpu(monkeypatch, name="NVIDIA GB10", integrated=True, free_gib=6, total_gib=128)
+    assert fq_runner.available_host_ram_bytes() == 10 * gib   # the host budget keeps the limit
+    assert fq_compat.mem_get_info(0) == (116 * gib, 128 * gib)
+    for raw, free in (("16", 100), ("200", 0), ("", 116), ("abc", 116), ("-4", 116), ("inf", 116)):
+        monkeypatch.setenv("FITQ_UNIFIED_RESERVE_GIB", raw)
+        assert fq_compat.mem_get_info(0) == (free * gib, 128 * gib), raw
+    monkeypatch.setenv("FITQ_UNIFIED_RESERVE_GIB", "16")
+    _fake_gpu(monkeypatch, name="NVIDIA GB10", integrated=True, free_gib=6, total_gib=128, fraction=0.5)
+    assert fq_compat.mem_get_info(0) == (64 * gib, 64 * gib)   # the per-process fraction still caps it
+
+
+def test_container_limit_does_not_shrink_unified_backward_batch(monkeypatch, container_40gib):
+    """The sensitivity stage's backward batch is sized from the same figure; an explicit value still wins."""
+    from fitq.budget.sens_fast import choose_fisher_bwd_bs
+
+    monkeypatch.delenv("FITQ_FISHER_BWD_BS", raising=False)
+    kw = dict(dev=torch.device("cuda"), S=2048, huge_layer_vram=True, max_layer_bytes=5 << 30,
+              vram_total_bytes=128 << 30, unified_override=True)
+    assert choose_fisher_bwd_bs(**kw) == 8
+    monkeypatch.setenv("FITQ_UNIFIED_RESERVE_GIB", "60")
+    assert choose_fisher_bwd_bs(**kw) == 4
+    assert choose_fisher_bwd_bs(**kw, avail_host_ram_bytes=10 << 30) == 1
+
+
+def test_discrete_gpu_ignores_unified_settings(monkeypatch, container_40gib):
+    """A GPU with its own memory keeps the driver's figure, whatever the host or the reserve says."""
+    monkeypatch.setenv("FITQ_UNIFIED_RESERVE_GIB", "16")
+    _fake_gpu(monkeypatch, name="NVIDIA GeForce RTX 5090", integrated=False, free_gib=30, total_gib=32)
+    assert fq_compat.mem_get_info(0) == (30 * (1 << 30), 32 * (1 << 30))
 
 
 def test_unified_memory_budget_does_not_double_count():
