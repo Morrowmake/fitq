@@ -1706,7 +1706,9 @@ class WorkerCoordinator:
                     pfx_t, ctx_t = self.arch.layer_prefix(l), self.ctx
                 else:
                     _ml, _kp = self.arch.mtp_records
-                    pfx_t, ctx_t = self.st.drafting["prefix"] + _kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a)
+                    _no_mtp_h = bool(self.hsrc is not None and self.hsrc.fisher_hout_no_mtp())
+                    pfx_t = self.st.drafting["prefix"] + _kp
+                    ctx_t = _mtp_ctx(self.ctx, self.mtp_choice, self.a, force_onesided=_no_mtp_h)
                 tp_w = plan_expert_tap_chunks(E, self.a.tap_chunk, self.a.expert_chunk, ctx_t, pfx_t, self.st.experts_module)
                 taps = [f"t{c0:04d}" for c0, _, _ in tp_w]
                 keys_of = {f"t{c0:04d}": ks for c0, _, ks in tp_w}
@@ -1744,7 +1746,12 @@ class WorkerCoordinator:
                         else:
                             self.clear_layer()
                             blk = self.arch.build_mtp()
-                            hm_w = self.hsrc.mtp(packed_dense=True) if self.hsrc is not None else {"dense": None, "experts": None}
+                            _no_mtp_h = bool(self.hsrc is not None and self.hsrc.fisher_hout_no_mtp())
+                            hm_w = (
+                                self.hsrc.mtp(packed_dense=True)
+                                if (self.hsrc is not None and not _no_mtp_h)
+                                else {"dense": None, "experts": None}
+                            )
                             hx = hm_w["experts"]
                             exb = self.arch.experts(self.arch.mtp_layer(blk))
                             ml, kp = self.arch.mtp_records
@@ -1753,7 +1760,10 @@ class WorkerCoordinator:
                                 triu=hm_w.get("dense_triu"),
                             )
                             del hm_w
-                            args = (ml, self.st.drafting["prefix"] + kp, "MTP", kp, _mtp_ctx(self.ctx, self.mtp_choice, self.a))
+                            args = (
+                                ml, self.st.drafting["prefix"] + kp, "MTP", kp,
+                                _mtp_ctx(self.ctx, self.mtp_choice, self.a, force_onesided=_no_mtp_h),
+                            )
                     except InputError:
                         if (self.work / "layers" / f"{name}.pt").exists():
                             calls = None

@@ -609,9 +609,15 @@ def role_checks(a, moe: bool) -> None:
         raise SystemExit(f"--ad-cap {ad_cap}: must be >= 0 (0 = off / unlimited)")
 
 
-def _mtp_ctx(ctx, mtp_choice, a):
+def _mtp_ctx(ctx, mtp_choice, a, *, force_onesided: bool = False):
     """Shared MTP LayerCtx for both lead and expert-worker paths: applies --mtp choice, clears trunk-only
-    role/width/protect/moe_keep overrides, matches effective_moe_experts(a), and starts with fresh signs_done."""
+    role/width/protect/moe_keep overrides, matches effective_moe_experts(a), and starts with fresh signs_done.
+    When ``force_onesided`` is True (fused fisher H_out without ``mtp.pt``), forces one-sided rounding for MTP."""
+    extra = (
+        {"twosided": False, "dense_twosided": False, "experts_twosided": False}
+        if force_onesided
+        else {"experts_twosided": effective_moe_experts(a) == "twosided"}
+    )
     return dataclasses.replace(
         ctx,
         choice=mtp_choice,
@@ -619,9 +625,9 @@ def _mtp_ctx(ctx, mtp_choice, a):
         role_choice={},
         width_choice={},
         protect=None,
-        experts_twosided=effective_moe_experts(a) == "twosided",
         moe_keep=0,
         signs_done=set(),
+        **extra,
     )
 
 

@@ -652,6 +652,15 @@ class HoutSource:
         self._cached_layer = None
         self._cached_unpacked = None
 
+    def fisher_hout_no_mtp(self) -> bool:
+        """True when this fused ``fisher_hutchinson`` H_out directory intentionally omits ``mtp.pt``."""
+        return bool(
+            self.manifest
+            and self.manifest.get("estimator") == "fisher_hutchinson"
+            and (self.manifest.get("labels") or {}).get("mtp") is None
+            and "mtp.pt" not in (self.manifest.get("files") or {})
+        )
+
     def mtp(self, *, packed_dense=False) -> dict:
         """Output statistics of the MTP block (<root>/mtp.pt, same layout as a layer file)."""
         if self.legacy:
