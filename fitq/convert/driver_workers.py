@@ -1926,6 +1926,15 @@ class WorkerCoordinator:
                         idle0 = None
                         idle_sleep = 0.02
                         continue
+                if (not self.a.record_to and self.a.vision not in ("exact", "omit", "int8", "plain8", "int8row")
+                        and (self.capd / "VISION.dshards" / "manifest.json").is_file()):
+                    from fitq.convert.vision_cache import work_vision_chunks
+                    self.clear_layer()
+                    if work_vision_chunks(self.arch, self.a, self.shared_store_cls("VISION", lead=False),
+                                          self.capd / "VISION.dshards", self.sig, self.log, dev=self.dev):
+                        idle0 = None
+                        idle_sleep = 0.02
+                        continue
                 did = False
                 cap_yield = (
                     (lambda _r=e_role, _pc=e_pending_cnt: worker_should_yield_for_capture(

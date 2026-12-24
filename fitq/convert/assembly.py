@@ -1284,8 +1284,9 @@ def assemble_and_write(
                 out_set.add(p)
             return out_set
 
-        from fitq.convert.vision_cache import VisionRecordCache
+        from fitq.convert.vision_cache import PreQuantizedVisionIndex, VisionRecordCache
         vision_cache = VisionRecordCache(file_names, spill_dir=tdir / ".vision_cache")
+        pre_vision = PreQuantizedVisionIndex(work / "layers" / "VISION.parts", sig=sig, mode=a.vision)
 
         def main_records(file_names_fn):
             """--write-procs > 1: records outside the work-directory files (WritePool handles file sources)."""
@@ -1324,13 +1325,15 @@ def assemble_and_write(
                                 k, verify_bytes=(not w.verify_prepacked), consume=True,
                             )
                         else:
-                            if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
-                                from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
-                                vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
-                                vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
-                            raw_v = vision_records(
-                                k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
-                            )
+                            raw_v = pre_vision.pop(k)
+                            if raw_v is None:
+                                if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
+                                    from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
+                                    vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
+                                    vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
+                                raw_v = vision_records(
+                                    k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
+                                )
                             yield from vision_cache.store(k, raw_v)
                     else:
                         exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
@@ -1489,6 +1492,7 @@ def assemble_and_write(
                 finally:
                     w.abort()
         finally:
+            pre_vision.close()
             vision_cache.close()
     clock.progress(complete=not partial)
     if not partial:

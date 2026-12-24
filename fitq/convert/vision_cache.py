@@ -179,3 +179,206 @@ class VisionRecordCache:
         if self._spill_created and self.spill_dir is not None and self.spill_dir.is_dir():
             shutil.rmtree(self.spill_dir, ignore_errors=True)
             self._spill_created = False
+
+
+VISION_SHARDS_INDEX = "index.json"
+_VISION_CHUNK_SIZE = 4
+
+
+def collect_sharded_vision_names(arch: Any, st: Any, a: Any) -> list[str]:
+    """Return sorted 2D ``.weight`` vision tensor names eligible for multi-GPU trellis pre-quantization."""
+    mode = str(getattr(a, "vision", "exact") or "exact")
+    if mode in ("exact", "omit", "int8", "plain8", "int8row"):
+        return []
+    out: list[str] = []
+    for k in sorted(getattr(arch.ck, "map", ())):
+        role, kind = st.classify(k)
+        if role == "vision" and kind == "exact" and k.endswith(".weight"):
+            out.append(k)
+    return out
+
+
+def _build_vision_rots(a: Any, dev: Any):
+    from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
+
+    vdev = dev if dev is not None else (
+        a.device
+        if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:")
+        else ("cuda" if torch.cuda.is_available() else "cpu")
+    )
+    return Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
+
+
+def _encode_vision_chunk(arch: Any, a: Any, names: list[str], rots: Any) -> dict[str, list[Any]]:
+    from fitq.convert.cli_args import effective_starts, vision_records
+
+    starts = effective_starts(a)
+    mode = str(a.vision)
+    out: dict[str, list[Any]] = {}
+    with torch.no_grad():
+        for k in names:
+            out[k] = vision_records(k, arch.ck.get(k), mode, rots=rots, starts=starts)
+    return out
+
+
+@torch.no_grad()
+def work_vision_chunks(arch: Any, a: Any, store: Any, vision_cap_dir: Path | str, sig: str, log, dev: Any = None, who: str = "worker") -> bool:
+    """Card worker helper: claim and encode open vision tensor chunks posted under ``vision_cap_dir``."""
+    import json
+    import time
+
+    from fitq.convert.runtime.workers import is_claimable
+
+    d = Path(vision_cap_dir)
+    mp = d / "manifest.json"
+    if not mp.is_file():
+        return False
+    try:
+        man = json.loads(mp.read_text())
+    except (OSError, json.JSONDecodeError):
+        return False
+    if man.get("sig") != sig:
+        return False
+    chunks: dict[str, list[str]] = man.get("chunks") or {}
+    keys = list(man.get("keys") or chunks.keys())
+    open_keys = [k for k in keys if is_claimable(store.dir / f"{k}.claim", store.dir / f"{k}.pt")]
+    if not open_keys:
+        return False
+    rots = _build_vision_rots(a, dev)
+    did = False
+    try:
+        for key in open_keys:
+            if not mp.is_file():
+                break
+            if (store.dir / f"{key}.pt").exists():
+                continue
+            if not store.claim(key) or (store.dir / f"{key}.pt").exists():
+                continue
+            t0 = time.time()
+            store.before()
+            got = _encode_vision_chunk(arch, a, chunks[key], rots)
+            store.save(key, got)
+            log(f"{who}: VISION chunk {key} ({len(chunks[key])} tensors, {time.time() - t0:.1f}s)")
+            did = True
+    finally:
+        del rots
+        if dev is not None and str(dev).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    return did
+
+
+@torch.no_grad()
+def prequantize_vision_sharded(
+    arch: Any,
+    st: Any,
+    a: Any,
+    store: Any,
+    vision_cap_dir: Path | str,
+    sig: str,
+    log,
+    *,
+    dev: Any = None,
+    chunk_size: int = _VISION_CHUNK_SIZE,
+) -> Path | None:
+    """Lead coordinator: shard packed vision-tower encoding across all live worker GPUs before ``phase=write``."""
+    import json
+    import time
+
+    from fitq.convert.runtime.atomic import atomic_write_json
+
+    names = collect_sharded_vision_names(arch, st, a)
+    if len(names) <= 1:
+        return None
+    cs = max(1, int(chunk_size))
+    chunks: dict[str, list[str]] = {}
+    keys: list[str] = []
+    for idx, i0 in enumerate(range(0, len(names), cs)):
+        key = f"v{idx:05d}"
+        keys.append(key)
+        chunks[key] = names[i0 : i0 + cs]
+
+    idx_path = store.dir / VISION_SHARDS_INDEX
+    if idx_path.is_file():
+        try:
+            old = json.loads(idx_path.read_text())
+            if old.get("sig") == sig and old.get("mode") == str(a.vision) and all(
+                (store.dir / f"{k}.pt").is_file() for k in keys
+            ):
+                return store.dir
+        except (OSError, json.JSONDecodeError):
+            pass
+
+    t_all = time.time()
+    vcap = Path(vision_cap_dir)
+    vcap.mkdir(parents=True, exist_ok=True)
+    atomic_write_json(vcap / "manifest.json", {"sig": sig, "mode": str(a.vision), "keys": keys, "chunks": chunks})
+    rots = _build_vision_rots(a, dev)
+    claim = getattr(store, "claim", None)
+    deferred: list[str] = []
+    try:
+        for key in keys:
+            if (store.dir / f"{key}.pt").exists():
+                continue
+            if claim is not None:
+                if claim(key) and not (store.dir / f"{key}.pt").exists():
+                    store.before()
+                    store.save(key, _encode_vision_chunk(arch, a, chunks[key], rots))
+                else:
+                    deferred.append(key)
+            else:
+                store.before()
+                store.save(key, _encode_vision_chunk(arch, a, chunks[key], rots))
+        for key in deferred:
+            got_list = store.wait(key, [key], poll_sec=0.5)
+            if got_list is None:
+                store.before()
+                store.save(key, _encode_vision_chunk(arch, a, chunks[key], rots))
+    finally:
+        shutil.rmtree(vcap, ignore_errors=True)
+        del rots
+        if dev is not None and str(dev).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
+    name_to_key = {k: ck for ck, ks in chunks.items() for k in ks}
+    atomic_write_json(idx_path, {"sig": sig, "mode": str(a.vision), "tensors": name_to_key})
+    log(f"  vision ({a.vision}): {len(names)} tensors encoded across workers in {time.time() - t_all:.1f}s")
+    return store.dir
+
+
+class PreQuantizedVisionIndex:
+    """Lazy reader for vision tensors pre-encoded into ``work/layers/VISION.parts``."""
+
+    def __init__(self, parts_dir: Path | str, *, sig: str, mode: str):
+        import json
+
+        self.dir = Path(parts_dir)
+        self._map: dict[str, str] = {}
+        self._loaded: dict[str, dict[str, list[Any]]] = {}
+        idx_p = self.dir / VISION_SHARDS_INDEX
+        if idx_p.is_file():
+            try:
+                doc = json.loads(idx_p.read_text())
+                if doc.get("sig") == sig and doc.get("mode") == str(mode):
+                    self._map = dict(doc.get("tensors") or {})
+            except (OSError, json.JSONDecodeError):
+                self._map = {}
+
+    def pop(self, name: str) -> list[Any] | None:
+        key = self._map.pop(name, None)
+        if key is None:
+            return None
+        bucket = self._loaded.get(key)
+        if bucket is None:
+            p = self.dir / f"{key}.pt"
+            if not p.is_file():
+                return None
+            bucket = torch.load(p, map_location="cpu", weights_only=False)
+            self._loaded[key] = bucket
+        recs = bucket.pop(name, None)
+        if not bucket:
+            self._loaded.pop(key, None)
+        return recs
+
+    def close(self) -> None:
+        self._loaded.clear()
+        self._map.clear()
