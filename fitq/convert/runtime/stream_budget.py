@@ -444,8 +444,9 @@ def reclaim_dead_parity_streams(
     """
     if keep_work or not streams:
         return 0
-    from fitq.convert.runtime.streamio import punch
+    from fitq.convert.runtime.streamio import punch, tmpfs_keep_warm
 
+    single_parity_bytes = sum(int(getattr(st_obj, "nbytes", 0) or 0) for st_obj in streams.values())
     reclaimed = 0
     dead_p = int(dead_parity)
     live_p = 1 - dead_p
@@ -456,6 +457,10 @@ def reclaim_dead_parity_streams(
         for par in parities:
             p = st_obj.path(par)
             if not p.is_file():
+                continue
+            # Keep ping-pong tmpfs pages warm when roomy (avoiding per-layer zero-fault + i_rwsem stalls);
+            # always punch pool when drop_pool_both=True since pool is permanently retired.
+            if not (drop_pool_both and name == "pool") and tmpfs_keep_warm(p, single_parity_bytes):
                 continue
             before = file_allocated_bytes(p)
             if punch(p):
@@ -477,8 +482,16 @@ def should_reclaim_input_inflight(
 
     Only enabled when at least one active stream spans >= 2 batches (a single-batch stream reaches 2x
     peak before batch 0 completes anyway, so post-commit parity reclaim suffices without breaking retry).
+    Skipped on roomy ``tmpfs`` mounts where keeping both parities warm avoids per-batch ``fallocate``
+    inode-lock stalls while still protecting tight ``tmpfs`` mounts.
     """
     if not (low_disk and not keep_work and not record_to and streams):
+        return False
+    from fitq.convert.runtime.streamio import tmpfs_keep_warm
+
+    single_parity_bytes = sum(int(getattr(st_obj, "nbytes", 0) or 0) for st_obj in streams.values())
+    paths = [st_obj.path(0) for st_obj in streams.values() if hasattr(st_obj, "path")]
+    if paths and all(p.exists() and tmpfs_keep_warm(p, single_parity_bytes) for p in paths):
         return False
     for name, st_obj in streams.items():
         bs_s = max(1, int(long_bs if name == "long" else calib_bs))
@@ -529,9 +542,11 @@ def build_capshard_stream_receipts(
 ) -> dict[str, Any] | None:
     """Package per-slice ``StreamDigest`` receipts already produced by sharded capture partials."""
     by_name: dict[str, list[list[Any]]] = {}
+    trimmed_names: set[str] = set()
     for part in parts:
         j = int(part.get("slice", -1))
         recs = part.get("receipts") or {}
+        trimmed_names.update(part.get("trimmed_receipts") or ())
         for name, val in recs.items():
             if name not in plan or name not in streams or j < 0 or j >= len(plan[name]):
                 continue
@@ -545,11 +560,14 @@ def build_capshard_stream_receipts(
     for name, slist in by_name.items():
         st_obj = streams[name]
         slist.sort(key=lambda item: item[0])
-        out[name] = {
+        rec_entry: dict[str, Any] = {
             "slices": slist,
             "nbytes": int(st_obj.nbytes),
             "n_rows": int(st_obj.N),
         }
+        if name in trimmed_names:
+            rec_entry["trimmed"] = True
+        out[name] = rec_entry
     return {"step": int(step), "parity": int(parity), "streams": out}
 
 
@@ -660,12 +678,27 @@ def verify_active_streams_for_resume(
             slices = entry.get("slices") or []
             if not slices:
                 raise SystemExit(f"resuming {ctx_desc}: stream {p} has empty committed receipt")
+            is_trimmed = bool(entry.get("trimmed", False))
+            sl_trim = None
+            tok_bytes = row_bytes // max(1, int(st_obj.h[0].shape[1])) if hasattr(st_obj, "h") else 0
+            if is_trimmed:
+                from fitq.convert.runtime.streamio import digest_stream_rows, stream_valid_seq_lens
+
+                sl_trim = stream_valid_seq_lens(st_obj)
+                if sl_trim is None:
+                    raise SystemExit(
+                        f"resuming {ctx_desc}: stream {p} has trimmed receipt but no active valid_mask; "
+                        f"convert again in a new work directory"
+                    )
             for r0, end_row, want in slices:
                 r0_i, end_i = int(r0), int(end_row)
                 if not (0 <= r0_i <= end_i <= int(st_obj.N)):
                     raise SystemExit(f"resuming {ctx_desc}: stream {p} has out-of-range receipt rows [{r0_i}, {end_i})")
-                span_b = (end_i - r0_i) * row_bytes
-                got = _digest_file_span(p, r0_i * row_bytes, span_b, str(want))
+                if is_trimmed:
+                    got = digest_stream_rows(p, r0_i, end_i, row_bytes, tok_bytes, str(want), seq_lens=sl_trim)
+                else:
+                    span_b = (end_i - r0_i) * row_bytes
+                    got = _digest_file_span(p, r0_i * row_bytes, span_b, str(want))
                 if got != str(want):
                     raise SystemExit(
                         f"resuming {ctx_desc}: stream {p} failed integrity check for rows [{r0_i}, {end_i}) "

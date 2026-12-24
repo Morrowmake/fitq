@@ -778,17 +778,27 @@ def _make_table_row_reader(arch, k: str, dev: str):
         ):
             from fitq.format.blockfp import dequant_torch
 
-            def _read_rows(r0: int, r1: int, _src=blk_src, _dev=dev):
-                d_np, s_np, ts = _src.raw_bytes(None, slice(r0, r1))
+            def _prefetch_blk_cuda(r0: int, r1: int, _src=blk_src):
+                return _src.raw_bytes(None, slice(r0, r1))
+
+            def _to_chunk_blk_cuda(raw, _src=blk_src, _dev=dev):
+                d_np, s_np, ts = raw
                 d_t = torch.from_numpy(d_np).to(_dev)
                 s_t = torch.from_numpy(s_np).to(_dev)
                 return dequant_torch(_src.kind, d_t, s_t, ts=ts, elem=_src.elem, check_finite=True)
 
+            def _read_rows(r0: int, r1: int):
+                return _to_chunk_blk_cuda(_prefetch_blk_cuda(r0, r1))
+
+            _read_rows.prefetch_cpu = _prefetch_blk_cuda
+            _read_rows.to_chunk = _to_chunk_blk_cuda
             return _read_rows
 
         def _read_rows_blk(r0: int, r1: int, _src=blk_src):
             return torch.from_numpy(_src.values(None, slice(r0, r1)))
 
+        _read_rows_blk.prefetch_cpu = _read_rows_blk
+        _read_rows_blk.to_chunk = lambda x: x
         return _read_rows_blk
 
     mm = arch.ck.memmap(k)
@@ -798,6 +808,8 @@ def _make_table_row_reader(arch, k: str, dev: str):
         t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
         return t.view(torch.bfloat16) if _dt == "BF16" else t
 
+    _read_rows_mm.prefetch_cpu = _read_rows_mm
+    _read_rows_mm.to_chunk = lambda x: x
     return _read_rows_mm
 
 
@@ -958,7 +970,10 @@ def encode_tables(
                     for s_idx, (r0, r1) in enumerate(ranges):
                         stripe_items.append((k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir))
                 can_share_stripes = multi_gpu and hasattr(os, "pwrite")
+                if worker_state is None and stripe_items:
+                    log(f"tables: encoding {len(large_meta)} large table(s) ({len(stripe_items)} stripes total)")
                 readers: dict[str, object] = {}
+                role_lbl = "lead" if worker_state is None else "worker"
                 for k, key, R, d, s_idx, r0, r1, data_key, s_path, d_path, s_dir in _table_jobs(
                     stripe_items, tstore.dir, shared=can_share_stripes, worker_state=worker_state,
                     lock_name=".table-stripe-locks",
@@ -968,6 +983,7 @@ def encode_tables(
                     if pt_path.exists() or stripes.receipt(s_dir, s_idx, (r0, r1), identity) is not None:
                         continue
                     tstore.before()
+                    t_st = time.time()
                     if k not in readers:
                         readers[k] = _make_table_row_reader(arch, k, dev)
                     hashes = [hashlib.sha256(), hashlib.sha256()]
@@ -977,16 +993,39 @@ def encode_tables(
                     )
                     stripes.receipt(s_dir, s_idx, (r0, r1), identity, [h.hexdigest() for h in hashes])
                     stripes_done_here += 1
+                    n_tot_st = len(plans[k][1])
+                    n_done_st = sum(1 for _ in s_dir.glob("s*.done"))
+                    log(f"{role_lbl}: table {key} stripe {s_idx + 1}/{n_tot_st} ({n_done_st}/{n_tot_st} done, {time.time() - t_st:.1f}s)")
                 if worker_state is None:
-                    for k, key, R, d, data_key, s_path, d_path, s_dir in large_meta:
+                    pending_large = [
+                        item for item in large_meta
+                        if not (tstore.dir / f"{item[1]}.pt").exists()
+                    ]
+                    t_fin = time.time()
+                    digests: dict[str, str] = {}
+                    if len(pending_large) > 1:
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        def _digest_one(item):
+                            k_i, _key_i, R_i, _d_i, _dk_i, sp_i, dp_i, sd_i = item
+                            ident_i, rng_i, rb_i = plans[k_i]
+                            return k_i, stripes.checked_digest(sd_i, ident_i, rng_i, (sp_i, dp_i), (2, rb_i), R_i)
+
+                        with ThreadPoolExecutor(max_workers=min(len(pending_large), 4), thread_name_prefix="fitq-tbl-sha") as dpool:
+                            for k_i, dig_i in dpool.map(_digest_one, pending_large):
+                                digests[k_i] = dig_i
+                    for k, key, R, d, data_key, s_path, d_path, s_dir in pending_large:
                         pt_path = tstore.dir / f"{key}.pt"
-                        if pt_path.exists():
-                            continue
                         identity, ranges, row_b = plans[k]
+                        pre_dig = digests.get(k)
                         trec = finalize_disk_table_record(
                             k, (R, d), c, scale_path=s_path, data_path=d_path, role="table", names=file_names,
-                            verified_digest=lambda: stripes.checked_digest(
-                                s_dir, identity, ranges, (s_path, d_path), (2, row_b), R),
+                            verified_digest=(
+                                (lambda _d=pre_dig: _d)
+                                if pre_dig is not None
+                                else (lambda _sd=s_dir, _id=identity, _rg=ranges, _sp=s_path, _dp=d_path, _rb=row_b, _R=R:
+                                      stripes.checked_digest(_sd, _id, _rg, (_sp, _dp), (2, _rb), _R))
+                            ),
                         )
                         tstore.save(key, trec)
                         dp_tmp = tstore.dir / f"{key}.pt.diskparts.{os.getpid()}.tmp"
@@ -997,6 +1036,8 @@ def encode_tables(
                         shutil.rmtree(s_dir, ignore_errors=True)
                         del trec
                         encoded += 1
+                    if pending_large:
+                        log(f"tables: verified & finalized {len(pending_large)} large table(s) in {time.time() - t_fin:.1f}s")
 
             # 2. Regular/small tables (< 512 MiB packed): original per-table path
             for k in _table_jobs(small_tables, tstore.dir, shared=shared_small, worker_state=worker_state):
@@ -1243,8 +1284,9 @@ def assemble_and_write(
                 out_set.add(p)
             return out_set
 
-        from fitq.convert.vision_cache import VisionRecordCache
+        from fitq.convert.vision_cache import PreQuantizedVisionIndex, VisionRecordCache
         vision_cache = VisionRecordCache(file_names, spill_dir=tdir / ".vision_cache")
+        pre_vision = PreQuantizedVisionIndex(work / "layers" / "VISION.parts", sig=sig, mode=a.vision)
 
         def main_records(file_names_fn):
             """--write-procs > 1: records outside the work-directory files (WritePool handles file sources)."""
@@ -1283,13 +1325,15 @@ def assemble_and_write(
                                 k, verify_bytes=(not w.verify_prepacked), consume=True,
                             )
                         else:
-                            if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
-                                from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
-                                vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
-                                vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
-                            raw_v = vision_records(
-                                k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
-                            )
+                            raw_v = pre_vision.pop(k)
+                            if raw_v is None:
+                                if vision_rots is None and a.vision not in ("int8", "int8row", "plain8"):
+                                    from fitq.format.hadamard import DEFAULT_ROT_IN_MAX_20, Rotations
+                                    vdev = a.device if getattr(a, "device", None) in ("cpu", "cuda", "mps") or str(getattr(a, "device", "")).startswith("cuda:") else ("cuda" if torch.cuda.is_available() else "cpu")
+                                    vision_rots = Rotations(int(getattr(a, "seed", 0)), vdev, DEFAULT_ROT_IN_MAX_20, None)
+                                raw_v = vision_records(
+                                    k, arch.ck.get(k), a.vision, rots=vision_rots, starts=effective_starts(a),
+                                )
                             yield from vision_cache.store(k, raw_v)
                     else:
                         exact_role = "mtp" if role in ("mtp_experts", "mtp_fc") else role
@@ -1448,6 +1492,7 @@ def assemble_and_write(
                 finally:
                     w.abort()
         finally:
+            pre_vision.close()
             vision_cache.close()
     clock.progress(complete=not partial)
     if not partial:

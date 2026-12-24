@@ -26,7 +26,7 @@ import time
 from typing import Callable
 
 from fitq.convert.runtime.atomic import atomic_write_json
-from fitq.convert.runtime.workers import live_workers
+from fitq.convert.runtime.workers import gpu_pcie_root_group, live_workers
 
 ELASTIC_STATE_FILE = "elastic_sched.json"
 DEFAULT_STEAL_GRACE_SEC = 2.0
@@ -190,6 +190,52 @@ def worker_should_yield_for_capture(
     return bool(has_open_capture_fn())
 
 
+def select_topology_balanced_pids(
+    lead_pid: int,
+    lead_root: str,
+    worker_entries: list[dict],
+    cap_gpus: int,
+) -> tuple[tuple[int, ...], tuple[int, ...]]:
+    """Partition ``lead_pid`` + ``worker_entries`` into ``(capture_pids, round_pids)`` balanced across PCIe root ports.
+
+    Spreads PCIe-bandwidth-heavy capture ranks evenly across PLX switches / CPU root complexes
+    (e.g. 2 GPUs on switch 0 + 2 GPUs on switch 1 instead of packing all 4 onto switch 0).
+    Falls back to deterministic ``t_start`` order when topology metadata is absent or single-root.
+    """
+    ordered = [e for e in worker_entries if int(e["pid"]) != int(lead_pid)]
+    cap_w = max(0, int(cap_gpus) - 1)
+    if cap_w <= 0 or cap_w >= len(ordered):
+        cap_pids = (int(lead_pid), *(int(e["pid"]) for e in ordered[:cap_w]))
+        rnd_pids = tuple(int(e["pid"]) for e in ordered[cap_w:])
+        return cap_pids, rnd_pids
+
+    buckets: dict[str, list[int]] = {}
+    for e in ordered:
+        r = str(e.get("pcie_root") or "")
+        buckets.setdefault(r, []).append(int(e["pid"]))
+    distinct_roots = {r for r in buckets if r} | ({lead_root} if lead_root else set())
+    if len(distinct_roots) < 2:
+        cap_pids = (int(lead_pid), *(int(e["pid"]) for e in ordered[:cap_w]))
+        rnd_pids = tuple(int(e["pid"]) for e in ordered[cap_w:])
+        return cap_pids, rnd_pids
+
+    counts: dict[str, int] = {r: 0 for r in buckets}
+    if lead_root:
+        counts[lead_root] = counts.get(lead_root, 0) + 1
+    chosen: list[int] = []
+    root_order = list(buckets.keys())
+    while len(chosen) < cap_w:
+        avail_roots = [r for r in root_order if buckets[r]]
+        if not avail_roots:
+            break
+        best_r = min(avail_roots, key=lambda r: (counts.get(r, 0), root_order.index(r)))
+        chosen.append(buckets[best_r].pop(0))
+        counts[best_r] = counts.get(best_r, 0) + 1
+    chosen_set = set(chosen)
+    rnd_pids = tuple(int(e["pid"]) for e in ordered if int(e["pid"]) not in chosen_set)
+    return (int(lead_pid), *chosen), rnd_pids
+
+
 class ElasticScheduler:
     """Lead-side adaptive capture/round GPU role partitioner with EMA timing feedback."""
 
@@ -200,6 +246,7 @@ class ElasticScheduler:
         *,
         enabled: bool = True,
         lead_pid: int | None = None,
+        lead_pcie_root: str | None = None,
         idle_min: float = 5.0,
         ema_alpha: float = 0.35,
         live_workers_fn: Callable[[Path, float], list[dict]] | None = None,
@@ -209,6 +256,7 @@ class ElasticScheduler:
         self.sig = str(sig)
         self.enabled = bool(enabled and elastic_sched_enabled())
         self.lead_pid = int(os.getpid() if lead_pid is None else lead_pid)
+        self.lead_pcie_root = str(gpu_pcie_root_group() if lead_pcie_root is None else lead_pcie_root)
         self.idle_min = max(1.0, float(idle_min))
         self.ema_alpha = min(0.9, max(0.05, float(ema_alpha)))
         self._live_workers_fn = live_workers_fn or (lambda w, m: live_workers(w, m))
@@ -216,13 +264,15 @@ class ElasticScheduler:
         self._cap_ema: float | None = None
         self._round_ema: float | None = None
         self._last_plan: ElasticPlan | None = None
+        self._opened_at: dict[int, float] = {}
+        self._last_done_at: float | None = None
 
     @property
     def last_plan(self) -> ElasticPlan | None:
         return self._last_plan
 
     def record_timings(self, *, cap_sec: float | None = None, round_sec: float | None = None) -> None:
-        """Update exponential moving averages of per-layer capture and rounding wall times."""
+        """Update exponential moving averages of per-layer capture and rounding work (card-seconds)."""
         a = self.ema_alpha
         if cap_sec is not None and cap_sec > 0.0:
             self._cap_ema = float(cap_sec) if self._cap_ema is None else (a * float(cap_sec) + (1.0 - a) * self._cap_ema)
@@ -231,15 +281,48 @@ class ElasticScheduler:
                 float(round_sec) if self._round_ema is None else (a * float(round_sec) + (1.0 - a) * self._round_ema)
             )
 
+    def record_capture_wall(self, cap_wall_sec: float) -> None:
+        """Convert one layer's capture wall time into split-invariant card-seconds and update ``_cap_ema``."""
+        if cap_wall_sec <= 0.0:
+            return
+        cap_g = max(1, int(self._last_plan.cap_gpus)) if self._last_plan is not None else 1
+        self.record_timings(cap_sec=float(cap_wall_sec) * float(cap_g))
+
+    def sync_pending(self, pending_layers: list[int] | tuple[int, ...], *, now: float | None = None) -> None:
+        """Track newly opened and freshly assembled pending layers to feed split-invariant ``_round_ema``."""
+        t_now = float(time.monotonic() if now is None else now)
+        cur = {int(l) for l in pending_layers}
+        finished = sorted(l for l in self._opened_at if l not in cur)
+        if finished:
+            rnd_g = (
+                max(1, int(self._last_plan.round_gpus or self._last_plan.n_gpus))
+                if self._last_plan is not None
+                else 1
+            )
+            n_fin = len(finished)
+            for l in finished:
+                opened = self._opened_at.pop(l)
+                base_t = max(opened, self._last_done_at) if self._last_done_at is not None else opened
+                dt_wall = max(0.01, (t_now - base_t) / float(n_fin))
+                self.record_timings(round_sec=dt_wall * float(rnd_g))
+            self._last_done_at = t_now
+        for l in sorted(cur):
+            self._opened_at.setdefault(l, t_now)
+        if not cur:
+            self._last_done_at = None
+
     def refresh(
         self,
         *,
         window: int,
         pending_count: int,
+        pending_layers: list[int] | tuple[int, ...] | None = None,
         workers: list[dict] | None = None,
         persist: bool = True,
     ) -> ElasticPlan:
         """Recompute and optionally publish the elastic role partition for the current fleet state."""
+        if pending_layers is not None:
+            self.sync_pending(pending_layers)
         w_entries = list(self._live_workers_fn(self.work, self.idle_min) if workers is None else workers)
         w_entries.sort(key=lambda e: (float(e.get("t_start", 0.0)), int(e["pid"])))
         worker_pids = [int(e["pid"]) for e in w_entries if int(e["pid"]) != self.lead_pid]
@@ -274,9 +357,9 @@ class ElasticScheduler:
                     pending_count=pend, window=win,
                 )
             else:
-                cap_w = max(0, c_gpus - 1)
-                cap_pids = (self.lead_pid, *worker_pids[:cap_w])
-                rnd_pids = tuple(worker_pids[cap_w:])
+                cap_pids, rnd_pids = select_topology_balanced_pids(
+                    self.lead_pid, self.lead_pcie_root, w_entries, c_gpus,
+                )
                 why = "ema_balanced" if (self._cap_ema is not None and self._round_ema is not None) else "default_split"
                 plan = ElasticPlan(
                     enabled=True, n_gpus=n_gpus, cap_gpus=len(cap_pids), round_gpus=len(rnd_pids),

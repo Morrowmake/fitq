@@ -453,11 +453,7 @@ def main(argv=None):
         a.rot_in_sharded_max = None
     else:
         a.rot_in_sharded_max = validate_rot_in_sharded_max(getattr(a, "rot_in_sharded_max", DEFAULT_SHARDED_ROT_IN_MAX))
-    rots = Rotations(
-        a.seed, dev, a.rot_in_max, a.rot_out_max,
-        tp_div=1, tp_spec=st.caps.tp_spec,
-        max_block_in_sharded=a.rot_in_sharded_max,
-    )
+    rots = Rotations(a.seed, dev, a.rot_in_max, a.rot_out_max, tp_div=1, tp_spec=st.caps.tp_spec, max_block_in_sharded=a.rot_in_sharded_max)
 
     # ---- signature of everything that determines the result (content hashes only: no machine path, SPEC Q9)
     from fitq.convert.sources import pathfree
@@ -469,16 +465,16 @@ def main(argv=None):
         log(f"CUT CHECKPOINT (TRIM.json): trunk = layers 0-{trim['layers'] - 1} of {trim['of']}; drafting layer "
             f"{trim['of'] if trim['mtp'] else 'none'}, head and output statistics on layer {trim['layers'] - 1}'s "
             f"output: an engine-check file, NOT the model (meta.trim)")
+    if not a.worker:
+        from fitq.convert.runtime.build import start_background_prebuild
+        start_background_prebuild(dev, log=log)
     t_sum = time.time()
     _sha_threads = int(a.threads) if a.worker else max(int(a.threads), min(16, get_affinity_cpu_count()))
     model_files = arch.ck.files_sha256(work / "model_files.json", _sha_threads)
     log(f"weight files: sha256 of {len(model_files)} files ({time.time() - t_sum:.0f}s)")
     model_sums = None
     from fitq.convert.sources import _mask_sha256
-    from fitq.text.kl_mask import (
-        kl_mask_sha256 as _kl_mask_sha256,
-        load_or_infer_kl_mask as _load_or_infer_kl_mask,
-    )
+    from fitq.text.kl_mask import kl_mask_sha256 as _kl_mask_sha256, load_or_infer_kl_mask as _load_or_infer_kl_mask
     _hout_kl_mode = getattr(a, "hout_kl_mask", "auto")
     _exp_km = None
     if a.rounding != "onesided" and _hout_kl_mode == "auto":
@@ -744,12 +740,7 @@ def main(argv=None):
                               ),
                               experts_optional=exp_opt)
             atexit.register(hsrc.close)
-            _fh_no_mtp = bool(
-                hsrc.manifest
-                and hsrc.manifest.get("estimator") == "fisher_hutchinson"
-                and (hsrc.manifest.get("labels") or {}).get("mtp") is None
-                and "mtp.pt" not in (hsrc.manifest.get("files") or {})
-            )
+            _fh_no_mtp = hsrc.fisher_hout_no_mtp()
             if role not in (RunRole.LEAD_RECORD, RunRole.WORKER):
                 prior_read = (state.get("hout") or {}).get("files_read")
                 hsrc.verify_available(
@@ -1560,7 +1551,7 @@ def main(argv=None):
             else:
                 _pw = a.pipeline if a.pipeline else max(2, len(live_workers(work, max(1.0, a.lead_claim_idle_min))) + 1)
             _cur_pw[0] = max(1, int(_pw))
-            _elastic.refresh(window=_cur_pw[0], pending_count=len(pending))
+            _elastic.refresh(window=_cur_pw[0], pending_count=len(pending), pending_layers=pending)
             if _shx_prepop is not None and pending and not (work / "layers" / f"L{l:03d}.pt").exists():
                 _shx_prepop.submit(l)
             pipeline_wait(pending, _pw, lead_work, lead_assemble, lead_idle)
@@ -1820,6 +1811,7 @@ def main(argv=None):
                     cap_coord.last_stream_receipts if shards else build_serial_stream_receipts(ai + 1, 1 - par, serial_receipts, streams),
                 )
             state.update(next=ai + 1, parity=1 - par)
+            _elastic.sync_pending(pending)
             _ps = prof.start("lead.assemble")
             for j in list(pending):
                 if cross_pipe:
@@ -1846,7 +1838,8 @@ def main(argv=None):
             _committer.flush()
             drop_loop_state(work, l, capd)   # save reruns that application, and its merge needs the earlier ones' files
         t_layer.append(time.time() - t1)
-        _elastic.record_timings(cap_sec=max(0.01, time.time() - tc))
+        _elastic.sync_pending(pending)
+        _elastic.record_capture_wall(max(0.01, time.time() - tc))
         layer_prog.record(t_layer[-1], done=state["next"])
         _pstat = layer_prog.format_status(state["next"])
         log(f"{done}: {t_layer[-1]:.0f}s" + (f" ({_pstat})" if _pstat else ""))
@@ -1893,7 +1886,7 @@ def main(argv=None):
     # hidden states, rounded by role with the MTP code whatever --bits is
     if ends_too and arch.has_mtp and mtp_choice is not None and not (work / "layers" / "MTP.pt").exists():
         set_phase(RunPhase.MTP)
-        ctx_m = _mtp_ctx(ctx, mtp_choice, a)
+        ctx_m = _mtp_ctx(ctx, mtp_choice, a, force_onesided=_fh_no_mtp)
         m = arch.build_mtp()
         exm = arch.experts(arch.mtp_layer(m))
         ml, kp = arch.mtp_records   # record layer field (-1 for 'mtp.' names) and the module prefix of its layer
@@ -1987,6 +1980,11 @@ def main(argv=None):
                                 sig=sig, long_stream=streams.get("long"), long_bs=long_bs)
             atomic_write_json(work / "layers" / "HEAD.done", {"sig": sig, "done": True})
             state["head_done"] = True
+            if a.expert_workers and a.vision not in ("exact", "omit", "int8", "plain8", "int8row"):
+                from fitq.convert.vision_cache import prequantize_vision_sharded
+                prequantize_vision_sharded(
+                    arch, st, a, SharedChunkStore("VISION", lead=True), capd / "VISION.dshards", sig, log, dev=dev,
+                )
             set_phase(RunPhase.TABLES if tables else RunPhase.WRITE)
     else:
         ends = {"records": [], "stats": {}}

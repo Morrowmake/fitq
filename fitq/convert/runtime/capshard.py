@@ -574,6 +574,7 @@ def cross_slice_pool_met(
     stop_at: int | None,
     *,
     cache: dict,
+    wait_for_siblings: bool = True,
 ) -> bool:
     """True iff verified cross-slice lower-bound counts guarantee the serial recorder already met ``stop_at``.
 
@@ -617,16 +618,20 @@ def cross_slice_pool_met(
         return lb_b
 
     _scan_base()
-    # On pool batch 0 with k > 1, wait for any actively running sibling slices (live "busy" claims) to
-    # finish base_counts so fast GPUs never silently time out after 2s and spill surplus pool shards.
-    # Deadlock-free when k > num_gpus (only waits on slices with a live busy claim) and 0ms in serial tests.
-    if batch_no == 0 and k > 1 and len(base_map) < k and d.is_dir():
+    # On pool batch 0 with k > 1, wait for actively running sibling slices ONLY when wait_for_siblings is True
+    # (e.g. last_pool_layer where early-stopping skips the pool forward pass itself, or explicit env override).
+    # On intermediate trunk layers (L0..L-2), every slice must run all pool forward batches anyway to advance
+    # the pool stream, so blocking fast GPUs in sleep() wastes ~60-85 GPU-s/layer for negligible spill savings.
+    raw_sync = os.environ.get("FITQ_BASE_COUNTS_SYNC_TIMEOUT", "").strip()
+    try:
+        env_timeout = float(raw_sync) if raw_sync else None
+    except ValueError:
+        env_timeout = None
+    do_wait = (env_timeout is not None and env_timeout > 0) or (env_timeout is None and wait_for_siblings)
+    if do_wait and batch_no == 0 and k > 1 and len(base_map) < k and d.is_dir():
         from fitq.convert.runtime.workers import claim_owner
 
-        try:
-            sync_timeout = float(os.environ.get("FITQ_BASE_COUNTS_SYNC_TIMEOUT", "180.0"))
-        except ValueError:
-            sync_timeout = 180.0
+        sync_timeout = float(env_timeout) if env_timeout is not None else 180.0
         t_wait = time.monotonic()
         while len(base_map) < k and (time.monotonic() - t_wait) < sync_timeout:
             if int(_cur_base_lb().min()) >= int(stop_at):
@@ -1983,22 +1988,14 @@ def outputs_intact(d, plan, streams):
             if end != stop and not (name == "pool" and plan.get("last_pool_layer")):
                 return False
             row_bytes = stream.nbytes // stream.N
-            from fitq.convert.runtime.streamio import StreamDigest
+            tok_bytes = row_bytes // max(1, int(stream.h[0].shape[1]))
+            from fitq.convert.runtime.streamio import digest_stream_rows, stream_valid_seq_lens
 
-            h = StreamDigest.from_receipt(want)
-            use_stream_tree = h is not None
-            if h is None:
-                h = hashlib.sha256()
-            read_chunk = (32 << 20) if use_stream_tree else (4 << 20)
-            with stream.path(par).open("rb") as f:
-                f.seek(start * row_bytes)
-                left = (end - start) * row_bytes
-                while left:
-                    data = f.read(min(left, read_chunk))
-                    if not data:
-                        return False
-                    h.update(data)
-                    left -= len(data)
-            if h.hexdigest() != want:
+            tr_set = set(part.get("trimmed_receipts") or ())
+            sl = stream_valid_seq_lens(stream) if name in tr_set else None
+            if name in tr_set and sl is None:
+                return False
+            got = digest_stream_rows(stream.path(par), start, end, row_bytes, tok_bytes, str(want), seq_lens=sl)
+            if got != want:
                 return False
     return True

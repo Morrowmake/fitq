@@ -22,8 +22,10 @@ from __future__ import annotations
 import ctypes
 import errno
 import hashlib
+import mmap
 import os
 import queue
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from enum import Enum
@@ -92,10 +94,151 @@ def compute_valid_seq_lens(valid_mask: torch.Tensor | None, seq_len: int) -> lis
     lens = torch.where(has_any, S - first_from_end, torch.zeros_like(first_from_end)).tolist()
     return None if all(l == S for l in lens) else [int(l) for l in lens]
 
+
+def stream_valid_seq_lens(st, *, align: int = 64) -> list[int] | None:
+    """Return cached ``align``-rounded active sequence lengths per row for ``st``, or ``None`` if full-width.
+
+    Matches ``compute_trimmed_seq_len(..., align=align)`` so trimmed ``RowReader`` / ``RowWriter`` I/O
+    transfers, hashes, and stores only active prefix tokens (0-bit exact for causal models).
+    """
+    if os.environ.get("FITQ_TRIM_PAD", "1").strip().lower() in _TMPFS_DISABLED:
+        return None
+    vm = getattr(st, "valid_mask", None)
+    if vm is None or not hasattr(st, "h"):
+        return None
+    S = int(st.h[0].shape[1])
+    al = max(1, int(align))
+    cache = getattr(st, "_fitq_valid_seq_lens_cache", None)
+    key = (id(vm), S, al)
+    if isinstance(cache, tuple) and len(cache) == 2 and cache[0] == key:
+        return cache[1]
+    raw = compute_valid_seq_lens(vm, S)
+    if raw is None:
+        out = None
+    else:
+        aligned = [0 if l <= 0 else min(S, ((l + al - 1) // al) * al) for l in raw]
+        out = None if all(l == S for l in aligned) else aligned
+    try:
+        st._fitq_valid_seq_lens_cache = (key, out)
+    except Exception:
+        pass
+    return out
+
+
+def digest_stream_rows(
+    path,
+    r0: int,
+    r1: int,
+    row_bytes: int,
+    tok_bytes: int,
+    want: str,
+    *,
+    seq_lens: list[int] | None = None,
+) -> str | None:
+    """Recompute the committed receipt digest over rows ``[r0, r1)`` (full-row or ``seq_lens``-trimmed)."""
+    from pathlib import Path as _Path
+
+    h = StreamDigest.from_receipt(want)
+    use_stream_tree = h is not None
+    if h is None:
+        h = hashlib.sha256()
+    read_chunk = (32 << 20) if use_stream_tree else (4 << 20)
+    with _Path(path).open("rb") as f:
+        if seq_lens is None:
+            f.seek(int(r0) * int(row_bytes))
+            left = (int(r1) - int(r0)) * int(row_bytes)
+            while left > 0:
+                data = f.read(min(left, read_chunk))
+                if not data:
+                    return None
+                h.update(data)
+                left -= len(data)
+        else:
+            for row in range(int(r0), int(r1)):
+                left = int(seq_lens[row]) * int(tok_bytes)
+                if left <= 0:
+                    continue
+                f.seek(row * int(row_bytes))
+                while left > 0:
+                    data = f.read(min(left, read_chunk))
+                    if not data:
+                        return None
+                    h.update(data)
+                    left -= len(data)
+    return h.hexdigest()
+
 CALLS_AHEAD = 2       # recorded calls loaded ahead of the tap
 CACHE_SHARE = 0.25    # a written stream file above this share of the available memory is not kept cached (RowWriter)
 _PUNCH = 0x01 | 0x02  # FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE
+_TMPFS_MAGIC = 0x01021994
+_TMPFS_DISABLED = frozenset({"0", "off", "false", "no"})
+_TMPFS_WARM_MIN_BYTES = 64 << 20  # only skip hole-punching on large (>= 64 MiB) tmpfs streams
 _END = object()
+
+
+def _tmpfs_mmap_enabled() -> bool:
+    return os.environ.get("FITQ_TMPFS_MMAP", "1").strip().lower() not in _TMPFS_DISABLED
+
+
+def is_tmpfs_fd(fd: int) -> bool:
+    """True on Linux when open descriptor ``fd`` resides on a ``tmpfs`` filesystem (e.g. ``/dev/shm``)."""
+    if not sys.platform.startswith("linux") or fd < 0:
+        return False
+    try:
+        fn = ctypes.CDLL(None, use_errno=True).fstatfs
+        fn.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        fn.restype = ctypes.c_int
+        buf = (ctypes.c_long * 16)()
+        if fn(int(fd), buf) != 0:
+            return False
+        return int(buf[0]) == _TMPFS_MAGIC
+    except (OSError, AttributeError):
+        return False
+
+
+def is_tmpfs_path(path) -> bool:
+    """True on Linux when ``path`` resides on a ``tmpfs`` filesystem."""
+    if not sys.platform.startswith("linux"):
+        return False
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return False
+    try:
+        return is_tmpfs_fd(fd)
+    finally:
+        os.close(fd)
+
+
+def tmpfs_keep_warm(path_or_fd, extra_bytes: int, *, min_bytes: int = _TMPFS_WARM_MIN_BYTES) -> bool:
+    """True when a large ``tmpfs`` stream has ample ``/dev/shm`` AND cgroup RAM headroom to keep pages warm.
+
+    Skipping ``fallocate(PUNCH_HOLE)`` on large (>= 64 MiB) roomy ``tmpfs`` streams eliminates per-layer
+    4 KiB page zero-fault storms and ``inode->i_rwsem`` serialization across multi-GPU capture slices,
+    while automatically falling back to hole-punching whenever ``tmpfs`` or cgroup RAM headroom is tight.
+    """
+    if not _tmpfs_mmap_enabled() or int(extra_bytes) < int(min_bytes):
+        return False
+    if isinstance(path_or_fd, int):
+        if not is_tmpfs_fd(path_or_fd):
+            return False
+        try:
+            stv = os.fstatvfs(path_or_fd)
+        except OSError:
+            return False
+    else:
+        if not is_tmpfs_path(path_or_fd):
+            return False
+        try:
+            stv = os.statvfs(path_or_fd)
+        except OSError:
+            return False
+    total = int(stv.f_blocks) * int(stv.f_frsize)
+    avail = int(stv.f_bavail) * int(stv.f_frsize)
+    need = max(8 << 30, 3 * max(1, int(extra_bytes)))
+    if not (total > 0 and avail >= need and (avail / total) >= 0.30):
+        return False
+    return _mem_available() >= need
 _IS_HIP = bool(getattr(torch.version, "hip", None))
 
 
@@ -392,6 +535,9 @@ class RowReader:
                 self.fd = os.open(path, os.O_RDONLY)
         else:
             self.fd = os.open(path, os.O_RDONLY)
+        self._is_tmpfs = is_tmpfs_fd(self.fd)
+        if self._is_tmpfs:
+            self.drop = False
         if self.reclaim_consumed:
             st_blk = int(getattr(os.fstat(self.fd), "st_blksize", 4096) or 4096)
             self._reclaim_blk = max(4096, st_blk)
@@ -399,7 +545,8 @@ class RowReader:
         else:
             self._reclaim_blk = 4096
             self._reclaim_cursor = 0
-        _advise(self.fd, 0, 0, "SEQUENTIAL")
+        if not self._is_tmpfs:
+            _advise(self.fd, 0, 0, "SEQUENTIAL")
         self.free, self.ready, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         for _ in range(min(DEPTH, len(self.batches))):
             self.free.put(_host(bs * (carry.size if self.compact else self.rowb), self.cuda))
@@ -587,13 +734,43 @@ class RowWriter:
         want_digest = (rows is not None) if compute_digest is None else bool(compute_digest)
         self.digest = StreamDigest() if (want_digest and carry is None) else None
         self.end_row = r0
-        self.punched = punch(path) if rows is None else punch(path, *self.span)
-        self.drop = N * self.rowb > CACHE_SHARE * _mem_available()   # the whole file's bytes are written either way
+        self._mm: mmap.mmap | None = None
+        self._mm_mv: memoryview | None = None
+        self._mm_base: int = 0
+        self._is_tmpfs = is_tmpfs_path(path)
+        keep_warm = self._is_tmpfs and tmpfs_keep_warm(path, N * self.rowb)
+        self.punched = False if keep_warm else (punch(path) if rows is None else punch(path, *self.span))
+        self.drop = False if self._is_tmpfs else (N * self.rowb > CACHE_SHARE * _mem_available())
         self.behind: list = []   # (offset, bytes) of the last batches written (drop)
-        self.fd = os.open(path, os.O_WRONLY)
+        use_mmap = bool(self._is_tmpfs and _tmpfs_mmap_enabled() and (r1 > r0) and self.rowb > 0)
+        if use_mmap:
+            try:
+                self.fd = os.open(path, os.O_RDWR)
+            except OSError:
+                use_mmap = False
+                self.fd = os.open(path, os.O_WRONLY)
+        else:
+            self.fd = os.open(path, os.O_WRONLY)
+        if use_mmap:
+            span_off = r0 * self.rowb
+            span_len = (r1 - r0) * self.rowb
+            page = mmap.ALLOCATIONGRANULARITY
+            mm_off = (span_off // page) * page
+            mm_len = (span_off - mm_off) + span_len
+            try:
+                if os.fstat(self.fd).st_size >= mm_off + mm_len:
+                    self._mm = mmap.mmap(self.fd, mm_len, access=mmap.ACCESS_WRITE, offset=mm_off)
+                    self._mm_mv = memoryview(self._mm)
+                    self._mm_base = mm_off
+            except OSError:
+                self._mm = None
+                self._mm_mv = None
+                self._mm_base = 0
         self._state = _WriterState.OPEN
         wt = _write_threads() if write_threads is None else max(1, int(write_threads))
-        self._write_pool = ThreadPoolExecutor(wt, thread_name_prefix="rowwrite") if wt > 1 else None
+        # Lock-free tmpfs mmap writes need no per-slice thread pool unless packing non-compact carry rows.
+        need_pool = wt > 1 and (self._mm_mv is None or (self.carry is not None and not self.compact))
+        self._write_pool = ThreadPoolExecutor(wt, thread_name_prefix="rowwrite") if need_pool else None
         self.free, self.work, self.stop = queue.Queue(), queue.Queue(), threading.Event()
         self.err: BaseException | None = None
         for _ in range(min(DEPTH, -(-(r1 - r0) // bs))):
@@ -601,8 +778,20 @@ class RowWriter:
         self.th = threading.Thread(target=self._write, name="rowwriter", daemon=True)
         self.th.start()
 
+    def _write_one(self, mv: memoryview, off: int) -> None:
+        if self._mm_mv is not None:
+            rel = off - self._mm_base
+            self._mm_mv[rel : rel + len(mv)] = mv
+            return
+        _pwrite_full(self.fd, mv, off)
+
     def _pwrite_disjoint(self, jobs: list[tuple[memoryview, int]]) -> None:
         if not jobs:
+            return
+        if self._mm_mv is not None:
+            for mv, off in jobs:
+                rel = off - self._mm_base
+                self._mm_mv[rel : rel + len(mv)] = mv
             return
         if self._write_pool is not None and len(jobs) > 1:
             futs = [self._write_pool.submit(_pwrite_full, self.fd, mv, off) for mv, off in jobs]
@@ -644,7 +833,7 @@ class RowWriter:
                         def _pack_and_write(start_off: int) -> None:
                             row_buf = memoryview(bytearray(self.carry.size))
                             self.carry.write((off + start_off) // self.rowb, mv[start_off : start_off + self.rowb], row_buf)
-                            _pwrite_full(self.fd, row_buf, off + start_off)
+                            self._write_one(row_buf, off + start_off)
 
                         futs = [self._write_pool.submit(_pack_and_write, start) for start in range(0, n, self.rowb)]
                         for f in futs:
@@ -652,7 +841,7 @@ class RowWriter:
                     else:
                         for start in range(0, n, self.rowb):
                             self.carry.write((off+start)//self.rowb, mv[start:start+self.rowb], compact)
-                            _pwrite_full(self.fd, compact, off+start)
+                            self._write_one(compact, off+start)
                 elif self.seq_lens is not None:
                     i0 = off // self.rowb
                     if self.digest is not None and i0 != self.end_row:
@@ -678,7 +867,10 @@ class RowWriter:
                             raise ValueError("non-contiguous capture stream")
                         self.digest.update(mv)
                         self.end_row += n // self.rowb
-                    self._pwrite_disjoint([(mv[a:b], off + a) for a, b in _pieces(n)])
+                    if self._mm_mv is not None:
+                        self._write_one(mv, off)
+                    else:
+                        self._pwrite_disjoint([(mv[a:b], off + a) for a, b in _pieces(n)])
                 self.free.put(buf)
                 if self.drop:   # start the writeback of the batch before; drop the one written DEPTH batches ago
                     drop_span = n_rows * self.rowb if self.seq_lens is not None else n
@@ -737,6 +929,18 @@ class RowWriter:
         else:
             self.work.put((i0 * self.rowb, n, buf, ev))
 
+    def _close_mmap(self) -> None:
+        if self._mm_mv is not None:
+            try:
+                self._mm_mv.release()
+            finally:
+                self._mm_mv = None
+        if self._mm is not None:
+            try:
+                self._mm.close()
+            finally:
+                self._mm = None
+
     def close(self):
         if self._state != _WriterState.OPEN:
             return
@@ -747,6 +951,7 @@ class RowWriter:
         if self._write_pool is not None:
             self._write_pool.shutdown(wait=True)
             self._write_pool = None
+        self._close_mmap()
         if self.drop and self.err is None and self.fd >= 0:
             _advise(self.fd, *self.span, "DONTNEED")   # the rest's writeback started, clean pages dropped
         if self.fd >= 0:
@@ -767,6 +972,7 @@ class RowWriter:
                 if self._write_pool is not None:
                     self._write_pool.shutdown(wait=True)
                     self._write_pool = None
+                self._close_mmap()
                 if self.fd >= 0:
                     fd, self.fd = self.fd, -1
                     os.close(fd)

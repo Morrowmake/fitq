@@ -443,3 +443,86 @@ def align_chunk_and_fwd_bs(
     if c > f:
         c = max(f, (c // f) * f)
     return c, f
+
+
+def should_drop_fisher_read_cache(
+    arch,
+    *,
+    max_host_ram_bytes: int | None = None,
+    avail_host_ram_bytes: int | None = None,
+) -> bool:
+    """Decide whether ``fisher_sens`` should issue ``POSIX_FADV_DONTNEED`` after safetensors reads.
+
+    Evicting whole safetensors shards from the OS page cache is counterproductive whenever:
+      - ``--expert-source mmap`` shares routed experts through the OS page cache across GPUs/chunks;
+      - host-side memmapped tables (PLE / Engram) reside inside the same checkpoint shards; or
+      - the checkpoint fits comfortably inside available host RAM (``<= 50%``), since multi-chunk
+        forward+backward sweeps re-read every layer ``2 * n_chunks`` times across all shards.
+    Tight-RAM runs on massive non-mmap checkpoints (``> 50%`` of available RAM) keep eviction enabled.
+    """
+    raw = os.environ.get("FITQ_FISHER_DROP_READ_CACHE", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if getattr(arch, "expert_source", "copy") == "mmap":
+        return False
+    if getattr(arch, "ple_layers", None) or getattr(arch, "engram_layout", None) is not None:
+        return False
+    ck = getattr(arch, "ck", None)
+    if ck is None or not hasattr(ck, "total_weight_bytes"):
+        return True
+    ckpt_b = int(ck.total_weight_bytes())
+    if ckpt_b <= 0:
+        return False
+    avail_ram = avail_host_ram_bytes
+    if avail_ram is None:
+        from fitq.convert.runner import available_host_ram_bytes
+
+        avail_ram = available_host_ram_bytes(fallback=None, use_sysconf_fallback=True)
+    if max_host_ram_bytes is not None and int(max_host_ram_bytes) > 0:
+        avail_ram = int(max_host_ram_bytes) if avail_ram is None else min(int(avail_ram), int(max_host_ram_bytes))
+    if avail_ram is not None and int(avail_ram) > 0:
+        return ckpt_b > int(avail_ram * 0.50)
+    return True
+
+
+def accum_dense_dot_gpu(
+    dense_dot_gpu: dict[tuple[str, str], torch.Tensor],
+    sp: str,
+    uid_k: str,
+    p_i: int,
+    n_probes: int,
+    bs_cur: int,
+    gf: torch.Tensor,
+    dy: torch.Tensor,
+) -> None:
+    """Accumulate per-row FP64 probe dot product on-device (eliminates per-linear D2H sync)."""
+    row_sum = (gf * dy).sum(dim=-1, dtype=torch.float64).reshape(bs_cur, -1).sum(dim=1)
+    key = (sp, uid_k)
+    buf = dense_dot_gpu.get(key)
+    if buf is None:
+        buf = dense_dot_gpu[key] = torch.zeros((n_probes, bs_cur), dtype=torch.float64, device=row_sum.device)
+    buf[p_i].add_(row_sum)
+
+
+def flush_dense_dot_gpu(
+    dense_dot_gpu: dict[tuple[str, str], torch.Tensor],
+    a_unit_by_spec: dict[str, dict[str, "np.ndarray"]],
+    col0: int,
+    col1: int,
+) -> None:
+    """Copy accumulated per-unit FP64 probe inner products to host in a single batched D2H transfer."""
+    if not dense_dot_gpu:
+        return
+    keys = list(dense_dot_gpu.keys())
+    vals = [dense_dot_gpu[k] for k in keys]
+    if len(vals) == 1:
+        host_arr = vals[0].detach().cpu().numpy()
+        sp, uid_k = keys[0]
+        a_unit_by_spec[sp][uid_k][:, col0:col1] += host_arr
+    else:
+        stacked = torch.stack(vals, dim=0).detach().cpu().numpy()
+        for idx, (sp, uid_k) in enumerate(keys):
+            a_unit_by_spec[sp][uid_k][:, col0:col1] += stacked[idx]
+    dense_dot_gpu.clear()

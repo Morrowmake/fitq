@@ -188,7 +188,9 @@
     }
   },
   "tp_sharding": {
-    "col_sharded": [],
+    "col_sharded": [
+      "self_attn.g_proj"
+    ],
     "row_sharded": [],
     "replicated": [
       "self_attn.sparse_indexer_q",
