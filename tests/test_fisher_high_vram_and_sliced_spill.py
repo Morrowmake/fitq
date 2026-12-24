@@ -116,15 +116,15 @@ def test_24gb_and_48gb_discrete_defaults_100pct_unchanged(tmp_path: Path, monkey
     dev_cuda = torch.device("cuda", 0)
     gib = 1 << 30
 
-    # Exact min(4 GiB, 10% VRAM) threshold on 16/24/32/48/64 GiB discrete GPUs (independent of tight vs ample RAM).
+    # Exact 10% VRAM threshold on 16/24/32 GiB and 15% VRAM (<=12 GiB) on 48/64 GiB discrete GPUs.
     # Each row at S=2048, P=4, carry_w=16384, elem_b=2 is 256 MiB (0.25 GiB).
     cases = [
         # (vram_gib, rows_stay_gpu, rows_stage_cpu)
         (16, 6, 7),    # 10% = 1.6 GiB -> 1.50 GiB <= 1.6 < 1.75 GiB
         (24, 9, 10),   # 10% = 2.4 GiB -> 2.25 GiB <= 2.4 < 2.50 GiB
         (32, 12, 13),  # 10% = 3.2 GiB -> 3.00 GiB <= 3.2 < 3.25 GiB
-        (48, 16, 17),  # min(4 GiB, 4.8 GiB) = 4.0 GiB -> 4.00 GiB <= 4.0 < 4.25 GiB
-        (64, 16, 17),  # min(4 GiB, 6.4 GiB) = 4.0 GiB -> 4.00 GiB <= 4.0 < 4.25 GiB
+        (48, 28, 29),  # 15% = 7.2 GiB -> 7.00 GiB <= 7.2 < 7.25 GiB
+        (64, 38, 39),  # 15% = 9.6 GiB -> 9.50 GiB <= 9.6 < 9.75 GiB
     ]
     for vram_g, stay_r, stage_r in cases:
         for avail_g in (32, 72, 256):

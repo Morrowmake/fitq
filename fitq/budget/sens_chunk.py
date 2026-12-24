@@ -266,6 +266,8 @@ def should_stage_g_cur_on_cpu(
     if huge_layer_vram:
         return True
     if vram_tot is not None and vram_tot > 0:
+        if vram_tot >= (48 << 30):
+            return g_cur_b > min(_HIGH_VRAM_GCUR_GPU_CAP_BYTES, int(vram_tot * 0.15))
         return g_cur_b > min(4 << 30, int(vram_tot * 0.10))
     return g_cur_b > (4 << 30)
 

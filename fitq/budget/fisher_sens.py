@@ -1398,8 +1398,8 @@ def run_fisher_sensitivity(
                 W_head_dev = W_head.to(dev) if offload_head else W_head
                 head_dW_dev = (head_dW.to(dev) if (offload_head and head_dW is not None) else head_dW)
                 G_cur = torch.zeros(
-                    (n_probes, Bc, Sc, int(arch.W)), dtype=dtype,
-                    device=(torch.device("cpu") if g_cur_cpu else dev),
+                    ((Bc, n_probes, Sc, int(arch.W)) if g_cur_cpu else (n_probes, Bc, Sc, int(arch.W))),
+                    dtype=dtype, device=(torch.device("cpu") if g_cur_cpu else dev),
                 )
                 for i in range(0, Bc, bwd_bs):
                     j = min(Bc, i + bwd_bs)
@@ -1418,7 +1418,7 @@ def run_fisher_sensitivity(
                         (dx_fin,) = torch.autograd.grad(
                             h_fin, (h_last_req,), grad_outputs=g_fin[p_idx], retain_graph=(p_idx < n_probes - 1),
                         )
-                        G_cur[p_idx, i:j, :Si].copy_(dx_fin)
+                        (G_cur[i:j, p_idx, :Si] if g_cur_cpu else G_cur[p_idx, i:j, :Si]).copy_(dx_fin)
                         del dx_fin
                     del h_last_req, h_fin, g_fin
                 del h_last, W_head_dev, head_dW_dev
@@ -1582,7 +1582,7 @@ def run_fisher_sensitivity(
                                         if (has_fused_ex and ex_cap) else None
                                     )
                                     next_group = 0
-                                    G_mb = G_cur[:, i:j, :Si].to(dev) if g_cur_cpu else G_cur[:, i:j, :Si]
+                                    G_mb = G_cur[i:j, :, :Si].to(dev).transpose(0, 1).contiguous() if g_cur_cpu else G_cur[:, i:j, :Si]
                                     for p_idx in range(n_probes):
                                         if p_idx == next_group and len(routed) == 1 and n_probes - p_idx > 1:
                                             cur_p_box[0] = -1
@@ -1610,9 +1610,9 @@ def run_fisher_sensitivity(
                                 if not torch.isfinite(G_mb).all():
                                     raise FisherSensitivityError(f"non-finite backward gradient at layer {l_i} app {app_idx}")
                                 if g_cur_cpu:
-                                    G_cur[:, i:j, :Si].copy_(G_mb)
+                                    G_cur[i:j, :, :Si].copy_(G_mb.transpose(0, 1).contiguous())
                                 if Si < Sc:
-                                    G_cur[:, i:j, Si:].zero_()
+                                    (G_cur[i:j, :, Si:] if g_cur_cpu else G_cur[:, i:j, Si:]).zero_()
                                 del G_mb
 
                                 # Buffer fused 3D MoE expert inputs/grads across micro-batches so _score_fused_experts_chunked
