@@ -377,7 +377,7 @@ struct LayV8 {
     static constexpr int P_CAP = 1 << P_SHIFT;     // 1024 per partition -> 16384 total (zero overflow)
     static constexpr int R_DEDUP = (NT == 512) ? 2 : 3;
     static constexpr int M_MAX = R_DEDUP * NT;     // 1024 (NT=512), 768 (NT=256), or 384 (NT=128)
-    static constexpr int HT_N = (NT >= 256) ? 1536 : ((KM <= 512) ? 512 : 640);
+    static constexpr int HT_N = (NT >= 256) ? 1536 : ((KM <= 512) ? 768 : 640);
     static constexpr int BUF_RAW = NP * (1 << P_SHIFT);     // 16384 uint2
     static constexpr int BUF_UNIQ = BUF_RAW;                // 16384 uint2
     static constexpr int Q_PER_WARP = 96;
@@ -399,7 +399,7 @@ struct LayV8 {
     // Overlay A + D: ro_sc and ro persist across eval <-> dedup retries;
     // For MODE_Q2 (8 CTAs/SM), e04s[256] (1024 B) overlaps ht_u/ht_uc during dedup and is rebuilt on retries.
     // For MODE_U4_V8 (fq1, 4 CTAs/SM), e04s persists right before ht_u/ht_uc (zero retry rebuild overhead).
-    static constexpr bool OVERLAY_E04S = (MODE != MODE_U4_V8);
+    static constexpr bool OVERLAY_E04S = (MODE != MODE_U4_V8) && (NT != 128 || KM > 512);
     static constexpr int ROSC_N     = (MODE == MODE_U4_V8) ? 260 : 256;
     static constexpr int o_ro_sc    = o_scratch;                                    // 1040 B (U4) / 2048 B (Q2)
     static constexpr int o_ro       = o_ro_sc + ROSC_N * (int)sizeof(RoScT);        //  256 B
