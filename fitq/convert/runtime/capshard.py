@@ -450,6 +450,29 @@ def cleanup_accum(d: Path) -> None:
     (d / ".accum.corrupt").unlink(missing_ok=True)
 
 
+def _read_norm_cpu(path: Path, meta: dict, shape: tuple[int, ...], denom: int, *, keep64: bool) -> torch.Tensor:
+    """Normalize an fp64 shared accumulator bin on CPU (0-bit exact IEEE, zero PCIe H2D/D2H round-trip)."""
+    d = float(max(1, int(denom)))
+    if _layout(path, meta, shape):
+        from fitq.convert.hout_fast import unpack_sym_triu_fast
+
+        n = int(shape[0])
+        raw = _open_bin(path, (n * (n + 1) // 2,))
+        norm = (raw / d) if keep64 else (raw / d).float()
+        return unpack_sym_triu_fast(norm, n, device="cpu")
+    raw = _open_bin(path, shape)
+    if keep64:
+        return raw / d
+    if len(shape) == 2 and int(shape[0]) > 1024:
+        out = torch.empty(shape, dtype=torch.float32)
+        rows = int(shape[0])
+        for r0 in range(0, rows, 1024):
+            r1 = min(rows, r0 + 1024)
+            out[r0:r1].copy_((raw[r0:r1] / d).float())
+        return out
+    return (raw / d).float()
+
+
 def finalize_accum(d: Path, plan: dict, dev, *, consume=True) -> dict | None:
     """Finalize the shared FP64 Grams. A concurrent merge defers cleanup until both results are ready."""
     d = Path(d)
@@ -490,13 +513,18 @@ def finalize_accum(d: Path, plan: dict, dev, *, consume=True) -> dict | None:
         H_out = {}
         for idx, k in enumerate(meta["keys"]):
             bin_p = adir / f"H_{idx:04d}.bin"
-            buf = _read_bin(bin_p, meta, tuple(meta["shapes"][k]), dev)
-            h64 = buf.to(dev) / max(1, int(meta["n"][k]))
-            del buf
-            h32 = h64.float()
-            keep64_h = (not is_gram_psd(h32, 1e-3)) and is_gram_psd(h64, 1e-3)
-            H_out[k] = (h64 if keep64_h else h32).cpu()
-            del h64, h32
+            shape = tuple(meta["shapes"][k])
+            denom = max(1, int(meta["n"][k]))
+            h32_cpu = _read_norm_cpu(bin_p, meta, shape, denom, keep64=False)
+            psd32 = is_gram_psd(h32_cpu.to(dev), 1e-3)
+            if psd32:
+                H_out[k] = h32_cpu
+            else:
+                h64_cpu = _read_norm_cpu(bin_p, meta, shape, denom, keep64=True)
+                keep64_h = is_gram_psd(h64_cpu.to(dev), 1e-3)
+                H_out[k] = h64_cpu if keep64_h else h32_cpu
+                del h64_cpu
+            del h32_cpu
             if consume:
                 bin_p.unlink(missing_ok=True)
         res = {"H": H_out, "leader": meta["leader"], "n": meta["n"], "n_tok": int(meta["n_tok"])}
@@ -509,11 +537,11 @@ def finalize_accum(d: Path, plan: dict, dev, *, consume=True) -> dict | None:
                 # stays mathematically PSD when long_context rows contribute to H without upstream tap.
                 n_k = max(1, int(meta["up_n"][k]), int(meta["n"].get(k, 0)))
                 keep64 = k in H_out and H_out[k].dtype == torch.float64
-                up_out[k] = {}
-                for kind, path in (("C", c_p), ("N", n_p)):
-                    norm = _read_bin(path, meta, tuple(meta["up_shapes"][k]), dev) / n_k
-                    up_out[k][kind] = (norm if keep64 else norm.float()).cpu()
-                    del norm
+                up_shape = tuple(meta["up_shapes"][k])
+                up_out[k] = {
+                    "C": _read_norm_cpu(c_p, meta, up_shape, n_k, keep64=keep64),
+                    "N": _read_norm_cpu(n_p, meta, up_shape, n_k, keep64=keep64),
+                }
                 if consume:
                     c_p.unlink(missing_ok=True)
                     n_p.unlink(missing_ok=True)
