@@ -2016,13 +2016,13 @@ def outputs_intact(d, plan, streams):
             if end != stop and not (name == "pool" and plan.get("last_pool_layer")):
                 return False
             row_bytes = stream.nbytes // stream.N
-            tok_bytes = row_bytes // max(1, int(stream.h[0].shape[1]))
             from fitq.convert.runtime.streamio import digest_stream_rows, stream_valid_seq_lens
 
             tr_set = set(part.get("trimmed_receipts") or ())
             sl = stream_valid_seq_lens(stream) if name in tr_set else None
             if name in tr_set and sl is None:
                 return False
+            tok_bytes = (row_bytes // max(1, int(stream.h[0].shape[1]))) if sl is not None else 1
             got = digest_stream_rows(stream.path(par), start, end, row_bytes, tok_bytes, str(want), seq_lens=sl)
             if got != want:
                 return False
