@@ -55,7 +55,7 @@ def test_f32_accum_routes_through_grouped_mm_and_matches_loop_bit_exact(monkeypa
         return _cpu_grouped_mm_emulator(a, b, offs=offs)
 
     monkeypatch.setattr(F, "grouped_mm", _spy_gmm, raising=False)
-    monkeypatch.setattr(cm, "_can_use_grouped_mm", lambda _ex, _h, post_expert_fn=None: (post_expert_fn is None and not getattr(_ex, "_force_loop", False)))
+    monkeypatch.setattr(cm, "_can_use_grouped_mm", lambda _ex, _h, post_expert_fn=None, allow_grad=False: (post_expert_fn is None and not getattr(_ex, "_force_loop", False)))
 
     # 1. offloaded_experts_forward with variant="f32" / accum_dtype=torch.float32 uses grouped_mm and matches bit-exact!
     ex._offload_experts = True

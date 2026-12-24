@@ -555,19 +555,13 @@ def _is_standard_swiglu_experts(ex, post_expert_fn) -> bool:
 
 def _can_use_grouped_mm_autograd(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
     return (
-        hidden_states.is_cuda
-        and not getattr(torch.version, "hip", None)
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
-        and ex.gate_up_proj.dtype == hidden_states.dtype
-        and ex.down_proj.dtype == hidden_states.dtype
-        and not getattr(ex, "_force_loop", False)
-        and hasattr(F, "grouped_mm")
-        and _is_standard_swiglu_experts(ex, post_expert_fn)
-        and not hasattr(ex, "post_expert_norm")
-        and hidden_states.shape[-1] % 8 == 0
-        and ex.gate_up_proj.shape[1] % 8 == 0
-        and ex.down_proj.shape[1] % 8 == 0
-        and ex.down_proj.shape[2] % 8 == 0
+        hidden_states.is_cuda and not getattr(torch.version, "hip", None)
+        and hidden_states.dtype == torch.bfloat16
+        and ex.gate_up_proj.dtype == hidden_states.dtype and ex.down_proj.dtype == hidden_states.dtype
+        and not getattr(ex, "_force_loop", False) and hasattr(F, "grouped_mm")
+        and post_expert_fn is None and not hasattr(ex, "post_expert_norm")
+        and hidden_states.shape[-1] % 8 == 0 and ex.gate_up_proj.shape[1] % 8 == 0
+        and ex.down_proj.shape[1] % 8 == 0 and ex.down_proj.shape[2] % 8 == 0
     )
 
 
@@ -623,8 +617,8 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                     x_c = hidden_states.index_select(0, tok[s0:s1])
                     gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
                     h_c = apply_expert_gate(ex, gu_out)
-                    y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c) * wts[s0:s1, None]
-                    buf.index_copy_(0, order[s0:s1], y_c.float())
+                    y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c).float() * wts[s0:s1, None].float()
+                    buf.index_copy_(0, order[s0:s1], y_c)
                     del gu_c, dn_c, offs_c, x_c, gu_out, h_c, y_c
                 out = buf.view(T, K, hidden_states.shape[-1]).sum(dim=1).to(out_dtype)
             else:
@@ -682,7 +676,7 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
         grad_out = grad_output.to(accum_dtype) if accum_dtype is not None else grad_output
         gw_sorted = torch.zeros_like(wts) if need_w else None
         is_swiglu = _is_standard_swiglu_experts(ex, post_expert_fn)
-        if ctx.use_gmm and is_swiglu:
+        if ctx.use_gmm:
             gx_buf = torch.zeros((T * K, hidden_states.shape[-1]), dtype=torch.float32, device=dev) if need_x else None
             with torch.no_grad():
                 for c0 in reversed(range(0, E, chunk_size)):
@@ -698,24 +692,28 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
                     gy_c = grad_out.index_select(0, tok_c)
                     w_c = wts[s0:s1]
                     gu_out = F.grouped_mm(x_c, gu_c.transpose(-2, -1), offs=offs_c)
-                    g, u = gu_out.chunk(2, dim=-1)
-                    gf = g.float()
-                    sg = torch.sigmoid(gf)
-                    silu_g = (gf * sg).to(g.dtype)
                     if need_w:
-                        h_c = silu_g * u
+                        h_c = apply_expert_gate(ex, gu_out)
                         y_c = F.grouped_mm(h_c, dn_c.transpose(-2, -1), offs=offs_c)
                         gw_sorted[s0:s1] = (gy_c.float() * y_c.float()).sum(dim=-1).to(gw_sorted.dtype)
                         del h_c, y_c
                     if need_x:
-                        gy_w = (gy_c * w_c[:, None]).to(dn_c.dtype)
+                        gy_w = (gy_c.float() * w_c.float()[:, None]).to(dn_c.dtype)
                         dh = F.grouped_mm(gy_w, dn_c, offs=offs_c)
-                        du = dh * silu_g
-                        dg = (dh.float() * u.float() * (sg * (1.0 + gf * (1.0 - sg)))).to(g.dtype)
-                        dx_c = F.grouped_mm(torch.cat((dg, du), dim=-1), gu_c, offs=offs_c)
+                        if is_swiglu:
+                            g, u = gu_out.chunk(2, dim=-1)
+                            gf = g.float()
+                            sg = torch.sigmoid(gf)
+                            silu_g = (gf * sg).to(g.dtype)
+                            dgu = torch.cat(((dh.float() * u.float() * (sg * (1.0 + gf * (1.0 - sg)))).to(g.dtype), dh * silu_g), dim=-1)
+                        else:
+                            with torch.enable_grad():
+                                gu_req = gu_out.detach().requires_grad_(True)
+                                (dgu,) = torch.autograd.grad(apply_expert_gate(ex, gu_req), gu_req, dh)
+                        dx_c = F.grouped_mm(dgu, gu_c, offs=offs_c)
                         gx_buf.index_copy_(0, order[s0:s1], dx_c.float())
-                        del gy_w, dh, du, dg, dx_c
-                    del gu_c, dn_c, offs_c, tok_c, x_c, gy_c, w_c, gu_out, g, u, gf, sg, silu_g
+                        del gy_w, dh, dgu, dx_c
+                    del gu_c, dn_c, offs_c, tok_c, x_c, gy_c, w_c, gu_out
             grad_x = gx_buf.view(T, K, hidden_states.shape[-1]).sum(dim=1).to(hidden_states.dtype) if need_x else None
         elif is_swiglu:
             gx_buf = torch.zeros((T * K, hidden_states.shape[-1]), dtype=torch.float32, device=dev) if need_x else None
@@ -789,47 +787,47 @@ class _OffloadedLoopExpertsFn(torch.autograd.Function):
         return grad_x, None, grad_w, None, None, None, None
 
 
-def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None) -> bool:
+def _can_use_grouped_mm(ex, hidden_states: torch.Tensor, *, post_expert_fn=None, allow_grad: bool = False) -> bool:
+    grad_on = torch.is_grad_enabled()
+    dtypes = (torch.bfloat16,) if grad_on else (torch.bfloat16, torch.float16)
     return (
-        hidden_states.is_cuda
-        and not getattr(torch.version, "hip", None)
-        and hidden_states.dtype in (torch.bfloat16, torch.float16)
-        and ex.gate_up_proj.dtype == hidden_states.dtype
-        and ex.down_proj.dtype == hidden_states.dtype
-        and not torch.is_grad_enabled()
-        and not getattr(ex, "_force_loop", False)
-        and hasattr(F, "grouped_mm")
-        and post_expert_fn is None
-        and not hasattr(ex, "post_expert_norm")
-        and hidden_states.shape[-1] % 8 == 0
-        and ex.gate_up_proj.shape[1] % 8 == 0
-        and ex.down_proj.shape[1] % 8 == 0
-        and ex.down_proj.shape[2] % 8 == 0
+        hidden_states.is_cuda and not getattr(torch.version, "hip", None)
+        and hidden_states.dtype in dtypes
+        and ex.gate_up_proj.dtype == hidden_states.dtype and ex.down_proj.dtype == hidden_states.dtype
+        and (allow_grad or not grad_on) and not getattr(ex, "_force_loop", False)
+        and hasattr(F, "grouped_mm") and post_expert_fn is None and not hasattr(ex, "post_expert_norm")
+        and hidden_states.shape[-1] % 8 == 0 and ex.gate_up_proj.shape[1] % 8 == 0
+        and ex.down_proj.shape[1] % 8 == 0 and ex.down_proj.shape[2] % 8 == 0
     )
 
 
-def _deterministic_scatter_sum(
-    y: torch.Tensor, order: torch.Tensor, T: int, K: int, D: int
-) -> torch.Tensor:
-    """Deterministically scatter expert outputs back to ``[T, K, D]`` and sum in fixed slot order.
+class _DetTokenGatherFn(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, tok: torch.Tensor, order: torch.Tensor, T: int, K: int) -> torch.Tensor:
+        ctx.save_for_backward(order)
+        ctx.tk = (T, K)
+        return x.index_select(0, tok)
 
-    Replaces ``out.index_add_(0, tok, y.float())`` which uses non-deterministic CUDA ``atomicAdd``
-    when ``K > 1`` experts write to the same token slot concurrently.
-    """
-    buf = torch.empty((T * K, D), dtype=y.dtype, device=y.device)
-    buf.index_copy_(0, order, y)
+    @staticmethod
+    def backward(ctx, g: torch.Tensor):
+        (order,) = ctx.saved_tensors
+        T, K = ctx.tk
+        buf = torch.empty_like(g)
+        buf.index_copy_(0, order, g)
+        return buf.view(T, K, g.shape[-1]).sum(dim=1, dtype=torch.float32).to(g.dtype), None, None, None, None
+
+
+def _deterministic_scatter_sum(y: torch.Tensor, order: torch.Tensor, T: int, K: int, D: int) -> torch.Tensor:
+    """Deterministically scatter expert outputs to ``[T, K, D]`` and sum in fixed slot order (no ``atomicAdd``)."""
+    src = y.float() if (torch.is_grad_enabled() and y.dtype != torch.float32) else y
+    buf = torch.empty((T * K, D), dtype=src.dtype, device=y.device)
+    buf.index_copy_(0, order, src)
     return buf.view(T, K, D).sum(dim=1, dtype=torch.float32)
 
 
 def offloaded_experts_forward(
-    ex,
-    hidden_states,
-    top_k_index,
-    top_k_weights,
-    *,
-    variant: str = "auto",
-    accum_dtype: torch.dtype | None = None,
-    post_expert_fn=None,
+    ex, hidden_states, top_k_index, top_k_weights,
+    *, variant: str = "auto", accum_dtype: torch.dtype | None = None, post_expert_fn=None,
 ):
     """Stream CPU-resident routed experts onto ``hidden_states.device`` in bounded chunks ``[c0:c1]``."""
     T, K = top_k_index.shape
@@ -843,7 +841,8 @@ def offloaded_experts_forward(
     if accum_dtype is None and (variant in ("f32", "post_norm_f32") or post_expert_fn is not None):
         accum_dtype = torch.float32
 
-    if variant in ("auto", "f32") and accum_dtype in (None, torch.float32) and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn):
+    no_req_grad = not (hidden_states.requires_grad or top_k_weights.requires_grad)
+    if variant in ("auto", "f32") and accum_dtype in (None, torch.float32) and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn, allow_grad=no_req_grad):
         flat = top_k_index.reshape(-1)
         order = torch.argsort(flat, stable=True)
         tok = order // K
@@ -916,13 +915,8 @@ def offloaded_experts_forward(
 
 
 def dispatch_grouped_experts(
-    ex,
-    hidden_states: torch.Tensor,
-    top_k_index: torch.Tensor,
-    top_k_weights: torch.Tensor,
-    *,
-    accum_dtype: torch.dtype | None = None,
-    post_expert_fn=None,
+    ex, hidden_states: torch.Tensor, top_k_index: torch.Tensor, top_k_weights: torch.Tensor,
+    *, accum_dtype: torch.dtype | None = None, post_expert_fn=None,
 ) -> torch.Tensor:
     """Unified routed-expert dispatch supporting CUDA ``F.grouped_mm``, FP32 accumulation, post-norm, and CPU offload."""
     if (
@@ -944,20 +938,20 @@ def dispatch_grouped_experts(
     wts = top_k_weights.reshape(-1)[order]
     if (
         accum_dtype in (None, torch.float32)
-        and ex.gate_up_proj.is_cuda
-        and ex.down_proj.is_cuda
-        and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn)
+        and ex.gate_up_proj.is_cuda and ex.down_proj.is_cuda
+        and _can_use_grouped_mm(ex, hidden_states, post_expert_fn=post_expert_fn, allow_grad=True)
     ):
         counts_t = torch.bincount(flat, minlength=ex.num_experts)[: ex.num_experts]
         offs = torch.cumsum(counts_t, 0).to(torch.int32)
-        x = hidden_states.index_select(0, tok)
+        x = _DetTokenGatherFn.apply(hidden_states, tok, order, T, K) if torch.is_grad_enabled() else hidden_states.index_select(0, tok)
         gu = F.grouped_mm(x, ex.gate_up_proj.transpose(-2, -1), offs=offs)
         h = apply_expert_gate(ex, gu)
         del gu
         tap_hook = getattr(ex, "_fitq_online_tap_hook", None)
         if tap_hook is not None:
             tap_hook(hidden_states, x, h, tok, wts, counts_t, offs)
-        y = F.grouped_mm(h, ex.down_proj.transpose(-2, -1), offs=offs) * wts[:, None]
+        y_raw = F.grouped_mm(h, ex.down_proj.transpose(-2, -1), offs=offs)
+        y = (y_raw.float() * wts[:, None].float()) if torch.is_grad_enabled() else (y_raw * wts[:, None])
         out = _deterministic_scatter_sum(y, order, T, K, hidden_states.shape[-1])
         return out.to(hidden_states.dtype)
     counts = torch.bincount(flat, minlength=ex.num_experts).tolist()
