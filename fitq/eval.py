@@ -107,8 +107,11 @@ from fitq.eval_weights import (
     _apply_hx_layer, _collect_hx_embed_norm_overrides, _collect_hx_final_overrides,
     _decode_packed_batch_tensors, _hx_host_tables_ctx, _input_rht, _layer_quant_table_names,
     _unrotate_weight_batch, _weight_in_rotated, _with_module_overrides,
-    build_eval_layer as _build_eval_layer, make_eval_layer_skip_fn as _make_eval_layer_skip_fn,
+    build_eval_layer as _build_eval_layer,
+    configure_eval_offload_budget as _configure_eval_offload_budget,
+    make_eval_layer_skip_fn as _make_eval_layer_skip_fn,
     resolve_eval_orig_head as _resolve_eval_orig_head,
+    restore_eval_offload_budget as _restore_eval_offload_budget,
     run_offloaded_moe_superbatched_layer as _run_offloaded_moe_superbatched_layer,
 )
 from fitq.plan import PlanError, resolve_model_dir
@@ -815,6 +818,8 @@ def _run_eval_passes(
     final_overrides: list[tuple[nn.Module, str, torch.Tensor]] = []
     quant_cache: dict[int, nn.Module] = {}
     prefetcher: LayerPrefetcher | None = None
+    max_seq_len = max((int(ps["ids"].shape[1]) for ps in states), default=0)
+    saved_offload_budget = _configure_eval_offload_budget(arch, activation=activation, dt=dt, dev=dev, max_seq_len=max_seq_len)
 
     try:
         # 1. Embeddings (original vs. quantized, including exact embeddings) — load q_embed_w ONCE across all passes
@@ -1085,14 +1090,14 @@ def _run_eval_passes(
                         _maybe_clear_cuda(dev)
                         continue
 
-                    ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
-                    has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
-                    del ex_mod_l
                     n_swapped, n_a8 = _apply_hx_layer(
                         arch, layer, phys_l, hx, lin_names,
                         activation=activation, sim_tp=sim_tp, skipped_tables=skipped_tables,
                         handled_tables=set(handled_tbls) if handled_tbls else None,
                     )
+                    ex_mod_l = arch.experts(layer) if hasattr(arch, "experts") else None
+                    has_offload = bool(ex_mod_l is not None and getattr(ex_mod_l, "_offload_experts", False))
+                    del ex_mod_l
                     if phys_l not in seen_phys:
                         tensors_applied += n_swapped
                         a8_matrices += n_a8
@@ -1208,6 +1213,7 @@ def _run_eval_passes(
                     spill_store.drop(f"p{ps_idx}_quant")
         return results
     finally:
+        _restore_eval_offload_budget(arch, saved_offload_budget)
         _clear_a8_memo()
         if prefetcher is not None:
             prefetcher.close()

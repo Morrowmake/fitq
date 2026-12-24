@@ -6,9 +6,11 @@ from __future__ import annotations
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+import gc
 import inspect
 import os
 import re
+import sys
 import threading
 from typing import Any, Callable
 
@@ -22,6 +24,11 @@ from fitq.convert.a8 import (
     bind_a8_experts as _bind_a8_experts,
     bind_a8_linear as _bind_a8_linear,
 )
+from fitq.convert.families._common import (
+    DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES,
+    DEFAULT_OFFLOAD_HEADROOM_BYTES,
+)
+from fitq.convert.runtime.compat import mem_get_info as _cap_mem_get_info
 from fitq.convert.runner import (
     LayerSkipSpec,
     build_ckpt_local_inv,
@@ -45,6 +52,161 @@ from fitq.format.tables import TABLE_KINDS
 DEFAULT_EVAL_TABLE_CACHE_BYTES = int(os.environ.get("FITQ_EVAL_TABLE_CACHE_BYTES", str(256 << 20)))
 _TABLE_DECODE_CHUNK_ROWS = 16384
 _TABLE_GATHER_THREADS = 6
+_ATTR_MISSING = object()
+
+
+def configure_eval_offload_budget(
+    arch,
+    *,
+    activation: str,
+    dt: torch.dtype,
+    dev: torch.device,
+    max_seq_len: int,
+    total_vram_override: int | None = None,
+) -> dict[str, Any]:
+    """Configure MoE expert VRAM budget on ``arch`` for evaluation (BF16 A8 ``hi+lo`` & long-ctx headroom).
+
+    Returns a saved-state dict to pass to :func:`restore_eval_offload_budget` on exit.
+    """
+    saved: dict[str, Any] = {
+        "expert_vram_mult": getattr(arch, "expert_vram_mult", _ATTR_MISSING),
+        "offload_vram_headroom_bytes": getattr(arch, "offload_vram_headroom_bytes", _ATTR_MISSING),
+    }
+    if activation != "a8" or not getattr(arch, "moe", False):
+        return saved
+    if dt == torch.bfloat16:
+        cur_mult = float(getattr(arch, "expert_vram_mult", 1.0) or 1.0)
+        arch.expert_vram_mult = max(cur_mult, 2.0)
+    total_vram: int | None = total_vram_override
+    if total_vram is None and dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            _, total_vram = _cap_mem_get_info(dev)
+        except Exception:
+            total_vram = None
+    if total_vram is not None and total_vram > 0:
+        long_ctx = int(max_seq_len) >= 8192
+        target_cap = (14 << 30) if long_ctx else (12 << 30)
+        target_frac = 0.22 if long_ctx else 0.19
+        a8_headroom = max(DEFAULT_OFFLOAD_HEADROOM_BYTES, min(target_cap, int(total_vram * target_frac)))
+        cur_hr = int(getattr(arch, "offload_vram_headroom_bytes", DEFAULT_OFFLOAD_HEADROOM_BYTES))
+        arch.offload_vram_headroom_bytes = max(cur_hr, a8_headroom)
+    return saved
+
+
+def restore_eval_offload_budget(arch, saved: dict[str, Any] | None) -> None:
+    """Restore ``arch`` offload-budget attributes saved by :func:`configure_eval_offload_budget`."""
+    if not saved:
+        return
+    for key, val in saved.items():
+        if val is _ATTR_MISSING:
+            if hasattr(arch, key):
+                try:
+                    delattr(arch, key)
+                except Exception:
+                    pass
+        else:
+            setattr(arch, key, val)
+
+
+def _a8_lo_extra_vram_bytes(
+    p_gu: torch.Tensor,
+    p_dn: torch.Tensor,
+    want_gu_lo: bool,
+    want_dn_lo: bool,
+) -> int:
+    """Extra GPU VRAM required to allocate BF16 ``hi/lo`` split buffers on currently GPU-resident experts."""
+    total = 0
+    if want_gu_lo and p_gu.device.type == "cuda":
+        total += int(p_gu.numel()) * 2
+    if want_dn_lo and p_dn.device.type == "cuda":
+        total += int(p_dn.numel()) * 2
+    return total
+
+
+def _free_vram_for_eval_offload(arch, dev: torch.device) -> int | None:
+    if hasattr(arch, "_free_vram_bytes"):
+        try:
+            v = arch._free_vram_bytes()
+            if v is not None:
+                return int(v)
+        except Exception:
+            pass
+    if dev.type == "cuda" and torch.cuda.is_available():
+        try:
+            free_b, _ = _cap_mem_get_info(dev)
+            return int(free_b)
+        except Exception:
+            return None
+    return None
+
+
+def _maybe_offload_experts_before_a8_lo(
+    arch,
+    ex_mod: nn.Module,
+    layer_idx: int,
+    p_gu: torch.Tensor,
+    p_dn: torch.Tensor,
+    gu_shape: tuple[int, ...],
+    gu_dtype: torch.dtype,
+    dn_shape: tuple[int, ...],
+    dn_dtype: torch.dtype,
+    *,
+    num_quant_experts: int,
+    want_gu_lo: bool,
+    want_dn_lo: bool,
+) -> bool:
+    """Defensively migrate GPU-resident experts to CPU before allocating A8 ``hi/lo`` buffers if VRAM is tight."""
+    if getattr(arch, "offload_experts", "auto") == "never":
+        return False
+    extra_lo = _a8_lo_extra_vram_bytes(p_gu, p_dn, want_gu_lo, want_dn_lo)
+    if extra_lo <= 0:
+        return False
+    headroom = int(getattr(arch, "offload_vram_headroom_bytes", DEFAULT_OFFLOAD_HEADROOM_BYTES))
+    free_v = _free_vram_for_eval_offload(arch, p_gu.device)
+    if free_v is None or (extra_lo + headroom <= free_v):
+        return False
+    gc.collect()
+    if p_gu.device.type == "cuda" and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    free_v = _free_vram_for_eval_offload(arch, p_gu.device)
+    if free_v is None or (extra_lo + headroom <= free_v):
+        return False
+
+    E = int(gu_shape[0])
+    exp_bytes = int(p_gu.numel()) * int(p_gu.element_size()) + int(p_dn.numel()) * int(p_dn.element_size())
+    per_exp_bytes = max(1, exp_bytes // max(1, E))
+    explicit = getattr(arch, "offload_expert_chunk", None)
+    if explicit is not None:
+        chunk_size = max(1, min(E, int(explicit)))
+    else:
+        budget = int(getattr(arch, "offload_chunk_budget_bytes", DEFAULT_OFFLOAD_CHUNK_BUDGET_BYTES))
+        budget = min(budget, max(per_exp_bytes, int(0.25 * (free_v + exp_bytes))))
+        raw_chunk = max(1, min(E, budget // per_exp_bytes))
+        chunk_size = (raw_chunk // 16) * 16 if (raw_chunk >= 16 and raw_chunk < E) else raw_chunk
+
+    was_cuda = p_gu.device.type == "cuda" or p_dn.device.type == "cuda"
+    full_replace = num_quant_experts == int(gu_shape[0]) and num_quant_experts == int(dn_shape[0])
+    if full_replace:
+        # Release GPU weights immediately with zero host copy; SharedExpertStore or the CPU branch below fills them.
+        p_gu.data = torch.empty(0, dtype=gu_dtype, device="cpu")
+        p_dn.data = torch.empty(0, dtype=dn_dtype, device="cpu")
+    else:
+        p_gu.data = p_gu.data.detach().cpu().contiguous()
+        p_dn.data = p_dn.data.detach().cpu().contiguous()
+    if was_cuda and torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    if hasattr(arch, "_mark_offloaded_experts"):
+        arch._mark_offloaded_experts(ex_mod, int(chunk_size))
+    else:
+        ex_mod._offload_experts = True
+        ex_mod._offload_expert_chunk = int(chunk_size)
+    log_fn = getattr(arch, "offload_log", None) or (lambda msg: print(msg, file=sys.stderr, flush=True))
+    log_fn(
+        f"[offload-experts] layer {layer_idx} (pre-a8): migrated {E} routed experts to CPU RAM "
+        f"(A8 lo {extra_lo / (1 << 30):.2f} + headroom {headroom / (1 << 30):.2f} GiB > "
+        f"free {free_v / (1 << 30):.2f} GiB, chunk={chunk_size})"
+    )
+    return True
 
 
 def _input_rht(hx: HxFile, tname: str, device) -> RHT | None:
@@ -666,6 +828,13 @@ def _apply_hx_layer(
                     del w_e, w_hi_e, w_lo_e
             return n_written
 
+        if _maybe_offload_experts_before_a8_lo(
+            arch, ex_mod, layer_idx, p_gu, p_dn, gu_shape, gu_dtype, dn_shape, dn_dtype,
+            num_quant_experts=E, want_gu_lo=want_gu_lo, want_dn_lo=want_dn_lo,
+        ):
+            gu_dev = p_gu.device
+            dn_dev = p_dn.device
+
         shx_store = getattr(arch, "shared_expert_store", None)
         use_shared_q = bool(
             shx_store is not None
@@ -711,12 +880,12 @@ def _apply_hx_layer(
             # When experts are CPU-offloaded under --expert-source mmap, p_gu/p_dn alias read-only (PROT_READ)
             # safetensors mmap pages (and may be non-contiguous transposed views). Release the old full buffer
             # BEFORE allocating the fresh writable buffer so single-GPU offloaded eval avoids a 2x RAM spike.
-            for p_ex in (p_gu, p_dn):
+            for p_ex, want_sh in ((p_gu, gu_shape), (p_dn, dn_shape)):
                 if p_ex.device.type == "cpu":
-                    if E == int(p_ex.shape[0]):
-                        sh_ex, dt_ex = p_ex.shape, p_ex.dtype
+                    if E == int(want_sh[0]):
+                        dt_ex = p_ex.dtype
                         p_ex.data = torch.empty(0, dtype=dt_ex, device="cpu")
-                        p_ex.data = torch.empty(sh_ex, dtype=dt_ex, device="cpu")
+                        p_ex.data = torch.empty(want_sh, dtype=dt_ex, device="cpu")
                     else:
                         p_ex.data = p_ex.data.clone().contiguous()
                     if hasattr(p_ex, "_fitq_ro_mmap"):
