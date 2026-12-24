@@ -45,7 +45,10 @@ def release_source(source, backing):
     source.unlink()
 
 
-def disk_waves(writer, sources, names, deletable, resident, ram_cap, workers):
+_PARALLEL_WAVE_MIN_HEADROOM_BYTES = 4 << 30
+
+
+def disk_waves(writer, sources, names, deletable, resident, ram_cap, workers, *, scale_with_free: bool = False):
     """Admit at most one largest payload per mount and recheck actual free space after every wave.
 
     Headers have already been flushed. Keep space for padding, metadata, main
@@ -91,13 +94,21 @@ def disk_waves(writer, sources, names, deletable, resident, ram_cap, workers):
     start = 0
     while start < len(sources):
         available = {d: shutil.disk_usage(p).free - reserved[d] for d, p in mounts.items()}
+        wave_caps = {
+            d: (
+                max(caps[d], min(available[d] // 2, max(1, int(workers)) * caps[d]))
+                if (scale_with_free and available[d] >= _PARALLEL_WAVE_MIN_HEADROOM_BYTES)
+                else caps[d]
+            )
+            for d in mounts
+        }
         used, ram = Counter(), 0
         end = start
         while end < min(len(sources), start + workers):
             if end > start and ram_cap and ram + resident[end] > ram_cap:
                 break
             need = used + costs[end]
-            if any(n > caps[d] or n > available[d] + permanent[end][d] for d, n in need.items()):
+            if any(n > wave_caps[d] or n > available[d] + permanent[end][d] for d, n in need.items()):
                 break
             for d, n in permanent[end].items():
                 available[d] += n

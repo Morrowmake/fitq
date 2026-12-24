@@ -1933,7 +1933,7 @@ class WritePool:
         # strand another worker waiting for a credit it will never release.
         resident = _source_resident_bytes(self.sources, "put")
         waves = disk_waves(self.w, self.sources, self.src, deletable, resident,
-                           self.max_resident_bytes, self.nw + 1)
+                           self.max_resident_bytes, self.nw + 1, scale_with_free=True)
         got, stats, peak = {}, [], 0
         old = torch.get_num_threads()
         torch.set_num_threads(self.threads)
