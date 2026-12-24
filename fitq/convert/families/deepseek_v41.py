@@ -1104,7 +1104,9 @@ class DeepSeekV41Arch(FamilyAdapter):
             pre_filled = materialize_mxfp4_experts(
                 mx_exp, layer, offload_names, self.dev, self.dtype, self._dequant_mxfp4_batch,
                 f"layer {l}", inter_dim=int(self.tc.moe_intermediate_size), hidden_dim=self.D,
-                shared_store=getattr(self, "shared_expert_store", None), layer_tag=f"L{int(l):03d}",
+                shared_store=getattr(self, "shared_expert_store", None),
+                shared_shard=getattr(self, "shared_expert_shard", None),
+                layer_tag=f"L{int(l):03d}",
                 lazy=is_lazy, read_pool=self.read_pool, chunk_size=_MX_READ_CHUNK,
             )
         uninit_dense -= pre_filled

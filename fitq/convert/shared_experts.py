@@ -944,6 +944,7 @@ def attach_peer_shared_experts(
     sig_seed: str = "",
     est_layer_bytes: int | None = None,
     max_blobs: int | None = None,
+    shard: tuple[int, int] | None = None,
     log: Callable[[str], None] = print,
 ) -> SharedExpertStore | None:
     """Lock-coordinated peer ``SharedExpertStore`` attachment for multi-GPU sharded stages (e.g. ``hout``, ``fisher_sens``)."""
@@ -989,7 +990,46 @@ def attach_peer_shared_experts(
         os.close(lfd)
     if store is not None:
         arch.configure_shared_experts(store)
+        if (
+            isinstance(shard, (tuple, list))
+            and len(shard) == 2
+            and int(shard[1]) > 1
+            and 0 <= int(shard[0]) < int(shard[1])
+        ):
+            arch.shared_expert_shard = (int(shard[0]), int(shard[1]))
     return store
+
+
+def get_or_create_striped_experts(
+    store: SharedExpertStore,
+    tag: int | str,
+    specs: list[SharedTensorSpec],
+    fill_range_fn: Callable[[dict[str, torch.Tensor], int, int], None],
+    *,
+    num_experts: int,
+    shard: tuple[int, int] | None = None,
+) -> tuple[dict[str, torch.Tensor], bool]:
+    """Populate a shared expert blob cooperatively across ``sh_num`` ranks when ``shard`` is valid, else 1-rank."""
+    E = int(num_experts)
+    if (
+        isinstance(shard, (tuple, list))
+        and len(shard) == 2
+        and int(shard[1]) > 1
+        and 0 <= int(shard[0]) < int(shard[1])
+        and E >= 2
+        and hasattr(store, "get_or_create_striped")
+    ):
+        sh_idx, sh_num = int(shard[0]), int(shard[1])
+        spans = [((E * r) // sh_num, (E * (r + 1)) // sh_num) for r in range(sh_num)]
+        ranges_map = {s.name: spans for s in specs}
+
+        def _slice(dst: dict[str, torch.Tensor], s_idx: int, _s_num: int) -> None:
+            lo_e, hi_e = spans[s_idx]
+            if lo_e < hi_e:
+                fill_range_fn(dst, lo_e, hi_e)
+
+        return store.get_or_create_striped(tag, specs, _slice, sh_idx=sh_idx, sh_num=sh_num, ranges=ranges_map)
+    return store.get_or_create(tag, specs, lambda dst: fill_range_fn(dst, 0, E))
 
 
 def cleanup_shared_experts_dirs(dirs) -> None:

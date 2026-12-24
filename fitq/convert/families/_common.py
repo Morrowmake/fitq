@@ -1395,6 +1395,7 @@ def materialize_mxfp4_experts(
     hidden_dim: int,
     chunk_size: int = 16,
     shared_store=None,
+    shared_shard: tuple[int, int] | None = None,
     layer_tag: str | None = None,
     lazy: bool = False,
     read_pool=None,
@@ -1440,10 +1441,11 @@ def materialize_mxfp4_experts(
             for w in ("w1", "w3", "w2")
         }
 
-    def _fill_pair(gu_dst: torch.Tensor, dn_dst: torch.Tensor) -> None:
+    def _fill_pair(gu_dst: torch.Tensor, dn_dst: torch.Tensor, e_lo: int = 0, e_hi: int | None = None) -> None:
         from concurrent.futures import ThreadPoolExecutor
 
-        ranges = [(e0, min(E, e0 + chunk_size)) for e0 in range(0, E, chunk_size)]
+        hi = E if e_hi is None else min(E, int(e_hi))
+        ranges = [(e0, min(hi, e0 + chunk_size)) for e0 in range(max(0, int(e_lo)), hi, chunk_size)]
         if not ranges:
             return
         if lazy and len(ranges) > 1:
@@ -1477,16 +1479,14 @@ def materialize_mxfp4_experts(
             del w2_b, chk
 
     if shared_store is not None and gu_name in offload_names and dn_name in offload_names:
-        from fitq.convert.shared_experts import SharedTensorSpec, layer_tag_from_where
+        from fitq.convert.shared_experts import SharedTensorSpec, get_or_create_striped_experts, layer_tag_from_where
 
         tag = layer_tag if layer_tag is not None else layer_tag_from_where(where)
         if tag is not None:
-            specs = [
-                SharedTensorSpec(gu_name, (E, 2 * I, D), dtype),
-                SharedTensorSpec(dn_name, (E, D, I), dtype),
-            ]
-            shared_ro, _ = shared_store.get_or_create(
-                tag, specs, lambda dst: _fill_pair(dst[gu_name], dst[dn_name])
+            specs = [SharedTensorSpec(gu_name, (E, 2 * I, D), dtype), SharedTensorSpec(dn_name, (E, D, I), dtype)]
+            shared_ro, _ = get_or_create_striped_experts(
+                shared_store, tag, specs, lambda dst, lo, hi: _fill_pair(dst[gu_name], dst[dn_name], lo, hi),
+                num_experts=E, shard=shared_shard,
             )
             set_module_tensor(mod, gu_name, shared_ro[gu_name])
             set_module_tensor(mod, dn_name, shared_ro[dn_name])

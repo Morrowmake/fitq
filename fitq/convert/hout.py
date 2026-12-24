@@ -2028,7 +2028,7 @@ def _main_impl(argv=None) -> int:
         if arch.moe and a.offload_experts != "never" and (sr_emitter is not None or a.block or a.row_range):
             from fitq.convert.shared_experts import attach_peer_shared_experts
             attach_peer_shared_experts(arch, sr_emitter.work_dir if sr_emitter is not None else Path(a.out).parent,
-                                       sig_seed=f"hout:{Path(a.model).resolve()}", log=log)
+                                       sig_seed=f"hout:{Path(a.model).resolve()}", shard=((sr_emitter.rank, sr_emitter.world_size) if sr_emitter is not None else None), log=log)
         with shm_signal_guard((cdir,) if (cdir is not None and cdir.name.startswith("fitq-")) else ()):
             build(arch, ids, a.out, a.seed, text, a.work, budget, log, row0=row0,
                   row_threads=a.row_threads, experts=a.experts, row_chunk=chunk, chunk_dir=cdir, sums=a.sums,

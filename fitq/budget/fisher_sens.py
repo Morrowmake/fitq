@@ -1156,7 +1156,7 @@ def run_fisher_sensitivity(
                     arch,
                     out_path.parent,
                     sig_seed=f"fisher_sens:{model_path.resolve()}:{dtype}:{seed}:{rot_in_max}:{','.join(specs)}",
-                    est_layer_bytes=est_layer_b,
+                    est_layer_bytes=est_layer_b, shard=(here_idx, sh_here),
                 )
                 if here_idx == 0 and shared_expert_store is not None:
                     shx_prepop = SharedExpertPrepopulator(arch, shared_expert_store, est_layer_bytes=est_layer_b)

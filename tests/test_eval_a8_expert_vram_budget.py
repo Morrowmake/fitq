@@ -324,3 +324,103 @@ def test_striped_shared_q_eval_parity(tmp_path):
             assert torch.equal(dn_lo, ref_dn_lo), f"rank {sh_idx} dn_lo bit mismatch"
     finally:
         SharedExpertStore(shx_root, max_blobs=2).cleanup()
+
+
+@pytest.mark.parametrize("lazy", [False, True])
+def test_striped_materialize_mxfp4_experts_parity(tmp_path, lazy):
+    """N-GPU striped materialize_mxfp4_experts matches 1-GPU unpack bit-for-bit (lazy and eager)."""
+    from concurrent.futures import ThreadPoolExecutor
+    import numpy as np
+    from fitq.convert.families._common import materialize_mxfp4_experts
+    from fitq.convert.shared_experts import attach_peer_shared_experts
+
+    E, D, I = 7, 32, 16
+    rng = np.random.default_rng(42)
+
+    class _FakeBlockSource:
+        def __init__(self, arr: np.ndarray, sc: np.ndarray):
+            self._arr, self._sc = arr, sc
+
+        def raw_bytes(self):
+            return self._arr, self._sc, None
+
+    def _mk_mx(proj_shapes: dict[str, tuple[int, int]]):
+        mx = {}
+        for k, (r, c) in proj_shapes.items():
+            items = []
+            for _ in range(E):
+                d = rng.standard_normal((r, c)).astype(np.float32)
+                s = np.ones((r, 1), dtype=np.float32)
+                items.append(_FakeBlockSource(d, s) if lazy else (d, s))
+            mx[k] = items
+        return mx
+
+    mx_exp = _mk_mx({"w1": (I, D), "w3": (I, D), "w2": (D, I)})
+
+    def _dequant_batch(ds: list[np.ndarray], ss: list[np.ndarray]) -> torch.Tensor:
+        out = [torch.from_numpy(d * s).to(torch.bfloat16) for d, s in zip(ds, ss)]
+        return torch.stack(out, dim=0)
+
+    class _MxLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.ffn = nn.Module()
+            self.ffn.experts = _TinyExperts(E, D, I)
+
+    offload_names = {"ffn.experts.gate_up_proj", "ffn.experts.down_proj"}
+    # 1. Single-rank baseline
+    shx_ref = SharedExpertStore(tmp_path / f"shx_mx_ref_{lazy}", max_blobs=2)
+    try:
+        mod_ref = _MxLayer()
+        materialize_mxfp4_experts(
+            mx_exp, mod_ref, offload_names, torch.device("cpu"), torch.bfloat16, _dequant_batch,
+            "layer 0", inter_dim=I, hidden_dim=D, chunk_size=2,
+            shared_store=shx_ref, layer_tag="L000", lazy=lazy,
+        )
+        ref_gu = mod_ref.ffn.experts.gate_up_proj.clone()
+        ref_dn = mod_ref.ffn.experts.down_proj.clone()
+    finally:
+        shx_ref.cleanup()
+
+    # 2. 4-rank cooperative striped unpack
+    shx_root = tmp_path / f"shx_mx_striped_{lazy}"
+    sh_num = 4
+
+    def _run_rank(sh_idx: int) -> tuple[torch.Tensor, torch.Tensor]:
+        store = SharedExpertStore(shx_root, max_blobs=2)
+        mod_r = _MxLayer()
+        materialize_mxfp4_experts(
+            mx_exp, mod_r, offload_names, torch.device("cpu"), torch.bfloat16, _dequant_batch,
+            "layer 0", inter_dim=I, hidden_dim=D, chunk_size=2,
+            shared_store=store, shared_shard=(sh_idx, sh_num), layer_tag="L000", lazy=lazy,
+        )
+        return mod_r.ffn.experts.gate_up_proj.clone(), mod_r.ffn.experts.down_proj.clone()
+
+    try:
+        with ThreadPoolExecutor(max_workers=sh_num) as pool:
+            outs = list(pool.map(_run_rank, range(sh_num)))
+        for sh_idx, (gu, dn) in enumerate(outs):
+            assert torch.equal(gu, ref_gu), f"rank {sh_idx} lazy={lazy} gate_up bit mismatch"
+            assert torch.equal(dn, ref_dn), f"rank {sh_idx} lazy={lazy} down bit mismatch"
+    finally:
+        SharedExpertStore(shx_root, max_blobs=2).cleanup()
+
+    # 3. attach_peer_shared_experts records shard tuple when sh_num > 1.
+    class _AttachArch:
+        moe = True
+        path = tmp_path / "m"
+        dtype = torch.bfloat16
+        shared_expert_store = None
+
+        def configure_shared_experts(self, st):
+            self.shared_expert_store = st
+
+    a_multi = _AttachArch()
+    st_m = attach_peer_shared_experts(
+        a_multi, tmp_path / "attach_m", est_layer_bytes=1 << 20, shard=(2, 4), log=lambda _m: None,
+    )
+    try:
+        assert st_m is not None and a_multi.shared_expert_shard == (2, 4)
+    finally:
+        if st_m is not None:
+            st_m.cleanup()
