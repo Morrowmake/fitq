@@ -131,6 +131,8 @@ class Checkpoint:
         self._total_shard_opens: int = 0
         self._lock = threading.Lock()
         self.drop_read_cache: bool = False
+        self._mmapped_shards: set[str] = set()
+        self._total_weight_bytes_cache: int | None = None
         from fitq.format.blockfp import discover_sources, normalize_packed_mxfp4, quant_groups
         groups = quant_groups(self.path)
         self.blocks: dict = {}       # block-scaled weight name -> fitq.format.blockfp.BlockSource
@@ -178,11 +180,36 @@ class Checkpoint:
                 self._headers.popitem(last=False)
         return parsed
 
+    def _is_mmapped_shard(self, fn: str) -> bool:
+        mm = getattr(self, "_mmapped_shards", None)
+        if not mm:
+            return False
+        lk = getattr(self, "_lock", None)
+        if lk is not None:
+            with lk:
+                return fn in mm
+        return fn in mm
+
+    def mark_mmapped(self, names) -> None:
+        """Record checkpoint tensor ``names`` whose backing shards are actively mmapped (exempt from page-cache drops)."""
+        mm = getattr(self, "_mmapped_shards", None)
+        if mm is None:
+            self._mmapped_shards = mm = set()
+        lk = getattr(self, "_lock", None)
+        shards = [self.map[n] for n in names if n in self.map]
+        if not shards:
+            return
+        if lk is not None:
+            with lk:
+                mm.update(shards)
+        else:
+            mm.update(shards)
+
     def _close_handle(self, h: _ShardHandle) -> None:
         if h.fd < 0:  # already closed (fd sentinel). `closed` alone cannot mean "fd is closed":
             return    # close() marks in-flight (borrowed) handles closed without closing them.
         h.closed = True
-        if bool(getattr(self, "drop_read_cache", False)):
+        if bool(getattr(self, "drop_read_cache", False)) and not self._is_mmapped_shard(h.fn):
             _fadvise_dontneed_fd(h.fd)
         try:
             os.close(h.fd)
@@ -355,12 +382,28 @@ class Checkpoint:
     def shape(self, name: str) -> tuple:
         return tuple(self.info(name)["shape"])
 
+    def total_weight_bytes(self) -> int:
+        """Total on-disk size in bytes across all checkpoint safetensors weight shards (cached)."""
+        cached = getattr(self, "_total_weight_bytes_cache", None)
+        if cached is not None:
+            return int(cached)
+        total = 0
+        for fn in self.files():
+            try:
+                total += int((self.path / fn).stat().st_size)
+            except OSError:
+                pass
+        self._total_weight_bytes_cache = total
+        return total
+
     def memmap(self, name: str) -> np.ndarray:
         if name in self.blocks:
             raise TypeError(f"{name}: a block-scaled weight has no plain map (get() decodes it, blockfp() its bytes)")
         h = self.info(name)
         a, _ = h["data_offsets"]
-        return np.memmap(self.path / self.map[name], dtype=_NP[self.dtype(name)], mode="r", offset=h["base"] + a,
+        fn = self.map[name]
+        self.mark_mmapped((name,))
+        return np.memmap(self.path / fn, dtype=_NP[self.dtype(name)], mode="r", offset=h["base"] + a,
                          shape=tuple(h["shape"]))
 
     def get(self, name: str) -> torch.Tensor:
@@ -448,17 +491,25 @@ class Checkpoint:
             list(pool.map(piece, jobs)) if pool is not None else list(map(piece, jobs))
         finally:
             if bool(getattr(self, "drop_read_cache", False)) and touched_shards:
-                self.evict_shards()
-                self.drop_page_cache(sorted(touched_shards))
+                drop_shards = sorted(fn for fn in touched_shards if not self._is_mmapped_shard(fn))
+                if drop_shards:
+                    self.evict_shards()
+                    self.drop_page_cache(drop_shards)
         return [torch.from_numpy(arr).view(torch.bfloat16) if dt == "BF16" else torch.from_numpy(arr)
                 for _n, dt, arr in out]
 
-    def drop_page_cache(self, files: list[str] | None = None) -> None:
-        """Best-effort ``POSIX_FADV_DONTNEED`` hint across safetensors shards so read-once weights don't bloat page cache."""
+    def drop_page_cache(self, files: list[str] | None = None, *, include_mmapped: bool = False) -> None:
+        """Best-effort ``POSIX_FADV_DONTNEED`` hint across safetensors shards so read-once weights don't bloat page cache.
+
+        Shards with active read-only ``memmap()`` views (e.g. ``--expert-source mmap`` or host-side n-gram tables)
+        are skipped by default so page-cache eviction never thrashes shared mmap readers.
+        """
         if not (hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_DONTNEED")):
             return
         targets = self.files() if files is None else list(files)
         for fn in targets:
+            if not include_mmapped and self._is_mmapped_shard(Path(fn).name):
+                continue
             fp = Path(fn) if Path(fn).is_absolute() else (self.path / fn)
             try:
                 fd = os.open(fp, os.O_RDONLY)
