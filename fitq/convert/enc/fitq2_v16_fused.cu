@@ -2999,11 +2999,11 @@ int get_sm_count_and_init(int dev) {
     TORCH_CHECK(err == cudaSuccess, "fitq2_v16_fused: cudaFuncSetAttribute(fallback) failed: ", cudaGetErrorString(err));
     const bool small_smem_sm = (prop.sharedMemPerMultiprocessor <= 114688);
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 256, 4>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false, 256>::total));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 4>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 256>::total));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 3>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 256>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 512, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<2048, false, 512>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 512, 2>,   cudaFuncAttributeMaxDynamicSharedMemorySize, LayV16<512, true, 512>::total));
     C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 256, 4>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
-    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 4>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
+    C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 256, 3>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
     if (small_smem_sm) {
         C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<2048, false, 512, 2>, cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
         C10_CUDA_CHECK(cudaFuncSetAttribute(fitq2_v16_fused_kernel<512, true, 512, 2>,   cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared));
@@ -3105,7 +3105,7 @@ void encode_tiles_core(
     } else if (fast_tern) {
         blks_per_sm = use_512
             ? get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 512, 2>), 512, LayV16<512, true, 512>::total, 2)
-            : get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 256, 4>), 256, LayV16<512, true, 256>::total, 4);
+            : get_v16_blks_per_sm(dev, reinterpret_cast<const void*>(fitq2_v16_fused_kernel<512, true, 256, 3>), 256, LayV16<512, true, 256>::total, 3);
     }
     const int max_grid = n_sms * blks_per_sm;
     const int grid_fast = (int)std::min<int64_t>(n_tasks, max_grid);
@@ -3178,7 +3178,7 @@ void encode_tiles_core(
             fitq2_v16_fused_kernel<512, true, 512, 2>
                 <<<grid_fast, 512, LayV16<512, true, 512>::total, stream>>>(cfg, io);
         } else {
-            fitq2_v16_fused_kernel<512, true, 256, 4>
+            fitq2_v16_fused_kernel<512, true, 256, 3>
                 <<<grid_fast, 256, LayV16<512, true, 256>::total, stream>>>(cfg, io);
         }
     }
