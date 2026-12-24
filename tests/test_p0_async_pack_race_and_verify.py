@@ -104,3 +104,83 @@ def test_verify_expert_completeness_detects_missing_down_proj_and_passes_complet
     bad_kind["model.layers.0.mlp.experts.0.down"] = {"kind": "exact", "layer": 0}
     errs_kind = _check_expert_completeness(bad_kind, names)
     assert errs_kind and any("packed/plain8" in e for e in errs_kind)
+
+
+def test_verify_lpt_giant_shard_schedule_and_fault_red(tmp_path, monkeypatch):
+    from pathlib import Path
+    import torch
+    from fitq import verify as fv
+    from fitq.format import hash_scan, writer
+    from fitq.format.header import NAMES_01
+    from tests.test_fitq2_safetensors import Writer, _meta_v2
+
+    # 1. Unit-test LPT scheduling + inner_workers >= 2 on 54-shard asymmetric layout (52x4 GiB + 2x70 GiB at tail).
+    gib = 1 << 30
+    fake_shards = [(i, Path(f"s{i}.safetensors"), 4 * gib, 64) for i in range(52)] + [
+        (52, Path("s52.safetensors"), 70 * gib, 64),
+        (53, Path("s53.safetensors"), 70 * gib, 64),
+    ]
+    sw, plan = fv._plan_shard_verify_schedule(fake_shards, n_workers=24)
+    assert [p[0] for p in plan[:2]] == [52, 53], "giant tail shards must be scheduled first (LPT)"
+    assert plan[0][4] >= 2 and plan[1][4] >= 2, "giant shards must get >= 2 inner workers for parallel SHA-256"
+    assert all(p[4] == 1 for p in plan[2:]), "regular 4 GiB shards keep 1 inner worker"
+    assert sw == 22, "shard_workers must account for extra giant-shard threads without oversubscribing"
+
+    # Uniform all-giant shards (e.g. 30x10 GiB on 24 workers) must saturate cores without collapsing shard_workers.
+    all_giant = [(i, Path(f"g{i}.safetensors"), 10 * gib, 64) for i in range(30)]
+    sw_g, plan_g = fv._plan_shard_verify_schedule(all_giant, n_workers=24)
+    assert sw_g == 12 and all(p[4] == 2 for p in plan_g)
+
+    # Single worker / single shard fallback stays exact.
+    sw1, plan1 = fv._plan_shard_verify_schedule(fake_shards, n_workers=1)
+    assert sw1 == 1 and all(p[4] == 1 for p in plan1)
+
+    # 2. End-to-end multi-shard verify_target test: LPT submission order, giant inner_workers >= 2,
+    #    1-worker vs multi-worker parity, and planted-fault RED control.
+    root = tmp_path / "sharded_model"
+    # Force multi-shard output with 2 small shards + 1 much larger tail shard.
+    w = Writer(root, tmp_path / "sp", names=NAMES_01, shard_bytes=64 * 1024)
+    torch.manual_seed(7)
+    w.add(writer.ExactTensor("small_a", torch.randn(32, 64, dtype=torch.float32), role="other"))
+    w.add(writer.ExactTensor("small_b", torch.randn(32, 64, dtype=torch.float32), role="other"))
+    w.add(writer.ExactTensor("giant_tail", torch.randn(256, 512, dtype=torch.float32), role="table"))
+    w.close(_meta_v2())
+
+    shards = sorted(root.glob("*.safetensors"))
+    assert len(shards) >= 2
+    sizes = {p.stat().st_size for p in shards}
+    giant_sz = max(sizes)
+    assert giant_sz > min(sizes) * 4
+
+    # Lower threshold for small unit-test files so the giant tail shard exercises inner_workers >= 2 live.
+    orig_plan = fv._plan_shard_verify_schedule
+    monkeypatch.setattr(
+        fv,
+        "_plan_shard_verify_schedule",
+        lambda active, nw: orig_plan(active, nw, giant_shard_bytes=giant_sz),
+    )
+
+    seen_calls: list[tuple[int, int]] = []
+    orig_hr = hash_scan.hash_ranges
+
+    def _spy_hr(buf, parts, *, workers=1, window=64 << 20):
+        seen_calls.append((len(buf), int(workers)))
+        return orig_hr(buf, parts, workers=workers, window=window)
+
+    monkeypatch.setattr(hash_scan, "hash_ranges", _spy_hr)
+    rec_multi = fv.verify_target(root, require_folder_files=False, workers=4)
+    assert rec_multi["ok"] is True
+    assert any(sz == giant_sz and nw >= 2 for sz, nw in seen_calls), f"giant shard must run with workers>=2: {seen_calls}"
+
+    # Verify exact parity against workers=1.
+    rec_single = fv.verify_target(root, require_folder_files=False, workers=1)
+    assert rec_multi["weights_sha256"] == rec_single["weights_sha256"]
+    assert rec_multi["payloads_verified"] == rec_single["payloads_verified"] == 3
+
+    # Planted-fault RED control: flip 1 byte in the giant shard -> must raise VerifyError.
+    giant_path = max(shards, key=lambda p: p.stat().st_size)
+    raw = bytearray(giant_path.read_bytes())
+    raw[-17] ^= 0x01
+    giant_path.write_bytes(bytes(raw))
+    with pytest.raises(fv.VerifyError, match="SHA-256 mismatch"):
+        fv.verify_target(root, require_folder_files=False, workers=4)
