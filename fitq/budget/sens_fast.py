@@ -443,3 +443,44 @@ def align_chunk_and_fwd_bs(
     if c > f:
         c = max(f, (c // f) * f)
     return c, f
+
+
+def accum_dense_dot_gpu(
+    dense_dot_gpu: dict[tuple[str, str], torch.Tensor],
+    sp: str,
+    uid_k: str,
+    p_i: int,
+    n_probes: int,
+    bs_cur: int,
+    gf: torch.Tensor,
+    dy: torch.Tensor,
+) -> None:
+    """Accumulate per-row FP64 probe dot product on-device (eliminates per-linear D2H sync)."""
+    row_sum = (gf * dy).sum(dim=-1, dtype=torch.float64).reshape(bs_cur, -1).sum(dim=1)
+    key = (sp, uid_k)
+    buf = dense_dot_gpu.get(key)
+    if buf is None:
+        buf = dense_dot_gpu[key] = torch.zeros((n_probes, bs_cur), dtype=torch.float64, device=row_sum.device)
+    buf[p_i].add_(row_sum)
+
+
+def flush_dense_dot_gpu(
+    dense_dot_gpu: dict[tuple[str, str], torch.Tensor],
+    a_unit_by_spec: dict[str, dict[str, "np.ndarray"]],
+    col0: int,
+    col1: int,
+) -> None:
+    """Copy accumulated per-unit FP64 probe inner products to host in a single batched D2H transfer."""
+    if not dense_dot_gpu:
+        return
+    keys = list(dense_dot_gpu.keys())
+    vals = [dense_dot_gpu[k] for k in keys]
+    if len(vals) == 1:
+        host_arr = vals[0].detach().cpu().numpy()
+        sp, uid_k = keys[0]
+        a_unit_by_spec[sp][uid_k][:, col0:col1] += host_arr
+    else:
+        stacked = torch.stack(vals, dim=0).detach().cpu().numpy()
+        for idx, (sp, uid_k) in enumerate(keys):
+            a_unit_by_spec[sp][uid_k][:, col0:col1] += stacked[idx]
+    dense_dot_gpu.clear()
