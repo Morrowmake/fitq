@@ -138,6 +138,10 @@ def choose_fisher_bwd_bs(
     eff_mem_b = vram_tot
     if is_uni:
         host_avail = avail_host_ram_bytes
+        if host_avail is None:   # the batch lives on the GPU, which a container's memory limit does not bound
+            from fitq.convert.runtime.compat import unified_available_bytes
+
+            host_avail = unified_available_bytes()
         if host_avail is None:
             from fitq.convert.runner import available_host_ram_bytes
 
