@@ -267,3 +267,60 @@ def test_defensive_pre_a8_lo_migration_and_shared_store_routing(tmp_path, monkey
             assert torch.equal(layer_shx.experts._fitq_dn_lo, layer_solo.experts._fitq_dn_lo)
         finally:
             shx.cleanup()
+
+
+def test_striped_shared_q_eval_parity(tmp_path):
+    """N-GPU striped quantized expert build in SharedExpertStore matches 1-GPU build bit-for-bit."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    E, D, I = 7, 32, 16  # Non-divisible by 4 to exercise uneven stripe boundaries.
+    ckpt_dir = tmp_path / "ckpt_striped"
+    _write_tiny_a8_expert_ckpt(ckpt_dir, tmp_path / "sp_striped", E, D, I)
+
+    # 1. Single-rank baseline via SharedExpertStore.get_or_create.
+    shx_ref = SharedExpertStore(tmp_path / "shx_ref", max_blobs=2)
+    try:
+        with HxFile(ckpt_dir, device="cpu") as hx_ref:
+            layer_ref = _TinyLayer(E, D, I)
+            arch_ref = _TinyArch(free_vram_bytes=64 << 30, shared_expert_store=shx_ref)
+            applied_ref, a8_ref = _apply_hx_layer(arch_ref, layer_ref, 0, hx_ref, {}, activation="a8")
+            assert applied_ref == 2 * E and a8_ref == 2 * E
+            ref_gu = layer_ref.experts.gate_up_proj.clone()
+            ref_dn = layer_ref.experts.down_proj.clone()
+            ref_gu_lo = layer_ref.experts._fitq_gu_lo.clone()
+            ref_dn_lo = layer_ref.experts._fitq_dn_lo.clone()
+    finally:
+        shx_ref.cleanup()
+
+    # 2. 4-rank cooperative striped build via SharedExpertStore.get_or_create_striped.
+    shx_root = tmp_path / "shx_striped"
+    sh_num = 4
+
+    def _run_rank(sh_idx: int) -> tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        store = SharedExpertStore(shx_root, max_blobs=2)
+        with HxFile(ckpt_dir, device="cpu") as hx_r:
+            layer_r = _TinyLayer(E, D, I)
+            arch_r = _TinyArch(free_vram_bytes=64 << 30, shared_expert_store=store)
+            arch_r.shared_expert_shard = (sh_idx, sh_num)
+            ap, a8 = _apply_hx_layer(arch_r, layer_r, 0, hx_r, {}, activation="a8")
+            assert getattr(layer_r.experts.gate_up_proj, "_fitq_shared_expert", False) is True
+            assert getattr(layer_r.experts.gate_up_proj, "_fitq_ro_mmap", False) is True
+            return (
+                ap, a8,
+                layer_r.experts.gate_up_proj.clone(),
+                layer_r.experts.down_proj.clone(),
+                layer_r.experts._fitq_gu_lo.clone(),
+                layer_r.experts._fitq_dn_lo.clone(),
+            )
+
+    try:
+        with ThreadPoolExecutor(max_workers=sh_num) as pool:
+            outs = list(pool.map(_run_rank, range(sh_num)))
+        for sh_idx, (ap, a8, gu, dn, gu_lo, dn_lo) in enumerate(outs):
+            assert ap == 2 * E and a8 == 2 * E, f"rank {sh_idx} applied mismatch"
+            assert torch.equal(gu, ref_gu), f"rank {sh_idx} gate_up_proj bit mismatch"
+            assert torch.equal(dn, ref_dn), f"rank {sh_idx} down_proj bit mismatch"
+            assert torch.equal(gu_lo, ref_gu_lo), f"rank {sh_idx} gu_lo bit mismatch"
+            assert torch.equal(dn_lo, ref_dn_lo), f"rank {sh_idx} dn_lo bit mismatch"
+    finally:
+        SharedExpertStore(shx_root, max_blobs=2).cleanup()

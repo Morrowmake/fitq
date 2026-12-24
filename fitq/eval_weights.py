@@ -728,7 +728,12 @@ def _apply_hx_layer(
             dst_dn: torch.Tensor,
             dst_gu_lo: torch.Tensor | None,
             dst_dn_lo: torch.Tensor | None,
+            *,
+            expert_range: tuple[int, int] | None = None,
         ) -> int:
+            e_lo, e_hi = (0, E) if expert_range is None else (max(0, int(expert_range[0])), min(E, int(expert_range[1])))
+            if e_lo >= e_hi:
+                return 0
             n_written = 0
             for kind, target_tag, _u_list, _is_gu, row_sl, _bind_u in proj_meta:
                 dst_all = dst_gu if target_tag == "gu" else dst_dn
@@ -737,7 +742,7 @@ def _apply_hx_layer(
                 dst_dt = dst_all.dtype
                 packed_groups: dict[tuple, list[tuple[int, str]]] = {}
                 other_items: list[tuple[int, str]] = []
-                for e in range(E):
+                for e in range(e_lo, e_hi):
                     tn = ex_map[e][kind]
                     ent = hx.entry(tn)
                     N_e, K_e = int(ent["shape"][0]), int(ent["shape"][1])
@@ -859,14 +864,46 @@ def _apply_hx_layer(
                 q_specs.append(SharedTensorSpec("dn_lo", dn_shape, torch.bfloat16))
             q_tag = f"L{int(layer_idx):03d}_q_{activation}"
 
-            def _populate_shared_q(dst: dict[str, torch.Tensor]) -> None:
-                if "gu_lo" in dst:
-                    dst["gu_lo"].zero_()
-                if "dn_lo" in dst:
-                    dst["dn_lo"].zero_()
-                _fill_expert_buffers(dst["gate_up_proj"], dst["down_proj"], dst.get("gu_lo"), dst.get("dn_lo"))
+            sh_pair = getattr(arch, "shared_expert_shard", None)
+            use_striped_q = (
+                isinstance(sh_pair, (tuple, list))
+                and len(sh_pair) == 2
+                and int(sh_pair[1]) > 1
+                and 0 <= int(sh_pair[0]) < int(sh_pair[1])
+                and E >= 2
+                and hasattr(shx_store, "get_or_create_striped")
+            )
+            if use_striped_q:
+                sh_idx_q, sh_num_q = int(sh_pair[0]), int(sh_pair[1])
+                spans_q = [((E * r) // sh_num_q, (E * (r + 1)) // sh_num_q) for r in range(sh_num_q)]
+                ranges_q = {s.name: spans_q for s in q_specs}
 
-            ro_q, _ = shx_store.get_or_create(q_tag, q_specs, _populate_shared_q)
+                def _populate_shared_q_slice(dst: dict[str, torch.Tensor], s_idx: int, _s_num: int) -> None:
+                    lo_e, hi_e = spans_q[s_idx]
+                    if lo_e >= hi_e:
+                        return
+                    if "gu_lo" in dst:
+                        dst["gu_lo"][lo_e:hi_e].zero_()
+                    if "dn_lo" in dst:
+                        dst["dn_lo"][lo_e:hi_e].zero_()
+                    _fill_expert_buffers(
+                        dst["gate_up_proj"], dst["down_proj"], dst.get("gu_lo"), dst.get("dn_lo"),
+                        expert_range=(lo_e, hi_e),
+                    )
+
+                ro_q, _ = shx_store.get_or_create_striped(
+                    q_tag, q_specs, _populate_shared_q_slice,
+                    sh_idx=sh_idx_q, sh_num=sh_num_q, ranges=ranges_q,
+                )
+            else:
+                def _populate_shared_q(dst: dict[str, torch.Tensor]) -> None:
+                    if "gu_lo" in dst:
+                        dst["gu_lo"].zero_()
+                    if "dn_lo" in dst:
+                        dst["dn_lo"].zero_()
+                    _fill_expert_buffers(dst["gate_up_proj"], dst["down_proj"], dst.get("gu_lo"), dst.get("dn_lo"))
+
+                ro_q, _ = shx_store.get_or_create(q_tag, q_specs, _populate_shared_q)
             p_gu.data = ro_q["gate_up_proj"]
             p_dn.data = ro_q["down_proj"]
             p_gu._fitq_ro_mmap = True

@@ -1132,6 +1132,7 @@ def run_eval_shard_worker(
             max_blobs=(2 if est_b >= (8 << 30) else 3),
             log=(lambda _m: None) if (quiet or est_b < (4 << 30)) else print,
         )
+        arch.shared_expert_shard = (int(k), int(m))
     takes_app = "app" in inspect.signature(arch.run_layer).parameters
     schedule = list(getattr(arch, "schedule", [(l, 0) for l in range(arch.n_layers)]))
 
