@@ -50,7 +50,7 @@ def extract_thinking_controls(obj: dict) -> tuple[str | None, bool | None, bool 
     raw_et = obj.get("enable_thinking")
     et_val = bool(raw_et) if isinstance(raw_et, bool) else None
     if et_val is None and re_val is not None:
-        et_val = re_val.lower() not in ("off", "none", "disabled")
+        et_val = re_val.lower() not in ("off", "none", "disabled", "no_think")
     return re_val, pt_val, et_val
 
 
