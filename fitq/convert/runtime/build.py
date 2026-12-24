@@ -31,11 +31,13 @@ The sha256 of every kernel source is part of the file signature (`sources()`).
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import hashlib
 import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 import threading
 from pathlib import Path
@@ -84,6 +86,7 @@ CUDA_ONLY_KERNELS: frozenset[str] = frozenset({
 ARCH_KERNELS: dict = {}
 _LOADED: dict = {}
 _LOAD_LOCK = threading.Lock()
+_KEY_LOCKS: dict[tuple[str, tuple], threading.Lock] = {}
 STAMP = "BUILT.json"
 NVCC = ["-O3"]   # every kernel: + -arch=sm_XX, the prefix map (host compiler), its own flags
 # compiled-in path roots -> neutral prefixes (prefix_map())
@@ -401,6 +404,93 @@ def prebuilt_decoder(device):
         return load("fitq2_enc", prebuilt_only=True)
 
 
+def _key_lock(name: str, arch: tuple) -> threading.Lock:
+    with _LOAD_LOCK:
+        lk = _KEY_LOCKS.get((name, arch))
+        if lk is None:
+            lk = _KEY_LOCKS[(name, arch)] = threading.Lock()
+        return lk
+
+
+def is_built(name: str, arch: tuple | None = None) -> bool:
+    """Return True when extension ``name`` already has a matching ``.so`` and ``BUILT.json`` on disk."""
+    dev = device_arch() if arch is None else tuple(arch)
+    suffix = arch_suffix(dev)
+    mod = f"{name}_{suffix}" if suffix else name
+    bdir = build_dir(name, dev)
+    return (bdir / f"{mod}.so").is_file() and _stamp_matches(bdir / STAMP)
+
+
+def missing_kernels(names: list[str] | None = None, arch: tuple | None = None) -> list[str]:
+    """Return the subset of ``names`` (default: all runtime+arch kernels) lacking a matching prebuilt ``.so``."""
+    target_arch = device_arch() if arch is None else tuple(arch)
+    cand = list(names) if names is not None else [*runtime_kernels(), *arch_kernels(target_arch)]
+    return [n for n in cand if not is_built(n, target_arch)]
+
+
+def prebuild_missing(
+    names: list[str] | None = None,
+    arch: tuple | None = None,
+    *,
+    max_workers: int | None = None,
+    log=None,
+) -> list[str]:
+    """Compile any missing CUDA/HIP extensions in parallel subprocesses (no-op when cache is warm)."""
+    target_arch = device_arch() if arch is None else tuple(arch)
+    todo = missing_kernels(names, target_arch)
+    if not todo:
+        return []
+    arch_arg = f"sm_{target_arch[0]}{target_arch[1]}"
+    if log is not None:
+        log(f"cuda extensions: prebuilding {len(todo)} missing kernel(s) in parallel ({', '.join(todo)})")
+    workers = min(len(todo), max(1, int(max_workers) if max_workers is not None else min(4, os.cpu_count() or 1)))
+
+    def _build_one(kname: str) -> str:
+        cmd = [sys.executable, "-m", "fitq.convert.runtime.build", "--arch", arch_arg, "--only", kname]
+        env = dict(os.environ)
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        res = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()[-400:]
+            raise RuntimeError(f"prebuild of {kname} ({arch_arg}) failed (rc={res.returncode}): {err}")
+        return kname
+
+    if workers <= 1:
+        return [_build_one(n) for n in todo]
+    built: list[str] = []
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="fitq-nvcc") as ex:
+        futs = [ex.submit(_build_one, n) for n in todo]
+        for fut in as_completed(futs):
+            built.append(fut.result())
+    return built
+
+
+def start_background_prebuild(dev: torch.device | None, *, log=None) -> threading.Thread | None:
+    """Kick off parallel background compilation of missing CUDA/HIP extensions (returns None if warm/disabled)."""
+    raw = os.environ.get("FITQ_PREBUILD_CUDA_EXT", "1").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return None
+    if dev is None or dev.type != "cuda" or not torch.cuda.is_available():
+        return None
+    arch = torch.cuda.get_device_capability(dev)
+    if not is_supported_arch(arch):
+        return None
+    todo = missing_kernels(arch=arch)
+    if not todo:
+        return None
+
+    def _runner() -> None:
+        try:
+            prebuild_missing(todo, arch, log=log)
+        except Exception as exc:
+            if log is not None:
+                log(f"cuda extensions: background prebuild warning ({exc}); workers will retry on demand")
+
+    t = threading.Thread(target=_runner, name="fitq-ext-prewarm", daemon=True)
+    t.start()
+    return t
+
+
 def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
     """The compiled extension `name` for `arch` (default: the visible device's): a prebuilt one (its .so and a
     BUILT.json equal to `stamp()`) is imported directly, otherwise built first; errors are raised, never swallowed.
@@ -421,7 +511,7 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
         raise RuntimeError(f"{name}: a kernel of {ARCH_KERNELS[name][2]} only, requested for sm_{arch[0]}{arch[1]}")
     if (name, arch) in _LOADED:
         return _LOADED[name, arch]
-    with _LOAD_LOCK:
+    with _key_lock(name, arch):
         if (name, arch) in _LOADED:
             return _LOADED[name, arch]
         src = kernel_entry(name)[0]
@@ -439,7 +529,8 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
 
         if so.is_file() and _stamp_matches(st):
             ext = _import_so()
-            _LOADED[name, arch] = ext
+            with _LOAD_LOCK:
+                _LOADED[name, arch] = ext
             return ext
 
         if prebuilt_only:
@@ -453,32 +544,34 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
             try:
                 if so.is_file() and _stamp_matches(st):
                     ext = _import_so()
-                    _LOADED[name, arch] = ext
+                    with _LOAD_LOCK:
+                        _LOADED[name, arch] = ext
                     return ext
                 from torch.utils import cpp_extension
 
-                if is_hip():
-                    cpp_extension.ROCM_HOME = cuda_home()
-                else:
-                    cpp_extension.CUDA_HOME = cuda_home()
-                path_parts = os.environ.get("PATH", "").split(":")
-                bindir = str(Path(sys.executable).parent)
-                if bindir and bindir not in path_parts:
-                    path_parts.insert(0, bindir)
-                try:
-                    import ninja as _ninja  # type: ignore
-                    nb = getattr(_ninja, "BIN_DIR", None)
-                    if nb and str(nb) not in path_parts:
-                        path_parts.insert(0, str(nb))
-                except Exception:
-                    pass
-                os.environ["PATH"] = ":".join(p for p in path_parts if p)
-                host, cuda = flags(name, arch, prefix_map())
-                extra_includes = [str((HERE / src).parent), *rocm_extra_includes()] if is_hip() else []
-                if extra_includes:
-                    # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
-                    existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
-                    os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
+                with _LOAD_LOCK:
+                    if is_hip():
+                        cpp_extension.ROCM_HOME = cuda_home()
+                    else:
+                        cpp_extension.CUDA_HOME = cuda_home()
+                    path_parts = os.environ.get("PATH", "").split(":")
+                    bindir = str(Path(sys.executable).parent)
+                    if bindir and bindir not in path_parts:
+                        path_parts.insert(0, bindir)
+                    try:
+                        import ninja as _ninja  # type: ignore
+                        nb = getattr(_ninja, "BIN_DIR", None)
+                        if nb and str(nb) not in path_parts:
+                            path_parts.insert(0, str(nb))
+                    except Exception:
+                        pass
+                    os.environ["PATH"] = ":".join(p for p in path_parts if p)
+                    host, cuda = flags(name, arch, prefix_map())
+                    extra_includes = [str((HERE / src).parent), *rocm_extra_includes()] if is_hip() else []
+                    if extra_includes:
+                        # $CPATH (not extra_include_paths): torch's hipify rewrites headers of the latter in place
+                        existing = [p for p in os.environ.get("CPATH", "").split(os.pathsep) if p]
+                        os.environ["CPATH"] = os.pathsep.join([*extra_includes, *(p for p in existing if p not in extra_includes)])
                 try:
                     ext = cpp_extension.load(name=mod, sources=[str(HERE / src)], extra_cflags=host, extra_cuda_cflags=cuda,
                                              build_directory=str(build), verbose=False)
@@ -488,7 +581,8 @@ def load(name: str, arch: tuple | None = None, *, prebuilt_only=False):
                 tmp_st = st.with_name(st.name + f".{os.getpid()}.tmp")
                 tmp_st.write_text(json.dumps(stamp()) + "\n")
                 os.replace(tmp_st, st)
-                _LOADED[name, arch] = ext
+                with _LOAD_LOCK:
+                    _LOADED[name, arch] = ext
                 return ext
             finally:
                 fcntl.flock(lock_fp.fileno(), fcntl.LOCK_UN)
@@ -499,6 +593,8 @@ def main(argv=None):
     ap.add_argument("--arch", default=None,
                     help="architecture to build (e.g. sm_80, sm_86, sm_89, sm_90, sm_100, sm_120, any sm_>=80, or 'all'; "
                          "default: the visible card's, sm_80 without one)")
+    ap.add_argument("--only", nargs="+", default=None, help="build only the named kernel extension(s)")
+    ap.add_argument("--jobs", type=int, default=None, help="parallel extension builds (default: up to 4)")
     a = ap.parse_args(argv)
     if a.arch is None:
         archs = [device_arch()]
@@ -511,7 +607,10 @@ def main(argv=None):
             ap.error(str(e))
     for arch in archs:
         arch_label = rocm_arch() if is_hip() else f"sm_{arch[0]}{arch[1]}"
-        for n in [*runtime_kernels(), *arch_kernels(arch)]:
+        names = list(a.only) if a.only else [*runtime_kernels(), *arch_kernels(arch)]
+        if len(names) > 1 and (a.jobs is None or int(a.jobs) > 1):
+            prebuild_missing(names, arch, max_workers=a.jobs)
+        for n in names:
             load(n, arch)
             print(f"built {n} {arch_label}: {kernel_entry(n)[0]} sha256 {kernel_sha(n)[:16]}",
                   flush=True)
