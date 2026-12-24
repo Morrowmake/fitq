@@ -48,27 +48,95 @@ def receipt(directory, index, bounds, identity, digests=None):
 
 
 def checked_digest(directory, identity, ranges, paths, widths, rows):
-    """Verify receipts while computing the canonical scale-then-data tensor hash."""
+    """Verify receipts while computing the canonical scale-then-data tensor hash.
+
+    Reads each backing file sequentially once in 16 MiB chunks, overlapping whole-tensor SHA-256
+    updates on the reader thread with per-stripe SHA-256 verification on a worker thread (bounded
+    to <= 64 MiB in-flight, 0-bit exact).
+    """
+    import queue
+    import threading
+
+    receipts = []
+    cursor = 0
+    for index, (lo, hi) in enumerate(ranges):
+        hashes = receipt(directory, index, (lo, hi), identity)
+        if hashes is None or lo != cursor or not lo < hi <= rows:
+            raise ValueError("missing or overlapping table stripe")
+        cursor = hi
+        receipts.append((lo, hi, hashes))
+    if cursor != rows:
+        raise ValueError("incomplete table coverage")
+
+    chunk_bytes = 16 << 20
     result = hashlib.sha256()
+
     for part, (path, width) in enumerate(zip(paths, widths, strict=True)):
-        cursor = 0
-        with path.open("rb") as source:
-            for index, (lo, hi) in enumerate(ranges):
-                hashes = receipt(directory, index, (lo, hi), identity)
-                if hashes is None or lo != cursor or not lo < hi <= rows:
-                    raise ValueError("missing or overlapping table stripe")
-                cursor = hi
-                stripe = hashlib.sha256()
-                left = (hi - lo) * width
-                while left:
-                    chunk = source.read(min(4 << 20, left))
-                    if not chunk:
-                        raise ValueError("truncated table stripe")
-                    result.update(chunk)
-                    stripe.update(chunk)
-                    left -= len(chunk)
-                if stripe.hexdigest() != hashes[part]:
-                    raise ValueError("table stripe digest mismatch")
-            if cursor != rows or source.read(1):
-                raise ValueError("incomplete table coverage")
+        q: queue.Queue = queue.Queue(maxsize=4)
+        stop = threading.Event()
+        err: list[BaseException | None] = [None]
+
+        def _verify_stripes(_part=part, _q=q, _stop=stop, _err=err) -> None:
+            try:
+                stripe = None
+                expected_hex = None
+                while True:
+                    item = _q.get()
+                    if item is None:
+                        break
+                    kind, payload = item
+                    if kind == 0:
+                        stripe = hashlib.sha256()
+                        expected_hex = payload
+                    elif kind == 1:
+                        stripe.update(payload)
+                    elif kind == 2:
+                        if stripe.hexdigest() != expected_hex:
+                            raise ValueError("table stripe digest mismatch")
+                        stripe = None
+            except BaseException as exc:
+                _err[0] = exc
+                _stop.set()
+
+        def _put(item) -> None:
+            while True:
+                if stop.is_set():
+                    if err[0] is not None:
+                        raise err[0]
+                    return
+                try:
+                    q.put(item, timeout=0.05)
+                    return
+                except queue.Full:
+                    continue
+
+        worker = threading.Thread(target=_verify_stripes, daemon=True)
+        worker.start()
+        try:
+            with path.open("rb") as source:
+                for lo, hi, hashes in receipts:
+                    _put((0, hashes[part]))
+                    left = (hi - lo) * width
+                    while left:
+                        chunk = source.read(min(chunk_bytes, left))
+                        if not chunk:
+                            raise ValueError("truncated table stripe")
+                        _put((1, chunk))
+                        result.update(chunk)
+                        left -= len(chunk)
+                    _put((2, None))
+                if source.read(1):
+                    raise ValueError("incomplete table coverage")
+            _put(None)
+        except BaseException:
+            stop.set()
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+            worker.join()
+            raise
+        worker.join()
+        if err[0] is not None:
+            raise err[0]
     return result.hexdigest()

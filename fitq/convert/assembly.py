@@ -778,17 +778,27 @@ def _make_table_row_reader(arch, k: str, dev: str):
         ):
             from fitq.format.blockfp import dequant_torch
 
-            def _read_rows(r0: int, r1: int, _src=blk_src, _dev=dev):
-                d_np, s_np, ts = _src.raw_bytes(None, slice(r0, r1))
+            def _prefetch_blk_cuda(r0: int, r1: int, _src=blk_src):
+                return _src.raw_bytes(None, slice(r0, r1))
+
+            def _to_chunk_blk_cuda(raw, _src=blk_src, _dev=dev):
+                d_np, s_np, ts = raw
                 d_t = torch.from_numpy(d_np).to(_dev)
                 s_t = torch.from_numpy(s_np).to(_dev)
                 return dequant_torch(_src.kind, d_t, s_t, ts=ts, elem=_src.elem, check_finite=True)
 
+            def _read_rows(r0: int, r1: int):
+                return _to_chunk_blk_cuda(_prefetch_blk_cuda(r0, r1))
+
+            _read_rows.prefetch_cpu = _prefetch_blk_cuda
+            _read_rows.to_chunk = _to_chunk_blk_cuda
             return _read_rows
 
         def _read_rows_blk(r0: int, r1: int, _src=blk_src):
             return torch.from_numpy(_src.values(None, slice(r0, r1)))
 
+        _read_rows_blk.prefetch_cpu = _read_rows_blk
+        _read_rows_blk.to_chunk = lambda x: x
         return _read_rows_blk
 
     mm = arch.ck.memmap(k)
@@ -798,6 +808,8 @@ def _make_table_row_reader(arch, k: str, dev: str):
         t = torch.from_numpy(np.array(_mm[r0:r1], copy=True))
         return t.view(torch.bfloat16) if _dt == "BF16" else t
 
+    _read_rows_mm.prefetch_cpu = _read_rows_mm
+    _read_rows_mm.to_chunk = lambda x: x
     return _read_rows_mm
 
 
@@ -978,15 +990,34 @@ def encode_tables(
                     stripes.receipt(s_dir, s_idx, (r0, r1), identity, [h.hexdigest() for h in hashes])
                     stripes_done_here += 1
                 if worker_state is None:
-                    for k, key, R, d, data_key, s_path, d_path, s_dir in large_meta:
+                    pending_large = [
+                        item for item in large_meta
+                        if not (tstore.dir / f"{item[1]}.pt").exists()
+                    ]
+                    digests: dict[str, str] = {}
+                    if len(pending_large) > 1:
+                        from concurrent.futures import ThreadPoolExecutor
+
+                        def _digest_one(item):
+                            k_i, _key_i, R_i, _d_i, _dk_i, sp_i, dp_i, sd_i = item
+                            ident_i, rng_i, rb_i = plans[k_i]
+                            return k_i, stripes.checked_digest(sd_i, ident_i, rng_i, (sp_i, dp_i), (2, rb_i), R_i)
+
+                        with ThreadPoolExecutor(max_workers=min(len(pending_large), 4), thread_name_prefix="fitq-tbl-sha") as dpool:
+                            for k_i, dig_i in dpool.map(_digest_one, pending_large):
+                                digests[k_i] = dig_i
+                    for k, key, R, d, data_key, s_path, d_path, s_dir in pending_large:
                         pt_path = tstore.dir / f"{key}.pt"
-                        if pt_path.exists():
-                            continue
                         identity, ranges, row_b = plans[k]
+                        pre_dig = digests.get(k)
                         trec = finalize_disk_table_record(
                             k, (R, d), c, scale_path=s_path, data_path=d_path, role="table", names=file_names,
-                            verified_digest=lambda: stripes.checked_digest(
-                                s_dir, identity, ranges, (s_path, d_path), (2, row_b), R),
+                            verified_digest=(
+                                (lambda _d=pre_dig: _d)
+                                if pre_dig is not None
+                                else (lambda _sd=s_dir, _id=identity, _rg=ranges, _sp=s_path, _dp=d_path, _rb=row_b, _R=R:
+                                      stripes.checked_digest(_sd, _id, _rg, (_sp, _dp), (2, _rb), _R))
+                            ),
                         )
                         tstore.save(key, trec)
                         dp_tmp = tstore.dir / f"{key}.pt.diskparts.{os.getpid()}.tmp"

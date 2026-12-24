@@ -665,6 +665,7 @@ def encode_table_stripe_to_files(
     Returns ``(n_scale_bytes, n_data_bytes)`` written.
     """
     import os
+    from concurrent.futures import ThreadPoolExecutor
     import numpy as np
     import torch
     from fitq.format.codes import CodeChoice
@@ -686,40 +687,78 @@ def encode_table_stripe_to_files(
     cc = _code_fields(name, choice.describe())[0] if is_code else None
     use_dev_pack = is_code and (torch.device(device).type == "cuda")
 
+    chunks = [(c0, min(r1, c0 + chunk_rows)) for c0 in range(r0, r1, chunk_rows)]
+    prefetch_fn = getattr(read_rows, "prefetch_cpu", None)
+    to_chunk_fn = getattr(read_rows, "to_chunk", None)
+    use_prefetch = bool(len(chunks) > 1 and callable(prefetch_fn) and callable(to_chunk_fn))
+    use_async_write = len(chunks) > 1
+
     s_fd = os.open(str(scale_path), os.O_RDWR)
     d_fd = os.open(str(data_path), os.O_RDWR)
     try:
-        with torch.no_grad():
-            for c0 in range(r0, r1, chunk_rows):
-                c1 = min(r1, c0 + chunk_rows)
-                n_r = c1 - c0
-                chunk = read_rows(c0, c1)
-                if is_code:
-                    sub, _ = packed_rows(
-                        name, chunk, role=role, device=device, choice=choice,
-                        need_recon=False, return_device_states=use_dev_pack,
-                    )
-                    packed_w = _pack_rows_torch(sub.data, cc, n_r, d) if use_dev_pack else None
-                    if packed_w is None:
-                        st_cpu = sub.data.cpu()
-                        packed_w = (
-                            check_and_pack_split_rows(name, st_cpu, cc, n_r, d)
-                            if cc.pm.is_split
-                            else check_and_pack_rows(name, st_cpu, cc.L, cc.kS, cc.V, n_r, d)
+        def _hash_and_write(c0_w: int, scale_u8, data_u8) -> None:
+            if stripe_hashes is not None:
+                stripe_hashes[0].update(scale_u8)
+                stripe_hashes[1].update(data_u8)
+            _write_at_offset(s_fd, memoryview(scale_u8), offsets[0] + c0_w * 2)
+            _write_at_offset(d_fd, memoryview(data_u8), offsets[1] + c0_w * row_b)
+
+        wpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitq-tbl-write") if use_async_write else None
+        rpool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="fitq-tbl-read") if use_prefetch else None
+        write_fut = None
+        read_fut = None
+        try:
+            with torch.no_grad():
+                if rpool is not None and chunks:
+                    read_fut = rpool.submit(prefetch_fn, chunks[0][0], chunks[0][1])
+                for idx, (c0, c1) in enumerate(chunks):
+                    n_r = c1 - c0
+                    if rpool is not None:
+                        raw_in = read_fut.result()
+                        read_fut = (
+                            rpool.submit(prefetch_fn, chunks[idx + 1][0], chunks[idx + 1][1])
+                            if idx + 1 < len(chunks) else None
                         )
-                    data_u8 = np.ascontiguousarray(packed_w, dtype=np.uint32).view(np.uint8).reshape(-1)
-                else:
-                    sub, _ = int8_rows(name, chunk.to(device), role=role, need_recon=False)
-                    data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
-                scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
-                if scale_u8.nbytes != n_r * 2 or data_u8.nbytes != n_r * row_b:
-                    raise ValueError(f"{name}: encoded row chunk has the wrong byte count")
-                if stripe_hashes is not None:
-                    stripe_hashes[0].update(scale_u8)
-                    stripe_hashes[1].update(data_u8)
-                _write_at_offset(s_fd, memoryview(scale_u8), offsets[0] + c0 * 2)
-                _write_at_offset(d_fd, memoryview(data_u8), offsets[1] + c0 * row_b)
-                del chunk, sub, scale_u8, data_u8
+                        chunk = to_chunk_fn(raw_in)
+                        del raw_in
+                    else:
+                        chunk = read_rows(c0, c1)
+                    if is_code:
+                        sub, _ = packed_rows(
+                            name, chunk, role=role, device=device, choice=choice,
+                            need_recon=False, return_device_states=use_dev_pack,
+                        )
+                        packed_w = _pack_rows_torch(sub.data, cc, n_r, d) if use_dev_pack else None
+                        if packed_w is None:
+                            st_cpu = sub.data.cpu()
+                            packed_w = (
+                                check_and_pack_split_rows(name, st_cpu, cc, n_r, d)
+                                if cc.pm.is_split
+                                else check_and_pack_rows(name, st_cpu, cc.L, cc.kS, cc.V, n_r, d)
+                            )
+                        data_u8 = np.ascontiguousarray(packed_w, dtype=np.uint32).view(np.uint8).reshape(-1)
+                    else:
+                        sub, _ = int8_rows(name, chunk.to(device), role=role, need_recon=False)
+                        data_u8 = sub.data.contiguous().cpu().numpy().reshape(-1)
+                    scale_u8 = sub.scale.contiguous().view(torch.uint8).reshape(-1).numpy()
+                    if scale_u8.nbytes != n_r * 2 or data_u8.nbytes != n_r * row_b:
+                        raise ValueError(f"{name}: encoded row chunk has the wrong byte count")
+                    del chunk, sub
+                    if wpool is not None:
+                        if write_fut is not None:
+                            write_fut.result()
+                        write_fut = wpool.submit(_hash_and_write, c0, scale_u8, data_u8)
+                    else:
+                        _hash_and_write(c0, scale_u8, data_u8)
+                    del scale_u8, data_u8
+                if write_fut is not None:
+                    write_fut.result()
+                    write_fut = None
+        finally:
+            if wpool is not None:
+                wpool.shutdown(wait=True)
+            if rpool is not None:
+                rpool.shutdown(wait=True)
         if stripe_hashes is not None:
             os.fsync(s_fd)
             os.fsync(d_fd)
