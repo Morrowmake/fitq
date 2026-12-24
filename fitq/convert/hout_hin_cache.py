@@ -440,7 +440,11 @@ class HinCacheReader:
         self.cache_dir = Path(cache_dir)
         self.expected_signature = str(expected_signature)
         mp = self.cache_dir / "manifest.json"
-        if not mp.is_file():
+        try:
+            has_manifest = mp.is_file()
+        except OSError as exc:
+            raise HinCacheError(f"{mp}: unreadable manifest.json path") from exc
+        if not has_manifest:
             raise HinCacheError(f"{self.cache_dir}: missing manifest.json (incomplete or absent H_in cache)")
         try:
             manifest = json.loads(mp.read_text(encoding="utf-8"))
@@ -465,8 +469,13 @@ class HinCacheReader:
             fname = f"L{l:03d}.pt"
             if fname not in self.files:
                 raise HinCacheError(f"{mp}: missing layer entry {fname}")
-            if not (self.cache_dir / fname).is_file():
-                raise HinCacheError(f"{self.cache_dir / fname}: cached H_in layer file missing on disk")
+            fp = self.cache_dir / fname
+            try:
+                has_layer = fp.is_file()
+            except OSError as exc:
+                raise HinCacheError(f"{fp}: unreadable cached H_in layer path") from exc
+            if not has_layer:
+                raise HinCacheError(f"{fp}: cached H_in layer file missing on disk")
         self.manifest = manifest
 
     def verify_all(self) -> None:

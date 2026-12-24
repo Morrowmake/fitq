@@ -493,11 +493,14 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
         f"expected monotonic H_out disk reclamation down to 0, got {remaining_bytes}"
     )
 
-    # 3. External read-only --hout (chmod 0555 dir + 0444 files) WITH --low-disk-noresume -> NEVER unlinks or modifies!
+    # 3. External read-only --hout (chmod 0555 dirs + 0444 files) WITH --low-disk-noresume -> NEVER unlinks or modifies!
+    ro_dirs = [ext_hout, *(p for p in sorted(ext_hout.rglob("*")) if p.is_dir())]
+    ro_files = [p for p in sorted(ext_hout.rglob("*")) if p.is_file()]
     try:
-        for p in ext_hout.iterdir():
+        for p in ro_files:
             os.chmod(p, stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
-        os.chmod(ext_hout, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
+        for d in reversed(ro_dirs):
+            os.chmod(d, stat.S_IRUSR | stat.S_IXUSR | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
         out_ext = tmp_path / "out_ext_ro"
         work_ext = tmp_path / "work_ext_ro"
         driver.main(_argv(out_ext, work_ext, ["--hout", str(ext_hout), "--low-disk-noresume", "--defer-work-cleanup"]))
@@ -508,8 +511,9 @@ def test_s2_hout_auto_consume_disk_guard_and_external_readonly_protection(tmp_pa
         }
         assert after_shas == ext_shas, "external read-only --hout directory was modified!"
     finally:
-        os.chmod(ext_hout, 0o755)
-        for p in ext_hout.iterdir():
+        for d in ro_dirs:
+            os.chmod(d, 0o755)
+        for p in ro_files:
             os.chmod(p, 0o644)
 
 
